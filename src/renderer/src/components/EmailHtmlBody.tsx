@@ -58,7 +58,6 @@ export const EmailHtmlBody: React.FC<{
         img {
           max-width: 100%;
           height: auto;
-          border-radius: 6px;
         }
       </style>
       <div class="email-root">${sanitizedHtml}</div>

@@ -1,9 +1,19 @@
 import DOMPurify from 'dompurify'
 
+// DOMPurify validates ALLOWED_URI_REGEXP against non-URI HTML layout attributes as well
+// (width, height, align, valign, cellpadding, cellspacing, border, bgcolor, dir, target, etc.).
+// Allow safe URI schemes plus non-scheme values (no leading "scheme:"), while enforcing the
+// strict URI allowlist on actual URI-bearing attributes in afterSanitizeAttributes.
 const EMAIL_ALLOWED_URI_REGEXP =
-  /^(?:(?:https?|mailto|tel):|data:image\/(?:png|jpe?g|gif|webp);base64,|cid:|#)/i
+  /^(?:(?:https?|mailto|tel):|data:image\/(?:png|jpe?g|gif|webp);base64,|cid:|#|[^a-z]|[a-z+.-]+(?:[^a-z+.-:]|$))/i
 
-const COMPOSER_ALLOWED_URI_REGEXP = /^(?:https?|mailto):/i
+const STRICT_EMAIL_URI_REGEXP =
+  /^(?:(?:https?|mailto|tel):|data:image\/(?:png|jpe?g|gif|webp);base64,|cid:|#|\/(?!\/))/i
+
+const COMPOSER_ALLOWED_URI_REGEXP =
+  /^(?:(?:https?|mailto):|[^a-z]|[a-z+.-]+(?:[^a-z+.-:]|$))/i
+
+const URI_ATTRIBUTES = ['href', 'src', 'background', 'cite', 'poster']
 
 let hooksRegistered = false
 
@@ -34,6 +44,30 @@ function ensureHooks(): void {
       const styleAttr = node.getAttribute('style')
       if (styleAttr) {
         node.setAttribute('style', stripDangerousCss(styleAttr))
+      }
+      for (const attr of URI_ATTRIBUTES) {
+        const val = node.getAttribute(attr)
+        if (val !== null) {
+          const trimmed = val.trim()
+          if (trimmed && !STRICT_EMAIL_URI_REGEXP.test(trimmed)) {
+            node.removeAttribute(attr)
+          }
+        }
+      }
+      const srcset = node.getAttribute('srcset')
+      if (srcset !== null) {
+        const safeParts = srcset
+          .split(',')
+          .map((part) => part.trim())
+          .filter((part) => {
+            const url = part.split(/\s+/)[0] || ''
+            return url.length > 0 && STRICT_EMAIL_URI_REGEXP.test(url)
+          })
+        if (safeParts.length > 0) {
+          node.setAttribute('srcset', safeParts.join(', '))
+        } else {
+          node.removeAttribute('srcset')
+        }
       }
       if (node.tagName === 'A') {
         node.setAttribute('rel', 'noopener noreferrer')
