@@ -766,14 +766,24 @@ function encodeMimeHeader(value: string): string {
   return words.join('\r\n ')
 }
 
+function stripMimeHeaderBreaks(val: string): string {
+  return (val || '').replace(/[\r\n\0]+/g, ' ').trim()
+}
+
+function sanitizeMimeType(mimeType: string | undefined): string {
+  const cleaned = stripMimeHeaderBreaks(mimeType || '')
+  return /^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/i.test(cleaned) ? cleaned : 'application/octet-stream'
+}
+
 function formatMimeFrom(name: string, email: string): string {
-  const trimmed = (name || '').trim()
-  if (!trimmed) return email
+  const safeEmail = stripMimeHeaderBreaks(email)
+  const trimmed = stripMimeHeaderBreaks(name)
+  if (!trimmed) return safeEmail
   if (/[^\x20-\x7E]/.test(trimmed)) {
-    return `${encodeMimeHeader(trimmed)} <${email}>`
+    return `${encodeMimeHeader(trimmed)} <${safeEmail}>`
   }
   const safe = trimmed.replace(/["\\]/g, '\\$&')
-  return `"${safe}" <${email}>`
+  return `"${safe}" <${safeEmail}>`
 }
 
 export async function sendGmailMessage(
@@ -814,13 +824,14 @@ export async function sendGmailMessage(
     }
   }
 
+  const safeReplyTo = payload.replyToMessageId ? stripMimeHeaderBreaks(payload.replyToMessageId) : ''
   const baseHeaders = [
     `From: ${formatMimeFrom(account.name, account.email)}`,
-    `To: ${payload.to.join(', ')}`,
-    ...(payload.cc?.length ? [`Cc: ${payload.cc.join(', ')}`] : []),
-    ...(payload.bcc?.length ? [`Bcc: ${payload.bcc.join(', ')}`] : []),
+    `To: ${payload.to.map(stripMimeHeaderBreaks).filter(Boolean).join(', ')}`,
+    ...(payload.cc?.length ? [`Cc: ${payload.cc.map(stripMimeHeaderBreaks).filter(Boolean).join(', ')}`] : []),
+    ...(payload.bcc?.length ? [`Bcc: ${payload.bcc.map(stripMimeHeaderBreaks).filter(Boolean).join(', ')}`] : []),
     `Subject: ${encodeMimeHeader(payload.subject || '')}`,
-    ...(payload.replyToMessageId ? [`In-Reply-To: ${payload.replyToMessageId}`, `References: ${payload.replyToMessageId}`] : []),
+    ...(safeReplyTo ? [`In-Reply-To: ${safeReplyTo}`, `References: ${safeReplyTo}`] : []),
     'MIME-Version: 1.0'
   ]
 
@@ -851,11 +862,12 @@ export async function sendGmailMessage(
       htmlBodyB64
     ]
     for (const att of resolvedAttachments) {
-      const safeName = att.filename.replace(/["\r\n]/g, '_')
+      const safeName = stripMimeHeaderBreaks(att.filename).replace(/"/g, '_')
+      const safeMime = sanitizeMimeType(att.mimeType)
       const b64 = att.data.toString('base64').replace(/.{1,76}/g, '$&\r\n').trimEnd()
       parts.push(
         `--${boundary}`,
-        `Content-Type: ${att.mimeType}; name="${safeName}"`,
+        `Content-Type: ${safeMime}; name="${safeName}"`,
         `Content-Disposition: attachment; filename="${safeName}"`,
         'Content-Transfer-Encoding: base64',
         '',
