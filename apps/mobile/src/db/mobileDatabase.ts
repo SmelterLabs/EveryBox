@@ -1,6 +1,12 @@
 import * as SQLite from 'expo-sqlite'
-import type { Account, AccountIconId, AccountRowStyle, ThemeId } from '@everybox/shared'
-import type { MobileThreadItem } from '../data/demoData'
+import type {
+  Account,
+  AccountIconId,
+  AccountRowStyle,
+  CalendarEvent,
+  ThemeId
+} from '@everybox/shared'
+import type { MobileCalendarItem, MobileThreadItem } from '../data/demoData'
 
 export interface StoredAccount extends Account {
   username?: string
@@ -82,7 +88,7 @@ export interface StoredThreadRecord {
 }
 
 const DB_NAME = 'everybox.sqlite'
-const CURRENT_SCHEMA_VERSION = 2
+const CURRENT_SCHEMA_VERSION = 3
 
 let dbInstance: SQLite.SQLiteDatabase | null = null
 
@@ -241,6 +247,36 @@ function runMigrations(db: SQLite.SQLiteDatabase): void {
       try { db.execSync('ALTER TABLE accounts ADD COLUMN graph_delta_links_json TEXT;') } catch {}
       try { db.execSync('ALTER TABLE accounts ADD COLUMN sync_backoff_until INTEGER;') } catch {}
       try { db.execSync("ALTER TABLE messages ADD COLUMN remote_id TEXT NOT NULL DEFAULT '';") } catch {}
+    }
+    if (version < 3) {
+      db.execSync(`
+        CREATE TABLE IF NOT EXISTS calendar_events (
+          id TEXT PRIMARY KEY,
+          account_id TEXT NOT NULL,
+          calendar_id TEXT NOT NULL DEFAULT 'primary',
+          calendar_name TEXT NOT NULL DEFAULT 'Calendar',
+          remote_id TEXT NOT NULL DEFAULT '',
+          title TEXT NOT NULL,
+          description TEXT NOT NULL DEFAULT '',
+          location TEXT NOT NULL DEFAULT '',
+          start_at INTEGER NOT NULL,
+          end_at INTEGER NOT NULL,
+          all_day INTEGER NOT NULL DEFAULT 0,
+          meeting_url TEXT,
+          attendees_json TEXT NOT NULL DEFAULT '[]',
+          source TEXT NOT NULL DEFAULT 'local',
+          updated_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_calendar_events_range ON calendar_events(start_at, end_at);
+
+        CREATE TABLE IF NOT EXISTS calendar_feeds (
+          id TEXT PRIMARY KEY,
+          name TEXT NOT NULL,
+          url TEXT NOT NULL,
+          color TEXT NOT NULL DEFAULT '#3B82F6',
+          last_sync_at INTEGER
+        );
+      `)
     }
     db.execSync(`PRAGMA user_version = ${CURRENT_SCHEMA_VERSION};`)
   })
@@ -837,4 +873,190 @@ export function searchThreadIdsFts(textQuery: string): Set<string> | null {
   } catch {
     return null
   }
+}
+
+export interface StoredCalendarEventRow {
+  id: string
+  accountId: string
+  calendarId: string
+  calendarName: string
+  remoteId: string
+  title: string
+  description: string
+  location: string
+  startAt: number
+  endAt: number
+  allDay: boolean
+  meetingUrl?: string
+  attendees: Array<{ name?: string; email: string }>
+  source: 'google' | 'microsoft' | 'ics' | 'local'
+}
+
+export interface StoredCalendarFeed {
+  id: string
+  name: string
+  url: string
+  color: string
+  lastSyncAt?: number
+}
+
+export function upsertCalendarEvents(events: StoredCalendarEventRow[]): void {
+  if (events.length === 0) return
+  const db = getMobileDb()
+  const now = Date.now()
+  db.withTransactionSync(() => {
+    for (const ev of events) {
+      db.runSync(
+        `INSERT INTO calendar_events (
+          id, account_id, calendar_id, calendar_name, remote_id, title, description,
+          location, start_at, end_at, all_day, meeting_url, attendees_json, source, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          calendar_name = excluded.calendar_name,
+          title = excluded.title,
+          description = excluded.description,
+          location = excluded.location,
+          start_at = excluded.start_at,
+          end_at = excluded.end_at,
+          all_day = excluded.all_day,
+          meeting_url = excluded.meeting_url,
+          attendees_json = excluded.attendees_json,
+          updated_at = excluded.updated_at;`,
+        [
+          ev.id,
+          ev.accountId,
+          ev.calendarId,
+          ev.calendarName,
+          ev.remoteId,
+          ev.title,
+          ev.description || '',
+          ev.location || '',
+          ev.startAt,
+          ev.endAt,
+          ev.allDay ? 1 : 0,
+          ev.meetingUrl ?? null,
+          JSON.stringify(ev.attendees || []),
+          ev.source,
+          now
+        ]
+      )
+    }
+  })
+}
+
+export function deleteCalendarEventById(id: string): void {
+  const db = getMobileDb()
+  db.runSync('DELETE FROM calendar_events WHERE id = ?;', [id])
+}
+
+export function listCalendarFeeds(): StoredCalendarFeed[] {
+  const db = getMobileDb()
+  const rows = db.getAllSync<Record<string, unknown>>(
+    'SELECT * FROM calendar_feeds ORDER BY rowid ASC;'
+  )
+  return rows.map((r) => ({
+    id: String(r.id),
+    name: String(r.name),
+    url: String(r.url),
+    color: String(r.color || '#3B82F6'),
+    lastSyncAt: r.last_sync_at != null ? Number(r.last_sync_at) : undefined
+  }))
+}
+
+export function upsertCalendarFeed(feed: StoredCalendarFeed): void {
+  const db = getMobileDb()
+  db.runSync(
+    `INSERT INTO calendar_feeds (id, name, url, color, last_sync_at)
+     VALUES (?, ?, ?, ?, ?)
+     ON CONFLICT(id) DO UPDATE SET
+       name = excluded.name,
+       url = excluded.url,
+       color = excluded.color,
+       last_sync_at = excluded.last_sync_at;`,
+    [feed.id, feed.name, feed.url, feed.color, feed.lastSyncAt ?? null]
+  )
+}
+
+export function deleteCalendarFeedById(id: string): void {
+  const db = getMobileDb()
+  db.withTransactionSync(() => {
+    db.runSync('DELETE FROM calendar_events WHERE calendar_id = ?;', [id])
+    db.runSync('DELETE FROM calendar_feeds WHERE id = ?;', [id])
+  })
+}
+
+function formatDuration(startAt: number, endAt: number, allDay: boolean): string {
+  if (allDay) return 'All day'
+  const mins = Math.max(15, Math.round((endAt - startAt) / 60_000))
+  if (mins < 60) return `${mins}m`
+  const h = Math.floor(mins / 60)
+  const rem = mins % 60
+  return rem === 0 ? `${h}h` : `${h}h ${rem}m`
+}
+
+export function loadCalendarEventsForUi(accounts: StoredAccount[]): MobileCalendarItem[] {
+  const db = getMobileDb()
+  const accountMap = new Map(accounts.map((a) => [a.id, a]))
+  const feedMap = new Map(listCalendarFeeds().map((f) => [f.id, f]))
+  const now = Date.now()
+  const rangeStart = now - 14 * 86_400_000
+  const rangeEnd = now + 60 * 86_400_000
+
+  const rows = db.getAllSync<Record<string, unknown>>(
+    `SELECT * FROM calendar_events
+     WHERE end_at >= ? AND start_at <= ?
+     ORDER BY all_day DESC, start_at ASC;`,
+    [rangeStart, rangeEnd]
+  )
+
+  return rows.map((r) => {
+    const accountId = String(r.account_id)
+    const acc = accountMap.get(accountId)
+    const feed = feedMap.get(String(r.calendar_id))
+    const startAt = Number(r.start_at)
+    const endAt = Number(r.end_at)
+    const allDay = Boolean(r.all_day)
+    const startDate = new Date(startAt)
+    const endDate = new Date(endAt)
+
+    let attendees: CalendarEvent['attendees'] = []
+    try {
+      attendees = JSON.parse(String(r.attendees_json || '[]')) as CalendarEvent['attendees']
+    } catch {}
+
+    const dowNames = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat']
+    const dayLabel = dowNames[startDate.getDay()] || 'Today'
+
+    return {
+      id: String(r.id),
+      accountId: acc?.id ?? accountId,
+      accountName: acc?.name ?? feed?.name ?? 'Local',
+      accountEmail: acc?.email ?? '',
+      accountColor: acc?.color ?? feed?.color ?? '#3B82F6',
+      accountIcon: acc?.icon ?? 'home',
+      calendarId: String(r.calendar_id || 'primary'),
+      calendarName: String(r.calendar_name || acc?.name || 'Calendar'),
+      remoteId: String(r.remote_id || r.id),
+      title: String(r.title || '(No title)'),
+      description: String(r.description || ''),
+      location: String(r.location || ''),
+      startAt,
+      endAt,
+      allDay,
+      meetingUrl: r.meeting_url ? String(r.meeting_url) : undefined,
+      attendees,
+      status: 'confirmed',
+      source: (String(r.source || 'local') as CalendarEvent['source']),
+      readOnly: String(r.source) === 'ics',
+      dayKey: 'thu',
+      dayLabel,
+      startLabel: allDay
+        ? 'All day'
+        : startDate.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }),
+      endLabel: allDay
+        ? ''
+        : endDate.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }),
+      durationLabel: formatDuration(startAt, endAt, allDay)
+    }
+  })
 }

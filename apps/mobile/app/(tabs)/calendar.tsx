@@ -1,5 +1,14 @@
 import React, { useMemo, useState } from 'react'
-import { Linking, Modal, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native'
+import {
+  Linking,
+  Modal,
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  Text,
+  TextInput,
+  View
+} from 'react-native'
 import { useRouter } from 'expo-router'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import * as Clipboard from 'expo-clipboard'
@@ -11,6 +20,7 @@ import {
   MapPin,
   Plus,
   Settings,
+  Trash2,
   Users,
   Video,
   X
@@ -41,16 +51,58 @@ export default function CombinedCalendarScreen() {
   const insets = useSafeAreaInsets()
 
   const themeId = useMobileStore((s) => s.themeId)
+  const isDemoMode = useMobileStore((s) => s.isDemoMode)
   const accounts = useMobileStore((s) => s.accounts)
   const focusAccountId = useMobileStore((s) => s.focusAccountId)
   const calendarEvents = useMobileStore((s) => s.calendarEvents)
+  const createCalendarEvent = useMobileStore((s) => s.createCalendarEvent)
+  const deleteCalendarEvent = useMobileStore((s) => s.deleteCalendarEvent)
   const showToast = useMobileStore((s) => s.showToast)
 
   const [mode, setMode] = useState<'agenda' | '3day'>('agenda')
   const [merged, setMerged] = useState(true)
   const [selectedEvent, setSelectedEvent] = useState<MergedEvent | null>(null)
+  const [selectedDayOffset, setSelectedDayOffset] = useState(0)
+  const [createOpen, setCreateOpen] = useState(false)
+  const [newTitle, setNewTitle] = useState('')
+  const [newLocation, setNewLocation] = useState('')
+  const [newNotes, setNewNotes] = useState('')
+  const [newWhen, setNewWhen] = useState<'soon' | 'tomorrow' | 'allday'>('soon')
+  const [newDurationMins, setNewDurationMins] = useState<30 | 60 | 120>(60)
 
   const theme = getThemeTokens(themeId)
+  const nowDate = useMemo(() => new Date(), [])
+  const monthHeader = useMemo(() => {
+    if (isDemoMode) return 'Nov 2026'
+    const d = new Date(nowDate.getFullYear(), nowDate.getMonth(), nowDate.getDate() + selectedDayOffset)
+    return d.toLocaleDateString([], { month: 'short', year: 'numeric' })
+  }, [isDemoMode, nowDate, selectedDayOffset])
+
+  const liveWeekDays = useMemo(() => {
+    if (isDemoMode) {
+      return WEEK_DAYS.map((d, idx) => ({ ...d, offset: idx - 3 }))
+    }
+    const dowLetters = ['S', 'M', 'T', 'W', 'T', 'F', 'S']
+    return [-2, -1, 0, 1, 2, 3, 4].map((offset) => {
+      const d = new Date(nowDate.getFullYear(), nowDate.getMonth(), nowDate.getDate() + offset)
+      const dayStart = d.getTime()
+      const dayEnd = dayStart + 86_400_000
+      const colors = Array.from(
+        new Set(
+          calendarEvents
+            .filter((ev) => ev.startAt < dayEnd && ev.endAt > dayStart)
+            .map((ev) => ev.accountColor)
+        )
+      ).slice(0, 3)
+      return {
+        dow: dowLetters[d.getDay()],
+        num: d.getDate(),
+        dots: colors,
+        today: offset === 0,
+        offset
+      }
+    })
+  }, [isDemoMode, nowDate, calendarEvents])
 
   const priorityRank = useMemo(
     () => new Map(accounts.map((a, idx) => [a.id, idx])),
@@ -104,10 +156,84 @@ export default function CombinedCalendarScreen() {
     return Array.from(map.values())
   }, [scopedEvents, merged, priorityRank])
 
-  const allDayEvents = combinedEvents.filter((e) => e.primary.allDay)
-  const thuTimed = combinedEvents.filter((e) => !e.primary.allDay && e.primary.dayKey === 'thu')
-  const friTimed = combinedEvents.filter((e) => !e.primary.allDay && e.primary.dayKey === 'fri')
-  const satTimed = combinedEvents.filter((e) => !e.primary.allDay && e.primary.dayKey === 'sat')
+  const eventsForDayOffset = (offset: number, timedOnly: boolean): MergedEvent[] => {
+    const d = new Date(nowDate.getFullYear(), nowDate.getMonth(), nowDate.getDate() + offset)
+    const start = d.getTime()
+    const end = start + 86_400_000
+    return combinedEvents.filter((e) => {
+      if (timedOnly && e.primary.allDay) return false
+      if (!timedOnly && !e.primary.allDay) return false
+      return e.primary.startAt < end && e.primary.endAt > start
+    })
+  }
+
+  const allDayEvents = isDemoMode
+    ? combinedEvents.filter((e) => e.primary.allDay)
+    : eventsForDayOffset(selectedDayOffset, false)
+  const thuTimed = isDemoMode
+    ? combinedEvents.filter((e) => !e.primary.allDay && e.primary.dayKey === 'thu')
+    : eventsForDayOffset(selectedDayOffset, true)
+  const friTimed = isDemoMode
+    ? combinedEvents.filter((e) => !e.primary.allDay && e.primary.dayKey === 'fri')
+    : eventsForDayOffset(selectedDayOffset + 1, true)
+  const satTimed = isDemoMode
+    ? combinedEvents.filter((e) => !e.primary.allDay && e.primary.dayKey === 'sat')
+    : eventsForDayOffset(selectedDayOffset + 2, true)
+
+  const threeDayCols = useMemo(() => {
+    if (isDemoMode) {
+      return [
+        { label: 'Thu 26', highlight: true, items: thuTimed },
+        { label: 'Fri 27', highlight: false, items: friTimed },
+        { label: 'Sat 28', highlight: false, items: satTimed }
+      ]
+    }
+    return [0, 1, 2].map((delta) => {
+      const off = selectedDayOffset + delta
+      const d = new Date(nowDate.getFullYear(), nowDate.getMonth(), nowDate.getDate() + off)
+      const label = d.toLocaleDateString([], { weekday: 'short', day: 'numeric' })
+      return {
+        label,
+        highlight: off === 0,
+        items: delta === 0 ? thuTimed : delta === 1 ? friTimed : satTimed
+      }
+    })
+  }, [isDemoMode, selectedDayOffset, nowDate, thuTimed, friTimed, satTimed])
+
+  const nowTimeLabel = isDemoMode
+    ? '9:41 AM'
+    : nowDate.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
+
+  const handleSaveNewEvent = async () => {
+    if (!newTitle.trim()) return
+    const now = Date.now()
+    let startAt = now + 3600_000
+    let endAt = startAt + newDurationMins * 60_000
+    let allDay = false
+    if (newWhen === 'tomorrow') {
+      const t = new Date(nowDate.getFullYear(), nowDate.getMonth(), nowDate.getDate() + 1, 9, 0, 0)
+      startAt = t.getTime()
+      endAt = startAt + newDurationMins * 60_000
+    } else if (newWhen === 'allday') {
+      const t = new Date(nowDate.getFullYear(), nowDate.getMonth(), nowDate.getDate() + selectedDayOffset, 0, 0, 0)
+      startAt = t.getTime()
+      endAt = startAt + 86_400_000
+      allDay = true
+    }
+    await createCalendarEvent({
+      accountId: focusAccountId !== 'all' ? focusAccountId : accounts[0]?.id,
+      title: newTitle.trim(),
+      startAt,
+      endAt,
+      allDay,
+      location: newLocation.trim() || undefined,
+      description: newNotes.trim() || undefined
+    })
+    setNewTitle('')
+    setNewLocation('')
+    setNewNotes('')
+    setCreateOpen(false)
+  }
 
   const activeSheetEvent = selectedEvent ?? thuTimed[0] ?? null
 
@@ -139,14 +265,15 @@ export default function CombinedCalendarScreen() {
           <View style={[styles.brandBadge, { backgroundColor: theme.accentSoft }]}>
             <CalendarIcon size={18} color={theme.accentText} strokeWidth={2.2} />
           </View>
-          <Text style={[styles.screenTitle, { color: theme.textPrimary }]}>Nov 2026</Text>
+          <Text style={[styles.screenTitle, { color: theme.textPrimary }]}>{monthHeader}</Text>
         </View>
 
         <View style={styles.topRight}>
           <Pressable
             onPress={() => {
               void Haptics.selectionAsync()
-              showToast('Jumped to Today (Thu, Nov 26)', undefined, 1800)
+              setSelectedDayOffset(0)
+              showToast('Jumped to Today', undefined, 1600)
             }}
             style={[styles.todayPill, { borderColor: theme.borderStrong }]}
           >
@@ -155,7 +282,7 @@ export default function CombinedCalendarScreen() {
           <Pressable
             onPress={() => {
               void Haptics.selectionAsync()
-              showToast('New event sheet ready in Phase 2', undefined, 2000)
+              setCreateOpen(true)
             }}
             accessibilityLabel="Create calendar event"
             style={styles.iconBtn}
@@ -244,38 +371,64 @@ export default function CombinedCalendarScreen() {
           { backgroundColor: theme.bgList, borderBottomColor: theme.borderSubtle }
         ]}
       >
-        {WEEK_DAYS.map((d) => (
-          <View key={d.num} style={styles.dayCol}>
-            <Text
-              style={[
-                styles.dayDow,
-                { color: d.today ? theme.accentText : theme.textMuted }
-              ]}
-            >
-              {d.dow}
-            </Text>
-            <View
-              style={[
-                styles.dayNumCircle,
-                { backgroundColor: d.today ? theme.accentBtn : 'transparent' }
-              ]}
+        {liveWeekDays.map((d) => {
+          const isSelected = !isDemoMode && d.offset === selectedDayOffset
+          const highlight = isDemoMode ? d.today : isSelected || d.today
+          return (
+            <Pressable
+              key={`${d.dow}-${d.num}`}
+              onPress={() => {
+                if (!isDemoMode) {
+                  void Haptics.selectionAsync()
+                  setSelectedDayOffset(d.offset)
+                }
+              }}
+              style={styles.dayCol}
             >
               <Text
                 style={[
-                  styles.dayNumText,
-                  { color: d.today ? theme.onPrimary : theme.textPrimary }
+                  styles.dayDow,
+                  { color: highlight ? theme.accentText : theme.textMuted }
                 ]}
               >
-                {d.num}
+                {d.dow}
               </Text>
-            </View>
-            <View style={styles.dotRow}>
-              {d.dots.map((dot, idx) => (
-                <View key={idx} style={[styles.dot, { backgroundColor: dot }]} />
-              ))}
-            </View>
-          </View>
-        ))}
+              <View
+                style={[
+                  styles.dayNumCircle,
+                  {
+                    backgroundColor: isSelected
+                      ? theme.accentBtn
+                      : d.today
+                        ? isDemoMode
+                          ? theme.accentBtn
+                          : theme.accentSoft
+                        : 'transparent'
+                  }
+                ]}
+              >
+                <Text
+                  style={[
+                    styles.dayNumText,
+                    {
+                      color:
+                        isSelected || (isDemoMode && d.today)
+                          ? theme.onPrimary
+                          : theme.textPrimary
+                    }
+                  ]}
+                >
+                  {d.num}
+                </Text>
+              </View>
+              <View style={styles.dotRow}>
+                {d.dots.map((dot, idx) => (
+                  <View key={idx} style={[styles.dot, { backgroundColor: dot }]} />
+                ))}
+              </View>
+            </Pressable>
+          )
+        })}
       </View>
 
       {/* Pinned All-Day Strip */}
@@ -319,7 +472,7 @@ export default function CombinedCalendarScreen() {
             <View style={styles.nowLine}>
               <View style={[styles.nowDot, { backgroundColor: theme.accent }]} />
               <View style={[styles.nowRule, { backgroundColor: theme.accent }]} />
-              <Text style={[styles.nowLabel, { color: theme.accentText }]}>9:41 AM</Text>
+              <Text style={[styles.nowLabel, { color: theme.accentText }]}>{nowTimeLabel}</Text>
             </View>
 
             {thuTimed.length === 0 ? (
@@ -386,11 +539,7 @@ export default function CombinedCalendarScreen() {
           </>
         ) : (
           <View style={styles.threeDayGrid}>
-            {[
-              { label: 'Thu 26', highlight: true, items: thuTimed },
-              { label: 'Fri 27', highlight: false, items: friTimed },
-              { label: 'Sat 28', highlight: false, items: satTimed }
-            ].map((col) => (
+            {threeDayCols.map((col) => (
               <View
                 key={col.label}
                 style={[styles.threeDayCol, { backgroundColor: theme.bgList }]}
@@ -590,6 +739,169 @@ export default function CombinedCalendarScreen() {
                 </Pressable>
               </View>
             )}
+            {!isDemoMode && selectedEvent && (
+              <Pressable
+                onPress={() => {
+                  deleteCalendarEvent(selectedEvent.primary.id)
+                  setSelectedEvent(null)
+                }}
+                style={[
+                  styles.joinBtn,
+                  { backgroundColor: theme.dangerSoft, marginTop: 14, flex: 0 }
+                ]}
+              >
+                <Trash2 size={16} color={theme.danger} />
+                <Text style={[styles.joinBtnText, { color: theme.danger }]}>Delete Event</Text>
+              </Pressable>
+            )}
+          </Pressable>
+        </Pressable>
+      </Modal>
+
+      {/* Create Event Modal */}
+      <Modal
+        visible={createOpen}
+        transparent
+        animationType="slide"
+        onRequestClose={() => setCreateOpen(false)}
+      >
+        <Pressable style={styles.modalScrim} onPress={() => setCreateOpen(false)}>
+          <Pressable
+            onPress={(e) => e.stopPropagation()}
+            style={[
+              styles.modalSheet,
+              {
+                backgroundColor: theme.bgElevated,
+                borderTopColor: theme.accent,
+                paddingBottom: Math.max(20, insets.bottom + 14),
+                gap: 12
+              }
+            ]}
+          >
+            <View style={styles.modalHeader}>
+              <Text style={[styles.modalTitle, { color: theme.textPrimary }]}>New Event</Text>
+              <Pressable onPress={() => setCreateOpen(false)} style={styles.iconBtn}>
+                <X size={20} color={theme.textSecondary} />
+              </Pressable>
+            </View>
+
+            <TextInput
+              value={newTitle}
+              onChangeText={setNewTitle}
+              placeholder="Event title"
+              placeholderTextColor={theme.textMuted}
+              style={{
+                height: 44,
+                borderRadius: 10,
+                borderWidth: 1,
+                borderColor: theme.borderStrong,
+                backgroundColor: theme.bgMain,
+                color: theme.textPrimary,
+                paddingHorizontal: 12,
+                fontSize: 15
+              }}
+            />
+
+            <View style={{ flexDirection: 'row', gap: 8 }}>
+              {(
+                [
+                  { id: 'soon', label: 'In 1 hour' },
+                  { id: 'tomorrow', label: 'Tomorrow 9 AM' },
+                  { id: 'allday', label: 'All day' }
+                ] as const
+              ).map((opt) => (
+                <Pressable
+                  key={opt.id}
+                  onPress={() => setNewWhen(opt.id)}
+                  style={{
+                    flex: 1,
+                    paddingVertical: 9,
+                    borderRadius: 10,
+                    alignItems: 'center',
+                    backgroundColor: newWhen === opt.id ? theme.accentSoft : theme.bgMain
+                  }}
+                >
+                  <Text
+                    style={{
+                      fontSize: 12.5,
+                      fontWeight: '700',
+                      color: newWhen === opt.id ? theme.accentText : theme.textSecondary
+                    }}
+                  >
+                    {opt.label}
+                  </Text>
+                </Pressable>
+              ))}
+            </View>
+
+            {newWhen !== 'allday' && (
+              <View style={{ flexDirection: 'row', gap: 8 }}>
+                {([30, 60, 120] as const).map((mins) => (
+                  <Pressable
+                    key={mins}
+                    onPress={() => setNewDurationMins(mins)}
+                    style={{
+                      flex: 1,
+                      paddingVertical: 8,
+                      borderRadius: 10,
+                      alignItems: 'center',
+                      backgroundColor: newDurationMins === mins ? theme.accentSoft : theme.bgMain
+                    }}
+                  >
+                    <Text
+                      style={{
+                        fontSize: 12.5,
+                        fontWeight: '700',
+                        color: newDurationMins === mins ? theme.accentText : theme.textSecondary
+                      }}
+                    >
+                      {mins === 30 ? '30 min' : mins === 60 ? '1 hour' : '2 hours'}
+                    </Text>
+                  </Pressable>
+                ))}
+              </View>
+            )}
+
+            <TextInput
+              value={newLocation}
+              onChangeText={setNewLocation}
+              placeholder="Location or video meeting link (optional)"
+              placeholderTextColor={theme.textMuted}
+              style={{
+                height: 44,
+                borderRadius: 10,
+                borderWidth: 1,
+                borderColor: theme.borderStrong,
+                backgroundColor: theme.bgMain,
+                color: theme.textPrimary,
+                paddingHorizontal: 12,
+                fontSize: 14
+              }}
+            />
+
+            <TextInput
+              value={newNotes}
+              onChangeText={setNewNotes}
+              placeholder="Notes (optional)"
+              placeholderTextColor={theme.textMuted}
+              style={{
+                height: 44,
+                borderRadius: 10,
+                borderWidth: 1,
+                borderColor: theme.borderStrong,
+                backgroundColor: theme.bgMain,
+                color: theme.textPrimary,
+                paddingHorizontal: 12,
+                fontSize: 14
+              }}
+            />
+
+            <Pressable
+              onPress={() => void handleSaveNewEvent()}
+              style={[styles.joinBtn, { backgroundColor: theme.accentBtn, flex: 0 }]}
+            >
+              <Text style={[styles.joinBtnText, { color: theme.onPrimary }]}>Save Event</Text>
+            </Pressable>
           </Pressable>
         </Pressable>
       </Modal>

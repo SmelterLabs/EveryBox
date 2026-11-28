@@ -60,8 +60,28 @@ class EveryBoxMailNativeModule : Module() {
         "platform" to "android",
         "sdkInt" to Build.VERSION.SDK_INT,
         "ready" to true,
-        "capabilities" to listOf("keystore-tink-aead", "imap-angus", "smtp-angus", "notifications-2fa")
+        "capabilities" to listOf(
+          "keystore-tink-aead",
+          "imap-angus",
+          "smtp-angus",
+          "notifications-2fa",
+          "workmanager-sync"
+        )
       )
+    }
+
+    AsyncFunction("configureBackgroundSync") { enabled: Boolean, intervalMinutes: Int, accountsJson: String ->
+      val ctx = appContext.reactContext
+        ?: throw IllegalStateException("React context unavailable for WorkManager")
+      BackgroundSyncWorker.configure(ctx, enabled, intervalMinutes, accountsJson)
+      true
+    }
+
+    AsyncFunction("triggerBackgroundSyncNow") {
+      val ctx = appContext.reactContext
+        ?: throw IllegalStateException("React context unavailable for WorkManager")
+      BackgroundSyncWorker.triggerNow(ctx)
+      true
     }
 
     AsyncFunction("ensureNotificationChannels") {
