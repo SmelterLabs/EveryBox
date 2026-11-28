@@ -6,6 +6,7 @@ import * as Haptics from 'expo-haptics'
 import { Search as SearchIcon, Trash2, X } from 'lucide-react-native'
 import { getThemeTokens, parseSearchQuery } from '@everybox/shared'
 import { useMobileStore } from '../../src/store/useMobileStore'
+import { searchThreadIdsFts } from '../../src/db/mobileDatabase'
 import { AccountBadge } from '../../src/components/AccountBadge'
 
 const EXAMPLE_QUERIES = ['pdf from maya', 'is:unread', 'from:devon', 'code']
@@ -15,6 +16,7 @@ export default function SearchScreen() {
   const insets = useSafeAreaInsets()
 
   const themeId = useMobileStore((s) => s.themeId)
+  const isDemoMode = useMobileStore((s) => s.isDemoMode)
   const accounts = useMobileStore((s) => s.accounts)
   const focusAccountId = useMobileStore((s) => s.focusAccountId)
   const threads = useMobileStore((s) => s.threads)
@@ -27,6 +29,11 @@ export default function SearchScreen() {
   const activeAccount = accounts.find((a) => a.id === focusAccountId)
 
   const parsed = useMemo(() => parseSearchQuery(query), [query])
+
+  const ftsHits = useMemo(() => {
+    if (isDemoMode || !parsed.textQuery) return null
+    return searchThreadIdsFts(parsed.textQuery)
+  }, [isDemoMode, parsed.textQuery])
 
   const results = useMemo(() => {
     return threads.filter((t) => {
@@ -43,12 +50,16 @@ export default function SearchScreen() {
         if (!hay.includes(parsed.from.toLowerCase())) return false
       }
       if (parsed.textQuery) {
-        const hay = `${t.latestFrom.name} ${t.latestFrom.email} ${t.subject} ${t.snippet} ${t.signInCode ?? ''}`.toLowerCase()
-        if (!hay.includes(parsed.textQuery.toLowerCase())) return false
+        if (ftsHits !== null) {
+          if (!ftsHits.has(t.id)) return false
+        } else {
+          const hay = `${t.latestFrom.name} ${t.latestFrom.email} ${t.subject} ${t.snippet} ${t.signInCode ?? ''}`.toLowerCase()
+          if (!hay.includes(parsed.textQuery.toLowerCase())) return false
+        }
       }
       return true
     })
-  }, [threads, parsed, includeTrash, searchAllAccounts, focusAccountId])
+  }, [threads, parsed, ftsHits, includeTrash, searchAllAccounts, focusAccountId])
 
   return (
     <View style={[styles.container, { backgroundColor: theme.bgMain }]}>

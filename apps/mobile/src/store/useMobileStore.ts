@@ -1,5 +1,11 @@
 import { create } from 'zustand'
-import type { Account, AccountRowStyle, InboxCategory, ThemeId } from '@everybox/shared'
+import type {
+  Account,
+  AccountIconId,
+  AccountRowStyle,
+  InboxCategory,
+  ThemeId
+} from '@everybox/shared'
 import {
   DEMO_ACCOUNTS,
   DEMO_CALENDAR_EVENTS,
@@ -7,6 +13,28 @@ import {
   type MobileCalendarItem,
   type MobileThreadItem
 } from '../data/demoData'
+import {
+  deleteSecret,
+  setSecret,
+  testImapConnection
+} from '../../modules/everybox-mail-native/src'
+import {
+  cancelQueuedMutation,
+  deleteAccountById,
+  enqueueSendEmail,
+  enqueueThreadMutation,
+  listAccounts,
+  loadSavedPreferences,
+  loadThreadsForUi,
+  setKvSetting,
+  upsertAccount,
+  type StoredAccount
+} from '../db/mobileDatabase'
+import {
+  secretKeyForAccount,
+  syncAllAccounts,
+  syncSingleAccount
+} from '../sync/syncCoordinator'
 
 export interface UndoToastState {
   id: number
@@ -15,7 +43,24 @@ export interface UndoToastState {
   onUndo?: () => void
 }
 
+export interface ConnectImapInput {
+  name: string
+  email: string
+  username?: string
+  password: string
+  color: string
+  icon: AccountIconId
+  imapHost: string
+  imapPort: number
+  imapSecure: boolean
+  smtpHost: string
+  smtpPort: number
+  smtpSecure: boolean
+}
+
 interface MobileAppState {
+  initialized: boolean
+  isDemoMode: boolean
   themeId: ThemeId
   rowStyle: AccountRowStyle
   focusAccountId: string | 'all'
@@ -26,10 +71,14 @@ interface MobileAppState {
   isSyncing: boolean
   toast: UndoToastState | null
 
+  initApp: () => void
+  reloadFromDb: () => void
   setThemeId: (id: ThemeId) => void
   setRowStyle: (style: AccountRowStyle) => void
   selectFocusAccount: (id: string | 'all') => void
   setCategory: (category: InboxCategory) => void
+  connectImapAccount: (input: ConnectImapInput) => Promise<void>
+  removeAccount: (accountId: string) => Promise<void>
   markThreadRead: (threadId: string, isRead: boolean) => void
   toggleStarThread: (threadId: string) => void
   archiveThread: (threadId: string) => void
@@ -45,13 +94,34 @@ interface MobileAppState {
   showToast: (message: string, onUndo?: () => void, durationMs?: number) => void
   dismissToast: () => void
   triggerUndo: () => void
-  triggerSync: () => void
+  triggerSync: () => Promise<void>
 }
 
 let toastSeq = 1
 let toastTimeout: ReturnType<typeof setTimeout> | null = null
+const pendingFlushTimers = new Map<string, ReturnType<typeof setTimeout>>()
+
+function scheduleBackgroundFlush(key: string, delayMs: number, fn: () => void): void {
+  const existing = pendingFlushTimers.get(key)
+  if (existing) clearTimeout(existing)
+  const timer = setTimeout(() => {
+    pendingFlushTimers.delete(key)
+    fn()
+  }, delayMs)
+  pendingFlushTimers.set(key, timer)
+}
+
+function cancelBackgroundFlush(key: string): void {
+  const existing = pendingFlushTimers.get(key)
+  if (existing) {
+    clearTimeout(existing)
+    pendingFlushTimers.delete(key)
+  }
+}
 
 export const useMobileStore = create<MobileAppState>((set, get) => ({
+  initialized: false,
+  isDemoMode: true,
   themeId: 'dark',
   rowStyle: 'gradient',
   focusAccountId: 'all',
@@ -62,8 +132,85 @@ export const useMobileStore = create<MobileAppState>((set, get) => ({
   isSyncing: false,
   toast: null,
 
-  setThemeId: (themeId) => set({ themeId }),
-  setRowStyle: (rowStyle) => set({ rowStyle }),
+  initApp: () => {
+    if (get().initialized) return
+    try {
+      const prefs = loadSavedPreferences()
+      const storedAccounts = listAccounts()
+      if (storedAccounts.length > 0) {
+        const storedThreads = loadThreadsForUi(storedAccounts)
+        set({
+          initialized: true,
+          isDemoMode: false,
+          themeId: prefs.themeId,
+          rowStyle: prefs.rowStyle,
+          accounts: storedAccounts,
+          threads: storedThreads,
+          calendarEvents: []
+        })
+        void get().triggerSync()
+      } else {
+        set({
+          initialized: true,
+          isDemoMode: true,
+          themeId: prefs.themeId,
+          rowStyle: prefs.rowStyle,
+          accounts: DEMO_ACCOUNTS,
+          threads: DEMO_THREADS,
+          calendarEvents: DEMO_CALENDAR_EVENTS
+        })
+      }
+    } catch {
+      set({ initialized: true })
+    }
+  },
+
+  reloadFromDb: () => {
+    try {
+      const storedAccounts = listAccounts()
+      if (storedAccounts.length > 0) {
+        const storedThreads = loadThreadsForUi(storedAccounts)
+        set((state) => ({
+          isDemoMode: false,
+          accounts: storedAccounts,
+          threads: storedThreads,
+          focusAccountId:
+            state.focusAccountId === 'all' ||
+            storedAccounts.some((a) => a.id === state.focusAccountId)
+              ? state.focusAccountId
+              : 'all'
+        }))
+      } else {
+        set({
+          isDemoMode: true,
+          focusAccountId: 'all',
+          accounts: DEMO_ACCOUNTS,
+          threads: DEMO_THREADS,
+          calendarEvents: DEMO_CALENDAR_EVENTS
+        })
+      }
+    } catch {
+      // Ignore DB reload errors
+    }
+  },
+
+  setThemeId: (themeId) => {
+    set({ themeId })
+    try {
+      setKvSetting('themeId', themeId)
+    } catch {
+      // Ignore persistence error
+    }
+  },
+
+  setRowStyle: (rowStyle) => {
+    set({ rowStyle })
+    try {
+      setKvSetting('rowStyle', rowStyle)
+    } catch {
+      // Ignore persistence error
+    }
+  },
 
   selectFocusAccount: (id) =>
     set((state) => ({
@@ -72,28 +219,141 @@ export const useMobileStore = create<MobileAppState>((set, get) => ({
 
   setCategory: (category) => set({ category }),
 
-  markThreadRead: (threadId, isRead) =>
+  connectImapAccount: async (input) => {
+    const email = input.email.trim().toLowerCase()
+    const username = (input.username || email).trim()
+    const testRes = await testImapConnection({
+      email,
+      username,
+      password: input.password,
+      imapHost: input.imapHost.trim(),
+      imapPort: input.imapPort,
+      imapSecure: input.imapSecure,
+      smtpHost: input.smtpHost.trim(),
+      smtpPort: input.smtpPort,
+      smtpSecure: input.smtpSecure
+    })
+
+    const accountId = `acc-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`
+    await setSecret(secretKeyForAccount(accountId), input.password)
+
+    const newAccount: StoredAccount = {
+      id: accountId,
+      provider: 'imap',
+      name: input.name.trim() || email.split('@')[0],
+      email,
+      username,
+      color: input.color,
+      icon: input.icon,
+      signatureHtml: '',
+      isEnabled: true,
+      imapHost: input.imapHost.trim(),
+      imapPort: input.imapPort,
+      imapSecure: input.imapSecure,
+      smtpHost: input.smtpHost.trim(),
+      smtpPort: input.smtpPort,
+      smtpSecure: input.smtpSecure,
+      specialFoldersJson: JSON.stringify(testRes.specialFolders || { inbox: 'INBOX' }),
+      calendarEnabled: true,
+      syncStatus: 'syncing'
+    }
+
+    upsertAccount(newAccount)
+    get().reloadFromDb()
+
+    set({ isSyncing: true })
+    try {
+      await syncSingleAccount(newAccount)
+      get().reloadFromDb()
+      get().showToast(`Connected ${newAccount.name}`, undefined, 2600)
+    } finally {
+      set({ isSyncing: false })
+    }
+  },
+
+  removeAccount: async (accountId) => {
+    try {
+      await deleteSecret(secretKeyForAccount(accountId))
+    } catch {
+      // Non-fatal if secret already absent
+    }
+    deleteAccountById(accountId)
+    get().reloadFromDb()
+    get().showToast('Account removed', undefined, 2200)
+  },
+
+  markThreadRead: (threadId, isRead) => {
+    const prev = get().threads.find((t) => t.id === threadId)
+    if (!prev) return
     set((state) => ({
       threads: state.threads.map((t) => (t.id === threadId ? { ...t, isRead } : t))
-    })),
+    }))
+    if (!get().isDemoMode) {
+      enqueueThreadMutation({
+        accountId: prev.accountId,
+        threadId,
+        action: isRead ? 'read' : 'unread'
+      })
+      scheduleBackgroundFlush(`read:${threadId}`, 1500, () => {
+        void get().triggerSync()
+      })
+    }
+  },
 
-  toggleStarThread: (threadId) =>
+  toggleStarThread: (threadId) => {
+    const prev = get().threads.find((t) => t.id === threadId)
+    if (!prev) return
+    const nextStarred = !prev.isStarred
     set((state) => ({
-      threads: state.threads.map((t) => (t.id === threadId ? { ...t, isStarred: !t.isStarred } : t))
-    })),
+      threads: state.threads.map((t) =>
+        t.id === threadId ? { ...t, isStarred: nextStarred } : t
+      )
+    }))
+    if (!get().isDemoMode) {
+      enqueueThreadMutation({
+        accountId: prev.accountId,
+        threadId,
+        action: nextStarred ? 'star' : 'unstar'
+      })
+      scheduleBackgroundFlush(`star:${threadId}`, 1500, () => {
+        void get().triggerSync()
+      })
+    }
+  },
 
   archiveThread: (threadId) => {
     const prev = get().threads.find((t) => t.id === threadId)
     if (!prev) return
     const prevRole = prev.folderRole
     set((state) => ({
-      threads: state.threads.map((t) => (t.id === threadId ? { ...t, folderRole: 'archive' } : t))
+      threads: state.threads.map((t) =>
+        t.id === threadId ? { ...t, folderRole: 'archive' } : t
+      )
     }))
+
+    let queueId: string | null = null
+    if (!get().isDemoMode) {
+      queueId = enqueueThreadMutation({
+        accountId: prev.accountId,
+        threadId,
+        action: 'archive'
+      })
+      scheduleBackgroundFlush(`mut:${queueId}`, 5200, () => {
+        void get().triggerSync()
+      })
+    }
+
     get().showToast(
       `Archived "${prev.subject.slice(0, 26)}${prev.subject.length > 26 ? '…' : ''}"`,
       () => {
+        if (queueId) {
+          cancelBackgroundFlush(`mut:${queueId}`)
+          cancelQueuedMutation(queueId, threadId, { folderRole: prevRole })
+        }
         set((state) => ({
-          threads: state.threads.map((t) => (t.id === threadId ? { ...t, folderRole: prevRole } : t))
+          threads: state.threads.map((t) =>
+            t.id === threadId ? { ...t, folderRole: prevRole } : t
+          )
         }))
       },
       5000
@@ -107,11 +367,30 @@ export const useMobileStore = create<MobileAppState>((set, get) => ({
     set((state) => ({
       threads: state.threads.map((t) => (t.id === threadId ? { ...t, folderRole: 'trash' } : t))
     }))
+
+    let queueId: string | null = null
+    if (!get().isDemoMode) {
+      queueId = enqueueThreadMutation({
+        accountId: prev.accountId,
+        threadId,
+        action: 'trash'
+      })
+      scheduleBackgroundFlush(`mut:${queueId}`, 5200, () => {
+        void get().triggerSync()
+      })
+    }
+
     get().showToast(
-      `Moved to Trash`,
+      'Moved to Trash',
       () => {
+        if (queueId) {
+          cancelBackgroundFlush(`mut:${queueId}`)
+          cancelQueuedMutation(queueId, threadId, { folderRole: prevRole })
+        }
         set((state) => ({
-          threads: state.threads.map((t) => (t.id === threadId ? { ...t, folderRole: prevRole } : t))
+          threads: state.threads.map((t) =>
+            t.id === threadId ? { ...t, folderRole: prevRole } : t
+          )
         }))
       },
       5000
@@ -124,6 +403,9 @@ export const useMobileStore = create<MobileAppState>((set, get) => ({
     if (!prev || !trimmed) return
     const snapshot = { ...prev, messages: [...prev.messages] }
     const newMsgId = `m-sent-${Date.now()}`
+    const senderAcc = get().accounts.find((a) => a.id === prev.accountId)
+    const fromName = senderAcc?.name || 'You'
+
     set((state) => ({
       threads: state.threads.map((t) =>
         t.id === threadId
@@ -139,9 +421,9 @@ export const useMobileStore = create<MobileAppState>((set, get) => ({
                 ...t.messages,
                 {
                   id: newMsgId,
-                  fromName: 'Alex Rivera',
+                  fromName,
                   fromEmail: t.accountEmail,
-                  initials: 'AR',
+                  initials: fromName.slice(0, 2).toUpperCase(),
                   toLabel: `to ${recipientName}`,
                   timeLabel: 'Just now',
                   dateLabel: 'Today',
@@ -154,9 +436,28 @@ export const useMobileStore = create<MobileAppState>((set, get) => ({
           : t
       )
     }))
+
+    const sendKey = `send-reply-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
+    if (!get().isDemoMode) {
+      // Independent per-send timer so rapid-fire sends never cancel each other
+      scheduleBackgroundFlush(sendKey, 5000, () => {
+        enqueueSendEmail({
+          accountId: prev.accountId,
+          to: [prev.latestFrom.email],
+          subject: prev.subject.toLowerCase().startsWith('re:')
+            ? prev.subject
+            : `Re: ${prev.subject}`,
+          bodyText: trimmed,
+          threadId: prev.id
+        })
+        void get().triggerSync()
+      })
+    }
+
     get().showToast(
       `Sending reply to ${recipientName}…`,
       () => {
+        cancelBackgroundFlush(sendKey)
         set((state) => ({
           threads: state.threads.map((t) => (t.id === threadId ? snapshot : t))
         }))
@@ -165,11 +466,36 @@ export const useMobileStore = create<MobileAppState>((set, get) => ({
     )
   },
 
-  sendComposedEmailWithUndo: ({ to, scheduledLabel }) => {
+  sendComposedEmailWithUndo: ({ accountId, to, subject, body, scheduledLabel }) => {
     const label = scheduledLabel
       ? `Scheduled for ${scheduledLabel}`
       : `Sending to ${to || 'recipient'}…`
-    get().showToast(label, () => {}, 5000)
+
+    const sendKey = `send-compose-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
+    const recipients = to
+      .split(/[,;\s]+/)
+      .map((s) => s.trim())
+      .filter((s) => s.includes('@'))
+
+    if (!get().isDemoMode && !scheduledLabel && recipients.length > 0) {
+      scheduleBackgroundFlush(sendKey, 5000, () => {
+        enqueueSendEmail({
+          accountId,
+          to: recipients,
+          subject: subject || '(No subject)',
+          bodyText: body
+        })
+        void get().triggerSync()
+      })
+    }
+
+    get().showToast(
+      label,
+      () => {
+        cancelBackgroundFlush(sendKey)
+      },
+      5000
+    )
   },
 
   showToast: (message, onUndo, durationMs = 5000) => {
@@ -193,12 +519,35 @@ export const useMobileStore = create<MobileAppState>((set, get) => ({
     current?.onUndo?.()
   },
 
-  triggerSync: () => {
+  triggerSync: async () => {
     if (get().isSyncing) return
+    if (get().isDemoMode) {
+      set({ isSyncing: true })
+      setTimeout(() => {
+        set({ isSyncing: false })
+        get().showToast(`All ${get().accounts.length} demo accounts up to date`, undefined, 2200)
+      }, 500)
+      return
+    }
+
     set({ isSyncing: true })
-    setTimeout(() => {
+    try {
+      const res = await syncAllAccounts()
+      get().reloadFromDb()
+      if (res.errors.length > 0) {
+        get().showToast(`Sync issue: ${res.errors[0]}`, undefined, 3600)
+      } else {
+        get().showToast(
+          `Synced ${res.accountCount} account${res.accountCount === 1 ? '' : 's'}`,
+          undefined,
+          2000
+        )
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      get().showToast(`Sync failed: ${msg}`, undefined, 3600)
+    } finally {
       set({ isSyncing: false })
-      get().showToast('All 3 accounts up to date', undefined, 2400)
-    }, 650)
+    }
   }
 }))
