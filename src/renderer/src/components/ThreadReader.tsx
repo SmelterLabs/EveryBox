@@ -1017,6 +1017,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
                   }
                 })
                 setLocalPreDraft(null)
+                await window.glassmail.setSenderPreference(sender, 'no_autodraft', true)
                 await window.glassmail.deletePreDraft(selectedThread.id)
                 const purged = await window.glassmail.deletePreDraftsBySender(sender)
                 await refreshAll()
