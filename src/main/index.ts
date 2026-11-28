@@ -15,6 +15,7 @@ import {
   sendOrSaveOutlookComMessage
 } from './mail/outlook-com-sync'
 import { SyncManager } from './mail/sync-manager'
+import { harvestContacts } from './mail/contact-harvester'
 import { CalendarManager } from './calendar/calendar-manager'
 import { detectLocalAI } from './ai/provider'
 import { DECISION_SECRET_KEYS, readDecisionApiKeys, testDecisionProvider } from './ai/decisions'
@@ -797,6 +798,10 @@ function registerIpc(): void {
   })
   ipcMain.handle('mail:search-contacts', (_, query: string, limit?: number) =>
     db.searchContacts(query, limit)
+  )
+  ipcMain.handle('mail:contact-count', () => db.getContactCount())
+  ipcMain.handle('mail:harvest-contacts', async (_, accountId?: string) =>
+    harvestContacts(db, secrets, accountId)
   )
 
   ipcMain.handle('mail:sync-all', async () => {
