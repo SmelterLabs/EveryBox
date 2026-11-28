@@ -43,6 +43,7 @@ export interface MobileThreadItem {
     dateLabel: string
     snippet: string
     body: string
+    bodyHtml?: string
     isSelf?: boolean
     attachment?: { filename: string; sizeLabel: string }
   }>

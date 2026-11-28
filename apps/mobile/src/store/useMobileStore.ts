@@ -15,9 +15,16 @@ import {
 } from '../data/demoData'
 import {
   deleteSecret,
+  ensureNotificationChannels,
   setSecret,
   testImapConnection
 } from '../../modules/everybox-mail-native/src'
+import {
+  oauthSecretKey,
+  saveOAuthTokens,
+  signInWithGooglePkce,
+  signInWithMicrosoftPkce
+} from '../sync/oauthClients'
 import {
   cancelQueuedMutation,
   deleteAccountById,
@@ -58,6 +65,14 @@ export interface ConnectImapInput {
   smtpSecure: boolean
 }
 
+export interface ConnectOAuthInput {
+  provider: 'gmail' | 'microsoft'
+  clientId: string
+  name?: string
+  color: string
+  icon: AccountIconId
+}
+
 interface MobileAppState {
   initialized: boolean
   isDemoMode: boolean
@@ -78,6 +93,7 @@ interface MobileAppState {
   selectFocusAccount: (id: string | 'all') => void
   setCategory: (category: InboxCategory) => void
   connectImapAccount: (input: ConnectImapInput) => Promise<void>
+  connectOAuthAccount: (input: ConnectOAuthInput) => Promise<void>
   removeAccount: (accountId: string) => Promise<void>
   markThreadRead: (threadId: string, isRead: boolean) => void
   toggleStarThread: (threadId: string) => void
@@ -134,6 +150,7 @@ export const useMobileStore = create<MobileAppState>((set, get) => ({
 
   initApp: () => {
     if (get().initialized) return
+    void ensureNotificationChannels()
     try {
       const prefs = loadSavedPreferences()
       const storedAccounts = listAccounts()
@@ -271,9 +288,48 @@ export const useMobileStore = create<MobileAppState>((set, get) => ({
     }
   },
 
+  connectOAuthAccount: async (input) => {
+    const tokens =
+      input.provider === 'gmail'
+        ? await signInWithGooglePkce(input.clientId)
+        : await signInWithMicrosoftPkce(input.clientId)
+
+    const email = tokens.email || `${input.provider}@user`
+    const accountId = `acc-${input.provider}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
+    await saveOAuthTokens(accountId, tokens)
+
+    const newAccount: StoredAccount = {
+      id: accountId,
+      provider: input.provider,
+      name: input.name?.trim() || tokens.displayName || email.split('@')[0],
+      email,
+      color: input.color,
+      icon: input.icon,
+      signatureHtml: '',
+      isEnabled: true,
+      oauthClientId: input.clientId.trim(),
+      calendarEnabled: true,
+      syncStatus: 'syncing'
+    }
+
+    upsertAccount(newAccount)
+    get().reloadFromDb()
+
+    set({ isSyncing: true })
+    try {
+      await syncSingleAccount(newAccount)
+      get().reloadFromDb()
+      get().showToast(`Connected ${newAccount.name}`, undefined, 2600)
+    } finally {
+      set({ isSyncing: false })
+    }
+  },
+
   removeAccount: async (accountId) => {
     try {
       await deleteSecret(secretKeyForAccount(accountId))
+      await deleteSecret(oauthSecretKey('gmail', accountId))
+      await deleteSecret(oauthSecretKey('microsoft', accountId))
     } catch {
       // Non-fatal if secret already absent
     }

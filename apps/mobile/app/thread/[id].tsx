@@ -11,12 +11,14 @@ import {
 } from 'react-native'
 import { useLocalSearchParams, useRouter } from 'expo-router'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
+import * as Clipboard from 'expo-clipboard'
 import * as Haptics from 'expo-haptics'
 import {
   Archive,
   ArrowLeft,
   ChevronDown,
   ChevronRight,
+  Copy,
   Forward,
   Paperclip,
   Reply,
@@ -31,6 +33,7 @@ import { getThemeTokens } from '@everybox/shared'
 import { useMobileStore } from '../../src/store/useMobileStore'
 import type { VoiceToneKey } from '../../src/data/demoData'
 import { AccountBadge } from '../../src/components/AccountBadge'
+import { SandboxedEmailView } from '../../src/components/SandboxedEmailView'
 import { UndoFuseSnackbar } from '../../src/components/UndoFuseSnackbar'
 
 const VOICE_OPTIONS: { key: VoiceToneKey; label: string }[] = [
@@ -50,6 +53,7 @@ export default function ThreadReaderScreen() {
   const archiveThread = useMobileStore((s) => s.archiveThread)
   const trashThread = useMobileStore((s) => s.trashThread)
   const sendReplyWithUndo = useMobileStore((s) => s.sendReplyWithUndo)
+  const showToast = useMobileStore((s) => s.showToast)
 
   const theme = getThemeTokens(themeId)
   const thread = threads.find((t) => t.id === id) ?? threads[0]
@@ -200,6 +204,38 @@ export default function ThreadReaderScreen() {
           )}
         </View>
 
+        {/* 1-Tap Sign-In / 2FA Code Banner */}
+        {thread.signInCode && (
+          <Pressable
+            onPress={async () => {
+              await Clipboard.setStringAsync((thread.signInCode || '').replace(/\s+/g, ''))
+              void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success)
+              showToast(`Copied sign-in code ${thread.signInCode}`, undefined, 2200)
+            }}
+            style={[
+              styles.metaPill,
+              {
+                marginTop: 12,
+                paddingVertical: 10,
+                paddingHorizontal: 14,
+                borderRadius: 12,
+                backgroundColor: theme.accentSoft,
+                justifyContent: 'space-between'
+              }
+            ]}
+          >
+            <Text style={{ color: theme.accentText, fontSize: 13, fontWeight: '700' }}>
+              Sign-in code: {thread.signInCode}
+            </Text>
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}>
+              <Copy size={14} color={theme.accentText} />
+              <Text style={{ color: theme.accentText, fontSize: 12.5, fontWeight: '700' }}>
+                Copy
+              </Text>
+            </View>
+          </Pressable>
+        )}
+
         {/* Collapsible Message Stack */}
         {thread.messages.map((m, idx) => {
           const isLatest = idx === thread.messages.length - 1
@@ -266,7 +302,11 @@ export default function ThreadReaderScreen() {
                 <Text style={[styles.timeText, { color: theme.textMuted }]}>{m.timeLabel}</Text>
               </Pressable>
 
-              <Text style={[styles.bodyText, { color: theme.textPrimary }]}>{m.body}</Text>
+              {m.bodyHtml && m.bodyHtml.trim().length > 0 ? (
+                <SandboxedEmailView html={m.bodyHtml} themeId={themeId} />
+              ) : (
+                <Text style={[styles.bodyText, { color: theme.textPrimary }]}>{m.body}</Text>
+              )}
 
               {m.attachment && (
                 <View style={[styles.attChip, { backgroundColor: theme.bgElevated }]}>

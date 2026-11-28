@@ -52,6 +52,8 @@ export default function SettingsScreen() {
       MAIL_PROVIDER_PRESETS.filter((p) =>
         [
           'gmail-imap',
+          'gmail-oauth',
+          'microsoft-365',
           'icloud',
           'fastmail',
           'yahoo',
@@ -224,11 +226,7 @@ export default function SettingsScreen() {
               key={preset.id}
               onPress={() => {
                 void Haptics.selectionAsync()
-                if (preset.provider === 'imap') {
-                  router.push({ pathname: '/add-account', params: { presetId: preset.id } })
-                } else {
-                  showToast(`${preset.name} OAuth coming next — use IMAP preset now`, undefined, 2600)
-                }
+                router.push({ pathname: '/add-account', params: { presetId: preset.id } })
               }}
               style={[
                 styles.presetRow,

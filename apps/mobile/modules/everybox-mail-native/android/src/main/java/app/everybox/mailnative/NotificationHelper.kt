@@ -1,0 +1,139 @@
+package app.everybox.mailnative
+
+import android.Manifest
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
+import androidx.core.content.ContextCompat
+
+internal class NotificationHelper(context: Context) {
+  private val appContext = context.applicationContext
+
+  fun ensureChannels() {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+    val nm = appContext.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+
+    val people = NotificationChannel(
+      CHANNEL_PEOPLE,
+      "People Mail",
+      NotificationManager.IMPORTANCE_HIGH
+    ).apply {
+      description = "Direct conversations from real people"
+    }
+
+    val otp = NotificationChannel(
+      CHANNEL_2FA,
+      "Sign-In & 2FA Codes",
+      NotificationManager.IMPORTANCE_HIGH
+    ).apply {
+      description = "Verification codes with 1-tap copy"
+    }
+
+    val updates = NotificationChannel(
+      CHANNEL_UPDATES,
+      "Updates & Newsletters",
+      NotificationManager.IMPORTANCE_LOW
+    ).apply {
+      description = "Receipts, automated alerts, and newsletters"
+    }
+
+    nm.createNotificationChannels(listOf(people, otp, updates))
+  }
+
+  fun hasPermission(): Boolean {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return true
+    return ContextCompat.checkSelfPermission(
+      appContext,
+      Manifest.permission.POST_NOTIFICATIONS
+    ) == PackageManager.PERMISSION_GRANTED
+  }
+
+  fun showMailNotification(
+    id: Int,
+    senderName: String,
+    subject: String,
+    snippet: String,
+    accountName: String,
+    category: String,
+    signInCode: String?
+  ): Boolean {
+    ensureChannels()
+    if (!hasPermission()) return false
+
+    val channelId = when {
+      !signInCode.isNullOrBlank() -> CHANNEL_2FA
+      category == "updates" -> CHANNEL_UPDATES
+      else -> CHANNEL_PEOPLE
+    }
+
+    val launchIntent = appContext.packageManager.getLaunchIntentForPackage(appContext.packageName)
+    val contentPi = if (launchIntent != null) {
+      PendingIntent.getActivity(
+        appContext,
+        id,
+        launchIntent,
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+      )
+    } else {
+      null
+    }
+
+    val title = if (!signInCode.isNullOrBlank()) {
+      "$senderName · Code $signInCode"
+    } else {
+      senderName
+    }
+
+    val body = if (snippet.isNotBlank()) "$subject — $snippet" else subject
+
+    val builder = NotificationCompat.Builder(appContext, channelId)
+      .setSmallIcon(android.R.drawable.ic_dialog_email)
+      .setContentTitle(title)
+      .setContentText(body)
+      .setSubText(accountName)
+      .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+      .setAutoCancel(true)
+      .setPriority(
+        if (channelId == CHANNEL_UPDATES) NotificationCompat.PRIORITY_LOW
+        else NotificationCompat.PRIORITY_HIGH
+      )
+
+    if (contentPi != null) {
+      builder.setContentIntent(contentPi)
+    }
+
+    if (!signInCode.isNullOrBlank()) {
+      val copyIntent = Intent(appContext, NotificationActionReceiver::class.java).apply {
+        action = NotificationActionReceiver.ACTION_COPY_OTP
+        putExtra(NotificationActionReceiver.EXTRA_OTP_CODE, signInCode)
+        putExtra(NotificationActionReceiver.EXTRA_NOTIFICATION_ID, id)
+      }
+      val copyPi = PendingIntent.getBroadcast(
+        appContext,
+        id + 10_000,
+        copyIntent,
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+      )
+      builder.addAction(
+        android.R.drawable.ic_menu_edit,
+        "Copy $signInCode",
+        copyPi
+      )
+    }
+
+    NotificationManagerCompat.from(appContext).notify(id, builder.build())
+    return true
+  }
+
+  companion object {
+    const val CHANNEL_PEOPLE = "mail_people"
+    const val CHANNEL_2FA = "mail_2fa"
+    const val CHANNEL_UPDATES = "mail_updates"
+  }
+}

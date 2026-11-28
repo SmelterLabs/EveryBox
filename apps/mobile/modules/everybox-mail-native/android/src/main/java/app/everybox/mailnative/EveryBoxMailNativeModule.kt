@@ -11,6 +11,12 @@ class EveryBoxMailNativeModule : Module() {
     SecretVault(ctx)
   }
 
+  private val notifications: NotificationHelper by lazy {
+    val ctx = appContext.reactContext
+      ?: throw IllegalStateException("React context unavailable for NotificationHelper")
+    NotificationHelper(ctx)
+  }
+
   private val imapEngine = ImapSmtpEngine()
 
   private fun buildConfig(raw: Map<String, Any?>): ImapAccountConfig {
@@ -54,7 +60,25 @@ class EveryBoxMailNativeModule : Module() {
         "platform" to "android",
         "sdkInt" to Build.VERSION.SDK_INT,
         "ready" to true,
-        "capabilities" to listOf("keystore-tink-aead", "imap-angus", "smtp-angus")
+        "capabilities" to listOf("keystore-tink-aead", "imap-angus", "smtp-angus", "notifications-2fa")
+      )
+    }
+
+    AsyncFunction("ensureNotificationChannels") {
+      notifications.ensureChannels()
+      notifications.hasPermission()
+    }
+
+    AsyncFunction("showMailNotification") { payload: Map<String, Any?> ->
+      val id = (payload["id"] as? Number)?.toInt() ?: (System.currentTimeMillis() % 100000).toInt()
+      notifications.showMailNotification(
+        id = id,
+        senderName = payload["senderName"]?.toString() ?: "New Email",
+        subject = payload["subject"]?.toString() ?: "(No subject)",
+        snippet = payload["snippet"]?.toString() ?: "",
+        accountName = payload["accountName"]?.toString() ?: "EveryBox",
+        category = payload["category"]?.toString() ?: "people",
+        signInCode = payload["signInCode"]?.toString()
       )
     }
 

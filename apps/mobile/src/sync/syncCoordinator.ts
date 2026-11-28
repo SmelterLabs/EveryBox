@@ -7,12 +7,14 @@ import {
 import {
   applyImapMutation,
   sendImapMessage,
+  showMailNotification,
   syncImapAccount,
   type NativeImapConfig,
   type NativeImapMessage
 } from '../../modules/everybox-mail-native/src'
 import {
   getActiveMutationGuard,
+  getMobileDb,
   listAccounts,
   listPendingQueueForAccount,
   markQueueItemComplete,
@@ -24,6 +26,17 @@ import {
   type StoredMessageRecord,
   type StoredThreadRecord
 } from '../db/mobileDatabase'
+import {
+  applyGmailMutation,
+  sendGmailMessage,
+  syncGmailAccount,
+  type GmailNormalizedMessage
+} from './gmailRest'
+import {
+  applyMicrosoftMutation,
+  sendMicrosoftMessage,
+  syncMicrosoftAccount
+} from './graphDelta'
 
 export function secretKeyForAccount(accountId: string): string {
   return `imap_pass:${accountId}`
@@ -65,11 +78,42 @@ function computeThreadKey(accountId: string, msg: NativeImapMessage): string {
   return `${accountId}::${base}`
 }
 
+function listKnownThreadIds(accountId: string): Set<string> {
+  const db = getMobileDb()
+  const rows = db.getAllSync<{ id: string }>('SELECT id FROM threads WHERE account_id = ?;', [
+    accountId
+  ])
+  return new Set(rows.map((r) => r.id))
+}
+
+async function notifyNewUnreadThreads(
+  account: StoredAccount,
+  previousIds: Set<string>,
+  threads: StoredThreadRecord[]
+): Promise<void> {
+  // Never spam notifications on initial account backfill
+  if (!account.lastSyncAt) return
+  let sent = 0
+  for (const t of threads) {
+    if (sent >= 3) break
+    if (previousIds.has(t.id)) continue
+    if (t.folderRole !== 'inbox' || t.isRead) continue
+    await showMailNotification({
+      senderName: t.latestFromName,
+      subject: t.subject,
+      snippet: t.snippet,
+      accountName: account.name,
+      category: t.category,
+      signInCode: t.signInCode
+    })
+    sent += 1
+  }
+}
+
 async function drainOfflineQueue(account: StoredAccount): Promise<void> {
   const pending = listPendingQueueForAccount(account.id)
   if (pending.length === 0) return
 
-  const cfg = buildNativeConfig(account)
   const specialFolders = parseSpecialFolders(account.specialFoldersJson)
 
   for (const item of pending) {
@@ -84,32 +128,66 @@ async function drainOfflineQueue(account: StoredAccount): Promise<void> {
           inReplyTo?: string
           references?: string
         }
-        await sendImapMessage(cfg, {
-          fromName: account.name,
-          to: payload.to,
-          cc: payload.cc,
-          bcc: payload.bcc,
-          subject: payload.subject,
-          bodyText: payload.bodyText,
-          inReplyTo: payload.inReplyTo,
-          references: payload.references,
-          sentFolderPath: specialFolders.sent
-        })
+        if (account.provider === 'gmail') {
+          await sendGmailMessage(account.id, {
+            fromEmail: account.email,
+            to: payload.to,
+            cc: payload.cc,
+            bcc: payload.bcc,
+            subject: payload.subject,
+            bodyText: payload.bodyText,
+            inReplyTo: payload.inReplyTo
+          })
+        } else if (account.provider === 'microsoft') {
+          await sendMicrosoftMessage(account.id, {
+            to: payload.to,
+            cc: payload.cc,
+            bcc: payload.bcc,
+            subject: payload.subject,
+            bodyText: payload.bodyText
+          })
+        } else {
+          await sendImapMessage(buildNativeConfig(account), {
+            fromName: account.name,
+            to: payload.to,
+            cc: payload.cc,
+            bcc: payload.bcc,
+            subject: payload.subject,
+            bodyText: payload.bodyText,
+            inReplyTo: payload.inReplyTo,
+            references: payload.references,
+            sentFolderPath: specialFolders.sent
+          })
+        }
         markQueueItemComplete(item.id)
       } else {
         const payload = JSON.parse(item.payloadJson) as {
-          targets: Array<{ uid: number; folderPath: string }>
+          targets: Array<{ uid?: number; remoteId?: string; folderPath?: string }>
         }
-        const targetFolder =
-          item.action === 'archive'
-            ? specialFolders.archive ?? null
-            : item.action === 'trash'
-              ? specialFolders.trash ?? null
-              : null
-
         for (const t of payload.targets || []) {
-          if (!t.uid || !t.folderPath) continue
-          await applyImapMutation(cfg, item.action, t.folderPath, t.uid, targetFolder)
+          if (account.provider === 'gmail') {
+            if (t.remoteId) {
+              await applyGmailMutation(account.id, item.action, t.remoteId)
+            }
+          } else if (account.provider === 'microsoft') {
+            if (t.remoteId) {
+              await applyMicrosoftMutation(account.id, item.action, t.remoteId)
+            }
+          } else if (t.uid && t.folderPath) {
+            const targetFolder =
+              item.action === 'archive'
+                ? specialFolders.archive ?? null
+                : item.action === 'trash'
+                  ? specialFolders.trash ?? null
+                  : null
+            await applyImapMutation(
+              buildNativeConfig(account),
+              item.action,
+              t.folderPath,
+              t.uid,
+              targetFolder
+            )
+          }
         }
         markQueueItemComplete(item.id)
       }
@@ -120,23 +198,171 @@ async function drainOfflineQueue(account: StoredAccount): Promise<void> {
   }
 }
 
+function buildRecordsFromNormalized(
+  account: StoredAccount,
+  messages: GmailNormalizedMessage[]
+): { threads: StoredThreadRecord[]; messages: StoredMessageRecord[] } {
+  const buckets = new Map<string, GmailNormalizedMessage[]>()
+  for (const m of messages) {
+    const tid = `${account.id}::${m.threadId}`
+    const arr = buckets.get(tid) ?? []
+    arr.push(m)
+    buckets.set(tid, arr)
+  }
+
+  const threadRecords: StoredThreadRecord[] = []
+  const messageRecords: StoredMessageRecord[] = []
+
+  for (const [threadId, msgs] of buckets.entries()) {
+    msgs.sort((a, b) => a.sentAt - b.sentAt)
+    const latest = msgs[msgs.length - 1]
+    const latestExternal = [...msgs].reverse().find((m) => !m.isSelf) ?? latest
+
+    let folderRole: StoredThreadRecord['folderRole'] = msgs.some((m) => m.folderRole === 'inbox')
+      ? 'inbox'
+      : latest.folderRole
+    let isRead = msgs.every((m) => m.isRead || m.isSelf)
+    let isStarred = msgs.some((m) => m.isStarred)
+    const isReplied = msgs.some((m) => m.isReplied || m.isSelf)
+    const hasAttachments = msgs.some((m) => m.attachments.length > 0)
+
+    const guard = getActiveMutationGuard(`thread:${threadId}`)
+    if (guard) {
+      if (guard.folderRole === 'archive' || guard.folderRole === 'trash') {
+        folderRole = guard.folderRole
+      }
+      if (guard.isRead !== null && guard.isRead !== undefined) isRead = Boolean(guard.isRead)
+      if (guard.isStarred !== null && guard.isStarred !== undefined) isStarred = Boolean(guard.isStarred)
+    }
+
+    const category = classifyCategory({
+      from: { name: latestExternal.fromName, email: latestExternal.fromEmail },
+      subject: latest.subject,
+      hasListUnsubscribe: Boolean(latestExternal.listUnsubscribe),
+      isAutoSubmitted: false,
+      isSent: latest.isSelf && msgs.length === 1
+    })
+
+    const signInCode = extractSignInCode(latest.subject, latest.bodyText || latest.snippet)
+    let totalTrackersBlocked = 0
+
+    for (const m of msgs) {
+      const stripped = m.bodyHtml ? stripTrackingPixels(m.bodyHtml) : { html: '', trackersBlocked: 0 }
+      totalTrackersBlocked += stripped.trackersBlocked
+      messageRecords.push({
+        id: `${account.id}|${m.remoteId}`,
+        threadId,
+        accountId: account.id,
+        remoteUid: 0,
+        remoteId: m.remoteId,
+        remoteFolder: m.folderRole,
+        messageIdHeader: m.messageIdHeader,
+        fromName: m.fromName,
+        fromEmail: m.fromEmail,
+        toLabel: m.toLabel,
+        subject: m.subject,
+        snippet: cleanSnippet(m.snippet || m.bodyText.slice(0, 160)),
+        bodyText: m.bodyText,
+        bodyHtml: stripped.html,
+        attachmentsJson: JSON.stringify(m.attachments),
+        sentAt: m.sentAt,
+        isSelf: m.isSelf,
+        isRead: m.isRead,
+        isStarred: m.isStarred,
+        isReplied: m.isReplied
+      })
+    }
+
+    threadRecords.push({
+      id: threadId,
+      accountId: account.id,
+      subject: latest.subject,
+      snippet: cleanSnippet(latest.snippet || latest.bodyText.slice(0, 160)),
+      latestFromName: latestExternal.fromName,
+      latestFromEmail: latestExternal.fromEmail,
+      lastMessageAt: latest.sentAt,
+      messageCount: msgs.length,
+      isRead,
+      isStarred,
+      isReplied,
+      hasAttachments,
+      category,
+      folderRole,
+      signInCode: signInCode ?? null,
+      trackersBlocked: totalTrackersBlocked
+    })
+  }
+
+  return { threads: threadRecords, messages: messageRecords }
+}
+
 export async function syncSingleAccount(account: StoredAccount): Promise<{ syncedCount: number }> {
-  if (!account.isEnabled || !account.imapHost) {
+  if (!account.isEnabled) return { syncedCount: 0 }
+
+  if (account.syncBackoffUntil && account.syncBackoffUntil > Date.now()) {
     return { syncedCount: 0 }
   }
 
+  const previousThreadIds = listKnownThreadIds(account.id)
   updateAccountSyncMeta(account.id, { syncStatus: 'syncing', lastError: null })
   pruneExpiredMutationGuards()
 
   try {
-    // Step A: Strict Drain-Before-Pull so local mutations settle before remote fetch
+    // Step A: Strict Drain-Before-Pull
     await drainOfflineQueue(account)
 
-    // Step B: Pull latest messages from native Angus Mail IMAP engine
-    const cfg = buildNativeConfig(account)
-    const res = await syncImapAccount(cfg, 40, 15)
+    if (account.provider === 'gmail') {
+      const res = await syncGmailAccount({
+        accountId: account.id,
+        accountEmail: account.email,
+        historyId: account.gmailHistoryId
+      })
+      const { threads, messages } = buildRecordsFromNormalized(account, res.messages)
+      if (threads.length > 0 || messages.length > 0) {
+        upsertSyncedThreadsAndMessages(threads, messages)
+      }
+      updateAccountSyncMeta(account.id, {
+        syncStatus: 'idle',
+        lastSyncAt: Date.now(),
+        lastError: null,
+        gmailHistoryId: res.historyId,
+        syncBackoffUntil: null
+      })
+      await notifyNewUnreadThreads(account, previousThreadIds, threads)
+      return { syncedCount: messages.length }
+    }
 
-    // Group messages into threads while enforcing persisted mutation_guards
+    if (account.provider === 'microsoft') {
+      let existingDelta: string | null = null
+      if (account.graphDeltaLinksJson) {
+        try {
+          existingDelta = (JSON.parse(account.graphDeltaLinksJson) as { inbox?: string }).inbox ?? null
+        } catch {}
+      }
+      const res = await syncMicrosoftAccount({
+        accountId: account.id,
+        accountEmail: account.email,
+        deltaLink: existingDelta
+      })
+      const { threads, messages } = buildRecordsFromNormalized(account, res.messages)
+      if (threads.length > 0 || messages.length > 0) {
+        upsertSyncedThreadsAndMessages(threads, messages)
+      }
+      updateAccountSyncMeta(account.id, {
+        syncStatus: 'idle',
+        lastSyncAt: Date.now(),
+        lastError: null,
+        graphDeltaLinksJson: res.deltaLink ? JSON.stringify({ inbox: res.deltaLink }) : null,
+        syncBackoffUntil: null
+      })
+      await notifyNewUnreadThreads(account, previousThreadIds, threads)
+      return { syncedCount: messages.length }
+    }
+
+    // Default: IMAP via native Angus Mail engine
+    if (!account.imapHost) return { syncedCount: 0 }
+    const res = await syncImapAccount(buildNativeConfig(account), 40, 15)
+
     const threadBuckets = new Map<string, NativeImapMessage[]>()
     for (const m of res.messages) {
       const tid = computeThreadKey(account.id, m)
@@ -161,18 +387,13 @@ export async function syncSingleAccount(account: StoredAccount): Promise<{ synce
       const isReplied = msgs.some((m) => m.isReplied || m.isSelf)
       const hasAttachments = msgs.some((m) => (m.attachments?.length ?? 0) > 0)
 
-      // Apply persisted zombie-email mutation guard
       const guard = getActiveMutationGuard(`thread:${threadId}`)
       if (guard) {
         if (guard.folderRole === 'archive' || guard.folderRole === 'trash') {
           folderRole = guard.folderRole
         }
-        if (guard.isRead !== null && guard.isRead !== undefined) {
-          isRead = Boolean(guard.isRead)
-        }
-        if (guard.isStarred !== null && guard.isStarred !== undefined) {
-          isStarred = Boolean(guard.isStarred)
-        }
+        if (guard.isRead !== null && guard.isRead !== undefined) isRead = Boolean(guard.isRead)
+        if (guard.isStarred !== null && guard.isStarred !== undefined) isStarred = Boolean(guard.isStarred)
       }
 
       const category = classifyCategory({
@@ -199,6 +420,7 @@ export async function syncSingleAccount(account: StoredAccount): Promise<{ synce
           threadId,
           accountId: account.id,
           remoteUid: m.uid,
+          remoteId: String(m.uid),
           remoteFolder: m.folderPath,
           messageIdHeader: m.messageId,
           fromName: m.fromName || m.fromEmail || 'Unknown',
@@ -243,15 +465,19 @@ export async function syncSingleAccount(account: StoredAccount): Promise<{ synce
       lastSyncAt: Date.now(),
       lastError: null,
       specialFoldersJson: JSON.stringify(res.specialFolders),
-      imapSyncStateJson: JSON.stringify(res.folderStates)
+      imapSyncStateJson: JSON.stringify(res.folderStates),
+      syncBackoffUntil: null
     })
+    await notifyNewUnreadThreads(account, previousThreadIds, threadRecords)
 
     return { syncedCount: messageRecords.length }
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err)
+    const retryAfterMs = (err as { retryAfterMs?: number })?.retryAfterMs
     updateAccountSyncMeta(account.id, {
       syncStatus: 'error',
-      lastError: msg
+      lastError: msg,
+      syncBackoffUntil: retryAfterMs ? Date.now() + retryAfterMs : null
     })
     throw err
   }
