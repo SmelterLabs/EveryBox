@@ -497,7 +497,7 @@ export const SettingsModal: React.FC = () => {
                         One sign-in links both Gmail and two-way Google Calendar. Repeat for each Gmail account.
                       </p>
                     </div>
-                    {draft.googleOAuthClientId && draft.googleOAuthClientSecret && (
+                    {draft.googleOAuthClientId && (draft.googleOAuthClientSecret || draft.hasGoogleOAuthClientSecret) && (
                       <button
                         type="button"
                         onClick={() => setShowOAuthFields((v) => !v)}
@@ -509,7 +509,7 @@ export const SettingsModal: React.FC = () => {
                     )}
                   </div>
 
-                  {(!draft.googleOAuthClientId || !draft.googleOAuthClientSecret || showOAuthFields) && (
+                  {(!draft.googleOAuthClientId || !(draft.googleOAuthClientSecret || draft.hasGoogleOAuthClientSecret) || showOAuthFields) && (
                     <div className="grid grid-cols-2 gap-2.5">
                       <input
                         placeholder="Google OAuth Client ID"
@@ -521,7 +521,11 @@ export const SettingsModal: React.FC = () => {
                       />
                       <input
                         type="password"
-                        placeholder="Google OAuth Client Secret"
+                        placeholder={
+                          draft.hasGoogleOAuthClientSecret
+                            ? 'Stored securely (enter new secret to replace)'
+                            : 'Google OAuth Client Secret'
+                        }
                         value={draft.googleOAuthClientSecret || ''}
                         onChange={(e) => setDraft({ ...draft, googleOAuthClientSecret: e.target.value })}
                         onBlur={() => void saveSettings(draft)}
@@ -540,7 +544,7 @@ export const SettingsModal: React.FC = () => {
                     >
                       <Plus size={14} /> {connectingGmail ? 'Waiting for Google sign-in…' : 'Sign in with Google'}
                     </button>
-                    {draft.googleOAuthClientId && draft.googleOAuthClientSecret && (
+                    {draft.googleOAuthClientId && (draft.googleOAuthClientSecret || draft.hasGoogleOAuthClientSecret) && (
                       <span className="inline-flex items-center gap-1.5 text-[11.5px]" style={{ color: 'var(--success)' }}>
                         <Check size={13} /> OAuth ready
                       </span>

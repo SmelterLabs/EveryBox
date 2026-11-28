@@ -380,7 +380,8 @@ export async function syncImapAccount(
                   snippet: cleanSnippet(text).slice(0, 140),
                   bodyText: text,
                   bodyHtml:
-                    stripped.html || `<pre style="white-space:pre-wrap;font-family:inherit;">${text}</pre>`,
+                    stripped.html ||
+                    `<pre style="white-space:pre-wrap;font-family:inherit;">${text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')}</pre>`,
                   date: msgDate,
                   isRead: target.role === 'sent' ? true : flags.has('\\Seen'),
                   isStarred: flags.has('\\Flagged'),

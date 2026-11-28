@@ -774,7 +774,8 @@ try {
     }
     const toList = Array.isArray(m.to) ? m.to : []
     const ccList = Array.isArray(m.cc) ? m.cc : []
-    const rawHtml = m.bodyHtml || `<p>${(m.bodyText || '').replace(/\n/g, '<br/>')}</p>`
+    const escapedText = (m.bodyText || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    const rawHtml = m.bodyHtml || `<p>${escapedText.replace(/\n/g, '<br/>')}</p>`
     const stripped = settings.privacy.stripTrackingPixels
       ? stripTrackingPixels(rawHtml)
       : { html: rawHtml, trackersBlocked: 0 }
@@ -991,7 +992,8 @@ try {
     }
   }
 
-  if ('${mode}' -eq 'draft') {
+  $mode = From-B64 '${toB64(mode === 'draft' ? 'draft' : 'send')}'
+  if ($mode -eq 'draft') {
     $mail.Save()
   } else {
     $mail.Send()
@@ -1076,8 +1078,14 @@ try {
   if ($null -eq $store) { exit 0 }
 
   $entryIds = ConvertFrom-Json (From-B64 '${idsB64}')
-  $action = '${opts.action}'
-  $targetRole = '${opts.targetRole || ''}'
+  $action = From-B64 '${toB64(
+    ['read', 'unread', 'star', 'unstar', 'move', 'delete'].includes(opts.action) ? opts.action : ''
+  )}'
+  $targetRole = From-B64 '${toB64(
+    ['inbox', 'sent', 'drafts', 'archive', 'trash', 'junk', 'custom'].includes(opts.targetRole || '')
+      ? opts.targetRole || ''
+      : ''
+  )}'
   $targetFolderName = From-B64 '${targetFolderB64}'
 
   function Find-FolderRecursive($parent, $prefix, $target, $depth) {
@@ -1475,7 +1483,7 @@ try {
     throw 'Cannot delete a default Outlook system folder.'
   }
 
-  $moveRole = '${moveRole}'
+  $moveRole = From-B64 '${toB64(['archive', 'inbox', 'trash'].includes(moveRole) ? moveRole : '')}'
   if ($moveRole) {
     $dest = $null
     if ($moveRole -eq 'inbox') { $dest = $store.GetDefaultFolder(6) }

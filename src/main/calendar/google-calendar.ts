@@ -12,22 +12,38 @@ import {
 
 const MAX_GCAL_PAGES = 20
 
+function safeHttpUrl(raw?: string | null): string | undefined {
+  if (!raw) return undefined
+  try {
+    const parsed = new URL(raw.trim())
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return parsed.toString()
+    }
+  } catch {
+    // ignore invalid URL
+  }
+  return undefined
+}
+
 function extractGoogleMeetingUrl(
   item: calendar_v3.Schema$Event,
   plainDescription: string,
   descriptionHtml?: string
 ): string | undefined {
   if (item.hangoutLink) {
-    return cleanExtractedUrl(item.hangoutLink)
+    const safe = safeHttpUrl(cleanExtractedUrl(item.hangoutLink))
+    if (safe) return safe
   }
   const entryPoints = item.conferenceData?.entryPoints || []
   const videoEntry = entryPoints.find((e) => e.entryPointType === 'video' && e.uri)
   if (videoEntry?.uri) {
-    return cleanExtractedUrl(videoEntry.uri)
+    const safe = safeHttpUrl(cleanExtractedUrl(videoEntry.uri))
+    if (safe) return safe
   }
   const moreEntry = entryPoints.find((e) => e.uri && /^https?:\/\//i.test(e.uri))
   if (moreEntry?.uri) {
-    return cleanExtractedUrl(moreEntry.uri)
+    const safe = safeHttpUrl(cleanExtractedUrl(moreEntry.uri))
+    if (safe) return safe
   }
   return extractMeetingUrl(`${item.location || ''}\n${plainDescription}`, descriptionHtml)
 }
@@ -107,7 +123,7 @@ export async function syncGoogleCalendar(
         descriptionHtml,
         location: item.location || '',
         meetingUrl,
-        htmlLink: item.htmlLink || undefined,
+        htmlLink: safeHttpUrl(item.htmlLink),
         organizer,
         startAt,
         endAt,
@@ -120,12 +136,12 @@ export async function syncGoogleCalendar(
           optional: a.optional ? true : undefined
         })),
         attachments: (item.attachments || [])
-          .filter((att) => Boolean(att.fileUrl))
           .map((att) => ({
             title: att.title || 'Attachment',
-            fileUrl: att.fileUrl!,
+            fileUrl: safeHttpUrl(att.fileUrl),
             mimeType: att.mimeType || undefined
-          })),
+          }))
+          .filter((att): att is { title: string; fileUrl: string; mimeType: string | undefined } => Boolean(att.fileUrl)),
         status: normalizeEventStatus(item.status),
         source: 'google',
         readOnly: false

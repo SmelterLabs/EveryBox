@@ -1,5 +1,6 @@
 import React, { useEffect, useRef } from 'react'
 import { linkifyElement } from '../utils/linkify'
+import { sanitizeEmailHtml } from '../utils/sanitizeHtml'
 
 export interface EmailBodyContextMenuInfo {
   x: number
@@ -32,12 +33,15 @@ export const EmailHtmlBody: React.FC<{
     const shadow = shadowRef.current || host.shadowRoot || host.attachShadow({ mode: 'open' })
     shadowRef.current = shadow
 
+    const sanitizedHtml = sanitizeEmailHtml(html)
+    host.style.setProperty('--email-font-family', fontFamily)
+
     shadow.innerHTML = `
       <style>
         :host {
           display: block;
           color: var(--text-primary);
-          font-family: ${fontFamily};
+          font-family: var(--email-font-family);
           font-size: 14px;
           line-height: 1.6;
           word-break: break-word;
@@ -57,7 +61,7 @@ export const EmailHtmlBody: React.FC<{
           border-radius: 6px;
         }
       </style>
-      <div class="email-root">${html}</div>
+      <div class="email-root">${sanitizedHtml}</div>
     `
 
     const emailRoot = shadow.querySelector('.email-root') as HTMLElement | null
@@ -69,12 +73,12 @@ export const EmailHtmlBody: React.FC<{
       const target = e.target as HTMLElement | null
       const link = target?.closest?.('a[href]') as HTMLAnchorElement | null
       if (!link) return
+      // Always prevent default navigation inside the renderer regardless of URL scheme
+      e.preventDefault()
       const rawHref = (link.getAttribute('href') || '').trim()
-      if (/^https?:\/\//i.test(link.href)) {
-        e.preventDefault()
+      if (/^https?:\/\//i.test(link.href) || /^mailto:/i.test(link.href)) {
         void window.glassmail.openExternal(link.href)
       } else if (/^www\./i.test(rawHref)) {
-        e.preventDefault()
         void window.glassmail.openExternal(`https://${rawHref}`)
       }
     }

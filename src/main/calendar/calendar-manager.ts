@@ -1,5 +1,5 @@
 import type { GlassmailDB } from '../db/database'
-import type { SecretStore } from '../security/secrets'
+import { getGoogleOAuthClientSecret, type SecretStore } from '../security/secrets'
 import type { CalendarEvent, CreateCalendarEventPayload, OutlookCalendarInfo } from '../../shared/types'
 import { getAuthorizedGoogleClient } from '../mail/gmail-oauth'
 import { createGoogleCalendarEvent, deleteGoogleCalendarEvent, syncGoogleCalendar } from './google-calendar'
@@ -27,11 +27,12 @@ export class CalendarManager {
         accounts.map(async (account) => {
           try {
             if (account.provider === 'gmail') {
-              if (!settings.googleOAuthClientId || !settings.googleOAuthClientSecret) return
+              const clientSecret = getGoogleOAuthClientSecret(settings, this.secrets)
+              if (!settings.googleOAuthClientId || !clientSecret) return
               const auth = getAuthorizedGoogleClient(
                 account.id,
                 settings.googleOAuthClientId,
-                settings.googleOAuthClientSecret,
+                clientSecret,
                 this.secrets
               )
               if (!auth) return
@@ -107,7 +108,7 @@ export class CalendarManager {
         const auth = getAuthorizedGoogleClient(
           account.id,
           settings.googleOAuthClientId || '',
-          settings.googleOAuthClientSecret || '',
+          getGoogleOAuthClientSecret(settings, this.secrets),
           this.secrets
         )
         if (!auth) throw new Error('Gmail calendar auth missing.')
@@ -132,7 +133,7 @@ export class CalendarManager {
       const auth = getAuthorizedGoogleClient(
         account.id,
         settings.googleOAuthClientId || '',
-        settings.googleOAuthClientSecret || '',
+        getGoogleOAuthClientSecret(settings, this.secrets),
         this.secrets
       )
       if (auth) {

@@ -1,6 +1,6 @@
 import { randomUUID } from 'crypto'
 import type { GlassmailDB } from '../db/database'
-import type { SecretStore } from '../security/secrets'
+import { getGoogleOAuthClientSecret, type SecretStore } from '../security/secrets'
 import type {
   Account,
   Folder,
@@ -198,11 +198,12 @@ export class SyncManager {
             }
           }
         } else if (account.provider === 'gmail') {
-          if (!settings.googleOAuthClientId || !settings.googleOAuthClientSecret) continue
+          const clientSecret = getGoogleOAuthClientSecret(settings, this.secrets)
+          if (!settings.googleOAuthClientId || !clientSecret) continue
           const auth = getAuthorizedGoogleClient(
             account.id,
             settings.googleOAuthClientId,
-            settings.googleOAuthClientSecret,
+            clientSecret,
             this.secrets
           )
           if (!auth) continue
@@ -296,13 +297,14 @@ export class SyncManager {
       let synced = 0
       if (account.provider === 'gmail') {
         const settings = this.db.getSettings()
-        if (!settings.googleOAuthClientId || !settings.googleOAuthClientSecret) {
+        const clientSecret = getGoogleOAuthClientSecret(settings, this.secrets)
+        if (!settings.googleOAuthClientId || !clientSecret) {
           throw new Error('Google OAuth Client ID/Secret not configured in Settings.')
         }
         const auth = getAuthorizedGoogleClient(
           account.id,
           settings.googleOAuthClientId,
-          settings.googleOAuthClientSecret,
+          clientSecret,
           this.secrets
         )
         if (!auth) throw new Error('Gmail authorization expired. Please reconnect account.')
@@ -414,7 +416,7 @@ export class SyncManager {
         const auth = getAuthorizedGoogleClient(
           account.id,
           settings.googleOAuthClientId || '',
-          settings.googleOAuthClientSecret || '',
+          getGoogleOAuthClientSecret(settings, this.secrets),
           this.secrets
         )
         if (!auth) throw new Error('Gmail auth token missing.')
@@ -481,11 +483,12 @@ export class SyncManager {
         try {
           this.db.beginSyncThreadCapture(account.id)
           if (account.provider === 'gmail') {
-            if (!settings.googleOAuthClientId || !settings.googleOAuthClientSecret) return
+            const clientSecret = getGoogleOAuthClientSecret(settings, this.secrets)
+            if (!settings.googleOAuthClientId || !clientSecret) return
             const auth = getAuthorizedGoogleClient(
               account.id,
               settings.googleOAuthClientId,
-              settings.googleOAuthClientSecret,
+              clientSecret,
               this.secrets
             )
             if (!auth) return
@@ -567,7 +570,7 @@ export class SyncManager {
           const auth = getAuthorizedGoogleClient(
             account.id,
             settings.googleOAuthClientId || '',
-            settings.googleOAuthClientSecret || '',
+            getGoogleOAuthClientSecret(settings, this.secrets),
             this.secrets
           )
           if (!auth) continue
@@ -737,7 +740,7 @@ export class SyncManager {
         const auth = getAuthorizedGoogleClient(
           account.id,
           settings.googleOAuthClientId || '',
-          settings.googleOAuthClientSecret || '',
+          getGoogleOAuthClientSecret(settings, this.secrets),
           this.secrets
         )
         if (!auth) return { ok: false, error: 'Gmail authorization expired. Please reconnect account.' }
@@ -861,7 +864,7 @@ export class SyncManager {
         const auth = getAuthorizedGoogleClient(
           account.id,
           settings.googleOAuthClientId || '',
-          settings.googleOAuthClientSecret || '',
+          getGoogleOAuthClientSecret(settings, this.secrets),
           this.secrets
         )
         if (!auth) return { ok: false, error: 'Gmail authorization expired. Please reconnect account.' }
@@ -1017,7 +1020,7 @@ export class SyncManager {
         const auth = getAuthorizedGoogleClient(
           account.id,
           settings.googleOAuthClientId || '',
-          settings.googleOAuthClientSecret || '',
+          getGoogleOAuthClientSecret(settings, this.secrets),
           this.secrets
         )
         if (!auth) return { ok: false, error: 'Gmail authorization expired. Please reconnect account.' }
@@ -1155,7 +1158,7 @@ export class SyncManager {
         const auth = getAuthorizedGoogleClient(
           account.id,
           settings.googleOAuthClientId || '',
-          settings.googleOAuthClientSecret || '',
+          getGoogleOAuthClientSecret(settings, this.secrets),
           this.secrets
         )
         if (!auth) return { ok: false, error: 'Gmail authorization expired. Please reconnect account.' }
@@ -1206,7 +1209,7 @@ export class SyncManager {
           const auth = getAuthorizedGoogleClient(
             account.id,
             settings.googleOAuthClientId || '',
-            settings.googleOAuthClientSecret || '',
+            getGoogleOAuthClientSecret(settings, this.secrets),
             this.secrets
           )
           if (auth) {

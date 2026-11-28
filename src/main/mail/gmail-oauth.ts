@@ -1,9 +1,19 @@
+import { createHash, randomBytes, timingSafeEqual } from 'crypto'
 import { createServer } from 'http'
 import { URL } from 'url'
 import { shell } from 'electron'
 import { google } from 'googleapis'
-import type { OAuth2Client } from 'google-auth-library'
+import { CodeChallengeMethod, type OAuth2Client } from 'google-auth-library'
 import type { SecretStore } from '../security/secrets'
+
+function escapeOAuthHtml(val: string): string {
+  return val
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
+}
 
 export const GMAIL_AND_CALENDAR_SCOPES = [
   'https://www.googleapis.com/auth/gmail.modify',
@@ -78,24 +88,48 @@ export async function runGoogleOAuthLoopback(
       const redirectUri = `http://127.0.0.1:${addr.port}/oauth2callback`
       const oauth2 = createOAuthClient(clientId, clientSecret, redirectUri)
 
+      // CSRF state + RFC 8252 PKCE (S256)
+      const expectedState = randomBytes(32).toString('base64url')
+      const codeVerifier = randomBytes(32).toString('base64url')
+      const codeChallenge = createHash('sha256').update(codeVerifier).digest('base64url')
+
       const authUrl = oauth2.generateAuthUrl({
         access_type: 'offline',
         prompt: 'consent select_account',
-        scope: GMAIL_AND_CALENDAR_SCOPES
+        scope: GMAIL_AND_CALENDAR_SCOPES,
+        state: expectedState,
+        code_challenge: codeChallenge,
+        code_challenge_method: CodeChallengeMethod.S256
       })
+
+      const callbackHeaders = {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'",
+        Connection: 'close'
+      }
 
       server.on('request', async (req, res) => {
         try {
           const reqUrl = new URL(req.url || '/', redirectUri)
           if (reqUrl.pathname !== '/oauth2callback') {
-            res.writeHead(404)
+            res.writeHead(404, { Connection: 'close' })
             res.end()
+            return
+          }
+          const returnedState = reqUrl.searchParams.get('state') || ''
+          const stateBuf = Buffer.from(returnedState, 'utf8')
+          const expectedBuf = Buffer.from(expectedState, 'utf8')
+          if (stateBuf.length !== expectedBuf.length || !timingSafeEqual(stateBuf, expectedBuf)) {
+            res.writeHead(400, callbackHeaders)
+            res.end(
+              '<html><body style="font-family:Segoe UI,sans-serif;background:#171615;color:#eee;padding:40px;text-align:center;"><h2>Invalid sign-in state</h2><p>Please restart Google sign-in from EveryBox.</p></body></html>'
+            )
             return
           }
           const error = reqUrl.searchParams.get('error')
           const code = reqUrl.searchParams.get('code')
           if (error || !code) {
-            res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
+            res.writeHead(200, callbackHeaders)
             res.end(
               '<html><body style="font-family:Segoe UI,sans-serif;background:#171615;color:#eee;padding:40px;text-align:center;"><h2>Sign-in cancelled</h2><p>You can close this tab and return to EveryBox.</p></body></html>'
             )
@@ -103,12 +137,13 @@ export async function runGoogleOAuthLoopback(
               settled = true
               clearTimeout(timeout)
               server.close()
+              server.closeAllConnections?.()
               reject(new Error(error || 'No authorization code returned.'))
             }
             return
           }
 
-          const { tokens } = await oauth2.getToken(code)
+          const { tokens } = await oauth2.getToken({ code, codeVerifier })
           oauth2.setCredentials(tokens)
 
           const oauth2Api = google.oauth2({ version: 'v2', auth: oauth2 })
@@ -116,10 +151,10 @@ export async function runGoogleOAuthLoopback(
           const email = userInfo.email || ''
           const name = userInfo.name || email.split('@')[0] || 'Gmail'
 
-          res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
+          res.writeHead(200, callbackHeaders)
           res.end(
             `<html><body style="font-family:Segoe UI,sans-serif;background:#171615;color:#f5f4f2;padding:48px;text-align:center;">
-              <h2 style="color:#E87A48;">Connected ${email}</h2>
+              <h2 style="color:#E87A48;">Connected ${escapeOAuthHtml(email)}</h2>
               <p style="color:#b8b3ac;">Gmail and Google Calendar are now linked to EveryBox. You can close this browser tab.</p>
             </body></html>`
           )
@@ -128,6 +163,7 @@ export async function runGoogleOAuthLoopback(
             settled = true
             clearTimeout(timeout)
             server.close()
+            server.closeAllConnections?.()
             resolve({ email, name, tokens })
           }
         } catch (err) {

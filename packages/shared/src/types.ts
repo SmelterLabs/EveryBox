@@ -587,6 +587,7 @@ export interface AppSettings {
   autopilot?: AutopilotSettings
   googleOAuthClientId?: string
   googleOAuthClientSecret?: string
+  hasGoogleOAuthClientSecret?: boolean
 }
 
 export interface AssistantCard {

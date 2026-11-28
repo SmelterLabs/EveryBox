@@ -108,8 +108,37 @@ export function ingestIcsText(
 }
 
 function escapeIcsText(val: string): string {
-  return val.replace(/\\/g, '\\\\').replace(/;/g, '\\;').replace(/,/g, '\\,').replace(/\r?\n/g, '\\n')
+  return val
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '')
+    .replace(/\\/g, '\\\\')
+    .replace(/;/g, '\\;')
+    .replace(/,/g, '\\,')
+    .replace(/\r\n|\r|\n/g, '\\n')
 }
+
+function sanitizeIcsSingleLine(val: string): string {
+  return val.replace(/[\r\n\u0000-\u001F\u007F]/g, '').trim()
+}
+
+function sanitizeIcsUrl(raw: string): string | null {
+  const cleaned = sanitizeIcsSingleLine(raw)
+  try {
+    const parsed = new URL(cleaned)
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return parsed.toString()
+    }
+  } catch {
+    // invalid URL
+  }
+  return null
+}
+
+function quoteIcsParamValue(val: string): string {
+  const cleaned = sanitizeIcsSingleLine(val).replace(/"/g, '')
+  return `"${cleaned}"`
+}
+
+const VALID_ICS_STATUS = new Set(['CONFIRMED', 'TENTATIVE', 'CANCELLED'])
 
 export function exportEventsToIcs(events: CalendarEvent[]): string {
   const fmtUtc = (ms: number) => new Date(ms).toISOString().replace(/[-:]/g, '').split('.')[0] + 'Z'
@@ -123,7 +152,7 @@ export function exportEventsToIcs(events: CalendarEvent[]): string {
 
   for (const ev of events) {
     lines.push('BEGIN:VEVENT')
-    lines.push(`UID:${escapeIcsText(ev.remoteId || ev.id)}`)
+    lines.push(`UID:${sanitizeIcsSingleLine(ev.remoteId || ev.id)}`)
     lines.push(`DTSTAMP:${fmtUtc(Date.now())}`)
     if (ev.allDay) {
       lines.push(`DTSTART;VALUE=DATE:${fmtDate(ev.startAt)}`)
@@ -135,12 +164,17 @@ export function exportEventsToIcs(events: CalendarEvent[]): string {
     lines.push(`SUMMARY:${escapeIcsText(ev.title || '(No title)')}`)
     if (ev.location) lines.push(`LOCATION:${escapeIcsText(ev.location)}`)
     if (ev.description) lines.push(`DESCRIPTION:${escapeIcsText(ev.description)}`)
-    if (ev.meetingUrl || ev.htmlLink) lines.push(`URL:${ev.meetingUrl || ev.htmlLink}`)
+    const safeUrl = sanitizeIcsUrl(ev.meetingUrl || ev.htmlLink || '')
+    if (safeUrl) lines.push(`URL:${safeUrl}`)
     if (ev.organizer?.email) {
-      const cn = ev.organizer.name ? `;CN=${escapeIcsText(ev.organizer.name)}` : ''
-      lines.push(`ORGANIZER${cn}:mailto:${ev.organizer.email}`)
+      const safeEmail = sanitizeIcsSingleLine(ev.organizer.email)
+      if (safeEmail) {
+        const cn = ev.organizer.name ? `;CN=${quoteIcsParamValue(ev.organizer.name)}` : ''
+        lines.push(`ORGANIZER${cn}:mailto:${safeEmail}`)
+      }
     }
-    if (ev.status) lines.push(`STATUS:${ev.status.toUpperCase()}`)
+    const upperStatus = (ev.status || '').toUpperCase()
+    if (VALID_ICS_STATUS.has(upperStatus)) lines.push(`STATUS:${upperStatus}`)
     lines.push('END:VEVENT')
   }
 
