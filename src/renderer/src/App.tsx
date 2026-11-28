@@ -619,7 +619,7 @@ export const App: React.FC = () => {
     <div className="flex h-screen w-screen flex-col overflow-hidden" style={{ background: 'var(--bg-main)' }}>
       {/* Top Bar (with space on right for native Windows caption buttons) */}
       <header
-        className="app-drag flex h-12 shrink-0 items-center justify-between gap-3 border-b pl-3 pr-36"
+        className="app-drag flex h-12 shrink-0 items-center justify-between gap-2 sm:gap-3 border-b pl-3 pr-2 sm:pr-36"
         style={{
           background: 'var(--bg-sidebar)',
           borderColor: 'var(--border-subtle)'
@@ -635,7 +635,7 @@ export const App: React.FC = () => {
           >
             <PanelLeft size={16} />
           </button>
-          <span className="text-[13.5px] font-semibold tracking-tight" style={{ color: 'var(--text-secondary)' }}>
+          <span className="hidden sm:inline text-[13.5px] font-semibold tracking-tight" style={{ color: 'var(--text-secondary)' }}>
             EveryBox
           </span>
         </div>

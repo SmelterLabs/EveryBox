@@ -340,15 +340,15 @@ export const SettingsModal: React.FC = () => {
     tab === 'themes' ? 'Appearance › Themes' : tabs.find((t) => t.id === tab)?.label || tab
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-6" onClick={closeSettings}>
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-3 sm:p-6" onClick={closeSettings}>
       <div
         onClick={(e) => e.stopPropagation()}
-        className="flex h-[620px] w-full max-w-[820px] overflow-hidden rounded-2xl border shadow-2xl"
+        className="flex h-[620px] max-h-[calc(100vh-1.5rem)] w-full max-w-[min(820px,calc(100vw-1.5rem))] overflow-hidden rounded-2xl border shadow-2xl"
         style={{ background: 'var(--bg-main)', borderColor: 'var(--border-strong)' }}
       >
         {/* Settings Sidebar */}
         <div
-          className="w-52 shrink-0 border-r p-3"
+          className="w-40 sm:w-52 shrink-0 overflow-y-auto border-r p-3"
           style={{ background: 'var(--bg-sidebar)', borderColor: 'var(--border-subtle)' }}
         >
           <div className="mb-3 px-2.5 text-[13px] font-semibold">Settings</div>

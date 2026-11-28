@@ -72,12 +72,12 @@ export const CommandPalette: React.FC = () => {
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-start justify-center bg-black/50 pt-24"
+      className="fixed inset-0 z-50 flex items-start justify-center bg-black/50 px-3 pt-16 sm:px-4 sm:pt-24"
       onClick={() => setCommandPaletteOpen(false)}
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-lg overflow-hidden rounded-2xl border shadow-2xl"
+        className="w-full max-w-[min(32rem,calc(100vw-1.5rem))] overflow-hidden rounded-2xl border shadow-2xl"
         style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-strong)' }}
       >
         <div className="flex items-center gap-2.5 border-b px-4 py-3" style={{ borderColor: 'var(--border-subtle)' }}>

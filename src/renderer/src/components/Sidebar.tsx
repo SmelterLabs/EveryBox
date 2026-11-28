@@ -956,7 +956,7 @@ export const Sidebar: React.FC<{ width?: number }> = ({ width = 244 }) => {
 
             {showCollapsedRollup && (
               <span
-                className="inline-flex shrink-0 items-center gap-1 text-[10.5px] font-medium tabular-nums"
+                className="inline-flex shrink-0 items-center gap-1 text-[11px] font-medium tabular-nums"
                 style={{ color: node.unreadCount > 0 ? 'var(--text-primary)' : 'var(--text-muted)' }}
                 title={`${node.rolledUpUnread} unread in folder & subfolders`}
               >
@@ -1253,7 +1253,7 @@ export const Sidebar: React.FC<{ width?: number }> = ({ width = 244 }) => {
             </span>
             {habitSuggestions.length > 0 && (
               <span
-                className="rounded-full px-1.5 py-0.5 text-[10.5px] font-semibold leading-none tabular-nums"
+                className="rounded-full px-1.5 py-0.5 text-[11px] font-semibold leading-none tabular-nums"
                 style={{ background: 'var(--accent-soft)', color: 'var(--accent-text)' }}
               >
                 {habitSuggestions.length}
@@ -1279,7 +1279,7 @@ export const Sidebar: React.FC<{ width?: number }> = ({ width = 244 }) => {
                 <Sparkles size={14} style={{ color: 'var(--accent)' }} />
                 <span>AI Assistant</span>
               </span>
-              <span className="inline-flex items-center gap-1 text-[10.5px] font-medium" style={{ color: assistantOpen ? 'var(--accent-text)' : 'var(--text-muted)' }}>
+              <span className="inline-flex items-center gap-1 text-[11px] font-medium" style={{ color: assistantOpen ? 'var(--accent-text)' : 'var(--text-muted)' }}>
                 <PanelRight size={11} />
                 {assistantOpen ? 'Open' : 'Panel'}
               </span>
@@ -1293,7 +1293,7 @@ export const Sidebar: React.FC<{ width?: number }> = ({ width = 244 }) => {
             <span className="text-[11px] font-medium" style={{ color: 'var(--text-muted)' }}>
               Mailboxes
             </span>
-            <span className="inline-flex items-baseline gap-1.5 text-[9.5px]">
+            <span className="inline-flex items-baseline gap-1.5 text-[11px]">
               <span className="font-bold" style={{ color: 'var(--text-primary)' }}>
                 Unread
               </span>
@@ -1712,7 +1712,7 @@ export const Sidebar: React.FC<{ width?: number }> = ({ width = 244 }) => {
                         >
                           {acc.name}
                         </span>
-                        <span className="truncate text-[10.5px]" style={{ color: 'var(--text-muted)' }}>
+                        <span className="truncate text-[11px]" style={{ color: 'var(--text-muted)' }}>
                           {acc.email}
                           {acc.isDemo ? ' · Demo' : ''}
                         </span>
@@ -1854,7 +1854,7 @@ export const Sidebar: React.FC<{ width?: number }> = ({ width = 244 }) => {
                               setFolderRootDropAccountId(null)
                               void moveFolder({ folderId: source.id, targetParentFolderId: null })
                             }}
-                            className="my-1 rounded-md border border-dashed px-2 py-1 text-center text-[10.5px] font-medium transition"
+                            className="my-1 rounded-md border border-dashed px-2 py-1 text-center text-[11px] font-medium transition"
                             style={{
                               borderColor:
                                 folderRootDropAccountId === acc.id ? 'var(--accent)' : 'var(--border-strong)',
@@ -1966,7 +1966,7 @@ export const Sidebar: React.FC<{ width?: number }> = ({ width = 244 }) => {
                     key={p.id}
                     type="button"
                     onClick={() => setNewReminderPreset(p.id)}
-                    className="rounded-md px-1.5 py-0.5 text-[10.5px] font-medium transition"
+                    className="rounded-md px-1.5 py-0.5 text-[11px] font-medium transition"
                     style={{
                       background: newReminderPreset === p.id ? 'var(--accent)' : 'var(--bg-hover)',
                       color: newReminderPreset === p.id ? '#fff' : 'var(--text-secondary)'
@@ -2043,7 +2043,7 @@ export const Sidebar: React.FC<{ width?: number }> = ({ width = 244 }) => {
                       <div className="truncate font-medium" style={{ color: 'var(--text-primary)' }}>
                         {r.title}
                       </div>
-                      <div className="flex items-center gap-1.5 text-[10.5px]">
+                      <div className="flex items-center gap-1.5 text-[11px]">
                         <span style={{ color: due.overdue ? 'var(--danger)' : 'var(--accent-text)', fontWeight: due.overdue ? 600 : 400 }}>
                           {due.text}
                         </span>
@@ -2312,7 +2312,7 @@ export const Sidebar: React.FC<{ width?: number }> = ({ width = 244 }) => {
                       >
                         <div>
                           <div className="text-[12px] font-semibold">{opt.label}</div>
-                          <div className="text-[10.5px]" style={{ color: 'var(--text-muted)' }}>
+                          <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
                             {opt.desc}
                           </div>
                         </div>
