@@ -439,10 +439,21 @@ export async function runAutopilotPass(
 
       const matchesList = (email: string, list: string[]) =>
         list.some((entry) => (entry.startsWith('@') ? email.endsWith(entry) : email === entry))
+
+      // Purge any stale auto pre-drafts belonging to explicitly excluded senders
+      for (const excluded of excludedSenders) {
+        if (!excluded.startsWith('@')) {
+          const cleared = db.deletePreDraftsBySender(excluded)
+          if (cleared > 0) actionsTaken += cleared
+        }
+      }
+
       const automatedSenderRe =
-        /^(no-?reply|donotreply|do-not-reply|auto-?confirm|confirm|confirmation|orders?|ship-?confirm|shipping|delivery|tracking|mailer-daemon|notifications?|alerts?|updates?|news|newsletter|digest|billing|receipts?|invoices?|payments?|statements?|automated|robot|system|postmaster|bounce|marketing|promo|promotions?|offers?|deals?|sales|hello|info|team|support|help|store|shop|account|security|verify|editors?|weekly|daily|calendar-notification|drive-shares|comments-noreply)[@._-]/i
+        /^(no-?reply|donotreply|do-not-reply|auto-?confirm|confirm|confirmation|orders?|ship-?confirm|shipping|delivery|tracking|mailer-daemon|notifications?|notify|alerts?|updates?|news|newsletter|digest|billing|receipts?|invoices?|payments?|statements?|automated|robot|system|postmaster|bounce|marketing|promo|promotions?|offers?|deals?|sales|hello|hi|info|team|support|help|store|shop|account|security|verify|editors?|weekly|daily|calendar-notification|drive-shares|comments-noreply|email|mail|messages|reminders|community|members|feedback|service|care|concierge)[@._-]/i
+      const automatedSubdomainRe =
+        /@(?:email|mail|em|e|mg|send|notify|news|newsletter|marketing|comms|alerts|updates|notifications|messages|promo|campaigns?)\.[a-z0-9-]+\.[a-z]{2,}$/i
       const automatedSubjectRe =
-        /\b(ordered\s+\d|order\s*#|your\s+order|has\s+shipped|out\s+for\s+delivery|delivered:|receipt\s+for|invoice\s*#|payment\s+received|black\s+friday|%\s*off|sale\s+ends|weekly\s+digest|daily\s+digest|price\s+change|security\s+alert|unrecognized\s+device|sign-?in\s+code|verification\s+code|newsletter|unsubscribe)\b/i
+        /\b(ordered\s+\d|order\s*#|your\s+order|has\s+shipped|out\s+for\s+delivery|delivered:|receipt\s+for|invoice\s*#|payment\s+received|black\s+friday|%\s*off|sale\s+ends|weekly\s+digest|daily\s+digest|price\s+change|security\s+alert|unrecognized\s+device|sign-?in\s+code|verification\s+code|newsletter|unsubscribe|you\s+have\s+\d+\s+new\s+(?:update|notification|alert|message)s?|upcoming\s+transaction|budget\s+update|account\s+summary|statement\s+is\s+ready|new\s+activity)\b/i
 
       const runDraftForThread = async (
         t: ThreadSummary,
@@ -519,6 +530,7 @@ export async function runAutopilotPass(
           if (t.category !== 'people') return { pass: false }
           if (t.unsubscribeUrl || t.signInCode) return { pass: false }
           if (automatedSenderRe.test(fromEmail)) return { pass: false }
+          if (automatedSubdomainRe.test(fromEmail)) return { pass: false }
           if (automatedSubjectRe.test(`${t.subject} ${t.snippet}`)) return { pass: false }
         }
 

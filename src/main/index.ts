@@ -521,6 +521,15 @@ function registerIpc(): void {
     const { googleOAuthClientSecret: _scrubbed, hasGoogleOAuthClientSecret: _flag, ...persistable } = settings
     db.saveSettings(persistable)
     applyTitleBarOverlay(persistable)
+    // Clear any stale pre-drafts for excluded senders immediately when settings are saved
+    const excluded = persistable.autopilot?.preDraftExcludedSenders || []
+    let purgedAny = false
+    for (const s of excluded) {
+      if (s && !s.startsWith('@') && db.deletePreDraftsBySender(s) > 0) {
+        purgedAny = true
+      }
+    }
+    if (purgedAny) broadcastDataUpdated()
     return { ok: true }
   })
   ipcMain.handle('secrets:set', (_, key: string, value: string) => {

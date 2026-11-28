@@ -67,6 +67,9 @@ const KNOWN_TRACKER_DOMAINS = [
 const MEETING_URL_REGEX =
   /https?:\/\/(?:[\w.-]*zoom\.us\/j\/[^\s<>"]+|meet\.google\.com\/[a-z-]+|teams\.microsoft\.com\/l\/meetup-join\/[^\s<>"]+|[\w.-]*webex\.com\/[^\s<>"]+)/i
 
+const AUTOMATED_SUBDOMAIN_RE =
+  /^(?:email|mail|em|e|mg|send|notify|news|newsletter|marketing|comms|alerts|updates|notifications|messages|promo|campaigns?)\.[a-z0-9-]+\.[a-z]{2,}$/i
+
 export function classifyCategory(opts: {
   from: EmailAddress
   subject: string
@@ -77,7 +80,9 @@ export function classifyCategory(opts: {
   if (opts.isSent) return 'people'
   if (opts.hasListUnsubscribe || opts.isAutoSubmitted) return 'updates'
   const emailLower = (opts.from.email || '').toLowerCase()
-  const local = emailLower.split('@')[0] || ''
+  const [local = '', domain = ''] = emailLower.split('@')
+  if (domain && AUTOMATED_SUBDOMAIN_RE.test(domain)) return 'updates'
+  if (/^(?:email|mail|messages|notify|reminders)$/.test(local)) return 'updates'
   for (const pat of AUTOMATED_LOCAL_PARTS) {
     if (pat.endsWith('@')) {
       if (emailLower.startsWith(pat)) return 'updates'
@@ -87,7 +92,7 @@ export function classifyCategory(opts: {
   }
   const subj = (opts.subject || '').toLowerCase()
   if (
-    /\b(receipt|order confirm|your invoice|shipping update|out for delivery|verification code|sign-in code|security alert|digest|weekly summary|newsletter)\b/.test(
+    /\b(receipt|order confirm|your invoice|shipping update|out for delivery|verification code|sign-in code|security alert|digest|weekly summary|newsletter|you have \d+ new (?:update|notification|alert|message)s?|upcoming transaction|budget update|account summary|statement is ready)\b/.test(
       subj
     )
   ) {
