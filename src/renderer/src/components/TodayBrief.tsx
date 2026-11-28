@@ -244,10 +244,19 @@ export const TodayBrief: React.FC = () => {
                     <span className="h-7 w-1 shrink-0 rounded-full" style={{ background: ev.accountColor }} />
                     <div className="min-w-0">
                       <div className="truncate text-[13px] font-medium">{ev.title}</div>
-                      <div className="text-[11.5px]" style={{ color: 'var(--text-muted)' }}>
-                        {new Date(ev.startAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })} –{' '}
-                        {new Date(ev.endAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}
-                        {ev.location ? ` · ${ev.location}` : ''}
+                      <div className="text-[11.5px] tabular-nums" style={{ color: 'var(--text-muted)' }}>
+                        {(() => {
+                          const start = new Date(ev.startAt)
+                          const nowDate = new Date()
+                          const tomorrow = new Date(nowDate.getFullYear(), nowDate.getMonth(), nowDate.getDate() + 1)
+                          let dayPrefix = ''
+                          if (start.toDateString() === tomorrow.toDateString()) {
+                            dayPrefix = 'Tomorrow · '
+                          } else if (start.toDateString() !== nowDate.toDateString()) {
+                            dayPrefix = `${start.toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' })} · `
+                          }
+                          return `${dayPrefix}${start.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })} – ${new Date(ev.endAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}${ev.location ? ` · ${ev.location}` : ''}`
+                        })()}
                       </div>
                     </div>
                   </div>
@@ -342,13 +351,13 @@ export const TodayBrief: React.FC = () => {
                         </span>
                         {reason && (
                           <span
-                            className="inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-medium"
+                            className="inline-flex shrink-0 items-center gap-1 rounded-full px-2.5 py-0.5 text-[11.5px] font-medium"
                             style={{
                               background: aiVerified ? 'var(--accent-soft)' : 'var(--bg-elevated)',
-                              color: aiVerified ? 'var(--accent-text)' : 'var(--text-muted)'
+                              color: aiVerified ? 'var(--accent-text)' : 'var(--text-secondary)'
                             }}
                           >
-                            {aiVerified && <Sparkles size={9} />}
+                            {aiVerified && <Sparkles size={10} />}
                             {reason}
                           </span>
                         )}

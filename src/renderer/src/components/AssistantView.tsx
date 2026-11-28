@@ -659,8 +659,9 @@ export const AssistantView: React.FC<{ width?: number }> = ({ width = 390 }) => 
           <button
             type="submit"
             disabled={!input.trim() || loading}
+            aria-label="Send message"
             className="flex h-7 w-7 items-center justify-center rounded-full text-white transition disabled:opacity-40"
-            style={{ background: 'var(--accent)' }}
+            style={{ background: 'var(--accent-btn)' }}
           >
             <ArrowUp size={14} />
           </button>

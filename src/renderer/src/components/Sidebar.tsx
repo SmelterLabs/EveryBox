@@ -1644,54 +1644,62 @@ export const Sidebar: React.FC<{ width?: number }> = ({ width = 244 }) => {
                         style={{ background: acc.color, opacity: isFocused ? 1 : 0.85 }}
                       />
                     )}
-                    <div className="flex min-w-0 flex-1 items-center gap-1">
+                    <div className="flex min-w-0 flex-1 items-center gap-0.5">
                       <button
                         type="button"
                         onClick={(e) => {
                           e.stopPropagation()
                           toggleAccountExpanded(acc.id)
                         }}
-                        className="flex h-4 w-4 shrink-0 items-center justify-center rounded transition hover:bg-[var(--bg-elevated)]"
+                        className="flex h-[24px] w-[24px] shrink-0 items-center justify-center rounded transition hover:bg-[var(--bg-elevated)]"
                         style={{ color: 'var(--text-muted)' }}
+                        aria-label={isExpanded ? `Hide ${acc.name} folders` : `Show ${acc.name} folders`}
                         title={isExpanded ? `Hide ${acc.name} folders` : `Show ${acc.name} folders (Inbox, Sent, Junk, Trash…)`}
                       >
                         {isExpanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
                       </button>
                       {/* Multi-select focus toggle checkbox (shows account symbol or custom logo when set) */}
                       <button
+                        type="button"
                         onClick={(e) => {
                           e.stopPropagation()
                           void toggleAccountFilter(acc.id)
                         }}
-                        className="flex h-[18px] w-[18px] shrink-0 items-center justify-center overflow-hidden rounded border transition"
-                        style={{
-                          borderColor: isChecked ? acc.color : 'var(--border-strong)',
-                          background: isCustomAccountIcon(acc.icon)
-                            ? 'var(--bg-main)'
-                            : isChecked
-                              ? acc.color
-                              : 'transparent'
-                        }}
+                        className="flex h-[24px] w-[24px] shrink-0 items-center justify-center rounded transition hover:bg-[var(--bg-elevated)]"
+                        aria-label={isChecked ? `Hide ${acc.name} from mail and calendar` : `Include ${acc.name} in mail and calendar`}
+                        aria-pressed={isChecked}
                         title={isChecked ? `Hide ${acc.name} from mail & calendar` : `Include ${acc.name}`}
                       >
-                        {isCustomAccountIcon(acc.icon) ? (
-                          <img
-                            src={acc.icon}
-                            alt=""
-                            draggable={false}
-                            className={`h-full w-full object-contain p-[1px] transition-opacity ${
-                              isChecked ? 'opacity-100' : 'opacity-40 grayscale'
-                            }`}
-                          />
-                        ) : isChecked ? (
-                          acc.icon && acc.icon !== 'none' ? (
-                            <AccountIcon icon={acc.icon} size={11} color="#ffffff" />
-                          ) : (
-                            <Check size={10} className="text-white" strokeWidth={3} />
-                          )
-                        ) : acc.icon && acc.icon !== 'none' ? (
-                          <AccountIcon icon={acc.icon} size={10} color={acc.color} />
-                        ) : null}
+                        <span
+                          className="flex h-[18px] w-[18px] items-center justify-center overflow-hidden rounded border transition"
+                          style={{
+                            borderColor: isChecked ? acc.color : 'var(--border-strong)',
+                            background: isCustomAccountIcon(acc.icon)
+                              ? 'var(--bg-main)'
+                              : isChecked
+                                ? acc.color
+                                : 'transparent'
+                          }}
+                        >
+                          {isCustomAccountIcon(acc.icon) ? (
+                            <img
+                              src={acc.icon}
+                              alt=""
+                              draggable={false}
+                              className={`h-full w-full object-contain p-[1px] transition-opacity ${
+                                isChecked ? 'opacity-100' : 'opacity-40 grayscale'
+                              }`}
+                            />
+                          ) : isChecked ? (
+                            acc.icon && acc.icon !== 'none' ? (
+                              <AccountIcon icon={acc.icon} size={11} color="#ffffff" />
+                            ) : (
+                              <Check size={10} className="text-white" strokeWidth={3} />
+                            )
+                          ) : acc.icon && acc.icon !== 'none' ? (
+                            <AccountIcon icon={acc.icon} size={10} color={acc.color} />
+                          ) : null}
+                        </span>
                       </button>
 
                       {/* Click name to solo; Ctrl+click to add/remove from multi-account view */}

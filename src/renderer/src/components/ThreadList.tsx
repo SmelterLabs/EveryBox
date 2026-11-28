@@ -1269,7 +1269,7 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
                   </button>
                 )}
                 {!isCollapsed && (
-                <div className={listDensity === 'compact' ? 'space-y-0.5' : 'space-y-1'} role="listbox" aria-label={mailboxTitle}>
+                <div className={listDensity === 'compact' ? 'space-y-0.5' : 'space-y-1'} role="list" aria-label={mailboxTitle}>
                   {items.map((t) => {
                     const isSelected = selectedThreadId === t.id
                     const isChecked = checkedThreadIds.includes(t.id)
@@ -1321,8 +1321,8 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
                       <div
                         key={t.id}
                         data-thread-id={t.id}
-                        role="option"
-                        aria-selected={isSelected}
+                        role="listitem"
+                        aria-current={isSelected ? 'true' : undefined}
                         draggable
                         onDragStart={(e) => {
                           const dragIds =
