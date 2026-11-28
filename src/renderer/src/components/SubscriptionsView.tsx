@@ -68,7 +68,7 @@ export const SubscriptionsView: React.FC = () => {
                         showToast(`Opened unsubscribe page for ${sub.senderName}`)
                       }}
                       className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-3 py-1.5 text-[12px] font-semibold text-white"
-                      style={{ background: 'var(--accent)' }}
+                      style={{ background: 'var(--accent-btn)' }}
                     >
                       Unsubscribe <ExternalLink size={12} />
                     </button>

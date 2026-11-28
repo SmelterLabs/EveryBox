@@ -50,7 +50,7 @@ export class ErrorBoundary extends React.Component<{ children: React.ReactNode }
               type="button"
               onClick={() => window.location.reload()}
               className="rounded-xl px-4 py-2 text-[13px] font-semibold text-white transition hover:brightness-110"
-              style={{ background: 'var(--accent)' }}
+              style={{ background: 'var(--accent-btn)' }}
             >
               Reload EveryBox
             </button>

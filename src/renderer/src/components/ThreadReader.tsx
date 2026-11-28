@@ -428,16 +428,16 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
     <div
       ref={zoomRef}
       data-reading-pane="true"
-      className="relative flex h-full flex-1 flex-col overflow-hidden"
+      className="@container relative flex h-full flex-1 flex-col overflow-hidden"
       style={{ background: 'var(--bg-main)' }}
     >
       {zoomBadge}
-      {/* Distilled Labeled Action Bar (16px icons, clean hierarchy, Remind included) */}
+      {/* Distilled Labeled Action Bar (stays single-row when narrow or AI Assistant is open) */}
       <div
-        className="flex flex-wrap items-center justify-between gap-2 border-b px-5 py-2.5"
+        className="flex flex-nowrap items-center justify-between gap-2 border-b px-4 py-2.5 @[680px]:px-5"
         style={{ borderColor: 'var(--border-subtle)' }}
       >
-        <div className="flex flex-wrap items-center gap-1">
+        <div className="flex min-w-0 shrink-0 items-center gap-0.5 @[680px]:gap-1">
           {!isPopout && (
             <>
               <button
@@ -457,13 +457,13 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
           <button
             type="button"
             onClick={() => void archiveThreads([selectedThread.id])}
-            className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[12.5px] font-medium transition hover:bg-[var(--bg-hover)]"
+            className="inline-flex items-center gap-1.5 rounded-lg p-2 @[680px]:px-2.5 @[680px]:py-1.5 text-[12.5px] font-medium transition hover:bg-[var(--bg-hover)]"
             style={{ color: 'var(--text-primary)' }}
             title="Archive (E)"
             aria-label="Archive"
           >
             <Archive size={15} style={{ color: 'var(--text-secondary)' }} />
-            <span>Archive</span>
+            <span className="hidden @[680px]:inline">Archive</span>
           </button>
 
           <div className="relative">
@@ -475,7 +475,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
                 setShowRemindMenu(false)
                 setShowSnoozeMenu(false)
               }}
-              className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[12.5px] font-medium transition hover:bg-[var(--bg-hover)]"
+              className="inline-flex items-center gap-1.5 rounded-lg p-2 @[680px]:px-2.5 @[680px]:py-1.5 text-[12.5px] font-medium transition hover:bg-[var(--bg-hover)]"
               style={{
                 background: showMoveMenu ? 'var(--bg-hover)' : undefined,
                 color: 'var(--text-primary)'
@@ -485,7 +485,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
               aria-expanded={showMoveMenu}
             >
               <FolderInput size={15} style={{ color: 'var(--text-secondary)' }} />
-              <span>Move</span>
+              <span className="hidden @[680px]:inline">Move</span>
             </button>
             {showMoveMenu && (() => {
               const customFolders = Array.from(
@@ -634,13 +634,13 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
           <button
             type="button"
             onClick={() => void trashThreads([selectedThread.id])}
-            className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[12.5px] font-medium transition hover:bg-[var(--bg-hover)] hover:text-[var(--danger)]"
+            className="inline-flex items-center gap-1.5 rounded-lg p-2 @[680px]:px-2.5 @[680px]:py-1.5 text-[12.5px] font-medium transition hover:bg-[var(--bg-hover)] hover:text-[var(--danger)]"
             style={{ color: 'var(--text-primary)' }}
             title="Delete"
             aria-label="Delete"
           >
             <Trash2 size={15} style={{ color: 'var(--text-secondary)' }} />
-            <span>Delete</span>
+            <span className="hidden @[680px]:inline">Delete</span>
           </button>
 
           <div className="relative">
@@ -651,7 +651,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
                 setShowSnoozeMenu(false)
                 setShowMoveMenu(false)
               }}
-              className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[12.5px] font-medium transition hover:bg-[var(--bg-hover)]"
+              className="inline-flex items-center gap-1.5 rounded-lg p-2 @[680px]:px-2.5 @[680px]:py-1.5 text-[12.5px] font-medium transition hover:bg-[var(--bg-hover)]"
               style={{
                 background: showRemindMenu ? 'var(--bg-hover)' : undefined,
                 color: 'var(--text-primary)'
@@ -661,7 +661,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
               aria-expanded={showRemindMenu}
             >
               <Bell size={15} style={{ color: 'var(--text-secondary)' }} />
-              <span>Remind</span>
+              <span className="hidden @[680px]:inline">Remind</span>
             </button>
             {showRemindMenu && (
               <div
@@ -723,7 +723,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
                 setShowRemindMenu(false)
                 setShowMoveMenu(false)
               }}
-              className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[12.5px] font-medium transition hover:bg-[var(--bg-hover)]"
+              className="inline-flex items-center gap-1.5 rounded-lg p-2 @[680px]:px-2.5 @[680px]:py-1.5 text-[12.5px] font-medium transition hover:bg-[var(--bg-hover)]"
               style={{
                 background: showSnoozeMenu ? 'var(--bg-hover)' : undefined,
                 color: 'var(--text-primary)'
@@ -733,7 +733,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
               aria-expanded={showSnoozeMenu}
             >
               <Clock size={15} style={{ color: 'var(--text-secondary)' }} />
-              <span>Snooze</span>
+              <span className="hidden @[680px]:inline">Snooze</span>
             </button>
             {showSnoozeMenu && (
               <div
@@ -788,16 +788,16 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
           </button>
         </div>
 
-        <div className="flex items-center gap-2.5 text-[12px]" style={{ color: 'var(--text-muted)' }}>
+        <div className="flex min-w-0 items-center gap-2 text-[12px]" style={{ color: 'var(--text-muted)' }}>
           {selectedThread.trackersBlocked > 0 && (
-            <span className="inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5" style={{ background: 'var(--bg-elevated)' }}>
+            <span className="hidden @[800px]:inline-flex shrink-0 items-center gap-1.5 rounded-full px-2.5 py-0.5" style={{ background: 'var(--bg-elevated)' }}>
               <ShieldCheck size={13} style={{ color: 'var(--success)' }} />
               {selectedThread.trackersBlocked} tracker{selectedThread.trackersBlocked === 1 ? '' : 's'} blocked
             </span>
           )}
-          <span className="inline-flex items-center gap-1.5">
+          <span className="inline-flex min-w-0 items-center gap-1.5" title={selectedThread.accountEmail}>
             <AccountBadge icon={selectedThread.accountIcon} color={selectedThread.accountColor} size="xs" />
-            {selectedThread.accountEmail}
+            <span className="truncate">{selectedThread.accountEmail}</span>
           </span>
           {!isPopout && (
             <button

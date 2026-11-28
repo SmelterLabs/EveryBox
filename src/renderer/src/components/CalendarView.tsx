@@ -37,7 +37,7 @@ import {
 } from './calendar/eventUtils'
 import type { CalendarEvent, OutlookCalendarInfo } from '../../../shared/types'
 
-type CalMode = 'day' | 'week' | 'month'
+type CalMode = 'day' | 'week' | 'month' | 'agenda'
 
 const HOUR_HEIGHT = 56
 const HOURS = Array.from({ length: 24 }, (_, i) => i)
@@ -139,7 +139,7 @@ export const CalendarView: React.FC = () => {
 
   // Auto-scroll time grid to working hours (~7:30 AM or 1.5h before now)
   useEffect(() => {
-    if (mode === 'month') {
+    if (mode === 'month' || mode === 'agenda') {
       hasAutoScrolledRef.current = false
       return
     }
@@ -210,6 +210,11 @@ export const CalendarView: React.FC = () => {
       const s = addDays(startOfDay(anchor), -anchor.getDay())
       const d = Array.from({ length: 7 }, (_, i) => addDays(s, i))
       return { start: s, end: addDays(s, 7), days: d }
+    }
+    if (mode === 'agenda') {
+      const s = startOfDay(anchor)
+      const d = Array.from({ length: 30 }, (_, i) => addDays(s, i))
+      return { start: s, end: addDays(s, 30), days: d }
     }
     const first = new Date(anchor.getFullYear(), anchor.getMonth(), 1)
     const last = new Date(anchor.getFullYear(), anchor.getMonth() + 1, 0)
@@ -582,6 +587,7 @@ export const CalendarView: React.FC = () => {
   const stepAnchor = (dir: number) => {
     if (mode === 'day') setAnchor((d) => addDays(d, dir))
     else if (mode === 'week') setAnchor((d) => addDays(d, dir * 7))
+    else if (mode === 'agenda') setAnchor((d) => addDays(d, dir * 14))
     else setAnchor((d) => new Date(d.getFullYear(), d.getMonth() + dir, 1))
   }
 
@@ -593,6 +599,11 @@ export const CalendarView: React.FC = () => {
         day: 'numeric',
         year: 'numeric'
       })
+    }
+    if (mode === 'agenda') {
+      const firstDay = days[0]
+      const lastDay = days[days.length - 1]
+      return `Agenda · ${firstDay.toLocaleDateString('en-US', { month: 'short', day: 'numeric' })} – ${lastDay.toLocaleDateString('en-US', { month: 'short', day: 'numeric' })}`
     }
     if (mode === 'week') {
       const firstDay = days[0]
@@ -773,15 +784,15 @@ export const CalendarView: React.FC = () => {
             )}
           </div>
 
-          <div className="flex shrink-0 items-center gap-2">
-            {/* Day / Week / Month Segmented Control */}
+          <div className="flex flex-wrap items-center gap-2">
+            {/* Day / Week / Month / Agenda Segmented Control */}
             <div
               className="flex rounded-lg border p-0.5"
               style={{ borderColor: 'var(--border-strong)', background: 'var(--bg-list)' }}
               role="tablist"
               aria-label="Calendar view mode"
             >
-              {(['day', 'week', 'month'] as CalMode[]).map((m) => {
+              {(['day', 'week', 'month', 'agenda'] as CalMode[]).map((m) => {
                 const active = mode === m
                 return (
                   <button
@@ -847,7 +858,7 @@ export const CalendarView: React.FC = () => {
               type="button"
               onClick={() => openCreateAtSlot(anchor, 10)}
               className="inline-flex items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-[12.5px] font-semibold text-white shadow-sm transition hover:brightness-110 active:scale-[0.99]"
-              style={{ background: 'var(--accent)' }}
+              style={{ background: 'var(--accent-btn)' }}
             >
               <Plus size={14} /> New event
             </button>
@@ -858,9 +869,96 @@ export const CalendarView: React.FC = () => {
         <div ref={splitContainerRef} className="flex min-h-0 flex-1 flex-col overflow-hidden">
           {/* Calendar Surface */}
           <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-            {mode === 'month' ? (
+            {mode === 'agenda' ? (
+              /* ===================== AGENDA VIEW ===================== */
+              <div className="flex-1 overflow-y-auto px-4 py-5 sm:px-6">
+                <div className="mx-auto max-w-[780px] space-y-5">
+                  {(() => {
+                    const nonEmptyBuckets = dayBuckets.filter((b) => b.allDayEvents.length > 0 || b.timedEvents.length > 0)
+                    if (nonEmptyBuckets.length === 0) {
+                      return (
+                        <div className="mt-16 text-center">
+                          <CalendarIcon size={32} className="mx-auto" style={{ color: 'var(--text-muted)' }} />
+                          <p className="mt-3 text-[13.5px]" style={{ color: 'var(--text-secondary)' }}>
+                            No events scheduled in this 30-day window.
+                          </p>
+                        </div>
+                      )
+                    }
+                    return nonEmptyBuckets.map((bucket) => {
+                      const items = [...bucket.allDayEvents, ...bucket.timedEvents]
+                      const dayLabel = bucket.isToday
+                        ? `Today · ${bucket.date.toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric' })}`
+                        : bucket.date.toLocaleDateString('en-US', { weekday: 'long', month: 'short', day: 'numeric' })
+                      return (
+                        <section key={bucket.dayStart}>
+                          <div className="mb-2 flex items-center justify-between">
+                            <h3
+                              className="text-[12px] font-semibold uppercase tracking-[0.04em]"
+                              style={{ color: bucket.isToday ? 'var(--accent-text)' : 'var(--text-muted)' }}
+                            >
+                              {dayLabel}
+                            </h3>
+                            <span className="text-[11px] tabular-nums" style={{ color: 'var(--text-muted)' }}>
+                              {items.length} event{items.length === 1 ? '' : 's'}
+                            </span>
+                          </div>
+                          <div className="space-y-2">
+                            {items.map((item) => {
+                              const ev = item.primary
+                              const isSelected = selectedEvent?.primary.id === ev.id
+                              return (
+                                <button
+                                  key={ev.id}
+                                  type="button"
+                                  onClick={() => setSelectedEvent(item)}
+                                  className="flex w-full items-center gap-3 rounded-xl border px-3.5 py-2.5 text-left transition hover:bg-[var(--bg-hover)]"
+                                  style={{
+                                    background: isSelected ? 'var(--bg-selected)' : 'var(--bg-elevated)',
+                                    borderColor: isSelected ? 'var(--accent)' : 'var(--border-subtle)'
+                                  }}
+                                >
+                                  <span
+                                    className="h-8 w-1 shrink-0 rounded-full"
+                                    style={{ background: ev.accountColor || 'var(--accent)' }}
+                                  />
+                                  <div className="min-w-0 flex-1">
+                                    <div className="truncate text-[13.5px] font-semibold" style={{ color: 'var(--text-primary)' }}>
+                                      {ev.title}
+                                    </div>
+                                    <div className="mt-0.5 flex flex-wrap items-center gap-2 text-[12px] tabular-nums" style={{ color: 'var(--text-muted)' }}>
+                                      <span>
+                                        {ev.allDay
+                                          ? 'All day'
+                                          : `${formatTimeShort(ev.startAt)} – ${formatTimeShort(ev.endAt)}`}
+                                      </span>
+                                      {ev.location && <span className="truncate">· {ev.location}</span>}
+                                    </div>
+                                  </div>
+                                  <div className="flex shrink-0 items-center gap-1.5">
+                                    {item.occurrences.map((occ, idx) => (
+                                      <span
+                                        key={`${ev.id}-${occ.accountId}-${idx}`}
+                                        className="h-2.5 w-2.5 rounded-full"
+                                        style={{ background: occ.color || 'var(--accent)' }}
+                                        title={occ.email}
+                                      />
+                                    ))}
+                                  </div>
+                                </button>
+                              )
+                            })}
+                          </div>
+                        </section>
+                      )
+                    })
+                  })()}
+                </div>
+              </div>
+            ) : mode === 'month' ? (
               /* ===================== MONTH VIEW ===================== */
-              <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+              <div className="flex min-h-0 flex-1 flex-col overflow-x-auto overflow-y-hidden">
+                <div className="flex min-h-0 min-w-[520px] flex-1 flex-col overflow-hidden">
                 {/* Weekday Header Strip */}
                 <div
                   className="grid shrink-0 grid-cols-7 border-b"
@@ -1010,6 +1108,7 @@ export const CalendarView: React.FC = () => {
                       </div>
                     )
                   })}
+                </div>
                 </div>
               </div>
             ) : (
