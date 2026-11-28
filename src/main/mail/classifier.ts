@@ -177,14 +177,40 @@ export function extractSignInCode(subject: string, bodyText: string): string | u
   return undefined
 }
 
+function parseImgDimension(tag: string, prop: 'width' | 'height'): { present: boolean; px: number | null } {
+  const attrRe = new RegExp(`\\b${prop}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s"'=<>` + '`' + `/]+))`, 'i')
+  const attrMatch = tag.match(attrRe)
+  if (attrMatch) {
+    const rawAttr = (attrMatch[1] ?? attrMatch[2] ?? attrMatch[3] ?? '').trim()
+    const numMatch = rawAttr.match(/^(\d+(?:\.\d+)?)(?:px)?$/i)
+    return { present: true, px: numMatch ? Number(numMatch[1]) : null }
+  }
+  const styleMatch = tag.match(/\bstyle\s*=\s*(?:"([^"]*)"|'([^']*)')/i)
+  const style = styleMatch?.[1] ?? styleMatch?.[2] ?? ''
+  if (style) {
+    const cssRe = new RegExp(`(?:^|;)\\s*${prop}\\s*:\\s*([^;]+)`, 'i')
+    const cssMatch = style.match(cssRe)
+    if (cssMatch) {
+      const rawCss = cssMatch[1].replace(/!important/i, '').trim()
+      const numMatch = rawCss.match(/^(\d+(?:\.\d+)?)(?:px)?$/i)
+      return { present: true, px: numMatch ? Number(numMatch[1]) : null }
+    }
+  }
+  return { present: false, px: null }
+}
+
 export function stripTrackingPixels(html: string): { html: string; trackersBlocked: number } {
   if (!html) return { html: '', trackersBlocked: 0 }
   let count = 0
   const cleaned = html.replace(/<img\b[^>]*>/gi, (tag) => {
     const lower = tag.toLowerCase()
+    const width = parseImgDimension(tag, 'width')
+    const height = parseImgDimension(tag, 'height')
+    const widthIsTiny = width.px !== null && width.px <= 1
+    const heightIsTiny = height.px !== null && height.px <= 1
     const is1x1 =
-      /(?:width|height)\s*=\s*["']?[01](?:px)?["']?/i.test(lower) &&
-      !/(?:width|height)\s*=\s*["']?[2-9]\d/i.test(lower)
+      (widthIsTiny && (!height.present || heightIsTiny)) ||
+      (heightIsTiny && !width.present)
     const isHidden = /display\s*:\s*none|visibility\s*:\s*hidden|opacity\s*:\s*0(?:\D|$)/i.test(lower)
     const srcMatch = tag.match(/src\s*=\s*["']([^"']+)["']/i)
     const src = (srcMatch?.[1] || '').toLowerCase()
