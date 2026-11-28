@@ -15,12 +15,21 @@ export default function BriefScreen() {
   const insets = useSafeAreaInsets()
 
   const themeId = useMobileStore((s) => s.themeId)
+  const isDemoMode = useMobileStore((s) => s.isDemoMode)
   const focusAccountId = useMobileStore((s) => s.focusAccountId)
   const threads = useMobileStore((s) => s.threads)
   const calendarEvents = useMobileStore((s) => s.calendarEvents)
   const showToast = useMobileStore((s) => s.showToast)
 
   const theme = getThemeTokens(themeId)
+  const hourNow = new Date().getHours()
+  const greetingText = isDemoMode
+    ? 'Good morning, Alex'
+    : hourNow < 12
+      ? 'Good morning'
+      : hourNow < 17
+        ? 'Good afternoon'
+        : 'Good evening'
 
   const scopedThreads = useMemo(
     () =>
@@ -37,16 +46,26 @@ export default function BriefScreen() {
   const waitingOnYou = scopedThreads.filter((t) => Boolean(t.aiDrafts))
   const worthALook = scopedThreads.filter((t) => t.category === 'updates' && !t.signInCode)
 
-  const todayMeetings = useMemo(
-    () =>
-      calendarEvents.filter(
+  const todayMeetings = useMemo(() => {
+    if (isDemoMode) {
+      return calendarEvents.filter(
         (ev) =>
           !ev.allDay &&
           ev.dayKey === 'thu' &&
           (focusAccountId === 'all' || ev.accountId === focusAccountId)
-      ),
-    [calendarEvents, focusAccountId]
-  )
+      )
+    }
+    const now = new Date()
+    const startToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime()
+    const endToday = startToday + 86_400_000
+    return calendarEvents.filter(
+      (ev) =>
+        !ev.allDay &&
+        ev.startAt >= startToday &&
+        ev.startAt < endToday &&
+        (focusAccountId === 'all' || ev.accountId === focusAccountId)
+    )
+  }, [calendarEvents, focusAccountId, isDemoMode])
 
   return (
     <View style={[styles.container, { backgroundColor: theme.bgMain }]}>
@@ -74,7 +93,7 @@ export default function BriefScreen() {
       <FocusPillStrip showUnreadCounts />
 
       <ScrollView contentContainerStyle={styles.scrollContent}>
-        <Text style={[styles.greeting, { color: theme.textPrimary }]}>Good morning, Alex</Text>
+        <Text style={[styles.greeting, { color: theme.textPrimary }]}>{greetingText}</Text>
         <Text style={[styles.summaryText, { color: theme.textSecondary }]}>
           {needsYou.length} conversation{needsYou.length === 1 ? '' : 's'} from people need you,{' '}
           {waitingOnYou.length} AI reply draft{waitingOnYou.length === 1 ? '' : 's'} ready.

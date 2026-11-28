@@ -14,6 +14,7 @@ import {
   type MobileThreadItem
 } from '../data/demoData'
 import {
+  configureBackgroundSync,
   deleteSecret,
   ensureNotificationChannels,
   setSecret,
@@ -28,15 +29,23 @@ import {
 import {
   cancelQueuedMutation,
   deleteAccountById,
+  deleteCalendarEventById,
+  deleteCalendarFeedById,
   enqueueSendEmail,
   enqueueThreadMutation,
+  getKvSetting,
   listAccounts,
+  listCalendarFeeds,
+  loadCalendarEventsForUi,
   loadSavedPreferences,
   loadThreadsForUi,
   setKvSetting,
   upsertAccount,
-  type StoredAccount
+  upsertCalendarFeed,
+  type StoredAccount,
+  type StoredCalendarFeed
 } from '../db/mobileDatabase'
+import { createRemoteOrLocalEvent, syncAllCalendars } from '../sync/calendarSync'
 import {
   secretKeyForAccount,
   syncAllAccounts,
@@ -78,11 +87,13 @@ interface MobileAppState {
   isDemoMode: boolean
   themeId: ThemeId
   rowStyle: AccountRowStyle
+  backgroundSyncEnabled: boolean
   focusAccountId: string | 'all'
   category: InboxCategory
   accounts: Account[]
   threads: MobileThreadItem[]
   calendarEvents: MobileCalendarItem[]
+  calendarFeeds: StoredCalendarFeed[]
   isSyncing: boolean
   toast: UndoToastState | null
 
@@ -90,11 +101,24 @@ interface MobileAppState {
   reloadFromDb: () => void
   setThemeId: (id: ThemeId) => void
   setRowStyle: (style: AccountRowStyle) => void
+  setBackgroundSyncEnabled: (enabled: boolean) => void
   selectFocusAccount: (id: string | 'all') => void
   setCategory: (category: InboxCategory) => void
   connectImapAccount: (input: ConnectImapInput) => Promise<void>
   connectOAuthAccount: (input: ConnectOAuthInput) => Promise<void>
   removeAccount: (accountId: string) => Promise<void>
+  createCalendarEvent: (opts: {
+    accountId?: string
+    title: string
+    startAt: number
+    endAt: number
+    allDay: boolean
+    location?: string
+    description?: string
+  }) => Promise<void>
+  deleteCalendarEvent: (eventId: string) => void
+  addIcsFeed: (name: string, url: string, color?: string) => Promise<void>
+  removeIcsFeed: (feedId: string) => void
   markThreadRead: (threadId: string, isRead: boolean) => void
   toggleStarThread: (threadId: string) => void
   archiveThread: (threadId: string) => void
@@ -135,16 +159,36 @@ function cancelBackgroundFlush(key: string): void {
   }
 }
 
+function syncWorkManagerSchedule(enabled: boolean, accounts: StoredAccount[]): void {
+  const imapPayload = accounts
+    .filter((a) => a.isEnabled && a.provider === 'imap' && a.imapHost)
+    .map((a) => ({
+      id: a.id,
+      name: a.name,
+      email: a.email,
+      username: a.username || a.email,
+      imapHost: a.imapHost,
+      imapPort: a.imapPort || 993,
+      imapSecure: a.imapSecure !== false,
+      smtpHost: a.smtpHost || a.imapHost,
+      smtpPort: a.smtpPort || 465,
+      smtpSecure: a.smtpSecure !== false
+    }))
+  void configureBackgroundSync(enabled && imapPayload.length > 0, 15, JSON.stringify(imapPayload))
+}
+
 export const useMobileStore = create<MobileAppState>((set, get) => ({
   initialized: false,
   isDemoMode: true,
   themeId: 'dark',
   rowStyle: 'gradient',
+  backgroundSyncEnabled: true,
   focusAccountId: 'all',
   category: 'all',
   accounts: DEMO_ACCOUNTS,
   threads: DEMO_THREADS,
   calendarEvents: DEMO_CALENDAR_EVENTS,
+  calendarFeeds: [],
   isSyncing: false,
   toast: null,
 
@@ -153,17 +197,24 @@ export const useMobileStore = create<MobileAppState>((set, get) => ({
     void ensureNotificationChannels()
     try {
       const prefs = loadSavedPreferences()
+      const bgPref = getKvSetting('backgroundSyncEnabled')
+      const bgEnabled = bgPref === null ? true : bgPref === '1'
       const storedAccounts = listAccounts()
+      const feeds = listCalendarFeeds()
       if (storedAccounts.length > 0) {
         const storedThreads = loadThreadsForUi(storedAccounts)
+        const storedEvents = loadCalendarEventsForUi(storedAccounts)
+        syncWorkManagerSchedule(bgEnabled, storedAccounts)
         set({
           initialized: true,
           isDemoMode: false,
           themeId: prefs.themeId,
           rowStyle: prefs.rowStyle,
+          backgroundSyncEnabled: bgEnabled,
           accounts: storedAccounts,
           threads: storedThreads,
-          calendarEvents: []
+          calendarEvents: storedEvents,
+          calendarFeeds: feeds
         })
         void get().triggerSync()
       } else {
@@ -172,9 +223,11 @@ export const useMobileStore = create<MobileAppState>((set, get) => ({
           isDemoMode: true,
           themeId: prefs.themeId,
           rowStyle: prefs.rowStyle,
+          backgroundSyncEnabled: bgEnabled,
           accounts: DEMO_ACCOUNTS,
           threads: DEMO_THREADS,
-          calendarEvents: DEMO_CALENDAR_EVENTS
+          calendarEvents: DEMO_CALENDAR_EVENTS,
+          calendarFeeds: feeds
         })
       }
     } catch {
@@ -185,12 +238,17 @@ export const useMobileStore = create<MobileAppState>((set, get) => ({
   reloadFromDb: () => {
     try {
       const storedAccounts = listAccounts()
+      const feeds = listCalendarFeeds()
       if (storedAccounts.length > 0) {
         const storedThreads = loadThreadsForUi(storedAccounts)
+        const storedEvents = loadCalendarEventsForUi(storedAccounts)
+        syncWorkManagerSchedule(get().backgroundSyncEnabled, storedAccounts)
         set((state) => ({
           isDemoMode: false,
           accounts: storedAccounts,
           threads: storedThreads,
+          calendarEvents: storedEvents,
+          calendarFeeds: feeds,
           focusAccountId:
             state.focusAccountId === 'all' ||
             storedAccounts.some((a) => a.id === state.focusAccountId)
@@ -198,12 +256,14 @@ export const useMobileStore = create<MobileAppState>((set, get) => ({
               : 'all'
         }))
       } else {
+        syncWorkManagerSchedule(false, [])
         set({
           isDemoMode: true,
           focusAccountId: 'all',
           accounts: DEMO_ACCOUNTS,
           threads: DEMO_THREADS,
-          calendarEvents: DEMO_CALENDAR_EVENTS
+          calendarEvents: DEMO_CALENDAR_EVENTS,
+          calendarFeeds: feeds
         })
       }
     } catch {
@@ -227,6 +287,64 @@ export const useMobileStore = create<MobileAppState>((set, get) => ({
     } catch {
       // Ignore persistence error
     }
+  },
+
+  setBackgroundSyncEnabled: (enabled) => {
+    set({ backgroundSyncEnabled: enabled })
+    try {
+      setKvSetting('backgroundSyncEnabled', enabled ? '1' : '0')
+      const storedAccounts = listAccounts()
+      syncWorkManagerSchedule(enabled, storedAccounts)
+    } catch {
+      // Ignore persistence error
+    }
+  },
+
+  createCalendarEvent: async (opts) => {
+    const storedAccounts = listAccounts()
+    const targetAcc = opts.accountId
+      ? storedAccounts.find((a) => a.id === opts.accountId)
+      : storedAccounts[0]
+    await createRemoteOrLocalEvent({
+      account: targetAcc,
+      title: opts.title,
+      startAt: opts.startAt,
+      endAt: opts.endAt,
+      allDay: opts.allDay,
+      location: opts.location,
+      description: opts.description
+    })
+    get().reloadFromDb()
+    get().showToast(`Added "${opts.title}"`, undefined, 2200)
+  },
+
+  deleteCalendarEvent: (eventId) => {
+    deleteCalendarEventById(eventId)
+    get().reloadFromDb()
+    get().showToast('Event deleted', undefined, 2000)
+  },
+
+  addIcsFeed: async (name, url, color = '#3B82F6') => {
+    const trimmedUrl = url.trim()
+    if (!trimmedUrl.startsWith('http://') && !trimmedUrl.startsWith('https://')) {
+      throw new Error('Enter a valid http:// or https:// .ics calendar URL.')
+    }
+    const id = `feed-${Date.now()}`
+    upsertCalendarFeed({
+      id,
+      name: name.trim() || 'Subscribed Calendar',
+      url: trimmedUrl,
+      color
+    })
+    await syncAllCalendars()
+    get().reloadFromDb()
+    get().showToast(`Subscribed to ${name.trim() || 'calendar feed'}`, undefined, 2400)
+  },
+
+  removeIcsFeed: (feedId) => {
+    deleteCalendarFeedById(feedId)
+    get().reloadFromDb()
+    get().showToast('Calendar feed removed', undefined, 2000)
   },
 
   selectFocusAccount: (id) =>
@@ -588,7 +706,7 @@ export const useMobileStore = create<MobileAppState>((set, get) => ({
 
     set({ isSyncing: true })
     try {
-      const res = await syncAllAccounts()
+      const [res] = await Promise.all([syncAllAccounts(), syncAllCalendars()])
       get().reloadFromDb()
       if (res.errors.length > 0) {
         get().showToast(`Sync issue: ${res.errors[0]}`, undefined, 3600)

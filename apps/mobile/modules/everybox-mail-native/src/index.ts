@@ -119,6 +119,12 @@ interface EveryBoxMailNativeModuleType {
     category: 'people' | 'updates'
     signInCode?: string | null
   }): Promise<boolean>
+  configureBackgroundSync(
+    enabled: boolean,
+    intervalMinutes: number,
+    accountsJson: string
+  ): Promise<boolean>
+  triggerBackgroundSyncNow(): Promise<boolean>
 }
 
 const NativeModule = requireOptionalNativeModule<EveryBoxMailNativeModuleType>('EveryBoxMailNative')
@@ -212,6 +218,28 @@ export async function showMailNotification(payload: {
   if (!NativeModule) return false
   try {
     return await NativeModule.showMailNotification(payload)
+  } catch {
+    return false
+  }
+}
+
+export async function configureBackgroundSync(
+  enabled: boolean,
+  intervalMinutes: number,
+  accountsJson: string
+): Promise<boolean> {
+  if (!NativeModule) return false
+  try {
+    return await NativeModule.configureBackgroundSync(enabled, intervalMinutes, accountsJson)
+  } catch {
+    return false
+  }
+}
+
+export async function triggerBackgroundSyncNow(): Promise<boolean> {
+  if (!NativeModule) return false
+  try {
+    return await NativeModule.triggerBackgroundSyncNow()
   } catch {
     return false
   }

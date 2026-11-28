@@ -1,5 +1,5 @@
-import React, { useMemo } from 'react'
-import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native'
+import React, { useMemo, useState } from 'react'
+import { Pressable, ScrollView, StyleSheet, Switch, Text, TextInput, View } from 'react-native'
 import { useRouter } from 'expo-router'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import * as Haptics from 'expo-haptics'
@@ -21,7 +21,10 @@ import {
   type AccountRowStyle,
   type ThemeId
 } from '@everybox/shared'
-import { getNativeBridgeStatus } from '../modules/everybox-mail-native/src'
+import {
+  getNativeBridgeStatus,
+  triggerBackgroundSyncNow
+} from '../modules/everybox-mail-native/src'
 import { useMobileStore } from '../src/store/useMobileStore'
 import { AccountBadge } from '../src/components/AccountBadge'
 
@@ -38,11 +41,20 @@ export default function SettingsScreen() {
   const themeId = useMobileStore((s) => s.themeId)
   const rowStyle = useMobileStore((s) => s.rowStyle)
   const isDemoMode = useMobileStore((s) => s.isDemoMode)
+  const backgroundSyncEnabled = useMobileStore((s) => s.backgroundSyncEnabled)
   const accounts = useMobileStore((s) => s.accounts)
+  const calendarFeeds = useMobileStore((s) => s.calendarFeeds)
   const setThemeId = useMobileStore((s) => s.setThemeId)
   const setRowStyle = useMobileStore((s) => s.setRowStyle)
+  const setBackgroundSyncEnabled = useMobileStore((s) => s.setBackgroundSyncEnabled)
   const removeAccount = useMobileStore((s) => s.removeAccount)
+  const addIcsFeed = useMobileStore((s) => s.addIcsFeed)
+  const removeIcsFeed = useMobileStore((s) => s.removeIcsFeed)
   const showToast = useMobileStore((s) => s.showToast)
+
+  const [feedName, setFeedName] = useState('')
+  const [feedUrl, setFeedUrl] = useState('')
+  const [addingFeed, setAddingFeed] = useState(false)
 
   const theme = getThemeTokens(themeId)
   const bridgeStatus = useMemo(() => getNativeBridgeStatus(), [])
@@ -239,6 +251,153 @@ export default function SettingsScreen() {
               </Text>
             </Pressable>
           ))}
+        </View>
+
+        {/* Background Sync (WorkManager) */}
+        <View style={styles.section}>
+          <Text style={[styles.sectionTitle, { color: theme.textPrimary }]}>
+            Background Mail Sync
+          </Text>
+          <View
+            style={[
+              styles.bridgeCard,
+              { backgroundColor: theme.bgElevated, borderColor: theme.borderSubtle }
+            ]}
+          >
+            <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
+              <View style={{ flex: 1, paddingRight: 12 }}>
+                <Text style={[styles.accName, { color: theme.textPrimary }]}>
+                  Check every 15 minutes
+                </Text>
+                <Text style={[styles.accEmail, { color: theme.textMuted }]}>
+                  Native Android WorkManager fetches new mail and 2FA codes without waking JS.
+                </Text>
+              </View>
+              <Switch
+                value={backgroundSyncEnabled}
+                onValueChange={(v) => {
+                  void Haptics.selectionAsync()
+                  setBackgroundSyncEnabled(v)
+                }}
+              />
+            </View>
+            <Pressable
+              onPress={async () => {
+                void Haptics.selectionAsync()
+                await triggerBackgroundSyncNow()
+                showToast('Queued background check now', undefined, 2000)
+              }}
+              style={[
+                styles.providerTag,
+                { backgroundColor: theme.accentSoft, alignSelf: 'flex-start', marginTop: 4 }
+              ]}
+            >
+              <Text style={[styles.providerText, { color: theme.accentText }]}>
+                Run Background Check Now
+              </Text>
+            </Pressable>
+          </View>
+        </View>
+
+        {/* Subscribed .ics Calendar Feeds */}
+        <View style={styles.section}>
+          <Text style={[styles.sectionTitle, { color: theme.textPrimary }]}>
+            Subscribed Calendar Feeds (.ics)
+          </Text>
+          {calendarFeeds.map((feed) => (
+            <View
+              key={feed.id}
+              style={[
+                styles.accountRow,
+                { backgroundColor: theme.bgElevated, borderColor: theme.borderSubtle }
+              ]}
+            >
+              <View style={{ flex: 1 }}>
+                <Text style={[styles.accName, { color: theme.textPrimary }]}>{feed.name}</Text>
+                <Text numberOfLines={1} style={[styles.accEmail, { color: theme.textMuted }]}>
+                  {feed.url}
+                </Text>
+              </View>
+              <Pressable
+                onPress={() => removeIcsFeed(feed.id)}
+                accessibilityLabel={`Remove ${feed.name}`}
+                style={styles.iconBtn}
+              >
+                <Trash2 size={17} color={theme.danger} />
+              </Pressable>
+            </View>
+          ))}
+          <View
+            style={[
+              styles.bridgeCard,
+              { backgroundColor: theme.bgElevated, borderColor: theme.borderSubtle }
+            ]}
+          >
+            <TextInput
+              value={feedName}
+              onChangeText={setFeedName}
+              placeholder="Calendar name (e.g. Family, Holidays)"
+              placeholderTextColor={theme.textMuted}
+              style={{
+                height: 40,
+                borderRadius: 8,
+                borderWidth: 1,
+                borderColor: theme.borderStrong,
+                backgroundColor: theme.bgMain,
+                color: theme.textPrimary,
+                paddingHorizontal: 10,
+                fontSize: 13.5
+              }}
+            />
+            <TextInput
+              value={feedUrl}
+              onChangeText={setFeedUrl}
+              placeholder="https://.../calendar.ics"
+              placeholderTextColor={theme.textMuted}
+              autoCapitalize="none"
+              autoCorrect={false}
+              style={{
+                height: 40,
+                borderRadius: 8,
+                borderWidth: 1,
+                borderColor: theme.borderStrong,
+                backgroundColor: theme.bgMain,
+                color: theme.textPrimary,
+                paddingHorizontal: 10,
+                fontSize: 13.5
+              }}
+            />
+            <Pressable
+              disabled={addingFeed}
+              onPress={async () => {
+                if (!feedUrl.trim()) return
+                setAddingFeed(true)
+                try {
+                  await addIcsFeed(feedName, feedUrl)
+                  setFeedName('')
+                  setFeedUrl('')
+                } catch (err) {
+                  showToast(err instanceof Error ? err.message : String(err), undefined, 2600)
+                } finally {
+                  setAddingFeed(false)
+                }
+              }}
+              style={[
+                styles.providerTag,
+                {
+                  backgroundColor: theme.accentBtn,
+                  alignSelf: 'flex-start',
+                  paddingHorizontal: 14,
+                  paddingVertical: 8,
+                  opacity: addingFeed ? 0.6 : 1
+                }
+              ]}
+            >
+              <Text style={[styles.providerText, { color: theme.onPrimary }]}>
+                {addingFeed ? 'Subscribing…' : 'Subscribe to .ics Feed'}
+              </Text>
+            </Pressable>
+          </View>
         </View>
 
         {/* Native Kotlin Bridge Status Readout */}
