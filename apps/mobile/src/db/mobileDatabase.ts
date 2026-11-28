@@ -6,6 +6,10 @@ export interface StoredAccount extends Account {
   username?: string
   specialFoldersJson?: string
   imapSyncStateJson?: string
+  oauthClientId?: string
+  gmailHistoryId?: string
+  graphDeltaLinksJson?: string
+  syncBackoffUntil?: number
   lastError?: string
 }
 
@@ -40,6 +44,7 @@ export interface StoredMessageRecord {
   threadId: string
   accountId: string
   remoteUid: number
+  remoteId?: string
   remoteFolder: string
   messageIdHeader: string
   fromName: string
@@ -77,7 +82,7 @@ export interface StoredThreadRecord {
 }
 
 const DB_NAME = 'everybox.sqlite'
-const CURRENT_SCHEMA_VERSION = 1
+const CURRENT_SCHEMA_VERSION = 2
 
 let dbInstance: SQLite.SQLiteDatabase | null = null
 
@@ -229,8 +234,15 @@ function runMigrations(db: SQLite.SQLiteDatabase): void {
         );
         CREATE INDEX IF NOT EXISTS idx_mutation_guards_exp ON mutation_guards(expires_at);
       `)
-      db.execSync(`PRAGMA user_version = ${CURRENT_SCHEMA_VERSION};`)
     }
+    if (version < 2) {
+      try { db.execSync('ALTER TABLE accounts ADD COLUMN oauth_client_id TEXT;') } catch {}
+      try { db.execSync('ALTER TABLE accounts ADD COLUMN gmail_history_id TEXT;') } catch {}
+      try { db.execSync('ALTER TABLE accounts ADD COLUMN graph_delta_links_json TEXT;') } catch {}
+      try { db.execSync('ALTER TABLE accounts ADD COLUMN sync_backoff_until INTEGER;') } catch {}
+      try { db.execSync("ALTER TABLE messages ADD COLUMN remote_id TEXT NOT NULL DEFAULT '';") } catch {}
+    }
+    db.execSync(`PRAGMA user_version = ${CURRENT_SCHEMA_VERSION};`)
   })
 }
 
@@ -278,6 +290,10 @@ export function listAccounts(): StoredAccount[] {
     smtpSecure: r.smtp_secure != null ? Boolean(r.smtp_secure) : true,
     specialFoldersJson: r.special_folders_json ? String(r.special_folders_json) : undefined,
     imapSyncStateJson: r.imap_sync_state_json ? String(r.imap_sync_state_json) : undefined,
+    oauthClientId: r.oauth_client_id ? String(r.oauth_client_id) : undefined,
+    gmailHistoryId: r.gmail_history_id ? String(r.gmail_history_id) : undefined,
+    graphDeltaLinksJson: r.graph_delta_links_json ? String(r.graph_delta_links_json) : undefined,
+    syncBackoffUntil: r.sync_backoff_until != null ? Number(r.sync_backoff_until) : undefined,
     calendarEnabled: Boolean(r.calendar_enabled),
     lastSyncAt: r.last_sync_at != null ? Number(r.last_sync_at) : undefined,
     syncStatus: (String(r.sync_status || 'idle') as Account['syncStatus']),
@@ -291,8 +307,9 @@ export function upsertAccount(account: StoredAccount): void {
     `INSERT INTO accounts (
       id, provider, name, email, color, icon, signature_html, is_enabled,
       username, imap_host, imap_port, imap_secure, smtp_host, smtp_port, smtp_secure,
-      special_folders_json, imap_sync_state_json, calendar_enabled, last_sync_at, sync_status, last_error
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      special_folders_json, imap_sync_state_json, oauth_client_id, gmail_history_id,
+      graph_delta_links_json, sync_backoff_until, calendar_enabled, last_sync_at, sync_status, last_error
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET
       provider = excluded.provider,
       name = excluded.name,
@@ -310,6 +327,10 @@ export function upsertAccount(account: StoredAccount): void {
       smtp_secure = excluded.smtp_secure,
       special_folders_json = excluded.special_folders_json,
       imap_sync_state_json = excluded.imap_sync_state_json,
+      oauth_client_id = excluded.oauth_client_id,
+      gmail_history_id = excluded.gmail_history_id,
+      graph_delta_links_json = excluded.graph_delta_links_json,
+      sync_backoff_until = excluded.sync_backoff_until,
       calendar_enabled = excluded.calendar_enabled,
       last_sync_at = excluded.last_sync_at,
       sync_status = excluded.sync_status,
@@ -332,6 +353,10 @@ export function upsertAccount(account: StoredAccount): void {
       account.smtpSecure === false ? 0 : 1,
       account.specialFoldersJson ?? null,
       account.imapSyncStateJson ?? null,
+      account.oauthClientId ?? null,
+      account.gmailHistoryId ?? null,
+      account.graphDeltaLinksJson ?? null,
+      account.syncBackoffUntil ?? null,
       account.calendarEnabled === false ? 0 : 1,
       account.lastSyncAt ?? null,
       account.syncStatus ?? 'idle',
@@ -356,6 +381,9 @@ export function updateAccountSyncMeta(
     lastError?: string | null
     specialFoldersJson?: string
     imapSyncStateJson?: string
+    gmailHistoryId?: string | null
+    graphDeltaLinksJson?: string | null
+    syncBackoffUntil?: number | null
   }
 ): void {
   const db = getMobileDb()
@@ -365,7 +393,10 @@ export function updateAccountSyncMeta(
          last_sync_at = COALESCE(?, last_sync_at),
          last_error = ?,
          special_folders_json = COALESCE(?, special_folders_json),
-         imap_sync_state_json = COALESCE(?, imap_sync_state_json)
+         imap_sync_state_json = COALESCE(?, imap_sync_state_json),
+         gmail_history_id = COALESCE(?, gmail_history_id),
+         graph_delta_links_json = COALESCE(?, graph_delta_links_json),
+         sync_backoff_until = ?
      WHERE id = ?;`,
     [
       meta.syncStatus,
@@ -373,6 +404,9 @@ export function updateAccountSyncMeta(
       meta.lastError ?? null,
       meta.specialFoldersJson ?? null,
       meta.imapSyncStateJson ?? null,
+      meta.gmailHistoryId ?? null,
+      meta.graphDeltaLinksJson ?? null,
+      meta.syncBackoffUntil ?? null,
       accountId
     ]
   )
@@ -414,14 +448,18 @@ export function enqueueThreadMutation(opts: {
   const queueId = `q-${now}-${Math.random().toString(36).slice(2, 8)}`
 
   db.withTransactionSync(() => {
-    // Capture message folder/UID snapshot for IMAP folder-scoped UID actions
-    const msgs = db.getAllSync<{ remote_uid: number; remote_folder: string }>(
-      'SELECT remote_uid, remote_folder FROM messages WHERE thread_id = ? AND remote_uid > 0;',
+    // Capture message folder/UID and remoteId snapshot for IMAP/Gmail/Graph actions
+    const msgs = db.getAllSync<{ remote_uid: number; remote_id: string; remote_folder: string }>(
+      'SELECT remote_uid, remote_id, remote_folder FROM messages WHERE thread_id = ?;',
       [opts.threadId]
     )
     const payload = JSON.stringify({
       threadId: opts.threadId,
-      targets: msgs.map((m) => ({ uid: m.remote_uid, folderPath: m.remote_folder }))
+      targets: msgs.map((m) => ({
+        uid: m.remote_uid,
+        remoteId: m.remote_id,
+        folderPath: m.remote_folder
+      }))
     })
 
     if (opts.action === 'archive') {
@@ -611,12 +649,13 @@ export function upsertSyncedThreadsAndMessages(
     for (const m of messages) {
       db.runSync(
         `INSERT INTO messages (
-          id, thread_id, account_id, remote_uid, remote_folder, message_id_header,
+          id, thread_id, account_id, remote_uid, remote_id, remote_folder, message_id_header,
           from_name, from_email, to_label, subject, snippet, body_text, body_html,
           attachments_json, sent_at, is_self, is_read, is_starred, is_replied
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
           remote_uid = excluded.remote_uid,
+          remote_id = excluded.remote_id,
           remote_folder = excluded.remote_folder,
           snippet = excluded.snippet,
           body_text = excluded.body_text,
@@ -630,6 +669,7 @@ export function upsertSyncedThreadsAndMessages(
           m.threadId,
           m.accountId,
           m.remoteUid,
+          m.remoteId ?? '',
           m.remoteFolder,
           m.messageIdHeader,
           m.fromName,
@@ -727,6 +767,7 @@ export function loadThreadsForUi(accounts: StoredAccount[]): MobileThreadItem[] 
       dateLabel: new Date(sentAt).toLocaleDateString([], { month: 'short', day: 'numeric' }),
       snippet: String(r.snippet || ''),
       body: String(r.body_text || r.snippet || ''),
+      bodyHtml: r.body_html ? String(r.body_html) : undefined,
       isSelf: Boolean(r.is_self),
       attachment: att
     }

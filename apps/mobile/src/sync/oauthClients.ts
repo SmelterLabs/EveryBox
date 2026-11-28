@@ -1,0 +1,236 @@
+import * as AuthSession from 'expo-auth-session'
+import * as WebBrowser from 'expo-web-browser'
+import { getSecret, setSecret } from '../../modules/everybox-mail-native/src'
+
+WebBrowser.maybeCompleteAuthSession()
+
+export interface StoredOAuthTokens {
+  provider: 'gmail' | 'microsoft'
+  clientId: string
+  accessToken: string
+  refreshToken?: string
+  expiresAt: number
+  email?: string
+  displayName?: string
+}
+
+const GOOGLE_DISCOVERY: AuthSession.DiscoveryDocument = {
+  authorizationEndpoint: 'https://accounts.google.com/o/oauth2/v2/auth',
+  tokenEndpoint: 'https://oauth2.googleapis.com/token',
+  revocationEndpoint: 'https://oauth2.googleapis.com/revoke'
+}
+
+const MICROSOFT_DISCOVERY: AuthSession.DiscoveryDocument = {
+  authorizationEndpoint: 'https://login.microsoftonline.com/common/oauth2/v2.0/authorize',
+  tokenEndpoint: 'https://login.microsoftonline.com/common/oauth2/v2.0/token'
+}
+
+export function oauthSecretKey(provider: 'gmail' | 'microsoft', accountId: string): string {
+  return `${provider}_tokens:${accountId}`
+}
+
+export function getOAuthRedirectUri(): string {
+  return AuthSession.makeRedirectUri({
+    scheme: 'everybox',
+    path: 'oauthredirect'
+  })
+}
+
+export async function signInWithGooglePkce(clientId: string): Promise<StoredOAuthTokens> {
+  const trimmedClientId = clientId.trim()
+  if (!trimmedClientId) {
+    throw new Error('Google OAuth Client ID is required.')
+  }
+  const redirectUri = getOAuthRedirectUri()
+  const request = new AuthSession.AuthRequest({
+    clientId: trimmedClientId,
+    redirectUri,
+    usePKCE: true,
+    responseType: AuthSession.ResponseType.Code,
+    scopes: [
+      'openid',
+      'email',
+      'profile',
+      'https://www.googleapis.com/auth/gmail.modify',
+      'https://www.googleapis.com/auth/gmail.send',
+      'https://www.googleapis.com/auth/calendar'
+    ],
+    extraParams: {
+      access_type: 'offline',
+      prompt: 'consent'
+    }
+  })
+
+  const result = await request.promptAsync(GOOGLE_DISCOVERY)
+  if (result.type !== 'success' || !result.params?.code) {
+    throw new Error(
+      result.type === 'cancel' || result.type === 'dismiss'
+        ? 'Google sign-in was cancelled.'
+        : 'Google sign-in did not return an authorization code.'
+    )
+  }
+
+  const tokenRes = await AuthSession.exchangeCodeAsync(
+    {
+      clientId: trimmedClientId,
+      code: result.params.code,
+      redirectUri,
+      extraParams: request.codeVerifier ? { code_verifier: request.codeVerifier } : undefined
+    },
+    GOOGLE_DISCOVERY
+  )
+
+  const accessToken = tokenRes.accessToken
+  const expiresInSec = tokenRes.expiresIn ?? 3600
+  const profile = await fetchGoogleUserInfo(accessToken)
+
+  return {
+    provider: 'gmail',
+    clientId: trimmedClientId,
+    accessToken,
+    refreshToken: tokenRes.refreshToken,
+    expiresAt: Date.now() + expiresInSec * 1000,
+    email: profile.email,
+    displayName: profile.name
+  }
+}
+
+export async function signInWithMicrosoftPkce(clientId: string): Promise<StoredOAuthTokens> {
+  const trimmedClientId = clientId.trim()
+  if (!trimmedClientId) {
+    throw new Error('Microsoft Entra Application (Client) ID is required.')
+  }
+  const redirectUri = getOAuthRedirectUri()
+  const request = new AuthSession.AuthRequest({
+    clientId: trimmedClientId,
+    redirectUri,
+    usePKCE: true,
+    responseType: AuthSession.ResponseType.Code,
+    scopes: [
+      'openid',
+      'profile',
+      'email',
+      'offline_access',
+      'User.Read',
+      'Mail.ReadWrite',
+      'Mail.Send',
+      'Calendars.ReadWrite'
+    ],
+    extraParams: {
+      prompt: 'select_account'
+    }
+  })
+
+  const result = await request.promptAsync(MICROSOFT_DISCOVERY)
+  if (result.type !== 'success' || !result.params?.code) {
+    throw new Error(
+      result.type === 'cancel' || result.type === 'dismiss'
+        ? 'Microsoft sign-in was cancelled.'
+        : 'Microsoft sign-in did not return an authorization code.'
+    )
+  }
+
+  const tokenRes = await AuthSession.exchangeCodeAsync(
+    {
+      clientId: trimmedClientId,
+      code: result.params.code,
+      redirectUri,
+      extraParams: request.codeVerifier ? { code_verifier: request.codeVerifier } : undefined
+    },
+    MICROSOFT_DISCOVERY
+  )
+
+  const accessToken = tokenRes.accessToken
+  const expiresInSec = tokenRes.expiresIn ?? 3600
+  const profile = await fetchMicrosoftUserInfo(accessToken)
+
+  return {
+    provider: 'microsoft',
+    clientId: trimmedClientId,
+    accessToken,
+    refreshToken: tokenRes.refreshToken,
+    expiresAt: Date.now() + expiresInSec * 1000,
+    email: profile.email,
+    displayName: profile.name
+  }
+}
+
+async function fetchGoogleUserInfo(
+  accessToken: string
+): Promise<{ email: string; name: string }> {
+  const resp = await fetch('https://www.googleapis.com/oauth2/v2/userinfo', {
+    headers: { Authorization: `Bearer ${accessToken}` }
+  })
+  if (!resp.ok) {
+    throw new Error(`Failed to fetch Google profile (${resp.status})`)
+  }
+  const data = (await resp.json()) as { email?: string; name?: string }
+  return {
+    email: (data.email || '').trim().toLowerCase(),
+    name: (data.name || data.email?.split('@')[0] || 'Google').trim()
+  }
+}
+
+async function fetchMicrosoftUserInfo(
+  accessToken: string
+): Promise<{ email: string; name: string }> {
+  const resp = await fetch('https://graph.microsoft.com/v1.0/me', {
+    headers: { Authorization: `Bearer ${accessToken}` }
+  })
+  if (!resp.ok) {
+    throw new Error(`Failed to fetch Microsoft profile (${resp.status})`)
+  }
+  const data = (await resp.json()) as {
+    mail?: string
+    userPrincipalName?: string
+    displayName?: string
+  }
+  const email = (data.mail || data.userPrincipalName || '').trim().toLowerCase()
+  return {
+    email,
+    name: (data.displayName || email.split('@')[0] || 'Outlook').trim()
+  }
+}
+
+export async function saveOAuthTokens(
+  accountId: string,
+  tokens: StoredOAuthTokens
+): Promise<void> {
+  await setSecret(oauthSecretKey(tokens.provider, accountId), JSON.stringify(tokens))
+}
+
+export async function getValidOAuthAccessToken(
+  provider: 'gmail' | 'microsoft',
+  accountId: string
+): Promise<string> {
+  const raw = await getSecret(oauthSecretKey(provider, accountId))
+  if (!raw) {
+    throw new Error('OAuth session expired. Please reconnect this account in Settings.')
+  }
+  const tokens = JSON.parse(raw) as StoredOAuthTokens
+  // Refresh if within 2 minutes of expiry
+  if (tokens.expiresAt > Date.now() + 120_000) {
+    return tokens.accessToken
+  }
+  if (!tokens.refreshToken) {
+    throw new Error('No refresh token available. Please reconnect this account.')
+  }
+
+  const discovery = provider === 'gmail' ? GOOGLE_DISCOVERY : MICROSOFT_DISCOVERY
+  const refreshed = await AuthSession.refreshAsync(
+    {
+      clientId: tokens.clientId,
+      refreshToken: tokens.refreshToken
+    },
+    discovery
+  )
+
+  const updated: StoredOAuthTokens = {
+    ...tokens,
+    accessToken: refreshed.accessToken,
+    refreshToken: refreshed.refreshToken ?? tokens.refreshToken,
+    expiresAt: Date.now() + (refreshed.expiresIn ?? 3600) * 1000
+  }
+  await saveOAuthTokens(accountId, updated)
+  return updated.accessToken
+}

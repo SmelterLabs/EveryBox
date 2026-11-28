@@ -109,6 +109,16 @@ interface EveryBoxMailNativeModuleType {
     config: NativeImapConfig,
     payload: NativeSendPayload
   ): Promise<{ ok: boolean; messageId: string }>
+  ensureNotificationChannels(): Promise<boolean>
+  showMailNotification(payload: {
+    id?: number
+    senderName: string
+    subject: string
+    snippet?: string
+    accountName: string
+    category: 'people' | 'updates'
+    signInCode?: string | null
+  }): Promise<boolean>
 }
 
 const NativeModule = requireOptionalNativeModule<EveryBoxMailNativeModuleType>('EveryBoxMailNative')
@@ -179,4 +189,30 @@ export function sendImapMessage(
   payload: NativeSendPayload
 ): Promise<{ ok: boolean; messageId: string }> {
   return requireNative().sendImapMessage(config, payload)
+}
+
+export async function ensureNotificationChannels(): Promise<boolean> {
+  if (!NativeModule) return false
+  try {
+    return await NativeModule.ensureNotificationChannels()
+  } catch {
+    return false
+  }
+}
+
+export async function showMailNotification(payload: {
+  id?: number
+  senderName: string
+  subject: string
+  snippet?: string
+  accountName: string
+  category: 'people' | 'updates'
+  signInCode?: string | null
+}): Promise<boolean> {
+  if (!NativeModule) return false
+  try {
+    return await NativeModule.showMailNotification(payload)
+  } catch {
+    return false
+  }
 }

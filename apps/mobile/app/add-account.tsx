@@ -14,11 +14,13 @@ import {
 } from 'react-native'
 import { useLocalSearchParams, useRouter } from 'expo-router'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
+import * as Clipboard from 'expo-clipboard'
 import * as Haptics from 'expo-haptics'
 import {
   ArrowLeft,
   ChevronDown,
   ChevronRight,
+  Copy,
   ExternalLink,
   Lock,
   ShieldCheck
@@ -30,6 +32,7 @@ import {
   type AccountIconId
 } from '@everybox/shared'
 import { useMobileStore } from '../src/store/useMobileStore'
+import { getOAuthRedirectUri } from '../src/sync/oauthClients'
 import { AccountBadge } from '../src/components/AccountBadge'
 
 const ACCOUNT_COLORS = [
@@ -61,13 +64,19 @@ export default function AddAccountScreen() {
 
   const themeId = useMobileStore((s) => s.themeId)
   const connectImapAccount = useMobileStore((s) => s.connectImapAccount)
+  const connectOAuthAccount = useMobileStore((s) => s.connectOAuthAccount)
+  const showToast = useMobileStore((s) => s.showToast)
   const theme = getThemeTokens(themeId)
 
   const initialPreset = useMemo(
     () => (presetId ? findPresetById(presetId) : findPresetById('gmail-imap')),
     [presetId]
   )
+  const isOAuthPreset =
+    initialPreset?.provider === 'gmail' || initialPreset?.provider === 'microsoft'
+  const redirectUri = useMemo(() => getOAuthRedirectUri(), [])
 
+  const [oauthClientId, setOauthClientId] = useState('')
   const [name, setName] = useState('')
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
@@ -96,6 +105,35 @@ export default function AddAccountScreen() {
       if (detected.smtpHost) setSmtpHost(detected.smtpHost)
       setSmtpPort(String(detected.smtpPort ?? 465))
       setSmtpSecure(detected.smtpSecure ?? true)
+    }
+  }
+
+  const handleOAuthConnect = async () => {
+    setErrorMsg(null)
+    if (!oauthClientId.trim()) {
+      setErrorMsg(
+        initialPreset?.provider === 'gmail'
+          ? 'Enter your Google OAuth Android Client ID.'
+          : 'Enter your Microsoft Entra Application (Client) ID.'
+      )
+      return
+    }
+    setSubmitting(true)
+    try {
+      await connectOAuthAccount({
+        provider: initialPreset?.provider === 'microsoft' ? 'microsoft' : 'gmail',
+        clientId: oauthClientId.trim(),
+        name: name.trim() || undefined,
+        color,
+        icon
+      })
+      void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success)
+      router.replace('/(tabs)')
+    } catch (err) {
+      void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error)
+      setErrorMsg(err instanceof Error ? err.message : String(err))
+    } finally {
+      setSubmitting(false)
     }
   }
 
@@ -220,54 +258,110 @@ export default function AddAccountScreen() {
           />
         </View>
 
-        <View style={styles.fieldGroup}>
-          <Text style={[styles.label, { color: theme.textSecondary }]}>Email Address</Text>
-          <TextInput
-            value={email}
-            onChangeText={handleEmailChange}
-            placeholder="you@example.com"
-            placeholderTextColor={theme.textMuted}
-            keyboardType="email-address"
-            autoCapitalize="none"
-            autoCorrect={false}
-            style={[
-              styles.input,
-              {
-                backgroundColor: theme.bgElevated,
-                borderColor: theme.borderStrong,
-                color: theme.textPrimary
-              }
-            ]}
-          />
-        </View>
+        {isOAuthPreset ? (
+          <>
+            <View style={styles.fieldGroup}>
+              <Text style={[styles.label, { color: theme.textSecondary }]}>
+                {initialPreset?.provider === 'gmail'
+                  ? 'Google OAuth Client ID (PKCE)'
+                  : 'Microsoft Entra Application (Client) ID'}
+              </Text>
+              <TextInput
+                value={oauthClientId}
+                onChangeText={setOauthClientId}
+                placeholder={
+                  initialPreset?.provider === 'gmail'
+                    ? 'xxxx.apps.googleusercontent.com'
+                    : 'xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx'
+                }
+                placeholderTextColor={theme.textMuted}
+                autoCapitalize="none"
+                autoCorrect={false}
+                style={[
+                  styles.input,
+                  {
+                    backgroundColor: theme.bgElevated,
+                    borderColor: theme.borderStrong,
+                    color: theme.textPrimary
+                  }
+                ]}
+              />
+            </View>
 
-        <View style={styles.fieldGroup}>
-          <Text style={[styles.label, { color: theme.textSecondary }]}>
-            {activePreset?.authMode === 'app-password' ? 'App Password' : 'Password'}
-          </Text>
-          <View
-            style={[
-              styles.passwordWrap,
-              { backgroundColor: theme.bgElevated, borderColor: theme.borderStrong }
-            ]}
-          >
-            <Lock size={16} color={theme.textMuted} />
-            <TextInput
-              value={password}
-              onChangeText={setPassword}
-              placeholder={
-                activePreset?.authMode === 'app-password'
-                  ? '16-character app password'
-                  : 'Account password'
-              }
-              placeholderTextColor={theme.textMuted}
-              secureTextEntry
-              autoCapitalize="none"
-              autoCorrect={false}
-              style={[styles.passwordInput, { color: theme.textPrimary }]}
-            />
-          </View>
-        </View>
+            <Pressable
+              onPress={async () => {
+                await Clipboard.setStringAsync(redirectUri)
+                void Haptics.selectionAsync()
+                showToast('Copied redirect URI', undefined, 2000)
+              }}
+              style={[
+                styles.hintCard,
+                { backgroundColor: theme.bgElevated, borderColor: theme.borderSubtle }
+              ]}
+            >
+              <View style={styles.hintHeader}>
+                <Copy size={14} color={theme.accentText} />
+                <Text style={[styles.hintTitle, { color: theme.accentText }]}>
+                  Redirect URI (tap to copy)
+                </Text>
+              </View>
+              <Text style={[styles.hintBody, { color: theme.textSecondary, fontFamily: 'monospace' }]}>
+                {redirectUri}
+              </Text>
+            </Pressable>
+          </>
+        ) : (
+          <>
+            <View style={styles.fieldGroup}>
+              <Text style={[styles.label, { color: theme.textSecondary }]}>Email Address</Text>
+              <TextInput
+                value={email}
+                onChangeText={handleEmailChange}
+                placeholder="you@example.com"
+                placeholderTextColor={theme.textMuted}
+                keyboardType="email-address"
+                autoCapitalize="none"
+                autoCorrect={false}
+                style={[
+                  styles.input,
+                  {
+                    backgroundColor: theme.bgElevated,
+                    borderColor: theme.borderStrong,
+                    color: theme.textPrimary
+                  }
+                ]}
+              />
+            </View>
+
+            <View style={styles.fieldGroup}>
+              <Text style={[styles.label, { color: theme.textSecondary }]}>
+                {activePreset?.authMode === 'app-password' ? 'App Password' : 'Password'}
+              </Text>
+              <View
+                style={[
+                  styles.passwordWrap,
+                  { backgroundColor: theme.bgElevated, borderColor: theme.borderStrong }
+                ]}
+              >
+                <Lock size={16} color={theme.textMuted} />
+                <TextInput
+                  value={password}
+                  onChangeText={setPassword}
+                  placeholder={
+                    activePreset?.authMode === 'app-password'
+                      ? '16-character app password'
+                      : 'Account password'
+                  }
+                  placeholderTextColor={theme.textMuted}
+                  secureTextEntry
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                  style={[styles.passwordInput, { color: theme.textPrimary }]}
+                />
+              </View>
+            </View>
+          </>
+        )}
 
         {/* Color & Icon Picker */}
         <View style={styles.fieldGroup}>
@@ -316,25 +410,27 @@ export default function AddAccountScreen() {
           </View>
         </View>
 
-        {/* Advanced Server Settings */}
-        <Pressable
-          onPress={() => setShowAdvanced((v) => !v)}
-          style={[
-            styles.advToggle,
-            { backgroundColor: theme.bgElevated, borderColor: theme.borderSubtle }
-          ]}
-        >
-          {showAdvanced ? (
-            <ChevronDown size={16} color={theme.textSecondary} />
-          ) : (
-            <ChevronRight size={16} color={theme.textSecondary} />
-          )}
-          <Text style={[styles.advToggleText, { color: theme.textPrimary }]}>
-            IMAP / SMTP Server Settings
-          </Text>
-        </Pressable>
+        {/* Advanced Server Settings (IMAP/SMTP only) */}
+        {!isOAuthPreset && (
+          <Pressable
+            onPress={() => setShowAdvanced((v) => !v)}
+            style={[
+              styles.advToggle,
+              { backgroundColor: theme.bgElevated, borderColor: theme.borderSubtle }
+            ]}
+          >
+            {showAdvanced ? (
+              <ChevronDown size={16} color={theme.textSecondary} />
+            ) : (
+              <ChevronRight size={16} color={theme.textSecondary} />
+            )}
+            <Text style={[styles.advToggleText, { color: theme.textPrimary }]}>
+              IMAP / SMTP Server Settings
+            </Text>
+          </Pressable>
+        )}
 
-        {showAdvanced && (
+        {!isOAuthPreset && showAdvanced && (
           <View
             style={[
               styles.advCard,
@@ -461,7 +557,7 @@ export default function AddAccountScreen() {
 
         <Pressable
           disabled={submitting}
-          onPress={() => void handleConnect()}
+          onPress={() => void (isOAuthPreset ? handleOAuthConnect() : handleConnect())}
           style={[
             styles.submitBtn,
             {
@@ -474,7 +570,11 @@ export default function AddAccountScreen() {
             <ActivityIndicator color={theme.onPrimary} />
           ) : (
             <Text style={[styles.submitText, { color: theme.onPrimary }]}>
-              Test &amp; Connect Account
+              {isOAuthPreset
+                ? initialPreset?.provider === 'gmail'
+                  ? 'Sign in with Google'
+                  : 'Sign in with Microsoft'
+                : 'Test & Connect Account'}
             </Text>
           )}
         </Pressable>

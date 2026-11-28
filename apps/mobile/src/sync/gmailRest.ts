@@ -1,0 +1,291 @@
+import { getValidOAuthAccessToken } from './oauthClients'
+
+export interface GmailNormalizedMessage {
+  remoteId: string
+  threadId: string
+  folderRole: 'inbox' | 'sent' | 'archive' | 'trash' | 'junk'
+  messageIdHeader: string
+  fromName: string
+  fromEmail: string
+  toLabel: string
+  subject: string
+  snippet: string
+  bodyText: string
+  bodyHtml: string
+  listUnsubscribe?: string
+  sentAt: number
+  isRead: boolean
+  isStarred: boolean
+  isReplied: boolean
+  isSelf: boolean
+  attachments: Array<{ filename: string; contentType: string; size: number }>
+}
+
+const GMAIL_BASE = 'https://gmail.googleapis.com/gmail/v1/users/me'
+
+function decodeBase64Url(input: string): string {
+  try {
+    const normalized = input.replace(/-/g, '+').replace(/_/g, '/')
+    const pad = normalized.length % 4 === 0 ? '' : '='.repeat(4 - (normalized.length % 4))
+    const bin = atob(normalized + pad)
+    const bytes = new Uint8Array(bin.length)
+    for (let i = 0; i < bin.length; i++) {
+      bytes[i] = bin.charCodeAt(i)
+    }
+    return new TextDecoder('utf-8', { fatal: false }).decode(bytes)
+  } catch {
+    return ''
+  }
+}
+
+function encodeBase64Url(str: string): string {
+  const bytes = new TextEncoder().encode(str)
+  let bin = ''
+  for (let i = 0; i < bytes.length; i++) {
+    bin += String.fromCharCode(bytes[i])
+  }
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
+}
+
+function parseEmailHeader(raw: string): { name: string; email: string } {
+  const trimmed = (raw || '').trim()
+  const match = trimmed.match(/^(.*?)\s*<([^<>]+)>$/)
+  if (match) {
+    const name = match[1].replace(/^["']|["']$/g, '').trim()
+    const email = match[2].trim().toLowerCase()
+    return { name: name || email.split('@')[0], email }
+  }
+  return { name: trimmed.split('@')[0] || 'Unknown', email: trimmed.toLowerCase() }
+}
+
+interface GmailPart {
+  mimeType?: string
+  filename?: string
+  body?: { data?: string; size?: number }
+  parts?: GmailPart[]
+}
+
+function extractGmailParts(
+  part: GmailPart | undefined,
+  out: { text: string; html: string; attachments: Array<{ filename: string; contentType: string; size: number }> }
+): void {
+  if (!part) return
+  if (part.filename && part.filename.trim().length > 0) {
+    out.attachments.push({
+      filename: part.filename,
+      contentType: part.mimeType || 'application/octet-stream',
+      size: part.body?.size ?? 0
+    })
+  }
+  if (part.mimeType === 'text/plain' && part.body?.data && !out.text) {
+    out.text = decodeBase64Url(part.body.data)
+  } else if (part.mimeType === 'text/html' && part.body?.data && !out.html) {
+    out.html = decodeBase64Url(part.body.data)
+  }
+  if (part.parts) {
+    for (const child of part.parts) {
+      extractGmailParts(child, out)
+    }
+  }
+}
+
+async function gmailFetch<T>(
+  accountId: string,
+  path: string,
+  init?: RequestInit
+): Promise<{ data: T; retryAfterMs?: number }> {
+  const token = await getValidOAuthAccessToken('gmail', accountId)
+  const resp = await fetch(`${GMAIL_BASE}${path}`, {
+    ...init,
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+      ...(init?.headers || {})
+    }
+  })
+  if (resp.status === 429 || resp.status === 403) {
+    const retrySec = Number.parseInt(resp.headers.get('Retry-After') || '60', 10)
+    const err = new Error(`Gmail rate limited (${resp.status})`) as Error & { retryAfterMs?: number }
+    err.retryAfterMs = (Number.isFinite(retrySec) ? retrySec : 60) * 1000
+    throw err
+  }
+  if (!resp.ok) {
+    const body = await resp.text().catch(() => '')
+    throw new Error(`Gmail API ${resp.status}: ${body.slice(0, 160)}`)
+  }
+  const data = (await resp.json()) as T
+  return { data }
+}
+
+export async function syncGmailAccount(opts: {
+  accountId: string
+  accountEmail: string
+  historyId?: string | null
+  maxMessages?: number
+}): Promise<{
+  historyId: string | null
+  messages: GmailNormalizedMessage[]
+}> {
+  const maxMessages = opts.maxMessages ?? 35
+  const messageIds = new Set<string>()
+  let latestHistoryId: string | null = opts.historyId ?? null
+
+  if (opts.historyId) {
+    try {
+      const { data } = await gmailFetch<{
+        historyId?: string
+        history?: Array<{ messagesAdded?: Array<{ message: { id: string } }> }>
+      }>(
+        opts.accountId,
+        `/history?startHistoryId=${encodeURIComponent(opts.historyId)}&historyTypes=messageAdded`
+      )
+      if (data.historyId) latestHistoryId = data.historyId
+      for (const h of data.history || []) {
+        for (const added of h.messagesAdded || []) {
+          if (added.message?.id) messageIds.add(added.message.id)
+        }
+      }
+    } catch {
+      // 404 history expired — fall back cleanly to windowed list
+      latestHistoryId = null
+    }
+  }
+
+  if (!latestHistoryId) {
+    const { data: profile } = await gmailFetch<{ historyId?: string }>(opts.accountId, '/profile')
+    latestHistoryId = profile.historyId ?? null
+
+    const { data: listRes } = await gmailFetch<{
+      messages?: Array<{ id: string }>
+    }>(opts.accountId, `/messages?maxResults=${maxMessages}&q=${encodeURIComponent('in:inbox OR in:sent')}`)
+    for (const m of listRes.messages || []) {
+      messageIds.add(m.id)
+    }
+  }
+
+  const normalized: GmailNormalizedMessage[] = []
+  const ids = Array.from(messageIds).slice(0, maxMessages)
+
+  for (const id of ids) {
+    try {
+      const { data: msg } = await gmailFetch<{
+        id: string
+        threadId: string
+        labelIds?: string[]
+        snippet?: string
+        internalDate?: string
+        payload?: GmailPart & { headers?: Array<{ name: string; value: string }> }
+      }>(opts.accountId, `/messages/${encodeURIComponent(id)}?format=full`)
+
+      const headers = new Map<string, string>()
+      for (const h of msg.payload?.headers || []) {
+        headers.set(h.name.toLowerCase(), h.value)
+      }
+
+      const from = parseEmailHeader(headers.get('from') || '')
+      const toRaw = headers.get('to') || ''
+      const subject = headers.get('subject') || '(No subject)'
+      const labels = new Set(msg.labelIds || [])
+      const folderRole: GmailNormalizedMessage['folderRole'] = labels.has('TRASH')
+        ? 'trash'
+        : labels.has('SPAM')
+          ? 'junk'
+          : labels.has('INBOX')
+            ? 'inbox'
+            : labels.has('SENT')
+              ? 'sent'
+              : 'archive'
+
+      const extracted = { text: '', html: '', attachments: [] as Array<{ filename: string; contentType: string; size: number }> }
+      extractGmailParts(msg.payload, extracted)
+
+      normalized.push({
+        remoteId: msg.id,
+        threadId: msg.threadId,
+        folderRole,
+        messageIdHeader: headers.get('message-id') || msg.id,
+        fromName: from.name,
+        fromEmail: from.email,
+        toLabel: toRaw ? `to ${toRaw}` : 'to you',
+        subject,
+        snippet: msg.snippet || extracted.text.slice(0, 160),
+        bodyText: extracted.text || msg.snippet || '',
+        bodyHtml: extracted.html,
+        listUnsubscribe: headers.get('list-unsubscribe'),
+        sentAt: Number(msg.internalDate || Date.now()),
+        isRead: !labels.has('UNREAD'),
+        isStarred: labels.has('STARRED'),
+        isReplied: labels.has('SENT'),
+        isSelf: from.email === opts.accountEmail.toLowerCase(),
+        attachments: extracted.attachments
+      })
+    } catch {
+      // Skip single failed message fetch
+    }
+  }
+
+  return { historyId: latestHistoryId, messages: normalized }
+}
+
+export async function applyGmailMutation(
+  accountId: string,
+  action: 'archive' | 'trash' | 'read' | 'unread' | 'star' | 'unstar' | 'delete',
+  remoteId: string
+): Promise<void> {
+  if (action === 'trash') {
+    await gmailFetch(accountId, `/messages/${encodeURIComponent(remoteId)}/trash`, {
+      method: 'POST'
+    })
+    return
+  }
+  if (action === 'delete') {
+    await gmailFetch(accountId, `/messages/${encodeURIComponent(remoteId)}`, {
+      method: 'DELETE'
+    })
+    return
+  }
+
+  const addLabelIds: string[] = []
+  const removeLabelIds: string[] = []
+  if (action === 'archive') removeLabelIds.push('INBOX')
+  if (action === 'read') removeLabelIds.push('UNREAD')
+  if (action === 'unread') addLabelIds.push('UNREAD')
+  if (action === 'star') addLabelIds.push('STARRED')
+  if (action === 'unstar') removeLabelIds.push('STARRED')
+
+  await gmailFetch(accountId, `/messages/${encodeURIComponent(remoteId)}/modify`, {
+    method: 'POST',
+    body: JSON.stringify({ addLabelIds, removeLabelIds })
+  })
+}
+
+export async function sendGmailMessage(
+  accountId: string,
+  payload: {
+    fromEmail: string
+    to: string[]
+    cc?: string[]
+    bcc?: string[]
+    subject: string
+    bodyText: string
+    inReplyTo?: string
+  }
+): Promise<void> {
+  const lines = [
+    `From: ${payload.fromEmail}`,
+    `To: ${payload.to.join(', ')}`,
+    ...(payload.cc?.length ? [`Cc: ${payload.cc.join(', ')}`] : []),
+    ...(payload.bcc?.length ? [`Bcc: ${payload.bcc.join(', ')}`] : []),
+    `Subject: ${payload.subject}`,
+    ...(payload.inReplyTo ? [`In-Reply-To: ${payload.inReplyTo}`] : []),
+    'MIME-Version: 1.0',
+    'Content-Type: text/plain; charset="UTF-8"',
+    '',
+    payload.bodyText
+  ]
+  const raw = encodeBase64Url(lines.join('\r\n'))
+  await gmailFetch(accountId, '/messages/send', {
+    method: 'POST',
+    body: JSON.stringify({ raw })
+  })
+}
