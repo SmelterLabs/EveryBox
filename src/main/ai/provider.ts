@@ -549,10 +549,10 @@ async function fetchOpenAiModels(apiKey: string | null): Promise<DiscoveredModel
 async function fetchGeminiModels(apiKey: string | null): Promise<DiscoveredModel[]> {
   if (!apiKey) return []
   try {
-    const res = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(apiKey)}&pageSize=50`,
-      { signal: AbortSignal.timeout(2500) }
-    )
+    const res = await fetch('https://generativelanguage.googleapis.com/v1beta/models?pageSize=50', {
+      headers: { 'x-goog-api-key': apiKey },
+      signal: AbortSignal.timeout(2500)
+    })
     if (!res.ok) return []
     const data = (await res.json()) as {
       models?: { name: string; displayName?: string; supportedGenerationMethods?: string[] }[]
@@ -1057,7 +1057,11 @@ async function completeAIInner(
   if (settings.provider === 'gemini') {
     const key = secrets.get('ai_key:gemini')
     if (!key) throw new Error('Gemini API key not set in Settings > AI.')
-    const model = settings.geminiModel || 'gemini-2.5-flash'
+    const rawModel = (settings.geminiModel || 'gemini-2.5-flash').trim()
+    if (!/^[a-zA-Z0-9._-]{1,100}$/.test(rawModel)) {
+      throw new Error('Invalid Gemini model identifier.')
+    }
+    const model = rawModel
     const geminiParts = req.images?.length
       ? [
           ...req.images.map((img) => ({
@@ -1070,10 +1074,13 @@ async function completeAIInner(
     if (req.jsonMode) generationConfig.responseMimeType = 'application/json'
     if (req.maxTokens) generationConfig.maxOutputTokens = req.maxTokens
     const res = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(key)}`,
+      `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
       {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': key
+        },
         body: JSON.stringify({
           systemInstruction: { parts: [{ text: system }] },
           contents: [{ role: 'user', parts: geminiParts }],
