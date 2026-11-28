@@ -20,7 +20,7 @@
   },
   "dependencies": {
     "dompurify": "^3.5.0",
-    "googleapis": "^148.0.0",
+    "googleapis": "^190.0.0",
     "ical.js": "^2.1.0",
     "imapflow": "^1.0.172",
     "lucide-react": "^0.475.0",
@@ -40,7 +40,7 @@
     "@types/react": "^19.0.10",
     "@types/react-dom": "^19.0.10",
     "@vitejs/plugin-react": "^4.3.4",
-    "electron": "^42.11.18",
+    "electron": "^45.5.0",
     "electron-builder": "^26.18.0",
     "electron-vite": "^3.1.0",
     "react": "^19.0.0",
