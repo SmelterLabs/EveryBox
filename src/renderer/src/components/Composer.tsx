@@ -23,6 +23,7 @@ import {
 } from 'lucide-react'
 import { useAppStore } from '../store/useAppStore'
 import { EmailHtmlBody } from './EmailHtmlBody'
+import { sanitizeEmailHtml } from '../utils/sanitizeHtml'
 import { AccountBadge } from './AccountIcon'
 import { formatQuotedReplyHtml, formatQuotedReplyText } from '../utils/replyHelper'
 import { modKeyPrefix } from '../utils/platform'
@@ -110,7 +111,7 @@ function plainTextToRichHtml(text: string): string {
   if (!text) return ''
   const looksLikeMarkdown = /(\*\*[^*]+\*\*|\*[^*]+\*|\[[^\]]+\]\([^)]+\)|^[-*]\s)/m.test(text)
   if (looksLikeMarkdown) {
-    return String(marked.parse(text)).trim()
+    return sanitizeRichHtml(String(marked.parse(text)).trim())
   }
   return text
     .split('\n')
@@ -149,9 +150,8 @@ function sanitizeRichHtml(rawHtml: string): string {
 
 function extractPlainTextFromHtml(html: string): string {
   if (!html) return ''
-  const div = document.createElement('div')
-  div.innerHTML = html
-  return (div.innerText || div.textContent || '').replace(/\u00a0/g, ' ').trimEnd()
+  const doc = new DOMParser().parseFromString(html, 'text/html')
+  return (doc.body.textContent || '').replace(/\u00a0/g, ' ').trimEnd()
 }
 
 function loadAutosave(key: string): SavedDraftSnapshot | null {
@@ -409,7 +409,7 @@ export const Composer: React.FC = () => {
       if (saved.ccChips.length > 0 && initCc.length === 0) initCc = saved.ccChips
       if (saved.bccChips.length > 0 && initBcc.length === 0) initBcc = saved.bccChips
       if (saved.subject && !initSubject) initSubject = saved.subject
-      initHtml = saved.bodyHtml || plainTextToRichHtml(saved.bodyText)
+      initHtml = saved.bodyHtml ? sanitizeRichHtml(saved.bodyHtml) : plainTextToRichHtml(saved.bodyText)
       if (saved.attachments.length > 0) initAttachments = saved.attachments
       setSaveStatus('restored')
     } else {
@@ -564,9 +564,9 @@ export const Composer: React.FC = () => {
 
   const buildHtml = () => {
     const contentHtml = sanitizeRichHtml(bodyHtml) || plainTextToRichHtml(bodyText)
-    const sig = activeAccount?.signatureHtml ? `<br/>${activeAccount.signatureHtml}` : ''
+    const sig = activeAccount?.signatureHtml ? `<br/>${sanitizeEmailHtml(activeAccount.signatureHtml)}` : ''
     const quoted =
-      includeQuotedInSend && composer.quotedMessage ? formatQuotedReplyHtml(composer.quotedMessage) : ''
+      includeQuotedInSend && composer.quotedMessage ? sanitizeEmailHtml(formatQuotedReplyHtml(composer.quotedMessage)) : ''
     return `${contentHtml}${sig}${quoted}`
   }
 

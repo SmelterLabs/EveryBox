@@ -19,6 +19,7 @@
     "package": "electron-vite build && electron-builder --win"
   },
   "dependencies": {
+    "dompurify": "^3.5.0",
     "googleapis": "^148.0.0",
     "ical.js": "^2.1.0",
     "imapflow": "^1.0.172",
@@ -31,6 +32,7 @@
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.0.9",
+    "@types/dompurify": "^3.0.5",
     "@types/mailparser": "^3.4.5",
     "@types/node": "^22.13.4",
     "@types/nodemailer": "^6.4.17",

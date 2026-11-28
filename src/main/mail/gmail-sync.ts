@@ -602,7 +602,9 @@ async function fetchAndUpsertGmailMessages(
           subject,
           snippet: cleanSnippet(data.snippet || text.slice(0, 140)),
           bodyText: text,
-          bodyHtml: stripped.html || `<pre style="white-space:pre-wrap;font-family:inherit;">${text}</pre>`,
+          bodyHtml:
+            stripped.html ||
+            `<pre style="white-space:pre-wrap;font-family:inherit;">${text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')}</pre>`,
           date: Number(data.internalDate || Date.now()),
           isRead,
           isStarred,

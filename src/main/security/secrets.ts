@@ -1,6 +1,15 @@
 import { safeStorage } from 'electron'
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs'
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'fs'
 import { dirname, join } from 'path'
+
+export const GOOGLE_OAUTH_SECRET_KEY = 'google_oauth_client_secret'
+
+export function getGoogleOAuthClientSecret(
+  settings: { googleOAuthClientSecret?: string },
+  secrets: SecretStore
+): string {
+  return secrets.get(GOOGLE_OAUTH_SECRET_KEY) || settings.googleOAuthClientSecret || ''
+}
 
 interface SecretVault {
   [key: string]: string // base64 encrypted buffer (DPAPI on Windows)
@@ -27,16 +36,20 @@ export class SecretStore {
 
   private persist(): void {
     mkdirSync(dirname(this.filePath), { recursive: true })
-    writeFileSync(this.filePath, JSON.stringify(this.cache, null, 2), 'utf8')
+    const tmpPath = `${this.filePath}.tmp`
+    writeFileSync(tmpPath, JSON.stringify(this.cache, null, 2), { encoding: 'utf8', mode: 0o600 })
+    renameSync(tmpPath, this.filePath)
   }
 
   set(key: string, plaintext: string): void {
     if (safeStorage.isEncryptionAvailable()) {
       const encrypted = safeStorage.encryptString(plaintext)
       this.cache[key] = encrypted.toString('base64')
-    } else {
-      // Fallback only if running in headless test environment without OS keyring
+    } else if (process.env.NODE_ENV === 'test') {
+      // Fallback strictly in headless test environment without OS keyring
       this.cache[key] = Buffer.from(`plain:${plaintext}`, 'utf8').toString('base64')
+    } else {
+      throw new Error('OS credential encryption (DPAPI/safeStorage) is unavailable; refusing to store plaintext secret.')
     }
     this.persist()
   }
@@ -47,7 +60,14 @@ export class SecretStore {
     try {
       const buf = Buffer.from(raw, 'base64')
       const asUtf8 = buf.toString('utf8')
-      if (asUtf8.startsWith('plain:')) return asUtf8.slice(6)
+      if (asUtf8.startsWith('plain:')) {
+        const plaintext = asUtf8.slice(6)
+        if (safeStorage.isEncryptionAvailable()) {
+          // Transparently upgrade legacy plaintext entries to OS-encrypted storage
+          this.set(key, plaintext)
+        }
+        return plaintext
+      }
       if (safeStorage.isEncryptionAvailable()) {
         return safeStorage.decryptString(buf)
       }

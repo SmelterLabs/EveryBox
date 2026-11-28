@@ -1,4 +1,4 @@
-import { execFile, spawn } from 'child_process'
+import { execFile, execFileSync, spawn } from 'child_process'
 import { randomUUID } from 'crypto'
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'fs'
 import { homedir, tmpdir } from 'os'
@@ -9,11 +9,76 @@ import type { SecretStore } from '../security/secrets'
 import type { AIImageInput } from './images'
 
 const execFileAsync = promisify(execFile)
+const SAFE_CLI_MODEL_RE = /^[a-zA-Z0-9._:/-]{1,100}$/
+const CMD_METACHAR_RE = /[&|<>^%\r\n]/
 
-function spawnWithStdin(cmd: string, args: string[], stdinText: string, timeoutMs = 90_000): Promise<string> {
+function validateCliModel(raw: string | undefined, fallback: string): string {
+  const trimmed = (raw || '').trim()
+  if (!trimmed || trimmed === 'default') return fallback
+  if (trimmed.startsWith('-') || !SAFE_CLI_MODEL_RE.test(trimmed)) {
+    throw new Error(`Invalid CLI model identifier: ${trimmed.slice(0, 40)}`)
+  }
+  return trimmed
+}
+
+function createIsolatedCliWorkdir(): { dir: string; emptyMcpConfig: string; cleanup: () => void } {
+  const dir = join(tmpdir(), `everybox-ai-cli-${randomUUID().slice(0, 8)}`)
+  mkdirSync(dir, { recursive: true })
+  const emptyMcpConfig = join(dir, 'empty-mcp.json')
+  writeFileSync(emptyMcpConfig, JSON.stringify({ mcpServers: {} }), 'utf8')
+  return {
+    dir,
+    emptyMcpConfig,
+    cleanup: () => {
+      try {
+        rmSync(dir, { recursive: true, force: true })
+      } catch {
+        // ignore cleanup failure
+      }
+    }
+  }
+}
+
+function resolveCliBinary(cmd: string): { executable: string; isCmdShim: boolean } {
+  if (process.platform !== 'win32') {
+    return { executable: cmd, isCmdShim: false }
+  }
+  try {
+    const out = execFileSync('where.exe', [cmd], { encoding: 'utf8', windowsHide: true, timeout: 3000 })
+    const candidates = out
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean)
+    const exe = candidates.find((c) => /\.exe$/i.test(c))
+    if (exe) return { executable: exe, isCmdShim: false }
+    const shim = candidates.find((c) => /\.(cmd|bat)$/i.test(c))
+    if (shim) return { executable: shim, isCmdShim: true }
+  } catch {
+    // fall through
+  }
+  return { executable: cmd, isCmdShim: false }
+}
+
+function spawnWithStdin(
+  cmd: string,
+  args: string[],
+  stdinText: string,
+  timeoutMs = 90_000,
+  cwd?: string
+): Promise<string> {
   return new Promise((resolve, reject) => {
-    const child = spawn(cmd, args, {
-      shell: process.platform === 'win32',
+    const { executable, isCmdShim } = resolveCliBinary(cmd)
+    if (isCmdShim) {
+      for (const arg of args) {
+        if (CMD_METACHAR_RE.test(arg)) {
+          reject(new Error(`Blocked unsafe shell metacharacter in argument for ${cmd}`))
+          return
+        }
+      }
+    }
+    const child = spawn(executable, args, {
+      shell: isCmdShim,
+      cwd: cwd || tmpdir(),
       windowsHide: true,
       stdio: ['pipe', 'pipe', 'pipe']
     })
@@ -384,10 +449,11 @@ function readClaudeCliTierVersions(): { sonnet: string | null; haiku: string | n
 
 async function fetchAntigravityCliModels(): Promise<DiscoveredModel[]> {
   try {
-    const { stdout } = await execFileAsync('agy', ['models'], {
+    const { executable, isCmdShim } = resolveCliBinary('agy')
+    const { stdout } = await execFileAsync(executable, ['models'], {
       timeout: 4500,
       windowsHide: true,
-      shell: process.platform === 'win32'
+      shell: isCmdShim
     })
     const out: DiscoveredModel[] = []
     const seen = new Set<string>()
@@ -838,49 +904,65 @@ async function completeAIInner(
   }
 
   if (settings.provider === 'claude-cli') {
-    const model = settings.claudeCliModel || 'sonnet'
+    const model = validateCliModel(settings.claudeCliModel, 'sonnet')
     const vision = req.images?.length ? writeTempVisionImages(req.images) : null
+    const workdir = createIsolatedCliWorkdir()
     try {
       const imageNote = vision
         ? `\n\nEmbedded email images saved locally (read/inspect these image files directly before responding):\n${vision.paths.map((p) => `- ${p}`).join('\n')}`
         : ''
       const fullPrompt = `${system}\n\n---\n\n${req.prompt}${imageNote}`
-      const args = ['-p', '-']
+      const args = [
+        '-p',
+        '-',
+        '--no-session-persistence',
+        '--strict-mcp-config',
+        '--mcp-config',
+        workdir.emptyMcpConfig
+      ]
       if (model && model !== 'default') args.push('--model', model)
-      if (vision) args.push('--add-dir', vision.dir)
-      const stdout = await spawnWithStdin('claude', args, fullPrompt, 90_000)
+      if (vision) {
+        args.push('--allowedTools', 'Read', '--add-dir', vision.dir)
+      } else {
+        args.push('--tools', '')
+      }
+      const stdout = await spawnWithStdin('claude', args, fullPrompt, 90_000, workdir.dir)
       return {
         text: stripThinkingTags(stdout),
         providerLabel: `Claude CLI (${model}) · Subscription`
       }
     } finally {
       vision?.cleanup()
+      workdir.cleanup()
     }
   }
 
   if (settings.provider === 'codex-cli') {
-    const model = settings.codexCliModel?.trim() || 'default'
+    const model = validateCliModel(settings.codexCliModel, 'default')
     const vision = req.images?.length ? writeTempVisionImages(req.images) : null
+    const workdir = createIsolatedCliWorkdir()
     try {
       const fullPrompt = `${system}\n\n---\n\n${req.prompt}`
-      const args = ['exec', '-']
+      const args = ['exec', '-', '--sandbox', 'read-only', '--skip-git-repo-check']
       if (model && model !== 'default') args.push('--model', model)
       if (vision) {
         for (const p of vision.paths) args.push('-i', p)
       }
-      const stdout = await spawnWithStdin('codex', args, fullPrompt, 90_000)
+      const stdout = await spawnWithStdin('codex', args, fullPrompt, 90_000, workdir.dir)
       return {
         text: stripThinkingTags(stdout),
         providerLabel: `Codex CLI${model !== 'default' ? ` (${model})` : ''} · Subscription`
       }
     } finally {
       vision?.cleanup()
+      workdir.cleanup()
     }
   }
 
   if (settings.provider === 'antigravity-cli') {
-    const model = settings.antigravityCliModel?.trim() || 'default'
+    const model = validateCliModel(settings.antigravityCliModel, 'default')
     const vision = req.images?.length ? writeTempVisionImages(req.images) : null
+    const workdir = createIsolatedCliWorkdir()
     try {
       const imageNote = vision
         ? `\n\nEmbedded email images saved locally (inspect these image files directly before responding):\n${vision.paths.map((p) => `- ${p}`).join('\n')}`
@@ -890,10 +972,12 @@ async function completeAIInner(
       if (model && model !== 'default') args.push('--model', model)
       if (vision) args.push('--add-dir', vision.dir)
       args.push('-p', fullPrompt)
-      const { stdout } = await execFileAsync('agy', args, {
-        cwd: vision ? vision.dir : tmpdir(),
+      const { executable, isCmdShim } = resolveCliBinary('agy')
+      const { stdout } = await execFileAsync(executable, args, {
+        cwd: vision ? vision.dir : workdir.dir,
         timeout: 90_000,
         windowsHide: true,
+        shell: isCmdShim,
         maxBuffer: 10 * 1024 * 1024
       })
       return {
@@ -902,6 +986,7 @@ async function completeAIInner(
       }
     } finally {
       vision?.cleanup()
+      workdir.cleanup()
     }
   }
 

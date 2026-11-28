@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react'
+import { plainTextToSafeHtml } from '../utils/sanitizeHtml'
 import {
   AlertTriangle,
   Archive,
@@ -1590,9 +1591,9 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
                     className="mb-4"
                   />
 
-                  {/* Body (isolated in Shadow DOM so email <style> tags never leak into the app UI) */}
+                  {/* Body (sanitized with DOMPurify and isolated in Shadow DOM) */}
                   <EmailHtmlBody
-                    html={m.bodyHtml || `<p>${m.bodyText.replace(/\n/g, '<br/>')}</p>`}
+                    html={m.bodyHtml || plainTextToSafeHtml(m.bodyText)}
                     scale={readerBodyScale}
                     onBodyContextMenu={handleBodyContextMenu}
                   />

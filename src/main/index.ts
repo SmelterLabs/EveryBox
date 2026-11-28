@@ -1,11 +1,11 @@
-import { app, BrowserWindow, clipboard, dialog, ipcMain, nativeImage, Notification, shell } from 'electron'
-import { basename, extname, join } from 'path'
+import { app, BrowserWindow, clipboard, dialog, ipcMain, nativeImage, Notification, session, shell } from 'electron'
+import { basename, extname, join, resolve, sep } from 'path'
 import { tmpdir } from 'os'
-import { copyFile, mkdir, readFile, stat, writeFile } from 'fs/promises'
+import { copyFile, mkdir, readFile, realpath, stat, writeFile } from 'fs/promises'
 import { randomUUID } from 'crypto'
 import { GlassmailDB } from './db/database'
 import { seedDemoDataIfEmpty } from './db/seed'
-import { SecretStore } from './security/secrets'
+import { GOOGLE_OAUTH_SECRET_KEY, SecretStore, getGoogleOAuthClientSecret } from './security/secrets'
 import { getAuthorizedGoogleClient, runGoogleOAuthLoopback } from './mail/gmail-oauth'
 import { fetchGmailAttachment } from './mail/gmail-sync'
 import { fetchImapAttachment, testImapConnection } from './mail/imap-sync'
@@ -76,6 +76,142 @@ process.on('unhandledRejection', (reason) => {
 
 const ACCOUNT_COLORS = ['#3B82F6', '#2DD4BF', '#A78BFA', '#34C77B', '#F5B841', '#EC5C8A']
 
+const ALLOWED_EXTERNAL_PROTOCOLS = new Set(['https:', 'http:', 'mailto:'])
+const ALLOWED_FOLDER_ROLES = new Set<Folder['role']>([
+  'inbox',
+  'sent',
+  'drafts',
+  'archive',
+  'trash',
+  'junk',
+  'custom'
+])
+const DANGEROUS_ATTACHMENT_EXTENSIONS = new Set([
+  '.exe',
+  '.msi',
+  '.bat',
+  '.cmd',
+  '.ps1',
+  '.vbs',
+  '.vbe',
+  '.js',
+  '.jse',
+  '.wsf',
+  '.wsh',
+  '.hta',
+  '.lnk',
+  '.scr',
+  '.com',
+  '.pif',
+  '.cpl',
+  '.reg',
+  '.iso',
+  '.img',
+  '.vhd',
+  '.vhdx',
+  '.chm',
+  '.jar',
+  '.html',
+  '.htm',
+  '.svg',
+  '.msc',
+  '.inf',
+  '.scf'
+])
+const WINDOWS_RESERVED_FILENAME = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i
+const ATTACHMENT_CACHE_DIR = join(tmpdir(), 'everybox-attachments')
+// Main-process allowlist of canonical local file paths explicitly chosen via OS file dialogs
+const authorizedLocalAttachmentPaths = new Set<string>()
+
+async function safeOpenExternal(rawUrl: unknown): Promise<{ ok: boolean; error?: string }> {
+  if (typeof rawUrl !== 'string' || rawUrl.length === 0 || rawUrl.length > 4096) {
+    return { ok: false, error: 'Invalid external URL.' }
+  }
+  let parsed: URL
+  try {
+    parsed = new URL(rawUrl.trim())
+  } catch {
+    return { ok: false, error: 'Malformed external URL.' }
+  }
+  if (!ALLOWED_EXTERNAL_PROTOCOLS.has(parsed.protocol)) {
+    return { ok: false, error: `Blocked unsafe URL protocol: ${parsed.protocol}` }
+  }
+  await shell.openExternal(parsed.toString())
+  return { ok: true }
+}
+
+function sanitizeAttachmentFilename(raw: string | undefined): string {
+  const base = basename(String(raw || 'attachment'))
+    // Strip control chars and Unicode BiDi override characters (e.g. RLO U+202E)
+    .replace(/[\u0000-\u001F\u007F\u200E\u200F\u202A-\u202E\u2066-\u2069]/g, '')
+    .replace(/[<>:"/\\|?*]/g, '_')
+    .replace(/[. ]+$/g, '')
+    .trim()
+  let cleaned = !base || base === '.' || base === '..' ? 'attachment' : base
+  if (WINDOWS_RESERVED_FILENAME.test(cleaned)) {
+    cleaned = `_${cleaned}`
+  }
+  if (cleaned.length > 180) {
+    const ext = extname(cleaned).slice(0, 20)
+    cleaned = cleaned.slice(0, 180 - ext.length) + ext
+  }
+  return cleaned
+}
+
+async function applyMarkOfTheWeb(filePath: string): Promise<void> {
+  if (process.platform !== 'win32') return
+  try {
+    await writeFile(`${filePath}:Zone.Identifier`, '[ZoneTransfer]\r\nZoneId=3\r\n', 'utf8')
+  } catch {
+    // Non-NTFS filesystems may not support Alternate Data Streams; ignore gracefully
+  }
+}
+
+async function isAuthorizedAttachmentPath(candidate: string): Promise<string | null> {
+  if (!candidate || typeof candidate !== 'string') return null
+  try {
+    const canonical = await realpath(candidate)
+    if (authorizedLocalAttachmentPaths.has(canonical)) return canonical
+    let cacheRoot: string
+    try {
+      cacheRoot = await realpath(ATTACHMENT_CACHE_DIR)
+    } catch {
+      cacheRoot = resolve(ATTACHMENT_CACHE_DIR)
+    }
+    const normalizedRoot = cacheRoot.endsWith(sep) ? cacheRoot : `${cacheRoot}${sep}`
+    if (
+      process.platform === 'win32'
+        ? canonical.toLowerCase().startsWith(normalizedRoot.toLowerCase())
+        : canonical.startsWith(normalizedRoot)
+    ) {
+      return canonical
+    }
+  } catch {
+    // File does not exist or cannot be resolved
+  }
+  return null
+}
+
+function isTrustedNavigationUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl)
+    if (!app.isPackaged && process.env.ELECTRON_RENDERER_URL) {
+      const devOrigin = new URL(process.env.ELECTRON_RENDERER_URL).origin
+      if (parsed.origin === devOrigin) return true
+    }
+    if (parsed.protocol === 'file:') {
+      const rendererDir = resolve(join(__dirname, '../renderer'))
+      const targetPath = resolve(decodeURIComponent(parsed.pathname).replace(/^\/([A-Za-z]:)/, '$1'))
+      return process.platform === 'win32'
+        ? targetPath.toLowerCase().startsWith(rendererDir.toLowerCase())
+        : targetPath.startsWith(rendererDir)
+    }
+  } catch {
+    // Invalid URL
+  }
+  return false
+}
+
 function getAppIconPath(): string {
   const base = app.getAppPath()
   return process.platform === 'win32' ? join(base, 'build/icon.ico') : join(base, 'build/icon.png')
@@ -109,8 +245,12 @@ function createWindow(): void {
     },
     webPreferences: {
       preload: join(__dirname, '../preload/index.js'),
-      sandbox: false,
-      contextIsolation: true
+      sandbox: true,
+      contextIsolation: true,
+      nodeIntegration: false,
+      webSecurity: true,
+      allowRunningInsecureContent: false,
+      webviewTag: false
     }
   })
 
@@ -127,11 +267,11 @@ function createWindow(): void {
   })
 
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
-    shell.openExternal(url)
+    void safeOpenExternal(url)
     return { action: 'deny' }
   })
 
-  if (process.env.ELECTRON_RENDERER_URL) {
+  if (!app.isPackaged && process.env.ELECTRON_RENDERER_URL) {
     mainWindow.loadURL(process.env.ELECTRON_RENDERER_URL)
   } else {
     mainWindow.loadFile(join(__dirname, '../renderer/index.html'))
@@ -189,8 +329,12 @@ function openThreadWindow(threadId: string): void {
     },
     webPreferences: {
       preload: join(__dirname, '../preload/index.js'),
-      sandbox: false,
-      contextIsolation: true
+      sandbox: true,
+      contextIsolation: true,
+      nodeIntegration: false,
+      webSecurity: true,
+      allowRunningInsecureContent: false,
+      webviewTag: false
     }
   })
 
@@ -206,11 +350,11 @@ function openThreadWindow(threadId: string): void {
   })
 
   win.webContents.setWindowOpenHandler(({ url }) => {
-    shell.openExternal(url)
+    void safeOpenExternal(url)
     return { action: 'deny' }
   })
 
-  if (process.env.ELECTRON_RENDERER_URL) {
+  if (!app.isPackaged && process.env.ELECTRON_RENDERER_URL) {
     const sep = process.env.ELECTRON_RENDERER_URL.includes('?') ? '&' : '?'
     win.loadURL(`${process.env.ELECTRON_RENDERER_URL}${sep}popoutThread=${encodeURIComponent(threadId)}`)
   } else {
@@ -330,11 +474,20 @@ function registerIpc(): void {
   ipcMain.handle('settings:get', () => {
     const s = db.getSettings()
     applyTitleBarOverlay(s)
-    return s
+    const { googleOAuthClientSecret: _scrubbed, ...safeSettings } = s
+    return {
+      ...safeSettings,
+      hasGoogleOAuthClientSecret: secrets.has(GOOGLE_OAUTH_SECRET_KEY)
+    }
   })
   ipcMain.handle('settings:save', (_, settings: AppSettings) => {
-    db.saveSettings(settings)
-    applyTitleBarOverlay(settings)
+    const incomingSecret = settings.googleOAuthClientSecret?.trim()
+    if (incomingSecret) {
+      secrets.set(GOOGLE_OAUTH_SECRET_KEY, incomingSecret)
+    }
+    const { googleOAuthClientSecret: _scrubbed, hasGoogleOAuthClientSecret: _flag, ...persistable } = settings
+    db.saveSettings(persistable)
+    applyTitleBarOverlay(persistable)
     return { ok: true }
   })
   ipcMain.handle('secrets:set', (_, key: string, value: string) => {
@@ -379,7 +532,8 @@ function registerIpc(): void {
 
   ipcMain.handle('accounts:connect-gmail', async () => {
     const settings = db.getSettings()
-    if (!settings.googleOAuthClientId || !settings.googleOAuthClientSecret) {
+    const clientSecret = getGoogleOAuthClientSecret(settings, secrets)
+    if (!settings.googleOAuthClientId || !clientSecret) {
       return {
         ok: false,
         error: 'Please enter your free Google Cloud Desktop OAuth Client ID and Secret in Settings › Accounts first.'
@@ -388,7 +542,7 @@ function registerIpc(): void {
     try {
       const { email, name, tokens } = await runGoogleOAuthLoopback(
         settings.googleOAuthClientId,
-        settings.googleOAuthClientSecret
+        clientSecret
       )
       // Remove demo accounts when user connects first real account
       db.clearDemoAccounts()
@@ -570,6 +724,12 @@ function registerIpc(): void {
     return res
   })
   ipcMain.handle('folders:delete', async (_, input: FolderDeleteInput) => {
+    if (
+      input.moveMessagesToRole &&
+      !['archive', 'inbox', 'trash'].includes(input.moveMessagesToRole)
+    ) {
+      return { ok: false, error: 'Invalid target folder role.' }
+    }
     const res = await syncManager.deleteFolder(input)
     if (res.ok) broadcastDataUpdated()
     return res
@@ -631,6 +791,9 @@ function registerIpc(): void {
   })
 
   ipcMain.handle('mail:move', async (_, threadIds: string[], folderRole: Folder['role'], folderName?: string) => {
+    if (!ALLOWED_FOLDER_ROLES.has(folderRole)) {
+      return { ok: false, error: 'Invalid folder role.' }
+    }
     const snapshots = threadIds
       .map((tid) => db.getThreadDetail(tid))
       .filter((d): d is NonNullable<typeof d> => Boolean(d))
@@ -710,8 +873,33 @@ function registerIpc(): void {
     return { ok: true }
   })
 
+  const sanitizeOutgoingAttachments = async (
+    atts?: ComposerAttachment[]
+  ): Promise<{ ok: true; attachments: ComposerAttachment[] } | { ok: false; error: string }> => {
+    if (!atts || atts.length === 0) return { ok: true, attachments: [] }
+    const validated: ComposerAttachment[] = []
+    for (const att of atts) {
+      if (att.localPath) {
+        const allowed = await isAuthorizedAttachmentPath(att.localPath)
+        if (!allowed) {
+          return {
+            ok: false,
+            error: `Blocked unauthorized attachment path: ${basename(att.filename || 'attachment')}`
+          }
+        }
+        validated.push({ ...att, localPath: allowed })
+      } else {
+        validated.push(att)
+      }
+    }
+    return { ok: true, attachments: validated }
+  }
+
   ipcMain.handle('mail:send', async (_, payload: SendEmailPayload) => {
-    const res = await syncManager.sendEmail(payload)
+    const attCheck = await sanitizeOutgoingAttachments(payload.attachments)
+    if (!attCheck.ok) return { ok: false, error: attCheck.error }
+    const safePayload: SendEmailPayload = { ...payload, attachments: attCheck.attachments }
+    const res = await syncManager.sendEmail(safePayload)
     if (res.ok && payload.threadId) {
       const preDraft = db.getPreDraft(payload.threadId)
       if (preDraft && (preDraft.status === 'ready' || !preDraft.status)) {
@@ -725,8 +913,11 @@ function registerIpc(): void {
   ipcMain.handle('mail:save-draft', async (_, payload: SendEmailPayload) => {
     const acc = db.getAccount(payload.accountId)
     if (!acc) return { ok: false, error: 'Account not found' }
+    const attCheck = await sanitizeOutgoingAttachments(payload.attachments)
+    if (!attCheck.ok) return { ok: false, error: attCheck.error }
+    const safePayload: SendEmailPayload = { ...payload, attachments: attCheck.attachments }
     if (acc.provider === 'outlook-local') {
-      await sendOrSaveOutlookComMessage(acc, payload, 'draft').catch(() => {})
+      await sendOrSaveOutlookComMessage(acc, safePayload, 'draft').catch(() => {})
     }
     const draftId = `local-draft-${randomUUID()}`
     const now = Date.now()
@@ -758,11 +949,11 @@ function registerIpc(): void {
         folderName: 'Drafts',
         labels: ['DRAFT'],
         category: 'people',
-        hasAttachments: Boolean(payload.attachments && payload.attachments.length > 0),
-        attachments: (payload.attachments || []).map((a) => ({
+        hasAttachments: Boolean(safePayload.attachments && safePayload.attachments.length > 0),
+        attachments: (safePayload.attachments || []).map((a) => ({
           id: a.id || `${draftId}|att-${randomUUID().slice(0, 8)}`,
           messageId: draftId,
-          filename: a.filename,
+          filename: sanitizeAttachmentFilename(a.filename),
           mimeType: a.mimeType,
           size: a.size,
           isInline: false,
@@ -808,14 +999,16 @@ function registerIpc(): void {
     const out: ComposerAttachment[] = []
     for (const filePath of res.filePaths) {
       try {
-        const info = await stat(filePath)
-        const ext = extname(filePath).toLowerCase()
+        const canonicalPath = await realpath(filePath)
+        const info = await stat(canonicalPath)
+        const ext = extname(canonicalPath).toLowerCase()
+        authorizedLocalAttachmentPaths.add(canonicalPath)
         out.push({
           id: `local-att-${randomUUID().slice(0, 8)}`,
-          filename: basename(filePath),
+          filename: basename(canonicalPath),
           mimeType: mimeByExt[ext] || 'application/octet-stream',
           size: info.size,
-          localPath: filePath
+          localPath: canonicalPath
         })
       } catch {
         // skip unreadable file
@@ -837,14 +1030,18 @@ function registerIpc(): void {
   const resolveAttachmentToCache = async (
     input: AttachmentLookupInput
   ): Promise<{ ok: true; filePath: string; safeName: string } | { ok: false; error: string }> => {
-    const safeName = (input.filename || 'attachment').replace(/[<>:"/\\|?*]/g, '_')
+    const safeName = sanitizeAttachmentFilename(input.filename)
     if (input.localPath) {
-      return { ok: true, filePath: input.localPath, safeName }
+      const allowedPath = await isAuthorizedAttachmentPath(input.localPath)
+      if (!allowedPath) {
+        return { ok: false, error: 'Blocked access to unauthorized local attachment path.' }
+      }
+      return { ok: true, filePath: allowedPath, safeName }
     }
     const account = db.getAccount(input.accountId)
     if (!account) return { ok: false, error: 'Account not found.' }
 
-    const dir = join(tmpdir(), 'everybox-attachments')
+    const dir = ATTACHMENT_CACHE_DIR
     await mkdir(dir, { recursive: true })
     const cacheTag = (input.remoteAttachmentId || input.remoteMessageId || randomUUID())
       .slice(0, 12)
@@ -866,13 +1063,14 @@ function registerIpc(): void {
       const auth = getAuthorizedGoogleClient(
         account.id,
         settings.googleOAuthClientId || '',
-        settings.googleOAuthClientSecret || '',
+        getGoogleOAuthClientSecret(settings, secrets),
         secrets
       )
       if (!auth) return { ok: false, error: 'Gmail authorization missing.' }
       const buf = await fetchGmailAttachment(auth, input.remoteMessageId, input.remoteAttachmentId)
       if (buf.length === 0) return { ok: false, error: 'Attachment was empty.' }
       await writeFile(dest, buf)
+      await applyMarkOfTheWeb(dest)
       return { ok: true, filePath: dest, safeName }
     }
 
@@ -888,12 +1086,14 @@ function registerIpc(): void {
         return { ok: false, error: 'Could not download attachment from IMAP server.' }
       }
       await writeFile(dest, buf)
+      await applyMarkOfTheWeb(dest)
       return { ok: true, filePath: dest, safeName }
     }
 
     if (account.provider === 'outlook-local' && input.remoteMessageId) {
       const res = await saveOutlookComAttachment(input.remoteMessageId, input.filename, dest)
       if (!res.ok) return { ok: false, error: res.error || 'Could not export attachment from Outlook.' }
+      await applyMarkOfTheWeb(dest)
       return { ok: true, filePath: dest, safeName }
     }
 
@@ -921,6 +1121,14 @@ function registerIpc(): void {
       try {
         const resolved = await resolveAttachmentToCache(input)
         if (!resolved.ok) return resolved
+        const ext = extname(resolved.safeName).toLowerCase()
+        if (DANGEROUS_ATTACHMENT_EXTENSIONS.has(ext)) {
+          shell.showItemInFolder(resolved.filePath)
+          return {
+            ok: false,
+            error: `Blocked direct execution of potentially dangerous file type (${ext}). Revealed in folder instead.`
+          }
+        }
         const err = await shell.openPath(resolved.filePath)
         return err ? { ok: false, error: err } : { ok: true }
       } catch (err) {
@@ -942,6 +1150,7 @@ function registerIpc(): void {
         await mkdir(downloadsDir, { recursive: true })
         const target = await pickUniqueDestPath(downloadsDir, resolved.safeName)
         await copyFile(resolved.filePath, target)
+        await applyMarkOfTheWeb(target)
         if (input.revealInFolder) {
           shell.showItemInFolder(target)
         }
@@ -960,7 +1169,7 @@ function registerIpc(): void {
     ): Promise<{ ok: boolean; cancelled?: boolean; filePath?: string; error?: string }> => {
       try {
         const parentWin = BrowserWindow.fromWebContents(event.sender) || mainWindow
-        const safeName = (input.filename || 'attachment').replace(/[<>:"/\\|?*]/g, '_')
+        const safeName = sanitizeAttachmentFilename(input.filename)
         const dialogOpts: Electron.SaveDialogOptions = {
           title: 'Save Attachment As',
           defaultPath: join(app.getPath('downloads'), safeName)
@@ -974,6 +1183,7 @@ function registerIpc(): void {
         const resolved = await resolveAttachmentToCache(input)
         if (!resolved.ok) return resolved
         await copyFile(resolved.filePath, pick.filePath)
+        await applyMarkOfTheWeb(pick.filePath)
         return { ok: true, filePath: pick.filePath }
       } catch (err) {
         return { ok: false, error: err instanceof Error ? err.message : String(err) }
@@ -1010,6 +1220,7 @@ function registerIpc(): void {
           if (resolved.ok) {
             const target = await pickUniqueDestPath(folderPath, resolved.safeName)
             await copyFile(resolved.filePath, target)
+            await applyMarkOfTheWeb(target)
             savedCount++
           }
         }
@@ -1469,10 +1680,7 @@ function registerIpc(): void {
     }
     return { ok: true }
   })
-  ipcMain.handle('util:open-external', (_, url: string) => {
-    shell.openExternal(url)
-    return { ok: true }
-  })
+  ipcMain.handle('util:open-external', (_, url: string) => safeOpenExternal(url))
   ipcMain.handle('window:open-thread', (_, threadId: string) => {
     openThreadWindow(threadId)
     return { ok: true }
@@ -1495,10 +1703,44 @@ if (process.platform === 'win32') {
   app.setAppUserModelId('app.everybox.desktop')
 }
 
+app.on('web-contents-created', (_, contents) => {
+  contents.on('will-attach-webview', (event) => {
+    event.preventDefault()
+  })
+  contents.on('will-navigate', (event, url) => {
+    if (!isTrustedNavigationUrl(url)) {
+      event.preventDefault()
+      void safeOpenExternal(url)
+    }
+  })
+})
+
 app.whenReady().then(() => {
+  // Deny browser permissions (camera, mic, geolocation, USB, etc.) by default
+  session.defaultSession.setPermissionRequestHandler((_, _permission, callback) => callback(false))
+  session.defaultSession.setPermissionCheckHandler(() => false)
+
+  // Enforce Content-Security-Policy on renderer responses
+  const cspHeader = app.isPackaged
+    ? "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https: http:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'"
+    : "default-src 'self' http://localhost:* http://127.0.0.1:*; script-src 'self' 'unsafe-inline' 'unsafe-eval' http://localhost:* http://127.0.0.1:*; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https: http:; font-src 'self' data:; connect-src 'self' ws://localhost:* ws://127.0.0.1:* http://localhost:* http://127.0.0.1:*; object-src 'none'; base-uri 'none'; form-action 'none'"
+
+  session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
+    const headers = { ...(details.responseHeaders || {}) }
+    headers['Content-Security-Policy'] = [cspHeader]
+    callback({ responseHeaders: headers })
+  })
+
   const userData = app.getPath('userData')
   db = new GlassmailDB(userData)
   secrets = new SecretStore(userData)
+  // Migrate any legacy plaintext Google OAuth Client Secret out of SQLite into DPAPI SecretStore
+  const initialSettings = db.getSettings()
+  if (initialSettings.googleOAuthClientSecret?.trim()) {
+    secrets.set(GOOGLE_OAUTH_SECRET_KEY, initialSettings.googleOAuthClientSecret.trim())
+    const { googleOAuthClientSecret: _legacy, ...cleaned } = initialSettings
+    db.saveSettings(cleaned)
+  }
   seedDemoDataIfEmpty(db)
 
   syncManager = new SyncManager(db, secrets, broadcastDataUpdated)

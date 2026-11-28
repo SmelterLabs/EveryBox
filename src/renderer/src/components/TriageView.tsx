@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react'
 import { CalendarPlus, Check, CheckCircle2, RefreshCw, Sparkles } from 'lucide-react'
 import { useAppStore } from '../store/useAppStore'
 import { EmailHtmlBody } from './EmailHtmlBody'
+import { plainTextToSafeHtml } from '../utils/sanitizeHtml'
 import { AIDraftCard } from './AIDraftCard'
 import { buildReplyComposerState } from '../utils/replyHelper'
 import type { ThreadAIBundle, ThreadDetail, ThreadPreDraft } from '../../../shared/types'
@@ -527,7 +528,7 @@ export const TriageView: React.FC = () => {
                     <span style={{ color: 'var(--text-muted)' }}>{new Date(m.date).toLocaleString()}</span>
                   </div>
                   <EmailHtmlBody
-                    html={m.bodyHtml || `<p>${m.bodyText.replace(/\n/g, '<br/>')}</p>`}
+                    html={m.bodyHtml || plainTextToSafeHtml(m.bodyText)}
                     className="mt-3"
                   />
                 </div>
