@@ -531,6 +531,7 @@ export class GlassmailDB {
         sign_off_style TEXT,
         sample_count INTEGER DEFAULT 0,
         is_default INTEGER DEFAULT 0,
+        last_learned_at INTEGER,
         updated_at INTEGER NOT NULL
       );
 
@@ -545,6 +546,11 @@ export class GlassmailDB {
       CREATE INDEX IF NOT EXISTS idx_contacts_rank ON contacts (sent_count DESC, last_contacted_at DESC);
     `)
     // Safe additive schema migrations for existing user databases
+    try {
+      this.db.exec(`ALTER TABLE voice_profiles ADD COLUMN last_learned_at INTEGER`)
+    } catch {
+      // Column already exists
+    }
     try {
       this.db.exec(`ALTER TABLE calendar_events ADD COLUMN attachments_json TEXT DEFAULT '[]'`)
     } catch {
@@ -4522,6 +4528,7 @@ export class GlassmailDB {
       signOffStyle: r.sign_off_style ? String(r.sign_off_style) : undefined,
       sampleCount: Number(r.sample_count || 0),
       isDefault: Boolean(r.is_default),
+      lastLearnedAt: r.last_learned_at ? Number(r.last_learned_at) : Number(r.updated_at),
       updatedAt: Number(r.updated_at)
     }))
   }
@@ -4534,8 +4541,8 @@ export class GlassmailDB {
       .prepare(`
         INSERT INTO voice_profiles (
           id, kind, name, description, account_ids_json, style_summary,
-          greeting_style, sign_off_style, sample_count, is_default, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          greeting_style, sign_off_style, sample_count, is_default, last_learned_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
           kind = excluded.kind,
           name = excluded.name,
@@ -4546,6 +4553,7 @@ export class GlassmailDB {
           sign_off_style = excluded.sign_off_style,
           sample_count = excluded.sample_count,
           is_default = excluded.is_default,
+          last_learned_at = excluded.last_learned_at,
           updated_at = excluded.updated_at
       `)
       .run(
@@ -4559,6 +4567,7 @@ export class GlassmailDB {
         vp.signOffStyle || null,
         vp.sampleCount || 0,
         vp.isDefault ? 1 : 0,
+        vp.lastLearnedAt ?? vp.updatedAt,
         vp.updatedAt
       )
   }

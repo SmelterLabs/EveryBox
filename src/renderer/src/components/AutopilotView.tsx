@@ -82,6 +82,23 @@ function formatActionLabel(a: AutopilotRule['actions'][number]): string {
   return a.type
 }
 
+function formatVoiceTimestamp(ms: number): string {
+  const date = new Date(ms)
+  if (Number.isNaN(date.getTime())) return ''
+  const now = new Date()
+  const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime()
+  const targetDayStart = new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime()
+  const diffDays = Math.round((todayStart - targetDayStart) / 86_400_000)
+  const timeStr = date.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
+
+  if (diffDays === 0) return `Today, ${timeStr}`
+  if (diffDays === 1) return `Yesterday, ${timeStr}`
+  if (date.getFullYear() === now.getFullYear()) {
+    return `${date.toLocaleDateString([], { month: 'short', day: 'numeric' })}, ${timeStr}`
+  }
+  return `${date.toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric' })}, ${timeStr}`
+}
+
 function formatSenderStats(p: SenderProfile): string {
   const parts: string[] = []
   if (p.repliedCount > 0) parts.push(`${p.repliedCount} ${p.repliedCount === 1 ? 'reply' : 'replies'}`)
@@ -1006,20 +1023,31 @@ export const AutopilotView: React.FC = () => {
                     </div>
 
                     <div className="mt-3 flex items-center justify-between gap-2 pt-2">
-                      <button
-                        type="button"
-                        disabled={Boolean(learningKind)}
-                        onClick={() => void handleLearnVoice(preset, learned)}
-                        className="inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-[12px] font-medium transition hover:bg-[var(--bg-hover)] disabled:opacity-50"
-                        style={{
-                          background: learned ? 'var(--bg-elevated)' : 'var(--bg-main)',
-                          borderColor: 'var(--border-strong)',
-                          color: 'var(--text-primary)'
-                        }}
-                      >
-                        <Sparkles size={13} style={{ color: 'var(--accent-text)' }} />
-                        {isLearning ? 'Analyzing sent emails…' : learned ? 'Re-learn Voice' : 'Learn My Voice'}
-                      </button>
+                      <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
+                        <button
+                          type="button"
+                          disabled={Boolean(learningKind)}
+                          onClick={() => void handleLearnVoice(preset, learned)}
+                          className="inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-[12px] font-medium transition hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                          style={{
+                            background: learned ? 'var(--bg-elevated)' : 'var(--bg-main)',
+                            borderColor: 'var(--border-strong)',
+                            color: 'var(--text-primary)'
+                          }}
+                        >
+                          <Sparkles size={13} style={{ color: 'var(--accent-text)' }} />
+                          {isLearning ? 'Analyzing sent emails…' : learned ? 'Re-learn Voice' : 'Learn My Voice'}
+                        </button>
+                        {learned && (learned.lastLearnedAt || learned.updatedAt) && (
+                          <span
+                            className="text-[10.5px]"
+                            style={{ color: 'var(--text-muted)' }}
+                            title={`Last run ${new Date(learned.lastLearnedAt || learned.updatedAt).toLocaleString()}`}
+                          >
+                            Last run {formatVoiceTimestamp(learned.lastLearnedAt || learned.updatedAt)}
+                          </span>
+                        )}
+                      </div>
 
                       {learned && (
                         <button
