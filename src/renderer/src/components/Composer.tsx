@@ -785,12 +785,16 @@ export const Composer: React.FC = () => {
     )
   }
 
-  // Explicit Discard: clears local autosave and offers Undo restore
+  // Explicit Discard: clears local autosave, removes saved draft thread if present, and offers Undo restore
   const handleDiscardDraft = () => {
-    const restoreState = makeDraftRestore()
-    const hadContent = isDirty
+    const restoreState = { ...makeDraftRestore(), draftThreadId: undefined, draftRemoteId: undefined }
+    const existingDraftThreadId = composer.draftThreadId
+    const hadContent = isDirty || Boolean(existingDraftThreadId)
     clearAutosave(autosaveKey)
     closeComposer()
+    if (existingDraftThreadId) {
+      void window.glassmail.deleteThreadsPermanently([existingDraftThreadId]).then(() => refreshAll())
+    }
     if (hadContent) {
       showToast(
         'Draft discarded',

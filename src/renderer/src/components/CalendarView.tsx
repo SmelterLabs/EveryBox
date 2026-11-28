@@ -444,10 +444,16 @@ export const CalendarView: React.FC = () => {
   const handleSync = async () => {
     setSyncing(true)
     try {
-      await window.glassmail.syncCalendars()
+      const res = (await window.glassmail.syncCalendars()) as { synced: number; error?: string } | undefined
       await loadEvents()
       await refreshTodayEvents()
-      showToast('Calendars synced')
+      if (res?.error) {
+        showToast(res.error, undefined, 5000)
+      } else {
+        showToast('Calendars synced')
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Calendar sync failed', undefined, 5000)
     } finally {
       setSyncing(false)
     }

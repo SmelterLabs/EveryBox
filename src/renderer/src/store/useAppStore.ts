@@ -114,6 +114,7 @@ interface AppState {
   searchIncludeTrash: boolean
   searchScopeAccountId: string | null
   subscriptions: SubscriptionGroup[]
+  subscriptionsLoading: boolean
   scheduledEmails: ScheduledEmail[]
 
   // Calendar state
@@ -401,6 +402,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   searchIncludeTrash: false,
   searchScopeAccountId: null,
   subscriptions: [],
+  subscriptionsLoading: false,
   scheduledEmails: [],
 
   todayEvents: [],
@@ -544,8 +546,13 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
 
     if (activeMailbox === 'subscriptions') {
-      const subs = await window.glassmail.listSubscriptions(filterIds)
-      set({ subscriptions: subs })
+      set({ subscriptionsLoading: true })
+      try {
+        const subs = await window.glassmail.listSubscriptions(filterIds)
+        set({ subscriptions: subs })
+      } finally {
+        set({ subscriptionsLoading: false })
+      }
     }
     if (activeMailbox === 'scheduled') {
       const sched = await window.glassmail.listScheduledEmails(filterIds)
@@ -1588,7 +1595,11 @@ export const useAppStore = create<AppState>((set, get) => ({
   triggerSync: async () => {
     set({ isSyncing: true })
     try {
-      await window.glassmail.syncAll()
+      const res = (await window.glassmail.syncAll()) as { ok: boolean; error?: string } | undefined
+      if (res && res.ok === false && res.error) {
+        get().showToast(res.error, undefined, 5000)
+        return
+      }
       const { activeFolderName, activeAccountIds } = get()
       if (activeFolderName) {
         await window.glassmail.syncFolder(
@@ -1597,6 +1608,8 @@ export const useAppStore = create<AppState>((set, get) => ({
         )
       }
       await get().refreshAll()
+    } catch (err) {
+      get().showToast(err instanceof Error ? err.message : 'Sync failed', undefined, 5000)
     } finally {
       set({ isSyncing: false })
     }
