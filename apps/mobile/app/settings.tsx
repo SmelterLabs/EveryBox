@@ -9,7 +9,9 @@ import {
   Cpu,
   Mail,
   Palette,
-  ShieldCheck
+  Plus,
+  ShieldCheck,
+  Trash2
 } from 'lucide-react-native'
 import {
   EVERYBOX_THEMES,
@@ -35,9 +37,11 @@ export default function SettingsScreen() {
 
   const themeId = useMobileStore((s) => s.themeId)
   const rowStyle = useMobileStore((s) => s.rowStyle)
+  const isDemoMode = useMobileStore((s) => s.isDemoMode)
   const accounts = useMobileStore((s) => s.accounts)
   const setThemeId = useMobileStore((s) => s.setThemeId)
   const setRowStyle = useMobileStore((s) => s.setRowStyle)
+  const removeAccount = useMobileStore((s) => s.removeAccount)
   const showToast = useMobileStore((s) => s.showToast)
 
   const theme = getThemeTokens(themeId)
@@ -46,7 +50,15 @@ export default function SettingsScreen() {
   const featuredPresets = useMemo(
     () =>
       MAIL_PROVIDER_PRESETS.filter((p) =>
-        ['gmail-imap', 'microsoft-365', 'fastmail', 'icloud', 'custom-imap'].includes(p.id)
+        [
+          'gmail-imap',
+          'icloud',
+          'fastmail',
+          'yahoo',
+          'zoho',
+          'network-solutions',
+          'custom-imap'
+        ].includes(p.id)
       ),
     []
   )
@@ -160,7 +172,9 @@ export default function SettingsScreen() {
           <View style={styles.sectionHdr}>
             <Mail size={16} color={theme.accentText} />
             <Text style={[styles.sectionTitle, { color: theme.textPrimary }]}>
-              Connected Accounts ({accounts.length})
+              {isDemoMode
+                ? `Demo Accounts (${accounts.length})`
+                : `Connected Accounts (${accounts.length})`}
             </Text>
           </View>
           {accounts.map((acc) => (
@@ -178,24 +192,43 @@ export default function SettingsScreen() {
               </View>
               <View style={[styles.providerTag, { backgroundColor: theme.bgMain }]}>
                 <Text style={[styles.providerText, { color: theme.textSecondary }]}>
-                  {acc.provider.toUpperCase()}
+                  {acc.isDemo ? 'DEMO' : acc.provider.toUpperCase()}
                 </Text>
               </View>
+              {!acc.isDemo && (
+                <Pressable
+                  onPress={() => {
+                    void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium)
+                    void removeAccount(acc.id)
+                  }}
+                  accessibilityLabel={`Remove ${acc.name}`}
+                  style={styles.iconBtn}
+                >
+                  <Trash2 size={17} color={theme.danger} />
+                </Pressable>
+              )}
             </View>
           ))}
         </View>
 
         {/* Supported Account Providers (from @everybox/shared) */}
         <View style={styles.section}>
-          <Text style={[styles.sectionTitle, { color: theme.textPrimary, marginBottom: 8 }]}>
-            Add Account Presets
-          </Text>
+          <View style={styles.sectionHdr}>
+            <Plus size={16} color={theme.accentText} />
+            <Text style={[styles.sectionTitle, { color: theme.textPrimary }]}>
+              Connect a Real Account
+            </Text>
+          </View>
           {featuredPresets.map((preset) => (
             <Pressable
               key={preset.id}
               onPress={() => {
                 void Haptics.selectionAsync()
-                showToast(`${preset.name} ready in Phase 1 sync engine`, undefined, 2400)
+                if (preset.provider === 'imap') {
+                  router.push({ pathname: '/add-account', params: { presetId: preset.id } })
+                } else {
+                  showToast(`${preset.name} OAuth coming next — use IMAP preset now`, undefined, 2600)
+                }
               }}
               style={[
                 styles.presetRow,
@@ -237,6 +270,11 @@ export default function SettingsScreen() {
             <Text style={[styles.bridgeDetail, { color: theme.textSecondary }]}>
               Platform: {bridgeStatus.platform} · Android SDK API {bridgeStatus.sdkInt}
             </Text>
+            {bridgeStatus.capabilities && bridgeStatus.capabilities.length > 0 && (
+              <Text style={[styles.bridgeDetail, { color: theme.textMuted }]}>
+                Capabilities: {bridgeStatus.capabilities.join(' · ')}
+              </Text>
+            )}
           </View>
         </View>
       </ScrollView>

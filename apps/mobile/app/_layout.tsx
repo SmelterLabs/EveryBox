@@ -1,4 +1,4 @@
-import React from 'react'
+import React, { useEffect } from 'react'
 import { Stack } from 'expo-router'
 import { StatusBar } from 'expo-status-bar'
 import { GestureHandlerRootView } from 'react-native-gesture-handler'
@@ -8,7 +8,12 @@ import { useMobileStore } from '../src/store/useMobileStore'
 
 export default function RootLayout() {
   const themeId = useMobileStore((s) => s.themeId)
+  const initApp = useMobileStore((s) => s.initApp)
   const theme = getThemeTokens(themeId)
+
+  useEffect(() => {
+    initApp()
+  }, [initApp])
 
   return (
     <GestureHandlerRootView style={{ flex: 1, backgroundColor: theme.bgMain }}>
@@ -32,6 +37,7 @@ export default function RootLayout() {
             }}
           />
           <Stack.Screen name="settings" options={{ headerShown: false }} />
+          <Stack.Screen name="add-account" options={{ headerShown: false }} />
         </Stack>
       </SafeAreaProvider>
     </GestureHandlerRootView>

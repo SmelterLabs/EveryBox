@@ -1,0 +1,799 @@
+import * as SQLite from 'expo-sqlite'
+import type { Account, AccountIconId, AccountRowStyle, ThemeId } from '@everybox/shared'
+import type { MobileThreadItem } from '../data/demoData'
+
+export interface StoredAccount extends Account {
+  username?: string
+  specialFoldersJson?: string
+  imapSyncStateJson?: string
+  lastError?: string
+}
+
+export interface OfflineQueueItem {
+  id: string
+  accountId: string
+  entityType: 'thread' | 'message' | 'send'
+  entityId: string
+  action: 'archive' | 'trash' | 'delete' | 'read' | 'unread' | 'star' | 'unstar' | 'send'
+  payloadJson: string
+  status: 'pending' | 'in_flight' | 'failed'
+  attempts: number
+  nextRetryAt: number
+  lastError?: string | null
+  createdAt: number
+}
+
+export interface MutationGuard {
+  guardKey: string
+  accountId: string
+  folderRole?: string | null
+  isDeleted: number
+  isRead?: number | null
+  isStarred?: number | null
+  queueId?: string | null
+  recordedAt: number
+  expiresAt?: number | null
+}
+
+export interface StoredMessageRecord {
+  id: string
+  threadId: string
+  accountId: string
+  remoteUid: number
+  remoteFolder: string
+  messageIdHeader: string
+  fromName: string
+  fromEmail: string
+  toLabel: string
+  subject: string
+  snippet: string
+  bodyText: string
+  bodyHtml: string
+  attachmentsJson: string
+  sentAt: number
+  isSelf: boolean
+  isRead: boolean
+  isStarred: boolean
+  isReplied: boolean
+}
+
+export interface StoredThreadRecord {
+  id: string
+  accountId: string
+  subject: string
+  snippet: string
+  latestFromName: string
+  latestFromEmail: string
+  lastMessageAt: number
+  messageCount: number
+  isRead: boolean
+  isStarred: boolean
+  isReplied: boolean
+  hasAttachments: boolean
+  category: 'people' | 'updates'
+  folderRole: 'inbox' | 'sent' | 'archive' | 'trash' | 'junk'
+  signInCode?: string | null
+  trackersBlocked: number
+}
+
+const DB_NAME = 'everybox.sqlite'
+const CURRENT_SCHEMA_VERSION = 1
+
+let dbInstance: SQLite.SQLiteDatabase | null = null
+
+export function getMobileDb(): SQLite.SQLiteDatabase {
+  if (dbInstance) return dbInstance
+  const db = SQLite.openDatabaseSync(DB_NAME)
+  db.execSync('PRAGMA journal_mode = WAL;')
+  db.execSync('PRAGMA foreign_keys = ON;')
+  db.execSync('PRAGMA busy_timeout = 5000;')
+  runMigrations(db)
+  dbInstance = db
+  return db
+}
+
+function runMigrations(db: SQLite.SQLiteDatabase): void {
+  const row = db.getFirstSync<{ user_version: number }>('PRAGMA user_version;')
+  const version = row?.user_version ?? 0
+  if (version >= CURRENT_SCHEMA_VERSION) return
+
+  db.withTransactionSync(() => {
+    if (version < 1) {
+      db.execSync(`
+        CREATE TABLE IF NOT EXISTS kv_settings (
+          key TEXT PRIMARY KEY,
+          value TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS accounts (
+          id TEXT PRIMARY KEY,
+          provider TEXT NOT NULL,
+          name TEXT NOT NULL,
+          email TEXT NOT NULL,
+          color TEXT NOT NULL,
+          icon TEXT NOT NULL DEFAULT 'mail',
+          signature_html TEXT NOT NULL DEFAULT '',
+          is_enabled INTEGER NOT NULL DEFAULT 1,
+          username TEXT,
+          imap_host TEXT,
+          imap_port INTEGER,
+          imap_secure INTEGER DEFAULT 1,
+          smtp_host TEXT,
+          smtp_port INTEGER,
+          smtp_secure INTEGER DEFAULT 1,
+          special_folders_json TEXT,
+          imap_sync_state_json TEXT,
+          calendar_enabled INTEGER NOT NULL DEFAULT 1,
+          last_sync_at INTEGER,
+          sync_status TEXT NOT NULL DEFAULT 'idle',
+          last_error TEXT
+        );
+
+        CREATE TABLE IF NOT EXISTS threads (
+          id TEXT PRIMARY KEY,
+          account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+          subject TEXT NOT NULL,
+          snippet TEXT NOT NULL DEFAULT '',
+          latest_from_name TEXT NOT NULL DEFAULT '',
+          latest_from_email TEXT NOT NULL DEFAULT '',
+          last_message_at INTEGER NOT NULL,
+          message_count INTEGER NOT NULL DEFAULT 1,
+          is_read INTEGER NOT NULL DEFAULT 0,
+          is_starred INTEGER NOT NULL DEFAULT 0,
+          is_replied INTEGER NOT NULL DEFAULT 0,
+          has_attachments INTEGER NOT NULL DEFAULT 0,
+          category TEXT NOT NULL DEFAULT 'people',
+          folder_role TEXT NOT NULL DEFAULT 'inbox',
+          sign_in_code TEXT,
+          trackers_blocked INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_threads_account_folder
+          ON threads(account_id, folder_role, last_message_at DESC);
+
+        CREATE TABLE IF NOT EXISTS messages (
+          id TEXT PRIMARY KEY,
+          thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+          account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+          remote_uid INTEGER NOT NULL DEFAULT 0,
+          remote_folder TEXT NOT NULL DEFAULT 'INBOX',
+          message_id_header TEXT NOT NULL DEFAULT '',
+          from_name TEXT NOT NULL DEFAULT '',
+          from_email TEXT NOT NULL DEFAULT '',
+          to_label TEXT NOT NULL DEFAULT '',
+          subject TEXT NOT NULL DEFAULT '',
+          snippet TEXT NOT NULL DEFAULT '',
+          body_text TEXT NOT NULL DEFAULT '',
+          body_html TEXT NOT NULL DEFAULT '',
+          attachments_json TEXT NOT NULL DEFAULT '[]',
+          sent_at INTEGER NOT NULL,
+          is_self INTEGER NOT NULL DEFAULT 0,
+          is_read INTEGER NOT NULL DEFAULT 0,
+          is_starred INTEGER NOT NULL DEFAULT 0,
+          is_replied INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_messages_thread ON messages(thread_id, sent_at ASC);
+        CREATE INDEX IF NOT EXISTS idx_messages_account_uid ON messages(account_id, remote_folder, remote_uid);
+
+        CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+          message_id UNINDEXED,
+          thread_id UNINDEXED,
+          account_id UNINDEXED,
+          from_name,
+          from_email,
+          subject,
+          body_text,
+          tokenize='unicode61'
+        );
+
+        CREATE TRIGGER IF NOT EXISTS trg_messages_ai AFTER INSERT ON messages BEGIN
+          INSERT INTO messages_fts(message_id, thread_id, account_id, from_name, from_email, subject, body_text)
+          VALUES (new.id, new.thread_id, new.account_id, new.from_name, new.from_email, new.subject, new.body_text);
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS trg_messages_ad AFTER DELETE ON messages BEGIN
+          DELETE FROM messages_fts WHERE message_id = old.id;
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS trg_messages_au AFTER UPDATE ON messages BEGIN
+          DELETE FROM messages_fts WHERE message_id = old.id;
+          INSERT INTO messages_fts(message_id, thread_id, account_id, from_name, from_email, subject, body_text)
+          VALUES (new.id, new.thread_id, new.account_id, new.from_name, new.from_email, new.subject, new.body_text);
+        END;
+
+        CREATE TABLE IF NOT EXISTS offline_queue (
+          id TEXT PRIMARY KEY,
+          account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+          entity_type TEXT NOT NULL,
+          entity_id TEXT NOT NULL,
+          action TEXT NOT NULL,
+          payload_json TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'pending',
+          attempts INTEGER NOT NULL DEFAULT 0,
+          next_retry_at INTEGER NOT NULL DEFAULT 0,
+          last_error TEXT,
+          created_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_offline_queue_drain
+          ON offline_queue(account_id, status, next_retry_at, created_at ASC);
+
+        CREATE TABLE IF NOT EXISTS mutation_guards (
+          guard_key TEXT PRIMARY KEY,
+          account_id TEXT NOT NULL,
+          folder_role TEXT,
+          is_deleted INTEGER NOT NULL DEFAULT 0,
+          is_read INTEGER,
+          is_starred INTEGER,
+          queue_id TEXT,
+          recorded_at INTEGER NOT NULL,
+          expires_at INTEGER
+        );
+        CREATE INDEX IF NOT EXISTS idx_mutation_guards_exp ON mutation_guards(expires_at);
+      `)
+      db.execSync(`PRAGMA user_version = ${CURRENT_SCHEMA_VERSION};`)
+    }
+  })
+}
+
+export function getKvSetting(key: string): string | null {
+  const db = getMobileDb()
+  const row = db.getFirstSync<{ value: string }>('SELECT value FROM kv_settings WHERE key = ?;', [key])
+  return row?.value ?? null
+}
+
+export function setKvSetting(key: string, value: string): void {
+  const db = getMobileDb()
+  db.runSync(
+    'INSERT INTO kv_settings(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value;',
+    [key, value]
+  )
+}
+
+export function loadSavedPreferences(): { themeId: ThemeId; rowStyle: AccountRowStyle } {
+  const savedTheme = getKvSetting('themeId') as ThemeId | null
+  const savedRowStyle = getKvSetting('rowStyle') as AccountRowStyle | null
+  return {
+    themeId: savedTheme ?? 'dark',
+    rowStyle: savedRowStyle ?? 'gradient'
+  }
+}
+
+export function listAccounts(): StoredAccount[] {
+  const db = getMobileDb()
+  const rows = db.getAllSync<Record<string, unknown>>('SELECT * FROM accounts ORDER BY rowid ASC;')
+  return rows.map((r) => ({
+    id: String(r.id),
+    provider: String(r.provider) as Account['provider'],
+    name: String(r.name),
+    email: String(r.email),
+    color: String(r.color),
+    icon: (String(r.icon || 'home') as AccountIconId),
+    signatureHtml: String(r.signature_html || ''),
+    isEnabled: Boolean(r.is_enabled),
+    username: r.username ? String(r.username) : undefined,
+    imapHost: r.imap_host ? String(r.imap_host) : undefined,
+    imapPort: r.imap_port != null ? Number(r.imap_port) : undefined,
+    imapSecure: r.imap_secure != null ? Boolean(r.imap_secure) : true,
+    smtpHost: r.smtp_host ? String(r.smtp_host) : undefined,
+    smtpPort: r.smtp_port != null ? Number(r.smtp_port) : undefined,
+    smtpSecure: r.smtp_secure != null ? Boolean(r.smtp_secure) : true,
+    specialFoldersJson: r.special_folders_json ? String(r.special_folders_json) : undefined,
+    imapSyncStateJson: r.imap_sync_state_json ? String(r.imap_sync_state_json) : undefined,
+    calendarEnabled: Boolean(r.calendar_enabled),
+    lastSyncAt: r.last_sync_at != null ? Number(r.last_sync_at) : undefined,
+    syncStatus: (String(r.sync_status || 'idle') as Account['syncStatus']),
+    lastError: r.last_error ? String(r.last_error) : undefined
+  }))
+}
+
+export function upsertAccount(account: StoredAccount): void {
+  const db = getMobileDb()
+  db.runSync(
+    `INSERT INTO accounts (
+      id, provider, name, email, color, icon, signature_html, is_enabled,
+      username, imap_host, imap_port, imap_secure, smtp_host, smtp_port, smtp_secure,
+      special_folders_json, imap_sync_state_json, calendar_enabled, last_sync_at, sync_status, last_error
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      provider = excluded.provider,
+      name = excluded.name,
+      email = excluded.email,
+      color = excluded.color,
+      icon = excluded.icon,
+      signature_html = excluded.signature_html,
+      is_enabled = excluded.is_enabled,
+      username = excluded.username,
+      imap_host = excluded.imap_host,
+      imap_port = excluded.imap_port,
+      imap_secure = excluded.imap_secure,
+      smtp_host = excluded.smtp_host,
+      smtp_port = excluded.smtp_port,
+      smtp_secure = excluded.smtp_secure,
+      special_folders_json = excluded.special_folders_json,
+      imap_sync_state_json = excluded.imap_sync_state_json,
+      calendar_enabled = excluded.calendar_enabled,
+      last_sync_at = excluded.last_sync_at,
+      sync_status = excluded.sync_status,
+      last_error = excluded.last_error;`,
+    [
+      account.id,
+      account.provider,
+      account.name,
+      account.email,
+      account.color,
+      account.icon ?? 'home',
+      account.signatureHtml || '',
+      account.isEnabled ? 1 : 0,
+      account.username ?? account.email,
+      account.imapHost ?? null,
+      account.imapPort ?? 993,
+      account.imapSecure === false ? 0 : 1,
+      account.smtpHost ?? null,
+      account.smtpPort ?? 465,
+      account.smtpSecure === false ? 0 : 1,
+      account.specialFoldersJson ?? null,
+      account.imapSyncStateJson ?? null,
+      account.calendarEnabled === false ? 0 : 1,
+      account.lastSyncAt ?? null,
+      account.syncStatus ?? 'idle',
+      account.lastError ?? null
+    ]
+  )
+}
+
+export function deleteAccountById(accountId: string): void {
+  const db = getMobileDb()
+  db.withTransactionSync(() => {
+    db.runSync('DELETE FROM mutation_guards WHERE account_id = ?;', [accountId])
+    db.runSync('DELETE FROM accounts WHERE id = ?;', [accountId])
+  })
+}
+
+export function updateAccountSyncMeta(
+  accountId: string,
+  meta: {
+    syncStatus: Account['syncStatus']
+    lastSyncAt?: number
+    lastError?: string | null
+    specialFoldersJson?: string
+    imapSyncStateJson?: string
+  }
+): void {
+  const db = getMobileDb()
+  db.runSync(
+    `UPDATE accounts
+     SET sync_status = ?,
+         last_sync_at = COALESCE(?, last_sync_at),
+         last_error = ?,
+         special_folders_json = COALESCE(?, special_folders_json),
+         imap_sync_state_json = COALESCE(?, imap_sync_state_json)
+     WHERE id = ?;`,
+    [
+      meta.syncStatus,
+      meta.lastSyncAt ?? null,
+      meta.lastError ?? null,
+      meta.specialFoldersJson ?? null,
+      meta.imapSyncStateJson ?? null,
+      accountId
+    ]
+  )
+}
+
+export function pruneExpiredMutationGuards(now = Date.now()): void {
+  const db = getMobileDb()
+  db.runSync('DELETE FROM mutation_guards WHERE expires_at IS NOT NULL AND expires_at < ?;', [now])
+}
+
+export function getActiveMutationGuard(guardKey: string, now = Date.now()): MutationGuard | null {
+  const db = getMobileDb()
+  const r = db.getFirstSync<Record<string, unknown>>(
+    `SELECT * FROM mutation_guards
+     WHERE guard_key = ? AND (expires_at IS NULL OR expires_at >= ?);`,
+    [guardKey, now]
+  )
+  if (!r) return null
+  return {
+    guardKey: String(r.guard_key),
+    accountId: String(r.account_id),
+    folderRole: r.folder_role ? String(r.folder_role) : null,
+    isDeleted: Number(r.is_deleted || 0),
+    isRead: r.is_read != null ? Number(r.is_read) : null,
+    isStarred: r.is_starred != null ? Number(r.is_starred) : null,
+    queueId: r.queue_id ? String(r.queue_id) : null,
+    recordedAt: Number(r.recorded_at),
+    expiresAt: r.expires_at != null ? Number(r.expires_at) : null
+  }
+}
+
+export function enqueueThreadMutation(opts: {
+  accountId: string
+  threadId: string
+  action: 'archive' | 'trash' | 'read' | 'unread' | 'star' | 'unstar'
+}): string {
+  const db = getMobileDb()
+  const now = Date.now()
+  const queueId = `q-${now}-${Math.random().toString(36).slice(2, 8)}`
+
+  db.withTransactionSync(() => {
+    // Capture message folder/UID snapshot for IMAP folder-scoped UID actions
+    const msgs = db.getAllSync<{ remote_uid: number; remote_folder: string }>(
+      'SELECT remote_uid, remote_folder FROM messages WHERE thread_id = ? AND remote_uid > 0;',
+      [opts.threadId]
+    )
+    const payload = JSON.stringify({
+      threadId: opts.threadId,
+      targets: msgs.map((m) => ({ uid: m.remote_uid, folderPath: m.remote_folder }))
+    })
+
+    if (opts.action === 'archive') {
+      db.runSync("UPDATE threads SET folder_role = 'archive' WHERE id = ?;", [opts.threadId])
+    } else if (opts.action === 'trash') {
+      db.runSync("UPDATE threads SET folder_role = 'trash' WHERE id = ?;", [opts.threadId])
+    } else if (opts.action === 'read') {
+      db.runSync('UPDATE threads SET is_read = 1 WHERE id = ?;', [opts.threadId])
+      db.runSync('UPDATE messages SET is_read = 1 WHERE thread_id = ?;', [opts.threadId])
+    } else if (opts.action === 'unread') {
+      db.runSync('UPDATE threads SET is_read = 0 WHERE id = ?;', [opts.threadId])
+      db.runSync('UPDATE messages SET is_read = 0 WHERE thread_id = ?;', [opts.threadId])
+    } else if (opts.action === 'star') {
+      db.runSync('UPDATE threads SET is_starred = 1 WHERE id = ?;', [opts.threadId])
+    } else if (opts.action === 'unstar') {
+      db.runSync('UPDATE threads SET is_starred = 0 WHERE id = ?;', [opts.threadId])
+    }
+
+    db.runSync(
+      `INSERT INTO offline_queue (id, account_id, entity_type, entity_id, action, payload_json, status, attempts, next_retry_at, created_at)
+       VALUES (?, ?, 'thread', ?, ?, ?, 'pending', 0, 0, ?);`,
+      [queueId, opts.accountId, opts.threadId, opts.action, payload, now]
+    )
+
+    const guardFolder =
+      opts.action === 'archive' ? 'archive' : opts.action === 'trash' ? 'trash' : null
+    const guardRead = opts.action === 'read' ? 1 : opts.action === 'unread' ? 0 : null
+    const guardStar = opts.action === 'star' ? 1 : opts.action === 'unstar' ? 0 : null
+
+    db.runSync(
+      `INSERT INTO mutation_guards (guard_key, account_id, folder_role, is_deleted, is_read, is_starred, queue_id, recorded_at, expires_at)
+       VALUES (?, ?, ?, 0, ?, ?, ?, ?, NULL)
+       ON CONFLICT(guard_key) DO UPDATE SET
+         folder_role = COALESCE(excluded.folder_role, mutation_guards.folder_role),
+         is_read = COALESCE(excluded.is_read, mutation_guards.is_read),
+         is_starred = COALESCE(excluded.is_starred, mutation_guards.is_starred),
+         queue_id = excluded.queue_id,
+         recorded_at = excluded.recorded_at,
+         expires_at = NULL;`,
+      [`thread:${opts.threadId}`, opts.accountId, guardFolder, guardRead, guardStar, queueId, now]
+    )
+  })
+
+  return queueId
+}
+
+export function cancelQueuedMutation(queueId: string, threadId: string, restore: {
+  folderRole?: 'inbox' | 'archive' | 'trash' | 'junk'
+  isRead?: boolean
+  isStarred?: boolean
+}): void {
+  const db = getMobileDb()
+  db.withTransactionSync(() => {
+    db.runSync('DELETE FROM offline_queue WHERE id = ?;', [queueId])
+    db.runSync('DELETE FROM mutation_guards WHERE queue_id = ?;', [queueId])
+    if (restore.folderRole) {
+      db.runSync('UPDATE threads SET folder_role = ? WHERE id = ?;', [restore.folderRole, threadId])
+    }
+    if (typeof restore.isRead === 'boolean') {
+      db.runSync('UPDATE threads SET is_read = ? WHERE id = ?;', [restore.isRead ? 1 : 0, threadId])
+    }
+    if (typeof restore.isStarred === 'boolean') {
+      db.runSync('UPDATE threads SET is_starred = ? WHERE id = ?;', [
+        restore.isStarred ? 1 : 0,
+        threadId
+      ])
+    }
+  })
+}
+
+export function enqueueSendEmail(opts: {
+  accountId: string
+  to: string[]
+  cc?: string[]
+  bcc?: string[]
+  subject: string
+  bodyText: string
+  inReplyTo?: string
+  references?: string
+  threadId?: string
+}): string {
+  const db = getMobileDb()
+  const now = Date.now()
+  const queueId = `send-${now}-${Math.random().toString(36).slice(2, 8)}`
+  db.runSync(
+    `INSERT INTO offline_queue (id, account_id, entity_type, entity_id, action, payload_json, status, attempts, next_retry_at, created_at)
+     VALUES (?, ?, 'send', ?, 'send', ?, 'pending', 0, 0, ?);`,
+    [queueId, opts.accountId, opts.threadId || queueId, JSON.stringify(opts), now]
+  )
+  return queueId
+}
+
+export function listPendingQueueForAccount(accountId: string, now = Date.now()): OfflineQueueItem[] {
+  const db = getMobileDb()
+  const rows = db.getAllSync<Record<string, unknown>>(
+    `SELECT * FROM offline_queue
+     WHERE account_id = ? AND status IN ('pending', 'failed') AND next_retry_at <= ?
+     ORDER BY created_at ASC;`,
+    [accountId, now]
+  )
+  return rows.map((r) => ({
+    id: String(r.id),
+    accountId: String(r.account_id),
+    entityType: String(r.entity_type) as OfflineQueueItem['entityType'],
+    entityId: String(r.entity_id),
+    action: String(r.action) as OfflineQueueItem['action'],
+    payloadJson: String(r.payload_json),
+    status: String(r.status) as OfflineQueueItem['status'],
+    attempts: Number(r.attempts || 0),
+    nextRetryAt: Number(r.next_retry_at || 0),
+    lastError: r.last_error ? String(r.last_error) : null,
+    createdAt: Number(r.created_at)
+  }))
+}
+
+export function markQueueItemComplete(queueId: string, now = Date.now()): void {
+  const db = getMobileDb()
+  db.withTransactionSync(() => {
+    db.runSync('DELETE FROM offline_queue WHERE id = ?;', [queueId])
+    db.runSync(
+      'UPDATE mutation_guards SET queue_id = NULL, expires_at = ? WHERE queue_id = ?;',
+      [now + 90_000, queueId]
+    )
+  })
+}
+
+export function markQueueItemRetry(queueId: string, attempts: number, errorMessage: string): void {
+  const db = getMobileDb()
+  const backoffMs = Math.min(300_000, 5_000 * Math.pow(2, Math.min(attempts, 5)))
+  db.runSync(
+    `UPDATE offline_queue
+     SET status = 'failed', attempts = ?, next_retry_at = ?, last_error = ?
+     WHERE id = ?;`,
+    [attempts + 1, Date.now() + backoffMs, errorMessage.slice(0, 300), queueId]
+  )
+}
+
+export function upsertSyncedThreadsAndMessages(
+  threads: StoredThreadRecord[],
+  messages: StoredMessageRecord[]
+): void {
+  const db = getMobileDb()
+  db.withTransactionSync(() => {
+    for (const t of threads) {
+      db.runSync(
+        `INSERT INTO threads (
+          id, account_id, subject, snippet, latest_from_name, latest_from_email,
+          last_message_at, message_count, is_read, is_starred, is_replied,
+          has_attachments, category, folder_role, sign_in_code, trackers_blocked
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          subject = excluded.subject,
+          snippet = excluded.snippet,
+          latest_from_name = excluded.latest_from_name,
+          latest_from_email = excluded.latest_from_email,
+          last_message_at = excluded.last_message_at,
+          message_count = excluded.message_count,
+          is_read = excluded.is_read,
+          is_starred = excluded.is_starred,
+          is_replied = excluded.is_replied,
+          has_attachments = excluded.has_attachments,
+          category = excluded.category,
+          folder_role = excluded.folder_role,
+          sign_in_code = excluded.sign_in_code,
+          trackers_blocked = excluded.trackers_blocked;`,
+        [
+          t.id,
+          t.accountId,
+          t.subject,
+          t.snippet,
+          t.latestFromName,
+          t.latestFromEmail,
+          t.lastMessageAt,
+          t.messageCount,
+          t.isRead ? 1 : 0,
+          t.isStarred ? 1 : 0,
+          t.isReplied ? 1 : 0,
+          t.hasAttachments ? 1 : 0,
+          t.category,
+          t.folderRole,
+          t.signInCode ?? null,
+          t.trackersBlocked
+        ]
+      )
+    }
+
+    for (const m of messages) {
+      db.runSync(
+        `INSERT INTO messages (
+          id, thread_id, account_id, remote_uid, remote_folder, message_id_header,
+          from_name, from_email, to_label, subject, snippet, body_text, body_html,
+          attachments_json, sent_at, is_self, is_read, is_starred, is_replied
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          remote_uid = excluded.remote_uid,
+          remote_folder = excluded.remote_folder,
+          snippet = excluded.snippet,
+          body_text = excluded.body_text,
+          body_html = excluded.body_html,
+          attachments_json = excluded.attachments_json,
+          is_read = excluded.is_read,
+          is_starred = excluded.is_starred,
+          is_replied = excluded.is_replied;`,
+        [
+          m.id,
+          m.threadId,
+          m.accountId,
+          m.remoteUid,
+          m.remoteFolder,
+          m.messageIdHeader,
+          m.fromName,
+          m.fromEmail,
+          m.toLabel,
+          m.subject,
+          m.snippet,
+          m.bodyText,
+          m.bodyHtml,
+          m.attachmentsJson,
+          m.sentAt,
+          m.isSelf ? 1 : 0,
+          m.isRead ? 1 : 0,
+          m.isStarred ? 1 : 0,
+          m.isReplied ? 1 : 0
+        ]
+      )
+    }
+  })
+}
+
+function initialsFor(name: string, email: string): string {
+  const src = (name || email || '?').trim()
+  const parts = src.split(/\s+/).filter(Boolean)
+  if (parts.length >= 2) {
+    return `${parts[0][0]}${parts[1][0]}`.toUpperCase()
+  }
+  return src.slice(0, 2).toUpperCase()
+}
+
+function formatGroup(ts: number): 'Today' | 'Yesterday' | 'Earlier' {
+  const now = new Date()
+  const startToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime()
+  const startYesterday = startToday - 86_400_000
+  if (ts >= startToday) return 'Today'
+  if (ts >= startYesterday) return 'Yesterday'
+  return 'Earlier'
+}
+
+function formatTimeLabel(ts: number): string {
+  const d = new Date(ts)
+  const grp = formatGroup(ts)
+  if (grp === 'Today') {
+    return d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
+  }
+  if (grp === 'Yesterday') return 'Yesterday'
+  return d.toLocaleDateString([], { month: 'short', day: 'numeric' })
+}
+
+function formatSizeLabel(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+}
+
+export function loadThreadsForUi(accounts: StoredAccount[]): MobileThreadItem[] {
+  const db = getMobileDb()
+  const accountMap = new Map(accounts.map((a) => [a.id, a]))
+  const threadRows = db.getAllSync<Record<string, unknown>>(
+    'SELECT * FROM threads ORDER BY last_message_at DESC LIMIT 300;'
+  )
+  const msgRows = db.getAllSync<Record<string, unknown>>(
+    'SELECT * FROM messages ORDER BY sent_at ASC;'
+  )
+
+  const msgsByThread = new Map<string, MobileThreadItem['messages']>()
+  for (const r of msgRows) {
+    const tid = String(r.thread_id)
+    let att: { filename: string; sizeLabel: string } | undefined
+    try {
+      const parsedAtts = JSON.parse(String(r.attachments_json || '[]')) as Array<{
+        filename: string
+        size: number
+      }>
+      if (parsedAtts.length > 0) {
+        att = {
+          filename: parsedAtts[0].filename,
+          sizeLabel: formatSizeLabel(parsedAtts[0].size || 0)
+        }
+      }
+    } catch {
+      // Ignore malformed attachment JSON
+    }
+
+    const fromName = String(r.from_name || r.from_email || 'Unknown')
+    const fromEmail = String(r.from_email || '')
+    const sentAt = Number(r.sent_at || Date.now())
+    const entry = {
+      id: String(r.id),
+      fromName,
+      fromEmail,
+      initials: initialsFor(fromName, fromEmail),
+      toLabel: String(r.to_label || 'to you'),
+      timeLabel: formatTimeLabel(sentAt),
+      dateLabel: new Date(sentAt).toLocaleDateString([], { month: 'short', day: 'numeric' }),
+      snippet: String(r.snippet || ''),
+      body: String(r.body_text || r.snippet || ''),
+      isSelf: Boolean(r.is_self),
+      attachment: att
+    }
+    const bucket = msgsByThread.get(tid) ?? []
+    bucket.push(entry)
+    msgsByThread.set(tid, bucket)
+  }
+
+  const out: MobileThreadItem[] = []
+  for (const r of threadRows) {
+    const acc = accountMap.get(String(r.account_id))
+    if (!acc) continue
+    const tid = String(r.id)
+    const lastMessageAt = Number(r.last_message_at || Date.now())
+    const fromName = String(r.latest_from_name || r.latest_from_email || 'Unknown')
+    const fromEmail = String(r.latest_from_email || '')
+    const rawRole = String(r.folder_role || 'inbox')
+    const folderRole: MobileThreadItem['folderRole'] =
+      rawRole === 'archive' || rawRole === 'trash' || rawRole === 'junk' ? rawRole : 'inbox'
+
+    out.push({
+      id: tid,
+      accountId: acc.id,
+      accountColor: acc.color,
+      accountIcon: acc.icon,
+      accountEmail: acc.email,
+      accountName: acc.name,
+      group: formatGroup(lastMessageAt),
+      subject: String(r.subject || '(No subject)'),
+      snippet: String(r.snippet || ''),
+      latestFrom: { name: fromName, email: fromEmail },
+      initials: initialsFor(fromName, fromEmail),
+      lastMessageAt,
+      timeLabel: formatTimeLabel(lastMessageAt),
+      messageCount: Number(r.message_count || 1),
+      isRead: Boolean(r.is_read),
+      isStarred: Boolean(r.is_starred),
+      isReplied: Boolean(r.is_replied),
+      hasAttachments: Boolean(r.has_attachments),
+      category: String(r.category) === 'updates' ? 'updates' : 'people',
+      folderRole,
+      signInCode: r.sign_in_code ? String(r.sign_in_code) : undefined,
+      trackersBlocked: Number(r.trackers_blocked || 0),
+      messages: msgsByThread.get(tid) ?? []
+    })
+  }
+
+  return out
+}
+
+export function searchThreadIdsFts(textQuery: string): Set<string> | null {
+  const trimmed = textQuery.trim()
+  if (!trimmed) return null
+  const db = getMobileDb()
+  const safeTerms = trimmed
+    .split(/\s+/)
+    .map((term) => term.replace(/["'*^()-]/g, '').trim())
+    .filter(Boolean)
+  if (safeTerms.length === 0) return null
+  const matchExpr = safeTerms.map((t) => `"${t}"*`).join(' AND ')
+  try {
+    const rows = db.getAllSync<{ thread_id: string }>(
+      'SELECT DISTINCT thread_id FROM messages_fts WHERE messages_fts MATCH ? LIMIT 100;',
+      [matchExpr]
+    )
+    return new Set(rows.map((r) => r.thread_id))
+  } catch {
+    return null
+  }
+}

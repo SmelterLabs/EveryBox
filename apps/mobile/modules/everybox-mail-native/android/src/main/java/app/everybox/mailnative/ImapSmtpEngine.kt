@@ -1,0 +1,559 @@
+package app.everybox.mailnative
+
+import jakarta.mail.Address
+import jakarta.mail.BodyPart
+import jakarta.mail.FetchProfile
+import jakarta.mail.Flags
+import jakarta.mail.Folder
+import jakarta.mail.Message
+import jakarta.mail.Multipart
+import jakarta.mail.Part
+import jakarta.mail.Session
+import jakarta.mail.Store
+import jakarta.mail.Transport
+import jakarta.mail.UIDFolder
+import jakarta.mail.internet.InternetAddress
+import jakarta.mail.internet.MimeMessage
+import jakarta.mail.internet.MimeUtility
+import org.eclipse.angus.mail.imap.IMAPFolder
+import org.eclipse.angus.mail.imap.IMAPStore
+import java.io.ByteArrayOutputStream
+import java.io.InputStream
+import java.util.Date
+import java.util.Properties
+import java.util.UUID
+
+internal data class ImapAccountConfig(
+  val email: String,
+  val username: String,
+  val password: String,
+  val imapHost: String,
+  val imapPort: Int,
+  val imapSecure: Boolean,
+  val smtpHost: String,
+  val smtpPort: Int,
+  val smtpSecure: Boolean,
+  val smtpUsername: String?,
+  val smtpPassword: String?
+)
+
+internal class ImapSmtpEngine {
+
+  private fun createImapProperties(cfg: ImapAccountConfig): Properties {
+    val props = Properties()
+    val protocol = if (cfg.imapSecure) "imaps" else "imap"
+    props["mail.store.protocol"] = protocol
+    props["mail.$protocol.host"] = cfg.imapHost
+    props["mail.$protocol.port"] = cfg.imapPort.toString()
+    props["mail.$protocol.connectiontimeout"] = "15000"
+    props["mail.$protocol.timeout"] = "25000"
+    props["mail.$protocol.writetimeout"] = "15000"
+    if (cfg.imapSecure) {
+      props["mail.imaps.ssl.enable"] = "true"
+      props["mail.imaps.ssl.checkserveridentity"] = "true"
+    } else {
+      props["mail.imap.starttls.enable"] = "true"
+      props["mail.imap.starttls.required"] = "true"
+      props["mail.imap.ssl.checkserveridentity"] = "true"
+    }
+    return props
+  }
+
+  private fun createSmtpProperties(cfg: ImapAccountConfig): Properties {
+    val props = Properties()
+    val protocol = if (cfg.smtpSecure) "smtps" else "smtp"
+    props["mail.transport.protocol"] = protocol
+    props["mail.$protocol.host"] = cfg.smtpHost
+    props["mail.$protocol.port"] = cfg.smtpPort.toString()
+    props["mail.$protocol.auth"] = "true"
+    props["mail.$protocol.connectiontimeout"] = "15000"
+    props["mail.$protocol.timeout"] = "25000"
+    props["mail.$protocol.writetimeout"] = "20000"
+    if (cfg.smtpSecure) {
+      props["mail.smtps.ssl.enable"] = "true"
+      props["mail.smtps.ssl.checkserveridentity"] = "true"
+    } else {
+      props["mail.smtp.starttls.enable"] = "true"
+      props["mail.smtp.starttls.required"] = "true"
+      props["mail.smtp.ssl.checkserveridentity"] = "true"
+    }
+    return props
+  }
+
+  private fun openImapStore(cfg: ImapAccountConfig): Store {
+    val props = createImapProperties(cfg)
+    val session = Session.getInstance(props)
+    val protocol = if (cfg.imapSecure) "imaps" else "imap"
+    val store = session.getStore(protocol)
+    store.connect(cfg.imapHost, cfg.imapPort, cfg.username, cfg.password)
+    return store
+  }
+
+  fun discoverSpecialFolders(store: Store): Map<String, String> {
+    val result = mutableMapOf<String, String>()
+    result["inbox"] = "INBOX"
+    try {
+      val defaultFolder = store.defaultFolder
+      val allFolders = defaultFolder.list("*")
+      for (folder in allFolders) {
+        val fullName = folder.fullName
+        val lower = fullName.lowercase()
+        val attrs = if (folder is IMAPFolder) {
+          try {
+            folder.attributes.map { it.lowercase() }
+          } catch (_: Throwable) {
+            emptyList()
+          }
+        } else {
+          emptyList()
+        }
+
+        if ("\\sent" in attrs || (!result.containsKey("sent") && (lower == "sent" || lower.endsWith("/sent") || lower.contains("sent mail") || lower.contains("sent items")))) {
+          result["sent"] = fullName
+        }
+        if ("\\drafts" in attrs || (!result.containsKey("drafts") && (lower == "drafts" || lower.endsWith("/drafts")))) {
+          result["drafts"] = fullName
+        }
+        if ("\\trash" in attrs || (!result.containsKey("trash") && (lower == "trash" || lower.endsWith("/trash") || lower.contains("deleted items") || lower == "bin" || lower.endsWith("/bin")))) {
+          result["trash"] = fullName
+        }
+        if ("\\junk" in attrs || (!result.containsKey("junk") && (lower == "spam" || lower == "junk" || lower.endsWith("/spam") || lower.endsWith("/junk")))) {
+          result["junk"] = fullName
+        }
+        if ("\\archive" in attrs || "\\all" in attrs || (!result.containsKey("archive") && (lower == "archive" || lower.endsWith("/archive") || lower.contains("all mail")))) {
+          result["archive"] = fullName
+        }
+      }
+    } catch (_: Throwable) {
+      // Fall back to INBOX only if LIST * is restricted
+    }
+    return result
+  }
+
+  fun testConnection(cfg: ImapAccountConfig): Map<String, Any?> {
+    var store: Store? = null
+    var transport: Transport? = null
+    try {
+      store = openImapStore(cfg)
+      val specialFolders = discoverSpecialFolders(store)
+
+      val smtpProps = createSmtpProperties(cfg)
+      val smtpSession = Session.getInstance(smtpProps)
+      val smtpProtocol = if (cfg.smtpSecure) "smtps" else "smtp"
+      transport = smtpSession.getTransport(smtpProtocol)
+      val smtpUser = cfg.smtpUsername?.takeIf { it.isNotBlank() } ?: cfg.username
+      val smtpPass = cfg.smtpPassword?.takeIf { it.isNotBlank() } ?: cfg.password
+      transport.connect(cfg.smtpHost, cfg.smtpPort, smtpUser, smtpPass)
+
+      return mapOf(
+        "ok" to true,
+        "specialFolders" to specialFolders
+      )
+    } finally {
+      try { transport?.close() } catch (_: Throwable) {}
+      try { store?.close() } catch (_: Throwable) {}
+    }
+  }
+
+  fun syncAccount(
+    cfg: ImapAccountConfig,
+    maxInboxMessages: Int = 40,
+    maxSentMessages: Int = 15
+  ): Map<String, Any?> {
+    var store: Store? = null
+    try {
+      store = openImapStore(cfg)
+      val specialFolders = discoverSpecialFolders(store)
+      val messagesOut = mutableListOf<Map<String, Any?>>()
+      val folderStates = mutableMapOf<String, Map<String, Any?>>()
+
+      val targets = mutableListOf<Pair<String, Int>>()
+      targets.add("inbox" to maxInboxMessages)
+      if (specialFolders.containsKey("sent") && maxSentMessages > 0) {
+        targets.add("sent" to maxSentMessages)
+      }
+
+      for ((role, limit) in targets) {
+        val folderPath = specialFolders[role] ?: continue
+        val folder = store.getFolder(folderPath)
+        if (!folder.exists()) continue
+        try {
+          folder.open(Folder.READ_ONLY)
+          val total = folder.messageCount
+          val uidFolder = folder as? UIDFolder
+          val uidValidity = try { uidFolder?.uidValidity ?: 0L } catch (_: Throwable) { 0L }
+          var maxUid = 0L
+
+          if (total > 0) {
+            val start = maxOf(1, total - limit + 1)
+            val msgs = folder.getMessages(start, total)
+            val fp = FetchProfile()
+            fp.add(FetchProfile.Item.ENVELOPE)
+            fp.add(FetchProfile.Item.FLAGS)
+            fp.add(UIDFolder.FetchProfileItem.UID)
+            folder.fetch(msgs, fp)
+
+            for (msg in msgs.reversed()) {
+              try {
+                val uid = try { uidFolder?.getUID(msg) ?: msg.messageNumber.toLong() } catch (_: Throwable) { msg.messageNumber.toLong() }
+                if (uid > maxUid) maxUid = uid
+                val parsed = parseMessage(msg, role, folderPath, uid, cfg.email)
+                messagesOut.add(parsed)
+              } catch (_: Throwable) {
+                // Skip single malformed message rather than aborting whole folder sync
+              }
+            }
+          }
+
+          folderStates[folderPath] = mapOf(
+            "role" to role,
+            "uidValidity" to uidValidity,
+            "lastUid" to maxUid,
+            "messageCount" to total
+          )
+        } finally {
+          if (folder.isOpen) {
+            try { folder.close(false) } catch (_: Throwable) {}
+          }
+        }
+      }
+
+      return mapOf(
+        "ok" to true,
+        "specialFolders" to specialFolders,
+        "folderStates" to folderStates,
+        "messages" to messagesOut
+      )
+    } finally {
+      try { store?.close() } catch (_: Throwable) {}
+    }
+  }
+
+  fun applyMutation(
+    cfg: ImapAccountConfig,
+    action: String,
+    folderPath: String,
+    uid: Long,
+    targetFolderPath: String?
+  ): Map<String, Any?> {
+    var store: Store? = null
+    var folder: Folder? = null
+    try {
+      store = openImapStore(cfg)
+      folder = store.getFolder(folderPath)
+      if (!folder.exists()) {
+        return mapOf("ok" to false, "error" to "Folder not found: $folderPath")
+      }
+      folder.open(Folder.READ_WRITE)
+      val uidFolder = folder as? UIDFolder
+        ?: return mapOf("ok" to false, "error" to "Folder does not support UIDs")
+      val msg = uidFolder.getMessageByUID(uid)
+        ?: return mapOf("ok" to true, "skipped" to true)
+
+      when (action) {
+        "read" -> msg.setFlag(Flags.Flag.SEEN, true)
+        "unread" -> msg.setFlag(Flags.Flag.SEEN, false)
+        "star" -> msg.setFlag(Flags.Flag.FLAGGED, true)
+        "unstar" -> msg.setFlag(Flags.Flag.FLAGGED, false)
+        "archive" -> {
+          val destPath = targetFolderPath?.takeIf { it.isNotBlank() }
+          if (destPath != null && destPath != folderPath) {
+            val dest = store.getFolder(destPath)
+            if (dest.exists()) {
+              folder.copyMessages(arrayOf(msg), dest)
+            }
+          }
+          msg.setFlag(Flags.Flag.DELETED, true)
+          folder.expunge()
+        }
+        "trash" -> {
+          val destPath = targetFolderPath?.takeIf { it.isNotBlank() }
+          if (destPath != null && destPath != folderPath) {
+            val dest = store.getFolder(destPath)
+            if (dest.exists()) {
+              folder.copyMessages(arrayOf(msg), dest)
+            }
+          }
+          msg.setFlag(Flags.Flag.DELETED, true)
+          folder.expunge()
+        }
+        "delete" -> {
+          msg.setFlag(Flags.Flag.DELETED, true)
+          folder.expunge()
+        }
+        else -> return mapOf("ok" to false, "error" to "Unsupported action: $action")
+      }
+
+      return mapOf("ok" to true)
+    } finally {
+      if (folder?.isOpen == true) {
+        try { folder.close(true) } catch (_: Throwable) {}
+      }
+      try { store?.close() } catch (_: Throwable) {}
+    }
+  }
+
+  fun sendMessage(
+    cfg: ImapAccountConfig,
+    fromName: String?,
+    toList: List<String>,
+    ccList: List<String>,
+    bccList: List<String>,
+    subject: String,
+    bodyText: String,
+    inReplyTo: String?,
+    references: String?,
+    sentFolderPath: String?
+  ): Map<String, Any?> {
+    val smtpProps = createSmtpProperties(cfg)
+    val session = Session.getInstance(smtpProps)
+    val mime = MimeMessage(session)
+
+    val fromAddr = if (!fromName.isNullOrBlank()) {
+      InternetAddress(cfg.email, fromName, "UTF-8")
+    } else {
+      InternetAddress(cfg.email)
+    }
+    mime.setFrom(fromAddr)
+
+    toList.filter { it.isNotBlank() }.forEach {
+      mime.addRecipient(Message.RecipientType.TO, InternetAddress(it.trim()))
+    }
+    ccList.filter { it.isNotBlank() }.forEach {
+      mime.addRecipient(Message.RecipientType.CC, InternetAddress(it.trim()))
+    }
+    bccList.filter { it.isNotBlank() }.forEach {
+      mime.addRecipient(Message.RecipientType.BCC, InternetAddress(it.trim()))
+    }
+
+    mime.setSubject(subject, "UTF-8")
+    mime.sentDate = Date()
+    val domain = cfg.email.substringAfter("@", "everybox.local")
+    val msgId = "<${UUID.randomUUID()}@$domain>"
+    mime.setHeader("Message-ID", msgId)
+    if (!inReplyTo.isNullOrBlank()) {
+      mime.setHeader("In-Reply-To", inReplyTo)
+    }
+    if (!references.isNullOrBlank()) {
+      mime.setHeader("References", references)
+    }
+    mime.setText(bodyText, "UTF-8")
+    mime.saveChanges()
+
+    val smtpProtocol = if (cfg.smtpSecure) "smtps" else "smtp"
+    var transport: Transport? = null
+    try {
+      transport = session.getTransport(smtpProtocol)
+      val smtpUser = cfg.smtpUsername?.takeIf { it.isNotBlank() } ?: cfg.username
+      val smtpPass = cfg.smtpPassword?.takeIf { it.isNotBlank() } ?: cfg.password
+      transport.connect(cfg.smtpHost, cfg.smtpPort, smtpUser, smtpPass)
+      transport.sendMessage(mime, mime.allRecipients)
+    } finally {
+      try { transport?.close() } catch (_: Throwable) {}
+    }
+
+    // Best-effort append to IMAP Sent folder (skip Gmail since Gmail auto-saves sent mail)
+    val isGmail = cfg.imapHost.lowercase().contains("gmail.com")
+    if (!isGmail && !sentFolderPath.isNullOrBlank()) {
+      var store: Store? = null
+      var sentFolder: Folder? = null
+      try {
+        store = openImapStore(cfg)
+        sentFolder = store.getFolder(sentFolderPath)
+        if (sentFolder.exists()) {
+          sentFolder.open(Folder.READ_WRITE)
+          mime.setFlag(Flags.Flag.SEEN, true)
+          sentFolder.appendMessages(arrayOf(mime))
+        }
+      } catch (_: Throwable) {
+        // Non-fatal: SMTP send already succeeded
+      } finally {
+        if (sentFolder?.isOpen == true) {
+          try { sentFolder.close(false) } catch (_: Throwable) {}
+        }
+        try { store?.close() } catch (_: Throwable) {}
+      }
+    }
+
+    return mapOf(
+      "ok" to true,
+      "messageId" to msgId
+    )
+  }
+
+  private fun parseMessage(
+    msg: Message,
+    folderRole: String,
+    folderPath: String,
+    uid: Long,
+    accountEmail: String
+  ): Map<String, Any?> {
+    val fromArr = msg.from
+    val from = parseAddress(fromArr?.firstOrNull())
+    val toList = (msg.getRecipients(Message.RecipientType.TO) ?: emptyArray()).map { parseAddress(it) }
+    val ccList = (msg.getRecipients(Message.RecipientType.CC) ?: emptyArray()).map { parseAddress(it) }
+    val subject = decodeHeader(msg.subject) ?: "(No subject)"
+    val messageId = msg.getHeader("Message-ID")?.firstOrNull()?.trim() ?: "uid-$folderPath-$uid"
+    val inReplyTo = msg.getHeader("In-Reply-To")?.firstOrNull()?.trim()
+    val references = msg.getHeader("References")?.firstOrNull()?.trim()
+    val listUnsubscribe = msg.getHeader("List-Unsubscribe")?.firstOrNull()?.trim()
+    val sentAt = (msg.receivedDate ?: msg.sentDate ?: Date()).time
+    val isRead = msg.flags.contains(Flags.Flag.SEEN)
+    val isStarred = msg.flags.contains(Flags.Flag.FLAGGED)
+    val isReplied = msg.flags.contains(Flags.Flag.ANSWERED)
+
+    val content = ExtractedContent()
+    extractPart(msg, content, 0)
+
+    val plainText = content.text.toString().trim()
+    val htmlText = content.html.toString().trim()
+    val fallbackText = if (plainText.isNotEmpty()) {
+      plainText
+    } else if (htmlText.isNotEmpty()) {
+      stripHtmlToText(htmlText)
+    } else {
+      ""
+    }
+    val snippet = fallbackText.replace(Regex("\\s+"), " ").trim().take(180)
+    val isSelf = from["email"].toString().equals(accountEmail, ignoreCase = true)
+
+    return mapOf(
+      "uid" to uid,
+      "folderRole" to folderRole,
+      "folderPath" to folderPath,
+      "messageId" to messageId,
+      "inReplyTo" to inReplyTo,
+      "references" to references,
+      "listUnsubscribe" to listUnsubscribe,
+      "fromName" to from["name"],
+      "fromEmail" to from["email"],
+      "to" to toList,
+      "cc" to ccList,
+      "subject" to subject,
+      "snippet" to snippet,
+      "bodyText" to fallbackText.take(50_000),
+      "bodyHtml" to htmlText.take(150_000),
+      "sentAt" to sentAt,
+      "isRead" to isRead,
+      "isStarred" to isStarred,
+      "isReplied" to isReplied,
+      "isSelf" to isSelf,
+      "attachments" to content.attachments
+    )
+  }
+
+  private class ExtractedContent {
+    val text = StringBuilder()
+    val html = StringBuilder()
+    val attachments = mutableListOf<Map<String, Any?>>()
+  }
+
+  private fun extractPart(part: Part, out: ExtractedContent, depth: Int) {
+    if (depth > 8) return
+    val disposition = try { part.disposition } catch (_: Throwable) { null }
+    val fileName = try { part.fileName?.let { decodeHeader(it) } } catch (_: Throwable) { null }
+
+    if (Part.ATTACHMENT.equals(disposition, ignoreCase = true) || (!fileName.isNullOrBlank() && !part.isMimeType("text/*"))) {
+      out.attachments.add(
+        mapOf(
+          "filename" to (fileName ?: "attachment"),
+          "contentType" to (part.contentType?.substringBefore(";")?.trim() ?: "application/octet-stream"),
+          "size" to maxOf(0, part.size)
+        )
+      )
+      return
+    }
+
+    when {
+      part.isMimeType("text/plain") -> {
+        val str = readPartAsString(part)
+        if (str.isNotEmpty() && out.text.length < 50_000) {
+          if (out.text.isNotEmpty()) out.text.append("\n")
+          out.text.append(str)
+        }
+      }
+      part.isMimeType("text/html") -> {
+        val str = readPartAsString(part)
+        if (str.isNotEmpty() && out.html.length < 150_000) {
+          out.html.append(str)
+        }
+      }
+      part.isMimeType("multipart/*") -> {
+        val mp = try { part.content as? Multipart } catch (_: Throwable) { null } ?: return
+        for (i in 0 until mp.count) {
+          val bp: BodyPart = mp.getBodyPart(i)
+          extractPart(bp, out, depth + 1)
+        }
+      }
+    }
+  }
+
+  private fun readPartAsString(part: Part): String {
+    return try {
+      when (val c = part.content) {
+        is String -> c
+        is InputStream -> readBoundedStream(c, 150_000)
+        else -> ""
+      }
+    } catch (_: Throwable) {
+      try {
+        readBoundedStream(part.inputStream, 150_000)
+      } catch (_: Throwable) {
+        ""
+      }
+    }
+  }
+
+  private fun readBoundedStream(input: InputStream, maxBytes: Int): String {
+    val baos = ByteArrayOutputStream()
+    val buf = ByteArray(4096)
+    var total = 0
+    input.use { stream ->
+      while (total < maxBytes) {
+        val read = stream.read(buf, 0, minOf(buf.size, maxBytes - total))
+        if (read <= 0) break
+        baos.write(buf, 0, read)
+        total += read
+      }
+    }
+    return baos.toString("UTF-8")
+  }
+
+  private fun parseAddress(addr: Address?): Map<String, String> {
+    if (addr is InternetAddress) {
+      val email = addr.address?.trim() ?: ""
+      val personal = decodeHeader(addr.personal)?.trim()?.takeIf { it.isNotEmpty() }
+        ?: email.substringBefore("@")
+      return mapOf("name" to personal, "email" to email)
+    }
+    val raw = addr?.toString()?.trim() ?: ""
+    return mapOf("name" to raw.substringBefore("@"), "email" to raw)
+  }
+
+  private fun decodeHeader(value: String?): String? {
+    if (value.isNullOrBlank()) return value
+    return try {
+      MimeUtility.decodeText(value)
+    } catch (_: Throwable) {
+      value
+    }
+  }
+
+  private fun stripHtmlToText(html: String): String {
+    return html
+      .replace(Regex("(?is)<style[^>]*>.*?</style>"), " ")
+      .replace(Regex("(?is)<script[^>]*>.*?</script>"), " ")
+      .replace(Regex("(?i)<br\\s*/?>"), "\n")
+      .replace(Regex("(?i)</(p|div|li|tr|h[1-6])>"), "\n")
+      .replace(Regex("<[^>]+>"), " ")
+      .replace("&nbsp;", " ")
+      .replace("&amp;", "&")
+      .replace("&lt;", "<")
+      .replace("&gt;", ">")
+      .replace("&quot;", "\"")
+      .replace("&#39;", "'")
+      .replace(Regex("[ \\t]+"), " ")
+      .replace(Regex("\\n{3,}"), "\n\n")
+      .trim()
+  }
+}

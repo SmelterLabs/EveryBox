@@ -4,12 +4,26 @@ plugins {
 }
 
 group = 'app.everybox.mailnative'
-version = '0.1.0'
+version = '0.2.0'
 
 android {
   namespace "app.everybox.mailnative"
   defaultConfig {
-    versionCode 1
-    versionName '0.1.0'
+    versionCode 2
+    versionName '0.2.0'
   }
+  packaging {
+    resources {
+      excludes += [
+        'META-INF/LICENSE.md',
+        'META-INF/NOTICE.md',
+        'META-INF/LICENSE-notice.md'
+      ]
+    }
+  }
+}
+
+dependencies {
+  implementation 'org.eclipse.angus:angus-mail:2.0.3'
+  implementation 'com.google.crypto.tink:tink-android:1.15.0'
 }

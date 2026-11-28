@@ -27,6 +27,7 @@ const config: ExpoConfig = {
   },
   plugins: [
     'expo-router',
+    './plugins/withMailPackaging',
     [
       'expo-sqlite',
       {

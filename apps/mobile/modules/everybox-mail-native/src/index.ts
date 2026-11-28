@@ -5,10 +5,110 @@ export interface NativeBridgeStatus {
   platform: string
   sdkInt: number
   ready: boolean
+  capabilities?: string[]
+}
+
+export interface NativeImapConfig {
+  email: string
+  username?: string
+  password?: string
+  passwordSecretKey?: string
+  imapHost: string
+  imapPort: number
+  imapSecure: boolean
+  smtpHost: string
+  smtpPort: number
+  smtpSecure: boolean
+  smtpUsername?: string
+  smtpPassword?: string
+  smtpPasswordSecretKey?: string
+}
+
+export interface NativeImapAddress {
+  name: string
+  email: string
+}
+
+export interface NativeImapAttachment {
+  filename: string
+  contentType: string
+  size: number
+}
+
+export interface NativeImapMessage {
+  uid: number
+  folderRole: 'inbox' | 'sent' | 'archive' | 'trash' | 'junk'
+  folderPath: string
+  messageId: string
+  inReplyTo?: string | null
+  references?: string | null
+  listUnsubscribe?: string | null
+  fromName: string
+  fromEmail: string
+  to: NativeImapAddress[]
+  cc: NativeImapAddress[]
+  subject: string
+  snippet: string
+  bodyText: string
+  bodyHtml: string
+  sentAt: number
+  isRead: boolean
+  isStarred: boolean
+  isReplied: boolean
+  isSelf: boolean
+  attachments: NativeImapAttachment[]
+}
+
+export interface NativeTestConnectionResult {
+  ok: boolean
+  specialFolders: Record<string, string>
+}
+
+export interface NativeSyncResult {
+  ok: boolean
+  specialFolders: Record<string, string>
+  folderStates: Record<
+    string,
+    { role: string; uidValidity: number; lastUid: number; messageCount: number }
+  >
+  messages: NativeImapMessage[]
+}
+
+export interface NativeSendPayload {
+  fromName?: string
+  to: string[]
+  cc?: string[]
+  bcc?: string[]
+  subject: string
+  bodyText: string
+  inReplyTo?: string
+  references?: string
+  sentFolderPath?: string
 }
 
 interface EveryBoxMailNativeModuleType {
   getNativeBridgeStatus(): NativeBridgeStatus
+  setSecret(key: string, value: string): Promise<boolean>
+  getSecret(key: string): Promise<string | null>
+  deleteSecret(key: string): Promise<boolean>
+  hasSecret(key: string): Promise<boolean>
+  testImapConnection(config: NativeImapConfig): Promise<NativeTestConnectionResult>
+  syncImapAccount(
+    config: NativeImapConfig,
+    maxInbox: number,
+    maxSent: number
+  ): Promise<NativeSyncResult>
+  applyImapMutation(
+    config: NativeImapConfig,
+    action: string,
+    folderPath: string,
+    uid: number,
+    targetFolderPath: string | null
+  ): Promise<{ ok: boolean; skipped?: boolean; error?: string }>
+  sendImapMessage(
+    config: NativeImapConfig,
+    payload: NativeSendPayload
+  ): Promise<{ ok: boolean; messageId: string }>
 }
 
 const NativeModule = requireOptionalNativeModule<EveryBoxMailNativeModuleType>('EveryBoxMailNative')
@@ -27,4 +127,56 @@ export function getNativeBridgeStatus(): NativeBridgeStatus {
     sdkInt: 0,
     ready: false
   }
+}
+
+function requireNative(): EveryBoxMailNativeModuleType {
+  if (!NativeModule) {
+    throw new Error('EveryBox native Android mail engine is unavailable in this runtime.')
+  }
+  return NativeModule
+}
+
+export function setSecret(key: string, value: string): Promise<boolean> {
+  return requireNative().setSecret(key, value)
+}
+
+export function getSecret(key: string): Promise<string | null> {
+  return requireNative().getSecret(key)
+}
+
+export function deleteSecret(key: string): Promise<boolean> {
+  return requireNative().deleteSecret(key)
+}
+
+export function hasSecret(key: string): Promise<boolean> {
+  return requireNative().hasSecret(key)
+}
+
+export function testImapConnection(config: NativeImapConfig): Promise<NativeTestConnectionResult> {
+  return requireNative().testImapConnection(config)
+}
+
+export function syncImapAccount(
+  config: NativeImapConfig,
+  maxInbox = 40,
+  maxSent = 15
+): Promise<NativeSyncResult> {
+  return requireNative().syncImapAccount(config, maxInbox, maxSent)
+}
+
+export function applyImapMutation(
+  config: NativeImapConfig,
+  action: 'read' | 'unread' | 'star' | 'unstar' | 'archive' | 'trash' | 'delete',
+  folderPath: string,
+  uid: number,
+  targetFolderPath: string | null = null
+): Promise<{ ok: boolean; skipped?: boolean; error?: string }> {
+  return requireNative().applyImapMutation(config, action, folderPath, uid, targetFolderPath)
+}
+
+export function sendImapMessage(
+  config: NativeImapConfig,
+  payload: NativeSendPayload
+): Promise<{ ok: boolean; messageId: string }> {
+  return requireNative().sendImapMessage(config, payload)
 }

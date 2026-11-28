@@ -81,15 +81,26 @@ export default function ComposerScreen() {
   }
 
   const handleSend = () => {
+    if (!activeAccount) return
     void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success)
     sendComposedEmailWithUndo({
       accountId: activeAccount.id,
-      to: toInput.trim() || 'Maya Okafor',
+      to: toInput.trim(),
       subject: subject.trim() || '(No subject)',
       body,
       scheduledLabel: scheduled ? 'Tomorrow, 8:00 AM' : undefined
     })
     router.back()
+  }
+
+  if (!activeAccount) {
+    return (
+      <View style={[styles.container, { backgroundColor: theme.bgMain, justifyContent: 'center', alignItems: 'center', padding: 24 }]}>
+        <Text style={{ color: theme.textSecondary, textAlign: 'center' }}>
+          Connect an email account in Settings before composing.
+        </Text>
+      </View>
+    )
   }
 
   return (

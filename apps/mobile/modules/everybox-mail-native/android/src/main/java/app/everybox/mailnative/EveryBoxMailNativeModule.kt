@@ -5,6 +5,46 @@ import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
 
 class EveryBoxMailNativeModule : Module() {
+  private val vault: SecretVault by lazy {
+    val ctx = appContext.reactContext
+      ?: throw IllegalStateException("React context unavailable for SecretVault")
+    SecretVault(ctx)
+  }
+
+  private val imapEngine = ImapSmtpEngine()
+
+  private fun buildConfig(raw: Map<String, Any?>): ImapAccountConfig {
+    val email = raw["email"]?.toString()?.trim().orEmpty()
+    val username = raw["username"]?.toString()?.trim().takeUnless { it.isNullOrEmpty() } ?: email
+    val secretKey = raw["passwordSecretKey"]?.toString()?.trim()
+    val directPassword = raw["password"]?.toString()
+    val password = if (!directPassword.isNullOrEmpty()) {
+      directPassword
+    } else if (!secretKey.isNullOrEmpty()) {
+      vault.getSecret(secretKey) ?: throw IllegalStateException("Missing stored password for account")
+    } else {
+      throw IllegalArgumentException("Either password or passwordSecretKey is required")
+    }
+
+    val smtpSecretKey = raw["smtpPasswordSecretKey"]?.toString()?.trim()
+    val smtpPassword = raw["smtpPassword"]?.toString()
+      ?: smtpSecretKey?.let { vault.getSecret(it) }
+
+    return ImapAccountConfig(
+      email = email,
+      username = username,
+      password = password,
+      imapHost = raw["imapHost"]?.toString()?.trim().orEmpty(),
+      imapPort = (raw["imapPort"] as? Number)?.toInt() ?: 993,
+      imapSecure = raw["imapSecure"] as? Boolean ?: true,
+      smtpHost = raw["smtpHost"]?.toString()?.trim().orEmpty(),
+      smtpPort = (raw["smtpPort"] as? Number)?.toInt() ?: 465,
+      smtpSecure = raw["smtpSecure"] as? Boolean ?: true,
+      smtpUsername = raw["smtpUsername"]?.toString()?.trim(),
+      smtpPassword = smtpPassword
+    )
+  }
+
   override fun definition() = ModuleDefinition {
     Name("EveryBoxMailNative")
 
@@ -13,7 +53,64 @@ class EveryBoxMailNativeModule : Module() {
         "engine" to "everybox-mail-native",
         "platform" to "android",
         "sdkInt" to Build.VERSION.SDK_INT,
-        "ready" to true
+        "ready" to true,
+        "capabilities" to listOf("keystore-tink-aead", "imap-angus", "smtp-angus")
+      )
+    }
+
+    AsyncFunction("setSecret") { key: String, value: String ->
+      vault.setSecret(key, value)
+      true
+    }
+
+    AsyncFunction("getSecret") { key: String ->
+      vault.getSecret(key)
+    }
+
+    AsyncFunction("deleteSecret") { key: String ->
+      vault.deleteSecret(key)
+      true
+    }
+
+    AsyncFunction("hasSecret") { key: String ->
+      vault.hasSecret(key)
+    }
+
+    AsyncFunction("testImapConnection") { rawConfig: Map<String, Any?> ->
+      val cfg = buildConfig(rawConfig)
+      imapEngine.testConnection(cfg)
+    }
+
+    AsyncFunction("syncImapAccount") { rawConfig: Map<String, Any?>, maxInbox: Int, maxSent: Int ->
+      val cfg = buildConfig(rawConfig)
+      imapEngine.syncAccount(cfg, maxInbox, maxSent)
+    }
+
+    AsyncFunction("applyImapMutation") { rawConfig: Map<String, Any?>, action: String, folderPath: String, uid: Double, targetFolderPath: String? ->
+      val cfg = buildConfig(rawConfig)
+      imapEngine.applyMutation(cfg, action, folderPath, uid.toLong(), targetFolderPath)
+    }
+
+    AsyncFunction("sendImapMessage") { rawConfig: Map<String, Any?>, payload: Map<String, Any?> ->
+      val cfg = buildConfig(rawConfig)
+      @Suppress("UNCHECKED_CAST")
+      val toList = (payload["to"] as? List<*>)?.map { it.toString() } ?: emptyList()
+      @Suppress("UNCHECKED_CAST")
+      val ccList = (payload["cc"] as? List<*>)?.map { it.toString() } ?: emptyList()
+      @Suppress("UNCHECKED_CAST")
+      val bccList = (payload["bcc"] as? List<*>)?.map { it.toString() } ?: emptyList()
+
+      imapEngine.sendMessage(
+        cfg = cfg,
+        fromName = payload["fromName"]?.toString(),
+        toList = toList,
+        ccList = ccList,
+        bccList = bccList,
+        subject = payload["subject"]?.toString() ?: "(No subject)",
+        bodyText = payload["bodyText"]?.toString() ?: "",
+        inReplyTo = payload["inReplyTo"]?.toString(),
+        references = payload["references"]?.toString(),
+        sentFolderPath = payload["sentFolderPath"]?.toString()
       )
     }
   }
