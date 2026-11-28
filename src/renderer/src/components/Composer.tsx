@@ -1523,7 +1523,7 @@ export const Composer: React.FC = () => {
                 syncFromEditorDom()
               }
             }}
-            className={`composer-editor px-6 py-5 ${hasQuoted ? 'min-h-[240px] shrink-0' : 'min-h-[260px] flex-1'}`}
+            className={`composer-editor px-6 py-4 ${hasQuoted ? 'min-h-[120px] shrink-0' : 'min-h-[220px] flex-1'}`}
           />
 
           {composer.quotedMessage && (
