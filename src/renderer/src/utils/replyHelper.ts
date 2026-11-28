@@ -85,9 +85,9 @@ export function buildReplyComposerState(
         )
       : []
 
-  const forwardHeader = opts?.outlookPrefixes
-    ? `\n\n________________________________\nFrom: ${formatAddress(msg.from)}\nSent: ${new Date(msg.date).toLocaleString()}\nSubject: ${rawSubject}\n\n${msg.bodyText}`
-    : `\n\n---------- Forwarded message ---------\nFrom: ${formatAddress(msg.from)}\nDate: ${new Date(msg.date).toLocaleString()}\nSubject: ${rawSubject}\n\n${msg.bodyText}`
+  const quotedBase = buildQuotedMessageContext(msg, rawSubject)
+  const quotedMessage: QuotedMessageContext =
+    mode === 'forward' ? { ...quotedBase, isForward: true } : quotedBase
 
   return {
     mode,
@@ -96,10 +96,10 @@ export function buildReplyComposerState(
     cc: ccList.join(', '),
     bcc: '',
     subject,
-    body: mode === 'forward' ? forwardHeader : '',
+    body: '',
     replyToThreadId: thread.id,
     replyToMessageId: msg.messageIdHeader,
-    quotedMessage: mode === 'forward' ? undefined : buildQuotedMessageContext(msg, rawSubject)
+    quotedMessage
   }
 }
 
@@ -116,6 +116,24 @@ export function formatQuotedReplyHtml(q: QuotedMessageContext): string {
     ? `${escapeHtml(q.fromName)} &lt;${escapeHtml(q.fromEmail)}&gt;`
     : escapeHtml(q.fromEmail)
 
+  if (q.isForward) {
+    const toRow = q.to ? `<div><strong>To:</strong> ${escapeHtml(q.to)}</div>` : ''
+    const ccRow = q.cc ? `<div><strong>Cc:</strong> ${escapeHtml(q.cc)}</div>` : ''
+    return `
+      <div style="margin-top:20px;padding-top:12px;border-top:1px solid #d0d7de;color:#57606a;font-size:13px;">
+        <div style="margin-bottom:10px;line-height:1.5;">
+          <div style="font-weight:600;margin-bottom:4px;">---------- Forwarded message ----------</div>
+          <div><strong>From:</strong> ${senderLabel}</div>
+          <div><strong>Date:</strong> ${escapeHtml(dateStr)}</div>
+          <div><strong>Subject:</strong> ${escapeHtml(q.subject)}</div>
+          ${toRow}
+          ${ccRow}
+        </div>
+        <div>${q.bodyHtml}</div>
+      </div>
+    `.trim()
+  }
+
   return `
     <div style="margin-top:16px;padding-top:12px;border-top:1px solid #d0d7de;color:#57606a;font-size:13px;">
       <div style="margin-bottom:8px;">On ${escapeHtml(dateStr)}, ${senderLabel} wrote:</div>
@@ -129,6 +147,11 @@ export function formatQuotedReplyHtml(q: QuotedMessageContext): string {
 export function formatQuotedReplyText(q: QuotedMessageContext): string {
   const dateStr = new Date(q.date).toLocaleString()
   const sender = q.fromName && q.fromName !== q.fromEmail ? `${q.fromName} <${q.fromEmail}>` : q.fromEmail
+  if (q.isForward) {
+    const toLine = q.to ? `\nTo: ${q.to}` : ''
+    const ccLine = q.cc ? `\nCc: ${q.cc}` : ''
+    return `\n\n---------- Forwarded message ----------\nFrom: ${sender}\nDate: ${dateStr}\nSubject: ${q.subject}${toLine}${ccLine}\n\n${q.bodyText || ''}`
+  }
   const quotedLines = (q.bodyText || '')
     .split('\n')
     .map((line) => `> ${line}`)

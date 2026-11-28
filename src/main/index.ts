@@ -795,6 +795,9 @@ function registerIpc(): void {
     const threads = db.searchThreads(parsed, accountIds, Boolean(includeTrashAndJunk))
     return { parsed, threads }
   })
+  ipcMain.handle('mail:search-contacts', (_, query: string, limit?: number) =>
+    db.searchContacts(query, limit)
+  )
 
   ipcMain.handle('mail:sync-all', async () => {
     await syncManager.syncAllAccounts(true)
@@ -941,6 +944,9 @@ function registerIpc(): void {
     if (!attCheck.ok) return { ok: false, error: attCheck.error }
     const safePayload: SendEmailPayload = { ...payload, attachments: attCheck.attachments }
     const res = await syncManager.sendEmail(safePayload)
+    if (res.ok) {
+      db.recordSentRecipients(safePayload.to, safePayload.cc, safePayload.bcc)
+    }
     if (res.ok && payload.threadId) {
       const preDraft = db.getPreDraft(payload.threadId)
       if (preDraft && (preDraft.status === 'ready' || !preDraft.status)) {
@@ -1796,6 +1802,7 @@ app.whenReady().then(() => {
     db.saveSettings(cleaned)
   }
   seedDemoDataIfEmpty(db)
+  db.backfillContactsFromMessages()
 
   syncManager = new SyncManager(db, secrets, broadcastDataUpdated)
   calendarManager = new CalendarManager(db, secrets)

@@ -192,6 +192,14 @@ function clearAutosave(key: string): void {
   }
 }
 
+interface ContactSuggestionItem {
+  email: string
+  name: string
+  sentCount: number
+  receivedCount: number
+  lastContactedAt: number
+}
+
 interface RecipientChipInputProps {
   label: string
   chips: string[]
@@ -200,6 +208,7 @@ interface RecipientChipInputProps {
   onChipsChange: (next: string[]) => void
   onInputChange: (next: string) => void
   rightSlot?: React.ReactNode
+  externalInputRef?: React.RefObject<HTMLInputElement | null>
 }
 
 const RecipientChipInput: React.FC<RecipientChipInputProps> = ({
@@ -209,20 +218,71 @@ const RecipientChipInput: React.FC<RecipientChipInputProps> = ({
   placeholder,
   onChipsChange,
   onInputChange,
-  rightSlot
+  rightSlot,
+  externalInputRef
 }) => {
-  const inputRef = useRef<HTMLInputElement | null>(null)
+  const internalInputRef = useRef<HTMLInputElement | null>(null)
+  const inputRef = externalInputRef || internalInputRef
+  const [suggestions, setSuggestions] = useState<ContactSuggestionItem[]>([])
+  const [openDropdown, setOpenDropdown] = useState(false)
+  const [activeIndex, setActiveIndex] = useState(0)
 
   const commit = (raw: string) => {
     const parsed = parseAddressList(raw)
     if (parsed.length === 0) return
     onChipsChange(Array.from(new Set([...chips, ...parsed])))
     onInputChange('')
+    setSuggestions([])
+    setOpenDropdown(false)
+    setActiveIndex(0)
   }
+
+  const pickSuggestion = (item: ContactSuggestionItem) => {
+    const formatted = item.email
+    if (!chips.some((c) => c.toLowerCase() === formatted.toLowerCase())) {
+      onChipsChange([...chips, formatted])
+    }
+    onInputChange('')
+    setSuggestions([])
+    setOpenDropdown(false)
+    setActiveIndex(0)
+    inputRef.current?.focus()
+  }
+
+  useEffect(() => {
+    const q = input.trim()
+    if (!q) {
+      setSuggestions([])
+      setOpenDropdown(false)
+      setActiveIndex(0)
+      return
+    }
+    let cancelled = false
+    const timer = window.setTimeout(async () => {
+      try {
+        const res = await window.glassmail.searchContacts(q, 8)
+        if (cancelled) return
+        const existingLower = new Set(chips.map((c) => c.toLowerCase()))
+        const filtered = res.filter((c) => !existingLower.has(c.email.toLowerCase()))
+        setSuggestions(filtered)
+        setOpenDropdown(filtered.length > 0)
+        setActiveIndex(0)
+      } catch {
+        if (!cancelled) {
+          setSuggestions([])
+          setOpenDropdown(false)
+        }
+      }
+    }, 65)
+    return () => {
+      cancelled = true
+      window.clearTimeout(timer)
+    }
+  }, [input, chips])
 
   return (
     <div
-      className="flex min-h-[38px] items-center gap-2.5 px-6 py-1.5"
+      className="relative flex min-h-[38px] items-center gap-2.5 px-6 py-1.5"
       onClick={() => inputRef.current?.focus()}
     >
       <span className="w-9 shrink-0 text-[12px] font-medium" style={{ color: 'var(--text-muted)' }}>
@@ -271,6 +331,31 @@ const RecipientChipInput: React.FC<RecipientChipInputProps> = ({
             }
           }}
           onKeyDown={(e) => {
+            if (openDropdown && suggestions.length > 0) {
+              if (e.key === 'ArrowDown') {
+                e.preventDefault()
+                setActiveIndex((i) => (i + 1) % suggestions.length)
+                return
+              }
+              if (e.key === 'ArrowUp') {
+                e.preventDefault()
+                setActiveIndex((i) => (i - 1 + suggestions.length) % suggestions.length)
+                return
+              }
+              if (e.key === 'Escape') {
+                e.preventDefault()
+                setOpenDropdown(false)
+                return
+              }
+              if (e.key === 'Enter' || e.key === 'Tab') {
+                e.preventDefault()
+                const chosen = suggestions[activeIndex] || suggestions[0]
+                if (chosen) {
+                  pickSuggestion(chosen)
+                  return
+                }
+              }
+            }
             if ((e.key === 'Enter' || e.key === 'Tab') && input.trim()) {
               e.preventDefault()
               commit(input)
@@ -279,6 +364,7 @@ const RecipientChipInput: React.FC<RecipientChipInputProps> = ({
             }
           }}
           onBlur={() => {
+            setOpenDropdown(false)
             if (input.trim()) commit(input)
           }}
           placeholder={chips.length === 0 ? placeholder : ''}
@@ -287,6 +373,58 @@ const RecipientChipInput: React.FC<RecipientChipInputProps> = ({
         />
       </div>
       {rightSlot && <div className="shrink-0">{rightSlot}</div>}
+
+      {openDropdown && suggestions.length > 0 && (
+        <div
+          className="absolute left-16 right-6 top-full z-50 mt-0.5 max-h-[240px] overflow-y-auto rounded-xl border py-1 shadow-2xl"
+          style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-strong)' }}
+          role="listbox"
+          aria-label={`${label} contact suggestions`}
+        >
+          {suggestions.map((item, idx) => {
+            const active = idx === activeIndex
+            return (
+              <button
+                key={item.email}
+                type="button"
+                role="option"
+                aria-selected={active}
+                onMouseDown={(e) => {
+                  // Prevent input blur before selection commits
+                  e.preventDefault()
+                  pickSuggestion(item)
+                }}
+                onMouseEnter={() => setActiveIndex(idx)}
+                className="flex w-full items-center justify-between gap-3 px-3 py-2 text-left text-[12.5px] transition"
+                style={{
+                  background: active ? 'var(--bg-hover)' : 'transparent',
+                  color: 'var(--text-primary)'
+                }}
+              >
+                <div className="min-w-0 flex-1">
+                  {item.name ? (
+                    <div className="truncate font-medium">{item.name}</div>
+                  ) : null}
+                  <div
+                    className="truncate text-[11.5px]"
+                    style={{ color: item.name ? 'var(--text-muted)' : 'var(--text-primary)' }}
+                  >
+                    {item.email}
+                  </div>
+                </div>
+                {item.sentCount > 0 && (
+                  <span
+                    className="shrink-0 rounded-full px-2 py-0.5 text-[10px] font-medium"
+                    style={{ background: 'var(--accent-soft)', color: 'var(--accent-text)' }}
+                  >
+                    Sent
+                  </span>
+                )}
+              </button>
+            )
+          })}
+        </div>
+      )}
     </div>
   )
 }
@@ -325,8 +463,9 @@ export const Composer: React.FC = () => {
   const hydratedRef = useRef(false)
   const autosaveTimerRef = useRef<number | null>(null)
 
-  // Rich-text editor + active formatting indicators + inline link popover
+  // Rich-text editor + To input ref + active formatting indicators + inline link popover
   const editorRef = useRef<HTMLDivElement | null>(null)
+  const toInputRef = useRef<HTMLInputElement | null>(null)
   const savedRangeRef = useRef<Range | null>(null)
   const [fmtActive, setFmtActive] = useState({ bold: false, italic: false, list: false })
   const [showLinkPopover, setShowLinkPopover] = useState(false)
@@ -443,7 +582,9 @@ export const Composer: React.FC = () => {
         editorRef.current.innerHTML = initHtml
       }
       hydratedRef.current = true
-      if (composer.mode === 'reply' || composer.mode === 'replyAll') {
+      if (composer.mode === 'forward' || composer.mode === 'new' || initTo.length === 0) {
+        toInputRef.current?.focus()
+      } else if (composer.mode === 'reply' || composer.mode === 'replyAll') {
         editorRef.current?.focus()
       }
     })
@@ -1223,6 +1364,7 @@ export const Composer: React.FC = () => {
             placeholder="Add recipients…"
             onChipsChange={setToChips}
             onInputChange={setToInput}
+            externalInputRef={toInputRef}
             rightSlot={
               (!showCc || !showBcc) && (
                 <div className="flex items-center gap-1 text-[11.5px]">
@@ -1381,12 +1523,12 @@ export const Composer: React.FC = () => {
                 syncFromEditorDom()
               }
             }}
-            className={`composer-editor px-6 py-5 ${hasQuoted ? 'min-h-[140px] shrink-0' : 'min-h-[200px] flex-1'}`}
+            className={`composer-editor px-6 py-5 ${hasQuoted ? 'min-h-[240px] shrink-0' : 'min-h-[260px] flex-1'}`}
           />
 
           {composer.quotedMessage && (
             <div
-              className="mx-6 mb-5 mt-1 flex flex-1 flex-col rounded-xl border"
+              className="mx-6 mb-5 mt-2 flex flex-1 flex-col rounded-xl border"
               style={{
                 borderColor: 'var(--border-subtle)',
                 background: 'var(--bg-elevated)'
@@ -1406,14 +1548,23 @@ export const Composer: React.FC = () => {
                 >
                   {showQuotedPreview ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
                   <span className="truncate">
-                    On{' '}
-                    {new Date(composer.quotedMessage.date).toLocaleString([], {
-                      month: 'short',
-                      day: 'numeric',
-                      hour: 'numeric',
-                      minute: '2-digit'
-                    })}
-                    , <strong style={{ color: 'var(--text-primary)' }}>{composer.quotedMessage.fromName}</strong> wrote
+                    {composer.quotedMessage.isForward ? (
+                      <>
+                        Forwarded message from{' '}
+                        <strong style={{ color: 'var(--text-primary)' }}>{composer.quotedMessage.fromName}</strong>
+                      </>
+                    ) : (
+                      <>
+                        On{' '}
+                        {new Date(composer.quotedMessage.date).toLocaleString([], {
+                          month: 'short',
+                          day: 'numeric',
+                          hour: 'numeric',
+                          minute: '2-digit'
+                        })}
+                        , <strong style={{ color: 'var(--text-primary)' }}>{composer.quotedMessage.fromName}</strong> wrote
+                      </>
+                    )}
                   </span>
                 </button>
                 <label

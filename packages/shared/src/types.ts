@@ -244,6 +244,14 @@ export interface EmailAddress {
   email: string
 }
 
+export interface ContactSuggestion {
+  email: string
+  name: string
+  sentCount: number
+  receivedCount: number
+  lastContactedAt: number
+}
+
 export interface Message {
   id: string
   accountId: string

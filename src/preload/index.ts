@@ -380,7 +380,14 @@ const api = {
 
   // App Version & Updates
   getAppVersion: (): Promise<string> => ipcRenderer.invoke('app:getVersion'),
-  checkForUpdates: (): Promise<AppUpdateStatus> => ipcRenderer.invoke('app:checkForUpdates')
+  checkForUpdates: (): Promise<AppUpdateStatus> => ipcRenderer.invoke('app:checkForUpdates'),
+
+  // Contact Autocomplete
+  searchContacts: (
+    query: string,
+    limit?: number
+  ): Promise<{ email: string; name: string; sentCount: number; receivedCount: number; lastContactedAt: number }[]> =>
+    ipcRenderer.invoke('mail:search-contacts', query, limit)
 }
 
 export type GlassmailAPI = typeof api
