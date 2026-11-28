@@ -31,7 +31,7 @@ const config: ExpoConfig = {
       'expo-sqlite',
       {
         enableFTS: true,
-        useSQLCipher: false
+        useSQLCipher: true
       }
     ]
   ],

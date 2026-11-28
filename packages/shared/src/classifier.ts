@@ -102,7 +102,7 @@ function scrubNonCodeTokens(text: string): string {
       // URLs & query params (e.g., ?id=760769 or /orders/760769)
       .replace(/https?:\/\/\S+/gi, ' ')
       // Bracketed ticket / helpdesk tags like [## 760769 ##], [#760769], [Case #760769]
-      .replace(/\[[^\]]*#[^\]]*\]/g, ' ')
+      .replace(/\[[^\]#]*#[^\]]*\]/g, ' ')
       // Explicit ticket/order/invoice/case/ref/tracking/account numbers (same-line only)
       .replace(
         /\b(?:ticket|case|order|invoice|receipt|ref(?:erence)?|tracking|claim|request|issue|incident|account|member|policy|confirmation[ \t]+(?:number|no\.?|id|#))(?:[ \t]+(?:no\.?|num(?:ber)?|id))?[ \t]*[#:\-]?[ \t]*\d[\d -]{2,}\b/gi,
@@ -124,18 +124,19 @@ function formatSignInCode(raw: string): string | undefined {
 }
 
 export function extractSignInCode(subject: string, bodyText: string): string | undefined {
+  const safeSubject = (subject || '').slice(0, 500)
   // Real 2FA / OTP emails are never replies or forwards
-  if (/^\s*(?:re|fwd?|fw)\s*:/i.test(subject || '')) return undefined
+  if (/^\s*(?:re|fwd?|fw)\s*:/i.test(safeSubject)) return undefined
 
   const headBody = (bodyText || '').slice(0, 1400)
-  const combinedRaw = `${subject || ''}\n${headBody}`
+  const combinedRaw = `${safeSubject}\n${headBody}`
 
   // Require explicit 2FA / OTP intent rather than generic "login" or "security" mentions
   const strongContextRegex =
     /\b(?:verification\s+code|verify\s+(?:your\s+)?(?:email|account|identity|login|sign[- ]?in)|sign[- ]?in\s+code|login\s+code|log[- ]?in\s+code|security\s+code|auth(?:entication)?\s+code|confirmation\s+code|one[- ]?time\s+(?:code|passcode|password|pin)|passcode|2fa|two[- ]?factor|multi[- ]?factor|otp|enter\s+(?:this|the)\s+(?:code|pin)|use\s+(?:this|the)\s+(?:code|pin)|your\s+(?:code|pin)\s+is|code\s+expires?\s+in)\b/i
   if (!strongContextRegex.test(combinedRaw)) return undefined
 
-  const cleanSubject = scrubNonCodeTokens(subject || '')
+  const cleanSubject = scrubNonCodeTokens(safeSubject)
   const cleanBody = scrubNonCodeTokens(headBody)
   const cleanCombined = `${cleanSubject}\n${cleanBody}`
 
@@ -181,7 +182,7 @@ export function extractSignInCode(subject: string, bodyText: string): string | u
 export function stripTrackingPixels(html: string): { html: string; trackersBlocked: number } {
   if (!html) return { html: '', trackersBlocked: 0 }
   let count = 0
-  const cleaned = html.replace(/<img\b[^>]*>/gi, (tag) => {
+  const cleaned = html.replace(/<img\b[^<>]*>/gi, (tag) => {
     const lower = tag.toLowerCase()
     const is1x1 =
       /(?:width|height)\s*=\s*["']?[01](?:px)?["']?/i.test(lower) &&
@@ -236,7 +237,8 @@ export function detectScamWarning(from: EmailAddress, subject: string): string |
 
 export function parseListUnsubscribe(headerValue?: string): { url?: string; mailto?: string } {
   if (!headerValue) return {}
-  const urls = Array.from(headerValue.matchAll(/<([^>]+)>/g)).map((m) => m[1].trim())
+  const bounded = headerValue.slice(0, 2000)
+  const urls = Array.from(bounded.matchAll(/<([^<>]+)>/g)).map((m) => m[1].trim())
   const url = urls.find((u) => u.startsWith('http://') || u.startsWith('https://'))
   const mailto = urls.find((u) => u.startsWith('mailto:'))
   return { url, mailto }

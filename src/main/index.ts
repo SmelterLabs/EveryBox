@@ -469,7 +469,39 @@ function applyTitleBarOverlay(settings: AppSettings): void {
   }
 }
 
+const ALLOWED_RENDERER_SECRET_KEY_RE =
+  /^(?:ai_key:[a-z0-9_-]{1,40}|(?:imap|smtp|caldav)_pass:[a-z0-9_-]{1,64}|google_oauth_client_secret)$/i
+
+function sanitizeLocalAiUrlOverride(raw?: string): string | undefined {
+  if (!raw || typeof raw !== 'string') return undefined
+  const trimmed = raw.trim()
+  if (!trimmed) return undefined
+  try {
+    const withProto = /^https?:\/\//i.test(trimmed) ? trimmed : `http://${trimmed}`
+    const parsed = new URL(withProto)
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return undefined
+    const host = parsed.hostname.toLowerCase()
+    if (host === '169.254.169.254' || host === 'metadata.google.internal') return undefined
+    return trimmed
+  } catch {
+    return undefined
+  }
+}
+
 function registerIpc(): void {
+  // Enforce senderFrame origin check across all IPC handlers registered below
+  const rawHandle = ipcMain.handle.bind(ipcMain)
+  const guardedHandle: typeof ipcMain.handle = (channel, listener) => {
+    rawHandle(channel, (event, ...args) => {
+      const senderUrl = event.senderFrame?.url || ''
+      if (!isTrustedNavigationUrl(senderUrl)) {
+        throw new Error(`Blocked IPC "${channel}" from untrusted frame.`)
+      }
+      return listener(event, ...args)
+    })
+  }
+  ipcMain.handle = guardedHandle
+
   // ---- Settings ----
   ipcMain.handle('settings:get', () => {
     const s = db.getSettings()
@@ -491,10 +523,16 @@ function registerIpc(): void {
     return { ok: true }
   })
   ipcMain.handle('secrets:set', (_, key: string, value: string) => {
+    if (typeof key !== 'string' || !ALLOWED_RENDERER_SECRET_KEY_RE.test(key)) {
+      return { ok: false, error: 'Unauthorized secret key.' }
+    }
     secrets.set(key, value)
     return { ok: true }
   })
-  ipcMain.handle('secrets:has', (_, key: string) => secrets.has(key))
+  ipcMain.handle('secrets:has', (_, key: string) => {
+    if (typeof key !== 'string' || !ALLOWED_RENDERER_SECRET_KEY_RE.test(key)) return false
+    return secrets.has(key)
+  })
 
   // ---- Accounts & Workspaces ----
   ipcMain.handle('accounts:list', () => db.listAccounts())
@@ -850,6 +888,9 @@ function registerIpc(): void {
   })
 
   ipcMain.handle('mail:empty-folder', (_, role: 'trash' | 'junk', accountIds?: string[]) => {
+    if (role !== 'trash' && role !== 'junk') {
+      return { ok: false, error: 'Only trash or junk folders can be emptied.' }
+    }
     const threads = db.listThreads({ accountIds, mailbox: role, limit: 500 })
     const snapshots = threads
       .map((t) => db.getThreadDetail(t.id))
@@ -1367,7 +1408,17 @@ function registerIpc(): void {
   ipcMain.handle(
     'ai:detect-local',
     (_, overrides?: { localOpenAiUrl?: string; ollamaUrl?: string; lmStudioUrl?: string }) =>
-      detectLocalAI(db.getSettings().ai, secrets, overrides)
+      detectLocalAI(
+        db.getSettings().ai,
+        secrets,
+        overrides
+          ? {
+              localOpenAiUrl: sanitizeLocalAiUrlOverride(overrides.localOpenAiUrl),
+              ollamaUrl: sanitizeLocalAiUrlOverride(overrides.ollamaUrl),
+              lmStudioUrl: sanitizeLocalAiUrlOverride(overrides.lmStudioUrl)
+            }
+          : undefined
+      )
   )
   ipcMain.handle('ai:ask', (_, question: string, accountIds?: string[]) =>
     askInboxAssistant(question, accountIds, db, secrets)
@@ -1395,6 +1446,9 @@ function registerIpc(): void {
   ipcMain.handle(
     'ai:saveDecisionApiKey',
     (_, provider: 'jev' | 'openrouter' | 'gemini' | 'openai', apiKey: string) => {
+      if (typeof provider !== 'string' || !Object.hasOwn(DECISION_SECRET_KEYS, provider)) {
+        return { ok: false, error: 'Unknown decision AI provider.' }
+      }
       const secretKey = DECISION_SECRET_KEYS[provider]
       const trimmed = (apiKey || '').trim()
       if (trimmed) {
