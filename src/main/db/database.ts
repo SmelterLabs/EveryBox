@@ -2002,6 +2002,23 @@ export class GlassmailDB {
       .prepare('INSERT INTO messages_fts (message_id, thread_id, account_id, subject, sender, recipients, body_text) VALUES (?, ?, ?, ?, ?, ?, ?)')
       .run(msg.id, msg.threadId, msg.accountId, msg.subject || '', senderStr, recipStr, msg.bodyText || '')
 
+    // Continuously enrich local contact autocomplete index from newly synced messages
+    try {
+      const ownAccount = this.getAccount(msg.accountId)
+      const ownEmail = (ownAccount?.email || '').trim().toLowerCase()
+      if (msg.isSent) {
+        for (const r of [...(msg.to || []), ...(msg.cc || []), ...(msg.bcc || [])]) {
+          if (r.email && r.email.trim().toLowerCase() !== ownEmail) {
+            this.upsertContact(r.email, r.name, 'sent', msg.date, 'mail')
+          }
+        }
+      } else if (msg.from?.email && msg.from.email.trim().toLowerCase() !== ownEmail) {
+        this.upsertContact(msg.from.email, msg.from.name, 'received', msg.date, 'mail')
+      }
+    } catch {
+      // Non-fatal contact enrichment
+    }
+
     // Recompute thread message count, waiting_since, latest_from, and effective folder_role/folder_name
     const stats = this.db
       .prepare(`
@@ -4661,9 +4678,9 @@ export class GlassmailDB {
   /**
    * Backfill the contacts table from all synced messages (Sent, Inbox, Archive) across all accounts.
    */
-  backfillContactsFromMessages(): number {
+  backfillContactsFromMessages(force = false): number {
     const existing = this.db.prepare('SELECT COUNT(*) AS c FROM contacts').get() as { c: number }
-    if (existing && existing.c > 0) return existing.c
+    if (!force && existing && existing.c > 0) return existing.c
 
     const ownEmails = new Set(
       (this.db.prepare('SELECT email FROM accounts').all() as { email: string }[]).map((a) =>
@@ -4671,11 +4688,10 @@ export class GlassmailDB {
       )
     )
     const rows = this.db
-      .prepare('SELECT is_sent, from_name, from_email, to_json, cc_json, bcc_json, date FROM messages')
+      .prepare('SELECT is_sent, from_json, to_json, cc_json, bcc_json, date FROM messages')
       .all() as {
       is_sent: number
-      from_name: string
-      from_email: string
+      from_json: string
       to_json: string
       cc_json: string
       bcc_json: string
@@ -4721,7 +4737,14 @@ export class GlassmailDB {
           }
         }
       } else {
-        add(r.from_email, r.from_name, 'received', d)
+        if (r.from_json) {
+          try {
+            const f = JSON.parse(r.from_json) as EmailAddress
+            add(f.email, f.name, 'received', d)
+          } catch {
+            // ignore
+          }
+        }
         for (const raw of [r.to_json, r.cc_json]) {
           if (!raw) continue
           try {
@@ -4754,6 +4777,11 @@ export class GlassmailDB {
       throw err
     }
     return map.size
+  }
+
+  getContactCount(): number {
+    const row = this.db.prepare('SELECT COUNT(*) AS c FROM contacts').get() as { c: number } | undefined
+    return Number(row?.c || 0)
   }
 
   recordSentRecipients(to?: string[], cc?: string[], bcc?: string[]): void {

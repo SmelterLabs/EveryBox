@@ -85,6 +85,40 @@ export const SettingsModal: React.FC = () => {
   const [outlookStoreError, setOutlookStoreError] = useState<string | null>(null)
   const [connectingOutlookEmail, setConnectingOutlookEmail] = useState<string | null>(null)
 
+  // Contact autocomplete deep harvest
+  const [contactCount, setContactCount] = useState<number | null>(null)
+  const [harvestingContacts, setHarvestingContacts] = useState(false)
+  const [pendingContactPrompt, setPendingContactPrompt] = useState<{ accountId?: string; email: string } | null>(null)
+
+  useEffect(() => {
+    if (tab !== 'accounts') return
+    void window.glassmail
+      .getContactCount()
+      .then((c) => setContactCount(c))
+      .catch(() => {})
+  }, [tab, accounts.length])
+
+  const runContactHarvest = async (accountId?: string, emailLabel?: string) => {
+    setHarvestingContacts(true)
+    try {
+      const res = await window.glassmail.harvestContacts(accountId)
+      setContactCount(res.totalContacts)
+      setPendingContactPrompt(null)
+      if (res.ok) {
+        showToast(
+          emailLabel
+            ? `Imported ${res.imported} contacts from ${emailLabel} (${res.totalContacts} total)`
+            : `Imported ${res.imported} past contacts across your accounts (${res.totalContacts} total)`
+        )
+      } else {
+        const firstErr = res.byAccount.find((b) => b.error)?.error
+        showToast(firstErr || 'Could not import contacts from this account')
+      }
+    } finally {
+      setHarvestingContacts(false)
+    }
+  }
+
   // Local AI detection
   const [localAI, setLocalAI] = useState<LocalAIStatus | null>(null)
   const [scanningAI, setScanningAI] = useState(false)
@@ -224,6 +258,9 @@ export const SettingsModal: React.FC = () => {
       if (res.ok) {
         showToast(`Connected ${res.email} (Gmail + Google Calendar)`)
         await refreshAll()
+        if (res.email) {
+          setPendingContactPrompt({ accountId: res.accountId, email: res.email })
+        }
       } else {
         showToast(res.error || 'Gmail connection failed')
       }
@@ -267,7 +304,8 @@ export const SettingsModal: React.FC = () => {
         icsFeedUrl: icsFeedUrl.trim() || undefined
       })
       if (res.ok) {
-        showToast(`Connected IMAP account ${imapEmail}`)
+        const connectedEmail = imapEmail
+        showToast(`Connected IMAP account ${connectedEmail}`)
         setImapName('')
         setImapEmail('')
         setImapPass('')
@@ -278,6 +316,9 @@ export const SettingsModal: React.FC = () => {
         setShowImapForm(false)
         setShowImapAdvanced(false)
         await refreshAll()
+        if (connectedEmail) {
+          setPendingContactPrompt({ accountId: res.accountId, email: connectedEmail })
+        }
       } else {
         showToast(res.error || 'Could not connect IMAP account')
       }
@@ -485,6 +526,75 @@ export const SettingsModal: React.FC = () => {
                   </div>
                 </div>
 
+                {/* Automatic prompt after connecting a new account */}
+                {pendingContactPrompt && (
+                  <div
+                    className="flex items-center justify-between gap-3 rounded-xl border p-4"
+                    style={{
+                      background: 'color-mix(in srgb, var(--accent) 8%, var(--bg-elevated))',
+                      borderColor: 'var(--accent)'
+                    }}
+                  >
+                    <div className="min-w-0">
+                      <h4 className="text-[13px] font-semibold">
+                        Import past sent-to contacts from {pendingContactPrompt.email}?
+                      </h4>
+                      <p className="mt-0.5 text-[12px]" style={{ color: 'var(--text-secondary)' }}>
+                        Scan your Sent history and contacts so recipient autocomplete resolves people you&apos;ve emailed before.
+                      </p>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={harvestingContacts}
+                        onClick={() =>
+                          void runContactHarvest(pendingContactPrompt.accountId, pendingContactPrompt.email)
+                        }
+                        className="rounded-lg px-3.5 py-1.5 text-[12px] font-semibold text-white transition hover:opacity-90 disabled:opacity-50"
+                        style={{ background: 'var(--accent)' }}
+                      >
+                        {harvestingContacts ? 'Importing…' : 'Import Contacts'}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={harvestingContacts}
+                        onClick={() => setPendingContactPrompt(null)}
+                        className="rounded-lg border px-3 py-1.5 text-[12px] font-medium transition hover:bg-[var(--bg-hover)]"
+                        style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
+                      >
+                        Skip
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {/* Recipient Autocomplete History (Deep Harvest for Existing Accounts) */}
+                {accounts.some((a) => !a.isDemo) && (
+                  <div
+                    className="flex items-center justify-between gap-3 rounded-xl border px-4 py-3"
+                    style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
+                  >
+                    <div className="min-w-0">
+                      <div className="text-[13px] font-semibold">Recipient Autocomplete History</div>
+                      <p className="text-[12px]" style={{ color: 'var(--text-muted)' }}>
+                        {contactCount !== null
+                          ? `${contactCount.toLocaleString()} contacts indexed across your accounts.`
+                          : 'Indexes people you email automatically as you send and receive mail.'}{' '}
+                        Pull older Sent history &amp; Outlook Contacts anytime.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={harvestingContacts}
+                      onClick={() => void runContactHarvest()}
+                      className="shrink-0 rounded-lg border px-3.5 py-1.5 text-[12px] font-medium transition hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                      style={{ borderColor: 'var(--border-strong)', color: 'var(--text-primary)' }}
+                    >
+                      {harvestingContacts ? 'Importing…' : 'Import Past Contacts'}
+                    </button>
+                  </div>
+                )}
+
                 {/* Connect Gmail (OAuth2 - Free) */}
                 <div
                   className="space-y-3 rounded-xl border p-4"
@@ -660,6 +770,7 @@ export const SettingsModal: React.FC = () => {
                                     if (res.ok) {
                                       await refreshAll()
                                       showToast(`Connected ${st.email} — syncing mail & calendar…`)
+                                      setPendingContactPrompt({ accountId: res.accountId, email: st.email })
                                     } else {
                                       showToast(res.error || 'Could not connect Outlook account')
                                     }

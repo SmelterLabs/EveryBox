@@ -387,7 +387,16 @@ const api = {
     query: string,
     limit?: number
   ): Promise<{ email: string; name: string; sentCount: number; receivedCount: number; lastContactedAt: number }[]> =>
-    ipcRenderer.invoke('mail:search-contacts', query, limit)
+    ipcRenderer.invoke('mail:search-contacts', query, limit),
+  getContactCount: (): Promise<number> => ipcRenderer.invoke('mail:contact-count'),
+  harvestContacts: (
+    accountId?: string
+  ): Promise<{
+    ok: boolean
+    imported: number
+    totalContacts: number
+    byAccount: { accountId: string; email: string; imported: number; error?: string }[]
+  }> => ipcRenderer.invoke('mail:harvest-contacts', accountId)
 }
 
 export type GlassmailAPI = typeof api
