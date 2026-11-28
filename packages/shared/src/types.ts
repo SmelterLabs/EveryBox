@@ -571,6 +571,7 @@ export interface VoiceProfile {
   signOffStyle?: string
   sampleCount: number
   isDefault?: boolean
+  lastLearnedAt?: number
   updatedAt: number
 }
 

@@ -223,6 +223,7 @@ Return ONLY valid JSON (no markdown fences) with this shape:
     }
 
     const existing = opts.db.listVoiceProfiles()
+    const now = Date.now()
     const profile: VoiceProfile = {
       id: opts.id || `voice-${opts.kind}-${randomUUID().slice(0, 8)}`,
       kind: opts.kind,
@@ -234,7 +235,8 @@ Return ONLY valid JSON (no markdown fences) with this shape:
       signOffStyle,
       sampleCount: chosen.length,
       isDefault: existing.length === 0,
-      updatedAt: Date.now()
+      lastLearnedAt: now,
+      updatedAt: now
     }
     opts.db.upsertVoiceProfile(profile)
     return { profile, providerLabel: res.providerLabel }
