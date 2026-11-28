@@ -118,8 +118,21 @@ export async function checkForAppUpdates(currentVersion: string): Promise<AppUpd
     const data = (await res.json()) as GitHubLatestReleaseResponse
     const latestVersion = data.tag_name ? normalizeVersion(data.tag_name) : undefined
     const updateAvailable = latestVersion ? isNewerVersion(latestVersion, normalizedCurrent) : false
-    const releaseUrl =
-      typeof data.html_url === 'string' && data.html_url.startsWith('https://') ? data.html_url : undefined
+    let releaseUrl: string | undefined
+    if (typeof data.html_url === 'string') {
+      try {
+        const parsed = new URL(data.html_url)
+        if (
+          parsed.protocol === 'https:' &&
+          parsed.hostname === 'github.com' &&
+          parsed.pathname.startsWith('/SmelterLabs/EveryBox/releases/')
+        ) {
+          releaseUrl = parsed.toString()
+        }
+      } catch {
+        // ignore invalid release URL
+      }
+    }
 
     return {
       currentVersion: normalizedCurrent,

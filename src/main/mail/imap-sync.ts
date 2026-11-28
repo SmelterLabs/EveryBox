@@ -452,10 +452,13 @@ export async function sendImapSmtpMessage(
     throw new Error('Missing SMTP credentials or host.')
   }
 
+  const isImplicitTls = account.smtpSecure !== false
   const transporter = nodemailer.createTransport({
     host: account.smtpHost,
     port: account.smtpPort || 465,
-    secure: account.smtpSecure !== false,
+    secure: isImplicitTls,
+    requireTLS: !isImplicitTls,
+    disableUrlAccess: true,
     auth: {
       user: account.smtpSeparateAuth && account.smtpUsername ? account.smtpUsername : account.email,
       pass

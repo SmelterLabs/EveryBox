@@ -7,6 +7,39 @@ import { extractIcsVEventDetails, extractMeetingUrl, normalizeEventDescription }
 
 export { extractMeetingUrl }
 
+const MAX_ICS_BYTES = 5 * 1024 * 1024
+const MAX_VEVENTS_PER_INGEST = 2000
+const ICS_FETCH_TIMEOUT_MS = 15_000
+
+function isAllowedCalDavUrl(raw: string): boolean {
+  try {
+    const parsed = new URL(raw.trim())
+    if (parsed.protocol === 'https:') return true
+    if (
+      parsed.protocol === 'http:' &&
+      (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1' || parsed.hostname === '[::1]')
+    ) {
+      return true
+    }
+  } catch {
+    // invalid URL
+  }
+  return false
+}
+
+function isAllowedIcsFeedUrl(raw: string): boolean {
+  try {
+    const parsed = new URL(raw.trim())
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false
+    const host = parsed.hostname.toLowerCase()
+    // Block cloud metadata IP
+    if (host === '169.254.169.254' || host === 'metadata.google.internal') return false
+    return true
+  } catch {
+    return false
+  }
+}
+
 export function ingestIcsText(
   icsText: string,
   account: Account,
@@ -16,11 +49,12 @@ export function ingestIcsText(
   readOnly: boolean,
   db: GlassmailDB
 ): number {
+  if (!icsText || icsText.length > MAX_ICS_BYTES) return 0
   let count = 0
   try {
     const jcal = ICAL.parse(icsText)
     const comp = new ICAL.Component(jcal)
-    const vevents = comp.getAllSubcomponents('vevent')
+    const vevents = comp.getAllSubcomponents('vevent').slice(0, MAX_VEVENTS_PER_INGEST)
     const windowStart = Date.now() - 180 * 24 * 3600 * 1000
     const windowEnd = Date.now() + 365 * 24 * 3600 * 1000
 
@@ -189,8 +223,8 @@ export async function syncImapAccountCalendars(
 ): Promise<{ synced: number }> {
   let synced = 0
 
-  // 1. Optional Two-Way CalDAV
-  if (account.caldavUrl) {
+  // 1. Optional Two-Way CalDAV (require HTTPS unless loopback)
+  if (account.caldavUrl && isAllowedCalDavUrl(account.caldavUrl)) {
     const password = secrets.get(`caldav_pass:${account.id}`) || secrets.get(`imap_pass:${account.id}`)
     if (password) {
       const client = await createDAVClient({
@@ -227,12 +261,17 @@ export async function syncImapAccountCalendars(
     }
   }
 
-  // 2. Optional Read-Only ICS Feed URL
-  if (account.icsFeedUrl) {
-    const res = await fetch(account.icsFeedUrl)
+  // 2. Optional Read-Only ICS Feed URL (timeout + size cap)
+  if (account.icsFeedUrl && isAllowedIcsFeedUrl(account.icsFeedUrl)) {
+    const res = await fetch(account.icsFeedUrl, { signal: AbortSignal.timeout(ICS_FETCH_TIMEOUT_MS) })
     if (res.ok) {
-      const text = await res.text()
-      synced += ingestIcsText(text, account, 'ics-feed', `${account.name} Feed`, 'ics', true, db)
+      const contentLen = Number(res.headers.get('content-length') || '0')
+      if (!contentLen || contentLen <= MAX_ICS_BYTES) {
+        const text = await res.text()
+        if (text.length <= MAX_ICS_BYTES) {
+          synced += ingestIcsText(text, account, 'ics-feed', `${account.name} Feed`, 'ics', true, db)
+        }
+      }
     }
   }
 
@@ -245,7 +284,7 @@ export async function createCalDavEvent(
   payload: CreateCalendarEventPayload,
   db: GlassmailDB
 ): Promise<{ ok: boolean; id?: string }> {
-  if (!account.caldavUrl) return { ok: false }
+  if (!account.caldavUrl || !isAllowedCalDavUrl(account.caldavUrl)) return { ok: false }
   const password = secrets.get(`caldav_pass:${account.id}`) || secrets.get(`imap_pass:${account.id}`)
   if (!password) return { ok: false }
 

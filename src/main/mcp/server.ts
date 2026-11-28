@@ -100,10 +100,30 @@ function handleToolCall(name: string, args: Record<string, unknown>): unknown {
   const hiddenFolders = new Set((settings.mcp.hiddenFolders || []).map((f) => f.toLowerCase()))
   const hiddenSenders = new Set((settings.mcp.hiddenSenders || []).map((s) => s.toLowerCase()))
 
-  const filterVisible = <T extends { folderRole: string; latestFrom: { email: string } }>(items: T[]): T[] =>
+  const isFolderHidden = (role?: string, folderName?: string): boolean => {
+    if (role && hiddenFolders.has(role.toLowerCase())) return true
+    if (folderName && hiddenFolders.has(folderName.toLowerCase())) return true
+    return false
+  }
+
+  const filterVisible = <T extends { folderRole: string; folderName?: string; latestFrom: { email: string } }>(
+    items: T[]
+  ): T[] =>
     items.filter(
-      (i) => !hiddenFolders.has(i.folderRole.toLowerCase()) && !hiddenSenders.has(i.latestFrom.email.toLowerCase())
+      (i) => !isFolderHidden(i.folderRole, i.folderName) && !hiddenSenders.has(i.latestFrom.email.toLowerCase())
     )
+
+  // Per-call randomized delimiter tag so untrusted email text cannot close the boundary
+  const boundaryTag = `email_content_${Math.random().toString(36).slice(2, 10)}`
+  const wrapUntrusted = (text: string): string => {
+    const safe = String(text || '').replace(new RegExp(`</?${boundaryTag}>`, 'gi'), '')
+    return `<${boundaryTag}>${safe}</${boundaryTag}>`
+  }
+  const clampDays = (raw: unknown, fallback = 7): number => {
+    const n = Number(raw)
+    if (!Number.isFinite(n) || n <= 0) return fallback
+    return Math.min(365, Math.max(1, Math.floor(n)))
+  }
 
   if (name === 'get_context') {
     return {
@@ -119,7 +139,10 @@ function handleToolCall(name: string, args: Record<string, unknown>): unknown {
 
   if (name === 'search_mail') {
     const query = String(args.query || '')
-    const accFilter = args.account_id ? [String(args.account_id)].filter((id) => visibleIds.includes(id)) : visibleIds
+    if (args.account_id && !visibleIds.includes(String(args.account_id))) {
+      return { error: 'Account not found or hidden.' }
+    }
+    const accFilter = args.account_id ? [String(args.account_id)] : visibleIds
     const parsed = parseNaturalLanguageSearch(query)
     const threads = filterVisible(db.searchThreads(parsed, accFilter)).slice(0, 30)
     return {
@@ -129,16 +152,16 @@ function handleToolCall(name: string, args: Record<string, unknown>): unknown {
         thread_id: t.id,
         account: t.accountEmail,
         from: t.latestFrom,
-        subject: t.subject,
+        subject: wrapUntrusted(t.subject),
         date: new Date(t.lastMessageAt).toISOString(),
         unread: !t.isRead,
-        snippet: `<email_content>${t.snippet}</email_content>`
+        snippet: wrapUntrusted(t.snippet)
       }))
     }
   }
 
   if (name === 'overview') {
-    const days = Number(args.days || 7)
+    const days = clampDays(args.days, 7)
     const since = Date.now() - days * 86400_000
     const inbox = filterVisible(db.listThreads({ accountIds: visibleIds, mailbox: 'inbox', limit: 60 })).filter(
       (t) => t.lastMessageAt >= since
@@ -151,20 +174,20 @@ function handleToolCall(name: string, args: Record<string, unknown>): unknown {
       peopleUnread: inbox.filter((t) => t.category === 'people' && !t.isRead).map((t) => ({
         thread_id: t.id,
         from: t.latestFrom,
-        subject: t.subject,
+        subject: wrapUntrusted(t.subject),
         date: new Date(t.lastMessageAt).toISOString()
       })),
       waitingOnOthers: waiting.map((t) => ({
         thread_id: t.id,
-        subject: t.subject,
+        subject: wrapUntrusted(t.subject),
         since: new Date(t.lastMessageAt).toISOString()
       })),
       upcomingEvents: events.slice(0, 15).map((e) => ({
-        title: e.title,
+        title: wrapUntrusted(e.title),
         account: e.accountEmail,
         start: new Date(e.startAt).toISOString(),
         end: new Date(e.endAt).toISOString(),
-        location: e.location
+        location: e.location ? wrapUntrusted(e.location) : ''
       }))
     }
   }
@@ -172,16 +195,29 @@ function handleToolCall(name: string, args: Record<string, unknown>): unknown {
   if (name === 'read_thread') {
     const detail = db.getThreadDetail(String(args.thread_id || ''))
     if (!detail || !visibleIds.includes(detail.accountId)) return { error: 'Thread not found or hidden.' }
+    if (isFolderHidden(detail.folderRole, detail.folderName)) {
+      return { error: 'Thread not found or hidden.' }
+    }
+    const visibleMessages = detail.messages.filter(
+      (m) => !isFolderHidden(m.folderRole, m.folderName) && !hiddenSenders.has((m.from?.email || '').toLowerCase())
+    )
+    if (visibleMessages.length === 0) {
+      return { error: 'Thread not found or hidden.' }
+    }
     return {
       thread_id: detail.id,
-      subject: detail.subject,
+      subject: wrapUntrusted(detail.subject),
       account: detail.accountEmail,
-      messages: detail.messages.map((m) => ({
+      messages: visibleMessages.map((m) => ({
         from: m.from,
         to: m.to,
         date: new Date(m.date).toISOString(),
-        body: `<email_content>\n${m.bodyText.slice(0, 8000)}\n</email_content>`,
-        attachments: m.attachments.map((a) => ({ filename: a.filename, mimeType: a.mimeType, size: a.size }))
+        body: wrapUntrusted(m.bodyText.slice(0, 8000)),
+        attachments: m.attachments.map((a) => ({
+          filename: wrapUntrusted(a.filename),
+          mimeType: a.mimeType,
+          size: a.size
+        }))
       }))
     }
   }
@@ -192,23 +228,23 @@ function handleToolCall(name: string, args: Record<string, unknown>): unknown {
       waiting: waiting.map((t) => ({
         thread_id: t.id,
         account: t.accountEmail,
-        subject: t.subject,
+        subject: wrapUntrusted(t.subject),
         lastSentAt: new Date(t.lastMessageAt).toISOString()
       }))
     }
   }
 
   if (name === 'upcoming_calendar') {
-    const days = Number(args.days || 7)
-    const events = db.listCalendarEvents(Date.now(), Date.now() + days * 86400_000, visibleIds)
+    const days = clampDays(args.days, 7)
+    const events = db.listCalendarEvents(Date.now(), Date.now() + days * 86400_000, visibleIds).slice(0, 100)
     return {
       events: events.map((e) => ({
-        title: e.title,
+        title: wrapUntrusted(e.title),
         account: e.accountEmail,
         calendar: e.calendarName,
         start: new Date(e.startAt).toISOString(),
         end: new Date(e.endAt).toISOString(),
-        location: e.location
+        location: e.location ? wrapUntrusted(e.location) : ''
       }))
     }
   }
