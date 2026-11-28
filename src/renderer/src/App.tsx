@@ -84,15 +84,15 @@ export const App: React.FC = () => {
   const [showSearchScopeMenu, setShowSearchScopeMenu] = useState(false)
   const [habitToastHovered, setHabitToastHovered] = useState(false)
   const [habitToastPreviewOpen, setHabitToastPreviewOpen] = useState(false)
-  const [viewportWidth, setViewportWidth] = useState<number>(() => window.innerWidth)
-  const wasCompactRef = useRef<boolean>(window.innerWidth < 900)
+  const getEffectiveViewportWidth = () =>
+    Math.min(window.innerWidth, document.documentElement.clientWidth || window.innerWidth)
+
+  const [viewportWidth, setViewportWidth] = useState<number>(getEffectiveViewportWidth)
+  const wasCompactRef = useRef<boolean>(getEffectiveViewportWidth() < 900)
 
   useEffect(() => {
-    if (window.innerWidth < 900) {
-      setSidebarVisible(false)
-    }
-    const onResize = () => {
-      const w = window.innerWidth
+    const syncViewportWidth = () => {
+      const w = getEffectiveViewportWidth()
       setViewportWidth(w)
       const nowCompact = w < 900
       if (nowCompact && !wasCompactRef.current) {
@@ -100,8 +100,16 @@ export const App: React.FC = () => {
       }
       wasCompactRef.current = nowCompact
     }
-    window.addEventListener('resize', onResize)
-    return () => window.removeEventListener('resize', onResize)
+    if (getEffectiveViewportWidth() < 900) {
+      setSidebarVisible(false)
+    }
+    window.addEventListener('resize', syncViewportWidth)
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(syncViewportWidth) : null
+    ro?.observe(document.documentElement)
+    return () => {
+      window.removeEventListener('resize', syncViewportWidth)
+      ro?.disconnect()
+    }
   }, [setSidebarVisible])
 
   const isCompactViewport = viewportWidth < 900

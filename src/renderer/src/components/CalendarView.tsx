@@ -137,7 +137,7 @@ export const CalendarView: React.FC = () => {
     return () => window.clearInterval(id)
   }, [])
 
-  // Auto-scroll time grid to working hours (~7:30 AM or 1.5h before now)
+  // Auto-scroll time grid to a clean whole-hour boundary (avoiding clipped top events)
   useEffect(() => {
     if (mode === 'month' || mode === 'agenda') {
       hasAutoScrolledRef.current = false
@@ -146,7 +146,7 @@ export const CalendarView: React.FC = () => {
     const el = timeGridScrollRef.current
     if (!el || hasAutoScrolledRef.current) return
     const currentHour = new Date().getHours()
-    const targetHour = currentHour >= 7 && currentHour <= 20 ? Math.max(0, currentHour - 1.5) : 7.5
+    const targetHour = currentHour >= 8 && currentHour <= 20 ? Math.max(7, Math.floor(currentHour - 3)) : 7
     el.scrollTop = Math.round(targetHour * HOUR_HEIGHT)
     hasAutoScrolledRef.current = true
   }, [mode])
@@ -1161,7 +1161,7 @@ export const CalendarView: React.FC = () => {
                               mode === 'week' ? 'hover:bg-[var(--bg-hover)]' : ''
                             }`}
                             style={{
-                              background: bucket.isToday ? 'var(--accent)' : 'transparent',
+                              background: bucket.isToday ? 'var(--accent-btn)' : 'transparent',
                               color: bucket.isToday ? '#ffffff' : 'var(--text-primary)'
                             }}
                           >
@@ -1284,7 +1284,7 @@ export const CalendarView: React.FC = () => {
                           className="pointer-events-none absolute right-1.5 z-20 -translate-y-1/2 rounded px-1 py-0.5 text-[9.5px] font-semibold tabular-nums text-white"
                           style={{
                             top: `${nowTopPx}px`,
-                            background: 'var(--accent)'
+                            background: 'var(--accent-btn)'
                           }}
                         >
                           {now.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }).replace(/\s?[AP]M$/i, '')}
@@ -1405,7 +1405,7 @@ export const CalendarView: React.FC = () => {
                                       </span>
                                       <span
                                         className="shrink-0 text-[10px] tabular-nums"
-                                        style={{ color: 'var(--text-muted)' }}
+                                        style={{ color: 'var(--text-secondary)' }}
                                       >
                                         {formatTimeShort(ev.startAt)}
                                       </span>

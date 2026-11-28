@@ -313,7 +313,7 @@ export const AutopilotView: React.FC = () => {
           onClick={() => void handleRunNow()}
           disabled={runningPass}
           className="inline-flex items-center gap-2 rounded-xl px-4 py-2 text-[12.5px] font-semibold text-white transition hover:opacity-90 disabled:opacity-50"
-          style={{ background: 'var(--accent)' }}
+          style={{ background: 'var(--accent-btn)' }}
         >
           {runningPass ? <RefreshCw size={14} className="animate-spin" /> : <Play size={14} />}
           {runningPass ? 'Running…' : 'Run Autopilot Now'}
@@ -499,6 +499,7 @@ export const AutopilotView: React.FC = () => {
                   onClick={() => void updateAutopilotSettings({ autoPreDraftPeople: !autoPreDraftPeople })}
                   className="relative mt-0.5 h-6 w-11 shrink-0 rounded-full transition"
                   style={{ background: autoPreDraftPeople ? 'var(--accent)' : 'var(--border-strong)' }}
+                  aria-label="Toggle background AI pre-drafts"
                   aria-pressed={autoPreDraftPeople}
                 >
                   <span
@@ -608,6 +609,7 @@ export const AutopilotView: React.FC = () => {
                 </p>
               </div>
               <select
+                aria-label="Auto-clean 2FA sign-in codes"
                 value={autoClean2FAHours === null ? 'off' : String(autoClean2FAHours)}
                 onChange={(e) => {
                   const v = e.target.value
@@ -649,7 +651,7 @@ export const AutopilotView: React.FC = () => {
                 type="submit"
                 disabled={buildingRule || !rulePrompt.trim()}
                 className="inline-flex shrink-0 items-center gap-1.5 rounded-xl px-4 py-2.5 text-[12.5px] font-semibold text-white transition hover:opacity-90 disabled:opacity-45"
-                style={{ background: 'var(--accent)' }}
+                style={{ background: 'var(--accent-btn)' }}
               >
                 <Sparkles size={14} />
                 {buildingRule ? 'Building…' : 'Create Rule'}
@@ -994,7 +996,7 @@ export const AutopilotView: React.FC = () => {
                               type="button"
                               onClick={() => void saveEditVoice(learned)}
                               className="rounded-lg px-3 py-1 text-[11.5px] font-semibold text-white"
-                              style={{ background: 'var(--accent)' }}
+                              style={{ background: 'var(--accent-btn)' }}
                             >
                               Save
                             </button>
@@ -1008,13 +1010,14 @@ export const AutopilotView: React.FC = () => {
                         type="button"
                         disabled={Boolean(learningKind)}
                         onClick={() => void handleLearnVoice(preset, learned)}
-                        className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-[12px] font-semibold transition hover:opacity-90 disabled:opacity-50"
+                        className="inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-[12px] font-medium transition hover:bg-[var(--bg-hover)] disabled:opacity-50"
                         style={{
-                          background: learned ? 'var(--bg-elevated)' : 'var(--accent)',
-                          color: learned ? 'var(--text-primary)' : '#fff'
+                          background: learned ? 'var(--bg-elevated)' : 'var(--bg-main)',
+                          borderColor: 'var(--border-strong)',
+                          color: 'var(--text-primary)'
                         }}
                       >
-                        <Sparkles size={13} />
+                        <Sparkles size={13} style={{ color: 'var(--accent-text)' }} />
                         {isLearning ? 'Analyzing sent emails…' : learned ? 'Re-learn Voice' : 'Learn My Voice'}
                       </button>
 

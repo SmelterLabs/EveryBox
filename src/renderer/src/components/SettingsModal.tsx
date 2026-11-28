@@ -216,11 +216,25 @@ export const SettingsModal: React.FC = () => {
   )
 
   const wasOpenRef = useRef(false)
+  const dialogRef = useRef<HTMLDivElement>(null)
+
+  useEffect(() => {
+    if (!settingsOpen || recordingShortcutId) return
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        closeSettings()
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [settingsOpen, recordingShortcutId, closeSettings])
 
   useEffect(() => {
     if (settingsOpen && !wasOpenRef.current) {
       setTab(settingsInitialTab)
       setDraft(settings ? JSON.parse(JSON.stringify(settings)) : null)
+      requestAnimationFrame(() => dialogRef.current?.focus())
       void runLocalAIDetection(
         settings
           ? {
@@ -342,8 +356,13 @@ export const SettingsModal: React.FC = () => {
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-3 sm:p-6" onClick={closeSettings}>
       <div
+        ref={dialogRef}
+        role="dialog"
+        aria-modal="true"
+        aria-label="Settings"
+        tabIndex={-1}
         onClick={(e) => e.stopPropagation()}
-        className="flex h-[620px] max-h-[calc(100vh-1.5rem)] w-full max-w-[min(820px,calc(100vw-1.5rem))] overflow-hidden rounded-2xl border shadow-2xl"
+        className="flex h-[620px] max-h-[calc(100vh-1.5rem)] w-full max-w-[min(820px,calc(100vw-1.5rem))] overflow-hidden rounded-2xl border shadow-2xl outline-none"
         style={{ background: 'var(--bg-main)', borderColor: 'var(--border-strong)' }}
       >
         {/* Settings Sidebar */}
@@ -416,8 +435,13 @@ export const SettingsModal: React.FC = () => {
             className="flex items-center justify-between border-b px-6 py-3.5"
             style={{ borderColor: 'var(--border-subtle)' }}
           >
-            <h3 className="text-[15px] font-semibold">{activeTabLabel}</h3>
-            <button onClick={closeSettings} className="rounded-lg p-1 hover:bg-[var(--bg-hover)]">
+            <h2 className="text-[15px] font-semibold">{activeTabLabel}</h2>
+            <button
+              type="button"
+              onClick={closeSettings}
+              aria-label="Close settings"
+              className="rounded-lg p-1 hover:bg-[var(--bg-hover)]"
+            >
               <X size={16} />
             </button>
           </div>
@@ -621,27 +645,37 @@ export const SettingsModal: React.FC = () => {
 
                   {(!draft.googleOAuthClientId || !(draft.googleOAuthClientSecret || draft.hasGoogleOAuthClientSecret) || showOAuthFields) && (
                     <div className="grid grid-cols-2 gap-2.5">
-                      <input
-                        placeholder="Google OAuth Client ID"
-                        value={draft.googleOAuthClientId || ''}
-                        onChange={(e) => setDraft({ ...draft, googleOAuthClientId: e.target.value })}
-                        onBlur={() => void saveSettings(draft)}
-                        className="rounded-lg border bg-transparent px-3 py-2 text-[12.5px] outline-none"
-                        style={{ borderColor: 'var(--border-strong)' }}
-                      />
-                      <input
-                        type="password"
-                        placeholder={
-                          draft.hasGoogleOAuthClientSecret
-                            ? 'Stored securely (enter new secret to replace)'
-                            : 'Google OAuth Client Secret'
-                        }
-                        value={draft.googleOAuthClientSecret || ''}
-                        onChange={(e) => setDraft({ ...draft, googleOAuthClientSecret: e.target.value })}
-                        onBlur={() => void saveSettings(draft)}
-                        className="rounded-lg border bg-transparent px-3 py-2 text-[12.5px] outline-none"
-                        style={{ borderColor: 'var(--border-strong)' }}
-                      />
+                      <label className="flex flex-col gap-1">
+                        <span className="text-[11px] font-medium" style={{ color: 'var(--text-secondary)' }}>
+                          Google OAuth Client ID
+                        </span>
+                        <input
+                          placeholder="Enter Client ID"
+                          value={draft.googleOAuthClientId || ''}
+                          onChange={(e) => setDraft({ ...draft, googleOAuthClientId: e.target.value })}
+                          onBlur={() => void saveSettings(draft)}
+                          className="rounded-lg border bg-transparent px-3 py-2 text-[12.5px] outline-none placeholder:text-[var(--text-muted)]"
+                          style={{ borderColor: 'var(--border-strong)' }}
+                        />
+                      </label>
+                      <label className="flex flex-col gap-1">
+                        <span className="text-[11px] font-medium" style={{ color: 'var(--text-secondary)' }}>
+                          Google OAuth Client Secret
+                        </span>
+                        <input
+                          type="password"
+                          placeholder={
+                            draft.hasGoogleOAuthClientSecret
+                              ? 'Stored securely (enter new secret to replace)'
+                              : 'Enter Client Secret'
+                          }
+                          value={draft.googleOAuthClientSecret || ''}
+                          onChange={(e) => setDraft({ ...draft, googleOAuthClientSecret: e.target.value })}
+                          onBlur={() => void saveSettings(draft)}
+                          className="rounded-lg border bg-transparent px-3 py-2 text-[12.5px] outline-none placeholder:text-[var(--text-muted)]"
+                          style={{ borderColor: 'var(--border-strong)' }}
+                        />
+                      </label>
                     </div>
                   )}
 
@@ -650,7 +684,7 @@ export const SettingsModal: React.FC = () => {
                       onClick={() => void handleConnectGmail()}
                       disabled={connectingGmail}
                       className="inline-flex items-center gap-2 rounded-lg px-4 py-2 text-[12.5px] font-semibold text-white transition hover:opacity-90 disabled:opacity-50"
-                      style={{ background: 'var(--accent)' }}
+                      style={{ background: 'var(--accent-btn)' }}
                     >
                       <Plus size={14} /> {connectingGmail ? 'Waiting for Google sign-in…' : 'Sign in with Google'}
                     </button>
@@ -2785,7 +2819,7 @@ export const SettingsModal: React.FC = () => {
               type="button"
               onClick={closeSettings}
               className="shrink-0 rounded-lg px-4 py-1.5 text-[12.5px] font-semibold text-white transition hover:opacity-90"
-              style={{ background: 'var(--accent)' }}
+              style={{ background: 'var(--accent-btn)' }}
             >
               Done
             </button>
