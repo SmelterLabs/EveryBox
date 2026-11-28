@@ -533,6 +533,16 @@ export class GlassmailDB {
         is_default INTEGER DEFAULT 0,
         updated_at INTEGER NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS contacts (
+        email TEXT PRIMARY KEY,
+        name TEXT DEFAULT '',
+        sent_count INTEGER NOT NULL DEFAULT 0,
+        received_count INTEGER NOT NULL DEFAULT 0,
+        last_contacted_at INTEGER NOT NULL DEFAULT 0,
+        source TEXT DEFAULT 'mail'
+      );
+      CREATE INDEX IF NOT EXISTS idx_contacts_rank ON contacts (sent_count DESC, last_contacted_at DESC);
     `)
     // Safe additive schema migrations for existing user databases
     try {
@@ -4606,6 +4616,210 @@ export class GlassmailDB {
       .prepare(`SELECT DISTINCT thread_id FROM messages WHERE is_sent = 1 AND thread_id IN (${ph})`)
       .all(...threadIds) as { thread_id: string }[]
     return new Set(rows.map((r) => String(r.thread_id)))
+  }
+
+  /**
+   * Upsert a contact interaction into the local autocomplete index.
+   */
+  upsertContact(
+    email: string,
+    name: string | undefined,
+    kind: 'sent' | 'received',
+    dateMs: number,
+    source = 'mail'
+  ): void {
+    const cleanEmail = (email || '').trim().toLowerCase()
+    if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) return
+    // Ignore automated no-reply addresses unless the user actually sent mail to them
+    if (
+      kind === 'received' &&
+      /^(no-?reply|donotreply|mailer-daemon|postmaster|notifications?|bounce|auto-?reply)/i.test(cleanEmail)
+    ) {
+      return
+    }
+    const cleanName = (name || '').replace(/^["']|["']$/g, '').trim()
+    const displayName = cleanName.toLowerCase() === cleanEmail ? '' : cleanName
+    const sentInc = kind === 'sent' ? 1 : 0
+    const recvInc = kind === 'received' ? 1 : 0
+    this.db
+      .prepare(
+        `INSERT INTO contacts (email, name, sent_count, received_count, last_contacted_at, source)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(email) DO UPDATE SET
+           name = CASE
+             WHEN excluded.name != '' AND (contacts.name = '' OR length(excluded.name) >= length(contacts.name))
+             THEN excluded.name
+             ELSE contacts.name
+           END,
+           sent_count = contacts.sent_count + excluded.sent_count,
+           received_count = contacts.received_count + excluded.received_count,
+           last_contacted_at = MAX(contacts.last_contacted_at, excluded.last_contacted_at)`
+      )
+      .run(cleanEmail, displayName, sentInc, recvInc, dateMs || Date.now(), source)
+  }
+
+  /**
+   * Backfill the contacts table from all synced messages (Sent, Inbox, Archive) across all accounts.
+   */
+  backfillContactsFromMessages(): number {
+    const existing = this.db.prepare('SELECT COUNT(*) AS c FROM contacts').get() as { c: number }
+    if (existing && existing.c > 0) return existing.c
+
+    const ownEmails = new Set(
+      (this.db.prepare('SELECT email FROM accounts').all() as { email: string }[]).map((a) =>
+        (a.email || '').trim().toLowerCase()
+      )
+    )
+    const rows = this.db
+      .prepare('SELECT is_sent, from_name, from_email, to_json, cc_json, bcc_json, date FROM messages')
+      .all() as {
+      is_sent: number
+      from_name: string
+      from_email: string
+      to_json: string
+      cc_json: string
+      bcc_json: string
+      date: number
+    }[]
+
+    const map = new Map<
+      string,
+      { name: string; sentCount: number; receivedCount: number; lastContactedAt: number }
+    >()
+
+    const add = (email: string, name: string | undefined, kind: 'sent' | 'received', dateMs: number) => {
+      const clean = (email || '').trim().toLowerCase()
+      if (!clean || ownEmails.has(clean) || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(clean)) return
+      if (
+        kind === 'received' &&
+        /^(no-?reply|donotreply|mailer-daemon|postmaster|notifications?|bounce|auto-?reply)/i.test(clean)
+      ) {
+        return
+      }
+      const cleanName = (name || '').replace(/^["']|["']$/g, '').trim()
+      const displayName = cleanName.toLowerCase() === clean ? '' : cleanName
+      const cur = map.get(clean) || { name: '', sentCount: 0, receivedCount: 0, lastContactedAt: 0 }
+      if (displayName && (!cur.name || displayName.length >= cur.name.length)) {
+        cur.name = displayName
+      }
+      if (kind === 'sent') cur.sentCount += 1
+      else cur.receivedCount += 1
+      if (dateMs > cur.lastContactedAt) cur.lastContactedAt = dateMs
+      map.set(clean, cur)
+    }
+
+    for (const r of rows) {
+      const d = Number(r.date) || 0
+      if (r.is_sent) {
+        for (const raw of [r.to_json, r.cc_json, r.bcc_json]) {
+          if (!raw) continue
+          try {
+            const list = JSON.parse(raw) as EmailAddress[]
+            for (const p of list) add(p.email, p.name, 'sent', d)
+          } catch {
+            // ignore malformed JSON
+          }
+        }
+      } else {
+        add(r.from_email, r.from_name, 'received', d)
+        for (const raw of [r.to_json, r.cc_json]) {
+          if (!raw) continue
+          try {
+            const list = JSON.parse(raw) as EmailAddress[]
+            for (const p of list) add(p.email, p.name, 'received', d)
+          } catch {
+            // ignore
+          }
+        }
+      }
+    }
+
+    const stmt = this.db.prepare(
+      `INSERT INTO contacts (email, name, sent_count, received_count, last_contacted_at, source)
+       VALUES (?, ?, ?, ?, ?, 'mail')
+       ON CONFLICT(email) DO UPDATE SET
+         name = CASE WHEN excluded.name != '' AND contacts.name = '' THEN excluded.name ELSE contacts.name END,
+         sent_count = MAX(contacts.sent_count, excluded.sent_count),
+         received_count = MAX(contacts.received_count, excluded.received_count),
+         last_contacted_at = MAX(contacts.last_contacted_at, excluded.last_contacted_at)`
+    )
+    this.db.exec('BEGIN')
+    try {
+      for (const [email, info] of map.entries()) {
+        stmt.run(email, info.name, info.sentCount, info.receivedCount, info.lastContactedAt)
+      }
+      this.db.exec('COMMIT')
+    } catch (err) {
+      this.db.exec('ROLLBACK')
+      throw err
+    }
+    return map.size
+  }
+
+  recordSentRecipients(to?: string[], cc?: string[], bcc?: string[]): void {
+    const now = Date.now()
+    for (const raw of [...(to || []), ...(cc || []), ...(bcc || [])]) {
+      const m = raw.match(/^(?:"?([^"<]+)"?\s*)?<([^>]+)>$/)
+      if (m) {
+        this.upsertContact(m[2], m[1], 'sent', now, 'sent')
+      } else {
+        this.upsertContact(raw, '', 'sent', now, 'sent')
+      }
+    }
+  }
+
+  searchContacts(
+    query: string,
+    limit = 10
+  ): { email: string; name: string; sentCount: number; receivedCount: number; lastContactedAt: number }[] {
+    const cap = Math.min(25, Math.max(1, Number(limit) || 10))
+    const q = (query || '').trim().toLowerCase()
+    if (!q) {
+      const rows = this.db
+        .prepare(
+          `SELECT email, name, sent_count, received_count, last_contacted_at
+           FROM contacts
+           WHERE sent_count > 0
+           ORDER BY last_contacted_at DESC, sent_count DESC
+           LIMIT ?`
+        )
+        .all(cap) as Record<string, unknown>[]
+      return rows.map((r) => ({
+        email: String(r.email),
+        name: String(r.name || ''),
+        sentCount: Number(r.sent_count || 0),
+        receivedCount: Number(r.received_count || 0),
+        lastContactedAt: Number(r.last_contacted_at || 0)
+      }))
+    }
+    const contains = `%${q}%`
+    const prefix = `${q}%`
+    const wordPrefix = `% ${q}%`
+    const rows = this.db
+      .prepare(
+        `SELECT email, name, sent_count, received_count, last_contacted_at
+         FROM contacts
+         WHERE LOWER(email) LIKE ? OR LOWER(name) LIKE ?
+         ORDER BY
+           CASE WHEN sent_count > 0 THEN 0 ELSE 1 END,
+           CASE
+             WHEN LOWER(email) LIKE ? OR LOWER(name) LIKE ? THEN 0
+             WHEN LOWER(name) LIKE ? THEN 1
+             ELSE 2
+           END,
+           sent_count DESC,
+           last_contacted_at DESC,
+           received_count DESC
+         LIMIT ?`
+      )
+      .all(contains, contains, prefix, prefix, wordPrefix, cap) as Record<string, unknown>[]
+    return rows.map((r) => ({
+      email: String(r.email),
+      name: String(r.name || ''),
+      sentCount: Number(r.sent_count || 0),
+      receivedCount: Number(r.received_count || 0),
+      lastContactedAt: Number(r.last_contacted_at || 0)
+    }))
   }
 
   /**

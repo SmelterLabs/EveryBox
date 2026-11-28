@@ -47,6 +47,7 @@ export interface QuotedMessageContext {
   subject: string
   bodyHtml: string
   bodyText: string
+  isForward?: boolean
 }
 
 export interface ComposerState {
