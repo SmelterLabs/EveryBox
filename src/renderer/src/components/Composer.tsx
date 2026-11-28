@@ -1892,7 +1892,7 @@ export const Composer: React.FC = () => {
             </button>
 
             {/* Split Primary Send + Schedule */}
-            <div className="inline-flex items-stretch overflow-hidden rounded-xl shadow-sm" style={{ background: 'var(--accent)' }}>
+            <div className="inline-flex items-stretch overflow-hidden rounded-xl shadow-sm" style={{ background: 'var(--accent-btn)' }}>
               <button
                 type="button"
                 onClick={() => initiateSend()}

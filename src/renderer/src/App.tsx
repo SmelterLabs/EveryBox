@@ -50,6 +50,7 @@ export const App: React.FC = () => {
     activeHabitToast,
     updateStatus,
     setSidebarVisible,
+    setAssistantOpen,
     setActiveView,
     setCommandPaletteOpen,
     setShortcutHelpOpen,
@@ -83,6 +84,29 @@ export const App: React.FC = () => {
   const [showSearchScopeMenu, setShowSearchScopeMenu] = useState(false)
   const [habitToastHovered, setHabitToastHovered] = useState(false)
   const [habitToastPreviewOpen, setHabitToastPreviewOpen] = useState(false)
+  const [viewportWidth, setViewportWidth] = useState<number>(() => window.innerWidth)
+  const wasCompactRef = useRef<boolean>(window.innerWidth < 900)
+
+  useEffect(() => {
+    if (window.innerWidth < 900) {
+      setSidebarVisible(false)
+    }
+    const onResize = () => {
+      const w = window.innerWidth
+      setViewportWidth(w)
+      const nowCompact = w < 900
+      if (nowCompact && !wasCompactRef.current) {
+        setSidebarVisible(false)
+      }
+      wasCompactRef.current = nowCompact
+    }
+    window.addEventListener('resize', onResize)
+    return () => window.removeEventListener('resize', onResize)
+  }, [setSidebarVisible])
+
+  const isCompactViewport = viewportWidth < 900
+  const isSinglePaneMail = viewportWidth < 720
+
   const [sidebarWidth, setSidebarWidth] = useState<number>(() => {
     const saved = Number(localStorage.getItem('everybox:sidebarWidth'))
     return Number.isFinite(saved) && saved >= 190 && saved <= 480 ? saved : 244
@@ -560,7 +584,7 @@ export const App: React.FC = () => {
                   void acceptHabitSuggestion(activeHabitToast.id)
                 }}
                 className="rounded-full px-3 py-1 text-[12px] font-semibold transition hover:opacity-90"
-                style={{ background: 'var(--accent)', color: '#fff' }}
+                style={{ background: 'var(--accent-btn)', color: '#fff' }}
               >
                 Always do this
               </button>
@@ -799,20 +823,33 @@ export const App: React.FC = () => {
       </header>
 
       {/* Main Content Area */}
-      <main className="flex min-h-0 flex-1 overflow-hidden">
+      <main className="relative flex min-h-0 flex-1 overflow-hidden">
         {sidebarVisible && activeView !== 'triage' && (
-          <>
-            <Sidebar width={sidebarWidth} />
-            <div
-              onMouseDown={(e) => startResize(e, sidebarWidth, 190, 480, 'everybox:sidebarWidth', setSidebarWidth)}
-              onDoubleClick={() => {
-                setSidebarWidth(244)
-                localStorage.setItem('everybox:sidebarWidth', '244')
-              }}
-              className="group relative z-10 -ml-0.5 w-1.5 shrink-0 cursor-col-resize transition-colors hover:bg-[var(--accent)]/40"
-              title="Drag to resize sidebar (double-click to reset)"
-            />
-          </>
+          isCompactViewport ? (
+            <>
+              <div
+                className="fixed inset-x-0 bottom-0 top-12 z-30 bg-black/45"
+                onClick={() => setSidebarVisible(false)}
+                aria-hidden="true"
+              />
+              <div className="fixed bottom-0 left-0 top-12 z-40 flex shadow-2xl">
+                <Sidebar width={Math.min(sidebarWidth, Math.max(220, viewportWidth - 48))} />
+              </div>
+            </>
+          ) : (
+            <>
+              <Sidebar width={sidebarWidth} />
+              <div
+                onMouseDown={(e) => startResize(e, sidebarWidth, 190, 480, 'everybox:sidebarWidth', setSidebarWidth)}
+                onDoubleClick={() => {
+                  setSidebarWidth(244)
+                  localStorage.setItem('everybox:sidebarWidth', '244')
+                }}
+                className="group relative z-10 -ml-0.5 w-1.5 shrink-0 cursor-col-resize transition-colors hover:bg-[var(--accent)]/40"
+                title="Drag to resize sidebar (double-click to reset)"
+              />
+            </>
+          )
         )}
 
         {activeView === 'calendar' && <CalendarView />}
@@ -820,38 +857,59 @@ export const App: React.FC = () => {
         {activeView === 'subscriptions' && <SubscriptionsView />}
         {activeView === 'autopilot' && <AutopilotView />}
         {(activeView === 'mail' || activeView === 'assistant') && (
-          <>
-            <ThreadList width={threadListWidth} />
-            <div
-              onMouseDown={(e) =>
-                startResize(e, threadListWidth, 250, 960, 'everybox:threadListWidth', setThreadListWidth)
-              }
-              onDoubleClick={() => {
-                setThreadListWidth(340)
-                localStorage.setItem('everybox:threadListWidth', '340')
-              }}
-              className="group relative z-10 -ml-0.5 w-1.5 shrink-0 cursor-col-resize transition-colors hover:bg-[var(--accent)]/40"
-              title="Drag to resize message list (double-click to reset)"
-            />
-            {selectedThreadId ? <ThreadReader /> : <TodayBrief />}
-          </>
+          isSinglePaneMail ? (
+            selectedThreadId ? (
+              <ThreadReader />
+            ) : (
+              <ThreadList width={viewportWidth} />
+            )
+          ) : (
+            <>
+              <ThreadList width={Math.min(threadListWidth, Math.max(260, viewportWidth - 360))} />
+              <div
+                onMouseDown={(e) =>
+                  startResize(e, threadListWidth, 250, 960, 'everybox:threadListWidth', setThreadListWidth)
+                }
+                onDoubleClick={() => {
+                  setThreadListWidth(340)
+                  localStorage.setItem('everybox:threadListWidth', '340')
+                }}
+                className="group relative z-10 -ml-0.5 w-1.5 shrink-0 cursor-col-resize transition-colors hover:bg-[var(--accent)]/40"
+                title="Drag to resize message list (double-click to reset)"
+              />
+              {selectedThreadId ? <ThreadReader /> : <TodayBrief />}
+            </>
+          )
         )}
 
         {assistantOpen && activeView !== 'triage' && (
-          <>
-            <div
-              onMouseDown={(e) =>
-                startResizeLeft(e, assistantWidth, 300, 640, 'everybox:assistantWidth', setAssistantWidth)
-              }
-              onDoubleClick={() => {
-                setAssistantWidth(390)
-                localStorage.setItem('everybox:assistantWidth', '390')
-              }}
-              className="group relative z-10 -mr-0.5 w-1.5 shrink-0 cursor-col-resize transition-colors hover:bg-[var(--accent)]/40"
-              title="Drag to resize AI Assistant (double-click to reset)"
-            />
-            <AssistantView width={assistantWidth} />
-          </>
+          isCompactViewport ? (
+            <>
+              <div
+                className="fixed inset-x-0 bottom-0 top-12 z-30 bg-black/45"
+                onClick={() => setAssistantOpen(false)}
+                aria-hidden="true"
+              />
+              <div className="fixed bottom-0 right-0 top-12 z-40 flex shadow-2xl">
+                <AssistantView width={Math.min(assistantWidth, Math.max(280, viewportWidth - 24))} />
+              </div>
+            </>
+          ) : (
+            <>
+              <div
+                onMouseDown={(e) =>
+                  startResizeLeft(e, assistantWidth, 300, 640, 'everybox:assistantWidth', setAssistantWidth)
+                }
+                onDoubleClick={() => {
+                  setAssistantWidth(390)
+                  localStorage.setItem('everybox:assistantWidth', '390')
+                }}
+                className="group relative z-10 -mr-0.5 w-1.5 shrink-0 cursor-col-resize transition-colors hover:bg-[var(--accent)]/40"
+                title="Drag to resize AI Assistant (double-click to reset)"
+              />
+              <AssistantView width={assistantWidth} />
+            </>
+          )
         )}
       </main>
 

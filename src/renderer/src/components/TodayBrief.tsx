@@ -162,7 +162,7 @@ export const TodayBrief: React.FC = () => {
           <button
             onClick={() => setActiveView('triage')}
             className="inline-flex items-center gap-2 rounded-full px-5 py-2 text-[13px] font-semibold text-white transition hover:opacity-90"
-            style={{ background: 'var(--accent)' }}
+            style={{ background: 'var(--accent-btn)' }}
           >
             <Inbox size={14} />
             Start triage

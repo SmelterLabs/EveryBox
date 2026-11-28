@@ -635,6 +635,7 @@ export const Sidebar: React.FC<{ width?: number }> = ({ width = 244 }) => {
     { id: 'sent', label: 'Sent', icon: <Send size={15} />, total: counts.sent, unread: counts.sentUnread },
     { id: 'drafts', label: 'Drafts', icon: <FileText size={15} />, total: counts.drafts, unread: counts.draftsUnread },
     { id: 'archive', label: 'Archive', icon: <Archive size={15} />, total: counts.archive, unread: counts.archiveUnread },
+    { id: 'subscriptions', label: 'Subscriptions', icon: <Newspaper size={15} /> },
     { id: 'junk', label: 'Junk', icon: <ShieldAlert size={15} />, total: counts.junk, unread: counts.junkUnread },
     { id: 'trash', label: 'Trash', icon: <Trash2 size={15} />, total: counts.trash, unread: counts.trashUnread }
   ]
@@ -648,7 +649,6 @@ export const Sidebar: React.FC<{ width?: number }> = ({ width = 244 }) => {
   }[] = [
     { id: 'snoozed', label: 'Snoozed', icon: <Clock size={15} />, total: counts.snoozed, unread: counts.snoozedUnread },
     { id: 'waiting', label: 'Waiting', icon: <Hourglass size={15} />, total: counts.waiting, unread: counts.waitingUnread },
-    { id: 'subscriptions', label: 'Subscriptions', icon: <Newspaper size={15} /> },
     { id: 'scheduled', label: 'Scheduled', icon: <Mail size={15} />, total: counts.scheduled }
   ]
 
@@ -1185,14 +1185,14 @@ export const Sidebar: React.FC<{ width?: number }> = ({ width = 244 }) => {
           type="button"
           onClick={() => openComposer({ mode: 'new' })}
           className="flex w-full items-center justify-between gap-2 rounded-xl px-3.5 py-2 text-[13px] font-semibold text-white shadow-sm transition hover:brightness-110 active:scale-[0.99]"
-          style={{ background: 'var(--accent)' }}
+          style={{ background: 'var(--accent-btn)' }}
           title="Compose a new email (C)"
         >
           <span className="flex items-center gap-2">
             <PenSquare size={15} />
             <span>New message</span>
           </span>
-          <kbd className="rounded bg-white/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-white/90">
+          <kbd className="rounded bg-black/25 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-white">
             C
           </kbd>
         </button>
