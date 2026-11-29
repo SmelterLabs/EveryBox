@@ -1,5 +1,14 @@
 import React, { useMemo, useState } from 'react'
-import { Pressable, ScrollView, StyleSheet, Switch, Text, TextInput, View } from 'react-native'
+import {
+  ActivityIndicator,
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  Switch,
+  Text,
+  TextInput,
+  View
+} from 'react-native'
 import { useRouter } from 'expo-router'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import * as Haptics from 'expo-haptics'
@@ -31,6 +40,7 @@ import {
   saveAiApiKey,
   type MobileAiProvider
 } from '../src/ai/mobileAi'
+import { DEFAULT_GOOGLE_ANDROID_CLIENT_ID } from '../src/sync/oauthClients'
 import { useMobileStore } from '../src/store/useMobileStore'
 import { AccountBadge } from '../src/components/AccountBadge'
 
@@ -56,6 +66,7 @@ export default function SettingsScreen() {
   const setBackgroundSyncEnabled = useMobileStore((s) => s.setBackgroundSyncEnabled)
   const setAiConfig = useMobileStore((s) => s.setAiConfig)
   const exitDemoMode = useMobileStore((s) => s.exitDemoMode)
+  const connectOAuthAccount = useMobileStore((s) => s.connectOAuthAccount)
   const removeAccount = useMobileStore((s) => s.removeAccount)
   const addIcsFeed = useMobileStore((s) => s.addIcsFeed)
   const removeIcsFeed = useMobileStore((s) => s.removeIcsFeed)
@@ -65,26 +76,53 @@ export default function SettingsScreen() {
   const [feedUrl, setFeedUrl] = useState('')
   const [addingFeed, setAddingFeed] = useState(false)
   const [aiApiKeyInput, setAiApiKeyInput] = useState('')
+  const [googleLoading, setGoogleLoading] = useState(false)
+
+  const hasBuiltInGoogle = DEFAULT_GOOGLE_ANDROID_CLIENT_ID.length > 0
+
+  const handleOneTapGoogle = async () => {
+    if (googleLoading) return
+    setGoogleLoading(true)
+    const palette = ['#3B82F6', '#34C77B', '#E87A48', '#A855F7', '#EC4899', '#14B8A6', '#F59E0B']
+    const used = new Set(accounts.map((a) => a.color.toUpperCase()))
+    const nextColor =
+      palette.find((c) => !used.has(c.toUpperCase())) ?? palette[accounts.length % palette.length]
+    try {
+      await connectOAuthAccount({
+        provider: 'gmail',
+        clientId: DEFAULT_GOOGLE_ANDROID_CLIENT_ID,
+        color: nextColor,
+        icon: accounts.length === 0 ? 'home' : 'briefcase'
+      })
+      void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success)
+      router.replace('/(tabs)')
+    } catch (err) {
+      void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error)
+      showToast(err instanceof Error ? err.message : String(err), undefined, 3000)
+    } finally {
+      setGoogleLoading(false)
+    }
+  }
 
   const theme = getThemeTokens(themeId)
   const bridgeStatus = useMemo(() => getNativeBridgeStatus(), [])
 
   const featuredPresets = useMemo(
     () =>
-      MAIL_PROVIDER_PRESETS.filter((p) =>
-        [
-          'gmail-imap',
-          'gmail-oauth',
+      MAIL_PROVIDER_PRESETS.filter((p) => {
+        if (hasBuiltInGoogle && p.id === 'gmail-oauth') return false
+        return [
           'microsoft-365',
           'icloud',
           'fastmail',
           'yahoo',
           'zoho',
           'network-solutions',
+          'gmail-imap',
           'custom-imap'
         ].includes(p.id)
-      ),
-    []
+      }),
+    [hasBuiltInGoogle]
   )
 
   return (
@@ -263,9 +301,33 @@ export default function SettingsScreen() {
           <View style={styles.sectionHdr}>
             <Plus size={16} color={theme.accentText} />
             <Text style={[styles.sectionTitle, { color: theme.textPrimary }]}>
-              Connect a Real Account
+              Add Another Account
             </Text>
           </View>
+          {hasBuiltInGoogle && (
+            <Pressable
+              disabled={googleLoading}
+              onPress={() => void handleOneTapGoogle()}
+              style={[
+                styles.presetRow,
+                {
+                  backgroundColor: theme.accentBtn,
+                  borderColor: theme.accentBtn,
+                  alignItems: 'center',
+                  paddingVertical: 14,
+                  opacity: googleLoading ? 0.7 : 1
+                }
+              ]}
+            >
+              {googleLoading ? (
+                <ActivityIndicator color={theme.onPrimary} />
+              ) : (
+                <Text style={[styles.presetName, { color: theme.onPrimary, fontSize: 15 }]}>
+                  Continue with Google (Gmail + Calendar)
+                </Text>
+              )}
+            </Pressable>
+          )}
           {featuredPresets.map((preset) => (
             <Pressable
               key={preset.id}
@@ -278,9 +340,13 @@ export default function SettingsScreen() {
                 { backgroundColor: theme.bgElevated, borderColor: theme.borderSubtle }
               ]}
             >
-              <Text style={[styles.presetName, { color: theme.textPrimary }]}>{preset.name}</Text>
+              <Text style={[styles.presetName, { color: theme.textPrimary }]}>
+                {preset.id === 'gmail-imap' ? 'Gmail (App Password fallback)' : preset.name}
+              </Text>
               <Text style={[styles.presetHint, { color: theme.textMuted }]}>
-                {preset.setupHint}
+                {preset.id === 'gmail-imap'
+                  ? 'Only needed if you prefer a 16-letter Google App Password instead of 1-tap Google Sign-In.'
+                  : preset.setupHint}
               </Text>
             </Pressable>
           ))}

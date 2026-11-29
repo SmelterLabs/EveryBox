@@ -1,6 +1,8 @@
 import React from 'react'
 import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native'
+import { useRouter } from 'expo-router'
 import * as Haptics from 'expo-haptics'
+import { Plus } from 'lucide-react-native'
 import { getThemeTokens } from '@everybox/shared'
 import { useMobileStore } from '../store/useMobileStore'
 import { AccountBadge } from './AccountBadge'
@@ -10,6 +12,7 @@ interface FocusPillStripProps {
 }
 
 export const FocusPillStrip: React.FC<FocusPillStripProps> = ({ showUnreadCounts = true }) => {
+  const router = useRouter()
   const themeId = useMobileStore((s) => s.themeId)
   const accounts = useMobileStore((s) => s.accounts)
   const threads = useMobileStore((s) => s.threads)
@@ -122,6 +125,30 @@ export const FocusPillStrip: React.FC<FocusPillStripProps> = ({ showUnreadCounts
             </Pressable>
           )
         })}
+
+        <Pressable
+          onPress={() => {
+            void Haptics.selectionAsync()
+            router.push('/settings')
+          }}
+          accessibilityRole="button"
+          accessibilityLabel="Add another email account"
+          style={styles.touchWrapper}
+        >
+          <View
+            style={[
+              styles.pill,
+              {
+                backgroundColor: theme.bgElevated,
+                borderColor: theme.borderSubtle,
+                paddingHorizontal: 10
+              }
+            ]}
+          >
+            <Plus size={14} color={theme.textSecondary} strokeWidth={2.4} />
+            <Text style={[styles.pillLabel, { color: theme.textSecondary }]}>Add</Text>
+          </View>
+        </Pressable>
       </ScrollView>
     </View>
   )
