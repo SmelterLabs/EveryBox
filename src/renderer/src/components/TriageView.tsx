@@ -529,6 +529,7 @@ export const TriageView: React.FC = () => {
                   </div>
                   <EmailHtmlBody
                     html={m.bodyHtml || plainTextToSafeHtml(m.bodyText)}
+                    sender={m.from.email}
                     className="mt-3"
                   />
                 </div>

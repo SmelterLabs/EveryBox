@@ -2645,9 +2645,10 @@ export const SettingsModal: React.FC = () => {
 
                 <label className="flex items-center justify-between rounded-xl border p-4" style={{ borderColor: 'var(--border-subtle)' }}>
                   <div>
-                    <div className="text-[13px] font-semibold">Block remote images by default</div>
+                    <div className="text-[13px] font-semibold">Block remote images</div>
                     <div className="text-[12px]" style={{ color: 'var(--text-muted)' }}>
-                      Only load external images when you click Load Images or trust the sender.
+                      Images and styling from the web stay hidden, so senders cannot tell when you open a message. Choose
+                      Load images on a message, or Always load from its sender.
                     </div>
                   </div>
                   <input

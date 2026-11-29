@@ -1,4 +1,6 @@
-import React, { useEffect, useRef } from 'react'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
+import { ImageOff } from 'lucide-react'
+import { useAppStore } from '../store/useAppStore'
 import { linkifyElement } from '../utils/linkify'
 import { sanitizeEmailHtml } from '../utils/sanitizeHtml'
 
@@ -11,12 +13,15 @@ export interface EmailBodyContextMenuInfo {
 
 export const EmailHtmlBody: React.FC<{
   html: string
+  /** Sender address, matched against the trusted image senders in privacy settings */
+  sender?: string
   scale?: number
   fontFamily?: string
   className?: string
   onBodyContextMenu?: (info: EmailBodyContextMenuInfo) => void
 }> = ({
   html,
+  sender,
   scale = 1,
   fontFamily = '"Segoe UI Variable", "Segoe UI", -apple-system, BlinkMacSystemFont, sans-serif',
   className = 'mt-4',
@@ -26,6 +31,22 @@ export const EmailHtmlBody: React.FC<{
   const shadowRef = useRef<ShadowRoot | null>(null)
   const contextMenuCbRef = useRef(onBodyContextMenu)
   contextMenuCbRef.current = onBodyContextMenu
+  const { settings, saveSettings } = useAppStore()
+  // "Load images" is for this message as shown now, so it is remembered against its html
+  const [loadedHtml, setLoadedHtml] = useState<string | null>(null)
+  const senderAddress = (sender || '').trim().toLowerCase()
+  const senderDomain = senderAddress.slice(senderAddress.lastIndexOf('@') + 1)
+  const blockRemote =
+    !!settings?.privacy.blockRemoteImages &&
+    loadedHtml !== html &&
+    !settings.privacy.trustedImageSenders.some((entry) => {
+      const trusted = entry.trim().toLowerCase()
+      return !!senderAddress && (trusted === senderAddress || trusted === senderDomain)
+    })
+  const { html: sanitizedHtml, remoteBlocked } = useMemo(
+    () => sanitizeEmailHtml(html, { blockRemote }),
+    [html, blockRemote]
+  )
 
   useEffect(() => {
     const host = hostRef.current
@@ -33,7 +54,6 @@ export const EmailHtmlBody: React.FC<{
     const shadow = shadowRef.current || host.shadowRoot || host.attachShadow({ mode: 'open' })
     shadowRef.current = shadow
 
-    const sanitizedHtml = sanitizeEmailHtml(html)
     host.style.setProperty('--email-font-family', fontFamily)
 
     shadow.innerHTML = `
@@ -109,7 +129,58 @@ export const EmailHtmlBody: React.FC<{
       shadow.removeEventListener('auxclick', onClick)
       shadow.removeEventListener('contextmenu', onContextMenu)
     }
-  }, [html, fontFamily])
+  }, [sanitizedHtml, fontFamily])
 
-  return <div ref={hostRef} className={className} style={{ zoom: scale }} />
+  return (
+    <div className={className}>
+      {remoteBlocked && (
+        <div
+          className="mb-3 flex items-center gap-2 rounded-xl border px-3 py-1.5 text-[12px]"
+          style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
+        >
+          <ImageOff size={14} className="shrink-0" />
+          <span className="mr-auto shrink-0">Images hidden</span>
+          <button
+            type="button"
+            onClick={() => setLoadedHtml(html)}
+            className="shrink-0 rounded-lg px-2 py-0.5 font-semibold transition hover:opacity-80"
+            style={{ color: 'var(--accent-text)' }}
+          >
+            Load images
+          </button>
+          {settings && senderAddress && (
+            <button
+              type="button"
+              onClick={() =>
+                void saveSettings({
+                  ...settings,
+                  privacy: {
+                    ...settings.privacy,
+                    trustedImageSenders: [...settings.privacy.trustedImageSenders, senderAddress]
+                  }
+                })
+              }
+              className="min-w-0 truncate rounded-lg px-2 py-0.5 font-semibold transition hover:opacity-80"
+              style={{ color: 'var(--accent-text)' }}
+            >
+              Always load from {senderAddress}
+            </button>
+          )}
+        </div>
+      )}
+      {/* The host is the containing block and clip for everything in the email, so no email
+          styling can paint over or take clicks from the rest of the window */}
+      <div
+        ref={hostRef}
+        style={{
+          zoom: scale,
+          position: 'relative',
+          overflowX: 'auto',
+          overflowY: 'hidden',
+          contain: 'layout paint',
+          isolation: 'isolate'
+        }}
+      />
+    </div>
+  )
 }

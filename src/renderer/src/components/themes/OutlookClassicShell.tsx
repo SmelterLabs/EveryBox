@@ -31,6 +31,7 @@ import {
 import { useAppStore } from '../../store/useAppStore'
 import { getDateGroupLabel } from '../../utils/dateGroups'
 import { EmailHtmlBody } from '../EmailHtmlBody'
+import { plainTextToSafeHtml } from '../../utils/sanitizeHtml'
 import { AttachmentBar } from '../AttachmentBar'
 import { CalendarView } from '../CalendarView'
 import { TriageView } from '../TriageView'
@@ -1446,7 +1447,8 @@ export const OutlookClassicShell: React.FC<{
                             />
 
                             <EmailHtmlBody
-                              html={m.bodyHtml || `<p>${m.bodyText.replace(/\n/g, '<br/>')}</p>`}
+                              html={m.bodyHtml || plainTextToSafeHtml(m.bodyText)}
+                              sender={m.from.email}
                               scale={readerBodyScale}
                               fontFamily='"Segoe UI", Calibri, -apple-system, sans-serif'
                             />

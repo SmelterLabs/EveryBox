@@ -1595,6 +1595,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
                   {/* Body (sanitized with DOMPurify and isolated in Shadow DOM) */}
                   <EmailHtmlBody
                     html={m.bodyHtml || plainTextToSafeHtml(m.bodyText)}
+                    sender={m.from.email}
                     scale={readerBodyScale}
                     onBodyContextMenu={handleBodyContextMenu}
                   />

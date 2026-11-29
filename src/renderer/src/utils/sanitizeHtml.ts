@@ -22,6 +22,10 @@ const URI_ATTRIBUTES = ['href', 'src', 'background', 'cite', 'poster']
 
 let hooksRegistered = false
 
+// The hooks are registered once and shared by every call, so each email sanitize call sets
+// whether web content is blocked here and reads back whether anything was removed.
+let remotePolicy = { block: false, blocked: false }
+
 // CSS lets any character be written as a backslash escape (`u\72l(` is `url(`), which a
 // text filter cannot see. Resolve every escape first so the filters below read the same
 // text the browser will.
@@ -46,7 +50,17 @@ function stripDangerousCss(css: string): string {
     .replace(/behavior\s*:/gi, 'blocked:')
     .replace(/-moz-binding\s*:/gi, 'blocked:')
     // Neutralize every CSS url(...) that is not a web or inline-image address
-    .replace(new RegExp(String.raw`url\s*\(\s*(?!['"]?\s*${SAFE_CSS_URL})`, 'gi'), 'url(blocked:')
+    .replace(new RegExp(String.raw`url\s*\((?!\s*['"]?\s*${SAFE_CSS_URL})`, 'gi'), 'url(blocked:')
+    // Web addresses as well while remote content is blocked for this message
+    .replace(/url\s*\(\s*(['"]?)\s*https?:/gi, (match, quote: string) => {
+      if (!remotePolicy.block) return match
+      remotePolicy.blocked = true
+      return `url(${quote}blocked:`
+    })
+    // The message box belongs to the reader: no rule in the email may select it
+    .replace(/:host(?:-context)?\b/gi, ':not(*)')
+    // A drag region would turn clicks on the message into window moves
+    .replace(/(?:-webkit-)?app-region\s*:/gi, 'blocked:')
     // A decoded "<" must not be able to end the <style> element when this is written back
     .replace(/</g, '\\3c ')
 }
@@ -73,6 +87,9 @@ function ensureHooks(): void {
           const trimmed = val.trim()
           if (trimmed && !STRICT_EMAIL_URI_REGEXP.test(trimmed)) {
             node.removeAttribute(attr)
+          } else if (remotePolicy.block && attr !== 'href' && attr !== 'cite' && /^https?:/i.test(trimmed)) {
+            node.removeAttribute(attr)
+            remotePolicy.blocked = true
           }
         }
       }
@@ -83,7 +100,12 @@ function ensureHooks(): void {
           .map((part) => part.trim())
           .filter((part) => {
             const url = part.split(/\s+/)[0] || ''
-            return url.length > 0 && STRICT_EMAIL_URI_REGEXP.test(url)
+            if (!url || !STRICT_EMAIL_URI_REGEXP.test(url)) return false
+            if (remotePolicy.block && /^https?:/i.test(url)) {
+              remotePolicy.blocked = true
+              return false
+            }
+            return true
           })
         if (safeParts.length > 0) {
           node.setAttribute('srcset', safeParts.join(', '))
@@ -112,10 +134,16 @@ export function plainTextToSafeHtml(text: string): string {
   return `<p>${escapeHtml(text).replace(/\r?\n/g, '<br/>')}</p>`
 }
 
-export function sanitizeEmailHtml(rawHtml: string): string {
-  if (!rawHtml) return ''
+// With blockRemote, nothing in the result makes a network request when shown: web addresses
+// are removed from image attributes and CSS; attached (cid:) and inline images stay.
+export function sanitizeEmailHtml(
+  rawHtml: string,
+  { blockRemote = false } = {}
+): { html: string; remoteBlocked: boolean } {
+  if (!rawHtml) return { html: '', remoteBlocked: false }
   ensureHooks()
-  return DOMPurify.sanitize(rawHtml, {
+  remotePolicy = { block: blockRemote, blocked: false }
+  const html = DOMPurify.sanitize(rawHtml, {
     USE_PROFILES: { html: true },
     FORCE_BODY: true,
     ADD_TAGS: ['style'],
@@ -163,6 +191,9 @@ export function sanitizeEmailHtml(rawHtml: string): string {
     ALLOW_DATA_ATTR: false,
     ALLOWED_URI_REGEXP: EMAIL_ALLOWED_URI_REGEXP
   })
+  const remoteBlocked = remotePolicy.blocked
+  remotePolicy = { block: false, blocked: false }
+  return { html, remoteBlocked }
 }
 
 export function sanitizeComposerHtml(rawHtml: string): string {
