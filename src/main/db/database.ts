@@ -1902,7 +1902,7 @@ export class GlassmailDB {
         participants: (participantsOf.all(t.id) as { from_json: string; to_json: string; cc_json: string }[]).flatMap(
           (m) =>
             [JSON.parse(m.from_json), ...JSON.parse(m.to_json || '[]'), ...JSON.parse(m.cc_json || '[]')].map(
-              (a: { email?: string }) => a.email || ''
+              (a: { email?: string } | null) => a?.email || ''
             )
         )
       }))

@@ -983,7 +983,10 @@ try {
   }
 
   $mail = $outlook.CreateItem(0)
-  $mail.SendUsingAccount = $sendAs
+  # A plain assignment to SendUsingAccount is silently ignored when Outlook is driven from
+  # PowerShell, which leaves the default account as the sender. Setting the property through
+  # reflection is the form Outlook honors; the read-back below proves it took.
+  [void]$mail.GetType().InvokeMember('SendUsingAccount', [Reflection.BindingFlags]::SetProperty, $null, $mail, @($sendAs))
   if (([string]$mail.SendUsingAccount.SmtpAddress).ToLower() -ne $targetEmail) {
     throw 'Outlook did not accept this address as the sender. Nothing was sent.'
   }

@@ -7,9 +7,8 @@ import type { Account, SendEmailPayload } from '../src/shared/types'
 vi.mock('child_process', async (importOriginal) => {
   const actual = await importOriginal<typeof import('child_process')>()
   const fakeOutlook = [
-    "$script:fakeMail = New-Object psobject -Property @{ To = ''; CC = ''; BCC = ''; Subject = ''; HTMLBody = ''; SendUsingAccount = $null }",
-    "$script:fakeMail | Add-Member -MemberType ScriptMethod -Name Send -Value { throw 'fake-send-called' }",
-    "$script:fakeMail | Add-Member -MemberType ScriptMethod -Name Save -Value { throw 'fake-save-called' }",
+    "Add-Type -TypeDefinition 'public class FakeMailItem { public string To; public string CC; public string BCC; public string Subject; public string HTMLBody; public object SendUsingAccount { get; set; } public void Send() { throw new System.Exception(\"fake-send-called\"); } public void Save() { throw new System.Exception(\"fake-save-called\"); } }'",
+    '$script:fakeMail = New-Object FakeMailItem',
     '$outlook = New-Object psobject',
     '$outlook | Add-Member -MemberType ScriptMethod -Name CreateItem -Value { param($t) $script:fakeMail }',
     '$outlook | Add-Member -MemberType ScriptMethod -Name GetNamespace -Value { param($n) New-Object psobject -Property @{ Accounts = @(New-Object psobject -Property @{ SmtpAddress = $env:FAKE_OUTLOOK_ACCOUNT }) } }'
