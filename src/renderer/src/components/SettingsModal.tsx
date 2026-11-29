@@ -534,7 +534,8 @@ export const SettingsModal: React.FC = () => {
                           )}
                           <button
                             onClick={async () => {
-                              await window.glassmail.deleteAccount(a.id)
+                              const res = await window.glassmail.deleteAccount(a.id)
+                              if (!res.ok) return
                               await refreshAll()
                               showToast(`Removed ${a.email}`)
                             }}

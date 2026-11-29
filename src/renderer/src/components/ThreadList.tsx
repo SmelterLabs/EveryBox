@@ -92,7 +92,6 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
     setSearchIncludeTrash,
     setSearchScopeAccountId,
     openComposer,
-    openConfirm,
     toggleCheckThread,
     checkThreadRange,
     setCheckedThreads,
@@ -871,22 +870,15 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
             {(activeMailbox === 'trash' || activeMailbox === 'junk') && threads.length > 0 && (
               <button
                 type="button"
-                onClick={() => {
-                  const count = threads.length
-                  openConfirm({
-                    title: `Empty ${mailboxTitle}?`,
-                    description: `This will permanently delete ${count} conversation${count === 1 ? '' : 's'} in ${mailboxTitle}. This action cannot be undone.`,
-                    confirmLabel: `Empty ${mailboxTitle}`,
-                    danger: true,
-                    onConfirm: async () => {
-                      await window.glassmail.emptyFolder(
-                        activeMailbox,
-                        activeAccountIds.length ? activeAccountIds : undefined
-                      )
-                      await refreshAll()
-                      showToast(`Emptied ${mailboxTitle}`)
-                    }
-                  })
+                // The main process asks before anything is deleted
+                onClick={async () => {
+                  const res = await window.glassmail.emptyFolder(
+                    activeMailbox,
+                    activeAccountIds.length ? activeAccountIds : undefined
+                  )
+                  if (!res.ok) return
+                  await refreshAll()
+                  showToast(`Emptied ${mailboxTitle}`)
                 }}
                 className="shrink-0 rounded-md px-2.5 py-1 text-[11.5px] font-medium transition hover:opacity-85"
                 style={{ background: 'rgba(209, 52, 56, 0.12)', color: 'var(--danger)' }}
