@@ -39,6 +39,7 @@ import { SubscriptionsView } from '../SubscriptionsView'
 import { AssistantView } from '../AssistantView'
 import { TodayBrief } from '../TodayBrief'
 import { buildReplyComposerState } from '../../utils/replyHelper'
+import { useInstantRowHover } from '../../hooks/useInstantRowHover'
 import appIcon from '../../assets/icon.png'
 import type { Account, InboxCategory, MailboxId, Message, ThreadAISummary, ThreadSummary } from '../../../../shared/types'
 
@@ -315,6 +316,13 @@ export const OutlookClassicShell: React.FC<{
   useEffect(() => {
     setVisibleThreadIds(visibleThreadIds)
   }, [visibleThreadIds, setVisibleThreadIds])
+
+  const hoverLayoutKey = useMemo(() => visibleThreadIds.join(','), [visibleThreadIds])
+  const {
+    hoveredThreadId,
+    containerProps: listHoverContainerProps,
+    getRowHoverProps
+  } = useInstantRowHover(hoverLayoutKey)
 
   const handleSummarize = async () => {
     if (!selectedThread) return
@@ -1026,7 +1034,7 @@ export const OutlookClassicShell: React.FC<{
               </div>
 
               {/* Scrollable Message Rows */}
-              <div className="flex-1 overflow-y-auto">
+              <div className="flex-1 overflow-y-auto" {...listHoverContainerProps}>
                 {Object.keys(groupedThreads).length === 0 ? (
                   <div className="p-8 text-center text-[12.5px]" style={{ color: c.textMuted }}>
                     We didn&apos;t find anything to show here.
@@ -1063,9 +1071,12 @@ export const OutlookClassicShell: React.FC<{
                       {!isCollapsed && items.map((t) => {
                         const isSelected = selectedThreadId === t.id
                         const unread = !t.isRead
+                        const isHovered = hoveredThreadId === t.id
                         return (
                           <div
                             key={t.id}
+                            data-thread-id={t.id}
+                            {...getRowHoverProps(t.id)}
                             onClick={() => void selectThread(t.id)}
                             onDoubleClick={(e) => {
                               e.stopPropagation()
@@ -1109,7 +1120,11 @@ export const OutlookClassicShell: React.FC<{
                               </div>
 
                               <div className="flex shrink-0 items-center gap-1">
-                                <div className="hidden items-center gap-0.5 group-hover:flex">
+                                <div
+                                  onClick={(e) => e.stopPropagation()}
+                                  onDoubleClick={(e) => e.stopPropagation()}
+                                  className={`items-center gap-0.5 ${isHovered ? 'flex' : 'hidden group-hover:flex'}`}
+                                >
                                   <button
                                     onClick={(e) => {
                                       e.stopPropagation()
@@ -1146,7 +1161,7 @@ export const OutlookClassicShell: React.FC<{
                                   </button>
                                 </div>
                                 <span
-                                  className="text-[11px] group-hover:hidden"
+                                  className={`text-[11px] ${isHovered ? 'hidden' : 'group-hover:hidden'}`}
                                   style={{
                                     color: unread ? c.blue : c.textMuted,
                                     fontWeight: unread ? 600 : 400

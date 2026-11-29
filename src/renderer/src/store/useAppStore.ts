@@ -298,6 +298,7 @@ interface AppState {
 let toastTimer: number | null = null
 let refreshAllInFlight: Promise<void> | null = null
 let refreshAllPending = false
+const pendingRemovedThreadIds = new Set<string>()
 
 const SIDEBAR_TREE_STORAGE_KEY = 'everybox_sidebar_tree_v1'
 const RECENT_MOVED_FOLDERS_STORAGE_KEY = 'everybox_recent_moved_folders_v1'
@@ -540,8 +541,9 @@ export const useAppStore = create<AppState>((set, get) => ({
       // Top search searches All Accounts by default, or a single account when explicitly scoped in the search bar
       const searchAccountIds = searchScopeAccountId ? [searchScopeAccountId] : undefined
       const { parsed, threads } = await window.glassmail.searchMail(searchQuery, searchAccountIds, searchIncludeTrash)
-      set({ parsedSearch: parsed, threads })
-      void get().loadThreadAiMetaBatch(threads.map((t) => t.id))
+      const filtered = pendingRemovedThreadIds.size > 0 ? threads.filter((t) => !pendingRemovedThreadIds.has(t.id)) : threads
+      set({ parsedSearch: parsed, threads: filtered })
+      void get().loadThreadAiMetaBatch(filtered.map((t) => t.id))
       return
     }
 
@@ -565,8 +567,9 @@ export const useAppStore = create<AppState>((set, get) => ({
       category: activeMailbox === 'inbox' ? activeCategory : 'all',
       folderName: activeFolderName || undefined
     })
-    set({ threads, parsedSearch: null })
-    void get().loadThreadAiMetaBatch(threads.map((t) => t.id))
+    const filtered = pendingRemovedThreadIds.size > 0 ? threads.filter((t) => !pendingRemovedThreadIds.has(t.id)) : threads
+    set({ threads: filtered, parsedSearch: null })
+    void get().loadThreadAiMetaBatch(filtered.map((t) => t.id))
 
     // Keep selected thread fresh if open
     const selId = get().selectedThreadId
@@ -838,13 +841,30 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   archiveThreads: async (threadIds) => {
     if (!threadIds.length) return
-    const { threads, visibleThreadIds, selectedThreadId } = get()
+    const { threads, visibleThreadIds, selectedThreadId, activeMailbox } = get()
     const orderedIds = visibleThreadIds.length > 0 ? visibleThreadIds : threads.map((t) => t.id)
     const currentIdx = selectedThreadId ? orderedIds.indexOf(selectedThreadId) : -1
     const removedSet = new Set(threadIds)
     const remainingOrdered = orderedIds.filter((id) => !removedSet.has(id))
-    await window.glassmail.moveThreads(threadIds, 'archive', 'Archive')
-    set({ checkedThreadIds: [], lastCheckedThreadId: null })
+    const shouldOptimisticallyHide = activeMailbox !== 'archive'
+    if (shouldOptimisticallyHide) {
+      for (const id of threadIds) pendingRemovedThreadIds.add(id)
+      set((s) => ({
+        threads: s.threads.filter((t) => !removedSet.has(t.id)),
+        checkedThreadIds: [],
+        lastCheckedThreadId: null
+      }))
+    }
+    try {
+      await window.glassmail.moveThreads(threadIds, 'archive', 'Archive')
+    } finally {
+      if (shouldOptimisticallyHide) {
+        for (const id of threadIds) pendingRemovedThreadIds.delete(id)
+      }
+    }
+    if (!shouldOptimisticallyHide) {
+      set({ checkedThreadIds: [], lastCheckedThreadId: null })
+    }
     await get().refreshAll()
 
     // Auto-advance to next visible thread in visual order
@@ -860,7 +880,7 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   trashThreads: async (threadIds) => {
     if (!threadIds.length) return
-    const { threads, visibleThreadIds, selectedThreadId, activeMailbox } = get()
+    const { threads, visibleThreadIds, selectedThreadId, activeMailbox, searchQuery, searchIncludeTrash } = get()
     const orderedIds = visibleThreadIds.length > 0 ? visibleThreadIds : threads.map((t) => t.id)
     const currentIdx = selectedThreadId ? orderedIds.indexOf(selectedThreadId) : -1
     const removedSet = new Set(threadIds)
@@ -868,10 +888,32 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (activeMailbox === 'trash') {
       // Asked about in a native dialog; nothing changes when it is declined
       if (!(await window.glassmail.deleteThreadsPermanently(threadIds)).ok) return
+      set((s) => ({
+        threads: s.threads.filter((t) => !removedSet.has(t.id)),
+        checkedThreadIds: [],
+        lastCheckedThreadId: null
+      }))
     } else {
-      await window.glassmail.moveThreads(threadIds, 'trash', 'Trash')
+      const shouldOptimisticallyHide = !(searchQuery.trim() && searchIncludeTrash)
+      if (shouldOptimisticallyHide) {
+        for (const id of threadIds) pendingRemovedThreadIds.add(id)
+        set((s) => ({
+          threads: s.threads.filter((t) => !removedSet.has(t.id)),
+          checkedThreadIds: [],
+          lastCheckedThreadId: null
+        }))
+      }
+      try {
+        await window.glassmail.moveThreads(threadIds, 'trash', 'Trash')
+      } finally {
+        if (shouldOptimisticallyHide) {
+          for (const id of threadIds) pendingRemovedThreadIds.delete(id)
+        }
+      }
+      if (!shouldOptimisticallyHide) {
+        set({ checkedThreadIds: [], lastCheckedThreadId: null })
+      }
     }
-    set({ checkedThreadIds: [], lastCheckedThreadId: null })
     await get().refreshAll()
 
     if (selectedThreadId && removedSet.has(selectedThreadId)) {
@@ -892,8 +934,27 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   snoozeThreads: async (threadIds, untilMs, label) => {
     if (!threadIds.length) return
-    await window.glassmail.snoozeThreads(threadIds, untilMs)
-    set({ checkedThreadIds: [], lastCheckedThreadId: null })
+    const { activeMailbox } = get()
+    const removedSet = new Set(threadIds)
+    const shouldOptimisticallyHide = activeMailbox !== 'snoozed'
+    if (shouldOptimisticallyHide) {
+      for (const id of threadIds) pendingRemovedThreadIds.add(id)
+      set((s) => ({
+        threads: s.threads.filter((t) => !removedSet.has(t.id)),
+        checkedThreadIds: [],
+        lastCheckedThreadId: null
+      }))
+    }
+    try {
+      await window.glassmail.snoozeThreads(threadIds, untilMs)
+    } finally {
+      if (shouldOptimisticallyHide) {
+        for (const id of threadIds) pendingRemovedThreadIds.delete(id)
+      }
+    }
+    if (!shouldOptimisticallyHide) {
+      set({ checkedThreadIds: [], lastCheckedThreadId: null })
+    }
     if (get().selectedThreadId && threadIds.includes(get().selectedThreadId!)) {
       set({ selectedThreadId: null, selectedThread: null })
     }
