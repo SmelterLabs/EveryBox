@@ -328,6 +328,23 @@ export default function SettingsScreen() {
               )}
             </Pressable>
           )}
+          <Pressable
+            onPress={() => {
+              void Haptics.selectionAsync()
+              router.push('/pair-desktop')
+            }}
+            style={[
+              styles.presetRow,
+              { backgroundColor: theme.bgElevated, borderColor: theme.accent }
+            ]}
+          >
+            <Text style={[styles.presetName, { color: theme.accentText }]}>
+              Pair with EveryBox Desktop (Classic Outlook / Corporate)
+            </Text>
+            <Text style={[styles.presetHint, { color: theme.textMuted }]}>
+              Sync IT-restricted corporate Outlook and Desktop accounts (mail + calendar) over Wi-Fi or VPN.
+            </Text>
+          </Pressable>
           {featuredPresets.map((preset) => (
             <Pressable
               key={preset.id}

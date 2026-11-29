@@ -36,6 +36,7 @@ import {
 import { acceptHabitSuggestion, dismissHabitSuggestion, recordUserHabitAction } from './ai/habits'
 import { parseNaturalLanguageSearch } from './ai/nl-search'
 import { checkForAppUpdates } from './updater'
+import { CompanionBridge } from './companion/bridge'
 import type {
   Account,
   AppSettings,
@@ -69,6 +70,7 @@ let secrets: SecretStore
 let syncManager: SyncManager
 let calendarManager: CalendarManager
 let triageWorker: TriageWorker
+let companionBridge: CompanionBridge
 
 // Prevent transient network/socket errors (e.g. IMAP TLS ECONNRESET) from popping up
 // Electron's blocking native modal dialog and freezing the main process.
@@ -1773,6 +1775,12 @@ function registerIpc(): void {
   // ---- App Version & Updates ----
   ipcMain.handle('app:getVersion', () => app.getVersion())
   ipcMain.handle('app:checkForUpdates', () => checkForAppUpdates(app.getVersion()))
+
+  // Desktop Companion Bridge (Mobile Pairing)
+  ipcMain.handle('companion:status', () => companionBridge.getStatus())
+  ipcMain.handle('companion:set-enabled', (_, enabled: boolean) => companionBridge.setEnabled(Boolean(enabled)))
+  ipcMain.handle('companion:generate-code', () => companionBridge.generatePairingCode())
+  ipcMain.handle('companion:revoke-tokens', () => companionBridge.revokeTokens())
 }
 
 if (process.platform === 'win32') {
@@ -1830,10 +1838,12 @@ app.whenReady().then(() => {
   syncManager = new SyncManager(db, secrets, broadcastDataUpdated)
   calendarManager = new CalendarManager(db, secrets)
   triageWorker = new TriageWorker(db, secrets, broadcastDataUpdated)
+  companionBridge = new CompanionBridge(db, secrets, syncManager, broadcastDataUpdated)
   syncManager.setOnThreadsSynced((threadIds) => triageWorker.enqueueThreads(threadIds))
 
   registerIpc()
   createWindow()
+  companionBridge.startIfEnabled()
   syncManager.startBackgroundLoop()
   // Triage recent inbox & sent threads shortly after startup
   setTimeout(() => {
@@ -1866,6 +1876,7 @@ app.whenReady().then(() => {
 })
 
 app.on('window-all-closed', () => {
+  companionBridge?.stop()
   triageWorker?.stop()
   syncManager?.stop()
   if (process.platform !== 'darwin') app.quit()

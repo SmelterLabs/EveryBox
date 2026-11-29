@@ -21,11 +21,17 @@ import {
   markQueueItemRetry,
   pruneExpiredMutationGuards,
   updateAccountSyncMeta,
+  upsertCalendarEvents,
   upsertSyncedThreadsAndMessages,
   type StoredAccount,
   type StoredMessageRecord,
   type StoredThreadRecord
 } from '../db/mobileDatabase'
+import {
+  applyCompanionMutation,
+  sendCompanionMessage,
+  syncCompanionAccount
+} from './companionClient'
 import {
   applyGmailMutation,
   sendGmailMessage,
@@ -146,6 +152,20 @@ async function drainOfflineQueue(account: StoredAccount): Promise<void> {
             subject: payload.subject,
             bodyText: payload.bodyText
           })
+        } else if (account.provider === 'companion') {
+          if (account.imapHost && account.username) {
+            await sendCompanionMessage({
+              mobileAccountId: account.id,
+              baseUrl: account.imapHost,
+              desktopAccountId: account.username,
+              to: payload.to,
+              cc: payload.cc,
+              bcc: payload.bcc,
+              subject: payload.subject,
+              bodyText: payload.bodyText,
+              inReplyTo: payload.inReplyTo
+            })
+          }
         } else {
           await sendImapMessage(buildNativeConfig(account), {
             fromName: account.name,
@@ -172,6 +192,15 @@ async function drainOfflineQueue(account: StoredAccount): Promise<void> {
           } else if (account.provider === 'microsoft') {
             if (t.remoteId) {
               await applyMicrosoftMutation(account.id, item.action, t.remoteId)
+            }
+          } else if (account.provider === 'companion') {
+            if (t.remoteId && account.imapHost) {
+              await applyCompanionMutation({
+                mobileAccountId: account.id,
+                baseUrl: account.imapHost,
+                desktopThreadId: t.remoteId,
+                action: item.action
+              })
             }
           } else if (t.uid && t.folderPath) {
             const targetFolder =
@@ -353,6 +382,31 @@ export async function syncSingleAccount(account: StoredAccount): Promise<{ synce
         lastSyncAt: Date.now(),
         lastError: null,
         graphDeltaLinksJson: res.deltaLink ? JSON.stringify({ inbox: res.deltaLink }) : null,
+        syncBackoffUntil: null
+      })
+      await notifyNewUnreadThreads(account, previousThreadIds, threads)
+      return { syncedCount: messages.length }
+    }
+
+    if (account.provider === 'companion') {
+      if (!account.imapHost || !account.username) return { syncedCount: 0 }
+      const res = await syncCompanionAccount({
+        mobileAccountId: account.id,
+        accountEmail: account.email,
+        baseUrl: account.imapHost,
+        desktopAccountId: account.username
+      })
+      const { threads, messages } = buildRecordsFromNormalized(account, res.messages)
+      if (threads.length > 0 || messages.length > 0) {
+        upsertSyncedThreadsAndMessages(threads, messages)
+      }
+      if (res.calendarEvents.length > 0) {
+        upsertCalendarEvents(res.calendarEvents)
+      }
+      updateAccountSyncMeta(account.id, {
+        syncStatus: 'idle',
+        lastSyncAt: Date.now(),
+        lastError: null,
         syncBackoffUntil: null
       })
       await notifyNewUnreadThreads(account, previousThreadIds, threads)
