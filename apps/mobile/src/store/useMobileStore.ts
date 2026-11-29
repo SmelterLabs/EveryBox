@@ -47,6 +47,10 @@ import {
 } from '../db/mobileDatabase'
 import { createRemoteOrLocalEvent, syncAllCalendars } from '../sync/calendarSync'
 import {
+  DEFAULT_AI_CONFIG,
+  type MobileAiConfig
+} from '../ai/mobileAi'
+import {
   secretKeyForAccount,
   syncAllAccounts,
   syncSingleAccount
@@ -88,6 +92,7 @@ interface MobileAppState {
   themeId: ThemeId
   rowStyle: AccountRowStyle
   backgroundSyncEnabled: boolean
+  aiConfig: MobileAiConfig
   focusAccountId: string | 'all'
   category: InboxCategory
   accounts: Account[]
@@ -99,9 +104,12 @@ interface MobileAppState {
 
   initApp: () => void
   reloadFromDb: () => void
+  enterDemoMode: () => void
+  exitDemoMode: () => void
   setThemeId: (id: ThemeId) => void
   setRowStyle: (style: AccountRowStyle) => void
   setBackgroundSyncEnabled: (enabled: boolean) => void
+  setAiConfig: (patch: Partial<MobileAiConfig>) => void
   selectFocusAccount: (id: string | 'all') => void
   setCategory: (category: InboxCategory) => void
   connectImapAccount: (input: ConnectImapInput) => Promise<void>
@@ -179,15 +187,16 @@ function syncWorkManagerSchedule(enabled: boolean, accounts: StoredAccount[]): v
 
 export const useMobileStore = create<MobileAppState>((set, get) => ({
   initialized: false,
-  isDemoMode: true,
+  isDemoMode: false,
   themeId: 'dark',
   rowStyle: 'gradient',
   backgroundSyncEnabled: true,
+  aiConfig: DEFAULT_AI_CONFIG,
   focusAccountId: 'all',
   category: 'all',
-  accounts: DEMO_ACCOUNTS,
-  threads: DEMO_THREADS,
-  calendarEvents: DEMO_CALENDAR_EVENTS,
+  accounts: [],
+  threads: [],
+  calendarEvents: [],
   calendarFeeds: [],
   isSyncing: false,
   toast: null,
@@ -199,6 +208,13 @@ export const useMobileStore = create<MobileAppState>((set, get) => ({
       const prefs = loadSavedPreferences()
       const bgPref = getKvSetting('backgroundSyncEnabled')
       const bgEnabled = bgPref === null ? true : bgPref === '1'
+      let aiConfig: MobileAiConfig = DEFAULT_AI_CONFIG
+      const rawAi = getKvSetting('aiConfig')
+      if (rawAi) {
+        try {
+          aiConfig = { ...DEFAULT_AI_CONFIG, ...(JSON.parse(rawAi) as Partial<MobileAiConfig>) }
+        } catch {}
+      }
       const storedAccounts = listAccounts()
       const feeds = listCalendarFeeds()
       if (storedAccounts.length > 0) {
@@ -211,6 +227,7 @@ export const useMobileStore = create<MobileAppState>((set, get) => ({
           themeId: prefs.themeId,
           rowStyle: prefs.rowStyle,
           backgroundSyncEnabled: bgEnabled,
+          aiConfig,
           accounts: storedAccounts,
           threads: storedThreads,
           calendarEvents: storedEvents,
@@ -220,19 +237,40 @@ export const useMobileStore = create<MobileAppState>((set, get) => ({
       } else {
         set({
           initialized: true,
-          isDemoMode: true,
+          isDemoMode: false,
           themeId: prefs.themeId,
           rowStyle: prefs.rowStyle,
           backgroundSyncEnabled: bgEnabled,
-          accounts: DEMO_ACCOUNTS,
-          threads: DEMO_THREADS,
-          calendarEvents: DEMO_CALENDAR_EVENTS,
+          aiConfig,
+          accounts: [],
+          threads: [],
+          calendarEvents: [],
           calendarFeeds: feeds
         })
       }
     } catch {
       set({ initialized: true })
     }
+  },
+
+  enterDemoMode: () => {
+    set({
+      isDemoMode: true,
+      focusAccountId: 'all',
+      accounts: DEMO_ACCOUNTS,
+      threads: DEMO_THREADS,
+      calendarEvents: DEMO_CALENDAR_EVENTS
+    })
+  },
+
+  exitDemoMode: () => {
+    set({
+      isDemoMode: false,
+      focusAccountId: 'all',
+      accounts: [],
+      threads: [],
+      calendarEvents: []
+    })
   },
 
   reloadFromDb: () => {
@@ -258,16 +296,26 @@ export const useMobileStore = create<MobileAppState>((set, get) => ({
       } else {
         syncWorkManagerSchedule(false, [])
         set({
-          isDemoMode: true,
+          isDemoMode: false,
           focusAccountId: 'all',
-          accounts: DEMO_ACCOUNTS,
-          threads: DEMO_THREADS,
-          calendarEvents: DEMO_CALENDAR_EVENTS,
+          accounts: [],
+          threads: [],
+          calendarEvents: [],
           calendarFeeds: feeds
         })
       }
     } catch {
       // Ignore DB reload errors
+    }
+  },
+
+  setAiConfig: (patch) => {
+    const next = { ...get().aiConfig, ...patch }
+    set({ aiConfig: next })
+    try {
+      setKvSetting('aiConfig', JSON.stringify(next))
+    } catch {
+      // Ignore persistence error
     }
   },
 
