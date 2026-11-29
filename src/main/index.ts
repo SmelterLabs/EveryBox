@@ -1,13 +1,15 @@
 import { app, BrowserWindow, clipboard, dialog, ipcMain, nativeImage, Notification, session, shell } from 'electron'
-import { basename, extname, join, resolve, sep } from 'path'
+import { basename, dirname, extname, join, resolve, sep } from 'path'
 import { tmpdir } from 'os'
-import { copyFile, mkdir, readFile, realpath, stat, writeFile } from 'fs/promises'
+import { constants } from 'fs'
+import { copyFile, mkdir, readFile, realpath, rm, stat, writeFile } from 'fs/promises'
 import { randomUUID } from 'crypto'
 import { GlassmailDB } from './db/database'
 import { seedDemoDataIfEmpty } from './db/seed'
 import { GOOGLE_OAUTH_SECRET_KEY, SecretStore, getGoogleOAuthClientSecret } from './security/secrets'
 import { isAppRendererFile, isAppRendererUrl } from './security/navigation'
 import { newCredentialDestinations, newRemoteAiHosts, parseSendEmailPayload } from './security/ipc-input'
+import { OPENS_DIRECTLY, attachmentCacheKey, sanitizeAttachmentFilename } from './security/attachments'
 import { getAuthorizedGoogleClient, runGoogleOAuthLoopback } from './mail/gmail-oauth'
 import { fetchGmailAttachment } from './mail/gmail-sync'
 import { fetchImapAttachment, testImapConnection } from './mail/imap-sync'
@@ -89,40 +91,10 @@ const ALLOWED_FOLDER_ROLES = new Set<Folder['role']>([
   'junk',
   'custom'
 ])
-const DANGEROUS_ATTACHMENT_EXTENSIONS = new Set([
-  '.exe',
-  '.msi',
-  '.bat',
-  '.cmd',
-  '.ps1',
-  '.vbs',
-  '.vbe',
-  '.js',
-  '.jse',
-  '.wsf',
-  '.wsh',
-  '.hta',
-  '.lnk',
-  '.scr',
-  '.com',
-  '.pif',
-  '.cpl',
-  '.reg',
-  '.iso',
-  '.img',
-  '.vhd',
-  '.vhdx',
-  '.chm',
-  '.jar',
-  '.html',
-  '.htm',
-  '.svg',
-  '.msc',
-  '.inf',
-  '.scf'
-])
-const WINDOWS_RESERVED_FILENAME = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i
 const ATTACHMENT_CACHE_DIR = join(tmpdir(), 'everybox-attachments')
+// Cached attachments last only for the session that fetched them. A file still open in another
+// program cannot be removed now and goes at a later start.
+void rm(ATTACHMENT_CACHE_DIR, { recursive: true, force: true }).catch(() => undefined)
 // Main-process allowlist of canonical local file paths explicitly chosen via OS file dialogs
 const authorizedLocalAttachmentPaths = new Set<string>()
 
@@ -143,31 +115,20 @@ async function safeOpenExternal(rawUrl: unknown): Promise<{ ok: boolean; error?:
   return { ok: true }
 }
 
-function sanitizeAttachmentFilename(raw: string | undefined): string {
-  const base = basename(String(raw || 'attachment'))
-    // Strip control chars and Unicode BiDi override characters (e.g. RLO U+202E)
-    .replace(/[\u0000-\u001F\u007F\u200E\u200F\u202A-\u202E\u2066-\u2069]/g, '')
-    .replace(/[<>:"/\\|?*]/g, '_')
-    .replace(/[. ]+$/g, '')
-    .trim()
-  let cleaned = !base || base === '.' || base === '..' ? 'attachment' : base
-  if (WINDOWS_RESERVED_FILENAME.test(cleaned)) {
-    cleaned = `_${cleaned}`
-  }
-  if (cleaned.length > 180) {
-    const ext = extname(cleaned).slice(0, 20)
-    cleaned = cleaned.slice(0, 180 - ext.length) + ext
-  }
-  return cleaned
-}
+const MARK_OF_THE_WEB = '[ZoneTransfer]\r\nZoneId=3\r\n'
 
-async function applyMarkOfTheWeb(filePath: string): Promise<void> {
-  if (process.platform !== 'win32') return
-  try {
-    await writeFile(`${filePath}:Zone.Identifier`, '[ZoneTransfer]\r\nZoneId=3\r\n', 'utf8')
-  } catch {
-    // Non-NTFS filesystems may not support Alternate Data Streams; ignore gracefully
-  }
+// Marks a file as downloaded from the internet so Windows and Office treat it with care, and
+// reports whether the mark is really there: some file systems (FAT, exFAT, some network shares)
+// cannot hold it.
+async function applyMarkOfTheWeb(filePath: string): Promise<boolean> {
+  if (process.platform !== 'win32') return true
+  const stream = `${filePath}:Zone.Identifier`
+  return writeFile(stream, MARK_OF_THE_WEB, 'utf8')
+    .then(() => readFile(stream, 'utf8'))
+    .then(
+      (written) => written === MARK_OF_THE_WEB,
+      () => false
+    )
 }
 
 async function isAuthorizedAttachmentPath(candidate: string): Promise<string | null> {
@@ -1138,90 +1099,81 @@ function registerIpc(): void {
 
   const resolveAttachmentToCache = async (
     input: AttachmentLookupInput
-  ): Promise<{ ok: true; filePath: string; safeName: string } | { ok: false; error: string }> => {
+  ): Promise<{ ok: true; filePath: string; safeName: string; marked: boolean } | { ok: false; error: string }> => {
     const safeName = sanitizeAttachmentFilename(input.filename)
     if (input.localPath) {
       const allowedPath = await isAuthorizedAttachmentPath(input.localPath)
       if (!allowedPath) {
         return { ok: false, error: 'Blocked access to unauthorized local attachment path.' }
       }
-      return { ok: true, filePath: allowedPath, safeName }
+      // A file the person picked in a file dialog is their own, not email content
+      const marked = authorizedLocalAttachmentPaths.has(allowedPath) || (await applyMarkOfTheWeb(allowedPath))
+      return { ok: true, filePath: allowedPath, safeName, marked }
     }
     const account = db.getAccount(input.accountId)
     if (!account) return { ok: false, error: 'Account not found.' }
 
-    const dir = ATTACHMENT_CACHE_DIR
-    await mkdir(dir, { recursive: true })
-    const cacheTag = (input.remoteAttachmentId || input.remoteMessageId || randomUUID())
-      .slice(0, 12)
-      .replace(/[^a-zA-Z0-9_-]/g, '')
-    const dest = join(dir, `${cacheTag}-${safeName}`)
+    // The folder is a hex digest and the sanitized name has no separators, so neither leaves the cache
+    const dest = join(ATTACHMENT_CACHE_DIR, attachmentCacheKey({ ...input, filename: safeName }), safeName) // nosemgrep: javascript.lang.security.audit.path-traversal.path-join-resolve-traversal.path-join-resolve-traversal
+    await mkdir(dirname(dest), { recursive: true })
 
-    // Reuse cached download if already fetched earlier this session
-    try {
-      const existing = await stat(dest)
-      if (existing.size > 0) {
-        return { ok: true, filePath: dest, safeName }
+    const cached = await stat(dest).then(
+      (info) => info.size > 0,
+      () => false
+    )
+    if (!cached) {
+      if (account.provider === 'gmail' && input.remoteMessageId && input.remoteAttachmentId) {
+        const settings = db.getSettings()
+        const auth = getAuthorizedGoogleClient(
+          account.id,
+          settings.googleOAuthClientId || '',
+          getGoogleOAuthClientSecret(settings, secrets),
+          secrets
+        )
+        if (!auth) return { ok: false, error: 'Gmail authorization missing.' }
+        const buf = await fetchGmailAttachment(auth, input.remoteMessageId, input.remoteAttachmentId)
+        if (buf.length === 0) return { ok: false, error: 'Attachment was empty.' }
+        await writeFile(dest, buf)
+      } else if (account.provider === 'imap' && input.remoteMessageId) {
+        const uid = Number(input.remoteMessageId)
+        const buf = await fetchImapAttachment(account, secrets, {
+          uid,
+          folderRole: input.folderRole || 'inbox',
+          folderName: input.folderName,
+          filename: input.filename
+        })
+        if (!buf || buf.length === 0) {
+          return { ok: false, error: 'Could not download attachment from IMAP server.' }
+        }
+        await writeFile(dest, buf)
+      } else if (account.provider === 'outlook-local' && input.remoteMessageId) {
+        const res = await saveOutlookComAttachment(input.remoteMessageId, input.filename, dest)
+        if (!res.ok) return { ok: false, error: res.error || 'Could not export attachment from Outlook.' }
+      } else {
+        return { ok: false, error: 'Attachment could not be resolved for this message.' }
       }
-    } catch {
-      // not cached yet
     }
-
-    if (account.provider === 'gmail' && input.remoteMessageId && input.remoteAttachmentId) {
-      const settings = db.getSettings()
-      const auth = getAuthorizedGoogleClient(
-        account.id,
-        settings.googleOAuthClientId || '',
-        getGoogleOAuthClientSecret(settings, secrets),
-        secrets
-      )
-      if (!auth) return { ok: false, error: 'Gmail authorization missing.' }
-      const buf = await fetchGmailAttachment(auth, input.remoteMessageId, input.remoteAttachmentId)
-      if (buf.length === 0) return { ok: false, error: 'Attachment was empty.' }
-      await writeFile(dest, buf)
-      await applyMarkOfTheWeb(dest)
-      return { ok: true, filePath: dest, safeName }
-    }
-
-    if (account.provider === 'imap' && input.remoteMessageId) {
-      const uid = Number(input.remoteMessageId)
-      const buf = await fetchImapAttachment(account, secrets, {
-        uid,
-        folderRole: input.folderRole || 'inbox',
-        folderName: input.folderName,
-        filename: input.filename
-      })
-      if (!buf || buf.length === 0) {
-        return { ok: false, error: 'Could not download attachment from IMAP server.' }
-      }
-      await writeFile(dest, buf)
-      await applyMarkOfTheWeb(dest)
-      return { ok: true, filePath: dest, safeName }
-    }
-
-    if (account.provider === 'outlook-local' && input.remoteMessageId) {
-      const res = await saveOutlookComAttachment(input.remoteMessageId, input.filename, dest)
-      if (!res.ok) return { ok: false, error: res.error || 'Could not export attachment from Outlook.' }
-      await applyMarkOfTheWeb(dest)
-      return { ok: true, filePath: dest, safeName }
-    }
-
-    return { ok: false, error: 'Attachment could not be resolved for this message.' }
+    return { ok: true, filePath: dest, safeName, marked: await applyMarkOfTheWeb(dest) }
   }
 
-  const pickUniqueDestPath = async (dir: string, safeName: string): Promise<string> => {
+  // Copies into dir under the first free name ("name", "name (1)", ...). COPYFILE_EXCL creates
+  // and claims the name in one step, so a file that appears in the meantime is never overwritten.
+  const copyToFreeName = async (source: string, dir: string, safeName: string): Promise<string> => {
     const ext = extname(safeName)
     const stem = ext ? safeName.slice(0, -ext.length) : safeName
-    let candidate = join(dir, safeName)
-    for (let n = 1; n <= 999; n++) {
-      try {
-        await stat(candidate)
-        candidate = join(dir, `${stem} (${n})${ext}`)
-      } catch {
-        return candidate
-      }
+    for (let n = 0; n < 1000; n++) {
+      // dir is Downloads or a folder the person chose; the sanitized name has no separators
+      const target = join(dir, n === 0 ? safeName : `${stem} (${n})${ext}`) // nosemgrep: javascript.lang.security.audit.path-traversal.path-join-resolve-traversal.path-join-resolve-traversal
+      const copied = await copyFile(source, target, constants.COPYFILE_EXCL).then(
+        () => true,
+        (err: NodeJS.ErrnoException) => {
+          if (err.code === 'EEXIST') return false
+          throw err
+        }
+      )
+      if (copied) return target
     }
-    return join(dir, `${stem}-${Date.now()}${ext}`)
+    throw new Error(`No free file name for ${safeName}.`)
   }
 
   ipcMain.handle(
@@ -1232,11 +1184,13 @@ function registerIpc(): void {
         if (!resolved.ok) return resolved
         // Judge the file that will actually open, not the name the page supplied for it
         const ext = extname(resolved.filePath).toLowerCase()
-        if (DANGEROUS_ATTACHMENT_EXTENSIONS.has(ext)) {
+        if (!OPENS_DIRECTLY.has(ext) || !resolved.marked) {
           shell.showItemInFolder(resolved.filePath)
           return {
             ok: false,
-            error: `Blocked direct execution of potentially dangerous file type (${ext}). Revealed in folder instead.`
+            error: resolved.marked
+              ? `Files of type ${ext || '(none)'} are not opened directly from email. Shown in its folder instead.`
+              : 'Windows could not mark this file as downloaded from the internet, so it was not opened. Shown in its folder instead.'
           }
         }
         const err = await shell.openPath(resolved.filePath)
@@ -1258,8 +1212,7 @@ function registerIpc(): void {
         if (!resolved.ok) return resolved
         const downloadsDir = app.getPath('downloads')
         await mkdir(downloadsDir, { recursive: true })
-        const target = await pickUniqueDestPath(downloadsDir, resolved.safeName)
-        await copyFile(resolved.filePath, target)
+        const target = await copyToFreeName(resolved.filePath, downloadsDir, resolved.safeName)
         await applyMarkOfTheWeb(target)
         if (input.revealInFolder) {
           shell.showItemInFolder(target)
@@ -1328,8 +1281,7 @@ function registerIpc(): void {
         for (const item of inputs) {
           const resolved = await resolveAttachmentToCache(item)
           if (resolved.ok) {
-            const target = await pickUniqueDestPath(folderPath, resolved.safeName)
-            await copyFile(resolved.filePath, target)
+            const target = await copyToFreeName(resolved.filePath, folderPath, resolved.safeName)
             await applyMarkOfTheWeb(target)
             savedCount++
           }
