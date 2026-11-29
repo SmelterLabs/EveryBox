@@ -419,6 +419,30 @@ export function upsertAccount(account: StoredAccount): void {
   )
 }
 
+export function updateAccountAppearance(
+  accountId: string,
+  patch: { name?: string; color?: string; icon?: AccountIconId }
+): void {
+  const db = getMobileDb()
+  const sets: string[] = []
+  const params: Array<string | number | null> = []
+  if (patch.name !== undefined && patch.name.trim().length > 0) {
+    sets.push('name = ?')
+    params.push(patch.name.trim())
+  }
+  if (patch.color !== undefined) {
+    sets.push('color = ?')
+    params.push(patch.color)
+  }
+  if (patch.icon !== undefined) {
+    sets.push('icon = ?')
+    params.push(patch.icon)
+  }
+  if (sets.length === 0) return
+  params.push(accountId)
+  db.runSync(`UPDATE accounts SET ${sets.join(', ')} WHERE id = ?;`, params)
+}
+
 export function deleteAccountById(accountId: string): void {
   const db = getMobileDb()
   db.withTransactionSync(() => {

@@ -41,6 +41,7 @@ import {
   loadThreadsForUi,
   openMobileDb,
   setKvSetting,
+  updateAccountAppearance as dbUpdateAccountAppearance,
   upsertAccount,
   upsertCalendarFeed,
   type StoredAccount,
@@ -125,6 +126,10 @@ interface MobileAppState {
     token: string
     accounts: CompanionDesktopAccount[]
   }) => Promise<void>
+  updateAccountAppearance: (
+    accountId: string,
+    patch: { name?: string; color?: string; icon?: AccountIconId }
+  ) => void
   removeAccount: (accountId: string) => Promise<void>
   createCalendarEvent: (opts: {
     accountId?: string
@@ -563,6 +568,26 @@ export const useMobileStore = create<MobileAppState>((set, get) => ({
     } finally {
       set({ isSyncing: false })
     }
+  },
+
+  updateAccountAppearance: (accountId, patch) => {
+    if (get().isDemoMode) {
+      set((state) => ({
+        accounts: state.accounts.map((a) =>
+          a.id === accountId
+            ? {
+                ...a,
+                name: patch.name?.trim() || a.name,
+                color: patch.color ?? a.color,
+                icon: patch.icon ?? a.icon
+              }
+            : a
+        )
+      }))
+      return
+    }
+    dbUpdateAccountAppearance(accountId, patch)
+    get().reloadFromDb()
   },
 
   removeAccount: async (accountId) => {
