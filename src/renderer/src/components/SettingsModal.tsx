@@ -1480,6 +1480,11 @@ export const SettingsModal: React.FC = () => {
                       className="space-y-2 rounded-xl border p-4"
                       style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
                     >
+                      <p className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                        This tool can run commands and read files on this PC, and EveryBox cannot switch that off. It
+                        is only used when you ask for a summary or a draft, never on mail that just arrives. Avoid
+                        using it on mail from senders you do not trust.
+                      </p>
                       <div className="flex items-center justify-between">
                         <label className="text-[12.5px] font-semibold">Codex CLI Model (Discovered)</label>
                         <span className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
@@ -1515,6 +1520,11 @@ export const SettingsModal: React.FC = () => {
                       className="space-y-2 rounded-xl border p-4"
                       style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
                     >
+                      <p className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                        This tool can run commands and read files on this PC, and EveryBox cannot switch that off. It
+                        is only used when you ask for a summary or a draft, never on mail that just arrives. Avoid
+                        using it on mail from senders you do not trust.
+                      </p>
                       <div className="flex items-center justify-between">
                         <label className="text-[12.5px] font-semibold">Antigravity / Gemini Model (Discovered)</label>
                         <span className="text-[11px]" style={{ color: 'var(--text-muted)' }}>

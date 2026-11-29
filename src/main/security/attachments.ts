@@ -30,6 +30,10 @@ export const OPENS_DIRECTLY: ReadonlySet<string> = new Set([
   '.docx',
   '.xlsx',
   '.pptx',
+  // Older Office formats: Office opens a file that carries the download mark in Protected View
+  '.doc',
+  '.xls',
+  '.ppt',
   '.png',
   '.jpg',
   '.jpeg',
