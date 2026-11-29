@@ -4,7 +4,7 @@ import { sanitizeEmailHtml } from '../src/renderer/src/utils/sanitizeHtml'
 
 function parse(html: string): HTMLElement {
   const root = document.createElement('div')
-  root.innerHTML = sanitizeEmailHtml(html)
+  root.innerHTML = sanitizeEmailHtml(html).html
   return root
 }
 
@@ -70,7 +70,7 @@ describe('sanitizeEmailHtml: image maps', () => {
 })
 
 describe('sanitizeEmailHtml: CSS addresses', () => {
-  const styleOf = (html: string): string => sanitizeEmailHtml(html)
+  const styleOf = (html: string): string => sanitizeEmailHtml(html).html
 
   it.each([
     ['scheme-relative', 'url(//fileserver/share/a.png)'],
@@ -100,20 +100,20 @@ describe('sanitizeEmailHtml: CSS addresses', () => {
     ['cross-fade with a bare string', 'background:cross-fade("//fileserver/s/a.png", "//fileserver/s/b.png")']
   ])('neutralizes %s', (_label, declaration) => {
     for (const html of [`<div style='${declaration}'>x</div>`, `<style>p{${declaration}}</style><p>x</p>`]) {
-      const out = sanitizeEmailHtml(html)
+      const out = sanitizeEmailHtml(html).html
       expect(out).not.toContain('\\')
       expect(out).not.toMatch(/url\(\s*['"]?\s*\/|image-set\s*\(|cross-fade\s*\(/i)
     }
   })
 
   it('removes an @import written with escapes or with a bare string', () => {
-    const out = sanitizeEmailHtml('<style>@\\69mport "//fileserver/s/a.css"; @import "//fileserver/s/b.css"; p{color:red}</style><p>x</p>')
+    const out = sanitizeEmailHtml('<style>@\\69mport "//fileserver/s/a.css"; @import "//fileserver/s/b.css"; p{color:red}</style><p>x</p>').html
     expect(out).not.toContain('fileserver')
     expect(out).toContain('color:red')
   })
 
   it('neutralizes a font source that is not a web address', () => {
-    const out = sanitizeEmailHtml('<style>@font-face{font-family:x;src:u\\rl(//fileserver/s/f.woff)}</style><p>x</p>')
+    const out = sanitizeEmailHtml('<style>@font-face{font-family:x;src:u\\rl(//fileserver/s/f.woff)}</style><p>x</p>').html
     expect(out).toContain('url(blocked://fileserver')
   })
 
@@ -139,5 +139,61 @@ describe('sanitizeEmailHtml: active content', () => {
     )
     expect(root.querySelector('script, form, input, iframe')).toBeNull()
     expect(root.querySelector('img')?.hasAttribute('onerror')).toBe(false)
+  })
+})
+
+describe('sanitizeEmailHtml: remote content', () => {
+  const blocked = (html: string) => sanitizeEmailHtml(html, { blockRemote: true })
+
+  it.each([
+    ['image source', '<img src="https://example.com/a.png">'],
+    ['plain http image source', '<img src="http://example.com/a.png">'],
+    ['image source set', '<img srcset="https://example.com/a.png 1x, https://example.com/b.png 2x">'],
+    ['table background', '<table><tr><td background="https://example.com/a.png">x</td></tr></table>'],
+    ['style attribute url()', '<div style="background:url(https://example.com/a.png)">x</div>'],
+    ['quoted style attribute url()', `<div style='background-image:url("http://example.com/a.png")'>x</div>`],
+    ['escaped url() in a style block', '<style>p{background:u\\72l(https://example.com/a.png)}</style><p>x</p>'],
+    ['font source in a style block', '<style>@font-face{font-family:x;src:url(https://example.com/f.woff)}</style><p>x</p>']
+  ])('removes a remote %s and reports it', (_label, html) => {
+    const { html: out, remoteBlocked } = blocked(html)
+    expect(out).not.toMatch(/https?:/i)
+    expect(remoteBlocked).toBe(true)
+  })
+
+  it('keeps inline and attached images and links when blocking', () => {
+    const { html: out, remoteBlocked } = blocked(
+      '<img src="cid:logo@example.com"><img src="data:image/png;base64,iVBORw0KGgo=">' +
+        '<div style="background:url(data:image/png;base64,iVBORw0KGgo=)">x</div><a href="https://example.com/page">link</a>'
+    )
+    expect(out).toContain('src="cid:logo@example.com"')
+    expect(out).toContain('src="data:image/png;base64,iVBORw0KGgo="')
+    expect(out).toContain('url(data:image/png;base64,iVBORw0KGgo=)')
+    expect(out).toContain('href="https://example.com/page"')
+    expect(remoteBlocked).toBe(false)
+  })
+
+  it('keeps remote images when not blocking, and the setting of one call does not leak into the next', () => {
+    expect(blocked('<img src="https://example.com/a.png">').remoteBlocked).toBe(true)
+    const { html: out, remoteBlocked } = sanitizeEmailHtml('<img src="https://example.com/a.png">')
+    expect(out).toContain('src="https://example.com/a.png"')
+    expect(remoteBlocked).toBe(false)
+  })
+})
+
+describe('sanitizeEmailHtml: containment', () => {
+  it.each([
+    ['a :host rule', '<style>:host{position:fixed!important;inset:0}</style><p>x</p>'],
+    ['an escaped :host rule', '<style>:\\68ost{position:fixed!important}</style><p>x</p>'],
+    ['a :host() rule', '<style>:host(.a){position:fixed!important}</style><p>x</p>'],
+    ['a :host-context() rule', '<style>:host-context(body){position:fixed!important}</style><p>x</p>']
+  ])('stops %s from styling the message box', (_label, html) => {
+    expect(sanitizeEmailHtml(html).html).not.toMatch(/:host/i)
+  })
+
+  it.each([
+    ['a style block', '<style>p{-webkit-app-region:drag}</style><p>x</p>'],
+    ['a style attribute', '<p style="app-region:drag">x</p>']
+  ])('removes window drag regions from %s', (_label, html) => {
+    expect(sanitizeEmailHtml(html).html).not.toMatch(/app-region\s*:/i)
   })
 })
