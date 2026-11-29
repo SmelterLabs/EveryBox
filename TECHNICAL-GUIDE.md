@@ -24,6 +24,7 @@ EveryBox is an Electron + Vite + React 19 + TypeScript + Tailwind v4 desktop ema
 ```powershell
 npm install
 npm run typecheck   # tsc --noEmit on node + web tsconfigs
+npm test            # vitest run (tests/)
 npm run build       # electron-vite build -> out/
 npm run dev         # electron-vite dev
 npm run package     # electron-builder --win -> dist/
@@ -39,6 +40,13 @@ To launch the built app directly on Windows, run `launch-everybox.bat` (or `.\no
 - **Local calendar enabled by default on IMAP accounts:** IMAP is email-only; many Windows users coming from Classic Outlook + IMAP (Network Solutions, GoDaddy, Namecheap, cPanel) store events in Outlook's local "Calendar (This computer only)" folder. EveryBox enables a local SQLite calendar by default for IMAP accounts, provides 1-click Classic Outlook COM import + universal `.ics` import/export, and keeps CalDAV/ICS feed URLs optional.
 - **Deduplicated Outlook import:** Imported events use deterministic IDs (`${account.id}|local|outlook:${folderPath}|${uid}|${startAt}`) so users transitioning from Outlook can re-import without duplicates.
 - **Public-app rule:** Zero hardcoded personal names, GPUs, or OAuth secrets in source code.
+
+## Security Boundaries
+- **Email content never names a file.** The packaged renderer is a `file:` page, so a relative URL in an email would resolve to a local file or a network share. `sanitizeEmailHtml` (`src/renderer/src/utils/sanitizeHtml.ts`) therefore keeps only URLs that name an allowed scheme (web, mail, phone, `cid:`, inline `data:image`, `#fragment`), neutralizes every other CSS `url()`, and removes image maps.
+- **The page can only load its own files.** `session.webRequest.onBeforeRequest` in `src/main/index.ts` cancels any `file:` request outside `out/renderer/`. This is the backstop for anything a text filter misses, so keep it when changing how the renderer is loaded.
+- **Only the app's own page is trusted.** `isAppRendererUrl` (`src/main/security/navigation.ts`) accepts exactly the packaged `index.html` on the local disk (or the dev server origin when unpackaged). It guards both window navigation and every IPC handler; never widen it to a folder prefix or to `file:` URLs that carry a host.
+- **Links in email never navigate the window.** `EmailHtmlBody` cancels `click` and `auxclick` on any element with an `href` and hands allowed URLs to the main process.
+- Regression tests for these live in `tests/`.
 
 ## Gotchas
 - **Gmail OAuth:** Currently uses user-supplied Google OAuth Client ID/Secret in Settings › Accounts (stored in local settings). Before public launch, register a dedicated verified Google Cloud OAuth client for EveryBox.

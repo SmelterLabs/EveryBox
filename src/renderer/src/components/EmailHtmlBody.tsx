@@ -70,10 +70,12 @@ export const EmailHtmlBody: React.FC<{
 
     const onClick = (e: Event) => {
       const target = e.target as HTMLElement | null
-      const link = target?.closest?.('a[href]') as HTMLAnchorElement | null
+      // Anything carrying an href, not only <a>: email content must never navigate this window
+      const link = target?.closest?.('[href]') as HTMLAnchorElement | null
       if (!link) return
-      // Always prevent default navigation inside the renderer regardless of URL scheme
       e.preventDefault()
+      // auxclick also fires for the right button; only a middle click opens the link
+      if (e.type === 'auxclick' && (e as MouseEvent).button !== 1) return
       const rawHref = (link.getAttribute('href') || '').trim()
       if (/^https?:\/\//i.test(link.href) || /^mailto:/i.test(link.href)) {
         void window.glassmail.openExternal(link.href)
@@ -100,9 +102,11 @@ export const EmailHtmlBody: React.FC<{
       })
     }
     shadow.addEventListener('click', onClick)
+    shadow.addEventListener('auxclick', onClick)
     shadow.addEventListener('contextmenu', onContextMenu)
     return () => {
       shadow.removeEventListener('click', onClick)
+      shadow.removeEventListener('auxclick', onClick)
       shadow.removeEventListener('contextmenu', onContextMenu)
     }
   }, [html, fontFamily])

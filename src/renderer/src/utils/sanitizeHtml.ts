@@ -7,8 +7,13 @@ import DOMPurify from 'dompurify'
 const EMAIL_ALLOWED_URI_REGEXP =
   /^(?:(?:https?|mailto|tel):|data:image\/(?:png|jpe?g|gif|webp);base64,|cid:|#|[^a-z]|[a-z+.-]+(?:[^a-z+.-:]|$))/i
 
+// Every URL in an email must name its scheme. A relative URL would resolve against the
+// app's own file: page, so "/\server\share\x.png" becomes a network-share request and
+// "/C:/..." a local file.
 const STRICT_EMAIL_URI_REGEXP =
-  /^(?:(?:https?|mailto|tel):|data:image\/(?:png|jpe?g|gif|webp);base64,|cid:|#|\/(?!\/))/i
+  /^(?:(?:https?|mailto|tel):|data:image\/(?:png|jpe?g|gif|webp);base64,|cid:|#)/i
+
+const SAFE_CSS_URL = String.raw`(?:https?:|cid:|data:image\/(?:png|jpe?g|gif|webp)[;,])`
 
 const COMPOSER_ALLOWED_URI_REGEXP =
   /^(?:(?:https?|mailto):|[^a-z]|[a-z+.-]+(?:[^a-z+.-:]|$))/i
@@ -25,8 +30,8 @@ function stripDangerousCss(css: string): string {
     .replace(/expression\s*\(/gi, 'blocked(')
     .replace(/behavior\s*:/gi, 'blocked:')
     .replace(/-moz-binding\s*:/gi, 'blocked:')
-    // Block javascript:/vbscript:/data:text urls in CSS url(...)
-    .replace(/url\s*\(\s*(['"]?)\s*(?:javascript|vbscript|data\s*:\s*(?!image\/(?:png|jpe?g|gif|webp)))/gi, 'url($1blocked:')
+    // Neutralize every CSS url(...) that is not a web or inline-image address
+    .replace(new RegExp(String.raw`url\s*\(\s*(?!['"]?\s*${SAFE_CSS_URL})`, 'gi'), 'url(blocked:')
 }
 
 function ensureHooks(): void {
@@ -121,9 +126,23 @@ export function sanitizeEmailHtml(rawHtml: string): string {
       'track',
       'canvas',
       'svg',
-      'math'
+      'math',
+      // Image maps are links the reader's click handling does not see
+      'map',
+      'area'
     ],
-    FORBID_ATTR: ['srcdoc', 'formaction', 'xlink:href', 'xmlns', 'action', 'method', 'autofocus', 'autoplay'],
+    FORBID_ATTR: [
+      'srcdoc',
+      'formaction',
+      'xlink:href',
+      'xmlns',
+      'action',
+      'method',
+      'autofocus',
+      'autoplay',
+      'usemap',
+      'ping'
+    ],
     ALLOW_DATA_ATTR: false,
     ALLOWED_URI_REGEXP: EMAIL_ALLOWED_URI_REGEXP
   })
