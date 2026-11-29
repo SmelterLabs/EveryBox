@@ -1702,7 +1702,13 @@ export const Sidebar: React.FC<{ width?: number }> = ({ width = 244 }) => {
                           }
                         }}
                         className="flex min-w-0 flex-1 flex-col pl-0.5 text-left"
-                        title={`Click to focus ${acc.name} · Ctrl+click to add/remove from view · Right-click for options`}
+                        title={
+                          !acc.isEnabled
+                            ? `${acc.name} sync is paused — open Settings › Accounts to resume`
+                            : acc.syncError
+                              ? `${acc.name} sync error: ${acc.syncError}`
+                              : `Click to focus ${acc.name} · Ctrl+click to add/remove from view · Right-click for options`
+                        }
                       >
                         <span
                           className="truncate font-medium"
@@ -1713,6 +1719,11 @@ export const Sidebar: React.FC<{ width?: number }> = ({ width = 244 }) => {
                         <span className="truncate text-[11px]" style={{ color: 'var(--text-muted)' }}>
                           {acc.email}
                           {acc.isDemo ? ' · Demo' : ''}
+                          {!acc.isEnabled ? (
+                            <span style={{ color: '#d99a1e' }}> · Paused</span>
+                          ) : acc.syncError ? (
+                            <span style={{ color: 'var(--danger)' }}> · Sync issue</span>
+                          ) : null}
                         </span>
                       </button>
                     </div>

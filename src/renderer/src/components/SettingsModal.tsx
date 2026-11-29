@@ -503,19 +503,56 @@ export const SettingsModal: React.FC = () => {
                         <div className="flex items-center gap-2.5">
                           <AccountBadge icon={a.icon} color={a.color} size="md" />
                           <div>
-                            <div className="text-[13px] font-semibold">
-                              {a.name}{' '}
+                            <div className="flex flex-wrap items-center gap-1.5 text-[13px] font-semibold">
+                              <span>{a.name}</span>
                               <span className="text-[11px] font-normal" style={{ color: 'var(--text-muted)' }}>
                                 ({a.provider.toUpperCase()}
                                 {a.isDemo ? ' · Demo' : ''})
                               </span>
+                              {!a.isEnabled && (
+                                <span
+                                  className="rounded-full px-1.5 py-0.5 text-[10px] font-semibold"
+                                  style={{ background: 'rgba(245, 184, 65, 0.18)', color: '#d99a1e' }}
+                                >
+                                  Sync paused
+                                </span>
+                              )}
                             </div>
                             <div className="text-[12px]" style={{ color: 'var(--text-secondary)' }}>
                               {a.email}
                             </div>
+                            {a.syncError && (
+                              <div className="mt-0.5 max-w-[360px] truncate text-[11px]" style={{ color: 'var(--danger)' }} title={a.syncError}>
+                                Sync error: {a.syncError}
+                              </div>
+                            )}
                           </div>
                         </div>
                         <div className="flex items-center gap-1.5">
+                          {!a.isDemo && (
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                const nextEnabled = !a.isEnabled
+                                await window.glassmail.updateAccount({ ...a, isEnabled: nextEnabled })
+                                await refreshAll()
+                                showToast(
+                                  nextEnabled ? `Resumed syncing ${a.name}` : `Paused syncing ${a.name}`,
+                                  undefined,
+                                  2500
+                                )
+                              }}
+                              className="rounded-lg border px-2.5 py-1 text-[11.5px] font-medium transition hover:bg-[var(--bg-hover)]"
+                              style={{
+                                borderColor: a.isEnabled ? 'var(--border-strong)' : 'var(--accent)',
+                                background: a.isEnabled ? 'transparent' : 'var(--accent-soft)',
+                                color: a.isEnabled ? 'var(--text-secondary)' : 'var(--accent-text)'
+                              }}
+                              title={a.isEnabled ? 'Pause background syncing for this account' : 'Resume syncing this account now'}
+                            >
+                              {a.isEnabled ? 'Pause' : 'Resume sync'}
+                            </button>
+                          )}
                           <label
                             className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11.5px] font-medium transition hover:bg-[var(--bg-hover)]"
                             style={{ borderColor: 'var(--border-strong)', color: 'var(--text-secondary)' }}
