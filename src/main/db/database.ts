@@ -41,7 +41,12 @@ import type {
   Workspace
 } from '../../shared/types'
 import { cleanSnippet, repairMojibake } from '../../shared/html-entities'
-import type { ThreadLookup } from '../mail/threading'
+import { dedupeThreadMessages, type ThreadLookup } from '../mail/threading'
+
+// Counts distinct messages in a thread by normalized RFC Message-ID header so
+// duplicate folder copies (e.g. a self-sent email present in both Sent and Inbox)
+// count as one message rather than inflating the thread badge.
+const DISTINCT_THREAD_MESSAGE_COUNT_SQL = `COUNT(DISTINCT CASE WHEN TRIM(COALESCE(message_id_header, '')) <> '' THEN LOWER(TRIM(message_id_header)) ELSE id END)`
 
 export const DEFAULT_SETTINGS: AppSettings = {
   theme: 'dark',
@@ -692,6 +697,7 @@ export class GlassmailDB {
     this.cleanupMisclassifiedInboxSentMessages()
     // Ensure unsent drafts are never marked is_sent=1 or counted in "Waiting"
     this.cleanupDraftWaitingState()
+    this.reconcileDuplicateMessageCounts()
     // Repair UTF-8-as-Latin1 mojibake in cached subjects (e.g. `â€”`, `âš ï¸`)
     this.cleanupMojibakeSubjects()
     // Split any legacy IMAP mega-threads where unrelated "(No subject)" emails were merged together
@@ -841,6 +847,30 @@ export class GlassmailDB {
           clearWaitingStmt.run(row.id)
         }
       }
+    } catch {
+      // Non-fatal startup cleanup
+    }
+  }
+
+  private reconcileDuplicateMessageCounts(): void {
+    try {
+      this.db
+        .prepare(`
+          UPDATE threads
+          SET message_count = (
+            SELECT ${DISTINCT_THREAD_MESSAGE_COUNT_SQL}
+            FROM messages
+            WHERE messages.thread_id = threads.id
+          )
+          WHERE id IN (
+            SELECT thread_id
+            FROM messages
+            WHERE TRIM(COALESCE(message_id_header, '')) <> ''
+            GROUP BY thread_id, LOWER(TRIM(message_id_header))
+            HAVING COUNT(*) > 1
+          )
+        `)
+        .run()
     } catch {
       // Non-fatal startup cleanup
     }
@@ -2124,7 +2154,7 @@ export class GlassmailDB {
     // Recompute thread message count, waiting_since, latest_from, and effective folder_role/folder_name
     const stats = this.db
       .prepare(`
-        SELECT COUNT(*) AS cnt,
+        SELECT ${DISTINCT_THREAD_MESSAGE_COUNT_SQL} AS cnt,
           (SELECT is_sent FROM messages WHERE thread_id = ? AND is_draft = 0 ORDER BY date DESC LIMIT 1) AS last_non_draft_is_sent,
           (SELECT date FROM messages WHERE thread_id = ? AND is_draft = 0 ORDER BY date DESC LIMIT 1) AS last_non_draft_date,
           (SELECT date FROM messages WHERE thread_id = ? ORDER BY date DESC LIMIT 1) AS last_date,
@@ -2244,7 +2274,7 @@ export class GlassmailDB {
     for (const threadId of affectedThreads) {
       const remaining = this.db
         .prepare(
-          `SELECT COUNT(*) AS cnt,
+          `SELECT ${DISTINCT_THREAD_MESSAGE_COUNT_SQL} AS cnt,
             MAX(date) AS last_date,
             MIN(is_read) AS all_read,
             MAX(is_starred) AS any_starred,
@@ -2544,7 +2574,7 @@ export class GlassmailDB {
     return rows.map((r) => this.mapThreadSummary(r))
   }
 
-  getThreadDetail(threadId: string): ThreadDetail | null {
+  getThreadDetail(threadId: string, opts?: { includeDuplicates?: boolean }): ThreadDetail | null {
     const row = this.db
       .prepare(`
         SELECT t.*, a.color AS account_color, a.icon AS account_icon, a.email AS account_email
@@ -2614,9 +2644,12 @@ export class GlassmailDB {
       }
     })
 
+    const finalMessages = opts?.includeDuplicates ? messages : dedupeThreadMessages(messages)
+    const summary = this.mapThreadSummary(row)
     return {
-      ...this.mapThreadSummary(row),
-      messages
+      ...summary,
+      messageCount: opts?.includeDuplicates ? summary.messageCount : finalMessages.length,
+      messages: finalMessages
     }
   }
 
@@ -3008,7 +3041,7 @@ export class GlassmailDB {
   private recomputeThreadFromMessages(threadId: string): void {
     const remaining = this.db
       .prepare(
-        `SELECT COUNT(*) AS cnt,
+        `SELECT ${DISTINCT_THREAD_MESSAGE_COUNT_SQL} AS cnt,
           MAX(date) AS last_date,
           MIN(is_read) AS all_read,
           MAX(is_starred) AS any_starred,
