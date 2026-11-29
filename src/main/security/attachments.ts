@@ -1,5 +1,23 @@
-import { basename, extname } from 'path'
+import { basename, extname, isAbsolute, join, normalize, sep } from 'path'
 import { createHash } from 'crypto'
+import { realpath } from 'fs/promises'
+import { tmpdir } from 'os'
+
+// Attachments fetched from mail are written here, one folder per attachment.
+export const ATTACHMENT_CACHE_DIR = join(tmpdir(), 'everybox-attachments')
+
+// The real path of a file inside the attachment cache, or null. The name is checked as text
+// first, so a network path is refused before anything opens it; the real path is checked
+// again so a link inside the cache cannot point elsewhere.
+export async function attachmentCachePath(candidate: string): Promise<string | null> {
+  const inside = (p: string, root: string): boolean => {
+    const prefix = root.endsWith(sep) ? root : `${root}${sep}`
+    return process.platform === 'win32' ? p.toLowerCase().startsWith(prefix.toLowerCase()) : p.startsWith(prefix)
+  }
+  if (!isAbsolute(candidate) || !inside(normalize(candidate), ATTACHMENT_CACHE_DIR)) return null
+  const real = await Promise.all([realpath(candidate), realpath(ATTACHMENT_CACHE_DIR)]).catch(() => null)
+  return real && inside(real[0], real[1]) ? real[0] : null
+}
 
 // The only types an attachment may be opened as straight from email: everyday documents
 // without macros, images, audio, video and plain text. Anything else (scripts, shortcuts,
@@ -12,6 +30,10 @@ export const OPENS_DIRECTLY: ReadonlySet<string> = new Set([
   '.docx',
   '.xlsx',
   '.pptx',
+  // Older Office formats: Office opens a file that carries the download mark in Protected View
+  '.doc',
+  '.xls',
+  '.ppt',
   '.png',
   '.jpg',
   '.jpeg',

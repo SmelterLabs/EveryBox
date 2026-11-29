@@ -56,9 +56,13 @@ describe('OPENS_DIRECTLY', () => {
     }
   })
 
+  it('opens older Office documents, which Office shows in Protected View', () => {
+    for (const ext of ['.doc', '.xls', '.ppt']) expect(OPENS_DIRECTLY.has(ext)).toBe(true)
+  })
+
   it('does not open macro documents, shortcuts, scripts, installers, web pages or archives', () => {
     const blocked = [
-      '.docm', '.xlsm', '.pptm', '.dotm', '.xlam', '.doc', '.xls', '.rtf', '.one', '.xll',
+      '.docm', '.xlsm', '.pptm', '.dotm', '.xlam', '.rtf', '.one', '.xll',
       '.lnk', '.url', '.website', '.library-ms', '.search-ms', '.searchconnector-ms', '.settingcontent-ms',
       '.theme', '.themepack', '.rdp', '.ps1', '.bat', '.cmd', '.js', '.vbs', '.wsf', '.hta', '.jar', '.py',
       '.exe', '.msi', '.msp', '.msix', '.appx', '.appinstaller', '.application', '.appref-ms', '.dll', '.cpl', '.reg',

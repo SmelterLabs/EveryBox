@@ -1,6 +1,5 @@
 import { app, BrowserWindow, clipboard, dialog, ipcMain, nativeImage, Notification, session, shell } from 'electron'
-import { basename, dirname, extname, join, resolve, sep } from 'path'
-import { tmpdir } from 'os'
+import { basename, dirname, extname, join } from 'path'
 import { constants } from 'fs'
 import { copyFile, mkdir, readFile, realpath, rm, stat, writeFile } from 'fs/promises'
 import { randomUUID } from 'crypto'
@@ -10,7 +9,13 @@ import { GOOGLE_OAUTH_SECRET_KEY, SecretStore, getGoogleOAuthClientSecret } from
 import { isAppRendererFile, isAppRendererUrl } from './security/navigation'
 import { newCredentialDestinations, newRemoteAiHosts, parseSendEmailPayload } from './security/ipc-input'
 import { connectionFailureMessage, localAiDetectUrl, parseAutopilotRule } from './security/guards'
-import { OPENS_DIRECTLY, attachmentCacheKey, sanitizeAttachmentFilename } from './security/attachments'
+import {
+  ATTACHMENT_CACHE_DIR,
+  OPENS_DIRECTLY,
+  attachmentCacheKey,
+  attachmentCachePath,
+  sanitizeAttachmentFilename
+} from './security/attachments'
 import { getAuthorizedGoogleClient, runGoogleOAuthLoopback } from './mail/gmail-oauth'
 import { fetchGmailAttachment } from './mail/gmail-sync'
 import { fetchImapAttachment, testImapConnection } from './mail/imap-sync'
@@ -94,7 +99,6 @@ const ALLOWED_FOLDER_ROLES = new Set<Folder['role']>([
   'junk',
   'custom'
 ])
-const ATTACHMENT_CACHE_DIR = join(tmpdir(), 'everybox-attachments')
 // Cached attachments last only for the session that fetched them. A file still open in another
 // program cannot be removed now and goes at a later start.
 void rm(ATTACHMENT_CACHE_DIR, { recursive: true, force: true }).catch(() => undefined)
@@ -136,27 +140,12 @@ async function applyMarkOfTheWeb(filePath: string): Promise<boolean> {
 
 async function isAuthorizedAttachmentPath(candidate: string): Promise<string | null> {
   if (!candidate || typeof candidate !== 'string') return null
-  try {
-    const canonical = await realpath(candidate)
-    if (authorizedLocalAttachmentPaths.has(canonical)) return canonical
-    let cacheRoot: string
-    try {
-      cacheRoot = await realpath(ATTACHMENT_CACHE_DIR)
-    } catch {
-      cacheRoot = resolve(ATTACHMENT_CACHE_DIR)
-    }
-    const normalizedRoot = cacheRoot.endsWith(sep) ? cacheRoot : `${cacheRoot}${sep}`
-    if (
-      process.platform === 'win32'
-        ? canonical.toLowerCase().startsWith(normalizedRoot.toLowerCase())
-        : canonical.startsWith(normalizedRoot)
-    ) {
-      return canonical
-    }
-  } catch {
-    // File does not exist or cannot be resolved
+  // A picked file is stored by its real path, so any other spelling of it is refused without
+  // opening it (a page-supplied network path never reaches the file system).
+  if (authorizedLocalAttachmentPaths.has(candidate)) {
+    return (await realpath(candidate).catch(() => null)) === candidate ? candidate : null
   }
-  return null
+  return attachmentCachePath(candidate)
 }
 
 const RENDERER_DIR = join(__dirname, '../renderer')
@@ -1815,13 +1804,14 @@ function registerIpc(): void {
     openThreadWindow(threadId)
     return { ok: true }
   })
-  ipcMain.handle('mcp:get-config', () => {
-    const serverPath = join(__dirname, 'mcp-server.js')
-    return {
-      command: 'node',
-      args: [serverPath],
-      env: { EVERYBOX_DATA_DIR: app.getPath('userData') }
-    }
+  // The page shows the agent configuration with placeholders; the real paths (which name the
+  // Windows user and the install folder) only go to the clipboard, from here.
+  const mcpConfigJson = (serverPath: string, dataDir: string): string =>
+    JSON.stringify({ mcpServers: { everybox: { command: 'node', args: [serverPath], env: { EVERYBOX_DATA_DIR: dataDir } } } }, null, 2)
+  ipcMain.handle('mcp:get-config', () => mcpConfigJson('<EveryBox app folder>\\mcp-server.js', '<EveryBox data folder>'))
+  ipcMain.handle('mcp:copy-config', () => {
+    clipboard.writeText(mcpConfigJson(join(__dirname, 'mcp-server.js'), app.getPath('userData')))
+    return { ok: true }
   })
 
   // ---- App Version & Updates ----

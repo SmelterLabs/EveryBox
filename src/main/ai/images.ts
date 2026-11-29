@@ -1,6 +1,6 @@
-import { existsSync } from 'fs'
-import { readFile } from 'fs/promises'
+import { readFile, stat } from 'fs/promises'
 import type { Message } from '../../shared/types'
+import { attachmentCachePath } from '../security/attachments'
 
 export interface AIImageInput {
   mimeType: 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif'
@@ -52,9 +52,13 @@ export async function extractEmailImages(messages: Message[], maxImages = 3): Pr
     for (const att of m.attachments || []) {
       if (results.length >= maxImages) break
       const mimeType = normalizeMime(att.mimeType || '')
-      if (!mimeType || !att.localPath || !existsSync(att.localPath)) continue
+      // A path stored with a message is not trusted: only files in the attachment cache are
+      // read, and only when their size fits the cap.
+      const path = mimeType && att.localPath ? await attachmentCachePath(att.localPath) : null
+      if (!mimeType || !path) continue
       try {
-        const buf = await readFile(att.localPath)
+        if ((await stat(path)).size > (MAX_BASE64_LEN / 4) * 3) continue
+        const buf = await readFile(path)
         const base64 = buf.toString('base64')
         if (base64.length < MIN_BASE64_LEN || base64.length > MAX_BASE64_LEN) continue
         const fingerprint = base64.slice(0, 96)

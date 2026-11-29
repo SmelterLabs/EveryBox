@@ -375,8 +375,8 @@ const api = {
   openExternal: (url: string): Promise<{ ok: boolean }> => ipcRenderer.invoke('util:open-external', url),
   openThreadWindow: (threadId: string): Promise<{ ok: boolean }> =>
     ipcRenderer.invoke('window:open-thread', threadId),
-  getMcpConfig: (): Promise<{ command: string; args: string[]; env: Record<string, string> }> =>
-    ipcRenderer.invoke('mcp:get-config'),
+  getMcpConfig: (): Promise<string> => ipcRenderer.invoke('mcp:get-config'),
+  copyMcpConfig: (): Promise<{ ok: boolean }> => ipcRenderer.invoke('mcp:copy-config'),
 
   // App Version & Updates
   getAppVersion: (): Promise<string> => ipcRenderer.invoke('app:getVersion'),

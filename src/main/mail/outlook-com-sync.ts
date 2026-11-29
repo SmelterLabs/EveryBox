@@ -1054,10 +1054,6 @@ try {
       break
     }
   }
-  if (-not $saved -and $item.Attachments.Count -gt 0) {
-    $item.Attachments.Item(1).SaveAsFile($dest)
-    $saved = $true
-  }
   if (-not $saved) { throw 'Attachment not found on message.' }
   ConvertTo-Json -InputObject @{ ok = $true } -Compress
 } catch {

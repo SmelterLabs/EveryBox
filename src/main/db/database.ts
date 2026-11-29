@@ -149,6 +149,8 @@ export class GlassmailDB {
     this.db = new DatabaseSync(this.dbPath)
     this.db.exec('PRAGMA journal_mode = WAL;')
     this.db.exec('PRAGMA foreign_keys = ON;')
+    // Deleted mail is overwritten on disk instead of lingering in free pages.
+    this.db.exec('PRAGMA secure_delete = ON;')
     this.initSchema()
   }
 
