@@ -15,9 +15,6 @@ const STRICT_EMAIL_URI_REGEXP =
 
 const SAFE_CSS_URL = String.raw`(?:https?:|cid:|data:image\/(?:png|jpe?g|gif|webp)[;,])`
 
-const COMPOSER_ALLOWED_URI_REGEXP =
-  /^(?:(?:https?|mailto):|[^a-z]|[a-z+.-]+(?:[^a-z+.-:]|$))/i
-
 const URI_ATTRIBUTES = ['href', 'src', 'background', 'cite', 'poster']
 
 let hooksRegistered = false
@@ -115,6 +112,10 @@ function ensureHooks(): void {
       }
       if (node.tagName === 'A') {
         node.setAttribute('rel', 'noopener noreferrer')
+        // The hover text is the real destination, whatever the link text or the sender's own title says
+        const href = node.getAttribute('href') || ''
+        if (/^https?:/i.test(href) && URL.canParse(href)) node.setAttribute('title', `Opens ${new URL(href).host}`)
+        else node.removeAttribute('title')
       }
     }
   })
@@ -194,35 +195,4 @@ export function sanitizeEmailHtml(
   const remoteBlocked = remotePolicy.blocked
   remotePolicy = { block: false, blocked: false }
   return { html, remoteBlocked }
-}
-
-export function sanitizeComposerHtml(rawHtml: string): string {
-  if (!rawHtml) return ''
-  ensureHooks()
-  return DOMPurify.sanitize(rawHtml, {
-    ALLOWED_TAGS: [
-      'p',
-      'br',
-      'div',
-      'b',
-      'strong',
-      'i',
-      'em',
-      'u',
-      'ul',
-      'ol',
-      'li',
-      'a',
-      'span',
-      'blockquote',
-      'h1',
-      'h2',
-      'h3',
-      'code',
-      'pre'
-    ],
-    ALLOWED_ATTR: ['href', 'target', 'rel'],
-    ALLOW_DATA_ATTR: false,
-    ALLOWED_URI_REGEXP: COMPOSER_ALLOWED_URI_REGEXP
-  })
 }

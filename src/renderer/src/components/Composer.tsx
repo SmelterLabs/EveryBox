@@ -498,6 +498,7 @@ export const Composer: React.FC = () => {
 
   // Rich-text editor + To input ref + active formatting indicators + inline link popover
   const editorRef = useRef<HTMLDivElement | null>(null)
+  const dragFromEditorRef = useRef(false)
   const toInputRef = useRef<HTMLInputElement | null>(null)
   const savedRangeRef = useRef<Range | null>(null)
   const [fmtActive, setFmtActive] = useState({ bold: false, italic: false, list: false })
@@ -1554,10 +1555,17 @@ export const Composer: React.FC = () => {
                 syncFromEditorDom()
               }
             }}
+            onDragStart={() => {
+              dragFromEditorRef.current = true
+            }}
+            onDragEnd={() => {
+              dragFromEditorRef.current = false
+            }}
             onDrop={(e) => {
-              // Dropped HTML takes the same path as pasted HTML; files and plain text keep the default
+              // HTML dropped from outside takes the same path as pasted HTML. Files, plain text and
+              // text dragged within the editor keep the default behaviour.
               const html = e.dataTransfer.getData('text/html')
-              if (!html) return
+              if (!html || dragFromEditorRef.current) return
               e.preventDefault()
               editorRef.current?.focus()
               const range = document.caretRangeFromPoint(e.clientX, e.clientY)

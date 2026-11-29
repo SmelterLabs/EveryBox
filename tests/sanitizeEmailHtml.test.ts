@@ -203,3 +203,15 @@ describe('sanitizeEmailHtml: containment', () => {
     expect(sanitizeEmailHtml(html).html).not.toMatch(/app-region\s*:/i)
   })
 })
+
+describe('sanitizeEmailHtml: link destinations', () => {
+  it('shows the real host on hover, replacing any title the sender set', () => {
+    const { html } = sanitizeEmailHtml('<a href="https://login.example.net/x" title="https://bank.example.com">https://bank.example.com</a>')
+    expect(html).toContain('title="Opens login.example.net"')
+    expect(html).not.toContain('title="https://bank.example.com"')
+  })
+
+  it('leaves mail links without a hover host', () => {
+    expect(sanitizeEmailHtml('<a href="mailto:a@example.com" title="x">m</a>').html).not.toContain('title=')
+  })
+})

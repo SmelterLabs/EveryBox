@@ -70,3 +70,13 @@ describe('attachment file names', () => {
     expect(displayFileName('Résumé 2026.docx')).toBe('Résumé 2026.docx')
   })
 })
+
+describe('meeting link detection', () => {
+  it('finds a link on the provider domain or a subdomain, not on a lookalike', async () => {
+    const { extractMeetingUrl } = await import('../packages/shared/src/classifier')
+    expect(extractMeetingUrl('Join: https://us02web.zoom.us/j/123456')).toBe('https://us02web.zoom.us/j/123456')
+    expect(extractMeetingUrl('Join: https://zoom.us/j/123456')).toBe('https://zoom.us/j/123456')
+    expect(extractMeetingUrl('Join: https://notzoom.us/j/123456')).toBeUndefined()
+    expect(extractMeetingUrl('Join: https://evilwebex.com/meet/x')).toBeUndefined()
+  })
+})

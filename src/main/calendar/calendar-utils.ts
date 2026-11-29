@@ -3,7 +3,7 @@ import { decodeHtmlEntities } from '../../shared/html-entities'
 import type { CalendarEvent } from '../../shared/types'
 
 const MEETING_URL_REGEX =
-  /https?:\/\/(?:[\w.-]*zoom\.us\/(?:j|w|s|my)\/[^\s<>"']+|meet\.google\.com\/[a-z0-9-]+(?:[^\s<>"']*)?|teams\.microsoft\.com\/l\/meetup-join\/[^\s<>"']+|teams\.live\.com\/meet\/[^\s<>"']+|aka\.ms\/JoinTeamsMeeting[^\s<>"']*|[\w.-]*webex\.com\/(?:meet|join|[\w.-]+\/j\.php)[^\s<>"']*|[\w.-]*webex\.com\/[^\s<>"']+|(?:global\.)?gotomeeting\.com\/join\/[^\s<>"']+|meet\.goto\.com\/[^\s<>"']+|whereby\.com\/[^\s<>"']+|bluejeans\.com\/[^\s<>"']+|chime\.aws\/[^\s<>"']+|meet\.jit\.si\/[^\s<>"']+|meetings\.ringcentral\.com\/j\/[^\s<>"']+|app\.gather\.town\/app\/[^\s<>"']+|cal\.com\/video\/[^\s<>"']+|hangouts\.google\.com\/[^\s<>"']+)/i
+  /https?:\/\/(?:(?:[\w-]+\.)*zoom\.us\/(?:j|w|s|my)\/[^\s<>"']+|meet\.google\.com\/[a-z0-9-]+(?:[^\s<>"']*)?|teams\.microsoft\.com\/l\/meetup-join\/[^\s<>"']+|teams\.live\.com\/meet\/[^\s<>"']+|aka\.ms\/JoinTeamsMeeting[^\s<>"']*|(?:[\w-]+\.)*webex\.com\/(?:meet|join|[\w.-]+\/j\.php)[^\s<>"']*|(?:[\w-]+\.)*webex\.com\/[^\s<>"']+|(?:global\.)?gotomeeting\.com\/join\/[^\s<>"']+|meet\.goto\.com\/[^\s<>"']+|whereby\.com\/[^\s<>"']+|bluejeans\.com\/[^\s<>"']+|chime\.aws\/[^\s<>"']+|meet\.jit\.si\/[^\s<>"']+|meetings\.ringcentral\.com\/j\/[^\s<>"']+|app\.gather\.town\/app\/[^\s<>"']+|cal\.com\/video\/[^\s<>"']+|hangouts\.google\.com\/[^\s<>"']+)/i
 
 const HTML_TAG_REGEX = /<(?:a|p|div|br|span|ul|ol|li|b|strong|i|em|h[1-6]|table|tr|td|html|body)\b[^>]*>/i
 
