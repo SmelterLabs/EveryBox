@@ -19,20 +19,22 @@ function samePath(a: string, b: string): boolean {
   return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b
 }
 
-// True only for the app's own page: the dev server origin, or the packaged index.html.
+// True only for the app's own page: the dev server origin, or the packaged index.html
+// (rendererIndexPath is the app's own absolute path, never caller input).
 // Used both to allow a window navigation and to accept an IPC call, so it must not
 // match anything email content can point a link at.
 export function isAppRendererUrl(rawUrl: string, rendererIndexPath: string, devOrigin?: string): boolean {
   if (devOrigin && URL.canParse(rawUrl) && new URL(rawUrl).origin === devOrigin) return true
   const target = localFilePath(rawUrl)
-  return target !== null && samePath(target, resolve(rendererIndexPath))
+  return target !== null && samePath(target, rendererIndexPath)
 }
 
-// True for files the packaged page is allowed to load: only those inside its own folder.
+// True for files the packaged page is allowed to load: only those inside its own folder
+// (rendererDir is the app's own absolute path).
 export function isAppRendererFile(rawUrl: string, rendererDir: string): boolean {
   const target = localFilePath(rawUrl)
   if (target === null) return false
-  const root = resolve(rendererDir) + sep
+  const root = rendererDir + sep
   return process.platform === 'win32'
     ? target.toLowerCase().startsWith(root.toLowerCase())
     : target.startsWith(root)
