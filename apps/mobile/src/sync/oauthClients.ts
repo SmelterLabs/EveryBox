@@ -70,11 +70,7 @@ export async function signInWithGooglePkce(clientId?: string): Promise<StoredOAu
       'https://www.googleapis.com/auth/gmail.modify',
       'https://www.googleapis.com/auth/gmail.send',
       'https://www.googleapis.com/auth/calendar'
-    ],
-    extraParams: {
-      access_type: 'offline',
-      prompt: 'consent'
-    }
+    ]
   })
 
   const result = await request.promptAsync(GOOGLE_DISCOVERY)
