@@ -4,6 +4,7 @@ import { unlinkSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { promisify } from 'util'
+import { POWERSHELL_EXE } from '../security/guards'
 import type { GlassmailDB } from '../db/database'
 import type { Account, CalendarEvent } from '../../shared/types'
 import {
@@ -55,7 +56,8 @@ async function runPowerShellJson<T>(script: string, timeoutMs = 45_000): Promise
   writeFileSync(scriptPath, `\uFEFF${script}`, 'utf8')
   try {
     const { stdout } = await execFileAsync(
-      'powershell.exe',
+      // nosemgrep: javascript.lang.security.detect-child-process.detect-child-process -- fixed absolute path to Windows PowerShell, not user input
+      POWERSHELL_EXE,
       ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', scriptPath],
       {
         windowsHide: true,

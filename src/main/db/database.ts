@@ -1119,6 +1119,13 @@ export class GlassmailDB {
       )
       .run(id, id)
     this.db.prepare('DELETE FROM contact_accounts WHERE account_id = ?').run(id)
+    // Tables without a foreign key to the account: AI drafts and notes, reminders, queued actions, logs
+    for (const table of ['thread_ai_meta', 'autopilot_logs', 'user_habit_events']) {
+      this.db.prepare(`DELETE FROM ${table} WHERE thread_id IN (SELECT id FROM threads WHERE account_id = ?)`).run(id)
+    }
+    for (const table of ['thread_predrafts', 'reminders', 'offline_queue']) {
+      this.db.prepare(`DELETE FROM ${table} WHERE account_id = ?`).run(id)
+    }
     this.db.prepare('DELETE FROM accounts WHERE id = ?').run(id)
   }
 
@@ -3367,26 +3374,41 @@ export class GlassmailDB {
     return rows.map((r) => this.mapCalendarEventRow(r))
   }
 
+  getCalendarEventById(id: string): CalendarEvent | null {
+    const row = this.db
+      .prepare(`
+        SELECT e.*, a.color AS account_color, a.icon AS account_icon, a.email AS account_email
+        FROM calendar_events e
+        JOIN accounts a ON a.id = e.account_id
+        WHERE e.id = ?
+      `)
+      .get(id) as Record<string, unknown> | undefined
+    return row ? this.mapCalendarEventRow(row) : null
+  }
+
   findCalendarEventForInvite(
     accountId: string,
     uid?: string,
     startAt?: number,
     title?: string
   ): CalendarEvent | null {
+    // Both matches stay inside the invite's own account.
     // 1. Match by UID / Google base event ID (e.g. "abc123@google.com" -> remote_id "abc123" or "abc123_2026...")
     const cleanUid = (uid || '').trim()
     if (cleanUid) {
       const baseUid = cleanUid.replace(/@google\.com$/i, '')
+      // % and _ in the id are plain characters, not LIKE wildcards
+      const likeBase = baseUid.replace(/[\\%_]/g, (ch) => `\\${ch}`)
       const rows = this.db
         .prepare(`
           SELECT e.*, a.color AS account_color, a.icon AS account_icon, a.email AS account_email
           FROM calendar_events e
           JOIN accounts a ON a.id = e.account_id
-          WHERE e.remote_id = ? OR e.remote_id = ? OR e.remote_id LIKE ?
-          ORDER BY (e.account_id = ?) DESC, ABS(e.start_at - ?) ASC
+          WHERE e.account_id = ? AND (e.remote_id = ? OR e.remote_id = ? OR e.remote_id LIKE ? ESCAPE '\\')
+          ORDER BY ABS(e.start_at - ?) ASC
           LIMIT 1
         `)
-        .all(cleanUid, baseUid, `${baseUid}_%`, accountId, startAt ?? 0) as Record<string, unknown>[]
+        .all(accountId, cleanUid, baseUid, `${likeBase}\\_%`, startAt ?? 0) as Record<string, unknown>[]
       if (rows.length > 0) return this.mapCalendarEventRow(rows[0])
     }
 
@@ -3399,11 +3421,10 @@ export class GlassmailDB {
           SELECT e.*, a.color AS account_color, a.icon AS account_icon, a.email AS account_email
           FROM calendar_events e
           JOIN accounts a ON a.id = e.account_id
-          WHERE e.start_at BETWEEN ? AND ? AND LOWER(TRIM(e.title)) = ?
-          ORDER BY (e.account_id = ?) DESC
+          WHERE e.account_id = ? AND e.start_at BETWEEN ? AND ? AND LOWER(TRIM(e.title)) = ?
           LIMIT 1
         `)
-        .all(startAt - windowMs, startAt + windowMs, normTitle, accountId) as Record<string, unknown>[]
+        .all(accountId, startAt - windowMs, startAt + windowMs, normTitle) as Record<string, unknown>[]
       if (rows.length > 0) return this.mapCalendarEventRow(rows[0])
     }
 
@@ -4929,14 +4950,14 @@ export class GlassmailDB {
       .run(cleanEmail)
   }
 
-  recordSentRecipients(to?: string[], cc?: string[], bcc?: string[]): void {
+  recordSentRecipients(accountId: string, to?: string[], cc?: string[], bcc?: string[]): void {
     const now = Date.now()
     for (const raw of [...(to || []), ...(cc || []), ...(bcc || [])]) {
       const m = raw.match(/^(?:"?([^"<]+)"?\s*)?<([^>]+)>$/)
       if (m) {
-        this.upsertContact(m[2], m[1], 'sent', now, 'sent')
+        this.upsertContact(m[2], m[1], 'sent', now, 'sent', accountId)
       } else {
-        this.upsertContact(raw, '', 'sent', now, 'sent')
+        this.upsertContact(raw, '', 'sent', now, 'sent', accountId)
       }
     }
   }

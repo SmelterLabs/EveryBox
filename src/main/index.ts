@@ -9,6 +9,7 @@ import { seedDemoDataIfEmpty } from './db/seed'
 import { GOOGLE_OAUTH_SECRET_KEY, SecretStore, getGoogleOAuthClientSecret } from './security/secrets'
 import { isAppRendererFile, isAppRendererUrl } from './security/navigation'
 import { newCredentialDestinations, newRemoteAiHosts, parseSendEmailPayload } from './security/ipc-input'
+import { connectionFailureMessage, localAiDetectUrl, parseAutopilotRule } from './security/guards'
 import { OPENS_DIRECTLY, attachmentCacheKey, sanitizeAttachmentFilename } from './security/attachments'
 import { getAuthorizedGoogleClient, runGoogleOAuthLoopback } from './mail/gmail-oauth'
 import { fetchGmailAttachment } from './mail/gmail-sync'
@@ -426,22 +427,6 @@ function applyTitleBarOverlay(settings: AppSettings): void {
 const ALLOWED_RENDERER_SECRET_KEY_RE =
   /^(?:ai_key:[a-z0-9_-]{1,40}|(?:imap|smtp|caldav)_pass:[a-z0-9_-]{1,64}|google_oauth_client_secret)$/i
 
-function sanitizeLocalAiUrlOverride(raw?: string): string | undefined {
-  if (!raw || typeof raw !== 'string') return undefined
-  const trimmed = raw.trim()
-  if (!trimmed) return undefined
-  try {
-    const withProto = /^https?:\/\//i.test(trimmed) ? trimmed : `http://${trimmed}`
-    const parsed = new URL(withProto)
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return undefined
-    const host = parsed.hostname.toLowerCase()
-    if (host === '169.254.169.254' || host === 'metadata.google.internal') return undefined
-    return trimmed
-  } catch {
-    return undefined
-  }
-}
-
 // A yes/no question shown by the main process as a native dialog. The page cannot
 // answer it, so it still protects the person if the page itself is ever compromised.
 async function confirmInMainProcess(
@@ -523,6 +508,9 @@ function registerIpc(): void {
     if (typeof key !== 'string' || !ALLOWED_RENDERER_SECRET_KEY_RE.test(key)) {
       return { ok: false, error: 'Unauthorized secret key.' }
     }
+    if (typeof value !== 'string' || !value.trim() || value.length > 8192) {
+      return { ok: false, error: 'A secret must be a non-empty piece of text.' }
+    }
     secrets.set(key, value)
     return { ok: true }
   })
@@ -538,7 +526,28 @@ function registerIpc(): void {
     broadcastDataUpdated()
     return { ok: true }
   })
-  ipcMain.handle('accounts:delete', (_, id: string) => {
+  ipcMain.handle('accounts:delete', async (event, id: string) => {
+    const account = db.getAccount(id)
+    if (!account) return { ok: false, error: 'Account not found.' }
+    if (
+      !(await confirmInMainProcess(event.sender, {
+        message: `Remove ${account.email} from EveryBox?`,
+        detail:
+          'Its mail, calendars, AI drafts and reminders are removed from this computer. Mail on the server is not touched.',
+        confirmLabel: 'Remove account'
+      }))
+    ) {
+      return { ok: false, error: 'Removing the account was not confirmed.' }
+    }
+    // Best effort: ask Google to end this sign-in too, without holding up the removal
+    const googleRefreshToken = (JSON.parse(secrets.get(`google_tokens:${id}`) || '{}') as { refresh_token?: string })
+      .refresh_token
+    if (googleRefreshToken) {
+      void fetch('https://oauth2.googleapis.com/revoke', {
+        method: 'POST',
+        body: new URLSearchParams({ token: googleRefreshToken })
+      }).catch(() => undefined)
+    }
     db.deleteAccount(id)
     secrets.delete(`google_tokens:${id}`)
     secrets.delete(`imap_pass:${id}`)
@@ -698,7 +707,7 @@ function registerIpc(): void {
         user: input.email,
         pass: input.password
       })
-      if (!test.ok) return { ok: false, error: test.error || 'IMAP connection failed.' }
+      if (!test.ok) return { ok: false, error: connectionFailureMessage(test.error) }
 
       db.clearDemoAccounts()
       const id = `imap-${randomUUID().slice(0, 8)}`
@@ -772,12 +781,24 @@ function registerIpc(): void {
     if (res.ok) broadcastDataUpdated()
     return res
   })
-  ipcMain.handle('folders:delete', async (_, input: FolderDeleteInput) => {
+  ipcMain.handle('folders:delete', async (event, input: FolderDeleteInput) => {
     if (
       input.moveMessagesToRole &&
       !['archive', 'inbox', 'trash'].includes(input.moveMessagesToRole)
     ) {
       return { ok: false, error: 'Invalid target folder role.' }
+    }
+    const preview = syncManager.getFolderDeletePreview(input.folderId)
+    if (!preview) return { ok: false, error: 'Folder not found.' }
+    const messages = `${preview.messageCount} message${preview.messageCount === 1 ? '' : 's'}`
+    if (
+      !(await confirmInMainProcess(event.sender, {
+        message: `Delete the folder "${preview.folderName}"?`,
+        detail: `${(input.strategy || preview.defaultStrategy) === 'delete-messages' ? `Its ${messages} are deleted too.` : `Its ${messages} are kept.`}${input.deleteChildren && preview.childCount > 0 ? ` ${preview.childCount} folder${preview.childCount === 1 ? '' : 's'} inside it are deleted too.` : ''} The folder is deleted on the server as well. This cannot be undone.`,
+        confirmLabel: 'Delete folder'
+      }))
+    ) {
+      return { ok: false, error: 'Deleting the folder was not confirmed.' }
     }
     const res = await syncManager.deleteFolder(input)
     if (res.ok) broadcastDataUpdated()
@@ -889,10 +910,23 @@ function registerIpc(): void {
     return { ok: true }
   })
 
-  ipcMain.handle('mail:delete-permanently', (_, threadIds: string[]) => {
-    const snapshots = threadIds
+  ipcMain.handle('mail:delete-permanently', async (event, threadIds: string[]) => {
+    const details = threadIds
       .map((tid) => db.getThreadDetail(tid))
       .filter((d): d is NonNullable<typeof d> => Boolean(d))
+    // Discarding the person's own draft needs no question; any other mail cannot be brought back
+    const mail = details.filter((d) => d.folderRole !== 'drafts')
+    if (
+      mail.length > 0 &&
+      !(await confirmInMainProcess(event.sender, {
+        message: `Permanently delete ${mail.length === 1 ? 'this conversation' : `${mail.length} conversations`}?`,
+        detail: `"${mail[0].subject.slice(0, 80)}"${mail.length > 1 ? ` and ${mail.length - 1} more` : ''} will be deleted from the server too. This cannot be undone.`,
+        confirmLabel: 'Delete permanently'
+      }))
+    ) {
+      return { ok: false, error: 'Deleting was not confirmed.' }
+    }
+    const snapshots = details
       .map((d) => ({
         threadId: d.id,
         accountId: d.accountId,
@@ -911,11 +945,25 @@ function registerIpc(): void {
     return { ok: true }
   })
 
-  ipcMain.handle('mail:empty-folder', (_, role: 'trash' | 'junk', accountIds?: string[]) => {
+  ipcMain.handle('mail:empty-folder', async (event, role: 'trash' | 'junk', accountIds?: string[]) => {
     if (role !== 'trash' && role !== 'junk') {
       return { ok: false, error: 'Only trash or junk folders can be emptied.' }
     }
     const threads = db.listThreads({ accountIds, mailbox: role, limit: 500 })
+    const label = role === 'trash' ? 'Trash' : 'Junk'
+    const from = accountIds?.length
+      ? db.listAccounts().filter((a) => accountIds.includes(a.id)).map((a) => a.email).join(', ')
+      : 'every account'
+    if (
+      threads.length > 0 &&
+      !(await confirmInMainProcess(event.sender, {
+        message: `Empty ${label}?`,
+        detail: `${threads.length === 500 ? '500 or more' : threads.length} conversation${threads.length === 1 ? '' : 's'} in ${label} for ${from} will be deleted permanently, on the server too. This cannot be undone.`,
+        confirmLabel: `Empty ${label}`
+      }))
+    ) {
+      return { ok: false, error: `Emptying ${label} was not confirmed.` }
+    }
     const snapshots = threads
       .map((t) => db.getThreadDetail(t.id))
       .filter((d): d is NonNullable<typeof d> => Boolean(d))
@@ -967,7 +1015,7 @@ function registerIpc(): void {
     const safePayload: SendEmailPayload = { ...payload, attachments: attCheck.attachments }
     const res = await syncManager.sendEmail(safePayload)
     if (res.ok) {
-      db.recordSentRecipients(safePayload.to, safePayload.cc, safePayload.bcc)
+      db.recordSentRecipients(safePayload.accountId, safePayload.to, safePayload.cc, safePayload.bcc)
     }
     if (res.ok && payload.threadId) {
       const preDraft = db.getPreDraft(payload.threadId)
@@ -1428,18 +1476,21 @@ function registerIpc(): void {
   // ---- AI Suite ----
   ipcMain.handle(
     'ai:detect-local',
-    (_, overrides?: { localOpenAiUrl?: string; ollamaUrl?: string; lmStudioUrl?: string }) =>
-      detectLocalAI(
-        db.getSettings().ai,
+    (_, overrides?: { localOpenAiUrl?: string; ollamaUrl?: string; lmStudioUrl?: string }) => {
+      const ai = db.getSettings().ai
+      const saved = [ai.localOpenAiUrl, ai.ollamaUrl, ai.lmStudioUrl]
+      return detectLocalAI(
+        ai,
         secrets,
         overrides
           ? {
-              localOpenAiUrl: sanitizeLocalAiUrlOverride(overrides.localOpenAiUrl),
-              ollamaUrl: sanitizeLocalAiUrlOverride(overrides.ollamaUrl),
-              lmStudioUrl: sanitizeLocalAiUrlOverride(overrides.lmStudioUrl)
+              localOpenAiUrl: localAiDetectUrl(overrides.localOpenAiUrl, saved),
+              ollamaUrl: localAiDetectUrl(overrides.ollamaUrl, saved),
+              lmStudioUrl: localAiDetectUrl(overrides.lmStudioUrl, saved)
             }
           : undefined
       )
+    }
   )
   ipcMain.handle('ai:ask', (_, question: string, accountIds?: string[]) =>
     askInboxAssistant(question, accountIds, db, secrets)
@@ -1588,7 +1639,8 @@ function registerIpc(): void {
   // ---- Autopilot Rules & Logs ----
   ipcMain.handle('autopilot:list-rules', () => db.listAutopilotRules())
   ipcMain.handle('autopilot:compile-rule', (_, prompt: string) => compileNaturalLanguageRule(prompt, db, secrets))
-  ipcMain.handle('autopilot:save-rule', (_, rule: AutopilotRule) => {
+  ipcMain.handle('autopilot:save-rule', (_, raw: unknown) => {
+    const rule = parseAutopilotRule(raw)
     const saved: AutopilotRule = { ...rule, id: rule.id || randomUUID(), createdAt: rule.createdAt || Date.now() }
     db.upsertAutopilotRule(saved)
     broadcastDataUpdated()

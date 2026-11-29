@@ -1,4 +1,4 @@
-import { safeStorage } from 'electron'
+import { app, safeStorage } from 'electron'
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'fs'
 import { dirname, join } from 'path'
 
@@ -24,13 +24,16 @@ export class SecretStore {
     this.load()
   }
 
+  // A vault that cannot be read is moved aside with a timestamp, never overwritten by the next save
   private load(): void {
+    if (!existsSync(this.filePath)) return
+    const text = readFileSync(this.filePath, 'utf8')
     try {
-      if (existsSync(this.filePath)) {
-        this.cache = JSON.parse(readFileSync(this.filePath, 'utf8'))
-      }
+      this.cache = JSON.parse(text)
     } catch {
-      this.cache = {}
+      const aside = `${this.filePath}.unreadable-${Date.now()}`
+      renameSync(this.filePath, aside)
+      console.error(`[secrets] The saved secrets could not be read and were moved to ${aside}. Sign in again to restore them.`)
     }
   }
 
@@ -61,6 +64,8 @@ export class SecretStore {
       const buf = Buffer.from(raw, 'base64')
       const asUtf8 = buf.toString('utf8')
       if (asUtf8.startsWith('plain:')) {
+        // Unencrypted entries are only a development migration path; the installed app refuses them
+        if (app.isPackaged) return null
         const plaintext = asUtf8.slice(6)
         if (safeStorage.isEncryptionAvailable()) {
           // Transparently upgrade legacy plaintext entries to OS-encrypted storage
@@ -83,6 +88,6 @@ export class SecretStore {
   }
 
   has(key: string): boolean {
-    return key in this.cache
+    return this.get(key) !== null
   }
 }
