@@ -6,7 +6,7 @@ import type { AssistantProposedAction, AssistantResponse, AutopilotAction, Autop
 
 function formatRuleConditionPills(c: AutopilotCondition): string[] {
   const pills: string[] = []
-  if (c.fromContains) pills.push(`From contains "${c.fromContains}"`)
+  if (c.fromContains) pills.push(`From ${c.fromContains}`)
   if (c.subjectContains) pills.push(`Subject contains "${c.subjectContains}"`)
   if (c.bodyContains) pills.push(`Body contains "${c.bodyContains}"`)
   if (c.category) pills.push(`Category: ${c.category}`)
@@ -435,13 +435,33 @@ export const AssistantView: React.FC<{ width?: number }> = ({ width = 390 }) => 
                             >
                               <div className="min-w-0 flex-1">
                                 <div className="text-[12.5px] font-semibold" style={{ color: 'var(--text-primary)' }}>
-                                  {action.label}
+                                  {`${
+                                    {
+                                      trash_threads: 'Move to Trash',
+                                      archive_threads: 'Archive',
+                                      move_threads: 'Move',
+                                      mark_read: 'Mark read',
+                                      mark_unread: 'Mark unread',
+                                      star_threads: 'Star'
+                                    }[action.type]
+                                  } ${action.threadIds.length} thread${action.threadIds.length === 1 ? '' : 's'}${
+                                    action.type === 'move_threads' ? ` to ${action.folderName}` : ''
+                                  }`}
                                 </div>
-                                {action.description && (
+                                {(action.preview || []).map((p, i) => (
+                                  <div key={i} className="mt-0.5 truncate text-[11.5px]" style={{ color: 'var(--text-secondary)' }}>
+                                    {p.from} · {p.subject || '(no subject)'}
+                                  </div>
+                                ))}
+                                {action.threadIds.length > (action.preview || []).length && (action.preview || []).length > 0 && (
                                   <div className="mt-0.5 text-[11.5px]" style={{ color: 'var(--text-muted)' }}>
-                                    {action.description}
+                                    and {action.threadIds.length - (action.preview || []).length} more
                                   </div>
                                 )}
+                                <div className="mt-0.5 text-[11.5px]" style={{ color: 'var(--text-muted)' }}>
+                                  {action.label}
+                                  {action.description ? ` — ${action.description}` : ''}
+                                </div>
                               </div>
                               {doneText ? (
                                 <span

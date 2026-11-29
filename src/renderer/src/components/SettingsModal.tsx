@@ -1815,7 +1815,7 @@ export const SettingsModal: React.FC = () => {
                                 className="w-full rounded-lg border px-3 py-2 text-[12.5px] outline-none"
                                 style={{ background: 'var(--bg-main)', borderColor: 'var(--border-strong)' }}
                               >
-                                <option value="auto">Auto (best available)</option>
+                                <option value="auto">Auto (main AI provider)</option>
                                 <option value="jev">Jev (TypeSafe AI)</option>
                                 <option value="gemini-decisions">Gemini Decisions</option>
                                 <option value="openai-decisions">OpenAI Decisions</option>
@@ -1824,6 +1824,26 @@ export const SettingsModal: React.FC = () => {
                                 <option value="off">Off</option>
                               </select>
                             </div>
+
+                            {/* Where mail goes for the current choice */}
+                            <p className="text-[11.5px]" style={{ color: 'var(--text-secondary)' }}>
+                              {(() => {
+                                const p = decision.provider || 'auto'
+                                if (p === 'off') return 'Background triage is off. No mail is sent anywhere for it.'
+                                if (p === 'jev') return 'Each new email is sent to Jev (TypeSafe AI) servers for triage.'
+                                if (p === 'openrouter-jev') return 'Each new email is sent to OpenRouter servers for triage.'
+                                if (p === 'gemini-decisions') return 'Each new email is sent to Google (Gemini) servers for triage.'
+                                if (p === 'openai-decisions') return 'Each new email is sent to OpenAI servers for triage.'
+                                const main = draft.ai.provider
+                                if (main === 'claude-cli' || main === 'codex-cli' || main === 'antigravity-cli') {
+                                  return 'Background triage does not run while an agent CLI is the main AI provider.'
+                                }
+                                if (main === 'local-openai' || main === 'ollama' || main === 'lmstudio') {
+                                  return 'New email is triaged by your main AI provider, the local server set above, and stays on this computer.'
+                                }
+                                return `New email is triaged by your main AI provider and sent to ${{ anthropic: 'Anthropic', gemini: 'Google (Gemini)', openai: 'OpenAI', grok: 'xAI (Grok)' }[main]} servers. A saved key never switches triage to another cloud service by itself.`
+                              })()}
+                            </p>
 
                             {/* Privacy note for Gemini Decisions */}
                             {decision.provider === 'gemini-decisions' && (
