@@ -163,6 +163,30 @@ export default function OnboardingScreen() {
             </View>
           )}
 
+          <Pressable
+            onPress={() => {
+              void Haptics.selectionAsync()
+              router.push('/pair-desktop')
+            }}
+            style={[
+              styles.providerCard,
+              { backgroundColor: theme.bgElevated, borderColor: theme.accent }
+            ]}
+          >
+            <View style={[styles.providerIcon, { backgroundColor: theme.bgMain }]}>
+              <Mail size={18} color={theme.accentText} />
+            </View>
+            <View style={{ flex: 1 }}>
+              <Text style={[styles.providerTitle, { color: theme.accentText }]}>
+                Pair with EveryBox Desktop
+              </Text>
+              <Text style={[styles.providerSub, { color: theme.textMuted }]}>
+                Sync Classic Outlook &amp; corporate accounts (mail + calendar) directly from your PC
+              </Text>
+            </View>
+            <ArrowRight size={17} color={theme.accentText} />
+          </Pressable>
+
           {QUICK_PROVIDERS.filter((p) => !(hasBuiltInGoogle && p.id === 'gmail-oauth')).map((p) => (
             <Pressable
               key={p.id}

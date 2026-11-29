@@ -382,6 +382,43 @@ const api = {
   getAppVersion: (): Promise<string> => ipcRenderer.invoke('app:getVersion'),
   checkForUpdates: (): Promise<AppUpdateStatus> => ipcRenderer.invoke('app:checkForUpdates'),
 
+  // Desktop Companion Bridge (Mobile Pairing)
+  getCompanionStatus: (): Promise<{
+    enabled: boolean
+    running: boolean
+    port: number
+    hostName: string
+    urls: string[]
+    hasPairedToken: boolean
+    pairingCode: string | null
+    pairingExpiresAt: number | null
+  }> => ipcRenderer.invoke('companion:status'),
+  setCompanionEnabled: (enabled: boolean): Promise<{
+    enabled: boolean
+    running: boolean
+    port: number
+    hostName: string
+    urls: string[]
+    hasPairedToken: boolean
+    pairingCode: string | null
+    pairingExpiresAt: number | null
+  }> => ipcRenderer.invoke('companion:set-enabled', enabled),
+  generateCompanionPairingCode: (): Promise<{
+    code: string
+    expiresAt: number
+    urls: string[]
+  }> => ipcRenderer.invoke('companion:generate-code'),
+  revokeCompanionTokens: (): Promise<{
+    enabled: boolean
+    running: boolean
+    port: number
+    hostName: string
+    urls: string[]
+    hasPairedToken: boolean
+    pairingCode: string | null
+    pairingExpiresAt: number | null
+  }> => ipcRenderer.invoke('companion:revoke-tokens'),
+
   // Contact Autocomplete
   searchContacts: (
     query: string,

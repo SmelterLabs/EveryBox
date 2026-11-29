@@ -1,4 +1,4 @@
-export type AccountProvider = 'gmail' | 'imap' | 'microsoft' | 'outlook-local'
+export type AccountProvider = 'gmail' | 'imap' | 'microsoft' | 'outlook-local' | 'companion'
 
 export type ThemeId = 'light' | 'paper' | 'dark' | 'black' | 'graphite'
 

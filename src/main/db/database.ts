@@ -965,6 +965,19 @@ export class GlassmailDB {
       .run('app_settings', JSON.stringify(settings))
   }
 
+  getRawKv(key: string): string | null {
+    const row = this.db.prepare('SELECT value FROM kv_settings WHERE key = ?').get(key) as
+      | { value: string }
+      | undefined
+    return row ? row.value : null
+  }
+
+  setRawKv(key: string, value: string): void {
+    this.db
+      .prepare('INSERT INTO kv_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
+      .run(key, value)
+  }
+
   // ---- Accounts ----
   listAccounts(): Account[] {
     const rows = this.db

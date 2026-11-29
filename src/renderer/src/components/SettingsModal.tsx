@@ -88,6 +88,33 @@ export const SettingsModal: React.FC = () => {
   // Contact autocomplete deep harvest
   const [contactCount, setContactCount] = useState<number | null>(null)
   const [harvestingContacts, setHarvestingContacts] = useState(false)
+
+  // Desktop Companion Bridge (Mobile Pairing)
+  const [companionStatus, setCompanionStatus] = useState<{
+    enabled: boolean
+    running: boolean
+    port: number
+    hostName: string
+    urls: string[]
+    hasPairedToken: boolean
+    pairingCode: string | null
+    pairingExpiresAt: number | null
+  } | null>(null)
+
+  const refreshCompanionStatus = useCallback(async () => {
+    try {
+      const st = await window.glassmail.getCompanionStatus()
+      setCompanionStatus(st)
+    } catch {
+      // ignore
+    }
+  }, [])
+
+  useEffect(() => {
+    if (settingsOpen) {
+      void refreshCompanionStatus()
+    }
+  }, [settingsOpen, refreshCompanionStatus])
   const [pendingContactPrompt, setPendingContactPrompt] = useState<{ accountId?: string; email: string } | null>(null)
 
   useEffect(() => {
@@ -2300,6 +2327,130 @@ export const SettingsModal: React.FC = () => {
             {/* GENERAL / APPEARANCE TAB */}
             {tab === 'general' && (
               <div className="space-y-6">
+                {/* Mobile Companion Bridge Card */}
+                <div
+                  className="rounded-xl border p-4 space-y-3"
+                  style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
+                >
+                  <div className="flex items-center justify-between gap-3">
+                    <div>
+                      <div className="text-[13px] font-semibold">Mobile Companion Bridge (Phone Sync)</div>
+                      <div className="text-[12px]" style={{ color: 'var(--text-muted)' }}>
+                        Mirror Classic Outlook and Desktop accounts (mail + calendar) directly to EveryBox Mobile over Wi-Fi or your VPN.
+                      </div>
+                    </div>
+                    <button
+                      onClick={async () => {
+                        const next = !(companionStatus?.enabled ?? false)
+                        const st = await window.glassmail.setCompanionEnabled(next)
+                        setCompanionStatus(st)
+                        showToast(next ? 'Mobile Companion Bridge enabled' : 'Mobile Companion Bridge turned off')
+                      }}
+                      className="rounded-lg px-3 py-1.5 text-[12px] font-semibold cursor-pointer"
+                      style={{
+                        background: companionStatus?.enabled ? 'var(--accent-btn)' : 'var(--bg-main)',
+                        color: companionStatus?.enabled ? '#ffffff' : 'var(--text-primary)',
+                        border: '1px solid var(--border-strong)'
+                      }}
+                    >
+                      {companionStatus?.enabled ? 'Enabled' : 'Enable'}
+                    </button>
+                  </div>
+
+                  {companionStatus?.enabled && (
+                    <div className="space-y-2.5 pt-1">
+                      <div className="text-[12px]" style={{ color: 'var(--text-secondary)' }}>
+                        Status: <span className="font-semibold">{companionStatus.running ? `Running on port ${companionStatus.port}` : 'Starting…'}</span>
+                        {companionStatus.hasPairedToken ? ' · Paired device active' : ''}
+                      </div>
+
+                      {companionStatus.urls.length > 0 && (
+                        <div className="space-y-1">
+                          <div className="text-[11px] font-semibold uppercase tracking-wide" style={{ color: 'var(--text-muted)' }}>
+                            Desktop Address (enter on your phone)
+                          </div>
+                          <div className="flex flex-wrap gap-2">
+                            {companionStatus.urls.map((u) => (
+                              <button
+                                key={u}
+                                onClick={() => {
+                                  void window.glassmail.copyText(u, 'Copied Companion URL')
+                                  showToast(`Copied ${u}`)
+                                }}
+                                className="flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-[12px] font-mono cursor-pointer"
+                                style={{
+                                  background: 'var(--bg-main)',
+                                  borderColor: 'var(--border-strong)',
+                                  color: 'var(--text-primary)'
+                                }}
+                              >
+                                <Copy size={12} />
+                                {u}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+
+                      <div className="flex flex-wrap items-center gap-2 pt-1">
+                        <button
+                          onClick={async () => {
+                            await window.glassmail.generateCompanionPairingCode()
+                            await refreshCompanionStatus()
+                          }}
+                          className="rounded-lg px-3 py-1.5 text-[12px] font-semibold cursor-pointer"
+                          style={{ background: 'var(--accent-btn)', color: '#ffffff' }}
+                        >
+                          Generate 6-Digit Pairing Code
+                        </button>
+                        {companionStatus.hasPairedToken && (
+                          <button
+                            onClick={async () => {
+                              const st = await window.glassmail.revokeCompanionTokens()
+                              setCompanionStatus(st)
+                              showToast('Revoked paired mobile devices')
+                            }}
+                            className="rounded-lg border px-3 py-1.5 text-[12px] font-semibold cursor-pointer"
+                            style={{
+                              background: 'transparent',
+                              borderColor: 'var(--danger)',
+                              color: 'var(--danger)'
+                            }}
+                          >
+                            Revoke Paired Phones
+                          </button>
+                        )}
+                      </div>
+
+                      {companionStatus.pairingCode && (
+                        <div
+                          className="rounded-lg border px-3 py-2 flex items-center justify-between"
+                          style={{ background: 'var(--bg-main)', borderColor: 'var(--accent)' }}
+                        >
+                          <div>
+                            <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                              One-time pairing code (valid 5 min)
+                            </div>
+                            <div className="text-[20px] font-mono font-bold tracking-widest" style={{ color: 'var(--accent-text)' }}>
+                              {companionStatus.pairingCode.slice(0, 3)} {companionStatus.pairingCode.slice(3)}
+                            </div>
+                          </div>
+                          <button
+                            onClick={() => {
+                              void window.glassmail.copyText(companionStatus.pairingCode!, 'Copied pairing code')
+                              showToast('Copied pairing code')
+                            }}
+                            className="rounded-md px-2.5 py-1 text-[12px] font-semibold cursor-pointer"
+                            style={{ background: 'var(--accent-soft)', color: 'var(--accent-text)' }}
+                          >
+                            Copy
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+
                 <div
                   className="flex items-center justify-between gap-3 rounded-xl border p-4"
                   style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}

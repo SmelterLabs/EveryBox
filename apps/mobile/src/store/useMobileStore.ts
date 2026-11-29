@@ -48,6 +48,11 @@ import {
 } from '../db/mobileDatabase'
 import { createRemoteOrLocalEvent, syncAllCalendars } from '../sync/calendarSync'
 import {
+  companionSecretKey,
+  saveCompanionToken,
+  type CompanionDesktopAccount
+} from '../sync/companionClient'
+import {
   DEFAULT_AI_CONFIG,
   type MobileAiConfig
 } from '../ai/mobileAi'
@@ -115,6 +120,11 @@ interface MobileAppState {
   setCategory: (category: InboxCategory) => void
   connectImapAccount: (input: ConnectImapInput) => Promise<void>
   connectOAuthAccount: (input: ConnectOAuthInput) => Promise<void>
+  connectCompanionAccounts: (input: {
+    baseUrl: string
+    token: string
+    accounts: CompanionDesktopAccount[]
+  }) => Promise<void>
   removeAccount: (accountId: string) => Promise<void>
   createCalendarEvent: (opts: {
     accountId?: string
@@ -494,11 +504,52 @@ export const useMobileStore = create<MobileAppState>((set, get) => ({
     }
   },
 
+  connectCompanionAccounts: async ({ baseUrl, token, accounts: desktopAccounts }) => {
+    const created: StoredAccount[] = []
+    for (const acc of desktopAccounts) {
+      const accountId = `acc-comp-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
+      await saveCompanionToken(accountId, token)
+      const stored: StoredAccount = {
+        id: accountId,
+        provider: 'companion',
+        name: acc.name || acc.email.split('@')[0],
+        email: acc.email,
+        username: acc.id, // Desktop accountId
+        imapHost: baseUrl, // Desktop Companion Bridge URL
+        color: acc.color || '#3B82F6',
+        icon: (acc.icon as AccountIconId) || 'briefcase',
+        signatureHtml: '',
+        isEnabled: true,
+        calendarEnabled: acc.calendarEnabled !== false,
+        syncStatus: 'syncing'
+      }
+      upsertAccount(stored)
+      created.push(stored)
+    }
+
+    get().reloadFromDb()
+    set({ isSyncing: true })
+    try {
+      for (const stored of created) {
+        await syncSingleAccount(stored)
+      }
+      get().reloadFromDb()
+      get().showToast(
+        `Synced ${created.length} Desktop account${created.length === 1 ? '' : 's'}`,
+        undefined,
+        2600
+      )
+    } finally {
+      set({ isSyncing: false })
+    }
+  },
+
   removeAccount: async (accountId) => {
     try {
       await deleteSecret(secretKeyForAccount(accountId))
       await deleteSecret(oauthSecretKey('gmail', accountId))
       await deleteSecret(oauthSecretKey('microsoft', accountId))
+      await deleteSecret(companionSecretKey(accountId))
     } catch {
       // Non-fatal if secret already absent
     }

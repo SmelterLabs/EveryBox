@@ -1,0 +1,454 @@
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'http'
+import { networkInterfaces, hostname } from 'os'
+import { randomBytes, randomInt, timingSafeEqual } from 'crypto'
+import type { GlassmailDB } from '../db/database'
+import type { SecretStore } from '../security/secrets'
+import type { SyncManager } from '../mail/sync-manager'
+import type { Folder, SendEmailPayload } from '../../shared/types'
+
+export const COMPANION_DEFAULT_PORT = 47832
+const COMPANION_TOKEN_SECRET_KEY = 'companion:bearer_token'
+const COMPANION_ENABLED_KV = 'companion_bridge_enabled'
+const MAX_BODY_BYTES = 1_048_576 // 1 MiB
+
+export interface CompanionBridgeStatus {
+  enabled: boolean
+  running: boolean
+  port: number
+  hostName: string
+  urls: string[]
+  hasPairedToken: boolean
+  pairingCode: string | null
+  pairingExpiresAt: number | null
+}
+
+function sendJson(res: ServerResponse, statusCode: number, body: unknown): void {
+  const payload = JSON.stringify(body)
+  res.writeHead(statusCode, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store'
+  })
+  res.end(payload)
+}
+
+function readJsonBody<T>(req: IncomingMessage): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = []
+    let total = 0
+    req.on('data', (chunk: Buffer) => {
+      total += chunk.length
+      if (total > MAX_BODY_BYTES) {
+        reject(new Error('Request body too large'))
+        req.destroy()
+        return
+      }
+      chunks.push(chunk)
+    })
+    req.on('end', () => {
+      try {
+        const raw = Buffer.concat(chunks).toString('utf-8')
+        resolve((raw ? JSON.parse(raw) : {}) as T)
+      } catch {
+        reject(new Error('Invalid JSON payload'))
+      }
+    })
+    req.on('error', reject)
+  })
+}
+
+function listReachableUrls(port: number): string[] {
+  const urls: string[] = []
+  const ifaces = networkInterfaces()
+  for (const entries of Object.values(ifaces)) {
+    for (const info of entries || []) {
+      if (info.family !== 'IPv4' || info.internal) continue
+      // Prefer LAN (192.168/10/172) and VPN (100.64.0.0/10 Tailscale) addresses
+      urls.push(`http://${info.address}:${port}`)
+    }
+  }
+  return Array.from(new Set(urls))
+}
+
+export class CompanionBridge {
+  private server: Server | null = null
+  private port = COMPANION_DEFAULT_PORT
+  private pairingCode: string | null = null
+  private pairingExpiresAt: number | null = null
+
+  constructor(
+    private db: GlassmailDB,
+    private secrets: SecretStore,
+    private syncManager: SyncManager,
+    private broadcastDataUpdated: () => void
+  ) {}
+
+  isEnabled(): boolean {
+    try {
+      const row = this.db.getRawKv?.(COMPANION_ENABLED_KV)
+      return row === '1'
+    } catch {
+      return false
+    }
+  }
+
+  getStatus(): CompanionBridgeStatus {
+    const enabled = this.isEnabled()
+    const now = Date.now()
+    if (this.pairingExpiresAt && this.pairingExpiresAt < now) {
+      this.pairingCode = null
+      this.pairingExpiresAt = null
+    }
+    return {
+      enabled,
+      running: Boolean(this.server?.listening),
+      port: this.port,
+      hostName: hostname(),
+      urls: listReachableUrls(this.port),
+      hasPairedToken: Boolean(this.secrets.get(COMPANION_TOKEN_SECRET_KEY)),
+      pairingCode: this.pairingCode,
+      pairingExpiresAt: this.pairingExpiresAt
+    }
+  }
+
+  startIfEnabled(): void {
+    if (this.isEnabled()) {
+      this.start()
+    }
+  }
+
+  setEnabled(enabled: boolean): CompanionBridgeStatus {
+    this.db.setRawKv?.(COMPANION_ENABLED_KV, enabled ? '1' : '0')
+    if (enabled) {
+      this.start()
+    } else {
+      this.stop()
+    }
+    return this.getStatus()
+  }
+
+  generatePairingCode(): { code: string; expiresAt: number; urls: string[] } {
+    if (!this.isEnabled()) {
+      this.setEnabled(true)
+    } else if (!this.server?.listening) {
+      this.start()
+    }
+    const raw = String(randomInt(100_000, 999_999))
+    this.pairingCode = raw
+    this.pairingExpiresAt = Date.now() + 5 * 60_000
+    return {
+      code: raw,
+      expiresAt: this.pairingExpiresAt,
+      urls: listReachableUrls(this.port)
+    }
+  }
+
+  revokeTokens(): CompanionBridgeStatus {
+    this.secrets.delete(COMPANION_TOKEN_SECRET_KEY)
+    this.pairingCode = null
+    this.pairingExpiresAt = null
+    return this.getStatus()
+  }
+
+  start(): void {
+    if (this.server?.listening) return
+    const srv = createServer((req, res) => {
+      void this.handleRequest(req, res)
+    })
+    srv.on('error', (err) => {
+      console.error('[CompanionBridge] Server error:', err.message)
+    })
+    srv.listen(this.port, '0.0.0.0', () => {
+      console.log(`[CompanionBridge] Listening on port ${this.port}`)
+    })
+    this.server = srv
+  }
+
+  stop(): void {
+    if (this.server) {
+      try {
+        this.server.close()
+      } catch {
+        // ignore
+      }
+      this.server = null
+    }
+  }
+
+  private getOrCreateToken(): string {
+    const existing = this.secrets.get(COMPANION_TOKEN_SECRET_KEY)
+    if (existing) return existing
+    const fresh = randomBytes(32).toString('base64url')
+    this.secrets.set(COMPANION_TOKEN_SECRET_KEY, fresh)
+    return fresh
+  }
+
+  private isAuthorized(req: IncomingMessage): boolean {
+    const stored = this.secrets.get(COMPANION_TOKEN_SECRET_KEY)
+    if (!stored) return false
+    const header = req.headers.authorization || ''
+    if (!header.startsWith('Bearer ')) return false
+    const provided = header.slice('Bearer '.length).trim()
+    const a = Buffer.from(provided, 'utf-8')
+    const b = Buffer.from(stored, 'utf-8')
+    if (a.length !== b.length) return false
+    return timingSafeEqual(a, b)
+  }
+
+  private async handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    try {
+      const url = new URL(req.url || '/', `http://127.0.0.1:${this.port}`)
+      const path = url.pathname
+
+      if (req.method === 'GET' && path === '/api/companion/health') {
+        sendJson(res, 200, { ok: true, app: 'EveryBox Desktop', hostName: hostname() })
+        return
+      }
+
+      if (req.method === 'POST' && path === '/api/companion/pair') {
+        const body = await readJsonBody<{ code?: string }>(req)
+        const submitted = (body.code || '').replace(/\s+/g, '').trim()
+        const now = Date.now()
+        if (
+          !this.pairingCode ||
+          !this.pairingExpiresAt ||
+          this.pairingExpiresAt < now ||
+          submitted.length !== 6
+        ) {
+          sendJson(res, 401, { ok: false, error: 'Invalid or expired pairing code.' })
+          return
+        }
+        const a = Buffer.from(submitted, 'utf-8')
+        const b = Buffer.from(this.pairingCode, 'utf-8')
+        if (a.length !== b.length || !timingSafeEqual(a, b)) {
+          sendJson(res, 401, { ok: false, error: 'Incorrect pairing code.' })
+          return
+        }
+        // Consume single-use code
+        this.pairingCode = null
+        this.pairingExpiresAt = null
+        const token = this.getOrCreateToken()
+        const accounts = this.db
+          .listAccounts()
+          .filter((acc) => !acc.isDemo && acc.isEnabled)
+          .map((acc) => ({
+            id: acc.id,
+            provider: acc.provider,
+            name: acc.name,
+            email: acc.email,
+            color: acc.color,
+            icon: acc.icon,
+            calendarEnabled: acc.calendarEnabled !== false
+          }))
+        sendJson(res, 200, {
+          ok: true,
+          token,
+          hostName: hostname(),
+          accounts
+        })
+        return
+      }
+
+      // All remaining routes require Bearer token authentication
+      if (!this.isAuthorized(req)) {
+        sendJson(res, 401, { ok: false, error: 'Unauthorized companion token.' })
+        return
+      }
+
+      if (req.method === 'GET' && path === '/api/companion/accounts') {
+        const accounts = this.db
+          .listAccounts()
+          .filter((acc) => !acc.isDemo && acc.isEnabled)
+          .map((acc) => ({
+            id: acc.id,
+            provider: acc.provider,
+            name: acc.name,
+            email: acc.email,
+            color: acc.color,
+            icon: acc.icon,
+            calendarEnabled: acc.calendarEnabled !== false
+          }))
+        sendJson(res, 200, { ok: true, accounts })
+        return
+      }
+
+      if (req.method === 'GET' && path === '/api/companion/sync') {
+        const accountId = url.searchParams.get('accountId')?.trim()
+        const limit = Math.min(80, Math.max(10, Number(url.searchParams.get('limit') || '40')))
+        if (!accountId) {
+          sendJson(res, 400, { ok: false, error: 'Missing accountId' })
+          return
+        }
+
+        const threads = this.db.listThreads({
+          accountIds: [accountId],
+          mailbox: 'inbox',
+          limit
+        })
+
+        const hydratedThreads = threads.map((t) => {
+          const detail = this.db.getThreadDetail(t.id)
+          return {
+            id: t.id,
+            subject: t.subject,
+            snippet: t.snippet,
+            latestFrom: t.latestFrom,
+            lastMessageAt: t.lastMessageAt,
+            messageCount: t.messageCount,
+            isRead: t.isRead,
+            isStarred: t.isStarred,
+            isReplied: (detail?.messages || []).some((m) => m.isSent),
+            hasAttachments: t.hasAttachments,
+            category: t.category,
+            folderRole: t.folderRole,
+            signInCode: t.signInCode,
+            messages: (detail?.messages || []).map((m) => ({
+              id: m.id,
+              remoteId: m.remoteId,
+              messageIdHeader: m.messageIdHeader || m.id,
+              fromName: m.from?.name || m.from?.email || 'Unknown',
+              fromEmail: m.from?.email || '',
+              to: m.to || [],
+              subject: m.subject,
+              snippet: m.snippet,
+              bodyText: m.bodyText || '',
+              bodyHtml: m.bodyHtml || '',
+              sentAt: m.date,
+              isRead: m.isRead,
+              isStarred: m.isStarred,
+              isSelf: m.isSent,
+              attachments: (m.attachments || []).map((a) => ({
+                filename: a.filename,
+                contentType: a.mimeType || 'application/octet-stream',
+                size: a.size || 0
+              }))
+            }))
+          }
+        })
+
+        const now = Date.now()
+        const events = this.db
+          .listCalendarEvents(now - 7 * 86_400_000, now + 35 * 86_400_000, [accountId])
+          .map((ev) => ({
+            id: ev.id,
+            calendarId: ev.calendarId,
+            calendarName: ev.calendarName,
+            remoteId: ev.remoteId,
+            title: ev.title,
+            description: ev.description || '',
+            location: ev.location || '',
+            startAt: ev.startAt,
+            endAt: ev.endAt,
+            allDay: ev.allDay,
+            meetingUrl: ev.meetingUrl,
+            attendees: ev.attendees || []
+          }))
+
+        sendJson(res, 200, {
+          ok: true,
+          syncedAt: now,
+          threads: hydratedThreads,
+          calendarEvents: events
+        })
+        return
+      }
+
+      if (req.method === 'POST' && path === '/api/companion/mutate') {
+        const body = await readJsonBody<{
+          threadId?: string
+          action?: 'read' | 'unread' | 'star' | 'unstar' | 'archive' | 'trash' | 'delete'
+        }>(req)
+        if (!body.threadId || !body.action) {
+          sendJson(res, 400, { ok: false, error: 'Missing threadId or action' })
+          return
+        }
+        const tid = body.threadId
+        if (body.action === 'read' || body.action === 'unread') {
+          this.db.setThreadRead([tid], body.action === 'read')
+          void this.syncManager.syncThreadMutationToRemote([tid], body.action)
+        } else if (body.action === 'star' || body.action === 'unstar') {
+          this.db.setThreadStarred([tid], body.action === 'star')
+          void this.syncManager.syncThreadMutationToRemote([tid], body.action)
+        } else if (body.action === 'archive' || body.action === 'trash') {
+          const role: Folder['role'] = body.action === 'archive' ? 'archive' : 'trash'
+          const detail = this.db.getThreadDetail(tid)
+          const snapshots = detail
+            ? [
+                {
+                  threadId: detail.id,
+                  accountId: detail.accountId,
+                  folderRole: detail.folderRole,
+                  folderName: detail.folderName,
+                  messageRemoteIds: detail.messages.map((m) => m.remoteId),
+                  messageFolders: detail.messages.map((m) => ({
+                    remoteId: m.remoteId,
+                    messageIdHeader: m.messageIdHeader,
+                    folderRole: m.folderRole,
+                    folderName: m.folderName
+                  }))
+                }
+              ]
+            : []
+          this.db.moveThreads([tid], role)
+          void this.syncManager.syncThreadMutationToRemote([tid], 'move', role, snapshots)
+        } else if (body.action === 'delete') {
+          const detail = this.db.getThreadDetail(tid)
+          const snapshots = detail
+            ? [
+                {
+                  threadId: detail.id,
+                  accountId: detail.accountId,
+                  folderRole: detail.folderRole,
+                  messageRemoteIds: detail.messages.map((m) => m.remoteId),
+                  messageFolders: detail.messages.map((m) => ({
+                    remoteId: m.remoteId,
+                    messageIdHeader: m.messageIdHeader,
+                    folderRole: m.folderRole,
+                    folderName: m.folderName
+                  }))
+                }
+              ]
+            : []
+          this.db.deleteThreadsPermanently([tid])
+          void this.syncManager.syncThreadMutationToRemote([tid], 'delete', undefined, snapshots)
+        }
+        this.broadcastDataUpdated()
+        sendJson(res, 200, { ok: true })
+        return
+      }
+
+      if (req.method === 'POST' && path === '/api/companion/send') {
+        const body = await readJsonBody<{
+          accountId?: string
+          to?: string[]
+          cc?: string[]
+          bcc?: string[]
+          subject?: string
+          bodyText?: string
+          inReplyTo?: string
+        }>(req)
+        if (!body.accountId || !body.to || body.to.length === 0) {
+          sendJson(res, 400, { ok: false, error: 'Missing accountId or recipients' })
+          return
+        }
+        const payload: SendEmailPayload = {
+          accountId: body.accountId,
+          to: body.to,
+          cc: body.cc || [],
+          bcc: body.bcc || [],
+          subject: body.subject || '(No subject)',
+          bodyHtml: `<p>${(body.bodyText || '').replace(/\n/g, '<br/>')}</p>`,
+          bodyText: body.bodyText || ''
+        }
+        const result = await this.syncManager.sendEmail(payload)
+        this.broadcastDataUpdated()
+        sendJson(res, result.ok ? 200 : 500, result)
+        return
+      }
+
+      sendJson(res, 404, { ok: false, error: 'Not found' })
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      sendJson(res, 500, { ok: false, error: msg })
+    }
+  }
+}
