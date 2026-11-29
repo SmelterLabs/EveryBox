@@ -564,13 +564,16 @@ function registerIpc(): void {
       return { ok: false, error: 'Server change was not confirmed.' }
     }
     db.upsertAccount(account)
-    broadcastDataUpdated()
-    if (
+    if (prev && !prev.isEnabled && account.isEnabled) {
+      db.updateAccountSyncState(account.id, 'idle')
+      void syncManager.syncAccount(account.id)
+    } else if (
       account.provider === 'outlook-local' &&
       (prev?.outlookFocusedMode || 'all') !== (account.outlookFocusedMode || 'all')
     ) {
       void syncManager.syncAccount(account.id)
     }
+    broadcastDataUpdated()
     return { ok: true }
   })
   ipcMain.handle('accounts:reorder', (_, accountIds: string[]) => {
