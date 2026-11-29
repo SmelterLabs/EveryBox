@@ -25,8 +25,24 @@ const MICROSOFT_DISCOVERY: AuthSession.DiscoveryDocument = {
   tokenEndpoint: 'https://login.microsoftonline.com/common/oauth2/v2.0/token'
 }
 
+export const DEFAULT_GOOGLE_ANDROID_CLIENT_ID = (
+  process.env.EXPO_PUBLIC_GOOGLE_ANDROID_CLIENT_ID || ''
+).trim()
+
 export function oauthSecretKey(provider: 'gmail' | 'microsoft', accountId: string): string {
   return `${provider}_tokens:${accountId}`
+}
+
+export function getGoogleAndroidRedirectUri(clientId: string): string {
+  const trimmed = clientId.trim()
+  if (trimmed.endsWith('.apps.googleusercontent.com')) {
+    const prefix = trimmed.replace(/\.apps\.googleusercontent\.com$/, '')
+    return `com.googleusercontent.apps.${prefix}:/oauth2redirect/google`
+  }
+  return AuthSession.makeRedirectUri({
+    scheme: 'everybox',
+    path: 'oauthredirect'
+  })
 }
 
 export function getOAuthRedirectUri(): string {
@@ -36,12 +52,12 @@ export function getOAuthRedirectUri(): string {
   })
 }
 
-export async function signInWithGooglePkce(clientId: string): Promise<StoredOAuthTokens> {
-  const trimmedClientId = clientId.trim()
+export async function signInWithGooglePkce(clientId?: string): Promise<StoredOAuthTokens> {
+  const trimmedClientId = (clientId || DEFAULT_GOOGLE_ANDROID_CLIENT_ID).trim()
   if (!trimmedClientId) {
     throw new Error('Google OAuth Client ID is required.')
   }
-  const redirectUri = getOAuthRedirectUri()
+  const redirectUri = getGoogleAndroidRedirectUri(trimmedClientId)
   const request = new AuthSession.AuthRequest({
     clientId: trimmedClientId,
     redirectUri,
