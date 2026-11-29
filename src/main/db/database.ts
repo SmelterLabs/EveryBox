@@ -41,6 +41,7 @@ import type {
   Workspace
 } from '../../shared/types'
 import { cleanSnippet, repairMojibake } from '../../shared/html-entities'
+import type { ThreadLookup } from '../mail/threading'
 
 export const DEFAULT_SETTINGS: AppSettings = {
   theme: 'dark',
@@ -662,6 +663,10 @@ export class GlassmailDB {
         `CREATE INDEX IF NOT EXISTS idx_messages_thread_draft_sent_date ON messages(thread_id, is_draft, is_sent, date DESC)`
       )
       this.db.exec(`CREATE INDEX IF NOT EXISTS idx_messages_account_remote ON messages(account_id, remote_id)`)
+      this.db.exec(
+        `CREATE INDEX IF NOT EXISTS idx_messages_account_message_id_header ON messages(account_id, message_id_header)`
+      )
+      this.db.exec(`CREATE INDEX IF NOT EXISTS idx_threads_account_remote ON threads(account_id, remote_thread_id)`)
     } catch {
       // Indexes already exist
     }
@@ -1868,6 +1873,42 @@ export class GlassmailDB {
   }
 
   // ---- Threads & Messages ----
+  // What IMAP threading needs to know: the threads of stored messages with these Message-IDs, and the threads that
+  // started with this subject together with everyone who took part in them
+  findImapThreadCandidates(accountId: string, messageIds: string[], subjectKey: string): ThreadLookup {
+    const byId =
+      messageIds.length > 0
+        ? (this.db
+            .prepare(
+              `SELECT message_id_header, thread_id FROM messages
+               WHERE account_id = ? AND message_id_header IN (${messageIds.map(() => '?').join(', ')})`
+            )
+            .all(accountId, ...messageIds) as { message_id_header: string; thread_id: string }[])
+        : []
+    const threads = subjectKey
+      ? (this.db
+          .prepare(
+            `SELECT id, last_message_at FROM threads WHERE account_id = ? AND remote_thread_id = ?
+             ORDER BY last_message_at DESC LIMIT 5`
+          )
+          .all(accountId, subjectKey) as { id: string; last_message_at: number }[])
+      : []
+    const participantsOf = this.db.prepare('SELECT from_json, to_json, cc_json FROM messages WHERE thread_id = ?')
+    return {
+      threadIdByMessageId: new Map(byId.map((r) => [r.message_id_header, r.thread_id])),
+      subjectThreads: threads.map((t) => ({
+        id: t.id,
+        lastMessageAt: Number(t.last_message_at),
+        participants: (participantsOf.all(t.id) as { from_json: string; to_json: string; cc_json: string }[]).flatMap(
+          (m) =>
+            [JSON.parse(m.from_json), ...JSON.parse(m.to_json || '[]'), ...JSON.parse(m.cc_json || '[]')].map(
+              (a: { email?: string } | null) => a?.email || ''
+            )
+        )
+      }))
+    }
+  }
+
   upsertMessageAndThread(msg: Message, remoteThreadId: string): void {
     // Prevent an in-flight background sync with a stale snapshot from resurrecting a freshly deleted or moved email
     if (this.isRecentlyDeletedRemote(msg.accountId, msg.remoteId)) {
