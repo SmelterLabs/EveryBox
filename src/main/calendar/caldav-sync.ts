@@ -47,7 +47,8 @@ async function fetchChecked(
   }
 }
 
-// Only the configured server is ever contacted, over the configured scheme, so discovery and
+// Only hosts in the configured server's domain are ever contacted, over the configured scheme
+// (providers send clients on to per-user hosts such as p12-caldav.example.com), so discovery and
 // collection URLs the server hands back cannot point the credentials anywhere else
 async function openCalDavClient(account: Account, secrets: SecretStore) {
   if (!account.caldavUrl || !isAllowedCalDavUrl(account.caldavUrl)) return null
@@ -67,7 +68,11 @@ async function openCalDavClient(account: Account, secrets: SecretStore) {
     authMethod: 'Basic',
     defaultAccountType: 'caldav',
     fetch: (input, init) =>
-      fetchChecked(input, init, (url) => url.protocol === server.protocol && url.host === server.host)
+      fetchChecked(
+        input,
+        init,
+        (url) => url.protocol === server.protocol && domainOf(url.hostname) === domainOf(server.hostname)
+      )
   })
 }
 

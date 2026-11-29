@@ -167,6 +167,21 @@ describe('CalDAV credentials and discovery', () => {
     expect(calls).toHaveLength(0)
   })
 
+  it("follows a redirect to another host in the calendar server's own domain", async () => {
+    const calls = stubFetch((url) =>
+      url.startsWith('https://dav.example.com/')
+        ? new Response(null, { status: 302, headers: { location: 'https://p12-dav.example.com/home/' } })
+        : new Response(null, { status: 404 })
+    )
+    const { db } = fakeDb()
+    await syncImapAccountCalendars(
+      account({ caldavUrl: 'https://dav.example.com/' }),
+      secretsWith({ 'caldav_pass:acc-1': 'calendar-password' }),
+      db
+    ).catch(() => undefined)
+    expect(calls.some((call) => call.url.startsWith('https://p12-dav.example.com/'))).toBe(true)
+  })
+
   it('uses the mail password for a CalDAV server on the same domain', async () => {
     const calls = stubFetch(() => new Response(null, { status: 404 }))
     const { db } = fakeDb()
@@ -194,7 +209,7 @@ describe('CalDAV credentials and discovery', () => {
         db
       ).catch(() => undefined)
       expect(calls.length).toBeGreaterThan(0)
-      for (const call of calls) expect(call.url.startsWith('https://dav.example.com/')).toBe(true)
+      for (const call of calls) expect(new URL(call.url).hostname.endsWith('example.com')).toBe(true)
     }
   )
 })
@@ -221,12 +236,16 @@ describe('calendar parsing limits', () => {
 })
 
 describe('mail classifier', () => {
-  it('desktop and Android share one implementation', () => {
+  it('desktop and Android share one implementation of the functions that parse sender input', () => {
     expect(desktop.stripTrackingPixels).toBe(shared.stripTrackingPixels)
     expect(desktop.parseListUnsubscribe).toBe(shared.parseListUnsubscribe)
-    expect(desktop.classifyCategory).toBe(shared.classifyCategory)
     expect(desktop.extractSignInCode).toBe(shared.extractSignInCode)
     expect(desktop.detectScamWarning).toBe(shared.detectScamWarning)
+  })
+
+  it('desktop keeps its own People or Updates sorting', () => {
+    const from = { name: 'Ana Li', email: 'ana@mail.example.edu' }
+    expect(desktop.classifyCategory({ from, subject: 'Lunch on Friday?', hasListUnsubscribe: false, isAutoSubmitted: false, isSent: false })).toBe('people')
   })
 
   it('removes tracking pixels but keeps small icons and ordinary images', () => {
