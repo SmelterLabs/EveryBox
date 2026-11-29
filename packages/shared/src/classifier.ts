@@ -42,12 +42,9 @@ const TRUSTED_BRAND_DOMAINS: Record<string, string[]> = {
   fidelity: ['fidelity.com']
 }
 
-const KNOWN_TRACKER_DOMAINS = [
-  'trk.',
-  'track.',
-  'click.',
-  'open.',
-  'pixel.',
+const KNOWN_TRACKER_HOST_PREFIXES = ['trk.', 'track.', 'click.', 'open.', 'pixel.']
+
+const KNOWN_TRACKER_URL_PATTERNS = [
   'mailtrack',
   'sendgrid.net/wf/open',
   'mandrillapp.com/track/open',
@@ -184,18 +181,51 @@ export function extractSignInCode(subject: string, bodyText: string): string | u
   return undefined
 }
 
+// An attribute size wins over a CSS size; only a plain pixel number counts as a size
+const IMG_DIMENSION_PATTERNS = {
+  width: {
+    attr: /\bwidth\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`/]+))/i,
+    css: /(?:^|;)\s*width\s*:\s*([^;]+)/i
+  },
+  height: {
+    attr: /\bheight\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`/]+))/i,
+    css: /(?:^|;)\s*height\s*:\s*([^;]+)/i
+  }
+}
+
 export function stripTrackingPixels(html: string): { html: string; trackersBlocked: number } {
   if (!html) return { html: '', trackersBlocked: 0 }
   let count = 0
-  const cleaned = html.replace(/<img\b[^<>]*>/gi, (tag) => {
-    const lower = tag.toLowerCase()
-    const is1x1 =
-      /(?:width|height)\s*=\s*["']?[01](?:px)?["']?/i.test(lower) &&
-      !/(?:width|height)\s*=\s*["']?[2-9]\d/i.test(lower)
-    const isHidden = /display\s*:\s*none|visibility\s*:\s*hidden|opacity\s*:\s*0(?:\D|$)/i.test(lower)
-    const srcMatch = tag.match(/src\s*=\s*["']([^"']+)["']/i)
-    const src = (srcMatch?.[1] || '').toLowerCase()
-    const isKnownTracker = KNOWN_TRACKER_DOMAINS.some((d) => src.includes(d))
+  // `[^<>]` keeps each match inside one tag, so the scan stays linear on unterminated tags
+  const cleaned = html.replace(/<img\b[^<>]*>/gi, (fullTag) => {
+    // Real tags are short; capping what the per-tag patterns read bounds their work
+    const tag = fullTag.slice(0, 4096)
+    const styleMatch = tag.match(/\bstyle\s*=\s*(?:"([^"]*)"|'([^']*)')/i)
+    const style = styleMatch?.[1] ?? styleMatch?.[2] ?? ''
+    const [width, height] = (['width', 'height'] as const).map((prop) => {
+      const pattern = IMG_DIMENSION_PATTERNS[prop]
+      const attrMatch = tag.match(pattern.attr)
+      const cssMatch = attrMatch ? null : style.match(pattern.css)
+      if (!attrMatch && !cssMatch) return { present: false, px: null }
+      const raw = attrMatch
+        ? (attrMatch[1] ?? attrMatch[2] ?? attrMatch[3] ?? '').trim()
+        : (cssMatch?.[1] ?? '').replace(/!important/i, '').trim()
+      const numMatch = raw.match(/^(\d+(?:\.\d+)?)(?:px)?$/i)
+      return { present: true, px: numMatch ? Number(numMatch[1]) : null }
+    })
+    const widthIsTiny = width.px !== null && width.px <= 1
+    const heightIsTiny = height.px !== null && height.px <= 1
+    const is1x1 = (widthIsTiny && (!height.present || heightIsTiny)) || (heightIsTiny && !width.present)
+    const isHidden = /display\s*:\s*none|visibility\s*:\s*hidden|opacity\s*:\s*0(?:\D|$)/i.test(tag)
+    const srcMatch = tag.match(/\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'<>`]+))/i)
+    const src = (srcMatch?.[1] ?? srcMatch?.[2] ?? srcMatch?.[3] ?? '').trim().toLowerCase()
+    let isKnownTracker = KNOWN_TRACKER_URL_PATTERNS.some((p) => src.includes(p))
+    // Tracker prefixes are matched against the host only, so /open.png on an ordinary site is kept.
+    // The host is read with a pattern because the Android runtime's URL has no hostname.
+    const host = src.match(/^(?:https?:)?\/\/(?:[^/?#@]*@)?([^/?#:]+)/)?.[1] ?? ''
+    if (!isKnownTracker && host) {
+      isKnownTracker = KNOWN_TRACKER_HOST_PREFIXES.some((prefix) => host.startsWith(prefix) || host.includes('.' + prefix))
+    }
 
     if (is1x1 || isHidden || isKnownTracker) {
       count += 1
