@@ -343,8 +343,56 @@ export async function syncSingleAccount(account: StoredAccount): Promise<{ synce
         historyId: account.gmailHistoryId
       })
       const { threads, messages } = buildRecordsFromNormalized(account, res.messages)
+      const db = getMobileDb()
+      if (res.deletedRemoteIds.length > 0) {
+        db.withTransactionSync(() => {
+          for (const remoteId of res.deletedRemoteIds) {
+            db.runSync('DELETE FROM messages WHERE account_id = ? AND remote_id = ?;', [
+              account.id,
+              remoteId
+            ])
+          }
+          db.runSync(
+            'DELETE FROM threads WHERE account_id = ? AND id NOT IN (SELECT DISTINCT thread_id FROM messages WHERE account_id = ?);',
+            [account.id, account.id]
+          )
+        })
+      }
       if (threads.length > 0 || messages.length > 0) {
         upsertSyncedThreadsAndMessages(threads, messages)
+      }
+      // Reconcile local inbox threads that were archived or trashed on another device
+      if (res.inboxThreadIds !== null) {
+        const remoteInboxSet = new Set(res.inboxThreadIds.map((tid) => `${account.id}::${tid}`))
+        const localInboxRows = db.getAllSync<{ id: string; last_message_at: number }>(
+          "SELECT id, last_message_at FROM threads WHERE account_id = ? AND folder_role = 'inbox';",
+          [account.id]
+        )
+        let oldestRemoteInboxAt: number | null = null
+        if (res.inboxTruncated) {
+          for (const row of localInboxRows) {
+            if (remoteInboxSet.has(row.id)) {
+              if (oldestRemoteInboxAt === null || row.last_message_at < oldestRemoteInboxAt) {
+                oldestRemoteInboxAt = row.last_message_at
+              }
+            }
+          }
+        }
+        const staleIds: string[] = []
+        for (const row of localInboxRows) {
+          if (remoteInboxSet.has(row.id)) continue
+          if (getActiveMutationGuard(`thread:${row.id}`)) continue
+          if (!res.inboxTruncated || oldestRemoteInboxAt === null || row.last_message_at >= oldestRemoteInboxAt) {
+            staleIds.push(row.id)
+          }
+        }
+        if (staleIds.length > 0) {
+          db.withTransactionSync(() => {
+            for (const tid of staleIds) {
+              db.runSync("UPDATE threads SET folder_role = 'archive' WHERE id = ? AND folder_role = 'inbox';", [tid])
+            }
+          })
+        }
       }
       updateAccountSyncMeta(account.id, {
         syncStatus: 'idle',
