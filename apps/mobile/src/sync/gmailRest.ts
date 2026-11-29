@@ -1,3 +1,4 @@
+import { buildPlainTextMessage } from './mimeMessage'
 import { getValidOAuthAccessToken } from './oauthClients'
 
 export interface GmailNormalizedMessage {
@@ -210,7 +211,11 @@ export async function syncGmailAccount(opts: {
         subject,
         snippet: msg.snippet || extracted.text.slice(0, 160),
         bodyText: extracted.text || msg.snippet || '',
-        bodyHtml: extracted.html,
+        // Very large HTML bodies are cut so one message cannot stall sync or the reader
+        bodyHtml:
+          extracted.html.length > 2_000_000
+            ? `${extracted.html.slice(0, 2_000_000)}<p>[This message was too large to show in full.]</p>`
+            : extracted.html,
         listUnsubscribe: headers.get('list-unsubscribe'),
         sentAt: Number(msg.internalDate || Date.now()),
         isRead: !labels.has('UNREAD'),
@@ -271,19 +276,7 @@ export async function sendGmailMessage(
     inReplyTo?: string
   }
 ): Promise<void> {
-  const lines = [
-    `From: ${payload.fromEmail}`,
-    `To: ${payload.to.join(', ')}`,
-    ...(payload.cc?.length ? [`Cc: ${payload.cc.join(', ')}`] : []),
-    ...(payload.bcc?.length ? [`Bcc: ${payload.bcc.join(', ')}`] : []),
-    `Subject: ${payload.subject}`,
-    ...(payload.inReplyTo ? [`In-Reply-To: ${payload.inReplyTo}`] : []),
-    'MIME-Version: 1.0',
-    'Content-Type: text/plain; charset="UTF-8"',
-    '',
-    payload.bodyText
-  ]
-  const raw = encodeBase64Url(lines.join('\r\n'))
+  const raw = encodeBase64Url(buildPlainTextMessage(payload))
   await gmailFetch(accountId, '/messages/send', {
     method: 'POST',
     body: JSON.stringify({ raw })

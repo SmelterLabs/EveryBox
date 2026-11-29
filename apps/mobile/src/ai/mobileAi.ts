@@ -12,7 +12,8 @@ export interface MobileAiConfig {
 export const DEFAULT_AI_CONFIG: MobileAiConfig = {
   provider: 'off',
   model: '',
-  endpointUrl: 'http://192.168.1.100:11434/v1'
+  // Left empty so mail is never sent to a LAN address the user did not type
+  endpointUrl: ''
 }
 
 export const AI_PROVIDER_DEFAULTS: Record<

@@ -37,6 +37,7 @@ import {
   sendMicrosoftMessage,
   syncMicrosoftAccount
 } from './graphDelta'
+import { createImapThreader } from './imapThreading'
 
 export function secretKeyForAccount(accountId: string): string {
   return `imap_pass:${accountId}`
@@ -63,19 +64,6 @@ function parseSpecialFolders(json?: string): Record<string, string> {
   } catch {
     return {}
   }
-}
-
-function normalizeSubjectForThread(subject: string): string {
-  return subject
-    .replace(/^(?:\s*(?:re|fwd?|fw)\s*:\s*)+/i, '')
-    .trim()
-    .toLowerCase()
-}
-
-function computeThreadKey(accountId: string, msg: NativeImapMessage): string {
-  const norm = normalizeSubjectForThread(msg.subject || '(no subject)')
-  const base = norm || msg.messageId
-  return `${accountId}::${base}`
 }
 
 function listKnownThreadIds(accountId: string): Set<string> {
@@ -180,13 +168,20 @@ async function drainOfflineQueue(account: StoredAccount): Promise<void> {
                 : item.action === 'trash'
                   ? specialFolders.trash ?? null
                   : null
-            await applyImapMutation(
+            // Without a destination folder nothing is touched on the server, so mail is never deleted by accident
+            if ((item.action === 'archive' || item.action === 'trash') && !targetFolder) {
+              throw new Error(
+                `This account has no ${item.action === 'archive' ? 'Archive' : 'Trash'} folder, so the message was left where it is.`
+              )
+            }
+            const result = await applyImapMutation(
               buildNativeConfig(account),
               item.action,
               t.folderPath,
               t.uid,
               targetFolder
             )
+            if (!result.ok) throw new Error(result.error || 'The mail server did not accept the change.')
           }
         }
         markQueueItemComplete(item.id)
@@ -363,9 +358,35 @@ export async function syncSingleAccount(account: StoredAccount): Promise<{ synce
     if (!account.imapHost) return { syncedCount: 0 }
     const res = await syncImapAccount(buildNativeConfig(account), 40, 15)
 
+    const assignThread = createImapThreader({
+      accountId: account.id,
+      accountEmail: account.email,
+      now: Date.now(),
+      stored: getMobileDb().getAllSync<{
+        threadId: string
+        subject: string
+        lastMessageAt: number
+        messageIdHeader: string
+        fromEmail: string
+      }>(
+        `SELECT m.thread_id AS threadId, t.subject AS subject, t.last_message_at AS lastMessageAt,
+                m.message_id_header AS messageIdHeader, m.from_email AS fromEmail
+           FROM messages m JOIN threads t ON t.id = m.thread_id
+          WHERE m.account_id = ?`,
+        [account.id]
+      )
+    })
     const threadBuckets = new Map<string, NativeImapMessage[]>()
-    for (const m of res.messages) {
-      const tid = computeThreadKey(account.id, m)
+    for (const m of [...res.messages].sort((a, b) => a.sentAt - b.sentAt)) {
+      const tid = assignThread({
+        messageId: m.messageId,
+        inReplyTo: m.inReplyTo,
+        references: m.references,
+        subject: m.subject || '',
+        participants: [m.fromEmail, ...(m.to ?? []).map((a) => a.email), ...(m.cc ?? []).map((a) => a.email)],
+        fallbackKey: `${account.id}|${m.folderPath}|${m.uid}`,
+        sentAt: m.sentAt
+      })
       const list = threadBuckets.get(tid) ?? []
       list.push(m)
       threadBuckets.set(tid, list)

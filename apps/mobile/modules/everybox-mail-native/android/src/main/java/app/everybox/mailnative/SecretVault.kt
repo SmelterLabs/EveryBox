@@ -23,12 +23,14 @@ internal class SecretVault(context: Context) {
     synchronized(this) {
       cachedAead?.let { return it }
       AeadConfig.register()
-      val keysetHandle = AndroidKeysetManager.Builder()
+      val manager = AndroidKeysetManager.Builder()
         .withSharedPref(appContext, KEYSET_NAME, KEYSET_PREF_FILE)
         .withKeyTemplate(KeyTemplates.get("AES256_GCM"))
         .withMasterKeyUri(MASTER_KEY_URI)
         .build()
-        .keysetHandle
+      // Tink falls back to an unencrypted keyset when the Keystore cannot be used; refuse to store secrets that way
+      check(manager.isUsingKeystore()) { "Android Keystore is unavailable, so secrets cannot be stored safely" }
+      val keysetHandle = manager.keysetHandle
       val instance = keysetHandle.getPrimitive(Aead::class.java)
       cachedAead = instance
       return instance

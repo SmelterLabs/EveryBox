@@ -72,7 +72,12 @@ export async function syncMicrosoftAccount(opts: {
       .map((r) => r.emailAddress?.name || r.emailAddress?.address || '')
       .filter(Boolean)
     const isHtml = (m.body?.contentType || '').toLowerCase() === 'html'
-    const bodyHtml = isHtml ? m.body?.content || '' : ''
+    const fullHtml = isHtml ? m.body?.content || '' : ''
+    // Very large HTML bodies are cut so one message cannot stall sync or the reader
+    const bodyHtml =
+      fullHtml.length > 2_000_000
+        ? `${fullHtml.slice(0, 2_000_000)}<p>[This message was too large to show in full.]</p>`
+        : fullHtml
     const bodyText = isHtml ? m.bodyPreview || '' : m.body?.content || m.bodyPreview || ''
 
     messages.push({
