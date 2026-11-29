@@ -126,29 +126,59 @@ export async function syncGmailAccount(opts: {
 }): Promise<{
   historyId: string | null
   messages: GmailNormalizedMessage[]
+  deletedRemoteIds: string[]
+  inboxThreadIds: string[] | null
+  inboxTruncated: boolean
 }> {
   const maxMessages = opts.maxMessages ?? 35
   const messageIds = new Set<string>()
+  const deletedRemoteIds = new Set<string>()
   let latestHistoryId: string | null = opts.historyId ?? null
 
   if (opts.historyId) {
     try {
-      const { data } = await gmailFetch<{
-        historyId?: string
-        history?: Array<{ messagesAdded?: Array<{ message: { id: string } }> }>
-      }>(
-        opts.accountId,
-        `/history?startHistoryId=${encodeURIComponent(opts.historyId)}&historyTypes=messageAdded`
-      )
-      if (data.historyId) latestHistoryId = data.historyId
-      for (const h of data.history || []) {
-        for (const added of h.messagesAdded || []) {
-          if (added.message?.id) messageIds.add(added.message.id)
+      let pageToken: string | undefined
+      for (let page = 0; page < 5; page++) {
+        const tokenParam = pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : ''
+        const { data } = await gmailFetch<{
+          historyId?: string
+          nextPageToken?: string
+          history?: Array<{
+            messagesAdded?: Array<{ message?: { id?: string } }>
+            messagesDeleted?: Array<{ message?: { id?: string } }>
+            labelsAdded?: Array<{ message?: { id?: string } }>
+            labelsRemoved?: Array<{ message?: { id?: string } }>
+          }>
+        }>(
+          opts.accountId,
+          `/history?startHistoryId=${encodeURIComponent(opts.historyId)}&historyTypes=messageAdded&historyTypes=messageDeleted&historyTypes=labelAdded&historyTypes=labelRemoved${tokenParam}`
+        )
+        if (data.historyId) latestHistoryId = data.historyId
+        for (const h of data.history || []) {
+          for (const added of h.messagesAdded || []) {
+            if (added.message?.id) messageIds.add(added.message.id)
+          }
+          for (const labeled of h.labelsAdded || []) {
+            if (labeled.message?.id) messageIds.add(labeled.message.id)
+          }
+          for (const unlabeled of h.labelsRemoved || []) {
+            if (unlabeled.message?.id) messageIds.add(unlabeled.message.id)
+          }
+          for (const deleted of h.messagesDeleted || []) {
+            if (deleted.message?.id) {
+              deletedRemoteIds.add(deleted.message.id)
+              messageIds.delete(deleted.message.id)
+            }
+          }
         }
+        if (!data.nextPageToken) break
+        pageToken = data.nextPageToken
       }
     } catch {
       // 404 history expired — fall back cleanly to windowed list
       latestHistoryId = null
+      messageIds.clear()
+      deletedRemoteIds.clear()
     }
   }
 
@@ -162,6 +192,20 @@ export async function syncGmailAccount(opts: {
     for (const m of listRes.messages || []) {
       messageIds.add(m.id)
     }
+  }
+
+  // Lightweight Inbox thread-ID list (IDs only) to reconcile threads archived/trashed on other devices
+  let inboxThreadIds: string[] | null = null
+  let inboxTruncated = false
+  try {
+    const { data: inboxRes } = await gmailFetch<{
+      threads?: Array<{ id: string }>
+      nextPageToken?: string
+    }>(opts.accountId, '/threads?labelIds=INBOX&maxResults=100')
+    inboxThreadIds = (inboxRes.threads || []).map((t) => t.id)
+    inboxTruncated = Boolean(inboxRes.nextPageToken)
+  } catch {
+    // Non-fatal: skip inbox reconciliation if this call fails
   }
 
   const normalized: GmailNormalizedMessage[] = []
@@ -229,7 +273,13 @@ export async function syncGmailAccount(opts: {
     }
   }
 
-  return { historyId: latestHistoryId, messages: normalized }
+  return {
+    historyId: latestHistoryId,
+    messages: normalized,
+    deletedRemoteIds: Array.from(deletedRemoteIds),
+    inboxThreadIds,
+    inboxTruncated
+  }
 }
 
 export async function applyGmailMutation(
