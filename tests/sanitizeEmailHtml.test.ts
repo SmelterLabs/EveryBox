@@ -89,6 +89,39 @@ describe('sanitizeEmailHtml: CSS addresses', () => {
     expect(out).not.toMatch(/url\(\s*\/\//)
   })
 
+  // The browser resolves CSS escapes before it reads a function name, so `u\72l(` is `url(`.
+  it.each([
+    ['escaped function name', 'background:u\\72l(//fileserver/s/a.png)'],
+    ['escaped function name, short form', 'background:u\\rl(//fileserver/s/a.png)'],
+    ['escaped slashes in the address', 'background:url(\\2f\\2f fileserver/s/a.png)'],
+    ['image-set with a bare string', 'background:image-set("//fileserver/s/a.png" 1x)'],
+    ['prefixed image-set', 'background:-webkit-image-set("//fileserver/s/a.png" 1x)'],
+    ['escaped image-set', 'background:image-\\73 et("//fileserver/s/a.png" 1x)'],
+    ['cross-fade with a bare string', 'background:cross-fade("//fileserver/s/a.png", "//fileserver/s/b.png")']
+  ])('neutralizes %s', (_label, declaration) => {
+    for (const html of [`<div style='${declaration}'>x</div>`, `<style>p{${declaration}}</style><p>x</p>`]) {
+      const out = sanitizeEmailHtml(html)
+      expect(out).not.toContain('\\')
+      expect(out).not.toMatch(/url\(\s*['"]?\s*\/|image-set\s*\(|cross-fade\s*\(/i)
+    }
+  })
+
+  it('removes an @import written with escapes or with a bare string', () => {
+    const out = sanitizeEmailHtml('<style>@\\69mport "//fileserver/s/a.css"; @import "//fileserver/s/b.css"; p{color:red}</style><p>x</p>')
+    expect(out).not.toContain('fileserver')
+    expect(out).toContain('color:red')
+  })
+
+  it('neutralizes a font source that is not a web address', () => {
+    const out = sanitizeEmailHtml('<style>@font-face{font-family:x;src:u\\rl(//fileserver/s/f.woff)}</style><p>x</p>')
+    expect(out).toContain('url(blocked://fileserver')
+  })
+
+  it('cannot be used to close the style element early', () => {
+    const root = parse('<style>p{content:"\\3c /style\\3e \\3c img src=https://example.com/x.png\\3e "}</style><p>x</p>')
+    expect(root.querySelector('img')).toBeNull()
+  })
+
   it('keeps web and inline-image url() values', () => {
     const out = styleOf(
       '<style>p{background:url(https://example.com/a.png)} b{background:url("data:image/png;base64,iVBORw0KGgo=")}</style><p>x</p>'

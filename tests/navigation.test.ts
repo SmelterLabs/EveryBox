@@ -32,6 +32,24 @@ describe('isAppRendererUrl', () => {
     expect(isAppRendererUrl('file:///%E0%A4%A/index.html', indexPath)).toBe(false)
   })
 
+  // An empty host does not make a URL local: the path part can itself spell a network
+  // location, and ".." would then appear to walk back into the install folder.
+  it('rejects a network path written inside the path part', () => {
+    const pathPart = new URL(indexUrl).pathname.replace(/^\/([A-Za-z]:)?/, '')
+    for (const prefix of ['%5C%5Cfileserver%5Cshare%5C..%5C..%5C', '%2F%2Ffileserver%2Fshare%2F..%2F..%2F', '%5c%5cfileserver%5cshare%5c..%5c..%5c']) {
+      const url = `file:///${prefix}${pathPart}`
+      expect(isAppRendererUrl(url, indexPath)).toBe(false)
+      expect(isAppRendererFile(url, rendererDir)).toBe(false)
+    }
+    expect(isAppRendererUrl(`file:////fileserver/share/${pathPart}`, indexPath)).toBe(false)
+  })
+
+  it.runIf(process.platform === 'win32')('rejects a path with no drive letter on Windows', () => {
+    const driveless = `file:///${new URL(indexUrl).pathname.replace(/^\/[A-Za-z]:\//, '')}`
+    expect(isAppRendererUrl(driveless, indexPath)).toBe(false)
+    expect(isAppRendererFile(driveless, rendererDir)).toBe(false)
+  })
+
   it('accepts only the dev server origin in development', () => {
     expect(isAppRendererUrl('http://localhost:5173/?popoutThread=a', indexPath, 'http://localhost:5173')).toBe(true)
     expect(isAppRendererUrl('http://localhost:5174/', indexPath, 'http://localhost:5173')).toBe(false)
