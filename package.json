@@ -42,7 +42,7 @@
     "@types/qrcode": "^1.5.6",
     "@types/react": "^19.0.10",
     "@types/react-dom": "^19.0.10",
-    "@vitejs/plugin-react": "^4.3.4",
+    "@vitejs/plugin-react": "^6.3.0",
     "electron": "^42.11.18",
     "electron-builder": "^26.18.0",
     "electron-vite": "^3.1.0",
