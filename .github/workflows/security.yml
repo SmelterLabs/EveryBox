@@ -49,7 +49,7 @@ jobs:
         if: github.event_name != 'pull_request'
         run: |
           pip install --quiet semgrep==1.185.0
-          semgrep scan --config p/default --metrics off src/
+          semgrep scan --config p/default --metrics off src/ packages/ apps/ build/
 
   dependencies:
     name: production dependency audit (npm audit)
@@ -64,3 +64,8 @@ jobs:
           node-version: 22
       - name: Audit desktop production dependencies for high/critical vulnerabilities
         run: npm audit --omit=dev --workspaces=false --audit-level=high
+      # The Android app is not released yet and its bundler toolchain carries known advisories,
+      # so this reports without failing the job. Make it blocking before the first mobile release.
+      - name: Report mobile production dependency advisories (not blocking yet)
+        continue-on-error: true
+        run: npm audit --omit=dev --workspace=@everybox/mobile --audit-level=high
