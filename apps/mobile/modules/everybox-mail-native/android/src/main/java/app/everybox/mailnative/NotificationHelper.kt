@@ -63,7 +63,8 @@ internal class NotificationHelper(context: Context) {
     snippet: String,
     accountName: String,
     category: String,
-    signInCode: String?
+    signInCode: String?,
+    senderEmail: String = ""
   ): Boolean {
     ensureChannels()
     if (!hasPermission()) return false
@@ -86,8 +87,10 @@ internal class NotificationHelper(context: Context) {
       null
     }
 
+    // Any sender can mail a code under any display name, so a sign-in code names the sending domain
+    val senderDomain = senderEmail.substringAfterLast("@", "").lowercase()
     val title = if (!signInCode.isNullOrBlank()) {
-      "$senderName · Sign-in code"
+      if (senderDomain.isNotBlank()) "$senderName ($senderDomain) · Sign-in code" else "$senderName · Sign-in code"
     } else {
       senderName
     }

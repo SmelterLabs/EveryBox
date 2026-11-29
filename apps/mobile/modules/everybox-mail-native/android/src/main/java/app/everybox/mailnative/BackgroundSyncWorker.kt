@@ -102,7 +102,8 @@ class BackgroundSyncWorker(
             snippet = snippet,
             accountName = accountName,
             category = category,
-            signInCode = otp
+            signInCode = otp,
+            senderEmail = senderEmail
           )
           notified += 1
         }

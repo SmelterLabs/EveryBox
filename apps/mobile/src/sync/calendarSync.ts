@@ -51,6 +51,43 @@ function unescapeIcsText(s: string): string {
     .trim()
 }
 
+const MAX_ICS_BYTES = 5 * 1024 * 1024
+const ICS_FETCH_TIMEOUT_MS = 15_000
+
+// A feed address must be https and must not name a loopback, private, link-local or metadata
+// address literally (names that resolve to private addresses are not checked). React Native's URL
+// cannot read a host, so it is taken with a pattern; a backslash ends the host, as it does for the
+// HTTP client.
+export function isPublicHttpsUrl(raw: string): boolean {
+  const host = raw
+    .match(/^https:\/\/(?:[^@/\\?#]*@)?(\[[^\]]*\]|[^:/\\?#]*)/i)?.[1]
+    ?.toLowerCase()
+    .replace(/^\[|\]$/g, '')
+  if (!host) return false
+  if (host === 'localhost' || host.endsWith('.localhost') || host === 'metadata.google.internal') return false
+  // An IPv4-mapped IPv6 address (::ffff:7f00:1) is judged by the IPv4 address it carries
+  const mapped = host.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/)
+  const ipv4 = mapped
+    ? [mapped[1], mapped[2]].flatMap((group) => [parseInt(group, 16) >> 8, parseInt(group, 16) & 255])
+    : /^\d+\.\d+\.\d+\.\d+$/.test(host)
+      ? host.split('.').map(Number)
+      : null
+  if (ipv4) {
+    const [a, b] = ipv4
+    return !(
+      a === 0 ||
+      a === 10 ||
+      a === 127 ||
+      (a === 100 && b >= 64 && b <= 127) ||
+      (a === 169 && b === 254) ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168)
+    )
+  }
+  if (host.includes(':')) return !(host === '::' || host === '::1' || /^f[cd]/.test(host) || /^fe[89ab]/.test(host))
+  return true
+}
+
 export function parseIcsFeed(
   icsText: string,
   feedId: string,
@@ -405,16 +442,26 @@ export async function syncAllCalendars(): Promise<number> {
 
   const feeds = listCalendarFeeds()
   for (const feed of feeds) {
+    if (!isPublicHttpsUrl(feed.url)) continue
+    // The timeout covers reading the body too, so a feed that never ends cannot hold sync
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), ICS_FETCH_TIMEOUT_MS)
     try {
-      const resp = await fetch(feed.url)
-      if (!resp.ok) continue
+      const resp = await fetch(feed.url, { signal: controller.signal })
+      // The platform follows redirects itself, so the address it ended on must pass the same
+      // rule before the body is used
+      if (!resp.ok || !isPublicHttpsUrl(resp.url || feed.url)) continue
+      if (Number(resp.headers.get('content-length') ?? 0) > MAX_ICS_BYTES) continue
       const text = await resp.text()
+      if (text.length > MAX_ICS_BYTES) continue
       const events = parseIcsFeed(text, feed.id, feed.name)
       upsertCalendarEvents(events)
       upsertCalendarFeed({ ...feed, lastSyncAt: Date.now() })
       total += events.length
     } catch {
       // Non-fatal
+    } finally {
+      clearTimeout(timer)
     }
   }
 

@@ -21,7 +21,7 @@ import {
   testImapConnection
 } from '../../modules/everybox-mail-native/src'
 import {
-  oauthSecretKey,
+  forgetOAuthAccount,
   saveOAuthTokens,
   signInWithGooglePkce,
   signInWithMicrosoftPkce
@@ -46,7 +46,7 @@ import {
   type StoredAccount,
   type StoredCalendarFeed
 } from '../db/mobileDatabase'
-import { createRemoteOrLocalEvent, syncAllCalendars } from '../sync/calendarSync'
+import { createRemoteOrLocalEvent, isPublicHttpsUrl, syncAllCalendars } from '../sync/calendarSync'
 import {
   companionSecretKey,
   saveCompanionToken,
@@ -386,9 +386,9 @@ export const useMobileStore = create<MobileAppState>((set, get) => ({
   },
 
   addIcsFeed: async (name, url, color = '#3B82F6') => {
-    const trimmedUrl = url.trim()
-    if (!trimmedUrl.startsWith('http://') && !trimmedUrl.startsWith('https://')) {
-      throw new Error('Enter a valid http:// or https:// .ics calendar URL.')
+    const trimmedUrl = url.trim().replace(/^webcal:/i, 'https:')
+    if (!isPublicHttpsUrl(trimmedUrl)) {
+      throw new Error('Enter an https:// or webcal:// .ics calendar URL on a public server.')
     }
     const id = `feed-${Date.now()}`
     upsertCalendarFeed({
@@ -547,8 +547,7 @@ export const useMobileStore = create<MobileAppState>((set, get) => ({
   removeAccount: async (accountId) => {
     try {
       await deleteSecret(secretKeyForAccount(accountId))
-      await deleteSecret(oauthSecretKey('gmail', accountId))
-      await deleteSecret(oauthSecretKey('microsoft', accountId))
+      await forgetOAuthAccount(accountId)
       await deleteSecret(companionSecretKey(accountId))
     } catch {
       // Non-fatal if secret already absent

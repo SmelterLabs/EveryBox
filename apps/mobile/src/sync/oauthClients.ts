@@ -1,6 +1,6 @@
 import * as AuthSession from 'expo-auth-session'
 import * as WebBrowser from 'expo-web-browser'
-import { getSecret, setSecret } from '../../modules/everybox-mail-native/src'
+import { deleteSecret, getSecret, setSecret } from '../../modules/everybox-mail-native/src'
 
 WebBrowser.maybeCompleteAuthSession()
 
@@ -211,7 +211,39 @@ export async function saveOAuthTokens(
   await setSecret(oauthSecretKey(tokens.provider, accountId), JSON.stringify(tokens))
 }
 
-export async function getValidOAuthAccessToken(
+// Removing an account ends the Google grant as well as the local copy. Microsoft offers a public
+// client no way to revoke one refresh token, so its tokens are only deleted. An offline removal
+// still deletes the local copy.
+export async function forgetOAuthAccount(accountId: string): Promise<void> {
+  const raw = await getSecret(oauthSecretKey('gmail', accountId))
+  const refreshToken = raw ? (JSON.parse(raw) as StoredOAuthTokens).refreshToken : undefined
+  if (refreshToken) {
+    await fetch(GOOGLE_DISCOVERY.revocationEndpoint!, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: `token=${encodeURIComponent(refreshToken)}`
+    }).catch(() => undefined)
+  }
+  await deleteSecret(oauthSecretKey('gmail', accountId))
+  await deleteSecret(oauthSecretKey('microsoft', accountId))
+}
+
+// Mail and calendar sync ask for a token at the same moment. Callers for one account share a
+// single read-and-refresh, so a rotated refresh token is saved once and never overwritten by a
+// second refresh that used the old one.
+const tokenReads = new Map<string, Promise<string>>()
+
+export function getValidOAuthAccessToken(
+  provider: 'gmail' | 'microsoft',
+  accountId: string
+): Promise<string> {
+  const key = oauthSecretKey(provider, accountId)
+  const pending = tokenReads.get(key) ?? readOrRefreshAccessToken(provider, accountId).finally(() => tokenReads.delete(key))
+  tokenReads.set(key, pending)
+  return pending
+}
+
+async function readOrRefreshAccessToken(
   provider: 'gmail' | 'microsoft',
   accountId: string
 ): Promise<string> {

@@ -94,6 +94,7 @@ async function notifyNewUnreadThreads(
     if (t.folderRole !== 'inbox' || t.isRead) continue
     await showMailNotification({
       senderName: t.latestFromName,
+      senderEmail: t.latestFromEmail,
       subject: t.subject,
       snippet: t.snippet,
       accountName: account.name,
@@ -412,11 +413,40 @@ export async function syncSingleAccount(account: StoredAccount): Promise<{ synce
     if (!account.imapHost) return { syncedCount: 0 }
     const res = await syncImapAccount(buildNativeConfig(account), 40, 15)
 
+    // A message is named by its folder's UIDVALIDITY as well as its UID. Rows of a folder that are
+    // not under its current UIDVALIDITY name messages the server has since renumbered, so they are
+    // dropped (with any thread left empty) before this sync stores the folder again; when the
+    // UIDVALIDITY changed, queued actions aimed at the folder's old UIDs are dropped too.
+    const previousStates = JSON.parse(account.imapSyncStateJson || '{}') as typeof res.folderStates
+    const db = getMobileDb()
+    db.withTransactionSync(() => {
+      for (const [folderPath, state] of Object.entries(res.folderStates)) {
+        const prefix = `${account.id}|${folderPath}|${state.uidValidity}|`
+        db.runSync(
+          'DELETE FROM messages WHERE account_id = ? AND remote_folder = ? AND substr(id, 1, ?) <> ?;',
+          [account.id, folderPath, prefix.length, prefix]
+        )
+        const before = previousStates[folderPath]?.uidValidity
+        if (before !== undefined && before !== state.uidValidity) {
+          db.runSync(
+            `DELETE FROM offline_queue WHERE account_id = ? AND action <> 'send'
+               AND EXISTS (SELECT 1 FROM json_each(payload_json, '$.targets') WHERE json_extract(value, '$.folderPath') = ?);`,
+            [account.id, folderPath]
+          )
+        }
+      }
+      db.runSync(
+        'DELETE FROM threads WHERE account_id = ? AND NOT EXISTS (SELECT 1 FROM messages WHERE messages.thread_id = threads.id);',
+        [account.id]
+      )
+    })
+    const uidValidityOf = (folderPath: string) => res.folderStates[folderPath]?.uidValidity ?? 0
+
     const assignThread = createImapThreader({
       accountId: account.id,
       accountEmail: account.email,
       now: Date.now(),
-      stored: getMobileDb().getAllSync<{
+      stored: db.getAllSync<{
         threadId: string
         subject: string
         lastMessageAt: number
@@ -438,7 +468,7 @@ export async function syncSingleAccount(account: StoredAccount): Promise<{ synce
         references: m.references,
         subject: m.subject || '',
         participants: [m.fromEmail, ...(m.to ?? []).map((a) => a.email), ...(m.cc ?? []).map((a) => a.email)],
-        fallbackKey: `${account.id}|${m.folderPath}|${m.uid}`,
+        fallbackKey: `${account.id}|${m.folderPath}|${uidValidityOf(m.folderPath)}|${m.uid}`,
         sentAt: m.sentAt
       })
       const list = threadBuckets.get(tid) ?? []
@@ -491,7 +521,7 @@ export async function syncSingleAccount(account: StoredAccount): Promise<{ synce
             : 'to you'
 
         messageRecords.push({
-          id: `${account.id}|${m.folderPath}|${m.uid}`,
+          id: `${account.id}|${m.folderPath}|${uidValidityOf(m.folderPath)}|${m.uid}`,
           threadId,
           accountId: account.id,
           remoteUid: m.uid,
