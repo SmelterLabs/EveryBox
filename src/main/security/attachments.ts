@@ -56,8 +56,9 @@ export function sanitizeAttachmentFilename(raw: string | undefined): string {
   return WINDOWS_RESERVED_FILENAME.test(name) ? `_${name}` : name
 }
 
-// Name of the cache folder for one attachment: a SHA-256 of everything that identifies it, so
-// a file cached for one email, folder or account is never served for another.
+// Name of the cache folder for one attachment: a hash of everything that identifies it, so a
+// file cached for one email, folder or account is never served for another. 32 hex characters
+// (128 bits) keep the folder short enough to leave room for a long file name on Windows.
 export function attachmentCacheKey(input: {
   accountId: string
   remoteMessageId?: string
@@ -67,5 +68,5 @@ export function attachmentCacheKey(input: {
   filename: string
 }): string {
   const parts = [input.accountId, input.remoteMessageId, input.remoteAttachmentId, input.folderRole, input.folderName, input.filename]
-  return createHash('sha256').update(JSON.stringify(parts)).digest('hex')
+  return createHash('sha256').update(JSON.stringify(parts)).digest('hex').slice(0, 32)
 }

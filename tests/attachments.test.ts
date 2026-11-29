@@ -101,7 +101,7 @@ describe('attachmentCacheKey', () => {
   })
 
   it('is a fixed-length name that is the same for the same attachment', () => {
-    expect(attachmentCacheKey(base)).toMatch(/^[0-9a-f]{64}$/)
+    expect(attachmentCacheKey(base)).toMatch(/^[0-9a-f]{32}$/)
     expect(attachmentCacheKey({ ...base })).toBe(attachmentCacheKey(base))
   })
 })
