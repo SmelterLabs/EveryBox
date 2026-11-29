@@ -62,7 +62,7 @@ const KNOWN_TRACKER_URL_PATTERNS = [
 ]
 
 const MEETING_URL_REGEX =
-  /https?:\/\/(?:[\w.-]*zoom\.us\/j\/[^\s<>"]+|meet\.google\.com\/[a-z-]+|teams\.microsoft\.com\/l\/meetup-join\/[^\s<>"]+|[\w.-]*webex\.com\/[^\s<>"]+)/i
+  /https?:\/\/(?:(?:[\w-]+\.)*zoom\.us\/j\/[^\s<>"]+|meet\.google\.com\/[a-z-]+|teams\.microsoft\.com\/l\/meetup-join\/[^\s<>"]+|(?:[\w-]+\.)*webex\.com\/[^\s<>"]+)/i
 
 const AUTOMATED_SUBDOMAIN_RE =
   /^(?:email|mail|em|e|mg|send|notify|news|newsletter|marketing|comms|alerts|updates|notifications|messages|promo|campaigns?)\.[a-z0-9-]+\.[a-z]{2,}$/i

@@ -6,6 +6,7 @@ import { modKeyPrefix } from '../utils/platform'
 import { ContextMenu, type ContextMenuState } from './ContextMenu'
 import { AccountBadge } from './AccountIcon'
 import type { WaitingOnYouItem } from '../../../shared/types'
+import { meetingLinkHost } from './calendar/eventUtils'
 
 export const TodayBrief: React.FC = () => {
   const {
@@ -201,8 +202,9 @@ export const TodayBrief: React.FC = () => {
                   }}
                   className="inline-flex items-center gap-2 rounded-xl border px-3 py-2 text-[12.5px] transition hover:bg-[var(--bg-hover)]"
                   style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
+                  title={`Code from ${t.latestFrom.email}`}
                 >
-                  <span style={{ color: 'var(--text-secondary)' }}>{t.latestFrom.name}</span>
+                  <span style={{ color: 'var(--text-secondary)' }}>{t.latestFrom.name || t.latestFrom.email}</span>
                   <span className="font-mono font-semibold" style={{ color: 'var(--accent-text)' }}>
                     {t.signInCode}
                   </span>
@@ -266,6 +268,7 @@ export const TodayBrief: React.FC = () => {
                         e.stopPropagation()
                         void window.glassmail.openExternal(ev.meetingUrl!)
                       }}
+                      title={`Opens ${meetingLinkHost(ev.meetingUrl)}`}
                       className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium"
                       style={{ background: 'var(--accent-soft)', color: 'var(--accent-text)' }}
                     >

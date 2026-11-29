@@ -20,6 +20,14 @@ function escapeHtml(text: string): string {
 }
 
 export function buildQuotedMessageContext(msg: Message, fallbackSubject: string): QuotedMessageContext {
+  // The quote travels inside the user's own message. A <style> element would apply to the
+  // whole outgoing mail in the recipient's client, so only the quote's inline styles stay.
+  let quotedHtml = ''
+  if (msg.bodyHtml) {
+    const doc = new DOMParser().parseFromString(msg.bodyHtml, 'text/html')
+    doc.querySelectorAll('style').forEach((el) => el.remove())
+    quotedHtml = doc.body.innerHTML
+  }
   return {
     fromName: msg.from.name || msg.from.email,
     fromEmail: msg.from.email,
@@ -27,7 +35,7 @@ export function buildQuotedMessageContext(msg: Message, fallbackSubject: string)
     cc: msg.cc.length > 0 ? formatAddressList(msg.cc) : undefined,
     date: msg.date,
     subject: msg.subject || fallbackSubject,
-    bodyHtml: msg.bodyHtml || `<p>${escapeHtml(msg.bodyText || '').replace(/\n/g, '<br/>')}</p>`,
+    bodyHtml: quotedHtml || `<p>${escapeHtml(msg.bodyText || '').replace(/\n/g, '<br/>')}</p>`,
     bodyText: msg.bodyText || ''
   }
 }

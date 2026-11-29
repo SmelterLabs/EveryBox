@@ -44,6 +44,7 @@ import { AIDraftCard } from './AIDraftCard'
 import { AttachmentBar } from './AttachmentBar'
 import { buildReplyComposerState } from '../utils/replyHelper'
 import type { EmailAddress, Message, ThreadAISummary, ThreadPreDraft } from '../../../shared/types'
+import { meetingLinkHost } from './calendar/eventUtils'
 
 function formatImplicitEventTime(startIso: string, endIso?: string): string {
   const start = new Date(startIso)
@@ -1501,6 +1502,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
                               <button
                                 type="button"
                                 onClick={() => void window.glassmail.openExternal(inv.meetingUrl!)}
+                                title={`Opens ${meetingLinkHost(inv.meetingUrl)}`}
                                 className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-[12px] font-semibold text-white transition hover:opacity-90"
                                 style={{ background: 'var(--accent)' }}
                               >
