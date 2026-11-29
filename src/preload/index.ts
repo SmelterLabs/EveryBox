@@ -388,6 +388,7 @@ const api = {
     limit?: number
   ): Promise<{ email: string; name: string; sentCount: number; receivedCount: number; lastContactedAt: number }[]> =>
     ipcRenderer.invoke('mail:search-contacts', query, limit),
+  deleteContact: (email: string): Promise<{ ok: boolean }> => ipcRenderer.invoke('mail:delete-contact', email),
   getContactCount: (): Promise<number> => ipcRenderer.invoke('mail:contact-count'),
   harvestContacts: (
     accountId?: string
