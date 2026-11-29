@@ -121,7 +121,7 @@ async function harvestGmailContacts(
         const val = headers.find((h) => h.name?.toLowerCase() === hName.toLowerCase())?.value
         for (const addr of parseAddressHeader(val || undefined)) {
           if (addr.email === ownEmail) continue
-          db.upsertContact(addr.email, addr.name, 'sent', dateMs, 'gmail-sent')
+          db.upsertContact(addr.email, addr.name, 'sent', dateMs, 'gmail-sent', account.id)
           seenEmails.add(addr.email)
         }
       }
@@ -295,7 +295,7 @@ try {
     for (const c of parsed.contacts || []) {
       const email = (c.email || '').trim().toLowerCase()
       if (!email || email === ownEmail) continue
-      db.upsertContact(email, c.name || '', 'sent', Number(c.dateMs) || Date.now(), 'outlook')
+      db.upsertContact(email, c.name || '', 'sent', Number(c.dateMs) || Date.now(), 'outlook', account.id)
       seen.add(email)
     }
     return seen.size
@@ -348,7 +348,7 @@ async function harvestImapContacts(
           for (const addr of list || []) {
             const email = (addr.address || '').trim().toLowerCase()
             if (!email || email === ownEmail) continue
-            db.upsertContact(email, addr.name || '', 'sent', dateMs, 'imap-sent')
+            db.upsertContact(email, addr.name || '', 'sent', dateMs, 'imap-sent', account.id)
             seen.add(email)
           }
         }

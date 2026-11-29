@@ -546,6 +546,13 @@ export class GlassmailDB {
         dismissed INTEGER NOT NULL DEFAULT 0
       );
       CREATE INDEX IF NOT EXISTS idx_contacts_rank ON contacts (sent_count DESC, last_contacted_at DESC);
+      -- Which accounts a contact was learned through, so deleting an account removes its contacts
+      CREATE TABLE IF NOT EXISTS contact_accounts (
+        email TEXT NOT NULL,
+        account_id TEXT NOT NULL,
+        PRIMARY KEY (email, account_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_contact_accounts_account ON contact_accounts (account_id);
     `)
     // Safe additive schema migrations for existing user databases
     try {
@@ -1098,6 +1105,15 @@ export class GlassmailDB {
 
   deleteAccount(id: string): void {
     this.db.prepare('DELETE FROM messages_fts WHERE account_id = ?').run(id)
+    // Contacts learned only through this account leave with it
+    this.db
+      .prepare(
+        `DELETE FROM contacts
+         WHERE email IN (SELECT email FROM contact_accounts WHERE account_id = ?)
+           AND email NOT IN (SELECT email FROM contact_accounts WHERE account_id != ?)`
+      )
+      .run(id, id)
+    this.db.prepare('DELETE FROM contact_accounts WHERE account_id = ?').run(id)
     this.db.prepare('DELETE FROM accounts WHERE id = ?').run(id)
   }
 
@@ -2062,11 +2078,16 @@ export class GlassmailDB {
       if (msg.isSent) {
         for (const r of [...(msg.to || []), ...(msg.cc || []), ...(msg.bcc || [])]) {
           if (r.email && r.email.trim().toLowerCase() !== ownEmail) {
-            this.upsertContact(r.email, r.name, 'sent', msg.date, 'mail')
+            this.upsertContact(r.email, r.name, 'sent', msg.date, 'mail', msg.accountId)
           }
         }
-      } else if (msg.from?.email && msg.from.email.trim().toLowerCase() !== ownEmail) {
-        this.upsertContact(msg.from.email, msg.from.name, 'received', msg.date, 'mail')
+      } else if (
+        msg.folderRole !== 'junk' &&
+        msg.folderRole !== 'trash' &&
+        msg.from?.email &&
+        msg.from.email.trim().toLowerCase() !== ownEmail
+      ) {
+        this.upsertContact(msg.from.email, msg.from.name, 'received', msg.date, 'mail', msg.accountId)
       }
     } catch {
       // Non-fatal contact enrichment
@@ -4706,7 +4727,8 @@ export class GlassmailDB {
     name: string | undefined,
     kind: 'sent' | 'received',
     dateMs: number,
-    source = 'mail'
+    source = 'mail',
+    accountId?: string
   ): void {
     const cleanEmail = (email || '').trim().toLowerCase()
     if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) return
@@ -4727,8 +4749,11 @@ export class GlassmailDB {
          VALUES (?, ?, ?, ?, ?, ?, 0)
          ON CONFLICT(email) DO UPDATE SET
            name = CASE
-             WHEN excluded.name != '' AND (contacts.name = '' OR length(excluded.name) >= length(contacts.name))
-             THEN excluded.name
+             WHEN excluded.name = '' THEN contacts.name
+             WHEN contacts.name = '' THEN excluded.name
+             -- A name seen only in received mail never replaces one from the user's sent mail or address book
+             WHEN excluded.sent_count = 0 THEN contacts.name
+             WHEN contacts.sent_count = 0 OR length(excluded.name) >= length(contacts.name) THEN excluded.name
              ELSE contacts.name
            END,
            sent_count = contacts.sent_count + excluded.sent_count,
@@ -4737,6 +4762,11 @@ export class GlassmailDB {
            dismissed = CASE WHEN excluded.source = 'sent' THEN 0 ELSE contacts.dismissed END`
       )
       .run(cleanEmail, displayName, sentInc, recvInc, dateMs || Date.now(), source)
+    if (accountId) {
+      this.db
+        .prepare('INSERT OR IGNORE INTO contact_accounts (email, account_id) VALUES (?, ?)')
+        .run(cleanEmail, accountId)
+    }
   }
 
   /**
@@ -4752,8 +4782,12 @@ export class GlassmailDB {
       )
     )
     const rows = this.db
-      .prepare('SELECT is_sent, from_json, to_json, cc_json, bcc_json, date FROM messages')
+      .prepare(
+        `SELECT account_id, is_sent, from_json, to_json, cc_json, bcc_json, date FROM messages
+         WHERE COALESCE(folder_role, '') NOT IN ('junk', 'trash')`
+      )
       .all() as {
+      account_id: string
       is_sent: number
       from_json: string
       to_json: string
@@ -4764,10 +4798,23 @@ export class GlassmailDB {
 
     const map = new Map<
       string,
-      { name: string; sentCount: number; receivedCount: number; lastContactedAt: number }
+      {
+        name: string
+        nameFromSent: boolean
+        sentCount: number
+        receivedCount: number
+        lastContactedAt: number
+        accountIds: Set<string>
+      }
     >()
 
-    const add = (email: string, name: string | undefined, kind: 'sent' | 'received', dateMs: number) => {
+    const add = (
+      email: string,
+      name: string | undefined,
+      kind: 'sent' | 'received',
+      dateMs: number,
+      accountId: string
+    ) => {
       const clean = (email || '').trim().toLowerCase()
       if (!clean || ownEmails.has(clean) || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(clean)) return
       if (
@@ -4778,10 +4825,23 @@ export class GlassmailDB {
       }
       const cleanName = (name || '').replace(/^["']|["']$/g, '').trim()
       const displayName = cleanName.toLowerCase() === clean ? '' : cleanName
-      const cur = map.get(clean) || { name: '', sentCount: 0, receivedCount: 0, lastContactedAt: 0 }
-      if (displayName && (!cur.name || displayName.length >= cur.name.length)) {
-        cur.name = displayName
+      const cur = map.get(clean) || {
+        name: '',
+        nameFromSent: false,
+        sentCount: 0,
+        receivedCount: 0,
+        lastContactedAt: 0,
+        accountIds: new Set<string>()
       }
+      // A received name only fills a gap; a sent name replaces a received one or a shorter sent one
+      if (
+        displayName &&
+        (!cur.name || (kind === 'sent' && (!cur.nameFromSent || displayName.length >= cur.name.length)))
+      ) {
+        cur.name = displayName
+        cur.nameFromSent = kind === 'sent'
+      }
+      cur.accountIds.add(accountId)
       if (kind === 'sent') cur.sentCount += 1
       else cur.receivedCount += 1
       if (dateMs > cur.lastContactedAt) cur.lastContactedAt = dateMs
@@ -4795,7 +4855,7 @@ export class GlassmailDB {
           if (!raw) continue
           try {
             const list = JSON.parse(raw) as EmailAddress[]
-            for (const p of list) add(p.email, p.name, 'sent', d)
+            for (const p of list) add(p.email, p.name, 'sent', d, r.account_id)
           } catch {
             // ignore malformed JSON
           }
@@ -4804,7 +4864,7 @@ export class GlassmailDB {
         if (r.from_json) {
           try {
             const f = JSON.parse(r.from_json) as EmailAddress
-            add(f.email, f.name, 'received', d)
+            add(f.email, f.name, 'received', d, r.account_id)
           } catch {
             // ignore
           }
@@ -4813,7 +4873,7 @@ export class GlassmailDB {
           if (!raw) continue
           try {
             const list = JSON.parse(raw) as EmailAddress[]
-            for (const p of list) add(p.email, p.name, 'received', d)
+            for (const p of list) add(p.email, p.name, 'received', d, r.account_id)
           } catch {
             // ignore
           }
@@ -4830,10 +4890,12 @@ export class GlassmailDB {
          received_count = MAX(contacts.received_count, excluded.received_count),
          last_contacted_at = MAX(contacts.last_contacted_at, excluded.last_contacted_at)`
     )
+    const linkAccount = this.db.prepare('INSERT OR IGNORE INTO contact_accounts (email, account_id) VALUES (?, ?)')
     this.db.exec('BEGIN')
     try {
       for (const [email, info] of map.entries()) {
         stmt.run(email, info.name, info.sentCount, info.receivedCount, info.lastContactedAt)
+        for (const accountId of info.accountIds) linkAccount.run(email, accountId)
       }
       this.db.exec('COMMIT')
     } catch (err) {

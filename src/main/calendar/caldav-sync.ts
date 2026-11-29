@@ -9,7 +9,9 @@ export { extractMeetingUrl }
 
 const MAX_ICS_BYTES = 5 * 1024 * 1024
 const MAX_VEVENTS_PER_INGEST = 2000
+const MAX_OCCURRENCES_PER_INGEST = 5000
 const ICS_FETCH_TIMEOUT_MS = 15_000
+const MAX_REDIRECTS = 5
 
 function isAllowedCalDavUrl(raw: string): boolean {
   try {
@@ -27,17 +29,51 @@ function isAllowedCalDavUrl(raw: string): boolean {
   return false
 }
 
-function isAllowedIcsFeedUrl(raw: string): boolean {
-  try {
-    const parsed = new URL(raw.trim())
-    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false
-    const host = parsed.hostname.toLowerCase()
-    // Block cloud metadata IP
-    if (host === '169.254.169.254' || host === 'metadata.google.internal') return false
-    return true
-  } catch {
-    return false
+// Follows redirects by hand so the first address and every redirect target pass `allowed`
+// before anything is sent to them. A caller that asks for `redirect: 'manual'` gets the 3xx back.
+async function fetchChecked(
+  input: RequestInfo | URL,
+  init: RequestInit | undefined,
+  allowed: (url: URL) => boolean
+): Promise<Response> {
+  let url = new URL(input instanceof Request ? input.url : input)
+  for (let hop = 0; ; hop += 1) {
+    if (!allowed(url)) throw new Error(`Calendar request to ${url.origin} refused`)
+    const res = await fetch(url.href, { ...init, redirect: 'manual' })
+    const location = res.headers.get('location')
+    if (init?.redirect === 'manual' || res.status < 300 || res.status > 399 || !location) return res
+    if (hop === MAX_REDIRECTS) throw new Error('Calendar server redirected too many times')
+    url = new URL(location, url)
   }
+}
+
+// Only hosts in the configured server's domain are ever contacted, over the configured scheme
+// (providers send clients on to per-user hosts such as p12-caldav.example.com), so discovery and
+// collection URLs the server hands back cannot point the credentials anywhere else
+async function openCalDavClient(account: Account, secrets: SecretStore) {
+  if (!account.caldavUrl || !isAllowedCalDavUrl(account.caldavUrl)) return null
+  const server = new URL(account.caldavUrl.trim())
+  // The mail password is reused only for a calendar server in the mail server's domain. This
+  // compares the last two host labels, so sites under one public suffix (co.uk) count as one domain.
+  const domainOf = (host: string) => host.toLowerCase().split('.').slice(-2).join('.')
+  const password =
+    secrets.get(`caldav_pass:${account.id}`) ||
+    (account.imapHost && domainOf(account.imapHost) === domainOf(server.hostname)
+      ? secrets.get(`imap_pass:${account.id}`)
+      : null)
+  if (!password) return null
+  return createDAVClient({
+    serverUrl: server.href,
+    credentials: { username: account.caldavUsername || account.email, password },
+    authMethod: 'Basic',
+    defaultAccountType: 'caldav',
+    fetch: (input, init) =>
+      fetchChecked(
+        input,
+        init,
+        (url) => url.protocol === server.protocol && domainOf(url.hostname) === domainOf(server.hostname)
+      )
+  })
 }
 
 export function ingestIcsText(
@@ -67,6 +103,7 @@ export function ingestIcsText(
     }
 
     for (const vevent of [...masters, ...overrides]) {
+      if (count >= MAX_OCCURRENCES_PER_INGEST) break
       const details = extractIcsVEventDetails(vevent)
       if (!details) continue
       const ev = new ICAL.Event(vevent)
@@ -76,7 +113,7 @@ export function ingestIcsText(
         const iter = ev.iterator()
         let next = iter.next()
         let guard = 0
-        while (next && guard < 250) {
+        while (next && guard < 250 && count < MAX_OCCURRENCES_PER_INGEST) {
           guard += 1
           const occStart = next.toJSDate().getTime()
           if (occStart > windowEnd) break
@@ -224,53 +261,79 @@ export async function syncImapAccountCalendars(
   let synced = 0
 
   // 1. Optional Two-Way CalDAV (require HTTPS unless loopback)
-  if (account.caldavUrl && isAllowedCalDavUrl(account.caldavUrl)) {
-    const password = secrets.get(`caldav_pass:${account.id}`) || secrets.get(`imap_pass:${account.id}`)
-    if (password) {
-      const client = await createDAVClient({
-        serverUrl: account.caldavUrl,
-        credentials: {
-          username: account.caldavUsername || account.email,
-          password
-        },
-        authMethod: 'Basic',
-        defaultAccountType: 'caldav'
-      })
-      const calendars = await client.fetchCalendars()
-      const timeRange = {
-        start: new Date(Date.now() - 30 * 24 * 3600 * 1000).toISOString(),
-        end: new Date(Date.now() + 90 * 24 * 3600 * 1000).toISOString()
-      }
-      for (const cal of calendars) {
-        if (!cal.url) continue
-        const objects = await client.fetchCalendarObjects({ calendar: cal, timeRange })
-        for (const obj of objects) {
-          if (typeof obj.data === 'string') {
-            synced += ingestIcsText(
-              obj.data,
-              account,
-              cal.url,
-              String(cal.displayName || 'CalDAV'),
-              'caldav',
-              false,
-              db
-            )
-          }
+  const client = await openCalDavClient(account, secrets)
+  if (client) {
+    const calendars = await client.fetchCalendars()
+    const timeRange = {
+      start: new Date(Date.now() - 30 * 24 * 3600 * 1000).toISOString(),
+      end: new Date(Date.now() + 90 * 24 * 3600 * 1000).toISOString()
+    }
+    for (const cal of calendars) {
+      if (!cal.url) continue
+      const objects = await client.fetchCalendarObjects({ calendar: cal, timeRange })
+      for (const obj of objects) {
+        if (typeof obj.data === 'string') {
+          synced += ingestIcsText(
+            obj.data,
+            account,
+            cal.url,
+            String(cal.displayName || 'CalDAV'),
+            'caldav',
+            false,
+            db
+          )
         }
       }
     }
   }
 
-  // 2. Optional Read-Only ICS Feed URL (timeout + size cap)
-  if (account.icsFeedUrl && isAllowedIcsFeedUrl(account.icsFeedUrl)) {
-    const res = await fetch(account.icsFeedUrl, { signal: AbortSignal.timeout(ICS_FETCH_TIMEOUT_MS) })
-    if (res.ok) {
-      const contentLen = Number(res.headers.get('content-length') || '0')
-      if (!contentLen || contentLen <= MAX_ICS_BYTES) {
-        const text = await res.text()
-        if (text.length <= MAX_ICS_BYTES) {
-          synced += ingestIcsText(text, account, 'ics-feed', `${account.name} Feed`, 'ics', true, db)
+  // 2. Optional Read-Only ICS Feed URL: https only (webcal means https), never a literal private,
+  // loopback, link-local or metadata address. Names that resolve to private addresses are not checked.
+  if (account.icsFeedUrl) {
+    const isPublicHttps = (url: URL): boolean => {
+      if (url.protocol !== 'https:') return false
+      const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, '')
+      if (host === 'localhost' || host.endsWith('.localhost') || host === 'metadata.google.internal') return false
+      // An IPv4-mapped IPv6 address (::ffff:7f00:1) is judged by the IPv4 address it carries
+      const mapped = host.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/)
+      const ipv4 = mapped
+        ? [mapped[1], mapped[2]].flatMap((group) => [parseInt(group, 16) >> 8, parseInt(group, 16) & 255])
+        : /^\d+\.\d+\.\d+\.\d+$/.test(host)
+          ? host.split('.').map(Number)
+          : null
+      if (ipv4) {
+        const [a, b] = ipv4
+        return !(
+          a === 0 ||
+          a === 10 ||
+          a === 127 ||
+          (a === 100 && b >= 64 && b <= 127) ||
+          (a === 169 && b === 254) ||
+          (a === 172 && b >= 16 && b <= 31) ||
+          (a === 192 && b === 168)
+        )
+      }
+      if (host.includes(':')) return !(host === '::' || host === '::1' || /^f[cd]/.test(host) || /^fe[89ab]/.test(host))
+      return true
+    }
+    const feedUrl = account.icsFeedUrl.trim().replace(/^webcal:/i, 'https:')
+    const res = await fetchChecked(feedUrl, { signal: AbortSignal.timeout(ICS_FETCH_TIMEOUT_MS) }, isPublicHttps)
+    if (res.ok && res.body) {
+      // Read as a stream and stop at the cap: a missing or false Content-Length cannot get past it
+      const reader = res.body.getReader()
+      const chunks: Uint8Array[] = []
+      let size = 0
+      for (let part = await reader.read(); !part.done; part = await reader.read()) {
+        size += part.value.byteLength
+        if (size > MAX_ICS_BYTES) {
+          await reader.cancel()
+          break
         }
+        chunks.push(part.value)
+      }
+      if (size <= MAX_ICS_BYTES) {
+        const text = Buffer.concat(chunks).toString('utf8')
+        synced += ingestIcsText(text, account, 'ics-feed', `${account.name} Feed`, 'ics', true, db)
       }
     }
   }
@@ -284,19 +347,8 @@ export async function createCalDavEvent(
   payload: CreateCalendarEventPayload,
   db: GlassmailDB
 ): Promise<{ ok: boolean; id?: string }> {
-  if (!account.caldavUrl || !isAllowedCalDavUrl(account.caldavUrl)) return { ok: false }
-  const password = secrets.get(`caldav_pass:${account.id}`) || secrets.get(`imap_pass:${account.id}`)
-  if (!password) return { ok: false }
-
-  const client = await createDAVClient({
-    serverUrl: account.caldavUrl,
-    credentials: {
-      username: account.caldavUsername || account.email,
-      password
-    },
-    authMethod: 'Basic',
-    defaultAccountType: 'caldav'
-  })
+  const client = await openCalDavClient(account, secrets)
+  if (!client) return { ok: false }
 
   const calendars = await client.fetchCalendars()
   const target = calendars.find((c) => c.url === payload.calendarId) || calendars[0]
