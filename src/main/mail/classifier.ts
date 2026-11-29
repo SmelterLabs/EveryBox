@@ -112,7 +112,7 @@ function scrubNonCodeTokens(text: string): string {
       // URLs & query params (e.g., ?id=760769 or /orders/760769)
       .replace(/https?:\/\/\S+/gi, ' ')
       // Bracketed ticket / helpdesk tags like [## 760769 ##], [#760769], [Case #760769]
-      .replace(/\[[^\]]*#[^\]]*\]/g, ' ')
+      .replace(/\[[^\]#]{0,200}#[^\]]{0,200}\]/g, ' ')
       // Explicit ticket/order/invoice/case/ref/tracking/account numbers (same-line only)
       .replace(
         /\b(?:ticket|case|order|invoice|receipt|ref(?:erence)?|tracking|claim|request|issue|incident|account|member|policy|confirmation[ \t]+(?:number|no\.?|id|#))(?:[ \t]+(?:no\.?|num(?:ber)?|id))?[ \t]*[#:\-]?[ \t]*\d[\d -]{2,}\b/gi,
@@ -133,7 +133,9 @@ function formatSignInCode(raw: string): string | undefined {
   return clean.length === 6 ? `${clean.slice(0, 3)} ${clean.slice(3)}` : clean
 }
 
-export function extractSignInCode(subject: string, bodyText: string): string | undefined {
+export function extractSignInCode(rawSubject: string, bodyText: string): string | undefined {
+  // A sender controls the subject and its length; no real sign-in mail needs more than this
+  const subject = (rawSubject || '').slice(0, 500)
   // Real 2FA / OTP emails are never replies or forwards
   if (/^\s*(?:re|fwd?|fw)\s*:/i.test(subject || '')) return undefined
 

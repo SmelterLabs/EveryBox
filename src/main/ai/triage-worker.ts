@@ -3,6 +3,7 @@ import type { SecretStore } from '../security/secrets'
 import type { Message, ThreadAIBundle, ThreadAIMeta } from '../../shared/types'
 import { evaluateEmailDecisions, readDecisionApiKeys } from './decisions'
 import { extractImplicitCalendarEvent } from './extract-event'
+import { UnattendedAINotAllowedError } from './provider'
 
 const BACKFILL_MAX_AGE_MS = 14 * 24 * 3600_000
 const DEBOUNCE_MS = 500
@@ -179,6 +180,8 @@ export class TriageWorker {
             updatedCount++
           }
         } catch (err) {
+          // Expected when the chosen provider is an agent CLI: incoming mail is not sent to it.
+          if (err instanceof UnattendedAINotAllowedError) continue
           console.warn('[EveryBox TriageWorker] classification failed for thread', threadId, err)
         }
       }

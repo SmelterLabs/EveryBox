@@ -379,7 +379,6 @@ export interface DecisionAISettings {
   enabled: boolean
   provider: DecisionProvider
   model?: string
-  endpoint?: string
   apiKeyConfigured?: boolean
   autoDraftMinConfidence?: number // 0..1
 }

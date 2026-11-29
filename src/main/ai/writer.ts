@@ -3,13 +3,15 @@ import type { GlassmailDB } from '../db/database'
 import type { SecretStore } from '../security/secrets'
 import type { VoiceProfile, VoiceProfileKind } from '../../shared/types'
 import { extractEmailImages } from './images'
-import { completeAI } from './provider'
+import { completeAI, type AIPriority } from './provider'
 
 export async function draftVoiceMatchedReply(opts: {
   accountId: string
   threadId?: string
   instruction: string
   voiceProfileId?: string
+  // 'background' when no one asked for this draft (Autopilot pre-drafts)
+  priority?: AIPriority
   db: GlassmailDB
   secrets: SecretStore
 }): Promise<{ draft: string; providerLabel: string; error?: string }> {
@@ -60,6 +62,7 @@ ${matchedVoice.signOffStyle ? `Typical sign-off: ${matchedVoice.signOffStyle}` :
     const res = await completeAI(
       {
         maxTokens: 2048,
+        priority: opts.priority,
         images,
         system: `You are EveryBox's voice-matched email writer.
 ${styleBlock}

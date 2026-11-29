@@ -46,6 +46,14 @@ To launch the built app directly on Windows, run `launch-everybox.bat` (or `.\no
 - **The page can only load its own files.** `session.webRequest.onBeforeRequest` in `src/main/index.ts` cancels any `file:` request outside `out/renderer/`. This is the backstop for anything a text filter misses, so keep it when changing how the renderer is loaded.
 - **Only the app's own page is trusted.** `isAppRendererUrl` (`src/main/security/navigation.ts`) accepts exactly the packaged `index.html` on the local disk (or the dev server origin when unpackaged). It guards both window navigation and every IPC handler; never widen it to a folder prefix or to `file:` URLs that carry a host.
 - **Links in email never navigate the window.** `EmailHtmlBody` cancels `click` and `auxclick` on any element with an `href` and hands allowed URLs to the main process.
+- **IPC input is checked once, in the main process.** TypeScript types do not exist at runtime, so anything the page sends is unchecked data. `src/main/security/ipc-input.ts` parses outgoing messages (`parseSendEmailPayload`: every body and address field must be a plain string) and detects changes that redirect secrets or mail content.
+- **Changes that redirect a saved password or email content need a native confirmation.** `accounts:update` (a different mail or calendar server) and `settings:save` (an AI server address that is not on this computer) call `confirmInMainProcess`, a main-process dialog the page cannot answer.
+- **The mail library never reads files.** Both nodemailer transports set `disableFileAccess` and `disableUrlAccess`; attachment bytes are read in the main process from paths it already approved.
+- **Decision-AI keys only go to their own provider.** `DEFAULT_DECISION_ENDPOINTS` in `src/main/ai/decisions.ts` is fixed; there is no endpoint setting.
+- **"Dangerous attachment" is judged on the file that opens,** not on the display name the page supplied.
+- **CLI AI bridges (`src/main/ai/provider.ts`):**
+  - Claude CLI always runs with `--tools ''` and an empty MCP config; images are sent inside the message (`--input-format stream-json`), never as files for the model to open. Through an npm `.cmd` launcher the empty argument is passed as `""`, because cmd.exe drops a truly empty one.
+  - Codex and Antigravity cannot run without command tools, so they are refused for `priority: 'background'` work (triage, Autopilot rules, pre-drafts) and only run when the person asks for a summary or draft. Codex runs with `--ephemeral --ignore-user-config --ignore-rules`. Antigravity is refused when installed as a `.cmd` launcher, because its prompt is a command-line argument.
 - Regression tests for these live in `tests/`.
 
 ## Gotchas
