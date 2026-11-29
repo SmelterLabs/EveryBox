@@ -2410,8 +2410,9 @@ export const SettingsModal: React.FC = () => {
                     <div>
                       <div className="text-[13.5px] font-semibold">Sync with EveryBox Mobile</div>
                       <div className="mt-0.5 text-[12px] leading-relaxed" style={{ color: 'var(--text-muted)' }}>
-                        Mirror your Desktop accounts, colors, and calendars directly to your phone — no manual account setup required.
-                        Syncs automatically over Wi-Fi whenever this PC is awake (and works away from home if both devices share a private VPN).
+                        Best for Classic Outlook or IT-restricted accounts you can&apos;t sign into directly on your phone.
+                        Paired accounts sync from this Desktop app while it&apos;s running — automatically on your Wi-Fi (staying readable offline away from home), or anywhere if both devices share a private VPN like Tailscale.
+                        For accounts you can sign into directly on mobile (Gmail, IMAP, Microsoft 365), direct login syncs anywhere even when your PC is off.
                         The connection is not encrypted: use it only on a network you trust.
                       </div>
                     </div>

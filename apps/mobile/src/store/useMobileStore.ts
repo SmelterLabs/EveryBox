@@ -505,9 +505,24 @@ export const useMobileStore = create<MobileAppState>((set, get) => ({
   },
 
   connectCompanionAccounts: async ({ baseUrl, token, accounts: desktopAccounts }) => {
-    const created: StoredAccount[] = []
+    const existingByEmail = new Map<string, StoredAccount>()
+    for (const ex of listAccounts()) {
+      existingByEmail.set(ex.email.trim().toLowerCase(), ex)
+    }
+
+    const synced: StoredAccount[] = []
+    let skippedDirect = 0
     for (const acc of desktopAccounts) {
-      const accountId = `acc-comp-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
+      const normalizedEmail = acc.email.trim().toLowerCase()
+      const existing = existingByEmail.get(normalizedEmail)
+      if (existing && existing.provider !== 'companion') {
+        // Never duplicate an account already connected directly (Gmail / Microsoft / IMAP)
+        skippedDirect += 1
+        continue
+      }
+
+      const accountId =
+        existing?.id || `acc-comp-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
       await saveCompanionToken(accountId, token)
       const stored: StoredAccount = {
         id: accountId,
@@ -515,30 +530,36 @@ export const useMobileStore = create<MobileAppState>((set, get) => ({
         name: acc.name || acc.email.split('@')[0],
         email: acc.email,
         username: acc.id, // Desktop accountId
-        imapHost: baseUrl, // Desktop Companion Bridge URL
-        color: acc.color || '#3B82F6',
-        icon: (acc.icon as AccountIconId) || 'briefcase',
-        signatureHtml: '',
-        isEnabled: true,
+        imapHost: baseUrl, // Desktop Companion Bridge URL(s)
+        color: acc.color || existing?.color || '#3B82F6',
+        icon: (acc.icon as AccountIconId) || existing?.icon || 'briefcase',
+        signatureHtml: existing?.signatureHtml || '',
+        isEnabled: existing?.isEnabled ?? true,
         calendarEnabled: acc.calendarEnabled !== false,
         syncStatus: 'syncing'
       }
       upsertAccount(stored)
-      created.push(stored)
+      existingByEmail.set(normalizedEmail, stored)
+      synced.push(stored)
     }
 
     get().reloadFromDb()
     set({ isSyncing: true })
     try {
-      for (const stored of created) {
+      for (const stored of synced) {
         await syncSingleAccount(stored)
       }
       get().reloadFromDb()
-      get().showToast(
-        `Synced ${created.length} Desktop account${created.length === 1 ? '' : 's'}`,
-        undefined,
-        2600
-      )
+      if (synced.length > 0) {
+        const suffix = skippedDirect > 0 ? ` (${skippedDirect} already connected directly)` : ''
+        get().showToast(
+          `Synced ${synced.length} Desktop account${synced.length === 1 ? '' : 's'}${suffix}`,
+          undefined,
+          2800
+        )
+      } else if (skippedDirect > 0) {
+        get().showToast('Selected accounts are already connected directly on this phone', undefined, 2600)
+      }
     } finally {
       set({ isSyncing: false })
     }

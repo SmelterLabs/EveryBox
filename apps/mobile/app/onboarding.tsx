@@ -163,30 +163,6 @@ export default function OnboardingScreen() {
             </View>
           )}
 
-          <Pressable
-            onPress={() => {
-              void Haptics.selectionAsync()
-              router.push('/pair-desktop')
-            }}
-            style={[
-              styles.providerCard,
-              { backgroundColor: theme.bgElevated, borderColor: theme.accent }
-            ]}
-          >
-            <View style={[styles.providerIcon, { backgroundColor: theme.bgMain }]}>
-              <Mail size={18} color={theme.accentText} />
-            </View>
-            <View style={{ flex: 1 }}>
-              <Text style={[styles.providerTitle, { color: theme.accentText }]}>
-                Pair with EveryBox Desktop
-              </Text>
-              <Text style={[styles.providerSub, { color: theme.textMuted }]}>
-                Sync Classic Outlook &amp; corporate accounts (mail + calendar) directly from your PC
-              </Text>
-            </View>
-            <ArrowRight size={17} color={theme.accentText} />
-          </Pressable>
-
           {QUICK_PROVIDERS.filter((p) => !(hasBuiltInGoogle && p.id === 'gmail-oauth')).map((p) => (
             <Pressable
               key={p.id}
@@ -209,6 +185,30 @@ export default function OnboardingScreen() {
               <ArrowRight size={17} color={theme.textMuted} />
             </Pressable>
           ))}
+
+          <Pressable
+            onPress={() => {
+              void Haptics.selectionAsync()
+              router.push('/pair-desktop')
+            }}
+            style={[
+              styles.providerCard,
+              { backgroundColor: theme.bgElevated, borderColor: theme.borderStrong }
+            ]}
+          >
+            <View style={[styles.providerIcon, { backgroundColor: theme.bgMain }]}>
+              <Mail size={18} color={theme.accentText} />
+            </View>
+            <View style={{ flex: 1 }}>
+              <Text style={[styles.providerTitle, { color: theme.accentText }]}>
+                Pair with EveryBox Desktop (Secondary)
+              </Text>
+              <Text style={[styles.providerSub, { color: theme.textMuted }]}>
+                Best for Classic Outlook or IT-restricted accounts. Requires Desktop open on your PC — syncs on Wi-Fi (or anywhere with a VPN like Tailscale).
+              </Text>
+            </View>
+            <ArrowRight size={17} color={theme.accentText} />
+          </Pressable>
         </View>
 
         {/* Optional Demo Preview */}

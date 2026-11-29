@@ -21,20 +21,41 @@ import {
 } from '../src/sync/companionClient'
 import { useMobileStore } from '../src/store/useMobileStore'
 import { AccountBadge } from '../src/components/AccountBadge'
+import { listAccounts, openMobileDb, type StoredAccount } from '../src/db/mobileDatabase'
 
 export default function PairDesktopScreen() {
   const router = useRouter()
   const params = useLocalSearchParams<{ u?: string; c?: string }>()
   const insets = useSafeAreaInsets()
   const themeId = useMobileStore((s) => s.themeId)
-  const existingAccounts = useMobileStore((s) => s.accounts)
+  const storeAccounts = useMobileStore((s) => s.accounts)
   const connectCompanionAccounts = useMobileStore((s) => s.connectCompanionAccounts)
   const theme = getThemeTokens(themeId)
 
-  const existingEmails = useMemo(
-    () => new Set(existingAccounts.map((a) => a.email.trim().toLowerCase())),
-    [existingAccounts]
-  )
+  const [dbAccounts, setDbAccounts] = useState<StoredAccount[]>([])
+
+  const loadExistingAccounts = useCallback(async (): Promise<StoredAccount[]> => {
+    try {
+      await openMobileDb()
+      const rows = listAccounts()
+      setDbAccounts(rows)
+      return rows
+    } catch {
+      return storeAccounts
+    }
+  }, [storeAccounts])
+
+  useEffect(() => {
+    void loadExistingAccounts()
+  }, [loadExistingAccounts])
+
+  const existingByEmail = useMemo(() => {
+    const map = new Map<string, StoredAccount>()
+    for (const a of dbAccounts.length > 0 ? dbAccounts : storeAccounts) {
+      map.set(a.email.trim().toLowerCase(), a)
+    }
+    return map
+  }, [dbAccounts, storeAccounts])
 
   const initialUrl = typeof params.u === 'string' ? params.u : ''
   const initialCode = typeof params.c === 'string' ? params.c : ''
@@ -67,12 +88,19 @@ export default function PairDesktopScreen() {
       }
       setPairing(true)
       try {
-        const res = await pairWithDesktopBridge(urlInput, codeInput)
+        const [existingList, res] = await Promise.all([
+          loadExistingAccounts(),
+          pairWithDesktopBridge(urlInput, codeInput)
+        ])
+        const existingMap = new Map<string, StoredAccount>()
+        for (const ex of existingList) {
+          existingMap.set(ex.email.trim().toLowerCase(), ex)
+        }
         setPairedData(res)
-        // Mirror all Desktop accounts by default (skipping any email already connected on this phone)
+        // Select only Desktop accounts that are not already on this phone
         const defaults: Record<string, boolean> = {}
         for (const acc of res.accounts) {
-          defaults[acc.id] = !existingEmails.has(acc.email.trim().toLowerCase())
+          defaults[acc.id] = !existingMap.has(acc.email.trim().toLowerCase())
         }
         setSelectedIds(defaults)
         void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success)
@@ -83,7 +111,7 @@ export default function PairDesktopScreen() {
         setPairing(false)
       }
     },
-    [existingEmails]
+    [loadExistingAccounts]
   )
 
   useEffect(() => {
@@ -159,11 +187,14 @@ export default function PairDesktopScreen() {
           <View style={styles.infoHdr}>
             <Laptop size={17} color={theme.accentText} />
             <Text style={[styles.infoTitle, { color: theme.textPrimary }]}>
-              Mirror Your Desktop Setup
+              Sync Through EveryBox Desktop
             </Text>
           </View>
           <Text style={[styles.infoText, { color: theme.textSecondary }]}>
-            In EveryBox Desktop, open Settings › Phone Sync and click Pair a Phone. Point your phone&apos;s Camera at the QR code to connect automatically — or enter the address and 6-digit code below.
+            Best for Classic Outlook or IT-restricted accounts you can&apos;t sign into directly on your phone. In EveryBox Desktop, open Settings › Phone Sync → Pair a Phone and scan the QR code with your Camera.
+          </Text>
+          <Text style={[styles.infoText, { color: theme.textMuted }]}>
+            Note: Paired accounts sync from your Desktop app — EveryBox Desktop must be running on your PC. They sync on your Wi-Fi (staying readable offline away from home), or sync anywhere if both devices share a private VPN like Tailscale. For accounts you can sign into directly, direct login works anywhere even when your PC is off.
           </Text>
         </View>
 
@@ -246,11 +277,16 @@ export default function PairDesktopScreen() {
             </View>
 
             {pairedData.accounts.map((acc) => {
-              const checked = Boolean(selectedIds[acc.id])
+              const existing = existingByEmail.get(acc.email.trim().toLowerCase())
+              const isAlreadyDirect = Boolean(existing && existing.provider !== 'companion')
+              const isAlreadyCompanion = Boolean(existing && existing.provider === 'companion')
+              const checked = !isAlreadyDirect && Boolean(selectedIds[acc.id])
               return (
                 <Pressable
                   key={acc.id}
+                  disabled={isAlreadyDirect}
                   onPress={() => {
+                    if (isAlreadyDirect) return
                     void Haptics.selectionAsync()
                     setSelectedIds((prev) => ({ ...prev, [acc.id]: !prev[acc.id] }))
                   }}
@@ -258,7 +294,8 @@ export default function PairDesktopScreen() {
                     styles.accRow,
                     {
                       backgroundColor: checked ? theme.bgSelected : theme.bgElevated,
-                      borderColor: checked ? theme.accent : theme.borderSubtle
+                      borderColor: checked ? theme.accent : theme.borderSubtle,
+                      opacity: isAlreadyDirect ? 0.62 : 1
                     }
                   ]}
                 >
@@ -271,7 +308,11 @@ export default function PairDesktopScreen() {
                     <Text style={[styles.accName, { color: theme.textPrimary }]}>{acc.name}</Text>
                     <Text style={[styles.accSub, { color: theme.textMuted }]}>
                       {acc.email} · {acc.provider === 'outlook-local' ? 'Classic Outlook' : acc.provider.toUpperCase()}
-                      {existingEmails.has(acc.email.trim().toLowerCase()) ? ' · Already on phone' : ''}
+                      {isAlreadyDirect
+                        ? ' · Already connected directly'
+                        : isAlreadyCompanion
+                          ? ' · Already paired (refreshes connection)'
+                          : ''}
                     </Text>
                   </View>
                   <View
