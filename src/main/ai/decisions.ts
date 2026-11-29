@@ -68,6 +68,8 @@ export const DECISION_SECRET_KEYS = {
   openai: 'ai_key:openai'
 } as const
 
+// Fixed on purpose: a stored API key is only ever sent to its own provider's address.
+// Do not make these configurable from settings or from the page.
 export const DEFAULT_DECISION_ENDPOINTS = {
   jev: 'https://api.typesafe.ai/v1/systemone',
   'openrouter-jev': 'https://openrouter.ai/api/alpha/decisions',
@@ -357,7 +359,7 @@ async function callJevLikeDecisionAPI(
   apiKey: string
 ): Promise<EmailDecisionResult> {
   const started = Date.now()
-  const endpoint = decision?.endpoint?.trim() || DEFAULT_DECISION_ENDPOINTS[provider]
+  const endpoint = DEFAULT_DECISION_ENDPOINTS[provider]
   const model = decision?.model?.trim() || DEFAULT_DECISION_MODELS[provider]
   const { questions, ruleKeyMap } = buildSystemOneQuestions(input)
   const headers: Record<string, string> = {
@@ -397,7 +399,7 @@ async function callGeminiDecisionAPI(
   apiKey: string
 ): Promise<EmailDecisionResult> {
   const started = Date.now()
-  const endpoint = decision?.endpoint?.trim() || DEFAULT_DECISION_ENDPOINTS['gemini-decisions']
+  const endpoint = DEFAULT_DECISION_ENDPOINTS['gemini-decisions']
   const model = decision?.model?.trim() || DEFAULT_DECISION_MODELS['gemini-decisions']
   const { questions, ruleKeyMap } = buildSystemOneQuestions(input)
 
@@ -464,7 +466,7 @@ async function callOpenAIDecisionAPI(
   apiKey: string
 ): Promise<EmailDecisionResult> {
   const started = Date.now()
-  const endpoint = decision?.endpoint?.trim() || DEFAULT_DECISION_ENDPOINTS['openai-decisions']
+  const endpoint = DEFAULT_DECISION_ENDPOINTS['openai-decisions']
   const model = decision?.model?.trim() || DEFAULT_DECISION_MODELS['openai-decisions']
 
   const questions: OpenAIDecisionQuestion[] = [

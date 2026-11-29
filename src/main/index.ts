@@ -7,6 +7,7 @@ import { GlassmailDB } from './db/database'
 import { seedDemoDataIfEmpty } from './db/seed'
 import { GOOGLE_OAUTH_SECRET_KEY, SecretStore, getGoogleOAuthClientSecret } from './security/secrets'
 import { isAppRendererFile, isAppRendererUrl } from './security/navigation'
+import { newCredentialDestinations, newRemoteAiHosts, parseSendEmailPayload } from './security/ipc-input'
 import { getAuthorizedGoogleClient, runGoogleOAuthLoopback } from './mail/gmail-oauth'
 import { fetchGmailAttachment } from './mail/gmail-sync'
 import { fetchImapAttachment, testImapConnection } from './mail/imap-sync'
@@ -480,6 +481,26 @@ function sanitizeLocalAiUrlOverride(raw?: string): string | undefined {
   }
 }
 
+// A yes/no question shown by the main process as a native dialog. The page cannot
+// answer it, so it still protects the person if the page itself is ever compromised.
+async function confirmInMainProcess(
+  sender: Electron.WebContents,
+  opts: { message: string; detail: string; confirmLabel: string }
+): Promise<boolean> {
+  const dialogOpts: Electron.MessageBoxOptions = {
+    type: 'warning',
+    buttons: ['Cancel', opts.confirmLabel],
+    defaultId: 0,
+    cancelId: 0,
+    noLink: true,
+    message: opts.message,
+    detail: opts.detail
+  }
+  const win = BrowserWindow.fromWebContents(sender) || mainWindow
+  const res = win ? await dialog.showMessageBox(win, dialogOpts) : await dialog.showMessageBox(dialogOpts)
+  return res.response === 1
+}
+
 function registerIpc(): void {
   // Enforce senderFrame origin check across all IPC handlers registered below
   const rawHandle = ipcMain.handle.bind(ipcMain)
@@ -504,7 +525,21 @@ function registerIpc(): void {
       hasGoogleOAuthClientSecret: secrets.has(GOOGLE_OAUTH_SECRET_KEY)
     }
   })
-  ipcMain.handle('settings:save', (_, settings: AppSettings) => {
+  ipcMain.handle('settings:save', async (event, settings: AppSettings) => {
+    // Email content is sent to the AI server named in settings. A new address that is not
+    // on this computer needs a yes from the person, asked outside the page.
+    const remoteAiHosts = newRemoteAiHosts(db.getSettings().ai, settings.ai)
+    if (
+      remoteAiHosts.length > 0 &&
+      !(await confirmInMainProcess(event.sender, {
+        message: `Send email content to ${remoteAiHosts.join(' and ')}?`,
+        detail:
+          'EveryBox sends the text of your emails to the AI server set in Settings. This address is not on this computer. Only continue if you entered it yourself.',
+        confirmLabel: 'Use this server'
+      }))
+    ) {
+      return { ok: false, error: 'AI server change was not confirmed.' }
+    }
     const incomingSecret = settings.googleOAuthClientSecret?.trim()
     if (incomingSecret) {
       secrets.set(GOOGLE_OAUTH_SECRET_KEY, incomingSecret)
@@ -551,8 +586,22 @@ function registerIpc(): void {
     broadcastDataUpdated()
     return { ok: true }
   })
-  ipcMain.handle('accounts:update', (_, account: Account) => {
+  ipcMain.handle('accounts:update', async (event, account: Account) => {
     const prev = db.getAccount(account.id)
+    if (!prev) return { ok: false, error: 'Account not found.' }
+    // The saved password follows the account, so a new server would receive it on the
+    // next sync. That needs a yes from the person, asked outside the page.
+    const destinations = newCredentialDestinations(prev, account)
+    if (
+      destinations.length > 0 &&
+      !(await confirmInMainProcess(event.sender, {
+        message: `Change the server for ${prev.email}?`,
+        detail: `EveryBox will send this account's saved password to: ${destinations.join('; ')}. Only continue if you made this change yourself.`,
+        confirmLabel: 'Change server'
+      }))
+    ) {
+      return { ok: false, error: 'Server change was not confirmed.' }
+    }
     db.upsertAccount(account)
     broadcastDataUpdated()
     if (
@@ -950,7 +999,8 @@ function registerIpc(): void {
     return { ok: true, attachments: validated }
   }
 
-  ipcMain.handle('mail:send', async (_, payload: SendEmailPayload) => {
+  ipcMain.handle('mail:send', async (_, rawPayload: unknown) => {
+    const payload = parseSendEmailPayload(rawPayload)
     const attCheck = await sanitizeOutgoingAttachments(payload.attachments)
     if (!attCheck.ok) return { ok: false, error: attCheck.error }
     const safePayload: SendEmailPayload = { ...payload, attachments: attCheck.attachments }
@@ -968,7 +1018,8 @@ function registerIpc(): void {
     }
     return res
   })
-  ipcMain.handle('mail:save-draft', async (_, payload: SendEmailPayload) => {
+  ipcMain.handle('mail:save-draft', async (_, rawPayload: unknown) => {
+    const payload = parseSendEmailPayload(rawPayload)
     const acc = db.getAccount(payload.accountId)
     if (!acc) return { ok: false, error: 'Account not found' }
     const attCheck = await sanitizeOutgoingAttachments(payload.attachments)
@@ -1179,7 +1230,8 @@ function registerIpc(): void {
       try {
         const resolved = await resolveAttachmentToCache(input)
         if (!resolved.ok) return resolved
-        const ext = extname(resolved.safeName).toLowerCase()
+        // Judge the file that will actually open, not the name the page supplied for it
+        const ext = extname(resolved.filePath).toLowerCase()
         if (DANGEROUS_ATTACHMENT_EXTENSIONS.has(ext)) {
           shell.showItemInFolder(resolved.filePath)
           return {
@@ -1485,7 +1537,8 @@ function registerIpc(): void {
             enabled: true,
             provider: 'auto' as const,
             ...settings.ai.decision,
-            ...override
+            ...(typeof override.provider === 'string' ? { provider: override.provider } : {}),
+            ...(typeof override.model === 'string' ? { model: override.model } : {})
           }
         }
       : settings.ai

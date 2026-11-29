@@ -382,6 +382,7 @@ export async function runAutopilotPass(
                 accountId: t.accountId,
                 threadId: t.id,
                 instruction: 'Write a concise, helpful, natural reply to this email.',
+                priority: 'background',
                 db,
                 secrets
               })
@@ -465,6 +466,7 @@ export async function runAutopilotPass(
           accountId: t.accountId,
           threadId: t.id,
           instruction: 'Draft a concise, natural, voice-matched reply to this email.',
+          priority: 'background',
           db,
           secrets
         })

@@ -1,6 +1,7 @@
 import { ImapFlow } from 'imapflow'
 import { simpleParser } from 'mailparser'
 import nodemailer from 'nodemailer'
+import { readFile } from 'fs/promises'
 import type { GlassmailDB } from '../db/database'
 import type { SecretStore } from '../security/secrets'
 import type { Account, Attachment, EmailAddress, Folder, Message, SendEmailPayload } from '../../shared/types'
@@ -459,6 +460,7 @@ export async function sendImapSmtpMessage(
     secure: isImplicitTls,
     requireTLS: !isImplicitTls,
     disableUrlAccess: true,
+    disableFileAccess: true,
     auth: {
       user: account.smtpSeparateAuth && account.smtpUsername ? account.smtpUsername : account.email,
       pass
@@ -475,13 +477,17 @@ export async function sendImapSmtpMessage(
     html: payload.bodyHtml,
     inReplyTo: payload.replyToMessageId,
     references: payload.replyToMessageId,
-    attachments: (payload.attachments || [])
-      .filter((a) => Boolean(a.localPath))
-      .map((a) => ({
-        filename: a.filename,
-        path: a.localPath!,
-        contentType: a.mimeType
-      }))
+    // Attachment bytes are read here, from paths the main process already approved, so
+    // the mail library itself can run with file access switched off.
+    attachments: await Promise.all(
+      (payload.attachments || [])
+        .filter((a) => Boolean(a.localPath))
+        .map(async (a) => ({
+          filename: a.filename,
+          content: await readFile(a.localPath!),
+          contentType: a.mimeType
+        }))
+    )
   }
 
   await transporter.sendMail(mailOpts)
@@ -491,7 +497,12 @@ export async function sendImapSmtpMessage(
   if (imapPass && account.imapHost) {
     try {
       const rawMime = await new Promise<Buffer>((resolve, reject) => {
-        const streamTransport = nodemailer.createTransport({ streamTransport: true, buffer: true })
+        const streamTransport = nodemailer.createTransport({
+          streamTransport: true,
+          buffer: true,
+          disableUrlAccess: true,
+          disableFileAccess: true
+        })
         streamTransport.sendMail(mailOpts, (err, info) => {
           if (err) reject(err)
           else resolve(info.message as Buffer)

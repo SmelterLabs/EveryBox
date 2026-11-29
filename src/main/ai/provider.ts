@@ -10,7 +10,19 @@ import type { AIImageInput } from './images'
 
 const execFileAsync = promisify(execFile)
 const SAFE_CLI_MODEL_RE = /^[a-zA-Z0-9._:/-]{1,100}$/
-const CMD_METACHAR_RE = /[&|<>^%\r\n]/
+// Characters allowed in an argument handed to a .cmd launcher. Every argument is passed
+// inside double quotes, where cmd.exe treats everything literally except the quote itself,
+// percent signs and (with delayed expansion) exclamation marks, so those are not allowed.
+const CMD_SAFE_ARG_RE = /^[\p{L}\p{N} _.,:=@+\\/~()'[\]{}-]*$/u
+
+// One argument, quoted for a cmd.exe command line. Only fixed flags, checked model names
+// and the app's own temp paths are ever passed; email text goes over stdin, never here.
+export function quoteCmdArg(arg: string): string {
+  if (!CMD_SAFE_ARG_RE.test(arg) || arg.endsWith('\\')) {
+    throw new Error('Blocked unsafe character in a CLI argument.')
+  }
+  return `"${arg}"`
+}
 
 function validateCliModel(raw: string | undefined, fallback: string): string {
   const trimmed = (raw || '').trim()
@@ -68,15 +80,14 @@ function spawnWithStdin(
 ): Promise<string> {
   return new Promise((resolve, reject) => {
     const { executable, isCmdShim } = resolveCliBinary(cmd)
-    if (isCmdShim) {
-      for (const arg of args) {
-        if (CMD_METACHAR_RE.test(arg)) {
-          reject(new Error(`Blocked unsafe shell metacharacter in argument for ${cmd}`))
-          return
-        }
-      }
-    }
-    const child = spawn(executable, args, {
+    // npm installs these CLIs as .cmd launchers, which Windows can only start through
+    // cmd.exe. Node joins the pieces with spaces and does no quoting of its own, so the
+    // launcher path and every argument are quoted here (which also keeps an empty
+    // argument such as the value of `--tools ''` from being dropped).
+    const command = isCmdShim ? quoteCmdArg(executable) : executable
+    const spawnArgs = isCmdShim ? args.map(quoteCmdArg) : args
+    // nosemgrep: javascript.lang.security.audit.spawn-shell-true.spawn-shell-true, javascript.lang.security.detect-child-process.detect-child-process
+    const child = spawn(command, spawnArgs, {
       shell: isCmdShim,
       cwd: cwd || tmpdir(),
       windowsHide: true,
@@ -118,6 +129,20 @@ function spawnWithStdin(
     child.stdin.write(stdinText)
     child.stdin.end()
   })
+}
+
+// Final answer from `claude --output-format stream-json`: the last "result" event.
+function readClaudeStreamResult(stdout: string): string {
+  const line = stdout
+    .split(/\r?\n/)
+    .reverse()
+    .find((l) => l.includes('"type":"result"'))
+  if (!line) throw new Error('Claude CLI returned no result.')
+  const event = JSON.parse(line) as { is_error?: boolean; result?: unknown }
+  if (event.is_error || typeof event.result !== 'string') {
+    throw new Error(`Claude CLI error: ${String(event.result).slice(0, 300)}`)
+  }
+  return event.result
 }
 
 export function stripThinkingTags(raw: string): string {
@@ -688,12 +713,26 @@ export async function detectLocalAI(
   }
 }
 
+// Codex and Antigravity run as agents that can execute commands and read files, and
+// EveryBox cannot switch that off. They only run when the person asks for something;
+// mail that merely arrives is never handed to them.
+const AGENT_CLI_PROVIDERS: ReadonlySet<string> = new Set(['codex-cli', 'antigravity-cli'])
+
+export class UnattendedAINotAllowedError extends Error {
+  constructor() {
+    super('The selected CLI provider only runs when you ask for a summary or draft, not on incoming mail.')
+  }
+}
+
 export async function completeAI(
   req: AICompletionRequest,
   settings: AISettings,
   secrets: SecretReader
 ): Promise<AICompletionResult> {
   const priority = req.priority ?? 'interactive'
+  if (priority === 'background' && AGENT_CLI_PROVIDERS.has(settings.provider)) {
+    throw new UnattendedAINotAllowedError()
+  }
   return queueForProvider(settings.provider).enqueue(priority, () =>
     completeAIInner(req, settings, secrets)
   )
@@ -905,34 +944,51 @@ async function completeAIInner(
 
   if (settings.provider === 'claude-cli') {
     const model = validateCliModel(settings.claudeCliModel, 'sonnet')
-    const vision = req.images?.length ? writeTempVisionImages(req.images) : null
     const workdir = createIsolatedCliWorkdir()
     try {
-      const imageNote = vision
-        ? `\n\nEmbedded email images saved locally (read/inspect these image files directly before responding):\n${vision.paths.map((p) => `- ${p}`).join('\n')}`
-        : ''
-      const fullPrompt = `${system}\n\n---\n\n${req.prompt}${imageNote}`
+      const fullPrompt = `${system}\n\n---\n\n${req.prompt}`
+      // No tools, ever: the prompt holds email text, which must not be able to make an
+      // agent open files. Images therefore travel inside the message, not as files to read.
       const args = [
-        '-p',
-        '-',
         '--no-session-persistence',
         '--strict-mcp-config',
         '--mcp-config',
-        workdir.emptyMcpConfig
+        workdir.emptyMcpConfig,
+        '--tools',
+        ''
       ]
       if (model && model !== 'default') args.push('--model', model)
-      if (vision) {
-        args.push('--allowedTools', 'Read', '--add-dir', vision.dir)
+      let text: string
+      if (req.images?.length) {
+        const message = {
+          type: 'user',
+          message: {
+            role: 'user',
+            content: [
+              { type: 'text', text: fullPrompt },
+              ...req.images.map((img) => ({
+                type: 'image',
+                source: { type: 'base64', media_type: img.mimeType, data: img.base64 }
+              }))
+            ]
+          }
+        }
+        const stdout = await spawnWithStdin(
+          'claude',
+          ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', ...args],
+          `${JSON.stringify(message)}\n`,
+          90_000,
+          workdir.dir
+        )
+        text = readClaudeStreamResult(stdout)
       } else {
-        args.push('--tools', '')
+        text = await spawnWithStdin('claude', ['-p', '-', ...args], fullPrompt, 90_000, workdir.dir)
       }
-      const stdout = await spawnWithStdin('claude', args, fullPrompt, 90_000, workdir.dir)
       return {
-        text: stripThinkingTags(stdout),
+        text: stripThinkingTags(text),
         providerLabel: `Claude CLI (${model}) · Subscription`
       }
     } finally {
-      vision?.cleanup()
       workdir.cleanup()
     }
   }
@@ -943,7 +999,18 @@ async function completeAIInner(
     const workdir = createIsolatedCliWorkdir()
     try {
       const fullPrompt = `${system}\n\n---\n\n${req.prompt}`
-      const args = ['exec', '-', '--sandbox', 'read-only', '--skip-git-repo-check']
+      // Codex cannot run without its command tool. Keep it away from the person's own
+      // Codex setup (MCP servers, plugins, rules) and leave no session on disk.
+      const args = [
+        'exec',
+        '-',
+        '--sandbox',
+        'read-only',
+        '--skip-git-repo-check',
+        '--ephemeral',
+        '--ignore-user-config',
+        '--ignore-rules'
+      ]
       if (model && model !== 'default') args.push('--model', model)
       if (vision) {
         for (const p of vision.paths) args.push('-i', p)
@@ -973,11 +1040,17 @@ async function completeAIInner(
       if (vision) args.push('--add-dir', vision.dir)
       args.push('-p', fullPrompt)
       const { executable, isCmdShim } = resolveCliBinary('agy')
+      if (isCmdShim) {
+        // The prompt (which holds email text) is an argument here, and cmd.exe would
+        // interpret parts of it as commands.
+        throw new Error(
+          'Antigravity CLI is installed as a .cmd launcher, which EveryBox cannot call safely. Install the standalone agy executable.'
+        )
+      }
       const { stdout } = await execFileAsync(executable, args, {
         cwd: vision ? vision.dir : workdir.dir,
         timeout: 90_000,
         windowsHide: true,
-        shell: isCmdShim,
         maxBuffer: 10 * 1024 * 1024
       })
       return {

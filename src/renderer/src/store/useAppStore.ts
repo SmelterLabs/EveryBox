@@ -1616,7 +1616,9 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   saveSettings: async (s) => {
-    await window.glassmail.saveSettings(s)
+    const res = await window.glassmail.saveSettings(s)
+    // Not saved (for example, a new AI server address was declined): keep what is stored
+    if (!res.ok) return
     document.documentElement.setAttribute('data-theme', s.theme)
     document.documentElement.setAttribute('data-ui-theme', s.uiTheme || 'everybox')
     set({ settings: s })
