@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react'
-import { AlertCircle, Check, ChevronDown, ChevronRight, Copy, Download, Key, Keyboard, Layout, Mail, Moon, Palette, Plus, RefreshCw, RotateCcw, Shield, Sparkles, Sun, Terminal, Trash2, Upload, X } from 'lucide-react'
+import { AlertCircle, Check, ChevronDown, ChevronRight, Copy, Download, Key, Keyboard, Layout, Mail, Moon, Palette, Plus, QrCode, RefreshCw, RotateCcw, Shield, Smartphone, Sparkles, Sun, Terminal, Trash2, Upload, X } from 'lucide-react'
+import QRCode from 'qrcode'
 import { useAppStore } from '../store/useAppStore'
 import { AccountBadge, isCustomAccountIcon, resizeImageFileToIconDataUrl } from './AccountIcon'
 import { isMac } from '../utils/platform'
@@ -96,10 +97,13 @@ export const SettingsModal: React.FC = () => {
     port: number
     hostName: string
     urls: string[]
+    addresses: Array<{ url: string; label: string; kind: 'lan' | 'vpn'; interfaceName: string }>
     hasPairedToken: boolean
     pairingCode: string | null
     pairingExpiresAt: number | null
   } | null>(null)
+  const [companionQrDataUrl, setCompanionQrDataUrl] = useState<string | null>(null)
+  const [showManualCompanion, setShowManualCompanion] = useState(false)
 
   const refreshCompanionStatus = useCallback(async () => {
     try {
@@ -115,6 +119,31 @@ export const SettingsModal: React.FC = () => {
       void refreshCompanionStatus()
     }
   }, [settingsOpen, refreshCompanionStatus])
+
+  useEffect(() => {
+    let cancelled = false
+    const code = companionStatus?.pairingCode
+    const urls = companionStatus?.urls || []
+    if (!companionStatus?.enabled || !code || urls.length === 0) {
+      setCompanionQrDataUrl(null)
+      return
+    }
+    const pairUri = `everybox://pair-desktop?u=${encodeURIComponent(urls.join(','))}&c=${encodeURIComponent(code)}`
+    void QRCode.toDataURL(pairUri, {
+      width: 220,
+      margin: 2,
+      color: { dark: '#11151d', light: '#ffffff' }
+    })
+      .then((dataUrl) => {
+        if (!cancelled) setCompanionQrDataUrl(dataUrl)
+      })
+      .catch(() => {
+        if (!cancelled) setCompanionQrDataUrl(null)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [companionStatus?.enabled, companionStatus?.pairingCode, companionStatus?.urls])
   const [pendingContactPrompt, setPendingContactPrompt] = useState<{ accountId?: string; email: string } | null>(null)
 
   useEffect(() => {
@@ -368,6 +397,7 @@ export const SettingsModal: React.FC = () => {
 
   const tabs: { id: typeof tab; label: string; icon: React.ReactNode; hasSubmenu?: boolean }[] = [
     { id: 'accounts', label: 'Accounts', icon: <Mail size={14} className="shrink-0" /> },
+    { id: 'phone', label: 'Phone Sync', icon: <Smartphone size={14} className="shrink-0" /> },
     { id: 'ai', label: 'AI Providers', icon: <Sparkles size={14} className="shrink-0" /> },
     { id: 'general', label: 'Appearance', icon: <Palette size={14} className="shrink-0" />, hasSubmenu: true },
     { id: 'shortcuts', label: 'Shortcut Keys', icon: <Keyboard size={14} className="shrink-0" /> },
@@ -2369,19 +2399,19 @@ export const SettingsModal: React.FC = () => {
               )
             })()}
 
-            {/* GENERAL / APPEARANCE TAB */}
-            {tab === 'general' && (
-              <div className="space-y-6">
-                {/* Mobile Companion Bridge Card */}
+            {/* PHONE SYNC TAB */}
+            {tab === 'phone' && (
+              <div className="space-y-5">
                 <div
-                  className="rounded-xl border p-4 space-y-3"
+                  className="rounded-xl border p-4 space-y-4"
                   style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
                 >
-                  <div className="flex items-center justify-between gap-3">
+                  <div className="flex items-start justify-between gap-3">
                     <div>
-                      <div className="text-[13px] font-semibold">Mobile Companion Bridge (Phone Sync)</div>
-                      <div className="text-[12px]" style={{ color: 'var(--text-muted)' }}>
-                        Mirror Classic Outlook and Desktop accounts (mail + calendar) directly to EveryBox Mobile over Wi-Fi or your VPN.
+                      <div className="text-[13.5px] font-semibold">Sync with EveryBox Mobile</div>
+                      <div className="mt-0.5 text-[12px] leading-relaxed" style={{ color: 'var(--text-muted)' }}>
+                        Mirror your Desktop accounts, colors, and calendars directly to your phone — no manual account setup required.
+                        Syncs automatically over Wi-Fi whenever this PC is awake (and works away from home if both devices share a private VPN).
                         The connection is not encrypted: use it only on a network you trust.
                       </div>
                     </div>
@@ -2391,9 +2421,9 @@ export const SettingsModal: React.FC = () => {
                         const st = await window.glassmail.setCompanionEnabled(next)
                         setCompanionStatus(st)
                         if (st.enabled !== next) return
-                        showToast(next ? 'Mobile Companion Bridge enabled' : 'Mobile Companion Bridge turned off')
+                        showToast(next ? 'Phone Sync enabled' : 'Phone Sync turned off')
                       }}
-                      className="rounded-lg px-3 py-1.5 text-[12px] font-semibold cursor-pointer"
+                      className="shrink-0 rounded-lg px-3 py-1.5 text-[12px] font-semibold cursor-pointer"
                       style={{
                         background: companionStatus?.enabled ? 'var(--accent-btn)' : 'var(--bg-main)',
                         color: companionStatus?.enabled ? '#ffffff' : 'var(--text-primary)',
@@ -2405,98 +2435,166 @@ export const SettingsModal: React.FC = () => {
                   </div>
 
                   {companionStatus?.enabled && (
-                    <div className="space-y-2.5 pt-1">
-                      <div className="text-[12px]" style={{ color: 'var(--text-secondary)' }}>
-                        Status: <span className="font-semibold">{companionStatus.running ? `Running on port ${companionStatus.port}` : 'Starting…'}</span>
-                        {companionStatus.hasPairedToken ? ' · Paired device active' : ''}
-                      </div>
-
-                      {companionStatus.urls.length > 0 && (
-                        <div className="space-y-1">
-                          <div className="text-[11px] font-semibold uppercase tracking-wide" style={{ color: 'var(--text-muted)' }}>
-                            Desktop Address (enter on your phone)
-                          </div>
-                          <div className="flex flex-wrap gap-2">
-                            {companionStatus.urls.map((u) => (
-                              <button
-                                key={u}
-                                onClick={() => {
-                                  void window.glassmail.copyText(u, 'Copied Companion URL')
-                                  showToast(`Copied ${u}`)
-                                }}
-                                className="flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-[12px] font-mono cursor-pointer"
-                                style={{
-                                  background: 'var(--bg-main)',
-                                  borderColor: 'var(--border-strong)',
-                                  color: 'var(--text-primary)'
-                                }}
-                              >
-                                <Copy size={12} />
-                                {u}
-                              </button>
-                            ))}
-                          </div>
+                    <div className="space-y-4 pt-1">
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-[12px]" style={{ color: 'var(--text-secondary)' }}>
+                        <div>
+                          Status:{' '}
+                          <span className="font-semibold" style={{ color: 'var(--text-primary)' }}>
+                            {companionStatus.running ? 'Ready to pair' : 'Starting…'}
+                          </span>
+                          {companionStatus.hasPairedToken ? ' · Paired phone active' : ''}
                         </div>
-                      )}
-
-                      <div className="flex flex-wrap items-center gap-2 pt-1">
-                        <button
-                          onClick={async () => {
-                            await window.glassmail.generateCompanionPairingCode()
-                            await refreshCompanionStatus()
-                          }}
-                          className="rounded-lg px-3 py-1.5 text-[12px] font-semibold cursor-pointer"
-                          style={{ background: 'var(--accent-btn)', color: '#ffffff' }}
-                        >
-                          Generate 6-Digit Pairing Code
-                        </button>
-                        {companionStatus.hasPairedToken && (
+                        <div className="flex items-center gap-2">
                           <button
                             onClick={async () => {
-                              const st = await window.glassmail.revokeCompanionTokens()
-                              setCompanionStatus(st)
-                              showToast('Revoked paired mobile devices')
+                              await window.glassmail.generateCompanionPairingCode()
+                              await refreshCompanionStatus()
                             }}
-                            className="rounded-lg border px-3 py-1.5 text-[12px] font-semibold cursor-pointer"
-                            style={{
-                              background: 'transparent',
-                              borderColor: 'var(--danger)',
-                              color: 'var(--danger)'
-                            }}
+                            className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-[12px] font-semibold cursor-pointer"
+                            style={{ background: 'var(--accent-btn)', color: '#ffffff' }}
                           >
-                            Revoke Paired Phones
+                            <QrCode size={13} />
+                            {companionStatus.pairingCode ? 'New QR Code' : 'Pair a Phone'}
                           </button>
-                        )}
+                          {companionStatus.hasPairedToken && (
+                            <button
+                              onClick={async () => {
+                                const st = await window.glassmail.revokeCompanionTokens()
+                                setCompanionStatus(st)
+                                showToast('Revoked paired phones')
+                              }}
+                              className="rounded-lg border px-3 py-1.5 text-[12px] font-semibold cursor-pointer"
+                              style={{
+                                background: 'transparent',
+                                borderColor: 'var(--danger)',
+                                color: 'var(--danger)'
+                              }}
+                            >
+                              Unpair Phones
+                            </button>
+                          )}
+                        </div>
                       </div>
 
-                      {companionStatus.pairingCode && (
+                      {companionStatus.pairingCode && companionQrDataUrl && (
                         <div
-                          className="rounded-lg border px-3 py-2 flex items-center justify-between"
+                          className="flex flex-col sm:flex-row items-center gap-5 rounded-xl border p-4"
                           style={{ background: 'var(--bg-main)', borderColor: 'var(--accent)' }}
                         >
-                          <div>
-                            <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                              One-time pairing code (valid 5 min)
-                            </div>
-                            <div className="text-[20px] font-mono font-bold tracking-widest" style={{ color: 'var(--accent-text)' }}>
-                              {companionStatus.pairingCode.slice(0, 3)} {companionStatus.pairingCode.slice(3)}
+                          <div className="shrink-0 rounded-xl bg-white p-2.5 shadow-sm">
+                            <img
+                              src={companionQrDataUrl}
+                              alt="Scan with your phone to pair with EveryBox Desktop"
+                              className="h-[176px] w-[176px] block"
+                            />
+                          </div>
+                          <div className="space-y-2 text-center sm:text-left">
+                            <div className="text-[13.5px] font-semibold">Scan with your phone</div>
+                            <ol className="space-y-1 text-[12px] leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
+                              <li>1. Open your phone&apos;s Camera and point it at this QR code.</li>
+                              <li>2. Tap the <strong>EveryBox</strong> link to connect automatically.</li>
+                              <li>3. Confirm which accounts to mirror (all are selected by default).</li>
+                            </ol>
+                            <div className="pt-1 text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                              Code expires in 5 minutes · Carries your local Wi-Fi
+                              {companionStatus.addresses.some((a) => a.kind === 'vpn') ? ' + VPN' : ''} address automatically.
                             </div>
                           </div>
-                          <button
-                            onClick={() => {
-                              void window.glassmail.copyText(companionStatus.pairingCode!, 'Copied pairing code')
-                              showToast('Copied pairing code')
-                            }}
-                            className="rounded-md px-2.5 py-1 text-[12px] font-semibold cursor-pointer"
-                            style={{ background: 'var(--accent-soft)', color: 'var(--accent-text)' }}
-                          >
-                            Copy
-                          </button>
                         </div>
                       )}
+
+                      {/* Collapsible manual setup for users who prefer typing */}
+                      <div className="border-t pt-3" style={{ borderColor: 'var(--border-subtle)' }}>
+                        <button
+                          type="button"
+                          onClick={() => setShowManualCompanion((v) => !v)}
+                          className="flex items-center gap-1.5 text-[12px] font-medium cursor-pointer"
+                          style={{ color: 'var(--text-secondary)' }}
+                        >
+                          {showManualCompanion ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                          Manual setup (enter address &amp; 6-digit code)
+                        </button>
+
+                        {showManualCompanion && (
+                          <div className="mt-3 space-y-3">
+                            {companionStatus.addresses.length > 0 && (
+                              <div className="space-y-1.5">
+                                <div className="text-[11px] font-semibold uppercase tracking-wide" style={{ color: 'var(--text-muted)' }}>
+                                  Desktop Address
+                                </div>
+                                <div className="space-y-1.5">
+                                  {companionStatus.addresses.map((addr) => (
+                                    <div
+                                      key={addr.url}
+                                      className="flex items-center justify-between gap-2 rounded-lg border px-3 py-2"
+                                      style={{ background: 'var(--bg-main)', borderColor: 'var(--border-subtle)' }}
+                                    >
+                                      <div className="min-w-0">
+                                        <div className="text-[11.5px] font-semibold">{addr.label}</div>
+                                        <div className="truncate font-mono text-[12px]" style={{ color: 'var(--text-secondary)' }}>
+                                          {addr.url}
+                                        </div>
+                                      </div>
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          void window.glassmail.copyText(addr.url, 'Copied Desktop address')
+                                          showToast(`Copied ${addr.url}`)
+                                        }}
+                                        className="shrink-0 inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11.5px] font-medium cursor-pointer"
+                                        style={{
+                                          background: 'var(--bg-elevated)',
+                                          borderColor: 'var(--border-strong)',
+                                          color: 'var(--text-primary)'
+                                        }}
+                                      >
+                                        <Copy size={11} />
+                                        Copy
+                                      </button>
+                                    </div>
+                                  ))}
+                                </div>
+                              </div>
+                            )}
+
+                            {companionStatus.pairingCode && (
+                              <div
+                                className="rounded-lg border px-3 py-2 flex items-center justify-between"
+                                style={{ background: 'var(--bg-main)', borderColor: 'var(--border-subtle)' }}
+                              >
+                                <div>
+                                  <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                                    One-time pairing code (valid 5 min)
+                                  </div>
+                                  <div className="text-[18px] font-mono font-bold tracking-widest" style={{ color: 'var(--accent-text)' }}>
+                                    {companionStatus.pairingCode.slice(0, 3)} {companionStatus.pairingCode.slice(3)}
+                                  </div>
+                                </div>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    void window.glassmail.copyText(companionStatus.pairingCode!, 'Copied pairing code')
+                                    showToast('Copied pairing code')
+                                  }}
+                                  className="rounded-md px-2.5 py-1 text-[12px] font-semibold cursor-pointer"
+                                  style={{ background: 'var(--accent-soft)', color: 'var(--accent-text)' }}
+                                >
+                                  Copy
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </div>
                     </div>
                   )}
                 </div>
+              </div>
+            )}
+
+            {/* GENERAL / APPEARANCE TAB */}
+            {tab === 'general' && (
+              <div className="space-y-6">
 
                 <div
                   className="flex items-center justify-between gap-3 rounded-xl border p-4"

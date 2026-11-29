@@ -29,12 +29,20 @@ export function isDirectBridgeHost(hostHeader: string | undefined, computerName:
   )
 }
 
+export interface CompanionBridgeAddress {
+  url: string
+  label: string
+  kind: 'lan' | 'vpn'
+  interfaceName: string
+}
+
 export interface CompanionBridgeStatus {
   enabled: boolean
   running: boolean
   port: number
   hostName: string
   urls: string[]
+  addresses: CompanionBridgeAddress[]
   hasPairedToken: boolean
   pairingCode: string | null
   pairingExpiresAt: number | null
@@ -74,17 +82,60 @@ function readJsonBody<T>(req: IncomingMessage): Promise<T> {
   })
 }
 
-function listReachableUrls(port: number): string[] {
-  const urls: string[] = []
-  const ifaces = networkInterfaces()
-  for (const entries of Object.values(ifaces)) {
+const VIRTUAL_IFACE_RE =
+  /vethernet|default switch|hyper-v|wsl|docker|vmware|vmnet|virtualbox|vbox|bluetooth|npcap|loopback|isatap|teredo|virbr|^br-/i
+const VPN_IFACE_RE = /tailscale|wireguard|zerotier|^wg\d*|^tun\d*|^tap\d*|nordlynx|mullvad|openvpn|vpn/i
+
+function isTailscaleCgnat(ip: string): boolean {
+  const parts = ip.split('.').map(Number)
+  return parts.length === 4 && parts[0] === 100 && parts[1] >= 64 && parts[1] <= 127
+}
+
+export function classifyReachableAddresses(
+  ifaces: ReturnType<typeof networkInterfaces>,
+  port: number
+): CompanionBridgeAddress[] {
+  const seen = new Set<string>()
+  const lan: CompanionBridgeAddress[] = []
+  const vpn: CompanionBridgeAddress[] = []
+
+  for (const [ifaceName, entries] of Object.entries(ifaces)) {
+    if (VIRTUAL_IFACE_RE.test(ifaceName)) continue
     for (const info of entries || []) {
       if (info.family !== 'IPv4' || info.internal) continue
-      // Prefer LAN (192.168/10/172) and VPN (100.64.0.0/10 Tailscale) addresses
-      urls.push(`http://${info.address}:${port}`)
+      if (info.address.startsWith('169.254.') || info.address.startsWith('127.')) continue
+      if (seen.has(info.address)) continue
+      seen.add(info.address)
+
+      const url = `http://${info.address}:${port}`
+      if (isTailscaleCgnat(info.address) || VPN_IFACE_RE.test(ifaceName)) {
+        vpn.push({
+          url,
+          label: 'VPN (works away from home)',
+          kind: 'vpn',
+          interfaceName: ifaceName
+        })
+      } else {
+        lan.push({
+          url,
+          label: 'Wi-Fi / Local Network',
+          kind: 'lan',
+          interfaceName: ifaceName
+        })
+      }
     }
   }
-  return Array.from(new Set(urls))
+
+  // LAN first (fast direct home/office Wi-Fi for every user), VPN second (automatic away-from-home fallback)
+  return [...lan, ...vpn]
+}
+
+function listReachableAddresses(port: number): CompanionBridgeAddress[] {
+  return classifyReachableAddresses(networkInterfaces(), port)
+}
+
+function listReachableUrls(port: number): string[] {
+  return listReachableAddresses(port).map((a) => a.url)
 }
 
 export class CompanionBridge {
@@ -117,12 +168,14 @@ export class CompanionBridge {
       this.pairingCode = null
       this.pairingExpiresAt = null
     }
+    const addresses = listReachableAddresses(this.port)
     return {
       enabled,
       running: Boolean(this.server?.listening),
       port: this.port,
       hostName: hostname(),
-      urls: listReachableUrls(this.port),
+      urls: addresses.map((a) => a.url),
+      addresses,
       hasPairedToken: Boolean(this.secrets.get(COMPANION_TOKEN_SECRET_KEY)),
       pairingCode: this.pairingCode,
       pairingExpiresAt: this.pairingExpiresAt

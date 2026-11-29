@@ -1,7 +1,7 @@
 import { createServer, request, type IncomingMessage, type Server, type ServerResponse } from 'http'
 import type { AddressInfo } from 'net'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { CompanionBridge, isDirectBridgeHost } from '../src/main/companion/bridge'
+import { CompanionBridge, classifyReachableAddresses, isDirectBridgeHost } from '../src/main/companion/bridge'
 
 // The bridge's request handling runs behind a throwaway loopback server, so no fixed port is opened.
 type Handler = { handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> }
@@ -154,5 +154,37 @@ describe('what a paired phone may reach', () => {
     expect((await call('POST', '/api/companion/send', { ...message, bodyText: { path: 'x' } }, auth)).status).toBe(500)
     expect((await call('POST', '/api/companion/send', { ...message, accountId: 'acc-off' }, auth)).status).toBe(400)
     expect(sent).toHaveLength(1)
+  })
+})
+
+describe('reachable address classification', () => {
+  it('filters out virtual adapters and labels LAN before VPN', () => {
+    const fakeIfaces = {
+      'vEthernet (Default Switch)': [{ address: '172.24.176.1', family: 'IPv4', internal: false }],
+      'vEthernet (WSL)': [{ address: '172.28.0.1', family: 'IPv4', internal: false }],
+      Loopback: [{ address: '127.0.0.1', family: 'IPv4', internal: true }],
+      Tailscale: [{ address: '100.66.81.110', family: 'IPv4', internal: false }],
+      Ethernet: [
+        { address: '192.168.1.50', family: 'IPv4', internal: false },
+        { address: 'fe80::1', family: 'IPv6', internal: false }
+      ],
+      APIPA: [{ address: '169.254.12.34', family: 'IPv4', internal: false }]
+    } as never
+
+    const addrs = classifyReachableAddresses(fakeIfaces, 47832)
+    expect(addrs).toEqual([
+      {
+        url: 'http://192.168.1.50:47832',
+        label: 'Wi-Fi / Local Network',
+        kind: 'lan',
+        interfaceName: 'Ethernet'
+      },
+      {
+        url: 'http://100.66.81.110:47832',
+        label: 'VPN (works away from home)',
+        kind: 'vpn',
+        interfaceName: 'Tailscale'
+      }
+    ])
   })
 })
