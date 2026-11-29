@@ -51,7 +51,12 @@ export interface ThreadMutationSnapshot {
   folderRole: Folder['role']
   folderName?: string
   messageRemoteIds: string[]
-  messageFolders?: { remoteId: string; folderRole: Folder['role']; folderName?: string }[]
+  messageFolders?: {
+    remoteId: string
+    messageIdHeader?: string
+    folderRole: Folder['role']
+    folderName?: string
+  }[]
 }
 
 export class SyncManager {
@@ -62,6 +67,7 @@ export class SyncManager {
   private inFlight = new Set<string>()
   private inFlightFolders = new Set<string>()
   private pendingRemoteMutations = new Map<string, number>()
+  private accountMutationChains = new Map<string, Promise<void>>()
   private recentFolderMutations = new Map<
     string,
     { accountId: string; remoteId: string; action: 'create' | 'rename-old' | 'delete'; expiresAt: number }
@@ -554,6 +560,7 @@ export class SyncManager {
         snap?.messageFolders ||
         detail?.messages.map((m) => ({
           remoteId: m.remoteId,
+          messageIdHeader: m.messageIdHeader,
           folderRole: m.folderRole,
           folderName: m.folderName
         })) ||
@@ -564,18 +571,20 @@ export class SyncManager {
       if (!account || account.isDemo) continue
 
       this.pendingRemoteMutations.set(accountId, (this.pendingRemoteMutations.get(accountId) || 0) + 1)
+      const prevChain = this.accountMutationChains.get(accountId) || Promise.resolve()
+      const runMutation = async () => {
       try {
         if (account.provider === 'gmail') {
-          if (this.isRateLimitBackoff(account)) continue
+          if (this.isRateLimitBackoff(account)) return
           const auth = getAuthorizedGoogleClient(
             account.id,
             settings.googleOAuthClientId || '',
             getGoogleOAuthClientSecret(settings, this.secrets),
             this.secrets
           )
-          if (!auth) continue
+          if (!auth) return
           const remoteThreadId = tid.split('|')[1]
-          if (!remoteThreadId) continue
+          if (!remoteThreadId) return
           try {
             if (action === 'archive' || (action === 'move' && targetRole === 'archive')) {
               await modifyGmailThread(auth, remoteThreadId, [], ['INBOX'])
@@ -615,7 +624,7 @@ export class SyncManager {
           }
         } else if (account.provider === 'outlook-local') {
           const entryIds = messageRemoteIds.filter(Boolean)
-          if (entryIds.length === 0) continue
+          if (entryIds.length === 0) return
           try {
             await mutateOutlookComMessages(account, {
               entryIds,
@@ -627,37 +636,65 @@ export class SyncManager {
             // Keep local state optimistic; next sync reconciles
           }
         } else if (account.provider === 'imap') {
+          // Refresh live remoteIds/messageIdHeaders from SQLite in case a prior serialized move updated UIDs
+          const liveDetail = this.db.getThreadDetail(tid)
+          const liveByMsgId = new Map(
+            (liveDetail?.messages || [])
+              .filter((m) => m.messageIdHeader)
+              .map((m) => [m.messageIdHeader!, m.remoteId])
+          )
           // Group UIDs by their actual source IMAP folder so multi-folder threads (e.g. Inbox + Sent) move cleanly
-          const groups = new Map<string, { role: Folder['role']; name?: string; uids: number[] }>()
+          const groups = new Map<
+            string,
+            { role: Folder['role']; name?: string; uids: number[]; messageIdHeaders: string[] }
+          >()
           if (messageFolders.length > 0) {
             for (const mf of messageFolders) {
-              const uid = Number(mf.remoteId)
-              if (!Number.isFinite(uid) || uid <= 0) continue
+              const effectiveRemoteId =
+                (mf.messageIdHeader ? liveByMsgId.get(mf.messageIdHeader) : undefined) || mf.remoteId
+              const uid = Number(effectiveRemoteId)
+              if ((!Number.isFinite(uid) || uid <= 0) && !mf.messageIdHeader) continue
               // When moving/trashing from Inbox, don't yank Sent copies out of Sent
               if ((action === 'trash' || action === 'archive' || action === 'move') && sourceRole === 'inbox' && mf.folderRole === 'sent') {
                 continue
               }
               const key = `${mf.folderRole}|${mf.folderName || ''}`
-              const g = groups.get(key) || { role: mf.folderRole, name: mf.folderName, uids: [] }
-              g.uids.push(uid)
+              const g = groups.get(key) || {
+                role: mf.folderRole,
+                name: mf.folderName,
+                uids: [],
+                messageIdHeaders: []
+              }
+              if (Number.isFinite(uid) && uid > 0) g.uids.push(uid)
+              if (mf.messageIdHeader) g.messageIdHeaders.push(mf.messageIdHeader)
               groups.set(key, g)
             }
           } else {
             const uids = messageRemoteIds.map((id) => Number(id)).filter((n) => Number.isFinite(n) && n > 0)
-            if (uids.length > 0) {
-              groups.set(`${sourceRole}|${sourceFolderName || ''}`, { role: sourceRole, name: sourceFolderName, uids })
+            const mids = (liveDetail?.messages || []).map((m) => m.messageIdHeader).filter((m): m is string => Boolean(m))
+            if (uids.length > 0 || mids.length > 0) {
+              groups.set(`${sourceRole}|${sourceFolderName || ''}`, {
+                role: sourceRole,
+                name: sourceFolderName,
+                uids,
+                messageIdHeaders: mids
+              })
             }
           }
           for (const g of groups.values()) {
             try {
-              await mutateImapMessages(account, this.secrets, {
+              const movedUidMap = await mutateImapMessages(account, this.secrets, {
                 uids: g.uids,
+                messageIdHeaders: g.messageIdHeaders,
                 sourceRole: g.role,
                 sourceFolderName: g.name,
                 action,
                 targetRole,
                 targetFolderName
               })
+              for (const [oldUid, newUid] of movedUidMap.entries()) {
+                this.db.updateMessageRemoteId(account.id, String(oldUid), String(newUid))
+              }
             } catch {
               // Keep local state optimistic; next sync reconciles
             }
@@ -668,6 +705,10 @@ export class SyncManager {
         if (nextCount <= 0) this.pendingRemoteMutations.delete(accountId)
         else this.pendingRemoteMutations.set(accountId, nextCount)
       }
+      }
+      const nextChain = prevChain.then(runMutation, runMutation)
+      this.accountMutationChains.set(accountId, nextChain)
+      await nextChain
     }
   }
 

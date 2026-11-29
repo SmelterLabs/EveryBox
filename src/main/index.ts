@@ -855,6 +855,7 @@ function registerIpc(): void {
         messageRemoteIds: d.messages.map((m) => m.remoteId),
         messageFolders: d.messages.map((m) => ({
           remoteId: m.remoteId,
+          messageIdHeader: m.messageIdHeader,
           folderRole: m.folderRole,
           folderName: m.folderName
         }))
@@ -889,6 +890,7 @@ function registerIpc(): void {
         messageRemoteIds: d.messages.map((m) => m.remoteId),
         messageFolders: d.messages.map((m) => ({
           remoteId: m.remoteId,
+          messageIdHeader: m.messageIdHeader,
           folderRole: m.folderRole,
           folderName: m.folderName
         }))

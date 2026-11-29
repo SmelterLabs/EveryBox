@@ -3078,6 +3078,13 @@ export class GlassmailDB {
     this.db.prepare('UPDATE threads SET waiting_since = ? WHERE id = ?').run(waitingSince, threadId)
   }
 
+  updateMessageRemoteId(accountId: string, oldRemoteId: string, newRemoteId: string): void {
+    if (!accountId || !oldRemoteId || !newRemoteId || oldRemoteId === newRemoteId) return
+    this.db
+      .prepare(`UPDATE messages SET remote_id = ? WHERE account_id = ? AND remote_id = ?`)
+      .run(newRemoteId, accountId, oldRemoteId)
+  }
+
   deleteThreadsPermanently(threadIds: string[]): void {
     if (threadIds.length === 0) return
     const ph = threadIds.map(() => '?').join(',')
