@@ -23,6 +23,7 @@ import {
   X
 } from 'lucide-react-native'
 import { getThemeTokens, hexToRgba } from '@everybox/shared'
+import { rewriteDraftAi } from '../src/ai/mobileAi'
 import { useMobileStore } from '../src/store/useMobileStore'
 import { AccountBadge } from '../src/components/AccountBadge'
 
@@ -52,9 +53,12 @@ export default function ComposerScreen() {
   const insets = useSafeAreaInsets()
 
   const themeId = useMobileStore((s) => s.themeId)
+  const isDemoMode = useMobileStore((s) => s.isDemoMode)
+  const aiConfig = useMobileStore((s) => s.aiConfig)
   const accounts = useMobileStore((s) => s.accounts)
   const focusAccountId = useMobileStore((s) => s.focusAccountId)
   const sendComposedEmailWithUndo = useMobileStore((s) => s.sendComposedEmailWithUndo)
+  const showToast = useMobileStore((s) => s.showToast)
 
   const theme = getThemeTokens(themeId)
 
@@ -69,15 +73,32 @@ export default function ComposerScreen() {
   const [subject, setSubject] = useState(params.subject || '')
   const [body, setBody] = useState(params.body || '')
   const [activeTone, setActiveTone] = useState<ToneKey | null>(null)
+  const [rewriting, setRewriting] = useState(false)
   const [scheduled, setScheduled] = useState(false)
 
   const activeAccount = accounts.find((a) => a.id === accountId) || accounts[0]
   const modeLabel = params.mode || 'New Message'
 
-  const handleTone = (tone: ToneKey) => {
+  const handleTone = async (tone: ToneKey) => {
     void Haptics.selectionAsync()
     setActiveTone(tone)
-    setBody(TONE_REWRITES[tone])
+    if (isDemoMode) {
+      setBody(TONE_REWRITES[tone])
+      return
+    }
+    if (!body.trim()) {
+      showToast('Write a draft first to rewrite its tone', undefined, 2000)
+      return
+    }
+    setRewriting(true)
+    try {
+      const rewritten = await rewriteDraftAi(aiConfig, body, tone)
+      setBody(rewritten)
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), undefined, 2800)
+    } finally {
+      setRewriting(false)
+    }
   }
 
   const handleSend = () => {
@@ -249,46 +270,52 @@ export default function ComposerScreen() {
         />
       </ScrollView>
 
-      {/* AI Assist Quick-Tone Strip */}
-      <View
-        style={[
-          styles.toneBar,
-          { backgroundColor: theme.bgList, borderTopColor: theme.borderSubtle }
-        ]}
-      >
-        <Sparkles size={15} color={theme.accentText} />
-        <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 8 }}>
-          {(
-            [
-              { key: 'shorter', label: 'Shorter' },
-              { key: 'warmer', label: 'Warmer' },
-              { key: 'polish', label: 'Polish' },
-              { key: 'executive', label: 'Executive' }
-            ] as const
-          ).map((chip) => {
-            const active = activeTone === chip.key
-            return (
-              <Pressable
-                key={chip.key}
-                onPress={() => handleTone(chip.key)}
-                style={[
-                  styles.toneChip,
-                  { backgroundColor: active ? theme.accentSoft : theme.bgElevated }
-                ]}
-              >
-                <Text
+      {/* AI Assist Quick-Tone Strip (cleanly hidden when AI is Off) */}
+      {(isDemoMode || aiConfig.provider !== 'off') && (
+        <View
+          style={[
+            styles.toneBar,
+            { backgroundColor: theme.bgList, borderTopColor: theme.borderSubtle }
+          ]}
+        >
+          <Sparkles size={15} color={theme.accentText} />
+          <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 8 }}>
+            {(
+              [
+                { key: 'shorter', label: 'Shorter' },
+                { key: 'warmer', label: 'Warmer' },
+                { key: 'polish', label: 'Polish' },
+                { key: 'executive', label: 'Executive' }
+              ] as const
+            ).map((chip) => {
+              const active = activeTone === chip.key
+              return (
+                <Pressable
+                  key={chip.key}
+                  disabled={rewriting}
+                  onPress={() => void handleTone(chip.key)}
                   style={[
-                    styles.toneChipText,
-                    { color: active ? theme.accentText : theme.textPrimary }
+                    styles.toneChip,
+                    {
+                      backgroundColor: active ? theme.accentSoft : theme.bgElevated,
+                      opacity: rewriting ? 0.6 : 1
+                    }
                   ]}
                 >
-                  {chip.label}
-                </Text>
-              </Pressable>
-            )
-          })}
-        </ScrollView>
-      </View>
+                  <Text
+                    style={[
+                      styles.toneChipText,
+                      { color: active ? theme.accentText : theme.textPrimary }
+                    ]}
+                  >
+                    {rewriting && active ? 'Rewriting…' : chip.label}
+                  </Text>
+                </Pressable>
+              )
+            })}
+          </ScrollView>
+        </View>
+      )}
 
       {/* Lightweight IME-Docked Formatting Bar */}
       <View

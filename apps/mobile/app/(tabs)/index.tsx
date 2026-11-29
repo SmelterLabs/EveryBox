@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react'
+import React, { useEffect, useMemo, useState } from 'react'
 import { Pressable, RefreshControl, StyleSheet, Text, View } from 'react-native'
 import { useRouter } from 'expo-router'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
@@ -26,6 +26,9 @@ export default function UnifiedInboxScreen() {
   const router = useRouter()
   const insets = useSafeAreaInsets()
 
+  const initialized = useMobileStore((s) => s.initialized)
+  const isDemoMode = useMobileStore((s) => s.isDemoMode)
+  const accounts = useMobileStore((s) => s.accounts)
   const themeId = useMobileStore((s) => s.themeId)
   const rowStyle = useMobileStore((s) => s.rowStyle)
   const focusAccountId = useMobileStore((s) => s.focusAccountId)
@@ -42,6 +45,12 @@ export default function UnifiedInboxScreen() {
 
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({})
   const theme = getThemeTokens(themeId)
+
+  useEffect(() => {
+    if (initialized && !isDemoMode && accounts.length === 0) {
+      router.replace('/onboarding')
+    }
+  }, [initialized, isDemoMode, accounts.length, router])
 
   const scopedThreads = useMemo(
     () =>
@@ -207,22 +216,37 @@ export default function UnifiedInboxScreen() {
           <View style={[styles.emptyIcon, { backgroundColor: theme.bgElevated }]}>
             <Inbox size={26} color={theme.accentText} strokeWidth={2} />
           </View>
-          <Text style={[styles.emptyTitle, { color: theme.textPrimary }]}>All clear here</Text>
-          <Text style={[styles.emptySub, { color: theme.textMuted }]}>
-            No conversations match this account and filter.
+          <Text style={[styles.emptyTitle, { color: theme.textPrimary }]}>
+            {accounts.length === 0 ? 'No accounts connected yet' : 'All clear here'}
           </Text>
-          {(focusAccountId !== 'all' || category !== 'all') && (
+          <Text style={[styles.emptySub, { color: theme.textMuted }]}>
+            {accounts.length === 0
+              ? 'Connect your first email account to get started.'
+              : 'No conversations match this account and filter.'}
+          </Text>
+          {accounts.length === 0 ? (
             <Pressable
-              onPress={() => {
-                selectFocusAccount('all')
-                setCategory('all')
-              }}
-              style={[styles.emptyCta, { backgroundColor: theme.accentSoft }]}
+              onPress={() => router.push('/onboarding')}
+              style={[styles.emptyCta, { backgroundColor: theme.accentBtn }]}
             >
-              <Text style={[styles.emptyCtaText, { color: theme.accentText }]}>
-                Show all accounts
+              <Text style={[styles.emptyCtaText, { color: theme.onPrimary }]}>
+                Connect an Account
               </Text>
             </Pressable>
+          ) : (
+            (focusAccountId !== 'all' || category !== 'all') && (
+              <Pressable
+                onPress={() => {
+                  selectFocusAccount('all')
+                  setCategory('all')
+                }}
+                style={[styles.emptyCta, { backgroundColor: theme.accentSoft }]}
+              >
+                <Text style={[styles.emptyCtaText, { color: theme.accentText }]}>
+                  Show all accounts
+                </Text>
+              </Pressable>
+            )
           )}
         </View>
       ) : (

@@ -30,6 +30,7 @@ import {
   Trash2
 } from 'lucide-react-native'
 import { getThemeTokens } from '@everybox/shared'
+import { draftThreadReplyAi, summarizeThreadAi } from '../../src/ai/mobileAi'
 import { useMobileStore } from '../../src/store/useMobileStore'
 import type { VoiceToneKey } from '../../src/data/demoData'
 import { AccountBadge } from '../../src/components/AccountBadge'
@@ -48,6 +49,8 @@ export default function ThreadReaderScreen() {
   const insets = useSafeAreaInsets()
 
   const themeId = useMobileStore((s) => s.themeId)
+  const isDemoMode = useMobileStore((s) => s.isDemoMode)
+  const aiConfig = useMobileStore((s) => s.aiConfig)
   const threads = useMobileStore((s) => s.threads)
   const toggleStarThread = useMobileStore((s) => s.toggleStarThread)
   const archiveThread = useMobileStore((s) => s.archiveThread)
@@ -62,6 +65,8 @@ export default function ThreadReaderScreen() {
   const [voice, setVoice] = useState<VoiceToneKey>('colleague')
   const [draftText, setDraftText] = useState(thread?.aiDrafts?.colleague ?? '')
   const [quickReply, setQuickReply] = useState('')
+  const [aiSummary, setAiSummary] = useState<string | null>(null)
+  const [aiBusy, setAiBusy] = useState(false)
 
   useEffect(() => {
     if (!thread) return
@@ -82,11 +87,36 @@ export default function ThreadReaderScreen() {
     )
   }
 
-  const handleSelectVoice = (nextVoice: VoiceToneKey) => {
+  const handleSelectVoice = async (nextVoice: VoiceToneKey) => {
     void Haptics.selectionAsync()
     setVoice(nextVoice)
     if (thread.aiDrafts?.[nextVoice]) {
       setDraftText(thread.aiDrafts[nextVoice])
+      return
+    }
+    if (!isDemoMode && aiConfig.provider !== 'off') {
+      setAiBusy(true)
+      try {
+        const res = await draftThreadReplyAi(aiConfig, thread, nextVoice)
+        setDraftText(res)
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err), undefined, 2800)
+      } finally {
+        setAiBusy(false)
+      }
+    }
+  }
+
+  const handleLiveSummarize = async () => {
+    if (aiBusy) return
+    setAiBusy(true)
+    try {
+      const summary = await summarizeThreadAi(aiConfig, thread)
+      setAiSummary(summary)
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), undefined, 2800)
+    } finally {
+      setAiBusy(false)
     }
   }
 
@@ -322,6 +352,87 @@ export default function ThreadReaderScreen() {
             </View>
           )
         })}
+
+        {/* Live Private AI Actions (only when AI configured in Settings) */}
+        {!isDemoMode && aiConfig.provider !== 'off' && (
+          <View style={[styles.aiDraftBand, { backgroundColor: theme.bgElevated }]}>
+            <View style={styles.aiDraftTop}>
+              <Sparkles size={15} color={theme.accentText} strokeWidth={2.2} />
+              <Text style={[styles.aiDraftTitle, { color: theme.accentText }]}>Private AI</Text>
+              <Text style={[styles.aiDraftSrc, { color: theme.textMuted }]}>
+                · {aiConfig.provider}
+              </Text>
+            </View>
+            <View style={[styles.aiActions, { marginTop: 10 }]}>
+              <Pressable
+                disabled={aiBusy}
+                onPress={() => void handleLiveSummarize()}
+                style={[styles.secondaryBtn, { backgroundColor: theme.bgMain, opacity: aiBusy ? 0.6 : 1 }]}
+              >
+                <Text style={[styles.secondaryBtnText, { color: theme.textPrimary }]}>
+                  {aiBusy ? 'Working…' : 'Summarize Thread'}
+                </Text>
+              </Pressable>
+              <Pressable
+                disabled={aiBusy}
+                onPress={() => void handleSelectVoice(voice)}
+                style={[styles.primaryBtn, { backgroundColor: theme.accentBtn, opacity: aiBusy ? 0.6 : 1 }]}
+              >
+                <Text style={[styles.primaryBtnText, { color: theme.onPrimary }]}>
+                  Draft Reply
+                </Text>
+              </Pressable>
+            </View>
+            {aiSummary && (
+              <Text style={[styles.bodyText, { color: theme.textPrimary, marginTop: 10 }]}>
+                {aiSummary}
+              </Text>
+            )}
+            {draftText.trim().length > 0 && (
+              <>
+                <View style={[styles.voiceRow, { borderBottomColor: theme.borderSubtle }]}>
+                  {VOICE_OPTIONS.map((opt) => {
+                    const active = voice === opt.key
+                    return (
+                      <Pressable
+                        key={opt.key}
+                        onPress={() => void handleSelectVoice(opt.key)}
+                        style={[
+                          styles.voicePill,
+                          { backgroundColor: active ? theme.accentSoft : theme.bgMain }
+                        ]}
+                      >
+                        <Text
+                          style={[
+                            styles.voicePillText,
+                            { color: active ? theme.accentText : theme.textSecondary }
+                          ]}
+                        >
+                          {opt.label}
+                        </Text>
+                      </Pressable>
+                    )
+                  })}
+                </View>
+                <TextInput
+                  value={draftText}
+                  onChangeText={setDraftText}
+                  multiline
+                  style={[styles.draftInput, { color: theme.textPrimary }]}
+                />
+                <View style={styles.aiActions}>
+                  <Pressable
+                    onPress={handleSendAiDraft}
+                    style={[styles.primaryBtn, { backgroundColor: theme.accentBtn }]}
+                  >
+                    <Send size={14} color={theme.onPrimary} strokeWidth={2.3} />
+                    <Text style={[styles.primaryBtnText, { color: theme.onPrimary }]}>Send</Text>
+                  </Pressable>
+                </View>
+              </>
+            )}
+          </View>
+        )}
 
         {/* Flattened AI Draft Ready Band */}
         {thread.aiDrafts && (

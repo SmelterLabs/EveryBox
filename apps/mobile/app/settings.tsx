@@ -11,6 +11,7 @@ import {
   Palette,
   Plus,
   ShieldCheck,
+  Sparkles,
   Trash2
 } from 'lucide-react-native'
 import {
@@ -25,6 +26,11 @@ import {
   getNativeBridgeStatus,
   triggerBackgroundSyncNow
 } from '../modules/everybox-mail-native/src'
+import {
+  AI_PROVIDER_DEFAULTS,
+  saveAiApiKey,
+  type MobileAiProvider
+} from '../src/ai/mobileAi'
 import { useMobileStore } from '../src/store/useMobileStore'
 import { AccountBadge } from '../src/components/AccountBadge'
 
@@ -42,11 +48,14 @@ export default function SettingsScreen() {
   const rowStyle = useMobileStore((s) => s.rowStyle)
   const isDemoMode = useMobileStore((s) => s.isDemoMode)
   const backgroundSyncEnabled = useMobileStore((s) => s.backgroundSyncEnabled)
+  const aiConfig = useMobileStore((s) => s.aiConfig)
   const accounts = useMobileStore((s) => s.accounts)
   const calendarFeeds = useMobileStore((s) => s.calendarFeeds)
   const setThemeId = useMobileStore((s) => s.setThemeId)
   const setRowStyle = useMobileStore((s) => s.setRowStyle)
   const setBackgroundSyncEnabled = useMobileStore((s) => s.setBackgroundSyncEnabled)
+  const setAiConfig = useMobileStore((s) => s.setAiConfig)
+  const exitDemoMode = useMobileStore((s) => s.exitDemoMode)
   const removeAccount = useMobileStore((s) => s.removeAccount)
   const addIcsFeed = useMobileStore((s) => s.addIcsFeed)
   const removeIcsFeed = useMobileStore((s) => s.removeIcsFeed)
@@ -55,6 +64,7 @@ export default function SettingsScreen() {
   const [feedName, setFeedName] = useState('')
   const [feedUrl, setFeedUrl] = useState('')
   const [addingFeed, setAddingFeed] = useState(false)
+  const [aiApiKeyInput, setAiApiKeyInput] = useState('')
 
   const theme = getThemeTokens(themeId)
   const bridgeStatus = useMemo(() => getNativeBridgeStatus(), [])
@@ -223,6 +233,29 @@ export default function SettingsScreen() {
               )}
             </View>
           ))}
+          {isDemoMode && (
+            <Pressable
+              onPress={() => {
+                void Haptics.selectionAsync()
+                exitDemoMode()
+                router.replace('/onboarding')
+              }}
+              style={[
+                styles.providerTag,
+                {
+                  backgroundColor: theme.dangerSoft,
+                  alignSelf: 'flex-start',
+                  paddingHorizontal: 14,
+                  paddingVertical: 8,
+                  marginTop: 4
+                }
+              ]}
+            >
+              <Text style={[styles.providerText, { color: theme.danger }]}>
+                Exit Demo Mode &amp; Start Fresh
+              </Text>
+            </Pressable>
+          )}
         </View>
 
         {/* Supported Account Providers (from @everybox/shared) */}
@@ -251,6 +284,162 @@ export default function SettingsScreen() {
               </Text>
             </Pressable>
           ))}
+        </View>
+
+        {/* Private AI ($0 / BYO Key) */}
+        <View style={styles.section}>
+          <View style={styles.sectionHdr}>
+            <Sparkles size={16} color={theme.accentText} />
+            <Text style={[styles.sectionTitle, { color: theme.textPrimary }]}>
+              Private AI (Off by Default)
+            </Text>
+          </View>
+          <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 8 }}>
+            {(
+              [
+                { id: 'off', label: 'Off' },
+                { id: 'local-openai', label: 'Local / LAN' },
+                { id: 'anthropic', label: 'Anthropic' },
+                { id: 'gemini', label: 'Gemini' },
+                { id: 'openai', label: 'OpenAI' },
+                { id: 'xai', label: 'xAI' }
+              ] as Array<{ id: MobileAiProvider; label: string }>
+            ).map((opt) => {
+              const active = aiConfig.provider === opt.id
+              return (
+                <Pressable
+                  key={opt.id}
+                  onPress={() => {
+                    void Haptics.selectionAsync()
+                    const def = opt.id !== 'off' ? AI_PROVIDER_DEFAULTS[opt.id] : null
+                    setAiConfig({
+                      provider: opt.id,
+                      model: def ? def.defaultModel : ''
+                    })
+                  }}
+                  style={[
+                    styles.providerTag,
+                    {
+                      backgroundColor: active ? theme.accentSoft : theme.bgElevated,
+                      borderColor: active ? theme.accent : theme.borderSubtle,
+                      borderWidth: 1,
+                      paddingHorizontal: 12,
+                      paddingVertical: 8,
+                      borderRadius: 999
+                    }
+                  ]}
+                >
+                  <Text
+                    style={[
+                      styles.providerText,
+                      { color: active ? theme.accentText : theme.textSecondary }
+                    ]}
+                  >
+                    {opt.label}
+                  </Text>
+                </Pressable>
+              )
+            })}
+          </ScrollView>
+
+          {aiConfig.provider !== 'off' && (
+            <View
+              style={[
+                styles.bridgeCard,
+                { backgroundColor: theme.bgElevated, borderColor: theme.borderSubtle }
+              ]}
+            >
+              <Text style={[styles.accEmail, { color: theme.textSecondary }]}>
+                {AI_PROVIDER_DEFAULTS[aiConfig.provider].hint}
+              </Text>
+
+              {AI_PROVIDER_DEFAULTS[aiConfig.provider].needsUrl && (
+                <TextInput
+                  value={aiConfig.endpointUrl}
+                  onChangeText={(endpointUrl) => setAiConfig({ endpointUrl })}
+                  placeholder="http://192.168.1.100:11434/v1"
+                  placeholderTextColor={theme.textMuted}
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                  style={{
+                    height: 40,
+                    borderRadius: 8,
+                    borderWidth: 1,
+                    borderColor: theme.borderStrong,
+                    backgroundColor: theme.bgMain,
+                    color: theme.textPrimary,
+                    paddingHorizontal: 10,
+                    fontSize: 13.5
+                  }}
+                />
+              )}
+
+              <TextInput
+                value={aiConfig.model}
+                onChangeText={(model) => setAiConfig({ model })}
+                placeholder={`Model (${AI_PROVIDER_DEFAULTS[aiConfig.provider].defaultModel})`}
+                placeholderTextColor={theme.textMuted}
+                autoCapitalize="none"
+                autoCorrect={false}
+                style={{
+                  height: 40,
+                  borderRadius: 8,
+                  borderWidth: 1,
+                  borderColor: theme.borderStrong,
+                  backgroundColor: theme.bgMain,
+                  color: theme.textPrimary,
+                  paddingHorizontal: 10,
+                  fontSize: 13.5
+                }}
+              />
+
+              {AI_PROVIDER_DEFAULTS[aiConfig.provider].needsKey && (
+                <>
+                  <TextInput
+                    value={aiApiKeyInput}
+                    onChangeText={setAiApiKeyInput}
+                    placeholder="Paste API key (stored in Android Keystore)"
+                    placeholderTextColor={theme.textMuted}
+                    secureTextEntry
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                    style={{
+                      height: 40,
+                      borderRadius: 8,
+                      borderWidth: 1,
+                      borderColor: theme.borderStrong,
+                      backgroundColor: theme.bgMain,
+                      color: theme.textPrimary,
+                      paddingHorizontal: 10,
+                      fontSize: 13.5
+                    }}
+                  />
+                  <Pressable
+                    onPress={async () => {
+                      if (!aiApiKeyInput.trim()) return
+                      await saveAiApiKey(aiConfig.provider, aiApiKeyInput)
+                      setAiApiKeyInput('')
+                      void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success)
+                      showToast('Saved API key in Android Keystore', undefined, 2200)
+                    }}
+                    style={[
+                      styles.providerTag,
+                      {
+                        backgroundColor: theme.accentBtn,
+                        alignSelf: 'flex-start',
+                        paddingHorizontal: 14,
+                        paddingVertical: 8
+                      }
+                    ]}
+                  >
+                    <Text style={[styles.providerText, { color: theme.onPrimary }]}>
+                      Save Key to Keystore
+                    </Text>
+                  </Pressable>
+                </>
+              )}
+            </View>
+          )}
         </View>
 
         {/* Background Sync (WorkManager) */}
