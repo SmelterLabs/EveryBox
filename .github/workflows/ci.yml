@@ -2,9 +2,9 @@ name: ci
 
 on:
   workflow_dispatch:
+  # Tags are built and tested by the release workflow, which does not restore a shared cache.
   push:
     branches: [main]
-    tags: ["v*"]
   pull_request:
 
 permissions:
