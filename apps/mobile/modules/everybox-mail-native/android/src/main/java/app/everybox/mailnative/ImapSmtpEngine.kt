@@ -329,11 +329,14 @@ internal class ImapSmtpEngine {
     val domain = cfg.email.substringAfter("@", "everybox.local")
     val msgId = "<${UUID.randomUUID()}@$domain>"
     mime.setHeader("Message-ID", msgId)
-    if (!inReplyTo.isNullOrBlank()) {
-      mime.setHeader("In-Reply-To", inReplyTo)
+    // Reply ids come from received mail: only a well-formed list of <id> values is written, so a
+    // line break in one can never start a new header
+    val msgIdList = Regex("^<[^<>\\s]+>( +<[^<>\\s]+>)*$")
+    if (!inReplyTo.isNullOrBlank() && msgIdList.matches(inReplyTo.trim())) {
+      mime.setHeader("In-Reply-To", inReplyTo.trim())
     }
-    if (!references.isNullOrBlank()) {
-      mime.setHeader("References", references)
+    if (!references.isNullOrBlank() && msgIdList.matches(references.trim())) {
+      mime.setHeader("References", references.trim())
     }
     mime.setText(bodyText, "UTF-8")
     mime.saveChanges()

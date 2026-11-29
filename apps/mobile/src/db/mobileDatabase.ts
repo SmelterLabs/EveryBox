@@ -423,6 +423,8 @@ export function deleteAccountById(accountId: string): void {
   const db = getMobileDb()
   db.withTransactionSync(() => {
     db.runSync('DELETE FROM mutation_guards WHERE account_id = ?;', [accountId])
+    // Calendar events have no foreign key to the account, so they are removed with it here
+    db.runSync('DELETE FROM calendar_events WHERE account_id = ?;', [accountId])
     db.runSync('DELETE FROM accounts WHERE id = ?;', [accountId])
   })
 }

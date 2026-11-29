@@ -237,6 +237,9 @@ export default function CombinedCalendarScreen() {
 
   const activeSheetEvent = selectedEvent ?? thuTimed[0] ?? null
 
+  // The button names the host it opens, so a lookalike meeting address is visible before the tap
+  const meetingHost = (url?: string) => url?.match(/^https?:\/\/(?:[^@/?#]*@)?([^:/?#]+)/i)?.[1] ?? ''
+
   const handleJoinMeeting = (url?: string) => {
     if (!url) return
     void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light)
@@ -625,7 +628,7 @@ export default function CombinedCalendarScreen() {
                   >
                     <Video size={17} color={theme.onPrimary} strokeWidth={2.2} />
                     <Text style={[styles.joinBtnText, { color: theme.onPrimary }]}>
-                      Join Meeting
+                      Join on {meetingHost(activeSheetEvent.primary.meetingUrl)}
                     </Text>
                   </Pressable>
                   <Pressable
@@ -728,7 +731,7 @@ export default function CombinedCalendarScreen() {
                 >
                   <Video size={17} color={theme.onPrimary} />
                   <Text style={[styles.joinBtnText, { color: theme.onPrimary }]}>
-                    Join Meeting
+                    Join on {meetingHost(selectedEvent.primary.meetingUrl)}
                   </Text>
                 </Pressable>
                 <Pressable

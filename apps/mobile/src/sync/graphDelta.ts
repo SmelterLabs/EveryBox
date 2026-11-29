@@ -24,8 +24,13 @@ async function graphFetch<T>(
   urlOrPath: string,
   init?: RequestInit
 ): Promise<T> {
+  // A path is joined to the Graph base. A full address (a stored delta link) is used only when it
+  // is on Graph itself over https, so the token is never sent to any other host.
+  const url = urlOrPath.startsWith('/') ? `${GRAPH_BASE}${urlOrPath}` : urlOrPath
+  if (!url.startsWith('https://graph.microsoft.com/')) {
+    throw new Error('Refused to send the Microsoft sign-in to an address outside Microsoft Graph')
+  }
   const token = await getValidOAuthAccessToken('microsoft', accountId)
-  const url = urlOrPath.startsWith('http') ? urlOrPath : `${GRAPH_BASE}${urlOrPath}`
   const resp = await fetch(url, {
     ...init,
     headers: {

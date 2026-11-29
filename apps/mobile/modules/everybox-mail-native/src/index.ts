@@ -113,6 +113,7 @@ interface EveryBoxMailNativeModuleType {
   showMailNotification(payload: {
     id?: number
     senderName: string
+    senderEmail?: string
     subject: string
     snippet?: string
     accountName: string
@@ -209,6 +210,7 @@ export async function ensureNotificationChannels(): Promise<boolean> {
 export async function showMailNotification(payload: {
   id?: number
   senderName: string
+  senderEmail?: string
   subject: string
   snippet?: string
   accountName: string

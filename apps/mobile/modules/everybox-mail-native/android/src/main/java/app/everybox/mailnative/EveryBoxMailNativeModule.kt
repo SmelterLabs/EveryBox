@@ -98,7 +98,8 @@ class EveryBoxMailNativeModule : Module() {
         snippet = payload["snippet"]?.toString() ?: "",
         accountName = payload["accountName"]?.toString() ?: "EveryBox",
         category = payload["category"]?.toString() ?: "people",
-        signInCode = payload["signInCode"]?.toString()
+        signInCode = payload["signInCode"]?.toString(),
+        senderEmail = payload["senderEmail"]?.toString() ?: ""
       )
     }
 
