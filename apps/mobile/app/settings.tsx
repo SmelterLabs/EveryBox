@@ -15,9 +15,12 @@ import * as Haptics from 'expo-haptics'
 import {
   ArrowLeft,
   Check,
+  ChevronDown,
+  ChevronRight,
   Cpu,
   Mail,
   Palette,
+  Pencil,
   Plus,
   ShieldCheck,
   Sparkles,
@@ -28,6 +31,7 @@ import {
   getThemeTokens,
   MAIL_PROVIDER_PRESETS,
   THEME_IDS,
+  type AccountIconId,
   type AccountRowStyle,
   type ThemeId
 } from '@everybox/shared'
@@ -42,7 +46,38 @@ import {
 } from '../src/ai/mobileAi'
 import { DEFAULT_GOOGLE_ANDROID_CLIENT_ID } from '../src/sync/oauthClients'
 import { useMobileStore } from '../src/store/useMobileStore'
-import { AccountBadge } from '../src/components/AccountBadge'
+import { AccountBadge, AccountIconGlyph } from '../src/components/AccountBadge'
+
+const ACCOUNT_COLORS = [
+  '#3B82F6',
+  '#34C77B',
+  '#E87A48',
+  '#A855F7',
+  '#EC4899',
+  '#14B8A6',
+  '#F59E0B',
+  '#EF4444',
+  '#6366F1',
+  '#2DD4BF',
+  '#F5B841',
+  '#94A3B8'
+]
+
+const ACCOUNT_ICONS: AccountIconId[] = [
+  'none',
+  'home',
+  'briefcase',
+  'building',
+  'flame',
+  'rocket',
+  'globe',
+  'shield',
+  'star',
+  'heart',
+  'code',
+  'user',
+  'sparkles'
+]
 
 const ROW_STYLES: { id: AccountRowStyle; label: string; desc: string }[] = [
   { id: 'gradient', label: 'Gradient', desc: 'Soft left wash + 3dp pill' },
@@ -67,11 +102,16 @@ export default function SettingsScreen() {
   const setAiConfig = useMobileStore((s) => s.setAiConfig)
   const exitDemoMode = useMobileStore((s) => s.exitDemoMode)
   const connectOAuthAccount = useMobileStore((s) => s.connectOAuthAccount)
+  const updateAccountAppearance = useMobileStore((s) => s.updateAccountAppearance)
   const removeAccount = useMobileStore((s) => s.removeAccount)
   const addIcsFeed = useMobileStore((s) => s.addIcsFeed)
   const removeIcsFeed = useMobileStore((s) => s.removeIcsFeed)
   const showToast = useMobileStore((s) => s.showToast)
 
+  const [editingAccountId, setEditingAccountId] = useState<string | null>(null)
+  const [editNameDraft, setEditNameDraft] = useState('')
+  const [showAddAccount, setShowAddAccount] = useState(false)
+  const [showAdvanced, setShowAdvanced] = useState(false)
   const [feedName, setFeedName] = useState('')
   const [feedUrl, setFeedUrl] = useState('')
   const [addingFeed, setAddingFeed] = useState(false)
@@ -239,38 +279,160 @@ export default function SettingsScreen() {
                 : `Connected Accounts (${accounts.length})`}
             </Text>
           </View>
-          {accounts.map((acc) => (
-            <View
-              key={acc.id}
-              style={[
-                styles.accountRow,
-                { backgroundColor: theme.bgElevated, borderColor: theme.borderSubtle }
-              ]}
-            >
-              <AccountBadge icon={acc.icon} color={acc.color} size="md" />
-              <View style={{ flex: 1 }}>
-                <Text style={[styles.accName, { color: theme.textPrimary }]}>{acc.name}</Text>
-                <Text style={[styles.accEmail, { color: theme.textMuted }]}>{acc.email}</Text>
-              </View>
-              <View style={[styles.providerTag, { backgroundColor: theme.bgMain }]}>
-                <Text style={[styles.providerText, { color: theme.textSecondary }]}>
-                  {acc.isDemo ? 'DEMO' : acc.provider.toUpperCase()}
-                </Text>
-              </View>
-              {!acc.isDemo && (
+          {accounts.map((acc) => {
+            const isEditing = editingAccountId === acc.id
+            return (
+              <View
+                key={acc.id}
+                style={[
+                  styles.accountCard,
+                  {
+                    backgroundColor: theme.bgElevated,
+                    borderColor: isEditing ? theme.accent : theme.borderSubtle
+                  }
+                ]}
+              >
                 <Pressable
                   onPress={() => {
-                    void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium)
-                    void removeAccount(acc.id)
+                    void Haptics.selectionAsync()
+                    if (isEditing) {
+                      setEditingAccountId(null)
+                    } else {
+                      setEditingAccountId(acc.id)
+                      setEditNameDraft(acc.name)
+                    }
                   }}
-                  accessibilityLabel={`Remove ${acc.name}`}
-                  style={styles.iconBtn}
+                  style={styles.accountRowInner}
                 >
-                  <Trash2 size={17} color={theme.danger} />
+                  <AccountBadge icon={acc.icon} color={acc.color} size="md" />
+                  <View style={{ flex: 1 }}>
+                    <Text style={[styles.accName, { color: theme.textPrimary }]}>{acc.name}</Text>
+                    <Text style={[styles.accEmail, { color: theme.textMuted }]}>{acc.email}</Text>
+                  </View>
+                  <View style={[styles.providerTag, { backgroundColor: theme.bgMain }]}>
+                    <Text style={[styles.providerText, { color: theme.textSecondary }]}>
+                      {acc.isDemo ? 'DEMO' : acc.provider.toUpperCase()}
+                    </Text>
+                  </View>
+                  <View style={styles.smallIconBtn}>
+                    <Pencil size={15} color={isEditing ? theme.accentText : theme.textMuted} />
+                  </View>
+                  {!acc.isDemo && (
+                    <Pressable
+                      onPress={() => {
+                        void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium)
+                        void removeAccount(acc.id)
+                      }}
+                      accessibilityLabel={`Remove ${acc.name}`}
+                      style={styles.smallIconBtn}
+                    >
+                      <Trash2 size={16} color={theme.danger} />
+                    </Pressable>
+                  )}
                 </Pressable>
-              )}
-            </View>
-          ))}
+
+                {isEditing && (
+                  <View
+                    style={[
+                      styles.accountEditor,
+                      { borderTopColor: theme.borderSubtle }
+                    ]}
+                  >
+                    <Text style={[styles.editorLabel, { color: theme.textSecondary }]}>
+                      Display Name
+                    </Text>
+                    <TextInput
+                      value={editNameDraft}
+                      onChangeText={setEditNameDraft}
+                      onEndEditing={() => {
+                        if (editNameDraft.trim() && editNameDraft.trim() !== acc.name) {
+                          updateAccountAppearance(acc.id, { name: editNameDraft.trim() })
+                        }
+                      }}
+                      placeholder="Account label"
+                      placeholderTextColor={theme.textMuted}
+                      style={[
+                        styles.editorInput,
+                        {
+                          backgroundColor: theme.bgMain,
+                          borderColor: theme.borderStrong,
+                          color: theme.textPrimary
+                        }
+                      ]}
+                    />
+
+                    <Text style={[styles.editorLabel, { color: theme.textSecondary }]}>Color</Text>
+                    <View style={styles.swatchGrid}>
+                      {ACCOUNT_COLORS.map((hex) => {
+                        const selected = acc.color.toUpperCase() === hex.toUpperCase()
+                        return (
+                          <Pressable
+                            key={hex}
+                            onPress={() => {
+                              void Haptics.selectionAsync()
+                              updateAccountAppearance(acc.id, { color: hex })
+                            }}
+                            accessibilityLabel={`Color ${hex}`}
+                            style={[
+                              styles.colorSwatch,
+                              {
+                                backgroundColor: hex,
+                                borderColor: selected ? theme.textPrimary : 'transparent',
+                                borderWidth: selected ? 2.5 : 0
+                              }
+                            ]}
+                          >
+                            {selected && <Check size={14} color="#ffffff" strokeWidth={3} />}
+                          </Pressable>
+                        )
+                      })}
+                    </View>
+
+                    <Text style={[styles.editorLabel, { color: theme.textSecondary }]}>Icon</Text>
+                    <View style={styles.iconGrid}>
+                      {ACCOUNT_ICONS.map((ic) => {
+                        const selected = (acc.icon || 'none') === ic
+                        return (
+                          <Pressable
+                            key={ic}
+                            onPress={() => {
+                              void Haptics.selectionAsync()
+                              updateAccountAppearance(acc.id, { icon: ic })
+                            }}
+                            accessibilityLabel={`Icon ${ic}`}
+                            style={[
+                              styles.iconChoice,
+                              {
+                                backgroundColor: selected ? theme.accentSoft : theme.bgMain,
+                                borderColor: selected ? theme.accent : theme.borderSubtle
+                              }
+                            ]}
+                          >
+                            {ic === 'none' ? (
+                              <View
+                                style={{
+                                  width: 10,
+                                  height: 10,
+                                  borderRadius: 999,
+                                  backgroundColor: acc.color
+                                }}
+                              />
+                            ) : (
+                              <AccountIconGlyph
+                                icon={ic}
+                                size={15}
+                                color={selected ? theme.accentText : theme.textSecondary}
+                              />
+                            )}
+                          </Pressable>
+                        )
+                      })}
+                    </View>
+                  </View>
+                )}
+              </View>
+            )
+          })}
           {isDemoMode && (
             <Pressable
               onPress={() => {
@@ -296,78 +458,128 @@ export default function SettingsScreen() {
           )}
         </View>
 
-        {/* Supported Account Providers (from @everybox/shared) */}
+        {/* Add Another Account (collapsible) */}
         <View style={styles.section}>
-          <View style={styles.sectionHdr}>
-            <Plus size={16} color={theme.accentText} />
-            <Text style={[styles.sectionTitle, { color: theme.textPrimary }]}>
-              Add Another Account
-            </Text>
-          </View>
-          {hasBuiltInGoogle && (
-            <Pressable
-              disabled={googleLoading}
-              onPress={() => void handleOneTapGoogle()}
-              style={[
-                styles.presetRow,
-                {
-                  backgroundColor: theme.accentBtn,
-                  borderColor: theme.accentBtn,
-                  alignItems: 'center',
-                  paddingVertical: 14,
-                  opacity: googleLoading ? 0.7 : 1
-                }
-              ]}
-            >
-              {googleLoading ? (
-                <ActivityIndicator color={theme.onPrimary} />
-              ) : (
-                <Text style={[styles.presetName, { color: theme.onPrimary, fontSize: 15 }]}>
-                  Continue with Google (Gmail + Calendar)
-                </Text>
-              )}
-            </Pressable>
-          )}
-          {featuredPresets.map((preset) => (
-            <Pressable
-              key={preset.id}
-              onPress={() => {
-                void Haptics.selectionAsync()
-                router.push({ pathname: '/add-account', params: { presetId: preset.id } })
-              }}
-              style={[
-                styles.presetRow,
-                { backgroundColor: theme.bgElevated, borderColor: theme.borderSubtle }
-              ]}
-            >
-              <Text style={[styles.presetName, { color: theme.textPrimary }]}>
-                {preset.id === 'gmail-imap' ? 'Gmail (App Password fallback)' : preset.name}
-              </Text>
-              <Text style={[styles.presetHint, { color: theme.textMuted }]}>
-                {preset.id === 'gmail-imap'
-                  ? 'Only needed if you prefer a 16-letter Google App Password instead of 1-tap Google Sign-In.'
-                  : preset.setupHint}
-              </Text>
-            </Pressable>
-          ))}
           <Pressable
             onPress={() => {
               void Haptics.selectionAsync()
-              router.push('/pair-desktop')
+              setShowAddAccount((v) => !v)
             }}
             style={[
-              styles.presetRow,
-              { backgroundColor: theme.bgElevated, borderColor: theme.borderStrong }
+              styles.collapseHdr,
+              { backgroundColor: theme.bgElevated, borderColor: theme.borderSubtle }
             ]}
           >
-            <Text style={[styles.presetName, { color: theme.accentText }]}>
-              Pair with EveryBox Desktop (Classic Outlook / Corporate)
-            </Text>
-            <Text style={[styles.presetHint, { color: theme.textMuted }]}>
-              Secondary option for accounts you can&apos;t sign into directly. Requires EveryBox Desktop running on your PC — syncs on Wi-Fi, or anywhere with a VPN like Tailscale.
-            </Text>
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+              <Plus size={16} color={theme.accentText} />
+              <Text style={[styles.sectionTitle, { color: theme.textPrimary }]}>
+                Add Another Account
+              </Text>
+            </View>
+            {showAddAccount ? (
+              <ChevronDown size={17} color={theme.textMuted} />
+            ) : (
+              <ChevronRight size={17} color={theme.textMuted} />
+            )}
+          </Pressable>
+
+          {showAddAccount && (
+            <>
+              {hasBuiltInGoogle && (
+                <Pressable
+                  disabled={googleLoading}
+                  onPress={() => void handleOneTapGoogle()}
+                  style={[
+                    styles.presetRow,
+                    {
+                      backgroundColor: theme.accentBtn,
+                      borderColor: theme.accentBtn,
+                      alignItems: 'center',
+                      paddingVertical: 14,
+                      opacity: googleLoading ? 0.7 : 1
+                    }
+                  ]}
+                >
+                  {googleLoading ? (
+                    <ActivityIndicator color={theme.onPrimary} />
+                  ) : (
+                    <Text style={[styles.presetName, { color: theme.onPrimary, fontSize: 15 }]}>
+                      Continue with Google (Gmail + Calendar)
+                    </Text>
+                  )}
+                </Pressable>
+              )}
+              {featuredPresets.map((preset) => (
+                <Pressable
+                  key={preset.id}
+                  onPress={() => {
+                    void Haptics.selectionAsync()
+                    router.push({ pathname: '/add-account', params: { presetId: preset.id } })
+                  }}
+                  style={[
+                    styles.presetRow,
+                    { backgroundColor: theme.bgElevated, borderColor: theme.borderSubtle }
+                  ]}
+                >
+                  <Text style={[styles.presetName, { color: theme.textPrimary }]}>
+                    {preset.id === 'gmail-imap' ? 'Gmail (App Password fallback)' : preset.name}
+                  </Text>
+                  <Text style={[styles.presetHint, { color: theme.textMuted }]}>
+                    {preset.id === 'gmail-imap'
+                      ? 'Only needed if you prefer a 16-letter Google App Password instead of 1-tap Google Sign-In.'
+                      : preset.setupHint}
+                  </Text>
+                </Pressable>
+              ))}
+              <Pressable
+                onPress={() => {
+                  void Haptics.selectionAsync()
+                  router.push('/pair-desktop')
+                }}
+                style={[
+                  styles.presetRow,
+                  { backgroundColor: theme.bgElevated, borderColor: theme.borderStrong }
+                ]}
+              >
+                <Text style={[styles.presetName, { color: theme.accentText }]}>
+                  Pair with EveryBox Desktop (Classic Outlook / Corporate)
+                </Text>
+                <Text style={[styles.presetHint, { color: theme.textMuted }]}>
+                  Secondary option for accounts you can&apos;t sign into directly. Requires EveryBox Desktop running on your PC — syncs on Wi-Fi, or anywhere with a VPN like Tailscale.
+                </Text>
+              </Pressable>
+            </>
+          )}
+        </View>
+
+        {/* Advanced (collapsed by default so everyday Settings stays calm) */}
+        <View style={styles.section}>
+          <Pressable
+            onPress={() => {
+              void Haptics.selectionAsync()
+              setShowAdvanced((v) => !v)
+            }}
+            style={[
+              styles.collapseHdr,
+              { backgroundColor: theme.bgElevated, borderColor: theme.borderSubtle }
+            ]}
+          >
+            <View style={{ flex: 1 }}>
+              <Text style={[styles.sectionTitle, { color: theme.textPrimary }]}>Advanced</Text>
+              <Text style={[styles.accEmail, { color: theme.textMuted }]}>
+                Private AI, background sync, calendar feeds &amp; diagnostics
+              </Text>
+            </View>
+            {showAdvanced ? (
+              <ChevronDown size={17} color={theme.textMuted} />
+            ) : (
+              <ChevronRight size={17} color={theme.textMuted} />
+            )}
           </Pressable>
         </View>
+
+        {showAdvanced && (
+          <>
 
         {/* Private AI ($0 / BYO Key) */}
         <View style={styles.section}>
@@ -706,6 +918,8 @@ export default function SettingsScreen() {
             )}
           </View>
         </View>
+          </>
+        )}
       </ScrollView>
     </View>
   )
@@ -773,6 +987,73 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 12,
+    padding: 12,
+    borderRadius: 12,
+    borderWidth: 1
+  },
+  accountCard: {
+    borderRadius: 12,
+    borderWidth: 1,
+    overflow: 'hidden'
+  },
+  accountRowInner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    padding: 12
+  },
+  smallIconBtn: {
+    width: 34,
+    height: 34,
+    borderRadius: 999,
+    alignItems: 'center',
+    justifyContent: 'center'
+  },
+  accountEditor: {
+    borderTopWidth: 1,
+    padding: 12,
+    gap: 10
+  },
+  editorLabel: {
+    fontSize: 12,
+    fontWeight: '600'
+  },
+  editorInput: {
+    height: 40,
+    borderRadius: 8,
+    borderWidth: 1,
+    paddingHorizontal: 10,
+    fontSize: 14
+  },
+  swatchGrid: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 10
+  },
+  colorSwatch: {
+    width: 30,
+    height: 30,
+    borderRadius: 999,
+    alignItems: 'center',
+    justifyContent: 'center'
+  },
+  iconGrid: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 8
+  },
+  iconChoice: {
+    width: 36,
+    height: 36,
+    borderRadius: 10,
+    borderWidth: 1,
+    alignItems: 'center',
+    justifyContent: 'center'
+  },
+  collapseHdr: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
     padding: 12,
     borderRadius: 12,
     borderWidth: 1
