@@ -61,7 +61,7 @@ const STARTER_PROMPTS = [
 function formatConditions(r: AutopilotRule): string[] {
   const pills: string[] = []
   const c = r.conditions
-  if (c.fromContains) pills.push(`From contains "${c.fromContains}"`)
+  if (c.fromContains) pills.push(`From ${c.fromContains}`)
   if (c.subjectContains) pills.push(`Subject contains "${c.subjectContains}"`)
   if (c.bodyContains) pills.push(`Body contains "${c.bodyContains}"`)
   if (c.category) pills.push(`Category: ${c.category}`)
@@ -653,6 +653,9 @@ export const AutopilotView: React.FC = () => {
               <h2 className="text-[15px] font-semibold">AI Rules</h2>
               <p className="text-[12px]" style={{ color: 'var(--text-muted)' }}>
                 Just describe what you want in plain English — EveryBox compiles it into an automated rule.
+              </p>
+              <p className="mt-1 text-[12px]" style={{ color: 'var(--text-muted)' }}>
+                A rule judged only by AI can't trash, archive, move or mark read mail from senders you've never written to.
               </p>
             </div>
 

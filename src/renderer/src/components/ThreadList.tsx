@@ -1696,9 +1696,12 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
                                 borderColor: 'var(--accent)',
                                 color: 'var(--accent-text)'
                               }}
-                              title="Click to copy sign-in code"
+                              title={`Sign-in code from ${t.latestFrom.email}. Click to copy`}
                             >
                               <span>{t.signInCode}</span>
+                              <span className="font-sans font-normal opacity-75">
+                                from {t.latestFrom.email.split('@').pop()}
+                              </span>
                               <Copy size={11} />
                             </button>
                           )}

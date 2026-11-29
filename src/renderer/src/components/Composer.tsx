@@ -27,6 +27,7 @@ import { sanitizeEmailHtml } from '../utils/sanitizeHtml'
 import { AccountBadge } from './AccountIcon'
 import { formatQuotedReplyHtml, formatQuotedReplyText } from '../utils/replyHelper'
 import { modKeyPrefix } from '../utils/platform'
+import { displayFileName } from '../utils/displayText'
 import type { ComposerAttachment } from '../../../shared/types'
 
 const COMPOSER_POS_KEY = 'everybox:composerPos'
@@ -45,7 +46,6 @@ interface SavedDraftSnapshot {
   subject: string
   bodyHtml: string
   bodyText: string
-  attachments: ComposerAttachment[]
   savedAt: number
 }
 
@@ -168,7 +168,6 @@ function loadAutosave(key: string): SavedDraftSnapshot | null {
       subject: parsed.subject || '',
       bodyHtml: parsed.bodyHtml || '',
       bodyText: parsed.bodyText || '',
-      attachments: Array.isArray(parsed.attachments) ? parsed.attachments : [],
       savedAt: parsed.savedAt
     }
   } catch {
@@ -562,7 +561,6 @@ export const Composer: React.FC = () => {
         !hasIncomingPayload &&
         (saved.bodyText.trim() ||
           saved.subject.trim() ||
-          saved.attachments.length > 0 ||
           (composer.mode === 'new' && saved.toChips.length > 0))
     )
 
@@ -572,7 +570,7 @@ export const Composer: React.FC = () => {
     let initBcc = parseAddressList(composer.bcc)
     let initSubject = composer.subject
     let initHtml = composer.bodyHtml ? sanitizeRichHtml(composer.bodyHtml) : plainTextToRichHtml(composer.body)
-    let initAttachments = composer.attachments || []
+    const initAttachments = composer.attachments || []
 
     if (shouldRestoreAutosave && saved) {
       if (saved.accountId && accounts.some((a) => a.id === saved.accountId)) {
@@ -583,7 +581,6 @@ export const Composer: React.FC = () => {
       if (saved.bccChips.length > 0 && initBcc.length === 0) initBcc = saved.bccChips
       if (saved.subject && !initSubject) initSubject = saved.subject
       initHtml = saved.bodyHtml ? sanitizeRichHtml(saved.bodyHtml) : plainTextToRichHtml(saved.bodyText)
-      if (saved.attachments.length > 0) initAttachments = saved.attachments
       setSaveStatus('restored')
     } else {
       setSaveStatus('idle')
@@ -662,7 +659,6 @@ export const Composer: React.FC = () => {
         subject,
         bodyHtml,
         bodyText,
-        attachments,
         savedAt: Date.now()
       })
       setSaveStatus('saved')
@@ -689,7 +685,6 @@ export const Composer: React.FC = () => {
     subject,
     bodyHtml,
     bodyText,
-    attachments
   ])
 
   // Track active rich-text formatting states under the caret
@@ -785,7 +780,6 @@ export const Composer: React.FC = () => {
       subject,
       bodyHtml,
       bodyText,
-      attachments,
       savedAt: Date.now()
     }
     persistAutosave(autosaveKey, snapshot)
@@ -975,7 +969,6 @@ export const Composer: React.FC = () => {
       subject,
       bodyHtml,
       bodyText,
-      attachments,
       savedAt: Date.now()
     })
     const res = await window.glassmail.saveDraft({
@@ -1561,6 +1554,21 @@ export const Composer: React.FC = () => {
                 syncFromEditorDom()
               }
             }}
+            onDrop={(e) => {
+              // Dropped HTML takes the same path as pasted HTML; files and plain text keep the default
+              const html = e.dataTransfer.getData('text/html')
+              if (!html) return
+              e.preventDefault()
+              editorRef.current?.focus()
+              const range = document.caretRangeFromPoint(e.clientX, e.clientY)
+              const sel = window.getSelection()
+              if (range && sel) {
+                sel.removeAllRanges()
+                sel.addRange(range)
+              }
+              document.execCommand('insertHTML', false, sanitizeRichHtml(html))
+              syncFromEditorDom()
+            }}
             className={`composer-editor px-6 py-4 ${hasQuoted ? 'min-h-[120px] shrink-0' : 'min-h-[220px] flex-1'}`}
           />
 
@@ -1763,14 +1771,14 @@ export const Composer: React.FC = () => {
                       remoteAttachmentId: att.remoteAttachmentId
                     })
                     if (!res.ok) {
-                      showToast(res.error || `Could not open ${att.filename}`, undefined, 4000)
+                      showToast(res.error || `Could not open ${displayFileName(att.filename)}`, undefined, 4000)
                     }
                   }}
                   className="inline-flex min-w-0 items-center gap-1.5 py-1 pl-2.5 pr-1 text-left text-[12px] hover:underline"
-                  title={`Click to open ${att.filename}`}
+                  title={`Click to open ${displayFileName(att.filename)}`}
                 >
                   <Paperclip size={12} className="shrink-0" style={{ color: 'var(--accent)' }} />
-                  <span className="truncate font-medium">{att.filename}</span>
+                  <span className="truncate font-medium">{displayFileName(att.filename)}</span>
                   <span className="shrink-0 text-[10.5px]" style={{ color: 'var(--text-muted)' }}>
                     {att.size >= 1024 * 1024
                       ? `${(att.size / (1024 * 1024)).toFixed(1)} MB`
@@ -1783,7 +1791,7 @@ export const Composer: React.FC = () => {
                   className="mr-1 rounded-full p-0.5 transition hover:bg-[var(--bg-hover)] hover:text-[var(--danger)]"
                   style={{ color: 'var(--text-muted)' }}
                   title="Remove attachment"
-                  aria-label={`Remove ${att.filename}`}
+                  aria-label={`Remove ${displayFileName(att.filename)}`}
                 >
                   <X size={11} />
                 </button>

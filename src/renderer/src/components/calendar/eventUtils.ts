@@ -137,14 +137,23 @@ export function extractMeetingUrl(ev: RichCalendarEvent): string | undefined {
   return undefined
 }
 
+// The host a meeting link really opens, or '' when it is not a web address.
+export function meetingLinkHost(url: string): string {
+  const parsed = URL.canParse(url) ? new URL(url) : null
+  return parsed && /^https?:$/.test(parsed.protocol) ? parsed.hostname.toLowerCase() : ''
+}
+
+// A provider's name is shown only when the link's host is that provider's domain or one of
+// its subdomains; anything else could be a lookalike page.
 export function getMeetingProviderLabel(url: string): string {
-  const lower = url.toLowerCase()
-  if (lower.includes('zoom.us')) return 'Join Zoom'
-  if (lower.includes('teams.microsoft.com') || lower.includes('teams.live.com')) return 'Join Teams'
-  if (lower.includes('meet.google.com')) return 'Join Google Meet'
-  if (lower.includes('webex.com')) return 'Join Webex'
-  if (lower.includes('goto.com') || lower.includes('gotomeet.me')) return 'Join GoTo'
-  if (lower.includes('whereby.com')) return 'Join Whereby'
+  const host = meetingLinkHost(url)
+  const on = (...domains: string[]) => domains.some((d) => host === d || host.endsWith(`.${d}`))
+  if (on('zoom.us')) return 'Join Zoom'
+  if (on('teams.microsoft.com', 'teams.live.com')) return 'Join Teams'
+  if (on('meet.google.com')) return 'Join Google Meet'
+  if (on('webex.com')) return 'Join Webex'
+  if (on('goto.com', 'gotomeet.me')) return 'Join GoTo'
+  if (on('whereby.com')) return 'Join Whereby'
   return 'Join meeting'
 }
 

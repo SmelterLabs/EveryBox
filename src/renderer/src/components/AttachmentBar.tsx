@@ -13,6 +13,7 @@ import {
 } from 'lucide-react'
 import { ContextMenu, type ContextMenuState } from './ContextMenu'
 import type { Attachment, Folder } from '../../../shared/types'
+import { displayFileName } from '../utils/displayText'
 
 interface AttachmentBarProps {
   attachments: Attachment[]
@@ -87,15 +88,15 @@ export const AttachmentBar: React.FC<AttachmentBarProps> = ({
   })
 
   const handleOpen = async (att: Attachment) => {
-    onToast?.(`Opening ${att.filename}…`, undefined, 2500)
+    onToast?.(`Opening ${displayFileName(att.filename)}…`, undefined, 2500)
     const res = await window.glassmail.openAttachment(buildPayload(att))
     if (!res.ok) {
-      onToast?.(res.error || `Could not open ${att.filename}`, undefined, 4000)
+      onToast?.(res.error || `Could not open ${displayFileName(att.filename)}`, undefined, 4000)
     }
   }
 
   const handleDownload = async (att: Attachment, revealInFolder = false) => {
-    onToast?.(`Downloading ${att.filename}…`, undefined, 2500)
+    onToast?.(`Downloading ${displayFileName(att.filename)}…`, undefined, 2500)
     const res = await window.glassmail.downloadAttachment({
       ...buildPayload(att),
       revealInFolder
@@ -103,13 +104,13 @@ export const AttachmentBar: React.FC<AttachmentBarProps> = ({
     if (res.ok) {
       onToast?.(
         revealInFolder
-          ? `Saved ${res.filename || att.filename} to Downloads`
-          : `Downloaded ${res.filename || att.filename} to Downloads`,
+          ? `Saved ${displayFileName(res.filename || att.filename)} to Downloads`
+          : `Downloaded ${displayFileName(res.filename || att.filename)} to Downloads`,
         undefined,
         3500
       )
     } else {
-      onToast?.(res.error || `Could not download ${att.filename}`, undefined, 4000)
+      onToast?.(res.error || `Could not download ${displayFileName(att.filename)}`, undefined, 4000)
     }
   }
 
@@ -117,9 +118,9 @@ export const AttachmentBar: React.FC<AttachmentBarProps> = ({
     const res = await window.glassmail.saveAttachmentAs(buildPayload(att))
     if (res.cancelled) return
     if (res.ok) {
-      onToast?.(`Saved ${att.filename}`, undefined, 3000)
+      onToast?.(`Saved ${displayFileName(att.filename)}`, undefined, 3000)
     } else {
-      onToast?.(res.error || `Could not save ${att.filename}`, undefined, 4000)
+      onToast?.(res.error || `Could not save ${displayFileName(att.filename)}`, undefined, 4000)
     }
   }
 
@@ -144,7 +145,7 @@ export const AttachmentBar: React.FC<AttachmentBarProps> = ({
       x: e.clientX,
       y: e.clientY,
       items: [
-        { type: 'header', label: att.filename },
+        { type: 'header', label: displayFileName(att.filename) },
         {
           label: 'Open',
           icon: <ExternalLink size={13} />,
@@ -170,8 +171,8 @@ export const AttachmentBar: React.FC<AttachmentBarProps> = ({
           label: 'Copy filename',
           icon: <Copy size={13} />,
           onClick: async () => {
-            await window.glassmail.copyText(att.filename, 'Copied filename')
-            onToast?.(`Copied "${att.filename}"`, undefined, 2500)
+            await window.glassmail.copyText(displayFileName(att.filename), 'Copied filename')
+            onToast?.(`Copied "${displayFileName(att.filename)}"`, undefined, 2500)
           }
         }
       ]
@@ -230,7 +231,7 @@ export const AttachmentBar: React.FC<AttachmentBarProps> = ({
                 type="button"
                 onClick={() => void handleOpen(att)}
                 className="flex min-w-0 flex-1 items-center gap-3.5 px-4 py-3 text-left transition hover:bg-[var(--bg-hover)]"
-                title={`Click to open ${att.filename} (right-click for more options)`}
+                title={`Click to open ${displayFileName(att.filename)} (right-click for more options)`}
               >
                 <div
                   className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl"
@@ -243,7 +244,7 @@ export const AttachmentBar: React.FC<AttachmentBarProps> = ({
                     className="truncate text-[14px] font-semibold leading-snug"
                     style={{ color: 'var(--text-primary)' }}
                   >
-                    {att.filename}
+                    {displayFileName(att.filename)}
                   </div>
                   <div className="mt-0.5 text-[12px] font-medium" style={{ color: 'var(--text-muted)' }}>
                     {label}
@@ -266,7 +267,7 @@ export const AttachmentBar: React.FC<AttachmentBarProps> = ({
                   className="flex h-9 w-9 items-center justify-center rounded-lg transition hover:bg-[var(--bg-hover)]"
                   style={{ color: 'var(--text-secondary)' }}
                   title="Download to Downloads folder"
-                  aria-label={`Download ${att.filename}`}
+                  aria-label={`Download ${displayFileName(att.filename)}`}
                 >
                   <Download size={16} />
                 </button>
@@ -279,7 +280,7 @@ export const AttachmentBar: React.FC<AttachmentBarProps> = ({
                   className="flex h-9 w-9 items-center justify-center rounded-lg transition hover:bg-[var(--bg-hover)]"
                   style={{ color: 'var(--text-secondary)' }}
                   title="Save As…"
-                  aria-label={`Save ${att.filename} as`}
+                  aria-label={`Save ${displayFileName(att.filename)} as`}
                 >
                   <FolderDown size={16} />
                 </button>

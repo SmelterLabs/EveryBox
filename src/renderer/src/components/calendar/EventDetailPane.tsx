@@ -5,6 +5,7 @@ import { EventDetailContent } from './EventDetailContent'
 import {
   extractMeetingUrl,
   getMeetingProviderLabel,
+  meetingLinkHost,
   type MergedCalendarEvent
 } from './eventUtils'
 
@@ -136,7 +137,7 @@ export const EventDetailPane: React.FC<EventDetailPaneProps> = ({
                 onClick={() => onOpenExternal(meetingUrl)}
                 className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-[12px] font-semibold text-white transition hover:brightness-110"
                 style={{ background: 'var(--accent)' }}
-                title={meetingUrl}
+                title={`Opens ${meetingLinkHost(meetingUrl)}`}
               >
                 <Video size={13} />
                 {getMeetingProviderLabel(meetingUrl)}
