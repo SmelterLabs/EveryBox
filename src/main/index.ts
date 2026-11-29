@@ -6,6 +6,7 @@ import { randomUUID } from 'crypto'
 import { GlassmailDB } from './db/database'
 import { seedDemoDataIfEmpty } from './db/seed'
 import { GOOGLE_OAUTH_SECRET_KEY, SecretStore, getGoogleOAuthClientSecret } from './security/secrets'
+import { isAppRendererFile, isAppRendererUrl } from './security/navigation'
 import { getAuthorizedGoogleClient, runGoogleOAuthLoopback } from './mail/gmail-oauth'
 import { fetchGmailAttachment } from './mail/gmail-sync'
 import { fetchImapAttachment, testImapConnection } from './mail/imap-sync'
@@ -193,24 +194,14 @@ async function isAuthorizedAttachmentPath(candidate: string): Promise<string | n
   return null
 }
 
+const RENDERER_DIR = join(__dirname, '../renderer')
+
 function isTrustedNavigationUrl(rawUrl: string): boolean {
-  try {
-    const parsed = new URL(rawUrl)
-    if (!app.isPackaged && process.env.ELECTRON_RENDERER_URL) {
-      const devOrigin = new URL(process.env.ELECTRON_RENDERER_URL).origin
-      if (parsed.origin === devOrigin) return true
-    }
-    if (parsed.protocol === 'file:') {
-      const rendererDir = resolve(join(__dirname, '../renderer'))
-      const targetPath = resolve(decodeURIComponent(parsed.pathname).replace(/^\/([A-Za-z]:)/, '$1'))
-      return process.platform === 'win32'
-        ? targetPath.toLowerCase().startsWith(rendererDir.toLowerCase())
-        : targetPath.startsWith(rendererDir)
-    }
-  } catch {
-    // Invalid URL
-  }
-  return false
+  const devOrigin =
+    !app.isPackaged && process.env.ELECTRON_RENDERER_URL
+      ? new URL(process.env.ELECTRON_RENDERER_URL).origin
+      : undefined
+  return isAppRendererUrl(rawUrl, join(RENDERER_DIR, 'index.html'), devOrigin)
 }
 
 function getAppIconPath(): string {
@@ -808,6 +799,10 @@ function registerIpc(): void {
   ipcMain.handle('mail:search-contacts', (_, query: string, limit?: number) =>
     db.searchContacts(query, limit)
   )
+  ipcMain.handle('mail:delete-contact', (_, email: string) => {
+    db.dismissContact(email)
+    return { ok: true }
+  })
   ipcMain.handle('mail:contact-count', () => db.getContactCount())
   ipcMain.handle('mail:harvest-contacts', async (_, accountId?: string) =>
     harvestContacts(db, secrets, accountId)
@@ -1803,6 +1798,13 @@ app.whenReady().then(() => {
     const headers = { ...(details.responseHeaders || {}) }
     headers['Content-Security-Policy'] = [cspHeader]
     callback({ responseHeaders: headers })
+  })
+
+  // The page only ever needs files from its own folder. Email content must not be able
+  // to pull a local file or a network share (file://server/share/...) in as an image,
+  // font or stylesheet, however the reference is written.
+  session.defaultSession.webRequest.onBeforeRequest((details, callback) => {
+    callback({ cancel: details.url.startsWith('file:') && !isAppRendererFile(details.url, RENDERER_DIR) })
   })
 
   const userData = app.getPath('userData')

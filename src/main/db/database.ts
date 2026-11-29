@@ -541,11 +541,17 @@ export class GlassmailDB {
         sent_count INTEGER NOT NULL DEFAULT 0,
         received_count INTEGER NOT NULL DEFAULT 0,
         last_contacted_at INTEGER NOT NULL DEFAULT 0,
-        source TEXT DEFAULT 'mail'
+        source TEXT DEFAULT 'mail',
+        dismissed INTEGER NOT NULL DEFAULT 0
       );
       CREATE INDEX IF NOT EXISTS idx_contacts_rank ON contacts (sent_count DESC, last_contacted_at DESC);
     `)
     // Safe additive schema migrations for existing user databases
+    try {
+      this.db.exec(`ALTER TABLE contacts ADD COLUMN dismissed INTEGER NOT NULL DEFAULT 0`)
+    } catch {
+      // Column already exists
+    }
     try {
       this.db.exec(`ALTER TABLE voice_profiles ADD COLUMN last_learned_at INTEGER`)
     } catch {
@@ -4669,8 +4675,8 @@ export class GlassmailDB {
     const recvInc = kind === 'received' ? 1 : 0
     this.db
       .prepare(
-        `INSERT INTO contacts (email, name, sent_count, received_count, last_contacted_at, source)
-         VALUES (?, ?, ?, ?, ?, ?)
+        `INSERT INTO contacts (email, name, sent_count, received_count, last_contacted_at, source, dismissed)
+         VALUES (?, ?, ?, ?, ?, ?, 0)
          ON CONFLICT(email) DO UPDATE SET
            name = CASE
              WHEN excluded.name != '' AND (contacts.name = '' OR length(excluded.name) >= length(contacts.name))
@@ -4679,7 +4685,8 @@ export class GlassmailDB {
            END,
            sent_count = contacts.sent_count + excluded.sent_count,
            received_count = contacts.received_count + excluded.received_count,
-           last_contacted_at = MAX(contacts.last_contacted_at, excluded.last_contacted_at)`
+           last_contacted_at = MAX(contacts.last_contacted_at, excluded.last_contacted_at),
+           dismissed = CASE WHEN excluded.source = 'sent' THEN 0 ELSE contacts.dismissed END`
       )
       .run(cleanEmail, displayName, sentInc, recvInc, dateMs || Date.now(), source)
   }
@@ -4789,8 +4796,22 @@ export class GlassmailDB {
   }
 
   getContactCount(): number {
-    const row = this.db.prepare('SELECT COUNT(*) AS c FROM contacts').get() as { c: number } | undefined
+    const row = this.db.prepare('SELECT COUNT(*) AS c FROM contacts WHERE dismissed = 0').get() as
+      | { c: number }
+      | undefined
     return Number(row?.c || 0)
+  }
+
+  dismissContact(email: string): void {
+    const cleanEmail = (email || '').trim().toLowerCase()
+    if (!cleanEmail) return
+    this.db
+      .prepare(
+        `INSERT INTO contacts (email, name, sent_count, received_count, last_contacted_at, source, dismissed)
+         VALUES (?, '', 0, 0, 0, 'dismissed', 1)
+         ON CONFLICT(email) DO UPDATE SET dismissed = 1`
+      )
+      .run(cleanEmail)
   }
 
   recordSentRecipients(to?: string[], cc?: string[], bcc?: string[]): void {
@@ -4816,7 +4837,7 @@ export class GlassmailDB {
         .prepare(
           `SELECT email, name, sent_count, received_count, last_contacted_at
            FROM contacts
-           WHERE sent_count > 0
+           WHERE dismissed = 0 AND sent_count > 0
            ORDER BY last_contacted_at DESC, sent_count DESC
            LIMIT ?`
         )
@@ -4836,7 +4857,7 @@ export class GlassmailDB {
       .prepare(
         `SELECT email, name, sent_count, received_count, last_contacted_at
          FROM contacts
-         WHERE LOWER(email) LIKE ? OR LOWER(name) LIKE ?
+         WHERE dismissed = 0 AND (LOWER(email) LIKE ? OR LOWER(name) LIKE ?)
          ORDER BY
            CASE WHEN sent_count > 0 THEN 0 ELSE 1 END,
            CASE

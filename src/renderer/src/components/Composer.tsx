@@ -249,6 +249,25 @@ const RecipientChipInput: React.FC<RecipientChipInputProps> = ({
     inputRef.current?.focus()
   }
 
+  const removeSuggestion = async (email: string) => {
+    setSuggestions((prev) => {
+      const next = prev.filter((item) => item.email.toLowerCase() !== email.toLowerCase())
+      if (next.length === 0) {
+        setOpenDropdown(false)
+        setActiveIndex(0)
+      } else {
+        setActiveIndex((idx) => Math.min(idx, next.length - 1))
+      }
+      return next
+    })
+    try {
+      await window.glassmail.deleteContact(email)
+    } catch {
+      // ignore
+    }
+    inputRef.current?.focus()
+  }
+
   useEffect(() => {
     const q = input.trim()
     if (!q) {
@@ -384,9 +403,8 @@ const RecipientChipInput: React.FC<RecipientChipInputProps> = ({
           {suggestions.map((item, idx) => {
             const active = idx === activeIndex
             return (
-              <button
+              <div
                 key={item.email}
-                type="button"
                 role="option"
                 aria-selected={active}
                 onMouseDown={(e) => {
@@ -395,7 +413,7 @@ const RecipientChipInput: React.FC<RecipientChipInputProps> = ({
                   pickSuggestion(item)
                 }}
                 onMouseEnter={() => setActiveIndex(idx)}
-                className="flex w-full items-center justify-between gap-3 px-3 py-2 text-left text-[12.5px] transition"
+                className="group flex w-full cursor-pointer items-center justify-between gap-2 px-3 py-2 text-left text-[12.5px] transition"
                 style={{
                   background: active ? 'var(--bg-hover)' : 'transparent',
                   color: 'var(--text-primary)'
@@ -412,15 +430,31 @@ const RecipientChipInput: React.FC<RecipientChipInputProps> = ({
                     {item.email}
                   </div>
                 </div>
-                {item.sentCount > 0 && (
-                  <span
-                    className="shrink-0 rounded-full px-2 py-0.5 text-[10px] font-medium"
-                    style={{ background: 'var(--accent-soft)', color: 'var(--accent-text)' }}
+                <div className="flex shrink-0 items-center gap-1.5">
+                  {item.sentCount > 0 && (
+                    <span
+                      className="rounded-full px-2 py-0.5 text-[10px] font-medium"
+                      style={{ background: 'var(--accent-soft)', color: 'var(--accent-text)' }}
+                    >
+                      Sent
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    onMouseDown={(e) => {
+                      e.preventDefault()
+                      e.stopPropagation()
+                      void removeSuggestion(item.email)
+                    }}
+                    className="rounded-md p-1 opacity-60 transition hover:bg-[var(--bg-main)] hover:opacity-100"
+                    style={{ color: 'var(--text-muted)' }}
+                    title="Remove from suggestions"
+                    aria-label={`Remove ${item.email} from suggestions`}
                   >
-                    Sent
-                  </span>
-                )}
-              </button>
+                    <X size={13} />
+                  </button>
+                </div>
+              </div>
             )
           })}
         </div>

@@ -44,12 +44,9 @@ const TRUSTED_BRAND_DOMAINS: Record<string, string[]> = {
   fidelity: ['fidelity.com']
 }
 
-const KNOWN_TRACKER_DOMAINS = [
-  'trk.',
-  'track.',
-  'click.',
-  'open.',
-  'pixel.',
+const KNOWN_TRACKER_HOST_PREFIXES = ['trk.', 'track.', 'click.', 'open.', 'pixel.']
+
+const KNOWN_TRACKER_URL_PATTERNS = [
   'mailtrack',
   'sendgrid.net/wf/open',
   'mandrillapp.com/track/open',
@@ -65,6 +62,20 @@ const KNOWN_TRACKER_DOMAINS = [
   'sg-links',
   'google-analytics.com/collect'
 ]
+
+function isKnownTrackerUrl(src: string): boolean {
+  if (!src) return false
+  if (KNOWN_TRACKER_URL_PATTERNS.some((p) => src.includes(p))) return true
+  try {
+    const host = new URL(src).hostname.toLowerCase()
+    if (KNOWN_TRACKER_HOST_PREFIXES.some((prefix) => host.startsWith(prefix) || host.includes('.' + prefix))) {
+      return true
+    }
+  } catch {
+    // Malformed or relative src; skip host check
+  }
+  return false
+}
 
 export function classifyCategory(opts: {
   from: EmailAddress
@@ -214,7 +225,7 @@ export function stripTrackingPixels(html: string): { html: string; trackersBlock
     const isHidden = /display\s*:\s*none|visibility\s*:\s*hidden|opacity\s*:\s*0(?:\D|$)/i.test(lower)
     const srcMatch = tag.match(/src\s*=\s*["']([^"']+)["']/i)
     const src = (srcMatch?.[1] || '').toLowerCase()
-    const isKnownTracker = KNOWN_TRACKER_DOMAINS.some((d) => src.includes(d))
+    const isKnownTracker = isKnownTrackerUrl(src)
 
     if (is1x1 || isHidden || isKnownTracker) {
       count += 1
