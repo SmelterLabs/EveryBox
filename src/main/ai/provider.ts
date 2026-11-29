@@ -10,7 +10,19 @@ import type { AIImageInput } from './images'
 
 const execFileAsync = promisify(execFile)
 const SAFE_CLI_MODEL_RE = /^[a-zA-Z0-9._:/-]{1,100}$/
-const CMD_METACHAR_RE = /[&|<>^%\r\n]/
+// Characters allowed in an argument handed to a .cmd launcher. Every argument is passed
+// inside double quotes, where cmd.exe treats everything literally except the quote itself,
+// percent signs and (with delayed expansion) exclamation marks, so those are not allowed.
+const CMD_SAFE_ARG_RE = /^[\p{L}\p{N} _.,:=@+\\/~()'[\]{}-]*$/u
+
+// One argument, quoted for a cmd.exe command line. Only fixed flags, checked model names
+// and the app's own temp paths are ever passed; email text goes over stdin, never here.
+export function quoteCmdArg(arg: string): string {
+  if (!CMD_SAFE_ARG_RE.test(arg) || arg.endsWith('\\')) {
+    throw new Error('Blocked unsafe character in a CLI argument.')
+  }
+  return `"${arg}"`
+}
 
 function validateCliModel(raw: string | undefined, fallback: string): string {
   const trimmed = (raw || '').trim()
@@ -68,18 +80,14 @@ function spawnWithStdin(
 ): Promise<string> {
   return new Promise((resolve, reject) => {
     const { executable, isCmdShim } = resolveCliBinary(cmd)
-    if (isCmdShim) {
-      for (const arg of args) {
-        if (CMD_METACHAR_RE.test(arg)) {
-          reject(new Error(`Blocked unsafe shell metacharacter in argument for ${cmd}`))
-          return
-        }
-      }
-    }
-    // cmd.exe drops an empty argument, which would turn `--tools ''` into a bare `--tools`.
-    // Two quote characters reach the program as the empty string.
-    const spawnArgs = isCmdShim ? args.map((arg) => (arg === '' ? '""' : arg)) : args
-    const child = spawn(executable, spawnArgs, {
+    // npm installs these CLIs as .cmd launchers, which Windows can only start through
+    // cmd.exe. Node joins the pieces with spaces and does no quoting of its own, so the
+    // launcher path and every argument are quoted here (which also keeps an empty
+    // argument such as the value of `--tools ''` from being dropped).
+    const command = isCmdShim ? quoteCmdArg(executable) : executable
+    const spawnArgs = isCmdShim ? args.map(quoteCmdArg) : args
+    // nosemgrep: javascript.lang.security.audit.spawn-shell-true.spawn-shell-true, javascript.lang.security.detect-child-process.detect-child-process
+    const child = spawn(command, spawnArgs, {
       shell: isCmdShim,
       cwd: cwd || tmpdir(),
       windowsHide: true,

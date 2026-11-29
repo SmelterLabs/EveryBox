@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { AISettings } from '../src/shared/types'
-import { completeAI, UnattendedAINotAllowedError } from '../src/main/ai/provider'
+import { completeAI, quoteCmdArg, UnattendedAINotAllowedError } from '../src/main/ai/provider'
 import { DEFAULT_DECISION_ENDPOINTS } from '../src/main/ai/decisions'
 import { extractSignInCode } from '../src/main/mail/classifier'
 
@@ -34,5 +34,19 @@ describe('extractSignInCode', () => {
     const started = performance.now()
     extractSignInCode(subject, 'Your verification code is 481207')
     expect(performance.now() - started).toBeLessThan(250)
+  })
+})
+
+describe('quoteCmdArg', () => {
+  it('quotes ordinary flags, paths with spaces and the empty value', () => {
+    expect(quoteCmdArg('--tools')).toBe('"--tools"')
+    expect(quoteCmdArg('')).toBe('""')
+    expect(quoteCmdArg('C:/Users/Ana Li (Work)/AppData/Local/Temp/x/empty-mcp.json')).toMatch(/^".*"$/)
+    expect(quoteCmdArg('claude-sonnet-4.5')).toBe('"claude-sonnet-4.5"')
+  })
+
+  // Anything cmd.exe would still interpret inside double quotes, or that would break out of them
+  it.each(['a"b', '100%', 'wow!', 'x & y', 'a|b', 'a<b', 'a^b', 'two\nlines', 'C:\\dir\\'])('refuses %j', (arg) => {
+    expect(() => quoteCmdArg(arg)).toThrow()
   })
 })
