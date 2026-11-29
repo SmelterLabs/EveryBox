@@ -122,6 +122,12 @@ describe('sanitizeEmailHtml: CSS addresses', () => {
     expect(root.querySelector('img')).toBeNull()
   })
 
+  it('keeps a web url() written with spaces around its quotes', () => {
+    const { html } = sanitizeEmailHtml('<div style=\'background:url( "https://example.com/a.png" )\'>x</div>')
+    expect(html).toContain('https://example.com/a.png')
+    expect(html).not.toContain('blocked:')
+  })
+
   it('keeps web and inline-image url() values', () => {
     const out = styleOf(
       '<style>p{background:url(https://example.com/a.png)} b{background:url("data:image/png;base64,iVBORw0KGgo=")}</style><p>x</p>'

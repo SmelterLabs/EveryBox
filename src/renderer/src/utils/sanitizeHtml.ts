@@ -50,7 +50,7 @@ function stripDangerousCss(css: string): string {
     .replace(/behavior\s*:/gi, 'blocked:')
     .replace(/-moz-binding\s*:/gi, 'blocked:')
     // Neutralize every CSS url(...) that is not a web or inline-image address
-    .replace(new RegExp(String.raw`url\s*\(\s*(?!['"]?\s*${SAFE_CSS_URL})`, 'gi'), 'url(blocked:')
+    .replace(new RegExp(String.raw`url\s*\((?!\s*['"]?\s*${SAFE_CSS_URL})`, 'gi'), 'url(blocked:')
     // Web addresses as well while remote content is blocked for this message
     .replace(/url\s*\(\s*(['"]?)\s*https?:/gi, (match, quote: string) => {
       if (!remotePolicy.block) return match
