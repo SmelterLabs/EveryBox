@@ -389,6 +389,7 @@ const api = {
     port: number
     hostName: string
     urls: string[]
+    addresses: Array<{ url: string; label: string; kind: 'lan' | 'vpn'; interfaceName: string }>
     hasPairedToken: boolean
     pairingCode: string | null
     pairingExpiresAt: number | null
@@ -399,6 +400,7 @@ const api = {
     port: number
     hostName: string
     urls: string[]
+    addresses: Array<{ url: string; label: string; kind: 'lan' | 'vpn'; interfaceName: string }>
     hasPairedToken: boolean
     pairingCode: string | null
     pairingExpiresAt: number | null
@@ -414,6 +416,7 @@ const api = {
     port: number
     hostName: string
     urls: string[]
+    addresses: Array<{ url: string; label: string; kind: 'lan' | 'vpn'; interfaceName: string }>
     hasPairedToken: boolean
     pairingCode: string | null
     pairingExpiresAt: number | null

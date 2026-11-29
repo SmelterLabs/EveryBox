@@ -1,4 +1,4 @@
-import React, { useState } from 'react'
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ActivityIndicator,
   KeyboardAvoidingView,
@@ -10,7 +10,7 @@ import {
   TextInput,
   View
 } from 'react-native'
-import { useRouter } from 'expo-router'
+import { useLocalSearchParams, useRouter } from 'expo-router'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import * as Haptics from 'expo-haptics'
 import { ArrowLeft, Check, Laptop, ShieldCheck } from 'lucide-react-native'
@@ -24,16 +24,27 @@ import { AccountBadge } from '../src/components/AccountBadge'
 
 export default function PairDesktopScreen() {
   const router = useRouter()
+  const params = useLocalSearchParams<{ u?: string; c?: string }>()
   const insets = useSafeAreaInsets()
   const themeId = useMobileStore((s) => s.themeId)
+  const existingAccounts = useMobileStore((s) => s.accounts)
   const connectCompanionAccounts = useMobileStore((s) => s.connectCompanionAccounts)
   const theme = getThemeTokens(themeId)
 
-  const [desktopUrl, setDesktopUrl] = useState('')
-  const [pairingCode, setPairingCode] = useState('')
+  const existingEmails = useMemo(
+    () => new Set(existingAccounts.map((a) => a.email.trim().toLowerCase())),
+    [existingAccounts]
+  )
+
+  const initialUrl = typeof params.u === 'string' ? params.u : ''
+  const initialCode = typeof params.c === 'string' ? params.c : ''
+
+  const [desktopUrl, setDesktopUrl] = useState(initialUrl)
+  const [pairingCode, setPairingCode] = useState(initialCode)
   const [pairing, setPairing] = useState(false)
   const [saving, setSaving] = useState(false)
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
+  const autoPairedRef = useRef(false)
 
   const [pairedData, setPairedData] = useState<{
     baseUrl: string
@@ -43,33 +54,50 @@ export default function PairDesktopScreen() {
   } | null>(null)
   const [selectedIds, setSelectedIds] = useState<Record<string, boolean>>({})
 
-  const handlePair = async () => {
-    setErrorMsg(null)
-    if (!desktopUrl.trim()) {
-      setErrorMsg('Enter the Desktop Companion URL shown in EveryBox Desktop Settings.')
-      return
-    }
-    if (pairingCode.replace(/\s+/g, '').length !== 6) {
-      setErrorMsg('Enter the 6-digit pairing code shown in EveryBox Desktop.')
-      return
-    }
-    setPairing(true)
-    try {
-      const res = await pairWithDesktopBridge(desktopUrl, pairingCode)
-      setPairedData(res)
-      // Pre-select Outlook / IMAP accounts by default
-      const defaults: Record<string, boolean> = {}
-      for (const acc of res.accounts) {
-        defaults[acc.id] = acc.provider === 'outlook-local' || acc.provider === 'imap'
+  const runPair = useCallback(
+    async (urlInput: string, codeInput: string) => {
+      setErrorMsg(null)
+      if (!urlInput.trim()) {
+        setErrorMsg('Enter the Desktop address shown in EveryBox Desktop Settings › Phone Sync.')
+        return
       }
-      setSelectedIds(defaults)
-      void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success)
-    } catch (err) {
-      void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error)
-      setErrorMsg(err instanceof Error ? err.message : String(err))
-    } finally {
-      setPairing(false)
+      if (codeInput.replace(/\s+/g, '').length !== 6) {
+        setErrorMsg('Enter the 6-digit pairing code shown in EveryBox Desktop.')
+        return
+      }
+      setPairing(true)
+      try {
+        const res = await pairWithDesktopBridge(urlInput, codeInput)
+        setPairedData(res)
+        // Mirror all Desktop accounts by default (skipping any email already connected on this phone)
+        const defaults: Record<string, boolean> = {}
+        for (const acc of res.accounts) {
+          defaults[acc.id] = !existingEmails.has(acc.email.trim().toLowerCase())
+        }
+        setSelectedIds(defaults)
+        void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success)
+      } catch (err) {
+        void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error)
+        setErrorMsg(err instanceof Error ? err.message : String(err))
+      } finally {
+        setPairing(false)
+      }
+    },
+    [existingEmails]
+  )
+
+  useEffect(() => {
+    if (autoPairedRef.current) return
+    if (initialUrl.trim() && initialCode.replace(/\s+/g, '').length === 6) {
+      autoPairedRef.current = true
+      setDesktopUrl(initialUrl)
+      setPairingCode(initialCode)
+      void runPair(initialUrl, initialCode)
     }
+  }, [initialUrl, initialCode, runPair])
+
+  const handlePair = async () => {
+    await runPair(desktopUrl, pairingCode)
   }
 
   const handleFinishConnect = async () => {
@@ -131,11 +159,11 @@ export default function PairDesktopScreen() {
           <View style={styles.infoHdr}>
             <Laptop size={17} color={theme.accentText} />
             <Text style={[styles.infoTitle, { color: theme.textPrimary }]}>
-              Sync Classic Outlook &amp; Desktop Accounts
+              Mirror Your Desktop Setup
             </Text>
           </View>
           <Text style={[styles.infoText, { color: theme.textSecondary }]}>
-            In EveryBox Desktop, open Settings › Mobile Companion, turn on the Companion Bridge, and tap Generate Pairing Code. Your phone connects directly over Wi-Fi or your VPN — zero cloud servers.
+            In EveryBox Desktop, open Settings › Phone Sync and click Pair a Phone. Point your phone&apos;s Camera at the QR code to connect automatically — or enter the address and 6-digit code below.
           </Text>
         </View>
 
@@ -143,7 +171,7 @@ export default function PairDesktopScreen() {
           <>
             <View style={styles.fieldGroup}>
               <Text style={[styles.label, { color: theme.textSecondary }]}>
-                Desktop Address (Wi-Fi or Tailscale URL)
+                Desktop Address
               </Text>
               <TextInput
                 value={desktopUrl}
@@ -243,6 +271,7 @@ export default function PairDesktopScreen() {
                     <Text style={[styles.accName, { color: theme.textPrimary }]}>{acc.name}</Text>
                     <Text style={[styles.accSub, { color: theme.textMuted }]}>
                       {acc.email} · {acc.provider === 'outlook-local' ? 'Classic Outlook' : acc.provider.toUpperCase()}
+                      {existingEmails.has(acc.email.trim().toLowerCase()) ? ' · Already on phone' : ''}
                     </Text>
                   </View>
                   <View

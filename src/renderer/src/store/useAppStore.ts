@@ -152,7 +152,7 @@ interface AppState {
   shortcutHelpOpen: boolean
   confirmDialog: ConfirmDialogState | null
   settingsOpen: boolean
-  settingsInitialTab: 'accounts' | 'ai' | 'general' | 'themes' | 'shortcuts' | 'privacy' | 'snippets' | 'mcp'
+  settingsInitialTab: 'accounts' | 'phone' | 'ai' | 'general' | 'themes' | 'shortcuts' | 'privacy' | 'snippets' | 'mcp'
   composer: ComposerState
   toast: { id: number; message: string; undo?: () => Promise<void>; undoId?: number; durationMs: number } | null
   undoStack: UndoItem[]

@@ -26,19 +26,76 @@ export function companionSecretKey(accountId: string): string {
 
 export function normalizeBridgeUrl(raw: string): string {
   let u = raw.trim().replace(/\/+$/, '')
+  if (!u) return ''
   if (!u.startsWith('http://') && !u.startsWith('https://')) {
     u = `http://${u}`
   }
   return u
 }
 
+export function parseBridgeUrls(raw: string): string[] {
+  const parts = raw
+    .split(',')
+    .map((part) => normalizeBridgeUrl(part))
+    .filter(Boolean)
+  return Array.from(new Set(parts))
+}
+
+const lastWorkingUrlByList = new Map<string, string>()
+
+async function fetchWithTimeout(url: string, init: RequestInit | undefined, timeoutMs: number): Promise<Response> {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), timeoutMs)
+  try {
+    return await fetch(url, { ...init, signal: controller.signal })
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+async function fetchWithBridgeFallback(
+  rawUrls: string,
+  path: string,
+  init?: RequestInit
+): Promise<{ resp: Response; workingUrl: string; allUrls: string[] }> {
+  const urls = parseBridgeUrls(rawUrls)
+  if (urls.length === 0) {
+    throw new Error('No Desktop Companion URL configured.')
+  }
+  const cacheKey = urls.join(',')
+  const preferred = lastWorkingUrlByList.get(cacheKey)
+  const ordered =
+    preferred && urls.includes(preferred)
+      ? [preferred, ...urls.filter((u) => u !== preferred)]
+      : urls
+
+  let lastErr: unknown = null
+  for (let i = 0; i < ordered.length; i++) {
+    const base = ordered[i]
+    const isLast = i === ordered.length - 1
+    try {
+      const resp = await fetchWithTimeout(`${base}${path}`, init, isLast ? 15_000 : 4_500)
+      lastWorkingUrlByList.set(cacheKey, base)
+      return { resp, workingUrl: base, allUrls: urls }
+    } catch (err) {
+      lastErr = err
+    }
+  }
+  const msg =
+    lastErr instanceof Error && lastErr.name === 'AbortError'
+      ? 'Could not reach EveryBox Desktop. Make sure your PC is awake and on the same Wi-Fi (or VPN).'
+      : lastErr instanceof Error
+        ? lastErr.message
+        : 'Could not reach EveryBox Desktop.'
+  throw new Error(msg)
+}
+
 export async function pairWithDesktopBridge(
   rawUrl: string,
   code: string
 ): Promise<{ baseUrl: string; token: string; hostName: string; accounts: CompanionDesktopAccount[] }> {
-  const baseUrl = normalizeBridgeUrl(rawUrl)
   const cleanCode = code.replace(/\s+/g, '').trim()
-  const resp = await fetch(`${baseUrl}/api/companion/pair`, {
+  const { resp, allUrls } = await fetchWithBridgeFallback(rawUrl, '/api/companion/pair', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ code: cleanCode })
@@ -48,7 +105,7 @@ export async function pairWithDesktopBridge(
     throw new Error(data.error || `Pairing failed (${resp.status})`)
   }
   return {
-    baseUrl,
+    baseUrl: allUrls.join(','),
     token: data.token,
     hostName: data.hostName || 'EveryBox Desktop',
     accounts: data.accounts || []
@@ -73,11 +130,13 @@ export async function syncCompanionAccount(opts: {
   if (!token) {
     throw new Error('Companion pairing token missing. Re-pair with EveryBox Desktop.')
   }
-  const baseUrl = normalizeBridgeUrl(opts.baseUrl)
-  const url = `${baseUrl}/api/companion/sync?accountId=${encodeURIComponent(opts.desktopAccountId)}&limit=${opts.limit ?? 40}`
-  const resp = await fetch(url, {
-    headers: { Authorization: `Bearer ${token}` }
-  })
+  const { resp } = await fetchWithBridgeFallback(
+    opts.baseUrl,
+    `/api/companion/sync?accountId=${encodeURIComponent(opts.desktopAccountId)}&limit=${opts.limit ?? 40}`,
+    {
+      headers: { Authorization: `Bearer ${token}` }
+    }
+  )
   if (!resp.ok) {
     const txt = await resp.text().catch(() => '')
     throw new Error(`Desktop companion ${resp.status}: ${txt.slice(0, 140)}`)
@@ -187,8 +246,7 @@ export async function applyCompanionMutation(opts: {
 }): Promise<void> {
   const token = await getSecret(companionSecretKey(opts.mobileAccountId))
   if (!token) throw new Error('Companion pairing token missing.')
-  const baseUrl = normalizeBridgeUrl(opts.baseUrl)
-  const resp = await fetch(`${baseUrl}/api/companion/mutate`, {
+  const { resp } = await fetchWithBridgeFallback(opts.baseUrl, '/api/companion/mutate', {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${token}`,
@@ -214,8 +272,7 @@ export async function sendCompanionMessage(opts: {
 }): Promise<void> {
   const token = await getSecret(companionSecretKey(opts.mobileAccountId))
   if (!token) throw new Error('Companion pairing token missing.')
-  const baseUrl = normalizeBridgeUrl(opts.baseUrl)
-  const resp = await fetch(`${baseUrl}/api/companion/send`, {
+  const { resp } = await fetchWithBridgeFallback(opts.baseUrl, '/api/companion/send', {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${token}`,
