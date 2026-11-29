@@ -527,16 +527,21 @@ export async function mutateImapMessages(
   secrets: SecretStore,
   opts: {
     uids: number[]
+    messageIdHeaders?: string[]
     sourceRole: Folder['role']
     sourceFolderName?: string
     action: 'archive' | 'trash' | 'read' | 'unread' | 'star' | 'unstar' | 'move' | 'delete'
     targetRole?: Folder['role']
     targetFolderName?: string
   }
-): Promise<void> {
-  if (opts.uids.length === 0) return
+): Promise<Map<number, number>> {
+  const uidMap = new Map<number, number>()
+  const cleanMessageIds = Array.from(
+    new Set((opts.messageIdHeaders || []).map((m) => (m || '').trim()).filter(Boolean))
+  )
+  if (opts.uids.length === 0 && cleanMessageIds.length === 0) return uidMap
   const password = secrets.get(`imap_pass:${account.id}`)
-  if (!password || !account.imapHost) return
+  if (!password || !account.imapHost) return uidMap
 
   const client = createImapClient({
     host: account.imapHost,
@@ -566,28 +571,76 @@ export async function mutateImapMessages(
     }
 
     const sourcePath = findMailboxPath(opts.sourceRole, opts.sourceFolderName) || 'INBOX'
-    const uidRange = opts.uids.join(',')
-
     const lock = await client.getMailboxLock(sourcePath)
     try {
+      // Verify UIDs exist in sourcePath; if any were renumbered by an earlier IMAP move,
+      // resolve their current UIDs in sourcePath via the RFC Message-ID header.
+      let resolvedUids: number[] = []
+      if (opts.uids.length > 0) {
+        try {
+          const found = await client.search({ uid: opts.uids.join(',') }, { uid: true })
+          if (Array.isArray(found) && found.length > 0) {
+            resolvedUids = found
+          }
+        } catch {
+          resolvedUids = [...opts.uids]
+        }
+      }
+      if (resolvedUids.length < opts.uids.length && cleanMessageIds.length > 0) {
+        const byHeader = new Set<number>(resolvedUids)
+        for (const mid of cleanMessageIds) {
+          try {
+            const found = await client.search({ header: { 'message-id': mid } }, { uid: true })
+            if (Array.isArray(found)) {
+              for (const uid of found) byHeader.add(uid)
+            }
+          } catch {
+            // ignore individual header search failures
+          }
+        }
+        resolvedUids = Array.from(byHeader)
+      }
+      if (resolvedUids.length === 0) return uidMap
+
+      const uidRange = resolvedUids.join(',')
+      const recordMoveUidMap = (res: unknown): void => {
+        const map =
+          res && typeof res === 'object' && 'uidMap' in res
+            ? (res as { uidMap?: Map<number, number> }).uidMap
+            : undefined
+        if (map instanceof Map) {
+          for (const [oldUid, newUid] of map.entries()) {
+            uidMap.set(oldUid, newUid)
+          }
+          // If we resolved via Message-ID and only had 1 original UID -> 1 new UID, also map the original UID
+          if (opts.uids.length === 1 && map.size === 1) {
+            const [[, newUid]] = Array.from(map.entries())
+            uidMap.set(opts.uids[0], newUid)
+          }
+        }
+      }
+
       if (opts.action === 'delete') {
         await client.messageDelete(uidRange, { uid: true })
       } else if (opts.action === 'trash' || (opts.action === 'move' && opts.targetRole === 'trash')) {
         const trashPath = findMailboxPath('trash')
         if (trashPath && trashPath.toLowerCase() !== sourcePath.toLowerCase()) {
-          await client.messageMove(uidRange, trashPath, { uid: true })
+          const res = await client.messageMove(uidRange, trashPath, { uid: true })
+          recordMoveUidMap(res)
         } else {
           await client.messageDelete(uidRange, { uid: true })
         }
       } else if (opts.action === 'archive' || (opts.action === 'move' && opts.targetRole === 'archive')) {
         const archivePath = findMailboxPath('archive')
         if (archivePath && archivePath.toLowerCase() !== sourcePath.toLowerCase()) {
-          await client.messageMove(uidRange, archivePath, { uid: true })
+          const res = await client.messageMove(uidRange, archivePath, { uid: true })
+          recordMoveUidMap(res)
         }
       } else if (opts.action === 'move' && opts.targetRole) {
         const targetPath = findMailboxPath(opts.targetRole, opts.targetFolderName)
         if (targetPath && targetPath.toLowerCase() !== sourcePath.toLowerCase()) {
-          await client.messageMove(uidRange, targetPath, { uid: true })
+          const res = await client.messageMove(uidRange, targetPath, { uid: true })
+          recordMoveUidMap(res)
         }
       } else if (opts.action === 'read') {
         await client.messageFlagsAdd(uidRange, ['\\Seen'], { uid: true })
@@ -604,6 +657,7 @@ export async function mutateImapMessages(
   } finally {
     await closeImapClient(client)
   }
+  return uidMap
 }
 
 export async function fetchImapAttachment(
