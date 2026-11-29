@@ -4,12 +4,30 @@ import { randomBytes, randomInt, timingSafeEqual } from 'crypto'
 import type { GlassmailDB } from '../db/database'
 import type { SecretStore } from '../security/secrets'
 import type { SyncManager } from '../mail/sync-manager'
-import type { Folder, SendEmailPayload } from '../../shared/types'
+import type { Folder } from '../../shared/types'
+import { parseSendEmailPayload } from '../security/ipc-input'
 
 export const COMPANION_DEFAULT_PORT = 47832
 const COMPANION_TOKEN_SECRET_KEY = 'companion:bearer_token'
 const COMPANION_ENABLED_KV = 'companion_bridge_enabled'
 const MAX_BODY_BYTES = 1_048_576 // 1 MiB
+// Wrong guesses allowed before a pairing code stops working. Without a limit a device on the
+// same network could try all the six-digit codes inside the five-minute window.
+const MAX_PAIRING_ATTEMPTS = 5
+
+// True when a request names this computer the way a phone app does: by IP address, by
+// `localhost`, or by this computer's own name. A web page that has been pointed at this port
+// through a look-alike domain name (DNS rebinding) arrives under that other name and is refused.
+export function isDirectBridgeHost(hostHeader: string | undefined, computerName: string): boolean {
+  const host = (hostHeader || '').toLowerCase().replace(/:\d+$/, '').replace(/^\[|\]$/g, '')
+  const name = computerName.toLowerCase()
+  return (
+    /^\d{1,3}(?:\.\d{1,3}){3}$/.test(host) ||
+    host.includes(':') ||
+    host === 'localhost' ||
+    (name !== '' && (host === name || host === `${name}.local`))
+  )
+}
 
 export interface CompanionBridgeStatus {
   enabled: boolean
@@ -74,6 +92,7 @@ export class CompanionBridge {
   private port = COMPANION_DEFAULT_PORT
   private pairingCode: string | null = null
   private pairingExpiresAt: number | null = null
+  private pairingAttemptsLeft = 0
 
   constructor(
     private db: GlassmailDB,
@@ -135,6 +154,7 @@ export class CompanionBridge {
     const raw = String(randomInt(100_000, 999_999))
     this.pairingCode = raw
     this.pairingExpiresAt = Date.now() + 5 * 60_000
+    this.pairingAttemptsLeft = MAX_PAIRING_ATTEMPTS
     return {
       code: raw,
       expiresAt: this.pairingExpiresAt,
@@ -182,6 +202,12 @@ export class CompanionBridge {
     return fresh
   }
 
+  // The accounts a paired phone is shown, and the only ones it may read, change or send from
+  private isSharedAccount(accountId: string): boolean {
+    const account = this.db.getAccount(accountId)
+    return Boolean(account && !account.isDemo && account.isEnabled)
+  }
+
   private isAuthorized(req: IncomingMessage): boolean {
     const stored = this.secrets.get(COMPANION_TOKEN_SECRET_KEY)
     if (!stored) return false
@@ -196,6 +222,12 @@ export class CompanionBridge {
 
   private async handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
     try {
+      // The phone app is not a web page: it sends no Origin header and names this computer
+      // directly. Anything else is a browser being used to reach this port.
+      if (req.headers.origin || !isDirectBridgeHost(req.headers.host, hostname())) {
+        sendJson(res, 403, { ok: false, error: 'This address only accepts the EveryBox phone app.' })
+        return
+      }
       const url = new URL(req.url || '/', `http://127.0.0.1:${this.port}`)
       const path = url.pathname
 
@@ -205,8 +237,8 @@ export class CompanionBridge {
       }
 
       if (req.method === 'POST' && path === '/api/companion/pair') {
-        const body = await readJsonBody<{ code?: string }>(req)
-        const submitted = (body.code || '').replace(/\s+/g, '').trim()
+        const body = await readJsonBody<{ code?: unknown }>(req)
+        const submitted = (typeof body.code === 'string' ? body.code : '').replace(/\s+/g, '')
         const now = Date.now()
         if (
           !this.pairingCode ||
@@ -220,6 +252,11 @@ export class CompanionBridge {
         const a = Buffer.from(submitted, 'utf-8')
         const b = Buffer.from(this.pairingCode, 'utf-8')
         if (a.length !== b.length || !timingSafeEqual(a, b)) {
+          this.pairingAttemptsLeft -= 1
+          if (this.pairingAttemptsLeft <= 0) {
+            this.pairingCode = null
+            this.pairingExpiresAt = null
+          }
           sendJson(res, 401, { ok: false, error: 'Incorrect pairing code.' })
           return
         }
@@ -273,9 +310,9 @@ export class CompanionBridge {
 
       if (req.method === 'GET' && path === '/api/companion/sync') {
         const accountId = url.searchParams.get('accountId')?.trim()
-        const limit = Math.min(80, Math.max(10, Number(url.searchParams.get('limit') || '40')))
-        if (!accountId) {
-          sendJson(res, 400, { ok: false, error: 'Missing accountId' })
+        const limit = Math.min(80, Math.max(10, Number(url.searchParams.get('limit')) || 40))
+        if (!accountId || !this.isSharedAccount(accountId)) {
+          sendJson(res, 400, { ok: false, error: 'Unknown account' })
           return
         }
 
@@ -357,11 +394,17 @@ export class CompanionBridge {
           threadId?: string
           action?: 'read' | 'unread' | 'star' | 'unstar' | 'archive' | 'trash' | 'delete'
         }>(req)
-        if (!body.threadId || !body.action) {
-          sendJson(res, 400, { ok: false, error: 'Missing threadId or action' })
+        const thread = typeof body.threadId === 'string' ? this.db.getThreadDetail(body.threadId) : null
+        if (!thread || !body.action || !this.isSharedAccount(thread.accountId)) {
+          sendJson(res, 400, { ok: false, error: 'Unknown thread or action' })
           return
         }
-        const tid = body.threadId
+        // Mail can only be deleted for good from Trash, as on the desktop
+        if (body.action === 'delete' && thread.folderRole !== 'trash') {
+          sendJson(res, 400, { ok: false, error: 'Move the conversation to Trash first.' })
+          return
+        }
+        const tid = thread.id
         if (body.action === 'read' || body.action === 'unread') {
           this.db.setThreadRead([tid], body.action === 'read')
           void this.syncManager.syncThreadMutationToRemote([tid], body.action)
@@ -417,27 +460,21 @@ export class CompanionBridge {
       }
 
       if (req.method === 'POST' && path === '/api/companion/send') {
-        const body = await readJsonBody<{
-          accountId?: string
-          to?: string[]
-          cc?: string[]
-          bcc?: string[]
-          subject?: string
-          bodyText?: string
-          inReplyTo?: string
-        }>(req)
-        if (!body.accountId || !body.to || body.to.length === 0) {
-          sendJson(res, 400, { ok: false, error: 'Missing accountId or recipients' })
+        // Checked like a message from the desktop window: every field must be plain text
+        const sent = parseSendEmailPayload(await readJsonBody<Record<string, unknown>>(req))
+        if (sent.to.length === 0 || !this.isSharedAccount(sent.accountId)) {
+          sendJson(res, 400, { ok: false, error: 'Missing recipients or unknown account' })
           return
         }
-        const payload: SendEmailPayload = {
-          accountId: body.accountId,
-          to: body.to,
-          cc: body.cc || [],
-          bcc: body.bcc || [],
-          subject: body.subject || '(No subject)',
-          bodyHtml: `<p>${(body.bodyText || '').replace(/\n/g, '<br/>')}</p>`,
-          bodyText: body.bodyText || ''
+        const escapedText = sent.bodyText.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+        const payload = {
+          accountId: sent.accountId,
+          to: sent.to,
+          cc: sent.cc || [],
+          bcc: sent.bcc || [],
+          subject: sent.subject || '(No subject)',
+          bodyHtml: `<p>${escapedText.replace(/\n/g, '<br/>')}</p>`,
+          bodyText: sent.bodyText
         }
         const result = await this.syncManager.sendEmail(payload)
         this.broadcastDataUpdated()
