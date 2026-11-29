@@ -35,6 +35,7 @@ import {
 } from 'lucide-react'
 import { useAppStore } from '../store/useAppStore'
 import { usePaneZoom } from '../hooks/usePaneZoom'
+import { useInstantRowHover } from '../hooks/useInstantRowHover'
 import { getDateGroupLabel } from '../utils/dateGroups'
 import { isMac } from '../utils/platform'
 import { buildReplyComposerState } from '../utils/replyHelper'
@@ -246,6 +247,16 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
   useEffect(() => {
     setVisibleThreadIds(visibleThreadIds)
   }, [visibleThreadIds, setVisibleThreadIds])
+
+  const hoverLayoutKey = useMemo(
+    () => `${listDensity}:${visibleThreadIds.join(',')}`,
+    [listDensity, visibleThreadIds]
+  )
+  const {
+    hoveredThreadId,
+    containerProps: listHoverContainerProps,
+    getRowHoverProps
+  } = useInstantRowHover(hoverLayoutKey)
 
   useEffect(() => {
     if (!selectedThreadId) return
@@ -1222,7 +1233,10 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
         </div>
       ) : (
         /* Normal Thread List */
-        <div className="flex-1 overflow-y-auto px-2 py-2">
+        <div
+          className="flex-1 overflow-y-auto px-2 py-2"
+          {...listHoverContainerProps}
+        >
           {sortedThreads.length === 0 ? (
             <div className="mt-16 px-6 text-center">
               <p className="text-[13px] font-medium" style={{ color: 'var(--text-secondary)' }}>
@@ -1265,6 +1279,7 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
                   {items.map((t) => {
                     const isSelected = selectedThreadId === t.id
                     const isChecked = checkedThreadIds.includes(t.id)
+                    const isHovered = hoveredThreadId === t.id
                     const aiMeta = threadAiMeta[t.id]
                     const hasPreDraft = preDraftThreadIds.has(t.id)
                     const showUrgency = Boolean(aiMeta && aiMeta.urgency >= 2)
@@ -1316,6 +1331,7 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
                         role="listitem"
                         aria-current={isSelected ? 'true' : undefined}
                         draggable
+                        {...getRowHoverProps(t.id)}
                         onDragStart={(e) => {
                           const dragIds =
                             checkedSet.has(t.id) && checkedThreadIds.length > 0 ? checkedThreadIds : [t.id]
@@ -1701,7 +1717,11 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
 
                         {/* Hover Actions (Archive leftmost for safe mouse sweep; Delete far right) */}
                         <div
-                          className={`absolute right-2 hidden items-center gap-0.5 rounded-xl border px-1 shadow-lg group-hover:flex ${
+                          onClick={(e) => e.stopPropagation()}
+                          onDoubleClick={(e) => e.stopPropagation()}
+                          className={`absolute right-2 items-center gap-0.5 rounded-xl border px-1 shadow-lg ${
+                            isHovered ? 'flex' : 'hidden group-hover:flex'
+                          } ${
                             listDensity === 'compact' ? 'top-1/2 -translate-y-1/2 py-0.5' : 'top-2 py-1'
                           }`}
                           style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-strong)' }}

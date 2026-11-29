@@ -45,6 +45,7 @@ import { TriageView } from '../TriageView'
 import { SubscriptionsView } from '../SubscriptionsView'
 import { AssistantView } from '../AssistantView'
 import { buildReplyComposerState } from '../../utils/replyHelper'
+import { useInstantRowHover } from '../../hooks/useInstantRowHover'
 import appIcon from '../../assets/icon.png'
 import type { InboxCategory, MailboxId, Message, ThreadAISummary } from '../../../../shared/types'
 
@@ -146,6 +147,13 @@ export const GmailShell: React.FC<{
   useEffect(() => {
     setVisibleThreadIds(visibleThreadIds)
   }, [visibleThreadIds, setVisibleThreadIds])
+
+  const hoverLayoutKey = useMemo(() => visibleThreadIds.join(','), [visibleThreadIds])
+  const {
+    hoveredThreadId,
+    containerProps: listHoverContainerProps,
+    getRowHoverProps
+  } = useInstantRowHover(hoverLayoutKey)
 
   useEffect(() => {
     setSummary(null)
@@ -1165,7 +1173,7 @@ export const GmailShell: React.FC<{
                   )}
 
                   {/* Dense Single-Row Gmail Message List */}
-                  <div className="flex-1 overflow-y-auto">
+                  <div className="flex-1 overflow-y-auto" {...listHoverContainerProps}>
                     {threads.length === 0 ? (
                       <div className="p-12 text-center text-[13.5px]" style={{ color: g.textMuted }}>
                         No conversations in {activeFolderName || activeMailbox}.
@@ -1204,9 +1212,12 @@ export const GmailShell: React.FC<{
                         const unread = !t.isRead
                         const checked = checkedThreadIds.includes(t.id)
                         const isSelected = splitPane && selectedThreadId === t.id
+                        const isHovered = hoveredThreadId === t.id
                         return (
                           <div
                             key={t.id}
+                            data-thread-id={t.id}
+                            {...getRowHoverProps(t.id)}
                             onClick={() => void selectThread(t.id)}
                             onDoubleClick={(e) => {
                               e.stopPropagation()
@@ -1297,7 +1308,11 @@ export const GmailShell: React.FC<{
 
                             {/* Right: Timestamp OR Hover Quick Actions */}
                             <div className="flex shrink-0 items-center justify-end pl-2">
-                              <div className="hidden items-center gap-0.5 group-hover:flex">
+                              <div
+                                onClick={(e) => e.stopPropagation()}
+                                onDoubleClick={(e) => e.stopPropagation()}
+                                className={`items-center gap-0.5 ${isHovered ? 'flex' : 'hidden group-hover:flex'}`}
+                              >
                                 <button
                                   onClick={(e) => {
                                     e.stopPropagation()
@@ -1344,7 +1359,7 @@ export const GmailShell: React.FC<{
                                 </button>
                               </div>
                               <span
-                                className="min-w-[58px] text-right text-[12px] group-hover:hidden"
+                                className={`min-w-[58px] text-right text-[12px] ${isHovered ? 'hidden' : 'group-hover:hidden'}`}
                                 style={{
                                   fontWeight: unread ? 700 : 400,
                                   color: unread ? g.text : g.textMuted
