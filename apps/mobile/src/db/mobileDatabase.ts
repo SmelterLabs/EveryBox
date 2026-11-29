@@ -1,3 +1,4 @@
+import * as Crypto from 'expo-crypto'
 import * as SQLite from 'expo-sqlite'
 import type {
   Account,
@@ -7,6 +8,8 @@ import type {
   ThemeId
 } from '@everybox/shared'
 import type { MobileCalendarItem, MobileThreadItem } from '../data/demoData'
+import { getSecret, setSecret } from '../../modules/everybox-mail-native/src'
+import { openEncryptedDatabase } from './encryptedOpen'
 
 export interface StoredAccount extends Account {
   username?: string
@@ -87,20 +90,35 @@ export interface StoredThreadRecord {
   trackersBlocked: number
 }
 
-const DB_NAME = 'everybox.sqlite'
+// Older builds kept an unencrypted database under this name; it is migrated once and then deleted
+const LEGACY_DB_NAME = 'everybox.sqlite'
+const DB_NAME = 'everybox-encrypted.sqlite'
 const CURRENT_SCHEMA_VERSION = 3
 
 let dbInstance: SQLite.SQLiteDatabase | null = null
+let opening: Promise<void> | null = null
+
+// Opens the encrypted database once per launch; every other function here needs it to have finished
+export function openMobileDb(): Promise<void> {
+  opening ??= openEncryptedDatabase({
+    vault: { getSecret, setSecret },
+    randomHex: () => Array.from(Crypto.getRandomBytes(32), (b) => b.toString(16).padStart(2, '0')).join(''),
+    open: () => SQLite.openDatabaseSync(DB_NAME),
+    legacyPath: `${SQLite.defaultDatabaseDirectory}/${LEGACY_DB_NAME}`,
+    removeLegacy: () => SQLite.deleteDatabaseSync(LEGACY_DB_NAME)
+  }).then((db) => {
+    db.execSync('PRAGMA journal_mode = WAL;')
+    db.execSync('PRAGMA foreign_keys = ON;')
+    db.execSync('PRAGMA busy_timeout = 5000;')
+    runMigrations(db)
+    dbInstance = db
+  })
+  return opening
+}
 
 export function getMobileDb(): SQLite.SQLiteDatabase {
-  if (dbInstance) return dbInstance
-  const db = SQLite.openDatabaseSync(DB_NAME)
-  db.execSync('PRAGMA journal_mode = WAL;')
-  db.execSync('PRAGMA foreign_keys = ON;')
-  db.execSync('PRAGMA busy_timeout = 5000;')
-  runMigrations(db)
-  dbInstance = db
-  return db
+  if (!dbInstance) throw new Error('The mail database is not open.')
+  return dbInstance
 }
 
 function runMigrations(db: SQLite.SQLiteDatabase): void {

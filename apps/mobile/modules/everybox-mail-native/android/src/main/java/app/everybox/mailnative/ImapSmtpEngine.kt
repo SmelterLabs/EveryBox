@@ -255,31 +255,29 @@ internal class ImapSmtpEngine {
         "unread" -> msg.setFlag(Flags.Flag.SEEN, false)
         "star" -> msg.setFlag(Flags.Flag.FLAGGED, true)
         "unstar" -> msg.setFlag(Flags.Flag.FLAGGED, false)
-        "archive" -> {
-          val destPath = targetFolderPath?.takeIf { it.isNotBlank() }
-          if (destPath != null && destPath != folderPath) {
-            val dest = store.getFolder(destPath)
-            if (dest.exists()) {
-              folder.copyMessages(arrayOf(msg), dest)
-            }
+        "archive", "trash" -> {
+          // Never flag or expunge anything unless the message has a real folder to go to
+          val destPath = targetFolderPath?.takeIf { it.isNotBlank() && it != folderPath }
+            ?: return mapOf("ok" to false, "error" to "No $action folder on this account")
+          val dest = store.getFolder(destPath)
+          if (!dest.exists()) {
+            return mapOf("ok" to false, "error" to "Folder not found: $destPath")
           }
-          msg.setFlag(Flags.Flag.DELETED, true)
-          folder.expunge()
-        }
-        "trash" -> {
-          val destPath = targetFolderPath?.takeIf { it.isNotBlank() }
-          if (destPath != null && destPath != folderPath) {
-            val dest = store.getFolder(destPath)
-            if (dest.exists()) {
-              folder.copyMessages(arrayOf(msg), dest)
-            }
+          val imapStore = store as IMAPStore
+          val imapFolder = folder as IMAPFolder
+          if (imapStore.hasCapability("MOVE")) {
+            imapFolder.moveMessages(arrayOf(msg), dest)
+          } else {
+            imapFolder.copyMessages(arrayOf(msg), dest)
+            msg.setFlag(Flags.Flag.DELETED, true)
+            // UID EXPUNGE removes only this message; without UIDPLUS it stays flagged rather than
+            // expunging other messages in the folder
+            if (imapStore.hasCapability("UIDPLUS")) imapFolder.expunge(arrayOf(msg))
           }
-          msg.setFlag(Flags.Flag.DELETED, true)
-          folder.expunge()
         }
         "delete" -> {
           msg.setFlag(Flags.Flag.DELETED, true)
-          folder.expunge()
+          if ((store as IMAPStore).hasCapability("UIDPLUS")) (folder as IMAPFolder).expunge(arrayOf(msg))
         }
         else -> return mapOf("ok" to false, "error" to "Unsupported action: $action")
       }
@@ -287,7 +285,7 @@ internal class ImapSmtpEngine {
       return mapOf("ok" to true)
     } finally {
       if (folder?.isOpen == true) {
-        try { folder.close(true) } catch (_: Throwable) {}
+        try { folder.close(false) } catch (_: Throwable) {}
       }
       try { store?.close() } catch (_: Throwable) {}
     }

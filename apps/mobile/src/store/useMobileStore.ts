@@ -39,6 +39,7 @@ import {
   loadCalendarEventsForUi,
   loadSavedPreferences,
   loadThreadsForUi,
+  openMobileDb,
   setKvSetting,
   upsertAccount,
   upsertCalendarFeed,
@@ -102,7 +103,7 @@ interface MobileAppState {
   isSyncing: boolean
   toast: UndoToastState | null
 
-  initApp: () => void
+  initApp: () => Promise<void>
   reloadFromDb: () => void
   enterDemoMode: () => void
   exitDemoMode: () => void
@@ -201,10 +202,11 @@ export const useMobileStore = create<MobileAppState>((set, get) => ({
   isSyncing: false,
   toast: null,
 
-  initApp: () => {
+  initApp: async () => {
     if (get().initialized) return
     void ensureNotificationChannels()
     try {
+      await openMobileDb()
       const prefs = loadSavedPreferences()
       const bgPref = getKvSetting('backgroundSyncEnabled')
       const bgEnabled = bgPref === null ? true : bgPref === '1'
@@ -248,8 +250,9 @@ export const useMobileStore = create<MobileAppState>((set, get) => ({
           calendarFeeds: feeds
         })
       }
-    } catch {
+    } catch (err) {
       set({ initialized: true })
+      get().showToast(err instanceof Error ? err.message : 'Mail storage could not be opened.', undefined, 8000)
     }
   },
 
@@ -665,7 +668,8 @@ export const useMobileStore = create<MobileAppState>((set, get) => ({
       scheduleBackgroundFlush(sendKey, 5000, () => {
         enqueueSendEmail({
           accountId: prev.accountId,
-          to: [prev.latestFrom.email],
+          // The sender of the newest message on screen, not whoever the thread summary names
+          to: [[...prev.messages].reverse().find((m) => !m.isSelf)?.fromEmail || prev.latestFrom.email],
           subject: prev.subject.toLowerCase().startsWith('re:')
             ? prev.subject
             : `Re: ${prev.subject}`,

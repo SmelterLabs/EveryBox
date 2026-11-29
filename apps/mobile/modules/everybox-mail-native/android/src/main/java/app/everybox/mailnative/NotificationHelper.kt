@@ -1,6 +1,7 @@
 package app.everybox.mailnative
 
 import android.Manifest
+import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -33,6 +34,7 @@ internal class NotificationHelper(context: Context) {
       NotificationManager.IMPORTANCE_HIGH
     ).apply {
       description = "Verification codes with 1-tap copy"
+      lockscreenVisibility = Notification.VISIBILITY_PRIVATE
     }
 
     val updates = NotificationChannel(
@@ -85,12 +87,19 @@ internal class NotificationHelper(context: Context) {
     }
 
     val title = if (!signInCode.isNullOrBlank()) {
-      "$senderName · Code $signInCode"
+      "$senderName · Sign-in code"
     } else {
       senderName
     }
 
-    val body = if (snippet.isNotBlank()) "$subject — $snippet" else subject
+    val message = if (snippet.isNotBlank()) "$subject — $snippet" else subject
+    val body = if (!signInCode.isNullOrBlank()) "Code $signInCode\n$message" else message
+
+    // The lock screen shows only this redacted version; the code and the mail text need an unlocked device
+    val publicVersion = NotificationCompat.Builder(appContext, channelId)
+      .setSmallIcon(android.R.drawable.ic_dialog_email)
+      .setContentTitle(if (!signInCode.isNullOrBlank()) "New sign-in code" else "New email")
+      .build()
 
     val builder = NotificationCompat.Builder(appContext, channelId)
       .setSmallIcon(android.R.drawable.ic_dialog_email)
@@ -99,6 +108,8 @@ internal class NotificationHelper(context: Context) {
       .setSubText(accountName)
       .setStyle(NotificationCompat.BigTextStyle().bigText(body))
       .setAutoCancel(true)
+      .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+      .setPublicVersion(publicVersion)
       .setPriority(
         if (channelId == CHANNEL_UPDATES) NotificationCompat.PRIORITY_LOW
         else NotificationCompat.PRIORITY_HIGH
@@ -122,7 +133,7 @@ internal class NotificationHelper(context: Context) {
       )
       builder.addAction(
         android.R.drawable.ic_menu_edit,
-        "Copy $signInCode",
+        "Copy code",
         copyPi
       )
     }
