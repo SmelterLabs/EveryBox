@@ -490,9 +490,7 @@ export default function ThreadReaderScreen() {
                   router.push({
                     pathname: '/compose',
                     params: {
-                      accountId: thread.accountId,
-                      to: thread.latestFrom.email,
-                      toName: thread.latestFrom.name,
+                      threadId: thread.id,
                       subject: `Re: ${thread.subject}`,
                       body: draftText,
                       mode: 'Reply'
@@ -551,9 +549,7 @@ export default function ThreadReaderScreen() {
             router.push({
               pathname: '/compose',
               params: {
-                accountId: thread.accountId,
-                to: thread.latestFrom.email,
-                toName: thread.latestFrom.name,
+                threadId: thread.id,
                 subject: `Re: ${thread.subject}`,
                 mode: 'Reply All'
               }
@@ -570,7 +566,7 @@ export default function ThreadReaderScreen() {
             router.push({
               pathname: '/compose',
               params: {
-                accountId: thread.accountId,
+                threadId: thread.id,
                 subject: `Fwd: ${thread.subject}`,
                 mode: 'Forward'
               }

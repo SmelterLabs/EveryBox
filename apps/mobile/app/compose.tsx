@@ -41,10 +41,12 @@ const TONE_REWRITES: Record<ToneKey, string> = {
 }
 
 export default function ComposerScreen() {
+  // Any app, web page or email can open this screen with these params, so none of them may pick
+  // the sending account or a recipient the user did not see: a reply names its thread, and the
+  // account and recipient come from that thread.
   const params = useLocalSearchParams<{
-    accountId?: string
+    threadId?: string
     to?: string
-    toName?: string
     subject?: string
     body?: string
     mode?: string
@@ -62,14 +64,17 @@ export default function ComposerScreen() {
 
   const theme = getThemeTokens(themeId)
 
+  const replyThread = useMobileStore((s) => s.threads.find((t) => t.id === params.threadId))
   const initialAccId =
-    params.accountId ||
+    replyThread?.accountId ||
     (focusAccountId !== 'all' ? focusAccountId : accounts[0]?.id) ||
     'acc-work'
 
   const [accountId, setAccountId] = useState(initialAccId)
   const [fromSheetOpen, setFromSheetOpen] = useState(false)
-  const [toInput, setToInput] = useState(params.toName || params.to || '')
+  const [toInput, setToInput] = useState(
+    replyThread ? (params.mode === 'Forward' ? '' : replyThread.latestFrom.email) : params.to || ''
+  )
   const [subject, setSubject] = useState(params.subject || '')
   const [body, setBody] = useState(params.body || '')
   const [activeTone, setActiveTone] = useState<ToneKey | null>(null)
@@ -77,7 +82,11 @@ export default function ComposerScreen() {
   const [scheduled, setScheduled] = useState(false)
 
   const activeAccount = accounts.find((a) => a.id === accountId) || accounts[0]
-  const modeLabel = params.mode || 'New Message'
+  const modeLabel =
+    replyThread && (params.mode === 'Reply' || params.mode === 'Reply All' || params.mode === 'Forward')
+      ? params.mode
+      : 'New Message'
+  const filledByLink = !replyThread && Boolean(params.to || params.subject || params.body)
 
   const handleTone = async (tone: ToneKey) => {
     void Haptics.selectionAsync()
@@ -181,6 +190,17 @@ export default function ComposerScreen() {
           </Pressable>
         </View>
       </View>
+
+      {filledByLink && (
+        <Text
+          style={[
+            styles.linkNotice,
+            { color: theme.textSecondary, borderBottomColor: theme.borderSubtle }
+          ]}
+        >
+          Filled in from a link. Check who this goes to and what it says before you send it.
+        </Text>
+      )}
 
       {/* From Account Switcher */}
       <View
@@ -453,6 +473,12 @@ const styles = StyleSheet.create({
   fromName: { fontSize: 13.5, fontWeight: '700' },
   fromEmail: { fontSize: 12.5, flex: 1 },
   toInput: { flex: 1, fontSize: 14.5, paddingVertical: 8 },
+  linkNotice: {
+    fontSize: 12.5,
+    paddingHorizontal: 16,
+    paddingVertical: 8,
+    borderBottomWidth: StyleSheet.hairlineWidth
+  },
   subjectRow: { paddingHorizontal: 14, paddingVertical: 10, borderBottomWidth: 1 },
   subjectInput: { fontSize: 16, fontWeight: '700' },
   scheduleBanner: {

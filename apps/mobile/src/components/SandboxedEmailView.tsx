@@ -1,36 +1,14 @@
 import React, { useMemo, useState } from 'react'
 import { Linking, Pressable, StyleSheet, Text, View } from 'react-native'
 import { WebView } from 'react-native-webview'
+import * as Crypto from 'expo-crypto'
 import { Eye, Shield } from 'lucide-react-native'
 import { getThemeTokens, type ThemeId } from '@everybox/shared'
+import { buildEmailDocument, linkToOpen } from './emailDocument'
 
 interface SandboxedEmailViewProps {
   html: string
   themeId: ThemeId
-}
-
-function sanitizeEmailHtml(rawHtml: string, allowRemoteImages: boolean): {
-  html: string
-  hadBlockedImages: boolean
-} {
-  let hadBlockedImages = false
-  let clean = rawHtml
-    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '')
-    .replace(/<iframe\b[^>]*>[\s\S]*?<\/iframe>/gi, '')
-    .replace(/<object\b[^>]*>[\s\S]*?<\/object>/gi, '')
-    .replace(/<embed\b[^>]*>/gi, '')
-    .replace(/<form\b[^>]*>[\s\S]*?<\/form>/gi, '')
-    .replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
-    .replace(/javascript\s*:/gi, 'blocked:')
-
-  if (!allowRemoteImages) {
-    clean = clean.replace(/<img\b([^>]*?)src\s*=\s*(["'])(https?:\/\/[^"']+)\2([^>]*)>/gi, () => {
-      hadBlockedImages = true
-      return ''
-    })
-  }
-
-  return { html: clean, hadBlockedImages }
 }
 
 export const SandboxedEmailView: React.FC<SandboxedEmailViewProps> = ({ html, themeId }) => {
@@ -38,59 +16,10 @@ export const SandboxedEmailView: React.FC<SandboxedEmailViewProps> = ({ html, th
   const [allowImages, setAllowImages] = useState(false)
   const [height, setHeight] = useState(140)
 
-  const { documentHtml, hadBlockedImages } = useMemo(() => {
-    const { html: sanitized, hadBlockedImages: blocked } = sanitizeEmailHtml(html, allowImages)
-    const imgSrc = allowImages ? 'data: cid: https: http:' : 'data: cid:'
-    const doc = `<!doctype html>
-<html>
-<head>
-<meta charset="utf-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=2.0" />
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src ${imgSrc}; font-src data:;" />
-<style>
-  html, body {
-    margin: 0;
-    padding: 0;
-    background: transparent;
-    color: ${theme.textPrimary};
-    font-family: -apple-system, Roboto, "Segoe UI", sans-serif;
-    font-size: 15px;
-    line-height: 1.55;
-    word-wrap: break-word;
-    overflow-wrap: break-word;
-  }
-  a { color: ${theme.accentText}; text-decoration: underline; }
-  img { max-width: 100%; height: auto; border-radius: 6px; }
-  table { max-width: 100% !important; width: auto !important; }
-  pre, code { white-space: pre-wrap; font-family: monospace; font-size: 13px; }
-  blockquote {
-    margin: 8px 0;
-    padding-left: 10px;
-    border-left: 2px solid ${theme.borderStrong};
-    color: ${theme.textSecondary};
-  }
-</style>
-</head>
-<body>
-<div id="eb-root">${sanitized}</div>
-</body>
-</html>`
-    return { documentHtml: doc, hadBlockedImages: blocked }
-  }, [html, allowImages, theme])
-
-  const heightScript = `
-    (function() {
-      function sendHeight() {
-        var el = document.getElementById('eb-root');
-        var h = Math.max(el ? el.scrollHeight : 0, document.body.scrollHeight, 60);
-        window.ReactNativeWebView && window.ReactNativeWebView.postMessage(String(h));
-      }
-      sendHeight();
-      setTimeout(sendHeight, 250);
-      setTimeout(sendHeight, 800);
-    })();
-    true;
-  `
+  const { documentHtml, hadBlockedImages } = useMemo(
+    () => buildEmailDocument(html, { allowRemoteImages: allowImages, nonce: Crypto.randomUUID(), theme }),
+    [html, allowImages, theme]
+  )
 
   return (
     <View style={styles.wrap}>
@@ -118,29 +47,29 @@ export const SandboxedEmailView: React.FC<SandboxedEmailViewProps> = ({ html, th
       )}
 
       <WebView
-        originWhitelist={['about:blank', 'data:*']}
+        // Every URL must reach onShouldStartLoadWithRequest below. Any URL outside this list is
+        // opened in another app by react-native-webview itself, with no tap, before the handler runs.
+        originWhitelist={['*']}
         source={{ html: documentHtml }}
         style={[styles.webview, { height }]}
         scrollEnabled={false}
         showsVerticalScrollIndicator={false}
         showsHorizontalScrollIndicator={false}
+        // Only the document's own nonce script runs; it reports the height and hands over taps.
         javaScriptEnabled
-        injectedJavaScript={heightScript}
+        setSupportMultipleWindows={false}
         onMessage={(e) => {
-          const parsed = Number.parseInt(e.nativeEvent.data, 10)
-          if (Number.isFinite(parsed) && parsed > 40) {
-            setHeight(Math.min(parsed + 16, 4000))
+          const message: { height?: number; link?: string } = JSON.parse(e.nativeEvent.data)
+          if (typeof message.link === 'string') {
+            const url = linkToOpen(message.link)
+            if (url) void Linking.openURL(url)
+          } else if (typeof message.height === 'number' && message.height > 40) {
+            setHeight(Math.min(message.height + 16, 4000))
           }
         }}
-        onShouldStartLoadWithRequest={(req) => {
-          if (req.url === 'about:blank' || req.url.startsWith('data:')) {
-            return true
-          }
-          if (req.url.startsWith('http://') || req.url.startsWith('https://') || req.url.startsWith('mailto:')) {
-            void Linking.openURL(req.url)
-          }
-          return false
-        }}
+        // The reader never leaves the document it was given. Android loads that document without
+        // asking, so nothing here is allowed except a blank page.
+        onShouldStartLoadWithRequest={(req) => req.url === 'about:blank'}
       />
     </View>
   )
