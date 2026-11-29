@@ -481,7 +481,7 @@ export async function sendImapSmtpMessage(
   })
 
   const mailOpts = {
-    from: `"${account.name}" <${account.email}>`,
+    from: { name: account.name, address: account.email },
     to: payload.to.join(', '),
     cc: payload.cc?.length ? payload.cc.join(', ') : undefined,
     bcc: payload.bcc?.length ? payload.bcc.join(', ') : undefined,
@@ -724,40 +724,20 @@ export async function fetchImapAttachment(
       return byName ? byName.path : null
     }
 
-    const candidatePaths = Array.from(
-      new Set(
-        [
-          findPath(opts.folderRole, opts.folderName),
-          'INBOX',
-          findPath('archive'),
-          findPath('sent'),
-          findPath('trash')
-        ].filter((p): p is string => Boolean(p))
-      )
-    )
-
-    const targetLower = (opts.filename || '').toLowerCase()
-    for (const mbPath of candidatePaths) {
-      let lock: Awaited<ReturnType<typeof client.getMailboxLock>> | null = null
-      try {
-        lock = await client.getMailboxLock(mbPath)
-        const fetched = await client.fetchOne(String(opts.uid), { source: true }, { uid: true })
-        if (!fetched || !fetched.source) continue
-        const parsed = await simpleParser(fetched.source)
-        const atts = parsed.attachments || []
-        const exact = atts.find((a) => (a.filename || '').toLowerCase() === targetLower)
-        const fallback = atts.find((a) => a.contentDisposition !== 'inline') || atts[0]
-        const hit = exact || fallback
-        if (hit && hit.content && hit.content.length > 0) {
-          return hit.content
-        }
-      } catch {
-        // try next candidate mailbox
-      } finally {
-        lock?.release()
-      }
+    // UIDs are numbered per folder, so only the message's own folder is asked, and only an
+    // attachment with the listed name is returned; anything else is a different file.
+    const mbPath = findPath(opts.folderRole, opts.folderName)
+    if (!mbPath) return null
+    const lock = await client.getMailboxLock(mbPath)
+    try {
+      const fetched = await client.fetchOne(String(opts.uid), { source: true }, { uid: true })
+      if (!fetched || !fetched.source) return null
+      const targetLower = (opts.filename || '').toLowerCase()
+      const hit = (await simpleParser(fetched.source)).attachments.find((a) => (a.filename || '').toLowerCase() === targetLower)
+      return hit && hit.content.length > 0 ? hit.content : null
+    } finally {
+      lock.release()
     }
-    return null
   } finally {
     await closeImapClient(client)
   }

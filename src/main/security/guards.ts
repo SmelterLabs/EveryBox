@@ -1,3 +1,4 @@
+import { win32 } from 'path'
 import type { AutopilotAction, AutopilotCondition, AutopilotRule } from '../../shared/types'
 
 // Checks for values the page sends to main-process handlers. Each runs once where the
@@ -6,6 +7,24 @@ import type { AutopilotAction, AutopilotCondition, AutopilotRule } from '../../s
 // Windows PowerShell by absolute path, so a powershell.exe planted earlier on PATH or in
 // the working folder is never started instead.
 export const POWERSHELL_EXE = `${process.env.SystemRoot || 'C:\\Windows'}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe`
+export const WHERE_EXE = `${process.env.SystemRoot || 'C:\\Windows'}\\System32\\where.exe`
+export const TASKKILL_EXE = `${process.env.SystemRoot || 'C:\\Windows'}\\System32\\taskkill.exe`
+
+// Picks the AI command-line tool to start from `where.exe` output. where.exe lists the working
+// folder first, so a copy there or in the app's own folder (a file downloaded next to a
+// portable build) is skipped. A real .exe wins over an npm .cmd launcher.
+export function pickCliCandidate(whereOutput: string, ignoredDirs: string[]): { executable: string; isCmdShim: boolean } | undefined {
+  const folder = (p: string): string => p.replace(/[\\/]+$/, '').toLowerCase()
+  const ignored = ignoredDirs.map(folder)
+  const candidates = whereOutput
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((c) => c && !ignored.includes(folder(win32.dirname(c))))
+  const exe = candidates.find((c) => /\.exe$/i.test(c))
+  if (exe) return { executable: exe, isCmdShim: false }
+  const shim = candidates.find((c) => /\.(cmd|bat)$/i.test(c))
+  return shim ? { executable: shim, isCmdShim: true } : undefined
+}
 
 // "Detect local AI" may only probe this computer or an address already saved in Settings,
 // so the page cannot use it to reach other machines on the network.

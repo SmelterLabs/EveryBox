@@ -271,9 +271,7 @@ export const SettingsModal: React.FC = () => {
             }
           : undefined
       )
-      void window.glassmail.getMcpConfig().then((cfg) =>
-        setMcpConfigJson(JSON.stringify({ mcpServers: { everybox: cfg } }, null, 2))
-      )
+      void window.glassmail.getMcpConfig().then(setMcpConfigJson)
     }
     wasOpenRef.current = settingsOpen
   }, [settingsOpen, settingsInitialTab, settings, runLocalAIDetection])
@@ -2931,7 +2929,7 @@ export const SettingsModal: React.FC = () => {
                     </span>
                     <button
                       onClick={() => {
-                        void window.glassmail.copyText(mcpConfigJson, 'Copied MCP config JSON')
+                        void window.glassmail.copyMcpConfig()
                         showToast('Copied MCP configuration')
                       }}
                       className="inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-[11.5px] font-medium"

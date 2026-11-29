@@ -1,13 +1,13 @@
-import { execFile, execFileSync, spawn } from 'child_process'
+import { execFile, spawn, spawnSync } from 'child_process'
 import { randomUUID } from 'crypto'
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'fs'
 import { homedir, tmpdir } from 'os'
-import { join } from 'path'
+import { dirname, join } from 'path'
 import { promisify } from 'util'
 import type { AISettings, DiscoveredModel, LocalAIStatus } from '../../shared/types'
 import type { SecretStore } from '../security/secrets'
 import type { AIImageInput } from './images'
-import { POWERSHELL_EXE } from '../security/guards'
+import { POWERSHELL_EXE, TASKKILL_EXE, WHERE_EXE, pickCliCandidate } from '../security/guards'
 
 const execFileAsync = promisify(execFile)
 const SAFE_CLI_MODEL_RE = /^[a-zA-Z0-9._:/-]{1,100}$/
@@ -52,24 +52,19 @@ function createIsolatedCliWorkdir(): { dir: string; emptyMcpConfig: string; clea
   }
 }
 
+// Folders a command-line tool is never started from: the working folder (where.exe and a bare
+// name both look there first) and the app's own folder.
+const untrustedCliDirs = (): string[] => [process.cwd(), dirname(process.execPath)]
+
 function resolveCliBinary(cmd: string): { executable: string; isCmdShim: boolean } {
   if (process.platform !== 'win32') {
     return { executable: cmd, isCmdShim: false }
   }
-  try {
-    const out = execFileSync('where.exe', [cmd], { encoding: 'utf8', windowsHide: true, timeout: 3000 })
-    const candidates = out
-      .split(/\r?\n/)
-      .map((l) => l.trim())
-      .filter(Boolean)
-    const exe = candidates.find((c) => /\.exe$/i.test(c))
-    if (exe) return { executable: exe, isCmdShim: false }
-    const shim = candidates.find((c) => /\.(cmd|bat)$/i.test(c))
-    if (shim) return { executable: shim, isCmdShim: true }
-  } catch {
-    // fall through
-  }
-  return { executable: cmd, isCmdShim: false }
+  // nosemgrep: javascript.lang.security.detect-child-process.detect-child-process -- fixed absolute path to where.exe, not user input
+  const out = spawnSync(WHERE_EXE, [cmd], { encoding: 'utf8', windowsHide: true, timeout: 3000 }).stdout || ''
+  const found = pickCliCandidate(out, untrustedCliDirs())
+  if (!found) throw new Error(`${cmd} was not found on PATH.`)
+  return found
 }
 
 function spawnWithStdin(
@@ -97,15 +92,25 @@ function spawnWithStdin(
     let stdout = ''
     let stderr = ''
     let settled = false
-    const timer = setTimeout(() => {
+    // Through a .cmd launcher the CLI is a child of cmd.exe, so on Windows the whole process
+    // tree is ended; ending only `child` would leave the CLI running.
+    const stop = (reason: string): void => {
       if (settled) return
       settled = true
-      child.kill()
-      reject(new Error(`${cmd} timed out after ${Math.round(timeoutMs / 1000)}s`))
-    }, timeoutMs)
+      clearTimeout(timer)
+      if (process.platform === 'win32' && child.pid) {
+        // nosemgrep: javascript.lang.security.detect-child-process.detect-child-process -- fixed absolute path to taskkill.exe, not user input
+        execFile(TASKKILL_EXE, ['/T', '/F', '/PID', String(child.pid)], { windowsHide: true }, () => undefined)
+      } else {
+        child.kill()
+      }
+      reject(new Error(`${cmd} ${reason}`))
+    }
+    const timer = setTimeout(() => stop(`timed out after ${Math.round(timeoutMs / 1000)}s`), timeoutMs)
 
     child.stdout.on('data', (chunk) => {
       stdout += String(chunk)
+      if (stdout.length > 10 * 1024 * 1024) stop('returned more than 10 MB of output')
     })
     child.stderr.on('data', (chunk) => {
       stderr += String(chunk)
@@ -284,9 +289,13 @@ async function detectGpuName(): Promise<string | null> {
 }
 
 async function hasExecutableOnPath(cmd: string): Promise<boolean> {
+  if (process.platform === 'win32') {
+    // nosemgrep: javascript.lang.security.detect-child-process.detect-child-process -- fixed absolute path to where.exe, not user input
+    const { stdout } = await execFileAsync(WHERE_EXE, [cmd], { timeout: 1500, windowsHide: true }).catch(() => ({ stdout: '' }))
+    return pickCliCandidate(stdout, untrustedCliDirs()) !== undefined
+  }
   try {
-    const checker = process.platform === 'win32' ? 'where' : 'which'
-    await execFileAsync(checker, [cmd], { timeout: 1500, windowsHide: true })
+    await execFileAsync('which', [cmd], { timeout: 1500, windowsHide: true })
     return true
   } catch {
     return false
@@ -479,10 +488,11 @@ function readClaudeCliTierVersions(): { sonnet: string | null; haiku: string | n
 async function fetchAntigravityCliModels(): Promise<DiscoveredModel[]> {
   try {
     const { executable, isCmdShim } = resolveCliBinary('agy')
+    // A .cmd launcher is refused for drafts too, and its timeout would end only cmd.exe.
+    if (isCmdShim) return []
     const { stdout } = await execFileAsync(executable, ['models'], {
       timeout: 4500,
-      windowsHide: true,
-      shell: isCmdShim
+      windowsHide: true
     })
     const out: DiscoveredModel[] = []
     const seen = new Set<string>()
