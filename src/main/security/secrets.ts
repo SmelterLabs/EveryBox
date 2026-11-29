@@ -20,6 +20,7 @@ export class SecretStore {
   private cache: SecretVault = {}
 
   constructor(userDataDir: string) {
+    // nosemgrep: javascript.lang.security.audit.path-traversal.path-join-resolve-traversal.path-join-resolve-traversal -- the app's own data folder plus a fixed file name
     this.filePath = join(userDataDir, 'secrets.dpapi.json')
     this.load()
   }

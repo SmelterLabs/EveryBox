@@ -120,7 +120,6 @@ export const Sidebar: React.FC<{ width?: number }> = ({ width = 244 }) => {
     openAutopilotWithPrompt,
     openComposer,
     openSettings,
-    openConfirm,
     setShortcutHelpOpen,
     triggerSync,
     markFolderRead,
@@ -362,24 +361,15 @@ export const Sidebar: React.FC<{ width?: number }> = ({ width = 244 }) => {
             label: `Empty ${opts.label}`,
             icon: <Trash2 size={13} />,
             danger: true,
-            onClick: () => {
-              const count = role === 'trash' ? counts.trash : counts.junk
-              openConfirm({
-                title: `Empty ${opts.label}?`,
-                description: count
-                  ? `This will permanently delete ${count} conversation${count === 1 ? '' : 's'} in ${opts.label}. This action cannot be undone.`
-                  : `This will permanently delete all messages in ${opts.label}. This action cannot be undone.`,
-                confirmLabel: `Empty ${opts.label}`,
-                danger: true,
-                onConfirm: async () => {
-                  await window.glassmail.emptyFolder(
-                    role,
-                    opts.accountIds && opts.accountIds.length > 0 ? opts.accountIds : undefined
-                  )
-                  await refreshAll()
-                  showToast(`Emptied ${opts.label}`)
-                }
-              })
+            // The main process asks before anything is deleted
+            onClick: async () => {
+              const res = await window.glassmail.emptyFolder(
+                role,
+                opts.accountIds && opts.accountIds.length > 0 ? opts.accountIds : undefined
+              )
+              if (!res.ok) return
+              await refreshAll()
+              showToast(`Emptied ${opts.label}`)
             }
           }
         )

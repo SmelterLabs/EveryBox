@@ -866,7 +866,8 @@ export const useAppStore = create<AppState>((set, get) => ({
     const removedSet = new Set(threadIds)
     const remainingOrdered = orderedIds.filter((id) => !removedSet.has(id))
     if (activeMailbox === 'trash') {
-      await window.glassmail.deleteThreadsPermanently(threadIds)
+      // Asked about in a native dialog; nothing changes when it is declined
+      if (!(await window.glassmail.deleteThreadsPermanently(threadIds)).ok) return
     } else {
       await window.glassmail.moveThreads(threadIds, 'trash', 'Trash')
     }

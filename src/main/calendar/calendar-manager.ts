@@ -122,8 +122,7 @@ export class CalendarManager {
   }
 
   async deleteEvent(eventId: string): Promise<{ ok: boolean; error?: string }> {
-    const events = this.db.listCalendarEvents(0, Date.now() + 365 * 24 * 3600 * 1000 * 5)
-    const ev = events.find((e) => e.id === eventId)
+    const ev = this.db.getCalendarEventById(eventId)
     if (!ev) return { ok: false, error: 'Event not found.' }
 
     this.db.deleteCalendarEvent(eventId)

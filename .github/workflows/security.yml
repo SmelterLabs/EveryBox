@@ -49,7 +49,7 @@ jobs:
         if: github.event_name != 'pull_request'
         run: |
           pip install --quiet semgrep==1.185.0
-          semgrep scan --config p/default --metrics off src/ packages/ apps/ build/
+          semgrep scan --config p/default --error --metrics off src/ packages/ apps/ build/
 
   dependencies:
     name: production dependency audit (npm audit)

@@ -7,6 +7,7 @@ import { promisify } from 'util'
 import type { AISettings, DiscoveredModel, LocalAIStatus } from '../../shared/types'
 import type { SecretStore } from '../security/secrets'
 import type { AIImageInput } from './images'
+import { POWERSHELL_EXE } from '../security/guards'
 
 const execFileAsync = promisify(execFile)
 const SAFE_CLI_MODEL_RE = /^[a-zA-Z0-9._:/-]{1,100}$/
@@ -214,6 +215,7 @@ function writeTempVisionImages(images: AIImageInput[]): { dir: string; paths: st
   const paths: string[] = []
   images.forEach((img, idx) => {
     const ext = img.mimeType === 'image/jpeg' ? 'jpg' : img.mimeType === 'image/webp' ? 'webp' : img.mimeType === 'image/gif' ? 'gif' : 'png'
+    // nosemgrep: javascript.lang.security.audit.path-traversal.path-join-resolve-traversal.path-join-resolve-traversal -- the app's own temp folder plus a fixed name and one of four fixed extensions
     const p = join(dir, `email-image-${idx + 1}.${ext}`)
     writeFileSync(p, Buffer.from(img.base64, 'base64'))
     paths.push(p)
@@ -254,7 +256,8 @@ async function detectGpuName(): Promise<string | null> {
   try {
     if (process.platform === 'win32') {
       const { stdout } = await execFileAsync(
-        'powershell.exe',
+        // nosemgrep: javascript.lang.security.detect-child-process.detect-child-process -- fixed absolute path to Windows PowerShell, not user input
+        POWERSHELL_EXE,
         [
           '-NoProfile',
           '-Command',

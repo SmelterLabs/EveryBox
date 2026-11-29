@@ -139,6 +139,7 @@ export class GlassmailDB {
 
   // readOnly is for the local agent server: it may only read, and never creates or migrates tables
   constructor(userDataDir: string, opts: { readOnly?: boolean } = {}) {
+    // nosemgrep: javascript.lang.security.audit.path-traversal.path-join-resolve-traversal.path-join-resolve-traversal -- the app's own data folder plus a fixed file name
     this.dbPath = join(userDataDir, 'glassmail.sqlite')
     if (opts.readOnly) {
       this.db = new DatabaseSync(this.dbPath, { readOnly: true })
