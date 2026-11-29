@@ -1,18 +1,20 @@
-import { resolve, sep } from 'path'
+import { sep } from 'path'
+import { fileURLToPath } from 'url'
 
 // Local path named by a file: URL, or null when the URL is not a plain local file.
 // A file: URL with a host (file://server/share/...) is a network share, never the app.
+// Node's own converter does the work because it refuses the shapes that a browser and a
+// path library read differently: encoded slashes or backslashes (which can spell a
+// network path inside the path part) and, on Windows, paths without a drive letter.
 function localFilePath(rawUrl: string): string | null {
   if (!URL.canParse(rawUrl)) return null
   const parsed = new URL(rawUrl)
   if (parsed.protocol !== 'file:' || parsed.host !== '') return null
-  let pathname: string
   try {
-    pathname = decodeURIComponent(parsed.pathname)
+    return fileURLToPath(parsed)
   } catch {
     return null
   }
-  return resolve(pathname.replace(/^\/([A-Za-z]:)/, '$1'))
 }
 
 function samePath(a: string, b: string): boolean {

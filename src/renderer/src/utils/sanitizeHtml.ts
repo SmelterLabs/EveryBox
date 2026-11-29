@@ -22,16 +22,33 @@ const URI_ATTRIBUTES = ['href', 'src', 'background', 'cite', 'poster']
 
 let hooksRegistered = false
 
+// CSS lets any character be written as a backslash escape (`u\72l(` is `url(`), which a
+// text filter cannot see. Resolve every escape first so the filters below read the same
+// text the browser will.
+function decodeCssEscapes(css: string): string {
+  return css.replace(/\\(?:([0-9a-f]{1,6})[ \t\n\r\f]?|([\s\S])|$)/gi, (_match, hex?: string, char?: string) => {
+    if (hex) {
+      const code = parseInt(hex, 16)
+      return code === 0 || code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff) ? '\ufffd' : String.fromCodePoint(code)
+    }
+    return char === undefined || /[\n\r\f]/.test(char) ? '' : char
+  })
+}
+
 function stripDangerousCss(css: string): string {
-  return css
+  return decodeCssEscapes(css)
     // Remove @import rules that can fetch remote stylesheets or exfiltrate data
     .replace(/@import\b[^;]*(?:;|$)/gi, '')
+    // Functions that accept a bare string as an address, bypassing the url() check below
+    .replace(/(?:-webkit-)?image-set\s*\(|(?:-webkit-)?cross-fade\s*\(|\bsrc\s*\(/gi, 'blocked(')
     // Remove legacy/IE expression(), behavior:, -moz-binding
     .replace(/expression\s*\(/gi, 'blocked(')
     .replace(/behavior\s*:/gi, 'blocked:')
     .replace(/-moz-binding\s*:/gi, 'blocked:')
     // Neutralize every CSS url(...) that is not a web or inline-image address
     .replace(new RegExp(String.raw`url\s*\(\s*(?!['"]?\s*${SAFE_CSS_URL})`, 'gi'), 'url(blocked:')
+    // A decoded "<" must not be able to end the <style> element when this is written back
+    .replace(/</g, '\\3c ')
 }
 
 function ensureHooks(): void {
