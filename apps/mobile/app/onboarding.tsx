@@ -1,42 +1,43 @@
-import React from 'react'
-import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native'
+import React, { useState } from 'react'
+import { ActivityIndicator, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native'
 import { useRouter } from 'expo-router'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import * as Haptics from 'expo-haptics'
 import { ArrowRight, Inbox, Lock, Mail, ShieldCheck, Sparkles } from 'lucide-react-native'
 import { getThemeTokens } from '@everybox/shared'
 import { useMobileStore } from '../src/store/useMobileStore'
+import { DEFAULT_GOOGLE_ANDROID_CLIENT_ID } from '../src/sync/oauthClients'
 
 const QUICK_PROVIDERS = [
   {
-    id: 'gmail-imap',
-    title: 'Gmail (App Password)',
-    subtitle: 'Fastest direct APK setup — IMAP/SMTP with 16-char Google App Password'
-  },
-  {
     id: 'gmail-oauth',
-    title: 'Gmail (OAuth 2.0)',
-    subtitle: 'Sign in with Google PKCE for Gmail API + two-way Google Calendar'
+    title: 'Gmail & Google Calendar',
+    subtitle: '1-tap Sign in with Google — syncs your inbox and calendar'
   },
   {
     id: 'microsoft-365',
-    title: 'Microsoft 365 / Outlook.com',
-    subtitle: 'Sign in with Microsoft PKCE for Graph Mail + Calendar'
+    title: 'Outlook & Microsoft 365',
+    subtitle: 'Work or personal Microsoft email & calendar'
   },
   {
     id: 'icloud',
     title: 'Apple iCloud Mail',
-    subtitle: 'Connect with an Apple app-specific password'
+    subtitle: 'Sign in with an Apple app-specific password'
   },
   {
     id: 'fastmail',
     title: 'Fastmail',
-    subtitle: 'IMAP/SMTP with Fastmail app password'
+    subtitle: 'Sign in with a Fastmail app password'
+  },
+  {
+    id: 'gmail-imap',
+    title: 'Gmail (App Password)',
+    subtitle: 'Alternative Gmail login using a 16-letter Google App Password'
   },
   {
     id: 'custom-imap',
-    title: 'Other IMAP / SMTP',
-    subtitle: 'Yahoo, Zoho, Network Solutions, GoDaddy, Namecheap, or custom server'
+    title: 'Other Email Provider',
+    subtitle: 'Yahoo, Zoho, Network Solutions, GoDaddy, Namecheap, or custom email'
   }
 ]
 
@@ -45,7 +46,34 @@ export default function OnboardingScreen() {
   const insets = useSafeAreaInsets()
   const themeId = useMobileStore((s) => s.themeId)
   const enterDemoMode = useMobileStore((s) => s.enterDemoMode)
+  const connectOAuthAccount = useMobileStore((s) => s.connectOAuthAccount)
   const theme = getThemeTokens(themeId)
+
+  const [googleLoading, setGoogleLoading] = useState(false)
+  const [googleError, setGoogleError] = useState<string | null>(null)
+
+  const hasBuiltInGoogle = DEFAULT_GOOGLE_ANDROID_CLIENT_ID.length > 0
+
+  const handleOneTapGoogle = async () => {
+    if (googleLoading) return
+    setGoogleError(null)
+    setGoogleLoading(true)
+    try {
+      await connectOAuthAccount({
+        provider: 'gmail',
+        clientId: DEFAULT_GOOGLE_ANDROID_CLIENT_ID,
+        color: '#3B82F6',
+        icon: 'home'
+      })
+      void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success)
+      router.replace('/(tabs)')
+    } catch (err) {
+      void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error)
+      setGoogleError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setGoogleLoading(false)
+    }
+  }
 
   return (
     <View style={[styles.container, { backgroundColor: theme.bgMain }]}>
@@ -101,7 +129,41 @@ export default function OnboardingScreen() {
           <Text style={[styles.sectionLabel, { color: theme.textPrimary }]}>
             Connect your first account
           </Text>
-          {QUICK_PROVIDERS.map((p) => (
+
+          {hasBuiltInGoogle && (
+            <Pressable
+              disabled={googleLoading}
+              onPress={() => void handleOneTapGoogle()}
+              style={[
+                styles.providerCard,
+                {
+                  backgroundColor: theme.accentBtn,
+                  borderColor: theme.accentBtn,
+                  justifyContent: 'center',
+                  paddingVertical: 15,
+                  opacity: googleLoading ? 0.7 : 1
+                }
+              ]}
+            >
+              {googleLoading ? (
+                <ActivityIndicator color={theme.onPrimary} />
+              ) : (
+                <Text style={[styles.providerTitle, { color: theme.onPrimary, fontSize: 15.5 }]}>
+                  Continue with Google (Gmail + Calendar)
+                </Text>
+              )}
+            </Pressable>
+          )}
+
+          {googleError && (
+            <View style={{ padding: 10, borderRadius: 10, backgroundColor: theme.dangerSoft }}>
+              <Text style={{ color: theme.danger, fontSize: 12.5, fontWeight: '600' }}>
+                {googleError}
+              </Text>
+            </View>
+          )}
+
+          {QUICK_PROVIDERS.filter((p) => !(hasBuiltInGoogle && p.id === 'gmail-oauth')).map((p) => (
             <Pressable
               key={p.id}
               onPress={() => {

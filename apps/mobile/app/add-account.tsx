@@ -32,7 +32,10 @@ import {
   type AccountIconId
 } from '@everybox/shared'
 import { useMobileStore } from '../src/store/useMobileStore'
-import { getOAuthRedirectUri } from '../src/sync/oauthClients'
+import {
+  DEFAULT_GOOGLE_ANDROID_CLIENT_ID,
+  getOAuthRedirectUri
+} from '../src/sync/oauthClients'
 import { AccountBadge } from '../src/components/AccountBadge'
 
 const ACCOUNT_COLORS = [
@@ -76,7 +79,9 @@ export default function AddAccountScreen() {
     initialPreset?.provider === 'gmail' || initialPreset?.provider === 'microsoft'
   const redirectUri = useMemo(() => getOAuthRedirectUri(), [])
 
-  const [oauthClientId, setOauthClientId] = useState('')
+  const [oauthClientId, setOauthClientId] = useState(
+    initialPreset?.provider === 'gmail' ? DEFAULT_GOOGLE_ANDROID_CLIENT_ID : ''
+  )
   const [name, setName] = useState('')
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
@@ -155,11 +160,15 @@ export default function AddAccountScreen() {
 
     setSubmitting(true)
     try {
+      const cleanPassword =
+        activePreset?.authMode === 'app-password'
+          ? password.replace(/\s+/g, '')
+          : password
       await connectImapAccount({
         name: name.trim() || email.trim().split('@')[0],
         email: email.trim(),
         username: username.trim() || undefined,
-        password,
+        password: cleanPassword,
         color,
         icon,
         imapHost: imapHost.trim(),
@@ -220,7 +229,9 @@ export default function AddAccountScreen() {
             <View style={styles.hintHeader}>
               <ShieldCheck size={16} color={theme.success} />
               <Text style={[styles.hintTitle, { color: theme.textPrimary }]}>
-                Stored in Android Keystore
+                {activePreset.id === 'gmail-imap'
+                  ? 'How to connect Gmail (30 seconds)'
+                  : 'Encrypted on your device'}
               </Text>
             </View>
             <Text style={[styles.hintBody, { color: theme.textSecondary }]}>
@@ -229,10 +240,21 @@ export default function AddAccountScreen() {
             {activePreset.helpUrl && (
               <Pressable
                 onPress={() => void Linking.openURL(activePreset.helpUrl!)}
-                style={styles.helpLink}
+                style={[
+                  styles.helpLink,
+                  {
+                    backgroundColor: theme.accentSoft,
+                    alignSelf: 'flex-start',
+                    paddingHorizontal: 12,
+                    paddingVertical: 8,
+                    borderRadius: 10
+                  }
+                ]}
               >
                 <Text style={[styles.helpLinkText, { color: theme.accentText }]}>
-                  Open provider security settings
+                  {activePreset.id === 'gmail-imap'
+                    ? 'Create a Google App Password'
+                    : 'Open provider security settings'}
                 </Text>
                 <ExternalLink size={13} color={theme.accentText} />
               </Pressable>
@@ -263,8 +285,8 @@ export default function AddAccountScreen() {
             <View style={styles.fieldGroup}>
               <Text style={[styles.label, { color: theme.textSecondary }]}>
                 {initialPreset?.provider === 'gmail'
-                  ? 'Google OAuth Client ID (PKCE)'
-                  : 'Microsoft Entra Application (Client) ID'}
+                  ? 'Google Cloud Client ID (Beta)'
+                  : 'Microsoft App (Client) ID (Beta)'}
               </Text>
               <TextInput
                 value={oauthClientId}
@@ -425,7 +447,7 @@ export default function AddAccountScreen() {
               <ChevronRight size={16} color={theme.textSecondary} />
             )}
             <Text style={[styles.advToggleText, { color: theme.textPrimary }]}>
-              IMAP / SMTP Server Settings
+              Advanced Server Settings
             </Text>
           </Pressable>
         )}

@@ -22,7 +22,7 @@ export interface MailProviderPreset {
 export const MAIL_PROVIDER_PRESETS: readonly MailProviderPreset[] = [
   {
     id: 'gmail-imap',
-    name: 'Gmail (IMAP + App Password)',
+    name: 'Gmail',
     provider: 'imap',
     authMode: 'app-password',
     domains: ['gmail.com', 'googlemail.com'],
@@ -33,21 +33,21 @@ export const MAIL_PROVIDER_PRESETS: readonly MailProviderPreset[] = [
     smtpPort: 465,
     smtpSecure: true,
     setupHint:
-      'Works immediately on direct APK installs without Google OAuth verification. Create a 16-character App Password in your Google Account security settings (requires 2-Step Verification).',
+      '1. Tap the link below to open Google App Passwords (requires 2-Step Verification).\n2. Name it "EveryBox" and tap Create to get a 16-letter code.\n3. Paste that 16-letter code into the App Password box below.',
     helpUrl: 'https://myaccount.google.com/apppasswords'
   },
   {
     id: 'gmail-oauth',
-    name: 'Gmail (OAuth 2.0)',
+    name: 'Gmail + Google Calendar (Sign-In)',
     provider: 'gmail',
     authMode: 'oauth2-pkce',
     domains: ['gmail.com', 'googlemail.com'],
     setupHint:
-      'Sign in with Google via Chrome Custom Tabs (PKCE) for Gmail API + two-way Google Calendar sync.'
+      'Connects Gmail and Google Calendar together. During beta testing, paste a Google Cloud Client ID below to use the Google sign-in popup.'
   },
   {
     id: 'microsoft-365',
-    name: 'Microsoft 365 / Outlook.com',
+    name: 'Outlook & Microsoft 365',
     provider: 'microsoft',
     authMode: 'oauth2-pkce',
     domains: ['outlook.com', 'hotmail.com', 'live.com', 'msn.com'],
@@ -58,7 +58,7 @@ export const MAIL_PROVIDER_PRESETS: readonly MailProviderPreset[] = [
     smtpPort: 587,
     smtpSecure: false,
     setupHint:
-      'Sign in with Microsoft (Entra ID OAuth 2.0 + PKCE) for Microsoft Graph Mail, Focused Inbox, and two-way Calendar sync.'
+      'Connects work or personal Microsoft email and calendar. During beta testing, paste a Microsoft App (Client) ID below.'
   },
   {
     id: 'icloud',
