@@ -906,7 +906,7 @@ function registerIpc(): void {
       .map((tid) => db.getThreadDetail(tid))
       .filter((d): d is NonNullable<typeof d> => Boolean(d))
     // Discarding the person's own draft needs no question; any other mail cannot be brought back
-    const mail = details.filter((d) => d.folderRole !== 'drafts')
+    const mail = details.filter((d) => !d.messages.every((m) => m.isDraft))
     if (
       mail.length > 0 &&
       !(await confirmInMainProcess(event.sender, {

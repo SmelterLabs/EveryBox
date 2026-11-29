@@ -34,6 +34,9 @@ export const OPENS_DIRECTLY: ReadonlySet<string> = new Set([
   '.doc',
   '.xls',
   '.ppt',
+  // Calendar invites and contact cards, which open in the calendar or contacts app
+  '.ics',
+  '.vcf',
   '.png',
   '.jpg',
   '.jpeg',
@@ -57,7 +60,7 @@ export const OPENS_DIRECTLY: ReadonlySet<string> = new Set([
   '.mkv'
 ])
 
-const WINDOWS_RESERVED_FILENAME = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i
+const WINDOWS_RESERVED_FILENAME = /^(con|prn|aux|nul|conin\$|conout\$|clock\$|com[1-9]|lpt[1-9])(\.|$)/i
 
 // A file name that is safe to create in a folder of the app's choosing. Windows drops trailing
 // dots and spaces when it opens a path, so the name never ends in a dot or in any blank or

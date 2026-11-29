@@ -4734,7 +4734,8 @@ export class GlassmailDB {
 
   getKnownCorrespondentEmails(): Set<string> {
     const rows = this.db
-      .prepare('SELECT to_json, cc_json FROM messages WHERE is_sent = 1 ORDER BY date DESC LIMIT 500')
+      // Sent folder only: a forged From line naming the account's own address also sets is_sent
+      .prepare("SELECT to_json, cc_json FROM messages WHERE is_sent = 1 AND folder_role = 'sent' ORDER BY date DESC LIMIT 500")
       .all() as { to_json: string; cc_json: string }[]
     const set = new Set<string>()
     for (const r of rows) {

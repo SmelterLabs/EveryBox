@@ -168,19 +168,21 @@ export const EmailHtmlBody: React.FC<{
           )}
         </div>
       )}
-      {/* The host is the containing block and clip for everything in the email, so no email
-          styling can paint over or take clicks from the rest of the window */}
+      {/* This box is the containing block and clip for everything in the email, so no email
+          styling can paint over or take clicks from the rest of the window. It wraps the shadow
+          host rather than being the host, because a rule inside the email can restyle the host
+          itself but can never reach an element outside it. */}
       <div
-        ref={hostRef}
         style={{
-          zoom: scale,
           position: 'relative',
           overflowX: 'auto',
           overflowY: 'hidden',
           contain: 'layout paint',
           isolation: 'isolate'
         }}
-      />
+      >
+        <div ref={hostRef} style={{ zoom: scale }} />
+      </div>
     </div>
   )
 }

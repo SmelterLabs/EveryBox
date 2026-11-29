@@ -215,3 +215,19 @@ describe('sanitizeEmailHtml: link destinations', () => {
     expect(sanitizeEmailHtml('<a href="mailto:a@example.com" title="x">m</a>').html).not.toContain('title=')
   })
 })
+
+describe('sanitizeEmailHtml: an escape hidden inside an escape', () => {
+  // `\5c ` is an escaped backslash, so `u\5c 72l(` decodes once to `u\72l(`, which a browser
+  // would decode again to `url(`.
+  it.each([
+    ['url()', '<div style="background:u\\5c 72l(https://example.com/a.png)">x</div>'],
+    ['url() with a doubled backslash', '<div style="background:u\\\\72l(https://example.com/a.png)">x</div>'],
+    ['@import', '<style>@\\5c 69mport "https://example.com/a.css";</style><p>x</p>'],
+    ['image-set()', "<style>p{background:\\5c 69mage-set('https://example.com/a.png' 1x)}</style><p>x</p>"],
+    ['a rule for the message box', '<style>:\\5c 68ost{position:fixed !important}</style><p>x</p>']
+  ])('leaves no backslash behind in %s', (_label, html) => {
+    const out = sanitizeEmailHtml(html, { blockRemote: true }).html
+    expect(out).not.toContain('\\')
+    expect(out).not.toMatch(/url\(\s*['"]?https|@import|image-set\(|:host/i)
+  })
+})

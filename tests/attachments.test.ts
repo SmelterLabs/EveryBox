@@ -60,6 +60,10 @@ describe('OPENS_DIRECTLY', () => {
     for (const ext of ['.doc', '.xls', '.ppt']) expect(OPENS_DIRECTLY.has(ext)).toBe(true)
   })
 
+  it('opens calendar invites and contact cards', () => {
+    for (const ext of ['.ics', '.vcf']) expect(OPENS_DIRECTLY.has(ext)).toBe(true)
+  })
+
   it('does not open macro documents, shortcuts, scripts, installers, web pages or archives', () => {
     const blocked = [
       '.docm', '.xlsm', '.pptm', '.dotm', '.xlam', '.rtf', '.one', '.xll',

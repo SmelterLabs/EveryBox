@@ -82,4 +82,24 @@ describe('calendar invite lookup', () => {
     expect(db.getCalendarEventById(event.id)?.id).toBe(event.id)
     expect(db.getCalendarEventById('missing')).toBeNull()
   })
+
+  it('does not count someone as written to because of a received message with a forged From line', () => {
+    const [account] = db.listAccounts()
+    const insert = (id: string, folderRole: string, to: string): void => {
+      raw
+        .prepare(
+          "INSERT INTO messages (id, account_id, thread_id, remote_id, from_json, to_json, cc_json, subject, date, is_sent, folder_role) VALUES (?, ?, ?, ?, ?, ?, '[]', 's', ?, 1, ?)"
+        )
+        .run(id, account.id, `${id}-thread`, id, JSON.stringify({ name: '', email: account.email }), JSON.stringify([{ name: '', email: to }]), Date.now(), folderRole)
+    }
+    // Only the messages table matters here, so its link to a thread row is not set up
+    raw.prepare('PRAGMA foreign_keys = OFF').run()
+    insert('forged-inbox', 'inbox', 'intruder@example.invalid')
+    insert('forged-junk', 'junk', 'intruder2@example.invalid')
+    insert('really-sent', 'sent', 'friend@example.org')
+    const known = db.getKnownCorrespondentEmails()
+    expect(known.has('friend@example.org')).toBe(true)
+    expect(known.has('intruder@example.invalid')).toBe(false)
+    expect(known.has('intruder2@example.invalid')).toBe(false)
+  })
 })

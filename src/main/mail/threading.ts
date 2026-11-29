@@ -22,7 +22,7 @@ export function resolveImapThread(
     references?: string | string[]
     subject: string
     // From, To and Cc addresses
-    participants: string[]
+    from: string
     // Unique local key used when the message has no Message-ID
     fallbackKey: string
     now: number
@@ -42,14 +42,16 @@ export function resolveImapThread(
   const linked = messageIds.map((id) => found.threadIdByMessageId.get(id)).find(Boolean)
   if (linked) return { threadId: linked, remoteThreadId }
 
-  const self = msg.accountEmail.toLowerCase()
-  const mine = new Set(msg.participants.map((a) => a.toLowerCase()).filter((a) => a && a !== self))
-  const bySubject = subjectKey
-    ? found.subjectThreads.find(
-        (t) =>
-          t.lastMessageAt >= msg.now - SUBJECT_JOIN_WINDOW_MS && t.participants.some((p) => mine.has(p.toLowerCase()))
-      )
-    : undefined
+  // The sender must already be part of the thread. Addresses in To or Cc do not count: any
+  // stranger can copy a participant in.
+  const sender = msg.from.toLowerCase()
+  const bySubject =
+    subjectKey && sender && sender !== msg.accountEmail.toLowerCase()
+      ? found.subjectThreads.find(
+          (t) =>
+            t.lastMessageAt >= msg.now - SUBJECT_JOIN_WINDOW_MS && t.participants.some((p) => p.toLowerCase() === sender)
+        )
+      : undefined
   if (bySubject) return { threadId: bySubject.id, remoteThreadId }
 
   const digest = createHash('sha256').update(`${msg.accountId}|${ownId || msg.fallbackKey}`).digest('hex')
