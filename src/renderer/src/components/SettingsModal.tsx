@@ -2345,6 +2345,7 @@ export const SettingsModal: React.FC = () => {
                       <div className="text-[13px] font-semibold">Mobile Companion Bridge (Phone Sync)</div>
                       <div className="text-[12px]" style={{ color: 'var(--text-muted)' }}>
                         Mirror Classic Outlook and Desktop accounts (mail + calendar) directly to EveryBox Mobile over Wi-Fi or your VPN.
+                        The connection is not encrypted: use it only on a network you trust.
                       </div>
                     </div>
                     <button
@@ -2352,6 +2353,7 @@ export const SettingsModal: React.FC = () => {
                         const next = !(companionStatus?.enabled ?? false)
                         const st = await window.glassmail.setCompanionEnabled(next)
                         setCompanionStatus(st)
+                        if (st.enabled !== next) return
                         showToast(next ? 'Mobile Companion Bridge enabled' : 'Mobile Companion Bridge turned off')
                       }}
                       className="rounded-lg px-3 py-1.5 text-[12px] font-semibold cursor-pointer"

@@ -1820,8 +1820,23 @@ function registerIpc(): void {
 
   // Desktop Companion Bridge (Mobile Pairing)
   ipcMain.handle('companion:status', () => companionBridge.getStatus())
-  ipcMain.handle('companion:set-enabled', (_, enabled: boolean) => companionBridge.setEnabled(Boolean(enabled)))
-  ipcMain.handle('companion:generate-code', () => companionBridge.generatePairingCode())
+  // Turning the bridge on opens a port to the network that serves mail to a paired phone, so the
+  // question is asked outside the page. Making a pairing code turns it on too.
+  const confirmBridgeOn = async (sender: Electron.WebContents): Promise<boolean> =>
+    companionBridge.isEnabled() ||
+    confirmInMainProcess(sender, {
+      message: 'Let a phone on your network read and send mail through this computer?',
+      detail:
+        'The Mobile Companion Bridge listens on your network so a paired EveryBox phone app can read, send and delete mail. The connection is not encrypted, so use it only on a network you trust, such as your home Wi-Fi or a VPN.',
+      confirmLabel: 'Turn on'
+    })
+  ipcMain.handle('companion:set-enabled', async (event, enabled: boolean) =>
+    enabled && !(await confirmBridgeOn(event.sender)) ? companionBridge.getStatus() : companionBridge.setEnabled(Boolean(enabled))
+  )
+  ipcMain.handle('companion:generate-code', async (event) => {
+    if (!(await confirmBridgeOn(event.sender))) throw new Error('The Mobile Companion Bridge was not turned on.')
+    return companionBridge.generatePairingCode()
+  })
   ipcMain.handle('companion:revoke-tokens', () => companionBridge.revokeTokens())
 }
 
