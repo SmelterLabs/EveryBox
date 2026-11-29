@@ -14,6 +14,7 @@ import {
   parseListUnsubscribe,
   stripTrackingPixels
 } from './classifier'
+import { resolveImapThread } from './threading'
 
 function mapImapRole(specialUse?: string, name?: string): Folder['role'] {
   const su = (specialUse || '').toLowerCase()
@@ -56,7 +57,7 @@ function mapImapRole(specialUse?: string, name?: string): Folder['role'] {
   return 'custom'
 }
 
-function createImapClient(opts: {
+export function createImapClient(opts: {
   host: string
   port: number
   secure: boolean
@@ -67,6 +68,12 @@ function createImapClient(opts: {
     host: opts.host,
     port: opts.port,
     secure: opts.secure,
+    // Without implicit TLS the connection must upgrade with STARTTLS before the password is sent, or it fails.
+    // Only a bridge on this machine (loopback) may stay unencrypted.
+    doSTARTTLS:
+      opts.secure || ['localhost', '127.0.0.1', '::1', '[::1]'].includes(opts.host.trim().toLowerCase())
+        ? undefined
+        : true,
     auth: { user: opts.user, pass: opts.pass },
     logger: false,
     connectionTimeout: 20_000,
@@ -333,14 +340,20 @@ export async function syncImapAccount(
 
                 // Keep inbox msgId backwards-compatible; namespace non-inbox UIDs (including per-custom-folder) so UIDs never collide
                 const msgId = makeMsgId(msg.uid)
-                const strippedSubj = rawSubject.replace(/^(re|fwd|fw):\s*/gi, '').trim().toLowerCase()
-                const normalizedSubj =
-                  strippedSubj && strippedSubj !== '(no subject)' && strippedSubj !== 'no subject'
-                    ? strippedSubj
-                    : ''
-                const remoteThreadId =
-                  parsed.inReplyTo || normalizedSubj || parsed.messageId || `${target.role}-${msg.uid}`
-                const threadId = `${account.id}|${Buffer.from(remoteThreadId).toString('base64url').slice(0, 32)}`
+                const { threadId, remoteThreadId } = resolveImapThread(
+                  {
+                    accountId: account.id,
+                    accountEmail: account.email,
+                    messageId: parsed.messageId,
+                    inReplyTo: parsed.inReplyTo,
+                    references: parsed.references,
+                    subject: rawSubject,
+                    participants: [from, ...toAddr(parsed.to), ...toAddr(parsed.cc)].map((a) => a.email),
+                    fallbackKey: msgId,
+                    now: Date.now()
+                  },
+                  (messageIds, subjectKey) => db.findImapThreadCandidates(account.id, messageIds, subjectKey)
+                )
 
                 let icsRaw: string | undefined
                 const attachments: Attachment[] = (parsed.attachments || []).map((a, idx) => {

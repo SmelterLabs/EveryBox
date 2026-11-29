@@ -5,11 +5,11 @@ import { tmpdir } from 'os'
 import { join } from 'path'
 import { promisify } from 'util'
 import { google } from 'googleapis'
-import { ImapFlow } from 'imapflow'
 import type { GlassmailDB } from '../db/database'
 import { getGoogleOAuthClientSecret, type SecretStore } from '../security/secrets'
 import type { Account } from '../../shared/types'
 import { getAuthorizedGoogleClient } from './gmail-oauth'
+import { createImapClient } from './imap-sync'
 
 const execFileAsync = promisify(execFile)
 
@@ -318,15 +318,12 @@ async function harvestImapContacts(
   if (!pass || !account.imapHost) {
     throw new Error('IMAP credentials not configured.')
   }
-  const client = new ImapFlow({
+  const client = createImapClient({
     host: account.imapHost,
     port: account.imapPort || 993,
     secure: account.imapSecure !== false,
-    auth: {
-      user: account.email,
-      pass
-    },
-    logger: false
+    user: account.email,
+    pass
   })
   const ownEmail = account.email.toLowerCase()
   const seen = new Set<string>()

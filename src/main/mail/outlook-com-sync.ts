@@ -968,14 +968,24 @@ try {
   $ns = $outlook.GetNamespace('MAPI')
   $targetEmail = (From-B64 '${emailB64}').ToLower()
 
-  $mail = $outlook.CreateItem(0)
+  $sendAs = $null
   foreach ($acc in $ns.Accounts) {
     try {
       if (([string]$acc.SmtpAddress).ToLower() -eq $targetEmail) {
-        $mail.SendUsingAccount = $acc
+        $sendAs = $acc
         break
       }
     } catch {}
+  }
+  # Never fall back to Outlook's default account: the message would go out under a different address
+  if ($null -eq $sendAs) {
+    throw 'No Outlook account sends as this address. Add it as an account in Outlook, then try again.'
+  }
+
+  $mail = $outlook.CreateItem(0)
+  $mail.SendUsingAccount = $sendAs
+  if (([string]$mail.SendUsingAccount.SmtpAddress).ToLower() -ne $targetEmail) {
+    throw 'Outlook did not accept this address as the sender. Nothing was sent.'
   }
 
   $mail.To = From-B64 '${toB64Str}'
