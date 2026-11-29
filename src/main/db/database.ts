@@ -137,8 +137,13 @@ export class GlassmailDB {
     return set ? Array.from(set) : []
   }
 
-  constructor(userDataDir: string) {
+  // readOnly is for the local agent server: it may only read, and never creates or migrates tables
+  constructor(userDataDir: string, opts: { readOnly?: boolean } = {}) {
     this.dbPath = join(userDataDir, 'glassmail.sqlite')
+    if (opts.readOnly) {
+      this.db = new DatabaseSync(this.dbPath, { readOnly: true })
+      return
+    }
     mkdirSync(dirname(this.dbPath), { recursive: true })
     this.db = new DatabaseSync(this.dbPath)
     this.db.exec('PRAGMA journal_mode = WAL;')
