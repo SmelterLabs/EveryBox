@@ -867,7 +867,7 @@ function registerIpc(): void {
       return { ok: false, error: 'Invalid folder role.' }
     }
     const snapshots = threadIds
-      .map((tid) => db.getThreadDetail(tid))
+      .map((tid) => db.getThreadDetail(tid, { includeDuplicates: true }))
       .filter((d): d is NonNullable<typeof d> => Boolean(d))
       .map((d) => ({
         threadId: d.id,
@@ -903,7 +903,7 @@ function registerIpc(): void {
 
   ipcMain.handle('mail:delete-permanently', async (event, threadIds: string[]) => {
     const details = threadIds
-      .map((tid) => db.getThreadDetail(tid))
+      .map((tid) => db.getThreadDetail(tid, { includeDuplicates: true }))
       .filter((d): d is NonNullable<typeof d> => Boolean(d))
     // Discarding the person's own draft needs no question; any other mail cannot be brought back
     const mail = details.filter((d) => !d.messages.every((m) => m.isDraft))
@@ -956,7 +956,7 @@ function registerIpc(): void {
       return { ok: false, error: `Emptying ${label} was not confirmed.` }
     }
     const snapshots = threads
-      .map((t) => db.getThreadDetail(t.id))
+      .map((t) => db.getThreadDetail(t.id, { includeDuplicates: true }))
       .filter((d): d is NonNullable<typeof d> => Boolean(d))
       .map((d) => ({
         threadId: d.id,

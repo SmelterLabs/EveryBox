@@ -1,4 +1,63 @@
 import { createHash } from 'crypto'
+import type { Folder, Message } from '../../shared/types'
+
+const FOLDER_DISPLAY_PRIORITY: Record<Folder['role'], number> = {
+  inbox: 5,
+  custom: 4,
+  archive: 3,
+  sent: 2,
+  drafts: 1,
+  junk: 0,
+  trash: 0
+}
+
+function messageCopyScore(m: Message): [number, number, number] {
+  const folderScore = FOLDER_DISPLAY_PRIORITY[m.folderRole] ?? 0
+  const attCount = m.attachments?.length ?? 0
+  const bodyLen = (m.bodyHtml?.length ?? 0) + (m.bodyText?.length ?? 0)
+  return [folderScore, attCount, bodyLen]
+}
+
+function prefersCandidate(candidate: Message, current: Message): boolean {
+  const a = messageCopyScore(candidate)
+  const b = messageCopyScore(current)
+  if (a[0] !== b[0]) return a[0] > b[0]
+  if (a[1] !== b[1]) return a[1] > b[1]
+  return a[2] > b[2]
+}
+
+/**
+ * Collapses duplicate folder copies of the same email inside one thread (e.g. a
+ * self-sent message synced from both Sent and Inbox with identical Message-ID).
+ * Prefers the Inbox / non-Sent copy while preserving starred state and order.
+ */
+export function dedupeThreadMessages(messages: Message[]): Message[] {
+  const result: Message[] = []
+  const indexByMessageId = new Map<string, number>()
+
+  for (const msg of messages) {
+    const key = (msg.messageIdHeader || '').trim().toLowerCase()
+    if (!key) {
+      result.push(msg)
+      continue
+    }
+    const existingIdx = indexByMessageId.get(key)
+    if (existingIdx === undefined) {
+      indexByMessageId.set(key, result.length)
+      result.push(msg)
+      continue
+    }
+    const existing = result[existingIdx]
+    const winner = prefersCandidate(msg, existing) ? msg : existing
+    const loser = winner === msg ? existing : msg
+    result[existingIdx] = {
+      ...winner,
+      isStarred: winner.isStarred || loser.isStarred
+    }
+  }
+
+  return result
+}
 
 // A message that only shares a subject with a thread joins it only if that thread was active this recently
 export const SUBJECT_JOIN_WINDOW_MS = 30 * 24 * 60 * 60 * 1000

@@ -551,7 +551,7 @@ export class SyncManager {
 
     for (const tid of threadIds) {
       const snap = snapshotById.get(tid)
-      const detail = snap ? null : this.db.getThreadDetail(tid)
+      const detail = snap ? null : this.db.getThreadDetail(tid, { includeDuplicates: true })
       const accountId = snap?.accountId || detail?.accountId
       const sourceRole = snap?.folderRole || detail?.folderRole || 'inbox'
       const sourceFolderName = snap?.folderName || detail?.folderName
@@ -637,7 +637,7 @@ export class SyncManager {
           }
         } else if (account.provider === 'imap') {
           // Refresh live remoteIds/messageIdHeaders from SQLite in case a prior serialized move updated UIDs
-          const liveDetail = this.db.getThreadDetail(tid)
+          const liveDetail = this.db.getThreadDetail(tid, { includeDuplicates: true })
           const liveByMsgId = new Map(
             (liveDetail?.messages || [])
               .filter((m) => m.messageIdHeader)

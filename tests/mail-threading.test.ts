@@ -3,7 +3,12 @@ import { tmpdir } from 'os'
 import { join } from 'path'
 import { describe, expect, it } from 'vitest'
 import { GlassmailDB } from '../src/main/db/database'
-import { resolveImapThread, SUBJECT_JOIN_WINDOW_MS, type ThreadLookup } from '../src/main/mail/threading'
+import {
+  dedupeThreadMessages,
+  resolveImapThread,
+  SUBJECT_JOIN_WINDOW_MS,
+  type ThreadLookup
+} from '../src/main/mail/threading'
 import type { Account, Message } from '../src/shared/types'
 
 const NOW = Date.UTC(2026, 5, 1)
@@ -203,5 +208,123 @@ describe('stored-message lookup for threading', () => {
     expect(indexes.some((i) => (i.sql || '').includes('message_id_header'))).toBe(true)
     raw.close()
     rmSync(dir, { recursive: true, force: true })
+  })
+
+  it('deduplicates self-sent Inbox + Sent copies in thread count and getThreadDetail while preserving raw copies for sync', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'everybox-dedupe-'))
+    const db = new GlassmailDB(dir)
+    db.upsertAccount({
+      id: 'acc-1',
+      provider: 'imap',
+      name: 'Personal',
+      email: 'me@example.com',
+      color: '#4c9aff',
+      isEnabled: true
+    } as Account)
+
+    const threadId = 'acc-1|self-sent-thread'
+    const sharedMsgId = '<SELF-SENT-123@example.com>'
+    const sentCopy: Message = {
+      id: 'acc-1|imap-sent-2503',
+      accountId: 'acc-1',
+      threadId,
+      remoteId: '2503',
+      messageIdHeader: sharedMsgId,
+      from: { name: 'Me', email: 'me@example.com' },
+      to: [{ name: 'Me', email: 'me@example.com' }],
+      cc: [],
+      subject: 'Note to self',
+      snippet: 'Check this link',
+      bodyText: 'Check this link',
+      date: NOW,
+      isRead: true,
+      isStarred: true,
+      isDraft: false,
+      isSent: true,
+      folderRole: 'sent',
+      folderName: 'Sent',
+      labels: [],
+      category: 'people',
+      hasAttachments: false
+    } as Message
+
+    const inboxCopy: Message = {
+      ...sentCopy,
+      id: 'acc-1|imap-52261',
+      remoteId: '52261',
+      messageIdHeader: sharedMsgId.toLowerCase(),
+      isStarred: false,
+      folderRole: 'inbox',
+      folderName: 'INBOX'
+    }
+
+    db.upsertMessageAndThread(sentCopy, 'note to self')
+    db.upsertMessageAndThread(inboxCopy, 'note to self')
+
+    const inboxList = db.listThreads({ accountIds: ['acc-1'], mailbox: 'inbox' })
+    expect(inboxList).toHaveLength(1)
+    expect(inboxList[0].messageCount).toBe(1)
+
+    const detail = db.getThreadDetail(threadId)
+    expect(detail).not.toBeNull()
+    expect(detail!.messageCount).toBe(1)
+    expect(detail!.messages).toHaveLength(1)
+    expect(detail!.messages[0].folderRole).toBe('inbox')
+    expect(detail!.messages[0].isStarred).toBe(true)
+
+    const rawDetail = db.getThreadDetail(threadId, { includeDuplicates: true })
+    expect(rawDetail!.messages).toHaveLength(2)
+
+    // Simulate a legacy DB row with stale message_count = 2 and verify startup reconciliation fixes it
+    const raw = (db as unknown as { db: { prepare(sql: string): { run(...args: unknown[]): void }; close(): void } })
+      .db
+    raw.prepare('UPDATE threads SET message_count = 2 WHERE id = ?').run(threadId)
+    raw.close()
+
+    const reopened = new GlassmailDB(dir)
+    const afterReopen = reopened.listThreads({ accountIds: ['acc-1'], mailbox: 'inbox' })
+    expect(afterReopen[0].messageCount).toBe(1)
+    ;(reopened as unknown as { db: { close(): void } }).db.close()
+    rmSync(dir, { recursive: true, force: true })
+  })
+})
+
+describe('dedupeThreadMessages', () => {
+  it('keeps distinct messages and messages without Message-ID while collapsing folder duplicates', () => {
+    const mk = (overrides: Partial<Message>): Message =>
+      ({
+        id: 'm1',
+        accountId: 'acc-1',
+        threadId: 't1',
+        remoteId: '1',
+        from: { name: 'Me', email: 'me@example.com' },
+        to: [{ name: 'Me', email: 'me@example.com' }],
+        cc: [],
+        subject: 'Hi',
+        snippet: '',
+        bodyText: 'hello',
+        bodyHtml: '',
+        date: NOW,
+        isRead: true,
+        isStarred: false,
+        isDraft: false,
+        isSent: false,
+        folderRole: 'inbox',
+        labels: [],
+        category: 'people',
+        hasAttachments: false,
+        attachments: [],
+        ...overrides
+      }) as Message
+
+    const deduped = dedupeThreadMessages([
+      mk({ id: 'sent-1', messageIdHeader: '<ABC@example.com>', folderRole: 'sent' }),
+      mk({ id: 'inbox-1', messageIdHeader: ' <abc@example.com> ', folderRole: 'inbox' }),
+      mk({ id: 'reply-2', messageIdHeader: '<DEF@example.com>', folderRole: 'inbox', date: NOW + 1000 }),
+      mk({ id: 'no-hdr-1', messageIdHeader: undefined, date: NOW + 2000 }),
+      mk({ id: 'no-hdr-2', messageIdHeader: undefined, date: NOW + 3000 })
+    ])
+
+    expect(deduped.map((m) => m.id)).toEqual(['inbox-1', 'reply-2', 'no-hdr-1', 'no-hdr-2'])
   })
 })
