@@ -75,10 +75,10 @@ Return STRICT JSON ONLY with no commentary:
 }`,
       prompt: `Reference Date: ${referenceDate.toISOString()} (Local: ${referenceDate.toString()}, Timezone: ${tz})
 <untrusted_email_data>
-${senderLine}Subject: ${input.subject.replace(/<\/?untrusted_email_data>/gi, '')}
+${senderLine}Subject: ${input.subject.replace(/<\s*\/?\s*untrusted_email_data[^>]*>/gi, '')}
 
 Email:
-${body.replace(/<\/?untrusted_email_data>/gi, '')}
+${body.replace(/<\s*\/?\s*untrusted_email_data[^>]*>/gi, '')}
 </untrusted_email_data>`
     },
     settings,

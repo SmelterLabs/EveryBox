@@ -341,7 +341,7 @@ Return STRICT JSON matching this exact schema:
         "name": "Short 3-7 word rule name",
         "prompt": "Plain-English rule prompt",
         "conditions": {
-          "fromContains": "optional sender email, domain, or name substring",
+          "fromContains": "optional exact sender email address, or @domain for a whole domain",
           "subjectContains": "optional subject substring",
           "bodyContains": "optional body substring",
           "category": "optional: 'people' or 'updates'",
@@ -426,6 +426,13 @@ ${calendarContext || '(none)'}`
         'notify',
         'preDraft'
       ])
+
+      // What the card shows comes from the threads themselves, not from the model's wording.
+      const previewOf = (threadIds: string[]): { from: string; subject: string }[] =>
+        threadIds.slice(0, 3).map((id) => {
+          const t = allPool.get(id)
+          return { from: t?.latestFrom.email || '', subject: t?.subject || '' }
+        })
 
       const sanitizeThreadIds = (raw: unknown): string[] => {
         if (!Array.isArray(raw)) return []
@@ -526,7 +533,8 @@ ${calendarContext || '(none)'}`
               type,
               label: label || `${type.replace('_', ' ')} (${threadIds.length})`,
               description,
-              threadIds
+              threadIds,
+              preview: previewOf(threadIds)
             }
           }
 
@@ -540,7 +548,8 @@ ${calendarContext || '(none)'}`
               label: label || `Move ${threadIds.length} to ${folderName}`,
               description,
               threadIds,
-              folderName
+              folderName,
+              preview: previewOf(threadIds)
             }
           }
 

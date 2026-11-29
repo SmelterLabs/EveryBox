@@ -625,6 +625,8 @@ export type AssistantProposedAction =
       label: string
       description: string
       threadIds: string[]
+      // First few threads (sender address, subject) read from the database
+      preview?: { from: string; subject: string }[]
     }
   | {
       id: string
@@ -633,6 +635,7 @@ export type AssistantProposedAction =
       description: string
       threadIds: string[]
       folderName: string
+      preview?: { from: string; subject: string }[]
     }
 
 export interface AssistantResponse {

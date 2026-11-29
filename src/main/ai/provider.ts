@@ -360,13 +360,15 @@ export function invalidateLocalOpenAiProbeCache(): void {
   localOpenAiProbeCache = null
 }
 
+// Mail only ever goes to the saved address. The well-known ports are scanned only by the explicit
+// Detect action in Settings (`detect`), which offers what it finds for the person to save.
 async function probeOpenAiCompatibleServer(
   configuredUrl?: string,
-  forceRefresh = false
+  detect = false
 ): Promise<LocalOpenAiProbeResult> {
   const configuredKey = configuredUrl?.trim() ? normalizeHttpUrl(configuredUrl) : ''
   if (
-    !forceRefresh &&
+    !detect &&
     localOpenAiProbeCache &&
     localOpenAiProbeCache.configuredKey === configuredKey &&
     Date.now() < localOpenAiProbeCache.expiresAt
@@ -380,11 +382,8 @@ async function probeOpenAiCompatibleServer(
     'http://127.0.0.1:8000',
     'http://127.0.0.1:8081'
   ]
-  const candidates: string[] = []
-  if (configuredKey) {
-    candidates.push(configuredKey)
-  }
-  for (const d of defaults) {
+  const candidates = configuredKey ? [configuredKey] : []
+  for (const d of detect ? defaults : []) {
     if (!candidates.includes(d)) candidates.push(d)
   }
 
@@ -412,10 +411,12 @@ async function probeOpenAiCompatibleServer(
           ? 'vLLM'
           : 'Local OpenAI Server'
       const result: LocalOpenAiProbeResult = { running: true, urlUsed: base, serverName, models }
-      localOpenAiProbeCache = {
-        configuredKey,
-        result,
-        expiresAt: Date.now() + LOCAL_PROBE_TTL_MS
+      if (base === configuredKey) {
+        localOpenAiProbeCache = {
+          configuredKey,
+          result,
+          expiresAt: Date.now() + LOCAL_PROBE_TTL_MS
+        }
       }
       return result
     } catch {
@@ -810,6 +811,9 @@ async function completeAIInner(
   const system = `${req.system}${langNote}`
 
   if (settings.provider === 'local-openai') {
+    if (!settings.localOpenAiUrl?.trim()) {
+      throw new Error('No local AI server address is saved. Open Settings › AI Providers and click Detect or enter the address.')
+    }
     const probed = await probeOpenAiCompatibleServer(settings.localOpenAiUrl)
     if (!probed.running) {
       throw new Error('Local OpenAI-compatible server is not running. Start llama-server or check Settings › AI Providers.')
