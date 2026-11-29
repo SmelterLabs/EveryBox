@@ -55,7 +55,8 @@ async function openCalDavClient(account: Account, secrets: SecretStore) {
   const server = new URL(account.caldavUrl.trim())
   // The mail password is reused only for a calendar server in the mail server's domain. This
   // compares the last two host labels, so sites under one public suffix (co.uk) count as one domain.
-  const domainOf = (host: string) => host.toLowerCase().split('.').slice(-2).join('.')
+  const domainOf = (host: string) =>
+    /^[\d.]+$|:/.test(host) ? host.toLowerCase() : host.toLowerCase().split('.').slice(-2).join('.')
   const password =
     secrets.get(`caldav_pass:${account.id}`) ||
     (account.imapHost && domainOf(account.imapHost) === domainOf(server.hostname)

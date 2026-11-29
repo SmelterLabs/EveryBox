@@ -348,7 +348,7 @@ export async function syncImapAccount(
                     inReplyTo: parsed.inReplyTo,
                     references: parsed.references,
                     subject: rawSubject,
-                    participants: [from, ...toAddr(parsed.to), ...toAddr(parsed.cc)].map((a) => a.email),
+                    from: from.email,
                     fallbackKey: msgId,
                     now: Date.now()
                   },

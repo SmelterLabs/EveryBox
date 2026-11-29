@@ -34,7 +34,7 @@ describe('IMAP threading', () => {
         messageId: '<reply@example.com>',
         inReplyTo: '<root@example.com>',
         subject: 'Re: something else entirely',
-        participants: ['stranger@example.invalid', 'me@example.com']
+        from: 'stranger@example.invalid'
       },
       (ids) => {
         asked.push(ids)
@@ -53,7 +53,7 @@ describe('IMAP threading', () => {
         inReplyTo: '<b@example.com>',
         references: '<a@example.com> <b@example.com>',
         subject: 'Re: plan',
-        participants: []
+        from: ''
       },
       () => ({
         threadIdByMessageId: new Map([['<a@example.com>', 'acc-1|thread-a']]),
@@ -65,7 +65,7 @@ describe('IMAP threading', () => {
 
   it('keeps a second copy of a stored message in the same thread', () => {
     const result = resolveImapThread(
-      { ...base, messageId: '<copy@example.com>', subject: 'Hello', participants: [] },
+      { ...base, messageId: '<copy@example.com>', subject: 'Hello', from: '' },
       () => ({ threadIdByMessageId: new Map([['<copy@example.com>', 'acc-1|first']]), subjectThreads: [] })
     )
     expect(result.threadId).toBe('acc-1|first')
@@ -77,7 +77,7 @@ describe('IMAP threading', () => {
         ...base,
         messageId: '<intruder@example.invalid>',
         subject: 'Quarterly numbers',
-        participants: ['someone@example.invalid', 'me@example.com']
+        from: 'someone@example.invalid'
       },
       () => quarterlyThread(NOW - DAY)
     )
@@ -85,13 +85,29 @@ describe('IMAP threading', () => {
     expect(result.threadId).toMatch(/^acc-1\|[0-9a-f]{64}$/)
   })
 
-  it('joins a recent thread with the same subject when a participant is shared', () => {
+  it('does not let a stranger join by subject by copying a participant in', () => {
+    const result = resolveImapThread(
+      { ...base, messageId: '<cc@example.invalid>', subject: 'Quarterly numbers', from: 'stranger@example.invalid' },
+      () => quarterlyThread(NOW - DAY)
+    )
+    expect(result.threadId).not.toBe('acc-1|quarterly')
+  })
+
+  it("does not join by subject on the strength of the account's own address", () => {
+    const result = resolveImapThread(
+      { ...base, messageId: '<self@example.invalid>', subject: 'Quarterly numbers', from: 'ME@example.com' },
+      () => quarterlyThread(NOW - DAY)
+    )
+    expect(result.threadId).not.toBe('acc-1|quarterly')
+  })
+
+  it('joins a recent thread with the same subject when the sender is already part of it', () => {
     const result = resolveImapThread(
       {
         ...base,
         messageId: '<followup@example.com>',
         subject: 'RE: Fwd: Quarterly numbers',
-        participants: ['partner@example.com', 'me@example.com']
+        from: 'partner@example.com'
       },
       () => quarterlyThread(NOW - DAY)
     )
@@ -104,7 +120,7 @@ describe('IMAP threading', () => {
         ...base,
         messageId: '<late@example.com>',
         subject: 'Quarterly numbers',
-        participants: ['partner@example.com']
+        from: 'partner@example.com'
       },
       () => quarterlyThread(NOW - SUBJECT_JOIN_WINDOW_MS - DAY)
     )
@@ -114,11 +130,11 @@ describe('IMAP threading', () => {
   it('gives unrelated messages with a long shared subject start their own threads', () => {
     const subject = 'Wire instructions for closing on the property'
     const one = resolveImapThread(
-      { ...base, messageId: '<one@example.com>', subject: `${subject} A`, participants: [] },
+      { ...base, messageId: '<one@example.com>', subject: `${subject} A`, from: '' },
       nothingStored
     )
     const two = resolveImapThread(
-      { ...base, messageId: '<two@example.com>', subject: `${subject} B`, participants: [] },
+      { ...base, messageId: '<two@example.com>', subject: `${subject} B`, from: '' },
       nothingStored
     )
     expect(one.threadId).not.toBe(two.threadId)
@@ -126,8 +142,8 @@ describe('IMAP threading', () => {
   })
 
   it('never merges subjectless messages that have no Message-ID', () => {
-    const one = resolveImapThread({ ...base, subject: '', participants: [], fallbackKey: 'acc-1|imap-1' }, nothingStored)
-    const two = resolveImapThread({ ...base, subject: '', participants: [], fallbackKey: 'acc-1|imap-2' }, nothingStored)
+    const one = resolveImapThread({ ...base, subject: '', from: '', fallbackKey: 'acc-1|imap-1' }, nothingStored)
+    const two = resolveImapThread({ ...base, subject: '', from: '', fallbackKey: 'acc-1|imap-2' }, nothingStored)
     expect(one.threadId).not.toBe(two.threadId)
   })
 })
