@@ -231,7 +231,7 @@ export function stripTrackingPixels(html: string): { html: string; trackersBlock
       count += 1
       return ''
     }
-    return tag
+    return fullTag
   })
   return { html: cleaned, trackersBlocked: count }
 }
