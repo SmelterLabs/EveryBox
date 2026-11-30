@@ -314,7 +314,7 @@ interface RawComMessage {
   isSent: boolean
   isDraft: boolean
   hasAttachments?: boolean
-  attachments?: { filename: string; size: number; index: number }[]
+  attachments?: { filename: string; size: number; index: number; contentId?: string; isInline?: boolean }[]
   meetingInvite?: RawComMeetingInvite | null
   isOther: boolean
   cached?: boolean
@@ -475,15 +475,15 @@ function Read-FolderMessages($folder, $role, $folderLabel, $limit, $outList) {
                 try { $cid = [string]$a.PropertyAccessor.GetProperty('http://schemas.microsoft.com/mapi/proptag/0x3712001F') } catch {}
                 $isHidden = $false
                 try { $isHidden = [bool]$a.PropertyAccessor.GetProperty('http://schemas.microsoft.com/mapi/proptag/0x7FFE000B') } catch {}
-                $isImgExt = $fn -match '\.(png|jpe?g|gif|bmp|webp|svg|ico)$'
-                if ($cid -and $bodyHtml -and ($bodyHtml -match [regex]::Escape("cid:$cid"))) { continue }
-                if ($isHidden -and $isImgExt) { continue }
+                $isImgExt = $fn -match '\.(png|jpe?g|gif|bmp|webp|avif|svg|ico)$'
+                $isInlineCid = [bool]($cid -and $bodyHtml -and ($bodyHtml -match [regex]::Escape("cid:$cid")))
+                if (-not $isInlineCid -and $isHidden -and $isImgExt) { continue }
                 $sz = 0
                 try { $sz = [int]$a.Size } catch {}
-                $attList += [PSCustomObject]@{ filename = $fn; size = $sz; index = $ai }
+                $attList += [PSCustomObject]@{ filename = $fn; size = $sz; index = $ai; contentId = $cid; isInline = $isInlineCid }
               } catch {}
             }
-            $hasAtt = ($attList.Count -gt 0)
+            $hasAtt = (@($attList | Where-Object { -not $_.isInline }).Count -gt 0)
           }
         } catch {}
 
@@ -808,7 +808,7 @@ try {
     const rawAtts = Array.isArray(m.attachments)
       ? m.attachments
       : m.attachments
-        ? [m.attachments as { filename: string; size: number; index: number }]
+        ? [m.attachments as { filename: string; size: number; index: number; contentId?: string; isInline?: boolean }]
         : []
 
     let calendarInvite: CalendarInvite | undefined
@@ -872,16 +872,33 @@ try {
       folderName: m.folderName || 'Inbox',
       labels: [m.folderName || 'Inbox'],
       category,
-      hasAttachments: rawAtts.length > 0,
-      attachments: rawAtts.map((a) => ({
-        id: `${msgId}|att-${a.index}`,
-        messageId: msgId,
-        filename: a.filename,
-        mimeType: 'application/octet-stream',
-        size: Number(a.size || 0),
-        isInline: false,
-        remoteAttachmentId: String(a.index)
-      })),
+      hasAttachments: rawAtts.some((a) => !a.isInline),
+      attachments: rawAtts.map((a) => {
+        const lower = (a.filename || '').toLowerCase()
+        const mimeType = lower.endsWith('.png')
+          ? 'image/png'
+          : lower.endsWith('.jpg') || lower.endsWith('.jpeg')
+            ? 'image/jpeg'
+            : lower.endsWith('.gif')
+              ? 'image/gif'
+              : lower.endsWith('.webp')
+                ? 'image/webp'
+                : lower.endsWith('.bmp')
+                  ? 'image/bmp'
+                  : lower.endsWith('.avif')
+                    ? 'image/avif'
+                    : 'application/octet-stream'
+        return {
+          id: `${msgId}|att-${a.index}`,
+          messageId: msgId,
+          filename: a.filename,
+          mimeType,
+          size: Number(a.size || 0),
+          contentId: a.contentId ? String(a.contentId).replace(/[<>]/g, '') : undefined,
+          isInline: Boolean(a.isInline),
+          remoteAttachmentId: String(a.index)
+        }
+      }),
       signInCode,
       trackersBlocked,
       scamWarning,
