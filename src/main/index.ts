@@ -1,4 +1,4 @@
-import { app, BrowserWindow, clipboard, dialog, ipcMain, nativeImage, Notification, session, shell } from 'electron'
+import { app, BrowserWindow, clipboard, dialog, ipcMain, nativeImage, Notification, powerMonitor, session, shell } from 'electron'
 import { basename, dirname, extname, join } from 'path'
 import { constants } from 'fs'
 import { copyFile, mkdir, readFile, realpath, rm, stat, writeFile } from 'fs/promises'
@@ -1905,6 +1905,14 @@ app.whenReady().then(() => {
   createWindow()
   companionBridge.startIfEnabled()
   syncManager.startBackgroundLoop()
+  // Sync right after waking from sleep/hibernation (small delay for Wi-Fi to reconnect)
+  powerMonitor.on('resume', () => {
+    setTimeout(() => {
+      void syncManager.processScheduledEmails()
+      void syncManager.syncAllAccounts(false)
+      void calendarManager.syncAllCalendars().then(broadcastDataUpdated)
+    }, 2_500)
+  })
   // Triage recent inbox & sent threads shortly after startup
   setTimeout(() => {
     triageWorker.enqueueRecentInbox(40)
