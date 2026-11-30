@@ -20,6 +20,7 @@ import { MoveToFolderModal } from './components/MoveToFolderModal'
 import { SettingsModal } from './components/SettingsModal'
 import { ConfirmModal } from './components/ConfirmModal'
 import { ShortcutHelpModal } from './components/ShortcutHelpModal'
+import { CursorFeedbackPill } from './components/CursorFeedbackPill'
 import { AccountBadge } from './components/AccountIcon'
 import { OutlookClassicShell } from './components/themes/OutlookClassicShell'
 import { GmailShell } from './components/themes/GmailShell'
@@ -436,6 +437,7 @@ export const App: React.FC = () => {
       <SettingsModal />
       <ConfirmModal dialog={confirmDialog} onClose={closeConfirm} />
       <ShortcutHelpModal open={shortcutHelpOpen} onClose={() => setShortcutHelpOpen(false)} />
+      <CursorFeedbackPill />
 
       {/* Bottom-Left Translucent Undo / Notification Toast */}
       {toast && (

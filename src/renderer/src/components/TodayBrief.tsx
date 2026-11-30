@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react'
 import { Archive, Ban, Calendar, Copy, Inbox, MailOpen, RefreshCw, Sparkles, Video, X } from 'lucide-react'
 import { useAppStore } from '../store/useAppStore'
+import { showCursorPill } from './CursorFeedbackPill'
 import { usePaneZoom } from '../hooks/usePaneZoom'
 import { modKeyPrefix } from '../utils/platform'
 import { ContextMenu, type ContextMenuState } from './ContextMenu'
@@ -196,9 +197,9 @@ export const TodayBrief: React.FC = () => {
               {signInThreads.map((t) => (
                 <button
                   key={t.id}
-                  onClick={async () => {
-                    await window.glassmail.copyText(t.signInCode!.replace(/\s+/g, ''), `Copied ${t.signInCode}`)
-                    showToast(`Copied ${t.signInCode}`)
+                  onClick={async (e) => {
+                    await window.glassmail.copyText(t.signInCode!.replace(/\s+/g, ''))
+                    showCursorPill(e, 'Copied')
                   }}
                   className="inline-flex items-center gap-2 rounded-xl border px-3 py-2 text-[12.5px] transition hover:bg-[var(--bg-hover)]"
                   style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}

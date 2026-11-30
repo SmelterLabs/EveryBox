@@ -40,6 +40,7 @@ import { getDateGroupLabel } from '../utils/dateGroups'
 import { isMac } from '../utils/platform'
 import { buildReplyComposerState } from '../utils/replyHelper'
 import { ContextMenu, type ContextMenuItem, type ContextMenuState } from './ContextMenu'
+import { showCursorPill } from './CursorFeedbackPill'
 import { AccountBadge } from './AccountIcon'
 import type { InboxCategory, ListDensity, ThreadSummary } from '../../../shared/types'
 
@@ -309,10 +310,10 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
     { id: 'updates', label: 'Updates', count: counts.updates }
   ]
 
-  const copyCode = async (e: React.MouseEvent, code: string) => {
+  const copyCode = async (e: React.MouseEvent<HTMLElement>, code: string) => {
     e.stopPropagation()
-    await window.glassmail.copyText(code.replace(/\s+/g, ''), `Copied sign-in code ${code}`)
-    showToast(`Copied code ${code}`)
+    await window.glassmail.copyText(code.replace(/\s+/g, ''))
+    showCursorPill(e, 'Copied')
   }
 
   const openThreadReply = async (threadId: string, mode: 'reply' | 'replyAll' | 'forward') => {
