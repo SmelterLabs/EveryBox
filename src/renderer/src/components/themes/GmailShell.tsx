@@ -45,9 +45,12 @@ import { TriageView } from '../TriageView'
 import { SubscriptionsView } from '../SubscriptionsView'
 import { AssistantView } from '../AssistantView'
 import { buildReplyComposerState } from '../../utils/replyHelper'
+import { buildFolderTree, renderFolderIcon, type FolderTreeNode } from '../../utils/folderTree'
 import { useInstantRowHover } from '../../hooks/useInstantRowHover'
 import appIcon from '../../assets/icon.png'
-import type { InboxCategory, MailboxId, Message, ThreadAISummary } from '../../../../shared/types'
+import type { Folder, InboxCategory, MailboxId, Message, ThreadAISummary } from '../../../../shared/types'
+
+const THREAD_DND_MIME = 'application/x-everybox-threads'
 
 function formatGmailDate(ms: number): string {
   const d = new Date(ms)
@@ -85,6 +88,7 @@ export const GmailShell: React.FC<{
     selectedThreadId,
     selectedThread,
     checkedThreadIds,
+    expandedFolderIds,
     searchQuery,
     sidebarVisible,
     assistantOpen,
@@ -94,6 +98,7 @@ export const GmailShell: React.FC<{
     setActiveMailbox,
     setActiveCategory,
     setActiveFolder,
+    toggleFolderExpanded,
     toggleAssistant,
     selectAllAccounts,
     soloAccount,
@@ -110,6 +115,7 @@ export const GmailShell: React.FC<{
     archiveThreads,
     trashThreads,
     snoozeThreads,
+    moveThreadsToFolder,
     toggleStarThread,
     toggleReadThread,
     triggerSync,
@@ -291,8 +297,153 @@ export const GmailShell: React.FC<{
   }
 
   const visibleCustomFolders = folders.filter(
-    (f) => f.role === 'custom' && (activeAccountIds.length === 0 || activeAccountIds.includes(f.accountId))
+    (f) => f.role === 'custom' && !f.isHidden && (activeAccountIds.length === 0 || activeAccountIds.includes(f.accountId))
   )
+  const customLabelTree = useMemo(() => buildFolderTree(visibleCustomFolders), [visibleCustomFolders])
+
+  const [threadDropTargetKey, setThreadDropTargetKey] = useState<string | null>(null)
+  const springLoadTimerRef = useRef<number | null>(null)
+
+  const clearSpringLoad = () => {
+    if (springLoadTimerRef.current !== null) {
+      window.clearTimeout(springLoadTimerRef.current)
+      springLoadTimerRef.current = null
+    }
+  }
+
+  const scheduleSpringLoad = (fn: () => void) => {
+    clearSpringLoad()
+    springLoadTimerRef.current = window.setTimeout(() => {
+      springLoadTimerRef.current = null
+      fn()
+    }, 550)
+  }
+
+  const isThreadDragEvent = (e: React.DragEvent): boolean =>
+    Array.from(e.dataTransfer.types || []).includes(THREAD_DND_MIME)
+
+  const handleThreadDropOnFolder = (
+    e: React.DragEvent,
+    target: {
+      accountId?: string
+      role: Folder['role']
+      folderName?: string
+      folderId?: string
+    }
+  ) => {
+    e.preventDefault()
+    e.stopPropagation()
+    clearSpringLoad()
+    setThreadDropTargetKey(null)
+    const raw = e.dataTransfer.getData(THREAD_DND_MIME)
+    if (!raw) return
+    let payload: { threadIds?: string[]; accountId?: string } | null = null
+    try {
+      payload = JSON.parse(raw) as { threadIds?: string[]; accountId?: string }
+    } catch {
+      return
+    }
+    if (!payload?.threadIds?.length) return
+    if (target.accountId && payload.accountId && payload.accountId !== target.accountId) {
+      showToast('Cannot move threads across different accounts', undefined, 3500)
+      return
+    }
+    void moveThreadsToFolder(payload.threadIds, target.role, target.folderName, target.folderId)
+  }
+
+  const renderGmailLabelNode = (node: FolderTreeNode): React.ReactNode => {
+    const folder = node.folder
+    const isExpanded = Boolean(expandedFolderIds[node.key])
+    const folderTargetName = folder ? folder.path || folder.name : node.fullPath
+    const active =
+      Boolean(folder) && (activeFolderName === folder!.name || activeFolderName === folderTargetName)
+    const dropKey = `gmail-label:${node.key}`
+    const isDropTarget = threadDropTargetKey === dropKey
+    const displayUnread = node.hasChildren && !isExpanded ? node.rolledUpUnread : node.unreadCount
+    const displayTotal = folder?.totalCount || 0
+    const indentPx = 14 + node.depth * 14
+
+    return (
+      <div key={node.key}>
+        <div
+          onDragOver={(e) => {
+            if (!isThreadDragEvent(e)) return
+            if (!folder && !node.hasChildren) return
+            e.preventDefault()
+            e.stopPropagation()
+            e.dataTransfer.dropEffect = 'move'
+            if (folder && threadDropTargetKey !== dropKey) {
+              setThreadDropTargetKey(dropKey)
+            }
+            if (node.hasChildren && !isExpanded) {
+              scheduleSpringLoad(() => toggleFolderExpanded(node.key))
+            }
+          }}
+          onDragLeave={(e) => {
+            if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+              clearSpringLoad()
+              if (threadDropTargetKey === dropKey) setThreadDropTargetKey(null)
+            }
+          }}
+          onDrop={(e) => {
+            if (!folder || !isThreadDragEvent(e)) return
+            handleThreadDropOnFolder(e, {
+              accountId: folder.accountId,
+              role: 'custom',
+              folderName: folder.path || folder.name,
+              folderId: folder.id
+            })
+          }}
+          className="flex h-8 w-full items-center justify-between rounded-r-full pr-3.5 text-[13px] transition hover:bg-black/5"
+          style={{
+            paddingLeft: `${indentPx}px`,
+            background: isDropTarget ? g.navActiveBg : active ? g.navActiveBg : 'transparent',
+            color: active ? g.navActiveText : g.textSec,
+            outline: isDropTarget ? `1.5px solid ${g.navActiveText}` : undefined,
+            fontWeight: active || displayUnread > 0 ? 600 : 400
+          }}
+        >
+          {node.hasChildren ? (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation()
+                toggleFolderExpanded(node.key)
+              }}
+              className="mr-1 flex h-4 w-4 shrink-0 items-center justify-center rounded hover:bg-black/10"
+              aria-label={isExpanded ? `Collapse ${node.name}` : `Expand ${node.name}`}
+            >
+              {isExpanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+            </button>
+          ) : (
+            <span className="mr-1 inline-block w-4 shrink-0" />
+          )}
+
+          <button
+            type="button"
+            onClick={() => {
+              if (folder) {
+                void setActiveFolder(folder.path || folder.name)
+              } else if (node.hasChildren) {
+                toggleFolderExpanded(node.key)
+              }
+            }}
+            className="flex min-w-0 flex-1 items-center gap-2 text-left"
+            title={node.fullPath}
+          >
+            {renderFolderIcon(folder?.icon, true, folder?.color, 14)}
+            <span className="truncate">{node.name}</span>
+          </button>
+
+          {renderGmailCounts(displayTotal, displayUnread)}
+        </div>
+
+        {node.hasChildren && isExpanded && (
+          <div>{node.children.map((child) => renderGmailLabelNode(child))}</div>
+        )}
+      </div>
+    )
+  }
 
   const allChecked = threads.length > 0 && checkedThreadIds.length === threads.length
   const toggleCheckAll = () => {
@@ -1009,28 +1160,12 @@ export const GmailShell: React.FC<{
                   )
                 })}
 
-                {visibleCustomFolders.length > 0 && (
+                {customLabelTree.length > 0 && (
                   <div className="mt-4">
                     <div className="pl-6 pb-1 text-[12.5px] font-medium" style={{ color: g.textMuted }}>
                       Labels
                     </div>
-                    {visibleCustomFolders.map((f) => (
-                      <button
-                        key={f.id}
-                        onClick={() => void setActiveFolder(f.name)}
-                        className="flex h-8 w-full items-center justify-between rounded-r-full pl-6 pr-3.5 text-[13px] transition hover:bg-black/5"
-                        style={{
-                          background: activeFolderName === f.name ? g.navActiveBg : 'transparent',
-                          color: activeFolderName === f.name ? g.navActiveText : g.textSec
-                        }}
-                      >
-                        <span className="flex min-w-0 items-center gap-2.5">
-                          <FolderIcon size={14} />
-                          <span className="truncate">{f.name}</span>
-                        </span>
-                        {renderGmailCounts(f.totalCount, f.unreadCount)}
-                      </button>
-                    ))}
+                    {customLabelTree.map((node) => renderGmailLabelNode(node))}
                   </div>
                 )}
               </div>
@@ -1217,6 +1352,19 @@ export const GmailShell: React.FC<{
                           <div
                             key={t.id}
                             data-thread-id={t.id}
+                            draggable
+                            onDragStart={(e) => {
+                              const dragIds =
+                                checkedThreadIds.includes(t.id) && checkedThreadIds.length > 0
+                                  ? checkedThreadIds
+                                  : [t.id]
+                              e.dataTransfer.setData(
+                                THREAD_DND_MIME,
+                                JSON.stringify({ threadIds: dragIds, accountId: t.accountId })
+                              )
+                              e.dataTransfer.setData('text/plain', t.subject || 'Conversation')
+                              e.dataTransfer.effectAllowed = 'move'
+                            }}
                             {...getRowHoverProps(t.id)}
                             onClick={() => void selectThread(t.id)}
                             onDoubleClick={(e) => {
