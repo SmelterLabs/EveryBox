@@ -3208,6 +3208,11 @@ export class GlassmailDB {
       .run(newRemoteId, accountId, oldRemoteId)
   }
 
+  updateMessageBodyHtml(messageId: string, bodyHtml: string): void {
+    if (!messageId) return
+    this.db.prepare(`UPDATE messages SET body_html = ? WHERE id = ?`).run(bodyHtml, messageId)
+  }
+
   deleteThreadsPermanently(threadIds: string[]): void {
     if (threadIds.length === 0) return
     const ph = threadIds.map(() => '?').join(',')

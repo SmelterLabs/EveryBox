@@ -18,6 +18,7 @@ import {
 } from './security/attachments'
 import { getAuthorizedGoogleClient, runGoogleOAuthLoopback } from './mail/gmail-oauth'
 import { fetchGmailAttachment } from './mail/gmail-sync'
+import { resolveInlineCidImagesForThread } from './mail/inline-cid'
 import { fetchImapAttachment, testImapConnection } from './mail/imap-sync'
 import {
   listOutlookStores,
@@ -815,7 +816,10 @@ function registerIpc(): void {
     (_, opts: { accountIds?: string[]; mailbox: MailboxId; category?: 'all' | 'people' | 'updates'; folderName?: string }) =>
       db.listThreads(opts)
   )
-  ipcMain.handle('mail:get-thread', (_, threadId: string) => db.getThreadDetail(threadId))
+  ipcMain.handle('mail:get-thread', async (_, threadId: string) => {
+    const detail = db.getThreadDetail(threadId)
+    return resolveInlineCidImagesForThread(detail, db, secrets)
+  })
   ipcMain.handle('mail:search', (_, query: string, accountIds?: string[], includeTrashAndJunk?: boolean) => {
     const parsed = parseNaturalLanguageSearch(query)
     const threads = db.searchThreads(parsed, accountIds, Boolean(includeTrashAndJunk))
