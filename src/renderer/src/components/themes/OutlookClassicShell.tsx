@@ -39,9 +39,12 @@ import { SubscriptionsView } from '../SubscriptionsView'
 import { AssistantView } from '../AssistantView'
 import { TodayBrief } from '../TodayBrief'
 import { buildReplyComposerState } from '../../utils/replyHelper'
+import { buildFolderTree, renderFolderIcon, type FolderTreeNode } from '../../utils/folderTree'
 import { useInstantRowHover } from '../../hooks/useInstantRowHover'
 import appIcon from '../../assets/icon.png'
-import type { Account, InboxCategory, MailboxId, Message, ThreadAISummary, ThreadSummary } from '../../../../shared/types'
+import type { Account, Folder, InboxCategory, MailboxId, Message, ThreadAISummary, ThreadSummary } from '../../../../shared/types'
+
+const THREAD_DND_MIME = 'application/x-everybox-threads'
 
 type RibbonTab = 'home' | 'send-receive' | 'view'
 type ListFilter = 'all' | 'unread' | 'people' | 'updates'
@@ -77,6 +80,7 @@ export const OutlookClassicShell: React.FC<{
     selectedThreadId,
     selectedThread,
     checkedThreadIds,
+    expandedFolderIds,
     searchQuery,
     sidebarVisible,
     assistantOpen,
@@ -85,6 +89,7 @@ export const OutlookClassicShell: React.FC<{
     setActiveView,
     setActiveMailbox,
     setActiveCategory,
+    toggleFolderExpanded,
     toggleAssistant,
     selectAllAccounts,
     soloAccount,
@@ -99,6 +104,7 @@ export const OutlookClassicShell: React.FC<{
     archiveThreads,
     trashThreads,
     snoozeThreads,
+    moveThreadsToFolder,
     toggleStarThread,
     toggleReadThread,
     triggerSync,
@@ -127,6 +133,55 @@ export const OutlookClassicShell: React.FC<{
   const scrollContainerRef = useRef<HTMLDivElement | null>(null)
   const latestMsgRef = useRef<HTMLElement | null>(null)
   const initializedThreadIdRef = useRef<string | null>(null)
+  const [threadDropTargetKey, setThreadDropTargetKey] = useState<string | null>(null)
+  const springLoadTimerRef = useRef<number | null>(null)
+
+  const clearSpringLoad = () => {
+    if (springLoadTimerRef.current !== null) {
+      window.clearTimeout(springLoadTimerRef.current)
+      springLoadTimerRef.current = null
+    }
+  }
+
+  const scheduleSpringLoad = (fn: () => void) => {
+    clearSpringLoad()
+    springLoadTimerRef.current = window.setTimeout(() => {
+      springLoadTimerRef.current = null
+      fn()
+    }, 550)
+  }
+
+  const isThreadDragEvent = (e: React.DragEvent): boolean =>
+    Array.from(e.dataTransfer.types || []).includes(THREAD_DND_MIME)
+
+  const handleThreadDropOnFolder = (
+    e: React.DragEvent,
+    target: {
+      accountId: string
+      role: Folder['role']
+      folderName?: string
+      folderId?: string
+    }
+  ) => {
+    e.preventDefault()
+    e.stopPropagation()
+    clearSpringLoad()
+    setThreadDropTargetKey(null)
+    const raw = e.dataTransfer.getData(THREAD_DND_MIME)
+    if (!raw) return
+    let payload: { threadIds?: string[]; accountId?: string } | null = null
+    try {
+      payload = JSON.parse(raw) as { threadIds?: string[]; accountId?: string }
+    } catch {
+      return
+    }
+    if (!payload?.threadIds?.length) return
+    if (payload.accountId && payload.accountId !== target.accountId) {
+      showToast('Cannot move threads across different accounts', undefined, 3500)
+      return
+    }
+    void moveThreadsToFolder(payload.threadIds, target.role, target.folderName, target.folderId)
+  }
 
   const [folderPaneWidth, setFolderPaneWidth] = useState<number>(() => {
     const saved = Number(localStorage.getItem('everybox:outlook:folderWidth'))
@@ -379,7 +434,7 @@ export const OutlookClassicShell: React.FC<{
     )
   }
 
-  const getAccountTreeItems = (acc: Account) => {
+  const getAccountTreeData = (acc: Account) => {
     const accFolders = folders.filter((f) => f.accountId === acc.id)
     const standard: { role: 'inbox' | 'drafts' | 'sent' | 'trash' | 'junk' | 'archive'; label: string; icon: React.ReactNode }[] = [
       { role: 'inbox', label: 'Inbox', icon: <Inbox size={13} /> },
@@ -389,30 +444,118 @@ export const OutlookClassicShell: React.FC<{
       { role: 'junk', label: 'Junk Email', icon: <ShieldAlert size={13} /> },
       { role: 'archive', label: 'Archive', icon: <Archive size={13} /> }
     ]
-    const std = standard.map((s) => {
+    const standardItems = standard.map((s) => {
       const m = accFolders.find((f) => f.role === s.role)
       return {
         key: `${acc.id}:${s.role}`,
         label: s.label,
+        role: s.role as Folder['role'],
         mailbox: s.role as MailboxId,
-        customFolderName: null as string | null,
+        folderId: m?.id,
         icon: s.icon,
         total: s.role === 'inbox' ? acc.totalCount || m?.totalCount || 0 : m?.totalCount || 0,
         unread: s.role === 'inbox' ? acc.unreadCount || 0 : m?.unreadCount || 0
       }
     })
-    const custom = accFolders
-      .filter((f) => f.role === 'custom')
-      .map((f) => ({
-        key: f.id,
-        label: f.name,
-        mailbox: 'inbox' as MailboxId,
-        customFolderName: f.name,
-        icon: <FolderIcon size={13} />,
-        total: f.totalCount || 0,
-        unread: f.unreadCount || 0
-      }))
-    return [...std, ...custom]
+    const customTree = buildFolderTree(accFolders.filter((f) => f.role === 'custom' && !f.isHidden))
+    return { standardItems, customTree }
+  }
+
+  const renderOutlookFolderNode = (acc: Account, node: FolderTreeNode, isSolo: boolean): React.ReactNode => {
+    const folder = node.folder
+    const isExpanded = Boolean(expandedFolderIds[node.key])
+    const folderTargetName = folder ? folder.path || folder.name : node.fullPath
+    const active =
+      Boolean(folder) &&
+      activeView === 'mail' &&
+      isSolo &&
+      (activeFolderName === folder!.name || activeFolderName === folderTargetName)
+    const dropKey = `outlook-custom:${acc.id}:${node.key}`
+    const isDropTarget = threadDropTargetKey === dropKey
+    const displayUnread = node.hasChildren && !isExpanded ? node.rolledUpUnread : node.unreadCount
+    const displayTotal = folder?.totalCount || 0
+    const indentPx = 6 + node.depth * 14
+
+    return (
+      <div key={node.key}>
+        <div
+          onDragOver={(e) => {
+            if (!isThreadDragEvent(e)) return
+            if (!folder && !node.hasChildren) return
+            e.preventDefault()
+            e.stopPropagation()
+            e.dataTransfer.dropEffect = 'move'
+            if (folder && threadDropTargetKey !== dropKey) {
+              setThreadDropTargetKey(dropKey)
+            }
+            if (node.hasChildren && !isExpanded) {
+              scheduleSpringLoad(() => toggleFolderExpanded(node.key))
+            }
+          }}
+          onDragLeave={(e) => {
+            if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+              clearSpringLoad()
+              if (threadDropTargetKey === dropKey) setThreadDropTargetKey(null)
+            }
+          }}
+          onDrop={(e) => {
+            if (!folder || !isThreadDragEvent(e)) return
+            handleThreadDropOnFolder(e, {
+              accountId: acc.id,
+              role: 'custom',
+              folderName: folder.path || folder.name,
+              folderId: folder.id
+            })
+          }}
+          className="flex w-full items-center justify-between pr-2 py-0.5 text-[12px] transition rounded"
+          style={{
+            paddingLeft: `${indentPx}px`,
+            background: isDropTarget ? c.selected : active ? c.selected : 'transparent',
+            color: active ? c.blue : c.text,
+            outline: isDropTarget ? `1.5px solid ${c.blue}` : undefined,
+            fontWeight: active || displayUnread > 0 ? 600 : 400
+          }}
+        >
+          {node.hasChildren ? (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation()
+                toggleFolderExpanded(node.key)
+              }}
+              className="mr-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded hover:bg-black/10"
+              aria-label={isExpanded ? `Collapse ${node.name}` : `Expand ${node.name}`}
+            >
+              {isExpanded ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
+            </button>
+          ) : (
+            <span className="mr-0.5 inline-block w-4 shrink-0" />
+          )}
+
+          <button
+            type="button"
+            onClick={() => {
+              if (folder) {
+                void selectAccountMailbox(acc.id, 'inbox', folder.path || folder.name)
+              } else if (node.hasChildren) {
+                toggleFolderExpanded(node.key)
+              }
+            }}
+            className="flex min-w-0 flex-1 items-center gap-1.5 py-0.5 text-left"
+            title={node.fullPath}
+          >
+            {renderFolderIcon(folder?.icon, acc.provider === 'gmail', folder?.color, 13)}
+            <span className="truncate">{node.name}</span>
+          </button>
+
+          {renderOutlookCounts(displayTotal, displayUnread)}
+        </div>
+
+        {node.hasChildren && isExpanded && (
+          <div>{node.children.map((child) => renderOutlookFolderNode(acc, child, isSolo))}</div>
+        )}
+      </div>
+    )
   }
 
   const readerWidthMode = settings?.readerWidth || 'comfortable'
@@ -871,10 +1014,31 @@ export const OutlookClassicShell: React.FC<{
                 {accounts.map((acc) => {
                   const isExpanded = Boolean(expandedAccounts[acc.id])
                   const isSolo = activeAccountIds.length === 1 && activeAccountIds[0] === acc.id
-                  const treeItems = getAccountTreeItems(acc)
+                  const { standardItems, customTree } = getAccountTreeData(acc)
                   return (
                     <div key={acc.id}>
                       <div
+                        onDragOver={(e) => {
+                          if (!isThreadDragEvent(e)) return
+                          e.preventDefault()
+                          e.dataTransfer.dropEffect = 'move'
+                          if (!isExpanded) {
+                            scheduleSpringLoad(() =>
+                              setExpandedAccounts((prev) => ({ ...prev, [acc.id]: true }))
+                            )
+                          }
+                        }}
+                        onDragLeave={(e) => {
+                          if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                            clearSpringLoad()
+                          }
+                        }}
+                        onDrop={(e) => {
+                          if (!isThreadDragEvent(e)) return
+                          e.preventDefault()
+                          clearSpringLoad()
+                          setThreadDropTargetKey(null)
+                        }}
                         className="flex items-center gap-1 px-2 py-1 text-[12.5px] font-semibold"
                         style={{
                           background: isSolo && !activeFolderName ? c.hover : 'transparent',
@@ -901,24 +1065,46 @@ export const OutlookClassicShell: React.FC<{
                       </div>
 
                       {isExpanded && (
-                        <div className="pl-5">
-                          {treeItems.map((fi) => {
+                        <div className="pl-3">
+                          {standardItems.map((fi) => {
                             const active =
                               activeView === 'mail' &&
                               isSolo &&
-                              (fi.customFolderName
-                                ? activeFolderName === fi.customFolderName
-                                : !activeFolderName && activeMailbox === fi.mailbox)
+                              !activeFolderName &&
+                              activeMailbox === fi.mailbox
+                            const canDrop = ['inbox', 'archive', 'junk', 'trash'].includes(fi.role)
+                            const dropKey = `outlook-sys:${fi.key}`
+                            const isDropTarget = threadDropTargetKey === dropKey
                             return (
                               <button
                                 key={fi.key}
-                                onClick={() =>
-                                  void selectAccountMailbox(acc.id, fi.mailbox, fi.customFolderName)
-                                }
-                                className="flex w-full items-center justify-between px-2.5 py-1 text-[12px] transition"
+                                onClick={() => void selectAccountMailbox(acc.id, fi.mailbox, null)}
+                                onDragOver={(e) => {
+                                  if (!canDrop || !isThreadDragEvent(e)) return
+                                  e.preventDefault()
+                                  e.stopPropagation()
+                                  e.dataTransfer.dropEffect = 'move'
+                                  if (threadDropTargetKey !== dropKey) setThreadDropTargetKey(dropKey)
+                                }}
+                                onDragLeave={(e) => {
+                                  if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                                    if (threadDropTargetKey === dropKey) setThreadDropTargetKey(null)
+                                  }
+                                }}
+                                onDrop={(e) => {
+                                  if (!canDrop || !isThreadDragEvent(e)) return
+                                  handleThreadDropOnFolder(e, {
+                                    accountId: acc.id,
+                                    role: fi.role,
+                                    folderName: fi.label,
+                                    folderId: fi.folderId
+                                  })
+                                }}
+                                className="flex w-full items-center justify-between rounded px-2.5 py-1 text-[12px] transition"
                                 style={{
-                                  background: active ? c.selected : 'transparent',
+                                  background: isDropTarget ? c.selected : active ? c.selected : 'transparent',
                                   color: active ? c.blue : c.text,
+                                  outline: isDropTarget ? `1.5px solid ${c.blue}` : undefined,
                                   fontWeight: active || fi.unread > 0 ? 600 : 400
                                 }}
                               >
@@ -930,6 +1116,7 @@ export const OutlookClassicShell: React.FC<{
                               </button>
                             )
                           })}
+                          {customTree.map((node) => renderOutlookFolderNode(acc, node, isSolo))}
                         </div>
                       )}
                     </div>
@@ -1076,6 +1263,19 @@ export const OutlookClassicShell: React.FC<{
                           <div
                             key={t.id}
                             data-thread-id={t.id}
+                            draggable
+                            onDragStart={(e) => {
+                              const dragIds =
+                                checkedThreadIds.includes(t.id) && checkedThreadIds.length > 0
+                                  ? checkedThreadIds
+                                  : [t.id]
+                              e.dataTransfer.setData(
+                                THREAD_DND_MIME,
+                                JSON.stringify({ threadIds: dragIds, accountId: t.accountId })
+                              )
+                              e.dataTransfer.setData('text/plain', t.subject || 'Conversation')
+                              e.dataTransfer.effectAllowed = 'move'
+                            }}
                             {...getRowHoverProps(t.id)}
                             onClick={() => void selectThread(t.id)}
                             onDoubleClick={(e) => {
