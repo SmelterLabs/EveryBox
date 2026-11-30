@@ -153,6 +153,82 @@ export const Sidebar: React.FC<{ width?: number }> = ({ width = 244 }) => {
     account: Account
     folder: Folder
   } | null>(null)
+  const [syncClockMs, setSyncClockMs] = useState(() => Date.now())
+
+  useEffect(() => {
+    const id = window.setInterval(() => setSyncClockMs(Date.now()), 30_000)
+    return () => window.clearInterval(id)
+  }, [])
+
+  const syncFooter = useMemo(() => {
+    const realAccounts = accounts.filter((a) => a.isEnabled && !a.isDemo)
+    const activeSyncing = isSyncing || realAccounts.some((a) => a.syncStatus === 'syncing')
+    const errored = realAccounts.filter((a) => a.syncStatus === 'error')
+    const syncedTimes = realAccounts
+      .map((a) => a.lastSyncAt)
+      .filter((t): t is number => typeof t === 'number' && t > 0)
+    const allSyncedOnce = realAccounts.length > 0 && syncedTimes.length === realAccounts.length
+    const oldestSyncAt = allSyncedOnce ? Math.min(...syncedTimes) : null
+    const ageMs = oldestSyncAt !== null ? Math.max(0, syncClockMs - oldestSyncAt) : null
+
+    const formatAge = (ms: number): string => {
+      const mins = Math.floor(ms / 60_000)
+      if (mins < 1) return 'now'
+      if (mins < 60) return `${mins}m`
+      const hrs = Math.floor(mins / 60)
+      if (hrs < 24) return `${hrs}h`
+      return `${Math.floor(hrs / 24)}d`
+    }
+
+    if (activeSyncing) {
+      return {
+        syncing: true,
+        dotColor: 'var(--accent)',
+        label: 'Syncing…',
+        ageText: '',
+        tooltip: 'Sending & receiving mail and calendars…'
+      }
+    }
+    if (errored.length > 0) {
+      const details = errored.map((a) => `${a.name}: ${a.syncError || 'Sync failed'}`).join('\n')
+      return {
+        syncing: false,
+        dotColor: 'var(--danger)',
+        label: 'Send / Receive',
+        ageText: `${errored.length} err`,
+        tooltip: `Click to retry Send / Receive\n${details}`
+      }
+    }
+    if (realAccounts.length === 0) {
+      return {
+        syncing: false,
+        dotColor: 'var(--text-muted)',
+        label: 'Send / Receive',
+        ageText: '',
+        tooltip: 'Send & receive all accounts and calendars'
+      }
+    }
+    if (ageMs === null) {
+      return {
+        syncing: false,
+        dotColor: '#f59e0b',
+        label: 'Send / Receive',
+        ageText: '',
+        tooltip: 'Not synced yet — click to send & receive all accounts'
+      }
+    }
+    const isStale = ageMs > 10 * 60_000
+    const ageShort = formatAge(ageMs)
+    return {
+      syncing: false,
+      dotColor: isStale ? '#f59e0b' : 'var(--success)',
+      label: 'Send / Receive',
+      ageText: ageShort,
+      tooltip: `Send & receive all accounts and calendars (last checked ${
+        ageShort === 'now' ? 'just now' : `${ageShort} ago`
+      })`
+    }
+  }, [accounts, isSyncing, syncClockMs])
 
   useEffect(() => {
     const unsub = window.glassmail.onReminderDue((reminderId) => {
@@ -2084,14 +2160,28 @@ export const Sidebar: React.FC<{ width?: number }> = ({ width = 244 }) => {
         style={{ borderColor: 'var(--border-subtle)' }}
       >
         <button
+          type="button"
           onClick={() => void triggerSync()}
-          className="flex items-center gap-2 text-[12px] transition hover:opacity-80"
-          style={{ color: 'var(--text-secondary)' }}
-          title="Sync all accounts & calendars now"
+          className="flex min-w-0 items-center gap-1.5 rounded-lg border px-2 py-1 text-[11.5px] font-medium transition hover:bg-[var(--bg-hover)] cursor-pointer"
+          style={{
+            color: 'var(--text-primary)',
+            borderColor: 'var(--border-subtle)',
+            background: 'var(--bg-elevated)'
+          }}
+          title={syncFooter.tooltip}
+          aria-label="Send and Receive mail"
         >
-          <span className="h-2 w-2 rounded-full" style={{ background: isSyncing ? 'var(--accent)' : 'var(--success)' }} />
-          <RefreshCw size={12} className={isSyncing ? 'animate-spin' : ''} />
-          <span>{isSyncing ? 'Syncing…' : 'Up to date'}</span>
+          <span className="h-2 w-2 shrink-0 rounded-full" style={{ background: syncFooter.dotColor }} />
+          <RefreshCw size={12} className={`shrink-0 ${syncFooter.syncing ? 'animate-spin' : ''}`} />
+          <span className="truncate">{syncFooter.label}</span>
+          {syncFooter.ageText && (
+            <span
+              className="shrink-0 text-[10.5px] tabular-nums"
+              style={{ color: syncFooter.dotColor === 'var(--danger)' ? 'var(--danger)' : 'var(--text-muted)' }}
+            >
+              · {syncFooter.ageText}
+            </span>
+          )}
         </button>
 
         <div className="flex items-center gap-1">

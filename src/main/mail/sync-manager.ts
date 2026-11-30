@@ -61,6 +61,7 @@ export interface ThreadMutationSnapshot {
 
 export class SyncManager {
   private timer: NodeJS.Timeout | null = null
+  private startupSyncTimer: NodeJS.Timeout | null = null
   private backfillStartupTimer: NodeJS.Timeout | null = null
   private backfillTimer: NodeJS.Timeout | null = null
   private backfillRunning = false
@@ -114,6 +115,13 @@ export class SyncManager {
 
   startBackgroundLoop(): void {
     if (this.timer) return
+    // Sync immediately on launch so new mail arrives right away instead of waiting for the first poll interval
+    this.startupSyncTimer = setTimeout(() => {
+      this.startupSyncTimer = null
+      void this.processScheduledEmails()
+      void this.syncAllAccounts(true)
+    }, 1_200)
+
     // Every 45 seconds: process due scheduled emails, wake snoozed threads, and sync active real accounts
     this.timer = setInterval(() => {
       void this.processScheduledEmails()
@@ -131,6 +139,10 @@ export class SyncManager {
   }
 
   stop(): void {
+    if (this.startupSyncTimer) {
+      clearTimeout(this.startupSyncTimer)
+      this.startupSyncTimer = null
+    }
     if (this.timer) {
       clearInterval(this.timer)
       this.timer = null
