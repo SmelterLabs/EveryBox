@@ -1,0 +1,215 @@
+// Phone Sync wire protocol, shared by EveryBox Desktop (the bridge) and EveryBox Mobile.
+//
+// The carrier is plain HTTP on the local network, so every request and reply body is sealed
+// with XChaCha20-Poly1305 under a key only the two ends hold:
+// - pairing: a fresh random secret the desktop shows only inside the pairing QR code / link;
+// - afterwards: a per-device key the desktop hands out inside the sealed pairing reply.
+// A request names its device id in the clear and carries the route, payload and a timestamp
+// inside the envelope; its random nonce doubles as the replay guard. A reply is sealed under
+// the same key and bound to the request nonce, so a recorded reply cannot answer another request.
+// Pure TypeScript: no Node or React Native imports, randomness is passed in.
+import { xchacha20poly1305 } from '@noble/ciphers/chacha'
+import { hkdf } from '@noble/hashes/hkdf'
+import { sha256 } from '@noble/hashes/sha2'
+
+export type RandomBytes = (length: number) => Uint8Array
+
+/** What travels on the wire: `d` is the device id (absent while pairing), `n` the nonce, `c` the sealed body. */
+export interface CompanionEnvelope {
+  d?: string
+  n: string
+  c: string
+}
+
+export interface CompanionRequest {
+  deviceId: string | undefined
+  nonce: string
+  /** The key the request was sealed with; the reply must be sealed with it too. */
+  secret: string
+  path: string
+  body: Record<string, unknown>
+}
+
+export interface CompanionReply {
+  status: number
+  body: Record<string, unknown>
+}
+
+/** How far a request's timestamp may be from the desktop clock; also how long nonces are remembered. */
+export const COMPANION_CLOCK_SLACK_MS = 5 * 60_000
+
+const PAIRING_LINK_PREFIX = 'everybox://pair-desktop?'
+
+const B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_'
+
+function toBase64Url(bytes: Uint8Array): string {
+  let out = ''
+  for (let i = 0; i < bytes.length; i += 3) {
+    const n = (bytes[i] << 16) | ((bytes[i + 1] ?? 0) << 8) | (bytes[i + 2] ?? 0)
+    out += B64[(n >> 18) & 63] + B64[(n >> 12) & 63]
+    if (i + 1 < bytes.length) out += B64[(n >> 6) & 63]
+    if (i + 2 < bytes.length) out += B64[n & 63]
+  }
+  return out
+}
+
+function fromBase64Url(text: string): Uint8Array | null {
+  if (!/^[A-Za-z0-9_-]*$/.test(text) || text.length % 4 === 1) return null
+  const out = new Uint8Array(Math.floor((text.length * 3) / 4))
+  let bits = 0
+  let value = 0
+  let o = 0
+  for (let i = 0; i < text.length; i++) {
+    value = (value << 6) | B64.indexOf(text[i])
+    bits += 6
+    if (bits >= 8) {
+      bits -= 8
+      out[o++] = (value >> bits) & 255
+    }
+  }
+  return out
+}
+
+// JSON with every non-ASCII character written as \uXXXX, so one byte per character on the wire
+// and no UTF-8 codec is needed (React Native's Hermes has no TextDecoder).
+function jsonBytes(value: unknown): Uint8Array {
+  const ascii = JSON.stringify(value).replace(
+    /[\u007f-\uffff]/g,
+    (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, '0')}`
+  )
+  const bytes = new Uint8Array(ascii.length)
+  for (let i = 0; i < ascii.length; i++) bytes[i] = ascii.charCodeAt(i)
+  return bytes
+}
+
+function bytesJson(bytes: Uint8Array): unknown {
+  let text = ''
+  for (let i = 0; i < bytes.length; i += 8192) {
+    text += String.fromCharCode(...bytes.subarray(i, i + 8192))
+  }
+  return JSON.parse(text)
+}
+
+// Requests and replies use different keys, so a request can never be reflected back as a reply
+function directionKey(secret: string, direction: 'request' | 'reply'): Uint8Array {
+  const ikm = fromBase64Url(secret)
+  if (!ikm || ikm.length < 16) throw new Error('Phone Sync key is not valid. Pair the phone again.')
+  return hkdf(sha256, ikm, undefined, `everybox-companion/${direction}`, 32)
+}
+
+function seal(secret: string, direction: 'request' | 'reply', aad: string, value: unknown, random: RandomBytes): { n: string; c: string } {
+  const key = directionKey(secret, direction)
+  const nonce = random(24)
+  const sealed = xchacha20poly1305(key, nonce, jsonBytes(aad)).encrypt(jsonBytes(value))
+  return { n: toBase64Url(nonce), c: toBase64Url(sealed) }
+}
+
+function open(secret: string, direction: 'request' | 'reply', aad: string, nonce: string, sealed: string): unknown {
+  const key = directionKey(secret, direction)
+  const n = fromBase64Url(nonce)
+  const c = fromBase64Url(sealed)
+  if (!n || n.length !== 24 || !c) return undefined
+  try {
+    return bytesJson(xchacha20poly1305(key, n, jsonBytes(aad)).decrypt(c))
+  } catch {
+    // Wrong key, tampered bytes or a reply from something that is not the paired desktop
+    return undefined
+  }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+export function sealCompanionRequest(
+  secret: string,
+  deviceId: string | undefined,
+  path: string,
+  body: Record<string, unknown>,
+  now: number,
+  random: RandomBytes
+): CompanionEnvelope {
+  const sealed = seal(secret, 'request', `request:${deviceId ?? 'pair'}`, { path, body, ts: now }, random)
+  return deviceId === undefined ? sealed : { d: deviceId, ...sealed }
+}
+
+/**
+ * Opens a request as it arrives from the network. `secretFor` names the key for the device id in
+ * the clear (undefined = a pairing request). Returns null for anything that is not a well-formed
+ * envelope, does not open under that key, or carries a timestamp outside the clock slack.
+ */
+export function openCompanionRequest(
+  raw: unknown,
+  secretFor: (deviceId: string | undefined) => string | null | undefined,
+  now: number
+): CompanionRequest | null {
+  if (!isRecord(raw) || typeof raw.n !== 'string' || typeof raw.c !== 'string') return null
+  if (raw.d !== undefined && typeof raw.d !== 'string') return null
+  const deviceId = raw.d
+  const secret = secretFor(deviceId)
+  if (!secret) return null
+  const inner = open(secret, 'request', `request:${deviceId ?? 'pair'}`, raw.n, raw.c)
+  if (!isRecord(inner) || typeof inner.path !== 'string' || typeof inner.ts !== 'number') return null
+  if (Math.abs(now - inner.ts) > COMPANION_CLOCK_SLACK_MS) return null
+  return { deviceId, nonce: raw.n, secret, path: inner.path, body: isRecord(inner.body) ? inner.body : {} }
+}
+
+export function sealCompanionReply(secret: string, requestNonce: string, reply: CompanionReply, random: RandomBytes): CompanionEnvelope {
+  return seal(secret, 'reply', `reply:${requestNonce}`, reply, random)
+}
+
+/** Opens a reply to the request sealed with `requestNonce`; null when it is not from the key holder. */
+export function openCompanionReply(secret: string, requestNonce: string, raw: unknown): CompanionReply | null {
+  if (!isRecord(raw) || typeof raw.n !== 'string' || typeof raw.c !== 'string') return null
+  const inner = open(secret, 'reply', `reply:${requestNonce}`, raw.n, raw.c)
+  if (!isRecord(inner) || typeof inner.status !== 'number' || !isRecord(inner.body)) return null
+  return { status: inner.status, body: inner.body }
+}
+
+export function buildPairingLink(urls: string[], secret: string): string {
+  return `${PAIRING_LINK_PREFIX}u=${encodeURIComponent(urls.join(','))}&s=${encodeURIComponent(secret)}`
+}
+
+const BRIDGE_ADDRESS_ERROR =
+  'EveryBox only pairs with a desktop on your own network: a private address such as 192.168.x.x or 10.x.x.x, a Tailscale address (100.64.x.x to 100.127.x.x or a .ts.net name), or this device.'
+
+/**
+ * Reads a pairing link (the text the desktop's QR code holds). Every bridge address must be plain
+ * http to a private-range, CGNAT (100.64.0.0/10) or loopback IPv4 address, `localhost`, or a
+ * `.ts.net` name; the secret must carry at least 128 bits.
+ */
+export function parsePairingLink(link: string): { ok: true; urls: string[]; secret: string } | { ok: false; error: string } {
+  const text = link.trim()
+  if (text.slice(0, PAIRING_LINK_PREFIX.length).toLowerCase() !== PAIRING_LINK_PREFIX) {
+    return { ok: false, error: 'Paste the whole pairing link from EveryBox Desktop › Settings › Phone Sync. It starts with everybox://pair-desktop' }
+  }
+  const params = new Map<string, string>()
+  for (const part of text.slice(PAIRING_LINK_PREFIX.length).split('&')) {
+    const eq = part.indexOf('=')
+    const value = eq < 0 ? '' : part.slice(eq + 1)
+    // Only ASCII escapes are valid here, which also keeps decodeURIComponent from throwing
+    if (/%(?![0-7][0-9a-f])/i.test(value)) return { ok: false, error: 'This pairing link is damaged. Copy it again from EveryBox Desktop.' }
+    params.set(eq < 0 ? part : part.slice(0, eq), decodeURIComponent(value))
+  }
+  const secret = params.get('s') ?? ''
+  if (!/^[A-Za-z0-9_-]{22,}$/.test(secret)) {
+    return { ok: false, error: 'This pairing link is incomplete. Make a new QR code in EveryBox Desktop and copy its link again.' }
+  }
+  const urls = Array.from(new Set((params.get('u') ?? '').split(',').map((u) => u.trim().replace(/\/+$/, '')).filter(Boolean)))
+  if (urls.length === 0) return { ok: false, error: BRIDGE_ADDRESS_ERROR }
+  for (const url of urls) {
+    const m = /^http:\/\/([a-z0-9.-]+)(?::(\d{1,5}))?$/i.exec(url)
+    const host = m ? m[1].toLowerCase() : ''
+    const ip = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host)?.slice(1).map(Number)
+    const allowed = ip
+      ? ip.every((n) => n <= 255) &&
+        (ip[0] === 10 ||
+          ip[0] === 127 ||
+          (ip[0] === 172 && ip[1] >= 16 && ip[1] <= 31) ||
+          (ip[0] === 192 && ip[1] === 168) ||
+          (ip[0] === 100 && ip[1] >= 64 && ip[1] <= 127))
+      : host === 'localhost' || /^[a-z0-9-]+(\.[a-z0-9-]+)*\.ts\.net$/.test(host)
+    if (!allowed) return { ok: false, error: `${BRIDGE_ADDRESS_ERROR} Refused: ${url}` }
+  }
+  return { ok: true, urls, secret }
+}

@@ -236,6 +236,8 @@ export interface CalendarInvite {
   method?: string
   status?: 'NEEDS-ACTION' | 'ACCEPTED' | 'TENTATIVE' | 'DECLINED' | 'CANCELLED'
   calendarEventId?: string
+  /** Set when the email's meeting link or organizer differs from the matched calendar event's. */
+  calendarMismatch?: boolean
   rawIcs: string
 }
 
@@ -619,7 +621,8 @@ export type AssistantProposedAction =
       label: string
       description: string
       rule: Omit<AutopilotRule, 'id' | 'runCount' | 'lastRunAt' | 'createdAt'>
-      alsoApplyThreadIds?: string[]
+      // Inbox threads that already meet the rule's own conditions, which "Enable Rule & … Now" acts on
+      preview: { threadId: string; from: string; subject: string }[]
     }
   | {
       id: string
@@ -627,8 +630,8 @@ export type AssistantProposedAction =
       label: string
       description: string
       threadIds: string[]
-      // First few threads (sender address, subject) read from the database
-      preview?: { from: string; subject: string }[]
+      // Every affected thread (sender address, subject) read from the database, newest first
+      preview: { threadId: string; from: string; subject: string }[]
     }
   | {
       id: string
@@ -637,7 +640,7 @@ export type AssistantProposedAction =
       description: string
       threadIds: string[]
       folderName: string
-      preview?: { from: string; subject: string }[]
+      preview: { threadId: string; from: string; subject: string }[]
     }
 
 export interface AssistantResponse {

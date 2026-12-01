@@ -575,7 +575,7 @@ export async function syncSingleAccount(account: StoredAccount): Promise<{ synce
           remoteUid: m.uid,
           remoteId: String(m.uid),
           remoteFolder: m.folderPath,
-          messageIdHeader: m.messageId,
+          messageIdHeader: m.messageId ?? '',
           fromName: m.fromName || m.fromEmail || 'Unknown',
           fromEmail: m.fromEmail || '',
           toLabel,

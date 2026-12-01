@@ -372,7 +372,10 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
           label: 'Ask EveryBox AI about this…',
           icon: <Sparkles size={13} />,
           onClick: () =>
-            askAssistantPrompt(`Regarding the email "${selectedThread.subject}": "${snippet}" — explain or summarize what I need to know.`)
+            askAssistantPrompt('Explain or summarize what I need to know about the text I selected in this email.', {
+              subject: selectedThread.subject,
+              text: snippet
+            })
         },
         {
           label: 'Create calendar event from selection',
@@ -1408,7 +1411,6 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
                   {m.calendarInvite && (() => {
                     const inv = m.calendarInvite
                     const startDt = new Date(inv.startIso)
-                    const endDt = new Date(inv.endIso)
                     const timeLabel = inv.allDay
                       ? `${startDt.toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' })} · All day`
                       : formatImplicitEventTime(inv.startIso, inv.endIso)
@@ -1445,7 +1447,15 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
                                     Cancelled
                                   </span>
                                 )}
-                                {inv.calendarEventId && !isCancelled && (
+                                {inv.calendarEventId && inv.calendarMismatch && !isCancelled && (
+                                  <span
+                                    className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-medium"
+                                    style={{ background: 'rgba(239,68,68,0.14)', color: 'var(--danger)' }}
+                                  >
+                                    <AlertTriangle size={10} /> This email's link or organizer differs from your calendar
+                                  </span>
+                                )}
+                                {inv.calendarEventId && !inv.calendarMismatch && !isCancelled && (
                                   <span
                                     className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-medium"
                                     style={{ background: 'var(--accent-soft)', color: 'var(--accent-text)' }}
@@ -1513,16 +1523,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
                               <button
                                 type="button"
                                 onClick={async () => {
-                                  await window.glassmail.createCalendarEvent({
-                                    accountId: m.accountId,
-                                    title: inv.summary,
-                                    location: inv.location,
-                                    description: inv.description,
-                                    startAt: startDt.getTime(),
-                                    endAt: endDt.getTime(),
-                                    allDay: Boolean(inv.allDay),
-                                    attendees: (inv.attendees || []).map((a) => a.email).filter(Boolean)
-                                  })
+                                  await window.glassmail.addInviteToCalendar(m.threadId, m.id)
                                   await refreshTodayEvents()
                                   showToast('Added invite to your combined calendar')
                                 }}

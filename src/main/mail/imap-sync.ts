@@ -1,11 +1,12 @@
-import { ImapFlow } from 'imapflow'
+import { ImapFlow, type MessageStructureObject } from 'imapflow'
 import { simpleParser } from 'mailparser'
 import nodemailer from 'nodemailer'
 import { readFile } from 'fs/promises'
 import type { GlassmailDB } from '../db/database'
 import type { SecretStore } from '../security/secrets'
 import type { Account, Attachment, EmailAddress, Folder, Message, SendEmailPayload } from '../../shared/types'
-import { cleanSnippet, decodeHtmlEntities } from '../../shared/html-entities'
+import { cleanSnippet } from '../../shared/html-entities'
+import { htmlToText } from '../../shared/html-text'
 import {
   classifyCategory,
   detectScamWarning,
@@ -307,18 +308,7 @@ export async function syncImapAccount(
                 const rawSubject = (parsed.subject || '').trim()
                 const subject = rawSubject || '(No subject)'
                 const rawHtml = typeof parsed.html === 'string' ? parsed.html : ''
-                const text =
-                  parsed.text ||
-                  (rawHtml
-                    ? decodeHtmlEntities(
-                        rawHtml
-                          .replace(/<style[\s\S]*?<\/style>/gi, '')
-                          .replace(/<script[\s\S]*?<\/script>/gi, '')
-                          .replace(/<[^>]+>/g, ' ')
-                      )
-                        .replace(/\s+/g, ' ')
-                        .trim()
-                    : '')
+                const text = parsed.text || htmlToText(rawHtml)
                 const stripped = privacy.stripTrackingPixels
                   ? stripTrackingPixels(rawHtml)
                   : { html: rawHtml, trackersBlocked: 0 }
@@ -675,18 +665,16 @@ export async function mutateImapMessages(
   return uidMap
 }
 
-export async function fetchImapAttachment(
+// Opens one connection to the message's own folder (UIDs are numbered per folder) and runs `use` there.
+async function inImapMessageFolder<T>(
   account: Account,
   secrets: SecretStore,
-  opts: {
-    uid: number
-    folderRole: Folder['role']
-    folderName?: string
-    filename: string
-  }
-): Promise<Buffer | null> {
+  folderRole: Folder['role'],
+  folderName: string | undefined,
+  use: (client: ImapFlow) => Promise<T | null>
+): Promise<T | null> {
   const password = secrets.get(`imap_pass:${account.id}`)
-  if (!password || !account.imapHost || !Number.isFinite(opts.uid) || opts.uid <= 0) return null
+  if (!password || !account.imapHost) return null
 
   const client = createImapClient({
     host: account.imapHost,
@@ -699,12 +687,10 @@ export async function fetchImapAttachment(
   await client.connect()
   try {
     const mailboxes = await client.list()
-    const findPath = (role: Folder['role'], folderName?: string): string | null => {
-      if (role === 'custom' && folderName) {
+    const findPath = (role: Folder['role'], name?: string): string | null => {
+      if (role === 'custom' && name) {
         const exact = mailboxes.find(
-          (mb) =>
-            mb.path.toLowerCase() === folderName.toLowerCase() ||
-            mb.name.toLowerCase() === folderName.toLowerCase()
+          (mb) => mb.path.toLowerCase() === name.toLowerCase() || mb.name.toLowerCase() === name.toLowerCase()
         )
         return exact ? exact.path : null
       }
@@ -715,23 +701,74 @@ export async function fetchImapAttachment(
       return byName ? byName.path : null
     }
 
-    // UIDs are numbered per folder, so only the message's own folder is asked, and only an
-    // attachment with the listed name is returned; anything else is a different file.
-    const mbPath = findPath(opts.folderRole, opts.folderName)
+    const mbPath = findPath(folderRole, folderName)
     if (!mbPath) return null
     const lock = await client.getMailboxLock(mbPath)
     try {
-      const fetched = await client.fetchOne(String(opts.uid), { source: true }, { uid: true })
-      if (!fetched || !fetched.source) return null
-      const targetLower = (opts.filename || '').toLowerCase()
-      const hit = (await simpleParser(fetched.source)).attachments.find((a) => (a.filename || '').toLowerCase() === targetLower)
-      return hit && hit.content.length > 0 ? hit.content : null
+      return await use(client)
     } finally {
       lock.release()
     }
   } finally {
     await closeImapClient(client)
   }
+}
+
+export async function fetchImapAttachment(
+  account: Account,
+  secrets: SecretStore,
+  opts: {
+    uid: number
+    folderRole: Folder['role']
+    folderName?: string
+    filename: string
+  }
+): Promise<Buffer | null> {
+  if (!Number.isFinite(opts.uid) || opts.uid <= 0) return null
+  // Only an attachment with the listed name is returned; anything else is a different file.
+  return inImapMessageFolder(account, secrets, opts.folderRole, opts.folderName, async (client) => {
+    const fetched = await client.fetchOne(String(opts.uid), { source: true }, { uid: true })
+    if (!fetched || !fetched.source) return null
+    const targetLower = (opts.filename || '').toLowerCase()
+    const hit = (await simpleParser(fetched.source)).attachments.find((a) => (a.filename || '').toLowerCase() === targetLower)
+    return hit && hit.content.length > 0 ? hit.content : null
+  })
+}
+
+// Downloads only the image parts whose Content-ID is asked for (ids lowercased, without <>), one at a time on one
+// connection. A part larger than maxBytes is never downloaded, and the rest of the message is never fetched.
+export async function fetchImapInlineImages(
+  account: Account,
+  secrets: SecretStore,
+  opts: {
+    uid: number
+    folderRole: Folder['role']
+    folderName?: string
+    contentIds: Set<string>
+    maxBytes: number
+  }
+): Promise<Map<string, Buffer>> {
+  const found = new Map<string, Buffer>()
+  if (!Number.isFinite(opts.uid) || opts.uid <= 0 || opts.contentIds.size === 0) return found
+  await inImapMessageFolder(account, secrets, opts.folderRole, opts.folderName, async (client) => {
+    const fetched = await client.fetchOne(String(opts.uid), { bodyStructure: true }, { uid: true })
+    const nodes: MessageStructureObject[] = fetched && fetched.bodyStructure ? [fetched.bodyStructure] : []
+    while (nodes.length > 0) {
+      const node = nodes.shift()!
+      nodes.push(...(node.childNodes || []))
+      const cid = (node.id || '').trim().replace(/^<|>$/g, '').toLowerCase()
+      // The listed size is the encoded part; base64 makes it about a third larger than the image
+      if (!node.part || !/^image\//i.test(node.type) || !opts.contentIds.has(cid) || found.has(cid)) continue
+      if ((node.size || 0) > opts.maxBytes * 1.4) continue
+      const { content } = await client.download(String(opts.uid), node.part, { uid: true, maxBytes: opts.maxBytes + 1 })
+      const chunks: Buffer[] = []
+      for await (const chunk of content) chunks.push(chunk as Buffer)
+      const buf = Buffer.concat(chunks)
+      if (buf.length > 0 && buf.length <= opts.maxBytes) found.set(cid, buf)
+    }
+    return null
+  })
+  return found
 }
 
 // ---- IMAP Folder CRUD ----

@@ -1,19 +1,37 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'http'
 import { networkInterfaces, hostname } from 'os'
-import { randomBytes, randomInt, timingSafeEqual } from 'crypto'
+import { randomBytes } from 'crypto'
 import type { GlassmailDB } from '../db/database'
 import type { SecretStore } from '../security/secrets'
 import type { SyncManager } from '../mail/sync-manager'
 import type { Folder } from '../../shared/types'
 import { parseSendEmailPayload } from '../security/ipc-input'
+import {
+  COMPANION_CLOCK_SLACK_MS,
+  buildPairingLink,
+  openCompanionRequest,
+  sealCompanionReply,
+  type CompanionReply
+} from '../../../packages/shared/src/companion'
 
 export const COMPANION_DEFAULT_PORT = 47832
-const COMPANION_TOKEN_SECRET_KEY = 'companion:bearer_token'
+// Paired phones, each with its own id and key: JSON array of CompanionDevice in the secret store
+const COMPANION_DEVICES_SECRET_KEY = 'companion:devices'
 const COMPANION_ENABLED_KV = 'companion_bridge_enabled'
+// Generated once; a phone remembers it so a different desktop cannot take over its accounts
+const COMPANION_DESKTOP_ID_KV = 'companion_desktop_id'
 const MAX_BODY_BYTES = 1_048_576 // 1 MiB
-// Wrong guesses allowed before a pairing code stops working. Without a limit a device on the
-// same network could try all the six-digit codes inside the five-minute window.
-const MAX_PAIRING_ATTEMPTS = 5
+// Requests that do not open (wrong key, replayed, garbage) allowed per source address per minute.
+// Failures never cancel the active pairing secret, so a stranger cannot stop a phone pairing.
+const MAX_FAILED_PER_MINUTE = 10
+
+interface CompanionDevice {
+  id: string
+  key: string
+  // Random id the phone keeps across pairings, so re-pairing the same phone replaces its entry
+  phoneId: string
+  pairedAt: number
+}
 
 // True when a request names this computer the way a phone app does: by IP address, by
 // `localhost`, or by this computer's own name. A web page that has been pointed at this port
@@ -44,7 +62,7 @@ export interface CompanionBridgeStatus {
   urls: string[]
   addresses: CompanionBridgeAddress[]
   hasPairedToken: boolean
-  pairingCode: string | null
+  pairingLink: string | null
   pairingExpiresAt: number | null
 }
 
@@ -57,7 +75,7 @@ function sendJson(res: ServerResponse, statusCode: number, body: unknown): void 
   res.end(payload)
 }
 
-function readJsonBody<T>(req: IncomingMessage): Promise<T> {
+function readJsonBody(req: IncomingMessage): Promise<unknown> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = []
     let total = 0
@@ -73,7 +91,7 @@ function readJsonBody<T>(req: IncomingMessage): Promise<T> {
     req.on('end', () => {
       try {
         const raw = Buffer.concat(chunks).toString('utf-8')
-        resolve((raw ? JSON.parse(raw) : {}) as T)
+        resolve(raw ? JSON.parse(raw) : {})
       } catch {
         reject(new Error('Invalid JSON payload'))
       }
@@ -141,9 +159,12 @@ function listReachableUrls(port: number): string[] {
 export class CompanionBridge {
   private server: Server | null = null
   private port = COMPANION_DEFAULT_PORT
-  private pairingCode: string | null = null
+  // Shown only inside the pairing QR code / link; never sent over the network
+  private pairingSecret: string | null = null
   private pairingExpiresAt: number | null = null
-  private pairingAttemptsLeft = 0
+  // Nonces of requests already answered, with their arrival time, so a recording cannot be replayed
+  private seenNonces = new Map<string, number>()
+  private failures = new Map<string, { count: number; since: number }>()
 
   constructor(
     private db: GlassmailDB,
@@ -165,7 +186,7 @@ export class CompanionBridge {
     const enabled = this.isEnabled()
     const now = Date.now()
     if (this.pairingExpiresAt && this.pairingExpiresAt < now) {
-      this.pairingCode = null
+      this.pairingSecret = null
       this.pairingExpiresAt = null
     }
     const addresses = listReachableAddresses(this.port)
@@ -176,8 +197,13 @@ export class CompanionBridge {
       hostName: hostname(),
       urls: addresses.map((a) => a.url),
       addresses,
-      hasPairedToken: Boolean(this.secrets.get(COMPANION_TOKEN_SECRET_KEY)),
-      pairingCode: this.pairingCode,
+      hasPairedToken: this.loadDevices().length > 0,
+      pairingLink: this.pairingSecret
+        ? buildPairingLink(
+            addresses.map((a) => a.url),
+            this.pairingSecret
+          )
+        : null,
       pairingExpiresAt: this.pairingExpiresAt
     }
   }
@@ -198,26 +224,26 @@ export class CompanionBridge {
     return this.getStatus()
   }
 
-  generatePairingCode(): { code: string; expiresAt: number; urls: string[] } {
+  generatePairingCode(): { link: string; expiresAt: number; urls: string[] } {
     if (!this.isEnabled()) {
       this.setEnabled(true)
     } else if (!this.server?.listening) {
       this.start()
     }
-    const raw = String(randomInt(100_000, 999_999))
-    this.pairingCode = raw
+    // 256 random bits per attempt, single use, valid five minutes
+    this.pairingSecret = randomBytes(32).toString('base64url')
     this.pairingExpiresAt = Date.now() + 5 * 60_000
-    this.pairingAttemptsLeft = MAX_PAIRING_ATTEMPTS
+    const urls = listReachableUrls(this.port)
     return {
-      code: raw,
+      link: buildPairingLink(urls, this.pairingSecret),
       expiresAt: this.pairingExpiresAt,
-      urls: listReachableUrls(this.port)
+      urls
     }
   }
 
   revokeTokens(): CompanionBridgeStatus {
-    this.secrets.delete(COMPANION_TOKEN_SECRET_KEY)
-    this.pairingCode = null
+    this.secrets.delete(COMPANION_DEVICES_SECRET_KEY)
+    this.pairingSecret = null
     this.pairingExpiresAt = null
     return this.getStatus()
   }
@@ -247,11 +273,15 @@ export class CompanionBridge {
     }
   }
 
-  private getOrCreateToken(): string {
-    const existing = this.secrets.get(COMPANION_TOKEN_SECRET_KEY)
+  private loadDevices(): CompanionDevice[] {
+    return JSON.parse(this.secrets.get(COMPANION_DEVICES_SECRET_KEY) || '[]') as CompanionDevice[]
+  }
+
+  private desktopId(): string {
+    const existing = this.db.getRawKv?.(COMPANION_DESKTOP_ID_KV)
     if (existing) return existing
-    const fresh = randomBytes(32).toString('base64url')
-    this.secrets.set(COMPANION_TOKEN_SECRET_KEY, fresh)
+    const fresh = randomBytes(16).toString('base64url')
+    this.db.setRawKv?.(COMPANION_DESKTOP_ID_KV, fresh)
     return fresh
   }
 
@@ -261,284 +291,281 @@ export class CompanionBridge {
     return Boolean(account && !account.isDemo && account.isEnabled)
   }
 
-  private isAuthorized(req: IncomingMessage): boolean {
-    const stored = this.secrets.get(COMPANION_TOKEN_SECRET_KEY)
-    if (!stored) return false
-    const header = req.headers.authorization || ''
-    if (!header.startsWith('Bearer ')) return false
-    const provided = header.slice('Bearer '.length).trim()
-    const a = Buffer.from(provided, 'utf-8')
-    const b = Buffer.from(stored, 'utf-8')
-    if (a.length !== b.length) return false
-    return timingSafeEqual(a, b)
+  private async handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    // The phone app is not a web page: it sends no Origin header and names this computer
+    // directly. Anything else is a browser being used to reach this port.
+    if (req.headers.origin || !isDirectBridgeHost(req.headers.host, hostname())) {
+      sendJson(res, 403, { ok: false, error: 'This address only accepts the EveryBox phone app.' })
+      return
+    }
+    if (req.method !== 'POST' || new URL(req.url || '/', 'http://127.0.0.1').pathname !== '/api/companion') {
+      sendJson(res, 404, { ok: false, error: 'Not found' })
+      return
+    }
+
+    const now = Date.now()
+    const source = req.socket.remoteAddress || ''
+    const failed = this.failures.get(source)
+    if (failed && now - failed.since < 60_000 && failed.count >= MAX_FAILED_PER_MINUTE) {
+      sendJson(res, 429, { ok: false, error: 'Too many attempts. Try again in a minute.' })
+      return
+    }
+    for (const [nonce, seenAt] of this.seenNonces) {
+      if (now - seenAt > 2 * COMPANION_CLOCK_SLACK_MS) this.seenNonces.delete(nonce)
+    }
+
+    // Every request is sealed: a pairing request under the secret shown in the QR code, every
+    // other request under the key of the device id it names in the clear.
+    const devices = this.loadDevices()
+    const pairingSecret = this.pairingSecret && this.pairingExpiresAt && this.pairingExpiresAt >= now ? this.pairingSecret : null
+    const request = openCompanionRequest(
+      await readJsonBody(req).catch(() => null),
+      (deviceId) => (deviceId === undefined ? pairingSecret : devices.find((d) => d.id === deviceId)?.key),
+      now
+    )
+    if (!request || this.seenNonces.has(request.nonce)) {
+      // One answer whether or not a pairing is active; a failure never cancels the pairing secret
+      this.failures.set(source, failed && now - failed.since < 60_000 ? { count: failed.count + 1, since: failed.since } : { count: 1, since: now })
+      sendJson(res, 401, { ok: false, error: 'This phone is not paired with this computer. Pair it again from Settings › Phone Sync.' })
+      return
+    }
+    this.seenNonces.set(request.nonce, now)
+
+    const reply = await (request.deviceId === undefined
+      ? Promise.resolve(this.pair(request.path, request.body, devices, now))
+      : this.route(request.path, request.body)
+    ).catch((err: unknown) => ({
+      status: 500,
+      body: { ok: false, error: err instanceof Error ? err.message : String(err) }
+    }))
+    sendJson(res, 200, sealCompanionReply(request.secret, request.nonce, reply, (n) => randomBytes(n)))
   }
 
-  private async handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    try {
-      // The phone app is not a web page: it sends no Origin header and names this computer
-      // directly. Anything else is a browser being used to reach this port.
-      if (req.headers.origin || !isDirectBridgeHost(req.headers.host, hostname())) {
-        sendJson(res, 403, { ok: false, error: 'This address only accepts the EveryBox phone app.' })
-        return
+  private pair(path: string, body: Record<string, unknown>, devices: CompanionDevice[], now: number): CompanionReply {
+    if (path !== '/pair') return { status: 404, body: { ok: false, error: 'Not found' } }
+    // Single use
+    this.pairingSecret = null
+    this.pairingExpiresAt = null
+    const phoneId = typeof body.phoneId === 'string' ? body.phoneId.slice(0, 64) : ''
+    const device: CompanionDevice = {
+      id: randomBytes(16).toString('base64url'),
+      key: randomBytes(32).toString('base64url'),
+      phoneId,
+      pairedAt: now
+    }
+    this.secrets.set(
+      COMPANION_DEVICES_SECRET_KEY,
+      JSON.stringify([...devices.filter((d) => !phoneId || d.phoneId !== phoneId), device])
+    )
+    const accounts = this.db
+      .listAccounts()
+      .filter((acc) => !acc.isDemo && acc.isEnabled)
+      .map((acc) => ({
+        id: acc.id,
+        provider: acc.provider,
+        name: acc.name,
+        email: acc.email,
+        color: acc.color,
+        icon: acc.icon,
+        calendarEnabled: acc.calendarEnabled !== false
+      }))
+    return {
+      status: 200,
+      body: {
+        ok: true,
+        deviceId: device.id,
+        deviceKey: device.key,
+        desktopId: this.desktopId(),
+        hostName: hostname(),
+        accounts
       }
-      const url = new URL(req.url || '/', `http://127.0.0.1:${this.port}`)
-      const path = url.pathname
+    }
+  }
 
-      if (req.method === 'GET' && path === '/api/companion/health') {
-        sendJson(res, 200, { ok: true, app: 'EveryBox Desktop', hostName: hostname() })
-        return
+  // What an authenticated, paired phone may do
+  private async route(path: string, body: Record<string, unknown>): Promise<CompanionReply> {
+    if (path === '/accounts') {
+      const accounts = this.db
+        .listAccounts()
+        .filter((acc) => !acc.isDemo && acc.isEnabled)
+        .map((acc) => ({
+          id: acc.id,
+          provider: acc.provider,
+          name: acc.name,
+          email: acc.email,
+          color: acc.color,
+          icon: acc.icon,
+          calendarEnabled: acc.calendarEnabled !== false
+        }))
+      return { status: 200, body: { ok: true, accounts } }
+    }
+
+    if (path === '/sync') {
+      const accountId = typeof body.accountId === 'string' ? body.accountId.trim() : ''
+      const limit = Math.min(80, Math.max(10, Number(body.limit) || 40))
+      if (!accountId || !this.isSharedAccount(accountId)) {
+        return { status: 400, body: { ok: false, error: 'Unknown account' } }
       }
+      const threads = this.db.listThreads({
+        accountIds: [accountId],
+        mailbox: 'inbox',
+        limit
+      })
 
-      if (req.method === 'POST' && path === '/api/companion/pair') {
-        const body = await readJsonBody<{ code?: unknown }>(req)
-        const submitted = (typeof body.code === 'string' ? body.code : '').replace(/\s+/g, '')
-        const now = Date.now()
-        if (
-          !this.pairingCode ||
-          !this.pairingExpiresAt ||
-          this.pairingExpiresAt < now ||
-          submitted.length !== 6
-        ) {
-          sendJson(res, 401, { ok: false, error: 'Invalid or expired pairing code.' })
-          return
-        }
-        const a = Buffer.from(submitted, 'utf-8')
-        const b = Buffer.from(this.pairingCode, 'utf-8')
-        if (a.length !== b.length || !timingSafeEqual(a, b)) {
-          this.pairingAttemptsLeft -= 1
-          if (this.pairingAttemptsLeft <= 0) {
-            this.pairingCode = null
-            this.pairingExpiresAt = null
-          }
-          sendJson(res, 401, { ok: false, error: 'Incorrect pairing code.' })
-          return
-        }
-        // Consume single-use code
-        this.pairingCode = null
-        this.pairingExpiresAt = null
-        const token = this.getOrCreateToken()
-        const accounts = this.db
-          .listAccounts()
-          .filter((acc) => !acc.isDemo && acc.isEnabled)
-          .map((acc) => ({
-            id: acc.id,
-            provider: acc.provider,
-            name: acc.name,
-            email: acc.email,
-            color: acc.color,
-            icon: acc.icon,
-            calendarEnabled: acc.calendarEnabled !== false
-          }))
-        sendJson(res, 200, {
-          ok: true,
-          token,
-          hostName: hostname(),
-          accounts
-        })
-        return
-      }
-
-      // All remaining routes require Bearer token authentication
-      if (!this.isAuthorized(req)) {
-        sendJson(res, 401, { ok: false, error: 'Unauthorized companion token.' })
-        return
-      }
-
-      if (req.method === 'GET' && path === '/api/companion/accounts') {
-        const accounts = this.db
-          .listAccounts()
-          .filter((acc) => !acc.isDemo && acc.isEnabled)
-          .map((acc) => ({
-            id: acc.id,
-            provider: acc.provider,
-            name: acc.name,
-            email: acc.email,
-            color: acc.color,
-            icon: acc.icon,
-            calendarEnabled: acc.calendarEnabled !== false
-          }))
-        sendJson(res, 200, { ok: true, accounts })
-        return
-      }
-
-      if (req.method === 'GET' && path === '/api/companion/sync') {
-        const accountId = url.searchParams.get('accountId')?.trim()
-        const limit = Math.min(80, Math.max(10, Number(url.searchParams.get('limit')) || 40))
-        if (!accountId || !this.isSharedAccount(accountId)) {
-          sendJson(res, 400, { ok: false, error: 'Unknown account' })
-          return
-        }
-
-        const threads = this.db.listThreads({
-          accountIds: [accountId],
-          mailbox: 'inbox',
-          limit
-        })
-
-        const hydratedThreads = threads.map((t) => {
-          const detail = this.db.getThreadDetail(t.id)
-          return {
-            id: t.id,
-            subject: t.subject,
-            snippet: t.snippet,
-            latestFrom: t.latestFrom,
-            lastMessageAt: t.lastMessageAt,
-            messageCount: t.messageCount,
-            isRead: t.isRead,
-            isStarred: t.isStarred,
-            isReplied: (detail?.messages || []).some((m) => m.isSent),
-            hasAttachments: t.hasAttachments,
-            category: t.category,
-            folderRole: t.folderRole,
-            signInCode: t.signInCode,
-            messages: (detail?.messages || []).map((m) => ({
-              id: m.id,
-              remoteId: m.remoteId,
-              messageIdHeader: m.messageIdHeader || m.id,
-              fromName: m.from?.name || m.from?.email || 'Unknown',
-              fromEmail: m.from?.email || '',
-              to: m.to || [],
-              subject: m.subject,
-              snippet: m.snippet,
-              bodyText: m.bodyText || '',
-              bodyHtml: m.bodyHtml || '',
-              sentAt: m.date,
-              isRead: m.isRead,
-              isStarred: m.isStarred,
-              isSelf: m.isSent,
-              attachments: (m.attachments || []).map((a) => ({
-                filename: a.filename,
-                contentType: a.mimeType || 'application/octet-stream',
-                size: a.size || 0
-              }))
+      const hydratedThreads = threads.map((t) => {
+        const detail = this.db.getThreadDetail(t.id)
+        return {
+          id: t.id,
+          subject: t.subject,
+          snippet: t.snippet,
+          latestFrom: t.latestFrom,
+          lastMessageAt: t.lastMessageAt,
+          messageCount: t.messageCount,
+          isRead: t.isRead,
+          isStarred: t.isStarred,
+          isReplied: (detail?.messages || []).some((m) => m.isSent),
+          hasAttachments: t.hasAttachments,
+          category: t.category,
+          folderRole: t.folderRole,
+          signInCode: t.signInCode,
+          messages: (detail?.messages || []).map((m) => ({
+            id: m.id,
+            remoteId: m.remoteId,
+            messageIdHeader: m.messageIdHeader || m.id,
+            fromName: m.from?.name || m.from?.email || 'Unknown',
+            fromEmail: m.from?.email || '',
+            to: m.to || [],
+            subject: m.subject,
+            snippet: m.snippet,
+            bodyText: m.bodyText || '',
+            bodyHtml: m.bodyHtml || '',
+            sentAt: m.date,
+            isRead: m.isRead,
+            isStarred: m.isStarred,
+            isSelf: m.isSent,
+            attachments: (m.attachments || []).map((a) => ({
+              filename: a.filename,
+              contentType: a.mimeType || 'application/octet-stream',
+              size: a.size || 0
             }))
-          }
-        })
-
-        const now = Date.now()
-        const events = this.db
-          .listCalendarEvents(now - 7 * 86_400_000, now + 35 * 86_400_000, [accountId])
-          .map((ev) => ({
-            id: ev.id,
-            calendarId: ev.calendarId,
-            calendarName: ev.calendarName,
-            remoteId: ev.remoteId,
-            title: ev.title,
-            description: ev.description || '',
-            location: ev.location || '',
-            startAt: ev.startAt,
-            endAt: ev.endAt,
-            allDay: ev.allDay,
-            meetingUrl: ev.meetingUrl,
-            attendees: ev.attendees || []
           }))
+        }
+      })
 
-        sendJson(res, 200, {
+      const now = Date.now()
+      const events = this.db
+        .listCalendarEvents(now - 7 * 86_400_000, now + 35 * 86_400_000, [accountId])
+        .map((ev) => ({
+          id: ev.id,
+          calendarId: ev.calendarId,
+          calendarName: ev.calendarName,
+          remoteId: ev.remoteId,
+          title: ev.title,
+          description: ev.description || '',
+          location: ev.location || '',
+          startAt: ev.startAt,
+          endAt: ev.endAt,
+          allDay: ev.allDay,
+          meetingUrl: ev.meetingUrl,
+          attendees: ev.attendees || []
+        }))
+
+      return {
+        status: 200,
+        body: {
           ok: true,
           syncedAt: now,
           threads: hydratedThreads,
           calendarEvents: events
-        })
-        return
+        }
       }
-
-      if (req.method === 'POST' && path === '/api/companion/mutate') {
-        const body = await readJsonBody<{
-          threadId?: string
-          action?: 'read' | 'unread' | 'star' | 'unstar' | 'archive' | 'trash' | 'delete'
-        }>(req)
-        const thread = typeof body.threadId === 'string' ? this.db.getThreadDetail(body.threadId) : null
-        if (!thread || !body.action || !this.isSharedAccount(thread.accountId)) {
-          sendJson(res, 400, { ok: false, error: 'Unknown thread or action' })
-          return
-        }
-        // Mail can only be deleted for good from Trash, as on the desktop
-        if (body.action === 'delete' && thread.folderRole !== 'trash') {
-          sendJson(res, 400, { ok: false, error: 'Move the conversation to Trash first.' })
-          return
-        }
-        const tid = thread.id
-        if (body.action === 'read' || body.action === 'unread') {
-          this.db.setThreadRead([tid], body.action === 'read')
-          void this.syncManager.syncThreadMutationToRemote([tid], body.action)
-        } else if (body.action === 'star' || body.action === 'unstar') {
-          this.db.setThreadStarred([tid], body.action === 'star')
-          void this.syncManager.syncThreadMutationToRemote([tid], body.action)
-        } else if (body.action === 'archive' || body.action === 'trash') {
-          const role: Folder['role'] = body.action === 'archive' ? 'archive' : 'trash'
-          const detail = this.db.getThreadDetail(tid)
-          const snapshots = detail
-            ? [
-                {
-                  threadId: detail.id,
-                  accountId: detail.accountId,
-                  folderRole: detail.folderRole,
-                  folderName: detail.folderName,
-                  messageRemoteIds: detail.messages.map((m) => m.remoteId),
-                  messageFolders: detail.messages.map((m) => ({
-                    remoteId: m.remoteId,
-                    messageIdHeader: m.messageIdHeader,
-                    folderRole: m.folderRole,
-                    folderName: m.folderName
-                  }))
-                }
-              ]
-            : []
-          this.db.moveThreads([tid], role)
-          void this.syncManager.syncThreadMutationToRemote([tid], 'move', role, snapshots)
-        } else if (body.action === 'delete') {
-          const detail = this.db.getThreadDetail(tid)
-          const snapshots = detail
-            ? [
-                {
-                  threadId: detail.id,
-                  accountId: detail.accountId,
-                  folderRole: detail.folderRole,
-                  messageRemoteIds: detail.messages.map((m) => m.remoteId),
-                  messageFolders: detail.messages.map((m) => ({
-                    remoteId: m.remoteId,
-                    messageIdHeader: m.messageIdHeader,
-                    folderRole: m.folderRole,
-                    folderName: m.folderName
-                  }))
-                }
-              ]
-            : []
-          this.db.deleteThreadsPermanently([tid])
-          void this.syncManager.syncThreadMutationToRemote([tid], 'delete', undefined, snapshots)
-        }
-        this.broadcastDataUpdated()
-        sendJson(res, 200, { ok: true })
-        return
-      }
-
-      if (req.method === 'POST' && path === '/api/companion/send') {
-        // Checked like a message from the desktop window: every field must be plain text
-        const sent = parseSendEmailPayload(await readJsonBody<Record<string, unknown>>(req))
-        if (sent.to.length === 0 || !this.isSharedAccount(sent.accountId)) {
-          sendJson(res, 400, { ok: false, error: 'Missing recipients or unknown account' })
-          return
-        }
-        const escapedText = sent.bodyText.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
-        const payload = {
-          accountId: sent.accountId,
-          to: sent.to,
-          cc: sent.cc || [],
-          bcc: sent.bcc || [],
-          subject: sent.subject || '(No subject)',
-          bodyHtml: `<p>${escapedText.replace(/\n/g, '<br/>')}</p>`,
-          bodyText: sent.bodyText
-        }
-        const result = await this.syncManager.sendEmail(payload)
-        this.broadcastDataUpdated()
-        sendJson(res, result.ok ? 200 : 500, result)
-        return
-      }
-
-      sendJson(res, 404, { ok: false, error: 'Not found' })
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err)
-      sendJson(res, 500, { ok: false, error: msg })
     }
+
+    if (path === '/mutate') {
+      const action = body.action as 'read' | 'unread' | 'star' | 'unstar' | 'archive' | 'trash' | 'delete' | undefined
+      const thread = typeof body.threadId === 'string' ? this.db.getThreadDetail(body.threadId) : null
+      if (!thread || !action || !this.isSharedAccount(thread.accountId)) {
+        return { status: 400, body: { ok: false, error: 'Unknown thread or action' } }
+      }
+      // Mail can only be deleted for good from Trash, as on the desktop
+      if (action === 'delete' && thread.folderRole !== 'trash') {
+        return { status: 400, body: { ok: false, error: 'Move the conversation to Trash first.' } }
+      }
+      const tid = thread.id
+      if (action === 'read' || action === 'unread') {
+        this.db.setThreadRead([tid], action === 'read')
+        void this.syncManager.syncThreadMutationToRemote([tid], action)
+      } else if (action === 'star' || action === 'unstar') {
+        this.db.setThreadStarred([tid], action === 'star')
+        void this.syncManager.syncThreadMutationToRemote([tid], action)
+      } else if (action === 'archive' || action === 'trash') {
+        const role: Folder['role'] = action === 'archive' ? 'archive' : 'trash'
+        const detail = this.db.getThreadDetail(tid)
+        const snapshots = detail
+          ? [
+              {
+                threadId: detail.id,
+                accountId: detail.accountId,
+                folderRole: detail.folderRole,
+                folderName: detail.folderName,
+                messageRemoteIds: detail.messages.map((m) => m.remoteId),
+                messageFolders: detail.messages.map((m) => ({
+                  remoteId: m.remoteId,
+                  messageIdHeader: m.messageIdHeader,
+                  folderRole: m.folderRole,
+                  folderName: m.folderName
+                }))
+              }
+            ]
+          : []
+        this.db.moveThreads([tid], role)
+        void this.syncManager.syncThreadMutationToRemote([tid], 'move', role, snapshots)
+      } else if (action === 'delete') {
+        const detail = this.db.getThreadDetail(tid)
+        const snapshots = detail
+          ? [
+              {
+                threadId: detail.id,
+                accountId: detail.accountId,
+                folderRole: detail.folderRole,
+                messageRemoteIds: detail.messages.map((m) => m.remoteId),
+                messageFolders: detail.messages.map((m) => ({
+                  remoteId: m.remoteId,
+                  messageIdHeader: m.messageIdHeader,
+                  folderRole: m.folderRole,
+                  folderName: m.folderName
+                }))
+              }
+            ]
+          : []
+        this.db.deleteThreadsPermanently([tid])
+        void this.syncManager.syncThreadMutationToRemote([tid], 'delete', undefined, snapshots)
+      }
+      this.broadcastDataUpdated()
+      return { status: 200, body: { ok: true } }
+    }
+
+    if (path === '/send') {
+      // Checked like a message from the desktop window: every field must be plain text
+      const sent = parseSendEmailPayload(body)
+      if (sent.to.length === 0 || !this.isSharedAccount(sent.accountId)) {
+        return { status: 400, body: { ok: false, error: 'Missing recipients or unknown account' } }
+      }
+      const escapedText = sent.bodyText.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+      const payload = {
+        accountId: sent.accountId,
+        to: sent.to,
+        cc: sent.cc || [],
+        bcc: sent.bcc || [],
+        subject: sent.subject || '(No subject)',
+        bodyHtml: `<p>${escapedText.replace(/\n/g, '<br/>')}</p>`,
+        bodyText: sent.bodyText
+      }
+      const result = await this.syncManager.sendEmail(payload)
+      this.broadcastDataUpdated()
+      return { status: result.ok ? 200 : 500, body: { ...result } }
+    }
+
+    return { status: 404, body: { ok: false, error: 'Not found' } }
   }
 }

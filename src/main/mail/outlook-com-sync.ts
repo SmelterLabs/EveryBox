@@ -1,8 +1,9 @@
-import { execFile } from 'child_process'
+import { execFile, spawn } from 'child_process'
 import { randomUUID } from 'crypto'
 import { unlinkSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
+import { createInterface } from 'readline'
 import { promisify } from 'util'
 import { POWERSHELL_EXE } from '../security/guards'
 import type { GlassmailDB } from '../db/database'
@@ -60,6 +61,79 @@ async function runPowerShellJson<T>(script: string, timeoutMs = 90_000): Promise
   }
 }
 
+/**
+ * Runs a script that writes one compressed JSON document per line (`Write-JsonLine`) and returns the
+ * documents. Lines are parsed as they arrive, so no whole-output buffer limit exists for a large
+ * mailbox or calendar to overflow; one item's size is bounded by the script (`PS_JSON_LINE_HELPERS`).
+ */
+export async function runPowerShellJsonLines(script: string, timeoutMs: number): Promise<unknown[]> {
+  const scriptPath = join(tmpdir(), `everybox-outlook-${randomUUID()}.ps1`)
+  writeFileSync(scriptPath, `\uFEFF${script}`, 'utf8')
+  const child = spawn(
+    // nosemgrep: javascript.lang.security.detect-child-process.detect-child-process -- fixed absolute path to Windows PowerShell, not user input
+    POWERSHELL_EXE,
+    ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', scriptPath],
+    { windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] }
+  )
+  let startError: Error | undefined
+  const exited = new Promise<number | null>((resolve) => {
+    child.once('error', (err) => {
+      startError = err
+      resolve(null)
+    })
+    child.once('close', resolve)
+  })
+  let timedOut = false
+  const timer = setTimeout(() => {
+    timedOut = true
+    child.kill()
+  }, timeoutMs)
+  const records: unknown[] = []
+  try {
+    for await (const raw of createInterface({ input: child.stdout!, crlfDelay: Infinity })) {
+      // trim() also drops a byte-order mark; anything that is not a JSON document is stray host output
+      const line = raw.trim()
+      if (line.startsWith('{') || line.startsWith('[')) records.push(JSON.parse(line))
+    }
+    const code = await exited
+    if (startError) throw startError
+    if (timedOut) throw new Error(`Classic Outlook did not finish within ${Math.round(timeoutMs / 1000)} seconds.`)
+    if (code !== 0) throw new Error(`Classic Outlook script exited with code ${code}.`)
+    return records
+  } finally {
+    clearTimeout(timer)
+    if (child.exitCode === null) child.kill()
+    try {
+      unlinkSync(scriptPath)
+    } catch {
+      // Ignore temp cleanup failure
+    }
+  }
+}
+
+/**
+ * PowerShell helpers for scripts read by `runPowerShellJsonLines`. Windows PowerShell 5.1's
+ * ConvertTo-Json writes ' < > & and control characters as six-byte \u00XX escapes, so a field's size is
+ * measured on its JSON form in UTF-8, never on its character count.
+ */
+export const PS_JSON_LINE_HELPERS = `
+function Limit-JsonBytes($text, $maxBytes) {
+  $s = [string]$text
+  # Six bytes per UTF-16 unit is the most any character takes once escaped
+  if ($s.Length * 6 + 2 -le $maxBytes) { return $s }
+  $size = [Text.Encoding]::UTF8.GetByteCount((ConvertTo-Json -InputObject $s -Compress))
+  while ($size -gt $maxBytes) {
+    $s = $s.Substring(0, [int][Math]::Floor($s.Length * ($maxBytes / $size) * 0.98))
+    $size = [Text.Encoding]::UTF8.GetByteCount((ConvertTo-Json -InputObject $s -Compress))
+  }
+  return $s
+}
+
+function Write-JsonLine($obj) {
+  [Console]::Out.WriteLine((ConvertTo-Json -InputObject $obj -Depth 6 -Compress))
+}
+`
+
 function toB64(str: string): string {
   return Buffer.from(str || '', 'utf8').toString('base64')
 }
@@ -90,6 +164,7 @@ async function runPowerShellEncodedJson<T>(script: string, timeoutMs = 45_000): 
 const PS_COMMON_HELPERS = `
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $ErrorActionPreference = 'Stop'
+${PS_JSON_LINE_HELPERS}
 
 function Get-OutlookApp {
   try {
@@ -164,7 +239,7 @@ function Resolve-Recipients($item) {
         try { $addr = [string]$rec.Address } catch {}
       }
       if ($addr -and $addr.StartsWith('/')) { $addr = '' }
-      $obj = [PSCustomObject]@{ name = [string]$rec.Name; email = [string]$addr }
+      $obj = [PSCustomObject]@{ name = (Limit-JsonBytes $rec.Name 2048); email = (Limit-JsonBytes $addr 1024) }
       if ($rec.Type -eq 1) { $null = $toList.Add($obj) }
       elseif ($rec.Type -eq 2) { $null = $ccList.Add($obj) }
     }
@@ -365,7 +440,7 @@ if ($knownPath -and (Test-Path -LiteralPath $knownPath)) {
   }
 }
 
-function Read-FolderMessages($folder, $role, $folderLabel, $limit, $outList) {
+function Read-FolderMessages($folder, $role, $folderLabel, $limit) {
   try {
     $items = $folder.Items
     if ($role -eq 'sent') {
@@ -414,7 +489,7 @@ function Read-FolderMessages($folder, $role, $folderLabel, $limit, $outList) {
 
         # Fast path: skip expensive HTMLBody/Body/Recipients/Header COM reads for emails already cached in SQLite
         if ($knownSet.ContainsKey($entryId)) {
-          $null = $outList.Add([PSCustomObject]@{
+          Write-JsonLine @{ message = [PSCustomObject]@{
             entryId    = $entryId
             folderRole = $role
             dateIso    = $dateIso
@@ -424,7 +499,7 @@ function Read-FolderMessages($folder, $role, $folderLabel, $limit, $outList) {
             isDraft    = ($role -eq 'drafts')
             isOther    = $isOther
             cached     = $true
-          })
+          } }
           continue
         }
 
@@ -446,17 +521,19 @@ function Read-FolderMessages($folder, $role, $folderLabel, $limit, $outList) {
 
         $fromEmail = Resolve-SenderEmail $item
         $fromName = ''
-        try { $fromName = [string]$item.SenderName } catch {}
+        try { $fromName = Limit-JsonBytes $item.SenderName 2048 } catch {}
         if (-not $fromEmail -and $role -eq 'sent') { $fromEmail = $targetEmail }
         $recips = Resolve-Recipients $item
 
         $bodyText = ''
         try { $bodyText = [string]$item.Body } catch {}
         if ($bodyText.Length -gt 24000) { $bodyText = $bodyText.Substring(0, 24000) }
+        $bodyText = Limit-JsonBytes $bodyText 98304
 
         $bodyHtml = ''
         try { $bodyHtml = [string]$item.HTMLBody } catch {}
         if ($bodyHtml.Length -gt 120000) { $bodyHtml = $bodyHtml.Substring(0, 120000) }
+        $bodyHtml = Limit-JsonBytes $bodyHtml 524288
 
         $hasAtt = $false
         $attList = @()
@@ -480,7 +557,7 @@ function Read-FolderMessages($folder, $role, $folderLabel, $limit, $outList) {
                 if (-not $isInlineCid -and $isHidden -and $isImgExt) { continue }
                 $sz = 0
                 try { $sz = [int]$a.Size } catch {}
-                $attList += [PSCustomObject]@{ filename = $fn; size = $sz; index = $ai; contentId = $cid; isInline = $isInlineCid }
+                $attList += [PSCustomObject]@{ filename = (Limit-JsonBytes $fn 1024); size = $sz; index = $ai; contentId = (Limit-JsonBytes $cid 1024); isInline = $isInlineCid }
               } catch {}
             }
             $hasAtt = (@($attList | Where-Object { -not $_.isInline }).Count -gt 0)
@@ -500,7 +577,7 @@ function Read-FolderMessages($folder, $role, $folderLabel, $limit, $outList) {
               try { $mEnd = ([DateTime]$appt.End).ToUniversalTime().ToString('o') } catch {}
               $mOrgName = ''
               $mOrgEmail = ''
-              try { $mOrgName = [string]$appt.Organizer } catch {}
+              try { $mOrgName = Limit-JsonBytes $appt.Organizer 2048 } catch {}
               try {
                 $oe = $appt.GetOrganizer()
                 if ($null -ne $oe) {
@@ -518,13 +595,14 @@ function Read-FolderMessages($folder, $role, $folderLabel, $limit, $outList) {
                 if (-not $mUrl) {
                   try {
                     $v = [string]$appt.PropertyAccessor.GetProperty($pu)
-                    if ($v -and $v -match '^https?://') { $mUrl = $v }
+                    if ($v -and $v -match '^https?://') { $mUrl = Limit-JsonBytes $v 4096 }
                   } catch {}
                 }
               }
               $mAtts = New-Object System.Collections.ArrayList
               try {
                 foreach ($mr in $appt.Recipients) {
+                  if ($mAtts.Count -ge 500) { break }
                   try {
                     $ma = ''
                     try { $ma = [string]$mr.PropertyAccessor.GetProperty('http://schemas.microsoft.com/mapi/proptag/0x39FE001E') } catch {}
@@ -534,7 +612,7 @@ function Read-FolderMessages($folder, $role, $folderLabel, $limit, $outList) {
                     if (-not $ma) { try { $ra = [string]$mr.Address; if ($ra -and -not $ra.StartsWith('/')) { $ma = $ra } } catch {} }
                     $ms = 0; try { $ms = [int]$mr.MeetingResponseStatus } catch {}
                     $mt = 1; try { $mt = [int]$mr.Type } catch {}
-                    $null = $mAtts.Add([PSCustomObject]@{ name = [string]$mr.Name; email = $ma; type = $mt; status = $ms })
+                    $null = $mAtts.Add([PSCustomObject]@{ name = (Limit-JsonBytes $mr.Name 2048); email = (Limit-JsonBytes $ma 1024); type = $mt; status = $ms })
                   } catch {}
                 }
               } catch {}
@@ -543,17 +621,18 @@ function Read-FolderMessages($folder, $role, $folderLabel, $limit, $outList) {
               try {
                 $mBody = [string]$appt.Body
                 if ($mBody.Length -gt 8000) { $mBody = $mBody.Substring(0, 8000) }
+                $mBody = Limit-JsonBytes $mBody 49152
               } catch {}
               $meetingInviteObj = [PSCustomObject]@{
                 uid              = $mUid
-                summary          = [string]$appt.Subject
-                location         = [string]$appt.Location
+                summary          = (Limit-JsonBytes $appt.Subject 8192)
+                location         = (Limit-JsonBytes $appt.Location 8192)
                 description      = $mBody
                 startIso         = $mStart
                 endIso           = $mEnd
                 allDay           = [bool]$appt.AllDayEvent
                 organizerName    = $mOrgName
-                organizerEmail   = $mOrgEmail
+                organizerEmail   = (Limit-JsonBytes $mOrgEmail 1024)
                 onlineMeetingUrl = $mUrl
                 method           = $mMethod
                 attendees        = @($mAtts)
@@ -562,7 +641,7 @@ function Read-FolderMessages($folder, $role, $folderLabel, $limit, $outList) {
           } catch {}
         }
 
-        $null = $outList.Add([PSCustomObject]@{
+        $msgObj = [PSCustomObject]@{
           entryId           = $entryId
           conversationId    = $convId
           internetMessageId = $msgIdHdr
@@ -572,7 +651,7 @@ function Read-FolderMessages($folder, $role, $folderLabel, $limit, $outList) {
           fromEmail         = $fromEmail
           to                = $recips.to
           cc                = $recips.cc
-          subject           = [string]$item.Subject
+          subject           = (Limit-JsonBytes $item.Subject 8192)
           bodyText          = $bodyText
           bodyHtml          = $bodyHtml
           dateIso           = $dateIso
@@ -585,7 +664,21 @@ function Read-FolderMessages($folder, $role, $folderLabel, $limit, $outList) {
           meetingInvite     = $meetingInviteObj
           isOther           = $isOther
           cached            = $false
-        })
+        }
+        $line = ConvertTo-Json -InputObject @{ message = $msgObj } -Depth 6 -Compress
+        # One message never outgrows 1 MB of output: one still too large after the field limits
+        # (thousands of recipients or attachments) is stored without its body, recipients and files
+        if ([Text.Encoding]::UTF8.GetByteCount($line) -gt 1048576) {
+          $msgObj.bodyText = 'This message is too large to show in EveryBox. Open it in Outlook to read it.'
+          $msgObj.bodyHtml = ''
+          $msgObj.to = @()
+          $msgObj.cc = @()
+          $msgObj.hasAttachments = $false
+          $msgObj.attachments = @()
+          $msgObj.meetingInvite = $null
+          $line = ConvertTo-Json -InputObject @{ message = $msgObj } -Depth 6 -Compress
+        }
+        [Console]::Out.WriteLine($line)
       } catch {}
     }
   } catch {}
@@ -598,9 +691,6 @@ try {
   if ($null -eq $store) {
     throw "Outlook store not found for $targetEmail. Make sure Classic Outlook is open and signed into this account."
   }
-
-  $foldersOut = New-Object System.Collections.ArrayList
-  $messagesOut = New-Object System.Collections.ArrayList
 
   $root = $store.GetRootFolder()
 
@@ -616,9 +706,8 @@ try {
     }
     $targetF = Find-ByPath $root 0
     if ($null -ne $targetF) {
-      Read-FolderMessages $targetF 'custom' ([string]$targetF.Name) 50 $messagesOut
+      Read-FolderMessages $targetF 'custom' ([string]$targetF.Name) 50
     }
-    ConvertTo-Json -InputObject @{ folders = @(); messages = @($messagesOut) } -Depth 6 -Compress
     exit 0
   }
 
@@ -640,14 +729,14 @@ try {
       $tot = 0; $unr = 0
       try { $tot = [int]$f.Items.Count } catch {}
       try { $unr = if ($def.role -eq 'sent') { 0 } else { [int]$f.UnReadItemCount } } catch {}
-      $null = $foldersOut.Add([PSCustomObject]@{
+      Write-JsonLine @{ folder = [PSCustomObject]@{
         name        = [string]$f.Name
         path        = $fp
         role        = $def.role
         totalCount  = $tot
         unreadCount = $unr
-      })
-      Read-FolderMessages $f $def.role ([string]$f.Name) $def.limit $messagesOut
+      } }
+      Read-FolderMessages $f $def.role ([string]$f.Name) $def.limit
     } catch {}
   }
 
@@ -668,15 +757,15 @@ try {
             $tot = 0; $unr = 0
             try { $tot = [int]$sub.Items.Count } catch {}
             try { $unr = [int]$sub.UnReadItemCount } catch {}
-            $null = $foldersOut.Add([PSCustomObject]@{
+            Write-JsonLine @{ folder = [PSCustomObject]@{
               name        = $displayName
               path        = $fp
               role        = $role
               totalCount  = $tot
               unreadCount = $unr
-            })
+            } }
             if ($role -eq 'archive') {
-              Read-FolderMessages $sub 'archive' $nm ${otherLimit} $messagesOut
+              Read-FolderMessages $sub 'archive' $nm ${otherLimit}
             }
           }
           Walk-MailFolders $sub $displayName ($depth + 1)
@@ -685,18 +774,24 @@ try {
     }
     Walk-MailFolders $root '' 0
   }
-
-  ConvertTo-Json -InputObject @{ folders = @($foldersOut); messages = @($messagesOut) } -Depth 6 -Compress
 } catch {
-  Write-Output (ConvertTo-Json -InputObject @{ error = $_.Exception.Message } -Compress)
+  Write-JsonLine @{ error = $_.Exception.Message }
 }
 `
 
-  let raw: { folders: RawComFolder[]; messages: RawComMessage[]; error?: string }
+  // One line per folder and per message, so one large message cannot fail the whole sync
+  const raw: { folders: RawComFolder[]; messages: RawComMessage[]; error?: string } = { folders: [], messages: [] }
   try {
-    raw = await runPowerShellJson<
-      { folders: RawComFolder[]; messages: RawComMessage[]; error?: string }
-    >(script, 120_000)
+    const records = (await runPowerShellJsonLines(script, 120_000)) as {
+      folder?: RawComFolder
+      message?: RawComMessage
+      error?: string
+    }[]
+    for (const record of records) {
+      if (record.folder) raw.folders.push(record.folder)
+      if (record.message) raw.messages.push(record.message)
+      if (record.error) raw.error = record.error
+    }
   } finally {
     try {
       unlinkSync(knownFile)
@@ -1084,7 +1179,7 @@ export async function mutateOutlookComMessages(
   account: Account,
   opts: {
     entryIds: string[]
-    action: 'archive' | 'trash' | 'read' | 'unread' | 'star' | 'unstar' | 'move' | 'delete'
+    action: 'archive' | 'trash' | 'read' | 'unread' | 'star' | 'unstar' | 'move' | 'delete' | 'deleteDraft'
     targetRole?: Folder['role']
     targetFolderName?: string
   }
@@ -1108,7 +1203,7 @@ try {
 
   $entryIds = ConvertFrom-Json (From-B64 '${idsB64}')
   $action = From-B64 '${toB64(
-    ['read', 'unread', 'star', 'unstar', 'move', 'delete'].includes(opts.action) ? opts.action : ''
+    ['read', 'unread', 'star', 'unstar', 'move', 'delete', 'deleteDraft'].includes(opts.action) ? opts.action : ''
   )}'
   $targetRole = From-B64 '${toB64(
     ['inbox', 'sent', 'drafts', 'archive', 'trash', 'junk', 'custom'].includes(opts.targetRole || '')
@@ -1192,6 +1287,9 @@ try {
         $item.Save()
       } elseif ($action -eq 'trash' -or $action -eq 'delete') {
         $item.Delete()
+      } elseif ($action -eq 'deleteDraft') {
+        # Only an item that is still in this store's Drafts folder is removed
+        if ($ns.CompareEntryIDs([string]$item.Parent.EntryID, [string]$store.GetDefaultFolder(16).EntryID)) { $item.Delete() }
       } elseif (($action -eq 'archive' -or $action -eq 'move') -and $null -ne $dest) {
         $null = $item.Move($dest)
       }
