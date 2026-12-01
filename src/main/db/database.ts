@@ -41,6 +41,7 @@ import type {
   Workspace
 } from '../../shared/types'
 import { cleanSnippet, repairMojibake } from '../../shared/html-entities'
+import { walkHtml } from '../../shared/html-text'
 import { dedupeThreadMessages, type ThreadLookup } from '../mail/threading'
 import { cleanEmailAddress } from '../../../packages/shared/src/classifier'
 
@@ -4591,19 +4592,22 @@ export class GlassmailDB {
     }
 
     const extractExcerpt = (bodyText: string, bodyHtml: string, fallbackSnippet: string): string => {
-      let raw = (bodyText || '').trim()
+      // The excerpt is a few hundred characters, so only the start of a stored body is ever read
+      let raw = (bodyText || '').slice(0, 20_000).trim()
       if (!raw && bodyHtml) {
-        raw = bodyHtml
-          .replace(/<style[\s\S]*?<\/style>/gi, ' ')
-          .replace(/<script[\s\S]*?<\/script>/gi, ' ')
-          .replace(/<br\s*\/?>/gi, '\n')
-          .replace(/<\/(p|div|li|tr|h[1-6])>/gi, '\n')
-          .replace(/<[^>]+>/g, ' ')
+        walkHtml(bodyHtml.slice(0, 200_000), {
+          text: (text) => {
+            raw += text
+          },
+          tag: (name) => {
+            raw += /^(?:br|\/p|\/div|\/li|\/tr|\/h[1-6])$/.test(name) ? '\n' : ' '
+          }
+        })
       }
       if (!raw) return fallbackSnippet
       const cleaned = cleanSnippet(
         raw
-          .replace(/<https?:\/\/[^>]+>/gi, '')
+          .replace(/<https?:\/\/[^<>]+>/gi, '')
           .replace(/https?:\/\/\S{45,}/gi, '')
           .replace(/\r\n/g, '\n')
           .replace(/[ \t]+/g, ' ')
