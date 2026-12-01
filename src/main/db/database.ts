@@ -109,6 +109,20 @@ interface RecentThreadMutation {
   expiresAt: number
 }
 
+// Letters to add, remove or swap to turn a into b; anything above max is reported as max + 1
+function editDistance(a: string, b: string, max: number): number {
+  if (Math.abs(a.length - b.length) > max) return max + 1
+  let prev = Array.from({ length: b.length + 1 }, (_, j) => j)
+  for (let i = 1; i <= a.length; i++) {
+    const row = [i]
+    for (let j = 1; j <= b.length; j++) {
+      row[j] = Math.min(prev[j] + 1, row[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1))
+    }
+    prev = row
+  }
+  return Math.min(prev[b.length], max + 1)
+}
+
 export class GlassmailDB {
   public db: DatabaseSync
   public dbPath: string
@@ -2687,6 +2701,49 @@ export class GlassmailDB {
     }
   }
 
+  // What to look for when a search names a person: the typed word itself plus the addresses of contacts whose
+  // name or address contains it. When no contact contains it, contacts whose name is one or two letters off
+  // count instead, so a misspelt or misheard name ("Berkeley" for "Berkley") still finds the person.
+  personPatterns(term: string): string[] {
+    const q = term.trim().toLowerCase()
+    if (!q) return []
+    if (q.includes('@') || q.length < 3) return [q]
+    const contacts = this.db.prepare('SELECT email, name FROM contacts').all() as { email: string; name: string | null }[]
+    const direct = contacts.filter((c) => c.email.toLowerCase().includes(q) || (c.name || '').toLowerCase().includes(q))
+    let emails = direct.map((c) => c.email.toLowerCase())
+    if (emails.length === 0 && q.length >= 4) {
+      const allowed = q.length >= 8 ? 2 : 1
+      let best = allowed + 1
+      const near: string[] = []
+      for (const c of contacts) {
+        const words = `${c.name || ''} ${c.email.split('@')[0]}`.toLowerCase().split(/[^a-z0-9]+/).filter((w) => w.length >= 3)
+        const d = Math.min(...words.map((w) => editDistance(q, w, allowed)), allowed + 1)
+        if (d > allowed || d > best) continue
+        if (d < best) {
+          best = d
+          near.length = 0
+        }
+        near.push(c.email.toLowerCase())
+      }
+      emails = near
+    }
+    return [...new Set([q, ...emails.slice(0, 12)])]
+  }
+
+  // Per account: how many sent messages are stored on this device and how far back they go
+  getStoredSentRange(accountIds?: string[]): { email: string; sentCount: number; oldestSentAt: number }[] {
+    const filter = accountIds && accountIds.length > 0 ? ` AND m.account_id IN (${accountIds.map(() => '?').join(',')})` : ''
+    const rows = this.db
+      .prepare(
+        `SELECT a.email AS email, COUNT(*) AS n, MIN(m.date) AS oldest
+         FROM messages m JOIN accounts a ON a.id = m.account_id
+         WHERE m.is_sent = 1 AND m.is_draft = 0${filter}
+         GROUP BY a.email`
+      )
+      .all(...(accountIds && accountIds.length > 0 ? accountIds : [])) as { email: string; n: number; oldest: number }[]
+    return rows.map((r) => ({ email: String(r.email), sentCount: Number(r.n), oldestSentAt: Number(r.oldest) }))
+  }
+
   searchThreads(
     parsed: ParsedSearchQuery,
     accountIds?: string[],
@@ -2706,16 +2763,30 @@ export class GlassmailDB {
       where.push(`t.account_id IN (${accountIds.map(() => '?').join(',')})`)
       params.push(...accountIds)
     }
-    if (parsed.from && hiddenFolders) {
+    // A person is matched by what was typed and by the addresses of contacts with that name (see personPatterns)
+    const anyLike = (columns: string[], patterns: string[]): string =>
+      `(${patterns.flatMap(() => columns.map((c) => `LOWER(${c}) LIKE ?`)).join(' OR ')})`
+    const likeParams = (columns: string[], patterns: string[]): string[] =>
+      patterns.flatMap((p) => columns.map(() => `%${p}%`))
+    if (parsed.from) {
+      const pats = this.personPatterns(parsed.from)
+      if (hiddenFolders) {
+        const cols = ['m.from_json', 'm.to_json']
+        where.push(`EXISTS (SELECT 1 FROM messages m WHERE m.thread_id = t.id AND ${anyLike(cols, pats)} AND ${visibleMessage})`)
+        params.push(...likeParams(cols, pats), ...visibleParams)
+      } else {
+        const cols = ['t.latest_from_json', 't.participants_json']
+        where.push(anyLike(cols, pats))
+        params.push(...likeParams(cols, pats))
+      }
+    }
+    if (parsed.to) {
+      const pats = this.personPatterns(parsed.to)
+      const cols = ['m.to_json', 'm.cc_json']
       where.push(
-        `EXISTS (SELECT 1 FROM messages m WHERE m.thread_id = t.id AND (LOWER(m.from_json) LIKE ? OR LOWER(m.to_json) LIKE ?) AND ${visibleMessage})`
+        `EXISTS (SELECT 1 FROM messages m WHERE m.thread_id = t.id AND ${anyLike(cols, pats)}${parsed.sentByMe ? ' AND m.is_sent = 1' : ''} AND ${visibleMessage})`
       )
-      const pat = `%${parsed.from.toLowerCase()}%`
-      params.push(pat, pat, ...visibleParams)
-    } else if (parsed.from) {
-      where.push(`(LOWER(t.latest_from_json) LIKE ? OR LOWER(t.participants_json) LIKE ?)`)
-      const pat = `%${parsed.from.toLowerCase()}%`
-      params.push(pat, pat)
+      params.push(...likeParams(cols, pats), ...visibleParams)
     }
     if (parsed.hasAttachment) {
       where.push('t.has_attachments = 1')

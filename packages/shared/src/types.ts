@@ -837,6 +837,8 @@ export interface ParsedSearchQuery {
   textQuery: string
   from?: string
   to?: string
+  // With `to`: only mail the user sent counts, not mail from others addressed to that person
+  sentByMe?: boolean
   hasAttachment?: boolean
   attachmentType?: string
   afterDate?: number
