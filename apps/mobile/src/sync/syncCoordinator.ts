@@ -515,7 +515,7 @@ export async function syncSingleAccount(account: StoredAccount): Promise<{ synce
         inReplyTo: m.inReplyTo,
         references: m.references,
         subject: m.subject || '',
-        participants: [m.fromEmail, ...(m.to ?? []).map((a) => a.email), ...(m.cc ?? []).map((a) => a.email)],
+        from: m.fromEmail,
         fallbackKey: `${account.id}|${m.folderPath}|${uidValidityOf(m.folderPath)}|${m.uid}`,
         sentAt: m.sentAt
       })

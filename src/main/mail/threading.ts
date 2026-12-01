@@ -29,11 +29,14 @@ function prefersCandidate(candidate: Message, current: Message): boolean {
 /**
  * Collapses duplicate folder copies of the same email inside one thread (e.g. a
  * self-sent message synced from both Sent and Inbox with identical Message-ID).
- * Prefers the Inbox / non-Sent copy while preserving starred state and order.
+ * The sender writes the Message-ID, so a shared id alone is not enough: copies
+ * collapse only when they agree on From and either one sits in Sent or both carry
+ * the same subject. Prefers the Inbox / non-Sent copy while preserving starred state and order.
  */
 export function dedupeThreadMessages(messages: Message[]): Message[] {
   const result: Message[] = []
-  const indexByMessageId = new Map<string, number>()
+  const indexesByMessageId = new Map<string, number[]>()
+  const subjectOf = (m: Message) => (m.subject || '').replace(/^(?:(?:re|fwd?)\s*:\s*)+/i, '').trim().toLowerCase()
 
   for (const msg of messages) {
     const key = (msg.messageIdHeader || '').trim().toLowerCase()
@@ -41,9 +44,16 @@ export function dedupeThreadMessages(messages: Message[]): Message[] {
       result.push(msg)
       continue
     }
-    const existingIdx = indexByMessageId.get(key)
+    const indexes = indexesByMessageId.get(key) ?? []
+    const existingIdx = indexes.find((i) => {
+      const other = result[i]
+      return (
+        (other.from?.email || '').toLowerCase() === (msg.from?.email || '').toLowerCase() &&
+        (other.folderRole === 'sent' || msg.folderRole === 'sent' || subjectOf(other) === subjectOf(msg))
+      )
+    })
     if (existingIdx === undefined) {
-      indexByMessageId.set(key, result.length)
+      indexesByMessageId.set(key, [...indexes, result.length])
       result.push(msg)
       continue
     }
@@ -63,14 +73,14 @@ export function dedupeThreadMessages(messages: Message[]): Message[] {
 export const SUBJECT_JOIN_WINDOW_MS = 30 * 24 * 60 * 60 * 1000
 
 export interface ThreadLookup {
-  // Thread id of each already-stored message of the account, keyed by its Message-ID header
-  threadIdByMessageId: Map<string, string>
-  // Threads of the account that started with the same subject, with every address that took part in them
+  // Already-stored messages of the account that carry one of the asked Message-ID headers, with their From address
+  stored: { messageId: string; threadId: string; from: string }[]
+  // Threads of the account that started with the same subject, with the From address of each of their messages
   subjectThreads: { id: string; lastMessageAt: number; participants: string[] }[]
 }
 
 // Decides which thread a newly downloaded IMAP message belongs to. A message joins a thread when it is a stored
-// message's copy or names a stored message in In-Reply-To or References. A matching subject is only a fallback and
+// message's copy (same Message-ID and same From) or names a stored message in In-Reply-To or References. A matching subject is only a fallback and
 // needs a shared participant and recent activity, so a stranger cannot slip mail into a conversation by its subject.
 export function resolveImapThread(
   msg: {
@@ -80,7 +90,7 @@ export function resolveImapThread(
     inReplyTo?: string
     references?: string | string[]
     subject: string
-    // From, To and Cc addresses
+    // From address
     from: string
     // Unique local key used when the message has no Message-ID
     fallbackKey: string
@@ -98,12 +108,15 @@ export function resolveImapThread(
   const remoteThreadId = subjectKey || ownId || msg.fallbackKey
 
   const found = lookup(messageIds, subjectKey)
-  const linked = messageIds.map((id) => found.threadIdByMessageId.get(id)).find(Boolean)
+  const sender = msg.from.toLowerCase()
+  // Anyone can reuse a stored Message-ID, so a copy must also come from the same address
+  const linked = messageIds
+    .map((id) => found.stored.find((s) => s.messageId === id && (id !== ownId || s.from.toLowerCase() === sender))?.threadId)
+    .find(Boolean)
   if (linked) return { threadId: linked, remoteThreadId }
 
-  // The sender must already be part of the thread. Addresses in To or Cc do not count: any
-  // stranger can copy a participant in.
-  const sender = msg.from.toLowerCase()
+  // The sender must already be the From of a message in the thread. Addresses in To or Cc do not
+  // count: any stranger can copy a participant in.
   const bySubject =
     subjectKey && sender && sender !== msg.accountEmail.toLowerCase()
       ? found.subjectThreads.find(
