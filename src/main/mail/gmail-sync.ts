@@ -4,7 +4,8 @@ import { google, type gmail_v1 } from 'googleapis'
 import type { OAuth2Client } from 'google-auth-library'
 import type { GlassmailDB } from '../db/database'
 import type { Account, Attachment, EmailAddress, Folder, Message, SendEmailPayload } from '../../shared/types'
-import { cleanSnippet, decodeHtmlEntities } from '../../shared/html-entities'
+import { cleanSnippet } from '../../shared/html-entities'
+import { htmlToText } from '../../shared/html-text'
 import {
   classifyCategory,
   detectScamWarning,
@@ -104,16 +105,7 @@ function extractBodyParts(
   }
 
   walk(payload)
-  if (!text && html) {
-    text = decodeHtmlEntities(
-      html
-        .replace(/<style[\s\S]*?<\/style>/gi, '')
-        .replace(/<script[\s\S]*?<\/script>/gi, '')
-        .replace(/<[^>]+>/g, ' ')
-    )
-      .replace(/\s+/g, ' ')
-      .trim()
-  }
+  if (!text && html) text = htmlToText(html)
   return { text, html, attachments, icsRaw }
 }
 

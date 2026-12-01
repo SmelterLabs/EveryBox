@@ -3587,6 +3587,22 @@ export class GlassmailDB {
     this.db.prepare('DELETE FROM calendar_events WHERE account_id = ? AND calendar_id = ?').run(accountId, calendarId)
   }
 
+  // One transaction: drop the calendar's rows that start at or after sinceMs, then let `write`
+  // store the fresh copy, so a re-sync replaces rows instead of piling up new ones
+  replaceCalendarEvents(accountId: string, calendarId: string, sinceMs: number, write: () => void): void {
+    this.db.exec('BEGIN')
+    try {
+      this.db
+        .prepare('DELETE FROM calendar_events WHERE account_id = ? AND calendar_id = ? AND start_at >= ?')
+        .run(accountId, calendarId, sinceMs)
+      write()
+      this.db.exec('COMMIT')
+    } catch (err) {
+      this.db.exec('ROLLBACK')
+      throw err
+    }
+  }
+
   // ---- Scheduled Emails ----
   listScheduledEmails(accountIds?: string[]): ScheduledEmail[] {
     let sql = "SELECT * FROM scheduled_emails WHERE status = 'pending'"

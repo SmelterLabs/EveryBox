@@ -5,7 +5,8 @@ import { readFile } from 'fs/promises'
 import type { GlassmailDB } from '../db/database'
 import type { SecretStore } from '../security/secrets'
 import type { Account, Attachment, EmailAddress, Folder, Message, SendEmailPayload } from '../../shared/types'
-import { cleanSnippet, decodeHtmlEntities } from '../../shared/html-entities'
+import { cleanSnippet } from '../../shared/html-entities'
+import { htmlToText } from '../../shared/html-text'
 import {
   classifyCategory,
   detectScamWarning,
@@ -306,18 +307,7 @@ export async function syncImapAccount(
                 const rawSubject = (parsed.subject || '').trim()
                 const subject = rawSubject || '(No subject)'
                 const rawHtml = typeof parsed.html === 'string' ? parsed.html : ''
-                const text =
-                  parsed.text ||
-                  (rawHtml
-                    ? decodeHtmlEntities(
-                        rawHtml
-                          .replace(/<style[\s\S]*?<\/style>/gi, '')
-                          .replace(/<script[\s\S]*?<\/script>/gi, '')
-                          .replace(/<[^>]+>/g, ' ')
-                      )
-                        .replace(/\s+/g, ' ')
-                        .trim()
-                    : '')
+                const text = parsed.text || htmlToText(rawHtml)
                 const stripped = privacy.stripTrackingPixels
                   ? stripTrackingPixels(rawHtml)
                   : { html: rawHtml, trackersBlocked: 0 }

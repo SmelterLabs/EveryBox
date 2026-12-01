@@ -46,7 +46,8 @@ function account(extra: Partial<Account>): Account {
 
 function fakeDb() {
   const upsertCalendarEvent = vi.fn()
-  return { upsertCalendarEvent, db: { upsertCalendarEvent } as unknown as GlassmailDB }
+  const replaceCalendarEvents = (_account: string, _calendar: string, _since: number, write: () => void) => write()
+  return { upsertCalendarEvent, db: { upsertCalendarEvent, replaceCalendarEvents } as unknown as GlassmailDB }
 }
 
 const secretsWith = (values: Record<string, string>) =>

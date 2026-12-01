@@ -178,8 +178,7 @@ export class CalendarManager {
   exportIcs(accountIds?: string[]): { ics: string; count: number } {
     const start = Date.now() - 5 * 365 * 24 * 3600 * 1000
     const end = Date.now() + 5 * 365 * 24 * 3600 * 1000
-    const events = this.db.listCalendarEvents(start, end, accountIds)
-    return { ics: exportEventsToIcs(events), count: events.length }
+    return exportEventsToIcs(this.db.listCalendarEvents(start, end, accountIds))
   }
 
   async listOutlookCalendars(): Promise<{ available: boolean; calendars: OutlookCalendarInfo[]; error?: string }> {

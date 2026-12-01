@@ -16,7 +16,8 @@ const MAX_INLINE_IMAGES_PER_MESSAGE = 20
 
 // Matches an `<img ... src="data:image/..."` tag that was truncated before its closing quote & `>`
 // by an earlier version of stripTrackingPixels (which capped returned tags at 4096 bytes).
-const TRUNCATED_DATA_IMG_RE = /<img\b[^>]*\bsrc=["']data:image\/(?:png|jpe?g|gif|webp|bmp|avif);base64,[A-Za-z0-9+/=\s]*(?=<)/gi
+// `[^<>]` keeps each try inside one tag, so repeated unterminated `<img ` stays linear.
+const TRUNCATED_DATA_IMG_RE = /<img\b[^<>]*\bsrc=["']data:image\/(?:png|jpe?g|gif|webp|bmp|avif);base64,[A-Za-z0-9+/=\s]*(?=<)/gi
 
 export function normalizeContentId(raw: string): string {
   return raw.trim().replace(/^<|>$/g, '').toLowerCase()
