@@ -121,6 +121,24 @@ export class CalendarManager {
     }
   }
 
+  // A received invite is added to this user's calendar only: the event is built from the stored invite
+  // and carries no guests, so nobody on the sender's list is invited from this user's account.
+  async addInvite(threadId: string, messageId: string): Promise<{ ok: boolean; id?: string; error?: string }> {
+    const message = this.db.getThreadDetail(threadId)?.messages.find((m) => m.id === messageId)
+    const invite = message?.calendarInvite
+    if (!message || !invite) return { ok: false, error: 'Invite not found.' }
+    if (invite.calendarEventId) return { ok: true, id: invite.calendarEventId }
+    return this.createEvent({
+      accountId: message.accountId,
+      title: invite.summary,
+      location: invite.location,
+      description: invite.description,
+      startAt: Date.parse(invite.startIso),
+      endAt: Date.parse(invite.endIso),
+      allDay: Boolean(invite.allDay)
+    })
+  }
+
   async deleteEvent(eventId: string): Promise<{ ok: boolean; error?: string }> {
     const ev = this.db.getCalendarEventById(eventId)
     if (!ev) return { ok: false, error: 'Event not found.' }

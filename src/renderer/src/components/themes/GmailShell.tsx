@@ -821,15 +821,7 @@ export const GmailShell: React.FC<{
                           </div>
                           <button
                             onClick={async () => {
-                              await window.glassmail.createCalendarEvent({
-                                accountId: m.accountId,
-                                title: m.calendarInvite!.summary,
-                                location: m.calendarInvite!.location,
-                                description: m.calendarInvite!.description,
-                                startAt: new Date(m.calendarInvite!.startIso).getTime(),
-                                endAt: new Date(m.calendarInvite!.endIso).getTime(),
-                                allDay: false
-                              })
+                              await window.glassmail.addInviteToCalendar(m.threadId, m.id)
                               await refreshTodayEvents()
                               showToast('Added invite to Calendar')
                             }}
