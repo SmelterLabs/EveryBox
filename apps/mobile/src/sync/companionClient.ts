@@ -1,6 +1,8 @@
+import { getRandomBytes } from 'expo-crypto'
 import { getSecret, setSecret } from '../../modules/everybox-mail-native/src'
+import { openCompanionReply, sealCompanionRequest } from '@everybox/shared/companion'
 import type { GmailNormalizedMessage } from './gmailRest'
-import type { StoredCalendarEventRow } from '../db/mobileDatabase'
+import type { StoredAccount, StoredCalendarEventRow } from '../db/mobileDatabase'
 
 export interface CompanionDesktopAccount {
   id: string
@@ -12,53 +14,33 @@ export interface CompanionDesktopAccount {
   calendarEnabled: boolean
 }
 
-export interface CompanionPairResponse {
-  ok: boolean
-  token: string
-  hostName: string
-  accounts: CompanionDesktopAccount[]
-  error?: string
+/** What a phone keeps per companion account: its device id and key, and which desktop issued them. */
+export interface CompanionCredentials {
+  deviceId: string
+  key: string
+  desktopId: string
 }
 
 export function companionSecretKey(accountId: string): string {
   return `companion_token:${accountId}`
 }
 
-export function normalizeBridgeUrl(raw: string): string {
-  let u = raw.trim().replace(/\/+$/, '')
-  if (!u) return ''
-  if (!u.startsWith('http://') && !u.startsWith('https://')) {
-    u = `http://${u}`
-  }
-  return u
-}
-
-export function parseBridgeUrls(raw: string): string[] {
-  const parts = raw
-    .split(',')
-    .map((part) => normalizeBridgeUrl(part))
-    .filter(Boolean)
-  return Array.from(new Set(parts))
-}
-
 const lastWorkingUrlByList = new Map<string, string>()
 
-async function fetchWithTimeout(url: string, init: RequestInit | undefined, timeoutMs: number): Promise<Response> {
-  const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(), timeoutMs)
-  try {
-    return await fetch(url, { ...init, signal: controller.signal })
-  } finally {
-    clearTimeout(timer)
-  }
-}
-
-async function fetchWithBridgeFallback(
+/**
+ * Sends one sealed request to the paired desktop, trying each saved address in turn. An answer
+ * that does not open under `secret` (another host on that address, an error page, plain JSON)
+ * counts as an unreachable address: the next one is tried and the host is never remembered.
+ */
+async function callBridge(
   rawUrls: string,
+  secret: string,
+  deviceId: string | undefined,
   path: string,
-  init?: RequestInit
-): Promise<{ resp: Response; workingUrl: string; allUrls: string[] }> {
-  const urls = parseBridgeUrls(rawUrls)
+  body: Record<string, unknown>
+): Promise<Record<string, unknown>> {
+  // Addresses were checked when the pairing link was read; only that list is ever stored
+  const urls = rawUrls.split(',').filter(Boolean)
   if (urls.length === 0) {
     throw new Error('No Desktop Companion URL configured.')
   }
@@ -72,14 +54,33 @@ async function fetchWithBridgeFallback(
   let lastErr: unknown = null
   for (let i = 0; i < ordered.length; i++) {
     const base = ordered[i]
-    const isLast = i === ordered.length - 1
-    try {
-      const resp = await fetchWithTimeout(`${base}${path}`, init, isLast ? 15_000 : 4_500)
-      lastWorkingUrlByList.set(cacheKey, base)
-      return { resp, workingUrl: base, allUrls: urls }
-    } catch (err) {
-      lastErr = err
+    const envelope = sealCompanionRequest(secret, deviceId, path, body, Date.now(), getRandomBytes)
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), i === ordered.length - 1 ? 15_000 : 4_500)
+    const raw = await fetch(`${base}/api/companion`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(envelope),
+      signal: controller.signal
+    })
+      .then((resp) => resp.json().catch(() => undefined))
+      .catch((err: unknown) => {
+        lastErr = err
+        return null
+      })
+      .finally(() => clearTimeout(timer))
+    const reply = openCompanionReply(secret, envelope.n, raw)
+    if (!reply) {
+      if (raw !== null) {
+        lastErr = new Error('The computer at that address did not answer as your paired EveryBox Desktop. If you unpaired this phone, pair it again.')
+      }
+      continue
     }
+    lastWorkingUrlByList.set(cacheKey, base)
+    if (reply.status !== 200 || reply.body.ok === false) {
+      throw new Error(typeof reply.body.error === 'string' ? reply.body.error : `Desktop companion ${reply.status}`)
+    }
+    return reply.body
   }
   const msg =
     lastErr instanceof Error && lastErr.name === 'AbortError'
@@ -90,30 +91,86 @@ async function fetchWithBridgeFallback(
   throw new Error(msg)
 }
 
-export async function pairWithDesktopBridge(
-  rawUrl: string,
-  code: string
-): Promise<{ baseUrl: string; token: string; hostName: string; accounts: CompanionDesktopAccount[] }> {
-  const cleanCode = code.replace(/\s+/g, '').trim()
-  const { resp, allUrls } = await fetchWithBridgeFallback(rawUrl, '/api/companion/pair', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ code: cleanCode })
-  })
-  const data = (await resp.json().catch(() => ({ ok: false, error: `HTTP ${resp.status}` }))) as CompanionPairResponse
-  if (!resp.ok || !data.ok || !data.token) {
-    throw new Error(data.error || `Pairing failed (${resp.status})`)
+async function loadCredentials(mobileAccountId: string): Promise<CompanionCredentials> {
+  const raw = await getSecret(companionSecretKey(mobileAccountId))
+  // Accounts paired before Phone Sync was encrypted hold a bare token: they must pair again
+  if (!raw || !raw.startsWith('{')) {
+    throw new Error('Companion pairing missing. Re-pair with EveryBox Desktop.')
+  }
+  return JSON.parse(raw) as CompanionCredentials
+}
+
+/**
+ * Pairs with the desktop named by a pairing link that `parsePairingLink` accepted. The request is
+ * sealed under the link's secret, so only the desktop that showed the QR code can answer it.
+ */
+export async function pairWithDesktopBridge(link: { urls: string[]; secret: string }): Promise<{
+  baseUrl: string
+  credentials: CompanionCredentials
+  hostName: string
+  accounts: CompanionDesktopAccount[]
+}> {
+  let phoneId = await getSecret('companion_phone_id')
+  if (!phoneId) {
+    phoneId = Array.from(getRandomBytes(16), (b) => b.toString(16).padStart(2, '0')).join('')
+    await setSecret('companion_phone_id', phoneId)
+  }
+  const baseUrl = link.urls.join(',')
+  const data = await callBridge(baseUrl, link.secret, undefined, '/pair', { phoneId })
+  const accounts = (Array.isArray(data.accounts) ? data.accounts : []) as CompanionDesktopAccount[]
+  const ids = new Set(accounts.map((a) => a.id))
+  const emails = new Set(accounts.map((a) => String(a.email).trim().toLowerCase()))
+  if (ids.size !== accounts.length || emails.size !== accounts.length) {
+    throw new Error('EveryBox Desktop listed the same account twice. Pairing was stopped.')
   }
   return {
-    baseUrl: allUrls.join(','),
-    token: data.token,
-    hostName: data.hostName || 'EveryBox Desktop',
-    accounts: data.accounts || []
+    baseUrl,
+    credentials: { deviceId: String(data.deviceId), key: String(data.deviceKey), desktopId: String(data.desktopId) },
+    hostName: typeof data.hostName === 'string' && data.hostName ? data.hostName : 'EveryBox Desktop',
+    accounts
   }
 }
 
-export async function saveCompanionToken(accountId: string, token: string): Promise<void> {
-  await setSecret(companionSecretKey(accountId), token)
+export async function saveCompanionToken(accountId: string, credentials: CompanionCredentials): Promise<void> {
+  await setSecret(companionSecretKey(accountId), JSON.stringify(credentials))
+}
+
+export interface CompanionAccountChoice {
+  account: CompanionDesktopAccount
+  /**
+   * new: not on this phone yet; refresh: a companion account from this same desktop;
+   * direct: already signed in directly on this phone; other-desktop: a companion account paired
+   * with a different desktop, which is never overwritten (remove it first).
+   */
+  state: 'new' | 'refresh' | 'direct' | 'other-desktop'
+  existing?: StoredAccount
+}
+
+/** Decides, per desktop account (one row per email), what pairing may do with this phone's accounts. */
+export async function planCompanionAccounts(
+  desktopAccounts: CompanionDesktopAccount[],
+  desktopId: string,
+  phoneAccounts: StoredAccount[]
+): Promise<CompanionAccountChoice[]> {
+  const byEmail = new Map(phoneAccounts.map((a) => [a.email.trim().toLowerCase(), a]))
+  const seen = new Set<string>()
+  const choices: CompanionAccountChoice[] = []
+  for (const account of desktopAccounts) {
+    const email = account.email.trim().toLowerCase()
+    if (seen.has(email)) continue
+    seen.add(email)
+    const existing = byEmail.get(email)
+    if (!existing) {
+      choices.push({ account, state: 'new' })
+    } else if (existing.provider !== 'companion') {
+      choices.push({ account, state: 'direct', existing })
+    } else {
+      const raw = await getSecret(companionSecretKey(existing.id))
+      const sameDesktop = Boolean(raw?.startsWith('{') && (JSON.parse(raw) as CompanionCredentials).desktopId === desktopId)
+      choices.push({ account, state: sameDesktop ? 'refresh' : 'other-desktop', existing })
+    }
+  }
+  return choices
 }
 
 export async function syncCompanionAccount(opts: {
@@ -126,22 +183,11 @@ export async function syncCompanionAccount(opts: {
   messages: GmailNormalizedMessage[]
   calendarEvents: StoredCalendarEventRow[]
 }> {
-  const token = await getSecret(companionSecretKey(opts.mobileAccountId))
-  if (!token) {
-    throw new Error('Companion pairing token missing. Re-pair with EveryBox Desktop.')
-  }
-  const { resp } = await fetchWithBridgeFallback(
-    opts.baseUrl,
-    `/api/companion/sync?accountId=${encodeURIComponent(opts.desktopAccountId)}&limit=${opts.limit ?? 40}`,
-    {
-      headers: { Authorization: `Bearer ${token}` }
-    }
-  )
-  if (!resp.ok) {
-    const txt = await resp.text().catch(() => '')
-    throw new Error(`Desktop companion ${resp.status}: ${txt.slice(0, 140)}`)
-  }
-  const data = (await resp.json()) as {
+  const creds = await loadCredentials(opts.mobileAccountId)
+  const data = (await callBridge(opts.baseUrl, creds.key, creds.deviceId, '/sync', {
+    accountId: opts.desktopAccountId,
+    limit: opts.limit ?? 40
+  })) as {
     ok: boolean
     threads?: Array<{
       id: string
@@ -244,19 +290,11 @@ export async function applyCompanionMutation(opts: {
   desktopThreadId: string
   action: 'archive' | 'trash' | 'read' | 'unread' | 'star' | 'unstar' | 'delete'
 }): Promise<void> {
-  const token = await getSecret(companionSecretKey(opts.mobileAccountId))
-  if (!token) throw new Error('Companion pairing token missing.')
-  const { resp } = await fetchWithBridgeFallback(opts.baseUrl, '/api/companion/mutate', {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${token}`,
-      'Content-Type': 'application/json'
-    },
-    body: JSON.stringify({ threadId: opts.desktopThreadId, action: opts.action })
+  const creds = await loadCredentials(opts.mobileAccountId)
+  await callBridge(opts.baseUrl, creds.key, creds.deviceId, '/mutate', {
+    threadId: opts.desktopThreadId,
+    action: opts.action
   })
-  if (!resp.ok) {
-    throw new Error(`Desktop companion mutate failed (${resp.status})`)
-  }
 }
 
 export async function sendCompanionMessage(opts: {
@@ -270,26 +308,14 @@ export async function sendCompanionMessage(opts: {
   bodyText: string
   inReplyTo?: string
 }): Promise<void> {
-  const token = await getSecret(companionSecretKey(opts.mobileAccountId))
-  if (!token) throw new Error('Companion pairing token missing.')
-  const { resp } = await fetchWithBridgeFallback(opts.baseUrl, '/api/companion/send', {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${token}`,
-      'Content-Type': 'application/json'
-    },
-    body: JSON.stringify({
-      accountId: opts.desktopAccountId,
-      to: opts.to,
-      cc: opts.cc,
-      bcc: opts.bcc,
-      subject: opts.subject,
-      bodyText: opts.bodyText,
-      inReplyTo: opts.inReplyTo
-    })
+  const creds = await loadCredentials(opts.mobileAccountId)
+  await callBridge(opts.baseUrl, creds.key, creds.deviceId, '/send', {
+    accountId: opts.desktopAccountId,
+    to: opts.to,
+    cc: opts.cc,
+    bcc: opts.bcc,
+    subject: opts.subject,
+    bodyText: opts.bodyText,
+    inReplyTo: opts.inReplyTo
   })
-  if (!resp.ok) {
-    const txt = await resp.text().catch(() => '')
-    throw new Error(`Desktop companion send failed (${resp.status}): ${txt.slice(0, 140)}`)
-  }
 }

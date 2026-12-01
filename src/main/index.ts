@@ -1856,7 +1856,7 @@ function registerIpc(): void {
     confirmInMainProcess(sender, {
       message: 'Let a phone on your network read and send mail through this computer?',
       detail:
-        'The Mobile Companion Bridge listens on your network so a paired EveryBox phone app can read, send and delete mail. The connection is not encrypted, so use it only on a network you trust, such as your home Wi-Fi or a VPN.',
+        'The Mobile Companion Bridge listens on your network so a paired EveryBox phone app can read, send and delete mail. Everything it sends is encrypted with a key that only the phone you pair holds. Turn it on only on a network you use yourself, such as your home Wi-Fi or a VPN.',
       confirmLabel: 'Turn on'
     })
   ipcMain.handle('companion:set-enabled', async (event, enabled: boolean) =>
