@@ -236,10 +236,103 @@ export function stripTrackingPixels(html: string): { html: string; trackersBlock
   return { html: cleaned, trackersBlocked: count }
 }
 
+// Direction overrides and isolates can make the text beside them read backwards
+// ("invoice<RLO>fdp.exe" reads as "invoiceexe.pdf"), and invisible characters can hide what is
+// really there, so sender-written names lose them before they are stored or shown.
+export function stripHiddenCharacters(text: string): string {
+  return text.replace(
+    /[\u0000-\u001f\u007f-\u009f\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u200f\u202a-\u202e\u2060-\u206f\u3164\ufe00-\ufe0f\ufeff\uffa0\ufff0-\ufffb]|\udb40[\udc00-\udfff]/g,
+    ''
+  )
+}
+
+// Cyrillic and Greek letters that look like the Latin letter they are paired with
+const LOOKALIKE_FROM =
+  '\u0430\u0432\u0441\u0501\u0435\u04bb\u043d\u0456\u0458\u043a\u04cf\u043c\u043f\u043e\u0440\u051b\u0433\u0455\u0442\u0443\u0475\u051d\u0445' +
+  '\u0410\u0412\u0421\u0415\u041d\u0406\u0408\u041a\u04c0\u041c\u041e\u0420\u051a\u0405\u0422\u0423\u0474\u051c\u0425' +
+  '\u03b1\u03b2\u03b5\u03b7\u03b9\u03ba\u03bd\u03bf\u03c1\u03c4\u03c5\u03c7\u03b3\u03c9' +
+  '\u0391\u0392\u0395\u0396\u0397\u0399\u039a\u039c\u039d\u039f\u03a1\u03a4\u03a5\u03a7\u0131\u0237\u0251'
+const LOOKALIKE_TO =
+  'abcdehhijklmnopqrstyvwx' + 'abcehijklmopqstyvwx' + 'abenikvoptuxyw' + 'abezhikmnoptyxija'
+const LATIN_LOOKALIKES: Record<string, string> = Object.fromEntries(
+  Array.from(LOOKALIKE_FROM, (c, i) => [c, LOOKALIKE_TO[i]])
+)
+
+// RFC 3492 encoding of one domain label that holds a character outside ASCII
+function punycodeLabel(label: string): string {
+  const points = Array.from(label.toLowerCase(), (c) => c.codePointAt(0) as number)
+  const basicCount = points.filter((p) => p < 0x80).length
+  const digit = (d: number) => String.fromCharCode(d < 26 ? d + 97 : d + 22)
+  let output = String.fromCharCode(...points.filter((p) => p < 0x80)) + (basicCount ? '-' : '')
+  let n = 0x80
+  let delta = 0
+  let bias = 72
+  let handled = basicCount
+  while (handled < points.length) {
+    let next = Infinity
+    for (const p of points) if (p >= n && p < next) next = p
+    delta += (next - n) * (handled + 1)
+    n = next
+    for (const p of points) {
+      if (p < n) delta++
+      if (p !== n) continue
+      let q = delta
+      for (let k = 36; ; k += 36) {
+        const t = k <= bias ? 1 : k >= bias + 26 ? 26 : k - bias
+        if (q < t) break
+        output += digit(t + ((q - t) % (36 - t)))
+        q = Math.floor((q - t) / (36 - t))
+      }
+      output += digit(q)
+      delta = handled === basicCount ? Math.floor(delta / 700) : Math.floor(delta / 2)
+      delta += Math.floor(delta / (handled + 1))
+      let k = 0
+      for (; delta > 455; k += 36) delta = Math.floor(delta / 35)
+      bias = k + Math.floor((36 * delta) / (delta + 38))
+      delta = 0
+      handled++
+    }
+    delta++
+    n++
+  }
+  return 'xn--' + output
+}
+
+// An internationalised domain in its ASCII (xn--) form, so a look-alike cannot pass for the
+// real name. Only labels with a character outside ASCII change, and hidden characters stay in
+// the label (and so in its xn-- form) instead of being dropped. Longer than any real domain
+// (253) is left as it is.
+function asciiDomain(domain: string): string {
+  if (domain.length > 253) return domain
+  return domain
+    .split('.')
+    .map((label) => (/[^\u0000-\u007f]/.test(label) ? punycodeLabel(label) : label))
+    .join('.')
+}
+
+// A participant as it is stored: no character in the name or address can reorder or hide the
+// text beside it, and the domain is in its ASCII form
+export function cleanEmailAddress(address: EmailAddress): EmailAddress {
+  const email = address.email || ''
+  const at = email.lastIndexOf('@')
+  return {
+    ...address,
+    name: address.name && stripHiddenCharacters(address.name),
+    email:
+      at < 0
+        ? stripHiddenCharacters(email)
+        : stripHiddenCharacters(email.slice(0, at)) + '@' + asciiDomain(email.slice(at + 1))
+  }
+}
+
 export function detectScamWarning(from: EmailAddress, subject: string): string | undefined {
-  const nameLower = (from.name || '').toLowerCase()
+  // The name is read as it looks: compatibility forms folded, invisible characters removed and
+  // Cyrillic or Greek look-alikes read as the Latin letters they imitate
+  const nameLower = Array.from(stripHiddenCharacters((from.name || '').normalize('NFKC')), (c) => LATIN_LOOKALIKES[c] ?? c)
+    .join('')
+    .toLowerCase()
   const emailLower = (from.email || '').toLowerCase()
-  const domain = emailLower.split('@')[1] || ''
+  const domain = asciiDomain(emailLower.split('@')[1] || '')
   if (!domain) return undefined
 
   // Check brand impersonation: display name claims major brand, domain doesn't match
@@ -252,8 +345,8 @@ export function detectScamWarning(from: EmailAddress, subject: string): string |
     }
   }
 
-  // Punycode / IDN lookalike domain warning
-  if (domain.includes('xn--')) {
+  // Punycode / IDN lookalike domain warning (a Unicode domain is in its xn-- form by now)
+  if (domain.includes('xn--') || /[^\u0000-\u007f]/.test(domain)) {
     return `Sender uses an internationalized punycode domain (${domain}), which can mimic a trusted address.`
   }
 

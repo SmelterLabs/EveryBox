@@ -1251,9 +1251,9 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
                             className="inline-block cursor-context-menu rounded px-1 -mx-1 text-[13.5px] font-semibold transition hover:bg-[var(--bg-hover)]"
                             title="Right-click for sender options"
                           >
-                            {m.from.name}{' '}
+                            <bdi>{m.from.name}</bdi>{' '}
                             <span className="font-normal text-[12px]" style={{ color: 'var(--text-muted)' }}>
-                              {m.from.email}
+                              <bdi>{m.from.email}</bdi>
                             </span>
                           </div>
                           {m.isDraft ? (
@@ -1320,7 +1320,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
                                   className="cursor-context-menu rounded px-0.5 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                                   title={`${r.name ? `${r.name} <${r.email}>` : r.email} · Right-click for options`}
                                 >
-                                  {r.name || r.email}
+                                  <bdi>{r.name || r.email}</bdi>
                                 </span>
                               </React.Fragment>
                             ))
@@ -1339,7 +1339,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
                                   className="cursor-context-menu rounded px-0.5 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                                   title={`${r.name ? `${r.name} <${r.email}>` : r.email} · Right-click for options`}
                                 >
-                                  {r.name || r.email}
+                                  <bdi>{r.name || r.email}</bdi>
                                 </span>
                               </React.Fragment>
                             ))}
@@ -1356,7 +1356,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
                                   className="cursor-context-menu rounded px-0.5 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                                   title={`${r.name ? `${r.name} <${r.email}>` : r.email} · Right-click for options`}
                                 >
-                                  {r.name || r.email}
+                                  <bdi>{r.name || r.email}</bdi>
                                 </span>
                               </React.Fragment>
                             ))}

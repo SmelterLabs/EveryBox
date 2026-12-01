@@ -12,6 +12,7 @@ import {
 } from 'lucide-react'
 import { AccountBadge } from './AccountIcon'
 import { buildReplyComposerState } from '../utils/replyHelper'
+import { stripHiddenCharacters } from '../../../../packages/shared/src/classifier'
 import type {
   AppSettings,
   Message,
@@ -77,15 +78,16 @@ export const AIDraftCard: React.FC<AIDraftCardProps> = ({
     const baseState = buildReplyComposerState(thread, 'reply', latestMsg, {
       outlookPrefixes: settings?.uiTheme === 'outlook-classic'
     })
-    const toAddr = (baseState.to || latestMsg?.from.email || '').trim()
-    const recipientDisplay =
-      latestMsg?.from.email &&
-      latestMsg.from.email.toLowerCase() === toAddr.toLowerCase() &&
-      latestMsg.from.name
-        ? `${latestMsg.from.name} <${latestMsg.from.email}>`
-        : toAddr || 'No recipient'
+    // Mail stored before names were cleaned can still hold direction controls, so the name and
+    // address are cleaned for the tooltip and isolated from each other on screen
+    const toAddr = stripHiddenCharacters(baseState.to || latestMsg?.from.email || '').trim()
+    const recipientName =
+      latestMsg?.from.email && latestMsg.from.email.toLowerCase() === toAddr.toLowerCase()
+        ? stripHiddenCharacters(latestMsg.from.name || '')
+        : ''
+    const recipientDisplay = recipientName ? `${recipientName} <${toAddr}>` : toAddr || 'No recipient'
     const replySubject = baseState.subject || preDraft?.subject || thread.subject || '(No subject)'
-    return { recipientDisplay, replySubject }
+    return { recipientName, toAddr, recipientDisplay, replySubject }
   }, [thread, latestMsg, settings?.uiTheme, preDraft?.subject])
 
   const activeVoice = useMemo(
@@ -296,7 +298,13 @@ export const AIDraftCard: React.FC<AIDraftCardProps> = ({
             style={{ color: 'var(--text-primary)' }}
             title={replyMeta.recipientDisplay}
           >
-            {replyMeta.recipientDisplay}
+            {replyMeta.recipientName ? (
+              <>
+                <bdi>{replyMeta.recipientName}</bdi> &lt;<bdi>{replyMeta.toAddr}</bdi>&gt;
+              </>
+            ) : (
+              <bdi>{replyMeta.recipientDisplay}</bdi>
+            )}
           </span>
         </div>
 
