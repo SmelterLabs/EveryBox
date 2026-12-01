@@ -45,12 +45,12 @@ export const AssistantView: React.FC<{ width?: number }> = ({ width = 390 }) => 
   const {
     activeAccountIds,
     assistantDraftPrompt,
+    assistantDraftAskedAbout,
     clearAssistantDraftPrompt,
     selectThread,
     setActiveView,
     setAssistantOpen,
     archiveThreads,
-    trashThreads,
     moveThreadsToFolder,
     setReadThreads,
     setStarredThreads,
@@ -70,6 +70,8 @@ export const AssistantView: React.FC<{ width?: number }> = ({ width = 390 }) => 
   ) => {
     if (busyActionId) return
     setBusyActionId(action.id)
+    // Acts on exactly the threads the card lists
+    const shownIds = action.preview.map((p) => p.threadId)
     try {
       if (action.type === 'create_rule') {
         await window.glassmail.saveAutopilotRule({
@@ -79,11 +81,12 @@ export const AssistantView: React.FC<{ width?: number }> = ({ width = 390 }) => 
           lastRunAt: null,
           createdAt: Date.now()
         })
-        const applyIds = opts?.alsoApplyExisting ? action.alsoApplyThreadIds || [] : []
+        const applyIds = opts?.alsoApplyExisting ? shownIds : []
         if (applyIds.length > 0) {
           const primaryAct = action.rule.actions[0]
           if (primaryAct?.type === 'trash') {
-            await trashThreads(applyIds)
+            // Always a move to Trash, never the permanent delete used when Trash is the open mailbox
+            await window.glassmail.moveThreads(applyIds, 'trash', 'Trash')
           } else if (primaryAct?.type === 'archive') {
             await archiveThreads(applyIds)
           } else if (primaryAct?.type === 'moveToFolder' && primaryAct.folderName) {
@@ -104,40 +107,42 @@ export const AssistantView: React.FC<{ width?: number }> = ({ width = 390 }) => 
           showToast(`Enabled rule: ${action.rule.name}`, undefined, 3500)
         }
       } else if (action.type === 'trash_threads') {
-        await trashThreads(action.threadIds)
+        // Always a move to Trash, never the permanent delete used when Trash is the open mailbox
+        await window.glassmail.moveThreads(shownIds, 'trash', 'Trash')
+        await refreshAll()
         setCompletedActions((prev) => ({
           ...prev,
-          [action.id]: `Moved ${action.threadIds.length} to Trash`
+          [action.id]: `Moved ${shownIds.length} to Trash`
         }))
       } else if (action.type === 'archive_threads') {
-        await archiveThreads(action.threadIds)
+        await archiveThreads(shownIds)
         setCompletedActions((prev) => ({
           ...prev,
-          [action.id]: `Archived ${action.threadIds.length}`
+          [action.id]: `Archived ${shownIds.length}`
         }))
       } else if (action.type === 'move_threads') {
-        await moveThreadsToFolder(action.threadIds, 'custom', action.folderName)
+        await moveThreadsToFolder(shownIds, 'custom', action.folderName)
         setCompletedActions((prev) => ({
           ...prev,
-          [action.id]: `Moved ${action.threadIds.length} to ${action.folderName}`
+          [action.id]: `Moved ${shownIds.length} to ${action.folderName}`
         }))
       } else if (action.type === 'mark_read') {
-        await setReadThreads(action.threadIds, true)
+        await setReadThreads(shownIds, true)
         setCompletedActions((prev) => ({
           ...prev,
-          [action.id]: `Marked ${action.threadIds.length} as read`
+          [action.id]: `Marked ${shownIds.length} as read`
         }))
       } else if (action.type === 'mark_unread') {
-        await setReadThreads(action.threadIds, false)
+        await setReadThreads(shownIds, false)
         setCompletedActions((prev) => ({
           ...prev,
-          [action.id]: `Marked ${action.threadIds.length} as unread`
+          [action.id]: `Marked ${shownIds.length} as unread`
         }))
       } else if (action.type === 'star_threads') {
-        await setStarredThreads(action.threadIds, true)
+        await setStarredThreads(shownIds, true)
         setCompletedActions((prev) => ({
           ...prev,
-          [action.id]: `Starred ${action.threadIds.length}`
+          [action.id]: `Starred ${shownIds.length}`
         }))
       }
     } finally {
@@ -145,14 +150,14 @@ export const AssistantView: React.FC<{ width?: number }> = ({ width = 390 }) => 
     }
   }
 
-  const ask = async (q: string) => {
+  const ask = async (q: string, askedAbout?: { subject: string; text: string }) => {
     const clean = q.trim()
     if (!clean || loading) return
     setInput('')
     setLoading(true)
     try {
       const filterIds = activeAccountIds.length > 0 ? activeAccountIds : undefined
-      const response = await window.glassmail.askAssistant(clean, filterIds)
+      const response = await window.glassmail.askAssistant(clean, filterIds, askedAbout)
       setTurns((prev) => [...prev, { question: clean, response }])
     } finally {
       setLoading(false)
@@ -162,8 +167,9 @@ export const AssistantView: React.FC<{ width?: number }> = ({ width = 390 }) => 
   useEffect(() => {
     if (!assistantDraftPrompt) return
     const prompt = assistantDraftPrompt
+    const askedAbout = assistantDraftAskedAbout ?? undefined
     clearAssistantDraftPrompt()
-    void ask(prompt)
+    void ask(prompt, askedAbout)
   }, [assistantDraftPrompt])
 
   const openThread = async (threadId: string) => {
@@ -291,7 +297,7 @@ export const AssistantView: React.FC<{ width?: number }> = ({ width = 390 }) => 
                           if (action.type === 'create_rule') {
                             const condPills = formatRuleConditionPills(action.rule.conditions)
                             const actPills = action.rule.actions.map(formatRuleActionLabel)
-                            const existingCount = action.alsoApplyThreadIds?.length || 0
+                            const existingCount = action.preview.length
                             const primaryVerb =
                               action.rule.actions[0]?.type === 'trash'
                                 ? 'Trash'
@@ -319,13 +325,16 @@ export const AssistantView: React.FC<{ width?: number }> = ({ width = 390 }) => 
                                   />
                                   <div className="min-w-0 flex-1">
                                     <div className="text-[13px] font-semibold" style={{ color: 'var(--text-primary)' }}>
-                                      {action.rule.name}
+                                      {`New Autopilot rule: ${actPills.join(', ')}${
+                                        existingCount > 0
+                                          ? ` · ${existingCount} matching thread${existingCount === 1 ? '' : 's'} in Inbox now`
+                                          : ''
+                                      }`}
                                     </div>
-                                    {action.description && (
-                                      <p className="mt-0.5 text-[12px]" style={{ color: 'var(--text-muted)' }}>
-                                        {action.description}
-                                      </p>
-                                    )}
+                                    <p className="mt-0.5 text-[12px]" style={{ color: 'var(--text-muted)' }}>
+                                      {action.rule.name}
+                                      {action.description ? ` — ${action.description}` : ''}
+                                    </p>
                                     <div className="mt-2 flex flex-wrap items-center gap-1.5 text-[11px]">
                                       {condPills.map((p) => (
                                         <span
@@ -347,6 +356,15 @@ export const AssistantView: React.FC<{ width?: number }> = ({ width = 390 }) => 
                                         </span>
                                       ))}
                                     </div>
+                                    {existingCount > 0 && (
+                                      <div className="mt-2 max-h-40 overflow-y-auto">
+                                        {action.preview.map((p) => (
+                                          <div key={p.threadId} className="truncate text-[11.5px]" style={{ color: 'var(--text-secondary)' }}>
+                                            {p.from} · {p.subject || '(no subject)'}
+                                          </div>
+                                        ))}
+                                      </div>
+                                    )}
                                   </div>
                                 </div>
 
@@ -444,20 +462,17 @@ export const AssistantView: React.FC<{ width?: number }> = ({ width = 390 }) => 
                                       mark_unread: 'Mark unread',
                                       star_threads: 'Star'
                                     }[action.type]
-                                  } ${action.threadIds.length} thread${action.threadIds.length === 1 ? '' : 's'}${
+                                  } ${action.preview.length} thread${action.preview.length === 1 ? '' : 's'}${
                                     action.type === 'move_threads' ? ` to ${action.folderName}` : ''
                                   }`}
                                 </div>
-                                {(action.preview || []).map((p, i) => (
-                                  <div key={i} className="mt-0.5 truncate text-[11.5px]" style={{ color: 'var(--text-secondary)' }}>
-                                    {p.from} · {p.subject || '(no subject)'}
-                                  </div>
-                                ))}
-                                {action.threadIds.length > (action.preview || []).length && (action.preview || []).length > 0 && (
-                                  <div className="mt-0.5 text-[11.5px]" style={{ color: 'var(--text-muted)' }}>
-                                    and {action.threadIds.length - (action.preview || []).length} more
-                                  </div>
-                                )}
+                                <div className="max-h-40 overflow-y-auto">
+                                  {action.preview.map((p) => (
+                                    <div key={p.threadId} className="mt-0.5 truncate text-[11.5px]" style={{ color: 'var(--text-secondary)' }}>
+                                      {p.from} · {p.subject || '(no subject)'}
+                                    </div>
+                                  ))}
+                                </div>
                                 <div className="mt-0.5 text-[11.5px]" style={{ color: 'var(--text-muted)' }}>
                                   {action.label}
                                   {action.description ? ` — ${action.description}` : ''}
@@ -604,15 +619,16 @@ export const AssistantView: React.FC<{ width?: number }> = ({ width = 390 }) => 
                         className="flex items-center justify-between rounded-xl border p-3.5"
                         style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
                       >
-                        <div>
+                        <div className="min-w-0 flex-1">
                           <div className="text-[13px] font-semibold">
                             {updates.length} update{updates.length === 1 ? '' : 's'} &amp; newsletters
                           </div>
-                          <div className="text-[12px]" style={{ color: 'var(--text-muted)' }}>
-                            {updates
-                              .map((u) => u.senderName)
-                              .slice(0, 4)
-                              .join(', ')}
+                          <div className="max-h-40 overflow-y-auto text-[12px]" style={{ color: 'var(--text-muted)' }}>
+                            {updates.map((u) => (
+                              <div key={u.threadId} className="truncate">
+                                {u.senderEmail} · {u.subject || '(no subject)'}
+                              </div>
+                            ))}
                           </div>
                         </div>
                         <button

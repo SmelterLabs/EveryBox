@@ -1,4 +1,4 @@
-import { ImapFlow } from 'imapflow'
+import { ImapFlow, type MessageStructureObject } from 'imapflow'
 import { simpleParser } from 'mailparser'
 import nodemailer from 'nodemailer'
 import { readFile } from 'fs/promises'
@@ -317,8 +317,8 @@ export async function syncImapAccount(
                 const autoSub = parsed.headers.get('auto-submitted')
                 const flags = msg.flags || new Set<string>()
                 const isDraft = target.role === 'drafts' || flags.has('\\Draft')
-                const isSent =
-                  !isDraft && (target.role === 'sent' || from.email.toLowerCase() === account.email.toLowerCase())
+                // Sent only where the server filed it: anyone can write the account's own address into From
+                const isSent = !isDraft && target.role === 'sent'
 
                 const category = classifyCategory({
                   from,
@@ -362,14 +362,13 @@ export async function syncImapAccount(
                   }
                 })
 
-                const parsedDateMs = parsed.date?.getTime()
-                const envDateMs = msg.envelope?.date ? new Date(msg.envelope.date).getTime() : NaN
+                // The sender writes the Date header, so it can never place a message later than the server received
+                // it (or than now, when the server gives no receive time). An earlier header date is kept, so mail
+                // moved in from another mailbox still shows when it was written.
                 const internalDateMs = msg.internalDate ? new Date(msg.internalDate).getTime() : NaN
-                const msgDate =
-                  (parsedDateMs && Number.isFinite(parsedDateMs) ? parsedDateMs : 0) ||
-                  (Number.isFinite(envDateMs) ? envDateMs : 0) ||
-                  (Number.isFinite(internalDateMs) ? internalDateMs : 0) ||
-                  Date.now()
+                const headerDateMs = parsed.date?.getTime() ?? NaN
+                const receivedMs = Number.isFinite(internalDateMs) && internalDateMs > 0 ? internalDateMs : Date.now()
+                const msgDate = Number.isFinite(headerDateMs) && headerDateMs > 0 ? Math.min(headerDateMs, receivedMs) : receivedMs
                 const message: Message = {
                   id: msgId,
                   accountId: account.id,
@@ -541,6 +540,7 @@ export async function mutateImapMessages(
   secrets: SecretStore,
   opts: {
     uids: number[]
+    // Message-ID of each entry of uids, in the same order; only used to find a UID that is no longer there
     messageIdHeaders?: string[]
     sourceRole: Folder['role']
     sourceFolderName?: string
@@ -550,10 +550,7 @@ export async function mutateImapMessages(
   }
 ): Promise<Map<number, number>> {
   const uidMap = new Map<number, number>()
-  const cleanMessageIds = Array.from(
-    new Set((opts.messageIdHeaders || []).map((m) => (m || '').trim()).filter(Boolean))
-  )
-  if (opts.uids.length === 0 && cleanMessageIds.length === 0) return uidMap
+  if (opts.uids.length === 0) return uidMap
   const password = secrets.get(`imap_pass:${account.id}`)
   if (!password || !account.imapHost) return uidMap
 
@@ -587,33 +584,29 @@ export async function mutateImapMessages(
     const sourcePath = findMailboxPath(opts.sourceRole, opts.sourceFolderName) || 'INBOX'
     const lock = await client.getMailboxLock(sourcePath)
     try {
-      // Verify UIDs exist in sourcePath; if any were renumbered by an earlier IMAP move,
-      // resolve their current UIDs in sourcePath via the RFC Message-ID header.
-      let resolvedUids: number[] = []
-      if (opts.uids.length > 0) {
+      // Verify UIDs exist in sourcePath; a UID renumbered by an earlier move is looked up again by its
+      // Message-ID. The sender writes that header, so the lookup only stands in for a missing UID, takes a
+      // match only when it is the single message in this folder with that id, and never expunges.
+      const knownUids = opts.uids.filter((uid) => uid > 0)
+      let verifiedUids: number[] = []
+      if (knownUids.length > 0) {
         try {
-          const found = await client.search({ uid: opts.uids.join(',') }, { uid: true })
-          if (Array.isArray(found) && found.length > 0) {
-            resolvedUids = found
-          }
+          const found = await client.search({ uid: knownUids.join(',') }, { uid: true })
+          if (Array.isArray(found)) verifiedUids = found
         } catch {
-          resolvedUids = [...opts.uids]
+          verifiedUids = knownUids
         }
       }
-      if (resolvedUids.length < opts.uids.length && cleanMessageIds.length > 0) {
-        const byHeader = new Set<number>(resolvedUids)
-        for (const mid of cleanMessageIds) {
-          try {
-            const found = await client.search({ header: { 'message-id': mid } }, { uid: true })
-            if (Array.isArray(found)) {
-              for (const uid of found) byHeader.add(uid)
-            }
-          } catch {
-            // ignore individual header search failures
-          }
+      const staleUidByFound = new Map<number, number>()
+      for (const [i, uid] of opts.uids.entries()) {
+        const mid = (opts.messageIdHeaders?.[i] || '').trim()
+        if (verifiedUids.includes(uid) || !mid) continue
+        const found = await client.search({ header: { 'message-id': mid } }, { uid: true }).catch(() => false)
+        if (Array.isArray(found) && found.length === 1 && !verifiedUids.includes(found[0])) {
+          staleUidByFound.set(found[0], uid)
         }
-        resolvedUids = Array.from(byHeader)
       }
+      const resolvedUids = [...new Set([...verifiedUids, ...staleUidByFound.keys()])]
       if (resolvedUids.length === 0) return uidMap
 
       const uidRange = resolvedUids.join(',')
@@ -624,25 +617,21 @@ export async function mutateImapMessages(
             : undefined
         if (map instanceof Map) {
           for (const [oldUid, newUid] of map.entries()) {
-            uidMap.set(oldUid, newUid)
-          }
-          // If we resolved via Message-ID and only had 1 original UID -> 1 new UID, also map the original UID
-          if (opts.uids.length === 1 && map.size === 1) {
-            const [[, newUid]] = Array.from(map.entries())
-            uidMap.set(opts.uids[0], newUid)
+            // A message found by Message-ID is reported under the UID the caller knew it by
+            uidMap.set(staleUidByFound.get(oldUid) ?? oldUid, newUid)
           }
         }
       }
 
       if (opts.action === 'delete') {
-        await client.messageDelete(uidRange, { uid: true })
+        if (verifiedUids.length > 0) await client.messageDelete(verifiedUids.join(','), { uid: true })
       } else if (opts.action === 'trash' || (opts.action === 'move' && opts.targetRole === 'trash')) {
         const trashPath = findMailboxPath('trash')
         if (trashPath && trashPath.toLowerCase() !== sourcePath.toLowerCase()) {
           const res = await client.messageMove(uidRange, trashPath, { uid: true })
           recordMoveUidMap(res)
-        } else {
-          await client.messageDelete(uidRange, { uid: true })
+        } else if (verifiedUids.length > 0) {
+          await client.messageDelete(verifiedUids.join(','), { uid: true })
         }
       } else if (opts.action === 'archive' || (opts.action === 'move' && opts.targetRole === 'archive')) {
         const archivePath = findMailboxPath('archive')
@@ -674,18 +663,16 @@ export async function mutateImapMessages(
   return uidMap
 }
 
-export async function fetchImapAttachment(
+// Opens one connection to the message's own folder (UIDs are numbered per folder) and runs `use` there.
+async function inImapMessageFolder<T>(
   account: Account,
   secrets: SecretStore,
-  opts: {
-    uid: number
-    folderRole: Folder['role']
-    folderName?: string
-    filename: string
-  }
-): Promise<Buffer | null> {
+  folderRole: Folder['role'],
+  folderName: string | undefined,
+  use: (client: ImapFlow) => Promise<T | null>
+): Promise<T | null> {
   const password = secrets.get(`imap_pass:${account.id}`)
-  if (!password || !account.imapHost || !Number.isFinite(opts.uid) || opts.uid <= 0) return null
+  if (!password || !account.imapHost) return null
 
   const client = createImapClient({
     host: account.imapHost,
@@ -698,12 +685,10 @@ export async function fetchImapAttachment(
   await client.connect()
   try {
     const mailboxes = await client.list()
-    const findPath = (role: Folder['role'], folderName?: string): string | null => {
-      if (role === 'custom' && folderName) {
+    const findPath = (role: Folder['role'], name?: string): string | null => {
+      if (role === 'custom' && name) {
         const exact = mailboxes.find(
-          (mb) =>
-            mb.path.toLowerCase() === folderName.toLowerCase() ||
-            mb.name.toLowerCase() === folderName.toLowerCase()
+          (mb) => mb.path.toLowerCase() === name.toLowerCase() || mb.name.toLowerCase() === name.toLowerCase()
         )
         return exact ? exact.path : null
       }
@@ -714,23 +699,74 @@ export async function fetchImapAttachment(
       return byName ? byName.path : null
     }
 
-    // UIDs are numbered per folder, so only the message's own folder is asked, and only an
-    // attachment with the listed name is returned; anything else is a different file.
-    const mbPath = findPath(opts.folderRole, opts.folderName)
+    const mbPath = findPath(folderRole, folderName)
     if (!mbPath) return null
     const lock = await client.getMailboxLock(mbPath)
     try {
-      const fetched = await client.fetchOne(String(opts.uid), { source: true }, { uid: true })
-      if (!fetched || !fetched.source) return null
-      const targetLower = (opts.filename || '').toLowerCase()
-      const hit = (await simpleParser(fetched.source)).attachments.find((a) => (a.filename || '').toLowerCase() === targetLower)
-      return hit && hit.content.length > 0 ? hit.content : null
+      return await use(client)
     } finally {
       lock.release()
     }
   } finally {
     await closeImapClient(client)
   }
+}
+
+export async function fetchImapAttachment(
+  account: Account,
+  secrets: SecretStore,
+  opts: {
+    uid: number
+    folderRole: Folder['role']
+    folderName?: string
+    filename: string
+  }
+): Promise<Buffer | null> {
+  if (!Number.isFinite(opts.uid) || opts.uid <= 0) return null
+  // Only an attachment with the listed name is returned; anything else is a different file.
+  return inImapMessageFolder(account, secrets, opts.folderRole, opts.folderName, async (client) => {
+    const fetched = await client.fetchOne(String(opts.uid), { source: true }, { uid: true })
+    if (!fetched || !fetched.source) return null
+    const targetLower = (opts.filename || '').toLowerCase()
+    const hit = (await simpleParser(fetched.source)).attachments.find((a) => (a.filename || '').toLowerCase() === targetLower)
+    return hit && hit.content.length > 0 ? hit.content : null
+  })
+}
+
+// Downloads only the image parts whose Content-ID is asked for (ids lowercased, without <>), one at a time on one
+// connection. A part larger than maxBytes is never downloaded, and the rest of the message is never fetched.
+export async function fetchImapInlineImages(
+  account: Account,
+  secrets: SecretStore,
+  opts: {
+    uid: number
+    folderRole: Folder['role']
+    folderName?: string
+    contentIds: Set<string>
+    maxBytes: number
+  }
+): Promise<Map<string, Buffer>> {
+  const found = new Map<string, Buffer>()
+  if (!Number.isFinite(opts.uid) || opts.uid <= 0 || opts.contentIds.size === 0) return found
+  await inImapMessageFolder(account, secrets, opts.folderRole, opts.folderName, async (client) => {
+    const fetched = await client.fetchOne(String(opts.uid), { bodyStructure: true }, { uid: true })
+    const nodes: MessageStructureObject[] = fetched && fetched.bodyStructure ? [fetched.bodyStructure] : []
+    while (nodes.length > 0) {
+      const node = nodes.shift()!
+      nodes.push(...(node.childNodes || []))
+      const cid = (node.id || '').trim().replace(/^<|>$/g, '').toLowerCase()
+      // The listed size is the encoded part; base64 makes it about a third larger than the image
+      if (!node.part || !/^image\//i.test(node.type) || !opts.contentIds.has(cid) || found.has(cid)) continue
+      if ((node.size || 0) > opts.maxBytes * 1.4) continue
+      const { content } = await client.download(String(opts.uid), node.part, { uid: true, maxBytes: opts.maxBytes + 1 })
+      const chunks: Buffer[] = []
+      for await (const chunk of content) chunks.push(chunk as Buffer)
+      const buf = Buffer.concat(chunks)
+      if (buf.length > 0 && buf.length <= opts.maxBytes) found.set(cid, buf)
+    }
+    return null
+  })
+  return found
 }
 
 // ---- IMAP Folder CRUD ----

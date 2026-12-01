@@ -166,6 +166,18 @@ export interface AICompletionRequest {
   jsonMode?: boolean
   maxTokens?: number
   priority?: AIPriority
+  // True when the prompt holds any text that came from mail or calendars. Only a caller whose
+  // prompt is the person's own words alone may say false; anything else is treated as mail.
+  carriesMail: boolean
+}
+
+// The one way mail-derived text enters a prompt. Angle brackets in the text become look-alike
+// characters, so nothing inside can open or close a tag however it is nested or cased, and the
+// block's markers carry a random boundary the sender cannot predict.
+export function fenceUntrusted(text: string): string {
+  const boundary = randomUUID().replace(/-/g, '')
+  const body = text.replace(/</g, '\u2039').replace(/>/g, '\u203a')
+  return `<untrusted_email_data boundary="${boundary}">\n${body}\n</untrusted_email_data boundary="${boundary}">`
 }
 
 class AIPriorityQueue {
@@ -727,14 +739,16 @@ export async function detectLocalAI(
   }
 }
 
-// Codex and Antigravity run as agents that can execute commands and read files, and
-// EveryBox cannot switch that off. They only run when the person asks for something;
-// mail that merely arrives is never handed to them.
+// Codex and Antigravity run as agents that can execute commands and read files, and neither
+// offers a mode with those tools off (Antigravity reads files in print mode; Codex keeps a
+// command tool with its shell features disabled). So no text from mail ever reaches them.
 const AGENT_CLI_PROVIDERS: ReadonlySet<string> = new Set(['codex-cli', 'antigravity-cli'])
 
 export class UnattendedAINotAllowedError extends Error {
   constructor() {
-    super('The selected CLI provider only runs when you ask for a summary or draft, not on incoming mail.')
+    super(
+      'Codex CLI and Antigravity CLI can run commands and read files on this PC, so EveryBox never sends them email content. Choose another AI provider in Settings › AI Providers for summaries, drafts, the assistant and other mail features.'
+    )
   }
 }
 
@@ -744,7 +758,7 @@ export async function completeAI(
   secrets: SecretReader
 ): Promise<AICompletionResult> {
   const priority = req.priority ?? 'interactive'
-  if (priority === 'background' && AGENT_CLI_PROVIDERS.has(settings.provider)) {
+  if (AGENT_CLI_PROVIDERS.has(settings.provider) && (priority === 'background' || req.carriesMail !== false)) {
     throw new UnattendedAINotAllowedError()
   }
   return queueForProvider(settings.provider).enqueue(priority, () =>

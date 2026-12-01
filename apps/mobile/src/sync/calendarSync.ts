@@ -447,10 +447,22 @@ export async function syncAllCalendars(): Promise<number> {
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), ICS_FETCH_TIMEOUT_MS)
     try {
-      const resp = await fetch(feed.url, { signal: controller.signal })
-      // The platform follows redirects itself, so the address it ended on must pass the same
-      // rule before the body is used
-      if (!resp.ok || !isPublicHttpsUrl(resp.url || feed.url)) continue
+      // Redirects are followed by hand, at most 5, and each address is checked before it is requested
+      let url = feed.url
+      let resp = await fetch(url, { signal: controller.signal, redirect: 'manual' })
+      for (let hop = 0; hop < 5 && resp.status >= 300 && resp.status < 400; hop++) {
+        const location = resp.headers.get('location') || ''
+        url = location.startsWith('//')
+          ? `https:${location}`
+          : location.startsWith('/')
+            ? `${url.match(/^https:\/\/[^/\\?#]*/i)?.[0]}${location}`
+            : location
+        if (!isPublicHttpsUrl(url)) break
+        resp = await fetch(url, { signal: controller.signal, redirect: 'manual' })
+      }
+      // React Native's fetch on Android follows redirects itself whatever `redirect` says, so the
+      // address it ended on must pass the same rule before the body is used
+      if (!resp.ok || !isPublicHttpsUrl(resp.url || url)) continue
       if (Number(resp.headers.get('content-length') ?? 0) > MAX_ICS_BYTES) continue
       const text = await resp.text()
       if (text.length > MAX_ICS_BYTES) continue

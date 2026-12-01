@@ -1,7 +1,9 @@
 import { createServer, request, type IncomingMessage, type Server, type ServerResponse } from 'http'
 import type { AddressInfo } from 'net'
+import { randomBytes } from 'crypto'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { CompanionBridge, classifyReachableAddresses, isDirectBridgeHost } from '../src/main/companion/bridge'
+import { openCompanionReply, sealCompanionRequest } from '../packages/shared/src/companion'
 
 // The bridge's request handling runs behind a throwaway loopback server, so no fixed port is opened.
 type Handler = { handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> }
@@ -52,15 +54,10 @@ beforeEach(async () => {
 
 afterEach(() => new Promise<void>((resolve) => void server.close(() => resolve())))
 
-function call(
-  method: string,
-  path: string,
-  body?: unknown,
-  headers: Record<string, string> = {}
-): Promise<{ status: number; json: Record<string, unknown> }> {
+function post(body: unknown, headers: Record<string, string> = {}, path = '/api/companion'): Promise<{ status: number; json: Record<string, unknown> }> {
   return new Promise((resolve, reject) => {
     const req = request(
-      { host: '127.0.0.1', port: (server.address() as AddressInfo).port, method, path, headers },
+      { host: '127.0.0.1', port: (server.address() as AddressInfo).port, method: 'POST', path, headers },
       (res) => {
         let text = ''
         res.on('data', (chunk) => (text += chunk))
@@ -68,45 +65,54 @@ function call(
       }
     )
     req.on('error', reject)
-    req.end(body === undefined ? undefined : JSON.stringify(body))
+    req.end(JSON.stringify(body))
   })
 }
 
-async function pair(): Promise<Record<string, string>> {
-  const { code } = bridge.generatePairingCode()
-  const res = await call('POST', '/api/companion/pair', { code })
-  return { Authorization: `Bearer ${String(res.json.token)}` }
+const random = (n: number): Uint8Array => new Uint8Array(randomBytes(n))
+type Device = { secret: string; deviceId?: string }
+
+// Acts as the phone: seals the request, opens the sealed reply
+async function call(device: Device, path: string, body: Record<string, unknown> = {}): Promise<{ status: number; json: Record<string, unknown> }> {
+  const envelope = sealCompanionRequest(device.secret, device.deviceId, path, body, Date.now(), random)
+  const res = await post(envelope)
+  const reply = openCompanionReply(device.secret, envelope.n, res.json)
+  return reply ? { status: reply.status, json: reply.body } : res
+}
+
+function pairingSecret(): string {
+  return new URL(bridge.generatePairingCode().link).searchParams.get('s') ?? ''
+}
+
+async function pair(): Promise<Device> {
+  const res = await call({ secret: pairingSecret() }, '/pair', { phoneId: 'phone-1' })
+  return { secret: String(res.json.deviceKey), deviceId: String(res.json.deviceId) }
 }
 
 describe('pairing', () => {
-  it('pairs with the right code', async () => {
-    const { code } = bridge.generatePairingCode()
-    const res = await call('POST', '/api/companion/pair', { code })
+  it('pairs with the secret from the pairing link, once', async () => {
+    const secret = pairingSecret()
+    const res = await call({ secret }, '/pair')
     expect(res.status).toBe(200)
-    expect(typeof res.json.token).toBe('string')
+    expect(typeof res.json.deviceKey).toBe('string')
+    expect(typeof res.json.desktopId).toBe('string')
+    expect((await call({ secret }, '/pair')).status).toBe(401)
   })
 
-  it('stops accepting a code after five wrong guesses, even the right one', async () => {
-    const { code } = bridge.generatePairingCode()
-    const wrong = code === '111111' ? '222222' : '111111'
-    for (let i = 0; i < 5; i++) expect((await call('POST', '/api/companion/pair', { code: wrong })).status).toBe(401)
-    expect((await call('POST', '/api/companion/pair', { code })).status).toBe(401)
-  })
-
-  it('treats a code that is not text as wrong', async () => {
-    bridge.generatePairingCode()
-    expect((await call('POST', '/api/companion/pair', { code: { length: 6 } })).status).toBe(401)
+  it('refuses a request sealed with any other secret', async () => {
+    pairingSecret()
+    expect((await call({ secret: randomBytes(32).toString('base64url') }, '/pair')).status).toBe(401)
   })
 })
 
 describe('who may talk to the bridge', () => {
   it('refuses a request sent by a web page', async () => {
-    const res = await call('GET', '/api/companion/health', undefined, { Origin: 'https://example.com' })
+    const res = await post({}, { Origin: 'https://example.com' })
     expect(res.status).toBe(403)
   })
 
   it('refuses a request that reached this port under another site name', async () => {
-    const res = await call('GET', '/api/companion/health', undefined, { Host: 'bridge.example.com:47832' })
+    const res = await post({}, { Host: 'bridge.example.com:47832' })
     expect(res.status).toBe(403)
   })
 
@@ -120,39 +126,41 @@ describe('who may talk to the bridge', () => {
     expect(isDirectBridgeHost(undefined, 'DESK')).toBe(false)
   })
 
-  it('refuses every other route without the token', async () => {
-    expect((await call('GET', '/api/companion/sync?accountId=acc-1')).status).toBe(401)
+  it('serves no unsealed routes', async () => {
+    expect((await post({ accountId: 'acc-1' }, {}, '/api/companion/sync?accountId=acc-1')).status).toBe(404)
+    expect((await post({ code: '123456' }, {}, '/api/companion/pair')).status).toBe(404)
+    expect((await post({ accountId: 'acc-1' })).status).toBe(401)
   })
 })
 
 describe('what a paired phone may reach', () => {
   it('reads only accounts it was shown', async () => {
-    const auth = await pair()
-    expect((await call('GET', '/api/companion/sync?accountId=acc-1', undefined, auth)).status).toBe(200)
-    expect((await call('GET', '/api/companion/sync?accountId=acc-off', undefined, auth)).status).toBe(400)
+    const device = await pair()
+    expect((await call(device, '/sync', { accountId: 'acc-1' })).status).toBe(200)
+    expect((await call(device, '/sync', { accountId: 'acc-off' })).status).toBe(400)
   })
 
   it('does not change mail in an account it was not shown', async () => {
-    const auth = await pair()
-    const res = await call('POST', '/api/companion/mutate', { threadId: 't-off', action: 'delete' }, auth)
+    const device = await pair()
+    const res = await call(device, '/mutate', { threadId: 't-off', action: 'delete' })
     expect(res.status).toBe(400)
     expect(deleted).toEqual([])
   })
 
   it('deletes for good only from Trash', async () => {
-    const auth = await pair()
-    const res = await call('POST', '/api/companion/mutate', { threadId: 't-inbox', action: 'delete' }, auth)
+    const device = await pair()
+    const res = await call(device, '/mutate', { threadId: 't-inbox', action: 'delete' })
     expect(res.status).toBe(400)
     expect(deleted).toEqual([])
   })
 
   it('sends plain text only, escaped, and only from an account it was shown', async () => {
-    const auth = await pair()
+    const device = await pair()
     const message = { accountId: 'acc-1', to: ['a@example.com'], subject: 'Hi', bodyText: 'a < b\nnext' }
-    expect((await call('POST', '/api/companion/send', message, auth)).status).toBe(200)
+    expect((await call(device, '/send', message)).status).toBe(200)
     expect(sent[0]).toMatchObject({ bodyHtml: '<p>a &lt; b<br/>next</p>', bodyText: 'a < b\nnext' })
-    expect((await call('POST', '/api/companion/send', { ...message, bodyText: { path: 'x' } }, auth)).status).toBe(500)
-    expect((await call('POST', '/api/companion/send', { ...message, accountId: 'acc-off' }, auth)).status).toBe(400)
+    expect((await call(device, '/send', { ...message, bodyText: { path: 'x' } })).status).toBe(500)
+    expect((await call(device, '/send', { ...message, accountId: 'acc-off' })).status).toBe(400)
     expect(sent).toHaveLength(1)
   })
 })

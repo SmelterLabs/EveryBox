@@ -12,13 +12,13 @@ import jakarta.mail.Session
 import jakarta.mail.Store
 import jakarta.mail.Transport
 import jakarta.mail.UIDFolder
+import jakarta.mail.internet.ContentType
 import jakarta.mail.internet.InternetAddress
 import jakarta.mail.internet.MimeMessage
 import jakarta.mail.internet.MimeUtility
 import org.eclipse.angus.mail.imap.IMAPFolder
 import org.eclipse.angus.mail.imap.IMAPStore
-import java.io.ByteArrayOutputStream
-import java.io.InputStream
+import java.nio.charset.Charset
 import java.util.Date
 import java.util.Properties
 import java.util.UUID
@@ -382,7 +382,7 @@ internal class ImapSmtpEngine {
     )
   }
 
-  private fun parseMessage(
+  internal fun parseMessage(
     msg: Message,
     folderRole: String,
     folderPath: String,
@@ -394,7 +394,9 @@ internal class ImapSmtpEngine {
     val toList = (msg.getRecipients(Message.RecipientType.TO) ?: emptyArray()).map { parseAddress(it) }
     val ccList = (msg.getRecipients(Message.RecipientType.CC) ?: emptyArray()).map { parseAddress(it) }
     val subject = decodeHeader(msg.subject) ?: "(No subject)"
-    val messageId = msg.getHeader("Message-ID")?.firstOrNull()?.trim() ?: "uid-$folderPath-$uid"
+    // A message without a Message-ID gets none: a made-up id is one a sender could copy into their
+    // own header to be filed into this conversation
+    val messageId = msg.getHeader("Message-ID")?.firstOrNull()?.trim()?.takeIf { it.isNotEmpty() }
     val inReplyTo = msg.getHeader("In-Reply-To")?.firstOrNull()?.trim()
     val references = msg.getHeader("References")?.firstOrNull()?.trim()
     val listUnsubscribe = msg.getHeader("List-Unsubscribe")?.firstOrNull()?.trim()
@@ -465,19 +467,20 @@ internal class ImapSmtpEngine {
       return
     }
 
+    // Each text part is read only up to the room left in its body budget (50,000 chars of text,
+    // 150,000 of HTML), so a huge part is neither downloaded nor held in memory
     when {
       part.isMimeType("text/plain") -> {
-        val str = readPartAsString(part)
-        if (str.isNotEmpty() && out.text.length < 50_000) {
+        val room = 50_000 - out.text.length - 1
+        val str = if (room > 0) readPartText(part, room) else ""
+        if (str.isNotEmpty()) {
           if (out.text.isNotEmpty()) out.text.append("\n")
           out.text.append(str)
         }
       }
       part.isMimeType("text/html") -> {
-        val str = readPartAsString(part)
-        if (str.isNotEmpty() && out.html.length < 150_000) {
-          out.html.append(str)
-        }
+        val room = 150_000 - out.html.length
+        if (room > 0) out.html.append(readPartText(part, room))
       }
       part.isMimeType("multipart/*") -> {
         val mp = try { part.content as? Multipart } catch (_: Throwable) { null } ?: return
@@ -487,37 +490,6 @@ internal class ImapSmtpEngine {
         }
       }
     }
-  }
-
-  private fun readPartAsString(part: Part): String {
-    return try {
-      when (val c = part.content) {
-        is String -> c
-        is InputStream -> readBoundedStream(c, 150_000)
-        else -> ""
-      }
-    } catch (_: Throwable) {
-      try {
-        readBoundedStream(part.inputStream, 150_000)
-      } catch (_: Throwable) {
-        ""
-      }
-    }
-  }
-
-  private fun readBoundedStream(input: InputStream, maxBytes: Int): String {
-    val baos = ByteArrayOutputStream()
-    val buf = ByteArray(4096)
-    var total = 0
-    input.use { stream ->
-      while (total < maxBytes) {
-        val read = stream.read(buf, 0, minOf(buf.size, maxBytes - total))
-        if (read <= 0) break
-        baos.write(buf, 0, read)
-        total += read
-      }
-    }
-    return baos.toString("UTF-8")
   }
 
   private fun parseAddress(addr: Address?): Map<String, String> {
@@ -539,22 +511,80 @@ internal class ImapSmtpEngine {
       value
     }
   }
+}
 
-  private fun stripHtmlToText(html: String): String {
-    return html
-      .replace(Regex("(?is)<style[^>]*>.*?</style>"), " ")
-      .replace(Regex("(?is)<script[^>]*>.*?</script>"), " ")
-      .replace(Regex("(?i)<br\\s*/?>"), "\n")
-      .replace(Regex("(?i)</(p|div|li|tr|h[1-6])>"), "\n")
-      .replace(Regex("<[^>]+>"), " ")
-      .replace("&nbsp;", " ")
-      .replace("&amp;", "&")
-      .replace("&lt;", "<")
-      .replace("&gt;", ">")
-      .replace("&quot;", "\"")
-      .replace("&#39;", "'")
-      .replace(Regex("[ \\t]+"), " ")
-      .replace(Regex("\\n{3,}"), "\n\n")
-      .trim()
+// A text part is read as a stream in its own charset (UTF-8 when it names none or an unknown one)
+// and reading stops at maxChars, so the download and the memory used stop there too, whatever size
+// the sender made it. A part whose transfer encoding cannot be decoded keeps what was read before
+// the error rather than costing the whole message.
+internal fun readPartText(part: Part, maxChars: Int): String {
+  val charset = runCatching {
+    Charset.forName(MimeUtility.javaCharset(ContentType(part.contentType).getParameter("charset") ?: "UTF-8"))
+  }.getOrDefault(Charsets.UTF_8)
+  val out = StringBuilder()
+  val buf = CharArray(4096)
+  try {
+    part.inputStream.reader(charset).use { reader ->
+      while (out.length < maxChars) {
+        val read = reader.read(buf, 0, minOf(buf.size, maxChars - out.length))
+        if (read <= 0) break
+        out.append(buf, 0, read)
+      }
+    }
+  } catch (_: Exception) {
   }
+  return out.toString()
+}
+
+// HTML from a received message becomes plain text in one forward pass over at most 150,000 chars.
+// No search ever restarts behind the scan point, and a closing tag found missing once is never
+// searched for again, so no body (a long run of '<', many unclosed <style> tags) can stall sync.
+internal fun stripHtmlToText(html: String): String {
+  val src = html.take(150_000)
+  val out = StringBuilder(src.length)
+  fun emit(ch: Char) {
+    when (ch) {
+      ' ', '\t' -> if (out.lastOrNull() != ' ') out.append(' ')
+      '\n' -> if (out.length < 2 || out[out.length - 1] != '\n' || out[out.length - 2] != '\n') out.append('\n')
+      else -> out.append(ch)
+    }
+  }
+  val entities = listOf("&nbsp;" to ' ', "&amp;" to '&', "&lt;" to '<', "&gt;" to '>', "&quot;" to '"', "&#39;" to '\'')
+  val blockEnds = setOf("p", "div", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6")
+  val unclosed = mutableSetOf<String>()
+  var noTagEnd = false
+  var i = 0
+  while (i < src.length) {
+    val c = src[i]
+    if (c == '&') {
+      val entity = entities.firstOrNull { src.startsWith(it.first, i) }
+      emit(entity?.second ?: c)
+      i += entity?.first?.length ?: 1
+      continue
+    }
+    val end = if (c != '<' || noTagEnd) -1 else src.indexOf('>', i + 1)
+    if (c == '<' && end < 0) noTagEnd = true
+    if (end <= i + 1) {
+      emit(c)
+      i++
+      continue
+    }
+    val closing = src[i + 1] == '/'
+    val nameStart = if (closing) i + 2 else i + 1
+    var nameEnd = nameStart
+    while (nameEnd < end && src[nameEnd].isLetterOrDigit()) nameEnd++
+    val name = src.substring(nameStart, nameEnd).lowercase()
+    i = end + 1
+    if (!closing && (name == "style" || name == "script")) {
+      val close = if (name in unclosed) -1 else src.indexOf("</$name", i, ignoreCase = true)
+      if (close < 0) {
+        unclosed += name
+      } else {
+        val closeEnd = src.indexOf('>', close)
+        i = if (closeEnd < 0) src.length else closeEnd + 1
+      }
+    }
+    emit(if (name == "br" || (closing && name in blockEnds)) '\n' else ' ')
+  }
+  return out.toString().trim()
 }

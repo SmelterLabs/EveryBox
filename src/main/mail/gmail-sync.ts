@@ -558,10 +558,11 @@ async function fetchAndUpsertGmailMessages(
         const isStarred = labelIds.includes('STARRED')
         const isDraft = labelIds.includes('DRAFT')
         const isFromSelf = from.email.toLowerCase() === account.email.toLowerCase()
-        // A message in INBOX from a different sender can still carry Gmail's SENT label
+        // Only Gmail's SENT label makes a message the user's own: anyone can write the account's address into From.
+        // A message in INBOX from a different sender can still carry the SENT label
         // (e.g. delegated/shared Workspace senders or SMTP relays); treat it as received, not sent.
         // Drafts are unsent even though From matches the account address.
-        const isSent = !isDraft && (isFromSelf || (labelIds.includes('SENT') && !labelIds.includes('INBOX')))
+        const isSent = !isDraft && labelIds.includes('SENT') && (isFromSelf || !labelIds.includes('INBOX'))
         const folderRole = mapGmailLabelsToRole(labelIds)
         const msgId = `${account.id}|${data.id}`
         const threadId = `${account.id}|${data.threadId || data.id}`

@@ -42,6 +42,7 @@ import type {
 } from '../../shared/types'
 import { cleanSnippet, repairMojibake } from '../../shared/html-entities'
 import { dedupeThreadMessages, type ThreadLookup } from '../mail/threading'
+import { cleanEmailAddress } from '../../../packages/shared/src/classifier'
 
 // Counts distinct messages in a thread by normalized RFC Message-ID header so
 // duplicate folder copies (e.g. a self-sent email present in both Sent and Inbox)
@@ -912,9 +913,15 @@ export class GlassmailDB {
           FROM messages m
           JOIN accounts a ON a.id = m.account_id
           WHERE m.is_sent = 1
-            AND m.folder_role = 'inbox'
-            AND COALESCE(json_extract(m.from_json, '$.email'), '') != ''
-            AND LOWER(json_extract(m.from_json, '$.email')) != LOWER(a.email)
+            AND (
+              (m.folder_role = 'inbox'
+                AND COALESCE(json_extract(m.from_json, '$.email'), '') != ''
+                AND LOWER(json_extract(m.from_json, '$.email')) != LOWER(a.email))
+              -- Older versions also marked mail as sent when its From line merely named the account's own
+              -- address. Only the server's filing counts: the Sent folder, or Gmail's SENT label.
+              OR (COALESCE(m.folder_role, '') != 'sent'
+                AND NOT EXISTS (SELECT 1 FROM json_each(COALESCE(m.labels_json, '[]')) WHERE value = 'SENT'))
+            )
         `)
         .all() as { id: string; thread_id: string }[]
       if (rows.length === 0) return
@@ -1947,17 +1954,17 @@ export class GlassmailDB {
   }
 
   // ---- Threads & Messages ----
-  // What IMAP threading needs to know: the threads of stored messages with these Message-IDs, and the threads that
-  // started with this subject together with everyone who took part in them
+  // What IMAP threading needs to know: the stored messages with these Message-IDs, and the threads that started
+  // with this subject together with the sender of each of their messages (To and Cc are written by the sender)
   findImapThreadCandidates(accountId: string, messageIds: string[], subjectKey: string): ThreadLookup {
     const byId =
       messageIds.length > 0
         ? (this.db
             .prepare(
-              `SELECT message_id_header, thread_id FROM messages
+              `SELECT message_id_header, thread_id, from_json FROM messages
                WHERE account_id = ? AND message_id_header IN (${messageIds.map(() => '?').join(', ')})`
             )
-            .all(accountId, ...messageIds) as { message_id_header: string; thread_id: string }[])
+            .all(accountId, ...messageIds) as { message_id_header: string; thread_id: string; from_json: string }[])
         : []
     const threads = subjectKey
       ? (this.db
@@ -1967,18 +1974,14 @@ export class GlassmailDB {
           )
           .all(accountId, subjectKey) as { id: string; last_message_at: number }[])
       : []
-    const participantsOf = this.db.prepare('SELECT from_json, to_json, cc_json FROM messages WHERE thread_id = ?')
+    const sendersOf = this.db.prepare('SELECT from_json FROM messages WHERE thread_id = ?')
+    const emailOf = (fromJson: string) => (JSON.parse(fromJson || 'null') as { email?: string } | null)?.email || ''
     return {
-      threadIdByMessageId: new Map(byId.map((r) => [r.message_id_header, r.thread_id])),
+      stored: byId.map((r) => ({ messageId: r.message_id_header, threadId: r.thread_id, from: emailOf(r.from_json) })),
       subjectThreads: threads.map((t) => ({
         id: t.id,
         lastMessageAt: Number(t.last_message_at),
-        participants: (participantsOf.all(t.id) as { from_json: string; to_json: string; cc_json: string }[]).flatMap(
-          (m) =>
-            [JSON.parse(m.from_json), ...JSON.parse(m.to_json || '[]'), ...JSON.parse(m.cc_json || '[]')].map(
-              (a: { email?: string } | null) => a?.email || ''
-            )
-        )
+        participants: (sendersOf.all(t.id) as { from_json: string }[]).map((m) => emailOf(m.from_json))
       }))
     }
   }
@@ -2002,6 +2005,16 @@ export class GlassmailDB {
       }
     }
 
+    // Every provider stores mail through here, so participants are cleaned once for every view,
+    // the phone, AI prompts and the MCP server: no name or address keeps a character that can
+    // reorder or hide the text beside it, and an internationalised domain is kept in its xn-- form
+    msg = {
+      ...msg,
+      from: cleanEmailAddress(msg.from),
+      to: (msg.to || []).map(cleanEmailAddress),
+      cc: (msg.cc || []).map(cleanEmailAddress),
+      bcc: (msg.bcc || []).map(cleanEmailAddress)
+    }
     const cleanedSnippet = cleanSnippet(msg.snippet || '')
     const cleanedSubject = repairMojibake(msg.subject || '') || '(No subject)'
     this.db
@@ -2019,7 +2032,7 @@ export class GlassmailDB {
           is_read = CASE WHEN excluded.is_read = 0 THEN 0 ELSE threads.is_read END,
           is_starred = MAX(threads.is_starred, excluded.is_starred),
           has_attachments = MAX(threads.has_attachments, excluded.has_attachments),
-          sign_in_code = COALESCE(excluded.sign_in_code, threads.sign_in_code),
+          sign_in_code = CASE WHEN excluded.last_message_at >= threads.last_message_at THEN excluded.sign_in_code ELSE threads.sign_in_code END,
           trackers_blocked = MAX(threads.trackers_blocked, excluded.trackers_blocked),
           scam_warning = COALESCE(excluded.scam_warning, threads.scam_warning),
           unsubscribe_url = COALESCE(excluded.unsubscribe_url, threads.unsubscribe_url),
@@ -2133,13 +2146,18 @@ export class GlassmailDB {
     try {
       const ownAccount = this.getAccount(msg.accountId)
       const ownEmail = (ownAccount?.email || '').trim().toLowerCase()
-      if (msg.isSent) {
+      // Only mail the server filed in Sent counts as written by the user, and each recipient counts once per message
+      if (msg.isSent && msg.folderRole === 'sent') {
+        const seen = new Set([ownEmail])
         for (const r of [...(msg.to || []), ...(msg.cc || []), ...(msg.bcc || [])]) {
-          if (r.email && r.email.trim().toLowerCase() !== ownEmail) {
+          const email = (r.email || '').trim().toLowerCase()
+          if (email && !seen.has(email)) {
+            seen.add(email)
             this.upsertContact(r.email, r.name, 'sent', msg.date, 'mail', msg.accountId)
           }
         }
       } else if (
+        !msg.isSent &&
         msg.folderRole !== 'junk' &&
         msg.folderRole !== 'trash' &&
         msg.from?.email &&
@@ -2638,7 +2656,8 @@ export class GlassmailDB {
         calendarInvite: m.calendar_invite_json
           ? this.enrichCalendarInvite(
               String(m.account_id),
-              JSON.parse(String(m.calendar_invite_json))
+              JSON.parse(String(m.calendar_invite_json)),
+              JSON.parse(String(m.from_json || '{}')).email
             )
           : undefined
       }
@@ -2656,16 +2675,29 @@ export class GlassmailDB {
   searchThreads(
     parsed: ParsedSearchQuery,
     accountIds?: string[],
-    includeTrashAndJunk = false
+    includeTrashAndJunk = false,
+    hiddenFolders?: string[]
   ): ThreadSummary[] {
     const where: string[] = []
     const params: (string | number)[] = []
+    // Agents pass the folders they may not see: sender and text matches then count only messages outside them
+    const folderList = (hiddenFolders || []).map(() => '?').join(',')
+    const visibleMessage = hiddenFolders?.length
+      ? `LOWER(m.folder_role) NOT IN (${folderList}) AND LOWER(COALESCE(m.folder_name, '')) NOT IN (${folderList})`
+      : '1'
+    const visibleParams = hiddenFolders?.length ? [...hiddenFolders, ...hiddenFolders] : []
 
     if (accountIds && accountIds.length > 0) {
       where.push(`t.account_id IN (${accountIds.map(() => '?').join(',')})`)
       params.push(...accountIds)
     }
-    if (parsed.from) {
+    if (parsed.from && hiddenFolders) {
+      where.push(
+        `EXISTS (SELECT 1 FROM messages m WHERE m.thread_id = t.id AND (LOWER(m.from_json) LIKE ? OR LOWER(m.to_json) LIKE ?) AND ${visibleMessage})`
+      )
+      const pat = `%${parsed.from.toLowerCase()}%`
+      params.push(pat, pat, ...visibleParams)
+    } else if (parsed.from) {
       where.push(`(LOWER(t.latest_from_json) LIKE ? OR LOWER(t.participants_json) LIKE ?)`)
       const pat = `%${parsed.from.toLowerCase()}%`
       params.push(pat, pat)
@@ -2703,8 +2735,10 @@ export class GlassmailDB {
         .map((w) => `"${w}"*`)
         .join(' AND ')
       if (ftsSafe) {
-        where.push(`t.id IN (SELECT thread_id FROM messages_fts WHERE messages_fts MATCH ?)`)
-        params.push(ftsSafe)
+        where.push(
+          `t.id IN (SELECT m.thread_id FROM messages_fts JOIN messages m ON m.id = messages_fts.message_id WHERE messages_fts MATCH ? AND ${visibleMessage})`
+        )
+        params.push(ftsSafe, ...visibleParams)
       }
     }
 
@@ -3201,11 +3235,9 @@ export class GlassmailDB {
     this.db.prepare('UPDATE threads SET waiting_since = ? WHERE id = ?').run(waitingSince, threadId)
   }
 
-  updateMessageRemoteId(accountId: string, oldRemoteId: string, newRemoteId: string): void {
-    if (!accountId || !oldRemoteId || !newRemoteId || oldRemoteId === newRemoteId) return
-    this.db
-      .prepare(`UPDATE messages SET remote_id = ? WHERE account_id = ? AND remote_id = ?`)
-      .run(newRemoteId, accountId, oldRemoteId)
+  // IMAP UIDs are numbered per folder, so a new UID is recorded on the one message row it belongs to
+  updateMessageRemoteId(messageId: string, newRemoteId: string): void {
+    this.db.prepare(`UPDATE messages SET remote_id = ? WHERE id = ?`).run(newRemoteId, messageId)
   }
 
   updateMessageBodyHtml(messageId: string, bodyHtml: string): void {
@@ -3444,7 +3476,8 @@ export class GlassmailDB {
     accountId: string,
     uid?: string,
     startAt?: number,
-    title?: string
+    title?: string,
+    organizerEmails: (string | undefined)[] = []
   ): CalendarEvent | null {
     // Both matches stay inside the invite's own account.
     // 1. Match by UID / Google base event ID (e.g. "abc123@google.com" -> remote_id "abc123" or "abc123_2026...")
@@ -3466,8 +3499,10 @@ export class GlassmailDB {
       if (rows.length > 0) return this.mapCalendarEventRow(rows[0])
     }
 
-    // 2. Fallback: match by start time (±5 min) + normalized title
-    if (startAt && Number.isFinite(startAt) && title && title.trim()) {
+    // 2. Fallback: match by start time (±5 min) + normalized title. Anyone can send a matching title and
+    // time, so this guess only counts when the event's organizer is one of the given addresses.
+    const organizers = new Set(organizerEmails.map((e) => (e || '').trim().toLowerCase()).filter(Boolean))
+    if (startAt && Number.isFinite(startAt) && title && title.trim() && organizers.size > 0) {
       const normTitle = title.trim().toLowerCase()
       const windowMs = 5 * 60_000
       const rows = this.db
@@ -3476,10 +3511,13 @@ export class GlassmailDB {
           FROM calendar_events e
           JOIN accounts a ON a.id = e.account_id
           WHERE e.account_id = ? AND e.start_at BETWEEN ? AND ? AND LOWER(TRIM(e.title)) = ?
-          LIMIT 1
+          LIMIT 20
         `)
         .all(accountId, startAt - windowMs, startAt + windowMs, normTitle) as Record<string, unknown>[]
-      if (rows.length > 0) return this.mapCalendarEventRow(rows[0])
+      const match = rows
+        .map((row) => this.mapCalendarEventRow(row))
+        .find((ev) => organizers.has((ev.organizer?.email || '').trim().toLowerCase()))
+      if (match) return match
     }
 
     return null
@@ -3487,7 +3525,8 @@ export class GlassmailDB {
 
   private enrichCalendarInvite(
     accountId: string,
-    invite: import('../../shared/types').CalendarInvite
+    invite: import('../../shared/types').CalendarInvite,
+    senderEmail?: string
   ): import('../../shared/types').CalendarInvite {
     try {
       const startMs = Date.parse(invite.startIso)
@@ -3495,9 +3534,18 @@ export class GlassmailDB {
         accountId,
         invite.uid,
         Number.isFinite(startMs) ? startMs : undefined,
-        invite.summary
+        invite.summary,
+        [senderEmail, invite.organizerEmail]
       )
       if (!matched) return invite
+      // The email's own link and organizer are never shown for a calendar event: they come from whoever sent
+      // it. When they differ from the calendar's, the card says so instead of vouching for the email.
+      const linkKey = (url?: string) => (url || '').trim().toLowerCase().replace(/[?#].*$/, '').replace(/\/+$/, '')
+      const inviteOrganizer = (invite.organizerEmail || '').trim().toLowerCase()
+      const calendarOrganizer = (matched.organizer?.email || '').trim().toLowerCase()
+      const mismatch =
+        Boolean(invite.meetingUrl && linkKey(invite.meetingUrl) !== linkKey(matched.meetingUrl)) ||
+        Boolean(inviteOrganizer && calendarOrganizer && inviteOrganizer !== calendarOrganizer)
       return {
         ...invite,
         summary: matched.title || invite.summary,
@@ -3506,11 +3554,11 @@ export class GlassmailDB {
             ? matched.description
             : invite.description || matched.description,
         descriptionHtml: invite.descriptionHtml || matched.descriptionHtml,
-        location: invite.location || matched.location,
-        meetingUrl: invite.meetingUrl || matched.meetingUrl,
+        location: matched.location || undefined,
+        meetingUrl: matched.meetingUrl,
         allDay: invite.allDay ?? matched.allDay,
-        organizerEmail: invite.organizerEmail || matched.organizer?.email,
-        organizerName: invite.organizerName || matched.organizer?.name,
+        organizerEmail: matched.organizer?.email || undefined,
+        organizerName: matched.organizer?.name,
         attendees:
           matched.attendees && matched.attendees.length > (invite.attendees?.length || 0)
             ? matched.attendees
@@ -3519,7 +3567,8 @@ export class GlassmailDB {
           matched.attachments && matched.attachments.length > (invite.attachments?.length || 0)
             ? matched.attachments
             : invite.attachments || matched.attachments,
-        calendarEventId: matched.id
+        calendarEventId: matched.id,
+        calendarMismatch: mismatch || undefined
       }
     } catch {
       return invite
@@ -3629,7 +3678,9 @@ export class GlassmailDB {
   // ---- Sent samples for AI Voice Profile ----
   getRecentSentBodies(accountId: string, limit = 12): string[] {
     const rows = this.db
-      .prepare('SELECT body_text FROM messages WHERE account_id = ? AND is_sent = 1 AND LENGTH(body_text) > 15 ORDER BY date DESC LIMIT ?')
+      .prepare(
+        "SELECT body_text FROM messages WHERE account_id = ? AND is_sent = 1 AND folder_role = 'sent' AND LENGTH(body_text) > 15 ORDER BY date DESC LIMIT ?"
+      )
       .all(accountId, limit) as { body_text: string }[]
     return rows.map((r) => r.body_text.slice(0, 600))
   }
@@ -4759,7 +4810,7 @@ export class GlassmailDB {
           `SELECT m.subject, m.to_json, m.body_text, a.email AS account_email
            FROM messages m
            JOIN accounts a ON a.id = m.account_id
-           WHERE m.is_sent = 1 AND m.account_id IN (${ph}) AND LENGTH(TRIM(m.body_text)) > 20
+           WHERE m.is_sent = 1 AND m.folder_role = 'sent' AND m.account_id IN (${ph}) AND LENGTH(TRIM(m.body_text)) > 20
            ORDER BY m.date DESC LIMIT ?`
         )
         .all(...accountIds, limit) as Record<string, unknown>[]
@@ -4769,7 +4820,7 @@ export class GlassmailDB {
           `SELECT m.subject, m.to_json, m.body_text, a.email AS account_email
            FROM messages m
            JOIN accounts a ON a.id = m.account_id
-           WHERE m.is_sent = 1 AND LENGTH(TRIM(m.body_text)) > 20
+           WHERE m.is_sent = 1 AND m.folder_role = 'sent' AND LENGTH(TRIM(m.body_text)) > 20
            ORDER BY m.date DESC LIMIT ?`
         )
         .all(limit) as Record<string, unknown>[]
@@ -4880,12 +4931,13 @@ export class GlassmailDB {
     )
     const rows = this.db
       .prepare(
-        `SELECT account_id, is_sent, from_json, to_json, cc_json, bcc_json, date FROM messages
+        `SELECT account_id, is_sent, folder_role, from_json, to_json, cc_json, bcc_json, date FROM messages
          WHERE COALESCE(folder_role, '') NOT IN ('junk', 'trash')`
       )
       .all() as {
       account_id: string
       is_sent: number
+      folder_role: string | null
       from_json: string
       to_json: string
       cc_json: string
@@ -4947,12 +4999,19 @@ export class GlassmailDB {
 
     for (const r of rows) {
       const d = Number(r.date) || 0
-      if (r.is_sent) {
+      // Only mail the server filed in Sent counts as written by the user, and each recipient counts once per message
+      if (r.is_sent && r.folder_role === 'sent') {
+        const seen = new Set<string>()
         for (const raw of [r.to_json, r.cc_json, r.bcc_json]) {
           if (!raw) continue
           try {
             const list = JSON.parse(raw) as EmailAddress[]
-            for (const p of list) add(p.email, p.name, 'sent', d, r.account_id)
+            for (const p of list) {
+              const key = (p.email || '').trim().toLowerCase()
+              if (seen.has(key)) continue
+              seen.add(key)
+              add(p.email, p.name, 'sent', d, r.account_id)
+            }
           } catch {
             // ignore malformed JSON
           }
@@ -5085,6 +5144,14 @@ export class GlassmailDB {
       receivedCount: Number(r.received_count || 0),
       lastContactedAt: Number(r.last_contacted_at || 0)
     }))
+  }
+
+  hasDraftMessage(accountId: string, remoteId: string): boolean {
+    return Boolean(
+      this.db
+        .prepare("SELECT 1 FROM messages WHERE account_id = ? AND remote_id = ? AND folder_role = 'drafts'")
+        .get(accountId, remoteId)
+    )
   }
 
   /**

@@ -1,0 +1,97 @@
+// @vitest-environment jsdom
+import { describe, expect, it } from 'vitest'
+import React, { act } from 'react'
+import { createRoot } from 'react-dom/client'
+import type { Message } from '../packages/shared/src/types'
+import { buildQuotedMessageContext, formatQuotedReplyHtml } from '../src/renderer/src/utils/replyHelper'
+import { sanitizeEmailHtml } from '../src/renderer/src/utils/sanitizeHtml'
+import { EmailHtmlBody } from '../src/renderer/src/components/EmailHtmlBody'
+
+function message(bodyHtml: string): Message {
+  return {
+    from: { name: 'Sender', email: 'sender@example.com' },
+    to: [{ email: 'me@example.com' }],
+    cc: [],
+    date: 0,
+    subject: 'Hello',
+    bodyHtml,
+    bodyText: 'Hello'
+  } as unknown as Message
+}
+
+function quotedStyles(bodyHtml: string): string[] {
+  const doc = new DOMParser().parseFromString(buildQuotedMessageContext(message(bodyHtml), 'Hello').bodyHtml, 'text/html')
+  return Array.from(doc.querySelectorAll('[style]'), (el) => el.getAttribute('style') || '')
+}
+
+describe('quoted mail stays inside its own block', () => {
+  it.each([
+    ['absolute positioning over the reply', 'position:absolute;top:0;left:0;width:100%;background:#fff;z-index:9'],
+    ['fixed positioning', 'position:fixed;inset:0'],
+    ['a stacking order', 'z-index:2147483647'],
+    ['offsets', 'top:-400px;right:0;bottom:0;left:-10px'],
+    ['inset', 'inset:-300px 0 0 0'],
+    ['a negative margin', 'margin-top:-500px'],
+    ['a negative margin shorthand', 'margin:-500px 0 0 0'],
+    ['a negative margin written as a sum', 'margin-top:calc(0px - 500px)'],
+    ['a transform', 'transform:translateY(-500px)'],
+    ['a float', 'float:left'],
+    ['an escaped property name', 'posit\\69on:absolute;t\\6fp:0'],
+    ['a property split by a comment', 'position/**/:absolute']
+  ])('removes %s from inline styles', (_label, style) => {
+    const styles = quotedStyles(`<div style="${style};color:red">Approved</div>`)
+    const joined = styles.join(';')
+    expect(joined).not.toMatch(/position|z-index|inset|transform|float|(?:^|[;\s])(?:top|right|bottom|left)\s*:|margin[\w-]*:[^;]*-/i)
+    expect(joined).toContain('color: red')
+  })
+
+  it('keeps ordinary quoted formatting', () => {
+    const html =
+      '<table style="width:600px;border-collapse:collapse;background-color:#f5f5f5">' +
+      '<tr><td style="padding:8px;border:1px solid #ccc;font-family:Georgia, serif;font-size:15px;color:#336699;text-align:center">Cell</td></tr>' +
+      '</table><p style="margin:0 0 12px 0;font-weight:bold">Para</p><img src="cid:logo" width="120" style="display:block">'
+    const quoted = buildQuotedMessageContext(message(html), 'Hello').bodyHtml
+    expect(quoted).toContain('width: 600px')
+    expect(quoted).toContain('background-color')
+    expect(quoted).toContain('padding: 8px')
+    expect(quoted).toContain('font-family: Georgia, serif')
+    expect(quoted).toContain('font-size: 15px')
+    expect(quoted).toContain('text-align: center')
+    expect(quoted).toMatch(/margin: 0(?:px)? 0(?:px)? 12px/)
+    expect(quoted).toContain('font-weight: bold')
+    expect(quoted).toContain('src="cid:logo"')
+    expect(quoted).toContain('Cell')
+  })
+
+  it.each([
+    ['reply', false],
+    ['forward', true]
+  ])('wraps a %s quote in a positioned, clipped block of its own', (_label, isForward) => {
+    const quoted = buildQuotedMessageContext(message('<p>Quoted</p>'), 'Hello')
+    const root = document.createElement('div')
+    root.innerHTML = sanitizeEmailHtml(formatQuotedReplyHtml({ ...quoted, isForward })).html
+    const wrapper = root.firstElementChild as HTMLElement
+    expect(wrapper.style.position).toBe('relative')
+    expect(wrapper.style.overflowY).toBe('hidden')
+    expect(wrapper.style.overflowX).toBe('auto')
+    expect(wrapper.style.isolation).toBe('isolate')
+    expect(wrapper.style.zIndex).toBe('0')
+    expect(wrapper.textContent).toContain('Quoted')
+  })
+})
+
+describe('message bodies shown in the app', () => {
+  it('contains every quote block in the message box', async () => {
+    const container = document.createElement('div')
+    document.body.appendChild(container)
+    const root = createRoot(container)
+    ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
+    await act(async () => {
+      root.render(React.createElement(EmailHtmlBody, { html: '<p>Mine</p><blockquote>Quoted</blockquote>' }))
+    })
+    const host = Array.from(container.querySelectorAll('div')).find((el) => el.shadowRoot)
+    const css = host?.shadowRoot?.querySelector('style')?.textContent || ''
+    expect(css).toMatch(/blockquote\s*\{[^}]*position:\s*relative\s*!important[^}]*isolation:\s*isolate\s*!important[^}]*overflow-y:\s*hidden\s*!important/)
+    await act(async () => root.unmount())
+  })
+})
