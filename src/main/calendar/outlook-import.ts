@@ -7,6 +7,7 @@ import { promisify } from 'util'
 import { POWERSHELL_EXE } from '../security/guards'
 import type { GlassmailDB } from '../db/database'
 import type { Account, CalendarEvent } from '../../shared/types'
+import { PS_JSON_LINE_HELPERS, runPowerShellJsonLines } from '../mail/outlook-com-sync'
 import {
   cleanExtractedUrl,
   extractMeetingUrl,
@@ -175,6 +176,7 @@ export async function importOutlookCalendar(
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $ErrorActionPreference = 'Stop'
 $targetPath = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${targetPathB64}'))
+${PS_JSON_LINE_HELPERS}
 
 function Get-OutlookApp {
   try {
@@ -222,9 +224,10 @@ try {
     if ($null -ne $target) { break }
   }
   if ($null -eq $target) {
-    Write-Output (ConvertTo-Json -InputObject @{ error = 'Selected Outlook calendar folder was not found.' } -Compress)
+    Write-JsonLine @{ error = 'Selected Outlook calendar folder was not found.' }
     exit 0
   }
+  Write-JsonLine @{ calendarName = [string]$target.Name }
 
   $items = $target.Items
   $items.Sort('[Start]')
@@ -236,9 +239,10 @@ try {
   $filter = "[Start] <= '$winEnd' AND [End] >= '$winStart'"
   $restricted = $items.Restrict($filter)
 
-  $events = New-Object System.Collections.ArrayList
   $limit = 3000
   $i = 0
+  # A recurring series is read for at most 160 occurrences (a daily meeting across the whole window)
+  $seriesSeen = @{}
 
   foreach ($item in $restricted) {
     if ($i -ge $limit) { break }
@@ -249,6 +253,8 @@ try {
       if (-not $uid) {
         try { $uid = [string]$item.EntryID } catch {}
       }
+      $seriesSeen[$uid] = [int]$seriesSeen[$uid] + 1
+      if ($seriesSeen[$uid] -gt 160) { continue }
       $startUtc = ([DateTime]$item.Start).ToUniversalTime().ToString('o')
       $endUtc = ([DateTime]$item.End).ToUniversalTime().ToString('o')
 
@@ -256,6 +262,7 @@ try {
       try {
         $body = [string]$item.Body
         if ($body.Length -gt 20000) { $body = $body.Substring(0, 20000) }
+        $body = Limit-JsonBytes $body 98304
       } catch {}
 
       # Extract PR_HTML if present
@@ -265,6 +272,7 @@ try {
         if ($htmlBytes -and $htmlBytes.Length -gt 0) {
           $bodyHtml = [System.Text.Encoding]::UTF8.GetString($htmlBytes)
           if ($bodyHtml.Length -gt 60000) { $bodyHtml = $bodyHtml.Substring(0, 60000) }
+          $bodyHtml = Limit-JsonBytes $bodyHtml 262144
         }
       } catch {}
 
@@ -277,7 +285,7 @@ try {
         if (-not $onlineMeetingUrl) {
           try {
             $val = [string]$item.PropertyAccessor.GetProperty($propUri)
-            if ($val -and $val -match '^https?://') { $onlineMeetingUrl = $val }
+            if ($val -and $val -match '^https?://') { $onlineMeetingUrl = Limit-JsonBytes $val 4096 }
           } catch {}
         }
       }
@@ -291,7 +299,8 @@ try {
           $matches = [regex]::Matches($rtfText, 'HYPERLINK\s+"(https?://[^"\\]+)"')
           foreach ($m in $matches) {
             $u = $m.Groups[1].Value
-            if ($u -and -not $rtfUrls.Contains($u)) {
+            if ($rtfUrls.Count -ge 50) { break }
+            if ($u -and $u.Length -le 4096 -and -not $rtfUrls.Contains($u)) {
               $null = $rtfUrls.Add($u)
             }
           }
@@ -300,15 +309,16 @@ try {
 
       $orgName = ''
       $orgEmail = ''
-      try { $orgName = [string]$item.Organizer } catch {}
+      try { $orgName = Limit-JsonBytes $item.Organizer 2048 } catch {}
       try {
         $orgEntry = $item.GetOrganizer()
-        $orgEmail = Resolve-AddressEntryEmail $orgEntry
+        $orgEmail = Limit-JsonBytes (Resolve-AddressEntryEmail $orgEntry) 1024
       } catch {}
 
       $recips = New-Object System.Collections.ArrayList
       try {
         foreach ($rec in $item.Recipients) {
+          if ($recips.Count -ge 500) { break }
           try {
             $addr = ''
             try { $addr = [string]$rec.PropertyAccessor.GetProperty('http://schemas.microsoft.com/mapi/proptag/0x39FE001E') } catch {}
@@ -324,8 +334,8 @@ try {
             $rType = 1
             try { $rType = [int]$rec.Type } catch {}
             $null = $recips.Add([PSCustomObject]@{
-              name   = [string]$rec.Name
-              email  = $addr
+              name   = (Limit-JsonBytes $rec.Name 2048)
+              email  = (Limit-JsonBytes $addr 1024)
               type   = $rType
               status = $rStatus
             })
@@ -334,9 +344,9 @@ try {
       } catch {}
 
       $req = ''
-      try { $req = [string]$item.RequiredAttendees } catch {}
+      try { $req = Limit-JsonBytes $item.RequiredAttendees 16384 } catch {}
       $opt = ''
-      try { $opt = [string]$item.OptionalAttendees } catch {}
+      try { $opt = Limit-JsonBytes $item.OptionalAttendees 16384 } catch {}
       $mStatus = 0
       try { $mStatus = [int]$item.MeetingStatus } catch {}
       $bStatus = 2
@@ -344,10 +354,10 @@ try {
       $respStatus = 0
       try { $respStatus = [int]$item.ResponseStatus } catch {}
 
-      $null = $events.Add([PSCustomObject]@{
-        uid               = $uid
-        title             = [string]$item.Subject
-        location          = [string]$item.Location
+      $ev = [PSCustomObject]@{
+        uid               = (Limit-JsonBytes $uid 2048)
+        title             = (Limit-JsonBytes $item.Subject 8192)
+        location          = (Limit-JsonBytes $item.Location 8192)
         description       = $body
         bodyHtml          = $bodyHtml
         rtfUrls           = @($rtfUrls)
@@ -363,28 +373,40 @@ try {
         meetingStatus     = $mStatus
         busyStatus        = $bStatus
         responseStatus    = $respStatus
-      })
+      }
+      $line = ConvertTo-Json -InputObject @{ event = $ev } -Depth 6 -Compress
+      # One occurrence never outgrows 1 MB of output: one still too large is kept with its time and title only
+      if ([Text.Encoding]::UTF8.GetByteCount($line) -gt 1048576) {
+        $ev.description = ''
+        $ev.bodyHtml = ''
+        $ev.rtfUrls = @()
+        $ev.recipients = @()
+        $ev.requiredAttendees = ''
+        $ev.optionalAttendees = ''
+        $line = ConvertTo-Json -InputObject @{ event = $ev } -Depth 6 -Compress
+      }
+      [Console]::Out.WriteLine($line)
     } catch {}
   }
-
-  $payload = @{
-    calendarName = [string]$target.Name
-    events       = @($events)
-  }
-  ConvertTo-Json -InputObject $payload -Depth 6 -Compress
 } catch {
-  $msg = $_.Exception.Message
-  Write-Output (ConvertTo-Json -InputObject @{ error = $msg } -Compress)
+  Write-JsonLine @{ error = $_.Exception.Message }
 }
 `
 
   try {
-    const raw = await runPowerShellJson<
-      { calendarName: string; events: RawOutlookEvent[] } | { error: string }
-    >(script, 90_000)
-
-    if ('error' in raw) {
-      return { ok: false, imported: 0, error: raw.error }
+    // One line per occurrence, so one large event cannot fail the whole import
+    const records = (await runPowerShellJsonLines(script, 90_000)) as {
+      calendarName?: string
+      event?: RawOutlookEvent
+      error?: string
+    }[]
+    const failure = records.find((r) => r.error)
+    if (failure) {
+      return { ok: false, imported: 0, error: failure.error }
+    }
+    const raw = {
+      calendarName: records.find((r) => r.calendarName)?.calendarName,
+      events: records.flatMap((r) => (r.event ? [r.event] : []))
     }
 
     const calName = raw.calendarName || 'Outlook Calendar'
