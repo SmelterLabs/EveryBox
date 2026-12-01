@@ -41,14 +41,14 @@ describe('reply draft context', () => {
   it('includes them for a known correspondent, inside the untrusted block only', () => {
     const { system, prompt } = buildReplyPrompt({ ...base, messages: [incoming('Friend@Example.com')] })
     expect(system).not.toContain('SENT-SAMPLE')
-    const inside = prompt.slice(prompt.indexOf('<untrusted_email_data>'), prompt.lastIndexOf('</untrusted_email_data>'))
+    const inside = prompt.slice(prompt.indexOf('<untrusted_email_data'), prompt.lastIndexOf('</untrusted_email_data'))
     expect(inside).toContain('SENT-SAMPLE')
     expect(inside).toContain('PRIVATE-MEETING')
   })
 
   it('strips look-alike closing tags from email text', () => {
     const { prompt } = buildReplyPrompt({ ...base, messages: [incoming('friend@example.com')] })
-    expect(prompt.match(/untrusted_email_data/g)).toHaveLength(2)
+    expect(prompt.match(/<\/?untrusted_email_data/g)).toHaveLength(2)
   })
 })
 

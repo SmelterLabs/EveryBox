@@ -372,7 +372,10 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
           label: 'Ask EveryBox AI about this…',
           icon: <Sparkles size={13} />,
           onClick: () =>
-            askAssistantPrompt(`Regarding the email "${selectedThread.subject}": "${snippet}" — explain or summarize what I need to know.`)
+            askAssistantPrompt('Explain or summarize what I need to know about the text I selected in this email.', {
+              subject: selectedThread.subject,
+              text: snippet
+            })
         },
         {
           label: 'Create calendar event from selection',
