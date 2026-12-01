@@ -178,6 +178,8 @@ export async function createGoogleCalendarEvent(
 
   const res = await calendar.events.insert({
     calendarId,
+    // Google never emails guests about an event EveryBox creates
+    sendUpdates: 'none',
     requestBody: {
       summary: payload.title,
       description: payload.description,

@@ -236,6 +236,8 @@ export interface CalendarInvite {
   method?: string
   status?: 'NEEDS-ACTION' | 'ACCEPTED' | 'TENTATIVE' | 'DECLINED' | 'CANCELLED'
   calendarEventId?: string
+  /** Set when the email's meeting link or organizer differs from the matched calendar event's. */
+  calendarMismatch?: boolean
   rawIcs: string
 }
 

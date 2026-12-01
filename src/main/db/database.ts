@@ -2656,7 +2656,8 @@ export class GlassmailDB {
         calendarInvite: m.calendar_invite_json
           ? this.enrichCalendarInvite(
               String(m.account_id),
-              JSON.parse(String(m.calendar_invite_json))
+              JSON.parse(String(m.calendar_invite_json)),
+              JSON.parse(String(m.from_json || '{}')).email
             )
           : undefined
       }
@@ -3475,7 +3476,8 @@ export class GlassmailDB {
     accountId: string,
     uid?: string,
     startAt?: number,
-    title?: string
+    title?: string,
+    organizerEmails: (string | undefined)[] = []
   ): CalendarEvent | null {
     // Both matches stay inside the invite's own account.
     // 1. Match by UID / Google base event ID (e.g. "abc123@google.com" -> remote_id "abc123" or "abc123_2026...")
@@ -3497,8 +3499,10 @@ export class GlassmailDB {
       if (rows.length > 0) return this.mapCalendarEventRow(rows[0])
     }
 
-    // 2. Fallback: match by start time (±5 min) + normalized title
-    if (startAt && Number.isFinite(startAt) && title && title.trim()) {
+    // 2. Fallback: match by start time (±5 min) + normalized title. Anyone can send a matching title and
+    // time, so this guess only counts when the event's organizer is one of the given addresses.
+    const organizers = new Set(organizerEmails.map((e) => (e || '').trim().toLowerCase()).filter(Boolean))
+    if (startAt && Number.isFinite(startAt) && title && title.trim() && organizers.size > 0) {
       const normTitle = title.trim().toLowerCase()
       const windowMs = 5 * 60_000
       const rows = this.db
@@ -3507,10 +3511,13 @@ export class GlassmailDB {
           FROM calendar_events e
           JOIN accounts a ON a.id = e.account_id
           WHERE e.account_id = ? AND e.start_at BETWEEN ? AND ? AND LOWER(TRIM(e.title)) = ?
-          LIMIT 1
+          LIMIT 20
         `)
         .all(accountId, startAt - windowMs, startAt + windowMs, normTitle) as Record<string, unknown>[]
-      if (rows.length > 0) return this.mapCalendarEventRow(rows[0])
+      const match = rows
+        .map((row) => this.mapCalendarEventRow(row))
+        .find((ev) => organizers.has((ev.organizer?.email || '').trim().toLowerCase()))
+      if (match) return match
     }
 
     return null
@@ -3518,7 +3525,8 @@ export class GlassmailDB {
 
   private enrichCalendarInvite(
     accountId: string,
-    invite: import('../../shared/types').CalendarInvite
+    invite: import('../../shared/types').CalendarInvite,
+    senderEmail?: string
   ): import('../../shared/types').CalendarInvite {
     try {
       const startMs = Date.parse(invite.startIso)
@@ -3526,9 +3534,18 @@ export class GlassmailDB {
         accountId,
         invite.uid,
         Number.isFinite(startMs) ? startMs : undefined,
-        invite.summary
+        invite.summary,
+        [senderEmail, invite.organizerEmail]
       )
       if (!matched) return invite
+      // The email's own link and organizer are never shown for a calendar event: they come from whoever sent
+      // it. When they differ from the calendar's, the card says so instead of vouching for the email.
+      const linkKey = (url?: string) => (url || '').trim().toLowerCase().replace(/[?#].*$/, '').replace(/\/+$/, '')
+      const inviteOrganizer = (invite.organizerEmail || '').trim().toLowerCase()
+      const calendarOrganizer = (matched.organizer?.email || '').trim().toLowerCase()
+      const mismatch =
+        Boolean(invite.meetingUrl && linkKey(invite.meetingUrl) !== linkKey(matched.meetingUrl)) ||
+        Boolean(inviteOrganizer && calendarOrganizer && inviteOrganizer !== calendarOrganizer)
       return {
         ...invite,
         summary: matched.title || invite.summary,
@@ -3537,11 +3554,11 @@ export class GlassmailDB {
             ? matched.description
             : invite.description || matched.description,
         descriptionHtml: invite.descriptionHtml || matched.descriptionHtml,
-        location: invite.location || matched.location,
-        meetingUrl: invite.meetingUrl || matched.meetingUrl,
+        location: matched.location || undefined,
+        meetingUrl: matched.meetingUrl,
         allDay: invite.allDay ?? matched.allDay,
-        organizerEmail: invite.organizerEmail || matched.organizer?.email,
-        organizerName: invite.organizerName || matched.organizer?.name,
+        organizerEmail: matched.organizer?.email || undefined,
+        organizerName: matched.organizer?.name,
         attendees:
           matched.attendees && matched.attendees.length > (invite.attendees?.length || 0)
             ? matched.attendees
@@ -3550,7 +3567,8 @@ export class GlassmailDB {
           matched.attachments && matched.attachments.length > (invite.attachments?.length || 0)
             ? matched.attachments
             : invite.attachments || matched.attachments,
-        calendarEventId: matched.id
+        calendarEventId: matched.id,
+        calendarMismatch: mismatch || undefined
       }
     } catch {
       return invite

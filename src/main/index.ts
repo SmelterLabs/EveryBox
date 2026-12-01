@@ -1392,6 +1392,11 @@ function registerIpc(): void {
     broadcastDataUpdated()
     return res
   })
+  ipcMain.handle('calendar:add-invite', async (_, threadId: string, messageId: string) => {
+    const res = await calendarManager.addInvite(threadId, messageId)
+    broadcastDataUpdated()
+    return res
+  })
   ipcMain.handle('calendar:delete', async (_, eventId: string) => {
     const res = await calendarManager.deleteEvent(eventId)
     broadcastDataUpdated()
