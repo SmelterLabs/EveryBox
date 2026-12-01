@@ -10,6 +10,13 @@ export { extractMeetingUrl }
 const MAX_ICS_BYTES = 5 * 1024 * 1024
 const MAX_VEVENTS_PER_INGEST = 2000
 const MAX_OCCURRENCES_PER_INGEST = 5000
+// Text written to the database by one ingest (rows times their text), on top of the row cap
+const MAX_STORED_CHARS_PER_INGEST = 32 * 1024 * 1024
+// Steps ical.js may take looking for occurrences: per repeating event, and for a whole ingest
+const MAX_RECUR_STEPS_PER_EVENT = 20_000
+const MAX_RECUR_STEPS_PER_INGEST = 200_000
+const MAX_EXPORT_EVENTS = 20_000
+const MAX_EXPORT_CHARS = 32 * 1024 * 1024
 const ICS_FETCH_TIMEOUT_MS = 15_000
 const MAX_REDIRECTS = 5
 
@@ -77,6 +84,20 @@ async function openCalDavClient(account: Account, secrets: SecretStore) {
   })
 }
 
+// ical.js looks for the next occurrence in a loop that ends only when a date matches the rule,
+// so a rule that can never match (February 30) or matches very rarely spins inside a single
+// iterator.next() call. Every pass of that loop, for every FREQ, calls check_contracting_rules,
+// so counting those calls bounds the work. Once the budget is spent the iterator is marked
+// complete and the loop is let out; the caller sees `recurStepsLeft < 0` and drops what it got.
+let recurStepsLeft = Infinity
+const checkContractingRules = ICAL.RecurIterator.prototype.check_contracting_rules
+ICAL.RecurIterator.prototype.check_contracting_rules = function (this: ICAL.RecurIterator) {
+  recurStepsLeft -= 1
+  if (recurStepsLeft >= 0) return checkContractingRules.call(this)
+  this.completed = true
+  return true
+}
+
 export function ingestIcsText(
   icsText: string,
   account: Account,
@@ -88,6 +109,8 @@ export function ingestIcsText(
 ): number {
   if (!icsText || icsText.length > MAX_ICS_BYTES) return 0
   let count = 0
+  let storedChars = 0
+  let ingestStepsLeft = MAX_RECUR_STEPS_PER_INGEST
   try {
     const jcal = ICAL.parse(icsText)
     const comp = new ICAL.Component(jcal)
@@ -104,17 +127,33 @@ export function ingestIcsText(
     }
 
     for (const vevent of [...masters, ...overrides]) {
-      if (count >= MAX_OCCURRENCES_PER_INGEST) break
+      if (count >= MAX_OCCURRENCES_PER_INGEST || storedChars > MAX_STORED_CHARS_PER_INGEST) break
       const details = extractIcsVEventDetails(vevent)
       if (!details) continue
       const ev = new ICAL.Event(vevent)
+      // Every row of this event carries the same text, so its size is counted once per row
+      const rowChars =
+        details.title.length +
+        details.description.length +
+        (details.descriptionHtml?.length ?? 0) +
+        details.location.length +
+        JSON.stringify(details.attendees).length +
+        JSON.stringify(details.attachments).length
 
       if (details.isRecurring && details.recurrenceIdMs === undefined) {
         const durationMs = Math.max(details.endAt - details.startAt, 15 * 60_000)
+        recurStepsLeft = Math.min(MAX_RECUR_STEPS_PER_EVENT, ingestStepsLeft)
+        const stepsGiven = recurStepsLeft
         const iter = ev.iterator()
         let next = iter.next()
         let guard = 0
-        while (next && guard < 250 && count < MAX_OCCURRENCES_PER_INGEST) {
+        while (
+          next &&
+          recurStepsLeft >= 0 &&
+          guard < 250 &&
+          count < MAX_OCCURRENCES_PER_INGEST &&
+          storedChars <= MAX_STORED_CHARS_PER_INGEST
+        ) {
           guard += 1
           const occStart = next.toJSDate().getTime()
           if (occStart > windowEnd) break
@@ -142,9 +181,12 @@ export function ingestIcsText(
               readOnly
             })
             count += 1
+            storedChars += rowChars
           }
           next = iter.next()
         }
+        ingestStepsLeft -= stepsGiven - Math.max(recurStepsLeft, 0)
+        recurStepsLeft = Infinity
       } else {
         const idSuffix =
           details.recurrenceIdMs !== undefined ? `|${details.recurrenceIdMs}` : ''
@@ -171,11 +213,13 @@ export function ingestIcsText(
           readOnly
         })
         count += 1
+        storedChars += rowChars
       }
     }
   } catch {
     // Ignore malformed ICS entries
   }
+  recurStepsLeft = Infinity
   return count
 }
 
@@ -212,7 +256,8 @@ function quoteIcsParamValue(val: string): string {
 
 const VALID_ICS_STATUS = new Set(['CONFIRMED', 'TENTATIVE', 'CANCELLED'])
 
-export function exportEventsToIcs(events: CalendarEvent[]): string {
+// Writes at most MAX_EXPORT_EVENTS events and about MAX_EXPORT_CHARS of text; count is how many went in
+export function exportEventsToIcs(events: CalendarEvent[]): { ics: string; count: number } {
   const fmtUtc = (ms: number) => new Date(ms).toISOString().replace(/[-:]/g, '').split('.')[0] + 'Z'
   const fmtDate = (ms: number) => new Date(ms).toISOString().slice(0, 10).replace(/-/g, '')
   const lines: string[] = [
@@ -222,7 +267,11 @@ export function exportEventsToIcs(events: CalendarEvent[]): string {
     'CALSCALE:GREGORIAN'
   ]
 
+  let chars = 0
+  let count = 0
   for (const ev of events) {
+    if (count >= MAX_EXPORT_EVENTS || chars > MAX_EXPORT_CHARS) break
+    const first = lines.length
     lines.push('BEGIN:VEVENT')
     lines.push(`UID:${sanitizeIcsSingleLine(ev.remoteId || ev.id)}`)
     lines.push(`DTSTAMP:${fmtUtc(Date.now())}`)
@@ -248,10 +297,12 @@ export function exportEventsToIcs(events: CalendarEvent[]): string {
     const upperStatus = (ev.status || '').toUpperCase()
     if (VALID_ICS_STATUS.has(upperStatus)) lines.push(`STATUS:${upperStatus}`)
     lines.push('END:VEVENT')
+    for (let i = first; i < lines.length; i += 1) chars += lines[i].length + 2
+    count += 1
   }
 
   lines.push('END:VCALENDAR')
-  return lines.join('\r\n') + '\r\n'
+  return { ics: lines.join('\r\n') + '\r\n', count }
 }
 
 export async function syncImapAccountCalendars(
@@ -270,21 +321,25 @@ export async function syncImapAccountCalendars(
       end: new Date(Date.now() + 90 * 24 * 3600 * 1000).toISOString()
     }
     for (const cal of calendars) {
-      if (!cal.url) continue
+      const calUrl = cal.url
+      if (!calUrl) continue
       const objects = await client.fetchCalendarObjects({ calendar: cal, timeRange })
-      for (const obj of objects) {
-        if (typeof obj.data === 'string') {
-          synced += ingestIcsText(
-            obj.data,
-            account,
-            cal.url,
-            String(cal.displayName || 'CalDAV'),
-            'caldav',
-            false,
-            db
-          )
+      // The server's answer for the range replaces what is stored for it (older rows are kept)
+      db.replaceCalendarEvents(account.id, calUrl, Date.parse(timeRange.start), () => {
+        for (const obj of objects) {
+          if (typeof obj.data === 'string') {
+            synced += ingestIcsText(
+              obj.data,
+              account,
+              calUrl,
+              String(cal.displayName || 'CalDAV'),
+              'caldav',
+              false,
+              db
+            )
+          }
         }
-      }
+      })
     }
   }
 
@@ -334,7 +389,10 @@ export async function syncImapAccountCalendars(
       }
       if (size <= MAX_ICS_BYTES) {
         const text = Buffer.concat(chunks).toString('utf8')
-        synced += ingestIcsText(text, account, 'ics-feed', `${account.name} Feed`, 'ics', true, db)
+        // The feed is the whole calendar, so each fetch replaces every stored row of it
+        db.replaceCalendarEvents(account.id, 'ics-feed', 0, () => {
+          synced += ingestIcsText(text, account, 'ics-feed', `${account.name} Feed`, 'ics', true, db)
+        })
       }
     }
   }
