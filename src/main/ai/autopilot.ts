@@ -265,6 +265,7 @@ export async function runAutopilotPass(
             folderName: detail.folderName,
             messageRemoteIds: detail.messages.map((m) => m.remoteId),
             messageFolders: detail.messages.map((m) => ({
+              id: m.id,
               remoteId: m.remoteId,
               folderRole: m.folderRole,
               folderName: m.folderName

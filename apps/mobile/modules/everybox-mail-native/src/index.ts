@@ -60,6 +60,14 @@ export interface NativeImapMessage {
   attachments: NativeImapAttachment[]
 }
 
+// One HTTPS GET with redirects turned off; location is already resolved against the requested
+// address, and body is only filled for a 2xx answer
+export interface NativeHttpsResponse {
+  status: number
+  location: string | null
+  body: string
+}
+
 export interface NativeTestConnectionResult {
   ok: boolean
   specialFolders: Record<string, string>
@@ -127,6 +135,7 @@ interface EveryBoxMailNativeModuleType {
     accountsJson: string
   ): Promise<boolean>
   triggerBackgroundSyncNow(): Promise<boolean>
+  httpsGetWithoutRedirects(url: string, maxBytes: number, timeoutMs: number): Promise<NativeHttpsResponse>
 }
 
 const NativeModule = requireOptionalNativeModule<EveryBoxMailNativeModuleType>('EveryBoxMailNative')
@@ -168,6 +177,10 @@ export function deleteSecret(key: string): Promise<boolean> {
 
 export function hasSecret(key: string): Promise<boolean> {
   return requireNative().hasSecret(key)
+}
+
+export function httpsGetWithoutRedirects(url: string, maxBytes: number, timeoutMs: number): Promise<NativeHttpsResponse> {
+  return requireNative().httpsGetWithoutRedirects(url, maxBytes, timeoutMs)
 }
 
 export function testImapConnection(config: NativeImapConfig): Promise<NativeTestConnectionResult> {

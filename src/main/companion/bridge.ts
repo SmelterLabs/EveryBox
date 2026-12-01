@@ -165,6 +165,9 @@ export class CompanionBridge {
   // Nonces of requests already answered, with their arrival time, so a recording cannot be replayed
   private seenNonces = new Map<string, number>()
   private failures = new Map<string, { count: number; since: number }>()
+  // Nonces are remembered in memory only, so a request sealed before this bridge started (before an
+  // app restart) is refused outright: the phone's next request carries a fresh timestamp
+  private readonly startedAt = Date.now()
 
   constructor(
     private db: GlassmailDB,
@@ -323,7 +326,7 @@ export class CompanionBridge {
       (deviceId) => (deviceId === undefined ? pairingSecret : devices.find((d) => d.id === deviceId)?.key),
       now
     )
-    if (!request || this.seenNonces.has(request.nonce)) {
+    if (!request || request.ts < this.startedAt || this.seenNonces.has(request.nonce)) {
       // One answer whether or not a pairing is active; a failure never cancels the pairing secret
       this.failures.set(source, failed && now - failed.since < 60_000 ? { count: failed.count + 1, since: failed.since } : { count: 1, since: now })
       sendJson(res, 401, { ok: false, error: 'This phone is not paired with this computer. Pair it again from Settings › Phone Sync.' })
@@ -510,6 +513,7 @@ export class CompanionBridge {
                 folderName: detail.folderName,
                 messageRemoteIds: detail.messages.map((m) => m.remoteId),
                 messageFolders: detail.messages.map((m) => ({
+                  id: m.id,
                   remoteId: m.remoteId,
                   messageIdHeader: m.messageIdHeader,
                   folderRole: m.folderRole,
@@ -530,6 +534,7 @@ export class CompanionBridge {
                 folderRole: detail.folderRole,
                 messageRemoteIds: detail.messages.map((m) => m.remoteId),
                 messageFolders: detail.messages.map((m) => ({
+                  id: m.id,
                   remoteId: m.remoteId,
                   messageIdHeader: m.messageIdHeader,
                   folderRole: m.folderRole,

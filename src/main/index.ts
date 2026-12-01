@@ -896,6 +896,7 @@ function registerIpc(): void {
         folderName: d.folderName,
         messageRemoteIds: d.messages.map((m) => m.remoteId),
         messageFolders: d.messages.map((m) => ({
+          id: m.id,
           remoteId: m.remoteId,
           messageIdHeader: m.messageIdHeader,
           folderRole: m.folderRole,
@@ -944,6 +945,7 @@ function registerIpc(): void {
         folderRole: d.folderRole,
         messageRemoteIds: d.messages.map((m) => m.remoteId),
         messageFolders: d.messages.map((m) => ({
+          id: m.id,
           remoteId: m.remoteId,
           messageIdHeader: m.messageIdHeader,
           folderRole: m.folderRole,
@@ -1734,6 +1736,7 @@ function registerIpc(): void {
                 folderName: detail.folderName,
                 messageRemoteIds: detail.messages.map((m) => m.remoteId),
                 messageFolders: detail.messages.map((m) => ({
+                  id: m.id,
                   remoteId: m.remoteId,
                   folderRole: m.folderRole,
                   folderName: m.folderName

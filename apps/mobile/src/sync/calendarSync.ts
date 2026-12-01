@@ -8,6 +8,7 @@ import {
   type StoredCalendarEventRow
 } from '../db/mobileDatabase'
 import { getValidOAuthAccessToken } from './oauthClients'
+import { httpsGetWithoutRedirects } from '../../modules/everybox-mail-native/src'
 
 function parseIcsDate(raw: string): { ts: number; allDay: boolean } | null {
   const val = raw.trim()
@@ -56,9 +57,10 @@ const ICS_FETCH_TIMEOUT_MS = 15_000
 
 // A feed address must be https and must not name a loopback, private, link-local or metadata
 // address literally (names that resolve to private addresses are not checked). React Native's URL
-// cannot read a host, so it is taken with a pattern; a backslash ends the host, as it does for the
-// HTTP client.
+// cannot read a host, so it is taken with a pattern; an address with a backslash, white space or a
+// second @ before the path is refused, since HTTP clients disagree on where its host starts.
 export function isPublicHttpsUrl(raw: string): boolean {
+  if (/[\\\s]|@[^/?#]*@/.test(raw)) return false
   const host = raw
     .match(/^https:\/\/(?:[^@/\\?#]*@)?(\[[^\]]*\]|[^:/\\?#]*)/i)?.[1]
     ?.toLowerCase()
@@ -443,37 +445,22 @@ export async function syncAllCalendars(): Promise<number> {
   const feeds = listCalendarFeeds()
   for (const feed of feeds) {
     if (!isPublicHttpsUrl(feed.url)) continue
-    // The timeout covers reading the body too, so a feed that never ends cannot hold sync
-    const controller = new AbortController()
-    const timer = setTimeout(() => controller.abort(), ICS_FETCH_TIMEOUT_MS)
     try {
-      // Redirects are followed by hand, at most 5, and each address is checked before it is requested
-      let url = feed.url
-      let resp = await fetch(url, { signal: controller.signal, redirect: 'manual' })
+      // React Native's fetch on Android follows redirects itself, so feeds are read with the native
+      // GET that never does: redirects are followed here, at most 5, and each address is checked
+      // before it is requested. The native side caps the body and the time spent reading it.
+      let resp = await httpsGetWithoutRedirects(feed.url, MAX_ICS_BYTES, ICS_FETCH_TIMEOUT_MS)
       for (let hop = 0; hop < 5 && resp.status >= 300 && resp.status < 400; hop++) {
-        const location = resp.headers.get('location') || ''
-        url = location.startsWith('//')
-          ? `https:${location}`
-          : location.startsWith('/')
-            ? `${url.match(/^https:\/\/[^/\\?#]*/i)?.[0]}${location}`
-            : location
-        if (!isPublicHttpsUrl(url)) break
-        resp = await fetch(url, { signal: controller.signal, redirect: 'manual' })
+        if (!resp.location || !isPublicHttpsUrl(resp.location)) break
+        resp = await httpsGetWithoutRedirects(resp.location, MAX_ICS_BYTES, ICS_FETCH_TIMEOUT_MS)
       }
-      // React Native's fetch on Android follows redirects itself whatever `redirect` says, so the
-      // address it ended on must pass the same rule before the body is used
-      if (!resp.ok || !isPublicHttpsUrl(resp.url || url)) continue
-      if (Number(resp.headers.get('content-length') ?? 0) > MAX_ICS_BYTES) continue
-      const text = await resp.text()
-      if (text.length > MAX_ICS_BYTES) continue
-      const events = parseIcsFeed(text, feed.id, feed.name)
+      if (resp.status < 200 || resp.status > 299) continue
+      const events = parseIcsFeed(resp.body, feed.id, feed.name)
       upsertCalendarEvents(events)
       upsertCalendarFeed({ ...feed, lastSyncAt: Date.now() })
       total += events.length
     } catch {
       // Non-fatal
-    } finally {
-      clearTimeout(timer)
     }
   }
 
