@@ -33,7 +33,7 @@ describe('quoted mail in replies and forwards', () => {
 
   it('keeps inline styles and remote images in the quote', () => {
     const quoted = buildQuotedMessageContext(message(original), 'Hello')
-    expect(quoted.bodyHtml).toContain('style="color:blue"')
+    expect(quoted.bodyHtml).toContain('style="color: blue;"')
     expect(quoted.bodyHtml).toContain('https://example.com/a.png')
     expect(quoted.bodyHtml).toContain('Quoted text')
   })
