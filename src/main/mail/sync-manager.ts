@@ -52,6 +52,8 @@ export interface ThreadMutationSnapshot {
   folderName?: string
   messageRemoteIds: string[]
   messageFolders?: {
+    // Local message row id; when given, the row's current UID is used
+    id?: string
     remoteId: string
     messageIdHeader?: string
     folderRole: Folder['role']
@@ -428,6 +430,9 @@ export class SyncManager {
       return { ok: true }
     }
 
+    // The page names the draft to remove after sending; only a message stored in this account's Drafts is removed
+    const draftRemoteId =
+      payload.draftRemoteId && this.db.hasDraftMessage(account.id, payload.draftRemoteId) ? payload.draftRemoteId : undefined
     try {
       if (account.provider === 'gmail') {
         const settings = this.db.getSettings()
@@ -440,22 +445,22 @@ export class SyncManager {
         if (!auth) throw new Error('Gmail auth token missing.')
         const remoteThreadId = payload.threadId?.includes('|') ? payload.threadId.split('|')[1] : undefined
         await sendGmailMessage(account, auth, payload, remoteThreadId)
-        if (payload.draftRemoteId) {
-          await deleteGmailDraftByMessageId(auth, payload.draftRemoteId)
+        if (draftRemoteId) {
+          await deleteGmailDraftByMessageId(auth, draftRemoteId)
         }
       } else if (account.provider === 'outlook-local') {
         const res = await sendOrSaveOutlookComMessage(account, payload, 'send')
         if (!res.ok) throw new Error(res.error || 'Could not send via Classic Outlook.')
-        if (payload.draftRemoteId) {
+        if (draftRemoteId) {
           await mutateOutlookComMessages(account, {
-            entryIds: [payload.draftRemoteId],
-            action: 'delete'
+            entryIds: [draftRemoteId],
+            action: 'deleteDraft'
           }).catch(() => undefined)
         }
       } else {
         await sendImapSmtpMessage(account, this.secrets, payload)
-        if (payload.draftRemoteId) {
-          const uid = Number(payload.draftRemoteId)
+        if (draftRemoteId) {
+          const uid = Number(draftRemoteId)
           if (Number.isFinite(uid) && uid > 0) {
             await mutateImapMessages(account, this.secrets, {
               uids: [uid],
@@ -467,8 +472,8 @@ export class SyncManager {
       }
       if (payload.draftThreadId) {
         this.db.deleteThreadsPermanently([payload.draftThreadId])
-      } else if (payload.draftRemoteId) {
-        this.db.removeLocalMessagesByRemoteIds(account.id, [payload.draftRemoteId])
+      } else if (draftRemoteId) {
+        this.db.removeLocalMessagesByRemoteIds(account.id, [draftRemoteId])
       }
       if (payload.threadId) {
         this.db.deletePreDraft(payload.threadId)
@@ -571,6 +576,7 @@ export class SyncManager {
       const messageFolders =
         snap?.messageFolders ||
         detail?.messages.map((m) => ({
+          id: m.id,
           remoteId: m.remoteId,
           messageIdHeader: m.messageIdHeader,
           folderRole: m.folderRole,
@@ -648,50 +654,44 @@ export class SyncManager {
             // Keep local state optimistic; next sync reconciles
           }
         } else if (account.provider === 'imap') {
-          // Refresh live remoteIds/messageIdHeaders from SQLite in case a prior serialized move updated UIDs
-          const liveDetail = this.db.getThreadDetail(tid, { includeDuplicates: true })
-          const liveByMsgId = new Map(
-            (liveDetail?.messages || [])
-              .filter((m) => m.messageIdHeader)
-              .map((m) => [m.messageIdHeader!, m.remoteId])
-          )
+          // Refresh each message row's own UID from SQLite in case a prior serialized move updated it. UIDs are
+          // numbered per folder and a Message-ID can be shared by unrelated messages, so a row is matched only by
+          // its id (or, for snapshots without one, by its own UID and Message-ID), never by Message-ID alone.
+          const liveMessages = this.db.getThreadDetail(tid, { includeDuplicates: true })?.messages || []
           // Group UIDs by their actual source IMAP folder so multi-folder threads (e.g. Inbox + Sent) move cleanly
           const groups = new Map<
             string,
-            { role: Folder['role']; name?: string; uids: number[]; messageIdHeaders: string[] }
+            { role: Folder['role']; name?: string; uids: number[]; messageIdHeaders: string[]; rowIds: (string | undefined)[] }
           >()
-          if (messageFolders.length > 0) {
-            for (const mf of messageFolders) {
-              const effectiveRemoteId =
-                (mf.messageIdHeader ? liveByMsgId.get(mf.messageIdHeader) : undefined) || mf.remoteId
-              const uid = Number(effectiveRemoteId)
-              if ((!Number.isFinite(uid) || uid <= 0) && !mf.messageIdHeader) continue
-              // When moving/trashing from Inbox, don't yank Sent copies out of Sent
-              if ((action === 'trash' || action === 'archive' || action === 'move') && sourceRole === 'inbox' && mf.folderRole === 'sent') {
-                continue
-              }
-              const key = `${mf.folderRole}|${mf.folderName || ''}`
-              const g = groups.get(key) || {
-                role: mf.folderRole,
-                name: mf.folderName,
-                uids: [],
-                messageIdHeaders: []
-              }
-              if (Number.isFinite(uid) && uid > 0) g.uids.push(uid)
-              if (mf.messageIdHeader) g.messageIdHeaders.push(mf.messageIdHeader)
-              groups.set(key, g)
+          const rows: NonNullable<ThreadMutationSnapshot['messageFolders']> =
+            messageFolders.length > 0
+              ? messageFolders
+              : messageRemoteIds.map((remoteId) => ({ remoteId, folderRole: sourceRole, folderName: sourceFolderName }))
+          for (const mf of rows) {
+            const live = liveMessages.find((m) =>
+              mf.id
+                ? m.id === mf.id
+                : m.remoteId === mf.remoteId && (!mf.messageIdHeader || m.messageIdHeader === mf.messageIdHeader)
+            )
+            const uid = Number(live?.remoteId ?? mf.remoteId)
+            const messageIdHeader = mf.messageIdHeader || live?.messageIdHeader || ''
+            if ((!Number.isFinite(uid) || uid <= 0) && !messageIdHeader) continue
+            // When moving/trashing from Inbox, don't yank Sent copies out of Sent
+            if ((action === 'trash' || action === 'archive' || action === 'move') && sourceRole === 'inbox' && mf.folderRole === 'sent') {
+              continue
             }
-          } else {
-            const uids = messageRemoteIds.map((id) => Number(id)).filter((n) => Number.isFinite(n) && n > 0)
-            const mids = (liveDetail?.messages || []).map((m) => m.messageIdHeader).filter((m): m is string => Boolean(m))
-            if (uids.length > 0 || mids.length > 0) {
-              groups.set(`${sourceRole}|${sourceFolderName || ''}`, {
-                role: sourceRole,
-                name: sourceFolderName,
-                uids,
-                messageIdHeaders: mids
-              })
+            const key = `${mf.folderRole}|${mf.folderName || ''}`
+            const g = groups.get(key) || {
+              role: mf.folderRole,
+              name: mf.folderName,
+              uids: [],
+              messageIdHeaders: [],
+              rowIds: []
             }
+            g.uids.push(Number.isFinite(uid) && uid > 0 ? uid : 0)
+            g.messageIdHeaders.push(messageIdHeader)
+            g.rowIds.push(live?.id)
+            groups.set(key, g)
           }
           for (const g of groups.values()) {
             try {
@@ -704,8 +704,9 @@ export class SyncManager {
                 targetRole,
                 targetFolderName
               })
-              for (const [oldUid, newUid] of movedUidMap.entries()) {
-                this.db.updateMessageRemoteId(account.id, String(oldUid), String(newUid))
+              for (const [i, rowId] of g.rowIds.entries()) {
+                const newUid = movedUidMap.get(g.uids[i])
+                if (rowId && newUid) this.db.updateMessageRemoteId(rowId, String(newUid))
               }
             } catch {
               // Keep local state optimistic; next sync reconciles

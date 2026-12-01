@@ -478,6 +478,19 @@ function registerIpc(): void {
     ) {
       return { ok: false, error: 'AI server change was not confirmed.' }
     }
+    const agentCli =
+      settings.ai.provider === 'codex-cli' ? 'Codex CLI' : settings.ai.provider === 'antigravity-cli' ? 'Antigravity CLI' : ''
+    if (
+      agentCli &&
+      settings.ai.provider !== db.getSettings().ai.provider &&
+      !(await confirmInMainProcess(event.sender, {
+        message: `Use ${agentCli} as the AI provider?`,
+        detail: `${agentCli} is an agent that can run commands and read files on this PC. EveryBox never sends it email content, so summaries, drafts, the assistant and other mail features will not work with it. Only continue if you chose it yourself.`,
+        confirmLabel: `Use ${agentCli}`
+      }))
+    ) {
+      return { ok: false, error: 'AI provider change was not confirmed.' }
+    }
     const incomingSecret = settings.googleOAuthClientSecret?.trim()
     if (incomingSecret) {
       secrets.set(GOOGLE_OAUTH_SECRET_KEY, incomingSecret)
@@ -1490,9 +1503,18 @@ function registerIpc(): void {
       )
     }
   )
-  ipcMain.handle('ai:ask', (_, question: string, accountIds?: string[]) =>
-    askInboxAssistant(question, accountIds, db, secrets)
-  )
+  ipcMain.handle('ai:ask', (_, question: string, accountIds?: string[], askedAbout?: unknown) => {
+    const about = askedAbout as { subject?: unknown; text?: unknown } | undefined
+    return askInboxAssistant(
+      question,
+      accountIds,
+      db,
+      secrets,
+      about && typeof about.subject === 'string' && typeof about.text === 'string'
+        ? { subject: about.subject.slice(0, 500), text: about.text.slice(0, 2000) }
+        : undefined
+    )
+  })
   ipcMain.handle('ai:summarize', async (_, threadId: string, forceRefresh?: boolean) => {
     const detail = db.getThreadDetail(threadId)
     const meta = db.getThreadAiMeta(threadId)
