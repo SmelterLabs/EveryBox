@@ -253,8 +253,11 @@ const api = {
     ollamaUrl?: string
     lmStudioUrl?: string
   }): Promise<LocalAIStatus> => ipcRenderer.invoke('ai:detect-local', overrides),
-  askAssistant: (question: string, accountIds?: string[]): Promise<AssistantResponse> =>
-    ipcRenderer.invoke('ai:ask', question, accountIds),
+  askAssistant: (
+    question: string,
+    accountIds?: string[],
+    askedAbout?: { subject: string; text: string }
+  ): Promise<AssistantResponse> => ipcRenderer.invoke('ai:ask', question, accountIds, askedAbout),
   summarizeThread: (threadId: string, forceRefresh?: boolean): Promise<ThreadAISummary> =>
     ipcRenderer.invoke('ai:summarize', threadId, forceRefresh),
   draftReply: (opts: {

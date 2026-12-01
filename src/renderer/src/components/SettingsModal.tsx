@@ -1548,9 +1548,10 @@ export const SettingsModal: React.FC = () => {
                       style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
                     >
                       <p className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                        This tool can run commands and read files on this PC, and EveryBox cannot switch that off. It
-                        is only used when you ask for a summary or a draft, never on mail that just arrives. Avoid
-                        using it on mail from senders you do not trust.
+                        This tool can run commands and read files on this PC, and EveryBox cannot switch that off, so
+                        EveryBox never sends it any email or calendar content. Summaries, drafts, the AI Assistant,
+                        triage, voice learning and AI rule checks do not run with it; choose another provider for those.
+                        It is used only to turn your own words into an Autopilot rule.
                       </p>
                       <div className="flex items-center justify-between">
                         <label className="text-[12.5px] font-semibold">Codex CLI Model (Discovered)</label>
@@ -1588,9 +1589,10 @@ export const SettingsModal: React.FC = () => {
                       style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
                     >
                       <p className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                        This tool can run commands and read files on this PC, and EveryBox cannot switch that off. It
-                        is only used when you ask for a summary or a draft, never on mail that just arrives. Avoid
-                        using it on mail from senders you do not trust.
+                        This tool can run commands and read files on this PC, and EveryBox cannot switch that off, so
+                        EveryBox never sends it any email or calendar content. Summaries, drafts, the AI Assistant,
+                        triage, voice learning and AI rule checks do not run with it; choose another provider for those.
+                        It is used only to turn your own words into an Autopilot rule.
                       </p>
                       <div className="flex items-center justify-between">
                         <label className="text-[12.5px] font-semibold">Antigravity / Gemini Model (Discovered)</label>

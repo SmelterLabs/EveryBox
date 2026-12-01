@@ -136,6 +136,8 @@ interface AppState {
   sidebarVisible: boolean
   assistantOpen: boolean
   assistantDraftPrompt: string | null
+  // Mail text that goes with assistantDraftPrompt, sent to the assistant as data, never as the question
+  assistantDraftAskedAbout: { subject: string; text: string } | null
   autopilotDraftPrompt: string | null
   pendingSummarizeThreadId: string | null
   pendingDraftThreadId: string | null
@@ -254,7 +256,7 @@ interface AppState {
   setSidebarVisible: (v: boolean) => void
   setAssistantOpen: (v: boolean) => void
   toggleAssistant: () => void
-  askAssistantPrompt: (prompt: string) => void
+  askAssistantPrompt: (prompt: string, askedAbout?: { subject: string; text: string }) => void
   clearAssistantDraftPrompt: () => void
   openAutopilotWithPrompt: (prompt: string) => void
   clearAutopilotDraftPrompt: () => void
@@ -422,6 +424,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   sidebarVisible: true,
   assistantOpen: false,
   assistantDraftPrompt: null,
+  assistantDraftAskedAbout: null,
   autopilotDraftPrompt: null,
   pendingSummarizeThreadId: null,
   pendingDraftThreadId: null,
@@ -1451,8 +1454,9 @@ export const useAppStore = create<AppState>((set, get) => ({
   setSidebarVisible: (v) => set({ sidebarVisible: v }),
   setAssistantOpen: (v) => set({ assistantOpen: v }),
   toggleAssistant: () => set((s) => ({ assistantOpen: !s.assistantOpen })),
-  askAssistantPrompt: (prompt) => set({ assistantOpen: true, assistantDraftPrompt: prompt }),
-  clearAssistantDraftPrompt: () => set({ assistantDraftPrompt: null }),
+  askAssistantPrompt: (prompt, askedAbout) =>
+    set({ assistantOpen: true, assistantDraftPrompt: prompt, assistantDraftAskedAbout: askedAbout ?? null }),
+  clearAssistantDraftPrompt: () => set({ assistantDraftPrompt: null, assistantDraftAskedAbout: null }),
   openAutopilotWithPrompt: (prompt) => set({ activeView: 'autopilot', autopilotDraftPrompt: prompt }),
   clearAutopilotDraftPrompt: () => set({ autopilotDraftPrompt: null }),
   requestSummarizeThread: async (threadId) => {
