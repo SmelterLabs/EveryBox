@@ -26,6 +26,22 @@ export function buildQuotedMessageContext(msg: Message, fallbackSubject: string)
   if (msg.bodyHtml) {
     const doc = new DOMParser().parseFromString(msg.bodyHtml, 'text/html')
     doc.querySelectorAll('style').forEach((el) => el.remove())
+    // Nor may anything in the quote leave its own block and paint over the user's words above
+    // it: positioning, stacking, offsets, transforms, floats and negative (or computed) margins
+    // go. Each style is written back as the CSS parser read it, so escapes and comments cannot
+    // hide a property from this check.
+    doc.body.querySelectorAll<HTMLElement>('[style]').forEach((el) => {
+      for (const name of Array.from(el.style)) {
+        const value = el.style.getPropertyValue(name)
+        if (
+          /^(?:position|z-index|top|right|bottom|left|inset.*|transform.*|translate|rotate|scale|float|offset.*)$/.test(name) ||
+          (name.startsWith('margin') && (value === '' || value.includes('-')))
+        ) {
+          el.style.removeProperty(name)
+        }
+      }
+      el.setAttribute('style', el.style.cssText)
+    })
     quotedHtml = doc.body.innerHTML
   }
   return {
@@ -111,6 +127,10 @@ export function buildReplyComposerState(
   }
 }
 
+// The quote is the containing block, clip and stacking context for everything quoted, so in
+// the recipient's client nothing in it can cover the reply above. Wide content still scrolls.
+const QUOTE_BLOCK_STYLE = 'position:relative;z-index:0;isolation:isolate;overflow-x:auto;overflow-y:hidden;'
+
 export function formatQuotedReplyHtml(q: QuotedMessageContext): string {
   const dateStr = new Date(q.date).toLocaleString([], {
     weekday: 'short',
@@ -128,7 +148,7 @@ export function formatQuotedReplyHtml(q: QuotedMessageContext): string {
     const toRow = q.to ? `<div><strong>To:</strong> ${escapeHtml(q.to)}</div>` : ''
     const ccRow = q.cc ? `<div><strong>Cc:</strong> ${escapeHtml(q.cc)}</div>` : ''
     return `
-      <div style="margin-top:20px;padding-top:12px;border-top:1px solid #d0d7de;color:#57606a;font-size:13px;">
+      <div style="${QUOTE_BLOCK_STYLE}margin-top:20px;padding-top:12px;border-top:1px solid #d0d7de;color:#57606a;font-size:13px;">
         <div style="margin-bottom:10px;line-height:1.5;">
           <div style="font-weight:600;margin-bottom:4px;">---------- Forwarded message ----------</div>
           <div><strong>From:</strong> ${senderLabel}</div>
@@ -143,7 +163,7 @@ export function formatQuotedReplyHtml(q: QuotedMessageContext): string {
   }
 
   return `
-    <div style="margin-top:16px;padding-top:12px;border-top:1px solid #d0d7de;color:#57606a;font-size:13px;">
+    <div style="${QUOTE_BLOCK_STYLE}margin-top:16px;padding-top:12px;border-top:1px solid #d0d7de;color:#57606a;font-size:13px;">
       <div style="margin-bottom:8px;">On ${escapeHtml(dateStr)}, ${senderLabel} wrote:</div>
       <blockquote style="margin:0 0 0 8px;padding-left:12px;border-left:2px solid #d0d7de;">
         ${q.bodyHtml}
