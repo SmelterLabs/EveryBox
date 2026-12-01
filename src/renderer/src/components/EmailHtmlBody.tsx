@@ -79,6 +79,18 @@ export const EmailHtmlBody: React.FC<{
           max-width: 100%;
           height: auto;
         }
+        /* A quote of earlier mail is contained like the message box itself, so nothing in it can
+           cover the newer text above it. In the first layer, these win over any !important rule
+           in the email's own style elements. */
+        @layer quote {
+          blockquote {
+            position: relative !important;
+            z-index: 0 !important;
+            isolation: isolate !important;
+            overflow-x: auto !important;
+            overflow-y: hidden !important;
+          }
+        }
       </style>
       <div class="email-root">${sanitizedHtml}</div>
     `

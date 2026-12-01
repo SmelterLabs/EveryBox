@@ -21,10 +21,10 @@ const base = {
   now: NOW
 }
 
-const nothingStored = (): ThreadLookup => ({ threadIdByMessageId: new Map(), subjectThreads: [] })
+const nothingStored = (): ThreadLookup => ({ stored: [], subjectThreads: [] })
 
 const quarterlyThread = (lastMessageAt: number): ThreadLookup => ({
-  threadIdByMessageId: new Map(),
+  stored: [],
   subjectThreads: [
     { id: 'acc-1|quarterly', lastMessageAt, participants: ['Partner@Example.com', 'me@example.com'] }
   ]
@@ -43,7 +43,10 @@ describe('IMAP threading', () => {
       },
       (ids) => {
         asked.push(ids)
-        return { threadIdByMessageId: new Map([['<root@example.com>', 'acc-1|old-thread']]), subjectThreads: [] }
+        return {
+          stored: [{ messageId: '<root@example.com>', threadId: 'acc-1|old-thread', from: 'partner@example.com' }],
+          subjectThreads: []
+        }
       }
     )
     expect(asked[0]).toContain('<root@example.com>')
@@ -61,7 +64,7 @@ describe('IMAP threading', () => {
         from: ''
       },
       () => ({
-        threadIdByMessageId: new Map([['<a@example.com>', 'acc-1|thread-a']]),
+        stored: [{ messageId: '<a@example.com>', threadId: 'acc-1|thread-a', from: 'partner@example.com' }],
         subjectThreads: []
       })
     )
@@ -71,7 +74,7 @@ describe('IMAP threading', () => {
   it('keeps a second copy of a stored message in the same thread', () => {
     const result = resolveImapThread(
       { ...base, messageId: '<copy@example.com>', subject: 'Hello', from: '' },
-      () => ({ threadIdByMessageId: new Map([['<copy@example.com>', 'acc-1|first']]), subjectThreads: [] })
+      () => ({ stored: [{ messageId: '<copy@example.com>', threadId: 'acc-1|first', from: '' }], subjectThreads: [] })
     )
     expect(result.threadId).toBe('acc-1|first')
   })
@@ -154,7 +157,7 @@ describe('IMAP threading', () => {
 })
 
 describe('stored-message lookup for threading', () => {
-  it('finds stored messages by Message-ID and subject threads with their participants', () => {
+  it('finds stored messages by Message-ID and subject threads with their senders', () => {
     const dir = mkdtempSync(join(tmpdir(), 'everybox-threading-'))
     const db = new GlassmailDB(dir)
     db.upsertAccount({
@@ -190,15 +193,14 @@ describe('stored-message lookup for threading', () => {
     db.upsertMessageAndThread(root, 'quarterly numbers')
 
     const found = db.findImapThreadCandidates('acc-1', ['<root@example.com>', '<unknown@example.com>'], 'quarterly numbers')
-    expect(found.threadIdByMessageId.get('<root@example.com>')).toBe('acc-1|legacy-thread')
-    expect(found.threadIdByMessageId.has('<unknown@example.com>')).toBe(false)
+    expect(found.stored).toEqual([
+      { messageId: '<root@example.com>', threadId: 'acc-1|legacy-thread', from: 'partner@example.com' }
+    ])
     expect(found.subjectThreads).toHaveLength(1)
     expect(found.subjectThreads[0].id).toBe('acc-1|legacy-thread')
-    expect(found.subjectThreads[0].participants).toEqual(
-      expect.arrayContaining(['partner@example.com', 'me@example.com', 'colleague@example.com'])
-    )
+    expect(found.subjectThreads[0].participants).toEqual(['partner@example.com'])
     expect(db.findImapThreadCandidates('acc-2', ['<root@example.com>'], 'quarterly numbers')).toEqual({
-      threadIdByMessageId: new Map(),
+      stored: [],
       subjectThreads: []
     })
 
