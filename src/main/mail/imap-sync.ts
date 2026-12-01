@@ -327,8 +327,8 @@ export async function syncImapAccount(
                 const autoSub = parsed.headers.get('auto-submitted')
                 const flags = msg.flags || new Set<string>()
                 const isDraft = target.role === 'drafts' || flags.has('\\Draft')
-                const isSent =
-                  !isDraft && (target.role === 'sent' || from.email.toLowerCase() === account.email.toLowerCase())
+                // Sent only where the server filed it: anyone can write the account's own address into From
+                const isSent = !isDraft && target.role === 'sent'
 
                 const category = classifyCategory({
                   from,
@@ -372,14 +372,13 @@ export async function syncImapAccount(
                   }
                 })
 
-                const parsedDateMs = parsed.date?.getTime()
-                const envDateMs = msg.envelope?.date ? new Date(msg.envelope.date).getTime() : NaN
+                // The sender writes the Date header, so it can never place a message later than the server received
+                // it (or than now, when the server gives no receive time). An earlier header date is kept, so mail
+                // moved in from another mailbox still shows when it was written.
                 const internalDateMs = msg.internalDate ? new Date(msg.internalDate).getTime() : NaN
-                const msgDate =
-                  (parsedDateMs && Number.isFinite(parsedDateMs) ? parsedDateMs : 0) ||
-                  (Number.isFinite(envDateMs) ? envDateMs : 0) ||
-                  (Number.isFinite(internalDateMs) ? internalDateMs : 0) ||
-                  Date.now()
+                const headerDateMs = parsed.date?.getTime() ?? NaN
+                const receivedMs = Number.isFinite(internalDateMs) && internalDateMs > 0 ? internalDateMs : Date.now()
+                const msgDate = Number.isFinite(headerDateMs) && headerDateMs > 0 ? Math.min(headerDateMs, receivedMs) : receivedMs
                 const message: Message = {
                   id: msgId,
                   accountId: account.id,
@@ -551,6 +550,7 @@ export async function mutateImapMessages(
   secrets: SecretStore,
   opts: {
     uids: number[]
+    // Message-ID of each entry of uids, in the same order; only used to find a UID that is no longer there
     messageIdHeaders?: string[]
     sourceRole: Folder['role']
     sourceFolderName?: string
@@ -560,10 +560,7 @@ export async function mutateImapMessages(
   }
 ): Promise<Map<number, number>> {
   const uidMap = new Map<number, number>()
-  const cleanMessageIds = Array.from(
-    new Set((opts.messageIdHeaders || []).map((m) => (m || '').trim()).filter(Boolean))
-  )
-  if (opts.uids.length === 0 && cleanMessageIds.length === 0) return uidMap
+  if (opts.uids.length === 0) return uidMap
   const password = secrets.get(`imap_pass:${account.id}`)
   if (!password || !account.imapHost) return uidMap
 
@@ -597,33 +594,29 @@ export async function mutateImapMessages(
     const sourcePath = findMailboxPath(opts.sourceRole, opts.sourceFolderName) || 'INBOX'
     const lock = await client.getMailboxLock(sourcePath)
     try {
-      // Verify UIDs exist in sourcePath; if any were renumbered by an earlier IMAP move,
-      // resolve their current UIDs in sourcePath via the RFC Message-ID header.
-      let resolvedUids: number[] = []
-      if (opts.uids.length > 0) {
+      // Verify UIDs exist in sourcePath; a UID renumbered by an earlier move is looked up again by its
+      // Message-ID. The sender writes that header, so the lookup only stands in for a missing UID, takes a
+      // match only when it is the single message in this folder with that id, and never expunges.
+      const knownUids = opts.uids.filter((uid) => uid > 0)
+      let verifiedUids: number[] = []
+      if (knownUids.length > 0) {
         try {
-          const found = await client.search({ uid: opts.uids.join(',') }, { uid: true })
-          if (Array.isArray(found) && found.length > 0) {
-            resolvedUids = found
-          }
+          const found = await client.search({ uid: knownUids.join(',') }, { uid: true })
+          if (Array.isArray(found)) verifiedUids = found
         } catch {
-          resolvedUids = [...opts.uids]
+          verifiedUids = knownUids
         }
       }
-      if (resolvedUids.length < opts.uids.length && cleanMessageIds.length > 0) {
-        const byHeader = new Set<number>(resolvedUids)
-        for (const mid of cleanMessageIds) {
-          try {
-            const found = await client.search({ header: { 'message-id': mid } }, { uid: true })
-            if (Array.isArray(found)) {
-              for (const uid of found) byHeader.add(uid)
-            }
-          } catch {
-            // ignore individual header search failures
-          }
+      const staleUidByFound = new Map<number, number>()
+      for (const [i, uid] of opts.uids.entries()) {
+        const mid = (opts.messageIdHeaders?.[i] || '').trim()
+        if (verifiedUids.includes(uid) || !mid) continue
+        const found = await client.search({ header: { 'message-id': mid } }, { uid: true }).catch(() => false)
+        if (Array.isArray(found) && found.length === 1 && !verifiedUids.includes(found[0])) {
+          staleUidByFound.set(found[0], uid)
         }
-        resolvedUids = Array.from(byHeader)
       }
+      const resolvedUids = [...new Set([...verifiedUids, ...staleUidByFound.keys()])]
       if (resolvedUids.length === 0) return uidMap
 
       const uidRange = resolvedUids.join(',')
@@ -634,25 +627,21 @@ export async function mutateImapMessages(
             : undefined
         if (map instanceof Map) {
           for (const [oldUid, newUid] of map.entries()) {
-            uidMap.set(oldUid, newUid)
-          }
-          // If we resolved via Message-ID and only had 1 original UID -> 1 new UID, also map the original UID
-          if (opts.uids.length === 1 && map.size === 1) {
-            const [[, newUid]] = Array.from(map.entries())
-            uidMap.set(opts.uids[0], newUid)
+            // A message found by Message-ID is reported under the UID the caller knew it by
+            uidMap.set(staleUidByFound.get(oldUid) ?? oldUid, newUid)
           }
         }
       }
 
       if (opts.action === 'delete') {
-        await client.messageDelete(uidRange, { uid: true })
+        if (verifiedUids.length > 0) await client.messageDelete(verifiedUids.join(','), { uid: true })
       } else if (opts.action === 'trash' || (opts.action === 'move' && opts.targetRole === 'trash')) {
         const trashPath = findMailboxPath('trash')
         if (trashPath && trashPath.toLowerCase() !== sourcePath.toLowerCase()) {
           const res = await client.messageMove(uidRange, trashPath, { uid: true })
           recordMoveUidMap(res)
-        } else {
-          await client.messageDelete(uidRange, { uid: true })
+        } else if (verifiedUids.length > 0) {
+          await client.messageDelete(verifiedUids.join(','), { uid: true })
         }
       } else if (opts.action === 'archive' || (opts.action === 'move' && opts.targetRole === 'archive')) {
         const archivePath = findMailboxPath('archive')
