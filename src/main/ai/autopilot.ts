@@ -200,6 +200,8 @@ export async function runAutopilotPass(
         if (!t.signInCode || t.lastMessageAt > cutoff) continue
         const key = `builtin-2fa:${t.id}`
         if (processedRuleThreads.has(key)) continue
+        // A code that joined a longer conversation must not take the whole conversation with it
+        if (db.getThreadDetail(t.id)?.messages.some((m) => !m.signInCode)) continue
         processedRuleThreads.add(key)
         db.moveThreads([t.id], 'archive', 'Archive')
         db.addAutopilotLog({
@@ -228,8 +230,20 @@ export async function runAutopilotPass(
           processedRuleThreads.add(key)
           continue
         }
-        const actions = await ruleActionsForThread(t, rule, db, secrets, knownSenders)
-        const moves = actions.some((a) => a.type === 'archive' || a.type === 'trash' || a.type === 'moveToFolder')
+        let actions = await ruleActionsForThread(t, rule, db, secrets, knownSenders)
+        const isMove = (a: AutopilotAction): boolean => a.type === 'archive' || a.type === 'trash' || a.type === 'moveToFolder'
+        // The rule was judged on the newest message, but these actions reach the whole thread. A sign-in code rule
+        // acts only when every message carries a code; a move skips a thread holding mail from another sender.
+        if (actions.length > 0 && (rule.conditions.hasSignInCode || actions.some(isMove))) {
+          const messages = db.getThreadDetail(t.id)?.messages || []
+          const sender = t.latestFrom.email.trim().toLowerCase()
+          if (rule.conditions.hasSignInCode && messages.some((m) => !m.signInCode)) {
+            actions = []
+          } else if (messages.some((m) => (m.from?.email || '').trim().toLowerCase() !== sender)) {
+            actions = actions.filter((a) => !isMove(a))
+          }
+        }
+        const moves = actions.some(isMove)
         if (actions.length === 0 || (moves && movesLeft <= 0)) continue
         if (moves) movesLeft--
         processedRuleThreads.add(key)

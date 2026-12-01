@@ -428,6 +428,9 @@ export class SyncManager {
       return { ok: true }
     }
 
+    // The page names the draft to remove after sending; only a message stored in this account's Drafts is removed
+    const draftRemoteId =
+      payload.draftRemoteId && this.db.hasDraftMessage(account.id, payload.draftRemoteId) ? payload.draftRemoteId : undefined
     try {
       if (account.provider === 'gmail') {
         const settings = this.db.getSettings()
@@ -440,22 +443,22 @@ export class SyncManager {
         if (!auth) throw new Error('Gmail auth token missing.')
         const remoteThreadId = payload.threadId?.includes('|') ? payload.threadId.split('|')[1] : undefined
         await sendGmailMessage(account, auth, payload, remoteThreadId)
-        if (payload.draftRemoteId) {
-          await deleteGmailDraftByMessageId(auth, payload.draftRemoteId)
+        if (draftRemoteId) {
+          await deleteGmailDraftByMessageId(auth, draftRemoteId)
         }
       } else if (account.provider === 'outlook-local') {
         const res = await sendOrSaveOutlookComMessage(account, payload, 'send')
         if (!res.ok) throw new Error(res.error || 'Could not send via Classic Outlook.')
-        if (payload.draftRemoteId) {
+        if (draftRemoteId) {
           await mutateOutlookComMessages(account, {
-            entryIds: [payload.draftRemoteId],
-            action: 'delete'
+            entryIds: [draftRemoteId],
+            action: 'deleteDraft'
           }).catch(() => undefined)
         }
       } else {
         await sendImapSmtpMessage(account, this.secrets, payload)
-        if (payload.draftRemoteId) {
-          const uid = Number(payload.draftRemoteId)
+        if (draftRemoteId) {
+          const uid = Number(draftRemoteId)
           if (Number.isFinite(uid) && uid > 0) {
             await mutateImapMessages(account, this.secrets, {
               uids: [uid],
@@ -467,8 +470,8 @@ export class SyncManager {
       }
       if (payload.draftThreadId) {
         this.db.deleteThreadsPermanently([payload.draftThreadId])
-      } else if (payload.draftRemoteId) {
-        this.db.removeLocalMessagesByRemoteIds(account.id, [payload.draftRemoteId])
+      } else if (draftRemoteId) {
+        this.db.removeLocalMessagesByRemoteIds(account.id, [draftRemoteId])
       }
       if (payload.threadId) {
         this.db.deletePreDraft(payload.threadId)
