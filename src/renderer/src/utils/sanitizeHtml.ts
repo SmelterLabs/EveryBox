@@ -41,6 +41,10 @@ function stripDangerousCss(css: string): string {
     // Decoding can itself produce a backslash (`\5c 72` becomes `\72`), which the browser would
     // decode again into a letter the filters below never saw. Nothing legitimate needs one here.
     .replace(/\\/g, '')
+    // A comment is no token at all, so `app-region/**/:` and `:/**/host` read as one word to
+    // the browser. Each comment becomes a space (an unclosed one runs to the end) before any
+    // filter below; this comes after the backslash removal, which can turn `/\*` into `/*`.
+    .replace(/\/\*[\s\S]*?(?:\*\/|$)/g, ' ')
     // Remove @import rules that can fetch remote stylesheets or exfiltrate data
     .replace(/@import\b[^;]*(?:;|$)/gi, '')
     // Functions that accept a bare string as an address, bypassing the url() check below
@@ -58,7 +62,7 @@ function stripDangerousCss(css: string): string {
       return `url(${quote}blocked:`
     })
     // The message box belongs to the reader: no rule in the email may select it
-    .replace(/:host(?:-context)?\b/gi, ':not(*)')
+    .replace(/:\s*host(?:-context)?\b/gi, ':not(*)')
     // A drag region would turn clicks on the message into window moves
     .replace(/(?:-webkit-)?app-region\s*:/gi, 'blocked:')
     // A decoded "<" must not be able to end the <style> element when this is written back

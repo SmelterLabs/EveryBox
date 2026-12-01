@@ -231,3 +231,49 @@ describe('sanitizeEmailHtml: an escape hidden inside an escape', () => {
     expect(out).not.toMatch(/url\(\s*['"]?https|@import|image-set\(|:host/i)
   })
 })
+
+describe('sanitizeEmailHtml: CSS comments', () => {
+  // A comment produces no token, so it may sit between a property name and its colon or
+  // between the two parts of a selector without changing what the browser reads.
+  it.each([
+    ['a style attribute', '<p style="-webkit-app-region/**/:drag">x</p>'],
+    ['a style block', '<style>*{-webkit-app-region/**/:drag}</style><p>x</p>'],
+    ['a comment with text inside', '<style>p{app-region/* x */:drag}</style><p>x</p>'],
+    ['an escaped comment', '<p style="-webkit-app-region\\2f **/:drag">x</p>'],
+    ['a comment that appears once a backslash is dropped', '<p style="-webkit-app-region/\\5c **/:drag">x</p>']
+  ])('removes a drag region split by a comment in %s', (_label, html) => {
+    const out = sanitizeEmailHtml(html).html
+    expect(out).not.toMatch(/app-region\s*:/i)
+    expect(out).not.toContain('/*')
+  })
+
+  it.each([
+    ['a style block', '<style>:/**/host{position:fixed!important}</style><p>x</p>'],
+    ['a comment with text inside', '<style>:/* x */host(.a){position:fixed}</style><p>x</p>']
+  ])('stops a :host rule split by a comment in %s', (_label, html) => {
+    const out = sanitizeEmailHtml(html).html
+    expect(out).not.toMatch(/:\s*host/i)
+    expect(out).not.toContain('/*')
+  })
+
+  it('treats an unterminated comment as running to the end', () => {
+    const out = sanitizeEmailHtml('<p style="color:red;/* -webkit-app-region:drag">x</p>').html
+    expect(out).toContain('color:red')
+    expect(out).not.toMatch(/\/\*|app-region|drag/i)
+    const block = sanitizeEmailHtml('<style>p{color:red}/* :host{position:fixed}</style><p>x</p>').html
+    expect(block).toContain('p{color:red}')
+    expect(block).not.toMatch(/\/\*|host|fixed/i)
+  })
+
+  it('keeps the declarations around a comment', () => {
+    const out = sanitizeEmailHtml('<p style="color:/* note */red;font-weight:bold">x</p>').html
+    expect(out).toMatch(/color:\s+red;font-weight:bold/)
+  })
+
+  it('removes comments from a large style in linear time', () => {
+    const style = '/*'.repeat(100_000) + '*/'.repeat(100_000)
+    const start = performance.now()
+    sanitizeEmailHtml(`<p style="${style}color:red">x</p>`)
+    expect(performance.now() - start).toBeLessThan(2000)
+  })
+})
