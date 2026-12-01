@@ -220,6 +220,7 @@ describe('Inbox assistant', () => {
     getDailyMailVolume: () => [],
     getMailboxCounts: () => ({}),
     searchThreads: () => [archived],
+    getStoredSentRange: () => [],
     listCalendarEvents: () => [{ startAt: t0, title: `Standup" ${NESTED}`, accountEmail: 'me@example.com' }],
     getMailDateWindowData: () => ({ byAccount: [], threads: [], totalReceived: 0, inboxReceived: 0, unreadReceived: 0, totalSent: 0 })
   }

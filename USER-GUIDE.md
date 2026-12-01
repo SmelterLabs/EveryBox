@@ -36,6 +36,8 @@ For a local OpenAI-compatible server (llama.cpp, vLLM), click **Detect** or ente
 
 **Decision Provider › Auto** uses your main AI engine. A cloud key you saved for drafting never turns on cloud triage by itself; pick a cloud Decision provider explicitly if you want one. The text under the selector says where mail is sent for your current choice.
 
+**Finding mail by person:** in the search bar or the assistant you can write "from maya", "to:maya" or "emails I sent to maya". The name is matched against your contacts, so a slightly misspelt name still finds the person, and "I sent to" shows only mail you sent. Search covers the mail stored on this computer; EveryBox keeps the most recent messages of each folder, so older mail may not appear, and the assistant tells you from which date sent mail is stored.
+
 **Autopilot rules:** a "from" condition matches the sender's address exactly, or a whole domain when it starts with `@` (for example `@example.com`); the display name is never used. A rule that relies only on an AI question can star, notify or pre-draft mail from people you have never written to, but it will not trash, archive, move or mark that mail read. Reply drafts include your other sent mail and calendar only when you are replying to someone you have written to before.
 
 ## Safety Notes

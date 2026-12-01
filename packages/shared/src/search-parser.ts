@@ -10,11 +10,16 @@ function parseIsoDateStart(raw: string): number | undefined {
   return Number.isNaN(d.getTime()) ? undefined : d.getTime()
 }
 
+// Words that can follow "from" or "to" without naming a person
+const NOT_A_PERSON =
+  /^(my|me|mine|myself|the|a|an|this|that|these|those|all|any|each|every|everyone|anyone|someone|people|last|next|past|today|yesterday|tomorrow|now|do|be|and|or|in|on|at|it|you|your|our|his|her|their|them|us|here|there|work|home|date)$/i
+
 export function parseNaturalLanguageSearch(raw: string): ParsedSearchQuery {
   let working = raw.trim()
   const pills: ParsedSearchQuery['pills'] = []
   let from: string | undefined
   let to: string | undefined
+  let sentByMe: boolean | undefined
   let hasAttachment: boolean | undefined
   let attachmentType: string | undefined
   let afterDate: number | undefined
@@ -93,15 +98,28 @@ export function parseNaturalLanguageSearch(raw: string): ParsedSearchQuery {
     working = working.replace(fileTypeMatch[0], '')
   }
 
-  // 3. Natural-language sender ("from maya")
+  // 3. Natural-language sender ("from maya") and recipient ("emails I sent to maya"). A word that cannot be
+  // a person ("from my work account", "to the team") is left in the text.
   if (!from) {
     const nlFrom = working.match(/\bfrom\s+([a-zA-Z0-9._@-]+)/i)
-    if (nlFrom) {
+    if (nlFrom && !NOT_A_PERSON.test(nlFrom[1])) {
       from = nlFrom[1]
       pills.push({ label: `From: ${from}`, key: 'from', value: from })
       working = working.replace(nlFrom[0], '')
     }
   }
+  if (!to) {
+    const nlTo =
+      working.match(/\b(sent|send|emailed|wrote|written|replied|emails?|mail|messages?|replies)\s+to\s+([a-zA-Z0-9._@-]+)/i) ||
+      working.match(/^()to\s+([a-zA-Z0-9._@-]+)/i)
+    if (nlTo && !NOT_A_PERSON.test(nlTo[2])) {
+      to = nlTo[2].replace(/[.,;:!?]+$/, '')
+      sentByMe = /^(sent|send|emailed|wrote|written|replied)$/i.test(nlTo[1]) || /\b(i|i've|we)\s+(sent|wrote|emailed)\b/i.test(working)
+      pills.push({ label: `To: ${to}`, key: 'to', value: to })
+      working = working.replace(nlTo[0], '')
+    }
+  }
+  if (from) from = from.replace(/[.,;:!?]+$/, '')
 
   // 4. Natural-language dates ("today", "yesterday", "last week", "this week", "last month")
   if (afterDate === undefined) {
@@ -133,7 +151,7 @@ export function parseNaturalLanguageSearch(raw: string): ParsedSearchQuery {
   const textQuery =
     pills.length > 0
       ? working
-          .replace(/\b(what|i|sent|to|emails?|messages?|find|show|me|the|a|an)\b/gi, ' ')
+          .replace(/\b(what|i|sent|wrote|emailed|to|emails?|messages?|find|show|me|my|the|a|an|that|all|any|of|please)\b/gi, ' ')
           .replace(/\s+/g, ' ')
           .trim()
       : working
@@ -143,6 +161,7 @@ export function parseNaturalLanguageSearch(raw: string): ParsedSearchQuery {
     textQuery,
     from,
     to,
+    sentByMe: sentByMe || undefined,
     hasAttachment,
     attachmentType,
     afterDate,
