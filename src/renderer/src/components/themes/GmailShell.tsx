@@ -845,7 +845,7 @@ export const GmailShell: React.FC<{
 
                       <EmailHtmlBody
                         html={m.bodyHtml || plainTextToSafeHtml(m.bodyText)}
-                        sender={m.from.email}
+                        message={m}
                         scale={readerBodyScale}
                         fontFamily='Roboto, "Google Sans", "Segoe UI", Arial, sans-serif'
                       />

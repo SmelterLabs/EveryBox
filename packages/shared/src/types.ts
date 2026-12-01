@@ -285,6 +285,8 @@ export interface Message {
   unsubscribeUrl?: string
   unsubscribeMailto?: string
   calendarInvite?: CalendarInvite
+  /** The receiving mail server vouched for the From domain (decided at sync from Authentication-Results) */
+  senderVerified?: boolean
 }
 
 export interface ThreadSummary {

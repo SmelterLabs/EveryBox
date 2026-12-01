@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { ImageOff } from 'lucide-react'
+import type { Message } from '../../../shared/types'
 import { useAppStore } from '../store/useAppStore'
 import { linkifyElement } from '../utils/linkify'
 import { sanitizeEmailHtml } from '../utils/sanitizeHtml'
@@ -13,15 +14,15 @@ export interface EmailBodyContextMenuInfo {
 
 export const EmailHtmlBody: React.FC<{
   html: string
-  /** Sender address, matched against the trusted image senders in privacy settings */
-  sender?: string
+  /** The message shown; its sender is matched against the trusted image senders in privacy settings */
+  message?: Pick<Message, 'from'> & Partial<Pick<Message, 'accountId' | 'folderRole' | 'senderVerified'>>
   scale?: number
   fontFamily?: string
   className?: string
   onBodyContextMenu?: (info: EmailBodyContextMenuInfo) => void
 }> = ({
   html,
-  sender,
+  message,
   scale = 1,
   fontFamily = '"Segoe UI Variable", "Segoe UI", -apple-system, BlinkMacSystemFont, sans-serif',
   className = 'mt-4',
@@ -31,18 +32,25 @@ export const EmailHtmlBody: React.FC<{
   const shadowRef = useRef<ShadowRoot | null>(null)
   const contextMenuCbRef = useRef(onBodyContextMenu)
   contextMenuCbRef.current = onBodyContextMenu
-  const { settings, saveSettings } = useAppStore()
+  const { settings, saveSettings, accounts } = useAppStore()
   // "Load images" is for this message as shown now, so it is remembered against its html
   const [loadedHtml, setLoadedHtml] = useState<string | null>(null)
-  const senderAddress = (sender || '').trim().toLowerCase()
+  const senderAddress = (message?.from.email || '').trim().toLowerCase()
   const senderDomain = senderAddress.slice(senderAddress.lastIndexOf('@') + 1)
-  const blockRemote =
-    !!settings?.privacy.blockRemoteImages &&
-    loadedHtml !== html &&
-    !settings.privacy.trustedImageSenders.some((entry) => {
+  const senderTrusted =
+    !!senderAddress &&
+    !!settings?.privacy.trustedImageSenders.some((entry) => {
       const trusted = entry.trim().toLowerCase()
-      return !!senderAddress && (trusted === senderAddress || trusted === senderDomain)
+      return trusted === senderAddress || trusted === senderDomain
     })
+  // Anyone can write a trusted address into From, so it counts only when the receiving server
+  // vouched for it at sync, and never in Junk or Trash. Classic Outlook cannot hand that header
+  // over, so its accounts keep the address match outside those folders.
+  const unsafeFolder = message?.folderRole === 'junk' || message?.folderRole === 'trash'
+  const senderVouched =
+    !!message?.senderVerified || accounts.find((a) => a.id === message?.accountId)?.provider === 'outlook-local'
+  const blockRemote =
+    !!settings?.privacy.blockRemoteImages && loadedHtml !== html && !(senderTrusted && senderVouched && !unsafeFolder)
   const { html: sanitizedHtml, remoteBlocked } = useMemo(
     () => sanitizeEmailHtml(html, { blockRemote }),
     [html, blockRemote]
@@ -151,7 +159,13 @@ export const EmailHtmlBody: React.FC<{
           style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
         >
           <ImageOff size={14} className="shrink-0" />
-          <span className="mr-auto shrink-0">Images hidden</span>
+          <span className="mr-auto shrink-0">
+            {!senderTrusted
+              ? 'Images hidden'
+              : unsafeFolder
+                ? `Images hidden in ${message?.folderRole === 'junk' ? 'Junk' : 'Trash'}`
+                : 'Images hidden: sender not verified'}
+          </span>
           <button
             type="button"
             onClick={() => setLoadedHtml(html)}
@@ -160,7 +174,7 @@ export const EmailHtmlBody: React.FC<{
           >
             Load images
           </button>
-          {settings && senderAddress && (
+          {settings && senderAddress && !senderTrusted && (
             <button
               type="button"
               onClick={() =>

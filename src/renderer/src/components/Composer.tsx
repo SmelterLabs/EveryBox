@@ -1640,7 +1640,7 @@ export const Composer: React.FC = () => {
                   className="mx-3.5 my-3 select-text border-l-2 pl-3.5 text-[12.5px]"
                   style={{ borderColor: 'var(--border-strong)' }}
                 >
-                  <EmailHtmlBody html={composer.quotedMessage.bodyHtml} sender={composer.quotedMessage.fromEmail} scale={0.94} />
+                  <EmailHtmlBody html={composer.quotedMessage.bodyHtml} message={{ from: { name: composer.quotedMessage.fromName, email: composer.quotedMessage.fromEmail } }} scale={0.94} />
                 </div>
               )}
             </div>
