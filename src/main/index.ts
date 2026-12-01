@@ -478,19 +478,6 @@ function registerIpc(): void {
     ) {
       return { ok: false, error: 'AI server change was not confirmed.' }
     }
-    const agentCli =
-      settings.ai.provider === 'codex-cli' ? 'Codex CLI' : settings.ai.provider === 'antigravity-cli' ? 'Antigravity CLI' : ''
-    if (
-      agentCli &&
-      settings.ai.provider !== db.getSettings().ai.provider &&
-      !(await confirmInMainProcess(event.sender, {
-        message: `Use ${agentCli} as the AI provider?`,
-        detail: `${agentCli} is an agent that can run commands and read files on this PC. EveryBox never sends it email content, so summaries, drafts, the assistant and other mail features will not work with it. Only continue if you chose it yourself.`,
-        confirmLabel: `Use ${agentCli}`
-      }))
-    ) {
-      return { ok: false, error: 'AI provider change was not confirmed.' }
-    }
     const incomingSecret = settings.googleOAuthClientSecret?.trim()
     if (incomingSecret) {
       secrets.set(GOOGLE_OAUTH_SECRET_KEY, incomingSecret)

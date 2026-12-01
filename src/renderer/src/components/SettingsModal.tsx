@@ -1546,10 +1546,10 @@ export const SettingsModal: React.FC = () => {
                       style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
                     >
                       <p className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                        This tool can run commands and read files on this PC, and EveryBox cannot switch that off, so
-                        EveryBox never sends it any email or calendar content. Summaries, drafts, the AI Assistant,
-                        triage, voice learning and AI rule checks do not run with it; choose another provider for those.
-                        It is used only to turn your own words into an Autopilot rule.
+                        EveryBox runs this tool with its command, file, web and app tools switched off, so it can
+                        only write text. If it reaches for a tool anyway, EveryBox stops it and discards the answer.
+                        It runs when you ask for something (a summary, a draft, the AI Assistant), not on mail that
+                        just arrives.
                       </p>
                       <div className="flex items-center justify-between">
                         <label className="text-[12.5px] font-semibold">Codex CLI Model (Discovered)</label>
@@ -1587,10 +1587,10 @@ export const SettingsModal: React.FC = () => {
                       style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
                     >
                       <p className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                        This tool can run commands and read files on this PC, and EveryBox cannot switch that off, so
-                        EveryBox never sends it any email or calendar content. Summaries, drafts, the AI Assistant,
-                        triage, voice learning and AI rule checks do not run with it; choose another provider for those.
-                        It is used only to turn your own words into an Autopilot rule.
+                        EveryBox runs this tool with its command, file, web and app tools switched off, so it can
+                        only write text. If it reaches for a tool anyway, EveryBox stops it and discards the answer.
+                        It runs when you ask for something (a summary, a draft, the AI Assistant), not on mail that
+                        just arrives.
                       </p>
                       <div className="flex items-center justify-between">
                         <label className="text-[12.5px] font-semibold">Antigravity / Gemini Model (Discovered)</label>

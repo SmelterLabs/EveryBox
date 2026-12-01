@@ -112,7 +112,6 @@ export async function compileNaturalLanguageRule(
     const res = await completeAI(
       {
         maxTokens: 600,
-        carriesMail: false,
         system: `You convert plain-English email automation instructions into a compact JSON rule object.
 Return ONLY valid JSON (no markdown fences, no commentary) with this exact shape:
 {
@@ -777,7 +776,6 @@ export async function getWaitingOnYouItems(
           maxTokens: 600,
           jsonMode: true,
           priority: 'background',
-          carriesMail: true,
           system: `You filter an email inbox for "Waiting on you" — ONLY emails from real humans or important senders that genuinely require a reply, decision, or action from the user. Reject newsletters, digests, marketing, cold pitches, and FYI notifications.
 Return ONLY a JSON array:
 [{"index":0,"needsYou":true,"phishingRisk":0,"reason":"3-5 word reason like 'Needs final SOW' or 'Asking for meeting time'"}]
