@@ -481,6 +481,7 @@ export class GlassmailDB {
         action_type TEXT,
         undo_action TEXT,
         undone_at INTEGER,
+        message_keys_json TEXT,
         created_at INTEGER NOT NULL
       );
 
@@ -658,6 +659,11 @@ export class GlassmailDB {
     }
     try {
       this.db.exec(`ALTER TABLE autopilot_logs ADD COLUMN undone_at INTEGER`)
+    } catch {
+      // Column already exists
+    }
+    try {
+      this.db.exec(`ALTER TABLE autopilot_logs ADD COLUMN message_keys_json TEXT`)
     } catch {
       // Column already exists
     }
@@ -4184,11 +4190,12 @@ export class GlassmailDB {
     return row ? this.mapAutopilotLog(row) : null
   }
 
-  addAutopilotLog(entry: AutopilotLogEntry): void {
+  // messageKeys: the received messages the thread held when a rule acted on it (see getThreadInboundMessageKeys)
+  addAutopilotLog(entry: AutopilotLogEntry, messageKeys?: string[]): void {
     this.db
       .prepare(`
-        INSERT INTO autopilot_logs (id, rule_id, rule_name, thread_id, thread_subject, action_summary, action_type, undo_action, undone_at, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO autopilot_logs (id, rule_id, rule_name, thread_id, thread_subject, action_summary, action_type, undo_action, undone_at, created_at, message_keys_json)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `)
       .run(
         entry.id,
@@ -4200,7 +4207,8 @@ export class GlassmailDB {
         entry.actionType || null,
         entry.undoAction || null,
         entry.undoneAt ?? null,
-        entry.createdAt
+        entry.createdAt,
+        messageKeys ? JSON.stringify(messageKeys) : null
       )
   }
 
@@ -4212,11 +4220,33 @@ export class GlassmailDB {
     this.db.prepare('DELETE FROM autopilot_logs WHERE id = ?').run(id)
   }
 
-  hasAutopilotProcessed(ruleId: string, threadId: string): boolean {
-    const row = this.db
-      .prepare('SELECT 1 AS ok FROM autopilot_logs WHERE rule_id = ? AND thread_id = ? LIMIT 1')
-      .get(ruleId, threadId) as { ok: number } | undefined
-    return Boolean(row?.ok)
+  // One key per received message of a thread (not the user's own sent mail or drafts): its Message-ID, or the
+  // row id when it has none. A copy of the same message synced from another folder keeps the same key.
+  getThreadInboundMessageKeys(threadId: string): string[] {
+    const rows = this.db
+      .prepare('SELECT id, message_id_header FROM messages WHERE thread_id = ? AND is_sent = 0 AND is_draft = 0')
+      .all(threadId) as { id: string; message_id_header: string | null }[]
+    return [...new Set(rows.map((r) => (r.message_id_header || '').trim().toLowerCase() || r.id))].sort()
+  }
+
+  // True when the rule has already acted on every received message the thread holds now. A thread that gained
+  // mail since then is not processed, so the rule runs on it again. A log row from before message keys were
+  // recorded covers the whole thread.
+  hasAutopilotProcessed(ruleId: string, threadId: string, messageKeys: string[]): boolean {
+    const rows = this.db
+      .prepare('SELECT message_keys_json FROM autopilot_logs WHERE rule_id = ? AND thread_id = ?')
+      .all(ruleId, threadId) as { message_keys_json: string | null }[]
+    if (rows.length === 0) return false
+    const handled = new Set<string>()
+    for (const r of rows) {
+      if (!r.message_keys_json) return true
+      try {
+        for (const k of JSON.parse(r.message_keys_json) as string[]) handled.add(k)
+      } catch {
+        return true
+      }
+    }
+    return messageKeys.every((k) => handled.has(k))
   }
 
   // ---- Habit Learning & Rule Suggestions ----

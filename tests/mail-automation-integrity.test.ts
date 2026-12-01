@@ -312,6 +312,63 @@ describe('Autopilot acts on whole threads only when every message fits', () => {
   })
 })
 
+describe('Autopilot rules and mail that joins a thread later', () => {
+  const trashRule: AutopilotRule = {
+    id: 'shop-trash',
+    name: 'Trash shop mail',
+    prompt: 'Trash shop mail',
+    enabled: true,
+    conditions: { fromContains: '@shop.example.com' },
+    actions: [{ type: 'trash' }],
+    runCount: 0,
+    lastRunAt: null,
+    createdAt: Date.now()
+  }
+  const shop = { name: 'Shop', email: 'deals@shop.example.com' }
+  type Moves = Parameters<typeof runAutopilotPass>[3]
+
+  it('runs again when a second copy of a mailing joins a thread the rule already trashed', async () => {
+    const { id: accountId } = addAccount('twice-acc', 'imap')
+    const threadId = 'twice|thread'
+    const first = addMessage({ accountId, threadId, from: shop, messageIdHeader: '<copy-1@shop.example.com>' })
+    db.upsertAutopilotRule(trashRule)
+    const remote = vi.fn(async () => {})
+    const syncManager = { syncThreadMutationToRemote: remote } as unknown as Moves
+
+    await runAutopilotPass(db, secrets, () => {}, syncManager)
+    expect(db.getThreadDetail(threadId)?.folderRole).toBe('trash')
+
+    // The sender's second copy arrives after the rule ran and brings the thread back to the Inbox
+    // (a thread stays where it was just moved for 90 seconds; the copy here arrives after that)
+    ;(db as unknown as { recentMutations: Map<string, unknown> }).recentMutations.clear()
+    const second = addMessage({ accountId, threadId, from: shop, messageIdHeader: '<copy-2@shop.example.com>' })
+    expect(db.getThreadDetail(threadId)?.folderRole).toBe('inbox')
+
+    await runAutopilotPass(db, secrets, () => {}, syncManager)
+    expect(db.getThreadDetail(threadId)?.folderRole).toBe('trash')
+    expect(db.listAutopilotLogs().filter((l) => l.threadId === threadId)).toHaveLength(2)
+    // Only the new copy is sent to the server's Trash; trashing the copy already there would delete it for good
+    const secondCall = remote.mock.calls[1] as unknown as [string[], string, string, { messageFolders: { id: string }[] }[]]
+    expect(secondCall[3][0].messageFolders.map((m) => m.id)).toEqual([second.id])
+    expect(secondCall[3][0].messageFolders.map((m) => m.id)).not.toContain(first.id)
+  })
+
+  it('leaves a thread alone when the user moved it back and no new mail arrived', async () => {
+    const { id: accountId } = addAccount('rescued-acc', 'imap')
+    const threadId = 'rescued|thread'
+    addMessage({ accountId, threadId, from: shop, messageIdHeader: '<only@shop.example.com>' })
+    db.upsertAutopilotRule(trashRule)
+    await runAutopilotPass(db, secrets, () => {})
+    expect(db.getThreadDetail(threadId)?.folderRole).toBe('trash')
+
+    db.moveThreads([threadId], 'inbox', 'Inbox')
+    await runAutopilotPass(db, secrets, () => {})
+    expect(db.getThreadDetail(threadId)?.folderRole).toBe('inbox')
+    // Still true after a restart, when only the stored log is left to say the rule has been here
+    expect(db.hasAutopilotProcessed(trashRule.id, threadId, db.getThreadInboundMessageKeys(threadId))).toBe(true)
+  })
+})
+
 describe('inline images of IMAP mail', () => {
   const imageMessage = (prefix: string, count: number, partSize: number): string => {
     imap.connections = 0
