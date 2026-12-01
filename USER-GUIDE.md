@@ -29,7 +29,8 @@ Open the **Calendar** tab and click **Import / Export**:
 ## Private AI ($0 Extra API Cost)
 Open **Settings › AI** to choose your preferred engine:
 - **Ollama / LM Studio** (100% local on your PC)
-- **Claude CLI / Codex CLI** (uses your existing subscription)
+- **Claude CLI** (uses your existing subscription)
+- **Codex CLI / Antigravity CLI**: these can only turn your own words into an Autopilot rule. They cannot switch off their command and file tools, so EveryBox never sends them email text; summaries, drafts, the assistant and triage need another engine. Choosing one asks you to confirm.
 - Optional **Anthropic / Gemini / OpenAI** API keys
 
 For a local OpenAI-compatible server (llama.cpp, vLLM), click **Detect** or enter its address. EveryBox sends mail only to the address you saved; with no address saved, background AI does not run.
@@ -37,3 +38,17 @@ For a local OpenAI-compatible server (llama.cpp, vLLM), click **Detect** or ente
 **Decision Provider › Auto** uses your main AI engine. A cloud key you saved for drafting never turns on cloud triage by itself; pick a cloud Decision provider explicitly if you want one. The text under the selector says where mail is sent for your current choice.
 
 **Autopilot rules:** a "from" condition matches the sender's address exactly, or a whole domain when it starts with `@` (for example `@example.com`); the display name is never used. A rule that relies only on an AI question can star, notify or pre-draft mail from people you have never written to, but it will not trash, archive, move or mark that mail read. Reply drafts include your other sent mail and calendar only when you are replying to someone you have written to before.
+
+## Safety Notes
+
+**Phone Sync** is encrypted between EveryBox Desktop and the paired phone. Scanning the QR code (or opening the pairing link) only fills in the pairing screen and shows which address it will contact; tap **Pair with Desktop** to connect. For manual setup, copy the pairing link from **Settings › Phone Sync** and paste it on the phone. An account already paired with another desktop is left alone until you remove it from the phone. Right after the desktop app starts, a phone with a slow clock may see one refused sync; the next one works.
+
+**Images from trusted senders:** "Always load from" applies only to mail your provider has verified as really coming from that sender, and never in Junk or Trash. When images stay hidden, the bar says why, and **Load images** still shows them for that message. Mail downloaded before this change counts as unverified. Classic Outlook accounts keep matching on the address alone outside Junk and Trash.
+
+**Lookalike senders:** a sender whose domain uses non-Latin letters is shown with its ASCII (`xn--`) form and a warning, and a display name that spells a known brand with look-alike or invisible characters gets the same warning as the plain spelling. Mail that merely claims to come from your own address is not treated as sent by you.
+
+**Assistant and Autopilot:** assistant cards list every conversation they will touch and act on exactly that list; an assistant trash always moves to Trash. Rules that archive, trash or move skip a conversation that also holds mail from a different sender (your own replies do not count), and sign-in-code clean-up leaves a conversation alone unless every message in it is a code. Habit suggestions show the sender's address next to the name.
+
+**Calendar:** **Accept & Add** adds a received invite to your calendar without inviting its guests. If an invite's link or organizer differs from the event already on your calendar, a warning replaces "On your calendar". A subscribed feed shows what the feed currently contains, so events removed from it disappear on the next sync. A repeating event whose rule can never produce a date is left out.
+
+**Replies and Classic Outlook:** quoted text keeps its colours, fonts, tables and images, but positioned or overlapping layout is flattened, and a very wide quote scrolls inside its own block. A Classic Outlook message too large to show says so and can be opened in Outlook.
