@@ -42,6 +42,7 @@ import type {
 } from '../../shared/types'
 import { cleanSnippet, repairMojibake } from '../../shared/html-entities'
 import { dedupeThreadMessages, type ThreadLookup } from '../mail/threading'
+import { cleanEmailAddress } from '../../../packages/shared/src/classifier'
 
 // Counts distinct messages in a thread by normalized RFC Message-ID header so
 // duplicate folder copies (e.g. a self-sent email present in both Sent and Inbox)
@@ -2004,6 +2005,16 @@ export class GlassmailDB {
       }
     }
 
+    // Every provider stores mail through here, so participants are cleaned once for every view,
+    // the phone, AI prompts and the MCP server: no name or address keeps a character that can
+    // reorder or hide the text beside it, and an internationalised domain is kept in its xn-- form
+    msg = {
+      ...msg,
+      from: cleanEmailAddress(msg.from),
+      to: (msg.to || []).map(cleanEmailAddress),
+      cc: (msg.cc || []).map(cleanEmailAddress),
+      bcc: (msg.bcc || []).map(cleanEmailAddress)
+    }
     const cleanedSnippet = cleanSnippet(msg.snippet || '')
     const cleanedSubject = repairMojibake(msg.subject || '') || '(No subject)'
     this.db
