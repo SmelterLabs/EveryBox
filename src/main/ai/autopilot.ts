@@ -222,11 +222,20 @@ export async function runAutopilotPass(
     const rules = db.listAutopilotRules().filter((r) => r.enabled)
     const knownSenders = db.getKnownCorrespondentEmails()
     let movesLeft = 20
+    // A rule is done with a thread only for the received messages it held at the time: when new mail joins the
+    // thread (a second copy of a mailing, a follow-up), the rule runs on it again.
+    const inboundKeysByThread = new Map<string, string[]>()
+    if (processedRuleThreads.size > 20_000) processedRuleThreads.clear()
     for (const rule of rules) {
       let ruleMatched = 0
       for (const t of inboxThreads) {
-        const key = `${rule.id}:${t.id}`
-        if (processedRuleThreads.has(key) || db.hasAutopilotProcessed(rule.id, t.id)) {
+        let messageKeys = inboundKeysByThread.get(t.id)
+        if (!messageKeys) {
+          messageKeys = db.getThreadInboundMessageKeys(t.id)
+          inboundKeysByThread.set(t.id, messageKeys)
+        }
+        const key = `${rule.id}:${t.id}:${messageKeys.join(' ')}`
+        if (processedRuleThreads.has(key) || db.hasAutopilotProcessed(rule.id, t.id, messageKeys)) {
           processedRuleThreads.add(key)
           continue
         }
@@ -253,17 +262,20 @@ export async function runAutopilotPass(
         let actionType: string | undefined
         let undoAction: 'restoreInbox' | 'markUnread' | 'unstar' | null = null
 
-        const buildMutationSnapshot = (): ThreadMutationSnapshot | undefined => {
+        // alreadyIn: messages already in the folder the thread is moving to are left where they are. On the
+        // mail server, "move to Trash" for a message that is in Trash would delete it for good.
+        const buildMutationSnapshot = (alreadyIn?: 'archive' | 'trash'): ThreadMutationSnapshot | undefined => {
           if (!syncManager) return undefined
           const detail = db.getThreadDetail(t.id)
           if (!detail) return undefined
+          const messages = alreadyIn ? detail.messages.filter((m) => m.folderRole !== alreadyIn) : detail.messages
           return {
             threadId: detail.id,
             accountId: detail.accountId,
             folderRole: detail.folderRole,
             folderName: detail.folderName,
-            messageRemoteIds: detail.messages.map((m) => m.remoteId),
-            messageFolders: detail.messages.map((m) => ({
+            messageRemoteIds: messages.map((m) => m.remoteId),
+            messageFolders: messages.map((m) => ({
               id: m.id,
               remoteId: m.remoteId,
               folderRole: m.folderRole,
@@ -274,7 +286,7 @@ export async function runAutopilotPass(
 
         for (const act of actions) {
           if (act.type === 'archive') {
-            const snap = buildMutationSnapshot()
+            const snap = buildMutationSnapshot('archive')
             db.moveThreads([t.id], 'archive', 'Archive')
             if (syncManager) {
               void syncManager.syncThreadMutationToRemote([t.id], 'archive', 'archive', snap ? [snap] : undefined)
@@ -283,7 +295,7 @@ export async function runAutopilotPass(
             actionType = 'archive'
             undoAction = 'restoreInbox'
           } else if (act.type === 'trash') {
-            const snap = buildMutationSnapshot()
+            const snap = buildMutationSnapshot('trash')
             db.moveThreads([t.id], 'trash', 'Trash')
             if (syncManager) {
               void syncManager.syncThreadMutationToRemote([t.id], 'trash', 'trash', snap ? [snap] : undefined)
@@ -367,17 +379,20 @@ export async function runAutopilotPass(
         }
 
         if (summaries.length > 0) {
-          db.addAutopilotLog({
-            id: randomUUID(),
-            ruleId: rule.id,
-            ruleName: rule.name,
-            threadId: t.id,
-            threadSubject: t.subject,
-            actionSummary: summaries.join(' · '),
-            actionType,
-            undoAction,
-            createdAt: Date.now()
-          })
+          db.addAutopilotLog(
+            {
+              id: randomUUID(),
+              ruleId: rule.id,
+              ruleName: rule.name,
+              threadId: t.id,
+              threadSubject: t.subject,
+              actionSummary: summaries.join(' · '),
+              actionType,
+              undoAction,
+              createdAt: Date.now()
+            },
+            messageKeys
+          )
           ruleMatched++
           actionsTaken++
         }
