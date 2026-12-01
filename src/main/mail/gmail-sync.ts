@@ -14,6 +14,7 @@ import {
   stripTrackingPixels
 } from './classifier'
 import { isGmailNotFoundError } from './gmail-rate-limit'
+import { isFromDomainVerified } from './sender-verification'
 
 const FETCH_CHUNK_SIZE = 3
 const MAX_HISTORY_PAGES = 5
@@ -627,7 +628,8 @@ async function fetchAndUpsertGmailMessages(
           scamWarning,
           unsubscribeUrl: unsub.url,
           unsubscribeMailto: unsub.mailto,
-          calendarInvite
+          calendarInvite,
+          senderVerified: isFromDomainVerified(headers.filter((x) => x.name?.toLowerCase() === 'authentication-results').map((x) => x.value || ''), from.email)
         }
 
         onMessage?.(msg, Number(data.internalDate || 0))

@@ -15,6 +15,7 @@ import {
   stripTrackingPixels
 } from './classifier'
 import { resolveImapThread } from './threading'
+import { isFromDomainVerified } from './sender-verification'
 
 function mapImapRole(specialUse?: string, name?: string): Folder['role'] {
   const su = (specialUse || '').toLowerCase()
@@ -411,7 +412,8 @@ export async function syncImapAccount(
                   scamWarning: detectScamWarning(from, subject),
                   unsubscribeUrl: unsub.url,
                   unsubscribeMailto: unsub.mailto,
-                  calendarInvite: icsRaw ? parseIcsInvite(icsRaw, account.email) : undefined
+                  calendarInvite: icsRaw ? parseIcsInvite(icsRaw, account.email) : undefined,
+                  senderVerified: isFromDomainVerified(parsed.headerLines.filter((l) => l.key === 'authentication-results').map((l) => l.line.slice(l.line.indexOf(':') + 1)), from.email)
                 }
 
                 db.upsertMessageAndThread(message, remoteThreadId)

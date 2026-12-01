@@ -1663,7 +1663,7 @@ export const OutlookClassicShell: React.FC<{
 
                             <EmailHtmlBody
                               html={m.bodyHtml || plainTextToSafeHtml(m.bodyText)}
-                              sender={m.from.email}
+                              message={m}
                               scale={readerBodyScale}
                               fontFamily='"Segoe UI", Calibri, -apple-system, sans-serif'
                             />

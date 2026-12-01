@@ -323,7 +323,8 @@ export class GlassmailDB {
         scam_warning TEXT,
         unsubscribe_url TEXT,
         unsubscribe_mailto TEXT,
-        calendar_invite_json TEXT
+        calendar_invite_json TEXT,
+        sender_verified INTEGER DEFAULT 0
       );
 
       CREATE INDEX IF NOT EXISTS idx_messages_thread_date ON messages(thread_id, date ASC);
@@ -571,6 +572,11 @@ export class GlassmailDB {
     // Safe additive schema migrations for existing user databases
     try {
       this.db.exec(`ALTER TABLE contacts ADD COLUMN dismissed INTEGER NOT NULL DEFAULT 0`)
+    } catch {
+      // Column already exists
+    }
+    try {
+      this.db.exec(`ALTER TABLE messages ADD COLUMN sender_verified INTEGER DEFAULT 0`)
     } catch {
       // Column already exists
     }
@@ -2069,8 +2075,8 @@ export class GlassmailDB {
           body_text, body_html, date, is_read, is_starred, is_draft, is_sent,
           folder_role, folder_name, labels_json, category, has_attachments,
           sign_in_code, trackers_blocked, scam_warning, unsubscribe_url,
-          unsubscribe_mailto, calendar_invite_json
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          unsubscribe_mailto, calendar_invite_json, sender_verified
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
           date = excluded.date,
           snippet = excluded.snippet,
@@ -2111,7 +2117,8 @@ export class GlassmailDB {
         msg.scamWarning ?? null,
         msg.unsubscribeUrl ?? null,
         msg.unsubscribeMailto ?? null,
-        msg.calendarInvite ? JSON.stringify(msg.calendarInvite) : null
+        msg.calendarInvite ? JSON.stringify(msg.calendarInvite) : null,
+        msg.senderVerified ? 1 : 0
       )
 
     for (const att of msg.attachments || []) {
@@ -2653,6 +2660,7 @@ export class GlassmailDB {
         scamWarning: m.scam_warning ? String(m.scam_warning) : undefined,
         unsubscribeUrl: m.unsubscribe_url ? String(m.unsubscribe_url) : undefined,
         unsubscribeMailto: m.unsubscribe_mailto ? String(m.unsubscribe_mailto) : undefined,
+        senderVerified: Boolean(m.sender_verified),
         calendarInvite: m.calendar_invite_json
           ? this.enrichCalendarInvite(
               String(m.account_id),
