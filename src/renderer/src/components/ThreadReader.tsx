@@ -45,6 +45,7 @@ import { AttachmentBar } from './AttachmentBar'
 import { buildReplyComposerState } from '../utils/replyHelper'
 import type { EmailAddress, Message, ThreadAISummary, ThreadPreDraft } from '../../../shared/types'
 import { meetingLinkHost } from './calendar/eventUtils'
+import { stripHiddenCharacters } from '../../../../packages/shared/src/classifier'
 
 function formatImplicitEventTime(startIso: string, endIso?: string): string {
   const start = new Date(startIso)
@@ -1321,7 +1322,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
                                 <span
                                   onContextMenu={(e) => openAddressMenu(e, r)}
                                   className="cursor-context-menu rounded px-0.5 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                                  title={`${r.name ? `${r.name} <${r.email}>` : r.email} · Right-click for options`}
+                                  title={`${stripHiddenCharacters(r.name ? `${r.name} <${r.email}>` : r.email)} · Right-click for options`}
                                 >
                                   <bdi>{r.name || r.email}</bdi>
                                 </span>
@@ -1340,7 +1341,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
                                 <span
                                   onContextMenu={(e) => openAddressMenu(e, r)}
                                   className="cursor-context-menu rounded px-0.5 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                                  title={`${r.name ? `${r.name} <${r.email}>` : r.email} · Right-click for options`}
+                                  title={`${stripHiddenCharacters(r.name ? `${r.name} <${r.email}>` : r.email)} · Right-click for options`}
                                 >
                                   <bdi>{r.name || r.email}</bdi>
                                 </span>
@@ -1357,7 +1358,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
                                 <span
                                   onContextMenu={(e) => openAddressMenu(e, r)}
                                   className="cursor-context-menu rounded px-0.5 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                                  title={`${r.name ? `${r.name} <${r.email}>` : r.email} · Right-click for options`}
+                                  title={`${stripHiddenCharacters(r.name ? `${r.name} <${r.email}>` : r.email)} · Right-click for options`}
                                 >
                                   <bdi>{r.name || r.email}</bdi>
                                 </span>

@@ -1,11 +1,13 @@
 import * as Crypto from 'expo-crypto'
 import * as SQLite from 'expo-sqlite'
-import type {
-  Account,
-  AccountIconId,
-  AccountRowStyle,
-  CalendarEvent,
-  ThemeId
+import {
+  cleanEmailAddress,
+  stripHiddenCharacters,
+  type Account,
+  type AccountIconId,
+  type AccountRowStyle,
+  type CalendarEvent,
+  type ThemeId
 } from '@everybox/shared'
 import type { MobileCalendarItem, MobileThreadItem } from '../data/demoData'
 import { getSecret, setSecret } from '../../modules/everybox-mail-native/src'
@@ -684,6 +686,8 @@ export function upsertSyncedThreadsAndMessages(
   const db = getMobileDb()
   db.withTransactionSync(() => {
     for (const t of threads) {
+      // Sender-written names and addresses lose characters that reorder or hide the text beside them
+      const latestFrom = cleanEmailAddress({ name: t.latestFromName, email: t.latestFromEmail })
       db.runSync(
         `INSERT INTO threads (
           id, account_id, subject, snippet, latest_from_name, latest_from_email,
@@ -710,8 +714,8 @@ export function upsertSyncedThreadsAndMessages(
           t.accountId,
           t.subject,
           t.snippet,
-          t.latestFromName,
-          t.latestFromEmail,
+          latestFrom.name,
+          latestFrom.email,
           t.lastMessageAt,
           t.messageCount,
           t.isRead ? 1 : 0,
@@ -727,6 +731,7 @@ export function upsertSyncedThreadsAndMessages(
     }
 
     for (const m of messages) {
+      const from = cleanEmailAddress({ name: m.fromName, email: m.fromEmail })
       db.runSync(
         `INSERT INTO messages (
           id, thread_id, account_id, remote_uid, remote_id, remote_folder, message_id_header,
@@ -752,9 +757,9 @@ export function upsertSyncedThreadsAndMessages(
           m.remoteId ?? '',
           m.remoteFolder,
           m.messageIdHeader,
-          m.fromName,
-          m.fromEmail,
-          m.toLabel,
+          from.name,
+          from.email,
+          stripHiddenCharacters(m.toLabel),
           m.subject,
           m.snippet,
           m.bodyText,

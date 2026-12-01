@@ -28,6 +28,8 @@ export interface CompanionRequest {
   secret: string
   path: string
   body: Record<string, unknown>
+  /** When the phone sealed it (its clock, within the slack of ours) */
+  ts: number
 }
 
 export interface CompanionReply {
@@ -151,7 +153,7 @@ export function openCompanionRequest(
   const inner = open(secret, 'request', `request:${deviceId ?? 'pair'}`, raw.n, raw.c)
   if (!isRecord(inner) || typeof inner.path !== 'string' || typeof inner.ts !== 'number') return null
   if (Math.abs(now - inner.ts) > COMPANION_CLOCK_SLACK_MS) return null
-  return { deviceId, nonce: raw.n, secret, path: inner.path, body: isRecord(inner.body) ? inner.body : {} }
+  return { deviceId, nonce: raw.n, secret, path: inner.path, body: isRecord(inner.body) ? inner.body : {}, ts: inner.ts }
 }
 
 export function sealCompanionReply(secret: string, requestNonce: string, reply: CompanionReply, random: RandomBytes): CompanionEnvelope {
