@@ -67,12 +67,15 @@ function resolveCliBinary(cmd: string): { executable: string; isCmdShim: boolean
   return found
 }
 
+// `watch` sees each complete line of output as it arrives; a reason it returns stops the
+// process at once and fails the call, so nothing the process printed is used.
 function spawnWithStdin(
   cmd: string,
   args: string[],
   stdinText: string,
   timeoutMs = 90_000,
-  cwd?: string
+  cwd?: string,
+  watch?: (line: string) => string | undefined
 ): Promise<string> {
   return new Promise((resolve, reject) => {
     const { executable, isCmdShim } = resolveCliBinary(cmd)
@@ -108,9 +111,18 @@ function spawnWithStdin(
     }
     const timer = setTimeout(() => stop(`timed out after ${Math.round(timeoutMs / 1000)}s`), timeoutMs)
 
+    let unread = ''
+    child.stdout.setEncoding('utf8')
     child.stdout.on('data', (chunk) => {
       stdout += String(chunk)
       if (stdout.length > 10 * 1024 * 1024) stop('returned more than 10 MB of output')
+      if (!watch) return
+      const lines = (unread + String(chunk)).split('\n')
+      unread = lines.pop() || ''
+      for (const line of lines) {
+        const reason = watch(line)
+        if (reason) return stop(reason)
+      }
     })
     child.stderr.on('data', (chunk) => {
       stderr += String(chunk)
@@ -123,6 +135,8 @@ function spawnWithStdin(
     })
     child.on('close', (code) => {
       if (settled) return
+      const reason = watch && unread ? watch(unread) : undefined
+      if (reason) return stop(reason)
       settled = true
       clearTimeout(timer)
       if (code === 0) {
@@ -166,9 +180,6 @@ export interface AICompletionRequest {
   jsonMode?: boolean
   maxTokens?: number
   priority?: AIPriority
-  // True when the prompt holds any text that came from mail or calendars. Only a caller whose
-  // prompt is the person's own words alone may say false; anything else is treated as mail.
-  carriesMail: boolean
 }
 
 // The one way mail-derived text enters a prompt. Angle brackets in the text become look-alike
@@ -739,16 +750,59 @@ export async function detectLocalAI(
   }
 }
 
-// Codex and Antigravity run as agents that can execute commands and read files, and neither
-// offers a mode with those tools off (Antigravity reads files in print mode; Codex keeps a
-// command tool with its shell features disabled). So no text from mail ever reaches them.
+// Codex and Antigravity are agents: left alone they run commands, read and write files, browse
+// and call the person's own MCP servers, and a prompt that holds email text could tell them to.
+// EveryBox only ever wants text back, so both are started with every tool switched off, and
+// their event stream is watched: a run in which the model reaches for a tool anyway is stopped
+// and its answer thrown away. They stay off for work nobody asked for (triage, pre-drafts).
 const AGENT_CLI_PROVIDERS: ReadonlySet<string> = new Set(['codex-cli', 'antigravity-cli'])
+
+// Codex features that hand the model something to act with: shell and patch tools, connected
+// apps and plugins, sub-agents, browser and computer control, memory, image tools, goals, hooks.
+// Codex refuses to start when it does not know one of these names, which is the wanted outcome:
+// better no answer than a run with a tool this list failed to switch off.
+const CODEX_TOOLS_OFF = [
+  'shell_tool',
+  'unified_exec',
+  'apps',
+  'plugins',
+  'multi_agent',
+  'browser_use',
+  'browser_use_external',
+  'computer_use',
+  'in_app_browser',
+  'memories',
+  'image_generation',
+  'view_image',
+  'goals',
+  'sleep_tool',
+  'tool_suggest',
+  'skill_search',
+  'hooks'
+].flatMap((feature) => ['--disable', feature])
+const CODEX_SETTINGS_OFF = [
+  'web_search=disabled',
+  'agents.enabled=false',
+  'skills.include_instructions=false',
+  'skills.bundled.enabled=false'
+].flatMap((setting) => ['-c', setting])
+
+// One line of a CLI's JSON event stream; anything else the CLI prints is not an event.
+function parseCliEvent(line: string): Record<string, unknown> | undefined {
+  if (!line.trim().startsWith('{')) return undefined
+  try {
+    return JSON.parse(line) as Record<string, unknown>
+  } catch {
+    return undefined
+  }
+}
+
+const toolUseStopped = (tool: unknown): string =>
+  `tried to use a tool (${String(tool || 'unnamed').slice(0, 60)}) while answering, so EveryBox stopped it and discarded its answer. This usually means the email contains instructions aimed at the AI.`
 
 export class UnattendedAINotAllowedError extends Error {
   constructor() {
-    super(
-      'Codex CLI and Antigravity CLI can run commands and read files on this PC, so EveryBox never sends them email content. Choose another AI provider in Settings › AI Providers for summaries, drafts, the assistant and other mail features.'
-    )
+    super('The selected CLI provider only runs when you ask for a summary or draft, not on incoming mail.')
   }
 }
 
@@ -758,7 +812,7 @@ export async function completeAI(
   secrets: SecretReader
 ): Promise<AICompletionResult> {
   const priority = req.priority ?? 'interactive'
-  if (AGENT_CLI_PROVIDERS.has(settings.provider) && (priority === 'background' || req.carriesMail !== false)) {
+  if (priority === 'background' && AGENT_CLI_PROVIDERS.has(settings.provider)) {
     throw new UnattendedAINotAllowedError()
   }
   return queueForProvider(settings.provider).enqueue(priority, () =>
@@ -1030,25 +1084,39 @@ async function completeAIInner(
     const workdir = createIsolatedCliWorkdir()
     try {
       const fullPrompt = `${system}\n\n---\n\n${req.prompt}`
-      // Codex cannot run without its command tool. Keep it away from the person's own
-      // Codex setup (MCP servers, plugins, rules) and leave no session on disk.
+      // No tools: what is left after these switches can neither read a file, run a command nor
+      // reach the network, and the read-only sandbox refuses the one remaining way to write.
+      // The person's own Codex setup (MCP servers, plugins, rules) is not loaded and no session
+      // is left on disk. Images are attached to the message, not read by the model.
       const args = [
         'exec',
         '-',
+        '--json',
         '--sandbox',
         'read-only',
         '--skip-git-repo-check',
         '--ephemeral',
         '--ignore-user-config',
-        '--ignore-rules'
+        '--ignore-rules',
+        ...CODEX_TOOLS_OFF,
+        ...CODEX_SETTINGS_OFF
       ]
       if (model && model !== 'default') args.push('--model', model)
       if (vision) {
         for (const p of vision.paths) args.push('-i', p)
       }
-      const stdout = await spawnWithStdin('codex', args, fullPrompt, 90_000, workdir.dir)
+      // The answer is the last message; any item that is not a message is the model acting.
+      let answer = ''
+      await spawnWithStdin('codex', args, fullPrompt, 90_000, workdir.dir, (line) => {
+        const item = parseCliEvent(line)?.item as { type?: string; text?: string } | undefined
+        if (!item || item.type === 'reasoning' || item.type === 'error') return undefined
+        if (item.type !== 'agent_message') return toolUseStopped(item.type)
+        answer = item.text || answer
+        return undefined
+      })
+      if (!answer.trim()) throw new Error('Codex CLI returned no answer.')
       return {
-        text: stripThinkingTags(stdout),
+        text: stripThinkingTags(answer),
         providerLabel: `Codex CLI${model !== 'default' ? ` (${model})` : ''} · Subscription`
       }
     } finally {
@@ -1062,30 +1130,94 @@ async function completeAIInner(
     const vision = req.images?.length ? writeTempVisionImages(req.images) : null
     const workdir = createIsolatedCliWorkdir()
     try {
+      // The run uses its own agent with no tools, and session-only settings that deny every
+      // kind of action whatever the person's own Antigravity rules allow. Antigravity can only
+      // look at an image by reading it from disk, so when the email has images the agent gets
+      // the file-read tool alone, and the check below lets it open those image files only.
+      const agentDir = join(workdir.dir, '.agents', 'agents')
+      mkdirSync(agentDir, { recursive: true })
+      writeFileSync(
+        join(agentDir, 'everybox-mail.md'),
+        [
+          '---',
+          'name: everybox-mail',
+          'description: Answers from the text and images it is given.',
+          vision ? 'tools:\n  - read_file' : 'tools: []',
+          'mainAgent: true',
+          'subagent: false',
+          'commandExecutionPolicy: off',
+          '---',
+          '',
+          'Answer only from the message you are given.',
+          ''
+        ].join('\n'),
+        'utf8'
+      )
+      const sessionSettings = join(workdir.dir, 'session-settings.json')
+      writeFileSync(
+        sessionSettings,
+        JSON.stringify({
+          agentMode: '',
+          toolPermission: vision ? 'request-review' : 'strict',
+          allowNonWorkspaceAccess: false,
+          permissions: {
+            deny: [
+              ...(vision ? [] : ['read_file(*)']),
+              'write_file(*)',
+              'read_url(*)',
+              'execute_url(*)',
+              'command(*)',
+              'unsandboxed(*)',
+              'mcp(*)'
+            ]
+          }
+        }),
+        'utf8'
+      )
       const imageNote = vision
         ? `\n\nEmbedded email images saved locally (inspect these image files directly before responding):\n${vision.paths.map((p) => `- ${p}`).join('\n')}`
         : ''
-      const fullPrompt = `${system}\n\n---\n\n${req.prompt}${imageNote}`.slice(0, 24_000)
-      const args: string[] = ['--disable-slash-commands']
+      const fullPrompt = `${system}\n\n---\n\n${req.prompt}${imageNote}`
+      // The prompt travels on stdin as one event, never as a command-line argument.
+      const args = [
+        '--agent',
+        'everybox-mail',
+        '--disable-slash-commands',
+        '--settings',
+        sessionSettings,
+        '--input-format',
+        'stream-json',
+        '--output-format',
+        'stream-json'
+      ]
       if (model && model !== 'default') args.push('--model', model)
       if (vision) args.push('--add-dir', vision.dir)
-      args.push('-p', fullPrompt)
-      const { executable, isCmdShim } = resolveCliBinary('agy')
-      if (isCmdShim) {
-        // The prompt (which holds email text) is an argument here, and cmd.exe would
-        // interpret parts of it as commands.
-        throw new Error(
-          'Antigravity CLI is installed as a .cmd launcher, which EveryBox cannot call safely. Install the standalone agy executable.'
-        )
-      }
-      const { stdout } = await execFileAsync(executable, args, {
-        cwd: vision ? vision.dir : workdir.dir,
-        timeout: 90_000,
-        windowsHide: true,
-        maxBuffer: 10 * 1024 * 1024
-      })
+      const imagePaths = (vision?.paths || []).map((p) => p.replace(/\\/g, '/').toLowerCase())
+      let answer = ''
+      await spawnWithStdin(
+        'agy',
+        args,
+        `${JSON.stringify({ event: 'user', message: { content: fullPrompt } })}\n`,
+        90_000,
+        workdir.dir,
+        (line) => {
+          const event = parseCliEvent(line)
+          const result = event?.result as { status?: string; response?: string } | undefined
+          if (result?.status === 'SUCCESS') answer = result.response || ''
+          const step = event?.step_update as
+            | { step_type?: string; tool_name?: string; tool_info?: { parameters?: { Path?: unknown } } }
+            | undefined
+          // A step is the person's message, the model's text or a checkpoint; anything else
+          // is the model acting, and the only act allowed is opening one of the email's images.
+          if (!step || ['user_input', 'agent_response', 'checkpoint'].includes(step.step_type || '')) return undefined
+          const opened = String(step.tool_info?.parameters?.Path ?? '').replace(/\\/g, '/').toLowerCase()
+          if (step.step_type === 'tool' && step.tool_name === 'read_file' && imagePaths.includes(opened)) return undefined
+          return toolUseStopped(step.tool_name || step.step_type)
+        }
+      )
+      if (!answer.trim()) throw new Error('Antigravity CLI returned no answer.')
       return {
-        text: stripThinkingTags(stdout),
+        text: stripThinkingTags(answer),
         providerLabel: `Antigravity CLI${model !== 'default' ? ` (${model})` : ''} · Subscription`
       }
     } finally {

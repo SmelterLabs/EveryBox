@@ -651,7 +651,6 @@ async function callLocalFastFallback(
       jsonMode: true,
       maxTokens: 384,
       priority: input.priority ?? 'background',
-      carriesMail: true,
       system: `You are EveryBox's fast email triage classifier. Evaluate the email and return STRICT JSON ONLY (no markdown, no <think> tags):
 {
   "bundle": one of "action" | "waiting" | "fyi" | "finance" | "shipping" | "newsletter" | "promo" | "cold_outreach" | "security",

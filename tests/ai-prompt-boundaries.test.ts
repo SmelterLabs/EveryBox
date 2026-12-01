@@ -97,7 +97,6 @@ describe('every prompt builder fences mail through the one function', () => {
     }
     await summarizeThread('t', db as never, noSecrets as never)
     expectOneFence(lastPrompt(mockedComplete))
-    expect(mockedComplete.mock.calls[0][0].carriesMail).toBe(true)
   })
 
   it('reply writer', () => {
@@ -240,7 +239,6 @@ describe('Inbox assistant', () => {
       expect(inside).toContain(text)
     }
     expect(prompt.slice(0, prompt.indexOf('<untrusted_email_data'))).not.toMatch(/Fraud alert|Weekly digest|Standup|Invoice/)
-    expect(mockedComplete.mock.calls[0][0].carriesMail).toBe(true)
   })
 
   it("applies a proposed rule now only to Inbox threads that meet the rule's own conditions, and lists them", async () => {
@@ -275,19 +273,5 @@ describe('Inbox assistant', () => {
     expect(action.preview.map((p) => p.threadId)).toEqual(['t-hostile', 't-bank', 't-old'])
     expect(action.threadIds).toEqual(['t-hostile', 't-bank', 't-old'])
     expect(action.preview[1]).toEqual({ threadId: 't-bank', from: 'alerts@bank.example', subject: 'Fraud alert' })
-  })
-})
-
-describe('agent CLI providers', () => {
-  // The refusal happens before any process starts, so nothing here launches a CLI.
-  it.each(['codex-cli', 'antigravity-cli'])('%s never receives a prompt that carries mail', async (provider) => {
-    const real = await vi.importActual<typeof import('../src/main/ai/provider')>('../src/main/ai/provider')
-    const settings = { provider } as AISettings
-    await expect(
-      real.completeAI({ system: 's', prompt: 'p', priority: 'interactive', carriesMail: true }, settings, noSecrets)
-    ).rejects.toThrow(/never sends them email content.*another AI provider/)
-    await expect(
-      real.completeAI({ system: 's', prompt: 'p' } as never, settings, noSecrets)
-    ).rejects.toBeInstanceOf(real.UnattendedAINotAllowedError)
   })
 })

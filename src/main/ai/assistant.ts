@@ -324,7 +324,6 @@ export async function askInboxAssistant(
       {
         jsonMode: true,
         maxTokens: 4096,
-        carriesMail: true,
         system: `You are EveryBox's native, action-capable email & calendar AI assistant.
 Use the EXACT SQL-computed counts, daily volume table, date-window matches, inbox threads, waiting-on-others threads, keyword matches, and calendar events to directly answer the user's question.
 When the user asks for counts or date-based questions, trust and report the exact SQL numbers provided (including per-account breakdowns when helpful). If a date phrase like "last Monday" could refer to two dates that are both provided in the Date Window section, give the primary answer clearly and mention the other date's exact count too.

@@ -29,8 +29,7 @@ Open the **Calendar** tab and click **Import / Export**:
 ## Private AI ($0 Extra API Cost)
 Open **Settings › AI** to choose your preferred engine:
 - **Ollama / LM Studio** (100% local on your PC)
-- **Claude CLI** (uses your existing subscription)
-- **Codex CLI / Antigravity CLI**: these can only turn your own words into an Autopilot rule. They cannot switch off their command and file tools, so EveryBox never sends them email text; summaries, drafts, the assistant and triage need another engine. Choosing one asks you to confirm.
+- **Claude CLI / Codex CLI / Antigravity CLI** (uses your existing subscription). EveryBox runs these tools with their command, file, web and app tools switched off, so an email cannot make them do anything on your PC. If one reaches for a tool anyway, EveryBox stops it and tells you instead of showing its answer; that usually means the email contains instructions aimed at the AI. Codex CLI and Antigravity CLI run when you ask for something (a summary, a draft, the AI Assistant), not on mail that just arrives.
 - Optional **Anthropic / Gemini / OpenAI** API keys
 
 For a local OpenAI-compatible server (llama.cpp, vLLM), click **Detect** or enter its address. EveryBox sends mail only to the address you saved; with no address saved, background AI does not run.
