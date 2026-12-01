@@ -2032,7 +2032,7 @@ export class GlassmailDB {
           is_read = CASE WHEN excluded.is_read = 0 THEN 0 ELSE threads.is_read END,
           is_starred = MAX(threads.is_starred, excluded.is_starred),
           has_attachments = MAX(threads.has_attachments, excluded.has_attachments),
-          sign_in_code = COALESCE(excluded.sign_in_code, threads.sign_in_code),
+          sign_in_code = CASE WHEN excluded.last_message_at >= threads.last_message_at THEN excluded.sign_in_code ELSE threads.sign_in_code END,
           trackers_blocked = MAX(threads.trackers_blocked, excluded.trackers_blocked),
           scam_warning = COALESCE(excluded.scam_warning, threads.scam_warning),
           unsubscribe_url = COALESCE(excluded.unsubscribe_url, threads.unsubscribe_url),
@@ -2674,16 +2674,29 @@ export class GlassmailDB {
   searchThreads(
     parsed: ParsedSearchQuery,
     accountIds?: string[],
-    includeTrashAndJunk = false
+    includeTrashAndJunk = false,
+    hiddenFolders?: string[]
   ): ThreadSummary[] {
     const where: string[] = []
     const params: (string | number)[] = []
+    // Agents pass the folders they may not see: sender and text matches then count only messages outside them
+    const folderList = (hiddenFolders || []).map(() => '?').join(',')
+    const visibleMessage = hiddenFolders?.length
+      ? `LOWER(m.folder_role) NOT IN (${folderList}) AND LOWER(COALESCE(m.folder_name, '')) NOT IN (${folderList})`
+      : '1'
+    const visibleParams = hiddenFolders?.length ? [...hiddenFolders, ...hiddenFolders] : []
 
     if (accountIds && accountIds.length > 0) {
       where.push(`t.account_id IN (${accountIds.map(() => '?').join(',')})`)
       params.push(...accountIds)
     }
-    if (parsed.from) {
+    if (parsed.from && hiddenFolders) {
+      where.push(
+        `EXISTS (SELECT 1 FROM messages m WHERE m.thread_id = t.id AND (LOWER(m.from_json) LIKE ? OR LOWER(m.to_json) LIKE ?) AND ${visibleMessage})`
+      )
+      const pat = `%${parsed.from.toLowerCase()}%`
+      params.push(pat, pat, ...visibleParams)
+    } else if (parsed.from) {
       where.push(`(LOWER(t.latest_from_json) LIKE ? OR LOWER(t.participants_json) LIKE ?)`)
       const pat = `%${parsed.from.toLowerCase()}%`
       params.push(pat, pat)
@@ -2721,8 +2734,10 @@ export class GlassmailDB {
         .map((w) => `"${w}"*`)
         .join(' AND ')
       if (ftsSafe) {
-        where.push(`t.id IN (SELECT thread_id FROM messages_fts WHERE messages_fts MATCH ?)`)
-        params.push(ftsSafe)
+        where.push(
+          `t.id IN (SELECT m.thread_id FROM messages_fts JOIN messages m ON m.id = messages_fts.message_id WHERE messages_fts MATCH ? AND ${visibleMessage})`
+        )
+        params.push(ftsSafe, ...visibleParams)
       }
     }
 
@@ -5095,6 +5110,14 @@ export class GlassmailDB {
       receivedCount: Number(r.received_count || 0),
       lastContactedAt: Number(r.last_contacted_at || 0)
     }))
+  }
+
+  hasDraftMessage(accountId: string, remoteId: string): boolean {
+    return Boolean(
+      this.db
+        .prepare("SELECT 1 FROM messages WHERE account_id = ? AND remote_id = ? AND folder_role = 'drafts'")
+        .get(accountId, remoteId)
+    )
   }
 
   /**
