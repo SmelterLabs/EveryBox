@@ -1,16 +1,34 @@
 import ICAL from 'ical.js'
 import { decodeHtmlEntities } from '../../shared/html-entities'
+import { walkHtml } from '../../shared/html-text'
 import type { CalendarEvent } from '../../shared/types'
 
 const MEETING_URL_REGEX =
   /https?:\/\/(?:(?:[\w-]+\.)*zoom\.us\/(?:j|w|s|my)\/[^\s<>"']+|meet\.google\.com\/[a-z0-9-]+(?:[^\s<>"']*)?|teams\.microsoft\.com\/l\/meetup-join\/[^\s<>"']+|teams\.live\.com\/meet\/[^\s<>"']+|aka\.ms\/JoinTeamsMeeting[^\s<>"']*|(?:[\w-]+\.)*webex\.com\/(?:meet|join|[\w.-]+\/j\.php)[^\s<>"']*|(?:[\w-]+\.)*webex\.com\/[^\s<>"']+|(?:global\.)?gotomeeting\.com\/join\/[^\s<>"']+|meet\.goto\.com\/[^\s<>"']+|whereby\.com\/[^\s<>"']+|bluejeans\.com\/[^\s<>"']+|chime\.aws\/[^\s<>"']+|meet\.jit\.si\/[^\s<>"']+|meetings\.ringcentral\.com\/j\/[^\s<>"']+|app\.gather\.town\/app\/[^\s<>"']+|cal\.com\/video\/[^\s<>"']+|hangouts\.google\.com\/[^\s<>"']+)/i
 
-const HTML_TAG_REGEX = /<(?:a|p|div|br|span|ul|ol|li|b|strong|i|em|h[1-6]|table|tr|td|html|body)\b[^>]*>/i
+// `[^<>]` keeps each try inside one tag, so the scan stays linear on unclosed tags
+const HTML_TAG_REGEX = /<(?:a|p|div|br|span|ul|ol|li|b|strong|i|em|h[1-6]|table|tr|td|html|body)\b[^<>]*>/i
 
+// Invite and feed values are cut to these lengths where they are read, so nothing after them
+// runs on more than this much text (real links are well under 2 KB, real descriptions a few KB)
+const MAX_URL_CHARS = 4096
+const MAX_DESCRIPTION_CHARS = 64 * 1024
+const MAX_TITLE_CHARS = 1024
+const MAX_LOCATION_CHARS = 4096
+const MAX_NAME_CHARS = 512
+const MAX_ATTENDEES = 500
+const MAX_ATTACHMENTS = 50
+
+// A value longer than MAX_URL_CHARS is not a link and comes back empty
 export function cleanExtractedUrl(raw: string): string {
+  if (raw.length > MAX_URL_CHARS) return ''
   let url = decodeHtmlEntities(raw).trim()
-  // Strip wrapping angle brackets and trailing sentence punctuation
-  url = url.replace(/^[<("']+/, '').replace(/[>.,;!?'"\])]+$/, '')
+  // Strip wrapping angle brackets, then trailing sentence punctuation with a backward walk
+  // (an end-anchored pattern would rescan a long punctuation run from every position)
+  url = url.replace(/^[<("']+/, '')
+  let end = url.length
+  while (end > 0 && '>.,;!?\'"])'.includes(url[end - 1])) end -= 1
+  url = url.slice(0, end)
   // Balance unmatched closing parens if any remain
   while (url.endsWith(')') && (url.match(/\(/g)?.length || 0) < (url.match(/\)/g)?.length || 0)) {
     url = url.slice(0, -1)
@@ -18,17 +36,22 @@ export function cleanExtractedUrl(raw: string): string {
   return url
 }
 
+const hrefOf = (rawTag: string): string => {
+  const m = rawTag.match(/\bhref\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))/i)
+  return cleanExtractedUrl(m?.[1] || m?.[2] || m?.[3] || '')
+}
+
 export function extractHrefUrls(html: string): string[] {
   if (!html) return []
   const urls: string[] = []
-  const regex = /<a\b[^>]*\bhref\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))/gi
-  let match: RegExpExecArray | null
-  while ((match = regex.exec(html)) !== null) {
-    const candidate = cleanExtractedUrl(match[1] || match[2] || match[3] || '')
-    if (/^https?:\/\//i.test(candidate)) {
-      urls.push(candidate)
+  walkHtml(html, {
+    text: () => {},
+    tag: (name, raw) => {
+      if (name !== 'a') return
+      const candidate = hrefOf(raw)
+      if (/^https?:\/\//i.test(candidate)) urls.push(candidate)
     }
-  }
+  })
   return urls
 }
 
@@ -56,46 +79,63 @@ export function looksLikeHtml(value?: string): boolean {
 /**
  * Convert HTML event descriptions into readable plain text while preserving every
  * `<a href="https://...">label</a>` URL so plain-text renderers never lose clickable links.
+ * One linear walk over the markup, so hostile descriptions cost no more than their length.
  */
 export function htmlToPlainTextWithLinks(html: string): string {
   if (!html) return ''
-  let s = html
-    .replace(/<style[\s\S]*?<\/style>/gi, '')
-    .replace(/<script[\s\S]*?<\/script>/gi, '')
-    .replace(/<head[\s\S]*?<\/head>/gi, '')
-
-  // Preserve anchor href URLs alongside their visible label
-  s = s.replace(
-    /<a\b[^>]*\bhref\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))[^>]*>([\s\S]*?)<\/a>/gi,
-    (_full, d1, d2, d3, inner) => {
-      const href = cleanExtractedUrl(d1 || d2 || d3 || '')
-      const label = decodeHtmlEntities(String(inner || '').replace(/<[^>]+>/g, ''))
-        .replace(/\s+/g, ' ')
-        .trim()
-      if (!/^https?:\/\//i.test(href)) {
-        return label || ''
-      }
-      if (!label) return href
-      // Avoid duplicating URL if label is already the URL (or a prefix of it)
-      const normLabel = label.replace(/\/$/, '').toLowerCase()
-      const normHref = href.replace(/\/$/, '').toLowerCase()
-      if (normLabel === normHref || normHref.includes(normLabel) || normLabel.includes(normHref)) {
-        return href
-      }
-      return `${label} (${href})`
+  let out = ''
+  // Set inside the walk callbacks, so it is typed by assertion rather than narrowed to null
+  let link = null as { href: string; label: string } | null
+  const endLink = () => {
+    if (!link) return
+    const { href } = link
+    const label = decodeHtmlEntities(link.label).replace(/\s+/g, ' ').trim()
+    link = null
+    if (!/^https?:\/\//i.test(href)) {
+      out += label
+      return
     }
-  )
+    // Avoid duplicating URL if label is already the URL (or a prefix of it)
+    const normLabel = label.replace(/\/$/, '').toLowerCase()
+    const normHref = href.replace(/\/$/, '').toLowerCase()
+    if (!label || normLabel === normHref || normHref.includes(normLabel) || normLabel.includes(normHref)) {
+      out += href
+    } else {
+      out += `${label} (${href})`
+    }
+  }
+  walkHtml(html, {
+    text: (text) => {
+      if (link) link.label += text
+      else out += text
+    },
+    tag: (name, raw) => {
+      if (name === 'a' && /\bhref\s*=/i.test(raw)) {
+        // An anchor left open is shown as its plain label, as an unmatched one always was
+        if (link) out += link.label
+        link = { href: hrefOf(raw), label: '' }
+      } else if (name === '/a') {
+        endLink()
+      } else if (link) {
+        // Markup inside a link label is dropped
+      } else if (name === 'br') {
+        out += '\n'
+      } else if (/^\/(?:p|div|tr|li|h[1-6]|blockquote)$/.test(name)) {
+        out += '\n'
+      } else if (name === 'li') {
+        out += '• '
+      } else if (name === 'hr') {
+        out += '\n---\n'
+      }
+    }
+  })
+  if (link) out += link.label
 
-  s = s
-    .replace(/<br\s*\/?>/gi, '\n')
-    .replace(/<\/(?:p|div|tr|li|h[1-6]|blockquote)>/gi, '\n')
-    .replace(/<li\b[^>]*>/gi, '• ')
-    .replace(/<hr\b[^>]*>/gi, '\n---\n')
-    .replace(/<[^>]+>/g, '')
-
-  return decodeHtmlEntities(s)
+  return decodeHtmlEntities(out)
     .replace(/\r\n/g, '\n')
-    .replace(/[ \t]+\n/g, '\n')
+    .split('\n')
+    .map((line) => line.trimEnd())
+    .join('\n')
     .replace(/\n{3,}/g, '\n\n')
     .trim()
 }
@@ -207,15 +247,18 @@ export function extractIcsVEventDetails(vevent: ICAL.Component): ParsedIcsVEvent
 
   // Description + X-ALT-DESC (HTML)
   const altDescProp = vevent.getFirstProperty('x-alt-desc')
-  const rawAltDesc = altDescProp ? String(altDescProp.getFirstValue() || '') : undefined
-  const { description, descriptionHtml } = normalizeEventDescription(ev.description || '', rawAltDesc)
+  const rawAltDesc = altDescProp ? String(altDescProp.getFirstValue() || '').slice(0, MAX_DESCRIPTION_CHARS) : undefined
+  const { description, descriptionHtml } = normalizeEventDescription(
+    (ev.description || '').slice(0, MAX_DESCRIPTION_CHARS),
+    rawAltDesc
+  )
 
   // Organizer
   const orgProp = vevent.getFirstProperty('organizer')
   let organizer: { name?: string; email: string } | undefined
   if (orgProp) {
-    const orgEmail = stripMailto(String(orgProp.getFirstValue() || ''))
-    const orgCn = orgProp.getParameter('cn') ? String(orgProp.getParameter('cn')).trim() : undefined
+    const orgEmail = stripMailto(String(orgProp.getFirstValue() || '').slice(0, MAX_NAME_CHARS))
+    const orgCn = orgProp.getParameter('cn') ? String(orgProp.getParameter('cn')).slice(0, MAX_NAME_CHARS).trim() : undefined
     if (orgEmail || orgCn) {
       organizer = { name: orgCn || undefined, email: orgEmail }
     }
@@ -225,8 +268,9 @@ export function extractIcsVEventDetails(vevent: ICAL.Component): ParsedIcsVEvent
   const attendees: CalendarEvent['attendees'] = []
   const seenEmails = new Set<string>()
   for (const prop of vevent.getAllProperties('attendee')) {
-    const email = stripMailto(String(prop.getFirstValue() || ''))
-    const cn = prop.getParameter('cn') ? String(prop.getParameter('cn')).trim() : undefined
+    if (attendees.length >= MAX_ATTENDEES) break
+    const email = stripMailto(String(prop.getFirstValue() || '').slice(0, MAX_NAME_CHARS))
+    const cn = prop.getParameter('cn') ? String(prop.getParameter('cn')).slice(0, MAX_NAME_CHARS).trim() : undefined
     if (!email && !cn) continue
     const key = (email || cn || '').toLowerCase()
     if (seenEmails.has(key)) continue
@@ -249,15 +293,16 @@ export function extractIcsVEventDetails(vevent: ICAL.Component): ParsedIcsVEvent
   const attachments: NonNullable<CalendarEvent['attachments']> = []
   const seenAttUrls = new Set<string>()
   for (const prop of vevent.getAllProperties('attach')) {
+    if (attachments.length >= MAX_ATTACHMENTS) break
     const val = cleanExtractedUrl(String(prop.getFirstValue() || ''))
     if (!/^https?:\/\//i.test(val) || seenAttUrls.has(val)) continue
     seenAttUrls.add(val)
     const filenameParam = prop.getParameter('filename') || prop.getParameter('x-filename')
     const fmtType = prop.getParameter('fmttype')
     attachments.push({
-      title: filenameParam ? String(filenameParam) : filenameFromUrl(val),
+      title: (filenameParam ? String(filenameParam) : filenameFromUrl(val)).slice(0, MAX_NAME_CHARS),
       fileUrl: val,
-      mimeType: fmtType ? String(fmtType) : undefined
+      mimeType: fmtType ? String(fmtType).slice(0, MAX_NAME_CHARS) : undefined
     })
   }
 
@@ -281,7 +326,7 @@ export function extractIcsVEventDetails(vevent: ICAL.Component): ParsedIcsVEvent
   }
   const urlProp = readUrlProp('url')
 
-  const location = (ev.location || '').trim()
+  const location = (ev.location || '').slice(0, MAX_LOCATION_CHARS).trim()
   const meetingUrl =
     teamsProp ||
     googleConfProp ||
@@ -302,7 +347,7 @@ export function extractIcsVEventDetails(vevent: ICAL.Component): ParsedIcsVEvent
 
   return {
     uid,
-    title: (ev.summary || '').trim() || '(No title)',
+    title: (ev.summary || '').slice(0, MAX_TITLE_CHARS).trim() || '(No title)',
     description,
     descriptionHtml,
     location,

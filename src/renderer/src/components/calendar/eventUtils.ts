@@ -120,8 +120,14 @@ export function formatEventSchedule(ev: CalendarEvent): {
 const MEETING_URL_REGEX =
   /https?:\/\/(?:[a-z0-9-]+\.)?(?:zoom\.us\/[jw]\/[^\s"'<>)]+|teams\.microsoft\.com\/l\/meetup-join\/[^\s"'<>)]+|teams\.live\.com\/meet\/[^\s"'<>)]+|meet\.google\.com\/[a-z0-9-]+[^\s"'<>)]*|webex\.com\/[^\s"'<>)]+|meet\.goto\.com\/[^\s"'<>)]+|gotomeet\.me\/[^\s"'<>)]+|whereby\.com\/[^\s"'<>)]+|chime\.aws\/[^\s"'<>)]+|meet\.jit\.si\/[^\s"'<>)]+|bluejeans\.com\/[^\s"'<>)]+|meetings\.ringcentral\.com\/[^\s"'<>)]+|dialpad\.com\/[^\s"'<>)]+)/i
 
+// Longer matches are not real links and are left as plain text
+const MAX_URL_CHARS = 4096
+
+// A backward walk: an end-anchored pattern would rescan a long punctuation run from every position
 function cleanTrailingPunctuation(url: string): string {
-  return url.replace(/[.,;:!?)\]]+$/, '')
+  let end = url.length
+  while (end > 0 && '.,;:!?)]'.includes(url[end - 1])) end -= 1
+  return url.slice(0, end)
 }
 
 export function extractMeetingUrl(ev: RichCalendarEvent): string | undefined {
@@ -132,7 +138,7 @@ export function extractMeetingUrl(ev: RichCalendarEvent): string | undefined {
   for (const src of sources) {
     if (!src) continue
     const match = src.match(MEETING_URL_REGEX)
-    if (match?.[0]) return cleanTrailingPunctuation(match[0])
+    if (match?.[0] && match[0].length <= MAX_URL_CHARS) return cleanTrailingPunctuation(match[0])
   }
   return undefined
 }
@@ -187,6 +193,7 @@ function pushTextWithAutoLinks(target: RichTextSegment[], text: string): void {
       target.push({ type: 'text', text: text.slice(lastIdx, start) })
     }
     const rawUrl = match[0]
+    if (rawUrl.length > MAX_URL_CHARS) continue
     const cleanUrl = cleanTrailingPunctuation(rawUrl)
     const trailing = rawUrl.slice(cleanUrl.length)
     target.push({ type: 'link', label: cleanUrl, url: cleanUrl })
@@ -212,7 +219,7 @@ function isSafeExternalUrl(href: string): boolean {
 export function parseRichDescription(raw: string): RichTextLine[] {
   if (!raw || !raw.trim()) return []
 
-  const hasHtml = /<[a-z][\s\S]*>/i.test(raw)
+  const hasHtml = /<[a-z][^<>]*>/i.test(raw)
   if (!hasHtml) {
     return raw
       .replace(/\r\n/g, '\n')

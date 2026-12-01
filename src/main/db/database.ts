@@ -41,6 +41,7 @@ import type {
   Workspace
 } from '../../shared/types'
 import { cleanSnippet, repairMojibake } from '../../shared/html-entities'
+import { walkHtml } from '../../shared/html-text'
 import { dedupeThreadMessages, type ThreadLookup } from '../mail/threading'
 import { cleanEmailAddress } from '../../../packages/shared/src/classifier'
 
@@ -323,7 +324,8 @@ export class GlassmailDB {
         scam_warning TEXT,
         unsubscribe_url TEXT,
         unsubscribe_mailto TEXT,
-        calendar_invite_json TEXT
+        calendar_invite_json TEXT,
+        sender_verified INTEGER DEFAULT 0
       );
 
       CREATE INDEX IF NOT EXISTS idx_messages_thread_date ON messages(thread_id, date ASC);
@@ -571,6 +573,11 @@ export class GlassmailDB {
     // Safe additive schema migrations for existing user databases
     try {
       this.db.exec(`ALTER TABLE contacts ADD COLUMN dismissed INTEGER NOT NULL DEFAULT 0`)
+    } catch {
+      // Column already exists
+    }
+    try {
+      this.db.exec(`ALTER TABLE messages ADD COLUMN sender_verified INTEGER DEFAULT 0`)
     } catch {
       // Column already exists
     }
@@ -2069,8 +2076,8 @@ export class GlassmailDB {
           body_text, body_html, date, is_read, is_starred, is_draft, is_sent,
           folder_role, folder_name, labels_json, category, has_attachments,
           sign_in_code, trackers_blocked, scam_warning, unsubscribe_url,
-          unsubscribe_mailto, calendar_invite_json
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          unsubscribe_mailto, calendar_invite_json, sender_verified
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
           date = excluded.date,
           snippet = excluded.snippet,
@@ -2111,7 +2118,8 @@ export class GlassmailDB {
         msg.scamWarning ?? null,
         msg.unsubscribeUrl ?? null,
         msg.unsubscribeMailto ?? null,
-        msg.calendarInvite ? JSON.stringify(msg.calendarInvite) : null
+        msg.calendarInvite ? JSON.stringify(msg.calendarInvite) : null,
+        msg.senderVerified ? 1 : 0
       )
 
     for (const att of msg.attachments || []) {
@@ -2653,6 +2661,7 @@ export class GlassmailDB {
         scamWarning: m.scam_warning ? String(m.scam_warning) : undefined,
         unsubscribeUrl: m.unsubscribe_url ? String(m.unsubscribe_url) : undefined,
         unsubscribeMailto: m.unsubscribe_mailto ? String(m.unsubscribe_mailto) : undefined,
+        senderVerified: Boolean(m.sender_verified),
         calendarInvite: m.calendar_invite_json
           ? this.enrichCalendarInvite(
               String(m.account_id),
@@ -3585,6 +3594,22 @@ export class GlassmailDB {
 
   deleteCalendarEventsByCalendarId(accountId: string, calendarId: string): void {
     this.db.prepare('DELETE FROM calendar_events WHERE account_id = ? AND calendar_id = ?').run(accountId, calendarId)
+  }
+
+  // One transaction: drop the calendar's rows that start at or after sinceMs, then let `write`
+  // store the fresh copy, so a re-sync replaces rows instead of piling up new ones
+  replaceCalendarEvents(accountId: string, calendarId: string, sinceMs: number, write: () => void): void {
+    this.db.exec('BEGIN')
+    try {
+      this.db
+        .prepare('DELETE FROM calendar_events WHERE account_id = ? AND calendar_id = ? AND start_at >= ?')
+        .run(accountId, calendarId, sinceMs)
+      write()
+      this.db.exec('COMMIT')
+    } catch (err) {
+      this.db.exec('ROLLBACK')
+      throw err
+    }
   }
 
   // ---- Scheduled Emails ----
@@ -4567,19 +4592,22 @@ export class GlassmailDB {
     }
 
     const extractExcerpt = (bodyText: string, bodyHtml: string, fallbackSnippet: string): string => {
-      let raw = (bodyText || '').trim()
+      // The excerpt is a few hundred characters, so only the start of a stored body is ever read
+      let raw = (bodyText || '').slice(0, 20_000).trim()
       if (!raw && bodyHtml) {
-        raw = bodyHtml
-          .replace(/<style[\s\S]*?<\/style>/gi, ' ')
-          .replace(/<script[\s\S]*?<\/script>/gi, ' ')
-          .replace(/<br\s*\/?>/gi, '\n')
-          .replace(/<\/(p|div|li|tr|h[1-6])>/gi, '\n')
-          .replace(/<[^>]+>/g, ' ')
+        walkHtml(bodyHtml.slice(0, 200_000), {
+          text: (text) => {
+            raw += text
+          },
+          tag: (name) => {
+            raw += /^(?:br|\/p|\/div|\/li|\/tr|\/h[1-6])$/.test(name) ? '\n' : ' '
+          }
+        })
       }
       if (!raw) return fallbackSnippet
       const cleaned = cleanSnippet(
         raw
-          .replace(/<https?:\/\/[^>]+>/gi, '')
+          .replace(/<https?:\/\/[^<>]+>/gi, '')
           .replace(/https?:\/\/\S{45,}/gi, '')
           .replace(/\r\n/g, '\n')
           .replace(/[ \t]+/g, ' ')

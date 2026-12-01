@@ -4,7 +4,8 @@ import { google, type gmail_v1 } from 'googleapis'
 import type { OAuth2Client } from 'google-auth-library'
 import type { GlassmailDB } from '../db/database'
 import type { Account, Attachment, EmailAddress, Folder, Message, SendEmailPayload } from '../../shared/types'
-import { cleanSnippet, decodeHtmlEntities } from '../../shared/html-entities'
+import { cleanSnippet } from '../../shared/html-entities'
+import { htmlToText } from '../../shared/html-text'
 import {
   classifyCategory,
   detectScamWarning,
@@ -14,6 +15,7 @@ import {
   stripTrackingPixels
 } from './classifier'
 import { isGmailNotFoundError } from './gmail-rate-limit'
+import { isFromDomainVerified } from './sender-verification'
 
 const FETCH_CHUNK_SIZE = 3
 const MAX_HISTORY_PAGES = 5
@@ -104,16 +106,7 @@ function extractBodyParts(
   }
 
   walk(payload)
-  if (!text && html) {
-    text = decodeHtmlEntities(
-      html
-        .replace(/<style[\s\S]*?<\/style>/gi, '')
-        .replace(/<script[\s\S]*?<\/script>/gi, '')
-        .replace(/<[^>]+>/g, ' ')
-    )
-      .replace(/\s+/g, ' ')
-      .trim()
-  }
+  if (!text && html) text = htmlToText(html)
   return { text, html, attachments, icsRaw }
 }
 
@@ -627,7 +620,8 @@ async function fetchAndUpsertGmailMessages(
           scamWarning,
           unsubscribeUrl: unsub.url,
           unsubscribeMailto: unsub.mailto,
-          calendarInvite
+          calendarInvite,
+          senderVerified: isFromDomainVerified(headers.filter((x) => x.name?.toLowerCase() === 'authentication-results').map((x) => x.value || ''), from.email)
         }
 
         onMessage?.(msg, Number(data.internalDate || 0))
