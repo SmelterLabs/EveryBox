@@ -32,6 +32,22 @@ vi.mock('googleapis', () => ({ google: { calendar: () => ({ events: { insert } }
 vi.mock('../src/main/mail/gmail-oauth', () => ({ getAuthorizedGoogleClient: () => ({}) }))
 vi.mock('../src/main/security/secrets', () => ({ getGoogleOAuthClientSecret: () => 'client-secret' }))
 
+let mobileFeeds: Array<{ id: string; name: string; url: string; color: string }> = []
+vi.mock('expo-auth-session', () => ({ refreshAsync: async () => undefined }))
+vi.mock('expo-web-browser', () => ({ maybeCompleteAuthSession: () => undefined }))
+vi.mock('../apps/mobile/modules/everybox-mail-native/src', () => ({
+  getSecret: async () => null,
+  setSecret: async () => undefined,
+  deleteSecret: async () => undefined
+}))
+vi.mock('../apps/mobile/src/db/mobileDatabase', () => ({
+  listAccounts: () => [],
+  listCalendarFeeds: () => mobileFeeds,
+  upsertCalendarEvents: () => undefined,
+  upsertCalendarFeed: () => undefined
+}))
+
+const { syncAllCalendars: syncAllPhoneCalendars } = await import('../apps/mobile/src/sync/calendarSync')
 const { GlassmailDB } = await import('../src/main/db/database')
 const { CalendarManager } = await import('../src/main/calendar/calendar-manager')
 const { runPowerShellJsonLines, PS_JSON_LINE_HELPERS, syncOutlookComAccount } = await import('../src/main/mail/outlook-com-sync')
@@ -382,4 +398,34 @@ describe.runIf(process.platform === 'win32')('Classic Outlook field limits in Wi
     expect(escapedJsonBytes(daily[0].description)).toBeLessThanOrEqual(98304)
     expect(events.find((e) => e.title === 'Dentist')).toMatchObject({ location: 'Main St', description: 'Bring card' })
   }, 120_000)
+})
+
+describe('phone calendar feed redirects', () => {
+  it('checks every redirect target before requesting it and stops after five hops', async () => {
+    const ics = 'BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:one\r\nSUMMARY:Standup\r\nDTSTART:20261201T150000Z\r\nDTEND:20261201T153000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n'
+    const redirect = (location: string) => ({ ok: false, status: 302, url: '', headers: new Headers({ location }), text: async () => '' })
+    const fetchMock = vi.fn(async (url: string, _init?: RequestInit) =>
+      url.endsWith('/lan.ics') ? redirect('http://192.168.1.1/apply')
+        : url.endsWith('/loopback.ics') ? redirect('//127.0.0.1:8080/admin')
+          : url.endsWith('/moved.ics') ? redirect('/next.ics')
+            : url.endsWith('/loop.ics') ? redirect('https://calendar.example.com/loop.ics')
+              : { ok: true, status: 200, url, headers: new Headers(), text: async () => ics }
+    )
+    vi.stubGlobal('fetch', fetchMock)
+    mobileFeeds = ['lan', 'loopback', 'moved', 'loop'].map((name) => ({
+      id: name,
+      name,
+      url: `https://calendar.example.com/${name}.ics`,
+      color: '#000000'
+    }))
+
+    expect(await syncAllPhoneCalendars()).toBe(1)
+
+    const requested = fetchMock.mock.calls.map((call) => call[0])
+    expect(requested.filter((u) => !u.startsWith('https://calendar.example.com/'))).toEqual([])
+    expect(requested.filter((u) => u.endsWith('/next.ics'))).toHaveLength(1)
+    expect(requested.filter((u) => u.endsWith('/loop.ics'))).toHaveLength(6)
+    expect(fetchMock.mock.calls.every((call) => call[1]?.redirect === 'manual')).toBe(true)
+    vi.unstubAllGlobals()
+  })
 })
