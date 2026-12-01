@@ -252,8 +252,14 @@ describe('sanitizeEmailHtml: CSS comments', () => {
     ['a comment with text inside', '<style>:/* x */host(.a){position:fixed}</style><p>x</p>']
   ])('stops a :host rule split by a comment in %s', (_label, html) => {
     const out = sanitizeEmailHtml(html).html
-    expect(out).not.toMatch(/:\s*host/i)
+    // The comment became a space, and `: host` selects nothing: the browser drops the rule
+    expect(out).not.toMatch(/:host/i)
     expect(out).not.toContain('/*')
+  })
+
+  it('keeps a declaration value that merely begins with the word host', () => {
+    const out = sanitizeEmailHtml('<p style="font-family: Host Grotesk, sans-serif">x</p>').html
+    expect(out).toMatch(/Host Grotesk/)
   })
 
   it('treats an unterminated comment as running to the end', () => {

@@ -62,7 +62,7 @@ function stripDangerousCss(css: string): string {
       return `url(${quote}blocked:`
     })
     // The message box belongs to the reader: no rule in the email may select it
-    .replace(/:\s*host(?:-context)?\b/gi, ':not(*)')
+    .replace(/:host(?:-context)?\b/gi, ':not(*)')
     // A drag region would turn clicks on the message into window moves
     .replace(/(?:-webkit-)?app-region\s*:/gi, 'blocked:')
     // A decoded "<" must not be able to end the <style> element when this is written back
