@@ -16,6 +16,8 @@ const NINETY_DAYS_MS = 90 * 24 * 60 * 60 * 1000
 const MIN_SENDER_REPETITIONS = 3
 const MIN_SENDER_CONSISTENCY = 0.85
 const MIN_BUNDLE_CONSECUTIVE = 5
+// A full mailbox address. Anything else (such as a bare '@example.com') would become a domain-wide sender rule.
+const FULL_ADDRESS_RE = /^[^@\s]+@[^@\s]+\.[^@\s]+$/
 
 export interface RecordUserHabitActionInput {
   senderEmail: string
@@ -85,7 +87,7 @@ export function recordUserHabitAction(
   const senderEmail = (input.senderEmail || '').trim().toLowerCase()
   const senderDomain = extractDomain(senderEmail)
 
-  if (!senderEmail || !senderDomain) {
+  if (!FULL_ADDRESS_RE.test(senderEmail)) {
     return { profile: emptyProfile(senderEmail, senderDomain, now), newSuggestion: null }
   }
 
@@ -167,7 +169,7 @@ export function recordUserHabitAction(
 
   // 4. Lane 2 (Permission-First Rule Suggestions)
   let newSuggestion: HabitSuggestion | null = null
-  const senderLabel = profile.displayName || senderEmail
+  const senderLabel = profile.displayName ? `${profile.displayName} (${senderEmail})` : senderEmail
 
   if (input.action === 'move_folder' && folderName) {
     const recent = db.listRecentHabitEventsForSender(senderEmail, 20)
@@ -305,14 +307,13 @@ export async function acceptHabitSuggestion(
   let actions: AutopilotAction[] = []
   let name = suggestion.title
 
-  if (
-    (suggestion.kind === 'sender_archive' ||
-      suggestion.kind === 'sender_trash' ||
-      suggestion.kind === 'sender_move') &&
-    suggestion.senderEmail
-  ) {
-    // Deterministic 0-token sender rule
-    conditions = { fromContains: suggestion.senderEmail }
+  if (suggestion.kind === 'sender_archive' || suggestion.kind === 'sender_trash' || suggestion.kind === 'sender_move') {
+    // Deterministic 0-token rule for exactly this address, never a whole domain
+    const senderEmail = (suggestion.senderEmail || '').trim().toLowerCase()
+    if (!FULL_ADDRESS_RE.test(senderEmail)) {
+      return { ok: false, error: 'This suggestion has no full sender address.' }
+    }
+    conditions = { fromContains: senderEmail }
     if (suggestion.kind === 'sender_archive') {
       actions = [{ type: 'archive' }]
     } else if (suggestion.kind === 'sender_trash') {

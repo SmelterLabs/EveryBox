@@ -3,6 +3,7 @@
  * Respects Settings › MCP (enabled toggle, hidden accounts/folders/senders).
  */
 import type { GlassmailDB } from '../db/database'
+import type { ThreadSummary } from '../../shared/types'
 import { parseNaturalLanguageSearch } from '../ai/nl-search'
 
 export const TOOLS = [
@@ -96,18 +97,18 @@ export function handleToolCall(db: GlassmailDB, name: string, args: Record<strin
     return false
   }
 
-  // A thread is left out when a hidden sender took part anywhere in it, not only in its latest message
-  const filterVisible = <
-    T extends { folderRole: string; folderName?: string; latestFrom: { email: string }; participants: { email: string }[] }
-  >(
-    items: T[]
-  ): T[] =>
-    items.filter(
-      (i) =>
-        !isFolderHidden(i.folderRole, i.folderName) &&
-        !isSenderHidden(i.latestFrom.email) &&
-        !i.participants.some((p) => isSenderHidden(p.email))
-    )
+  // Listings are judged on the thread's stored messages, like read_thread: a thread is left out when a hidden
+  // sender took part in any message, and its subject, snippet and sender come from its newest visible message.
+  const filterVisible = (items: ThreadSummary[]): ThreadSummary[] =>
+    items.flatMap((t) => {
+      if (isFolderHidden(t.folderRole, t.folderName)) return []
+      const messages = db.getThreadDetail(t.id)?.messages || []
+      if (messages.some((m) => [m.from, ...m.to, ...m.cc].some((p) => isSenderHidden(p?.email)))) return []
+      const newest = messages.filter((m) => !isFolderHidden(m.folderRole, m.folderName)).pop()
+      return newest
+        ? [{ ...t, subject: newest.subject, snippet: newest.snippet, latestFrom: newest.from, lastMessageAt: newest.date }]
+        : []
+    })
 
   // Per-call randomized delimiter tag so untrusted email text cannot close the boundary
   const boundaryTag = `email_content_${Math.random().toString(36).slice(2, 10)}`
@@ -143,7 +144,7 @@ export function handleToolCall(db: GlassmailDB, name: string, args: Record<strin
     }
     const accFilter = args.account_id ? [String(args.account_id)] : visibleIds
     const parsed = parseNaturalLanguageSearch(query)
-    const threads = filterVisible(db.searchThreads(parsed, accFilter)).slice(0, 30)
+    const threads = filterVisible(db.searchThreads(parsed, accFilter, false, [...hiddenFolders])).slice(0, 30)
     return {
       understood: parsed.pills,
       total: threads.length,
