@@ -12,9 +12,11 @@ const MAX_VEVENTS_PER_INGEST = 2000
 const MAX_OCCURRENCES_PER_INGEST = 5000
 // Text written to the database by one ingest (rows times their text), on top of the row cap
 const MAX_STORED_CHARS_PER_INGEST = 32 * 1024 * 1024
-// Steps ical.js may take looking for occurrences: per repeating event, and for a whole ingest
+// Steps ical.js may take looking for the occurrences of one repeating event
 const MAX_RECUR_STEPS_PER_EVENT = 20_000
-const MAX_RECUR_STEPS_PER_INGEST = 200_000
+// Some rules make each step slow, so the same search is also bounded by the clock
+const MAX_RECUR_MS_PER_EVENT = 250
+const MAX_RECUR_MS_PER_INGEST = 1500
 const MAX_EXPORT_EVENTS = 20_000
 const MAX_EXPORT_CHARS = 32 * 1024 * 1024
 const ICS_FETCH_TIMEOUT_MS = 15_000
@@ -84,18 +86,26 @@ async function openCalDavClient(account: Account, secrets: SecretStore) {
   })
 }
 
-// ical.js looks for the next occurrence in a loop that ends only when a date matches the rule,
-// so a rule that can never match (February 30) or matches very rarely spins inside a single
-// iterator.next() call. Every pass of that loop, for every FREQ, calls check_contracting_rules,
-// so counting those calls bounds the work. Once the budget is spent the iterator is marked
-// complete and the loop is let out; the caller sees `recurStepsLeft < 0` and drops what it got.
+// ical.js looks for the next occurrence in loops that end only when a date matches the rule, so a
+// rule that can never match (February 30) or matches very rarely spins inside a single call: the
+// search loop of iterator.next() calls check_contracting_rules on every pass, and the yearly
+// set-up loop calls expand_year_days for every year it tries. Both spend from one budget of steps
+// and time; when it is gone they throw, and ingestIcsText skips that event.
 let recurStepsLeft = Infinity
+let recurDeadline = Infinity
+const spendRecurStep = (): void => {
+  recurStepsLeft -= 1
+  if (recurStepsLeft < 0 || Date.now() > recurDeadline) throw new Error('This repeat rule takes too long to expand')
+}
 const checkContractingRules = ICAL.RecurIterator.prototype.check_contracting_rules
 ICAL.RecurIterator.prototype.check_contracting_rules = function (this: ICAL.RecurIterator) {
-  recurStepsLeft -= 1
-  if (recurStepsLeft >= 0) return checkContractingRules.call(this)
-  this.completed = true
-  return true
+  spendRecurStep()
+  return checkContractingRules.call(this)
+}
+const expandYearDays = ICAL.RecurIterator.prototype.expand_year_days
+ICAL.RecurIterator.prototype.expand_year_days = function (this: ICAL.RecurIterator, year: number) {
+  spendRecurStep()
+  return expandYearDays.call(this, year)
 }
 
 export function ingestIcsText(
@@ -110,7 +120,7 @@ export function ingestIcsText(
   if (!icsText || icsText.length > MAX_ICS_BYTES) return 0
   let count = 0
   let storedChars = 0
-  let ingestStepsLeft = MAX_RECUR_STEPS_PER_INGEST
+  const ingestDeadline = Date.now() + MAX_RECUR_MS_PER_INGEST
   try {
     const jcal = ICAL.parse(icsText)
     const comp = new ICAL.Component(jcal)
@@ -128,98 +138,105 @@ export function ingestIcsText(
 
     for (const vevent of [...masters, ...overrides]) {
       if (count >= MAX_OCCURRENCES_PER_INGEST || storedChars > MAX_STORED_CHARS_PER_INGEST) break
-      const details = extractIcsVEventDetails(vevent)
-      if (!details) continue
-      const ev = new ICAL.Event(vevent)
-      // Every row of this event carries the same text, so its size is counted once per row
-      const rowChars =
-        details.title.length +
-        details.description.length +
-        (details.descriptionHtml?.length ?? 0) +
-        details.location.length +
-        JSON.stringify(details.attendees).length +
-        JSON.stringify(details.attachments).length
+      // An event ical.js cannot read, or whose repeat rule takes too long, is skipped (occurrences
+      // already found are kept); the rest of the calendar is still stored
+      try {
+        const details = extractIcsVEventDetails(vevent)
+        if (!details) continue
+        const ev = new ICAL.Event(vevent)
+        // Every row of this event carries the same text, so its size is counted once per row
+        const rowChars =
+          details.title.length +
+          details.description.length +
+          (details.descriptionHtml?.length ?? 0) +
+          details.location.length +
+          JSON.stringify(details.attendees).length +
+          JSON.stringify(details.attachments).length
 
-      if (details.isRecurring && details.recurrenceIdMs === undefined) {
-        const durationMs = Math.max(details.endAt - details.startAt, 15 * 60_000)
-        recurStepsLeft = Math.min(MAX_RECUR_STEPS_PER_EVENT, ingestStepsLeft)
-        const stepsGiven = recurStepsLeft
-        const iter = ev.iterator()
-        let next = iter.next()
-        let guard = 0
-        while (
-          next &&
-          recurStepsLeft >= 0 &&
-          guard < 250 &&
-          count < MAX_OCCURRENCES_PER_INGEST &&
-          storedChars <= MAX_STORED_CHARS_PER_INGEST
-        ) {
-          guard += 1
-          const occStart = next.toJSDate().getTime()
-          if (occStart > windowEnd) break
-          if (occStart >= windowStart) {
-            db.upsertCalendarEvent({
-              id: `${account.id}|${source}|${calendarId}|${details.uid}|${occStart}`,
-              accountId: account.id,
-              calendarId,
-              calendarName,
-              remoteId: details.uid,
-              title: details.title,
-              description: details.description,
-              descriptionHtml: details.descriptionHtml,
-              location: details.location,
-              meetingUrl: details.meetingUrl,
-              htmlLink: details.htmlLink,
-              organizer: details.organizer,
-              startAt: occStart,
-              endAt: occStart + durationMs,
-              allDay: details.allDay,
-              attendees: details.attendees,
-              attachments: details.attachments,
-              status: details.status,
-              source,
-              readOnly
-            })
-            count += 1
-            storedChars += rowChars
+        if (details.isRecurring && details.recurrenceIdMs === undefined) {
+          const durationMs = Math.max(details.endAt - details.startAt, 15 * 60_000)
+          recurStepsLeft = MAX_RECUR_STEPS_PER_EVENT
+          recurDeadline = Math.min(Date.now() + MAX_RECUR_MS_PER_EVENT, ingestDeadline)
+          const iter = ev.iterator()
+          let next = iter.next()
+          let guard = 0
+          while (
+            next &&
+            guard < 250 &&
+            count < MAX_OCCURRENCES_PER_INGEST &&
+            storedChars <= MAX_STORED_CHARS_PER_INGEST
+          ) {
+            guard += 1
+            const occStart = next.toJSDate().getTime()
+            if (occStart > windowEnd) break
+            if (occStart >= windowStart) {
+              db.upsertCalendarEvent({
+                id: `${account.id}|${source}|${calendarId}|${details.uid}|${occStart}`,
+                accountId: account.id,
+                calendarId,
+                calendarName,
+                remoteId: details.uid,
+                title: details.title,
+                description: details.description,
+                descriptionHtml: details.descriptionHtml,
+                location: details.location,
+                meetingUrl: details.meetingUrl,
+                htmlLink: details.htmlLink,
+                organizer: details.organizer,
+                startAt: occStart,
+                endAt: occStart + durationMs,
+                allDay: details.allDay,
+                attendees: details.attendees,
+                attachments: details.attachments,
+                status: details.status,
+                source,
+                readOnly
+              })
+              count += 1
+              storedChars += rowChars
+            }
+            next = iter.next()
           }
-          next = iter.next()
+          recurStepsLeft = Infinity
+          recurDeadline = Infinity
+        } else {
+          const idSuffix =
+            details.recurrenceIdMs !== undefined ? `|${details.recurrenceIdMs}` : ''
+          db.upsertCalendarEvent({
+            id: `${account.id}|${source}|${calendarId}|${details.uid}${idSuffix}`,
+            accountId: account.id,
+            calendarId,
+            calendarName,
+            remoteId: details.uid,
+            title: details.title,
+            description: details.description,
+            descriptionHtml: details.descriptionHtml,
+            location: details.location,
+            meetingUrl: details.meetingUrl,
+            htmlLink: details.htmlLink,
+            organizer: details.organizer,
+            startAt: details.startAt,
+            endAt: details.endAt,
+            allDay: details.allDay,
+            attendees: details.attendees,
+            attachments: details.attachments,
+            status: details.status,
+            source,
+            readOnly
+          })
+          count += 1
+          storedChars += rowChars
         }
-        ingestStepsLeft -= stepsGiven - Math.max(recurStepsLeft, 0)
+      } catch {
         recurStepsLeft = Infinity
-      } else {
-        const idSuffix =
-          details.recurrenceIdMs !== undefined ? `|${details.recurrenceIdMs}` : ''
-        db.upsertCalendarEvent({
-          id: `${account.id}|${source}|${calendarId}|${details.uid}${idSuffix}`,
-          accountId: account.id,
-          calendarId,
-          calendarName,
-          remoteId: details.uid,
-          title: details.title,
-          description: details.description,
-          descriptionHtml: details.descriptionHtml,
-          location: details.location,
-          meetingUrl: details.meetingUrl,
-          htmlLink: details.htmlLink,
-          organizer: details.organizer,
-          startAt: details.startAt,
-          endAt: details.endAt,
-          allDay: details.allDay,
-          attendees: details.attendees,
-          attachments: details.attachments,
-          status: details.status,
-          source,
-          readOnly
-        })
-        count += 1
-        storedChars += rowChars
+        recurDeadline = Infinity
       }
     }
   } catch {
-    // Ignore malformed ICS entries
+    // Ignore a calendar that does not parse at all
   }
   recurStepsLeft = Infinity
+  recurDeadline = Infinity
   return count
 }
 
@@ -389,10 +406,13 @@ export async function syncImapAccountCalendars(
       }
       if (size <= MAX_ICS_BYTES) {
         const text = Buffer.concat(chunks).toString('utf8')
-        // The feed is the whole calendar, so each fetch replaces every stored row of it
-        db.replaceCalendarEvents(account.id, 'ics-feed', 0, () => {
-          synced += ingestIcsText(text, account, 'ics-feed', `${account.name} Feed`, 'ics', true, db)
-        })
+        // The feed is the whole calendar, so each fetch replaces every stored row of it. An answer
+        // that is not a calendar at all (a sign-in page on hotel Wi-Fi) leaves the stored copy alone.
+        if (/^\s*BEGIN:VCALENDAR/i.test(text.slice(0, 1024))) {
+          db.replaceCalendarEvents(account.id, 'ics-feed', 0, () => {
+            synced += ingestIcsText(text, account, 'ics-feed', `${account.name} Feed`, 'ics', true, db)
+          })
+        }
       }
     }
   }

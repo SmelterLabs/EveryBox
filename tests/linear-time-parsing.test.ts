@@ -212,6 +212,27 @@ describe('repeat rules', () => {
     expect(rows.filter((r) => r.remoteId === 'single@example.com')).toHaveLength(1)
   })
 
+  it('an event whose repeat rule cannot be read is skipped and the rest of the feed is stored', () => {
+    const start = Date.now() + DAY
+    const { rows, db } = recordingDb()
+    const ics = calendarText([
+      vevent('unreadable@example.com', start, ['RRULE:FREQ=YEARLY;BYYEARDAY=366;BYMONTH=1']),
+      vevent('single@example.com', start + DAY)
+    ])
+    ingest(ics, db)
+    expect(rows.map((r) => r.remoteId)).toEqual(['single@example.com'])
+  })
+
+  it('rules whose every step is slow are bounded by the clock, not only by the step count', () => {
+    const start = Date.now() + DAY
+    const { rows, db } = recordingDb()
+    const events = Array.from({ length: 40 }, (_, i) =>
+      vevent(`slow-${i}@example.com`, start, ['RRULE:FREQ=YEARLY;BYDAY=5MO;BYMONTH=2;BYSETPOS=9'])
+    )
+    finishesWithin(4000, () => ingest(calendarText([...events, vevent('single@example.com', start + DAY)]), db))
+    expect(rows.filter((r) => r.remoteId === 'single@example.com')).toHaveLength(1)
+  })
+
   it('many impossible rules in one feed share one bounded budget', () => {
     const start = Date.now() + DAY
     const { db } = recordingDb()
@@ -284,6 +305,11 @@ describe('stored calendar size', () => {
     await syncImapAccountCalendars(feedAccount, secrets, db)
     const stored = db.listCalendarEvents(range[0], range[1], [feedAccount.id])
     expect(stored.map((e) => e.remoteId).sort()).toEqual(['fetch-3-1@example.com', 'fetch-3-2@example.com', 'fetch-3-3@example.com'])
+
+    // An answer that is not a calendar (a network sign-in page) leaves the stored feed alone
+    vi.stubGlobal('fetch', async () => new Response('<html><body>Sign in to continue</body></html>', { status: 200 }))
+    await syncImapAccountCalendars(feedAccount, secrets, db)
+    expect(db.listCalendarEvents(range[0], range[1], [feedAccount.id])).toHaveLength(3)
 
     // Rows that start before the replaced range are kept, and a failed write leaves rows as they were
     const row = (id: string, startAt: number) =>
