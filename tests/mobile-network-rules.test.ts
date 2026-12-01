@@ -2,13 +2,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 const secrets = new Map<string, string>()
 const refreshAsync = vi.fn()
+const nativeGet = vi.fn()
 
 vi.mock('expo-auth-session', () => ({ refreshAsync: (...args: unknown[]) => refreshAsync(...args) }))
 vi.mock('expo-web-browser', () => ({ maybeCompleteAuthSession: () => undefined }))
 vi.mock('../apps/mobile/modules/everybox-mail-native/src', () => ({
   getSecret: async (key: string) => secrets.get(key) ?? null,
   setSecret: async (key: string, value: string) => void secrets.set(key, value),
-  deleteSecret: async (key: string) => secrets.delete(key)
+  deleteSecret: async (key: string) => secrets.delete(key),
+  httpsGetWithoutRedirects: (...args: unknown[]) => nativeGet(...args)
 }))
 vi.mock('../apps/mobile/src/db/mobileDatabase', () => ({
   listAccounts: () => [],
@@ -89,18 +91,19 @@ describe('calendar feed addresses', () => {
   })
 
   it('skips refused addresses, refused redirect targets and oversized bodies', async () => {
-    const fetchMock = vi.fn(async (url: string) =>
-      url.includes('moved') ? reply(ics, { url: 'https://10.0.0.5/feed.ics' })
-        : url.includes('large') ? reply(ics, { length: 6 * 1024 * 1024 })
-          : url.includes('long') ? reply(ics + ' '.repeat(6 * 1024 * 1024))
-            : reply(ics, { url })
-    )
-    vi.stubGlobal('fetch', fetchMock)
-    feeds = ['http://calendar.example.com/a.ics', 'https://192.168.1.10/b.ics', 'https://calendar.example.com/moved.ics', 'https://calendar.example.com/large.ics', 'https://calendar.example.com/long.ics']
+    // The native GET refuses a body over the cap or past the time limit by failing
+    nativeGet.mockReset().mockImplementation(async (url: string) => {
+      if (url.includes('moved')) return { status: 302, location: 'https://10.0.0.5/feed.ics', body: '' }
+      if (url.includes('large')) throw new Error('The response is larger than 5242880 bytes.')
+      return { status: 200, location: null, body: ics }
+    })
+    feeds = ['http://calendar.example.com/a.ics', 'https://192.168.1.10/b.ics', 'https://calendar.example.com/moved.ics', 'https://calendar.example.com/large.ics']
       .map((url, i) => ({ id: `feed-${i}`, name: 'Feed', url, color: '#000000' }))
     expect(await syncAllCalendars()).toBe(0)
-    expect(fetchMock.mock.calls.map((call) => (call as unknown[])[0])).toEqual(['https://calendar.example.com/moved.ics', 'https://calendar.example.com/large.ics', 'https://calendar.example.com/long.ics'])
-    expect(fetchMock.mock.calls.every((call) => ((call as unknown[])[1] as RequestInit).signal instanceof AbortSignal)).toBe(true)
+    expect(nativeGet.mock.calls).toEqual([
+      ['https://calendar.example.com/moved.ics', 5 * 1024 * 1024, 15_000],
+      ['https://calendar.example.com/large.ics', 5 * 1024 * 1024, 15_000]
+    ])
 
     feeds = [{ id: 'feed-ok', name: 'Feed', url: 'https://calendar.example.com/ok.ics', color: '#000000' }]
     expect(await syncAllCalendars()).toBe(1)

@@ -33,12 +33,14 @@ vi.mock('../src/main/mail/gmail-oauth', () => ({ getAuthorizedGoogleClient: () =
 vi.mock('../src/main/security/secrets', () => ({ getGoogleOAuthClientSecret: () => 'client-secret' }))
 
 let mobileFeeds: Array<{ id: string; name: string; url: string; color: string }> = []
+const nativeGet = vi.fn()
 vi.mock('expo-auth-session', () => ({ refreshAsync: async () => undefined }))
 vi.mock('expo-web-browser', () => ({ maybeCompleteAuthSession: () => undefined }))
 vi.mock('../apps/mobile/modules/everybox-mail-native/src', () => ({
   getSecret: async () => null,
   setSecret: async () => undefined,
-  deleteSecret: async () => undefined
+  deleteSecret: async () => undefined,
+  httpsGetWithoutRedirects: (...args: unknown[]) => nativeGet(...args)
 }))
 vi.mock('../apps/mobile/src/db/mobileDatabase', () => ({
   listAccounts: () => [],
@@ -403,16 +405,18 @@ describe.runIf(process.platform === 'win32')('Classic Outlook field limits in Wi
 describe('phone calendar feed redirects', () => {
   it('checks every redirect target before requesting it and stops after five hops', async () => {
     const ics = 'BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:one\r\nSUMMARY:Standup\r\nDTSTART:20261201T150000Z\r\nDTEND:20261201T153000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n'
-    const redirect = (location: string) => ({ ok: false, status: 302, url: '', headers: new Headers({ location }), text: async () => '' })
-    const fetchMock = vi.fn(async (url: string, _init?: RequestInit) =>
+    // The native GET never follows a redirect and hands back Location resolved against the request
+    const redirect = (location: string) => ({ status: 302, location, body: '' })
+    nativeGet.mockImplementation(async (url: string) =>
       url.endsWith('/lan.ics') ? redirect('http://192.168.1.1/apply')
-        : url.endsWith('/loopback.ics') ? redirect('//127.0.0.1:8080/admin')
-          : url.endsWith('/moved.ics') ? redirect('/next.ics')
+        : url.endsWith('/loopback.ics') ? redirect('https://127.0.0.1:8080/admin')
+          : url.endsWith('/moved.ics') ? redirect('https://calendar.example.com/next.ics')
             : url.endsWith('/loop.ics') ? redirect('https://calendar.example.com/loop.ics')
-              : { ok: true, status: 200, url, headers: new Headers(), text: async () => ics }
+              : url.endsWith('/two-at.ics') ? redirect('https://calendar.example.com@x@127.0.0.1/admin')
+                : url.endsWith('/backslash.ics') ? redirect('https://127.0.0.1\\@calendar.example.com/admin')
+                  : { status: 200, location: null, body: ics }
     )
-    vi.stubGlobal('fetch', fetchMock)
-    mobileFeeds = ['lan', 'loopback', 'moved', 'loop'].map((name) => ({
+    mobileFeeds = ['lan', 'loopback', 'moved', 'loop', 'two-at', 'backslash'].map((name) => ({
       id: name,
       name,
       url: `https://calendar.example.com/${name}.ics`,
@@ -421,11 +425,9 @@ describe('phone calendar feed redirects', () => {
 
     expect(await syncAllPhoneCalendars()).toBe(1)
 
-    const requested = fetchMock.mock.calls.map((call) => call[0])
+    const requested = nativeGet.mock.calls.map((call) => String(call[0]))
     expect(requested.filter((u) => !u.startsWith('https://calendar.example.com/'))).toEqual([])
     expect(requested.filter((u) => u.endsWith('/next.ics'))).toHaveLength(1)
     expect(requested.filter((u) => u.endsWith('/loop.ics'))).toHaveLength(6)
-    expect(fetchMock.mock.calls.every((call) => call[1]?.redirect === 'manual')).toBe(true)
-    vi.unstubAllGlobals()
   })
 })

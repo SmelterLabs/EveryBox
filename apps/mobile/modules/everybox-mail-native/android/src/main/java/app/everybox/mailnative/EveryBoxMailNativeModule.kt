@@ -121,6 +121,10 @@ class EveryBoxMailNativeModule : Module() {
       vault.hasSecret(key)
     }
 
+    AsyncFunction("httpsGetWithoutRedirects") { url: String, maxBytes: Int, timeoutMs: Int ->
+      httpsGetWithoutRedirects(url, maxBytes, timeoutMs)
+    }
+
     AsyncFunction("testImapConnection") { rawConfig: Map<String, Any?> ->
       val cfg = buildConfig(rawConfig)
       imapEngine.testConnection(cfg)

@@ -24,6 +24,8 @@ vi.mock('../apps/mobile/modules/everybox-mail-native/src', () => ({
   setSecret: async (k: string, v: string) => void phoneSecrets.set(k, v)
 }))
 vi.mock('@everybox/shared', () => import('../packages/shared/src/index'))
+vi.mock('expo-auth-session', () => ({ refreshAsync: async () => undefined }))
+vi.mock('expo-web-browser', () => ({ maybeCompleteAuthSession: () => undefined }))
 // The IMAP server: the first move gives the message a new UID, as a real MOVE does
 vi.mock('../src/main/mail/imap-sync', async (importOriginal) => ({
   ...(await importOriginal<Record<string, unknown>>()),
@@ -37,6 +39,7 @@ import { CompanionBridge } from '../src/main/companion/bridge'
 import { SyncManager } from '../src/main/mail/sync-manager'
 import { pairWithDesktopBridge, saveCompanionToken, syncCompanionAccount } from '../apps/mobile/src/sync/companionClient'
 import { openMobileDb, upsertSyncedThreadsAndMessages } from '../apps/mobile/src/db/mobileDatabase'
+import { isPublicHttpsUrl } from '../apps/mobile/src/sync/calendarSync'
 
 type Handler = { handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> }
 type Router = { route(path: string, body: Record<string, unknown>): Promise<{ status: number }> }
@@ -153,5 +156,19 @@ describe('the phone mail store', () => {
     const [thread, message] = phoneRows.map((r) => r.params)
     expect(thread.slice(4, 6)).toEqual(['Payfdp.exe', 'billing@example.com'])
     expect(message.slice(7, 10)).toEqual(['Payfdp.exe', 'billing@xn--exampl-8of.com', 'to you'])
+  })
+})
+
+describe('phone calendar feed addresses', () => {
+  it('refuses an address whose host HTTP clients could read differently', () => {
+    for (const url of [
+      'https://calendar.example.com@x@127.0.0.1/feed.ics',
+      'https://127.0.0.1\\@calendar.example.com/feed.ics',
+      'https://calendar.example.com\\@127.0.0.1/feed.ics',
+      'https://calendar.example.com /feed.ics'
+    ]) {
+      expect(isPublicHttpsUrl(url), url).toBe(false)
+    }
+    expect(isPublicHttpsUrl('https://calendar.example.com/feed.ics?who=a@example.com')).toBe(true)
   })
 })
