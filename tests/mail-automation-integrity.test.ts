@@ -289,6 +289,27 @@ describe('Autopilot acts on whole threads only when every message fits', () => {
     expect(db.getThreadDetail(mixed)?.isStarred).toBe(true)
     expect(db.getThreadDetail(plain)?.folderRole).toBe('archive')
   })
+
+  it("a move rule still acts on a thread the user replied to, since the user's own mail is not another sender", async () => {
+    const { id: accountId } = addAccount('answered-acc', 'imap')
+    const answered = 'answered|thread'
+    addMessage({ accountId, threadId: answered, from: { name: 'News', email: 'news@example.com' }, date: Date.now() - 6 * HOUR })
+    addMessage({
+      accountId,
+      threadId: answered,
+      from: { name: 'Me', email: 'me@example.com' },
+      to: [{ name: 'News', email: 'news@example.com' }],
+      isSent: true,
+      isRead: true,
+      folderRole: 'sent',
+      folderName: 'Sent',
+      date: Date.now() - 5 * HOUR
+    })
+    addMessage({ accountId, threadId: answered, from: { name: 'News', email: 'news@example.com' }, date: Date.now() - 4 * HOUR })
+    db.upsertAutopilotRule(rule('answered-archive', { fromContains: 'news@example.com' }, [{ type: 'archive' }]))
+    await runAutopilotPass(db, secrets, () => {})
+    expect(db.getThreadDetail(answered)?.folderRole).toBe('archive')
+  })
 })
 
 describe('inline images of IMAP mail', () => {
