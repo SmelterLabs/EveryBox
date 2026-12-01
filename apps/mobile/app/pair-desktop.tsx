@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import React, { useCallback, useMemo, useState } from 'react'
 import {
   ActivityIndicator,
   KeyboardAvoidingView,
@@ -15,9 +15,12 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import * as Haptics from 'expo-haptics'
 import { ArrowLeft, Check, Laptop, ShieldCheck } from 'lucide-react-native'
 import { getThemeTokens, type AccountIconId } from '@everybox/shared'
+import { buildPairingLink, parsePairingLink } from '@everybox/shared/companion'
 import {
   pairWithDesktopBridge,
-  type CompanionDesktopAccount
+  planCompanionAccounts,
+  type CompanionAccountChoice,
+  type CompanionCredentials
 } from '../src/sync/companionClient'
 import { useMobileStore } from '../src/store/useMobileStore'
 import { AccountBadge } from '../src/components/AccountBadge'
@@ -25,112 +28,75 @@ import { listAccounts, openMobileDb, type StoredAccount } from '../src/db/mobile
 
 export default function PairDesktopScreen() {
   const router = useRouter()
-  const params = useLocalSearchParams<{ u?: string; c?: string }>()
+  const params = useLocalSearchParams<{ u?: string; s?: string }>()
   const insets = useSafeAreaInsets()
   const themeId = useMobileStore((s) => s.themeId)
   const storeAccounts = useMobileStore((s) => s.accounts)
   const connectCompanionAccounts = useMobileStore((s) => s.connectCompanionAccounts)
   const theme = getThemeTokens(themeId)
 
-  const [dbAccounts, setDbAccounts] = useState<StoredAccount[]>([])
-
   const loadExistingAccounts = useCallback(async (): Promise<StoredAccount[]> => {
     try {
       await openMobileDb()
-      const rows = listAccounts()
-      setDbAccounts(rows)
-      return rows
+      return listAccounts()
     } catch {
       return storeAccounts
     }
   }, [storeAccounts])
 
-  useEffect(() => {
-    void loadExistingAccounts()
-  }, [loadExistingAccounts])
-
-  const existingByEmail = useMemo(() => {
-    const map = new Map<string, StoredAccount>()
-    for (const a of dbAccounts.length > 0 ? dbAccounts : storeAccounts) {
-      map.set(a.email.trim().toLowerCase(), a)
-    }
-    return map
-  }, [dbAccounts, storeAccounts])
-
-  const initialUrl = typeof params.u === 'string' ? params.u : ''
-  const initialCode = typeof params.c === 'string' ? params.c : ''
-
-  const [desktopUrl, setDesktopUrl] = useState(initialUrl)
-  const [pairingCode, setPairingCode] = useState(initialCode)
+  // A pairing link or QR code only fills in the screen: nothing is contacted until Pair is pressed
+  const [pairingLink, setPairingLink] = useState(
+    typeof params.u === 'string' && typeof params.s === 'string' ? buildPairingLink(params.u.split(','), params.s) : ''
+  )
+  const parsedLink = useMemo(() => (pairingLink.trim() ? parsePairingLink(pairingLink) : null), [pairingLink])
   const [pairing, setPairing] = useState(false)
   const [saving, setSaving] = useState(false)
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
-  const autoPairedRef = useRef(false)
 
   const [pairedData, setPairedData] = useState<{
     baseUrl: string
-    token: string
+    credentials: CompanionCredentials
     hostName: string
-    accounts: CompanionDesktopAccount[]
+    choices: CompanionAccountChoice[]
   } | null>(null)
-  const [selectedIds, setSelectedIds] = useState<Record<string, boolean>>({})
-
-  const runPair = useCallback(
-    async (urlInput: string, codeInput: string) => {
-      setErrorMsg(null)
-      if (!urlInput.trim()) {
-        setErrorMsg('Enter the Desktop address shown in EveryBox Desktop Settings › Phone Sync.')
-        return
-      }
-      if (codeInput.replace(/\s+/g, '').length !== 6) {
-        setErrorMsg('Enter the 6-digit pairing code shown in EveryBox Desktop.')
-        return
-      }
-      setPairing(true)
-      try {
-        const [existingList, res] = await Promise.all([
-          loadExistingAccounts(),
-          pairWithDesktopBridge(urlInput, codeInput)
-        ])
-        const existingMap = new Map<string, StoredAccount>()
-        for (const ex of existingList) {
-          existingMap.set(ex.email.trim().toLowerCase(), ex)
-        }
-        setPairedData(res)
-        // Select only Desktop accounts that are not already on this phone
-        const defaults: Record<string, boolean> = {}
-        for (const acc of res.accounts) {
-          defaults[acc.id] = !existingMap.has(acc.email.trim().toLowerCase())
-        }
-        setSelectedIds(defaults)
-        void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success)
-      } catch (err) {
-        void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error)
-        setErrorMsg(err instanceof Error ? err.message : String(err))
-      } finally {
-        setPairing(false)
-      }
-    },
-    [loadExistingAccounts]
-  )
-
-  useEffect(() => {
-    if (autoPairedRef.current) return
-    if (initialUrl.trim() && initialCode.replace(/\s+/g, '').length === 6) {
-      autoPairedRef.current = true
-      setDesktopUrl(initialUrl)
-      setPairingCode(initialCode)
-      void runPair(initialUrl, initialCode)
-    }
-  }, [initialUrl, initialCode, runPair])
+  // Keyed by email: one row per account
+  const [selectedEmails, setSelectedEmails] = useState<Record<string, boolean>>({})
 
   const handlePair = async () => {
-    await runPair(desktopUrl, pairingCode)
+    setErrorMsg(null)
+    if (!parsedLink) {
+      setErrorMsg('Paste the pairing link shown in EveryBox Desktop Settings › Phone Sync, or scan its QR code.')
+      return
+    }
+    if (!parsedLink.ok) {
+      setErrorMsg(parsedLink.error)
+      return
+    }
+    setPairing(true)
+    try {
+      const [existingList, res] = await Promise.all([loadExistingAccounts(), pairWithDesktopBridge(parsedLink)])
+      const choices = await planCompanionAccounts(res.accounts, res.credentials.desktopId, existingList)
+      setPairedData({ baseUrl: res.baseUrl, credentials: res.credentials, hostName: res.hostName, choices })
+      // Select only Desktop accounts that are not already on this phone
+      const defaults: Record<string, boolean> = {}
+      for (const choice of choices) {
+        defaults[choice.account.email.trim().toLowerCase()] = choice.state === 'new'
+      }
+      setSelectedEmails(defaults)
+      void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success)
+    } catch (err) {
+      void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error)
+      setErrorMsg(err instanceof Error ? err.message : String(err))
+    } finally {
+      setPairing(false)
+    }
   }
 
   const handleFinishConnect = async () => {
     if (!pairedData) return
-    const chosen = pairedData.accounts.filter((a) => selectedIds[a.id])
+    const chosen = pairedData.choices
+      .filter((c) => (c.state === 'new' || c.state === 'refresh') && selectedEmails[c.account.email.trim().toLowerCase()])
+      .map((c) => c.account)
     if (chosen.length === 0) {
       setErrorMsg('Select at least one account to sync from your Desktop.')
       return
@@ -140,7 +106,7 @@ export default function PairDesktopScreen() {
     try {
       await connectCompanionAccounts({
         baseUrl: pairedData.baseUrl,
-        token: pairedData.token,
+        credentials: pairedData.credentials,
         accounts: chosen
       })
       void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success)
@@ -202,12 +168,12 @@ export default function PairDesktopScreen() {
           <>
             <View style={styles.fieldGroup}>
               <Text style={[styles.label, { color: theme.textSecondary }]}>
-                Desktop Address
+                Pairing Link
               </Text>
               <TextInput
-                value={desktopUrl}
-                onChangeText={setDesktopUrl}
-                placeholder="http://192.168.1.50:47832"
+                value={pairingLink}
+                onChangeText={setPairingLink}
+                placeholder="everybox://pair-desktop?u=…"
                 placeholderTextColor={theme.textMuted}
                 autoCapitalize="none"
                 autoCorrect={false}
@@ -220,31 +186,11 @@ export default function PairDesktopScreen() {
                   }
                 ]}
               />
-            </View>
-
-            <View style={styles.fieldGroup}>
-              <Text style={[styles.label, { color: theme.textSecondary }]}>
-                6-Digit Pairing Code
-              </Text>
-              <TextInput
-                value={pairingCode}
-                onChangeText={setPairingCode}
-                placeholder="123456"
-                placeholderTextColor={theme.textMuted}
-                keyboardType="number-pad"
-                maxLength={7}
-                style={[
-                  styles.input,
-                  {
-                    backgroundColor: theme.bgElevated,
-                    borderColor: theme.borderStrong,
-                    color: theme.textPrimary,
-                    fontSize: 20,
-                    fontWeight: '700',
-                    letterSpacing: 4
-                  }
-                ]}
-              />
+              {parsedLink?.ok && (
+                <Text style={[styles.accSub, { color: theme.textSecondary }]}>
+                  Pairing will contact {parsedLink.urls.join(' or ')}
+                </Text>
+              )}
             </View>
 
             {errorMsg && (
@@ -276,26 +222,25 @@ export default function PairDesktopScreen() {
               </Text>
             </View>
 
-            {pairedData.accounts.map((acc) => {
-              const existing = existingByEmail.get(acc.email.trim().toLowerCase())
-              const isAlreadyDirect = Boolean(existing && existing.provider !== 'companion')
-              const isAlreadyCompanion = Boolean(existing && existing.provider === 'companion')
-              const checked = !isAlreadyDirect && Boolean(selectedIds[acc.id])
+            {pairedData.choices.map(({ account: acc, state }) => {
+              const emailKey = acc.email.trim().toLowerCase()
+              const isLocked = state === 'direct' || state === 'other-desktop'
+              const checked = !isLocked && Boolean(selectedEmails[emailKey])
               return (
                 <Pressable
-                  key={acc.id}
-                  disabled={isAlreadyDirect}
+                  key={emailKey}
+                  disabled={isLocked}
                   onPress={() => {
-                    if (isAlreadyDirect) return
+                    if (isLocked) return
                     void Haptics.selectionAsync()
-                    setSelectedIds((prev) => ({ ...prev, [acc.id]: !prev[acc.id] }))
+                    setSelectedEmails((prev) => ({ ...prev, [emailKey]: !prev[emailKey] }))
                   }}
                   style={[
                     styles.accRow,
                     {
                       backgroundColor: checked ? theme.bgSelected : theme.bgElevated,
                       borderColor: checked ? theme.accent : theme.borderSubtle,
-                      opacity: isAlreadyDirect ? 0.62 : 1
+                      opacity: isLocked ? 0.62 : 1
                     }
                   ]}
                 >
@@ -308,11 +253,13 @@ export default function PairDesktopScreen() {
                     <Text style={[styles.accName, { color: theme.textPrimary }]}>{acc.name}</Text>
                     <Text style={[styles.accSub, { color: theme.textMuted }]}>
                       {acc.email} · {acc.provider === 'outlook-local' ? 'Classic Outlook' : acc.provider.toUpperCase()}
-                      {isAlreadyDirect
+                      {state === 'direct'
                         ? ' · Already connected directly'
-                        : isAlreadyCompanion
-                          ? ' · Already paired (refreshes connection)'
-                          : ''}
+                        : state === 'other-desktop'
+                          ? ' · Paired with another desktop (remove it from this phone first)'
+                          : state === 'refresh'
+                            ? ' · Already paired (refreshes connection)'
+                            : ''}
                     </Text>
                   </View>
                   <View

@@ -50,7 +50,9 @@ import {
 import { createRemoteOrLocalEvent, isPublicHttpsUrl, syncAllCalendars } from '../sync/calendarSync'
 import {
   companionSecretKey,
+  planCompanionAccounts,
   saveCompanionToken,
+  type CompanionCredentials,
   type CompanionDesktopAccount
 } from '../sync/companionClient'
 import {
@@ -123,7 +125,7 @@ interface MobileAppState {
   connectOAuthAccount: (input: ConnectOAuthInput) => Promise<void>
   connectCompanionAccounts: (input: {
     baseUrl: string
-    token: string
+    credentials: CompanionCredentials
     accounts: CompanionDesktopAccount[]
   }) => Promise<void>
   updateAccountAppearance: (
@@ -509,26 +511,29 @@ export const useMobileStore = create<MobileAppState>((set, get) => ({
     }
   },
 
-  connectCompanionAccounts: async ({ baseUrl, token, accounts: desktopAccounts }) => {
-    const existingByEmail = new Map<string, StoredAccount>()
-    for (const ex of listAccounts()) {
-      existingByEmail.set(ex.email.trim().toLowerCase(), ex)
-    }
-
+  connectCompanionAccounts: async ({ baseUrl, credentials, accounts: desktopAccounts }) => {
     const synced: StoredAccount[] = []
     let skippedDirect = 0
-    for (const acc of desktopAccounts) {
-      const normalizedEmail = acc.email.trim().toLowerCase()
-      const existing = existingByEmail.get(normalizedEmail)
-      if (existing && existing.provider !== 'companion') {
+    let skippedOtherDesktop = 0
+    for (const { account: acc, state, existing } of await planCompanionAccounts(
+      desktopAccounts,
+      credentials.desktopId,
+      listAccounts()
+    )) {
+      if (state === 'direct') {
         // Never duplicate an account already connected directly (Gmail / Microsoft / IMAP)
         skippedDirect += 1
+        continue
+      }
+      if (state === 'other-desktop') {
+        // Paired with a different desktop: never move it here unless the user removes it first
+        skippedOtherDesktop += 1
         continue
       }
 
       const accountId =
         existing?.id || `acc-comp-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
-      await saveCompanionToken(accountId, token)
+      await saveCompanionToken(accountId, credentials)
       const stored: StoredAccount = {
         id: accountId,
         provider: 'companion',
@@ -544,7 +549,6 @@ export const useMobileStore = create<MobileAppState>((set, get) => ({
         syncStatus: 'syncing'
       }
       upsertAccount(stored)
-      existingByEmail.set(normalizedEmail, stored)
       synced.push(stored)
     }
 
@@ -556,12 +560,16 @@ export const useMobileStore = create<MobileAppState>((set, get) => ({
       }
       get().reloadFromDb()
       if (synced.length > 0) {
-        const suffix = skippedDirect > 0 ? ` (${skippedDirect} already connected directly)` : ''
+        const suffix =
+          (skippedDirect > 0 ? ` (${skippedDirect} already connected directly)` : '') +
+          (skippedOtherDesktop > 0 ? ` (${skippedOtherDesktop} paired with another desktop)` : '')
         get().showToast(
           `Synced ${synced.length} Desktop account${synced.length === 1 ? '' : 's'}${suffix}`,
           undefined,
           2800
         )
+      } else if (skippedOtherDesktop > 0) {
+        get().showToast('Selected accounts are paired with another desktop. Remove them first.', undefined, 2800)
       } else if (skippedDirect > 0) {
         get().showToast('Selected accounts are already connected directly on this phone', undefined, 2600)
       }

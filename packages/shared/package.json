@@ -12,7 +12,8 @@
     "./html-entities": "./src/html-entities.ts",
     "./classifier": "./src/classifier.ts",
     "./presets": "./src/presets.ts",
-    "./search-parser": "./src/search-parser.ts"
+    "./search-parser": "./src/search-parser.ts",
+    "./companion": "./src/companion.ts"
   },
   "scripts": {
     "typecheck": "tsc --noEmit -p tsconfig.json"
