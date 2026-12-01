@@ -198,10 +198,30 @@ describe('who sent a message', () => {
     expect(sentCount('jane@example.invalid')).toBe(0)
     expect(db.getRecentSentBodies('acc-1')).toEqual([])
     expect(db.getSentSamplesForAccounts(['acc-1'])).toEqual([])
-    expect(db.getThreadDetail('acc-1|i')!.messages[0].isSent).toBe(false)
 
     db.backfillContactsFromMessages(true)
     expect(sentCount('jane@example.invalid')).toBe(0)
+  })
+
+  it('clears a sent mark stored by an older version outside the Sent folder when the database opens, keeping server-filed ones', () => {
+    const mine = { from: { name: 'Me', email: 'me@example.com' }, isSent: true }
+    db.upsertMessageAndThread(row({ ...mine, id: 'acc-1|forged', threadId: 'acc-1|a' }), 'a')
+    db.upsertMessageAndThread(row({ ...mine, id: 'acc-1|filed', threadId: 'acc-1|b', folderRole: 'sent', folderName: 'Sent' }), 'b')
+    db.upsertMessageAndThread(row({ ...mine, id: 'acc-1|labelled', threadId: 'acc-1|c', labels: ['INBOX', 'SENT'] }), 'c')
+    ;(db as unknown as { db: { close(): void } }).db.close()
+    db = new GlassmailDB(dir)
+    expect(db.getThreadDetail('acc-1|a')!.messages[0].isSent).toBe(false)
+    expect(db.getThreadDetail('acc-1|b')!.messages[0].isSent).toBe(true)
+    expect(db.getThreadDetail('acc-1|c')!.messages[0].isSent).toBe(true)
+  })
+
+  it('keeps an earlier Date header, so mail moved in from another mailbox shows when it was written', async () => {
+    server.boxes.INBOX = [
+      { uid: 9, source: rfc822(forgedSelfHeaders('Thu, 01 Jan 2015 00:00:00 +0000'), 'Old'), internalDate: new Date(Date.UTC(2026, 0, 5)) }
+    ]
+    await syncImapAccount(account, secrets, db, 50, folder('INBOX', 'inbox'))
+    const thread = db.listThreads({ accountIds: ['acc-1'], mailbox: 'inbox' })[0]
+    expect(thread.lastMessageAt).toBe(Date.UTC(2015, 0, 1))
   })
 })
 

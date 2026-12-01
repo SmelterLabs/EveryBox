@@ -912,9 +912,15 @@ export class GlassmailDB {
           FROM messages m
           JOIN accounts a ON a.id = m.account_id
           WHERE m.is_sent = 1
-            AND m.folder_role = 'inbox'
-            AND COALESCE(json_extract(m.from_json, '$.email'), '') != ''
-            AND LOWER(json_extract(m.from_json, '$.email')) != LOWER(a.email)
+            AND (
+              (m.folder_role = 'inbox'
+                AND COALESCE(json_extract(m.from_json, '$.email'), '') != ''
+                AND LOWER(json_extract(m.from_json, '$.email')) != LOWER(a.email))
+              -- Older versions also marked mail as sent when its From line merely named the account's own
+              -- address. Only the server's filing counts: the Sent folder, or Gmail's SENT label.
+              OR (COALESCE(m.folder_role, '') != 'sent'
+                AND NOT EXISTS (SELECT 1 FROM json_each(COALESCE(m.labels_json, '[]')) WHERE value = 'SENT'))
+            )
         `)
         .all() as { id: string; thread_id: string }[]
       if (rows.length === 0) return
@@ -2624,8 +2630,7 @@ export class GlassmailDB {
         isRead: Boolean(m.is_read),
         isStarred: Boolean(m.is_starred),
         isDraft: Boolean(m.is_draft),
-        // Rows from older versions may carry is_sent from a From line naming the account's own address
-        isSent: Boolean(m.is_sent) && m.folder_role === 'sent',
+        isSent: Boolean(m.is_sent),
         folderRole: m.folder_role as Folder['role'],
         folderName: m.folder_name ? String(m.folder_name) : undefined,
         labels: JSON.parse(String(m.labels_json || '[]')),

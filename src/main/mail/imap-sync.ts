@@ -372,14 +372,13 @@ export async function syncImapAccount(
                   }
                 })
 
-                // The server's receive time orders the thread. The sender writes the Date header, so it only stands in
-                // when the server gives none, and never later than now.
+                // The sender writes the Date header, so it can never place a message later than the server received
+                // it (or than now, when the server gives no receive time). An earlier header date is kept, so mail
+                // moved in from another mailbox still shows when it was written.
                 const internalDateMs = msg.internalDate ? new Date(msg.internalDate).getTime() : NaN
                 const headerDateMs = parsed.date?.getTime() ?? NaN
-                const msgDate =
-                  Number.isFinite(internalDateMs) && internalDateMs > 0
-                    ? internalDateMs
-                    : Math.min(Number.isFinite(headerDateMs) && headerDateMs > 0 ? headerDateMs : Date.now(), Date.now())
+                const receivedMs = Number.isFinite(internalDateMs) && internalDateMs > 0 ? internalDateMs : Date.now()
+                const msgDate = Number.isFinite(headerDateMs) && headerDateMs > 0 ? Math.min(headerDateMs, receivedMs) : receivedMs
                 const message: Message = {
                   id: msgId,
                   accountId: account.id,
