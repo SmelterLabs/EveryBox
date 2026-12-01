@@ -39,7 +39,8 @@ export interface NativeImapMessage {
   uid: number
   folderRole: 'inbox' | 'sent' | 'archive' | 'trash' | 'junk'
   folderPath: string
-  messageId: string
+  // Absent when the message has no Message-ID header
+  messageId?: string | null
   inReplyTo?: string | null
   references?: string | null
   listUnsubscribe?: string | null
