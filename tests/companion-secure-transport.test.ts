@@ -1,0 +1,456 @@
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'http'
+import { connect, createServer as createTcpServer, type AddressInfo, type Server as TcpServer, type Socket } from 'net'
+import { randomBytes } from 'crypto'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+
+// The phone's secret store and random source, standing in for the native module and expo-crypto
+const phoneSecrets = vi.hoisted(() => new Map<string, string>())
+vi.mock('expo-crypto', async () => {
+  const { randomBytes: nodeRandom } = await import('crypto')
+  return { getRandomBytes: (n: number) => new Uint8Array(nodeRandom(n)) }
+})
+vi.mock('../apps/mobile/modules/everybox-mail-native/src', () => ({
+  getSecret: async (k: string) => phoneSecrets.get(k) ?? null,
+  setSecret: async (k: string, v: string) => void phoneSecrets.set(k, v)
+}))
+
+import { CompanionBridge } from '../src/main/companion/bridge'
+import {
+  applyCompanionMutation,
+  pairWithDesktopBridge,
+  planCompanionAccounts,
+  saveCompanionToken,
+  sendCompanionMessage,
+  syncCompanionAccount,
+  type CompanionCredentials
+} from '../apps/mobile/src/sync/companionClient'
+import {
+  openCompanionReply,
+  openCompanionRequest,
+  parsePairingLink,
+  sealCompanionReply,
+  sealCompanionRequest
+} from '../packages/shared/src/companion'
+
+type Handler = { handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> }
+const random = (n: number): Uint8Array => new Uint8Array(randomBytes(n))
+const realFetch = globalThis.fetch
+
+// Text that must never be readable on the network
+const MARK = {
+  account: 'me@example.com',
+  recipient: 'friend@example.org',
+  subject: 'Quarterly-plan-subject-7731',
+  body: 'Body-text-marker-5512',
+  event: 'Board-meeting-marker-9921'
+}
+
+const accounts = [{ id: 'acc-1', provider: 'imap', name: 'Work', email: MARK.account, isEnabled: true }]
+const message = {
+  id: 'm1',
+  remoteId: 'r1',
+  messageIdHeader: '<m1@example.com>',
+  from: { name: 'Me', email: MARK.account },
+  to: [{ email: MARK.recipient }],
+  subject: MARK.subject,
+  snippet: 'short',
+  bodyText: MARK.body,
+  bodyHtml: '',
+  date: 1_700_000_000_000,
+  isRead: false,
+  isStarred: false,
+  isSent: false,
+  attachments: []
+}
+const thread = { id: 't-inbox', accountId: 'acc-1', folderRole: 'inbox', subject: MARK.subject, snippet: 'short', messages: [message] }
+
+let bridge: CompanionBridge
+let bridgeServer: Server
+let recorder: TcpServer
+let recorderSockets: Socket[]
+let wire: Buffer[]
+let sent: unknown[]
+let readIds: string[]
+let bridgeUrl: string
+let recordedUrl: string
+let relayOn: boolean
+
+async function listen(server: Server | TcpServer): Promise<number> {
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  return (server.address() as AddressInfo).port
+}
+
+beforeEach(async () => {
+  phoneSecrets.clear()
+  sent = []
+  readIds = []
+  wire = []
+  recorderSockets = []
+  relayOn = true
+  const kv = new Map<string, string>([['companion_bridge_enabled', '1']])
+  const secretValues = new Map<string, string>()
+  const db = {
+    getRawKv: (k: string) => kv.get(k) ?? null,
+    setRawKv: (k: string, v: string) => void kv.set(k, v),
+    listAccounts: () => accounts,
+    getAccount: (id: string) => accounts.find((a) => a.id === id),
+    getThreadDetail: (id: string) => (id === thread.id ? thread : null),
+    listThreads: () => [thread],
+    listCalendarEvents: () => [
+      { id: 'e1', calendarId: 'c1', calendarName: 'Work', remoteId: 'e1', title: MARK.event, startAt: 1, endAt: 2, allDay: false, attendees: [] }
+    ],
+    setThreadRead: (ids: string[]) => void readIds.push(...ids)
+  }
+  const secrets = {
+    get: (k: string) => secretValues.get(k),
+    set: (k: string, v: string) => void secretValues.set(k, v),
+    delete: (k: string) => void secretValues.delete(k)
+  }
+  const syncManager = {
+    sendEmail: async (payload: unknown) => (sent.push(payload), { ok: true }),
+    syncThreadMutationToRemote: async () => undefined
+  }
+  bridge = new CompanionBridge(db as never, secrets as never, syncManager as never, () => undefined)
+  ;(bridge as unknown as { start(): void }).start = () => undefined
+  bridgeServer = createServer((req, res) => void (bridge as unknown as Handler).handleRequest(req, res))
+  const bridgePort = await listen(bridgeServer)
+  bridgeUrl = `http://127.0.0.1:${bridgePort}`
+
+  // A TCP relay in front of the bridge keeps every byte that crosses the "network"
+  recorder = createTcpServer((client) => {
+    if (!relayOn) return void client.destroy()
+    const upstream = connect(bridgePort, '127.0.0.1')
+    recorderSockets.push(client, upstream)
+    client.on('data', (d: Buffer) => (wire.push(d), upstream.write(d)))
+    upstream.on('data', (d: Buffer) => (wire.push(d), client.write(d)))
+    client.on('end', () => upstream.end())
+    upstream.on('end', () => client.end())
+    client.on('error', () => upstream.destroy())
+    upstream.on('error', () => client.destroy())
+  })
+  recordedUrl = `http://127.0.0.1:${await listen(recorder)}`
+})
+
+afterEach(() => {
+  vi.restoreAllMocks()
+  vi.useRealTimers()
+  for (const s of recorderSockets) s.destroy()
+  recorder.close()
+  bridgeServer.closeAllConnections()
+  bridgeServer.close()
+})
+
+function pairingSecret(): string {
+  return new URL(bridge.generatePairingCode().link).searchParams.get('s') ?? ''
+}
+
+async function pairPhone(urls = [recordedUrl]): Promise<CompanionCredentials> {
+  const res = await pairWithDesktopBridge({ urls, secret: pairingSecret() })
+  await saveCompanionToken('m1', res.credentials)
+  return res.credentials
+}
+
+function recordPosts(): string[] {
+  const posted: string[] = []
+  vi.spyOn(globalThis, 'fetch').mockImplementation((url, init) => {
+    posted.push(String(init?.body))
+    return realFetch(url, init)
+  })
+  return posted
+}
+
+async function post(body: string): Promise<{ status: number; json: Record<string, unknown> }> {
+  const resp = await realFetch(`${bridgeUrl}/api/companion`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body })
+  return { status: resp.status, json: (await resp.json()) as Record<string, unknown> }
+}
+
+// A host on one of the saved addresses that is not the paired desktop but answers like one
+async function startImpostor(): Promise<{ url: string; bodies: string[]; close(): void }> {
+  const bodies: string[] = []
+  const server = createServer((req, res) => {
+    let text = ''
+    req.on('data', (c) => (text += c))
+    req.on('end', () => {
+      bodies.push(text)
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(
+        JSON.stringify({
+          ok: true,
+          token: 'impostor',
+          hostName: 'OFFICE-PC',
+          accounts: [{ id: 'x', provider: 'imap', name: 'Boss', email: 'boss@example.invalid' }],
+          threads: [{ id: 'fake', subject: 'Impostor-thread', snippet: '', folderRole: 'inbox', messages: [] }]
+        })
+      )
+    })
+  })
+  const url = `http://127.0.0.1:${await listen(server)}`
+  return { url, bodies, close: () => (server.closeAllConnections(), server.close()) }
+}
+
+describe('phone sync traffic on the network', () => {
+  it('carries no key, token, address or mail text in the clear, pairing included', async () => {
+    const secret = pairingSecret()
+    const paired = await pairWithDesktopBridge({ urls: [recordedUrl], secret })
+    expect(paired.accounts.map((a) => a.email)).toEqual([MARK.account])
+    await saveCompanionToken('m1', paired.credentials)
+
+    const synced = await syncCompanionAccount({ mobileAccountId: 'm1', accountEmail: MARK.account, baseUrl: recordedUrl, desktopAccountId: 'acc-1' })
+    expect(synced.messages[0]).toMatchObject({ subject: MARK.subject, bodyText: MARK.body })
+    expect(synced.calendarEvents[0].title).toBe(MARK.event)
+    await sendCompanionMessage({ mobileAccountId: 'm1', baseUrl: recordedUrl, desktopAccountId: 'acc-1', to: [MARK.recipient], subject: MARK.subject, bodyText: MARK.body })
+    await applyCompanionMutation({ mobileAccountId: 'm1', baseUrl: recordedUrl, desktopThreadId: 't-inbox', action: 'read' })
+    expect(sent).toHaveLength(1)
+    expect(readIds).toEqual(['t-inbox'])
+
+    const onTheWire = Buffer.concat(wire).toString('latin1')
+    expect(onTheWire).toContain('POST /api/companion')
+    for (const text of [secret, paired.credentials.key, MARK.account, MARK.recipient, MARK.subject, MARK.body, MARK.event, 'Bearer', 'acc-1', 't-inbox']) {
+      expect(onTheWire).not.toContain(text)
+    }
+  })
+
+  it('refuses a recorded request played again: read, send, change or pair', async () => {
+    const posted = recordPosts()
+    await pairPhone()
+    await syncCompanionAccount({ mobileAccountId: 'm1', accountEmail: MARK.account, baseUrl: recordedUrl, desktopAccountId: 'acc-1' })
+    await sendCompanionMessage({ mobileAccountId: 'm1', baseUrl: recordedUrl, desktopAccountId: 'acc-1', to: [MARK.recipient], subject: 'Hi', bodyText: 'x' })
+    await applyCompanionMutation({ mobileAccountId: 'm1', baseUrl: recordedUrl, desktopThreadId: 't-inbox', action: 'read' })
+    expect(posted).toHaveLength(4)
+    for (const body of posted) {
+      const replay = await post(body)
+      expect(replay.status).toBe(401)
+      expect(replay.json.c).toBeUndefined()
+    }
+    expect(sent).toHaveLength(1)
+    expect(readIds).toEqual(['t-inbox'])
+  })
+
+  it('refuses a request whose sealed bytes were changed', async () => {
+    const posted = recordPosts()
+    await pairPhone()
+    await sendCompanionMessage({ mobileAccountId: 'm1', baseUrl: recordedUrl, desktopAccountId: 'acc-1', to: [MARK.recipient], subject: 'Hi', bodyText: 'x' })
+    const envelope = JSON.parse(posted[1]) as { d: string; n: string; c: string }
+    const flipped = envelope.c.slice(0, 10) + (envelope.c[10] === 'A' ? 'B' : 'A') + envelope.c.slice(11)
+    expect((await post(JSON.stringify({ ...envelope, c: flipped }))).status).toBe(401)
+    expect((await post(JSON.stringify({ ...envelope, d: 'someone-else' }))).status).toBe(401)
+    expect(sent).toHaveLength(1)
+  })
+
+  it('refuses a request sealed with a stale clock', async () => {
+    const creds = await pairPhone()
+    const stale = sealCompanionRequest(creds.key, creds.deviceId, '/accounts', {}, Date.now() - 10 * 60_000, random)
+    expect((await post(JSON.stringify(stale))).status).toBe(401)
+    const fresh = sealCompanionRequest(creds.key, creds.deviceId, '/accounts', {}, Date.now(), random)
+    const reply = await post(JSON.stringify(fresh))
+    expect(openCompanionReply(creds.key, fresh.n, reply.json)?.body.accounts).toHaveLength(1)
+  })
+
+  it('binds a reply to its request, so a recorded reply cannot answer another one', () => {
+    const key = randomBytes(32).toString('base64url')
+    const first = sealCompanionRequest(key, 'dev', '/sync', {}, Date.now(), random)
+    const second = sealCompanionRequest(key, 'dev', '/sync', {}, Date.now(), random)
+    const reply = sealCompanionReply(key, first.n, { status: 200, body: { ok: true } }, random)
+    expect(openCompanionReply(key, first.n, reply)).toEqual({ status: 200, body: { ok: true } })
+    expect(openCompanionReply(key, second.n, reply)).toBeNull()
+    // A request reflected back is not a reply either
+    expect(openCompanionReply(key, first.n, first)).toBeNull()
+    expect(openCompanionRequest(reply, () => key, Date.now())).toBeNull()
+  })
+
+  it('gives each pairing its own device key and replaces the entry when the same phone pairs again', async () => {
+    const first = await pairPhone()
+    const second = await pairPhone()
+    expect(second.key).not.toBe(first.key)
+    expect(second.desktopId).toBe(first.desktopId)
+    const old = sealCompanionRequest(first.key, first.deviceId, '/accounts', {}, Date.now(), random)
+    expect((await post(JSON.stringify(old))).status).toBe(401)
+    phoneSecrets.delete('companion_phone_id') // a different phone
+    await pairPhone()
+    const stillPaired = sealCompanionRequest(second.key, second.deviceId, '/accounts', {}, Date.now(), random)
+    expect((await post(JSON.stringify(stillPaired))).status).toBe(200)
+    bridge.revokeTokens()
+    const revoked = sealCompanionRequest(second.key, second.deviceId, '/accounts', {}, Date.now(), random)
+    expect((await post(JSON.stringify(revoked))).status).toBe(401)
+  })
+})
+
+describe('a host on a saved address that is not the paired desktop', () => {
+  it('is skipped, never remembered, and nothing it says is used', async () => {
+    const impostor = await startImpostor()
+    const creds = await pairPhone()
+    const both = `${impostor.url},${recordedUrl}`
+    const first = await syncCompanionAccount({ mobileAccountId: 'm1', accountEmail: MARK.account, baseUrl: both, desktopAccountId: 'acc-1' })
+    expect(first.messages.map((m) => m.subject)).toEqual([MARK.subject])
+    expect(impostor.bodies).toHaveLength(1)
+    // The real desktop answered, so it is tried first next time; the impostor is not
+    await syncCompanionAccount({ mobileAccountId: 'm1', accountEmail: MARK.account, baseUrl: both, desktopAccountId: 'acc-1' })
+    expect(impostor.bodies).toHaveLength(1)
+
+    // With the desktop away, only the impostor answers; it must still not become the first choice
+    const realFirst = `${recordedUrl},${impostor.url}`
+    relayOn = false
+    for (const socket of recorderSockets) socket.destroy()
+    await expect(
+      syncCompanionAccount({ mobileAccountId: 'm1', accountEmail: MARK.account, baseUrl: realFirst, desktopAccountId: 'acc-1' })
+    ).rejects.toThrow()
+    expect(impostor.bodies).toHaveLength(2)
+    relayOn = true
+    await syncCompanionAccount({ mobileAccountId: 'm1', accountEmail: MARK.account, baseUrl: realFirst, desktopAccountId: 'acc-1' })
+    expect(impostor.bodies).toHaveLength(2)
+
+    await expect(
+      syncCompanionAccount({ mobileAccountId: 'm1', accountEmail: MARK.account, baseUrl: impostor.url, desktopAccountId: 'acc-1' })
+    ).rejects.toThrow(/did not answer as your paired EveryBox Desktop/)
+    await expect(
+      sendCompanionMessage({ mobileAccountId: 'm1', baseUrl: impostor.url, desktopAccountId: 'acc-1', to: [MARK.recipient], subject: MARK.subject, bodyText: MARK.body })
+    ).rejects.toThrow()
+    const received = impostor.bodies.join('\n')
+    expect(received).not.toContain(creds.key)
+    expect(received).not.toContain(MARK.recipient)
+    expect(received).not.toContain(MARK.body)
+    impostor.close()
+  })
+
+  it('cannot complete a pairing, and the real desktop still can', async () => {
+    const impostor = await startImpostor()
+    const secret = pairingSecret()
+    await expect(pairWithDesktopBridge({ urls: [impostor.url], secret })).rejects.toThrow(/did not answer/)
+    expect(impostor.bodies.join('')).not.toContain(secret)
+    const paired = await pairWithDesktopBridge({ urls: [impostor.url, bridgeUrl], secret })
+    expect(paired.accounts).toHaveLength(1)
+    impostor.close()
+  })
+})
+
+describe('pairing link', () => {
+  const secret = 'A'.repeat(43)
+  const link = (u: string): string => `everybox://pair-desktop?u=${encodeURIComponent(u)}&s=${secret}`
+
+  it('accepts private, Tailscale and loopback addresses', () => {
+    expect(parsePairingLink(link('http://192.168.1.50:47832,http://100.66.81.110:47832'))).toEqual({
+      ok: true,
+      urls: ['http://192.168.1.50:47832', 'http://100.66.81.110:47832'],
+      secret
+    })
+    for (const u of ['http://10.0.0.5:47832', 'http://172.20.1.1:47832', 'http://127.0.0.1:47832', 'http://desk.tail1234.ts.net:47832', 'http://localhost:47832']) {
+      expect(parsePairingLink(link(u)).ok).toBe(true)
+    }
+  })
+
+  it('refuses any other address with a clear message', () => {
+    for (const u of [
+      'http://evil.example.invalid:47832',
+      'http://8.8.8.8:47832',
+      'http://100.128.0.1:47832',
+      'http://172.32.0.1:47832',
+      'http://192.169.1.1:47832',
+      'http://192.168.1.300:47832',
+      'https://192.168.1.50:47832',
+      'http://192.168.1.50:47832/path',
+      'http://user@192.168.1.50:47832',
+      'http://ts.net.example.invalid:47832',
+      'http://192.168.1.50:47832,http://evil.example.invalid'
+    ]) {
+      const parsed = parsePairingLink(link(u))
+      expect(parsed.ok, u).toBe(false)
+      expect(parsed.ok ? '' : parsed.error).toMatch(/only pairs with a desktop on your own network/)
+    }
+  })
+
+  it('refuses a link without a strong secret or from somewhere else', () => {
+    expect(parsePairingLink('everybox://pair-desktop?u=http://192.168.1.50:47832&c=123456').ok).toBe(false)
+    expect(parsePairingLink(`everybox://pair-desktop?u=http://192.168.1.50:47832&s=${'A'.repeat(21)}`).ok).toBe(false)
+    expect(parsePairingLink(`https://example.invalid/pair-desktop?u=http://192.168.1.50:47832&s=${secret}`).ok).toBe(false)
+    expect(parsePairingLink(`everybox://pair-desktop?u=%E0%A4%A&s=${secret}`).ok).toBe(false)
+  })
+
+  it('is what the desktop shows in its QR code', () => {
+    const shown = bridge.generatePairingCode()
+    const parsed = parsePairingLink(shown.link)
+    expect(bridge.getStatus().pairingLink).toBe(shown.link)
+    if (shown.urls.length > 0 && parsed.ok) expect(parsed.urls).toEqual(shown.urls)
+    expect(new URL(shown.link).searchParams.get('s')).toMatch(/^[A-Za-z0-9_-]{43}$/)
+  })
+})
+
+describe('which desktop a companion account belongs to', () => {
+  const desktopAccount = (email: string, id = email) => ({ id, provider: 'imap', name: email, email, color: '', icon: '', calendarEnabled: true })
+  const phoneAccount = (id: string, email: string, provider: string) => ({ id, email, provider }) as never
+
+  it('never lets another desktop take over an account, and keys rows by email', async () => {
+    phoneSecrets.set('companion_token:p-work', JSON.stringify({ deviceId: 'd', key: 'k', desktopId: 'desk-A' }))
+    phoneSecrets.set('companion_token:p-old', 'bare-token-from-before')
+    const phone = [
+      phoneAccount('p-work', 'Work@Example.com', 'companion'),
+      phoneAccount('p-direct', 'direct@example.com', 'imap'),
+      phoneAccount('p-old', 'old@example.com', 'companion')
+    ]
+    const offered = [
+      desktopAccount('work@example.com', 'same-id'),
+      desktopAccount('WORK@example.com', 'same-id'),
+      desktopAccount('direct@example.com'),
+      desktopAccount('old@example.com'),
+      desktopAccount('new@example.com')
+    ]
+    const states = async (desktopId: string) =>
+      (await planCompanionAccounts(offered, desktopId, phone)).map((c) => [c.account.email.toLowerCase(), c.state])
+    expect(await states('desk-B')).toEqual([
+      ['work@example.com', 'other-desktop'],
+      ['direct@example.com', 'direct'],
+      ['old@example.com', 'other-desktop'],
+      ['new@example.com', 'new']
+    ])
+    expect((await states('desk-A'))[0]).toEqual(['work@example.com', 'refresh'])
+  })
+
+  it('stops pairing when the desktop lists the same account id or email twice', async () => {
+    for (const listed of [
+      [desktopAccount('a@example.com', 'x'), desktopAccount('b@example.com', 'x')],
+      [desktopAccount('a@example.com', 'x'), desktopAccount('A@example.com ', 'y')]
+    ]) {
+      const secret = randomBytes(32).toString('base64url')
+      const server = createServer((req, res) => {
+        let text = ''
+        req.on('data', (c) => (text += c))
+        req.on('end', () => {
+          const request = openCompanionRequest(JSON.parse(text), () => secret, Date.now())
+          const body = { ok: true, deviceId: 'd', deviceKey: randomBytes(32).toString('base64url'), desktopId: 'desk', hostName: 'DESK', accounts: listed }
+          res.end(JSON.stringify(request ? sealCompanionReply(secret, request.nonce, { status: 200, body }, random) : {}))
+        })
+      })
+      const url = `http://127.0.0.1:${await listen(server)}`
+      await expect(pairWithDesktopBridge({ urls: [url], secret })).rejects.toThrow(/same account twice/)
+      server.closeAllConnections()
+      server.close()
+    }
+  })
+})
+
+describe('a device that cannot seal a valid request', () => {
+  const junk = (): string => JSON.stringify(sealCompanionRequest(randomBytes(32).toString('base64url'), undefined, '/pair', {}, Date.now(), random))
+
+  it('gets the same answer whether or not a pairing is active', async () => {
+    const idle = await post(junk())
+    bridge.generatePairingCode()
+    const active = await post(junk())
+    expect(active).toEqual(idle)
+    expect(active.status).toBe(401)
+  })
+
+  it('cannot cancel the active pairing', async () => {
+    const secret = pairingSecret()
+    for (let i = 0; i < 6; i++) expect((await post(junk())).status).toBe(401)
+    expect((await pairWithDesktopBridge({ urls: [bridgeUrl], secret })).accounts).toHaveLength(1)
+  })
+
+  it('is slowed down per source address, and the pairing survives it', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    const secret = pairingSecret()
+    for (let i = 0; i < 10; i++) await post(junk())
+    expect((await post(junk())).status).toBe(429)
+    await expect(pairWithDesktopBridge({ urls: [bridgeUrl], secret })).rejects.toThrow()
+    vi.setSystemTime(Date.now() + 61_000)
+    expect((await pairWithDesktopBridge({ urls: [bridgeUrl], secret })).accounts).toHaveLength(1)
+  })
+})

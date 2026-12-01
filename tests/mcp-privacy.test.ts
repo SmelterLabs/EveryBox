@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { GlassmailDB } from '../src/main/db/database'
 import { seedDemoDataIfEmpty } from '../src/main/db/seed'
 import { handleToolCall } from '../src/main/mcp/tools'
+import type { Message } from '../src/shared/types'
 
 type Listed = { threads: { thread_id: string; from: string }[] }
 
@@ -85,5 +86,85 @@ describe('local agent (MCP) privacy', () => {
     const empty = mkdtempSync(join(tmpdir(), 'everybox-mcp-empty-'))
     expect(() => new GlassmailDB(empty, { readOnly: true })).toThrow()
     rmSync(empty, { recursive: true, force: true })
+  })
+
+  // Adds one message to a thread of the first account; unread mail in the inbox unless told otherwise
+  const addMessage = (threadId: string, m: Partial<Message> & { id: string }): string => {
+    const accountId = db.listAccounts()[0].id
+    const id = `${accountId}|${threadId}`
+    db.upsertMessageAndThread(
+      {
+        accountId,
+        threadId: id,
+        remoteId: m.id,
+        from: { name: 'Alice', email: 'alice@example.com' },
+        to: [{ name: 'Me', email: 'me@example.com' }],
+        cc: [],
+        bcc: [],
+        subject: 'Contract terms',
+        snippet: 'Inbox wording',
+        bodyText: 'Inbox wording',
+        bodyHtml: '',
+        date: Date.now() - 2 * 3600_000,
+        isRead: false,
+        isStarred: false,
+        isDraft: false,
+        isSent: false,
+        folderRole: 'inbox',
+        folderName: 'Inbox',
+        labels: [],
+        category: 'people',
+        hasAttachments: false,
+        attachments: [],
+        trackersBlocked: 0,
+        ...m
+      },
+      threadId
+    )
+    return id
+  }
+  const listedIds = (query: string): string[] =>
+    (handleToolCall(db, 'search_mail', { query }) as Listed).threads.map((t) => t.thread_id)
+
+  it('lists a thread by its newest visible message and never matches text from a hidden folder', () => {
+    shareWithAgents({ hiddenFolders: ['drafts', 'trash', 'junk'] })
+    const threadId = addMessage('mixed-folders', { id: 'mixed-inbox' })
+    addMessage('mixed-folders', {
+      id: 'mixed-draft',
+      subject: 'Re: Contract terms privatesubject',
+      snippet: 'Unsent zanzibarword reply',
+      bodyText: 'Unsent zanzibarword reply',
+      date: Date.now() - 3600_000,
+      isDraft: true,
+      isRead: true,
+      folderRole: 'drafts',
+      folderName: 'Drafts',
+      from: { name: 'Me', email: 'me@example.com' }
+    })
+
+    const found = handleToolCall(db, 'search_mail', { query: '' }) as { threads: { thread_id: string; snippet: string }[] }
+    expect(found.threads.find((t) => t.thread_id === threadId)?.snippet).toContain('Inbox wording')
+    for (const tool of ['search_mail', 'overview']) {
+      const text = JSON.stringify(handleToolCall(db, tool, { query: '', days: 30 }))
+      expect(text).not.toMatch(/zanzibarword|privatesubject/)
+    }
+    expect(listedIds('zanzibarword')).not.toContain(threadId)
+    expect(listedIds('wording')).toContain(threadId)
+  })
+
+  it('leaves out a thread when a hidden sender wrote any message in it, not only the first one', () => {
+    shareWithAgents({ hiddenSenders: ['hr@example.com'] })
+    const threadId = addMessage('hidden-reply', { id: 'hidden-1', subject: 'Review notes' })
+    addMessage('hidden-reply', {
+      id: 'hidden-2',
+      subject: 'Re: Review notes',
+      from: { name: 'HR', email: 'hr@example.com' },
+      date: Date.now() - 3600_000
+    })
+    addMessage('hidden-reply', { id: 'hidden-3', subject: 'Re: Review notes', date: Date.now() - 1800_000 })
+
+    expect(listedIds('')).not.toContain(threadId)
+    expect(listedIds('Review')).not.toContain(threadId)
+    expect(JSON.stringify(handleToolCall(db, 'overview', { days: 30 }))).not.toContain(threadId)
   })
 })

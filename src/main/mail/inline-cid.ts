@@ -7,7 +7,7 @@ import type { GlassmailDB } from '../db/database'
 import { getGoogleOAuthClientSecret, type SecretStore } from '../security/secrets'
 import { getAuthorizedGoogleClient } from './gmail-oauth'
 import { fetchGmailAttachment } from './gmail-sync'
-import { fetchImapAttachment } from './imap-sync'
+import { fetchImapInlineImages } from './imap-sync'
 import { saveOutlookComAttachment } from './outlook-com-sync'
 
 export const SAFE_INLINE_IMAGE_MIME = /^image\/(png|jpeg|jpg|gif|webp|bmp|avif)$/i
@@ -90,61 +90,71 @@ export function replaceCidImagesInHtml(
   return { html, replacedCount }
 }
 
-async function fetchAttachmentBuffer(
+// Fetches the given inline images of one message, keyed by attachment id. Each image is fetched once, one at a time.
+async function fetchInlineImages(
   account: Account,
   msg: Message,
-  att: Attachment,
+  images: Attachment[],
   secrets: SecretStore,
   getGmailAuth: () => ReturnType<typeof getAuthorizedGoogleClient>
-): Promise<Buffer | null> {
-  if (account.provider === 'gmail' && msg.remoteId && att.remoteAttachmentId) {
-    const auth = await getGmailAuth()
-    if (auth) {
-      return fetchGmailAttachment(auth, msg.remoteId, att.remoteAttachmentId)
+): Promise<Map<string, Buffer>> {
+  const found = new Map<string, Buffer>()
+  if (account.provider === 'imap') {
+    // One connection, and only the image parts themselves, matched by Content-ID
+    const byCid = await fetchImapInlineImages(account, secrets, {
+      uid: Number(msg.remoteId),
+      folderRole: msg.folderRole || 'inbox',
+      folderName: msg.folderName,
+      contentIds: new Set(images.flatMap((att) => (att.contentId ? [normalizeContentId(att.contentId)] : []))),
+      maxBytes: MAX_INLINE_IMAGE_BYTES
+    })
+    for (const att of images) {
+      const buf = att.contentId ? byCid.get(normalizeContentId(att.contentId)) : undefined
+      if (buf) found.set(att.id, buf)
     }
-    return null
+    return found
   }
-  if (account.provider === 'imap' && msg.remoteId && att.filename) {
-    const uid = Number(msg.remoteId)
-    if (Number.isFinite(uid) && uid > 0) {
-      return fetchImapAttachment(account, secrets, {
-        uid,
-        folderRole: msg.folderRole || 'inbox',
-        folderName: msg.folderName,
-        filename: att.filename
-      })
+  for (const att of images) {
+    let buf: Buffer | null = null
+    if (account.provider === 'gmail' && msg.remoteId && att.remoteAttachmentId) {
+      const auth = await getGmailAuth()
+      if (auth) buf = await fetchGmailAttachment(auth, msg.remoteId, att.remoteAttachmentId)
+    } else if (account.provider === 'outlook-local' && msg.remoteId && att.filename) {
+      const tempPath = join(tmpdir(), `everybox-cid-${randomUUID()}.bin`)
+      try {
+        if ((await saveOutlookComAttachment(msg.remoteId, att.filename, tempPath)).ok) buf = await readFile(tempPath)
+      } finally {
+        await rm(tempPath, { force: true })
+      }
     }
-    return null
+    if (buf && buf.length > 0 && buf.length <= MAX_INLINE_IMAGE_BYTES) found.set(att.id, buf)
   }
-  if (account.provider === 'outlook-local' && msg.remoteId && att.filename) {
-    const tempPath = join(tmpdir(), `everybox-cid-${randomUUID()}.bin`)
-    try {
-      const res = await saveOutlookComAttachment(msg.remoteId, att.filename, tempPath)
-      if (!res.ok) return null
-      return await readFile(tempPath)
-    } catch {
-      return null
-    } finally {
-      await rm(tempPath, { force: true }).catch(() => {})
-    }
-  }
-  return null
+  return found
 }
+
+// Messages whose inline images could not all be fetched, with the time of that try. They are not asked again
+// until FAILED_LOOKUP_RETRY_MS has passed, so a broken or hostile message is not refetched on every open.
+const failedLookups = new Map<string, number>()
+const FAILED_LOOKUP_RETRY_MS = 30 * 60_000
+// A thread that is still being resolved; another open of it waits for that work instead of fetching again.
+const inFlight = new Map<string, Promise<ThreadDetail | null>>()
 
 /**
  * Resolves `cid:` inline raster images (and repairs any previously truncated `data:image/` tags)
  * in a thread's HTML messages on demand and persists the rewritten `body_html` in SQLite so
  * subsequent opens are instant and offline-ready.
  */
-export async function resolveInlineCidImagesForThread(
+export function resolveInlineCidImagesForThread(
   detail: ThreadDetail | null,
   db: GlassmailDB,
   secrets: SecretStore
 ): Promise<ThreadDetail | null> {
-  if (!detail || !detail.messages || detail.messages.length === 0) return detail
+  if (!detail || !detail.messages || detail.messages.length === 0) return Promise.resolve(detail)
+  const running = inFlight.get(detail.id)
+  if (running) return running
 
   const account = db.getAccount(detail.accountId)
-  if (!account || account.isDemo) return detail
+  if (!account || account.isDemo) return Promise.resolve(detail)
 
   let gmailAuthPromise: ReturnType<typeof getAuthorizedGoogleClient> | null = null
   const getGmailAuth = () => {
@@ -160,88 +170,58 @@ export async function resolveInlineCidImagesForThread(
     return gmailAuthPromise
   }
 
-  for (const msg of detail.messages) {
-    if (!msg.bodyHtml) continue
-    const hasCid = /cid:/i.test(msg.bodyHtml)
-    const hasTruncatedDataImg = hasTruncatedDataImageTag(msg.bodyHtml)
-    if (!hasCid && !hasTruncatedDataImg) continue
+  const job = (async () => {
+    for (const msg of detail.messages) {
+      if (!msg.bodyHtml) continue
+      const failedAt = failedLookups.get(msg.id)
+      if (failedAt !== undefined && Date.now() - failedAt < FAILED_LOOKUP_RETRY_MS) continue
+      const referenced = extractReferencedCidIds(msg.bodyHtml)
+      const truncated = hasTruncatedDataImageTag(msg.bodyHtml)
+      if (referenced.size === 0 && !truncated) continue
 
-    let updatedHtml = msg.bodyHtml
-    let changed = false
-
-    if (hasCid) {
-      const referenced = extractReferencedCidIds(updatedHtml)
-      if (referenced.size > 0) {
-        const candidates = (msg.attachments || [])
-          .filter((att) => {
-            if (!att.contentId) return false
-            if (!isSafeInlineImageMime(att.mimeType)) return false
-            if (att.size && att.size > MAX_INLINE_IMAGE_BYTES) return false
-            return referenced.has(normalizeContentId(att.contentId))
-          })
-          .slice(0, MAX_INLINE_IMAGES_PER_MESSAGE)
-
-        if (candidates.length > 0) {
-          const cidDataUrls = new Map<string, string>()
-          await Promise.allSettled(
-            candidates.map(async (att) => {
-              const mime = att.mimeType.trim().split(';')[0].trim().toLowerCase()
-              const key = normalizeContentId(att.contentId!)
-              const buf = await fetchAttachmentBuffer(account, msg, att, secrets, getGmailAuth)
-              if (buf && buf.length > 0 && buf.length <= MAX_INLINE_IMAGE_BYTES) {
-                cidDataUrls.set(key, `data:${mime};base64,${buf.toString('base64')}`)
-              }
-            })
-          )
-          if (cidDataUrls.size > 0) {
-            const { html, replacedCount } = replaceCidImagesInHtml(updatedHtml, cidDataUrls)
-            if (replacedCount > 0) {
-              updatedHtml = html
-              changed = true
-            }
-          }
-        }
-      }
-    }
-
-    if (hasTruncatedDataImageTag(updatedHtml)) {
-      const inlineImages = (msg.attachments || [])
-        .filter((att) => {
-          if (!att.isInline && !att.contentId) return false
-          if (!isSafeInlineImageMime(att.mimeType)) return false
-          if (att.size && att.size > MAX_INLINE_IMAGE_BYTES) return false
-          return true
-        })
+      const images = (msg.attachments || []).filter(
+        (att) => isSafeInlineImageMime(att.mimeType) && !(att.size && att.size > MAX_INLINE_IMAGE_BYTES)
+      )
+      const cidImages = images
+        .filter((att) => att.contentId && referenced.has(normalizeContentId(att.contentId)))
         .slice(0, MAX_INLINE_IMAGES_PER_MESSAGE)
+      const repairImages = truncated
+        ? images.filter((att) => att.isInline || att.contentId).slice(0, MAX_INLINE_IMAGES_PER_MESSAGE)
+        : []
+      const wanted = Array.from(new Set([...cidImages, ...repairImages]))
+      if (wanted.length === 0) continue
 
-      if (inlineImages.length > 0) {
-        const dataUrls: string[] = []
-        for (const att of inlineImages) {
-          const mime = att.mimeType.trim().split(';')[0].trim().toLowerCase()
-          const buf = await fetchAttachmentBuffer(account, msg, att, secrets, getGmailAuth)
-          if (buf && buf.length > 0 && buf.length <= MAX_INLINE_IMAGE_BYTES) {
-            dataUrls.push(`data:${mime};base64,${buf.toString('base64')}`)
-          }
-        }
-        if (dataUrls.length > 0) {
-          const { html, replacedCount } = repairTruncatedDataImageTags(updatedHtml, dataUrls)
-          if (replacedCount > 0) {
-            updatedHtml = html
-            changed = true
-          }
+      // A failed fetch only leaves the images out; the thread still opens
+      const buffers = await fetchInlineImages(account, msg, wanted, secrets, getGmailAuth).catch(
+        () => new Map<string, Buffer>()
+      )
+      if (buffers.size < wanted.length) {
+        if (failedLookups.size > 5000) failedLookups.clear()
+        failedLookups.set(msg.id, Date.now())
+      }
+      const dataUrl = (att: Attachment): string[] => {
+        const buf = buffers.get(att.id)
+        const mime = att.mimeType.trim().split(';')[0].trim().toLowerCase()
+        return buf ? [`data:${mime};base64,${buf.toString('base64')}`] : []
+      }
+
+      let updatedHtml = replaceCidImagesInHtml(
+        msg.bodyHtml,
+        new Map(cidImages.flatMap((att) => dataUrl(att).map((url) => [normalizeContentId(att.contentId!), url] as const)))
+      ).html
+      if (truncated) updatedHtml = repairTruncatedDataImageTags(updatedHtml, repairImages.flatMap(dataUrl)).html
+
+      if (updatedHtml !== msg.bodyHtml) {
+        msg.bodyHtml = updatedHtml
+        try {
+          db.updateMessageBodyHtml(msg.id, updatedHtml)
+        } catch {
+          // Non-fatal: still return resolved HTML for this view
         }
       }
     }
-
-    if (changed) {
-      msg.bodyHtml = updatedHtml
-      try {
-        db.updateMessageBodyHtml(msg.id, updatedHtml)
-      } catch {
-        // Non-fatal: still return resolved HTML for this view
-      }
-    }
-  }
-
-  return detail
+    return detail
+  })().finally(() => inFlight.delete(detail.id))
+  inFlight.set(detail.id, job)
+  return job
 }

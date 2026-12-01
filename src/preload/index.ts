@@ -255,8 +255,11 @@ const api = {
     ollamaUrl?: string
     lmStudioUrl?: string
   }): Promise<LocalAIStatus> => ipcRenderer.invoke('ai:detect-local', overrides),
-  askAssistant: (question: string, accountIds?: string[]): Promise<AssistantResponse> =>
-    ipcRenderer.invoke('ai:ask', question, accountIds),
+  askAssistant: (
+    question: string,
+    accountIds?: string[],
+    askedAbout?: { subject: string; text: string }
+  ): Promise<AssistantResponse> => ipcRenderer.invoke('ai:ask', question, accountIds, askedAbout),
   summarizeThread: (threadId: string, forceRefresh?: boolean): Promise<ThreadAISummary> =>
     ipcRenderer.invoke('ai:summarize', threadId, forceRefresh),
   draftReply: (opts: {
@@ -393,7 +396,7 @@ const api = {
     urls: string[]
     addresses: Array<{ url: string; label: string; kind: 'lan' | 'vpn'; interfaceName: string }>
     hasPairedToken: boolean
-    pairingCode: string | null
+    pairingLink: string | null
     pairingExpiresAt: number | null
   }> => ipcRenderer.invoke('companion:status'),
   setCompanionEnabled: (enabled: boolean): Promise<{
@@ -404,11 +407,11 @@ const api = {
     urls: string[]
     addresses: Array<{ url: string; label: string; kind: 'lan' | 'vpn'; interfaceName: string }>
     hasPairedToken: boolean
-    pairingCode: string | null
+    pairingLink: string | null
     pairingExpiresAt: number | null
   }> => ipcRenderer.invoke('companion:set-enabled', enabled),
   generateCompanionPairingCode: (): Promise<{
-    code: string
+    link: string
     expiresAt: number
     urls: string[]
   }> => ipcRenderer.invoke('companion:generate-code'),
@@ -420,7 +423,7 @@ const api = {
     urls: string[]
     addresses: Array<{ url: string; label: string; kind: 'lan' | 'vpn'; interfaceName: string }>
     hasPairedToken: boolean
-    pairingCode: string | null
+    pairingLink: string | null
     pairingExpiresAt: number | null
   }> => ipcRenderer.invoke('companion:revoke-tokens'),
 

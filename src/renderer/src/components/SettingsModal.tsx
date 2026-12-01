@@ -99,7 +99,7 @@ export const SettingsModal: React.FC = () => {
     urls: string[]
     addresses: Array<{ url: string; label: string; kind: 'lan' | 'vpn'; interfaceName: string }>
     hasPairedToken: boolean
-    pairingCode: string | null
+    pairingLink: string | null
     pairingExpiresAt: number | null
   } | null>(null)
   const [companionQrDataUrl, setCompanionQrDataUrl] = useState<string | null>(null)
@@ -122,13 +122,11 @@ export const SettingsModal: React.FC = () => {
 
   useEffect(() => {
     let cancelled = false
-    const code = companionStatus?.pairingCode
-    const urls = companionStatus?.urls || []
-    if (!companionStatus?.enabled || !code || urls.length === 0) {
+    const pairUri = companionStatus?.pairingLink
+    if (!companionStatus?.enabled || !pairUri || companionStatus.urls.length === 0) {
       setCompanionQrDataUrl(null)
       return
     }
-    const pairUri = `everybox://pair-desktop?u=${encodeURIComponent(urls.join(','))}&c=${encodeURIComponent(code)}`
     void QRCode.toDataURL(pairUri, {
       width: 220,
       margin: 2,
@@ -143,7 +141,7 @@ export const SettingsModal: React.FC = () => {
     return () => {
       cancelled = true
     }
-  }, [companionStatus?.enabled, companionStatus?.pairingCode, companionStatus?.urls])
+  }, [companionStatus?.enabled, companionStatus?.pairingLink, companionStatus?.urls])
   const [pendingContactPrompt, setPendingContactPrompt] = useState<{ accountId?: string; email: string } | null>(null)
 
   useEffect(() => {
@@ -1548,9 +1546,10 @@ export const SettingsModal: React.FC = () => {
                       style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
                     >
                       <p className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                        This tool can run commands and read files on this PC, and EveryBox cannot switch that off. It
-                        is only used when you ask for a summary or a draft, never on mail that just arrives. Avoid
-                        using it on mail from senders you do not trust.
+                        This tool can run commands and read files on this PC, and EveryBox cannot switch that off, so
+                        EveryBox never sends it any email or calendar content. Summaries, drafts, the AI Assistant,
+                        triage, voice learning and AI rule checks do not run with it; choose another provider for those.
+                        It is used only to turn your own words into an Autopilot rule.
                       </p>
                       <div className="flex items-center justify-between">
                         <label className="text-[12.5px] font-semibold">Codex CLI Model (Discovered)</label>
@@ -1588,9 +1587,10 @@ export const SettingsModal: React.FC = () => {
                       style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
                     >
                       <p className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                        This tool can run commands and read files on this PC, and EveryBox cannot switch that off. It
-                        is only used when you ask for a summary or a draft, never on mail that just arrives. Avoid
-                        using it on mail from senders you do not trust.
+                        This tool can run commands and read files on this PC, and EveryBox cannot switch that off, so
+                        EveryBox never sends it any email or calendar content. Summaries, drafts, the AI Assistant,
+                        triage, voice learning and AI rule checks do not run with it; choose another provider for those.
+                        It is used only to turn your own words into an Autopilot rule.
                       </p>
                       <div className="flex items-center justify-between">
                         <label className="text-[12.5px] font-semibold">Antigravity / Gemini Model (Discovered)</label>
@@ -2413,7 +2413,7 @@ export const SettingsModal: React.FC = () => {
                         Best for Classic Outlook or IT-restricted accounts you can&apos;t sign into directly on your phone.
                         Paired accounts sync from this Desktop app while it&apos;s running — automatically on your Wi-Fi (staying readable offline away from home), or anywhere if both devices share a private VPN like Tailscale.
                         For accounts you can sign into directly on mobile (Gmail, IMAP, Microsoft 365), direct login syncs anywhere even when your PC is off.
-                        The connection is not encrypted: use it only on a network you trust.
+                        Everything sent between the two is encrypted with a key only phones you pair receive.
                       </div>
                     </div>
                     <button
@@ -2455,7 +2455,7 @@ export const SettingsModal: React.FC = () => {
                             style={{ background: 'var(--accent-btn)', color: '#ffffff' }}
                           >
                             <QrCode size={13} />
-                            {companionStatus.pairingCode ? 'New QR Code' : 'Pair a Phone'}
+                            {companionStatus.pairingLink ? 'New QR Code' : 'Pair a Phone'}
                           </button>
                           {companionStatus.hasPairedToken && (
                             <button
@@ -2477,7 +2477,7 @@ export const SettingsModal: React.FC = () => {
                         </div>
                       </div>
 
-                      {companionStatus.pairingCode && companionQrDataUrl && (
+                      {companionStatus.pairingLink && companionQrDataUrl && (
                         <div
                           className="flex flex-col sm:flex-row items-center gap-5 rounded-xl border p-4"
                           style={{ background: 'var(--bg-main)', borderColor: 'var(--accent)' }}
@@ -2493,7 +2493,7 @@ export const SettingsModal: React.FC = () => {
                             <div className="text-[13.5px] font-semibold">Scan with your phone</div>
                             <ol className="space-y-1 text-[12px] leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
                               <li>1. Open your phone&apos;s Camera and point it at this QR code.</li>
-                              <li>2. Tap the <strong>EveryBox</strong> link to connect automatically.</li>
+                              <li>2. Tap the <strong>EveryBox</strong> link, check the address it shows and tap Pair with Desktop.</li>
                               <li>3. Confirm which accounts to mirror (all are selected by default).</li>
                             </ol>
                             <div className="pt-1 text-[11px]" style={{ color: 'var(--text-muted)' }}>
@@ -2513,7 +2513,7 @@ export const SettingsModal: React.FC = () => {
                           style={{ color: 'var(--text-secondary)' }}
                         >
                           {showManualCompanion ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-                          Manual setup (enter address &amp; 6-digit code)
+                          Manual setup (paste the pairing link on your phone)
                         </button>
 
                         {showManualCompanion && (
@@ -2558,24 +2558,24 @@ export const SettingsModal: React.FC = () => {
                               </div>
                             )}
 
-                            {companionStatus.pairingCode && (
+                            {companionStatus.pairingLink && (
                               <div
-                                className="rounded-lg border px-3 py-2 flex items-center justify-between"
+                                className="rounded-lg border px-3 py-2 flex items-center justify-between gap-2"
                                 style={{ background: 'var(--bg-main)', borderColor: 'var(--border-subtle)' }}
                               >
-                                <div>
+                                <div className="min-w-0">
                                   <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                                    One-time pairing code (valid 5 min)
+                                    One-time pairing link (valid 5 min) · paste it into EveryBox on your phone
                                   </div>
-                                  <div className="text-[18px] font-mono font-bold tracking-widest" style={{ color: 'var(--accent-text)' }}>
-                                    {companionStatus.pairingCode.slice(0, 3)} {companionStatus.pairingCode.slice(3)}
+                                  <div className="truncate font-mono text-[12px]" style={{ color: 'var(--accent-text)' }}>
+                                    {companionStatus.pairingLink}
                                   </div>
                                 </div>
                                 <button
                                   type="button"
                                   onClick={() => {
-                                    void window.glassmail.copyText(companionStatus.pairingCode!, 'Copied pairing code')
-                                    showToast('Copied pairing code')
+                                    void window.glassmail.copyText(companionStatus.pairingLink!, 'Copied pairing link')
+                                    showToast('Copied pairing link')
                                   }}
                                   className="rounded-md px-2.5 py-1 text-[12px] font-semibold cursor-pointer"
                                   style={{ background: 'var(--accent-soft)', color: 'var(--accent-text)' }}

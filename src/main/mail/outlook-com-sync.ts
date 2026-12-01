@@ -1179,7 +1179,7 @@ export async function mutateOutlookComMessages(
   account: Account,
   opts: {
     entryIds: string[]
-    action: 'archive' | 'trash' | 'read' | 'unread' | 'star' | 'unstar' | 'move' | 'delete'
+    action: 'archive' | 'trash' | 'read' | 'unread' | 'star' | 'unstar' | 'move' | 'delete' | 'deleteDraft'
     targetRole?: Folder['role']
     targetFolderName?: string
   }
@@ -1203,7 +1203,7 @@ try {
 
   $entryIds = ConvertFrom-Json (From-B64 '${idsB64}')
   $action = From-B64 '${toB64(
-    ['read', 'unread', 'star', 'unstar', 'move', 'delete'].includes(opts.action) ? opts.action : ''
+    ['read', 'unread', 'star', 'unstar', 'move', 'delete', 'deleteDraft'].includes(opts.action) ? opts.action : ''
   )}'
   $targetRole = From-B64 '${toB64(
     ['inbox', 'sent', 'drafts', 'archive', 'trash', 'junk', 'custom'].includes(opts.targetRole || '')
@@ -1287,6 +1287,9 @@ try {
         $item.Save()
       } elseif ($action -eq 'trash' -or $action -eq 'delete') {
         $item.Delete()
+      } elseif ($action -eq 'deleteDraft') {
+        # Only an item that is still in this store's Drafts folder is removed
+        if ($ns.CompareEntryIDs([string]$item.Parent.EntryID, [string]$store.GetDefaultFolder(16).EntryID)) { $item.Delete() }
       } elseif (($action -eq 'archive' -or $action -eq 'move') -and $null -ne $dest) {
         $null = $item.Move($dest)
       }
