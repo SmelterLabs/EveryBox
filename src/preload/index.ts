@@ -231,6 +231,8 @@ const api = {
     ipcRenderer.invoke('calendar:create', payload),
   addInviteToCalendar: (threadId: string, messageId: string): Promise<{ ok: boolean; id?: string; error?: string }> =>
     ipcRenderer.invoke('calendar:add-invite', threadId, messageId),
+  removeCancelledInvite: (threadId: string, messageId: string): Promise<{ ok: boolean; error?: string }> =>
+    ipcRenderer.invoke('calendar:remove-cancelled-invite', threadId, messageId),
   deleteCalendarEvent: (eventId: string): Promise<{ ok: boolean; error?: string }> =>
     ipcRenderer.invoke('calendar:delete', eventId),
   importIcsCalendar: (

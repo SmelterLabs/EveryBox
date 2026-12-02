@@ -1,5 +1,5 @@
 import { EventEmitter } from 'events'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { PassThrough } from 'stream'
@@ -52,7 +52,7 @@ vi.mock('../apps/mobile/src/db/mobileDatabase', () => ({
 const { syncAllCalendars: syncAllPhoneCalendars } = await import('../apps/mobile/src/sync/calendarSync')
 const { GlassmailDB } = await import('../src/main/db/database')
 const { CalendarManager } = await import('../src/main/calendar/calendar-manager')
-const { runPowerShellJsonLines, PS_JSON_LINE_HELPERS, syncOutlookComAccount } = await import('../src/main/mail/outlook-com-sync')
+const { runPowerShellJsonLines, PS_JSON_LINE_HELPERS, syncOutlookComAccount, removeOutlookCancelledMeeting } = await import('../src/main/mail/outlook-com-sync')
 const { importOutlookCalendar } = await import('../src/main/calendar/outlook-import')
 
 let dir: string
@@ -183,6 +183,39 @@ describe('adding a received invite to the calendar', () => {
     const res = await new CalendarManager(db, {} as never).addInvite('acc-1|thread-1', 'acc-1|msg-1')
     expect(res.ok).toBe(false)
     expect(insert).not.toHaveBeenCalled()
+  })
+
+  it('leaves the calendar alone when the meeting was not cancelled', async () => {
+    db.upsertAccount(account({ provider: 'imap' }))
+    const manager = new CalendarManager(db, {} as never)
+    const kept = (await manager.createEvent({
+      accountId: 'acc-1',
+      title: 'Weekly sync',
+      startAt: START,
+      endAt: START + 30 * 60_000,
+      allDay: false
+    })).id!
+    storeInviteMessage(invite({ organizerEmail: 'me@example.com' }))
+    expect(shownInvite().calendarEventId).toBe(kept)
+    expect((await manager.removeCancelledInvite('acc-1|thread-1', 'acc-1|msg-1')).ok).toBe(false)
+    expect(db.getCalendarEventById(kept)).not.toBeNull()
+  })
+
+  it('removes the calendar event of a meeting the organizer cancelled', async () => {
+    db.upsertAccount(account({ provider: 'imap' }))
+    const manager = new CalendarManager(db, {} as never)
+    const eventId = (await manager.createEvent({
+      accountId: 'acc-1',
+      title: 'Weekly sync',
+      startAt: START,
+      endAt: START + 30 * 60_000,
+      allDay: false
+    })).id!
+    storeInviteMessage(invite({ method: 'CANCEL', status: 'CANCELLED', organizerEmail: 'me@example.com' }))
+
+    expect(shownInvite().calendarEventId).toBe(eventId)
+    expect(await manager.removeCancelledInvite('acc-1|thread-1', 'acc-1|msg-1')).toEqual({ ok: true })
+    expect(db.getCalendarEventById(eventId)).toBeNull()
   })
 
   it('still sends the guests the person typed in the event editor, without Google emailing them', async () => {
@@ -401,6 +434,31 @@ describe.runIf(process.platform === 'win32')('Classic Outlook field limits in Wi
     expect(db.getThreadDetail('acc-1|conv-92')!.messages[0].subject).toBe('Mail 92')
     expect(db.getThreadDetail('acc-1|conv-1')).toBeNull()
   }, 120_000)
+
+  it('deletes the Outlook appointment for a cancellation notice and refuses any other email', async () => {
+    const fakeOutlook = (cls: number) =>
+      [
+        "$script:appt = New-Object psobject -Property @{ MeetingStatus = 7 }",
+        "$script:appt | Add-Member -MemberType ScriptMethod -Name Delete -Value { Set-Content -LiteralPath $env:EVERYBOX_TEST_MARK -Value 'deleted' }",
+        `$script:item = New-Object psobject -Property @{ Class = ${cls} }`,
+        '$script:item | Add-Member -MemberType ScriptMethod -Name GetAssociatedAppointment -Value { param($add) $script:appt }',
+        '$script:fakeNs = New-Object psobject',
+        '$script:fakeNs | Add-Member -MemberType ScriptMethod -Name GetItemFromID -Value { param($id) $script:item }',
+        '$outlook = New-Object psobject',
+        '$outlook | Add-Member -MemberType ScriptMethod -Name GetNamespace -Value { param($n) $script:fakeNs }'
+      ].join('\r\n')
+    const mark = join(dir, 'appointment-deleted.txt')
+    process.env.EVERYBOX_TEST_MARK = mark
+
+    fake.outlook = fakeOutlook(43)
+    expect((await removeOutlookCancelledMeeting('entry-1')).ok).toBe(false)
+    expect(existsSync(mark)).toBe(false)
+
+    fake.outlook = fakeOutlook(54)
+    expect(await removeOutlookCancelledMeeting('entry-1')).toEqual({ ok: true })
+    expect(existsSync(mark)).toBe(true)
+    delete process.env.EVERYBOX_TEST_MARK
+  }, 60_000)
 
   it('imports a calendar whose recurring series is long and escape-heavy', async () => {
     fake.outlook = [

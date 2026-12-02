@@ -1386,6 +1386,11 @@ function registerIpc(): void {
     broadcastDataUpdated()
     return res
   })
+  ipcMain.handle('calendar:remove-cancelled-invite', async (_, threadId: string, messageId: string) => {
+    const res = await calendarManager.removeCancelledInvite(threadId, messageId)
+    broadcastDataUpdated()
+    return res
+  })
   ipcMain.handle('calendar:delete', async (_, eventId: string) => {
     const res = await calendarManager.deleteEvent(eventId)
     broadcastDataUpdated()

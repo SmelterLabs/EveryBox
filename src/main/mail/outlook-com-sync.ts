@@ -1191,6 +1191,32 @@ try {
   return runPowerShellJson<{ ok: boolean; error?: string }>(script, 30_000)
 }
 
+// "Remove from calendar" for a meeting the organizer cancelled. Only a cancellation notice may delete
+// an appointment, and Outlook itself picks which one: the single occurrence or the whole series.
+export async function removeOutlookCancelledMeeting(entryId: string): Promise<{ ok: boolean; error?: string }> {
+  if (process.platform !== 'win32') return { ok: false, error: 'Only available on Windows.' }
+
+  const script = `
+${PS_COMMON_HELPERS}
+try {
+  $outlook = Get-OutlookApp
+  $ns = $outlook.GetNamespace('MAPI')
+  $item = $ns.GetItemFromID((From-B64 '${toB64(entryId)}'))
+  if ($null -eq $item) { throw 'Message not found in Outlook.' }
+  # 54 = olMeetingCancellation
+  if ([int]$item.Class -ne 54) { throw 'This email is not a meeting cancellation.' }
+  $appt = $item.GetAssociatedAppointment($false)
+  # 7 = olMeetingReceivedAndCanceled: an appointment Outlook does not itself show as cancelled is left alone
+  if ($null -ne $appt -and [int]$appt.MeetingStatus -eq 7) { $appt.Delete() }
+  Write-JsonLine @{ ok = $true }
+} catch {
+  Write-JsonLine @{ ok = $false; error = $_.Exception.Message }
+}
+`
+  const [res] = (await runPowerShellJsonLines(script, 30_000)) as { ok: boolean; error?: string }[]
+  return res
+}
+
 export async function mutateOutlookComMessages(
   account: Account,
   opts: {
