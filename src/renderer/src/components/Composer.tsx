@@ -24,6 +24,7 @@ import {
 import { useAppStore } from '../store/useAppStore'
 import { EmailHtmlBody } from './EmailHtmlBody'
 import { sanitizeEmailHtml } from '../utils/sanitizeHtml'
+import { linkifyElement } from '../utils/linkify'
 import { AccountBadge } from './AccountIcon'
 import { formatQuotedReplyHtml, formatQuotedReplyText } from '../utils/replyHelper'
 import { modKeyPrefix } from '../utils/platform'
@@ -113,15 +114,19 @@ function plainTextToRichHtml(text: string): string {
   if (looksLikeMarkdown) {
     return sanitizeRichHtml(String(marked.parse(text)).trim())
   }
-  return text
-    .split('\n')
-    .map((line) => (line.length > 0 ? `<p>${escapeHtmlText(line)}</p>` : '<p><br></p>'))
-    .join('')
+  return sanitizeRichHtml(
+    text
+      .split('\n')
+      .map((line) => (line.length > 0 ? `<p>${escapeHtmlText(line)}</p>` : '<p><br></p>'))
+      .join('')
+  )
 }
 
 function sanitizeRichHtml(rawHtml: string): string {
   if (!rawHtml) return ''
   const doc = new DOMParser().parseFromString(rawHtml, 'text/html')
+  // A web address written as plain text (typed, pasted or AI-drafted) becomes a real link, in the editor and in the sent mail
+  linkifyElement(doc.body)
   const allowedTags = new Set(['P', 'BR', 'DIV', 'B', 'STRONG', 'I', 'EM', 'U', 'UL', 'OL', 'LI', 'A', 'SPAN', 'BLOCKQUOTE'])
 
   const walk = (node: Node): string => {
