@@ -2557,6 +2557,10 @@ export class GlassmailDB {
       Boolean(opts.folderName) || !['sent', 'drafts', 'waiting'].includes(opts.mailbox)
 
     if (useReceivedDate) {
+      const skipBinned =
+        !opts.folderName && !['trash', 'junk'].includes(opts.mailbox)
+          ? "AND m2.folder_role NOT IN ('trash', 'junk')"
+          : ''
       const sql = `
         SELECT
           t.*,
@@ -2577,6 +2581,7 @@ export class GlassmailDB {
               m2.is_sent = 0
               OR m2.folder_role = 'inbox'
             )
+            ${skipBinned}
           ORDER BY m2.date DESC
           LIMIT 1
         )

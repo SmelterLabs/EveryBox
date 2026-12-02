@@ -375,6 +375,33 @@ describe.runIf(process.platform === 'win32')('Classic Outlook field limits in Wi
     expect(message(6).to).toEqual([])
   }, 120_000)
 
+  it('keeps Focused mail that sits behind more hidden Other mail than one sync reads', async () => {
+    fake.outlook = [
+      'function New-Mail($n, $other) {',
+      "  $m = New-Object psobject -Property @{ Class = 43; EntryID = \"entry-$n\"; ReceivedTime = (Get-Date).AddMinutes(-$n); FlagStatus = 0; UnRead = $true; ConversationID = \"conv-$n\"; SenderEmailType = 'SMTP'; SenderEmailAddress = 'sender@example.invalid'; SenderName = 'Sender'; Subject = \"Mail $n\"; Body = 'Plain body'; HTMLBody = '<p>x</p>'; Recipients = @(); Attachments = (New-Object psobject -Property @{ Count = 0 }) }",
+      '  $pa = New-Object psobject -Property @{ Other = $other }',
+      "  $pa | Add-Member -MemberType ScriptMethod -Name GetProperty -Value { param($tag) if ($tag -like '*0x12130003') { [int]$this.Other } else { throw 'none' } }",
+      '  $m | Add-Member -NotePropertyName PropertyAccessor -NotePropertyValue $pa -PassThru',
+      '}',
+      "$script:inbox = New-Object psobject -Property @{ Name = 'Inbox'; FolderPath = '\\\\me@example.com\\Inbox'; UnReadItemCount = 92; Folders = @(); Items = @(",
+      '  @(1..90 | ForEach-Object { New-Mail $_ 1 }) + @(New-Mail 91 0) + @(New-Mail 92 0)',
+      ') }',
+      '$store = New-Object psobject',
+      '$store | Add-Member -MemberType ScriptMethod -Name GetDefaultFolder -Value { param($id) if ($id -eq 6) { $script:inbox } else { $null } }',
+      '$store | Add-Member -MemberType ScriptMethod -Name GetRootFolder -Value { New-Object psobject -Property @{ Folders = @() } }',
+      "$script:fakeNs = New-Object psobject -Property @{ Accounts = @(New-Object psobject -Property @{ SmtpAddress = 'me@example.com'; DeliveryStore = $store }); Stores = @() }",
+      '$outlook = New-Object psobject',
+      '$outlook | Add-Member -MemberType ScriptMethod -Name GetNamespace -Value { param($n) $script:fakeNs }'
+    ].join('\r\n')
+    const acc = account({ provider: 'outlook-local', outlookFocusedMode: 'focused-only' })
+    db.upsertAccount(acc)
+
+    expect(await syncOutlookComAccount(acc, db)).toEqual({ synced: 2 })
+    expect(db.getThreadDetail('acc-1|conv-91')!.messages[0].subject).toBe('Mail 91')
+    expect(db.getThreadDetail('acc-1|conv-92')!.messages[0].subject).toBe('Mail 92')
+    expect(db.getThreadDetail('acc-1|conv-1')).toBeNull()
+  }, 120_000)
+
   it('imports a calendar whose recurring series is long and escape-heavy', async () => {
     fake.outlook = [
       "function New-Appt($uid, $subject, $location, $body, $start) { New-Object psobject -Property @{ GlobalAppointmentID = $uid; Subject = $subject; Location = $location; Body = $body; Start = $start; End = $start.AddHours(1); AllDayEvent = $false; Organizer = 'Organizer'; Recipients = @(); RequiredAttendees = ''; OptionalAttendees = ''; MeetingStatus = 1; BusyStatus = 2; ResponseStatus = 0 } }",

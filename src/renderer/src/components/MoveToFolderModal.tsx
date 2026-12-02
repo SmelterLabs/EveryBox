@@ -486,9 +486,9 @@ export const MoveToFolderModal: React.FC = () => {
     ? {
         position: 'fixed',
         left: Math.max(12, Math.min(anchor.left, window.innerWidth - panelWidth - 12)),
-        top: anchor.top,
+        top: Math.max(12, Math.min(anchor.top, window.innerHeight - 440)),
         width: panelWidth,
-        maxHeight: Math.max(280, window.innerHeight - anchor.top - 16)
+        maxHeight: Math.max(424, window.innerHeight - anchor.top - 16)
       }
     : undefined
 
