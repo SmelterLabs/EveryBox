@@ -110,7 +110,9 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
   const [reclassifying, setReclassifying] = useState(false)
   const [addingImplicitEvent, setAddingImplicitEvent] = useState(false)
   const [addedImplicitThreadIds, setAddedImplicitThreadIds] = useState<Record<string, boolean>>({})
-  const [loadingDraft, setLoadingDraft] = useState(false)
+  // The thread a draft is being written for. Kept as an id so a draft finishing for one thread
+  // cannot switch off the "Drafting reply…" card of the thread opened after it.
+  const [draftingThreadId, setDraftingThreadId] = useState<string | null>(null)
   const [localPreDraft, setLocalPreDraft] = useState<ThreadPreDraft | null>(null)
   const [editablePreDraftBody, setEditablePreDraftBody] = useState('')
   const [selectedVoiceId, setSelectedVoiceId] = useState<string | undefined>(undefined)
@@ -120,11 +122,13 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
   const [expandedMsgIds, setExpandedMsgIds] = useState<Record<string, boolean>>({})
 
   const scrollContainerRef = useRef<HTMLDivElement | null>(null)
+  const draftCardRef = useRef<HTMLDivElement | null>(null)
   const latestMsgRef = useRef<HTMLElement | null>(null)
   const initializedThreadIdRef = useRef<string | null>(null)
 
   const aiMeta = selectedThread ? threadAiMeta[selectedThread.id] : undefined
   const effectiveSummary = summary || aiMeta?.summary || null
+  const loadingDraft = Boolean(selectedThread) && draftingThreadId === selectedThread?.id
 
   const activePreDraft =
     localPreDraft && localPreDraft.threadId === selectedThread?.id && localPreDraft.status !== 'dismissed'
@@ -140,7 +144,6 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
     setLoadingSummary(false)
     setReclassifying(false)
     setAddingImplicitEvent(false)
-    setLoadingDraft(false)
     setLocalPreDraft(null)
     setShowSnoozeMenu(false)
     setShowRemindMenu(false)
@@ -149,10 +152,11 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
 
   const generateAIDraft = async (voiceProfileId?: string) => {
     if (!selectedThread) return
-    setLoadingDraft(true)
+    const threadId = selectedThread.id
+    setDraftingThreadId(threadId)
     try {
       const res = await window.glassmail.generatePreDraft({
-        threadId: selectedThread.id,
+        threadId,
         accountId: selectedThread.accountId,
         voiceProfileId: voiceProfileId ?? selectedVoiceId
       })
@@ -163,7 +167,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
         showToast(res.error || 'Could not generate AI draft', undefined, 4000)
       }
     } finally {
-      setLoadingDraft(false)
+      setDraftingThreadId((cur) => (cur === threadId ? null : cur))
     }
   }
 
@@ -172,6 +176,12 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
     clearPendingDraft()
     void generateAIDraft()
   }, [selectedThread?.id, pendingDraftThreadId])
+
+  // The draft card sits above the messages, and a long conversation opens scrolled down to its
+  // newest message, so bring the card into view when a draft is asked for.
+  useEffect(() => {
+    if (loadingDraft) draftCardRef.current?.scrollIntoView({ block: 'nearest', behavior: 'auto' })
+  }, [selectedThread?.id, loadingDraft])
 
   // Collapse older read messages by default and scroll directly to the latest message on thread open
   useEffect(() => {
@@ -192,7 +202,10 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
 
     const raf1 = requestAnimationFrame(() => {
       requestAnimationFrame(() => {
-        if (msgs.length > 1 && latestMsgRef.current) {
+        if (draftCardRef.current) {
+          // A reply draft is waiting (or being written) above the messages: show that first
+          draftCardRef.current.scrollIntoView({ block: 'nearest', behavior: 'auto' })
+        } else if (msgs.length > 1 && latestMsgRef.current) {
           latestMsgRef.current.scrollIntoView({ block: 'start', behavior: 'auto' })
         } else if (scrollContainerRef.current) {
           scrollContainerRef.current.scrollTop = 0
@@ -735,6 +748,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
 
           {/* AI Draft Ready Card (from hover button or Background Pre-Drafts) */}
           {(loadingDraft || activePreDraft) && (
+            <div ref={draftCardRef}>
             <AIDraftCard
               thread={selectedThread}
               latestMsg={latestMsg}
@@ -881,6 +895,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
                 })
               }}
             />
+            </div>
           )}
 
           {/* Scam Warning Banner */}

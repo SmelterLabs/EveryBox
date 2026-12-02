@@ -66,7 +66,7 @@ export const TriageView: React.FC = () => {
   const [index, setIndex] = useState(0)
   const [detail, setDetail] = useState<ThreadDetail | null>(null)
   const [totalInitial] = useState(() => Math.max(1, threads.length))
-  const [loadingDraft, setLoadingDraft] = useState(false)
+  const [draftingThreadId, setDraftingThreadId] = useState<string | null>(null)
   const [localPreDraft, setLocalPreDraft] = useState<ThreadPreDraft | null>(null)
   const [editablePreDraftBody, setEditablePreDraftBody] = useState('')
   const [selectedVoiceId, setSelectedVoiceId] = useState<string | undefined>(undefined)
@@ -76,6 +76,7 @@ export const TriageView: React.FC = () => {
 
   const currentSummary = threads[index]
   const aiMeta = currentSummary ? threadAiMeta[currentSummary.id] : undefined
+  const loadingDraft = Boolean(detail) && draftingThreadId === detail?.id
 
   const activePreDraft =
     localPreDraft && localPreDraft.threadId === detail?.id && localPreDraft.status !== 'dismissed'
@@ -88,7 +89,6 @@ export const TriageView: React.FC = () => {
 
   useEffect(() => {
     setLocalPreDraft(null)
-    setLoadingDraft(false)
     setReclassifying(false)
     setAddingImplicitEvent(false)
     if (!currentSummary) {
@@ -100,10 +100,11 @@ export const TriageView: React.FC = () => {
 
   const generateAIDraft = async (voiceProfileId?: string) => {
     if (!detail) return
-    setLoadingDraft(true)
+    const threadId = detail.id
+    setDraftingThreadId(threadId)
     try {
       const res = await window.glassmail.generatePreDraft({
-        threadId: detail.id,
+        threadId,
         accountId: detail.accountId,
         voiceProfileId: voiceProfileId ?? selectedVoiceId
       })
@@ -114,7 +115,7 @@ export const TriageView: React.FC = () => {
         showToast(res.error || 'Could not generate AI draft', undefined, 4000)
       }
     } finally {
-      setLoadingDraft(false)
+      setDraftingThreadId((cur) => (cur === threadId ? null : cur))
     }
   }
 
