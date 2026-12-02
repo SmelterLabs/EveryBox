@@ -21,6 +21,11 @@ const FETCH_CHUNK_SIZE = 3
 const MAX_HISTORY_PAGES = 5
 const LABELS_REFRESH_INTERVAL_MS = 15 * 60_000
 const lastLabelsRefreshByAccount = new Map<string, number>()
+// Gmail's change feed only reports what changed after it was first read, so mail it never mentions
+// (already in the Inbox, moved back in bulk, lost locally) is found by comparing the Inbox itself.
+const INBOX_CHECK_INTERVAL_MS = 10 * 60_000
+const INBOX_CHECK_MAX_IDS = 500
+const lastInboxCheckByAccount = new Map<string, number>()
 
 const GMAIL_BUILTIN_LABELS = new Set([
   'INBOX',
@@ -387,11 +392,46 @@ async function syncGmailIncremental(
   return { synced, mode: 'incremental' }
 }
 
-async function syncGmailFull(
+/**
+ * Make the local Inbox match Gmail's: download Inbox mail that is not stored yet and drop local
+ * Inbox copies Gmail no longer lists. One list call (5 quota units) when nothing is missing.
+ */
+async function syncGmailInbox(
   account: Account,
   gmail: gmail_v1.Gmail,
   db: GlassmailDB,
-  maxMessages: number
+  labelMap: Map<string, string>
+): Promise<number> {
+  const listRes = await gmail.users.messages.list({
+    userId: 'me',
+    labelIds: ['INBOX'],
+    maxResults: INBOX_CHECK_MAX_IDS
+  })
+  const refs = listRes.data.messages || []
+  const liveIds = refs.map((m) => m.id).filter((id): id is string => Boolean(id))
+
+  const knownRemoteIds = db.getKnownRemoteIds(account.id)
+  const synced = await fetchAndUpsertGmailMessages(
+    gmail,
+    account,
+    db,
+    refs.filter((ref) => ref.id && !knownRemoteIds.has(ref.id)),
+    labelMap
+  )
+
+  // A full page means Gmail holds older Inbox mail beyond it: only judge local mail inside the listed window.
+  const windowFloor = listRes.data.nextPageToken ? db.getMinMessageDateForRemoteIds(account.id, liveIds) : undefined
+  if (!listRes.data.nextPageToken || windowFloor !== undefined) {
+    db.reconcileFolderMessages(account.id, 'inbox', liveIds, windowFloor)
+  }
+  lastInboxCheckByAccount.set(account.id, Date.now())
+  return synced
+}
+
+async function syncGmailFull(
+  account: Account,
+  gmail: gmail_v1.Gmail,
+  db: GlassmailDB
 ): Promise<{ synced: number; mode: 'full' }> {
   // Capture baseline historyId BEFORE listing so any message arriving mid-sync is caught on the next incremental poll
   const profileRes = await gmail.users.getProfile({ userId: 'me' })
@@ -399,10 +439,9 @@ async function syncGmailFull(
 
   const labelMap = await refreshGmailLabels(gmail, account, db)
 
-  // Fetch recent messages across INBOX, SENT, SPAM, TRASH + real Drafts via q:'in:draft'
+  // Fetch recent messages across SENT, SPAM, TRASH + real Drafts via q:'in:draft' (the Inbox is synced below)
   // Never swallow errors into empty lists: a 429 or transient failure must throw so local cache is never wiped.
   const buckets: { labelId: string; maxResults: number; includeSpamTrash?: boolean }[] = [
-    { labelId: 'INBOX', maxResults: Math.min(maxMessages, 50) },
     { labelId: 'SENT', maxResults: 30 },
     { labelId: 'SPAM', maxResults: 20, includeSpamTrash: true },
     { labelId: 'TRASH', maxResults: 20, includeSpamTrash: true }
@@ -421,11 +460,6 @@ async function syncGmailFull(
     ),
     gmail.users.messages.list({ userId: 'me', q: 'in:draft', maxResults: 25 })
   ])
-
-  const inboxBucket = listResults[0]?.data.messages || []
-  const inboxLiveIds = inboxBucket.map((m) => m.id).filter((id): id is string => Boolean(id))
-  const inboxFetchCapped = inboxLiveIds.length >= Math.min(maxMessages, 50)
-  let minSyncedInboxDate: number | undefined
 
   const draftRefs: gmail_v1.Schema$Message[] = draftsRes.data.messages || []
   const draftLiveIds = draftRefs.map((m) => m.id).filter((id): id is string => Boolean(id))
@@ -453,12 +487,8 @@ async function syncGmailFull(
   const knownRemoteIds = db.getKnownRemoteIds(account.id)
   const missingRefs = messageRefs.filter((ref) => ref.id && !knownRemoteIds.has(ref.id))
 
-  const synced = await fetchAndUpsertGmailMessages(gmail, account, db, missingRefs, labelMap, (msg, internalDate) => {
-    if (msg.folderRole === 'inbox' && internalDate > 0) {
-      if (minSyncedInboxDate === undefined || internalDate < minSyncedInboxDate) {
-        minSyncedInboxDate = internalDate
-      }
-    } else if (msg.folderRole === 'drafts' && internalDate > 0) {
+  let synced = await fetchAndUpsertGmailMessages(gmail, account, db, missingRefs, labelMap, (msg, internalDate) => {
+    if (msg.folderRole === 'drafts' && internalDate > 0) {
       if (minSyncedDraftDate === undefined || internalDate < minSyncedDraftDate) {
         minSyncedDraftDate = internalDate
       }
@@ -466,11 +496,6 @@ async function syncGmailFull(
   })
 
   // Include cached message dates when computing the capped window floor so reconciliation never evicts older messages
-  const cachedMinInboxDate = db.getMinMessageDateForRemoteIds(account.id, inboxLiveIds)
-  if (cachedMinInboxDate !== undefined) {
-    minSyncedInboxDate =
-      minSyncedInboxDate === undefined ? cachedMinInboxDate : Math.min(minSyncedInboxDate, cachedMinInboxDate)
-  }
   const cachedMinDraftDate = db.getMinMessageDateForRemoteIds(account.id, draftLiveIds)
   if (cachedMinDraftDate !== undefined) {
     minSyncedDraftDate =
@@ -478,9 +503,7 @@ async function syncGmailFull(
   }
 
   // Reconcile Gmail INBOX and DRAFT so messages sent/archived/deleted in Gmail web/mobile disappear locally
-  if (inboxLiveIds.length > 0 || !inboxFetchCapped) {
-    db.reconcileFolderMessages(account.id, 'inbox', inboxLiveIds, inboxFetchCapped ? minSyncedInboxDate : undefined)
-  }
+  synced += await syncGmailInbox(account, gmail, db, labelMap)
   if (draftLiveIds.length > 0 || !draftFetchCapped) {
     db.reconcileFolderMessages(account.id, 'drafts', draftLiveIds, draftFetchCapped ? minSyncedDraftDate : undefined)
   }
@@ -501,9 +524,14 @@ export async function syncGmailAccountWithClient(
   const savedHistoryId = db.getGmailHistoryId(account.id)
   if (savedHistoryId) {
     const inc = await syncGmailIncremental(account, gmail, db, savedHistoryId, maxMessages)
-    if (inc) return inc
+    if (inc) {
+      if (Date.now() - (lastInboxCheckByAccount.get(account.id) || 0) >= INBOX_CHECK_INTERVAL_MS) {
+        inc.synced += await syncGmailInbox(account, gmail, db, buildLabelMapFromDb(db, account.id))
+      }
+      return inc
+    }
   }
-  return syncGmailFull(account, gmail, db, maxMessages)
+  return syncGmailFull(account, gmail, db)
 }
 
 export async function syncGmailAccount(
@@ -517,8 +545,13 @@ export async function syncGmailAccount(
 }
 
 export function resetGmailSyncRuntimeCache(accountId?: string): void {
-  if (accountId) lastLabelsRefreshByAccount.delete(accountId)
-  else lastLabelsRefreshByAccount.clear()
+  if (accountId) {
+    lastLabelsRefreshByAccount.delete(accountId)
+    lastInboxCheckByAccount.delete(accountId)
+  } else {
+    lastLabelsRefreshByAccount.clear()
+    lastInboxCheckByAccount.clear()
+  }
 }
 
 async function fetchAndUpsertGmailMessages(
