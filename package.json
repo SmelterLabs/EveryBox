@@ -82,6 +82,9 @@
       "allowToChangeInstallationDirectory": true
     }
   },
+  "overrides": {
+    "tar": "^8.0.2"
+  },
   "allowScripts": {
     "electron@42.11.18": true,
     "esbuild@0.25.12": true
