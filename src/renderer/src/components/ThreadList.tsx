@@ -127,7 +127,8 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
   const showDateGroups = settings?.showDateGroups !== false
   const accountRowStyle = settings?.accountRowStyle || 'gradient'
   const listDensity: ListDensity = settings?.listDensity || 'expanded'
-  const showAccountTint = accounts.length > 1 && activeAccountIds.length !== 1
+  // Rows keep their account colour when only one account is selected, so an account looks the same in every view
+  const showAccountTint = accounts.length > 1
 
   const [sortField, setSortField] = useState<SortField>(() => {
     const saved = localStorage.getItem('everybox:sortField') as SortField | null
