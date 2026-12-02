@@ -6,6 +6,7 @@ import { createGoogleCalendarEvent, deleteGoogleCalendarEvent, syncGoogleCalenda
 import { createCalDavEvent, exportEventsToIcs, ingestIcsText, syncImapAccountCalendars } from './caldav-sync'
 import { extractMeetingUrl, normalizeEventDescription } from './calendar-utils'
 import { importOutlookCalendar, listOutlookCalendars } from './outlook-import'
+import { removeOutlookCancelledMeeting } from '../mail/outlook-com-sync'
 
 export class CalendarManager {
   private syncing = false
@@ -137,6 +138,24 @@ export class CalendarManager {
       endAt: Date.parse(invite.endIso),
       allDay: Boolean(invite.allDay)
     })
+  }
+
+  // Takes a meeting the organizer cancelled off this user's calendar. Nothing is sent to anyone.
+  async removeCancelledInvite(threadId: string, messageId: string): Promise<{ ok: boolean; error?: string }> {
+    const message = this.db.getThreadDetail(threadId)?.messages.find((m) => m.id === messageId)
+    const invite = message?.calendarInvite
+    if (!message || !invite) return { ok: false, error: 'Invite not found.' }
+    if (invite.status !== 'CANCELLED' && invite.method !== 'CANCEL') {
+      return { ok: false, error: 'This meeting has not been cancelled.' }
+    }
+    const account = this.db.getAccount(message.accountId)
+    if (account?.provider === 'outlook-local') {
+      const res = await removeOutlookCancelledMeeting(message.remoteId)
+      if (!res.ok) return res
+      if (account.caldavUrl) await importOutlookCalendar(account.caldavUrl, account, this.db)
+      return { ok: true }
+    }
+    return invite.calendarEventId ? this.deleteEvent(invite.calendarEventId) : { ok: true }
   }
 
   async deleteEvent(eventId: string): Promise<{ ok: boolean; error?: string }> {

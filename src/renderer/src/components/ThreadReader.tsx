@@ -6,6 +6,7 @@ import {
   Bell,
   Calendar,
   CalendarPlus,
+  CalendarX,
   Check,
   ChevronDown,
   ChevronRight,
@@ -68,6 +69,7 @@ function formatImplicitEventTime(startIso: string, endIso?: string): string {
 export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = false }) => {
   const {
     settings,
+    accounts,
     selectedThread,
     preDrafts,
     threadAiMeta,
@@ -120,6 +122,9 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
   const [showRemindMenu, setShowRemindMenu] = useState(false)
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null)
   const [expandedMsgIds, setExpandedMsgIds] = useState<Record<string, boolean>>({})
+  // Cancelled-meeting cards: the message being removed from the calendar, and those already removed
+  const [removingInviteId, setRemovingInviteId] = useState<string | null>(null)
+  const [removedInviteIds, setRemovedInviteIds] = useState<Record<string, boolean>>({})
 
   const scrollContainerRef = useRef<HTMLDivElement | null>(null)
   const draftCardRef = useRef<HTMLDivElement | null>(null)
@@ -1283,6 +1288,14 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
                     const attendeeCount = inv.attendees?.length || 0
                     const descPreview = inv.description?.trim()
                     const isCancelled = inv.status === 'CANCELLED' || inv.method === 'CANCEL'
+                    // Classic Outlook keeps a cancelled meeting on the calendar until it is removed
+                    const canRemove =
+                      isCancelled &&
+                      !removedInviteIds[m.id] &&
+                      Boolean(
+                        inv.calendarEventId ||
+                          accounts.find((a) => a.id === m.accountId)?.provider === 'outlook-local'
+                      )
                     return (
                       <div
                         className="mt-4 rounded-xl border p-3.5"
@@ -1372,6 +1385,39 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
                             </div>
                           </div>
                           <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                            {canRemove && (
+                              <button
+                                type="button"
+                                disabled={removingInviteId === m.id}
+                                onClick={async () => {
+                                  setRemovingInviteId(m.id)
+                                  const res = await window.glassmail.removeCancelledInvite(m.threadId, m.id)
+                                  setRemovingInviteId(null)
+                                  if (!res.ok) {
+                                    showToast(res.error || 'Could not remove it from your calendar', undefined, 4000)
+                                    return
+                                  }
+                                  setRemovedInviteIds((prev) => ({ ...prev, [m.id]: true }))
+                                  await refreshTodayEvents()
+                                  showToast('Removed from your calendar')
+                                  // The notice has done its job; a longer conversation is left where it is
+                                  if (selectedThread.messages.length === 1) void trashThreads([selectedThread.id])
+                                }}
+                                className="inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-[12.5px] font-semibold text-white transition hover:opacity-90 disabled:opacity-60"
+                                style={{ background: 'var(--accent-btn)' }}
+                              >
+                                <CalendarX size={14} />
+                                {removingInviteId === m.id ? 'Removing…' : 'Remove from calendar'}
+                              </button>
+                            )}
+                            {isCancelled && removedInviteIds[m.id] && (
+                              <span
+                                className="inline-flex items-center gap-1 text-[12px]"
+                                style={{ color: 'var(--text-secondary)' }}
+                              >
+                                <Check size={13} /> Removed from your calendar
+                              </span>
+                            )}
                             {inv.meetingUrl && !isCancelled && (
                               <button
                                 type="button"
