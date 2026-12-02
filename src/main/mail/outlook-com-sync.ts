@@ -432,6 +432,7 @@ $targetStore = From-B64 '${targetStoreB64}'
 $singlePath  = From-B64 '${singleFolderPathB64}'
 $knownPath   = From-B64 '${knownFileB64}'
 $walkCustom  = ${shouldWalkCustomFolders ? '$true' : '$false'}
+$skipOther   = ${account.outlookFocusedMode === 'focused-only' ? '$true' : '$false'}
 
 $knownSet = @{}
 if ($knownPath -and (Test-Path -LiteralPath $knownPath)) {
@@ -450,8 +451,10 @@ function Read-FolderMessages($folder, $role, $folderLabel, $limit) {
     }
 
     $taken = 0
+    $hiddenOther = 0
     foreach ($item in $items) {
-      if ($taken -ge $limit) { break }
+      # Hidden "Other" mail is looked past (up to 1000 of it) so it cannot crowd Focused mail out of the window
+      if ($taken -ge $limit -or $hiddenOther -ge 1000) { break }
       try {
         # 43 = olMail; 53 = olMeetingRequest; 54 = olMeetingCancellation; 55-57 = olMeetingResponse*
         $cls = [int]$item.Class
@@ -485,6 +488,19 @@ function Read-FolderMessages($folder, $role, $folderLabel, $limit) {
             $ic = $item.PropertyAccessor.GetProperty('http://schemas.microsoft.com/mapi/proptag/0x12130003')
             if ([int]$ic -eq 1) { $isOther = $true }
           } catch {}
+        }
+
+        if ($isOther -and $skipOther) {
+          $taken--
+          $hiddenOther++
+          Write-JsonLine @{ message = [PSCustomObject]@{
+            entryId    = $entryId
+            folderRole = $role
+            dateIso    = $dateIso
+            isOther    = $true
+            cached     = $true
+          } }
+          continue
         }
 
         # Fast path: skip expensive HTMLBody/Body/Recipients/Header COM reads for emails already cached in SQLite

@@ -16,7 +16,6 @@ import {
   Folder as FolderIcon,
   FolderInput,
   Forward,
-  Inbox,
   Mail,
   MailOpen,
   Minus,
@@ -100,7 +99,6 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
     clearCheckedThreads,
     archiveThreads,
     trashThreads,
-    moveThreadsToFolder,
     openMoveToPopover,
     snoozeThreads,
     toggleStarThread,
@@ -342,56 +340,6 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
     const daysToMon = (1 - now.getDay() + 7) % 7 || 7
     const nextWeek = new Date(now.getFullYear(), now.getMonth(), now.getDate() + daysToMon, 9, 0, 0).getTime()
 
-    // Custom folders available for target accounts (all folders, sorted A-Z; submenu scrolls + filters)
-    const targetAccIds = new Set(targetThreads.map((x) => x.accountId))
-    const customFolderNames = Array.from(
-      new Set(
-        folders
-          .filter((f) => f.role === 'custom' && targetAccIds.has(f.accountId))
-          .map((f) => f.name)
-      )
-    ).sort((a, b) => a.localeCompare(b, undefined, { sensitivity: 'base' }))
-
-    const moveChildren: ContextMenuItem[] = [
-      {
-        label: 'Move to…',
-        icon: <FolderInput size={13} />,
-        shortcut: 'V',
-        onClick: () => openMoveToPopover(targetIds, t.accountId)
-      },
-      { type: 'separator' },
-      {
-        label: 'Inbox',
-        icon: <Inbox size={13} />,
-        onClick: () => void moveThreadsToFolder(targetIds, 'inbox', 'Inbox')
-      },
-      {
-        label: 'Archive',
-        icon: <Archive size={13} />,
-        onClick: () => void archiveThreads(targetIds)
-      },
-      {
-        label: 'Junk / Spam',
-        icon: <ShieldAlert size={13} />,
-        onClick: () => void moveThreadsToFolder(targetIds, 'junk', 'Junk')
-      },
-      {
-        label: 'Trash',
-        icon: <Trash2 size={13} />,
-        onClick: () => void trashThreads(targetIds)
-      }
-    ]
-    if (customFolderNames.length > 0) {
-      moveChildren.push({ type: 'separator' })
-      for (const name of customFolderNames) {
-        moveChildren.push({
-          label: name,
-          icon: <FolderIcon size={13} />,
-          onClick: () => void moveThreadsToFolder(targetIds, 'custom', name)
-        })
-      }
-    }
-
     const items: ContextMenuItem[] = []
 
     if (isBulk) {
@@ -556,9 +504,10 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
         ]
       },
       {
-        label: 'Move to',
+        label: 'Move to…',
         icon: <FolderInput size={13} />,
-        children: moveChildren
+        shortcut: 'V',
+        onClick: () => openMoveToPopover(targetIds, t.accountId, { left: e.clientX, top: e.clientY })
       },
       {
         label: isBulk ? `Archive ${n} emails` : 'Archive',
