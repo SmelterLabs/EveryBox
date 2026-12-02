@@ -98,7 +98,12 @@ interface AppState {
   expandedAccountIds: Record<string, boolean>
   expandedFolderIds: Record<string, boolean>
   showHiddenFoldersByAccount: Record<string, boolean>
-  moveToPopover: { open: boolean; threadIds: string[]; accountId?: string } | null
+  moveToPopover: {
+    open: boolean
+    threadIds: string[]
+    accountId?: string
+    anchor?: { left: number; top: number }
+  } | null
   recentMovedFolderIds: string[]
 
   // Mail state
@@ -211,7 +216,11 @@ interface AppState {
   toggleFolderExpanded: (folderId: string) => void
   setFolderExpanded: (folderId: string, expanded: boolean) => void
   toggleShowHiddenFolders: (accountId: string) => void
-  openMoveToPopover: (threadIds: string[], accountId?: string) => void
+  openMoveToPopover: (
+    threadIds: string[],
+    accountId?: string,
+    anchor?: { left: number; top: number }
+  ) => void
   closeMoveToPopover: () => void
 
   // Folder CRUD & Preferences
@@ -1154,9 +1163,9 @@ export const useAppStore = create<AppState>((set, get) => ({
     })
   },
 
-  openMoveToPopover: (threadIds, accountId) => {
+  openMoveToPopover: (threadIds, accountId, anchor) => {
     if (!threadIds.length) return
-    set({ moveToPopover: { open: true, threadIds, accountId } })
+    set({ moveToPopover: { open: true, threadIds, accountId, anchor } })
   },
 
   closeMoveToPopover: () => set({ moveToPopover: null }),

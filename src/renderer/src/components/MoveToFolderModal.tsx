@@ -20,7 +20,7 @@ interface MoveTargetItem {
   key: string
   section: 'suggested' | 'pinned_recent' | 'all' | 'results' | 'create'
   label: string
-  pathDisplay?: string
+  parentPath?: string
   reason?: string
   role: Folder['role']
   folderName: string
@@ -158,10 +158,10 @@ export const MoveToFolderModal: React.FC = () => {
   const systemFolderItems = useMemo(() => {
     const findRole = (role: Folder['role']) => accountFolders.find((f) => f.role === role)
     const defs: { role: Folder['role']; defaultLabel: string; icon: React.ReactNode }[] = [
-      { role: 'inbox', defaultLabel: 'Inbox', icon: <Inbox size={14} /> },
-      { role: 'archive', defaultLabel: 'Archive', icon: <Archive size={14} /> },
-      { role: 'junk', defaultLabel: isGmail ? 'Spam' : 'Junk', icon: <ShieldAlert size={14} /> },
-      { role: 'trash', defaultLabel: 'Trash', icon: <Trash2 size={14} /> }
+      { role: 'inbox', defaultLabel: 'Inbox', icon: <Inbox size={16} /> },
+      { role: 'archive', defaultLabel: 'Archive', icon: <Archive size={16} /> },
+      { role: 'junk', defaultLabel: isGmail ? 'Spam' : 'Junk', icon: <ShieldAlert size={16} /> },
+      { role: 'trash', defaultLabel: 'Trash', icon: <Trash2 size={16} /> }
     ]
     return defs.map((d) => {
       const matched = findRole(d.role)
@@ -184,13 +184,15 @@ export const MoveToFolderModal: React.FC = () => {
     return {
       key: `folder:${folder.id}`,
       section,
-      label: fullPath,
-      pathDisplay: fullPath !== leaf ? fullPath : undefined,
+      label: leaf,
+      parentPath: fullPath.endsWith(leaf) && fullPath.length > leaf.length
+        ? fullPath.slice(0, fullPath.length - leaf.length - (folder.delimiter || '/').length)
+        : undefined,
       reason,
       role: 'custom',
       folderName: fullPath,
       folderId: folder.id,
-      icon: renderFolderIcon(folder.icon, isGmail, folder.color, 14)
+      icon: renderFolderIcon(folder.icon, isGmail, folder.color, 16)
     }
   }
 
@@ -368,7 +370,7 @@ export const MoveToFolderModal: React.FC = () => {
 
     scored.sort((a, b) => {
       if (b.score !== a.score) return b.score - a.score
-      return a.item.label.localeCompare(b.item.label, undefined, { sensitivity: 'base' })
+      return a.item.folderName.localeCompare(b.item.folderName, undefined, { sensitivity: 'base' })
     })
 
     const out = scored.map((x) => x.item)
@@ -380,7 +382,7 @@ export const MoveToFolderModal: React.FC = () => {
         label: `Create ${isGmail ? 'label' : 'folder'} "${trimmed}" and move here`,
         role: 'custom',
         folderName: trimmed,
-        icon: <FolderPlus size={14} style={{ color: 'var(--accent)' }} />,
+        icon: <FolderPlus size={16} style={{ color: 'var(--accent)' }} />,
         isCreate: true,
         createQuery: trimmed
       })
@@ -470,17 +472,29 @@ export const MoveToFolderModal: React.FC = () => {
 
   const sectionHeaders: Record<MoveTargetItem['section'], string | null> = {
     suggested: 'Suggested',
-    pinned_recent: 'Pinned & Recent',
-    all: 'All Folders',
+    pinned_recent: 'Pinned and recent',
+    all: isGmail ? 'All labels' : 'All folders',
     results: null,
     create: null
   }
 
   let lastSection: MoveTargetItem['section'] | null = null
 
+  const anchor = moveToPopover?.anchor
+  const panelWidth = 420
+  const anchoredStyle: React.CSSProperties | undefined = anchor
+    ? {
+        position: 'fixed',
+        left: Math.max(12, Math.min(anchor.left, window.innerWidth - panelWidth - 12)),
+        top: anchor.top,
+        width: panelWidth,
+        maxHeight: Math.max(280, window.innerHeight - anchor.top - 16)
+      }
+    : undefined
+
   return (
     <div
-      className="fixed inset-0 z-[60] flex items-start justify-center bg-black/50 pt-24"
+      className={`fixed inset-0 z-[60] ${anchor ? '' : 'flex items-start justify-center bg-black/50 pt-24'}`}
       onClick={() => !busy && closeMoveToPopover()}
     >
       <div
@@ -488,15 +502,21 @@ export const MoveToFolderModal: React.FC = () => {
         aria-modal="true"
         aria-label="Move to folder"
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-lg overflow-hidden rounded-2xl border shadow-2xl"
-        style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-strong)' }}
+        className={`surface-pop flex flex-col overflow-hidden rounded-2xl border shadow-2xl ${
+          anchor ? '' : 'max-h-[calc(100vh-140px)] w-full max-w-lg'
+        }`}
+        style={{
+          background: 'var(--bg-elevated)',
+          borderColor: 'var(--border-strong)',
+          ...anchoredStyle
+        }}
       >
         {/* Header / Search Input */}
         <div
-          className="flex items-center gap-2.5 border-b px-4 py-3"
+          className="flex shrink-0 items-center gap-3 border-b px-4 py-3.5"
           style={{ borderColor: 'var(--border-subtle)' }}
         >
-          <FolderInput size={15} style={{ color: 'var(--accent)' }} className="shrink-0" />
+          <FolderInput size={18} style={{ color: 'var(--accent)' }} className="shrink-0" />
           <input
             ref={inputRef}
             autoFocus
@@ -522,9 +542,10 @@ export const MoveToFolderModal: React.FC = () => {
             placeholder={
               threadIds.length > 1
                 ? `Move ${threadIds.length} conversations to…`
-                : `Move to ${isGmail ? 'label' : 'folder'} or type to create…`
+                : `Search ${isGmail ? 'labels' : 'folders'}, or type a new name`
             }
-            className="min-w-0 flex-1 bg-transparent text-[13.5px] outline-none placeholder:text-[var(--text-muted)]"
+            className="min-w-0 flex-1 bg-transparent text-[15px] outline-none placeholder:text-[var(--text-muted)]"
+            style={{ outline: 'none' }}
           />
           {query && !busy && (
             <button
@@ -537,22 +558,15 @@ export const MoveToFolderModal: React.FC = () => {
               <X size={13} />
             </button>
           )}
-          {busy ? (
-            <Loader2 size={14} className="animate-spin shrink-0" style={{ color: 'var(--accent)' }} />
-          ) : (
-            <kbd
-              className="rounded border px-1.5 py-0.5 text-[10.5px]"
-              style={{ borderColor: 'var(--border-strong)', color: 'var(--text-muted)' }}
-            >
-              Esc
-            </kbd>
+          {busy && (
+            <Loader2 size={16} className="animate-spin shrink-0" style={{ color: 'var(--accent)' }} />
           )}
         </div>
 
         {/* Account / Selection Context Bar */}
         {targetAccount && (
           <div
-            className="flex items-center justify-between border-b px-4 py-1.5 text-[11px]"
+            className="flex shrink-0 items-center justify-between gap-3 border-b px-4 py-2 text-[12px]"
             style={{
               background: 'var(--bg-main)',
               borderColor: 'var(--border-subtle)',
@@ -567,7 +581,7 @@ export const MoveToFolderModal: React.FC = () => {
               <span className="truncate font-medium" style={{ color: 'var(--text-secondary)' }}>
                 {targetAccount.name}
               </span>
-              <span className="truncate opacity-75">({targetAccount.email})</span>
+              <span className="truncate">{targetAccount.email}</span>
             </span>
             <span className="shrink-0">
               {threadIds.length === 1 ? '1 conversation' : `${threadIds.length} conversations`}
@@ -576,10 +590,10 @@ export const MoveToFolderModal: React.FC = () => {
         )}
 
         {/* Folder List */}
-        <div className="max-h-80 overflow-y-auto p-1.5">
+        <div className="min-h-0 flex-1 overflow-y-auto p-2">
           {items.length === 0 ? (
-            <div className="px-3 py-6 text-center text-[12.5px]" style={{ color: 'var(--text-muted)' }}>
-              <Search size={16} className="mx-auto mb-1.5 opacity-50" />
+            <div className="px-3 py-8 text-center text-[13px]" style={{ color: 'var(--text-muted)' }}>
+              <Search size={18} className="mx-auto mb-2" />
               No folders available
             </div>
           ) : (
@@ -594,9 +608,7 @@ export const MoveToFolderModal: React.FC = () => {
                 <React.Fragment key={item.key}>
                   {showSectionHeader && (
                     <div
-                      className={`px-3 pb-1 text-[10.5px] font-semibold uppercase tracking-wider ${
-                        idx === 0 ? 'pt-1' : 'pt-2.5'
-                      }`}
+                      className={`px-3 pb-1.5 text-[12px] font-medium ${idx === 0 ? 'pt-1.5' : 'pt-4'}`}
                       style={{ color: 'var(--text-muted)' }}
                     >
                       {sectionHeaders[item.section]}
@@ -613,30 +625,33 @@ export const MoveToFolderModal: React.FC = () => {
                     disabled={busy}
                     onMouseEnter={() => setActiveIndex(idx)}
                     onClick={() => void executeItem(item)}
-                    className="flex w-full items-center justify-between gap-2 rounded-lg px-3 py-2 text-left text-[13px] transition disabled:opacity-60"
+                    className="flex min-h-[38px] w-full items-center justify-between gap-3 rounded-[10px] px-3 py-2 text-left text-[14px] transition-colors duration-100 disabled:opacity-60"
                     style={{
                       background: isActive ? 'var(--bg-selected)' : 'transparent',
                       color: item.isCreate
                         ? 'var(--accent-text)'
                         : isActive
                           ? 'var(--text-primary)'
-                          : 'var(--text-secondary)'
+                          : 'var(--text-primary)'
                     }}
                   >
-                    <span className="flex min-w-0 items-center gap-2.5">
+                    <span className="flex min-w-0 items-center gap-3">
                       <span
                         className="flex shrink-0 items-center"
                         style={{ color: isActive ? 'var(--accent)' : 'var(--text-secondary)' }}
                       >
                         {item.icon}
                       </span>
-                      <span className={`truncate ${isActive || item.isCreate ? 'font-medium' : ''}`}>
+                      <span className={`truncate ${item.isCreate ? 'font-medium' : ''}`}>
+                        {item.parentPath && (
+                          <span style={{ color: 'var(--text-muted)' }}>{item.parentPath} / </span>
+                        )}
                         {item.label}
                       </span>
                     </span>
                     {item.reason && (
                       <span
-                        className="inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-medium"
+                        className="inline-flex shrink-0 items-center gap-1 rounded-full px-2.5 py-0.5 text-[11.5px] font-medium"
                         style={{
                           background:
                             item.section === 'suggested' ? 'var(--accent-soft)' : 'var(--bg-main)',
@@ -658,11 +673,24 @@ export const MoveToFolderModal: React.FC = () => {
 
         {/* Footer Hints */}
         <div
-          className="flex items-center justify-between border-t px-4 py-1.5 text-[11px]"
+          className="flex shrink-0 items-center gap-4 border-t px-4 py-2.5 text-[12px]"
           style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-muted)' }}
         >
-          <span>↑↓ Navigate · ↵ Move</span>
-          <span>Type a new name to create · Esc Close</span>
+          {[
+            ['↑↓', 'Choose'],
+            ['Enter', 'Move'],
+            ['Esc', 'Close']
+          ].map(([key, what]) => (
+            <span key={key} className="inline-flex items-center gap-1.5">
+              <kbd
+                className="rounded-md border px-1.5 py-0.5 font-sans text-[11px]"
+                style={{ borderColor: 'var(--border-strong)', color: 'var(--text-secondary)' }}
+              >
+                {key}
+              </kbd>
+              {what}
+            </span>
+          ))}
         </div>
       </div>
     </div>
