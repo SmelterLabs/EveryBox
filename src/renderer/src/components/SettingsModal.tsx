@@ -2717,9 +2717,9 @@ export const SettingsModal: React.FC = () => {
                 </label>
 
                 <div>
-                  <label className="mb-1 block text-[13px] font-semibold">Account Color Style (Unified Inbox)</label>
+                  <label className="mb-1 block text-[13px] font-semibold">Account Color Style</label>
                   <p className="mb-2 text-[12px]" style={{ color: 'var(--text-muted)' }}>
-                    Choose how each account&apos;s color stands out in your unified inbox list. Assign symbols by right-clicking any account in the sidebar.
+                    Choose how each account&apos;s color stands out in your message list. Assign symbols by right-clicking any account in the sidebar.
                   </p>
                   <div className="grid grid-cols-3 gap-2">
                     {(
