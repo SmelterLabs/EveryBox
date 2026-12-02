@@ -12,12 +12,9 @@ import {
   Clock,
   Copy,
   ExternalLink,
-  Folder as FolderIcon,
   FolderInput,
-  FolderPlus,
   Forward,
   Home,
-  Inbox,
   Mail,
   MapPin,
   Paperclip,
@@ -26,14 +23,12 @@ import {
   ReplyAll,
   Search,
   Send,
-  ShieldAlert,
   ShieldCheck,
   Sparkles,
   Star,
   Trash2,
   Users,
-  Video,
-  X
+  Video
 } from 'lucide-react'
 import { useAppStore } from '../store/useAppStore'
 import { usePaneZoom } from '../hooks/usePaneZoom'
@@ -73,7 +68,6 @@ function formatImplicitEventTime(startIso: string, endIso?: string): string {
 export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = false }) => {
   const {
     settings,
-    folders,
     selectedThread,
     preDrafts,
     threadAiMeta,
@@ -84,8 +78,8 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
     runSearch,
     archiveThreads,
     trashThreads,
-    moveThreadsToFolder,
     openMoveToPopover,
+    moveToPopover,
     snoozeThreads,
     toggleStarThread,
     openComposer,
@@ -122,8 +116,6 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
   const [selectedVoiceId, setSelectedVoiceId] = useState<string | undefined>(undefined)
   const [showSnoozeMenu, setShowSnoozeMenu] = useState(false)
   const [showRemindMenu, setShowRemindMenu] = useState(false)
-  const [showMoveMenu, setShowMoveMenu] = useState(false)
-  const [moveFolderFilter, setMoveFolderFilter] = useState('')
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null)
   const [expandedMsgIds, setExpandedMsgIds] = useState<Record<string, boolean>>({})
 
@@ -152,8 +144,6 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
     setLocalPreDraft(null)
     setShowSnoozeMenu(false)
     setShowRemindMenu(false)
-    setShowMoveMenu(false)
-    setMoveFolderFilter('')
     setContextMenu(null)
   }, [selectedThread?.id])
 
@@ -429,6 +419,13 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
     setContextMenu({ x: info.x, y: info.y, items })
   }
 
+  const actionPill =
+    'group inline-flex h-8 items-center gap-2 rounded-full px-2.5 @[680px]:px-3.5 text-[13px] font-medium text-[var(--text-primary)] transition-colors duration-150 hover:bg-[var(--accent-soft)] hover:text-[var(--accent-text)] data-[open]:bg-[var(--accent-soft)] data-[open]:text-[var(--accent-text)]'
+  const actionIcon =
+    'shrink-0 text-[var(--text-secondary)] transition-colors duration-150 group-hover:text-current group-data-[open]:text-current'
+  const roundAction =
+    'inline-flex h-[40px] w-[40px] shrink-0 items-center justify-center rounded-full border border-[var(--border-strong)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] transition-colors duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+
   return (
     <div
       ref={zoomRef}
@@ -439,354 +436,205 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
       {zoomBadge}
       {/* Distilled Labeled Action Bar (stays single-row when narrow or AI Assistant is open) */}
       <div
-        className="flex flex-nowrap items-center justify-between gap-2 border-b px-4 py-2.5 @[680px]:px-5"
+        className="flex flex-nowrap items-center justify-between gap-3 border-b px-4 py-2.5 @[680px]:px-5"
         style={{ borderColor: 'var(--border-subtle)' }}
       >
-        <div className="flex min-w-0 shrink-0 items-center gap-0.5 @[680px]:gap-1">
+        <div className="flex min-w-0 shrink-0 items-center gap-2">
           {!isPopout && (
             <>
               <button
                 type="button"
                 onClick={() => void selectThread(null)}
-                className="inline-flex items-center justify-center rounded-lg p-2 transition hover:bg-[var(--bg-hover)]"
-                style={{ color: 'var(--text-secondary)' }}
+                className={roundAction}
                 title="Back to Inbox Home (Today Brief)"
                 aria-label="Back to Inbox Home"
               >
                 <Home size={16} />
               </button>
-              <div className="mx-1 h-4 w-px" style={{ background: 'var(--border-subtle)' }} />
             </>
           )}
 
-          <button
-            type="button"
-            onClick={() => void archiveThreads([selectedThread.id])}
-            className="inline-flex items-center gap-1.5 rounded-lg p-2 @[680px]:px-2.5 @[680px]:py-1.5 text-[12.5px] font-medium transition hover:bg-[var(--bg-hover)]"
-            style={{ color: 'var(--text-primary)' }}
-            title="Archive (E)"
-            aria-label="Archive"
+          <div
+            className="flex items-center gap-0.5 rounded-full border p-[3px]"
+            style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-strong)' }}
           >
-            <Archive size={15} style={{ color: 'var(--text-secondary)' }} />
-            <span className="hidden @[680px]:inline">Archive</span>
-          </button>
-
-          <div className="relative">
             <button
               type="button"
-              onClick={() => {
-                setShowMoveMenu((v) => !v)
-                setMoveFolderFilter('')
+              onClick={() => void archiveThreads([selectedThread.id])}
+              className={actionPill}
+              title="Archive (E)"
+              aria-label="Archive"
+            >
+              <Archive size={16} className={actionIcon} />
+              <span className="hidden @[680px]:inline">Archive</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={(e) => {
+                const rect = e.currentTarget.getBoundingClientRect()
                 setShowRemindMenu(false)
                 setShowSnoozeMenu(false)
+                openMoveToPopover([selectedThread.id], selectedThread.accountId, {
+                  left: rect.left,
+                  top: rect.bottom + 6
+                })
               }}
-              className="inline-flex items-center gap-1.5 rounded-lg p-2 @[680px]:px-2.5 @[680px]:py-1.5 text-[12.5px] font-medium transition hover:bg-[var(--bg-hover)]"
-              style={{
-                background: showMoveMenu ? 'var(--bg-hover)' : undefined,
-                color: 'var(--text-primary)'
-              }}
+              className={actionPill}
+              data-open={moveToPopover?.anchor ? '' : undefined}
               title="Move to folder (V)"
               aria-label="Move to folder"
-              aria-expanded={showMoveMenu}
+              aria-haspopup="dialog"
+              aria-expanded={Boolean(moveToPopover?.anchor)}
             >
-              <FolderInput size={15} style={{ color: 'var(--text-secondary)' }} />
+              <FolderInput size={16} className={actionIcon} />
               <span className="hidden @[680px]:inline">Move</span>
             </button>
-            {showMoveMenu && (() => {
-              const customFolders = Array.from(
-                new Set(
-                  folders
-                    .filter((f) => f.role === 'custom' && f.accountId === selectedThread.accountId)
-                    .map((f) => f.name)
-                )
-              ).sort((a, b) => a.localeCompare(b, undefined, { sensitivity: 'base' }))
-              const q = moveFolderFilter.trim().toLowerCase()
-              const standardItems: { label: string; icon: React.ReactNode; onClick: () => void }[] = [
-                {
-                  label: 'Inbox',
-                  icon: <Inbox size={13} />,
-                  onClick: () => void moveThreadsToFolder([selectedThread.id], 'inbox', 'Inbox')
-                },
-                {
-                  label: 'Archive',
-                  icon: <Archive size={13} />,
-                  onClick: () => void archiveThreads([selectedThread.id])
-                },
-                {
-                  label: 'Junk / Spam',
-                  icon: <ShieldAlert size={13} />,
-                  onClick: () => void moveThreadsToFolder([selectedThread.id], 'junk', 'Junk')
-                },
-                {
-                  label: 'Trash',
-                  icon: <Trash2 size={13} />,
-                  onClick: () => void trashThreads([selectedThread.id])
-                }
-              ]
-              const filteredStandard = q
-                ? standardItems.filter((it) => it.label.toLowerCase().includes(q))
-                : standardItems
-              const filteredCustom = q
-                ? customFolders.filter((name) => name.toLowerCase().includes(q))
-                : customFolders
 
-              return (
+            <button
+              type="button"
+              onClick={() => void trashThreads([selectedThread.id])}
+              className={`${actionPill} hover:!bg-[color-mix(in_srgb,var(--danger)_14%,transparent)] hover:!text-[var(--danger)]`}
+              title="Delete"
+              aria-label="Delete"
+            >
+              <Trash2 size={16} className={actionIcon} />
+              <span className="hidden @[680px]:inline">Delete</span>
+            </button>
+
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => {
+                  setShowRemindMenu((v) => !v)
+                  setShowSnoozeMenu(false)
+                }}
+                className={actionPill}
+                data-open={showRemindMenu ? '' : undefined}
+                title="Set Reminder"
+                aria-label="Set Reminder"
+                aria-expanded={showRemindMenu}
+              >
+                <Bell size={16} className={actionIcon} />
+                <span className="hidden @[680px]:inline">Remind</span>
+              </button>
+              {showRemindMenu && (
                 <div
-                  className="absolute left-0 top-10 z-30 flex max-h-[min(420px,calc(100vh-110px))] w-64 flex-col overflow-hidden rounded-xl border shadow-2xl"
+                  className="surface-pop absolute left-0 top-11 z-30 w-60 rounded-xl border p-1.5 shadow-xl"
                   style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-strong)' }}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Escape') {
-                      e.stopPropagation()
-                      setShowMoveMenu(false)
-                    }
-                  }}
                 >
-                  {customFolders.length > 0 && (
-                    <div className="shrink-0 border-b p-1.5" style={{ borderColor: 'var(--border-subtle)' }}>
-                      <div
-                        className="flex items-center gap-1.5 rounded-lg border px-2 py-1"
-                        style={{ background: 'var(--bg-main)', borderColor: 'var(--border-subtle)' }}
-                      >
-                        <Search size={12} className="shrink-0" style={{ color: 'var(--text-muted)' }} />
-                        <input
-                          autoFocus
-                          value={moveFolderFilter}
-                          onChange={(e) => setMoveFolderFilter(e.target.value)}
-                          placeholder="Filter folders…"
-                          className="min-w-0 flex-1 bg-transparent text-[12px] outline-none placeholder:text-[var(--text-muted)]"
-                        />
-                        {moveFolderFilter && (
-                          <button
-                            type="button"
-                            onClick={() => setMoveFolderFilter('')}
-                            className="rounded p-0.5 hover:bg-[var(--bg-hover)]"
-                            style={{ color: 'var(--text-muted)' }}
-                            aria-label="Clear folder filter"
-                          >
-                            <X size={11} />
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                  )}
-                  <div className="min-h-0 flex-1 overflow-y-auto p-1">
-                    {filteredStandard.map((it) => (
-                      <button
-                        key={it.label}
-                        type="button"
-                        onClick={() => {
-                          setShowMoveMenu(false)
-                          it.onClick()
-                        }}
-                        className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12.5px] transition hover:bg-[var(--bg-hover)]"
-                      >
-                        <span className="shrink-0" style={{ color: 'var(--text-secondary)' }}>
-                          {it.icon}
-                        </span>
-                        <span className="truncate">{it.label}</span>
-                      </button>
-                    ))}
-                    {filteredStandard.length > 0 && filteredCustom.length > 0 && (
-                      <div className="my-1 h-px" style={{ background: 'var(--border-subtle)' }} />
-                    )}
-                    {filteredCustom.map((name) => (
-                      <button
-                        key={name}
-                        type="button"
-                        onClick={() => {
-                          setShowMoveMenu(false)
-                          void moveThreadsToFolder([selectedThread.id], 'custom', name)
-                        }}
-                        className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12.5px] transition hover:bg-[var(--bg-hover)]"
-                      >
-                        <FolderIcon size={13} className="shrink-0" style={{ color: 'var(--text-secondary)' }} />
-                        <span className="truncate">{name}</span>
-                      </button>
-                    ))}
-                    {filteredStandard.length === 0 && filteredCustom.length === 0 && (
-                      <div className="px-2.5 py-2 text-[12px]" style={{ color: 'var(--text-muted)' }}>
-                        No matching folders
-                      </div>
-                    )}
-                  </div>
-                  <div className="shrink-0 border-t p-1" style={{ borderColor: 'var(--border-subtle)' }}>
+                  {[
+                    { label: 'In 10 minutes', dueAt: Date.now() + 10 * 60_000, noReply: false },
+                    { label: 'In 30 minutes', dueAt: Date.now() + 30 * 60_000, noReply: false },
+                    { label: 'In 1 hour', dueAt: Date.now() + 60 * 60_000, noReply: false },
+                    {
+                      label: 'Tomorrow morning',
+                      dueAt: new Date(new Date().getFullYear(), new Date().getMonth(), new Date().getDate() + 1, 9, 0, 0).getTime(),
+                      noReply: false
+                    },
+                    {
+                      label: 'Next week',
+                      dueAt: new Date(
+                        new Date().getFullYear(),
+                        new Date().getMonth(),
+                        new Date().getDate() + ((1 - new Date().getDay() + 7) % 7 || 7),
+                        9,
+                        0,
+                        0
+                      ).getTime(),
+                      noReply: false
+                    },
+                    { label: 'In 2 days if no reply', dueAt: Date.now() + 48 * 3600_000, noReply: true }
+                  ].map((opt) => (
                     <button
+                      key={opt.label}
                       type="button"
                       onClick={() => {
-                        setShowMoveMenu(false)
-                        openMoveToPopover([selectedThread.id], selectedThread.accountId)
+                        setShowRemindMenu(false)
+                        void createReminder({
+                          accountId: selectedThread.accountId,
+                          threadId: selectedThread.id,
+                          threadSubject: selectedThread.subject,
+                          threadSender: latestMsg?.from.name || latestMsg?.from.email,
+                          title: opt.noReply ? `Follow up: ${selectedThread.subject}` : selectedThread.subject,
+                          dueAt: opt.dueAt,
+                          onlyIfNoReply: opt.noReply
+                        })
                       }}
-                      className="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] font-medium transition hover:bg-[var(--bg-hover)]"
-                      style={{ color: 'var(--accent-text)' }}
+                      className="block w-full rounded-lg px-3 py-2 text-left text-[13px] transition-colors hover:bg-[var(--bg-hover)]"
                     >
-                      <span className="flex items-center gap-2">
-                        <FolderPlus size={13} />
-                        <span>Move to… / New folder</span>
-                      </span>
-                      <kbd
-                        className="rounded border px-1 py-0.5 font-mono text-[10px]"
-                        style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-muted)' }}
-                      >
-                        V
-                      </kbd>
+                      {opt.label}
                     </button>
-                  </div>
+                  ))}
                 </div>
-              )
-            })()}
-          </div>
+              )}
+            </div>
 
-          <button
-            type="button"
-            onClick={() => void trashThreads([selectedThread.id])}
-            className="inline-flex items-center gap-1.5 rounded-lg p-2 @[680px]:px-2.5 @[680px]:py-1.5 text-[12.5px] font-medium transition hover:bg-[var(--bg-hover)] hover:text-[var(--danger)]"
-            style={{ color: 'var(--text-primary)' }}
-            title="Delete"
-            aria-label="Delete"
-          >
-            <Trash2 size={15} style={{ color: 'var(--text-secondary)' }} />
-            <span className="hidden @[680px]:inline">Delete</span>
-          </button>
-
-          <div className="relative">
-            <button
-              type="button"
-              onClick={() => {
-                setShowRemindMenu((v) => !v)
-                setShowSnoozeMenu(false)
-                setShowMoveMenu(false)
-              }}
-              className="inline-flex items-center gap-1.5 rounded-lg p-2 @[680px]:px-2.5 @[680px]:py-1.5 text-[12.5px] font-medium transition hover:bg-[var(--bg-hover)]"
-              style={{
-                background: showRemindMenu ? 'var(--bg-hover)' : undefined,
-                color: 'var(--text-primary)'
-              }}
-              title="Set Reminder"
-              aria-label="Set Reminder"
-              aria-expanded={showRemindMenu}
-            >
-              <Bell size={15} style={{ color: 'var(--text-secondary)' }} />
-              <span className="hidden @[680px]:inline">Remind</span>
-            </button>
-            {showRemindMenu && (
-              <div
-                className="absolute left-0 top-10 z-30 w-52 rounded-xl border p-1 shadow-xl"
-                style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-strong)' }}
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => {
+                  setShowSnoozeMenu((v) => !v)
+                  setShowRemindMenu(false)
+                }}
+                className={actionPill}
+                data-open={showSnoozeMenu ? '' : undefined}
+                title="Snooze (H)"
+                aria-label="Snooze"
+                aria-expanded={showSnoozeMenu}
               >
-                {[
-                  { label: 'In 10 minutes', dueAt: Date.now() + 10 * 60_000, noReply: false },
-                  { label: 'In 30 minutes', dueAt: Date.now() + 30 * 60_000, noReply: false },
-                  { label: 'In 1 hour', dueAt: Date.now() + 60 * 60_000, noReply: false },
-                  {
-                    label: 'Tomorrow morning',
-                    dueAt: new Date(new Date().getFullYear(), new Date().getMonth(), new Date().getDate() + 1, 9, 0, 0).getTime(),
-                    noReply: false
-                  },
-                  {
-                    label: 'Next week',
-                    dueAt: new Date(
-                      new Date().getFullYear(),
-                      new Date().getMonth(),
-                      new Date().getDate() + ((1 - new Date().getDay() + 7) % 7 || 7),
-                      9,
-                      0,
-                      0
-                    ).getTime(),
-                    noReply: false
-                  },
-                  { label: 'In 2 days if no reply', dueAt: Date.now() + 48 * 3600_000, noReply: true }
-                ].map((opt) => (
+                <Clock size={16} className={actionIcon} />
+                <span className="hidden @[680px]:inline">Snooze</span>
+              </button>
+              {showSnoozeMenu && (
+                <div
+                  className="surface-pop absolute left-0 top-11 z-30 w-56 rounded-xl border p-1.5 shadow-xl"
+                  style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-strong)' }}
+                >
                   <button
-                    key={opt.label}
                     type="button"
-                    onClick={() => {
-                      setShowRemindMenu(false)
-                      void createReminder({
-                        accountId: selectedThread.accountId,
-                        threadId: selectedThread.id,
-                        threadSubject: selectedThread.subject,
-                        threadSender: latestMsg?.from.name || latestMsg?.from.email,
-                        title: opt.noReply ? `Follow up: ${selectedThread.subject}` : selectedThread.subject,
-                        dueAt: opt.dueAt,
-                        onlyIfNoReply: opt.noReply
-                      })
-                    }}
-                    className="block w-full rounded-lg px-3 py-1.5 text-left text-[12.5px] hover:bg-[var(--bg-hover)]"
+                    onClick={() => handleSnoozeOption(3, 'Later today')}
+                    className="block w-full rounded-lg px-3 py-2 text-left text-[13px] transition-colors hover:bg-[var(--bg-hover)]"
                   >
-                    {opt.label}
+                    Later today (+3h)
                   </button>
-                ))}
-              </div>
-            )}
-          </div>
+                  <button
+                    type="button"
+                    onClick={() => handleSnoozeOption(24, 'Tomorrow')}
+                    className="block w-full rounded-lg px-3 py-2 text-left text-[13px] transition-colors hover:bg-[var(--bg-hover)]"
+                  >
+                    Tomorrow morning
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleSnoozeOption(24 * 3, 'In 3 days')}
+                    className="block w-full rounded-lg px-3 py-2 text-left text-[13px] transition-colors hover:bg-[var(--bg-hover)]"
+                  >
+                    In 3 days
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleSnoozeOption(24 * 7, 'Next week')}
+                    className="block w-full rounded-lg px-3 py-2 text-left text-[13px] transition-colors hover:bg-[var(--bg-hover)]"
+                  >
+                    Next week
+                  </button>
+                </div>
+              )}
+            </div>
 
-          <div className="relative">
-            <button
-              type="button"
-              onClick={() => {
-                setShowSnoozeMenu((v) => !v)
-                setShowRemindMenu(false)
-                setShowMoveMenu(false)
-              }}
-              className="inline-flex items-center gap-1.5 rounded-lg p-2 @[680px]:px-2.5 @[680px]:py-1.5 text-[12.5px] font-medium transition hover:bg-[var(--bg-hover)]"
-              style={{
-                background: showSnoozeMenu ? 'var(--bg-hover)' : undefined,
-                color: 'var(--text-primary)'
-              }}
-              title="Snooze (H)"
-              aria-label="Snooze"
-              aria-expanded={showSnoozeMenu}
-            >
-              <Clock size={15} style={{ color: 'var(--text-secondary)' }} />
-              <span className="hidden @[680px]:inline">Snooze</span>
-            </button>
-            {showSnoozeMenu && (
-              <div
-                className="absolute left-0 top-10 z-30 w-44 rounded-xl border p-1 shadow-xl"
-                style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-strong)' }}
-              >
-                <button
-                  type="button"
-                  onClick={() => handleSnoozeOption(3, 'Later today')}
-                  className="block w-full rounded-lg px-3 py-1.5 text-left text-[12.5px] hover:bg-[var(--bg-hover)]"
-                >
-                  Later today (+3h)
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleSnoozeOption(24, 'Tomorrow')}
-                  className="block w-full rounded-lg px-3 py-1.5 text-left text-[12.5px] hover:bg-[var(--bg-hover)]"
-                >
-                  Tomorrow morning
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleSnoozeOption(24 * 3, 'In 3 days')}
-                  className="block w-full rounded-lg px-3 py-1.5 text-left text-[12.5px] hover:bg-[var(--bg-hover)]"
-                >
-                  In 3 days
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleSnoozeOption(24 * 7, 'Next week')}
-                  className="block w-full rounded-lg px-3 py-1.5 text-left text-[12.5px] hover:bg-[var(--bg-hover)]"
-                >
-                  Next week
-                </button>
-              </div>
-            )}
           </div>
 
           <button
             type="button"
             onClick={() => void toggleStarThread(selectedThread.id, selectedThread.isStarred)}
-            className="inline-flex items-center justify-center rounded-lg p-2 transition hover:bg-[var(--bg-hover)]"
+            className={roundAction}
             title={selectedThread.isStarred ? 'Unstar (S)' : 'Star (S)'}
             aria-label={selectedThread.isStarred ? 'Unstar conversation' : 'Star conversation'}
             aria-pressed={selectedThread.isStarred}
           >
             <Star
-              size={15}
+              size={16}
               fill={selectedThread.isStarred ? '#f5b841' : 'none'}
               style={{ color: selectedThread.isStarred ? '#f5b841' : 'var(--text-secondary)' }}
             />
