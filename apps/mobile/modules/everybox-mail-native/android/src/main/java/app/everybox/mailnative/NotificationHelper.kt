@@ -8,6 +8,7 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
@@ -45,7 +46,16 @@ internal class NotificationHelper(context: Context) {
       description = "Receipts, automated alerts, and newsletters"
     }
 
-    nm.createNotificationChannels(listOf(people, otp, updates))
+    val instant = NotificationChannel(
+      CHANNEL_INSTANT,
+      "Instant notifications running",
+      NotificationManager.IMPORTANCE_MIN
+    ).apply {
+      description = "Shown while EveryBox keeps a connection open for new mail"
+      setShowBadge(false)
+    }
+
+    nm.createNotificationChannels(listOf(people, otp, updates, instant))
   }
 
   fun hasPermission(): Boolean {
@@ -64,7 +74,8 @@ internal class NotificationHelper(context: Context) {
     accountName: String,
     category: String,
     signInCode: String?,
-    senderEmail: String = ""
+    senderEmail: String = "",
+    threadId: String? = null
   ): Boolean {
     ensureChannels()
     if (!hasPermission()) return false
@@ -75,7 +86,15 @@ internal class NotificationHelper(context: Context) {
       else -> CHANNEL_PEOPLE
     }
 
-    val launchIntent = appContext.packageManager.getLaunchIntentForPackage(appContext.packageName)
+    // A tap opens the inbox with the conversation on top of it, so Back leads somewhere (the inbox screen
+    // reads "thread"; "n" tells one tap from the next), or just the app when no conversation is named
+    val launchIntent = if (threadId.isNullOrBlank()) {
+      appContext.packageManager.getLaunchIntentForPackage(appContext.packageName)
+    } else {
+      Intent(Intent.ACTION_VIEW, Uri.parse("everybox:///?thread=${Uri.encode(threadId)}&n=${System.currentTimeMillis()}"))
+        .setPackage(appContext.packageName)
+        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
     val contentPi = if (launchIntent != null) {
       PendingIntent.getActivity(
         appContext,
@@ -149,5 +168,6 @@ internal class NotificationHelper(context: Context) {
     const val CHANNEL_PEOPLE = "mail_people"
     const val CHANNEL_2FA = "mail_2fa"
     const val CHANNEL_UPDATES = "mail_updates"
+    const val CHANNEL_INSTANT = "mail_instant"
   }
 }

@@ -93,6 +93,8 @@ export default function SettingsScreen() {
   const rowStyle = useMobileStore((s) => s.rowStyle)
   const isDemoMode = useMobileStore((s) => s.isDemoMode)
   const backgroundSyncEnabled = useMobileStore((s) => s.backgroundSyncEnabled)
+  const instantNotificationsEnabled = useMobileStore((s) => s.instantNotificationsEnabled)
+  const setInstantNotificationsEnabled = useMobileStore((s) => s.setInstantNotificationsEnabled)
   const aiConfig = useMobileStore((s) => s.aiConfig)
   const accounts = useMobileStore((s) => s.accounts)
   const calendarFeeds = useMobileStore((s) => s.calendarFeeds)
@@ -737,10 +739,10 @@ export default function SettingsScreen() {
           )}
         </View>
 
-        {/* Background Sync (WorkManager) */}
+        {/* New mail while the app is closed */}
         <View style={styles.section}>
           <Text style={[styles.sectionTitle, { color: theme.textPrimary }]}>
-            Background Mail Sync
+            New Mail While EveryBox Is Closed
           </Text>
           <View
             style={[
@@ -754,7 +756,8 @@ export default function SettingsScreen() {
                   Check every 15 minutes
                 </Text>
                 <Text style={[styles.accEmail, { color: theme.textMuted }]}>
-                  Native Android WorkManager fetches new mail and 2FA codes without waking JS.
+                  Checks every account and notifies you of new mail and sign-in codes. Android may wait longer
+                  when the phone has been sitting idle.
                 </Text>
               </View>
               <Switch
@@ -762,6 +765,25 @@ export default function SettingsScreen() {
                 onValueChange={(v) => {
                   void Haptics.selectionAsync()
                   setBackgroundSyncEnabled(v)
+                }}
+              />
+            </View>
+            <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginTop: 8 }}>
+              <View style={{ flex: 1, paddingRight: 12 }}>
+                <Text style={[styles.accName, { color: theme.textPrimary }]}>
+                  Instant notifications
+                </Text>
+                <Text style={[styles.accEmail, { color: theme.textMuted }]}>
+                  Keeps a connection open so IMAP mail is announced in about ten seconds and other accounts within
+                  a minute or two. Uses more battery, and Android shows a small permanent notification while
+                  it is on.
+                </Text>
+              </View>
+              <Switch
+                value={instantNotificationsEnabled}
+                onValueChange={(v) => {
+                  void Haptics.selectionAsync()
+                  setInstantNotificationsEnabled(v)
                 }}
               />
             </View>

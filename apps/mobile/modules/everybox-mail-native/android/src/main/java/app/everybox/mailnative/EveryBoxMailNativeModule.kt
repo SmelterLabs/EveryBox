@@ -65,7 +65,9 @@ class EveryBoxMailNativeModule : Module() {
           "imap-angus",
           "smtp-angus",
           "notifications-2fa",
-          "workmanager-sync"
+          "workmanager-sync",
+          "imap-idle",
+          "instant-notifications"
         )
       )
     }
@@ -74,6 +76,25 @@ class EveryBoxMailNativeModule : Module() {
       val ctx = appContext.reactContext
         ?: throw IllegalStateException("React context unavailable for WorkManager")
       BackgroundSyncWorker.configure(ctx, enabled, intervalMinutes, accountsJson)
+      true
+    }
+
+    AsyncFunction("setInstantNotifications") { enabled: Boolean ->
+      val ctx = appContext.reactContext
+        ?: throw IllegalStateException("React context unavailable for instant notifications")
+      InstantMailService.apply(ctx, enabled)
+      true
+    }
+
+    AsyncFunction("watchInboxesWhileOpen") { open: Boolean ->
+      val ctx = appContext.reactContext
+        ?: throw IllegalStateException("React context unavailable for the inbox watcher")
+      if (open) InboxWatcher.hold(ctx, "app") else InboxWatcher.release(ctx, "app")
+      true
+    }
+
+    AsyncFunction("mailCheckFinished") { checkId: Int ->
+      MailCheck.finished(checkId)
       true
     }
 
@@ -90,7 +111,9 @@ class EveryBoxMailNativeModule : Module() {
     }
 
     AsyncFunction("showMailNotification") { payload: Map<String, Any?> ->
-      val id = (payload["id"] as? Number)?.toInt() ?: (System.currentTimeMillis() % 100000).toInt()
+      val threadId = payload["threadId"]?.toString()
+      // One notification per conversation: a further message replaces the earlier notification
+      val id = threadId?.hashCode()?.and(0x7fffffff) ?: (System.currentTimeMillis() % 100000).toInt()
       notifications.showMailNotification(
         id = id,
         senderName = payload["senderName"]?.toString() ?: "New Email",
@@ -99,7 +122,8 @@ class EveryBoxMailNativeModule : Module() {
         accountName = payload["accountName"]?.toString() ?: "EveryBox",
         category = payload["category"]?.toString() ?: "people",
         signInCode = payload["signInCode"]?.toString(),
-        senderEmail = payload["senderEmail"]?.toString() ?: ""
+        senderEmail = payload["senderEmail"]?.toString() ?: "",
+        threadId = threadId
       )
     }
 

@@ -128,7 +128,11 @@ interface EveryBoxMailNativeModuleType {
     accountName: string
     category: 'people' | 'updates'
     signInCode?: string | null
+    threadId?: string
   }): Promise<boolean>
+  setInstantNotifications(enabled: boolean): Promise<boolean>
+  mailCheckFinished(checkId: number): Promise<boolean>
+  watchInboxesWhileOpen(open: boolean): Promise<boolean>
   configureBackgroundSync(
     enabled: boolean,
     intervalMinutes: number,
@@ -230,6 +234,8 @@ export async function showMailNotification(payload: {
   accountName: string
   category: 'people' | 'updates'
   signInCode?: string | null
+  /** The conversation a tap on the notification opens */
+  threadId?: string
 }): Promise<boolean> {
   if (!NativeModule) return false
   try {
@@ -247,6 +253,31 @@ export async function configureBackgroundSync(
   if (!NativeModule) return false
   try {
     return await NativeModule.configureBackgroundSync(enabled, intervalMinutes, accountsJson)
+  } catch {
+    return false
+  }
+}
+
+/** Tells the native side that the mail check it started is over, so it can let the phone sleep again. */
+export function mailCheckFinished(checkId: number): void {
+  void NativeModule?.mailCheckFinished(checkId).catch(() => {})
+}
+
+/** Instant notifications: the opt-in service that keeps watching for mail while the app is closed. */
+export async function setInstantNotifications(enabled: boolean): Promise<boolean> {
+  if (!NativeModule) return false
+  try {
+    return await NativeModule.setInstantNotifications(enabled)
+  } catch {
+    return false
+  }
+}
+
+/** While the app is on screen, IMAP servers announce new mail over an open Inbox connection. */
+export async function watchInboxesWhileOpen(open: boolean): Promise<boolean> {
+  if (!NativeModule) return false
+  try {
+    return await NativeModule.watchInboxesWhileOpen(open)
   } catch {
     return false
   }
