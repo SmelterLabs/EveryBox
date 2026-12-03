@@ -94,9 +94,18 @@ describe('sender matching', () => {
 })
 
 describe('autopilot rules', () => {
+  // Stands in for the answers table: one stored answer per rule and thread
+  const answers = new Map<string, { question: string; messageAt: number; matched: boolean }>()
   const db = {
     getThreadAiMeta: () => null,
-    getSettings: () => ({ ai: { provider: 'local-openai', localOpenAiUrl: LOCAL_URL } })
+    getSettings: () => ({ ai: { provider: 'local-openai', localOpenAiUrl: LOCAL_URL } }),
+    getRuleAiAnswer: (ruleId: string, threadId: string, question: string, messageAt: number) => {
+      const a = answers.get(`${ruleId}:${threadId}`)
+      return a && a.question === question && a.messageAt === messageAt ? a.matched : undefined
+    },
+    saveRuleAiAnswer: (ruleId: string, threadId: string, question: string, messageAt: number, matched: boolean) => {
+      answers.set(`${ruleId}:${threadId}`, { question, messageAt, matched })
+    }
   } as unknown as Parameters<typeof ruleActionsForThread>[2]
   const thread = (email: string, lastMessageAt = 1): ThreadSummary =>
     ({
