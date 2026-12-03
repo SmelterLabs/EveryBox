@@ -593,6 +593,8 @@ export interface AppSettings {
   shortcuts?: Partial<Record<ShortcutActionId, string>>
   defaultReplyAll: boolean
   undoSendSeconds: number
+  /** How often Gmail accounts are asked for new mail. IMAP accounts are told by the server instead. */
+  gmailCheckSeconds: number
   ai: AISettings
   privacy: PrivacySettings
   mcp: MCPSettings

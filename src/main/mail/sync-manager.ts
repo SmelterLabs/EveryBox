@@ -33,7 +33,8 @@ import {
   mutateImapMessages,
   renameImapFolder,
   sendImapSmtpMessage,
-  syncImapAccount
+  syncImapAccount,
+  watchImapInbox
 } from './imap-sync'
 import {
   createOutlookFolder,
@@ -67,6 +68,11 @@ export class SyncManager {
   private backfillStartupTimer: NodeJS.Timeout | null = null
   private backfillTimer: NodeJS.Timeout | null = null
   private backfillRunning = false
+  private gmailCheckTimer: NodeJS.Timeout | null = null
+  private lastQuietBroadcastAt = 0
+  // One open Inbox connection per IMAP account; `key` is the connection details it was opened with
+  private inboxWatchers = new Map<string, { key: string; stop: () => void }>()
+  private pushedDuringSync = new Set<string>()
   private inFlight = new Set<string>()
   private inFlightFolders = new Set<string>()
   private pendingRemoteMutations = new Map<string, number>()
@@ -122,13 +128,25 @@ export class SyncManager {
       this.startupSyncTimer = null
       void this.processScheduledEmails()
       void this.syncAllAccounts(true)
+      this.watchImapInboxes()
     }, 1_200)
 
     // Every 45 seconds: process due scheduled emails, wake snoozed threads, and sync active real accounts
     this.timer = setInterval(() => {
       void this.processScheduledEmails()
       void this.syncAllAccounts(false)
+      this.watchImapInboxes()
     }, 45_000)
+
+    // New mail in between: IMAP servers announce it (watchImapInboxes); Gmail is asked on a short timer.
+    // The timer re-reads the setting each round, so a change in Settings applies without a restart.
+    const scheduleGmailCheck = (): void => {
+      this.gmailCheckTimer = setTimeout(() => {
+        scheduleGmailCheck()
+        void this.checkGmailForNewMail()
+      }, this.db.getSettings().gmailCheckSeconds * 1000)
+    }
+    scheduleGmailCheck()
 
     // Gentle background custom-folder backfill so all folders are indexed for local search
     this.backfillStartupTimer = setTimeout(() => {
@@ -156,6 +174,50 @@ export class SyncManager {
     if (this.backfillTimer) {
       clearInterval(this.backfillTimer)
       this.backfillTimer = null
+    }
+    if (this.gmailCheckTimer) {
+      clearTimeout(this.gmailCheckTimer)
+      this.gmailCheckTimer = null
+    }
+    for (const watcher of this.inboxWatchers.values()) watcher.stop()
+    this.inboxWatchers.clear()
+  }
+
+  /** Opens an Inbox watcher for each IMAP account that lacks one and closes those whose account is gone or changed. */
+  private watchImapInboxes(): void {
+    const wanted = new Map(
+      this.db
+        .listAccounts()
+        .filter((a) => a.provider === 'imap' && a.isEnabled && !a.isDemo)
+        .map((a) => [a.id, { account: a, key: `${a.email}|${a.imapHost}|${a.imapPort}|${a.imapSecure}` }])
+    )
+    for (const [id, watcher] of this.inboxWatchers) {
+      if (wanted.get(id)?.key === watcher.key) continue
+      watcher.stop()
+      this.inboxWatchers.delete(id)
+    }
+    for (const [id, { account, key }] of wanted) {
+      if (this.inboxWatchers.has(id)) continue
+      const stop = watchImapInbox(account, this.secrets, () => {
+        // A sync already running may have read the Inbox before this message landed: run again when it ends
+        if (this.inFlight.has(id)) this.pushedDuringSync.add(id)
+        else void this.syncAccount(id, { inboxOnly: true })
+      })
+      this.inboxWatchers.set(id, { key, stop })
+    }
+  }
+
+  /** Asks Gmail's change feed what is new (one small request per account when nothing is). */
+  private async checkGmailForNewMail(): Promise<void> {
+    const accounts = this.db
+      .listAccounts()
+      .filter((a) => a.provider === 'gmail' && a.isEnabled && !a.isDemo && !this.pendingRemoteMutations.get(a.id))
+    if (accounts.length === 0) return
+    await Promise.all(accounts.map((a) => this.syncAccount(a.id, { quiet: true })))
+    // Quiet checks repaint the window only when mail changed; this keeps "last synced" in the sidebar current
+    if (Date.now() - this.lastQuietBroadcastAt >= 30_000) {
+      this.lastQuietBroadcastAt = Date.now()
+      this.onSyncUpdate()
     }
   }
 
@@ -288,7 +350,14 @@ export class SyncManager {
 
   async syncAccount(
     accountId: string,
-    opts?: { ignoreGenericBackoff?: boolean; ignoreRateLimit?: boolean }
+    opts?: {
+      ignoreGenericBackoff?: boolean
+      ignoreRateLimit?: boolean
+      /** No "syncing" state and no window repaint unless something changed (the frequent Gmail check). */
+      quiet?: boolean
+      /** IMAP: read only the Inbox (the server just announced new mail there). */
+      inboxOnly?: boolean
+    }
   ): Promise<{ ok: boolean; synced: number; error?: string }> {
     if (this.inFlight.has(accountId)) {
       return { ok: true, synced: 0 }
@@ -310,8 +379,10 @@ export class SyncManager {
 
     this.inFlight.add(accountId)
     this.db.beginSyncThreadCapture(accountId)
-    this.db.updateAccountSyncState(accountId, 'syncing')
-    this.onSyncUpdate()
+    if (!opts?.quiet) {
+      this.db.updateAccountSyncState(accountId, 'syncing')
+      this.onSyncUpdate()
+    }
 
     try {
       let synced = 0
@@ -334,13 +405,18 @@ export class SyncManager {
         const res = await syncOutlookComAccount(account, this.db)
         synced = res.synced
       } else {
-        const res = await syncImapAccount(account, this.secrets, this.db)
+        const inbox = opts?.inboxOnly
+          ? this.db.listFolders([accountId]).find((f) => f.role === 'inbox')
+          : undefined
+        const res = await syncImapAccount(account, this.secrets, this.db, 50, inbox)
         synced = res.synced
       }
 
       const touchedThreadIds = this.db.endSyncThreadCapture(accountId)
       this.db.updateAccountSyncState(accountId, 'idle')
-      this.onSyncUpdate()
+      if (!opts?.quiet || synced > 0 || touchedThreadIds.length > 0 || account.syncStatus === 'error') {
+        this.onSyncUpdate()
+      }
       if (touchedThreadIds.length > 0) {
         this.onThreadsSynced?.(touchedThreadIds)
       }
@@ -366,6 +442,9 @@ export class SyncManager {
       return { ok: false, synced: 0, error: msg }
     } finally {
       this.inFlight.delete(accountId)
+      if (this.pushedDuringSync.delete(accountId)) {
+        void this.syncAccount(accountId, { inboxOnly: true })
+      }
     }
   }
 

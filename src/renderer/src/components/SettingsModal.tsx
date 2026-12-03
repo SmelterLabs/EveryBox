@@ -2844,6 +2844,26 @@ export const SettingsModal: React.FC = () => {
                     style={{ borderColor: 'var(--border-strong)' }}
                   />
                 </div>
+
+                <div>
+                  <label className="mb-1 block text-[13px] font-semibold">Check Gmail for New Mail</label>
+                  <p className="mb-2 text-[12px]" style={{ color: 'var(--text-muted)' }}>
+                    IMAP accounts show new mail the moment it arrives. Gmail accounts are checked on this timer; a
+                    shorter time shows sign-in codes sooner and uses a little more network data.
+                  </p>
+                  <select
+                    value={draft.gmailCheckSeconds}
+                    onChange={(e) => void updateAndSave({ ...draft, gmailCheckSeconds: Number(e.target.value) })}
+                    className="w-48 rounded-lg border px-3 py-1.5 text-[13px] outline-none"
+                    style={{ background: 'var(--bg-main)', borderColor: 'var(--border-strong)' }}
+                  >
+                    {[5, 10, 15, 30, 60].map((s) => (
+                      <option key={s} value={s}>
+                        Every {s} seconds{s === 15 ? ' (default)' : ''}
+                      </option>
+                    ))}
+                  </select>
+                </div>
               </div>
             )}
 

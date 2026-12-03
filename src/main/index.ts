@@ -483,6 +483,8 @@ function registerIpc(): void {
       secrets.set(GOOGLE_OAUTH_SECRET_KEY, incomingSecret)
     }
     const { googleOAuthClientSecret: _scrubbed, hasGoogleOAuthClientSecret: _flag, ...persistable } = settings
+    // Never faster than 5 seconds, whatever the page sends: this sets how often Google is called
+    persistable.gmailCheckSeconds = Math.min(300, Math.max(5, Math.round(Number(settings.gmailCheckSeconds)) || 15))
     db.saveSettings(persistable)
     applyTitleBarOverlay(persistable)
     // Clear any stale pre-drafts for excluded senders immediately when settings are saved
