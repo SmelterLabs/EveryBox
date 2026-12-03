@@ -63,6 +63,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   shortcuts: {},
   defaultReplyAll: false,
   undoSendSeconds: 5,
+  gmailCheckSeconds: 15,
   ai: {
     provider: 'local-openai',
     localOpenAiUrl: '',

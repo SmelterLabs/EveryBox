@@ -65,6 +65,7 @@ export function createImapClient(opts: {
   secure: boolean
   user: string
   pass: string
+  socketTimeout?: number
 }): ImapFlow {
   const client = new ImapFlow({
     host: opts.host,
@@ -80,7 +81,7 @@ export function createImapClient(opts: {
     logger: false,
     connectionTimeout: 20_000,
     greetingTimeout: 15_000,
-    socketTimeout: 45_000
+    socketTimeout: opts.socketTimeout ?? 45_000
   })
   // Always attach an error listener so server-side resets (ECONNRESET, ETIMEDOUT)
   // never become uncaught exceptions in Electron's main process.
@@ -117,6 +118,68 @@ export async function testImapConnection(opts: {
   } catch (err) {
     client.close()
     return { ok: false, error: err instanceof Error ? err.message : String(err) }
+  }
+}
+
+/**
+ * Keeps one connection open on the Inbox and calls onNewMail the moment the server announces a message
+ * (IMAP IDLE; the library polls a server that has no IDLE). Reconnects by itself, and calls onNewMail after
+ * a reconnect because mail may have arrived while the line was down. Returns the function that stops it.
+ */
+export function watchImapInbox(account: Account, secrets: SecretStore, onNewMail: () => void): () => void {
+  let stopped = false
+  let client: ImapFlow | null = null
+  let retryTimer: NodeJS.Timeout | null = null
+  let failures = 0
+
+  const open = (): void => {
+    retryTimer = null
+    if (stopped) return
+    const password = secrets.get(`imap_pass:${account.id}`)
+    if (!password || !account.imapHost) {
+      retryTimer = setTimeout(open, 60_000)
+      return
+    }
+    const c = createImapClient({
+      host: account.imapHost,
+      port: account.imapPort || 993,
+      secure: account.imapSecure !== false,
+      user: account.email,
+      pass: password,
+      // A quiet line is normal here; the library sends a keepalive when this runs out and notices a dead line.
+      socketTimeout: 2 * 60_000
+    })
+    client = c
+    let ended = false
+    const retry = (): void => {
+      if (ended || stopped) return
+      ended = true
+      failures += 1
+      retryTimer = setTimeout(open, Math.min(5 * 60_000, 5_000 * 2 ** failures))
+    }
+    c.on('close', retry)
+    c.on('exists', (e: { count: number; prevCount: number }) => {
+      if (e.count > e.prevCount) onNewMail()
+    })
+    c.connect()
+      .then(() => c.mailboxOpen('INBOX', { readOnly: true }))
+      .then(
+        () => {
+          if (failures > 0) onNewMail()
+          failures = 0
+        },
+        () => {
+          c.close()
+          retry()
+        }
+      )
+  }
+  open()
+
+  return () => {
+    stopped = true
+    if (retryTimer) clearTimeout(retryTimer)
+    client?.close()
   }
 }
 
