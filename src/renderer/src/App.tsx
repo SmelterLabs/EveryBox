@@ -674,14 +674,16 @@ export const App: React.FC = () => {
           </span>
         </div>
 
-        {/* Universal Search Bar with Account Scope Toggle + Separate Command Palette Button */}
-        <div className="app-no-drag flex min-w-0 flex-1 items-center justify-center gap-2">
+        {/* Universal Search Bar with Account Scope Toggle + Separate Command Palette Button. The row stretches
+            across the bar, so only the search box and the button refuse dragging: the space around them still
+            moves the window. */}
+        <div className="flex min-w-0 flex-1 items-center justify-center gap-2">
           <form
             onSubmit={(e) => {
               e.preventDefault()
               void runSearch(searchQuery)
             }}
-            className="relative flex w-full max-w-[560px] items-center gap-2 rounded-full border py-1 pl-1.5 pr-3 transition focus-within:border-[var(--accent)]"
+            className="app-no-drag relative flex w-full max-w-[560px] items-center gap-2 rounded-full border py-1 pl-1.5 pr-3 transition focus-within:border-[var(--accent)]"
             style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-strong)' }}
           >
             {/* Account Scope Selector Pill (All accounts by default, or pick any single account) */}
@@ -796,7 +798,7 @@ export const App: React.FC = () => {
           <button
             type="button"
             onClick={() => setCommandPaletteOpen(true)}
-            className="inline-flex shrink-0 items-center gap-1 rounded-full border px-2.5 py-1.5 text-[11.5px] font-medium transition hover:bg-[var(--bg-hover)]"
+            className="app-no-drag inline-flex shrink-0 items-center gap-1 rounded-full border px-2.5 py-1.5 text-[11.5px] font-medium transition hover:bg-[var(--bg-hover)]"
             style={{
               background: 'var(--bg-elevated)',
               borderColor: 'var(--border-subtle)',
