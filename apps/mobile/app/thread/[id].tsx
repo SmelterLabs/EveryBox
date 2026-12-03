@@ -59,7 +59,7 @@ export default function ThreadReaderScreen() {
   const showToast = useMobileStore((s) => s.showToast)
 
   const theme = getThemeTokens(themeId)
-  const thread = threads.find((t) => t.id === id) ?? threads[0]
+  const thread = threads.find((t) => t.id === id)
 
   const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({})
   const [voice, setVoice] = useState<VoiceToneKey>('colleague')

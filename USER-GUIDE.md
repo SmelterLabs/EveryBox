@@ -14,6 +14,12 @@ Open **Settings › Accounts** (gear icon in the sidebar):
 - **Gmail accounts:** EveryBox asks Gmail for new mail every 15 seconds. Change this in **Settings › Appearance › Check Gmail for New Mail** (5 to 60 seconds). A shorter time shows sign-in codes sooner and uses a little more network data.
 - **Classic Outlook accounts:** checked about once a minute.
 
+**On the Android app:**
+- **While the app is open:** IMAP mail shows up about ten seconds after it reaches your mail server; other accounts are checked every 15 seconds.
+- **While the app is closed:** every account is checked about every 15 minutes (Android may wait longer when the phone has been sitting idle), and you get a notification for new mail and sign-in codes. Tapping a notification opens that email. Turn this off under **Accounts & Settings › Advanced › New Mail While EveryBox Is Closed**.
+- **Instant notifications (optional, same place):** keeps a connection open so IMAP mail is announced in about ten seconds and other accounts within a minute or two. It uses more battery, and Android shows a small permanent notification while it is on.
+- Allow notifications when the app asks, or nothing will be shown.
+
 ### Importing Your Calendar from Classic Outlook or `.ics`
 Open the **Calendar** tab and click **Import / Export**:
 1. Choose which EveryBox account should own the imported events.

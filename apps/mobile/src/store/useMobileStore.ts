@@ -1,3 +1,4 @@
+import { PermissionsAndroid } from 'react-native'
 import { create } from 'zustand'
 import type {
   Account,
@@ -17,6 +18,8 @@ import {
   configureBackgroundSync,
   deleteSecret,
   ensureNotificationChannels,
+  mailCheckFinished,
+  setInstantNotifications,
   setSecret,
   testImapConnection
 } from '../../modules/everybox-mail-native/src'
@@ -60,6 +63,7 @@ import {
   type MobileAiConfig
 } from '../ai/mobileAi'
 import {
+  checkMail,
   secretKeyForAccount,
   syncAllAccounts,
   syncSingleAccount
@@ -101,6 +105,7 @@ interface MobileAppState {
   themeId: ThemeId
   rowStyle: AccountRowStyle
   backgroundSyncEnabled: boolean
+  instantNotificationsEnabled: boolean
   aiConfig: MobileAiConfig
   focusAccountId: string | 'all'
   category: InboxCategory
@@ -118,6 +123,7 @@ interface MobileAppState {
   setThemeId: (id: ThemeId) => void
   setRowStyle: (style: AccountRowStyle) => void
   setBackgroundSyncEnabled: (enabled: boolean) => void
+  setInstantNotificationsEnabled: (enabled: boolean) => void
   setAiConfig: (patch: Partial<MobileAiConfig>) => void
   selectFocusAccount: (id: string | 'all') => void
   setCategory: (category: InboxCategory) => void
@@ -200,7 +206,41 @@ function syncWorkManagerSchedule(enabled: boolean, accounts: StoredAccount[]): v
       smtpPort: a.smtpPort || 465,
       smtpSecure: a.smtpSecure !== false
     }))
-  void configureBackgroundSync(enabled && imapPayload.length > 0, 15, JSON.stringify(imapPayload))
+  // The schedule covers every account type; the IMAP list is what the native Inbox watcher connects to
+  const checking = enabled && accounts.some((a) => a.isEnabled)
+  void configureBackgroundSync(checking, 15, JSON.stringify(imapPayload))
+  // Asked once per run, the first time there is an account to notify about (so also right after the first
+  // account is connected)
+  if (checking && !askedToShowNotifications) {
+    askedToShowNotifications = true
+    askToShowNotifications()
+  }
+}
+
+let askedToShowNotifications = false
+
+// Android 13 and later show nothing until the person allows notifications; the system asks at most twice
+function askToShowNotifications(): void {
+  void PermissionsAndroid.request(PermissionsAndroid.PERMISSIONS.POST_NOTIFICATIONS).catch(() => {})
+}
+
+/**
+ * The mail check with no toast, run by the open-app timer, a server announcement and the background
+ * schedule (the "EveryBoxMailCheck" task in index.js). The screen is refreshed only when mail came in.
+ */
+export async function checkMailQuietly(opts: {
+  accountId?: string
+  polledOnly?: boolean
+  /** Set when the native side started the check and waits to hear that it is over */
+  checkId?: number
+}): Promise<void> {
+  try {
+    const synced = await checkMail(opts)
+    const state = useMobileStore.getState()
+    if (synced > 0 && state.initialized && !state.isDemoMode) state.reloadFromDb()
+  } finally {
+    if (opts.checkId) mailCheckFinished(opts.checkId)
+  }
 }
 
 export const useMobileStore = create<MobileAppState>((set, get) => ({
@@ -209,6 +249,7 @@ export const useMobileStore = create<MobileAppState>((set, get) => ({
   themeId: 'dark',
   rowStyle: 'gradient',
   backgroundSyncEnabled: true,
+  instantNotificationsEnabled: false,
   aiConfig: DEFAULT_AI_CONFIG,
   focusAccountId: 'all',
   category: 'all',
@@ -227,6 +268,7 @@ export const useMobileStore = create<MobileAppState>((set, get) => ({
       const prefs = loadSavedPreferences()
       const bgPref = getKvSetting('backgroundSyncEnabled')
       const bgEnabled = bgPref === null ? true : bgPref === '1'
+      const instantEnabled = getKvSetting('instantNotificationsEnabled') === '1'
       let aiConfig: MobileAiConfig = DEFAULT_AI_CONFIG
       const rawAi = getKvSetting('aiConfig')
       if (rawAi) {
@@ -240,12 +282,14 @@ export const useMobileStore = create<MobileAppState>((set, get) => ({
         const storedThreads = loadThreadsForUi(storedAccounts)
         const storedEvents = loadCalendarEventsForUi(storedAccounts)
         syncWorkManagerSchedule(bgEnabled, storedAccounts)
+        void setInstantNotifications(instantEnabled)
         set({
           initialized: true,
           isDemoMode: false,
           themeId: prefs.themeId,
           rowStyle: prefs.rowStyle,
           backgroundSyncEnabled: bgEnabled,
+          instantNotificationsEnabled: instantEnabled,
           aiConfig,
           accounts: storedAccounts,
           threads: storedThreads,
@@ -359,6 +403,7 @@ export const useMobileStore = create<MobileAppState>((set, get) => ({
 
   setBackgroundSyncEnabled: (enabled) => {
     set({ backgroundSyncEnabled: enabled })
+    if (enabled) askToShowNotifications()
     try {
       setKvSetting('backgroundSyncEnabled', enabled ? '1' : '0')
       const storedAccounts = listAccounts()
@@ -366,6 +411,13 @@ export const useMobileStore = create<MobileAppState>((set, get) => ({
     } catch {
       // Ignore persistence error
     }
+  },
+
+  setInstantNotificationsEnabled: (enabled) => {
+    set({ instantNotificationsEnabled: enabled })
+    if (enabled) askToShowNotifications()
+    setKvSetting('instantNotificationsEnabled', enabled ? '1' : '0')
+    void setInstantNotifications(enabled)
   },
 
   createCalendarEvent: async (opts) => {

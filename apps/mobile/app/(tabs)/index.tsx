@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react'
-import { Pressable, RefreshControl, StyleSheet, Text, View } from 'react-native'
-import { useRouter } from 'expo-router'
+import { Linking, Pressable, RefreshControl, StyleSheet, Text, View } from 'react-native'
+import { useLocalSearchParams, useNavigationContainerRef, useRouter } from 'expo-router'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import { FlashList } from '@shopify/flash-list'
 import * as Haptics from 'expo-haptics'
@@ -21,6 +21,9 @@ import { SwipeableThreadRow } from '../../src/components/SwipeableThreadRow'
 type ListRow =
   | { type: 'header'; id: string; label: string; count: number }
   | { type: 'thread'; id: string; thread: MobileThreadItem }
+
+// The notification tap already opened, so the same tap is not opened again when this screen comes back
+let openedNotificationTap: string | undefined
 
 export default function UnifiedInboxScreen() {
   const router = useRouter()
@@ -51,6 +54,31 @@ export default function UnifiedInboxScreen() {
       router.replace('/onboarding')
     }
   }, [initialized, isDemoMode, accounts.length, router])
+
+  // A tapped mail notification lands here naming its conversation. The router delivers it as route values;
+  // when Android starts a new screen for an app already running in the background it arrives only as the
+  // launch address, so both are read.
+  const linked = useLocalSearchParams<{ thread?: string; n?: string }>()
+  const navigation = useNavigationContainerRef()
+  useEffect(() => {
+    let retry: ReturnType<typeof setTimeout> | undefined
+    const open = (threadId?: string, tap?: string): void => {
+      if (!threadId || !tap || tap === openedNotificationTap) return
+      // This screen mounts before the app's navigation is ready, and opening a screen then is an error
+      if (!navigation.isReady()) {
+        retry = setTimeout(() => open(threadId, tap), 50)
+        return
+      }
+      openedNotificationTap = tap
+      router.push({ pathname: '/thread/[id]', params: { id: threadId } })
+    }
+    open(linked.thread, linked.n)
+    void Linking.getInitialURL().then((url) => {
+      const threadId = /[?&]thread=([^&]+)/.exec(url ?? '')?.[1]
+      open(threadId && decodeURIComponent(threadId), /[?&]n=(\d+)/.exec(url ?? '')?.[1])
+    })
+    return () => clearTimeout(retry)
+  }, [linked.thread, linked.n, navigation, router])
 
   const scopedThreads = useMemo(
     () =>

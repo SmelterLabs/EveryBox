@@ -19,6 +19,7 @@ import {
   listPendingQueueForAccount,
   markQueueItemComplete,
   markQueueItemRetry,
+  openMobileDb,
   pruneExpiredMutationGuards,
   updateAccountSyncMeta,
   upsertCalendarEvents,
@@ -72,17 +73,19 @@ function parseSpecialFolders(json?: string): Record<string, string> {
   }
 }
 
-function listKnownThreadIds(accountId: string): Set<string> {
+/** Each stored conversation of the account and when its newest message arrived, as it was before a sync. */
+function listKnownThreadDates(accountId: string): Map<string, number> {
   const db = getMobileDb()
-  const rows = db.getAllSync<{ id: string }>('SELECT id FROM threads WHERE account_id = ?;', [
-    accountId
-  ])
-  return new Set(rows.map((r) => r.id))
+  const rows = db.getAllSync<{ id: string; last_message_at: number }>(
+    'SELECT id, last_message_at FROM threads WHERE account_id = ?;',
+    [accountId]
+  )
+  return new Map(rows.map((r) => [r.id, r.last_message_at]))
 }
 
 async function notifyNewUnreadThreads(
   account: StoredAccount,
-  previousIds: Set<string>,
+  previousDates: Map<string, number>,
   threads: StoredThreadRecord[]
 ): Promise<void> {
   // Never spam notifications on initial account backfill
@@ -90,9 +93,12 @@ async function notifyNewUnreadThreads(
   let sent = 0
   for (const t of threads) {
     if (sent >= 3) break
-    if (previousIds.has(t.id)) continue
+    // New mail is a conversation not stored before, or a stored one with a newer message
+    const before = previousDates.get(t.id)
+    if (before !== undefined && t.lastMessageAt <= before) continue
     if (t.folderRole !== 'inbox' || t.isRead) continue
     await showMailNotification({
+      threadId: t.id,
       senderName: t.latestFromName,
       senderEmail: t.latestFromEmail,
       subject: t.subject,
@@ -321,14 +327,72 @@ function buildRecordsFromNormalized(
   return { threads: threadRecords, messages: messageRecords }
 }
 
-export async function syncSingleAccount(account: StoredAccount): Promise<{ syncedCount: number }> {
+// The sync each account is running or waiting for, if any, and when it was asked for
+const syncing = new Map<string, { settled: Promise<unknown>; askedAt: number }>()
+// A request with no time limit can wait for ever on a dead connection. A sync older than this is given up
+// on, so it cannot block the account's later syncs. (Judged by the clock: timers stop in the background.)
+const SYNC_GIVE_UP_MS = 2 * 60_000
+
+function busySync(accountId: string): Promise<unknown> | undefined {
+  const current = syncing.get(accountId)
+  return current && Date.now() - current.askedAt < SYNC_GIVE_UP_MS ? current.settled : undefined
+}
+
+/**
+ * Syncs one account. An account runs one sync at a time and is read again when its turn comes: the screen,
+ * the open-app timer, a server announcement and the background check can all ask at once.
+ */
+export function syncSingleAccount(
+  asked: StoredAccount,
+  /** IMAP: fetch only the newest Inbox mail (the server has just announced a message) */
+  newestInboxOnly = false
+): Promise<{ syncedCount: number }> {
+  const run = (busySync(asked.id) ?? Promise.resolve()).then(() => {
+    const account = listAccounts().find((a) => a.id === asked.id)
+    return account ? syncAccountNow(account, newestInboxOnly) : { syncedCount: 0 }
+  })
+  const settled = run.catch(() => {}).then(() => {
+    if (syncing.get(asked.id)?.settled === settled) syncing.delete(asked.id)
+  })
+  syncing.set(asked.id, { settled, askedAt: Date.now() })
+  return run
+}
+
+/**
+ * The quiet mail check behind the open-app timer, a server announcement and the background schedule:
+ * no toast, new mail is stored and announced. Returns how many messages came in.
+ */
+export async function checkMail(opts: { accountId?: string; polledOnly?: boolean }): Promise<number> {
+  await openMobileDb()
+  const accounts = listAccounts().filter(
+    (account) =>
+      account.isEnabled &&
+      (!opts.accountId || account.id === opts.accountId) &&
+      // IMAP servers announce their own mail (InboxWatcher), so the timer skips them
+      !(opts.polledOnly && account.provider === 'imap') &&
+      // A timer round does not queue up behind a sync that is still running; a named account always runs,
+      // because its server has just announced mail the running sync may have missed
+      (opts.accountId || !busySync(account.id))
+  )
+  // Side by side, so one slow or unreachable server does not hold up the others.
+  // A failure is already on the account row; the other accounts are still checked.
+  // A named account is one whose server has just announced mail
+  const counts = await Promise.all(
+    accounts.map((account) =>
+      syncSingleAccount(account, Boolean(opts.accountId)).then((r) => r.syncedCount, () => 0)
+    )
+  )
+  return counts.reduce((sum, n) => sum + n, 0)
+}
+
+async function syncAccountNow(account: StoredAccount, newestInboxOnly: boolean): Promise<{ syncedCount: number }> {
   if (!account.isEnabled) return { syncedCount: 0 }
 
   if (account.syncBackoffUntil && account.syncBackoffUntil > Date.now()) {
     return { syncedCount: 0 }
   }
 
-  const previousThreadIds = listKnownThreadIds(account.id)
+  const previousThreadIds = listKnownThreadDates(account.id)
   updateAccountSyncMeta(account.id, { syncStatus: 'syncing', lastError: null })
   pruneExpiredMutationGuards()
 
@@ -459,7 +523,11 @@ export async function syncSingleAccount(account: StoredAccount): Promise<{ synce
 
     // Default: IMAP via native Angus Mail engine
     if (!account.imapHost) return { syncedCount: 0 }
-    const res = await syncImapAccount(buildNativeConfig(account), 40, 15)
+    // The engine downloads every message it is asked for in full, about half a second each, so a server
+    // announcement fetches just the newest few of the Inbox and leaves the wider pass to the regular sync
+    const res = newestInboxOnly
+      ? await syncImapAccount(buildNativeConfig(account), 8, 0)
+      : await syncImapAccount(buildNativeConfig(account), 40, 15)
 
     // A message is named by its folder's UIDVALIDITY as well as its UID. Rows of a folder that are
     // not under its current UIDVALIDITY name messages the server has since renumbered, so they are
@@ -618,7 +686,7 @@ export async function syncSingleAccount(account: StoredAccount): Promise<{ synce
       lastSyncAt: Date.now(),
       lastError: null,
       specialFoldersJson: JSON.stringify(res.specialFolders),
-      imapSyncStateJson: JSON.stringify(res.folderStates),
+      imapSyncStateJson: JSON.stringify({ ...previousStates, ...res.folderStates }),
       syncBackoffUntil: null
     })
     await notifyNewUnreadThreads(account, previousThreadIds, threadRecords)

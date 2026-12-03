@@ -39,14 +39,14 @@ internal data class ImapAccountConfig(
 
 internal class ImapSmtpEngine {
 
-  private fun createImapProperties(cfg: ImapAccountConfig): Properties {
+  private fun createImapProperties(cfg: ImapAccountConfig, readTimeoutMs: Int): Properties {
     val props = Properties()
     val protocol = if (cfg.imapSecure) "imaps" else "imap"
     props["mail.store.protocol"] = protocol
     props["mail.$protocol.host"] = cfg.imapHost
     props["mail.$protocol.port"] = cfg.imapPort.toString()
     props["mail.$protocol.connectiontimeout"] = "15000"
-    props["mail.$protocol.timeout"] = "25000"
+    props["mail.$protocol.timeout"] = readTimeoutMs.toString()
     props["mail.$protocol.writetimeout"] = "15000"
     if (cfg.imapSecure) {
       props["mail.imaps.ssl.enable"] = "true"
@@ -80,8 +80,8 @@ internal class ImapSmtpEngine {
     return props
   }
 
-  private fun openImapStore(cfg: ImapAccountConfig): Store {
-    val props = createImapProperties(cfg)
+  fun openImapStore(cfg: ImapAccountConfig, readTimeoutMs: Int = 25_000): Store {
+    val props = createImapProperties(cfg, readTimeoutMs)
     val session = Session.getInstance(props)
     val protocol = if (cfg.imapSecure) "imaps" else "imap"
     val store = session.getStore(protocol)
