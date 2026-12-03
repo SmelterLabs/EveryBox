@@ -149,7 +149,7 @@ describe('every prompt builder fences mail through the one function', () => {
   it('AI rule check', async () => {
     mockedComplete.mockResolvedValue({ text: 'NO', providerLabel: 'p' })
     const rule = { id: 'r-fence', conditions: { aiPrompt: 'Is it important?' }, actions: [{ type: 'star' }] } as AutopilotRule
-    const db = { getThreadAiMeta: () => null, getSettings: () => ({ ai: {} }) }
+    const db = { getThreadAiMeta: () => null, getSettings: () => ({ ai: {} }), getRuleAiAnswer: () => undefined, saveRuleAiAnswer: () => {} }
     await ruleActionsForThread(
       thread({ id: 'rule-fence', subject: HOSTILE, snippet: HOSTILE, latestFrom: { name: HOSTILE, email: 'x@example.invalid' } }),
       rule,

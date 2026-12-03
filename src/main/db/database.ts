@@ -500,6 +500,15 @@ export class GlassmailDB {
         created_at INTEGER NOT NULL
       );
 
+      CREATE TABLE IF NOT EXISTS autopilot_rule_answers (
+        rule_id TEXT NOT NULL,
+        thread_id TEXT NOT NULL,
+        question TEXT NOT NULL,
+        message_at INTEGER NOT NULL,
+        matched INTEGER NOT NULL,
+        PRIMARY KEY (rule_id, thread_id)
+      );
+
       CREATE TABLE IF NOT EXISTS user_habit_events (
         id TEXT PRIMARY KEY,
         sender_email TEXT NOT NULL,
@@ -765,6 +774,7 @@ export class GlassmailDB {
       const delThread = this.db.prepare('DELETE FROM threads WHERE id = ?')
       const delAiMeta = this.db.prepare('DELETE FROM thread_ai_meta WHERE thread_id = ?')
       const delPredraft = this.db.prepare('DELETE FROM thread_predrafts WHERE thread_id = ?')
+      const delRuleAnswers = this.db.prepare('DELETE FROM autopilot_rule_answers WHERE thread_id = ?')
 
       const touchedNewThreadIds = new Set<string>()
       this.db.exec('BEGIN')
@@ -838,6 +848,7 @@ export class GlassmailDB {
 
           delThread.run(oldThread.id)
           delAiMeta.run(oldThread.id)
+          delRuleAnswers.run(oldThread.id)
           delPredraft.run(oldThread.id)
         }
 
@@ -1201,7 +1212,7 @@ export class GlassmailDB {
       .run(id, id)
     this.db.prepare('DELETE FROM contact_accounts WHERE account_id = ?').run(id)
     // Tables without a foreign key to the account: AI drafts and notes, reminders, queued actions, logs
-    for (const table of ['thread_ai_meta', 'autopilot_logs', 'user_habit_events']) {
+    for (const table of ['thread_ai_meta', 'autopilot_logs', 'autopilot_rule_answers', 'user_habit_events']) {
       this.db.prepare(`DELETE FROM ${table} WHERE thread_id IN (SELECT id FROM threads WHERE account_id = ?)`).run(id)
     }
     for (const table of ['thread_predrafts', 'reminders', 'offline_queue']) {
@@ -4236,6 +4247,7 @@ export class GlassmailDB {
 
   deleteAutopilotRule(id: string): void {
     this.db.prepare('DELETE FROM autopilot_rules WHERE id = ?').run(id)
+    this.db.prepare('DELETE FROM autopilot_rule_answers WHERE rule_id = ?').run(id)
   }
 
   private mapAutopilotLog(r: Record<string, unknown>): AutopilotLogEntry {
@@ -4324,6 +4336,21 @@ export class GlassmailDB {
       }
     }
     return messageKeys.every((k) => handled.has(k))
+  }
+
+  // The model's yes/no for an AI rule on a thread, kept across restarts so the question is asked once per new
+  // message. One row per rule and thread: a reworded rule or a newer message replaces it.
+  getRuleAiAnswer(ruleId: string, threadId: string, question: string, messageAt: number): boolean | undefined {
+    const row = this.db
+      .prepare('SELECT matched FROM autopilot_rule_answers WHERE rule_id = ? AND thread_id = ? AND question = ? AND message_at = ?')
+      .get(ruleId, threadId, question, messageAt) as { matched: number } | undefined
+    return row && row.matched === 1
+  }
+
+  saveRuleAiAnswer(ruleId: string, threadId: string, question: string, messageAt: number, matched: boolean): void {
+    this.db
+      .prepare('INSERT OR REPLACE INTO autopilot_rule_answers (rule_id, thread_id, question, message_at, matched) VALUES (?, ?, ?, ?, ?)')
+      .run(ruleId, threadId, question, messageAt, matched ? 1 : 0)
   }
 
   // ---- Habit Learning & Rule Suggestions ----

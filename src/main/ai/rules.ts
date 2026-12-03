@@ -2,10 +2,6 @@ import type { GlassmailDB } from '../db/database'
 import type { AutopilotAction, AutopilotRule, ThreadSummary } from '../../shared/types'
 import { completeAI, fenceUntrusted, type SecretReader } from './provider'
 
-// Remembered AI answers, match or not, keyed by rule wording and the thread's latest message,
-// so each AI rule asks the model once per new message instead of on every pass.
-const aiRuleAnswers = new Map<string, boolean>()
-
 // A sender pattern is an exact address, or a domain when it starts with '@' (a bare 'example.com'
 // from older rules counts as a domain too). The display name is never compared.
 export function senderMatches(email: string, pattern: string): boolean {
@@ -24,7 +20,7 @@ export function senderMatches(email: string, pattern: string): boolean {
 export async function ruleActionsForThread(
   t: ThreadSummary,
   rule: AutopilotRule,
-  db: Pick<GlassmailDB, 'getThreadAiMeta' | 'getSettings'>,
+  db: Pick<GlassmailDB, 'getThreadAiMeta' | 'getSettings' | 'getRuleAiAnswer' | 'saveRuleAiAnswer'>,
   secrets: SecretReader,
   knownSenders: Set<string>
 ): Promise<AutopilotAction[]> {
@@ -40,8 +36,9 @@ export async function ruleActionsForThread(
   if (c.aiPrompt) {
     // Reuse single-pass Decision AI rule evaluation when already persisted for this message timestamp
     const meta = db.getThreadAiMeta(t.id)
-    const key = `${rule.id}\n${c.aiPrompt}\n${t.id}\n${t.lastMessageAt}`
-    let matched = aiRuleAnswers.get(key)
+    // The answer, match or not, is stored per rule wording and the thread's latest message, so the model is
+    // asked once per new message, not on every pass or after every restart.
+    let matched = db.getRuleAiAnswer(rule.id, t.id, c.aiPrompt, t.lastMessageAt)
     if (
       matched === undefined &&
       meta &&
@@ -68,8 +65,7 @@ export async function ruleActionsForThread(
       // A failed call is not remembered, so the rule is asked again once the provider works.
       if (!res) return []
       matched = /^yes\b/i.test(res.text.trim())
-      if (aiRuleAnswers.size > 5000) aiRuleAnswers.clear()
-      aiRuleAnswers.set(key, matched)
+      db.saveRuleAiAnswer(rule.id, t.id, c.aiPrompt, t.lastMessageAt, matched)
     }
     if (!matched) return []
   }
