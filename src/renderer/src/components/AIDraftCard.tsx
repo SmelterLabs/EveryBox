@@ -12,6 +12,7 @@ import {
 } from 'lucide-react'
 import { AccountBadge } from './AccountIcon'
 import { buildReplyComposerState } from '../utils/replyHelper'
+import { formatComboForDisplay, getEffectiveShortcut, matchesCombo } from '../utils/shortcuts'
 import { stripHiddenCharacters } from '../../../../packages/shared/src/classifier'
 import type {
   AppSettings,
@@ -352,7 +353,8 @@ export const AIDraftCard: React.FC<AIDraftCardProps> = ({
               value={body}
               onChange={(e) => onBodyChange(e.target.value)}
               onKeyDown={(e) => {
-                if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && canSend) {
+                const sendCombo = getEffectiveShortcut('send', settings?.shortcuts)
+                if (matchesCombo(e.nativeEvent, sendCombo) && canSend) {
                   e.preventDefault()
                   void onSend()
                 }
@@ -375,11 +377,13 @@ export const AIDraftCard: React.FC<AIDraftCardProps> = ({
                   background: 'var(--accent)',
                   color: isGmailDark ? '#0b1c36' : '#ffffff'
                 }}
-                title={`Send reply (${undoSeconds}s undo window) · Ctrl+Enter`}
+                title={`Send reply (${undoSeconds}s undo window) · ${formatComboForDisplay(getEffectiveShortcut('send', settings?.shortcuts))}`}
               >
                 <Send size={13} aria-hidden="true" />
                 <span>Send</span>
-                <span className="hidden text-[10.5px] font-medium opacity-80 sm:inline">Ctrl+↵</span>
+                <span className="hidden text-[10.5px] font-medium opacity-80 sm:inline">
+                  {formatComboForDisplay(getEffectiveShortcut('send', settings?.shortcuts)).replace('Enter', '↵')}
+                </span>
               </button>
 
               <button

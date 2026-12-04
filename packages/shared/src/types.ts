@@ -35,6 +35,7 @@ export type ShortcutActionId =
   | 'delete'
   | 'archive'
   | 'compose'
+  | 'send'
   | 'reply'
   | 'replyAll'
   | 'forward'
