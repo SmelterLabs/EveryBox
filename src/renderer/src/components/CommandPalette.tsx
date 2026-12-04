@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react'
 import { Calendar, Inbox, Palette, PenSquare, RefreshCw, Search, Settings, Sparkles, Zap } from 'lucide-react'
 import { useAppStore } from '../store/useAppStore'
 import { modKeyPrefix } from '../utils/platform'
+import { IntentSlotBar, type IntentSlotSelection } from './intent/IntentSlotBar'
 import type { ThemeId } from '../../../shared/types'
 
 export const CommandPalette: React.FC = () => {
@@ -9,6 +10,8 @@ export const CommandPalette: React.FC = () => {
     commandPaletteOpen,
     setCommandPaletteOpen,
     accounts,
+    threads,
+    folders,
     settings,
     setActiveView,
     setAssistantOpen,
@@ -18,19 +21,50 @@ export const CommandPalette: React.FC = () => {
     openComposer,
     openSettings,
     triggerSync,
-    saveSettings
+    saveSettings,
+    archiveThreads,
+    moveThreadsToFolder,
+    setReadThreads,
+    setStarredThreads,
+    showToast
   } = useAppStore()
 
   const [query, setQuery] = useState('')
   const [activeIndex, setActiveIndex] = useState(0)
+  const [paletteTab, setPaletteTab] = useState<'commands' | 'smart'>('commands')
+  const [runningSmart, setRunningSmart] = useState(false)
   const itemRefs = useRef<(HTMLButtonElement | null)[]>([])
+  const smartEnabled = settings?.smartIntentBar !== false
 
   useEffect(() => {
     if (commandPaletteOpen) {
       setQuery('')
       setActiveIndex(0)
+      if (!smartEnabled) setPaletteTab('commands')
     }
-  }, [commandPaletteOpen])
+  }, [commandPaletteOpen, smartEnabled])
+
+  const handleSmartAction = async (selection: IntentSlotSelection) => {
+    const ids = selection.matchedThreads.map((t) => t.id)
+    if (ids.length === 0 || runningSmart) return
+    setRunningSmart(true)
+    try {
+      if (selection.action.type === 'archive') {
+        await archiveThreads(ids)
+      } else if (selection.action.type === 'moveToFolder' && selection.folder) {
+        await moveThreadsToFolder(ids, 'custom', selection.folder.name, selection.folder.id)
+      } else if (selection.action.type === 'markRead') {
+        await setReadThreads(ids, true)
+      } else if (selection.action.type === 'star') {
+        await setStarredThreads(ids, true)
+      } else {
+        showToast(`Unsupported quick action: ${selection.action.label}`)
+      }
+      setCommandPaletteOpen(false)
+    } finally {
+      setRunningSmart(false)
+    }
+  }
 
   useEffect(() => {
     setActiveIndex(0)
@@ -77,9 +111,62 @@ export const CommandPalette: React.FC = () => {
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-[min(32rem,calc(100vw-1.5rem))] overflow-hidden rounded-2xl border shadow-2xl"
+        className={`w-full overflow-hidden rounded-2xl border shadow-2xl transition-all ${
+          smartEnabled && paletteTab === 'smart'
+            ? 'max-w-[min(44rem,calc(100vw-1.5rem))]'
+            : 'max-w-[min(32rem,calc(100vw-1.5rem))]'
+        }`}
         style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-strong)' }}
       >
+        {smartEnabled && (
+          <div
+            className="flex items-center justify-between border-b px-3 py-2"
+            style={{ borderColor: 'var(--border-subtle)', background: 'var(--bg-main)' }}
+          >
+            <div className="inline-flex rounded-lg p-0.5" style={{ background: 'var(--bg-elevated)' }}>
+              <button
+                type="button"
+                onClick={() => setPaletteTab('commands')}
+                className="rounded-md px-2.5 py-1 text-[11.5px] font-semibold transition"
+                style={{
+                  background: paletteTab === 'commands' ? 'var(--accent)' : 'transparent',
+                  color: paletteTab === 'commands' ? '#ffffff' : 'var(--text-secondary)'
+                }}
+              >
+                Commands
+              </button>
+              <button
+                type="button"
+                onClick={() => setPaletteTab('smart')}
+                className="inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-[11.5px] font-semibold transition"
+                style={{
+                  background: paletteTab === 'smart' ? 'var(--accent)' : 'transparent',
+                  color: paletteTab === 'smart' ? '#ffffff' : 'var(--text-secondary)'
+                }}
+              >
+                <Sparkles size={11} />
+                Quick Actions
+              </button>
+            </div>
+            <kbd className="rounded border px-1.5 py-0.5 text-[10.5px]" style={{ borderColor: 'var(--border-strong)', color: 'var(--text-muted)' }}>
+              Esc
+            </kbd>
+          </div>
+        )}
+
+        {smartEnabled && paletteTab === 'smart' ? (
+          <div className="p-3">
+            <IntentSlotBar
+              mode="action"
+              threads={threads}
+              folders={folders}
+              busy={runningSmart}
+              compact
+              onExecute={handleSmartAction}
+            />
+          </div>
+        ) : (
+          <>
         <div className="flex items-center gap-2.5 border-b px-4 py-3" style={{ borderColor: 'var(--border-subtle)' }}>
           <Search size={15} style={{ color: 'var(--text-muted)' }} />
           <input
@@ -158,6 +245,8 @@ export const CommandPalette: React.FC = () => {
           <span>↑↓ Navigate · ↵ Run</span>
           <span>Esc Close</span>
         </div>
+          </>
+        )}
       </div>
     </div>
   )

@@ -58,6 +58,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   darkTheme: 'dark',
   readerWidth: 'comfortable',
   showDateGroups: true,
+  smartIntentBar: true,
   accountSwitchBehavior: 'home',
   accountOrder: [],
   shortcuts: {},

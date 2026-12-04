@@ -15,6 +15,8 @@ import {
 } from 'lucide-react'
 import { useAppStore } from '../store/useAppStore'
 import { HabitSuggestionPreview } from './HabitSuggestionPreview'
+import { IntentSlotBar, type IntentSlotSelection } from './intent/IntentSlotBar'
+import { buildAutopilotRuleFromSlots } from '../../../shared/intent-slots'
 import type {
   AutopilotRule,
   SenderPreference,
@@ -118,6 +120,8 @@ export const AutopilotView: React.FC = () => {
   const {
     settings,
     accounts,
+    threads,
+    folders,
     preDrafts,
     autopilotRules,
     autopilotLogs,
@@ -214,6 +218,30 @@ export const AutopilotView: React.FC = () => {
       setRulePrompt('')
       await refreshAll()
       showToast(usedAI ? `AI created rule: ${rule.name}` : `Created rule: ${rule.name}`)
+    } finally {
+      setBuildingRule(false)
+    }
+  }
+
+  const handleSaveSlotRule = async (selection: IntentSlotSelection) => {
+    const built = buildAutopilotRuleFromSlots({
+      target: selection.target,
+      filter: selection.filter,
+      action: selection.action,
+      folder: selection.folder
+    })
+    if (!built || buildingRule) return
+    setBuildingRule(true)
+    try {
+      await window.glassmail.saveAutopilotRule({
+        ...built,
+        id: '',
+        runCount: 0,
+        lastRunAt: null,
+        createdAt: Date.now()
+      })
+      await refreshAll()
+      showToast(`Created rule: ${built.name}`)
     } finally {
       setBuildingRule(false)
     }
@@ -658,6 +686,23 @@ export const AutopilotView: React.FC = () => {
                 A rule judged only by AI can't trash, archive, move or mark read mail from senders you've never written to.
               </p>
             </div>
+
+            {settings?.smartIntentBar !== false && (
+              <div className="mb-4">
+                <IntentSlotBar
+                  mode="rule"
+                  threads={threads}
+                  folders={folders}
+                  busy={buildingRule}
+                  onExecute={handleSaveSlotRule}
+                />
+                <div className="mt-3 flex items-center gap-2 text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                  <span className="h-px flex-1" style={{ background: 'var(--border-subtle)' }} />
+                  <span>Or describe a custom / AI rule in plain English</span>
+                  <span className="h-px flex-1" style={{ background: 'var(--border-subtle)' }} />
+                </div>
+              </div>
+            )}
 
             <form onSubmit={(e) => void handleBuildRule(e)} className="flex gap-2">
               <input

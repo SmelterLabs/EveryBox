@@ -95,6 +95,8 @@ export default function SettingsScreen() {
   const backgroundSyncEnabled = useMobileStore((s) => s.backgroundSyncEnabled)
   const instantNotificationsEnabled = useMobileStore((s) => s.instantNotificationsEnabled)
   const setInstantNotificationsEnabled = useMobileStore((s) => s.setInstantNotificationsEnabled)
+  const smartIntentBarEnabled = useMobileStore((s) => s.smartIntentBarEnabled)
+  const setSmartIntentBarEnabled = useMobileStore((s) => s.setSmartIntentBarEnabled)
   const aiConfig = useMobileStore((s) => s.aiConfig)
   const accounts = useMobileStore((s) => s.accounts)
   const calendarFeeds = useMobileStore((s) => s.calendarFeeds)
@@ -268,6 +270,41 @@ export default function SettingsScreen() {
                 </Pressable>
               )
             })}
+          </View>
+        </View>
+
+        {/* Smart Intent Bar Toggle */}
+        <View style={styles.section}>
+          <View
+            style={[
+              styles.accountCard,
+              {
+                backgroundColor: theme.bgElevated,
+                borderColor: theme.borderSubtle,
+                flexDirection: 'row',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 12
+              }
+            ]}
+          >
+            <View style={{ flex: 1 }}>
+              <Text style={[styles.rowStyleTitle, { color: theme.textPrimary }]}>
+                Smart Intent Bar
+              </Text>
+              <Text style={[styles.rowStyleDesc, { color: theme.textMuted, marginTop: 2 }]}>
+                Show color-coded quick action slots and live Inbox previews in Search on phone and tablet. Runs 100% locally.
+              </Text>
+            </View>
+            <Switch
+              value={smartIntentBarEnabled}
+              onValueChange={(val) => {
+                void Haptics.selectionAsync()
+                setSmartIntentBarEnabled(val)
+              }}
+              trackColor={{ false: theme.borderStrong, true: theme.accent }}
+              thumbColor="#ffffff"
+            />
           </View>
         </View>
 

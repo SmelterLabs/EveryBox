@@ -588,6 +588,7 @@ export interface AppSettings {
   readerWidth?: ReaderWidth
   accountRowStyle?: AccountRowStyle
   showDateGroups?: boolean
+  smartIntentBar?: boolean
   accountSwitchBehavior?: AccountSwitchBehavior
   accountOrder?: string[]
   shortcuts?: Partial<Record<ShortcutActionId, string>>

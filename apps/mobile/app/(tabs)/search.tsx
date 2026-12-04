@@ -8,6 +8,7 @@ import { getThemeTokens, parseSearchQuery } from '@everybox/shared'
 import { useMobileStore } from '../../src/store/useMobileStore'
 import { searchThreadIdsFts } from '../../src/db/mobileDatabase'
 import { AccountBadge } from '../../src/components/AccountBadge'
+import { IntentSlotBar } from '../../src/components/IntentSlotBar'
 
 const EXAMPLE_QUERIES = ['pdf from maya', 'is:unread', 'from:devon', 'code']
 
@@ -20,6 +21,11 @@ export default function SearchScreen() {
   const accounts = useMobileStore((s) => s.accounts)
   const focusAccountId = useMobileStore((s) => s.focusAccountId)
   const threads = useMobileStore((s) => s.threads)
+  const smartIntentBarEnabled = useMobileStore((s) => s.smartIntentBarEnabled)
+  const archiveThread = useMobileStore((s) => s.archiveThread)
+  const markThreadRead = useMobileStore((s) => s.markThreadRead)
+  const toggleStarThread = useMobileStore((s) => s.toggleStarThread)
+  const showToast = useMobileStore((s) => s.showToast)
 
   const [query, setQuery] = useState('')
   const [searchAllAccounts, setSearchAllAccounts] = useState(true)
@@ -164,6 +170,25 @@ export default function SearchScreen() {
       </View>
 
       <ScrollView contentContainerStyle={styles.resultsScroll}>
+        {smartIntentBarEnabled && (
+          <IntentSlotBar
+            themeId={themeId}
+            threads={threads}
+            onExecute={({ action, matchedThreads }) => {
+              for (const t of matchedThreads) {
+                if (action.type === 'archive') archiveThread(t.id)
+                else if (action.type === 'markRead') markThreadRead(t.id, true)
+                else if (action.type === 'star' && !t.isStarred) toggleStarThread(t.id)
+              }
+              showToast(
+                `${action.label} applied to ${matchedThreads.length} thread${matchedThreads.length === 1 ? '' : 's'}`,
+                undefined,
+                2600
+              )
+            }}
+          />
+        )}
+
         {query.trim().length === 0 && (
           <View style={styles.quickQueries}>
             <Text style={[styles.sectionLabel, { color: theme.textMuted }]}>Quick filters</Text>
