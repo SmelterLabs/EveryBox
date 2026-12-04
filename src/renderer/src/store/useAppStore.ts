@@ -208,6 +208,13 @@ interface AppState {
     folderName?: string,
     targetFolderId?: string
   ) => Promise<void>
+  moveThreadsToAccount: (
+    threadIds: string[],
+    targetAccountId: string,
+    role: Folder['role'],
+    folderName?: string,
+    targetFolderId?: string
+  ) => Promise<void>
   snoozeThreads: (threadIds: string[], untilMs: number, label: string) => Promise<void>
 
   // Sidebar tree expand state & Move-To popover
@@ -1095,6 +1102,64 @@ export const useAppStore = create<AppState>((set, get) => ({
         await get().refreshAll()
       }
     )
+  },
+
+  moveThreadsToAccount: async (threadIds, targetAccountId, role, folderName, targetFolderId) => {
+    if (!threadIds.length) return
+    const { accounts, threads, visibleThreadIds, selectedThreadId, recentMovedFolderIds } = get()
+    const targetAccount = accounts.find((a) => a.id === targetAccountId)
+    const destAccountLabel = targetAccount?.name || targetAccount?.email || 'account'
+    const destFolderLabel = folderName || role.charAt(0).toUpperCase() + role.slice(1)
+    const destDisplay =
+      role === 'inbox' && (!folderName || folderName.toLowerCase() === 'inbox')
+        ? `${destAccountLabel} · Inbox`
+        : `${destAccountLabel} · ${destFolderLabel}`
+
+    const orderedIds = visibleThreadIds.length > 0 ? visibleThreadIds : threads.map((t) => t.id)
+    const currentIdx = selectedThreadId ? orderedIds.indexOf(selectedThreadId) : -1
+    const removedSet = new Set(threadIds)
+    const remainingOrdered = orderedIds.filter((id) => !removedSet.has(id))
+
+    get().showToast(
+      `Moving ${threadIds.length === 1 ? 'conversation' : `${threadIds.length} conversations`} to ${destDisplay}…`,
+      undefined,
+      10_000
+    )
+
+    const res = await window.glassmail.moveThreadsToAccount(threadIds, targetAccountId, role, folderName)
+
+    if (res.movedThreads > 0) {
+      if (targetFolderId) {
+        const nextRecent = [
+          targetFolderId,
+          ...recentMovedFolderIds.filter((id) => id !== targetFolderId)
+        ].slice(0, MAX_RECENT_MOVED_FOLDERS)
+        saveRecentMovedFolderIds(nextRecent)
+        set({ recentMovedFolderIds: nextRecent })
+      }
+      set({ checkedThreadIds: [], lastCheckedThreadId: null })
+      await get().refreshAll()
+      if (selectedThreadId && removedSet.has(selectedThreadId)) {
+        const nextId = remainingOrdered[currentIdx] || remainingOrdered[currentIdx - 1] || null
+        await get().selectThread(nextId)
+      }
+    }
+
+    if (res.ok) {
+      get().showToast(
+        `Moved ${res.movedThreads === 1 ? 'conversation' : `${res.movedThreads} conversations`} to ${destDisplay}`,
+        undefined,
+        4000
+      )
+    } else if (res.movedThreads > 0 && res.error) {
+      get().showToast(
+        `Moved ${res.movedThreads} of ${threadIds.length} to ${destDisplay} — ${res.error}`,
+        undefined,
+        6000
+      )
+    } else {
+      get().showToast(res.error || `Could not move to ${destDisplay}`, undefined, 5000)
+    }
   },
 
   // ---- Sidebar tree expand state & Move-To popover ----

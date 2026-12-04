@@ -153,6 +153,13 @@ const api = {
     ipcRenderer.invoke('mail:set-starred', threadIds, isStarred),
   moveThreads: (threadIds: string[], folderRole: Folder['role'], folderName?: string): Promise<{ ok: boolean }> =>
     ipcRenderer.invoke('mail:move', threadIds, folderRole, folderName),
+  moveThreadsToAccount: (
+    threadIds: string[],
+    targetAccountId: string,
+    folderRole: Folder['role'],
+    folderName?: string
+  ): Promise<{ ok: boolean; movedThreads: number; movedMessages: number; error?: string }> =>
+    ipcRenderer.invoke('mail:move-to-account', threadIds, targetAccountId, folderRole, folderName),
   snoozeThreads: (threadIds: string[], untilMs: number | null): Promise<{ ok: boolean }> =>
     ipcRenderer.invoke('mail:snooze', threadIds, untilMs),
   deleteThreadsPermanently: (threadIds: string[]): Promise<{ ok: boolean }> =>

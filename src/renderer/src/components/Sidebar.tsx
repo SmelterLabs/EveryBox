@@ -113,6 +113,7 @@ export const Sidebar: React.FC<{ width?: number }> = ({ width = 244 }) => {
     setFolderExpanded,
     toggleShowHiddenFolders,
     moveThreadsToFolder,
+    moveThreadsToAccount,
     moveFolder,
     reorderFolders,
     updateFolderPrefs,
@@ -370,7 +371,13 @@ export const Sidebar: React.FC<{ width?: number }> = ({ width = 244 }) => {
     }
     if (!payload?.threadIds?.length) return
     if (payload.accountId && payload.accountId !== target.accountId) {
-      showToast('Cannot move threads across different accounts', undefined, 3500)
+      void moveThreadsToAccount(
+        payload.threadIds,
+        target.accountId,
+        target.role,
+        target.folderName,
+        target.folderId
+      )
       return
     }
     void moveThreadsToFolder(payload.threadIds, target.role, target.folderName, target.folderId)
@@ -1679,9 +1686,11 @@ export const Sidebar: React.FC<{ width?: number }> = ({ width = 244 }) => {
                     }}
                     onDrop={(e) => {
                       if (isThreadDragEvent(e)) {
-                        e.preventDefault()
-                        clearSpringLoad()
-                        setThreadDropTargetKey(null)
+                        handleThreadDropOnFolder(e, {
+                          accountId: acc.id,
+                          role: 'inbox',
+                          folderName: 'Inbox'
+                        })
                         return
                       }
                       e.preventDefault()

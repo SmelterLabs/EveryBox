@@ -116,6 +116,7 @@ export const GmailShell: React.FC<{
     trashThreads,
     snoozeThreads,
     moveThreadsToFolder,
+    moveThreadsToAccount,
     toggleStarThread,
     toggleReadThread,
     triggerSync,
@@ -345,7 +346,13 @@ export const GmailShell: React.FC<{
     }
     if (!payload?.threadIds?.length) return
     if (target.accountId && payload.accountId && payload.accountId !== target.accountId) {
-      showToast('Cannot move threads across different accounts', undefined, 3500)
+      void moveThreadsToAccount(
+        payload.threadIds,
+        target.accountId,
+        target.role,
+        target.folderName,
+        target.folderId
+      )
       return
     }
     void moveThreadsToFolder(payload.threadIds, target.role, target.folderName, target.folderId)

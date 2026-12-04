@@ -105,6 +105,7 @@ export const OutlookClassicShell: React.FC<{
     trashThreads,
     snoozeThreads,
     moveThreadsToFolder,
+    moveThreadsToAccount,
     toggleStarThread,
     toggleReadThread,
     triggerSync,
@@ -177,7 +178,13 @@ export const OutlookClassicShell: React.FC<{
     }
     if (!payload?.threadIds?.length) return
     if (payload.accountId && payload.accountId !== target.accountId) {
-      showToast('Cannot move threads across different accounts', undefined, 3500)
+      void moveThreadsToAccount(
+        payload.threadIds,
+        target.accountId,
+        target.role,
+        target.folderName,
+        target.folderId
+      )
       return
     }
     void moveThreadsToFolder(payload.threadIds, target.role, target.folderName, target.folderId)
@@ -1035,9 +1042,11 @@ export const OutlookClassicShell: React.FC<{
                         }}
                         onDrop={(e) => {
                           if (!isThreadDragEvent(e)) return
-                          e.preventDefault()
-                          clearSpringLoad()
-                          setThreadDropTargetKey(null)
+                          handleThreadDropOnFolder(e, {
+                            accountId: acc.id,
+                            role: 'inbox',
+                            folderName: 'Inbox'
+                          })
                         }}
                         className="flex items-center gap-1 px-2 py-1 text-[12.5px] font-semibold"
                         style={{

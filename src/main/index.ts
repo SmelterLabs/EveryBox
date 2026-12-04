@@ -905,6 +905,24 @@ function registerIpc(): void {
     return { ok: true }
   })
 
+  ipcMain.handle(
+    'mail:move-to-account',
+    async (_, threadIds: string[], targetAccountId: string, folderRole: Folder['role'], folderName?: string) => {
+      if (!Array.isArray(threadIds) || threadIds.length === 0) {
+        return { ok: false, movedThreads: 0, movedMessages: 0, error: 'No threads selected.' }
+      }
+      if (typeof targetAccountId !== 'string' || !targetAccountId.trim()) {
+        return { ok: false, movedThreads: 0, movedMessages: 0, error: 'Invalid destination account.' }
+      }
+      if (!['inbox', 'archive', 'trash', 'junk', 'custom'].includes(folderRole)) {
+        return { ok: false, movedThreads: 0, movedMessages: 0, error: 'Invalid destination folder role.' }
+      }
+      const cleanIds = threadIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+      const cleanFolderName = typeof folderName === 'string' ? folderName.trim() || undefined : undefined
+      return syncManager.moveThreadsToAccount(cleanIds, targetAccountId.trim(), folderRole, cleanFolderName)
+    }
+  )
+
   ipcMain.handle('mail:snooze', async (_, threadIds: string[], untilMs: number | null) => {
     db.snoozeThreads(threadIds, untilMs)
     broadcastDataUpdated()
