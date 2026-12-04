@@ -1,5 +1,6 @@
 import { randomUUID } from 'crypto'
 import { readFileSync } from 'fs'
+import { Readable } from 'stream'
 import { google, type gmail_v1 } from 'googleapis'
 import type { OAuth2Client } from 'google-auth-library'
 import type { GlassmailDB } from '../db/database'
@@ -1099,4 +1100,91 @@ export async function updateGmailLabelColor(
       color: mapped ? mapped : undefined
     }
   })
+}
+
+export async function fetchGmailRawMessage(
+  auth: OAuth2Client,
+  remoteMessageId: string
+): Promise<{ raw: Buffer; isRead: boolean; isStarred: boolean; internalDate?: Date } | null> {
+  if (!remoteMessageId) return null
+  const gmail = google.gmail({ version: 'v1', auth })
+  const res = await gmail.users.messages.get({
+    userId: 'me',
+    id: remoteMessageId,
+    format: 'raw'
+  })
+  const rawBuf = decodeBase64UrlBuffer(res.data.raw)
+  if (rawBuf.length === 0) return null
+  const labelIds = res.data.labelIds || []
+  const internalMs = res.data.internalDate ? Number(res.data.internalDate) : NaN
+  return {
+    raw: rawBuf,
+    isRead: !labelIds.includes('UNREAD'),
+    isStarred: labelIds.includes('STARRED'),
+    internalDate: Number.isFinite(internalMs) ? new Date(internalMs) : undefined
+  }
+}
+
+export async function insertGmailRawMessage(
+  auth: OAuth2Client,
+  opts: {
+    raw: Buffer
+    targetRole: Folder['role']
+    targetFolderName?: string
+    targetLabelId?: string
+    isRead?: boolean
+    isStarred?: boolean
+    threadId?: string
+  }
+): Promise<{ ok: boolean; id?: string; threadId?: string; error?: string }> {
+  const gmail = google.gmail({ version: 'v1', auth })
+  const labelIds: string[] = []
+
+  if (opts.targetRole === 'inbox') {
+    labelIds.push('INBOX')
+  } else if (opts.targetRole === 'trash') {
+    labelIds.push('TRASH')
+  } else if (opts.targetRole === 'junk') {
+    labelIds.push('SPAM')
+  } else if (opts.targetRole === 'custom') {
+    let labelId = opts.targetLabelId?.trim() || ''
+    if (!labelId && opts.targetFolderName?.trim()) {
+      const labelsRes = await gmail.users.labels.list({ userId: 'me' })
+      const targetLow = opts.targetFolderName.trim().toLowerCase()
+      const hit = (labelsRes.data.labels || []).find(
+        (l) => l.id && (l.name?.toLowerCase() === targetLow || l.id.toLowerCase() === targetLow)
+      )
+      if (hit?.id) labelId = hit.id
+    }
+    if (!labelId) {
+      return {
+        ok: false,
+        error: `Destination label "${opts.targetFolderName || 'custom'}" was not found in Gmail.`
+      }
+    }
+    labelIds.push(labelId)
+  }
+  // archive -> no INBOX label (lives in All Mail)
+
+  if (opts.isRead === false) labelIds.push('UNREAD')
+  if (opts.isStarred === true) labelIds.push('STARRED')
+
+  const res = await gmail.users.messages.insert({
+    userId: 'me',
+    internalDateSource: 'dateHeader',
+    requestBody: {
+      labelIds,
+      ...(opts.threadId ? { threadId: opts.threadId } : {})
+    },
+    media: {
+      mimeType: 'message/rfc822',
+      body: Readable.from(opts.raw)
+    }
+  })
+
+  return {
+    ok: true,
+    id: res.data.id || undefined,
+    threadId: res.data.threadId || undefined
+  }
 }

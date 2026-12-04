@@ -1003,3 +1003,115 @@ export async function deleteImapFolder(
     await closeImapClient(client)
   }
 }
+
+export async function fetchImapRawMessage(
+  account: Account,
+  secrets: SecretStore,
+  opts: {
+    uid: number
+    messageIdHeader?: string
+    folderRole: Folder['role']
+    folderName?: string
+  }
+): Promise<{ raw: Buffer; isRead: boolean; isStarred: boolean; internalDate?: Date } | null> {
+  return inImapMessageFolder(account, secrets, opts.folderRole, opts.folderName, async (client) => {
+    let resolvedUid = Number.isFinite(opts.uid) && opts.uid > 0 ? opts.uid : 0
+    if (resolvedUid > 0) {
+      try {
+        const found = await client.search({ uid: String(resolvedUid) }, { uid: true })
+        if (!Array.isArray(found) || !found.includes(resolvedUid)) resolvedUid = 0
+      } catch {
+        // Keep resolvedUid if search isn't supported
+      }
+    }
+    if (resolvedUid <= 0 && opts.messageIdHeader?.trim()) {
+      const found = await client
+        .search({ header: { 'message-id': opts.messageIdHeader.trim() } }, { uid: true })
+        .catch(() => false)
+      if (Array.isArray(found) && found.length === 1) {
+        resolvedUid = found[0]
+      }
+    }
+    if (resolvedUid <= 0) return null
+
+    const fetched = await client.fetchOne(
+      String(resolvedUid),
+      { source: true, flags: true, internalDate: true },
+      { uid: true }
+    )
+    if (!fetched || !fetched.source) return null
+    return {
+      raw: Buffer.isBuffer(fetched.source) ? fetched.source : Buffer.from(fetched.source),
+      isRead: Boolean(fetched.flags?.has('\\Seen')),
+      isStarred: Boolean(fetched.flags?.has('\\Flagged')),
+      internalDate: fetched.internalDate instanceof Date ? fetched.internalDate : undefined
+    }
+  })
+}
+
+export async function appendImapRawMessage(
+  account: Account,
+  secrets: SecretStore,
+  opts: {
+    raw: Buffer
+    targetRole: Folder['role']
+    targetFolderName?: string
+    isRead?: boolean
+    isStarred?: boolean
+    internalDate?: Date
+  }
+): Promise<{ ok: boolean; uid?: number; path?: string; error?: string }> {
+  const password = secrets.get(`imap_pass:${account.id}`)
+  if (!password || !account.imapHost) {
+    return { ok: false, error: 'IMAP credentials are missing for the destination account.' }
+  }
+
+  const client = createImapClient({
+    host: account.imapHost,
+    port: account.imapPort || 993,
+    secure: account.imapSecure !== false,
+    user: account.email,
+    pass: password
+  })
+
+  await client.connect()
+  try {
+    const mailboxes = await client.list()
+    const findMailboxPath = (role: Folder['role'], folderName?: string): string | null => {
+      if (role === 'custom' && folderName) {
+        const exact = mailboxes.find(
+          (mb) =>
+            mb.path.toLowerCase() === folderName.toLowerCase() ||
+            mb.name.toLowerCase() === folderName.toLowerCase()
+        )
+        return exact ? exact.path : null
+      }
+      if (role === 'inbox') return 'INBOX'
+      const bySpecial = mailboxes.find((mb) => mapImapRole(mb.specialUse, mb.name) === role && Boolean(mb.specialUse))
+      if (bySpecial) return bySpecial.path
+      const byName = mailboxes.find((mb) => mapImapRole(mb.specialUse, mb.name) === role)
+      return byName ? byName.path : null
+    }
+
+    const destPath = findMailboxPath(opts.targetRole, opts.targetFolderName)
+    if (!destPath) {
+      return {
+        ok: false,
+        error: `Destination folder "${opts.targetFolderName || opts.targetRole}" was not found on ${account.email}.`
+      }
+    }
+
+    const flags: string[] = []
+    if (opts.isRead) flags.push('\\Seen')
+    if (opts.isStarred) flags.push('\\Flagged')
+
+    const res = await client.append(destPath, opts.raw, flags, opts.internalDate)
+    const uid =
+      res && typeof res === 'object' && 'uid' in res && typeof res.uid === 'number' && res.uid > 0
+        ? res.uid
+        : undefined
+    return { ok: true, uid, path: destPath }
+  } finally {
+    await closeImapClient(client)
+  }
+}

@@ -1,4 +1,7 @@
 import { randomUUID } from 'crypto'
+import { readFileSync, unlinkSync } from 'fs'
+import { tmpdir } from 'os'
+import { join } from 'path'
 import type { GlassmailDB } from '../db/database'
 import { getGoogleOAuthClientSecret, type SecretStore } from '../security/secrets'
 import type {
@@ -19,6 +22,8 @@ import {
   createGmailLabel,
   deleteGmailDraftByMessageId,
   deleteGmailLabel,
+  fetchGmailRawMessage,
+  insertGmailRawMessage,
   modifyGmailThread,
   renameGmailLabel,
   sendGmailMessage,
@@ -28,8 +33,10 @@ import {
   updateGmailLabelColor
 } from './gmail-sync'
 import {
+  appendImapRawMessage,
   createImapFolder,
   deleteImapFolder,
+  fetchImapRawMessage,
   mutateImapMessages,
   renameImapFolder,
   sendImapSmtpMessage,
@@ -42,9 +49,11 @@ import {
   moveOutlookFolder,
   mutateOutlookComMessages,
   renameOutlookFolder,
+  saveOutlookComAttachment,
   sendOrSaveOutlookComMessage,
   syncOutlookComAccount
 } from './outlook-com-sync'
+import { buildRfc822FromMessage, type Rfc822AttachmentInput } from './rfc822-builder'
 
 export interface ThreadMutationSnapshot {
   threadId: string
@@ -1356,5 +1365,252 @@ export class SyncManager {
 
     this.onSyncUpdate()
     return { ok: true, folder: updated }
+  }
+
+  /**
+   * Moves one or more threads from their source account(s) into a target account and folder.
+   * Safe copy-then-trash order: every message in a thread must be imported into the destination
+   * server before the source copy is moved to Trash, so no mail is ever lost on a partial failure.
+   */
+  async moveThreadsToAccount(
+    threadIds: string[],
+    targetAccountId: string,
+    targetRole: Folder['role'],
+    targetFolderName?: string
+  ): Promise<{ ok: boolean; movedThreads: number; movedMessages: number; error?: string }> {
+    if (!threadIds.length) return { ok: true, movedThreads: 0, movedMessages: 0 }
+
+    const targetAccount = this.db.getAccount(targetAccountId)
+    if (!targetAccount || !targetAccount.isEnabled) {
+      return { ok: false, movedThreads: 0, movedMessages: 0, error: 'Destination account not found or disabled.' }
+    }
+    if (targetAccount.provider === 'outlook-local') {
+      return {
+        ok: false,
+        movedThreads: 0,
+        movedMessages: 0,
+        error:
+          'Moving emails into a Classic Outlook account is not supported yet. You can move emails from Classic Outlook into Gmail or IMAP accounts.'
+      }
+    }
+
+    const settings = this.db.getSettings()
+    const googleClientSecret = getGoogleOAuthClientSecret(settings, this.secrets)
+    const getGmailAuth = (accountId: string) => {
+      if (!settings.googleOAuthClientId || !googleClientSecret) return null
+      return getAuthorizedGoogleClient(accountId, settings.googleOAuthClientId, googleClientSecret, this.secrets)
+    }
+
+    const destGmailAuth = targetAccount.provider === 'gmail' ? getGmailAuth(targetAccount.id) : null
+    if (targetAccount.provider === 'gmail' && !targetAccount.isDemo && !destGmailAuth) {
+      return {
+        ok: false,
+        movedThreads: 0,
+        movedMessages: 0,
+        error: `Destination Gmail account (${targetAccount.email}) is not authorized.`
+      }
+    }
+
+    const destFolderRow =
+      targetRole === 'custom' && targetFolderName
+        ? this.db.getFolderByName(targetAccount.id, targetFolderName)
+        : null
+
+    let movedThreads = 0
+    let movedMessages = 0
+    let lastError: string | undefined
+
+    for (const tid of threadIds) {
+      const detail = this.db.getThreadDetail(tid, { includeDuplicates: false })
+      if (!detail || detail.messages.length === 0) continue
+
+      const srcAccount = this.db.getAccount(detail.accountId)
+      if (!srcAccount) continue
+
+      const fullDetail = this.db.getThreadDetail(tid, { includeDuplicates: true }) || detail
+      const snapshot: ThreadMutationSnapshot = {
+        threadId: fullDetail.id,
+        accountId: fullDetail.accountId,
+        folderRole: fullDetail.folderRole,
+        folderName: fullDetail.folderName,
+        messageRemoteIds: fullDetail.messages.map((m) => m.remoteId),
+        messageFolders: fullDetail.messages.map((m) => ({
+          id: m.id,
+          remoteId: m.remoteId,
+          messageIdHeader: m.messageIdHeader,
+          folderRole: m.folderRole,
+          folderName: m.folderName
+        }))
+      }
+
+      // Same-account drop: delegate to the regular move path
+      if (srcAccount.id === targetAccount.id) {
+        this.db.moveThreads([tid], targetRole, targetFolderName)
+        void this.syncThreadMutationToRemote([tid], 'move', targetRole, [snapshot], targetFolderName)
+        movedThreads++
+        movedMessages += detail.messages.length
+        continue
+      }
+
+      if (srcAccount.isDemo || targetAccount.isDemo) {
+        lastError = 'Cannot move emails between demo and live accounts.'
+        continue
+      }
+
+      const bumpPending = (accId: string, delta: number) => {
+        const next = (this.pendingRemoteMutations.get(accId) || 0) + delta
+        if (next <= 0) this.pendingRemoteMutations.delete(accId)
+        else this.pendingRemoteMutations.set(accId, next)
+      }
+
+      bumpPending(srcAccount.id, 1)
+      bumpPending(targetAccount.id, 1)
+      try {
+        const orderedMessages = [...detail.messages].sort((a, b) => a.date - b.date)
+        let gmailThreadId: string | undefined
+        const srcGmailAuth = srcAccount.provider === 'gmail' ? getGmailAuth(srcAccount.id) : null
+        if (srcAccount.provider === 'gmail' && !srcGmailAuth) {
+          throw new Error(`Source Gmail account (${srcAccount.email}) is not authorized.`)
+        }
+
+        // Phase A: Export every message in the thread and import it into the destination server.
+        for (const msg of orderedMessages) {
+          let raw: Buffer | null = null
+          let isRead = msg.isRead
+          let isStarred = msg.isStarred
+          let internalDate: Date | undefined = Number.isFinite(msg.date) ? new Date(msg.date) : undefined
+
+          if (srcAccount.provider === 'imap') {
+            const uid = Number(msg.remoteId)
+            const fetched = await fetchImapRawMessage(srcAccount, this.secrets, {
+              uid: Number.isFinite(uid) ? uid : 0,
+              messageIdHeader: msg.messageIdHeader,
+              folderRole: msg.folderRole,
+              folderName: msg.folderName
+            })
+            if (fetched) {
+              raw = fetched.raw
+              isRead = fetched.isRead
+              isStarred = fetched.isStarred
+              internalDate = fetched.internalDate || internalDate
+            } else if (msg.attachments.length === 0) {
+              raw = await buildRfc822FromMessage(msg)
+            } else {
+              throw new Error(`Could not fetch raw message "${msg.subject || '(No Subject)'}" from ${srcAccount.email}.`)
+            }
+          } else if (srcAccount.provider === 'gmail' && srcGmailAuth) {
+            const fetched = await fetchGmailRawMessage(srcGmailAuth, msg.remoteId)
+            if (fetched) {
+              raw = fetched.raw
+              isRead = fetched.isRead
+              isStarred = fetched.isStarred
+              internalDate = fetched.internalDate || internalDate
+            } else if (msg.attachments.length === 0) {
+              raw = await buildRfc822FromMessage(msg)
+            } else {
+              throw new Error(`Could not fetch raw message "${msg.subject || '(No Subject)'}" from ${srcAccount.email}.`)
+            }
+          } else if (srcAccount.provider === 'outlook-local') {
+            const exportedAttachments: Rfc822AttachmentInput[] = []
+            for (const att of msg.attachments) {
+              const tempPath = join(tmpdir(), `everybox-move-${randomUUID()}.bin`)
+              try {
+                const saveRes = await saveOutlookComAttachment(msg.remoteId, att.filename, tempPath)
+                if (!saveRes.ok) {
+                  throw new Error(saveRes.error || `Failed to export attachment "${att.filename}" from Outlook.`)
+                }
+                exportedAttachments.push({
+                  filename: att.filename,
+                  content: readFileSync(tempPath),
+                  contentType: att.mimeType,
+                  cid: att.contentId,
+                  isInline: att.isInline
+                })
+              } finally {
+                try {
+                  unlinkSync(tempPath)
+                } catch {
+                  // Already deleted or never created
+                }
+              }
+            }
+            raw = await buildRfc822FromMessage(msg, exportedAttachments)
+          } else {
+            raw = await buildRfc822FromMessage(msg)
+          }
+
+          if (!raw || raw.length === 0) {
+            throw new Error(`Empty message body while exporting "${msg.subject || '(No Subject)'}".`)
+          }
+
+          if (targetAccount.provider === 'gmail' && destGmailAuth) {
+            const ins = await insertGmailRawMessage(destGmailAuth, {
+              raw,
+              targetRole,
+              targetFolderName,
+              targetLabelId: destFolderRow?.remoteId,
+              isRead,
+              isStarred,
+              threadId: gmailThreadId
+            })
+            if (!ins.ok) {
+              throw new Error(ins.error || `Failed to insert message into ${targetAccount.email}.`)
+            }
+            if (!gmailThreadId && ins.threadId) {
+              gmailThreadId = ins.threadId
+            }
+          } else if (targetAccount.provider === 'imap') {
+            const app = await appendImapRawMessage(targetAccount, this.secrets, {
+              raw,
+              targetRole,
+              targetFolderName,
+              isRead,
+              isStarred,
+              internalDate
+            })
+            if (!app.ok) {
+              throw new Error(app.error || `Failed to append message to ${targetAccount.email}.`)
+            }
+          } else {
+            throw new Error(`Destination provider "${targetAccount.provider}" is not supported for cross-account move.`)
+          }
+        }
+
+        // Phase B: All messages succeeded on the destination server — now move the source thread to Trash.
+        this.db.moveThreads([tid], 'trash', 'Trash')
+        await this.syncThreadMutationToRemote([tid], 'trash', 'trash', [snapshot], 'Trash')
+        movedThreads++
+        movedMessages += orderedMessages.length
+      } catch (err) {
+        console.error('[EveryBox cross-account move error]', tid, err)
+        lastError = err instanceof Error ? err.message : String(err)
+      } finally {
+        bumpPending(srcAccount.id, -1)
+        bumpPending(targetAccount.id, -1)
+      }
+    }
+
+    if (movedThreads > 0) {
+      this.onSyncUpdate()
+      try {
+        if (targetRole === 'custom' && targetFolderName) {
+          await this.syncFolder(targetFolderName, [targetAccount.id])
+        } else if (targetRole === 'inbox') {
+          await this.syncAccount(targetAccount.id, { inboxOnly: true })
+        } else {
+          await this.syncAccount(targetAccount.id)
+        }
+      } catch (err) {
+        console.warn('[EveryBox post-move destination sync warning]', targetAccount.email, err)
+      }
+      this.onSyncUpdate()
+    }
+
+    return {
+      ok: movedThreads > 0 && !lastError,
+      movedThreads,
+      movedMessages,
+      error: lastError
+    }
   }
 }
