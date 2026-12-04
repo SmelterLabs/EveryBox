@@ -28,6 +28,7 @@ import { linkifyElement } from '../utils/linkify'
 import { AccountBadge } from './AccountIcon'
 import { formatQuotedReplyHtml, formatQuotedReplyText } from '../utils/replyHelper'
 import { modKeyPrefix } from '../utils/platform'
+import { formatComboForDisplay, getEffectiveShortcut, matchesCombo } from '../utils/shortcuts'
 import { displayFileName } from '../utils/displayText'
 import type { ComposerAttachment } from '../../../shared/types'
 
@@ -916,16 +917,20 @@ export const Composer: React.FC = () => {
     queueSendWithUndo(payload, draftRestore, secs)
   }
 
+  const sendShortcut = getEffectiveShortcut('send', settings?.shortcuts)
+
   useEffect(() => {
     if (!composer.open) return
     const onKey = (e: KeyboardEvent) => {
       if (e.altKey && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
         e.preventDefault()
         setShowSnippets((v) => !v)
+        return
       }
-      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+      if (matchesCombo(e, sendShortcut)) {
         e.preventDefault()
         initiateSend()
+        return
       }
       if (e.key === 'Escape') {
         if (showAccountMenu || showSnippets || showSchedule || showLinkPopover) {
@@ -942,6 +947,7 @@ export const Composer: React.FC = () => {
     return () => window.removeEventListener('keydown', onKey)
   }, [
     composer.open,
+    sendShortcut,
     accountId,
     toChips,
     toInput,
@@ -1952,7 +1958,7 @@ export const Composer: React.FC = () => {
                 type="button"
                 onClick={() => initiateSend()}
                 className="inline-flex items-center gap-1.5 px-4 py-2 text-[13px] font-semibold text-white transition hover:brightness-110"
-                title={`Send (${modKeyPrefix}Enter)`}
+                title={`Send (${formatComboForDisplay(sendShortcut)})`}
               >
                 <Send size={13} />
                 <span>Send</span>

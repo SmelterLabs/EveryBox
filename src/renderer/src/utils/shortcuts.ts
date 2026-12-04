@@ -34,6 +34,14 @@ export const SHORTCUT_DEFINITIONS: ShortcutDefinition[] = [
     allowInInput: true
   },
   {
+    id: 'send',
+    label: 'Send message',
+    category: 'Mail Actions',
+    defaultWin: 'Mod+Enter',
+    defaultMac: 'Mod+Enter',
+    allowInInput: true
+  },
+  {
     id: 'reply',
     label: 'Reply',
     category: 'Mail Actions',

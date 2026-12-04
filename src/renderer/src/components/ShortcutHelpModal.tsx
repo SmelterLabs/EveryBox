@@ -1,6 +1,8 @@
 import React, { useEffect } from 'react'
 import { Keyboard, X } from 'lucide-react'
+import { useAppStore } from '../store/useAppStore'
 import { modKeyPrefix } from '../utils/platform'
+import { formatComboForDisplay, getEffectiveShortcut } from '../utils/shortcuts'
 
 interface ShortcutHelpModalProps {
   open: boolean
@@ -44,6 +46,13 @@ const GROUPS: { title: string; items: { keys: string; desc: string }[] }[] = [
 ]
 
 export const ShortcutHelpModal: React.FC<ShortcutHelpModalProps> = ({ open, onClose }) => {
+  const settings = useAppStore((s) => s.settings)
+  const sendKeys = formatComboForDisplay(getEffectiveShortcut('send', settings?.shortcuts))
+  const groups = GROUPS.map((g) => ({
+    ...g,
+    items: g.items.map((it) => (it.desc === 'Send message' ? { ...it, keys: sendKeys } : it))
+  }))
+
   useEffect(() => {
     if (!open) return
     const onKey = (e: KeyboardEvent) => {
@@ -93,7 +102,7 @@ export const ShortcutHelpModal: React.FC<ShortcutHelpModalProps> = ({ open, onCl
         </div>
 
         <div className="grid grid-cols-1 gap-5 p-5 sm:grid-cols-3">
-          {GROUPS.map((g) => (
+          {groups.map((g) => (
             <div key={g.title} className="space-y-2.5">
               <div className="text-[11.5px] font-semibold uppercase tracking-wide" style={{ color: 'var(--text-muted)' }}>
                 {g.title}
