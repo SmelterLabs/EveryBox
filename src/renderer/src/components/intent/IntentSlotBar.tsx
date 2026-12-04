@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react'
-import { Sparkles, X } from 'lucide-react'
+import { Search, Sparkles, X } from 'lucide-react'
 import {
   buildIntentSlotCatalog,
   formatIntentOutcomeLabel,
@@ -60,6 +60,16 @@ const PILL_STYLES: Record<IntentPillColor, { bg: string; border: string; text: s
     border: 'rgba(251, 191, 36, 0.45)',
     text: '#f59e0b'
   }
+}
+
+function formatPreviewDate(ms: number): string {
+  const d = new Date(ms)
+  if (Number.isNaN(d.getTime())) return ''
+  const now = new Date()
+  if (d.getFullYear() === now.getFullYear()) {
+    return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' })
+  }
+  return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' })
 }
 
 export const IntentSlotBar: React.FC<IntentSlotBarProps> = ({
@@ -281,21 +291,17 @@ export const IntentSlotBar: React.FC<IntentSlotBarProps> = ({
     >
       {/* Top Floating Pill Tray */}
       <div
-        className="mb-3 rounded-xl border p-2.5"
+        className="mb-2.5 rounded-xl border p-2.5"
         style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
       >
-        <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+        <div className="mb-2 flex items-center justify-between gap-2">
           <span className="inline-flex items-center gap-1.5 text-[11.5px] font-semibold" style={{ color: 'var(--text-secondary)' }}>
             <Sparkles size={12} style={{ color: 'var(--accent)' }} />
             {trayTitle}
           </span>
-          <input
-            value={filterText}
-            onChange={(e) => setFilterText(e.target.value)}
-            placeholder="Filter choices…"
-            className="w-44 rounded-lg border bg-transparent px-2.5 py-1 text-[11.5px] outline-none placeholder:text-[var(--text-muted)]"
-            style={{ borderColor: 'var(--border-strong)', color: 'var(--text-primary)' }}
-          />
+          <span className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+            Click a pill or press ↵
+          </span>
         </div>
 
         <div className="flex flex-wrap gap-1.5">
@@ -403,6 +409,53 @@ export const IntentSlotBar: React.FC<IntentSlotBarProps> = ({
               })
             ))}
         </div>
+      </div>
+
+      {/* Generic Live Search Box directly above the Take Action / Rule sentence */}
+      <div
+        className="mb-2.5 flex items-center gap-2 rounded-xl border px-3 py-2 transition focus-within:border-[var(--accent)]"
+        style={{ background: 'var(--bg-main)', borderColor: 'var(--border-strong)' }}
+      >
+        <Search size={14} className="shrink-0" style={{ color: 'var(--text-muted)' }} />
+        <input
+          value={filterText}
+          onChange={(e) => setFilterText(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter') {
+              e.preventDefault()
+              if (activeSlot === 'target' && filteredTargets[0]) pickTarget(filteredTargets[0])
+              else if (activeSlot === 'filter' && filteredFilters[0]) pickFilter(filteredFilters[0])
+              else if (activeSlot === 'action' && filteredActions[0]) pickAction(filteredActions[0])
+              else if (activeSlot === 'folder' && filteredFolders[0]) pickFolder(filteredFolders[0])
+              else if (isReady) void handleRun()
+            } else if (e.key === 'Escape' && filterText) {
+              e.stopPropagation()
+              setFilterText('')
+            }
+          }}
+          placeholder={
+            activeSlot === 'target'
+              ? 'Type a sender, domain, or category — pills above update live…'
+              : activeSlot === 'filter'
+                ? 'Type a filter (unread, attachment)…'
+                : activeSlot === 'action'
+                  ? 'Type an action (archive, move, mark read, star)…'
+                  : 'Type a folder name…'
+          }
+          className="flex-1 bg-transparent text-[13px] outline-none placeholder:text-[var(--text-muted)]"
+          style={{ color: 'var(--text-primary)' }}
+        />
+        {filterText && (
+          <button
+            type="button"
+            onClick={() => setFilterText('')}
+            className="rounded-md p-0.5 transition hover:bg-[var(--bg-hover)]"
+            style={{ color: 'var(--text-muted)' }}
+            aria-label="Clear search"
+          >
+            <X size={13} />
+          </button>
+        )}
       </div>
 
       {/* Middle Magnetic Sentence Bar */}
@@ -526,15 +579,20 @@ export const IntentSlotBar: React.FC<IntentSlotBarProps> = ({
                       {t.subject || '(No subject)'}
                     </span>
                   </div>
-                  <span
-                    className="shrink-0 rounded-full px-2 py-0.5 text-[10.5px] font-semibold"
-                    style={{
-                      background: willAct ? 'var(--success)' : 'var(--bg-main)',
-                      color: willAct ? '#06211e' : 'var(--text-muted)'
-                    }}
-                  >
-                    {willAct ? outcomeLabel : 'Inbox'}
-                  </span>
+                  <div className="flex shrink-0 items-center gap-2">
+                    <span className="text-[11px] tabular-nums" style={{ color: 'var(--text-muted)' }}>
+                      {formatPreviewDate(t.lastMessageAt)}
+                    </span>
+                    <span
+                      className="rounded-full px-2 py-0.5 text-[10.5px] font-semibold"
+                      style={{
+                        background: willAct ? 'var(--success)' : 'var(--bg-main)',
+                        color: willAct ? '#06211e' : 'var(--text-muted)'
+                      }}
+                    >
+                      {willAct ? outcomeLabel : 'Inbox'}
+                    </span>
+                  </div>
                 </div>
               )
             })}

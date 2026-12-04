@@ -9,7 +9,7 @@ import {
   View
 } from 'react-native'
 import * as Haptics from 'expo-haptics'
-import { ChevronDown, ChevronUp, Sparkles, X } from 'lucide-react-native'
+import { ChevronDown, ChevronUp, Search, Sparkles, X } from 'lucide-react-native'
 import {
   buildIntentSlotCatalog,
   formatIntentOutcomeLabel,
@@ -43,6 +43,16 @@ const PILL_COLORS: Record<
   amber: { bg: 'rgba(245, 158, 11, 0.15)', border: 'rgba(251, 191, 36, 0.48)', text: '#F59E0B' }
 }
 
+function formatPreviewDate(ms: number): string {
+  const d = new Date(ms)
+  if (Number.isNaN(d.getTime())) return ''
+  const now = new Date()
+  if (d.getFullYear() === now.getFullYear()) {
+    return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' })
+  }
+  return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' })
+}
+
 export const IntentSlotBar: React.FC<MobileIntentSlotBarProps> = ({
   themeId,
   threads,
@@ -52,7 +62,7 @@ export const IntentSlotBar: React.FC<MobileIntentSlotBarProps> = ({
   const isTablet = width >= 700
   const theme = getThemeTokens(themeId)
 
-  const [expanded, setExpanded] = useState(isTablet)
+  const [expanded, setExpanded] = useState(true)
   const [activeSlot, setActiveSlot] = useState<IntentSlotKind>('target')
   const [filterText, setFilterText] = useState('')
   const [target, setTarget] = useState<IntentTargetOption | null>(null)
@@ -227,29 +237,13 @@ export const IntentSlotBar: React.FC<MobileIntentSlotBarProps> = ({
               { backgroundColor: theme.bgMain, borderColor: theme.borderSubtle }
             ]}
           >
-            <View style={styles.trayHeader}>
-              <Text style={[styles.trayTitle, { color: theme.textSecondary }]}>
-                {activeSlot === 'target'
-                  ? 'Step 1 · Pick sender or category'
-                  : activeSlot === 'filter'
-                    ? 'Optional · Filter'
-                    : 'Step 2 · Pick action'}
-              </Text>
-              <TextInput
-                value={filterText}
-                onChangeText={setFilterText}
-                placeholder="Filter…"
-                placeholderTextColor={theme.textMuted}
-                style={[
-                  styles.trayFilter,
-                  {
-                    color: theme.textPrimary,
-                    borderColor: theme.borderStrong,
-                    backgroundColor: theme.bgElevated
-                  }
-                ]}
-              />
-            </View>
+            <Text style={[styles.trayTitle, { color: theme.textSecondary }]}>
+              {activeSlot === 'target'
+                ? 'Step 1 · Tap a sender or category'
+                : activeSlot === 'filter'
+                  ? 'Optional · Narrow down'
+                  : 'Step 2 · Tap an action'}
+            </Text>
 
             <ScrollView
               horizontal={!isTablet}
@@ -327,6 +321,37 @@ export const IntentSlotBar: React.FC<MobileIntentSlotBarProps> = ({
             </ScrollView>
           </View>
 
+          {/* Generic Live Search Box directly above the magnetic slots */}
+          <View
+            style={[
+              styles.searchRow,
+              {
+                backgroundColor: theme.bgMain,
+                borderColor: theme.borderStrong
+              }
+            ]}
+          >
+            <Search size={14} color={theme.textMuted} />
+            <TextInput
+              value={filterText}
+              onChangeText={setFilterText}
+              placeholder={
+                activeSlot === 'target'
+                  ? 'Type a sender, domain, or category…'
+                  : activeSlot === 'filter'
+                    ? 'Type a filter (unread, attachment)…'
+                    : 'Type an action (archive, read, star)…'
+              }
+              placeholderTextColor={theme.textMuted}
+              style={[styles.searchInput, { color: theme.textPrimary }]}
+            />
+            {filterText.length > 0 && (
+              <Pressable onPress={() => setFilterText('')} hitSlop={8}>
+                <X size={14} color={theme.textMuted} />
+              </Pressable>
+            )}
+          </View>
+
           {/* Middle Magnetic Sentence Slots */}
           <View style={styles.slotsRow}>
             {renderSlotChip('target', target?.label ?? null, '+ sender', target?.color ?? null, () => {
@@ -400,6 +425,9 @@ export const IntentSlotBar: React.FC<MobileIntentSlotBarProps> = ({
                     {' · '}
                     {t.subject || '(No subject)'}
                   </Text>
+                  <Text style={[styles.previewDate, { color: theme.textMuted }]}>
+                    {formatPreviewDate(t.lastMessageAt)}
+                  </Text>
                   <Text style={[styles.previewTag, { color: action ? PILL_COLORS.green.text : theme.textSecondary }]}>
                     {action ? outcomeLabel : 'Inbox'}
                   </Text>
@@ -457,16 +485,21 @@ const styles = StyleSheet.create({
   },
   trayTitle: {
     fontSize: 11.5,
-    fontWeight: '600',
-    flex: 1
+    fontWeight: '600'
   },
-  trayFilter: {
-    width: 110,
+  searchRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
     borderWidth: 1,
-    borderRadius: 7,
-    paddingHorizontal: 8,
-    paddingVertical: 4,
-    fontSize: 11.5
+    borderRadius: 10,
+    paddingHorizontal: 10,
+    paddingVertical: 7
+  },
+  searchInput: {
+    flex: 1,
+    fontSize: 13,
+    paddingVertical: 0
   },
   pillsScroll: {
     flexDirection: 'row',
@@ -572,6 +605,9 @@ const styles = StyleSheet.create({
   previewRowText: {
     fontSize: 11.5,
     flex: 1
+  },
+  previewDate: {
+    fontSize: 10.5
   },
   previewTag: {
     fontSize: 10.5,
