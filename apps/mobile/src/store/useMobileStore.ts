@@ -106,6 +106,7 @@ interface MobileAppState {
   rowStyle: AccountRowStyle
   backgroundSyncEnabled: boolean
   instantNotificationsEnabled: boolean
+  smartIntentBarEnabled: boolean
   aiConfig: MobileAiConfig
   focusAccountId: string | 'all'
   category: InboxCategory
@@ -124,6 +125,7 @@ interface MobileAppState {
   setRowStyle: (style: AccountRowStyle) => void
   setBackgroundSyncEnabled: (enabled: boolean) => void
   setInstantNotificationsEnabled: (enabled: boolean) => void
+  setSmartIntentBarEnabled: (enabled: boolean) => void
   setAiConfig: (patch: Partial<MobileAiConfig>) => void
   selectFocusAccount: (id: string | 'all') => void
   setCategory: (category: InboxCategory) => void
@@ -250,6 +252,7 @@ export const useMobileStore = create<MobileAppState>((set, get) => ({
   rowStyle: 'gradient',
   backgroundSyncEnabled: true,
   instantNotificationsEnabled: false,
+  smartIntentBarEnabled: true,
   aiConfig: DEFAULT_AI_CONFIG,
   focusAccountId: 'all',
   category: 'all',
@@ -269,6 +272,8 @@ export const useMobileStore = create<MobileAppState>((set, get) => ({
       const bgPref = getKvSetting('backgroundSyncEnabled')
       const bgEnabled = bgPref === null ? true : bgPref === '1'
       const instantEnabled = getKvSetting('instantNotificationsEnabled') === '1'
+      const smartPref = getKvSetting('smartIntentBarEnabled')
+      const smartEnabled = smartPref === null ? true : smartPref === '1'
       let aiConfig: MobileAiConfig = DEFAULT_AI_CONFIG
       const rawAi = getKvSetting('aiConfig')
       if (rawAi) {
@@ -290,6 +295,7 @@ export const useMobileStore = create<MobileAppState>((set, get) => ({
           rowStyle: prefs.rowStyle,
           backgroundSyncEnabled: bgEnabled,
           instantNotificationsEnabled: instantEnabled,
+          smartIntentBarEnabled: smartEnabled,
           aiConfig,
           accounts: storedAccounts,
           threads: storedThreads,
@@ -304,6 +310,7 @@ export const useMobileStore = create<MobileAppState>((set, get) => ({
           themeId: prefs.themeId,
           rowStyle: prefs.rowStyle,
           backgroundSyncEnabled: bgEnabled,
+          smartIntentBarEnabled: smartEnabled,
           aiConfig,
           accounts: [],
           threads: [],
@@ -418,6 +425,15 @@ export const useMobileStore = create<MobileAppState>((set, get) => ({
     if (enabled) askToShowNotifications()
     setKvSetting('instantNotificationsEnabled', enabled ? '1' : '0')
     void setInstantNotifications(enabled)
+  },
+
+  setSmartIntentBarEnabled: (enabled) => {
+    set({ smartIntentBarEnabled: enabled })
+    try {
+      setKvSetting('smartIntentBarEnabled', enabled ? '1' : '0')
+    } catch {
+      // Ignore persistence error
+    }
   },
 
   createCalendarEvent: async (opts) => {

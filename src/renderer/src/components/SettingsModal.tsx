@@ -2716,6 +2716,25 @@ export const SettingsModal: React.FC = () => {
                   />
                 </label>
 
+                <label
+                  className="flex cursor-pointer items-center justify-between gap-4 rounded-xl border p-4"
+                  style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
+                >
+                  <div>
+                    <div className="text-[13px] font-semibold">Smart Intent Bar (Autopilot &amp; Command Palette)</div>
+                    <div className="text-[12px]" style={{ color: 'var(--text-muted)' }}>
+                      Show clickable color-coded slots and live Inbox hover previews when building Autopilot rules or
+                      running quick actions in Ctrl+K. Runs 100% locally with zero AI calls.
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={draft.smartIntentBar !== false}
+                    onChange={(e) => void updateAndSave({ ...draft, smartIntentBar: e.target.checked })}
+                    className="h-4 w-4 shrink-0 cursor-pointer accent-[var(--accent)]"
+                  />
+                </label>
+
                 <div>
                   <label className="mb-1 block text-[13px] font-semibold">Account Color Style</label>
                   <p className="mb-2 text-[12px]" style={{ color: 'var(--text-muted)' }}>
