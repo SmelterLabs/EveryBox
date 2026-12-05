@@ -1,4 +1,5 @@
 import { create } from 'zustand'
+import { pruneCheckedThreads } from '../utils/threadSelection'
 import type { ConfirmDialogState } from '../components/ConfirmModal'
 import type {
   Account,
@@ -870,8 +871,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       for (const id of threadIds) pendingRemovedThreadIds.add(id)
       set((s) => ({
         threads: s.threads.filter((t) => !removedSet.has(t.id)),
-        checkedThreadIds: [],
-        lastCheckedThreadId: null
+        ...pruneCheckedThreads(s.checkedThreadIds, s.lastCheckedThreadId, removedSet)
       }))
     }
     try {
@@ -882,7 +882,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       }
     }
     if (!shouldOptimisticallyHide) {
-      set({ checkedThreadIds: [], lastCheckedThreadId: null })
+      set((s) => pruneCheckedThreads(s.checkedThreadIds, s.lastCheckedThreadId, removedSet))
     }
     await get().refreshAll()
 
@@ -909,8 +909,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       if (!(await window.glassmail.deleteThreadsPermanently(threadIds)).ok) return
       set((s) => ({
         threads: s.threads.filter((t) => !removedSet.has(t.id)),
-        checkedThreadIds: [],
-        lastCheckedThreadId: null
+        ...pruneCheckedThreads(s.checkedThreadIds, s.lastCheckedThreadId, removedSet)
       }))
     } else {
       const shouldOptimisticallyHide = !(searchQuery.trim() && searchIncludeTrash)
@@ -918,8 +917,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         for (const id of threadIds) pendingRemovedThreadIds.add(id)
         set((s) => ({
           threads: s.threads.filter((t) => !removedSet.has(t.id)),
-          checkedThreadIds: [],
-          lastCheckedThreadId: null
+          ...pruneCheckedThreads(s.checkedThreadIds, s.lastCheckedThreadId, removedSet)
         }))
       }
       try {
@@ -930,7 +928,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         }
       }
       if (!shouldOptimisticallyHide) {
-        set({ checkedThreadIds: [], lastCheckedThreadId: null })
+        set((s) => pruneCheckedThreads(s.checkedThreadIds, s.lastCheckedThreadId, removedSet))
       }
     }
     await get().refreshAll()
@@ -960,8 +958,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       for (const id of threadIds) pendingRemovedThreadIds.add(id)
       set((s) => ({
         threads: s.threads.filter((t) => !removedSet.has(t.id)),
-        checkedThreadIds: [],
-        lastCheckedThreadId: null
+        ...pruneCheckedThreads(s.checkedThreadIds, s.lastCheckedThreadId, removedSet)
       }))
     }
     try {
@@ -972,7 +969,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       }
     }
     if (!shouldOptimisticallyHide) {
-      set({ checkedThreadIds: [], lastCheckedThreadId: null })
+      set((s) => pruneCheckedThreads(s.checkedThreadIds, s.lastCheckedThreadId, removedSet))
     }
     if (get().selectedThreadId && threadIds.includes(get().selectedThreadId!)) {
       set({ selectedThreadId: null, selectedThread: null })
