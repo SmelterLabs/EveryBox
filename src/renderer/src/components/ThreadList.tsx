@@ -38,6 +38,7 @@ import { useInstantRowHover } from '../hooks/useInstantRowHover'
 import { getDateGroupLabel } from '../utils/dateGroups'
 import { isMac } from '../utils/platform'
 import { buildReplyComposerState } from '../utils/replyHelper'
+import { resolveRowActionTargets } from '../utils/threadSelection'
 import { ContextMenu, type ContextMenuItem, type ContextMenuState } from './ContextMenu'
 import { showCursorPill } from './CursorFeedbackPill'
 import { AccountBadge } from './AccountIcon'
@@ -1231,6 +1232,11 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
                     const isSelected = selectedThreadId === t.id
                     const isChecked = checkedThreadIds.includes(t.id)
                     const isHovered = hoveredThreadId === t.id
+                    const { targetIds: hoverTargetIds, isBulk: isBulkHover } = resolveRowActionTargets(
+                      t.id,
+                      checkedThreadIds
+                    )
+                    const hoverCount = hoverTargetIds.length
                     const aiMeta = threadAiMeta[t.id]
                     const hasPreDraft = preDraftThreadIds.has(t.id)
                     const showUrgency = Boolean(aiMeta && aiMeta.urgency >= 2)
@@ -1681,11 +1687,13 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
                             type="button"
                             onClick={(e) => {
                               e.stopPropagation()
-                              void archiveThreads([t.id])
+                              void archiveThreads(hoverTargetIds)
                             }}
                             className="rounded-lg p-1.5 transition hover:bg-[var(--bg-hover)]"
-                            title="Archive (E)"
-                            aria-label="Archive conversation"
+                            title={isBulkHover ? `Archive ${hoverCount} selected (E)` : 'Archive (E)'}
+                            aria-label={
+                              isBulkHover ? `Archive ${hoverCount} selected conversations` : 'Archive conversation'
+                            }
                           >
                             <Archive size={15} style={{ color: 'var(--text-secondary)' }} />
                           </button>
@@ -1693,40 +1701,66 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
                             type="button"
                             onClick={(e) => {
                               e.stopPropagation()
-                              void toggleStarThread(t.id, t.isStarred)
+                              if (isBulkHover) {
+                                void setStarredThreads(hoverTargetIds, anySelectedUnstarred)
+                              } else {
+                                void toggleStarThread(t.id, t.isStarred)
+                              }
                             }}
                             className="rounded-lg p-1.5 transition hover:bg-[var(--bg-hover)]"
-                            title="Star (S)"
-                            aria-label={t.isStarred ? 'Unstar conversation' : 'Star conversation'}
+                            title={
+                              isBulkHover
+                                ? anySelectedUnstarred
+                                  ? `Star ${hoverCount} selected (S)`
+                                  : `Remove star from ${hoverCount} selected (S)`
+                                : 'Star (S)'
+                            }
+                            aria-label={
+                              isBulkHover
+                                ? anySelectedUnstarred
+                                  ? `Star ${hoverCount} selected conversations`
+                                  : `Remove star from ${hoverCount} selected conversations`
+                                : t.isStarred
+                                  ? 'Unstar conversation'
+                                  : 'Star conversation'
+                            }
                           >
                             <Star
                               size={15}
-                              fill={t.isStarred ? '#f5b841' : 'none'}
-                              style={{ color: t.isStarred ? '#f5b841' : 'var(--text-secondary)' }}
+                              fill={(isBulkHover ? !anySelectedUnstarred : t.isStarred) ? '#f5b841' : 'none'}
+                              style={{
+                                color: (isBulkHover ? !anySelectedUnstarred : t.isStarred)
+                                  ? '#f5b841'
+                                  : 'var(--text-secondary)'
+                              }}
                             />
                           </button>
+                          {!isBulkHover && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation()
+                                void requestDraftReply(t.id)
+                              }}
+                              className="rounded-lg p-1.5 transition hover:bg-[var(--bg-hover)]"
+                              style={{ color: 'var(--accent)' }}
+                              title="Draft reply with AI"
+                              aria-label="Draft reply with AI"
+                            >
+                              <Sparkles size={15} />
+                            </button>
+                          )}
                           <button
                             type="button"
                             onClick={(e) => {
                               e.stopPropagation()
-                              void requestDraftReply(t.id)
-                            }}
-                            className="rounded-lg p-1.5 transition hover:bg-[var(--bg-hover)]"
-                            style={{ color: 'var(--accent)' }}
-                            title="Draft reply with AI"
-                            aria-label="Draft reply with AI"
-                          >
-                            <Sparkles size={15} />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation()
-                              void trashThreads([t.id])
+                              void trashThreads(hoverTargetIds)
                             }}
                             className="rounded-lg p-1.5 text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--danger)]"
-                            title="Delete"
-                            aria-label="Delete conversation"
+                            title={isBulkHover ? `Delete ${hoverCount} selected (Del)` : 'Delete'}
+                            aria-label={
+                              isBulkHover ? `Delete ${hoverCount} selected conversations` : 'Delete conversation'
+                            }
                           >
                             <Trash2 size={15} />
                           </button>

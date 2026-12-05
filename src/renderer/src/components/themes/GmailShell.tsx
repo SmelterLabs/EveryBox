@@ -47,6 +47,7 @@ import { AssistantView } from '../AssistantView'
 import { buildReplyComposerState } from '../../utils/replyHelper'
 import { buildFolderTree, renderFolderIcon, type FolderTreeNode } from '../../utils/folderTree'
 import { useInstantRowHover } from '../../hooks/useInstantRowHover'
+import { resolveRowActionTargets } from '../../utils/threadSelection'
 import appIcon from '../../assets/icon.png'
 import type { Folder, InboxCategory, MailboxId, Message, ThreadAISummary } from '../../../../shared/types'
 
@@ -119,6 +120,7 @@ export const GmailShell: React.FC<{
     moveThreadsToAccount,
     toggleStarThread,
     toggleReadThread,
+    setReadThreads,
     triggerSync,
     refreshTodayEvents,
     showToast
@@ -1347,6 +1349,14 @@ export const GmailShell: React.FC<{
                         const checked = checkedThreadIds.includes(t.id)
                         const isSelected = splitPane && selectedThreadId === t.id
                         const isHovered = hoveredThreadId === t.id
+                        const { targetIds: hoverTargetIds, isBulk: isBulkHover } = resolveRowActionTargets(
+                          t.id,
+                          checkedThreadIds
+                        )
+                        const hoverCount = hoverTargetIds.length
+                        const anyBulkUnread = isBulkHover
+                          ? threads.some((x) => checkedThreadIds.includes(x.id) && !x.isRead)
+                          : unread
                         return (
                           <div
                             key={t.id}
@@ -1463,44 +1473,60 @@ export const GmailShell: React.FC<{
                                 <button
                                   onClick={(e) => {
                                     e.stopPropagation()
-                                    void archiveThreads([t.id])
+                                    void archiveThreads(hoverTargetIds)
                                   }}
                                   className="rounded-full p-1.5 hover:bg-black/10"
                                   style={{ color: g.textSec }}
-                                  title="Archive"
+                                  title={isBulkHover ? `Archive ${hoverCount} selected` : 'Archive'}
                                 >
                                   <Archive size={15} />
                                 </button>
                                 <button
                                   onClick={(e) => {
                                     e.stopPropagation()
-                                    void trashThreads([t.id])
+                                    void trashThreads(hoverTargetIds)
                                   }}
                                   className="rounded-full p-1.5 hover:bg-black/10"
                                   style={{ color: g.textSec }}
-                                  title="Delete"
+                                  title={isBulkHover ? `Delete ${hoverCount} selected` : 'Delete'}
                                 >
                                   <Trash2 size={15} />
                                 </button>
                                 <button
                                   onClick={(e) => {
                                     e.stopPropagation()
-                                    void toggleReadThread(t.id, t.isRead)
+                                    if (isBulkHover) {
+                                      void setReadThreads(hoverTargetIds, anyBulkUnread)
+                                    } else {
+                                      void toggleReadThread(t.id, t.isRead)
+                                    }
                                   }}
                                   className="rounded-full p-1.5 hover:bg-black/10"
                                   style={{ color: g.textSec }}
-                                  title={t.isRead ? 'Mark as unread' : 'Mark as read'}
+                                  title={
+                                    isBulkHover
+                                      ? anyBulkUnread
+                                        ? `Mark ${hoverCount} selected as read`
+                                        : `Mark ${hoverCount} selected as unread`
+                                      : t.isRead
+                                        ? 'Mark as unread'
+                                        : 'Mark as read'
+                                  }
                                 >
                                   <MailOpen size={15} />
                                 </button>
                                 <button
                                   onClick={(e) => {
                                     e.stopPropagation()
-                                    void snoozeThreads([t.id], Date.now() + 24 * 3600_000, 'Tomorrow')
+                                    void snoozeThreads(hoverTargetIds, Date.now() + 24 * 3600_000, 'Tomorrow')
                                   }}
                                   className="rounded-full p-1.5 hover:bg-black/10"
                                   style={{ color: g.textSec }}
-                                  title="Snooze until tomorrow"
+                                  title={
+                                    isBulkHover
+                                      ? `Snooze ${hoverCount} selected until tomorrow`
+                                      : 'Snooze until tomorrow'
+                                  }
                                 >
                                   <Clock size={15} />
                                 </button>

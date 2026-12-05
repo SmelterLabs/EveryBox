@@ -41,6 +41,7 @@ import { TodayBrief } from '../TodayBrief'
 import { buildReplyComposerState } from '../../utils/replyHelper'
 import { buildFolderTree, renderFolderIcon, type FolderTreeNode } from '../../utils/folderTree'
 import { useInstantRowHover } from '../../hooks/useInstantRowHover'
+import { resolveRowActionTargets } from '../../utils/threadSelection'
 import appIcon from '../../assets/icon.png'
 import type { Account, Folder, InboxCategory, MailboxId, Message, ThreadAISummary, ThreadSummary } from '../../../../shared/types'
 
@@ -108,6 +109,8 @@ export const OutlookClassicShell: React.FC<{
     moveThreadsToAccount,
     toggleStarThread,
     toggleReadThread,
+    setStarredThreads,
+    setReadThreads,
     triggerSync,
     refreshTodayEvents,
     saveSettings,
@@ -1268,6 +1271,17 @@ export const OutlookClassicShell: React.FC<{
                         const isSelected = selectedThreadId === t.id
                         const unread = !t.isRead
                         const isHovered = hoveredThreadId === t.id
+                        const { targetIds: hoverTargetIds, isBulk: isBulkHover } = resolveRowActionTargets(
+                          t.id,
+                          checkedThreadIds
+                        )
+                        const hoverCount = hoverTargetIds.length
+                        const anyBulkUnread = isBulkHover
+                          ? threads.some((x) => checkedThreadIds.includes(x.id) && !x.isRead)
+                          : unread
+                        const anyBulkUnstarred = isBulkHover
+                          ? threads.some((x) => checkedThreadIds.includes(x.id) && !x.isStarred)
+                          : !t.isStarred
                         return (
                           <div
                             key={t.id}
@@ -1337,34 +1351,58 @@ export const OutlookClassicShell: React.FC<{
                                   <button
                                     onClick={(e) => {
                                       e.stopPropagation()
-                                      void toggleReadThread(t.id, t.isRead)
+                                      if (isBulkHover) {
+                                        void setReadThreads(hoverTargetIds, anyBulkUnread)
+                                      } else {
+                                        void toggleReadThread(t.id, t.isRead)
+                                      }
                                     }}
                                     className="rounded p-0.5 hover:bg-black/10"
-                                    title={t.isRead ? 'Mark as unread' : 'Mark as read'}
+                                    title={
+                                      isBulkHover
+                                        ? anyBulkUnread
+                                          ? `Mark ${hoverCount} selected as read`
+                                          : `Mark ${hoverCount} selected as unread`
+                                        : t.isRead
+                                          ? 'Mark as unread'
+                                          : 'Mark as read'
+                                    }
                                   >
                                     <MailOpen size={12} style={{ color: c.textSec }} />
                                   </button>
                                   <button
                                     onClick={(e) => {
                                       e.stopPropagation()
-                                      void toggleStarThread(t.id, t.isStarred)
+                                      if (isBulkHover) {
+                                        void setStarredThreads(hoverTargetIds, anyBulkUnstarred)
+                                      } else {
+                                        void toggleStarThread(t.id, t.isStarred)
+                                      }
                                     }}
                                     className="rounded p-0.5 hover:bg-black/10"
-                                    title="Flag"
+                                    title={
+                                      isBulkHover
+                                        ? anyBulkUnstarred
+                                          ? `Flag ${hoverCount} selected`
+                                          : `Clear flag on ${hoverCount} selected`
+                                        : 'Flag'
+                                    }
                                   >
                                     <Flag
                                       size={12}
-                                      fill={t.isStarred ? '#d13438' : 'none'}
-                                      style={{ color: t.isStarred ? '#d13438' : c.textSec }}
+                                      fill={(isBulkHover ? !anyBulkUnstarred : t.isStarred) ? '#d13438' : 'none'}
+                                      style={{
+                                        color: (isBulkHover ? !anyBulkUnstarred : t.isStarred) ? '#d13438' : c.textSec
+                                      }}
                                     />
                                   </button>
                                   <button
                                     onClick={(e) => {
                                       e.stopPropagation()
-                                      void trashThreads([t.id])
+                                      void trashThreads(hoverTargetIds)
                                     }}
                                     className="rounded p-0.5 hover:bg-black/10"
-                                    title="Delete"
+                                    title={isBulkHover ? `Delete ${hoverCount} selected` : 'Delete'}
                                   >
                                     <Trash2 size={12} style={{ color: '#d13438' }} />
                                   </button>
