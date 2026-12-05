@@ -1,11 +1,15 @@
-import React, { useEffect, useRef } from 'react'
-import { Animated, Easing, Pressable, StyleSheet, Text, View } from 'react-native'
-import Svg, { Rect } from 'react-native-svg'
+import React, { useEffect } from 'react'
+import { Pressable, StyleSheet, Text, View } from 'react-native'
+import Animated, {
+  Easing,
+  cancelAnimation,
+  useAnimatedStyle,
+  useSharedValue,
+  withTiming
+} from 'react-native-reanimated'
 import * as Haptics from 'expo-haptics'
 import { getThemeTokens } from '@everybox/shared'
 import { useMobileStore } from '../store/useMobileStore'
-
-const AnimatedRect = Animated.createAnimatedComponent(Rect)
 
 interface UndoFuseSnackbarProps {
   bottomOffset?: number
@@ -17,28 +21,25 @@ export const UndoFuseSnackbar: React.FC<UndoFuseSnackbarProps> = ({ bottomOffset
   const triggerUndo = useMobileStore((s) => s.triggerUndo)
   const theme = getThemeTokens(themeId)
 
-  const progress = useRef(new Animated.Value(0)).current
+  // Runs 100% on the Reanimated UI thread so toast countdown never blocks JS interactions
+  const progress = useSharedValue(1)
 
   useEffect(() => {
     if (!toast || !toast.onUndo) return
-    progress.setValue(0)
-    const anim = Animated.timing(progress, {
-      toValue: 1,
+    cancelAnimation(progress)
+    progress.value = 1
+    progress.value = withTiming(0, {
       duration: toast.durationMs,
-      easing: Easing.linear,
-      useNativeDriver: false
+      easing: Easing.linear
     })
-    anim.start()
-    return () => anim.stop()
+    return () => cancelAnimation(progress)
   }, [toast?.id])
 
-  if (!toast) return null
+  const fuseBarStyle = useAnimatedStyle(() => ({
+    transform: [{ scaleX: progress.value }]
+  }))
 
-  const perimeter = 196
-  const strokeDashoffset = progress.interpolate({
-    inputRange: [0, 1],
-    outputRange: [0, perimeter]
-  })
+  if (!toast) return null
 
   return (
     <View
@@ -72,41 +73,17 @@ export const UndoFuseSnackbar: React.FC<UndoFuseSnackbarProps> = ({ bottomOffset
             accessibilityLabel="Undo"
             style={styles.undoHitArea}
           >
-            <View style={[styles.undoBtn, { backgroundColor: theme.accentSoft }]}>
-              <Svg
-                width={68}
-                height={32}
-                viewBox="0 0 68 32"
-                style={StyleSheet.absoluteFill}
-              >
-                <Rect
-                  x={1}
-                  y={1}
-                  width={66}
-                  height={30}
-                  rx={8}
-                  ry={8}
-                  fill="none"
-                  stroke={theme.borderStrong}
-                  strokeWidth={1.5}
-                  opacity={0.35}
-                />
-                <AnimatedRect
-                  x={1}
-                  y={1}
-                  width={66}
-                  height={30}
-                  rx={8}
-                  ry={8}
-                  fill="none"
-                  stroke={theme.accent}
-                  strokeWidth={2}
-                  strokeLinecap="round"
-                  strokeDasharray={`${perimeter} ${perimeter}`}
-                  strokeDashoffset={strokeDashoffset}
-                />
-              </Svg>
+            <View
+              style={[
+                styles.undoBtn,
+                { backgroundColor: theme.accentSoft, borderColor: theme.borderStrong }
+              ]}
+            >
               <Text style={[styles.undoText, { color: theme.accentText }]}>Undo</Text>
+              <Animated.View
+                pointerEvents="none"
+                style={[styles.fuseBar, { backgroundColor: theme.accent }, fuseBarStyle]}
+              />
             </View>
           </Pressable>
         )}
@@ -150,8 +127,17 @@ const styles = StyleSheet.create({
     width: 68,
     height: 32,
     borderRadius: 8,
+    borderWidth: 1,
+    overflow: 'hidden',
     alignItems: 'center',
     justifyContent: 'center'
+  },
+  fuseBar: {
+    position: 'absolute',
+    left: 0,
+    right: 0,
+    bottom: 0,
+    height: 3
   },
   undoText: {
     fontSize: 13,

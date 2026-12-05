@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react'
+import React, { useEffect, useMemo, useState } from 'react'
 import {
   KeyboardAvoidingView,
   Platform,
@@ -31,6 +31,7 @@ import {
 } from 'lucide-react-native'
 import { getThemeTokens } from '@everybox/shared'
 import { draftThreadReplyAi, summarizeThreadAi } from '../../src/ai/mobileAi'
+import { loadThreadMessages } from '../../src/db/mobileDatabase'
 import { useMobileStore } from '../../src/store/useMobileStore'
 import type { VoiceToneKey } from '../../src/data/demoData'
 import { AccountBadge } from '../../src/components/AccountBadge'
@@ -51,7 +52,7 @@ export default function ThreadReaderScreen() {
   const themeId = useMobileStore((s) => s.themeId)
   const isDemoMode = useMobileStore((s) => s.isDemoMode)
   const aiConfig = useMobileStore((s) => s.aiConfig)
-  const threads = useMobileStore((s) => s.threads)
+  const thread = useMobileStore((s) => s.threads.find((t) => t.id === id))
   const toggleStarThread = useMobileStore((s) => s.toggleStarThread)
   const archiveThread = useMobileStore((s) => s.archiveThread)
   const trashThread = useMobileStore((s) => s.trashThread)
@@ -59,7 +60,30 @@ export default function ThreadReaderScreen() {
   const showToast = useMobileStore((s) => s.showToast)
 
   const theme = getThemeTokens(themeId)
-  const thread = threads.find((t) => t.id === id)
+
+  // Lazy-load this thread's messages/HTML from SQLite on demand instead of holding every body in Zustand
+  const dbMessages = useMemo(() => {
+    if (!thread || isDemoMode) return []
+    try {
+      return loadThreadMessages(thread.id)
+    } catch {
+      return []
+    }
+  }, [thread?.id, thread?.messageCount, thread?.lastMessageAt, isDemoMode])
+
+  const messages = useMemo(() => {
+    if (!thread) return []
+    if (isDemoMode) return thread.messages
+    if (thread.messages.length === 0) return dbMessages
+    const seen = new Set(dbMessages.map((m) => m.id))
+    const optimistic = thread.messages.filter((m) => !seen.has(m.id))
+    return optimistic.length > 0 ? [...dbMessages, ...optimistic] : dbMessages
+  }, [thread, dbMessages, isDemoMode])
+
+  const hydratedThread = useMemo(
+    () => (thread ? { ...thread, messages } : undefined),
+    [thread, messages]
+  )
 
   const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({})
   const [voice, setVoice] = useState<VoiceToneKey>('colleague')
@@ -71,8 +95,8 @@ export default function ThreadReaderScreen() {
   useEffect(() => {
     if (!thread) return
     const init: Record<string, boolean> = {}
-    thread.messages.forEach((m, idx) => {
-      init[m.id] = idx === thread.messages.length - 1
+    messages.forEach((m, idx) => {
+      init[m.id] = idx === messages.length - 1
     })
     setExpandedIds(init)
     setVoice('colleague')
@@ -94,10 +118,10 @@ export default function ThreadReaderScreen() {
       setDraftText(thread.aiDrafts[nextVoice])
       return
     }
-    if (!isDemoMode && aiConfig.provider !== 'off') {
+    if (!isDemoMode && aiConfig.provider !== 'off' && hydratedThread) {
       setAiBusy(true)
       try {
-        const res = await draftThreadReplyAi(aiConfig, thread, nextVoice)
+        const res = await draftThreadReplyAi(aiConfig, hydratedThread, nextVoice)
         setDraftText(res)
       } catch (err) {
         showToast(err instanceof Error ? err.message : String(err), undefined, 2800)
@@ -108,10 +132,10 @@ export default function ThreadReaderScreen() {
   }
 
   const handleLiveSummarize = async () => {
-    if (aiBusy) return
+    if (aiBusy || !hydratedThread) return
     setAiBusy(true)
     try {
-      const summary = await summarizeThreadAi(aiConfig, thread)
+      const summary = await summarizeThreadAi(aiConfig, hydratedThread)
       setAiSummary(summary)
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err), undefined, 2800)
@@ -267,8 +291,8 @@ export default function ThreadReaderScreen() {
         )}
 
         {/* Collapsible Message Stack */}
-        {thread.messages.map((m, idx) => {
-          const isLatest = idx === thread.messages.length - 1
+        {messages.map((m, idx) => {
+          const isLatest = idx === messages.length - 1
           const isExpanded = expandedIds[m.id] ?? isLatest
 
           if (!isExpanded) {

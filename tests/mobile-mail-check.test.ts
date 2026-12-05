@@ -9,6 +9,10 @@ let gmailInbox: Row[] = []
 const notifications: Row[] = []
 const synced: string[] = []
 const imapAsked: number[][] = []
+const imapBatched: Array<{ action: string; folderPath: string; uids: number[] }> = []
+const gmailThreadMutated: Array<{ action: string; threadId: string }> = []
+const companionMutated: Array<{ action: string; desktopThreadId: string }> = []
+let pendingQueue: Row[] = []
 let gmailRunning = 0
 let gmailOverlapped = false
 
@@ -19,7 +23,11 @@ vi.mock('../apps/mobile/modules/everybox-mail-native/src', () => ({
     imapAsked.push([maxInbox, maxSent])
     return { ok: true, specialFolders: {}, folderStates: {}, messages: [] }
   },
-  applyImapMutation: vi.fn(),
+  applyImapMutation: vi.fn(async () => ({ ok: true })),
+  applyImapMutations: vi.fn(async (_cfg: unknown, action: string, folderPath: string, uids: number[]) => {
+    imapBatched.push({ action, folderPath, uids })
+    return { ok: true }
+  }),
   sendImapMessage: vi.fn()
 }))
 vi.mock('../apps/mobile/src/db/mobileDatabase', () => ({
@@ -33,7 +41,12 @@ vi.mock('../apps/mobile/src/db/mobileDatabase', () => ({
     withTransactionSync: (fn: () => void) => fn()
   }),
   listAccounts: () => accounts,
-  listPendingQueueForAccount: () => [],
+  listPendingQueueForAccount: (accountId: string) =>
+    pendingQueue.filter((q) => q.accountId === accountId),
+  listKnownMessageKeysForAccount: () => [],
+  listKnownImapUidsByFolder: () => ({}),
+  updateImapMessageFlags: () => 0,
+  reconcileInboxThreads: () => 0,
   getActiveMutationGuard: () => null,
   pruneExpiredMutationGuards: () => undefined,
   updateAccountSyncMeta: () => undefined,
@@ -44,12 +57,31 @@ vi.mock('../apps/mobile/src/db/mobileDatabase', () => ({
       storedThreads.push({ id: t.id, account_id: t.accountId, last_message_at: t.lastMessageAt })
     }
   },
-  markQueueItemComplete: vi.fn(),
+  markQueueItemComplete: vi.fn((id: string) => {
+    pendingQueue = pendingQueue.filter((q) => q.id !== id)
+  }),
   markQueueItemRetry: vi.fn()
 }))
-vi.mock('../apps/mobile/src/sync/companionClient', () => ({}))
+vi.mock('../apps/mobile/src/sync/companionClient', () => ({
+  applyCompanionMutation: async (opts: { action: string; desktopThreadId: string }) => {
+    companionMutated.push({ action: opts.action, desktopThreadId: opts.desktopThreadId })
+  },
+  sendCompanionMessage: vi.fn(),
+  syncCompanionAccount: vi.fn(async () => ({
+    messages: [],
+    calendarEvents: [],
+    mailSyncToken: 'tok-1',
+    inboxThreadIds: [],
+    unchanged: true
+  }))
+}))
 vi.mock('../apps/mobile/src/sync/graphDelta', () => ({}))
 vi.mock('../apps/mobile/src/sync/gmailRest', () => ({
+  applyGmailMutation: vi.fn(),
+  applyGmailThreadMutation: async (_accountId: string, action: string, threadId: string) => {
+    gmailThreadMutated.push({ action, threadId })
+  },
+  sendGmailMessage: vi.fn(),
   syncGmailAccount: async (opts: { accountEmail: string }) => {
     synced.push(opts.accountEmail)
     if (gmailRunning > 0) gmailOverlapped = true
@@ -60,7 +92,7 @@ vi.mock('../apps/mobile/src/sync/gmailRest', () => ({
   }
 }))
 
-const { checkMail, syncSingleAccount } = await import('../apps/mobile/src/sync/syncCoordinator')
+const { checkMail, flushAccountQueue, syncSingleAccount } = await import('../apps/mobile/src/sync/syncCoordinator')
 
 const gmail = { id: 'g1', provider: 'gmail', name: 'Work', email: 'me@example.com', isEnabled: true, lastSyncAt: 1 }
 const imap = { id: 'i1', provider: 'imap', name: 'Home', email: 'home@example.org', isEnabled: true, lastSyncAt: 1, imapHost: 'mail.example.org' }
@@ -92,6 +124,10 @@ beforeEach(() => {
   notifications.length = 0
   synced.length = 0
   imapAsked.length = 0
+  imapBatched.length = 0
+  gmailThreadMutated.length = 0
+  companionMutated.length = 0
+  pendingQueue = []
   gmailOverlapped = false
 })
 
@@ -141,5 +177,89 @@ describe('phone mail check', () => {
     synced.length = 0
     await checkMail({ polledOnly: true })
     expect(synced).toEqual(['me@example.com'])
+  })
+
+  it('flushes queued mutations for one account quietly without running a full sync, deduping companion and batching IMAP/Gmail', async () => {
+    const comp = {
+      id: 'c1',
+      provider: 'companion',
+      name: 'Desktop',
+      email: 'desk@example.org',
+      isEnabled: true,
+      imapHost: 'http://192.168.1.5:47832',
+      username: 'desk-acc-1'
+    }
+    const imapWithArchive = {
+      ...imap,
+      specialFoldersJson: JSON.stringify({ inbox: 'INBOX', archive: 'Archive', trash: 'Trash' })
+    }
+    accounts = [gmail, imapWithArchive, comp]
+    pendingQueue = [
+      {
+        id: 'q-gmail',
+        accountId: 'g1',
+        entityType: 'thread',
+        entityId: 'g1::gt-42',
+        action: 'archive',
+        payloadJson: JSON.stringify({
+          threadId: 'g1::gt-42',
+          targets: [{ remoteId: 'm1' }, { remoteId: 'm2' }]
+        }),
+        status: 'pending',
+        attempts: 0,
+        nextRetryAt: 0,
+        createdAt: 1
+      },
+      {
+        id: 'q-comp',
+        accountId: 'c1',
+        entityType: 'thread',
+        entityId: 'c1::dt-9',
+        action: 'archive',
+        payloadJson: JSON.stringify({
+          threadId: 'c1::dt-9',
+          targets: [{ remoteId: 'dt-9' }, { remoteId: 'dt-9' }, { remoteId: 'dt-9' }]
+        }),
+        status: 'pending',
+        attempts: 0,
+        nextRetryAt: 0,
+        createdAt: 2
+      },
+      {
+        id: 'q-imap',
+        accountId: 'i1',
+        entityType: 'thread',
+        entityId: 'i1::t-1',
+        action: 'archive',
+        payloadJson: JSON.stringify({
+          threadId: 'i1::t-1',
+          targets: [
+            { uid: 101, folderPath: 'INBOX' },
+            { uid: 102, folderPath: 'INBOX' }
+          ]
+        }),
+        status: 'pending',
+        attempts: 0,
+        nextRetryAt: 0,
+        createdAt: 3
+      }
+    ]
+
+    const r1 = await flushAccountQueue('g1')
+    expect(r1).toEqual({ flushed: 1, errors: [] })
+    expect(gmailThreadMutated).toEqual([{ action: 'archive', threadId: 'gt-42' }])
+
+    const r2 = await flushAccountQueue('c1')
+    expect(r2).toEqual({ flushed: 1, errors: [] })
+    // 3 message targets on the same companion thread collapse into 1 /mutate call
+    expect(companionMutated).toEqual([{ action: 'archive', desktopThreadId: 'dt-9' }])
+
+    const r3 = await flushAccountQueue('i1')
+    expect(r3).toEqual({ flushed: 1, errors: [] })
+    // 2 UIDs in INBOX collapse into 1 batched IMAP call
+    expect(imapBatched).toEqual([{ action: 'archive', folderPath: 'INBOX', uids: [101, 102] }])
+
+    // None of the mutation flushes triggered a full inbox pull
+    expect(synced).toEqual([])
   })
 })

@@ -158,13 +158,15 @@ internal class ImapSmtpEngine {
   fun syncAccount(
     cfg: ImapAccountConfig,
     maxInboxMessages: Int = 40,
-    maxSentMessages: Int = 15
+    maxSentMessages: Int = 15,
+    knownUidsByFolder: Map<String, Pair<Long, Set<Long>>> = emptyMap()
   ): Map<String, Any?> {
     var store: Store? = null
     try {
       store = openImapStore(cfg)
       val specialFolders = discoverSpecialFolders(store)
       val messagesOut = mutableListOf<Map<String, Any?>>()
+      val flagUpdatesOut = mutableListOf<Map<String, Any?>>()
       val folderStates = mutableMapOf<String, Map<String, Any?>>()
 
       val targets = mutableListOf<Pair<String, Int>>()
@@ -183,24 +185,62 @@ internal class ImapSmtpEngine {
           val uidFolder = folder as? UIDFolder
           val uidValidity = try { uidFolder?.uidValidity ?: 0L } catch (_: Throwable) { 0L }
           var maxUid = 0L
+          val presentUids = mutableListOf<Long>()
+          var truncated = false
+
+          val knownEntry = knownUidsByFolder[folderPath]
+          val cachedUids = if (knownEntry != null && uidValidity != 0L && knownEntry.first == uidValidity) {
+            knownEntry.second
+          } else {
+            emptySet()
+          }
 
           if (total > 0) {
             val start = maxOf(1, total - limit + 1)
+            truncated = start > 1
             val msgs = folder.getMessages(start, total)
             val fp = FetchProfile()
-            fp.add(FetchProfile.Item.ENVELOPE)
             fp.add(FetchProfile.Item.FLAGS)
             fp.add(UIDFolder.FetchProfileItem.UID)
             folder.fetch(msgs, fp)
 
+            val newMsgs = mutableListOf<Pair<Message, Long>>()
             for (msg in msgs.reversed()) {
               try {
                 val uid = try { uidFolder?.getUID(msg) ?: msg.messageNumber.toLong() } catch (_: Throwable) { msg.messageNumber.toLong() }
                 if (uid > maxUid) maxUid = uid
-                val parsed = parseMessage(msg, role, folderPath, uid, cfg.email)
-                messagesOut.add(parsed)
+                presentUids.add(uid)
+                if (uid in cachedUids) {
+                  val flags = msg.flags
+                  flagUpdatesOut.add(
+                    mapOf(
+                      "uid" to uid,
+                      "folderPath" to folderPath,
+                      "folderRole" to role,
+                      "isRead" to flags.contains(Flags.Flag.SEEN),
+                      "isStarred" to flags.contains(Flags.Flag.FLAGGED),
+                      "isReplied" to flags.contains(Flags.Flag.ANSWERED)
+                    )
+                  )
+                } else {
+                  newMsgs.add(msg to uid)
+                }
               } catch (_: Throwable) {
                 // Skip single malformed message rather than aborting whole folder sync
+              }
+            }
+
+            if (newMsgs.isNotEmpty()) {
+              val envFp = FetchProfile()
+              envFp.add(FetchProfile.Item.ENVELOPE)
+              folder.fetch(newMsgs.map { it.first }.toTypedArray(), envFp)
+              for ((msg, uid) in newMsgs) {
+                try {
+                  val parsed = parseMessage(msg, role, folderPath, uid, cfg.email)
+                  messagesOut.add(parsed)
+                } catch (_: Throwable) {
+                  // Skip single malformed message rather than aborting whole folder sync
+                }
               }
             }
           }
@@ -209,7 +249,9 @@ internal class ImapSmtpEngine {
             "role" to role,
             "uidValidity" to uidValidity,
             "lastUid" to maxUid,
-            "messageCount" to total
+            "messageCount" to total,
+            "presentUids" to presentUids,
+            "truncated" to truncated
           )
         } finally {
           if (folder.isOpen) {
@@ -222,7 +264,8 @@ internal class ImapSmtpEngine {
         "ok" to true,
         "specialFolders" to specialFolders,
         "folderStates" to folderStates,
-        "messages" to messagesOut
+        "messages" to messagesOut,
+        "flagUpdates" to flagUpdatesOut
       )
     } finally {
       try { store?.close() } catch (_: Throwable) {}
@@ -235,7 +278,16 @@ internal class ImapSmtpEngine {
     folderPath: String,
     uid: Long,
     targetFolderPath: String?
+  ): Map<String, Any?> = applyMutations(cfg, action, folderPath, listOf(uid), targetFolderPath)
+
+  fun applyMutations(
+    cfg: ImapAccountConfig,
+    action: String,
+    folderPath: String,
+    uids: List<Long>,
+    targetFolderPath: String?
   ): Map<String, Any?> {
+    if (uids.isEmpty()) return mapOf("ok" to true, "skipped" to true)
     var store: Store? = null
     var folder: Folder? = null
     try {
@@ -247,14 +299,16 @@ internal class ImapSmtpEngine {
       folder.open(Folder.READ_WRITE)
       val uidFolder = folder as? UIDFolder
         ?: return mapOf("ok" to false, "error" to "Folder does not support UIDs")
-      val msg = uidFolder.getMessageByUID(uid)
-        ?: return mapOf("ok" to true, "skipped" to true)
+      val msgs = uids.distinct().mapNotNull { uidFolder.getMessageByUID(it) }.toTypedArray()
+      if (msgs.isEmpty()) {
+        return mapOf("ok" to true, "skipped" to true)
+      }
 
       when (action) {
-        "read" -> msg.setFlag(Flags.Flag.SEEN, true)
-        "unread" -> msg.setFlag(Flags.Flag.SEEN, false)
-        "star" -> msg.setFlag(Flags.Flag.FLAGGED, true)
-        "unstar" -> msg.setFlag(Flags.Flag.FLAGGED, false)
+        "read" -> folder.setFlags(msgs, Flags(Flags.Flag.SEEN), true)
+        "unread" -> folder.setFlags(msgs, Flags(Flags.Flag.SEEN), false)
+        "star" -> folder.setFlags(msgs, Flags(Flags.Flag.FLAGGED), true)
+        "unstar" -> folder.setFlags(msgs, Flags(Flags.Flag.FLAGGED), false)
         "archive", "trash" -> {
           // Never flag or expunge anything unless the message has a real folder to go to
           val destPath = targetFolderPath?.takeIf { it.isNotBlank() && it != folderPath }
@@ -266,18 +320,18 @@ internal class ImapSmtpEngine {
           val imapStore = store as IMAPStore
           val imapFolder = folder as IMAPFolder
           if (imapStore.hasCapability("MOVE")) {
-            imapFolder.moveMessages(arrayOf(msg), dest)
+            imapFolder.moveMessages(msgs, dest)
           } else {
-            imapFolder.copyMessages(arrayOf(msg), dest)
-            msg.setFlag(Flags.Flag.DELETED, true)
-            // UID EXPUNGE removes only this message; without UIDPLUS it stays flagged rather than
+            imapFolder.copyMessages(msgs, dest)
+            folder.setFlags(msgs, Flags(Flags.Flag.DELETED), true)
+            // UID EXPUNGE removes only these messages; without UIDPLUS they stay flagged rather than
             // expunging other messages in the folder
-            if (imapStore.hasCapability("UIDPLUS")) imapFolder.expunge(arrayOf(msg))
+            if (imapStore.hasCapability("UIDPLUS")) imapFolder.expunge(msgs)
           }
         }
         "delete" -> {
-          msg.setFlag(Flags.Flag.DELETED, true)
-          if ((store as IMAPStore).hasCapability("UIDPLUS")) (folder as IMAPFolder).expunge(arrayOf(msg))
+          folder.setFlags(msgs, Flags(Flags.Flag.DELETED), true)
+          if ((store as IMAPStore).hasCapability("UIDPLUS")) (folder as IMAPFolder).expunge(msgs)
         }
         else -> return mapOf("ok" to false, "error" to "Unsupported action: $action")
       }

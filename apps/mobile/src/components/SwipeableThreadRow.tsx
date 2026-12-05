@@ -1,11 +1,13 @@
-import React, { useState } from 'react'
+import React, { useMemo, useRef, useState } from 'react'
 import { Dimensions, Pressable, StyleSheet, Text, View } from 'react-native'
 import { Gesture, GestureDetector } from 'react-native-gesture-handler'
 import Animated, {
+  Easing,
   runOnJS,
   useAnimatedStyle,
   useSharedValue,
-  withSpring
+  withSpring,
+  withTiming
 } from 'react-native-reanimated'
 import { LinearGradient } from 'expo-linear-gradient'
 import * as Clipboard from 'expo-clipboard'
@@ -21,8 +23,9 @@ import {
 import type { MobileThreadItem } from '../data/demoData'
 import { AccountBadge } from './AccountBadge'
 
-const SWIPE_THRESHOLD = 92
+const SWIPE_THRESHOLD = 84
 const EDGE_EXCLUSION_DP = MOBILE_LAYOUT_TOKENS.swipeEdgeExclusionRecDp // 36dp
+const SCREEN_WIDTH = Dimensions.get('window').width
 
 interface SwipeableThreadRowProps {
   thread: MobileThreadItem
@@ -34,7 +37,7 @@ interface SwipeableThreadRowProps {
   onTrash: (threadId: string) => void
 }
 
-export const SwipeableThreadRow: React.FC<SwipeableThreadRowProps> = ({
+export const SwipeableThreadRow: React.FC<SwipeableThreadRowProps> = React.memo(({
   thread,
   themeId,
   rowStyle,
@@ -47,9 +50,22 @@ export const SwipeableThreadRow: React.FC<SwipeableThreadRowProps> = ({
   const [copiedCode, setCopiedCode] = useState(false)
 
   const translateX = useSharedValue(0)
+  const rowOpacity = useSharedValue(1)
   const allowSwipe = useSharedValue(false)
   const didHaptic = useSharedValue(false)
-  const screenWidth = Dimensions.get('window').width
+  const didCommit = useSharedValue(false)
+
+  // Reset shared animation values immediately when FlashList recycles this row for a different thread
+  const lastThreadIdRef = useRef(thread.id)
+  if (lastThreadIdRef.current !== thread.id) {
+    lastThreadIdRef.current = thread.id
+    translateX.value = 0
+    rowOpacity.value = 1
+    didCommit.value = false
+  }
+
+  const callbacksRef = useRef({ threadId: thread.id, onArchive, onTrash })
+  callbacksRef.current = { threadId: thread.id, onArchive, onTrash }
 
   const triggerThresholdHaptic = () => {
     void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium)
@@ -57,53 +73,78 @@ export const SwipeableThreadRow: React.FC<SwipeableThreadRowProps> = ({
 
   const handleArchive = () => {
     void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success)
-    onArchive(thread.id)
+    callbacksRef.current.onArchive(callbacksRef.current.threadId)
   }
 
   const handleTrash = () => {
     void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning)
-    onTrash(thread.id)
+    callbacksRef.current.onTrash(callbacksRef.current.threadId)
   }
 
-  const pan = Gesture.Pan()
-    .activeOffsetX([-20, 20])
-    .failOffsetY([-12, 12])
-    .onBegin((e) => {
-      // Strictly ignore touches inside outer 36dp edges so Android Predictive Back always wins
-      const insideSafeZone =
-        e.absoluteX >= EDGE_EXCLUSION_DP && e.absoluteX <= screenWidth - EDGE_EXCLUSION_DP
-      allowSwipe.value = insideSafeZone
-      didHaptic.value = false
-    })
-    .onUpdate((e) => {
-      if (!allowSwipe.value) return
-      const clamped = Math.max(-140, Math.min(140, e.translationX))
-      translateX.value = clamped
-      if (Math.abs(clamped) >= SWIPE_THRESHOLD && !didHaptic.value) {
-        didHaptic.value = true
-        runOnJS(triggerThresholdHaptic)()
-      } else if (Math.abs(clamped) < SWIPE_THRESHOLD && didHaptic.value) {
-        didHaptic.value = false
-      }
-    })
-    .onEnd(() => {
-      if (!allowSwipe.value) {
-        translateX.value = withSpring(0)
-        return
-      }
-      if (translateX.value >= SWIPE_THRESHOLD) {
-        translateX.value = withSpring(0)
-        runOnJS(handleArchive)()
-      } else if (translateX.value <= -SWIPE_THRESHOLD) {
-        translateX.value = withSpring(0)
-        runOnJS(handleTrash)()
-      } else {
-        translateX.value = withSpring(0, { damping: 20, stiffness: 260 })
-      }
-    })
+  const pan = useMemo(
+    () =>
+      Gesture.Pan()
+        .activeOffsetX([-18, 18])
+        .failOffsetY([-12, 12])
+        .onBegin((e) => {
+          if (didCommit.value) return
+          // Strictly ignore touches inside outer 36dp edges so Android Predictive Back always wins
+          const insideSafeZone =
+            e.absoluteX >= EDGE_EXCLUSION_DP && e.absoluteX <= SCREEN_WIDTH - EDGE_EXCLUSION_DP
+          allowSwipe.value = insideSafeZone
+          didHaptic.value = false
+        })
+        .onUpdate((e) => {
+          if (!allowSwipe.value || didCommit.value) return
+          const clamped = Math.max(-180, Math.min(180, e.translationX))
+          translateX.value = clamped
+          if (Math.abs(clamped) >= SWIPE_THRESHOLD && !didHaptic.value) {
+            didHaptic.value = true
+            runOnJS(triggerThresholdHaptic)()
+          } else if (Math.abs(clamped) < SWIPE_THRESHOLD && didHaptic.value) {
+            didHaptic.value = false
+          }
+        })
+        .onEnd(() => {
+          if (!allowSwipe.value || didCommit.value) {
+            if (!didCommit.value) translateX.value = withSpring(0)
+            return
+          }
+          if (translateX.value >= SWIPE_THRESHOLD) {
+            didCommit.value = true
+            rowOpacity.value = withTiming(0, { duration: 140 })
+            translateX.value = withTiming(
+              SCREEN_WIDTH,
+              { duration: 140, easing: Easing.out(Easing.cubic) },
+              (finished) => {
+                if (finished) runOnJS(handleArchive)()
+              }
+            )
+          } else if (translateX.value <= -SWIPE_THRESHOLD) {
+            didCommit.value = true
+            rowOpacity.value = withTiming(0, { duration: 140 })
+            translateX.value = withTiming(
+              -SCREEN_WIDTH,
+              { duration: 140, easing: Easing.out(Easing.cubic) },
+              (finished) => {
+                if (finished) runOnJS(handleTrash)()
+              }
+            )
+          } else {
+            translateX.value = withSpring(0, { damping: 22, stiffness: 280 })
+          }
+        })
+        .onFinalize(() => {
+          if (!didCommit.value && translateX.value !== 0) {
+            translateX.value = withSpring(0, { damping: 22, stiffness: 280 })
+          }
+        }),
+    []
+  )
 
   const rowAnimatedStyle = useAnimatedStyle(() => ({
-    transform: [{ translateX: translateX.value }]
+    transform: [{ translateX: translateX.value }],
+    opacity: rowOpacity.value
   }))
 
   const rightActionStyle = useAnimatedStyle(() => ({
@@ -318,7 +359,7 @@ export const SwipeableThreadRow: React.FC<SwipeableThreadRowProps> = ({
       </GestureDetector>
     </View>
   )
-}
+})
 
 const styles = StyleSheet.create({
   outerWrap: {

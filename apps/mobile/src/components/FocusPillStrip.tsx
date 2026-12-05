@@ -1,4 +1,4 @@
-import React from 'react'
+import React, { useMemo } from 'react'
 import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native'
 import { useRouter } from 'expo-router'
 import * as Haptics from 'expo-haptics'
@@ -11,7 +11,7 @@ interface FocusPillStripProps {
   showUnreadCounts?: boolean
 }
 
-export const FocusPillStrip: React.FC<FocusPillStripProps> = ({ showUnreadCounts = true }) => {
+export const FocusPillStrip: React.FC<FocusPillStripProps> = React.memo(({ showUnreadCounts = true }) => {
   const router = useRouter()
   const themeId = useMobileStore((s) => s.themeId)
   const accounts = useMobileStore((s) => s.accounts)
@@ -20,8 +20,17 @@ export const FocusPillStrip: React.FC<FocusPillStripProps> = ({ showUnreadCounts
   const selectFocusAccount = useMobileStore((s) => s.selectFocusAccount)
 
   const theme = getThemeTokens(themeId)
-  const inboxThreads = threads.filter((t) => t.folderRole === 'inbox')
-  const totalUnread = inboxThreads.filter((t) => !t.isRead).length
+  const { totalUnread, unreadByAccount } = useMemo(() => {
+    let total = 0
+    const byAcc = new Map<string, number>()
+    for (const t of threads) {
+      if (t.folderRole === 'inbox' && !t.isRead) {
+        total += 1
+        byAcc.set(t.accountId, (byAcc.get(t.accountId) ?? 0) + 1)
+      }
+    }
+    return { totalUnread: total, unreadByAccount: byAcc }
+  }, [threads])
 
   const handlePress = (id: string | 'all') => {
     void Haptics.selectionAsync()
@@ -81,7 +90,7 @@ export const FocusPillStrip: React.FC<FocusPillStripProps> = ({ showUnreadCounts
         </Pressable>
 
         {accounts.map((acc) => {
-          const unread = inboxThreads.filter((t) => t.accountId === acc.id && !t.isRead).length
+          const unread = unreadByAccount.get(acc.id) ?? 0
           const active = focusAccountId === acc.id
           return (
             <Pressable
@@ -152,7 +161,7 @@ export const FocusPillStrip: React.FC<FocusPillStripProps> = ({ showUnreadCounts
       </ScrollView>
     </View>
   )
-}
+})
 
 const styles = StyleSheet.create({
   wrapper: {

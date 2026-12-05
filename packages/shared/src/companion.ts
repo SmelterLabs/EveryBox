@@ -43,26 +43,37 @@ export const COMPANION_CLOCK_SLACK_MS = 5 * 60_000
 const PAIRING_LINK_PREFIX = 'everybox://pair-desktop?'
 
 const B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_'
+const B64_DEC = new Int8Array(128).fill(-1)
+for (let i = 0; i < B64.length; i++) B64_DEC[B64.charCodeAt(i)] = i
 
 function toBase64Url(bytes: Uint8Array): string {
-  let out = ''
+  const chunks: string[] = []
+  let chunk = ''
   for (let i = 0; i < bytes.length; i += 3) {
     const n = (bytes[i] << 16) | ((bytes[i + 1] ?? 0) << 8) | (bytes[i + 2] ?? 0)
-    out += B64[(n >> 18) & 63] + B64[(n >> 12) & 63]
-    if (i + 1 < bytes.length) out += B64[(n >> 6) & 63]
-    if (i + 2 < bytes.length) out += B64[n & 63]
+    chunk += B64[(n >> 18) & 63] + B64[(n >> 12) & 63]
+    if (i + 1 < bytes.length) chunk += B64[(n >> 6) & 63]
+    if (i + 2 < bytes.length) chunk += B64[n & 63]
+    if (chunk.length >= 4096) {
+      chunks.push(chunk)
+      chunk = ''
+    }
   }
-  return out
+  if (chunk) chunks.push(chunk)
+  return chunks.join('')
 }
 
 function fromBase64Url(text: string): Uint8Array | null {
-  if (!/^[A-Za-z0-9_-]*$/.test(text) || text.length % 4 === 1) return null
+  if (text.length % 4 === 1) return null
   const out = new Uint8Array(Math.floor((text.length * 3) / 4))
   let bits = 0
   let value = 0
   let o = 0
   for (let i = 0; i < text.length; i++) {
-    value = (value << 6) | B64.indexOf(text[i])
+    const code = text.charCodeAt(i)
+    const digit = code < 128 ? B64_DEC[code] : -1
+    if (digit < 0) return null
+    value = (value << 6) | digit
     bits += 6
     if (bits >= 8) {
       bits -= 8

@@ -9,7 +9,9 @@ import { watchInboxesWhileOpen } from '../modules/everybox-mail-native/src'
 import { checkMailQuietly, useMobileStore } from '../src/store/useMobileStore'
 
 // While the app is on screen, accounts without a server announcement are asked for new mail this often
-const OPEN_APP_CHECK_MS = 15_000
+const OPEN_APP_CHECK_MS = 45_000
+// Avoid hammering servers when briefly switching apps (e.g., copying a 2FA code)
+const RESUME_DEBOUNCE_MS = 25_000
 
 export default function RootLayout() {
   const themeId = useMobileStore((s) => s.themeId)
@@ -21,11 +23,12 @@ export default function RootLayout() {
   }, [initApp])
 
   // On screen: IMAP servers announce new mail over an open connection, the other accounts are asked on a
-  // short timer, and coming back to the app checks everything at once. Off screen all of that stops.
+  // calm timer, and coming back after being away checks everything at once. Off screen all of that stops.
   useEffect(() => {
     let timer: ReturnType<typeof setInterval> | undefined
     let wasActive = false
     let checking = false
+    let lastCheckedAt = Date.now()
     const follow = (status: AppStateStatus): void => {
       const active = status === 'active'
       if (active === wasActive) return
@@ -33,12 +36,17 @@ export default function RootLayout() {
       void watchInboxesWhileOpen(active)
       clearInterval(timer)
       if (!active) return
-      // initApp runs its own first sync, so the first time on screen needs no extra check
-      if (useMobileStore.getState().initialized) void checkMailQuietly({})
+      // initApp runs its own first sync, so the first time on screen (or a quick app switch) needs no extra check
+      const now = Date.now()
+      if (useMobileStore.getState().initialized && now - lastCheckedAt >= RESUME_DEBOUNCE_MS) {
+        lastCheckedAt = now
+        void checkMailQuietly({})
+      }
       timer = setInterval(() => {
         // A slow server must not let checks pile up behind each other
         if (checking) return
         checking = true
+        lastCheckedAt = Date.now()
         void checkMailQuietly({ polledOnly: true }).finally(() => {
           checking = false
         })
