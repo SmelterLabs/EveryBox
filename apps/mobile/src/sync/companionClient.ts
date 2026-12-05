@@ -56,7 +56,7 @@ async function callBridge(
     const base = ordered[i]
     const envelope = sealCompanionRequest(secret, deviceId, path, body, Date.now(), getRandomBytes)
     const controller = new AbortController()
-    const timer = setTimeout(() => controller.abort(), i === ordered.length - 1 ? 15_000 : 4_500)
+    const timer = setTimeout(() => controller.abort(), i === ordered.length - 1 ? 15_000 : 2_500)
     const raw = await fetch(`${base}/api/companion`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -179,16 +179,31 @@ export async function syncCompanionAccount(opts: {
   baseUrl: string
   desktopAccountId: string
   limit?: number
+  mailSyncToken?: string | null
+  knownMessageIds?: string[]
+  includeCalendar?: boolean
 }): Promise<{
   messages: GmailNormalizedMessage[]
   calendarEvents: StoredCalendarEventRow[]
+  mailSyncToken: string | null
+  inboxThreadIds: string[] | null
+  unchanged: boolean
 }> {
   const creds = await loadCredentials(opts.mobileAccountId)
-  const data = (await callBridge(opts.baseUrl, creds.key, creds.deviceId, '/sync', {
+  const reqBody: Record<string, unknown> = {
     accountId: opts.desktopAccountId,
-    limit: opts.limit ?? 40
-  })) as {
+    limit: opts.limit ?? 40,
+    includeCalendar: opts.includeCalendar !== false
+  }
+  if (opts.mailSyncToken) reqBody.mailSyncToken = opts.mailSyncToken
+  if (opts.knownMessageIds && opts.knownMessageIds.length > 0) {
+    reqBody.knownMessageIds = opts.knownMessageIds.slice(0, 1000)
+  }
+  const data = (await callBridge(opts.baseUrl, creds.key, creds.deviceId, '/sync', reqBody)) as {
     ok: boolean
+    unchanged?: boolean
+    mailSyncToken?: string
+    inboxThreadIds?: string[]
     threads?: Array<{
       id: string
       subject: string
@@ -208,6 +223,7 @@ export async function syncCompanionAccount(opts: {
         snippet: string
         bodyText: string
         bodyHtml: string
+        bodyOmitted?: boolean
         sentAt: number
         isRead: boolean
         isStarred: boolean
@@ -243,6 +259,7 @@ export async function syncCompanionAccount(opts: {
           ? `to ${m.to.map((addr) => addr.name || addr.email).join(', ')}`
           : 'to you'
       messages.push({
+        localId: m.id,
         remoteId: t.id, // store Desktop threadId so mutations relay directly to Desktop
         threadId: t.id,
         folderRole,
@@ -252,8 +269,9 @@ export async function syncCompanionAccount(opts: {
         toLabel,
         subject: m.subject || t.subject || '(No subject)',
         snippet: m.snippet || t.snippet || '',
-        bodyText: m.bodyText || m.snippet || '',
-        bodyHtml: m.bodyHtml || '',
+        bodyText: m.bodyOmitted ? '' : m.bodyText || m.snippet || '',
+        bodyHtml: m.bodyOmitted ? '' : m.bodyHtml || '',
+        bodyOmitted: Boolean(m.bodyOmitted),
         sentAt: m.sentAt || Date.now(),
         isRead: t.isRead,
         isStarred: t.isStarred,
@@ -281,7 +299,19 @@ export async function syncCompanionAccount(opts: {
     source: 'local'
   }))
 
-  return { messages, calendarEvents }
+  const inboxThreadIds = Array.isArray(data.inboxThreadIds)
+    ? data.inboxThreadIds
+    : data.threads
+      ? data.threads.filter((t) => t.folderRole !== 'archive' && t.folderRole !== 'trash' && t.folderRole !== 'junk').map((t) => t.id)
+      : null
+
+  return {
+    messages,
+    calendarEvents,
+    mailSyncToken: typeof data.mailSyncToken === 'string' ? data.mailSyncToken : null,
+    inboxThreadIds,
+    unchanged: Boolean(data.unchanged)
+  }
 }
 
 export async function applyCompanionMutation(opts: {

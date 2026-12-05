@@ -1,6 +1,6 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'http'
 import { networkInterfaces, hostname } from 'os'
-import { randomBytes } from 'crypto'
+import { createHash, randomBytes } from 'crypto'
 import type { GlassmailDB } from '../db/database'
 import type { SecretStore } from '../security/secrets'
 import type { SyncManager } from '../mail/sync-manager'
@@ -406,6 +406,13 @@ export class CompanionBridge {
     if (path === '/sync') {
       const accountId = typeof body.accountId === 'string' ? body.accountId.trim() : ''
       const limit = Math.min(80, Math.max(10, Number(body.limit) || 40))
+      const includeCalendar = body.includeCalendar !== false
+      const clientMailSyncToken = typeof body.mailSyncToken === 'string' ? body.mailSyncToken : ''
+      const knownIds = new Set<string>(
+        Array.isArray(body.knownMessageIds)
+          ? body.knownMessageIds.slice(0, 1000).filter((v): v is string => typeof v === 'string' && v.length > 0)
+          : []
+      )
       if (!accountId || !this.isSharedAccount(accountId)) {
         return { status: 400, body: { ok: false, error: 'Unknown account' } }
       }
@@ -414,70 +421,110 @@ export class CompanionBridge {
         mailbox: 'inbox',
         limit
       })
-
-      const hydratedThreads = threads.map((t) => {
-        const detail = this.db.getThreadDetail(t.id)
-        return {
-          id: t.id,
-          subject: t.subject,
-          snippet: t.snippet,
-          latestFrom: t.latestFrom,
-          lastMessageAt: t.lastMessageAt,
-          messageCount: t.messageCount,
-          isRead: t.isRead,
-          isStarred: t.isStarred,
-          isReplied: (detail?.messages || []).some((m) => m.isSent),
-          hasAttachments: t.hasAttachments,
-          category: t.category,
-          folderRole: t.folderRole,
-          signInCode: t.signInCode,
-          messages: (detail?.messages || []).map((m) => ({
-            id: m.id,
-            remoteId: m.remoteId,
-            messageIdHeader: m.messageIdHeader || m.id,
-            fromName: m.from?.name || m.from?.email || 'Unknown',
-            fromEmail: m.from?.email || '',
-            to: m.to || [],
-            subject: m.subject,
-            snippet: m.snippet,
-            bodyText: m.bodyText || '',
-            bodyHtml: m.bodyHtml || '',
-            sentAt: m.date,
-            isRead: m.isRead,
-            isStarred: m.isStarred,
-            isSelf: m.isSent,
-            attachments: (m.attachments || []).map((a) => ({
-              filename: a.filename,
-              contentType: a.mimeType || 'application/octet-stream',
-              size: a.size || 0
-            }))
-          }))
-        }
-      })
-
       const now = Date.now()
-      const events = this.db
-        .listCalendarEvents(now - 7 * 86_400_000, now + 35 * 86_400_000, [accountId])
-        .map((ev) => ({
-          id: ev.id,
-          calendarId: ev.calendarId,
-          calendarName: ev.calendarName,
-          remoteId: ev.remoteId,
-          title: ev.title,
-          description: ev.description || '',
-          location: ev.location || '',
-          startAt: ev.startAt,
-          endAt: ev.endAt,
-          allDay: ev.allDay,
-          meetingUrl: ev.meetingUrl,
-          attendees: ev.attendees || []
-        }))
+      const inboxThreadIds = threads.map((t) => t.id)
+      const mailSyncToken = createHash('sha256')
+        .update(
+          threads
+            .map(
+              (t) =>
+                `${t.id}|${t.folderRole}|${t.isRead ? 1 : 0}|${t.isStarred ? 1 : 0}|${t.messageCount}|${t.lastMessageAt}`
+            )
+            .join('\n')
+        )
+        .digest('hex')
+        .slice(0, 24)
+
+      if (clientMailSyncToken && clientMailSyncToken === mailSyncToken && !includeCalendar) {
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            syncedAt: now,
+            unchanged: true,
+            mailSyncToken,
+            inboxThreadIds,
+            threads: [],
+            calendarEvents: []
+          }
+        }
+      }
+
+      const mailUnchanged = Boolean(clientMailSyncToken && clientMailSyncToken === mailSyncToken)
+      const hydratedThreads = mailUnchanged
+        ? []
+        : threads.map((t) => {
+            const detail = this.db.getThreadDetail(t.id)
+            return {
+              id: t.id,
+              subject: t.subject,
+              snippet: t.snippet,
+              latestFrom: t.latestFrom,
+              lastMessageAt: t.lastMessageAt,
+              messageCount: t.messageCount,
+              isRead: t.isRead,
+              isStarred: t.isStarred,
+              isReplied: (detail?.messages || []).some((m) => m.isSent),
+              hasAttachments: t.hasAttachments,
+              category: t.category,
+              folderRole: t.folderRole,
+              signInCode: t.signInCode,
+              messages: (detail?.messages || []).map((m) => {
+                const msgHeaderId = m.messageIdHeader || m.id
+                const bodyOmitted = knownIds.size > 0 && (knownIds.has(m.id) || knownIds.has(msgHeaderId))
+                return {
+                  id: m.id,
+                  remoteId: m.remoteId,
+                  messageIdHeader: msgHeaderId,
+                  fromName: m.from?.name || m.from?.email || 'Unknown',
+                  fromEmail: m.from?.email || '',
+                  to: m.to || [],
+                  subject: m.subject,
+                  snippet: m.snippet,
+                  bodyText: bodyOmitted ? '' : m.bodyText || '',
+                  bodyHtml: bodyOmitted ? '' : m.bodyHtml || '',
+                  bodyOmitted,
+                  sentAt: m.date,
+                  isRead: m.isRead,
+                  isStarred: m.isStarred,
+                  isSelf: m.isSent,
+                  attachments: (m.attachments || []).map((a) => ({
+                    filename: a.filename,
+                    contentType: a.mimeType || 'application/octet-stream',
+                    size: a.size || 0
+                  }))
+                }
+              })
+            }
+          })
+
+      const events = includeCalendar
+        ? this.db
+            .listCalendarEvents(now - 7 * 86_400_000, now + 35 * 86_400_000, [accountId])
+            .map((ev) => ({
+              id: ev.id,
+              calendarId: ev.calendarId,
+              calendarName: ev.calendarName,
+              remoteId: ev.remoteId,
+              title: ev.title,
+              description: ev.description || '',
+              location: ev.location || '',
+              startAt: ev.startAt,
+              endAt: ev.endAt,
+              allDay: ev.allDay,
+              meetingUrl: ev.meetingUrl,
+              attendees: ev.attendees || []
+            }))
+        : []
 
       return {
         status: 200,
         body: {
           ok: true,
           syncedAt: now,
+          unchanged: mailUnchanged && events.length === 0,
+          mailSyncToken,
+          inboxThreadIds,
           threads: hydratedThreads,
           calendarEvents: events
         }

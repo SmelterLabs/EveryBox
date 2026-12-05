@@ -37,6 +37,7 @@ import {
   enqueueSendEmail,
   enqueueThreadMutation,
   getKvSetting,
+  getLatestExternalSenderEmail,
   listAccounts,
   listCalendarFeeds,
   loadCalendarEventsForUi,
@@ -64,6 +65,7 @@ import {
 } from '../ai/mobileAi'
 import {
   checkMail,
+  flushAccountQueue,
   secretKeyForAccount,
   syncAllAccounts,
   syncSingleAccount
@@ -119,6 +121,7 @@ interface MobileAppState {
 
   initApp: () => Promise<void>
   reloadFromDb: () => void
+  reloadThreadsFromDb: () => void
   enterDemoMode: () => void
   exitDemoMode: () => void
   setThemeId: (id: ThemeId) => void
@@ -174,15 +177,40 @@ interface MobileAppState {
 let toastSeq = 1
 let toastTimeout: ReturnType<typeof setTimeout> | null = null
 const pendingFlushTimers = new Map<string, ReturnType<typeof setTimeout>>()
+const pendingFlushFns = new Map<string, () => void>()
+let activeUndoFlushKey: string | null = null
+let lastWorkManagerSig: string | null = null
+let lastCalendarSyncAt = 0
+const CALENDAR_SYNC_COOLDOWN_MS = 5 * 60_000
+const UNDO_TRIAGE_MS = 3500
 
 function scheduleBackgroundFlush(key: string, delayMs: number, fn: () => void): void {
   const existing = pendingFlushTimers.get(key)
   if (existing) clearTimeout(existing)
+  pendingFlushFns.set(key, fn)
   const timer = setTimeout(() => {
     pendingFlushTimers.delete(key)
+    pendingFlushFns.delete(key)
+    if (activeUndoFlushKey === key) activeUndoFlushKey = null
     fn()
   }, delayMs)
   pendingFlushTimers.set(key, timer)
+}
+
+function flushScheduledNow(key: string): void {
+  const timer = pendingFlushTimers.get(key)
+  const fn = pendingFlushFns.get(key)
+  if (timer) clearTimeout(timer)
+  pendingFlushTimers.delete(key)
+  pendingFlushFns.delete(key)
+  if (activeUndoFlushKey === key) activeUndoFlushKey = null
+  if (fn) fn()
+}
+
+function flushSupersededUndo(): void {
+  if (activeUndoFlushKey) {
+    flushScheduledNow(activeUndoFlushKey)
+  }
 }
 
 function cancelBackgroundFlush(key: string): void {
@@ -191,6 +219,8 @@ function cancelBackgroundFlush(key: string): void {
     clearTimeout(existing)
     pendingFlushTimers.delete(key)
   }
+  pendingFlushFns.delete(key)
+  if (activeUndoFlushKey === key) activeUndoFlushKey = null
 }
 
 function syncWorkManagerSchedule(enabled: boolean, accounts: StoredAccount[]): void {
@@ -210,7 +240,11 @@ function syncWorkManagerSchedule(enabled: boolean, accounts: StoredAccount[]): v
     }))
   // The schedule covers every account type; the IMAP list is what the native Inbox watcher connects to
   const checking = enabled && accounts.some((a) => a.isEnabled)
-  void configureBackgroundSync(checking, 15, JSON.stringify(imapPayload))
+  const payloadJson = JSON.stringify(imapPayload)
+  const sig = `${checking ? 1 : 0}|${payloadJson}`
+  if (sig === lastWorkManagerSig) return
+  lastWorkManagerSig = sig
+  void configureBackgroundSync(checking, 15, payloadJson)
   // Asked once per run, the first time there is an account to notify about (so also right after the first
   // account is connected)
   if (checking && !askedToShowNotifications) {
@@ -228,18 +262,21 @@ function askToShowNotifications(): void {
 
 /**
  * The mail check with no toast, run by the open-app timer, a server announcement and the background
- * schedule (the "EveryBoxMailCheck" task in index.js). The screen is refreshed only when mail came in.
+ * schedule (the "EveryBoxMailCheck" task in index.js). The screen is refreshed only when mail changed.
  */
 export async function checkMailQuietly(opts: {
   accountId?: string
   polledOnly?: boolean
+  forceFull?: boolean
   /** Set when the native side started the check and waits to hear that it is over */
   checkId?: number
 }): Promise<void> {
   try {
     const synced = await checkMail(opts)
     const state = useMobileStore.getState()
-    if (synced > 0 && state.initialized && !state.isDemoMode) state.reloadFromDb()
+    if (synced > 0 && state.initialized && !state.isDemoMode) {
+      state.reloadThreadsFromDb()
+    }
   } finally {
     if (opts.checkId) mailCheckFinished(opts.checkId)
   }
@@ -302,7 +339,17 @@ export const useMobileStore = create<MobileAppState>((set, get) => ({
           calendarEvents: storedEvents,
           calendarFeeds: feeds
         })
-        void get().triggerSync()
+        // Quiet initial sync so launching the app never flashes a spinner or "Synced" toast
+        void checkMailQuietly({ forceFull: true })
+        void syncAllCalendars()
+          .then((n) => {
+            lastCalendarSyncAt = Date.now()
+            if (n > 0 && !get().isDemoMode) {
+              const accs = listAccounts()
+              set({ calendarEvents: loadCalendarEventsForUi(accs) })
+            }
+          })
+          .catch(() => {})
       } else {
         set({
           initialized: true,
@@ -342,6 +389,27 @@ export const useMobileStore = create<MobileAppState>((set, get) => ({
       threads: [],
       calendarEvents: []
     })
+  },
+
+  reloadThreadsFromDb: () => {
+    try {
+      const storedAccounts = listAccounts()
+      if (storedAccounts.length > 0) {
+        const storedThreads = loadThreadsForUi(storedAccounts)
+        set((state) => ({
+          isDemoMode: false,
+          accounts: storedAccounts,
+          threads: storedThreads,
+          focusAccountId:
+            state.focusAccountId === 'all' ||
+            storedAccounts.some((a) => a.id === state.focusAccountId)
+              ? state.focusAccountId
+              : 'all'
+        }))
+      }
+    } catch {
+      // Ignore DB reload errors
+    }
   },
 
   reloadFromDb: () => {
@@ -691,8 +759,9 @@ export const useMobileStore = create<MobileAppState>((set, get) => ({
         threadId,
         action: isRead ? 'read' : 'unread'
       })
-      scheduleBackgroundFlush(`read:${threadId}`, 1500, () => {
-        void get().triggerSync()
+      // Flush only this account's queue quietly — never trigger a full multi-account sync
+      scheduleBackgroundFlush(`read:${threadId}`, 300, () => {
+        void flushAccountQueue(prev.accountId)
       })
     }
   },
@@ -712,8 +781,8 @@ export const useMobileStore = create<MobileAppState>((set, get) => ({
         threadId,
         action: nextStarred ? 'star' : 'unstar'
       })
-      scheduleBackgroundFlush(`star:${threadId}`, 1500, () => {
-        void get().triggerSync()
+      scheduleBackgroundFlush(`star:${threadId}`, 300, () => {
+        void flushAccountQueue(prev.accountId)
       })
     }
   },
@@ -735,11 +804,9 @@ export const useMobileStore = create<MobileAppState>((set, get) => ({
         threadId,
         action: 'archive'
       })
-      scheduleBackgroundFlush(`mut:${queueId}`, 5200, () => {
-        void get().triggerSync()
-      })
     }
 
+    // Showing the new toast immediately flushes any previous superseded undo action
     get().showToast(
       `Archived "${prev.subject.slice(0, 26)}${prev.subject.length > 26 ? '…' : ''}"`,
       () => {
@@ -753,8 +820,16 @@ export const useMobileStore = create<MobileAppState>((set, get) => ({
           )
         }))
       },
-      5000
+      UNDO_TRIAGE_MS
     )
+
+    if (queueId) {
+      const flushKey = `mut:${queueId}`
+      activeUndoFlushKey = flushKey
+      scheduleBackgroundFlush(flushKey, UNDO_TRIAGE_MS + 100, () => {
+        void flushAccountQueue(prev.accountId)
+      })
+    }
   },
 
   trashThread: (threadId) => {
@@ -772,9 +847,6 @@ export const useMobileStore = create<MobileAppState>((set, get) => ({
         threadId,
         action: 'trash'
       })
-      scheduleBackgroundFlush(`mut:${queueId}`, 5200, () => {
-        void get().triggerSync()
-      })
     }
 
     get().showToast(
@@ -790,8 +862,16 @@ export const useMobileStore = create<MobileAppState>((set, get) => ({
           )
         }))
       },
-      5000
+      UNDO_TRIAGE_MS
     )
+
+    if (queueId) {
+      const flushKey = `mut:${queueId}`
+      activeUndoFlushKey = flushKey
+      scheduleBackgroundFlush(flushKey, UNDO_TRIAGE_MS + 100, () => {
+        void flushAccountQueue(prev.accountId)
+      })
+    }
   },
 
   sendReplyWithUndo: (threadId, recipientName, body) => {
@@ -802,6 +882,10 @@ export const useMobileStore = create<MobileAppState>((set, get) => ({
     const newMsgId = `m-sent-${Date.now()}`
     const senderAcc = get().accounts.find((a) => a.id === prev.accountId)
     const fromName = senderAcc?.name || 'You'
+    const recipientEmail =
+      [...prev.messages].reverse().find((m) => !m.isSelf)?.fromEmail ||
+      (!get().isDemoMode ? getLatestExternalSenderEmail(prev.id) : null) ||
+      prev.latestFrom.email
 
     set((state) => ({
       threads: state.threads.map((t) =>
@@ -837,18 +921,18 @@ export const useMobileStore = create<MobileAppState>((set, get) => ({
     const sendKey = `send-reply-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
     if (!get().isDemoMode) {
       // Independent per-send timer so rapid-fire sends never cancel each other
-      scheduleBackgroundFlush(sendKey, 5000, () => {
+      scheduleBackgroundFlush(sendKey, 4500, () => {
         enqueueSendEmail({
           accountId: prev.accountId,
           // The sender of the newest message on screen, not whoever the thread summary names
-          to: [[...prev.messages].reverse().find((m) => !m.isSelf)?.fromEmail || prev.latestFrom.email],
+          to: [recipientEmail],
           subject: prev.subject.toLowerCase().startsWith('re:')
             ? prev.subject
             : `Re: ${prev.subject}`,
           bodyText: trimmed,
           threadId: prev.id
         })
-        void get().triggerSync()
+        void flushAccountQueue(prev.accountId)
       })
     }
 
@@ -860,7 +944,7 @@ export const useMobileStore = create<MobileAppState>((set, get) => ({
           threads: state.threads.map((t) => (t.id === threadId ? snapshot : t))
         }))
       },
-      5000
+      4500
     )
   },
 
@@ -876,14 +960,14 @@ export const useMobileStore = create<MobileAppState>((set, get) => ({
       .filter((s) => s.includes('@'))
 
     if (!get().isDemoMode && !scheduledLabel && recipients.length > 0) {
-      scheduleBackgroundFlush(sendKey, 5000, () => {
+      scheduleBackgroundFlush(sendKey, 4500, () => {
         enqueueSendEmail({
           accountId,
           to: recipients,
           subject: subject || '(No subject)',
           bodyText: body
         })
-        void get().triggerSync()
+        void flushAccountQueue(accountId)
       })
     }
 
@@ -892,11 +976,13 @@ export const useMobileStore = create<MobileAppState>((set, get) => ({
       () => {
         cancelBackgroundFlush(sendKey)
       },
-      5000
+      4500
     )
   },
 
   showToast: (message, onUndo, durationMs = 5000) => {
+    // Replacing an undoable toast means the previous action can no longer be undone: flush it now
+    flushSupersededUndo()
     if (toastTimeout) clearTimeout(toastTimeout)
     const id = ++toastSeq
     set({ toast: { id, message, onUndo, durationMs } })
@@ -906,6 +992,7 @@ export const useMobileStore = create<MobileAppState>((set, get) => ({
   },
 
   dismissToast: () => {
+    flushSupersededUndo()
     if (toastTimeout) clearTimeout(toastTimeout)
     set({ toast: null })
   },
@@ -930,17 +1017,26 @@ export const useMobileStore = create<MobileAppState>((set, get) => ({
 
     set({ isSyncing: true })
     try {
-      const [res] = await Promise.all([syncAllAccounts(), syncAllCalendars()])
-      get().reloadFromDb()
+      const now = Date.now()
+      const shouldSyncCal = now - lastCalendarSyncAt >= CALENDAR_SYNC_COOLDOWN_MS
+      const calPromise = shouldSyncCal
+        ? syncAllCalendars()
+            .then((n) => {
+              lastCalendarSyncAt = Date.now()
+              if (n > 0 && !get().isDemoMode) {
+                set({ calendarEvents: loadCalendarEventsForUi(listAccounts()) })
+              }
+            })
+            .catch(() => {})
+        : Promise.resolve()
+
+      const res = await syncAllAccounts({ forceFull: true })
+      get().reloadThreadsFromDb()
       if (res.errors.length > 0) {
         get().showToast(`Sync issue: ${res.errors[0]}`, undefined, 3600)
-      } else {
-        get().showToast(
-          `Synced ${res.accountCount} account${res.accountCount === 1 ? '' : 's'}`,
-          undefined,
-          2000
-        )
       }
+      // Do not block ending the mail spinner on external ICS calendar feeds
+      void calPromise
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
       get().showToast(`Sync failed: ${msg}`, undefined, 3600)

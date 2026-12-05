@@ -65,6 +65,7 @@ export interface StoredMessageRecord {
   snippet: string
   bodyText: string
   bodyHtml: string
+  bodyOmitted?: boolean
   attachmentsJson: string
   sentAt: number
   isSelf: boolean
@@ -95,7 +96,7 @@ export interface StoredThreadRecord {
 // Older builds kept an unencrypted database under this name; it is migrated once and then deleted
 const LEGACY_DB_NAME = 'everybox.sqlite'
 const DB_NAME = 'everybox-encrypted.sqlite'
-const CURRENT_SCHEMA_VERSION = 3
+const CURRENT_SCHEMA_VERSION = 4
 
 let dbInstance: SQLite.SQLiteDatabase | null = null
 let opening: Promise<void> | null = null
@@ -225,7 +226,12 @@ function runMigrations(db: SQLite.SQLiteDatabase): void {
           DELETE FROM messages_fts WHERE message_id = old.id;
         END;
 
-        CREATE TRIGGER IF NOT EXISTS trg_messages_au AFTER UPDATE ON messages BEGIN
+        CREATE TRIGGER IF NOT EXISTS trg_messages_au AFTER UPDATE OF from_name, from_email, subject, body_text ON messages
+        WHEN old.from_name IS NOT new.from_name
+          OR old.from_email IS NOT new.from_email
+          OR old.subject IS NOT new.subject
+          OR old.body_text IS NOT new.body_text
+        BEGIN
           DELETE FROM messages_fts WHERE message_id = old.id;
           INSERT INTO messages_fts(message_id, thread_id, account_id, from_name, from_email, subject, body_text)
           VALUES (new.id, new.thread_id, new.account_id, new.from_name, new.from_email, new.subject, new.body_text);
@@ -296,6 +302,21 @@ function runMigrations(db: SQLite.SQLiteDatabase): void {
           color TEXT NOT NULL DEFAULT '#3B82F6',
           last_sync_at INTEGER
         );
+      `)
+    }
+    if (version < 4) {
+      db.execSync(`
+        DROP TRIGGER IF EXISTS trg_messages_au;
+        CREATE TRIGGER trg_messages_au AFTER UPDATE OF from_name, from_email, subject, body_text ON messages
+        WHEN old.from_name IS NOT new.from_name
+          OR old.from_email IS NOT new.from_email
+          OR old.subject IS NOT new.subject
+          OR old.body_text IS NOT new.body_text
+        BEGIN
+          DELETE FROM messages_fts WHERE message_id = old.id;
+          INSERT INTO messages_fts(message_id, thread_id, account_id, from_name, from_email, subject, body_text)
+          VALUES (new.id, new.thread_id, new.account_id, new.from_name, new.from_email, new.subject, new.body_text);
+        END;
       `)
     }
     db.execSync(`PRAGMA user_version = ${CURRENT_SCHEMA_VERSION};`)
@@ -708,7 +729,21 @@ export function upsertSyncedThreadsAndMessages(
           category = excluded.category,
           folder_role = excluded.folder_role,
           sign_in_code = excluded.sign_in_code,
-          trackers_blocked = excluded.trackers_blocked;`,
+          trackers_blocked = excluded.trackers_blocked
+        WHERE threads.subject IS NOT excluded.subject
+           OR threads.snippet IS NOT excluded.snippet
+           OR threads.latest_from_name IS NOT excluded.latest_from_name
+           OR threads.latest_from_email IS NOT excluded.latest_from_email
+           OR threads.last_message_at IS NOT excluded.last_message_at
+           OR threads.message_count IS NOT excluded.message_count
+           OR threads.is_read IS NOT excluded.is_read
+           OR threads.is_starred IS NOT excluded.is_starred
+           OR threads.is_replied IS NOT excluded.is_replied
+           OR threads.has_attachments IS NOT excluded.has_attachments
+           OR threads.category IS NOT excluded.category
+           OR threads.folder_role IS NOT excluded.folder_role
+           OR threads.sign_in_code IS NOT excluded.sign_in_code
+           OR threads.trackers_blocked IS NOT excluded.trackers_blocked;`,
         [
           t.id,
           t.accountId,
@@ -732,6 +767,39 @@ export function upsertSyncedThreadsAndMessages(
 
     for (const m of messages) {
       const from = cleanEmailAddress({ name: m.fromName, email: m.fromEmail })
+      if (m.bodyOmitted) {
+        // Metadata-only refresh for a message whose body is already stored locally: never blank out body_text/body_html
+        db.runSync(
+          `UPDATE messages SET
+             remote_uid = ?,
+             remote_id = ?,
+             remote_folder = ?,
+             snippet = ?,
+             is_read = ?,
+             is_starred = ?,
+             is_replied = ?
+           WHERE id = ?
+             AND (remote_uid IS NOT ? OR remote_id IS NOT ? OR remote_folder IS NOT ? OR snippet IS NOT ? OR is_read IS NOT ? OR is_starred IS NOT ? OR is_replied IS NOT ?);`,
+          [
+            m.remoteUid,
+            m.remoteId ?? '',
+            m.remoteFolder,
+            m.snippet,
+            m.isRead ? 1 : 0,
+            m.isStarred ? 1 : 0,
+            m.isReplied ? 1 : 0,
+            m.id,
+            m.remoteUid,
+            m.remoteId ?? '',
+            m.remoteFolder,
+            m.snippet,
+            m.isRead ? 1 : 0,
+            m.isStarred ? 1 : 0,
+            m.isReplied ? 1 : 0
+          ]
+        )
+        continue
+      }
       db.runSync(
         `INSERT INTO messages (
           id, thread_id, account_id, remote_uid, remote_id, remote_folder, message_id_header,
@@ -748,7 +816,17 @@ export function upsertSyncedThreadsAndMessages(
           attachments_json = excluded.attachments_json,
           is_read = excluded.is_read,
           is_starred = excluded.is_starred,
-          is_replied = excluded.is_replied;`,
+          is_replied = excluded.is_replied
+        WHERE messages.remote_uid IS NOT excluded.remote_uid
+           OR messages.remote_id IS NOT excluded.remote_id
+           OR messages.remote_folder IS NOT excluded.remote_folder
+           OR messages.snippet IS NOT excluded.snippet
+           OR messages.body_text IS NOT excluded.body_text
+           OR messages.body_html IS NOT excluded.body_html
+           OR messages.attachments_json IS NOT excluded.attachments_json
+           OR messages.is_read IS NOT excluded.is_read
+           OR messages.is_starred IS NOT excluded.is_starred
+           OR messages.is_replied IS NOT excluded.is_replied;`,
         [
           m.id,
           m.threadId,
@@ -774,6 +852,148 @@ export function upsertSyncedThreadsAndMessages(
       )
     }
   })
+}
+
+export function listKnownMessageKeysForAccount(accountId: string, limit = 600): string[] {
+  const db = getMobileDb()
+  const rows = db.getAllSync<{ id: string; message_id_header: string }>(
+    `SELECT id, message_id_header FROM messages
+     WHERE account_id = ? AND (body_text <> '' OR body_html <> '')
+     ORDER BY sent_at DESC LIMIT ?;`,
+    [accountId, limit]
+  )
+  const keys = new Set<string>()
+  const prefix = `${accountId}|`
+  for (const r of rows) {
+    if (r.id.startsWith(prefix)) {
+      const suffix = r.id.slice(prefix.length)
+      if (suffix) keys.add(suffix)
+    }
+    if (r.message_id_header) keys.add(r.message_id_header)
+  }
+  return Array.from(keys).slice(0, 1000)
+}
+
+export function listKnownImapUidsByFolder(
+  accountId: string,
+  previousStates: Record<string, { uidValidity?: number }>
+): Record<string, { uidValidity: number; uids: number[] }> {
+  const db = getMobileDb()
+  const out: Record<string, { uidValidity: number; uids: number[] }> = {}
+  for (const [folderPath, state] of Object.entries(previousStates)) {
+    const uidValidity = Number(state?.uidValidity ?? 0)
+    if (!uidValidity) continue
+    const prefix = `${accountId}|${folderPath}|${uidValidity}|`
+    const rows = db.getAllSync<{ remote_uid: number }>(
+      `SELECT remote_uid FROM messages
+       WHERE account_id = ? AND remote_folder = ? AND substr(id, 1, ?) = ? AND remote_uid > 0;`,
+      [accountId, folderPath, prefix.length, prefix]
+    )
+    if (rows.length > 0) {
+      out[folderPath] = { uidValidity, uids: rows.map((r) => Number(r.remote_uid)) }
+    }
+  }
+  return out
+}
+
+export function updateImapMessageFlags(
+  accountId: string,
+  updates: Array<{ id: string; isRead: boolean; isStarred: boolean; isReplied: boolean }>
+): number {
+  if (updates.length === 0) return 0
+  const db = getMobileDb()
+  let changed = 0
+  const touchedThreads = new Set<string>()
+  db.withTransactionSync(() => {
+    for (const u of updates) {
+      const existing = db.getFirstSync<{
+        thread_id: string
+        is_read: number
+        is_starred: number
+        is_replied: number
+      }>(
+        'SELECT thread_id, is_read, is_starred, is_replied FROM messages WHERE id = ? AND account_id = ?;',
+        [u.id, accountId]
+      )
+      if (!existing) continue
+      const nextRead = u.isRead ? 1 : 0
+      const nextStar = u.isStarred ? 1 : 0
+      const nextReply = u.isReplied ? 1 : 0
+      if (
+        existing.is_read === nextRead &&
+        existing.is_starred === nextStar &&
+        existing.is_replied === nextReply
+      ) {
+        continue
+      }
+      db.runSync(
+        'UPDATE messages SET is_read = ?, is_starred = ?, is_replied = ? WHERE id = ?;',
+        [nextRead, nextStar, nextReply, u.id]
+      )
+      touchedThreads.add(existing.thread_id)
+      changed += 1
+    }
+
+    for (const tid of touchedThreads) {
+      const guard = getActiveMutationGuard(`thread:${tid}`)
+      const msgs = db.getAllSync<{ is_read: number; is_starred: number; is_replied: number; is_self: number }>(
+        'SELECT is_read, is_starred, is_replied, is_self FROM messages WHERE thread_id = ?;',
+        [tid]
+      )
+      if (msgs.length === 0) continue
+      let isRead = msgs.every((m) => Boolean(m.is_read) || Boolean(m.is_self))
+      let isStarred = msgs.some((m) => Boolean(m.is_starred))
+      const isReplied = msgs.some((m) => Boolean(m.is_replied) || Boolean(m.is_self))
+      if (guard) {
+        if (guard.isRead !== null && guard.isRead !== undefined) isRead = Boolean(guard.isRead)
+        if (guard.isStarred !== null && guard.isStarred !== undefined) isStarred = Boolean(guard.isStarred)
+      }
+      db.runSync(
+        'UPDATE threads SET is_read = ?, is_starred = ?, is_replied = ? WHERE id = ?;',
+        [isRead ? 1 : 0, isStarred ? 1 : 0, isReplied ? 1 : 0, tid]
+      )
+    }
+  })
+  return changed
+}
+
+export function reconcileInboxThreads(
+  accountId: string,
+  remoteInboxThreadIds: Set<string>,
+  opts?: { truncated?: boolean }
+): number {
+  const db = getMobileDb()
+  const localInboxRows = db.getAllSync<{ id: string; last_message_at: number }>(
+    "SELECT id, last_message_at FROM threads WHERE account_id = ? AND folder_role = 'inbox';",
+    [accountId]
+  )
+  let oldestRemoteInboxAt: number | null = null
+  const truncated = Boolean(opts?.truncated)
+  if (truncated) {
+    for (const row of localInboxRows) {
+      if (remoteInboxThreadIds.has(row.id)) {
+        if (oldestRemoteInboxAt === null || row.last_message_at < oldestRemoteInboxAt) {
+          oldestRemoteInboxAt = row.last_message_at
+        }
+      }
+    }
+  }
+  const staleIds: string[] = []
+  for (const row of localInboxRows) {
+    if (remoteInboxThreadIds.has(row.id)) continue
+    if (getActiveMutationGuard(`thread:${row.id}`)) continue
+    if (!truncated || oldestRemoteInboxAt === null || row.last_message_at >= oldestRemoteInboxAt) {
+      staleIds.push(row.id)
+    }
+  }
+  if (staleIds.length > 0) {
+    db.withTransactionSync(() => {
+      for (const tid of staleIds) {
+        db.runSync("UPDATE threads SET folder_role = 'archive' WHERE id = ? AND folder_role = 'inbox';", [tid])
+      }
+    })
+  }
+  return staleIds.length
 }
 
 function initialsFor(name: string, email: string): string {
@@ -810,19 +1030,13 @@ function formatSizeLabel(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
 }
 
-export function loadThreadsForUi(accounts: StoredAccount[]): MobileThreadItem[] {
+export function loadThreadMessages(threadId: string): MobileThreadItem['messages'] {
   const db = getMobileDb()
-  const accountMap = new Map(accounts.map((a) => [a.id, a]))
-  const threadRows = db.getAllSync<Record<string, unknown>>(
-    'SELECT * FROM threads ORDER BY last_message_at DESC LIMIT 300;'
-  )
   const msgRows = db.getAllSync<Record<string, unknown>>(
-    'SELECT * FROM messages ORDER BY sent_at ASC;'
+    'SELECT * FROM messages WHERE thread_id = ? ORDER BY sent_at ASC;',
+    [threadId]
   )
-
-  const msgsByThread = new Map<string, MobileThreadItem['messages']>()
-  for (const r of msgRows) {
-    const tid = String(r.thread_id)
+  return msgRows.map((r) => {
     let att: { filename: string; sizeLabel: string } | undefined
     try {
       const parsedAtts = JSON.parse(String(r.attachments_json || '[]')) as Array<{
@@ -842,7 +1056,7 @@ export function loadThreadsForUi(accounts: StoredAccount[]): MobileThreadItem[] 
     const fromName = String(r.from_name || r.from_email || 'Unknown')
     const fromEmail = String(r.from_email || '')
     const sentAt = Number(r.sent_at || Date.now())
-    const entry = {
+    return {
       id: String(r.id),
       fromName,
       fromEmail,
@@ -856,10 +1070,26 @@ export function loadThreadsForUi(accounts: StoredAccount[]): MobileThreadItem[] 
       isSelf: Boolean(r.is_self),
       attachment: att
     }
-    const bucket = msgsByThread.get(tid) ?? []
-    bucket.push(entry)
-    msgsByThread.set(tid, bucket)
-  }
+  })
+}
+
+export function getLatestExternalSenderEmail(threadId: string): string | null {
+  const db = getMobileDb()
+  const row = db.getFirstSync<{ from_email: string }>(
+    `SELECT from_email FROM messages
+     WHERE thread_id = ? AND is_self = 0 AND from_email <> ''
+     ORDER BY sent_at DESC LIMIT 1;`,
+    [threadId]
+  )
+  return row?.from_email ?? null
+}
+
+export function loadThreadsForUi(accounts: StoredAccount[]): MobileThreadItem[] {
+  const db = getMobileDb()
+  const accountMap = new Map(accounts.map((a) => [a.id, a]))
+  const threadRows = db.getAllSync<Record<string, unknown>>(
+    'SELECT * FROM threads ORDER BY last_message_at DESC LIMIT 300;'
+  )
 
   const out: MobileThreadItem[] = []
   for (const r of threadRows) {
@@ -896,7 +1126,8 @@ export function loadThreadsForUi(accounts: StoredAccount[]): MobileThreadItem[] 
       folderRole,
       signInCode: r.sign_in_code ? String(r.sign_in_code) : undefined,
       trackersBlocked: Number(r.trackers_blocked || 0),
-      messages: msgsByThread.get(tid) ?? []
+      // Full messages & HTML bodies are loaded lazily from SQLite when a thread is opened
+      messages: []
     })
   }
 

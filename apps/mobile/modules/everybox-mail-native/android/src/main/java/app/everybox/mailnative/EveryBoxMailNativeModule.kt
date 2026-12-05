@@ -3,6 +3,7 @@ package app.everybox.mailnative
 import android.os.Build
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
+import org.json.JSONObject
 
 class EveryBoxMailNativeModule : Module() {
   private val vault: SecretVault by lazy {
@@ -159,9 +160,41 @@ class EveryBoxMailNativeModule : Module() {
       imapEngine.syncAccount(cfg, maxInbox, maxSent)
     }
 
+    AsyncFunction("syncImapAccountIncremental") { rawConfig: Map<String, Any?>, maxInbox: Int, maxSent: Int, knownUidsJson: String ->
+      val cfg = buildConfig(rawConfig)
+      val known = mutableMapOf<String, Pair<Long, Set<Long>>>()
+      if (knownUidsJson.isNotBlank()) {
+        try {
+          val root = JSONObject(knownUidsJson)
+          val keys = root.keys()
+          while (keys.hasNext()) {
+            val folderPath = keys.next()
+            val entry = root.optJSONObject(folderPath) ?: continue
+            val uidValidity = entry.optLong("uidValidity", 0L)
+            val arr = entry.optJSONArray("uids") ?: continue
+            val set = HashSet<Long>(arr.length())
+            for (i in 0 until arr.length()) {
+              set.add(arr.optLong(i))
+            }
+            if (uidValidity != 0L && set.isNotEmpty()) {
+              known[folderPath] = uidValidity to set
+            }
+          }
+        } catch (_: Throwable) {
+          // Fall back to full fetch if malformed
+        }
+      }
+      imapEngine.syncAccount(cfg, maxInbox, maxSent, known)
+    }
+
     AsyncFunction("applyImapMutation") { rawConfig: Map<String, Any?>, action: String, folderPath: String, uid: Double, targetFolderPath: String? ->
       val cfg = buildConfig(rawConfig)
       imapEngine.applyMutation(cfg, action, folderPath, uid.toLong(), targetFolderPath)
+    }
+
+    AsyncFunction("applyImapMutations") { rawConfig: Map<String, Any?>, action: String, folderPath: String, uids: List<Double>, targetFolderPath: String? ->
+      val cfg = buildConfig(rawConfig)
+      imapEngine.applyMutations(cfg, action, folderPath, uids.map { it.toLong() }, targetFolderPath)
     }
 
     AsyncFunction("sendImapMessage") { rawConfig: Map<String, Any?>, payload: Map<String, Any?> ->

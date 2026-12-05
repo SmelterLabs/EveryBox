@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react'
+import React, { useCallback, useEffect, useMemo, useState } from 'react'
 import { Linking, Pressable, RefreshControl, StyleSheet, Text, View } from 'react-native'
 import { useLocalSearchParams, useNavigationContainerRef, useRouter } from 'expo-router'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
@@ -135,10 +135,71 @@ export default function UnifiedInboxScreen() {
     { id: 'updates', label: 'Updates', count: updatesUnread }
   ]
 
-  const openThread = (thread: MobileThreadItem) => {
-    if (!thread.isRead) markThreadRead(thread.id, true)
-    router.push({ pathname: '/thread/[id]', params: { id: thread.id } })
-  }
+  const openThread = useCallback(
+    (thread: MobileThreadItem) => {
+      if (!thread.isRead) markThreadRead(thread.id, true)
+      router.push({ pathname: '/thread/[id]', params: { id: thread.id } })
+    },
+    [markThreadRead, router]
+  )
+
+  const toggleGroup = useCallback((label: string) => {
+    setCollapsedGroups((prev) => ({
+      ...prev,
+      [label]: !prev[label]
+    }))
+  }, [])
+
+  const renderRow = useCallback(
+    ({ item }: { item: ListRow }) => {
+      if (item.type === 'header') {
+        const collapsed = Boolean(collapsedGroups[item.label])
+        return (
+          <Pressable
+            onPress={() => toggleGroup(item.label)}
+            style={[styles.groupHdr, { backgroundColor: theme.bgElevated }]}
+          >
+            <View style={styles.groupHdrLeft}>
+              {collapsed ? (
+                <ChevronRight size={15} color={theme.textSecondary} />
+              ) : (
+                <ChevronDown size={15} color={theme.textSecondary} />
+              )}
+              <Text style={[styles.groupHdrLabel, { color: theme.textSecondary }]}>
+                {item.label}
+              </Text>
+            </View>
+            <Text style={[styles.groupHdrCount, { color: theme.textMuted }]}>
+              {item.count}
+            </Text>
+          </Pressable>
+        )
+      }
+
+      return (
+        <SwipeableThreadRow
+          thread={item.thread}
+          themeId={themeId}
+          rowStyle={rowStyle}
+          showAccountTint={showAccountTint}
+          onPress={openThread}
+          onArchive={archiveThread}
+          onTrash={trashThread}
+        />
+      )
+    },
+    [
+      collapsedGroups,
+      toggleGroup,
+      theme,
+      themeId,
+      rowStyle,
+      showAccountTint,
+      openThread,
+      archiveThread,
+      trashThread
+    ]
+  )
 
   return (
     <View style={[styles.container, { backgroundColor: theme.bgList }]}>
@@ -281,6 +342,7 @@ export default function UnifiedInboxScreen() {
         <FlashList
           data={listData}
           keyExtractor={(item) => item.id}
+          getItemType={(item) => item.type}
           estimatedItemSize={86}
           contentContainerStyle={{ paddingTop: 6, paddingBottom: 108 }}
           refreshControl={
@@ -291,48 +353,7 @@ export default function UnifiedInboxScreen() {
               colors={[theme.accent]}
             />
           }
-          renderItem={({ item }) => {
-            if (item.type === 'header') {
-              const collapsed = Boolean(collapsedGroups[item.label])
-              return (
-                <Pressable
-                  onPress={() =>
-                    setCollapsedGroups((prev) => ({
-                      ...prev,
-                      [item.label]: !prev[item.label]
-                    }))
-                  }
-                  style={[styles.groupHdr, { backgroundColor: theme.bgElevated }]}
-                >
-                  <View style={styles.groupHdrLeft}>
-                    {collapsed ? (
-                      <ChevronRight size={15} color={theme.textSecondary} />
-                    ) : (
-                      <ChevronDown size={15} color={theme.textSecondary} />
-                    )}
-                    <Text style={[styles.groupHdrLabel, { color: theme.textSecondary }]}>
-                      {item.label}
-                    </Text>
-                  </View>
-                  <Text style={[styles.groupHdrCount, { color: theme.textMuted }]}>
-                    {item.count}
-                  </Text>
-                </Pressable>
-              )
-            }
-
-            return (
-              <SwipeableThreadRow
-                thread={item.thread}
-                themeId={themeId}
-                rowStyle={rowStyle}
-                showAccountTint={showAccountTint}
-                onPress={openThread}
-                onArchive={archiveThread}
-                onTrash={trashThread}
-              />
-            )
-          }}
+          renderItem={renderRow}
         />
       )}
 

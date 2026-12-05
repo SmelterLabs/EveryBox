@@ -73,14 +73,31 @@ export interface NativeTestConnectionResult {
   specialFolders: Record<string, string>
 }
 
+export interface NativeImapFlagUpdate {
+  uid: number
+  folderPath: string
+  folderRole: 'inbox' | 'sent' | 'archive' | 'trash' | 'junk'
+  isRead: boolean
+  isStarred: boolean
+  isReplied: boolean
+}
+
 export interface NativeSyncResult {
   ok: boolean
   specialFolders: Record<string, string>
   folderStates: Record<
     string,
-    { role: string; uidValidity: number; lastUid: number; messageCount: number }
+    {
+      role: string
+      uidValidity: number
+      lastUid: number
+      messageCount: number
+      presentUids?: number[]
+      truncated?: boolean
+    }
   >
   messages: NativeImapMessage[]
+  flagUpdates?: NativeImapFlagUpdate[]
 }
 
 export interface NativeSendPayload {
@@ -107,11 +124,24 @@ interface EveryBoxMailNativeModuleType {
     maxInbox: number,
     maxSent: number
   ): Promise<NativeSyncResult>
+  syncImapAccountIncremental?(
+    config: NativeImapConfig,
+    maxInbox: number,
+    maxSent: number,
+    knownUidsJson: string
+  ): Promise<NativeSyncResult>
   applyImapMutation(
     config: NativeImapConfig,
     action: string,
     folderPath: string,
     uid: number,
+    targetFolderPath: string | null
+  ): Promise<{ ok: boolean; skipped?: boolean; error?: string }>
+  applyImapMutations?(
+    config: NativeImapConfig,
+    action: string,
+    folderPath: string,
+    uids: number[],
     targetFolderPath: string | null
   ): Promise<{ ok: boolean; skipped?: boolean; error?: string }>
   sendImapMessage(
@@ -194,9 +224,14 @@ export function testImapConnection(config: NativeImapConfig): Promise<NativeTest
 export function syncImapAccount(
   config: NativeImapConfig,
   maxInbox = 40,
-  maxSent = 15
+  maxSent = 15,
+  knownUidsByFolder?: Record<string, { uidValidity: number; uids: number[] }>
 ): Promise<NativeSyncResult> {
-  return requireNative().syncImapAccount(config, maxInbox, maxSent)
+  const native = requireNative()
+  if (knownUidsByFolder && Object.keys(knownUidsByFolder).length > 0 && native.syncImapAccountIncremental) {
+    return native.syncImapAccountIncremental(config, maxInbox, maxSent, JSON.stringify(knownUidsByFolder))
+  }
+  return native.syncImapAccount(config, maxInbox, maxSent)
 }
 
 export function applyImapMutation(
@@ -207,6 +242,24 @@ export function applyImapMutation(
   targetFolderPath: string | null = null
 ): Promise<{ ok: boolean; skipped?: boolean; error?: string }> {
   return requireNative().applyImapMutation(config, action, folderPath, uid, targetFolderPath)
+}
+
+export async function applyImapMutations(
+  config: NativeImapConfig,
+  action: 'read' | 'unread' | 'star' | 'unstar' | 'archive' | 'trash' | 'delete',
+  folderPath: string,
+  uids: number[],
+  targetFolderPath: string | null = null
+): Promise<{ ok: boolean; skipped?: boolean; error?: string }> {
+  const native = requireNative()
+  if (native.applyImapMutations) {
+    return native.applyImapMutations(config, action, folderPath, uids, targetFolderPath)
+  }
+  for (const uid of uids) {
+    const res = await native.applyImapMutation(config, action, folderPath, uid, targetFolderPath)
+    if (!res.ok) return res
+  }
+  return { ok: true }
 }
 
 export function sendImapMessage(

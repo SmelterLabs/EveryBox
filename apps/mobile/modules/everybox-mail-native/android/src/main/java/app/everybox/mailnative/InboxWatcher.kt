@@ -24,6 +24,9 @@ internal object InboxWatcher {
   private var network: Network? = null
 
   @Synchronized
+  fun isAppInForeground(): Boolean = "app" in holders
+
+  @Synchronized
   fun hold(context: Context, holder: String) {
     holders += holder
     refresh(context)

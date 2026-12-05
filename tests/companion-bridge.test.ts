@@ -12,9 +12,86 @@ const accounts = [
   { id: 'acc-1', provider: 'imap', name: 'Work', email: 'me@example.com', isEnabled: true },
   { id: 'acc-off', provider: 'imap', name: 'Old', email: 'old@example.com', isEnabled: false }
 ]
-const threads: Record<string, { id: string; accountId: string; folderRole: string; messages: never[] }> = {
-  't-inbox': { id: 't-inbox', accountId: 'acc-1', folderRole: 'inbox', messages: [] },
-  't-off': { id: 't-off', accountId: 'acc-off', folderRole: 'trash', messages: [] }
+const threads: Record<
+  string,
+  {
+    id: string
+    accountId: string
+    subject: string
+    snippet: string
+    folderRole: string
+    isRead: boolean
+    isStarred: boolean
+    messageCount: number
+    lastMessageAt: number
+    hasAttachments: boolean
+    category: string
+    latestFrom: { name: string; email: string }
+    messages: Array<{
+      id: string
+      remoteId: string
+      messageIdHeader: string
+      from: { name: string; email: string }
+      to: Array<{ name?: string; email: string }>
+      subject: string
+      snippet: string
+      bodyText: string
+      bodyHtml: string
+      date: number
+      isRead: boolean
+      isStarred: boolean
+      isSent: boolean
+      attachments: never[]
+    }>
+  }
+> = {
+  't-inbox': {
+    id: 't-inbox',
+    accountId: 'acc-1',
+    subject: 'Hello',
+    snippet: 'World',
+    folderRole: 'inbox',
+    isRead: false,
+    isStarred: false,
+    messageCount: 1,
+    lastMessageAt: 1000,
+    hasAttachments: false,
+    category: 'people',
+    latestFrom: { name: 'Pat', email: 'pat@example.com' },
+    messages: [
+      {
+        id: 'm-1',
+        remoteId: 'r-1',
+        messageIdHeader: '<m-1@example.com>',
+        from: { name: 'Pat', email: 'pat@example.com' },
+        to: [],
+        subject: 'Hello',
+        snippet: 'World',
+        bodyText: 'Full plain body',
+        bodyHtml: '<p>Full HTML body</p>',
+        date: 1000,
+        isRead: false,
+        isStarred: false,
+        isSent: false,
+        attachments: []
+      }
+    ]
+  },
+  't-off': {
+    id: 't-off',
+    accountId: 'acc-off',
+    subject: 'Off',
+    snippet: '',
+    folderRole: 'trash',
+    isRead: true,
+    isStarred: false,
+    messageCount: 0,
+    lastMessageAt: 500,
+    hasAttachments: false,
+    category: 'people',
+    latestFrom: { name: 'Old', email: 'old@example.com' },
+    messages: []
+  }
 }
 
 let server: Server
@@ -33,7 +110,10 @@ beforeEach(async () => {
     listAccounts: () => accounts,
     getAccount: (id: string) => accounts.find((a) => a.id === id),
     getThreadDetail: (id: string) => threads[id] ?? null,
-    listThreads: () => [],
+    listThreads: ({ accountIds }: { accountIds?: string[] }) =>
+      Object.values(threads).filter(
+        (t) => t.folderRole === 'inbox' && (!accountIds || accountIds.includes(t.accountId))
+      ),
     listCalendarEvents: () => [],
     deleteThreadsPermanently: (ids: string[]) => void deleted.push(...ids)
   }
@@ -138,6 +218,39 @@ describe('what a paired phone may reach', () => {
     const device = await pair()
     expect((await call(device, '/sync', { accountId: 'acc-1' })).status).toBe(200)
     expect((await call(device, '/sync', { accountId: 'acc-off' })).status).toBe(400)
+  })
+
+  it('short-circuits unchanged /sync polls via mailSyncToken and omits bodies for knownMessageIds', async () => {
+    const device = await pair()
+    const first = await call(device, '/sync', { accountId: 'acc-1', includeCalendar: false })
+    expect(first.status).toBe(200)
+    expect(first.json.unchanged).toBe(false)
+    expect(typeof first.json.mailSyncToken).toBe('string')
+    expect(first.json.inboxThreadIds).toEqual(['t-inbox'])
+    const firstThreads = first.json.threads as Array<{ messages: Array<{ bodyHtml: string; bodyOmitted?: boolean }> }>
+    expect(firstThreads[0].messages[0].bodyHtml).toBe('<p>Full HTML body</p>')
+
+    // Same mailSyncToken with includeCalendar:false returns unchanged:true and no thread payloads
+    const second = await call(device, '/sync', {
+      accountId: 'acc-1',
+      includeCalendar: false,
+      mailSyncToken: first.json.mailSyncToken
+    })
+    expect(second.status).toBe(200)
+    expect(second.json.unchanged).toBe(true)
+    expect(second.json.threads).toEqual([])
+
+    // Different token but knownMessageIds omits bodyHtml/bodyText for already-cached messages
+    const third = await call(device, '/sync', {
+      accountId: 'acc-1',
+      includeCalendar: false,
+      knownMessageIds: ['m-1']
+    })
+    expect(third.status).toBe(200)
+    const thirdThreads = third.json.threads as Array<{ messages: Array<{ bodyHtml: string; bodyText: string; bodyOmitted?: boolean }> }>
+    expect(thirdThreads[0].messages[0].bodyOmitted).toBe(true)
+    expect(thirdThreads[0].messages[0].bodyHtml).toBe('')
+    expect(thirdThreads[0].messages[0].bodyText).toBe('')
   })
 
   it('does not change mail in an account it was not shown', async () => {

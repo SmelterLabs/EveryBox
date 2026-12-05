@@ -100,7 +100,10 @@ class InstantMailService : Service() {
         tickIntent(appContext)
       )
       InboxWatcher.checkConnections()
-      MailCheck.run(appContext, polledOnly = true)
+      // When the app is already open on screen, its foreground timer handles polled accounts directly
+      if (!InboxWatcher.isAppInForeground()) {
+        MailCheck.run(appContext, polledOnly = true)
+      }
     }
   }
 }
