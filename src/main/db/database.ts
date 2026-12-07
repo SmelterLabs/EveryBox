@@ -853,15 +853,24 @@ export class GlassmailDB {
       })
     }
 
-    // Decode any HTML-entity-encoded snippets (e.g. Gmail's `&#39;`, `&amp;`) already cached in SQLite
-    this.cleanupEncodedSnippets()
+    // One-time text cleanups (encoded HTML entities in snippets & UTF-8 mojibake in subjects).
+    // All newly ingested mail is already cleaned in upsertMessageAndThread, so we don't rescan the
+    // full messages table on every startup.
+    const textCleanupFlag = this.db
+      .prepare("SELECT value FROM kv_settings WHERE key = 'migration:text_cleanups_v1'")
+      .get() as { value: string } | undefined
+    if (!textCleanupFlag) {
+      this.cleanupEncodedSnippets()
+      this.cleanupMojibakeSubjects()
+      this.db
+        .prepare("INSERT OR REPLACE INTO kv_settings (key, value) VALUES ('migration:text_cleanups_v1', '1')")
+        .run()
+    }
     // Fix cached inbox messages from external senders that were tagged is_sent=1 (e.g. Gmail SENT+INBOX)
     this.cleanupMisclassifiedInboxSentMessages()
     // Ensure unsent drafts are never marked is_sent=1 or counted in "Waiting"
     this.cleanupDraftWaitingState()
     this.reconcileDuplicateMessageCounts()
-    // Repair UTF-8-as-Latin1 mojibake in cached subjects (e.g. `â€”`, `âš ï¸`)
-    this.cleanupMojibakeSubjects()
     // Split any legacy IMAP mega-threads where unrelated "(No subject)" emails were merged together
     this.cleanupSubjectlessMergedThreads()
   }

@@ -591,11 +591,28 @@ export const useAppStore = create<AppState>((set, get) => ({
     set({ threads: filtered, parsedSearch: null })
     void get().loadThreadAiMetaBatch(filtered.map((t) => t.id))
 
-    // Keep selected thread fresh if open
+    // Keep selected thread fresh if open — only re-fetch when it actually changed (or has unresolved cid: images)
+    // so background syncs & unrelated actions don't re-sanitize and re-mount the open email.
     const selId = get().selectedThreadId
     if (selId) {
-      const detail = await window.glassmail.getThread(selId)
-      set({ selectedThread: detail })
+      const cur = get().selectedThread
+      const summary = filtered.find((t) => t.id === selId)
+      const needsReload =
+        !cur ||
+        cur.id !== selId ||
+        !summary ||
+        cur.messageCount !== summary.messageCount ||
+        cur.lastMessageAt !== summary.lastMessageAt ||
+        cur.isStarred !== summary.isStarred ||
+        cur.isRead !== summary.isRead ||
+        cur.folderRole !== summary.folderRole ||
+        cur.messages.some((m) => m.bodyHtml && m.bodyHtml.includes('cid:'))
+      if (needsReload) {
+        const detail = await window.glassmail.getThread(selId)
+        if (get().selectedThreadId === selId) {
+          set({ selectedThread: detail })
+        }
+      }
     }
   },
 
@@ -616,8 +633,15 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
     set({ selectedThreadId: threadId })
     const detail = await window.glassmail.getThread(threadId)
+    // Ignore stale response if the user already clicked another email
+    if (get().selectedThreadId !== threadId) return
+    const wasUnread = Boolean(detail && !detail.isRead)
+    const displayDetail = wasUnread && detail ? { ...detail, isRead: true } : detail
     set((s) => ({
-      selectedThread: detail,
+      selectedThread: displayDetail,
+      threads: wasUnread
+        ? s.threads.map((t) => (t.id === threadId ? { ...t, isRead: true } : t))
+        : s.threads,
       lastSelectedThreadByAccount: detail
         ? { ...s.lastSelectedThreadByAccount, [detail.accountId]: threadId }
         : s.lastSelectedThreadByAccount
@@ -629,9 +653,9 @@ export const useAppStore = create<AppState>((set, get) => ({
         }
       })
     }
-    if (detail && !detail.isRead) {
-      await window.glassmail.setRead([threadId], true)
-      await get().refreshAll()
+    if (wasUnread) {
+      // Mark read in the background; main's broadcastDataUpdated() refreshes sidebar counts
+      void window.glassmail.setRead([threadId], true)
     }
   },
 
@@ -873,28 +897,28 @@ export const useAppStore = create<AppState>((set, get) => ({
         threads: s.threads.filter((t) => !removedSet.has(t.id)),
         ...pruneCheckedThreads(s.checkedThreadIds, s.lastCheckedThreadId, removedSet)
       }))
+    } else {
+      set((s) => pruneCheckedThreads(s.checkedThreadIds, s.lastCheckedThreadId, removedSet))
     }
+
+    // Advance immediately so archiving feels instant instead of waiting for IPC + full refresh
+    const nextSelectPromise =
+      selectedThreadId && removedSet.has(selectedThreadId)
+        ? get().selectThread(remainingOrdered[currentIdx] || remainingOrdered[currentIdx - 1] || null)
+        : Promise.resolve()
+
+    get().showToast(`Archived ${threadIds.length === 1 ? 'conversation' : `${threadIds.length} conversations`}`, async () => {
+      await window.glassmail.moveThreads(threadIds, 'inbox', 'Inbox')
+      await get().refreshAll()
+    })
+
     try {
-      await window.glassmail.moveThreads(threadIds, 'archive', 'Archive')
+      await Promise.all([window.glassmail.moveThreads(threadIds, 'archive', 'Archive'), nextSelectPromise])
     } finally {
       if (shouldOptimisticallyHide) {
         for (const id of threadIds) pendingRemovedThreadIds.delete(id)
       }
     }
-    if (!shouldOptimisticallyHide) {
-      set((s) => pruneCheckedThreads(s.checkedThreadIds, s.lastCheckedThreadId, removedSet))
-    }
-    await get().refreshAll()
-
-    // Auto-advance to next visible thread in visual order
-    if (selectedThreadId && removedSet.has(selectedThreadId)) {
-      const nextId = remainingOrdered[currentIdx] || remainingOrdered[currentIdx - 1] || null
-      await get().selectThread(nextId)
-    }
-    get().showToast(`Archived ${threadIds.length === 1 ? 'conversation' : `${threadIds.length} conversations`}`, async () => {
-      await window.glassmail.moveThreads(threadIds, 'inbox', 'Inbox')
-      await get().refreshAll()
-    })
   },
 
   trashThreads: async (threadIds) => {
@@ -911,41 +935,45 @@ export const useAppStore = create<AppState>((set, get) => ({
         threads: s.threads.filter((t) => !removedSet.has(t.id)),
         ...pruneCheckedThreads(s.checkedThreadIds, s.lastCheckedThreadId, removedSet)
       }))
-    } else {
-      const shouldOptimisticallyHide = !(searchQuery.trim() && searchIncludeTrash)
-      if (shouldOptimisticallyHide) {
-        for (const id of threadIds) pendingRemovedThreadIds.add(id)
-        set((s) => ({
-          threads: s.threads.filter((t) => !removedSet.has(t.id)),
-          ...pruneCheckedThreads(s.checkedThreadIds, s.lastCheckedThreadId, removedSet)
-        }))
+      if (selectedThreadId && removedSet.has(selectedThreadId)) {
+        const nextId = remainingOrdered[currentIdx] || remainingOrdered[currentIdx - 1] || null
+        await get().selectThread(nextId)
       }
-      try {
-        await window.glassmail.moveThreads(threadIds, 'trash', 'Trash')
-      } finally {
-        if (shouldOptimisticallyHide) {
-          for (const id of threadIds) pendingRemovedThreadIds.delete(id)
-        }
-      }
-      if (!shouldOptimisticallyHide) {
-        set((s) => pruneCheckedThreads(s.checkedThreadIds, s.lastCheckedThreadId, removedSet))
-      }
+      return
     }
-    await get().refreshAll()
 
-    if (selectedThreadId && removedSet.has(selectedThreadId)) {
-      const nextId = remainingOrdered[currentIdx] || remainingOrdered[currentIdx - 1] || null
-      await get().selectThread(nextId)
+    const shouldOptimisticallyHide = !(searchQuery.trim() && searchIncludeTrash)
+    if (shouldOptimisticallyHide) {
+      for (const id of threadIds) pendingRemovedThreadIds.add(id)
+      set((s) => ({
+        threads: s.threads.filter((t) => !removedSet.has(t.id)),
+        ...pruneCheckedThreads(s.checkedThreadIds, s.lastCheckedThreadId, removedSet)
+      }))
+    } else {
+      set((s) => pruneCheckedThreads(s.checkedThreadIds, s.lastCheckedThreadId, removedSet))
     }
-    if (activeMailbox !== 'trash') {
-      get().showToast(
-        threadIds.length === 1 ? 'Deleted email' : `Deleted ${threadIds.length} emails`,
-        async () => {
-          await window.glassmail.moveThreads(threadIds, 'inbox', 'Inbox')
-          await get().refreshAll()
-        },
-        5000
-      )
+
+    // Advance immediately so deleting feels instant instead of waiting for IPC + full refresh
+    const nextSelectPromise =
+      selectedThreadId && removedSet.has(selectedThreadId)
+        ? get().selectThread(remainingOrdered[currentIdx] || remainingOrdered[currentIdx - 1] || null)
+        : Promise.resolve()
+
+    get().showToast(
+      threadIds.length === 1 ? 'Deleted email' : `Deleted ${threadIds.length} emails`,
+      async () => {
+        await window.glassmail.moveThreads(threadIds, 'inbox', 'Inbox')
+        await get().refreshAll()
+      },
+      5000
+    )
+
+    try {
+      await Promise.all([window.glassmail.moveThreads(threadIds, 'trash', 'Trash'), nextSelectPromise])
+    } finally {
+      if (shouldOptimisticallyHide) {
+        for (const id of threadIds) pendingRemovedThreadIds.delete(id)
+      }
     }
   },
 
