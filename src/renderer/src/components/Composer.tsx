@@ -1,5 +1,4 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react'
-import { marked } from 'marked'
 import {
   AlertCircle,
   Bold,
@@ -24,7 +23,12 @@ import {
 import { useAppStore } from '../store/useAppStore'
 import { EmailHtmlBody } from './EmailHtmlBody'
 import { sanitizeEmailHtml } from '../utils/sanitizeHtml'
-import { linkifyElement } from '../utils/linkify'
+import {
+  escapeHtmlText,
+  extractPlainTextFromHtml,
+  plainTextToRichHtml,
+  sanitizeRichHtml
+} from '../utils/composerHtml'
 import { AccountBadge } from './AccountIcon'
 import { formatQuotedReplyHtml, formatQuotedReplyText } from '../utils/replyHelper'
 import { modKeyPrefix } from '../utils/platform'
@@ -33,12 +37,22 @@ import { displayFileName } from '../utils/displayText'
 import type { ComposerAttachment } from '../../../shared/types'
 
 const COMPOSER_POS_KEY = 'everybox:composerPos'
+const COMPOSER_SIZE_KEY = 'everybox:composerSize'
 const AUTOSAVE_PREFIX = 'everybox:composerDraft:'
+const MIN_COMPOSER_WIDTH = 460
+const MIN_COMPOSER_HEIGHT = 380
 
 interface ComposerPos {
   x: number
   y: number
 }
+
+interface ComposerSize {
+  width: number
+  height: number
+}
+
+type ResizeDirection = 'n' | 's' | 'e' | 'w' | 'ne' | 'nw' | 'se' | 'sw'
 
 interface SavedDraftSnapshot {
   accountId: string
@@ -79,6 +93,34 @@ function clampComposerPos(pos: ComposerPos, width: number, height: number): Comp
   return { x: Math.round(x), y: Math.round(y) }
 }
 
+function clampComposerSize(size: ComposerSize): ComposerSize {
+  const maxW = Math.max(MIN_COMPOSER_WIDTH, window.innerWidth - 24)
+  const maxH = Math.max(MIN_COMPOSER_HEIGHT, window.innerHeight - 24)
+  return {
+    width: Math.round(Math.min(Math.max(MIN_COMPOSER_WIDTH, size.width), maxW)),
+    height: Math.round(Math.min(Math.max(MIN_COMPOSER_HEIGHT, size.height), maxH))
+  }
+}
+
+function loadSavedComposerSize(): ComposerSize | null {
+  try {
+    const raw = localStorage.getItem(COMPOSER_SIZE_KEY)
+    if (!raw) return null
+    const parsed = JSON.parse(raw) as Partial<ComposerSize>
+    if (
+      typeof parsed.width === 'number' &&
+      typeof parsed.height === 'number' &&
+      Number.isFinite(parsed.width) &&
+      Number.isFinite(parsed.height)
+    ) {
+      return clampComposerSize({ width: parsed.width, height: parsed.height })
+    }
+  } catch {
+    // ignore malformed storage
+  }
+  return null
+}
+
 function parseAddressList(raw: string): string[] {
   return raw
     .split(/[,;]+/)
@@ -99,65 +141,6 @@ function extractEmail(raw: string): string {
 function isValidEmailAddress(raw: string): boolean {
   const email = extractEmail(raw)
   return /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)
-}
-
-function escapeHtmlText(text: string): string {
-  return text
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-}
-
-function plainTextToRichHtml(text: string): string {
-  if (!text) return ''
-  const looksLikeMarkdown = /(\*\*[^*]+\*\*|\*[^*]+\*|\[[^\]]+\]\([^)]+\)|^[-*]\s)/m.test(text)
-  if (looksLikeMarkdown) {
-    return sanitizeRichHtml(String(marked.parse(text)).trim())
-  }
-  return sanitizeRichHtml(
-    text
-      .split('\n')
-      .map((line) => (line.length > 0 ? `<p>${escapeHtmlText(line)}</p>` : '<p><br></p>'))
-      .join('')
-  )
-}
-
-function sanitizeRichHtml(rawHtml: string): string {
-  if (!rawHtml) return ''
-  const doc = new DOMParser().parseFromString(rawHtml, 'text/html')
-  // A web address written as plain text (typed, pasted or AI-drafted) becomes a real link, in the editor and in the sent mail
-  linkifyElement(doc.body)
-  const allowedTags = new Set(['P', 'BR', 'DIV', 'B', 'STRONG', 'I', 'EM', 'U', 'UL', 'OL', 'LI', 'A', 'SPAN', 'BLOCKQUOTE'])
-
-  const walk = (node: Node): string => {
-    if (node.nodeType === Node.TEXT_NODE) {
-      return escapeHtmlText(node.textContent || '')
-    }
-    if (node.nodeType !== Node.ELEMENT_NODE) return ''
-    const el = node as HTMLElement
-    const tag = el.tagName.toUpperCase()
-    if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'META' || tag === 'LINK') return ''
-    const children = Array.from(el.childNodes).map(walk).join('')
-    if (!allowedTags.has(tag)) return children
-    if (tag === 'BR') return '<br>'
-    if (tag === 'A') {
-      const href = el.getAttribute('href') || ''
-      const safeHref = /^(https?:|mailto:)/i.test(href) ? escapeHtmlText(href) : '#'
-      return `<a href="${safeHref}" target="_blank" rel="noopener noreferrer">${children}</a>`
-    }
-    const lower = tag === 'SPAN' ? '' : tag.toLowerCase()
-    if (!lower) return children
-    return `<${lower}>${children}</${lower}>`
-  }
-
-  return Array.from(doc.body.childNodes).map(walk).join('')
-}
-
-function extractPlainTextFromHtml(html: string): string {
-  if (!html) return ''
-  const doc = new DOMParser().parseFromString(html, 'text/html')
-  return (doc.body.textContent || '').replace(/\u00a0/g, ' ').trimEnd()
 }
 
 function loadAutosave(key: string): SavedDraftSnapshot | null {
@@ -512,9 +495,11 @@ export const Composer: React.FC = () => {
   const [linkUrl, setLinkUrl] = useState('https://')
   const [linkLabel, setLinkLabel] = useState('')
 
-  // Draggable window position (persisted in localStorage)
+  // Draggable & resizable window geometry (persisted in localStorage)
   const [position, setPosition] = useState<ComposerPos | null>(() => loadSavedComposerPos())
+  const [size, setSize] = useState<ComposerSize | null>(() => loadSavedComposerSize())
   const [isDragging, setIsDragging] = useState(false)
+  const [isResizing, setIsResizing] = useState(false)
   const dialogRef = useRef<HTMLDivElement | null>(null)
   const didDragRef = useRef(false)
 
@@ -1171,18 +1156,107 @@ export const Composer: React.FC = () => {
     window.addEventListener('mouseup', onUp)
   }
 
+  const startResize = (dir: ResizeDirection, e: React.MouseEvent<HTMLDivElement>) => {
+    if (e.button !== 0 || expanded) return
+    const rect = dialogRef.current?.getBoundingClientRect()
+    if (!rect) return
+
+    e.preventDefault()
+    e.stopPropagation()
+
+    const startX = e.clientX
+    const startY = e.clientY
+    const startLeft = rect.left
+    const startTop = rect.top
+    const startRight = rect.right
+    const startBottom = rect.bottom
+    const startW = rect.width
+    const startH = rect.height
+    const maxW = Math.max(MIN_COMPOSER_WIDTH, window.innerWidth - 24)
+    const maxH = Math.max(MIN_COMPOSER_HEIGHT, window.innerHeight - 24)
+
+    didDragRef.current = false
+    setIsResizing(true)
+
+    let latestSize: ComposerSize = { width: Math.round(startW), height: Math.round(startH) }
+    let latestPos: ComposerPos = { x: Math.round(startLeft), y: Math.round(startTop) }
+    const moveOrigin = Boolean(position) || dir.includes('w') || dir.includes('n')
+
+    const onMove = (ev: MouseEvent) => {
+      didDragRef.current = true
+      const dx = ev.clientX - startX
+      const dy = ev.clientY - startY
+
+      let nextW = startW
+      let nextH = startH
+      let nextLeft = startLeft
+      let nextTop = startTop
+
+      if (dir.includes('e')) {
+        nextW = Math.min(Math.max(MIN_COMPOSER_WIDTH, startW + dx), Math.min(maxW, window.innerWidth - startLeft - 12))
+      }
+      if (dir.includes('w')) {
+        const clampedLeft = Math.max(12, Math.min(startLeft + dx, startRight - MIN_COMPOSER_WIDTH))
+        nextW = Math.min(maxW, startRight - clampedLeft)
+        nextLeft = startRight - nextW
+      }
+      if (dir.includes('s')) {
+        nextH = Math.min(Math.max(MIN_COMPOSER_HEIGHT, startH + dy), Math.min(maxH, window.innerHeight - startTop - 12))
+      }
+      if (dir.includes('n')) {
+        const clampedTop = Math.max(12, Math.min(startTop + dy, startBottom - MIN_COMPOSER_HEIGHT))
+        nextH = Math.min(maxH, startBottom - clampedTop)
+        nextTop = startBottom - nextH
+      }
+
+      latestSize = { width: Math.round(nextW), height: Math.round(nextH) }
+      setSize(latestSize)
+      if (moveOrigin) {
+        latestPos = clampComposerPos({ x: nextLeft, y: nextTop }, latestSize.width, latestSize.height)
+        setPosition(latestPos)
+      }
+    }
+
+    const onUp = () => {
+      setIsResizing(false)
+      if (didDragRef.current) {
+        try {
+          localStorage.setItem(COMPOSER_SIZE_KEY, JSON.stringify(latestSize))
+          if (moveOrigin) {
+            localStorage.setItem(COMPOSER_POS_KEY, JSON.stringify(latestPos))
+          }
+        } catch {
+          // ignore storage quota errors
+        }
+        setTimeout(() => {
+          didDragRef.current = false
+        }, 50)
+      }
+      window.removeEventListener('mousemove', onMove)
+      window.removeEventListener('mouseup', onUp)
+    }
+
+    window.addEventListener('mousemove', onMove)
+    window.addEventListener('mouseup', onUp)
+  }
+
   const resetPosition = (e: React.MouseEvent<HTMLDivElement>) => {
     const target = e.target as HTMLElement
     if (target.closest('button, input, select, a, [data-no-drag="true"]')) return
     setPosition(null)
+    setSize(null)
     try {
       localStorage.removeItem(COMPOSER_POS_KEY)
+      localStorage.removeItem(COMPOSER_SIZE_KEY)
     } catch {
       // ignore
     }
   }
 
   const useCustomPos = Boolean(position && !expanded)
+  const useCustomSize = Boolean(size && !expanded)
+  const clampedSize = useCustomSize && size ? clampComposerSize(size) : null
+  const isInteracting = isDragging || isResizing
 
   return (
     <div
@@ -1203,20 +1277,24 @@ export const Composer: React.FC = () => {
           if (showSchedule) setShowSchedule(false)
         }}
         className={`flex flex-col overflow-hidden rounded-2xl border ${
-          isDragging ? 'transition-none' : 'transition-shadow duration-150'
+          isInteracting ? 'transition-none select-none' : 'transition-shadow duration-150'
         } ${
           expanded
             ? 'relative h-[88vh] w-full max-w-[980px]'
-            : hasQuoted
-              ? `${useCustomPos ? 'fixed' : 'relative'} h-[78vh] max-h-[760px] w-[min(780px,calc(100vw-40px))]`
-              : `${useCustomPos ? 'fixed' : 'relative'} h-[66vh] max-h-[640px] w-[min(720px,calc(100vw-40px))]`
+            : useCustomSize
+              ? `${useCustomPos ? 'fixed' : 'relative'}`
+              : hasQuoted
+                ? `${useCustomPos ? 'fixed' : 'relative'} h-[78vh] max-h-[760px] w-[min(780px,calc(100vw-40px))]`
+                : `${useCustomPos ? 'fixed' : 'relative'} h-[66vh] max-h-[640px] w-[min(720px,calc(100vw-40px))]`
         }`}
         style={{
           left: useCustomPos && position ? position.x : undefined,
           top: useCustomPos && position ? position.y : undefined,
+          width: clampedSize ? clampedSize.width : undefined,
+          height: clampedSize ? clampedSize.height : undefined,
           background: 'var(--bg-main)',
           borderColor: 'var(--border-strong)',
-          boxShadow: isDragging
+          boxShadow: isInteracting
             ? '0 30px 80px -10px rgba(0, 0, 0, 0.34), 0 8px 24px rgba(0, 0, 0, 0.16)'
             : '0 24px 70px -12px rgba(0, 0, 0, 0.28), 0 4px 18px rgba(0, 0, 0, 0.12)'
         }}
@@ -1235,7 +1313,7 @@ export const Composer: React.FC = () => {
             borderColor: 'var(--border-subtle)',
             background: `linear-gradient(90deg, color-mix(in srgb, ${accColor} 11%, var(--bg-elevated)) 0%, var(--bg-elevated) 55%)`
           }}
-          title={expanded ? undefined : 'Drag to move · Double-click to center'}
+          title={expanded ? undefined : 'Drag to move · Double-click to reset size & position'}
         >
           <div className="flex min-w-0 items-center gap-2.5">
             <span
@@ -2017,6 +2095,57 @@ export const Composer: React.FC = () => {
             )}
           </div>
         </div>
+
+        {/* Edge & corner resize handles */}
+        {!expanded && (
+          <>
+            <div
+              onMouseDown={(e) => startResize('n', e)}
+              className="absolute inset-x-3 top-0 z-20 h-1.5 cursor-ns-resize"
+              aria-hidden="true"
+            />
+            <div
+              onMouseDown={(e) => startResize('s', e)}
+              className="absolute inset-x-3 bottom-0 z-20 h-1.5 cursor-ns-resize"
+              aria-hidden="true"
+            />
+            <div
+              onMouseDown={(e) => startResize('e', e)}
+              className="absolute inset-y-3 right-0 z-20 w-1.5 cursor-ew-resize"
+              aria-hidden="true"
+            />
+            <div
+              onMouseDown={(e) => startResize('w', e)}
+              className="absolute inset-y-3 left-0 z-20 w-1.5 cursor-ew-resize"
+              aria-hidden="true"
+            />
+            <div
+              onMouseDown={(e) => startResize('nw', e)}
+              className="absolute left-0 top-0 z-30 h-3 w-3 cursor-nwse-resize"
+              aria-hidden="true"
+            />
+            <div
+              onMouseDown={(e) => startResize('ne', e)}
+              className="absolute right-0 top-0 z-30 h-3 w-3 cursor-nesw-resize"
+              aria-hidden="true"
+            />
+            <div
+              onMouseDown={(e) => startResize('sw', e)}
+              className="absolute bottom-0 left-0 z-30 h-3 w-3 cursor-nesw-resize"
+              aria-hidden="true"
+            />
+            <div
+              onMouseDown={(e) => startResize('se', e)}
+              className="absolute bottom-0 right-0 z-30 flex h-4 w-4 cursor-nwse-resize items-end justify-end p-0.5 opacity-45 transition-opacity hover:opacity-90"
+              title="Drag to resize"
+              aria-hidden="true"
+            >
+              <svg width="9" height="9" viewBox="0 0 9 9" fill="none">
+                <path d="M8 1L1 8M8 4.5L4.5 8M8 7.5L7.5 8" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" />
+              </svg>
+            </div>
+          </>
+        )}
       </div>
     </div>
   )

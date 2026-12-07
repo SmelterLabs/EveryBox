@@ -1151,6 +1151,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
                                     bcc: m.bcc.map((p) => p.email).filter(Boolean).join(', '),
                                     subject: m.subject || selectedThread.subject,
                                     body: m.bodyText || '',
+                                    bodyHtml: m.bodyHtml || undefined,
                                     replyToThreadId: selectedThread.id,
                                     draftThreadId: selectedThread.messages.length === 1 ? selectedThread.id : undefined,
                                     draftRemoteId: m.remoteId,

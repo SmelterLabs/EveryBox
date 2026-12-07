@@ -258,6 +258,13 @@ textarea:focus-visible,
   text-underline-offset: 2px;
 }
 
+.composer-editor blockquote {
+  margin: 0.6em 0;
+  padding-left: 0.9em;
+  border-left: 2px solid var(--border-strong);
+  color: var(--text-secondary);
+}
+
 .app-drag {
   -webkit-app-region: drag;
 }

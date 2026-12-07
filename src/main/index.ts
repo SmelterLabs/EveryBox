@@ -207,6 +207,16 @@ function createWindow(): void {
     mainWindow.setIcon(appIcon)
   }
 
+  // Explicitly show the window so launching from a hidden parent process on Windows
+  // (STARTUPINFO.wShowWindow = SW_HIDE) never leaves EveryBox running invisibly.
+  mainWindow.show()
+  mainWindow.once('ready-to-show', () => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.show()
+      mainWindow.focus()
+    }
+  })
+
   mainWindow.on('focus', () => {
     mainWindow?.flashFrame(false)
   })
