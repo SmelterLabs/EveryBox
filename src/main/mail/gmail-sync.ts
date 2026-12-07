@@ -1,8 +1,9 @@
 import { randomUUID } from 'crypto'
 import { readFileSync } from 'fs'
 import { Readable } from 'stream'
-import { google, type gmail_v1 } from 'googleapis'
+import type { gmail_v1 } from 'googleapis'
 import type { OAuth2Client } from 'google-auth-library'
+import { createGmailClient } from './google-apis'
 import type { GlassmailDB } from '../db/database'
 import type { Account, Attachment, EmailAddress, Folder, Message, SendEmailPayload } from '../../shared/types'
 import { cleanSnippet } from '../../shared/html-entities'
@@ -541,7 +542,7 @@ export async function syncGmailAccount(
   db: GlassmailDB,
   maxMessages = 60
 ): Promise<{ synced: number; mode: 'incremental' | 'full' }> {
-  const gmail = google.gmail({ version: 'v1', auth })
+  const gmail = createGmailClient(auth)
   return syncGmailAccountWithClient(account, gmail, db, maxMessages)
 }
 
@@ -714,7 +715,7 @@ export async function syncGmailLabel(
   folder: Folder,
   maxMessages = 50
 ): Promise<{ synced: number }> {
-  const gmail = google.gmail({ version: 'v1', auth })
+  const gmail = createGmailClient(auth)
   return syncGmailLabelWithClient(account, gmail, db, folder, maxMessages)
 }
 
@@ -724,7 +725,7 @@ export async function modifyGmailThread(
   addLabelIds: string[],
   removeLabelIds: string[]
 ): Promise<void> {
-  const gmail = google.gmail({ version: 'v1', auth })
+  const gmail = createGmailClient(auth)
   await gmail.users.threads.modify({
     userId: 'me',
     id: remoteThreadId,
@@ -733,13 +734,13 @@ export async function modifyGmailThread(
 }
 
 export async function trashGmailThread(auth: OAuth2Client, remoteThreadId: string): Promise<void> {
-  const gmail = google.gmail({ version: 'v1', auth })
+  const gmail = createGmailClient(auth)
   await gmail.users.threads.trash({ userId: 'me', id: remoteThreadId })
 }
 
 export async function deleteGmailDraftByMessageId(auth: OAuth2Client, remoteMessageId: string): Promise<void> {
   if (!remoteMessageId) return
-  const gmail = google.gmail({ version: 'v1', auth })
+  const gmail = createGmailClient(auth)
   try {
     const list = await gmail.users.drafts.list({ userId: 'me', maxResults: 50 })
     const match = (list.data.drafts || []).find((d) => d.message?.id === remoteMessageId)
@@ -768,7 +769,7 @@ export async function fetchGmailAttachment(
   remoteMessageId: string,
   remoteAttachmentId: string
 ): Promise<Buffer> {
-  const gmail = google.gmail({ version: 'v1', auth })
+  const gmail = createGmailClient(auth)
   const res = await gmail.users.messages.attachments.get({
     userId: 'me',
     messageId: remoteMessageId,
@@ -823,7 +824,7 @@ export async function sendGmailMessage(
   payload: SendEmailPayload,
   remoteThreadId?: string
 ): Promise<void> {
-  const gmail = google.gmail({ version: 'v1', auth })
+  const gmail = createGmailClient(auth)
 
   // Resolve any attached files (local disk files OR existing remote Gmail draft attachments)
   const resolvedAttachments: { filename: string; mimeType: string; data: Buffer }[] = []
@@ -984,7 +985,7 @@ export async function createGmailLabel(
   name: string,
   color?: string | null
 ): Promise<{ id: string; name: string; color?: string | null }> {
-  const gmail = google.gmail({ version: 'v1', auth })
+  const gmail = createGmailClient(auth)
   const mappedColor = color ? mapHexToGmailLabelColor(color) : null
   const res = await gmail.users.labels.create({
     userId: 'me',
@@ -1011,7 +1012,7 @@ export async function renameGmailLabel(
   oldPath: string,
   newPath: string
 ): Promise<{ id: string; name: string; childRenames: { remoteId: string; oldPath: string; newPath: string }[] }> {
-  const gmail = google.gmail({ version: 'v1', auth })
+  const gmail = createGmailClient(auth)
 
   // Discover any child labels under oldPath/* before patching so we can batch-patch them cleanly
   const listRes = await gmail.users.labels.list({ userId: 'me' })
@@ -1055,7 +1056,7 @@ export async function deleteGmailLabel(
   labelId: string,
   opts?: { deleteChildren?: boolean; oldPath?: string }
 ): Promise<{ deletedIds: string[] }> {
-  const gmail = google.gmail({ version: 'v1', auth })
+  const gmail = createGmailClient(auth)
   const deletedIds: string[] = []
 
   if (opts?.deleteChildren && opts.oldPath) {
@@ -1093,7 +1094,7 @@ export async function updateGmailLabelColor(
   labelId: string,
   hexColor: string | null
 ): Promise<void> {
-  const gmail = google.gmail({ version: 'v1', auth })
+  const gmail = createGmailClient(auth)
   const mapped = hexColor ? mapHexToGmailLabelColor(hexColor) : null
   await gmail.users.labels.patch({
     userId: 'me',
@@ -1109,7 +1110,7 @@ export async function fetchGmailRawMessage(
   remoteMessageId: string
 ): Promise<{ raw: Buffer; isRead: boolean; isStarred: boolean; internalDate?: Date } | null> {
   if (!remoteMessageId) return null
-  const gmail = google.gmail({ version: 'v1', auth })
+  const gmail = createGmailClient(auth)
   const res = await gmail.users.messages.get({
     userId: 'me',
     id: remoteMessageId,
@@ -1139,7 +1140,7 @@ export async function insertGmailRawMessage(
     threadId?: string
   }
 ): Promise<{ ok: boolean; id?: string; threadId?: string; error?: string }> {
-  const gmail = google.gmail({ version: 'v1', auth })
+  const gmail = createGmailClient(auth)
   const labelIds: string[] = []
 
   if (opts.targetRole === 'inbox') {

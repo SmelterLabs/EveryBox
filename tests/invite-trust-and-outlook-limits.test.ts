@@ -28,7 +28,7 @@ vi.mock('child_process', async (importOriginal) => {
 })
 
 const insert = vi.fn(async (_params: unknown) => ({ data: { id: 'created-1', htmlLink: 'https://calendar.example.com/e' } }))
-vi.mock('googleapis', () => ({ google: { calendar: () => ({ events: { insert } }) } }))
+vi.mock('../src/main/mail/google-apis', () => ({ createCalendarClient: () => ({ events: { insert } }) }))
 vi.mock('../src/main/mail/gmail-oauth', () => ({ getAuthorizedGoogleClient: () => ({}) }))
 vi.mock('../src/main/security/secrets', () => ({ getGoogleOAuthClientSecret: () => 'client-secret' }))
 

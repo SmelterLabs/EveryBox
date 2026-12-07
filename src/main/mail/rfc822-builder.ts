@@ -1,5 +1,14 @@
-import nodemailer from 'nodemailer'
+import type nodemailerNs from 'nodemailer'
 import type { EmailAddress, Message } from '../../shared/types'
+
+let cachedNodemailer: typeof nodemailerNs | null = null
+async function getNodemailer(): Promise<typeof nodemailerNs> {
+  if (!cachedNodemailer) {
+    const mod = await import('nodemailer')
+    cachedNodemailer = mod.default ?? (mod as unknown as typeof nodemailerNs)
+  }
+  return cachedNodemailer
+}
 
 export interface Rfc822AttachmentInput {
   filename: string
@@ -42,6 +51,7 @@ export async function buildRfc822FromMessage(
   },
   attachments: Rfc822AttachmentInput[] = []
 ): Promise<Buffer> {
+  const nodemailer = await getNodemailer()
   const transporter = nodemailer.createTransport({
     streamTransport: true,
     buffer: true,

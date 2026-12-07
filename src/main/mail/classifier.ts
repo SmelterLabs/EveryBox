@@ -1,4 +1,4 @@
-import ICAL from 'ical.js'
+import { getIcal } from '../calendar/ical-loader'
 import type { CalendarInvite, EmailAddress } from '../../shared/types'
 import { extractIcsVEventDetails } from '../calendar/calendar-utils'
 
@@ -75,8 +75,9 @@ const MAX_INVITE_ICS_CHARS = 1024 * 1024
 export function parseIcsInvite(rawIcs: string, accountEmail?: string): CalendarInvite | undefined {
   if (rawIcs.length > MAX_INVITE_ICS_CHARS) return undefined
   try {
-    const jcal = ICAL.parse(rawIcs)
-    const comp = new ICAL.Component(jcal)
+    const ical = getIcal()
+    const jcal = ical.parse(rawIcs)
+    const comp = new ical.Component(jcal)
     const vevent = comp.getFirstSubcomponent('vevent')
     if (!vevent) return undefined
     const details = extractIcsVEventDetails(vevent)

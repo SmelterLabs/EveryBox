@@ -1,5 +1,15 @@
-import ICAL from 'ical.js'
-import { createDAVClient } from 'tsdav'
+import type ICAL from 'ical.js'
+import type { createDAVClient as CreateDAVClientFn } from 'tsdav'
+import { getIcal } from './ical-loader'
+
+let cachedCreateDAVClient: typeof CreateDAVClientFn | null = null
+async function getCreateDAVClient(): Promise<typeof CreateDAVClientFn> {
+  if (!cachedCreateDAVClient) {
+    const mod = await import('tsdav')
+    cachedCreateDAVClient = mod.createDAVClient
+  }
+  return cachedCreateDAVClient
+}
 import type { GlassmailDB } from '../db/database'
 import type { SecretStore } from '../security/secrets'
 import type { Account, CalendarEvent, CreateCalendarEventPayload } from '../../shared/types'
@@ -72,6 +82,7 @@ async function openCalDavClient(account: Account, secrets: SecretStore) {
       ? secrets.get(`imap_pass:${account.id}`)
       : null)
   if (!password) return null
+  const createDAVClient = await getCreateDAVClient()
   return createDAVClient({
     serverUrl: server.href,
     credentials: { username: account.caldavUsername || account.email, password },
@@ -97,15 +108,20 @@ const spendRecurStep = (): void => {
   recurStepsLeft -= 1
   if (recurStepsLeft < 0 || Date.now() > recurDeadline) throw new Error('This repeat rule takes too long to expand')
 }
-const checkContractingRules = ICAL.RecurIterator.prototype.check_contracting_rules
-ICAL.RecurIterator.prototype.check_contracting_rules = function (this: ICAL.RecurIterator) {
-  spendRecurStep()
-  return checkContractingRules.call(this)
-}
-const expandYearDays = ICAL.RecurIterator.prototype.expand_year_days
-ICAL.RecurIterator.prototype.expand_year_days = function (this: ICAL.RecurIterator, year: number) {
-  spendRecurStep()
-  return expandYearDays.call(this, year)
+let recurBudgetPatched = false
+function ensureRecurBudgetPatched(ical: typeof ICAL): void {
+  if (recurBudgetPatched) return
+  recurBudgetPatched = true
+  const checkContractingRules = ical.RecurIterator.prototype.check_contracting_rules
+  ical.RecurIterator.prototype.check_contracting_rules = function (this: ICAL.RecurIterator) {
+    spendRecurStep()
+    return checkContractingRules.call(this)
+  }
+  const expandYearDays = ical.RecurIterator.prototype.expand_year_days
+  ical.RecurIterator.prototype.expand_year_days = function (this: ICAL.RecurIterator, year: number) {
+    spendRecurStep()
+    return expandYearDays.call(this, year)
+  }
 }
 
 export function ingestIcsText(
@@ -122,8 +138,10 @@ export function ingestIcsText(
   let storedChars = 0
   const ingestDeadline = Date.now() + MAX_RECUR_MS_PER_INGEST
   try {
-    const jcal = ICAL.parse(icsText)
-    const comp = new ICAL.Component(jcal)
+    const ical = getIcal()
+    ensureRecurBudgetPatched(ical)
+    const jcal = ical.parse(icsText)
+    const comp = new ical.Component(jcal)
     const vevents = comp.getAllSubcomponents('vevent').slice(0, MAX_VEVENTS_PER_INGEST)
     const windowStart = Date.now() - 180 * 24 * 3600 * 1000
     const windowEnd = Date.now() + 365 * 24 * 3600 * 1000
@@ -143,7 +161,7 @@ export function ingestIcsText(
       try {
         const details = extractIcsVEventDetails(vevent)
         if (!details) continue
-        const ev = new ICAL.Event(vevent)
+        const ev = new ical.Event(vevent)
         // Every row of this event carries the same text, so its size is counted once per row
         const rowChars =
           details.title.length +

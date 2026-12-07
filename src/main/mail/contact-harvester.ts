@@ -4,7 +4,7 @@ import { unlinkSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { promisify } from 'util'
-import { google } from 'googleapis'
+import { createGmailClient } from './google-apis'
 import { POWERSHELL_EXE } from '../security/guards'
 import type { GlassmailDB } from '../db/database'
 import { getGoogleOAuthClientSecret, type SecretStore } from '../security/secrets'
@@ -80,7 +80,7 @@ async function harvestGmailContacts(
   const auth = getAuthorizedGoogleClient(account.id, settings.googleOAuthClientId, clientSecret, secrets)
   if (!auth) throw new Error('Gmail authorization missing or expired.')
 
-  const gmail = google.gmail({ version: 'v1', auth })
+  const gmail = createGmailClient(auth)
   const messageIds: string[] = []
   let pageToken: string | undefined
   while (messageIds.length < maxMessages) {
@@ -320,7 +320,7 @@ async function harvestImapContacts(
   if (!pass || !account.imapHost) {
     throw new Error('IMAP credentials not configured.')
   }
-  const client = createImapClient({
+  const client = await createImapClient({
     host: account.imapHost,
     port: account.imapPort || 993,
     secure: account.imapSecure !== false,
