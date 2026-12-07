@@ -1,9 +1,10 @@
-import React, { useState } from 'react'
+import React, { useEffect, useMemo, useState } from 'react'
 import {
   Copy,
   Download,
   ExternalLink,
   FileArchive,
+  FileCode2,
   FileImage,
   FileSpreadsheet,
   FileText,
@@ -13,6 +14,7 @@ import {
 } from 'lucide-react'
 import { ContextMenu, type ContextMenuState } from './ContextMenu'
 import type { Attachment, Folder } from '../../../shared/types'
+import { resolveAttachmentExtension } from '../../../shared/attachmentUtils'
 import { displayFileName } from '../utils/displayText'
 
 interface AttachmentBarProps {
@@ -25,37 +27,79 @@ interface AttachmentBarProps {
   className?: string
 }
 
-function getFileVisual(filename: string): {
-  label: string
+// Renderer-side cache of native OS file icons keyed by dotted extension (e.g. ".pdf" -> PNG data URL)
+const osIconCache = new Map<string, string | null>()
+const osIconInFlight = new Map<string, Promise<string | null>>()
+
+function fetchOsFileIcon(ext: string): Promise<string | null> {
+  if (!ext) return Promise.resolve(null)
+  if (osIconCache.has(ext)) return Promise.resolve(osIconCache.get(ext) ?? null)
+  const existing = osIconInFlight.get(ext)
+  if (existing) return existing
+  const getter = window.glassmail?.getFileIcon
+  if (typeof getter !== 'function') return Promise.resolve(null)
+  const promise = getter(ext)
+    .then((url) => {
+      osIconCache.set(ext, url || null)
+      return url || null
+    })
+    .catch(() => {
+      osIconCache.set(ext, null)
+      return null
+    })
+    .finally(() => {
+      osIconInFlight.delete(ext)
+    })
+  osIconInFlight.set(ext, promise)
+  return promise
+}
+
+function getFileVisual(extWithDot: string): {
+  extBadge: string
   bg: string
   color: string
   Icon: React.ComponentType<{ size?: number; style?: React.CSSProperties }>
 } {
-  const ext = (filename.split('.').pop() || '').toLowerCase()
+  const ext = extWithDot.replace(/^\./, '').toLowerCase()
   if (ext === 'pdf') {
-    return { label: 'PDF', bg: 'rgba(239, 68, 68, 0.14)', color: '#ef4444', Icon: FileText }
+    return { extBadge: '.PDF', bg: 'rgba(239, 68, 68, 0.12)', color: '#ef4444', Icon: FileText }
   }
   if (['xls', 'xlsx', 'xlsm', 'csv', 'ods'].includes(ext)) {
-    return { label: ext.toUpperCase(), bg: 'rgba(16, 185, 129, 0.14)', color: '#10b981', Icon: FileSpreadsheet }
+    return { extBadge: `.${ext.toUpperCase()}`, bg: 'rgba(16, 185, 129, 0.12)', color: '#10b981', Icon: FileSpreadsheet }
   }
-  if (['doc', 'docx', 'rtf', 'odt', 'txt'].includes(ext)) {
-    return { label: ext.toUpperCase(), bg: 'rgba(59, 130, 246, 0.14)', color: '#3b82f6', Icon: FileText }
+  if (['doc', 'docx', 'rtf', 'odt', 'txt', 'md'].includes(ext)) {
+    return { extBadge: `.${ext.toUpperCase()}`, bg: 'rgba(59, 130, 246, 0.12)', color: '#3b82f6', Icon: FileText }
   }
   if (['ppt', 'pptx', 'key'].includes(ext)) {
-    return { label: ext.toUpperCase(), bg: 'rgba(249, 115, 22, 0.14)', color: '#f97316', Icon: FileText }
+    return { extBadge: `.${ext.toUpperCase()}`, bg: 'rgba(249, 115, 22, 0.12)', color: '#f97316', Icon: FileText }
   }
-  if (['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'svg', 'heic'].includes(ext)) {
-    return { label: ext.toUpperCase(), bg: 'rgba(168, 85, 247, 0.14)', color: '#a855f7', Icon: FileImage }
+  if (['html', 'htm', 'xml', 'json', 'eml', 'ics', 'vcf'].includes(ext)) {
+    return { extBadge: `.${ext.toUpperCase()}`, bg: 'rgba(14, 165, 233, 0.12)', color: '#0ea5e9', Icon: FileCode2 }
+  }
+  if (['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'svg', 'heic', 'avif'].includes(ext)) {
+    return { extBadge: `.${ext.toUpperCase()}`, bg: 'rgba(168, 85, 247, 0.12)', color: '#a855f7', Icon: FileImage }
   }
   if (['zip', 'rar', '7z', 'tar', 'gz'].includes(ext)) {
-    return { label: ext.toUpperCase(), bg: 'rgba(245, 158, 11, 0.14)', color: '#f59e0b', Icon: FileArchive }
+    return { extBadge: `.${ext.toUpperCase()}`, bg: 'rgba(245, 158, 11, 0.12)', color: '#f59e0b', Icon: FileArchive }
   }
   return {
-    label: ext ? ext.toUpperCase() : 'FILE',
+    extBadge: ext ? `.${ext.toUpperCase()}` : 'FILE',
     bg: 'var(--accent-soft)',
     color: 'var(--accent)',
     Icon: Paperclip
   }
+}
+
+function formatDisplayFilename(filename: string, extWithDot: string): string {
+  const clean = displayFileName(filename)
+  if (!extWithDot) return clean
+  if (clean.toLowerCase().endsWith(extWithDot.toLowerCase())) return clean
+  // Legacy unnamed IMAP attachments (e.g. "attachment-0") had no extension; show the real extension
+  const lastDot = clean.lastIndexOf('.')
+  if (lastDot <= 0) {
+    return `${clean}${extWithDot}`
+  }
+  return clean
 }
 
 function formatBytes(size: number): string {
@@ -74,12 +118,62 @@ export const AttachmentBar: React.FC<AttachmentBarProps> = ({
   className = ''
 }) => {
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null)
-  const visible = attachments.filter((a) => !a.isInline)
+  const visible = useMemo(() => attachments.filter((a) => !a.isInline), [attachments])
+  const uniqueExts = useMemo(
+    () =>
+      Array.from(
+        new Set(visible.map((a) => resolveAttachmentExtension(a.filename, a.mimeType)).filter(Boolean))
+      ),
+    [visible]
+  )
+  const [osIcons, setOsIcons] = useState<Record<string, string | null>>(() => {
+    const initial: Record<string, string | null> = {}
+    for (const ext of uniqueExts) {
+      if (osIconCache.has(ext)) initial[ext] = osIconCache.get(ext) ?? null
+    }
+    return initial
+  })
+
+  useEffect(() => {
+    let cancelled = false
+    const missing = uniqueExts.filter((ext) => !osIconCache.has(ext))
+    if (missing.length === 0) {
+      setOsIcons((prev) => {
+        let changed = false
+        const next = { ...prev }
+        for (const ext of uniqueExts) {
+          const cached = osIconCache.get(ext) ?? null
+          if (next[ext] !== cached) {
+            next[ext] = cached
+            changed = true
+          }
+        }
+        return changed ? next : prev
+      })
+      return
+    }
+    void Promise.all(missing.map(async (ext) => [ext, await fetchOsFileIcon(ext)] as const)).then((entries) => {
+      if (cancelled) return
+      setOsIcons((prev) => {
+        const next = { ...prev }
+        for (const [ext, url] of entries) next[ext] = url
+        return next
+      })
+    })
+    return () => {
+      cancelled = true
+    }
+  }, [uniqueExts])
+
   if (visible.length === 0) return null
+
+  const totalBytes = visible.reduce((sum, a) => sum + (a.size || 0), 0)
+  const totalSizeStr = formatBytes(totalBytes)
 
   const buildPayload = (att: Attachment) => ({
     accountId,
     filename: att.filename,
+    mimeType: att.mimeType,
     localPath: att.localPath,
     remoteMessageId,
     remoteAttachmentId: att.remoteAttachmentId,
@@ -87,16 +181,21 @@ export const AttachmentBar: React.FC<AttachmentBarProps> = ({
     folderName
   })
 
+  const labelFor = (att: Attachment) =>
+    formatDisplayFilename(att.filename, resolveAttachmentExtension(att.filename, att.mimeType))
+
   const handleOpen = async (att: Attachment) => {
-    onToast?.(`Opening ${displayFileName(att.filename)}…`, undefined, 2500)
+    const label = labelFor(att)
+    onToast?.(`Opening ${label}…`, undefined, 2500)
     const res = await window.glassmail.openAttachment(buildPayload(att))
     if (!res.ok) {
-      onToast?.(res.error || `Could not open ${displayFileName(att.filename)}`, undefined, 4000)
+      onToast?.(res.error || `Could not open ${label}`, undefined, 4500)
     }
   }
 
   const handleDownload = async (att: Attachment, revealInFolder = false) => {
-    onToast?.(`Downloading ${displayFileName(att.filename)}…`, undefined, 2500)
+    const label = labelFor(att)
+    onToast?.(`Downloading ${label}…`, undefined, 2500)
     const res = await window.glassmail.downloadAttachment({
       ...buildPayload(att),
       revealInFolder
@@ -104,23 +203,24 @@ export const AttachmentBar: React.FC<AttachmentBarProps> = ({
     if (res.ok) {
       onToast?.(
         revealInFolder
-          ? `Saved ${displayFileName(res.filename || att.filename)} to Downloads`
-          : `Downloaded ${displayFileName(res.filename || att.filename)} to Downloads`,
+          ? `Saved ${displayFileName(res.filename || label)} to Downloads`
+          : `Downloaded ${displayFileName(res.filename || label)} to Downloads`,
         undefined,
         3500
       )
     } else {
-      onToast?.(res.error || `Could not download ${displayFileName(att.filename)}`, undefined, 4000)
+      onToast?.(res.error || `Could not download ${label}`, undefined, 4500)
     }
   }
 
   const handleSaveAs = async (att: Attachment) => {
+    const label = labelFor(att)
     const res = await window.glassmail.saveAttachmentAs(buildPayload(att))
     if (res.cancelled) return
     if (res.ok) {
-      onToast?.(`Saved ${displayFileName(att.filename)}`, undefined, 3000)
+      onToast?.(`Saved ${label}`, undefined, 3000)
     } else {
-      onToast?.(res.error || `Could not save ${displayFileName(att.filename)}`, undefined, 4000)
+      onToast?.(res.error || `Could not save ${label}`, undefined, 4500)
     }
   }
 
@@ -134,18 +234,19 @@ export const AttachmentBar: React.FC<AttachmentBarProps> = ({
         3500
       )
     } else {
-      onToast?.(res.error || 'Could not save attachments', undefined, 4000)
+      onToast?.(res.error || 'Could not save attachments', undefined, 4500)
     }
   }
 
   const openCardMenu = (e: React.MouseEvent, att: Attachment) => {
     e.preventDefault()
     e.stopPropagation()
+    const label = labelFor(att)
     setContextMenu({
       x: e.clientX,
       y: e.clientY,
       items: [
-        { type: 'header', label: displayFileName(att.filename) },
+        { type: 'header', label },
         {
           label: 'Open',
           icon: <ExternalLink size={13} />,
@@ -171,8 +272,8 @@ export const AttachmentBar: React.FC<AttachmentBarProps> = ({
           label: 'Copy filename',
           icon: <Copy size={13} />,
           onClick: async () => {
-            await window.glassmail.copyText(displayFileName(att.filename), 'Copied filename')
-            onToast?.(`Copied "${displayFileName(att.filename)}"`, undefined, 2500)
+            await window.glassmail.copyText(label, 'Copied filename')
+            onToast?.(`Copied "${label}"`, undefined, 2500)
           }
         }
       ]
@@ -189,12 +290,13 @@ export const AttachmentBar: React.FC<AttachmentBarProps> = ({
     >
       <div className="mb-2.5 flex items-center justify-between gap-2">
         <div
-          className="flex items-center gap-1.5 text-[12px] font-semibold uppercase tracking-wide"
+          className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider"
           style={{ color: 'var(--text-secondary)' }}
         >
-          <Paperclip size={14} style={{ color: 'var(--accent)' }} />
+          <Paperclip size={13} style={{ color: 'var(--accent)' }} />
           <span>
             {visible.length} {visible.length === 1 ? 'Attachment' : 'Attachments'}
+            {totalSizeStr ? ` · ${totalSizeStr}` : ''}
           </span>
         </div>
         {visible.length > 1 && (
@@ -215,40 +317,63 @@ export const AttachmentBar: React.FC<AttachmentBarProps> = ({
         )}
       </div>
 
-      <div className="flex flex-wrap gap-3">
+      <div className="flex flex-wrap gap-2.5">
         {visible.map((att) => {
-          const { label, bg, color, Icon } = getFileVisual(att.filename)
+          const extWithDot = resolveAttachmentExtension(att.filename, att.mimeType)
+          const { extBadge, bg, color, Icon } = getFileVisual(extWithDot)
+          const nativeIconUrl = extWithDot ? osIcons[extWithDot] : null
+          const shownName = formatDisplayFilename(att.filename, extWithDot)
           const sizeStr = formatBytes(att.size)
+
           return (
             <div
               key={att.id}
               onContextMenu={(e) => openCardMenu(e, att)}
-              className="group flex min-w-[270px] max-w-[420px] items-center overflow-hidden rounded-xl border transition hover:border-[var(--accent)] hover:shadow-sm"
+              className="group flex min-w-[260px] max-w-[380px] items-center overflow-hidden rounded-xl border transition hover:border-[var(--accent)] hover:shadow-sm"
               style={{ background: 'var(--bg-main)', borderColor: 'var(--border-strong)' }}
             >
               {/* Primary click area: Open file */}
               <button
                 type="button"
                 onClick={() => void handleOpen(att)}
-                className="flex min-w-0 flex-1 items-center gap-3.5 px-4 py-3 text-left transition hover:bg-[var(--bg-hover)]"
-                title={`Click to open ${displayFileName(att.filename)} (right-click for more options)`}
+                className="flex min-w-0 flex-1 items-center gap-3 px-3.5 py-2.5 text-left transition hover:bg-[var(--bg-hover)]"
+                title={`Click to open ${shownName} (right-click for more options)`}
               >
                 <div
-                  className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl"
-                  style={{ background: bg }}
+                  className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border"
+                  style={{
+                    background: nativeIconUrl
+                      ? 'color-mix(in srgb, var(--bg-elevated) 65%, var(--bg-main))'
+                      : bg,
+                    borderColor: nativeIconUrl ? 'var(--border-subtle)' : 'transparent'
+                  }}
                 >
-                  <Icon size={22} style={{ color }} />
+                  {nativeIconUrl ? (
+                    <img
+                      src={nativeIconUrl}
+                      alt={extBadge}
+                      className="h-7 w-7 object-contain"
+                      draggable={false}
+                    />
+                  ) : (
+                    <Icon size={20} style={{ color }} />
+                  )}
                 </div>
                 <div className="min-w-0 flex-1">
                   <div
-                    className="truncate text-[14px] font-semibold leading-snug"
+                    className="truncate text-[13.5px] font-semibold leading-snug"
                     style={{ color: 'var(--text-primary)' }}
                   >
-                    {displayFileName(att.filename)}
+                    {shownName}
                   </div>
-                  <div className="mt-0.5 text-[12px] font-medium" style={{ color: 'var(--text-muted)' }}>
-                    {label}
-                    {sizeStr ? ` · ${sizeStr}` : ''}
+                  <div className="mt-1 flex items-center gap-1.5 text-[11px] font-medium">
+                    <span
+                      className="inline-flex items-center rounded px-1.5 py-0.5 font-mono text-[10.5px] font-semibold leading-none tracking-tight"
+                      style={{ background: bg, color }}
+                    >
+                      {extBadge}
+                    </span>
+                    {sizeStr && <span style={{ color: 'var(--text-muted)' }}>{sizeStr}</span>}
                   </div>
                 </div>
               </button>
@@ -264,12 +389,12 @@ export const AttachmentBar: React.FC<AttachmentBarProps> = ({
                     e.stopPropagation()
                     void handleDownload(att, false)
                   }}
-                  className="flex h-9 w-9 items-center justify-center rounded-lg transition hover:bg-[var(--bg-hover)]"
+                  className="flex h-8 w-8 items-center justify-center rounded-lg transition hover:bg-[var(--bg-hover)]"
                   style={{ color: 'var(--text-secondary)' }}
                   title="Download to Downloads folder"
-                  aria-label={`Download ${displayFileName(att.filename)}`}
+                  aria-label={`Download ${shownName}`}
                 >
-                  <Download size={16} />
+                  <Download size={15} />
                 </button>
                 <button
                   type="button"
@@ -277,12 +402,12 @@ export const AttachmentBar: React.FC<AttachmentBarProps> = ({
                     e.stopPropagation()
                     void handleSaveAs(att)
                   }}
-                  className="flex h-9 w-9 items-center justify-center rounded-lg transition hover:bg-[var(--bg-hover)]"
+                  className="flex h-8 w-8 items-center justify-center rounded-lg transition hover:bg-[var(--bg-hover)]"
                   style={{ color: 'var(--text-secondary)' }}
                   title="Save As…"
-                  aria-label={`Save ${displayFileName(att.filename)} as`}
+                  aria-label={`Save ${shownName} as`}
                 >
-                  <FolderDown size={16} />
+                  <FolderDown size={15} />
                 </button>
               </div>
             </div>

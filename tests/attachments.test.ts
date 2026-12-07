@@ -1,6 +1,7 @@
 import { extname } from 'path'
 import { describe, expect, it } from 'vitest'
 import { OPENS_DIRECTLY, attachmentCacheKey, sanitizeAttachmentFilename } from '../src/main/security/attachments'
+import { extensionFromMimeType, resolveAttachmentExtension } from '../src/shared/attachmentUtils'
 
 // Windows drops trailing dots and spaces when it opens a path; other blanks hide the real type
 const unsafeEnding = /[.\s\p{Z}\p{Cf}]$/u
@@ -111,5 +112,22 @@ describe('attachmentCacheKey', () => {
   it('is a fixed-length name that is the same for the same attachment', () => {
     expect(attachmentCacheKey(base)).toMatch(/^[0-9a-f]{32}$/)
     expect(attachmentCacheKey({ ...base })).toBe(attachmentCacheKey(base))
+  })
+})
+
+describe('attachment extension resolution', () => {
+  it('infers extensions from common MIME types', () => {
+    expect(extensionFromMimeType('text/plain; charset=utf-8')).toBe('.txt')
+    expect(extensionFromMimeType('text/html')).toBe('.html')
+    expect(extensionFromMimeType('application/pdf')).toBe('.pdf')
+    expect(extensionFromMimeType('application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')).toBe('.xlsx')
+    expect(extensionFromMimeType('application/octet-stream')).toBe('')
+  })
+
+  it('prefers the filename extension and falls back to MIME type when unnamed', () => {
+    expect(resolveAttachmentExtension('report.PDF', 'application/octet-stream')).toBe('.pdf')
+    expect(resolveAttachmentExtension('attachment-0', 'text/plain')).toBe('.txt')
+    expect(resolveAttachmentExtension('attachment-1', 'text/html')).toBe('.html')
+    expect(resolveAttachmentExtension('attachment-2', 'application/octet-stream')).toBe('')
   })
 })

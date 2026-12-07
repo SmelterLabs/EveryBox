@@ -3,6 +3,8 @@ import { basename, dirname, extname, join } from 'path'
 import { constants } from 'fs'
 import { copyFile, mkdir, readFile, realpath, rm, stat, writeFile } from 'fs/promises'
 import { randomUUID } from 'crypto'
+import { tmpdir } from 'os'
+import { extensionFromMimeType } from '../shared/attachmentUtils'
 import { GlassmailDB } from './db/database'
 import { seedDemoDataIfEmpty } from './db/seed'
 import { GOOGLE_OAUTH_SECRET_KEY, SecretStore, getGoogleOAuthClientSecret } from './security/secrets'
@@ -1173,6 +1175,7 @@ function registerIpc(): void {
   interface AttachmentLookupInput {
     accountId: string
     filename: string
+    mimeType?: string
     localPath?: string
     remoteMessageId?: string
     remoteAttachmentId?: string
@@ -1183,7 +1186,13 @@ function registerIpc(): void {
   const resolveAttachmentToCache = async (
     input: AttachmentLookupInput
   ): Promise<{ ok: true; filePath: string; safeName: string; marked: boolean } | { ok: false; error: string }> => {
-    const safeName = sanitizeAttachmentFilename(input.filename)
+    let safeName = sanitizeAttachmentFilename(input.filename)
+    if (!extname(safeName) && input.mimeType) {
+      const inferred = extensionFromMimeType(input.mimeType)
+      if (inferred) {
+        safeName = sanitizeAttachmentFilename(`${safeName}${inferred}`)
+      }
+    }
     if (input.localPath) {
       const allowedPath = await isAuthorizedAttachmentPath(input.localPath)
       if (!allowedPath) {
@@ -1864,6 +1873,26 @@ function registerIpc(): void {
     return { ok: true }
   })
   ipcMain.handle('util:open-external', (_, url: string) => safeOpenExternal(url))
+  const fileIconCache = new Map<string, string | null>()
+  const ICON_PROBE_DIR = join(tmpdir(), 'everybox-icon-probe')
+  ipcMain.handle('util:file-icon', async (_, rawExt: string): Promise<string | null> => {
+    if (typeof rawExt !== 'string') return null
+    const ext = rawExt.trim().toLowerCase()
+    if (!/^\.[a-z0-9]{1,12}$/.test(ext)) return null
+    if (fileIconCache.has(ext)) return fileIconCache.get(ext) ?? null
+    try {
+      await mkdir(ICON_PROBE_DIR, { recursive: true })
+      const probePath = join(ICON_PROBE_DIR, `probe${ext}`)
+      await writeFile(probePath, '', { flag: 'a' })
+      const icon = await app.getFileIcon(probePath, { size: 'normal' })
+      const dataUrl = icon && !icon.isEmpty() ? icon.toDataURL() : null
+      fileIconCache.set(ext, dataUrl)
+      return dataUrl
+    } catch {
+      fileIconCache.set(ext, null)
+      return null
+    }
+  })
   ipcMain.handle('window:open-thread', (_, threadId: string) => {
     openThreadWindow(threadId)
     return { ok: true }
