@@ -661,6 +661,8 @@ async function fetchAndUpsertGmailMessages(
         onMessage?.(msg, Number(data.internalDate || 0))
         db.upsertMessageAndThread(msg, data.threadId || data.id!)
         synced += 1
+        // Yield to the event loop so UI IPC calls stay responsive during multi-message Gmail sync batches
+        await new Promise<void>((r) => setImmediate(r))
       })
     )
   }

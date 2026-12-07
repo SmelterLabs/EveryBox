@@ -18,12 +18,20 @@ vi.mock('child_process', async (importOriginal) => {
   const read = (path: string): string => (existsSync(path) ? readFileSync(path, 'utf8') : '')
   return {
     ...actual,
-    // Finding the tool on PATH (Windows only)
-    spawnSync: (_exe: string, [name]: string[]) => ({ stdout: `C:\\Tools\\${name}.exe\r\n` }),
-    // Ending the process tree (Windows only)
-    execFile: (_exe: string, _args: string[], _options: unknown, done?: () => void) => {
+    // Finding the tool on PATH (where.exe) or ending the process tree (taskkill.exe) on Windows
+    execFile: (
+      exe: string,
+      args: string[],
+      _options: unknown,
+      done?: (err: Error | null, stdout?: string, stderr?: string) => void
+    ) => {
+      if (exe.toLowerCase().endsWith('where.exe')) {
+        const [name] = args
+        done?.(null, `C:\\Tools\\${name}.exe\r\n`, '')
+        return
+      }
       cli.stopped += 1
-      done?.()
+      done?.(null, '', '')
     },
     spawn: (command: string, args: string[], options: { cwd: string }) => {
       const child = Object.assign(new EventEmitter(), {

@@ -160,17 +160,115 @@ export class GlassmailDB {
     return set ? Array.from(set) : []
   }
 
+  private txDepth = 0
+
+  private runInTransaction<T>(fn: () => T): T {
+    if (this.txDepth > 0) {
+      return fn()
+    }
+    this.db.exec('BEGIN')
+    this.txDepth++
+    try {
+      const result = fn()
+      this.db.exec('COMMIT')
+      return result
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK')
+      } catch {
+        // ignore rollback error if already rolled back
+      }
+      throw err
+    } finally {
+      this.txDepth--
+    }
+  }
+
+  private deleteMessageFtsByMessageIds(messageIds: string[]): void {
+    if (messageIds.length === 0) return
+    const CHUNK = 400
+    for (let i = 0; i < messageIds.length; i += CHUNK) {
+      const slice = messageIds.slice(i, i + CHUNK)
+      const ph = slice.map(() => '?').join(',')
+      const rows = this.db
+        .prepare(`SELECT fts_rowid FROM messages_fts_rowids WHERE message_id IN (${ph})`)
+        .all(...slice) as { fts_rowid: number | bigint }[]
+      if (rows.length > 0) {
+        const rPh = rows.map(() => '?').join(',')
+        const rowids = rows.map((r) => r.fts_rowid)
+        this.db.prepare(`DELETE FROM messages_fts WHERE rowid IN (${rPh})`).run(...rowids)
+        this.db.prepare(`DELETE FROM messages_fts_rowids WHERE message_id IN (${ph})`).run(...slice)
+      }
+    }
+  }
+
+  private deleteMessageFtsByThreadIds(threadIds: string[]): void {
+    if (threadIds.length === 0) return
+    const CHUNK = 400
+    const messageIds: string[] = []
+    for (let i = 0; i < threadIds.length; i += CHUNK) {
+      const slice = threadIds.slice(i, i + CHUNK)
+      const ph = slice.map(() => '?').join(',')
+      const rows = this.db
+        .prepare(`SELECT id FROM messages WHERE thread_id IN (${ph})`)
+        .all(...slice) as { id: string }[]
+      for (const r of rows) messageIds.push(r.id)
+    }
+    this.deleteMessageFtsByMessageIds(messageIds)
+  }
+
+  private deleteMessageFtsByAccountId(accountId: string): void {
+    const rows = this.db
+      .prepare('SELECT id FROM messages WHERE account_id = ?')
+      .all(accountId) as { id: string }[]
+    this.deleteMessageFtsByMessageIds(rows.map((r) => r.id))
+  }
+
+  private upsertMessageFts(
+    messageId: string,
+    threadId: string,
+    accountId: string,
+    subject: string,
+    sender: string,
+    recipients: string,
+    bodyText: string
+  ): void {
+    this.deleteMessageFtsByMessageIds([messageId])
+    const info = this.db
+      .prepare(
+        'INSERT INTO messages_fts (message_id, thread_id, account_id, subject, sender, recipients, body_text) VALUES (?, ?, ?, ?, ?, ?, ?)'
+      )
+      .run(messageId, threadId, accountId, subject, sender, recipients, bodyText)
+    this.db
+      .prepare('INSERT OR REPLACE INTO messages_fts_rowids (message_id, fts_rowid) VALUES (?, ?)')
+      .run(messageId, info.lastInsertRowid)
+  }
+
+  private updateMessageFtsThreadId(messageId: string, threadId: string): void {
+    const row = this.db
+      .prepare('SELECT fts_rowid FROM messages_fts_rowids WHERE message_id = ?')
+      .get(messageId) as { fts_rowid: number | bigint } | undefined
+    if (row) {
+      this.db.prepare('UPDATE messages_fts SET thread_id = ? WHERE rowid = ?').run(threadId, row.fts_rowid)
+    }
+  }
+
   // readOnly is for the local agent server: it may only read, and never creates or migrates tables
   constructor(userDataDir: string, opts: { readOnly?: boolean } = {}) {
     // nosemgrep: javascript.lang.security.audit.path-traversal.path-join-resolve-traversal.path-join-resolve-traversal -- the app's own data folder plus a fixed file name
     this.dbPath = join(userDataDir, 'glassmail.sqlite')
     if (opts.readOnly) {
       this.db = new DatabaseSync(this.dbPath, { readOnly: true })
+      this.db.exec('PRAGMA busy_timeout = 5000;')
       return
     }
     mkdirSync(dirname(this.dbPath), { recursive: true })
     this.db = new DatabaseSync(this.dbPath)
     this.db.exec('PRAGMA journal_mode = WAL;')
+    this.db.exec('PRAGMA synchronous = NORMAL;')
+    this.db.exec('PRAGMA cache_size = -32000;')
+    this.db.exec('PRAGMA temp_store = MEMORY;')
+    this.db.exec('PRAGMA busy_timeout = 5000;')
     this.db.exec('PRAGMA foreign_keys = ON;')
     // Deleted mail is overwritten on disk instead of lingering in free pages.
     this.db.exec('PRAGMA secure_delete = ON;')
@@ -354,6 +452,11 @@ export class GlassmailDB {
         sender,
         recipients,
         body_text
+      );
+
+      CREATE TABLE IF NOT EXISTS messages_fts_rowids (
+        message_id TEXT PRIMARY KEY,
+        fts_rowid INTEGER NOT NULL
       );
 
       CREATE TABLE IF NOT EXISTS attachments (
@@ -726,8 +829,28 @@ export class GlassmailDB {
         `CREATE INDEX IF NOT EXISTS idx_messages_account_message_id_header ON messages(account_id, message_id_header)`
       )
       this.db.exec(`CREATE INDEX IF NOT EXISTS idx_threads_account_remote ON threads(account_id, remote_thread_id)`)
+      this.db.exec(
+        `CREATE INDEX IF NOT EXISTS idx_messages_account_folder_date ON messages(account_id, folder_role, date, remote_id)`
+      )
+      this.db.exec(`CREATE INDEX IF NOT EXISTS idx_messages_sent_folder ON messages(is_sent, folder_role)`)
     } catch {
       // Indexes already exist
+    }
+
+    // One-time backfill of messages_fts_rowids so FTS5 deletes/updates use O(1) rowid lookups instead of full-table scans
+    const ftsMapFlag = this.db
+      .prepare("SELECT value FROM kv_settings WHERE key = 'migration:fts_rowids_v1'")
+      .get() as { value: string } | undefined
+    if (!ftsMapFlag) {
+      this.runInTransaction(() => {
+        this.db.exec('DELETE FROM messages_fts_rowids')
+        this.db.exec(
+          'INSERT OR REPLACE INTO messages_fts_rowids (message_id, fts_rowid) SELECT message_id, rowid FROM messages_fts'
+        )
+        this.db
+          .prepare("INSERT OR REPLACE INTO kv_settings (key, value) VALUES ('migration:fts_rowids_v1', '1')")
+          .run()
+      })
     }
 
     // Decode any HTML-entity-encoded snippets (e.g. Gmail's `&#39;`, `&amp;`) already cached in SQLite
@@ -771,7 +894,6 @@ export class GlassmailDB {
          ) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       const moveMsg = this.db.prepare('UPDATE messages SET thread_id = ? WHERE id = ?')
-      const moveFts = this.db.prepare('UPDATE messages_fts SET thread_id = ? WHERE message_id = ?')
       const delThread = this.db.prepare('DELETE FROM threads WHERE id = ?')
       const delAiMeta = this.db.prepare('DELETE FROM thread_ai_meta WHERE thread_id = ?')
       const delPredraft = this.db.prepare('DELETE FROM thread_predrafts WHERE thread_id = ?')
@@ -843,7 +965,7 @@ export class GlassmailDB {
               m.unsubscribe_mailto ?? null
             )
             moveMsg.run(newThreadId, m.id)
-            moveFts.run(newThreadId, m.id)
+            this.updateMessageFtsThreadId(m.id, newThreadId)
             touchedNewThreadIds.add(newThreadId)
           }
 
@@ -1202,24 +1324,26 @@ export class GlassmailDB {
   }
 
   deleteAccount(id: string): void {
-    this.db.prepare('DELETE FROM messages_fts WHERE account_id = ?').run(id)
-    // Contacts learned only through this account leave with it
-    this.db
-      .prepare(
-        `DELETE FROM contacts
-         WHERE email IN (SELECT email FROM contact_accounts WHERE account_id = ?)
-           AND email NOT IN (SELECT email FROM contact_accounts WHERE account_id != ?)`
-      )
-      .run(id, id)
-    this.db.prepare('DELETE FROM contact_accounts WHERE account_id = ?').run(id)
-    // Tables without a foreign key to the account: AI drafts and notes, reminders, queued actions, logs
-    for (const table of ['thread_ai_meta', 'autopilot_logs', 'autopilot_rule_answers', 'user_habit_events']) {
-      this.db.prepare(`DELETE FROM ${table} WHERE thread_id IN (SELECT id FROM threads WHERE account_id = ?)`).run(id)
-    }
-    for (const table of ['thread_predrafts', 'reminders', 'offline_queue']) {
-      this.db.prepare(`DELETE FROM ${table} WHERE account_id = ?`).run(id)
-    }
-    this.db.prepare('DELETE FROM accounts WHERE id = ?').run(id)
+    this.runInTransaction(() => {
+      this.deleteMessageFtsByAccountId(id)
+      // Contacts learned only through this account leave with it
+      this.db
+        .prepare(
+          `DELETE FROM contacts
+           WHERE email IN (SELECT email FROM contact_accounts WHERE account_id = ?)
+             AND email NOT IN (SELECT email FROM contact_accounts WHERE account_id != ?)`
+        )
+        .run(id, id)
+      this.db.prepare('DELETE FROM contact_accounts WHERE account_id = ?').run(id)
+      // Tables without a foreign key to the account: AI drafts and notes, reminders, queued actions, logs
+      for (const table of ['thread_ai_meta', 'autopilot_logs', 'autopilot_rule_answers', 'user_habit_events']) {
+        this.db.prepare(`DELETE FROM ${table} WHERE thread_id IN (SELECT id FROM threads WHERE account_id = ?)`).run(id)
+      }
+      for (const table of ['thread_predrafts', 'reminders', 'offline_queue']) {
+        this.db.prepare(`DELETE FROM ${table} WHERE account_id = ?`).run(id)
+      }
+      this.db.prepare('DELETE FROM accounts WHERE id = ?').run(id)
+    })
   }
 
   clearDemoAccounts(): void {
@@ -1944,7 +2068,7 @@ export class GlassmailDB {
             if (m.remote_id) this.recentDeletedRemoteIds.set(`${m.account_id}|${m.remote_id}`, exp)
           }
           this.recordThreadMutation(matchingThreadIds, { deleted: true }, 90_000)
-          this.db.prepare(`DELETE FROM messages_fts WHERE thread_id IN (${tPh})`).run(...matchingThreadIds)
+          this.deleteMessageFtsByThreadIds(matchingThreadIds)
           this.db.prepare(`DELETE FROM threads WHERE id IN (${tPh})`).run(...matchingThreadIds)
         } else {
           const destRole: Folder['role'] =
@@ -2057,6 +2181,7 @@ export class GlassmailDB {
     }
     const cleanedSnippet = cleanSnippet(msg.snippet || '')
     const cleanedSubject = repairMojibake(msg.subject || '') || '(No subject)'
+    this.runInTransaction(() => {
     this.db
       .prepare(`
         INSERT INTO threads (
@@ -2175,13 +2300,10 @@ export class GlassmailDB {
         )
     }
 
-    // Update FTS index
-    this.db.prepare('DELETE FROM messages_fts WHERE message_id = ?').run(msg.id)
+    // Update FTS index (O(1) via messages_fts_rowids)
     const senderStr = `${msg.from.name} ${msg.from.email}`
     const recipStr = [...msg.to, ...msg.cc].map((r) => `${r.name} ${r.email}`).join(' ')
-    this.db
-      .prepare('INSERT INTO messages_fts (message_id, thread_id, account_id, subject, sender, recipients, body_text) VALUES (?, ?, ?, ?, ?, ?, ?)')
-      .run(msg.id, msg.threadId, msg.accountId, msg.subject || '', senderStr, recipStr, msg.bodyText || '')
+    this.upsertMessageFts(msg.id, msg.threadId, msg.accountId, msg.subject || '', senderStr, recipStr, msg.bodyText || '')
 
     // Continuously enrich local contact autocomplete index from newly synced messages
     try {
@@ -2285,6 +2407,7 @@ export class GlassmailDB {
     if (capture) {
       capture.add(msg.threadId)
     }
+    })
   }
 
   /**
@@ -2321,12 +2444,12 @@ export class GlassmailDB {
     if (stale.length === 0) return 0
 
     const affectedThreads = new Set<string>()
+    this.runInTransaction(() => {
     const delMsg = this.db.prepare('DELETE FROM messages WHERE id = ?')
-    const delFts = this.db.prepare('DELETE FROM messages_fts WHERE message_id = ?')
+    this.deleteMessageFtsByMessageIds(stale.map((s) => s.id))
 
     for (const s of stale) {
       delMsg.run(s.id)
-      delFts.run(s.id)
       affectedThreads.add(s.thread_id)
     }
 
@@ -2398,6 +2521,7 @@ export class GlassmailDB {
           )
       }
     }
+    })
 
     return stale.length
   }
@@ -3360,8 +3484,10 @@ export class GlassmailDB {
       if (m.remote_id) this.recentDeletedRemoteIds.set(`${m.account_id}|${m.remote_id}`, exp)
     }
     this.recordThreadMutation(threadIds, { deleted: true }, 90_000)
-    this.db.prepare(`DELETE FROM messages_fts WHERE thread_id IN (${ph})`).run(...threadIds)
-    this.db.prepare(`DELETE FROM threads WHERE id IN (${ph})`).run(...threadIds)
+    this.runInTransaction(() => {
+      this.deleteMessageFtsByThreadIds(threadIds)
+      this.db.prepare(`DELETE FROM threads WHERE id IN (${ph})`).run(...threadIds)
+    })
   }
 
   emptyFolder(role: 'trash' | 'junk', accountIds?: string[]): void {
@@ -5315,10 +5441,12 @@ export class GlassmailDB {
     const msgIds = rows.map((r) => r.id)
     const threadIds = Array.from(new Set(rows.map((r) => r.thread_id)))
     const msgPh = msgIds.map(() => '?').join(',')
-    this.db.prepare(`DELETE FROM messages_fts WHERE message_id IN (${msgPh})`).run(...msgIds)
-    this.db.prepare(`DELETE FROM messages WHERE id IN (${msgPh})`).run(...msgIds)
-    for (const tid of threadIds) {
-      this.recomputeThreadFromMessages(tid)
-    }
+    this.runInTransaction(() => {
+      this.deleteMessageFtsByMessageIds(msgIds)
+      this.db.prepare(`DELETE FROM messages WHERE id IN (${msgPh})`).run(...msgIds)
+      for (const tid of threadIds) {
+        this.recomputeThreadFromMessages(tid)
+      }
+    })
   }
 }
