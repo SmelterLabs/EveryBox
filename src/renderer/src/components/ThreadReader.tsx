@@ -297,11 +297,15 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
     e.preventDefault()
     e.stopPropagation()
     const display = addr.name || addr.email
+    const headerLabel =
+      addr.name && addr.name.trim().toLowerCase() !== addr.email.trim().toLowerCase()
+        ? `${addr.name} <${addr.email}>`
+        : addr.email
     setContextMenu({
       x: e.clientX,
       y: e.clientY,
       items: [
-        { type: 'header', label: display },
+        { type: 'header', label: headerLabel },
         {
           label: `Email ${display}`,
           icon: <Mail size={13} />,
@@ -313,7 +317,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
             })
         },
         {
-          label: 'Copy email address',
+          label: `Copy ${addr.email}`,
           icon: <Copy size={13} />,
           onClick: async () => {
             await window.glassmail.copyText(addr.email, 'Copied email address')
@@ -1184,18 +1188,30 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
                         <div className="text-[11.5px]" style={{ color: 'var(--text-muted)' }}>
                           <span className="font-medium">To</span>{' '}
                           {m.to.length > 0 ? (
-                            m.to.map((r, rIdx) => (
-                              <React.Fragment key={`${r.email}-${rIdx}`}>
-                                {rIdx > 0 && ', '}
-                                <span
-                                  onContextMenu={(e) => openAddressMenu(e, r)}
-                                  className="cursor-context-menu rounded px-0.5 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                                  title={`${stripHiddenCharacters(r.name ? `${r.name} <${r.email}>` : r.email)} · Right-click for options`}
-                                >
-                                  <bdi>{r.name || r.email}</bdi>
-                                </span>
-                              </React.Fragment>
-                            ))
+                            m.to.map((r, rIdx) => {
+                              const showAddr =
+                                Boolean(r.name && r.email) &&
+                                r.name.trim().toLowerCase() !== r.email.trim().toLowerCase()
+                              return (
+                                <React.Fragment key={`${r.email}-${rIdx}`}>
+                                  {rIdx > 0 && ', '}
+                                  <span
+                                    onClick={(e) => openAddressMenu(e, r)}
+                                    onContextMenu={(e) => openAddressMenu(e, r)}
+                                    className="cursor-pointer rounded px-0.5 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                                    title={`${stripHiddenCharacters(r.name ? `${r.name} <${r.email}>` : r.email)} · Click for options`}
+                                  >
+                                    <bdi>{r.name || r.email}</bdi>
+                                    {showAddr && (
+                                      <span className="opacity-75">
+                                        {' '}
+                                        &lt;<bdi>{r.email}</bdi>&gt;
+                                      </span>
+                                    )}
+                                  </span>
+                                </React.Fragment>
+                              )
+                            })
                           ) : (
                             selectedThread.accountEmail
                           )}
@@ -1203,35 +1219,59 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
                         {m.cc.length > 0 && (
                           <div className="text-[11.5px]" style={{ color: 'var(--text-muted)' }}>
                             <span className="font-medium">Cc</span>{' '}
-                            {m.cc.map((r, rIdx) => (
-                              <React.Fragment key={`${r.email}-${rIdx}`}>
-                                {rIdx > 0 && ', '}
-                                <span
-                                  onContextMenu={(e) => openAddressMenu(e, r)}
-                                  className="cursor-context-menu rounded px-0.5 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                                  title={`${stripHiddenCharacters(r.name ? `${r.name} <${r.email}>` : r.email)} · Right-click for options`}
-                                >
-                                  <bdi>{r.name || r.email}</bdi>
-                                </span>
-                              </React.Fragment>
-                            ))}
+                            {m.cc.map((r, rIdx) => {
+                              const showAddr =
+                                Boolean(r.name && r.email) &&
+                                r.name.trim().toLowerCase() !== r.email.trim().toLowerCase()
+                              return (
+                                <React.Fragment key={`${r.email}-${rIdx}`}>
+                                  {rIdx > 0 && ', '}
+                                  <span
+                                    onClick={(e) => openAddressMenu(e, r)}
+                                    onContextMenu={(e) => openAddressMenu(e, r)}
+                                    className="cursor-pointer rounded px-0.5 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                                    title={`${stripHiddenCharacters(r.name ? `${r.name} <${r.email}>` : r.email)} · Click for options`}
+                                  >
+                                    <bdi>{r.name || r.email}</bdi>
+                                    {showAddr && (
+                                      <span className="opacity-75">
+                                        {' '}
+                                        &lt;<bdi>{r.email}</bdi>&gt;
+                                      </span>
+                                    )}
+                                  </span>
+                                </React.Fragment>
+                              )
+                            })}
                           </div>
                         )}
                         {m.bcc.length > 0 && (
                           <div className="text-[11.5px]" style={{ color: 'var(--text-muted)' }}>
                             <span className="font-medium">Bcc</span>{' '}
-                            {m.bcc.map((r, rIdx) => (
-                              <React.Fragment key={`${r.email}-${rIdx}`}>
-                                {rIdx > 0 && ', '}
-                                <span
-                                  onContextMenu={(e) => openAddressMenu(e, r)}
-                                  className="cursor-context-menu rounded px-0.5 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                                  title={`${stripHiddenCharacters(r.name ? `${r.name} <${r.email}>` : r.email)} · Right-click for options`}
-                                >
-                                  <bdi>{r.name || r.email}</bdi>
-                                </span>
-                              </React.Fragment>
-                            ))}
+                            {m.bcc.map((r, rIdx) => {
+                              const showAddr =
+                                Boolean(r.name && r.email) &&
+                                r.name.trim().toLowerCase() !== r.email.trim().toLowerCase()
+                              return (
+                                <React.Fragment key={`${r.email}-${rIdx}`}>
+                                  {rIdx > 0 && ', '}
+                                  <span
+                                    onClick={(e) => openAddressMenu(e, r)}
+                                    onContextMenu={(e) => openAddressMenu(e, r)}
+                                    className="cursor-pointer rounded px-0.5 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                                    title={`${stripHiddenCharacters(r.name ? `${r.name} <${r.email}>` : r.email)} · Click for options`}
+                                  >
+                                    <bdi>{r.name || r.email}</bdi>
+                                    {showAddr && (
+                                      <span className="opacity-75">
+                                        {' '}
+                                        &lt;<bdi>{r.email}</bdi>&gt;
+                                      </span>
+                                    )}
+                                  </span>
+                                </React.Fragment>
+                              )
+                            })}
                           </div>
                         )}
                       </div>
