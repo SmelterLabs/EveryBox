@@ -1,4 +1,4 @@
-import { execFile, spawn, spawnSync } from 'child_process'
+import { execFile, spawn } from 'child_process'
 import { randomUUID } from 'crypto'
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'fs'
 import { homedir, tmpdir } from 'os'
@@ -56,12 +56,16 @@ function createIsolatedCliWorkdir(): { dir: string; emptyMcpConfig: string; clea
 // name both look there first) and the app's own folder.
 const untrustedCliDirs = (): string[] => [process.cwd(), dirname(process.execPath)]
 
-function resolveCliBinary(cmd: string): { executable: string; isCmdShim: boolean } {
+async function resolveCliBinary(cmd: string): Promise<{ executable: string; isCmdShim: boolean }> {
   if (process.platform !== 'win32') {
     return { executable: cmd, isCmdShim: false }
   }
-  // nosemgrep: javascript.lang.security.detect-child-process.detect-child-process -- fixed absolute path to where.exe, not user input
-  const out = spawnSync(WHERE_EXE, [cmd], { encoding: 'utf8', windowsHide: true, timeout: 3000 }).stdout || ''
+  const out = await new Promise<string>((resolve) => {
+    // nosemgrep: javascript.lang.security.detect-child-process.detect-child-process -- fixed absolute path to where.exe, not user input
+    execFile(WHERE_EXE, [cmd], { encoding: 'utf8', windowsHide: true, timeout: 3000 }, (err, stdout) => {
+      resolve(err ? '' : String(stdout || ''))
+    })
+  })
   const found = pickCliCandidate(out, untrustedCliDirs())
   if (!found) throw new Error(`${cmd} was not found on PATH.`)
   return found
@@ -69,7 +73,7 @@ function resolveCliBinary(cmd: string): { executable: string; isCmdShim: boolean
 
 // `watch` sees each complete line of output as it arrives; a reason it returns stops the
 // process at once and fails the call, so nothing the process printed is used.
-function spawnWithStdin(
+async function spawnWithStdin(
   cmd: string,
   args: string[],
   stdinText: string,
@@ -77,8 +81,8 @@ function spawnWithStdin(
   cwd?: string,
   watch?: (line: string) => string | undefined
 ): Promise<string> {
+  const { executable, isCmdShim } = await resolveCliBinary(cmd)
   return new Promise((resolve, reject) => {
-    const { executable, isCmdShim } = resolveCliBinary(cmd)
     // npm installs these CLIs as .cmd launchers, which Windows can only start through
     // cmd.exe. Node joins the pieces with spaces and does no quoting of its own, so the
     // launcher path and every argument are quoted here (which also keeps an empty
@@ -510,7 +514,7 @@ function readClaudeCliTierVersions(): { sonnet: string | null; haiku: string | n
 
 async function fetchAntigravityCliModels(): Promise<DiscoveredModel[]> {
   try {
-    const { executable, isCmdShim } = resolveCliBinary('agy')
+    const { executable, isCmdShim } = await resolveCliBinary('agy')
     // A .cmd launcher is refused for drafts too, and its timeout would end only cmd.exe.
     if (isCmdShim) return []
     const { stdout } = await execFileAsync(executable, ['models'], {

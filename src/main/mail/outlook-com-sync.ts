@@ -866,6 +866,8 @@ try {
     liveByRole.set(role, cur)
   }
   let synced = 0
+  let processedInSlice = 0
+  const yieldToLoop = (): Promise<void> => new Promise((r) => setImmediate(r))
 
   for (const m of raw.messages || []) {
     const dateMs = Date.parse(m.dateIso) || Date.now()
@@ -879,6 +881,10 @@ try {
     // Fast path for already-cached emails: only sync read/star flag changes without re-parsing HTML
     if (m.cached) {
       db.updateLocalMessageFlagsByRemoteId(account.id, m.entryId, m.isSent ? true : m.isRead, m.isStarred)
+      processedInSlice += 1
+      if (processedInSlice % 15 === 0) {
+        await yieldToLoop()
+      }
       continue
     }
 
@@ -1018,6 +1024,8 @@ try {
 
     db.upsertMessageAndThread(msg, remoteThreadId)
     synced++
+    // Yield to the event loop between messages so UI IPC calls stay responsive during Outlook syncs
+    await yieldToLoop()
   }
 
   // Reconcile synced standard folders against live Outlook EntryIDs so emails deleted or moved
@@ -1044,6 +1052,7 @@ try {
       // If we read the entire folder (< limit), reconcile everything; otherwise reconcile within the fetched date window
       const minDateMs = bucket.rawCount < limit ? undefined : bucket.minDateMs
       db.reconcileFolderMessages(account.id, role, bucket.ids, minDateMs)
+      await yieldToLoop()
     }
   }
 
