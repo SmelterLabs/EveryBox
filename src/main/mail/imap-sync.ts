@@ -5,6 +5,7 @@ import { readFile } from 'fs/promises'
 import type { GlassmailDB } from '../db/database'
 import type { SecretStore } from '../security/secrets'
 import type { Account, Attachment, EmailAddress, Folder, Message, SendEmailPayload } from '../../shared/types'
+import { extensionFromMimeType } from '../../shared/attachmentUtils'
 import { cleanSnippet } from '../../shared/html-entities'
 import { htmlToText } from '../../shared/html-text'
 import {
@@ -415,10 +416,11 @@ export async function syncImapAccount(
                   if (ct === 'text/calendar' || ct === 'application/ics' || (a.filename || '').toLowerCase().endsWith('.ics')) {
                     icsRaw = a.content.toString('utf8')
                   }
+                  const fallbackExt = extensionFromMimeType(ct)
                   return {
                     id: `${msgId}|att-${idx}`,
                     messageId: msgId,
-                    filename: a.filename || `attachment-${idx}`,
+                    filename: a.filename || `attachment-${idx}${fallbackExt}`,
                     mimeType: a.contentType || 'application/octet-stream',
                     size: a.size || a.content.length,
                     contentId: a.cid || undefined,
@@ -793,7 +795,19 @@ export async function fetchImapAttachment(
     const fetched = await client.fetchOne(String(opts.uid), { source: true }, { uid: true })
     if (!fetched || !fetched.source) return null
     const targetLower = (opts.filename || '').toLowerCase()
-    const hit = (await simpleParser(fetched.source)).attachments.find((a) => (a.filename || '').toLowerCase() === targetLower)
+    const parsedAttachments = (await simpleParser(fetched.source)).attachments
+    const hit = parsedAttachments.find((a, idx) => {
+      if (a.filename) {
+        return a.filename.toLowerCase() === targetLower
+      }
+      // Match unnamed MIME parts using the exact synthetic name assigned at sync time
+      // (both legacy `attachment-<idx>` and extension-inferred `attachment-<idx>.<ext>`)
+      const fallbackExt = extensionFromMimeType(a.contentType)
+      return (
+        `attachment-${idx}` === targetLower ||
+        (fallbackExt !== '' && `attachment-${idx}${fallbackExt}` === targetLower)
+      )
+    })
     return hit && hit.content.length > 0 ? hit.content : null
   })
 }

@@ -174,6 +174,7 @@ const api = {
   openAttachment: (input: {
     accountId: string
     filename: string
+    mimeType?: string
     localPath?: string
     remoteMessageId?: string
     remoteAttachmentId?: string
@@ -183,6 +184,7 @@ const api = {
   downloadAttachment: (input: {
     accountId: string
     filename: string
+    mimeType?: string
     localPath?: string
     remoteMessageId?: string
     remoteAttachmentId?: string
@@ -194,6 +196,7 @@ const api = {
   saveAttachmentAs: (input: {
     accountId: string
     filename: string
+    mimeType?: string
     localPath?: string
     remoteMessageId?: string
     remoteAttachmentId?: string
@@ -205,6 +208,7 @@ const api = {
     inputs: {
       accountId: string
       filename: string
+      mimeType?: string
       localPath?: string
       remoteMessageId?: string
       remoteAttachmentId?: string
@@ -213,6 +217,7 @@ const api = {
     }[]
   ): Promise<{ ok: boolean; cancelled?: boolean; savedCount?: number; folderPath?: string; error?: string }> =>
     ipcRenderer.invoke('mail:save-all-attachments', inputs),
+  getFileIcon: (ext: string): Promise<string | null> => ipcRenderer.invoke('util:file-icon', ext),
   listSubscriptions: (accountIds?: string[]): Promise<SubscriptionGroup[]> =>
     ipcRenderer.invoke('mail:subscriptions', accountIds),
   listScheduledEmails: (accountIds?: string[]): Promise<ScheduledEmail[]> =>
