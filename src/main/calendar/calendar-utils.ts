@@ -1,4 +1,5 @@
-import ICAL from 'ical.js'
+import type ICAL from 'ical.js'
+import { getIcal } from './ical-loader'
 import { decodeHtmlEntities } from '../../shared/html-entities'
 import { walkHtml } from '../../shared/html-text'
 import type { CalendarEvent } from '../../shared/types'
@@ -237,7 +238,8 @@ function filenameFromUrl(url: string): string {
 }
 
 export function extractIcsVEventDetails(vevent: ICAL.Component): ParsedIcsVEventDetails | null {
-  const ev = new ICAL.Event(vevent)
+  const ical = getIcal()
+  const ev = new ical.Event(vevent)
   if (!ev.startDate) return null
 
   const startAt = ev.startDate.toJSDate().getTime()

@@ -1,5 +1,6 @@
-import { google, type calendar_v3 } from 'googleapis'
+import type { calendar_v3 } from 'googleapis'
 import type { OAuth2Client } from 'google-auth-library'
+import { createCalendarClient } from '../mail/google-apis'
 import type { GlassmailDB } from '../db/database'
 import type { Account, CalendarEvent, CreateCalendarEventPayload } from '../../shared/types'
 import {
@@ -53,7 +54,7 @@ export async function syncGoogleCalendar(
   auth: OAuth2Client,
   db: GlassmailDB
 ): Promise<{ synced: number }> {
-  const calendar = google.calendar({ version: 'v3', auth })
+  const calendar = createCalendarClient(auth)
 
   const timeMin = new Date(Date.now() - 30 * 24 * 3600 * 1000).toISOString()
   const timeMax = new Date(Date.now() + 90 * 24 * 3600 * 1000).toISOString()
@@ -166,7 +167,7 @@ export async function createGoogleCalendarEvent(
   payload: CreateCalendarEventPayload,
   db: GlassmailDB
 ): Promise<{ ok: boolean; id?: string }> {
-  const calendar = google.calendar({ version: 'v3', auth })
+  const calendar = createCalendarClient(auth)
   const calendarId = payload.calendarId || 'primary'
 
   const start = payload.allDay
@@ -226,6 +227,6 @@ export async function deleteGoogleCalendarEvent(
   calendarId: string,
   remoteId: string
 ): Promise<void> {
-  const calendar = google.calendar({ version: 'v3', auth })
+  const calendar = createCalendarClient(auth)
   await calendar.events.delete({ calendarId, eventId: remoteId })
 }

@@ -1937,19 +1937,33 @@ if (process.platform === 'win32') {
   app.setAppUserModelId('app.everybox.desktop')
 }
 
-app.on('web-contents-created', (_, contents) => {
-  contents.on('will-attach-webview', (event) => {
-    event.preventDefault()
-  })
-  contents.on('will-navigate', (event, url) => {
-    if (!isTrustedNavigationUrl(url)) {
-      event.preventDefault()
-      void safeOpenExternal(url)
+const gotSingleInstanceLock = app.requestSingleInstanceLock()
+if (!gotSingleInstanceLock) {
+  app.quit()
+} else {
+  app.on('second-instance', () => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      if (mainWindow.isMinimized()) mainWindow.restore()
+      mainWindow.show()
+      mainWindow.focus()
+    } else if (app.isReady()) {
+      createWindow()
     }
   })
-})
 
-app.whenReady().then(() => {
+  app.on('web-contents-created', (_, contents) => {
+    contents.on('will-attach-webview', (event) => {
+      event.preventDefault()
+    })
+    contents.on('will-navigate', (event, url) => {
+      if (!isTrustedNavigationUrl(url)) {
+        event.preventDefault()
+        void safeOpenExternal(url)
+      }
+    })
+  })
+
+  app.whenReady().then(() => {
   // Deny browser permissions (camera, mic, geolocation, USB, etc.) by default
   session.defaultSession.setPermissionRequestHandler((_, _permission, callback) => callback(false))
   session.defaultSession.setPermissionCheckHandler(() => false)
@@ -2031,7 +2045,8 @@ app.whenReady().then(() => {
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow()
   })
-})
+  })
+}
 
 app.on('window-all-closed', () => {
   companionBridge?.stop()

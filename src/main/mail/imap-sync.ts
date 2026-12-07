@@ -1,6 +1,34 @@
-import { ImapFlow, type MessageStructureObject } from 'imapflow'
-import { simpleParser } from 'mailparser'
-import nodemailer from 'nodemailer'
+import type { ImapFlow, MessageStructureObject } from 'imapflow'
+import type { simpleParser as SimpleParserFn } from 'mailparser'
+import type nodemailerNs from 'nodemailer'
+
+let cachedImapFlowCtor: typeof ImapFlow | null = null
+let cachedSimpleParser: typeof SimpleParserFn | null = null
+let cachedNodemailer: typeof nodemailerNs | null = null
+
+async function getImapFlowCtor(): Promise<typeof ImapFlow> {
+  if (!cachedImapFlowCtor) {
+    const mod = await import('imapflow')
+    cachedImapFlowCtor = mod.ImapFlow
+  }
+  return cachedImapFlowCtor
+}
+
+async function getSimpleParser(): Promise<typeof SimpleParserFn> {
+  if (!cachedSimpleParser) {
+    const mod = await import('mailparser')
+    cachedSimpleParser = mod.simpleParser
+  }
+  return cachedSimpleParser
+}
+
+async function getNodemailer(): Promise<typeof nodemailerNs> {
+  if (!cachedNodemailer) {
+    const mod = await import('nodemailer')
+    cachedNodemailer = mod.default ?? (mod as unknown as typeof nodemailerNs)
+  }
+  return cachedNodemailer
+}
 import { readFile } from 'fs/promises'
 import type { GlassmailDB } from '../db/database'
 import type { SecretStore } from '../security/secrets'
@@ -60,15 +88,16 @@ function mapImapRole(specialUse?: string, name?: string): Folder['role'] {
   return 'custom'
 }
 
-export function createImapClient(opts: {
+export async function createImapClient(opts: {
   host: string
   port: number
   secure: boolean
   user: string
   pass: string
   socketTimeout?: number
-}): ImapFlow {
-  const client = new ImapFlow({
+}): Promise<ImapFlow> {
+  const ImapFlowCtor = await getImapFlowCtor()
+  const client = new ImapFlowCtor({
     host: opts.host,
     port: opts.port,
     secure: opts.secure,
@@ -111,7 +140,7 @@ export async function testImapConnection(opts: {
   user: string
   pass: string
 }): Promise<{ ok: boolean; error?: string }> {
-  const client = createImapClient(opts)
+  const client = await createImapClient(opts)
   try {
     await client.connect()
     await closeImapClient(client)
@@ -133,15 +162,15 @@ export function watchImapInbox(account: Account, secrets: SecretStore, onNewMail
   let retryTimer: NodeJS.Timeout | null = null
   let failures = 0
 
-  const open = (): void => {
+  const open = async (): Promise<void> => {
     retryTimer = null
     if (stopped) return
     const password = secrets.get(`imap_pass:${account.id}`)
     if (!password || !account.imapHost) {
-      retryTimer = setTimeout(open, 60_000)
+      retryTimer = setTimeout(() => void open(), 60_000)
       return
     }
-    const c = createImapClient({
+    const c = await createImapClient({
       host: account.imapHost,
       port: account.imapPort || 993,
       secure: account.imapSecure !== false,
@@ -150,13 +179,17 @@ export function watchImapInbox(account: Account, secrets: SecretStore, onNewMail
       // A quiet line is normal here; the library sends a keepalive when this runs out and notices a dead line.
       socketTimeout: 2 * 60_000
     })
+    if (stopped) {
+      c.close()
+      return
+    }
     client = c
     let ended = false
     const retry = (): void => {
       if (ended || stopped) return
       ended = true
       failures += 1
-      retryTimer = setTimeout(open, Math.min(5 * 60_000, 5_000 * 2 ** failures))
+      retryTimer = setTimeout(() => void open(), Math.min(5 * 60_000, 5_000 * 2 ** failures))
     }
     c.on('close', retry)
     c.on('exists', (e: { count: number; prevCount: number }) => {
@@ -196,7 +229,7 @@ export async function syncImapAccount(
     throw new Error('Missing IMAP credentials or host.')
   }
 
-  const client = createImapClient({
+  const client = await createImapClient({
     host: account.imapHost,
     port: account.imapPort || 993,
     secure: account.imapSecure !== false,
@@ -355,7 +388,8 @@ export async function syncImapAccount(
               )) {
                 try {
                   if (!msg.source) continue
-                  const parsed = await simpleParser(msg.source)
+                  const parse = await getSimpleParser()
+                  const parsed = await parse(msg.source)
                 const fromObj = parsed.from?.value?.[0]
                 const from: EmailAddress = {
                   name: fromObj?.name || fromObj?.address?.split('@')[0] || 'Unknown',
@@ -523,6 +557,7 @@ export async function sendImapSmtpMessage(
   }
 
   const isImplicitTls = account.smtpSecure !== false
+  const nodemailer = await getNodemailer()
   const transporter = nodemailer.createTransport({
     host: account.smtpHost,
     port: account.smtpPort || 465,
@@ -577,7 +612,7 @@ export async function sendImapSmtpMessage(
           else resolve(info.message as Buffer)
         })
       })
-      const imapClient = createImapClient({
+      const imapClient = await createImapClient({
         host: account.imapHost,
         port: account.imapPort || 993,
         secure: account.imapSecure !== false,
@@ -621,7 +656,7 @@ export async function mutateImapMessages(
   const password = secrets.get(`imap_pass:${account.id}`)
   if (!password || !account.imapHost) return uidMap
 
-  const client = createImapClient({
+  const client = await createImapClient({
     host: account.imapHost,
     port: account.imapPort || 993,
     secure: account.imapSecure !== false,
@@ -741,7 +776,7 @@ async function inImapMessageFolder<T>(
   const password = secrets.get(`imap_pass:${account.id}`)
   if (!password || !account.imapHost) return null
 
-  const client = createImapClient({
+  const client = await createImapClient({
     host: account.imapHost,
     port: account.imapPort || 993,
     secure: account.imapSecure !== false,
@@ -795,7 +830,8 @@ export async function fetchImapAttachment(
     const fetched = await client.fetchOne(String(opts.uid), { source: true }, { uid: true })
     if (!fetched || !fetched.source) return null
     const targetLower = (opts.filename || '').toLowerCase()
-    const parsedAttachments = (await simpleParser(fetched.source)).attachments
+    const parse = await getSimpleParser()
+    const parsedAttachments = (await parse(fetched.source)).attachments
     const hit = parsedAttachments.find((a, idx) => {
       if (a.filename) {
         return a.filename.toLowerCase() === targetLower
@@ -864,7 +900,7 @@ export async function createImapFolder(
     throw new Error('Folder name cannot be empty.')
   }
 
-  const client = createImapClient({
+  const client = await createImapClient({
     host: account.imapHost,
     port: account.imapPort || 993,
     secure: account.imapSecure !== false,
@@ -903,7 +939,7 @@ export async function renameImapFolder(
     throw new Error('Missing IMAP credentials or host.')
   }
 
-  const client = createImapClient({
+  const client = await createImapClient({
     host: account.imapHost,
     port: account.imapPort || 993,
     secure: account.imapSecure !== false,
@@ -950,7 +986,7 @@ export async function deleteImapFolder(
     throw new Error('Missing IMAP credentials or host.')
   }
 
-  const client = createImapClient({
+  const client = await createImapClient({
     host: account.imapHost,
     port: account.imapPort || 993,
     secure: account.imapSecure !== false,
@@ -1080,7 +1116,7 @@ export async function appendImapRawMessage(
     return { ok: false, error: 'IMAP credentials are missing for the destination account.' }
   }
 
-  const client = createImapClient({
+  const client = await createImapClient({
     host: account.imapHost,
     port: account.imapPort || 993,
     secure: account.imapSecure !== false,

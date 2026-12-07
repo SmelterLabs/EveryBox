@@ -2,8 +2,12 @@ import { createHash, randomBytes, timingSafeEqual } from 'crypto'
 import { createServer } from 'http'
 import { URL } from 'url'
 import { shell } from 'electron'
-import { google } from 'googleapis'
-import { CodeChallengeMethod, type OAuth2Client } from 'google-auth-library'
+import type { OAuth2Client } from 'google-auth-library'
+import {
+  createGoogleOAuth2Client,
+  createOAuth2ApiClient,
+  getGoogleCodeChallengeMethodS256
+} from './google-apis'
 import type { SecretStore } from '../security/secrets'
 
 function escapeOAuthHtml(val: string): string {
@@ -32,7 +36,7 @@ export interface GoogleTokens {
 }
 
 export function createOAuthClient(clientId: string, clientSecret: string, redirectUri: string): OAuth2Client {
-  return new google.auth.OAuth2(clientId, clientSecret, redirectUri)
+  return createGoogleOAuth2Client(clientId, clientSecret, redirectUri)
 }
 
 export function getAuthorizedGoogleClient(
@@ -99,7 +103,7 @@ export async function runGoogleOAuthLoopback(
         scope: GMAIL_AND_CALENDAR_SCOPES,
         state: expectedState,
         code_challenge: codeChallenge,
-        code_challenge_method: CodeChallengeMethod.S256
+        code_challenge_method: getGoogleCodeChallengeMethodS256()
       })
 
       const callbackHeaders = {
@@ -146,7 +150,7 @@ export async function runGoogleOAuthLoopback(
           const { tokens } = await oauth2.getToken({ code, codeVerifier })
           oauth2.setCredentials(tokens)
 
-          const oauth2Api = google.oauth2({ version: 'v2', auth: oauth2 })
+          const oauth2Api = createOAuth2ApiClient(oauth2)
           const { data: userInfo } = await oauth2Api.userinfo.get()
           const email = userInfo.email || ''
           const name = userInfo.name || email.split('@')[0] || 'Gmail'

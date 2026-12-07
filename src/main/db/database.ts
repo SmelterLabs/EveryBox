@@ -870,7 +870,17 @@ export class GlassmailDB {
     this.cleanupMisclassifiedInboxSentMessages()
     // Ensure unsent drafts are never marked is_sent=1 or counted in "Waiting"
     this.cleanupDraftWaitingState()
-    this.reconcileDuplicateMessageCounts()
+    // One-time backfill of distinct message_count for threads with duplicate Message-ID copies.
+    // All new/recomputed threads already compute distinct counts in recomputeThreadFromMessages.
+    const dupCountFlag = this.db
+      .prepare("SELECT value FROM kv_settings WHERE key = 'migration:reconcile_dup_counts_v1'")
+      .get() as { value: string } | undefined
+    if (!dupCountFlag) {
+      this.reconcileDuplicateMessageCounts()
+      this.db
+        .prepare("INSERT OR REPLACE INTO kv_settings (key, value) VALUES ('migration:reconcile_dup_counts_v1', '1')")
+        .run()
+    }
     // Split any legacy IMAP mega-threads where unrelated "(No subject)" emails were merged together
     this.cleanupSubjectlessMergedThreads()
   }
