@@ -66,6 +66,7 @@ export const App: React.FC = () => {
     setSearchScopeAccountId,
     archiveThreads,
     trashThreads,
+    deleteThreadsPermanently,
     snoozeThreads,
     toggleStarThread,
     toggleReadThread,
@@ -292,6 +293,12 @@ export const App: React.FC = () => {
 
       const actionTargets = checkedThreadIds.length > 0 ? checkedThreadIds : selectedThreadId ? [selectedThreadId] : []
 
+      if (match('permanentDelete') && actionTargets.length > 0) {
+        e.preventDefault()
+        void deleteThreadsPermanently(actionTargets)
+        return
+      }
+
       if (match('delete') && actionTargets.length > 0) {
         e.preventDefault()
         void trashThreads(actionTargets)
@@ -420,7 +427,8 @@ export const App: React.FC = () => {
     toast,
     shortcutHelpOpen,
     showSearchScopeMenu,
-    openMoveToPopover
+    openMoveToPopover,
+    deleteThreadsPermanently
   ])
 
   const uiTheme = settings?.uiTheme || 'everybox'

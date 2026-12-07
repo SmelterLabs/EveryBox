@@ -1336,8 +1336,16 @@ try {
       } elseif ($action -eq 'unstar') {
         $item.FlagStatus = 0
         $item.Save()
-      } elseif ($action -eq 'trash' -or $action -eq 'delete') {
+      } elseif ($action -eq 'trash') {
         $item.Delete()
+      } elseif ($action -eq 'delete') {
+        $deletedFolder = $store.GetDefaultFolder(3)
+        if ($null -ne $deletedFolder -and -not $ns.CompareEntryIDs([string]$item.Parent.EntryID, [string]$deletedFolder.EntryID)) {
+          $moved = $item.Move($deletedFolder)
+          if ($null -ne $moved) { $moved.Delete() }
+        } else {
+          $item.Delete()
+        }
       } elseif ($action -eq 'deleteDraft') {
         # Only an item that is still in this store's Drafts folder is removed
         if ($ns.CompareEntryIDs([string]$item.Parent.EntryID, [string]$store.GetDefaultFolder(16).EntryID)) { $item.Delete() }

@@ -33,6 +33,7 @@ export type AccountSwitchBehavior = 'home' | 'last-email' | 'first-email'
 
 export type ShortcutActionId =
   | 'delete'
+  | 'permanentDelete'
   | 'archive'
   | 'compose'
   | 'send'

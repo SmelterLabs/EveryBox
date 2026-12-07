@@ -26,6 +26,7 @@ const GROUPS: { title: string; items: { keys: string; desc: string }[] }[] = [
     items: [
       { keys: 'E', desc: 'Archive conversation' },
       { keys: 'Delete', desc: 'Move to Trash' },
+      { keys: 'Shift+Del', desc: 'Permanently delete' },
       { keys: 'S', desc: 'Star / unstar' },
       { keys: 'H', desc: 'Snooze until tomorrow' },
       { keys: 'U', desc: 'Mark read / unread' },
@@ -48,9 +49,16 @@ const GROUPS: { title: string; items: { keys: string; desc: string }[] }[] = [
 export const ShortcutHelpModal: React.FC<ShortcutHelpModalProps> = ({ open, onClose }) => {
   const settings = useAppStore((s) => s.settings)
   const sendKeys = formatComboForDisplay(getEffectiveShortcut('send', settings?.shortcuts))
+  const deleteKeys = formatComboForDisplay(getEffectiveShortcut('delete', settings?.shortcuts))
+  const permanentDeleteKeys = formatComboForDisplay(getEffectiveShortcut('permanentDelete', settings?.shortcuts))
   const groups = GROUPS.map((g) => ({
     ...g,
-    items: g.items.map((it) => (it.desc === 'Send message' ? { ...it, keys: sendKeys } : it))
+    items: g.items.map((it) => {
+      if (it.desc === 'Send message') return { ...it, keys: sendKeys }
+      if (it.desc === 'Move to Trash') return { ...it, keys: deleteKeys }
+      if (it.desc === 'Permanently delete') return { ...it, keys: permanentDeleteKeys }
+      return it
+    })
   }))
 
   useEffect(() => {

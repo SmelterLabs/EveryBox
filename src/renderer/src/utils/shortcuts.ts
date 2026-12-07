@@ -19,6 +19,13 @@ export const SHORTCUT_DEFINITIONS: ShortcutDefinition[] = [
     defaultMac: 'Backspace'
   },
   {
+    id: 'permanentDelete',
+    label: 'Permanently delete email(s)',
+    category: 'Mail Actions',
+    defaultWin: 'Shift+Delete',
+    defaultMac: 'Shift+Backspace'
+  },
+  {
     id: 'archive',
     label: 'Archive email(s)',
     category: 'Mail Actions',
