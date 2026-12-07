@@ -818,9 +818,24 @@ function registerIpc(): void {
     (_, opts: { accountIds?: string[]; mailbox: MailboxId; category?: 'all' | 'people' | 'updates'; folderName?: string }) =>
       db.listThreads(opts)
   )
-  ipcMain.handle('mail:get-thread', async (_, threadId: string) => {
+  ipcMain.handle('mail:get-thread', (_, threadId: string) => {
     const detail = db.getThreadDetail(threadId)
-    return resolveInlineCidImagesForThread(detail, db, secrets)
+    if (detail) {
+      // Resolve missing cid: inline images in the background so switching emails is instant
+      // instead of blocking on IMAP / Outlook COM / Gmail attachment network round-trips.
+      const beforeHtml = detail.messages.map((m) => m.bodyHtml)
+      const bgDetail = { ...detail, messages: detail.messages.map((m) => ({ ...m })) }
+      void resolveInlineCidImagesForThread(bgDetail, db, secrets)
+        .then((resolved) => {
+          if (!resolved) return
+          const changed = resolved.messages.some((m, idx) => m.bodyHtml !== beforeHtml[idx])
+          if (changed) {
+            broadcastDataUpdated()
+          }
+        })
+        .catch(() => {})
+    }
+    return detail
   })
   ipcMain.handle('mail:search', (_, query: string, accountIds?: string[], includeTrashAndJunk?: boolean) => {
     const parsed = parseNaturalLanguageSearch(query)
