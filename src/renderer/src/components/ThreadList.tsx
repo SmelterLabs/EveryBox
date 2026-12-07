@@ -1314,6 +1314,7 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
                                 bcc: msg.bcc.map((p) => p.email).filter(Boolean).join(', '),
                                 subject: msg.subject || detail.subject,
                                 body: msg.bodyText || '',
+                                bodyHtml: msg.bodyHtml || undefined,
                                 replyToThreadId: detail.messages.length > 1 ? detail.id : undefined,
                                 draftThreadId: detail.messages.length === 1 ? detail.id : undefined,
                                 draftRemoteId: msg.remoteId,
