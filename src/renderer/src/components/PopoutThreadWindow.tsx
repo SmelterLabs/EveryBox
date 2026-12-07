@@ -19,6 +19,7 @@ export const PopoutThreadWindow: React.FC<{ threadId: string }> = ({ threadId })
     openComposer,
     archiveThreads,
     trashThreads,
+    deleteThreadsPermanently,
     snoozeThreads,
     toggleStarThread,
     closeConfirm,
@@ -127,6 +128,11 @@ export const PopoutThreadWindow: React.FC<{ threadId: string }> = ({ threadId })
         void archiveThreads([selectedThread.id])
         return
       }
+      if (match('permanentDelete')) {
+        e.preventDefault()
+        void deleteThreadsPermanently([selectedThread.id])
+        return
+      }
       if (match('delete')) {
         e.preventDefault()
         void trashThreads([selectedThread.id])
@@ -155,6 +161,7 @@ export const PopoutThreadWindow: React.FC<{ threadId: string }> = ({ threadId })
     openComposer,
     archiveThreads,
     trashThreads,
+    deleteThreadsPermanently,
     snoozeThreads,
     toggleStarThread,
     clearToast

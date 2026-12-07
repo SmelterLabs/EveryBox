@@ -203,6 +203,7 @@ interface AppState {
   // Mutations with Undo
   archiveThreads: (threadIds: string[]) => Promise<void>
   trashThreads: (threadIds: string[]) => Promise<void>
+  deleteThreadsPermanently: (threadIds: string[]) => Promise<void>
   moveThreadsToFolder: (
     threadIds: string[],
     role: Folder['role'],
@@ -921,26 +922,41 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
   },
 
-  trashThreads: async (threadIds) => {
+  deleteThreadsPermanently: async (threadIds) => {
     if (!threadIds.length) return
-    const { threads, visibleThreadIds, selectedThreadId, activeMailbox, searchQuery, searchIncludeTrash } = get()
+    // Asked about in a native dialog; nothing changes when it is declined
+    if (!(await window.glassmail.deleteThreadsPermanently(threadIds)).ok) return
+    const { threads, visibleThreadIds, selectedThreadId } = get()
     const orderedIds = visibleThreadIds.length > 0 ? visibleThreadIds : threads.map((t) => t.id)
     const currentIdx = selectedThreadId ? orderedIds.indexOf(selectedThreadId) : -1
     const removedSet = new Set(threadIds)
     const remainingOrdered = orderedIds.filter((id) => !removedSet.has(id))
+    set((s) => ({
+      threads: s.threads.filter((t) => !removedSet.has(t.id)),
+      ...pruneCheckedThreads(s.checkedThreadIds, s.lastCheckedThreadId, removedSet)
+    }))
+    if (selectedThreadId && removedSet.has(selectedThreadId)) {
+      const nextId = remainingOrdered[currentIdx] || remainingOrdered[currentIdx - 1] || null
+      await get().selectThread(nextId)
+    }
+    get().showToast(
+      threadIds.length === 1 ? 'Permanently deleted email' : `Permanently deleted ${threadIds.length} emails`,
+      undefined,
+      3500
+    )
+  },
+
+  trashThreads: async (threadIds) => {
+    if (!threadIds.length) return
+    const { threads, visibleThreadIds, selectedThreadId, activeMailbox, searchQuery, searchIncludeTrash } = get()
     if (activeMailbox === 'trash') {
-      // Asked about in a native dialog; nothing changes when it is declined
-      if (!(await window.glassmail.deleteThreadsPermanently(threadIds)).ok) return
-      set((s) => ({
-        threads: s.threads.filter((t) => !removedSet.has(t.id)),
-        ...pruneCheckedThreads(s.checkedThreadIds, s.lastCheckedThreadId, removedSet)
-      }))
-      if (selectedThreadId && removedSet.has(selectedThreadId)) {
-        const nextId = remainingOrdered[currentIdx] || remainingOrdered[currentIdx - 1] || null
-        await get().selectThread(nextId)
-      }
+      await get().deleteThreadsPermanently(threadIds)
       return
     }
+    const orderedIds = visibleThreadIds.length > 0 ? visibleThreadIds : threads.map((t) => t.id)
+    const currentIdx = selectedThreadId ? orderedIds.indexOf(selectedThreadId) : -1
+    const removedSet = new Set(threadIds)
+    const remainingOrdered = orderedIds.filter((id) => !removedSet.has(id))
 
     const shouldOptimisticallyHide = !(searchQuery.trim() && searchIncludeTrash)
     if (shouldOptimisticallyHide) {

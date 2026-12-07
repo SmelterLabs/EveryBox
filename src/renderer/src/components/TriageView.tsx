@@ -51,6 +51,7 @@ export const TriageView: React.FC = () => {
     voiceProfiles,
     archiveThreads,
     trashThreads,
+    deleteThreadsPermanently,
     snoozeThreads,
     openComposer,
     queueSendWithUndo,
@@ -130,7 +131,11 @@ export const TriageView: React.FC = () => {
       const k = e.key.toLowerCase()
       if (e.key === 'Delete' || e.key === 'Backspace') {
         e.preventDefault()
-        void trashThreads([currentSummary.id])
+        if (e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
+          void deleteThreadsPermanently([currentSummary.id])
+        } else if (!e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
+          void trashThreads([currentSummary.id])
+        }
       } else if (k === 'e') {
         void archiveThreads([currentSummary.id])
       } else if (k === 'h' || k === 'b') {
