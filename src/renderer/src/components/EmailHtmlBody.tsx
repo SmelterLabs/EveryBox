@@ -1,7 +1,8 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
-import { ImageOff } from 'lucide-react'
+import { ImageOff, Moon, Sun } from 'lucide-react'
 import type { Message } from '../../../shared/types'
 import { useAppStore } from '../store/useAppStore'
+import { isDarkTheme, normalizeEmailDarkMode, resolveDarkModePalette, rgbToCss } from '../utils/emailDarkMode'
 import { linkifyElement } from '../utils/linkify'
 import { sanitizeEmailHtml } from '../utils/sanitizeHtml'
 
@@ -35,6 +36,15 @@ export const EmailHtmlBody: React.FC<{
   const { settings, saveSettings, accounts } = useAppStore()
   // "Load images" is for this message as shown now, so it is remembered against its html
   const [loadedHtml, setLoadedHtml] = useState<string | null>(null)
+  // Per-message light-canvas override for dark mode, remembered against the current message html
+  const [lightCanvasHtml, setLightCanvasHtml] = useState<string | null>(null)
+  const resolvedTheme =
+    settings?.theme ||
+    (typeof document !== 'undefined' ? document.documentElement.getAttribute('data-theme') : null) ||
+    'dark'
+  const uiTheme = settings?.uiTheme || 'everybox'
+  const darkMode = isDarkTheme(resolvedTheme)
+  const forceLightCanvas = darkMode && lightCanvasHtml === html
   const senderAddress = (message?.from.email || '').trim().toLowerCase()
   const senderDomain = senderAddress.slice(senderAddress.lastIndexOf('@') + 1)
   const senderTrusted =
@@ -64,11 +74,20 @@ export const EmailHtmlBody: React.FC<{
 
     host.style.setProperty('--email-font-family', fontFamily)
 
+    const palette = darkMode && !forceLightCanvas ? resolveDarkModePalette(host, resolvedTheme) : null
+    const hostColor = forceLightCanvas ? '#1f2937' : palette ? rgbToCss(palette.text) : 'var(--text-primary)'
+    const linkColor = forceLightCanvas ? '#1d4ed8' : palette ? rgbToCss(palette.accentText) : 'var(--accent-text)'
+    const subtleBorder = forceLightCanvas
+      ? 'rgba(15, 23, 42, 0.16)'
+      : palette
+        ? rgbToCss(palette.border)
+        : 'var(--border-strong)'
+
     shadow.innerHTML = `
       <style>
         :host {
           display: block;
-          color: var(--text-primary);
+          color: ${hostColor};
           font-family: var(--email-font-family);
           font-size: 14px;
           line-height: 1.6;
@@ -76,7 +95,7 @@ export const EmailHtmlBody: React.FC<{
           user-select: text;
         }
         a {
-          color: var(--accent-text);
+          color: ${linkColor};
           text-decoration: underline;
           cursor: pointer;
         }
@@ -86,6 +105,15 @@ export const EmailHtmlBody: React.FC<{
         img {
           max-width: 100%;
           height: auto;
+        }
+        blockquote {
+          margin: 0.75em 0;
+          padding-left: 0.9em;
+          border-left: 2px solid ${subtleBorder};
+        }
+        hr {
+          border: none;
+          border-top: 1px solid ${subtleBorder};
         }
         /* A quote of earlier mail is contained like the message box itself, so nothing in it can
            cover the newer text above it. In the first layer, these win over any !important rule
@@ -106,6 +134,9 @@ export const EmailHtmlBody: React.FC<{
     const emailRoot = shadow.querySelector('.email-root') as HTMLElement | null
     if (emailRoot) {
       linkifyElement(emailRoot)
+      if (palette) {
+        normalizeEmailDarkMode(emailRoot, palette)
+      }
     }
 
     const onClick = (e: Event) => {
@@ -149,10 +180,10 @@ export const EmailHtmlBody: React.FC<{
       shadow.removeEventListener('auxclick', onClick)
       shadow.removeEventListener('contextmenu', onContextMenu)
     }
-  }, [sanitizedHtml, fontFamily])
+  }, [sanitizedHtml, fontFamily, resolvedTheme, uiTheme, darkMode, forceLightCanvas])
 
   return (
-    <div className={className}>
+    <div className={`${className} group relative`}>
       {remoteBlocked && (
         <div
           className="mb-3 flex items-center gap-2 rounded-xl border px-3 py-1.5 text-[12px]"
@@ -198,16 +229,45 @@ export const EmailHtmlBody: React.FC<{
           styling can paint over or take clicks from the rest of the window. It wraps the shadow
           host rather than being the host, because a rule inside the email can restyle the host
           itself but can never reach an element outside it. */}
-      <div
-        style={{
-          position: 'relative',
-          overflowX: 'auto',
-          overflowY: 'hidden',
-          contain: 'layout paint',
-          isolation: 'isolate'
-        }}
-      >
-        <div ref={hostRef} style={{ zoom: scale }} />
+      <div className="relative">
+        {darkMode && (
+          <button
+            type="button"
+            onClick={() => setLightCanvasHtml(forceLightCanvas ? null : html)}
+            className={`absolute right-2 top-2 z-10 flex h-7 w-7 items-center justify-center rounded-lg border shadow-sm transition ${
+              forceLightCanvas
+                ? 'opacity-90 hover:opacity-100'
+                : 'opacity-0 group-hover:opacity-100 focus-visible:opacity-100'
+            }`}
+            style={{
+              background: forceLightCanvas ? '#f1f5f9' : 'var(--bg-elevated)',
+              borderColor: forceLightCanvas ? 'rgba(15, 23, 42, 0.16)' : 'var(--border-strong)',
+              color: forceLightCanvas ? '#334155' : 'var(--text-secondary)'
+            }}
+            title={forceLightCanvas ? 'View message in dark mode' : 'View message on light background'}
+            aria-label={forceLightCanvas ? 'View message in dark mode' : 'View message on light background'}
+          >
+            {forceLightCanvas ? <Moon size={13} /> : <Sun size={13} />}
+          </button>
+        )}
+        <div
+          style={{
+            position: 'relative',
+            overflowX: 'auto',
+            overflowY: 'hidden',
+            contain: 'layout paint',
+            isolation: 'isolate',
+            ...(forceLightCanvas
+              ? {
+                  background: '#ffffff',
+                  borderRadius: '10px',
+                  padding: '16px'
+                }
+              : {})
+          }}
+        >
+          <div ref={hostRef} style={{ zoom: scale }} />
+        </div>
       </div>
     </div>
   )
