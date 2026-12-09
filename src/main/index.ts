@@ -6,6 +6,8 @@ import { randomUUID } from 'crypto'
 import { tmpdir } from 'os'
 import { extensionFromMimeType } from '../shared/attachmentUtils'
 import { GlassmailDB } from './db/database'
+import { messagesFileNeedsRelayout } from './db/messages-layout'
+import { runMessagesRelayoutInWorker } from './db/messages-layout-runner'
 import { seedDemoDataIfEmpty } from './db/seed'
 import { GOOGLE_OAUTH_SECRET_KEY, SecretStore, getGoogleOAuthClientSecret } from './security/secrets'
 import { isAppRendererFile, isAppRendererUrl } from './security/navigation'
@@ -321,6 +323,65 @@ function openThreadWindow(threadId: string): void {
       query: { popoutThread: threadId }
     })
   }
+}
+
+/** A small window shown while a one-time database update runs; null once the app has started. */
+let startupNoticeWindow: BrowserWindow | null = null
+let startupFinished = false
+
+const STARTUP_NOTICE_HTML = `<!doctype html><html><head><meta charset="utf-8"><style>
+html,body{height:100%;margin:0}
+body{background:#11151d;color:#e6ebf4;font:14px/1.5 "Segoe UI",system-ui,sans-serif;display:flex;flex-direction:column;justify-content:center;padding:0 28px;box-sizing:border-box;-webkit-app-region:drag;user-select:none}
+h1{font-size:16px;font-weight:600;margin:0 0 6px}
+p{margin:0;color:#9aa7bc}
+.bar{height:6px;border-radius:3px;background:#232a38;margin:16px 0 8px;overflow:hidden}
+.fill{height:100%;width:0;background:#5b8def;border-radius:3px;transition:width .3s}
+#pct{font-size:12px;color:#9aa7bc}
+</style></head><body>
+<h1>Updating your mail database</h1>
+<p>This happens once and can take a few minutes. EveryBox opens by itself when it is done.</p>
+<div class="bar"><div class="fill" id="fill"></div></div>
+<div id="pct">Starting…</div>
+</body></html>`
+
+/**
+ * Brings the stored mail up to the current table layout before the database is opened. The
+ * rewrite runs in a worker thread, so the notice window keeps answering however long it takes.
+ */
+async function updateMailDatabaseLayout(userData: string): Promise<void> {
+  const dbPath = join(userData, 'glassmail.sqlite')
+  if (!messagesFileNeedsRelayout(dbPath)) return
+
+  const notice = new BrowserWindow({
+    width: 460,
+    height: 190,
+    resizable: false,
+    minimizable: true,
+    maximizable: false,
+    fullscreenable: false,
+    frame: false,
+    show: true,
+    title: 'EveryBox',
+    icon: process.platform === 'win32' ? getAppIconPath() : loadAppIcon(),
+    backgroundColor: '#11151d',
+    webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false }
+  })
+  startupNoticeWindow = notice
+  notice.on('closed', () => {
+    if (startupNoticeWindow === notice) startupNoticeWindow = null
+  })
+  void notice.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(STARTUP_NOTICE_HTML)}`)
+
+  await runMessagesRelayoutInWorker(join(__dirname, 'messages-layout-worker.js'), dbPath, (percent) => {
+    if (notice.isDestroyed()) return
+    notice.setProgressBar(percent / 100)
+    const shown = Math.max(0, Math.min(100, Math.round(percent)))
+    void notice.webContents
+      .executeJavaScript(
+        `document.getElementById('fill').style.width='${shown}%';document.getElementById('pct').textContent='${shown >= 90 && shown < 100 ? 'Finishing…' : `${shown}%`}';`
+      )
+      .catch(() => undefined)
+  })
 }
 
 let broadcastTimer: NodeJS.Timeout | null = null
@@ -1956,7 +2017,10 @@ if (!gotSingleInstanceLock) {
       if (mainWindow.isMinimized()) mainWindow.restore()
       mainWindow.show()
       mainWindow.focus()
-    } else if (app.isReady()) {
+    } else if (startupNoticeWindow && !startupNoticeWindow.isDestroyed()) {
+      startupNoticeWindow.show()
+      startupNoticeWindow.focus()
+    } else if (startupFinished) {
       createWindow()
     }
   })
@@ -1973,7 +2037,7 @@ if (!gotSingleInstanceLock) {
     })
   })
 
-  app.whenReady().then(() => {
+  app.whenReady().then(async () => {
   // Deny browser permissions (camera, mic, geolocation, USB, etc.) by default
   session.defaultSession.setPermissionRequestHandler((_, _permission, callback) => callback(false))
   session.defaultSession.setPermissionCheckHandler(() => false)
@@ -1997,6 +2061,7 @@ if (!gotSingleInstanceLock) {
   })
 
   const userData = app.getPath('userData')
+  await updateMailDatabaseLayout(userData)
   db = new GlassmailDB(userData)
   secrets = new SecretStore(userData)
   // Migrate any legacy plaintext Google OAuth Client Secret out of SQLite into DPAPI SecretStore
@@ -2017,6 +2082,10 @@ if (!gotSingleInstanceLock) {
 
   registerIpc()
   createWindow()
+  startupFinished = true
+  // Closed only after the main window exists, so the app never has zero windows in between
+  if (startupNoticeWindow && !startupNoticeWindow.isDestroyed()) startupNoticeWindow.destroy()
+  startupNoticeWindow = null
   companionBridge.startIfEnabled()
   syncManager.startBackgroundLoop()
   // Sync right after waking from sleep/hibernation (small delay for Wi-Fi to reconnect)
