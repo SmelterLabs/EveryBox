@@ -4,6 +4,12 @@ import type { Message } from '../../../shared/types'
 import { useAppStore } from '../store/useAppStore'
 import { linkifyElement } from '../utils/linkify'
 import { sanitizeEmailHtml } from '../utils/sanitizeHtml'
+import {
+  adaptEmailForDarkMode,
+  getDefaultCanvasBg,
+  isDarkAppTheme,
+  parseCssColor
+} from '../utils/emailDarkMode'
 
 export interface EmailBodyContextMenuInfo {
   x: number
@@ -106,6 +112,14 @@ export const EmailHtmlBody: React.FC<{
     const emailRoot = shadow.querySelector('.email-root') as HTMLElement | null
     if (emailRoot) {
       linkifyElement(emailRoot)
+      if (isDarkAppTheme(settings?.theme)) {
+        const rawCanvasBg = getComputedStyle(document.documentElement).getPropertyValue('--bg-main')
+        const parsedCanvas = parseCssColor(rawCanvasBg)
+        const canvasBg = parsedCanvas
+          ? { r: parsedCanvas.r, g: parsedCanvas.g, b: parsedCanvas.b }
+          : getDefaultCanvasBg(settings?.theme, settings?.uiTheme)
+        adaptEmailForDarkMode(emailRoot, canvasBg)
+      }
     }
 
     const onClick = (e: Event) => {
@@ -149,7 +163,7 @@ export const EmailHtmlBody: React.FC<{
       shadow.removeEventListener('auxclick', onClick)
       shadow.removeEventListener('contextmenu', onContextMenu)
     }
-  }, [sanitizedHtml, fontFamily])
+  }, [sanitizedHtml, fontFamily, settings?.theme, settings?.uiTheme])
 
   return (
     <div className={className}>
