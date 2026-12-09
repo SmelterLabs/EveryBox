@@ -7,13 +7,16 @@ import * as Haptics from 'expo-haptics'
 import {
   ChevronDown,
   ChevronRight,
+  FileEdit,
   Inbox,
   Pencil,
   RefreshCw,
-  Settings
+  Settings,
+  Trash2
 } from 'lucide-react-native'
 import { getThemeTokens, type InboxCategory } from '@everybox/shared'
 import { useMobileStore } from '../../src/store/useMobileStore'
+import type { LocalDraft } from '../../src/compose/composerUtils'
 import type { MobileThreadItem } from '../../src/data/demoData'
 import { FocusPillStrip } from '../../src/components/FocusPillStrip'
 import { SwipeableThreadRow } from '../../src/components/SwipeableThreadRow'
@@ -37,6 +40,7 @@ export default function UnifiedInboxScreen() {
   const focusAccountId = useMobileStore((s) => s.focusAccountId)
   const category = useMobileStore((s) => s.category)
   const threads = useMobileStore((s) => s.threads)
+  const drafts = useMobileStore((s) => s.drafts)
   const isSyncing = useMobileStore((s) => s.isSyncing)
   const hasToast = useMobileStore((s) => Boolean(s.toast))
   const setCategory = useMobileStore((s) => s.setCategory)
@@ -44,9 +48,13 @@ export default function UnifiedInboxScreen() {
   const archiveThread = useMobileStore((s) => s.archiveThread)
   const trashThread = useMobileStore((s) => s.trashThread)
   const markThreadRead = useMobileStore((s) => s.markThreadRead)
+  const saveDraft = useMobileStore((s) => s.saveDraft)
+  const deleteDraft = useMobileStore((s) => s.deleteDraft)
+  const showToast = useMobileStore((s) => s.showToast)
   const triggerSync = useMobileStore((s) => s.triggerSync)
 
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({})
+  const [draftsCollapsed, setDraftsCollapsed] = useState(false)
   const theme = getThemeTokens(themeId)
 
   useEffect(() => {
@@ -107,6 +115,32 @@ export default function UnifiedInboxScreen() {
     () =>
       scopedThreads.filter((t) => category === 'all' || t.category === category),
     [scopedThreads, category]
+  )
+
+  const visibleDrafts = useMemo(
+    () =>
+      drafts.filter((d) => focusAccountId === 'all' || d.accountId === focusAccountId),
+    [drafts, focusAccountId]
+  )
+
+  const accountById = useMemo(
+    () => new Map(accounts.map((a) => [a.id, a])),
+    [accounts]
+  )
+
+  const handleDiscardDraft = useCallback(
+    (draft: LocalDraft) => {
+      void Haptics.selectionAsync()
+      deleteDraft(draft.id)
+      showToast(
+        'Draft discarded',
+        () => {
+          saveDraft(draft)
+        },
+        4000
+      )
+    },
+    [deleteDraft, saveDraft, showToast]
   )
 
   const listData = useMemo<ListRow[]>(() => {
@@ -299,6 +333,117 @@ export default function UnifiedInboxScreen() {
         <Text style={[styles.swipeHint, { color: theme.textMuted }]}>Swipe to triage</Text>
       </View>
 
+      {/* Local Drafts Strip */}
+      {visibleDrafts.length > 0 && (
+        <View
+          style={[
+            styles.draftsSection,
+            { backgroundColor: theme.bgMain, borderBottomColor: theme.borderSubtle }
+          ]}
+        >
+          <Pressable
+            onPress={() => setDraftsCollapsed((v) => !v)}
+            accessibilityRole="button"
+            accessibilityLabel={draftsCollapsed ? 'Expand drafts' : 'Collapse drafts'}
+            style={styles.draftsHdr}
+          >
+            <View style={styles.draftsHdrLeft}>
+              {draftsCollapsed ? (
+                <ChevronRight size={15} color={theme.textSecondary} />
+              ) : (
+                <ChevronDown size={15} color={theme.textSecondary} />
+              )}
+              <FileEdit size={14} color={theme.accentText} />
+              <Text style={[styles.draftsHdrTitle, { color: theme.textPrimary }]}>Drafts</Text>
+              <Text style={[styles.draftsHdrCount, { color: theme.textMuted }]}>
+                {visibleDrafts.length}
+              </Text>
+            </View>
+          </Pressable>
+
+          {!draftsCollapsed && (
+            <View style={styles.draftsList}>
+              {visibleDrafts.map((draft) => {
+                const acc = accountById.get(draft.accountId)
+                const recipientsLabel =
+                  draft.to.length > 0
+                    ? `To: ${draft.to[0]}${draft.to.length > 1 ? ` +${draft.to.length - 1}` : ''}`
+                    : 'No recipients'
+                return (
+                  <View
+                    key={draft.id}
+                    style={[
+                      styles.draftRow,
+                      {
+                        backgroundColor: theme.bgElevated,
+                        borderColor: theme.borderSubtle
+                      }
+                    ]}
+                  >
+                    <Pressable
+                      onPress={() => {
+                        void Haptics.selectionAsync()
+                        router.push({
+                          pathname: '/compose',
+                          params: { draftId: draft.id }
+                        })
+                      }}
+                      accessibilityRole="button"
+                      accessibilityLabel={`Resume draft ${draft.subject || 'No subject'}`}
+                      style={styles.draftRowBody}
+                    >
+                      <View
+                        style={[
+                          styles.draftAccountDot,
+                          { backgroundColor: acc?.color || theme.accent }
+                        ]}
+                      />
+                      <View style={styles.draftTextCol}>
+                        <View style={styles.draftTopLine}>
+                          <Text
+                            numberOfLines={1}
+                            style={[styles.draftSubject, { color: theme.textPrimary }]}
+                          >
+                            {draft.subject.trim() || '(No subject)'}
+                          </Text>
+                          <Text
+                            style={[
+                              styles.draftModeBadge,
+                              {
+                                backgroundColor: theme.accentSoft,
+                                color: theme.accentText
+                              }
+                            ]}
+                          >
+                            {draft.mode === 'New Message' ? 'Draft' : draft.mode}
+                          </Text>
+                        </View>
+                        <Text
+                          numberOfLines={1}
+                          style={[styles.draftSubline, { color: theme.textSecondary }]}
+                        >
+                          {recipientsLabel}
+                          {draft.body.trim() ? ` · ${draft.body.trim().replace(/\s+/g, ' ')}` : ''}
+                        </Text>
+                      </View>
+                    </Pressable>
+
+                    <Pressable
+                      onPress={() => handleDiscardDraft(draft)}
+                      accessibilityRole="button"
+                      accessibilityLabel={`Discard draft ${draft.subject || 'No subject'}`}
+                      style={styles.draftDiscardBtn}
+                    >
+                      <Trash2 size={17} color={theme.textSecondary} />
+                    </Pressable>
+                  </View>
+                )
+              })}
+            </View>
+          )}
+        </View>
+      )}
+
       {/* Date-Grouped FlashList */}
       {visibleThreads.length === 0 ? (
         <View style={styles.emptyWrap}>
@@ -456,6 +601,89 @@ const styles = StyleSheet.create({
     fontSize: 12,
     fontWeight: '600',
     fontVariant: ['tabular-nums']
+  },
+  draftsSection: {
+    borderBottomWidth: 1,
+    paddingHorizontal: 12,
+    paddingBottom: 8
+  },
+  draftsHdr: {
+    minHeight: 48,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between'
+  },
+  draftsHdrLeft: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6
+  },
+  draftsHdrTitle: {
+    fontSize: 13,
+    fontWeight: '700'
+  },
+  draftsHdrCount: {
+    fontSize: 12,
+    fontWeight: '600',
+    fontVariant: ['tabular-nums']
+  },
+  draftsList: {
+    gap: 6
+  },
+  draftRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    borderWidth: 1,
+    borderRadius: 12,
+    paddingLeft: 12,
+    paddingRight: 2,
+    minHeight: 54
+  },
+  draftRowBody: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    paddingVertical: 8,
+    minWidth: 0
+  },
+  draftAccountDot: {
+    width: 8,
+    height: 8,
+    borderRadius: 999
+  },
+  draftTextCol: {
+    flex: 1,
+    minWidth: 0,
+    gap: 2
+  },
+  draftTopLine: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6
+  },
+  draftSubject: {
+    flex: 1,
+    fontSize: 14,
+    fontWeight: '600'
+  },
+  draftModeBadge: {
+    fontSize: 10.5,
+    fontWeight: '700',
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    borderRadius: 999,
+    overflow: 'hidden'
+  },
+  draftSubline: {
+    fontSize: 12.5
+  },
+  draftDiscardBtn: {
+    width: 48,
+    height: 48,
+    borderRadius: 999,
+    alignItems: 'center',
+    justifyContent: 'center'
   },
   swipeHint: {
     fontSize: 12,

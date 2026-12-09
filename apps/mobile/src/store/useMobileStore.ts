@@ -34,12 +34,14 @@ import {
   deleteAccountById,
   deleteCalendarEventById,
   deleteCalendarFeedById,
+  deleteDraftById,
   enqueueSendEmail,
   enqueueThreadMutation,
   getKvSetting,
   getLatestExternalSenderEmail,
   listAccounts,
   listCalendarFeeds,
+  listDrafts,
   loadCalendarEventsForUi,
   loadSavedPreferences,
   loadThreadsForUi,
@@ -48,9 +50,11 @@ import {
   updateAccountAppearance as dbUpdateAccountAppearance,
   upsertAccount,
   upsertCalendarFeed,
+  upsertDraft,
   type StoredAccount,
   type StoredCalendarFeed
 } from '../db/mobileDatabase'
+import { validateRecipients, type LocalDraft } from '../compose/composerUtils'
 import { createRemoteOrLocalEvent, isPublicHttpsUrl, syncAllCalendars } from '../sync/calendarSync'
 import {
   companionSecretKey,
@@ -114,6 +118,7 @@ interface MobileAppState {
   category: InboxCategory
   accounts: Account[]
   threads: MobileThreadItem[]
+  drafts: LocalDraft[]
   calendarEvents: MobileCalendarItem[]
   calendarFeeds: StoredCalendarFeed[]
   isSyncing: boolean
@@ -160,14 +165,21 @@ interface MobileAppState {
   toggleStarThread: (threadId: string) => void
   archiveThread: (threadId: string) => void
   trashThread: (threadId: string) => void
+  saveDraft: (draft: LocalDraft) => void
+  deleteDraft: (draftId: string) => void
   sendReplyWithUndo: (threadId: string, recipientName: string, body: string) => void
   sendComposedEmailWithUndo: (opts: {
+    draftId?: string
+    draftSnapshot?: LocalDraft
     accountId: string
-    to: string
+    to: string[]
+    cc?: string[]
+    bcc?: string[]
     subject: string
     body: string
-    scheduledLabel?: string
-  }) => void
+    inReplyTo?: string
+    threadId?: string
+  }) => { ok: boolean; error?: string }
   showToast: (message: string, onUndo?: () => void, durationMs?: number) => void
   dismissToast: () => void
   triggerUndo: () => void
@@ -295,6 +307,7 @@ export const useMobileStore = create<MobileAppState>((set, get) => ({
   category: 'all',
   accounts: [],
   threads: [],
+  drafts: [],
   calendarEvents: [],
   calendarFeeds: [],
   isSyncing: false,
@@ -320,6 +333,7 @@ export const useMobileStore = create<MobileAppState>((set, get) => ({
       }
       const storedAccounts = listAccounts()
       const feeds = listCalendarFeeds()
+      const storedDrafts = listDrafts()
       if (storedAccounts.length > 0) {
         const storedThreads = loadThreadsForUi(storedAccounts)
         const storedEvents = loadCalendarEventsForUi(storedAccounts)
@@ -336,6 +350,7 @@ export const useMobileStore = create<MobileAppState>((set, get) => ({
           aiConfig,
           accounts: storedAccounts,
           threads: storedThreads,
+          drafts: storedDrafts,
           calendarEvents: storedEvents,
           calendarFeeds: feeds
         })
@@ -361,6 +376,7 @@ export const useMobileStore = create<MobileAppState>((set, get) => ({
           aiConfig,
           accounts: [],
           threads: [],
+          drafts: [],
           calendarEvents: [],
           calendarFeeds: feeds
         })
@@ -377,6 +393,7 @@ export const useMobileStore = create<MobileAppState>((set, get) => ({
       focusAccountId: 'all',
       accounts: DEMO_ACCOUNTS,
       threads: DEMO_THREADS,
+      drafts: [],
       calendarEvents: DEMO_CALENDAR_EVENTS
     })
   },
@@ -387,6 +404,7 @@ export const useMobileStore = create<MobileAppState>((set, get) => ({
       focusAccountId: 'all',
       accounts: [],
       threads: [],
+      drafts: [],
       calendarEvents: []
     })
   },
@@ -416,6 +434,7 @@ export const useMobileStore = create<MobileAppState>((set, get) => ({
     try {
       const storedAccounts = listAccounts()
       const feeds = listCalendarFeeds()
+      const storedDrafts = listDrafts()
       if (storedAccounts.length > 0) {
         const storedThreads = loadThreadsForUi(storedAccounts)
         const storedEvents = loadCalendarEventsForUi(storedAccounts)
@@ -424,6 +443,7 @@ export const useMobileStore = create<MobileAppState>((set, get) => ({
           isDemoMode: false,
           accounts: storedAccounts,
           threads: storedThreads,
+          drafts: storedDrafts,
           calendarEvents: storedEvents,
           calendarFeeds: feeds,
           focusAccountId:
@@ -439,6 +459,7 @@ export const useMobileStore = create<MobileAppState>((set, get) => ({
           focusAccountId: 'all',
           accounts: [],
           threads: [],
+          drafts: [],
           calendarEvents: [],
           calendarFeeds: feeds
         })
@@ -948,36 +969,94 @@ export const useMobileStore = create<MobileAppState>((set, get) => ({
     )
   },
 
-  sendComposedEmailWithUndo: ({ accountId, to, subject, body, scheduledLabel }) => {
-    const label = scheduledLabel
-      ? `Scheduled for ${scheduledLabel}`
-      : `Sending to ${to || 'recipient'}…`
+  saveDraft: (draft) => {
+    if (!get().isDemoMode) {
+      upsertDraft(draft)
+    }
+    set((state) => ({
+      drafts: [draft, ...state.drafts.filter((d) => d.id !== draft.id)].sort(
+        (a, b) => b.updatedAt - a.updatedAt
+      )
+    }))
+  },
+
+  deleteDraft: (draftId) => {
+    if (!get().isDemoMode) {
+      deleteDraftById(draftId)
+    }
+    set((state) => ({
+      drafts: state.drafts.filter((d) => d.id !== draftId)
+    }))
+  },
+
+  sendComposedEmailWithUndo: ({
+    draftId,
+    draftSnapshot,
+    accountId,
+    to,
+    cc = [],
+    bcc = [],
+    subject,
+    body,
+    inReplyTo,
+    threadId
+  }) => {
+    const validation = validateRecipients({ to, cc, bcc })
+    if (!validation.valid) {
+      return { ok: false, error: validation.errorMessage || 'Invalid recipient address.' }
+    }
+
+    const totalRecipients = validation.to.length + validation.cc.length + validation.bcc.length
+    const recipientSummary =
+      totalRecipients === 1
+        ? validation.to[0]
+        : `${validation.to[0]} +${totalRecipients - 1}`
+    const label = `Sending to ${recipientSummary}…`
+
+    const existingDraft = draftId ? get().drafts.find((d) => d.id === draftId) : undefined
+    const recoverableDraft: LocalDraft | undefined = draftSnapshot ?? existingDraft
+
+    // Hide the draft optimistically during the 4.5s fuse; SQLite deletion happens only once the fuse expires
+    if (draftId) {
+      set((state) => ({
+        drafts: state.drafts.filter((d) => d.id !== draftId)
+      }))
+    }
 
     const sendKey = `send-compose-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
-    const recipients = to
-      .split(/[,;\s]+/)
-      .map((s) => s.trim())
-      .filter((s) => s.includes('@'))
-
-    if (!get().isDemoMode && !scheduledLabel && recipients.length > 0) {
-      scheduleBackgroundFlush(sendKey, 4500, () => {
+    scheduleBackgroundFlush(sendKey, 4500, () => {
+      if (!get().isDemoMode) {
         enqueueSendEmail({
           accountId,
-          to: recipients,
-          subject: subject || '(No subject)',
-          bodyText: body
+          to: validation.to,
+          cc: validation.cc.length > 0 ? validation.cc : undefined,
+          bcc: validation.bcc.length > 0 ? validation.bcc : undefined,
+          subject: subject.trim() || '(No subject)',
+          bodyText: body,
+          inReplyTo: inReplyTo || undefined,
+          references: inReplyTo || undefined,
+          threadId: threadId || undefined
         })
+        if (draftId) {
+          deleteDraftById(draftId)
+        }
         void flushAccountQueue(accountId)
-      })
-    }
+      }
+    })
 
     get().showToast(
       label,
       () => {
         cancelBackgroundFlush(sendKey)
+        if (recoverableDraft) {
+          const restored: LocalDraft = { ...recoverableDraft, updatedAt: Date.now() }
+          get().saveDraft(restored)
+        }
       },
       4500
     )
+
+    return { ok: true }
   },
 
   showToast: (message, onUndo, durationMs = 5000) => {

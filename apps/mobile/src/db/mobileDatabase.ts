@@ -11,6 +11,14 @@ import {
 } from '@everybox/shared'
 import type { MobileCalendarItem, MobileThreadItem } from '../data/demoData'
 import { getSecret, setSecret } from '../../modules/everybox-mail-native/src'
+import type { LocalDraft } from '../compose/composerUtils'
+import {
+  DRAFTS_TABLE_SQL,
+  deleteDraftByIdInDb,
+  getDraftByIdFromDb,
+  listDraftsFromDb,
+  upsertDraftInDb
+} from './draftsDb'
 import { openEncryptedDatabase } from './encryptedOpen'
 
 export interface StoredAccount extends Account {
@@ -96,7 +104,7 @@ export interface StoredThreadRecord {
 // Older builds kept an unencrypted database under this name; it is migrated once and then deleted
 const LEGACY_DB_NAME = 'everybox.sqlite'
 const DB_NAME = 'everybox-encrypted.sqlite'
-const CURRENT_SCHEMA_VERSION = 4
+const CURRENT_SCHEMA_VERSION = 5
 
 let dbInstance: SQLite.SQLiteDatabase | null = null
 let opening: Promise<void> | null = null
@@ -318,6 +326,9 @@ function runMigrations(db: SQLite.SQLiteDatabase): void {
           VALUES (new.id, new.thread_id, new.account_id, new.from_name, new.from_email, new.subject, new.body_text);
         END;
       `)
+    }
+    if (version < 5) {
+      db.execSync(DRAFTS_TABLE_SQL)
     }
     db.execSync(`PRAGMA user_version = ${CURRENT_SCHEMA_VERSION};`)
   })
@@ -1068,6 +1079,7 @@ export function loadThreadMessages(threadId: string): MobileThreadItem['messages
       body: String(r.body_text || r.snippet || ''),
       bodyHtml: r.body_html ? String(r.body_html) : undefined,
       isSelf: Boolean(r.is_self),
+      messageIdHeader: r.message_id_header ? String(r.message_id_header) : undefined,
       attachment: att
     }
   })
@@ -1339,4 +1351,20 @@ export function loadCalendarEventsForUi(accounts: StoredAccount[]): MobileCalend
       durationLabel: formatDuration(startAt, endAt, allDay)
     }
   })
+}
+
+export function listDrafts(): LocalDraft[] {
+  return listDraftsFromDb(getMobileDb())
+}
+
+export function getDraftById(id: string): LocalDraft | null {
+  return getDraftByIdFromDb(getMobileDb(), id)
+}
+
+export function upsertDraft(draft: LocalDraft): void {
+  upsertDraftInDb(getMobileDb(), draft)
+}
+
+export function deleteDraftById(id: string): void {
+  deleteDraftByIdInDb(getMobileDb(), id)
 }

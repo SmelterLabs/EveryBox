@@ -31,6 +31,7 @@ import {
 } from 'lucide-react-native'
 import { getThemeTokens } from '@everybox/shared'
 import { draftThreadReplyAi, summarizeThreadAi } from '../../src/ai/mobileAi'
+import { buildReplySubject } from '../../src/compose/composerUtils'
 import { loadThreadMessages } from '../../src/db/mobileDatabase'
 import { useMobileStore } from '../../src/store/useMobileStore'
 import type { VoiceToneKey } from '../../src/data/demoData'
@@ -515,7 +516,7 @@ export default function ThreadReaderScreen() {
                     pathname: '/compose',
                     params: {
                       threadId: thread.id,
-                      subject: `Re: ${thread.subject}`,
+                      subject: buildReplySubject(thread.subject, 'Reply'),
                       body: draftText,
                       mode: 'Reply'
                     }
@@ -574,7 +575,7 @@ export default function ThreadReaderScreen() {
               pathname: '/compose',
               params: {
                 threadId: thread.id,
-                subject: `Re: ${thread.subject}`,
+                subject: buildReplySubject(thread.subject, 'Reply All'),
                 mode: 'Reply All'
               }
             })
@@ -591,7 +592,7 @@ export default function ThreadReaderScreen() {
               pathname: '/compose',
               params: {
                 threadId: thread.id,
-                subject: `Fwd: ${thread.subject}`,
+                subject: buildReplySubject(thread.subject, 'Forward'),
                 mode: 'Forward'
               }
             })

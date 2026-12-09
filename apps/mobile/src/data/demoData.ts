@@ -45,6 +45,7 @@ export interface MobileThreadItem {
     body: string
     bodyHtml?: string
     isSelf?: boolean
+    messageIdHeader?: string
     attachment?: { filename: string; sizeLabel: string }
   }>
 }
