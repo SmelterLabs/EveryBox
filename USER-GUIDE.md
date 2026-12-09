@@ -9,6 +9,9 @@ Open **Settings › Accounts** (gear icon in the sidebar):
 - **Gmail + Google Calendar:** Click **Sign in with Google** to link both Gmail and two-way Google Calendar in one step. Repeat for as many Gmail accounts as you like.
 - **IMAP / SMTP (Network Solutions, GoDaddy, Fastmail, cPanel, etc.):** Enter your email, password (or app password), and IMAP/SMTP host. Every IMAP account automatically gets a **built-in local calendar** in EveryBox — you can optionally add a CalDAV URL (two-way sync) or a read-only ICS feed URL if your provider hosts one. Feed URLs must start with `https://` or `webcal://`. EveryBox reuses your mail password for CalDAV only when the CalDAV server is in the same domain as your IMAP server; otherwise enter a separate CalDAV password.
 
+### "Updating your mail database"
+After some updates, EveryBox reorganizes the mail stored on your computer the first time it starts. A small window shows the progress and the app opens by itself when it is done. It happens once, usually in seconds (longer for a large mailbox on a busy computer), and the mail file on disk may grow during it. If you close the window, nothing is lost and the update starts over at the next launch.
+
 ### How Quickly New Mail Arrives
 - **IMAP accounts:** new mail shows up within a few seconds of reaching your mail server, because the server tells EveryBox the moment it lands.
 - **Gmail accounts:** EveryBox asks Gmail for new mail every 15 seconds. Change this in **Settings › Appearance › Check Gmail for New Mail** (5 to 60 seconds). A shorter time shows sign-in codes sooner and uses a little more network data.

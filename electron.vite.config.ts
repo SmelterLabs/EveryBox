@@ -10,7 +10,8 @@ export default defineConfig({
       rollupOptions: {
         input: {
           index: resolve(__dirname, 'src/main/index.ts'),
-          'mcp-server': resolve(__dirname, 'src/main/mcp/server.ts')
+          'mcp-server': resolve(__dirname, 'src/main/mcp/server.ts'),
+          'messages-layout-worker': resolve(__dirname, 'src/main/db/messages-layout-worker.ts')
         }
       }
     }

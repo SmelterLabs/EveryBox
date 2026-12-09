@@ -44,6 +44,7 @@ import { cleanSnippet, repairMojibake } from '../../shared/html-entities'
 import { walkHtml } from '../../shared/html-text'
 import { dedupeThreadMessages, type ThreadLookup } from '../mail/threading'
 import { cleanEmailAddress } from '../../../packages/shared/src/classifier'
+import { CREATE_MESSAGES_TABLE_SQL, relayoutMessagesTable } from './messages-layout'
 
 // Counts distinct messages in a thread by normalized RFC Message-ID header so
 // duplicate folder copies (e.g. a self-sent email present in both Sent and Inbox)
@@ -409,38 +410,7 @@ export class GlassmailDB {
       CREATE INDEX IF NOT EXISTS idx_threads_date
         ON threads(last_message_at DESC);
 
-      CREATE TABLE IF NOT EXISTS messages (
-        id TEXT PRIMARY KEY,
-        account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
-        thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
-        remote_id TEXT NOT NULL,
-        message_id_header TEXT,
-        from_json TEXT NOT NULL,
-        to_json TEXT DEFAULT '[]',
-        cc_json TEXT DEFAULT '[]',
-        bcc_json TEXT DEFAULT '[]',
-        subject TEXT NOT NULL,
-        snippet TEXT DEFAULT '',
-        body_text TEXT DEFAULT '',
-        body_html TEXT DEFAULT '',
-        date INTEGER NOT NULL,
-        is_read INTEGER DEFAULT 0,
-        is_starred INTEGER DEFAULT 0,
-        is_draft INTEGER DEFAULT 0,
-        is_sent INTEGER DEFAULT 0,
-        folder_role TEXT DEFAULT 'inbox',
-        folder_name TEXT DEFAULT 'Inbox',
-        labels_json TEXT DEFAULT '[]',
-        category TEXT DEFAULT 'people',
-        has_attachments INTEGER DEFAULT 0,
-        sign_in_code TEXT,
-        trackers_blocked INTEGER DEFAULT 0,
-        scam_warning TEXT,
-        unsubscribe_url TEXT,
-        unsubscribe_mailto TEXT,
-        calendar_invite_json TEXT,
-        sender_verified INTEGER DEFAULT 0
-      );
+      ${CREATE_MESSAGES_TABLE_SQL};
 
       CREATE INDEX IF NOT EXISTS idx_messages_thread_date ON messages(thread_id, date ASC);
 
@@ -705,10 +675,14 @@ export class GlassmailDB {
     } catch {
       // Column already exists
     }
+    // Columns are never appended to messages: a column stored after the bodies costs a read of
+    // the whole body. An out-of-date layout (or a missing column) is fixed by rewriting the table.
+    // The app does this off the main thread before it opens the database; this covers every
+    // other way in.
     try {
-      this.db.exec(`ALTER TABLE messages ADD COLUMN sender_verified INTEGER DEFAULT 0`)
-    } catch {
-      // Column already exists
+      relayoutMessagesTable(this.db)
+    } catch (err) {
+      console.warn('[EveryBox db] messages table rewrite failed:', err instanceof Error ? err.message : err)
     }
     try {
       this.db.exec(`ALTER TABLE voice_profiles ADD COLUMN last_learned_at INTEGER`)
