@@ -77,10 +77,11 @@ export default function PairDesktopScreen() {
       const [existingList, res] = await Promise.all([loadExistingAccounts(), pairWithDesktopBridge(parsedLink)])
       const choices = await planCompanionAccounts(res.accounts, res.credentials.desktopId, existingList)
       setPairedData({ baseUrl: res.baseUrl, credentials: res.credentials, hostName: res.hostName, choices })
-      // Select only Desktop accounts that are not already on this phone
+      // Select new Desktop accounts and already-paired accounts from this Desktop so re-pairing refreshes LAN IPs/keys
       const defaults: Record<string, boolean> = {}
       for (const choice of choices) {
-        defaults[choice.account.email.trim().toLowerCase()] = choice.state === 'new'
+        defaults[choice.account.email.trim().toLowerCase()] =
+          choice.state === 'new' || choice.state === 'refresh'
       }
       setSelectedEmails(defaults)
       void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success)

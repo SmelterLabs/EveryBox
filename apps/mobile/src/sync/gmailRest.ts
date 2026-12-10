@@ -5,23 +5,38 @@ export interface GmailNormalizedMessage {
   localId?: string
   remoteId: string
   threadId: string
-  folderRole: 'inbox' | 'sent' | 'archive' | 'trash' | 'junk'
+  folderRole: 'inbox' | 'sent' | 'drafts' | 'archive' | 'trash' | 'junk'
   messageIdHeader: string
   fromName: string
   fromEmail: string
   toLabel: string
+  toAddresses?: Array<{ name?: string; email: string }>
+  ccAddresses?: Array<{ name?: string; email: string }>
+  bccAddresses?: Array<{ name?: string; email: string }>
   subject: string
   snippet: string
   bodyText: string
   bodyHtml: string
   bodyOmitted?: boolean
   listUnsubscribe?: string
+  isAutoSubmitted?: boolean
+  inferenceClassification?: 'focused' | 'other'
   sentAt: number
   isRead: boolean
   isStarred: boolean
   isReplied: boolean
   isSelf: boolean
-  attachments: Array<{ filename: string; contentType: string; size: number }>
+  attachments: Array<{ id?: string; filename: string; contentType: string; mimeType?: string; size: number }>
+  // Optional desktop-computed thread metadata preserved across Companion sync
+  threadCategory?: 'people' | 'updates'
+  threadSignInCode?: string | null
+  threadScamWarning?: string | null
+  threadTrackersBlocked?: number
+  threadListUnsubscribe?: string | null
+  threadFolderRole?: 'inbox' | 'sent' | 'drafts' | 'archive' | 'trash' | 'junk'
+  threadIsRead?: boolean
+  threadIsStarred?: boolean
+  threadIsReplied?: boolean
 }
 
 const GMAIL_BASE = 'https://gmail.googleapis.com/gmail/v1/users/me'
@@ -59,6 +74,43 @@ function parseEmailHeader(raw: string): { name: string; email: string } {
     return { name: name || email.split('@')[0], email }
   }
   return { name: trimmed.split('@')[0] || 'Unknown', email: trimmed.toLowerCase() }
+}
+
+function parseAddressList(raw: string): Array<{ name?: string; email: string }> {
+  const trimmed = (raw || '').trim()
+  if (!trimmed) return []
+  const parts: string[] = []
+  let current = ''
+  let inQuotes = false
+  let angleDepth = 0
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed[i]
+    if (ch === '"' && trimmed[i - 1] !== '\\') {
+      inQuotes = !inQuotes
+      current += ch
+    } else if (!inQuotes && ch === '<') {
+      angleDepth += 1
+      current += ch
+    } else if (!inQuotes && ch === '>') {
+      angleDepth = Math.max(0, angleDepth - 1)
+      current += ch
+    } else if (!inQuotes && angleDepth === 0 && ch === ',') {
+      if (current.trim()) parts.push(current.trim())
+      current = ''
+    } else {
+      current += ch
+    }
+  }
+  if (current.trim()) parts.push(current.trim())
+
+  const out: Array<{ name?: string; email: string }> = []
+  for (const part of parts) {
+    const parsed = parseEmailHeader(part)
+    if (!parsed.email || !parsed.email.includes('@')) continue
+    const cleanName = parsed.name && parsed.name.toLowerCase() !== parsed.email ? parsed.name : undefined
+    out.push(cleanName ? { name: cleanName, email: parsed.email } : { email: parsed.email })
+  }
+  return out
 }
 
 interface GmailPart {
@@ -108,13 +160,21 @@ async function gmailFetch<T>(
   })
   if (resp.status === 429 || resp.status === 403) {
     const retrySec = Number.parseInt(resp.headers.get('Retry-After') || '60', 10)
-    const err = new Error(`Gmail rate limited (${resp.status})`) as Error & { retryAfterMs?: number }
+    const err = new Error(`Gmail rate limited (${resp.status})`) as Error & {
+      status?: number
+      retryAfterMs?: number
+    }
+    err.status = resp.status
     err.retryAfterMs = (Number.isFinite(retrySec) ? retrySec : 60) * 1000
     throw err
   }
   if (!resp.ok) {
     const body = await resp.text().catch(() => '')
-    throw new Error(`Gmail API ${resp.status}: ${body.slice(0, 160)}`)
+    const err = new Error(`Gmail API ${resp.status}: ${body.slice(0, 160)}`) as Error & {
+      status?: number
+    }
+    err.status = resp.status
+    throw err
   }
   const data = (await resp.json()) as T
   return { data }
@@ -137,11 +197,15 @@ export async function syncGmailAccount(opts: {
   const messageIds = new Set<string>()
   const deletedRemoteIds = new Set<string>()
   let latestHistoryId: string | null = opts.historyId ?? null
+  let usedHistorySync = false
+  let historyIncomplete = false
 
   if (opts.historyId) {
     try {
+      usedHistorySync = true
       let pageToken: string | undefined
-      for (let page = 0; page < 5; page++) {
+      const MAX_HISTORY_PAGES = 5
+      for (let page = 0; page < MAX_HISTORY_PAGES; page++) {
         const tokenParam = pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : ''
         const { data } = await gmailFetch<{
           historyId?: string
@@ -175,13 +239,26 @@ export async function syncGmailAccount(opts: {
           }
         }
         if (!data.nextPageToken) break
+        if (page === MAX_HISTORY_PAGES - 1) {
+          // Hit page cap while more history pages remain; do not advance historyId
+          historyIncomplete = true
+          break
+        }
         pageToken = data.nextPageToken
       }
-    } catch {
-      // 404 history expired — fall back cleanly to windowed list
-      latestHistoryId = null
-      messageIds.clear()
-      deletedRemoteIds.clear()
+    } catch (err) {
+      const status = (err as { status?: number })?.status
+      if (status === 404) {
+        // 404 history expired — fall back cleanly to windowed list
+        usedHistorySync = false
+        historyIncomplete = false
+        latestHistoryId = null
+        messageIds.clear()
+        deletedRemoteIds.clear()
+      } else {
+        // Propagate 429/403/5xx/network errors without resetting historyId
+        throw err
+      }
     }
   }
 
@@ -208,7 +285,7 @@ export async function syncGmailAccount(opts: {
       const { data: inboxRes } = await gmailFetch<{
         threads?: Array<{ id: string }>
         nextPageToken?: string
-      }>(opts.accountId, '/threads?labelIds=INBOX&maxResults=100')
+      }>(opts.accountId, '/threads?labelIds=INBOX&maxResults=250')
       inboxThreadIds = (inboxRes.threads || []).map((t) => t.id)
       inboxTruncated = Boolean(inboxRes.nextPageToken)
     } catch {
@@ -217,7 +294,12 @@ export async function syncGmailAccount(opts: {
   }
 
   const normalized: GmailNormalizedMessage[] = []
-  const ids = Array.from(messageIds).slice(0, maxMessages)
+  const allIds = Array.from(messageIds)
+  if (usedHistorySync && allIds.length > maxMessages) {
+    // Modified messages exceed per-tick cap; do not advance historyId so remaining changes are not skipped
+    historyIncomplete = true
+  }
+  const ids = allIds.slice(0, maxMessages)
 
   // Fetch messages in small parallel batches instead of strictly one-by-one
   const CONCURRENCY = 5
@@ -242,17 +324,26 @@ export async function syncGmailAccount(opts: {
 
           const from = parseEmailHeader(headers.get('from') || '')
           const toRaw = headers.get('to') || ''
+          const ccRaw = headers.get('cc') || ''
+          const bccRaw = headers.get('bcc') || ''
+          const toAddresses = parseAddressList(toRaw)
+          const ccAddresses = parseAddressList(ccRaw)
+          const bccAddresses = parseAddressList(bccRaw)
+          const autoSubmittedRaw = (headers.get('auto-submitted') || '').trim().toLowerCase()
+          const isAutoSubmitted = Boolean(autoSubmittedRaw && autoSubmittedRaw !== 'no')
           const subject = headers.get('subject') || '(No subject)'
           const labels = new Set(msg.labelIds || [])
           const folderRole: GmailNormalizedMessage['folderRole'] = labels.has('TRASH')
             ? 'trash'
             : labels.has('SPAM')
               ? 'junk'
-              : labels.has('INBOX')
-                ? 'inbox'
-                : labels.has('SENT')
-                  ? 'sent'
-                  : 'archive'
+              : labels.has('DRAFT')
+                ? 'drafts'
+                : labels.has('INBOX')
+                  ? 'inbox'
+                  : labels.has('SENT')
+                    ? 'sent'
+                    : 'archive'
 
           const extracted = {
             text: '',
@@ -265,10 +356,13 @@ export async function syncGmailAccount(opts: {
             remoteId: msg.id,
             threadId: msg.threadId,
             folderRole,
-            messageIdHeader: headers.get('message-id') || msg.id,
+            messageIdHeader: headers.get('message-id') || '',
             fromName: from.name,
             fromEmail: from.email,
             toLabel: toRaw ? `to ${toRaw}` : 'to you',
+            toAddresses,
+            ccAddresses,
+            bccAddresses,
             subject,
             snippet: msg.snippet || extracted.text.slice(0, 160),
             bodyText: extracted.text || msg.snippet || '',
@@ -278,6 +372,7 @@ export async function syncGmailAccount(opts: {
                 ? `${extracted.html.slice(0, 2_000_000)}<p>[This message was too large to show in full.]</p>`
                 : extracted.html,
             listUnsubscribe: headers.get('list-unsubscribe'),
+            isAutoSubmitted,
             sentAt: Number(msg.internalDate || Date.now()),
             isRead: !labels.has('UNREAD'),
             isStarred: labels.has('STARRED'),
@@ -285,8 +380,11 @@ export async function syncGmailAccount(opts: {
             isSelf: from.email === opts.accountEmail.toLowerCase(),
             attachments: extracted.attachments
           }
-        } catch {
-          // Skip single failed message fetch
+        } catch (err) {
+          // A 404 means the message was deleted between history listing and fetch; any other error is incomplete
+          if (usedHistorySync && (err as { status?: number })?.status !== 404) {
+            historyIncomplete = true
+          }
           return null
         }
       })
@@ -297,7 +395,7 @@ export async function syncGmailAccount(opts: {
   }
 
   return {
-    historyId: latestHistoryId,
+    historyId: usedHistorySync && historyIncomplete ? (opts.historyId ?? null) : latestHistoryId,
     messages: normalized,
     deletedRemoteIds: Array.from(deletedRemoteIds),
     inboxThreadIds,
@@ -307,7 +405,7 @@ export async function syncGmailAccount(opts: {
 
 export async function applyGmailThreadMutation(
   accountId: string,
-  action: 'archive' | 'trash' | 'read' | 'unread' | 'star' | 'unstar' | 'delete',
+  action: 'archive' | 'unarchive' | 'trash' | 'read' | 'unread' | 'star' | 'unstar' | 'delete',
   gmailThreadId: string
 ): Promise<void> {
   if (action === 'trash') {
@@ -326,6 +424,7 @@ export async function applyGmailThreadMutation(
   const addLabelIds: string[] = []
   const removeLabelIds: string[] = []
   if (action === 'archive') removeLabelIds.push('INBOX')
+  if (action === 'unarchive') addLabelIds.push('INBOX')
   if (action === 'read') removeLabelIds.push('UNREAD')
   if (action === 'unread') addLabelIds.push('UNREAD')
   if (action === 'star') addLabelIds.push('STARRED')
@@ -339,7 +438,7 @@ export async function applyGmailThreadMutation(
 
 export async function applyGmailMutation(
   accountId: string,
-  action: 'archive' | 'trash' | 'read' | 'unread' | 'star' | 'unstar' | 'delete',
+  action: 'archive' | 'unarchive' | 'trash' | 'read' | 'unread' | 'star' | 'unstar' | 'delete',
   remoteId: string
 ): Promise<void> {
   if (action === 'trash') {
@@ -358,6 +457,7 @@ export async function applyGmailMutation(
   const addLabelIds: string[] = []
   const removeLabelIds: string[] = []
   if (action === 'archive') removeLabelIds.push('INBOX')
+  if (action === 'unarchive') addLabelIds.push('INBOX')
   if (action === 'read') removeLabelIds.push('UNREAD')
   if (action === 'unread') addLabelIds.push('UNREAD')
   if (action === 'star') addLabelIds.push('STARRED')
@@ -367,6 +467,16 @@ export async function applyGmailMutation(
     method: 'POST',
     body: JSON.stringify({ addLabelIds, removeLabelIds })
   })
+}
+
+function sanitizeReferencesHeader(raw?: string): string {
+  if (!raw) return ''
+  const tokens = raw
+    .replace(/[\r\n\0]/g, ' ')
+    .trim()
+    .split(/\s+/)
+    .filter((tok) => /^<[^<>\s]+>$/.test(tok))
+  return tokens.join(' ')
 }
 
 export async function sendGmailMessage(
@@ -379,11 +489,30 @@ export async function sendGmailMessage(
     subject: string
     bodyText: string
     inReplyTo?: string
+    references?: string
+    threadId?: string
   }
 ): Promise<void> {
-  const raw = encodeBase64Url(buildPlainTextMessage(payload))
+  let mime = buildPlainTextMessage(payload)
+  const cleanRefs = sanitizeReferencesHeader(payload.references)
+  if (cleanRefs) {
+    const splitIdx = mime.indexOf('\r\n\r\n')
+    if (splitIdx > 0) {
+      const head = mime.slice(0, splitIdx)
+      const tail = mime.slice(splitIdx)
+      const updatedHead = /^References:/im.test(head)
+        ? head.replace(/^References:[^\r\n]*/im, `References: ${cleanRefs}`)
+        : `${head}\r\nReferences: ${cleanRefs}`
+      mime = `${updatedHead}${tail}`
+    }
+  }
+  const raw = encodeBase64Url(mime)
+  const body: { raw: string; threadId?: string } = { raw }
+  if (payload.threadId && payload.threadId.trim()) {
+    body.threadId = payload.threadId.trim()
+  }
   await gmailFetch(accountId, '/messages/send', {
     method: 'POST',
-    body: JSON.stringify({ raw })
+    body: JSON.stringify(body)
   })
 }

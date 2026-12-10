@@ -6,7 +6,6 @@ import * as Haptics from 'expo-haptics'
 import { Calendar, Inbox, Search, Sparkles, type LucideIcon } from 'lucide-react-native'
 import { getThemeTokens } from '@everybox/shared'
 import { useMobileStore } from '../../src/store/useMobileStore'
-import { UndoFuseSnackbar } from '../../src/components/UndoFuseSnackbar'
 
 export default function TabsLayout() {
   const themeId = useMobileStore((s) => s.themeId)
@@ -87,8 +86,6 @@ export default function TabsLayout() {
           }}
         />
       </Tabs>
-
-      <UndoFuseSnackbar bottomOffset={navHeight + 12} />
     </View>
   )
 }

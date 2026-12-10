@@ -1,5 +1,5 @@
-import React, { useMemo, useRef, useState } from 'react'
-import { Dimensions, Pressable, StyleSheet, Text, View } from 'react-native'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
+import { Pressable, StyleSheet, Text, useWindowDimensions, View } from 'react-native'
 import { Gesture, GestureDetector } from 'react-native-gesture-handler'
 import Animated, {
   Easing,
@@ -12,7 +12,7 @@ import Animated, {
 import { LinearGradient } from 'expo-linear-gradient'
 import * as Clipboard from 'expo-clipboard'
 import * as Haptics from 'expo-haptics'
-import { Archive, Copy, Paperclip, Reply, Sparkles, Trash2 } from 'lucide-react-native'
+import { Archive, Check, Copy, Inbox, Paperclip, Reply, Sparkles, Star, Trash2 } from 'lucide-react-native'
 import {
   getThemeTokens,
   hexToRgba,
@@ -25,14 +25,17 @@ import { AccountBadge } from './AccountBadge'
 
 const SWIPE_THRESHOLD = 84
 const EDGE_EXCLUSION_DP = MOBILE_LAYOUT_TOKENS.swipeEdgeExclusionRecDp // 36dp
-const SCREEN_WIDTH = Dimensions.get('window').width
 
 interface SwipeableThreadRowProps {
   thread: MobileThreadItem
   themeId: ThemeId
   rowStyle: AccountRowStyle
   showAccountTint: boolean
+  isSelected?: boolean
+  rightSwipeLabel?: string
+  rightSwipeIcon?: 'archive' | 'inbox'
   onPress: (thread: MobileThreadItem) => void
+  onLongPress?: () => void
   onArchive: (threadId: string) => void
   onTrash: (threadId: string) => void
 }
@@ -42,18 +45,44 @@ export const SwipeableThreadRow: React.FC<SwipeableThreadRowProps> = React.memo(
   themeId,
   rowStyle,
   showAccountTint,
+  isSelected = false,
+  rightSwipeLabel = 'Archive',
+  rightSwipeIcon = 'archive',
   onPress,
+  onLongPress,
   onArchive,
   onTrash
 }) => {
   const theme = getThemeTokens(themeId)
+  const { width: windowWidth } = useWindowDimensions()
   const [copiedCode, setCopiedCode] = useState(false)
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
 
+  const screenWidthSv = useSharedValue(windowWidth)
   const translateX = useSharedValue(0)
   const rowOpacity = useSharedValue(1)
   const allowSwipe = useSharedValue(false)
   const didHaptic = useSharedValue(false)
   const didCommit = useSharedValue(false)
+
+  useEffect(() => {
+    screenWidthSv.value = windowWidth
+  }, [windowWidth, screenWidthSv])
+
+  // Reset copiedCode and cancel pending timeout on FlashList recycle or unmount
+  useEffect(() => {
+    setCopiedCode(false)
+    if (copyTimerRef.current) {
+      clearTimeout(copyTimerRef.current)
+      copyTimerRef.current = null
+    }
+    return () => {
+      if (copyTimerRef.current) {
+        clearTimeout(copyTimerRef.current)
+        copyTimerRef.current = null
+      }
+    }
+  }, [thread.id])
 
   // Reset shared animation values immediately when FlashList recycles this row for a different thread
   const lastThreadIdRef = useRef(thread.id)
@@ -90,7 +119,8 @@ export const SwipeableThreadRow: React.FC<SwipeableThreadRowProps> = React.memo(
           if (didCommit.value) return
           // Strictly ignore touches inside outer 36dp edges so Android Predictive Back always wins
           const insideSafeZone =
-            e.absoluteX >= EDGE_EXCLUSION_DP && e.absoluteX <= SCREEN_WIDTH - EDGE_EXCLUSION_DP
+            e.absoluteX >= EDGE_EXCLUSION_DP &&
+            e.absoluteX <= screenWidthSv.value - EDGE_EXCLUSION_DP
           allowSwipe.value = insideSafeZone
           didHaptic.value = false
         })
@@ -114,7 +144,7 @@ export const SwipeableThreadRow: React.FC<SwipeableThreadRowProps> = React.memo(
             didCommit.value = true
             rowOpacity.value = withTiming(0, { duration: 140 })
             translateX.value = withTiming(
-              SCREEN_WIDTH,
+              screenWidthSv.value,
               { duration: 140, easing: Easing.out(Easing.cubic) },
               (finished) => {
                 if (finished) runOnJS(handleArchive)()
@@ -124,7 +154,7 @@ export const SwipeableThreadRow: React.FC<SwipeableThreadRowProps> = React.memo(
             didCommit.value = true
             rowOpacity.value = withTiming(0, { duration: 140 })
             translateX.value = withTiming(
-              -SCREEN_WIDTH,
+              -screenWidthSv.value,
               { duration: 140, easing: Easing.out(Easing.cubic) },
               (finished) => {
                 if (finished) runOnJS(handleTrash)()
@@ -164,12 +194,16 @@ export const SwipeableThreadRow: React.FC<SwipeableThreadRowProps> = React.memo(
     await Clipboard.setStringAsync(thread.signInCode.replace(/\s+/g, ''))
     void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success)
     setCopiedCode(true)
-    setTimeout(() => setCopiedCode(false), 1800)
+    if (copyTimerRef.current) clearTimeout(copyTimerRef.current)
+    copyTimerRef.current = setTimeout(() => {
+      copyTimerRef.current = null
+      setCopiedCode(false)
+    }, 1800)
   }
 
   return (
     <View style={styles.outerWrap}>
-      {/* Swipe Right -> Archive backdrop */}
+      {/* Swipe Right -> Archive / Move to Inbox backdrop */}
       <Animated.View
         pointerEvents="none"
         style={[
@@ -179,8 +213,12 @@ export const SwipeableThreadRow: React.FC<SwipeableThreadRowProps> = React.memo(
           rightActionStyle
         ]}
       >
-        <Archive size={20} color={theme.success} strokeWidth={2.2} />
-        <Text style={[styles.swipeLabel, { color: theme.success }]}>Archive</Text>
+        {rightSwipeIcon === 'inbox' ? (
+          <Inbox size={20} color={theme.success} strokeWidth={2.2} />
+        ) : (
+          <Archive size={20} color={theme.success} strokeWidth={2.2} />
+        )}
+        <Text style={[styles.swipeLabel, { color: theme.success }]}>{rightSwipeLabel}</Text>
       </Animated.View>
 
       {/* Swipe Left -> Delete backdrop */}
@@ -201,15 +239,17 @@ export const SwipeableThreadRow: React.FC<SwipeableThreadRowProps> = React.memo(
         <Animated.View style={[styles.rowContainer, rowAnimatedStyle]}>
           <Pressable
             onPress={() => onPress(thread)}
+            onLongPress={onLongPress}
+            delayLongPress={260}
             android_ripple={{ color: theme.bgHover }}
             style={[
               styles.row,
               {
-                backgroundColor: theme.bgList
+                backgroundColor: isSelected ? theme.bgSelected : theme.bgList
               }
             ]}
           >
-            {showGradient && (
+            {showGradient && !isSelected && (
               <LinearGradient
                 pointerEvents="none"
                 colors={[
@@ -240,12 +280,21 @@ export const SwipeableThreadRow: React.FC<SwipeableThreadRowProps> = React.memo(
 
             {/* Sender Avatar + Account Colored Symbol Badge */}
             <View style={styles.avatarWrap}>
-              <View style={[styles.avatar, { backgroundColor: theme.bgElevated }]}>
-                <Text style={[styles.avatarText, { color: theme.textSecondary }]}>
-                  {thread.initials}
-                </Text>
+              <View
+                style={[
+                  styles.avatar,
+                  { backgroundColor: isSelected ? theme.accent : theme.bgElevated }
+                ]}
+              >
+                {isSelected ? (
+                  <Check size={18} color={theme.onPrimary} strokeWidth={2.6} />
+                ) : (
+                  <Text style={[styles.avatarText, { color: theme.textSecondary }]}>
+                    {thread.initials}
+                  </Text>
+                )}
               </View>
-              {showAccountTint && (
+              {showAccountTint && !isSelected && (
                 <View style={styles.avatarBadgePos}>
                   <AccountBadge
                     icon={thread.accountIcon}
@@ -289,6 +338,14 @@ export const SwipeableThreadRow: React.FC<SwipeableThreadRowProps> = React.memo(
                 </View>
 
                 <View style={styles.metaCluster}>
+                  {thread.isStarred && (
+                    <Star
+                      size={13}
+                      color={theme.amber}
+                      fill={theme.amber}
+                      strokeWidth={2}
+                    />
+                  )}
                   {Boolean(thread.aiDrafts) && (
                     <View style={[styles.aiSparkPill, { backgroundColor: theme.amberSoft }]}>
                       <Sparkles size={11} color={theme.amber} strokeWidth={2.2} />

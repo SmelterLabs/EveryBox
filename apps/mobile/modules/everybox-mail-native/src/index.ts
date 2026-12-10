@@ -37,17 +37,21 @@ export interface NativeImapAttachment {
 
 export interface NativeImapMessage {
   uid: number
-  folderRole: 'inbox' | 'sent' | 'archive' | 'trash' | 'junk'
+  folderRole: 'inbox' | 'sent' | 'drafts' | 'archive' | 'trash' | 'junk'
   folderPath: string
   // Absent when the message has no Message-ID header
   messageId?: string | null
   inReplyTo?: string | null
   references?: string | null
   listUnsubscribe?: string | null
+  autoSubmitted?: boolean
   fromName: string
   fromEmail: string
   to: NativeImapAddress[]
   cc: NativeImapAddress[]
+  toAddresses?: Array<{ name?: string; email: string }>
+  ccAddresses?: Array<{ name?: string; email: string }>
+  bccAddresses?: Array<{ name?: string; email: string }>
   subject: string
   snippet: string
   bodyText: string
@@ -76,7 +80,7 @@ export interface NativeTestConnectionResult {
 export interface NativeImapFlagUpdate {
   uid: number
   folderPath: string
-  folderRole: 'inbox' | 'sent' | 'archive' | 'trash' | 'junk'
+  folderRole: 'inbox' | 'sent' | 'drafts' | 'archive' | 'trash' | 'junk'
   isRead: boolean
   isStarred: boolean
   isReplied: boolean
@@ -98,6 +102,8 @@ export interface NativeSyncResult {
   >
   messages: NativeImapMessage[]
   flagUpdates?: NativeImapFlagUpdate[]
+  inboxUids?: number[]
+  inboxTruncated?: boolean
 }
 
 export interface NativeSendPayload {

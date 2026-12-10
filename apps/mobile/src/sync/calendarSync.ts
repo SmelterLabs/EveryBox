@@ -1,7 +1,9 @@
-import { extractMeetingUrl } from '@everybox/shared'
+import { extractMeetingUrl, type CalendarEvent } from '@everybox/shared'
 import {
+  deleteCalendarEventById,
   listAccounts,
   listCalendarFeeds,
+  pruneCalendarEvents,
   upsertCalendarEvents,
   upsertCalendarFeed,
   type StoredAccount,
@@ -224,6 +226,13 @@ async function syncGoogleCalendar(account: StoredAccount): Promise<number> {
   }
 
   upsertCalendarEvents(rows)
+  if (typeof pruneCalendarEvents === 'function') {
+    pruneCalendarEvents(
+      account.id,
+      'google',
+      rows.map((r) => r.id)
+    )
+  }
   return rows.length
 }
 
@@ -287,6 +296,13 @@ async function syncMicrosoftCalendar(account: StoredAccount): Promise<number> {
   }
 
   upsertCalendarEvents(rows)
+  if (typeof pruneCalendarEvents === 'function') {
+    pruneCalendarEvents(
+      account.id,
+      'microsoft',
+      rows.map((r) => r.id)
+    )
+  }
   return rows.length
 }
 
@@ -404,6 +420,43 @@ export async function createRemoteOrLocalEvent(opts: {
     }
   }
 
+  // Push to Desktop Companion if Companion account
+  if (opts.account?.provider === 'companion') {
+    try {
+      const { createCompanionCalendarEvent } = await import('./companionClient')
+      const created = await createCompanionCalendarEvent(opts.account, {
+        title: opts.title,
+        startAt: opts.startAt,
+        endAt: opts.endAt,
+        allDay: opts.allDay,
+        location: opts.location,
+        description: opts.description
+      })
+      if (created.ok && created.id) {
+        const row: StoredCalendarEventRow = {
+          id: `comp|${opts.account.id}|${created.id}`,
+          accountId: opts.account.id,
+          calendarId: 'companion',
+          calendarName,
+          remoteId: created.id,
+          title: opts.title,
+          description: opts.description || '',
+          location: opts.location || '',
+          startAt: opts.startAt,
+          endAt: opts.endAt,
+          allDay: opts.allDay,
+          meetingUrl,
+          attendees: [],
+          source: 'companion' as StoredCalendarEventRow['source']
+        }
+        upsertCalendarEvents([row])
+        return row
+      }
+    } catch {
+      // Fall through to local SQLite save
+    }
+  }
+
   // Local SQLite calendar event (default for IMAP / offline)
   const localId = `local|${accountId}|${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
   const row: StoredCalendarEventRow = {
@@ -424,6 +477,59 @@ export async function createRemoteOrLocalEvent(opts: {
   }
   upsertCalendarEvents([row])
   return row
+}
+
+export async function deleteRemoteOrLocalEvent(
+  account: StoredAccount | undefined,
+  event: CalendarEvent
+): Promise<void> {
+  const isLocalOnly = event.source === 'local' || event.id.startsWith('local|')
+  if (!event.readOnly && event.source !== 'ics' && !isLocalOnly && account) {
+    if (account.provider === 'companion') {
+      const prefix = `comp|${account.id}|`
+      const desktopEventId = event.id.startsWith(prefix)
+        ? event.id.slice(prefix.length)
+        : event.remoteId || event.id
+      try {
+        const { deleteCompanionCalendarEvent } = await import('./companionClient')
+        await deleteCompanionCalendarEvent(account, desktopEventId)
+      } catch (err) {
+        if ((err as { status?: number })?.status !== 404) {
+          throw err
+        }
+      }
+    } else if (account.provider === 'gmail' && event.source === 'google' && event.remoteId) {
+      const token = await getValidOAuthAccessToken('gmail', account.id)
+      const calId = encodeURIComponent(event.calendarId || 'primary')
+      const evId = encodeURIComponent(event.remoteId)
+      const resp = await fetch(
+        `https://www.googleapis.com/calendar/v3/calendars/${calId}/events/${evId}`,
+        {
+          method: 'DELETE',
+          headers: { Authorization: `Bearer ${token}` }
+        }
+      )
+      if (!resp.ok && resp.status !== 404 && resp.status !== 410) {
+        const body = await resp.text().catch(() => '')
+        throw new Error(`Google Calendar delete ${resp.status}: ${body.slice(0, 160)}`)
+      }
+    } else if (account.provider === 'microsoft' && event.source === 'microsoft' && event.remoteId) {
+      const token = await getValidOAuthAccessToken('microsoft', account.id)
+      const resp = await fetch(
+        `https://graph.microsoft.com/v1.0/me/events/${encodeURIComponent(event.remoteId)}`,
+        {
+          method: 'DELETE',
+          headers: { Authorization: `Bearer ${token}` }
+        }
+      )
+      if (!resp.ok && resp.status !== 404 && resp.status !== 410) {
+        const body = await resp.text().catch(() => '')
+        throw new Error(`Microsoft Calendar delete ${resp.status}: ${body.slice(0, 160)}`)
+      }
+    }
+  }
+
+  deleteCalendarEventById(event.id)
 }
 
 export async function syncAllCalendars(): Promise<number> {
@@ -457,6 +563,13 @@ export async function syncAllCalendars(): Promise<number> {
       if (resp.status < 200 || resp.status > 299) continue
       const events = parseIcsFeed(resp.body, feed.id, feed.name)
       upsertCalendarEvents(events)
+      if (typeof pruneCalendarEvents === 'function') {
+        pruneCalendarEvents(
+          `feed:${feed.id}`,
+          'ics',
+          events.map((e) => e.id)
+        )
+      }
       upsertCalendarFeed({ ...feed, lastSyncAt: Date.now() })
       total += events.length
     } catch {

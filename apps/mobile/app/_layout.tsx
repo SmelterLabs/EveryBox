@@ -1,12 +1,21 @@
 import React, { useEffect } from 'react'
 import { AppState, type AppStateStatus } from 'react-native'
-import { Stack } from 'expo-router'
+import { Stack, useSegments } from 'expo-router'
 import { StatusBar } from 'expo-status-bar'
 import { GestureHandlerRootView } from 'react-native-gesture-handler'
-import { SafeAreaProvider } from 'react-native-safe-area-context'
+import { SafeAreaProvider, useSafeAreaInsets } from 'react-native-safe-area-context'
 import { getThemeTokens } from '@everybox/shared'
 import { watchInboxesWhileOpen } from '../modules/everybox-mail-native/src'
 import { checkMailQuietly, useMobileStore } from '../src/store/useMobileStore'
+import { UndoFuseSnackbar } from '../src/components/UndoFuseSnackbar'
+
+function GlobalSnackbarHost() {
+  const insets = useSafeAreaInsets()
+  const segments = useSegments()
+  const inTabs = segments[0] === '(tabs)'
+  const bottomOffset = inTabs ? 68 + insets.bottom + 12 : Math.max(16, insets.bottom + 12)
+  return <UndoFuseSnackbar bottomOffset={bottomOffset} />
+}
 
 // While the app is on screen, accounts without a server announcement are asked for new mail this often
 const OPEN_APP_CHECK_MS = 45_000
@@ -87,6 +96,7 @@ export default function RootLayout() {
           <Stack.Screen name="pair-desktop" options={{ headerShown: false }} />
           <Stack.Screen name="onboarding" options={{ headerShown: false, animation: 'fade' }} />
         </Stack>
+        <GlobalSnackbarHost />
       </SafeAreaProvider>
     </GestureHandlerRootView>
   )

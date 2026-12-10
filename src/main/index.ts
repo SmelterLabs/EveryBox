@@ -2077,7 +2077,7 @@ if (!gotSingleInstanceLock) {
   syncManager = new SyncManager(db, secrets, broadcastDataUpdated)
   calendarManager = new CalendarManager(db, secrets)
   triageWorker = new TriageWorker(db, secrets, broadcastDataUpdated)
-  companionBridge = new CompanionBridge(db, secrets, syncManager, broadcastDataUpdated)
+  companionBridge = new CompanionBridge(db, secrets, syncManager, broadcastDataUpdated, calendarManager)
   syncManager.setOnThreadsSynced((threadIds) => triageWorker.enqueueThreads(threadIds))
 
   registerIpc()

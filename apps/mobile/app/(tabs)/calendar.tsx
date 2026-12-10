@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react'
+import React, { useCallback, useMemo, useState } from 'react'
 import {
   Linking,
   Modal,
@@ -9,12 +9,14 @@ import {
   TextInput,
   View
 } from 'react-native'
-import { useRouter } from 'expo-router'
+import { useFocusEffect, useRouter } from 'expo-router'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import * as Clipboard from 'expo-clipboard'
 import * as Haptics from 'expo-haptics'
 import {
   Calendar as CalendarIcon,
+  ChevronLeft,
+  ChevronRight,
   Copy,
   Layers,
   MapPin,
@@ -46,6 +48,34 @@ const WEEK_DAYS = [
   { dow: 'S', num: 29, dots: [] }
 ]
 
+const DAY_OFFSET_OPTIONS = [
+  { label: 'Today', offset: 0 },
+  { label: 'Tomorrow', offset: 1 },
+  { label: '+2d', offset: 2 },
+  { label: '+3d', offset: 3 },
+  { label: '+7d', offset: 7 }
+] as const
+
+const START_HOUR_OPTIONS = [8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18] as const
+
+function formatHourLabel(hour: number): string {
+  if (hour === 12) return '12 PM'
+  return hour > 12 ? `${hour - 12} PM` : `${hour} AM`
+}
+
+function formatEventDate(startAt: number): string {
+  return new Date(startAt).toLocaleDateString([], {
+    weekday: 'short',
+    month: 'short',
+    day: 'numeric'
+  })
+}
+
+function getTodayDateKey(): string {
+  const d = new Date()
+  return `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`
+}
+
 export default function CombinedCalendarScreen() {
   const router = useRouter()
   const insets = useSafeAreaInsets()
@@ -62,16 +92,27 @@ export default function CombinedCalendarScreen() {
   const [mode, setMode] = useState<'agenda' | '3day'>('agenda')
   const [merged, setMerged] = useState(true)
   const [selectedEvent, setSelectedEvent] = useState<MergedEvent | null>(null)
+  const [weekOffset, setWeekOffset] = useState(0)
   const [selectedDayOffset, setSelectedDayOffset] = useState(0)
+  const [todayKey, setTodayKey] = useState(getTodayDateKey)
   const [createOpen, setCreateOpen] = useState(false)
   const [newTitle, setNewTitle] = useState('')
   const [newLocation, setNewLocation] = useState('')
   const [newNotes, setNewNotes] = useState('')
-  const [newWhen, setNewWhen] = useState<'soon' | 'tomorrow' | 'allday'>('soon')
+  const [newDayOffset, setNewDayOffset] = useState(0)
+  const [newAllDay, setNewAllDay] = useState(false)
+  const [newStartHour, setNewStartHour] = useState(9)
   const [newDurationMins, setNewDurationMins] = useState<30 | 60 | 120>(60)
+  const [newAccountId, setNewAccountId] = useState<string>('')
+
+  useFocusEffect(
+    useCallback(() => {
+      setTodayKey(getTodayDateKey())
+    }, [])
+  )
 
   const theme = getThemeTokens(themeId)
-  const nowDate = useMemo(() => new Date(), [])
+  const nowDate = useMemo(() => new Date(), [todayKey])
   const monthHeader = useMemo(() => {
     if (isDemoMode) return 'Nov 2026'
     const d = new Date(nowDate.getFullYear(), nowDate.getMonth(), nowDate.getDate() + selectedDayOffset)
@@ -83,7 +124,8 @@ export default function CombinedCalendarScreen() {
       return WEEK_DAYS.map((d, idx) => ({ ...d, offset: idx - 3 }))
     }
     const dowLetters = ['S', 'M', 'T', 'W', 'T', 'F', 'S']
-    return [-2, -1, 0, 1, 2, 3, 4].map((offset) => {
+    return [-2, -1, 0, 1, 2, 3, 4].map((delta) => {
+      const offset = weekOffset * 7 + delta
       const d = new Date(nowDate.getFullYear(), nowDate.getMonth(), nowDate.getDate() + offset)
       const dayStart = d.getTime()
       const dayEnd = dayStart + 86_400_000
@@ -102,7 +144,7 @@ export default function CombinedCalendarScreen() {
         offset
       }
     })
-  }, [isDemoMode, nowDate, calendarEvents])
+  }, [isDemoMode, nowDate, weekOffset, calendarEvents])
 
   const priorityRank = useMemo(
     () => new Map(accounts.map((a, idx) => [a.id, idx])),
@@ -204,28 +246,56 @@ export default function CombinedCalendarScreen() {
     ? '9:41 AM'
     : nowDate.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
 
+  const openCreateModal = () => {
+    void Haptics.selectionAsync()
+    const nextHour = Math.min(18, Math.max(8, new Date().getHours() + 1))
+    const defaultOffset = DAY_OFFSET_OPTIONS.some((o) => o.offset === selectedDayOffset)
+      ? selectedDayOffset
+      : 0
+    setNewDayOffset(defaultOffset)
+    setNewAllDay(false)
+    setNewStartHour(nextHour)
+    setNewDurationMins(60)
+    setNewAccountId(focusAccountId !== 'all' ? focusAccountId : accounts[0]?.id ?? '')
+    setCreateOpen(true)
+  }
+
   const handleSaveNewEvent = async () => {
     if (!newTitle.trim()) return
-    const now = Date.now()
-    let startAt = now + 3600_000
-    let endAt = startAt + newDurationMins * 60_000
-    let allDay = false
-    if (newWhen === 'tomorrow') {
-      const t = new Date(nowDate.getFullYear(), nowDate.getMonth(), nowDate.getDate() + 1, 9, 0, 0)
-      startAt = t.getTime()
-      endAt = startAt + newDurationMins * 60_000
-    } else if (newWhen === 'allday') {
-      const t = new Date(nowDate.getFullYear(), nowDate.getMonth(), nowDate.getDate() + selectedDayOffset, 0, 0, 0)
+    const base = new Date()
+    let startAt: number
+    let endAt: number
+    if (newAllDay) {
+      const t = new Date(
+        base.getFullYear(),
+        base.getMonth(),
+        base.getDate() + newDayOffset,
+        0,
+        0,
+        0,
+        0
+      )
       startAt = t.getTime()
       endAt = startAt + 86_400_000
-      allDay = true
+    } else {
+      const t = new Date(
+        base.getFullYear(),
+        base.getMonth(),
+        base.getDate() + newDayOffset,
+        newStartHour,
+        0,
+        0,
+        0
+      )
+      startAt = t.getTime()
+      endAt = startAt + newDurationMins * 60_000
     }
     await createCalendarEvent({
-      accountId: focusAccountId !== 'all' ? focusAccountId : accounts[0]?.id,
+      accountId: newAccountId || (focusAccountId !== 'all' ? focusAccountId : accounts[0]?.id),
       title: newTitle.trim(),
       startAt,
       endAt,
-      allDay,
+      allDay: newAllDay,
       location: newLocation.trim() || undefined,
       description: newNotes.trim() || undefined
     })
@@ -244,7 +314,7 @@ export default function CombinedCalendarScreen() {
     if (!url) return
     void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light)
     void Linking.openURL(url).catch(() => {
-      showToast('Opened meeting link')
+      showToast('Could not open meeting link')
     })
   }
 
@@ -275,6 +345,7 @@ export default function CombinedCalendarScreen() {
           <Pressable
             onPress={() => {
               void Haptics.selectionAsync()
+              setWeekOffset(0)
               setSelectedDayOffset(0)
               showToast('Jumped to Today', undefined, 1600)
             }}
@@ -283,10 +354,7 @@ export default function CombinedCalendarScreen() {
             <Text style={[styles.todayText, { color: theme.textPrimary }]}>Today</Text>
           </Pressable>
           <Pressable
-            onPress={() => {
-              void Haptics.selectionAsync()
-              setCreateOpen(true)
-            }}
+            onPress={openCreateModal}
             accessibilityLabel="Create calendar event"
             style={styles.iconBtn}
           >
@@ -367,19 +435,32 @@ export default function CombinedCalendarScreen() {
         </Pressable>
       </View>
 
-      {/* Week Day Strip */}
+      {/* Week Day Strip with Prev / Next Week Navigation */}
       <View
         style={[
           styles.weekStrip,
           { backgroundColor: theme.bgList, borderBottomColor: theme.borderSubtle }
         ]}
       >
+        {!isDemoMode && (
+          <Pressable
+            onPress={() => {
+              void Haptics.selectionAsync()
+              setWeekOffset((w) => w - 1)
+              setSelectedDayOffset((d) => d - 7)
+            }}
+            accessibilityLabel="Previous week"
+            style={styles.weekNavBtn}
+          >
+            <ChevronLeft size={18} color={theme.textSecondary} />
+          </Pressable>
+        )}
         {liveWeekDays.map((d) => {
           const isSelected = !isDemoMode && d.offset === selectedDayOffset
           const highlight = isDemoMode ? d.today : isSelected || d.today
           return (
             <Pressable
-              key={`${d.dow}-${d.num}`}
+              key={String(d.offset)}
               onPress={() => {
                 if (!isDemoMode) {
                   void Haptics.selectionAsync()
@@ -432,6 +513,19 @@ export default function CombinedCalendarScreen() {
             </Pressable>
           )
         })}
+        {!isDemoMode && (
+          <Pressable
+            onPress={() => {
+              void Haptics.selectionAsync()
+              setWeekOffset((w) => w + 1)
+              setSelectedDayOffset((d) => d + 7)
+            }}
+            accessibilityLabel="Next week"
+            style={styles.weekNavBtn}
+          >
+            <ChevronRight size={18} color={theme.textSecondary} />
+          </Pressable>
+        )}
       </View>
 
       {/* Pinned All-Day Strip */}
@@ -614,9 +708,12 @@ export default function CombinedCalendarScreen() {
               </Text>
             </View>
             <Text style={[styles.sheetTime, { color: theme.textSecondary }]}>
-              {activeSheetEvent.primary.dayLabel}, Nov 26 · {activeSheetEvent.primary.startLabel}
-              {activeSheetEvent.primary.endLabel ? ` – ${activeSheetEvent.primary.endLabel}` : ''} (
-              {activeSheetEvent.primary.durationLabel})
+              {formatEventDate(activeSheetEvent.primary.startAt)} ·{' '}
+              {activeSheetEvent.primary.allDay
+                ? 'All day'
+                : `${activeSheetEvent.primary.startLabel}${
+                    activeSheetEvent.primary.endLabel ? ` – ${activeSheetEvent.primary.endLabel}` : ''
+                  } (${activeSheetEvent.primary.durationLabel})`}
             </Text>
 
             <View style={styles.sheetActions}>
@@ -714,9 +811,12 @@ export default function CombinedCalendarScreen() {
               </Pressable>
             </View>
             <Text style={[styles.sheetTime, { color: theme.textSecondary, marginBottom: 14 }]}>
-              {selectedEvent?.primary.startLabel}
-              {selectedEvent?.primary.endLabel ? ` – ${selectedEvent.primary.endLabel}` : ''} ·{' '}
-              {selectedEvent?.primary.durationLabel}
+              {selectedEvent ? formatEventDate(selectedEvent.primary.startAt) : ''} ·{' '}
+              {selectedEvent?.primary.allDay
+                ? 'All day'
+                : `${selectedEvent?.primary.startLabel ?? ''}${
+                    selectedEvent?.primary.endLabel ? ` – ${selectedEvent.primary.endLabel}` : ''
+                  } · ${selectedEvent?.primary.durationLabel ?? ''}`}
             </Text>
             {selectedEvent?.primary.description && (
               <Text style={[styles.modalDesc, { color: theme.textPrimary }]}>
@@ -742,7 +842,7 @@ export default function CombinedCalendarScreen() {
                 </Pressable>
               </View>
             )}
-            {!isDemoMode && selectedEvent && (
+            {!isDemoMode && selectedEvent && !selectedEvent.primary.readOnly && (
               <Pressable
                 onPress={() => {
                   deleteCalendarEvent(selectedEvent.primary.id)
@@ -788,123 +888,254 @@ export default function CombinedCalendarScreen() {
               </Pressable>
             </View>
 
-            <TextInput
-              value={newTitle}
-              onChangeText={setNewTitle}
-              placeholder="Event title"
-              placeholderTextColor={theme.textMuted}
-              style={{
-                height: 44,
-                borderRadius: 10,
-                borderWidth: 1,
-                borderColor: theme.borderStrong,
-                backgroundColor: theme.bgMain,
-                color: theme.textPrimary,
-                paddingHorizontal: 12,
-                fontSize: 15
-              }}
-            />
+            <ScrollView
+              showsVerticalScrollIndicator={false}
+              keyboardShouldPersistTaps="handled"
+              contentContainerStyle={{ gap: 12 }}
+              style={{ maxHeight: '85%' }}
+            >
+              <TextInput
+                value={newTitle}
+                onChangeText={setNewTitle}
+                placeholder="Event title"
+                placeholderTextColor={theme.textMuted}
+                style={{
+                  height: 44,
+                  borderRadius: 10,
+                  borderWidth: 1,
+                  borderColor: theme.borderStrong,
+                  backgroundColor: theme.bgMain,
+                  color: theme.textPrimary,
+                  paddingHorizontal: 12,
+                  fontSize: 15
+                }}
+              />
 
-            <View style={{ flexDirection: 'row', gap: 8 }}>
-              {(
-                [
-                  { id: 'soon', label: 'In 1 hour' },
-                  { id: 'tomorrow', label: 'Tomorrow 9 AM' },
-                  { id: 'allday', label: 'All day' }
-                ] as const
-              ).map((opt) => (
-                <Pressable
-                  key={opt.id}
-                  onPress={() => setNewWhen(opt.id)}
-                  style={{
-                    flex: 1,
-                    paddingVertical: 9,
-                    borderRadius: 10,
-                    alignItems: 'center',
-                    backgroundColor: newWhen === opt.id ? theme.accentSoft : theme.bgMain
-                  }}
-                >
-                  <Text
-                    style={{
-                      fontSize: 12.5,
-                      fontWeight: '700',
-                      color: newWhen === opt.id ? theme.accentText : theme.textSecondary
-                    }}
+              {/* Account Selector (when multiple accounts exist) */}
+              {accounts.length > 1 && (
+                <View style={{ gap: 6 }}>
+                  <Text style={[styles.pickerLabel, { color: theme.textSecondary }]}>Calendar</Text>
+                  <ScrollView
+                    horizontal
+                    showsHorizontalScrollIndicator={false}
+                    contentContainerStyle={{ gap: 8 }}
                   >
-                    {opt.label}
-                  </Text>
-                </Pressable>
-              ))}
-            </View>
+                    {accounts.map((acc) => {
+                      const active = (newAccountId || accounts[0]?.id) === acc.id
+                      return (
+                        <Pressable
+                          key={acc.id}
+                          onPress={() => {
+                            void Haptics.selectionAsync()
+                            setNewAccountId(acc.id)
+                          }}
+                          style={[
+                            styles.pickerPill,
+                            {
+                              backgroundColor: active ? theme.accentSoft : theme.bgMain,
+                              borderColor: active ? theme.accent : theme.borderSubtle,
+                              borderWidth: 1,
+                              flexDirection: 'row',
+                              alignItems: 'center',
+                              gap: 6
+                            }
+                          ]}
+                        >
+                          <AccountBadge icon={acc.icon} color={acc.color} size="xs" />
+                          <Text
+                            style={{
+                              fontSize: 12.5,
+                              fontWeight: '700',
+                              color: active ? theme.accentText : theme.textSecondary
+                            }}
+                          >
+                            {acc.name}
+                          </Text>
+                        </Pressable>
+                      )
+                    })}
+                  </ScrollView>
+                </View>
+              )}
 
-            {newWhen !== 'allday' && (
-              <View style={{ flexDirection: 'row', gap: 8 }}>
-                {([30, 60, 120] as const).map((mins) => (
+              {/* Day Picker */}
+              <View style={{ gap: 6 }}>
+                <Text style={[styles.pickerLabel, { color: theme.textSecondary }]}>Day</Text>
+                <View style={{ flexDirection: 'row', gap: 6 }}>
+                  {DAY_OFFSET_OPTIONS.map((opt) => {
+                    const active = newDayOffset === opt.offset
+                    return (
+                      <Pressable
+                        key={opt.label}
+                        onPress={() => {
+                          void Haptics.selectionAsync()
+                          setNewDayOffset(opt.offset)
+                        }}
+                        style={{
+                          flex: 1,
+                          paddingVertical: 9,
+                          borderRadius: 10,
+                          alignItems: 'center',
+                          backgroundColor: active ? theme.accentSoft : theme.bgMain,
+                          borderWidth: 1,
+                          borderColor: active ? theme.accent : theme.borderSubtle
+                        }}
+                      >
+                        <Text
+                          style={{
+                            fontSize: 12,
+                            fontWeight: '700',
+                            color: active ? theme.accentText : theme.textSecondary
+                          }}
+                        >
+                          {opt.label}
+                        </Text>
+                      </Pressable>
+                    )
+                  })}
+                </View>
+              </View>
+
+              {/* Start Time / All-Day Picker */}
+              <View style={{ gap: 6 }}>
+                <Text style={[styles.pickerLabel, { color: theme.textSecondary }]}>Time</Text>
+                <ScrollView
+                  horizontal
+                  showsHorizontalScrollIndicator={false}
+                  contentContainerStyle={{ gap: 6 }}
+                >
                   <Pressable
-                    key={mins}
-                    onPress={() => setNewDurationMins(mins)}
-                    style={{
-                      flex: 1,
-                      paddingVertical: 8,
-                      borderRadius: 10,
-                      alignItems: 'center',
-                      backgroundColor: newDurationMins === mins ? theme.accentSoft : theme.bgMain
+                    onPress={() => {
+                      void Haptics.selectionAsync()
+                      setNewAllDay(true)
                     }}
+                    style={[
+                      styles.pickerPill,
+                      {
+                        backgroundColor: newAllDay ? theme.accentSoft : theme.bgMain,
+                        borderWidth: 1,
+                        borderColor: newAllDay ? theme.accent : theme.borderSubtle
+                      }
+                    ]}
                   >
                     <Text
                       style={{
                         fontSize: 12.5,
                         fontWeight: '700',
-                        color: newDurationMins === mins ? theme.accentText : theme.textSecondary
+                        color: newAllDay ? theme.accentText : theme.textSecondary
                       }}
                     >
-                      {mins === 30 ? '30 min' : mins === 60 ? '1 hour' : '2 hours'}
+                      All day
                     </Text>
                   </Pressable>
-                ))}
+                  {START_HOUR_OPTIONS.map((hr) => {
+                    const active = !newAllDay && newStartHour === hr
+                    return (
+                      <Pressable
+                        key={hr}
+                        onPress={() => {
+                          void Haptics.selectionAsync()
+                          setNewAllDay(false)
+                          setNewStartHour(hr)
+                        }}
+                        style={[
+                          styles.pickerPill,
+                          {
+                            backgroundColor: active ? theme.accentSoft : theme.bgMain,
+                            borderWidth: 1,
+                            borderColor: active ? theme.accent : theme.borderSubtle
+                          }
+                        ]}
+                      >
+                        <Text
+                          style={{
+                            fontSize: 12.5,
+                            fontWeight: '700',
+                            color: active ? theme.accentText : theme.textSecondary
+                          }}
+                        >
+                          {formatHourLabel(hr)}
+                        </Text>
+                      </Pressable>
+                    )
+                  })}
+                </ScrollView>
               </View>
-            )}
 
-            <TextInput
-              value={newLocation}
-              onChangeText={setNewLocation}
-              placeholder="Location or video meeting link (optional)"
-              placeholderTextColor={theme.textMuted}
-              style={{
-                height: 44,
-                borderRadius: 10,
-                borderWidth: 1,
-                borderColor: theme.borderStrong,
-                backgroundColor: theme.bgMain,
-                color: theme.textPrimary,
-                paddingHorizontal: 12,
-                fontSize: 14
-              }}
-            />
+              {!newAllDay && (
+                <View style={{ flexDirection: 'row', gap: 8 }}>
+                  {([30, 60, 120] as const).map((mins) => (
+                    <Pressable
+                      key={mins}
+                      onPress={() => {
+                        void Haptics.selectionAsync()
+                        setNewDurationMins(mins)
+                      }}
+                      style={{
+                        flex: 1,
+                        paddingVertical: 8,
+                        borderRadius: 10,
+                        alignItems: 'center',
+                        backgroundColor: newDurationMins === mins ? theme.accentSoft : theme.bgMain,
+                        borderWidth: 1,
+                        borderColor: newDurationMins === mins ? theme.accent : theme.borderSubtle
+                      }}
+                    >
+                      <Text
+                        style={{
+                          fontSize: 12.5,
+                          fontWeight: '700',
+                          color: newDurationMins === mins ? theme.accentText : theme.textSecondary
+                        }}
+                      >
+                        {mins === 30 ? '30 min' : mins === 60 ? '1 hour' : '2 hours'}
+                      </Text>
+                    </Pressable>
+                  ))}
+                </View>
+              )}
 
-            <TextInput
-              value={newNotes}
-              onChangeText={setNewNotes}
-              placeholder="Notes (optional)"
-              placeholderTextColor={theme.textMuted}
-              style={{
-                height: 44,
-                borderRadius: 10,
-                borderWidth: 1,
-                borderColor: theme.borderStrong,
-                backgroundColor: theme.bgMain,
-                color: theme.textPrimary,
-                paddingHorizontal: 12,
-                fontSize: 14
-              }}
-            />
+              <TextInput
+                value={newLocation}
+                onChangeText={setNewLocation}
+                placeholder="Location or video meeting link (optional)"
+                placeholderTextColor={theme.textMuted}
+                style={{
+                  height: 44,
+                  borderRadius: 10,
+                  borderWidth: 1,
+                  borderColor: theme.borderStrong,
+                  backgroundColor: theme.bgMain,
+                  color: theme.textPrimary,
+                  paddingHorizontal: 12,
+                  fontSize: 14
+                }}
+              />
 
-            <Pressable
-              onPress={() => void handleSaveNewEvent()}
-              style={[styles.joinBtn, { backgroundColor: theme.accentBtn, flex: 0 }]}
-            >
-              <Text style={[styles.joinBtnText, { color: theme.onPrimary }]}>Save Event</Text>
-            </Pressable>
+              <TextInput
+                value={newNotes}
+                onChangeText={setNewNotes}
+                placeholder="Notes (optional)"
+                placeholderTextColor={theme.textMuted}
+                style={{
+                  height: 44,
+                  borderRadius: 10,
+                  borderWidth: 1,
+                  borderColor: theme.borderStrong,
+                  backgroundColor: theme.bgMain,
+                  color: theme.textPrimary,
+                  paddingHorizontal: 12,
+                  fontSize: 14
+                }}
+              />
+
+              <Pressable
+                onPress={() => void handleSaveNewEvent()}
+                style={[styles.joinBtn, { backgroundColor: theme.accentBtn, flex: 0 }]}
+              >
+                <Text style={[styles.joinBtnText, { color: theme.onPrimary }]}>Save Event</Text>
+              </Pressable>
+            </ScrollView>
           </Pressable>
         </Pressable>
       </Modal>
@@ -979,10 +1210,29 @@ const styles = StyleSheet.create({
   mergeText: { fontSize: 13, fontWeight: '600' },
   weekStrip: {
     flexDirection: 'row',
+    alignItems: 'center',
     justifyContent: 'space-between',
-    paddingHorizontal: 10,
+    paddingHorizontal: 4,
     paddingVertical: 8,
     borderBottomWidth: 1
+  },
+  weekNavBtn: {
+    width: 34,
+    height: 44,
+    borderRadius: 999,
+    alignItems: 'center',
+    justifyContent: 'center'
+  },
+  pickerLabel: {
+    fontSize: 12,
+    fontWeight: '600'
+  },
+  pickerPill: {
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    borderRadius: 10,
+    alignItems: 'center',
+    justifyContent: 'center'
   },
   dayCol: { flex: 1, alignItems: 'center', gap: 3 },
   dayDow: { fontSize: 11.5, fontWeight: '600' },

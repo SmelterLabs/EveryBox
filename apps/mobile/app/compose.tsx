@@ -1,5 +1,6 @@
-import React, { useState } from 'react'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
 import {
+  Alert,
   KeyboardAvoidingView,
   Modal,
   Platform,
@@ -14,20 +15,26 @@ import { useLocalSearchParams, useRouter } from 'expo-router'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import * as Haptics from 'expo-haptics'
 import {
+  ArrowLeft,
   Check,
   ChevronDown,
+  ChevronUp,
   Clock,
-  Paperclip,
+  List,
   Send,
   Sparkles,
+  Trash2,
   X
 } from 'lucide-react-native'
 import { getThemeTokens, hexToRgba } from '@everybox/shared'
 import { rewriteDraftAi } from '../src/ai/mobileAi'
+import { getDraft, loadThreadMessages } from '../src/db/mobileDatabase'
 import { useMobileStore } from '../src/store/useMobileStore'
+import type { MobileThreadItem } from '../src/data/demoData'
 import { AccountBadge } from '../src/components/AccountBadge'
 
 type ToneKey = 'shorter' | 'warmer' | 'polish' | 'executive'
+type NormalizedMode = 'new' | 'reply' | 'replyAll' | 'forward'
 
 const TONE_REWRITES: Record<ToneKey, string> = {
   polish:
@@ -40,16 +47,135 @@ const TONE_REWRITES: Record<ToneKey, string> = {
     'Maya,\n\nApproved: ship importer first, defer migration two weeks past freeze. Section 3 feedback incoming today before Thursday 10:30.\n\nAlex'
 }
 
+function normalizeMode(raw?: string | null): NormalizedMode {
+  const s = (raw || '').trim().toLowerCase()
+  if (s === 'reply all' || s === 'replyall') return 'replyAll'
+  if (s === 'reply') return 'reply'
+  if (s === 'forward' || s === 'fwd') return 'forward'
+  return 'new'
+}
+
+function formatModeLabel(mode: NormalizedMode): string {
+  if (mode === 'reply') return 'Reply'
+  if (mode === 'replyAll') return 'Reply All'
+  if (mode === 'forward') return 'Forward'
+  return 'New Message'
+}
+
+function formatReplySubject(subject: string): string {
+  const trimmed = (subject || '').trim()
+  if (!trimmed) return 'Re: (No subject)'
+  return /^re:/i.test(trimmed) ? trimmed : `Re: ${trimmed}`
+}
+
+function formatForwardSubject(subject: string): string {
+  const trimmed = (subject || '').trim()
+  if (!trimmed) return 'Fwd: (No subject)'
+  return /^(?:fwd|fw):/i.test(trimmed) ? trimmed : `Fwd: ${trimmed}`
+}
+
+function computeTomorrowEightAm(): number {
+  const d = new Date()
+  d.setDate(d.getDate() + 1)
+  d.setHours(8, 0, 0, 0)
+  return d.getTime()
+}
+
+function hasValidRecipientEmail(raw: string): boolean {
+  return raw
+    .split(/[,;\s]+/)
+    .map((s) => s.trim())
+    .some((token) => /^[^\s@,;]+@[^\s@,;]+\.[^\s@,;]+$/.test(token) || /^[^\s@,;]+@[^\s@,;]+$/.test(token))
+}
+
+function buildQuotedBody(msg: MobileThreadItem['messages'][number] | undefined): string {
+  if (!msg) return ''
+  const header = `On ${msg.dateLabel} at ${msg.timeLabel}, ${msg.fromName} <${msg.fromEmail}> wrote:`
+  const quoted = (msg.body || msg.snippet || '')
+    .split('\n')
+    .map((line) => `> ${line}`)
+    .join('\n')
+  return `\n\n${header}\n${quoted}`
+}
+
+function buildForwardedBody(
+  subject: string,
+  msg: MobileThreadItem['messages'][number] | undefined
+): string {
+  if (!msg) return ''
+  const toLine =
+    msg.toAddresses && msg.toAddresses.length > 0
+      ? msg.toAddresses.map((a) => (a.name ? `${a.name} <${a.email}>` : a.email)).join(', ')
+      : msg.toLabel
+  return [
+    '',
+    '',
+    '---------- Forwarded message ----------',
+    `From: ${msg.fromName} <${msg.fromEmail}>`,
+    `Date: ${msg.dateLabel}, ${msg.timeLabel}`,
+    `Subject: ${subject}`,
+    `To: ${toLine}`,
+    '',
+    msg.body || msg.snippet || ''
+  ].join('\n')
+}
+
+function deriveReplyRecipients(
+  thread: MobileThreadItem,
+  messages: MobileThreadItem['messages'],
+  mode: NormalizedMode
+): { to: string; cc: string } {
+  if (mode === 'forward') return { to: '', cc: '' }
+  const latestMessage = messages[messages.length - 1]
+  const latestExternal = [...messages].reverse().find((m) => !m.isSelf) ?? latestMessage
+  const primarySender = latestExternal?.fromEmail || thread.latestFrom.email
+
+  if (mode !== 'replyAll') {
+    return { to: primarySender, cc: '' }
+  }
+
+  const ownEmail = thread.accountEmail.trim().toLowerCase()
+  const seen = new Set<string>()
+  const toList: string[] = []
+  const ccList: string[] = []
+
+  const pushUnique = (target: string[], email?: string) => {
+    const clean = (email || '').trim()
+    if (!clean) return
+    const lower = clean.toLowerCase()
+    if (lower === ownEmail || seen.has(lower)) return
+    seen.add(lower)
+    target.push(clean)
+  }
+
+  pushUnique(toList, primarySender)
+  for (const addr of latestMessage?.toAddresses ?? []) pushUnique(toList, addr.email)
+  if (latestExternal && latestExternal !== latestMessage) {
+    for (const addr of latestExternal.toAddresses ?? []) pushUnique(toList, addr.email)
+  }
+  for (const addr of latestMessage?.ccAddresses ?? []) pushUnique(ccList, addr.email)
+  if (latestExternal && latestExternal !== latestMessage) {
+    for (const addr of latestExternal.ccAddresses ?? []) pushUnique(ccList, addr.email)
+  }
+
+  return { to: toList.join(', '), cc: ccList.join(', ') }
+}
+
 export default function ComposerScreen() {
   // Any app, web page or email can open this screen with these params, so none of them may pick
   // the sending account or a recipient the user did not see: a reply names its thread, and the
   // account and recipient come from that thread.
   const params = useLocalSearchParams<{
+    draftId?: string
     threadId?: string
     to?: string
+    cc?: string
+    bcc?: string
     subject?: string
     body?: string
     mode?: string
+    inReplyTo?: string
+    references?: string
   }>()
   const router = useRouter()
   const insets = useSafeAreaInsets()
@@ -58,35 +184,214 @@ export default function ComposerScreen() {
   const isDemoMode = useMobileStore((s) => s.isDemoMode)
   const aiConfig = useMobileStore((s) => s.aiConfig)
   const accounts = useMobileStore((s) => s.accounts)
+  const drafts = useMobileStore((s) => s.drafts)
   const focusAccountId = useMobileStore((s) => s.focusAccountId)
+  const saveLocalDraft = useMobileStore((s) => s.saveLocalDraft)
+  const deleteLocalDraft = useMobileStore((s) => s.deleteLocalDraft)
   const sendComposedEmailWithUndo = useMobileStore((s) => s.sendComposedEmailWithUndo)
   const showToast = useMobileStore((s) => s.showToast)
 
   const theme = getThemeTokens(themeId)
 
-  const replyThread = useMobileStore((s) => s.threads.find((t) => t.id === params.threadId))
+  const existingDraft = useMemo(() => {
+    if (!params.draftId) return null
+    const fromStore = drafts.find((d) => d.id === params.draftId)
+    if (fromStore) return fromStore
+    if (isDemoMode) return null
+    try {
+      return getDraft(params.draftId)
+    } catch {
+      return null
+    }
+  }, [params.draftId, drafts, isDemoMode])
+
+  const effectiveThreadId = existingDraft?.threadId || params.threadId
+  const replyThread = useMobileStore((s) =>
+    effectiveThreadId ? s.threads.find((t) => t.id === effectiveThreadId) : undefined
+  )
+
+  const replyMessages = useMemo(() => {
+    if (!replyThread) return []
+    if (isDemoMode || replyThread.messages.length > 0) return replyThread.messages
+    try {
+      return loadThreadMessages(replyThread.id)
+    } catch {
+      return []
+    }
+  }, [replyThread, isDemoMode])
+
+  const mode = normalizeMode(existingDraft?.mode || params.mode)
+  const latestReplyMsg = replyMessages[replyMessages.length - 1]
+
+  const derivedRecipients = useMemo(() => {
+    if (!replyThread) return { to: params.to || '', cc: params.cc || '' }
+    return deriveReplyRecipients(replyThread, replyMessages, mode)
+  }, [replyThread, replyMessages, mode, params.to, params.cc])
+
   const initialAccId =
+    existingDraft?.accountId ||
     replyThread?.accountId ||
     (focusAccountId !== 'all' ? focusAccountId : accounts[0]?.id) ||
     'acc-work'
 
+  const initialSubject = (() => {
+    if (existingDraft?.subject) return existingDraft.subject
+    if (params.subject) return params.subject
+    if (replyThread) {
+      if (mode === 'forward') return formatForwardSubject(replyThread.subject)
+      if (mode === 'reply' || mode === 'replyAll') return formatReplySubject(replyThread.subject)
+    }
+    return ''
+  })()
+
+  const initialBody = (() => {
+    if (existingDraft) return existingDraft.bodyText
+    if (params.body !== undefined && params.body !== '') return params.body
+    if (replyThread) {
+      if (mode === 'forward') return buildForwardedBody(replyThread.subject, latestReplyMsg)
+      if (mode === 'reply' || mode === 'replyAll') return buildQuotedBody(latestReplyMsg)
+    }
+    return ''
+  })()
+
+  const initialTo = existingDraft ? existingDraft.toText : derivedRecipients.to
+  const initialCc = existingDraft ? existingDraft.ccText : derivedRecipients.cc
+  const initialBcc = existingDraft ? existingDraft.bccText : params.bcc || ''
+
+  const effectiveInReplyTo =
+    existingDraft?.inReplyTo ||
+    params.inReplyTo ||
+    (mode === 'reply' || mode === 'replyAll' ? latestReplyMsg?.messageIdHeader : undefined) ||
+    undefined
+  const effectiveReferences =
+    existingDraft?.referencesHeader || params.references || effectiveInReplyTo || undefined
+
+  const draftIdRef = useRef<string>(
+    existingDraft?.id || params.draftId || `draft-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`
+  )
+  const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const didMountRef = useRef(false)
+  const closedOrSentRef = useRef(false)
+
   const [accountId, setAccountId] = useState(initialAccId)
   const [fromSheetOpen, setFromSheetOpen] = useState(false)
-  const [toInput, setToInput] = useState(
-    replyThread ? (params.mode === 'Forward' ? '' : replyThread.latestFrom.email) : params.to || ''
+  const [toInput, setToInput] = useState(initialTo)
+  const [ccInput, setCcInput] = useState(initialCc)
+  const [bccInput, setBccInput] = useState(initialBcc)
+  const [showCcBcc, setShowCcBcc] = useState(
+    mode === 'replyAll' || Boolean(initialCc.trim()) || Boolean(initialBcc.trim())
   )
-  const [subject, setSubject] = useState(params.subject || '')
-  const [body, setBody] = useState(params.body || '')
+  const [subject, setSubject] = useState(initialSubject)
+  const [body, setBody] = useState(initialBody)
   const [activeTone, setActiveTone] = useState<ToneKey | null>(null)
   const [rewriting, setRewriting] = useState(false)
   const [scheduled, setScheduled] = useState(false)
+  const [draftStatus, setDraftStatus] = useState<'idle' | 'saving' | 'saved'>(
+    existingDraft ? 'saved' : 'idle'
+  )
 
   const activeAccount = accounts.find((a) => a.id === accountId) || accounts[0]
-  const modeLabel =
-    replyThread && (params.mode === 'Reply' || params.mode === 'Reply All' || params.mode === 'Forward')
-      ? params.mode
-      : 'New Message'
-  const filledByLink = !replyThread && Boolean(params.to || params.subject || params.body)
+  const modeLabel = replyThread ? formatModeLabel(mode) : 'New Message'
+  const filledByLink =
+    !replyThread && !existingDraft && Boolean(params.to || params.subject || params.body)
+
+  const hasDraftContent = Boolean(
+    toInput.trim() || ccInput.trim() || bccInput.trim() || subject.trim() || body.trim()
+  )
+
+  const persistDraftNow = () => {
+    if (!activeAccount || !hasDraftContent || closedOrSentRef.current) return
+    saveLocalDraft({
+      id: draftIdRef.current,
+      accountId: activeAccount.id,
+      threadId: replyThread?.id ?? effectiveThreadId ?? null,
+      mode: replyThread ? formatModeLabel(mode) : null,
+      toText: toInput,
+      ccText: ccInput,
+      bccText: bccInput,
+      subject,
+      bodyText: body,
+      inReplyTo: effectiveInReplyTo ?? null,
+      referencesHeader: effectiveReferences ?? null
+    })
+    setDraftStatus('saved')
+  }
+
+  // Debounced 600ms auto-save into SQLite via store
+  useEffect(() => {
+    if (!didMountRef.current) {
+      didMountRef.current = true
+      return
+    }
+    if (closedOrSentRef.current || !activeAccount) return
+
+    if (saveTimerRef.current) clearTimeout(saveTimerRef.current)
+
+    if (!hasDraftContent) {
+      setDraftStatus('idle')
+      return
+    }
+
+    setDraftStatus('saving')
+    saveTimerRef.current = setTimeout(() => {
+      persistDraftNow()
+    }, 600)
+
+    return () => {
+      if (saveTimerRef.current) clearTimeout(saveTimerRef.current)
+    }
+  }, [accountId, toInput, ccInput, bccInput, subject, body])
+
+  const handleClose = () => {
+    if (saveTimerRef.current) clearTimeout(saveTimerRef.current)
+    if (!hasDraftContent) {
+      closedOrSentRef.current = true
+      router.back()
+      return
+    }
+
+    Alert.alert('Save draft?', 'Do you want to keep this message as a draft?', [
+      { text: 'Keep editing', style: 'cancel' },
+      {
+        text: 'Discard',
+        style: 'destructive',
+        onPress: () => {
+          closedOrSentRef.current = true
+          deleteLocalDraft(draftIdRef.current)
+          router.back()
+        }
+      },
+      {
+        text: 'Save draft',
+        onPress: () => {
+          persistDraftNow()
+          closedOrSentRef.current = true
+          router.back()
+        }
+      }
+    ])
+  }
+
+  const handleDiscardButton = () => {
+    if (saveTimerRef.current) clearTimeout(saveTimerRef.current)
+    if (!hasDraftContent) {
+      closedOrSentRef.current = true
+      router.back()
+      return
+    }
+    Alert.alert('Discard draft?', 'Your unsent message will be permanently removed.', [
+      { text: 'Keep editing', style: 'cancel' },
+      {
+        text: 'Discard',
+        style: 'destructive',
+        onPress: () => {
+          closedOrSentRef.current = true
+          deleteLocalDraft(draftIdRef.current)
+          router.back()
+        }
+      }
+    ])
+  }
 
   const handleTone = async (tone: ToneKey) => {
     void Haptics.selectionAsync()
@@ -112,23 +417,66 @@ export default function ComposerScreen() {
 
   const handleSend = () => {
     if (!activeAccount) return
+    if (!hasValidRecipientEmail(toInput)) {
+      void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error)
+      showToast('Enter a valid recipient email', undefined, 2600)
+      return
+    }
+
+    if (saveTimerRef.current) clearTimeout(saveTimerRef.current)
+    closedOrSentRef.current = true
+    deleteLocalDraft(draftIdRef.current)
+
     void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success)
     sendComposedEmailWithUndo({
       accountId: activeAccount.id,
       to: toInput.trim(),
+      cc: ccInput.trim() || undefined,
+      bcc: bccInput.trim() || undefined,
       subject: subject.trim() || '(No subject)',
       body,
-      scheduledLabel: scheduled ? 'Tomorrow, 8:00 AM' : undefined
+      inReplyTo: effectiveInReplyTo,
+      references: effectiveReferences,
+      sendAfter: scheduled ? computeTomorrowEightAm() : undefined,
+      scheduledLabel: scheduled ? 'Tomorrow, 8:00 AM' : undefined,
+      draftId: draftIdRef.current
     })
     router.back()
   }
 
   if (!activeAccount) {
     return (
-      <View style={[styles.container, { backgroundColor: theme.bgMain, justifyContent: 'center', alignItems: 'center', padding: 24 }]}>
-        <Text style={{ color: theme.textSecondary, textAlign: 'center' }}>
-          Connect an email account in Settings before composing.
-        </Text>
+      <View style={[styles.container, { backgroundColor: theme.bgMain }]}>
+        <View
+          style={[
+            styles.fallbackBar,
+            {
+              paddingTop: insets.top + 4,
+              backgroundColor: theme.bgMain,
+              borderBottomColor: theme.borderSubtle
+            }
+          ]}
+        >
+          <Pressable
+            onPress={() => router.back()}
+            accessibilityLabel="Close composer"
+            style={styles.iconBtn}
+          >
+            <ArrowLeft size={22} color={theme.textPrimary} strokeWidth={2.1} />
+          </Pressable>
+          <Text style={[styles.modeTitle, { color: theme.textPrimary }]}>Compose</Text>
+        </View>
+        <View style={styles.fallbackBody}>
+          <Text style={{ color: theme.textSecondary, textAlign: 'center', fontSize: 15 }}>
+            Connect an email account in Settings before composing.
+          </Text>
+          <Pressable
+            onPress={() => router.back()}
+            style={[styles.fallbackBtn, { backgroundColor: theme.bgElevated }]}
+          >
+            <Text style={[styles.fallbackBtnText, { color: theme.textPrimary }]}>Go Back</Text>
+          </Pressable>
+        </View>
       </View>
     )
   }
@@ -154,14 +502,18 @@ export default function ComposerScreen() {
       >
         <View style={styles.headerLeft}>
           <Pressable
-            onPress={() => router.back()}
+            onPress={handleClose}
             accessibilityLabel="Close composer"
             style={styles.iconBtn}
           >
             <X size={21} color={theme.textPrimary} strokeWidth={2.2} />
           </Pressable>
           <Text style={[styles.modeTitle, { color: theme.textPrimary }]}>{modeLabel}</Text>
-          <Text style={[styles.savedLabel, { color: theme.textMuted }]}>Saved</Text>
+          {draftStatus !== 'idle' && (
+            <Text style={[styles.savedLabel, { color: theme.textMuted }]}>
+              {draftStatus === 'saving' ? 'Saving…' : 'Draft saved'}
+            </Text>
+          )}
         </View>
 
         <View style={styles.headerRight}>
@@ -230,7 +582,7 @@ export default function ComposerScreen() {
         </Pressable>
       </View>
 
-      {/* To Field */}
+      {/* To Field + Cc/Bcc Expand Toggle */}
       <View
         style={[
           styles.fieldRow,
@@ -247,7 +599,63 @@ export default function ComposerScreen() {
           autoCapitalize="none"
           style={[styles.toInput, { color: theme.textPrimary }]}
         />
+        <Pressable
+          onPress={() => {
+            void Haptics.selectionAsync()
+            setShowCcBcc((v) => !v)
+          }}
+          accessibilityLabel={showCcBcc ? 'Hide Cc and Bcc' : 'Show Cc and Bcc'}
+          hitSlop={8}
+          style={styles.ccToggleBtn}
+        >
+          <Text style={[styles.ccToggleText, { color: theme.textMuted }]}>Cc/Bcc</Text>
+          {showCcBcc ? (
+            <ChevronUp size={14} color={theme.textMuted} />
+          ) : (
+            <ChevronDown size={14} color={theme.textMuted} />
+          )}
+        </Pressable>
       </View>
+
+      {/* Expandable Cc & Bcc Fields */}
+      {showCcBcc && (
+        <>
+          <View
+            style={[
+              styles.fieldRow,
+              { backgroundColor: theme.bgElevated, borderBottomColor: theme.borderSubtle }
+            ]}
+          >
+            <Text style={[styles.fieldLabel, { color: theme.textMuted }]}>Cc</Text>
+            <TextInput
+              value={ccInput}
+              onChangeText={setCcInput}
+              placeholder="Add Cc recipients…"
+              placeholderTextColor={theme.textMuted}
+              keyboardType="email-address"
+              autoCapitalize="none"
+              style={[styles.toInput, { color: theme.textPrimary }]}
+            />
+          </View>
+          <View
+            style={[
+              styles.fieldRow,
+              { backgroundColor: theme.bgElevated, borderBottomColor: theme.borderSubtle }
+            ]}
+          >
+            <Text style={[styles.fieldLabel, { color: theme.textMuted }]}>Bcc</Text>
+            <TextInput
+              value={bccInput}
+              onChangeText={setBccInput}
+              placeholder="Add Bcc recipients…"
+              placeholderTextColor={theme.textMuted}
+              keyboardType="email-address"
+              autoCapitalize="none"
+              style={[styles.toInput, { color: theme.textPrimary }]}
+            />
+          </View>
+        </>
+      )}
 
       {/* Subject Field */}
       <View style={[styles.subjectRow, { borderBottomColor: theme.borderSubtle }]}>
@@ -337,7 +745,7 @@ export default function ComposerScreen() {
         </View>
       )}
 
-      {/* Lightweight IME-Docked Formatting Bar */}
+      {/* Working IME-Docked Utility Bar */}
       <View
         style={[
           styles.fmtBar,
@@ -349,19 +757,50 @@ export default function ComposerScreen() {
         ]}
       >
         <View style={styles.fmtGroup}>
-          <Pressable style={styles.fmtBtn}>
-            <Text style={[styles.fmtChar, { color: theme.textSecondary, fontWeight: '800' }]}>
-              B
+          <Pressable
+            onPress={() => {
+              void Haptics.selectionAsync()
+              setBody((prev) => (prev.endsWith('\n') || prev.length === 0 ? `${prev}• ` : `${prev}\n• `))
+            }}
+            accessibilityLabel="Insert bullet point"
+            style={styles.fmtBtn}
+          >
+            <List size={18} color={theme.textSecondary} />
+          </Pressable>
+          <Pressable
+            onPress={() => {
+              void Haptics.selectionAsync()
+              setShowCcBcc((v) => !v)
+            }}
+            accessibilityLabel="Toggle Cc and Bcc fields"
+            style={styles.fmtPillBtn}
+          >
+            <Text
+              style={[
+                styles.fmtPillText,
+                { color: showCcBcc ? theme.accentText : theme.textSecondary }
+              ]}
+            >
+              Cc/Bcc
             </Text>
           </Pressable>
-          <Pressable style={styles.fmtBtn}>
-            <Text style={[styles.fmtChar, { color: theme.textSecondary, fontStyle: 'italic' }]}>
-              I
-            </Text>
+          <Pressable
+            onPress={() => {
+              void Haptics.selectionAsync()
+              setScheduled((v) => !v)
+            }}
+            accessibilityLabel="Toggle schedule send"
+            style={styles.fmtBtn}
+          >
+            <Clock size={18} color={scheduled ? theme.accentText : theme.textSecondary} />
           </Pressable>
         </View>
-        <Pressable style={styles.fmtBtn} accessibilityLabel="Attach file">
-          <Paperclip size={18} color={theme.textSecondary} />
+        <Pressable
+          onPress={handleDiscardButton}
+          accessibilityLabel="Discard draft"
+          style={styles.fmtBtn}
+        >
+          <Trash2 size={18} color={theme.textSecondary} />
         </Pressable>
       </View>
 
@@ -421,6 +860,32 @@ export default function ComposerScreen() {
 
 const styles = StyleSheet.create({
   container: { flex: 1 },
+  fallbackBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 6,
+    paddingBottom: 4,
+    borderBottomWidth: 1
+  },
+  fallbackBody: {
+    flex: 1,
+    justifyContent: 'center',
+    alignItems: 'center',
+    padding: 24,
+    gap: 14
+  },
+  fallbackBtn: {
+    height: 44,
+    paddingHorizontal: 18,
+    borderRadius: 12,
+    alignItems: 'center',
+    justifyContent: 'center'
+  },
+  fallbackBtnText: {
+    fontSize: 14,
+    fontWeight: '600'
+  },
   topHairline: { height: 3, width: '100%' },
   header: {
     flexDirection: 'row',
@@ -473,6 +938,17 @@ const styles = StyleSheet.create({
   fromName: { fontSize: 13.5, fontWeight: '700' },
   fromEmail: { fontSize: 12.5, flex: 1 },
   toInput: { flex: 1, fontSize: 14.5, paddingVertical: 8 },
+  ccToggleBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 3,
+    paddingHorizontal: 6,
+    paddingVertical: 6
+  },
+  ccToggleText: {
+    fontSize: 12,
+    fontWeight: '600'
+  },
   linkNotice: {
     fontSize: 12.5,
     paddingHorizontal: 16,
@@ -513,7 +989,13 @@ const styles = StyleSheet.create({
   },
   fmtGroup: { flexDirection: 'row', alignItems: 'center' },
   fmtBtn: { width: 48, height: 48, alignItems: 'center', justifyContent: 'center' },
-  fmtChar: { fontSize: 16 },
+  fmtPillBtn: {
+    height: 48,
+    paddingHorizontal: 10,
+    alignItems: 'center',
+    justifyContent: 'center'
+  },
+  fmtPillText: { fontSize: 13, fontWeight: '700' },
   scrim: { flex: 1, backgroundColor: 'rgba(0,0,0,0.55)', justifyContent: 'flex-end' },
   fromSheet: {
     borderTopLeftRadius: 24,
