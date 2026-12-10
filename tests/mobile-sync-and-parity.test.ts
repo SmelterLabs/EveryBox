@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { DatabaseSync } from 'node:sqlite'
 import { mkdtempSync, rmSync } from 'fs'
 import { tmpdir } from 'os'
@@ -43,12 +43,21 @@ class FakeExpoSqliteDb {
 
 let fakeDb: FakeExpoSqliteDb | null = null
 const vault = new Map<string, string>()
+const testDbDir = mkdtempSync(join(tmpdir(), 'everybox-mobile-test-'))
+
+afterAll(() => {
+  fakeDb?.close()
+  fakeDb = null
+  rmSync(testDbDir, { recursive: true, force: true })
+})
 
 vi.mock('expo-crypto', () => ({
   getRandomBytes: (n: number) => new Uint8Array(n).fill(0xab)
 }))
 vi.mock('expo-sqlite', () => ({
-  defaultDatabaseDirectory: tmpdir(),
+  get defaultDatabaseDirectory() {
+    return testDbDir.replace(/\\/g, '/')
+  },
   openDatabaseSync: () => {
     fakeDb = new FakeExpoSqliteDb()
     return fakeDb

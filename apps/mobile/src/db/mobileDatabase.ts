@@ -17,6 +17,13 @@ import type {
   MobileThreadItem
 } from '../data/demoData'
 import { getSecret, setSecret } from '../../modules/everybox-mail-native/src'
+import type { LocalDraft } from '../compose/composerUtils'
+import {
+  deleteDraftByIdInDb,
+  getDraftByIdFromDb,
+  listDraftsFromDb,
+  upsertDraftInDb
+} from './draftsDb'
 import { openEncryptedDatabase } from './encryptedOpen'
 
 export interface StoredAccount extends Account {
@@ -403,17 +410,24 @@ function runMigrations(db: SQLite.SQLiteDatabase): void {
           id TEXT PRIMARY KEY,
           account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
           thread_id TEXT,
-          mode TEXT,
+          mode TEXT NOT NULL DEFAULT 'New Message',
           to_text TEXT NOT NULL DEFAULT '',
           cc_text TEXT NOT NULL DEFAULT '',
           bcc_text TEXT NOT NULL DEFAULT '',
+          to_json TEXT NOT NULL DEFAULT '[]',
+          cc_json TEXT NOT NULL DEFAULT '[]',
+          bcc_json TEXT NOT NULL DEFAULT '[]',
           subject TEXT NOT NULL DEFAULT '',
           body_text TEXT NOT NULL DEFAULT '',
-          in_reply_to TEXT,
+          body TEXT NOT NULL DEFAULT '',
+          quoted_text TEXT NOT NULL DEFAULT '',
+          quoted_preview TEXT NOT NULL DEFAULT '',
+          in_reply_to TEXT NOT NULL DEFAULT '',
           references_header TEXT,
           updated_at INTEGER NOT NULL
         );
         CREATE INDEX IF NOT EXISTS idx_drafts_account_updated ON drafts(account_id, updated_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_drafts_updated ON drafts(updated_at DESC);
         CREATE INDEX IF NOT EXISTS idx_messages_account_remote_id ON messages(account_id, remote_id);
       `)
 
@@ -2175,6 +2189,22 @@ export function loadCalendarEventsForUi(accounts: StoredAccount[]): MobileCalend
   })
 }
 
+export function listLocalDrafts(): LocalDraft[] {
+  return listDraftsFromDb(getMobileDb())
+}
+
+export function getDraftById(id: string): LocalDraft | null {
+  return getDraftByIdFromDb(getMobileDb(), id)
+}
+
+export function upsertDraft(draft: LocalDraft): void {
+  upsertDraftInDb(getMobileDb(), draft)
+}
+
+export function deleteDraftById(id: string): void {
+  deleteDraftByIdInDb(getMobileDb(), id)
+}
+
 function mapDraftRow(r: Record<string, unknown>): StoredDraft {
   return {
     id: String(r.id),
@@ -2185,7 +2215,7 @@ function mapDraftRow(r: Record<string, unknown>): StoredDraft {
     ccText: String(r.cc_text || ''),
     bccText: String(r.bcc_text || ''),
     subject: String(r.subject || ''),
-    bodyText: String(r.body_text || ''),
+    bodyText: String(r.body_text || r.body || ''),
     inReplyTo: r.in_reply_to != null ? String(r.in_reply_to) : null,
     referencesHeader: r.references_header != null ? String(r.references_header) : null,
     updatedAt: Number(r.updated_at || Date.now())
@@ -2218,13 +2248,13 @@ export function saveDraft(
       draft.id,
       draft.accountId,
       draft.threadId ?? null,
-      draft.mode ?? null,
+      draft.mode ?? 'New Message',
       draft.toText ?? '',
       draft.ccText ?? '',
       draft.bccText ?? '',
       draft.subject ?? '',
       draft.bodyText ?? '',
-      draft.inReplyTo ?? null,
+      draft.inReplyTo ?? '',
       draft.referencesHeader ?? null,
       updatedAt
     ]

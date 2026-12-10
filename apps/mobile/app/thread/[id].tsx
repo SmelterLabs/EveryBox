@@ -37,6 +37,7 @@ import {
 } from 'lucide-react-native'
 import { getThemeTokens } from '@everybox/shared'
 import { draftThreadReplyAi, summarizeThreadAi } from '../../src/ai/mobileAi'
+import { buildReplySubject } from '../../src/compose/composerUtils'
 import { loadThreadMessages } from '../../src/db/mobileDatabase'
 import { useMobileStore } from '../../src/store/useMobileStore'
 import type { MobileThreadItem, VoiceToneKey } from '../../src/data/demoData'
@@ -300,9 +301,8 @@ export default function ThreadReaderScreen() {
         params: {
           threadId: thread.id,
           mode: 'Forward',
-          subject: formatForwardSubject(thread.subject),
-          body: customBody ?? buildForwardedBody(thread.subject, latestMessage),
-          inReplyTo
+          subject: buildReplySubject(thread.subject, 'Forward'),
+          ...(customBody ? { body: customBody } : {})
         }
       })
       return
@@ -315,10 +315,10 @@ export default function ThreadReaderScreen() {
         params: {
           threadId: thread.id,
           mode: 'Reply All',
-          subject: formatReplySubject(thread.subject),
+          subject: buildReplySubject(thread.subject, 'Reply All'),
           to,
           cc,
-          body: customBody ?? buildQuotedBody(latestMessage),
+          ...(customBody ? { body: customBody } : {}),
           inReplyTo
         }
       })
@@ -331,9 +331,9 @@ export default function ThreadReaderScreen() {
       params: {
         threadId: thread.id,
         mode: 'Reply',
-        subject: formatReplySubject(thread.subject),
+        subject: buildReplySubject(thread.subject, 'Reply'),
         to: replyTo,
-        body: customBody ?? buildQuotedBody(latestMessage),
+        ...(customBody ? { body: customBody } : {}),
         inReplyTo
       }
     })
