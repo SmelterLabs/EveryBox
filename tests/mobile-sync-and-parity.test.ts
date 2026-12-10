@@ -48,7 +48,7 @@ vi.mock('expo-crypto', () => ({
   getRandomBytes: (n: number) => new Uint8Array(n).fill(0xab)
 }))
 vi.mock('expo-sqlite', () => ({
-  defaultDatabaseDirectory: '/tmp',
+  defaultDatabaseDirectory: tmpdir(),
   openDatabaseSync: () => {
     fakeDb = new FakeExpoSqliteDb()
     return fakeDb
