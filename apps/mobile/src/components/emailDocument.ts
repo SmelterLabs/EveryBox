@@ -29,9 +29,16 @@ const KEPT_ATTRIBUTES = new Set([
  */
 export function buildEmailDocument(
   rawHtml: string,
-  options: { allowRemoteImages: boolean; nonce: string; theme: EveryBoxThemeTokens }
+  options: {
+    allowRemoteImages: boolean
+    nonce: string
+    theme: EveryBoxThemeTokens
+    forceLightCanvas?: boolean
+  }
 ): { documentHtml: string; hadBlockedImages: boolean } {
-  const { allowRemoteImages, nonce, theme } = options
+  const { allowRemoteImages, nonce, theme, forceLightCanvas = false } = options
+  const useLightCanvas = forceLightCanvas || !theme.isDark
+  const useDarkNormalization = theme.isDark && !forceLightCanvas
   const lower = rawHtml.toLowerCase()
   let body = ''
   let hadBlockedImages = false
@@ -141,6 +148,107 @@ export function buildEmailDocument(
   }
 
   const imgSrc = allowRemoteImages ? 'data: cid: https:' : 'data: cid:'
+  const baseBg = forceLightCanvas ? '#FFFFFF' : 'transparent'
+  const baseText = forceLightCanvas ? '#111827' : theme.textPrimary
+  const baseLink = forceLightCanvas ? '#1D4ED8' : theme.accentText
+  const quoteBorder = forceLightCanvas ? '#D1D5DB' : theme.borderStrong
+  const quoteText = forceLightCanvas ? '#4B5563' : theme.textSecondary
+  const rootPadding = forceLightCanvas ? '12px' : '0'
+  const colorScheme = useLightCanvas ? 'light' : 'dark'
+
+  const darkModeOverrideStyle = useDarkNormalization
+    ? `<style>
+  html, body {
+    background: transparent !important;
+    color: ${theme.textPrimary} !important;
+  }
+  #eb-root {
+    color: ${theme.textPrimary};
+  }
+  #eb-root [bgcolor="#ffffff" i],
+  #eb-root [bgcolor="#fff" i],
+  #eb-root [bgcolor="white" i],
+  #eb-root [bgcolor="#fefefe" i],
+  #eb-root [bgcolor="#fdfdfd" i],
+  #eb-root [bgcolor="#fcfcfc" i],
+  #eb-root [bgcolor="#fafafa" i],
+  #eb-root [bgcolor="#f9f9f9" i],
+  #eb-root [bgcolor="#f8f9fa" i],
+  #eb-root [bgcolor="#f7f7f7" i],
+  #eb-root [bgcolor="#f5f5f5" i],
+  #eb-root [bgcolor="#f4f4f4" i],
+  #eb-root [bgcolor="#f2f2f2" i],
+  #eb-root [bgcolor="#f0f0f0" i],
+  #eb-root [bgcolor="#eeeeee" i],
+  #eb-root [bgcolor="#eee" i],
+  #eb-root [style*="background:#fff" i],
+  #eb-root [style*="background: #fff" i],
+  #eb-root [style*="background:white" i],
+  #eb-root [style*="background: white" i],
+  #eb-root [style*="background-color:#fff" i],
+  #eb-root [style*="background-color: #fff" i],
+  #eb-root [style*="background-color:white" i],
+  #eb-root [style*="background-color: white" i],
+  #eb-root [style*="background-color:rgb(255" i],
+  #eb-root [style*="background-color: rgb(255" i],
+  #eb-root [style*="background-color:rgb(250" i],
+  #eb-root [style*="background-color: rgb(250" i],
+  #eb-root [style*="background-color:rgb(24" i],
+  #eb-root [style*="background-color: rgb(24" i],
+  #eb-root [style*="background-color:#f" i],
+  #eb-root [style*="background-color: #f" i] {
+    background-color: ${theme.bgElevated} !important;
+    color: ${theme.textPrimary} !important;
+  }
+  #eb-root [style*="color:#000" i],
+  #eb-root [style*="color: #000" i],
+  #eb-root [style*="color:#111" i],
+  #eb-root [style*="color: #111" i],
+  #eb-root [style*="color:#1a" i],
+  #eb-root [style*="color: #1a" i],
+  #eb-root [style*="color:#222" i],
+  #eb-root [style*="color: #222" i],
+  #eb-root [style*="color:#212" i],
+  #eb-root [style*="color: #212" i],
+  #eb-root [style*="color:#333" i],
+  #eb-root [style*="color: #333" i],
+  #eb-root [style*="color:#444" i],
+  #eb-root [style*="color: #444" i],
+  #eb-root [style*="color:black" i],
+  #eb-root [style*="color: black" i],
+  #eb-root [style*="color:rgb(0," i],
+  #eb-root [style*="color: rgb(0," i],
+  #eb-root [style*="color:rgb(1" i],
+  #eb-root [style*="color: rgb(1" i],
+  #eb-root [style*="color:rgb(2" i],
+  #eb-root [style*="color: rgb(2" i],
+  #eb-root [style*="color:rgb(3" i],
+  #eb-root [style*="color: rgb(3" i],
+  #eb-root [style*="color:rgb(4" i],
+  #eb-root [style*="color: rgb(4" i],
+  #eb-root [style*="color:rgb(5" i],
+  #eb-root [style*="color: rgb(5" i],
+  #eb-root font[color="#000000" i],
+  #eb-root font[color="#000" i],
+  #eb-root font[color="black" i],
+  #eb-root font[color="#111111" i],
+  #eb-root font[color="#222222" i],
+  #eb-root font[color="#333333" i],
+  #eb-root font[color="#444444" i] {
+    color: ${theme.textPrimary} !important;
+  }
+  #eb-root a {
+    color: ${theme.accentText} !important;
+  }
+  #eb-root img {
+    filter: none !important;
+  }
+  #eb-root hr {
+    border-color: ${theme.borderStrong} !important;
+  }
+</style>`
+    : ''
+
   const documentHtml = `<!doctype html>
 <html>
 <head>
@@ -173,28 +281,31 @@ export function buildEmailDocument(
   html, body {
     margin: 0;
     padding: 0;
-    background: transparent;
-    color: ${theme.textPrimary};
+    background: ${baseBg};
+    color: ${baseText};
+    color-scheme: ${colorScheme};
     font-family: -apple-system, Roboto, "Segoe UI", sans-serif;
     font-size: 15px;
     line-height: 1.55;
     word-wrap: break-word;
     overflow-wrap: break-word;
   }
-  a { color: ${theme.accentText}; text-decoration: underline; }
+  #eb-root { padding: ${rootPadding}; }
+  a { color: ${baseLink}; text-decoration: underline; }
   img { max-width: 100%; height: auto; border-radius: 6px; }
   table { max-width: 100% !important; width: auto !important; }
   pre, code { white-space: pre-wrap; font-family: monospace; font-size: 13px; }
   blockquote {
     margin: 8px 0;
     padding-left: 10px;
-    border-left: 2px solid ${theme.borderStrong};
-    color: ${theme.textSecondary};
+    border-left: 2px solid ${quoteBorder};
+    color: ${quoteText};
   }
 </style>
 </head>
 <body>
 <div id="eb-root">${body}</div>
+${darkModeOverrideStyle}
 </body>
 </html>`
   return { documentHtml, hadBlockedImages }

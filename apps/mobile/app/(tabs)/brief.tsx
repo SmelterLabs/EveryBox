@@ -1,14 +1,22 @@
-import React, { useMemo } from 'react'
+import React, { useCallback, useMemo, useState } from 'react'
 import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native'
-import { useRouter } from 'expo-router'
+import { useFocusEffect, useRouter } from 'expo-router'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import * as Clipboard from 'expo-clipboard'
 import * as Haptics from 'expo-haptics'
-import { Copy, Settings, Sparkles, Video } from 'lucide-react-native'
+import { Archive, Check, Copy, Settings, Sparkles, Video } from 'lucide-react-native'
 import { getThemeTokens } from '@everybox/shared'
 import { useMobileStore } from '../../src/store/useMobileStore'
 import { FocusPillStrip } from '../../src/components/FocusPillStrip'
 import { AccountBadge } from '../../src/components/AccountBadge'
+
+const FOURTEEN_DAYS_MS = 14 * 86_400_000
+const WORTH_A_LOOK_CAP = 12
+
+function getTodayKey(): string {
+  const d = new Date()
+  return `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}-${d.getHours()}`
+}
 
 export default function BriefScreen() {
   const router = useRouter()
@@ -19,10 +27,21 @@ export default function BriefScreen() {
   const focusAccountId = useMobileStore((s) => s.focusAccountId)
   const threads = useMobileStore((s) => s.threads)
   const calendarEvents = useMobileStore((s) => s.calendarEvents)
+  const markThreadRead = useMobileStore((s) => s.markThreadRead)
+  const archiveThread = useMobileStore((s) => s.archiveThread)
   const showToast = useMobileStore((s) => s.showToast)
 
+  const [todayKey, setTodayKey] = useState(getTodayKey)
+  const [showAllMeetings, setShowAllMeetings] = useState(false)
+
+  useFocusEffect(
+    useCallback(() => {
+      setTodayKey(getTodayKey())
+    }, [])
+  )
+
   const theme = getThemeTokens(themeId)
-  const hourNow = new Date().getHours()
+  const hourNow = useMemo(() => new Date().getHours(), [todayKey])
   const greetingText = isDemoMode
     ? 'Good morning, Alex'
     : hourNow < 12
@@ -41,31 +60,63 @@ export default function BriefScreen() {
     [threads, focusAccountId]
   )
 
-  const signInThreads = scopedThreads.filter((t) => Boolean(t.signInCode))
-  const needsYou = scopedThreads.filter((t) => !t.isRead && t.category === 'people')
-  const waitingOnYou = scopedThreads.filter((t) => Boolean(t.aiDrafts))
-  const worthALook = scopedThreads.filter((t) => t.category === 'updates' && !t.signInCode)
+  const signInThreads = useMemo(
+    () => scopedThreads.filter((t) => Boolean(t.signInCode)),
+    [scopedThreads]
+  )
+  const needsYou = useMemo(
+    () => scopedThreads.filter((t) => !t.isRead && t.category === 'people'),
+    [scopedThreads]
+  )
+  const aiDraftCount = useMemo(
+    () => scopedThreads.filter((t) => Boolean(t.aiDrafts)).length,
+    [scopedThreads]
+  )
+  const waitingOnYou = useMemo(() => {
+    const cutoff = Date.now() - FOURTEEN_DAYS_MS
+    return scopedThreads.filter((t) => {
+      if (isDemoMode && t.aiDrafts) return true
+      return (
+        !t.isReplied &&
+        t.category === 'people' &&
+        t.latestFrom.email.toLowerCase() !== t.accountEmail.toLowerCase() &&
+        t.lastMessageAt >= cutoff
+      )
+    })
+  }, [scopedThreads, isDemoMode, todayKey])
+
+  const worthALook = useMemo(
+    () =>
+      scopedThreads
+        .filter((t) => !t.isRead && t.category === 'updates' && !t.signInCode)
+        .slice(0, WORTH_A_LOOK_CAP),
+    [scopedThreads]
+  )
 
   const todayMeetings = useMemo(() => {
     if (isDemoMode) {
-      return calendarEvents.filter(
-        (ev) =>
-          !ev.allDay &&
-          ev.dayKey === 'thu' &&
-          (focusAccountId === 'all' || ev.accountId === focusAccountId)
-      )
+      return calendarEvents
+        .filter(
+          (ev) =>
+            (ev.allDay || ev.dayKey === 'thu') &&
+            (focusAccountId === 'all' || ev.accountId === focusAccountId)
+        )
+        .sort((a, b) => Number(b.allDay) - Number(a.allDay) || a.startAt - b.startAt)
     }
     const now = new Date()
     const startToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime()
     const endToday = startToday + 86_400_000
-    return calendarEvents.filter(
-      (ev) =>
-        !ev.allDay &&
-        ev.startAt >= startToday &&
-        ev.startAt < endToday &&
-        (focusAccountId === 'all' || ev.accountId === focusAccountId)
-    )
-  }, [calendarEvents, focusAccountId, isDemoMode])
+    return calendarEvents
+      .filter(
+        (ev) =>
+          ev.startAt < endToday &&
+          ev.endAt > startToday &&
+          (focusAccountId === 'all' || ev.accountId === focusAccountId)
+      )
+      .sort((a, b) => Number(b.allDay) - Number(a.allDay) || a.startAt - b.startAt)
+  }, [calendarEvents, focusAccountId, isDemoMode, todayKey])
+
+  const visibleMeetings = showAllMeetings ? todayMeetings : todayMeetings.slice(0, 3)
 
   return (
     <View style={[styles.container, { backgroundColor: theme.bgMain }]}>
@@ -96,7 +147,9 @@ export default function BriefScreen() {
         <Text style={[styles.greeting, { color: theme.textPrimary }]}>{greetingText}</Text>
         <Text style={[styles.summaryText, { color: theme.textSecondary }]}>
           {needsYou.length} conversation{needsYou.length === 1 ? '' : 's'} from people need you,{' '}
-          {waitingOnYou.length} AI reply draft{waitingOnYou.length === 1 ? '' : 's'} ready.
+          {aiDraftCount > 0
+            ? `${aiDraftCount} AI reply draft${aiDraftCount === 1 ? '' : 's'} ready.`
+            : `${waitingOnYou.length} waiting on your reply.`}
         </Text>
 
         {/* Recent 2FA Codes */}
@@ -179,34 +232,96 @@ export default function BriefScreen() {
           )}
         </View>
 
+        {/* Waiting on You */}
+        {waitingOnYou.length > 0 && (
+          <View style={styles.section}>
+            <Text style={[styles.sectionTitle, { color: theme.textSecondary }]}>
+              Waiting on You ({waitingOnYou.length})
+            </Text>
+            {waitingOnYou.slice(0, 8).map((t) => (
+              <Pressable
+                key={`wait-${t.id}`}
+                onPress={() => router.push({ pathname: '/thread/[id]', params: { id: t.id } })}
+                style={[
+                  styles.briefCard,
+                  { backgroundColor: theme.bgElevated, borderColor: theme.borderSubtle }
+                ]}
+              >
+                <View style={styles.cardTop}>
+                  <View style={styles.cardTopLeft}>
+                    <AccountBadge icon={t.accountIcon} color={t.accountColor} size="xs" />
+                    <Text style={[styles.cardSender, { color: theme.textPrimary }]}>
+                      {t.latestFrom.name}
+                    </Text>
+                  </View>
+                  <Text style={[styles.timeText, { color: theme.textMuted }]}>{t.timeLabel}</Text>
+                </View>
+                <Text numberOfLines={1} style={[styles.cardSubject, { color: theme.textPrimary }]}>
+                  {t.subject}
+                </Text>
+                <Text numberOfLines={2} style={[styles.cardSnippet, { color: theme.textMuted }]}>
+                  {t.snippet}
+                </Text>
+              </Pressable>
+            ))}
+          </View>
+        )}
+
         {/* Next Up Today */}
         <View style={styles.section}>
           <Text style={[styles.sectionTitle, { color: theme.textSecondary }]}>
             Today&apos;s Schedule ({todayMeetings.length})
           </Text>
-          {todayMeetings.slice(0, 3).map((ev) => (
-            <Pressable
-              key={ev.id}
-              onPress={() => router.push('/(tabs)/calendar')}
-              style={[
-                styles.briefCard,
-                { backgroundColor: theme.bgElevated, borderColor: theme.borderSubtle }
-              ]}
-            >
-              <View style={styles.cardTop}>
-                <View style={styles.cardTopLeft}>
-                  <AccountBadge icon={ev.accountIcon} color={ev.accountColor} size="xs" />
-                  <Text style={[styles.cardSender, { color: theme.textPrimary }]}>
-                    {ev.title}
+          {todayMeetings.length === 0 ? (
+            <Text style={[styles.emptyLine, { color: theme.textMuted }]}>
+              No meetings left today
+            </Text>
+          ) : (
+            <>
+              {visibleMeetings.map((ev) => (
+                <Pressable
+                  key={ev.id}
+                  onPress={() => router.push('/(tabs)/calendar')}
+                  style={[
+                    styles.briefCard,
+                    { backgroundColor: theme.bgElevated, borderColor: theme.borderSubtle }
+                  ]}
+                >
+                  <View style={styles.cardTop}>
+                    <View style={styles.cardTopLeft}>
+                      <AccountBadge icon={ev.accountIcon} color={ev.accountColor} size="xs" />
+                      <Text numberOfLines={1} style={[styles.cardSender, { color: theme.textPrimary, flex: 1 }]}>
+                        {ev.title}
+                      </Text>
+                    </View>
+                    {ev.meetingUrl && <Video size={15} color={theme.accentText} />}
+                  </View>
+                  <Text style={[styles.cardSnippet, { color: theme.textMuted, marginTop: 4 }]}>
+                    {ev.allDay
+                      ? 'All day'
+                      : `${ev.startLabel}${ev.endLabel ? ` – ${ev.endLabel}` : ''}`}{' '}
+                    · {ev.location || ev.calendarName}
                   </Text>
-                </View>
-                {ev.meetingUrl && <Video size={15} color={theme.accentText} />}
-              </View>
-              <Text style={[styles.cardSnippet, { color: theme.textMuted, marginTop: 4 }]}>
-                {ev.startLabel} – {ev.endLabel} · {ev.location || ev.calendarName}
-              </Text>
-            </Pressable>
-          ))}
+                </Pressable>
+              ))}
+              {todayMeetings.length > 3 && (
+                <Pressable
+                  onPress={() => {
+                    void Haptics.selectionAsync()
+                    setShowAllMeetings((v) => !v)
+                  }}
+                  style={[
+                    styles.toggleMoreBtn,
+                    { backgroundColor: theme.bgElevated, borderColor: theme.borderSubtle }
+                  ]}
+                >
+                  <Text style={[styles.toggleMoreText, { color: theme.accentText }]}>
+                    {showAllMeetings ? 'Show fewer' : `Show all (${todayMeetings.length})`}
+                  </Text>
+                </Pressable>
+              )}
+            </>
+          )}
         </View>
 
         {/* Worth a Look */}
@@ -224,11 +339,49 @@ export default function BriefScreen() {
                   { backgroundColor: theme.bgElevated, borderColor: theme.borderSubtle }
                 ]}
               >
-                <View style={styles.cardTopLeft}>
-                  <AccountBadge icon={t.accountIcon} color={t.accountColor} size="xs" />
-                  <Text style={[styles.cardSender, { color: theme.textPrimary }]}>
-                    {t.latestFrom.name}
-                  </Text>
+                <View style={styles.cardTop}>
+                  <View style={styles.cardTopLeft}>
+                    <AccountBadge icon={t.accountIcon} color={t.accountColor} size="xs" />
+                    <Text numberOfLines={1} style={[styles.cardSender, { color: theme.textPrimary, flex: 1 }]}>
+                      {t.latestFrom.name}
+                    </Text>
+                  </View>
+                  <View style={styles.quickActions}>
+                    <Pressable
+                      onPress={(e) => {
+                        e.stopPropagation()
+                        void Haptics.selectionAsync()
+                        markThreadRead(t.id, true)
+                      }}
+                      accessibilityLabel={`Mark ${t.subject} read`}
+                      style={[
+                        styles.quickActionBtn,
+                        { backgroundColor: theme.bgMain, borderColor: theme.borderSubtle }
+                      ]}
+                    >
+                      <Check size={13} color={theme.textSecondary} />
+                      <Text style={[styles.quickActionText, { color: theme.textSecondary }]}>
+                        Read
+                      </Text>
+                    </Pressable>
+                    <Pressable
+                      onPress={(e) => {
+                        e.stopPropagation()
+                        void Haptics.selectionAsync()
+                        archiveThread(t.id)
+                      }}
+                      accessibilityLabel={`Archive ${t.subject}`}
+                      style={[
+                        styles.quickActionBtn,
+                        { backgroundColor: theme.bgMain, borderColor: theme.borderSubtle }
+                      ]}
+                    >
+                      <Archive size={13} color={theme.textSecondary} />
+                      <Text style={[styles.quickActionText, { color: theme.textSecondary }]}>
+                        Archive
+                      </Text>
+                    </Pressable>
+                  </View>
                 </View>
                 <Text numberOfLines={1} style={[styles.cardSubject, { color: theme.textPrimary }]}>
                   {t.subject}
@@ -315,5 +468,25 @@ const styles = StyleSheet.create({
   },
   badgeText: { fontSize: 11.5, fontWeight: '700' },
   cardSubject: { fontSize: 14, fontWeight: '600', marginTop: 6 },
-  cardSnippet: { fontSize: 13, marginTop: 3, lineHeight: 18 }
+  cardSnippet: { fontSize: 13, marginTop: 3, lineHeight: 18 },
+  timeText: { fontSize: 12, fontVariant: ['tabular-nums'] },
+  toggleMoreBtn: {
+    alignSelf: 'flex-start',
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    borderRadius: 10,
+    borderWidth: 1
+  },
+  toggleMoreText: { fontSize: 12.5, fontWeight: '700' },
+  quickActions: { flexDirection: 'row', alignItems: 'center', gap: 6 },
+  quickActionBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 8,
+    paddingVertical: 5,
+    borderRadius: 8,
+    borderWidth: 1
+  },
+  quickActionText: { fontSize: 11.5, fontWeight: '600' }
 })

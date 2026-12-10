@@ -1,7 +1,6 @@
 import { PermissionsAndroid } from 'react-native'
 import { create } from 'zustand'
 import type {
-  Account,
   AccountIconId,
   AccountRowStyle,
   InboxCategory,
@@ -12,6 +11,7 @@ import {
   DEMO_CALENDAR_EVENTS,
   DEMO_THREADS,
   type MobileCalendarItem,
+  type MobileFolderView,
   type MobileThreadItem
 } from '../data/demoData'
 import {
@@ -34,24 +34,37 @@ import {
   deleteAccountById,
   deleteCalendarEventById,
   deleteCalendarFeedById,
+  deleteDraft,
   enqueueSendEmail,
   enqueueThreadMutation,
   getKvSetting,
   getLatestExternalSenderEmail,
   listAccounts,
   listCalendarFeeds,
+  listDrafts,
   loadCalendarEventsForUi,
+  loadFolderCounts,
   loadSavedPreferences,
   loadThreadsForUi,
+  loadUnreadCountsByAccount,
   openMobileDb,
+  saveDraft,
+  savePreference,
+  setAccountEnabled,
   setKvSetting,
   updateAccountAppearance as dbUpdateAccountAppearance,
   upsertAccount,
   upsertCalendarFeed,
   type StoredAccount,
-  type StoredCalendarFeed
+  type StoredCalendarFeed,
+  type StoredDraft
 } from '../db/mobileDatabase'
-import { createRemoteOrLocalEvent, isPublicHttpsUrl, syncAllCalendars } from '../sync/calendarSync'
+import {
+  createRemoteOrLocalEvent,
+  deleteRemoteOrLocalEvent,
+  isPublicHttpsUrl,
+  syncAllCalendars
+} from '../sync/calendarSync'
 import {
   companionSecretKey,
   planCompanionAccounts,
@@ -101,6 +114,89 @@ export interface ConnectOAuthInput {
   icon: AccountIconId
 }
 
+export type BulkThreadAction =
+  | 'archive'
+  | 'unarchive'
+  | 'trash'
+  | 'read'
+  | 'unread'
+  | 'star'
+  | 'unstar'
+
+export interface SendReplyOptions {
+  inReplyTo?: string
+  references?: string
+  gmailThreadId?: string
+  cc?: string | string[]
+  bcc?: string | string[]
+  sendAfter?: number
+  draftId?: string
+}
+
+export interface SendComposedEmailInput {
+  accountId: string
+  to: string
+  subject: string
+  body: string
+  scheduledLabel?: string
+  inReplyTo?: string
+  references?: string
+  gmailThreadId?: string
+  cc?: string | string[]
+  bcc?: string | string[]
+  sendAfter?: number
+  draftId?: string
+}
+
+function parseRecipientList(input?: string | string[]): string[] | undefined {
+  if (!input) return undefined
+  const raw = Array.isArray(input) ? input : input.split(/[,;\s]+/)
+  const parsed = raw.map((s) => s.trim()).filter((s) => s.includes('@'))
+  return parsed.length > 0 ? parsed : undefined
+}
+
+const EMPTY_FOLDER_COUNTS: Record<MobileFolderView, number> = {
+  inbox: 0,
+  starred: 0,
+  sent: 0,
+  drafts: 0,
+  archive: 0,
+  trash: 0,
+  junk: 0,
+  all: 0
+}
+
+function computeDemoUnreadCounts(threads: MobileThreadItem[]): Record<string, number> {
+  const counts: Record<string, number> = {}
+  for (const t of threads) {
+    if (t.folderRole === 'inbox' && !t.isRead) {
+      counts[t.accountId] = (counts[t.accountId] ?? 0) + 1
+    }
+  }
+  return counts
+}
+
+function computeDemoFolderCounts(
+  threads: MobileThreadItem[],
+  drafts: StoredDraft[],
+  focusAccountId: string | 'all'
+): Record<MobileFolderView, number> {
+  const counts: Record<MobileFolderView, number> = { ...EMPTY_FOLDER_COUNTS }
+  for (const t of threads) {
+    if (focusAccountId !== 'all' && t.accountId !== focusAccountId) continue
+    counts[t.folderRole] += 1
+    if (t.folderRole !== 'trash' && t.folderRole !== 'junk') {
+      counts.all += 1
+      if (t.isStarred) counts.starred += 1
+    }
+  }
+  for (const d of drafts) {
+    if (focusAccountId !== 'all' && d.accountId !== focusAccountId) continue
+    counts.drafts += 1
+  }
+  return counts
+}
+
 interface MobileAppState {
   initialized: boolean
   isDemoMode: boolean
@@ -110,9 +206,15 @@ interface MobileAppState {
   instantNotificationsEnabled: boolean
   smartIntentBarEnabled: boolean
   aiConfig: MobileAiConfig
+  activeFolder: MobileFolderView
   focusAccountId: string | 'all'
   category: InboxCategory
-  accounts: Account[]
+  unreadOnly: boolean
+  unreadCountsByAccount: Record<string, number>
+  folderCounts: Record<MobileFolderView, number>
+  selectedThreadIds: string[]
+  drafts: StoredDraft[]
+  accounts: StoredAccount[]
   threads: MobileThreadItem[]
   calendarEvents: MobileCalendarItem[]
   calendarFeeds: StoredCalendarFeed[]
@@ -130,8 +232,14 @@ interface MobileAppState {
   setInstantNotificationsEnabled: (enabled: boolean) => void
   setSmartIntentBarEnabled: (enabled: boolean) => void
   setAiConfig: (patch: Partial<MobileAiConfig>) => void
+  setActiveFolder: (folder: MobileFolderView) => void
+  setFocusAccount: (id: string | 'all') => void
   selectFocusAccount: (id: string | 'all') => void
   setCategory: (category: InboxCategory) => void
+  setUnreadOnly: (unreadOnly: boolean) => void
+  toggleThreadSelection: (threadId: string) => void
+  clearSelection: () => void
+  selectAllThreads: (ids: string[]) => void
   connectImapAccount: (input: ConnectImapInput) => Promise<void>
   connectOAuthAccount: (input: ConnectOAuthInput) => Promise<void>
   connectCompanionAccounts: (input: {
@@ -143,6 +251,7 @@ interface MobileAppState {
     accountId: string,
     patch: { name?: string; color?: string; icon?: AccountIconId }
   ) => void
+  toggleAccountEnabled: (accountId: string, enabled: boolean) => void
   removeAccount: (accountId: string) => Promise<void>
   createCalendarEvent: (opts: {
     accountId?: string
@@ -153,21 +262,25 @@ interface MobileAppState {
     location?: string
     description?: string
   }) => Promise<void>
-  deleteCalendarEvent: (eventId: string) => void
+  deleteCalendarEvent: (eventId: string) => Promise<void>
   addIcsFeed: (name: string, url: string, color?: string) => Promise<void>
   removeIcsFeed: (feedId: string) => void
   markThreadRead: (threadId: string, isRead: boolean) => void
   toggleStarThread: (threadId: string) => void
   archiveThread: (threadId: string) => void
+  unarchiveThread: (threadId: string) => void
   trashThread: (threadId: string) => void
-  sendReplyWithUndo: (threadId: string, recipientName: string, body: string) => void
-  sendComposedEmailWithUndo: (opts: {
-    accountId: string
-    to: string
-    subject: string
-    body: string
-    scheduledLabel?: string
-  }) => void
+  deleteThreadPermanently: (threadId: string) => void
+  bulkThreadAction: (threadIds: string[], action: BulkThreadAction) => void
+  saveLocalDraft: (draft: Omit<StoredDraft, 'updatedAt'>) => void
+  deleteLocalDraft: (draftId: string) => void
+  sendReplyWithUndo: (
+    threadId: string,
+    recipientName: string,
+    body: string,
+    opts?: SendReplyOptions
+  ) => void
+  sendComposedEmailWithUndo: (opts: SendComposedEmailInput) => void
   showToast: (message: string, onUndo?: () => void, durationMs?: number) => void
   dismissToast: () => void
   triggerUndo: () => void
@@ -282,7 +395,42 @@ export async function checkMailQuietly(opts: {
   }
 }
 
-export const useMobileStore = create<MobileAppState>((set, get) => ({
+export const useMobileStore = create<MobileAppState>((set, get) => {
+  const refreshCounts = (): void => {
+    const state = get()
+    if (state.isDemoMode) {
+      set({
+        unreadCountsByAccount: computeDemoUnreadCounts(state.threads),
+        folderCounts: computeDemoFolderCounts(state.threads, state.drafts, state.focusAccountId)
+      })
+      return
+    }
+    try {
+      set({
+        unreadCountsByAccount: loadUnreadCountsByAccount(),
+        folderCounts: loadFolderCounts(
+          state.focusAccountId === 'all' ? null : state.focusAccountId
+        )
+      })
+    } catch {
+      // Ignore DB count refresh errors
+    }
+  }
+
+  const flushQueueWithErrorToast = (accountId: string): void => {
+    void flushAccountQueue(accountId)
+      .then((result) => {
+        if (result.errors.length > 0) {
+          get().showToast(`Action failed: ${result.errors[0]}`, undefined, 4500)
+        }
+      })
+      .catch((err) => {
+        const msg = err instanceof Error ? err.message : String(err)
+        get().showToast(`Action failed: ${msg}`, undefined, 4500)
+      })
+  }
+
+  return {
   initialized: false,
   isDemoMode: false,
   themeId: 'dark',
@@ -291,8 +439,14 @@ export const useMobileStore = create<MobileAppState>((set, get) => ({
   instantNotificationsEnabled: false,
   smartIntentBarEnabled: true,
   aiConfig: DEFAULT_AI_CONFIG,
+  activeFolder: 'inbox',
   focusAccountId: 'all',
   category: 'all',
+  unreadOnly: false,
+  unreadCountsByAccount: {},
+  folderCounts: { ...EMPTY_FOLDER_COUNTS },
+  selectedThreadIds: [],
+  drafts: [],
   accounts: [],
   threads: [],
   calendarEvents: [],
@@ -320,9 +474,16 @@ export const useMobileStore = create<MobileAppState>((set, get) => ({
       }
       const storedAccounts = listAccounts()
       const feeds = listCalendarFeeds()
+      const storedDrafts = listDrafts()
       if (storedAccounts.length > 0) {
+        const restoredFocus: string | 'all' =
+          prefs.focusAccountId && storedAccounts.some((a) => a.id === prefs.focusAccountId)
+            ? prefs.focusAccountId
+            : 'all'
         const storedThreads = loadThreadsForUi(storedAccounts)
         const storedEvents = loadCalendarEventsForUi(storedAccounts)
+        const unreadCountsByAccount = loadUnreadCountsByAccount()
+        const folderCounts = loadFolderCounts(restoredFocus === 'all' ? null : restoredFocus)
         syncWorkManagerSchedule(bgEnabled, storedAccounts)
         void setInstantNotifications(instantEnabled)
         set({
@@ -334,6 +495,14 @@ export const useMobileStore = create<MobileAppState>((set, get) => ({
           instantNotificationsEnabled: instantEnabled,
           smartIntentBarEnabled: smartEnabled,
           aiConfig,
+          activeFolder: prefs.activeFolder,
+          focusAccountId: restoredFocus,
+          category: prefs.category,
+          unreadOnly: prefs.unreadOnly,
+          unreadCountsByAccount,
+          folderCounts,
+          selectedThreadIds: [],
+          drafts: storedDrafts,
           accounts: storedAccounts,
           threads: storedThreads,
           calendarEvents: storedEvents,
@@ -357,8 +526,17 @@ export const useMobileStore = create<MobileAppState>((set, get) => ({
           themeId: prefs.themeId,
           rowStyle: prefs.rowStyle,
           backgroundSyncEnabled: bgEnabled,
+          instantNotificationsEnabled: instantEnabled,
           smartIntentBarEnabled: smartEnabled,
           aiConfig,
+          activeFolder: prefs.activeFolder,
+          focusAccountId: 'all',
+          category: prefs.category,
+          unreadOnly: prefs.unreadOnly,
+          unreadCountsByAccount: {},
+          folderCounts: { ...EMPTY_FOLDER_COUNTS },
+          selectedThreadIds: [],
+          drafts: storedDrafts,
           accounts: [],
           threads: [],
           calendarEvents: [],
@@ -374,9 +552,15 @@ export const useMobileStore = create<MobileAppState>((set, get) => ({
   enterDemoMode: () => {
     set({
       isDemoMode: true,
+      activeFolder: 'inbox',
       focusAccountId: 'all',
+      unreadOnly: false,
+      selectedThreadIds: [],
+      drafts: [],
       accounts: DEMO_ACCOUNTS,
       threads: DEMO_THREADS,
+      unreadCountsByAccount: computeDemoUnreadCounts(DEMO_THREADS),
+      folderCounts: computeDemoFolderCounts(DEMO_THREADS, [], 'all'),
       calendarEvents: DEMO_CALENDAR_EVENTS
     })
   },
@@ -384,7 +568,13 @@ export const useMobileStore = create<MobileAppState>((set, get) => ({
   exitDemoMode: () => {
     set({
       isDemoMode: false,
+      activeFolder: 'inbox',
       focusAccountId: 'all',
+      unreadOnly: false,
+      selectedThreadIds: [],
+      drafts: [],
+      unreadCountsByAccount: {},
+      folderCounts: { ...EMPTY_FOLDER_COUNTS },
       accounts: [],
       threads: [],
       calendarEvents: []
@@ -394,18 +584,25 @@ export const useMobileStore = create<MobileAppState>((set, get) => ({
   reloadThreadsFromDb: () => {
     try {
       const storedAccounts = listAccounts()
+      const storedDrafts = listDrafts()
       if (storedAccounts.length > 0) {
         const storedThreads = loadThreadsForUi(storedAccounts)
-        set((state) => ({
+        const currentFocus = get().focusAccountId
+        const nextFocus =
+          currentFocus === 'all' || storedAccounts.some((a) => a.id === currentFocus)
+            ? currentFocus
+            : 'all'
+        const unreadCountsByAccount = loadUnreadCountsByAccount()
+        const folderCounts = loadFolderCounts(nextFocus === 'all' ? null : nextFocus)
+        set({
           isDemoMode: false,
           accounts: storedAccounts,
           threads: storedThreads,
-          focusAccountId:
-            state.focusAccountId === 'all' ||
-            storedAccounts.some((a) => a.id === state.focusAccountId)
-              ? state.focusAccountId
-              : 'all'
-        }))
+          unreadCountsByAccount,
+          folderCounts,
+          drafts: storedDrafts,
+          focusAccountId: nextFocus
+        })
       }
     } catch {
       // Ignore DB reload errors
@@ -416,27 +613,38 @@ export const useMobileStore = create<MobileAppState>((set, get) => ({
     try {
       const storedAccounts = listAccounts()
       const feeds = listCalendarFeeds()
+      const storedDrafts = listDrafts()
       if (storedAccounts.length > 0) {
         const storedThreads = loadThreadsForUi(storedAccounts)
         const storedEvents = loadCalendarEventsForUi(storedAccounts)
+        const currentFocus = get().focusAccountId
+        const nextFocus =
+          currentFocus === 'all' || storedAccounts.some((a) => a.id === currentFocus)
+            ? currentFocus
+            : 'all'
+        const unreadCountsByAccount = loadUnreadCountsByAccount()
+        const folderCounts = loadFolderCounts(nextFocus === 'all' ? null : nextFocus)
         syncWorkManagerSchedule(get().backgroundSyncEnabled, storedAccounts)
-        set((state) => ({
+        set({
           isDemoMode: false,
           accounts: storedAccounts,
           threads: storedThreads,
+          unreadCountsByAccount,
+          folderCounts,
+          drafts: storedDrafts,
           calendarEvents: storedEvents,
           calendarFeeds: feeds,
-          focusAccountId:
-            state.focusAccountId === 'all' ||
-            storedAccounts.some((a) => a.id === state.focusAccountId)
-              ? state.focusAccountId
-              : 'all'
-        }))
+          focusAccountId: nextFocus
+        })
       } else {
         syncWorkManagerSchedule(false, [])
         set({
           isDemoMode: false,
           focusAccountId: 'all',
+          selectedThreadIds: [],
+          unreadCountsByAccount: {},
+          folderCounts: { ...EMPTY_FOLDER_COUNTS },
+          drafts: storedDrafts,
           accounts: [],
           threads: [],
           calendarEvents: [],
@@ -522,10 +730,35 @@ export const useMobileStore = create<MobileAppState>((set, get) => ({
     get().showToast(`Added "${opts.title}"`, undefined, 2200)
   },
 
-  deleteCalendarEvent: (eventId) => {
-    deleteCalendarEventById(eventId)
-    get().reloadFromDb()
-    get().showToast('Event deleted', undefined, 2000)
+  deleteCalendarEvent: async (eventId) => {
+    if (get().isDemoMode) {
+      set((state) => ({
+        calendarEvents: state.calendarEvents.filter((e) => e.id !== eventId)
+      }))
+      get().showToast('Event deleted', undefined, 2000)
+      return
+    }
+    const existing = get().calendarEvents.find((e) => e.id === eventId)
+    if (!existing) {
+      deleteCalendarEventById(eventId)
+      get().reloadFromDb()
+      get().showToast('Event deleted', undefined, 2000)
+      return
+    }
+    const storedAccounts = listAccounts()
+    const account = storedAccounts.find((a) => a.id === existing.accountId)
+    set((state) => ({
+      calendarEvents: state.calendarEvents.filter((e) => e.id !== eventId)
+    }))
+    try {
+      await deleteRemoteOrLocalEvent(account, existing)
+      set({ calendarEvents: loadCalendarEventsForUi(listAccounts()) })
+      get().showToast('Event deleted', undefined, 2000)
+    } catch (err) {
+      set({ calendarEvents: loadCalendarEventsForUi(listAccounts()) })
+      const msg = err instanceof Error ? err.message : String(err)
+      get().showToast(`Could not delete event: ${msg}`, undefined, 3800)
+    }
   },
 
   addIcsFeed: async (name, url, color = '#3B82F6') => {
@@ -551,12 +784,60 @@ export const useMobileStore = create<MobileAppState>((set, get) => ({
     get().showToast('Calendar feed removed', undefined, 2000)
   },
 
-  selectFocusAccount: (id) =>
+  setActiveFolder: (activeFolder) => {
+    set({ activeFolder, selectedThreadIds: [] })
+    try {
+      if (!get().isDemoMode) savePreference('activeFolder', activeFolder)
+    } catch {
+      // Ignore persistence error
+    }
+    refreshCounts()
+  },
+
+  setFocusAccount: (id) => {
+    set({ focusAccountId: id, selectedThreadIds: [] })
+    try {
+      if (!get().isDemoMode) savePreference('focusAccountId', id === 'all' ? null : id)
+    } catch {
+      // Ignore persistence error
+    }
+    refreshCounts()
+  },
+
+  selectFocusAccount: (id) => {
+    const prev = get().focusAccountId
+    const next = prev === id && id !== 'all' ? 'all' : id
+    get().setFocusAccount(next)
+  },
+
+  setCategory: (category) => {
+    set({ category })
+    try {
+      if (!get().isDemoMode) savePreference('category', category)
+    } catch {
+      // Ignore persistence error
+    }
+  },
+
+  setUnreadOnly: (unreadOnly) => {
+    set({ unreadOnly })
+    try {
+      if (!get().isDemoMode) savePreference('unreadOnly', unreadOnly)
+    } catch {
+      // Ignore persistence error
+    }
+  },
+
+  toggleThreadSelection: (threadId) =>
     set((state) => ({
-      focusAccountId: state.focusAccountId === id && id !== 'all' ? 'all' : id
+      selectedThreadIds: state.selectedThreadIds.includes(threadId)
+        ? state.selectedThreadIds.filter((id) => id !== threadId)
+        : [...state.selectedThreadIds, threadId]
     })),
 
-  setCategory: (category) => set({ category }),
+  clearSelection: () => set({ selectedThreadIds: [] }),
+
+  selectAllThreads: (ids) => set({ selectedThreadIds: Array.from(new Set(ids)) }),
 
   connectImapAccount: async (input) => {
     const email = input.email.trim().toLowerCase()
@@ -734,6 +1015,21 @@ export const useMobileStore = create<MobileAppState>((set, get) => ({
     get().reloadFromDb()
   },
 
+  toggleAccountEnabled: (accountId, enabled) => {
+    if (get().isDemoMode) {
+      set((state) => ({
+        accounts: state.accounts.map((a) =>
+          a.id === accountId ? { ...a, isEnabled: enabled } : a
+        )
+      }))
+      return
+    }
+    setAccountEnabled(accountId, enabled)
+    const updatedAccounts = listAccounts()
+    syncWorkManagerSchedule(get().backgroundSyncEnabled, updatedAccounts)
+    set({ accounts: updatedAccounts })
+  },
+
   removeAccount: async (accountId) => {
     try {
       await deleteSecret(secretKeyForAccount(accountId))
@@ -761,9 +1057,10 @@ export const useMobileStore = create<MobileAppState>((set, get) => ({
       })
       // Flush only this account's queue quietly — never trigger a full multi-account sync
       scheduleBackgroundFlush(`read:${threadId}`, 300, () => {
-        void flushAccountQueue(prev.accountId)
+        flushQueueWithErrorToast(prev.accountId)
       })
     }
+    refreshCounts()
   },
 
   toggleStarThread: (threadId) => {
@@ -782,9 +1079,10 @@ export const useMobileStore = create<MobileAppState>((set, get) => ({
         action: nextStarred ? 'star' : 'unstar'
       })
       scheduleBackgroundFlush(`star:${threadId}`, 300, () => {
-        void flushAccountQueue(prev.accountId)
+        flushQueueWithErrorToast(prev.accountId)
       })
     }
+    refreshCounts()
   },
 
   archiveThread: (threadId) => {
@@ -794,7 +1092,8 @@ export const useMobileStore = create<MobileAppState>((set, get) => ({
     set((state) => ({
       threads: state.threads.map((t) =>
         t.id === threadId ? { ...t, folderRole: 'archive' } : t
-      )
+      ),
+      selectedThreadIds: state.selectedThreadIds.filter((id) => id !== threadId)
     }))
 
     let queueId: string | null = null
@@ -805,6 +1104,7 @@ export const useMobileStore = create<MobileAppState>((set, get) => ({
         action: 'archive'
       })
     }
+    refreshCounts()
 
     // Showing the new toast immediately flushes any previous superseded undo action
     get().showToast(
@@ -819,6 +1119,7 @@ export const useMobileStore = create<MobileAppState>((set, get) => ({
             t.id === threadId ? { ...t, folderRole: prevRole } : t
           )
         }))
+        refreshCounts()
       },
       UNDO_TRIAGE_MS
     )
@@ -827,7 +1128,54 @@ export const useMobileStore = create<MobileAppState>((set, get) => ({
       const flushKey = `mut:${queueId}`
       activeUndoFlushKey = flushKey
       scheduleBackgroundFlush(flushKey, UNDO_TRIAGE_MS + 100, () => {
-        void flushAccountQueue(prev.accountId)
+        flushQueueWithErrorToast(prev.accountId)
+      })
+    }
+  },
+
+  unarchiveThread: (threadId) => {
+    const prev = get().threads.find((t) => t.id === threadId)
+    if (!prev) return
+    const prevRole = prev.folderRole
+    set((state) => ({
+      threads: state.threads.map((t) =>
+        t.id === threadId ? { ...t, folderRole: 'inbox' } : t
+      ),
+      selectedThreadIds: state.selectedThreadIds.filter((id) => id !== threadId)
+    }))
+
+    let queueId: string | null = null
+    if (!get().isDemoMode) {
+      queueId = enqueueThreadMutation({
+        accountId: prev.accountId,
+        threadId,
+        action: 'unarchive'
+      })
+    }
+    refreshCounts()
+
+    get().showToast(
+      'Moved to Inbox',
+      () => {
+        if (queueId) {
+          cancelBackgroundFlush(`mut:${queueId}`)
+          cancelQueuedMutation(queueId, threadId, { folderRole: prevRole })
+        }
+        set((state) => ({
+          threads: state.threads.map((t) =>
+            t.id === threadId ? { ...t, folderRole: prevRole } : t
+          )
+        }))
+        refreshCounts()
+      },
+      UNDO_TRIAGE_MS
+    )
+
+    if (queueId) {
+      const flushKey = `mut:${queueId}`
+      activeUndoFlushKey = flushKey
+      scheduleBackgroundFlush(flushKey, UNDO_TRIAGE_MS + 100, () => {
+        flushQueueWithErrorToast(prev.accountId)
       })
     }
   },
@@ -837,7 +1185,8 @@ export const useMobileStore = create<MobileAppState>((set, get) => ({
     if (!prev) return
     const prevRole = prev.folderRole
     set((state) => ({
-      threads: state.threads.map((t) => (t.id === threadId ? { ...t, folderRole: 'trash' } : t))
+      threads: state.threads.map((t) => (t.id === threadId ? { ...t, folderRole: 'trash' } : t)),
+      selectedThreadIds: state.selectedThreadIds.filter((id) => id !== threadId)
     }))
 
     let queueId: string | null = null
@@ -848,6 +1197,7 @@ export const useMobileStore = create<MobileAppState>((set, get) => ({
         action: 'trash'
       })
     }
+    refreshCounts()
 
     get().showToast(
       'Moved to Trash',
@@ -861,6 +1211,7 @@ export const useMobileStore = create<MobileAppState>((set, get) => ({
             t.id === threadId ? { ...t, folderRole: prevRole } : t
           )
         }))
+        refreshCounts()
       },
       UNDO_TRIAGE_MS
     )
@@ -869,12 +1220,153 @@ export const useMobileStore = create<MobileAppState>((set, get) => ({
       const flushKey = `mut:${queueId}`
       activeUndoFlushKey = flushKey
       scheduleBackgroundFlush(flushKey, UNDO_TRIAGE_MS + 100, () => {
-        void flushAccountQueue(prev.accountId)
+        flushQueueWithErrorToast(prev.accountId)
       })
     }
   },
 
-  sendReplyWithUndo: (threadId, recipientName, body) => {
+  deleteThreadPermanently: (threadId) => {
+    const prev = get().threads.find((t) => t.id === threadId)
+    if (!prev) return
+    // Security boundary: permanent deletion is only allowed from Trash
+    if (prev.folderRole !== 'trash') return
+
+    set((state) => ({
+      threads: state.threads.filter((t) => t.id !== threadId),
+      selectedThreadIds: state.selectedThreadIds.filter((id) => id !== threadId)
+    }))
+
+    if (!get().isDemoMode) {
+      enqueueThreadMutation({
+        accountId: prev.accountId,
+        threadId,
+        action: 'delete'
+      })
+      flushQueueWithErrorToast(prev.accountId)
+    }
+    refreshCounts()
+    get().showToast('Deleted permanently', undefined, 2400)
+  },
+
+  bulkThreadAction: (threadIds, action) => {
+    const idSet = new Set(threadIds)
+    const targets = get().threads.filter((t) => idSet.has(t.id))
+    if (targets.length === 0) return
+
+    const prevMap = new Map(
+      targets.map((t) => [
+        t.id,
+        { folderRole: t.folderRole, isRead: t.isRead, isStarred: t.isStarred }
+      ])
+    )
+
+    set((state) => ({
+      selectedThreadIds: [],
+      threads: state.threads.map((t) => {
+        if (!idSet.has(t.id)) return t
+        if (action === 'archive') return { ...t, folderRole: 'archive' }
+        if (action === 'unarchive') return { ...t, folderRole: 'inbox' }
+        if (action === 'trash') return { ...t, folderRole: 'trash' }
+        if (action === 'read') return { ...t, isRead: true }
+        if (action === 'unread') return { ...t, isRead: false }
+        if (action === 'star') return { ...t, isStarred: true }
+        return { ...t, isStarred: false }
+      })
+    }))
+
+    const queued: Array<{ queueId: string; threadId: string; accountId: string }> = []
+    const affectedAccounts = new Set<string>()
+    if (!get().isDemoMode) {
+      for (const t of targets) {
+        const queueId = enqueueThreadMutation({
+          accountId: t.accountId,
+          threadId: t.id,
+          action
+        })
+        queued.push({ queueId, threadId: t.id, accountId: t.accountId })
+        affectedAccounts.add(t.accountId)
+      }
+    }
+    refreshCounts()
+
+    const n = targets.length
+    const noun = n === 1 ? 'conversation' : 'conversations'
+    const message =
+      action === 'archive'
+        ? `Archived ${n} ${noun}`
+        : action === 'unarchive'
+          ? `Moved ${n} ${noun} to Inbox`
+          : action === 'trash'
+            ? `Moved ${n} ${noun} to Trash`
+            : action === 'read'
+              ? `Marked ${n} ${noun} as read`
+              : action === 'unread'
+                ? `Marked ${n} ${noun} as unread`
+                : action === 'star'
+                  ? `Starred ${n} ${noun}`
+                  : `Removed star from ${n} ${noun}`
+
+    const bulkKey = `bulk-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
+
+    get().showToast(
+      message,
+      () => {
+        cancelBackgroundFlush(bulkKey)
+        for (const item of queued) {
+          const restore = prevMap.get(item.threadId)
+          if (restore) {
+            cancelQueuedMutation(item.queueId, item.threadId, restore)
+          }
+        }
+        set((state) => ({
+          threads: state.threads.map((t) => {
+            const restore = prevMap.get(t.id)
+            return restore ? { ...t, ...restore } : t
+          })
+        }))
+        refreshCounts()
+      },
+      UNDO_TRIAGE_MS
+    )
+
+    if (affectedAccounts.size > 0) {
+      activeUndoFlushKey = bulkKey
+      scheduleBackgroundFlush(bulkKey, UNDO_TRIAGE_MS + 100, () => {
+        for (const accId of affectedAccounts) {
+          flushQueueWithErrorToast(accId)
+        }
+      })
+    }
+  },
+
+  saveLocalDraft: (draft) => {
+    if (get().isDemoMode) {
+      const saved: StoredDraft = { ...draft, updatedAt: Date.now() }
+      set((state) => ({
+        drafts: [saved, ...state.drafts.filter((d) => d.id !== draft.id)]
+      }))
+      refreshCounts()
+      return
+    }
+    saveDraft(draft)
+    set({ drafts: listDrafts() })
+    refreshCounts()
+  },
+
+  deleteLocalDraft: (draftId) => {
+    if (get().isDemoMode) {
+      set((state) => ({
+        drafts: state.drafts.filter((d) => d.id !== draftId)
+      }))
+      refreshCounts()
+      return
+    }
+    deleteDraft(draftId)
+    set({ drafts: listDrafts() })
+    refreshCounts()
+  },
+
+  sendReplyWithUndo: (threadId, recipientName, body, opts) => {
     const prev = get().threads.find((t) => t.id === threadId)
     const trimmed = body.trim()
     if (!prev || !trimmed) return
@@ -886,69 +1378,96 @@ export const useMobileStore = create<MobileAppState>((set, get) => ({
       [...prev.messages].reverse().find((m) => !m.isSelf)?.fromEmail ||
       (!get().isDemoMode ? getLatestExternalSenderEmail(prev.id) : null) ||
       prev.latestFrom.email
+    const isScheduled = typeof opts?.sendAfter === 'number' && opts.sendAfter > Date.now()
 
-    set((state) => ({
-      threads: state.threads.map((t) =>
-        t.id === threadId
-          ? {
-              ...t,
-              isRead: true,
-              isReplied: true,
-              messageCount: t.messageCount + 1,
-              snippet: `You: ${trimmed.replace(/\s+/g, ' ').slice(0, 90)}`,
-              timeLabel: 'Just now',
-              aiDrafts: undefined,
-              messages: [
-                ...t.messages,
-                {
-                  id: newMsgId,
-                  fromName,
-                  fromEmail: t.accountEmail,
-                  initials: fromName.slice(0, 2).toUpperCase(),
-                  toLabel: `to ${recipientName}`,
-                  timeLabel: 'Just now',
-                  dateLabel: 'Today',
-                  snippet: trimmed.slice(0, 80),
-                  body: trimmed,
-                  isSelf: true
-                }
-              ]
-            }
-          : t
-      )
-    }))
-
-    const sendKey = `send-reply-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
-    if (!get().isDemoMode) {
-      // Independent per-send timer so rapid-fire sends never cancel each other
-      scheduleBackgroundFlush(sendKey, 4500, () => {
-        enqueueSendEmail({
-          accountId: prev.accountId,
-          // The sender of the newest message on screen, not whoever the thread summary names
-          to: [recipientEmail],
-          subject: prev.subject.toLowerCase().startsWith('re:')
-            ? prev.subject
-            : `Re: ${prev.subject}`,
-          bodyText: trimmed,
-          threadId: prev.id
-        })
-        void flushAccountQueue(prev.accountId)
-      })
+    if (!isScheduled) {
+      set((state) => ({
+        threads: state.threads.map((t) =>
+          t.id === threadId
+            ? {
+                ...t,
+                isRead: true,
+                isReplied: true,
+                messageCount: t.messageCount + 1,
+                snippet: `You: ${trimmed.replace(/\s+/g, ' ').slice(0, 90)}`,
+                timeLabel: 'Just now',
+                aiDrafts: undefined,
+                messages: [
+                  ...t.messages,
+                  {
+                    id: newMsgId,
+                    fromName,
+                    fromEmail: t.accountEmail,
+                    initials: fromName.slice(0, 2).toUpperCase(),
+                    toLabel: `to ${recipientName}`,
+                    timeLabel: 'Just now',
+                    dateLabel: 'Today',
+                    snippet: trimmed.slice(0, 80),
+                    body: trimmed,
+                    isSelf: true
+                  }
+                ]
+              }
+            : t
+        )
+      }))
     }
 
+    const sendKey = `send-reply-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
+    // Independent per-send timer so rapid-fire sends never cancel each other
+    scheduleBackgroundFlush(sendKey, 4500, () => {
+      if (opts?.draftId) {
+        get().deleteLocalDraft(opts.draftId)
+      }
+      if (get().isDemoMode) return
+      enqueueSendEmail({
+        accountId: prev.accountId,
+        // The sender of the newest message on screen, not whoever the thread summary names
+        to: [recipientEmail],
+        cc: parseRecipientList(opts?.cc),
+        bcc: parseRecipientList(opts?.bcc),
+        subject: prev.subject.toLowerCase().startsWith('re:')
+          ? prev.subject
+          : `Re: ${prev.subject}`,
+        bodyText: trimmed,
+        inReplyTo: opts?.inReplyTo,
+        references: opts?.references,
+        threadId: opts?.gmailThreadId ? `${prev.accountId}::${opts.gmailThreadId}` : prev.id,
+        sendAfter: opts?.sendAfter
+      })
+      if (!isScheduled) {
+        flushQueueWithErrorToast(prev.accountId)
+      }
+    })
+
     get().showToast(
-      `Sending reply to ${recipientName}…`,
+      isScheduled ? `Scheduled reply to ${recipientName}` : `Sending reply to ${recipientName}…`,
       () => {
         cancelBackgroundFlush(sendKey)
-        set((state) => ({
-          threads: state.threads.map((t) => (t.id === threadId ? snapshot : t))
-        }))
+        if (!isScheduled) {
+          set((state) => ({
+            threads: state.threads.map((t) => (t.id === threadId ? snapshot : t))
+          }))
+        }
       },
       4500
     )
   },
 
-  sendComposedEmailWithUndo: ({ accountId, to, subject, body, scheduledLabel }) => {
+  sendComposedEmailWithUndo: ({
+    accountId,
+    to,
+    subject,
+    body,
+    scheduledLabel,
+    inReplyTo,
+    references,
+    gmailThreadId,
+    cc,
+    bcc,
+    sendAfter,
+    draftId
+  }) => {
     const label = scheduledLabel
       ? `Scheduled for ${scheduledLabel}`
       : `Sending to ${to || 'recipient'}…`
@@ -958,18 +1477,29 @@ export const useMobileStore = create<MobileAppState>((set, get) => ({
       .split(/[,;\s]+/)
       .map((s) => s.trim())
       .filter((s) => s.includes('@'))
+    const isScheduled = typeof sendAfter === 'number' && sendAfter > Date.now()
 
-    if (!get().isDemoMode && !scheduledLabel && recipients.length > 0) {
-      scheduleBackgroundFlush(sendKey, 4500, () => {
-        enqueueSendEmail({
-          accountId,
-          to: recipients,
-          subject: subject || '(No subject)',
-          bodyText: body
-        })
-        void flushAccountQueue(accountId)
+    scheduleBackgroundFlush(sendKey, 4500, () => {
+      if (draftId) {
+        get().deleteLocalDraft(draftId)
+      }
+      if (get().isDemoMode || recipients.length === 0) return
+      enqueueSendEmail({
+        accountId,
+        to: recipients,
+        cc: parseRecipientList(cc),
+        bcc: parseRecipientList(bcc),
+        subject: subject || '(No subject)',
+        bodyText: body,
+        inReplyTo,
+        references,
+        threadId: gmailThreadId ? `${accountId}::${gmailThreadId}` : undefined,
+        sendAfter
       })
-    }
+      if (!isScheduled) {
+        flushQueueWithErrorToast(accountId)
+      }
+    })
 
     get().showToast(
       label,
@@ -1044,4 +1574,4 @@ export const useMobileStore = create<MobileAppState>((set, get) => ({
       set({ isSyncing: false })
     }
   }
-}))
+}})

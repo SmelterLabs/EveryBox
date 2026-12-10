@@ -33,7 +33,7 @@ interface MobileIntentSlotBarProps {
   }) => void
 }
 
-const PILL_COLORS: Record<
+const DARK_PILL_COLORS: Record<
   IntentPillColor,
   { bg: string; border: string; text: string }
 > = {
@@ -41,6 +41,16 @@ const PILL_COLORS: Record<
   green: { bg: 'rgba(45, 212, 191, 0.15)', border: 'rgba(45, 212, 191, 0.48)', text: '#2DD4BF' },
   purple: { bg: 'rgba(168, 85, 247, 0.16)', border: 'rgba(192, 132, 252, 0.48)', text: '#C084FC' },
   amber: { bg: 'rgba(245, 158, 11, 0.15)', border: 'rgba(251, 191, 36, 0.48)', text: '#F59E0B' }
+}
+
+const LIGHT_PILL_COLORS: Record<
+  IntentPillColor,
+  { bg: string; border: string; text: string }
+> = {
+  blue: { bg: 'rgba(37, 99, 235, 0.11)', border: 'rgba(37, 99, 235, 0.36)', text: '#1D4ED8' },
+  green: { bg: 'rgba(15, 118, 110, 0.11)', border: 'rgba(15, 118, 110, 0.36)', text: '#0F766E' },
+  purple: { bg: 'rgba(126, 34, 206, 0.10)', border: 'rgba(126, 34, 206, 0.34)', text: '#6B21A8' },
+  amber: { bg: 'rgba(180, 83, 9, 0.11)', border: 'rgba(180, 83, 9, 0.36)', text: '#92400E' }
 }
 
 function formatPreviewDate(ms: number): string {
@@ -61,6 +71,8 @@ export const IntentSlotBar: React.FC<MobileIntentSlotBarProps> = ({
   const { width } = useWindowDimensions()
   const isTablet = width >= 700
   const theme = getThemeTokens(themeId)
+  const pillColors = theme.isDark ? DARK_PILL_COLORS : LIGHT_PILL_COLORS
+  const countBadgeBg = theme.isDark ? 'rgba(0,0,0,0.22)' : 'rgba(15,23,42,0.08)'
 
   const [expanded, setExpanded] = useState(true)
   const [activeSlot, setActiveSlot] = useState<IntentSlotKind>('target')
@@ -135,7 +147,7 @@ export const IntentSlotBar: React.FC<MobileIntentSlotBarProps> = ({
     onClear: () => void
   ) => {
     const active = activeSlot === slot
-    const pal = color ? PILL_COLORS[color] : null
+    const pal = color ? pillColors[color] : null
     return (
       <Pressable
         onPress={() => {
@@ -252,7 +264,7 @@ export const IntentSlotBar: React.FC<MobileIntentSlotBarProps> = ({
             >
               {activeSlot === 'target' &&
                 filteredTargets.map((opt) => {
-                  const pal = PILL_COLORS[opt.color]
+                  const pal = pillColors[opt.color]
                   const count = matchIntentThreads(inboxThreads, opt, filter).length
                   return (
                     <Pressable
@@ -269,7 +281,7 @@ export const IntentSlotBar: React.FC<MobileIntentSlotBarProps> = ({
                       ]}
                     >
                       <Text style={[styles.pillText, { color: pal.text }]}>{opt.label}</Text>
-                      <View style={styles.countBadge}>
+                      <View style={[styles.countBadge, { backgroundColor: countBadgeBg }]}>
                         <Text style={[styles.countText, { color: pal.text }]}>{count}</Text>
                       </View>
                     </Pressable>
@@ -278,7 +290,7 @@ export const IntentSlotBar: React.FC<MobileIntentSlotBarProps> = ({
 
               {activeSlot === 'filter' &&
                 filteredFilters.map((opt) => {
-                  const pal = PILL_COLORS[opt.color]
+                  const pal = pillColors[opt.color]
                   return (
                     <Pressable
                       key={opt.id}
@@ -300,7 +312,7 @@ export const IntentSlotBar: React.FC<MobileIntentSlotBarProps> = ({
 
               {activeSlot === 'action' &&
                 filteredActions.map((opt) => {
-                  const pal = PILL_COLORS[opt.color]
+                  const pal = pillColors[opt.color]
                   return (
                     <Pressable
                       key={opt.id}
@@ -396,7 +408,7 @@ export const IntentSlotBar: React.FC<MobileIntentSlotBarProps> = ({
                   { backgroundColor: theme.accentBtn, opacity: isReady ? 1 : 0.4 }
                 ]}
               >
-                <Text style={styles.runBtnText}>
+                <Text style={[styles.runBtnText, { color: theme.onPrimary }]}>
                   {action ? `${action.label} (${matched.length})` : 'Run'}
                 </Text>
               </Pressable>
@@ -412,8 +424,8 @@ export const IntentSlotBar: React.FC<MobileIntentSlotBarProps> = ({
                   style={[
                     styles.previewRow,
                     {
-                      backgroundColor: action ? PILL_COLORS.green.bg : PILL_COLORS.blue.bg,
-                      borderColor: action ? PILL_COLORS.green.border : PILL_COLORS.blue.border
+                      backgroundColor: action ? pillColors.green.bg : pillColors.blue.bg,
+                      borderColor: action ? pillColors.green.border : pillColors.blue.border
                     }
                   ]}
                 >
@@ -428,7 +440,7 @@ export const IntentSlotBar: React.FC<MobileIntentSlotBarProps> = ({
                   <Text style={[styles.previewDate, { color: theme.textMuted }]}>
                     {formatPreviewDate(t.lastMessageAt)}
                   </Text>
-                  <Text style={[styles.previewTag, { color: action ? PILL_COLORS.green.text : theme.textSecondary }]}>
+                  <Text style={[styles.previewTag, { color: action ? pillColors.green.text : theme.textSecondary }]}>
                     {action ? outcomeLabel : 'Inbox'}
                   </Text>
                 </View>
@@ -527,8 +539,7 @@ const styles = StyleSheet.create({
   countBadge: {
     paddingHorizontal: 5,
     paddingVertical: 1,
-    borderRadius: 999,
-    backgroundColor: 'rgba(0,0,0,0.18)'
+    borderRadius: 999
   },
   countText: {
     fontSize: 10,
@@ -585,7 +596,6 @@ const styles = StyleSheet.create({
     paddingVertical: 6
   },
   runBtnText: {
-    color: '#ffffff',
     fontSize: 12,
     fontWeight: '700'
   },

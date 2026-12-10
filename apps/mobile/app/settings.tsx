@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react'
 import {
   ActivityIndicator,
+  Alert,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -27,10 +28,12 @@ import {
   Trash2
 } from 'lucide-react-native'
 import {
+  COLOR_SWATCHES,
   EVERYBOX_THEMES,
   getThemeTokens,
   MAIL_PROVIDER_PRESETS,
   THEME_IDS,
+  type Account,
   type AccountIconId,
   type AccountRowStyle,
   type ThemeId
@@ -48,20 +51,39 @@ import { DEFAULT_GOOGLE_ANDROID_CLIENT_ID } from '../src/sync/oauthClients'
 import { useMobileStore } from '../src/store/useMobileStore'
 import { AccountBadge, AccountIconGlyph } from '../src/components/AccountBadge'
 
-const ACCOUNT_COLORS = [
-  '#3B82F6',
-  '#34C77B',
-  '#E87A48',
-  '#A855F7',
-  '#EC4899',
-  '#14B8A6',
-  '#F59E0B',
-  '#EF4444',
-  '#6366F1',
-  '#2DD4BF',
-  '#F5B841',
-  '#94A3B8'
-]
+function getSwatchCheckColor(hex: string): string {
+  const clean = hex.replace('#', '').trim()
+  if (clean.length !== 6) return '#ffffff'
+  const toLinear = (channel: number) => {
+    const s = channel / 255
+    return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4)
+  }
+  const r = Number.parseInt(clean.slice(0, 2), 16)
+  const g = Number.parseInt(clean.slice(2, 4), 16)
+  const b = Number.parseInt(clean.slice(4, 6), 16)
+  if (!Number.isFinite(r) || !Number.isFinite(g) || !Number.isFinite(b)) return '#ffffff'
+  const luminance = 0.2126 * toLinear(r) + 0.7152 * toLinear(g) + 0.0722 * toLinear(b)
+  return luminance > 0.35 ? '#0b1220' : '#ffffff'
+}
+
+function formatAccountSyncStatus(
+  syncStatus: Account['syncStatus'],
+  lastSyncAt?: number,
+  isEnabled?: boolean
+): string {
+  if (isEnabled === false) return 'Paused'
+  if (syncStatus === 'syncing') return 'Syncing…'
+  if (syncStatus === 'error') return 'Sync error'
+  if (!lastSyncAt) return 'Not synced yet'
+  const diffMs = Math.max(0, Date.now() - lastSyncAt)
+  const mins = Math.floor(diffMs / 60_000)
+  if (mins < 1) return 'Synced just now'
+  if (mins < 60) return `Synced ${mins}m ago`
+  const hours = Math.floor(mins / 60)
+  if (hours < 24) return `Synced ${hours}h ago`
+  const days = Math.floor(hours / 24)
+  return `Synced ${days}d ago`
+}
 
 const ACCOUNT_ICONS: AccountIconId[] = [
   'none',
@@ -107,6 +129,7 @@ export default function SettingsScreen() {
   const exitDemoMode = useMobileStore((s) => s.exitDemoMode)
   const connectOAuthAccount = useMobileStore((s) => s.connectOAuthAccount)
   const updateAccountAppearance = useMobileStore((s) => s.updateAccountAppearance)
+  const toggleAccountEnabled = useMobileStore((s) => s.toggleAccountEnabled)
   const removeAccount = useMobileStore((s) => s.removeAccount)
   const addIcsFeed = useMobileStore((s) => s.addIcsFeed)
   const removeIcsFeed = useMobileStore((s) => s.removeIcsFeed)
@@ -320,6 +343,9 @@ export default function SettingsScreen() {
           </View>
           {accounts.map((acc) => {
             const isEditing = editingAccountId === acc.id
+            const accountError =
+              (acc as { lastError?: string }).lastError || acc.syncError || undefined
+            const syncLabel = formatAccountSyncStatus(acc.syncStatus, acc.lastSyncAt, acc.isEnabled)
             return (
               <View
                 key={acc.id}
@@ -327,7 +353,8 @@ export default function SettingsScreen() {
                   styles.accountCard,
                   {
                     backgroundColor: theme.bgElevated,
-                    borderColor: isEditing ? theme.accent : theme.borderSubtle
+                    borderColor: isEditing ? theme.accent : theme.borderSubtle,
+                    opacity: acc.isEnabled === false ? 0.72 : 1
                   }
                 ]}
               >
@@ -359,16 +386,79 @@ export default function SettingsScreen() {
                   {!acc.isDemo && (
                     <Pressable
                       onPress={() => {
-                        void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium)
-                        void removeAccount(acc.id)
+                        Alert.alert(
+                          'Remove account?',
+                          'This removes the account and its local cache from this phone.',
+                          [
+                            { text: 'Cancel', style: 'cancel' },
+                            {
+                              text: 'Remove',
+                              style: 'destructive',
+                              onPress: () => {
+                                void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium)
+                                void removeAccount(acc.id)
+                              }
+                            }
+                          ]
+                        )
                       }}
                       accessibilityLabel={`Remove ${acc.name}`}
-                      style={styles.smallIconBtn}
+                      style={styles.removeIconBtn}
                     >
-                      <Trash2 size={16} color={theme.danger} />
+                      <Trash2 size={17} color={theme.danger} />
                     </Pressable>
                   )}
                 </Pressable>
+
+                <View
+                  style={[
+                    styles.accountStatusBar,
+                    { borderTopColor: theme.borderSubtle }
+                  ]}
+                >
+                  <View style={{ flex: 1, paddingRight: 8 }}>
+                    <Text
+                      style={[
+                        styles.syncStatusText,
+                        {
+                          color:
+                            acc.syncStatus === 'error'
+                              ? theme.danger
+                              : acc.syncStatus === 'syncing'
+                                ? theme.accentText
+                                : theme.textMuted
+                        }
+                      ]}
+                    >
+                      {syncLabel}
+                    </Text>
+                    {accountError ? (
+                      <Text
+                        numberOfLines={2}
+                        style={[styles.syncErrorText, { color: theme.danger }]}
+                      >
+                        {accountError}
+                      </Text>
+                    ) : null}
+                  </View>
+                  {!acc.isDemo && (
+                    <View style={styles.enableRow}>
+                      <Text style={[styles.enableLabel, { color: theme.textMuted }]}>
+                        {acc.isEnabled === false ? 'Paused' : 'Active'}
+                      </Text>
+                      <Switch
+                        value={acc.isEnabled !== false}
+                        onValueChange={(v) => {
+                          void Haptics.selectionAsync()
+                          toggleAccountEnabled(acc.id, v)
+                        }}
+                        accessibilityLabel={`Enable or pause ${acc.name}`}
+                        trackColor={{ false: theme.borderStrong, true: theme.accent }}
+                        thumbColor="#ffffff"
+                      />
+                    </View>
+                  )}
+                </View>
 
                 {isEditing && (
                   <View
@@ -402,7 +492,7 @@ export default function SettingsScreen() {
 
                     <Text style={[styles.editorLabel, { color: theme.textSecondary }]}>Color</Text>
                     <View style={styles.swatchGrid}>
-                      {ACCOUNT_COLORS.map((hex) => {
+                      {COLOR_SWATCHES.map((hex) => {
                         const selected = acc.color.toUpperCase() === hex.toUpperCase()
                         return (
                           <Pressable
@@ -421,7 +511,13 @@ export default function SettingsScreen() {
                               }
                             ]}
                           >
-                            {selected && <Check size={14} color="#ffffff" strokeWidth={3} />}
+                            {selected && (
+                              <Check
+                                size={14}
+                                color={getSwatchCheckColor(hex)}
+                                strokeWidth={3}
+                              />
+                            )}
                           </Pressable>
                         )
                       })}
@@ -803,6 +899,8 @@ export default function SettingsScreen() {
                   void Haptics.selectionAsync()
                   setBackgroundSyncEnabled(v)
                 }}
+                trackColor={{ false: theme.borderStrong, true: theme.accent }}
+                thumbColor="#ffffff"
               />
             </View>
             <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginTop: 8 }}>
@@ -822,6 +920,8 @@ export default function SettingsScreen() {
                   void Haptics.selectionAsync()
                   setInstantNotificationsEnabled(v)
                 }}
+                trackColor={{ false: theme.borderStrong, true: theme.accent }}
+                thumbColor="#ffffff"
               />
             </View>
             <Pressable
@@ -1067,6 +1167,39 @@ const styles = StyleSheet.create({
     borderRadius: 999,
     alignItems: 'center',
     justifyContent: 'center'
+  },
+  removeIconBtn: {
+    width: 44,
+    height: 44,
+    borderRadius: 999,
+    alignItems: 'center',
+    justifyContent: 'center'
+  },
+  accountStatusBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    borderTopWidth: 1,
+    paddingHorizontal: 12,
+    paddingVertical: 8
+  },
+  syncStatusText: {
+    fontSize: 12,
+    fontWeight: '600'
+  },
+  syncErrorText: {
+    fontSize: 11.5,
+    marginTop: 2,
+    lineHeight: 16
+  },
+  enableRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6
+  },
+  enableLabel: {
+    fontSize: 11.5,
+    fontWeight: '600'
   },
   accountEditor: {
     borderTopWidth: 1,

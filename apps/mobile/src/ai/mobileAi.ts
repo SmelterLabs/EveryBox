@@ -29,7 +29,7 @@ export const AI_PROVIDER_DEFAULTS: Record<
   },
   anthropic: {
     label: 'Anthropic (Claude)',
-    defaultModel: 'claude-3-5-haiku-latest',
+    defaultModel: 'claude-haiku-4-5-20251001',
     needsKey: true,
     hint: 'Direct device-to-Anthropic HTTPS with your own API key stored in Android Keystore.'
   },
@@ -73,6 +73,27 @@ export async function hasAiApiKey(provider: MobileAiProvider): Promise<boolean> 
   return Boolean(val && val.trim().length > 0)
 }
 
+const AI_REQUEST_TIMEOUT_MS = 25_000
+
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit,
+  timeoutMs = AI_REQUEST_TIMEOUT_MS
+): Promise<Response> {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), timeoutMs)
+  try {
+    return await fetch(url, { ...init, signal: controller.signal })
+  } catch (err) {
+    if (err instanceof Error && err.name === 'AbortError') {
+      throw new Error('AI request timed out')
+    }
+    throw err
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
 async function runCompletion(
   config: MobileAiConfig,
   systemPrompt: string,
@@ -91,7 +112,7 @@ async function runCompletion(
   }
 
   if (config.provider === 'anthropic') {
-    const resp = await fetch('https://api.anthropic.com/v1/messages', {
+    const resp = await fetchWithTimeout('https://api.anthropic.com/v1/messages', {
       method: 'POST',
       headers: {
         'x-api-key': apiKey!,
@@ -115,7 +136,7 @@ async function runCompletion(
 
   if (config.provider === 'gemini') {
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`
-    const resp = await fetch(url, {
+    const resp = await fetchWithTimeout(url, {
       method: 'POST',
       headers: {
         'x-goog-api-key': apiKey!,
@@ -151,7 +172,7 @@ async function runCompletion(
   const headers: Record<string, string> = { 'Content-Type': 'application/json' }
   if (apiKey) headers.Authorization = `Bearer ${apiKey}`
 
-  const resp = await fetch(`${baseUrl}/chat/completions`, {
+  const resp = await fetchWithTimeout(`${baseUrl}/chat/completions`, {
     method: 'POST',
     headers,
     body: JSON.stringify({

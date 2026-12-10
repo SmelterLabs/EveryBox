@@ -9,6 +9,9 @@ import {
 
 export type VoiceToneKey = 'colleague' | 'executive' | 'personal'
 
+export type MobileFolderRole = 'inbox' | 'sent' | 'drafts' | 'archive' | 'trash' | 'junk'
+export type MobileFolderView = MobileFolderRole | 'starred' | 'all'
+
 export interface MobileThreadItem {
   id: string
   accountId: string
@@ -29,8 +32,10 @@ export interface MobileThreadItem {
   isReplied: boolean
   hasAttachments: boolean
   category: Exclude<InboxCategory, 'all'>
-  folderRole: 'inbox' | 'archive' | 'trash' | 'junk'
+  folderRole: MobileFolderRole
   signInCode?: string
+  scamWarning?: string
+  listUnsubscribe?: string
   trackersBlocked: number
   aiDrafts?: Record<VoiceToneKey, string>
   messages: Array<{
@@ -39,13 +44,22 @@ export interface MobileThreadItem {
     fromEmail: string
     initials: string
     toLabel: string
+    toAddresses?: Array<{ name?: string; email: string }>
+    ccAddresses?: Array<{ name?: string; email: string }>
+    bccAddresses?: Array<{ name?: string; email: string }>
     timeLabel: string
     dateLabel: string
     snippet: string
     body: string
     bodyHtml?: string
     isSelf?: boolean
+    folderRole?: MobileFolderRole
+    messageIdHeader?: string
+    isRead?: boolean
+    isStarred?: boolean
+    listUnsubscribe?: string
     attachment?: { filename: string; sizeLabel: string }
+    attachments?: Array<{ id?: string; filename: string; sizeLabel: string; mimeType?: string }>
   }>
 }
 

@@ -14,6 +14,7 @@ import {
   type NativeImapMessage
 } from '../../modules/everybox-mail-native/src'
 import {
+  deleteMessagesByRemoteIds,
   getActiveMutationGuard,
   getMobileDb,
   listAccounts,
@@ -21,12 +22,15 @@ import {
   listKnownMessageKeysForAccount,
   listPendingQueueForAccount,
   markQueueItemComplete,
+  markQueueItemFailedPermanently,
   markQueueItemRetry,
   openMobileDb,
+  pruneCalendarEvents,
   pruneExpiredMutationGuards,
   reconcileInboxThreads,
   updateAccountSyncMeta,
   updateImapMessageFlags,
+  updateMessagesByRemoteId,
   upsertCalendarEvents,
   upsertSyncedThreadsAndMessages,
   type StoredAccount,
@@ -117,6 +121,20 @@ async function notifyNewUnreadThreads(
   }
 }
 
+function isPermanentQueueError(err: unknown, message: string): boolean {
+  const status = (err as { status?: number })?.status
+  if (status === 400 || status === 404) return true
+  if (/\b(?:400|404)\b/.test(message)) return true
+  if (
+    /unknown thread|unknown account|not found|move the conversation to trash first|invalid thread/i.test(
+      message
+    )
+  ) {
+    return true
+  }
+  return false
+}
+
 async function drainOfflineQueue(account: StoredAccount): Promise<{ flushed: number; errors: string[] }> {
   const pending = listPendingQueueForAccount(account.id)
   if (pending.length === 0) return { flushed: 0, errors: [] }
@@ -136,7 +154,13 @@ async function drainOfflineQueue(account: StoredAccount): Promise<{ flushed: num
           bodyText: string
           inReplyTo?: string
           references?: string
+          threadId?: string
+          gmailThreadId?: string
         }
+        const rawThreadId = payload.gmailThreadId || payload.threadId || ''
+        const sep = rawThreadId.indexOf('::')
+        const remoteThreadId = sep >= 0 ? rawThreadId.slice(sep + 2) : rawThreadId || undefined
+
         if (account.provider === 'gmail') {
           await sendGmailMessage(account.id, {
             fromEmail: account.email,
@@ -145,7 +169,9 @@ async function drainOfflineQueue(account: StoredAccount): Promise<{ flushed: num
             bcc: payload.bcc,
             subject: payload.subject,
             bodyText: payload.bodyText,
-            inReplyTo: payload.inReplyTo
+            inReplyTo: payload.inReplyTo,
+            references: payload.references,
+            threadId: remoteThreadId
           })
         } else if (account.provider === 'microsoft') {
           await sendMicrosoftMessage(account.id, {
@@ -153,22 +179,27 @@ async function drainOfflineQueue(account: StoredAccount): Promise<{ flushed: num
             cc: payload.cc,
             bcc: payload.bcc,
             subject: payload.subject,
-            bodyText: payload.bodyText
+            bodyText: payload.bodyText,
+            inReplyTo: payload.inReplyTo,
+            references: payload.references
           })
         } else if (account.provider === 'companion') {
-          if (account.imapHost && account.username) {
-            await sendCompanionMessage({
-              mobileAccountId: account.id,
-              baseUrl: account.imapHost,
-              desktopAccountId: account.username,
-              to: payload.to,
-              cc: payload.cc,
-              bcc: payload.bcc,
-              subject: payload.subject,
-              bodyText: payload.bodyText,
-              inReplyTo: payload.inReplyTo
-            })
+          if (!account.imapHost || !account.username) {
+            throw new Error('Companion desktop connection is not configured.')
           }
+          await sendCompanionMessage({
+            mobileAccountId: account.id,
+            baseUrl: account.imapHost,
+            desktopAccountId: account.username,
+            to: payload.to,
+            cc: payload.cc,
+            bcc: payload.bcc,
+            subject: payload.subject,
+            bodyText: payload.bodyText,
+            inReplyTo: payload.inReplyTo,
+            references: payload.references,
+            threadId: remoteThreadId
+          })
         } else {
           await sendImapMessage(buildNativeConfig(account), {
             fromName: account.name,
@@ -211,42 +242,54 @@ async function drainOfflineQueue(account: StoredAccount): Promise<{ flushed: num
               .map((t) => applyMicrosoftMutation(account.id, mutAction, t.remoteId!))
           )
         } else if (account.provider === 'companion') {
-          if (account.imapHost) {
-            // All messages in a companion thread share the same desktop threadId: send /mutate once per thread
-            const uniqueDesktopThreadIds = new Set<string>()
-            for (const t of targets) {
-              if (t.remoteId) uniqueDesktopThreadIds.add(t.remoteId)
-            }
-            if (uniqueDesktopThreadIds.size === 0) {
-              const sep = (payload.threadId || item.entityId || '').indexOf('::')
-              if (sep >= 0) uniqueDesktopThreadIds.add((payload.threadId || item.entityId).slice(sep + 2))
-            }
-            for (const desktopThreadId of uniqueDesktopThreadIds) {
-              await applyCompanionMutation({
-                mobileAccountId: account.id,
-                baseUrl: account.imapHost,
-                desktopThreadId,
-                action: item.action
-              })
-            }
+          if (!account.imapHost || !account.username) {
+            throw new Error('Companion desktop connection is not configured.')
+          }
+          // All messages in a companion thread share the same desktop threadId: send /mutate once per thread
+          const uniqueDesktopThreadIds = new Set<string>()
+          for (const t of targets) {
+            if (t.remoteId) uniqueDesktopThreadIds.add(t.remoteId)
+          }
+          if (uniqueDesktopThreadIds.size === 0) {
+            const sep = (payload.threadId || item.entityId || '').indexOf('::')
+            if (sep >= 0) uniqueDesktopThreadIds.add((payload.threadId || item.entityId).slice(sep + 2))
+          }
+          for (const desktopThreadId of uniqueDesktopThreadIds) {
+            await applyCompanionMutation({
+              mobileAccountId: account.id,
+              baseUrl: account.imapHost,
+              desktopThreadId,
+              action: mutAction
+            })
           }
         } else {
           const targetFolder =
-            item.action === 'archive'
+            mutAction === 'archive'
               ? specialFolders.archive ?? null
-              : item.action === 'trash'
+              : mutAction === 'trash'
                 ? specialFolders.trash ?? null
-                : null
+                : mutAction === 'unarchive'
+                  ? specialFolders.inbox || 'INBOX'
+                  : null
           // Without a destination folder nothing is touched on the server, so mail is never deleted by accident
-          if ((item.action === 'archive' || item.action === 'trash') && !targetFolder) {
+          if ((mutAction === 'archive' || mutAction === 'trash') && !targetFolder) {
             throw new Error(
-              `This account has no ${item.action === 'archive' ? 'Archive' : 'Trash'} folder, so the message was left where it is.`
+              `This account has no ${mutAction === 'archive' ? 'Archive' : 'Trash'} folder, so the message was left where it is.`
             )
           }
+          // Native IMAP engine uses 'archive' action with targetFolderPath to move messages between folders
+          const nativeAction = mutAction === 'unarchive' ? 'archive' : mutAction
           // Group UIDs by folder so a multi-message thread uses one IMAP connection and one MOVE/STORE
           const uidsByFolder = new Map<string, number[]>()
           for (const t of targets) {
             if (t.uid && t.folderPath) {
+              if (
+                mutAction === 'unarchive' &&
+                targetFolder &&
+                t.folderPath.toLowerCase() === targetFolder.toLowerCase()
+              ) {
+                continue
+              }
               const arr = uidsByFolder.get(t.folderPath) ?? []
               arr.push(t.uid)
               uidsByFolder.set(t.folderPath, arr)
@@ -256,8 +299,8 @@ async function drainOfflineQueue(account: StoredAccount): Promise<{ flushed: num
           for (const [folderPath, uids] of uidsByFolder.entries()) {
             const result =
               uids.length > 1
-                ? await applyImapMutations(cfg, item.action, folderPath, uids, targetFolder)
-                : await applyImapMutation(cfg, item.action, folderPath, uids[0], targetFolder)
+                ? await applyImapMutations(cfg, nativeAction, folderPath, uids, targetFolder)
+                : await applyImapMutation(cfg, nativeAction, folderPath, uids[0], targetFolder)
             if (!result.ok) throw new Error(result.error || 'The mail server did not accept the change.')
           }
         }
@@ -267,7 +310,11 @@ async function drainOfflineQueue(account: StoredAccount): Promise<{ flushed: num
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
       errors.push(msg)
-      markQueueItemRetry(item.id, item.attempts, msg)
+      if (isPermanentQueueError(err, msg)) {
+        markQueueItemFailedPermanently(item.id, msg)
+      } else {
+        markQueueItemRetry(item.id, item.attempts, msg)
+      }
     }
   }
 
@@ -293,33 +340,63 @@ function buildRecordsFromNormalized(
     msgs.sort((a, b) => a.sentAt - b.sentAt)
     const latest = msgs[msgs.length - 1]
     const latestExternal = [...msgs].reverse().find((m) => !m.isSelf) ?? latest
+    const allOmitted = msgs.length > 0 && msgs.every((m) => Boolean(m.bodyOmitted))
 
-    let folderRole: StoredThreadRecord['folderRole'] = msgs.some((m) => m.folderRole === 'inbox')
-      ? 'inbox'
-      : latest.folderRole
-    let isRead = msgs.every((m) => m.isRead || m.isSelf)
-    let isStarred = msgs.some((m) => m.isStarred)
-    const isReplied = msgs.some((m) => m.isReplied || m.isSelf)
+    let folderRole: StoredThreadRecord['folderRole'] =
+      account.provider === 'companion' && latest.threadFolderRole
+        ? latest.threadFolderRole
+        : msgs.some((m) => m.folderRole === 'inbox')
+          ? 'inbox'
+          : latest.folderRole
+    let isRead =
+      account.provider === 'companion' && typeof latest.threadIsRead === 'boolean'
+        ? latest.threadIsRead
+        : msgs.every((m) => m.isRead || m.isSelf)
+    let isStarred =
+      account.provider === 'companion' && typeof latest.threadIsStarred === 'boolean'
+        ? latest.threadIsStarred
+        : msgs.some((m) => m.isStarred)
+    const isReplied =
+      account.provider === 'companion' && typeof latest.threadIsReplied === 'boolean'
+        ? latest.threadIsReplied
+        : msgs.some((m) => m.isReplied || m.isSelf)
     const hasAttachments = msgs.some((m) => m.attachments.length > 0)
 
     const guard = getActiveMutationGuard(`thread:${threadId}`)
     if (guard) {
-      if (guard.folderRole === 'archive' || guard.folderRole === 'trash') {
+      if (guard.folderRole === 'inbox' || guard.folderRole === 'archive' || guard.folderRole === 'trash') {
         folderRole = guard.folderRole
       }
       if (guard.isRead !== null && guard.isRead !== undefined) isRead = Boolean(guard.isRead)
       if (guard.isStarred !== null && guard.isStarred !== undefined) isStarred = Boolean(guard.isStarred)
     }
 
-    const category = classifyCategory({
-      from: { name: latestExternal.fromName, email: latestExternal.fromEmail },
-      subject: latest.subject,
-      hasListUnsubscribe: Boolean(latestExternal.listUnsubscribe),
-      isAutoSubmitted: false,
-      isSent: latest.isSelf && msgs.length === 1
-    })
+    const desktopCategory = latest.threadCategory ?? latestExternal.threadCategory
+    const category: 'people' | 'updates' =
+      desktopCategory ??
+      (latestExternal.inferenceClassification === 'other'
+        ? 'updates'
+        : classifyCategory({
+            from: { name: latestExternal.fromName, email: latestExternal.fromEmail },
+            subject: latest.subject,
+            hasListUnsubscribe: Boolean(latestExternal.listUnsubscribe || latest.threadListUnsubscribe),
+            isAutoSubmitted: Boolean(latestExternal.isAutoSubmitted),
+            isSent: latest.isSelf && msgs.length === 1
+          }))
 
-    const signInCode = extractSignInCode(latest.subject, latest.bodyText || latest.snippet)
+    const desktopSignInCode =
+      latest.threadSignInCode !== undefined ? latest.threadSignInCode : latestExternal.threadSignInCode
+    const signInCode =
+      desktopSignInCode !== undefined
+        ? desktopSignInCode
+        : allOmitted
+          ? null
+          : extractSignInCode(latest.subject, latest.bodyText || latest.snippet) ?? null
+
+    const scamWarning = latest.threadScamWarning ?? latestExternal.threadScamWarning ?? null
+    const threadListUnsubscribe =
+      latest.threadListUnsubscribe ?? latestExternal.listUnsubscribe ?? latest.listUnsubscribe ?? null
+
     let totalTrackersBlocked = 0
 
     for (const m of msgs) {
@@ -333,10 +410,15 @@ function buildRecordsFromNormalized(
         remoteUid: 0,
         remoteId: m.remoteId,
         remoteFolder: m.folderRole,
+        folderRole: m.folderRole,
         messageIdHeader: m.messageIdHeader,
         fromName: m.fromName,
         fromEmail: m.fromEmail,
         toLabel: m.toLabel,
+        toJson: JSON.stringify(m.toAddresses ?? []),
+        ccJson: JSON.stringify(m.ccAddresses ?? []),
+        bccJson: JSON.stringify(m.bccAddresses ?? []),
+        listUnsubscribe: m.listUnsubscribe ?? null,
         subject: m.subject,
         snippet: cleanSnippet(m.snippet || m.bodyText.slice(0, 160)),
         bodyText: m.bodyText,
@@ -350,6 +432,13 @@ function buildRecordsFromNormalized(
         isReplied: m.isReplied
       })
     }
+
+    const desktopTrackers =
+      typeof latest.threadTrackersBlocked === 'number'
+        ? latest.threadTrackersBlocked
+        : typeof latestExternal.threadTrackersBlocked === 'number'
+          ? latestExternal.threadTrackersBlocked
+          : 0
 
     threadRecords.push({
       id: threadId,
@@ -366,8 +455,10 @@ function buildRecordsFromNormalized(
       hasAttachments,
       category,
       folderRole,
-      signInCode: signInCode ?? null,
-      trackersBlocked: totalTrackersBlocked
+      signInCode,
+      scamWarning,
+      listUnsubscribe: threadListUnsubscribe,
+      trackersBlocked: Math.max(desktopTrackers, totalTrackersBlocked)
     })
   }
 
@@ -378,10 +469,13 @@ function buildRecordsFromNormalized(
 const syncing = new Map<string, { settled: Promise<unknown>; askedAt: number }>()
 // Per-account incremental sync tokens & periodic reconciliation timestamps
 const companionMailSyncTokens = new Map<string, string>()
+const companionCalendarFingerprints = new Map<string, string>()
 const lastCompanionCalSyncAt = new Map<string, number>()
 const lastGmailReconcileAt = new Map<string, number>()
+const lastImapReconcileAt = new Map<string, number>()
 const COMPANION_CAL_SYNC_MS = 10 * 60_000
 const GMAIL_RECONCILE_INTERVAL_MS = 5 * 60_000
+const IMAP_RECONCILE_INTERVAL_MS = 3 * 60_000
 // A request with no time limit can wait for ever on a dead connection. A sync older than this is given up
 // on, so it cannot block the account's later syncs. (Judged by the clock: timers stop in the background.)
 const SYNC_GIVE_UP_MS = 2 * 60_000
@@ -446,12 +540,18 @@ export async function checkMail(opts: {
   forceFull?: boolean
 }): Promise<number> {
   await openMobileDb()
+  const now = Date.now()
   const accounts = listAccounts().filter(
     (account) =>
       account.isEnabled &&
       (!opts.accountId || account.id === opts.accountId) &&
-      // IMAP servers announce their own mail (InboxWatcher), so the timer skips them
-      !(opts.polledOnly && account.provider === 'imap') &&
+      // IMAP servers announce new mail (InboxWatcher), so foreground ticks skip them except for a
+      // periodic full reconcile every 3 minutes so flags/archives/deletions never drift
+      !(
+        opts.polledOnly &&
+        account.provider === 'imap' &&
+        now - (lastImapReconcileAt.get(account.id) ?? 0) < IMAP_RECONCILE_INTERVAL_MS
+      ) &&
       // A timer round does not queue up behind a sync that is still running; a named account always runs,
       // because its server has just announced mail the running sync may have missed
       (opts.accountId || !busySync(account.id))
@@ -548,11 +648,30 @@ async function syncAccountNow(
           existingDelta = (JSON.parse(account.graphDeltaLinksJson) as { inbox?: string }).inbox ?? null
         } catch {}
       }
-      const res = await syncMicrosoftAccount({
+      let res = await syncMicrosoftAccount({
         accountId: account.id,
         accountEmail: account.email,
         deltaLink: existingDelta
       })
+      if (res.deltaExpired) {
+        // Delta token expired (HTTP 410): clear stored deltaLink and perform a fresh full delta sync
+        updateAccountSyncMeta(account.id, {
+          syncStatus: 'syncing',
+          graphDeltaLinksJson: ''
+        })
+        res = await syncMicrosoftAccount({
+          accountId: account.id,
+          accountEmail: account.email,
+          deltaLink: null
+        })
+      }
+      let removedCount = 0
+      if (res.removedRemoteIds.length > 0) {
+        removedCount = deleteMessagesByRemoteIds(account.id, res.removedRemoteIds)
+      }
+      if (res.flagUpdates.length > 0) {
+        updateMessagesByRemoteId(account.id, res.flagUpdates)
+      }
       const { threads, messages } = buildRecordsFromNormalized(account, res.messages)
       if (threads.length > 0 || messages.length > 0) {
         upsertSyncedThreadsAndMessages(threads, messages)
@@ -561,11 +680,11 @@ async function syncAccountNow(
         syncStatus: 'idle',
         lastSyncAt: Date.now(),
         lastError: null,
-        graphDeltaLinksJson: res.deltaLink ? JSON.stringify({ inbox: res.deltaLink }) : null,
+        graphDeltaLinksJson: res.deltaLink ? JSON.stringify({ inbox: res.deltaLink }) : '',
         syncBackoffUntil: null
       })
       await notifyNewUnreadThreads(account, previousThreadIds, threads)
-      return { syncedCount: messages.length }
+      return { syncedCount: messages.length + removedCount + res.flagUpdates.length }
     }
 
     if (account.provider === 'companion') {
@@ -580,11 +699,16 @@ async function syncAccountNow(
         baseUrl: account.imapHost,
         desktopAccountId: account.username,
         mailSyncToken: forceFull ? null : companionMailSyncTokens.get(account.id) ?? null,
+        calendarFingerprint: forceFull ? null : companionCalendarFingerprints.get(account.id) ?? null,
         knownMessageIds,
-        includeCalendar
+        includeCalendar,
+        includeFolders: true
       })
       if (res.mailSyncToken) {
         companionMailSyncTokens.set(account.id, res.mailSyncToken)
+      }
+      if (res.calendarFingerprint) {
+        companionCalendarFingerprints.set(account.id, res.calendarFingerprint)
       }
       if (includeCalendar) {
         lastCompanionCalSyncAt.set(account.id, now)
@@ -606,11 +730,18 @@ async function syncAccountNow(
       if (res.inboxThreadIds !== null) {
         const remoteInboxSet = new Set(res.inboxThreadIds.map((tid) => `${account.id}::${tid}`))
         reconciledCount = reconcileInboxThreads(account.id, remoteInboxSet, {
-          truncated: res.inboxThreadIds.length >= 40
+          truncated: res.inboxTruncated
         })
       }
-      if (res.calendarEvents.length > 0) {
-        upsertCalendarEvents(res.calendarEvents)
+      if (res.calendarSynced) {
+        if (res.calendarEvents.length > 0) {
+          upsertCalendarEvents(res.calendarEvents)
+        }
+        pruneCalendarEvents(
+          account.id,
+          'companion',
+          res.calendarEvents.map((e) => e.id)
+        )
       }
       updateAccountSyncMeta(account.id, {
         syncStatus: 'idle',
@@ -735,7 +866,7 @@ async function syncAccountNow(
 
         const guard = getActiveMutationGuard(`thread:${threadId}`)
         if (guard) {
-          if (guard.folderRole === 'archive' || guard.folderRole === 'trash') {
+          if (guard.folderRole === 'inbox' || guard.folderRole === 'archive' || guard.folderRole === 'trash') {
             folderRole = guard.folderRole
           }
           if (guard.isRead !== null && guard.isRead !== undefined) isRead = Boolean(guard.isRead)
@@ -746,7 +877,7 @@ async function syncAccountNow(
           from: { name: latestExternal.fromName, email: latestExternal.fromEmail },
           subject: latest.subject,
           hasListUnsubscribe: Boolean(latestExternal.listUnsubscribe),
-          isAutoSubmitted: false,
+          isAutoSubmitted: Boolean(latestExternal.autoSubmitted),
           isSent: latest.isSelf && msgs.length === 1
         })
 
@@ -756,9 +887,12 @@ async function syncAccountNow(
         for (const m of msgs) {
           const stripped = m.bodyHtml ? stripTrackingPixels(m.bodyHtml) : { html: '', trackersBlocked: 0 }
           totalTrackersBlocked += stripped.trackersBlocked
+          const toAddresses = m.toAddresses ?? m.to ?? []
+          const ccAddresses = m.ccAddresses ?? m.cc ?? []
+          const bccAddresses = m.bccAddresses ?? []
           const toLabel =
-            m.to && m.to.length > 0
-              ? `to ${m.to.map((addr) => addr.name || addr.email).join(', ')}`
+            toAddresses.length > 0
+              ? `to ${toAddresses.map((addr) => addr.name || addr.email).join(', ')}`
               : 'to you'
 
           messageRecords.push({
@@ -768,10 +902,15 @@ async function syncAccountNow(
             remoteUid: m.uid,
             remoteId: String(m.uid),
             remoteFolder: m.folderPath,
+            folderRole: m.folderRole,
             messageIdHeader: m.messageId ?? '',
             fromName: m.fromName || m.fromEmail || 'Unknown',
             fromEmail: m.fromEmail || '',
             toLabel,
+            toJson: JSON.stringify(toAddresses),
+            ccJson: JSON.stringify(ccAddresses),
+            bccJson: JSON.stringify(bccAddresses),
+            listUnsubscribe: m.listUnsubscribe ?? null,
             subject: m.subject || '(No subject)',
             snippet: cleanSnippet(m.snippet || m.bodyText.slice(0, 160)),
             bodyText: m.bodyText || '',
@@ -801,6 +940,8 @@ async function syncAccountNow(
           category,
           folderRole,
           signInCode: signInCode ?? null,
+          scamWarning: null,
+          listUnsubscribe: latestExternal.listUnsubscribe ?? latest.listUnsubscribe ?? null,
           trackersBlocked: totalTrackersBlocked
         })
       }
@@ -808,28 +949,38 @@ async function syncAccountNow(
       upsertSyncedThreadsAndMessages(threadRecords, messageRecords)
     }
 
-    // Reconcile local IMAP Inbox threads that were archived/deleted on another device
+    // Reconcile local IMAP Inbox threads that were archived/deleted on another device.
+    // Runs on full syncs, and also on InboxWatcher ticks whenever res.inboxUids is provided.
     let reconciledCount = 0
-    if (!newestInboxOnly) {
-      const inboxEntry = Object.entries(res.folderStates).find(([, st]) => st.role === 'inbox')
-      if (inboxEntry && Array.isArray(inboxEntry[1].presentUids)) {
-        const [inboxFolder, inboxState] = inboxEntry
-        const presentUids = inboxState.presentUids ?? []
-        const presentSet = new Set(presentUids.map((u) => Number(u)))
-        const storedInboxMsgs = db.getAllSync<{ thread_id: string; remote_uid: number }>(
-          'SELECT thread_id, remote_uid FROM messages WHERE account_id = ? AND remote_folder = ?;',
-          [account.id, inboxFolder]
-        )
-        const remoteInboxThreads = new Set<string>()
-        for (const row of storedInboxMsgs) {
-          if (presentSet.has(Number(row.remote_uid))) {
-            remoteInboxThreads.add(row.thread_id)
-          }
+    const inboxEntry = Object.entries(res.folderStates).find(([, st]) => st.role === 'inbox')
+    const presentUids = Array.isArray(res.inboxUids)
+      ? res.inboxUids
+      : !newestInboxOnly && inboxEntry && Array.isArray(inboxEntry[1].presentUids)
+        ? inboxEntry[1].presentUids
+        : null
+    if (presentUids !== null) {
+      const inboxFolder = inboxEntry?.[0] ?? res.specialFolders?.inbox ?? 'INBOX'
+      const inboxTruncated =
+        typeof res.inboxTruncated === 'boolean'
+          ? res.inboxTruncated
+          : Boolean(inboxEntry?.[1]?.truncated)
+      const presentSet = new Set(presentUids.map((u) => Number(u)))
+      const storedInboxMsgs = db.getAllSync<{ thread_id: string; remote_uid: number }>(
+        'SELECT thread_id, remote_uid FROM messages WHERE account_id = ? AND remote_folder = ?;',
+        [account.id, inboxFolder]
+      )
+      const remoteInboxThreads = new Set<string>()
+      for (const row of storedInboxMsgs) {
+        if (presentSet.has(Number(row.remote_uid))) {
+          remoteInboxThreads.add(row.thread_id)
         }
-        reconciledCount = reconcileInboxThreads(account.id, remoteInboxThreads, {
-          truncated: Boolean(inboxState.truncated)
-        })
       }
+      reconciledCount = reconcileInboxThreads(account.id, remoteInboxThreads, {
+        truncated: inboxTruncated
+      })
+      lastImapReconcileAt.set(account.id, Date.now())
+    } else if (!newestInboxOnly) {
+      lastImapReconcileAt.set(account.id, Date.now())
     }
 
     // Persist compact folder states without storing presentUids arrays in the accounts table
