@@ -295,12 +295,14 @@ describe('mobile composer honest UI & schema version guards', () => {
     expect(composeSrc).not.toContain('Clock')
   })
 
-  it('bumps mobileDatabase.ts to schema version 5', () => {
+  it('keeps mobileDatabase.ts at schema version >= 5 with drafts migration', () => {
     const dbSrc = readFileSync(
       resolve(__dirname, '../apps/mobile/src/db/mobileDatabase.ts'),
       'utf8'
     )
-    expect(dbSrc).toContain('const CURRENT_SCHEMA_VERSION = 5')
+    const versionMatch = dbSrc.match(/const CURRENT_SCHEMA_VERSION = (\d+)/)
+    expect(versionMatch).not.toBeNull()
+    expect(Number(versionMatch?.[1])).toBeGreaterThanOrEqual(5)
     expect(dbSrc).toContain('if (version < 5)')
   })
 })

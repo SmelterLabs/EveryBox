@@ -132,7 +132,7 @@ export interface StoredDraft {
 // Older builds kept an unencrypted database under this name; it is migrated once and then deleted
 const LEGACY_DB_NAME = 'everybox.sqlite'
 const DB_NAME = 'everybox-encrypted.sqlite'
-const CURRENT_SCHEMA_VERSION = 5
+const CURRENT_SCHEMA_VERSION = 6
 export const MAX_QUEUE_ATTEMPTS = 5
 
 const VALID_FOLDER_ROLES = new Set<MobileFolderRole>([
@@ -445,6 +445,34 @@ function runMigrations(db: SQLite.SQLiteDatabase): void {
           )
         END;
       `)
+    }
+    if (version < 6) {
+      // Re-classify any stored messages whose remote_folder clearly indicates a non-inbox folder,
+      // recompute every existing thread's folder_role/aggregates from its stored messages, and
+      // clear incremental sync cursors once so the next sync reconciles Inbox/Sent cleanly.
+      db.execSync(`
+        UPDATE messages
+        SET folder_role = CASE
+          WHEN LOWER(remote_folder) LIKE '%sent%' THEN 'sent'
+          WHEN LOWER(remote_folder) LIKE '%draft%' THEN 'drafts'
+          WHEN LOWER(remote_folder) LIKE '%trash%' OR LOWER(remote_folder) LIKE '%deleted%' THEN 'trash'
+          WHEN LOWER(remote_folder) LIKE '%junk%' OR LOWER(remote_folder) LIKE '%spam%' THEN 'junk'
+          WHEN LOWER(remote_folder) LIKE '%archive%' OR LOWER(remote_folder) LIKE '%all mail%' THEN 'archive'
+          ELSE folder_role
+        END;
+      `)
+      if (typeof db.getAllSync === 'function') {
+        const allThreads = db.getAllSync<{ id: string }>('SELECT id FROM threads;')
+        if (allThreads.length > 0) {
+          recomputeThreadsFromMessages(
+            db,
+            allThreads.map((t) => t.id)
+          )
+        }
+      }
+      db.execSync(
+        'UPDATE accounts SET gmail_history_id = NULL, graph_delta_links_json = NULL, imap_sync_state_json = NULL;'
+      )
     }
     db.execSync(`PRAGMA user_version = ${CURRENT_SCHEMA_VERSION};`)
   })
