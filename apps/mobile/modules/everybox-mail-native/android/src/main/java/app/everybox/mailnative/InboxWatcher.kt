@@ -3,9 +3,13 @@ package app.everybox.mailnative
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import jakarta.mail.Folder
 import jakarta.mail.Store
+import jakarta.mail.event.MessageChangedEvent
+import jakarta.mail.event.MessageChangedListener
 import jakarta.mail.event.MessageCountAdapter
 import jakarta.mail.event.MessageCountEvent
 import org.eclipse.angus.mail.imap.IMAPFolder
@@ -86,6 +90,40 @@ internal object InboxWatcher {
     @Volatile private var store: Store? = null
     @Volatile private var inbox: IMAPFolder? = null
     @Volatile private var askedToReconnect = false
+    private val debounceHandler = Handler(Looper.getMainLooper())
+    private val debounceLock = Any()
+    private var pendingReason: String? = null
+    private val debouncedNotify = Runnable {
+      val reason = synchronized(debounceLock) {
+        val current = pendingReason
+        pendingReason = null
+        current
+      }
+      if (!stopped && reason != null) {
+        Log.i(MailCheck.LOG_TAG, "inbox watcher: $reason")
+        onNewMail()
+      }
+    }
+
+    private fun scheduleChangeNotify(reason: String, delayMs: Long = 1_500L) {
+      synchronized(debounceLock) {
+        if (stopped) return
+        pendingReason = reason
+        debounceHandler.removeCallbacks(debouncedNotify)
+        debounceHandler.postDelayed(debouncedNotify, delayMs)
+      }
+    }
+
+    private fun notifyImmediately(reason: String) {
+      synchronized(debounceLock) {
+        pendingReason = null
+        debounceHandler.removeCallbacks(debouncedNotify)
+      }
+      if (!stopped) {
+        Log.i(MailCheck.LOG_TAG, "inbox watcher: $reason")
+        onNewMail()
+      }
+    }
 
     override fun run() {
       val engine = ImapSmtpEngine()
@@ -106,8 +144,16 @@ internal object InboxWatcher {
           uidNext = next
           folder.addMessageCountListener(object : MessageCountAdapter() {
             override fun messagesAdded(e: MessageCountEvent) {
-              Log.i(MailCheck.LOG_TAG, "inbox watcher: the server announced new mail")
-              onNewMail()
+              notifyImmediately("the server announced new mail")
+            }
+
+            override fun messagesRemoved(e: MessageCountEvent) {
+              scheduleChangeNotify("messages removed from inbox", 1_000L)
+            }
+          })
+          folder.addMessageChangedListener(MessageChangedListener { e ->
+            if (e.messageChangeType == MessageChangedEvent.FLAGS_CHANGED) {
+              scheduleChangeNotify("message flags changed in inbox", 1_500L)
             }
           })
           inbox = folder
@@ -166,6 +212,10 @@ internal object InboxWatcher {
 
     fun shutdown() {
       stopped = true
+      synchronized(debounceLock) {
+        pendingReason = null
+        debounceHandler.removeCallbacks(debouncedNotify)
+      }
       interrupt()
       reconnect()
     }

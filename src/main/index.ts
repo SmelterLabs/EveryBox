@@ -48,6 +48,7 @@ import { acceptHabitSuggestion, dismissHabitSuggestion, recordUserHabitAction } 
 import { parseNaturalLanguageSearch } from './ai/nl-search'
 import { checkForAppUpdates } from './updater'
 import { CompanionBridge } from './companion/bridge'
+import { WindowRefreshTracker } from './window-refresh'
 import type {
   Account,
   AppSettings,
@@ -75,6 +76,7 @@ import type {
 } from '../shared/types'
 
 let mainWindow: BrowserWindow | null = null
+const mainWindowRefreshTracker = new WindowRefreshTracker()
 const threadWindows = new Map<string, BrowserWindow>()
 let db: GlassmailDB
 let secrets: SecretStore
@@ -201,7 +203,8 @@ function createWindow(): void {
       nodeIntegration: false,
       webSecurity: true,
       allowRunningInsecureContent: false,
-      webviewTag: false
+      webviewTag: false,
+      backgroundThrottling: false
     }
   })
 
@@ -219,12 +222,22 @@ function createWindow(): void {
     }
   })
 
+  const triggerCatchUpIfNeeded = (): void => {
+    if (mainWindowRefreshTracker.consumeCatchUp(mainWindow)) {
+      broadcastDataUpdated()
+    }
+  }
+
   mainWindow.on('focus', () => {
     mainWindow?.flashFrame(false)
+    triggerCatchUpIfNeeded()
   })
+  mainWindow.on('show', triggerCatchUpIfNeeded)
+  mainWindow.on('restore', triggerCatchUpIfNeeded)
 
   mainWindow.on('closed', () => {
     mainWindow = null
+    mainWindowRefreshTracker.reset()
   })
 
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
@@ -295,7 +308,8 @@ function openThreadWindow(threadId: string): void {
       nodeIntegration: false,
       webSecurity: true,
       allowRunningInsecureContent: false,
-      webviewTag: false
+      webviewTag: false,
+      backgroundThrottling: false
     }
   })
 
@@ -392,6 +406,7 @@ function broadcastDataUpdated(): void {
     broadcastTimer = null
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.webContents.send('glassmail:data-updated')
+      mainWindowRefreshTracker.recordBroadcast(mainWindow)
     }
     for (const win of threadWindows.values()) {
       if (!win.isDestroyed()) {
@@ -2004,6 +2019,12 @@ function registerIpc(): void {
   ipcMain.handle('companion:revoke-tokens', () => companionBridge.revokeTokens())
 }
 
+// Keep the renderer responsive to background sync updates when minimized or occluded on Windows.
+// The renderer has no idle animations or rAF loops, so idle background CPU stays near zero.
+app.commandLine.appendSwitch('disable-renderer-backgrounding')
+app.commandLine.appendSwitch('disable-background-timer-throttling')
+app.commandLine.appendSwitch('disable-backgrounding-occluded-windows')
+
 if (process.platform === 'win32') {
   app.setAppUserModelId('app.everybox.desktop')
 }
@@ -2077,7 +2098,7 @@ if (!gotSingleInstanceLock) {
   syncManager = new SyncManager(db, secrets, broadcastDataUpdated)
   calendarManager = new CalendarManager(db, secrets)
   triageWorker = new TriageWorker(db, secrets, broadcastDataUpdated)
-  companionBridge = new CompanionBridge(db, secrets, syncManager, broadcastDataUpdated)
+  companionBridge = new CompanionBridge(db, secrets, syncManager, broadcastDataUpdated, calendarManager)
   syncManager.setOnThreadsSynced((threadIds) => triageWorker.enqueueThreads(threadIds))
 
   registerIpc()

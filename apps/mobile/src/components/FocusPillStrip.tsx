@@ -14,23 +14,34 @@ interface FocusPillStripProps {
 export const FocusPillStrip: React.FC<FocusPillStripProps> = React.memo(({ showUnreadCounts = true }) => {
   const router = useRouter()
   const themeId = useMobileStore((s) => s.themeId)
+  const isDemoMode = useMobileStore((s) => s.isDemoMode)
   const accounts = useMobileStore((s) => s.accounts)
   const threads = useMobileStore((s) => s.threads)
+  const unreadCountsByAccount = useMobileStore((s) => s.unreadCountsByAccount)
   const focusAccountId = useMobileStore((s) => s.focusAccountId)
   const selectFocusAccount = useMobileStore((s) => s.selectFocusAccount)
 
   const theme = getThemeTokens(themeId)
   const { totalUnread, unreadByAccount } = useMemo(() => {
-    let total = 0
     const byAcc = new Map<string, number>()
-    for (const t of threads) {
-      if (t.folderRole === 'inbox' && !t.isRead) {
-        total += 1
-        byAcc.set(t.accountId, (byAcc.get(t.accountId) ?? 0) + 1)
+    if (isDemoMode) {
+      let total = 0
+      for (const t of threads) {
+        if (t.folderRole === 'inbox' && !t.isRead) {
+          total += 1
+          byAcc.set(t.accountId, (byAcc.get(t.accountId) ?? 0) + 1)
+        }
       }
+      return { totalUnread: total, unreadByAccount: byAcc }
+    }
+    let total = 0
+    for (const acc of accounts) {
+      const cnt = unreadCountsByAccount[acc.id] ?? 0
+      byAcc.set(acc.id, cnt)
+      total += cnt
     }
     return { totalUnread: total, unreadByAccount: byAcc }
-  }, [threads])
+  }, [isDemoMode, threads, accounts, unreadCountsByAccount])
 
   const handlePress = (id: string | 'all') => {
     void Haptics.selectionAsync()
@@ -138,7 +149,7 @@ export const FocusPillStrip: React.FC<FocusPillStripProps> = React.memo(({ showU
         <Pressable
           onPress={() => {
             void Haptics.selectionAsync()
-            router.push('/settings')
+            router.push('/add-account')
           }}
           accessibilityRole="button"
           accessibilityLabel="Add another email account"

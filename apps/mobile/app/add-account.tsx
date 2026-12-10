@@ -26,6 +26,7 @@ import {
   ShieldCheck
 } from 'lucide-react-native'
 import {
+  COLOR_SWATCHES,
   findPresetByEmail,
   findPresetById,
   getThemeTokens,
@@ -37,17 +38,6 @@ import {
   getOAuthRedirectUri
 } from '../src/sync/oauthClients'
 import { AccountBadge } from '../src/components/AccountBadge'
-
-const ACCOUNT_COLORS = [
-  '#3B82F6',
-  '#34C77B',
-  '#E87A48',
-  '#A855F7',
-  '#EC4899',
-  '#14B8A6',
-  '#F59E0B',
-  '#EF4444'
-]
 
 const ACCOUNT_ICONS: AccountIconId[] = [
   'home',
@@ -92,7 +82,7 @@ export default function AddAccountScreen() {
   const [smtpHost, setSmtpHost] = useState(initialPreset?.smtpHost ?? '')
   const [smtpPort, setSmtpPort] = useState(String(initialPreset?.smtpPort ?? 465))
   const [smtpSecure, setSmtpSecure] = useState(initialPreset?.smtpSecure ?? true)
-  const [color, setColor] = useState(ACCOUNT_COLORS[0])
+  const [color, setColor] = useState(COLOR_SWATCHES[0])
   const [icon, setIcon] = useState<AccountIconId>('home')
   const [showAdvanced, setShowAdvanced] = useState(!initialPreset?.imapHost)
   const [submitting, setSubmitting] = useState(false)
@@ -389,7 +379,7 @@ export default function AddAccountScreen() {
         <View style={styles.fieldGroup}>
           <Text style={[styles.label, { color: theme.textSecondary }]}>Account Color &amp; Icon</Text>
           <View style={styles.swatchRow}>
-            {ACCOUNT_COLORS.map((c) => (
+            {COLOR_SWATCHES.map((c) => (
               <Pressable
                 key={c}
                 onPress={() => {
@@ -521,7 +511,12 @@ export default function AddAccountScreen() {
               <Text style={[styles.switchLabel, { color: theme.textSecondary }]}>
                 IMAP SSL/TLS (off = STARTTLS)
               </Text>
-              <Switch value={imapSecure} onValueChange={setImapSecure} />
+              <Switch
+                value={imapSecure}
+                onValueChange={setImapSecure}
+                trackColor={{ false: theme.borderStrong, true: theme.accent }}
+                thumbColor="#ffffff"
+              />
             </View>
 
             <View style={styles.row2}>
@@ -566,7 +561,12 @@ export default function AddAccountScreen() {
               <Text style={[styles.switchLabel, { color: theme.textSecondary }]}>
                 SMTP SSL/TLS (off = STARTTLS 587)
               </Text>
-              <Switch value={smtpSecure} onValueChange={setSmtpSecure} />
+              <Switch
+                value={smtpSecure}
+                onValueChange={setSmtpSecure}
+                trackColor={{ false: theme.borderStrong, true: theme.accent }}
+                thumbColor="#ffffff"
+              />
             </View>
           </View>
         )}

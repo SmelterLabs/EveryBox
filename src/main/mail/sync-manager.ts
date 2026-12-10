@@ -71,6 +71,11 @@ export interface ThreadMutationSnapshot {
   }[]
 }
 
+export const BACKGROUND_SYNC_INTERVAL_MS = 45_000
+// Leave headroom below the 45s loop interval so a sync that takes several seconds (e.g. Outlook COM)
+// still meets the next tick instead of skipping every second poll, while still deduplicating back-to-back syncs.
+export const BACKGROUND_SYNC_MIN_GAP_MS = 30_000
+
 export class SyncManager {
   private timer: NodeJS.Timeout | null = null
   private startupSyncTimer: NodeJS.Timeout | null = null
@@ -145,7 +150,7 @@ export class SyncManager {
       void this.processScheduledEmails()
       void this.syncAllAccounts(false)
       this.watchImapInboxes()
-    }, 45_000)
+    }, BACKGROUND_SYNC_INTERVAL_MS)
 
     // New mail in between: IMAP servers announce it (watchImapInboxes); Gmail is asked on a short timer.
     // The timer re-reads the setting each round, so a change in Settings applies without a restart.
@@ -351,7 +356,7 @@ export class SyncManager {
         // Never bypass an active Gmail 429/rate-limit lockout (calling early resets Google's penalty timer)
         if (this.isRateLimitBackoff(account)) return
         if (!force && account.syncBackoffUntil && now < account.syncBackoffUntil) return
-        if (!force && account.lastSyncAt && now - account.lastSyncAt < 60_000) return
+        if (!force && account.lastSyncAt && now - account.lastSyncAt < BACKGROUND_SYNC_MIN_GAP_MS) return
         await this.syncAccount(account.id, { ignoreGenericBackoff: force })
       })
     )

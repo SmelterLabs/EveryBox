@@ -16,6 +16,7 @@ vi.mock('../apps/mobile/src/db/mobileDatabase', () => ({
   listAccounts: () => [],
   listCalendarFeeds: () => feeds,
   upsertCalendarEvents: (rows: unknown[]) => void stored.push(...rows),
+  pruneCalendarEvents: () => undefined,
   upsertCalendarFeed: () => undefined
 }))
 

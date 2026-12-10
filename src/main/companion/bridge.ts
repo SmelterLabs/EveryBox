@@ -4,7 +4,9 @@ import { createHash, randomBytes } from 'crypto'
 import type { GlassmailDB } from '../db/database'
 import type { SecretStore } from '../security/secrets'
 import type { SyncManager } from '../mail/sync-manager'
-import type { Folder } from '../../shared/types'
+import type { CalendarManager } from '../calendar/calendar-manager'
+import type { CreateCalendarEventPayload, Folder, SendEmailPayload } from '../../shared/types'
+import { extractMeetingUrl, normalizeEventDescription } from '../calendar/calendar-utils'
 import { parseSendEmailPayload } from '../security/ipc-input'
 import {
   COMPANION_CLOCK_SLACK_MS,
@@ -24,6 +26,48 @@ const MAX_BODY_BYTES = 1_048_576 // 1 MiB
 // Requests that do not open (wrong key, replayed, garbage) allowed per source address per minute.
 // Failures never cancel the active pairing secret, so a stranger cannot stop a phone pairing.
 const MAX_FAILED_PER_MINUTE = 10
+const SYNC_DEFAULT_LIMIT = 120
+const SYNC_MAX_LIMIT = 250
+const SYNC_INBOX_ID_LIMIT = 500
+const SYNC_EXTRA_FOLDER_LIMIT = 40
+const EXTRA_SYNC_FOLDERS: ReadonlyArray<'sent' | 'drafts' | 'archive' | 'trash' | 'junk'> = [
+  'sent',
+  'drafts',
+  'archive',
+  'trash',
+  'junk'
+]
+const ALLOWED_MUTATE_ACTIONS = new Set([
+  'read',
+  'unread',
+  'star',
+  'unstar',
+  'archive',
+  'unarchive',
+  'trash',
+  'delete'
+])
+const LISTEN_RETRY_DELAYS_MS = [3_000, 6_000, 10_000, 15_000, 20_000]
+
+function formatListUnsubscribe(url?: string, mailto?: string): string | undefined {
+  const parts: string[] = []
+  if (url) parts.push(`<${url}>`)
+  if (mailto) parts.push(`<${mailto}>`)
+  return parts.length > 0 ? parts.join(', ') : undefined
+}
+
+function normalizeAddrList(list?: Array<{ name?: string; email?: string }>): Array<{ name: string; email: string }> {
+  return (list || []).map((addr) => ({
+    name: addr.name || '',
+    email: addr.email || ''
+  }))
+}
+
+function cleanHeaderValue(value?: string | null): string | undefined {
+  if (!value) return undefined
+  const cleaned = value.replace(/[\r\n]+/g, ' ').trim()
+  return cleaned || undefined
+}
 
 interface CompanionDevice {
   id: string
@@ -159,22 +203,29 @@ function listReachableUrls(port: number): string[] {
 export class CompanionBridge {
   private server: Server | null = null
   private port = COMPANION_DEFAULT_PORT
+  private listenRetryTimer: ReturnType<typeof setTimeout> | null = null
+  private listenRetryAttempt = 0
   // Shown only inside the pairing QR code / link; never sent over the network
   private pairingSecret: string | null = null
   private pairingExpiresAt: number | null = null
   // Nonces of requests already answered, with their arrival time, so a recording cannot be replayed
   private seenNonces = new Map<string, number>()
   private failures = new Map<string, { count: number; since: number }>()
-  // Nonces are remembered in memory only, so a request sealed before this bridge started (before an
-  // app restart) is refused outright: the phone's next request carries a fresh timestamp
+  // Nonces are remembered in memory only, so a request sealed well before this bridge started
+  // (before an app restart) is refused: the phone's next request carries a fresh timestamp
   private readonly startedAt = Date.now()
 
   constructor(
     private db: GlassmailDB,
     private secrets: SecretStore,
     private syncManager: SyncManager,
-    private broadcastDataUpdated: () => void
+    private broadcastDataUpdated: () => void,
+    private calendarManager?: CalendarManager
   ) {}
+
+  setCalendarManager(calendarManager: CalendarManager): void {
+    this.calendarManager = calendarManager
+  }
 
   isEnabled(): boolean {
     try {
@@ -253,19 +304,71 @@ export class CompanionBridge {
 
   start(): void {
     if (this.server?.listening) return
+    this.clearListenRetry()
+    if (this.server) {
+      try {
+        this.server.close()
+      } catch {
+        // ignore
+      }
+      this.server = null
+    }
     const srv = createServer((req, res) => {
       void this.handleRequest(req, res)
     })
-    srv.on('error', (err) => {
+    srv.on('error', (err: NodeJS.ErrnoException) => {
       console.error('[CompanionBridge] Server error:', err.message)
+      if (this.server === srv) {
+        this.server = null
+      }
+      try {
+        srv.close()
+      } catch {
+        // ignore
+      }
+      if (err.code === 'EADDRINUSE' && this.isEnabled()) {
+        this.scheduleListenRetry()
+      }
     })
     srv.listen(this.port, '0.0.0.0', () => {
+      this.listenRetryAttempt = 0
+      this.clearListenRetry()
       console.log(`[CompanionBridge] Listening on port ${this.port}`)
     })
     this.server = srv
   }
 
+  private scheduleListenRetry(): void {
+    this.clearListenRetry()
+    if (this.listenRetryAttempt >= LISTEN_RETRY_DELAYS_MS.length) {
+      console.error(
+        `[CompanionBridge] Port ${this.port} still in use after ${this.listenRetryAttempt} retries; giving up.`
+      )
+      return
+    }
+    const delayMs = LISTEN_RETRY_DELAYS_MS[this.listenRetryAttempt++]
+    console.warn(
+      `[CompanionBridge] Port ${this.port} in use (EADDRINUSE); retrying in ${Math.round(delayMs / 1000)}s (attempt ${this.listenRetryAttempt}/${LISTEN_RETRY_DELAYS_MS.length})`
+    )
+    this.listenRetryTimer = setTimeout(() => {
+      this.listenRetryTimer = null
+      if (!this.server?.listening && this.isEnabled()) {
+        this.start()
+      }
+    }, delayMs)
+    this.listenRetryTimer.unref?.()
+  }
+
+  private clearListenRetry(): void {
+    if (this.listenRetryTimer) {
+      clearTimeout(this.listenRetryTimer)
+      this.listenRetryTimer = null
+    }
+  }
+
   stop(): void {
+    this.clearListenRetry()
+    this.listenRetryAttempt = 0
     if (this.server) {
       try {
         this.server.close()
@@ -405,9 +508,12 @@ export class CompanionBridge {
 
     if (path === '/sync') {
       const accountId = typeof body.accountId === 'string' ? body.accountId.trim() : ''
-      const limit = Math.min(80, Math.max(10, Number(body.limit) || 40))
+      const limit = Math.min(SYNC_MAX_LIMIT, Math.max(10, Number(body.limit) || SYNC_DEFAULT_LIMIT))
       const includeCalendar = body.includeCalendar !== false
+      const includeFolders = body.includeFolders !== false
       const clientMailSyncToken = typeof body.mailSyncToken === 'string' ? body.mailSyncToken : ''
+      const clientCalendarFingerprint =
+        typeof body.calendarFingerprint === 'string' ? body.calendarFingerprint : ''
       const knownIds = new Set<string>(
         Array.isArray(body.knownMessageIds)
           ? body.knownMessageIds.slice(0, 1000).filter((v): v is string => typeof v === 'string' && v.length > 0)
@@ -416,87 +522,49 @@ export class CompanionBridge {
       if (!accountId || !this.isSharedAccount(accountId)) {
         return { status: 400, body: { ok: false, error: 'Unknown account' } }
       }
-      const threads = this.db.listThreads({
+
+      const inboxAll = this.db.listThreads({
         accountIds: [accountId],
         mailbox: 'inbox',
-        limit
+        limit: SYNC_INBOX_ID_LIMIT
       })
-      const now = Date.now()
-      const inboxThreadIds = threads.map((t) => t.id)
-      const mailSyncToken = createHash('sha256')
-        .update(
-          threads
-            .map(
-              (t) =>
-                `${t.id}|${t.folderRole}|${t.isRead ? 1 : 0}|${t.isStarred ? 1 : 0}|${t.messageCount}|${t.lastMessageAt}`
-            )
-            .join('\n')
-        )
-        .digest('hex')
-        .slice(0, 24)
+      const inboxThreadIds = inboxAll.map((t) => t.id)
+      const inboxTruncated = inboxThreadIds.length >= SYNC_INBOX_ID_LIMIT
 
-      if (clientMailSyncToken && clientMailSyncToken === mailSyncToken && !includeCalendar) {
-        return {
-          status: 200,
-          body: {
-            ok: true,
-            syncedAt: now,
-            unchanged: true,
-            mailSyncToken,
-            inboxThreadIds,
-            threads: [],
-            calendarEvents: []
+      const inboxThreads = inboxAll.slice(0, limit)
+      const seenThreadIds = new Set<string>(inboxThreads.map((t) => t.id))
+      const combinedThreads = [...inboxThreads]
+      if (includeFolders) {
+        for (const mailbox of EXTRA_SYNC_FOLDERS) {
+          const folderThreads = this.db.listThreads({
+            accountIds: [accountId],
+            mailbox,
+            limit: SYNC_EXTRA_FOLDER_LIMIT
+          })
+          for (const t of folderThreads) {
+            if (seenThreadIds.has(t.id)) continue
+            seenThreadIds.add(t.id)
+            combinedThreads.push(t)
           }
         }
       }
 
+      const now = Date.now()
+      const mailSyncToken = createHash('sha256')
+        .update(
+          [
+            includeFolders ? 'folders:1' : 'folders:0',
+            `inbox:${inboxThreadIds.join(',')}`,
+            ...combinedThreads.map(
+              (t) =>
+                `${t.id}|${t.folderRole}|${t.category}|${t.isRead ? 1 : 0}|${t.isStarred ? 1 : 0}|${t.messageCount}|${t.lastMessageAt}`
+            )
+          ].join('\n')
+        )
+        .digest('hex')
+        .slice(0, 24)
+
       const mailUnchanged = Boolean(clientMailSyncToken && clientMailSyncToken === mailSyncToken)
-      const hydratedThreads = mailUnchanged
-        ? []
-        : threads.map((t) => {
-            const detail = this.db.getThreadDetail(t.id)
-            return {
-              id: t.id,
-              subject: t.subject,
-              snippet: t.snippet,
-              latestFrom: t.latestFrom,
-              lastMessageAt: t.lastMessageAt,
-              messageCount: t.messageCount,
-              isRead: t.isRead,
-              isStarred: t.isStarred,
-              isReplied: (detail?.messages || []).some((m) => m.isSent),
-              hasAttachments: t.hasAttachments,
-              category: t.category,
-              folderRole: t.folderRole,
-              signInCode: t.signInCode,
-              messages: (detail?.messages || []).map((m) => {
-                const msgHeaderId = m.messageIdHeader || m.id
-                const bodyOmitted = knownIds.size > 0 && (knownIds.has(m.id) || knownIds.has(msgHeaderId))
-                return {
-                  id: m.id,
-                  remoteId: m.remoteId,
-                  messageIdHeader: msgHeaderId,
-                  fromName: m.from?.name || m.from?.email || 'Unknown',
-                  fromEmail: m.from?.email || '',
-                  to: m.to || [],
-                  subject: m.subject,
-                  snippet: m.snippet,
-                  bodyText: bodyOmitted ? '' : m.bodyText || '',
-                  bodyHtml: bodyOmitted ? '' : m.bodyHtml || '',
-                  bodyOmitted,
-                  sentAt: m.date,
-                  isRead: m.isRead,
-                  isStarred: m.isStarred,
-                  isSelf: m.isSent,
-                  attachments: (m.attachments || []).map((a) => ({
-                    filename: a.filename,
-                    contentType: a.mimeType || 'application/octet-stream',
-                    size: a.size || 0
-                  }))
-                }
-              })
-            }
-          })
 
       const events = includeCalendar
         ? this.db
@@ -513,26 +581,256 @@ export class CompanionBridge {
               endAt: ev.endAt,
               allDay: ev.allDay,
               meetingUrl: ev.meetingUrl,
-              attendees: ev.attendees || []
+              attendees: ev.attendees || [],
+              readOnly: Boolean(ev.readOnly)
             }))
         : []
+
+      const calendarFingerprint = includeCalendar
+        ? createHash('sha256')
+            .update(
+              [...events]
+                .sort((a, b) => a.id.localeCompare(b.id))
+                .map(
+                  (ev) =>
+                    `${ev.id}|${ev.calendarId}|${ev.title}|${ev.location}|${ev.description}|${ev.startAt}|${ev.endAt}|${ev.allDay ? 1 : 0}|${ev.meetingUrl || ''}|${ev.attendees.length}`
+                )
+                .join('\n')
+            )
+            .digest('hex')
+            .slice(0, 24)
+        : undefined
+
+      const calendarUnchanged =
+        !includeCalendar ||
+        Boolean(clientCalendarFingerprint && calendarFingerprint && clientCalendarFingerprint === calendarFingerprint)
+
+      const unchanged = mailUnchanged && calendarUnchanged
+
+      if (unchanged) {
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            syncedAt: now,
+            unchanged: true,
+            mailSyncToken,
+            inboxThreadIds,
+            inboxTruncated,
+            threads: [],
+            calendarEvents: [],
+            ...(calendarFingerprint ? { calendarFingerprint } : {}),
+            calendarSynced: false
+          }
+        }
+      }
+
+      const hydratedThreads = mailUnchanged
+        ? []
+        : combinedThreads.map((t) => {
+            const detail = this.db.getThreadDetail(t.id)
+            const detailMessages = detail?.messages || []
+            const threadUnsubUrl = t.unsubscribeUrl || detailMessages.find((m) => m.unsubscribeUrl)?.unsubscribeUrl
+            const threadUnsubMailto = detailMessages.find((m) => m.unsubscribeMailto)?.unsubscribeMailto
+            return {
+              id: t.id,
+              subject: t.subject,
+              snippet: t.snippet,
+              latestFrom: t.latestFrom,
+              lastMessageAt: t.lastMessageAt,
+              messageCount: t.messageCount,
+              isRead: t.isRead,
+              isStarred: t.isStarred,
+              isReplied: detailMessages.some((m) => m.isSent),
+              hasAttachments: t.hasAttachments,
+              category: t.category,
+              folderRole: t.folderRole,
+              signInCode: t.signInCode,
+              scamWarning: t.scamWarning,
+              trackersBlocked: t.trackersBlocked ?? 0,
+              listUnsubscribe: formatListUnsubscribe(threadUnsubUrl, threadUnsubMailto),
+              messages: detailMessages.map((m) => {
+                const msgHeaderId = m.messageIdHeader || m.id
+                const bodyOmitted = knownIds.size > 0 && (knownIds.has(m.id) || knownIds.has(msgHeaderId))
+                return {
+                  id: m.id,
+                  remoteId: m.remoteId,
+                  messageId: m.messageIdHeader || undefined,
+                  messageIdHeader: msgHeaderId,
+                  fromName: m.from?.name || m.from?.email || 'Unknown',
+                  fromEmail: m.from?.email || '',
+                  to: normalizeAddrList(m.to),
+                  cc: normalizeAddrList(m.cc),
+                  bcc: normalizeAddrList(m.bcc),
+                  subject: m.subject,
+                  snippet: m.snippet,
+                  bodyText: bodyOmitted ? '' : m.bodyText || '',
+                  bodyHtml: bodyOmitted ? '' : m.bodyHtml || '',
+                  bodyOmitted,
+                  sentAt: m.date,
+                  folderRole: m.folderRole || t.folderRole,
+                  isRead: m.isRead,
+                  isStarred: m.isStarred,
+                  isSelf: m.isSent,
+                  listUnsubscribe: formatListUnsubscribe(m.unsubscribeUrl, m.unsubscribeMailto),
+                  attachments: (m.attachments || []).map((a) => ({
+                    id: a.id,
+                    filename: a.filename,
+                    mimeType: a.mimeType || 'application/octet-stream',
+                    contentType: a.mimeType || 'application/octet-stream',
+                    size: a.size || 0
+                  }))
+                }
+              })
+            }
+          })
 
       return {
         status: 200,
         body: {
           ok: true,
           syncedAt: now,
-          unchanged: mailUnchanged && events.length === 0,
+          unchanged: false,
           mailSyncToken,
           inboxThreadIds,
+          inboxTruncated,
           threads: hydratedThreads,
-          calendarEvents: events
+          calendarEvents: events,
+          ...(calendarFingerprint ? { calendarFingerprint } : {}),
+          calendarSynced: includeCalendar
         }
       }
     }
 
+    if (path === '/calendar/create') {
+      const accountId = typeof body.accountId === 'string' ? body.accountId.trim() : ''
+      if (!accountId || !this.isSharedAccount(accountId)) {
+        return { status: 400, body: { ok: false, error: 'Unknown account' } }
+      }
+      const title = typeof body.title === 'string' ? body.title.trim().slice(0, 500) : ''
+      if (!title) {
+        return { status: 400, body: { ok: false, error: 'Event title is required' } }
+      }
+      const startAt = body.startAt
+      const endAt = body.endAt
+      if (
+        typeof startAt !== 'number' ||
+        !Number.isFinite(startAt) ||
+        typeof endAt !== 'number' ||
+        !Number.isFinite(endAt) ||
+        endAt < startAt
+      ) {
+        return { status: 400, body: { ok: false, error: 'Invalid start or end time' } }
+      }
+      if (body.description !== undefined && body.description !== null && typeof body.description !== 'string') {
+        return { status: 400, body: { ok: false, error: 'Invalid event description' } }
+      }
+      if (body.location !== undefined && body.location !== null && typeof body.location !== 'string') {
+        return { status: 400, body: { ok: false, error: 'Invalid event location' } }
+      }
+      if (body.calendarId !== undefined && body.calendarId !== null && typeof body.calendarId !== 'string') {
+        return { status: 400, body: { ok: false, error: 'Invalid calendarId' } }
+      }
+      if (
+        body.attendees !== undefined &&
+        body.attendees !== null &&
+        (!Array.isArray(body.attendees) || !body.attendees.every((a) => typeof a === 'string'))
+      ) {
+        return { status: 400, body: { ok: false, error: 'Invalid attendees list' } }
+      }
+
+      const payload: CreateCalendarEventPayload = {
+        accountId,
+        calendarId: typeof body.calendarId === 'string' && body.calendarId.trim() ? body.calendarId.trim() : undefined,
+        title,
+        description: typeof body.description === 'string' ? body.description : undefined,
+        location: typeof body.location === 'string' ? body.location : undefined,
+        startAt,
+        endAt,
+        allDay: Boolean(body.allDay),
+        attendees: Array.isArray(body.attendees) ? (body.attendees as string[]) : undefined
+      }
+
+      let result: { ok: boolean; id?: string; error?: string }
+      if (this.calendarManager) {
+        result = await this.calendarManager.createEvent(payload)
+      } else {
+        const account = this.db.getAccount(accountId)
+        if (!account) return { status: 400, body: { ok: false, error: 'Unknown account' } }
+        const id = `${account.id}|local|primary|${Date.now()}-${randomBytes(4).toString('hex')}`
+        const { description, descriptionHtml } = normalizeEventDescription(payload.description || '')
+        const meetingUrl = extractMeetingUrl(`${payload.location || ''}\n${description}`, descriptionHtml)
+        this.db.upsertCalendarEvent({
+          id,
+          accountId: account.id,
+          calendarId: payload.calendarId || 'primary',
+          calendarName: account.name,
+          remoteId: id,
+          title: payload.title,
+          description,
+          descriptionHtml,
+          location: payload.location || '',
+          meetingUrl,
+          organizer: { name: account.name || undefined, email: account.email },
+          startAt: payload.startAt,
+          endAt: payload.endAt,
+          allDay: payload.allDay,
+          attendees: (payload.attendees || []).map((email) => ({ email })),
+          status: 'confirmed',
+          source: 'local',
+          readOnly: false
+        })
+        result = { ok: true, id }
+      }
+
+      if (result.ok) {
+        this.broadcastDataUpdated()
+      }
+      return { status: result.ok ? 200 : 500, body: { ...result } }
+    }
+
+    if (path === '/calendar/delete') {
+      const eventId = typeof body.eventId === 'string' ? body.eventId.trim() : ''
+      if (!eventId) {
+        return { status: 400, body: { ok: false, error: 'Missing eventId' } }
+      }
+      if (body.accountId !== undefined && body.accountId !== null && typeof body.accountId !== 'string') {
+        return { status: 400, body: { ok: false, error: 'Invalid accountId' } }
+      }
+      const requestedAccountId = typeof body.accountId === 'string' ? body.accountId.trim() : ''
+      const ev = this.db.getCalendarEventById(eventId)
+      if (!ev) {
+        return { status: 404, body: { ok: false, error: 'Event not found' } }
+      }
+      if (requestedAccountId && ev.accountId !== requestedAccountId) {
+        return { status: 403, body: { ok: false, error: 'Event does not belong to this account' } }
+      }
+      if (!this.isSharedAccount(ev.accountId)) {
+        return { status: 400, body: { ok: false, error: 'Unknown account' } }
+      }
+      if (ev.readOnly) {
+        return { status: 403, body: { ok: false, error: 'Read-only calendar events cannot be deleted' } }
+      }
+
+      let result: { ok: boolean; error?: string }
+      if (this.calendarManager) {
+        result = await this.calendarManager.deleteEvent(eventId)
+      } else {
+        this.db.deleteCalendarEvent(eventId)
+        result = { ok: true }
+      }
+
+      if (result.ok) {
+        this.broadcastDataUpdated()
+      }
+      return { status: result.ok ? 200 : 500, body: { ...result } }
+    }
+
     if (path === '/mutate') {
-      const action = body.action as 'read' | 'unread' | 'star' | 'unstar' | 'archive' | 'trash' | 'delete' | undefined
+      const rawAction = typeof body.action === 'string' ? body.action : ''
+      const action = ALLOWED_MUTATE_ACTIONS.has(rawAction)
+        ? (rawAction as 'read' | 'unread' | 'star' | 'unstar' | 'archive' | 'unarchive' | 'trash' | 'delete')
+        : undefined
       const thread = typeof body.threadId === 'string' ? this.db.getThreadDetail(body.threadId) : null
       if (!thread || !action || !this.isSharedAccount(thread.accountId)) {
         return { status: 400, body: { ok: false, error: 'Unknown thread or action' } }
@@ -548,8 +846,10 @@ export class CompanionBridge {
       } else if (action === 'star' || action === 'unstar') {
         this.db.setThreadStarred([tid], action === 'star')
         void this.syncManager.syncThreadMutationToRemote([tid], action)
-      } else if (action === 'archive' || action === 'trash') {
-        const role: Folder['role'] = action === 'archive' ? 'archive' : 'trash'
+      } else if (action === 'archive' || action === 'unarchive' || action === 'trash') {
+        const role: Folder['role'] =
+          action === 'archive' ? 'archive' : action === 'trash' ? 'trash' : 'inbox'
+        const targetFolderName = action === 'unarchive' ? 'Inbox' : undefined
         const detail = this.db.getThreadDetail(tid)
         const snapshots = detail
           ? [
@@ -569,8 +869,8 @@ export class CompanionBridge {
               }
             ]
           : []
-        this.db.moveThreads([tid], role)
-        void this.syncManager.syncThreadMutationToRemote([tid], 'move', role, snapshots)
+        this.db.moveThreads([tid], role, targetFolderName)
+        void this.syncManager.syncThreadMutationToRemote([tid], 'move', role, snapshots, targetFolderName)
       } else if (action === 'delete') {
         const detail = this.db.getThreadDetail(tid)
         const snapshots = detail
@@ -603,15 +903,33 @@ export class CompanionBridge {
       if (sent.to.length === 0 || !this.isSharedAccount(sent.accountId)) {
         return { status: 400, body: { ok: false, error: 'Missing recipients or unknown account' } }
       }
+      if (body.inReplyTo !== undefined && body.inReplyTo !== null && typeof body.inReplyTo !== 'string') {
+        throw new TypeError('inReplyTo must be text.')
+      }
+      if (body.references !== undefined && body.references !== null && typeof body.references !== 'string') {
+        throw new TypeError('references must be text.')
+      }
+      const inReplyTo = cleanHeaderValue(body.inReplyTo)
+      const references = cleanHeaderValue(body.references)
+      const replyToMessageId = cleanHeaderValue(sent.replyToMessageId) || inReplyTo
+      const threadId =
+        sent.threadId && this.db.getThreadDetail(sent.threadId)?.accountId === sent.accountId
+          ? sent.threadId
+          : undefined
+
       const escapedText = sent.bodyText.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
-      const payload = {
+      const payload: SendEmailPayload & { inReplyTo?: string; references?: string } = {
         accountId: sent.accountId,
         to: sent.to,
         cc: sent.cc || [],
         bcc: sent.bcc || [],
         subject: sent.subject || '(No subject)',
         bodyHtml: `<p>${escapedText.replace(/\n/g, '<br/>')}</p>`,
-        bodyText: sent.bodyText
+        bodyText: sent.bodyText,
+        ...(replyToMessageId ? { replyToMessageId } : {}),
+        ...(inReplyTo ? { inReplyTo } : {}),
+        ...(references ? { references } : {}),
+        ...(threadId ? { threadId } : {})
       }
       const result = await this.syncManager.sendEmail(payload)
       this.broadcastDataUpdated()

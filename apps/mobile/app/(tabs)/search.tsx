@@ -7,12 +7,38 @@ import * as Haptics from 'expo-haptics'
 import { Search as SearchIcon, Trash2, X } from 'lucide-react-native'
 import { getThemeTokens, parseSearchQuery } from '@everybox/shared'
 import { useMobileStore } from '../../src/store/useMobileStore'
-import type { MobileThreadItem } from '../../src/data/demoData'
-import { searchThreadIdsFts } from '../../src/db/mobileDatabase'
+import type { MobileFolderRole, MobileThreadItem } from '../../src/data/demoData'
+import {
+  loadThreadMessages,
+  loadThreadsByIds,
+  searchThreadIdsFts
+} from '../../src/db/mobileDatabase'
 import { AccountBadge } from '../../src/components/AccountBadge'
 import { IntentSlotBar } from '../../src/components/IntentSlotBar'
 
 const EXAMPLE_QUERIES = ['pdf from maya', 'is:unread', 'from:devon', 'code']
+
+const FOLDER_LABELS: Record<MobileFolderRole, string> = {
+  inbox: 'Inbox',
+  sent: 'Sent',
+  drafts: 'Drafts',
+  archive: 'Archive',
+  trash: 'Trash',
+  junk: 'Junk'
+}
+
+function normalizeSearchFolder(raw: string): MobileFolderRole | 'starred' | 'all' | null {
+  const s = raw.trim().toLowerCase()
+  if (s === 'inbox') return 'inbox'
+  if (s === 'sent') return 'sent'
+  if (s === 'draft' || s === 'drafts') return 'drafts'
+  if (s === 'archive' || s === 'archived') return 'archive'
+  if (s === 'trash' || s === 'deleted' || s === 'bin') return 'trash'
+  if (s === 'junk' || s === 'spam') return 'junk'
+  if (s === 'starred' || s === 'star') return 'starred'
+  if (s === 'all' || s === 'anywhere') return 'all'
+  return null
+}
 
 export default function SearchScreen() {
   const router = useRouter()
@@ -24,10 +50,7 @@ export default function SearchScreen() {
   const focusAccountId = useMobileStore((s) => s.focusAccountId)
   const threads = useMobileStore((s) => s.threads)
   const smartIntentBarEnabled = useMobileStore((s) => s.smartIntentBarEnabled)
-  const archiveThread = useMobileStore((s) => s.archiveThread)
-  const markThreadRead = useMobileStore((s) => s.markThreadRead)
-  const toggleStarThread = useMobileStore((s) => s.toggleStarThread)
-  const showToast = useMobileStore((s) => s.showToast)
+  const bulkThreadAction = useMobileStore((s) => s.bulkThreadAction)
 
   const [query, setQuery] = useState('')
   const [searchAllAccounts, setSearchAllAccounts] = useState(true)
@@ -43,35 +66,162 @@ export default function SearchScreen() {
     return searchThreadIdsFts(parsed.textQuery)
   }, [isDemoMode, parsed.textQuery])
 
+  // Hydrate older threads matched by FTS that aren't in the in-memory Zustand slice
+  const candidateThreads = useMemo(() => {
+    if (isDemoMode || !ftsHits || ftsHits.size === 0) return threads
+    const inMemoryIds = new Set(threads.map((t) => t.id))
+    const missingIds: string[] = []
+    for (const id of ftsHits) {
+      if (!inMemoryIds.has(id)) missingIds.push(id)
+    }
+    if (missingIds.length === 0) return threads
+    try {
+      const hydrated = loadThreadsByIds(missingIds)
+      if (hydrated.length === 0) return threads
+      return [...threads, ...hydrated].sort((a, b) => b.lastMessageAt - a.lastMessageAt)
+    } catch {
+      return threads
+    }
+  }, [threads, ftsHits, isDemoMode])
+
   const results = useMemo(() => {
-    return threads.filter((t) => {
-      if (!includeTrash && (t.folderRole === 'trash' || t.folderRole === 'junk')) {
+    const requestedFolder = parsed.folder ? normalizeSearchFolder(parsed.folder) : null
+    const allowTrashByFolder =
+      requestedFolder === 'trash' || requestedFolder === 'junk' || requestedFolder === 'all'
+    const fromNeedle = parsed.from?.toLowerCase()
+    const toNeedle = parsed.to?.toLowerCase()
+    const attTypeNeedle = parsed.attachmentType?.toLowerCase()
+    const textNeedle = parsed.textQuery?.toLowerCase()
+
+    const msgCache = new Map<string, MobileThreadItem['messages']>()
+    const getMessages = (t: MobileThreadItem): MobileThreadItem['messages'] => {
+      if (t.messages.length > 0 || isDemoMode) return t.messages
+      const cached = msgCache.get(t.id)
+      if (cached) return cached
+      try {
+        const loaded = loadThreadMessages(t.id)
+        msgCache.set(t.id, loaded)
+        return loaded
+      } catch {
+        msgCache.set(t.id, [])
+        return []
+      }
+    }
+
+    return candidateThreads.filter((t) => {
+      if (
+        !includeTrash &&
+        !allowTrashByFolder &&
+        (t.folderRole === 'trash' || t.folderRole === 'junk')
+      ) {
         return false
       }
       if (!searchAllAccounts && focusAccountId !== 'all' && t.accountId !== focusAccountId) {
         return false
       }
+      if (requestedFolder && requestedFolder !== 'all') {
+        if (requestedFolder === 'starred') {
+          if (!t.isStarred) return false
+        } else if (t.folderRole !== requestedFolder) {
+          return false
+        }
+      }
       if (parsed.isUnread && t.isRead) return false
       if (parsed.hasAttachment && !t.hasAttachments) return false
-      if (parsed.from) {
-        const hay = `${t.latestFrom.name} ${t.latestFrom.email}`.toLowerCase()
-        if (!hay.includes(parsed.from.toLowerCase())) return false
-      }
-      if (parsed.textQuery) {
+      if (parsed.afterDate !== undefined && t.lastMessageAt < parsed.afterDate) return false
+      if (parsed.beforeDate !== undefined && t.lastMessageAt >= parsed.beforeDate) return false
+
+      if (textNeedle) {
         if (ftsHits !== null) {
           if (!ftsHits.has(t.id)) return false
         } else {
           const hay = `${t.latestFrom.name} ${t.latestFrom.email} ${t.subject} ${t.snippet} ${t.signInCode ?? ''}`.toLowerCase()
-          if (!hay.includes(parsed.textQuery.toLowerCase())) return false
+          if (!hay.includes(textNeedle)) return false
         }
       }
+
+      if (fromNeedle) {
+        const latestHay = `${t.latestFrom.name} ${t.latestFrom.email}`.toLowerCase()
+        if (!latestHay.includes(fromNeedle)) {
+          const msgs = getMessages(t)
+          const anyFromMatch = msgs.some((m) =>
+            `${m.fromName} ${m.fromEmail}`.toLowerCase().includes(fromNeedle)
+          )
+          if (!anyFromMatch) return false
+        }
+      }
+
+      if (toNeedle) {
+        const msgs = getMessages(t)
+        const anyToMatch = msgs.some((m) => {
+          if (m.toLabel.toLowerCase().includes(toNeedle)) return true
+          if (
+            m.toAddresses?.some((a) => `${a.name ?? ''} ${a.email}`.toLowerCase().includes(toNeedle))
+          ) {
+            return true
+          }
+          if (
+            m.ccAddresses?.some((a) => `${a.name ?? ''} ${a.email}`.toLowerCase().includes(toNeedle))
+          ) {
+            return true
+          }
+          return false
+        })
+        if (!anyToMatch) return false
+      }
+
+      if (parsed.sentByMe) {
+        if (t.folderRole !== 'sent' && !t.isReplied) {
+          const msgs = getMessages(t)
+          if (!msgs.some((m) => m.isSelf || m.folderRole === 'sent')) return false
+        }
+      }
+
+      if (attTypeNeedle) {
+        const msgs = getMessages(t)
+        const anyAttMatch = msgs.some((m) => {
+          const atts =
+            m.attachments && m.attachments.length > 0
+              ? m.attachments
+              : m.attachment
+                ? [m.attachment]
+                : []
+          return atts.some((att) => {
+            const nameLower = att.filename.toLowerCase()
+            const mimeLower =
+              'mimeType' in att && typeof att.mimeType === 'string'
+                ? att.mimeType.toLowerCase()
+                : ''
+            return (
+              nameLower.includes(`.${attTypeNeedle}`) ||
+              nameLower.includes(attTypeNeedle) ||
+              mimeLower.includes(attTypeNeedle)
+            )
+          })
+        })
+        if (!anyAttMatch) return false
+      }
+
       return true
     })
-  }, [threads, parsed, ftsHits, includeTrash, searchAllAccounts, focusAccountId])
+  }, [candidateThreads, parsed, ftsHits, includeTrash, searchAllAccounts, focusAccountId, isDemoMode])
 
   const renderResult = useCallback(
     ({ item: t }: { item: MobileThreadItem }) => {
-      const isTrash = t.folderRole === 'trash' || t.folderRole === 'junk'
+      const isTrashOrJunk = t.folderRole === 'trash' || t.folderRole === 'junk'
+      const isInbox = t.folderRole === 'inbox'
+      const folderLabel = FOLDER_LABELS[t.folderRole] ?? 'Inbox'
+      const badgeBg = isTrashOrJunk
+        ? theme.dangerSoft
+        : isInbox
+          ? theme.accentSoft
+          : theme.bgMain
+      const badgeColor = isTrashOrJunk
+        ? theme.danger
+        : isInbox
+          ? theme.accentText
+          : theme.textSecondary
+
       return (
         <Pressable
           onPress={() => router.push({ pathname: '/thread/[id]', params: { id: t.id } })}
@@ -87,20 +237,8 @@ export default function SearchScreen() {
                 {t.latestFrom.name}
               </Text>
             </View>
-            <View
-              style={[
-                styles.folderBadge,
-                { backgroundColor: isTrash ? theme.dangerSoft : theme.accentSoft }
-              ]}
-            >
-              <Text
-                style={[
-                  styles.folderBadgeText,
-                  { color: isTrash ? theme.danger : theme.accentText }
-                ]}
-              >
-                {t.folderRole === 'trash' ? 'Trash' : 'Inbox'}
-              </Text>
+            <View style={[styles.folderBadge, { backgroundColor: badgeBg }]}>
+              <Text style={[styles.folderBadgeText, { color: badgeColor }]}>{folderLabel}</Text>
             </View>
           </View>
           <Text numberOfLines={1} style={[styles.subjectText, { color: theme.textPrimary }]}>
@@ -230,16 +368,15 @@ export default function SearchScreen() {
                   themeId={themeId}
                   threads={threads}
                   onExecute={({ action, matchedThreads }) => {
-                    for (const t of matchedThreads) {
-                      if (action.type === 'archive') archiveThread(t.id)
-                      else if (action.type === 'markRead') markThreadRead(t.id, true)
-                      else if (action.type === 'star' && !t.isStarred) toggleStarThread(t.id)
+                    const ids = matchedThreads.map((t) => t.id)
+                    if (ids.length === 0) return
+                    if (action.type === 'archive') {
+                      bulkThreadAction(ids, 'archive')
+                    } else if (action.type === 'markRead') {
+                      bulkThreadAction(ids, 'read')
+                    } else if (action.type === 'star') {
+                      bulkThreadAction(ids, 'star')
                     }
-                    showToast(
-                      `${action.label} applied to ${matchedThreads.length} thread${matchedThreads.length === 1 ? '' : 's'}`,
-                      undefined,
-                      2600
-                    )
                   }}
                 />
               )}

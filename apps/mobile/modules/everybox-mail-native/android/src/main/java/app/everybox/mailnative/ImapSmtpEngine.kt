@@ -39,6 +39,11 @@ internal data class ImapAccountConfig(
 
 internal class ImapSmtpEngine {
 
+  companion object {
+    private const val MAX_INBOX_RECONCILE_UIDS = 500
+    private const val DEFAULT_SECONDARY_FOLDER_LIMIT = 25
+  }
+
   private fun createImapProperties(cfg: ImapAccountConfig, readTimeoutMs: Int): Properties {
     val props = Properties()
     val protocol = if (cfg.imapSecure) "imaps" else "imap"
@@ -159,7 +164,8 @@ internal class ImapSmtpEngine {
     cfg: ImapAccountConfig,
     maxInboxMessages: Int = 40,
     maxSentMessages: Int = 15,
-    knownUidsByFolder: Map<String, Pair<Long, Set<Long>>> = emptyMap()
+    knownUidsByFolder: Map<String, Pair<Long, Set<Long>>> = emptyMap(),
+    maxSecondaryMessages: Int = DEFAULT_SECONDARY_FOLDER_LIMIT
   ): Map<String, Any?> {
     var store: Store? = null
     try {
@@ -168,15 +174,28 @@ internal class ImapSmtpEngine {
       val messagesOut = mutableListOf<Map<String, Any?>>()
       val flagUpdatesOut = mutableListOf<Map<String, Any?>>()
       val folderStates = mutableMapOf<String, Map<String, Any?>>()
+      var inboxUids: List<Long> = emptyList()
+      var inboxTruncated = false
 
       val targets = mutableListOf<Pair<String, Int>>()
       targets.add("inbox" to maxInboxMessages)
-      if (specialFolders.containsKey("sent") && maxSentMessages > 0) {
-        targets.add("sent" to maxSentMessages)
+      if (maxSentMessages > 0) {
+        if (specialFolders.containsKey("sent")) {
+          targets.add("sent" to maxSentMessages)
+        }
+        if (maxSecondaryMessages > 0) {
+          for (secondaryRole in listOf("archive", "trash", "drafts")) {
+            if (specialFolders.containsKey(secondaryRole)) {
+              targets.add(secondaryRole to maxSecondaryMessages)
+            }
+          }
+        }
       }
 
+      val syncedPaths = mutableSetOf<String>()
       for ((role, limit) in targets) {
         val folderPath = specialFolders[role] ?: continue
+        if (!syncedPaths.add(folderPath)) continue
         val folder = store.getFolder(folderPath)
         if (!folder.exists()) continue
         try {
@@ -187,6 +206,7 @@ internal class ImapSmtpEngine {
           var maxUid = 0L
           val presentUids = mutableListOf<Long>()
           var truncated = false
+          var start = 1
 
           val knownEntry = knownUidsByFolder[folderPath]
           val cachedUids = if (knownEntry != null && uidValidity != 0L && knownEntry.first == uidValidity) {
@@ -195,8 +215,8 @@ internal class ImapSmtpEngine {
             emptySet()
           }
 
-          if (total > 0) {
-            val start = maxOf(1, total - limit + 1)
+          if (total > 0 && limit > 0) {
+            start = maxOf(1, total - limit + 1)
             truncated = start > 1
             val msgs = folder.getMessages(start, total)
             val fp = FetchProfile()
@@ -233,6 +253,10 @@ internal class ImapSmtpEngine {
             if (newMsgs.isNotEmpty()) {
               val envFp = FetchProfile()
               envFp.add(FetchProfile.Item.ENVELOPE)
+              envFp.add("In-Reply-To")
+              envFp.add("References")
+              envFp.add("List-Unsubscribe")
+              envFp.add("Auto-Submitted")
               folder.fetch(newMsgs.map { it.first }.toTypedArray(), envFp)
               for ((msg, uid) in newMsgs) {
                 try {
@@ -245,6 +269,42 @@ internal class ImapSmtpEngine {
             }
           }
 
+          if (role == "inbox") {
+            if (total > 0) {
+              val reconcileStart = maxOf(1, total - MAX_INBOX_RECONCILE_UIDS + 1)
+              inboxTruncated = total > MAX_INBOX_RECONCILE_UIDS
+              val allInboxUids = mutableListOf<Long>()
+              allInboxUids.addAll(presentUids)
+              val olderEnd = if (presentUids.isEmpty()) total else start - 1
+              if (reconcileStart <= olderEnd) {
+                val olderMsgs = folder.getMessages(reconcileStart, olderEnd)
+                val uidFp = FetchProfile()
+                uidFp.add(UIDFolder.FetchProfileItem.UID)
+                folder.fetch(olderMsgs, uidFp)
+                for (olderMsg in olderMsgs.reversed()) {
+                  try {
+                    val uid = try {
+                      uidFolder?.getUID(olderMsg) ?: olderMsg.messageNumber.toLong()
+                    } catch (_: Throwable) {
+                      olderMsg.messageNumber.toLong()
+                    }
+                    allInboxUids.add(uid)
+                  } catch (_: Throwable) {
+                    // Skip malformed message rather than aborting UID reconciliation
+                  }
+                }
+              }
+              inboxUids = if (allInboxUids.size > MAX_INBOX_RECONCILE_UIDS) {
+                allInboxUids.take(MAX_INBOX_RECONCILE_UIDS)
+              } else {
+                allInboxUids
+              }
+            } else {
+              inboxUids = emptyList()
+              inboxTruncated = false
+            }
+          }
+
           folderStates[folderPath] = mapOf(
             "role" to role,
             "uidValidity" to uidValidity,
@@ -253,6 +313,9 @@ internal class ImapSmtpEngine {
             "presentUids" to presentUids,
             "truncated" to truncated
           )
+        } catch (err: Throwable) {
+          if (role == "inbox") throw err
+          // Skip unreadable secondary folder (e.g. non-selectable Archive/Drafts) rather than aborting sync
         } finally {
           if (folder.isOpen) {
             try { folder.close(false) } catch (_: Throwable) {}
@@ -265,7 +328,9 @@ internal class ImapSmtpEngine {
         "specialFolders" to specialFolders,
         "folderStates" to folderStates,
         "messages" to messagesOut,
-        "flagUpdates" to flagUpdatesOut
+        "flagUpdates" to flagUpdatesOut,
+        "inboxUids" to inboxUids,
+        "inboxTruncated" to inboxTruncated
       )
     } finally {
       try { store?.close() } catch (_: Throwable) {}
@@ -445,15 +510,19 @@ internal class ImapSmtpEngine {
   ): Map<String, Any?> {
     val fromArr = msg.from
     val from = parseAddress(fromArr?.firstOrNull())
-    val toList = (msg.getRecipients(Message.RecipientType.TO) ?: emptyArray()).map { parseAddress(it) }
-    val ccList = (msg.getRecipients(Message.RecipientType.CC) ?: emptyArray()).map { parseAddress(it) }
+    val toList = safeRecipients(msg, Message.RecipientType.TO)
+    val ccList = safeRecipients(msg, Message.RecipientType.CC)
+    val bccList = safeRecipients(msg, Message.RecipientType.BCC)
     val subject = decodeHeader(msg.subject) ?: "(No subject)"
     // A message without a Message-ID gets none: a made-up id is one a sender could copy into their
     // own header to be filed into this conversation
     val messageId = msg.getHeader("Message-ID")?.firstOrNull()?.trim()?.takeIf { it.isNotEmpty() }
     val inReplyTo = msg.getHeader("In-Reply-To")?.firstOrNull()?.trim()
     val references = msg.getHeader("References")?.firstOrNull()?.trim()
-    val listUnsubscribe = msg.getHeader("List-Unsubscribe")?.firstOrNull()?.trim()
+    val listUnsubscribe = msg.getHeader("List-Unsubscribe")?.firstOrNull()?.trim()?.takeIf { it.isNotEmpty() }
+    val autoSubmittedRaw = msg.getHeader("Auto-Submitted")?.firstOrNull()?.trim()
+    val autoSubmitted = !autoSubmittedRaw.isNullOrEmpty() &&
+      !autoSubmittedRaw.substringBefore(";").trim().equals("no", ignoreCase = true)
     val sentAt = (msg.receivedDate ?: msg.sentDate ?: Date()).time
     val isRead = msg.flags.contains(Flags.Flag.SEEN)
     val isStarred = msg.flags.contains(Flags.Flag.FLAGGED)
@@ -482,10 +551,15 @@ internal class ImapSmtpEngine {
       "inReplyTo" to inReplyTo,
       "references" to references,
       "listUnsubscribe" to listUnsubscribe,
+      "autoSubmitted" to autoSubmitted,
       "fromName" to from["name"],
       "fromEmail" to from["email"],
       "to" to toList,
       "cc" to ccList,
+      "bcc" to bccList,
+      "toAddresses" to toList,
+      "ccAddresses" to ccList,
+      "bccAddresses" to bccList,
       "subject" to subject,
       "snippet" to snippet,
       "bodyText" to fallbackText.take(50_000),
@@ -497,6 +571,15 @@ internal class ImapSmtpEngine {
       "isSelf" to isSelf,
       "attachments" to content.attachments
     )
+  }
+
+  private fun safeRecipients(msg: Message, type: Message.RecipientType): List<Map<String, String>> {
+    val recipients = try {
+      msg.getRecipients(type)
+    } catch (_: Throwable) {
+      null
+    } ?: emptyArray()
+    return recipients.map { parseAddress(it) }
   }
 
   private class ExtractedContent {

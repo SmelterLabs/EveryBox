@@ -16,6 +16,7 @@ import { useLocalSearchParams, useNavigation, useRouter } from 'expo-router'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import * as Haptics from 'expo-haptics'
 import {
+  ArrowLeft,
   Check,
   ChevronDown,
   ChevronUp,
@@ -67,9 +68,13 @@ export default function ComposerScreen() {
     draftId?: string
     threadId?: string
     to?: string
+    cc?: string
+    bcc?: string
     subject?: string
     body?: string
     mode?: string
+    inReplyTo?: string
+    references?: string
   }>()
   const router = useRouter()
   const navigation = useNavigation()
@@ -137,10 +142,11 @@ export default function ComposerScreen() {
 
     let to: string[] = []
     let cc: string[] = []
+    let bcc: string[] = []
     let subject = params.subject || ''
     let quotedText = ''
     let quotedPreview = ''
-    let inReplyTo = ''
+    let inReplyTo = params.inReplyTo || ''
 
     if (replyThread && (mode === 'Reply' || mode === 'Reply All' || mode === 'Forward')) {
       const threadMessages =
@@ -179,9 +185,11 @@ export default function ComposerScreen() {
       const quote = buildQuotedMessageBlock(replyThread, threadMessages, mode)
       quotedText = quote.fullQuoteText
       quotedPreview = quote.previewLine
-      inReplyTo = quote.inReplyTo
-    } else if (params.to) {
-      to = dedupeRecipients(parseRecipientTokens(params.to))
+      inReplyTo = quote.inReplyTo || params.inReplyTo || ''
+    } else {
+      if (params.to) to = dedupeRecipients(parseRecipientTokens(params.to))
+      if (params.cc) cc = dedupeRecipients(parseRecipientTokens(params.cc))
+      if (params.bcc) bcc = dedupeRecipients(parseRecipientTokens(params.bcc))
     }
 
     return {
@@ -190,7 +198,7 @@ export default function ComposerScreen() {
       mode,
       to,
       cc,
-      bcc: [] as string[],
+      bcc,
       subject,
       body: params.body || '',
       quotedText,
@@ -523,20 +531,37 @@ export default function ComposerScreen() {
 
   if (!activeAccount) {
     return (
-      <View
-        style={[
-          styles.container,
-          {
-            backgroundColor: theme.bgMain,
-            justifyContent: 'center',
-            alignItems: 'center',
-            padding: 24
-          }
-        ]}
-      >
-        <Text style={{ color: theme.textSecondary, textAlign: 'center' }}>
-          Connect an email account in Settings before composing.
-        </Text>
+      <View style={[styles.container, { backgroundColor: theme.bgMain }]}>
+        <View
+          style={[
+            styles.fallbackBar,
+            {
+              paddingTop: insets.top + 4,
+              backgroundColor: theme.bgMain,
+              borderBottomColor: theme.borderSubtle
+            }
+          ]}
+        >
+          <Pressable
+            onPress={() => router.back()}
+            accessibilityLabel="Close composer"
+            style={styles.iconBtn}
+          >
+            <ArrowLeft size={22} color={theme.textPrimary} strokeWidth={2.1} />
+          </Pressable>
+          <Text style={[styles.modeTitle, { color: theme.textPrimary }]}>Compose</Text>
+        </View>
+        <View style={styles.fallbackBody}>
+          <Text style={{ color: theme.textSecondary, textAlign: 'center', fontSize: 15 }}>
+            Connect an email account in Settings before composing.
+          </Text>
+          <Pressable
+            onPress={() => router.back()}
+            style={[styles.fallbackBtn, { backgroundColor: theme.bgElevated }]}
+          >
+            <Text style={[styles.fallbackBtnText, { color: theme.textPrimary }]}>Go Back</Text>
+          </Pressable>
+        </View>
       </View>
     )
   }
@@ -909,6 +934,32 @@ export default function ComposerScreen() {
 
 const styles = StyleSheet.create({
   container: { flex: 1 },
+  fallbackBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 6,
+    paddingBottom: 4,
+    borderBottomWidth: 1
+  },
+  fallbackBody: {
+    flex: 1,
+    justifyContent: 'center',
+    alignItems: 'center',
+    padding: 24,
+    gap: 14
+  },
+  fallbackBtn: {
+    height: 44,
+    paddingHorizontal: 18,
+    borderRadius: 12,
+    alignItems: 'center',
+    justifyContent: 'center'
+  },
+  fallbackBtnText: {
+    fontSize: 14,
+    fontWeight: '600'
+  },
   topHairline: { height: 3, width: '100%' },
   header: {
     flexDirection: 'row',

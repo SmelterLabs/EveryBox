@@ -36,7 +36,7 @@ export const UndoFuseSnackbar: React.FC<UndoFuseSnackbarProps> = ({ bottomOffset
   }, [toast?.id])
 
   const fuseBarStyle = useAnimatedStyle(() => ({
-    transform: [{ scaleX: progress.value }]
+    width: `${Math.max(0, Math.min(100, progress.value * 100))}%`
   }))
 
   if (!toast) return null
@@ -135,8 +135,8 @@ const styles = StyleSheet.create({
   fuseBar: {
     position: 'absolute',
     left: 0,
-    right: 0,
     bottom: 0,
+    alignSelf: 'flex-start',
     height: 3
   },
   undoText: {

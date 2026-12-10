@@ -1,6 +1,8 @@
-import React, { useEffect, useMemo, useState } from 'react'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
 import {
+  Alert,
   KeyboardAvoidingView,
+  Linking,
   Platform,
   Pressable,
   ScrollView,
@@ -14,12 +16,16 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import * as Clipboard from 'expo-clipboard'
 import * as Haptics from 'expo-haptics'
 import {
+  AlertTriangle,
   Archive,
   ArrowLeft,
   ChevronDown,
   ChevronRight,
   Copy,
   Forward,
+  Inbox,
+  Mail,
+  MailMinus,
   Paperclip,
   Reply,
   ReplyAll,
@@ -34,16 +40,85 @@ import { draftThreadReplyAi, summarizeThreadAi } from '../../src/ai/mobileAi'
 import { buildReplySubject } from '../../src/compose/composerUtils'
 import { loadThreadMessages } from '../../src/db/mobileDatabase'
 import { useMobileStore } from '../../src/store/useMobileStore'
-import type { VoiceToneKey } from '../../src/data/demoData'
+import type { MobileThreadItem, VoiceToneKey } from '../../src/data/demoData'
 import { AccountBadge } from '../../src/components/AccountBadge'
+import { linkToOpen } from '../../src/components/emailDocument'
 import { SandboxedEmailView } from '../../src/components/SandboxedEmailView'
-import { UndoFuseSnackbar } from '../../src/components/UndoFuseSnackbar'
 
 const VOICE_OPTIONS: { key: VoiceToneKey; label: string }[] = [
   { key: 'colleague', label: 'Colleague' },
   { key: 'executive', label: 'Executive' },
   { key: 'personal', label: 'Warm' }
 ]
+
+function formatReplySubject(subject: string): string {
+  const trimmed = (subject || '').trim()
+  if (!trimmed) return 'Re: (No subject)'
+  return /^re:/i.test(trimmed) ? trimmed : `Re: ${trimmed}`
+}
+
+function formatForwardSubject(subject: string): string {
+  const trimmed = (subject || '').trim()
+  if (!trimmed) return 'Fwd: (No subject)'
+  return /^(?:fwd|fw):/i.test(trimmed) ? trimmed : `Fwd: ${trimmed}`
+}
+
+function parseSafeUnsubscribeUrl(raw?: string | null): string | null {
+  if (!raw || !raw.trim()) return null
+  const candidates: string[] = []
+  const bracketMatches = raw.match(/<([^>]+)>/g)
+  if (bracketMatches && bracketMatches.length > 0) {
+    for (const m of bracketMatches) {
+      candidates.push(m.slice(1, -1).trim())
+    }
+  } else {
+    for (const part of raw.split(',')) {
+      candidates.push(part.trim())
+    }
+  }
+
+  let mailtoFallback: string | null = null
+  for (const c of candidates) {
+    const normalized = /^https:\/\/[^/]+$/i.test(c) ? `${c}/` : c
+    const safe = linkToOpen(normalized)
+    if (!safe) continue
+    if (safe.startsWith('https://')) return safe
+    if (safe.startsWith('mailto:') && !mailtoFallback) mailtoFallback = safe
+  }
+  return mailtoFallback
+}
+
+function buildQuotedBody(msg: MobileThreadItem['messages'][number] | undefined): string {
+  if (!msg) return ''
+  const header = `On ${msg.dateLabel} at ${msg.timeLabel}, ${msg.fromName} <${msg.fromEmail}> wrote:`
+  const quoted = (msg.body || msg.snippet || '')
+    .split('\n')
+    .map((line) => `> ${line}`)
+    .join('\n')
+  return `\n\n${header}\n${quoted}`
+}
+
+function buildForwardedBody(
+  subject: string,
+  msg: MobileThreadItem['messages'][number] | undefined
+): string {
+  if (!msg) return ''
+  const toLine =
+    msg.toAddresses && msg.toAddresses.length > 0
+      ? msg.toAddresses.map((a) => (a.name ? `${a.name} <${a.email}>` : a.email)).join(', ')
+      : msg.toLabel
+  return [
+    '',
+    '',
+    '---------- Forwarded message ----------',
+    `From: ${msg.fromName} <${msg.fromEmail}>`,
+    `Date: ${msg.dateLabel}, ${msg.timeLabel}`,
+    `Subject: ${subject}`,
+    `To: ${toLine}`,
+    '',
+    msg.body || msg.snippet || ''
+  ].join('\n')
+}
 
 export default function ThreadReaderScreen() {
   const { id } = useLocalSearchParams<{ id: string }>()
@@ -54,9 +129,12 @@ export default function ThreadReaderScreen() {
   const isDemoMode = useMobileStore((s) => s.isDemoMode)
   const aiConfig = useMobileStore((s) => s.aiConfig)
   const thread = useMobileStore((s) => s.threads.find((t) => t.id === id))
+  const markThreadRead = useMobileStore((s) => s.markThreadRead)
   const toggleStarThread = useMobileStore((s) => s.toggleStarThread)
   const archiveThread = useMobileStore((s) => s.archiveThread)
+  const unarchiveThread = useMobileStore((s) => s.unarchiveThread)
   const trashThread = useMobileStore((s) => s.trashThread)
+  const deleteThreadPermanently = useMobileStore((s) => s.deleteThreadPermanently)
   const sendReplyWithUndo = useMobileStore((s) => s.sendReplyWithUndo)
   const showToast = useMobileStore((s) => s.showToast)
 
@@ -87,11 +165,24 @@ export default function ThreadReaderScreen() {
   )
 
   const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({})
+  const [expandedDetailsIds, setExpandedDetailsIds] = useState<Record<string, boolean>>({})
   const [voice, setVoice] = useState<VoiceToneKey>('colleague')
   const [draftText, setDraftText] = useState(thread?.aiDrafts?.colleague ?? '')
   const [quickReply, setQuickReply] = useState('')
   const [aiSummary, setAiSummary] = useState<string | null>(null)
   const [aiBusy, setAiBusy] = useState(false)
+
+  // Auto-mark thread read once when opened (covers Brief, Search, and Push Notifications)
+  const autoMarkedReadRef = useRef<string | null>(null)
+  useEffect(() => {
+    if (!thread) return
+    if (autoMarkedReadRef.current !== thread.id) {
+      autoMarkedReadRef.current = thread.id
+      if (!thread.isRead) {
+        markThreadRead(thread.id, true)
+      }
+    }
+  }, [thread?.id])
 
   useEffect(() => {
     if (!thread) return
@@ -100,16 +191,152 @@ export default function ThreadReaderScreen() {
       init[m.id] = idx === messages.length - 1
     })
     setExpandedIds(init)
+    setExpandedDetailsIds({})
     setVoice('colleague')
     setDraftText(thread.aiDrafts?.colleague ?? '')
+    setAiSummary(null)
   }, [thread?.id])
+
+  const unsubscribeUrl = useMemo(() => {
+    if (!thread) return null
+    return parseSafeUnsubscribeUrl(
+      thread.listUnsubscribe || [...messages].reverse().find((m) => m.listUnsubscribe)?.listUnsubscribe
+    )
+  }, [thread?.listUnsubscribe, messages])
 
   if (!thread) {
     return (
-      <View style={[styles.container, { backgroundColor: theme.bgMain, justifyContent: 'center', alignItems: 'center' }]}>
-        <Text style={{ color: theme.textSecondary }}>Conversation not found.</Text>
+      <View style={[styles.container, { backgroundColor: theme.bgMain }]}>
+        <View
+          style={[
+            styles.topBar,
+            {
+              paddingTop: insets.top + 4,
+              backgroundColor: theme.bgMain,
+              borderBottomColor: theme.borderSubtle
+            }
+          ]}
+        >
+          <Pressable
+            onPress={() => router.back()}
+            accessibilityLabel="Back to inbox"
+            style={styles.iconBtn}
+          >
+            <ArrowLeft size={22} color={theme.textPrimary} strokeWidth={2.1} />
+          </Pressable>
+        </View>
+        <View style={styles.fallbackWrap}>
+          <Text style={[styles.fallbackText, { color: theme.textSecondary }]}>
+            Conversation not found.
+          </Text>
+          <Pressable
+            onPress={() => router.back()}
+            style={[styles.secondaryBtn, { backgroundColor: theme.bgElevated, marginTop: 14 }]}
+          >
+            <Text style={[styles.secondaryBtnText, { color: theme.textPrimary }]}>Go back</Text>
+          </Pressable>
+        </View>
       </View>
     )
+  }
+
+  const latestMessage = messages[messages.length - 1]
+  const latestExternal = [...messages].reverse().find((m) => !m.isSelf) ?? latestMessage
+
+  const showLiveAiCard = !isDemoMode && aiConfig.provider !== 'off'
+  const showCompanionDraftCard = Boolean(thread.aiDrafts) && !showLiveAiCard
+
+  const copyAddress = async (email: string) => {
+    if (!email) return
+    await Clipboard.setStringAsync(email)
+    void Haptics.selectionAsync()
+    showToast(`Copied ${email}`, undefined, 2000)
+  }
+
+  const buildReplyAllRecipients = () => {
+    const ownEmail = thread.accountEmail.trim().toLowerCase()
+    const seen = new Set<string>()
+    const toList: string[] = []
+    const ccList: string[] = []
+
+    const pushTo = (email?: string) => {
+      const clean = (email || '').trim()
+      if (!clean) return
+      const lower = clean.toLowerCase()
+      if (lower === ownEmail || seen.has(lower)) return
+      seen.add(lower)
+      toList.push(clean)
+    }
+
+    const pushCc = (email?: string) => {
+      const clean = (email || '').trim()
+      if (!clean) return
+      const lower = clean.toLowerCase()
+      if (lower === ownEmail || seen.has(lower)) return
+      seen.add(lower)
+      ccList.push(clean)
+    }
+
+    pushTo(latestExternal?.fromEmail || thread.latestFrom.email)
+    for (const addr of latestMessage?.toAddresses ?? []) pushTo(addr.email)
+    if (latestExternal && latestExternal !== latestMessage) {
+      for (const addr of latestExternal.toAddresses ?? []) pushTo(addr.email)
+    }
+    for (const addr of latestMessage?.ccAddresses ?? []) pushCc(addr.email)
+    if (latestExternal && latestExternal !== latestMessage) {
+      for (const addr of latestExternal.ccAddresses ?? []) pushCc(addr.email)
+    }
+
+    return {
+      to: toList.join(', '),
+      cc: ccList.join(', ')
+    }
+  }
+
+  const openCompose = (mode: 'Reply' | 'Reply All' | 'Forward', customBody?: string) => {
+    const inReplyTo = latestMessage?.messageIdHeader || ''
+    if (mode === 'Forward') {
+      router.push({
+        pathname: '/compose',
+        params: {
+          threadId: thread.id,
+          mode: 'Forward',
+          subject: buildReplySubject(thread.subject, 'Forward'),
+          ...(customBody ? { body: customBody } : {})
+        }
+      })
+      return
+    }
+
+    if (mode === 'Reply All') {
+      const { to, cc } = buildReplyAllRecipients()
+      router.push({
+        pathname: '/compose',
+        params: {
+          threadId: thread.id,
+          mode: 'Reply All',
+          subject: buildReplySubject(thread.subject, 'Reply All'),
+          to,
+          cc,
+          ...(customBody ? { body: customBody } : {}),
+          inReplyTo
+        }
+      })
+      return
+    }
+
+    const replyTo = latestExternal?.fromEmail || thread.latestFrom.email
+    router.push({
+      pathname: '/compose',
+      params: {
+        threadId: thread.id,
+        mode: 'Reply',
+        subject: buildReplySubject(thread.subject, 'Reply'),
+        to: replyTo,
+        ...(customBody ? { body: customBody } : {}),
+        inReplyTo
+      }
+    })
   }
 
   const handleSelectVoice = async (nextVoice: VoiceToneKey) => {
@@ -147,14 +374,61 @@ export default function ThreadReaderScreen() {
 
   const handleSendAiDraft = () => {
     void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success)
-    sendReplyWithUndo(thread.id, thread.latestFrom.name, draftText)
+    const inReplyTo = latestMessage?.messageIdHeader || undefined
+    sendReplyWithUndo(
+      thread.id,
+      thread.latestFrom.name,
+      draftText,
+      inReplyTo ? { inReplyTo, references: inReplyTo } : undefined
+    )
   }
 
   const handleQuickSend = () => {
     if (!quickReply.trim()) return
     void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success)
-    sendReplyWithUndo(thread.id, thread.latestFrom.name, quickReply)
+    const inReplyTo = latestMessage?.messageIdHeader || undefined
+    sendReplyWithUndo(
+      thread.id,
+      thread.latestFrom.name,
+      quickReply,
+      inReplyTo ? { inReplyTo, references: inReplyTo } : undefined
+    )
     setQuickReply('')
+  }
+
+  const handleDeletePermanently = () => {
+    Alert.alert(
+      'Delete permanently?',
+      'This conversation will be permanently deleted and cannot be undone.',
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Delete',
+          style: 'destructive',
+          onPress: () => {
+            void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning)
+            deleteThreadPermanently(thread.id)
+            router.back()
+          }
+        }
+      ]
+    )
+  }
+
+  const handleUnsubscribe = () => {
+    if (!unsubscribeUrl) return
+    const targetDesc = unsubscribeUrl.startsWith('mailto:')
+      ? 'This will open your mail app to send an unsubscribe request.'
+      : 'This will open the sender’s unsubscribe page in your browser.'
+    Alert.alert('Unsubscribe?', targetDesc, [
+      { text: 'Cancel', style: 'cancel' },
+      {
+        text: 'Unsubscribe',
+        onPress: () => {
+          void Linking.openURL(unsubscribeUrl)
+        }
+      }
+    ])
   }
 
   return (
@@ -185,25 +459,64 @@ export default function ThreadReaderScreen() {
           <Pressable
             onPress={() => {
               void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light)
-              archiveThread(thread.id)
+              markThreadRead(thread.id, false)
               router.back()
             }}
-            accessibilityLabel="Archive thread"
+            accessibilityLabel="Mark unread"
             style={styles.iconBtn}
           >
-            <Archive size={20} color={theme.textSecondary} strokeWidth={2} />
+            <Mail size={20} color={theme.textSecondary} strokeWidth={2} />
           </Pressable>
-          <Pressable
-            onPress={() => {
-              void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light)
-              trashThread(thread.id)
-              router.back()
-            }}
-            accessibilityLabel="Delete thread"
-            style={styles.iconBtn}
-          >
-            <Trash2 size={20} color={theme.textSecondary} strokeWidth={2} />
-          </Pressable>
+
+          {thread.folderRole !== 'inbox' && (
+            <Pressable
+              onPress={() => {
+                void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light)
+                unarchiveThread(thread.id)
+                router.back()
+              }}
+              accessibilityLabel="Move to Inbox"
+              style={styles.iconBtn}
+            >
+              <Inbox size={20} color={theme.textSecondary} strokeWidth={2} />
+            </Pressable>
+          )}
+
+          {thread.folderRole !== 'archive' && (
+            <Pressable
+              onPress={() => {
+                void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light)
+                archiveThread(thread.id)
+                router.back()
+              }}
+              accessibilityLabel="Archive thread"
+              style={styles.iconBtn}
+            >
+              <Archive size={20} color={theme.textSecondary} strokeWidth={2} />
+            </Pressable>
+          )}
+
+          {thread.folderRole === 'trash' ? (
+            <Pressable
+              onPress={handleDeletePermanently}
+              accessibilityLabel="Delete permanently"
+              style={styles.iconBtn}
+            >
+              <Trash2 size={20} color={theme.danger} strokeWidth={2} />
+            </Pressable>
+          ) : (
+            <Pressable
+              onPress={() => {
+                void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light)
+                trashThread(thread.id)
+                router.back()
+              }}
+              accessibilityLabel="Move to Trash"
+              style={styles.iconBtn}
+            >
+              <Trash2 size={20} color={theme.textSecondary} strokeWidth={2} />
+            </Pressable>
+          )}
         </View>
       </View>
 
@@ -232,7 +545,7 @@ export default function ThreadReaderScreen() {
           </Pressable>
         </View>
 
-        {/* Account Pill + Trackers Blocked Shield */}
+        {/* Account Pill + Trackers Blocked Shield + Unsubscribe */}
         <View style={styles.metaRow}>
           <View style={[styles.metaPill, { backgroundColor: theme.bgElevated }]}>
             <AccountBadge icon={thread.accountIcon} color={thread.accountColor} size="xs" />
@@ -257,7 +570,40 @@ export default function ThreadReaderScreen() {
               </Text>
             </View>
           )}
+          {unsubscribeUrl && (
+            <Pressable
+              onPress={handleUnsubscribe}
+              accessibilityLabel="Unsubscribe from sender"
+              style={[
+                styles.metaPill,
+                {
+                  backgroundColor: theme.bgElevated,
+                  borderWidth: 1,
+                  borderColor: theme.borderStrong
+                }
+              ]}
+            >
+              <MailMinus size={13} color={theme.textSecondary} strokeWidth={2.1} />
+              <Text style={[styles.metaText, { color: theme.textSecondary }]}>Unsubscribe</Text>
+            </Pressable>
+          )}
         </View>
+
+        {/* Scam Warning Banner */}
+        {Boolean(thread.scamWarning) && (
+          <View
+            style={[
+              styles.scamBanner,
+              {
+                backgroundColor: theme.dangerSoft,
+                borderColor: theme.danger
+              }
+            ]}
+          >
+            <AlertTriangle size={16} color={theme.danger} strokeWidth={2.2} />
+            <Text style={[styles.scamText, { color: theme.danger }]}>{thread.scamWarning}</Text>
+          </View>
+        )}
 
         {/* 1-Tap Sign-In / 2FA Code Banner */}
         {thread.signInCode && (
@@ -295,6 +641,13 @@ export default function ThreadReaderScreen() {
         {messages.map((m, idx) => {
           const isLatest = idx === messages.length - 1
           const isExpanded = expandedIds[m.id] ?? isLatest
+          const detailsOpen = Boolean(expandedDetailsIds[m.id])
+          const msgAttachments =
+            m.attachments && m.attachments.length > 0
+              ? m.attachments
+              : m.attachment
+                ? [m.attachment]
+                : []
 
           if (!isExpanded) {
             return (
@@ -330,15 +683,15 @@ export default function ThreadReaderScreen() {
                 { borderTopColor: theme.borderSubtle }
               ]}
             >
-              <Pressable
-                onPress={() => {
-                  if (!isLatest) {
-                    setExpandedIds((prev) => ({ ...prev, [m.id]: false }))
-                  }
-                }}
-                style={styles.msgHdr}
-              >
-                <View style={styles.msgHdrLeft}>
+              <View style={styles.msgHdr}>
+                <Pressable
+                  onPress={() => {
+                    if (!isLatest) {
+                      setExpandedIds((prev) => ({ ...prev, [m.id]: false }))
+                    }
+                  }}
+                  style={styles.msgHdrLeft}
+                >
                   {!isLatest && <ChevronDown size={15} color={theme.textMuted} />}
                   <View style={[styles.msgAvatar, { backgroundColor: theme.bgElevated }]}>
                     <Text style={[styles.msgAvatarText, { color: theme.textSecondary }]}>
@@ -349,13 +702,119 @@ export default function ThreadReaderScreen() {
                     <Text style={[styles.msgSender, { color: theme.textPrimary }]}>
                       {m.fromName}
                     </Text>
-                    <Text numberOfLines={1} style={[styles.msgSub, { color: theme.textMuted }]}>
-                      {m.fromEmail} · {m.toLabel}
-                    </Text>
+                    <Pressable
+                      onPress={() => {
+                        void Haptics.selectionAsync()
+                        setExpandedDetailsIds((prev) => ({ ...prev, [m.id]: !prev[m.id] }))
+                      }}
+                      accessibilityLabel="Toggle recipient details"
+                      style={styles.recipientTapRow}
+                    >
+                      <Text numberOfLines={1} style={[styles.msgSub, { color: theme.textMuted }]}>
+                        {m.fromEmail} · {m.toLabel}
+                      </Text>
+                      <ChevronDown
+                        size={13}
+                        color={theme.textMuted}
+                        style={{
+                          transform: [{ rotate: detailsOpen ? '180deg' : '0deg' }]
+                        }}
+                      />
+                    </Pressable>
                   </View>
-                </View>
+                </Pressable>
                 <Text style={[styles.timeText, { color: theme.textMuted }]}>{m.timeLabel}</Text>
-              </Pressable>
+              </View>
+
+              {detailsOpen && (
+                <View
+                  style={[
+                    styles.detailsCard,
+                    { backgroundColor: theme.bgElevated, borderColor: theme.borderSubtle }
+                  ]}
+                >
+                  <View style={styles.detailRow}>
+                    <Text style={[styles.detailLabel, { color: theme.textMuted }]}>From</Text>
+                    <View style={styles.detailValues}>
+                      <Pressable
+                        onPress={() => void copyAddress(m.fromEmail)}
+                        style={[styles.addrChip, { backgroundColor: theme.bgMain }]}
+                      >
+                        <Text style={[styles.addrText, { color: theme.textPrimary }]}>
+                          {m.fromName && m.fromName !== m.fromEmail
+                            ? `${m.fromName} <${m.fromEmail}>`
+                            : m.fromEmail}
+                        </Text>
+                      </Pressable>
+                    </View>
+                  </View>
+
+                  <View style={styles.detailRow}>
+                    <Text style={[styles.detailLabel, { color: theme.textMuted }]}>To</Text>
+                    <View style={styles.detailValues}>
+                      {m.toAddresses && m.toAddresses.length > 0 ? (
+                        m.toAddresses.map((addr, aIdx) => (
+                          <Pressable
+                            key={`to-${aIdx}-${addr.email}`}
+                            onPress={() => void copyAddress(addr.email)}
+                            style={[styles.addrChip, { backgroundColor: theme.bgMain }]}
+                          >
+                            <Text style={[styles.addrText, { color: theme.textPrimary }]}>
+                              {addr.name ? `${addr.name} <${addr.email}>` : addr.email}
+                            </Text>
+                          </Pressable>
+                        ))
+                      ) : (
+                        <Text style={[styles.detailFallback, { color: theme.textSecondary }]}>
+                          {m.toLabel}
+                        </Text>
+                      )}
+                    </View>
+                  </View>
+
+                  {m.ccAddresses && m.ccAddresses.length > 0 && (
+                    <View style={styles.detailRow}>
+                      <Text style={[styles.detailLabel, { color: theme.textMuted }]}>Cc</Text>
+                      <View style={styles.detailValues}>
+                        {m.ccAddresses.map((addr, aIdx) => (
+                          <Pressable
+                            key={`cc-${aIdx}-${addr.email}`}
+                            onPress={() => void copyAddress(addr.email)}
+                            style={[styles.addrChip, { backgroundColor: theme.bgMain }]}
+                          >
+                            <Text style={[styles.addrText, { color: theme.textPrimary }]}>
+                              {addr.name ? `${addr.name} <${addr.email}>` : addr.email}
+                            </Text>
+                          </Pressable>
+                        ))}
+                      </View>
+                    </View>
+                  )}
+
+                  {m.bccAddresses && m.bccAddresses.length > 0 && (
+                    <View style={styles.detailRow}>
+                      <Text style={[styles.detailLabel, { color: theme.textMuted }]}>Bcc</Text>
+                      <View style={styles.detailValues}>
+                        {m.bccAddresses.map((addr, aIdx) => (
+                          <Pressable
+                            key={`bcc-${aIdx}-${addr.email}`}
+                            onPress={() => void copyAddress(addr.email)}
+                            style={[styles.addrChip, { backgroundColor: theme.bgMain }]}
+                          >
+                            <Text style={[styles.addrText, { color: theme.textPrimary }]}>
+                              {addr.name ? `${addr.name} <${addr.email}>` : addr.email}
+                            </Text>
+                          </Pressable>
+                        ))}
+                      </View>
+                    </View>
+                  )}
+
+                  <Text style={[styles.detailHint, { color: theme.textMuted }]}>
+                    Tap any address to copy · {m.dateLabel}, {m.timeLabel}
+                  </Text>
+                </View>
+              )}
 
               {m.bodyHtml && m.bodyHtml.trim().length > 0 ? (
                 <SandboxedEmailView html={m.bodyHtml} themeId={themeId} />
@@ -363,23 +822,30 @@ export default function ThreadReaderScreen() {
                 <Text style={[styles.bodyText, { color: theme.textPrimary }]}>{m.body}</Text>
               )}
 
-              {m.attachment && (
-                <View style={[styles.attChip, { backgroundColor: theme.bgElevated }]}>
-                  <Paperclip size={14} color={theme.accentText} />
-                  <Text style={[styles.attName, { color: theme.textPrimary }]}>
-                    {m.attachment.filename}
-                  </Text>
-                  <Text style={[styles.attSize, { color: theme.textMuted }]}>
-                    {m.attachment.sizeLabel}
-                  </Text>
+              {msgAttachments.length > 0 && (
+                <View style={styles.attList}>
+                  {msgAttachments.map((att, aIdx) => (
+                    <View
+                      key={`${m.id}-att-${aIdx}-${att.filename}`}
+                      style={[styles.attChip, { backgroundColor: theme.bgElevated }]}
+                    >
+                      <Paperclip size={14} color={theme.accentText} />
+                      <Text numberOfLines={1} style={[styles.attName, { color: theme.textPrimary }]}>
+                        {att.filename}
+                      </Text>
+                      <Text style={[styles.attSize, { color: theme.textMuted }]}>
+                        {att.sizeLabel}
+                      </Text>
+                    </View>
+                  ))}
                 </View>
               )}
             </View>
           )
         })}
 
-        {/* Live Private AI Actions (only when AI configured in Settings) */}
-        {!isDemoMode && aiConfig.provider !== 'off' && (
+        {/* Live Private AI Actions (single deduplicated AI card when AI configured in Settings) */}
+        {showLiveAiCard && (
           <View style={[styles.aiDraftBand, { backgroundColor: theme.bgElevated }]}>
             <View style={styles.aiDraftTop}>
               <Sparkles size={15} color={theme.accentText} strokeWidth={2.2} />
@@ -453,14 +919,22 @@ export default function ThreadReaderScreen() {
                     <Send size={14} color={theme.onPrimary} strokeWidth={2.3} />
                     <Text style={[styles.primaryBtnText, { color: theme.onPrimary }]}>Send</Text>
                   </Pressable>
+                  <Pressable
+                    onPress={() => openCompose('Reply', draftText)}
+                    style={[styles.secondaryBtn, { backgroundColor: theme.bgMain }]}
+                  >
+                    <Text style={[styles.secondaryBtnText, { color: theme.textPrimary }]}>
+                      Edit in Composer
+                    </Text>
+                  </Pressable>
                 </View>
               </>
             )}
           </View>
         )}
 
-        {/* Flattened AI Draft Ready Band */}
-        {thread.aiDrafts && (
+        {/* Companion / Demo AI Draft Ready Band (only rendered when Live AI card is not shown) */}
+        {showCompanionDraftCard && (
           <View style={[styles.aiDraftBand, { backgroundColor: theme.bgElevated }]}>
             <View style={styles.aiDraftTop}>
               <Sparkles size={15} color={theme.accentText} strokeWidth={2.2} />
@@ -476,7 +950,7 @@ export default function ThreadReaderScreen() {
                 return (
                   <Pressable
                     key={opt.key}
-                    onPress={() => handleSelectVoice(opt.key)}
+                    onPress={() => void handleSelectVoice(opt.key)}
                     style={[
                       styles.voicePill,
                       { backgroundColor: active ? theme.accentSoft : theme.bgMain }
@@ -511,17 +985,7 @@ export default function ThreadReaderScreen() {
                 <Text style={[styles.primaryBtnText, { color: theme.onPrimary }]}>Send</Text>
               </Pressable>
               <Pressable
-                onPress={() =>
-                  router.push({
-                    pathname: '/compose',
-                    params: {
-                      threadId: thread.id,
-                      subject: buildReplySubject(thread.subject, 'Reply'),
-                      body: draftText,
-                      mode: 'Reply'
-                    }
-                  })
-                }
+                onPress={() => openCompose('Reply', draftText)}
                 style={[styles.secondaryBtn, { backgroundColor: theme.bgMain }]}
               >
                 <Text style={[styles.secondaryBtnText, { color: theme.textPrimary }]}>
@@ -532,8 +996,6 @@ export default function ThreadReaderScreen() {
           </View>
         )}
       </ScrollView>
-
-      <UndoFuseSnackbar bottomOffset={76 + insets.bottom} />
 
       {/* Sticky Bottom Quick Reply Bar */}
       <View
@@ -552,7 +1014,13 @@ export default function ThreadReaderScreen() {
             { backgroundColor: theme.bgElevated, borderColor: theme.borderSubtle }
           ]}
         >
-          <Reply size={16} color={theme.textMuted} />
+          <Pressable
+            onPress={() => openCompose('Reply', quickReply.trim() ? quickReply : undefined)}
+            accessibilityLabel="Reply in full composer"
+            hitSlop={6}
+          >
+            <Reply size={16} color={theme.textMuted} />
+          </Pressable>
           <TextInput
             value={quickReply}
             onChangeText={setQuickReply}
@@ -570,16 +1038,7 @@ export default function ThreadReaderScreen() {
         </View>
 
         <Pressable
-          onPress={() =>
-            router.push({
-              pathname: '/compose',
-              params: {
-                threadId: thread.id,
-                subject: buildReplySubject(thread.subject, 'Reply All'),
-                mode: 'Reply All'
-              }
-            })
-          }
+          onPress={() => openCompose('Reply All')}
           accessibilityLabel="Reply all"
           style={styles.iconBtn}
         >
@@ -587,16 +1046,7 @@ export default function ThreadReaderScreen() {
         </Pressable>
 
         <Pressable
-          onPress={() =>
-            router.push({
-              pathname: '/compose',
-              params: {
-                threadId: thread.id,
-                subject: buildReplySubject(thread.subject, 'Forward'),
-                mode: 'Forward'
-              }
-            })
-          }
+          onPress={() => openCompose('Forward')}
           accessibilityLabel="Forward"
           style={styles.iconBtn}
         >
@@ -625,6 +1075,16 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center'
   },
+  fallbackWrap: {
+    flex: 1,
+    justifyContent: 'center',
+    alignItems: 'center',
+    padding: 24
+  },
+  fallbackText: {
+    fontSize: 15,
+    textAlign: 'center'
+  },
   scroll: { flex: 1 },
   scrollContent: { paddingHorizontal: 16, paddingTop: 10, paddingBottom: 32 },
   subjectRow: {
@@ -651,6 +1111,22 @@ const styles = StyleSheet.create({
     borderRadius: 6
   },
   metaText: { fontSize: 12, fontWeight: '600' },
+  scamBanner: {
+    marginTop: 12,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    borderRadius: 10,
+    borderWidth: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8
+  },
+  scamText: {
+    flex: 1,
+    fontSize: 12.5,
+    fontWeight: '600',
+    lineHeight: 18
+  },
   collapsedCard: {
     marginTop: 12,
     padding: 10,
@@ -688,11 +1164,63 @@ const styles = StyleSheet.create({
   },
   msgAvatarText: { fontSize: 12.5, fontWeight: '700' },
   msgSender: { fontSize: 14.5, fontWeight: '700' },
-  msgSub: { fontSize: 12, marginTop: 1 },
+  recipientTapRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    marginTop: 1
+  },
+  msgSub: { fontSize: 12, flexShrink: 1 },
+  detailsCard: {
+    marginTop: 10,
+    padding: 10,
+    borderRadius: 10,
+    borderWidth: 1,
+    gap: 6
+  },
+  detailRow: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 8
+  },
+  detailLabel: {
+    width: 36,
+    fontSize: 11.5,
+    fontWeight: '700',
+    paddingTop: 4
+  },
+  detailValues: {
+    flex: 1,
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 5
+  },
+  addrChip: {
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: 6
+  },
+  addrText: {
+    fontSize: 12,
+    fontWeight: '500'
+  },
+  detailFallback: {
+    fontSize: 12,
+    paddingTop: 3
+  },
+  detailHint: {
+    fontSize: 11,
+    marginTop: 2
+  },
   bodyText: { fontSize: 15, lineHeight: 23, marginTop: 12 },
-  attChip: {
+  attList: {
     marginTop: 12,
-    alignSelf: 'flex-start',
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 8
+  },
+  attChip: {
+    maxWidth: '100%',
     flexDirection: 'row',
     alignItems: 'center',
     gap: 8,
@@ -700,7 +1228,7 @@ const styles = StyleSheet.create({
     paddingVertical: 8,
     borderRadius: 8
   },
-  attName: { fontSize: 13, fontWeight: '600' },
+  attName: { fontSize: 13, fontWeight: '600', flexShrink: 1 },
   attSize: { fontSize: 12 },
   aiDraftBand: {
     marginTop: 16,
