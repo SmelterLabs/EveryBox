@@ -489,7 +489,7 @@ export const Composer: React.FC = () => {
   const [saveStatus, setSaveStatus] = useState<'idle' | 'saving' | 'saved' | 'restored'>('idle')
   const hydratedRef = useRef(false)
   const autosaveTimerRef = useRef<number | null>(null)
-  const skipNextAutosaveRestoreRef = useRef(false)
+  const skipAutosaveRestoreKeyRef = useRef<string | null>(null)
 
   // Rich-text editor + To input ref + active formatting indicators + inline link popover
   const editorRef = useRef<HTMLDivElement | null>(null)
@@ -546,8 +546,9 @@ export const Composer: React.FC = () => {
     }
     hydratedRef.current = false
 
-    const skipAutosaveRestore = skipNextAutosaveRestoreRef.current
-    skipNextAutosaveRestoreRef.current = false
+    const skipAutosaveRestoreKey = skipAutosaveRestoreKeyRef.current
+    skipAutosaveRestoreKeyRef.current = null
+    const skipAutosaveRestore = skipAutosaveRestoreKey === autosaveKey
 
     const hasIncomingPayload = Boolean(
       composer.body.trim() ||
@@ -783,7 +784,7 @@ export const Composer: React.FC = () => {
   // Flush current dirty draft to Drafts folder when switching away from a minimized draft
   const flushDraftRef = useRef<() => { saved: boolean }>(() => ({ saved: false }))
   flushDraftRef.current = () => {
-    skipNextAutosaveRestoreRef.current = true
+    skipAutosaveRestoreKeyRef.current = autosaveKey
     if (autosaveTimerRef.current) {
       window.clearTimeout(autosaveTimerRef.current)
       autosaveTimerRef.current = null

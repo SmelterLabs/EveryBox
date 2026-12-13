@@ -442,6 +442,46 @@ describe('Composer minimize and restore', () => {
     const editor = container.querySelector('[role="textbox"][aria-label="Message body"]') as HTMLDivElement
     expect(editor.textContent).toContain('Cancelled reply to restore')
   })
+
+  it('still restores an unrelated thread autosave when switching away from a minimized draft', async () => {
+    localStorage.setItem(
+      'everybox:composerDraft:reply:thread-x',
+      JSON.stringify({
+        accountId: TEST_ACCOUNT.id,
+        toChips: ['eve@example.com'],
+        ccChips: [],
+        bccChips: [],
+        subject: 'Re: Thread X',
+        bodyHtml: '<p>Saved reply for thread X</p>',
+        bodyText: 'Saved reply for thread X',
+        savedAt: Date.now()
+      })
+    )
+
+    await act(async () => {
+      root.render(React.createElement(Composer))
+      useAppStore.getState().openComposer({
+        mode: 'new',
+        accountId: TEST_ACCOUNT.id,
+        subject: 'Other minimized draft',
+        body: 'Other body'
+      })
+      useAppStore.getState().minimizeComposer()
+    })
+
+    await act(async () => {
+      useAppStore.getState().openComposer({
+        mode: 'reply',
+        accountId: TEST_ACCOUNT.id,
+        replyToThreadId: 'thread-x',
+        to: 'eve@example.com',
+        subject: 'Re: Thread X'
+      })
+    })
+
+    const editor = container.querySelector('[role="textbox"][aria-label="Message body"]') as HTMLDivElement
+    expect(editor.textContent).toContain('Saved reply for thread X')
+  })
 })
 
 describe('isSameComposerDraft', () => {
