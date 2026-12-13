@@ -6,6 +6,7 @@ export interface GmailNormalizedMessage {
   remoteId: string
   threadId: string
   folderRole: 'inbox' | 'sent' | 'drafts' | 'archive' | 'trash' | 'junk'
+  customFolderId?: string | null
   messageIdHeader: string
   fromName: string
   fromEmail: string
@@ -266,11 +267,40 @@ export async function syncGmailAccount(opts: {
     const { data: profile } = await gmailFetch<{ historyId?: string }>(opts.accountId, '/profile')
     latestHistoryId = profile.historyId ?? null
 
-    const { data: listRes } = await gmailFetch<{
-      messages?: Array<{ id: string }>
-    }>(opts.accountId, `/messages?maxResults=${maxMessages}&q=${encodeURIComponent('in:inbox OR in:sent')}`)
-    for (const m of listRes.messages || []) {
-      messageIds.add(m.id)
+    // Initial sync: fetch bounded recent slices for all standard folders so Sent, Drafts,
+    // Archive, Spam (Junk), and Trash are populated alongside Inbox right away.
+    const secondaryLimit = Math.min(maxMessages, 15)
+    const initialSlices: Array<{ query: string; limit: number; includeSpamTrash?: boolean }> = [
+      { query: 'in:inbox', limit: maxMessages },
+      { query: 'in:sent', limit: Math.min(maxMessages, 20) },
+      { query: 'in:drafts', limit: secondaryLimit },
+      { query: '-in:inbox -in:sent -in:drafts -in:spam -in:trash', limit: secondaryLimit },
+      { query: 'in:spam', limit: secondaryLimit, includeSpamTrash: true },
+      { query: 'in:trash', limit: secondaryLimit, includeSpamTrash: true }
+    ]
+
+    const sliceResults = await Promise.all(
+      initialSlices.map(async (slice) => {
+        try {
+          const spamParam = slice.includeSpamTrash ? '&includeSpamTrash=true' : ''
+          const { data: listRes } = await gmailFetch<{
+            messages?: Array<{ id: string }>
+          }>(
+            opts.accountId,
+            `/messages?maxResults=${slice.limit}${spamParam}&q=${encodeURIComponent(slice.query)}`
+          )
+          return listRes.messages || []
+        } catch (err) {
+          // Propagate errors on the primary inbox slice; tolerate non-fatal errors on secondary slices
+          if (slice.query === 'in:inbox') throw err
+          return []
+        }
+      })
+    )
+    for (const msgs of sliceResults) {
+      for (const m of msgs) {
+        if (m.id) messageIds.add(m.id)
+      }
     }
   }
 
@@ -299,7 +329,7 @@ export async function syncGmailAccount(opts: {
     // Modified messages exceed per-tick cap; do not advance historyId so remaining changes are not skipped
     historyIncomplete = true
   }
-  const ids = allIds.slice(0, maxMessages)
+  const ids = usedHistorySync ? allIds.slice(0, maxMessages) : allIds.slice(0, Math.max(maxMessages, 120))
 
   // Fetch messages in small parallel batches instead of strictly one-by-one
   const CONCURRENCY = 5
@@ -514,5 +544,184 @@ export async function sendGmailMessage(
   await gmailFetch(accountId, '/messages/send', {
     method: 'POST',
     body: JSON.stringify(body)
+  })
+}
+
+export interface GmailCustomFolderInfo {
+  remoteId: string
+  name: string
+  fullPath: string
+  unreadCount: number
+  totalCount: number
+}
+
+export async function listGmailCustomFolders(accountId: string): Promise<GmailCustomFolderInfo[]> {
+  const { data } = await gmailFetch<{
+    labels?: Array<{
+      id?: string
+      name?: string
+      type?: string
+      messagesUnread?: number
+      messagesTotal?: number
+    }>
+  }>(accountId, '/labels')
+  const out: GmailCustomFolderInfo[] = []
+  for (const label of data.labels || []) {
+    if (label.type !== 'user' || !label.id || !label.name) continue
+    const fullPath = label.name.trim()
+    if (!fullPath) continue
+    const parts = fullPath.split('/')
+    out.push({
+      remoteId: label.id,
+      name: parts[parts.length - 1] || fullPath,
+      fullPath,
+      unreadCount: Number(label.messagesUnread ?? 0),
+      totalCount: Number(label.messagesTotal ?? 0)
+    })
+  }
+  return out
+}
+
+export async function fetchGmailCustomFolderMessages(opts: {
+  accountId: string
+  accountEmail: string
+  labelId: string
+  maxMessages?: number
+}): Promise<GmailNormalizedMessage[]> {
+  const limit = opts.maxMessages ?? 30
+  const { data: listRes } = await gmailFetch<{ messages?: Array<{ id: string }> }>(
+    opts.accountId,
+    `/messages?labelIds=${encodeURIComponent(opts.labelId)}&maxResults=${limit}`
+  )
+  const ids = (listRes.messages || []).map((m) => m.id).filter(Boolean)
+  const normalized: GmailNormalizedMessage[] = []
+  const CONCURRENCY = 5
+  for (let offset = 0; offset < ids.length; offset += CONCURRENCY) {
+    const batch = ids.slice(offset, offset + CONCURRENCY)
+    const results = await Promise.all(
+      batch.map(async (id): Promise<GmailNormalizedMessage | null> => {
+        try {
+          const { data: msg } = await gmailFetch<{
+            id: string
+            threadId: string
+            labelIds?: string[]
+            snippet?: string
+            internalDate?: string
+            payload?: GmailPart & { headers?: Array<{ name: string; value: string }> }
+          }>(opts.accountId, `/messages/${encodeURIComponent(id)}?format=full`)
+
+          const headers = new Map<string, string>()
+          for (const h of msg.payload?.headers || []) {
+            headers.set(h.name.toLowerCase(), h.value)
+          }
+
+          const from = parseEmailHeader(headers.get('from') || '')
+          const toRaw = headers.get('to') || ''
+          const ccRaw = headers.get('cc') || ''
+          const bccRaw = headers.get('bcc') || ''
+          const toAddresses = parseAddressList(toRaw)
+          const ccAddresses = parseAddressList(ccRaw)
+          const bccAddresses = parseAddressList(bccRaw)
+          const autoSubmittedRaw = (headers.get('auto-submitted') || '').trim().toLowerCase()
+          const isAutoSubmitted = Boolean(autoSubmittedRaw && autoSubmittedRaw !== 'no')
+          const subject = headers.get('subject') || '(No subject)'
+          const labels = new Set(msg.labelIds || [])
+          const folderRole: GmailNormalizedMessage['folderRole'] = labels.has('TRASH')
+            ? 'trash'
+            : labels.has('SPAM')
+              ? 'junk'
+              : labels.has('DRAFT')
+                ? 'drafts'
+                : labels.has('INBOX')
+                  ? 'inbox'
+                  : labels.has('SENT')
+                    ? 'sent'
+                    : 'archive'
+
+          const extracted = {
+            text: '',
+            html: '',
+            attachments: [] as Array<{ filename: string; contentType: string; size: number }>
+          }
+          extractGmailParts(msg.payload, extracted)
+
+          return {
+            remoteId: msg.id,
+            threadId: msg.threadId,
+            folderRole,
+            customFolderId: opts.labelId,
+            messageIdHeader: headers.get('message-id') || '',
+            fromName: from.name,
+            fromEmail: from.email,
+            toLabel: toRaw ? `to ${toRaw}` : 'to you',
+            toAddresses,
+            ccAddresses,
+            bccAddresses,
+            subject,
+            snippet: msg.snippet || extracted.text.slice(0, 160),
+            bodyText: extracted.text || msg.snippet || '',
+            bodyHtml:
+              extracted.html.length > 2_000_000
+                ? `${extracted.html.slice(0, 2_000_000)}<p>[This message was too large to show in full.]</p>`
+                : extracted.html,
+            listUnsubscribe: headers.get('list-unsubscribe'),
+            isAutoSubmitted,
+            sentAt: Number(msg.internalDate || Date.now()),
+            isRead: !labels.has('UNREAD'),
+            isStarred: labels.has('STARRED'),
+            isReplied: labels.has('SENT'),
+            isSelf: from.email === opts.accountEmail.toLowerCase(),
+            attachments: extracted.attachments
+          }
+        } catch {
+          return null
+        }
+      })
+    )
+    for (const item of results) {
+      if (item) normalized.push(item)
+    }
+  }
+  return normalized
+}
+
+export async function applyGmailThreadMove(
+  accountId: string,
+  gmailThreadId: string,
+  target: {
+    targetFolderRole: GmailNormalizedMessage['folderRole']
+    targetCustomFolderId?: string | null
+    previousCustomFolderId?: string | null
+  }
+): Promise<void> {
+  if (target.targetFolderRole === 'trash' && !target.targetCustomFolderId) {
+    await gmailFetch(accountId, `/threads/${encodeURIComponent(gmailThreadId)}/trash`, {
+      method: 'POST'
+    })
+    return
+  }
+  const addLabelIds: string[] = []
+  const removeLabelIds: string[] = []
+  if (target.targetCustomFolderId) {
+    addLabelIds.push(target.targetCustomFolderId)
+    removeLabelIds.push('INBOX')
+  } else if (target.targetFolderRole === 'inbox') {
+    addLabelIds.push('INBOX')
+    removeLabelIds.push('SPAM', 'TRASH')
+  } else if (target.targetFolderRole === 'archive') {
+    removeLabelIds.push('INBOX')
+  } else if (target.targetFolderRole === 'junk') {
+    addLabelIds.push('SPAM')
+    removeLabelIds.push('INBOX')
+  }
+  if (
+    target.previousCustomFolderId &&
+    target.previousCustomFolderId !== target.targetCustomFolderId
+  ) {
+    removeLabelIds.push(target.previousCustomFolderId)
+  }
+  await gmailFetch(accountId, `/threads/${encodeURIComponent(gmailThreadId)}/modify`, {
+    method: 'POST',
+    body: JSON.stringify({ addLabelIds, removeLabelIds })
   })
 }

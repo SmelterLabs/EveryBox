@@ -197,6 +197,11 @@ class EveryBoxMailNativeModule : Module() {
       imapEngine.applyMutations(cfg, action, folderPath, uids.map { it.toLong() }, targetFolderPath)
     }
 
+    AsyncFunction("fetchImapFolderMessages") { rawConfig: Map<String, Any?>, folderPath: String, limit: Int ->
+      val cfg = buildConfig(rawConfig)
+      imapEngine.fetchFolderMessages(cfg, folderPath, limit)
+    }
+
     AsyncFunction("sendImapMessage") { rawConfig: Map<String, Any?>, payload: Map<String, Any?> ->
       val cfg = buildConfig(rawConfig)
       @Suppress("UNCHECKED_CAST")

@@ -3,6 +3,7 @@ import {
   Alert,
   KeyboardAvoidingView,
   Linking,
+  Modal,
   Platform,
   Pressable,
   ScrollView,
@@ -19,9 +20,12 @@ import {
   AlertTriangle,
   Archive,
   ArrowLeft,
+  Check,
   ChevronDown,
   ChevronRight,
   Copy,
+  Folder,
+  FolderInput,
   Forward,
   Inbox,
   Mail,
@@ -30,10 +34,12 @@ import {
   Reply,
   ReplyAll,
   Send,
+  ShieldAlert,
   ShieldCheck,
   Sparkles,
   Star,
-  Trash2
+  Trash2,
+  X
 } from 'lucide-react-native'
 import { getThemeTokens } from '@everybox/shared'
 import { draftThreadReplyAi, summarizeThreadAi } from '../../src/ai/mobileAi'
@@ -127,12 +133,16 @@ export default function ThreadReaderScreen() {
   const themeId = useMobileStore((s) => s.themeId)
   const isDemoMode = useMobileStore((s) => s.isDemoMode)
   const aiConfig = useMobileStore((s) => s.aiConfig)
-  const thread = useMobileStore((s) => s.threads.find((t) => t.id === id))
+  const thread = useMobileStore(
+    (s) => s.threads.find((t) => t.id === id) ?? s.customFolderThreads.find((t) => t.id === id)
+  )
+  const customFolders = useMobileStore((s) => s.customFolders)
   const markThreadRead = useMobileStore((s) => s.markThreadRead)
   const toggleStarThread = useMobileStore((s) => s.toggleStarThread)
   const archiveThread = useMobileStore((s) => s.archiveThread)
   const unarchiveThread = useMobileStore((s) => s.unarchiveThread)
   const trashThread = useMobileStore((s) => s.trashThread)
+  const moveThreadToFolder = useMobileStore((s) => s.moveThreadToFolder)
   const deleteThreadPermanently = useMobileStore((s) => s.deleteThreadPermanently)
   const sendReplyWithUndo = useMobileStore((s) => s.sendReplyWithUndo)
   const showToast = useMobileStore((s) => s.showToast)
@@ -170,6 +180,12 @@ export default function ThreadReaderScreen() {
   const [quickReply, setQuickReply] = useState('')
   const [aiSummary, setAiSummary] = useState<string | null>(null)
   const [aiBusy, setAiBusy] = useState(false)
+  const [moveSheetOpen, setMoveSheetOpen] = useState(false)
+
+  const accountCustomFolders = useMemo(
+    () => (thread ? customFolders.filter((f) => f.accountId === thread.accountId) : []),
+    [customFolders, thread]
+  )
 
   // Auto-mark thread read once when opened (covers Brief, Search, and Push Notifications)
   const autoMarkedReadRef = useRef<string | null>(null)
@@ -481,6 +497,18 @@ export default function ThreadReaderScreen() {
               <Inbox size={20} color={theme.textSecondary} strokeWidth={2} />
             </Pressable>
           )}
+
+          <Pressable
+            onPress={() => {
+              void Haptics.selectionAsync()
+              setMoveSheetOpen(true)
+            }}
+            accessibilityRole="button"
+            accessibilityLabel="Move to folder"
+            style={styles.iconBtn}
+          >
+            <FolderInput size={20} color={theme.textSecondary} strokeWidth={2} />
+          </Pressable>
 
           {thread.folderRole !== 'archive' && (
             <Pressable
@@ -1053,6 +1081,153 @@ export default function ThreadReaderScreen() {
           <Forward size={20} color={theme.textSecondary} />
         </Pressable>
       </View>
+
+      {/* Move to Folder Bottom Sheet */}
+      <Modal
+        visible={moveSheetOpen}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setMoveSheetOpen(false)}
+      >
+        <Pressable
+          style={styles.moveBackdrop}
+          onPress={() => setMoveSheetOpen(false)}
+        >
+          <Pressable
+            style={[
+              styles.moveSheet,
+              {
+                backgroundColor: theme.bgElevated,
+                borderColor: theme.borderStrong,
+                paddingBottom: Math.max(20, insets.bottom + 12)
+              }
+            ]}
+            onPress={(e) => e.stopPropagation()}
+          >
+            <View style={styles.moveHandleWrap}>
+              <View style={[styles.moveHandle, { backgroundColor: theme.borderStrong }]} />
+            </View>
+            <View style={styles.moveHeader}>
+              <Text style={[styles.moveTitle, { color: theme.textPrimary }]}>
+                Move to folder
+              </Text>
+              <Pressable
+                onPress={() => setMoveSheetOpen(false)}
+                accessibilityRole="button"
+                accessibilityLabel="Close move to folder"
+                style={styles.iconBtn}
+              >
+                <X size={20} color={theme.textSecondary} strokeWidth={2.2} />
+              </Pressable>
+            </View>
+
+            <ScrollView showsVerticalScrollIndicator={false}>
+              {(
+                [
+                  { role: 'inbox' as const, label: 'Inbox', icon: Inbox },
+                  { role: 'archive' as const, label: 'Archive', icon: Archive },
+                  { role: 'trash' as const, label: 'Trash', icon: Trash2 },
+                  { role: 'junk' as const, label: 'Junk', icon: ShieldAlert }
+                ] as const
+              ).map((opt) => {
+                const Icon = opt.icon
+                const isCurrent =
+                  !thread.customFolderId && thread.folderRole === opt.role
+                return (
+                  <Pressable
+                    key={opt.role}
+                    onPress={() => {
+                      void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light)
+                      setMoveSheetOpen(false)
+                      moveThreadToFolder(thread.id, {
+                        folderRole: opt.role,
+                        customFolderId: null,
+                        folderName: opt.label
+                      })
+                      router.back()
+                    }}
+                    accessibilityRole="button"
+                    accessibilityState={{ selected: isCurrent }}
+                    style={[
+                      styles.moveRow,
+                      isCurrent && { backgroundColor: theme.accentSoft }
+                    ]}
+                  >
+                    <View style={styles.moveRowLeft}>
+                      <Icon
+                        size={18}
+                        color={isCurrent ? theme.accentText : theme.textSecondary}
+                        strokeWidth={2}
+                      />
+                      <Text
+                        style={[
+                          styles.moveRowLabel,
+                          { color: isCurrent ? theme.accentText : theme.textPrimary }
+                        ]}
+                      >
+                        {opt.label}
+                      </Text>
+                    </View>
+                    {isCurrent && <Check size={16} color={theme.accentText} strokeWidth={2.5} />}
+                  </Pressable>
+                )
+              })}
+
+              {accountCustomFolders.length > 0 && (
+                <View style={[styles.moveCustomSection, { borderTopColor: theme.borderSubtle }]}>
+                  <Text style={[styles.moveSectionLabel, { color: theme.textMuted }]}>
+                    CUSTOM FOLDERS
+                  </Text>
+                  {accountCustomFolders.map((folder) => {
+                    const isCurrent = thread.customFolderId === folder.remoteId
+                    return (
+                      <Pressable
+                        key={folder.id}
+                        onPress={() => {
+                          void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light)
+                          setMoveSheetOpen(false)
+                          moveThreadToFolder(thread.id, {
+                            folderRole: 'archive',
+                            customFolderId: folder.remoteId,
+                            folderName: folder.name
+                          })
+                          router.back()
+                        }}
+                        accessibilityRole="button"
+                        accessibilityState={{ selected: isCurrent }}
+                        style={[
+                          styles.moveRow,
+                          isCurrent && { backgroundColor: theme.accentSoft }
+                        ]}
+                      >
+                        <View style={styles.moveRowLeft}>
+                          <Folder
+                            size={18}
+                            color={isCurrent ? theme.accentText : theme.textSecondary}
+                            strokeWidth={2}
+                          />
+                          <Text
+                            numberOfLines={1}
+                            style={[
+                              styles.moveRowLabel,
+                              { color: isCurrent ? theme.accentText : theme.textPrimary }
+                            ]}
+                          >
+                            {folder.name}
+                          </Text>
+                        </View>
+                        {isCurrent && (
+                          <Check size={16} color={theme.accentText} strokeWidth={2.5} />
+                        )}
+                      </Pressable>
+                    )
+                  })}
+                </View>
+              )}
+            </ScrollView>
+          </Pressable>
+        </Pressable>
+      </Modal>
     </KeyboardAvoidingView>
   )
 }
@@ -1292,5 +1467,71 @@ const styles = StyleSheet.create({
     gap: 8
   },
   quickInput: { flex: 1, fontSize: 14 },
-  quickSendBtn: { width: 34, height: 34, alignItems: 'center', justifyContent: 'center' }
+  quickSendBtn: { width: 34, height: 34, alignItems: 'center', justifyContent: 'center' },
+  moveBackdrop: {
+    flex: 1,
+    backgroundColor: 'rgba(0, 0, 0, 0.52)',
+    justifyContent: 'flex-end'
+  },
+  moveSheet: {
+    borderTopLeftRadius: 20,
+    borderTopRightRadius: 20,
+    borderTopWidth: 1,
+    paddingHorizontal: 14,
+    paddingTop: 8,
+    maxHeight: '78%'
+  },
+  moveHandleWrap: {
+    alignItems: 'center',
+    paddingBottom: 4
+  },
+  moveHandle: {
+    width: 36,
+    height: 4,
+    borderRadius: 999
+  },
+  moveHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingLeft: 8,
+    paddingBottom: 6
+  },
+  moveTitle: {
+    fontSize: 16,
+    fontWeight: '700'
+  },
+  moveRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 12,
+    minHeight: 48,
+    borderRadius: 12,
+    marginBottom: 2
+  },
+  moveRowLeft: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    flex: 1,
+    minWidth: 0
+  },
+  moveRowLabel: {
+    fontSize: 15,
+    fontWeight: '600',
+    flexShrink: 1
+  },
+  moveCustomSection: {
+    borderTopWidth: 1,
+    marginTop: 8,
+    paddingTop: 10
+  },
+  moveSectionLabel: {
+    fontSize: 11.5,
+    fontWeight: '700',
+    letterSpacing: 0.7,
+    paddingHorizontal: 12,
+    marginBottom: 6
+  }
 })

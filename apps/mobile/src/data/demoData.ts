@@ -33,6 +33,7 @@ export interface MobileThreadItem {
   hasAttachments: boolean
   category: Exclude<InboxCategory, 'all'>
   folderRole: MobileFolderRole
+  customFolderId?: string | null
   signInCode?: string
   scamWarning?: string
   listUnsubscribe?: string

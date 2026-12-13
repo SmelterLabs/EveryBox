@@ -45,7 +45,8 @@ const ALLOWED_MUTATE_ACTIONS = new Set([
   'archive',
   'unarchive',
   'trash',
-  'delete'
+  'delete',
+  'move'
 ])
 const LISTEN_RETRY_DELAYS_MS = [3_000, 6_000, 10_000, 15_000, 20_000]
 
@@ -685,6 +686,20 @@ export class CompanionBridge {
             }
           })
 
+      const customFolders =
+        typeof this.db.listFolders === 'function'
+          ? this.db
+              .listFolders([accountId])
+              .filter((f) => f.role === 'custom')
+              .map((f) => ({
+                remoteId: f.remoteId || f.path || f.name,
+                name: f.name,
+                fullPath: f.path || f.name,
+                unreadCount: f.unreadCount ?? 0,
+                totalCount: f.totalCount ?? 0
+              }))
+          : []
+
       return {
         status: 200,
         body: {
@@ -695,11 +710,81 @@ export class CompanionBridge {
           inboxThreadIds,
           inboxTruncated,
           threads: hydratedThreads,
+          customFolders,
           calendarEvents: events,
           ...(calendarFingerprint ? { calendarFingerprint } : {}),
           calendarSynced: includeCalendar
         }
       }
+    }
+
+    if (path === '/folder-threads') {
+      const accountId = typeof body.accountId === 'string' ? body.accountId.trim() : ''
+      const folderName = typeof body.folderName === 'string' ? body.folderName.trim() : ''
+      const limit = Math.min(80, Math.max(10, Number(body.limit) || 30))
+      if (!accountId || !folderName || !this.isSharedAccount(accountId)) {
+        return { status: 400, body: { ok: false, error: 'Unknown account or folder' } }
+      }
+      const folderThreads = this.db.listThreads({
+        accountIds: [accountId],
+        mailbox: 'inbox',
+        folderName,
+        limit
+      })
+      const hydrated = folderThreads.map((t) => {
+        const detail = this.db.getThreadDetail(t.id)
+        const detailMessages = detail?.messages || []
+        const threadUnsubUrl = t.unsubscribeUrl || detailMessages.find((m) => m.unsubscribeUrl)?.unsubscribeUrl
+        const threadUnsubMailto = detailMessages.find((m) => m.unsubscribeMailto)?.unsubscribeMailto
+        return {
+          id: t.id,
+          subject: t.subject,
+          snippet: t.snippet,
+          latestFrom: t.latestFrom,
+          lastMessageAt: t.lastMessageAt,
+          messageCount: t.messageCount,
+          isRead: t.isRead,
+          isStarred: t.isStarred,
+          isReplied: detailMessages.some((m) => m.isSent),
+          hasAttachments: t.hasAttachments,
+          category: t.category,
+          folderRole: t.folderRole,
+          signInCode: t.signInCode,
+          scamWarning: t.scamWarning,
+          trackersBlocked: t.trackersBlocked ?? 0,
+          listUnsubscribe: formatListUnsubscribe(threadUnsubUrl, threadUnsubMailto),
+          messages: detailMessages.map((m) => ({
+            id: m.id,
+            remoteId: m.remoteId,
+            messageId: m.messageIdHeader || undefined,
+            messageIdHeader: m.messageIdHeader || m.id,
+            fromName: m.from?.name || m.from?.email || 'Unknown',
+            fromEmail: m.from?.email || '',
+            to: normalizeAddrList(m.to),
+            cc: normalizeAddrList(m.cc),
+            bcc: normalizeAddrList(m.bcc),
+            subject: m.subject,
+            snippet: m.snippet,
+            bodyText: m.bodyText || '',
+            bodyHtml: m.bodyHtml || '',
+            bodyOmitted: false,
+            sentAt: m.date,
+            isRead: m.isRead,
+            isStarred: m.isStarred,
+            isSelf: m.isSent,
+            folderRole: m.folderRole,
+            listUnsubscribe: formatListUnsubscribe(m.unsubscribeUrl, m.unsubscribeMailto),
+            attachments: (m.attachments || []).map((a) => ({
+              id: a.id,
+              filename: a.filename,
+              mimeType: a.mimeType,
+              contentType: a.mimeType,
+              size: a.size
+            }))
+          }))
+        }
+      })
+      return { status: 200, body: { ok: true, threads: hydrated } }
     }
 
     if (path === '/calendar/create') {
@@ -829,7 +914,7 @@ export class CompanionBridge {
     if (path === '/mutate') {
       const rawAction = typeof body.action === 'string' ? body.action : ''
       const action = ALLOWED_MUTATE_ACTIONS.has(rawAction)
-        ? (rawAction as 'read' | 'unread' | 'star' | 'unstar' | 'archive' | 'unarchive' | 'trash' | 'delete')
+        ? (rawAction as 'read' | 'unread' | 'star' | 'unstar' | 'archive' | 'unarchive' | 'trash' | 'delete' | 'move')
         : undefined
       const thread = typeof body.threadId === 'string' ? this.db.getThreadDetail(body.threadId) : null
       if (!thread || !action || !this.isSharedAccount(thread.accountId)) {
@@ -846,10 +931,27 @@ export class CompanionBridge {
       } else if (action === 'star' || action === 'unstar') {
         this.db.setThreadStarred([tid], action === 'star')
         void this.syncManager.syncThreadMutationToRemote([tid], action)
-      } else if (action === 'archive' || action === 'unarchive' || action === 'trash') {
+      } else if (action === 'archive' || action === 'unarchive' || action === 'trash' || action === 'move') {
+        const rawTargetRole = typeof body.targetFolderRole === 'string' ? body.targetFolderRole : ''
+        const rawTargetName = typeof body.targetFolderName === 'string' ? body.targetFolderName.trim() : ''
         const role: Folder['role'] =
-          action === 'archive' ? 'archive' : action === 'trash' ? 'trash' : 'inbox'
-        const targetFolderName = action === 'unarchive' ? 'Inbox' : undefined
+          action === 'move'
+            ? rawTargetName && (rawTargetRole === 'custom' || !['inbox', 'archive', 'trash', 'junk', 'sent', 'drafts'].includes(rawTargetRole))
+              ? 'custom'
+              : (['inbox', 'archive', 'trash', 'junk', 'sent', 'drafts'].includes(rawTargetRole)
+                  ? (rawTargetRole as Folder['role'])
+                  : 'archive')
+            : action === 'archive'
+              ? 'archive'
+              : action === 'trash'
+                ? 'trash'
+                : 'inbox'
+        const targetFolderName =
+          action === 'move'
+            ? rawTargetName || undefined
+            : action === 'unarchive'
+              ? 'Inbox'
+              : undefined
         const detail = this.db.getThreadDetail(tid)
         const snapshots = detail
           ? [

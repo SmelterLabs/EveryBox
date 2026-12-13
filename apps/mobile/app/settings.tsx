@@ -14,6 +14,7 @@ import { useRouter } from 'expo-router'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import * as Haptics from 'expo-haptics'
 import {
+  AlertCircle,
   ArrowLeft,
   Check,
   ChevronDown,
@@ -50,6 +51,7 @@ import {
 import { DEFAULT_GOOGLE_ANDROID_CLIENT_ID } from '../src/sync/oauthClients'
 import { useMobileStore } from '../src/store/useMobileStore'
 import { AccountBadge, AccountIconGlyph } from '../src/components/AccountBadge'
+import { FailedActionsSheet } from '../src/components/FailedActionsSheet'
 
 function getSwatchCheckColor(hex: string): string {
   const clean = hex.replace('#', '').trim()
@@ -121,6 +123,7 @@ export default function SettingsScreen() {
   const setSmartIntentBarEnabled = useMobileStore((s) => s.setSmartIntentBarEnabled)
   const aiConfig = useMobileStore((s) => s.aiConfig)
   const accounts = useMobileStore((s) => s.accounts)
+  const failedQueueItems = useMobileStore((s) => s.failedQueueItems)
   const calendarFeeds = useMobileStore((s) => s.calendarFeeds)
   const setThemeId = useMobileStore((s) => s.setThemeId)
   const setRowStyle = useMobileStore((s) => s.setRowStyle)
@@ -144,6 +147,7 @@ export default function SettingsScreen() {
   const [addingFeed, setAddingFeed] = useState(false)
   const [aiApiKeyInput, setAiApiKeyInput] = useState('')
   const [googleLoading, setGoogleLoading] = useState(false)
+  const [failedSheetOpen, setFailedSheetOpen] = useState(false)
 
   const hasBuiltInGoogle = DEFAULT_GOOGLE_ANDROID_CLIENT_ID.length > 0
 
@@ -330,6 +334,39 @@ export default function SettingsScreen() {
             />
           </View>
         </View>
+
+        {/* Failed Actions Queue Recovery Card */}
+        {failedQueueItems.length > 0 && (
+          <View style={styles.section}>
+            <Pressable
+              onPress={() => {
+                void Haptics.selectionAsync()
+                setFailedSheetOpen(true)
+              }}
+              accessibilityRole="button"
+              accessibilityLabel={`Review ${failedQueueItems.length} failed actions`}
+              style={[
+                styles.failedQueueCard,
+                {
+                  backgroundColor: theme.dangerSoft,
+                  borderColor: theme.danger
+                }
+              ]}
+            >
+              <AlertCircle size={20} color={theme.danger} strokeWidth={2.2} />
+              <View style={{ flex: 1 }}>
+                <Text style={[styles.rowStyleTitle, { color: theme.danger }]}>
+                  {failedQueueItems.length} Failed Action
+                  {failedQueueItems.length === 1 ? '' : 's'}
+                </Text>
+                <Text style={[styles.rowStyleDesc, { color: theme.textSecondary, marginTop: 2 }]}>
+                  Tap to review, retry, or discard queued sends and folder actions.
+                </Text>
+              </View>
+              <ChevronRight size={18} color={theme.danger} strokeWidth={2.2} />
+            </Pressable>
+          </View>
+        )}
 
         {/* Connected Accounts */}
         <View style={styles.section}>
@@ -1080,6 +1117,11 @@ export default function SettingsScreen() {
           </>
         )}
       </ScrollView>
+
+      <FailedActionsSheet
+        visible={failedSheetOpen}
+        onClose={() => setFailedSheetOpen(false)}
+      />
     </View>
   )
 }
@@ -1260,5 +1302,14 @@ const styles = StyleSheet.create({
   bridgeCard: { padding: 14, borderRadius: 12, borderWidth: 1, gap: 6 },
   bridgeRow: { flexDirection: 'row', alignItems: 'center', gap: 8 },
   bridgeStatus: { fontSize: 14, fontWeight: '700' },
-  bridgeDetail: { fontSize: 12.5, fontVariant: ['tabular-nums'] }
+  bridgeDetail: { fontSize: 12.5, fontVariant: ['tabular-nums'] },
+  failedQueueCard: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    padding: 14,
+    minHeight: 56,
+    borderRadius: 12,
+    borderWidth: 1
+  }
 })

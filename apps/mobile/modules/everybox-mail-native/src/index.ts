@@ -86,9 +86,18 @@ export interface NativeImapFlagUpdate {
   isReplied: boolean
 }
 
+export interface NativeCustomFolder {
+  remoteId: string
+  name: string
+  fullPath: string
+  unreadCount?: number
+  totalCount?: number
+}
+
 export interface NativeSyncResult {
   ok: boolean
   specialFolders: Record<string, string>
+  customFolders?: NativeCustomFolder[]
   folderStates: Record<
     string,
     {
@@ -150,6 +159,18 @@ interface EveryBoxMailNativeModuleType {
     uids: number[],
     targetFolderPath: string | null
   ): Promise<{ ok: boolean; skipped?: boolean; error?: string }>
+  fetchImapFolderMessages?(
+    config: NativeImapConfig,
+    folderPath: string,
+    limit: number
+  ): Promise<{
+    ok: boolean
+    folderPath?: string
+    uidValidity?: number
+    messageCount?: number
+    messages: NativeImapMessage[]
+    error?: string
+  }>
   sendImapMessage(
     config: NativeImapConfig,
     payload: NativeSendPayload
@@ -242,7 +263,7 @@ export function syncImapAccount(
 
 export function applyImapMutation(
   config: NativeImapConfig,
-  action: 'read' | 'unread' | 'star' | 'unstar' | 'archive' | 'trash' | 'delete',
+  action: 'read' | 'unread' | 'star' | 'unstar' | 'archive' | 'trash' | 'delete' | 'move',
   folderPath: string,
   uid: number,
   targetFolderPath: string | null = null
@@ -252,7 +273,7 @@ export function applyImapMutation(
 
 export async function applyImapMutations(
   config: NativeImapConfig,
-  action: 'read' | 'unread' | 'star' | 'unstar' | 'archive' | 'trash' | 'delete',
+  action: 'read' | 'unread' | 'star' | 'unstar' | 'archive' | 'trash' | 'delete' | 'move',
   folderPath: string,
   uids: number[],
   targetFolderPath: string | null = null
@@ -266,6 +287,25 @@ export async function applyImapMutations(
     if (!res.ok) return res
   }
   return { ok: true }
+}
+
+export async function fetchImapFolderMessages(
+  config: NativeImapConfig,
+  folderPath: string,
+  limit = 30
+): Promise<{
+  ok: boolean
+  folderPath?: string
+  uidValidity?: number
+  messageCount?: number
+  messages: NativeImapMessage[]
+  error?: string
+}> {
+  const native = requireNative()
+  if (!native.fetchImapFolderMessages) {
+    throw new Error('On-demand IMAP folder loading requires an updated native build.')
+  }
+  return native.fetchImapFolderMessages(config, folderPath, limit)
 }
 
 export function sendImapMessage(

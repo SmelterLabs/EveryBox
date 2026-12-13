@@ -135,6 +135,99 @@ internal class ImapSmtpEngine {
     return result
   }
 
+  fun discoverCustomFolders(store: Store, specialFolders: Map<String, String>): List<Map<String, Any?>> {
+    val specialPaths = specialFolders.values.map { it.lowercase() }.toSet()
+    val customOut = mutableListOf<Map<String, Any?>>()
+    try {
+      val allFolders = store.defaultFolder.list("*")
+      for (folder in allFolders) {
+        val fullName = folder.fullName
+        val lower = fullName.lowercase()
+        if (lower == "inbox" || lower in specialPaths) continue
+        if ((folder.type and Folder.HOLDS_MESSAGES) == 0) continue
+        val attrs = if (folder is IMAPFolder) {
+          try {
+            folder.attributes.map { it.lowercase() }
+          } catch (_: Throwable) {
+            emptyList()
+          }
+        } else {
+          emptyList()
+        }
+        if ("\\noselect" in attrs || "\\nonexistent" in attrs || "\\all" in attrs || "\\flagged" in attrs) {
+          continue
+        }
+        val shortName = folder.name?.takeIf { it.isNotBlank() } ?: fullName.substringAfterLast('/')
+        customOut.add(
+          mapOf(
+            "remoteId" to fullName,
+            "name" to shortName,
+            "fullPath" to fullName,
+            "unreadCount" to 0,
+            "totalCount" to 0
+          )
+        )
+      }
+    } catch (_: Throwable) {
+      // Non-fatal if LIST * is restricted
+    }
+    return customOut
+  }
+
+  fun fetchFolderMessages(
+    cfg: ImapAccountConfig,
+    folderPath: String,
+    limit: Int = 30
+  ): Map<String, Any?> {
+    var store: Store? = null
+    var folder: Folder? = null
+    try {
+      store = openImapStore(cfg)
+      folder = store.getFolder(folderPath)
+      if (!folder.exists()) {
+        return mapOf("ok" to false, "error" to "Folder not found: $folderPath", "messages" to emptyList<Any>())
+      }
+      folder.open(Folder.READ_ONLY)
+      val total = folder.messageCount
+      val uidFolder = folder as? UIDFolder
+      val uidValidity = try { uidFolder?.uidValidity ?: 0L } catch (_: Throwable) { 0L }
+      val messagesOut = mutableListOf<Map<String, Any?>>()
+      if (total > 0 && limit > 0) {
+        val start = maxOf(1, total - limit + 1)
+        val msgs = folder.getMessages(start, total)
+        val fp = FetchProfile()
+        fp.add(FetchProfile.Item.FLAGS)
+        fp.add(UIDFolder.FetchProfileItem.UID)
+        fp.add(FetchProfile.Item.ENVELOPE)
+        fp.add("In-Reply-To")
+        fp.add("References")
+        fp.add("List-Unsubscribe")
+        fp.add("Auto-Submitted")
+        folder.fetch(msgs, fp)
+        for (msg in msgs.reversed()) {
+          try {
+            val uid = try { uidFolder?.getUID(msg) ?: msg.messageNumber.toLong() } catch (_: Throwable) { msg.messageNumber.toLong() }
+            messagesOut.add(parseMessage(msg, "archive", folderPath, uid, cfg.email))
+          } catch (_: Throwable) {
+            // Skip single malformed message
+          }
+        }
+      }
+      return mapOf(
+        "ok" to true,
+        "folderPath" to folderPath,
+        "uidValidity" to uidValidity,
+        "messageCount" to total,
+        "messages" to messagesOut
+      )
+    } finally {
+      if (folder?.isOpen == true) {
+        try { folder.close(false) } catch (_: Throwable) {}
+      }
+      try { store?.close() } catch (_: Throwable) {}
+    }
+  }
+
   fun testConnection(cfg: ImapAccountConfig): Map<String, Any?> {
     var store: Store? = null
     var transport: Transport? = null
@@ -171,6 +264,7 @@ internal class ImapSmtpEngine {
     try {
       store = openImapStore(cfg)
       val specialFolders = discoverSpecialFolders(store)
+      val customFolders = discoverCustomFolders(store, specialFolders)
       val messagesOut = mutableListOf<Map<String, Any?>>()
       val flagUpdatesOut = mutableListOf<Map<String, Any?>>()
       val folderStates = mutableMapOf<String, Map<String, Any?>>()
@@ -184,7 +278,7 @@ internal class ImapSmtpEngine {
           targets.add("sent" to maxSentMessages)
         }
         if (maxSecondaryMessages > 0) {
-          for (secondaryRole in listOf("archive", "trash", "drafts")) {
+          for (secondaryRole in listOf("archive", "trash", "drafts", "junk")) {
             if (specialFolders.containsKey(secondaryRole)) {
               targets.add(secondaryRole to maxSecondaryMessages)
             }
@@ -326,6 +420,7 @@ internal class ImapSmtpEngine {
       return mapOf(
         "ok" to true,
         "specialFolders" to specialFolders,
+        "customFolders" to customFolders,
         "folderStates" to folderStates,
         "messages" to messagesOut,
         "flagUpdates" to flagUpdatesOut,
@@ -374,7 +469,7 @@ internal class ImapSmtpEngine {
         "unread" -> folder.setFlags(msgs, Flags(Flags.Flag.SEEN), false)
         "star" -> folder.setFlags(msgs, Flags(Flags.Flag.FLAGGED), true)
         "unstar" -> folder.setFlags(msgs, Flags(Flags.Flag.FLAGGED), false)
-        "archive", "trash" -> {
+        "archive", "trash", "move" -> {
           // Never flag or expunge anything unless the message has a real folder to go to
           val destPath = targetFolderPath?.takeIf { it.isNotBlank() && it != folderPath }
             ?: return mapOf("ok" to false, "error" to "No $action folder on this account")

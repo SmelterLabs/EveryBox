@@ -35,7 +35,7 @@ export interface OfflineQueueItem {
   accountId: string
   entityType: 'thread' | 'message' | 'send'
   entityId: string
-  action: 'archive' | 'unarchive' | 'trash' | 'delete' | 'read' | 'unread' | 'star' | 'unstar' | 'send'
+  action: 'archive' | 'unarchive' | 'trash' | 'delete' | 'read' | 'unread' | 'star' | 'unstar' | 'send' | 'move'
   payloadJson: string
   status: 'pending' | 'in_flight' | 'failed'
   attempts: number
@@ -43,6 +43,17 @@ export interface OfflineQueueItem {
   sendAfter?: number
   lastError?: string | null
   createdAt: number
+}
+
+export interface StoredCustomFolder {
+  id: string
+  accountId: string
+  remoteId: string
+  name: string
+  fullPath: string
+  unreadCount: number
+  totalCount: number
+  lastSyncedAt?: number | null
 }
 
 export interface MutationGuard {
@@ -65,6 +76,7 @@ export interface StoredMessageRecord {
   remoteId?: string
   remoteFolder: string
   folderRole?: MobileFolderRole
+  customFolderId?: string | null
   messageIdHeader: string
   fromName: string
   fromEmail: string
@@ -101,6 +113,7 @@ export interface StoredThreadRecord {
   hasAttachments: boolean
   category: 'people' | 'updates'
   folderRole: MobileFolderRole
+  customFolderId?: string | null
   signInCode?: string | null
   scamWarning?: string | null
   listUnsubscribe?: string | null
@@ -125,7 +138,7 @@ export interface StoredDraft {
 // Older builds kept an unencrypted database under this name; it is migrated once and then deleted
 const LEGACY_DB_NAME = 'everybox.sqlite'
 const DB_NAME = 'everybox-encrypted.sqlite'
-const CURRENT_SCHEMA_VERSION = 6
+const CURRENT_SCHEMA_VERSION = 7
 export const MAX_QUEUE_ATTEMPTS = 5
 
 const VALID_FOLDER_ROLES = new Set<MobileFolderRole>([
@@ -459,6 +472,27 @@ function runMigrations(db: SQLite.SQLiteDatabase): void {
       db.execSync(
         'UPDATE accounts SET gmail_history_id = NULL, graph_delta_links_json = NULL, imap_sync_state_json = NULL;'
       )
+    }
+    if (version < 7) {
+      addColumnIfMissing(db, 'threads', 'custom_folder_id', 'TEXT')
+      addColumnIfMissing(db, 'messages', 'custom_folder_id', 'TEXT')
+      db.execSync(`
+        CREATE TABLE IF NOT EXISTS account_folders (
+          id TEXT PRIMARY KEY,
+          account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+          remote_id TEXT NOT NULL,
+          name TEXT NOT NULL,
+          full_path TEXT NOT NULL,
+          unread_count INTEGER NOT NULL DEFAULT 0,
+          total_count INTEGER NOT NULL DEFAULT 0,
+          last_synced_at INTEGER,
+          UNIQUE(account_id, remote_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_account_folders_account
+          ON account_folders(account_id, name ASC);
+        CREATE INDEX IF NOT EXISTS idx_threads_custom_folder
+          ON threads(account_id, custom_folder_id, last_message_at DESC);
+      `)
     }
     db.execSync(`PRAGMA user_version = ${CURRENT_SCHEMA_VERSION};`)
   })
@@ -862,6 +896,7 @@ export function enqueueThreadMutation(opts: {
 
 export function cancelQueuedMutation(queueId: string, threadId: string, restore: {
   folderRole?: MobileFolderRole
+  customFolderId?: string | null
   isRead?: boolean
   isStarred?: boolean
 }): void {
@@ -877,6 +912,10 @@ export function cancelQueuedMutation(queueId: string, threadId: string, restore:
           [threadId]
         )
       }
+    }
+    if (restore.customFolderId !== undefined) {
+      db.runSync('UPDATE threads SET custom_folder_id = ? WHERE id = ?;', [restore.customFolderId, threadId])
+      db.runSync('UPDATE messages SET custom_folder_id = ? WHERE thread_id = ?;', [restore.customFolderId, threadId])
     }
     if (typeof restore.isRead === 'boolean') {
       db.runSync('UPDATE threads SET is_read = ? WHERE id = ?;', [restore.isRead ? 1 : 0, threadId])
@@ -896,6 +935,72 @@ export function cancelQueuedMutation(queueId: string, threadId: string, restore:
       ])
     }
   })
+}
+
+export function enqueueThreadMove(opts: {
+  accountId: string
+  threadId: string
+  targetFolderRole: MobileFolderRole
+  targetCustomFolderId?: string | null
+  targetFolderName: string
+  previousCustomFolderId?: string | null
+}): string {
+  const db = getMobileDb()
+  const now = Date.now()
+  const queueId = `move-${now}-${Math.random().toString(36).slice(2, 8)}`
+  const nextCustomId = opts.targetCustomFolderId ?? null
+
+  db.withTransactionSync(() => {
+    const msgs = db.getAllSync<{ remote_uid: number; remote_id: string; remote_folder: string }>(
+      'SELECT remote_uid, remote_id, remote_folder FROM messages WHERE thread_id = ?;',
+      [opts.threadId]
+    )
+    const threadRow = db.getFirstSync<{ subject: string }>(
+      'SELECT subject FROM threads WHERE id = ?;',
+      [opts.threadId]
+    )
+    const payload = JSON.stringify({
+      threadId: opts.threadId,
+      subject: threadRow?.subject ?? '',
+      targetFolderRole: opts.targetFolderRole,
+      targetCustomFolderId: nextCustomId,
+      targetFolderName: opts.targetFolderName,
+      previousCustomFolderId: opts.previousCustomFolderId ?? null,
+      targets: msgs.map((m) => ({
+        uid: m.remote_uid,
+        remoteId: m.remote_id,
+        folderPath: m.remote_folder
+      }))
+    })
+
+    db.runSync(
+      'UPDATE threads SET folder_role = ?, custom_folder_id = ? WHERE id = ?;',
+      [opts.targetFolderRole, nextCustomId, opts.threadId]
+    )
+    db.runSync(
+      "UPDATE messages SET folder_role = ?, custom_folder_id = ? WHERE thread_id = ? AND folder_role != 'sent';",
+      [opts.targetFolderRole, nextCustomId, opts.threadId]
+    )
+
+    db.runSync(
+      `INSERT INTO offline_queue (id, account_id, entity_type, entity_id, action, payload_json, status, attempts, next_retry_at, send_after, created_at)
+       VALUES (?, ?, 'thread', ?, 'move', ?, 'pending', 0, 0, 0, ?);`,
+      [queueId, opts.accountId, opts.threadId, payload, now]
+    )
+
+    db.runSync(
+      `INSERT INTO mutation_guards (guard_key, account_id, folder_role, is_deleted, is_read, is_starred, queue_id, recorded_at, expires_at)
+       VALUES (?, ?, ?, 0, NULL, NULL, ?, ?, NULL)
+       ON CONFLICT(guard_key) DO UPDATE SET
+         folder_role = excluded.folder_role,
+         queue_id = excluded.queue_id,
+         recorded_at = excluded.recorded_at,
+         expires_at = NULL;`,
+      [`thread:${opts.threadId}`, opts.accountId, opts.targetFolderRole, queueId, now]
+    )
+  })
+
+  return queueId
 }
 
 export function enqueueSendEmail(opts: {
@@ -967,6 +1072,56 @@ export function listDueOfflineQueueItems(accountId?: string, now = Date.now()): 
     [MAX_QUEUE_ATTEMPTS, now, now]
   )
   return rows.map(mapQueueRow)
+}
+
+export function listFailedQueueItems(accountId?: string | null): OfflineQueueItem[] {
+  const db = getMobileDb()
+  const hasAccount = Boolean(accountId && accountId.trim().length > 0)
+  const rows = db.getAllSync<Record<string, unknown>>(
+    hasAccount
+      ? "SELECT * FROM offline_queue WHERE account_id = ? AND status = 'failed' ORDER BY created_at DESC;"
+      : "SELECT * FROM offline_queue WHERE status = 'failed' ORDER BY created_at DESC;",
+    hasAccount ? [String(accountId)] : []
+  )
+  return rows.map(mapQueueRow)
+}
+
+export function countFailedQueueItems(accountId?: string | null): number {
+  const db = getMobileDb()
+  const hasAccount = Boolean(accountId && accountId.trim().length > 0)
+  const row = db.getFirstSync<{ cnt: number }>(
+    hasAccount
+      ? "SELECT COUNT(*) AS cnt FROM offline_queue WHERE account_id = ? AND status = 'failed';"
+      : "SELECT COUNT(*) AS cnt FROM offline_queue WHERE status = 'failed';",
+    hasAccount ? [String(accountId)] : []
+  )
+  return Number(row?.cnt || 0)
+}
+
+export function retryFailedQueueItem(queueId: string): OfflineQueueItem | null {
+  const db = getMobileDb()
+  db.runSync(
+    `UPDATE offline_queue
+     SET status = 'pending',
+         attempts = 0,
+         next_retry_at = 0,
+         last_error = NULL
+     WHERE id = ?;`,
+    [queueId]
+  )
+  const row = db.getFirstSync<Record<string, unknown>>(
+    'SELECT * FROM offline_queue WHERE id = ?;',
+    [queueId]
+  )
+  return row ? mapQueueRow(row) : null
+}
+
+export function discardFailedQueueItem(queueId: string): void {
+  const db = getMobileDb()
+  db.withTransactionSync(() => {
+    db.runSync('DELETE FROM offline_queue WHERE id = ?;', [queueId])
+    db.runSync('DELETE FROM mutation_guards WHERE queue_id = ?;', [queueId])
+  })
 }
 
 export function markQueueItemComplete(queueId: string, now = Date.now()): void {
@@ -1078,10 +1233,11 @@ export function recomputeThreadsFromMessages(
       is_starred: number
       is_replied: number
       folder_role: string
+      custom_folder_id: string | null
       list_unsubscribe: string | null
     }>(
       `SELECT id, from_name, from_email, snippet, attachments_json, sent_at,
-              is_self, is_read, is_starred, is_replied, folder_role, list_unsubscribe
+              is_self, is_read, is_starred, is_replied, folder_role, custom_folder_id, list_unsubscribe
        FROM messages
        WHERE thread_id = ?
        ORDER BY sent_at ASC;`,
@@ -1154,6 +1310,15 @@ export function recomputeThreadsFromMessages(
       }
     }
 
+    let customFolderId: string | null = null
+    for (let i = msgs.length - 1; i >= 0; i--) {
+      const cf = msgs[i].custom_folder_id
+      if (cf && String(cf).trim().length > 0) {
+        customFolderId = String(cf).trim()
+        break
+      }
+    }
+
     db.runSync(
       `UPDATE threads SET
          snippet = ?,
@@ -1166,6 +1331,7 @@ export function recomputeThreadsFromMessages(
          is_replied = ?,
          has_attachments = ?,
          folder_role = ?,
+         custom_folder_id = COALESCE(?, custom_folder_id),
          list_unsubscribe = COALESCE(?, list_unsubscribe)
        WHERE id = ?;`,
       [
@@ -1179,6 +1345,7 @@ export function recomputeThreadsFromMessages(
         isReplied ? 1 : 0,
         hasAttachments ? 1 : 0,
         folderRole,
+        customFolderId,
         msgListUnsub,
         tid
       ]
@@ -1219,9 +1386,9 @@ export function upsertSyncedThreadsAndMessages(
           `INSERT INTO threads (
             id, account_id, subject, snippet, latest_from_name, latest_from_email,
             last_message_at, message_count, is_read, is_starred, is_replied,
-            has_attachments, category, folder_role, sign_in_code, trackers_blocked,
+            has_attachments, category, folder_role, custom_folder_id, sign_in_code, trackers_blocked,
             scam_warning, list_unsubscribe
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT(id) DO UPDATE SET
             subject = excluded.subject,
             snippet = excluded.snippet,
@@ -1234,6 +1401,7 @@ export function upsertSyncedThreadsAndMessages(
             is_replied = excluded.is_replied,
             has_attachments = excluded.has_attachments,
             folder_role = excluded.folder_role,
+            custom_folder_id = COALESCE(excluded.custom_folder_id, threads.custom_folder_id),
             sign_in_code = COALESCE(NULLIF(excluded.sign_in_code, ''), threads.sign_in_code),
             trackers_blocked = CASE WHEN excluded.trackers_blocked > 0 THEN excluded.trackers_blocked ELSE threads.trackers_blocked END,
             scam_warning = COALESCE(NULLIF(excluded.scam_warning, ''), threads.scam_warning),
@@ -1253,6 +1421,7 @@ export function upsertSyncedThreadsAndMessages(
             t.hasAttachments ? 1 : 0,
             t.category,
             normalizedRole,
+            t.customFolderId ?? null,
             t.signInCode ?? null,
             t.trackersBlocked,
             t.scamWarning ?? null,
@@ -1264,9 +1433,9 @@ export function upsertSyncedThreadsAndMessages(
           `INSERT INTO threads (
             id, account_id, subject, snippet, latest_from_name, latest_from_email,
             last_message_at, message_count, is_read, is_starred, is_replied,
-            has_attachments, category, folder_role, sign_in_code, trackers_blocked,
+            has_attachments, category, folder_role, custom_folder_id, sign_in_code, trackers_blocked,
             scam_warning, list_unsubscribe
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT(id) DO UPDATE SET
             subject = excluded.subject,
             snippet = excluded.snippet,
@@ -1280,6 +1449,7 @@ export function upsertSyncedThreadsAndMessages(
             has_attachments = excluded.has_attachments,
             category = excluded.category,
             folder_role = excluded.folder_role,
+            custom_folder_id = COALESCE(excluded.custom_folder_id, threads.custom_folder_id),
             sign_in_code = COALESCE(NULLIF(excluded.sign_in_code, ''), threads.sign_in_code),
             trackers_blocked = CASE WHEN excluded.trackers_blocked > 0 THEN excluded.trackers_blocked ELSE threads.trackers_blocked END,
             scam_warning = COALESCE(NULLIF(excluded.scam_warning, ''), threads.scam_warning),
@@ -1296,6 +1466,7 @@ export function upsertSyncedThreadsAndMessages(
              OR threads.has_attachments IS NOT excluded.has_attachments
              OR threads.category IS NOT excluded.category
              OR threads.folder_role IS NOT excluded.folder_role
+             OR (excluded.custom_folder_id IS NOT NULL AND threads.custom_folder_id IS NOT excluded.custom_folder_id)
              OR threads.sign_in_code IS NOT excluded.sign_in_code
              OR threads.trackers_blocked IS NOT excluded.trackers_blocked
              OR threads.scam_warning IS NOT excluded.scam_warning
@@ -1315,6 +1486,7 @@ export function upsertSyncedThreadsAndMessages(
             t.hasAttachments ? 1 : 0,
             t.category,
             normalizedRole,
+            t.customFolderId ?? null,
             t.signInCode ?? null,
             t.trackersBlocked,
             t.scamWarning ?? null,
@@ -1384,13 +1556,14 @@ export function upsertSyncedThreadsAndMessages(
           id, thread_id, account_id, remote_uid, remote_id, remote_folder, message_id_header,
           from_name, from_email, to_label, subject, snippet, body_text, body_html,
           attachments_json, sent_at, is_self, is_read, is_starred, is_replied,
-          folder_role, to_json, cc_json, bcc_json, list_unsubscribe
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          folder_role, custom_folder_id, to_json, cc_json, bcc_json, list_unsubscribe
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
           remote_uid = excluded.remote_uid,
           remote_id = excluded.remote_id,
           remote_folder = excluded.remote_folder,
           folder_role = excluded.folder_role,
+          custom_folder_id = COALESCE(excluded.custom_folder_id, messages.custom_folder_id),
           to_json = CASE WHEN excluded.to_json <> '[]' THEN excluded.to_json ELSE messages.to_json END,
           cc_json = CASE WHEN excluded.cc_json <> '[]' THEN excluded.cc_json ELSE messages.cc_json END,
           bcc_json = CASE WHEN excluded.bcc_json <> '[]' THEN excluded.bcc_json ELSE messages.bcc_json END,
@@ -1406,6 +1579,7 @@ export function upsertSyncedThreadsAndMessages(
            OR messages.remote_id IS NOT excluded.remote_id
            OR messages.remote_folder IS NOT excluded.remote_folder
            OR messages.folder_role IS NOT excluded.folder_role
+           OR (excluded.custom_folder_id IS NOT NULL AND messages.custom_folder_id IS NOT excluded.custom_folder_id)
            OR messages.to_json IS NOT excluded.to_json
            OR messages.cc_json IS NOT excluded.cc_json
            OR messages.bcc_json IS NOT excluded.bcc_json
@@ -1439,6 +1613,7 @@ export function upsertSyncedThreadsAndMessages(
           m.isStarred ? 1 : 0,
           m.isReplied ? 1 : 0,
           msgFolderRole,
+          m.customFolderId ?? null,
           m.toJson ?? '[]',
           m.ccJson ?? '[]',
           m.bccJson ?? '[]',
@@ -1823,6 +1998,7 @@ function mapThreadRowToUi(
     hasAttachments: Boolean(r.has_attachments),
     category: String(r.category) === 'updates' ? 'updates' : 'people',
     folderRole,
+    customFolderId: r.custom_folder_id ? String(r.custom_folder_id) : null,
     signInCode: r.sign_in_code ? String(r.sign_in_code) : undefined,
     scamWarning: r.scam_warning ? String(r.scam_warning) : undefined,
     listUnsubscribe: r.list_unsubscribe ? String(r.list_unsubscribe) : undefined,
@@ -2260,4 +2436,108 @@ export function getDraft(id: string): StoredDraft | null {
 export function deleteDraft(id: string): void {
   const db = getMobileDb()
   db.runSync('DELETE FROM drafts WHERE id = ?;', [id])
+}
+
+export function upsertAccountFolders(
+  accountId: string,
+  folders: Array<{
+    remoteId: string
+    name: string
+    fullPath: string
+    unreadCount?: number
+    totalCount?: number
+  }>
+): void {
+  const db = getMobileDb()
+  db.withTransactionSync(() => {
+    const keepRemoteIds = new Set<string>()
+    for (const f of folders) {
+      const remoteId = f.remoteId.trim()
+      const name = f.name.trim()
+      if (!remoteId || !name) continue
+      keepRemoteIds.add(remoteId)
+      const id = `${accountId}|${remoteId}`
+      db.runSync(
+        `INSERT INTO account_folders (
+          id, account_id, remote_id, name, full_path, unread_count, total_count
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(account_id, remote_id) DO UPDATE SET
+          name = excluded.name,
+          full_path = excluded.full_path,
+          unread_count = excluded.unread_count,
+          total_count = excluded.total_count;`,
+        [
+          id,
+          accountId,
+          remoteId,
+          name,
+          f.fullPath.trim() || name,
+          Number(f.unreadCount ?? 0),
+          Number(f.totalCount ?? 0)
+        ]
+      )
+    }
+
+    const existing = db.getAllSync<{ id: string; remote_id: string }>(
+      'SELECT id, remote_id FROM account_folders WHERE account_id = ?;',
+      [accountId]
+    )
+    for (const row of existing) {
+      if (!keepRemoteIds.has(row.remote_id)) {
+        db.runSync('DELETE FROM account_folders WHERE id = ?;', [row.id])
+      }
+    }
+  })
+}
+
+export function listAccountFolders(accountId?: string | null): StoredCustomFolder[] {
+  const db = getMobileDb()
+  const hasAccount = Boolean(accountId && accountId.trim().length > 0)
+  const rows = db.getAllSync<Record<string, unknown>>(
+    hasAccount
+      ? 'SELECT * FROM account_folders WHERE account_id = ? ORDER BY name COLLATE NOCASE ASC;'
+      : 'SELECT * FROM account_folders ORDER BY account_id ASC, name COLLATE NOCASE ASC;',
+    hasAccount ? [String(accountId)] : []
+  )
+  return rows.map((r) => ({
+    id: String(r.id),
+    accountId: String(r.account_id),
+    remoteId: String(r.remote_id),
+    name: String(r.name),
+    fullPath: String(r.full_path || r.name),
+    unreadCount: Number(r.unread_count || 0),
+    totalCount: Number(r.total_count || 0),
+    lastSyncedAt: r.last_synced_at != null ? Number(r.last_synced_at) : null
+  }))
+}
+
+export function markCustomFolderSynced(accountId: string, remoteId: string, now = Date.now()): void {
+  const db = getMobileDb()
+  db.runSync(
+    'UPDATE account_folders SET last_synced_at = ? WHERE account_id = ? AND remote_id = ?;',
+    [now, accountId, remoteId]
+  )
+}
+
+export function loadThreadsForCustomFolder(
+  accountId: string,
+  customFolderId: string,
+  accounts?: StoredAccount[]
+): MobileThreadItem[] {
+  const db = getMobileDb()
+  const accList = accounts ?? listAccounts()
+  const accountMap = new Map(accList.map((a) => [a.id, a]))
+  const rows = db.getAllSync<Record<string, unknown>>(
+    `SELECT * FROM threads
+     WHERE account_id = ? AND custom_folder_id = ?
+     ORDER BY last_message_at DESC
+     LIMIT 200;`,
+    [accountId, customFolderId]
+  )
+  const out: MobileThreadItem[] = []
+  for (const r of rows) {
+    const mapped = mapThreadRowToUi(r, accountMap)
+    if (mapped) out.push(mapped)
+  }
+  return out
 }

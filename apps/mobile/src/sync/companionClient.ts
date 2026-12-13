@@ -202,8 +202,17 @@ function normalizeCompanionRole(raw?: string): GmailNormalizedMessage['folderRol
   return VALID_COMPANION_ROLES.has(lower) ? lower : 'inbox'
 }
 
+export interface CompanionCustomFolderInfo {
+  remoteId: string
+  name: string
+  fullPath: string
+  unreadCount: number
+  totalCount: number
+}
+
 export interface CompanionSyncResult {
   messages: GmailNormalizedMessage[]
+  customFolders: CompanionCustomFolderInfo[]
   calendarEvents: StoredCalendarEventRow[]
   mailSyncToken: string | null
   inboxThreadIds: string[] | null
@@ -302,6 +311,7 @@ export async function syncCompanionAccount(opts: {
       meetingUrl?: string
       attendees: Array<{ name?: string; email: string }>
     }>
+    customFolders?: CompanionCustomFolderInfo[]
   }
 
   const messages: GmailNormalizedMessage[] = []
@@ -389,8 +399,21 @@ export async function syncCompanionAccount(opts: {
       ? data.threads.filter((t) => normalizeCompanionRole(t.folderRole) === 'inbox').map((t) => t.id)
       : null
 
+  const customFolders: CompanionCustomFolderInfo[] = Array.isArray(data.customFolders)
+    ? data.customFolders
+        .filter((f) => Boolean(f && f.remoteId && f.name))
+        .map((f) => ({
+          remoteId: String(f.remoteId),
+          name: String(f.name),
+          fullPath: String(f.fullPath || f.name),
+          unreadCount: Number(f.unreadCount || 0),
+          totalCount: Number(f.totalCount || 0)
+        }))
+    : []
+
   return {
     messages,
+    customFolders,
     calendarEvents,
     mailSyncToken: typeof data.mailSyncToken === 'string' ? data.mailSyncToken : null,
     inboxThreadIds,
@@ -401,16 +424,128 @@ export async function syncCompanionAccount(opts: {
   }
 }
 
+export async function fetchCompanionCustomFolderMessages(opts: {
+  mobileAccountId: string
+  accountEmail: string
+  baseUrl: string
+  desktopAccountId: string
+  folderName: string
+  customFolderId: string
+  limit?: number
+}): Promise<GmailNormalizedMessage[]> {
+  const creds = await loadCredentials(opts.mobileAccountId)
+  const data = (await callBridge(opts.baseUrl, creds.key, creds.deviceId, '/folder-threads', {
+    accountId: opts.desktopAccountId,
+    folderName: opts.folderName,
+    limit: opts.limit ?? 30
+  })) as {
+    ok: boolean
+    threads?: Array<{
+      id: string
+      subject: string
+      snippet: string
+      folderRole: string
+      category?: string
+      signInCode?: string | null
+      scamWarning?: string | null
+      trackersBlocked?: number
+      listUnsubscribe?: string | null
+      isRead: boolean
+      isStarred: boolean
+      isReplied: boolean
+      messages: Array<{
+        id: string
+        remoteId: string
+        messageId?: string
+        messageIdHeader?: string
+        folderRole?: string
+        fromName: string
+        fromEmail: string
+        to?: Array<{ name?: string; email: string }>
+        cc?: Array<{ name?: string; email: string }>
+        bcc?: Array<{ name?: string; email: string }>
+        subject: string
+        snippet: string
+        bodyText: string
+        bodyHtml: string
+        sentAt: number
+        isRead?: boolean
+        isStarred?: boolean
+        isSelf: boolean
+        listUnsubscribe?: string | null
+        attachments?: Array<{
+          id?: string
+          filename: string
+          contentType?: string
+          mimeType?: string
+          size: number
+        }>
+      }>
+    }>
+  }
+
+  const messages: GmailNormalizedMessage[] = []
+  for (const t of data.threads || []) {
+    const threadFolderRole = normalizeCompanionRole(t.folderRole)
+    for (const m of t.messages || []) {
+      const toAddresses = m.to || []
+      const toLabel =
+        toAddresses.length > 0
+          ? `to ${toAddresses.map((addr) => addr.name || addr.email).join(', ')}`
+          : 'to you'
+      messages.push({
+        localId: m.id,
+        remoteId: t.id,
+        threadId: t.id,
+        folderRole: m.folderRole ? normalizeCompanionRole(m.folderRole) : threadFolderRole,
+        customFolderId: opts.customFolderId,
+        messageIdHeader: m.messageIdHeader || m.messageId || '',
+        fromName: m.fromName || m.fromEmail || 'Unknown',
+        fromEmail: m.fromEmail || '',
+        toLabel,
+        toAddresses,
+        ccAddresses: m.cc || [],
+        bccAddresses: m.bcc || [],
+        subject: m.subject || t.subject || '(No subject)',
+        snippet: m.snippet || t.snippet || '',
+        bodyText: m.bodyText || m.snippet || '',
+        bodyHtml: m.bodyHtml || '',
+        sentAt: m.sentAt || Date.now(),
+        isRead: typeof m.isRead === 'boolean' ? m.isRead : Boolean(t.isRead),
+        isStarred: typeof m.isStarred === 'boolean' ? m.isStarred : Boolean(t.isStarred),
+        isReplied: Boolean(t.isReplied),
+        isSelf: Boolean(m.isSelf) || (m.fromEmail || '').toLowerCase() === opts.accountEmail.toLowerCase(),
+        attachments: (m.attachments || []).map((a) => ({
+          id: a.id,
+          filename: a.filename,
+          contentType: a.contentType || a.mimeType || 'application/octet-stream',
+          mimeType: a.mimeType || a.contentType || 'application/octet-stream',
+          size: a.size || 0
+        })),
+        threadFolderRole,
+        threadIsRead: Boolean(t.isRead),
+        threadIsStarred: Boolean(t.isStarred),
+        threadIsReplied: Boolean(t.isReplied)
+      })
+    }
+  }
+  return messages
+}
+
 export async function applyCompanionMutation(opts: {
   mobileAccountId: string
   baseUrl: string
   desktopThreadId: string
-  action: 'archive' | 'unarchive' | 'trash' | 'read' | 'unread' | 'star' | 'unstar' | 'delete'
+  action: 'archive' | 'unarchive' | 'trash' | 'read' | 'unread' | 'star' | 'unstar' | 'delete' | 'move'
+  targetFolderRole?: string
+  targetFolderName?: string
 }): Promise<void> {
   const creds = await loadCredentials(opts.mobileAccountId)
   await callBridge(opts.baseUrl, creds.key, creds.deviceId, '/mutate', {
     threadId: opts.desktopThreadId,
-    action: opts.action
+    action: opts.action,
+    ...(opts.targetFolderRole ? { targetFolderRole: opts.targetFolderRole } : {}),
+    ...(opts.targetFolderName ? { targetFolderName: opts.targetFolderName } : {})
   })
 }
 

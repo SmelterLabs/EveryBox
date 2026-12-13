@@ -11,6 +11,7 @@ import {
   DEMO_CALENDAR_EVENTS,
   DEMO_THREADS,
   type MobileCalendarItem,
+  type MobileFolderRole,
   type MobileFolderView,
   type MobileThreadItem
 } from '../data/demoData'
@@ -35,19 +36,25 @@ import {
   deleteCalendarEventById,
   deleteCalendarFeedById,
   deleteDraft,
+  discardFailedQueueItem,
   enqueueSendEmail,
+  enqueueThreadMove,
   enqueueThreadMutation,
   getKvSetting,
   getLatestExternalSenderEmail,
+  listAccountFolders,
   listAccounts,
   listCalendarFeeds,
   listDrafts,
+  listFailedQueueItems,
   loadCalendarEventsForUi,
   loadFolderCounts,
   loadSavedPreferences,
+  loadThreadsForCustomFolder,
   loadThreadsForUi,
   loadUnreadCountsByAccount,
   openMobileDb,
+  retryFailedQueueItem,
   saveDraft,
   savePreference,
   setAccountEnabled,
@@ -55,8 +62,10 @@ import {
   updateAccountAppearance as dbUpdateAccountAppearance,
   upsertAccount,
   upsertCalendarFeed,
+  type OfflineQueueItem,
   type StoredAccount,
   type StoredCalendarFeed,
+  type StoredCustomFolder,
   type StoredDraft
 } from '../db/mobileDatabase'
 import {
@@ -78,6 +87,7 @@ import {
 } from '../ai/mobileAi'
 import {
   checkMail,
+  fetchCustomFolderMessages,
   flushAccountQueue,
   secretKeyForAccount,
   syncAllAccounts,
@@ -216,6 +226,11 @@ interface MobileAppState {
   drafts: StoredDraft[]
   accounts: StoredAccount[]
   threads: MobileThreadItem[]
+  failedQueueItems: OfflineQueueItem[]
+  customFolders: StoredCustomFolder[]
+  activeCustomFolder: StoredCustomFolder | null
+  customFolderThreads: MobileThreadItem[]
+  isLoadingCustomFolder: boolean
   calendarEvents: MobileCalendarItem[]
   calendarFeeds: StoredCalendarFeed[]
   isSyncing: boolean
@@ -224,6 +239,7 @@ interface MobileAppState {
   initApp: () => Promise<void>
   reloadFromDb: () => void
   reloadThreadsFromDb: () => void
+  reloadAccountStatusFromDb: () => void
   enterDemoMode: () => void
   exitDemoMode: () => void
   setThemeId: (id: ThemeId) => void
@@ -233,6 +249,8 @@ interface MobileAppState {
   setSmartIntentBarEnabled: (enabled: boolean) => void
   setAiConfig: (patch: Partial<MobileAiConfig>) => void
   setActiveFolder: (folder: MobileFolderView) => void
+  openCustomFolder: (folder: StoredCustomFolder) => Promise<void>
+  refreshActiveCustomFolder: () => Promise<void>
   setFocusAccount: (id: string | 'all') => void
   selectFocusAccount: (id: string | 'all') => void
   setCategory: (category: InboxCategory) => void
@@ -270,7 +288,17 @@ interface MobileAppState {
   archiveThread: (threadId: string) => void
   unarchiveThread: (threadId: string) => void
   trashThread: (threadId: string) => void
+  moveThreadToFolder: (
+    threadId: string,
+    target: {
+      folderRole: MobileFolderRole
+      customFolderId?: string | null
+      folderName: string
+    }
+  ) => void
   deleteThreadPermanently: (threadId: string) => void
+  retryFailedAction: (queueId: string) => Promise<void>
+  discardFailedAction: (queueId: string) => void
   bulkThreadAction: (threadIds: string[], action: BulkThreadAction) => void
   saveLocalDraft: (draft: Omit<StoredDraft, 'updatedAt'>) => void
   deleteLocalDraft: (draftId: string) => void
@@ -387,8 +415,12 @@ export async function checkMailQuietly(opts: {
   try {
     const synced = await checkMail(opts)
     const state = useMobileStore.getState()
-    if (synced > 0 && state.initialized && !state.isDemoMode) {
-      state.reloadThreadsFromDb()
+    if (state.initialized && !state.isDemoMode) {
+      if (synced > 0) {
+        state.reloadThreadsFromDb()
+      } else {
+        state.reloadAccountStatusFromDb()
+      }
     }
   } finally {
     if (opts.checkId) mailCheckFinished(opts.checkId)
@@ -417,14 +449,40 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
     }
   }
 
+  const safeListFailedQueue = (): OfflineQueueItem[] => {
+    try {
+      return typeof listFailedQueueItems === 'function' ? listFailedQueueItems() : []
+    } catch {
+      return []
+    }
+  }
+
+  const safeListCustomFolders = (): StoredCustomFolder[] => {
+    try {
+      return typeof listAccountFolders === 'function' ? listAccountFolders() : []
+    } catch {
+      return []
+    }
+  }
+
+  const findThreadById = (threadId: string): MobileThreadItem | undefined => {
+    const state = get()
+    return (
+      state.threads.find((t) => t.id === threadId) ??
+      state.customFolderThreads.find((t) => t.id === threadId)
+    )
+  }
+
   const flushQueueWithErrorToast = (accountId: string): void => {
     void flushAccountQueue(accountId)
       .then((result) => {
+        get().reloadAccountStatusFromDb()
         if (result.errors.length > 0) {
           get().showToast(`Action failed: ${result.errors[0]}`, undefined, 4500)
         }
       })
       .catch((err) => {
+        get().reloadAccountStatusFromDb()
         const msg = err instanceof Error ? err.message : String(err)
         get().showToast(`Action failed: ${msg}`, undefined, 4500)
       })
@@ -449,6 +507,11 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
   drafts: [],
   accounts: [],
   threads: [],
+  failedQueueItems: [],
+  customFolders: [],
+  activeCustomFolder: null,
+  customFolderThreads: [],
+  isLoadingCustomFolder: false,
   calendarEvents: [],
   calendarFeeds: [],
   isSyncing: false,
@@ -484,6 +547,8 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
         const storedEvents = loadCalendarEventsForUi(storedAccounts)
         const unreadCountsByAccount = loadUnreadCountsByAccount()
         const folderCounts = loadFolderCounts(restoredFocus === 'all' ? null : restoredFocus)
+        const failedQueueItems = safeListFailedQueue()
+        const customFolders = safeListCustomFolders()
         syncWorkManagerSchedule(bgEnabled, storedAccounts)
         void setInstantNotifications(instantEnabled)
         set({
@@ -505,6 +570,10 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
           drafts: storedDrafts,
           accounts: storedAccounts,
           threads: storedThreads,
+          failedQueueItems,
+          customFolders,
+          activeCustomFolder: null,
+          customFolderThreads: [],
           calendarEvents: storedEvents,
           calendarFeeds: feeds
         })
@@ -559,6 +628,11 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
       drafts: [],
       accounts: DEMO_ACCOUNTS,
       threads: DEMO_THREADS,
+      failedQueueItems: [],
+      customFolders: [],
+      activeCustomFolder: null,
+      customFolderThreads: [],
+      isLoadingCustomFolder: false,
       unreadCountsByAccount: computeDemoUnreadCounts(DEMO_THREADS),
       folderCounts: computeDemoFolderCounts(DEMO_THREADS, [], 'all'),
       calendarEvents: DEMO_CALENDAR_EVENTS
@@ -577,14 +651,44 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
       folderCounts: { ...EMPTY_FOLDER_COUNTS },
       accounts: [],
       threads: [],
+      failedQueueItems: [],
+      customFolders: [],
+      activeCustomFolder: null,
+      customFolderThreads: [],
+      isLoadingCustomFolder: false,
       calendarEvents: []
     })
+  },
+
+  reloadAccountStatusFromDb: () => {
+    if (get().isDemoMode) return
+    try {
+      const storedAccounts = listAccounts()
+      const failedQueueItems = safeListFailedQueue()
+      const customFolders = safeListCustomFolders()
+      const activeCustom = get().activeCustomFolder
+      const nextActiveCustom = activeCustom
+        ? customFolders.find(
+            (f) => f.accountId === activeCustom.accountId && f.remoteId === activeCustom.remoteId
+          ) ?? activeCustom
+        : null
+      set({
+        accounts: storedAccounts,
+        failedQueueItems,
+        customFolders,
+        activeCustomFolder: nextActiveCustom
+      })
+    } catch {
+      // Ignore DB reload errors
+    }
   },
 
   reloadThreadsFromDb: () => {
     try {
       const storedAccounts = listAccounts()
       const storedDrafts = listDrafts()
+      const failedQueueItems = safeListFailedQueue()
+      const customFolders = safeListCustomFolders()
       if (storedAccounts.length > 0) {
         const storedThreads = loadThreadsForUi(storedAccounts)
         const currentFocus = get().focusAccountId
@@ -594,14 +698,27 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
             : 'all'
         const unreadCountsByAccount = loadUnreadCountsByAccount()
         const folderCounts = loadFolderCounts(nextFocus === 'all' ? null : nextFocus)
+        const activeCustom = get().activeCustomFolder
+        const customFolderThreads =
+          activeCustom && typeof loadThreadsForCustomFolder === 'function'
+            ? loadThreadsForCustomFolder(activeCustom.accountId, activeCustom.remoteId, storedAccounts)
+            : get().customFolderThreads
         set({
           isDemoMode: false,
           accounts: storedAccounts,
           threads: storedThreads,
+          failedQueueItems,
+          customFolders,
+          customFolderThreads,
           unreadCountsByAccount,
           folderCounts,
           drafts: storedDrafts,
           focusAccountId: nextFocus
+        })
+      } else {
+        set({
+          failedQueueItems,
+          customFolders
         })
       }
     } catch {
@@ -614,6 +731,8 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
       const storedAccounts = listAccounts()
       const feeds = listCalendarFeeds()
       const storedDrafts = listDrafts()
+      const failedQueueItems = safeListFailedQueue()
+      const customFolders = safeListCustomFolders()
       if (storedAccounts.length > 0) {
         const storedThreads = loadThreadsForUi(storedAccounts)
         const storedEvents = loadCalendarEventsForUi(storedAccounts)
@@ -624,11 +743,25 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
             : 'all'
         const unreadCountsByAccount = loadUnreadCountsByAccount()
         const folderCounts = loadFolderCounts(nextFocus === 'all' ? null : nextFocus)
+        const activeCustom = get().activeCustomFolder
+        const nextActiveCustom = activeCustom
+          ? customFolders.find(
+              (f) => f.accountId === activeCustom.accountId && f.remoteId === activeCustom.remoteId
+            ) ?? null
+          : null
+        const customFolderThreads =
+          nextActiveCustom && typeof loadThreadsForCustomFolder === 'function'
+            ? loadThreadsForCustomFolder(nextActiveCustom.accountId, nextActiveCustom.remoteId, storedAccounts)
+            : []
         syncWorkManagerSchedule(get().backgroundSyncEnabled, storedAccounts)
         set({
           isDemoMode: false,
           accounts: storedAccounts,
           threads: storedThreads,
+          failedQueueItems,
+          customFolders,
+          activeCustomFolder: nextActiveCustom,
+          customFolderThreads,
           unreadCountsByAccount,
           folderCounts,
           drafts: storedDrafts,
@@ -647,6 +780,10 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
           drafts: storedDrafts,
           accounts: [],
           threads: [],
+          failedQueueItems,
+          customFolders: [],
+          activeCustomFolder: null,
+          customFolderThreads: [],
           calendarEvents: [],
           calendarFeeds: feeds
         })
@@ -785,13 +922,61 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
   },
 
   setActiveFolder: (activeFolder) => {
-    set({ activeFolder, selectedThreadIds: [] })
+    set({ activeFolder, activeCustomFolder: null, selectedThreadIds: [] })
     try {
       if (!get().isDemoMode) savePreference('activeFolder', activeFolder)
     } catch {
       // Ignore persistence error
     }
     refreshCounts()
+  },
+
+  openCustomFolder: async (folder) => {
+    const accounts = get().accounts
+    let cached: MobileThreadItem[] = []
+    if (!get().isDemoMode && typeof loadThreadsForCustomFolder === 'function') {
+      try {
+        cached = loadThreadsForCustomFolder(folder.accountId, folder.remoteId, accounts)
+      } catch {
+        cached = []
+      }
+    }
+    set({
+      activeCustomFolder: folder,
+      customFolderThreads: cached,
+      selectedThreadIds: [],
+      isLoadingCustomFolder: !get().isDemoMode
+    })
+
+    if (get().isDemoMode) return
+    try {
+      await fetchCustomFolderMessages(folder.accountId, folder)
+      const latestAccounts = listAccounts()
+      const updatedThreads = loadThreadsForCustomFolder(
+        folder.accountId,
+        folder.remoteId,
+        latestAccounts
+      )
+      const updatedFolders = safeListCustomFolders()
+      const stillOpen =
+        get().activeCustomFolder?.accountId === folder.accountId &&
+        get().activeCustomFolder?.remoteId === folder.remoteId
+      set({
+        customFolders: updatedFolders,
+        ...(stillOpen ? { customFolderThreads: updatedThreads } : {}),
+        isLoadingCustomFolder: false
+      })
+    } catch (err) {
+      set({ isLoadingCustomFolder: false })
+      const msg = err instanceof Error ? err.message : String(err)
+      get().showToast(`Could not load ${folder.name}: ${msg}`, undefined, 3600)
+    }
+  },
+
+  refreshActiveCustomFolder: async () => {
+    const folder = get().activeCustomFolder
+    if (!folder) return
+    await get().openCustomFolder(folder)
   },
 
   setFocusAccount: (id) => {
@@ -1044,10 +1229,13 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
   },
 
   markThreadRead: (threadId, isRead) => {
-    const prev = get().threads.find((t) => t.id === threadId)
+    const prev = findThreadById(threadId)
     if (!prev) return
     set((state) => ({
-      threads: state.threads.map((t) => (t.id === threadId ? { ...t, isRead } : t))
+      threads: state.threads.map((t) => (t.id === threadId ? { ...t, isRead } : t)),
+      customFolderThreads: state.customFolderThreads.map((t) =>
+        t.id === threadId ? { ...t, isRead } : t
+      )
     }))
     if (!get().isDemoMode) {
       enqueueThreadMutation({
@@ -1064,11 +1252,14 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
   },
 
   toggleStarThread: (threadId) => {
-    const prev = get().threads.find((t) => t.id === threadId)
+    const prev = findThreadById(threadId)
     if (!prev) return
     const nextStarred = !prev.isStarred
     set((state) => ({
       threads: state.threads.map((t) =>
+        t.id === threadId ? { ...t, isStarred: nextStarred } : t
+      ),
+      customFolderThreads: state.customFolderThreads.map((t) =>
         t.id === threadId ? { ...t, isStarred: nextStarred } : t
       )
     }))
@@ -1086,11 +1277,14 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
   },
 
   archiveThread: (threadId) => {
-    const prev = get().threads.find((t) => t.id === threadId)
+    const prev = findThreadById(threadId)
     if (!prev) return
     const prevRole = prev.folderRole
     set((state) => ({
       threads: state.threads.map((t) =>
+        t.id === threadId ? { ...t, folderRole: 'archive' } : t
+      ),
+      customFolderThreads: state.customFolderThreads.map((t) =>
         t.id === threadId ? { ...t, folderRole: 'archive' } : t
       ),
       selectedThreadIds: state.selectedThreadIds.filter((id) => id !== threadId)
@@ -1117,6 +1311,9 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
         set((state) => ({
           threads: state.threads.map((t) =>
             t.id === threadId ? { ...t, folderRole: prevRole } : t
+          ),
+          customFolderThreads: state.customFolderThreads.map((t) =>
+            t.id === threadId ? { ...t, folderRole: prevRole } : t
           )
         }))
         refreshCounts()
@@ -1134,11 +1331,14 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
   },
 
   unarchiveThread: (threadId) => {
-    const prev = get().threads.find((t) => t.id === threadId)
+    const prev = findThreadById(threadId)
     if (!prev) return
     const prevRole = prev.folderRole
     set((state) => ({
       threads: state.threads.map((t) =>
+        t.id === threadId ? { ...t, folderRole: 'inbox' } : t
+      ),
+      customFolderThreads: state.customFolderThreads.map((t) =>
         t.id === threadId ? { ...t, folderRole: 'inbox' } : t
       ),
       selectedThreadIds: state.selectedThreadIds.filter((id) => id !== threadId)
@@ -1164,6 +1364,9 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
         set((state) => ({
           threads: state.threads.map((t) =>
             t.id === threadId ? { ...t, folderRole: prevRole } : t
+          ),
+          customFolderThreads: state.customFolderThreads.map((t) =>
+            t.id === threadId ? { ...t, folderRole: prevRole } : t
           )
         }))
         refreshCounts()
@@ -1181,11 +1384,14 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
   },
 
   trashThread: (threadId) => {
-    const prev = get().threads.find((t) => t.id === threadId)
+    const prev = findThreadById(threadId)
     if (!prev) return
     const prevRole = prev.folderRole
     set((state) => ({
       threads: state.threads.map((t) => (t.id === threadId ? { ...t, folderRole: 'trash' } : t)),
+      customFolderThreads: state.customFolderThreads.map((t) =>
+        t.id === threadId ? { ...t, folderRole: 'trash' } : t
+      ),
       selectedThreadIds: state.selectedThreadIds.filter((id) => id !== threadId)
     }))
 
@@ -1209,6 +1415,9 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
         set((state) => ({
           threads: state.threads.map((t) =>
             t.id === threadId ? { ...t, folderRole: prevRole } : t
+          ),
+          customFolderThreads: state.customFolderThreads.map((t) =>
+            t.id === threadId ? { ...t, folderRole: prevRole } : t
           )
         }))
         refreshCounts()
@@ -1225,14 +1434,88 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
     }
   },
 
+  moveThreadToFolder: (threadId, target) => {
+    const prev = findThreadById(threadId)
+    if (!prev) return
+    const prevRole = prev.folderRole
+    const prevCustomFolderId = prev.customFolderId ?? null
+    const nextCustomFolderId = target.customFolderId ?? null
+
+    set((state) => ({
+      threads: state.threads.map((t) =>
+        t.id === threadId
+          ? { ...t, folderRole: target.folderRole, customFolderId: nextCustomFolderId }
+          : t
+      ),
+      customFolderThreads: state.activeCustomFolder
+        ? state.customFolderThreads.filter((t) =>
+            t.id !== threadId ||
+            (nextCustomFolderId !== null &&
+              state.activeCustomFolder?.remoteId === nextCustomFolderId)
+          )
+        : state.customFolderThreads,
+      selectedThreadIds: state.selectedThreadIds.filter((id) => id !== threadId)
+    }))
+
+    let queueId: string | null = null
+    if (!get().isDemoMode) {
+      queueId = enqueueThreadMove({
+        accountId: prev.accountId,
+        threadId,
+        targetFolderRole: target.folderRole,
+        targetCustomFolderId: nextCustomFolderId,
+        targetFolderName: target.folderName,
+        previousCustomFolderId: prevCustomFolderId
+      })
+    }
+    refreshCounts()
+
+    get().showToast(
+      `Moved to ${target.folderName}`,
+      () => {
+        if (queueId) {
+          cancelBackgroundFlush(`mut:${queueId}`)
+          cancelQueuedMutation(queueId, threadId, {
+            folderRole: prevRole,
+            customFolderId: prevCustomFolderId
+          })
+        }
+        set((state) => ({
+          threads: state.threads.map((t) =>
+            t.id === threadId
+              ? { ...t, folderRole: prevRole, customFolderId: prevCustomFolderId }
+              : t
+          ),
+          customFolderThreads:
+            state.activeCustomFolder &&
+            prevCustomFolderId === state.activeCustomFolder.remoteId &&
+            !state.customFolderThreads.some((t) => t.id === threadId)
+              ? [prev, ...state.customFolderThreads]
+              : state.customFolderThreads
+        }))
+        refreshCounts()
+      },
+      UNDO_TRIAGE_MS
+    )
+
+    if (queueId) {
+      const flushKey = `mut:${queueId}`
+      activeUndoFlushKey = flushKey
+      scheduleBackgroundFlush(flushKey, UNDO_TRIAGE_MS + 100, () => {
+        flushQueueWithErrorToast(prev.accountId)
+      })
+    }
+  },
+
   deleteThreadPermanently: (threadId) => {
-    const prev = get().threads.find((t) => t.id === threadId)
+    const prev = findThreadById(threadId)
     if (!prev) return
     // Security boundary: permanent deletion is only allowed from Trash
     if (prev.folderRole !== 'trash') return
 
     set((state) => ({
       threads: state.threads.filter((t) => t.id !== threadId),
+      customFolderThreads: state.customFolderThreads.filter((t) => t.id !== threadId),
       selectedThreadIds: state.selectedThreadIds.filter((id) => id !== threadId)
     }))
 
@@ -1246,6 +1529,33 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
     }
     refreshCounts()
     get().showToast('Deleted permanently', undefined, 2400)
+  },
+
+  retryFailedAction: async (queueId) => {
+    if (get().isDemoMode) return
+    const item = retryFailedQueueItem(queueId)
+    set({ failedQueueItems: safeListFailedQueue() })
+    if (!item) return
+    try {
+      const res = await flushAccountQueue(item.accountId)
+      get().reloadThreadsFromDb()
+      if (res.errors.length > 0) {
+        get().showToast(`Retry failed: ${res.errors[0]}`, undefined, 4000)
+      } else {
+        get().showToast('Action retried successfully', undefined, 2400)
+      }
+    } catch (err) {
+      get().reloadAccountStatusFromDb()
+      const msg = err instanceof Error ? err.message : String(err)
+      get().showToast(`Retry failed: ${msg}`, undefined, 4000)
+    }
+  },
+
+  discardFailedAction: (queueId) => {
+    if (get().isDemoMode) return
+    discardFailedQueueItem(queueId)
+    set({ failedQueueItems: safeListFailedQueue() })
+    get().showToast('Failed action discarded', undefined, 2200)
   },
 
   bulkThreadAction: (threadIds, action) => {
@@ -1367,7 +1677,7 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
   },
 
   sendReplyWithUndo: (threadId, recipientName, body, opts) => {
-    const prev = get().threads.find((t) => t.id === threadId)
+    const prev = findThreadById(threadId)
     const trimmed = body.trim()
     if (!prev || !trimmed) return
     const snapshot = { ...prev, messages: [...prev.messages] }
