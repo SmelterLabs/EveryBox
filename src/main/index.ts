@@ -48,6 +48,7 @@ import { acceptHabitSuggestion, dismissHabitSuggestion, recordUserHabitAction } 
 import { parseNaturalLanguageSearch } from './ai/nl-search'
 import { checkForAppUpdates } from './updater'
 import { CompanionBridge } from './companion/bridge'
+import { DataUpdateBroadcaster } from './data-update-broadcaster'
 import { WindowRefreshTracker } from './window-refresh'
 import type {
   Account,
@@ -56,6 +57,7 @@ import type {
   ComposerAttachment,
   CreateCalendarEventPayload,
   CreateReminderPayload,
+  DataUpdateScope,
   DecisionAISettings,
   Folder,
   FolderCreateInput,
@@ -398,22 +400,20 @@ async function updateMailDatabaseLayout(userData: string): Promise<void> {
   })
 }
 
-let broadcastTimer: NodeJS.Timeout | null = null
+const dataUpdateBroadcaster = new DataUpdateBroadcaster((scopes) => {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('glassmail:data-updated', scopes)
+    mainWindowRefreshTracker.recordBroadcast(mainWindow)
+  }
+  for (const win of threadWindows.values()) {
+    if (!win.isDestroyed()) {
+      win.webContents.send('glassmail:data-updated', scopes)
+    }
+  }
+}, 150)
 
-function broadcastDataUpdated(): void {
-  if (broadcastTimer) return
-  broadcastTimer = setTimeout(() => {
-    broadcastTimer = null
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.webContents.send('glassmail:data-updated')
-      mainWindowRefreshTracker.recordBroadcast(mainWindow)
-    }
-    for (const win of threadWindows.values()) {
-      if (!win.isDestroyed()) {
-        win.webContents.send('glassmail:data-updated')
-      }
-    }
-  }, 150)
+function broadcastDataUpdated(scopes?: DataUpdateScope[]): void {
+  dataUpdateBroadcaster.schedule(scopes)
 }
 
 function recordHabitForThread(
@@ -448,7 +448,7 @@ function recordHabitForThread(
       if (mainWindow && !mainWindow.isDestroyed()) {
         mainWindow.webContents.send('habits:new-suggestion', res.newSuggestion)
       }
-      broadcastDataUpdated()
+      broadcastDataUpdated(['habits'])
     }
   } catch (err) {
     console.warn('[EveryBox Habit] failed to record habit action:', err)
@@ -707,7 +707,7 @@ function registerIpc(): void {
       })
       broadcastDataUpdated()
       // Kick off mail + calendar sync in background
-      void syncManager.syncAccount(id).then(() => calendarManager.syncAllCalendars()).then(broadcastDataUpdated)
+      void syncManager.syncAccount(id).then(() => calendarManager.syncAllCalendars()).then(() => broadcastDataUpdated())
       return { ok: true, accountId: id, email }
     } catch (err) {
       return { ok: false, error: err instanceof Error ? err.message : String(err) }
@@ -754,7 +754,7 @@ function registerIpc(): void {
         void syncManager
           .syncAccount(id)
           .then(() => calendarManager.syncAllCalendars())
-          .then(broadcastDataUpdated)
+          .then(() => broadcastDataUpdated())
         return { ok: true, accountId: id }
       } catch (err) {
         return { ok: false, error: err instanceof Error ? err.message : String(err) }
@@ -829,7 +829,7 @@ function registerIpc(): void {
         syncStatus: 'syncing'
       })
       broadcastDataUpdated()
-      void syncManager.syncAccount(id).then(() => calendarManager.syncAllCalendars()).then(broadcastDataUpdated)
+      void syncManager.syncAccount(id).then(() => calendarManager.syncAllCalendars()).then(() => broadcastDataUpdated())
       return { ok: true, accountId: id }
     }
   )
@@ -892,7 +892,7 @@ function registerIpc(): void {
   ipcMain.handle('folders:delete-preview', (_, folderId: string) => syncManager.getFolderDeletePreview(folderId))
   ipcMain.handle('folders:update-prefs', async (_, input: FolderPrefsInput) => {
     const res = await syncManager.updateFolderPrefs(input)
-    if (res.ok) broadcastDataUpdated()
+    if (res.ok) broadcastDataUpdated(['folders'])
     return res
   })
   ipcMain.handle('folders:sync-one', async (_, accountId: string, folderPath: string) => {
@@ -957,7 +957,7 @@ function registerIpc(): void {
 
   ipcMain.handle('mail:set-read', async (_, threadIds: string[], isRead: boolean) => {
     db.setThreadRead(threadIds, isRead)
-    broadcastDataUpdated()
+    broadcastDataUpdated(['mail', 'counts'])
     void syncManager.syncThreadMutationToRemote(threadIds, isRead ? 'read' : 'unread')
     return { ok: true }
   })
@@ -969,7 +969,7 @@ function registerIpc(): void {
         recordHabitForThread(tid, 'star')
       }
     }
-    broadcastDataUpdated()
+    broadcastDataUpdated(['mail', 'counts'])
     void syncManager.syncThreadMutationToRemote(threadIds, isStarred ? 'star' : 'unstar')
     return { ok: true }
   })
@@ -1003,7 +1003,7 @@ function registerIpc(): void {
     } else if (folderRole === 'custom' && folderName) {
       for (const tid of threadIds) recordHabitForThread(tid, 'move_folder', { folderName })
     }
-    broadcastDataUpdated()
+    broadcastDataUpdated(['mail', 'counts'])
     void syncManager.syncThreadMutationToRemote(threadIds, 'move', folderRole, snapshots, folderName)
     return { ok: true }
   })
@@ -1028,7 +1028,7 @@ function registerIpc(): void {
 
   ipcMain.handle('mail:snooze', async (_, threadIds: string[], untilMs: number | null) => {
     db.snoozeThreads(threadIds, untilMs)
-    broadcastDataUpdated()
+    broadcastDataUpdated(['mail', 'counts'])
     return { ok: true }
   })
 
@@ -1710,22 +1710,22 @@ function registerIpc(): void {
   ipcMain.handle('reminders:list', (_, accountIds?: string[]) => db.listReminders(accountIds))
   ipcMain.handle('reminders:create', (_, payload: CreateReminderPayload) => {
     const reminder = db.createReminder(randomUUID(), payload)
-    broadcastDataUpdated()
+    broadcastDataUpdated(['reminders'])
     return reminder
   })
   ipcMain.handle('reminders:complete', (_, id: string) => {
     db.completeReminder(id)
-    broadcastDataUpdated()
+    broadcastDataUpdated(['reminders'])
     return { ok: true }
   })
   ipcMain.handle('reminders:snooze', (_, id: string, dueAt: number) => {
     db.snoozeReminder(id, dueAt)
-    broadcastDataUpdated()
+    broadcastDataUpdated(['reminders'])
     return { ok: true }
   })
   ipcMain.handle('reminders:delete', (_, id: string) => {
     db.deleteReminder(id)
-    broadcastDataUpdated()
+    broadcastDataUpdated(['reminders'])
     return { ok: true }
   })
 
@@ -2114,7 +2114,7 @@ if (!gotSingleInstanceLock) {
     setTimeout(() => {
       void syncManager.processScheduledEmails()
       void syncManager.syncAllAccounts(false)
-      void calendarManager.syncAllCalendars().then(broadcastDataUpdated)
+      void calendarManager.syncAllCalendars().then(() => broadcastDataUpdated())
     }, 2_500)
   })
   // Triage recent inbox & sent threads shortly after startup
@@ -2123,10 +2123,10 @@ if (!gotSingleInstanceLock) {
   }, 4_000)
   // Sync calendars on startup and every 5 minutes so primary-calendar updates appear automatically
   setTimeout(() => {
-    void calendarManager.syncAllCalendars().then(broadcastDataUpdated)
+    void calendarManager.syncAllCalendars().then(() => broadcastDataUpdated())
   }, 1500)
   setInterval(() => {
-    void calendarManager.syncAllCalendars().then(broadcastDataUpdated)
+    void calendarManager.syncAllCalendars().then(() => broadcastDataUpdated())
   }, 5 * 60_000)
 
   // Check due reminders every 20 seconds (Windows native notifications + auto-cancel on reply)

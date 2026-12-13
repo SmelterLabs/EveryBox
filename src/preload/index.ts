@@ -10,6 +10,7 @@ import type {
   ComposerAttachment,
   CreateCalendarEventPayload,
   CreateReminderPayload,
+  DataUpdateScope,
   DecisionAIIpcAPI,
   DecisionAISettings,
   DecisionProviderTestResult,
@@ -51,8 +52,10 @@ import type {
 
 const api = {
   // Events
-  onDataUpdated: (cb: () => void): (() => void) => {
-    const handler = () => cb()
+  onDataUpdated: (cb: (scopes: DataUpdateScope[]) => void): (() => void) => {
+    const handler = (_: Electron.IpcRendererEvent, scopes?: DataUpdateScope[]) => {
+      cb(Array.isArray(scopes) && scopes.length > 0 ? scopes : ['all'])
+    }
     ipcRenderer.on('glassmail:data-updated', handler)
     return () => {
       ipcRenderer.removeListener('glassmail:data-updated', handler)

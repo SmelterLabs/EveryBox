@@ -31,6 +31,12 @@ export const PopoutThreadWindow: React.FC<{ threadId: string }> = ({ threadId })
   useEffect(() => {
     let active = true
 
+    const reloadThreadOnly = async () => {
+      const detail = await window.glassmail.getThread(threadId)
+      if (!active) return
+      useAppStore.setState({ selectedThreadId: detail ? threadId : null, selectedThread: detail })
+    }
+
     const loadPopoutState = async (isInitial: boolean) => {
       const [nextSettings, nextAccounts, nextFolders, nextSnippets, nextPreDrafts, nextVoices] =
         await Promise.all([
@@ -57,15 +63,19 @@ export const PopoutThreadWindow: React.FC<{ threadId: string }> = ({ threadId })
         await selectThread(threadId)
         if (active) setLoaded(true)
       } else {
-        const detail = await window.glassmail.getThread(threadId)
-        if (!active) return
-        useAppStore.setState({ selectedThreadId: detail ? threadId : null, selectedThread: detail })
+        await reloadThreadOnly()
       }
     }
 
     void loadPopoutState(true)
-    const unsub = window.glassmail.onDataUpdated(() => {
-      void loadPopoutState(false)
+    const unsub = window.glassmail.onDataUpdated((scopes) => {
+      const isMailOnly =
+        scopes.length > 0 && scopes.every((scope) => scope === 'mail' || scope === 'counts')
+      if (isMailOnly) {
+        void reloadThreadOnly()
+      } else {
+        void loadPopoutState(false)
+      }
     })
 
     return () => {

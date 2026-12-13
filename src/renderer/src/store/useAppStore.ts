@@ -11,6 +11,7 @@ import type {
   CalendarEvent,
   ComposerAttachment,
   CreateReminderPayload,
+  DataUpdateScope,
   Folder,
   FolderCreateInput,
   FolderDeleteInput,
@@ -174,6 +175,7 @@ interface AppState {
   // Actions
   bootstrap: () => Promise<void>
   refreshAll: () => Promise<void>
+  refreshScopes: (scopes: DataUpdateScope[]) => Promise<void>
   refreshThreads: () => Promise<void>
   refreshTodayEvents: () => Promise<void>
   selectThread: (threadId: string | null) => Promise<void>
@@ -320,8 +322,8 @@ interface AppState {
 }
 
 let toastTimer: number | null = null
-let refreshAllInFlight: Promise<void> | null = null
-let refreshAllPending = false
+let refreshInFlight: Promise<void> | null = null
+const pendingRefreshScopes = new Set<DataUpdateScope>()
 const pendingRemovedThreadIds = new Set<string>()
 
 type ActiveComposerFlushFn = () => { saved: boolean }
@@ -547,66 +549,141 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   refreshAll: async () => {
-    if (refreshAllInFlight) {
-      refreshAllPending = true
-      await refreshAllInFlight
+    await get().refreshScopes(['all'])
+  },
+
+  refreshScopes: async (scopes) => {
+    const incoming: DataUpdateScope[] = scopes.length > 0 ? scopes : ['all']
+    for (const scope of incoming) {
+      pendingRefreshScopes.add(scope)
+    }
+    if (refreshInFlight) {
+      await refreshInFlight
       return
     }
 
     const run = async () => {
-      do {
-        refreshAllPending = false
+      while (pendingRefreshScopes.size > 0) {
+        const batch = new Set(pendingRefreshScopes)
+        pendingRefreshScopes.clear()
+
         const { activeAccountIds } = get()
         const filterIds = activeAccountIds.length > 0 ? activeAccountIds : undefined
-        const [
-          accounts,
-          workspaces,
-          folders,
-          counts,
-          snippets,
-          reminders,
-          preDrafts,
-          autopilotRules,
-          autopilotLogs,
-          habitSuggestions,
-          senderProfiles,
-          voiceProfiles
-        ] = await Promise.all([
-          window.glassmail.listAccounts(),
-          window.glassmail.listWorkspaces(),
-          window.glassmail.listFolders(),
-          window.glassmail.getMailboxCounts(filterIds),
-          window.glassmail.listSnippets(),
-          window.glassmail.listReminders(filterIds),
-          window.glassmail.listPreDrafts(),
-          window.glassmail.listAutopilotRules(),
-          window.glassmail.listAutopilotLogs(50),
-          window.glassmail.listHabitSuggestions('pending'),
-          window.glassmail.listSenderProfiles(40),
-          window.glassmail.listVoiceProfiles()
-        ])
-        set({
-          accounts,
-          workspaces,
-          folders,
-          counts,
-          snippets,
-          reminders,
-          preDrafts,
-          autopilotRules,
-          autopilotLogs,
-          habitSuggestions,
-          senderProfiles,
-          voiceProfiles
-        })
-        await Promise.all([get().refreshThreads(), get().refreshTodayEvents()])
-      } while (refreshAllPending)
+
+        if (batch.has('all')) {
+          const [
+            accounts,
+            workspaces,
+            folders,
+            counts,
+            snippets,
+            reminders,
+            preDrafts,
+            autopilotRules,
+            autopilotLogs,
+            habitSuggestions,
+            senderProfiles,
+            voiceProfiles
+          ] = await Promise.all([
+            window.glassmail.listAccounts(),
+            window.glassmail.listWorkspaces(),
+            window.glassmail.listFolders(),
+            window.glassmail.getMailboxCounts(filterIds),
+            window.glassmail.listSnippets(),
+            window.glassmail.listReminders(filterIds),
+            window.glassmail.listPreDrafts(),
+            window.glassmail.listAutopilotRules(),
+            window.glassmail.listAutopilotLogs(50),
+            window.glassmail.listHabitSuggestions('pending'),
+            window.glassmail.listSenderProfiles(40),
+            window.glassmail.listVoiceProfiles()
+          ])
+          set({
+            accounts,
+            workspaces,
+            folders,
+            counts,
+            snippets,
+            reminders,
+            preDrafts,
+            autopilotRules,
+            autopilotLogs,
+            habitSuggestions,
+            senderProfiles,
+            voiceProfiles
+          })
+          await Promise.all([get().refreshThreads(), get().refreshTodayEvents()])
+          continue
+        }
+
+        const tasks: Promise<void>[] = []
+        const patch: Partial<AppState> = {}
+
+        if (batch.has('accounts')) {
+          tasks.push(
+            Promise.all([window.glassmail.listAccounts(), window.glassmail.listWorkspaces()]).then(
+              ([accounts, workspaces]) => {
+                patch.accounts = accounts
+                patch.workspaces = workspaces
+              }
+            )
+          )
+        }
+        if (batch.has('folders')) {
+          tasks.push(
+            window.glassmail.listFolders().then((folders) => {
+              patch.folders = folders
+            })
+          )
+        }
+        if (batch.has('counts')) {
+          tasks.push(
+            window.glassmail.getMailboxCounts(filterIds).then((counts) => {
+              patch.counts = counts
+            })
+          )
+        }
+        if (batch.has('reminders')) {
+          tasks.push(
+            window.glassmail.listReminders(filterIds).then((reminders) => {
+              patch.reminders = reminders
+            })
+          )
+        }
+        if (batch.has('autopilot')) {
+          tasks.push(
+            Promise.all([
+              window.glassmail.listAutopilotRules(),
+              window.glassmail.listAutopilotLogs(50),
+              window.glassmail.listPreDrafts()
+            ]).then(([autopilotRules, autopilotLogs, preDrafts]) => {
+              patch.autopilotRules = autopilotRules
+              patch.autopilotLogs = autopilotLogs
+              patch.preDrafts = preDrafts
+            })
+          )
+        }
+        if (batch.has('habits')) {
+          tasks.push(get().refreshHabits())
+        }
+        if (batch.has('mail')) {
+          tasks.push(get().refreshThreads())
+        }
+        if (batch.has('calendar')) {
+          tasks.push(get().refreshTodayEvents())
+        }
+
+        await Promise.all(tasks)
+        if (Object.keys(patch).length > 0) {
+          set(patch)
+        }
+      }
     }
 
-    refreshAllInFlight = run().finally(() => {
-      refreshAllInFlight = null
+    refreshInFlight = run().finally(() => {
+      refreshInFlight = null
     })
-    await refreshAllInFlight
+    await refreshInFlight
   },
 
   refreshThreads: async () => {
@@ -973,7 +1050,6 @@ export const useAppStore = create<AppState>((set, get) => ({
 
     get().showToast(`Archived ${threadIds.length === 1 ? 'conversation' : `${threadIds.length} conversations`}`, async () => {
       await window.glassmail.moveThreads(threadIds, 'inbox', 'Inbox')
-      await get().refreshAll()
     })
 
     try {
@@ -1042,7 +1118,6 @@ export const useAppStore = create<AppState>((set, get) => ({
       threadIds.length === 1 ? 'Deleted email' : `Deleted ${threadIds.length} emails`,
       async () => {
         await window.glassmail.moveThreads(threadIds, 'inbox', 'Inbox')
-        await get().refreshAll()
       },
       5000
     )
@@ -1081,33 +1156,27 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (get().selectedThreadId && threadIds.includes(get().selectedThreadId!)) {
       set({ selectedThreadId: null, selectedThread: null })
     }
-    await get().refreshAll()
     get().showToast(`Snoozed until ${label}`, async () => {
       await window.glassmail.snoozeThreads(threadIds, null)
-      await get().refreshAll()
     })
   },
 
   toggleStarThread: async (threadId, current) => {
     await window.glassmail.setStarred([threadId], !current)
-    await get().refreshAll()
     get().pushUndo({
       label: !current ? 'Starred conversation' : 'Removed star',
       undo: async () => {
         await window.glassmail.setStarred([threadId], current)
-        await get().refreshAll()
       }
     })
   },
 
   toggleReadThread: async (threadId, current) => {
     await window.glassmail.setRead([threadId], !current)
-    await get().refreshAll()
     get().pushUndo({
       label: !current ? 'Marked as read' : 'Marked as unread',
       undo: async () => {
         await window.glassmail.setRead([threadId], current)
-        await get().refreshAll()
       }
     })
   },
@@ -1115,7 +1184,6 @@ export const useAppStore = create<AppState>((set, get) => ({
   setStarredThreads: async (threadIds, isStarred) => {
     if (!threadIds.length) return
     await window.glassmail.setStarred(threadIds, isStarred)
-    await get().refreshAll()
     const n = threadIds.length
     get().showToast(
       isStarred
@@ -1127,7 +1195,6 @@ export const useAppStore = create<AppState>((set, get) => ({
           : `Removed star from ${n} conversations`,
       async () => {
         await window.glassmail.setStarred(threadIds, !isStarred)
-        await get().refreshAll()
       },
       3000
     )
@@ -1136,7 +1203,6 @@ export const useAppStore = create<AppState>((set, get) => ({
   setReadThreads: async (threadIds, isRead) => {
     if (!threadIds.length) return
     await window.glassmail.setRead(threadIds, isRead)
-    await get().refreshAll()
     const n = threadIds.length
     get().showToast(
       isRead
@@ -1148,7 +1214,6 @@ export const useAppStore = create<AppState>((set, get) => ({
           : `Marked ${n} conversations as unread`,
       async () => {
         await window.glassmail.setRead(threadIds, !isRead)
-        await get().refreshAll()
       },
       3000
     )
@@ -1192,7 +1257,6 @@ export const useAppStore = create<AppState>((set, get) => ({
 
     await window.glassmail.moveThreads(threadIds, role, folderName)
     set({ checkedThreadIds: [], lastCheckedThreadId: null })
-    await get().refreshAll()
 
     if (selectedThreadId && removedSet.has(selectedThreadId)) {
       const nextId = remainingOrdered[currentIdx] || remainingOrdered[currentIdx - 1] || null
@@ -1203,7 +1267,6 @@ export const useAppStore = create<AppState>((set, get) => ({
       `Moved ${threadIds.length === 1 ? 'conversation' : `${threadIds.length} conversations`} to ${destLabel}`,
       async () => {
         await window.glassmail.moveThreads(threadIds, 'inbox', 'Inbox')
-        await get().refreshAll()
       }
     )
   },
@@ -1486,7 +1549,6 @@ export const useAppStore = create<AppState>((set, get) => ({
           folders: s.folders.map((f) => (f.id === folderId ? res.folder! : f))
         }))
       }
-      await get().refreshAll()
     } else {
       set({ folders: prevFolders })
       get().showToast(res.error || 'Could not update folder preferences', undefined, 4000)
@@ -1530,7 +1592,6 @@ export const useAppStore = create<AppState>((set, get) => ({
       return
     }
     await window.glassmail.setRead(unreadIds, true)
-    await get().refreshAll()
     get().showToast(`Marked ${unreadIds.length} email${unreadIds.length === 1 ? '' : 's'} in ${label} as read`, undefined, 3000)
   },
 
@@ -1649,17 +1710,14 @@ export const useAppStore = create<AppState>((set, get) => ({
   clearPendingDraft: () => set({ pendingDraftThreadId: null }),
   createReminder: async (payload) => {
     await window.glassmail.createReminder(payload)
-    await get().refreshAll()
     get().showToast(`Reminder set: ${payload.title}`, undefined, 3000)
   },
   completeReminder: async (id) => {
     await window.glassmail.completeReminder(id)
-    await get().refreshAll()
     get().showToast('Reminder completed', undefined, 2500)
   },
   deleteReminder: async (id) => {
     await window.glassmail.deleteReminder(id)
-    await get().refreshAll()
   },
   openCalendarCreate: (draft) => set({ activeView: 'calendar', pendingCalendarDraft: draft || {} }),
   clearCalendarDraft: () => set({ pendingCalendarDraft: null }),

@@ -68,6 +68,17 @@ export type InboxCategory = 'all' | 'people' | 'updates'
 
 export type ActiveView = 'mail' | 'calendar' | 'assistant' | 'triage' | 'subscriptions' | 'autopilot'
 
+export type DataUpdateScope =
+  | 'mail'
+  | 'counts'
+  | 'folders'
+  | 'reminders'
+  | 'calendar'
+  | 'accounts'
+  | 'habits'
+  | 'autopilot'
+  | 'all'
+
 export type AIProviderType =
   | 'local-openai'
   | 'ollama'

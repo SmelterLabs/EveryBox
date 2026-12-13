@@ -235,8 +235,10 @@ export const CalendarView: React.FC = () => {
   }, [loadEvents])
 
   useEffect(() => {
-    const unsub = window.glassmail.onDataUpdated(() => {
-      void loadEvents()
+    const unsub = window.glassmail.onDataUpdated((scopes) => {
+      if (scopes.includes('all') || scopes.includes('calendar')) {
+        void loadEvents()
+      }
     })
     return unsub
   }, [loadEvents])

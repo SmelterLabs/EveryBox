@@ -28,7 +28,7 @@ import { GmailShell } from './components/themes/GmailShell'
 export const App: React.FC = () => {
   const {
     bootstrap,
-    refreshAll,
+    refreshScopes,
     settings,
     settingsOpen,
     accounts,
@@ -195,8 +195,8 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     void bootstrap()
-    const unsubData = window.glassmail.onDataUpdated(() => {
-      void refreshAll()
+    const unsubData = window.glassmail.onDataUpdated((scopes) => {
+      void refreshScopes(scopes)
     })
     const unsubFocus = window.glassmail.onFocusThread((threadId) => {
       setActiveView('mail')
