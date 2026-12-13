@@ -1,4 +1,4 @@
-import { DatabaseSync } from 'node:sqlite'
+import { DatabaseSync, type StatementSync } from 'node:sqlite'
 import { mkdirSync } from 'fs'
 import { dirname, join } from 'path'
 import type {
@@ -134,6 +134,7 @@ export class GlassmailDB {
   private recentDeletedRemoteIds = new Map<string, number>()
   private recentFolderGuards = new Map<string, { action: 'delete' | 'rename-old' | 'create'; expiresAt: number }>()
   private syncThreadCaptures = new Map<string, Set<string>>()
+  private mailboxCountStmts = new Map<number, { threads: StatementSync; scheduled: StatementSync }>()
 
   recordFolderGuard(accountId: string, remoteId: string, action: 'delete' | 'rename-old' | 'create', ttlMs = 90_000): void {
     const key = `${accountId}|${remoteId.toLowerCase()}`
@@ -409,10 +410,14 @@ export class GlassmailDB {
         ON threads(account_id, folder_role, last_message_at DESC);
       CREATE INDEX IF NOT EXISTS idx_threads_date
         ON threads(last_message_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_threads_counts
+        ON threads(account_id, folder_role, is_read, category, is_starred, snoozed_until, waiting_since, id);
 
       ${CREATE_MESSAGES_TABLE_SQL};
 
       CREATE INDEX IF NOT EXISTS idx_messages_thread_date ON messages(thread_id, date ASC);
+      CREATE INDEX IF NOT EXISTS idx_messages_draft_thread ON messages(thread_id) WHERE is_draft = 1;
+      CREATE INDEX IF NOT EXISTS idx_messages_sent_thread ON messages(thread_id) WHERE is_sent = 1;
 
       CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
         message_id UNINDEXED,
@@ -480,6 +485,9 @@ export class GlassmailDB {
         status TEXT DEFAULT 'pending',
         error TEXT
       );
+
+      CREATE INDEX IF NOT EXISTS idx_scheduled_emails_status_account
+        ON scheduled_emails(status, account_id);
 
       CREATE TABLE IF NOT EXISTS snippets (
         id TEXT PRIMARY KEY,
@@ -807,6 +815,14 @@ export class GlassmailDB {
         `CREATE INDEX IF NOT EXISTS idx_messages_account_folder_date ON messages(account_id, folder_role, date, remote_id)`
       )
       this.db.exec(`CREATE INDEX IF NOT EXISTS idx_messages_sent_folder ON messages(is_sent, folder_role)`)
+      this.db.exec(
+        `CREATE INDEX IF NOT EXISTS idx_threads_counts ON threads(account_id, folder_role, is_read, category, is_starred, snoozed_until, waiting_since, id)`
+      )
+      this.db.exec(`CREATE INDEX IF NOT EXISTS idx_messages_draft_thread ON messages(thread_id) WHERE is_draft = 1`)
+      this.db.exec(`CREATE INDEX IF NOT EXISTS idx_messages_sent_thread ON messages(thread_id) WHERE is_sent = 1`)
+      this.db.exec(
+        `CREATE INDEX IF NOT EXISTS idx_scheduled_emails_status_account ON scheduled_emails(status, account_id)`
+      )
     } catch {
       // Indexes already exist
     }
@@ -3540,36 +3556,77 @@ export class GlassmailDB {
     return Array.from(map.values()).sort((a, b) => b.count - a.count)
   }
 
+  private getMailboxCountStatements(accountCount: number): { threads: StatementSync; scheduled: StatementSync } {
+    const cached = this.mailboxCountStmts.get(accountCount)
+    if (cached) return cached
+
+    const placeholders = accountCount > 0 ? Array(accountCount).fill('?').join(',') : ''
+    const threadsWhere = accountCount > 0 ? `WHERE account_id IN (${placeholders})` : ''
+    const scheduledAccFilter = accountCount > 0 ? `AND account_id IN (${placeholders})` : ''
+
+    const threads = this.db.prepare(`
+      SELECT
+        COUNT(*) FILTER (WHERE folder_role = 'inbox' AND is_read = 0 AND (snoozed_until IS NULL OR snoozed_until <= ?)) AS inbox,
+        COUNT(*) FILTER (WHERE folder_role = 'inbox' AND (snoozed_until IS NULL OR snoozed_until <= ?)) AS inboxTotal,
+        COUNT(*) FILTER (WHERE folder_role = 'inbox' AND category = 'people' AND is_read = 0 AND (snoozed_until IS NULL OR snoozed_until <= ?)) AS people,
+        COUNT(*) FILTER (WHERE folder_role = 'inbox' AND category = 'updates' AND is_read = 0 AND (snoozed_until IS NULL OR snoozed_until <= ?)) AS updates,
+        COUNT(*) FILTER (WHERE is_starred = 1 AND folder_role NOT IN ('trash', 'junk')) AS starred,
+        COUNT(*) FILTER (WHERE is_starred = 1 AND is_read = 0 AND folder_role NOT IN ('trash', 'junk')) AS starredUnread,
+        COUNT(*) FILTER (WHERE snoozed_until IS NOT NULL AND snoozed_until > ?) AS snoozed,
+        COUNT(*) FILTER (WHERE snoozed_until IS NOT NULL AND snoozed_until > ? AND is_read = 0) AS snoozedUnread,
+        COUNT(*) FILTER (WHERE waiting_since IS NOT NULL AND folder_role NOT IN ('drafts', 'trash', 'junk')) AS waiting,
+        COUNT(*) FILTER (WHERE waiting_since IS NOT NULL AND folder_role NOT IN ('drafts', 'trash', 'junk') AND is_read = 0) AS waitingUnread,
+        COUNT(*) FILTER (WHERE (folder_role = 'drafts' OR id IN (SELECT thread_id FROM messages INDEXED BY idx_messages_draft_thread WHERE is_draft = 1)) AND folder_role NOT IN ('trash', 'junk')) AS drafts,
+        COUNT(*) FILTER (WHERE (folder_role = 'sent' OR id IN (SELECT thread_id FROM messages INDEXED BY idx_messages_sent_thread WHERE is_sent = 1)) AND folder_role NOT IN ('trash', 'junk')) AS sent,
+        COUNT(*) FILTER (WHERE folder_role = 'archive') AS archive,
+        COUNT(*) FILTER (WHERE folder_role = 'archive' AND is_read = 0) AS archiveUnread,
+        COUNT(*) FILTER (WHERE folder_role = 'junk') AS junk,
+        COUNT(*) FILTER (WHERE folder_role = 'junk' AND is_read = 0) AS junkUnread,
+        COUNT(*) FILTER (WHERE folder_role = 'trash') AS trash,
+        COUNT(*) FILTER (WHERE folder_role = 'trash' AND is_read = 0) AS trashUnread
+      FROM threads
+      ${threadsWhere}
+    `)
+
+    const scheduled = this.db.prepare(
+      `SELECT COUNT(*) AS c FROM scheduled_emails WHERE status = 'pending' ${scheduledAccFilter}`
+    )
+
+    const entry = { threads, scheduled }
+    this.mailboxCountStmts.set(accountCount, entry)
+    return entry
+  }
+
   getMailboxCounts(accountIds?: string[]): Record<string, number> {
-    const accFilter = accountIds && accountIds.length > 0 ? `AND account_id IN (${accountIds.map(() => '?').join(',')})` : ''
     const params = accountIds && accountIds.length > 0 ? accountIds : []
     const now = Date.now()
+    const { threads, scheduled } = this.getMailboxCountStatements(params.length)
 
-    const countQuery = (sql: string, extra: (string | number)[] = []) =>
-      Number((this.db.prepare(sql).get(...extra, ...params) as { c: number }).c)
+    const row = threads.get(now, now, now, now, now, now, ...params) as Record<string, number> | undefined
+    const scheduledRow = scheduled.get(...params) as { c: number } | undefined
 
     return {
-      inbox: countQuery(`SELECT COUNT(*) AS c FROM threads WHERE folder_role = 'inbox' AND is_read = 0 AND (snoozed_until IS NULL OR snoozed_until <= ?) ${accFilter}`, [now]),
-      inboxTotal: countQuery(`SELECT COUNT(*) AS c FROM threads WHERE folder_role = 'inbox' AND (snoozed_until IS NULL OR snoozed_until <= ?) ${accFilter}`, [now]),
-      people: countQuery(`SELECT COUNT(*) AS c FROM threads WHERE folder_role = 'inbox' AND category = 'people' AND is_read = 0 AND (snoozed_until IS NULL OR snoozed_until <= ?) ${accFilter}`, [now]),
-      updates: countQuery(`SELECT COUNT(*) AS c FROM threads WHERE folder_role = 'inbox' AND category = 'updates' AND is_read = 0 AND (snoozed_until IS NULL OR snoozed_until <= ?) ${accFilter}`, [now]),
-      starred: countQuery(`SELECT COUNT(*) AS c FROM threads WHERE is_starred = 1 AND folder_role NOT IN ('trash', 'junk') ${accFilter}`),
-      starredUnread: countQuery(`SELECT COUNT(*) AS c FROM threads WHERE is_starred = 1 AND is_read = 0 AND folder_role NOT IN ('trash', 'junk') ${accFilter}`),
-      snoozed: countQuery(`SELECT COUNT(*) AS c FROM threads WHERE snoozed_until IS NOT NULL AND snoozed_until > ? ${accFilter}`, [now]),
-      snoozedUnread: countQuery(`SELECT COUNT(*) AS c FROM threads WHERE snoozed_until IS NOT NULL AND snoozed_until > ? AND is_read = 0 ${accFilter}`, [now]),
-      waiting: countQuery(`SELECT COUNT(*) AS c FROM threads WHERE waiting_since IS NOT NULL AND folder_role NOT IN ('drafts', 'trash', 'junk') ${accFilter}`),
-      waitingUnread: countQuery(`SELECT COUNT(*) AS c FROM threads WHERE waiting_since IS NOT NULL AND folder_role NOT IN ('drafts', 'trash', 'junk') AND is_read = 0 ${accFilter}`),
-      drafts: countQuery(`SELECT COUNT(*) AS c FROM threads WHERE (folder_role = 'drafts' OR EXISTS (SELECT 1 FROM messages m WHERE m.thread_id = threads.id AND m.is_draft = 1)) AND folder_role NOT IN ('trash', 'junk') ${accFilter}`),
+      inbox: Number(row?.inbox ?? 0),
+      inboxTotal: Number(row?.inboxTotal ?? 0),
+      people: Number(row?.people ?? 0),
+      updates: Number(row?.updates ?? 0),
+      starred: Number(row?.starred ?? 0),
+      starredUnread: Number(row?.starredUnread ?? 0),
+      snoozed: Number(row?.snoozed ?? 0),
+      snoozedUnread: Number(row?.snoozedUnread ?? 0),
+      waiting: Number(row?.waiting ?? 0),
+      waitingUnread: Number(row?.waitingUnread ?? 0),
+      drafts: Number(row?.drafts ?? 0),
       draftsUnread: 0,
-      sent: countQuery(`SELECT COUNT(*) AS c FROM threads WHERE (folder_role = 'sent' OR EXISTS (SELECT 1 FROM messages m WHERE m.thread_id = threads.id AND m.is_sent = 1)) AND folder_role NOT IN ('trash', 'junk') ${accFilter}`),
+      sent: Number(row?.sent ?? 0),
       sentUnread: 0,
-      archive: countQuery(`SELECT COUNT(*) AS c FROM threads WHERE folder_role = 'archive' ${accFilter}`),
-      archiveUnread: countQuery(`SELECT COUNT(*) AS c FROM threads WHERE folder_role = 'archive' AND is_read = 0 ${accFilter}`),
-      junk: countQuery(`SELECT COUNT(*) AS c FROM threads WHERE folder_role = 'junk' ${accFilter}`),
-      junkUnread: countQuery(`SELECT COUNT(*) AS c FROM threads WHERE folder_role = 'junk' AND is_read = 0 ${accFilter}`),
-      trash: countQuery(`SELECT COUNT(*) AS c FROM threads WHERE folder_role = 'trash' ${accFilter}`),
-      trashUnread: countQuery(`SELECT COUNT(*) AS c FROM threads WHERE folder_role = 'trash' AND is_read = 0 ${accFilter}`),
-      scheduled: countQuery(`SELECT COUNT(*) AS c FROM scheduled_emails WHERE status = 'pending' ${accFilter}`)
+      archive: Number(row?.archive ?? 0),
+      archiveUnread: Number(row?.archiveUnread ?? 0),
+      junk: Number(row?.junk ?? 0),
+      junkUnread: Number(row?.junkUnread ?? 0),
+      trash: Number(row?.trash ?? 0),
+      trashUnread: Number(row?.trashUnread ?? 0),
+      scheduled: Number(scheduledRow?.c ?? 0)
     }
   }
 
