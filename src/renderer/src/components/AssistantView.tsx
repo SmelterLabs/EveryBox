@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react'
 import { Archive, ArrowUp, Check, Clock, FolderInput, MailOpen, Sparkles, Star, Trash2, X, Zap } from 'lucide-react'
 import { useAppStore } from '../store/useAppStore'
 import { usePaneZoom } from '../hooks/usePaneZoom'
+import { AISetupCard, isRendererAIUnconfigured } from './AISetupCard'
 import type { AssistantProposedAction, AssistantResponse, AutopilotAction, AutopilotCondition } from '../../../shared/types'
 
 function formatRuleConditionPills(c: AutopilotCondition): string[] {
@@ -43,6 +44,7 @@ function formatCardDate(ms: number): string {
 
 export const AssistantView: React.FC<{ width?: number }> = ({ width = 390 }) => {
   const {
+    settings,
     activeAccountIds,
     assistantDraftPrompt,
     assistantDraftAskedAbout,
@@ -63,6 +65,7 @@ export const AssistantView: React.FC<{ width?: number }> = ({ width = 390 }) => 
   const [completedActions, setCompletedActions] = useState<Record<string, string>>({})
   const [busyActionId, setBusyActionId] = useState<string | null>(null)
   const { ref: zoomRef, zoom, zoomBadge } = usePaneZoom<HTMLDivElement>('assistant')
+  const aiUnconfigured = isRendererAIUnconfigured(settings?.ai)
 
   const executeProposedAction = async (
     action: AssistantProposedAction,
@@ -227,6 +230,11 @@ export const AssistantView: React.FC<{ width?: number }> = ({ width = 390 }) => 
       <div className="flex-1 overflow-y-auto px-4 py-4">
         <div className="space-y-6">
           {turns.length === 0 && !loading && (
+            aiUnconfigured ? (
+              <div className="flex flex-1 flex-col items-center justify-center pt-10">
+                <AISetupCard />
+              </div>
+            ) : (
             <div className="pt-12 text-center">
               <div
                 className="mx-auto flex h-11 w-11 items-center justify-center rounded-2xl text-white"
@@ -256,6 +264,7 @@ export const AssistantView: React.FC<{ width?: number }> = ({ width = 390 }) => 
                 ))}
               </div>
             </div>
+            )
           )}
 
           {turns.map((turn, idx) => {
@@ -285,7 +294,17 @@ export const AssistantView: React.FC<{ width?: number }> = ({ width = 390 }) => 
                     <Sparkles size={14} />
                   </div>
                   <div className="min-w-0 flex-1 space-y-4">
-                    <p className="text-[14.5px] font-medium leading-relaxed">{response.summary}</p>
+                    {response.unconfigured ? (
+                      <AISetupCard
+                        compact
+                        onConfigured={() => {
+                          setTurns((prev) => prev.filter((_, i) => i !== idx))
+                          void ask(turn.question)
+                        }}
+                      />
+                    ) : (
+                      <p className="text-[14.5px] font-medium leading-relaxed">{response.summary}</p>
+                    )}
 
                     {/* Proposed 1-click Autopilot Rule & Mail Action Cards */}
                     {response.actions && response.actions.length > 0 && (

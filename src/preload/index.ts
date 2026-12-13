@@ -89,6 +89,13 @@ const api = {
   // Accounts & Workspaces
   listAccounts: (): Promise<Account[]> => ipcRenderer.invoke('accounts:list'),
   clearDemoAccounts: (): Promise<{ ok: boolean }> => ipcRenderer.invoke('accounts:clear-demo'),
+  restoreDemoAccounts: (): Promise<{ ok: boolean }> => ipcRenderer.invoke('accounts:restore-demo'),
+  importGoogleOAuthJson: (): Promise<{
+    ok: boolean
+    clientId?: string
+    cancelled?: boolean
+    error?: string
+  }> => ipcRenderer.invoke('accounts:import-google-oauth-json'),
   deleteAccount: (id: string): Promise<{ ok: boolean }> => ipcRenderer.invoke('accounts:delete', id),
   updateAccount: (account: Account): Promise<{ ok: boolean }> => ipcRenderer.invoke('accounts:update', account),
   reorderAccounts: (accountIds: string[]): Promise<{ ok: boolean }> =>
@@ -269,6 +276,12 @@ const api = {
     ollamaUrl?: string
     lmStudioUrl?: string
   }): Promise<LocalAIStatus> => ipcRenderer.invoke('ai:detect-local', overrides),
+  autoDetectAndSelectAI: (): Promise<{
+    ok: boolean
+    configured: boolean
+    providerLabel?: string
+    status: LocalAIStatus
+  }> => ipcRenderer.invoke('ai:auto-detect-and-select'),
   askAssistant: (
     question: string,
     accountIds?: string[],

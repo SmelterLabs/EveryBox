@@ -66,8 +66,10 @@ export const DEFAULT_SETTINGS: AppSettings = {
   defaultReplyAll: false,
   undoSendSeconds: 5,
   gmailCheckSeconds: 15,
+  demoDismissed: false,
+  aiAutoDetectDone: false,
   ai: {
-    provider: 'local-openai',
+    provider: 'unconfigured',
     localOpenAiUrl: '',
     localOpenAiModel: '',
     ollamaUrl: 'http://localhost:11434',

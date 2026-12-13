@@ -69,6 +69,7 @@ export type InboxCategory = 'all' | 'people' | 'updates'
 export type ActiveView = 'mail' | 'calendar' | 'assistant' | 'triage' | 'subscriptions' | 'autopilot'
 
 export type AIProviderType =
+  | 'unconfigured'
   | 'local-openai'
   | 'ollama'
   | 'lmstudio'
@@ -605,6 +606,8 @@ export interface AppSettings {
   googleOAuthClientId?: string
   googleOAuthClientSecret?: string
   hasGoogleOAuthClientSecret?: boolean
+  demoDismissed?: boolean
+  aiAutoDetectDone?: boolean
 }
 
 export interface AssistantCard {
@@ -656,6 +659,7 @@ export interface AssistantResponse {
   actions?: AssistantProposedAction[]
   followUps: string[]
   providerLabel: string
+  unconfigured?: boolean
 }
 
 export interface ThreadAISummary {
@@ -663,6 +667,7 @@ export interface ThreadAISummary {
   actionItems: string[]
   keyDates: string[]
   providerLabel: string
+  unconfigured?: boolean
 }
 
 export type ThreadAIBundle =
