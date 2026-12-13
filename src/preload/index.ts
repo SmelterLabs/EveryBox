@@ -7,6 +7,7 @@ import type {
   AutopilotLogEntry,
   AutopilotRule,
   CalendarEvent,
+  CalendarSyncResult,
   ComposerAttachment,
   CreateCalendarEventPayload,
   CreateReminderPayload,
@@ -238,7 +239,7 @@ const api = {
     startAt?: number
     title?: string
   }): Promise<CalendarEvent | null> => ipcRenderer.invoke('calendar:find-for-invite', input),
-  syncCalendars: (): Promise<{ synced: number }> => ipcRenderer.invoke('calendar:sync'),
+  syncCalendars: (): Promise<CalendarSyncResult> => ipcRenderer.invoke('calendar:sync'),
   createCalendarEvent: (payload: CreateCalendarEventPayload): Promise<{ ok: boolean; id?: string; error?: string }> =>
     ipcRenderer.invoke('calendar:create', payload),
   addInviteToCalendar: (threadId: string, messageId: string): Promise<{ ok: boolean; id?: string; error?: string }> =>
