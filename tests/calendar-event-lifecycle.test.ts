@@ -50,10 +50,14 @@ vi.mock('tsdav', () => ({
 
 function createTempDb(): { db: GlassmailDB; cleanup: () => void } {
   const dir = mkdtempSync(join(tmpdir(), 'everybox-cal-test-'))
-  const db = new GlassmailDB(join(dir, 'test.sqlite'))
+  const db = new GlassmailDB(dir)
   return {
     db,
     cleanup: () => {
+      const raw = (db as unknown as { db: { close(): void; isOpen?: boolean } }).db
+      if (raw.isOpen !== false) {
+        raw.close()
+      }
       rmSync(dir, { recursive: true, force: true })
     }
   }
@@ -483,7 +487,7 @@ describe('useAppStore calendar deep-link & undoable delete', () => {
 
   it('removes all native window.confirm calls from CalendarView.tsx', () => {
     const src = readFileSync(
-      join(process.cwd(), 'src/renderer/src/components/CalendarView.tsx'),
+      join(process.cwd(), 'src', 'renderer', 'src', 'components', 'CalendarView.tsx'),
       'utf8'
     )
     expect(src).not.toContain('window.confirm')
