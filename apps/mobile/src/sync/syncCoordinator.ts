@@ -14,6 +14,16 @@ import {
   type NativeImapMessage
 } from '../../modules/everybox-mail-native/src'
 import {
+  MAX_OUTBOUND_ATTACHMENT_BYTES,
+  type OutboundAttachmentData
+} from '../attachments/composeAttachments'
+import {
+  ensureAttachmentCached,
+  prefetchSmallAttachmentsForAccount,
+  readLocalAttachmentBase64,
+  readLocalAttachmentSize
+} from '../attachments/attachmentStore'
+import {
   deleteMessagesByRemoteIds,
   getActiveMutationGuard,
   getMobileDb,
@@ -33,6 +43,7 @@ import {
   updateMessagesByRemoteId,
   upsertCalendarEvents,
   upsertSyncedThreadsAndMessages,
+  type QueuedSendAttachment,
   type StoredAccount,
   type StoredMessageRecord,
   type StoredThreadRecord
@@ -135,6 +146,44 @@ function isPermanentQueueError(err: unknown, message: string): boolean {
   return false
 }
 
+async function stageOutboundAttachments(
+  items: QueuedSendAttachment[] | undefined,
+  needBase64: boolean
+): Promise<OutboundAttachmentData[]> {
+  if (!items || items.length === 0) return []
+  const staged: OutboundAttachmentData[] = []
+  let totalBytes = 0
+
+  for (const att of items) {
+    let localPath = att.localPath || undefined
+    let sizeBytes = Math.max(0, Number(att.sizeBytes) || 0)
+    if (!localPath && att.sourceAttachmentId) {
+      const cached = await ensureAttachmentCached(att.sourceAttachmentId)
+      localPath = cached.localPath
+      if (cached.sizeBytes > 0) sizeBytes = cached.sizeBytes
+    }
+    if (!localPath) {
+      throw new Error(`Attachment "${att.filename}" is unavailable offline.`)
+    }
+    if (sizeBytes <= 0) {
+      sizeBytes = await readLocalAttachmentSize(localPath)
+    }
+    totalBytes += sizeBytes
+    if (totalBytes > MAX_OUTBOUND_ATTACHMENT_BYTES) {
+      throw new Error('Total attachment size exceeds the 25 MB limit.')
+    }
+    const contentBase64 = needBase64 ? await readLocalAttachmentBase64(localPath) : undefined
+    staged.push({
+      filename: att.filename,
+      mimeType: att.mimeType || 'application/octet-stream',
+      sizeBytes,
+      localPath,
+      contentBase64
+    })
+  }
+  return staged
+}
+
 async function drainOfflineQueue(account: StoredAccount): Promise<{ flushed: number; errors: string[] }> {
   const pending = listPendingQueueForAccount(account.id)
   if (pending.length === 0) return { flushed: 0, errors: [] }
@@ -156,10 +205,13 @@ async function drainOfflineQueue(account: StoredAccount): Promise<{ flushed: num
           references?: string
           threadId?: string
           gmailThreadId?: string
+          attachments?: QueuedSendAttachment[]
         }
         const rawThreadId = payload.gmailThreadId || payload.threadId || ''
         const sep = rawThreadId.indexOf('::')
         const remoteThreadId = sep >= 0 ? rawThreadId.slice(sep + 2) : rawThreadId || undefined
+        const needsBase64 = account.provider !== 'imap'
+        const stagedAttachments = await stageOutboundAttachments(payload.attachments, needsBase64)
 
         if (account.provider === 'gmail') {
           await sendGmailMessage(account.id, {
@@ -171,7 +223,12 @@ async function drainOfflineQueue(account: StoredAccount): Promise<{ flushed: num
             bodyText: payload.bodyText,
             inReplyTo: payload.inReplyTo,
             references: payload.references,
-            threadId: remoteThreadId
+            threadId: remoteThreadId,
+            attachments: stagedAttachments.map((a) => ({
+              filename: a.filename,
+              mimeType: a.mimeType,
+              contentBase64: a.contentBase64 || ''
+            }))
           })
         } else if (account.provider === 'microsoft') {
           await sendMicrosoftMessage(account.id, {
@@ -181,7 +238,13 @@ async function drainOfflineQueue(account: StoredAccount): Promise<{ flushed: num
             subject: payload.subject,
             bodyText: payload.bodyText,
             inReplyTo: payload.inReplyTo,
-            references: payload.references
+            references: payload.references,
+            attachments: stagedAttachments.map((a) => ({
+              filename: a.filename,
+              mimeType: a.mimeType,
+              sizeBytes: a.sizeBytes,
+              contentBase64: a.contentBase64 || ''
+            }))
           })
         } else if (account.provider === 'companion') {
           if (!account.imapHost || !account.username) {
@@ -198,7 +261,13 @@ async function drainOfflineQueue(account: StoredAccount): Promise<{ flushed: num
             bodyText: payload.bodyText,
             inReplyTo: payload.inReplyTo,
             references: payload.references,
-            threadId: remoteThreadId
+            threadId: remoteThreadId,
+            attachments: stagedAttachments.map((a) => ({
+              filename: a.filename,
+              mimeType: a.mimeType,
+              sizeBytes: a.sizeBytes,
+              contentBase64: a.contentBase64 || ''
+            }))
           })
         } else {
           await sendImapMessage(buildNativeConfig(account), {
@@ -210,7 +279,14 @@ async function drainOfflineQueue(account: StoredAccount): Promise<{ flushed: num
             bodyText: payload.bodyText,
             inReplyTo: payload.inReplyTo,
             references: payload.references,
-            sentFolderPath: specialFolders.sent
+            sentFolderPath: specialFolders.sent,
+            attachments: stagedAttachments
+              .filter((a) => Boolean(a.localPath))
+              .map((a) => ({
+                localPath: a.localPath!,
+                filename: a.filename,
+                mimeType: a.mimeType
+              }))
           })
         }
         markQueueItemComplete(item.id)
@@ -638,6 +714,7 @@ async function syncAccountNow(
         syncBackoffUntil: null
       })
       await notifyNewUnreadThreads(account, previousThreadIds, threads)
+      void prefetchSmallAttachmentsForAccount(account).catch(() => {})
       return { syncedCount: messages.length + res.deletedRemoteIds.length + reconciledCount }
     }
 
@@ -684,6 +761,7 @@ async function syncAccountNow(
         syncBackoffUntil: null
       })
       await notifyNewUnreadThreads(account, previousThreadIds, threads)
+      void prefetchSmallAttachmentsForAccount(account).catch(() => {})
       return { syncedCount: messages.length + removedCount + res.flagUpdates.length }
     }
 
@@ -750,6 +828,7 @@ async function syncAccountNow(
         syncBackoffUntil: null
       })
       await notifyNewUnreadThreads(account, previousThreadIds, threads)
+      void prefetchSmallAttachmentsForAccount(account).catch(() => {})
       return { syncedCount: messages.length + reconciledCount + res.calendarEvents.length }
     }
 
@@ -1003,6 +1082,7 @@ async function syncAccountNow(
       syncBackoffUntil: null
     })
     await notifyNewUnreadThreads(account, previousThreadIds, threadRecords)
+    void prefetchSmallAttachmentsForAccount(account).catch(() => {})
 
     return { syncedCount: messageRecords.length + flagChanges + reconciledCount }
   } catch (err) {

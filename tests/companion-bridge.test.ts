@@ -276,6 +276,28 @@ describe('what a paired phone may reach', () => {
     expect((await call(device, '/send', { ...message, accountId: 'acc-off' })).status).toBe(400)
     expect(sent).toHaveLength(1)
   })
+
+  it('stages base64 attachments on /send and passes them to SyncManager', async () => {
+    const device = await pair()
+    const res = await call(device, '/send', {
+      accountId: 'acc-1',
+      to: ['a@example.com'],
+      subject: 'With attachment',
+      bodyText: 'See attached',
+      attachments: [
+        {
+          filename: 'Q3_Roadmap.pdf',
+          mimeType: 'application/pdf',
+          contentBase64: Buffer.from('%PDF-1.4 sample').toString('base64')
+        }
+      ]
+    })
+    expect(res.status).toBe(200)
+    expect(sent).toHaveLength(1)
+    expect(sent[0].attachments).toHaveLength(1)
+    expect(sent[0].attachments?.[0].filename).toBe('Q3_Roadmap.pdf')
+    expect(sent[0].attachments?.[0].size).toBe(15)
+  })
 })
 
 describe('reachable address classification', () => {

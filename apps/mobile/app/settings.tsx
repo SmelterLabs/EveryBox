@@ -19,6 +19,7 @@ import {
   ChevronDown,
   ChevronRight,
   Cpu,
+  HardDrive,
   Mail,
   Palette,
   Pencil,
@@ -50,6 +51,20 @@ import {
 import { DEFAULT_GOOGLE_ANDROID_CLIENT_ID } from '../src/sync/oauthClients'
 import { useMobileStore } from '../src/store/useMobileStore'
 import { AccountBadge, AccountIconGlyph } from '../src/components/AccountBadge'
+import {
+  clearAttachmentCache,
+  getAttachmentCacheSummary,
+  type AttachmentCacheSummary
+} from '../src/attachments/attachmentStore'
+import { formatBytesLabel } from '../src/attachments/composeAttachments'
+import { setAttachmentCacheCapBytes } from '../src/db/mobileDatabase'
+
+const ATTACHMENT_CAP_PRESETS: { label: string; bytes: number }[] = [
+  { label: '100 MB', bytes: 100 * 1024 * 1024 },
+  { label: '250 MB', bytes: 250 * 1024 * 1024 },
+  { label: '500 MB', bytes: 500 * 1024 * 1024 },
+  { label: '1 GB', bytes: 1024 * 1024 * 1024 }
+]
 
 function getSwatchCheckColor(hex: string): string {
   const clean = hex.replace('#', '').trim()
@@ -138,6 +153,22 @@ export default function SettingsScreen() {
   const [editingAccountId, setEditingAccountId] = useState<string | null>(null)
   const [editNameDraft, setEditNameDraft] = useState('')
   const [showAddAccount, setShowAddAccount] = useState(false)
+  const [cacheSummary, setCacheSummary] = useState<AttachmentCacheSummary>(() => {
+    try {
+      return getAttachmentCacheSummary()
+    } catch {
+      return { totalBytes: 0, cachedCount: 0, capBytes: 250 * 1024 * 1024 }
+    }
+  })
+  const [clearingCache, setClearingCache] = useState(false)
+
+  const refreshCacheSummary = () => {
+    try {
+      setCacheSummary(getAttachmentCacheSummary())
+    } catch {
+      // ignore in demo/fallback
+    }
+  }
   const [showAdvanced, setShowAdvanced] = useState(false)
   const [feedName, setFeedName] = useState('')
   const [feedUrl, setFeedUrl] = useState('')
@@ -1038,6 +1069,149 @@ export default function SettingsScreen() {
             >
               <Text style={[styles.providerText, { color: theme.onPrimary }]}>
                 {addingFeed ? 'Subscribing…' : 'Subscribe to .ics Feed'}
+              </Text>
+            </Pressable>
+          </View>
+        </View>
+
+        {/* Attachment Storage & Offline Cache */}
+        <View style={styles.section}>
+          <View style={styles.sectionHdr}>
+            <HardDrive size={16} color={theme.accentText} />
+            <Text style={[styles.sectionTitle, { color: theme.textPrimary }]}>
+              Attachment Storage
+            </Text>
+          </View>
+          <View
+            style={[
+              styles.bridgeCard,
+              { backgroundColor: theme.bgElevated, borderColor: theme.borderSubtle }
+            ]}
+          >
+            <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
+              <Text style={[styles.accName, { color: theme.textPrimary }]}>
+                {formatBytesLabel(cacheSummary.totalBytes)} of {formatBytesLabel(cacheSummary.capBytes)} used
+              </Text>
+              <Text style={[styles.accEmail, { color: theme.textMuted }]}>
+                {cacheSummary.cachedCount} {cacheSummary.cachedCount === 1 ? 'file' : 'files'} cached
+              </Text>
+            </View>
+            <View
+              style={{
+                height: 6,
+                borderRadius: 999,
+                backgroundColor: theme.bgMain,
+                overflow: 'hidden',
+                marginVertical: 4
+              }}
+            >
+              <View
+                style={{
+                  height: '100%',
+                  borderRadius: 999,
+                  width: `${Math.min(
+                    100,
+                    cacheSummary.capBytes > 0
+                      ? Math.round((cacheSummary.totalBytes / cacheSummary.capBytes) * 100)
+                      : 0
+                  )}%`,
+                  backgroundColor: theme.accent
+                }}
+              />
+            </View>
+            <Text style={[styles.accEmail, { color: theme.textMuted }]}>
+              Attachments up to 2 MB auto-download on unmetered Wi-Fi. Oldest files are evicted
+              automatically when the cap is reached.
+            </Text>
+            <Text style={[styles.accName, { color: theme.textPrimary, marginTop: 6, fontSize: 13 }]}>
+              Offline Cache Cap
+            </Text>
+            <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 4 }}>
+              {ATTACHMENT_CAP_PRESETS.map((preset) => {
+                const active = cacheSummary.capBytes === preset.bytes
+                return (
+                  <Pressable
+                    key={preset.label}
+                    onPress={() => {
+                      void Haptics.selectionAsync()
+                      setAttachmentCacheCapBytes(preset.bytes)
+                      refreshCacheSummary()
+                      showToast(`Attachment cache cap set to ${preset.label}`, undefined, 2000)
+                    }}
+                    style={[
+                      styles.providerTag,
+                      {
+                        backgroundColor: active ? theme.accentBtn : theme.bgMain,
+                        borderWidth: 1,
+                        borderColor: active ? theme.accentBtn : theme.borderStrong,
+                        paddingHorizontal: 12,
+                        paddingVertical: 7
+                      }
+                    ]}
+                  >
+                    <Text
+                      style={[
+                        styles.providerText,
+                        { color: active ? theme.onPrimary : theme.textPrimary }
+                      ]}
+                    >
+                      {preset.label}
+                    </Text>
+                  </Pressable>
+                )
+              })}
+            </View>
+            <Pressable
+              disabled={clearingCache}
+              onPress={() => {
+                Alert.alert(
+                  'Clear attachment cache?',
+                  'Deletes locally cached attachment files to free storage. Synced messages, drafts, and queued sends are kept intact.',
+                  [
+                    { text: 'Cancel', style: 'cancel' },
+                    {
+                      text: 'Clear Cache',
+                      style: 'destructive',
+                      onPress: async () => {
+                        setClearingCache(true)
+                        try {
+                          const res = await clearAttachmentCache()
+                          refreshCacheSummary()
+                          showToast(
+                            `Cleared ${res.clearedCount} cached files (${formatBytesLabel(res.freedBytes)})`,
+                            undefined,
+                            2400
+                          )
+                        } catch (err) {
+                          showToast(
+                            err instanceof Error ? err.message : 'Failed to clear cache',
+                            undefined,
+                            2600
+                          )
+                        } finally {
+                          setClearingCache(false)
+                        }
+                      }
+                    }
+                  ]
+                )
+              }}
+              style={[
+                styles.providerTag,
+                {
+                  backgroundColor: theme.bgMain,
+                  borderWidth: 1,
+                  borderColor: theme.danger,
+                  alignSelf: 'flex-start',
+                  paddingHorizontal: 14,
+                  paddingVertical: 8,
+                  marginTop: 8,
+                  opacity: clearingCache ? 0.6 : 1
+                }
+              ]}
+            >
+              <Text style={[styles.providerText, { color: theme.danger }]}>
+                {clearingCache ? 'Clearing…' : 'Clear Attachment Cache'}
               </Text>
             </Pressable>
           </View>

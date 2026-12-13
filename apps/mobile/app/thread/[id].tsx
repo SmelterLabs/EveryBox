@@ -19,6 +19,7 @@ import {
   AlertTriangle,
   Archive,
   ArrowLeft,
+  CheckCircle2,
   ChevronDown,
   ChevronRight,
   Copy,
@@ -43,6 +44,10 @@ import type { MobileThreadItem, VoiceToneKey } from '../../src/data/demoData'
 import { AccountBadge } from '../../src/components/AccountBadge'
 import { linkToOpen } from '../../src/components/emailDocument'
 import { SandboxedEmailView } from '../../src/components/SandboxedEmailView'
+import {
+  AttachmentPreviewSheet,
+  type PreviewableAttachment
+} from '../../src/components/AttachmentPreviewSheet'
 
 const VOICE_OPTIONS: { key: VoiceToneKey; label: string }[] = [
   { key: 'colleague', label: 'Colleague' },
@@ -170,6 +175,14 @@ export default function ThreadReaderScreen() {
   const [quickReply, setQuickReply] = useState('')
   const [aiSummary, setAiSummary] = useState<string | null>(null)
   const [aiBusy, setAiBusy] = useState(false)
+  const [previewState, setPreviewState] = useState<{
+    attachments: PreviewableAttachment[]
+    initialIndex: number
+  } | null>(null)
+  const [forwardIncludedMap, setForwardIncludedMap] = useState<Record<string, boolean>>({})
+  const [cachedOverrides, setCachedOverrides] = useState<
+    Record<string, { localPath: string; sizeBytes: number }>
+  >({})
 
   // Auto-mark thread read once when opened (covers Brief, Search, and Push Notifications)
   const autoMarkedReadRef = useRef<string | null>(null)
@@ -295,6 +308,31 @@ export default function ThreadReaderScreen() {
   const openCompose = (mode: 'Reply' | 'Reply All' | 'Forward', customBody?: string) => {
     const inReplyTo = latestMessage?.messageIdHeader || ''
     if (mode === 'Forward') {
+      const sourceMsgs =
+        latestMessage?.attachments && latestMessage.attachments.length > 0
+          ? [latestMessage]
+          : messages.filter((msg) => msg.attachments && msg.attachments.length > 0)
+      const seenAttIds = new Set<string>()
+      const forwardAttachments = sourceMsgs.flatMap((msg) =>
+        (msg.attachments ?? [])
+          .map((att, aIdx) => {
+            const attId = att.id || `${msg.id}::att::${aIdx}`
+            if (seenAttIds.has(attId)) return null
+            seenAttIds.add(attId)
+            const override = cachedOverrides[attId]
+            return {
+              id: attId,
+              filename: att.filename,
+              mimeType: att.mimeType || 'application/octet-stream',
+              sizeBytes: override?.sizeBytes ?? att.sizeBytes ?? 0,
+              sizeLabel: att.sizeLabel,
+              localPath: override?.localPath ?? att.localPath ?? null,
+              included: forwardIncludedMap[attId] !== false
+            }
+          })
+          .filter((item): item is NonNullable<typeof item> => item !== null)
+      )
+
       router.push({
         pathname: '/compose',
         params: {
@@ -302,7 +340,10 @@ export default function ThreadReaderScreen() {
           mode: 'Forward',
           subject: formatForwardSubject(thread.subject),
           body: customBody ?? buildForwardedBody(thread.subject, latestMessage),
-          inReplyTo
+          inReplyTo,
+          ...(forwardAttachments.length > 0
+            ? { forwardAttachments: JSON.stringify(forwardAttachments) }
+            : {})
         }
       })
       return
@@ -642,7 +683,7 @@ export default function ThreadReaderScreen() {
           const isLatest = idx === messages.length - 1
           const isExpanded = expandedIds[m.id] ?? isLatest
           const detailsOpen = Boolean(expandedDetailsIds[m.id])
-          const msgAttachments =
+          const msgAttachments: NonNullable<MobileThreadItem['messages'][number]['attachments']> =
             m.attachments && m.attachments.length > 0
               ? m.attachments
               : m.attachment
@@ -824,20 +865,53 @@ export default function ThreadReaderScreen() {
 
               {msgAttachments.length > 0 && (
                 <View style={styles.attList}>
-                  {msgAttachments.map((att, aIdx) => (
-                    <View
-                      key={`${m.id}-att-${aIdx}-${att.filename}`}
-                      style={[styles.attChip, { backgroundColor: theme.bgElevated }]}
-                    >
-                      <Paperclip size={14} color={theme.accentText} />
-                      <Text numberOfLines={1} style={[styles.attName, { color: theme.textPrimary }]}>
-                        {att.filename}
-                      </Text>
-                      <Text style={[styles.attSize, { color: theme.textMuted }]}>
-                        {att.sizeLabel}
-                      </Text>
-                    </View>
-                  ))}
+                  {msgAttachments.map((att, aIdx) => {
+                    const attId = att.id || `${m.id}::att::${aIdx}`
+                    const override = cachedOverrides[attId]
+                    const isCached = Boolean(override?.localPath || att.cacheState === 'cached')
+                    return (
+                      <Pressable
+                        key={`${m.id}-att-${aIdx}-${att.filename}`}
+                        onPress={() => {
+                          void Haptics.selectionAsync()
+                          const previewItems: PreviewableAttachment[] = msgAttachments.map(
+                            (item, idx) => {
+                              const itemId = item.id || `${m.id}::att::${idx}`
+                              const ov = cachedOverrides[itemId]
+                              return {
+                                id: itemId,
+                                filename: item.filename,
+                                sizeLabel: item.sizeLabel,
+                                sizeBytes: ov?.sizeBytes ?? item.sizeBytes,
+                                mimeType: item.mimeType,
+                                localPath: ov?.localPath ?? item.localPath ?? null,
+                                cacheState: ov?.localPath ? 'cached' : item.cacheState
+                              }
+                            }
+                          )
+                          setPreviewState({ attachments: previewItems, initialIndex: aIdx })
+                        }}
+                        accessibilityRole="button"
+                        accessibilityLabel={`Preview attachment ${att.filename}`}
+                        style={[
+                          styles.attChip,
+                          {
+                            backgroundColor: theme.bgElevated,
+                            borderColor: theme.borderSubtle
+                          }
+                        ]}
+                      >
+                        <Paperclip size={15} color={theme.accentText} />
+                        <Text numberOfLines={1} style={[styles.attName, { color: theme.textPrimary }]}>
+                          {att.filename}
+                        </Text>
+                        <Text style={[styles.attSize, { color: theme.textMuted }]}>
+                          {att.sizeLabel}
+                        </Text>
+                        {isCached && <CheckCircle2 size={14} color={theme.success} />}
+                      </Pressable>
+                    )
+                  })}
                 </View>
               )}
             </View>
@@ -1053,6 +1127,23 @@ export default function ThreadReaderScreen() {
           <Forward size={20} color={theme.textSecondary} />
         </Pressable>
       </View>
+
+      <AttachmentPreviewSheet
+        visible={Boolean(previewState)}
+        themeId={themeId}
+        isDemoMode={isDemoMode}
+        attachments={previewState?.attachments ?? []}
+        initialIndex={previewState?.initialIndex ?? 0}
+        forwardIncludedMap={forwardIncludedMap}
+        onToggleForwardIncluded={(attId, included) => {
+          setForwardIncludedMap((prev) => ({ ...prev, [attId]: included }))
+        }}
+        onAttachmentCached={(attId, localPath, sizeBytes) => {
+          setCachedOverrides((prev) => ({ ...prev, [attId]: { localPath, sizeBytes } }))
+        }}
+        onToast={(msg) => showToast(msg, undefined, 2400)}
+        onClose={() => setPreviewState(null)}
+      />
     </KeyboardAvoidingView>
   )
 }
@@ -1221,12 +1312,14 @@ const styles = StyleSheet.create({
   },
   attChip: {
     maxWidth: '100%',
+    minHeight: 48,
     flexDirection: 'row',
     alignItems: 'center',
     gap: 8,
     paddingHorizontal: 12,
-    paddingVertical: 8,
-    borderRadius: 8
+    paddingVertical: 10,
+    borderRadius: 10,
+    borderWidth: 1
   },
   attName: { fontSize: 13, fontWeight: '600', flexShrink: 1 },
   attSize: { fontSize: 12 },

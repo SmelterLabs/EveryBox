@@ -1,7 +1,57 @@
 import { getValidOAuthAccessToken } from './oauthClients'
 import type { GmailNormalizedMessage } from './gmailRest'
+import { GRAPH_UPLOAD_SESSION_THRESHOLD_BYTES } from '../attachments/composeAttachments'
 
 const GRAPH_BASE = 'https://graph.microsoft.com/v1.0/me'
+
+interface GraphAttachmentMeta {
+  id?: string
+  name?: string
+  contentType?: string
+  size?: number
+  isInline?: boolean
+  contentBytes?: string
+}
+
+function decodeBase64ToBytes(base64: string): Uint8Array {
+  const clean = base64.replace(/\s+/g, '')
+  const bin = atob(clean)
+  const bytes = new Uint8Array(bin.length)
+  for (let i = 0; i < bin.length; i++) {
+    bytes[i] = bin.charCodeAt(i)
+  }
+  return bytes
+}
+
+async function fetchGraphMessageAttachments(
+  accountId: string,
+  remoteMessageId: string
+): Promise<GmailNormalizedMessage['attachments']> {
+  try {
+    const res = await graphFetch<{ value?: GraphAttachmentMeta[] }>(
+      accountId,
+      `/messages/${encodeURIComponent(remoteMessageId)}/attachments?$select=id,name,contentType,size,isInline`
+    )
+    const out: GmailNormalizedMessage['attachments'] = []
+    for (const att of res.value || []) {
+      if (!att.id) continue
+      const filename = (att.name || '').trim() || 'attachment'
+      const mimeType = (att.contentType || '').trim() || 'application/octet-stream'
+      const size = Math.max(0, Number(att.size || 0))
+      out.push({
+        id: att.id,
+        remoteAttachmentId: att.id,
+        filename,
+        contentType: mimeType,
+        mimeType,
+        size
+      })
+    }
+    return out
+  } catch {
+    return []
+  }
+}
 
 interface GraphRecipient {
   emailAddress?: { name?: string; address?: string }
@@ -159,6 +209,10 @@ export async function syncMicrosoftAccount(opts: {
           : fullHtml
       const bodyText = isHtml ? m.bodyPreview || '' : m.body?.content || m.bodyPreview || ''
 
+      const attachments = m.hasAttachments
+        ? await fetchGraphMessageAttachments(opts.accountId, m.id)
+        : []
+
       messages.push({
         remoteId: m.id,
         threadId: m.conversationId || m.id,
@@ -180,9 +234,7 @@ export async function syncMicrosoftAccount(opts: {
         isStarred: m.flag?.flagStatus === 'flagged',
         isReplied: false,
         isSelf: fromEmail === opts.accountEmail.toLowerCase(),
-        attachments: m.hasAttachments
-          ? [{ filename: 'Attachment', contentType: 'application/octet-stream', size: 0 }]
-          : []
+        attachments
       })
     }
 
@@ -251,6 +303,102 @@ export async function applyMicrosoftMutation(
   }
 }
 
+export async function downloadMicrosoftAttachment(
+  accountId: string,
+  remoteMessageId: string,
+  remoteAttachmentId: string
+): Promise<{ bytes: Uint8Array; filename?: string; mimeType?: string }> {
+  const att = await graphFetch<GraphAttachmentMeta>(
+    accountId,
+    `/messages/${encodeURIComponent(remoteMessageId)}/attachments/${encodeURIComponent(remoteAttachmentId)}`
+  )
+  if (!att.contentBytes) {
+    throw new Error('Microsoft Graph attachment returned empty content.')
+  }
+  return {
+    bytes: decodeBase64ToBytes(att.contentBytes),
+    filename: att.name,
+    mimeType: att.contentType
+  }
+}
+
+export interface GraphOutboundAttachment {
+  filename: string
+  mimeType: string
+  sizeBytes: number
+  contentBase64: string
+}
+
+async function uploadLargeGraphAttachment(
+  accountId: string,
+  draftId: string,
+  att: GraphOutboundAttachment
+): Promise<void> {
+  const bytes = decodeBase64ToBytes(att.contentBase64)
+  const totalSize = bytes.byteLength
+  const session = await graphFetch<{ uploadUrl?: string }>(
+    accountId,
+    `/messages/${encodeURIComponent(draftId)}/attachments/createUploadSession`,
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        AttachmentItem: {
+          attachmentType: 'file',
+          name: att.filename,
+          size: totalSize,
+          contentType: att.mimeType || 'application/octet-stream'
+        }
+      })
+    }
+  )
+  const uploadUrl = session.uploadUrl
+  if (!uploadUrl || !uploadUrl.startsWith('https://')) {
+    throw new Error('Microsoft Graph did not return a valid attachment upload session URL.')
+  }
+
+  const CHUNK_SIZE = 3 * 1024 * 1024 // 3 MiB chunks
+  for (let start = 0; start < totalSize; start += CHUNK_SIZE) {
+    const end = Math.min(start + CHUNK_SIZE, totalSize) - 1
+    const slice = bytes.subarray(start, end + 1)
+    const resp = await fetch(uploadUrl, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/octet-stream',
+        'Content-Range': `bytes ${start}-${end}/${totalSize}`,
+        'Content-Length': String(slice.byteLength)
+      },
+      body: slice as unknown as BodyInit
+    })
+    if (!resp.ok) {
+      const errText = await resp.text().catch(() => '')
+      throw new Error(`Graph upload session PUT ${resp.status}: ${errText.slice(0, 160)}`)
+    }
+  }
+}
+
+async function attachFilesToGraphDraft(
+  accountId: string,
+  draftId: string,
+  attachments: GraphOutboundAttachment[]
+): Promise<void> {
+  for (const att of attachments) {
+    const rawSize = att.sizeBytes > 0 ? att.sizeBytes : decodeBase64ToBytes(att.contentBase64).byteLength
+    if (rawSize > GRAPH_UPLOAD_SESSION_THRESHOLD_BYTES) {
+      await uploadLargeGraphAttachment(accountId, draftId, att)
+    } else {
+      await graphFetch(accountId, `/messages/${encodeURIComponent(draftId)}/attachments`, {
+        method: 'POST',
+        body: JSON.stringify({
+          '@odata.type': '#microsoft.graph.fileAttachment',
+          name: att.filename,
+          contentType: att.mimeType || 'application/octet-stream',
+          contentBytes: att.contentBase64
+        })
+      })
+    }
+  }
+}
+
 export async function sendMicrosoftMessage(
   accountId: string,
   payload: {
@@ -261,11 +409,14 @@ export async function sendMicrosoftMessage(
     bodyText: string
     inReplyTo?: string
     references?: string
+    attachments?: GraphOutboundAttachment[]
   }
 ): Promise<void> {
   const toRecipients = payload.to.map((address) => ({ emailAddress: { address } }))
   const ccRecipients = (payload.cc || []).map((address) => ({ emailAddress: { address } }))
   const bccRecipients = (payload.bcc || []).map((address) => ({ emailAddress: { address } }))
+  const attachments = payload.attachments || []
+  const hasLargeAttachment = attachments.some((a) => a.sizeBytes > GRAPH_UPLOAD_SESSION_THRESHOLD_BYTES)
 
   // If replying to an existing message, locate it by internetMessageId and use Graph createReply -> PATCH -> send
   // so Exchange/Outlook preserves native thread conversationId and In-Reply-To headers.
@@ -295,6 +446,9 @@ export async function sendMicrosoftMessage(
               bccRecipients
             })
           })
+          if (attachments.length > 0) {
+            await attachFilesToGraphDraft(accountId, draft.id, attachments)
+          }
           await graphFetch(accountId, `/messages/${encodeURIComponent(draft.id)}/send`, {
             method: 'POST'
           })
@@ -302,8 +456,29 @@ export async function sendMicrosoftMessage(
         }
       }
     } catch {
-      // Fall back to /sendMail if parent message was deleted or createReply is unavailable
+      // Fall back to draft/sendMail if parent message was deleted or createReply is unavailable
     }
+  }
+
+  if (hasLargeAttachment) {
+    const draft = await graphFetch<{ id?: string }>(accountId, '/messages', {
+      method: 'POST',
+      body: JSON.stringify({
+        subject: payload.subject,
+        body: { contentType: 'Text', content: payload.bodyText },
+        toRecipients,
+        ccRecipients,
+        bccRecipients
+      })
+    })
+    if (!draft.id) {
+      throw new Error('Microsoft Graph failed to create draft for large attachment send.')
+    }
+    await attachFilesToGraphDraft(accountId, draft.id, attachments)
+    await graphFetch(accountId, `/messages/${encodeURIComponent(draft.id)}/send`, {
+      method: 'POST'
+    })
+    return
   }
 
   await graphFetch(accountId, '/sendMail', {
@@ -314,7 +489,17 @@ export async function sendMicrosoftMessage(
         body: { contentType: 'Text', content: payload.bodyText },
         toRecipients,
         ccRecipients,
-        bccRecipients
+        bccRecipients,
+        ...(attachments.length > 0
+          ? {
+              attachments: attachments.map((att) => ({
+                '@odata.type': '#microsoft.graph.fileAttachment',
+                name: att.filename,
+                contentType: att.mimeType || 'application/octet-stream',
+                contentBytes: att.contentBase64
+              }))
+            }
+          : {})
       },
       saveToSentItems: true
     })

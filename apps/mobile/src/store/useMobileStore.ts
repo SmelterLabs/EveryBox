@@ -55,6 +55,7 @@ import {
   updateAccountAppearance as dbUpdateAccountAppearance,
   upsertAccount,
   upsertCalendarFeed,
+  type QueuedSendAttachment,
   type StoredAccount,
   type StoredCalendarFeed,
   type StoredDraft
@@ -146,6 +147,7 @@ export interface SendComposedEmailInput {
   bcc?: string | string[]
   sendAfter?: number
   draftId?: string
+  attachments?: QueuedSendAttachment[]
 }
 
 function parseRecipientList(input?: string | string[]): string[] | undefined {
@@ -1466,7 +1468,8 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
     cc,
     bcc,
     sendAfter,
-    draftId
+    draftId,
+    attachments
   }) => {
     const label = scheduledLabel
       ? `Scheduled for ${scheduledLabel}`
@@ -1494,7 +1497,8 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
         inReplyTo,
         references,
         threadId: gmailThreadId ? `${accountId}::${gmailThreadId}` : undefined,
-        sendAfter
+        sendAfter,
+        attachments: attachments && attachments.length > 0 ? attachments : undefined
       })
       if (!isScheduled) {
         flushQueueWithErrorToast(accountId)

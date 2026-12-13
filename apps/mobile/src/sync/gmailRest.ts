@@ -1,4 +1,4 @@
-import { buildPlainTextMessage } from './mimeMessage'
+import { buildMultipartMessage, type MimeAttachmentInput } from './mimeMessage'
 import { getValidOAuthAccessToken } from './oauthClients'
 
 export interface GmailNormalizedMessage {
@@ -26,7 +26,16 @@ export interface GmailNormalizedMessage {
   isStarred: boolean
   isReplied: boolean
   isSelf: boolean
-  attachments: Array<{ id?: string; filename: string; contentType: string; mimeType?: string; size: number }>
+  attachments: Array<{
+    id?: string
+    remoteAttachmentId?: string
+    partId?: string
+    messageId?: string
+    filename: string
+    contentType: string
+    mimeType?: string
+    size: number
+  }>
   // Optional desktop-computed thread metadata preserved across Companion sync
   threadCategory?: 'people' | 'updates'
   threadSignInCode?: string | null
@@ -41,7 +50,7 @@ export interface GmailNormalizedMessage {
 
 const GMAIL_BASE = 'https://gmail.googleapis.com/gmail/v1/users/me'
 
-function decodeBase64Url(input: string): string {
+export function decodeBase64UrlToBytes(input: string): Uint8Array {
   try {
     const normalized = input.replace(/-/g, '+').replace(/_/g, '/')
     const pad = normalized.length % 4 === 0 ? '' : '='.repeat(4 - (normalized.length % 4))
@@ -50,6 +59,15 @@ function decodeBase64Url(input: string): string {
     for (let i = 0; i < bin.length; i++) {
       bytes[i] = bin.charCodeAt(i)
     }
+    return bytes
+  } catch {
+    return new Uint8Array(0)
+  }
+}
+
+function decodeBase64Url(input: string): string {
+  try {
+    const bytes = decodeBase64UrlToBytes(input)
     return new TextDecoder('utf-8', { fatal: false }).decode(bytes)
   } catch {
     return ''
@@ -114,21 +132,40 @@ function parseAddressList(raw: string): Array<{ name?: string; email: string }> 
 }
 
 interface GmailPart {
+  partId?: string
   mimeType?: string
   filename?: string
-  body?: { data?: string; size?: number }
+  body?: { attachmentId?: string; data?: string; size?: number }
   parts?: GmailPart[]
 }
 
 function extractGmailParts(
   part: GmailPart | undefined,
-  out: { text: string; html: string; attachments: Array<{ filename: string; contentType: string; size: number }> }
+  out: {
+    text: string
+    html: string
+    attachments: Array<{
+      id?: string
+      remoteAttachmentId?: string
+      partId?: string
+      filename: string
+      contentType: string
+      mimeType: string
+      size: number
+    }>
+  }
 ): void {
   if (!part) return
   if (part.filename && part.filename.trim().length > 0) {
+    const mime = part.mimeType || 'application/octet-stream'
+    const remoteAttachmentId = part.body?.attachmentId || undefined
     out.attachments.push({
+      id: remoteAttachmentId || part.partId || `${out.attachments.length + 1}`,
+      remoteAttachmentId,
+      partId: part.partId,
       filename: part.filename,
-      contentType: part.mimeType || 'application/octet-stream',
+      contentType: mime,
+      mimeType: mime,
       size: part.body?.size ?? 0
     })
   }
@@ -348,7 +385,15 @@ export async function syncGmailAccount(opts: {
           const extracted = {
             text: '',
             html: '',
-            attachments: [] as Array<{ filename: string; contentType: string; size: number }>
+            attachments: [] as Array<{
+              id?: string
+              remoteAttachmentId?: string
+              partId?: string
+              filename: string
+              contentType: string
+              mimeType: string
+              size: number
+            }>
           }
           extractGmailParts(msg.payload, extracted)
 
@@ -479,6 +524,21 @@ function sanitizeReferencesHeader(raw?: string): string {
   return tokens.join(' ')
 }
 
+export async function downloadGmailAttachment(
+  accountId: string,
+  remoteMessageId: string,
+  remoteAttachmentId: string
+): Promise<Uint8Array> {
+  const { data } = await gmailFetch<{ data?: string; size?: number }>(
+    accountId,
+    `/messages/${encodeURIComponent(remoteMessageId)}/attachments/${encodeURIComponent(remoteAttachmentId)}`
+  )
+  if (!data?.data) {
+    throw new Error('Gmail attachment returned empty content.')
+  }
+  return decodeBase64UrlToBytes(data.data)
+}
+
 export async function sendGmailMessage(
   accountId: string,
   payload: {
@@ -491,9 +551,10 @@ export async function sendGmailMessage(
     inReplyTo?: string
     references?: string
     threadId?: string
+    attachments?: MimeAttachmentInput[]
   }
 ): Promise<void> {
-  let mime = buildPlainTextMessage(payload)
+  let mime = buildMultipartMessage(payload)
   const cleanRefs = sanitizeReferencesHeader(payload.references)
   if (cleanRefs) {
     const splitIdx = mime.indexOf('\r\n\r\n')

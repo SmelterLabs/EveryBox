@@ -107,6 +107,33 @@ export interface StoredThreadRecord {
   trackersBlocked: number
 }
 
+export type AttachmentCacheState = 'remote' | 'downloading' | 'cached' | 'error'
+
+export interface StoredAttachmentRecord {
+  id: string
+  messageId: string
+  threadId: string
+  accountId: string
+  providerLocator: string
+  filename: string
+  mimeType: string
+  sizeBytes: number
+  localPath: string | null
+  cacheState: AttachmentCacheState
+  cachedAt: number | null
+  lastAccessedAt: number | null
+  cacheBytes: number
+}
+
+export interface QueuedSendAttachment {
+  id: string
+  filename: string
+  mimeType: string
+  sizeBytes: number
+  localPath?: string | null
+  sourceAttachmentId?: string | null
+}
+
 export interface StoredDraft {
   id: string
   accountId: string
@@ -119,14 +146,16 @@ export interface StoredDraft {
   bodyText: string
   inReplyTo?: string | null
   referencesHeader?: string | null
+  attachmentsJson?: string
   updatedAt: number
 }
 
 // Older builds kept an unencrypted database under this name; it is migrated once and then deleted
 const LEGACY_DB_NAME = 'everybox.sqlite'
 const DB_NAME = 'everybox-encrypted.sqlite'
-const CURRENT_SCHEMA_VERSION = 6
+const CURRENT_SCHEMA_VERSION = 7
 export const MAX_QUEUE_ATTEMPTS = 5
+export const DEFAULT_ATTACHMENT_CACHE_CAP_BYTES = 250 * 1024 * 1024
 
 const VALID_FOLDER_ROLES = new Set<MobileFolderRole>([
   'inbox',
@@ -459,6 +488,29 @@ function runMigrations(db: SQLite.SQLiteDatabase): void {
       db.execSync(
         'UPDATE accounts SET gmail_history_id = NULL, graph_delta_links_json = NULL, imap_sync_state_json = NULL;'
       )
+    }
+    if (version < 7) {
+      db.execSync(`
+        CREATE TABLE IF NOT EXISTS attachments (
+          id TEXT PRIMARY KEY,
+          message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+          thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+          account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+          provider_locator TEXT NOT NULL DEFAULT '',
+          filename TEXT NOT NULL,
+          mime_type TEXT NOT NULL DEFAULT 'application/octet-stream',
+          size_bytes INTEGER NOT NULL DEFAULT 0,
+          local_path TEXT,
+          cache_state TEXT NOT NULL DEFAULT 'remote',
+          cached_at INTEGER,
+          last_accessed_at INTEGER,
+          cache_bytes INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_attachments_message ON attachments(message_id);
+        CREATE INDEX IF NOT EXISTS idx_attachments_thread ON attachments(thread_id);
+        CREATE INDEX IF NOT EXISTS idx_attachments_cache_lru ON attachments(cache_state, last_accessed_at ASC);
+      `)
+      addColumnIfMissing(db, 'drafts', 'attachments_json', "TEXT NOT NULL DEFAULT '[]'")
     }
     db.execSync(`PRAGMA user_version = ${CURRENT_SCHEMA_VERSION};`)
   })
@@ -909,6 +961,7 @@ export function enqueueSendEmail(opts: {
   references?: string
   threadId?: string
   sendAfter?: number
+  attachments?: QueuedSendAttachment[]
 }): string {
   const db = getMobileDb()
   const now = Date.now()
@@ -1445,6 +1498,7 @@ export function upsertSyncedThreadsAndMessages(
           m.listUnsubscribe ?? null
         ]
       )
+      syncMessageAttachmentsInTx(db, m)
     }
 
     recomputeThreadsFromMessages(db, touchedThreadIds)
@@ -1715,29 +1769,85 @@ export function loadThreadMessages(threadId: string): MobileThreadItem['messages
     'SELECT * FROM messages WHERE thread_id = ? ORDER BY sent_at ASC;',
     [threadId]
   )
+  const storedAttRows = db.getAllSync<Record<string, unknown>>(
+    'SELECT * FROM attachments WHERE thread_id = ?;',
+    [threadId]
+  )
+  const attsByMessage = new Map<string, StoredAttachmentRecord[]>()
+  for (const ar of storedAttRows) {
+    const rec = mapAttachmentRow(ar)
+    const list = attsByMessage.get(rec.messageId) ?? []
+    list.push(rec)
+    attsByMessage.set(rec.messageId, list)
+  }
+
   return msgRows.map((r) => {
-    const attachments: Array<{ id?: string; filename: string; sizeLabel: string; mimeType?: string }> = []
-    try {
-      const parsedAtts = JSON.parse(String(r.attachments_json || '[]')) as Array<{
-        id?: string
-        filename?: string
-        size?: number
-        sizeLabel?: string
-        mimeType?: string
-      }>
-      if (Array.isArray(parsedAtts)) {
-        for (const a of parsedAtts) {
-          if (!a || !a.filename) continue
-          attachments.push({
-            id: a.id ? String(a.id) : undefined,
-            filename: String(a.filename),
-            sizeLabel: a.sizeLabel ? String(a.sizeLabel) : formatSizeLabel(Number(a.size || 0)),
-            mimeType: a.mimeType ? String(a.mimeType) : undefined
-          })
-        }
+    const msgId = String(r.id)
+    const dbAtts = attsByMessage.get(msgId)
+    const attachments: Array<{
+      id?: string
+      filename: string
+      sizeLabel: string
+      sizeBytes?: number
+      mimeType?: string
+      providerLocator?: string
+      localPath?: string | null
+      cacheState?: AttachmentCacheState
+      cachedAt?: number | null
+    }> = []
+
+    if (dbAtts && dbAtts.length > 0) {
+      for (const a of dbAtts) {
+        attachments.push({
+          id: a.id,
+          filename: a.filename,
+          sizeBytes: a.sizeBytes,
+          sizeLabel: formatSizeLabel(a.sizeBytes),
+          mimeType: a.mimeType,
+          providerLocator: a.providerLocator,
+          localPath: a.localPath,
+          cacheState: a.cacheState,
+          cachedAt: a.cachedAt
+        })
       }
-    } catch {
-      // Ignore malformed attachment JSON
+    } else {
+      try {
+        const parsedAtts = JSON.parse(String(r.attachments_json || '[]')) as Array<{
+          id?: string
+          remoteAttachmentId?: string
+          partId?: string
+          filename?: string
+          size?: number
+          sizeLabel?: string
+          mimeType?: string
+          contentType?: string
+        }>
+        if (Array.isArray(parsedAtts)) {
+          for (let idx = 0; idx < parsedAtts.length; idx++) {
+            const a = parsedAtts[idx]
+            if (!a || !a.filename) continue
+            const sizeBytes = Number(a.size || 0)
+            const mimeType = a.mimeType
+              ? String(a.mimeType)
+              : a.contentType
+                ? String(a.contentType)
+                : 'application/octet-stream'
+            attachments.push({
+              id: a.id ? String(a.id) : `${msgId}::att::${idx}`,
+              filename: String(a.filename),
+              sizeBytes,
+              sizeLabel: a.sizeLabel ? String(a.sizeLabel) : formatSizeLabel(sizeBytes),
+              mimeType,
+              providerLocator: a.remoteAttachmentId || a.partId || a.id || String(idx),
+              localPath: null,
+              cacheState: 'remote',
+              cachedAt: null
+            })
+          }
+        }
+      } catch {
+        // Ignore malformed attachment JSON
+      }
     }
 
     const toAddresses = parseAddressListJson(r.to_json)
@@ -2188,6 +2298,7 @@ function mapDraftRow(r: Record<string, unknown>): StoredDraft {
     bodyText: String(r.body_text || ''),
     inReplyTo: r.in_reply_to != null ? String(r.in_reply_to) : null,
     referencesHeader: r.references_header != null ? String(r.references_header) : null,
+    attachmentsJson: typeof r.attachments_json === 'string' ? r.attachments_json : '[]',
     updatedAt: Number(r.updated_at || Date.now())
   }
 }
@@ -2197,11 +2308,12 @@ export function saveDraft(
 ): StoredDraft {
   const db = getMobileDb()
   const updatedAt = draft.updatedAt ?? Date.now()
+  const attachmentsJson = draft.attachmentsJson ?? '[]'
   db.runSync(
     `INSERT INTO drafts (
       id, account_id, thread_id, mode, to_text, cc_text, bcc_text,
-      subject, body_text, in_reply_to, references_header, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      subject, body_text, in_reply_to, references_header, attachments_json, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET
       account_id = excluded.account_id,
       thread_id = excluded.thread_id,
@@ -2213,6 +2325,7 @@ export function saveDraft(
       body_text = excluded.body_text,
       in_reply_to = excluded.in_reply_to,
       references_header = excluded.references_header,
+      attachments_json = excluded.attachments_json,
       updated_at = excluded.updated_at;`,
     [
       draft.id,
@@ -2226,6 +2339,7 @@ export function saveDraft(
       draft.bodyText ?? '',
       draft.inReplyTo ?? null,
       draft.referencesHeader ?? null,
+      attachmentsJson,
       updatedAt
     ]
   )
@@ -2235,6 +2349,7 @@ export function saveDraft(
     mode: draft.mode ?? null,
     inReplyTo: draft.inReplyTo ?? null,
     referencesHeader: draft.referencesHeader ?? null,
+    attachmentsJson,
     updatedAt
   }
 }
@@ -2260,4 +2375,255 @@ export function getDraft(id: string): StoredDraft | null {
 export function deleteDraft(id: string): void {
   const db = getMobileDb()
   db.runSync('DELETE FROM drafts WHERE id = ?;', [id])
+}
+
+function mapAttachmentRow(r: Record<string, unknown>): StoredAttachmentRecord {
+  const rawState = String(r.cache_state || 'remote')
+  const cacheState: AttachmentCacheState =
+    rawState === 'downloading' || rawState === 'cached' || rawState === 'error'
+      ? rawState
+      : 'remote'
+  return {
+    id: String(r.id),
+    messageId: String(r.message_id),
+    threadId: String(r.thread_id),
+    accountId: String(r.account_id),
+    providerLocator: String(r.provider_locator || ''),
+    filename: String(r.filename || 'attachment'),
+    mimeType: String(r.mime_type || 'application/octet-stream'),
+    sizeBytes: Number(r.size_bytes || 0),
+    localPath: r.local_path != null ? String(r.local_path) : null,
+    cacheState,
+    cachedAt: r.cached_at != null ? Number(r.cached_at) : null,
+    lastAccessedAt: r.last_accessed_at != null ? Number(r.last_accessed_at) : null,
+    cacheBytes: Number(r.cache_bytes || 0)
+  }
+}
+
+function syncMessageAttachmentsInTx(db: SQLite.SQLiteDatabase, m: StoredMessageRecord): void {
+  let parsed: Array<{
+    id?: string
+    remoteAttachmentId?: string
+    partId?: string
+    providerLocator?: string
+    filename?: string
+    mimeType?: string
+    contentType?: string
+    size?: number
+    sizeBytes?: number
+  }> = []
+  try {
+    const raw = JSON.parse(m.attachmentsJson || '[]')
+    if (Array.isArray(raw)) parsed = raw
+  } catch {
+    return
+  }
+  if (parsed.length === 0) return
+
+  const seenIds = new Set<string>()
+  for (let idx = 0; idx < parsed.length; idx++) {
+    const a = parsed[idx]
+    if (!a || !a.filename) continue
+    const locator = String(
+      a.providerLocator || a.remoteAttachmentId || a.partId || a.id || String(idx + 1)
+    )
+    let attId = `${m.id}::att::${locator}`
+    if (seenIds.has(attId)) {
+      attId = `${m.id}::att::${locator}::${idx}`
+    }
+    seenIds.add(attId)
+    const mimeType = String(a.mimeType || a.contentType || 'application/octet-stream')
+    const sizeBytes = Math.max(0, Number(a.sizeBytes ?? a.size ?? 0) || 0)
+
+    db.runSync(
+      `INSERT INTO attachments (
+        id, message_id, thread_id, account_id, provider_locator,
+        filename, mime_type, size_bytes, cache_state, cache_bytes
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'remote', 0)
+      ON CONFLICT(id) DO UPDATE SET
+        thread_id = excluded.thread_id,
+        provider_locator = excluded.provider_locator,
+        filename = excluded.filename,
+        mime_type = excluded.mime_type,
+        size_bytes = CASE WHEN excluded.size_bytes > 0 THEN excluded.size_bytes ELSE attachments.size_bytes END;`,
+      [attId, m.id, m.threadId, m.accountId, locator, String(a.filename), mimeType, sizeBytes]
+    )
+  }
+}
+
+export function getAttachmentById(id: string): StoredAttachmentRecord | null {
+  const db = getMobileDb()
+  const row = db.getFirstSync<Record<string, unknown>>('SELECT * FROM attachments WHERE id = ?;', [id])
+  return row ? mapAttachmentRow(row) : null
+}
+
+export function listMessageAttachments(messageId: string): StoredAttachmentRecord[] {
+  const db = getMobileDb()
+  const rows = db.getAllSync<Record<string, unknown>>(
+    'SELECT * FROM attachments WHERE message_id = ? ORDER BY rowid ASC;',
+    [messageId]
+  )
+  return rows.map(mapAttachmentRow)
+}
+
+export function listThreadAttachments(threadId: string): StoredAttachmentRecord[] {
+  const db = getMobileDb()
+  const rows = db.getAllSync<Record<string, unknown>>(
+    'SELECT * FROM attachments WHERE thread_id = ? ORDER BY rowid ASC;',
+    [threadId]
+  )
+  return rows.map(mapAttachmentRow)
+}
+
+export function getMessageLocatorInfo(messageId: string): {
+  id: string
+  accountId: string
+  remoteUid: number
+  remoteId: string
+  remoteFolder: string
+} | null {
+  const db = getMobileDb()
+  const row = db.getFirstSync<Record<string, unknown>>(
+    'SELECT id, account_id, remote_uid, remote_id, remote_folder FROM messages WHERE id = ?;',
+    [messageId]
+  )
+  if (!row) return null
+  return {
+    id: String(row.id),
+    accountId: String(row.account_id),
+    remoteUid: Number(row.remote_uid || 0),
+    remoteId: String(row.remote_id || ''),
+    remoteFolder: String(row.remote_folder || 'INBOX')
+  }
+}
+
+export function updateAttachmentCacheState(
+  id: string,
+  patch: {
+    localPath?: string | null
+    cacheState: AttachmentCacheState
+    cachedAt?: number | null
+    lastAccessedAt?: number | null
+    cacheBytes?: number
+    sizeBytes?: number
+  }
+): void {
+  const db = getMobileDb()
+  db.runSync(
+    `UPDATE attachments
+     SET local_path = COALESCE(?, local_path),
+         cache_state = ?,
+         cached_at = COALESCE(?, cached_at),
+         last_accessed_at = COALESCE(?, last_accessed_at),
+         cache_bytes = COALESCE(?, cache_bytes),
+         size_bytes = CASE WHEN ? IS NOT NULL AND ? > 0 THEN ? ELSE size_bytes END
+     WHERE id = ?;`,
+    [
+      patch.localPath === undefined ? null : patch.localPath,
+      patch.cacheState,
+      patch.cachedAt === undefined ? null : patch.cachedAt,
+      patch.lastAccessedAt === undefined ? null : patch.lastAccessedAt,
+      patch.cacheBytes === undefined ? null : patch.cacheBytes,
+      patch.sizeBytes ?? null,
+      patch.sizeBytes ?? null,
+      patch.sizeBytes ?? null,
+      id
+    ]
+  )
+}
+
+export function resetAttachmentToRemote(id: string): void {
+  const db = getMobileDb()
+  db.runSync(
+    `UPDATE attachments
+     SET local_path = NULL, cache_state = 'remote', cached_at = NULL, last_accessed_at = NULL, cache_bytes = 0
+     WHERE id = ?;`,
+    [id]
+  )
+}
+
+export function touchAttachmentAccess(id: string, now = Date.now()): void {
+  const db = getMobileDb()
+  db.runSync('UPDATE attachments SET last_accessed_at = ? WHERE id = ?;', [now, id])
+}
+
+export function listPrefetchCandidates(
+  accountId: string,
+  maxBytes: number,
+  limit = 20
+): StoredAttachmentRecord[] {
+  const db = getMobileDb()
+  const rows = db.getAllSync<Record<string, unknown>>(
+    `SELECT a.*
+     FROM attachments a
+     JOIN messages m ON m.id = a.message_id
+     WHERE a.account_id = ?
+       AND a.cache_state = 'remote'
+       AND a.size_bytes > 0
+       AND a.size_bytes <= ?
+     ORDER BY m.sent_at DESC
+     LIMIT ?;`,
+    [accountId, maxBytes, limit]
+  )
+  return rows.map(mapAttachmentRow)
+}
+
+export function listCachedAttachmentsLru(): StoredAttachmentRecord[] {
+  const db = getMobileDb()
+  const rows = db.getAllSync<Record<string, unknown>>(
+    `SELECT * FROM attachments
+     WHERE cache_state = 'cached' AND local_path IS NOT NULL
+     ORDER BY COALESCE(last_accessed_at, cached_at, 0) ASC;`
+  )
+  return rows.map(mapAttachmentRow)
+}
+
+export function getAttachmentCacheCapBytes(): number {
+  const raw = getKvSetting('attachmentCacheCapBytes')
+  const parsed = raw ? Number(raw) : NaN
+  if (Number.isFinite(parsed) && parsed >= 10 * 1024 * 1024) {
+    return Math.round(parsed)
+  }
+  return DEFAULT_ATTACHMENT_CACHE_CAP_BYTES
+}
+
+export function setAttachmentCacheCapBytes(capBytes: number): void {
+  const clamped = Math.max(10 * 1024 * 1024, Math.round(capBytes))
+  setKvSetting('attachmentCacheCapBytes', String(clamped))
+}
+
+export function getAttachmentCacheStats(): {
+  totalBytes: number
+  cachedCount: number
+  capBytes: number
+} {
+  const db = getMobileDb()
+  const row = db.getFirstSync<{ total_bytes: number | null; cached_count: number | null }>(
+    `SELECT COALESCE(SUM(cache_bytes), 0) AS total_bytes, COUNT(*) AS cached_count
+     FROM attachments
+     WHERE cache_state = 'cached' AND local_path IS NOT NULL;`
+  )
+  return {
+    totalBytes: Number(row?.total_bytes || 0),
+    cachedCount: Number(row?.cached_count || 0),
+    capBytes: getAttachmentCacheCapBytes()
+  }
+}
+
+export function clearAllCachedAttachmentState(): string[] {
+  const db = getMobileDb()
+  const rows = db.getAllSync<{ local_path: string }>(
+    "SELECT local_path FROM attachments WHERE local_path IS NOT NULL AND local_path <> '';"
+  )
+  const paths = rows.map((r) => String(r.local_path))
+  db.runSync(
+    `UPDATE attachments
+     SET local_path = NULL,
+         cache_state = 'remote',
+         cached_at = NULL,
+         last_accessed_at = NULL,
+         cache_bytes = 0
+     WHERE cache_state <> 'remote' OR local_path IS NOT NULL;`
+  )
+  return paths
 }

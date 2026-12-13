@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+  <cache-path name="everybox_attachments" path="everybox-attachments/" />
+  <cache-path name="everybox_compressed" path="everybox-compressed/" />
+  <cache-path name="all_cache" path="." />
+</paths>

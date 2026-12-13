@@ -281,6 +281,9 @@ export async function syncCompanionAccount(opts: {
         listUnsubscribe?: string | null
         attachments?: Array<{
           id?: string
+          remoteAttachmentId?: string
+          remoteMessageId?: string
+          messageId?: string
           filename: string
           contentType?: string
           mimeType?: string
@@ -348,6 +351,8 @@ export async function syncCompanionAccount(opts: {
         isSelf: Boolean(m.isSelf) || (m.fromEmail || '').toLowerCase() === opts.accountEmail.toLowerCase(),
         attachments: (m.attachments || []).map((a) => ({
           id: a.id,
+          remoteAttachmentId: a.remoteAttachmentId || a.id,
+          messageId: a.messageId || m.id,
           filename: a.filename,
           contentType: a.contentType || a.mimeType || 'application/octet-stream',
           mimeType: a.mimeType || a.contentType || 'application/octet-stream',
@@ -416,6 +421,42 @@ export async function applyCompanionMutation(opts: {
 
 export const mutateCompanionThread = applyCompanionMutation
 
+export async function downloadCompanionAttachment(opts: {
+  mobileAccountId: string
+  baseUrl: string
+  desktopAccountId: string
+  threadId?: string
+  messageId?: string
+  attachmentId?: string
+  remoteAttachmentId?: string
+  filename?: string
+}): Promise<{ bytes: Uint8Array; filename: string; mimeType: string; size: number }> {
+  const creds = await loadCredentials(opts.mobileAccountId)
+  const data = await callBridge(opts.baseUrl, creds.key, creds.deviceId, '/attachment/download', {
+    accountId: opts.desktopAccountId,
+    threadId: opts.threadId,
+    messageId: opts.messageId,
+    attachmentId: opts.attachmentId,
+    remoteAttachmentId: opts.remoteAttachmentId,
+    filename: opts.filename
+  })
+  const b64 = typeof data.contentBase64 === 'string' ? data.contentBase64 : ''
+  if (!b64) {
+    throw new Error('Desktop companion returned empty attachment data.')
+  }
+  const bin = atob(b64)
+  const bytes = new Uint8Array(bin.length)
+  for (let i = 0; i < bin.length; i++) {
+    bytes[i] = bin.charCodeAt(i)
+  }
+  return {
+    bytes,
+    filename: typeof data.filename === 'string' ? data.filename : opts.filename || 'attachment',
+    mimeType: typeof data.mimeType === 'string' ? data.mimeType : 'application/octet-stream',
+    size: typeof data.size === 'number' ? data.size : bytes.byteLength
+  }
+}
+
 export async function sendCompanionMessage(opts: {
   mobileAccountId: string
   baseUrl: string
@@ -428,6 +469,13 @@ export async function sendCompanionMessage(opts: {
   inReplyTo?: string
   references?: string
   threadId?: string
+  attachments?: Array<{
+    id?: string
+    filename: string
+    mimeType: string
+    sizeBytes?: number
+    contentBase64: string
+  }>
 }): Promise<void> {
   const creds = await loadCredentials(opts.mobileAccountId)
   await callBridge(opts.baseUrl, creds.key, creds.deviceId, '/send', {
@@ -439,7 +487,8 @@ export async function sendCompanionMessage(opts: {
     bodyText: opts.bodyText,
     inReplyTo: opts.inReplyTo,
     references: opts.references,
-    threadId: opts.threadId
+    threadId: opts.threadId,
+    ...(opts.attachments && opts.attachments.length > 0 ? { attachments: opts.attachments } : {})
   })
 }
 

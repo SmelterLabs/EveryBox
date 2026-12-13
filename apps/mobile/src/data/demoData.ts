@@ -59,7 +59,17 @@ export interface MobileThreadItem {
     isStarred?: boolean
     listUnsubscribe?: string
     attachment?: { filename: string; sizeLabel: string }
-    attachments?: Array<{ id?: string; filename: string; sizeLabel: string; mimeType?: string }>
+    attachments?: Array<{
+      id?: string
+      filename: string
+      sizeLabel: string
+      sizeBytes?: number
+      mimeType?: string
+      providerLocator?: string
+      localPath?: string | null
+      cacheState?: 'remote' | 'downloading' | 'cached' | 'error'
+      cachedAt?: number | null
+    }>
   }>
 }
 

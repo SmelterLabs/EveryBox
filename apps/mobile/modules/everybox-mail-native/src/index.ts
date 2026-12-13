@@ -30,8 +30,11 @@ export interface NativeImapAddress {
 }
 
 export interface NativeImapAttachment {
+  id?: string
+  partId?: string
   filename: string
   contentType: string
+  mimeType?: string
   size: number
 }
 
@@ -106,6 +109,12 @@ export interface NativeSyncResult {
   inboxTruncated?: boolean
 }
 
+export interface NativeSendAttachment {
+  localPath: string
+  filename: string
+  mimeType: string
+}
+
 export interface NativeSendPayload {
   fromName?: string
   to: string[]
@@ -116,6 +125,13 @@ export interface NativeSendPayload {
   inReplyTo?: string
   references?: string
   sentFolderPath?: string
+  attachments?: NativeSendAttachment[]
+}
+
+export interface NativeNetworkState {
+  isConnected: boolean
+  isWifi: boolean
+  isMetered: boolean
 }
 
 interface EveryBoxMailNativeModuleType {
@@ -154,6 +170,29 @@ interface EveryBoxMailNativeModuleType {
     config: NativeImapConfig,
     payload: NativeSendPayload
   ): Promise<{ ok: boolean; messageId: string }>
+  downloadImapAttachment?(
+    config: NativeImapConfig,
+    folderPath: string,
+    uid: number,
+    partId: string | null,
+    filename: string | null,
+    destPath: string
+  ): Promise<{ ok: boolean; localPath?: string; sizeBytes?: number; error?: string }>
+  getNetworkState?(): Promise<NativeNetworkState>
+  openAttachmentExternally?(
+    localPath: string,
+    mimeType: string
+  ): Promise<{ ok: boolean; error?: string }>
+  saveAttachmentToDownloads?(
+    localPath: string,
+    filename: string,
+    mimeType: string
+  ): Promise<{ ok: boolean; savedPath?: string; error?: string }>
+  resizeImageFile?(
+    inputPath: string,
+    maxDimension: number,
+    quality: number
+  ): Promise<{ ok: boolean; localPath?: string; sizeBytes?: number; mimeType?: string; error?: string }>
   ensureNotificationChannels(): Promise<boolean>
   showMailNotification(payload: {
     id?: number
@@ -273,6 +312,64 @@ export function sendImapMessage(
   payload: NativeSendPayload
 ): Promise<{ ok: boolean; messageId: string }> {
   return requireNative().sendImapMessage(config, payload)
+}
+
+export function downloadImapAttachment(
+  config: NativeImapConfig,
+  folderPath: string,
+  uid: number,
+  partId: string | null,
+  filename: string | null,
+  destPath: string
+): Promise<{ ok: boolean; localPath?: string; sizeBytes?: number; error?: string }> {
+  const native = requireNative()
+  if (!native.downloadImapAttachment) {
+    return Promise.resolve({ ok: false, error: 'Native IMAP attachment download unavailable.' })
+  }
+  return native.downloadImapAttachment(config, folderPath, uid, partId, filename, destPath)
+}
+
+export async function getNetworkState(): Promise<NativeNetworkState> {
+  if (!NativeModule?.getNetworkState) {
+    return { isConnected: true, isWifi: false, isMetered: true }
+  }
+  try {
+    return await NativeModule.getNetworkState()
+  } catch {
+    return { isConnected: false, isWifi: false, isMetered: true }
+  }
+}
+
+export async function openAttachmentExternally(
+  localPath: string,
+  mimeType: string
+): Promise<{ ok: boolean; error?: string }> {
+  if (!NativeModule?.openAttachmentExternally) {
+    return { ok: false, error: 'External open is unavailable on this platform.' }
+  }
+  return NativeModule.openAttachmentExternally(localPath, mimeType)
+}
+
+export async function saveAttachmentToDownloads(
+  localPath: string,
+  filename: string,
+  mimeType: string
+): Promise<{ ok: boolean; savedPath?: string; error?: string }> {
+  if (!NativeModule?.saveAttachmentToDownloads) {
+    return { ok: false, error: 'Saving to Downloads is unavailable on this platform.' }
+  }
+  return NativeModule.saveAttachmentToDownloads(localPath, filename, mimeType)
+}
+
+export async function resizeImageFile(
+  inputPath: string,
+  maxDimension = 1600,
+  quality = 80
+): Promise<{ ok: boolean; localPath?: string; sizeBytes?: number; mimeType?: string; error?: string }> {
+  if (!NativeModule?.resizeImageFile) {
+    return { ok: false, error: 'Image compression is unavailable on this platform.' }
+  }
+  return NativeModule.resizeImageFile(inputPath, maxDimension, quality)
 }
 
 export async function ensureNotificationChannels(): Promise<boolean> {

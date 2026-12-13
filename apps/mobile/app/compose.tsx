@@ -7,12 +7,14 @@ import {
   Pressable,
   ScrollView,
   StyleSheet,
+  Switch,
   Text,
   TextInput,
   View
 } from 'react-native'
 import { useLocalSearchParams, useRouter } from 'expo-router'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
+import * as DocumentPicker from 'expo-document-picker'
 import * as Haptics from 'expo-haptics'
 import {
   ArrowLeft,
@@ -20,13 +22,25 @@ import {
   ChevronDown,
   ChevronUp,
   Clock,
+  FileImage,
+  FileText,
   List,
+  Minimize2,
+  Paperclip,
+  Plus,
   Send,
   Sparkles,
   Trash2,
   X
 } from 'lucide-react-native'
 import { getThemeTokens, hexToRgba } from '@everybox/shared'
+import { resizeImageFile } from '../modules/everybox-mail-native/src'
+import {
+  computeAttachmentBudget,
+  formatBytesLabel,
+  isCompressibleImage,
+  type ComposeAttachmentItem
+} from '../src/attachments/composeAttachments'
 import { rewriteDraftAi } from '../src/ai/mobileAi'
 import { getDraft, loadThreadMessages } from '../src/db/mobileDatabase'
 import { useMobileStore } from '../src/store/useMobileStore'
@@ -176,6 +190,7 @@ export default function ComposerScreen() {
     mode?: string
     inReplyTo?: string
     references?: string
+    forwardAttachments?: string
   }>()
   const router = useRouter()
   const insets = useSafeAreaInsets()
@@ -290,13 +305,71 @@ export default function ComposerScreen() {
     existingDraft ? 'saved' : 'idle'
   )
 
+  const initialAttachments = useMemo<ComposeAttachmentItem[]>(() => {
+    if (existingDraft?.attachmentsJson) {
+      try {
+        const parsed = JSON.parse(existingDraft.attachmentsJson)
+        if (Array.isArray(parsed)) return parsed as ComposeAttachmentItem[]
+      } catch {
+        // ignore corrupt draft JSON
+      }
+    }
+    if (params.forwardAttachments) {
+      try {
+        const parsed = JSON.parse(params.forwardAttachments) as Array<{
+          id: string
+          filename: string
+          mimeType?: string
+          sizeBytes?: number
+          localPath?: string | null
+          included?: boolean
+        }>
+        if (Array.isArray(parsed)) {
+          return parsed.map((item) => ({
+            id: `fwd-${item.id}`,
+            filename: item.filename || 'attachment',
+            mimeType: item.mimeType || 'application/octet-stream',
+            sizeBytes: Number(item.sizeBytes || 0),
+            localPath: item.localPath ?? null,
+            sourceAttachmentId: item.id,
+            source: 'forwarded' as const,
+            included: item.included !== false
+          }))
+        }
+      } catch {
+        // ignore invalid route param
+      }
+    }
+    return []
+  }, [existingDraft?.attachmentsJson, params.forwardAttachments])
+
+  const [attachments, setAttachments] = useState<ComposeAttachmentItem[]>(initialAttachments)
+  const [trayExpanded, setTrayExpanded] = useState(initialAttachments.length > 0)
+  const [compressImages, setCompressImages] = useState(false)
+  const [pickingFile, setPickingFile] = useState(false)
+  const [compressing, setCompressing] = useState(false)
+
+  const attachmentBudget = useMemo(() => computeAttachmentBudget(attachments), [attachments])
+  const hasCompressibleImages = useMemo(
+    () =>
+      attachments.some(
+        (a) => a.included && Boolean(a.localPath) && isCompressibleImage(a.filename, a.mimeType)
+      ),
+    [attachments]
+  )
+
   const activeAccount = accounts.find((a) => a.id === accountId) || accounts[0]
   const modeLabel = replyThread ? formatModeLabel(mode) : 'New Message'
   const filledByLink =
     !replyThread && !existingDraft && Boolean(params.to || params.subject || params.body)
 
   const hasDraftContent = Boolean(
-    toInput.trim() || ccInput.trim() || bccInput.trim() || subject.trim() || body.trim()
+    toInput.trim() ||
+      ccInput.trim() ||
+      bccInput.trim() ||
+      subject.trim() ||
+      body.trim() ||
+      attachments.length > 0
   )
 
   const persistDraftNow = () => {
@@ -312,7 +385,8 @@ export default function ComposerScreen() {
       subject,
       bodyText: body,
       inReplyTo: effectiveInReplyTo ?? null,
-      referencesHeader: effectiveReferences ?? null
+      referencesHeader: effectiveReferences ?? null,
+      attachmentsJson: attachments.length > 0 ? JSON.stringify(attachments) : undefined
     })
     setDraftStatus('saved')
   }
@@ -340,7 +414,7 @@ export default function ComposerScreen() {
     return () => {
       if (saveTimerRef.current) clearTimeout(saveTimerRef.current)
     }
-  }, [accountId, toInput, ccInput, bccInput, subject, body])
+  }, [accountId, toInput, ccInput, bccInput, subject, body, attachments])
 
   const handleClose = () => {
     if (saveTimerRef.current) clearTimeout(saveTimerRef.current)
@@ -415,6 +489,134 @@ export default function ComposerScreen() {
     }
   }
 
+  const handlePickFiles = async () => {
+    if (pickingFile) return
+    setPickingFile(true)
+    try {
+      const result = await DocumentPicker.getDocumentAsync({
+        multiple: true,
+        copyToCacheDirectory: true
+      })
+      if (result.canceled || !result.assets || result.assets.length === 0) return
+
+      const added: ComposeAttachmentItem[] = []
+      for (const asset of result.assets) {
+        const filename = asset.name || 'attachment'
+        const mimeType = asset.mimeType || 'application/octet-stream'
+        let localPath = asset.uri
+        let sizeBytes = Number(asset.size || 0)
+        let compressed = false
+        let originalLocalPath: string | undefined
+        let originalSizeBytes: number | undefined
+
+        if (compressImages && isCompressibleImage(filename, mimeType)) {
+          try {
+            const resized = await resizeImageFile(localPath, 1600, 82)
+            if (
+              resized &&
+              resized.ok &&
+              resized.localPath &&
+              typeof resized.sizeBytes === 'number' &&
+              (sizeBytes === 0 || resized.sizeBytes < sizeBytes)
+            ) {
+              originalLocalPath = localPath
+              originalSizeBytes = sizeBytes
+              localPath = resized.localPath
+              sizeBytes = resized.sizeBytes
+              compressed = true
+            }
+          } catch {
+            // keep original if resize fails
+          }
+        }
+
+        added.push({
+          id: `pick-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          filename,
+          mimeType,
+          sizeBytes,
+          localPath,
+          source: 'picked',
+          included: true,
+          compressed,
+          originalLocalPath,
+          originalSizeBytes
+        })
+      }
+
+      if (added.length > 0) {
+        void Haptics.selectionAsync()
+        setAttachments((prev) => [...prev, ...added])
+        setTrayExpanded(true)
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to pick file', undefined, 2600)
+    } finally {
+      setPickingFile(false)
+    }
+  }
+
+  const handleToggleCompressImages = async (next: boolean) => {
+    void Haptics.selectionAsync()
+    setCompressImages(next)
+    if (!next) {
+      setAttachments((prev) =>
+        prev.map((item) =>
+          item.compressed && item.originalLocalPath
+            ? {
+                ...item,
+                localPath: item.originalLocalPath,
+                sizeBytes: item.originalSizeBytes ?? item.sizeBytes,
+                compressed: false
+              }
+            : item
+        )
+      )
+      return
+    }
+
+    setCompressing(true)
+    try {
+      const updated = await Promise.all(
+        attachments.map(async (item) => {
+          if (
+            !item.included ||
+            !item.localPath ||
+            item.compressed ||
+            !isCompressibleImage(item.filename, item.mimeType)
+          ) {
+            return item
+          }
+          try {
+            const resized = await resizeImageFile(item.localPath, 1600, 82)
+            if (
+              resized &&
+              resized.ok &&
+              resized.localPath &&
+              typeof resized.sizeBytes === 'number' &&
+              (item.sizeBytes === 0 || resized.sizeBytes < item.sizeBytes)
+            ) {
+              return {
+                ...item,
+                originalLocalPath: item.localPath,
+                originalSizeBytes: item.sizeBytes,
+                localPath: resized.localPath,
+                sizeBytes: resized.sizeBytes,
+                compressed: true
+              }
+            }
+          } catch {
+            // keep original on native resize error
+          }
+          return item
+        })
+      )
+      setAttachments(updated)
+    } finally {
+      setCompressing(false)
+    }
+  }
+
   const handleSend = () => {
     if (!activeAccount) return
     if (!hasValidRecipientEmail(toInput)) {
@@ -422,10 +624,31 @@ export default function ComposerScreen() {
       showToast('Enter a valid recipient email', undefined, 2600)
       return
     }
+    if (attachmentBudget.isOverLimit) {
+      void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error)
+      showToast(
+        'Attachments exceed the 25 MB limit. Remove files or compress images.',
+        undefined,
+        3200
+      )
+      setTrayExpanded(true)
+      return
+    }
 
     if (saveTimerRef.current) clearTimeout(saveTimerRef.current)
     closedOrSentRef.current = true
     deleteLocalDraft(draftIdRef.current)
+
+    const queuedAttachments = attachments
+      .filter((a) => a.included)
+      .map((a) => ({
+        id: a.id,
+        filename: a.filename,
+        mimeType: a.mimeType,
+        sizeBytes: a.sizeBytes,
+        localPath: a.localPath,
+        sourceAttachmentId: a.sourceAttachmentId
+      }))
 
     void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success)
     sendComposedEmailWithUndo({
@@ -439,7 +662,8 @@ export default function ComposerScreen() {
       references: effectiveReferences,
       sendAfter: scheduled ? computeTomorrowEightAm() : undefined,
       scheduledLabel: scheduled ? 'Tomorrow, 8:00 AM' : undefined,
-      draftId: draftIdRef.current
+      draftId: draftIdRef.current,
+      attachments: queuedAttachments.length > 0 ? queuedAttachments : undefined
     })
     router.back()
   }
@@ -745,6 +969,180 @@ export default function ComposerScreen() {
         </View>
       )}
 
+      {/* Expandable Attachment Tray */}
+      {(trayExpanded || attachments.length > 0) && (
+        <View
+          style={[
+            styles.attTray,
+            { backgroundColor: theme.bgElevated, borderTopColor: theme.borderSubtle }
+          ]}
+        >
+          <Pressable
+            onPress={() => {
+              void Haptics.selectionAsync()
+              setTrayExpanded((v) => !v)
+            }}
+            style={styles.attTrayHeader}
+          >
+            <View style={styles.attTrayHeaderLeft}>
+              <Paperclip
+                size={15}
+                color={attachmentBudget.isOverLimit ? theme.danger : theme.accentText}
+              />
+              <Text style={[styles.attTrayTitle, { color: theme.textPrimary }]}>
+                Attachments ({attachmentBudget.includedCount})
+              </Text>
+              <Text
+                style={[
+                  styles.attTrayBudgetText,
+                  {
+                    color: attachmentBudget.isOverLimit ? theme.danger : theme.textMuted
+                  }
+                ]}
+              >
+                {formatBytesLabel(attachmentBudget.totalBytes)} / 25 MB
+              </Text>
+            </View>
+            {trayExpanded ? (
+              <ChevronDown size={17} color={theme.textMuted} />
+            ) : (
+              <ChevronUp size={17} color={theme.textMuted} />
+            )}
+          </Pressable>
+
+          {/* 25 MB Budget Bar */}
+          <View style={[styles.budgetTrack, { backgroundColor: theme.bgMain }]}>
+            <View
+              style={[
+                styles.budgetFill,
+                {
+                  width: `${attachmentBudget.percentUsed}%`,
+                  backgroundColor: attachmentBudget.isOverLimit
+                    ? theme.danger
+                    : attachmentBudget.percentUsed > 80
+                      ? theme.amber
+                      : theme.accent
+                }
+              ]}
+            />
+          </View>
+
+          {trayExpanded && (
+            <View style={styles.attTrayBody}>
+              {attachmentBudget.isOverLimit && (
+                <Text style={[styles.overLimitWarning, { color: theme.danger }]}>
+                  Over 25 MB send limit by{' '}
+                  {formatBytesLabel(
+                    Math.max(0, attachmentBudget.totalBytes - attachmentBudget.maxBytes)
+                  )}
+                  . Remove files or compress images before sending.
+                </Text>
+              )}
+
+              <View style={styles.attTrayControls}>
+                <Pressable
+                  disabled={pickingFile}
+                  onPress={() => void handlePickFiles()}
+                  style={[
+                    styles.addFileBtn,
+                    { backgroundColor: theme.accentSoft, opacity: pickingFile ? 0.6 : 1 }
+                  ]}
+                >
+                  <Plus size={14} color={theme.accentText} />
+                  <Text style={[styles.addFileBtnText, { color: theme.accentText }]}>
+                    {pickingFile ? 'Opening…' : 'Add File'}
+                  </Text>
+                </Pressable>
+
+                {hasCompressibleImages && (
+                  <View style={styles.compressRow}>
+                    <Minimize2 size={14} color={theme.textSecondary} />
+                    <Text style={[styles.compressLabel, { color: theme.textSecondary }]}>
+                      {compressing ? 'Compressing…' : 'Resize images'}
+                    </Text>
+                    <Switch
+                      value={compressImages}
+                      disabled={compressing}
+                      onValueChange={(v) => void handleToggleCompressImages(v)}
+                      trackColor={{ false: theme.borderStrong, true: theme.accent }}
+                      thumbColor="#ffffff"
+                    />
+                  </View>
+                )}
+              </View>
+
+              {attachments.length > 0 && (
+                <ScrollView
+                  style={styles.attTrayList}
+                  nestedScrollEnabled
+                  showsVerticalScrollIndicator={false}
+                >
+                  {attachments.map((item) => {
+                    const isImg = isCompressibleImage(item.filename, item.mimeType)
+                    return (
+                      <View
+                        key={item.id}
+                        style={[
+                          styles.attItemRow,
+                          {
+                            backgroundColor: theme.bgMain,
+                            borderColor: theme.borderSubtle,
+                            opacity: item.included ? 1 : 0.55
+                          }
+                        ]}
+                      >
+                        {isImg ? (
+                          <FileImage size={16} color={theme.accentText} />
+                        ) : (
+                          <FileText size={16} color={theme.accentText} />
+                        )}
+                        <View style={styles.attItemMeta}>
+                          <Text
+                            numberOfLines={1}
+                            style={[styles.attItemName, { color: theme.textPrimary }]}
+                          >
+                            {item.filename}
+                          </Text>
+                          <Text style={[styles.attItemSub, { color: theme.textMuted }]}>
+                            {formatBytesLabel(item.sizeBytes)}
+                            {item.source === 'forwarded' ? ' · Forwarded' : ''}
+                            {item.compressed ? ' · Resized' : ''}
+                          </Text>
+                        </View>
+                        {item.source === 'forwarded' ? (
+                          <Switch
+                            value={item.included}
+                            onValueChange={(val) => {
+                              void Haptics.selectionAsync()
+                              setAttachments((prev) =>
+                                prev.map((a) => (a.id === item.id ? { ...a, included: val } : a))
+                              )
+                            }}
+                            trackColor={{ false: theme.borderStrong, true: theme.accent }}
+                            thumbColor="#ffffff"
+                          />
+                        ) : (
+                          <Pressable
+                            onPress={() => {
+                              void Haptics.selectionAsync()
+                              setAttachments((prev) => prev.filter((a) => a.id !== item.id))
+                            }}
+                            accessibilityLabel={`Remove ${item.filename}`}
+                            style={styles.attRemoveBtn}
+                          >
+                            <X size={16} color={theme.textMuted} />
+                          </Pressable>
+                        )}
+                      </View>
+                    )
+                  })}
+                </ScrollView>
+              )}
+            </View>
+          )}
+        </View>
+      )}
+
       {/* Working IME-Docked Utility Bar */}
       <View
         style={[
@@ -757,6 +1155,45 @@ export default function ComposerScreen() {
         ]}
       >
         <View style={styles.fmtGroup}>
+          <Pressable
+            onPress={() => {
+              void Haptics.selectionAsync()
+              if (attachments.length === 0) {
+                void handlePickFiles()
+              } else {
+                setTrayExpanded((v) => !v)
+              }
+            }}
+            accessibilityLabel="Attach files"
+            style={styles.fmtBtn}
+          >
+            <View style={styles.attachBtnInner}>
+              <Paperclip
+                size={18}
+                color={
+                  attachmentBudget.isOverLimit
+                    ? theme.danger
+                    : attachments.length > 0 || trayExpanded
+                      ? theme.accentText
+                      : theme.textSecondary
+                }
+              />
+              {attachmentBudget.includedCount > 0 && (
+                <View
+                  style={[
+                    styles.attachBadge,
+                    {
+                      backgroundColor: attachmentBudget.isOverLimit
+                        ? theme.danger
+                        : theme.accent
+                    }
+                  ]}
+                >
+                  <Text style={styles.attachBadgeText}>{attachmentBudget.includedCount}</Text>
+                </View>
+              )}
+            </View>
+          </Pressable>
           <Pressable
             onPress={() => {
               void Haptics.selectionAsync()
@@ -1013,5 +1450,107 @@ const styles = StyleSheet.create({
     marginBottom: 4
   },
   accOptName: { fontSize: 14.5, fontWeight: '700' },
-  accOptEmail: { fontSize: 12.5, marginTop: 1 }
+  accOptEmail: { fontSize: 12.5, marginTop: 1 },
+  attTray: {
+    borderTopWidth: 1,
+    paddingHorizontal: 12,
+    paddingVertical: 8
+  },
+  attTrayHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingVertical: 4
+  },
+  attTrayHeaderLeft: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8
+  },
+  attTrayTitle: { fontSize: 13, fontWeight: '700' },
+  attTrayBudgetText: { fontSize: 12, fontWeight: '600', fontVariant: ['tabular-nums'] },
+  budgetTrack: {
+    height: 4,
+    borderRadius: 999,
+    overflow: 'hidden',
+    marginTop: 4
+  },
+  budgetFill: {
+    height: '100%',
+    borderRadius: 999
+  },
+  attTrayBody: {
+    marginTop: 8,
+    gap: 8
+  },
+  overLimitWarning: {
+    fontSize: 12,
+    fontWeight: '600',
+    lineHeight: 17
+  },
+  attTrayControls: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8
+  },
+  addFileBtn: {
+    height: 36,
+    paddingHorizontal: 12,
+    borderRadius: 999,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6
+  },
+  addFileBtnText: { fontSize: 12.5, fontWeight: '700' },
+  compressRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6
+  },
+  compressLabel: { fontSize: 12, fontWeight: '600' },
+  attTrayList: {
+    maxHeight: 156
+  },
+  attItemRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    borderRadius: 10,
+    borderWidth: 1,
+    marginBottom: 6
+  },
+  attItemMeta: { flex: 1, minWidth: 0 },
+  attItemName: { fontSize: 13, fontWeight: '600' },
+  attItemSub: { fontSize: 11.5, marginTop: 1 },
+  attRemoveBtn: {
+    width: 36,
+    height: 36,
+    borderRadius: 999,
+    alignItems: 'center',
+    justifyContent: 'center'
+  },
+  attachBtnInner: {
+    position: 'relative',
+    alignItems: 'center',
+    justifyContent: 'center'
+  },
+  attachBadge: {
+    position: 'absolute',
+    top: -6,
+    right: -8,
+    minWidth: 16,
+    height: 16,
+    borderRadius: 999,
+    paddingHorizontal: 3,
+    alignItems: 'center',
+    justifyContent: 'center'
+  },
+  attachBadgeText: {
+    color: '#ffffff',
+    fontSize: 10,
+    fontWeight: '800'
+  }
 })

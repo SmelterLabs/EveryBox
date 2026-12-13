@@ -1,13 +1,20 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'http'
 import { networkInterfaces, hostname } from 'os'
 import { createHash, randomBytes } from 'crypto'
+import { mkdir, readFile, rm, writeFile } from 'fs/promises'
+import { join } from 'path'
 import type { GlassmailDB } from '../db/database'
-import type { SecretStore } from '../security/secrets'
+import { getGoogleOAuthClientSecret, type SecretStore } from '../security/secrets'
 import type { SyncManager } from '../mail/sync-manager'
 import type { CalendarManager } from '../calendar/calendar-manager'
-import type { CreateCalendarEventPayload, Folder, SendEmailPayload } from '../../shared/types'
+import type { ComposerAttachment, CreateCalendarEventPayload, Folder, SendEmailPayload } from '../../shared/types'
 import { extractMeetingUrl, normalizeEventDescription } from '../calendar/calendar-utils'
 import { parseSendEmailPayload } from '../security/ipc-input'
+import { ATTACHMENT_CACHE_DIR, sanitizeAttachmentFilename } from '../security/attachments'
+import { getAuthorizedGoogleClient } from '../mail/gmail-oauth'
+import { fetchGmailAttachment } from '../mail/gmail-sync'
+import { fetchImapAttachment } from '../mail/imap-sync'
+import { saveOutlookComAttachment } from '../mail/outlook-com-sync'
 import {
   COMPANION_CLOCK_SLACK_MS,
   buildPairingLink,
@@ -22,7 +29,9 @@ const COMPANION_DEVICES_SECRET_KEY = 'companion:devices'
 const COMPANION_ENABLED_KV = 'companion_bridge_enabled'
 // Generated once; a phone remembers it so a different desktop cannot take over its accounts
 const COMPANION_DESKTOP_ID_KV = 'companion_desktop_id'
-const MAX_BODY_BYTES = 1_048_576 // 1 MiB
+// Up to 25 MiB raw attachments base64-encoded (~34 MiB) plus AEAD envelope overhead
+const MAX_BODY_BYTES = 38 * 1024 * 1024
+const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024
 // Requests that do not open (wrong key, replayed, garbage) allowed per source address per minute.
 // Failures never cancel the active pairing secret, so a stranger cannot stop a phone pairing.
 const MAX_FAILED_PER_MINUTE = 10
@@ -675,6 +684,9 @@ export class CompanionBridge {
                   listUnsubscribe: formatListUnsubscribe(m.unsubscribeUrl, m.unsubscribeMailto),
                   attachments: (m.attachments || []).map((a) => ({
                     id: a.id,
+                    remoteAttachmentId: a.remoteAttachmentId || a.id,
+                    remoteMessageId: m.remoteId,
+                    messageId: m.id,
                     filename: a.filename,
                     mimeType: a.mimeType || 'application/octet-stream',
                     contentType: a.mimeType || 'application/octet-stream',
@@ -897,9 +909,107 @@ export class CompanionBridge {
       return { status: 200, body: { ok: true } }
     }
 
+    if (path === '/attachment/download') {
+      const accountId = typeof body.accountId === 'string' ? body.accountId.trim() : ''
+      if (!accountId || !this.isSharedAccount(accountId)) {
+        return { status: 400, body: { ok: false, error: 'Unknown account' } }
+      }
+      const account = this.db.getAccount(accountId)
+      if (!account) {
+        return { status: 400, body: { ok: false, error: 'Unknown account' } }
+      }
+      const threadId = typeof body.threadId === 'string' ? body.threadId.trim() : ''
+      const messageId = typeof body.messageId === 'string' ? body.messageId.trim() : ''
+      const attachmentId = typeof body.attachmentId === 'string' ? body.attachmentId.trim() : ''
+      const reqRemoteMsgId = typeof body.remoteMessageId === 'string' ? body.remoteMessageId.trim() : ''
+      const reqRemoteAttId = typeof body.remoteAttachmentId === 'string' ? body.remoteAttachmentId.trim() : ''
+      const reqFilename = typeof body.filename === 'string' ? body.filename.trim() : ''
+
+      const detail = threadId ? this.db.getThreadDetail(threadId) : null
+      if (detail && detail.accountId !== accountId) {
+        return { status: 403, body: { ok: false, error: 'Thread does not belong to this account' } }
+      }
+      const targetMsg = detail?.messages.find(
+        (m) =>
+          (messageId && m.id === messageId) ||
+          (reqRemoteMsgId && m.remoteId === reqRemoteMsgId) ||
+          (attachmentId && (m.attachments || []).some((a) => a.id === attachmentId || a.remoteAttachmentId === attachmentId))
+      )
+      const targetAtt = targetMsg?.attachments?.find(
+        (a) =>
+          (attachmentId && (a.id === attachmentId || a.remoteAttachmentId === attachmentId)) ||
+          (reqRemoteAttId && (a.remoteAttachmentId === reqRemoteAttId || a.id === reqRemoteAttId)) ||
+          (reqFilename && a.filename === reqFilename)
+      )
+
+      const remoteMessageId = targetMsg?.remoteId || reqRemoteMsgId
+      const remoteAttachmentId = targetAtt?.remoteAttachmentId || reqRemoteAttId || targetAtt?.id
+      const filename = sanitizeAttachmentFilename(targetAtt?.filename || reqFilename || 'attachment')
+      const mimeType = targetAtt?.mimeType || 'application/octet-stream'
+
+      let buf: Buffer | null = null
+      if (targetAtt?.localPath) {
+        buf = await readFile(targetAtt.localPath).catch(() => null)
+      }
+      if (!buf) {
+        if (account.provider === 'gmail' && remoteMessageId && remoteAttachmentId) {
+          const settings = this.db.getSettings()
+          const auth = getAuthorizedGoogleClient(
+            account.id,
+            settings.googleOAuthClientId || '',
+            getGoogleOAuthClientSecret(settings, this.secrets),
+            this.secrets
+          )
+          if (!auth) {
+            return { status: 400, body: { ok: false, error: 'Gmail authorization missing on desktop.' } }
+          }
+          buf = await fetchGmailAttachment(auth, remoteMessageId, remoteAttachmentId)
+        } else if (account.provider === 'imap' && remoteMessageId) {
+          const uid = Number(remoteMessageId)
+          buf = await fetchImapAttachment(account, this.secrets, {
+            uid,
+            folderRole: targetMsg?.folderRole || detail?.folderRole || 'inbox',
+            folderName: targetMsg?.folderName || detail?.folderName,
+            filename: targetAtt?.filename || reqFilename || filename
+          })
+        } else if (account.provider === 'outlook-local' && remoteMessageId) {
+          const tempDir = join(ATTACHMENT_CACHE_DIR, `comp-dl-${randomBytes(8).toString('hex')}`)
+          await mkdir(tempDir, { recursive: true })
+          const tempFile = join(tempDir, filename)
+          try {
+            const res = await saveOutlookComAttachment(remoteMessageId, targetAtt?.filename || reqFilename || filename, tempFile)
+            if (res.ok) {
+              buf = await readFile(tempFile)
+            }
+          } finally {
+            await rm(tempDir, { recursive: true, force: true }).catch(() => undefined)
+          }
+        }
+      }
+
+      if (!buf || buf.length === 0) {
+        return { status: 404, body: { ok: false, error: 'Attachment bytes could not be retrieved.' } }
+      }
+      if (buf.length > MAX_ATTACHMENT_BYTES) {
+        return { status: 413, body: { ok: false, error: 'Attachment exceeds the 25 MB mobile transfer limit.' } }
+      }
+
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          filename,
+          mimeType,
+          size: buf.length,
+          contentBase64: buf.toString('base64')
+        }
+      }
+    }
+
     if (path === '/send') {
       // Checked like a message from the desktop window: every field must be plain text
-      const sent = parseSendEmailPayload(body)
+      const rawAttachments = Array.isArray(body.attachments) ? body.attachments : []
+      const sent = parseSendEmailPayload({ ...body, attachments: undefined })
       if (sent.to.length === 0 || !this.isSharedAccount(sent.accountId)) {
         return { status: 400, body: { ok: false, error: 'Missing recipients or unknown account' } }
       }
@@ -917,23 +1027,75 @@ export class CompanionBridge {
           ? sent.threadId
           : undefined
 
-      const escapedText = sent.bodyText.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
-      const payload: SendEmailPayload & { inReplyTo?: string; references?: string } = {
-        accountId: sent.accountId,
-        to: sent.to,
-        cc: sent.cc || [],
-        bcc: sent.bcc || [],
-        subject: sent.subject || '(No subject)',
-        bodyHtml: `<p>${escapedText.replace(/\n/g, '<br/>')}</p>`,
-        bodyText: sent.bodyText,
-        ...(replyToMessageId ? { replyToMessageId } : {}),
-        ...(inReplyTo ? { inReplyTo } : {}),
-        ...(references ? { references } : {}),
-        ...(threadId ? { threadId } : {})
+      const stagedAttachments: ComposerAttachment[] = []
+      const tempDir =
+        rawAttachments.length > 0
+          ? join(ATTACHMENT_CACHE_DIR, `comp-send-${randomBytes(8).toString('hex')}`)
+          : null
+
+      try {
+        if (tempDir && rawAttachments.length > 0) {
+          await mkdir(tempDir, { recursive: true })
+          let totalBytes = 0
+          for (let i = 0; i < rawAttachments.length; i++) {
+            const rawAtt = rawAttachments[i]
+            if (!rawAtt || typeof rawAtt !== 'object') {
+              return { status: 400, body: { ok: false, error: 'Invalid attachment entry' } }
+            }
+            const attObj = rawAtt as Record<string, unknown>
+            const contentBase64 = typeof attObj.contentBase64 === 'string' ? attObj.contentBase64 : ''
+            if (!contentBase64) {
+              return { status: 400, body: { ok: false, error: 'Attachment missing contentBase64' } }
+            }
+            const buf = Buffer.from(contentBase64, 'base64')
+            totalBytes += buf.length
+            if (totalBytes > MAX_ATTACHMENT_BYTES) {
+              return {
+                status: 400,
+                body: { ok: false, error: 'Total attachment size exceeds the 25 MB limit.' }
+              }
+            }
+            const safeName = sanitizeAttachmentFilename(
+              typeof attObj.filename === 'string' ? attObj.filename : `attachment-${i + 1}`
+            )
+            const localPath = join(tempDir, `${i}-${safeName}`)
+            await writeFile(localPath, buf)
+            stagedAttachments.push({
+              id: typeof attObj.id === 'string' && attObj.id ? attObj.id : `comp-att-${i}`,
+              filename: safeName,
+              mimeType:
+                typeof attObj.mimeType === 'string' && attObj.mimeType.trim()
+                  ? attObj.mimeType.trim()
+                  : 'application/octet-stream',
+              size: buf.length,
+              localPath
+            })
+          }
+        }
+
+        const escapedText = sent.bodyText.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+        const payload: SendEmailPayload & { inReplyTo?: string; references?: string } = {
+          accountId: sent.accountId,
+          to: sent.to,
+          cc: sent.cc || [],
+          bcc: sent.bcc || [],
+          subject: sent.subject || '(No subject)',
+          bodyHtml: `<p>${escapedText.replace(/\n/g, '<br/>')}</p>`,
+          bodyText: sent.bodyText,
+          ...(stagedAttachments.length > 0 ? { attachments: stagedAttachments } : {}),
+          ...(replyToMessageId ? { replyToMessageId } : {}),
+          ...(inReplyTo ? { inReplyTo } : {}),
+          ...(references ? { references } : {}),
+          ...(threadId ? { threadId } : {})
+        }
+        const result = await this.syncManager.sendEmail(payload)
+        this.broadcastDataUpdated()
+        return { status: result.ok ? 200 : 500, body: { ...result } }
+      } finally {
+        if (tempDir) {
+          await rm(tempDir, { recursive: true, force: true }).catch(() => undefined)
+        }
       }
-      const result = await this.syncManager.sendEmail(payload)
-      this.broadcastDataUpdated()
-      return { status: result.ok ? 200 : 500, body: { ...result } }
     }
 
     return { status: 404, body: { ok: false, error: 'Not found' } }
