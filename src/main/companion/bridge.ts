@@ -966,7 +966,8 @@ export class CompanionBridge {
         folderName: msg.folderName,
         filename: safeName
       })
-      const cacheDest = join(ATTACHMENT_CACHE_DIR, cacheKey, safeName)
+      // The folder is a hex digest and the sanitized name has no separators, so neither leaves the cache
+      const cacheDest = join(ATTACHMENT_CACHE_DIR, cacheKey, safeName) // nosemgrep: javascript.lang.security.audit.path-traversal.path-join-resolve-traversal.path-join-resolve-traversal
 
       let buf: Buffer | null = null
       const cachedOk = await stat(cacheDest).then(
