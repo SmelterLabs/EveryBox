@@ -285,7 +285,7 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
   // Ctrl+A / Cmd+A selects all visible emails when not typing or inside the reading pane
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (settingsOpen || composer.open || activeView !== 'mail' || activeMailbox === 'scheduled') return
+      if (settingsOpen || (composer.open && !composer.minimized) || activeView !== 'mail' || activeMailbox === 'scheduled') return
       const mod = isMac ? e.metaKey : e.ctrlKey
       if (!mod || e.altKey || e.shiftKey || e.key.toLowerCase() !== 'a') return
 
@@ -302,7 +302,7 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [settingsOpen, composer.open, activeView, activeMailbox, visibleThreadIds, setCheckedThreads])
+  }, [settingsOpen, composer.open, composer.minimized, activeView, activeMailbox, visibleThreadIds, setCheckedThreads])
 
   const categories: { id: InboxCategory; label: string; count?: number }[] = [
     { id: 'all', label: 'All' },

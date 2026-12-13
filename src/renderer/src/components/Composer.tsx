@@ -13,6 +13,7 @@ import {
   List,
   Maximize2,
   Minimize2,
+  Minus,
   Paperclip,
   RefreshCw,
   Send,
@@ -20,7 +21,7 @@ import {
   Trash2,
   X
 } from 'lucide-react'
-import { useAppStore } from '../store/useAppStore'
+import { registerComposerFlush, useAppStore } from '../store/useAppStore'
 import { EmailHtmlBody } from './EmailHtmlBody'
 import { sanitizeEmailHtml } from '../utils/sanitizeHtml'
 import {
@@ -459,6 +460,8 @@ export const Composer: React.FC = () => {
     settings,
     saveSettings,
     openComposer,
+    minimizeComposer,
+    restoreComposer,
     closeComposer,
     showToast,
     refreshAll,
@@ -479,11 +482,14 @@ export const Composer: React.FC = () => {
   const [bodyText, setBodyText] = useState(composer.body)
   const [attachments, setAttachments] = useState<ComposerAttachment[]>(composer.attachments || [])
   const [expanded, setExpanded] = useState(false)
+  const isMinimized = Boolean(composer.minimized)
+  const wasMinimizedRef = useRef(false)
 
   // Live autosave status
   const [saveStatus, setSaveStatus] = useState<'idle' | 'saving' | 'saved' | 'restored'>('idle')
   const hydratedRef = useRef(false)
   const autosaveTimerRef = useRef<number | null>(null)
+  const skipAutosaveRestoreKeyRef = useRef<string | null>(null)
 
   // Rich-text editor + To input ref + active formatting indicators + inline link popover
   const editorRef = useRef<HTMLDivElement | null>(null)
@@ -540,6 +546,10 @@ export const Composer: React.FC = () => {
     }
     hydratedRef.current = false
 
+    const skipAutosaveRestoreKey = skipAutosaveRestoreKeyRef.current
+    skipAutosaveRestoreKeyRef.current = null
+    const skipAutosaveRestore = skipAutosaveRestoreKey === autosaveKey
+
     const hasIncomingPayload = Boolean(
       composer.body.trim() ||
         composer.bodyHtml?.trim() ||
@@ -547,7 +557,7 @@ export const Composer: React.FC = () => {
         composer.draftRemoteId ||
         (composer.attachments && composer.attachments.length > 0)
     )
-    const saved = loadAutosave(autosaveKey)
+    const saved = skipAutosaveRestore ? null : loadAutosave(autosaveKey)
     const shouldRestoreAutosave = Boolean(
       saved &&
         !hasIncomingPayload &&
@@ -613,6 +623,7 @@ export const Composer: React.FC = () => {
     })
   }, [
     composer.open,
+    composer.sessionId,
     composer.mode,
     composer.to,
     composer.cc,
@@ -706,7 +717,7 @@ export const Composer: React.FC = () => {
 
   // Keep saved composer position clamped inside the viewport on open and window resize
   useEffect(() => {
-    if (!composer.open || !position || expanded) return
+    if (!composer.open || isMinimized || !position || expanded) return
     const clampCurrent = () => {
       const rect = dialogRef.current?.getBoundingClientRect()
       const w = rect?.width || (hasQuoted ? 780 : 720)
@@ -720,7 +731,22 @@ export const Composer: React.FC = () => {
     requestAnimationFrame(clampCurrent)
     window.addEventListener('resize', clampCurrent)
     return () => window.removeEventListener('resize', clampCurrent)
-  }, [composer.open, expanded, hasQuoted])
+  }, [composer.open, isMinimized, expanded, hasQuoted])
+
+  // Restore focus when returning from minimized state
+  useEffect(() => {
+    const wasMinimized = wasMinimizedRef.current
+    wasMinimizedRef.current = isMinimized
+    if (composer.open && wasMinimized && !isMinimized) {
+      requestAnimationFrame(() => {
+        if (toChips.length === 0 && !toInput.trim() && (composer.mode === 'new' || composer.mode === 'forward')) {
+          toInputRef.current?.focus()
+        } else {
+          editorRef.current?.focus()
+        }
+      })
+    }
+  }, [composer.open, isMinimized, composer.mode, toChips.length, toInput])
 
   const activeAccount = accounts.find((a) => a.id === accountId) || accounts[0]
 
@@ -754,6 +780,59 @@ export const Composer: React.FC = () => {
     attachments,
     quotedMessage: composer.quotedMessage
   })
+
+  // Flush current dirty draft to Drafts folder when switching away from a minimized draft
+  const flushDraftRef = useRef<() => { saved: boolean }>(() => ({ saved: false }))
+  flushDraftRef.current = () => {
+    skipAutosaveRestoreKeyRef.current = autosaveKey
+    if (autosaveTimerRef.current) {
+      window.clearTimeout(autosaveTimerRef.current)
+      autosaveTimerRef.current = null
+    }
+    if (!isDirty) return { saved: false }
+    const mergedTo = mergeRecipients(toChips, toInput)
+    const mergedCc = mergeRecipients(ccChips, ccInput)
+    const mergedBcc = mergeRecipients(bccChips, bccInput)
+    clearAutosave(autosaveKey)
+    void window.glassmail
+      .saveDraft({
+        accountId: activeAccount?.id || accountId,
+        to: mergedTo,
+        cc: mergedCc,
+        bcc: mergedBcc,
+        subject: subject || '(No subject)',
+        bodyHtml: buildHtml(),
+        bodyText: buildPlainText(),
+        replyToMessageId: composer.replyToMessageId,
+        threadId: composer.replyToThreadId,
+        attachments
+      })
+      .then((res) => {
+        if (res.ok) void refreshAll()
+      })
+    return { saved: true }
+  }
+
+  useEffect(() => {
+    if (!composer.open) {
+      registerComposerFlush(null)
+      return
+    }
+    registerComposerFlush(() => flushDraftRef.current())
+    return () => registerComposerFlush(null)
+  }, [composer.open])
+
+  const handleMinimize = () => {
+    setShowAccountMenu(false)
+    setShowSnippets(false)
+    setShowSchedule(false)
+    setShowLinkPopover(false)
+    minimizeComposer()
+  }
+
+  const handleRestore = () => {
+    restoreComposer()
+  }
 
   // Safe close (Backdrop / X / Esc): auto-saves dirty draft so text is NEVER lost
   const handleSafeClose = async () => {
@@ -905,7 +984,7 @@ export const Composer: React.FC = () => {
   const sendShortcut = getEffectiveShortcut('send', settings?.shortcuts)
 
   useEffect(() => {
-    if (!composer.open) return
+    if (!composer.open || isMinimized) return
     const onKey = (e: KeyboardEvent) => {
       if (e.altKey && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
         e.preventDefault()
@@ -932,6 +1011,7 @@ export const Composer: React.FC = () => {
     return () => window.removeEventListener('keydown', onKey)
   }, [
     composer.open,
+    isMinimized,
     sendShortcut,
     accountId,
     toChips,
@@ -1257,15 +1337,42 @@ export const Composer: React.FC = () => {
   const useCustomSize = Boolean(size && !expanded)
   const clampedSize = useCustomSize && size ? clampComposerSize(size) : null
   const isInteracting = isDragging || isResizing
+  const minimizedRecipients = mergeRecipients(toChips, toInput)
+  const minimizedTitle = subject.trim() || (composer.mode === 'new' ? 'New message' : modeLabel)
+  const minimizedSubtitle = (() => {
+    const parts: string[] = []
+    if (minimizedRecipients.length > 0) {
+      parts.push(
+        minimizedRecipients.length > 1
+          ? `To: ${minimizedRecipients[0]} +${minimizedRecipients.length - 1}`
+          : `To: ${minimizedRecipients[0]}`
+      )
+    }
+    if (attachments.length > 0) {
+      parts.push(attachments.length === 1 ? '1 attachment' : `${attachments.length} attachments`)
+    }
+    if (parts.length === 0) {
+      parts.push('Draft')
+    }
+    return parts.join(' · ')
+  })()
+  const minimizedBottomClass = settings?.uiTheme === 'outlook-classic' ? 'bottom-9' : 'bottom-4'
 
   return (
-    <div
-      className={`fixed inset-0 z-50 bg-black/14 ${useCustomPos ? '' : 'flex items-center justify-center p-5'}`}
-      onClick={() => {
-        if (didDragRef.current) return
-        void handleSafeClose()
-      }}
-    >
+    <>
+      <div
+        data-testid="composer-backdrop"
+        aria-hidden={isMinimized || undefined}
+        className={
+          isMinimized
+            ? 'hidden'
+            : `fixed inset-0 z-50 bg-black/14 ${useCustomPos ? '' : 'flex items-center justify-center p-5'}`
+        }
+        onClick={() => {
+          if (didDragRef.current) return
+          void handleSafeClose()
+        }}
+      >
       <div
         ref={dialogRef}
         role="dialog"
@@ -1453,6 +1560,16 @@ export const Composer: React.FC = () => {
                 <span>{isAlwaysAutoDraft ? 'Auto-draft on' : 'Auto-draft'}</span>
               </button>
             )}
+            <button
+              type="button"
+              onClick={handleMinimize}
+              className="rounded-lg p-1.5 transition hover:bg-[var(--bg-hover)]"
+              style={{ color: 'var(--text-secondary)' }}
+              title="Minimize draft"
+              aria-label="Minimize composer"
+            >
+              <Minus size={14} />
+            </button>
             <button
               type="button"
               onClick={() => setExpanded((v) => !v)}
@@ -2148,5 +2265,78 @@ export const Composer: React.FC = () => {
         )}
       </div>
     </div>
+
+      {isMinimized && (
+        <div
+          data-testid="composer-minimized-bar"
+          role="region"
+          aria-label={`Minimized draft: ${minimizedTitle}`}
+          className={`fixed right-5 ${minimizedBottomClass} z-40 flex w-[320px] max-w-[calc(100vw-2.5rem)] flex-col overflow-hidden rounded-xl border shadow-2xl`}
+          style={{
+            background: 'var(--bg-elevated)',
+            borderColor: 'var(--border-strong)',
+            boxShadow: '0 14px 36px -8px rgba(0, 0, 0, 0.30), 0 4px 12px rgba(0, 0, 0, 0.14)'
+          }}
+        >
+          <div className="h-[3px] w-full shrink-0" style={{ background: accColor }} />
+          <div
+            className="flex items-center gap-2 px-3 py-2"
+            style={{
+              background: `linear-gradient(90deg, color-mix(in srgb, ${accColor} 10%, var(--bg-elevated)) 0%, var(--bg-elevated) 60%)`
+            }}
+          >
+            <button
+              type="button"
+              onClick={handleRestore}
+              className="flex min-w-0 flex-1 items-center gap-2.5 rounded-lg py-0.5 text-left transition hover:opacity-90"
+              title={`Restore draft: ${minimizedTitle}`}
+              aria-label={`Restore draft: ${minimizedTitle}`}
+            >
+              <span
+                className="h-2.5 w-2.5 shrink-0 rounded-full"
+                style={{ background: accColor }}
+                aria-hidden="true"
+              />
+              <div className="min-w-0 flex-1">
+                <div
+                  className="truncate text-[13px] font-semibold leading-tight"
+                  style={{ color: 'var(--text-primary)' }}
+                >
+                  {minimizedTitle}
+                </div>
+                <div
+                  className="mt-0.5 truncate text-[11px] leading-tight"
+                  style={{ color: 'var(--text-muted)' }}
+                >
+                  {minimizedSubtitle}
+                </div>
+              </div>
+            </button>
+            <div className="flex shrink-0 items-center gap-0.5">
+              <button
+                type="button"
+                onClick={handleRestore}
+                className="rounded-lg p-1.5 transition hover:bg-[var(--bg-hover)]"
+                style={{ color: 'var(--text-secondary)' }}
+                title="Restore draft"
+                aria-label="Restore draft"
+              >
+                <Maximize2 size={13} />
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleSafeClose()}
+                className="rounded-lg p-1.5 transition hover:bg-[var(--bg-hover)]"
+                style={{ color: 'var(--text-secondary)' }}
+                title={isDirty ? 'Save draft & close' : 'Close draft'}
+                aria-label="Close minimized draft"
+              >
+                <X size={14} />
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </>
   )
 }

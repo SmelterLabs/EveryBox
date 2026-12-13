@@ -47,6 +47,7 @@ export const App: React.FC = () => {
     shortcutHelpOpen,
     moveToPopover,
     confirmDialog,
+    composer,
     toast,
     activeHabitToast,
     updateStatus,
@@ -432,6 +433,13 @@ export const App: React.FC = () => {
   ])
 
   const uiTheme = settings?.uiTheme || 'everybox'
+  const composerMinimized = Boolean(composer.open && composer.minimized)
+  const toastBottomClass = uiTheme === 'outlook-classic' ? 'bottom-9' : 'bottom-5'
+  const habitToastBottomClass = composerMinimized
+    ? uiTheme === 'outlook-classic'
+      ? 'bottom-[100px]'
+      : 'bottom-[80px]'
+    : toastBottomClass
   const scopedSearchAccount = searchScopeAccountId
     ? accounts.find((a) => a.id === searchScopeAccountId) || null
     : null
@@ -452,7 +460,7 @@ export const App: React.FC = () => {
         <div
           role="status"
           aria-live="polite"
-          className="fixed bottom-5 left-5 z-50 flex items-center gap-3.5 rounded-xl border px-4 py-2.5 text-[13.5px] font-medium shadow-xl backdrop-blur-md"
+          className={`fixed ${toastBottomClass} left-5 z-50 flex items-center gap-3.5 rounded-xl border px-4 py-2.5 text-[13.5px] font-medium shadow-xl backdrop-blur-md`}
           style={{
             background: 'color-mix(in srgb, var(--bg-elevated) 92%, transparent)',
             borderColor: 'var(--border-strong)'
@@ -518,7 +526,7 @@ export const App: React.FC = () => {
           aria-live="polite"
           onMouseEnter={() => setHabitToastHovered(true)}
           onMouseLeave={() => setHabitToastHovered(false)}
-          className="fixed bottom-5 right-5 z-50 flex max-w-[580px] flex-col items-end gap-2"
+          className={`fixed ${habitToastBottomClass} right-5 z-50 flex max-w-[580px] flex-col items-end gap-2`}
         >
           {habitToastPreviewOpen && (
             <div

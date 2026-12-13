@@ -53,6 +53,8 @@ export interface QuotedMessageContext {
 
 export interface ComposerState {
   open: boolean
+  minimized?: boolean
+  sessionId?: number
   mode: 'new' | 'reply' | 'replyAll' | 'forward'
   accountId: string
   to: string
@@ -294,6 +296,8 @@ interface AppState {
   openSettings: (tab?: AppState['settingsInitialTab']) => void
   closeSettings: () => void
   openComposer: (partial?: Partial<ComposerState>) => void
+  minimizeComposer: () => void
+  restoreComposer: () => void
   closeComposer: () => void
   showToast: (
     message: string,
@@ -319,6 +323,63 @@ let toastTimer: number | null = null
 let refreshAllInFlight: Promise<void> | null = null
 let refreshAllPending = false
 const pendingRemovedThreadIds = new Set<string>()
+
+type ActiveComposerFlushFn = () => { saved: boolean }
+let activeComposerFlush: ActiveComposerFlushFn | null = null
+let nextComposerSessionId = 1
+
+export function registerComposerFlush(fn: ActiveComposerFlushFn | null): void {
+  activeComposerFlush = fn
+}
+
+export function isSameComposerDraft(
+  current: ComposerState,
+  incoming?: Partial<ComposerState>
+): boolean {
+  if (!current.open) return false
+  const incomingMode = incoming?.mode || 'new'
+  if (current.draftThreadId && incoming?.draftThreadId) {
+    return current.draftThreadId === incoming.draftThreadId
+  }
+  if (current.draftRemoteId && incoming?.draftRemoteId) {
+    return current.draftRemoteId === incoming.draftRemoteId
+  }
+  if (current.replyToThreadId && incoming?.replyToThreadId) {
+    const hasIncomingReplyPayload = Boolean(
+      incoming?.body?.trim() ||
+        incoming?.bodyHtml?.trim() ||
+        (incoming?.attachments && incoming.attachments.length > 0)
+    )
+    if (hasIncomingReplyPayload) return false
+    return current.replyToThreadId === incoming.replyToThreadId && current.mode === incomingMode
+  }
+  if (
+    current.mode === 'new' &&
+    !current.draftThreadId &&
+    !current.draftRemoteId &&
+    !current.replyToThreadId &&
+    incomingMode === 'new' &&
+    !incoming?.draftThreadId &&
+    !incoming?.draftRemoteId &&
+    !incoming?.replyToThreadId
+  ) {
+    const hasIncomingPayload = Boolean(
+      incoming?.to?.trim() ||
+        incoming?.cc?.trim() ||
+        incoming?.bcc?.trim() ||
+        incoming?.subject?.trim() ||
+        incoming?.body?.trim() ||
+        incoming?.bodyHtml?.trim() ||
+        (incoming?.attachments && incoming.attachments.length > 0)
+    )
+    if (hasIncomingPayload) return false
+    if (incoming?.accountId && current.accountId && incoming.accountId !== current.accountId) {
+      return false
+    }
+    return true
+  }
+  return false
+}
 
 const SIDEBAR_TREE_STORAGE_KEY = 'everybox_sidebar_tree_v1'
 const RECENT_MOVED_FOLDERS_STORAGE_KEY = 'everybox_recent_moved_folders_v1'
@@ -454,6 +515,8 @@ export const useAppStore = create<AppState>((set, get) => ({
   settingsInitialTab: 'accounts',
   composer: {
     open: false,
+    minimized: false,
+    sessionId: 0,
     mode: 'new',
     accountId: '',
     to: '',
@@ -1608,12 +1671,27 @@ export const useAppStore = create<AppState>((set, get) => ({
   closeSettings: () => set({ settingsOpen: false }),
 
   openComposer: (partial) => {
+    const current = get().composer
+    if (current.open && current.minimized) {
+      if (isSameComposerDraft(current, partial)) {
+        set((s) => ({
+          composer: { ...s.composer, minimized: false }
+        }))
+        return
+      }
+      const flushed = activeComposerFlush?.()
+      if (flushed?.saved) {
+        get().showToast('Minimized draft saved to Drafts', undefined, 3500)
+      }
+    }
     const accounts = get().accounts
     const activeIds = get().activeAccountIds
     const defaultAccId = partial?.accountId || (activeIds.length === 1 ? activeIds[0] : accounts[0]?.id || '')
     set({
       composer: {
         open: true,
+        minimized: false,
+        sessionId: nextComposerSessionId++,
         mode: partial?.mode || 'new',
         accountId: defaultAccId,
         to: partial?.to || '',
@@ -1632,9 +1710,19 @@ export const useAppStore = create<AppState>((set, get) => ({
     })
   },
 
+  minimizeComposer: () =>
+    set((s) => ({
+      composer: s.composer.open ? { ...s.composer, minimized: true } : s.composer
+    })),
+
+  restoreComposer: () =>
+    set((s) => ({
+      composer: s.composer.open ? { ...s.composer, minimized: false } : s.composer
+    })),
+
   closeComposer: () =>
     set((s) => ({
-      composer: { ...s.composer, open: false }
+      composer: { ...s.composer, open: false, minimized: false }
     })),
 
   pushUndo: (item) => {
