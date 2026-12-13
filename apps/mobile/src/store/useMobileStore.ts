@@ -76,6 +76,7 @@ import {
   DEFAULT_AI_CONFIG,
   type MobileAiConfig
 } from '../ai/mobileAi'
+import type { StagedOutboundAttachment } from '../sync/attachmentCache'
 import {
   checkMail,
   flushAccountQueue,
@@ -146,6 +147,7 @@ export interface SendComposedEmailInput {
   bcc?: string | string[]
   sendAfter?: number
   draftId?: string
+  attachments?: StagedOutboundAttachment[]
 }
 
 function parseRecipientList(input?: string | string[]): string[] | undefined {
@@ -1466,7 +1468,8 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
     cc,
     bcc,
     sendAfter,
-    draftId
+    draftId,
+    attachments
   }) => {
     const label = scheduledLabel
       ? `Scheduled for ${scheduledLabel}`
@@ -1494,7 +1497,8 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
         inReplyTo,
         references,
         threadId: gmailThreadId ? `${accountId}::${gmailThreadId}` : undefined,
-        sendAfter
+        sendAfter,
+        ...(attachments && attachments.length > 0 ? { attachments } : {})
       })
       if (!isScheduled) {
         flushQueueWithErrorToast(accountId)

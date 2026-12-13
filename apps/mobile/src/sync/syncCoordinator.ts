@@ -43,6 +43,11 @@ import {
   syncCompanionAccount
 } from './companionClient'
 import {
+  cleanupStagedAttachments,
+  readStagedAttachmentBase64,
+  type StagedOutboundAttachment
+} from './attachmentCache'
+import {
   applyGmailMutation,
   applyGmailThreadMutation,
   sendGmailMessage,
@@ -156,12 +161,21 @@ async function drainOfflineQueue(account: StoredAccount): Promise<{ flushed: num
           references?: string
           threadId?: string
           gmailThreadId?: string
+          attachments?: StagedOutboundAttachment[]
         }
         const rawThreadId = payload.gmailThreadId || payload.threadId || ''
         const sep = rawThreadId.indexOf('::')
         const remoteThreadId = sep >= 0 ? rawThreadId.slice(sep + 2) : rawThreadId || undefined
+        const stagedAttachments = Array.isArray(payload.attachments) ? payload.attachments : []
 
         if (account.provider === 'gmail') {
+          const encoded = await Promise.all(
+            stagedAttachments.map(async (att) => ({
+              filename: att.filename,
+              mimeType: att.mimeType || 'application/octet-stream',
+              contentBase64: await readStagedAttachmentBase64(att.localUri)
+            }))
+          )
           await sendGmailMessage(account.id, {
             fromEmail: account.email,
             to: payload.to,
@@ -171,9 +185,18 @@ async function drainOfflineQueue(account: StoredAccount): Promise<{ flushed: num
             bodyText: payload.bodyText,
             inReplyTo: payload.inReplyTo,
             references: payload.references,
-            threadId: remoteThreadId
+            threadId: remoteThreadId,
+            ...(encoded.length > 0 ? { attachments: encoded } : {})
           })
         } else if (account.provider === 'microsoft') {
+          const encoded = await Promise.all(
+            stagedAttachments.map(async (att) => ({
+              filename: att.filename,
+              mimeType: att.mimeType || 'application/octet-stream',
+              size: att.size,
+              contentBase64: await readStagedAttachmentBase64(att.localUri)
+            }))
+          )
           await sendMicrosoftMessage(account.id, {
             to: payload.to,
             cc: payload.cc,
@@ -181,12 +204,21 @@ async function drainOfflineQueue(account: StoredAccount): Promise<{ flushed: num
             subject: payload.subject,
             bodyText: payload.bodyText,
             inReplyTo: payload.inReplyTo,
-            references: payload.references
+            references: payload.references,
+            ...(encoded.length > 0 ? { attachments: encoded } : {})
           })
         } else if (account.provider === 'companion') {
           if (!account.imapHost || !account.username) {
             throw new Error('Companion desktop connection is not configured.')
           }
+          const encoded = await Promise.all(
+            stagedAttachments.map(async (att) => ({
+              filename: att.filename,
+              mimeType: att.mimeType || 'application/octet-stream',
+              size: att.size,
+              contentBase64: await readStagedAttachmentBase64(att.localUri)
+            }))
+          )
           await sendCompanionMessage({
             mobileAccountId: account.id,
             baseUrl: account.imapHost,
@@ -198,7 +230,8 @@ async function drainOfflineQueue(account: StoredAccount): Promise<{ flushed: num
             bodyText: payload.bodyText,
             inReplyTo: payload.inReplyTo,
             references: payload.references,
-            threadId: remoteThreadId
+            threadId: remoteThreadId,
+            ...(encoded.length > 0 ? { attachments: encoded } : {})
           })
         } else {
           await sendImapMessage(buildNativeConfig(account), {
@@ -210,10 +243,20 @@ async function drainOfflineQueue(account: StoredAccount): Promise<{ flushed: num
             bodyText: payload.bodyText,
             inReplyTo: payload.inReplyTo,
             references: payload.references,
-            sentFolderPath: specialFolders.sent
+            sentFolderPath: specialFolders.sent,
+            ...(stagedAttachments.length > 0
+              ? {
+                  attachments: stagedAttachments.map((att) => ({
+                    localPath: att.localPath,
+                    filename: att.filename,
+                    mimeType: att.mimeType || 'application/octet-stream'
+                  }))
+                }
+              : {})
           })
         }
         markQueueItemComplete(item.id)
+        await cleanupStagedAttachments(stagedAttachments)
         flushed += 1
       } else {
         const mutAction = item.action
@@ -312,6 +355,14 @@ async function drainOfflineQueue(account: StoredAccount): Promise<{ flushed: num
       errors.push(msg)
       if (isPermanentQueueError(err, msg)) {
         markQueueItemFailedPermanently(item.id, msg)
+        if (item.action === 'send') {
+          try {
+            const p = JSON.parse(item.payloadJson) as { attachments?: StagedOutboundAttachment[] }
+            await cleanupStagedAttachments(p.attachments)
+          } catch {
+            // Ignore malformed JSON on cleanup
+          }
+        }
       } else {
         markQueueItemRetry(item.id, item.attempts, msg)
       }

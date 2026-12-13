@@ -58,8 +58,19 @@ export interface MobileThreadItem {
     isRead?: boolean
     isStarred?: boolean
     listUnsubscribe?: string
+    remoteId?: string
+    remoteUid?: number
+    remoteFolder?: string
     attachment?: { filename: string; sizeLabel: string }
-    attachments?: Array<{ id?: string; filename: string; sizeLabel: string; mimeType?: string }>
+    attachments?: Array<{
+      id?: string
+      partId?: string
+      remoteAttachmentId?: string
+      filename: string
+      size?: number
+      sizeLabel: string
+      mimeType?: string
+    }>
   }>
 }
 

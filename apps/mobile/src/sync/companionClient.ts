@@ -37,7 +37,8 @@ async function callBridge(
   secret: string,
   deviceId: string | undefined,
   path: string,
-  body: Record<string, unknown>
+  body: Record<string, unknown>,
+  timeoutMs = 15_000
 ): Promise<Record<string, unknown>> {
   // Addresses were checked when the pairing link was read; only that list is ever stored
   const urls = rawUrls.split(',').filter(Boolean)
@@ -56,7 +57,7 @@ async function callBridge(
     const base = ordered[i]
     const envelope = sealCompanionRequest(secret, deviceId, path, body, Date.now(), getRandomBytes)
     const controller = new AbortController()
-    const timer = setTimeout(() => controller.abort(), i === ordered.length - 1 ? 15_000 : 2_500)
+    const timer = setTimeout(() => controller.abort(), i === ordered.length - 1 ? timeoutMs : 2_500)
     const raw = await fetch(`${base}/api/companion`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -281,6 +282,7 @@ export async function syncCompanionAccount(opts: {
         listUnsubscribe?: string | null
         attachments?: Array<{
           id?: string
+          remoteAttachmentId?: string
           filename: string
           contentType?: string
           mimeType?: string
@@ -348,6 +350,7 @@ export async function syncCompanionAccount(opts: {
         isSelf: Boolean(m.isSelf) || (m.fromEmail || '').toLowerCase() === opts.accountEmail.toLowerCase(),
         attachments: (m.attachments || []).map((a) => ({
           id: a.id,
+          remoteAttachmentId: a.remoteAttachmentId,
           filename: a.filename,
           contentType: a.contentType || a.mimeType || 'application/octet-stream',
           mimeType: a.mimeType || a.contentType || 'application/octet-stream',
@@ -416,6 +419,44 @@ export async function applyCompanionMutation(opts: {
 
 export const mutateCompanionThread = applyCompanionMutation
 
+export async function downloadCompanionAttachment(opts: {
+  mobileAccountId: string
+  baseUrl: string
+  desktopAccountId: string
+  desktopThreadId: string
+  messageId?: string
+  attachmentId?: string
+  remoteAttachmentId?: string
+  filename: string
+}): Promise<{ contentBase64: string; size: number; mimeType?: string; filename?: string }> {
+  const creds = await loadCredentials(opts.mobileAccountId)
+  const data = await callBridge(
+    opts.baseUrl,
+    creds.key,
+    creds.deviceId,
+    '/attachment',
+    {
+      accountId: opts.desktopAccountId,
+      threadId: opts.desktopThreadId,
+      ...(opts.messageId ? { messageId: opts.messageId } : {}),
+      ...(opts.attachmentId ? { attachmentId: opts.attachmentId } : {}),
+      ...(opts.remoteAttachmentId ? { remoteAttachmentId: opts.remoteAttachmentId } : {}),
+      filename: opts.filename
+    },
+    60_000
+  )
+  const contentBase64 = typeof data.contentBase64 === 'string' ? data.contentBase64 : ''
+  if (!contentBase64) {
+    throw new Error('EveryBox Desktop returned an empty attachment.')
+  }
+  return {
+    contentBase64,
+    size: typeof data.size === 'number' ? data.size : Math.floor((contentBase64.replace(/=+$/, '').length * 3) / 4),
+    mimeType: typeof data.mimeType === 'string' ? data.mimeType : undefined,
+    filename: typeof data.filename === 'string' ? data.filename : opts.filename
+  }
+}
+
 export async function sendCompanionMessage(opts: {
   mobileAccountId: string
   baseUrl: string
@@ -428,19 +469,34 @@ export async function sendCompanionMessage(opts: {
   inReplyTo?: string
   references?: string
   threadId?: string
+  attachments?: Array<{
+    filename: string
+    mimeType: string
+    size: number
+    contentBase64: string
+  }>
 }): Promise<void> {
   const creds = await loadCredentials(opts.mobileAccountId)
-  await callBridge(opts.baseUrl, creds.key, creds.deviceId, '/send', {
-    accountId: opts.desktopAccountId,
-    to: opts.to,
-    cc: opts.cc,
-    bcc: opts.bcc,
-    subject: opts.subject,
-    bodyText: opts.bodyText,
-    inReplyTo: opts.inReplyTo,
-    references: opts.references,
-    threadId: opts.threadId
-  })
+  const hasAttachments = Boolean(opts.attachments && opts.attachments.length > 0)
+  await callBridge(
+    opts.baseUrl,
+    creds.key,
+    creds.deviceId,
+    '/send',
+    {
+      accountId: opts.desktopAccountId,
+      to: opts.to,
+      cc: opts.cc,
+      bcc: opts.bcc,
+      subject: opts.subject,
+      bodyText: opts.bodyText,
+      inReplyTo: opts.inReplyTo,
+      references: opts.references,
+      threadId: opts.threadId,
+      ...(hasAttachments ? { attachments: opts.attachments } : {})
+    },
+    hasAttachments ? 60_000 : 15_000
+  )
 }
 
 export async function createCompanionCalendarEvent(

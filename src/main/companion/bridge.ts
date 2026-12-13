@@ -1,13 +1,21 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'http'
-import { networkInterfaces, hostname } from 'os'
-import { createHash, randomBytes } from 'crypto'
+import { networkInterfaces, hostname, tmpdir } from 'os'
+import { createHash, randomBytes, randomUUID } from 'crypto'
+import { mkdir, readFile, rm, stat, writeFile } from 'fs/promises'
+import { dirname, join } from 'path'
 import type { GlassmailDB } from '../db/database'
 import type { SecretStore } from '../security/secrets'
+import { getGoogleOAuthClientSecret } from '../security/secrets'
 import type { SyncManager } from '../mail/sync-manager'
 import type { CalendarManager } from '../calendar/calendar-manager'
-import type { CreateCalendarEventPayload, Folder, SendEmailPayload } from '../../shared/types'
+import type { ComposerAttachment, CreateCalendarEventPayload, Folder, SendEmailPayload } from '../../shared/types'
 import { extractMeetingUrl, normalizeEventDescription } from '../calendar/calendar-utils'
 import { parseSendEmailPayload } from '../security/ipc-input'
+import { ATTACHMENT_CACHE_DIR, attachmentCacheKey, sanitizeAttachmentFilename } from '../security/attachments'
+import { getAuthorizedGoogleClient } from '../mail/gmail-oauth'
+import { fetchGmailAttachment } from '../mail/gmail-sync'
+import { fetchImapAttachment } from '../mail/imap-sync'
+import { saveOutlookComAttachment } from '../mail/outlook-com-sync'
 import {
   COMPANION_CLOCK_SLACK_MS,
   buildPairingLink,
@@ -22,7 +30,8 @@ const COMPANION_DEVICES_SECRET_KEY = 'companion:devices'
 const COMPANION_ENABLED_KV = 'companion_bridge_enabled'
 // Generated once; a phone remembers it so a different desktop cannot take over its accounts
 const COMPANION_DESKTOP_ID_KV = 'companion_desktop_id'
-const MAX_BODY_BYTES = 1_048_576 // 1 MiB
+const MAX_BODY_BYTES = 45 * 1024 * 1024 // 45 MiB (accommodates 25 MB attachments + base64 + AEAD overhead)
+const MAX_COMPANION_ATTACHMENT_BYTES = 25 * 1024 * 1024 // 25 MB limit
 // Requests that do not open (wrong key, replayed, garbage) allowed per source address per minute.
 // Failures never cancel the active pairing secret, so a stranger cannot stop a phone pairing.
 const MAX_FAILED_PER_MINUTE = 10
@@ -675,6 +684,7 @@ export class CompanionBridge {
                   listUnsubscribe: formatListUnsubscribe(m.unsubscribeUrl, m.unsubscribeMailto),
                   attachments: (m.attachments || []).map((a) => ({
                     id: a.id,
+                    remoteAttachmentId: a.remoteAttachmentId,
                     filename: a.filename,
                     mimeType: a.mimeType || 'application/octet-stream',
                     contentType: a.mimeType || 'application/octet-stream',
@@ -897,9 +907,133 @@ export class CompanionBridge {
       return { status: 200, body: { ok: true } }
     }
 
+    if (path === '/attachment') {
+      const accountId = typeof body.accountId === 'string' ? body.accountId.trim() : ''
+      const threadId = typeof body.threadId === 'string' ? body.threadId.trim() : ''
+      const messageId = typeof body.messageId === 'string' ? body.messageId.trim() : ''
+      const attachmentId = typeof body.attachmentId === 'string' ? body.attachmentId.trim() : ''
+      const remoteAttachmentId =
+        typeof body.remoteAttachmentId === 'string' ? body.remoteAttachmentId.trim() : ''
+      const filename = typeof body.filename === 'string' ? body.filename.trim() : ''
+
+      if (!accountId || !this.isSharedAccount(accountId)) {
+        return { status: 400, body: { ok: false, error: 'Unknown account' } }
+      }
+      const account = this.db.getAccount(accountId)
+      if (!account) {
+        return { status: 400, body: { ok: false, error: 'Unknown account' } }
+      }
+      if (!threadId) {
+        return { status: 400, body: { ok: false, error: 'Missing threadId' } }
+      }
+      const detail = this.db.getThreadDetail(threadId, { includeDuplicates: true })
+      if (!detail || detail.accountId !== accountId) {
+        return { status: 404, body: { ok: false, error: 'Thread not found' } }
+      }
+
+      const msg =
+        (messageId
+          ? detail.messages.find((m) => m.id === messageId || m.remoteId === messageId)
+          : undefined) ||
+        detail.messages.find((m) =>
+          (m.attachments || []).some(
+            (a) =>
+              (attachmentId && a.id === attachmentId) ||
+              (remoteAttachmentId && a.remoteAttachmentId === remoteAttachmentId) ||
+              (filename && a.filename === filename)
+          )
+        )
+      if (!msg) {
+        return { status: 404, body: { ok: false, error: 'Message not found' } }
+      }
+
+      const att = (msg.attachments || []).find(
+        (a) =>
+          (attachmentId && a.id === attachmentId) ||
+          (remoteAttachmentId && a.remoteAttachmentId === remoteAttachmentId) ||
+          (filename && a.filename === filename)
+      )
+      if (!att) {
+        return { status: 404, body: { ok: false, error: 'Attachment not found' } }
+      }
+
+      const safeName = sanitizeAttachmentFilename(att.filename)
+      const cacheKey = attachmentCacheKey({
+        accountId: account.id,
+        remoteMessageId: msg.remoteId,
+        remoteAttachmentId: att.remoteAttachmentId || att.id,
+        folderRole: msg.folderRole,
+        folderName: msg.folderName,
+        filename: safeName
+      })
+      const cacheDest = join(ATTACHMENT_CACHE_DIR, cacheKey, safeName)
+
+      let buf: Buffer | null = null
+      const cachedOk = await stat(cacheDest).then(
+        (info) => info.size > 0,
+        () => false
+      )
+      if (cachedOk) {
+        buf = await readFile(cacheDest)
+      } else {
+        await mkdir(dirname(cacheDest), { recursive: true })
+        if (account.provider === 'gmail' && msg.remoteId && (att.remoteAttachmentId || remoteAttachmentId)) {
+          const settings = this.db.getSettings()
+          const auth = getAuthorizedGoogleClient(
+            account.id,
+            settings.googleOAuthClientId || '',
+            getGoogleOAuthClientSecret(settings, this.secrets),
+            this.secrets
+          )
+          if (!auth) {
+            return { status: 500, body: { ok: false, error: 'Gmail authorization missing on desktop.' } }
+          }
+          buf = await fetchGmailAttachment(auth, msg.remoteId, att.remoteAttachmentId || remoteAttachmentId)
+          if (buf.length > 0) await writeFile(cacheDest, buf)
+        } else if (account.provider === 'imap' && msg.remoteId) {
+          const uid = Number(msg.remoteId)
+          buf = await fetchImapAttachment(account, this.secrets, {
+            uid,
+            folderRole: msg.folderRole || 'inbox',
+            folderName: msg.folderName,
+            filename: att.filename
+          })
+          if (buf && buf.length > 0) await writeFile(cacheDest, buf)
+        } else if (account.provider === 'outlook-local' && msg.remoteId) {
+          const res = await saveOutlookComAttachment(msg.remoteId, att.filename, cacheDest)
+          if (!res.ok) {
+            return { status: 500, body: { ok: false, error: res.error || 'Could not export attachment from Outlook.' } }
+          }
+          buf = await readFile(cacheDest)
+        } else {
+          return { status: 400, body: { ok: false, error: 'Attachment could not be resolved for this account.' } }
+        }
+      }
+
+      if (!buf || buf.length === 0) {
+        return { status: 404, body: { ok: false, error: 'Attachment content is empty.' } }
+      }
+      if (buf.length > MAX_COMPANION_ATTACHMENT_BYTES) {
+        return { status: 413, body: { ok: false, error: 'Attachment exceeds 25 MB companion transfer limit.' } }
+      }
+
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          filename: att.filename,
+          mimeType: att.mimeType || 'application/octet-stream',
+          size: buf.length,
+          contentBase64: buf.toString('base64')
+        }
+      }
+    }
+
     if (path === '/send') {
-      // Checked like a message from the desktop window: every field must be plain text
-      const sent = parseSendEmailPayload(body)
+      // Checked like a message from the desktop window: every field must be plain text.
+      // Companion attachments carry base64 bytes and are validated and staged into a temp dir below.
+      const rawAttachments = Array.isArray(body.attachments) ? body.attachments : []
+      const sent = parseSendEmailPayload({ ...body, attachments: undefined })
       if (sent.to.length === 0 || !this.isSharedAccount(sent.accountId)) {
         return { status: 400, body: { ok: false, error: 'Missing recipients or unknown account' } }
       }
@@ -917,23 +1051,70 @@ export class CompanionBridge {
           ? sent.threadId
           : undefined
 
-      const escapedText = sent.bodyText.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
-      const payload: SendEmailPayload & { inReplyTo?: string; references?: string } = {
-        accountId: sent.accountId,
-        to: sent.to,
-        cc: sent.cc || [],
-        bcc: sent.bcc || [],
-        subject: sent.subject || '(No subject)',
-        bodyHtml: `<p>${escapedText.replace(/\n/g, '<br/>')}</p>`,
-        bodyText: sent.bodyText,
-        ...(replyToMessageId ? { replyToMessageId } : {}),
-        ...(inReplyTo ? { inReplyTo } : {}),
-        ...(references ? { references } : {}),
-        ...(threadId ? { threadId } : {})
+      let tempDir: string | null = null
+      const stagedAttachments: ComposerAttachment[] = []
+      try {
+        if (rawAttachments.length > 0) {
+          tempDir = join(tmpdir(), 'everybox-companion-send', randomUUID())
+          await mkdir(tempDir, { recursive: true })
+          let totalBytes = 0
+          for (let i = 0; i < rawAttachments.length; i++) {
+            const item = rawAttachments[i]
+            if (typeof item !== 'object' || item === null) {
+              return { status: 400, body: { ok: false, error: 'Invalid attachment payload.' } }
+            }
+            const rec = item as Record<string, unknown>
+            const contentBase64 = typeof rec.contentBase64 === 'string' ? rec.contentBase64.trim() : ''
+            if (!contentBase64) {
+              return { status: 400, body: { ok: false, error: 'Attachment is missing file bytes.' } }
+            }
+            const buf = Buffer.from(contentBase64, 'base64')
+            totalBytes += buf.length
+            if (totalBytes > MAX_COMPANION_ATTACHMENT_BYTES) {
+              return { status: 400, body: { ok: false, error: 'Attachments exceed 25 MB limit.' } }
+            }
+            const safeName = sanitizeAttachmentFilename(typeof rec.filename === 'string' ? rec.filename : 'attachment')
+            const mimeType =
+              typeof rec.mimeType === 'string' && rec.mimeType.trim()
+                ? rec.mimeType.trim()
+                : 'application/octet-stream'
+            const fileDir = join(tempDir, String(i))
+            await mkdir(fileDir, { recursive: true })
+            const filePath = join(fileDir, safeName)
+            await writeFile(filePath, buf)
+            stagedAttachments.push({
+              id: `companion-att-${i}`,
+              filename: safeName,
+              mimeType,
+              size: buf.length,
+              localPath: filePath
+            })
+          }
+        }
+
+        const escapedText = sent.bodyText.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+        const payload: SendEmailPayload & { inReplyTo?: string; references?: string } = {
+          accountId: sent.accountId,
+          to: sent.to,
+          cc: sent.cc || [],
+          bcc: sent.bcc || [],
+          subject: sent.subject || '(No subject)',
+          bodyHtml: `<p>${escapedText.replace(/\n/g, '<br/>')}</p>`,
+          bodyText: sent.bodyText,
+          ...(stagedAttachments.length > 0 ? { attachments: stagedAttachments } : {}),
+          ...(replyToMessageId ? { replyToMessageId } : {}),
+          ...(inReplyTo ? { inReplyTo } : {}),
+          ...(references ? { references } : {}),
+          ...(threadId ? { threadId } : {})
+        }
+        const result = await this.syncManager.sendEmail(payload)
+        this.broadcastDataUpdated()
+        return { status: result.ok ? 200 : 500, body: { ...result } }
+      } finally {
+        if (tempDir) {
+          await rm(tempDir, { recursive: true, force: true }).catch(() => {})
+        }
       }
-      const result = await this.syncManager.sendEmail(payload)
-      this.broadcastDataUpdated()
-      return { status: result.ok ? 200 : 500, body: { ...result } }
     }
 
     return { status: 404, body: { ok: false, error: 'Not found' } }

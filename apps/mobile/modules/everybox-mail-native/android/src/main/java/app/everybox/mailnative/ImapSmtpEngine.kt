@@ -1,5 +1,7 @@
 package app.everybox.mailnative
 
+import jakarta.activation.DataHandler
+import jakarta.activation.FileDataSource
 import jakarta.mail.Address
 import jakarta.mail.BodyPart
 import jakarta.mail.FetchProfile
@@ -14,14 +16,24 @@ import jakarta.mail.Transport
 import jakarta.mail.UIDFolder
 import jakarta.mail.internet.ContentType
 import jakarta.mail.internet.InternetAddress
+import jakarta.mail.internet.MimeBodyPart
 import jakarta.mail.internet.MimeMessage
+import jakarta.mail.internet.MimeMultipart
 import jakarta.mail.internet.MimeUtility
 import org.eclipse.angus.mail.imap.IMAPFolder
 import org.eclipse.angus.mail.imap.IMAPStore
+import java.io.File
+import java.io.FileOutputStream
 import java.nio.charset.Charset
 import java.util.Date
 import java.util.Properties
 import java.util.UUID
+
+internal data class NativeOutboundAttachment(
+  val localPath: String,
+  val filename: String,
+  val mimeType: String
+)
 
 internal data class ImapAccountConfig(
   val email: String,
@@ -410,6 +422,117 @@ internal class ImapSmtpEngine {
     }
   }
 
+  fun downloadAttachment(
+    cfg: ImapAccountConfig,
+    folderPath: String,
+    uid: Long,
+    partId: String?,
+    filename: String?,
+    destPath: String
+  ): Map<String, Any?> {
+    var store: Store? = null
+    var folder: Folder? = null
+    try {
+      store = openImapStore(cfg)
+      folder = store.getFolder(folderPath)
+      if (!folder.exists()) {
+        throw IllegalStateException("IMAP folder not found: $folderPath")
+      }
+      folder.open(Folder.READ_ONLY)
+      val uidFolder = folder as? UIDFolder
+        ?: throw IllegalStateException("Folder does not support UID lookup")
+      val msg = uidFolder.getMessageByUID(uid)
+        ?: throw IllegalStateException("Message UID $uid not found in $folderPath")
+
+      val targetPart = findAttachmentPart(msg, partId?.trim()?.takeIf { it.isNotEmpty() }, filename?.trim(), 0, "1")
+        ?: throw IllegalStateException("Attachment part not found on IMAP server")
+
+      val destFile = File(destPath)
+      destFile.parentFile?.mkdirs()
+      val tmpFile = File("${destFile.absolutePath}.tmp")
+      val maxBytes = 50L * 1024L * 1024L // 50 MB hard ceiling
+      var totalBytes = 0L
+
+      try {
+        targetPart.inputStream.use { input ->
+          FileOutputStream(tmpFile).use { output ->
+            val buf = ByteArray(16 * 1024)
+            while (true) {
+              val read = input.read(buf)
+              if (read < 0) break
+              totalBytes += read
+              if (totalBytes > maxBytes) {
+                throw IllegalStateException("Attachment exceeds 50 MB download safety limit")
+              }
+              output.write(buf, 0, read)
+            }
+            output.flush()
+          }
+        }
+        if (destFile.exists()) {
+          destFile.delete()
+        }
+        if (!tmpFile.renameTo(destFile)) {
+          tmpFile.copyTo(destFile, overwrite = true)
+          tmpFile.delete()
+        }
+      } catch (t: Throwable) {
+        try { tmpFile.delete() } catch (_: Throwable) {}
+        throw t
+      }
+
+      return mapOf(
+        "ok" to true,
+        "filePath" to destFile.absolutePath,
+        "size" to totalBytes
+      )
+    } finally {
+      if (folder?.isOpen == true) {
+        try { folder.close(false) } catch (_: Throwable) {}
+      }
+      try { store?.close() } catch (_: Throwable) {}
+    }
+  }
+
+  private fun findAttachmentPart(
+    part: Part,
+    targetPartId: String?,
+    targetFilename: String?,
+    depth: Int,
+    currentPath: String
+  ): Part? {
+    if (depth > 8) return null
+    val disposition = try { part.disposition } catch (_: Throwable) { null }
+    val fileName = try { part.fileName?.let { decodeHeader(it) } } catch (_: Throwable) { null }
+    val isAttachment =
+      Part.ATTACHMENT.equals(disposition, ignoreCase = true) ||
+        (!fileName.isNullOrBlank() && !part.isMimeType("text/*"))
+
+    if (isAttachment) {
+      if (targetPartId != null && currentPath == targetPartId) {
+        return part
+      }
+      if (targetPartId == null && !targetFilename.isNullOrBlank() && fileName.equals(targetFilename, ignoreCase = true)) {
+        return part
+      }
+    }
+
+    if (part.isMimeType("multipart/*")) {
+      val mp = try { part.content as? Multipart } catch (_: Throwable) { null } ?: return null
+      for (i in 0 until mp.count) {
+        val childPath = if (depth == 0) "${i + 1}" else "$currentPath.${i + 1}"
+        val found = findAttachmentPart(mp.getBodyPart(i), targetPartId, targetFilename, depth + 1, childPath)
+        if (found != null) return found
+      }
+    }
+
+    // Fallback: if exact partId wasn't found (e.g. server renumbered), try filename match at top level
+    if (depth == 0 && targetPartId != null && !targetFilename.isNullOrBlank()) {
+      return findAttachmentPart(part, null, targetFilename, 0, "1")
+    }
+    return null
+  }
+
   fun sendMessage(
     cfg: ImapAccountConfig,
     fromName: String?,
@@ -420,7 +543,8 @@ internal class ImapSmtpEngine {
     bodyText: String,
     inReplyTo: String?,
     references: String?,
-    sentFolderPath: String?
+    sentFolderPath: String?,
+    attachments: List<NativeOutboundAttachment> = emptyList()
   ): Map<String, Any?> {
     val smtpProps = createSmtpProperties(cfg)
     val session = Session.getInstance(smtpProps)
@@ -457,7 +581,33 @@ internal class ImapSmtpEngine {
     if (!references.isNullOrBlank() && msgIdList.matches(references.trim())) {
       mime.setHeader("References", references.trim())
     }
-    mime.setText(bodyText, "UTF-8")
+    if (attachments.isEmpty()) {
+      mime.setText(bodyText, "UTF-8")
+    } else {
+      val multipart = MimeMultipart("mixed")
+      val textPart = MimeBodyPart()
+      textPart.setText(bodyText, "UTF-8")
+      multipart.addBodyPart(textPart)
+
+      for (att in attachments) {
+        val file = File(att.localPath)
+        if (!file.isFile) {
+          throw IllegalStateException("Staged attachment file not found: ${att.filename}")
+        }
+        val filePart = MimeBodyPart()
+        filePart.dataHandler = DataHandler(FileDataSource(file))
+        filePart.disposition = Part.ATTACHMENT
+        val cleanName = att.filename.replace(Regex("[\\r\\n\\u0000]"), "_").ifBlank { file.name }
+        filePart.fileName = MimeUtility.encodeText(cleanName, "UTF-8", null)
+        if (att.mimeType.contains("/")) {
+          try {
+            filePart.setHeader("Content-Type", "${att.mimeType}; name=\"${cleanName.replace("\"", "_")}\"")
+          } catch (_: Throwable) {}
+        }
+        multipart.addBodyPart(filePart)
+      }
+      mime.setContent(multipart)
+    }
     mime.saveChanges()
 
     val smtpProtocol = if (cfg.smtpSecure) "smtps" else "smtp"
@@ -588,16 +738,20 @@ internal class ImapSmtpEngine {
     val attachments = mutableListOf<Map<String, Any?>>()
   }
 
-  private fun extractPart(part: Part, out: ExtractedContent, depth: Int) {
+  private fun extractPart(part: Part, out: ExtractedContent, depth: Int, partPath: String = "1") {
     if (depth > 8) return
     val disposition = try { part.disposition } catch (_: Throwable) { null }
     val fileName = try { part.fileName?.let { decodeHeader(it) } } catch (_: Throwable) { null }
 
     if (Part.ATTACHMENT.equals(disposition, ignoreCase = true) || (!fileName.isNullOrBlank() && !part.isMimeType("text/*"))) {
+      val mime = part.contentType?.substringBefore(";")?.trim() ?: "application/octet-stream"
       out.attachments.add(
         mapOf(
+          "id" to partPath,
+          "partId" to partPath,
           "filename" to (fileName ?: "attachment"),
-          "contentType" to (part.contentType?.substringBefore(";")?.trim() ?: "application/octet-stream"),
+          "contentType" to mime,
+          "mimeType" to mime,
           "size" to maxOf(0, part.size)
         )
       )
@@ -623,7 +777,8 @@ internal class ImapSmtpEngine {
         val mp = try { part.content as? Multipart } catch (_: Throwable) { null } ?: return
         for (i in 0 until mp.count) {
           val bp: BodyPart = mp.getBodyPart(i)
-          extractPart(bp, out, depth + 1)
+          val childPath = if (depth == 0) "${i + 1}" else "$partPath.${i + 1}"
+          extractPart(bp, out, depth + 1, childPath)
         }
       }
     }

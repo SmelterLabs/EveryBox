@@ -13,14 +13,18 @@ import {
 } from 'react-native'
 import { useLocalSearchParams, useRouter } from 'expo-router'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
+import * as DocumentPicker from 'expo-document-picker'
 import * as Haptics from 'expo-haptics'
+import * as Sharing from 'expo-sharing'
 import {
+  AlertTriangle,
   ArrowLeft,
   Check,
   ChevronDown,
   ChevronUp,
   Clock,
   List,
+  Paperclip,
   Send,
   Sparkles,
   Trash2,
@@ -32,6 +36,34 @@ import { getDraft, loadThreadMessages } from '../src/db/mobileDatabase'
 import { useMobileStore } from '../src/store/useMobileStore'
 import type { MobileThreadItem } from '../src/data/demoData'
 import { AccountBadge } from '../src/components/AccountBadge'
+import {
+  MAX_OUTBOUND_ATTACHMENTS_BYTES,
+  formatAttachmentBytes,
+  stageOutboundAttachment,
+  type StagedOutboundAttachment
+} from '../src/sync/attachmentCache'
+import {
+  stageReceivedAttachmentForForward,
+  type AttachmentDownloadRequest
+} from '../src/sync/attachmentService'
+
+type ComposerAttachmentItem =
+  | {
+      key: string
+      kind: 'picked'
+      uri: string
+      filename: string
+      mimeType: string
+      size: number
+    }
+  | {
+      key: string
+      kind: 'forwarded'
+      request: AttachmentDownloadRequest
+      filename: string
+      mimeType: string
+      size: number
+    }
 
 type ToneKey = 'shorter' | 'warmer' | 'polish' | 'executive'
 type NormalizedMode = 'new' | 'reply' | 'replyAll' | 'forward'
@@ -176,6 +208,7 @@ export default function ComposerScreen() {
     mode?: string
     inReplyTo?: string
     references?: string
+    forwardAttachments?: string
   }>()
   const router = useRouter()
   const insets = useSafeAreaInsets()
@@ -415,33 +448,162 @@ export default function ComposerScreen() {
     }
   }
 
-  const handleSend = () => {
-    if (!activeAccount) return
+  const initialAttachments = useMemo<ComposerAttachmentItem[]>(() => {
+    if (!params.forwardAttachments) return []
+    try {
+      const parsed = JSON.parse(params.forwardAttachments) as Array<
+        Partial<AttachmentDownloadRequest> & { filename?: string; mimeType?: string; size?: number }
+      >
+      if (!Array.isArray(parsed)) return []
+      return parsed
+        .filter((item) => Boolean(item && item.filename && item.accountId && item.messageId && item.threadId))
+        .map((item, idx) => ({
+          key: `fwd-${idx}-${item.filename}`,
+          kind: 'forwarded' as const,
+          request: {
+            accountId: String(item.accountId),
+            threadId: String(item.threadId),
+            messageId: String(item.messageId),
+            remoteMessageId: item.remoteMessageId,
+            remoteUid: item.remoteUid,
+            remoteFolder: item.remoteFolder,
+            attachmentId: item.attachmentId,
+            remoteAttachmentId: item.remoteAttachmentId,
+            partId: item.partId,
+            filename: String(item.filename),
+            mimeType: item.mimeType || 'application/octet-stream',
+            size: typeof item.size === 'number' ? item.size : 0
+          },
+          filename: String(item.filename),
+          mimeType: item.mimeType || 'application/octet-stream',
+          size: typeof item.size === 'number' ? item.size : 0
+        }))
+    } catch {
+      return []
+    }
+  }, [params.forwardAttachments])
+
+  const [attachments, setAttachments] = useState<ComposerAttachmentItem[]>(initialAttachments)
+  const [sending, setSending] = useState(false)
+
+  const totalAttachmentBytes = useMemo(
+    () => attachments.reduce((sum, att) => sum + Math.max(0, att.size || 0), 0),
+    [attachments]
+  )
+  const exceedsAttachmentLimit = totalAttachmentBytes > MAX_OUTBOUND_ATTACHMENTS_BYTES
+
+  const handlePickAttachments = async () => {
+    void Haptics.selectionAsync()
+    try {
+      const result = await DocumentPicker.getDocumentAsync({
+        multiple: true,
+        copyToCacheDirectory: true
+      })
+      if (result.canceled || !result.assets || result.assets.length === 0) return
+      const picked: ComposerAttachmentItem[] = result.assets.map((asset, idx) => ({
+        key: `pick-${Date.now()}-${idx}-${asset.name}`,
+        kind: 'picked',
+        uri: asset.uri,
+        filename: asset.name || 'attachment',
+        mimeType: asset.mimeType || 'application/octet-stream',
+        size: typeof asset.size === 'number' ? asset.size : 0
+      }))
+      setAttachments((prev) => [...prev, ...picked])
+    } catch (err) {
+      showToast(
+        err instanceof Error ? err.message : 'Could not open file picker',
+        undefined,
+        2600
+      )
+    }
+  }
+
+  const removeAttachment = (key: string) => {
+    void Haptics.selectionAsync()
+    setAttachments((prev) => prev.filter((item) => item.key !== key))
+  }
+
+  const handlePreviewAttachment = async (item: ComposerAttachmentItem) => {
+    if (item.kind !== 'picked') return
+    try {
+      if (await Sharing.isAvailableAsync()) {
+        await Sharing.shareAsync(item.uri, {
+          mimeType: item.mimeType,
+          dialogTitle: item.filename
+        })
+      }
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  const handleSend = async () => {
+    if (!activeAccount || sending) return
     if (!hasValidRecipientEmail(toInput)) {
       void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error)
       showToast('Enter a valid recipient email', undefined, 2600)
       return
     }
+    if (exceedsAttachmentLimit) {
+      void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error)
+      showToast('Attachment exceeds 25 MB limit. Remove a file to send.', undefined, 3000)
+      return
+    }
 
-    if (saveTimerRef.current) clearTimeout(saveTimerRef.current)
-    closedOrSentRef.current = true
-    deleteLocalDraft(draftIdRef.current)
+    setSending(true)
+    try {
+      let stagedAttachments: StagedOutboundAttachment[] = []
+      if (!isDemoMode && attachments.length > 0) {
+        stagedAttachments = await Promise.all(
+          attachments.map((att) =>
+            att.kind === 'picked'
+              ? stageOutboundAttachment({
+                  sourceUri: att.uri,
+                  filename: att.filename,
+                  mimeType: att.mimeType,
+                  size: att.size
+                })
+              : stageReceivedAttachmentForForward(att.request)
+          )
+        )
+        const stagedTotal = stagedAttachments.reduce((sum, a) => sum + Math.max(0, a.size || 0), 0)
+        if (stagedTotal > MAX_OUTBOUND_ATTACHMENTS_BYTES) {
+          void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error)
+          showToast('Attachment exceeds 25 MB limit. Remove a file to send.', undefined, 3000)
+          return
+        }
+      }
 
-    void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success)
-    sendComposedEmailWithUndo({
-      accountId: activeAccount.id,
-      to: toInput.trim(),
-      cc: ccInput.trim() || undefined,
-      bcc: bccInput.trim() || undefined,
-      subject: subject.trim() || '(No subject)',
-      body,
-      inReplyTo: effectiveInReplyTo,
-      references: effectiveReferences,
-      sendAfter: scheduled ? computeTomorrowEightAm() : undefined,
-      scheduledLabel: scheduled ? 'Tomorrow, 8:00 AM' : undefined,
-      draftId: draftIdRef.current
-    })
-    router.back()
+      if (saveTimerRef.current) clearTimeout(saveTimerRef.current)
+      closedOrSentRef.current = true
+      deleteLocalDraft(draftIdRef.current)
+
+      void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success)
+      sendComposedEmailWithUndo({
+        accountId: activeAccount.id,
+        to: toInput.trim(),
+        cc: ccInput.trim() || undefined,
+        bcc: bccInput.trim() || undefined,
+        subject: subject.trim() || '(No subject)',
+        body,
+        inReplyTo: effectiveInReplyTo,
+        references: effectiveReferences,
+        sendAfter: scheduled ? computeTomorrowEightAm() : undefined,
+        scheduledLabel: scheduled ? 'Tomorrow, 8:00 AM' : undefined,
+        draftId: draftIdRef.current,
+        ...(stagedAttachments.length > 0 ? { attachments: stagedAttachments } : {})
+      })
+      router.back()
+    } catch (err) {
+      void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error)
+      showToast(
+        err instanceof Error ? err.message : 'Could not prepare attachments for sending',
+        undefined,
+        3200
+      )
+    } finally {
+      setSending(false)
+    }
   }
 
   if (!activeAccount) {
@@ -532,12 +694,19 @@ export default function ComposerScreen() {
             />
           </Pressable>
           <Pressable
-            onPress={handleSend}
-            style={[styles.sendPill, { backgroundColor: theme.accentBtn }]}
+            disabled={sending || exceedsAttachmentLimit}
+            onPress={() => void handleSend()}
+            style={[
+              styles.sendPill,
+              {
+                backgroundColor: theme.accentBtn,
+                opacity: sending || exceedsAttachmentLimit ? 0.55 : 1
+              }
+            ]}
           >
             <Send size={14} color={theme.onPrimary} strokeWidth={2.3} />
             <Text style={[styles.sendText, { color: theme.onPrimary }]}>
-              {scheduled ? 'Schedule' : 'Send'}
+              {sending ? 'Sending…' : scheduled ? 'Schedule' : 'Send'}
             </Text>
           </Pressable>
         </View>
@@ -682,6 +851,25 @@ export default function ComposerScreen() {
         </View>
       )}
 
+      {exceedsAttachmentLimit && (
+        <View style={[styles.scheduleBanner, { backgroundColor: theme.dangerSoft }]}>
+          <View style={[styles.scheduleLeft, { flex: 1 }]}>
+            <AlertTriangle size={14} color={theme.danger} />
+            <Text style={[styles.scheduleText, { color: theme.danger, flexShrink: 1 }]}>
+              Attachment exceeds 25 MB limit ({formatAttachmentBytes(totalAttachmentBytes)})
+            </Text>
+          </View>
+          {attachments.length > 0 && (
+            <Pressable
+              onPress={() => removeAttachment(attachments[attachments.length - 1].key)}
+              accessibilityLabel="Remove oversized attachment"
+            >
+              <Text style={[styles.clearLink, { color: theme.danger }]}>Remove</Text>
+            </Pressable>
+          )}
+        </View>
+      )}
+
       {/* Body Canvas */}
       <ScrollView
         style={styles.bodyScroll}
@@ -696,6 +884,52 @@ export default function ComposerScreen() {
           multiline
           style={[styles.bodyInput, { color: theme.textPrimary }]}
         />
+
+        {attachments.length > 0 && (
+          <View style={[styles.composeAttSection, { borderTopColor: theme.borderSubtle }]}>
+            <View style={styles.composeAttHeader}>
+              <Text style={[styles.composeAttCount, { color: theme.textSecondary }]}>
+                {attachments.length} {attachments.length === 1 ? 'attachment' : 'attachments'} ·{' '}
+                {formatAttachmentBytes(totalAttachmentBytes)} / 25 MB
+              </Text>
+            </View>
+            <View style={styles.composeAttList}>
+              {attachments.map((att) => (
+                <View
+                  key={att.key}
+                  style={[
+                    styles.composeAttChip,
+                    {
+                      backgroundColor: theme.bgElevated,
+                      borderColor: exceedsAttachmentLimit ? theme.danger : theme.borderSubtle
+                    }
+                  ]}
+                >
+                  <Pressable
+                    onPress={() => void handlePreviewAttachment(att)}
+                    style={styles.composeAttMain}
+                  >
+                    <Paperclip size={14} color={theme.accentText} />
+                    <Text numberOfLines={1} style={[styles.composeAttName, { color: theme.textPrimary }]}>
+                      {att.filename}
+                    </Text>
+                    <Text style={[styles.composeAttSize, { color: theme.textMuted }]}>
+                      {formatAttachmentBytes(att.size)}
+                    </Text>
+                  </Pressable>
+                  <Pressable
+                    onPress={() => removeAttachment(att.key)}
+                    accessibilityLabel={`Remove ${att.filename}`}
+                    hitSlop={8}
+                    style={styles.composeAttRemove}
+                  >
+                    <X size={14} color={theme.textMuted} />
+                  </Pressable>
+                </View>
+              ))}
+            </View>
+          </View>
+        )}
       </ScrollView>
 
       {/* AI Assist Quick-Tone Strip (cleanly hidden when AI is Off) */}
@@ -757,6 +991,16 @@ export default function ComposerScreen() {
         ]}
       >
         <View style={styles.fmtGroup}>
+          <Pressable
+            onPress={() => void handlePickAttachments()}
+            accessibilityLabel="Attach file"
+            style={styles.fmtBtn}
+          >
+            <Paperclip
+              size={18}
+              color={attachments.length > 0 ? theme.accentText : theme.textSecondary}
+            />
+          </Pressable>
           <Pressable
             onPress={() => {
               void Haptics.selectionAsync()
@@ -969,6 +1213,57 @@ const styles = StyleSheet.create({
   clearLink: { fontSize: 12.5, fontWeight: '700', textDecorationLine: 'underline' },
   bodyScroll: { flex: 1 },
   bodyInput: { flex: 1, fontSize: 15, lineHeight: 24, textAlignVertical: 'top' },
+  composeAttSection: {
+    marginTop: 16,
+    paddingTop: 12,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    gap: 8
+  },
+  composeAttHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between'
+  },
+  composeAttCount: {
+    fontSize: 12,
+    fontWeight: '600'
+  },
+  composeAttList: {
+    gap: 8
+  },
+  composeAttChip: {
+    minHeight: 44,
+    borderRadius: 10,
+    borderWidth: 1,
+    paddingLeft: 12,
+    paddingRight: 8,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8
+  },
+  composeAttMain: {
+    flex: 1,
+    minWidth: 0,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingVertical: 8
+  },
+  composeAttName: {
+    fontSize: 13,
+    fontWeight: '600',
+    flexShrink: 1
+  },
+  composeAttSize: {
+    fontSize: 11.5
+  },
+  composeAttRemove: {
+    width: 32,
+    height: 32,
+    alignItems: 'center',
+    justifyContent: 'center'
+  },
   toneBar: {
     flexDirection: 'row',
     alignItems: 'center',

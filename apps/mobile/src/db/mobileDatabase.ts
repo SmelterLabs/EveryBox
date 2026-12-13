@@ -17,6 +17,7 @@ import type {
   MobileThreadItem
 } from '../data/demoData'
 import { getSecret, setSecret } from '../../modules/everybox-mail-native/src'
+import type { StagedOutboundAttachment } from '../sync/attachmentCache'
 import { openEncryptedDatabase } from './encryptedOpen'
 
 export interface StoredAccount extends Account {
@@ -909,6 +910,7 @@ export function enqueueSendEmail(opts: {
   references?: string
   threadId?: string
   sendAfter?: number
+  attachments?: StagedOutboundAttachment[]
 }): string {
   const db = getMobileDb()
   const now = Date.now()
@@ -1716,23 +1718,39 @@ export function loadThreadMessages(threadId: string): MobileThreadItem['messages
     [threadId]
   )
   return msgRows.map((r) => {
-    const attachments: Array<{ id?: string; filename: string; sizeLabel: string; mimeType?: string }> = []
+    const attachments: Array<{
+      id?: string
+      partId?: string
+      remoteAttachmentId?: string
+      filename: string
+      size?: number
+      sizeLabel: string
+      mimeType?: string
+    }> = []
     try {
       const parsedAtts = JSON.parse(String(r.attachments_json || '[]')) as Array<{
         id?: string
+        partId?: string
+        remoteAttachmentId?: string
         filename?: string
         size?: number
         sizeLabel?: string
         mimeType?: string
+        contentType?: string
       }>
       if (Array.isArray(parsedAtts)) {
         for (const a of parsedAtts) {
           if (!a || !a.filename) continue
+          const numericSize = typeof a.size === 'number' && Number.isFinite(a.size) ? a.size : 0
+          const mime = a.mimeType || a.contentType
           attachments.push({
             id: a.id ? String(a.id) : undefined,
+            partId: a.partId ? String(a.partId) : undefined,
+            remoteAttachmentId: a.remoteAttachmentId ? String(a.remoteAttachmentId) : undefined,
             filename: String(a.filename),
-            sizeLabel: a.sizeLabel ? String(a.sizeLabel) : formatSizeLabel(Number(a.size || 0)),
-            mimeType: a.mimeType ? String(a.mimeType) : undefined
+            size: numericSize,
+            sizeLabel: a.sizeLabel ? String(a.sizeLabel) : formatSizeLabel(numericSize),
+            mimeType: mime ? String(mime) : undefined
           })
         }
       }
@@ -1769,6 +1787,9 @@ export function loadThreadMessages(threadId: string): MobileThreadItem['messages
       isRead: Boolean(r.is_read),
       isStarred: Boolean(r.is_starred),
       listUnsubscribe,
+      remoteId: r.remote_id ? String(r.remote_id) : undefined,
+      remoteUid: typeof r.remote_uid === 'number' && r.remote_uid > 0 ? Number(r.remote_uid) : undefined,
+      remoteFolder: r.remote_folder ? String(r.remote_folder) : undefined,
       attachment: attachments[0]
         ? { filename: attachments[0].filename, sizeLabel: attachments[0].sizeLabel }
         : undefined,

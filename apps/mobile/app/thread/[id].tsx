@@ -22,7 +22,11 @@ import {
   ChevronDown,
   ChevronRight,
   Copy,
+  Download,
+  ExternalLink,
+  FileText,
   Forward,
+  Image as ImageIcon,
   Inbox,
   Mail,
   MailMinus,
@@ -30,11 +34,14 @@ import {
   Reply,
   ReplyAll,
   Send,
+  Share2,
   ShieldCheck,
   Sparkles,
   Star,
-  Trash2
+  Trash2,
+  WifiOff
 } from 'lucide-react-native'
+import Svg, { Circle } from 'react-native-svg'
 import { getThemeTokens } from '@everybox/shared'
 import { draftThreadReplyAi, summarizeThreadAi } from '../../src/ai/mobileAi'
 import { loadThreadMessages } from '../../src/db/mobileDatabase'
@@ -43,6 +50,13 @@ import type { MobileThreadItem, VoiceToneKey } from '../../src/data/demoData'
 import { AccountBadge } from '../../src/components/AccountBadge'
 import { linkToOpen } from '../../src/components/emailDocument'
 import { SandboxedEmailView } from '../../src/components/SandboxedEmailView'
+import { canOpenAttachmentDirectly } from '../../src/sync/attachmentCache'
+import {
+  downloadAndOpenAttachment,
+  isAttachmentCached,
+  shareCachedAttachment,
+  type AttachmentDownloadRequest
+} from '../../src/sync/attachmentService'
 
 const VOICE_OPTIONS: { key: VoiceToneKey; label: string }[] = [
   { key: 'colleague', label: 'Colleague' },
@@ -292,9 +306,197 @@ export default function ThreadReaderScreen() {
     }
   }
 
+  const latestAttachments = useMemo(() => {
+    if (!latestMessage) return []
+    if (latestMessage.attachments && latestMessage.attachments.length > 0) {
+      return latestMessage.attachments
+    }
+    if (latestMessage.attachment) {
+      return [
+        {
+          filename: latestMessage.attachment.filename,
+          sizeLabel: latestMessage.attachment.sizeLabel,
+          size: 0
+        }
+      ]
+    }
+    return []
+  }, [latestMessage])
+
+  type AttUiState = {
+    status: 'idle' | 'downloading' | 'cached' | 'offline' | 'error'
+    progress: number
+    error?: string
+  }
+  const [attStates, setAttStates] = useState<Record<string, AttUiState>>({})
+  const [isOffline, setIsOffline] = useState<boolean>(
+    () => typeof navigator !== 'undefined' && navigator.onLine === false
+  )
+
+  useEffect(() => {
+    if (isDemoMode || !thread) return
+    let cancelled = false
+    const checkAll = async () => {
+      const updates: Record<string, AttUiState> = {}
+      for (const m of messages) {
+        const list =
+          m.attachments && m.attachments.length > 0
+            ? m.attachments
+            : m.attachment
+              ? [{ filename: m.attachment.filename, sizeLabel: m.attachment.sizeLabel }]
+              : []
+        for (let i = 0; i < list.length; i++) {
+          const att = list[i]
+          const chipKey = `${m.id}-${i}-${att.filename}`
+          const req: AttachmentDownloadRequest = {
+            accountId: thread.accountId,
+            threadId: thread.id,
+            messageId: m.id,
+            remoteMessageId: m.remoteId,
+            remoteUid: m.remoteUid,
+            remoteFolder: m.remoteFolder,
+            attachmentId: 'id' in att ? att.id : undefined,
+            remoteAttachmentId: 'remoteAttachmentId' in att ? att.remoteAttachmentId : undefined,
+            partId: 'partId' in att ? att.partId : undefined,
+            filename: att.filename,
+            mimeType: 'mimeType' in att ? att.mimeType : undefined,
+            size: 'size' in att ? att.size : undefined
+          }
+          const cached = await isAttachmentCached(req)
+          if (cached) {
+            updates[chipKey] = { status: 'cached', progress: 100 }
+          }
+        }
+      }
+      if (!cancelled && Object.keys(updates).length > 0) {
+        setAttStates((prev) => ({ ...prev, ...updates }))
+      }
+    }
+    void checkAll()
+    return () => {
+      cancelled = true
+    }
+  }, [isDemoMode, thread, messages])
+
+  const handleAttachmentPress = async (
+    m: MobileThreadItem['messages'][number],
+    att: {
+      id?: string
+      partId?: string
+      remoteAttachmentId?: string
+      filename: string
+      size?: number
+      sizeLabel: string
+      mimeType?: string
+    },
+    aIdx: number,
+    forceShare = false
+  ) => {
+    const chipKey = `${m.id}-${aIdx}-${att.filename}`
+    const current = attStates[chipKey]
+    if (current?.status === 'downloading') return
+
+    void Haptics.selectionAsync()
+
+    if (isDemoMode) {
+      showToast(`Previewing ${att.filename} (Demo mode)`, undefined, 2200)
+      return
+    }
+
+    const req: AttachmentDownloadRequest = {
+      accountId: thread.accountId,
+      threadId: thread.id,
+      messageId: m.id,
+      remoteMessageId: m.remoteId,
+      remoteUid: m.remoteUid,
+      remoteFolder: m.remoteFolder,
+      attachmentId: att.id,
+      remoteAttachmentId: att.remoteAttachmentId,
+      partId: att.partId,
+      filename: att.filename,
+      mimeType: att.mimeType,
+      size: att.size
+    }
+
+    const cached = current?.status === 'cached' || (await isAttachmentCached(req))
+    const offlineNow = isOffline || (typeof navigator !== 'undefined' && navigator.onLine === false)
+    if (!cached && offlineNow) {
+      setAttStates((prev) => ({
+        ...prev,
+        [chipKey]: { status: 'offline', progress: 0 }
+      }))
+      showToast('Available when online', undefined, 2200)
+      return
+    }
+
+    setAttStates((prev) => ({
+      ...prev,
+      [chipKey]: { status: 'downloading', progress: cached ? 90 : 15 }
+    }))
+
+    try {
+      const onProgress = (pct: number) => {
+        setAttStates((prev) => ({
+          ...prev,
+          [chipKey]: { status: 'downloading', progress: pct }
+        }))
+      }
+      const res = forceShare
+        ? await shareCachedAttachment(req, onProgress)
+        : await downloadAndOpenAttachment(req, onProgress)
+
+      setIsOffline(false)
+      setAttStates((prev) => ({
+        ...prev,
+        [chipKey]: { status: 'cached', progress: 100 }
+      }))
+      if (!res.ok && res.error) {
+        showToast(res.error, undefined, 2800)
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      const looksOffline = /network|offline|failed to fetch|could not reach|timed out|abort|unable to resolve host/i.test(
+        msg
+      )
+      if (looksOffline && !cached) {
+        setIsOffline(true)
+        setAttStates((prev) => ({
+          ...prev,
+          [chipKey]: { status: 'offline', progress: 0 }
+        }))
+        showToast('Available when online', undefined, 2400)
+      } else {
+        setAttStates((prev) => ({
+          ...prev,
+          [chipKey]: { status: 'error', progress: 0, error: msg }
+        }))
+        showToast(`Could not open ${att.filename}: ${msg}`, undefined, 3200)
+      }
+    }
+  }
+
   const openCompose = (mode: 'Reply' | 'Reply All' | 'Forward', customBody?: string) => {
     const inReplyTo = latestMessage?.messageIdHeader || ''
     if (mode === 'Forward') {
+      const forwardAttsPayload =
+        latestMessage && latestAttachments.length > 0
+          ? JSON.stringify(
+              latestAttachments.map((att) => ({
+                accountId: thread.accountId,
+                threadId: thread.id,
+                messageId: latestMessage.id,
+                remoteMessageId: latestMessage.remoteId,
+                remoteUid: latestMessage.remoteUid,
+                remoteFolder: latestMessage.remoteFolder,
+                attachmentId: 'id' in att ? att.id : undefined,
+                remoteAttachmentId: 'remoteAttachmentId' in att ? att.remoteAttachmentId : undefined,
+                partId: 'partId' in att ? att.partId : undefined,
+                filename: att.filename,
+                mimeType: ('mimeType' in att && att.mimeType) || 'application/octet-stream',
+                size: ('size' in att && typeof att.size === 'number' ? att.size : 0)
+              }))
+            )
+          : undefined
       router.push({
         pathname: '/compose',
         params: {
@@ -302,7 +504,8 @@ export default function ThreadReaderScreen() {
           mode: 'Forward',
           subject: formatForwardSubject(thread.subject),
           body: customBody ?? buildForwardedBody(thread.subject, latestMessage),
-          inReplyTo
+          inReplyTo,
+          ...(forwardAttsPayload ? { forwardAttachments: forwardAttsPayload } : {})
         }
       })
       return
@@ -824,20 +1027,145 @@ export default function ThreadReaderScreen() {
 
               {msgAttachments.length > 0 && (
                 <View style={styles.attList}>
-                  {msgAttachments.map((att, aIdx) => (
-                    <View
-                      key={`${m.id}-att-${aIdx}-${att.filename}`}
-                      style={[styles.attChip, { backgroundColor: theme.bgElevated }]}
-                    >
-                      <Paperclip size={14} color={theme.accentText} />
-                      <Text numberOfLines={1} style={[styles.attName, { color: theme.textPrimary }]}>
-                        {att.filename}
-                      </Text>
-                      <Text style={[styles.attSize, { color: theme.textMuted }]}>
-                        {att.sizeLabel}
-                      </Text>
-                    </View>
-                  ))}
+                  {msgAttachments.map((att, aIdx) => {
+                    const chipKey = `${m.id}-${aIdx}-${att.filename}`
+                    const state = attStates[chipKey]
+                    const isDownloading = state?.status === 'downloading'
+                    const isCached = state?.status === 'cached'
+                    const isOfflineUncached = !isCached && (state?.status === 'offline' || isOffline)
+                    const isError = state?.status === 'error'
+                    const progress = Math.max(0, Math.min(100, Math.round(state?.progress ?? 0)))
+                    const circumference = 2 * Math.PI * 11
+                    const strokeDashoffset = circumference * (1 - progress / 100)
+                    const lowerName = att.filename.toLowerCase()
+                    const lowerMime = (
+                      'mimeType' in att && typeof att.mimeType === 'string' ? att.mimeType : ''
+                    ).toLowerCase()
+                    const isImage =
+                      lowerMime.startsWith('image/') || /\.(png|jpe?g|gif|webp|bmp|heic|tiff?)$/.test(lowerName)
+                    const isPdfOrDoc =
+                      lowerMime.includes('pdf') || /\.(pdf|docx?|xlsx?|pptx?|txt|csv)$/.test(lowerName)
+                    const opensDirectly = canOpenAttachmentDirectly(att.filename)
+
+                    return (
+                      <Pressable
+                        key={`${m.id}-att-${aIdx}-${att.filename}`}
+                        disabled={isOfflineUncached || isDownloading}
+                        onPress={() => void handleAttachmentPress(m, att, aIdx, false)}
+                        onLongPress={() => {
+                          if (!isOfflineUncached && !isDownloading) {
+                            void handleAttachmentPress(m, att, aIdx, true)
+                          }
+                        }}
+                        accessibilityRole="button"
+                        accessibilityLabel={
+                          isOfflineUncached
+                            ? `${att.filename}, available when online`
+                            : isDownloading
+                              ? `Downloading ${att.filename}, ${progress} percent`
+                              : `Open attachment ${att.filename}`
+                        }
+                        accessibilityState={{ disabled: isOfflineUncached || isDownloading }}
+                        style={({ pressed }) => [
+                          styles.attChip,
+                          {
+                            backgroundColor: theme.bgElevated,
+                            borderColor: isError ? theme.danger : theme.borderSubtle,
+                            opacity: isOfflineUncached ? 0.55 : pressed ? 0.85 : 1
+                          }
+                        ]}
+                      >
+                        <View style={styles.attLeft}>
+                          {isImage ? (
+                            <ImageIcon size={20} color="#84d7af" />
+                          ) : isPdfOrDoc ? (
+                            <FileText size={20} color={theme.accentText} />
+                          ) : (
+                            <Paperclip size={18} color={theme.accentText} />
+                          )}
+                          <View style={styles.attMeta}>
+                            <Text numberOfLines={1} style={[styles.attName, { color: theme.textPrimary }]}>
+                              {att.filename}
+                            </Text>
+                            <View style={styles.attSubRow}>
+                              <Text style={[styles.attSize, { color: theme.textMuted }]}>
+                                {att.sizeLabel}
+                              </Text>
+                              {isDownloading && (
+                                <>
+                                  <Text style={[styles.attSize, { color: theme.textMuted }]}>·</Text>
+                                  <Text style={[styles.attStatus, { color: theme.accentText }]}>
+                                    Downloading…
+                                  </Text>
+                                </>
+                              )}
+                              {isOfflineUncached && (
+                                <>
+                                  <Text style={[styles.attSize, { color: theme.textMuted }]}>·</Text>
+                                  <Text style={[styles.attStatus, { color: theme.textMuted }]}>
+                                    Available when online
+                                  </Text>
+                                </>
+                              )}
+                              {isError && (
+                                <>
+                                  <Text style={[styles.attSize, { color: theme.textMuted }]}>·</Text>
+                                  <Text style={[styles.attStatus, { color: theme.danger }]}>
+                                    Tap to retry
+                                  </Text>
+                                </>
+                              )}
+                            </View>
+                          </View>
+                        </View>
+
+                        <View style={styles.attRight}>
+                          {isDownloading ? (
+                            <View style={styles.progressRingWrap}>
+                              <Svg width={28} height={28} viewBox="0 0 28 28">
+                                <Circle
+                                  cx={14}
+                                  cy={14}
+                                  r={11}
+                                  stroke={theme.borderSubtle}
+                                  strokeWidth={2.5}
+                                  fill="none"
+                                />
+                                <Circle
+                                  cx={14}
+                                  cy={14}
+                                  r={11}
+                                  stroke={theme.accentText}
+                                  strokeWidth={2.5}
+                                  fill="none"
+                                  strokeDasharray={`${circumference}`}
+                                  strokeDashoffset={strokeDashoffset}
+                                  strokeLinecap="round"
+                                  rotation={-90}
+                                  origin="14, 14"
+                                />
+                              </Svg>
+                              <Text style={[styles.progressPct, { color: theme.accentText }]}>
+                                {progress}
+                              </Text>
+                            </View>
+                          ) : isOfflineUncached ? (
+                            <WifiOff size={18} color={theme.textMuted} />
+                          ) : isCached ? (
+                            opensDirectly ? (
+                              <ExternalLink size={18} color={theme.textSecondary} />
+                            ) : (
+                              <Share2 size={18} color={theme.textSecondary} />
+                            )
+                          ) : opensDirectly ? (
+                            <Download size={18} color={theme.textSecondary} />
+                          ) : (
+                            <Share2 size={18} color={theme.textSecondary} />
+                          )}
+                        </View>
+                      </Pressable>
+                    )
+                  })}
                 </View>
               )}
             </View>
@@ -1047,10 +1375,17 @@ export default function ThreadReaderScreen() {
 
         <Pressable
           onPress={() => openCompose('Forward')}
-          accessibilityLabel="Forward"
+          accessibilityLabel={
+            latestAttachments.length > 0 ? 'Forward with attachments' : 'Forward'
+          }
           style={styles.iconBtn}
         >
           <Forward size={20} color={theme.textSecondary} />
+          {latestAttachments.length > 0 && (
+            <View style={[styles.forwardAttBadge, { backgroundColor: theme.accentBtn }]}>
+              <Paperclip size={10} color={theme.onPrimary} />
+            </View>
+          )}
         </Pressable>
       </View>
     </KeyboardAvoidingView>
@@ -1215,21 +1550,67 @@ const styles = StyleSheet.create({
   bodyText: { fontSize: 15, lineHeight: 23, marginTop: 12 },
   attList: {
     marginTop: 12,
-    flexDirection: 'row',
-    flexWrap: 'wrap',
     gap: 8
   },
   attChip: {
-    maxWidth: '100%',
+    width: '100%',
+    minHeight: 48,
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 8,
+    justifyContent: 'space-between',
+    gap: 10,
     paddingHorizontal: 12,
     paddingVertical: 8,
-    borderRadius: 8
+    borderRadius: 10,
+    borderWidth: 1
   },
-  attName: { fontSize: 13, fontWeight: '600', flexShrink: 1 },
-  attSize: { fontSize: 12 },
+  attLeft: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    flex: 1,
+    minWidth: 0
+  },
+  attMeta: {
+    flex: 1,
+    minWidth: 0
+  },
+  attSubRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    marginTop: 1
+  },
+  attName: { fontSize: 13.5, fontWeight: '600' },
+  attSize: { fontSize: 11.5 },
+  attStatus: { fontSize: 11.5, fontWeight: '600' },
+  attRight: {
+    width: 30,
+    height: 30,
+    alignItems: 'center',
+    justifyContent: 'center'
+  },
+  progressRingWrap: {
+    width: 28,
+    height: 28,
+    alignItems: 'center',
+    justifyContent: 'center'
+  },
+  progressPct: {
+    position: 'absolute',
+    fontSize: 9,
+    fontWeight: '700'
+  },
+  forwardAttBadge: {
+    position: 'absolute',
+    top: 7,
+    right: 7,
+    width: 16,
+    height: 16,
+    borderRadius: 999,
+    alignItems: 'center',
+    justifyContent: 'center'
+  },
   aiDraftBand: {
     marginTop: 16,
     padding: 14,

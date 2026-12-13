@@ -1,9 +1,13 @@
 package app.everybox.mailnative
 
+import android.content.ActivityNotFoundException
+import android.content.Intent
 import android.os.Build
+import androidx.core.content.FileProvider
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
 import org.json.JSONObject
+import java.io.File
 
 class EveryBoxMailNativeModule : Module() {
   private val vault: SecretVault by lazy {
@@ -68,7 +72,9 @@ class EveryBoxMailNativeModule : Module() {
           "notifications-2fa",
           "workmanager-sync",
           "imap-idle",
-          "instant-notifications"
+          "instant-notifications",
+          "imap-attachment-stream",
+          "fileprovider-open"
         )
       )
     }
@@ -197,6 +203,33 @@ class EveryBoxMailNativeModule : Module() {
       imapEngine.applyMutations(cfg, action, folderPath, uids.map { it.toLong() }, targetFolderPath)
     }
 
+    AsyncFunction("downloadImapAttachment") { rawConfig: Map<String, Any?>, folderPath: String, uid: Double, partId: String?, filename: String?, destPath: String ->
+      val cfg = buildConfig(rawConfig)
+      imapEngine.downloadAttachment(cfg, folderPath, uid.toLong(), partId, filename, destPath)
+    }
+
+    AsyncFunction("openAttachmentFile") { filePath: String, mimeType: String ->
+      val ctx = appContext.reactContext
+        ?: throw IllegalStateException("React context unavailable for FileProvider")
+      val cleanPath = if (filePath.startsWith("file://")) filePath.removePrefix("file://") else filePath
+      val file = File(cleanPath)
+      if (!file.isFile) {
+        return@AsyncFunction mapOf("ok" to false, "error" to "Cached attachment file not found.")
+      }
+      val authority = "${ctx.packageName}.everybox.fileprovider"
+      val contentUri = FileProvider.getUriForFile(ctx, authority, file)
+      val intent = Intent(Intent.ACTION_VIEW).apply {
+        setDataAndType(contentUri, mimeType.ifBlank { "*/*" })
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+      }
+      try {
+        ctx.startActivity(intent)
+        mapOf("ok" to true)
+      } catch (_: ActivityNotFoundException) {
+        mapOf("ok" to false, "error" to "No installed app can open this file type.")
+      }
+    }
+
     AsyncFunction("sendImapMessage") { rawConfig: Map<String, Any?>, payload: Map<String, Any?> ->
       val cfg = buildConfig(rawConfig)
       @Suppress("UNCHECKED_CAST")
@@ -205,6 +238,17 @@ class EveryBoxMailNativeModule : Module() {
       val ccList = (payload["cc"] as? List<*>)?.map { it.toString() } ?: emptyList()
       @Suppress("UNCHECKED_CAST")
       val bccList = (payload["bcc"] as? List<*>)?.map { it.toString() } ?: emptyList()
+      val rawAttachments = (payload["attachments"] as? List<*>) ?: emptyList<Any?>()
+      val attachments = rawAttachments.mapNotNull { item ->
+        val m = item as? Map<*, *> ?: return@mapNotNull null
+        val localPath = m["localPath"]?.toString()?.trim().orEmpty()
+        if (localPath.isEmpty()) return@mapNotNull null
+        NativeOutboundAttachment(
+          localPath = if (localPath.startsWith("file://")) localPath.removePrefix("file://") else localPath,
+          filename = m["filename"]?.toString()?.trim().orEmpty().ifEmpty { File(localPath).name },
+          mimeType = m["mimeType"]?.toString()?.trim().orEmpty().ifEmpty { "application/octet-stream" }
+        )
+      }
 
       imapEngine.sendMessage(
         cfg = cfg,
@@ -216,7 +260,8 @@ class EveryBoxMailNativeModule : Module() {
         bodyText = payload["bodyText"]?.toString() ?: "",
         inReplyTo = payload["inReplyTo"]?.toString(),
         references = payload["references"]?.toString(),
-        sentFolderPath = payload["sentFolderPath"]?.toString()
+        sentFolderPath = payload["sentFolderPath"]?.toString(),
+        attachments = attachments
       )
     }
   }

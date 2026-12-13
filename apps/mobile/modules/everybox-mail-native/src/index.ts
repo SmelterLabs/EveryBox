@@ -30,9 +30,18 @@ export interface NativeImapAddress {
 }
 
 export interface NativeImapAttachment {
+  id?: string
+  partId?: string
   filename: string
   contentType: string
+  mimeType?: string
   size: number
+}
+
+export interface NativeOutboundAttachment {
+  localPath: string
+  filename: string
+  mimeType: string
 }
 
 export interface NativeImapMessage {
@@ -116,6 +125,7 @@ export interface NativeSendPayload {
   inReplyTo?: string
   references?: string
   sentFolderPath?: string
+  attachments?: NativeOutboundAttachment[]
 }
 
 interface EveryBoxMailNativeModuleType {
@@ -150,6 +160,18 @@ interface EveryBoxMailNativeModuleType {
     uids: number[],
     targetFolderPath: string | null
   ): Promise<{ ok: boolean; skipped?: boolean; error?: string }>
+  downloadImapAttachment?(
+    config: NativeImapConfig,
+    folderPath: string,
+    uid: number,
+    partId: string | null,
+    filename: string | null,
+    destPath: string
+  ): Promise<{ ok: boolean; filePath: string; size: number }>
+  openAttachmentFile?(
+    filePath: string,
+    mimeType: string
+  ): Promise<{ ok: boolean; error?: string }>
   sendImapMessage(
     config: NativeImapConfig,
     payload: NativeSendPayload
@@ -266,6 +288,35 @@ export async function applyImapMutations(
     if (!res.ok) return res
   }
   return { ok: true }
+}
+
+export function downloadImapAttachment(
+  config: NativeImapConfig,
+  folderPath: string,
+  uid: number,
+  partId: string | null,
+  filename: string | null,
+  destPath: string
+): Promise<{ ok: boolean; filePath: string; size: number }> {
+  const native = requireNative()
+  if (!native.downloadImapAttachment) {
+    throw new Error('Native IMAP attachment download is unavailable in this build.')
+  }
+  return native.downloadImapAttachment(config, folderPath, uid, partId, filename, destPath)
+}
+
+export async function openAttachmentFile(
+  filePath: string,
+  mimeType: string
+): Promise<{ ok: boolean; error?: string }> {
+  if (!NativeModule?.openAttachmentFile) {
+    return { ok: false, error: 'Native FileProvider viewer is unavailable in this runtime.' }
+  }
+  try {
+    return await NativeModule.openAttachmentFile(filePath, mimeType)
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) }
+  }
 }
 
 export function sendImapMessage(

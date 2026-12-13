@@ -21,6 +21,16 @@
         android:value="Keeps a connection to the user's own mail servers open so new-mail notifications arrive right away" />
     </service>
 
+    <provider
+      android:name="androidx.core.content.FileProvider"
+      android:authorities="${applicationId}.everybox.fileprovider"
+      android:exported="false"
+      android:grantUriPermissions="true">
+      <meta-data
+        android:name="android.support.FILE_PROVIDER_PATHS"
+        android:resource="@xml/everybox_attachment_paths" />
+    </provider>
+
     <receiver
       android:name="app.everybox.mailnative.InstantMailRestartReceiver"
       android:exported="false">
