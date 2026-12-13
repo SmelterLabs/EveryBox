@@ -3,7 +3,13 @@ import type { GlassmailDB } from '../db/database'
 import type { SecretStore } from '../security/secrets'
 import type { CalendarEvent, Message, VoiceProfile, VoiceProfileKind } from '../../shared/types'
 import { extractEmailImages } from './images'
-import { completeAI, fenceUntrusted, type AIPriority } from './provider'
+import {
+  classifyAIError,
+  completeAI,
+  fenceUntrusted,
+  type AIErrorCategory,
+  type AIPriority
+} from './provider'
 
 // Builds the reply prompt from plain inputs. Everything that came from mail (the thread, the user's other
 // sent mail, calendar titles) sits inside the untrusted block. Other threads' sent mail and the calendar
@@ -86,7 +92,13 @@ export async function draftVoiceMatchedReply(opts: {
   priority?: AIPriority
   db: GlassmailDB
   secrets: SecretStore
-}): Promise<{ draft: string; providerLabel: string; error?: string }> {
+}): Promise<{
+  draft: string
+  providerLabel: string
+  error?: string
+  errorCategory?: AIErrorCategory
+  retryAfterMs?: number
+}> {
   const settings = opts.db.getSettings()
   const detail = opts.threadId ? opts.db.getThreadDetail(opts.threadId) : null
 
@@ -120,11 +132,13 @@ export async function draftVoiceMatchedReply(opts: {
     )
     return { draft: res.text.trim(), providerLabel: res.providerLabel }
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err)
+    const classified = classifyAIError(err)
     return {
       draft: '',
       providerLabel: `AI Error (${settings.ai.provider})`,
-      error: msg
+      error: classified.message,
+      errorCategory: classified.category,
+      retryAfterMs: classified.retryAfterMs
     }
   }
 }

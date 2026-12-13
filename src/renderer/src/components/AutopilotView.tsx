@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react'
 import {
+  AlertTriangle,
   Check,
   ChevronDown,
   Eye,
@@ -8,6 +9,7 @@ import {
   Plus,
   RefreshCw,
   RotateCcw,
+  Settings,
   Sparkles,
   Trash2,
   Users,
@@ -133,6 +135,7 @@ export const AutopilotView: React.FC = () => {
     refreshAll,
     setActiveView,
     selectThread,
+    openSettings,
     clearAutopilotDraftPrompt,
     acceptHabitSuggestion,
     dismissHabitSuggestion,
@@ -169,6 +172,12 @@ export const AutopilotView: React.FC = () => {
   const preDraftAlwaysSenders = settings?.autopilot?.preDraftAlwaysSenders || []
   const preDraftExcludedSenders = settings?.autopilot?.preDraftExcludedSenders || []
   const autoClean2FAHours = settings?.autopilot?.autoClean2FAHours ?? null
+  const activeAiProvider = settings?.ai?.provider
+  const configuredBackgroundProvider = settings?.ai?.backgroundProvider
+  const isAgentCliWithoutBackground =
+    (activeAiProvider === 'codex-cli' || activeAiProvider === 'antigravity-cli') &&
+    !configuredBackgroundProvider
+  const activeAgentCliName = activeAiProvider === 'codex-cli' ? 'Codex CLI' : 'Antigravity CLI'
 
   const updateAutopilotSettings = async (patch: {
     autoPreDraftPeople?: boolean
@@ -368,6 +377,43 @@ export const AutopilotView: React.FC = () => {
       {/* Scrollable Body */}
       <div className="flex-1 overflow-y-auto px-8 py-6">
         <div className="mx-auto max-w-4xl space-y-8">
+          {isAgentCliWithoutBackground && (
+            <div
+              role="status"
+              data-testid="autopilot-agent-cli-warning"
+              className="flex flex-wrap items-start justify-between gap-4 rounded-2xl border px-5 py-4"
+              style={{
+                background: 'color-mix(in srgb, #f5b841 10%, var(--bg-elevated))',
+                borderColor: 'color-mix(in srgb, #f5b841 42%, var(--border-subtle))'
+              }}
+            >
+              <div className="flex min-w-0 flex-1 items-start gap-3">
+                <AlertTriangle size={18} className="mt-0.5 shrink-0" style={{ color: '#e5a424' }} />
+                <div className="min-w-0">
+                  <div className="text-[13.5px] font-semibold" style={{ color: 'var(--text-primary)' }}>
+                    {activeAgentCliName} does not run unattended in the background
+                  </div>
+                  <p className="mt-1 text-[12px] leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
+                    For safety, agent CLIs only run when you ask for a summary or draft. Background triage, semantic AI rules, and reply pre-drafts are paused until you pick a local or cloud background provider in AI Settings.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => openSettings('ai')}
+                className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border px-3.5 py-2 text-[12px] font-semibold transition hover:bg-[var(--bg-hover)]"
+                style={{
+                  background: 'var(--bg-main)',
+                  borderColor: 'var(--border-strong)',
+                  color: 'var(--text-primary)'
+                }}
+              >
+                <Settings size={13} />
+                <span>Open AI Settings</span>
+              </button>
+            </div>
+          )}
+
           {/* 0. Learned Suggestions (shown when pending suggestions exist) */}
           {habitSuggestions.length > 0 && (
             <section

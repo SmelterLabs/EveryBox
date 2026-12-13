@@ -80,6 +80,8 @@ export type AIProviderType =
   | 'openai'
   | 'grok'
 
+export type BackgroundAIProviderType = Exclude<AIProviderType, 'codex-cli' | 'antigravity-cli'>
+
 export interface Account {
   id: string
   provider: AccountProvider
@@ -391,6 +393,7 @@ export interface DecisionAISettings {
 
 export interface AISettings {
   provider: AIProviderType
+  backgroundProvider?: BackgroundAIProviderType
   localOpenAiUrl?: string
   localOpenAiModel?: string
   ollamaUrl: string

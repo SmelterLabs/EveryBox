@@ -11,14 +11,127 @@ import type {
   ThreadSummary,
   WaitingOnYouItem
 } from '../../shared/types'
-import { completeAI, fenceUntrusted } from './provider'
-import { ruleActionsForThread } from './rules'
+import { completeAI, fenceUntrusted, type AIErrorCategory } from './provider'
+import { evaluateRuleActionsForThread } from './rules'
 import { draftVoiceMatchedReply } from './writer'
+
+export interface PreDraftRetryState {
+  attempts: number
+  nextRetryAt: number
+  lastErrorCategory?: AIErrorCategory
+  permanent?: boolean
+}
+
+const PRE_DRAFT_MAX_ATTEMPTS = 4
+const PRE_DRAFT_BASE_COOLDOWN_MS = 60_000
+const PRE_DRAFT_MAX_COOLDOWN_MS = 15 * 60_000
+const PRE_DRAFT_UNATTENDED_COOLDOWN_MS = 5 * 60_000
+const PRE_DRAFT_TRACKER_MAX_ENTRIES = 5_000
 
 // Track (ruleId:threadId) pairs already handled in this process so rules don't re-fire in loops
 const processedRuleThreads = new Set<string>()
-const attemptedPreDraftThreads = new Set<string>()
+const preDraftRetryState = new Map<string, PreDraftRetryState>()
 let autopilotRunning = false
+
+export function resetPreDraftRetryState(): void {
+  preDraftRetryState.clear()
+}
+
+export function getPreDraftRetryState(threadId: string): PreDraftRetryState | undefined {
+  return preDraftRetryState.get(threadId)
+}
+
+function canAttemptPreDraft(threadId: string, now = Date.now()): boolean {
+  const state = preDraftRetryState.get(threadId)
+  if (!state) return true
+  if (state.permanent || state.attempts >= PRE_DRAFT_MAX_ATTEMPTS) return false
+  return now >= state.nextRetryAt
+}
+
+function prunePreDraftRetryState(): void {
+  if (preDraftRetryState.size <= PRE_DRAFT_TRACKER_MAX_ENTRIES) return
+  const overflow = preDraftRetryState.size - PRE_DRAFT_TRACKER_MAX_ENTRIES
+  let removed = 0
+  for (const key of preDraftRetryState.keys()) {
+    preDraftRetryState.delete(key)
+    removed++
+    if (removed >= overflow) break
+  }
+}
+
+function markPreDraftSkippedPermanently(threadId: string): void {
+  preDraftRetryState.set(threadId, {
+    attempts: PRE_DRAFT_MAX_ATTEMPTS,
+    nextRetryAt: Number.POSITIVE_INFINITY,
+    permanent: true
+  })
+  prunePreDraftRetryState()
+}
+
+function recordPreDraftOutcome(
+  threadId: string,
+  res: { draft: string; error?: string; errorCategory?: AIErrorCategory; retryAfterMs?: number },
+  now = Date.now()
+): { succeeded: boolean; retryable: boolean } {
+  if (res.draft && !res.error) {
+    preDraftRetryState.delete(threadId)
+    return { succeeded: true, retryable: false }
+  }
+
+  const prev = preDraftRetryState.get(threadId)
+  const category = res.errorCategory ?? 'permanent'
+
+  if (category === 'transient') {
+    const attempts = (prev?.attempts ?? 0) + 1
+    if (attempts >= PRE_DRAFT_MAX_ATTEMPTS) {
+      preDraftRetryState.set(threadId, {
+        attempts,
+        nextRetryAt: Number.POSITIVE_INFINITY,
+        lastErrorCategory: category,
+        permanent: true
+      })
+      prunePreDraftRetryState()
+      console.warn('[EveryBox Autopilot] pre-draft retry budget exhausted', {
+        threadId,
+        attempts,
+        category,
+        error: res.error
+      })
+      return { succeeded: false, retryable: false }
+    }
+    const expCooldown = PRE_DRAFT_BASE_COOLDOWN_MS * Math.pow(2, attempts - 1)
+    const cooldownMs = Math.min(PRE_DRAFT_MAX_COOLDOWN_MS, Math.max(expCooldown, res.retryAfterMs ?? 0))
+    preDraftRetryState.set(threadId, {
+      attempts,
+      nextRetryAt: now + cooldownMs,
+      lastErrorCategory: category,
+      permanent: false
+    })
+    prunePreDraftRetryState()
+    return { succeeded: false, retryable: true }
+  }
+
+  if (category === 'unattended-blocked') {
+    // Cooldown rather than permanent ban so configuring a background provider recovers automatically.
+    preDraftRetryState.set(threadId, {
+      attempts: prev?.attempts ?? 0,
+      nextRetryAt: now + PRE_DRAFT_UNATTENDED_COOLDOWN_MS,
+      lastErrorCategory: category,
+      permanent: false
+    })
+    prunePreDraftRetryState()
+    return { succeeded: false, retryable: true }
+  }
+
+  preDraftRetryState.set(threadId, {
+    attempts: (prev?.attempts ?? 0) + 1,
+    nextRetryAt: Number.POSITIVE_INFINITY,
+    lastErrorCategory: category,
+    permanent: true
+  })
+  prunePreDraftRetryState()
+  return { succeeded: false, retryable: false }
+}
 
 function heuristicCompileRule(prompt: string): Omit<AutopilotRule, 'id' | 'runCount' | 'lastRunAt' | 'createdAt'> {
   const lower = prompt.toLowerCase()
@@ -239,7 +352,23 @@ export async function runAutopilotPass(
           processedRuleThreads.add(key)
           continue
         }
-        let actions = await ruleActionsForThread(t, rule, db, secrets, knownSenders)
+        const evalRes = await evaluateRuleActionsForThread(t, rule, db, secrets, knownSenders)
+        if (evalRes.error) {
+          if (evalRes.error.category === 'unattended-blocked') {
+            // Agent CLI has no configured background provider; skip remaining threads for this AI rule in this pass
+            break
+          }
+          if (evalRes.error.category === 'transient') {
+            console.warn('[EveryBox Autopilot] transient AI rule evaluation error', {
+              ruleId: rule.id,
+              threadId: t.id,
+              category: evalRes.error.category,
+              error: evalRes.error.message
+            })
+          }
+          continue
+        }
+        let actions = evalRes.actions
         const isMove = (a: AutopilotAction): boolean => a.type === 'archive' || a.type === 'trash' || a.type === 'moveToFolder'
         // The rule was judged on the newest message, but these actions reach the whole thread. A sign-in code rule
         // acts only when every message carries a code; a move skips a thread holding mail from another sender
@@ -261,6 +390,7 @@ export async function runAutopilotPass(
         const summaries: string[] = []
         let actionType: string | undefined
         let undoAction: 'restoreInbox' | 'markUnread' | 'unstar' | null = null
+        let retryablePreDraftFailure = false
 
         // alreadyIn: messages already in the folder the thread is moving to are left where they are. On the
         // mail server, "move to Trash" for a message that is in Trash would delete it for good.
@@ -347,8 +477,7 @@ export async function runAutopilotPass(
               if (!actionType) actionType = 'notify'
             }
           } else if (act.type === 'preDraft') {
-            if (!db.getPreDraft(t.id, { includeDismissed: true }) && !attemptedPreDraftThreads.has(t.id)) {
-              attemptedPreDraftThreads.add(t.id)
+            if (!db.getPreDraft(t.id, { includeDismissed: true }) && canAttemptPreDraft(t.id)) {
               const detail = db.getThreadDetail(t.id)
               const latestMsg = detail?.messages[detail.messages.length - 1]
               const res = await draftVoiceMatchedReply({
@@ -359,7 +488,8 @@ export async function runAutopilotPass(
                 db,
                 secrets
               })
-              if (res.draft && !res.error) {
+              const outcome = recordPreDraftOutcome(t.id, res)
+              if (outcome.succeeded) {
                 db.upsertPreDraft({
                   threadId: t.id,
                   accountId: t.accountId,
@@ -373,9 +503,15 @@ export async function runAutopilotPass(
                 })
                 summaries.push('Pre-drafted reply')
                 if (!actionType) actionType = 'preDraft'
+              } else if (outcome.retryable) {
+                retryablePreDraftFailure = true
               }
             }
           }
+        }
+
+        if (summaries.length === 0 && retryablePreDraftFailure) {
+          processedRuleThreads.delete(key)
         }
 
         if (summaries.length > 0) {
@@ -437,7 +573,6 @@ export async function runAutopilotPass(
         latestMsgId: string | undefined,
         label: string
       ): Promise<boolean> => {
-        attemptedPreDraftThreads.add(t.id)
         const res = await draftVoiceMatchedReply({
           accountId: t.accountId,
           threadId: t.id,
@@ -446,7 +581,8 @@ export async function runAutopilotPass(
           db,
           secrets
         })
-        if (res.draft && !res.error) {
+        const outcome = recordPreDraftOutcome(t.id, res)
+        if (outcome.succeeded) {
           // Gate 6: persist with messageId, status: 'ready', source: 'auto'
           db.upsertPreDraft({
             threadId: t.id,
@@ -493,7 +629,7 @@ export async function runAutopilotPass(
         const accEmail = (t.accountEmail || '').toLowerCase()
         if (!fromEmail || fromEmail === accEmail) return { pass: false }
         if (matchesList(fromEmail, excludedSenders)) return { pass: false }
-        if (attemptedPreDraftThreads.has(t.id)) return { pass: false }
+        if (!canAttemptPreDraft(t.id, now)) return { pass: false }
 
         // Lane 1 Silent Safe Tuning: respect learned/locked sender preferences at 0 tokens
         const isExplicitAlways = matchesList(fromEmail, alwaysSenders)
@@ -534,7 +670,7 @@ export async function runAutopilotPass(
               fullBodyCheck
             )
           ) {
-            attemptedPreDraftThreads.add(t.id)
+            markPreDraftSkippedPermanently(t.id)
             return { pass: false }
           }
 

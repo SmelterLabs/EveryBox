@@ -17,6 +17,7 @@ import type {
   AccountSwitchBehavior,
   AIProviderType,
   AppSettings,
+  BackgroundAIProviderType,
   DecisionAISettings,
   DecisionProvider,
   DecisionProviderTestResult,
@@ -1808,6 +1809,95 @@ export const SettingsModal: React.FC = () => {
                     )
                   })()}
 
+                  {/* Background / Failover AI Provider Card */}
+                  {(() => {
+                    const bgProvider = draft.ai.backgroundProvider || ''
+                    const mainIsAgentCli =
+                      draft.ai.provider === 'codex-cli' || draft.ai.provider === 'antigravity-cli'
+                    const bgProviderLabels: Record<BackgroundAIProviderType, string> = {
+                      'local-openai': 'Local OpenAI-compatible Server',
+                      ollama: 'Ollama (Local)',
+                      lmstudio: 'LM Studio (Local)',
+                      'claude-cli': 'Claude CLI (Subscription)',
+                      anthropic: 'Anthropic API',
+                      gemini: 'Google Gemini API',
+                      openai: 'OpenAI API',
+                      grok: 'Grok (xAI API)'
+                    }
+                    const bgOptions: { id: BackgroundAIProviderType; label: string }[] = [
+                      { id: 'local-openai', label: bgProviderLabels['local-openai'] },
+                      { id: 'ollama', label: bgProviderLabels.ollama },
+                      { id: 'lmstudio', label: bgProviderLabels.lmstudio },
+                      { id: 'claude-cli', label: bgProviderLabels['claude-cli'] },
+                      { id: 'anthropic', label: bgProviderLabels.anthropic },
+                      { id: 'gemini', label: bgProviderLabels.gemini },
+                      { id: 'openai', label: bgProviderLabels.openai },
+                      { id: 'grok', label: bgProviderLabels.grok }
+                    ]
+
+                    return (
+                      <div
+                        className="space-y-3 rounded-xl border p-4"
+                        style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
+                      >
+                        <div>
+                          <div className="flex items-center gap-2">
+                            <Shield size={14} style={{ color: 'var(--accent-text)' }} />
+                            <h4 className="text-[13.5px] font-semibold">Background &amp; Failover AI Provider</h4>
+                          </div>
+                          <p className="mt-0.5 text-[12px]" style={{ color: 'var(--text-muted)' }}>
+                            Optional non-agent provider used for unattended triage, semantic rules, and pre-drafts when your main provider is an agent CLI or hits transient outages. Interactive summaries and drafts keep using your main provider.
+                          </p>
+                        </div>
+
+                        <div className="space-y-1.5">
+                          <label
+                            htmlFor="background-ai-provider-select"
+                            className="block text-[12px] font-medium"
+                            style={{ color: 'var(--text-secondary)' }}
+                          >
+                            Background Provider (Opt-in)
+                          </label>
+                          <select
+                            id="background-ai-provider-select"
+                            value={bgProvider}
+                            onChange={(e) => {
+                              const val = e.target.value as BackgroundAIProviderType | ''
+                              void updateAndSave({
+                                ...draft,
+                                ai: {
+                                  ...draft.ai,
+                                  backgroundProvider: val || undefined
+                                }
+                              })
+                            }}
+                            className="w-full rounded-lg border px-3 py-2 text-[12.5px] outline-none"
+                            style={{ background: 'var(--bg-main)', borderColor: 'var(--border-strong)' }}
+                          >
+                            <option value="">None (use main provider only)</option>
+                            {bgOptions.map((opt) => (
+                              <option key={opt.id} value={opt.id}>
+                                {opt.label}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+
+                        <p className="text-[11.5px]" style={{ color: 'var(--text-secondary)' }}>
+                          {!bgProvider
+                            ? mainIsAgentCli
+                              ? 'Codex CLI and Antigravity CLI never run unattended on incoming mail. Pick a local or cloud provider above to enable background triage, AI rules, and pre-drafts.'
+                              : 'No background failover is set. Saved API keys for other cloud services are never used automatically without your explicit choice here.'
+                            : bgProvider === 'local-openai' || bgProvider === 'ollama' || bgProvider === 'lmstudio'
+                              ? `Background workflows route to ${bgProviderLabels[bgProvider]} and stay on this computer.`
+                              : bgProvider === 'claude-cli'
+                                ? 'Background workflows route to Claude CLI (tools disabled) using your subscription.'
+                                : `Background workflows explicitly fail over to ${bgProviderLabels[bgProvider]}. Make sure its API key is saved above.`}
+                        </p>
+                      </div>
+                    )
+                  })()}
+
                   {/* Fast Sorter (Decision AI) Card */}
                   {(() => {
                     const decision: DecisionAISettings = draft.ai.decision || {
@@ -1938,8 +2028,21 @@ export const SettingsModal: React.FC = () => {
                                 if (p === 'gemini-decisions') return 'Each new email is sent to Google (Gemini) servers for triage.'
                                 if (p === 'openai-decisions') return 'Each new email is sent to OpenAI servers for triage.'
                                 const main = draft.ai.provider
-                                if (main === 'claude-cli' || main === 'codex-cli' || main === 'antigravity-cli') {
-                                  return 'Background triage does not run while an agent CLI is the main AI provider.'
+                                const bg = draft.ai.backgroundProvider
+                                if (main === 'codex-cli' || main === 'antigravity-cli') {
+                                  if (bg) {
+                                    if (bg === 'local-openai' || bg === 'ollama' || bg === 'lmstudio') {
+                                      return 'New email is triaged by your configured local background provider and stays on this computer.'
+                                    }
+                                    if (bg === 'claude-cli') {
+                                      return 'New email is triaged by your configured Claude CLI background provider.'
+                                    }
+                                    return `New email is triaged by your configured background provider (${{ anthropic: 'Anthropic', gemini: 'Google (Gemini)', openai: 'OpenAI', grok: 'xAI (Grok)' }[bg]}).`
+                                  }
+                                  return 'Background triage does not run while an agent CLI is the main AI provider unless you pick a Background Provider above.'
+                                }
+                                if (main === 'claude-cli') {
+                                  return 'New email is triaged by Claude CLI (tools disabled) using your subscription.'
                                 }
                                 if (main === 'local-openai' || main === 'ollama' || main === 'lmstudio') {
                                   return 'New email is triaged by your main AI provider, the local server set above, and stays on this computer.'
