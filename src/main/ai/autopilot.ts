@@ -12,7 +12,7 @@ import type {
   WaitingOnYouItem
 } from '../../shared/types'
 import { completeAI, fenceUntrusted } from './provider'
-import { ruleActionsForThread } from './rules'
+import { evaluateRuleForThread } from './rules'
 import { draftVoiceMatchedReply } from './writer'
 
 // Track (ruleId:threadId) pairs already handled in this process so rules don't re-fire in loops
@@ -222,12 +222,14 @@ export async function runAutopilotPass(
     const rules = db.listAutopilotRules().filter((r) => r.enabled)
     const knownSenders = db.getKnownCorrespondentEmails()
     let movesLeft = 20
+    let blockedCountChanged = false
     // A rule is done with a thread only for the received messages it held at the time: when new mail joins the
     // thread (a second copy of a mailing, a follow-up), the rule runs on it again.
     const inboundKeysByThread = new Map<string, string[]>()
     if (processedRuleThreads.size > 20_000) processedRuleThreads.clear()
     for (const rule of rules) {
       let ruleMatched = 0
+      let unknownSenderBlocked = 0
       for (const t of inboxThreads) {
         let messageKeys = inboundKeysByThread.get(t.id)
         if (!messageKeys) {
@@ -239,7 +241,12 @@ export async function runAutopilotPass(
           processedRuleThreads.add(key)
           continue
         }
-        let actions = await ruleActionsForThread(t, rule, db, secrets, knownSenders)
+        const evaluation = await evaluateRuleForThread(t, rule, db, secrets, knownSenders)
+        if (evaluation.blockedByUnknownSender) {
+          unknownSenderBlocked++
+          continue
+        }
+        let actions = evaluation.actions
         const isMove = (a: AutopilotAction): boolean => a.type === 'archive' || a.type === 'trash' || a.type === 'moveToFolder'
         // The rule was judged on the newest message, but these actions reach the whole thread. A sign-in code rule
         // acts only when every message carries a code; a move skips a thread holding mail from another sender
@@ -399,6 +406,11 @@ export async function runAutopilotPass(
       }
       if (ruleMatched > 0) {
         db.recordAutopilotRuleRun(rule.id, ruleMatched)
+      }
+      const nextBlockedCount = rule.allowUnknownSenders ? 0 : unknownSenderBlocked
+      if (nextBlockedCount !== (rule.unknownSenderBlockedCount || 0)) {
+        db.setAutopilotRuleUnknownSenderBlockedCount(rule.id, nextBlockedCount)
+        blockedCountChanged = true
       }
     }
 
@@ -603,7 +615,7 @@ export async function runAutopilotPass(
       }
     }
 
-    if (actionsTaken > 0) {
+    if (actionsTaken > 0 || blockedCountChanged) {
       broadcast()
     }
     return { actionsTaken }

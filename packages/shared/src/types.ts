@@ -548,6 +548,8 @@ export interface AutopilotRule {
   lastRunAt?: number | null
   createdAt: number
   source?: 'manual' | 'learned'
+  allowUnknownSenders?: boolean
+  unknownSenderBlockedCount?: number
 }
 
 export interface AutopilotLogEntry {

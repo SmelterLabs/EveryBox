@@ -306,6 +306,7 @@ export async function acceptHabitSuggestion(
   let conditions: AutopilotCondition = {}
   let actions: AutopilotAction[] = []
   let name = suggestion.title
+  let allowUnknownSenders = false
 
   if (suggestion.kind === 'sender_archive' || suggestion.kind === 'sender_trash' || suggestion.kind === 'sender_move') {
     // Deterministic 0-token rule for exactly this address, never a whole domain
@@ -334,6 +335,7 @@ export async function acceptHabitSuggestion(
       suggestion.kind === 'bundle_move' && suggestion.targetFolder
         ? [{ type: 'moveToFolder', folderName: suggestion.targetFolder }]
         : [{ type: 'archive' }]
+    allowUnknownSenders = true
   } else {
     const compiled = await compileNaturalLanguageRule(suggestion.rulePrompt, db, secrets)
     name = compiled.rule.name
@@ -351,7 +353,9 @@ export async function acceptHabitSuggestion(
     runCount: 0,
     lastRunAt: null,
     createdAt: now,
-    source: 'learned'
+    source: 'learned',
+    allowUnknownSenders,
+    unknownSenderBlockedCount: 0
   }
 
   db.upsertAutopilotRule(rule)

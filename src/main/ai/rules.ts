@@ -1,6 +1,32 @@
 import type { GlassmailDB } from '../db/database'
-import type { AutopilotAction, AutopilotRule, ThreadSummary } from '../../shared/types'
+import type { AutopilotAction, AutopilotCondition, AutopilotRule, ThreadSummary } from '../../shared/types'
 import { completeAI, fenceUntrusted, type SecretReader } from './provider'
+
+export interface RuleThreadEvaluation {
+  matched: boolean
+  actions: AutopilotAction[]
+  blockedByUnknownSender: boolean
+  blockedBySafetyLock: boolean
+}
+
+export function isAiOnlyRule(c: AutopilotCondition): boolean {
+  return (
+    Boolean(c.aiPrompt) &&
+    !c.fromContains &&
+    !c.subjectContains &&
+    !c.bodyContains &&
+    !c.category &&
+    !c.hasSignInCode
+  )
+}
+
+function isPassiveAction(a: AutopilotAction): boolean {
+  return a.type === 'star' || a.type === 'notify' || a.type === 'preDraft'
+}
+
+function isReversibleNonPassiveAction(a: AutopilotAction): boolean {
+  return a.type === 'archive' || a.type === 'moveToFolder' || a.type === 'markRead'
+}
 
 // A sender pattern is an exact address, or a domain when it starts with '@' (a bare 'example.com'
 // from older rules counts as a domain too). The display name is never compared.
@@ -13,41 +39,62 @@ export function senderMatches(email: string, pattern: string): boolean {
   return address.includes('@') && (addressDomain === domain || addressDomain.endsWith(`.${domain}`))
 }
 
-// Returns the rule's actions to apply to this thread; empty when the rule does not match.
-// A rule with no conditions matches nothing. When the only content conditions are judged by AI,
-// mail from someone the user has never written to may be starred, notified or pre-drafted,
-// but not trashed, archived, moved or marked read.
-export async function ruleActionsForThread(
+export type RuleEvaluationDB = Pick<
+  GlassmailDB,
+  'getThreadAiMeta' | 'getSettings' | 'getRuleAiAnswer' | 'saveRuleAiAnswer'
+> &
+  Partial<Pick<GlassmailDB, 'getSenderProfile'>>
+
+// Evaluates a rule against a thread and returns matched status, allowed actions, and guardrail flags.
+// A rule with no conditions matches nothing. When the only content conditions are judged by AI:
+// - By default (allowUnknownSenders falsy), mail from someone the user has never written to may only be
+//   starred, notified, or pre-drafted.
+// - When allowUnknownSenders is true, reversible actions (archive, moveToFolder, markRead) are also
+//   allowed on unknown senders, EXCEPT trash is always blocked and Human Safety Lock blocks non-passive
+//   actions on security, action, or vip threads.
+export async function evaluateRuleForThread(
   t: ThreadSummary,
   rule: AutopilotRule,
-  db: Pick<GlassmailDB, 'getThreadAiMeta' | 'getSettings' | 'getRuleAiAnswer' | 'saveRuleAiAnswer'>,
+  db: RuleEvaluationDB,
   secrets: SecretReader,
   knownSenders: Set<string>
-): Promise<AutopilotAction[]> {
+): Promise<RuleThreadEvaluation> {
+  const noMatch: RuleThreadEvaluation = {
+    matched: false,
+    actions: [],
+    blockedByUnknownSender: false,
+    blockedBySafetyLock: false
+  }
   const c = rule.conditions
-  if (!Object.values(c).some((v) => v !== undefined && v !== '' && v !== false && v !== 0)) return []
-  if (c.fromContains && !senderMatches(t.latestFrom.email, c.fromContains)) return []
-  if (c.subjectContains && !t.subject.toLowerCase().includes(c.subjectContains.toLowerCase())) return []
-  if (c.bodyContains && !t.snippet.toLowerCase().includes(c.bodyContains.toLowerCase())) return []
-  if (c.category && t.category !== c.category) return []
-  if (c.hasSignInCode && !t.signInCode) return []
-  if (c.olderThanHours && c.olderThanHours > 0 && (Date.now() - t.lastMessageAt) / 3600_000 < c.olderThanHours) return []
+  if (!Object.values(c).some((v) => v !== undefined && v !== '' && v !== false && v !== 0)) return noMatch
+  if (c.fromContains && !senderMatches(t.latestFrom.email, c.fromContains)) return noMatch
+  if (c.subjectContains && !t.subject.toLowerCase().includes(c.subjectContains.toLowerCase())) return noMatch
+  if (c.bodyContains && !t.snippet.toLowerCase().includes(c.bodyContains.toLowerCase())) return noMatch
+  if (c.category && t.category !== c.category) return noMatch
+  if (c.hasSignInCode && !t.signInCode) return noMatch
+  if (c.olderThanHours && c.olderThanHours > 0 && (Date.now() - t.lastMessageAt) / 3600_000 < c.olderThanHours) return noMatch
+
+  let meta: ReturnType<RuleEvaluationDB['getThreadAiMeta']> | undefined
+  const getMeta = () => {
+    if (meta === undefined) meta = db.getThreadAiMeta(t.id)
+    return meta
+  }
 
   if (c.aiPrompt) {
     // Reuse single-pass Decision AI rule evaluation when already persisted for this message timestamp
-    const meta = db.getThreadAiMeta(t.id)
+    const threadMeta = getMeta()
     // The answer, match or not, is stored per rule wording and the thread's latest message, so the model is
     // asked once per new message, not on every pass or after every restart.
     let matched = db.getRuleAiAnswer(rule.id, t.id, c.aiPrompt, t.lastMessageAt)
     if (
       matched === undefined &&
-      meta &&
-      meta.classifiedMsgAt === t.lastMessageAt &&
-      meta.modelLabel &&
-      meta.modelLabel !== 'tier0-rules' &&
-      Array.isArray(meta.matchedRuleIds)
+      threadMeta &&
+      threadMeta.classifiedMsgAt === t.lastMessageAt &&
+      threadMeta.modelLabel &&
+      threadMeta.modelLabel !== 'tier0-rules' &&
+      Array.isArray(threadMeta.matchedRuleIds)
     ) {
-      matched = meta.matchedRuleIds.includes(rule.id)
+      matched = threadMeta.matchedRuleIds.includes(rule.id)
     }
     if (matched === undefined) {
       const email = `From: ${t.latestFrom.name} <${t.latestFrom.email}>\nSubject: ${t.subject.slice(0, 300)}\nSnippet: ${t.snippet}`
@@ -63,14 +110,71 @@ export async function ruleActionsForThread(
         secrets
       ).catch(() => null)
       // A failed call is not remembered, so the rule is asked again once the provider works.
-      if (!res) return []
+      if (!res) return noMatch
       matched = /^yes\b/i.test(res.text.trim())
       db.saveRuleAiAnswer(rule.id, t.id, c.aiPrompt, t.lastMessageAt, matched)
     }
-    if (!matched) return []
+    if (!matched) return noMatch
   }
 
-  const aiOnly = Boolean(c.aiPrompt) && !c.fromContains && !c.subjectContains && !c.bodyContains && !c.category && !c.hasSignInCode
-  if (!aiOnly || knownSenders.has(t.latestFrom.email.toLowerCase().trim())) return rule.actions
-  return rule.actions.filter((a) => a.type === 'star' || a.type === 'notify' || a.type === 'preDraft')
+  const aiOnly = isAiOnlyRule(c)
+  const senderEmail = t.latestFrom.email.toLowerCase().trim()
+  const isKnown = knownSenders.has(senderEmail)
+
+  // Runtime Human Safety Lock: prevent allowUnknownSenders rules from acting on security, action, or vip threads.
+  if (aiOnly && rule.allowUnknownSenders === true) {
+    const bundle = getMeta()?.bundle
+    const senderProfile = db.getSenderProfile ? db.getSenderProfile(senderEmail) : null
+    const isSafetyLocked = bundle === 'security' || bundle === 'action' || senderProfile?.preference === 'vip'
+    if (isSafetyLocked) {
+      const safeActions = rule.actions.filter(isPassiveAction)
+      return {
+        matched: true,
+        actions: safeActions,
+        blockedByUnknownSender: false,
+        blockedBySafetyLock: safeActions.length < rule.actions.length
+      }
+    }
+  }
+
+  if (!aiOnly || isKnown) {
+    return {
+      matched: true,
+      actions: rule.actions,
+      blockedByUnknownSender: false,
+      blockedBySafetyLock: false
+    }
+  }
+
+  if (rule.allowUnknownSenders === true) {
+    // Destructive trash remains blocked for AI-only rules on unknown senders even when opted in.
+    const reversibleActions = rule.actions.filter((a) => a.type !== 'trash')
+    return {
+      matched: true,
+      actions: reversibleActions,
+      blockedByUnknownSender: false,
+      blockedBySafetyLock: false
+    }
+  }
+
+  const passiveActions = rule.actions.filter(isPassiveAction)
+  const blockedByUnknownSender = passiveActions.length === 0 && rule.actions.some(isReversibleNonPassiveAction)
+  return {
+    matched: true,
+    actions: passiveActions,
+    blockedByUnknownSender,
+    blockedBySafetyLock: false
+  }
+}
+
+// Returns the rule's actions to apply to this thread; empty when the rule does not match.
+export async function ruleActionsForThread(
+  t: ThreadSummary,
+  rule: AutopilotRule,
+  db: RuleEvaluationDB,
+  secrets: SecretReader,
+  knownSenders: Set<string>
+): Promise<AutopilotAction[]> {
+  const res = await evaluateRuleForThread(t, rule, db, secrets, knownSenders)
+  return res.actions
 }

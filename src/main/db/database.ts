@@ -557,7 +557,9 @@ export class GlassmailDB {
         run_count INTEGER DEFAULT 0,
         last_run_at INTEGER,
         created_at INTEGER NOT NULL,
-        source TEXT NOT NULL DEFAULT 'manual'
+        source TEXT NOT NULL DEFAULT 'manual',
+        allow_unknown_senders INTEGER NOT NULL DEFAULT 0,
+        unknown_sender_blocked_count INTEGER NOT NULL DEFAULT 0
       );
 
       CREATE TABLE IF NOT EXISTS autopilot_logs (
@@ -751,6 +753,16 @@ export class GlassmailDB {
     }
     try {
       this.db.exec(`ALTER TABLE autopilot_rules ADD COLUMN source TEXT NOT NULL DEFAULT 'manual'`)
+    } catch {
+      // Column already exists
+    }
+    try {
+      this.db.exec(`ALTER TABLE autopilot_rules ADD COLUMN allow_unknown_senders INTEGER NOT NULL DEFAULT 0`)
+    } catch {
+      // Column already exists
+    }
+    try {
+      this.db.exec(`ALTER TABLE autopilot_rules ADD COLUMN unknown_sender_blocked_count INTEGER NOT NULL DEFAULT 0`)
     } catch {
       // Column already exists
     }
@@ -4324,22 +4336,34 @@ export class GlassmailDB {
       runCount: Number(r.run_count || 0),
       lastRunAt: r.last_run_at ? Number(r.last_run_at) : null,
       createdAt: Number(r.created_at),
-      source: r.source === 'learned' ? 'learned' : 'manual'
+      source: r.source === 'learned' ? 'learned' : 'manual',
+      allowUnknownSenders: Boolean(r.allow_unknown_senders),
+      unknownSenderBlockedCount: Number(r.unknown_sender_blocked_count || 0)
     }))
   }
 
   upsertAutopilotRule(rule: AutopilotRule): void {
+    const allowUnknown = rule.allowUnknownSenders === true ? 1 : 0
+    const blockedCount = allowUnknown ? 0 : Math.max(0, Math.floor(Number(rule.unknownSenderBlockedCount || 0)))
     this.db
       .prepare(`
-        INSERT INTO autopilot_rules (id, name, prompt, enabled, conditions_json, actions_json, run_count, last_run_at, created_at, source)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO autopilot_rules (
+          id, name, prompt, enabled, conditions_json, actions_json,
+          run_count, last_run_at, created_at, source, allow_unknown_senders, unknown_sender_blocked_count
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
           name = excluded.name,
           prompt = excluded.prompt,
           enabled = excluded.enabled,
           conditions_json = excluded.conditions_json,
           actions_json = excluded.actions_json,
-          source = excluded.source
+          source = excluded.source,
+          allow_unknown_senders = excluded.allow_unknown_senders,
+          unknown_sender_blocked_count = CASE
+            WHEN excluded.allow_unknown_senders = 1 THEN 0
+            ELSE autopilot_rules.unknown_sender_blocked_count
+          END
       `)
       .run(
         rule.id,
@@ -4351,8 +4375,17 @@ export class GlassmailDB {
         rule.runCount || 0,
         rule.lastRunAt || null,
         rule.createdAt,
-        rule.source === 'learned' ? 'learned' : 'manual'
+        rule.source === 'learned' ? 'learned' : 'manual',
+        allowUnknown,
+        blockedCount
       )
+  }
+
+  setAutopilotRuleUnknownSenderBlockedCount(id: string, count: number): void {
+    const safeCount = Number.isFinite(count) && count > 0 ? Math.floor(count) : 0
+    this.db
+      .prepare('UPDATE autopilot_rules SET unknown_sender_blocked_count = ? WHERE id = ?')
+      .run(safeCount, id)
   }
 
   toggleAutopilotRule(id: string, enabled: boolean): void {

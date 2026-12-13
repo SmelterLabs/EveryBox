@@ -369,6 +369,188 @@ describe('Autopilot rules and mail that joins a thread later', () => {
   })
 })
 
+describe('Learned bundle rules and unknown-sender opt-in', () => {
+  const stubAiYes = () => {
+    const s = db.getSettings()
+    db.saveSettings({
+      ...s,
+      ai: { ...s.ai, provider: 'local-openai', localOpenAiUrl: 'http://fileserver:8080' }
+    })
+    vi.stubGlobal('fetch', async (url: string) => {
+      if (String(url).endsWith('/v1/models')) return new Response(JSON.stringify({ data: [{ id: 'local-model' }] }))
+      return new Response(JSON.stringify({ choices: [{ message: { content: 'YES' } }] }))
+    })
+  }
+
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  it('accepting a cold_outreach bundle_archive suggestion enables allowUnknownSenders and archives unknown-sender matches with undo', async () => {
+    stubAiYes()
+    const { id: accountId } = addAccount('bundle-acc', 'imap')
+    let suggestionId = ''
+    for (let i = 1; i <= 5; i++) {
+      const { newSuggestion } = recordUserHabitAction(db, {
+        senderEmail: `sales${i}@cold.invalid`,
+        action: 'archive',
+        bundle: 'cold_outreach',
+        hadOpened: false
+      })
+      if (newSuggestion) suggestionId = newSuggestion.id
+    }
+    expect(suggestionId).toBeTruthy()
+
+    const accepted = await acceptHabitSuggestion(db, secrets, suggestionId)
+    expect(accepted.ok).toBe(true)
+    expect(accepted.rule?.enabled).toBe(true)
+    expect(accepted.rule?.allowUnknownSenders).toBe(true)
+    expect(db.listAutopilotRules().find((r) => r.id === accepted.rule?.id)?.allowUnknownSenders).toBe(true)
+
+    const threadId = 'bundle|cold-thread'
+    addMessage({
+      accountId,
+      threadId,
+      from: { name: 'New SDR', email: 'sdr@new-cold-sender.invalid' },
+      subject: 'Quick 15 min intro?'
+    })
+
+    const res = await runAutopilotPass(db, secrets, () => {})
+    expect(res.actionsTaken).toBe(1)
+    expect(db.getThreadDetail(threadId)?.folderRole).toBe('archive')
+
+    const logs = db.listAutopilotLogs().filter((l) => l.threadId === threadId)
+    expect(logs).toHaveLength(1)
+    expect(logs[0].undoAction).toBe('restoreInbox')
+    expect(db.listAutopilotRules().find((r) => r.id === accepted.rule?.id)?.runCount).toBe(1)
+  })
+
+  it('skips archive and moveToFolder on security, action, and vip threads even when allowUnknownSenders is true', async () => {
+    stubAiYes()
+    const { id: accountId } = addAccount('safety-acc', 'imap')
+    const now = Date.now()
+    const ruleId = 'opted-in-bundle-rule'
+    db.upsertAutopilotRule({
+      id: ruleId,
+      name: 'Auto-archive cold outreach',
+      prompt: 'Archive cold outreach',
+      enabled: true,
+      conditions: { aiPrompt: 'Is this cold outreach?' },
+      actions: [{ type: 'archive' }, { type: 'moveToFolder', folderName: 'Outreach' }],
+      runCount: 0,
+      lastRunAt: null,
+      createdAt: now,
+      source: 'learned',
+      allowUnknownSenders: true
+    })
+
+    const secThread = 'safety|security-thread'
+    addMessage({ accountId, threadId: secThread, from: { name: 'Bank', email: 'alerts@bank.invalid' }, date: now })
+    db.upsertThreadAiMeta({
+      threadId: secThread,
+      bundle: 'security',
+      urgency: 'high',
+      needsReply: false,
+      autoDraftWorthy: false,
+      replyConfidence: 0,
+      aiReason: 'Security alert',
+      hasImplicitEvent: false,
+      phishingRisk: 0,
+      matchedRuleIds: [ruleId],
+      classifiedMsgAt: now,
+      modelLabel: 'local-model',
+      updatedAt: now
+    })
+
+    const actThread = 'safety|action-thread'
+    addMessage({ accountId, threadId: actThread, from: { name: 'Ops', email: 'ops@vendor.invalid' }, date: now })
+    db.upsertThreadAiMeta({
+      threadId: actThread,
+      bundle: 'action',
+      urgency: 'normal',
+      needsReply: true,
+      autoDraftWorthy: false,
+      replyConfidence: 0.9,
+      aiReason: 'Action required',
+      hasImplicitEvent: false,
+      phishingRisk: 0,
+      matchedRuleIds: [ruleId],
+      classifiedMsgAt: now,
+      modelLabel: 'local-model',
+      updatedAt: now
+    })
+
+    const vipThread = 'safety|vip-thread'
+    addMessage({ accountId, threadId: vipThread, from: { name: 'VIP', email: 'ceo@partner.invalid' }, date: now })
+    db.upsertSenderProfile({
+      senderEmail: 'ceo@partner.invalid',
+      senderDomain: 'partner.invalid',
+      displayName: 'VIP',
+      totalSeen: 5,
+      repliedCount: 0,
+      starredCount: 2,
+      archivedUnreadCount: 0,
+      trashedUnreadCount: 0,
+      draftAcceptedCount: 0,
+      draftDismissedCount: 0,
+      movedFolders: {},
+      preference: 'vip',
+      preferenceLocked: true,
+      lastRepliedAt: null,
+      updatedAt: now
+    })
+
+    await runAutopilotPass(db, secrets, () => {})
+    expect(db.getThreadDetail(secThread)?.folderRole).toBe('inbox')
+    expect(db.getThreadDetail(actThread)?.folderRole).toBe('inbox')
+    expect(db.getThreadDetail(vipThread)?.folderRole).toBe('inbox')
+  })
+
+  it('tracks unknownSenderBlockedCount when allowUnknownSenders is false and acts after opt-in', async () => {
+    stubAiYes()
+    const { id: accountId } = addAccount('blocked-acc', 'imap')
+    const threadId = 'blocked|recruit-thread'
+    addMessage({
+      accountId,
+      threadId,
+      from: { name: 'Recruiter', email: 'recruiter@agency.invalid' },
+      subject: 'Exciting role'
+    })
+
+    const ruleId = 'manual-ai-only'
+    const manualRule: AutopilotRule = {
+      id: ruleId,
+      name: 'Archive recruiting pitches',
+      prompt: 'Archive recruiting pitches',
+      enabled: true,
+      conditions: { aiPrompt: 'Is this a recruiting pitch?' },
+      actions: [{ type: 'archive' }],
+      runCount: 0,
+      lastRunAt: null,
+      createdAt: Date.now(),
+      source: 'manual',
+      allowUnknownSenders: false
+    }
+    db.upsertAutopilotRule(manualRule)
+
+    const broadcast = vi.fn()
+    const pass1 = await runAutopilotPass(db, secrets, broadcast)
+    expect(pass1.actionsTaken).toBe(0)
+    expect(db.getThreadDetail(threadId)?.folderRole).toBe('inbox')
+    expect(db.listAutopilotRules().find((r) => r.id === ruleId)?.unknownSenderBlockedCount).toBe(1)
+    expect(broadcast).toHaveBeenCalledTimes(1)
+
+    // User opts in via rule update
+    db.upsertAutopilotRule({ ...manualRule, allowUnknownSenders: true })
+    expect(db.listAutopilotRules().find((r) => r.id === ruleId)?.unknownSenderBlockedCount).toBe(0)
+
+    const pass2 = await runAutopilotPass(db, secrets, broadcast)
+    expect(pass2.actionsTaken).toBe(1)
+    expect(db.getThreadDetail(threadId)?.folderRole).toBe('archive')
+    expect(db.listAutopilotRules().find((r) => r.id === ruleId)?.runCount).toBe(1)
+  })
+})
+
 describe('inline images of IMAP mail', () => {
   const imageMessage = (prefix: string, count: number, partSize: number): string => {
     imap.connections = 0

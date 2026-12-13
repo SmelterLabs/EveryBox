@@ -51,6 +51,15 @@ describe('autopilot rules from the page', () => {
     const parsed = parseAutopilotRule(rule)
     expect(parsed.conditions).toEqual({ fromContains: '@news.example.com' })
     expect(parsed.actions).toEqual([{ type: 'moveToFolder', folderName: 'Reading' }])
+    expect(parsed.allowUnknownSenders).toBe(false)
+    expect(parsed.unknownSenderBlockedCount).toBe(0)
+  })
+
+  it('defaults allowUnknownSenders to false and only accepts strict boolean true', () => {
+    expect(parseAutopilotRule({ ...rule, allowUnknownSenders: true }).allowUnknownSenders).toBe(true)
+    expect(parseAutopilotRule({ ...rule, allowUnknownSenders: 'true' }).allowUnknownSenders).toBe(false)
+    expect(parseAutopilotRule({ ...rule, allowUnknownSenders: 1 }).allowUnknownSenders).toBe(false)
+    expect(parseAutopilotRule({ ...rule, allowUnknownSenders: false }).allowUnknownSenders).toBe(false)
   })
 
   it('refuses a rule that would match every message', () => {

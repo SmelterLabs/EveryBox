@@ -93,6 +93,13 @@ export function parseAutopilotRule(raw: unknown): AutopilotRule {
     runCount: typeof r.runCount === 'number' ? r.runCount : 0,
     lastRunAt: typeof r.lastRunAt === 'number' ? r.lastRunAt : null,
     createdAt: typeof r.createdAt === 'number' ? r.createdAt : 0,
-    source: r.source === 'learned' ? 'learned' : 'manual'
+    source: r.source === 'learned' ? 'learned' : 'manual',
+    allowUnknownSenders: r.allowUnknownSenders === true,
+    unknownSenderBlockedCount:
+      typeof r.unknownSenderBlockedCount === 'number' &&
+      Number.isFinite(r.unknownSenderBlockedCount) &&
+      r.unknownSenderBlockedCount >= 0
+        ? Math.floor(r.unknownSenderBlockedCount)
+        : 0
   }
 }

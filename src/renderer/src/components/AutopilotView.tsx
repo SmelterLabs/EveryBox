@@ -3,6 +3,7 @@ import {
   Check,
   ChevronDown,
   Eye,
+  Info,
   Mic,
   Play,
   Plus,
@@ -82,6 +83,26 @@ function formatActionLabel(a: AutopilotRule['actions'][number]): string {
   if (a.type === 'notify') return 'Desktop notify'
   if (a.type === 'preDraft') return 'Pre-draft reply'
   return a.type
+}
+
+function isAiOnlyRule(r: AutopilotRule): boolean {
+  const c = r.conditions
+  return (
+    Boolean(c.aiPrompt) &&
+    !c.fromContains &&
+    !c.subjectContains &&
+    !c.bodyContains &&
+    !c.category &&
+    !c.hasSignInCode
+  )
+}
+
+function hasReversibleNonPassiveAction(r: AutopilotRule): boolean {
+  return r.actions.some((a) => a.type === 'archive' || a.type === 'moveToFolder' || a.type === 'markRead')
+}
+
+function hasTrashAction(r: AutopilotRule): boolean {
+  return r.actions.some((a) => a.type === 'trash')
 }
 
 function formatVoiceTimestamp(ms: number): string {
@@ -432,6 +453,15 @@ export const AutopilotView: React.FC = () => {
                           <p className="mt-0.5 text-[12px]" style={{ color: 'var(--text-muted)' }}>
                             {suggestion.reason}
                           </p>
+                          {(suggestion.kind === 'bundle_archive' || suggestion.kind === 'bundle_move') && (
+                            <div
+                              className="mt-1.5 flex items-center gap-1.5 text-[11.5px]"
+                              style={{ color: 'var(--text-muted)' }}
+                            >
+                              <Info size={13} className="shrink-0" style={{ color: 'var(--accent)' }} />
+                              <span>Applies to new senders automatically (reversible with 1-click Undo).</span>
+                            </div>
+                          )}
                         </div>
                         <div className="flex shrink-0 items-center gap-2">
                           <button
@@ -679,11 +709,8 @@ export const AutopilotView: React.FC = () => {
           >
             <div className="mb-3">
               <h2 className="text-[15px] font-semibold">AI Rules</h2>
-              <p className="text-[12px]" style={{ color: 'var(--text-muted)' }}>
-                Just describe what you want in plain English — EveryBox compiles it into an automated rule.
-              </p>
-              <p className="mt-1 text-[12px]" style={{ color: 'var(--text-muted)' }}>
-                A rule judged only by AI can't trash, archive, move or mark read mail from senders you've never written to.
+              <p className="mt-0.5 text-[12px]" style={{ color: 'var(--text-muted)' }}>
+                Describe what you want in plain English. Reversible actions for unknown senders require opt-in; Trash always requires a sender or subject filter.
               </p>
             </div>
 
@@ -742,7 +769,25 @@ export const AutopilotView: React.FC = () => {
             {/* Active Rules List */}
             {autopilotRules.length > 0 && (
               <div className="mt-4 space-y-2">
-                {autopilotRules.map((rule) => (
+                {autopilotRules.map((rule) => {
+                  const aiOnly = isAiOnlyRule(rule)
+                  const hasReversible = aiOnly && hasReversibleNonPassiveAction(rule)
+                  const hasTrash = aiOnly && hasTrashAction(rule)
+                  const blockedCount = rule.unknownSenderBlockedCount || 0
+                  const handleToggleUnknownSenders = async (allow: boolean) => {
+                    await window.glassmail.saveAutopilotRule({
+                      ...rule,
+                      allowUnknownSenders: allow,
+                      unknownSenderBlockedCount: allow ? 0 : blockedCount
+                    })
+                    await refreshAll()
+                    showToast(
+                      allow
+                        ? 'Allowed reversible actions for unknown senders (1-click Undo in logs)'
+                        : 'Paused reversible actions for unknown senders'
+                    )
+                  }
+                  return (
                   <div
                     key={rule.id}
                     className="flex items-start justify-between gap-3 rounded-xl border p-3.5"
@@ -792,7 +837,60 @@ export const AutopilotView: React.FC = () => {
                             {formatActionLabel(a)}
                           </span>
                         ))}
+                        {hasReversible && rule.allowUnknownSenders && (
+                          <button
+                            type="button"
+                            onClick={() => void handleToggleUnknownSenders(false)}
+                            aria-pressed={true}
+                            title="Click to pause reversible actions for unknown senders"
+                            className="inline-flex items-center rounded-full px-2.5 py-0.5 text-[10.5px] font-semibold transition hover:opacity-85"
+                            style={{
+                              background: 'color-mix(in srgb, var(--success) 16%, transparent)',
+                              color: 'var(--success)'
+                            }}
+                          >
+                            Unknown senders: Reversible actions allowed
+                          </button>
+                        )}
                       </div>
+
+                      {hasReversible && !rule.allowUnknownSenders && (
+                        <div
+                          className="mt-2 inline-flex flex-wrap items-center gap-2.5 rounded-lg border px-2.5 py-1.5 text-[11.5px]"
+                          style={{
+                            background: 'color-mix(in srgb, #d97706 12%, transparent)',
+                            borderColor: 'color-mix(in srgb, #d97706 38%, var(--border-subtle))',
+                            color: 'color-mix(in srgb, #b45309 82%, var(--text-primary))'
+                          }}
+                        >
+                          <span>
+                            Paused for unknown senders
+                            {blockedCount > 0 ? ` (${blockedCount} skipped)` : ''}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => void handleToggleUnknownSenders(true)}
+                            aria-pressed={false}
+                            className="rounded-md border px-2 py-0.5 text-[11px] font-semibold transition hover:bg-[var(--bg-hover)]"
+                            style={{
+                              background: 'var(--bg-elevated)',
+                              borderColor: 'var(--border-strong)',
+                              color: 'var(--text-primary)'
+                            }}
+                          >
+                            Allow reversible actions
+                          </button>
+                        </div>
+                      )}
+
+                      {hasTrash && (
+                        <p
+                          className="mt-1.5 text-[11.5px] font-medium"
+                          style={{ color: 'color-mix(in srgb, #b45309 82%, var(--text-primary))' }}
+                        >
+                          Trash requires a sender, domain, or subject filter
+                        </p>
+                      )}
                     </div>
 
                     <div className="flex shrink-0 items-center gap-2">
@@ -826,7 +924,8 @@ export const AutopilotView: React.FC = () => {
                       </button>
                     </div>
                   </div>
-                ))}
+                  )
+                })}
               </div>
             )}
           </section>

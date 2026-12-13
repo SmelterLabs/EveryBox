@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react'
-import { ArrowUpCircle, Check, ChevronDown, Command, Eye, Layers, PanelLeft, Search, X } from 'lucide-react'
+import { ArrowUpCircle, Check, ChevronDown, Command, Eye, Info, Layers, PanelLeft, Search, X } from 'lucide-react'
 import { isMac, modKeyPrefix } from './utils/platform'
 import { getEffectiveShortcut, matchesCombo } from './utils/shortcuts'
 import { buildReplyComposerState } from './utils/replyHelper'
@@ -544,6 +544,15 @@ export const App: React.FC = () => {
                   <div className="mt-0.5 text-[11px]" style={{ color: 'var(--text-muted)' }}>
                     {activeHabitToast.reason}
                   </div>
+                  {(activeHabitToast.kind === 'bundle_archive' || activeHabitToast.kind === 'bundle_move') && (
+                    <div
+                      className="mt-1 flex items-center gap-1 text-[11px]"
+                      style={{ color: 'var(--text-muted)' }}
+                    >
+                      <Info size={12} className="shrink-0" style={{ color: 'var(--accent)' }} />
+                      <span>Applies to new senders automatically (reversible with 1-click Undo).</span>
+                    </div>
+                  )}
                 </div>
                 <button
                   type="button"
@@ -579,13 +588,20 @@ export const App: React.FC = () => {
             <span aria-hidden="true" className="shrink-0">
               ✨
             </span>
-            <span
-              className="min-w-0 truncate font-medium"
-              style={{ color: 'var(--text-primary)' }}
-              title={activeHabitToast.reason || activeHabitToast.title}
-            >
-              {activeHabitToast.title}
-            </span>
+            <div className="min-w-0">
+              <span
+                className="block truncate font-medium"
+                style={{ color: 'var(--text-primary)' }}
+                title={activeHabitToast.reason || activeHabitToast.title}
+              >
+                {activeHabitToast.title}
+              </span>
+              {(activeHabitToast.kind === 'bundle_archive' || activeHabitToast.kind === 'bundle_move') && (
+                <span className="block truncate text-[10.5px]" style={{ color: 'var(--text-muted)' }}>
+                  Applies to new senders · reversible with 1-click Undo
+                </span>
+              )}
+            </div>
             <div className="ml-1 flex shrink-0 items-center gap-1.5">
               <button
                 type="button"

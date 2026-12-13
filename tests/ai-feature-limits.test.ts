@@ -3,7 +3,7 @@ import type { AISettings, AutopilotRule, CalendarEvent, Message, ThreadSummary }
 import { completeAI, invalidateLocalOpenAiProbeCache } from '../src/main/ai/provider'
 import { resolveDecisionProvider } from '../src/main/ai/decisions'
 import { buildReplyPrompt } from '../src/main/ai/writer'
-import { ruleActionsForThread, senderMatches } from '../src/main/ai/rules'
+import { ruleActionsForThread, evaluateRuleForThread, senderMatches } from '../src/main/ai/rules'
 
 const noSecrets = { get: () => undefined }
 const LOCAL_URL = 'http://fileserver:8080'
@@ -135,6 +135,78 @@ describe('autopilot rules', () => {
     expect(unknown).toEqual([{ type: 'star' }])
     const known = await ruleActionsForThread(thread('friend@example.com'), rule({}), db, noSecrets, new Set(['friend@example.com']))
     expect(known).toEqual([{ type: 'trash' }, { type: 'star' }])
+  })
+
+  it('an AI-only rule blocks reversible actions on unknown senders by default and reports blockedByUnknownSender', async () => {
+    stubLocalServer('YES')
+    const r = rule({
+      id: 'r-rev-default',
+      actions: [{ type: 'archive' }, { type: 'markRead' }]
+    })
+    const evalRes = await evaluateRuleForThread(thread('cold@example.invalid'), r, db, noSecrets, new Set())
+    expect(evalRes.matched).toBe(true)
+    expect(evalRes.actions).toEqual([])
+    expect(evalRes.blockedByUnknownSender).toBe(true)
+  })
+
+  it('an AI-only rule with allowUnknownSenders allows reversible actions on unknown senders while keeping trash blocked', async () => {
+    stubLocalServer('YES')
+    const r = rule({
+      id: 'r-rev-optin',
+      allowUnknownSenders: true,
+      actions: [
+        { type: 'archive' },
+        { type: 'moveToFolder', folderName: 'Outreach' },
+        { type: 'markRead' },
+        { type: 'star' },
+        { type: 'notify' },
+        { type: 'preDraft' },
+        { type: 'trash' }
+      ]
+    })
+    const unknown = await ruleActionsForThread(thread('cold2@example.invalid'), r, db, noSecrets, new Set())
+    expect(unknown).toEqual([
+      { type: 'archive' },
+      { type: 'moveToFolder', folderName: 'Outreach' },
+      { type: 'markRead' },
+      { type: 'star' },
+      { type: 'notify' },
+      { type: 'preDraft' }
+    ])
+  })
+
+  it('enforces runtime Human Safety Lock for allowUnknownSenders on security, action, and vip threads', async () => {
+    stubLocalServer('YES')
+    const r = rule({
+      id: 'r-safety-lock',
+      allowUnknownSenders: true,
+      actions: [{ type: 'archive' }, { type: 'moveToFolder', folderName: 'Promo' }, { type: 'star' }]
+    })
+
+    const secDb = {
+      ...db,
+      getThreadAiMeta: () => ({ bundle: 'security' }),
+      getSenderProfile: () => null
+    } as unknown as Parameters<typeof ruleActionsForThread>[2]
+    const secActions = await ruleActionsForThread(thread('alert@bank.invalid'), r, secDb, noSecrets, new Set())
+    expect(secActions).toEqual([{ type: 'star' }])
+
+    const actionDb = {
+      ...db,
+      getThreadAiMeta: () => ({ bundle: 'action' }),
+      getSenderProfile: () => null
+    } as unknown as Parameters<typeof ruleActionsForThread>[2]
+    const actActions = await ruleActionsForThread(thread('action@vendor.invalid'), r, actionDb, noSecrets, new Set())
+    expect(actActions).toEqual([{ type: 'star' }])
+
+    const vipDb = {
+      ...db,
+      getThreadAiMeta: () => ({ bundle: 'cold_outreach' }),
+      getSenderProfile: (email: string) =>
+        email === 'vip@partner.invalid' ? { preference: 'vip' } : null
+    } as unknown as Parameters<typeof ruleActionsForThread>[2]
+    const vipActions = await ruleActionsForThread(thread('vip@partner.invalid'), r, vipDb, noSecrets, new Set())
+    expect(vipActions).toEqual([{ type: 'star' }])
   })
 
   it('asks the model once per rule and latest message, remembering a non-match', async () => {
