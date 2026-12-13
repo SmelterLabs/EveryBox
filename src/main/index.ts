@@ -70,6 +70,7 @@ import type {
   SenderPreference,
   Snippet,
   ThreadPreDraft,
+  UpdateCalendarEventPayload,
   VoiceProfile,
   VoiceProfileKind,
   Workspace
@@ -1509,6 +1510,11 @@ function registerIpc(): void {
   ipcMain.handle('calendar:create', async (_, payload: CreateCalendarEventPayload) => {
     const res = await calendarManager.createEvent(payload)
     broadcastDataUpdated()
+    return res
+  })
+  ipcMain.handle('calendar:update', async (_, payload: UpdateCalendarEventPayload) => {
+    const res = await calendarManager.updateEvent(payload)
+    if (res.ok) broadcastDataUpdated()
     return res
   })
   ipcMain.handle('calendar:add-invite', async (_, threadId: string, messageId: string) => {

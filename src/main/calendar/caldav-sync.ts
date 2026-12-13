@@ -12,7 +12,12 @@ async function getCreateDAVClient(): Promise<typeof CreateDAVClientFn> {
 }
 import type { GlassmailDB } from '../db/database'
 import type { SecretStore } from '../security/secrets'
-import type { Account, CalendarEvent, CreateCalendarEventPayload } from '../../shared/types'
+import type {
+  Account,
+  CalendarEvent,
+  CreateCalendarEventPayload,
+  UpdateCalendarEventPayload
+} from '../../shared/types'
 import { extractIcsVEventDetails, extractMeetingUrl, normalizeEventDescription } from './calendar-utils'
 
 export { extractMeetingUrl }
@@ -438,6 +443,82 @@ export async function syncImapAccountCalendars(
   return { synced }
 }
 
+function formatLocalIcsDate(ms: number): string {
+  const d = new Date(ms)
+  const y = d.getFullYear()
+  const m = String(d.getMonth() + 1).padStart(2, '0')
+  const day = String(d.getDate()).padStart(2, '0')
+  return `${y}${m}${day}`
+}
+
+function buildCalDavVEventIcs(
+  uid: string,
+  payload: {
+    title: string
+    description?: string
+    location?: string
+    startAt: number
+    endAt: number
+    allDay: boolean
+    attendees?: string[]
+  }
+): string {
+  const fmtUtc = (ms: number) => new Date(ms).toISOString().replace(/[-:]/g, '').split('.')[0] + 'Z'
+  const dateLines = payload.allDay
+    ? [
+        `DTSTART;VALUE=DATE:${formatLocalIcsDate(payload.startAt)}`,
+        `DTEND;VALUE=DATE:${formatLocalIcsDate(Math.max(payload.endAt, payload.startAt + 86_400_000))}`
+      ]
+    : [`DTSTART:${fmtUtc(payload.startAt)}`, `DTEND:${fmtUtc(payload.endAt)}`]
+
+  const attendeeLines: string[] = []
+  const seen = new Set<string>()
+  for (const raw of payload.attendees || []) {
+    const email = sanitizeIcsSingleLine(raw)
+    if (!email) continue
+    const key = email.toLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
+    attendeeLines.push(`ATTENDEE:mailto:${email}`)
+  }
+
+  return [
+    'BEGIN:VCALENDAR',
+    'VERSION:2.0',
+    'PRODID:-//EveryBox//Calendar//EN',
+    'BEGIN:VEVENT',
+    `UID:${sanitizeIcsSingleLine(uid)}`,
+    `DTSTAMP:${fmtUtc(Date.now())}`,
+    ...dateLines,
+    `SUMMARY:${escapeIcsText(payload.title)}`,
+    ...(payload.location ? [`LOCATION:${escapeIcsText(payload.location)}`] : []),
+    ...(payload.description ? [`DESCRIPTION:${escapeIcsText(payload.description)}`] : []),
+    ...attendeeLines,
+    'END:VEVENT',
+    'END:VCALENDAR'
+  ].join('\r\n')
+}
+
+function mergeCalDavAttendees(
+  existing: CalendarEvent['attendees'],
+  nextEmails?: string[]
+): CalendarEvent['attendees'] {
+  if (nextEmails === undefined) return existing
+  const byEmail = new Map(existing.map((a) => [a.email.trim().toLowerCase(), a]))
+  const seen = new Set<string>()
+  const merged: CalendarEvent['attendees'] = []
+  for (const raw of nextEmails) {
+    const email = raw.trim()
+    if (!email) continue
+    const key = email.toLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
+    const prev = byEmail.get(key)
+    merged.push(prev ? { ...prev, email } : { email })
+  }
+  return merged
+}
+
 export async function createCalDavEvent(
   account: Account,
   secrets: SecretStore,
@@ -452,22 +533,7 @@ export async function createCalDavEvent(
   if (!target?.url) return { ok: false }
 
   const uid = `everybox-${Date.now()}@local`
-  const fmt = (ms: number) => new Date(ms).toISOString().replace(/[-:]/g, '').split('.')[0] + 'Z'
-  const iCalString = [
-    'BEGIN:VCALENDAR',
-    'VERSION:2.0',
-    'PRODID:-//EveryBox//Calendar//EN',
-    'BEGIN:VEVENT',
-    `UID:${uid}`,
-    `DTSTAMP:${fmt(Date.now())}`,
-    `DTSTART:${fmt(payload.startAt)}`,
-    `DTEND:${fmt(payload.endAt)}`,
-    `SUMMARY:${escapeIcsText(payload.title)}`,
-    ...(payload.location ? [`LOCATION:${escapeIcsText(payload.location)}`] : []),
-    ...(payload.description ? [`DESCRIPTION:${escapeIcsText(payload.description)}`] : []),
-    'END:VEVENT',
-    'END:VCALENDAR'
-  ].join('\r\n')
+  const iCalString = buildCalDavVEventIcs(uid, payload)
 
   await client.createCalendarObject({
     calendar: target,
@@ -499,4 +565,98 @@ export async function createCalDavEvent(
     readOnly: false
   })
   return { ok: true, id }
+}
+
+function matchesCalDavUid(obj: { url?: string; data?: unknown }, uid: string): boolean {
+  if (typeof obj.data === 'string') {
+    const match = obj.data.match(/^UID:([^\r\n]+)/m)
+    if (match && match[1].trim() === uid) return true
+  }
+  if (typeof obj.url === 'string' && obj.url.endsWith(`/${uid}.ics`)) {
+    return true
+  }
+  return false
+}
+
+export async function updateCalDavEvent(
+  account: Account,
+  secrets: SecretStore,
+  existing: CalendarEvent,
+  payload: UpdateCalendarEventPayload,
+  db: GlassmailDB
+): Promise<{ ok: boolean; error?: string }> {
+  const client = await openCalDavClient(account, secrets)
+  if (!client) return { ok: false, error: 'CalDAV connection unavailable.' }
+
+  const calendars = await client.fetchCalendars()
+  const target = calendars.find((c) => c.url === existing.calendarId) || calendars[0]
+  if (!target?.url) return { ok: false, error: 'CalDAV calendar not found.' }
+
+  const uid = existing.remoteId || `everybox-${Date.now()}@local`
+  const attendees = mergeCalDavAttendees(existing.attendees, payload.attendees)
+  const iCalString = buildCalDavVEventIcs(uid, {
+    ...payload,
+    attendees: attendees.map((a) => a.email)
+  })
+
+  const objects = await client.fetchCalendarObjects({ calendar: target })
+  const match = objects.find((obj) => matchesCalDavUid(obj, uid))
+
+  if (match) {
+    await client.updateCalendarObject({
+      calendarObject: {
+        ...match,
+        data: iCalString
+      }
+    })
+  } else {
+    await client.createCalendarObject({
+      calendar: target,
+      filename: `${uid}.ics`,
+      iCalString
+    })
+  }
+
+  const { description, descriptionHtml } = normalizeEventDescription(payload.description || '')
+  const meetingUrl = extractMeetingUrl(`${payload.location || ''}\n${description}`, descriptionHtml)
+  db.upsertCalendarEvent({
+    id: existing.id,
+    accountId: account.id,
+    calendarId: existing.calendarId,
+    calendarName: existing.calendarName,
+    remoteId: uid,
+    title: payload.title,
+    description,
+    descriptionHtml,
+    location: payload.location || '',
+    meetingUrl,
+    htmlLink: existing.htmlLink,
+    organizer: existing.organizer,
+    startAt: payload.startAt,
+    endAt: payload.endAt,
+    allDay: payload.allDay,
+    attendees,
+    attachments: existing.attachments,
+    status: existing.status,
+    source: 'caldav',
+    readOnly: existing.readOnly
+  })
+  return { ok: true }
+}
+
+export async function deleteCalDavEvent(
+  account: Account,
+  secrets: SecretStore,
+  existing: CalendarEvent
+): Promise<void> {
+  const client = await openCalDavClient(account, secrets)
+  if (!client) return
+  const calendars = await client.fetchCalendars()
+  const target = calendars.find((c) => c.url === existing.calendarId) || calendars[0]
+  if (!target?.url) return
+  const objects = await client.fetchCalendarObjects({ calendar: target })
+  const match = objects.find((obj) => matchesCalDavUid(obj, existing.remoteId))
+  if (match) {
+    await client.deleteCalendarObject({ calendarObject: match })
+  }
 }
