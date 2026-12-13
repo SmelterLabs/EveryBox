@@ -345,6 +345,12 @@ export function isSameComposerDraft(
     return current.draftRemoteId === incoming.draftRemoteId
   }
   if (current.replyToThreadId && incoming?.replyToThreadId) {
+    const hasIncomingReplyPayload = Boolean(
+      incoming?.body?.trim() ||
+        incoming?.bodyHtml?.trim() ||
+        (incoming?.attachments && incoming.attachments.length > 0)
+    )
+    if (hasIncomingReplyPayload) return false
     return current.replyToThreadId === incoming.replyToThreadId && current.mode === incomingMode
   }
   if (

@@ -489,6 +489,7 @@ export const Composer: React.FC = () => {
   const [saveStatus, setSaveStatus] = useState<'idle' | 'saving' | 'saved' | 'restored'>('idle')
   const hydratedRef = useRef(false)
   const autosaveTimerRef = useRef<number | null>(null)
+  const skipNextAutosaveRestoreRef = useRef(false)
 
   // Rich-text editor + To input ref + active formatting indicators + inline link popover
   const editorRef = useRef<HTMLDivElement | null>(null)
@@ -545,6 +546,9 @@ export const Composer: React.FC = () => {
     }
     hydratedRef.current = false
 
+    const skipAutosaveRestore = skipNextAutosaveRestoreRef.current
+    skipNextAutosaveRestoreRef.current = false
+
     const hasIncomingPayload = Boolean(
       composer.body.trim() ||
         composer.bodyHtml?.trim() ||
@@ -552,7 +556,7 @@ export const Composer: React.FC = () => {
         composer.draftRemoteId ||
         (composer.attachments && composer.attachments.length > 0)
     )
-    const saved = loadAutosave(autosaveKey)
+    const saved = skipAutosaveRestore ? null : loadAutosave(autosaveKey)
     const shouldRestoreAutosave = Boolean(
       saved &&
         !hasIncomingPayload &&
@@ -776,23 +780,19 @@ export const Composer: React.FC = () => {
     quotedMessage: composer.quotedMessage
   })
 
-  // Flush current dirty draft to localStorage + Drafts folder (used when switching away from a minimized draft)
+  // Flush current dirty draft to Drafts folder when switching away from a minimized draft
   const flushDraftRef = useRef<() => { saved: boolean }>(() => ({ saved: false }))
   flushDraftRef.current = () => {
+    skipNextAutosaveRestoreRef.current = true
+    if (autosaveTimerRef.current) {
+      window.clearTimeout(autosaveTimerRef.current)
+      autosaveTimerRef.current = null
+    }
     if (!isDirty) return { saved: false }
     const mergedTo = mergeRecipients(toChips, toInput)
     const mergedCc = mergeRecipients(ccChips, ccInput)
     const mergedBcc = mergeRecipients(bccChips, bccInput)
-    persistAutosave(autosaveKey, {
-      accountId: activeAccount?.id || accountId,
-      toChips: mergedTo,
-      ccChips: mergedCc,
-      bccChips: mergedBcc,
-      subject,
-      bodyHtml,
-      bodyText,
-      savedAt: Date.now()
-    })
+    clearAutosave(autosaveKey)
     void window.glassmail
       .saveDraft({
         accountId: activeAccount?.id || accountId,

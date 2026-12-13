@@ -19,6 +19,17 @@ const TEST_ACCOUNT: Account = {
   lastSyncedAt: null
 }
 
+const SECOND_ACCOUNT: Account = {
+  id: 'acc-2',
+  name: 'Personal Mail',
+  email: 'alex.personal@example.com',
+  provider: 'gmail',
+  color: '#10b981',
+  icon: 'mail',
+  enabled: true,
+  lastSyncedAt: null
+}
+
 const TEST_ATTACHMENT: ComposerAttachment = {
   id: 'att-1',
   filename: 'report.pdf',
@@ -65,7 +76,7 @@ function installMockGlassmail() {
   const refreshMocks = {
     saveDraft,
     searchContacts: vi.fn().mockResolvedValue([]),
-    listAccounts: vi.fn().mockResolvedValue([TEST_ACCOUNT]),
+    listAccounts: vi.fn().mockResolvedValue([TEST_ACCOUNT, SECOND_ACCOUNT]),
     listWorkspaces: vi.fn().mockResolvedValue([]),
     listFolders: vi.fn().mockResolvedValue([]),
     getMailboxCounts: vi.fn().mockResolvedValue({}),
@@ -99,7 +110,7 @@ describe('Composer minimize and restore', () => {
     })
 
     useAppStore.setState({
-      accounts: [TEST_ACCOUNT],
+      accounts: [TEST_ACCOUNT, SECOND_ACCOUNT],
       settings: makeSettings('everybox'),
       snippets: [],
       toast: null,
@@ -313,6 +324,124 @@ describe('Composer minimize and restore', () => {
     const dockBar = container.querySelector('[data-testid="composer-minimized-bar"]') as HTMLDivElement
     expect(dockBar.className).toContain('bottom-9')
   })
+
+  it('switches cleanly from a minimized new message to a new message for another account without re-opening the old autosave', async () => {
+    await act(async () => {
+      root.render(React.createElement(Composer))
+      useAppStore.getState().openComposer({
+        mode: 'new',
+        accountId: TEST_ACCOUNT.id,
+        to: 'alice@example.com',
+        subject: 'Old work draft',
+        body: 'Work body content'
+      })
+    })
+
+    // Simulate an existing 'new' autosave written before minimizing
+    localStorage.setItem(
+      'everybox:composerDraft:new',
+      JSON.stringify({
+        accountId: TEST_ACCOUNT.id,
+        toChips: ['alice@example.com'],
+        ccChips: [],
+        bccChips: [],
+        subject: 'Old work draft',
+        bodyHtml: '<p>Work body content</p>',
+        bodyText: 'Work body content',
+        savedAt: Date.now()
+      })
+    )
+
+    await act(async () => {
+      useAppStore.getState().minimizeComposer()
+    })
+
+    // Choose "New email from Personal Mail" (different account, same 'new' autosave key)
+    await act(async () => {
+      useAppStore.getState().openComposer({
+        mode: 'new',
+        accountId: SECOND_ACCOUNT.id
+      })
+    })
+
+    expect(glassmail.saveDraft).toHaveBeenCalledTimes(1)
+    expect(glassmail.saveDraft).toHaveBeenCalledWith(
+      expect.objectContaining({
+        accountId: TEST_ACCOUNT.id,
+        subject: 'Old work draft'
+      })
+    )
+    expect(localStorage.getItem('everybox:composerDraft:new')).toBeNull()
+    expect(useAppStore.getState().composer.minimized).toBe(false)
+    expect((container.querySelector('input[aria-label="Subject"]') as HTMLInputElement).value).toBe('')
+    expect((container.querySelector('[role="textbox"][aria-label="Message body"]') as HTMLDivElement).textContent).toBe('')
+    expect(container.textContent).toContain('Personal Mail')
+    expect(container.textContent).not.toContain('alice@example.com')
+  })
+
+  it('switches cleanly from a minimized new message to a mailto-prefilled new message without restoring the old draft', async () => {
+    await act(async () => {
+      root.render(React.createElement(Composer))
+      useAppStore.getState().openComposer({
+        mode: 'new',
+        accountId: TEST_ACCOUNT.id,
+        to: 'alice@example.com',
+        subject: 'Old subject',
+        body: 'Old body'
+      })
+    })
+
+    await act(async () => {
+      useAppStore.getState().minimizeComposer()
+    })
+
+    await act(async () => {
+      useAppStore.getState().openComposer({
+        mode: 'new',
+        accountId: TEST_ACCOUNT.id,
+        to: 'dana@example.com'
+      })
+    })
+
+    expect(glassmail.saveDraft).toHaveBeenCalledTimes(1)
+    expect((container.querySelector('input[aria-label="Subject"]') as HTMLInputElement).value).toBe('')
+    expect((container.querySelector('[role="textbox"][aria-label="Message body"]') as HTMLDivElement).textContent).toBe('')
+    expect(container.textContent).toContain('dana@example.com')
+    expect(container.textContent).not.toContain('alice@example.com')
+  })
+
+  it('restores a cancelled/failed reply on the same thread instead of dropping it behind a minimized reply', async () => {
+    await act(async () => {
+      root.render(React.createElement(Composer))
+      useAppStore.getState().openComposer({
+        mode: 'reply',
+        accountId: TEST_ACCOUNT.id,
+        replyToThreadId: 'thread-1',
+        to: 'alice@example.com',
+        subject: 'Re: Thread 1',
+        body: 'Second minimized reply'
+      })
+      useAppStore.getState().minimizeComposer()
+    })
+
+    // Simulate Undo Send restoring the first cancelled reply on the same thread
+    await act(async () => {
+      useAppStore.getState().openComposer({
+        mode: 'reply',
+        accountId: TEST_ACCOUNT.id,
+        replyToThreadId: 'thread-1',
+        to: 'alice@example.com',
+        subject: 'Re: Thread 1',
+        body: 'Cancelled reply to restore',
+        bodyHtml: '<p>Cancelled reply to restore</p>'
+      })
+    })
+
+    expect(glassmail.saveDraft).toHaveBeenCalledTimes(1)
+    expect(useAppStore.getState().composer.minimized).toBe(false)
+    const editor = container.querySelector('[role="textbox"][aria-label="Message body"]') as HTMLDivElement
+    expect(editor.textContent).toContain('Cancelled reply to restore')
+  })
 })
 
 describe('isSameComposerDraft', () => {
@@ -335,11 +464,16 @@ describe('isSameComposerDraft', () => {
     expect(isSameComposerDraft(base, { mode: 'new', to: 'someone@example.com' })).toBe(false)
   })
 
-  it('matches replies by replyToThreadId and mode', () => {
+  it('matches replies by replyToThreadId and mode only when no reply payload is supplied', () => {
     const reply = { ...base, mode: 'reply' as const, replyToThreadId: 't-1' }
     expect(isSameComposerDraft(reply, { mode: 'reply', replyToThreadId: 't-1' })).toBe(true)
     expect(isSameComposerDraft(reply, { mode: 'replyAll', replyToThreadId: 't-1' })).toBe(false)
     expect(isSameComposerDraft(reply, { mode: 'reply', replyToThreadId: 't-2' })).toBe(false)
+    expect(isSameComposerDraft(reply, { mode: 'reply', replyToThreadId: 't-1', body: 'Restored text' })).toBe(false)
+    expect(isSameComposerDraft(reply, { mode: 'reply', replyToThreadId: 't-1', bodyHtml: '<p>Restored</p>' })).toBe(false)
+    expect(
+      isSameComposerDraft(reply, { mode: 'reply', replyToThreadId: 't-1', attachments: [TEST_ATTACHMENT] })
+    ).toBe(false)
   })
 
   it('matches saved drafts by draftThreadId or draftRemoteId', () => {
