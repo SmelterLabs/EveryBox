@@ -92,7 +92,7 @@ export const PopoutThreadWindow: React.FC<{ threadId: string }> = ({ threadId })
         return
       }
 
-      if (inInput || composer.open || confirmDialog) return
+      if (inInput || (composer.open && !composer.minimized) || confirmDialog) return
 
       const overrides = settings?.shortcuts
       const match = (id: Parameters<typeof getEffectiveShortcut>[0]) =>
@@ -156,6 +156,7 @@ export const PopoutThreadWindow: React.FC<{ threadId: string }> = ({ threadId })
     settings,
     selectedThread,
     composer.open,
+    composer.minimized,
     confirmDialog,
     toast,
     openComposer,
