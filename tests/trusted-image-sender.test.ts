@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import React, { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import type { Account, AppSettings, Message } from '../packages/shared/src/types'
@@ -81,11 +81,22 @@ describe('trusted senders in the message view', () => {
     container?.remove()
   })
 
-  async function show(message: Partial<Message>, opts: { block?: boolean; provider?: Account['provider'] } = {}) {
+  async function show(
+    message: Partial<Message>,
+    opts: {
+      block?: boolean
+      provider?: Account['provider']
+      trustedSenders?: string[]
+      theme?: AppSettings['theme']
+      saveSettings?: (settings: AppSettings) => Promise<void>
+    } = {}
+  ) {
     useAppStore.setState({
       settings: {
-        privacy: { blockRemoteImages: opts.block ?? true, trustedImageSenders: [FROM] }
+        theme: opts.theme ?? 'dark',
+        privacy: { blockRemoteImages: opts.block ?? true, trustedImageSenders: opts.trustedSenders ?? [FROM] }
       } as unknown as AppSettings,
+      ...(opts.saveSettings ? { saveSettings: opts.saveSettings } : {}),
       accounts: [{ id: 'acc', provider: opts.provider ?? 'imap' } as Account]
     })
     container = document.createElement('div')
@@ -98,8 +109,11 @@ describe('trusted senders in the message view', () => {
       root!.render(React.createElement(EmailHtmlBody, { html, message: shown }))
     })
     const host = Array.from(container.querySelectorAll('div')).find((el) => el.shadowRoot)
+    const isImageLoaded = () => !!host?.shadowRoot?.querySelector('img[src^="https://images.example.invalid"]')
     return {
-      imageLoaded: !!host?.shadowRoot?.querySelector('img[src^="https://images.example.invalid"]'),
+      container,
+      isImageLoaded,
+      imageLoaded: isImageLoaded(),
       notice: container.textContent || ''
     }
   }
@@ -137,5 +151,88 @@ describe('trusted senders in the message view', () => {
 
   it('loads every image when blocking is off', async () => {
     expect((await show({ senderVerified: false, folderRole: 'junk' }, { block: false })).imageLoaded).toBe(true)
+  })
+
+  it('hides Always load from and explains why for unverified senders and Junk or Trash before trusting', async () => {
+    const unverified = await show({ senderVerified: false }, { trustedSenders: [] })
+    expect(unverified.imageLoaded).toBe(false)
+    expect(unverified.notice).toContain('Images hidden: sender not verified')
+    expect(unverified.notice).toContain('Load images')
+    expect(unverified.notice).not.toContain('Always load from')
+
+    await act(async () => root!.unmount())
+    root = null
+    const junk = await show({ senderVerified: true, folderRole: 'junk' }, { trustedSenders: [] })
+    expect(junk.imageLoaded).toBe(false)
+    expect(junk.notice).toContain('Images hidden in Junk')
+    expect(junk.notice).not.toContain('Always load from')
+
+    await act(async () => root!.unmount())
+    root = null
+    const trash = await show({ senderVerified: true, folderRole: 'trash' }, { trustedSenders: [] })
+    expect(trash.imageLoaded).toBe(false)
+    expect(trash.notice).toContain('Images hidden in Trash')
+    expect(trash.notice).not.toContain('Always load from')
+  })
+
+  it('loads images immediately when clicking Always load from for a verified sender', async () => {
+    const saveSettings = vi.fn().mockResolvedValue(undefined)
+    const view = await show({ senderVerified: true }, { trustedSenders: [], saveSettings })
+    expect(view.imageLoaded).toBe(false)
+    expect(view.notice).toContain('Images hidden')
+
+    const alwaysBtn = Array.from(view.container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes(`Always load from ${FROM}`)
+    )
+    expect(alwaysBtn).toBeDefined()
+
+    await act(async () => {
+      alwaysBtn!.click()
+    })
+
+    expect(saveSettings).toHaveBeenCalledTimes(1)
+    expect(saveSettings.mock.calls[0][0].privacy.trustedImageSenders).toContain(FROM)
+    expect(view.isImageLoaded()).toBe(true)
+  })
+
+  it('preserves Always load from for outlook-local outside Junk/Trash and hides it when sender is empty', async () => {
+    const outlook = await show({}, { provider: 'outlook-local', trustedSenders: [] })
+    expect(outlook.notice).toContain(`Always load from ${FROM}`)
+
+    await act(async () => root!.unmount())
+    root = null
+    const noSender = await show(
+      { senderVerified: true, from: { name: 'Unknown', email: '' } },
+      { trustedSenders: [] }
+    )
+    expect(noSender.notice).not.toContain('Always load from')
+  })
+
+  it('renders the dark-mode canvas toggle visibly in normal flow without hover and hides it in light themes', async () => {
+    const darkView = await show({ senderVerified: false }, { trustedSenders: [], theme: 'dark' })
+    const toggle = darkView.container.querySelector(
+      'button[aria-label="View message on light background"]'
+    ) as HTMLButtonElement | null
+    expect(toggle).not.toBeNull()
+    expect(toggle!.getAttribute('aria-pressed')).toBe('false')
+    expect(toggle!.className).not.toContain('opacity-0')
+    expect(toggle!.className).not.toContain('absolute')
+    expect(toggle!.textContent).toContain('Light background')
+
+    await act(async () => {
+      toggle!.click()
+    })
+
+    const darkModeToggle = darkView.container.querySelector(
+      'button[aria-label="View message in dark mode"]'
+    ) as HTMLButtonElement | null
+    expect(darkModeToggle).not.toBeNull()
+    expect(darkModeToggle!.getAttribute('aria-pressed')).toBe('true')
+    expect(darkModeToggle!.textContent).toContain('Dark background')
+
+    await act(async () => root!.unmount())
+    root = null
+    const lightView = await show({ senderVerified: false }, { trustedSenders: [], theme: 'light' })
+    expect(lightView.container.querySelector('button[aria-label*="light background"]')).toBeNull()
   })
 })

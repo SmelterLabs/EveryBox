@@ -210,7 +210,7 @@ export const PopoutThreadWindow: React.FC<{ threadId: string }> = ({ threadId })
               type="button"
               onClick={() => window.close()}
               className="rounded-lg px-4 py-1.5 text-[13px] font-medium text-white transition hover:opacity-90"
-              style={{ background: 'var(--accent)' }}
+              style={{ background: 'var(--accent-btn)' }}
             >
               Close Window
             </button>
