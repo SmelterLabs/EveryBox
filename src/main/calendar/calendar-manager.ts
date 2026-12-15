@@ -5,16 +5,23 @@ import type {
   CalendarSyncError,
   CalendarSyncResult,
   CreateCalendarEventPayload,
-  OutlookCalendarInfo
+  OutlookCalendarInfo,
+  UpdateCalendarEventPayload
 } from '../../shared/types'
 import { getAuthorizedGoogleClient } from '../mail/gmail-oauth'
-import { createGoogleCalendarEvent, deleteGoogleCalendarEvent, syncGoogleCalendar } from './google-calendar'
+import {
+  createGoogleCalendarEvent,
+  deleteGoogleCalendarEvent,
+  syncGoogleCalendar,
+  updateGoogleCalendarEvent
+} from './google-calendar'
 import {
   createCalDavEvent,
   deleteCalDavEvent,
   exportEventsToIcs,
   ingestIcsText,
-  syncImapAccountCalendars
+  syncImapAccountCalendars,
+  updateCalDavEvent
 } from './caldav-sync'
 import { extractMeetingUrl, normalizeEventDescription } from './calendar-utils'
 import { importOutlookCalendar, listOutlookCalendars } from './outlook-import'
@@ -221,9 +228,106 @@ export class CalendarManager {
     return invite.calendarEventId ? this.deleteEvent(invite.calendarEventId) : { ok: true }
   }
 
+  async updateEvent(payload: UpdateCalendarEventPayload): Promise<{ ok: boolean; error?: string }> {
+    const title = payload.title?.trim()
+    if (!title) return { ok: false, error: 'Event title is required.' }
+    if (!Number.isFinite(payload.startAt) || !Number.isFinite(payload.endAt) || payload.endAt <= payload.startAt) {
+      return { ok: false, error: 'End time must be after start time.' }
+    }
+
+    const ev = this.db.getCalendarEventById(payload.eventId)
+    if (!ev) return { ok: false, error: 'Event not found.' }
+    if (ev.readOnly) return { ok: false, error: 'Read-only events cannot be edited.' }
+
+    const account = this.db.getAccount(ev.accountId)
+    if (!account) return { ok: false, error: 'Account not found.' }
+
+    const normalizedPayload: UpdateCalendarEventPayload = {
+      ...payload,
+      title,
+      location: payload.location?.trim() || undefined,
+      description: payload.description?.trim() || undefined
+    }
+
+    const isLocalOnly =
+      account.isDemo ||
+      ev.source === 'local' ||
+      ev.source === 'microsoft' ||
+      account.provider === 'outlook-local' ||
+      (account.provider === 'imap' && !account.caldavUrl)
+
+    if (isLocalOnly) {
+      const { description, descriptionHtml } = normalizeEventDescription(normalizedPayload.description || '')
+      const meetingUrl = extractMeetingUrl(`${normalizedPayload.location || ''}\n${description}`, descriptionHtml)
+      const attendees =
+        normalizedPayload.attendees === undefined
+          ? ev.attendees
+          : (() => {
+              const byEmail = new Map(ev.attendees.map((a) => [a.email.trim().toLowerCase(), a]))
+              const seen = new Set<string>()
+              const merged: CalendarEvent['attendees'] = []
+              for (const raw of normalizedPayload.attendees) {
+                const email = raw.trim()
+                if (!email) continue
+                const key = email.toLowerCase()
+                if (seen.has(key)) continue
+                seen.add(key)
+                const prev = byEmail.get(key)
+                merged.push(prev ? { ...prev, email } : { email })
+              }
+              return merged
+            })()
+
+      this.db.upsertCalendarEvent({
+        id: ev.id,
+        accountId: ev.accountId,
+        calendarId: ev.calendarId,
+        calendarName: ev.calendarName,
+        remoteId: ev.remoteId,
+        title,
+        description,
+        descriptionHtml,
+        location: normalizedPayload.location || '',
+        meetingUrl,
+        htmlLink: ev.htmlLink,
+        organizer: ev.organizer,
+        startAt: normalizedPayload.startAt,
+        endAt: normalizedPayload.endAt,
+        allDay: normalizedPayload.allDay,
+        attendees,
+        attachments: ev.attachments,
+        status: ev.status,
+        source: ev.source,
+        readOnly: ev.readOnly
+      })
+      return { ok: true }
+    }
+
+    try {
+      if (ev.source === 'google') {
+        const settings = this.db.getSettings()
+        const auth = getAuthorizedGoogleClient(
+          account.id,
+          settings.googleOAuthClientId || '',
+          getGoogleOAuthClientSecret(settings, this.secrets),
+          this.secrets
+        )
+        if (!auth) throw new Error('Gmail calendar auth missing.')
+        return await updateGoogleCalendarEvent(account, auth, ev, normalizedPayload, this.db)
+      }
+      if (ev.source === 'caldav') {
+        return await updateCalDavEvent(account, this.secrets, ev, normalizedPayload, this.db)
+      }
+      return { ok: false, error: 'Editing is not supported for this calendar source.' }
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) }
+    }
+  }
+
   async deleteEvent(eventId: string): Promise<{ ok: boolean; error?: string }> {
     const ev = this.db.getCalendarEventById(eventId)
     if (!ev) return { ok: false, error: 'Event not found.' }
+    if (ev.readOnly) return { ok: false, error: 'Read-only events cannot be deleted.' }
 
     const account = this.db.getAccount(ev.accountId)
     if (account && !account.isDemo) {

@@ -1,5 +1,5 @@
 import React, { useMemo } from 'react'
-import { Copy, Plus, Trash2, Video, X } from 'lucide-react'
+import { Copy, Pencil, Plus, Trash2, Video, X } from 'lucide-react'
 import { AccountBadge } from '../AccountIcon'
 import { EventDetailContent } from './EventDetailContent'
 import {
@@ -12,6 +12,7 @@ import {
 interface EventDetailModalProps {
   item: MergedCalendarEvent
   onClose: () => void
+  onEdit: (item: MergedCalendarEvent) => void
   onDuplicate: (item: MergedCalendarEvent) => void
   onDelete: (item: MergedCalendarEvent) => void
   onCopy: (text: string, message: string) => void
@@ -21,6 +22,7 @@ interface EventDetailModalProps {
 export const EventDetailModal: React.FC<EventDetailModalProps> = ({
   item,
   onClose,
+  onEdit,
   onDuplicate,
   onDelete,
   onCopy,
@@ -136,14 +138,24 @@ export const EventDetailModal: React.FC<EventDetailModalProps> = ({
         >
           <div className="flex items-center gap-2">
             {!ev.readOnly ? (
-              <button
-                type="button"
-                onClick={() => onDelete(item)}
-                className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-[12.5px] font-medium transition hover:bg-[var(--bg-hover)]"
-                style={{ color: 'var(--danger)' }}
-              >
-                <Trash2 size={14} /> Delete event
-              </button>
+              <>
+                <button
+                  type="button"
+                  onClick={() => onEdit(item)}
+                  className="inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-[12.5px] font-medium transition hover:bg-[var(--bg-hover)]"
+                  style={{ borderColor: 'var(--border-strong)', color: 'var(--text-primary)' }}
+                >
+                  <Pencil size={13} /> Edit
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onDelete(item)}
+                  className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-[12.5px] font-medium transition hover:bg-[var(--bg-hover)]"
+                  style={{ color: 'var(--danger)' }}
+                >
+                  <Trash2 size={14} /> Delete event
+                </button>
+              </>
             ) : (
               <span className="text-[11.5px]" style={{ color: 'var(--text-muted)' }}>
                 Read-only calendar event

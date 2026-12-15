@@ -8,6 +8,9 @@ export interface ConfirmDialogState {
   cancelLabel?: string
   danger?: boolean
   onConfirm: () => void | Promise<void>
+  secondaryConfirmLabel?: string
+  secondaryDanger?: boolean
+  onSecondaryConfirm?: () => void | Promise<void>
 }
 
 interface ConfirmModalProps {
@@ -32,10 +35,10 @@ export const ConfirmModal: React.FC<ConfirmModalProps> = ({ dialog, onClose }) =
 
   if (!dialog) return null
 
-  const handleConfirm = async () => {
+  const runAction = async (fn: () => void | Promise<void>) => {
     setBusy(true)
     try {
-      await dialog.onConfirm()
+      await fn()
       onClose()
     } finally {
       setBusy(false)
@@ -52,7 +55,7 @@ export const ConfirmModal: React.FC<ConfirmModalProps> = ({ dialog, onClose }) =
         aria-modal="true"
         aria-labelledby="confirm-modal-title"
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-[410px] overflow-hidden rounded-2xl border shadow-2xl"
+        className="w-full max-w-[440px] overflow-hidden rounded-2xl border shadow-2xl"
         style={{ background: 'var(--bg-main)', borderColor: 'var(--border-strong)' }}
       >
         <div className="flex items-start gap-3.5 px-5 pt-5 pb-4">
@@ -69,7 +72,7 @@ export const ConfirmModal: React.FC<ConfirmModalProps> = ({ dialog, onClose }) =
             <h3 id="confirm-modal-title" className="text-[15px] font-semibold leading-snug">
               {dialog.title}
             </h3>
-            <p className="mt-1.5 text-[13px] leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
+            <p className="mt-1.5 whitespace-pre-line text-[13px] leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
               {dialog.description}
             </p>
           </div>
@@ -86,7 +89,7 @@ export const ConfirmModal: React.FC<ConfirmModalProps> = ({ dialog, onClose }) =
         </div>
 
         <div
-          className="flex items-center justify-end gap-2 border-t px-5 py-3.5"
+          className="flex flex-wrap items-center justify-end gap-2 border-t px-5 py-3.5"
           style={{ borderColor: 'var(--border-subtle)', background: 'var(--bg-elevated)' }}
         >
           <button
@@ -98,11 +101,25 @@ export const ConfirmModal: React.FC<ConfirmModalProps> = ({ dialog, onClose }) =
           >
             {dialog.cancelLabel || 'Cancel'}
           </button>
+          {dialog.secondaryConfirmLabel && dialog.onSecondaryConfirm && (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void runAction(dialog.onSecondaryConfirm!)}
+              className="rounded-lg border px-3.5 py-1.5 text-[12.5px] font-medium transition hover:bg-[var(--bg-hover)] disabled:opacity-50"
+              style={{
+                borderColor: dialog.secondaryDanger ? 'color-mix(in srgb, var(--danger) 45%, transparent)' : 'var(--border-strong)',
+                color: dialog.secondaryDanger ? 'var(--danger)' : 'var(--text-primary)'
+              }}
+            >
+              {busy ? 'Working…' : dialog.secondaryConfirmLabel}
+            </button>
+          )}
           <button
             type="button"
             autoFocus
             disabled={busy}
-            onClick={() => void handleConfirm()}
+            onClick={() => void runAction(dialog.onConfirm)}
             className="rounded-lg px-4 py-1.5 text-[12.5px] font-semibold text-white transition hover:brightness-110 disabled:opacity-50"
             style={{ background: dialog.danger ? 'var(--danger)' : 'var(--accent-btn)' }}
           >
