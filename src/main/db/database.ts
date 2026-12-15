@@ -410,14 +410,12 @@ export class GlassmailDB {
         ON threads(account_id, folder_role, last_message_at DESC);
       CREATE INDEX IF NOT EXISTS idx_threads_date
         ON threads(last_message_at DESC);
-      CREATE INDEX IF NOT EXISTS idx_threads_counts
-        ON threads(account_id, folder_role, is_read, category, is_starred, snoozed_until, waiting_since, id);
 
       ${CREATE_MESSAGES_TABLE_SQL};
 
       CREATE INDEX IF NOT EXISTS idx_messages_thread_date ON messages(thread_id, date ASC);
-      CREATE INDEX IF NOT EXISTS idx_messages_draft_thread ON messages(thread_id) WHERE is_draft = 1;
-      CREATE INDEX IF NOT EXISTS idx_messages_sent_thread ON messages(thread_id) WHERE is_sent = 1;
+      CREATE INDEX IF NOT EXISTS idx_messages_draft_thread ON messages(is_draft, thread_id) WHERE is_draft = 1;
+      CREATE INDEX IF NOT EXISTS idx_messages_sent_thread ON messages(is_sent, thread_id) WHERE is_sent = 1;
 
       CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
         message_id UNINDEXED,
@@ -816,10 +814,11 @@ export class GlassmailDB {
       )
       this.db.exec(`CREATE INDEX IF NOT EXISTS idx_messages_sent_folder ON messages(is_sent, folder_role)`)
       this.db.exec(
-        `CREATE INDEX IF NOT EXISTS idx_threads_counts ON threads(account_id, folder_role, is_read, category, is_starred, snoozed_until, waiting_since, id)`
+        `CREATE INDEX IF NOT EXISTS idx_messages_draft_thread ON messages(is_draft, thread_id) WHERE is_draft = 1`
       )
-      this.db.exec(`CREATE INDEX IF NOT EXISTS idx_messages_draft_thread ON messages(thread_id) WHERE is_draft = 1`)
-      this.db.exec(`CREATE INDEX IF NOT EXISTS idx_messages_sent_thread ON messages(thread_id) WHERE is_sent = 1`)
+      this.db.exec(
+        `CREATE INDEX IF NOT EXISTS idx_messages_sent_thread ON messages(is_sent, thread_id) WHERE is_sent = 1`
+      )
       this.db.exec(
         `CREATE INDEX IF NOT EXISTS idx_scheduled_emails_status_account ON scheduled_emails(status, account_id)`
       )
@@ -3576,8 +3575,8 @@ export class GlassmailDB {
         COUNT(*) FILTER (WHERE snoozed_until IS NOT NULL AND snoozed_until > ? AND is_read = 0) AS snoozedUnread,
         COUNT(*) FILTER (WHERE waiting_since IS NOT NULL AND folder_role NOT IN ('drafts', 'trash', 'junk')) AS waiting,
         COUNT(*) FILTER (WHERE waiting_since IS NOT NULL AND folder_role NOT IN ('drafts', 'trash', 'junk') AND is_read = 0) AS waitingUnread,
-        COUNT(*) FILTER (WHERE (folder_role = 'drafts' OR id IN (SELECT thread_id FROM messages INDEXED BY idx_messages_draft_thread WHERE is_draft = 1)) AND folder_role NOT IN ('trash', 'junk')) AS drafts,
-        COUNT(*) FILTER (WHERE (folder_role = 'sent' OR id IN (SELECT thread_id FROM messages INDEXED BY idx_messages_sent_thread WHERE is_sent = 1)) AND folder_role NOT IN ('trash', 'junk')) AS sent,
+        COUNT(*) FILTER (WHERE (folder_role = 'drafts' OR id IN (SELECT thread_id FROM messages WHERE is_draft = 1)) AND folder_role NOT IN ('trash', 'junk')) AS drafts,
+        COUNT(*) FILTER (WHERE (folder_role = 'sent' OR id IN (SELECT thread_id FROM messages WHERE is_sent = 1)) AND folder_role NOT IN ('trash', 'junk')) AS sent,
         COUNT(*) FILTER (WHERE folder_role = 'archive') AS archive,
         COUNT(*) FILTER (WHERE folder_role = 'archive' AND is_read = 0) AS archiveUnread,
         COUNT(*) FILTER (WHERE folder_role = 'junk') AS junk,

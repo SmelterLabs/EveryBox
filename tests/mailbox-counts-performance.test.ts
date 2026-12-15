@@ -315,9 +315,8 @@ describe('GlassmailDB.getMailboxCounts single-pass aggregation', () => {
     expect(cache.size).toBe(3)
   })
 
-  it('creates all four mailbox count indexes on existing databases during migration', () => {
+  it('creates lightweight partial and scheduled indexes on existing databases without adding a wide threads covering index', () => {
     const requiredIndexes = [
-      'idx_threads_counts',
       'idx_messages_draft_thread',
       'idx_messages_sent_thread',
       'idx_scheduled_emails_status_account'
@@ -328,7 +327,7 @@ describe('GlassmailDB.getMailboxCounts single-pass aggregation', () => {
     }
     raw.close()
 
-    // Reopen existing database — migrations must recreate all four indexes
+    // Reopen existing database — migrations must recreate the three lightweight indexes
     db = new GlassmailDB(dir)
     raw = db.db
 
@@ -338,9 +337,38 @@ describe('GlassmailDB.getMailboxCounts single-pass aggregation', () => {
     for (const idx of requiredIndexes) {
       expect(present.has(idx)).toBe(true)
     }
+    expect(present.has('idx_threads_counts')).toBe(false)
   })
 
-  it('uses covering and partial indexes in EXPLAIN QUERY PLAN for All Accounts and filtered accountIds', () => {
+  it('works on unmigrated read-only databases (e.g. local MCP server) without throwing no such index', () => {
+    const fixedNow = 1_750_000_000_000
+    vi.spyOn(Date, 'now').mockReturnValue(fixedNow)
+
+    insertThread(raw, { id: 'ro-inbox', accountId: 'acc-1', folderRole: 'inbox', category: 'people', isRead: 0 })
+    insertThread(raw, { id: 'ro-draft-thread', accountId: 'acc-1', folderRole: 'inbox', isRead: 1 })
+    insertMessage(raw, { id: 'ro-m-draft', accountId: 'acc-1', threadId: 'ro-draft-thread', isDraft: 1 })
+    insertThread(raw, { id: 'ro-sent-thread', accountId: 'acc-2', folderRole: 'archive', isRead: 1 })
+    insertMessage(raw, { id: 'ro-m-sent', accountId: 'acc-2', threadId: 'ro-sent-thread', isSent: 1 })
+    insertScheduledEmail(raw, 'ro-sched-1', 'acc-1', 'pending')
+
+    // Simulate an unmigrated database that predates these indexes
+    raw.exec('DROP INDEX IF EXISTS idx_messages_draft_thread')
+    raw.exec('DROP INDEX IF EXISTS idx_messages_sent_thread')
+    raw.exec('DROP INDEX IF EXISTS idx_scheduled_emails_status_account')
+
+    const expectedAll = baselineGetMailboxCounts(raw, fixedNow)
+    const expectedAcc1 = baselineGetMailboxCounts(raw, fixedNow, ['acc-1'])
+
+    const readOnlyDb = new GlassmailDB(dir, { readOnly: true })
+    try {
+      expect(readOnlyDb.getMailboxCounts()).toEqual(expectedAll)
+      expect(readOnlyDb.getMailboxCounts(['acc-1'])).toEqual(expectedAcc1)
+    } finally {
+      readOnlyDb.db.close()
+    }
+  })
+
+  it('automatically uses partial covering indexes without INDEXED BY in EXPLAIN QUERY PLAN', () => {
     // Trigger statement compilation for count = 0 and count = 1
     db.getMailboxCounts()
     db.getMailboxCounts(['acc-1'])
@@ -351,15 +379,19 @@ describe('GlassmailDB.getMailboxCounts single-pass aggregation', () => {
     const explain = (sql: string): string =>
       (raw.prepare(`EXPLAIN QUERY PLAN ${sql}`).all() as { detail: string }[]).map((r) => r.detail).join('\n')
 
-    const allThreadsPlan = explain(cache.get(0)!.threads.sourceSQL)
-    expect(allThreadsPlan).toContain('COVERING INDEX idx_threads_counts')
-    expect(allThreadsPlan).toContain('idx_messages_draft_thread')
-    expect(allThreadsPlan).toContain('idx_messages_sent_thread')
+    const allThreadsSql = cache.get(0)!.threads.sourceSQL
+    const filteredThreadsSql = cache.get(1)!.threads.sourceSQL
+    expect(allThreadsSql).not.toContain('INDEXED BY')
+    expect(filteredThreadsSql).not.toContain('INDEXED BY')
 
-    const filteredThreadsPlan = explain(cache.get(1)!.threads.sourceSQL)
-    expect(filteredThreadsPlan).toContain('SEARCH threads USING COVERING INDEX idx_threads_counts')
-    expect(filteredThreadsPlan).toContain('idx_messages_draft_thread')
-    expect(filteredThreadsPlan).toContain('idx_messages_sent_thread')
+    const allThreadsPlan = explain(allThreadsSql)
+    expect(allThreadsPlan).toContain('COVERING INDEX idx_messages_draft_thread')
+    expect(allThreadsPlan).toContain('COVERING INDEX idx_messages_sent_thread')
+
+    const filteredThreadsPlan = explain(filteredThreadsSql)
+    expect(filteredThreadsPlan).toMatch(/SEARCH threads USING INDEX idx_threads_account_/)
+    expect(filteredThreadsPlan).toContain('COVERING INDEX idx_messages_draft_thread')
+    expect(filteredThreadsPlan).toContain('COVERING INDEX idx_messages_sent_thread')
 
     const allScheduledPlan = explain(cache.get(0)!.scheduled.sourceSQL)
     expect(allScheduledPlan).toContain('idx_scheduled_emails_status_account')
@@ -418,14 +450,13 @@ describe('GlassmailDB.getMailboxCounts single-pass aggregation', () => {
       return samples[Math.floor(samples.length / 2)]
     }
 
-    // Measure optimized (with covering + partial indexes and cached prepared statements)
+    // Measure optimized (with partial indexes and cached prepared statements)
     const optimizedCountsAll = db.getMailboxCounts()
     const optimizedCountsFiltered = db.getMailboxCounts(['acc-1'])
     const optimizedAll = medianMs(() => db.getMailboxCounts())
     const optimizedFiltered = medianMs(() => db.getMailboxCounts(['acc-1']))
 
-    // Drop the 4 new indexes to measure the true pre-optimization 19-query waterfall baseline
-    raw.exec('DROP INDEX IF EXISTS idx_threads_counts')
+    // Drop the 3 new indexes to measure the true pre-optimization 19-query waterfall baseline
     raw.exec('DROP INDEX IF EXISTS idx_messages_draft_thread')
     raw.exec('DROP INDEX IF EXISTS idx_messages_sent_thread')
     raw.exec('DROP INDEX IF EXISTS idx_scheduled_emails_status_account')
