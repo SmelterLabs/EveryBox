@@ -32,7 +32,8 @@ import {
 import { SyncManager } from './mail/sync-manager'
 import { harvestContacts } from './mail/contact-harvester'
 import { CalendarManager } from './calendar/calendar-manager'
-import { detectLocalAI } from './ai/provider'
+import { detectLocalAI, isAIUnconfigured, selectFirstRunningLocalAI } from './ai/provider'
+import { parseGoogleOAuthClientJson } from './oauth/googleJson'
 import { DECISION_SECRET_KEYS, readDecisionApiKeys, testDecisionProvider } from './ai/decisions'
 import { TriageWorker } from './ai/triage-worker'
 import { askInboxAssistant } from './ai/assistant'
@@ -605,8 +606,51 @@ function registerIpc(): void {
   ipcMain.handle('accounts:list', () => db.listAccounts())
   ipcMain.handle('accounts:clear-demo', () => {
     db.clearDemoAccounts()
+    const currentSettings = db.getSettings()
+    if (!currentSettings.demoDismissed) {
+      db.saveSettings({ ...currentSettings, demoDismissed: true })
+    }
     broadcastDataUpdated()
     return { ok: true }
+  })
+  ipcMain.handle('accounts:restore-demo', () => {
+    const currentSettings = db.getSettings()
+    db.saveSettings({ ...currentSettings, demoDismissed: false })
+    seedDemoDataIfEmpty(db)
+    broadcastDataUpdated()
+    return { ok: true }
+  })
+  ipcMain.handle('accounts:import-google-oauth-json', async () => {
+    const ownerWindow = BrowserWindow.getFocusedWindow() || mainWindow || undefined
+    const dialogOptions: Electron.OpenDialogOptions = {
+      title: 'Import Google Desktop OAuth JSON',
+      filters: [{ name: 'JSON Files', extensions: ['json'] }],
+      properties: ['openFile']
+    }
+    const res = ownerWindow
+      ? await dialog.showOpenDialog(ownerWindow, dialogOptions)
+      : await dialog.showOpenDialog(dialogOptions)
+    if (res.canceled || res.filePaths.length === 0) {
+      return { ok: false, cancelled: true }
+    }
+    try {
+      const raw = await readFile(res.filePaths[0], 'utf8')
+      const parsed = parseGoogleOAuthClientJson(raw)
+      if (!parsed.ok) {
+        return { ok: false, error: parsed.error }
+      }
+      secrets.set(GOOGLE_OAUTH_SECRET_KEY, parsed.clientSecret)
+      const currentSettings = db.getSettings()
+      const { googleOAuthClientSecret: _legacy, hasGoogleOAuthClientSecret: _flag, ...persistable } = currentSettings
+      db.saveSettings({ ...persistable, googleOAuthClientId: parsed.clientId })
+      broadcastDataUpdated()
+      return { ok: true, clientId: parsed.clientId }
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : 'Could not read the selected JSON file.'
+      }
+    }
   })
   ipcMain.handle('accounts:delete', async (event, id: string) => {
     const account = db.getAccount(id)
@@ -1632,6 +1676,24 @@ function registerIpc(): void {
       )
     }
   )
+  ipcMain.handle('ai:auto-detect-and-select', async () => {
+    const currentSettings = db.getSettings()
+    const status = await detectLocalAI(currentSettings.ai, secrets)
+    const picked = selectFirstRunningLocalAI(status, currentSettings.ai)
+    if (picked) {
+      db.saveSettings({
+        ...currentSettings,
+        aiAutoDetectDone: true,
+        ai: picked.ai
+      })
+      broadcastDataUpdated()
+      return { ok: true, configured: true, providerLabel: picked.providerLabel, status }
+    }
+    if (!currentSettings.aiAutoDetectDone) {
+      db.saveSettings({ ...currentSettings, aiAutoDetectDone: true })
+    }
+    return { ok: true, configured: false, status }
+  })
   ipcMain.handle('ai:ask', (_, question: string, accountIds?: string[], askedAbout?: unknown) => {
     const about = askedAbout as { subject?: unknown; text?: unknown } | undefined
     return askInboxAssistant(
@@ -1648,11 +1710,11 @@ function registerIpc(): void {
     const detail = db.getThreadDetail(threadId)
     const meta = db.getThreadAiMeta(threadId)
     const cachedSummary =
-      !forceRefresh && meta?.summary && (!detail || meta.updatedAt >= detail.lastMessageAt)
+      !forceRefresh && meta?.summary && !meta.summary.unconfigured && (!detail || meta.updatedAt >= detail.lastMessageAt)
         ? meta.summary
         : null
     const summary = await summarizeThread(threadId, db, secrets, { cachedSummary, forceRefresh })
-    if (summary && !summary.providerLabel.startsWith('AI Error')) {
+    if (summary && !summary.unconfigured && !summary.providerLabel.startsWith('AI Error')) {
       db.updateThreadAiSummary(threadId, summary)
     }
     return summary
@@ -2108,6 +2170,36 @@ if (!gotSingleInstanceLock) {
   if (startupNoticeWindow && !startupNoticeWindow.isDestroyed()) startupNoticeWindow.destroy()
   startupNoticeWindow = null
   companionBridge.startIfEnabled()
+
+  // One-time non-blocking first-launch scan for running local AI runtimes (strict timeout)
+  const postBootSettings = db.getSettings()
+  if (!postBootSettings.aiAutoDetectDone && isAIUnconfigured(postBootSettings.ai)) {
+    void (async () => {
+      try {
+        const timeoutMs = 4000
+        const status = await Promise.race([
+          detectLocalAI(postBootSettings.ai, secrets),
+          new Promise<null>((resolve) => setTimeout(() => resolve(null), timeoutMs))
+        ])
+        const latest = db.getSettings()
+        if (!isAIUnconfigured(latest.ai)) {
+          if (!latest.aiAutoDetectDone) {
+            db.saveSettings({ ...latest, aiAutoDetectDone: true })
+          }
+          return
+        }
+        const picked = status ? selectFirstRunningLocalAI(status, latest.ai) : null
+        if (picked) {
+          db.saveSettings({ ...latest, aiAutoDetectDone: true, ai: picked.ai })
+          broadcastDataUpdated()
+        } else {
+          db.saveSettings({ ...latest, aiAutoDetectDone: true })
+        }
+      } catch {
+        // Non-fatal: startup continues cleanly without AI configured
+      }
+    })()
+  }
   syncManager.startBackgroundLoop()
   // Sync right after waking from sleep/hibernation (small delay for Wi-Fi to reconnect)
   powerMonitor.on('resume', () => {

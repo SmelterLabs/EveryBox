@@ -44,6 +44,8 @@ import { CalendarView } from '../CalendarView'
 import { TriageView } from '../TriageView'
 import { SubscriptionsView } from '../SubscriptionsView'
 import { AssistantView } from '../AssistantView'
+import { DemoModeBanner } from '../DemoModeBanner'
+import { AISetupCard } from '../AISetupCard'
 import { buildReplyComposerState } from '../../utils/replyHelper'
 import { buildFolderTree, renderFolderIcon, type FolderTreeNode } from '../../utils/folderTree'
 import { useInstantRowHover } from '../../hooks/useInstantRowHover'
@@ -652,6 +654,11 @@ export const GmailShell: React.FC<{
             )}
 
             {summary && (
+              summary.unconfigured ? (
+                <div className="ml-12 mt-4">
+                  <AISetupCard compact onConfigured={() => void handleSummarize()} />
+                </div>
+              ) : (
               <div
                 className="ml-12 mt-4 rounded-2xl border p-4 text-[13px]"
                 style={{ background: isDark ? '#282A2C' : '#F8FAFD', borderColor: g.border }}
@@ -671,6 +678,7 @@ export const GmailShell: React.FC<{
                   </ul>
                 )}
               </div>
+              )
             )}
 
             {/* Message Cards */}
@@ -1010,6 +1018,8 @@ export const GmailShell: React.FC<{
           </button>
         </div>
       </header>
+
+      <DemoModeBanner />
 
       {/* 2. Main Gmail Body */}
       <div className="flex min-h-0 flex-1 overflow-hidden">

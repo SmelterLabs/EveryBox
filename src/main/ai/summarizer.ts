@@ -2,7 +2,7 @@ import type { GlassmailDB } from '../db/database'
 import type { SecretStore } from '../security/secrets'
 import type { ThreadAISummary } from '../../shared/types'
 import { extractEmailImages } from './images'
-import { completeAI, extractJsonBlock, fenceUntrusted } from './provider'
+import { completeAI, extractJsonBlock, fenceUntrusted, isAIUnconfigured } from './provider'
 
 export interface SummarizeThreadOptions {
   cachedSummary?: ThreadAISummary | null
@@ -22,6 +22,16 @@ export async function summarizeThread(
   const detail = db.getThreadDetail(threadId)
   if (!detail) throw new Error('Thread not found.')
   const settings = db.getSettings()
+
+  if (isAIUnconfigured(settings.ai)) {
+    return {
+      gist: '',
+      actionItems: [],
+      keyDates: [],
+      providerLabel: 'Not configured',
+      unconfigured: true
+    }
+  }
 
   const transcript = detail.messages
     .map(

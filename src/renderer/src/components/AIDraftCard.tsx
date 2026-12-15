@@ -96,14 +96,6 @@ export const AIDraftCard: React.FC<AIDraftCardProps> = ({
     [voiceProfiles, selectedVoiceId]
   )
 
-  const resolvedTheme =
-    typeof document !== 'undefined'
-      ? document.documentElement.getAttribute('data-theme') || settings?.theme || 'dark'
-      : settings?.theme || 'dark'
-  const isGmailDark =
-    settings?.uiTheme === 'gmail' &&
-    (resolvedTheme === 'dark' || resolvedTheme === 'black' || resolvedTheme === 'graphite')
-
   const canSend = body.trim().length > 0
   const undoSeconds = settings?.undoSendSeconds ?? 5
 
@@ -374,8 +366,8 @@ export const AIDraftCard: React.FC<AIDraftCardProps> = ({
                 onClick={() => void onSend()}
                 className="inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-[12.5px] font-semibold transition-colors duration-150 hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-45 disabled:hover:brightness-100"
                 style={{
-                  background: 'var(--accent)',
-                  color: isGmailDark ? '#0b1c36' : '#ffffff'
+                  background: 'var(--accent-btn)',
+                  color: '#ffffff'
                 }}
                 title={`Send reply (${undoSeconds}s undo window) · ${formatComboForDisplay(getEffectiveShortcut('send', settings?.shortcuts))}`}
               >

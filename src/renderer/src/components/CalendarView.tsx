@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
+  AlertCircle,
   Calendar as CalendarIcon,
   Check,
   ChevronLeft,
@@ -35,7 +36,7 @@ import {
   type MergedCalendarEvent,
   type RichCalendarEvent
 } from './calendar/eventUtils'
-import type { CalendarEvent, OutlookCalendarInfo } from '../../../shared/types'
+import type { CalendarEvent, CalendarSyncError, OutlookCalendarInfo } from '../../../shared/types'
 
 type CalMode = 'day' | 'week' | 'month' | 'agenda'
 
@@ -70,13 +71,16 @@ export const CalendarView: React.FC = () => {
     clearCalendarDraft,
     selectAllAccounts,
     showToast,
-    refreshTodayEvents
+    refreshTodayEvents,
+    refreshAll
   } = useAppStore()
 
   const [mode, setMode] = useState<CalMode>('week')
   const [anchor, setAnchor] = useState<Date>(() => startOfDay(new Date()))
   const [events, setEvents] = useState<CalendarEvent[]>([])
   const [syncing, setSyncing] = useState(false)
+  const [syncErrors, setSyncErrors] = useState<CalendarSyncError[]>([])
+  const [syncBannerDismissed, setSyncBannerDismissed] = useState(false)
   const [selectedEvent, setSelectedEvent] = useState<MergedCalendarEvent | null>(null)
   const [detailModalOpen, setDetailModalOpen] = useState(false)
   const [paneHeightPct, setPaneHeightPct] = useState(DEFAULT_PANE_HEIGHT_PCT)
@@ -274,22 +278,35 @@ export const CalendarView: React.FC = () => {
   const handleDeleteEvent = useCallback(
     async (item: MergedCalendarEvent) => {
       const ev = item.primary
-      const ok = window.confirm(`Delete "${ev.title}"?`)
+      const isRecurringCalDav =
+        ev.source === 'caldav' &&
+        Boolean(ev.caldavObjectUrl) &&
+        (events.filter((e) => e.accountId === ev.accountId && e.caldavObjectUrl === ev.caldavObjectUrl).length > 1 ||
+          ev.id !== `${ev.accountId}|caldav|${ev.calendarId}|${ev.remoteId}`)
+      const confirmMsg = isRecurringCalDav
+        ? `Delete "${ev.title}" and all occurrences in this recurring series?`
+        : `Delete "${ev.title}"?`
+      const ok = window.confirm(confirmMsg)
       if (!ok) return
       const res = await window.glassmail.deleteCalendarEvent(ev.id)
       if (res.ok) {
-        if (selectedEvent?.primary.id === ev.id) {
+        if (
+          selectedEvent?.primary.id === ev.id ||
+          (isRecurringCalDav &&
+            selectedEvent?.primary.caldavObjectUrl &&
+            selectedEvent.primary.caldavObjectUrl === ev.caldavObjectUrl)
+        ) {
           setSelectedEvent(null)
           setDetailModalOpen(false)
         }
         await loadEvents()
         await refreshTodayEvents()
-        showToast('Deleted event')
+        showToast(isRecurringCalDav ? 'Deleted recurring event series' : 'Deleted event')
       } else {
-        showToast(res.error || 'Could not delete event')
+        showToast(res.error || 'Could not delete event', undefined, 5000)
       }
     },
-    [loadEvents, refreshTodayEvents, selectedEvent, showToast]
+    [events, loadEvents, refreshTodayEvents, selectedEvent, showToast]
   )
 
   const openCreateAtSlot = useCallback(
@@ -449,20 +466,43 @@ export const CalendarView: React.FC = () => {
   const handleSync = async () => {
     setSyncing(true)
     try {
-      const res = (await window.glassmail.syncCalendars()) as { synced: number; error?: string } | undefined
+      const res = await window.glassmail.syncCalendars()
       await loadEvents()
       await refreshTodayEvents()
-      if (res?.error) {
+      await refreshAll()
+      if (res?.errors && res.errors.length > 0) {
+        setSyncErrors(res.errors)
+        setSyncBannerDismissed(false)
+        showToast(res.error || `${res.errors[0].accountName}: ${res.errors[0].error}`, undefined, 5000)
+      } else if (res?.error) {
+        setSyncErrors([{ accountId: 'sync', accountName: 'Calendar', source: 'caldav', error: res.error }])
+        setSyncBannerDismissed(false)
         showToast(res.error, undefined, 5000)
       } else {
+        setSyncErrors([])
         showToast('Calendars synced')
       }
     } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Calendar sync failed', undefined, 5000)
+      const msg = err instanceof Error ? err.message : 'Calendar sync failed'
+      setSyncErrors([{ accountId: 'sync', accountName: 'Calendar', source: 'caldav', error: msg }])
+      setSyncBannerDismissed(false)
+      showToast(msg, undefined, 5000)
     } finally {
       setSyncing(false)
     }
   }
+
+  const displayedSyncErrors = useMemo(() => {
+    if (syncErrors.length > 0) return syncErrors
+    return accounts
+      .filter((a) => a.isEnabled && a.calendarEnabled && !a.isDemo && a.calendarSyncError)
+      .map((a) => ({
+        accountId: a.id,
+        accountName: a.name || a.email,
+        source: (a.provider === 'gmail' ? 'google' : a.provider === 'outlook-local' ? 'outlook-local' : 'caldav') as CalendarSyncError['source'],
+        error: a.calendarSyncError!
+      }))
+  }, [syncErrors, accounts])
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault()
@@ -865,6 +905,42 @@ export const CalendarView: React.FC = () => {
           </div>
         </header>
 
+        {displayedSyncErrors.length > 0 && !syncBannerDismissed && (
+          <div
+            role="alert"
+            className="flex shrink-0 items-start justify-between gap-3 border-b px-5 py-2 text-[12px]"
+            style={{
+              background: 'color-mix(in srgb, var(--danger) 10%, var(--bg-main))',
+              borderColor: 'color-mix(in srgb, var(--danger) 28%, var(--border-subtle))',
+              color: 'var(--text-primary)'
+            }}
+          >
+            <div className="flex min-w-0 items-start gap-2">
+              <AlertCircle size={14} className="mt-0.5 shrink-0" style={{ color: 'var(--danger)' }} />
+              <div className="min-w-0 space-y-0.5">
+                {displayedSyncErrors.map((err, idx) => (
+                  <div key={`${err.accountId}-${err.source}-${idx}`} className="truncate" title={`${err.accountName}: ${err.error}`}>
+                    <span className="font-semibold" style={{ color: 'var(--danger)' }}>
+                      {err.accountName}:
+                    </span>{' '}
+                    <span>{err.error}</span>
+                  </div>
+                ))}
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setSyncBannerDismissed(true)}
+              className="shrink-0 rounded p-0.5 transition hover:bg-[var(--bg-hover)]"
+              style={{ color: 'var(--text-secondary)' }}
+              aria-label="Dismiss calendar sync error"
+              title="Dismiss"
+            >
+              <X size={14} />
+            </button>
+          </div>
+        )}
+
         {/* Main Split Container: Calendar Grid (Top) + Docked Event Details Pane (Bottom) */}
         <div ref={splitContainerRef} className="flex min-h-0 flex-1 flex-col overflow-hidden">
           {/* Calendar Surface */}
@@ -1010,7 +1086,7 @@ export const CalendarView: React.FC = () => {
                             title="Open day view"
                             className="flex h-6 min-w-6 items-center justify-center rounded-full px-1 text-[12px] font-semibold tabular-nums transition hover:bg-[var(--bg-hover)]"
                             style={{
-                              background: bucket.isToday ? 'var(--accent)' : 'transparent',
+                              background: bucket.isToday ? 'var(--accent-btn)' : 'transparent',
                               color: bucket.isToday
                                 ? '#ffffff'
                                 : bucket.isCurrentMonth
@@ -1600,7 +1676,7 @@ export const CalendarView: React.FC = () => {
                     onClick={() => void handleScanOutlook()}
                     disabled={scanningOutlook}
                     className="shrink-0 rounded-lg px-3 py-1.5 text-[12px] font-semibold text-white transition hover:brightness-110 disabled:opacity-50"
-                    style={{ background: 'var(--accent)' }}
+                    style={{ background: 'var(--accent-btn)' }}
                   >
                     {scanningOutlook ? 'Scanning…' : outlookCalendars ? 'Rescan' : 'Scan Outlook'}
                   </button>
@@ -1692,7 +1768,7 @@ export const CalendarView: React.FC = () => {
                   type="button"
                   onClick={() => setImportOpen(false)}
                   className="rounded-xl px-4 py-1.5 text-[12.5px] font-semibold text-white transition hover:brightness-110"
-                  style={{ background: 'var(--accent)' }}
+                  style={{ background: 'var(--accent-btn)' }}
                 >
                   Done
                 </button>
@@ -1840,7 +1916,7 @@ export const CalendarView: React.FC = () => {
                 <button
                   type="submit"
                   className="rounded-xl px-4 py-1.5 text-[12.5px] font-semibold text-white transition hover:brightness-110"
-                  style={{ background: 'var(--accent)' }}
+                  style={{ background: 'var(--accent-btn)' }}
                 >
                   Save event
                 </button>

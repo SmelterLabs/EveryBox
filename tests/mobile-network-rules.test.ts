@@ -100,14 +100,16 @@ describe('calendar feed addresses', () => {
     })
     feeds = ['http://calendar.example.com/a.ics', 'https://192.168.1.10/b.ics', 'https://calendar.example.com/moved.ics', 'https://calendar.example.com/large.ics']
       .map((url, i) => ({ id: `feed-${i}`, name: 'Feed', url, color: '#000000' }))
-    expect(await syncAllCalendars()).toBe(0)
+    const badRes = await syncAllCalendars()
+    expect(badRes.synced).toBe(0)
+    expect(badRes.errors.length).toBe(4)
     expect(nativeGet.mock.calls).toEqual([
       ['https://calendar.example.com/moved.ics', 5 * 1024 * 1024, 15_000],
       ['https://calendar.example.com/large.ics', 5 * 1024 * 1024, 15_000]
     ])
 
     feeds = [{ id: 'feed-ok', name: 'Feed', url: 'https://calendar.example.com/ok.ics', color: '#000000' }]
-    expect(await syncAllCalendars()).toBe(1)
+    expect(await syncAllCalendars()).toEqual({ synced: 1, errors: [] })
   })
 })
 

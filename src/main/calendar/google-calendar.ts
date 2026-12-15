@@ -228,5 +228,14 @@ export async function deleteGoogleCalendarEvent(
   remoteId: string
 ): Promise<void> {
   const calendar = createCalendarClient(auth)
-  await calendar.events.delete({ calendarId, eventId: remoteId })
+  try {
+    await calendar.events.delete({ calendarId, eventId: remoteId })
+  } catch (err) {
+    const e = err as { code?: number | string; status?: number; response?: { status?: number } }
+    const status = Number(e?.response?.status ?? e?.status ?? e?.code)
+    if (status === 404 || status === 410) {
+      return
+    }
+    throw err
+  }
 }

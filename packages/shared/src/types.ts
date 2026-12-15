@@ -69,6 +69,7 @@ export type InboxCategory = 'all' | 'people' | 'updates'
 export type ActiveView = 'mail' | 'calendar' | 'assistant' | 'triage' | 'subscriptions' | 'autopilot'
 
 export type AIProviderType =
+  | 'unconfigured'
   | 'local-openai'
   | 'ollama'
   | 'lmstudio'
@@ -108,6 +109,8 @@ export interface Account {
   lastSyncAt?: number
   syncStatus: 'idle' | 'syncing' | 'error'
   syncError?: string
+  calendarSyncError?: string
+  lastCalendarSyncAt?: number
   syncBackoffUntil?: number
   syncConsecutiveErrors?: number
   gmailHistoryId?: string
@@ -348,6 +351,21 @@ export interface CalendarEvent {
   status: 'confirmed' | 'tentative' | 'cancelled'
   source: 'google' | 'microsoft' | 'caldav' | 'ics' | 'local'
   readOnly: boolean
+  caldavObjectUrl?: string
+  caldavEtag?: string
+}
+
+export interface CalendarSyncError {
+  accountId: string
+  accountName: string
+  source: 'google' | 'caldav' | 'ics' | 'outlook-local'
+  error: string
+}
+
+export interface CalendarSyncResult {
+  synced: number
+  errors: CalendarSyncError[]
+  error?: string
 }
 
 export interface ScheduledEmail {
@@ -605,6 +623,8 @@ export interface AppSettings {
   googleOAuthClientId?: string
   googleOAuthClientSecret?: string
   hasGoogleOAuthClientSecret?: boolean
+  demoDismissed?: boolean
+  aiAutoDetectDone?: boolean
 }
 
 export interface AssistantCard {
@@ -656,6 +676,7 @@ export interface AssistantResponse {
   actions?: AssistantProposedAction[]
   followUps: string[]
   providerLabel: string
+  unconfigured?: boolean
 }
 
 export interface ThreadAISummary {
@@ -663,6 +684,7 @@ export interface ThreadAISummary {
   actionItems: string[]
   keyDates: string[]
   providerLabel: string
+  unconfigured?: boolean
 }
 
 export type ThreadAIBundle =
