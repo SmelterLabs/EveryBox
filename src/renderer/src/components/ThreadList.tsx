@@ -1064,7 +1064,7 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
                 }}
                 className="flex h-4 w-4 shrink-0 items-center justify-center rounded transition hover:opacity-90"
                 style={{
-                  background: 'var(--accent)',
+                  background: 'var(--accent-btn)',
                   color: '#fff'
                 }}
                 title={allVisibleSelected ? 'Deselect all' : `Select all ${visibleThreadIds.length} visible (${isMac ? '⌘A' : 'Ctrl+A'})`}
@@ -1393,7 +1393,7 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
                                   : 'h-8 w-8 text-[11px]'
                             }`}
                             style={{
-                              background: isChecked ? 'var(--accent)' : 'var(--bg-elevated)',
+                              background: isChecked ? 'var(--accent-btn)' : 'var(--bg-elevated)',
                               color: isChecked ? '#fff' : 'var(--text-secondary)',
                               boxShadow:
                                 !isChecked && isSelecting
