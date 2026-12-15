@@ -12,6 +12,16 @@ export interface MailProviderPreset {
 
 export const MAIL_PROVIDER_PRESETS: MailProviderPreset[] = [
   {
+    id: 'gmail-imap',
+    label: 'Gmail (IMAP)',
+    domains: ['gmail.com', 'googlemail.com'],
+    imapHost: 'imap.gmail.com',
+    imapPort: 993,
+    smtpHost: 'smtp.gmail.com',
+    smtpPort: 465,
+    hint: 'Enable 2-Step Verification in your Google Account, then generate an App Password at myaccount.google.com/apppasswords.'
+  },
+  {
     id: 'icloud',
     label: 'iCloud Mail',
     domains: ['icloud.com', 'me.com', 'mac.com'],

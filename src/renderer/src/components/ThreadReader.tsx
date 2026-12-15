@@ -37,6 +37,7 @@ import { EmailHtmlBody, type EmailBodyContextMenuInfo } from './EmailHtmlBody'
 import { ContextMenu, type ContextMenuItem, type ContextMenuState } from './ContextMenu'
 import { AccountBadge } from './AccountIcon'
 import { AIDraftCard } from './AIDraftCard'
+import { AISetupCard } from './AISetupCard'
 import { AttachmentBar } from './AttachmentBar'
 import { buildReplyComposerState } from '../utils/replyHelper'
 import type { EmailAddress, Message, ThreadAISummary, ThreadPreDraft } from '../../../shared/types'
@@ -986,6 +987,11 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
 
           {/* AI Thread Summary Card */}
           {effectiveSummary && (
+            effectiveSummary.unconfigured ? (
+              <div className="mt-4">
+                <AISetupCard compact onConfigured={() => void handleSummarize(true)} />
+              </div>
+            ) : (
             <div
               className="mt-4 rounded-xl border p-4"
               style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-strong)' }}
@@ -1032,6 +1038,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
                 </div>
               )}
             </div>
+            )
           )}
 
           {/* Messages */}

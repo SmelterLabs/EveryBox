@@ -22,6 +22,7 @@ import { ConfirmModal } from './components/ConfirmModal'
 import { ShortcutHelpModal } from './components/ShortcutHelpModal'
 import { CursorFeedbackPill } from './components/CursorFeedbackPill'
 import { AccountBadge } from './components/AccountIcon'
+import { DemoModeBanner } from './components/DemoModeBanner'
 import { OutlookClassicShell } from './components/themes/OutlookClassicShell'
 import { GmailShell } from './components/themes/GmailShell'
 
@@ -849,6 +850,9 @@ export const App: React.FC = () => {
           )}
         </div>
       </header>
+
+      {/* Persistent Demo Mode Strip */}
+      <DemoModeBanner />
 
       {/* Main Content Area */}
       <main className="relative flex min-h-0 flex-1 overflow-hidden">

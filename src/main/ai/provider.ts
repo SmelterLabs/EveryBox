@@ -810,6 +810,64 @@ export class UnattendedAINotAllowedError extends Error {
   }
 }
 
+export class AIUnconfiguredError extends Error {
+  constructor() {
+    super('Private AI is not set up yet.')
+  }
+}
+
+export function isAIUnconfigured(ai?: AISettings | null): boolean {
+  if (!ai) return true
+  if (ai.provider === 'unconfigured') return true
+  if (ai.provider === 'local-openai' && !ai.localOpenAiUrl?.trim() && !ai.localOpenAiModel?.trim()) {
+    return true
+  }
+  return false
+}
+
+export function selectFirstRunningLocalAI(
+  status: LocalAIStatus,
+  current: AISettings
+): { ai: AISettings; providerLabel: string } | null {
+  if (status.ollamaRunning && status.ollamaModels.length > 0) {
+    const model = status.ollamaModels[0].id
+    return {
+      ai: {
+        ...current,
+        provider: 'ollama',
+        ollamaUrl: status.ollamaUrlUsed || current.ollamaUrl || 'http://localhost:11434',
+        ollamaModel: model
+      },
+      providerLabel: `Ollama (${model})`
+    }
+  }
+  if (status.lmStudioRunning && status.lmStudioModels.length > 0) {
+    const model = status.lmStudioModels[0].id
+    return {
+      ai: {
+        ...current,
+        provider: 'lmstudio',
+        lmStudioUrl: status.lmStudioUrlUsed || current.lmStudioUrl || 'http://localhost:1234',
+        lmStudioModel: model
+      },
+      providerLabel: `LM Studio (${model})`
+    }
+  }
+  if (status.localServerRunning && status.localServerModels.length > 0 && status.localServerUrlUsed) {
+    const model = status.localServerModels[0].id
+    return {
+      ai: {
+        ...current,
+        provider: 'local-openai',
+        localOpenAiUrl: status.localServerUrlUsed,
+        localOpenAiModel: model
+      },
+      providerLabel: `${status.localServerName || 'Local Server'} (${model})`
+    }
+  }
+  return null
+}
+
 export async function completeAI(
   req: AICompletionRequest,
   settings: AISettings,
@@ -894,6 +952,10 @@ async function completeAIInner(
       ? `\nAlways respond in ${settings.responseLanguage}.`
       : ''
   const system = `${req.system}${langNote}`
+
+  if (settings.provider === 'unconfigured') {
+    throw new AIUnconfiguredError()
+  }
 
   if (settings.provider === 'local-openai') {
     if (!settings.localOpenAiUrl?.trim()) {
