@@ -125,7 +125,7 @@ export interface StoredDraft {
 // Older builds kept an unencrypted database under this name; it is migrated once and then deleted
 const LEGACY_DB_NAME = 'everybox.sqlite'
 const DB_NAME = 'everybox-encrypted.sqlite'
-const CURRENT_SCHEMA_VERSION = 7
+const CURRENT_SCHEMA_VERSION = 8
 export const MAX_QUEUE_ATTEMPTS = 5
 
 const VALID_FOLDER_ROLES = new Set<MobileFolderRole>([
@@ -503,6 +503,14 @@ function runMigrations(db: SQLite.SQLiteDatabase): void {
           INSERT INTO messages_fts_rowids(message_id, fts_rowid)
           VALUES (new.id, last_insert_rowid());
         END;
+      `)
+    }
+    if (version < 8) {
+      db.execSync(`
+        CREATE INDEX IF NOT EXISTS idx_messages_account_msgid
+          ON messages(account_id, message_id_header);
+        CREATE INDEX IF NOT EXISTS idx_threads_account_last_msg
+          ON threads(account_id, last_message_at DESC);
       `)
     }
     db.execSync(`PRAGMA user_version = ${CURRENT_SCHEMA_VERSION};`)
