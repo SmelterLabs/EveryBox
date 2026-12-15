@@ -199,7 +199,7 @@ export const CreateFolderModal: React.FC<{
             type="submit"
             disabled={busy || !name.trim()}
             className="rounded-lg px-4 py-1.5 text-[12.5px] font-semibold text-white transition hover:opacity-90 disabled:opacity-50"
-            style={{ background: 'var(--accent)' }}
+            style={{ background: 'var(--accent-btn)' }}
           >
             {busy ? 'Creating…' : `Create ${noun}`}
           </button>
@@ -349,7 +349,7 @@ export const RenameFolderModal: React.FC<{
             type="submit"
             disabled={busy || !newName.trim()}
             className="rounded-lg px-4 py-1.5 text-[12.5px] font-semibold text-white transition hover:opacity-90 disabled:opacity-50"
-            style={{ background: 'var(--accent)' }}
+            style={{ background: 'var(--accent-btn)' }}
           >
             {busy ? 'Renaming…' : 'Rename'}
           </button>
@@ -661,7 +661,7 @@ export const DeleteFolderModal: React.FC<{
             disabled={busy || loading}
             onClick={() => void handleDelete()}
             className="rounded-lg px-4 py-1.5 text-[12.5px] font-semibold text-white transition hover:opacity-90 disabled:opacity-50"
-            style={{ background: isDangerAction ? 'var(--danger)' : 'var(--accent)' }}
+            style={{ background: isDangerAction ? 'var(--danger)' : 'var(--accent-btn)' }}
           >
             {busy
               ? 'Deleting…'

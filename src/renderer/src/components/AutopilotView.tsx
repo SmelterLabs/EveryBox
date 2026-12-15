@@ -515,7 +515,7 @@ export const AutopilotView: React.FC = () => {
                               }
                             }}
                             className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-[12px] font-semibold text-white transition hover:opacity-90 disabled:opacity-50"
-                            style={{ background: 'var(--accent)' }}
+                            style={{ background: 'var(--accent-btn)' }}
                           >
                             <Check size={12} />
                             Turn On Rule

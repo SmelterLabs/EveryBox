@@ -63,7 +63,8 @@ import {
   createRemoteOrLocalEvent,
   deleteRemoteOrLocalEvent,
   isPublicHttpsUrl,
-  syncAllCalendars
+  syncAllCalendars,
+  type MobileCalendarSyncError
 } from '../sync/calendarSync'
 import {
   companionSecretKey,
@@ -218,6 +219,7 @@ interface MobileAppState {
   threads: MobileThreadItem[]
   calendarEvents: MobileCalendarItem[]
   calendarFeeds: StoredCalendarFeed[]
+  calendarSyncErrors: MobileCalendarSyncError[]
   isSyncing: boolean
   toast: UndoToastState | null
 
@@ -265,6 +267,7 @@ interface MobileAppState {
   deleteCalendarEvent: (eventId: string) => Promise<void>
   addIcsFeed: (name: string, url: string, color?: string) => Promise<void>
   removeIcsFeed: (feedId: string) => void
+  dismissCalendarSyncErrors: () => void
   markThreadRead: (threadId: string, isRead: boolean) => void
   toggleStarThread: (threadId: string) => void
   archiveThread: (threadId: string) => void
@@ -451,6 +454,7 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
   threads: [],
   calendarEvents: [],
   calendarFeeds: [],
+  calendarSyncErrors: [],
   isSyncing: false,
   toast: null,
 
@@ -511,14 +515,22 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
         // Quiet initial sync so launching the app never flashes a spinner or "Synced" toast
         void checkMailQuietly({ forceFull: true })
         void syncAllCalendars()
-          .then((n) => {
+          .then((res) => {
             lastCalendarSyncAt = Date.now()
-            if (n > 0 && !get().isDemoMode) {
+            set({ calendarSyncErrors: res.errors })
+            if (res.synced > 0 && !get().isDemoMode) {
               const accs = listAccounts()
               set({ calendarEvents: loadCalendarEventsForUi(accs) })
             }
           })
-          .catch(() => {})
+          .catch((err) => {
+            const msg = err instanceof Error ? err.message : String(err)
+            set({
+              calendarSyncErrors: [
+                { targetId: 'calendar', targetName: 'Calendar', source: 'ics', error: msg }
+              ]
+            })
+          })
       } else {
         set({
           initialized: true,
@@ -767,21 +779,32 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
       throw new Error('Enter an https:// or webcal:// .ics calendar URL on a public server.')
     }
     const id = `feed-${Date.now()}`
+    const feedName = name.trim() || 'Subscribed Calendar'
     upsertCalendarFeed({
       id,
-      name: name.trim() || 'Subscribed Calendar',
+      name: feedName,
       url: trimmedUrl,
       color
     })
-    await syncAllCalendars()
+    const res = await syncAllCalendars()
+    set({ calendarSyncErrors: res.errors })
     get().reloadFromDb()
-    get().showToast(`Subscribed to ${name.trim() || 'calendar feed'}`, undefined, 2400)
+    const feedErr = res.errors.find((e) => e.targetId === id)
+    if (feedErr) {
+      get().showToast(`Could not sync ${feedName}: ${feedErr.error}`, undefined, 4000)
+    } else {
+      get().showToast(`Subscribed to ${name.trim() || 'calendar feed'}`, undefined, 2400)
+    }
   },
 
   removeIcsFeed: (feedId) => {
     deleteCalendarFeedById(feedId)
     get().reloadFromDb()
     get().showToast('Calendar feed removed', undefined, 2000)
+  },
+
+  dismissCalendarSyncErrors: () => {
+    set({ calendarSyncErrors: [] })
   },
 
   setActiveFolder: (activeFolder) => {
@@ -1548,21 +1571,39 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
     set({ isSyncing: true })
     try {
       const now = Date.now()
-      const shouldSyncCal = now - lastCalendarSyncAt >= CALENDAR_SYNC_COOLDOWN_MS
+      const shouldSyncCal =
+        now - lastCalendarSyncAt >= CALENDAR_SYNC_COOLDOWN_MS || get().calendarSyncErrors.length > 0
+      let mailHadErrors = false
       const calPromise = shouldSyncCal
         ? syncAllCalendars()
-            .then((n) => {
+            .then((calRes) => {
               lastCalendarSyncAt = Date.now()
-              if (n > 0 && !get().isDemoMode) {
+              set({ calendarSyncErrors: calRes.errors })
+              if (calRes.synced > 0 && !get().isDemoMode) {
                 set({ calendarEvents: loadCalendarEventsForUi(listAccounts()) })
               }
+              if (calRes.errors.length > 0 && !mailHadErrors) {
+                const first = calRes.errors[0]
+                get().showToast(`Calendar sync issue: ${first.targetName}: ${first.error}`, undefined, 4000)
+              }
             })
-            .catch(() => {})
+            .catch((err) => {
+              const msg = err instanceof Error ? err.message : String(err)
+              set({
+                calendarSyncErrors: [
+                  { targetId: 'calendar', targetName: 'Calendar', source: 'ics', error: msg }
+                ]
+              })
+              if (!mailHadErrors) {
+                get().showToast(`Calendar sync failed: ${msg}`, undefined, 4000)
+              }
+            })
         : Promise.resolve()
 
       const res = await syncAllAccounts({ forceFull: true })
       get().reloadThreadsFromDb()
       if (res.errors.length > 0) {
+        mailHadErrors = true
         get().showToast(`Sync issue: ${res.errors[0]}`, undefined, 3600)
       }
       // Do not block ending the mail spinner on external ICS calendar feeds

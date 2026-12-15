@@ -1239,7 +1239,7 @@ export const Sidebar: React.FC<{ width?: number }> = ({ width = 244 }) => {
                       <button
                         type="submit"
                         className="rounded px-2.5 py-0.5 text-[11px] font-semibold text-white"
-                        style={{ background: 'var(--accent)' }}
+                        style={{ background: 'var(--accent-btn)' }}
                       >
                         Save
                       </button>
@@ -1605,8 +1605,8 @@ export const Sidebar: React.FC<{ width?: number }> = ({ width = 244 }) => {
                 <span
                   className="flex h-4 w-4 shrink-0 items-center justify-center rounded border"
                   style={{
-                    borderColor: allSelected ? 'var(--accent)' : 'var(--border-strong)',
-                    background: allSelected ? 'var(--accent)' : 'transparent'
+                    borderColor: allSelected ? 'var(--accent-btn)' : 'var(--border-strong)',
+                    background: allSelected ? 'var(--accent-btn)' : 'transparent'
                   }}
                 >
                   {allSelected ? (
@@ -2062,7 +2062,7 @@ export const Sidebar: React.FC<{ width?: number }> = ({ width = 244 }) => {
                     onClick={() => setNewReminderPreset(p.id)}
                     className="rounded-md px-1.5 py-0.5 text-[11px] font-medium transition"
                     style={{
-                      background: newReminderPreset === p.id ? 'var(--accent)' : 'var(--bg-hover)',
+                      background: newReminderPreset === p.id ? 'var(--accent-btn)' : 'var(--bg-hover)',
                       color: newReminderPreset === p.id ? '#fff' : 'var(--text-secondary)'
                     }}
                   >
@@ -2085,7 +2085,7 @@ export const Sidebar: React.FC<{ width?: number }> = ({ width = 244 }) => {
                 <button
                   type="submit"
                   className="rounded px-2.5 py-0.5 text-[11px] font-semibold text-white"
-                  style={{ background: 'var(--accent)' }}
+                  style={{ background: 'var(--accent-btn)' }}
                 >
                   Save
                 </button>
@@ -2445,7 +2445,7 @@ export const Sidebar: React.FC<{ width?: number }> = ({ width = 244 }) => {
                 type="submit"
                 disabled={savingAccount}
                 className="rounded-lg px-4 py-1.5 text-[12.5px] font-semibold text-white transition hover:opacity-90 disabled:opacity-50"
-                style={{ background: 'var(--accent)' }}
+                style={{ background: 'var(--accent-btn)' }}
               >
                 {savingAccount ? 'Saving…' : 'Save'}
               </button>

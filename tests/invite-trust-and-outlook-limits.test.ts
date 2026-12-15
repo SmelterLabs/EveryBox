@@ -509,7 +509,9 @@ describe('phone calendar feed redirects', () => {
       color: '#000000'
     }))
 
-    expect(await syncAllPhoneCalendars()).toBe(1)
+    const phoneRes = await syncAllPhoneCalendars()
+    expect(phoneRes.synced).toBe(1)
+    expect(phoneRes.errors).toHaveLength(5)
 
     const requested = nativeGet.mock.calls.map((call) => String(call[0]))
     expect(requested.filter((u) => !u.startsWith('https://calendar.example.com/'))).toEqual([])

@@ -6,6 +6,7 @@ import { usePaneZoom } from '../hooks/usePaneZoom'
 import { modKeyPrefix } from '../utils/platform'
 import { ContextMenu, type ContextMenuState } from './ContextMenu'
 import { AccountBadge } from './AccountIcon'
+import { EmptyAccountsWelcome } from './EmptyAccountsWelcome'
 import type { WaitingOnYouItem } from '../../../shared/types'
 import { meetingLinkHost } from './calendar/eventUtils'
 
@@ -124,12 +125,15 @@ export const TodayBrief: React.FC = () => {
   }
 
   const signInThreads = threads.filter((t) => t.signInCode).slice(0, 2)
-  const hasDemo = accounts.some((a) => a.isDemo)
   const firstAccountName = accounts.find((a) => !a.isDemo)?.name?.trim().split(/\s+/)[0]
   const headingGreeting = firstAccountName ? `${greeting}, ${firstAccountName}` : greeting
 
   const focusedAccounts =
     activeAccountIds.length > 0 ? accounts.filter((a) => activeAccountIds.includes(a.id)) : []
+
+  if (accounts.length === 0) {
+    return <EmptyAccountsWelcome />
+  }
 
   return (
     <div
@@ -409,23 +413,6 @@ export const TodayBrief: React.FC = () => {
             </button>
           </div>
         ) : null}
-
-        {hasDemo && (
-          <div
-            className="mt-8 rounded-xl border p-3.5 text-[12px]"
-            style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
-          >
-            You&apos;re viewing sample Gmail &amp; IMAP accounts so you can try account toggles, combined calendar, triage, and AI right away. Connect your real accounts in{' '}
-            <button
-              onClick={() => useAppStore.getState().openSettings('accounts')}
-              className="font-semibold underline"
-              style={{ color: 'var(--accent-text)' }}
-            >
-              Settings › Accounts
-            </button>
-            .
-          </div>
-        )}
 
         <div className="mt-10 flex items-center gap-4 text-[11.5px]" style={{ color: 'var(--text-muted)' }}>
           <span>

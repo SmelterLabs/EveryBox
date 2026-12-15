@@ -415,6 +415,15 @@ export class TriageWorker {
     }
     this.db.upsertThreadAiMeta(meta)
 
+    // Persist per-rule verdicts (both matched and unmatched) into autopilot_rule_answers
+    // so Autopilot reuses them directly without needing a matchedRuleIds fallback.
+    if (aiRules.length > 0) {
+      const matchedRuleSet = new Set(decision.matchedRuleIds)
+      for (const rule of aiRules) {
+        this.db.saveRuleAiAnswer(rule.id, threadId, rule.prompt, latestMsgAt, matchedRuleSet.has(rule.id))
+      }
+    }
+
     // Tier 1B: Conditional implicit calendar event extraction
     if (decision.hasImplicitEvent && !latestMsg.calendarInvite) {
       try {

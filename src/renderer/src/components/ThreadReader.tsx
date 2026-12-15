@@ -37,6 +37,7 @@ import { EmailHtmlBody, type EmailBodyContextMenuInfo } from './EmailHtmlBody'
 import { ContextMenu, type ContextMenuItem, type ContextMenuState } from './ContextMenu'
 import { AccountBadge } from './AccountIcon'
 import { AIDraftCard } from './AIDraftCard'
+import { AISetupCard } from './AISetupCard'
 import { AttachmentBar } from './AttachmentBar'
 import { buildReplyComposerState } from '../utils/replyHelper'
 import type { EmailAddress, Message, ThreadAISummary, ThreadPreDraft } from '../../../shared/types'
@@ -975,7 +976,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
                     }
                   }}
                   className="inline-flex shrink-0 items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-[12px] font-semibold text-white transition hover:opacity-90 disabled:opacity-50"
-                  style={{ background: 'var(--accent)' }}
+                  style={{ background: 'var(--accent-btn)' }}
                 >
                   <CalendarPlus size={13} />
                   {addingImplicitEvent ? 'Adding…' : 'Add to Calendar'}
@@ -986,6 +987,11 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
 
           {/* AI Thread Summary Card */}
           {effectiveSummary && (
+            effectiveSummary.unconfigured ? (
+              <div className="mt-4">
+                <AISetupCard compact onConfigured={() => void handleSummarize(true)} />
+              </div>
+            ) : (
             <div
               className="mt-4 rounded-xl border p-4"
               style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-strong)' }}
@@ -1032,6 +1038,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
                 </div>
               )}
             </div>
+            )
           )}
 
           {/* Messages */}
@@ -1169,7 +1176,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
                                   })
                                 }
                                 className="inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[10.5px] font-semibold text-white transition hover:opacity-90"
-                                style={{ background: 'var(--accent)' }}
+                                style={{ background: 'var(--accent-btn)' }}
                               >
                                 Edit &amp; Send
                               </button>
@@ -1465,7 +1472,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
                                 onClick={() => void window.glassmail.openExternal(inv.meetingUrl!)}
                                 title={`Opens ${meetingLinkHost(inv.meetingUrl)}`}
                                 className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-[12px] font-semibold text-white transition hover:opacity-90"
-                                style={{ background: 'var(--accent)' }}
+                                style={{ background: 'var(--accent-btn)' }}
                               >
                                 <Video size={13} /> Join Meeting
                               </button>
@@ -1486,7 +1493,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
                                         color: 'var(--text-primary)',
                                         border: '1px solid var(--border-strong)'
                                       }
-                                    : { background: 'var(--accent)', color: '#ffffff' }
+                                    : { background: 'var(--accent-btn)', color: '#ffffff' }
                                 }
                               >
                                 Accept &amp; Add

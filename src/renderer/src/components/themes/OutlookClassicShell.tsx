@@ -38,6 +38,8 @@ import { TriageView } from '../TriageView'
 import { SubscriptionsView } from '../SubscriptionsView'
 import { AssistantView } from '../AssistantView'
 import { TodayBrief } from '../TodayBrief'
+import { DemoModeBanner } from '../DemoModeBanner'
+import { AISetupCard } from '../AISetupCard'
 import { buildReplyComposerState } from '../../utils/replyHelper'
 import { buildFolderTree, renderFolderIcon, type FolderTreeNode } from '../../utils/folderTree'
 import { useInstantRowHover } from '../../hooks/useInstantRowHover'
@@ -648,6 +650,8 @@ export const OutlookClassicShell: React.FC<{
 
         <div className="w-6" />
       </header>
+
+      <DemoModeBanner />
 
       {/* 2. Classic Outlook Ribbon */}
       <div className="shrink-0 border-b" style={{ background: c.ribbonTabBg, borderColor: c.border }}>
@@ -1523,6 +1527,11 @@ export const OutlookClassicShell: React.FC<{
                         )}
 
                         {summary && (
+                          summary.unconfigured ? (
+                            <div className="mt-3">
+                              <AISetupCard compact onConfigured={() => void handleSummarize()} />
+                            </div>
+                          ) : (
                           <div
                             className="mt-3 rounded-[4px] border p-3 text-[12.5px]"
                             style={{ background: c.listBg, borderColor: c.border }}
@@ -1542,6 +1551,7 @@ export const OutlookClassicShell: React.FC<{
                               </ul>
                             )}
                           </div>
+                          )
                         )}
                       </div>
 

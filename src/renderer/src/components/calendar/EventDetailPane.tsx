@@ -136,7 +136,7 @@ export const EventDetailPane: React.FC<EventDetailPaneProps> = ({
                 type="button"
                 onClick={() => onOpenExternal(meetingUrl)}
                 className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-[12px] font-semibold text-white transition hover:brightness-110"
-                style={{ background: 'var(--accent)' }}
+                style={{ background: 'var(--accent-btn)' }}
                 title={`Opens ${meetingLinkHost(meetingUrl)}`}
               >
                 <Video size={13} />
