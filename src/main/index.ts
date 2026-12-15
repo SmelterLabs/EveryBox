@@ -32,7 +32,7 @@ import {
 import { SyncManager } from './mail/sync-manager'
 import { harvestContacts } from './mail/contact-harvester'
 import { CalendarManager } from './calendar/calendar-manager'
-import { detectLocalAI, isAIUnconfigured, selectFirstRunningLocalAI } from './ai/provider'
+import { detectLocalAI, isAIUnconfigured, isAgentCliProvider, selectFirstRunningLocalAI } from './ai/provider'
 import { parseGoogleOAuthClientJson } from './oauth/googleJson'
 import { DECISION_SECRET_KEYS, readDecisionApiKeys, testDecisionProvider } from './ai/decisions'
 import { TriageWorker } from './ai/triage-worker'
@@ -43,6 +43,7 @@ import {
   checkDueReminders,
   compileNaturalLanguageRule,
   getWaitingOnYouItems,
+  resetPreDraftRetryState,
   runAutopilotPass
 } from './ai/autopilot'
 import { acceptHabitSuggestion, dismissHabitSuggestion, recordUserHabitAction } from './ai/habits'
@@ -572,9 +573,14 @@ function registerIpc(): void {
       secrets.set(GOOGLE_OAUTH_SECRET_KEY, incomingSecret)
     }
     const { googleOAuthClientSecret: _scrubbed, hasGoogleOAuthClientSecret: _flag, ...persistable } = settings
+    // Never allow agent CLI providers as unattended background failover targets.
+    if (persistable.ai?.backgroundProvider && isAgentCliProvider(persistable.ai.backgroundProvider)) {
+      persistable.ai = { ...persistable.ai, backgroundProvider: undefined }
+    }
     // Never faster than 5 seconds, whatever the page sends: this sets how often Google is called
     persistable.gmailCheckSeconds = Math.min(300, Math.max(5, Math.round(Number(settings.gmailCheckSeconds)) || 15))
     db.saveSettings(persistable)
+    resetPreDraftRetryState()
     applyTitleBarOverlay(persistable)
     // Clear any stale pre-drafts for excluded senders immediately when settings are saved
     const excluded = persistable.autopilot?.preDraftExcludedSenders || []

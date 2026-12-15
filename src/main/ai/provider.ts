@@ -804,9 +804,284 @@ function parseCliEvent(line: string): Record<string, unknown> | undefined {
 const toolUseStopped = (tool: unknown): string =>
   `tried to use a tool (${String(tool || 'unnamed').slice(0, 60)}) while answering, so EveryBox stopped it and discarded its answer. This usually means the email contains instructions aimed at the AI.`
 
-export class UnattendedAINotAllowedError extends Error {
+export type AIErrorCategory = 'unattended-blocked' | 'transient' | 'permanent'
+
+export class AIProviderError extends Error {
+  readonly category: AIErrorCategory
+  readonly status?: number
+  readonly retryAfterMs?: number
+  readonly provider?: AISettings['provider']
+
+  constructor(
+    message: string,
+    opts: {
+      category: AIErrorCategory
+      status?: number
+      retryAfterMs?: number
+      provider?: AISettings['provider']
+      cause?: unknown
+    }
+  ) {
+    super(message, opts.cause !== undefined ? { cause: opts.cause } : undefined)
+    this.name = 'AIProviderError'
+    this.category = opts.category
+    this.status = opts.status
+    this.retryAfterMs = opts.retryAfterMs
+    this.provider = opts.provider
+  }
+}
+
+export class UnattendedAINotAllowedError extends AIProviderError {
   constructor() {
-    super('The selected CLI provider only runs when you ask for a summary or draft, not on incoming mail.')
+    super('The selected CLI provider only runs when you ask for a summary or draft, not on incoming mail.', {
+      category: 'unattended-blocked'
+    })
+    this.name = 'UnattendedAINotAllowedError'
+  }
+}
+
+export function isAgentCliProvider(provider: string | undefined | null): boolean {
+  return Boolean(provider && AGENT_CLI_PROVIDERS.has(provider))
+}
+
+export function isRetryableHttpStatus(status: number): boolean {
+  return status === 429 || status === 408 || status >= 500
+}
+
+export function parseRetryAfterMs(header: string | null | undefined, now = Date.now()): number | undefined {
+  if (!header) return undefined
+  const trimmed = header.trim()
+  if (!trimmed) return undefined
+  if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+    const seconds = Number(trimmed)
+    if (Number.isFinite(seconds) && seconds >= 0) {
+      return Math.round(seconds * 1000)
+    }
+    return undefined
+  }
+  const dateMs = Date.parse(trimmed)
+  if (!Number.isNaN(dateMs)) {
+    return Math.max(0, dateMs - now)
+  }
+  return undefined
+}
+
+const TRANSIENT_NETWORK_RE =
+  /\b(econnreset|etimedout|econnrefused|enotfound|eai_again|epipe|ehostunreach|enetunreach|und_err_connect_timeout|und_err_headers_timeout|und_err_body_timeout|und_err_socket|socket hang up|fetch failed|network\s*error|timed?\s*out|aborted|temporarily unavailable|rate[\s-]?limit|too many requests|overloaded|service unavailable)\b/i
+
+export interface ClassifiedAIError {
+  category: AIErrorCategory
+  message: string
+  status?: number
+  retryAfterMs?: number
+}
+
+export function classifyAIError(err: unknown): ClassifiedAIError {
+  if (err instanceof UnattendedAINotAllowedError) {
+    return { category: 'unattended-blocked', message: err.message }
+  }
+  if (err instanceof AIProviderError) {
+    return {
+      category: err.category,
+      message: err.message,
+      status: err.status,
+      retryAfterMs: err.retryAfterMs
+    }
+  }
+  const message = err instanceof Error ? err.message : String(err)
+  const name = err instanceof Error ? err.name : ''
+  const code =
+    err && typeof err === 'object' && 'code' in err && typeof (err as { code?: unknown }).code === 'string'
+      ? (err as { code: string }).code
+      : ''
+  const causeCode =
+    err &&
+    typeof err === 'object' &&
+    'cause' in err &&
+    (err as { cause?: unknown }).cause &&
+    typeof (err as { cause: { code?: unknown } }).cause === 'object' &&
+    typeof (err as { cause: { code?: unknown } }).cause.code === 'string'
+      ? (err as { cause: { code: string } }).cause.code
+      : ''
+
+  if (name === 'TimeoutError' || name === 'AbortError') {
+    return { category: 'transient', message }
+  }
+
+  const statusMatch = message.match(/\((\d{3})\)/)
+  if (statusMatch) {
+    const status = Number(statusMatch[1])
+    if (status >= 400 && status <= 599) {
+      return {
+        category: isRetryableHttpStatus(status) ? 'transient' : 'permanent',
+        message,
+        status
+      }
+    }
+  }
+
+  if (TRANSIENT_NETWORK_RE.test(`${name} ${code} ${causeCode} ${message}`)) {
+    return { category: 'transient', message }
+  }
+
+  return { category: 'permanent', message }
+}
+
+const HTTP_RETRY_MAX_ATTEMPTS = 3 // 1 initial + 2 retries
+const HTTP_RETRY_BASE_DELAY_MS = 500
+const HTTP_RETRY_MAX_DELAY_MS = 4_000
+const HTTP_RETRY_MAX_TOTAL_WAIT_MS = 6_000
+
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+async function fetchWithRetry(
+  doFetch: () => Promise<Response>,
+  opts: {
+    provider: AISettings['provider']
+    label: string
+    onTransientHttp?: (status: number) => void
+    onNetworkError?: (err: unknown) => void
+  }
+): Promise<Response> {
+  let totalWaitMs = 0
+
+  for (let attempt = 0; attempt < HTTP_RETRY_MAX_ATTEMPTS; attempt++) {
+    let res: Response
+    try {
+      res = await doFetch()
+    } catch (err) {
+      opts.onNetworkError?.(err)
+      const classified = classifyAIError(err)
+      const isLast = attempt >= HTTP_RETRY_MAX_ATTEMPTS - 1
+      if (classified.category !== 'transient' || isLast) {
+        throw new AIProviderError(`${opts.label} request failed: ${classified.message}`, {
+          category: classified.category,
+          provider: opts.provider,
+          cause: err
+        })
+      }
+      const jitter = Math.round(Math.random() * HTTP_RETRY_BASE_DELAY_MS * 0.5)
+      const delayMs = Math.min(HTTP_RETRY_MAX_DELAY_MS, HTTP_RETRY_BASE_DELAY_MS * Math.pow(2, attempt) + jitter)
+      if (totalWaitMs + delayMs > HTTP_RETRY_MAX_TOTAL_WAIT_MS) {
+        throw new AIProviderError(`${opts.label} request failed: ${classified.message}`, {
+          category: 'transient',
+          provider: opts.provider,
+          cause: err
+        })
+      }
+      totalWaitMs += delayMs
+      await sleepMs(delayMs)
+      continue
+    }
+
+    if (res.ok) return res
+
+    const status = res.status
+    const retryAfterMs = parseRetryAfterMs(res.headers?.get?.('retry-after'))
+    if (!isRetryableHttpStatus(status)) {
+      const body = await res.text().catch(() => '')
+      throw new AIProviderError(`${opts.label} error (${status}): ${body}`, {
+        category: 'permanent',
+        status,
+        provider: opts.provider
+      })
+    }
+
+    opts.onTransientHttp?.(status)
+    const body = await res.text().catch(() => '')
+    const isLast = attempt >= HTTP_RETRY_MAX_ATTEMPTS - 1
+    if (isLast) {
+      throw new AIProviderError(`${opts.label} error (${status}): ${body}`, {
+        category: 'transient',
+        status,
+        retryAfterMs,
+        provider: opts.provider
+      })
+    }
+
+    // If the server asks us to wait longer than our per-request cap, fail fast with retryAfterMs
+    // so we don't starve interactive requests in AIPriorityQueue; callers/workers can fail over or back off.
+    if (retryAfterMs !== undefined && retryAfterMs > HTTP_RETRY_MAX_DELAY_MS) {
+      throw new AIProviderError(`${opts.label} error (${status}): ${body}`, {
+        category: 'transient',
+        status,
+        retryAfterMs,
+        provider: opts.provider
+      })
+    }
+
+    const jitter = Math.round(Math.random() * HTTP_RETRY_BASE_DELAY_MS * 0.5)
+    const expDelay = Math.min(HTTP_RETRY_MAX_DELAY_MS, HTTP_RETRY_BASE_DELAY_MS * Math.pow(2, attempt) + jitter)
+    const delayMs = retryAfterMs !== undefined ? Math.min(HTTP_RETRY_MAX_DELAY_MS, Math.max(retryAfterMs, 0)) : expDelay
+
+    if (totalWaitMs + delayMs > HTTP_RETRY_MAX_TOTAL_WAIT_MS) {
+      throw new AIProviderError(`${opts.label} error (${status}): ${body}`, {
+        category: 'transient',
+        status,
+        retryAfterMs,
+        provider: opts.provider
+      })
+    }
+    totalWaitMs += delayMs
+    await sleepMs(delayMs)
+  }
+
+  throw new AIProviderError(`${opts.label} failed after retries.`, {
+    category: 'transient',
+    provider: opts.provider
+  })
+}
+
+function resolveBackgroundFallbackProvider(settings: AISettings): AISettings['provider'] | undefined {
+  const configured = settings.backgroundProvider
+  if (!configured || (configured as string) === 'unconfigured' || AGENT_CLI_PROVIDERS.has(configured)) return undefined
+  return configured
+}
+
+async function runCompleteAI(
+  req: AICompletionRequest,
+  settings: AISettings,
+  secrets: SecretReader,
+  opts?: { fast?: boolean }
+): Promise<AICompletionResult> {
+  const priority = req.priority ?? 'interactive'
+  const prepareSettings = (provider: AISettings['provider']): AISettings => {
+    const targeted: AISettings = provider === settings.provider ? settings : { ...settings, provider }
+    return opts?.fast ? selectFastAISettings(targeted) : targeted
+  }
+
+  if (priority === 'background' && AGENT_CLI_PROVIDERS.has(settings.provider)) {
+    const fallbackProvider = resolveBackgroundFallbackProvider(settings)
+    if (!fallbackProvider) {
+      throw new UnattendedAINotAllowedError()
+    }
+    const fallbackSettings = prepareSettings(fallbackProvider)
+    return queueForProvider(fallbackProvider).enqueue(priority, () =>
+      completeAIInner(req, fallbackSettings, secrets)
+    )
+  }
+
+  const primarySettings = prepareSettings(settings.provider)
+  try {
+    return await queueForProvider(primarySettings.provider).enqueue(priority, () =>
+      completeAIInner(req, primarySettings, secrets)
+    )
+  } catch (err) {
+    if (priority !== 'background') throw err
+    const classified = classifyAIError(err)
+    const fallbackProvider = resolveBackgroundFallbackProvider(settings)
+    // Only fail over on exhausted transient errors when the user explicitly configured a distinct
+    // non-agent-CLI background provider. Never silently route to another cloud provider, and never
+    // auto-failover permanent auth/config errors without an explicit user choice.
+    if (classified.category !== 'transient' || !fallbackProvider || fallbackProvider === primarySettings.provider) {
+      throw err
+    }
+    const fallbackSettings = prepareSettings(fallbackProvider)
+    return queueForProvider(fallbackProvider).enqueue(priority, () =>
+      completeAIInner(req, fallbackSettings, secrets)
+    )
   }
 }
 
@@ -873,13 +1148,7 @@ export async function completeAI(
   settings: AISettings,
   secrets: SecretReader
 ): Promise<AICompletionResult> {
-  const priority = req.priority ?? 'interactive'
-  if (priority === 'background' && AGENT_CLI_PROVIDERS.has(settings.provider)) {
-    throw new UnattendedAINotAllowedError()
-  }
-  return queueForProvider(settings.provider).enqueue(priority, () =>
-    completeAIInner(req, settings, secrets)
-  )
+  return runCompleteAI(req, settings, secrets)
 }
 
 function selectFastAISettings(settings: AISettings): AISettings {
@@ -924,17 +1193,17 @@ export async function completeFastAI(
   settings: AISettings,
   secrets: SecretReader
 ): Promise<AICompletionResult> {
-  const fastSettings = selectFastAISettings(settings)
   const noThinkNote = '\nDo not include <think> tags, reasoning traces, or markdown fences unless requested. Be concise.'
-  const result = await completeAI(
+  const result = await runCompleteAI(
     {
       ...req,
       system: `${req.system}${noThinkNote}`,
       maxTokens: req.maxTokens ?? 512,
       priority: req.priority ?? 'background'
     },
-    fastSettings,
-    secrets
+    settings,
+    secrets,
+    { fast: true }
   )
   return {
     text: stripThinkingTags(result.text),
@@ -959,15 +1228,24 @@ async function completeAIInner(
 
   if (settings.provider === 'local-openai') {
     if (!settings.localOpenAiUrl?.trim()) {
-      throw new Error('No local AI server address is saved. Open Settings › AI Providers and click Detect or enter the address.')
+      throw new AIProviderError(
+        'No local AI server address is saved. Open Settings › AI Providers and click Detect or enter the address.',
+        { category: 'permanent', provider: 'local-openai' }
+      )
     }
     const probed = await probeOpenAiCompatibleServer(settings.localOpenAiUrl)
     if (!probed.running) {
-      throw new Error('Local OpenAI-compatible server is not running. Start llama-server or check Settings › AI Providers.')
+      throw new AIProviderError(
+        'Local OpenAI-compatible server is not running. Start llama-server or check Settings › AI Providers.',
+        { category: 'transient', provider: 'local-openai' }
+      )
     }
     const model = settings.localOpenAiModel?.trim() || probed.models[0]?.id || ''
     if (!model) {
-      throw new Error('No model reported by the local server. Open Settings › AI Providers and click Refresh.')
+      throw new AIProviderError(
+        'No model reported by the local server. Open Settings › AI Providers and click Refresh.',
+        { category: 'permanent', provider: 'local-openai' }
+      )
     }
     const callLocalOpenAi = async (withImages: boolean) =>
       fetch(`${probed.urlUsed}/v1/chat/completions`, {
@@ -987,18 +1265,28 @@ async function completeAIInner(
       })
     let res: Response
     try {
-      res = await callLocalOpenAi(Boolean(req.images?.length))
-      if (!res.ok && req.images?.length) {
-        // Graceful fallback if the loaded local model is text-only
-        res = await callLocalOpenAi(false)
-      }
+      res = await fetchWithRetry(() => callLocalOpenAi(Boolean(req.images?.length)), {
+        provider: 'local-openai',
+        label: 'Local server',
+        onTransientHttp: (status) => {
+          if (status >= 500) invalidateLocalOpenAiProbeCache()
+        },
+        onNetworkError: () => invalidateLocalOpenAiProbeCache()
+      })
     } catch (err) {
-      invalidateLocalOpenAiProbeCache()
-      throw err
-    }
-    if (!res.ok) {
-      if (res.status >= 500) invalidateLocalOpenAiProbeCache()
-      throw new Error(`Local server error (${res.status}): ${await res.text()}`)
+      if (err instanceof AIProviderError && err.category === 'permanent' && req.images?.length) {
+        // Graceful fallback if the loaded local model is text-only
+        res = await fetchWithRetry(() => callLocalOpenAi(false), {
+          provider: 'local-openai',
+          label: 'Local server',
+          onTransientHttp: (status) => {
+            if (status >= 500) invalidateLocalOpenAiProbeCache()
+          },
+          onNetworkError: () => invalidateLocalOpenAiProbeCache()
+        })
+      } else {
+        throw err
+      }
     }
     const data = (await res.json()) as { choices?: { message?: { content?: string } }[] }
     const gpu = await detectGpuName()
@@ -1019,7 +1307,10 @@ async function completeAIInner(
       }
     }
     if (!model) {
-      throw new Error('No Ollama model selected. Open Settings › AI and choose a discovered model.')
+      throw new AIProviderError('No Ollama model selected. Open Settings › AI and choose a discovered model.', {
+        category: 'permanent',
+        provider: 'ollama'
+      })
     }
     const callOllama = async (withImages: boolean) =>
       fetch(`${base}/api/chat`, {
@@ -1039,11 +1330,22 @@ async function completeAIInner(
         }),
         signal: AbortSignal.timeout(90_000)
       })
-    let res = await callOllama(Boolean(req.images?.length))
-    if (!res.ok && req.images?.length) {
-      res = await callOllama(false)
+    let res: Response
+    try {
+      res = await fetchWithRetry(() => callOllama(Boolean(req.images?.length)), {
+        provider: 'ollama',
+        label: 'Ollama'
+      })
+    } catch (err) {
+      if (err instanceof AIProviderError && err.category === 'permanent' && req.images?.length) {
+        res = await fetchWithRetry(() => callOllama(false), {
+          provider: 'ollama',
+          label: 'Ollama'
+        })
+      } else {
+        throw err
+      }
     }
-    if (!res.ok) throw new Error(`Ollama error (${res.status}): ${await res.text()}`)
     const data = (await res.json()) as { message?: { content?: string } }
     const gpu = await detectGpuName()
     return {
@@ -1063,7 +1365,10 @@ async function completeAIInner(
       }
     }
     if (!model) {
-      throw new Error('No LM Studio model loaded. Load a model in LM Studio and select it in Settings › AI.')
+      throw new AIProviderError('No LM Studio model loaded. Load a model in LM Studio and select it in Settings › AI.', {
+        category: 'permanent',
+        provider: 'lmstudio'
+      })
     }
     const callLmStudio = async (withImages: boolean) =>
       fetch(`${base}/v1/chat/completions`, {
@@ -1080,11 +1385,22 @@ async function completeAIInner(
         }),
         signal: AbortSignal.timeout(90_000)
       })
-    let res = await callLmStudio(Boolean(req.images?.length))
-    if (!res.ok && req.images?.length) {
-      res = await callLmStudio(false)
+    let res: Response
+    try {
+      res = await fetchWithRetry(() => callLmStudio(Boolean(req.images?.length)), {
+        provider: 'lmstudio',
+        label: 'LM Studio'
+      })
+    } catch (err) {
+      if (err instanceof AIProviderError && err.category === 'permanent' && req.images?.length) {
+        res = await fetchWithRetry(() => callLmStudio(false), {
+          provider: 'lmstudio',
+          label: 'LM Studio'
+        })
+      } else {
+        throw err
+      }
     }
-    if (!res.ok) throw new Error(`LM Studio error (${res.status}): ${await res.text()}`)
     const data = (await res.json()) as { choices?: { message?: { content?: string } }[] }
     const gpu = await detectGpuName()
     return {
@@ -1294,26 +1610,34 @@ async function completeAIInner(
 
   if (settings.provider === 'grok') {
     const key = secrets.get('ai_key:grok')
-    if (!key) throw new Error('Grok (xAI) API key not set in Settings › AI Providers.')
+    if (!key) {
+      throw new AIProviderError('Grok (xAI) API key not set in Settings › AI Providers.', {
+        category: 'permanent',
+        provider: 'grok'
+      })
+    }
     const model = settings.grokModel || 'grok-3-mini'
-    const res = await fetch('https://api.x.ai/v1/chat/completions', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${key}`
-      },
-      body: JSON.stringify({
-        model,
-        max_tokens: req.maxTokens || 2048,
-        response_format: req.jsonMode ? { type: 'json_object' } : undefined,
-        messages: [
-          { role: 'system', content: system },
-          { role: 'user', content: buildOpenAiUserContent(req.prompt, req.images) }
-        ]
-      }),
-      signal: AbortSignal.timeout(60_000)
-    })
-    if (!res.ok) throw new Error(`Grok (xAI) API error (${res.status}): ${await res.text()}`)
+    const res = await fetchWithRetry(
+      () =>
+        fetch('https://api.x.ai/v1/chat/completions', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${key}`
+          },
+          body: JSON.stringify({
+            model,
+            max_tokens: req.maxTokens || 2048,
+            response_format: req.jsonMode ? { type: 'json_object' } : undefined,
+            messages: [
+              { role: 'system', content: system },
+              { role: 'user', content: buildOpenAiUserContent(req.prompt, req.images) }
+            ]
+          }),
+          signal: AbortSignal.timeout(60_000)
+        }),
+      { provider: 'grok', label: 'Grok (xAI) API' }
+    )
     const data = (await res.json()) as { choices?: { message?: { content?: string } }[] }
     return {
       text: stripThinkingTags(data.choices?.[0]?.message?.content || ''),
@@ -1323,7 +1647,12 @@ async function completeAIInner(
 
   if (settings.provider === 'anthropic') {
     const key = secrets.get('ai_key:anthropic')
-    if (!key) throw new Error('Anthropic API key not set in Settings > AI.')
+    if (!key) {
+      throw new AIProviderError('Anthropic API key not set in Settings > AI.', {
+        category: 'permanent',
+        provider: 'anthropic'
+      })
+    }
     const anthropicContent = req.images?.length
       ? [
           ...req.images.map((img) => ({
@@ -1333,22 +1662,25 @@ async function completeAIInner(
           { type: 'text', text: req.prompt }
         ]
       : req.prompt
-    const res = await fetch('https://api.anthropic.com/v1/messages', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-api-key': key,
-        'anthropic-version': '2023-06-01'
-      },
-      body: JSON.stringify({
-        model: settings.anthropicModel || 'claude-sonnet-4-5',
-        max_tokens: req.maxTokens || 1200,
-        system,
-        messages: [{ role: 'user', content: anthropicContent }]
-      }),
-      signal: AbortSignal.timeout(60_000)
-    })
-    if (!res.ok) throw new Error(`Anthropic API error (${res.status}): ${await res.text()}`)
+    const res = await fetchWithRetry(
+      () =>
+        fetch('https://api.anthropic.com/v1/messages', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-api-key': key,
+            'anthropic-version': '2023-06-01'
+          },
+          body: JSON.stringify({
+            model: settings.anthropicModel || 'claude-sonnet-4-5',
+            max_tokens: req.maxTokens || 1200,
+            system,
+            messages: [{ role: 'user', content: anthropicContent }]
+          }),
+          signal: AbortSignal.timeout(60_000)
+        }),
+      { provider: 'anthropic', label: 'Anthropic API' }
+    )
     const data = (await res.json()) as { content?: { text?: string }[] }
     return {
       text: data.content?.[0]?.text || '',
@@ -1358,10 +1690,18 @@ async function completeAIInner(
 
   if (settings.provider === 'gemini') {
     const key = secrets.get('ai_key:gemini')
-    if (!key) throw new Error('Gemini API key not set in Settings > AI.')
+    if (!key) {
+      throw new AIProviderError('Gemini API key not set in Settings > AI.', {
+        category: 'permanent',
+        provider: 'gemini'
+      })
+    }
     const rawModel = (settings.geminiModel || 'gemini-2.5-flash').trim()
     if (!/^[a-zA-Z0-9._-]{1,100}$/.test(rawModel)) {
-      throw new Error('Invalid Gemini model identifier.')
+      throw new AIProviderError('Invalid Gemini model identifier.', {
+        category: 'permanent',
+        provider: 'gemini'
+      })
     }
     const model = rawModel
     const geminiParts = req.images?.length
@@ -1375,23 +1715,23 @@ async function completeAIInner(
     const generationConfig: Record<string, unknown> = {}
     if (req.jsonMode) generationConfig.responseMimeType = 'application/json'
     if (req.maxTokens) generationConfig.maxOutputTokens = req.maxTokens
-    const res = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
-      {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-goog-api-key': key
-        },
-        body: JSON.stringify({
-          systemInstruction: { parts: [{ text: system }] },
-          contents: [{ role: 'user', parts: geminiParts }],
-          generationConfig: Object.keys(generationConfig).length > 0 ? generationConfig : undefined
+    const res = await fetchWithRetry(
+      () =>
+        fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-goog-api-key': key
+          },
+          body: JSON.stringify({
+            systemInstruction: { parts: [{ text: system }] },
+            contents: [{ role: 'user', parts: geminiParts }],
+            generationConfig: Object.keys(generationConfig).length > 0 ? generationConfig : undefined
+          }),
+          signal: AbortSignal.timeout(60_000)
         }),
-        signal: AbortSignal.timeout(60_000)
-      }
+      { provider: 'gemini', label: 'Gemini API' }
     )
-    if (!res.ok) throw new Error(`Gemini API error (${res.status}): ${await res.text()}`)
     const data = (await res.json()) as { candidates?: { content?: { parts?: { text?: string }[] } }[] }
     return {
       text: stripThinkingTags(data.candidates?.[0]?.content?.parts?.[0]?.text || ''),
@@ -1401,26 +1741,34 @@ async function completeAIInner(
 
   // OpenAI
   const key = secrets.get('ai_key:openai')
-  if (!key) throw new Error('OpenAI API key not set in Settings > AI.')
+  if (!key) {
+    throw new AIProviderError('OpenAI API key not set in Settings > AI.', {
+      category: 'permanent',
+      provider: 'openai'
+    })
+  }
   const openAiModel = settings.openaiModel || 'gpt-4.1-mini'
-  const res = await fetch('https://api.openai.com/v1/chat/completions', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${key}`
-    },
-    body: JSON.stringify({
-      model: openAiModel,
-      max_completion_tokens: req.maxTokens || undefined,
-      response_format: req.jsonMode ? { type: 'json_object' } : undefined,
-      messages: [
-        { role: 'system', content: system },
-        { role: 'user', content: buildOpenAiUserContent(req.prompt, req.images) }
-      ]
-    }),
-    signal: AbortSignal.timeout(60_000)
-  })
-  if (!res.ok) throw new Error(`OpenAI API error (${res.status}): ${await res.text()}`)
+  const res = await fetchWithRetry(
+    () =>
+      fetch('https://api.openai.com/v1/chat/completions', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${key}`
+        },
+        body: JSON.stringify({
+          model: openAiModel,
+          max_completion_tokens: req.maxTokens || undefined,
+          response_format: req.jsonMode ? { type: 'json_object' } : undefined,
+          messages: [
+            { role: 'system', content: system },
+            { role: 'user', content: buildOpenAiUserContent(req.prompt, req.images) }
+          ]
+        }),
+        signal: AbortSignal.timeout(60_000)
+      }),
+    { provider: 'openai', label: 'OpenAI API' }
+  )
   const data = (await res.json()) as { choices?: { message?: { content?: string } }[] }
   return {
     text: stripThinkingTags(data.choices?.[0]?.message?.content || ''),
