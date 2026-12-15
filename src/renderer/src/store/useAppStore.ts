@@ -158,6 +158,8 @@ interface AppState {
     startTime?: string
     endTime?: string
   } | null
+  pendingCalendarEvent: { eventId: string; startAt: number } | null
+  pendingDeletedCalendarEventIds: string[]
   commandPaletteOpen: boolean
   shortcutHelpOpen: boolean
   confirmDialog: ConfirmDialogState | null
@@ -290,6 +292,15 @@ interface AppState {
   deleteReminder: (id: string) => Promise<void>
   openCalendarCreate: (draft?: AppState['pendingCalendarDraft']) => void
   clearCalendarDraft: () => void
+  openCalendarEvent: (eventId: string, startAt: number) => void
+  clearPendingCalendarEvent: () => void
+  queueCalendarEventDelete: (opts: {
+    eventIds: string[]
+    label: string
+    delayMs?: number
+    onCommitted?: () => Promise<void> | void
+  }) => void
+  flushPendingCalendarDeletes: () => Promise<void>
   setCommandPaletteOpen: (v: boolean) => void
   setShortcutHelpOpen: (v: boolean) => void
   openConfirm: (dialog: ConfirmDialogState) => void
@@ -327,6 +338,18 @@ let toastTimer: number | null = null
 let refreshAllInFlight: Promise<void> | null = null
 let refreshAllPending = false
 const pendingRemovedThreadIds = new Set<string>()
+
+interface PendingCalendarDeleteJob {
+  id: number
+  eventIds: string[]
+  timerId: number | null
+  undoId: number | null
+  settled: boolean
+  commit: () => Promise<void>
+}
+const pendingCalendarDeletes = new Map<number, PendingCalendarDeleteJob>()
+let nextCalendarDeleteJobId = 1
+let beforeUnloadCalendarHooked = false
 
 type ActiveComposerFlushFn = () => { saved: boolean }
 let activeComposerFlush: ActiveComposerFlushFn | null = null
@@ -512,6 +535,8 @@ export const useAppStore = create<AppState>((set, get) => ({
   pendingSummarizeThreadId: null,
   pendingDraftThreadId: null,
   pendingCalendarDraft: null,
+  pendingCalendarEvent: null,
+  pendingDeletedCalendarEventIds: [],
   commandPaletteOpen: false,
   shortcutHelpOpen: false,
   confirmDialog: null,
@@ -1668,6 +1693,109 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
   openCalendarCreate: (draft) => set({ activeView: 'calendar', pendingCalendarDraft: draft || {} }),
   clearCalendarDraft: () => set({ pendingCalendarDraft: null }),
+  openCalendarEvent: (eventId, startAt) =>
+    set({ activeView: 'calendar', pendingCalendarEvent: { eventId, startAt } }),
+  clearPendingCalendarEvent: () => set({ pendingCalendarEvent: null }),
+  queueCalendarEventDelete: ({ eventIds, label, delayMs = 5000, onCommitted }) => {
+    const uniqueIds = Array.from(new Set(eventIds.filter(Boolean)))
+    if (uniqueIds.length === 0) return
+
+    if (typeof window !== 'undefined' && !beforeUnloadCalendarHooked) {
+      beforeUnloadCalendarHooked = true
+      window.addEventListener('beforeunload', () => {
+        void useAppStore.getState().flushPendingCalendarDeletes()
+      })
+    }
+
+    const jobId = nextCalendarDeleteJobId++
+    set((s) => ({
+      pendingDeletedCalendarEventIds: Array.from(new Set([...s.pendingDeletedCalendarEventIds, ...uniqueIds]))
+    }))
+
+    const removeHiddenIds = () => {
+      const idSet = new Set(uniqueIds)
+      set((s) => ({
+        pendingDeletedCalendarEventIds: s.pendingDeletedCalendarEventIds.filter((id) => !idSet.has(id))
+      }))
+    }
+
+    const job: PendingCalendarDeleteJob = {
+      id: jobId,
+      eventIds: uniqueIds,
+      timerId: null,
+      undoId: null,
+      settled: false,
+      commit: async () => {
+        if (job.settled) return
+        job.settled = true
+        if (job.timerId !== null) {
+          window.clearTimeout(job.timerId)
+          job.timerId = null
+        }
+        if (job.undoId !== null) {
+          get().removeUndo(job.undoId)
+          job.undoId = null
+        }
+        pendingCalendarDeletes.delete(jobId)
+
+        let firstError: string | undefined
+        for (const id of uniqueIds) {
+          try {
+            const res = await window.glassmail.deleteCalendarEvent(id)
+            if (!res.ok && !firstError) {
+              firstError = res.error || 'Could not delete event'
+            }
+          } catch (err) {
+            if (!firstError) {
+              firstError = err instanceof Error ? err.message : 'Could not delete event'
+            }
+          }
+        }
+        removeHiddenIds()
+        await get().refreshTodayEvents()
+        if (onCommitted) await onCommitted()
+        if (firstError) {
+          get().showToast(firstError, undefined, 4500)
+        }
+      }
+    }
+
+    pendingCalendarDeletes.set(jobId, job)
+
+    if (delayMs <= 0) {
+      void job.commit()
+      return
+    }
+
+    job.timerId = window.setTimeout(() => {
+      void job.commit()
+    }, delayMs)
+
+    job.undoId = get().showToast(
+      label,
+      async () => {
+        if (job.settled) return
+        job.settled = true
+        if (job.timerId !== null) {
+          window.clearTimeout(job.timerId)
+          job.timerId = null
+        }
+        job.undoId = null
+        pendingCalendarDeletes.delete(jobId)
+        removeHiddenIds()
+        await get().refreshTodayEvents()
+        if (onCommitted) await onCommitted()
+        get().showToast('Event restored', undefined, 2500)
+      },
+      delayMs,
+      { expiresAt: Date.now() + delayMs, selfToast: true }
+    )
+  },
+  flushPendingCalendarDeletes: async () => {
+    const jobs = Array.from(pendingCalendarDeletes.values())
+    if (jobs.length === 0) return
+    await Promise.all(jobs.map((job) => job.commit()))
+  },
   setCommandPaletteOpen: (v) => set({ commandPaletteOpen: v }),
   setShortcutHelpOpen: (v) => set({ shortcutHelpOpen: v }),
   openConfirm: (dialog) => set({ confirmDialog: dialog }),

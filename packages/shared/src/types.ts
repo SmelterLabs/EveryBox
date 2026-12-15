@@ -927,6 +927,17 @@ export interface CreateCalendarEventPayload {
   attendees?: string[]
 }
 
+export interface UpdateCalendarEventPayload {
+  eventId: string
+  title: string
+  description?: string
+  location?: string
+  startAt: number
+  endAt: number
+  allDay: boolean
+  attendees?: string[]
+}
+
 export interface OutlookCalendarInfo {
   storeName: string
   folderName: string

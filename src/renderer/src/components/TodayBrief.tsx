@@ -19,7 +19,9 @@ export const TodayBrief: React.FC = () => {
     counts,
     threads,
     todayEvents,
+    pendingDeletedCalendarEventIds,
     setActiveView,
+    openCalendarEvent,
     setAssistantOpen,
     setActiveMailbox,
     selectThread,
@@ -221,10 +223,16 @@ export const TodayBrief: React.FC = () => {
         )}
 
         {/* Today's Combined Calendar Schedule */}
+        {(() => {
+          const visibleTodayEvents =
+            pendingDeletedCalendarEventIds.length === 0
+              ? todayEvents
+              : todayEvents.filter((ev) => !pendingDeletedCalendarEventIds.includes(ev.id))
+          return (
         <div className="mt-8">
           <div className="mb-2.5 flex items-center justify-between">
             <span className="text-[12px] font-medium" style={{ color: 'var(--text-muted)' }}>
-              Today & upcoming schedule ({todayEvents.length})
+              Today & upcoming schedule ({visibleTodayEvents.length})
             </span>
             <button
               onClick={() => setActiveView('calendar')}
@@ -234,16 +242,16 @@ export const TodayBrief: React.FC = () => {
               Open calendar
             </button>
           </div>
-          {todayEvents.length === 0 ? (
+          {visibleTodayEvents.length === 0 ? (
             <p className="text-[12.5px]" style={{ color: 'var(--text-muted)' }}>
               Your schedule is clear for the next 48 hours.
             </p>
           ) : (
             <div className="space-y-1.5">
-              {todayEvents.slice(0, 5).map((ev) => (
+              {visibleTodayEvents.slice(0, 5).map((ev) => (
                 <div
                   key={ev.id}
-                  onClick={() => setActiveView('calendar')}
+                  onClick={() => openCalendarEvent(ev.id, ev.startAt)}
                   className="flex cursor-pointer items-center justify-between rounded-xl border px-3.5 py-2.5 transition hover:bg-[var(--bg-hover)]"
                   style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
                 >
@@ -285,6 +293,8 @@ export const TodayBrief: React.FC = () => {
             </div>
           )}
         </div>
+          )
+        })()}
 
         {/* Waiting on you */}
         <div className="mt-8">

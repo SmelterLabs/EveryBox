@@ -30,11 +30,13 @@ export type RichCalendarEvent = Omit<CalendarEvent, 'attendees'> & {
 }
 
 export interface EventOccurrence {
+  eventId: string
   accountId: string
   email: string
   color: string
   calendarName: string
   icon?: CalendarEvent['accountIcon']
+  readOnly: boolean
 }
 
 export interface MergedCalendarEvent {
@@ -77,6 +79,96 @@ export function isSameDay(a: Date, b: Date): boolean {
     a.getMonth() === b.getMonth() &&
     a.getDate() === b.getDate()
   )
+}
+
+export function formatLocalDateInput(d: Date): string {
+  const y = d.getFullYear()
+  const m = String(d.getMonth() + 1).padStart(2, '0')
+  const day = String(d.getDate()).padStart(2, '0')
+  return `${y}-${m}-${day}`
+}
+
+export function formatLocalTimeInput(d: Date): string {
+  const hh = String(d.getHours()).padStart(2, '0')
+  const mm = String(d.getMinutes()).padStart(2, '0')
+  return `${hh}:${mm}`
+}
+
+export function isValidAttendeeEmail(raw: string): boolean {
+  const email = raw.trim()
+  if (!email || email.length > 254) return false
+  return /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)
+}
+
+export function computeEventBounds(input: {
+  allDay: boolean
+  dateStr: string
+  endDateStr: string
+  startTime: string
+  endTime: string
+}): { startAt: number; endAt: number } | { error: string } {
+  const parseLocalYmd = (s: string): Date | null => {
+    const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(s.trim())
+    if (!m) return null
+    const y = Number(m[1])
+    const mo = Number(m[2]) - 1
+    const d = Number(m[3])
+    const dt = new Date(y, mo, d, 0, 0, 0, 0)
+    if (dt.getFullYear() !== y || dt.getMonth() !== mo || dt.getDate() !== d) return null
+    return dt
+  }
+
+  const startDay = parseLocalYmd(input.dateStr)
+  if (!startDay) return { error: 'Enter a valid start date.' }
+
+  if (input.allDay) {
+    const endDay = parseLocalYmd(input.endDateStr || input.dateStr)
+    if (!endDay) return { error: 'Enter a valid end date.' }
+    if (endDay.getTime() < startDay.getTime()) {
+      return { error: 'End date must be on or after the start date.' }
+    }
+    // Inclusive endDate in UI maps to exclusive next-day local midnight timestamp
+    const exclusiveEnd = new Date(endDay.getFullYear(), endDay.getMonth(), endDay.getDate() + 1, 0, 0, 0, 0)
+    return { startAt: startDay.getTime(), endAt: exclusiveEnd.getTime() }
+  }
+
+  const parseHm = (s: string): [number, number] | null => {
+    const m = /^(\d{2}):(\d{2})$/.exec(s.trim())
+    if (!m) return null
+    const hh = Number(m[1])
+    const mm = Number(m[2])
+    if (hh < 0 || hh > 23 || mm < 0 || mm > 59) return null
+    return [hh, mm]
+  }
+
+  const startHm = parseHm(input.startTime)
+  const endHm = parseHm(input.endTime)
+  if (!startHm || !endHm) return { error: 'Enter valid start and end times.' }
+
+  const startAt = new Date(
+    startDay.getFullYear(),
+    startDay.getMonth(),
+    startDay.getDate(),
+    startHm[0],
+    startHm[1],
+    0,
+    0
+  ).getTime()
+  const endAt = new Date(
+    startDay.getFullYear(),
+    startDay.getMonth(),
+    startDay.getDate(),
+    endHm[0],
+    endHm[1],
+    0,
+    0
+  ).getTime()
+
+  if (endAt <= startAt) {
+    return { error: 'End time must be after start time.' }
+  }
+
+  return { startAt, endAt }
 }
 
 export function formatDuration(startAt: number, endAt: number): string {
@@ -376,11 +468,13 @@ export function mergeDuplicateEvents(
     const key = `${ev.title.trim().toLowerCase()}|${ev.startAt}|${ev.endAt}|${ev.allDay ? '1' : '0'}`
     const existing = map.get(key)
     const occ: EventOccurrence = {
+      eventId: ev.id,
       accountId: ev.accountId,
       email: ev.accountEmail,
       color: ev.accountColor,
       calendarName: ev.calendarName,
-      icon: ev.accountIcon
+      icon: ev.accountIcon,
+      readOnly: ev.readOnly
     }
     if (!existing) {
       map.set(key, { primary: ev, occurrences: [occ] })
@@ -416,7 +510,7 @@ export function mergeDuplicateEvents(
         existing.primary = mergeFields(existing.primary, ev)
       }
 
-      if (!existing.occurrences.some((o) => o.email === occ.email && o.color === occ.color)) {
+      if (!existing.occurrences.some((o) => o.eventId === occ.eventId)) {
         existing.occurrences.push(occ)
       }
     }

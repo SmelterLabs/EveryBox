@@ -2,7 +2,12 @@ import type { calendar_v3 } from 'googleapis'
 import type { OAuth2Client } from 'google-auth-library'
 import { createCalendarClient } from '../mail/google-apis'
 import type { GlassmailDB } from '../db/database'
-import type { Account, CalendarEvent, CreateCalendarEventPayload } from '../../shared/types'
+import type {
+  Account,
+  CalendarEvent,
+  CreateCalendarEventPayload,
+  UpdateCalendarEventPayload
+} from '../../shared/types'
 import {
   cleanExtractedUrl,
   extractMeetingUrl,
@@ -161,6 +166,34 @@ export async function syncGoogleCalendar(
   return { synced: freshEvents.length }
 }
 
+function formatLocalYmd(ms: number): string {
+  const d = new Date(ms)
+  const y = d.getFullYear()
+  const m = String(d.getMonth() + 1).padStart(2, '0')
+  const day = String(d.getDate()).padStart(2, '0')
+  return `${y}-${m}-${day}`
+}
+
+function mergeUpdatedAttendees(
+  existing: CalendarEvent['attendees'],
+  nextEmails?: string[]
+): CalendarEvent['attendees'] {
+  if (nextEmails === undefined) return existing
+  const byEmail = new Map(existing.map((a) => [a.email.trim().toLowerCase(), a]))
+  const seen = new Set<string>()
+  const merged: CalendarEvent['attendees'] = []
+  for (const raw of nextEmails) {
+    const email = raw.trim()
+    if (!email) continue
+    const key = email.toLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
+    const prev = byEmail.get(key)
+    merged.push(prev ? { ...prev, email } : { email })
+  }
+  return merged
+}
+
 export async function createGoogleCalendarEvent(
   account: Account,
   auth: OAuth2Client,
@@ -171,10 +204,10 @@ export async function createGoogleCalendarEvent(
   const calendarId = payload.calendarId || 'primary'
 
   const start = payload.allDay
-    ? { date: new Date(payload.startAt).toISOString().slice(0, 10) }
+    ? { date: formatLocalYmd(payload.startAt) }
     : { dateTime: new Date(payload.startAt).toISOString() }
   const end = payload.allDay
-    ? { date: new Date(payload.endAt).toISOString().slice(0, 10) }
+    ? { date: formatLocalYmd(Math.max(payload.endAt, payload.startAt + 86_400_000)) }
     : { dateTime: new Date(payload.endAt).toISOString() }
 
   const res = await calendar.events.insert({
@@ -220,6 +253,74 @@ export async function createGoogleCalendarEvent(
     return { ok: true, id }
   }
   return { ok: false }
+}
+
+export async function updateGoogleCalendarEvent(
+  account: Account,
+  auth: OAuth2Client,
+  existing: CalendarEvent,
+  payload: UpdateCalendarEventPayload,
+  db: GlassmailDB
+): Promise<{ ok: boolean; error?: string }> {
+  const calendar = createCalendarClient(auth)
+  const calendarId = existing.calendarId || 'primary'
+
+  const start = payload.allDay
+    ? { date: formatLocalYmd(payload.startAt), dateTime: null }
+    : { dateTime: new Date(payload.startAt).toISOString(), date: null }
+  const end = payload.allDay
+    ? { date: formatLocalYmd(Math.max(payload.endAt, payload.startAt + 86_400_000)), dateTime: null }
+    : { dateTime: new Date(payload.endAt).toISOString(), date: null }
+
+  const attendees = mergeUpdatedAttendees(existing.attendees, payload.attendees)
+
+  const res = await calendar.events.patch({
+    calendarId,
+    eventId: existing.remoteId,
+    // Google never emails guests unexpectedly when EveryBox updates an event
+    sendUpdates: 'none',
+    requestBody: {
+      summary: payload.title,
+      description: payload.description ?? '',
+      location: payload.location ?? '',
+      start,
+      end,
+      attendees: attendees.map((a) => ({
+        email: a.email,
+        ...(a.name ? { displayName: a.name } : {}),
+        ...(a.optional ? { optional: true } : {})
+      }))
+    }
+  })
+
+  const item = res.data
+  const { description, descriptionHtml } = normalizeEventDescription(item.description ?? payload.description ?? '')
+  const meetingUrl = extractGoogleMeetingUrl(item, description, descriptionHtml)
+
+  db.upsertCalendarEvent({
+    id: existing.id,
+    accountId: account.id,
+    calendarId,
+    calendarName: existing.calendarName,
+    remoteId: existing.remoteId,
+    title: payload.title,
+    description,
+    descriptionHtml,
+    location: payload.location || '',
+    meetingUrl,
+    htmlLink: safeHttpUrl(item.htmlLink) || existing.htmlLink,
+    organizer: existing.organizer,
+    startAt: payload.startAt,
+    endAt: payload.endAt,
+    allDay: payload.allDay,
+    attendees,
+    attachments: existing.attachments,
+    status: existing.status,
+    source: 'google',
+    readOnly: existing.readOnly
+  })
+
+  return { ok: true }
 }
 
 export async function deleteGoogleCalendarEvent(

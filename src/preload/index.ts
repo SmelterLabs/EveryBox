@@ -44,6 +44,7 @@ import type {
   ThreadDetail,
   ThreadPreDraft,
   ThreadSummary,
+  UpdateCalendarEventPayload,
   VoiceProfile,
   VoiceProfileKind,
   WaitingOnYouItem,
@@ -249,6 +250,8 @@ const api = {
   syncCalendars: (): Promise<CalendarSyncResult> => ipcRenderer.invoke('calendar:sync'),
   createCalendarEvent: (payload: CreateCalendarEventPayload): Promise<{ ok: boolean; id?: string; error?: string }> =>
     ipcRenderer.invoke('calendar:create', payload),
+  updateCalendarEvent: (payload: UpdateCalendarEventPayload): Promise<{ ok: boolean; error?: string }> =>
+    ipcRenderer.invoke('calendar:update', payload),
   addInviteToCalendar: (threadId: string, messageId: string): Promise<{ ok: boolean; id?: string; error?: string }> =>
     ipcRenderer.invoke('calendar:add-invite', threadId, messageId),
   removeCancelledInvite: (threadId: string, messageId: string): Promise<{ ok: boolean; error?: string }> =>

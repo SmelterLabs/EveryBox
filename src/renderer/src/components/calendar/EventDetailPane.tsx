@@ -1,5 +1,5 @@
 import React, { useMemo } from 'react'
-import { Copy, Maximize2, Plus, Trash2, Video, X } from 'lucide-react'
+import { Copy, Maximize2, Pencil, Plus, Trash2, Video, X } from 'lucide-react'
 import { AccountBadge } from '../AccountIcon'
 import { EventDetailContent } from './EventDetailContent'
 import {
@@ -16,6 +16,7 @@ interface EventDetailPaneProps {
   onStartResize: (e: React.MouseEvent) => void
   onResetResize: () => void
   onExpandModal: () => void
+  onEdit: (item: MergedCalendarEvent) => void
   onDuplicate: (item: MergedCalendarEvent) => void
   onDelete: (item: MergedCalendarEvent) => void
   onClose: () => void
@@ -49,6 +50,7 @@ export const EventDetailPane: React.FC<EventDetailPaneProps> = ({
   onStartResize,
   onResetResize,
   onExpandModal,
+  onEdit,
   onDuplicate,
   onDelete,
   onClose,
@@ -152,6 +154,19 @@ export const EventDetailPane: React.FC<EventDetailPaneProps> = ({
                 <Copy size={13} />
               </button>
             </>
+          )}
+
+          {!ev.readOnly && (
+            <button
+              type="button"
+              onClick={() => onEdit(item)}
+              className="inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[12px] font-medium transition hover:bg-[var(--bg-hover)]"
+              style={{ borderColor: 'var(--border-strong)', color: 'var(--text-primary)' }}
+              title="Edit event"
+            >
+              <Pencil size={12} />
+              <span className="hidden sm:inline">Edit</span>
+            </button>
           )}
 
           <button

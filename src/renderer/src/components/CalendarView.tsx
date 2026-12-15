@@ -11,6 +11,7 @@ import {
   MapPin,
   Maximize2,
   Paperclip,
+  Pencil,
   Plus,
   RefreshCw,
   Trash2,
@@ -25,9 +26,16 @@ import { ContextMenu, type ContextMenuItem, type ContextMenuState } from './Cont
 import { EventDetailPane } from './calendar/EventDetailPane'
 import { EventDetailModal } from './calendar/EventDetailModal'
 import {
+  EventEditorModal,
+  type EventEditorInitialValues,
+  type EventEditorSubmitData
+} from './calendar/EventEditorModal'
+import {
   addDays,
   extractMeetingUrl,
   formatAgendaPlainText,
+  formatLocalDateInput,
+  formatLocalTimeInput,
   formatTimeShort,
   isSameDay,
   layoutDayTimedEvents,
@@ -69,6 +77,12 @@ export const CalendarView: React.FC = () => {
     activeAccountIds,
     pendingCalendarDraft,
     clearCalendarDraft,
+    pendingCalendarEvent,
+    clearPendingCalendarEvent,
+    pendingDeletedCalendarEventIds,
+    queueCalendarEventDelete,
+    confirmDialog,
+    openConfirm,
     selectAllAccounts,
     showToast,
     refreshTodayEvents,
@@ -90,7 +104,11 @@ export const CalendarView: React.FC = () => {
   const [now, setNow] = useState(() => new Date())
 
   // Modals
-  const [createOpen, setCreateOpen] = useState(false)
+  const [editorState, setEditorState] = useState<{
+    mode: 'create' | 'edit'
+    initialValues: EventEditorInitialValues
+    editingItem?: MergedCalendarEvent | null
+  } | null>(null)
   const [importOpen, setImportOpen] = useState(false)
   const [importAccountId, setImportAccountId] = useState('')
   const [scanningOutlook, setScanningOutlook] = useState(false)
@@ -101,15 +119,6 @@ export const CalendarView: React.FC = () => {
   const [importStatus, setImportStatus] = useState<string | null>(null)
   const [importingIcs, setImportingIcs] = useState(false)
   const [exportingIcs, setExportingIcs] = useState(false)
-
-  // Create form state
-  const [title, setTitle] = useState('')
-  const [accountId, setAccountId] = useState('')
-  const [dateStr, setDateStr] = useState(() => new Date().toISOString().slice(0, 10))
-  const [startTime, setStartTime] = useState('10:00')
-  const [endTime, setEndTime] = useState('11:00')
-  const [location, setLocation] = useState('')
-  const [description, setDescription] = useState('')
 
   const splitContainerRef = useRef<HTMLDivElement | null>(null)
   const timeGridScrollRef = useRef<HTMLDivElement | null>(null)
@@ -159,12 +168,9 @@ export const CalendarView: React.FC = () => {
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return
+      if (confirmDialog || editorState) return
       if (contextMenu) {
         setContextMenu(null)
-        return
-      }
-      if (createOpen) {
-        setCreateOpen(false)
         return
       }
       if (importOpen) {
@@ -181,29 +187,42 @@ export const CalendarView: React.FC = () => {
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [contextMenu, createOpen, importOpen, detailModalOpen, selectedEvent])
+  }, [confirmDialog, editorState, contextMenu, importOpen, detailModalOpen, selectedEvent])
+
+  const defaultAccountId = activeAccountIds[0] || accounts[0]?.id || ''
 
   useEffect(() => {
-    if (!accountId && accounts.length > 0) {
-      setAccountId(activeAccountIds[0] || accounts[0].id)
-    }
     if (importTargetAccounts.length > 0 && !importTargetAccounts.some((a) => a.id === importAccountId)) {
       setImportAccountId(importTargetAccounts[0].id)
     }
-  }, [accounts, activeAccountIds, accountId, importAccountId, importTargetAccounts])
+  }, [importAccountId, importTargetAccounts])
 
   useEffect(() => {
     if (!pendingCalendarDraft) return
-    if (pendingCalendarDraft.title !== undefined) setTitle(pendingCalendarDraft.title)
-    if (pendingCalendarDraft.description !== undefined) setDescription(pendingCalendarDraft.description)
-    if (pendingCalendarDraft.location !== undefined) setLocation(pendingCalendarDraft.location)
-    if (pendingCalendarDraft.accountId) setAccountId(pendingCalendarDraft.accountId)
-    if (pendingCalendarDraft.dateStr) setDateStr(pendingCalendarDraft.dateStr)
-    if (pendingCalendarDraft.startTime) setStartTime(pendingCalendarDraft.startTime)
-    if (pendingCalendarDraft.endTime) setEndTime(pendingCalendarDraft.endTime)
-    setCreateOpen(true)
+    const todayLocal = formatLocalDateInput(new Date())
+    const draftDate = pendingCalendarDraft.dateStr || todayLocal
+    setEditorState({
+      mode: 'create',
+      initialValues: {
+        title: pendingCalendarDraft.title ?? '',
+        accountId: pendingCalendarDraft.accountId || defaultAccountId,
+        allDay: false,
+        dateStr: draftDate,
+        endDateStr: draftDate,
+        startTime: pendingCalendarDraft.startTime || '10:00',
+        endTime: pendingCalendarDraft.endTime || '11:00',
+        attendees: [],
+        location: pendingCalendarDraft.location ?? '',
+        description: pendingCalendarDraft.description ?? ''
+      }
+    })
     clearCalendarDraft()
-  }, [pendingCalendarDraft, clearCalendarDraft])
+  }, [pendingCalendarDraft, clearCalendarDraft, defaultAccountId])
+
+  useEffect(() => {
+    if (!pendingCalendarEvent) return
+    setAnchor(startOfDay(new Date(pendingCalendarEvent.startAt)))
+  }, [pendingCalendarEvent])
 
   const { start, end, days } = useMemo(() => {
     if (mode === 'day') {
@@ -257,56 +276,157 @@ export const CalendarView: React.FC = () => {
     void window.glassmail.openExternal(url)
   }, [])
 
-  const openDuplicateEvent = useCallback(
-    (item: MergedCalendarEvent) => {
+  const buildValuesFromEvent = useCallback(
+    (item: MergedCalendarEvent): EventEditorInitialValues => {
       const ev = item.primary
       const s = new Date(ev.startAt)
       const en = new Date(ev.endAt)
-      const pad2 = (n: number) => String(n).padStart(2, '0')
-      setTitle(ev.title)
-      setAccountId(ev.accountId || activeAccountIds[0] || accounts[0]?.id || '')
-      setDateStr(`${s.getFullYear()}-${pad2(s.getMonth() + 1)}-${pad2(s.getDate())}`)
-      setStartTime(`${pad2(s.getHours())}:${pad2(s.getMinutes())}`)
-      setEndTime(`${pad2(en.getHours())}:${pad2(en.getMinutes())}`)
-      setLocation(ev.location || '')
-      setDescription(ev.descriptionHtml || ev.description ? formatAgendaPlainText(ev.descriptionHtml || ev.description || '') : '')
-      setCreateOpen(true)
+      const startDateStr = formatLocalDateInput(s)
+      const endDateStr = ev.allDay
+        ? formatLocalDateInput(new Date(Math.max(ev.startAt, ev.endAt - 60_000)))
+        : startDateStr
+      return {
+        title: ev.title,
+        accountId: ev.accountId || defaultAccountId,
+        allDay: Boolean(ev.allDay),
+        dateStr: startDateStr,
+        endDateStr,
+        startTime: ev.allDay ? '09:00' : formatLocalTimeInput(s),
+        endTime: ev.allDay ? '10:00' : formatLocalTimeInput(en),
+        attendees: (ev.attendees || []).map((a) => a.email).filter(Boolean),
+        location: ev.location || '',
+        description:
+          ev.descriptionHtml || ev.description
+            ? formatAgendaPlainText(ev.descriptionHtml || ev.description || '')
+            : ''
+      }
     },
-    [accounts, activeAccountIds]
+    [defaultAccountId]
+  )
+
+  const openEditEvent = useCallback(
+    (item: MergedCalendarEvent) => {
+      if (item.primary.readOnly) return
+      setDetailModalOpen(false)
+      setEditorState({
+        mode: 'edit',
+        initialValues: buildValuesFromEvent(item),
+        editingItem: item
+      })
+    },
+    [buildValuesFromEvent]
+  )
+
+  const openDuplicateEvent = useCallback(
+    (item: MergedCalendarEvent) => {
+      setDetailModalOpen(false)
+      setEditorState({
+        mode: 'create',
+        initialValues: buildValuesFromEvent(item),
+        editingItem: null
+      })
+    },
+    [buildValuesFromEvent]
+  )
+
+  const scheduleEventDeletion = useCallback(
+    (item: MergedCalendarEvent, targetIds: string[], copyLabel: string) => {
+      if (targetIds.length === 0) return
+      const idSet = new Set(targetIds)
+      if (
+        selectedEvent &&
+        (idSet.has(selectedEvent.primary.id) || selectedEvent.occurrences.some((o) => idSet.has(o.eventId)))
+      ) {
+        setSelectedEvent(null)
+        setDetailModalOpen(false)
+      }
+      if (editorState?.editingItem && idSet.has(editorState.editingItem.primary.id)) {
+        setEditorState(null)
+      }
+      queueCalendarEventDelete({
+        eventIds: targetIds,
+        label:
+          targetIds.length > 1
+            ? `Deleted "${item.primary.title}" from ${targetIds.length} accounts`
+            : `Deleted "${item.primary.title}"${copyLabel ? ` (${copyLabel})` : ''}`,
+        delayMs: 5000,
+        onCommitted: () => loadEvents()
+      })
+    },
+    [editorState, loadEvents, queueCalendarEventDelete, selectedEvent]
   )
 
   const handleDeleteEvent = useCallback(
-    async (item: MergedCalendarEvent) => {
+    (item: MergedCalendarEvent) => {
       const ev = item.primary
+      if (ev.readOnly) return
+
       const isRecurringCalDav =
         ev.source === 'caldav' &&
         Boolean(ev.caldavObjectUrl) &&
         (events.filter((e) => e.accountId === ev.accountId && e.caldavObjectUrl === ev.caldavObjectUrl).length > 1 ||
           ev.id !== `${ev.accountId}|caldav|${ev.calendarId}|${ev.remoteId}`)
-      const confirmMsg = isRecurringCalDav
-        ? `Delete "${ev.title}" and all occurrences in this recurring series?`
-        : `Delete "${ev.title}"?`
-      const ok = window.confirm(confirmMsg)
-      if (!ok) return
-      const res = await window.glassmail.deleteCalendarEvent(ev.id)
-      if (res.ok) {
-        if (
-          selectedEvent?.primary.id === ev.id ||
-          (isRecurringCalDav &&
-            selectedEvent?.primary.caldavObjectUrl &&
-            selectedEvent.primary.caldavObjectUrl === ev.caldavObjectUrl)
-        ) {
-          setSelectedEvent(null)
-          setDetailModalOpen(false)
-        }
-        await loadEvents()
-        await refreshTodayEvents()
-        showToast(isRecurringCalDav ? 'Deleted recurring event series' : 'Deleted event')
-      } else {
-        showToast(res.error || 'Could not delete event', undefined, 5000)
+      const recurringNote = isRecurringCalDav
+        ? '\n\nThis is a recurring CalDAV event — deleting it will remove all occurrences in the series.'
+        : ''
+
+      const writableOccurrences = item.occurrences.filter((o) => !o.readOnly)
+      const labelForOcc = (occ: { accountId: string; email: string; calendarName: string }) => {
+        const acc = accounts.find((a) => a.id === occ.accountId)
+        return acc ? `${acc.name} (${acc.email})` : occ.email || occ.calendarName
       }
+
+      if (writableOccurrences.length > 1) {
+        const primaryOcc =
+          writableOccurrences.find((o) => o.eventId === ev.id) || writableOccurrences[0]
+        const primaryLabel = labelForOcc(primaryOcc)
+        const allLabels = writableOccurrences.map(labelForOcc)
+        const readOnlyCount = item.occurrences.length - writableOccurrences.length
+        const readOnlyNote =
+          readOnlyCount > 0
+            ? `\n\n${readOnlyCount} read-only ${readOnlyCount === 1 ? 'copy' : 'copies'} will remain untouched.`
+            : ''
+
+        openConfirm({
+          title: `Delete "${ev.title}"?`,
+          description:
+            `This event appears on ${writableOccurrences.length} writable accounts:\n• ${allLabels.join('\n• ')}\n\nChoose whether to remove only the primary copy (${primaryLabel}) or all ${writableOccurrences.length} writable copies. You can undo within 5 seconds.${recurringNote}${readOnlyNote}`,
+          cancelLabel: 'Cancel',
+          secondaryConfirmLabel: 'Delete primary copy',
+          secondaryDanger: true,
+          onSecondaryConfirm: () => {
+            scheduleEventDeletion(item, [primaryOcc.eventId], primaryLabel)
+          },
+          confirmLabel: `Delete all ${writableOccurrences.length} copies`,
+          danger: true,
+          onConfirm: () => {
+            scheduleEventDeletion(
+              item,
+              writableOccurrences.map((o) => o.eventId),
+              ''
+            )
+          }
+        })
+        return
+      }
+
+      const singleOcc = writableOccurrences[0]
+      const accountLabel = singleOcc
+        ? labelForOcc(singleOcc)
+        : accounts.find((a) => a.id === ev.accountId)?.name || ev.accountEmail
+
+      openConfirm({
+        title: isRecurringCalDav ? `Delete recurring "${ev.title}"?` : `Delete "${ev.title}"?`,
+        description: `This will remove "${ev.title}" from ${accountLabel}. You'll have 5 seconds to undo.${recurringNote}`,
+        cancelLabel: 'Cancel',
+        confirmLabel: isRecurringCalDav ? 'Delete series' : 'Delete event',
+        danger: true,
+        onConfirm: () => {
+          scheduleEventDeletion(item, [singleOcc?.eventId || ev.id], accountLabel)
+        }
+      })
     },
-    [events, loadEvents, refreshTodayEvents, selectedEvent, showToast]
+    [accounts, events, openConfirm, scheduleEventDeletion]
   )
 
   const openCreateAtSlot = useCallback(
@@ -314,15 +434,25 @@ export const CalendarView: React.FC = () => {
       const pad2 = (n: number) => String(n).padStart(2, '0')
       const clampedStart = Math.max(0, Math.min(23, hour))
       const clampedEnd = Math.min(23, clampedStart + 1)
-      setTitle('')
-      setLocation('')
-      setDescription('')
-      setDateStr(`${day.getFullYear()}-${pad2(day.getMonth() + 1)}-${pad2(day.getDate())}`)
-      setStartTime(`${pad2(clampedStart)}:00`)
-      setEndTime(clampedStart === 23 ? '23:55' : `${pad2(clampedEnd)}:00`)
-      setCreateOpen(true)
+      const localDate = formatLocalDateInput(day)
+      setEditorState({
+        mode: 'create',
+        initialValues: {
+          title: '',
+          accountId: defaultAccountId,
+          allDay: false,
+          dateStr: localDate,
+          endDateStr: localDate,
+          startTime: `${pad2(clampedStart)}:00`,
+          endTime: clampedStart === 23 ? '23:55' : `${pad2(clampedEnd)}:00`,
+          attendees: [],
+          location: '',
+          description: ''
+        },
+        editingItem: null
+      })
     },
-    []
+    [defaultAccountId]
   )
 
   // Single-click selects & opens bottom details pane (brief delay only when pane is closed
@@ -452,10 +582,15 @@ export const CalendarView: React.FC = () => {
       items.push(
         { type: 'separator' },
         {
+          label: 'Edit event',
+          icon: <Pencil size={13} />,
+          onClick: () => openEditEvent(item)
+        },
+        {
           label: 'Delete event',
           icon: <Trash2 size={13} />,
           danger: true,
-          onClick: () => void handleDeleteEvent(item)
+          onClick: () => handleDeleteEvent(item)
         }
       )
     }
@@ -504,32 +639,66 @@ export const CalendarView: React.FC = () => {
       }))
   }, [syncErrors, accounts])
 
-  const handleCreate = async (e: React.FormEvent) => {
-    e.preventDefault()
-    if (!title.trim() || !accountId) return
-    const startAt = new Date(`${dateStr}T${startTime}:00`).getTime()
-    const endAt = new Date(`${dateStr}T${endTime}:00`).getTime()
-    const res = await window.glassmail.createCalendarEvent({
-      accountId,
-      title: title.trim(),
-      location: location.trim() || undefined,
-      description: description.trim() || undefined,
-      startAt,
-      endAt: Math.max(endAt, startAt + 15 * 60_000),
-      allDay: false
-    })
-    if (res.ok) {
-      setCreateOpen(false)
-      setTitle('')
-      setLocation('')
-      setDescription('')
-      await loadEvents()
-      await refreshTodayEvents()
-      showToast('Event added to calendar')
-    } else {
-      showToast(res.error || 'Could not create event')
-    }
-  }
+  const handleSaveEditor = useCallback(
+    async (data: EventEditorSubmitData): Promise<{ ok: boolean; error?: string }> => {
+      if (!editorState) return { ok: false, error: 'Editor closed.' }
+      if (editorState.mode === 'edit' && editorState.editingItem) {
+        const res = await window.glassmail.updateCalendarEvent({
+          eventId: editorState.editingItem.primary.id,
+          title: data.title,
+          location: data.location,
+          description: data.description,
+          startAt: data.startAt,
+          endAt: data.endAt,
+          allDay: data.allDay,
+          attendees: data.attendees
+        })
+        if (res.ok) {
+          setEditorState(null)
+          if (data.startAt < start.getTime() || data.startAt >= end.getTime()) {
+            setAnchor(startOfDay(new Date(data.startAt)))
+          }
+          await loadEvents()
+          await refreshTodayEvents()
+          showToast('Event updated')
+        }
+        return res
+      }
+
+      const res = await window.glassmail.createCalendarEvent({
+        accountId: data.accountId,
+        title: data.title,
+        location: data.location,
+        description: data.description,
+        startAt: data.startAt,
+        endAt: data.endAt,
+        allDay: data.allDay,
+        attendees: data.attendees
+      })
+      if (res.ok) {
+        setEditorState(null)
+        await loadEvents()
+        await refreshTodayEvents()
+        showToast('Event added to calendar')
+      }
+      return res
+    },
+    [editorState, end, loadEvents, refreshTodayEvents, showToast, start]
+  )
+
+  const handleRequestDiscardEditor = useCallback(
+    (onConfirmDiscard: () => void) => {
+      openConfirm({
+        title: 'Discard unsaved changes?',
+        description: 'Your changes to this event have not been saved yet.',
+        cancelLabel: 'Keep editing',
+        confirmLabel: 'Discard changes',
+        danger: true,
+        onConfirm: onConfirmDiscard
+      })
+    },
+    [openConfirm]
+  )
 
   const handleScanOutlook = async () => {
     setScanningOutlook(true)
@@ -659,23 +828,33 @@ export const CalendarView: React.FC = () => {
     return anchor.toLocaleDateString('en-US', { month: 'long', year: 'numeric' })
   }, [mode, anchor, days])
 
+  const visibleEvents = useMemo(
+    () =>
+      pendingDeletedCalendarEventIds.length === 0
+        ? events
+        : events.filter((ev) => !pendingDeletedCalendarEventIds.includes(ev.id)),
+    [events, pendingDeletedCalendarEventIds]
+  )
+
   // Precompute per-day all-day and timed events
   const dayBuckets = useMemo(() => {
     return days.map((d) => {
       const dayStart = startOfDay(d).getTime()
       const dayEnd = dayStart + 86_400_000
-      const rawDayEvents = events.filter((ev) => ev.endAt > dayStart && ev.startAt < dayEnd) as RichCalendarEvent[]
+      const rawDayEvents = visibleEvents.filter((ev) => ev.endAt > dayStart && ev.startAt < dayEnd) as RichCalendarEvent[]
       const combined: MergedCalendarEvent[] = mergeDuplicates
         ? mergeDuplicateEvents(rawDayEvents, accountPriority)
         : rawDayEvents.map((ev) => ({
             primary: ev,
             occurrences: [
               {
+                eventId: ev.id,
                 accountId: ev.accountId,
                 email: ev.accountEmail,
                 color: ev.accountColor,
                 calendarName: ev.calendarName,
-                icon: ev.accountIcon
+                icon: ev.accountIcon,
+                readOnly: ev.readOnly
               }
             ]
           }))
@@ -711,7 +890,28 @@ export const CalendarView: React.FC = () => {
         positioned
       }
     })
-  }, [days, events, mergeDuplicates, accountPriority, rankOf, now, anchor])
+  }, [days, visibleEvents, mergeDuplicates, accountPriority, rankOf, now, anchor])
+
+  // Select deep-linked event once dayBuckets for its date have loaded
+  useEffect(() => {
+    if (!pendingCalendarEvent) return
+    const targetId = pendingCalendarEvent.eventId
+    for (const bucket of dayBuckets) {
+      const match =
+        bucket.allDayEvents.find(
+          (m) => m.primary.id === targetId || m.occurrences.some((o) => o.eventId === targetId)
+        ) ||
+        bucket.timedEvents.find(
+          (m) => m.primary.id === targetId || m.occurrences.some((o) => o.eventId === targetId)
+        )
+      if (match) {
+        setSelectedEvent(match)
+        setDetailModalOpen(false)
+        clearPendingCalendarEvent()
+        return
+      }
+    }
+  }, [dayBuckets, pendingCalendarEvent, clearPendingCalendarEvent])
 
   // Keep selectedEvent fresh from post-merge dayBuckets on background sync so merged
   // fields (meetingUrl, descriptionHtml, organizer, htmlLink, attendees, attachments, occurrences) are preserved.
@@ -1562,8 +1762,9 @@ export const CalendarView: React.FC = () => {
               onStartResize={handleStartResizePane}
               onResetResize={() => setPaneHeightPct(DEFAULT_PANE_HEIGHT_PCT)}
               onExpandModal={() => setDetailModalOpen(true)}
+              onEdit={openEditEvent}
               onDuplicate={openDuplicateEvent}
-              onDelete={(item) => void handleDeleteEvent(item)}
+              onDelete={handleDeleteEvent}
               onClose={() => {
                 setSelectedEvent(null)
                 setDetailModalOpen(false)
@@ -1579,8 +1780,9 @@ export const CalendarView: React.FC = () => {
           <EventDetailModal
             item={selectedEvent}
             onClose={() => setDetailModalOpen(false)}
+            onEdit={openEditEvent}
             onDuplicate={openDuplicateEvent}
-            onDelete={(item) => void handleDeleteEvent(item)}
+            onDelete={handleDeleteEvent}
             onCopy={(text, msg) => void handleCopy(text, msg)}
             onOpenExternal={handleOpenExternal}
           />
@@ -1777,152 +1979,19 @@ export const CalendarView: React.FC = () => {
           </div>
         )}
 
-        {/* Create Event Modal */}
-        {createOpen && (
-          <div
-            className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4"
-            onClick={() => setCreateOpen(false)}
-            role="dialog"
-            aria-modal="true"
-            aria-label="New Calendar Event"
-          >
-            <form
-              onSubmit={(e) => void handleCreate(e)}
-              onClick={(e) => e.stopPropagation()}
-              className="w-full max-w-md space-y-3.5 rounded-2xl border p-5 shadow-2xl"
-              style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-strong)' }}
-            >
-              <div className="flex items-center justify-between">
-                <h3 className="text-[15.5px] font-semibold tracking-[-0.01em]">New Calendar Event</h3>
-                <button
-                  type="button"
-                  onClick={() => setCreateOpen(false)}
-                  className="rounded-lg p-1.5 transition hover:bg-[var(--bg-hover)]"
-                  style={{ color: 'var(--text-secondary)' }}
-                  title="Close"
-                >
-                  <X size={15} />
-                </button>
-              </div>
-
-              <div>
-                <label className="mb-1 block text-[11.5px] font-medium" style={{ color: 'var(--text-muted)' }}>
-                  Title
-                </label>
-                <input
-                  required
-                  autoFocus
-                  placeholder="Event title"
-                  value={title}
-                  onChange={(e) => setTitle(e.target.value)}
-                  className="w-full rounded-lg border px-3 py-2 text-[13px] outline-none"
-                  style={{ background: 'var(--bg-main)', borderColor: 'var(--border-strong)' }}
-                />
-              </div>
-
-              <div>
-                <label className="mb-1 block text-[11.5px] font-medium" style={{ color: 'var(--text-muted)' }}>
-                  Account / Calendar
-                </label>
-                <select
-                  value={accountId}
-                  onChange={(e) => setAccountId(e.target.value)}
-                  className="w-full rounded-lg border px-3 py-2 text-[13px] outline-none"
-                  style={{ background: 'var(--bg-main)', borderColor: 'var(--border-strong)' }}
-                >
-                  {accounts.map((a) => (
-                    <option key={a.id} value={a.id}>
-                      {a.name} ({a.email})
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              <div className="grid grid-cols-3 gap-2">
-                <div>
-                  <label className="mb-1 block text-[11px] font-medium" style={{ color: 'var(--text-muted)' }}>
-                    Date
-                  </label>
-                  <input
-                    type="date"
-                    value={dateStr}
-                    onChange={(e) => setDateStr(e.target.value)}
-                    className="w-full rounded-lg border px-2.5 py-2 text-[12.5px] tabular-nums outline-none"
-                    style={{ background: 'var(--bg-main)', borderColor: 'var(--border-strong)' }}
-                  />
-                </div>
-                <div>
-                  <label className="mb-1 block text-[11px] font-medium" style={{ color: 'var(--text-muted)' }}>
-                    Start
-                  </label>
-                  <input
-                    type="time"
-                    value={startTime}
-                    onChange={(e) => setStartTime(e.target.value)}
-                    className="w-full rounded-lg border px-2.5 py-2 text-[12.5px] tabular-nums outline-none"
-                    style={{ background: 'var(--bg-main)', borderColor: 'var(--border-strong)' }}
-                  />
-                </div>
-                <div>
-                  <label className="mb-1 block text-[11px] font-medium" style={{ color: 'var(--text-muted)' }}>
-                    End
-                  </label>
-                  <input
-                    type="time"
-                    value={endTime}
-                    onChange={(e) => setEndTime(e.target.value)}
-                    className="w-full rounded-lg border px-2.5 py-2 text-[12.5px] tabular-nums outline-none"
-                    style={{ background: 'var(--bg-main)', borderColor: 'var(--border-strong)' }}
-                  />
-                </div>
-              </div>
-
-              <div>
-                <label className="mb-1 block text-[11.5px] font-medium" style={{ color: 'var(--text-muted)' }}>
-                  Location or meeting link
-                </label>
-                <input
-                  placeholder="Optional"
-                  value={location}
-                  onChange={(e) => setLocation(e.target.value)}
-                  className="w-full rounded-lg border px-3 py-2 text-[13px] outline-none"
-                  style={{ background: 'var(--bg-main)', borderColor: 'var(--border-strong)' }}
-                />
-              </div>
-
-              <div>
-                <label className="mb-1 block text-[11.5px] font-medium" style={{ color: 'var(--text-muted)' }}>
-                  Notes
-                </label>
-                <textarea
-                  rows={3}
-                  placeholder="Agenda or notes (optional)"
-                  value={description}
-                  onChange={(e) => setDescription(e.target.value)}
-                  className="w-full rounded-lg border px-3 py-2 text-[13px] outline-none"
-                  style={{ background: 'var(--bg-main)', borderColor: 'var(--border-strong)' }}
-                />
-              </div>
-
-              <div className="flex justify-end gap-2 border-t pt-3" style={{ borderColor: 'var(--border-subtle)' }}>
-                <button
-                  type="button"
-                  onClick={() => setCreateOpen(false)}
-                  className="rounded-lg px-3.5 py-1.5 text-[12.5px] font-medium transition hover:bg-[var(--bg-hover)]"
-                  style={{ color: 'var(--text-secondary)' }}
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  className="rounded-xl px-4 py-1.5 text-[12.5px] font-semibold text-white transition hover:brightness-110"
-                  style={{ background: 'var(--accent-btn)' }}
-                >
-                  Save event
-                </button>
-              </div>
-            </form>
-          </div>
+        {/* Shared Create / Edit Event Modal */}
+        {editorState && (
+          <EventEditorModal
+            mode={editorState.mode}
+            accounts={accounts}
+            initialValues={editorState.initialValues}
+            editingItem={editorState.editingItem}
+            confirmDialogOpen={Boolean(confirmDialog)}
+            onRequestDiscard={handleRequestDiscardEditor}
+            onSubmit={handleSaveEditor}
+            onDelete={handleDeleteEvent}
+            onClose={() => setEditorState(null)}
+          />
         )}
       </div>
 
