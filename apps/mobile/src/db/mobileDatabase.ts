@@ -125,7 +125,7 @@ export interface StoredDraft {
 // Older builds kept an unencrypted database under this name; it is migrated once and then deleted
 const LEGACY_DB_NAME = 'everybox.sqlite'
 const DB_NAME = 'everybox-encrypted.sqlite'
-const CURRENT_SCHEMA_VERSION = 6
+const CURRENT_SCHEMA_VERSION = 7
 export const MAX_QUEUE_ATTEMPTS = 5
 
 const VALID_FOLDER_ROLES = new Set<MobileFolderRole>([
@@ -459,6 +459,51 @@ function runMigrations(db: SQLite.SQLiteDatabase): void {
       db.execSync(
         'UPDATE accounts SET gmail_history_id = NULL, graph_delta_links_json = NULL, imap_sync_state_json = NULL;'
       )
+    }
+    if (version < 7) {
+      db.execSync(`
+        CREATE TABLE IF NOT EXISTS messages_fts_rowids (
+          message_id TEXT PRIMARY KEY,
+          fts_rowid INTEGER NOT NULL
+        );
+
+        DELETE FROM messages_fts_rowids;
+        INSERT OR REPLACE INTO messages_fts_rowids (message_id, fts_rowid)
+        SELECT message_id, rowid FROM messages_fts;
+
+        DROP TRIGGER IF EXISTS trg_messages_ai;
+        DROP TRIGGER IF EXISTS trg_messages_ad;
+        DROP TRIGGER IF EXISTS trg_messages_au;
+
+        CREATE TRIGGER trg_messages_ai AFTER INSERT ON messages BEGIN
+          DELETE FROM messages_fts_rowids WHERE message_id = new.id;
+          INSERT INTO messages_fts(message_id, thread_id, account_id, from_name, from_email, subject, body_text)
+          VALUES (new.id, new.thread_id, new.account_id, new.from_name, new.from_email, new.subject, new.body_text);
+          INSERT INTO messages_fts_rowids(message_id, fts_rowid)
+          VALUES (new.id, last_insert_rowid());
+        END;
+
+        CREATE TRIGGER trg_messages_ad AFTER DELETE ON messages BEGIN
+          DELETE FROM messages_fts
+          WHERE rowid = (SELECT fts_rowid FROM messages_fts_rowids WHERE message_id = old.id);
+          DELETE FROM messages_fts_rowids WHERE message_id = old.id;
+        END;
+
+        CREATE TRIGGER trg_messages_au AFTER UPDATE OF from_name, from_email, subject, body_text ON messages
+        WHEN old.from_name IS NOT new.from_name
+          OR old.from_email IS NOT new.from_email
+          OR old.subject IS NOT new.subject
+          OR old.body_text IS NOT new.body_text
+        BEGIN
+          DELETE FROM messages_fts
+          WHERE rowid = (SELECT fts_rowid FROM messages_fts_rowids WHERE message_id = old.id);
+          DELETE FROM messages_fts_rowids WHERE message_id = old.id;
+          INSERT INTO messages_fts(message_id, thread_id, account_id, from_name, from_email, subject, body_text)
+          VALUES (new.id, new.thread_id, new.account_id, new.from_name, new.from_email, new.subject, new.body_text);
+          INSERT INTO messages_fts_rowids(message_id, fts_rowid)
+          VALUES (new.id, last_insert_rowid());
+        END;
+      `)
     }
     db.execSync(`PRAGMA user_version = ${CURRENT_SCHEMA_VERSION};`)
   })
