@@ -129,7 +129,7 @@ export const CommandPalette: React.FC = () => {
                 onClick={() => setPaletteTab('commands')}
                 className="rounded-md px-2.5 py-1 text-[11.5px] font-semibold transition"
                 style={{
-                  background: paletteTab === 'commands' ? 'var(--accent)' : 'transparent',
+                  background: paletteTab === 'commands' ? 'var(--accent-btn)' : 'transparent',
                   color: paletteTab === 'commands' ? '#ffffff' : 'var(--text-secondary)'
                 }}
               >
@@ -140,7 +140,7 @@ export const CommandPalette: React.FC = () => {
                 onClick={() => setPaletteTab('smart')}
                 className="inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-[11.5px] font-semibold transition"
                 style={{
-                  background: paletteTab === 'smart' ? 'var(--accent)' : 'transparent',
+                  background: paletteTab === 'smart' ? 'var(--accent-btn)' : 'transparent',
                   color: paletteTab === 'smart' ? '#ffffff' : 'var(--text-secondary)'
                 }}
               >

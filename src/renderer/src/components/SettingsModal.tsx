@@ -666,7 +666,7 @@ export const SettingsModal: React.FC = () => {
                           void runContactHarvest(pendingContactPrompt.accountId, pendingContactPrompt.email)
                         }
                         className="rounded-lg px-3.5 py-1.5 text-[12px] font-semibold text-white transition hover:opacity-90 disabled:opacity-50"
-                        style={{ background: 'var(--accent)' }}
+                        style={{ background: 'var(--accent-btn)' }}
                       >
                         {harvestingContacts ? 'Importing…' : 'Import Contacts'}
                       </button>
@@ -904,7 +904,7 @@ export const SettingsModal: React.FC = () => {
                                   }
                                 }}
                                 className="shrink-0 rounded-lg px-3.5 py-1.5 text-[12px] font-semibold text-white transition hover:opacity-90 disabled:opacity-50"
-                                style={{ background: 'var(--accent)' }}
+                                style={{ background: 'var(--accent-btn)' }}
                               >
                                 {isConnecting ? 'Connecting…' : 'Connect'}
                               </button>
@@ -1095,7 +1095,7 @@ export const SettingsModal: React.FC = () => {
                             type="submit"
                             disabled={addingImap}
                             className="inline-flex items-center gap-2 rounded-lg px-4 py-2 text-[12.5px] font-semibold text-white transition hover:opacity-90 disabled:opacity-50"
-                            style={{ background: 'var(--accent)' }}
+                            style={{ background: 'var(--accent-btn)' }}
                           >
                             {addingImap ? 'Testing & Connecting…' : `Connect ${activePreset && activePreset.id !== 'custom' ? activePreset.label : 'IMAP Account'}`}
                           </button>
@@ -1755,7 +1755,7 @@ export const SettingsModal: React.FC = () => {
                                 })
                               }}
                               className="inline-flex items-center gap-1.5 rounded-lg px-4 py-2 text-[12.5px] font-semibold text-white"
-                              style={{ background: 'var(--accent)' }}
+                              style={{ background: 'var(--accent-btn)' }}
                             >
                               <Key size={13} /> Save Key
                             </button>
@@ -2016,7 +2016,7 @@ export const SettingsModal: React.FC = () => {
                                       }
                                     }}
                                     className="inline-flex shrink-0 items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-[12px] font-semibold text-white transition hover:opacity-90 disabled:opacity-50"
-                                    style={{ background: 'var(--accent)' }}
+                                    style={{ background: 'var(--accent-btn)' }}
                                   >
                                     <Key size={12.5} /> {savingDecisionKey ? 'Saving…' : 'Save Key'}
                                   </button>
@@ -2370,7 +2370,7 @@ export const SettingsModal: React.FC = () => {
                               {selected && (
                                 <span
                                   className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-semibold"
-                                  style={{ background: 'var(--accent)', color: '#ffffff' }}
+                                  style={{ background: 'var(--accent-btn)', color: '#ffffff' }}
                                 >
                                   <Check size={11} /> Active
                                 </span>
@@ -3055,7 +3055,7 @@ export const SettingsModal: React.FC = () => {
                       await refreshAll()
                     }}
                     className="rounded-lg px-3.5 py-1.5 text-[12px] font-semibold text-white"
-                    style={{ background: 'var(--accent)' }}
+                    style={{ background: 'var(--accent-btn)' }}
                   >
                     Add snippet
                   </button>
