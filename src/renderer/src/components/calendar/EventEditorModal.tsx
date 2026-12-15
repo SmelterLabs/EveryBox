@@ -419,8 +419,8 @@ export const EventEditorModal: React.FC<EventEditorModalProps> = ({
                     onClick={handleToggleAllDay}
                     className="relative inline-flex h-[18px] w-[34px] items-center rounded-full border transition-colors"
                     style={{
-                      background: allDay ? 'var(--accent)' : 'var(--bg-main)',
-                      borderColor: allDay ? 'var(--accent)' : 'var(--border-strong)'
+                      background: allDay ? 'var(--accent-btn)' : 'var(--bg-main)',
+                      borderColor: allDay ? 'var(--accent-btn)' : 'var(--border-strong)'
                     }}
                   >
                     <span
@@ -728,7 +728,7 @@ export const EventEditorModal: React.FC<EventEditorModalProps> = ({
                 type="submit"
                 disabled={saving || Boolean(scheduleError)}
                 className="rounded-lg px-4 py-1.5 text-[12.5px] font-semibold text-white transition hover:brightness-110 disabled:opacity-50"
-                style={{ background: 'var(--accent)' }}
+                style={{ background: 'var(--accent-btn)' }}
               >
                 {saving
                   ? 'Saving…'

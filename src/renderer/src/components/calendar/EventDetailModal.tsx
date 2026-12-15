@@ -92,7 +92,7 @@ export const EventDetailModal: React.FC<EventDetailModalProps> = ({
                   type="button"
                   onClick={() => onOpenExternal(meetingUrl)}
                   className="inline-flex items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-[12.5px] font-semibold text-white transition hover:brightness-110"
-                  style={{ background: 'var(--accent)' }}
+                  style={{ background: 'var(--accent-btn)' }}
                   title={`Opens ${meetingLinkHost(meetingUrl)}`}
                 >
                   <Video size={14} />
@@ -175,7 +175,7 @@ export const EventDetailModal: React.FC<EventDetailModalProps> = ({
             type="button"
             onClick={onClose}
             className="rounded-xl px-4 py-1.5 text-[12.5px] font-semibold text-white transition hover:brightness-110"
-            style={{ background: 'var(--accent)' }}
+            style={{ background: 'var(--accent-btn)' }}
           >
             Close
           </button>

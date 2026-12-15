@@ -230,7 +230,7 @@ export const AssistantView: React.FC<{ width?: number }> = ({ width = 390 }) => 
             <div className="pt-12 text-center">
               <div
                 className="mx-auto flex h-11 w-11 items-center justify-center rounded-2xl text-white"
-                style={{ background: 'var(--accent)' }}
+                style={{ background: 'var(--accent-btn)' }}
               >
                 <Sparkles size={20} />
               </div>
@@ -280,7 +280,7 @@ export const AssistantView: React.FC<{ width?: number }> = ({ width = 390 }) => 
                 <div className="flex items-start gap-3">
                   <div
                     className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-white"
-                    style={{ background: 'var(--accent)' }}
+                    style={{ background: 'var(--accent-btn)' }}
                   >
                     <Sparkles size={14} />
                   </div>
@@ -399,7 +399,7 @@ export const AssistantView: React.FC<{ width?: number }> = ({ width = 390 }) => 
                                           void executeProposedAction(action, { alsoApplyExisting: true })
                                         }
                                         className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-[12px] font-semibold text-white transition hover:opacity-90 disabled:opacity-50"
-                                        style={{ background: 'var(--accent)' }}
+                                        style={{ background: 'var(--accent-btn)' }}
                                       >
                                         <Check size={13} />
                                         Enable Rule &amp; {primaryVerb} {existingCount} Now
@@ -422,7 +422,7 @@ export const AssistantView: React.FC<{ width?: number }> = ({ width = 390 }) => 
                                       disabled={isBusy}
                                       onClick={() => void executeProposedAction(action)}
                                       className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-[12px] font-semibold text-white transition hover:opacity-90 disabled:opacity-50"
-                                      style={{ background: 'var(--accent)' }}
+                                      style={{ background: 'var(--accent-btn)' }}
                                     >
                                       <Check size={13} />
                                       Enable Autopilot Rule
@@ -496,7 +496,7 @@ export const AssistantView: React.FC<{ width?: number }> = ({ width = 390 }) => 
                                   onClick={() => void executeProposedAction(action)}
                                   className="inline-flex shrink-0 items-center gap-1.5 rounded-lg px-3 py-1.5 text-[12px] font-semibold transition hover:opacity-90 disabled:opacity-50"
                                   style={{
-                                    background: isDanger ? 'var(--danger)' : 'var(--accent)',
+                                    background: isDanger ? 'var(--danger)' : 'var(--accent-btn)',
                                     color: '#fff'
                                   }}
                                 >

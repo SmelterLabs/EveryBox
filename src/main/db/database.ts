@@ -807,6 +807,7 @@ export class GlassmailDB {
         `CREATE INDEX IF NOT EXISTS idx_messages_account_folder_date ON messages(account_id, folder_role, date, remote_id)`
       )
       this.db.exec(`CREATE INDEX IF NOT EXISTS idx_messages_sent_folder ON messages(is_sent, folder_role)`)
+      this.db.exec(`CREATE INDEX IF NOT EXISTS idx_attachments_message_id ON attachments(message_id)`)
     } catch {
       // Indexes already exist
     }
@@ -2770,21 +2771,40 @@ export class GlassmailDB {
       .prepare('SELECT * FROM messages WHERE thread_id = ? ORDER BY date ASC')
       .all(threadId) as Record<string, unknown>[]
 
+    const attachmentsByMessageId = new Map<string, Attachment[]>()
+    if (msgRows.length > 0) {
+      const CHUNK = 500
+      const msgIds = msgRows.map((m) => String(m.id))
+      for (let i = 0; i < msgIds.length; i += CHUNK) {
+        const slice = msgIds.slice(i, i + CHUNK)
+        const ph = slice.map(() => '?').join(',')
+        const attRows = this.db
+          .prepare(`SELECT * FROM attachments WHERE message_id IN (${ph})`)
+          .all(...slice) as Record<string, unknown>[]
+        for (const a of attRows) {
+          const messageId = String(a.message_id)
+          let list = attachmentsByMessageId.get(messageId)
+          if (!list) {
+            list = []
+            attachmentsByMessageId.set(messageId, list)
+          }
+          list.push({
+            id: String(a.id),
+            messageId,
+            filename: String(a.filename),
+            mimeType: String(a.mime_type),
+            size: Number(a.size || 0),
+            contentId: a.content_id ? String(a.content_id) : undefined,
+            isInline: Boolean(a.is_inline),
+            localPath: a.local_path ? String(a.local_path) : undefined,
+            remoteAttachmentId: a.remote_attachment_id ? String(a.remote_attachment_id) : undefined
+          })
+        }
+      }
+    }
+
     const messages: Message[] = msgRows.map((m) => {
-      const attRows = this.db
-        .prepare('SELECT * FROM attachments WHERE message_id = ?')
-        .all(String(m.id)) as Record<string, unknown>[]
-      const attachments: Attachment[] = attRows.map((a) => ({
-        id: String(a.id),
-        messageId: String(a.message_id),
-        filename: String(a.filename),
-        mimeType: String(a.mime_type),
-        size: Number(a.size || 0),
-        contentId: a.content_id ? String(a.content_id) : undefined,
-        isInline: Boolean(a.is_inline),
-        localPath: a.local_path ? String(a.local_path) : undefined,
-        remoteAttachmentId: a.remote_attachment_id ? String(a.remote_attachment_id) : undefined
-      }))
+      const attachments = attachmentsByMessageId.get(String(m.id)) ?? []
 
       return {
         id: String(m.id),

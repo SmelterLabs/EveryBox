@@ -121,7 +121,7 @@ export const ConfirmModal: React.FC<ConfirmModalProps> = ({ dialog, onClose }) =
             disabled={busy}
             onClick={() => void runAction(dialog.onConfirm)}
             className="rounded-lg px-4 py-1.5 text-[12.5px] font-semibold text-white transition hover:brightness-110 disabled:opacity-50"
-            style={{ background: dialog.danger ? 'var(--danger)' : 'var(--accent)' }}
+            style={{ background: dialog.danger ? 'var(--danger)' : 'var(--accent-btn)' }}
           >
             {busy ? 'Working…' : dialog.confirmLabel || 'Confirm'}
           </button>

@@ -1214,7 +1214,7 @@ export const CalendarView: React.FC = () => {
                             title="Open day view"
                             className="flex h-6 min-w-6 items-center justify-center rounded-full px-1 text-[12px] font-semibold tabular-nums transition hover:bg-[var(--bg-hover)]"
                             style={{
-                              background: bucket.isToday ? 'var(--accent)' : 'transparent',
+                              background: bucket.isToday ? 'var(--accent-btn)' : 'transparent',
                               color: bucket.isToday
                                 ? '#ffffff'
                                 : bucket.isCurrentMonth
@@ -1806,7 +1806,7 @@ export const CalendarView: React.FC = () => {
                     onClick={() => void handleScanOutlook()}
                     disabled={scanningOutlook}
                     className="shrink-0 rounded-lg px-3 py-1.5 text-[12px] font-semibold text-white transition hover:brightness-110 disabled:opacity-50"
-                    style={{ background: 'var(--accent)' }}
+                    style={{ background: 'var(--accent-btn)' }}
                   >
                     {scanningOutlook ? 'Scanning…' : outlookCalendars ? 'Rescan' : 'Scan Outlook'}
                   </button>
@@ -1898,7 +1898,7 @@ export const CalendarView: React.FC = () => {
                   type="button"
                   onClick={() => setImportOpen(false)}
                   className="rounded-xl px-4 py-1.5 text-[12.5px] font-semibold text-white transition hover:brightness-110"
-                  style={{ background: 'var(--accent)' }}
+                  style={{ background: 'var(--accent-btn)' }}
                 >
                   Done
                 </button>

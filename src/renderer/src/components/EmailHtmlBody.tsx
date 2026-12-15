@@ -183,44 +183,67 @@ export const EmailHtmlBody: React.FC<{
   }, [sanitizedHtml, fontFamily, resolvedTheme, uiTheme, darkMode, forceLightCanvas])
 
   return (
-    <div className={`${className} group relative`}>
-      {remoteBlocked && (
-        <div
-          className="mb-3 flex items-center gap-2 rounded-xl border px-3 py-1.5 text-[12px]"
-          style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
-        >
-          <ImageOff size={14} className="shrink-0" />
-          <span className="mr-auto shrink-0">
-            {!senderTrusted
-              ? 'Images hidden'
-              : unsafeFolder
-                ? `Images hidden in ${message?.folderRole === 'junk' ? 'Junk' : 'Trash'}`
-                : 'Images hidden: sender not verified'}
-          </span>
-          <button
-            type="button"
-            onClick={() => setLoadedHtml(html)}
-            className="shrink-0 rounded-lg px-2 py-0.5 font-semibold transition hover:opacity-80"
-            style={{ color: 'var(--accent-text)' }}
-          >
-            Load images
-          </button>
-          {settings && senderAddress && !senderTrusted && (
+    <div className={`${className} relative`}>
+      {(remoteBlocked || darkMode) && (
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+          {remoteBlocked && (
+            <div
+              className="flex min-w-0 flex-wrap items-center gap-2 rounded-xl border px-3 py-1.5 text-[12px]"
+              style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
+            >
+              <ImageOff size={14} className="shrink-0" />
+              <span className="shrink-0">
+                {unsafeFolder
+                  ? `Images hidden in ${message?.folderRole === 'junk' ? 'Junk' : 'Trash'}`
+                  : !senderVouched
+                    ? 'Images hidden: sender not verified'
+                    : 'Images hidden'}
+              </span>
+              <button
+                type="button"
+                onClick={() => setLoadedHtml(html)}
+                className="shrink-0 rounded-lg px-2 py-0.5 font-semibold transition hover:opacity-80"
+                style={{ color: 'var(--accent-text)' }}
+              >
+                Load images
+              </button>
+              {settings && senderAddress && !senderTrusted && senderVouched && !unsafeFolder && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setLoadedHtml(html)
+                    void saveSettings({
+                      ...settings,
+                      privacy: {
+                        ...settings.privacy,
+                        trustedImageSenders: [...settings.privacy.trustedImageSenders, senderAddress]
+                      }
+                    })
+                  }}
+                  className="min-w-0 truncate rounded-lg px-2 py-0.5 font-semibold transition hover:opacity-80"
+                  style={{ color: 'var(--accent-text)' }}
+                >
+                  Always load from {senderAddress}
+                </button>
+              )}
+            </div>
+          )}
+          {darkMode && (
             <button
               type="button"
-              onClick={() =>
-                void saveSettings({
-                  ...settings,
-                  privacy: {
-                    ...settings.privacy,
-                    trustedImageSenders: [...settings.privacy.trustedImageSenders, senderAddress]
-                  }
-                })
-              }
-              className="min-w-0 truncate rounded-lg px-2 py-0.5 font-semibold transition hover:opacity-80"
-              style={{ color: 'var(--accent-text)' }}
+              onClick={() => setLightCanvasHtml(forceLightCanvas ? null : html)}
+              className="ml-auto inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11.5px] font-medium transition hover:brightness-110"
+              style={{
+                background: forceLightCanvas ? '#f1f5f9' : 'var(--bg-elevated)',
+                borderColor: forceLightCanvas ? 'rgba(15, 23, 42, 0.16)' : 'var(--border-strong)',
+                color: forceLightCanvas ? '#334155' : 'var(--text-secondary)'
+              }}
+              aria-pressed={forceLightCanvas}
+              title={forceLightCanvas ? 'View message in dark mode' : 'View message on light background'}
+              aria-label={forceLightCanvas ? 'View message in dark mode' : 'View message on light background'}
             >
-              Always load from {senderAddress}
+              {forceLightCanvas ? <Moon size={13} aria-hidden="true" /> : <Sun size={13} aria-hidden="true" />}
+              <span>{forceLightCanvas ? 'Dark background' : 'Light background'}</span>
             </button>
           )}
         </div>
@@ -230,26 +253,6 @@ export const EmailHtmlBody: React.FC<{
           host rather than being the host, because a rule inside the email can restyle the host
           itself but can never reach an element outside it. */}
       <div className="relative">
-        {darkMode && (
-          <button
-            type="button"
-            onClick={() => setLightCanvasHtml(forceLightCanvas ? null : html)}
-            className={`absolute right-2 top-2 z-10 flex h-7 w-7 items-center justify-center rounded-lg border shadow-sm transition ${
-              forceLightCanvas
-                ? 'opacity-90 hover:opacity-100'
-                : 'opacity-0 group-hover:opacity-100 focus-visible:opacity-100'
-            }`}
-            style={{
-              background: forceLightCanvas ? '#f1f5f9' : 'var(--bg-elevated)',
-              borderColor: forceLightCanvas ? 'rgba(15, 23, 42, 0.16)' : 'var(--border-strong)',
-              color: forceLightCanvas ? '#334155' : 'var(--text-secondary)'
-            }}
-            title={forceLightCanvas ? 'View message in dark mode' : 'View message on light background'}
-            aria-label={forceLightCanvas ? 'View message in dark mode' : 'View message on light background'}
-          >
-            {forceLightCanvas ? <Moon size={13} /> : <Sun size={13} />}
-          </button>
-        )}
         <div
           style={{
             position: 'relative',
