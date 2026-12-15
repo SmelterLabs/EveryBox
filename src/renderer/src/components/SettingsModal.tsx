@@ -632,6 +632,15 @@ export const SettingsModal: React.FC = () => {
                                 Sync error: {a.syncError}
                               </div>
                             )}
+                            {a.calendarSyncError && (
+                              <div
+                                className="mt-0.5 max-w-[360px] truncate text-[11px]"
+                                style={{ color: 'var(--danger)' }}
+                                title={a.calendarSyncError}
+                              >
+                                Calendar sync error: {a.calendarSyncError}
+                              </div>
+                            )}
                           </div>
                         </div>
                         <div className="flex items-center gap-1.5">

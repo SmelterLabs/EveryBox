@@ -347,6 +347,8 @@ export class GlassmailDB {
         last_sync_at INTEGER,
         sync_status TEXT DEFAULT 'idle',
         sync_error TEXT,
+        calendar_sync_error TEXT,
+        last_calendar_sync_at INTEGER,
         gmail_history_id TEXT
       );
 
@@ -463,7 +465,9 @@ export class GlassmailDB {
         attachments_json TEXT DEFAULT '[]',
         status TEXT DEFAULT 'confirmed',
         source TEXT NOT NULL,
-        read_only INTEGER DEFAULT 0
+        read_only INTEGER DEFAULT 0,
+        caldav_object_url TEXT,
+        caldav_etag TEXT
       );
 
       CREATE INDEX IF NOT EXISTS idx_cal_events_range ON calendar_events(start_at, end_at);
@@ -708,6 +712,26 @@ export class GlassmailDB {
     }
     try {
       this.db.exec(`ALTER TABLE calendar_events ADD COLUMN html_link TEXT`)
+    } catch {
+      // Column already exists
+    }
+    try {
+      this.db.exec(`ALTER TABLE calendar_events ADD COLUMN caldav_object_url TEXT`)
+    } catch {
+      // Column already exists
+    }
+    try {
+      this.db.exec(`ALTER TABLE calendar_events ADD COLUMN caldav_etag TEXT`)
+    } catch {
+      // Column already exists
+    }
+    try {
+      this.db.exec(`ALTER TABLE accounts ADD COLUMN calendar_sync_error TEXT`)
+    } catch {
+      // Column already exists
+    }
+    try {
+      this.db.exec(`ALTER TABLE accounts ADD COLUMN last_calendar_sync_at INTEGER`)
     } catch {
       // Column already exists
     }
@@ -1295,6 +1319,16 @@ export class GlassmailDB {
     }
   }
 
+  updateAccountCalendarSyncState(id: string, error: string | null, syncedAt?: number): void {
+    if (error === null) {
+      this.db
+        .prepare('UPDATE accounts SET calendar_sync_error = NULL, last_calendar_sync_at = ? WHERE id = ?')
+        .run(syncedAt ?? Date.now(), id)
+    } else {
+      this.db.prepare('UPDATE accounts SET calendar_sync_error = ? WHERE id = ?').run(error, id)
+    }
+  }
+
   getGmailHistoryId(accountId: string): string | null {
     const row = this.db
       .prepare('SELECT gmail_history_id FROM accounts WHERE id = ?')
@@ -1378,6 +1412,8 @@ export class GlassmailDB {
       lastSyncAt: r.last_sync_at ? Number(r.last_sync_at) : undefined,
       syncStatus: (r.sync_status as Account['syncStatus']) || 'idle',
       syncError: r.sync_error ? String(r.sync_error) : undefined,
+      calendarSyncError: r.calendar_sync_error ? String(r.calendar_sync_error) : undefined,
+      lastCalendarSyncAt: r.last_calendar_sync_at ? Number(r.last_calendar_sync_at) : undefined,
       syncBackoffUntil: r.sync_backoff_until ? Number(r.sync_backoff_until) : undefined,
       syncConsecutiveErrors: r.sync_consecutive_errors ? Number(r.sync_consecutive_errors) : 0,
       gmailHistoryId: r.gmail_history_id ? String(r.gmail_history_id) : undefined,
@@ -3629,7 +3665,9 @@ export class GlassmailDB {
       attachments: JSON.parse(String(r.attachments_json || '[]')),
       status: r.status as CalendarEvent['status'],
       source: r.source as CalendarEvent['source'],
-      readOnly: Boolean(r.read_only)
+      readOnly: Boolean(r.read_only),
+      caldavObjectUrl: r.caldav_object_url ? String(r.caldav_object_url) : undefined,
+      caldavEtag: r.caldav_etag ? String(r.caldav_etag) : undefined
     }
   }
 
@@ -3643,8 +3681,8 @@ export class GlassmailDB {
         INSERT INTO calendar_events (
           id, account_id, calendar_id, calendar_name, remote_id, title, description, description_html,
           location, meeting_url, html_link, organizer_json, start_at, end_at, all_day,
-          attendees_json, attachments_json, status, source, read_only
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          attendees_json, attachments_json, status, source, read_only, caldav_object_url, caldav_etag
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
           calendar_name = CASE WHEN excluded.calendar_name != '' THEN excluded.calendar_name ELSE calendar_events.calendar_name END,
           title = CASE WHEN excluded.title != '' THEN excluded.title ELSE calendar_events.title END,
@@ -3659,7 +3697,9 @@ export class GlassmailDB {
           all_day = excluded.all_day,
           attendees_json = CASE WHEN excluded.attendees_json != '[]' THEN excluded.attendees_json ELSE calendar_events.attendees_json END,
           attachments_json = CASE WHEN excluded.attachments_json != '[]' THEN excluded.attachments_json ELSE calendar_events.attachments_json END,
-          status = excluded.status
+          status = excluded.status,
+          caldav_object_url = COALESCE(NULLIF(excluded.caldav_object_url, ''), calendar_events.caldav_object_url),
+          caldav_etag = COALESCE(NULLIF(excluded.caldav_etag, ''), calendar_events.caldav_etag)
       `)
       .run(
         ev.id,
@@ -3681,7 +3721,9 @@ export class GlassmailDB {
         attachmentsJson,
         ev.status,
         ev.source,
-        ev.readOnly ? 1 : 0
+        ev.readOnly ? 1 : 0,
+        ev.caldavObjectUrl ?? null,
+        ev.caldavEtag ?? null
       )
   }
 
@@ -3822,6 +3864,12 @@ export class GlassmailDB {
 
   deleteCalendarEvent(id: string): void {
     this.db.prepare('DELETE FROM calendar_events WHERE id = ?').run(id)
+  }
+
+  deleteCalendarEventsByCalDavObjectUrl(accountId: string, caldavObjectUrl: string): void {
+    this.db
+      .prepare('DELETE FROM calendar_events WHERE account_id = ? AND caldav_object_url = ?')
+      .run(accountId, caldavObjectUrl)
   }
 
   deleteCalendarEventsBySource(accountId: string, source: CalendarEvent['source']): void {

@@ -109,6 +109,8 @@ export interface Account {
   lastSyncAt?: number
   syncStatus: 'idle' | 'syncing' | 'error'
   syncError?: string
+  calendarSyncError?: string
+  lastCalendarSyncAt?: number
   syncBackoffUntil?: number
   syncConsecutiveErrors?: number
   gmailHistoryId?: string
@@ -349,6 +351,21 @@ export interface CalendarEvent {
   status: 'confirmed' | 'tentative' | 'cancelled'
   source: 'google' | 'microsoft' | 'caldav' | 'ics' | 'local'
   readOnly: boolean
+  caldavObjectUrl?: string
+  caldavEtag?: string
+}
+
+export interface CalendarSyncError {
+  accountId: string
+  accountName: string
+  source: 'google' | 'caldav' | 'ics' | 'outlook-local'
+  error: string
+}
+
+export interface CalendarSyncResult {
+  synced: number
+  errors: CalendarSyncError[]
+  error?: string
 }
 
 export interface ScheduledEmail {
