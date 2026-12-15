@@ -54,7 +54,7 @@ import {
   sendMicrosoftMessage,
   syncMicrosoftAccount
 } from './graphDelta'
-import { createImapThreader } from './imapThreading'
+import { createImapThreader, loadImapThreadingCandidates } from './imapThreading'
 
 export function secretKeyForAccount(accountId: string): string {
   return `imap_pass:${accountId}`
@@ -817,23 +817,17 @@ async function syncAccountNow(
     const messageRecords: StoredMessageRecord[] = []
 
     if (res.messages.length > 0) {
+      const now = Date.now()
       const assignThread = createImapThreader({
         accountId: account.id,
         accountEmail: account.email,
-        now: Date.now(),
-        stored: db.getAllSync<{
-          threadId: string
-          subject: string
-          lastMessageAt: number
-          messageIdHeader: string
-          fromEmail: string
-        }>(
-          `SELECT m.thread_id AS threadId, t.subject AS subject, t.last_message_at AS lastMessageAt,
-                  m.message_id_header AS messageIdHeader, m.from_email AS fromEmail
-             FROM messages m JOIN threads t ON t.id = m.thread_id
-            WHERE m.account_id = ?`,
-          [account.id]
-        )
+        now,
+        stored: loadImapThreadingCandidates(db, {
+          accountId: account.id,
+          accountEmail: account.email,
+          now,
+          messages: res.messages
+        })
       })
       const threadBuckets = new Map<string, NativeImapMessage[]>()
       for (const m of [...res.messages].sort((a, b) => a.sentAt - b.sentAt)) {
@@ -903,7 +897,7 @@ async function syncAccountNow(
             remoteId: String(m.uid),
             remoteFolder: m.folderPath,
             folderRole: m.folderRole,
-            messageIdHeader: m.messageId ?? '',
+            messageIdHeader: (m.messageId ?? '').trim(),
             fromName: m.fromName || m.fromEmail || 'Unknown',
             fromEmail: m.fromEmail || '',
             toLabel,

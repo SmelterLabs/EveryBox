@@ -2,6 +2,8 @@ import type { GlassmailDB } from '../db/database'
 import { getGoogleOAuthClientSecret, type SecretStore } from '../security/secrets'
 import type {
   CalendarEvent,
+  CalendarSyncError,
+  CalendarSyncResult,
   CreateCalendarEventPayload,
   OutlookCalendarInfo,
   UpdateCalendarEventPayload
@@ -33,44 +35,95 @@ export class CalendarManager {
     private secrets: SecretStore
   ) {}
 
-  async syncAllCalendars(): Promise<{ synced: number }> {
-    if (this.syncing) return { synced: 0 }
+  async syncAllCalendars(): Promise<CalendarSyncResult> {
+    if (this.syncing) return { synced: 0, errors: [] }
     this.syncing = true
     try {
       const accounts = this.db.listAccounts().filter((a) => a.isEnabled && a.calendarEnabled && !a.isDemo)
       const settings = this.db.getSettings()
       let total = 0
+      const errors: CalendarSyncError[] = []
 
       await Promise.all(
         accounts.map(async (account) => {
+          const accountLabel = account.name || account.email
+          const recordError = (source: CalendarSyncError['source'], message: string) => {
+            errors.push({ accountId: account.id, accountName: accountLabel, source, error: message })
+          }
+
           try {
             if (account.provider === 'gmail') {
               const clientSecret = getGoogleOAuthClientSecret(settings, this.secrets)
-              if (!settings.googleOAuthClientId || !clientSecret) return
+              if (!settings.googleOAuthClientId || !clientSecret) {
+                const msg = 'Google OAuth is not configured.'
+                recordError('google', msg)
+                this.db.updateAccountCalendarSyncState(account.id, msg)
+                return
+              }
               const auth = getAuthorizedGoogleClient(
                 account.id,
                 settings.googleOAuthClientId,
                 clientSecret,
                 this.secrets
               )
-              if (!auth) return
+              if (!auth) {
+                const msg = 'Gmail calendar authentication is missing or expired.'
+                recordError('google', msg)
+                this.db.updateAccountCalendarSyncState(account.id, msg)
+                return
+              }
               const res = await syncGoogleCalendar(account, auth, this.db)
               total += res.synced
+              this.db.updateAccountCalendarSyncState(account.id, null)
             } else if (account.provider === 'outlook-local') {
               if (account.caldavUrl) {
                 const res = await importOutlookCalendar(account.caldavUrl, account, this.db)
-                if (res.ok) total += res.imported
+                if (res.ok) {
+                  total += res.imported
+                  this.db.updateAccountCalendarSyncState(account.id, null)
+                } else {
+                  const msg = res.error || 'Outlook calendar import failed.'
+                  recordError('outlook-local', msg)
+                  this.db.updateAccountCalendarSyncState(account.id, msg)
+                }
               }
             } else {
               const res = await syncImapAccountCalendars(account, this.secrets, this.db)
               total += res.synced
+              if (res.errors.length > 0) {
+                for (const e of res.errors) {
+                  recordError(e.source, e.error)
+                }
+                const combined = res.errors.map((e) => e.error).join('; ')
+                this.db.updateAccountCalendarSyncState(account.id, combined)
+              } else {
+                this.db.updateAccountCalendarSyncState(account.id, null)
+              }
             }
-          } catch {
-            // Non-fatal per-account calendar sync error
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err)
+            const source: CalendarSyncError['source'] =
+              account.provider === 'gmail'
+                ? 'google'
+                : account.provider === 'outlook-local'
+                  ? 'outlook-local'
+                  : account.icsFeedUrl && !account.caldavUrl
+                    ? 'ics'
+                    : 'caldav'
+            recordError(source, msg)
+            this.db.updateAccountCalendarSyncState(account.id, msg)
           }
         })
       )
-      return { synced: total }
+
+      const error =
+        errors.length === 0
+          ? undefined
+          : errors.length === 1
+            ? `${errors[0].accountName}: ${errors[0].error}`
+            : `${errors.length} calendar sync errors (${errors[0].accountName}: ${errors[0].error})`
+
+      return { synced: total, errors, error }
     } finally {
       this.syncing = false
     }
@@ -276,22 +329,37 @@ export class CalendarManager {
     if (!ev) return { ok: false, error: 'Event not found.' }
     if (ev.readOnly) return { ok: false, error: 'Read-only events cannot be deleted.' }
 
-    this.db.deleteCalendarEvent(eventId)
     const account = this.db.getAccount(ev.accountId)
-    if (account && !account.isDemo && ev.source === 'google') {
-      const settings = this.db.getSettings()
-      const auth = getAuthorizedGoogleClient(
-        account.id,
-        settings.googleOAuthClientId || '',
-        getGoogleOAuthClientSecret(settings, this.secrets),
-        this.secrets
-      )
-      if (auth) {
-        await deleteGoogleCalendarEvent(auth, ev.calendarId, ev.remoteId).catch(() => {})
+    if (account && !account.isDemo) {
+      if (ev.source === 'google') {
+        const settings = this.db.getSettings()
+        const auth = getAuthorizedGoogleClient(
+          account.id,
+          settings.googleOAuthClientId || '',
+          getGoogleOAuthClientSecret(settings, this.secrets),
+          this.secrets
+        )
+        if (!auth) {
+          return { ok: false, error: 'Gmail calendar auth missing.' }
+        }
+        try {
+          await deleteGoogleCalendarEvent(auth, ev.calendarId, ev.remoteId)
+        } catch (err) {
+          return { ok: false, error: err instanceof Error ? err.message : String(err) }
+        }
+      } else if (ev.source === 'caldav') {
+        try {
+          await deleteCalDavEvent(account, this.secrets, ev)
+        } catch (err) {
+          return { ok: false, error: err instanceof Error ? err.message : String(err) }
+        }
       }
-    } else if (account && !account.isDemo && ev.source === 'caldav') {
-      await deleteCalDavEvent(account, this.secrets, ev).catch(() => {})
     }
+
+    if (ev.source === 'caldav' && ev.caldavObjectUrl) {
+      this.db.deleteCalendarEventsByCalDavObjectUrl(ev.accountId, ev.caldavObjectUrl)
+    }
+    this.db.deleteCalendarEvent(eventId)
     return { ok: true }
   }
 

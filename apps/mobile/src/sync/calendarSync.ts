@@ -175,7 +175,9 @@ async function syncGoogleCalendar(account: StoredAccount): Promise<number> {
   const resp = await fetch(url, {
     headers: { Authorization: `Bearer ${token}` }
   })
-  if (!resp.ok) return 0
+  if (!resp.ok) {
+    throw new Error(`Google Calendar sync failed (HTTP ${resp.status})`)
+  }
   const data = (await resp.json()) as {
     items?: Array<{
       id: string
@@ -246,7 +248,9 @@ async function syncMicrosoftCalendar(account: StoredAccount): Promise<number> {
   const resp = await fetch(url, {
     headers: { Authorization: `Bearer ${token}` }
   })
-  if (!resp.ok) return 0
+  if (!resp.ok) {
+    throw new Error(`Microsoft Calendar sync failed (HTTP ${resp.status})`)
+  }
   const data = (await resp.json()) as {
     value?: Array<{
       id: string
@@ -532,9 +536,22 @@ export async function deleteRemoteOrLocalEvent(
   deleteCalendarEventById(event.id)
 }
 
-export async function syncAllCalendars(): Promise<number> {
+export interface MobileCalendarSyncError {
+  targetId: string
+  targetName: string
+  source: 'google' | 'microsoft' | 'ics'
+  error: string
+}
+
+export interface MobileCalendarSyncResult {
+  synced: number
+  errors: MobileCalendarSyncError[]
+}
+
+export async function syncAllCalendars(): Promise<MobileCalendarSyncResult> {
   const accounts = listAccounts().filter((a) => a.isEnabled && a.calendarEnabled !== false)
   let total = 0
+  const errors: MobileCalendarSyncError[] = []
 
   for (const acc of accounts) {
     try {
@@ -543,24 +560,60 @@ export async function syncAllCalendars(): Promise<number> {
       } else if (acc.provider === 'microsoft') {
         total += await syncMicrosoftCalendar(acc)
       }
-    } catch {
-      // Non-fatal: continue syncing other calendars
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      errors.push({
+        targetId: acc.id,
+        targetName: acc.name || acc.email,
+        source: acc.provider === 'microsoft' ? 'microsoft' : 'google',
+        error: msg
+      })
     }
   }
 
   const feeds = listCalendarFeeds()
   for (const feed of feeds) {
-    if (!isPublicHttpsUrl(feed.url)) continue
+    const feedName = feed.name || feed.url
+    if (!isPublicHttpsUrl(feed.url)) {
+      errors.push({
+        targetId: feed.id,
+        targetName: feedName,
+        source: 'ics',
+        error: 'Calendar feed URL must be a public https:// address.'
+      })
+      continue
+    }
     try {
       // React Native's fetch on Android follows redirects itself, so feeds are read with the native
       // GET that never does: redirects are followed here, at most 5, and each address is checked
       // before it is requested. The native side caps the body and the time spent reading it.
       let resp = await httpsGetWithoutRedirects(feed.url, MAX_ICS_BYTES, ICS_FETCH_TIMEOUT_MS)
+      let refusedRedirect = false
       for (let hop = 0; hop < 5 && resp.status >= 300 && resp.status < 400; hop++) {
-        if (!resp.location || !isPublicHttpsUrl(resp.location)) break
+        if (!resp.location || !isPublicHttpsUrl(resp.location)) {
+          refusedRedirect = true
+          break
+        }
         resp = await httpsGetWithoutRedirects(resp.location, MAX_ICS_BYTES, ICS_FETCH_TIMEOUT_MS)
       }
-      if (resp.status < 200 || resp.status > 299) continue
+      if (refusedRedirect) {
+        errors.push({
+          targetId: feed.id,
+          targetName: feedName,
+          source: 'ics',
+          error: 'Calendar feed redirected to a refused address.'
+        })
+        continue
+      }
+      if (resp.status < 200 || resp.status > 299) {
+        errors.push({
+          targetId: feed.id,
+          targetName: feedName,
+          source: 'ics',
+          error: `Calendar feed request failed (HTTP ${resp.status})`
+        })
+        continue
+      }
       const events = parseIcsFeed(resp.body, feed.id, feed.name)
       upsertCalendarEvents(events)
       if (typeof pruneCalendarEvents === 'function') {
@@ -572,10 +625,16 @@ export async function syncAllCalendars(): Promise<number> {
       }
       upsertCalendarFeed({ ...feed, lastSyncAt: Date.now() })
       total += events.length
-    } catch {
-      // Non-fatal
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      errors.push({
+        targetId: feed.id,
+        targetName: feedName,
+        source: 'ics',
+        error: msg
+      })
     }
   }
 
-  return total
+  return { synced: total, errors }
 }

@@ -3,11 +3,14 @@ import type { SecretStore } from '../security/secrets'
 import type { Message, ThreadAIBundle, ThreadAIMeta } from '../../shared/types'
 import { evaluateEmailDecisions, readDecisionApiKeys } from './decisions'
 import { extractImplicitCalendarEvent } from './extract-event'
-import { UnattendedAINotAllowedError } from './provider'
+import { classifyAIError, UnattendedAINotAllowedError } from './provider'
 
 const BACKFILL_MAX_AGE_MS = 14 * 24 * 3600_000
 const DEBOUNCE_MS = 500
 const MAX_BATCH_PER_PASS = 20
+const DEFAULT_MAX_RETRY_ATTEMPTS = 3
+const DEFAULT_RETRY_BASE_DELAY_MS = 2_000
+const DEFAULT_RETRY_MAX_DELAY_MS = 30_000
 
 const TIER0_AUTOMATED_SENDER_RE =
   /^(no-?reply|donotreply|do-not-reply|mailer-daemon|postmaster|bounce|newsletter|digest|marketing|promo|promotions?|offers?|deals?|notifications?|alerts?|updates?|automated|robot|system|weekly|daily|editors?|news|calendar-notification|drive-shares|comments-noreply)[@._-]/i
@@ -72,19 +75,39 @@ function classifyTier0FastReject(
 interface QueuedThreadOpts {
   force: boolean
   skipAgeLimit: boolean
+  attempts: number
+  readyAt: number
+}
+
+export interface TriageWorkerOptions {
+  debounceMs?: number
+  maxRetryAttempts?: number
+  retryBaseDelayMs?: number
+  retryMaxDelayMs?: number
 }
 
 export class TriageWorker {
   private queue = new Map<string, QueuedThreadOpts>()
   private debounceTimer: NodeJS.Timeout | null = null
+  private nextDrainAt = 0
   private draining = false
   private stopped = false
+  private readonly debounceMs: number
+  private readonly maxRetryAttempts: number
+  private readonly retryBaseDelayMs: number
+  private readonly retryMaxDelayMs: number
 
   constructor(
     private db: GlassmailDB,
     private secrets: SecretStore,
-    private onUpdated: () => void
-  ) {}
+    private onUpdated: () => void,
+    opts?: TriageWorkerOptions
+  ) {
+    this.debounceMs = opts?.debounceMs ?? DEBOUNCE_MS
+    this.maxRetryAttempts = opts?.maxRetryAttempts ?? DEFAULT_MAX_RETRY_ATTEMPTS
+    this.retryBaseDelayMs = opts?.retryBaseDelayMs ?? DEFAULT_RETRY_BASE_DELAY_MS
+    this.retryMaxDelayMs = opts?.retryMaxDelayMs ?? DEFAULT_RETRY_MAX_DELAY_MS
+  }
 
   stop(): void {
     this.stopped = true
@@ -92,6 +115,7 @@ export class TriageWorker {
       clearTimeout(this.debounceTimer)
       this.debounceTimer = null
     }
+    this.nextDrainAt = 0
     this.queue.clear()
   }
 
@@ -109,8 +133,12 @@ export class TriageWorker {
       if (existing) {
         existing.force = existing.force || force
         existing.skipAgeLimit = existing.skipAgeLimit || skipAgeLimit
+        if (force) {
+          existing.readyAt = 0
+          existing.attempts = 0
+        }
       } else {
-        this.queue.set(id, { force, skipAgeLimit })
+        this.queue.set(id, { force, skipAgeLimit, attempts: 0, readyAt: 0 })
       }
     }
 
@@ -150,11 +178,28 @@ export class TriageWorker {
   }
 
   private scheduleDrain(): void {
-    if (this.stopped || this.debounceTimer) return
+    if (this.stopped || this.queue.size === 0) return
+    const now = Date.now()
+    let earliestReadyAt = Number.POSITIVE_INFINITY
+    for (const opts of this.queue.values()) {
+      if (opts.readyAt < earliestReadyAt) earliestReadyAt = opts.readyAt
+    }
+    const waitMs =
+      earliestReadyAt <= now ? this.debounceMs : Math.max(this.debounceMs, earliestReadyAt - now)
+    const targetAt = now + waitMs
+
+    // If a timer is already scheduled to fire sooner (or at the same time), keep it.
+    if (this.debounceTimer && this.nextDrainAt <= targetAt) return
+    if (this.debounceTimer) {
+      clearTimeout(this.debounceTimer)
+      this.debounceTimer = null
+    }
+    this.nextDrainAt = targetAt
     this.debounceTimer = setTimeout(() => {
       this.debounceTimer = null
+      this.nextDrainAt = 0
       void this.drainQueue()
-    }, DEBOUNCE_MS)
+    }, waitMs)
   }
 
   private async drainQueue(): Promise<void> {
@@ -163,7 +208,14 @@ export class TriageWorker {
     let updatedCount = 0
 
     try {
-      const batch = Array.from(this.queue.entries()).slice(0, MAX_BATCH_PER_PASS)
+      const now = Date.now()
+      const batch: [string, QueuedThreadOpts][] = []
+      for (const entry of this.queue.entries()) {
+        if (entry[1].readyAt <= now) {
+          batch.push(entry)
+          if (batch.length >= MAX_BATCH_PER_PASS) break
+        }
+      }
       for (const [threadId] of batch) {
         this.queue.delete(threadId)
       }
@@ -182,7 +234,43 @@ export class TriageWorker {
         } catch (err) {
           // Expected when the chosen provider is an agent CLI: incoming mail is not sent to it.
           if (err instanceof UnattendedAINotAllowedError) continue
-          console.warn('[EveryBox TriageWorker] classification failed for thread', threadId, err)
+          const classified = classifyAIError(err)
+          if (classified.category === 'unattended-blocked') continue
+
+          if (classified.category === 'transient') {
+            const nextAttempt = opts.attempts + 1
+            if (nextAttempt <= this.maxRetryAttempts) {
+              const expDelay = this.retryBaseDelayMs * Math.pow(2, nextAttempt - 1)
+              const delayMs = Math.min(
+                this.retryMaxDelayMs,
+                Math.max(expDelay, classified.retryAfterMs ?? 0)
+              )
+              const existing = this.queue.get(threadId)
+              this.queue.set(threadId, {
+                force: Boolean(existing?.force || opts.force),
+                skipAgeLimit: Boolean(existing?.skipAgeLimit || opts.skipAgeLimit),
+                attempts: nextAttempt,
+                readyAt: Date.now() + delayMs
+              })
+              continue
+            }
+            console.warn('[EveryBox TriageWorker] dropping thread after max transient retries', {
+              threadId,
+              attempts: opts.attempts,
+              maxRetryAttempts: this.maxRetryAttempts,
+              category: classified.category,
+              status: classified.status,
+              error: classified.message
+            })
+            continue
+          }
+
+          console.warn('[EveryBox TriageWorker] classification failed permanently for thread', {
+            threadId,
+            category: classified.category,
+            status: classified.status,
+            error: classified.message
+          })
         }
       }
     } finally {

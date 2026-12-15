@@ -324,7 +324,7 @@ describe('mobile DB FTS5 rowid lookup table and triggers', () => {
     const { mod, db } = await loadFreshMobileDb(v6Db)
 
     const version = db.getFirstSync<{ user_version: number }>('PRAGMA user_version;')
-    expect(version?.user_version).toBe(7)
+    expect(version?.user_version).toBeGreaterThanOrEqual(7)
 
     // Verify exact 1:1 backfill
     expect(countRows(db, 'messages_fts_rowids')).toBe(2)

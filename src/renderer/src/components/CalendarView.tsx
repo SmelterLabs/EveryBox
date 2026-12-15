@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
+  AlertCircle,
   Calendar as CalendarIcon,
   Check,
   ChevronLeft,
@@ -43,7 +44,7 @@ import {
   type MergedCalendarEvent,
   type RichCalendarEvent
 } from './calendar/eventUtils'
-import type { CalendarEvent, OutlookCalendarInfo } from '../../../shared/types'
+import type { CalendarEvent, CalendarSyncError, OutlookCalendarInfo } from '../../../shared/types'
 
 type CalMode = 'day' | 'week' | 'month' | 'agenda'
 
@@ -84,13 +85,16 @@ export const CalendarView: React.FC = () => {
     openConfirm,
     selectAllAccounts,
     showToast,
-    refreshTodayEvents
+    refreshTodayEvents,
+    refreshAll
   } = useAppStore()
 
   const [mode, setMode] = useState<CalMode>('week')
   const [anchor, setAnchor] = useState<Date>(() => startOfDay(new Date()))
   const [events, setEvents] = useState<CalendarEvent[]>([])
   const [syncing, setSyncing] = useState(false)
+  const [syncErrors, setSyncErrors] = useState<CalendarSyncError[]>([])
+  const [syncBannerDismissed, setSyncBannerDismissed] = useState(false)
   const [selectedEvent, setSelectedEvent] = useState<MergedCalendarEvent | null>(null)
   const [detailModalOpen, setDetailModalOpen] = useState(false)
   const [paneHeightPct, setPaneHeightPct] = useState(DEFAULT_PANE_HEIGHT_PCT)
@@ -357,6 +361,15 @@ export const CalendarView: React.FC = () => {
       const ev = item.primary
       if (ev.readOnly) return
 
+      const isRecurringCalDav =
+        ev.source === 'caldav' &&
+        Boolean(ev.caldavObjectUrl) &&
+        (events.filter((e) => e.accountId === ev.accountId && e.caldavObjectUrl === ev.caldavObjectUrl).length > 1 ||
+          ev.id !== `${ev.accountId}|caldav|${ev.calendarId}|${ev.remoteId}`)
+      const recurringNote = isRecurringCalDav
+        ? '\n\nThis is a recurring CalDAV event — deleting it will remove all occurrences in the series.'
+        : ''
+
       const writableOccurrences = item.occurrences.filter((o) => !o.readOnly)
       const labelForOcc = (occ: { accountId: string; email: string; calendarName: string }) => {
         const acc = accounts.find((a) => a.id === occ.accountId)
@@ -377,7 +390,7 @@ export const CalendarView: React.FC = () => {
         openConfirm({
           title: `Delete "${ev.title}"?`,
           description:
-            `This event appears on ${writableOccurrences.length} writable accounts:\n• ${allLabels.join('\n• ')}\n\nChoose whether to remove only the primary copy (${primaryLabel}) or all ${writableOccurrences.length} writable copies. You can undo within 5 seconds.${readOnlyNote}`,
+            `This event appears on ${writableOccurrences.length} writable accounts:\n• ${allLabels.join('\n• ')}\n\nChoose whether to remove only the primary copy (${primaryLabel}) or all ${writableOccurrences.length} writable copies. You can undo within 5 seconds.${recurringNote}${readOnlyNote}`,
           cancelLabel: 'Cancel',
           secondaryConfirmLabel: 'Delete primary copy',
           secondaryDanger: true,
@@ -403,17 +416,17 @@ export const CalendarView: React.FC = () => {
         : accounts.find((a) => a.id === ev.accountId)?.name || ev.accountEmail
 
       openConfirm({
-        title: `Delete "${ev.title}"?`,
-        description: `This will remove "${ev.title}" from ${accountLabel}. You'll have 5 seconds to undo.`,
+        title: isRecurringCalDav ? `Delete recurring "${ev.title}"?` : `Delete "${ev.title}"?`,
+        description: `This will remove "${ev.title}" from ${accountLabel}. You'll have 5 seconds to undo.${recurringNote}`,
         cancelLabel: 'Cancel',
-        confirmLabel: 'Delete event',
+        confirmLabel: isRecurringCalDav ? 'Delete series' : 'Delete event',
         danger: true,
         onConfirm: () => {
           scheduleEventDeletion(item, [singleOcc?.eventId || ev.id], accountLabel)
         }
       })
     },
-    [accounts, openConfirm, scheduleEventDeletion]
+    [accounts, events, openConfirm, scheduleEventDeletion]
   )
 
   const openCreateAtSlot = useCallback(
@@ -588,20 +601,43 @@ export const CalendarView: React.FC = () => {
   const handleSync = async () => {
     setSyncing(true)
     try {
-      const res = (await window.glassmail.syncCalendars()) as { synced: number; error?: string } | undefined
+      const res = await window.glassmail.syncCalendars()
       await loadEvents()
       await refreshTodayEvents()
-      if (res?.error) {
+      await refreshAll()
+      if (res?.errors && res.errors.length > 0) {
+        setSyncErrors(res.errors)
+        setSyncBannerDismissed(false)
+        showToast(res.error || `${res.errors[0].accountName}: ${res.errors[0].error}`, undefined, 5000)
+      } else if (res?.error) {
+        setSyncErrors([{ accountId: 'sync', accountName: 'Calendar', source: 'caldav', error: res.error }])
+        setSyncBannerDismissed(false)
         showToast(res.error, undefined, 5000)
       } else {
+        setSyncErrors([])
         showToast('Calendars synced')
       }
     } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Calendar sync failed', undefined, 5000)
+      const msg = err instanceof Error ? err.message : 'Calendar sync failed'
+      setSyncErrors([{ accountId: 'sync', accountName: 'Calendar', source: 'caldav', error: msg }])
+      setSyncBannerDismissed(false)
+      showToast(msg, undefined, 5000)
     } finally {
       setSyncing(false)
     }
   }
+
+  const displayedSyncErrors = useMemo(() => {
+    if (syncErrors.length > 0) return syncErrors
+    return accounts
+      .filter((a) => a.isEnabled && a.calendarEnabled && !a.isDemo && a.calendarSyncError)
+      .map((a) => ({
+        accountId: a.id,
+        accountName: a.name || a.email,
+        source: (a.provider === 'gmail' ? 'google' : a.provider === 'outlook-local' ? 'outlook-local' : 'caldav') as CalendarSyncError['source'],
+        error: a.calendarSyncError!
+      }))
+  }, [syncErrors, accounts])
 
   const handleSaveEditor = useCallback(
     async (data: EventEditorSubmitData): Promise<{ ok: boolean; error?: string }> => {
@@ -1068,6 +1104,42 @@ export const CalendarView: React.FC = () => {
             </button>
           </div>
         </header>
+
+        {displayedSyncErrors.length > 0 && !syncBannerDismissed && (
+          <div
+            role="alert"
+            className="flex shrink-0 items-start justify-between gap-3 border-b px-5 py-2 text-[12px]"
+            style={{
+              background: 'color-mix(in srgb, var(--danger) 10%, var(--bg-main))',
+              borderColor: 'color-mix(in srgb, var(--danger) 28%, var(--border-subtle))',
+              color: 'var(--text-primary)'
+            }}
+          >
+            <div className="flex min-w-0 items-start gap-2">
+              <AlertCircle size={14} className="mt-0.5 shrink-0" style={{ color: 'var(--danger)' }} />
+              <div className="min-w-0 space-y-0.5">
+                {displayedSyncErrors.map((err, idx) => (
+                  <div key={`${err.accountId}-${err.source}-${idx}`} className="truncate" title={`${err.accountName}: ${err.error}`}>
+                    <span className="font-semibold" style={{ color: 'var(--danger)' }}>
+                      {err.accountName}:
+                    </span>{' '}
+                    <span>{err.error}</span>
+                  </div>
+                ))}
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setSyncBannerDismissed(true)}
+              className="shrink-0 rounded p-0.5 transition hover:bg-[var(--bg-hover)]"
+              style={{ color: 'var(--text-secondary)' }}
+              aria-label="Dismiss calendar sync error"
+              title="Dismiss"
+            >
+              <X size={14} />
+            </button>
+          </div>
+        )}
 
         {/* Main Split Container: Calendar Grid (Top) + Docked Event Details Pane (Bottom) */}
         <div ref={splitContainerRef} className="flex min-h-0 flex-1 flex-col overflow-hidden">

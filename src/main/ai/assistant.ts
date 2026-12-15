@@ -9,7 +9,7 @@ import type {
   AutopilotCondition,
   ThreadSummary
 } from '../../shared/types'
-import { completeAI, extractJsonBlock, fenceUntrusted } from './provider'
+import { completeAI, extractJsonBlock, fenceUntrusted, isAIUnconfigured } from './provider'
 import { parseNaturalLanguageSearch } from './nl-search'
 import { ruleActionsForThread } from './rules'
 
@@ -174,6 +174,17 @@ export async function askInboxAssistant(
   askedAbout?: { subject: string; text: string }
 ): Promise<AssistantResponse> {
   const settings = db.getSettings()
+  if (isAIUnconfigured(settings.ai)) {
+    return {
+      summary: '',
+      counts: { needsYou: 0, worthALook: 0, updates: 0 },
+      dateRange: '',
+      cards: [],
+      followUps: [],
+      providerLabel: 'Not configured',
+      unconfigured: true
+    }
+  }
   const nowDate = new Date()
   const now = nowDate.getTime()
 

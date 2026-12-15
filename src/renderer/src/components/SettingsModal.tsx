@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react'
-import { AlertCircle, Check, ChevronDown, ChevronRight, Copy, Download, Key, Keyboard, Layout, Mail, Moon, Palette, Plus, QrCode, RefreshCw, RotateCcw, Shield, Smartphone, Sparkles, Sun, Terminal, Trash2, Upload, X } from 'lucide-react'
+import { AlertCircle, Check, ChevronDown, ChevronRight, Copy, Download, ExternalLink, Key, Keyboard, Layout, Mail, Moon, Palette, Plus, QrCode, RefreshCw, RotateCcw, Shield, Smartphone, Sparkles, Sun, Terminal, Trash2, Upload, X } from 'lucide-react'
 import QRCode from 'qrcode'
 import { useAppStore } from '../store/useAppStore'
 import { AccountBadge, isCustomAccountIcon, resizeImageFileToIconDataUrl } from './AccountIcon'
@@ -17,6 +17,7 @@ import type {
   AccountSwitchBehavior,
   AIProviderType,
   AppSettings,
+  BackgroundAIProviderType,
   DecisionAISettings,
   DecisionProvider,
   DecisionProviderTestResult,
@@ -44,6 +45,7 @@ export const SettingsModal: React.FC = () => {
   const {
     settingsOpen,
     settingsInitialTab,
+    settingsInitialSection,
     closeSettings,
     settings,
     accounts,
@@ -63,7 +65,14 @@ export const SettingsModal: React.FC = () => {
 
   // Gmail OAuth
   const [connectingGmail, setConnectingGmail] = useState(false)
+  const [importingOAuthJson, setImportingOAuthJson] = useState(false)
   const [showOAuthFields, setShowOAuthFields] = useState(false)
+  const [showOAuthGuide, setShowOAuthGuide] = useState(true)
+  const [gmailSetupHint, setGmailSetupHint] = useState<string | null>(null)
+
+  const gmailSectionRef = useRef<HTMLDivElement>(null)
+  const outlookSectionRef = useRef<HTMLDivElement>(null)
+  const imapSectionRef = useRef<HTMLDivElement>(null)
 
   // Add IMAP form
   const [showImapForm, setShowImapForm] = useState(false)
@@ -288,7 +297,25 @@ export const SettingsModal: React.FC = () => {
     if (settingsOpen && !wasOpenRef.current) {
       setTab(settingsInitialTab)
       setDraft(settings ? JSON.parse(JSON.stringify(settings)) : null)
-      requestAnimationFrame(() => dialogRef.current?.focus())
+      setGmailSetupHint(null)
+      const hasOAuth = Boolean(
+        settings?.googleOAuthClientId &&
+          (settings.googleOAuthClientSecret || settings.hasGoogleOAuthClientSecret)
+      )
+      setShowOAuthGuide(!hasOAuth)
+      if (settingsInitialSection === 'imap') {
+        setShowImapForm(true)
+      }
+      requestAnimationFrame(() => {
+        dialogRef.current?.focus()
+        if (settingsInitialSection === 'gmail') {
+          gmailSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+        } else if (settingsInitialSection === 'imap') {
+          imapSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+        } else if (settingsInitialSection === 'outlook') {
+          outlookSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+        }
+      })
       void runLocalAIDetection(
         settings
           ? {
@@ -301,7 +328,7 @@ export const SettingsModal: React.FC = () => {
       void window.glassmail.getMcpConfig().then(setMcpConfigJson)
     }
     wasOpenRef.current = settingsOpen
-  }, [settingsOpen, settingsInitialTab, settings, runLocalAIDetection])
+  }, [settingsOpen, settingsInitialTab, settingsInitialSection, settings, runLocalAIDetection])
 
   useEffect(() => {
     if (settingsOpen && settings) {
@@ -316,7 +343,59 @@ export const SettingsModal: React.FC = () => {
     await saveSettings(next)
   }
 
+  const handleImportOAuthJson = async () => {
+    if (importingOAuthJson) return
+    setImportingOAuthJson(true)
+    try {
+      const res = await window.glassmail.importGoogleOAuthJson()
+      if (res.cancelled) return
+      if (res.ok && res.clientId) {
+        setDraft((prev) =>
+          prev
+            ? {
+                ...prev,
+                googleOAuthClientId: res.clientId,
+                googleOAuthClientSecret: '',
+                hasGoogleOAuthClientSecret: true
+              }
+            : prev
+        )
+        setGmailSetupHint(null)
+        setShowOAuthFields(false)
+        setShowOAuthGuide(false)
+        await refreshAll()
+        showToast('Imported Google OAuth credentials — ready to sign in')
+      } else {
+        showToast(res.error || 'Could not import Google OAuth JSON')
+      }
+    } finally {
+      setImportingOAuthJson(false)
+    }
+  }
+
+  const openGmailImapFallback = () => {
+    const gmailPreset = MAIL_PROVIDER_PRESETS.find((p) => p.id === 'gmail-imap')
+    if (gmailPreset) {
+      applyImapPreset(gmailPreset)
+    } else {
+      setShowImapForm(true)
+    }
+    requestAnimationFrame(() => {
+      imapSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+    })
+  }
+
   const handleConnectGmail = async () => {
+    const hasClientId = Boolean(draft.googleOAuthClientId?.trim())
+    const hasClientSecret = Boolean(draft.googleOAuthClientSecret?.trim() || draft.hasGoogleOAuthClientSecret)
+    if (!hasClientId || !hasClientSecret) {
+      setShowOAuthGuide(true)
+      setGmailSetupHint(
+        'EveryBox does not bundle shared Google OAuth keys. Import a free Google Desktop OAuth JSON file above, enter your credentials manually, or use Gmail IMAP & App Password for faster setup.'
+      )
+      return
+    }
+    setGmailSetupHint(null)
     await saveSettings(draft)
     setConnectingGmail(true)
     try {
@@ -554,6 +633,15 @@ export const SettingsModal: React.FC = () => {
                                 Sync error: {a.syncError}
                               </div>
                             )}
+                            {a.calendarSyncError && (
+                              <div
+                                className="mt-0.5 max-w-[360px] truncate text-[11px]"
+                                style={{ color: 'var(--danger)' }}
+                                title={a.calendarSyncError}
+                              >
+                                Calendar sync error: {a.calendarSyncError}
+                              </div>
+                            )}
                           </div>
                         </div>
                         <div className="flex items-center gap-1.5">
@@ -711,84 +799,247 @@ export const SettingsModal: React.FC = () => {
                 )}
 
                 {/* Connect Gmail (OAuth2 - Free) */}
-                <div
-                  className="space-y-3 rounded-xl border p-4"
-                  style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
-                >
-                  <div className="flex items-center justify-between gap-3">
-                    <div>
-                      <h4 className="text-[13.5px] font-semibold">Connect Gmail + Google Calendar</h4>
-                      <p className="text-[12px]" style={{ color: 'var(--text-muted)' }}>
-                        One sign-in links both Gmail and two-way Google Calendar. Repeat for each Gmail account.
-                      </p>
+                <div ref={gmailSectionRef} className="space-y-2.5">
+                  <div
+                    className="space-y-4 rounded-xl border p-5"
+                    style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
+                  >
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="flex items-start gap-3">
+                        <div
+                          className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border"
+                          style={{
+                            background: 'var(--bg-main)',
+                            borderColor: 'var(--border-subtle)',
+                            color: 'var(--accent)'
+                          }}
+                        >
+                          <Mail size={18} />
+                        </div>
+                        <div>
+                          <h4 className="text-[14px] font-semibold">Connect Gmail + Google Calendar</h4>
+                          <p className="mt-0.5 text-[12px]" style={{ color: 'var(--text-muted)' }}>
+                            Two-way sync for messages, labels, and calendar events. Because EveryBox is a local desktop app without a cloud relay, Gmail OAuth uses your own free Google Desktop client credentials.
+                          </p>
+                        </div>
+                      </div>
+                      {draft.googleOAuthClientId && (draft.googleOAuthClientSecret || draft.hasGoogleOAuthClientSecret) && (
+                        <button
+                          type="button"
+                          onClick={() => setShowOAuthFields((v) => !v)}
+                          className="shrink-0 text-[11.5px] hover:underline"
+                          style={{ color: 'var(--text-muted)' }}
+                        >
+                          {showOAuthFields ? 'Hide fields' : 'Edit credentials'}
+                        </button>
+                      )}
                     </div>
-                    {draft.googleOAuthClientId && (draft.googleOAuthClientSecret || draft.hasGoogleOAuthClientSecret) && (
+
+                    {/* Primary & Secondary Actions */}
+                    <div className="flex flex-wrap items-center gap-2.5">
                       <button
                         type="button"
-                        onClick={() => setShowOAuthFields((v) => !v)}
-                        className="shrink-0 text-[11.5px] hover:underline"
-                        style={{ color: 'var(--text-muted)' }}
+                        onClick={() => void handleConnectGmail()}
+                        disabled={connectingGmail}
+                        className="inline-flex items-center gap-2 rounded-lg px-4 py-2 text-[12.5px] font-semibold text-white transition hover:opacity-90 disabled:opacity-50"
+                        style={{ background: 'var(--accent-btn)' }}
                       >
-                        {showOAuthFields ? 'Hide OAuth client' : 'Change OAuth client'}
+                        <Plus size={14} /> {connectingGmail ? 'Waiting for Google sign-in…' : 'Sign in with Google'}
                       </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleImportOAuthJson()}
+                        disabled={importingOAuthJson}
+                        className="inline-flex items-center gap-2 rounded-lg border px-3.5 py-2 text-[12.5px] font-medium transition hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                        style={{ borderColor: 'var(--border-strong)', color: 'var(--text-primary)' }}
+                      >
+                        <Upload size={14} /> {importingOAuthJson ? 'Importing…' : 'Import OAuth JSON'}
+                      </button>
+                      {draft.googleOAuthClientId && (draft.googleOAuthClientSecret || draft.hasGoogleOAuthClientSecret) ? (
+                        <span className="inline-flex items-center gap-1.5 text-[11.5px] font-medium" style={{ color: 'var(--success)' }}>
+                          <Check size={13} /> OAuth ready
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setShowOAuthFields((v) => !v)}
+                          className="text-[11.5px] hover:underline"
+                          style={{ color: 'var(--text-muted)' }}
+                        >
+                          {showOAuthFields ? 'Hide manual fields' : 'Enter manually'}
+                        </button>
+                      )}
+                    </div>
+
+                    {gmailSetupHint && (
+                      <div
+                        className="rounded-lg border px-3.5 py-2.5 text-[12px] leading-relaxed"
+                        style={{
+                          background: 'var(--bg-main)',
+                          borderColor: 'var(--accent)',
+                          color: 'var(--text-secondary)'
+                        }}
+                      >
+                        <p>{gmailSetupHint}</p>
+                        <button
+                          type="button"
+                          onClick={openGmailImapFallback}
+                          className="mt-1.5 text-[12px] font-semibold hover:underline"
+                          style={{ color: 'var(--accent-text)' }}
+                        >
+                          Use Gmail IMAP &amp; App Password instead →
+                        </button>
+                      </div>
+                    )}
+
+                    {/* Collapsible 3-Step Guide */}
+                    <div
+                      className="rounded-lg border p-3.5"
+                      style={{ background: 'var(--bg-main)', borderColor: 'var(--border-subtle)' }}
+                    >
+                      <button
+                        type="button"
+                        aria-expanded={showOAuthGuide}
+                        onClick={() => setShowOAuthGuide((v) => !v)}
+                        className="flex w-full items-center justify-between gap-2 text-left text-[12.5px] font-medium transition hover:opacity-90"
+                        style={{ color: 'var(--text-primary)' }}
+                      >
+                        <span>How to create free Google OAuth credentials (3 steps)</span>
+                        {showOAuthGuide ? (
+                          <ChevronDown size={15} style={{ color: 'var(--text-muted)' }} />
+                        ) : (
+                          <ChevronRight size={15} style={{ color: 'var(--text-muted)' }} />
+                        )}
+                      </button>
+
+                      {showOAuthGuide && (
+                        <div
+                          className="mt-3 space-y-2.5 border-t pt-3 text-[12px]"
+                          style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
+                        >
+                          <div className="flex items-start gap-2.5">
+                            <span
+                              className="mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-full border text-[10.5px] font-semibold"
+                              style={{
+                                background: 'var(--bg-elevated)',
+                                borderColor: 'var(--border-strong)',
+                                color: 'var(--text-primary)'
+                              }}
+                            >
+                              1
+                            </span>
+                            <span>
+                              Create a new project in Google Cloud Console and enable the <strong>Gmail API</strong> and{' '}
+                              <strong>Google Calendar API</strong>.
+                            </span>
+                          </div>
+                          <div className="flex items-start gap-2.5">
+                            <span
+                              className="mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-full border text-[10.5px] font-semibold"
+                              style={{
+                                background: 'var(--bg-elevated)',
+                                borderColor: 'var(--border-strong)',
+                                color: 'var(--text-primary)'
+                              }}
+                            >
+                              2
+                            </span>
+                            <span>
+                              Configure the OAuth consent screen as <strong>External</strong> and add your email address as a test user.
+                            </span>
+                          </div>
+                          <div className="flex items-start gap-2.5">
+                            <span
+                              className="mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-full border text-[10.5px] font-semibold"
+                              style={{
+                                background: 'var(--bg-elevated)',
+                                borderColor: 'var(--border-strong)',
+                                color: 'var(--text-primary)'
+                              }}
+                            >
+                              3
+                            </span>
+                            <span>
+                              Create a <strong>Desktop App</strong> OAuth Client ID, download the JSON file, and click{' '}
+                              <strong>Import OAuth JSON</strong> above.
+                            </span>
+                          </div>
+                          <div className="pt-1">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void window.glassmail.openExternal('https://console.cloud.google.com/apis/credentials')
+                              }
+                              className="inline-flex items-center gap-1.5 text-[12px] font-semibold hover:underline"
+                              style={{ color: 'var(--accent-text)' }}
+                            >
+                              <span>Open Google Cloud Console</span>
+                              <ExternalLink size={13} />
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+
+                    {showOAuthFields && (
+                      <div className="grid grid-cols-2 gap-2.5 pt-1">
+                        <label className="flex flex-col gap-1">
+                          <span className="text-[11px] font-medium" style={{ color: 'var(--text-secondary)' }}>
+                            Google OAuth Client ID
+                          </span>
+                          <input
+                            placeholder="Enter Client ID"
+                            value={draft.googleOAuthClientId || ''}
+                            onChange={(e) => setDraft({ ...draft, googleOAuthClientId: e.target.value })}
+                            onBlur={() => void saveSettings(draft)}
+                            className="rounded-lg border bg-transparent px-3 py-2 text-[12.5px] outline-none placeholder:text-[var(--text-muted)]"
+                            style={{ borderColor: 'var(--border-strong)' }}
+                          />
+                        </label>
+                        <label className="flex flex-col gap-1">
+                          <span className="text-[11px] font-medium" style={{ color: 'var(--text-secondary)' }}>
+                            Google OAuth Client Secret
+                          </span>
+                          <input
+                            type="password"
+                            placeholder={
+                              draft.hasGoogleOAuthClientSecret
+                                ? 'Stored securely (enter new secret to replace)'
+                                : 'Enter Client Secret'
+                            }
+                            value={draft.googleOAuthClientSecret || ''}
+                            onChange={(e) => setDraft({ ...draft, googleOAuthClientSecret: e.target.value })}
+                            onBlur={() => void saveSettings(draft)}
+                            className="rounded-lg border bg-transparent px-3 py-2 text-[12.5px] outline-none placeholder:text-[var(--text-muted)]"
+                            style={{ borderColor: 'var(--border-strong)' }}
+                          />
+                        </label>
+                      </div>
                     )}
                   </div>
 
-                  {(!draft.googleOAuthClientId || !(draft.googleOAuthClientSecret || draft.hasGoogleOAuthClientSecret) || showOAuthFields) && (
-                    <div className="grid grid-cols-2 gap-2.5">
-                      <label className="flex flex-col gap-1">
-                        <span className="text-[11px] font-medium" style={{ color: 'var(--text-secondary)' }}>
-                          Google OAuth Client ID
-                        </span>
-                        <input
-                          placeholder="Enter Client ID"
-                          value={draft.googleOAuthClientId || ''}
-                          onChange={(e) => setDraft({ ...draft, googleOAuthClientId: e.target.value })}
-                          onBlur={() => void saveSettings(draft)}
-                          className="rounded-lg border bg-transparent px-3 py-2 text-[12.5px] outline-none placeholder:text-[var(--text-muted)]"
-                          style={{ borderColor: 'var(--border-strong)' }}
-                        />
-                      </label>
-                      <label className="flex flex-col gap-1">
-                        <span className="text-[11px] font-medium" style={{ color: 'var(--text-secondary)' }}>
-                          Google OAuth Client Secret
-                        </span>
-                        <input
-                          type="password"
-                          placeholder={
-                            draft.hasGoogleOAuthClientSecret
-                              ? 'Stored securely (enter new secret to replace)'
-                              : 'Enter Client Secret'
-                          }
-                          value={draft.googleOAuthClientSecret || ''}
-                          onChange={(e) => setDraft({ ...draft, googleOAuthClientSecret: e.target.value })}
-                          onBlur={() => void saveSettings(draft)}
-                          className="rounded-lg border bg-transparent px-3 py-2 text-[12.5px] outline-none placeholder:text-[var(--text-muted)]"
-                          style={{ borderColor: 'var(--border-strong)' }}
-                        />
-                      </label>
-                    </div>
-                  )}
-
-                  <div className="flex items-center gap-3">
+                  {/* Quiet Secondary Option: Gmail IMAP & App Password */}
+                  <div
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-xl border px-4 py-2.5"
+                    style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
+                  >
+                    <span className="text-[12px]" style={{ color: 'var(--text-secondary)' }}>
+                      Prefer faster setup? Connect Gmail via IMAP &amp; App Password
+                    </span>
                     <button
-                      onClick={() => void handleConnectGmail()}
-                      disabled={connectingGmail}
-                      className="inline-flex items-center gap-2 rounded-lg px-4 py-2 text-[12.5px] font-semibold text-white transition hover:opacity-90 disabled:opacity-50"
-                      style={{ background: 'var(--accent-btn)' }}
+                      type="button"
+                      onClick={openGmailImapFallback}
+                      className="text-[12px] font-semibold hover:underline"
+                      style={{ color: 'var(--accent-text)' }}
                     >
-                      <Plus size={14} /> {connectingGmail ? 'Waiting for Google sign-in…' : 'Sign in with Google'}
+                      Configure IMAP
                     </button>
-                    {draft.googleOAuthClientId && (draft.googleOAuthClientSecret || draft.hasGoogleOAuthClientSecret) && (
-                      <span className="inline-flex items-center gap-1.5 text-[11.5px]" style={{ color: 'var(--success)' }}>
-                        <Check size={13} /> OAuth ready
-                      </span>
-                    )}
                   </div>
                 </div>
 
                 {/* Connect Microsoft 365 / Exchange via Classic Outlook Desktop */}
                 <div
+                  ref={outlookSectionRef}
                   className="space-y-3 rounded-xl border p-4"
                   style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
                 >
@@ -918,6 +1169,7 @@ export const SettingsModal: React.FC = () => {
 
                 {/* Connect IMAP / SMTP Account with 1-Click Provider Presets */}
                 <div
+                  ref={imapSectionRef}
                   className="space-y-3 rounded-xl border p-4"
                   style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
                 >
@@ -1264,6 +1516,26 @@ export const SettingsModal: React.FC = () => {
                       {scanningAI ? 'Scanning…' : 'Refresh'}
                     </button>
                   </div>
+
+                  {/* Calm notice when AI is not configured yet */}
+                  {draft.ai.provider === 'unconfigured' && (
+                    <div
+                      className="flex items-start gap-2.5 rounded-xl border px-3.5 py-2.5 text-[12px]"
+                      style={{
+                        background: 'var(--bg-elevated)',
+                        borderColor: 'var(--border-strong)',
+                        color: 'var(--text-secondary)'
+                      }}
+                    >
+                      <Sparkles size={15} className="mt-0.5 shrink-0" style={{ color: 'var(--accent)' }} />
+                      <div>
+                        <span className="font-semibold" style={{ color: 'var(--text-primary)' }}>
+                          Private AI is not set up yet.
+                        </span>{' '}
+                        Select a running local engine or enter an API key below. Core mail and calendar workflows stay 100% functional without AI.
+                      </div>
+                    </div>
+                  )}
 
                   {/* Warning if previously saved provider is currently unavailable */}
                   {activeProviderUnavailable && activeLocalEntry && (
@@ -1808,6 +2080,95 @@ export const SettingsModal: React.FC = () => {
                     )
                   })()}
 
+                  {/* Background / Failover AI Provider Card */}
+                  {(() => {
+                    const bgProvider = draft.ai.backgroundProvider || ''
+                    const mainIsAgentCli =
+                      draft.ai.provider === 'codex-cli' || draft.ai.provider === 'antigravity-cli'
+                    const bgProviderLabels: Record<BackgroundAIProviderType, string> = {
+                      'local-openai': 'Local OpenAI-compatible Server',
+                      ollama: 'Ollama (Local)',
+                      lmstudio: 'LM Studio (Local)',
+                      'claude-cli': 'Claude CLI (Subscription)',
+                      anthropic: 'Anthropic API',
+                      gemini: 'Google Gemini API',
+                      openai: 'OpenAI API',
+                      grok: 'Grok (xAI API)'
+                    }
+                    const bgOptions: { id: BackgroundAIProviderType; label: string }[] = [
+                      { id: 'local-openai', label: bgProviderLabels['local-openai'] },
+                      { id: 'ollama', label: bgProviderLabels.ollama },
+                      { id: 'lmstudio', label: bgProviderLabels.lmstudio },
+                      { id: 'claude-cli', label: bgProviderLabels['claude-cli'] },
+                      { id: 'anthropic', label: bgProviderLabels.anthropic },
+                      { id: 'gemini', label: bgProviderLabels.gemini },
+                      { id: 'openai', label: bgProviderLabels.openai },
+                      { id: 'grok', label: bgProviderLabels.grok }
+                    ]
+
+                    return (
+                      <div
+                        className="space-y-3 rounded-xl border p-4"
+                        style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
+                      >
+                        <div>
+                          <div className="flex items-center gap-2">
+                            <Shield size={14} style={{ color: 'var(--accent-text)' }} />
+                            <h4 className="text-[13.5px] font-semibold">Background &amp; Failover AI Provider</h4>
+                          </div>
+                          <p className="mt-0.5 text-[12px]" style={{ color: 'var(--text-muted)' }}>
+                            Optional non-agent provider used for unattended triage, semantic rules, and pre-drafts when your main provider is an agent CLI or hits transient outages. Interactive summaries and drafts keep using your main provider.
+                          </p>
+                        </div>
+
+                        <div className="space-y-1.5">
+                          <label
+                            htmlFor="background-ai-provider-select"
+                            className="block text-[12px] font-medium"
+                            style={{ color: 'var(--text-secondary)' }}
+                          >
+                            Background Provider (Opt-in)
+                          </label>
+                          <select
+                            id="background-ai-provider-select"
+                            value={bgProvider}
+                            onChange={(e) => {
+                              const val = e.target.value as BackgroundAIProviderType | ''
+                              void updateAndSave({
+                                ...draft,
+                                ai: {
+                                  ...draft.ai,
+                                  backgroundProvider: val || undefined
+                                }
+                              })
+                            }}
+                            className="w-full rounded-lg border px-3 py-2 text-[12.5px] outline-none"
+                            style={{ background: 'var(--bg-main)', borderColor: 'var(--border-strong)' }}
+                          >
+                            <option value="">None (use main provider only)</option>
+                            {bgOptions.map((opt) => (
+                              <option key={opt.id} value={opt.id}>
+                                {opt.label}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+
+                        <p className="text-[11.5px]" style={{ color: 'var(--text-secondary)' }}>
+                          {!bgProvider
+                            ? mainIsAgentCli
+                              ? 'Codex CLI and Antigravity CLI never run unattended on incoming mail. Pick a local or cloud provider above to enable background triage, AI rules, and pre-drafts.'
+                              : 'No background failover is set. Saved API keys for other cloud services are never used automatically without your explicit choice here.'
+                            : bgProvider === 'local-openai' || bgProvider === 'ollama' || bgProvider === 'lmstudio'
+                              ? `Background workflows route to ${bgProviderLabels[bgProvider]} and stay on this computer.`
+                              : bgProvider === 'claude-cli'
+                                ? 'Background workflows route to Claude CLI (tools disabled) using your subscription.'
+                                : `Background workflows explicitly fail over to ${bgProviderLabels[bgProvider]}. Make sure its API key is saved above.`}
+                        </p>
+                      </div>
+                    )
+                  })()}
+
                   {/* Fast Sorter (Decision AI) Card */}
                   {(() => {
                     const decision: DecisionAISettings = draft.ai.decision || {
@@ -1938,8 +2299,24 @@ export const SettingsModal: React.FC = () => {
                                 if (p === 'gemini-decisions') return 'Each new email is sent to Google (Gemini) servers for triage.'
                                 if (p === 'openai-decisions') return 'Each new email is sent to OpenAI servers for triage.'
                                 const main = draft.ai.provider
-                                if (main === 'claude-cli' || main === 'codex-cli' || main === 'antigravity-cli') {
-                                  return 'Background triage does not run while an agent CLI is the main AI provider.'
+                                const bg = draft.ai.backgroundProvider
+                                if (main === 'unconfigured') {
+                                  return 'Background triage is paused until an AI provider is configured above.'
+                                }
+                                if (main === 'codex-cli' || main === 'antigravity-cli') {
+                                  if (bg) {
+                                    if (bg === 'local-openai' || bg === 'ollama' || bg === 'lmstudio') {
+                                      return 'New email is triaged by your configured local background provider and stays on this computer.'
+                                    }
+                                    if (bg === 'claude-cli') {
+                                      return 'New email is triaged by your configured Claude CLI background provider.'
+                                    }
+                                    return `New email is triaged by your configured background provider (${{ anthropic: 'Anthropic', gemini: 'Google (Gemini)', openai: 'OpenAI', grok: 'xAI (Grok)' }[bg]}).`
+                                  }
+                                  return 'Background triage does not run while an agent CLI is the main AI provider unless you pick a Background Provider above.'
+                                }
+                                if (main === 'claude-cli') {
+                                  return 'New email is triaged by Claude CLI (tools disabled) using your subscription.'
                                 }
                                 if (main === 'local-openai' || main === 'ollama' || main === 'lmstudio') {
                                   return 'New email is triaged by your main AI provider, the local server set above, and stays on this computer.'

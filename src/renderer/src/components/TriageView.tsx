@@ -4,6 +4,7 @@ import { useAppStore } from '../store/useAppStore'
 import { EmailHtmlBody } from './EmailHtmlBody'
 import { plainTextToSafeHtml } from '../utils/sanitizeHtml'
 import { AIDraftCard } from './AIDraftCard'
+import { AISetupCard, isRendererAIUnconfigured } from './AISetupCard'
 import { buildReplyComposerState } from '../utils/replyHelper'
 import type { ThreadAIBundle, ThreadDetail, ThreadPreDraft } from '../../../shared/types'
 
@@ -74,6 +75,9 @@ export const TriageView: React.FC = () => {
   const [reclassifying, setReclassifying] = useState(false)
   const [addingImplicitEvent, setAddingImplicitEvent] = useState(false)
   const [addedImplicitThreadIds, setAddedImplicitThreadIds] = useState<Record<string, boolean>>({})
+  const [showAiSetupCard, setShowAiSetupCard] = useState(false)
+
+  const aiUnconfigured = isRendererAIUnconfigured(settings?.ai)
 
   const currentSummary = threads[index]
   const aiMeta = currentSummary ? threadAiMeta[currentSummary.id] : undefined
@@ -92,6 +96,7 @@ export const TriageView: React.FC = () => {
     setLocalPreDraft(null)
     setReclassifying(false)
     setAddingImplicitEvent(false)
+    setShowAiSetupCard(false)
     if (!currentSummary) {
       setDetail(null)
       return
@@ -101,6 +106,10 @@ export const TriageView: React.FC = () => {
 
   const generateAIDraft = async (voiceProfileId?: string) => {
     if (!detail) return
+    if (aiUnconfigured) {
+      setShowAiSetupCard(true)
+      return
+    }
     const threadId = detail.id
     setDraftingThreadId(threadId)
     try {
@@ -298,8 +307,18 @@ export const TriageView: React.FC = () => {
               </div>
             )}
 
-            {/* Cached 1-Line Summary Gist */}
-            {aiMeta?.summary?.gist && (
+            {/* Cached 1-Line Summary Gist or AI Setup Card */}
+            {(showAiSetupCard || aiMeta?.summary?.unconfigured) && aiUnconfigured && (
+              <div className="mt-3">
+                <AISetupCard
+                  compact
+                  onConfigured={() => {
+                    setShowAiSetupCard(false)
+                  }}
+                />
+              </div>
+            )}
+            {aiMeta?.summary?.gist && !aiMeta.summary.unconfigured && (
               <div
                 className="mt-3 flex items-start gap-2 rounded-xl border px-3.5 py-2.5 text-[12.5px]"
                 style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}

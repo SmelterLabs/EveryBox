@@ -136,7 +136,8 @@ export function ingestIcsText(
   calendarName: string,
   source: 'caldav' | 'ics' | 'local',
   readOnly: boolean,
-  db: GlassmailDB
+  db: GlassmailDB,
+  caldavMeta?: { objectUrl?: string; etag?: string }
 ): number {
   if (!icsText || icsText.length > MAX_ICS_BYTES) return 0
   let count = 0
@@ -213,7 +214,9 @@ export function ingestIcsText(
                 attachments: details.attachments,
                 status: details.status,
                 source,
-                readOnly
+                readOnly,
+                caldavObjectUrl: caldavMeta?.objectUrl,
+                caldavEtag: caldavMeta?.etag
               })
               count += 1
               storedChars += rowChars
@@ -245,7 +248,9 @@ export function ingestIcsText(
             attachments: details.attachments,
             status: details.status,
             source,
-            readOnly
+            readOnly,
+            caldavObjectUrl: caldavMeta?.objectUrl,
+            caldavEtag: caldavMeta?.etag
           })
           count += 1
           storedChars += rowChars
@@ -349,36 +354,56 @@ export async function syncImapAccountCalendars(
   account: Account,
   secrets: SecretStore,
   db: GlassmailDB
-): Promise<{ synced: number }> {
+): Promise<{ synced: number; errors: Array<{ source: 'caldav' | 'ics'; error: string }> }> {
   let synced = 0
+  const errors: Array<{ source: 'caldav' | 'ics'; error: string; rawError?: unknown }> = []
 
   // 1. Optional Two-Way CalDAV (require HTTPS unless loopback)
-  const client = await openCalDavClient(account, secrets)
-  if (client) {
-    const calendars = await client.fetchCalendars()
-    const timeRange = {
-      start: new Date(Date.now() - 30 * 24 * 3600 * 1000).toISOString(),
-      end: new Date(Date.now() + 90 * 24 * 3600 * 1000).toISOString()
-    }
-    for (const cal of calendars) {
-      const calUrl = cal.url
-      if (!calUrl) continue
-      const objects = await client.fetchCalendarObjects({ calendar: cal, timeRange })
-      // The server's answer for the range replaces what is stored for it (older rows are kept)
-      db.replaceCalendarEvents(account.id, calUrl, Date.parse(timeRange.start), () => {
-        for (const obj of objects) {
-          if (typeof obj.data === 'string') {
-            synced += ingestIcsText(
-              obj.data,
-              account,
-              calUrl,
-              String(cal.displayName || 'CalDAV'),
-              'caldav',
-              false,
-              db
-            )
-          }
+  if (account.caldavUrl) {
+    try {
+      const client = await openCalDavClient(account, secrets)
+      if (!client) {
+        errors.push({
+          source: 'caldav',
+          error: 'CalDAV credentials missing or server URL is not allowed.'
+        })
+      } else {
+        const calendars = await client.fetchCalendars()
+        const timeRange = {
+          start: new Date(Date.now() - 30 * 24 * 3600 * 1000).toISOString(),
+          end: new Date(Date.now() + 90 * 24 * 3600 * 1000).toISOString()
         }
+        for (const cal of calendars) {
+          const calUrl = cal.url
+          if (!calUrl) continue
+          const objects = await client.fetchCalendarObjects({ calendar: cal, timeRange })
+          // The server's answer for the range replaces what is stored for it (older rows are kept)
+          db.replaceCalendarEvents(account.id, calUrl, Date.parse(timeRange.start), () => {
+            for (const obj of objects) {
+              if (typeof obj.data === 'string') {
+                synced += ingestIcsText(
+                  obj.data,
+                  account,
+                  calUrl,
+                  String(cal.displayName || 'CalDAV'),
+                  'caldav',
+                  false,
+                  db,
+                  {
+                    objectUrl: obj.url ? String(obj.url) : undefined,
+                    etag: obj.etag ? String(obj.etag) : undefined
+                  }
+                )
+              }
+            }
+          })
+        }
+      }
+    } catch (err) {
+      errors.push({
+        source: 'caldav',
+        error: err instanceof Error ? err.message : String(err),
+        rawError: err
       })
     }
   }
@@ -386,61 +411,96 @@ export async function syncImapAccountCalendars(
   // 2. Optional Read-Only ICS Feed URL: https only (webcal means https), never a literal private,
   // loopback, link-local or metadata address. Names that resolve to private addresses are not checked.
   if (account.icsFeedUrl) {
-    const isPublicHttps = (url: URL): boolean => {
-      if (url.protocol !== 'https:') return false
-      const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, '')
-      if (host === 'localhost' || host.endsWith('.localhost') || host === 'metadata.google.internal') return false
-      // An IPv4-mapped IPv6 address (::ffff:7f00:1) is judged by the IPv4 address it carries
-      const mapped = host.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/)
-      const ipv4 = mapped
-        ? [mapped[1], mapped[2]].flatMap((group) => [parseInt(group, 16) >> 8, parseInt(group, 16) & 255])
-        : /^\d+\.\d+\.\d+\.\d+$/.test(host)
-          ? host.split('.').map(Number)
-          : null
-      if (ipv4) {
-        const [a, b] = ipv4
-        return !(
-          a === 0 ||
-          a === 10 ||
-          a === 127 ||
-          (a === 100 && b >= 64 && b <= 127) ||
-          (a === 169 && b === 254) ||
-          (a === 172 && b >= 16 && b <= 31) ||
-          (a === 192 && b === 168)
-        )
+    try {
+      const isPublicHttps = (url: URL): boolean => {
+        if (url.protocol !== 'https:') return false
+        const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, '')
+        if (host === 'localhost' || host.endsWith('.localhost') || host === 'metadata.google.internal') return false
+        // An IPv4-mapped IPv6 address (::ffff:7f00:1) is judged by the IPv4 address it carries
+        const mapped = host.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/)
+        const ipv4 = mapped
+          ? [mapped[1], mapped[2]].flatMap((group) => [parseInt(group, 16) >> 8, parseInt(group, 16) & 255])
+          : /^\d+\.\d+\.\d+\.\d+$/.test(host)
+            ? host.split('.').map(Number)
+            : null
+        if (ipv4) {
+          const [a, b] = ipv4
+          return !(
+            a === 0 ||
+            a === 10 ||
+            a === 127 ||
+            (a === 100 && b >= 64 && b <= 127) ||
+            (a === 169 && b === 254) ||
+            (a === 172 && b >= 16 && b <= 31) ||
+            (a === 192 && b === 168)
+          )
+        }
+        if (host.includes(':')) return !(host === '::' || host === '::1' || /^f[cd]/.test(host) || /^fe[89ab]/.test(host))
+        return true
       }
-      if (host.includes(':')) return !(host === '::' || host === '::1' || /^f[cd]/.test(host) || /^fe[89ab]/.test(host))
-      return true
-    }
-    const feedUrl = account.icsFeedUrl.trim().replace(/^webcal:/i, 'https:')
-    const res = await fetchChecked(feedUrl, { signal: AbortSignal.timeout(ICS_FETCH_TIMEOUT_MS) }, isPublicHttps)
-    if (res.ok && res.body) {
-      // Read as a stream and stop at the cap: a missing or false Content-Length cannot get past it
-      const reader = res.body.getReader()
-      const chunks: Uint8Array[] = []
-      let size = 0
-      for (let part = await reader.read(); !part.done; part = await reader.read()) {
-        size += part.value.byteLength
+      const feedUrl = account.icsFeedUrl.trim().replace(/^webcal:/i, 'https:')
+      const res = await fetchChecked(feedUrl, { signal: AbortSignal.timeout(ICS_FETCH_TIMEOUT_MS) }, isPublicHttps)
+      if (!res.ok) {
+        errors.push({
+          source: 'ics',
+          error: `ICS feed request failed (HTTP ${res.status})`
+        })
+      } else if (!res.body) {
+        errors.push({
+          source: 'ics',
+          error: 'ICS feed returned an empty response.'
+        })
+      } else {
+        // Read as a stream and stop at the cap: a missing or false Content-Length cannot get past it
+        const reader = res.body.getReader()
+        const chunks: Uint8Array[] = []
+        let size = 0
+        for (let part = await reader.read(); !part.done; part = await reader.read()) {
+          size += part.value.byteLength
+          if (size > MAX_ICS_BYTES) {
+            await reader.cancel()
+            break
+          }
+          chunks.push(part.value)
+        }
         if (size > MAX_ICS_BYTES) {
-          await reader.cancel()
-          break
-        }
-        chunks.push(part.value)
-      }
-      if (size <= MAX_ICS_BYTES) {
-        const text = Buffer.concat(chunks).toString('utf8')
-        // The feed is the whole calendar, so each fetch replaces every stored row of it. An answer
-        // that is not a calendar at all (a sign-in page on hotel Wi-Fi) leaves the stored copy alone.
-        if (/^\s*BEGIN:VCALENDAR/i.test(text.slice(0, 1024))) {
-          db.replaceCalendarEvents(account.id, 'ics-feed', 0, () => {
-            synced += ingestIcsText(text, account, 'ics-feed', `${account.name} Feed`, 'ics', true, db)
+          errors.push({
+            source: 'ics',
+            error: 'ICS feed exceeds the 5 MB size limit.'
           })
+        } else {
+          const text = Buffer.concat(chunks).toString('utf8')
+          // The feed is the whole calendar, so each fetch replaces every stored row of it. An answer
+          // that is not a calendar at all (a sign-in page on hotel Wi-Fi) leaves the stored copy alone.
+          if (/^\s*BEGIN:VCALENDAR/i.test(text.slice(0, 1024))) {
+            db.replaceCalendarEvents(account.id, 'ics-feed', 0, () => {
+              synced += ingestIcsText(text, account, 'ics-feed', `${account.name} Feed`, 'ics', true, db)
+            })
+          } else {
+            errors.push({
+              source: 'ics',
+              error: 'ICS feed did not return a valid iCalendar file.'
+            })
+          }
         }
       }
+    } catch (err) {
+      errors.push({
+        source: 'ics',
+        error: err instanceof Error ? err.message : String(err),
+        rawError: err
+      })
     }
   }
 
-  return { synced }
+  if (synced === 0 && errors.length === 1 && errors[0].rawError instanceof Error) {
+    throw errors[0].rawError
+  }
+
+  return {
+    synced,
+    errors: errors.map(({ source, error }) => ({ source, error }))
+  }
 }
 
 function formatLocalIcsDate(ms: number): string {
@@ -524,22 +584,31 @@ export async function createCalDavEvent(
   secrets: SecretStore,
   payload: CreateCalendarEventPayload,
   db: GlassmailDB
-): Promise<{ ok: boolean; id?: string }> {
+): Promise<{ ok: boolean; id?: string; error?: string }> {
   const client = await openCalDavClient(account, secrets)
-  if (!client) return { ok: false }
+  if (!client) return { ok: false, error: 'CalDAV credentials or server URL missing.' }
 
   const calendars = await client.fetchCalendars()
   const target = calendars.find((c) => c.url === payload.calendarId) || calendars[0]
-  if (!target?.url) return { ok: false }
+  if (!target?.url) return { ok: false, error: 'No writable CalDAV calendar found.' }
 
   const uid = `everybox-${Date.now()}@local`
+  const filename = `${uid}.ics`
   const iCalString = buildCalDavVEventIcs(uid, payload)
 
-  await client.createCalendarObject({
+  const createRes = await client.createCalendarObject({
     calendar: target,
-    filename: `${uid}.ics`,
+    filename,
     iCalString
   })
+  if (createRes && !createRes.ok) {
+    return { ok: false, error: `CalDAV create failed (HTTP ${createRes.status})` }
+  }
+
+  const baseCollectionUrl = target.url.endsWith('/') ? target.url : `${target.url}/`
+  const caldavObjectUrl =
+    createRes?.url && createRes.url.trim() ? createRes.url.trim() : new URL(`./${filename}`, baseCollectionUrl).href
+  const caldavEtag = createRes?.headers?.get('etag') || undefined
 
   const id = `${account.id}|caldav|${target.url}|${uid}`
   const { description, descriptionHtml } = normalizeEventDescription(payload.description || '')
@@ -562,7 +631,9 @@ export async function createCalDavEvent(
     attendees: (payload.attendees || []).map((email) => ({ email })),
     status: 'confirmed',
     source: 'caldav',
-    readOnly: false
+    readOnly: false,
+    caldavObjectUrl,
+    caldavEtag
   })
   return { ok: true, id }
 }
@@ -602,19 +673,28 @@ export async function updateCalDavEvent(
   const objects = await client.fetchCalendarObjects({ calendar: target })
   const match = objects.find((obj) => matchesCalDavUid(obj, uid))
 
+  let caldavObjectUrl = existing.caldavObjectUrl
+  let caldavEtag = existing.caldavEtag
   if (match) {
-    await client.updateCalendarObject({
+    const updateRes = await client.updateCalendarObject({
       calendarObject: {
         ...match,
         data: iCalString
       }
     })
+    caldavObjectUrl = match.url || existing.caldavObjectUrl
+    caldavEtag = updateRes?.headers?.get?.('etag') || match.etag || existing.caldavEtag
   } else {
-    await client.createCalendarObject({
+    const filename = `${uid}.ics`
+    const createRes = await client.createCalendarObject({
       calendar: target,
-      filename: `${uid}.ics`,
+      filename,
       iCalString
     })
+    const baseCollectionUrl = target.url.endsWith('/') ? target.url : `${target.url}/`
+    caldavObjectUrl =
+      createRes?.url && createRes.url.trim() ? createRes.url.trim() : new URL(`./${filename}`, baseCollectionUrl).href
+    caldavEtag = createRes?.headers?.get?.('etag') || existing.caldavEtag
   }
 
   const { description, descriptionHtml } = normalizeEventDescription(payload.description || '')
@@ -639,7 +719,9 @@ export async function updateCalDavEvent(
     attachments: existing.attachments,
     status: existing.status,
     source: 'caldav',
-    readOnly: existing.readOnly
+    readOnly: existing.readOnly,
+    caldavObjectUrl,
+    caldavEtag
   })
   return { ok: true }
 }
@@ -647,16 +729,25 @@ export async function updateCalDavEvent(
 export async function deleteCalDavEvent(
   account: Account,
   secrets: SecretStore,
-  existing: CalendarEvent
+  event: CalendarEvent
 ): Promise<void> {
+  if (!event.caldavObjectUrl) {
+    throw new Error('Missing CalDAV object URL for this event. Sync calendars and try again.')
+  }
   const client = await openCalDavClient(account, secrets)
-  if (!client) return
-  const calendars = await client.fetchCalendars()
-  const target = calendars.find((c) => c.url === existing.calendarId) || calendars[0]
-  if (!target?.url) return
-  const objects = await client.fetchCalendarObjects({ calendar: target })
-  const match = objects.find((obj) => matchesCalDavUid(obj, existing.remoteId))
-  if (match) {
-    await client.deleteCalendarObject({ calendarObject: match })
+  if (!client) {
+    throw new Error('CalDAV credentials or server URL missing.')
+  }
+  const res = await client.deleteCalendarObject({
+    calendarObject: {
+      url: event.caldavObjectUrl,
+      etag: event.caldavEtag
+    }
+  })
+  if (res.status === 404 || res.status === 410) {
+    return
+  }
+  if (!res.ok) {
+    throw new Error(`CalDAV delete failed (HTTP ${res.status})`)
   }
 }

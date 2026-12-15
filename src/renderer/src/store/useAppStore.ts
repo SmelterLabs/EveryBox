@@ -165,6 +165,7 @@ interface AppState {
   confirmDialog: ConfirmDialogState | null
   settingsOpen: boolean
   settingsInitialTab: 'accounts' | 'phone' | 'ai' | 'general' | 'themes' | 'shortcuts' | 'privacy' | 'snippets' | 'mcp'
+  settingsInitialSection: 'gmail' | 'imap' | 'outlook' | null
   composer: ComposerState
   toast: { id: number; message: string; undo?: () => Promise<void>; undoId?: number; durationMs: number } | null
   undoStack: UndoItem[]
@@ -304,7 +305,10 @@ interface AppState {
   setShortcutHelpOpen: (v: boolean) => void
   openConfirm: (dialog: ConfirmDialogState) => void
   closeConfirm: () => void
-  openSettings: (tab?: AppState['settingsInitialTab']) => void
+  openSettings: (
+    tab?: AppState['settingsInitialTab'],
+    section?: AppState['settingsInitialSection']
+  ) => void
   closeSettings: () => void
   openComposer: (partial?: Partial<ComposerState>) => void
   minimizeComposer: () => void
@@ -538,6 +542,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   confirmDialog: null,
   settingsOpen: false,
   settingsInitialTab: 'accounts',
+  settingsInitialSection: null,
   composer: {
     open: false,
     minimized: false,
@@ -1795,8 +1800,9 @@ export const useAppStore = create<AppState>((set, get) => ({
   setShortcutHelpOpen: (v) => set({ shortcutHelpOpen: v }),
   openConfirm: (dialog) => set({ confirmDialog: dialog }),
   closeConfirm: () => set({ confirmDialog: null }),
-  openSettings: (tab = 'accounts') => set({ settingsOpen: true, settingsInitialTab: tab }),
-  closeSettings: () => set({ settingsOpen: false }),
+  openSettings: (tab = 'accounts', section = null) =>
+    set({ settingsOpen: true, settingsInitialTab: tab, settingsInitialSection: section }),
+  closeSettings: () => set({ settingsOpen: false, settingsInitialSection: null }),
 
   openComposer: (partial) => {
     const current = get().composer

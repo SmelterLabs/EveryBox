@@ -2,6 +2,7 @@ import type { GlassmailDB } from './database'
 import type { Account, CalendarEvent, Message } from '../../shared/types'
 
 export function seedDemoDataIfEmpty(db: GlassmailDB): void {
+  if (db.getSettings().demoDismissed) return
   if (db.listAccounts().length > 0) return
 
   const now = Date.now()
