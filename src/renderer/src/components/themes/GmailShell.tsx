@@ -1273,7 +1273,7 @@ export const GmailShell: React.FC<{
       }}
     >
       {/* 1. Gmail Top Header Bar */}
-      <header className="app-drag app-titlebar-right-inset flex h-14 shrink-0 items-center justify-between pl-3">
+      <header className="app-drag app-titlebar-right-inset flex h-[56px] shrink-0 items-center justify-between pl-3">
         {/* Left: Hamburger + Gmail-style EveryBox Logo */}
         <div className="app-no-drag flex w-[236px] shrink-0 items-center gap-2">
           <button

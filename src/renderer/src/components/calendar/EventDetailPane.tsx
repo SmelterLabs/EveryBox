@@ -136,9 +136,9 @@ export const EventDetailPane: React.FC<EventDetailPaneProps> = ({
             <span
               className="hidden shrink-0 items-center gap-1 rounded-full border px-2 py-0.5 text-[10.5px] font-semibold sm:inline-flex"
               style={{
-                background: 'rgba(245, 184, 65, 0.14)',
-                borderColor: 'rgba(229, 164, 36, 0.35)',
-                color: '#e5a424'
+                background: 'var(--warning-soft)',
+                borderColor: 'color-mix(in srgb, var(--warning) 35%, transparent)',
+                color: 'var(--warning)'
               }}
             >
               <Lock size={10} />

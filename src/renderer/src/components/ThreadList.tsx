@@ -405,8 +405,8 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
         icon: (
           <Star
             size={13}
-            fill={!anyUnstarred ? '#f5b841' : 'none'}
-            style={{ color: !anyUnstarred ? '#f5b841' : 'currentColor' }}
+            fill={!anyUnstarred ? 'var(--warning, #f5b841)' : 'none'}
+            style={{ color: !anyUnstarred ? 'var(--warning, #f5b841)' : 'currentColor' }}
           />
         ),
         shortcut: 'S',

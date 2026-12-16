@@ -734,7 +734,7 @@ export const OutlookClassicShell: React.FC<{
     >
       {/* 1. Office Blue Title Bar */}
       <header
-        className="app-drag app-titlebar-right-inset flex h-9 shrink-0 items-center justify-between gap-2 pl-2.5"
+        className="app-drag app-titlebar-right-inset flex h-[36px] shrink-0 items-center justify-between gap-2 pl-2.5"
         style={{ background: c.titleBg, color: c.titleText }}
       >
         {/* Quick Access Toolbar + App Title */}

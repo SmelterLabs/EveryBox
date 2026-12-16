@@ -404,7 +404,7 @@ function openThreadWindow(threadId: string): void {
     win.setIcon(appIcon)
   }
 
-  applyTitleBarOverlayToWindow(win, settings)
+  applyTitleBarOverlayToWindow(win, settings, 36)
   threadWindows.set(threadId, win)
 
   win.on('closed', () => {
@@ -542,9 +542,13 @@ function recordHabitForThread(
   }
 }
 
-function applyTitleBarOverlayToWindow(win: BrowserWindow, settings: AppSettings): void {
+function applyTitleBarOverlayToWindow(
+  win: BrowserWindow,
+  settings: AppSettings,
+  heightOverride?: number
+): void {
   if (win.isDestroyed()) return
-  win.setTitleBarOverlay?.(getTitleBarOverlayOptions(settings))
+  win.setTitleBarOverlay?.(getTitleBarOverlayOptions(settings, heightOverride))
 }
 
 function applyTitleBarOverlay(settings: AppSettings): void {
@@ -552,7 +556,7 @@ function applyTitleBarOverlay(settings: AppSettings): void {
     applyTitleBarOverlayToWindow(mainWindow, settings)
   }
   for (const win of threadWindows.values()) {
-    applyTitleBarOverlayToWindow(win, settings)
+    applyTitleBarOverlayToWindow(win, settings, 36)
   }
 }
 

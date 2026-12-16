@@ -9,9 +9,10 @@ colors:
   nordic-cobalt-soft-dark: "rgba(59, 130, 246, 0.18)"
   nordic-cobalt-soft-light: "rgba(37, 99, 235, 0.12)"
   prism-mint: "#2dd4bf"
-  prism-mint-light: "#0d9488"
+  prism-mint-light: "#0f766e"
   prism-lavender: "#a78bfa"
   autopilot-amber: "#f5b841"
+  autopilot-amber-light: "#92400e"
   autopilot-amber-stroke: "#e5a424"
   signal-coral: "#f06060"
   signal-crimson: "#d13438"
@@ -25,7 +26,7 @@ colors:
   dark-border-strong: "rgba(210, 225, 255, 0.14)"
   dark-text-primary: "#eef2f9"
   dark-text-secondary: "#9aa7bc"
-  dark-text-muted: "#6b7890"
+  dark-text-muted: "#8f9db6"
   black-sidebar: "#000000"
   black-list: "#07080a"
   black-main: "#0b0d11"
@@ -34,7 +35,7 @@ colors:
   black-selected: "#162642"
   black-text-primary: "#f4f7fb"
   black-text-secondary: "#9aa5b6"
-  black-text-muted: "#687386"
+  black-text-muted: "#8792a7"
   graphite-sidebar: "#14181f"
   graphite-list: "#181d26"
   graphite-main: "#1c222c"
@@ -51,7 +52,7 @@ colors:
   light-border-strong: "rgba(15, 23, 42, 0.13)"
   light-text-primary: "#0f172a"
   light-text-secondary: "#475569"
-  light-text-muted: "#7c8aa0"
+  light-text-muted: "#58657a"
   paper-sidebar: "#f0eee9"
   paper-list: "#f6f5f0"
   paper-main: "#fbfaf7"
@@ -60,7 +61,7 @@ colors:
   paper-selected: "#dce8fb"
   paper-text-primary: "#1c222b"
   paper-text-secondary: "#525d6d"
-  paper-text-muted: "#828d9c"
+  paper-text-muted: "#566070"
   paper-danger: "#c63838"
   paper-success: "#0f766e"
 typography:
@@ -193,9 +194,9 @@ EveryBox's color system pairs a cool, quiet Nordic neutral ladder with a single 
 - **Nordic Cobalt Wash** (`rgba(59, 130, 246, 0.18)` dark/graphite, `0.20` black; `rgba(37, 99, 235, 0.12)` light, `0.13` paper — `--accent-soft`): Soft translucent tint for selected chips, AI Assist pills, 2FA code copy badges, and active Undo buttons.
 
 ### Secondary & Semantic Signals
-- **Prism Mint** (`#2dd4bf` dark/black/graphite; `#0d9488` light; `#0f766e` paper — `--success`): "Up to date" sync status dot, tracker-blocking verification shield (`ShieldCheck`), "Worth a look" AI assistant rail, and Inbox Zero completion mark.
-- **Autopilot Amber** (`#f5b841` fill, `#e5a424` stroke): Starred messages, Autopilot lightning bolt icon, and "AI reply draft ready" row indicator sparkle (`rgba(245, 184, 65, 0.18)` pill background with `#d99a1e` / `#e5a424` icon).
-- **Signal Coral / Crimson** (`#f06060` dark/black/graphite; `#d13438` light; `#c63838` paper — `--danger`): Destructive actions (Delete, Empty Trash/Junk), unsent Draft badges, overdue reminders, invalid recipient chips, and scam warning banners (`rgba(229, 83, 75, 0.12–0.14)` soft fill).
+- **Prism Mint** (`#2dd4bf` dark/black/graphite; `#0f766e` light/paper — `--success`, `--success-soft`): "Up to date" sync status dot, tracker-blocking verification shield (`ShieldCheck`), "Worth a look" AI assistant rail, and Inbox Zero completion mark.
+- **Autopilot Amber / Warning** (`#f5b841` dark/black/graphite; `#92400e` light/paper — `--warning`, `--warning-soft`): Starred messages, scheduling conflict badges, read-only/fallback notices, Autopilot indicators, and "AI reply draft ready" row indicator sparkle (`--warning-soft` pill background with `--warning` text/icon for `≥5.5:1` contrast on light/paper surfaces).
+- **Signal Coral / Crimson** (`#f06060` dark/black/graphite; `#d13438` light; `#c63838` paper — `--danger`, `--danger-soft`): Destructive actions (Delete, Empty Trash/Junk), unsent Draft badges, overdue reminders, invalid recipient chips, and scam warning banners (`--danger-soft` fill).
 
 ### Neutral — Complete 5-Theme Token Matrix
 
@@ -213,12 +214,17 @@ Extracted directly from `src/renderer/src/styles/themes.css`:
 | `--border-strong` | `rgba(210, 225, 255, 0.14)` | `rgba(210, 225, 255, 0.15)` | `rgba(210, 225, 255, 0.15)` | `rgba(15, 23, 42, 0.13)` | `rgba(30, 41, 59, 0.16)` | Inputs, modals, context menus, scrollbars, kbd badges |
 | `--text-primary` | `#eef2f9` | `#f4f7fb` | `#eef2f8` | `#0f172a` | `#1c222b` | Primary copy, unread senders, headings |
 | `--text-secondary` | `#9aa7bc` | `#9aa5b6` | `#9aa7ba` | `#475569` | `#525d6d` | Read subjects, toolbar icons, body metadata |
-| `--text-muted` | `#6b7890` | `#687386` | `#69768a` | `#7c8aa0` | `#828d9c` | Timestamps, placeholders, section captions, total counts |
-| `--accent` | `#3b82f6` | `#3b82f6` | `#3b82f6` | `#2563eb` | `#2563eb` | Primary CTA, unread dot, focus ring, fuse stroke |
+| `--text-muted` | `#8f9db6` | `#8792a7` | `#93a0b5` | `#58657a` | `#566070` | Timestamps, placeholders, section captions, total counts (`≥4.5:1` AA) |
+| `--accent` | `#3b82f6` | `#3b82f6` | `#3b82f6` | `#2563eb` | `#2563eb` | Unread dot, focus ring, fuse stroke, active icons |
+| `--accent-btn` | `#2563eb` | `#2563eb` | `#2563eb` | `#2563eb` | `#2563eb` | Filled primary CTA buttons (`5.17:1` AA with `#ffffff`) |
 | `--accent-soft` | `rgba(59, 130, 246, 0.18)` | `rgba(59, 130, 246, 0.2)` | `rgba(59, 130, 246, 0.18)` | `rgba(37, 99, 235, 0.12)` | `rgba(37, 99, 235, 0.13)` | Tinted chip/pill fill |
 | `--accent-text` | `#60a5fa` | `#60a5fa` | `#60a5fa` | `#1d4ed8` | `#1d4ed8` | Accent text & inline links |
 | `--danger` | `#f06060` | `#f06060` | `#f06060` | `#d13438` | `#c63838` | Destructive actions, drafts, scam alerts |
-| `--success` | `#2dd4bf` | `#2dd4bf` | `#2dd4bf` | `#0d9488` | `#0f766e` | Sync healthy, trackers blocked |
+| `--danger-soft` | `rgba(240, 96, 96, 0.16)` | `rgba(240, 96, 96, 0.18)` | `rgba(240, 96, 96, 0.16)` | `rgba(209, 52, 56, 0.11)` | `rgba(198, 56, 56, 0.12)` | Soft destructive/alert pill and banner fill |
+| `--warning` | `#f5b841` | `#f5b841` | `#f5b841` | `#92400e` | `#92400e` | Warnings, conflict badges, stars, pre-draft accents (`≥5.5:1` on light/paper) |
+| `--warning-soft` | `rgba(245, 184, 65, 0.16)` | `rgba(245, 184, 65, 0.18)` | `rgba(245, 184, 65, 0.16)` | `rgba(146, 64, 14, 0.12)` | `rgba(146, 64, 14, 0.13)` | Soft warning/conflict pill and banner fill |
+| `--success` | `#2dd4bf` | `#2dd4bf` | `#2dd4bf` | `#0f766e` | `#0f766e` | Sync healthy, trackers blocked (`≥4.5:1` AA) |
+| `--success-soft` | `rgba(45, 212, 191, 0.15)` | `rgba(45, 212, 191, 0.17)` | `rgba(45, 212, 191, 0.15)` | `rgba(15, 118, 110, 0.12)` | `rgba(15, 118, 110, 0.12)` | Soft verified/success pill fill |
 
 ### Multi-Account Identity Swatches
 Curated 10-swatch palette from `Sidebar.tsx` (`COLOR_SWATCHES`), chosen to stay distinguishable against all 5 themes without muddying typography:
@@ -251,12 +257,12 @@ Curated 10-swatch palette from `Sidebar.tsx` (`COLOR_SWATCHES`), chosen to stay 
 ## Layout
 
 ### Desktop Spatial Architecture (Windows / macOS)
-EveryBox uses a **full-viewport (`h-screen w-screen`) resizable 3+1 pane shell** anchored by a `48px` (`h-12`) unified top bar:
-- **Top Bar (`48px` height):** Left sidebar toggle + EveryBox wordmark; centered universal search pill (`max-w-[560px]`) with integrated Account Scope selector pill and separate `Ctrl+K` Command Palette pill; right clearance (`pr-36`) for native Windows caption controls.
-- **Pane 1 — Navigation Sidebar:** Default `244px` (resizable `190px–480px`, double-click drag handle to reset). Houses Workspace switcher, full-width primary **New message** CTA, primary views (Email, Calendar, Autopilot, distinct bordered AI Assistant panel toggle), Mailboxes with `Unread / Total` dual counts, Accounts & Focus Toggles (with expandable per-account folder trees), Reminders, and bottom sync/settings bar.
-- **Pane 2 — Message List:** Default `340px` (resizable `250px–960px`). Houses mailbox header, density & filter icon toggles, active account focus pills, `All / People / Updates` category tabs + right-aligned `Date / Sender / Subject` sort tabs, collapsible date-group bars, and thread rows.
+EveryBox uses a **full-viewport (`h-screen w-screen`) resizable 3+1 pane shell** anchored by a single consolidated `48px` (`h-[48px]`) unified top bar (with zero startup flash via `show: false` + `ready-to-show` and persisted theme query params):
+- **Top Bar (`48px` height in EveryBox, `36px` in Outlook Classic, `56px` in Gmail, `36px` in Popout Thread windows):** Uses exact `px` height classes (`h-[48px]`, `h-[36px]`, `h-[56px]`) matched 1:1 to Windows `titleBarOverlay.height` (`src/main/windowChrome.ts`) and `.app-titlebar-right-inset` clearance (never `rem`-based heights or `pr-36`, because root `html` uses `13.5px`). In EveryBox, houses the sidebar toggle, Workspace switcher, centered universal search pill (`max-w-[560px]`) with integrated Account Scope selector, `Ctrl+K` Command Palette pill, and right-aligned Version/Update controls.
+- **Pane 1 — Navigation Sidebar:** Default `244px` (resizable `190px–480px`, double-click drag handle to reset; overlays automatically below `900px`). Houses full-width primary **New message** CTA, primary views (Email, Calendar, Autopilot, distinct bordered AI Assistant panel toggle), Mailboxes with `Unread / Total` dual counts, Accounts & Focus Toggles (with expandable per-account folder trees), Reminders, and bottom sync/settings bar.
+- **Pane 2 — Message List:** Default `340px` (resizable `250px–960px`, clamped so `ThreadReader` never crushes below `MIN_READER_WIDTH` on narrow windows). Houses mailbox header, density & filter icon toggles, active account focus pills, `All / People / Updates` category tabs + right-aligned `Date / Sender / Subject` sort tabs, collapsible date-group bars, loading skeletons, and thread rows.
 - **Pane 3 — Primary Canvas (`flex-1`):** Displays **Today Brief** when no thread is selected, or **Thread Reader** (`640px` / `880px` / `wide` reading column) when a conversation is open. Switches to full-width **Combined Calendar** (7-column week/month grid or 1-column day view), **Autopilot** (`max-w-4xl`), or distraction-free full-window **Triage** (`max-w-[700px]`, sidebar hidden).
-- **Optional Pane 4 — AI Assistant Side Panel:** Default `390px` (resizable `300px–640px`), docked right with `1px` `--border-subtle` divider.
+- **Optional Pane 4 — AI Assistant Side Panel:** Default `390px` (resizable `300px–640px`), docked right with `1px` `--border-subtle` divider (overlays automatically below `1160px`).
 
 ### Density Modes & Spacing Rhythm
 Base spatial rhythm follows a `4px` increment (`4px`, `8px`, `12px`, `16px`, `24px`, `32px`):
@@ -332,10 +338,10 @@ EveryBox components are **restrained, tactile, and keyboard-transparent** — cr
 ### Signature Components
 
 1. **Multi-Account Visual Identity System (`AccountIcon.tsx`, `Sidebar.tsx`, `ThreadList.tsx`)**
-   - **12 Predefined Lucide Symbols** (`strokeWidth: 2.2`, `#ffffff` glyph on colored badge, or `none` for solid dot): `home` (Home), `briefcase` (Work), `building` (Company), `flame` (Flame), `rocket` (Rocket), `globe` (Globe), `shield` (Shield), `star` (Star), `heart` (Heart), `code` (Code), `user` (Person), `sparkles` (Sparkles).
+   - **12 Predefined Lucide Symbols** (`strokeWidth: 2.2`, dynamic WCAG foreground `#0f172a` on bright swatches or `#ffffff` on dark swatches via `getContrastForeground()`, or `none` for solid dot): `home` (Home), `briefcase` (Work), `building` (Company), `flame` (Flame), `rocket` (Rocket), `globe` (Globe), `shield` (Shield), `star` (Star), `heart` (Heart), `code` (Code), `user` (Person), `sparkles` (Sparkles).
    - **AccountBadge Sizes:** Dot-only (`xs` `8px`, `sm` `10px`, `md` `12px`); Symbol badge (`xs` `16px` circle / `9px` icon, `sm` `18px` / `10px` icon, `md` `20px` / `11px` icon) with optional `1.5px` cutout border matching the parent row background.
    - **3 Row Identity Modes** (`settings.accountRowStyle`, active when >1 account is visible):
-     - `gradient` *(default)*: `3px` left vertical accent rail (`opacity: 0.85` at rest, `1.0` when selected/focused) + soft horizontal gradient fade (`12% → 4% → 0%` at `0% / 38% / 72%` in ThreadList; `13% → 4% → 0%` at `0% / 45% / 82%` in Sidebar; `16%–18%` blended into `--bg-selected` when selected).
+     - `gradient` *(default)*: `3px` left vertical accent rail (`var(--account-rail-opacity)`: `0.85` at rest, `1.0` on OLED `black` and when selected/focused) + soft horizontal gradient fade (`var(--account-wash-active)` → `var(--account-wash-tail)` → `0%`; boosted on OLED `black` to `22% / 9%` and `28%` focused for crisp separation on `#000000`).
      - `bar`: `3px` left vertical accent rail on clean neutral background (no wash).
      - `dot`: Clean neutral row with only the avatar-corner `AccountBadge` / dot.
 
