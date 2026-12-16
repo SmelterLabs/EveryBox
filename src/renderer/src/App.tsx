@@ -1,6 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react'
-import { Check, ChevronDown, Command, Eye, Layers, PanelLeft, Search, X } from 'lucide-react'
-import { isMac } from './utils/platform'
+import { Check, ChevronDown, Command, Eye, Layers, PanelLeft, Plus, Search, Sparkles, Trash2, X } from 'lucide-react'
+import { isMac, modKeyPrefix } from './utils/platform'
+import appIcon from './assets/icon.png'
+import type { ActiveView } from '../../shared/types'
 import {
   formatComboForDisplay,
   getEffectiveShortcut,
@@ -34,6 +36,129 @@ import { RunningVersionBadge, UpdateAvailableButton, UpdateProgressBanner } from
 import { UpdateModal } from './components/UpdateModal'
 import { OutlookClassicShell } from './components/themes/OutlookClassicShell'
 import { GmailShell } from './components/themes/GmailShell'
+
+const WORKSPACE_COLORS = [
+  '#3B82F6',
+  '#2DD4BF',
+  '#A78BFA',
+  '#34C77B',
+  '#F5B841',
+  '#EC5C8A',
+  '#E87A48',
+  '#EF4444',
+  '#818CF8',
+  '#94A3B8'
+]
+
+export const MIN_READER_WIDTH = 180
+export const MIN_THREAD_LIST_WIDTH = 220
+export const ASSISTANT_OVERLAY_BREAKPOINT = 1160
+const RESIZE_HANDLE_PX = 6
+
+export interface MailPaneLayout {
+  isCompactViewport: boolean
+  isSinglePaneMail: boolean
+  overlaySidebar: boolean
+  overlayAssistant: boolean
+  effectiveSidebarWidth: number
+  effectiveAssistantWidth: number
+  effectiveThreadListWidth: number
+  remainingReaderWidth: number
+}
+
+/**
+ * Compute responsive 3-pane widths so ThreadReader never crushes below 150px
+ * (enforces MIN_READER_WIDTH = 180px across all non-single-pane widths).
+ * Below 1160px, Assistant overlays as a drawer; below 900px, Sidebar overlays too.
+ */
+export function computeMailPaneLayout(params: {
+  viewportWidth: number
+  sidebarVisible: boolean
+  sidebarWidth: number
+  assistantOpen: boolean
+  assistantWidth: number
+  threadListWidth: number
+  activeView: ActiveView
+}): MailPaneLayout {
+  const {
+    viewportWidth,
+    sidebarVisible,
+    sidebarWidth,
+    assistantOpen,
+    assistantWidth,
+    threadListWidth,
+    activeView
+  } = params
+
+  const isCompactViewport = viewportWidth < 900
+  const isSinglePaneMail = viewportWidth < 720
+  const overlaySidebar = isCompactViewport
+  const overlayAssistant = isCompactViewport || viewportWidth < ASSISTANT_OVERLAY_BREAKPOINT
+
+  const showInlineSidebar = sidebarVisible && !overlaySidebar && activeView !== 'triage'
+  const showInlineAssistant = assistantOpen && !overlayAssistant && activeView !== 'triage'
+
+  const handlesWidth =
+    (showInlineSidebar ? RESIZE_HANDLE_PX : 0) +
+    (showInlineAssistant ? RESIZE_HANDLE_PX : 0) +
+    (isSinglePaneMail ? 0 : RESIZE_HANDLE_PX)
+
+  const maxInlineSidebar = Math.max(
+    190,
+    viewportWidth - MIN_THREAD_LIST_WIDTH - MIN_READER_WIDTH - handlesWidth
+  )
+  const effectiveSidebarWidth = showInlineSidebar ? Math.min(sidebarWidth, maxInlineSidebar) : 0
+
+  const maxInlineAssistant = Math.max(
+    300,
+    viewportWidth - effectiveSidebarWidth - MIN_THREAD_LIST_WIDTH - MIN_READER_WIDTH - handlesWidth
+  )
+  const effectiveAssistantWidth = showInlineAssistant ? Math.min(assistantWidth, maxInlineAssistant) : 0
+
+  const maxThreadListWidth = Math.max(
+    MIN_THREAD_LIST_WIDTH,
+    viewportWidth - effectiveSidebarWidth - effectiveAssistantWidth - MIN_READER_WIDTH - handlesWidth
+  )
+  const effectiveThreadListWidth = isSinglePaneMail
+    ? viewportWidth
+    : Math.min(threadListWidth, maxThreadListWidth)
+
+  const remainingReaderWidth = isSinglePaneMail
+    ? viewportWidth
+    : Math.max(
+        0,
+        viewportWidth -
+          effectiveSidebarWidth -
+          effectiveAssistantWidth -
+          effectiveThreadListWidth -
+          handlesWidth
+      )
+
+  return {
+    isCompactViewport,
+    isSinglePaneMail,
+    overlaySidebar,
+    overlayAssistant,
+    effectiveSidebarWidth,
+    effectiveAssistantWidth,
+    effectiveThreadListWidth,
+    remainingReaderWidth
+  }
+}
+
+// Synchronously apply persisted theme from main-process query params before first paint
+// so light/paper themes never flash dark on startup.
+if (typeof window !== 'undefined' && typeof document !== 'undefined') {
+  const params = new URLSearchParams(window.location.search)
+  const initialTheme = params.get('theme')
+  if (initialTheme) {
+    document.documentElement.setAttribute('data-theme', initialTheme)
+  }
+  const initialUiTheme = params.get('uiTheme')
+  if (initialUiTheme) {
+    document.documentElement.setAttribute('data-ui-theme', initialUiTheme)
+  }
+}
 
 export const App: React.FC = () => {
   const {
@@ -96,11 +221,15 @@ export const App: React.FC = () => {
     refreshHabits,
     acceptHabitSuggestion,
     dismissHabitSuggestion,
-    setActiveHabitToast
+    setActiveHabitToast,
+    showToast
   } = useAppStore()
 
   const searchInputRef = useRef<HTMLInputElement | null>(null)
   const [showSearchScopeMenu, setShowSearchScopeMenu] = useState(false)
+  const [showWorkspacesMenu, setShowWorkspacesMenu] = useState(false)
+  const [newWorkspaceName, setNewWorkspaceName] = useState('')
+  const [addingWorkspace, setAddingWorkspace] = useState(false)
   const [habitToastHovered, setHabitToastHovered] = useState(false)
   const [habitToastPreviewOpen, setHabitToastPreviewOpen] = useState(false)
   const getEffectiveViewportWidth = () =>
@@ -131,9 +260,6 @@ export const App: React.FC = () => {
     }
   }, [setSidebarVisible])
 
-  const isCompactViewport = viewportWidth < 900
-  const isSinglePaneMail = viewportWidth < 720
-
   const [sidebarWidth, setSidebarWidth] = useState<number>(() => {
     const saved = Number(localStorage.getItem('everybox:sidebarWidth'))
     return Number.isFinite(saved) && saved >= 190 && saved <= 480 ? saved : 244
@@ -147,13 +273,33 @@ export const App: React.FC = () => {
     return Number.isFinite(saved) && saved >= 300 && saved <= 640 ? saved : 390
   })
 
+  const paneLayout = computeMailPaneLayout({
+    viewportWidth,
+    sidebarVisible,
+    sidebarWidth,
+    assistantOpen,
+    assistantWidth,
+    threadListWidth,
+    activeView
+  })
+  const {
+    isCompactViewport,
+    isSinglePaneMail,
+    overlaySidebar,
+    overlayAssistant,
+    effectiveSidebarWidth,
+    effectiveAssistantWidth,
+    effectiveThreadListWidth
+  } = paneLayout
+
   const startResizeLeft = (
     e: React.MouseEvent,
     startWidth: number,
     min: number,
     max: number,
     storageKey: string,
-    setter: (w: number) => void
+    setter: (w: number) => void,
+    reservedOtherWidth = 0
   ) => {
     e.preventDefault()
     const startX = e.clientX
@@ -163,7 +309,10 @@ export const App: React.FC = () => {
     document.body.style.userSelect = 'none'
 
     const onMove = (ev: MouseEvent) => {
-      const dynamicMax = Math.min(max, Math.max(min, window.innerWidth - 420))
+      const dynamicMax = Math.min(
+        max,
+        Math.max(min, window.innerWidth - reservedOtherWidth - MIN_READER_WIDTH - 24)
+      )
       const next = Math.min(dynamicMax, Math.max(min, startWidth - (ev.clientX - startX)))
       setter(next)
       localStorage.setItem(storageKey, String(next))
@@ -184,7 +333,8 @@ export const App: React.FC = () => {
     min: number,
     max: number,
     storageKey: string,
-    setter: (w: number) => void
+    setter: (w: number) => void,
+    reservedOtherWidth = 0
   ) => {
     e.preventDefault()
     const startX = e.clientX
@@ -194,7 +344,10 @@ export const App: React.FC = () => {
     document.body.style.userSelect = 'none'
 
     const onMove = (ev: MouseEvent) => {
-      const dynamicMax = Math.min(max, Math.max(min, window.innerWidth - 340))
+      const dynamicMax = Math.min(
+        max,
+        Math.max(min, window.innerWidth - reservedOtherWidth - MIN_READER_WIDTH - 24)
+      )
       const next = Math.min(dynamicMax, Math.max(min, startWidth + (ev.clientX - startX)))
       setter(next)
       localStorage.setItem(storageKey, String(next))
@@ -462,7 +615,10 @@ export const App: React.FC = () => {
         e.preventDefault()
         setShortcutHelpOpen(!shortcutHelpOpen)
       } else if (e.key === 'Escape') {
-        if (showSearchScopeMenu) {
+        if (showWorkspacesMenu) {
+          setShowWorkspacesMenu(false)
+          setAddingWorkspace(false)
+        } else if (showSearchScopeMenu) {
           setShowSearchScopeMenu(false)
         } else {
           clearCheckedThreads()
@@ -490,6 +646,7 @@ export const App: React.FC = () => {
     toast,
     shortcutHelpOpen,
     showSearchScopeMenu,
+    showWorkspacesMenu,
     openMoveToPopover,
     deleteThreadsPermanently
   ])
@@ -512,6 +669,14 @@ export const App: React.FC = () => {
     activeAccountIds.length > 0
       ? accounts.filter((a) => activeAccountIds.includes(a.id))
       : []
+  const workspaceHeaderLabel =
+    activeWorkspace && activeWorkspace.id !== 'ws-all'
+      ? activeWorkspace.name
+      : activeAccountIds.length === 1
+        ? accounts.find((a) => a.id === activeAccountIds[0])?.name || 'Focused'
+        : activeAccountIds.length > 1
+          ? `${activeAccountIds.length} Accounts`
+          : 'EveryBox'
   const showCollapsedFilterBadge = !sidebarVisible && (Boolean(activeWorkspace) || filteredAccounts.length > 0)
   const undoShortcutLabel = formatComboForDisplay(getEffectiveShortcut('undo', settings?.shortcuts))
   const commandPaletteShortcutLabel = formatComboForDisplay(getEffectiveShortcut('commandPalette', settings?.shortcuts))
@@ -694,9 +859,12 @@ export const App: React.FC = () => {
               borderColor: 'var(--border-strong)'
             }}
           >
-            <span aria-hidden="true" className="shrink-0">
-              ✨
-            </span>
+            <Sparkles
+              size={14}
+              aria-hidden="true"
+              className="shrink-0"
+              style={{ color: 'var(--accent-text)' }}
+            />
             <span
               className="min-w-0 truncate font-medium"
               style={{ color: 'var(--text-primary)' }}
@@ -785,15 +953,16 @@ export const App: React.FC = () => {
 
   return (
     <div className="flex h-screen w-screen flex-col overflow-hidden" style={{ background: 'var(--bg-main)' }}>
-      {/* Top Bar (with space on right for native Windows caption buttons) */}
+      {/* Unified 48px Top Bar (brand mark + workspace switcher + search + caption inset) */}
       <header
-        className="app-drag app-titlebar-right-inset flex h-12 shrink-0 items-center justify-between gap-2 sm:gap-3 border-b pl-3"
+        data-testid="everybox-topbar"
+        className="app-drag app-titlebar-right-inset flex h-[48px] shrink-0 items-center justify-between gap-2 sm:gap-3 border-b pl-2.5"
         style={{
           background: 'var(--bg-sidebar)',
           borderColor: 'var(--border-subtle)'
         }}
       >
-        <div className="app-no-drag flex shrink-0 items-center gap-2">
+        <div className="app-no-drag flex shrink-0 items-center gap-1.5">
           <button
             onClick={() => setSidebarVisible(!sidebarVisible)}
             className="rounded-lg p-2 transition hover:bg-[var(--bg-hover)]"
@@ -803,9 +972,169 @@ export const App: React.FC = () => {
           >
             <PanelLeft size={16} />
           </button>
-          <span className="hidden sm:inline text-[13.5px] font-semibold tracking-tight" style={{ color: 'var(--text-secondary)' }}>
-            EveryBox
-          </span>
+
+          {/* Consolidated Nordic Prism Brand Mark + Workspace Switcher */}
+          <div className="relative">
+            <button
+              type="button"
+              data-testid="workspace-switcher-btn"
+              onClick={() => setShowWorkspacesMenu((v) => !v)}
+              aria-expanded={showWorkspacesMenu}
+              className="flex items-center gap-2 rounded-lg px-2 py-1 text-[13px] font-semibold tracking-tight transition hover:bg-[var(--bg-hover)]"
+              style={{ color: 'var(--text-primary)' }}
+              title="Switch workspace or show all accounts"
+            >
+              <img
+                src={appIcon}
+                alt="EveryBox"
+                className="h-6 w-6 shrink-0 object-contain"
+              />
+              {activeWorkspace && activeWorkspace.id !== 'ws-all' && (
+                <span
+                  className="h-2 w-2 shrink-0 rounded-full"
+                  style={{ background: activeWorkspace.color }}
+                />
+              )}
+              <span className="hidden sm:inline max-w-[140px] truncate">{workspaceHeaderLabel}</span>
+              <ChevronDown size={13} style={{ color: 'var(--text-muted)' }} />
+            </button>
+
+            {showWorkspacesMenu && (
+              <div
+                data-testid="workspace-switcher-menu"
+                className="absolute left-0 top-10 z-50 w-60 rounded-xl border p-1.5 shadow-2xl"
+                style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-strong)' }}
+              >
+                <div className="px-2 py-1 text-[11px] font-medium" style={{ color: 'var(--text-muted)' }}>
+                  Workspaces (Account Groups)
+                </div>
+                {workspaces.map((ws) => (
+                  <div
+                    key={ws.id}
+                    className="group flex items-center justify-between rounded-lg px-2 py-1.5 text-[12.5px] transition hover:bg-[var(--bg-hover)]"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void selectWorkspace(ws)
+                        setShowWorkspacesMenu(false)
+                      }}
+                      className="flex min-w-0 flex-1 items-center gap-2 text-left"
+                    >
+                      <span className="h-2 w-2 shrink-0 rounded-full" style={{ background: ws.color }} />
+                      <span className="truncate">{ws.name}</span>
+                    </button>
+                    <div className="flex shrink-0 items-center gap-1">
+                      {ws.shortcutIndex && (
+                        <span className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                          {modKeyPrefix}{ws.shortcutIndex}
+                        </span>
+                      )}
+                      {ws.id !== 'ws-all' && (
+                        <button
+                          type="button"
+                          onClick={async (e) => {
+                            e.stopPropagation()
+                            await window.glassmail.deleteWorkspace(ws.id)
+                            await refreshAll()
+                            showToast(`Deleted workspace "${ws.name}"`)
+                          }}
+                          className="hidden rounded p-0.5 hover:bg-[var(--bg-selected)] group-hover:flex"
+                          style={{ color: 'var(--danger)' }}
+                          title={`Delete ${ws.name}`}
+                        >
+                          <Trash2 size={11} />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                ))}
+
+                <div className="mt-1 border-t pt-1.5" style={{ borderColor: 'var(--border-subtle)' }}>
+                  {!addingWorkspace ? (
+                    <button
+                      type="button"
+                      disabled={activeAccountIds.length === 0}
+                      onClick={() => setAddingWorkspace(true)}
+                      className="flex w-full items-center gap-1.5 rounded-lg px-2 py-1.5 text-left text-[12px] font-medium transition hover:bg-[var(--bg-hover)] disabled:cursor-not-allowed disabled:opacity-45"
+                      style={{ color: 'var(--accent-text)' }}
+                      title={
+                        activeAccountIds.length === 0
+                          ? 'Select 1 or more accounts (Ctrl+Click) first to save them as a Workspace'
+                          : 'Save currently selected accounts as a Workspace'
+                      }
+                    >
+                      <Plus size={12} />
+                      <span>
+                        {activeAccountIds.length > 0
+                          ? `Save ${activeAccountIds.length} selected as Workspace…`
+                          : 'Select accounts first to save group'}
+                      </span>
+                    </button>
+                  ) : (
+                    <form
+                      onSubmit={async (e) => {
+                        e.preventDefault()
+                        const name = newWorkspaceName.trim()
+                        if (!name || activeAccountIds.length === 0) return
+                        const usedShortcuts = new Set(workspaces.map((w) => w.shortcutIndex).filter(Boolean))
+                        let nextShortcut: number | undefined
+                        for (let i = 2; i <= 9; i++) {
+                          if (!usedShortcuts.has(i)) {
+                            nextShortcut = i
+                            break
+                          }
+                        }
+                        const color = WORKSPACE_COLORS[workspaces.length % WORKSPACE_COLORS.length]
+                        await window.glassmail.saveWorkspace({
+                          id: `ws-${Date.now()}`,
+                          name,
+                          accountIds: [...activeAccountIds],
+                          color,
+                          shortcutIndex: nextShortcut
+                        })
+                        setNewWorkspaceName('')
+                        setAddingWorkspace(false)
+                        setShowWorkspacesMenu(false)
+                        await refreshAll()
+                        showToast(`Saved workspace "${name}"`)
+                      }}
+                      className="space-y-1.5 px-1 py-0.5"
+                    >
+                      <input
+                        autoFocus
+                        value={newWorkspaceName}
+                        onChange={(e) => setNewWorkspaceName(e.target.value)}
+                        placeholder="Workspace name (e.g. Work)"
+                        className="w-full rounded-md border bg-transparent px-2 py-1 text-[12px] outline-none"
+                        style={{ borderColor: 'var(--border-strong)' }}
+                      />
+                      <div className="flex justify-end gap-1">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setAddingWorkspace(false)
+                            setNewWorkspaceName('')
+                          }}
+                          className="rounded px-2 py-0.5 text-[11px] hover:bg-[var(--bg-hover)]"
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="submit"
+                          className="rounded px-2.5 py-0.5 text-[11px] font-semibold text-white"
+                          style={{ background: 'var(--accent-btn)' }}
+                        >
+                          Save
+                        </button>
+                      </div>
+                    </form>
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+
           {showCollapsedFilterBadge && (
             <div
               data-testid="collapsed-filter-badge"
@@ -1016,22 +1345,32 @@ export const App: React.FC = () => {
       {/* Main Content Area */}
       <main className="relative flex min-h-0 flex-1 overflow-hidden">
         {sidebarVisible && activeView !== 'triage' && (
-          isCompactViewport ? (
+          overlaySidebar ? (
             <>
               <div
-                className="fixed inset-x-0 bottom-0 top-12 z-30 bg-black/45"
+                className="fixed inset-x-0 bottom-0 top-[48px] z-30 bg-black/45"
                 onClick={() => setSidebarVisible(false)}
                 aria-hidden="true"
               />
-              <div className="fixed bottom-0 left-0 top-12 z-40 flex shadow-2xl">
+              <div className="fixed bottom-0 left-0 top-[48px] z-40 flex shadow-2xl">
                 <Sidebar width={Math.min(sidebarWidth, Math.max(220, viewportWidth - 48))} />
               </div>
             </>
           ) : (
             <>
-              <Sidebar width={sidebarWidth} />
+              <Sidebar width={effectiveSidebarWidth} />
               <div
-                onMouseDown={(e) => startResize(e, sidebarWidth, 190, 480, 'everybox:sidebarWidth', setSidebarWidth)}
+                onMouseDown={(e) =>
+                  startResize(
+                    e,
+                    effectiveSidebarWidth,
+                    190,
+                    480,
+                    'everybox:sidebarWidth',
+                    setSidebarWidth,
+                    effectiveThreadListWidth + effectiveAssistantWidth
+                  )
+                }
                 onDoubleClick={() => {
                   setSidebarWidth(244)
                   localStorage.setItem('everybox:sidebarWidth', '244')
@@ -1056,10 +1395,18 @@ export const App: React.FC = () => {
             )
           ) : (
             <>
-              <ThreadList width={Math.min(threadListWidth, Math.max(260, viewportWidth - 360))} />
+              <ThreadList width={effectiveThreadListWidth} />
               <div
                 onMouseDown={(e) =>
-                  startResize(e, threadListWidth, 250, 960, 'everybox:threadListWidth', setThreadListWidth)
+                  startResize(
+                    e,
+                    effectiveThreadListWidth,
+                    250,
+                    960,
+                    'everybox:threadListWidth',
+                    setThreadListWidth,
+                    effectiveSidebarWidth + effectiveAssistantWidth
+                  )
                 }
                 onDoubleClick={() => {
                   setThreadListWidth(340)
@@ -1074,14 +1421,18 @@ export const App: React.FC = () => {
         )}
 
         {assistantOpen && activeView !== 'triage' && (
-          isCompactViewport ? (
+          overlayAssistant ? (
             <>
               <div
-                className="fixed inset-x-0 bottom-0 top-12 z-30 bg-black/45"
+                data-testid="assistant-overlay-backdrop"
+                className="fixed inset-x-0 bottom-0 top-[48px] z-30 bg-black/45"
                 onClick={() => setAssistantOpen(false)}
                 aria-hidden="true"
               />
-              <div className="fixed bottom-0 right-0 top-12 z-40 flex shadow-2xl">
+              <div
+                data-testid="assistant-overlay-drawer"
+                className="fixed bottom-0 right-0 top-[48px] z-40 flex shadow-2xl"
+              >
                 <AssistantView width={Math.min(assistantWidth, Math.max(280, viewportWidth - 24))} />
               </div>
             </>
@@ -1089,7 +1440,15 @@ export const App: React.FC = () => {
             <>
               <div
                 onMouseDown={(e) =>
-                  startResizeLeft(e, assistantWidth, 300, 640, 'everybox:assistantWidth', setAssistantWidth)
+                  startResizeLeft(
+                    e,
+                    effectiveAssistantWidth,
+                    300,
+                    640,
+                    'everybox:assistantWidth',
+                    setAssistantWidth,
+                    effectiveSidebarWidth + effectiveThreadListWidth
+                  )
                 }
                 onDoubleClick={() => {
                   setAssistantWidth(390)
@@ -1098,7 +1457,7 @@ export const App: React.FC = () => {
                 className="group relative z-10 -mr-0.5 w-1.5 shrink-0 cursor-col-resize transition-colors hover:bg-[var(--accent)]/40"
                 title="Drag to resize AI Assistant (double-click to reset)"
               />
-              <AssistantView width={assistantWidth} />
+              <AssistantView width={effectiveAssistantWidth} />
             </>
           )
         )}

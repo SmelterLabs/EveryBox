@@ -35,6 +35,73 @@ export function isCustomAccountIcon(icon?: AccountIconId | null): icon is `data:
   return Boolean(icon && typeof icon === 'string' && icon.startsWith('data:image/'))
 }
 
+function parseRgbColor(color: string): [number, number, number] | null {
+  const trimmed = color.trim()
+  const hexMatch = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(trimmed)
+  if (hexMatch) {
+    const raw = hexMatch[1]
+    if (raw.length === 3) {
+      return [
+        parseInt(raw[0] + raw[0], 16),
+        parseInt(raw[1] + raw[1], 16),
+        parseInt(raw[2] + raw[2], 16)
+      ]
+    }
+    return [
+      parseInt(raw.slice(0, 2), 16),
+      parseInt(raw.slice(2, 4), 16),
+      parseInt(raw.slice(4, 6), 16)
+    ]
+  }
+  const rgbMatch = /^rgba?\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})/i.exec(trimmed)
+  if (rgbMatch) {
+    return [
+      Math.min(255, Number(rgbMatch[1])),
+      Math.min(255, Number(rgbMatch[2])),
+      Math.min(255, Number(rgbMatch[3]))
+    ]
+  }
+  return null
+}
+
+/**
+ * WCAG 2.1 relative luminance (0 = black, 1 = white).
+ */
+export function getRelativeLuminance(color: string): number | null {
+  const rgb = parseRgbColor(color)
+  if (!rgb) return null
+  const toLinear = (channel: number): number => {
+    const s = channel / 255
+    return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4)
+  }
+  const [r, g, b] = rgb
+  return 0.2126 * toLinear(r) + 0.7152 * toLinear(g) + 0.0722 * toLinear(b)
+}
+
+/**
+ * WCAG 2.1 contrast ratio between two relative luminance values.
+ */
+export function getContrastRatio(l1: number, l2: number): number {
+  const lighter = Math.max(l1, l2)
+  const darker = Math.min(l1, l2)
+  return (lighter + 0.05) / (darker + 0.05)
+}
+
+const DARK_INK_LUMINANCE = getRelativeLuminance('#0f172a')!
+const WHITE_LUMINANCE = 1
+
+/**
+ * Pick the higher-contrast foreground color (#0f172a vs #ffffff) for an icon or check
+ * drawn on top of an account color swatch.
+ */
+export function getContrastForeground(backgroundColor: string): '#0f172a' | '#ffffff' {
+  const bgLum = getRelativeLuminance(backgroundColor)
+  if (bgLum === null) return '#ffffff'
+  const contrastWithDark = getContrastRatio(bgLum, DARK_INK_LUMINANCE)
+  const contrastWithWhite = getContrastRatio(bgLum, WHITE_LUMINANCE)
+  return contrastWithDark > contrastWithWhite ? '#0f172a' : '#ffffff'
+}
+
 /**
  * Resize an uploaded image file (PNG, JPG, WebP, SVG, ICO, GIF) into a crisp
  * square PNG data URL suitable for storing in accounts.icon.
@@ -179,15 +246,16 @@ export const AccountBadge: React.FC<{
 
   const box = size === 'xs' ? 'h-4 w-4' : size === 'md' ? 'h-5 w-5' : 'h-[18px] w-[18px]'
   const iconPx = size === 'xs' ? 9 : size === 'md' ? 11 : 10
+  const fgColor = getContrastForeground(color)
   return (
     <span
-      className={`inline-flex shrink-0 items-center justify-center rounded-full text-white shadow-sm ${
+      className={`inline-flex shrink-0 items-center justify-center rounded-full shadow-sm ${
         borderColor ? 'border-[1.5px]' : ''
       } ${box}`}
-      style={{ background: color, borderColor }}
+      style={{ background: color, borderColor, color: fgColor }}
       title={title}
     >
-      <AccountIcon icon={icon} size={iconPx} color="#ffffff" />
+      <AccountIcon icon={icon} size={iconPx} color={fgColor} />
     </span>
   )
 }
