@@ -3,6 +3,7 @@ import { AlertCircle, ArrowUpCircle, Check, ChevronDown, ChevronRight, Copy, Dow
 import QRCode from 'qrcode'
 import { useAppStore } from '../store/useAppStore'
 import { AccountBadge, isCustomAccountIcon, resizeImageFileToIconDataUrl } from './AccountIcon'
+import { PrivacySettingsSection } from './settings/PrivacySettings'
 import { isMac } from '../utils/platform'
 import { detectPresetByEmail, MAIL_PROVIDER_PRESETS, type MailProviderPreset } from '../utils/mailPresets'
 import {
@@ -3612,46 +3613,16 @@ export const SettingsModal: React.FC = () => {
 
             {/* PRIVACY TAB */}
             {tab === 'privacy' && (
-              <div className="space-y-4">
-                <label className="flex items-center justify-between rounded-xl border p-4" style={{ borderColor: 'var(--border-subtle)' }}>
-                  <div>
-                    <div className="text-[13px] font-semibold">Strip tracking pixels</div>
-                    <div className="text-[12px]" style={{ color: 'var(--text-muted)' }}>
-                      Removes invisible 1×1 open-tracking images before rendering emails.
-                    </div>
-                  </div>
-                  <input
-                    type="checkbox"
-                    checked={draft.privacy.stripTrackingPixels}
-                    onChange={(e) =>
-                      void updateAndSave({
-                        ...draft,
-                        privacy: { ...draft.privacy, stripTrackingPixels: e.target.checked }
-                      })
-                    }
-                  />
-                </label>
-
-                <label className="flex items-center justify-between rounded-xl border p-4" style={{ borderColor: 'var(--border-subtle)' }}>
-                  <div>
-                    <div className="text-[13px] font-semibold">Block remote images</div>
-                    <div className="text-[12px]" style={{ color: 'var(--text-muted)' }}>
-                      Images and styling from the web stay hidden, so senders cannot tell when you open a message. Choose
-                      Load images on a message, or Always load from its sender.
-                    </div>
-                  </div>
-                  <input
-                    type="checkbox"
-                    checked={draft.privacy.blockRemoteImages}
-                    onChange={(e) =>
-                      void updateAndSave({
-                        ...draft,
-                        privacy: { ...draft.privacy, blockRemoteImages: e.target.checked }
-                      })
-                    }
-                  />
-                </label>
-              </div>
+              <PrivacySettingsSection
+                privacy={draft.privacy}
+                accounts={accounts}
+                onChange={(nextPrivacy) =>
+                  void updateAndSave({
+                    ...draft,
+                    privacy: nextPrivacy
+                  })
+                }
+              />
             )}
 
             {/* SNIPPETS TAB */}
