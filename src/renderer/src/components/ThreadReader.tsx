@@ -414,19 +414,23 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
     })
     setExpandedMsgIds(nextExpanded)
 
+    let raf2: number | undefined
     const raf1 = requestAnimationFrame(() => {
-      requestAnimationFrame(() => {
+      raf2 = requestAnimationFrame(() => {
         if (draftCardRef.current) {
           // A reply draft is waiting (or being written) above the messages: show that first
-          draftCardRef.current.scrollIntoView({ block: 'nearest', behavior: 'auto' })
+          draftCardRef.current.scrollIntoView?.({ block: 'nearest', behavior: 'auto' })
         } else if (msgs.length > 1 && latestMsgRef.current) {
-          latestMsgRef.current.scrollIntoView({ block: 'start', behavior: 'auto' })
+          latestMsgRef.current.scrollIntoView?.({ block: 'start', behavior: 'auto' })
         } else if (scrollContainerRef.current) {
           scrollContainerRef.current.scrollTop = 0
         }
       })
     })
-    return () => cancelAnimationFrame(raf1)
+    return () => {
+      cancelAnimationFrame(raf1)
+      if (raf2 !== undefined) cancelAnimationFrame(raf2)
+    }
   }, [selectedThread])
 
   useEffect(() => {

@@ -6,23 +6,29 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-16
+
 ### Added
-- **In-app updater with Stable and Main channels:** Added channel selection (`Stable` default, `Main` for maintainers on a local git checkout) in **Settings › Updates**, backed by quiet startup and 45-minute background update checks.
-- **Version & commit-delta display:** EveryBox now displays its running build identity as `EveryBox vX.Y.Z` on tagged releases or `EveryBox vX.Y.Z+N · <short-sha>` when ahead of the latest tag, clearly separated from connected services (such as the Mobile Companion Bridge).
-- **Bright `Update available` button & pre-update confirmation dialog:** Surfaces a high-contrast clickable `Update available` button across all three desktop shells (EveryBox, Classic Outlook, Gmail) only when an update is ready, opening a pre-update modal showing the version transition, next steps, connected service restarts, and any active work (unsent drafts, active syncs, scheduled sends) before applying.
-- **Automated update apply & progress banner:** Supports downloading and launching Windows installers on `Stable`, `git pull --ff-only` + rebuild + relaunch on clean `Main` checkouts, and a slim top banner reserved exclusively for active download/build/restart progress or errors.
-- **Unified calendar event editor & remote-first deletes:** Added an integrated event editor modal with undoable multi-account deletion and remote-first delete error surfacing.
-- **Background AI failover & composer minimize dock:** Added explicit background provider failover with HTTP retries/backoff and a Gmail-style minimize-to-bottom composer dock.
+- **In-app updater with Stable & Main channels:** Added channel selection (`Stable` default, `Main` for maintainers on a local git checkout) in **Settings › Updates**, quiet startup + 45-minute background checks, always-visible `RunningVersionBadge` (`EveryBox vX.Y.Z` / `vX.Y.Z+N · <short-sha>`), bright `Update available` button across all three shells, pre-update confirmation modal, and automated installer/rebuild apply with slim progress banner.
+- **Fast mail arrival & sync health:** Added per-account IMAP IDLE push watchers, configurable Gmail polling cadence, immediate sync on app launch & OS sleep/wake, per-account sync pause/resume, and structured sync error classification with 1-click **Reconnect** / **Retry** in the Sidebar.
+- **Persistent remote mutation outbox & draft durability:** Enqueued archive, trash, move, read/unread, star, and delete mutations in SQLite (`remote_mutation_outbox`) with retry/backoff, IMAP `UIDVALIDITY` reconciliation, in-place draft upsert, SQLite composer autosaves, and persisted draft attachment authorization.
+- **Combined Calendar real RSVPs, event editor & conflict detection:** Added unified `EventEditorModal` with undoable multi-account deletion and remote-first delete error surfacing, real Accept/Maybe/Decline RSVPs (Google Calendar & CalDAV/iTIP) with inline cross-account conflict warnings, cancelled-meeting removal, and selection-to-event date/time parsing.
+- **Private AI streaming, failover, Autopilot & Assistant:** Added live token streaming, multi-turn Assistant memory, structured error cards with Retry/Settings, explicit background provider failover with HTTP retries/backoff, Review & Preview Matches for Autopilot rules, and persisted AI rule verdicts across restarts.
+- **Email formatting, composer & selection upgrades:** Overhauled HTML email reader and rich composer fidelity, added Gmail-style minimize-to-bottom composer dock, `Ctrl/Cmd+Click` / `Shift+Click` / `Shift+Arrow` multi-select, `Shift+Delete` permanent delete, customizable Send shortcut, cross-account drag-and-drop moves, Smart Intent Bar, native Windows attachment file icons, and inline `cid:` image resolution.
+- **Encrypted Mobile Companion Bridge & Android sync parity:** Sealed LAN/VPN desktop-to-phone sync with XChaCha20-Poly1305, single-use QR pairing, dedicated Phone Sync settings tab with per-device/bulk revocation, port-conflict retry, and Android IMAP IDLE / WorkManager / opt-in Instant Mail sync.
+- **5-theme visual craft, modular Settings & Experience Shells parity:** Refined Dark, Black (OLED), Graphite, Light, and Paper themes with WCAG-calibrated tokens, visual palette swatches in modular Settings, skeleton loaders, matched Windows titlebar chrome, and full parity across EveryBox, Classic Outlook, and Gmail shells.
 - **Feature map:** Added `FEATURE-MAP.md` indexing all user-facing capabilities and verification links.
 
 ### Changed
-- **Faster mail listing & database layout:** Reordered `messages` table columns so small metadata columns precede bodies, eliminating disk body reads during folder listing, and added attachment indexes plus trigger-maintained mobile FTS5 rowid lookups.
-- **Background sync freshness on Windows:** Kept background sync cadence and occluded-window renderer updates fresh on Windows.
-- **Demo mode & onboarding defaults:** Added a persistent demo mode banner, guided Gmail OAuth setup, and graceful unconfigured AI defaults.
+- **Major startup & rendering performance:** Cut cold startup from ~15s to ~1s with deferred background passes and single-instance enforcement; reordered SQLite `messages` columns so bodies sit last (eliminating disk body reads during folder listing); added virtualized `ThreadList`, granular `glassmail:data-updated` topic refreshes, per-pane React `ErrorBoundary` recovery, and unthrottled background renderer freshness on Windows.
+- **Demo mode & onboarding defaults:** Added a persistent Demo Mode banner, guided Gmail OAuth setup, and graceful unconfigured AI defaults.
 
 ### Fixed
-- **Dark-mode email readability & theme tokens:** Improved HTML email readability in dark mode and standardized `--accent-btn` tokens.
-- **Mobile sync parity:** Fixed Sent-in-Inbox handling, folder role recomputation, and companion bridge parity with desktop.
+- **Keyboard shortcuts, Triage, Undo & search:** Refined directional navigation, Triage flow, `Ctrl+Z` undo across IMAP/Gmail, unopened/unmodified draft handling, people-matching search, and dark-mode HTML email readability.
+- **Mobile sync parity:** Fixed Sent-in-Inbox handling, folder role recomputation, Gmail History API reconciliation, and companion bridge parity with desktop.
+
+### Security
+- **Commercial security & MCP privacy hardening:** Hardened read-only local MCP server filtering (per-account, folder, and sender/domain/subdomain rules across all queries) with native confirmation on visibility widening, enforced default remote-image blocking with **Settings › Privacy › Trusted Image Senders** revocation, added `Opens <host>` link tooltips and `userinfo@host` anti-phishing blocking, narrowed Gmail OAuth scopes, added native main-process confirmation gates for irreversible actions and cloud/CLI AI switches, locked down AI CLI bridges with tools disabled, and encrypted Android SQLCipher storage.
 
 ## [0.2.1] - 2026-11-28
 
