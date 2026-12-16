@@ -427,9 +427,9 @@ export const EventEditorModal: React.FC<EventEditorModalProps> = ({
               <span
                 className="inline-flex shrink-0 items-center gap-1 rounded-full border px-2 py-0.5 text-[10.5px] font-semibold"
                 style={{
-                  background: 'rgba(245, 184, 65, 0.14)',
-                  borderColor: 'rgba(229, 164, 36, 0.35)',
-                  color: '#e5a424'
+                  background: 'var(--warning-soft)',
+                  borderColor: 'color-mix(in srgb, var(--warning) 35%, transparent)',
+                  color: 'var(--warning)'
                 }}
               >
                 <Lock size={10} />
@@ -470,13 +470,13 @@ export const EventEditorModal: React.FC<EventEditorModalProps> = ({
                 role="status"
                 className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border px-3.5 py-2.5 text-[12px]"
                 style={{
-                  background: 'rgba(245, 184, 65, 0.10)',
-                  borderColor: 'rgba(229, 164, 36, 0.32)',
+                  background: 'var(--warning-soft)',
+                  borderColor: 'color-mix(in srgb, var(--warning) 32%, transparent)',
                   color: 'var(--text-primary)'
                 }}
               >
                 <div className="flex min-w-0 items-center gap-2">
-                  <Lock size={13} className="shrink-0" style={{ color: '#e5a424' }} />
+                  <Lock size={13} className="shrink-0" style={{ color: 'var(--warning)' }} />
                   <span>
                     {isClassicOutlook
                       ? 'Synced Classic Outlook events are read-only here so local edits do not drift from Outlook.'
@@ -907,12 +907,12 @@ export const EventEditorModal: React.FC<EventEditorModalProps> = ({
                   aria-label="Schedule conflict warning"
                   className="space-y-1 rounded-lg border px-3 py-2 text-[12px]"
                   style={{
-                    background: 'rgba(245, 184, 65, 0.10)',
-                    borderColor: 'rgba(229, 164, 36, 0.35)',
+                    background: 'var(--warning-soft)',
+                    borderColor: 'color-mix(in srgb, var(--warning) 35%, transparent)',
                     color: 'var(--text-primary)'
                   }}
                 >
-                  <div className="flex items-center gap-1.5 font-semibold" style={{ color: '#e5a424' }}>
+                  <div className="flex items-center gap-1.5 font-semibold" style={{ color: 'var(--warning)' }}>
                     <AlertTriangle size={13} className="shrink-0" />
                     <span>
                       Conflicts with {liveConflicts.length} event{liveConflicts.length === 1 ? '' : 's'}

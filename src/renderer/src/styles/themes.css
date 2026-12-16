@@ -18,7 +18,16 @@
   --accent-soft: rgba(59, 130, 246, 0.18);
   --accent-text: #60a5fa;
   --danger: #f06060;
+  --danger-soft: rgba(240, 96, 96, 0.16);
+  --warning: #f5b841;
+  --warning-soft: rgba(245, 184, 65, 0.16);
+  --star: #f5b841;
   --success: #2dd4bf;
+  --success-soft: rgba(45, 212, 191, 0.15);
+  --account-wash-focused: 18%;
+  --account-wash-active: 13%;
+  --account-wash-tail: 4%;
+  --account-rail-opacity: 0.85;
 }
 
 [data-theme="black"] {
@@ -38,7 +47,16 @@
   --accent-soft: rgba(59, 130, 246, 0.2);
   --accent-text: #60a5fa;
   --danger: #f06060;
+  --danger-soft: rgba(240, 96, 96, 0.18);
+  --warning: #f5b841;
+  --warning-soft: rgba(245, 184, 65, 0.18);
+  --star: #f5b841;
   --success: #2dd4bf;
+  --success-soft: rgba(45, 212, 191, 0.17);
+  --account-wash-focused: 28%;
+  --account-wash-active: 22%;
+  --account-wash-tail: 9%;
+  --account-rail-opacity: 1;
 }
 
 [data-theme="graphite"] {
@@ -58,7 +76,16 @@
   --accent-soft: rgba(59, 130, 246, 0.18);
   --accent-text: #60a5fa;
   --danger: #f06060;
+  --danger-soft: rgba(240, 96, 96, 0.16);
+  --warning: #f5b841;
+  --warning-soft: rgba(245, 184, 65, 0.16);
+  --star: #f5b841;
   --success: #2dd4bf;
+  --success-soft: rgba(45, 212, 191, 0.15);
+  --account-wash-focused: 18%;
+  --account-wash-active: 13%;
+  --account-wash-tail: 4%;
+  --account-rail-opacity: 0.85;
 }
 
 [data-theme="light"] {
@@ -78,7 +105,16 @@
   --accent-soft: rgba(37, 99, 235, 0.12);
   --accent-text: #1d4ed8;
   --danger: #d13438;
-  --success: #0d9488;
+  --danger-soft: rgba(209, 52, 56, 0.11);
+  --warning: #92400e;
+  --warning-soft: rgba(146, 64, 14, 0.12);
+  --star: #e5a424;
+  --success: #0f766e;
+  --success-soft: rgba(15, 118, 110, 0.12);
+  --account-wash-focused: 18%;
+  --account-wash-active: 13%;
+  --account-wash-tail: 4%;
+  --account-rail-opacity: 0.85;
 }
 
 [data-theme="paper"] {
@@ -98,7 +134,16 @@
   --accent-soft: rgba(37, 99, 235, 0.13);
   --accent-text: #1d4ed8;
   --danger: #c63838;
+  --danger-soft: rgba(198, 56, 56, 0.12);
+  --warning: #92400e;
+  --warning-soft: rgba(146, 64, 14, 0.13);
+  --star: #e5a424;
   --success: #0f766e;
+  --success-soft: rgba(15, 118, 110, 0.12);
+  --account-wash-focused: 18%;
+  --account-wash-active: 13%;
+  --account-wash-tail: 4%;
+  --account-rail-opacity: 0.85;
 }
 
 /* Outlook Classic Experience Theme Overrides (for shared modals, Calendar, Composer, Assistant) */
@@ -120,7 +165,12 @@
   --accent-soft: rgba(15, 108, 189, 0.13);
   --accent-text: #0f6cbd;
   --danger: #d13438;
+  --danger-soft: rgba(209, 52, 56, 0.11);
+  --warning: #92400e;
+  --warning-soft: rgba(146, 64, 14, 0.12);
+  --star: #e5a424;
   --success: #107c10;
+  --success-soft: rgba(16, 124, 16, 0.12);
 }
 
 [data-ui-theme="outlook-classic"][data-theme="dark"],
@@ -142,7 +192,12 @@
   --accent-soft: rgba(75, 160, 232, 0.18);
   --accent-text: #4ba0e8;
   --danger: #f1707b;
+  --danger-soft: rgba(241, 112, 123, 0.16);
+  --warning: #f5b841;
+  --warning-soft: rgba(245, 184, 65, 0.16);
+  --star: #f5b841;
   --success: #54b054;
+  --success-soft: rgba(84, 176, 84, 0.16);
 }
 
 /* Gmail Experience Theme Overrides (for shared modals, Calendar, Composer, Assistant) */
@@ -164,7 +219,12 @@
   --accent-soft: rgba(11, 87, 208, 0.12);
   --accent-text: #0b57d0;
   --danger: #d93025;
+  --danger-soft: rgba(217, 48, 37, 0.11);
+  --warning: #92400e;
+  --warning-soft: rgba(146, 64, 14, 0.12);
+  --star: #e5a424;
   --success: #188038;
+  --success-soft: rgba(24, 128, 56, 0.12);
 }
 
 [data-ui-theme="gmail"][data-theme="dark"],
@@ -186,7 +246,12 @@
   --accent-soft: rgba(138, 180, 248, 0.16);
   --accent-text: #8ab4f8;
   --danger: #f28b82;
+  --danger-soft: rgba(242, 139, 130, 0.16);
+  --warning: #f5b841;
+  --warning-soft: rgba(245, 184, 65, 0.16);
+  --star: #f5b841;
   --success: #81c995;
+  --success-soft: rgba(129, 201, 149, 0.16);
 }
 
 * {
