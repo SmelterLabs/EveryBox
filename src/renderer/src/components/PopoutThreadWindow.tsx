@@ -10,6 +10,7 @@ import {
   matchesShortcutAction
 } from '../utils/shortcuts'
 import { buildReplyComposerState } from '../utils/replyHelper'
+import { formatSnoozeLabel, getTomorrowMorningTime } from '../utils/snoozeTime'
 
 export const PopoutThreadWindow: React.FC<{ threadId: string }> = ({ threadId }) => {
   const {
@@ -161,7 +162,8 @@ export const PopoutThreadWindow: React.FC<{ threadId: string }> = ({ threadId })
       }
       if (match('snooze')) {
         e.preventDefault()
-        void snoozeThreads([selectedThread.id], Date.now() + 24 * 3600_000, 'Tomorrow')
+        const until = getTomorrowMorningTime()
+        void snoozeThreads([selectedThread.id], until, formatSnoozeLabel(until))
         return
       }
       if (match('star')) {

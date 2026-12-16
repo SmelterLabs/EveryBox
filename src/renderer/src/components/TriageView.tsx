@@ -6,6 +6,7 @@ import { plainTextToSafeHtml } from '../utils/sanitizeHtml'
 import { AIDraftCard, buildAIDraftSendPayload } from './AIDraftCard'
 import { AISetupCard, isRendererAIUnconfigured } from './AISetupCard'
 import { buildReplyComposerState } from '../utils/replyHelper'
+import { formatSnoozeLabel, getTomorrowMorningTime } from '../utils/snoozeTime'
 import {
   formatComboForDisplay,
   getEffectiveShortcut,
@@ -194,7 +195,8 @@ export const TriageView: React.FC = () => {
         void archiveThreads([currentSummary.id])
       } else if (match('snooze')) {
         e.preventDefault()
-        void snoozeThreads([currentSummary.id], Date.now() + 24 * 3600_000, 'Tomorrow')
+        const until = getTomorrowMorningTime()
+        void snoozeThreads([currentSummary.id], until, formatSnoozeLabel(until))
       } else if (match('star')) {
         e.preventDefault()
         void toggleStarThread(currentSummary.id, currentSummary.isStarred)
@@ -678,9 +680,11 @@ export const TriageView: React.FC = () => {
               Delete
             </button>
             <button
-              onClick={() =>
-                currentSummary && void snoozeThreads([currentSummary.id], Date.now() + 24 * 3600_000, 'Tomorrow')
-              }
+              onClick={() => {
+                if (!currentSummary) return
+                const until = getTomorrowMorningTime()
+                void snoozeThreads([currentSummary.id], until, formatSnoozeLabel(until))
+              }}
               className="flex items-center gap-1.5 hover:opacity-80"
             >
               <kbd className="rounded border px-1.5 py-0.5 text-[10.5px]" style={{ borderColor: 'var(--border-strong)' }}>

@@ -330,11 +330,10 @@ describe('natural-language search parser & pill dismissal', () => {
 })
 
 describe('stripTrackingPixels refinement', () => {
-  it('keeps explicit layout spacers and inline data URIs', () => {
+  it('keeps static CDN layout spacers without query strings or opaque segments and inline data URIs', () => {
     const html = [
       '<img src="https://cdn.example.com/spacer.gif" width="1" height="1">',
-      '<img src="https://cdn.example.com/decor.png" width="1" height="1" role="presentation">',
-      '<img src="https://cdn.example.com/line.png" class="table-spacer" width="1" height="1">',
+      '<img src="https://cdn.example.com/assets/images/line.png" width="1" height="1">',
       '<img src="https://cdn.example.com/divider.png" height="1">',
       '<img src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" width="1" height="1">'
     ].join('')
@@ -343,8 +342,12 @@ describe('stripTrackingPixels refinement', () => {
     expect(res.html).toBe(html)
   })
 
-  it('blocks opaque-path 1x1 pixels, width-only/height-only pixels, hidden images, and tracker-URL spacers', () => {
+  it('blocks role=presentation trackers, tokenized spacer paths, query-string spacers, opaque-path pixels, and width-only pixels', () => {
     const html = [
+      '<img src="https://mail.shop.example/o/eyJ1IjoxMjN9" width="1" height="1" role="presentation">',
+      '<img src="https://mail.shop.example/o/eyJ1IjoxMjN9/blank.gif" width="1" height="1">',
+      '<img src="https://cdn.example.com/spacer.gif?t=1" width="1" height="1">',
+      '<img src="https://cdn.example.com/decor.png" width="1" height="1" role="presentation">',
       '<img src="https://links.shop.com/o/eJyMkE1u" width="1" height="1">',
       '<img src="https://t.news.com/open?id=1" width="1">',
       '<img src="https://links.shop.com/o/eJyMkE1u" height="1">',
@@ -357,7 +360,7 @@ describe('stripTrackingPixels refinement', () => {
       '<img src="https://example.com/photo.jpg" width="300" height="200">'
     ].join('')
     const res = stripTrackingPixels(html)
-    expect(res.trackersBlocked).toBe(9)
+    expect(res.trackersBlocked).toBe(13)
     expect(res.html).toBe('<img src="https://example.com/photo.jpg" width="300" height="200">')
   })
 })

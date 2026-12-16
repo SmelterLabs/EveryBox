@@ -143,6 +143,15 @@ describe('unified shortcut map and gating helpers', () => {
     expect(matchesShortcutAction(keyEvent({ key: 'r', ctrlKey: true }), 'reply', overrides)).toBe(false)
   })
 
+  it('suppresses implicit aliases on other actions when claimed by a user custom override', () => {
+    const overrides = { inboxHome: 'Mod+R' }
+    // Ctrl+R is claimed by inboxHome, so reply's legacy Mod+R alias must not intercept it
+    expect(matchesShortcutAction(keyEvent({ key: 'r', ctrlKey: true }), 'reply', overrides)).toBe(false)
+    expect(matchesShortcutAction(keyEvent({ key: 'r', ctrlKey: true }), 'inboxHome', overrides)).toBe(true)
+    // Reply's primary key 'R' still works
+    expect(matchesShortcutAction(keyEvent({ key: 'r' }), 'reply', overrides)).toBe(true)
+  })
+
   it('replaces Alt+Ctrl+S with a conflict-free Composer snippet shortcut', () => {
     expect(COMPOSER_SNIPPET_SHORTCUT).toBe('Mod+Shift+S')
     expect(COMPOSER_SNIPPET_SHORTCUT.includes('Alt')).toBe(false)

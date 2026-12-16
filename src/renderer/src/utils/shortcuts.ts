@@ -209,6 +209,14 @@ export function getEffectiveShortcut(
   return custom || getDefaultShortcut(id)
 }
 
+function normalizeComboKey(combo: string): string {
+  return combo
+    .split('+')
+    .map((p) => p.trim().toLowerCase())
+    .filter(Boolean)
+    .join('+')
+}
+
 export function getShortcutCombos(
   id: ShortcutActionId,
   overrides?: Partial<Record<ShortcutActionId, string>>
@@ -218,7 +226,17 @@ export function getShortcutCombos(
   const def = DEF_BY_ID.get(id)
   if (!def) return []
   const primary = isMac ? def.defaultMac : def.defaultWin
-  return [primary, ...(def.aliases || [])]
+  const aliases = def.aliases || []
+  if (!overrides || aliases.length === 0) {
+    return [primary, ...aliases]
+  }
+  const claimedByOverrides = new Set(
+    Object.entries(overrides)
+      .filter(([otherId, combo]) => otherId !== id && Boolean(combo?.trim()))
+      .map(([, combo]) => normalizeComboKey(combo!))
+  )
+  const filteredAliases = aliases.filter((alias) => !claimedByOverrides.has(normalizeComboKey(alias)))
+  return [primary, ...filteredAliases]
 }
 
 export function matchesShortcutAction(

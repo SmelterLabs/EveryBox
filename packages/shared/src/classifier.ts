@@ -196,11 +196,23 @@ const IMG_DIMENSION_PATTERNS = {
 const TRACKER_1X1_URL_RE =
   /(?:\/(?:track|tracking|open|opens|pixel|pixels|beacon|collect|imp|impression|telemetry|analytics|spy|e\/o|wf\/open|[otpx]\.gif)(?:[/?#.]|$)|[?&](?:uid|mid|eid|rid|cid|tid|sid|id|user_?id|msg_?id|email|recipient|campaign|utm_|token|hash|sig)=)/i
 
-const LAYOUT_SPACER_SRC_RE =
-  /(?:^|[/._-])(?:spacer|blank|clear|trans(?:parent)?|shim|divider|border|line|empty)\.(?:gif|png|jpe?g|webp|svg)(?:[?#]|$)/i
+// Only static CDN/asset spacer filenames with no query string and no opaque or single-letter path segments
+const STATIC_SPACER_FILENAME_RE =
+  /\/(?:spacer|blank|clear|trans(?:parent)?|shim|divider|border|line|empty)\.(?:gif|png|jpe?g|webp|svg)$/i
 
-const LAYOUT_SPACER_ATTR_RE =
-  /\b(?:role\s*=\s*(?:"(?:presentation|none)"|'(?:presentation|none)'|(?:presentation|none)\b)|class\s*=\s*(?:"[^"]*\b(?:spacer|divider)\b[^"]*"|'[^']*\b(?:spacer|divider)\b[^']*'))/i
+const OPAQUE_PATH_SEGMENT_RE =
+  /(?:^[0-9a-f]{8,}$|^[a-z0-9_-]{16,}$|(?=[a-z0-9_-]*\d)(?=[a-z0-9_-]*[a-z])[a-z0-9_-]{6,}$)/i
+
+function isStaticLayoutSpacerUrl(src: string): boolean {
+  if (src.includes('?')) return false
+  const clean = src.split('#')[0]
+  if (!STATIC_SPACER_FILENAME_RE.test(clean)) return false
+  if (TRACKER_1X1_URL_RE.test(clean)) return false
+  const pathMatch = clean.match(/^(?:https?:)?\/\/[^/]+(\/.*)$/)
+  if (!pathMatch) return false
+  const segments = pathMatch[1].split('/').filter(Boolean).slice(0, -1)
+  return segments.every((seg) => seg.length >= 2 && seg.length <= 24 && !OPAQUE_PATH_SEGMENT_RE.test(seg))
+}
 
 export function stripTrackingPixels(html: string): { html: string; trackersBlocked: number } {
   if (!html) return { html: '', trackersBlocked: 0 }
@@ -237,8 +249,7 @@ export function stripTrackingPixels(html: string): { html: string; trackersBlock
       isKnownTracker = KNOWN_TRACKER_HOST_PREFIXES.some((prefix) => host.startsWith(prefix) || host.includes('.' + prefix))
     }
 
-    const isLayoutSpacer = LAYOUT_SPACER_SRC_RE.test(src) || LAYOUT_SPACER_ATTR_RE.test(tag)
-    const is1x1Tracker = is1x1 && isRemoteSrc && (!isLayoutSpacer || TRACKER_1X1_URL_RE.test(src))
+    const is1x1Tracker = is1x1 && isRemoteSrc && !isStaticLayoutSpacerUrl(src)
 
     if (isKnownTracker || isHidden || is1x1Tracker) {
       count += 1

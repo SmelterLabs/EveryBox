@@ -9,6 +9,7 @@ import {
   matchesShortcutAction
 } from './utils/shortcuts'
 import { buildReplyComposerState } from './utils/replyHelper'
+import { formatSnoozeLabel, getTomorrowMorningTime } from './utils/snoozeTime'
 import { useAppStore } from './store/useAppStore'
 import { Sidebar } from './components/Sidebar'
 import { ThreadList } from './components/ThreadList'
@@ -348,7 +349,8 @@ export const App: React.FC = () => {
 
       if (match('snooze') && actionTargets.length > 0) {
         e.preventDefault()
-        void snoozeThreads(actionTargets, Date.now() + 24 * 3600_000, 'Tomorrow')
+        const until = getTomorrowMorningTime()
+        void snoozeThreads(actionTargets, until, formatSnoozeLabel(until))
         return
       }
 
