@@ -13,6 +13,7 @@ import { GOOGLE_OAUTH_SECRET_KEY, SecretStore, getGoogleOAuthClientSecret } from
 import { isAppRendererFile, isAppRendererUrl } from './security/navigation'
 import { newCredentialDestinations, newRemoteAiHosts, parseSendEmailPayload } from './security/ipc-input'
 import { connectionFailureMessage, localAiDetectUrl, parseAutopilotRule } from './security/guards'
+import { buildCancelledInviteRemovePrompt, buildRemoteCalendarDeletePrompt } from './security/calendar-confirm'
 import {
   ATTACHMENT_CACHE_DIR,
   OPENS_DIRECTLY,
@@ -58,6 +59,8 @@ import type {
   AppUpdateCheckOptions,
   AppUpdateStatus,
   AutopilotRule,
+  CalendarRsvpResult,
+  CalendarRsvpStatus,
   ComposerAttachment,
   CreateCalendarEventPayload,
   CreateReminderPayload,
@@ -1616,6 +1619,11 @@ function registerIpc(): void {
     broadcastDataUpdated()
     return res
   })
+  ipcMain.handle('calendar:sync-range', async (_, startAt: number, endAt: number, accountIds?: string[]) => {
+    const res = await calendarManager.syncRange(startAt, endAt, accountIds)
+    if (res.synced > 0) broadcastDataUpdated()
+    return res
+  })
   ipcMain.handle('calendar:create', async (_, payload: CreateCalendarEventPayload) => {
     const res = await calendarManager.createEvent(payload)
     broadcastDataUpdated()
@@ -1626,19 +1634,82 @@ function registerIpc(): void {
     if (res.ok) broadcastDataUpdated()
     return res
   })
+  ipcMain.handle(
+    'calendar:respond-event',
+    async (_, eventId: string, response: CalendarRsvpStatus): Promise<CalendarRsvpResult> => {
+      const res = await calendarManager.respondToEvent(eventId, response)
+      if (res.ok) broadcastDataUpdated()
+      return res
+    }
+  )
+  ipcMain.handle(
+    'calendar:respond-invite',
+    async (_, threadId: string, messageId: string, response: CalendarRsvpStatus): Promise<CalendarRsvpResult> => {
+      const res = await calendarManager.respondToInvite(threadId, messageId, response)
+      if (res.ok) broadcastDataUpdated()
+      return res
+    }
+  )
   ipcMain.handle('calendar:add-invite', async (_, threadId: string, messageId: string) => {
     const res = await calendarManager.addInvite(threadId, messageId)
-    broadcastDataUpdated()
+    if (res.ok) broadcastDataUpdated()
     return res
   })
-  ipcMain.handle('calendar:remove-cancelled-invite', async (_, threadId: string, messageId: string) => {
+  ipcMain.handle('calendar:remove-cancelled-invite', async (event, threadId: string, messageId: string) => {
+    const message = db.getThreadDetail(threadId)?.messages.find((m) => m.id === messageId)
+    const invite = message?.calendarInvite
+    if (message && invite) {
+      const account = db.getAccount(message.accountId)
+      const storedEvent = invite.calendarEventId ? db.getCalendarEventById(invite.calendarEventId) : null
+      const caldavSeriesCount =
+        storedEvent?.source === 'caldav' && storedEvent.caldavObjectUrl
+          ? db
+              .listCalendarEvents(
+                storedEvent.startAt - 365 * 24 * 3600_000,
+                storedEvent.startAt + 365 * 24 * 3600_000,
+                [storedEvent.accountId]
+              )
+              .filter((other) => other.caldavObjectUrl === storedEvent.caldavObjectUrl).length
+          : 0
+      const prompt = buildCancelledInviteRemovePrompt({
+        invite,
+        account,
+        storedEvent,
+        caldavSeriesCount
+      })
+      if (prompt && !(await confirmInMainProcess(event.sender, prompt))) {
+        return { ok: false, error: 'Removing was not confirmed.' }
+      }
+    }
     const res = await calendarManager.removeCancelledInvite(threadId, messageId)
-    broadcastDataUpdated()
+    if (res.ok) broadcastDataUpdated()
     return res
   })
-  ipcMain.handle('calendar:delete', async (_, eventId: string) => {
+  ipcMain.handle('calendar:delete', async (event, eventId: string) => {
+    const storedEvent = db.getCalendarEventById(eventId)
+    if (storedEvent) {
+      const account = db.getAccount(storedEvent.accountId)
+      const caldavSeriesCount =
+        storedEvent.source === 'caldav' && storedEvent.caldavObjectUrl
+          ? db
+              .listCalendarEvents(
+                storedEvent.startAt - 365 * 24 * 3600_000,
+                storedEvent.startAt + 365 * 24 * 3600_000,
+                [storedEvent.accountId]
+              )
+              .filter((other) => other.caldavObjectUrl === storedEvent.caldavObjectUrl).length
+          : 0
+      const prompt = buildRemoteCalendarDeletePrompt({
+        event: storedEvent,
+        account,
+        caldavSeriesCount
+      })
+      if (prompt && !(await confirmInMainProcess(event.sender, prompt))) {
+        return { ok: false, error: 'Deleting was not confirmed.' }
+      }
+    }
     const res = await calendarManager.deleteEvent(eventId)
-    broadcastDataUpdated()
+    if (res.ok) broadcastDataUpdated()
     return res
   })
   ipcMain.handle('calendar:import-ics', async (_, accountId: string) => {
@@ -1695,31 +1766,7 @@ function registerIpc(): void {
       }
     ): Promise<{ ok: boolean; id?: string; error?: string }> => {
       try {
-        const startAt = Date.parse(input.event.startIso)
-        if (!Number.isFinite(startAt)) {
-          return { ok: false, error: 'Invalid event start time.' }
-        }
-        const parsedEnd = input.event.endIso ? Date.parse(input.event.endIso) : NaN
-        const endAt = Number.isFinite(parsedEnd) && parsedEnd > startAt ? parsedEnd : startAt + 60 * 60_000
-
-        const descriptionParts: string[] = []
-        if (input.event.notes?.trim()) descriptionParts.push(input.event.notes.trim())
-        if (input.threadId) {
-          const detail = db.getThreadDetail(input.threadId)
-          if (detail?.subject) {
-            descriptionParts.push(`From email: ${detail.subject}`)
-          }
-        }
-
-        const res = await calendarManager.createEvent({
-          accountId: input.accountId,
-          title: input.event.title,
-          description: descriptionParts.join('\n\n'),
-          location: input.event.location,
-          startAt,
-          endAt,
-          allDay: false
-        })
+        const res = await calendarManager.createEventFromImplicit(input)
         if (res.ok) broadcastDataUpdated()
         return res
       } catch (err) {
@@ -1727,6 +1774,11 @@ function registerIpc(): void {
       }
     }
   )
+  ipcMain.handle('calendar:mark-implicit-added', (_, threadId: string, eventId: string) => {
+    const ok = db.markImplicitEventAdded(threadId, eventId)
+    if (ok) broadcastDataUpdated()
+    return { ok }
+  })
 
   // ---- AI Suite ----
   ipcMain.handle(

@@ -11,6 +11,8 @@ import type {
   AutopilotLogEntry,
   AutopilotRule,
   CalendarEvent,
+  CalendarRsvpResult,
+  CalendarRsvpStatus,
   CalendarSyncResult,
   ComposerAttachment,
   CreateCalendarEventPayload,
@@ -253,12 +255,23 @@ const api = {
     title?: string
   }): Promise<CalendarEvent | null> => ipcRenderer.invoke('calendar:find-for-invite', input),
   syncCalendars: (): Promise<CalendarSyncResult> => ipcRenderer.invoke('calendar:sync'),
+  syncCalendarRange: (startAt: number, endAt: number, accountIds?: string[]): Promise<CalendarSyncResult> =>
+    ipcRenderer.invoke('calendar:sync-range', startAt, endAt, accountIds),
   createCalendarEvent: (payload: CreateCalendarEventPayload): Promise<{ ok: boolean; id?: string; error?: string }> =>
     ipcRenderer.invoke('calendar:create', payload),
   updateCalendarEvent: (payload: UpdateCalendarEventPayload): Promise<{ ok: boolean; error?: string }> =>
     ipcRenderer.invoke('calendar:update', payload),
+  respondToCalendarEvent: (eventId: string, response: CalendarRsvpStatus): Promise<CalendarRsvpResult> =>
+    ipcRenderer.invoke('calendar:respond-event', eventId, response),
+  respondToInvite: (
+    threadId: string,
+    messageId: string,
+    response: CalendarRsvpStatus
+  ): Promise<CalendarRsvpResult> => ipcRenderer.invoke('calendar:respond-invite', threadId, messageId, response),
   addInviteToCalendar: (threadId: string, messageId: string): Promise<{ ok: boolean; id?: string; error?: string }> =>
     ipcRenderer.invoke('calendar:add-invite', threadId, messageId),
+  markImplicitEventAdded: (threadId: string, eventId: string): Promise<{ ok: boolean }> =>
+    ipcRenderer.invoke('calendar:mark-implicit-added', threadId, eventId),
   removeCancelledInvite: (threadId: string, messageId: string): Promise<{ ok: boolean; error?: string }> =>
     ipcRenderer.invoke('calendar:remove-cancelled-invite', threadId, messageId),
   deleteCalendarEvent: (eventId: string): Promise<{ ok: boolean; error?: string }> =>

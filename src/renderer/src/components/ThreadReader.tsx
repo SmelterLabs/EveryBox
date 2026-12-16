@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { plainTextToSafeHtml } from '../utils/sanitizeHtml'
 import {
   AlertTriangle,
@@ -40,8 +40,31 @@ import { AIDraftCard, buildAIDraftSendPayload } from './AIDraftCard'
 import { AISetupCard } from './AISetupCard'
 import { AttachmentBar } from './AttachmentBar'
 import { buildReplyComposerState } from '../utils/replyHelper'
-import type { EmailAddress, Message, ThreadAISummary, ThreadPreDraft } from '../../../shared/types'
-import { meetingLinkHost } from './calendar/eventUtils'
+import type {
+  CalendarEvent,
+  CalendarRsvpStatus,
+  EmailAddress,
+  Message,
+  ThreadAISummary,
+  ThreadPreDraft
+} from '../../../shared/types'
+import {
+  findConflictingEvents,
+  formatLocalDateInput,
+  formatLocalTimeInput,
+  formatTimeShort,
+  meetingLinkHost,
+  mergeDuplicateEvents,
+  normalizeEventTitleForMerge,
+  type MergedCalendarEvent,
+  type RichCalendarEvent
+} from './calendar/eventUtils'
+import {
+  EventEditorModal,
+  type EventEditorInitialValues,
+  type EventEditorSubmitData
+} from './calendar/EventEditorModal'
+import { extractEventDraftFromSelection } from './calendar/selectionEventParser'
 import { stripHiddenCharacters } from '../../../../packages/shared/src/classifier'
 
 function formatImplicitEventTime(startIso: string, endIso?: string): string {
@@ -92,9 +115,12 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
     clearPendingDraft,
     createReminder,
     openCalendarCreate,
+    loadThreadAiMetaBatch,
     reclassifyThread,
     dismissPreDraft,
     createCalendarEventFromImplicit,
+    confirmDialog,
+    openConfirm,
     saveSettings,
     showToast,
     refreshAll,
@@ -127,6 +153,12 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
   // Cancelled-meeting cards: the message being removed from the calendar, and those already removed
   const [removingInviteId, setRemovingInviteId] = useState<string | null>(null)
   const [removedInviteIds, setRemovedInviteIds] = useState<Record<string, boolean>>({})
+  const [rsvpBusyKey, setRsvpBusyKey] = useState<string | null>(null)
+  const [threadCalendarEvents, setThreadCalendarEvents] = useState<CalendarEvent[]>([])
+  const [implicitEditorState, setImplicitEditorState] = useState<{
+    threadId: string
+    initialValues: EventEditorInitialValues
+  } | null>(null)
 
   const scrollContainerRef = useRef<HTMLDivElement | null>(null)
   const draftCardRef = useRef<HTMLDivElement | null>(null)
@@ -136,6 +168,119 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
   const aiMeta = selectedThread ? threadAiMeta[selectedThread.id] : undefined
   const effectiveSummary = summary || aiMeta?.summary || null
   const loadingDraft = Boolean(selectedThread) && draftingThreadId === selectedThread?.id
+
+  const accountPriority = useMemo(() => new Map(accounts.map((a, idx) => [a.id, idx])), [accounts])
+  const mergedThreadCalendarEvents = useMemo(
+    () => mergeDuplicateEvents(threadCalendarEvents as RichCalendarEvent[], accountPriority),
+    [threadCalendarEvents, accountPriority]
+  )
+
+  // Fetch cross-account calendar events around any .ics invites or implicit event in this thread
+  useEffect(() => {
+    if (!selectedThread) {
+      setThreadCalendarEvents([])
+      return
+    }
+    const windows: { startAt: number; endAt: number }[] = []
+    for (const msg of selectedThread.messages) {
+      const inv = msg.calendarInvite
+      if (!inv || inv.allDay || inv.status === 'CANCELLED' || inv.method === 'CANCEL') continue
+      const s = Date.parse(inv.startIso)
+      if (!Number.isFinite(s)) continue
+      const parsedEnd = Date.parse(inv.endIso)
+      const e = Number.isFinite(parsedEnd) && parsedEnd > s ? parsedEnd : s + 60 * 60_000
+      windows.push({ startAt: s, endAt: e })
+    }
+    if (aiMeta?.implicitEvent && !aiMeta.implicitEvent.addedEventId) {
+      const s = Date.parse(aiMeta.implicitEvent.startIso)
+      if (Number.isFinite(s)) {
+        const parsedEnd = aiMeta.implicitEvent.endIso ? Date.parse(aiMeta.implicitEvent.endIso) : NaN
+        const e = Number.isFinite(parsedEnd) && parsedEnd > s ? parsedEnd : s + 60 * 60_000
+        windows.push({ startAt: s, endAt: e })
+      }
+    }
+    if (windows.length === 0) {
+      setThreadCalendarEvents([])
+      return
+    }
+    const minStart = Math.min(...windows.map((w) => w.startAt)) - 24 * 3600_000
+    const maxEnd = Math.max(...windows.map((w) => w.endAt)) + 24 * 3600_000
+    let cancelled = false
+    void (async () => {
+      try {
+        const list = await window.glassmail.listCalendarEvents(minStart, maxEnd)
+        if (!cancelled) setThreadCalendarEvents(list)
+      } catch {
+        if (!cancelled) setThreadCalendarEvents([])
+      }
+    })()
+    return () => {
+      cancelled = true
+    }
+  }, [
+    selectedThread?.id,
+    selectedThread?.messages.length,
+    aiMeta?.implicitEvent?.startIso,
+    aiMeta?.implicitEvent?.endIso,
+    aiMeta?.implicitEvent?.addedEventId
+  ])
+
+  const getConflictsForWindow = (
+    startAt: number,
+    endAt: number,
+    opts?: { excludeEventId?: string; summary?: string }
+  ): MergedCalendarEvent[] => {
+    const raw = findConflictingEvents(
+      {
+        startAt,
+        endAt,
+        allDay: false,
+        excludeEventIds: opts?.excludeEventId ? [opts.excludeEventId] : []
+      },
+      mergedThreadCalendarEvents
+    )
+    if (!opts?.summary) return raw
+    const normSummary = normalizeEventTitleForMerge(opts.summary)
+    return raw.filter((item) => {
+      const sameTitle = normalizeEventTitleForMerge(item.primary.title) === normSummary
+      const sameTime =
+        Math.abs(item.primary.startAt - startAt) <= 5 * 60_000 &&
+        Math.abs(item.primary.endAt - endAt) <= 5 * 60_000
+      return !(sameTitle && sameTime)
+    })
+  }
+
+  const renderConflictWarning = (conflicts: MergedCalendarEvent[], sourceAccountId: string) => {
+    if (conflicts.length === 0) return null
+    const first = conflicts[0]
+    const isCrossAccount = conflicts.some((c) => {
+      const accIds = c.occurrences.length > 0 ? c.occurrences.map((o) => o.accountId) : [c.primary.accountId]
+      return accIds.some((id) => id !== sourceAccountId)
+    })
+    const firstAccount = accounts.find((a) => a.id === first.primary.accountId)
+    const accountLabel = firstAccount?.name || first.primary.calendarName || first.primary.accountEmail
+    return (
+      <div
+        className="mt-2 flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[11.5px]"
+        style={{
+          background: 'rgba(245, 184, 65, 0.12)',
+          borderColor: 'rgba(245, 184, 65, 0.34)',
+          color: 'var(--text-primary)'
+        }}
+        role="status"
+      >
+        <AlertTriangle size={13} className="shrink-0" style={{ color: '#e5a424' }} />
+        <span className="min-w-0 truncate">
+          <span className="font-semibold">
+            {isCrossAccount ? 'Cross-account conflict' : 'Schedule conflict'}:
+          </span>{' '}
+          {first.primary.title} ({formatTimeShort(first.primary.startAt)} – {formatTimeShort(first.primary.endAt)}
+          {accountLabel ? ` · ${accountLabel}` : ''})
+          {conflicts.length > 1 ? ` +${conflicts.length - 1} more` : ''}
+        </span>
+      </div>
+    )
+  }
 
   const activePreDraft =
     localPreDraft && localPreDraft.threadId === selectedThread?.id && localPreDraft.status !== 'dismissed'
@@ -155,6 +300,8 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
     setShowSnoozeMenu(false)
     setShowRemindMenu(false)
     setContextMenu(null)
+    setImplicitEditorState(null)
+    setRsvpBusyKey(null)
   }, [selectedThread?.id])
 
   const generateAIDraft = async (voiceProfileId?: string) => {
@@ -395,12 +542,21 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
         {
           label: 'Create calendar event from selection',
           icon: <CalendarPlus size={13} />,
-          onClick: () =>
+          onClick: () => {
+            const extracted = extractEventDraftFromSelection(
+              info.selectedText,
+              selectedThread.lastMessageAt || Date.now()
+            )
             openCalendarCreate({
               accountId: selectedThread.accountId,
               title: selectedThread.subject || snippet.slice(0, 60),
-              description: info.selectedText
+              description: info.selectedText,
+              dateStr: extracted.dateStr,
+              startTime: extracted.startTime,
+              endTime: extracted.endTime,
+              ...(extracted.location ? { location: extracted.location } : {})
             })
+          }
         }
       )
     }
@@ -897,70 +1053,124 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
           )}
 
           {/* Implicit Calendar Event ("Meeting detected") Banner */}
-          {aiMeta?.implicitEvent && (
-            <div
-              className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border p-3.5"
-              style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-strong)' }}
-            >
-              <div className="flex min-w-0 items-center gap-3">
-                <div
-                  className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg"
-                  style={{ background: 'var(--accent-soft)', color: 'var(--accent-text)' }}
-                >
-                  <CalendarPlus size={17} />
+          {aiMeta?.implicitEvent && (() => {
+            const implicitEv = aiMeta.implicitEvent
+            const isImplicitAdded = Boolean(implicitEv.addedEventId || addedImplicitThreadIds[selectedThread.id])
+            const startMs = Date.parse(implicitEv.startIso)
+            const parsedEndMs = implicitEv.endIso ? Date.parse(implicitEv.endIso) : NaN
+            const endMs = Number.isFinite(parsedEndMs) && parsedEndMs > startMs ? parsedEndMs : startMs + 60 * 60_000
+            const implicitConflicts =
+              !isImplicitAdded && Number.isFinite(startMs)
+                ? getConflictsForWindow(startMs, endMs, {
+                    excludeEventId: implicitEv.addedEventId,
+                    summary: implicitEv.title
+                  })
+                : []
+            const openReviewModal = () => {
+              const startDt = Number.isFinite(startMs) ? new Date(startMs) : new Date()
+              const endDt = Number.isFinite(endMs) ? new Date(endMs) : new Date(startDt.getTime() + 60 * 60_000)
+              const descriptionParts: string[] = []
+              if (implicitEv.notes?.trim()) descriptionParts.push(implicitEv.notes.trim())
+              if (selectedThread.subject) descriptionParts.push(`From email: ${selectedThread.subject}`)
+              setImplicitEditorState({
+                threadId: selectedThread.id,
+                initialValues: {
+                  title: implicitEv.title,
+                  accountId: selectedThread.accountId || accounts[0]?.id || '',
+                  allDay: false,
+                  dateStr: formatLocalDateInput(startDt),
+                  endDateStr: formatLocalDateInput(endDt),
+                  startTime: formatLocalTimeInput(startDt),
+                  endTime: formatLocalTimeInput(endDt),
+                  attendees: [],
+                  location: implicitEv.location || '',
+                  description: descriptionParts.join('\n\n')
+                }
+              })
+            }
+            return (
+              <div
+                className="mt-4 rounded-xl border p-3.5"
+                style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-strong)' }}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex min-w-0 items-center gap-3">
+                    <div
+                      className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg"
+                      style={{ background: 'var(--accent-soft)', color: 'var(--accent-text)' }}
+                    >
+                      <CalendarPlus size={17} />
+                    </div>
+                    <div className="min-w-0">
+                      <div
+                        className="text-[10.5px] font-semibold uppercase tracking-wide"
+                        style={{ color: 'var(--accent-text)' }}
+                      >
+                        Meeting detected
+                      </div>
+                      <div className="truncate text-[13px] font-semibold" style={{ color: 'var(--text-primary)' }}>
+                        {implicitEv.title}
+                      </div>
+                      <div className="truncate text-[12px]" style={{ color: 'var(--text-secondary)' }}>
+                        {formatImplicitEventTime(implicitEv.startIso, implicitEv.endIso)}
+                        {implicitEv.location ? ` · ${implicitEv.location}` : ''}
+                      </div>
+                    </div>
+                  </div>
+                  {isImplicitAdded ? (
+                    <span
+                      className="inline-flex shrink-0 items-center gap-1.5 rounded-lg px-3 py-1.5 text-[12px] font-semibold"
+                      style={{ background: 'rgba(45, 212, 191, 0.14)', color: 'var(--success)' }}
+                    >
+                      <Check size={13} /> Added to Calendar
+                    </span>
+                  ) : (
+                    <div className="flex shrink-0 flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={addingImplicitEvent}
+                        onClick={openReviewModal}
+                        className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border px-3 py-1.5 text-[12px] font-medium transition hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                        style={{
+                          background: 'var(--bg-main)',
+                          borderColor: 'var(--border-strong)',
+                          color: 'var(--text-primary)'
+                        }}
+                      >
+                        Review &amp; Add
+                      </button>
+                      <button
+                        type="button"
+                        disabled={addingImplicitEvent}
+                        onClick={async () => {
+                          setAddingImplicitEvent(true)
+                          try {
+                            const res = await createCalendarEventFromImplicit(
+                              selectedThread.accountId,
+                              implicitEv,
+                              selectedThread.id
+                            )
+                            if (res.ok) {
+                              setAddedImplicitThreadIds((prev) => ({ ...prev, [selectedThread.id]: true }))
+                              void loadThreadAiMetaBatch([selectedThread.id])
+                            }
+                          } finally {
+                            setAddingImplicitEvent(false)
+                          }
+                        }}
+                        className="inline-flex shrink-0 items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-[12px] font-semibold text-white transition hover:opacity-90 disabled:opacity-50"
+                        style={{ background: 'var(--accent-btn)' }}
+                      >
+                        <CalendarPlus size={13} />
+                        {addingImplicitEvent ? 'Adding…' : 'Add to Calendar'}
+                      </button>
+                    </div>
+                  )}
                 </div>
-                <div className="min-w-0">
-                  <div
-                    className="text-[10.5px] font-semibold uppercase tracking-wide"
-                    style={{ color: 'var(--accent-text)' }}
-                  >
-                    Meeting detected
-                  </div>
-                  <div className="truncate text-[13px] font-semibold" style={{ color: 'var(--text-primary)' }}>
-                    {aiMeta.implicitEvent.title}
-                  </div>
-                  <div className="truncate text-[12px]" style={{ color: 'var(--text-secondary)' }}>
-                    {formatImplicitEventTime(aiMeta.implicitEvent.startIso, aiMeta.implicitEvent.endIso)}
-                    {aiMeta.implicitEvent.location ? ` · ${aiMeta.implicitEvent.location}` : ''}
-                  </div>
-                </div>
+                {renderConflictWarning(implicitConflicts, selectedThread.accountId)}
               </div>
-              {addedImplicitThreadIds[selectedThread.id] ? (
-                <span
-                  className="inline-flex shrink-0 items-center gap-1.5 rounded-lg px-3 py-1.5 text-[12px] font-semibold"
-                  style={{ background: 'rgba(45, 212, 191, 0.14)', color: 'var(--success)' }}
-                >
-                  <Check size={13} /> Added to Calendar
-                </span>
-              ) : (
-                <button
-                  type="button"
-                  disabled={addingImplicitEvent}
-                  onClick={async () => {
-                    if (!aiMeta.implicitEvent) return
-                    setAddingImplicitEvent(true)
-                    try {
-                      const res = await createCalendarEventFromImplicit(
-                        selectedThread.accountId,
-                        aiMeta.implicitEvent,
-                        selectedThread.id
-                      )
-                      if (res.ok) {
-                        setAddedImplicitThreadIds((prev) => ({ ...prev, [selectedThread.id]: true }))
-                      }
-                    } finally {
-                      setAddingImplicitEvent(false)
-                    }
-                  }}
-                  className="inline-flex shrink-0 items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-[12px] font-semibold text-white transition hover:opacity-90 disabled:opacity-50"
-                  style={{ background: 'var(--accent-btn)' }}
-                >
-                  <CalendarPlus size={13} />
-                  {addingImplicitEvent ? 'Adding…' : 'Add to Calendar'}
-                </button>
-              )}
-            </div>
-          )}
+            )
+          })()}
 
           {/* AI Thread Summary Card */}
           {effectiveSummary && (
@@ -1313,6 +1523,48 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
                     const attendeeCount = inv.attendees?.length || 0
                     const descPreview = inv.description?.trim()
                     const isCancelled = inv.status === 'CANCELLED' || inv.method === 'CANCEL'
+                    const invStartMs = Date.parse(inv.startIso)
+                    const invParsedEndMs = Date.parse(inv.endIso)
+                    const invEndMs =
+                      Number.isFinite(invParsedEndMs) && invParsedEndMs > invStartMs
+                        ? invParsedEndMs
+                        : invStartMs + 60 * 60_000
+                    const inviteConflicts =
+                      !isCancelled && !inv.allDay && Number.isFinite(invStartMs)
+                        ? getConflictsForWindow(invStartMs, invEndMs, {
+                            excludeEventId: inv.calendarEventId,
+                            summary: inv.summary
+                          })
+                        : []
+                    const isRsvpBusy = Boolean(rsvpBusyKey && rsvpBusyKey.startsWith(`${m.id}:`))
+                    const handleInviteRsvp = async (response: CalendarRsvpStatus) => {
+                      const busyKey = `${m.id}:${response}`
+                      setRsvpBusyKey(busyKey)
+                      try {
+                        const res = await window.glassmail.respondToInvite(m.threadId, m.id, response)
+                        if (!res.ok) {
+                          showToast(res.error || 'Could not send RSVP response', undefined, 4500)
+                          return
+                        }
+                        await selectThread(selectedThread.id)
+                        await refreshTodayEvents()
+                        const label =
+                          response === 'accepted'
+                            ? 'Accepted invite'
+                            : response === 'tentative'
+                              ? 'Responded Maybe to invite'
+                              : 'Declined invite'
+                        showToast(label, undefined, 3000)
+                      } catch (err) {
+                        showToast(
+                          err instanceof Error ? err.message : 'Could not send RSVP response',
+                          undefined,
+                          4500
+                        )
+                      } finally {
+                        setRsvpBusyKey((cur) => (cur === busyKey ? null : cur))
+                      }
+                    }
                     // Classic Outlook keeps a cancelled meeting on the calendar until it is removed
                     const canRemove =
                       isCancelled &&
@@ -1363,6 +1615,30 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
                                     style={{ background: 'var(--accent-soft)', color: 'var(--accent-text)' }}
                                   >
                                     <Check size={10} /> On your calendar
+                                  </span>
+                                )}
+                                {!isCancelled && inv.status === 'ACCEPTED' && (
+                                  <span
+                                    className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-medium"
+                                    style={{ background: 'rgba(45, 212, 191, 0.14)', color: 'var(--success)' }}
+                                  >
+                                    <Check size={10} /> Accepted
+                                  </span>
+                                )}
+                                {!isCancelled && inv.status === 'TENTATIVE' && (
+                                  <span
+                                    className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-medium"
+                                    style={{ background: 'rgba(245, 184, 65, 0.16)', color: '#e5a424' }}
+                                  >
+                                    Maybe
+                                  </span>
+                                )}
+                                {!isCancelled && inv.status === 'DECLINED' && (
+                                  <span
+                                    className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-medium"
+                                    style={{ background: 'rgba(239,68,68,0.14)', color: 'var(--danger)' }}
+                                  >
+                                    Declined
                                   </span>
                                 )}
                               </div>
@@ -1454,40 +1730,106 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
                                 <Video size={13} /> Join Meeting
                               </button>
                             )}
+                            {!isCancelled && !inv.calendarMismatch && (
+                              <>
+                                <button
+                                  type="button"
+                                  disabled={isRsvpBusy}
+                                  aria-pressed={inv.status === 'ACCEPTED'}
+                                  onClick={() => void handleInviteRsvp('accepted')}
+                                  className="rounded-lg px-2.5 py-1.5 text-[12px] font-semibold transition hover:opacity-90 disabled:opacity-50"
+                                  style={
+                                    inv.status === 'ACCEPTED'
+                                      ? { background: 'rgba(45, 212, 191, 0.18)', color: 'var(--success)', border: '1px solid rgba(45, 212, 191, 0.45)' }
+                                      : !inv.meetingUrl
+                                        ? { background: 'var(--accent-btn)', color: '#ffffff' }
+                                        : {
+                                            background: 'var(--bg-main)',
+                                            color: 'var(--text-primary)',
+                                            border: '1px solid var(--border-strong)'
+                                          }
+                                  }
+                                >
+                                  {rsvpBusyKey === `${m.id}:accepted` ? 'Accepting…' : 'Accept'}
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={isRsvpBusy}
+                                  aria-pressed={inv.status === 'TENTATIVE'}
+                                  onClick={() => void handleInviteRsvp('tentative')}
+                                  className="rounded-lg border px-2.5 py-1.5 text-[12px] font-medium transition hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                                  style={
+                                    inv.status === 'TENTATIVE'
+                                      ? { background: 'rgba(245, 184, 65, 0.16)', borderColor: 'rgba(245, 184, 65, 0.45)', color: '#e5a424' }
+                                      : { borderColor: 'var(--border-strong)', color: 'var(--text-primary)' }
+                                  }
+                                >
+                                  {rsvpBusyKey === `${m.id}:tentative` ? 'Saving…' : 'Maybe'}
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={isRsvpBusy}
+                                  aria-pressed={inv.status === 'DECLINED'}
+                                  onClick={() => void handleInviteRsvp('declined')}
+                                  className="rounded-lg border px-2.5 py-1.5 text-[12px] font-medium transition hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                                  style={
+                                    inv.status === 'DECLINED'
+                                      ? { background: 'rgba(239,68,68,0.14)', borderColor: 'rgba(239,68,68,0.4)', color: 'var(--danger)' }
+                                      : { borderColor: 'var(--border-strong)', color: 'var(--text-primary)' }
+                                  }
+                                >
+                                  {rsvpBusyKey === `${m.id}:declined` ? 'Declining…' : 'Decline'}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleReply('reply', m)}
+                                  title="Send a reply message to the organizer"
+                                  className="inline-flex items-center gap-1 rounded-lg border px-2 py-1.5 text-[12px] transition hover:bg-[var(--bg-hover)]"
+                                  style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
+                                >
+                                  <Reply size={12} /> Reply
+                                </button>
+                              </>
+                            )}
                             {!isCancelled && !inv.calendarEventId && (
                               <button
                                 type="button"
+                                disabled={isRsvpBusy}
                                 onClick={async () => {
-                                  await window.glassmail.addInviteToCalendar(m.threadId, m.id)
-                                  await refreshTodayEvents()
-                                  showToast('Added invite to your combined calendar')
+                                  const busyKey = `${m.id}:add`
+                                  setRsvpBusyKey(busyKey)
+                                  try {
+                                    const res = await window.glassmail.addInviteToCalendar(m.threadId, m.id)
+                                    if (!res.ok) {
+                                      showToast(res.error || 'Could not add invite to your calendar', undefined, 4500)
+                                      return
+                                    }
+                                    await selectThread(selectedThread.id)
+                                    await refreshTodayEvents()
+                                    showToast('Added invite to your combined calendar')
+                                  } catch (err) {
+                                    showToast(
+                                      err instanceof Error ? err.message : 'Could not add invite to your calendar',
+                                      undefined,
+                                      4500
+                                    )
+                                  } finally {
+                                    setRsvpBusyKey((cur) => (cur === busyKey ? null : cur))
+                                  }
                                 }}
-                                className="rounded-lg px-3 py-1.5 text-[12px] font-semibold transition hover:opacity-90"
-                                style={
-                                  inv.meetingUrl
-                                    ? {
-                                        background: 'var(--bg-main)',
-                                        color: 'var(--text-primary)',
-                                        border: '1px solid var(--border-strong)'
-                                      }
-                                    : { background: 'var(--accent-btn)', color: '#ffffff' }
-                                }
+                                className="rounded-lg border px-2.5 py-1.5 text-[12px] font-medium transition hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                                style={{
+                                  background: 'var(--bg-main)',
+                                  color: 'var(--text-primary)',
+                                  borderColor: 'var(--border-strong)'
+                                }}
                               >
-                                Accept &amp; Add
-                              </button>
-                            )}
-                            {!isCancelled && (
-                              <button
-                                type="button"
-                                onClick={() => handleReply('reply', m)}
-                                className="rounded-lg border px-2.5 py-1.5 text-[12px] hover:bg-[var(--bg-hover)]"
-                                style={{ borderColor: 'var(--border-strong)' }}
-                              >
-                                Decline
+                                {rsvpBusyKey === `${m.id}:add` ? 'Adding…' : 'Add to calendar'}
                               </button>
                             )}
                           </div>
                         </div>
+                        {renderConflictWarning(inviteConflicts, m.accountId)}
                         {descPreview && (
                           <div
                             className="mt-2.5 max-h-28 overflow-y-auto whitespace-pre-wrap break-words rounded-lg border px-3 py-2 text-[12px] leading-relaxed"
@@ -1608,6 +1950,50 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
         </div>
       </div>
       <ContextMenu menu={contextMenu} onClose={() => setContextMenu(null)} />
+      {implicitEditorState && (
+        <EventEditorModal
+          mode="create"
+          accounts={accounts}
+          initialValues={implicitEditorState.initialValues}
+          existingEvents={mergedThreadCalendarEvents}
+          confirmDialogOpen={Boolean(confirmDialog)}
+          onRequestDiscard={(onConfirmDiscard) =>
+            openConfirm({
+              title: 'Discard event?',
+              description: 'Your unsaved calendar event changes will be lost.',
+              confirmLabel: 'Discard',
+              danger: true,
+              onConfirm: onConfirmDiscard
+            })
+          }
+          onSubmit={async (data: EventEditorSubmitData) => {
+            const res = await window.glassmail.createCalendarEvent({
+              accountId: data.accountId,
+              title: data.title,
+              location: data.location,
+              description: data.description,
+              startAt: data.startAt,
+              endAt: data.endAt,
+              allDay: data.allDay,
+              attendees: data.attendees,
+              sendUpdates: data.sendUpdates
+            })
+            if (res.ok) {
+              const targetThreadId = implicitEditorState.threadId
+              if (res.id) {
+                await window.glassmail.markImplicitEventAdded(targetThreadId, res.id)
+              }
+              setAddedImplicitThreadIds((prev) => ({ ...prev, [targetThreadId]: true }))
+              void loadThreadAiMetaBatch([targetThreadId])
+              await refreshTodayEvents()
+              setImplicitEditorState(null)
+              showToast(`Added "${data.title}" to Calendar`, undefined, 3000)
+            }
+            return res
+          }}
+          onClose={() => setImplicitEditorState(null)}
+        />
+      )}
     </div>
   )
 }

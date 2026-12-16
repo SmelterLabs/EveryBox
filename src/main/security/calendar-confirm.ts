@@ -1,0 +1,88 @@
+import type { Account, CalendarEvent, CalendarInvite } from '../../shared/types'
+
+export interface MainProcessConfirmPrompt {
+  message: string
+  detail: string
+  confirmLabel: string
+}
+
+function calendarProviderLabel(source: CalendarEvent['source']): string {
+  if (source === 'google') return 'Google Calendar'
+  if (source === 'caldav') return 'CalDAV'
+  if (source === 'microsoft') return 'Outlook'
+  return 'your calendar'
+}
+
+/**
+ * Returns a native confirmation prompt when deleting a calendar event touches a remote
+ * Google Calendar or CalDAV server (or null for local/demo/read-only events).
+ */
+export function buildRemoteCalendarDeletePrompt(opts: {
+  event: CalendarEvent
+  account: Account | null
+  caldavSeriesCount?: number
+}): MainProcessConfirmPrompt | null {
+  const { event, account, caldavSeriesCount = 0 } = opts
+  if (event.readOnly) return null
+  if (!account || account.isDemo) return null
+  if (event.source !== 'google' && event.source !== 'caldav') return null
+
+  const title = (event.title || 'Untitled event').trim().slice(0, 80)
+  const provider = calendarProviderLabel(event.source)
+  const isCalDavSeries = event.source === 'caldav' && Boolean(event.caldavObjectUrl) && caldavSeriesCount > 1
+
+  if (isCalDavSeries) {
+    return {
+      message: `Delete the entire recurring series "${title}"?`,
+      detail: `Deleting this CalDAV event removes all ${caldavSeriesCount} occurrences from ${account.email} (${provider}) on the server. This cannot be undone.`,
+      confirmLabel: 'Delete series'
+    }
+  }
+
+  return {
+    message: `Delete "${title}" from ${provider}?`,
+    detail: `This will delete the event from ${account.email} (${provider}) on the server too. This cannot be undone.`,
+    confirmLabel: 'Delete event'
+  }
+}
+
+/**
+ * Returns a native confirmation prompt when removing a cancelled invite touches a remote
+ * Google Calendar, CalDAV, or Classic Outlook calendar (or null for local/demo events).
+ */
+export function buildCancelledInviteRemovePrompt(opts: {
+  invite: CalendarInvite
+  account: Account | null
+  storedEvent: CalendarEvent | null
+  caldavSeriesCount?: number
+}): MainProcessConfirmPrompt | null {
+  const { invite, account, storedEvent, caldavSeriesCount = 0 } = opts
+  if (!account || account.isDemo) return null
+  if (invite.status !== 'CANCELLED' && invite.method?.toUpperCase() !== 'CANCEL') return null
+  if (invite.calendarMismatch) return null
+
+  const title = (storedEvent?.title || invite.summary || 'Untitled meeting').trim().slice(0, 80)
+
+  if (account.provider === 'outlook-local') {
+    return {
+      message: `Remove "${title}" from Classic Outlook?`,
+      detail: `This removes the cancelled meeting from Classic Outlook (${account.email}). This cannot be undone.`,
+      confirmLabel: 'Remove from calendar'
+    }
+  }
+
+  if (!storedEvent || storedEvent.readOnly) return null
+  if (storedEvent.source !== 'google' && storedEvent.source !== 'caldav') return null
+
+  const provider = calendarProviderLabel(storedEvent.source)
+  const isCalDavSeries =
+    storedEvent.source === 'caldav' && Boolean(storedEvent.caldavObjectUrl) && caldavSeriesCount > 1
+
+  return {
+    message: `Remove "${title}" from ${provider}?`,
+    detail: isCalDavSeries
+      ? `This removes all ${caldavSeriesCount} occurrences of this cancelled CalDAV series from ${account.email} (${provider}) on the server. This cannot be undone.`
+      : `This removes the cancelled meeting from ${account.email} (${provider}) on the server too. This cannot be undone.`,
+    confirmLabel: 'Remove from calendar'
+  }
+}
