@@ -39,6 +39,7 @@ import { SubscriptionsView } from '../SubscriptionsView'
 import { AssistantView } from '../AssistantView'
 import { TodayBrief } from '../TodayBrief'
 import { DemoModeBanner } from '../DemoModeBanner'
+import { RunningVersionBadge, UpdateAvailableButton, UpdateProgressBanner } from '../UpdateControls'
 import { AISetupCard } from '../AISetupCard'
 import { buildReplyComposerState } from '../../utils/replyHelper'
 import { buildFolderTree, renderFolderIcon, type FolderTreeNode } from '../../utils/folderTree'
@@ -648,9 +649,12 @@ export const OutlookClassicShell: React.FC<{
           </button>
         </form>
 
-        <div className="w-6" />
+        <div className="app-no-drag flex shrink-0 items-center justify-end gap-2">
+          <UpdateAvailableButton compact />
+        </div>
       </header>
 
+      <UpdateProgressBanner />
       <DemoModeBanner />
 
       {/* 2. Classic Outlook Ribbon */}
@@ -1776,6 +1780,8 @@ export const OutlookClassicShell: React.FC<{
         </div>
         <div className="flex items-center gap-3">
           <span>{isSyncing ? 'Updating folders…' : 'All folders are up to date. Connected.'}</span>
+          <span className="opacity-40">|</span>
+          <RunningVersionBadge bare />
         </div>
       </footer>
     </div>

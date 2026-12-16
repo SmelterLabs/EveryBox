@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react'
-import { ArrowUpCircle, Check, ChevronDown, Command, Eye, Layers, PanelLeft, Search, X } from 'lucide-react'
+import { Check, ChevronDown, Command, Eye, Layers, PanelLeft, Search, X } from 'lucide-react'
 import { isMac, modKeyPrefix } from './utils/platform'
 import { getEffectiveShortcut, matchesCombo } from './utils/shortcuts'
 import { buildReplyComposerState } from './utils/replyHelper'
@@ -23,6 +23,8 @@ import { ShortcutHelpModal } from './components/ShortcutHelpModal'
 import { CursorFeedbackPill } from './components/CursorFeedbackPill'
 import { AccountBadge } from './components/AccountIcon'
 import { DemoModeBanner } from './components/DemoModeBanner'
+import { RunningVersionBadge, UpdateAvailableButton, UpdateProgressBanner } from './components/UpdateControls'
+import { UpdateModal } from './components/UpdateModal'
 import { OutlookClassicShell } from './components/themes/OutlookClassicShell'
 import { GmailShell } from './components/themes/GmailShell'
 
@@ -51,7 +53,6 @@ export const App: React.FC = () => {
     composer,
     toast,
     activeHabitToast,
-    updateStatus,
     setSidebarVisible,
     setAssistantOpen,
     setActiveView,
@@ -207,14 +208,22 @@ export const App: React.FC = () => {
       setActiveHabitToast(s)
       void refreshHabits()
     })
+    const unsubUpdateProgress = window.glassmail.onUpdateProgress?.((ev) => {
+      useAppStore.getState().setUpdateProgress(ev)
+    })
+    const unsubUpdateStatus = window.glassmail.onUpdateStatus?.((status) => {
+      useAppStore.getState().setUpdateStatus(status)
+    })
     const updateTimer = window.setTimeout(() => {
-      void useAppStore.getState().checkForUpdates({ silent: true })
+      void useAppStore.getState().checkForUpdates({ silent: true, force: false })
     }, 10_000)
     return () => {
       window.clearTimeout(updateTimer)
       unsubData()
       unsubFocus()
       unsubHabit()
+      unsubUpdateProgress?.()
+      unsubUpdateStatus?.()
     }
   }, [])
 
@@ -455,6 +464,7 @@ export const App: React.FC = () => {
       <CommandPalette />
       <MoveToFolderModal />
       <SettingsModal />
+      <UpdateModal />
       <ConfirmModal dialog={confirmDialog} onClose={closeConfirm} />
       <ShortcutHelpModal open={shortcutHelpOpen} onClose={() => setShortcutHelpOpen(false)} />
       <CursorFeedbackPill />
@@ -833,26 +843,13 @@ export const App: React.FC = () => {
         </div>
 
         <div className="app-no-drag flex shrink-0 items-center justify-end gap-2">
-          {updateStatus?.updateAvailable && updateStatus.latestVersion && updateStatus.releaseUrl ? (
-            <button
-              type="button"
-              onClick={() => void window.glassmail.openExternal(updateStatus.releaseUrl!)}
-              className="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11.5px] font-medium transition hover:opacity-90"
-              style={{
-                background: 'var(--accent-soft)',
-                borderColor: 'color-mix(in srgb, var(--accent) 35%, transparent)',
-                color: 'var(--accent-text)'
-              }}
-              title={`Download EveryBox v${updateStatus.latestVersion}`}
-            >
-              <ArrowUpCircle size={12} className="shrink-0" />
-              <span>Update v{updateStatus.latestVersion}</span>
-            </button>
-          ) : (
-            <div className="w-8 shrink-0" />
-          )}
+          <RunningVersionBadge />
+          <UpdateAvailableButton />
         </div>
       </header>
+
+      {/* Active Update Progress / Error Banner (never shown for routine availability) */}
+      <UpdateProgressBanner />
 
       {/* Persistent Demo Mode Strip */}
       <DemoModeBanner />

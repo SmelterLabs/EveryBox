@@ -68,6 +68,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   gmailCheckSeconds: 15,
   demoDismissed: false,
   aiAutoDetectDone: false,
+  updateChannel: 'stable',
   ai: {
     provider: 'unconfigured',
     localOpenAiUrl: '',
@@ -1164,6 +1165,7 @@ export class GlassmailDB {
       return {
         ...DEFAULT_SETTINGS,
         ...parsed,
+        updateChannel: parsed.updateChannel === 'main' ? 'main' : 'stable',
         ai: {
           ...DEFAULT_SETTINGS.ai,
           ...(parsed.ai || {}),

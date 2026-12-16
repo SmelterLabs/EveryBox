@@ -31,6 +31,19 @@ export type AccountIconId = BuiltinAccountIconId | `data:image/${string}`
 
 export type AccountSwitchBehavior = 'home' | 'last-email' | 'first-email'
 
+export type UpdateChannel = 'stable' | 'main'
+
+export type UpdateApplyMode = 'installer' | 'git-rebuild' | 'external'
+
+export type UpdateProgressStage =
+  | 'idle'
+  | 'checking'
+  | 'downloading'
+  | 'pulling'
+  | 'building'
+  | 'restarting'
+  | 'error'
+
 export type ShortcutActionId =
   | 'delete'
   | 'permanentDelete'
@@ -629,6 +642,7 @@ export interface AppSettings {
   hasGoogleOAuthClientSecret?: boolean
   demoDismissed?: boolean
   aiAutoDetectDone?: boolean
+  updateChannel?: UpdateChannel
 }
 
 export interface AssistantCard {
@@ -956,13 +970,75 @@ export interface OutlookStoreInfo {
   calendarPath?: string
 }
 
+export interface UpdateCommitSummary {
+  sha: string
+  subject: string
+}
+
+export interface UpdateProgressEvent {
+  stage: UpdateProgressStage
+  channel: UpdateChannel
+  message: string
+  percent?: number
+  error?: string
+  timestamp: number
+}
+
+export interface AppVersionInfo {
+  appVersion: string
+  baseTag: string
+  commitsAhead: number
+  shortSha?: string
+  runningVersionDisplay: string
+  isGitCheckout: boolean
+  isPackaged: boolean
+  gitBranch?: string
+  companionBridgeActive: boolean
+}
+
 export interface AppUpdateStatus {
+  channel: UpdateChannel
   currentVersion: string
+  runningVersionDisplay: string
+  baseTag: string
+  commitsAhead: number
+  shortSha?: string
+  isGitCheckout: boolean
   latestVersion?: string
   updateAvailable: boolean
+  commitsBehind: number
+  targetVersion?: string
+  targetSha?: string
+  targetSummary?: string
+  recentCommits?: UpdateCommitSummary[]
   releaseUrl?: string
   releaseName?: string
+  installerAssetName?: string
+  installerDownloadUrl?: string
   publishedAt?: string
+  canAutoApply: boolean
+  applyMode: UpdateApplyMode
+  applyBlockedReason?: string
+  companionBridgeActive: boolean
+  progress?: UpdateProgressEvent
   checkedAt: number
+  error?: string
+}
+
+export interface AppUpdateCheckOptions {
+  channel?: UpdateChannel
+  force?: boolean
+}
+
+export interface AppUpdateApplyOptions {
+  channel?: UpdateChannel
+}
+
+export interface AppUpdateApplyResult {
+  ok: boolean
+  applyMode: UpdateApplyMode
+  relaunching?: boolean
+  openedUrl?: string
+  installerPath?: string
   error?: string
 }
