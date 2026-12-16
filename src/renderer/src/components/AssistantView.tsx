@@ -1,9 +1,54 @@
-import React, { useEffect, useState } from 'react'
-import { Archive, ArrowUp, Check, Clock, FolderInput, MailOpen, Sparkles, Star, Trash2, X, Zap } from 'lucide-react'
+import React, { useEffect, useRef, useState } from 'react'
+import {
+  AlertTriangle,
+  Archive,
+  ArrowUp,
+  Calendar,
+  CalendarPlus,
+  Check,
+  Clock,
+  FolderInput,
+  MailOpen,
+  RefreshCw,
+  Reply,
+  Settings,
+  Sparkles,
+  Star,
+  Trash2,
+  X,
+  Zap
+} from 'lucide-react'
 import { useAppStore } from '../store/useAppStore'
 import { usePaneZoom } from '../hooks/usePaneZoom'
-import { AISetupCard, isRendererAIUnconfigured } from './AISetupCard'
-import type { AssistantProposedAction, AssistantResponse, AutopilotAction, AutopilotCondition } from '../../../shared/types'
+import {
+  AISetupCard,
+  AgentCliStatusBanner,
+  CloudFailoverBadge,
+  isRendererAIUnconfigured
+} from './AISetupCard'
+import type {
+  AssistantHistoryTurn,
+  AssistantProposedAction,
+  AssistantResponse,
+  AutopilotAction,
+  AutopilotCondition
+} from '../../../shared/types'
+
+export function extractStreamingSummaryPreview(accumulated: string): string {
+  const trimmed = accumulated.trimStart()
+  if (!trimmed) return ''
+  if (!trimmed.startsWith('{') && !trimmed.startsWith('```')) {
+    return trimmed
+  }
+  const match = trimmed.match(/"summary"\s*:\s*"((?:\\.|[^"\\])*)/)
+  if (!match) return ''
+  return match[1]
+    .replace(/\\n/g, '\n')
+    .replace(/\\r/g, '')
+    .replace(/\\t/g, '  ')
+    .replace(/\\"/g, '"')
+    .replace(/\\\\/g, '\\')
+}
 
 function formatRuleConditionPills(c: AutopilotCondition): string[] {
   const pills: string[] = []
@@ -29,6 +74,7 @@ function formatRuleActionLabel(a: AutopilotAction): string {
 }
 
 interface Turn {
+  id: string
   question: string
   response: AssistantResponse
 }
@@ -45,14 +91,21 @@ function formatCardDate(ms: number): string {
 export const AssistantView: React.FC<{ width?: number }> = ({ width = 390 }) => {
   const {
     settings,
+    accounts,
     activeAccountIds,
+    activeMailbox,
     assistantDraftPrompt,
     assistantDraftAskedAbout,
     clearAssistantDraftPrompt,
     selectThread,
     setActiveView,
     setAssistantOpen,
+    openSettings,
+    openComposer,
+    openCalendarCreate,
+    requestDraftReply,
     archiveThreads,
+    trashThreads,
     moveThreadsToFolder,
     setReadThreads,
     setStarredThreads,
@@ -61,11 +114,43 @@ export const AssistantView: React.FC<{ width?: number }> = ({ width = 390 }) => 
   } = useAppStore()
   const [input, setInput] = useState('')
   const [loading, setLoading] = useState(false)
+  const [streamingText, setStreamingText] = useState('')
   const [turns, setTurns] = useState<Turn[]>([])
   const [completedActions, setCompletedActions] = useState<Record<string, string>>({})
   const [busyActionId, setBusyActionId] = useState<string | null>(null)
+  const activeRequestIdRef = useRef<string | null>(null)
   const { ref: zoomRef, zoom, zoomBadge } = usePaneZoom<HTMLDivElement>('assistant')
   const aiUnconfigured = isRendererAIUnconfigured(settings?.ai)
+
+  useEffect(() => {
+    const unsubscribe = window.glassmail?.onAIStream?.((ev) => {
+      if (ev.kind !== 'assistant' || ev.requestId !== activeRequestIdRef.current) return
+      if (ev.done) return
+      setStreamingText(extractStreamingSummaryPreview(ev.accumulated))
+    })
+    return () => {
+      unsubscribe?.()
+    }
+  }, [])
+
+  const trashThreadsSafelyWithUndo = async (threadIds: string[]) => {
+    if (!threadIds.length) return
+    // Always move to Trash with an undoable toast, never permanently delete even if Trash is the open mailbox
+    if (activeMailbox !== 'trash') {
+      await trashThreads(threadIds)
+      return
+    }
+    await window.glassmail.moveThreads(threadIds, 'trash', 'Trash')
+    await refreshAll()
+    showToast(
+      threadIds.length === 1 ? 'Moved email to Trash' : `Moved ${threadIds.length} emails to Trash`,
+      async () => {
+        await window.glassmail.moveThreads(threadIds, 'inbox', 'Inbox')
+        await refreshAll()
+      },
+      5000
+    )
+  }
 
   const executeProposedAction = async (
     action: AssistantProposedAction,
@@ -73,9 +158,60 @@ export const AssistantView: React.FC<{ width?: number }> = ({ width = 390 }) => 
   ) => {
     if (busyActionId) return
     setBusyActionId(action.id)
-    // Acts on exactly the threads the card lists
-    const shownIds = action.preview.map((p) => p.threadId)
     try {
+      if (action.type === 'create_calendar_event') {
+        const targetAccountId =
+          action.event.accountId || activeAccountIds[0] || accounts[0]?.id || ''
+        if (!targetAccountId) {
+          showToast('Connect an account first to add calendar events.', undefined, 3500)
+          return
+        }
+        const res = await window.glassmail.createCalendarEvent({
+          accountId: targetAccountId,
+          title: action.event.title,
+          startAt: action.event.startAt,
+          endAt: action.event.endAt,
+          allDay: action.event.allDay,
+          location: action.event.location,
+          description: action.event.description,
+          attendees: action.event.attendees
+        })
+        if (res.ok) {
+          await refreshAll()
+          setCompletedActions((prev) => ({ ...prev, [action.id]: 'Added to Calendar' }))
+          showToast(`Added "${action.event.title}" to calendar`, undefined, 3500)
+        } else {
+          showToast(res.error || 'Could not add calendar event', undefined, 4000)
+        }
+        return
+      }
+
+      if (action.type === 'find_free_slots') {
+        return
+      }
+
+      if (action.type === 'draft_reply') {
+        if (action.draftBody) {
+          const subject = action.subject.startsWith('Re:') ? action.subject : `Re: ${action.subject}`
+          openComposer({
+            mode: 'reply',
+            accountId: action.accountId,
+            to: action.to,
+            subject,
+            body: action.draftBody,
+            replyToThreadId: action.threadId
+          })
+          setCompletedActions((prev) => ({ ...prev, [action.id]: 'Opened in Composer' }))
+        } else {
+          setActiveView('mail')
+          await requestDraftReply(action.threadId)
+          setCompletedActions((prev) => ({ ...prev, [action.id]: 'Drafting reply' }))
+        }
+        return
+      }
+
+      // Acts on exactly the threads the card lists
+      const shownIds = action.preview.map((p) => p.threadId)
       if (action.type === 'create_rule') {
         await window.glassmail.saveAutopilotRule({
           ...action.rule,
@@ -88,8 +224,7 @@ export const AssistantView: React.FC<{ width?: number }> = ({ width = 390 }) => 
         if (applyIds.length > 0) {
           const primaryAct = action.rule.actions[0]
           if (primaryAct?.type === 'trash') {
-            // Always a move to Trash, never the permanent delete used when Trash is the open mailbox
-            await window.glassmail.moveThreads(applyIds, 'trash', 'Trash')
+            await trashThreadsSafelyWithUndo(applyIds)
           } else if (primaryAct?.type === 'archive') {
             await archiveThreads(applyIds)
           } else if (primaryAct?.type === 'moveToFolder' && primaryAct.folderName) {
@@ -110,9 +245,7 @@ export const AssistantView: React.FC<{ width?: number }> = ({ width = 390 }) => 
           showToast(`Enabled rule: ${action.rule.name}`, undefined, 3500)
         }
       } else if (action.type === 'trash_threads') {
-        // Always a move to Trash, never the permanent delete used when Trash is the open mailbox
-        await window.glassmail.moveThreads(shownIds, 'trash', 'Trash')
-        await refreshAll()
+        await trashThreadsSafelyWithUndo(shownIds)
         setCompletedActions((prev) => ({
           ...prev,
           [action.id]: `Moved ${shownIds.length} to Trash`
@@ -153,16 +286,84 @@ export const AssistantView: React.FC<{ width?: number }> = ({ width = 390 }) => 
     }
   }
 
-  const ask = async (q: string, askedAbout?: { subject: string; text: string }) => {
+  const buildHistoryFromTurns = (sourceTurns: Turn[]): AssistantHistoryTurn[] =>
+    sourceTurns
+      .filter((t) => t.response.ok && !t.response.unconfigured)
+      .slice(-6)
+      .map((t) => {
+        const threadIds = new Set<string>()
+        for (const c of t.response.cards || []) {
+          if (c.threadId) threadIds.add(c.threadId)
+        }
+        for (const a of t.response.actions || []) {
+          if ('preview' in a && Array.isArray(a.preview)) {
+            for (const p of a.preview) {
+              if (p.threadId) threadIds.add(p.threadId)
+            }
+          }
+        }
+        return {
+          question: t.question,
+          answer: t.response.summary,
+          referencedThreadIds: threadIds.size > 0 ? [...threadIds].slice(0, 20) : undefined
+        }
+      })
+
+  const ask = async (
+    q: string,
+    askedAbout?: { subject: string; text: string },
+    opts?: { replaceTurnIndex?: number }
+  ) => {
     const clean = q.trim()
     if (!clean || loading) return
     setInput('')
+    setStreamingText('')
+    const baseTurns =
+      opts?.replaceTurnIndex !== undefined
+        ? turns.filter((_, i) => i !== opts.replaceTurnIndex)
+        : turns
+    if (opts?.replaceTurnIndex !== undefined) {
+      setTurns(baseTurns)
+    }
+    const history = buildHistoryFromTurns(baseTurns)
+    const requestId = `assistant-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+    activeRequestIdRef.current = requestId
     setLoading(true)
     try {
       const filterIds = activeAccountIds.length > 0 ? activeAccountIds : undefined
-      const response = await window.glassmail.askAssistant(clean, filterIds, askedAbout)
-      setTurns((prev) => [...prev, { question: clean, response }])
+      const response = await window.glassmail.askAssistant(
+        clean,
+        filterIds,
+        askedAbout,
+        history.length > 0 ? history : undefined,
+        requestId
+      )
+      setTurns((prev) => [...prev, { id: requestId, question: clean, response }])
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Something went wrong while asking AI.'
+      setTurns((prev) => [
+        ...prev,
+        {
+          id: requestId,
+          question: clean,
+          response: {
+            ok: false,
+            error: message,
+            retryable: true,
+            summary: '',
+            counts: { needsYou: 0, worthALook: 0, updates: 0 },
+            dateRange: '',
+            cards: [],
+            followUps: [],
+            providerLabel: 'AI Error'
+          }
+        }
+      ])
     } finally {
+      if (activeRequestIdRef.current === requestId) {
+        activeRequestIdRef.current = null
+      }
+      setStreamingText('')
       setLoading(false)
     }
   }
@@ -207,7 +408,11 @@ export const AssistantView: React.FC<{ width?: number }> = ({ width = 390 }) => 
         <div className="flex shrink-0 items-center gap-1">
           {turns.length > 0 && (
             <button
-              onClick={() => setTurns([])}
+              onClick={() => {
+                setTurns([])
+                setCompletedActions({})
+                setStreamingText('')
+              }}
               className="rounded-lg px-2 py-1 text-[11.5px] transition hover:bg-[var(--bg-hover)]"
               style={{ color: 'var(--text-secondary)' }}
             >
@@ -228,6 +433,7 @@ export const AssistantView: React.FC<{ width?: number }> = ({ width = 390 }) => 
 
       {/* Conversation Area */}
       <div className="flex-1 overflow-y-auto px-4 py-4">
+        <AgentCliStatusBanner ai={settings?.ai} className="mb-3" />
         <div className="space-y-6">
           {turns.length === 0 && !loading && (
             aiUnconfigured ? (
@@ -274,7 +480,7 @@ export const AssistantView: React.FC<{ width?: number }> = ({ width = 390 }) => 
             const updates = response.cards.filter((c) => c.bucket === 'updates')
 
             return (
-              <div key={idx} className="space-y-4">
+              <div key={turn.id} className="space-y-4">
                 {/* User bubble */}
                 <div className="flex justify-end">
                   <div
@@ -298,10 +504,57 @@ export const AssistantView: React.FC<{ width?: number }> = ({ width = 390 }) => 
                       <AISetupCard
                         compact
                         onConfigured={() => {
-                          setTurns((prev) => prev.filter((_, i) => i !== idx))
-                          void ask(turn.question)
+                          void ask(turn.question, undefined, { replaceTurnIndex: idx })
                         }}
                       />
+                    ) : response.ok === false ? (
+                      <div
+                        data-testid="assistant-error-card"
+                        className="rounded-xl border p-3.5"
+                        style={{
+                          background: 'var(--bg-elevated)',
+                          borderColor: 'color-mix(in srgb, var(--danger) 35%, var(--border-strong))'
+                        }}
+                      >
+                        <div className="flex items-start gap-2.5">
+                          <AlertTriangle
+                            size={15}
+                            className="mt-0.5 shrink-0"
+                            style={{ color: 'var(--danger)' }}
+                            aria-hidden="true"
+                          />
+                          <div className="min-w-0 flex-1">
+                            <div className="text-[13px] font-semibold" style={{ color: 'var(--text-primary)' }}>
+                              AI request failed
+                            </div>
+                            <p className="mt-0.5 text-[12px] leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
+                              {response.error || 'Could not complete your request.'}
+                            </p>
+                          </div>
+                        </div>
+                        <div className="mt-3 flex flex-wrap items-center gap-2">
+                          {response.retryable !== false && (
+                            <button
+                              type="button"
+                              onClick={() => void ask(turn.question, undefined, { replaceTurnIndex: idx })}
+                              className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-[12px] font-semibold text-white transition hover:opacity-90"
+                              style={{ background: 'var(--accent-btn)' }}
+                            >
+                              <RefreshCw size={12} aria-hidden="true" />
+                              <span>Retry</span>
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => openSettings('ai')}
+                            className="inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-[12px] font-medium transition hover:bg-[var(--bg-hover)]"
+                            style={{ borderColor: 'var(--border-strong)', color: 'var(--text-primary)' }}
+                          >
+                            <Settings size={12} aria-hidden="true" />
+                            <span>Open AI Settings</span>
+                          </button>
+                        </div>
+                      </div>
                     ) : (
                       <p className="text-[14.5px] font-medium leading-relaxed">{response.summary}</p>
                     )}
@@ -452,6 +705,203 @@ export const AssistantView: React.FC<{ width?: number }> = ({ width = 390 }) => 
                             )
                           }
 
+                          if (action.type === 'create_calendar_event') {
+                            const ev = action.event
+                            const startDate = new Date(ev.startAt)
+                            const endDate = new Date(ev.endAt)
+                            const timeLabel = ev.allDay
+                              ? `${startDate.toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' })} · All day`
+                              : `${startDate.toLocaleString([], { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })} – ${endDate.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}`
+                            return (
+                              <div
+                                key={action.id}
+                                data-testid="assistant-calendar-event-card"
+                                className="rounded-xl border p-3.5"
+                                style={{
+                                  background: 'var(--bg-elevated)',
+                                  borderColor: 'color-mix(in srgb, var(--accent) 40%, var(--border-subtle))'
+                                }}
+                              >
+                                <div className="flex items-start gap-2.5">
+                                  <CalendarPlus
+                                    size={15}
+                                    className="mt-0.5 shrink-0"
+                                    style={{ color: 'var(--accent-text)' }}
+                                    aria-hidden="true"
+                                  />
+                                  <div className="min-w-0 flex-1">
+                                    <div className="text-[13px] font-semibold" style={{ color: 'var(--text-primary)' }}>
+                                      {ev.title}
+                                    </div>
+                                    <div className="mt-0.5 text-[12px] tabular-nums" style={{ color: 'var(--text-secondary)' }}>
+                                      {timeLabel}
+                                    </div>
+                                    {ev.location && (
+                                      <div className="mt-0.5 text-[11.5px]" style={{ color: 'var(--text-muted)' }}>
+                                        Location: {ev.location}
+                                      </div>
+                                    )}
+                                    {ev.attendees && ev.attendees.length > 0 && (
+                                      <div className="mt-0.5 truncate text-[11.5px]" style={{ color: 'var(--text-muted)' }}>
+                                        Attendees: {ev.attendees.join(', ')}
+                                      </div>
+                                    )}
+                                  </div>
+                                </div>
+                                <div className="mt-3 flex flex-wrap items-center gap-2">
+                                  {doneText ? (
+                                    <span
+                                      className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[12px] font-semibold"
+                                      style={{
+                                        background: 'color-mix(in srgb, var(--success) 16%, transparent)',
+                                        color: 'var(--success)'
+                                      }}
+                                    >
+                                      <Check size={13} />
+                                      {doneText}
+                                    </span>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      disabled={isBusy}
+                                      onClick={() => void executeProposedAction(action)}
+                                      className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-[12px] font-semibold text-white transition hover:opacity-90 disabled:opacity-50"
+                                      style={{ background: 'var(--accent-btn)' }}
+                                    >
+                                      <CalendarPlus size={13} />
+                                      Add to Calendar
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
+                            )
+                          }
+
+                          if (action.type === 'find_free_slots') {
+                            return (
+                              <div
+                                key={action.id}
+                                data-testid="assistant-free-slots-card"
+                                className="rounded-xl border p-3.5"
+                                style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
+                              >
+                                <div className="flex items-center gap-2 text-[12.5px] font-semibold" style={{ color: 'var(--text-primary)' }}>
+                                  <Calendar size={14} style={{ color: 'var(--accent-text)' }} aria-hidden="true" />
+                                  <span>{action.label}</span>
+                                </div>
+                                {action.description && (
+                                  <div className="mt-0.5 text-[11.5px]" style={{ color: 'var(--text-muted)' }}>
+                                    {action.description}
+                                  </div>
+                                )}
+                                {action.slots.length > 0 ? (
+                                  <div className="mt-2.5 space-y-1.5">
+                                    {action.slots.map((slot, slotIdx) => (
+                                      <div
+                                        key={`${slot.startAt}-${slotIdx}`}
+                                        className="flex items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-[12px]"
+                                        style={{ background: 'var(--bg-main)', borderColor: 'var(--border-subtle)' }}
+                                      >
+                                        <span className="tabular-nums" style={{ color: 'var(--text-primary)' }}>
+                                          {slot.label}
+                                        </span>
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            const s = new Date(slot.startAt)
+                                            const e = new Date(slot.endAt)
+                                            const pad = (n: number) => String(n).padStart(2, '0')
+                                            openCalendarCreate({
+                                              dateStr: `${s.getFullYear()}-${pad(s.getMonth() + 1)}-${pad(s.getDate())}`,
+                                              startTime: `${pad(s.getHours())}:${pad(s.getMinutes())}`,
+                                              endTime: `${pad(e.getHours())}:${pad(e.getMinutes())}`
+                                            })
+                                          }}
+                                          className="shrink-0 rounded-md px-2 py-0.5 text-[11px] font-semibold transition hover:opacity-90"
+                                          style={{ background: 'var(--accent-soft)', color: 'var(--accent-text)' }}
+                                        >
+                                          Book
+                                        </button>
+                                      </div>
+                                    ))}
+                                  </div>
+                                ) : (
+                                  <p className="mt-2 text-[11.5px]" style={{ color: 'var(--text-muted)' }}>
+                                    No open {action.durationMinutes}-minute slots found in this range.
+                                  </p>
+                                )}
+                              </div>
+                            )
+                          }
+
+                          if (action.type === 'draft_reply') {
+                            return (
+                              <div
+                                key={action.id}
+                                data-testid="assistant-draft-reply-card"
+                                className="rounded-xl border p-3.5"
+                                style={{
+                                  background: 'var(--bg-elevated)',
+                                  borderColor: 'color-mix(in srgb, var(--accent) 40%, var(--border-subtle))'
+                                }}
+                              >
+                                <div className="flex items-start gap-2.5">
+                                  <Reply
+                                    size={14}
+                                    className="mt-0.5 shrink-0"
+                                    style={{ color: 'var(--accent-text)' }}
+                                    aria-hidden="true"
+                                  />
+                                  <div className="min-w-0 flex-1">
+                                    <div className="text-[13px] font-semibold" style={{ color: 'var(--text-primary)' }}>
+                                      {action.label}
+                                    </div>
+                                    <div className="mt-0.5 truncate text-[11.5px]" style={{ color: 'var(--text-secondary)' }}>
+                                      To: {action.to} · {action.subject || '(no subject)'}
+                                    </div>
+                                    {action.draftBody && (
+                                      <div
+                                        className="mt-2 max-h-28 overflow-y-auto whitespace-pre-wrap rounded-lg border px-2.5 py-2 text-[12px] leading-relaxed"
+                                        style={{
+                                          background: 'var(--bg-main)',
+                                          borderColor: 'var(--border-subtle)',
+                                          color: 'var(--text-secondary)'
+                                        }}
+                                      >
+                                        {action.draftBody}
+                                      </div>
+                                    )}
+                                  </div>
+                                </div>
+                                <div className="mt-3 flex flex-wrap items-center gap-2">
+                                  {doneText ? (
+                                    <span
+                                      className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[12px] font-semibold"
+                                      style={{
+                                        background: 'color-mix(in srgb, var(--success) 16%, transparent)',
+                                        color: 'var(--success)'
+                                      }}
+                                    >
+                                      <Check size={13} />
+                                      {doneText}
+                                    </span>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      disabled={isBusy}
+                                      onClick={() => void executeProposedAction(action)}
+                                      className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-[12px] font-semibold text-white transition hover:opacity-90 disabled:opacity-50"
+                                      style={{ background: 'var(--accent-btn)' }}
+                                    >
+                                      <Reply size={12} />
+                                      {action.draftBody ? 'Open Draft in Composer' : 'Draft Reply'}
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
+                            )
+                          }
+
                           const ActionIcon =
                             action.type === 'trash_threads'
                               ? Trash2
@@ -530,35 +980,39 @@ export const AssistantView: React.FC<{ width?: number }> = ({ width = 390 }) => 
                     )}
 
                     {/* Count Pills */}
-                    <div className="flex flex-wrap items-center gap-2 text-[11.5px]">
-                      <span
-                        className="inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5"
-                        style={{ background: 'var(--bg-elevated)' }}
-                      >
-                        <span className="h-1.5 w-1.5 rounded-full bg-red-400" />
-                        {response.counts.needsYou} need you
-                      </span>
-                      <span
-                        className="inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5"
-                        style={{ background: 'var(--bg-elevated)' }}
-                      >
-                        <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
-                        {response.counts.worthALook} worth a look
-                      </span>
-                      <span
-                        className="inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5"
-                        style={{ background: 'var(--bg-elevated)' }}
-                      >
-                        <span className="h-1.5 w-1.5 rounded-full bg-zinc-400" />
-                        {response.counts.updates} updates
-                      </span>
-                      <span
-                        className="rounded-full px-2.5 py-0.5"
-                        style={{ background: 'var(--bg-elevated)', color: 'var(--text-muted)' }}
-                      >
-                        {response.dateRange}
-                      </span>
-                    </div>
+                    {response.ok !== false && !response.unconfigured && (
+                      <div className="flex flex-wrap items-center gap-2 text-[11.5px]">
+                        <span
+                          className="inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5"
+                          style={{ background: 'var(--bg-elevated)' }}
+                        >
+                          <span className="h-1.5 w-1.5 rounded-full bg-red-400" />
+                          {response.counts.needsYou} need you
+                        </span>
+                        <span
+                          className="inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5"
+                          style={{ background: 'var(--bg-elevated)' }}
+                        >
+                          <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
+                          {response.counts.worthALook} worth a look
+                        </span>
+                        <span
+                          className="inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5"
+                          style={{ background: 'var(--bg-elevated)' }}
+                        >
+                          <span className="h-1.5 w-1.5 rounded-full bg-zinc-400" />
+                          {response.counts.updates} updates
+                        </span>
+                        {response.dateRange && (
+                          <span
+                            className="rounded-full px-2.5 py-0.5"
+                            style={{ background: 'var(--bg-elevated)', color: 'var(--text-muted)' }}
+                          >
+                            {response.dateRange}
+                          </span>
+                        )}
+                      </div>
+                    )}
 
                     {/* Needs you cards */}
                     {needsYou.length > 0 && (
@@ -633,35 +1087,64 @@ export const AssistantView: React.FC<{ width?: number }> = ({ width = 390 }) => 
                     )}
 
                     {/* Updates bundle with 1-click Archive All */}
-                    {updates.length > 0 && (
-                      <div
-                        className="flex items-center justify-between rounded-xl border p-3.5"
-                        style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
-                      >
-                        <div className="min-w-0 flex-1">
-                          <div className="text-[13px] font-semibold">
-                            {updates.length} update{updates.length === 1 ? '' : 's'} &amp; newsletters
-                          </div>
-                          <div className="max-h-40 overflow-y-auto text-[12px]" style={{ color: 'var(--text-muted)' }}>
-                            {updates.map((u) => (
-                              <div key={u.threadId} className="truncate">
-                                {u.senderEmail} · {u.subject || '(no subject)'}
-                              </div>
-                            ))}
-                          </div>
-                        </div>
-                        <button
-                          onClick={async () => {
-                            await archiveThreads(updates.map((u) => u.threadId))
-                            showToast(`Archived ${updates.length} updates`)
-                          }}
-                          className="inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-[12px] font-medium transition hover:bg-[var(--bg-hover)]"
-                          style={{ borderColor: 'var(--border-strong)' }}
+                    {updates.length > 0 && (() => {
+                      const updatesKey = `updates-${turn.id}`
+                      const updatesDoneText = completedActions[updatesKey]
+                      const updatesBusy = busyActionId === updatesKey
+                      return (
+                        <div
+                          className="flex items-center justify-between gap-3 rounded-xl border p-3.5"
+                          style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
                         >
-                          <Archive size={13} /> Archive all {updates.length}
-                        </button>
-                      </div>
-                    )}
+                          <div className="min-w-0 flex-1">
+                            <div className="text-[13px] font-semibold">
+                              {updates.length} update{updates.length === 1 ? '' : 's'} &amp; newsletters
+                            </div>
+                            <div className="max-h-40 overflow-y-auto text-[12px]" style={{ color: 'var(--text-muted)' }}>
+                              {updates.map((u) => (
+                                <div key={u.threadId} className="truncate">
+                                  {u.senderEmail} · {u.subject || '(no subject)'}
+                                </div>
+                              ))}
+                            </div>
+                          </div>
+                          {updatesDoneText ? (
+                            <span
+                              data-testid="assistant-updates-archived-badge"
+                              className="inline-flex shrink-0 items-center gap-1 rounded-lg px-2.5 py-1 text-[11.5px] font-semibold"
+                              style={{
+                                background: 'color-mix(in srgb, var(--success) 16%, transparent)',
+                                color: 'var(--success)'
+                              }}
+                            >
+                              <Check size={12} />
+                              {updatesDoneText}
+                            </span>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={updatesBusy}
+                              onClick={async () => {
+                                setBusyActionId(updatesKey)
+                                try {
+                                  await archiveThreads(updates.map((u) => u.threadId))
+                                  setCompletedActions((prev) => ({
+                                    ...prev,
+                                    [updatesKey]: `Archived ${updates.length}`
+                                  }))
+                                } finally {
+                                  setBusyActionId(null)
+                                }
+                              }}
+                              className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border px-3 py-1.5 text-[12px] font-medium transition hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                              style={{ borderColor: 'var(--border-strong)' }}
+                            >
+                              <Archive size={13} /> Archive all {updates.length}
+                            </button>
+                          )}
+                        </div>
+                      )
+                    })()}
 
                     {/* Follow-ups */}
                     <div className="flex flex-wrap items-center gap-2 pt-1">
@@ -677,8 +1160,9 @@ export const AssistantView: React.FC<{ width?: number }> = ({ width = 390 }) => 
                       ))}
                     </div>
 
-                    <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                      {response.providerLabel}
+                    <div className="flex flex-wrap items-center gap-2 text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                      <span>{response.providerLabel}</span>
+                      {response.usedCloudFailover && <CloudFailoverBadge />}
                     </div>
                   </div>
                 </div>
@@ -687,9 +1171,26 @@ export const AssistantView: React.FC<{ width?: number }> = ({ width = 390 }) => 
           })}
 
           {loading && (
-            <div className="flex items-center gap-3 text-[13px]" style={{ color: 'var(--text-secondary)' }}>
-              <Sparkles size={16} className="animate-pulse" style={{ color: 'var(--accent)' }} />
-              Thinking through your inbox and calendar…
+            <div className="flex items-start gap-3 text-[13px]" style={{ color: 'var(--text-secondary)' }}>
+              <Sparkles size={16} className="mt-0.5 shrink-0 animate-pulse" style={{ color: 'var(--accent)' }} />
+              <div className="min-w-0 flex-1">
+                {streamingText ? (
+                  <p
+                    data-testid="assistant-streaming-preview"
+                    className="whitespace-pre-wrap text-[14px] leading-relaxed"
+                    style={{ color: 'var(--text-primary)' }}
+                  >
+                    {streamingText}
+                    <span
+                      className="ml-0.5 inline-block h-3.5 w-1.5 animate-pulse align-middle rounded-sm"
+                      style={{ background: 'var(--accent)' }}
+                      aria-hidden="true"
+                    />
+                  </p>
+                ) : (
+                  <span>Thinking through your inbox and calendar…</span>
+                )}
+              </div>
             </div>
           )}
         </div>

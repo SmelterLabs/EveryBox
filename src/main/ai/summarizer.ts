@@ -2,11 +2,17 @@ import type { GlassmailDB } from '../db/database'
 import type { SecretStore } from '../security/secrets'
 import type { ThreadAISummary } from '../../shared/types'
 import { extractEmailImages } from './images'
-import { completeAI, extractJsonBlock, fenceUntrusted, isAIUnconfigured } from './provider'
+import { classifyAIError, completeAI, extractJsonBlock, fenceUntrusted, isAIUnconfigured, stripThinkingTags } from './provider'
 
 export interface SummarizeThreadOptions {
   cachedSummary?: ThreadAISummary | null
   forceRefresh?: boolean
+}
+
+function cleanProseFallback(raw: string): string {
+  const withoutThink = stripThinkingTags(raw)
+  const unfenced = withoutThink.replace(/^```(?:json|text|markdown)?\s*/i, '').replace(/\s*```$/i, '')
+  return unfenced.replace(/\r\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim()
 }
 
 export async function summarizeThread(
@@ -15,7 +21,7 @@ export async function summarizeThread(
   secrets: SecretStore,
   options?: SummarizeThreadOptions
 ): Promise<ThreadAISummary> {
-  if (!options?.forceRefresh && options?.cachedSummary?.gist) {
+  if (!options?.forceRefresh && options?.cachedSummary?.ok !== false && options?.cachedSummary?.gist) {
     return options.cachedSummary
   }
 
@@ -42,7 +48,6 @@ export async function summarizeThread(
 
   const images = await extractEmailImages(detail.messages, 3)
 
-  let aiError: string | null = null
   try {
     const res = await completeAI(
       {
@@ -67,21 +72,45 @@ Return STRICT JSON:
     const parsed = extractJsonBlock<{ gist: string; actionItems?: string[]; keyDates?: string[] }>(res.text)
     if (parsed?.gist) {
       return {
+        ok: true,
         gist: parsed.gist,
         actionItems: parsed.actionItems || [],
         keyDates: parsed.keyDates || [],
         providerLabel: res.providerLabel
       }
     }
-    aiError = 'AI returned a non-JSON response.'
-  } catch (err) {
-    aiError = err instanceof Error ? err.message : String(err)
-  }
 
-  return {
-    gist: `AI provider (${settings.ai.provider}) could not summarize: ${aiError || 'Unknown error'}. Check Settings › AI Providers.`,
-    actionItems: [],
-    keyDates: [],
-    providerLabel: `AI Error (${settings.ai.provider})`
+    // Graceful prose fallback when a model (e.g., local LLM) returns plain text instead of strict JSON
+    const prose = cleanProseFallback(res.text)
+    if (prose) {
+      return {
+        ok: true,
+        gist: prose.slice(0, 1200),
+        actionItems: [],
+        keyDates: [],
+        providerLabel: res.providerLabel
+      }
+    }
+
+    return {
+      ok: false,
+      error: 'AI returned an empty response.',
+      retryable: true,
+      gist: '',
+      actionItems: [],
+      keyDates: [],
+      providerLabel: `AI Error (${settings.ai.provider})`
+    }
+  } catch (err) {
+    const classified = classifyAIError(err)
+    return {
+      ok: false,
+      error: classified.message || 'Unknown error',
+      retryable: classified.category === 'transient',
+      gist: '',
+      actionItems: [],
+      keyDates: [],
+      providerLabel: `AI Error (${settings.ai.provider})`
+    }
   }
 }

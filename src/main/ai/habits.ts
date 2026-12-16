@@ -322,14 +322,14 @@ export async function acceptHabitSuggestion(
       actions = [{ type: 'moveToFolder', folderName: suggestion.targetFolder || 'Archive' }]
     }
   } else if (suggestion.kind === 'bundle_archive' || suggestion.kind === 'bundle_move') {
-    // Semantic AI rule so Decision AI evaluates across new senders
-    const aiPrompt =
-      suggestion.bundle === 'cold_outreach'
-        ? 'Is this an unsolicited cold sales pitch or cold outreach email?'
-        : suggestion.bundle === 'promo'
-          ? 'Is this a promotional marketing email, sale, or commercial offer?'
-          : suggestion.rulePrompt
-    conditions = { aiPrompt }
+    // First-class deterministic bundle condition matching persisted thread_ai_meta.bundle
+    // so user-confirmed bundle rules act on new senders at 0 extra LLM tokens.
+    if (suggestion.bundle) {
+      conditions = { bundle: suggestion.bundle }
+    } else {
+      const compiled = await compileNaturalLanguageRule(suggestion.rulePrompt, db, secrets)
+      conditions = compiled.rule.conditions
+    }
     actions =
       suggestion.kind === 'bundle_move' && suggestion.targetFolder
         ? [{ type: 'moveToFolder', folderName: suggestion.targetFolder }]

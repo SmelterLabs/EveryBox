@@ -43,13 +43,17 @@ import { DECISION_SECRET_KEYS, readDecisionApiKeys, testDecisionProvider } from 
 import { TriageWorker } from './ai/triage-worker'
 import { askInboxAssistant } from './ai/assistant'
 import { summarizeThread } from './ai/summarizer'
-import { draftVoiceMatchedReply, learnVoiceProfile } from './ai/writer'
+import { draftVoiceMatchedReply, learnVoiceProfile, previewVoiceSample } from './ai/writer'
 import {
   checkDueReminders,
+  clearProcessedRuleCache,
   compileNaturalLanguageRule,
   getWaitingOnYouItems,
+  previewAutopilotRule,
   resetPreDraftRetryState,
-  runAutopilotPass
+  runAutopilotPass,
+  undoAutopilotLog,
+  updateAutopilotRule
 } from './ai/autopilot'
 import { acceptHabitSuggestion, dismissHabitSuggestion, recordUserHabitAction } from './ai/habits'
 import { parseNaturalLanguageSearch } from './ai/nl-search'
@@ -57,11 +61,13 @@ import { applyAppUpdate, checkForAppUpdates, resolveRunningBuildIdentity } from 
 import { CompanionBridge } from './companion/bridge'
 import { WindowRefreshTracker } from './window-refresh'
 import type {
+  AIStreamEvent,
   Account,
   AppSettings,
   AppUpdateApplyOptions,
   AppUpdateCheckOptions,
   AppUpdateStatus,
+  AssistantHistoryTurn,
   AutopilotRule,
   CalendarRsvpResult,
   CalendarRsvpStatus,
@@ -2073,18 +2079,60 @@ function registerIpc(): void {
     }
     return { ok: true, configured: false, status }
   })
-  ipcMain.handle('ai:ask', (_, question: string, accountIds?: string[], askedAbout?: unknown) => {
-    const about = askedAbout as { subject?: unknown; text?: unknown } | undefined
-    return askInboxAssistant(
-      question,
-      accountIds,
-      db,
-      secrets,
-      about && typeof about.subject === 'string' && typeof about.text === 'string'
-        ? { subject: about.subject.slice(0, 500), text: about.text.slice(0, 2000) }
+  ipcMain.handle(
+    'ai:ask',
+    async (
+      event,
+      question: string,
+      accountIds?: string[],
+      askedAbout?: unknown,
+      history?: unknown,
+      requestId?: unknown
+    ) => {
+      const about = askedAbout as { subject?: unknown; text?: unknown } | undefined
+      const cleanHistory: AssistantHistoryTurn[] | undefined = Array.isArray(history)
+        ? history
+            .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+            .slice(-6)
+            .map((item) => ({
+              question: typeof item.question === 'string' ? item.question.slice(0, 400) : '',
+              answer: typeof item.answer === 'string' ? item.answer.slice(0, 600) : '',
+              referencedThreadIds: Array.isArray(item.referencedThreadIds)
+                ? item.referencedThreadIds.filter((id): id is string => typeof id === 'string').slice(0, 20)
+                : undefined,
+              referencedEventIds: Array.isArray(item.referencedEventIds)
+                ? item.referencedEventIds.filter((id): id is string => typeof id === 'string').slice(0, 20)
+                : undefined
+            }))
         : undefined
-    )
-  })
+      const streamReqId = typeof requestId === 'string' && requestId.trim() ? requestId.trim().slice(0, 80) : null
+      const emitStream = (payload: AIStreamEvent) => {
+        if (!event.sender.isDestroyed()) {
+          event.sender.send('ai:stream', payload)
+        }
+      }
+      try {
+        return await askInboxAssistant(
+          question,
+          accountIds,
+          db,
+          secrets,
+          about && typeof about.subject === 'string' && typeof about.text === 'string'
+            ? { subject: about.subject.slice(0, 500), text: about.text.slice(0, 2000) }
+            : undefined,
+          cleanHistory,
+          streamReqId
+            ? (delta, accumulated) =>
+                emitStream({ requestId: streamReqId, kind: 'assistant', delta, accumulated })
+            : undefined
+        )
+      } finally {
+        if (streamReqId) {
+          emitStream({ requestId: streamReqId, kind: 'assistant', delta: '', accumulated: '', done: true })
+        }
+      }
+    }
+  )
   ipcMain.handle('ai:summarize', async (_, threadId: string, forceRefresh?: boolean) => {
     const detail = db.getThreadDetail(threadId)
     const meta = db.getThreadAiMeta(threadId)
@@ -2175,39 +2223,66 @@ function registerIpc(): void {
   ipcMain.handle('predrafts:get', (_, threadId: string) => db.getPreDraft(threadId))
   ipcMain.handle(
     'predrafts:generate',
-    async (_, opts: { threadId: string; accountId: string; instruction?: string; voiceProfileId?: string }) => {
+    async (
+      event,
+      opts: { threadId: string; accountId: string; instruction?: string; voiceProfileId?: string; requestId?: string }
+    ) => {
       const detail = db.getThreadDetail(opts.threadId)
-      const res = await draftVoiceMatchedReply({
-        accountId: opts.accountId,
-        threadId: opts.threadId,
-        instruction: opts.instruction || 'Write a concise, natural, voice-matched reply to this email.',
-        voiceProfileId: opts.voiceProfileId,
-        db,
-        secrets
-      })
-      if (res.error || !res.draft) {
-        return { ok: false, error: res.error || 'Could not generate draft', providerLabel: res.providerLabel }
+      const streamReqId =
+        typeof opts.requestId === 'string' && opts.requestId.trim() ? opts.requestId.trim().slice(0, 80) : null
+      const emitStream = (payload: AIStreamEvent) => {
+        if (!event.sender.isDestroyed()) {
+          event.sender.send('ai:stream', payload)
+        }
       }
-      const subj = detail?.subject
-        ? detail.subject.startsWith('Re:')
-          ? detail.subject
-          : `Re: ${detail.subject}`
-        : 'Re:'
-      const latestMsg = detail?.messages[detail.messages.length - 1]
-      const pd: ThreadPreDraft = {
-        threadId: opts.threadId,
-        accountId: opts.accountId,
-        subject: subj,
-        body: res.draft,
-        providerLabel: res.providerLabel,
-        createdAt: Date.now(),
-        messageId: latestMsg?.id,
-        status: 'ready',
-        source: 'manual'
+      try {
+        const res = await draftVoiceMatchedReply({
+          accountId: opts.accountId,
+          threadId: opts.threadId,
+          instruction: opts.instruction || 'Write a concise, natural, voice-matched reply to this email.',
+          voiceProfileId: opts.voiceProfileId,
+          onToken: streamReqId
+            ? (delta, accumulated) => emitStream({ requestId: streamReqId, kind: 'draft', delta, accumulated })
+            : undefined,
+          db,
+          secrets
+        })
+        if (res.error || !res.draft) {
+          return {
+            ok: false,
+            error: res.error || 'Could not generate draft',
+            providerLabel: res.providerLabel,
+            unconfigured: res.unconfigured,
+            retryable: res.retryable,
+            usedCloudFailover: res.usedCloudFailover
+          }
+        }
+        const subj = detail?.subject
+          ? detail.subject.startsWith('Re:')
+            ? detail.subject
+            : `Re: ${detail.subject}`
+          : 'Re:'
+        const latestMsg = detail?.messages[detail.messages.length - 1]
+        const pd: ThreadPreDraft = {
+          threadId: opts.threadId,
+          accountId: opts.accountId,
+          subject: subj,
+          body: res.draft,
+          providerLabel: res.providerLabel,
+          ...(res.usedCloudFailover ? { usedCloudFailover: true } : {}),
+          createdAt: Date.now(),
+          messageId: latestMsg?.id,
+          status: 'ready',
+          source: 'manual'
+        }
+        db.upsertPreDraft(pd)
+        broadcastDataUpdated()
+        return { ok: true, preDraft: pd, usedCloudFailover: res.usedCloudFailover }
+      } finally {
+        if (streamReqId) {
+          emitStream({ requestId: streamReqId, kind: 'draft', delta: '', accumulated: '', done: true })
+        }
       }
-      db.upsertPreDraft(pd)
-      broadcastDataUpdated()
-      return { ok: true, preDraft: pd }
     }
   )
   ipcMain.handle('predrafts:delete', (_, threadId: string) => {
@@ -2229,13 +2304,30 @@ function registerIpc(): void {
   // ---- Autopilot Rules & Logs ----
   ipcMain.handle('autopilot:list-rules', () => db.listAutopilotRules())
   ipcMain.handle('autopilot:compile-rule', (_, prompt: string) => compileNaturalLanguageRule(prompt, db, secrets))
+  ipcMain.handle('autopilot:preview-rule', (_, raw: unknown) => {
+    const rule = parseAutopilotRule(raw)
+    return previewAutopilotRule(rule, db, secrets)
+  })
   ipcMain.handle('autopilot:save-rule', (_, raw: unknown) => {
     const rule = parseAutopilotRule(raw)
     const saved: AutopilotRule = { ...rule, id: rule.id || randomUUID(), createdAt: rule.createdAt || Date.now() }
     db.upsertAutopilotRule(saved)
+    clearProcessedRuleCache(saved.id)
     broadcastDataUpdated()
     return saved
   })
+  ipcMain.handle(
+    'autopilot:update-rule',
+    (
+      _,
+      ruleId: string,
+      patch: Partial<Pick<AutopilotRule, 'name' | 'prompt' | 'enabled' | 'conditions' | 'actions'>>
+    ) => {
+      const res = updateAutopilotRule(ruleId, patch, db)
+      if (res.ok) broadcastDataUpdated()
+      return res
+    }
+  )
   ipcMain.handle('autopilot:toggle-rule', (_, id: string, enabled: boolean) => {
     db.toggleAutopilotRule(id, enabled)
     broadcastDataUpdated()
@@ -2255,75 +2347,9 @@ function registerIpc(): void {
     logId: string,
     opts?: { pauseRule?: boolean; fallbackThreadId?: string; fallbackUndoAction?: string }
   ): Promise<{ ok: boolean; error?: string }> => {
-    const log = db.getAutopilotLog(logId)
-    if (!log) {
-      if (opts?.fallbackThreadId && opts?.fallbackUndoAction) {
-        if (opts.fallbackUndoAction === 'restoreInbox') {
-          db.moveThreads([opts.fallbackThreadId], 'inbox', 'Inbox')
-        } else if (opts.fallbackUndoAction === 'markUnread') {
-          db.setThreadRead([opts.fallbackThreadId], false)
-        } else if (opts.fallbackUndoAction === 'unstar') {
-          db.setThreadStarred([opts.fallbackThreadId], false)
-        }
-        broadcastDataUpdated()
-        return { ok: true }
-      }
-      return { ok: false, error: 'Autopilot log entry not found' }
-    }
-
-    if (log.undoneAt) {
-      return { ok: true }
-    }
-
-    const threadId = log.threadId || opts?.fallbackThreadId
-    const inferredUndoAction =
-      log.undoAction ||
-      opts?.fallbackUndoAction ||
-      (log.actionType === 'archive' || log.actionType === 'trash' || log.actionType === 'moveToFolder'
-        ? 'restoreInbox'
-        : log.actionType === 'markRead'
-          ? 'markUnread'
-          : log.actionType === 'star'
-            ? 'unstar'
-            : null)
-
-    if (threadId) {
-      if (inferredUndoAction === 'restoreInbox') {
-        const detail = db.getThreadDetail(threadId)
-        const snapshots = detail
-          ? [
-              {
-                threadId: detail.id,
-                accountId: detail.accountId,
-                folderRole: detail.folderRole,
-                folderName: detail.folderName,
-                messageRemoteIds: detail.messages.map((m) => m.remoteId),
-                messageFolders: detail.messages.map((m) => ({
-                  id: m.id,
-                  remoteId: m.remoteId,
-                  folderRole: m.folderRole,
-                  folderName: m.folderName
-                }))
-              }
-            ]
-          : undefined
-        db.moveThreads([threadId], 'inbox', 'Inbox')
-        void syncManager.syncThreadMutationToRemote([threadId], 'move', 'inbox', snapshots, 'Inbox')
-      } else if (inferredUndoAction === 'markUnread') {
-        db.setThreadRead([threadId], false)
-        void syncManager.syncThreadMutationToRemote([threadId], 'unread')
-      } else if (inferredUndoAction === 'unstar') {
-        db.setThreadStarred([threadId], false)
-        void syncManager.syncThreadMutationToRemote([threadId], 'unstar')
-      }
-    }
-
-    db.markAutopilotLogUndone(logId)
-    if (opts?.pauseRule && log.ruleId) {
-      db.toggleAutopilotRule(log.ruleId, false)
-    }
-    broadcastDataUpdated()
-    return { ok: true }
+    const res = await undoAutopilotLog(logId, db, syncManager, opts)
+    if (res.ok) broadcastDataUpdated()
+    return res
   }
 
   ipcMain.handle('autopilot:undoLog', (_, logId: string, pauseRule?: boolean) =>
@@ -2390,6 +2416,11 @@ function registerIpc(): void {
     broadcastDataUpdated()
     return { ok: true }
   })
+  ipcMain.handle(
+    'voices:preview-sample',
+    (_, opts: { voice: VoiceProfile; scenario?: string; accountName?: string }) =>
+      previewVoiceSample({ ...opts, db, secrets })
+  )
 
   // ---- Utilities & MCP ----
   ipcMain.handle('util:copy-text', (_, text: string, notifyLabel?: string) => {
