@@ -72,6 +72,72 @@ function getVisibleAccountIds(db: GlassmailDB): string[] {
     .map((a) => a.id)
 }
 
+function extractEmailAddress(raw?: string): string {
+  const trimmed = (raw || '').trim()
+  const angle = trimmed.match(/<([^<>]+)>/)
+  return (angle ? angle[1] : trimmed).trim().toLowerCase()
+}
+
+// Matches an exact address, an @domain, or a bare domain (including subdomains like alerts@mail.company.com),
+// matching Autopilot's senderMatches semantics. Display names are never compared.
+export function matchesHiddenSenderPattern(email: string, pattern: string): boolean {
+  const address = extractEmailAddress(email)
+  const p = pattern.trim().toLowerCase()
+  if (!address || !p || p === '@') return false
+  const domain = p.startsWith('@')
+    ? p.slice(1)
+    : !p.includes('@') && /^[a-z0-9.-]+\.[a-z0-9-]{2,}$/.test(p)
+      ? p
+      : ''
+  if (!domain) return address === p
+  const atIndex = address.lastIndexOf('@')
+  if (atIndex <= 0) return false
+  const addressDomain = address.slice(atIndex + 1)
+  return addressDomain === domain || addressDomain.endsWith(`.${domain}`)
+}
+
+interface ParticipantHolder {
+  from?: { email?: string }
+  to?: { email?: string }[]
+  cc?: { email?: string }[]
+  bcc?: { email?: string }[]
+}
+
+interface SmallMessageRow extends ParticipantHolder {
+  folderRole?: string
+  folderName?: string
+  isRead: boolean
+  isDraft: boolean
+  isSent: boolean
+}
+
+type RawSqliteHandle = {
+  prepare: (sql: string) => { all: (...params: unknown[]) => Record<string, unknown>[] }
+}
+
+function parseJsonAddress(raw: unknown): { email?: string } | undefined {
+  if (typeof raw !== 'string' || !raw) return undefined
+  try {
+    const parsed = JSON.parse(raw) as { email?: string } | null
+    return parsed && typeof parsed === 'object' ? parsed : undefined
+  } catch {
+    return undefined
+  }
+}
+
+function parseJsonAddressList(raw: unknown): { email?: string }[] {
+  if (typeof raw !== 'string' || !raw) return []
+  try {
+    const parsed = JSON.parse(raw)
+    if (!Array.isArray(parsed)) return []
+    return parsed.map((item) =>
+      typeof item === 'string' ? { email: item } : item && typeof item === 'object' ? (item as { email?: string }) : {}
+    )
+  } catch {
+    return []
+  }
+}
+
 export function handleToolCall(db: GlassmailDB, name: string, args: Record<string, unknown>): unknown {
   const settings = db.getSettings()
   if (!settings.mcp.enabled) {
@@ -83,32 +149,242 @@ export function handleToolCall(db: GlassmailDB, name: string, args: Record<strin
   if (visibleIds.length === 0) {
     return { error: 'No accounts are shared with agents. Choose them in EveryBox › Settings › MCP.' }
   }
-  const hiddenFolders = new Set((settings.mcp.hiddenFolders || []).map((f) => f.toLowerCase()))
-  // Entries are an exact address or an @domain, like every other sender list in the app
+  const hiddenFolders = new Set((settings.mcp.hiddenFolders || []).map((f) => f.trim().toLowerCase()).filter(Boolean))
+  // Entries are an exact address, an @domain, or a bare domain (with subdomain matching)
   const hiddenSenders = (settings.mcp.hiddenSenders || []).map((s) => s.trim().toLowerCase()).filter(Boolean)
   const isSenderHidden = (email?: string): boolean => {
-    const e = (email || '').toLowerCase()
-    return hiddenSenders.some((h) => (h.startsWith('@') ? e.endsWith(h) : e === h))
+    if (!email || hiddenSenders.length === 0) return false
+    return hiddenSenders.some((pattern) => matchesHiddenSenderPattern(email, pattern))
   }
 
   const isFolderHidden = (role?: string, folderName?: string): boolean => {
-    if (role && hiddenFolders.has(role.toLowerCase())) return true
-    if (folderName && hiddenFolders.has(folderName.toLowerCase())) return true
+    if (role && hiddenFolders.has(role.trim().toLowerCase())) return true
+    if (folderName && hiddenFolders.has(folderName.trim().toLowerCase())) return true
     return false
   }
 
+  const hasHiddenParticipant = (messages: ParticipantHolder[]): boolean =>
+    hiddenSenders.length > 0 &&
+    messages.some((m) =>
+      [m.from, ...(m.to || []), ...(m.cc || []), ...(m.bcc || [])].some((p) => isSenderHidden(p?.email))
+    )
+
   // Listings are judged on the thread's stored messages, like read_thread: a thread is left out when a hidden
-  // sender took part in any message, and its subject, snippet and sender come from its newest visible message.
+  // sender took part in any message (from/to/cc/bcc), and its subject, snippet and sender come from its newest visible message.
   const filterVisible = (items: ThreadSummary[]): ThreadSummary[] =>
     items.flatMap((t) => {
       if (isFolderHidden(t.folderRole, t.folderName)) return []
       const messages = db.getThreadDetail(t.id)?.messages || []
-      if (messages.some((m) => [m.from, ...m.to, ...m.cc].some((p) => isSenderHidden(p?.email)))) return []
-      const newest = messages.filter((m) => !isFolderHidden(m.folderRole, m.folderName)).pop()
+      if (hasHiddenParticipant(messages)) return []
+      const visibleMsgs = messages.filter((m) => !isFolderHidden(m.folderRole, m.folderName))
+      const newest = visibleMsgs[visibleMsgs.length - 1]
       return newest
-        ? [{ ...t, subject: newest.subject, snippet: newest.snippet, latestFrom: newest.from, lastMessageAt: newest.date }]
+        ? [
+            {
+              ...t,
+              subject: newest.subject,
+              snippet: newest.snippet,
+              latestFrom: newest.from,
+              lastMessageAt: newest.date,
+              isRead: hiddenFolders.size > 0 ? visibleMsgs.every((m) => m.isRead) : t.isRead
+            }
+          ]
         : []
     })
+
+  const filterVisibleWaiting = (items: ThreadSummary[]): ThreadSummary[] => {
+    if (hiddenFolders.has('waiting')) return []
+    return filterVisible(items).filter((t) => {
+      if (hiddenFolders.size === 0) return true
+      const messages = db.getThreadDetail(t.id)?.messages || []
+      const visibleNonDrafts = messages.filter((m) => !m.isDraft && !isFolderHidden(m.folderRole, m.folderName))
+      return Boolean(visibleNonDrafts[visibleNonDrafts.length - 1]?.isSent)
+    })
+  }
+
+  // Computes mailbox and per-account unread counts over visible threads only, excluding hidden folders and
+  // hidden senders (from/to/cc/bcc) while reading only small SQLite columns (never message bodies).
+  const computeVisibleCounts = (): { counts: Record<string, number>; unreadByAccount: Map<string, number> } => {
+    const counts: Record<string, number> = {
+      inbox: 0,
+      inboxTotal: 0,
+      people: 0,
+      updates: 0,
+      starred: 0,
+      starredUnread: 0,
+      snoozed: 0,
+      snoozedUnread: 0,
+      waiting: 0,
+      waitingUnread: 0,
+      drafts: 0,
+      draftsUnread: 0,
+      sent: 0,
+      sentUnread: 0,
+      archive: 0,
+      archiveUnread: 0,
+      junk: 0,
+      junkUnread: 0,
+      trash: 0,
+      trashUnread: 0,
+      scheduled: 0
+    }
+    const unreadByAccount = new Map<string, number>()
+    for (const id of visibleIds) unreadByAccount.set(id, 0)
+
+    const rawDb = (db as unknown as { db?: RawSqliteHandle }).db
+    if (!rawDb || typeof rawDb.prepare !== 'function') {
+      return { counts: db.getMailboxCounts(visibleIds), unreadByAccount }
+    }
+
+    const now = Date.now()
+    const ph = visibleIds.map(() => '?').join(',')
+    const threadRows = rawDb
+      .prepare(
+        `SELECT id, account_id, folder_role, folder_name, category, is_read, is_starred, snoozed_until, waiting_since
+         FROM threads
+         WHERE account_id IN (${ph})`
+      )
+      .all(...visibleIds)
+
+    const messageRows = rawDb
+      .prepare(
+        `SELECT thread_id, from_json, to_json, cc_json, bcc_json, folder_role, folder_name, is_read, is_draft, is_sent
+         FROM messages
+         WHERE account_id IN (${ph})
+         ORDER BY date ASC`
+      )
+      .all(...visibleIds)
+
+    const messagesByThread = new Map<string, SmallMessageRow[]>()
+    for (const r of messageRows) {
+      const tid = String(r.thread_id)
+      let list = messagesByThread.get(tid)
+      if (!list) {
+        list = []
+        messagesByThread.set(tid, list)
+      }
+      list.push({
+        from: parseJsonAddress(r.from_json),
+        to: parseJsonAddressList(r.to_json),
+        cc: parseJsonAddressList(r.cc_json),
+        bcc: parseJsonAddressList(r.bcc_json),
+        folderRole: r.folder_role ? String(r.folder_role) : undefined,
+        folderName: r.folder_name ? String(r.folder_name) : undefined,
+        isRead: Boolean(r.is_read),
+        isDraft: Boolean(r.is_draft),
+        isSent: Boolean(r.is_sent)
+      })
+    }
+
+    for (const t of threadRows) {
+      const role = String(t.folder_role || '')
+      const folderName = t.folder_name ? String(t.folder_name) : undefined
+      if (isFolderHidden(role, folderName)) continue
+
+      const msgs = messagesByThread.get(String(t.id)) || []
+      if (hasHiddenParticipant(msgs)) continue
+
+      const visibleMsgs = msgs.filter((m) => !isFolderHidden(m.folderRole, m.folderName))
+      if (msgs.length > 0 && visibleMsgs.length === 0) continue
+
+      const isRead =
+        hiddenFolders.size > 0 && visibleMsgs.length > 0 ? visibleMsgs.every((m) => m.isRead) : Boolean(t.is_read)
+      const snoozedUntil =
+        t.snoozed_until !== null && t.snoozed_until !== undefined ? Number(t.snoozed_until) : null
+      const isSnoozedActive = snoozedUntil !== null && snoozedUntil > now
+      const isNotSnoozed = snoozedUntil === null || snoozedUntil <= now
+      const notTrashOrJunk = role !== 'trash' && role !== 'junk'
+
+      if (role === 'inbox' && isNotSnoozed) {
+        counts.inboxTotal += 1
+        if (!isRead) {
+          counts.inbox += 1
+          const accId = String(t.account_id)
+          unreadByAccount.set(accId, (unreadByAccount.get(accId) || 0) + 1)
+          if (t.category === 'people') counts.people += 1
+          else if (t.category === 'updates') counts.updates += 1
+        }
+      }
+
+      if (!hiddenFolders.has('starred') && Boolean(t.is_starred) && notTrashOrJunk) {
+        counts.starred += 1
+        if (!isRead) counts.starredUnread += 1
+      }
+
+      if (!hiddenFolders.has('snoozed') && isSnoozedActive) {
+        counts.snoozed += 1
+        if (!isRead) counts.snoozedUnread += 1
+      }
+
+      if (
+        !hiddenFolders.has('waiting') &&
+        t.waiting_since !== null &&
+        t.waiting_since !== undefined &&
+        role !== 'drafts' &&
+        notTrashOrJunk
+      ) {
+        const visibleNonDrafts = visibleMsgs.filter((m) => !m.isDraft)
+        const waitingVisible =
+          hiddenFolders.size === 0 ||
+          visibleMsgs.length === 0 ||
+          Boolean(visibleNonDrafts[visibleNonDrafts.length - 1]?.isSent)
+        if (waitingVisible) {
+          counts.waiting += 1
+          if (!isRead) counts.waitingUnread += 1
+        }
+      }
+
+      if (
+        !hiddenFolders.has('drafts') &&
+        notTrashOrJunk &&
+        (role === 'drafts' || visibleMsgs.some((m) => m.isDraft))
+      ) {
+        counts.drafts += 1
+      }
+
+      if (
+        !hiddenFolders.has('sent') &&
+        notTrashOrJunk &&
+        (role === 'sent' || visibleMsgs.some((m) => m.isSent))
+      ) {
+        counts.sent += 1
+      }
+
+      if (role === 'archive') {
+        counts.archive += 1
+        if (!isRead) counts.archiveUnread += 1
+      } else if (role === 'junk') {
+        counts.junk += 1
+        if (!isRead) counts.junkUnread += 1
+      } else if (role === 'trash') {
+        counts.trash += 1
+        if (!isRead) counts.trashUnread += 1
+      }
+    }
+
+    if (!hiddenFolders.has('scheduled')) {
+      const accountEmails = new Map(db.listAccounts().map((a) => [a.id, a.email]))
+      const scheduledRows = rawDb
+        .prepare(
+          `SELECT account_id, to_json, cc_json, bcc_json
+           FROM scheduled_emails
+           WHERE status = 'pending' AND account_id IN (${ph})`
+        )
+        .all(...visibleIds)
+      for (const s of scheduledRows) {
+        const senderEmail = accountEmails.get(String(s.account_id))
+        const recipients = [
+          ...parseJsonAddressList(s.to_json),
+          ...parseJsonAddressList(s.cc_json),
+          ...parseJsonAddressList(s.bcc_json)
+        ]
+        if (isSenderHidden(senderEmail) || recipients.some((r) => isSenderHidden(r.email))) continue
+        counts.scheduled += 1
+      }
+    }
+
+    return { counts, unreadByAccount }
+  }
 
   // Per-call randomized delimiter tag so untrusted email text cannot close the boundary
   const boundaryTag = `email_content_${Math.random().toString(36).slice(2, 10)}`
@@ -126,14 +402,21 @@ export function handleToolCall(db: GlassmailDB, name: string, args: Record<strin
   }
 
   if (name === 'get_context') {
+    const { counts, unreadByAccount } = computeVisibleCounts()
     return {
       localTime: new Date().toISOString(),
       timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
       accounts: db
         .listAccounts()
         .filter((a) => visibleIds.includes(a.id))
-        .map((a) => ({ id: a.id, name: a.name, email: a.email, provider: a.provider, unread: a.unreadCount })),
-      counts: db.getMailboxCounts(visibleIds)
+        .map((a) => ({
+          id: a.id,
+          name: a.name,
+          email: a.email,
+          provider: a.provider,
+          unread: unreadByAccount.get(a.id) ?? 0
+        })),
+      counts
     }
   }
 
@@ -166,11 +449,12 @@ export function handleToolCall(db: GlassmailDB, name: string, args: Record<strin
     const inbox = filterVisible(db.listThreads({ accountIds: visibleIds, mailbox: 'inbox', limit: 60 })).filter(
       (t) => t.lastMessageAt >= since
     )
-    const waiting = filterVisible(db.listThreads({ accountIds: visibleIds, mailbox: 'waiting', limit: 20 }))
+    const waiting = filterVisibleWaiting(db.listThreads({ accountIds: visibleIds, mailbox: 'waiting', limit: 20 }))
     const events = db.listCalendarEvents(Date.now(), Date.now() + 7 * 86400_000, visibleIds)
+    const { counts } = computeVisibleCounts()
     return {
       periodDays: days,
-      counts: db.getMailboxCounts(visibleIds),
+      counts,
       peopleUnread: inbox.filter((t) => t.category === 'people' && !t.isRead).map((t) => ({
         thread_id: t.id,
         from: wrapPeople([t.latestFrom]),
@@ -195,16 +479,17 @@ export function handleToolCall(db: GlassmailDB, name: string, args: Record<strin
   if (name === 'read_thread') {
     const detail = db.getThreadDetail(String(args.thread_id || ''))
     if (!detail || !visibleIds.includes(detail.accountId)) return { error: 'Thread not found or hidden.' }
-    if (isFolderHidden(detail.folderRole, detail.folderName)) {
+    if (isFolderHidden(detail.folderRole, detail.folderName) || hasHiddenParticipant(detail.messages)) {
       return { error: 'Thread not found or hidden.' }
     }
     const visibleMessages = detail.messages.filter((m) => !isFolderHidden(m.folderRole, m.folderName))
-    if (visibleMessages.length === 0 || detail.messages.some((m) => isSenderHidden(m.from?.email))) {
+    if (visibleMessages.length === 0) {
       return { error: 'Thread not found or hidden.' }
     }
+    const newestVisible = visibleMessages[visibleMessages.length - 1]
     return {
       thread_id: detail.id,
-      subject: wrapUntrusted(detail.subject),
+      subject: wrapUntrusted(newestVisible.subject || detail.subject),
       account: detail.accountEmail,
       messages: visibleMessages.map((m) => ({
         from: wrapPeople(m.from ? [m.from] : []),
@@ -221,7 +506,7 @@ export function handleToolCall(db: GlassmailDB, name: string, args: Record<strin
   }
 
   if (name === 'list_waiting') {
-    const waiting = filterVisible(db.listThreads({ accountIds: visibleIds, mailbox: 'waiting', limit: 30 }))
+    const waiting = filterVisibleWaiting(db.listThreads({ accountIds: visibleIds, mailbox: 'waiting', limit: 30 }))
     return {
       waiting: waiting.map((t) => ({
         thread_id: t.id,

@@ -1,4 +1,14 @@
-import type { Account, AISettings, ComposerAttachment, SendEmailPayload } from '../../shared/types'
+import type {
+  Account,
+  AISettings,
+  AutopilotRule,
+  ComposerAttachment,
+  Folder,
+  MCPSettings,
+  SendEmailPayload,
+  VoiceProfile
+} from '../../shared/types'
+import type { MainProcessConfirmPrompt } from './calendar-confirm'
 
 // Everything the page sends over IPC is unchecked data: TypeScript types do not exist at
 // runtime. These functions are the one place that data is checked before the main
@@ -85,10 +95,13 @@ const AI_URL_FIELDS = ['localOpenAiUrl', 'ollamaUrl', 'lmStudioUrl'] as const
 // AI server addresses in the new settings that point somewhere other than this computer
 // and were not already in use. Email content is sent to these.
 export function newRemoteAiHosts(prev: AISettings, next: AISettings): string[] {
+  if (typeof next !== 'object' || next === null) {
+    throw new TypeError('AI settings must be an object.')
+  }
   const hosts: string[] = []
   for (const field of AI_URL_FIELDS) {
     const url = (next[field] || '').trim()
-    if (!url || url === (prev[field] || '').trim()) continue
+    if (!url || url === (prev?.[field] || '').trim()) continue
     if (!URL.canParse(url) || !/^https?:$/.test(new URL(url).protocol)) {
       throw new TypeError(`AI server address must be an http or https URL: ${url.slice(0, 80)}`)
     }
@@ -96,4 +109,279 @@ export function newRemoteAiHosts(prev: AISettings, next: AISettings): string[] {
     if (!LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase())) hosts.push(parsed.host)
   }
   return hosts
+}
+
+const CLOUD_AI_PROVIDER_LABELS: Readonly<Record<string, string>> = {
+  anthropic: 'Anthropic (api.anthropic.com)',
+  gemini: 'Google Gemini (generativelanguage.googleapis.com)',
+  openai: 'OpenAI (api.openai.com)',
+  grok: 'xAI Grok (api.x.ai)',
+  'claude-cli': 'Claude CLI (Anthropic)',
+  'codex-cli': 'Codex CLI (OpenAI)',
+  'antigravity-cli': 'Antigravity CLI (Google)'
+}
+
+const CLOUD_DECISION_PROVIDER_LABELS: Readonly<Record<string, string>> = {
+  jev: 'Jev Decision AI (api.typesafe.ai)',
+  'openrouter-jev': 'OpenRouter Decision AI (openrouter.ai)',
+  'gemini-decisions': 'Google Gemini Decision AI (generativelanguage.googleapis.com)',
+  'openai-decisions': 'OpenAI Decision AI (api.openai.com)'
+}
+
+// Cloud AI providers newly selected for interactive AI, background failover AI, or Decision AI.
+export function newCloudAiProviders(prev: AISettings, next: AISettings): string[] {
+  if (typeof next !== 'object' || next === null) {
+    throw new TypeError('AI settings must be an object.')
+  }
+  const destinations: string[] = []
+  const addUnique = (label: string): void => {
+    if (!destinations.includes(label)) destinations.push(label)
+  }
+
+  if (next.provider && next.provider !== prev?.provider) {
+    const label = CLOUD_AI_PROVIDER_LABELS[next.provider]
+    if (label) addUnique(label)
+  }
+
+  // codex-cli and antigravity-cli are stripped from backgroundProvider before saving
+  const nextBg =
+    next.backgroundProvider &&
+    next.backgroundProvider !== ('codex-cli' as string) &&
+    next.backgroundProvider !== ('antigravity-cli' as string)
+      ? next.backgroundProvider
+      : undefined
+  if (nextBg && nextBg !== prev?.backgroundProvider) {
+    const label = CLOUD_AI_PROVIDER_LABELS[nextBg]
+    if (label) addUnique(`${label} (background AI)`)
+  }
+
+  const nextDec = next.decision?.provider
+  const prevDec = prev?.decision?.provider
+  const prevDecEnabled = prev?.decision?.enabled !== false
+  const nextDecEnabled = next.decision?.enabled !== false
+  if (nextDec && CLOUD_DECISION_PROVIDER_LABELS[nextDec]) {
+    if (nextDec !== prevDec || (!prevDecEnabled && nextDecEnabled)) {
+      addUnique(CLOUD_DECISION_PROVIDER_LABELS[nextDec])
+    }
+  }
+
+  return destinations
+}
+
+function parseMcpStringList(raw: unknown, field: string): string[] {
+  if (raw === undefined) return []
+  if (!Array.isArray(raw)) throw new TypeError(`MCP ${field} must be a list.`)
+  return raw.map((item) => text(item, `MCP ${field}`).trim()).filter(Boolean)
+}
+
+// Privacy relaxations in Settings › MCP that expose more mail or calendar data to local agents.
+export function widenedMcpVisibility(
+  prev: MCPSettings,
+  next: MCPSettings,
+  accountEmailsById?: ReadonlyMap<string, string>
+): string[] {
+  if (typeof next !== 'object' || next === null) {
+    throw new TypeError('MCP settings must be an object.')
+  }
+  const changes: string[] = []
+
+  if (!prev?.enabled && Boolean(next.enabled)) {
+    changes.push('enabling local AI agent (MCP) access')
+  }
+  if (!prev?.allowMutations && Boolean(next.allowMutations)) {
+    changes.push('allowing local AI agent (MCP) mutations')
+  }
+
+  const prevAccounts = (prev?.hiddenAccountIds || []).map((s) => String(s).trim()).filter(Boolean)
+  const nextAccounts = new Set(parseMcpStringList(next.hiddenAccountIds, 'hiddenAccountIds'))
+  const unhiddenAccounts = Array.from(new Set(prevAccounts.filter((id) => !nextAccounts.has(id))))
+  if (unhiddenAccounts.length > 0) {
+    const labels = unhiddenAccounts.map((id) => accountEmailsById?.get(id) || id).slice(0, 5)
+    changes.push(
+      `sharing ${unhiddenAccounts.length === 1 ? 'account' : 'accounts'} ${labels.join(', ')}${
+        unhiddenAccounts.length > 5 ? ` (+${unhiddenAccounts.length - 5} more)` : ''
+      }`
+    )
+  }
+
+  const prevFolders = (prev?.hiddenFolders || []).map((s) => String(s).trim()).filter(Boolean)
+  const nextFolders = new Set(parseMcpStringList(next.hiddenFolders, 'hiddenFolders').map((s) => s.toLowerCase()))
+  const unhiddenFolders = Array.from(
+    new Map(prevFolders.filter((f) => !nextFolders.has(f.toLowerCase())).map((f) => [f.toLowerCase(), f])).values()
+  )
+  if (unhiddenFolders.length > 0) {
+    changes.push(
+      `unhiding ${unhiddenFolders.length === 1 ? 'folder' : 'folders'} ${unhiddenFolders.slice(0, 5).join(', ')}${
+        unhiddenFolders.length > 5 ? ` (+${unhiddenFolders.length - 5} more)` : ''
+      }`
+    )
+  }
+
+  const prevSenders = (prev?.hiddenSenders || []).map((s) => String(s).trim()).filter(Boolean)
+  const nextSenders = new Set(parseMcpStringList(next.hiddenSenders, 'hiddenSenders').map((s) => s.toLowerCase()))
+  const unhiddenSenders = Array.from(
+    new Map(prevSenders.filter((s) => !nextSenders.has(s.toLowerCase())).map((s) => [s.toLowerCase(), s])).values()
+  )
+  if (unhiddenSenders.length > 0) {
+    changes.push(
+      `unhiding ${unhiddenSenders.length === 1 ? 'sender' : 'senders'} ${unhiddenSenders.slice(0, 5).join(', ')}${
+        unhiddenSenders.length > 5 ? ` (+${unhiddenSenders.length - 5} more)` : ''
+      }`
+    )
+  }
+
+  return changes
+}
+
+export function buildCrossAccountMovePrompt(opts: {
+  sourceEmails: string[]
+  targetAccount: Pick<Account, 'email' | 'name'>
+  targetFolderRole: Folder['role']
+  targetFolderName?: string
+  threadCount: number
+  firstSubject?: string
+}): MainProcessConfirmPrompt | null {
+  const uniqueSources = Array.from(new Set(opts.sourceEmails.map((s) => s.trim()).filter(Boolean)))
+  if (opts.threadCount <= 0 || uniqueSources.length === 0) return null
+
+  const folderLabel =
+    opts.targetFolderName?.trim() ||
+    opts.targetFolderRole.charAt(0).toUpperCase() + opts.targetFolderRole.slice(1)
+  const convLabel =
+    opts.threadCount === 1 ? 'this conversation' : `${opts.threadCount} conversations`
+  const subjectPreview = opts.firstSubject?.trim()
+    ? `"${opts.firstSubject.trim().slice(0, 80)}"${opts.threadCount > 1 ? ` and ${opts.threadCount - 1} more ` : ' '}`
+    : ''
+
+  return {
+    message: `Move ${convLabel} to ${opts.targetAccount.email}?`,
+    detail: `${subjectPreview}will be uploaded from ${uniqueSources.join(', ')} to ${opts.targetAccount.email} (${folderLabel}) and moved to Trash in the original ${uniqueSources.length === 1 ? 'account' : 'accounts'}.`,
+    confirmLabel: 'Move to account'
+  }
+}
+
+export function buildAutopilotRuleDeletePrompt(rule: Pick<AutopilotRule, 'name'>): MainProcessConfirmPrompt {
+  const name = (rule.name || 'Untitled rule').trim().slice(0, 80)
+  return {
+    message: `Delete the Autopilot rule "${name}"?`,
+    detail:
+      'This permanently removes the rule from EveryBox so future incoming mail will no longer trigger it. Past actions already taken are not undone.',
+    confirmLabel: 'Delete rule'
+  }
+}
+
+export function buildVoiceProfileDeletePrompt(profile: Pick<VoiceProfile, 'name'>): MainProcessConfirmPrompt {
+  const name = (profile.name || 'Untitled').trim().slice(0, 80)
+  return {
+    message: `Delete the "${name}" voice profile?`,
+    detail: 'This permanently removes the learned writing style and custom voice notes from EveryBox.',
+    confirmLabel: 'Delete voice profile'
+  }
+}
+
+// Fixed safe document, media, and archive extensions eligible for OS file-icon probing.
+// Executables, shortcuts, installers, scripts, icon/cursor resources, macro docs, and HTML/SVG
+// never invoke Windows SHGetFileInfo and always render bundled icons instead.
+export const SAFE_FILE_ICON_EXTENSIONS: ReadonlySet<string> = new Set([
+  // Documents & structured data
+  '.pdf',
+  '.txt',
+  '.md',
+  '.csv',
+  '.rtf',
+  '.doc',
+  '.docx',
+  '.odt',
+  '.xls',
+  '.xlsx',
+  '.ods',
+  '.ppt',
+  '.pptx',
+  '.odp',
+  '.ics',
+  '.vcf',
+  '.eml',
+  '.json',
+  '.xml',
+  // Images (excluding .ico/.cur/.ani/.svg which invoke per-file parsers or shell handlers)
+  '.png',
+  '.jpg',
+  '.jpeg',
+  '.gif',
+  '.webp',
+  '.bmp',
+  '.tif',
+  '.tiff',
+  '.heic',
+  '.avif',
+  // Audio
+  '.mp3',
+  '.wav',
+  '.m4a',
+  '.aac',
+  '.flac',
+  '.ogg',
+  // Video
+  '.mp4',
+  '.mov',
+  '.m4v',
+  '.webm',
+  '.avi',
+  '.mkv',
+  // Archives
+  '.zip',
+  '.7z',
+  '.rar',
+  '.tar',
+  '.gz',
+  '.tgz'
+])
+
+export const MAX_FILE_ICON_CACHE_ENTRIES = 64
+
+export function normalizeSafeFileIconExtension(rawExt: unknown): string | null {
+  if (typeof rawExt !== 'string') return null
+  const ext = rawExt.trim().toLowerCase()
+  return SAFE_FILE_ICON_EXTENSIONS.has(ext) ? ext : null
+}
+
+export class FileIconLruCache {
+  private readonly map = new Map<string, string | null>()
+  private readonly maxEntries: number
+
+  constructor(maxEntries = MAX_FILE_ICON_CACHE_ENTRIES) {
+    this.maxEntries = Math.max(1, Math.floor(maxEntries))
+  }
+
+  get size(): number {
+    return this.map.size
+  }
+
+  keys(): string[] {
+    return Array.from(this.map.keys())
+  }
+
+  get(ext: string): string | null | undefined {
+    if (!this.map.has(ext)) return undefined
+    const value = this.map.get(ext) ?? null
+    this.map.delete(ext)
+    this.map.set(ext, value)
+    return value
+  }
+
+  set(ext: string, value: string | null): void {
+    if (this.map.has(ext)) {
+      this.map.delete(ext)
+    } else if (this.map.size >= this.maxEntries) {
+      const oldest = this.map.keys().next().value
+      if (oldest !== undefined) {
+        this.map.delete(oldest)
+      }
+    }
+    this.map.set(ext, value)
+  }
+
+  clear(): void {
+    this.map.clear()
+  }
 }
