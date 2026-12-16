@@ -521,10 +521,12 @@ export const App: React.FC = () => {
                   style={{ animationDuration: `${toast.durationMs}ms` }}
                 />
               </svg>
-              <span className="relative z-10">Undo</span>
-              <span className="relative z-10 text-[10.5px] font-medium opacity-70">
-                {isMac ? '⌘Z' : 'Ctrl+Z'}
-              </span>
+              <span className="relative z-10">{toast.actionLabel || 'Undo'}</span>
+              {!toast.actionLabel && (
+                <span className="relative z-10 text-[10.5px] font-medium opacity-70">
+                  {isMac ? '⌘Z' : 'Ctrl+Z'}
+                </span>
+              )}
             </button>
           )}
         </div>

@@ -381,8 +381,36 @@ export class SyncManager {
     this.inboxWatchers.clear()
   }
 
+  /** Pauses background timers and closes IMAP IDLE watchers cleanly before OS sleep/hibernation. */
+  suspendForSleep(): void {
+    this.stop()
+  }
+
+  /**
+   * Recovers cleanly after OS wake/resume: clears generic (non-rate-limit) sync backoffs,
+   * force-restarts IMAP IDLE watchers on fresh sockets, restarts background timers,
+   * drains the persistent mutation outbox, processes due scheduled emails, and triggers a full sync.
+   */
+  async resumeFromSleep(): Promise<void> {
+    const accounts = this.db.listAccounts().filter((a) => a.isEnabled && !a.isDemo)
+    for (const account of accounts) {
+      if (account.syncBackoffUntil && !this.isRateLimitBackoff(account)) {
+        this.db.updateAccountSyncState(account.id, 'idle', undefined, null, 0)
+      }
+    }
+    this.watchImapInboxes({ forceRestart: true })
+    this.startBackgroundLoop()
+    await this.drainRemoteMutationOutbox()
+    await this.processScheduledEmails()
+    await this.syncAllAccounts(true)
+  }
+
   /** Opens an Inbox watcher for each IMAP account that lacks one and closes those whose account is gone or changed. */
-  private watchImapInboxes(): void {
+  watchImapInboxes(opts?: { forceRestart?: boolean }): void {
+    if (opts?.forceRestart) {
+      for (const watcher of this.inboxWatchers.values()) watcher.stop()
+      this.inboxWatchers.clear()
+    }
     const wanted = new Map(
       this.db
         .listAccounts()

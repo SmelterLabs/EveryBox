@@ -13,6 +13,7 @@ import type {
   CalendarEvent,
   CalendarSyncResult,
   ComposerAttachment,
+  ComposerAutosave,
   CreateCalendarEventPayload,
   CreateReminderPayload,
   DecisionAIIpcAPI,
@@ -182,8 +183,27 @@ const api = {
     ipcRenderer.invoke('mail:empty-folder', role, accountIds),
   sendEmail: (payload: SendEmailPayload): Promise<{ ok: boolean; scheduledId?: string; error?: string }> =>
     ipcRenderer.invoke('mail:send', payload),
-  saveDraft: (payload: SendEmailPayload): Promise<{ ok: boolean; draftId?: string; error?: string }> =>
+  saveDraft: (
+    payload: SendEmailPayload
+  ): Promise<{ ok: boolean; draftId?: string; draftThreadId?: string; draftRemoteId?: string; error?: string }> =>
     ipcRenderer.invoke('mail:save-draft', payload),
+  getComposerAutosave: (draftKey: string, accountId?: string): Promise<ComposerAutosave | null> =>
+    ipcRenderer.invoke('composer:autosave-get', draftKey, accountId),
+  saveComposerAutosave: (input: {
+    draftKey: string
+    accountId: string
+    to: string[]
+    cc: string[]
+    bcc: string[]
+    subject: string
+    bodyHtml: string
+    bodyText: string
+    attachments?: ComposerAttachment[]
+    quotedMessageJson?: string
+  }): Promise<{ ok: boolean; autosave?: ComposerAutosave; error?: string }> =>
+    ipcRenderer.invoke('composer:autosave-save', input),
+  deleteComposerAutosave: (draftKey: string, accountId?: string): Promise<{ ok: boolean }> =>
+    ipcRenderer.invoke('composer:autosave-delete', draftKey, accountId),
   pickAttachmentFiles: (): Promise<ComposerAttachment[]> => ipcRenderer.invoke('dialog:pick-attachments'),
   openAttachment: (input: {
     accountId: string
@@ -237,6 +257,7 @@ const api = {
   listScheduledEmails: (accountIds?: string[]): Promise<ScheduledEmail[]> =>
     ipcRenderer.invoke('mail:scheduled-list', accountIds),
   cancelScheduledEmail: (id: string): Promise<{ ok: boolean }> => ipcRenderer.invoke('mail:scheduled-cancel', id),
+  retryScheduledEmail: (id: string): Promise<{ ok: boolean }> => ipcRenderer.invoke('mail:scheduled-retry', id),
 
   // Snippets
   listSnippets: (): Promise<Snippet[]> => ipcRenderer.invoke('snippets:list'),

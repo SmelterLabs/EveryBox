@@ -171,7 +171,14 @@ interface AppState {
   settingsInitialTab: 'accounts' | 'phone' | 'ai' | 'general' | 'themes' | 'shortcuts' | 'privacy' | 'snippets' | 'mcp' | 'updates'
   settingsInitialSection: 'gmail' | 'imap' | 'outlook' | null
   composer: ComposerState
-  toast: { id: number; message: string; undo?: () => Promise<void>; undoId?: number; durationMs: number } | null
+  toast: {
+    id: number
+    message: string
+    undo?: () => Promise<void>
+    undoId?: number
+    actionLabel?: string
+    durationMs: number
+  } | null
   undoStack: UndoItem[]
   isSyncing: boolean
   appVersion: string
@@ -326,7 +333,7 @@ interface AppState {
     message: string,
     undo?: () => Promise<void>,
     durationMs?: number,
-    opts?: { expiresAt?: number; selfToast?: boolean }
+    opts?: { expiresAt?: number; selfToast?: boolean; actionLabel?: string }
   ) => number
   clearToast: () => void
   pushUndo: (item: Omit<UndoItem, 'id'>) => number
@@ -337,6 +344,7 @@ interface AppState {
     draftRestore: Partial<ComposerState>,
     delaySeconds: number
   ) => void
+  flushPendingUndoSends: () => Promise<void>
   triggerSync: () => Promise<void>
   saveSettings: (s: AppSettings) => Promise<void>
   checkForUpdates: (opts?: {
@@ -368,12 +376,49 @@ const pendingCalendarDeletes = new Map<number, PendingCalendarDeleteJob>()
 let nextCalendarDeleteJobId = 1
 let beforeUnloadCalendarHooked = false
 
+interface PendingUndoSendJob {
+  id: number
+  timerId: number | null
+  undoId: number | null
+  settled: boolean
+  flush: () => Promise<void>
+}
+const pendingUndoSends = new Map<number, PendingUndoSendJob>()
+let nextUndoSendJobId = 1
+let beforeUnloadUndoSendHooked = false
+
+const LEGACY_COMPOSER_DRAFT_PREFIX = 'everybox:composerDraft:'
+
+export function clearLegacyComposerLocalStorage(): number {
+  if (typeof window === 'undefined' || !window.localStorage) return 0
+  let removed = 0
+  try {
+    const keys: string[] = []
+    for (let i = 0; i < window.localStorage.length; i++) {
+      const k = window.localStorage.key(i)
+      if (k && k.startsWith(LEGACY_COMPOSER_DRAFT_PREFIX)) keys.push(k)
+    }
+    for (const k of keys) {
+      window.localStorage.removeItem(k)
+      removed++
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return removed
+}
+
 type ActiveComposerFlushFn = () => { saved: boolean }
 let activeComposerFlush: ActiveComposerFlushFn | null = null
+let activeComposerDirtyCheck: (() => boolean) | null = null
 let nextComposerSessionId = 1
 
 export function registerComposerFlush(fn: ActiveComposerFlushFn | null): void {
   activeComposerFlush = fn
+}
+
+export function registerComposerDirtyCheck(fn: (() => boolean) | null): void {
+  activeComposerDirtyCheck = fn
 }
 
 export function isSameComposerDraft(
@@ -584,6 +629,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   applyingUpdate: false,
 
   bootstrap: async () => {
+    clearLegacyComposerLocalStorage()
     const [settings, accounts, workspaces, snippets, appVersion, versionInfo] = await Promise.all([
       window.glassmail.getSettings(),
       window.glassmail.listAccounts(),
@@ -1948,15 +1994,16 @@ export const useAppStore = create<AppState>((set, get) => ({
       toastTimer = null
     }
     const id = Date.now() + Math.random()
-    const undoId = undo
-      ? get().pushUndo({
-          label: message,
-          undo,
-          expiresAt: opts?.expiresAt,
-          selfToast: opts?.selfToast
-        })
-      : undefined
-    set({ toast: { id, message, undo, undoId, durationMs } })
+    const undoId =
+      undo && !opts?.actionLabel
+        ? get().pushUndo({
+            label: message,
+            undo,
+            expiresAt: opts?.expiresAt,
+            selfToast: opts?.selfToast
+          })
+        : undefined
+    set({ toast: { id, message, undo, undoId, actionLabel: opts?.actionLabel, durationMs } })
     toastTimer = window.setTimeout(() => {
       if (get().toast?.id === id) {
         set({ toast: null })
@@ -1976,52 +2023,113 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   queueSendWithUndo: (payload, draftRestore, delaySeconds) => {
     const ms = Math.max(0, delaySeconds) * 1000
-    let timerId: number | null = null
-    let cancelled = false
-    let sendUndoId: number | null = null
+    const jobId = nextUndoSendJobId++
 
-    const doSend = async () => {
-      timerId = null
-      if (sendUndoId !== null) {
-        get().removeUndo(sendUndoId)
-        sendUndoId = null
-      }
-      if (cancelled) return
-      const res = await window.glassmail.sendEmail(payload)
-      if (res.ok) {
-        await get().refreshAll()
-        get().showToast('Message sent', undefined, 3000)
-      } else {
-        get().openComposer(draftRestore)
-        get().showToast(res.error || 'Failed to send message', undefined, 5000)
+    if (!beforeUnloadUndoSendHooked && typeof window !== 'undefined') {
+      beforeUnloadUndoSendHooked = true
+      window.addEventListener('beforeunload', () => {
+        void useAppStore.getState().flushPendingUndoSends()
+      })
+    }
+
+    const job: PendingUndoSendJob = {
+      id: jobId,
+      timerId: null,
+      undoId: null,
+      settled: false,
+      flush: async () => {
+        if (job.settled) return
+        job.settled = true
+        if (job.timerId !== null) {
+          window.clearTimeout(job.timerId)
+          job.timerId = null
+        }
+        if (job.undoId !== null) {
+          get().removeUndo(job.undoId)
+          job.undoId = null
+        }
+        pendingUndoSends.delete(jobId)
+
+        const res = await window.glassmail.sendEmail(payload)
+        if (res.ok) {
+          await get().refreshAll()
+          get().showToast('Message sent', undefined, 3000)
+          return
+        }
+
+        // Never clobber an active non-minimized dirty Composer if a background send fails
+        const activeComposer = get().composer
+        const hasActiveDirtyComposer =
+          activeComposer.open &&
+          !activeComposer.minimized &&
+          (activeComposerDirtyCheck
+            ? activeComposerDirtyCheck()
+            : Boolean(
+                activeComposer.body.trim() ||
+                  activeComposer.bodyHtml?.trim() ||
+                  activeComposer.subject.trim() ||
+                  activeComposer.to.trim() ||
+                  (activeComposer.attachments && activeComposer.attachments.length > 0)
+              ))
+
+        if (hasActiveDirtyComposer) {
+          const saved = await window.glassmail.saveDraft(payload).catch(() => ({ ok: false as const, draftThreadId: undefined }))
+          await get().refreshAll()
+          const failedMsg = res.error ? `Send failed (${res.error}) — saved to Drafts` : 'Send failed — saved to Drafts'
+          get().showToast(
+            failedMsg,
+            async () => {
+              get().setActiveView('mail')
+              await get().setActiveMailbox('drafts')
+              if (saved.ok && saved.draftThreadId) {
+                await get().selectThread(saved.draftThreadId)
+              }
+            },
+            8000,
+            { actionLabel: 'Open Draft', selfToast: true }
+          )
+        } else {
+          get().openComposer(draftRestore)
+          get().showToast(res.error || 'Failed to send message', undefined, 5000)
+        }
       }
     }
 
+    pendingUndoSends.set(jobId, job)
+
     if (ms === 0) {
-      void doSend()
+      void job.flush()
       return
     }
 
     // Independent timer per send so rapid-fire sending of multiple emails/drafts never cancels earlier sends
-    timerId = window.setTimeout(() => {
-      void doSend()
+    job.timerId = window.setTimeout(() => {
+      void job.flush()
     }, ms)
 
-    sendUndoId = get().showToast(
+    job.undoId = get().showToast(
       `Sending message…`,
       async () => {
-        cancelled = true
-        if (timerId !== null) {
-          window.clearTimeout(timerId)
-          timerId = null
+        if (job.settled) return
+        job.settled = true
+        if (job.timerId !== null) {
+          window.clearTimeout(job.timerId)
+          job.timerId = null
         }
-        sendUndoId = null
+        job.undoId = null
+        pendingUndoSends.delete(jobId)
         get().openComposer(draftRestore)
         get().showToast('Send cancelled — draft restored', undefined, 3000)
       },
       ms,
       { expiresAt: Date.now() + ms, selfToast: true }
     )
+  },
+
+  flushPendingUndoSends: async () => {
+    const jobs = Array.from(pendingUndoSends.values())
+    if (jobs.length === 0) return
+    await Promise.all(jobs.map((job) => job.flush()))
   },
 
   triggerSync: async () => {

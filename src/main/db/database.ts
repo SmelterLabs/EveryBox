@@ -2721,6 +2721,7 @@ export class GlassmailDB {
     category?: 'all' | 'people' | 'updates'
     folderName?: string
     limit?: number
+    offset?: number
   }): ThreadSummary[] {
     const where: string[] = []
     const params: (string | number)[] = []
@@ -2816,9 +2817,9 @@ export class GlassmailDB {
         )
         ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
         ORDER BY COALESCE(sm.date, t.last_message_at) DESC
-        LIMIT ?
+        LIMIT ? OFFSET ?
       `
-      params.push(opts.limit ?? 200)
+      params.push(opts.limit ?? 200, opts.offset ?? 0)
       const rows = this.db.prepare(sql).all(...params) as Record<string, unknown>[]
       return rows.map((r) => {
         const base = this.mapThreadSummary(r)
@@ -2859,9 +2860,9 @@ export class GlassmailDB {
         )
         ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
         ORDER BY COALESCE(dm.date, t.last_message_at) DESC
-        LIMIT ?
+        LIMIT ? OFFSET ?
       `
-      params.push(opts.limit ?? 200)
+      params.push(opts.limit ?? 200, opts.offset ?? 0)
       const rows = this.db.prepare(sql).all(...params) as Record<string, unknown>[]
       return rows.map((r) => {
         const base = this.mapThreadSummary(r)
@@ -2913,9 +2914,9 @@ export class GlassmailDB {
         )
         ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
         ORDER BY COALESCE(rm.date, t.last_message_at) DESC
-        LIMIT ?
+        LIMIT ? OFFSET ?
       `
-      params.push(opts.limit ?? 200)
+      params.push(opts.limit ?? 200, opts.offset ?? 0)
       const rows = this.db.prepare(sql).all(...params) as Record<string, unknown>[]
       return rows.map((r) => {
         const base = this.mapThreadSummary(r)
@@ -2944,9 +2945,9 @@ export class GlassmailDB {
       JOIN accounts a ON a.id = t.account_id
       ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
       ORDER BY t.last_message_at DESC
-      LIMIT ?
+      LIMIT ? OFFSET ?
     `
-    params.push(opts.limit ?? 200)
+    params.push(opts.limit ?? 200, opts.offset ?? 0)
     const rows = this.db.prepare(sql).all(...params) as Record<string, unknown>[]
     return rows.map((r) => this.mapThreadSummary(r))
   }
