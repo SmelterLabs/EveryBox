@@ -501,6 +501,36 @@ const RecipientChipInput: React.FC<RecipientChipInputProps> = ({
   )
 }
 
+function serializeDraftState(state: {
+  accountId: string
+  to: string[]
+  cc: string[]
+  bcc: string[]
+  subject: string
+  bodyHtml: string
+  bodyText: string
+  restoredQuotedHtml: string
+  attachments: ComposerAttachment[]
+}): string {
+  return JSON.stringify({
+    accountId: state.accountId,
+    to: state.to,
+    cc: state.cc,
+    bcc: state.bcc,
+    subject: state.subject,
+    bodyHtml: state.bodyHtml,
+    bodyText: state.bodyText,
+    restoredQuotedHtml: state.restoredQuotedHtml,
+    attachments: state.attachments.map((a) => ({
+      id: a.id,
+      filename: a.filename,
+      size: a.size,
+      localPath: a.localPath,
+      remoteAttachmentId: a.remoteAttachmentId
+    }))
+  })
+}
+
 export const Composer: React.FC = () => {
   const {
     composer,
@@ -537,6 +567,7 @@ export const Composer: React.FC = () => {
   // Live autosave status
   const [saveStatus, setSaveStatus] = useState<'idle' | 'saving' | 'saved' | 'restored'>('idle')
   const hydratedRef = useRef(false)
+  const initialDraftSignatureRef = useRef<string | null>(null)
   const autosaveTimerRef = useRef<number | null>(null)
   const skipAutosaveRestoreKeyRef = useRef<string | null>(null)
 
@@ -593,9 +624,11 @@ export const Composer: React.FC = () => {
   useEffect(() => {
     if (!composer.open) {
       hydratedRef.current = false
+      initialDraftSignatureRef.current = null
       return
     }
     hydratedRef.current = false
+    initialDraftSignatureRef.current = null
     let cancelled = false
 
     const skipAutosaveRestoreKey = skipAutosaveRestoreKeyRef.current
@@ -666,6 +699,21 @@ export const Composer: React.FC = () => {
       }
 
       const finalAccount = accounts.find((a) => a.id === finalAccountId) || accounts[0]
+      const finalPlainText = extractPlainTextFromHtml(finalHtml)
+      initialDraftSignatureRef.current =
+        composer.draftThreadId || composer.draftRemoteId
+          ? serializeDraftState({
+              accountId: finalAccountId,
+              to: finalTo,
+              cc: finalCc,
+              bcc: finalBcc,
+              subject: finalSubject,
+              bodyHtml: finalHtml,
+              bodyText: finalPlainText,
+              restoredQuotedHtml: finalRestoredQuote,
+              attachments: finalAttachments
+            })
+          : null
       setAccountId(finalAccountId)
       setToChips(finalTo)
       setToInput('')
@@ -677,7 +725,7 @@ export const Composer: React.FC = () => {
       setShowBcc(finalBcc.length > 0)
       setSubject(finalSubject)
       setBodyHtml(finalHtml)
-      setBodyText(extractPlainTextFromHtml(finalHtml))
+      setBodyText(finalPlainText)
       setRestoredQuotedHtml(finalRestoredQuote)
       setIncludeSignature(isAccountSignatureEnabled(finalAccount, settings))
       setAttachments(finalAttachments)
@@ -735,11 +783,27 @@ export const Composer: React.FC = () => {
   ])
 
   const hasQuoted = Boolean(composer.quotedMessage || restoredQuotedHtml)
-  const isDirty = Boolean(
-    bodyText.trim() ||
-      attachments.length > 0 ||
-      (composer.mode === 'new' && (subject.trim() || toChips.length > 0 || toInput.trim()))
-  )
+  const isExistingDraft = Boolean(composer.draftThreadId || composer.draftRemoteId)
+  const currentDraftSignature = isExistingDraft
+    ? serializeDraftState({
+        accountId,
+        to: mergeRecipients(toChips, toInput),
+        cc: mergeRecipients(ccChips, ccInput),
+        bcc: mergeRecipients(bccChips, bccInput),
+        subject,
+        bodyHtml,
+        bodyText,
+        restoredQuotedHtml,
+        attachments
+      })
+    : null
+  const isDirty = isExistingDraft
+    ? initialDraftSignatureRef.current !== null && currentDraftSignature !== initialDraftSignatureRef.current
+    : Boolean(
+        bodyText.trim() ||
+          attachments.length > 0 ||
+          (composer.mode === 'new' && (subject.trim() || toChips.length > 0 || toInput.trim()))
+      )
 
   // Continuous debounced autosave (never loses typed text until explicitly deleted or sent)
   useEffect(() => {
