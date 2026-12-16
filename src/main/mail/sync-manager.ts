@@ -6,6 +6,7 @@ import type { GlassmailDB } from '../db/database'
 import { getGoogleOAuthClientSecret, type SecretStore } from '../security/secrets'
 import type {
   Account,
+  DataUpdateTopic,
   Folder,
   FolderCreateInput,
   FolderDeleteInput,
@@ -17,7 +18,10 @@ import type {
   RemoteMutationAction,
   RemoteMutationErrorKind,
   RemoteMutationOutboxItem,
-  SendEmailPayload
+  SendEmailPayload,
+  SyncAllAccountResult,
+  SyncAllResult,
+  SyncErrorKind
 } from '../../shared/types'
 import { getAuthorizedGoogleClient } from './gmail-oauth'
 import {
@@ -83,6 +87,154 @@ export const BACKGROUND_SYNC_INTERVAL_MS = 45_000
 // Leave headroom below the 45s loop interval so a sync that takes several seconds (e.g. Outlook COM)
 // still meets the next tick instead of skipping every second poll, while still deduplicating back-to-back syncs.
 export const BACKGROUND_SYNC_MIN_GAP_MS = 30_000
+
+const AUTH_ERROR_PATTERNS: RegExp[] = [
+  /\binvalid_grant\b/i,
+  /\binvalid_client\b/i,
+  /\bunauthorized_client\b/i,
+  /\blogin_required\b/i,
+  /\btoken has been expired or revoked\b/i,
+  /\bauthorization expired\b/i,
+  /\bauth token missing\b/i,
+  /\boauth client id\/secret not configured\b/i,
+  /\binsufficient authentication scopes\b/i,
+  /\bauthentication\s*failed\b/i,
+  /\bauthenticationfailed\b/i,
+  /\binvalid credentials\b/i,
+  /\binvalid login\b/i,
+  /\blogin failed\b/i,
+  /\bwrong password\b/i,
+  /\bincorrect password\b/i,
+  /\bbad username or password\b/i,
+  /\bapp(?:lication-specific)? password\b/i,
+  /\bimap password missing\b/i,
+  /\bno credentials\b/i,
+  /\bauth failed\b/i,
+  /\b535\b/
+]
+
+const NETWORK_ERROR_CODES = new Set([
+  'ECONNRESET',
+  'ECONNREFUSED',
+  'ETIMEDOUT',
+  'ENOTFOUND',
+  'EAI_AGAIN',
+  'EHOSTUNREACH',
+  'ENETUNREACH',
+  'EPIPE',
+  'ESOCKET',
+  'ECONNABORTED',
+  'UND_ERR_CONNECT_TIMEOUT',
+  'UND_ERR_HEADERS_TIMEOUT',
+  'UND_ERR_SOCKET'
+])
+
+const NETWORK_ERROR_PATTERNS: RegExp[] = [
+  /\beconnreset\b/i,
+  /\beconnrefused\b/i,
+  /\betimedout\b/i,
+  /\benotfound\b/i,
+  /\beai_again\b/i,
+  /\behostunreach\b/i,
+  /\benetunreach\b/i,
+  /\bepipe\b/i,
+  /\btimed out\b/i,
+  /\btimeout\b/i,
+  /\bsocket hang up\b/i,
+  /\bsocket closed\b/i,
+  /\bconnection closed\b/i,
+  /\bconnection lost\b/i,
+  /\bconnection reset\b/i,
+  /\bnetwork error\b/i,
+  /\bfetch failed\b/i,
+  /\bgetaddrinfo\b/i,
+  /\bunable to connect\b/i,
+  /\btemporarily unavailable\b/i
+]
+
+function collectSyncErrorMeta(err: unknown): {
+  text: string
+  codes: string[]
+  httpStatus?: number
+  authenticationFailed: boolean
+} {
+  const parts: string[] = []
+  const codes: string[] = []
+  let httpStatus: number | undefined
+  let authenticationFailed = false
+
+  const visit = (node: unknown, depth: number): void => {
+    if (depth > 3 || node === null || node === undefined) return
+    if (typeof node === 'string') {
+      parts.push(node)
+      return
+    }
+    if (typeof node !== 'object') {
+      parts.push(String(node))
+      return
+    }
+    const rec = node as Record<string, unknown>
+    if (rec.authenticationFailed === true) authenticationFailed = true
+    if (typeof rec.message === 'string') parts.push(rec.message)
+    if (typeof rec.responseText === 'string') parts.push(rec.responseText)
+    if (typeof rec.responseStatus === 'string') parts.push(rec.responseStatus)
+    if (typeof rec.error === 'string') parts.push(rec.error)
+    if (typeof rec.error_description === 'string') parts.push(rec.error_description)
+    if (typeof rec.code === 'string') {
+      codes.push(rec.code.toUpperCase())
+      parts.push(rec.code)
+    }
+    for (const candidate of [rec.status, rec.statusCode, typeof rec.code === 'number' ? rec.code : undefined]) {
+      const num = Number(candidate)
+      if (httpStatus === undefined && Number.isFinite(num) && num >= 100 && num <= 599) {
+        httpStatus = num
+      }
+    }
+    if (rec.response && typeof rec.response === 'object') {
+      const resp = rec.response as Record<string, unknown>
+      const respStatus = Number(resp.status)
+      if (httpStatus === undefined && Number.isFinite(respStatus) && respStatus >= 100 && respStatus <= 599) {
+        httpStatus = respStatus
+      }
+      if (resp.data) visit(resp.data, depth + 1)
+    }
+    if (rec.error && typeof rec.error === 'object') visit(rec.error, depth + 1)
+    if (rec.cause && typeof rec.cause === 'object') visit(rec.cause, depth + 1)
+  }
+
+  visit(err, 0)
+  return { text: parts.join(' '), codes, httpStatus, authenticationFailed }
+}
+
+/**
+ * Classifies a sync failure so the UI can distinguish actionable authentication errors
+ * (re-authenticate / fix password) from transient network or rate-limit errors.
+ */
+export function classifySyncError(err: unknown, _provider?: Account['provider']): SyncErrorKind {
+  if (parseGmailRateLimit(err).isRateLimit) {
+    return 'rate_limit'
+  }
+  const meta = collectSyncErrorMeta(err)
+  if (meta.httpStatus === 429) {
+    return 'rate_limit'
+  }
+  if (meta.authenticationFailed || meta.httpStatus === 401) {
+    return 'auth'
+  }
+  if (AUTH_ERROR_PATTERNS.some((re) => re.test(meta.text))) {
+    return 'auth'
+  }
+  if (meta.codes.some((code) => NETWORK_ERROR_CODES.has(code))) {
+    return 'network'
+  }
+  if (meta.httpStatus === 502 || meta.httpStatus === 503 || meta.httpStatus === 504) {
+    return 'network'
+  }
+  if (NETWORK_ERROR_PATTERNS.some((re) => re.test(meta.text))) {
+    return 'network'
+  }
+  return 'other'
+}
 
 export const OUTBOX_RETRY_BACKOFF_MS = [
   15_000,
@@ -309,7 +461,7 @@ export class SyncManager {
   constructor(
     private db: GlassmailDB,
     private secrets: SecretStore,
-    private onSyncUpdate: () => void,
+    private onSyncUpdate: (topics?: DataUpdateTopic[]) => void,
     private onThreadsSynced?: (threadIds: string[]) => void
   ) {}
 
@@ -443,7 +595,7 @@ export class SyncManager {
     // Quiet checks repaint the window only when mail changed; this keeps "last synced" in the sidebar current
     if (Date.now() - this.lastQuietBroadcastAt >= 30_000) {
       this.lastQuietBroadcastAt = Date.now()
-      this.onSyncUpdate()
+      this.onSyncUpdate(['accounts'])
     }
   }
 
@@ -528,8 +680,8 @@ export class SyncManager {
             const rl = parseGmailRateLimit(err, Date.now(), nextErrors)
             if (rl.isRateLimit && rl.retryAfterMs) {
               const msg = rl.formattedMessage || `Gmail rate-limited — paused until ${formatRetryTime(rl.retryAfterMs)}`
-              this.db.updateAccountSyncState(account.id, 'error', msg, rl.retryAfterMs, nextErrors)
-              this.onSyncUpdate()
+              this.db.updateAccountSyncState(account.id, 'error', msg, rl.retryAfterMs, nextErrors, 'rate_limit')
+              this.onSyncUpdate(['accounts'])
             } else {
               console.warn('[EveryBox backfill Gmail]', account.email, folder.name, err instanceof Error ? err.message : err)
             }
@@ -540,7 +692,7 @@ export class SyncManager {
       }
 
       if (totalSynced > 0) {
-        this.onSyncUpdate()
+        this.onSyncUpdate(['threads', 'counts', 'folders'])
       }
     } finally {
       this.backfillRunning = false
@@ -552,26 +704,65 @@ export class SyncManager {
       account.provider === 'gmail' &&
         account.syncBackoffUntil &&
         Date.now() < account.syncBackoffUntil &&
-        account.syncError?.startsWith('Gmail rate-limited')
+        (account.syncErrorKind === 'rate_limit' || account.syncError?.startsWith('Gmail rate-limited'))
     )
   }
 
-  async syncAllAccounts(force = true): Promise<void> {
+  async syncAllAccounts(force = true): Promise<SyncAllResult> {
     const accounts = this.db.listAccounts().filter((a) => a.isEnabled && !a.isDemo)
-    if (accounts.length === 0) return
+    if (accounts.length === 0) return { ok: true, accounts: [] }
     const now = Date.now()
 
-    await Promise.all(
-      accounts.map(async (account) => {
-        if (this.inFlight.has(account.id)) return
-        if (!force && (this.pendingRemoteMutations.get(account.id) || 0) > 0) return
+    const results: SyncAllAccountResult[] = await Promise.all(
+      accounts.map(async (account): Promise<SyncAllAccountResult> => {
+        if (this.inFlight.has(account.id)) {
+          return { accountId: account.id, email: account.email, ok: true, synced: 0, skipped: true }
+        }
+        if (!force && (this.pendingRemoteMutations.get(account.id) || 0) > 0) {
+          return { accountId: account.id, email: account.email, ok: true, synced: 0, skipped: true }
+        }
         // Never bypass an active Gmail 429/rate-limit lockout (calling early resets Google's penalty timer)
-        if (this.isRateLimitBackoff(account)) return
-        if (!force && account.syncBackoffUntil && now < account.syncBackoffUntil) return
-        if (!force && account.lastSyncAt && now - account.lastSyncAt < BACKGROUND_SYNC_MIN_GAP_MS) return
-        await this.syncAccount(account.id, { ignoreGenericBackoff: force })
+        if (this.isRateLimitBackoff(account)) {
+          return {
+            accountId: account.id,
+            email: account.email,
+            ok: false,
+            synced: 0,
+            skipped: true,
+            error: account.syncError || `Sync paused until ${formatRetryTime(account.syncBackoffUntil!)}`,
+            errorKind: 'rate_limit'
+          }
+        }
+        if (!force && account.syncBackoffUntil && now < account.syncBackoffUntil) {
+          return {
+            accountId: account.id,
+            email: account.email,
+            ok: false,
+            synced: 0,
+            skipped: true,
+            error: account.syncError || `Sync paused until ${formatRetryTime(account.syncBackoffUntil)}`,
+            errorKind: account.syncErrorKind || 'other'
+          }
+        }
+        if (!force && account.lastSyncAt && now - account.lastSyncAt < BACKGROUND_SYNC_MIN_GAP_MS) {
+          return { accountId: account.id, email: account.email, ok: true, synced: 0, skipped: true }
+        }
+        const res = await this.syncAccount(account.id, { ignoreGenericBackoff: force })
+        return {
+          accountId: account.id,
+          email: account.email,
+          ok: res.ok,
+          synced: res.synced,
+          error: res.error,
+          errorKind: res.errorKind
+        }
       })
     )
+
+    return {
+      ok: results.every((r) => r.ok),
+      accounts: results
+    }
   }
 
   async syncAccount(
@@ -584,7 +775,7 @@ export class SyncManager {
       /** IMAP: read only the Inbox (the server just announced new mail there). */
       inboxOnly?: boolean
     }
-  ): Promise<{ ok: boolean; synced: number; error?: string }> {
+  ): Promise<{ ok: boolean; synced: number; error?: string; errorKind?: SyncErrorKind }> {
     if (this.inFlight.has(accountId)) {
       return { ok: true, synced: 0 }
     }
@@ -598,7 +789,8 @@ export class SyncManager {
         return {
           ok: false,
           synced: 0,
-          error: account.syncError || `Sync paused until ${formatRetryTime(account.syncBackoffUntil)}`
+          error: account.syncError || `Sync paused until ${formatRetryTime(account.syncBackoffUntil)}`,
+          errorKind: rateLimited ? 'rate_limit' : account.syncErrorKind || 'other'
         }
       }
     }
@@ -607,7 +799,7 @@ export class SyncManager {
     this.db.beginSyncThreadCapture(accountId)
     if (!opts?.quiet) {
       this.db.updateAccountSyncState(accountId, 'syncing')
-      this.onSyncUpdate()
+      this.onSyncUpdate(['accounts'])
     }
 
     try {
@@ -643,8 +835,11 @@ export class SyncManager {
 
       const touchedThreadIds = this.db.endSyncThreadCapture(accountId)
       this.db.updateAccountSyncState(accountId, 'idle')
-      if (!opts?.quiet || synced > 0 || touchedThreadIds.length > 0 || account.syncStatus === 'error') {
-        this.onSyncUpdate()
+      const mailChanged = synced > 0 || touchedThreadIds.length > 0
+      if (mailChanged) {
+        this.onSyncUpdate(['threads', 'counts', 'accounts', 'folders'])
+      } else if (!opts?.quiet || account.syncStatus === 'error') {
+        this.onSyncUpdate(['accounts'])
       }
       if (touchedThreadIds.length > 0) {
         this.onThreadsSynced?.(touchedThreadIds)
@@ -659,16 +854,17 @@ export class SyncManager {
         if (rl.isRateLimit && rl.retryAfterMs) {
           const msg = rl.formattedMessage || `Gmail rate-limited — paused until ${formatRetryTime(rl.retryAfterMs)}`
           console.warn('[EveryBox Gmail rate-limit]', account.email, msg)
-          this.db.updateAccountSyncState(accountId, 'error', msg, rl.retryAfterMs, nextErrors)
-          this.onSyncUpdate()
-          return { ok: false, synced: 0, error: msg }
+          this.db.updateAccountSyncState(accountId, 'error', msg, rl.retryAfterMs, nextErrors, 'rate_limit')
+          this.onSyncUpdate(['accounts'])
+          return { ok: false, synced: 0, error: msg, errorKind: 'rate_limit' }
         }
       }
       const msg = err instanceof Error ? err.message : String(err)
+      const errorKind = classifySyncError(err, account.provider)
       const backoffUntil = computeGenericErrorBackoffMs(nextErrors, errNow)
-      this.db.updateAccountSyncState(accountId, 'error', msg, backoffUntil, nextErrors)
-      this.onSyncUpdate()
-      return { ok: false, synced: 0, error: msg }
+      this.db.updateAccountSyncState(accountId, 'error', msg, backoffUntil, nextErrors, errorKind)
+      this.onSyncUpdate(['accounts'])
+      return { ok: false, synced: 0, error: msg, errorKind }
     } finally {
       this.inFlight.delete(accountId)
       if (this.pushedDuringSync.delete(accountId)) {
@@ -704,7 +900,7 @@ export class SyncManager {
       if (localPaths.length > 0) {
         this.db.authorizeDraftAttachmentPaths(`scheduled:${id}`, payload.accountId, localPaths)
       }
-      this.onSyncUpdate()
+      this.onSyncUpdate(['threads', 'counts'])
       return { ok: true, scheduledId: id }
     }
 
@@ -741,7 +937,7 @@ export class SyncManager {
         },
         threadId.split('|')[1] || msgId
       )
-      this.onSyncUpdate()
+      this.onSyncUpdate(['threads', 'counts'])
       this.onThreadsSynced?.([threadId])
       return { ok: true }
     }
@@ -794,7 +990,7 @@ export class SyncManager {
       if (payload.threadId) {
         this.db.deletePreDraft(payload.threadId)
       }
-      this.onSyncUpdate()
+      this.onSyncUpdate(['threads', 'counts'])
       // Refresh this account in the background so the newly sent message appears in Sent promptly
       void this.syncAccount(account.id)
       return { ok: true }
@@ -850,8 +1046,8 @@ export class SyncManager {
             if (rl.isRateLimit && rl.retryAfterMs) {
               const msg = rl.formattedMessage || `Gmail rate-limited — paused until ${formatRetryTime(rl.retryAfterMs)}`
               console.warn('[EveryBox Gmail rate-limit]', account.email, msg)
-              this.db.updateAccountSyncState(account.id, 'error', msg, rl.retryAfterMs, nextErrors)
-              this.onSyncUpdate()
+              this.db.updateAccountSyncState(account.id, 'error', msg, rl.retryAfterMs, nextErrors, 'rate_limit')
+              this.onSyncUpdate(['accounts'])
               return
             }
           }
@@ -867,7 +1063,7 @@ export class SyncManager {
     )
 
     if (totalSynced > 0) {
-      this.onSyncUpdate()
+      this.onSyncUpdate(['threads', 'counts', 'folders'])
     }
     return { ok: true, synced: totalSynced }
   }
@@ -1333,7 +1529,7 @@ export class SyncManager {
         syncEnabled: true
       }
       this.db.upsertFolder(folder)
-      this.onSyncUpdate()
+      this.onSyncUpdate(['folders'])
       return { ok: true, folder: this.db.getFolderById(folder.id) || folder }
     }
 
@@ -1371,7 +1567,7 @@ export class SyncManager {
         if (input.color !== undefined || input.icon !== undefined) {
           this.db.updateFolderPrefs(folder.id, { color: input.color, icon: input.icon })
         }
-        this.onSyncUpdate()
+        this.onSyncUpdate(['folders'])
         return { ok: true, folder: this.db.getFolderById(folder.id) || folder }
       } else if (account.provider === 'outlook-local') {
         const res = await createOutlookFolder(account, cleanName, input.parentPath)
@@ -1401,7 +1597,7 @@ export class SyncManager {
         if (input.color !== undefined || input.icon !== undefined) {
           this.db.updateFolderPrefs(folder.id, { color: input.color, icon: input.icon })
         }
-        this.onSyncUpdate()
+        this.onSyncUpdate(['folders'])
         return { ok: true, folder: this.db.getFolderById(folder.id) || folder }
       } else {
         // IMAP
@@ -1430,7 +1626,7 @@ export class SyncManager {
         if (input.color !== undefined || input.icon !== undefined) {
           this.db.updateFolderPrefs(folder.id, { color: input.color, icon: input.icon })
         }
-        this.onSyncUpdate()
+        this.onSyncUpdate(['folders'])
         return { ok: true, folder: this.db.getFolderById(folder.id) || folder }
       }
     } catch (err) {
@@ -1457,7 +1653,7 @@ export class SyncManager {
     if (account.isDemo) {
       const nextPath = folder.parentPath ? `${folder.parentPath}${delim}${cleanLeaf}` : cleanLeaf
       const updated = this.db.renameFolderCascade(folder.id, nextPath, nextPath, nextPath)
-      this.onSyncUpdate()
+      this.onSyncUpdate(['folders'])
       return { ok: true, folder: updated || undefined }
     }
 
@@ -1485,7 +1681,7 @@ export class SyncManager {
         })
         this.recordFolderMutation(account.id, folder.remoteId, 'create')
         const updated = this.db.renameFolderCascade(folder.id, res.name, res.name, folder.remoteId, childRenames)
-        this.onSyncUpdate()
+        this.onSyncUpdate(['folders'])
         return { ok: true, folder: updated || undefined }
       } else if (account.provider === 'outlook-local') {
         const res = await renameOutlookFolder(account, folder.path, cleanLeaf)
@@ -1519,7 +1715,7 @@ export class SyncManager {
           .filter((x): x is NonNullable<typeof x> => Boolean(x))
 
         const updated = this.db.renameFolderCascade(folder.id, nextDisplayName, res.path, res.path, childRenames)
-        this.onSyncUpdate()
+        this.onSyncUpdate(['folders'])
         return { ok: true, folder: updated || undefined }
       } else {
         // IMAP
@@ -1548,7 +1744,7 @@ export class SyncManager {
           .filter((x): x is NonNullable<typeof x> => Boolean(x))
 
         const updated = this.db.renameFolderCascade(folder.id, cleanLeaf, res.newPath, res.newPath, childRenames)
-        this.onSyncUpdate()
+        this.onSyncUpdate(['folders'])
         return { ok: true, folder: updated || undefined }
       }
     } catch (err) {
@@ -1565,7 +1761,7 @@ export class SyncManager {
       return { ok: false }
     }
     this.db.reorderFolders(accountId, orderedFolderIds)
-    this.onSyncUpdate()
+    this.onSyncUpdate(['folders'])
     return { ok: true }
   }
 
@@ -1613,7 +1809,7 @@ export class SyncManager {
     if (account.isDemo) {
       const nextPath = targetParent ? `${targetParent.path}${delim}${leaf}` : leaf
       const updated = this.db.renameFolderCascade(folder.id, nextPath, nextPath, nextPath)
-      this.onSyncUpdate()
+      this.onSyncUpdate(['folders'])
       return { ok: true, folder: updated || undefined }
     }
 
@@ -1641,7 +1837,7 @@ export class SyncManager {
         })
         this.recordFolderMutation(account.id, folder.remoteId, 'create')
         const updated = this.db.renameFolderCascade(folder.id, res.name, res.name, folder.remoteId, childRenames)
-        this.onSyncUpdate()
+        this.onSyncUpdate(['folders'])
         return { ok: true, folder: updated || undefined }
       } else if (account.provider === 'outlook-local') {
         const res = await moveOutlookFolder(account, folder.path, targetParent ? targetParent.path : null)
@@ -1676,7 +1872,7 @@ export class SyncManager {
           .filter((x): x is NonNullable<typeof x> => Boolean(x))
 
         const updated = this.db.renameFolderCascade(folder.id, nextDisplayName, res.path, res.path, childRenames)
-        this.onSyncUpdate()
+        this.onSyncUpdate(['folders'])
         return { ok: true, folder: updated || undefined }
       } else {
         // IMAP: preserve INBOX.<prefix> namespace if the server stores top-level folders under INBOX
@@ -1713,7 +1909,7 @@ export class SyncManager {
           .filter((x): x is NonNullable<typeof x> => Boolean(x))
 
         const updated = this.db.renameFolderCascade(folder.id, leaf, res.newPath, res.newPath, childRenames)
-        this.onSyncUpdate()
+        this.onSyncUpdate(['folders'])
         return { ok: true, folder: updated || undefined }
       }
     } catch (err) {
@@ -1751,7 +1947,7 @@ export class SyncManager {
         moveMessagesToRole,
         deleteChildren
       })
-      this.onSyncUpdate()
+      this.onSyncUpdate(['folders', 'threads', 'counts'])
       return { ok: true, disabledRuleNames }
     }
 
@@ -1785,7 +1981,7 @@ export class SyncManager {
         moveMessagesToRole,
         deleteChildren
       })
-      this.onSyncUpdate()
+      this.onSyncUpdate(['folders', 'threads', 'counts'])
       return { ok: true, disabledRuleNames }
     } catch (err) {
       return { ok: false, error: err instanceof Error ? err.message : String(err) }
@@ -1825,7 +2021,7 @@ export class SyncManager {
       }
     }
 
-    this.onSyncUpdate()
+    this.onSyncUpdate(['folders'])
     return { ok: true, folder: updated }
   }
 
@@ -2053,7 +2249,7 @@ export class SyncManager {
     }
 
     if (movedThreads > 0) {
-      this.onSyncUpdate()
+      this.onSyncUpdate(['threads', 'counts'])
       try {
         if (targetRole === 'custom' && targetFolderName) {
           await this.syncFolder(targetFolderName, [targetAccount.id])
@@ -2065,7 +2261,7 @@ export class SyncManager {
       } catch (err) {
         console.warn('[EveryBox post-move destination sync warning]', targetAccount.email, err)
       }
-      this.onSyncUpdate()
+      this.onSyncUpdate(['threads', 'counts'])
     }
 
     return {

@@ -34,6 +34,7 @@ import { EmailHtmlBody } from '../EmailHtmlBody'
 import { plainTextToSafeHtml } from '../../utils/sanitizeHtml'
 import { AttachmentBar } from '../AttachmentBar'
 import { CalendarView } from '../CalendarView'
+import { ErrorBoundary } from '../ErrorBoundary'
 import { TriageView } from '../TriageView'
 import { SubscriptionsView } from '../SubscriptionsView'
 import { AssistantView } from '../AssistantView'
@@ -1158,9 +1159,21 @@ export const OutlookClassicShell: React.FC<{
         )}
 
         {/* Active Center / Right Views */}
-        {activeView === 'calendar' && <CalendarView />}
-        {activeView === 'triage' && <TriageView />}
-        {activeView === 'subscriptions' && <SubscriptionsView />}
+        {activeView === 'calendar' && (
+          <ErrorBoundary paneName="Calendar">
+            <CalendarView />
+          </ErrorBoundary>
+        )}
+        {activeView === 'triage' && (
+          <ErrorBoundary paneName="Triage">
+            <TriageView />
+          </ErrorBoundary>
+        )}
+        {activeView === 'subscriptions' && (
+          <ErrorBoundary paneName="Subscriptions">
+            <SubscriptionsView />
+          </ErrorBoundary>
+        )}
         {(activeView === 'mail' || activeView === 'assistant') && (
           <>
             {/* Message List Pane */}
@@ -1748,7 +1761,9 @@ export const OutlookClassicShell: React.FC<{
                       </div>
                     </div>
                   ) : showBriefOnEmpty ? (
-                    <TodayBrief />
+                    <ErrorBoundary paneName="Today Brief">
+                      <TodayBrief />
+                    </ErrorBoundary>
                   ) : (
                     <div className="flex h-full flex-col items-center justify-center gap-3 p-8 text-center">
                       <Mail size={40} strokeWidth={1.25} style={{ color: c.textMuted, opacity: 0.45 }} />
@@ -1779,7 +1794,15 @@ export const OutlookClassicShell: React.FC<{
           </>
         )}
 
-        {assistantOpen && activeView !== 'triage' && <AssistantView width={assistantWidth} />}
+        {assistantOpen && activeView !== 'triage' && (
+          <ErrorBoundary
+            paneName="AI Assistant"
+            fallbackClassName="flex h-full shrink-0 items-center justify-center border-l p-4"
+            fallbackStyle={{ width: assistantWidth, borderColor: c.border }}
+          >
+            <AssistantView width={assistantWidth} />
+          </ErrorBoundary>
+        )}
       </div>
 
       {/* 4. Classic Outlook Bottom Status Bar */}

@@ -99,6 +99,43 @@ describe('mobile email document: link and image addresses', () => {
   it('never loads a plain http image', () => {
     expect(render('<img src="http://example.com/a.png">', true).root.querySelector('img')).toBeNull()
   })
+
+  it('blocks data:image/svg+xml images while keeping safe raster data URIs', () => {
+    const html =
+      '<img src="data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=">' +
+      '<img src="data:image/svg+xml,<svg/>">' +
+      '<img src="data&#58;image/svg+xml;base64,PHN2Zz4=">' +
+      '<img src="data:image/png;base64,AAAA">'
+    const { root } = render(html, true)
+    const imgs = Array.from(root.querySelectorAll('img'))
+    expect(imgs).toHaveLength(1)
+    expect(imgs[0].getAttribute('src')).toBe('data:image/png;base64,AAAA')
+  })
+
+  it('strips dangerous CSS positioning and svg data URLs in style blocks and inline styles', () => {
+    const html =
+      '<style>' +
+      '.a { position: fixed; top: 0; }' +
+      '.b { position/*x*/:/*y*/absolute; }' +
+      '.c { p\\6fsition: f\\69xed; background: url(data:image/svg+xml;base64,PHN2Zz4=); }' +
+      '@import url("https://evil.example/a.css");' +
+      '</style>' +
+      '<div style="position: fixed; color: blue;">Overlay</div>' +
+      '<span style="position: absolute; background: url(data:image/svg+xml,<svg/>)">Span</span>'
+    const { root } = render(html, true)
+    const styleText = root.querySelector('style')?.textContent ?? ''
+    expect(styleText).not.toMatch(/position\s*:\s*(?:fixed|absolute)/i)
+    expect(styleText).not.toMatch(/@import/i)
+    expect(styleText).not.toMatch(/data:image\/svg\+xml/i)
+
+    const divStyle = root.querySelector('div')?.getAttribute('style') ?? ''
+    expect(divStyle).not.toMatch(/position\s*:\s*fixed/i)
+    expect(divStyle).toContain('color: blue')
+
+    const spanStyle = root.querySelector('span')?.getAttribute('style') ?? ''
+    expect(spanStyle).not.toMatch(/position\s*:\s*absolute/i)
+    expect(spanStyle).not.toMatch(/data:image\/svg\+xml/i)
+  })
 })
 
 describe('mobile email document: content policy', () => {
