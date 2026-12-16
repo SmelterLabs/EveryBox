@@ -1,7 +1,37 @@
-import type { AppUpdateStatus } from '../shared/types'
+import { execFile, spawn } from 'child_process'
+import { createWriteStream, existsSync } from 'fs'
+import { mkdir, readFile, rm } from 'fs/promises'
+import { tmpdir } from 'os'
+import { basename, join } from 'path'
+import type {
+  AppUpdateApplyResult,
+  AppUpdateStatus,
+  AppVersionInfo,
+  UpdateApplyMode,
+  UpdateChannel,
+  UpdateCommitSummary,
+  UpdateProgressEvent
+} from '../shared/types'
 
-const RELEASES_LATEST_URL = 'https://api.github.com/repos/SmelterLabs/EveryBox/releases/latest'
-const REQUEST_TIMEOUT_MS = 6_000
+const REPO_OWNER = 'SmelterLabs'
+const REPO_NAME = 'EveryBox'
+const RELEASES_LATEST_URL = `https://api.github.com/repos/${REPO_OWNER}/${REPO_NAME}/releases/latest`
+const COMMITS_MAIN_URL = `https://api.github.com/repos/${REPO_OWNER}/${REPO_NAME}/commits?sha=main&per_page=5`
+const MAIN_COMMITS_WEB_URL = `https://github.com/${REPO_OWNER}/${REPO_NAME}/commits/main`
+
+const REQUEST_TIMEOUT_MS = 8_000
+const GIT_LOCAL_TIMEOUT_MS = 5_000
+const GIT_REMOTE_TIMEOUT_MS = 20_000
+const BUILD_TIMEOUT_MS = 180_000
+const MAX_DOWNLOAD_BYTES = 512 * 1024 * 1024 // 512 MB safety cap
+const MAX_REDIRECTS = 5
+
+const ALLOWED_ASSET_HOSTS = new Set([
+  'github.com',
+  'objects.githubusercontent.com',
+  'release-assets.githubusercontent.com',
+  'github-releases.githubusercontent.com'
+])
 
 interface ParsedSemver {
   major: number
@@ -10,15 +40,90 @@ interface ParsedSemver {
   prerelease: string[]
 }
 
+interface GitHubReleaseAsset {
+  name?: string
+  browser_download_url?: string
+  size?: number
+}
+
 interface GitHubLatestReleaseResponse {
   tag_name?: string
   html_url?: string
   name?: string
   published_at?: string
+  assets?: GitHubReleaseAsset[]
 }
+
+interface GitHubCommitItem {
+  sha?: string
+  commit?: {
+    message?: string
+  }
+}
+
+interface GitHubCompareResponse {
+  ahead_by?: number
+  behind_by?: number
+  commits?: GitHubCommitItem[]
+}
+
+export interface BuildMetadata {
+  baseTag?: string
+  commitsAhead?: number
+  shortSha?: string
+}
+
+export interface ExecCommandResult {
+  ok: boolean
+  stdout: string
+  stderr: string
+  code: number | null
+}
+
+export interface UpdaterDeps {
+  fetchFn?: typeof fetch
+  execGit?: (args: string[], cwd: string, timeoutMs?: number) => Promise<ExecCommandResult>
+  runBuild?: (cwd: string) => Promise<ExecCommandResult>
+  readBuildMetadata?: (appPath: string) => Promise<BuildMetadata | null>
+  downloadInstaller?: (
+    url: string,
+    filename: string,
+    onProgress: (percent?: number) => void
+  ) => Promise<string>
+  launchInstaller?: (installerPath: string) => Promise<void>
+  openExternal?: (url: string) => Promise<void>
+  relaunchAndExit?: () => void
+  quitApp?: () => void
+  platform?: NodeJS.Platform
+  now?: () => number
+}
+
+export interface RunningBuildOptions {
+  appVersion: string
+  isPackaged?: boolean
+  repoDir?: string
+  appPath?: string
+  companionBridgeActive?: boolean
+}
+
+export interface UpdateCheckOptions extends RunningBuildOptions {
+  channel?: UpdateChannel
+}
+
+export interface UpdateApplyOptions extends RunningBuildOptions {
+  channel: UpdateChannel
+  onProgress?: (event: UpdateProgressEvent) => void
+}
+
+let applyInProgress = false
 
 export function normalizeVersion(raw: string): string {
   return raw.trim().replace(/^v/i, '')
+}
+
+function normalizeTag(raw: string): string {
+  const clean = normalizeVersion(raw)
+  return clean ? `v${clean}` : 'v0.0.0'
 }
 
 function parseSemver(raw: string): ParsedSemver | null {
@@ -82,76 +187,928 @@ export function isNewerVersion(latest: string, current: string): boolean {
   return compareSemver(latest, current) > 0
 }
 
-export async function checkForAppUpdates(currentVersion: string): Promise<AppUpdateStatus> {
-  const normalizedCurrent = normalizeVersion(currentVersion)
-  const checkedAt = Date.now()
+/**
+ * Formats the running build identity per versioning doctrine:
+ * - On a tagged release: "EveryBox vX.Y.Z"
+ * - Ahead of the last tag: "EveryBox vX.Y.Z+N · <short-sha>"
+ */
+export function formatRunningVersionDisplay(
+  baseTag: string,
+  commitsAhead: number,
+  shortSha?: string
+): string {
+  const tag = normalizeTag(baseTag)
+  const ahead = Number.isFinite(commitsAhead) && commitsAhead > 0 ? Math.floor(commitsAhead) : 0
+  const sha = shortSha?.trim()
+  if (ahead > 0) {
+    return sha ? `EveryBox ${tag}+${ahead} · ${sha}` : `EveryBox ${tag}+${ahead}`
+  }
+  return `EveryBox ${tag}`
+}
+
+/**
+ * Parses `git describe --tags --long --match "v*"` output such as `v0.2.1-95-g469290a`
+ * or `v0.2.1-rc.1-3-g469290a`.
+ */
+export function parseGitDescribe(output: string): {
+  baseTag: string
+  commitsAhead: number
+  shortSha: string
+} | null {
+  const trimmed = output.trim()
+  const match = trimmed.match(/^(v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-(\d+)-g([0-9a-f]{4,40})$/i)
+  if (!match) return null
+  return {
+    baseTag: match[1],
+    commitsAhead: Number(match[2]),
+    shortSha: match[3].toLowerCase()
+  }
+}
+
+export function isAllowedReleaseUrl(rawUrl: unknown): string | undefined {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) return undefined
+  try {
+    const parsed = new URL(rawUrl.trim())
+    if (
+      parsed.protocol === 'https:' &&
+      parsed.hostname === 'github.com' &&
+      parsed.pathname.startsWith(`/${REPO_OWNER}/${REPO_NAME}/releases/`)
+    ) {
+      return parsed.toString()
+    }
+  } catch {
+    // ignore malformed URL
+  }
+  return undefined
+}
+
+export function isAllowedAssetDownloadUrl(rawUrl: unknown): string | undefined {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) return undefined
+  try {
+    const parsed = new URL(rawUrl.trim())
+    if (parsed.protocol !== 'https:') return undefined
+    if (!ALLOWED_ASSET_HOSTS.has(parsed.hostname)) return undefined
+    if (
+      parsed.hostname === 'github.com' &&
+      !parsed.pathname.startsWith(`/${REPO_OWNER}/${REPO_NAME}/releases/download/`)
+    ) {
+      return undefined
+    }
+    return parsed.toString()
+  } catch {
+    // ignore malformed URL
+  }
+  return undefined
+}
+
+export function selectWindowsInstallerAsset(
+  assets: GitHubReleaseAsset[] | undefined
+): { name: string; downloadUrl: string } | undefined {
+  if (!Array.isArray(assets) || assets.length === 0) return undefined
+  const valid = assets
+    .map((asset) => ({
+      name: typeof asset.name === 'string' ? asset.name.trim() : '',
+      downloadUrl: isAllowedAssetDownloadUrl(asset.browser_download_url)
+    }))
+    .filter((a): a is { name: string; downloadUrl: string } => Boolean(a.name && a.downloadUrl))
+
+  const exeAssets = valid.filter((a) => /\.exe$/i.test(a.name))
+  if (exeAssets.length === 0) return undefined
+
+  // Prefer the NSIS setup installer over portable executables
+  const setupExe =
+    exeAssets.find((a) => /(?:^|[-_. ])setup(?:[-_. ]|$)/i.test(a.name) || /setup\.exe$/i.test(a.name)) ||
+    exeAssets.find((a) => !/portable/i.test(a.name)) ||
+    exeAssets[0]
+
+  return setupExe
+}
+
+function formatCommitSummary(commits: UpdateCommitSummary[]): string | undefined {
+  if (commits.length === 0) return undefined
+  if (commits.length === 1) return commits[0].subject
+  const shown = commits.slice(0, 2).map((c) => c.subject)
+  const extra = commits.length - shown.length
+  return extra > 0 ? `${shown.join(' · ')} (+${extra} more)` : shown.join(' · ')
+}
+
+function parseGitLogLines(stdout: string): UpdateCommitSummary[] {
+  return stdout
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .map((line) => {
+      const tabIdx = line.indexOf('\t')
+      if (tabIdx === -1) return { sha: '', subject: line }
+      return {
+        sha: line.slice(0, tabIdx).trim(),
+        subject: line.slice(tabIdx + 1).trim()
+      }
+    })
+    .filter((item) => Boolean(item.subject))
+}
+
+function defaultExecGit(
+  args: string[],
+  cwd: string,
+  timeoutMs = GIT_LOCAL_TIMEOUT_MS
+): Promise<ExecCommandResult> {
+  return new Promise((resolve) => {
+    execFile(
+      'git',
+      args,
+      { cwd, timeout: timeoutMs, windowsHide: true, maxBuffer: 4 * 1024 * 1024 },
+      (err, stdout, stderr) => {
+        if (err) {
+          const code = typeof (err as NodeJS.ErrnoException & { code?: unknown }).code === 'number'
+            ? ((err as NodeJS.ErrnoException & { code?: number }).code ?? null)
+            : null
+          resolve({
+            ok: false,
+            stdout: String(stdout || ''),
+            stderr: String(stderr || err.message || ''),
+            code
+          })
+          return
+        }
+        resolve({
+          ok: true,
+          stdout: String(stdout || ''),
+          stderr: String(stderr || ''),
+          code: 0
+        })
+      }
+    )
+  })
+}
+
+function defaultRunBuild(cwd: string): Promise<ExecCommandResult> {
+  return new Promise((resolve) => {
+    const isWin = process.platform === 'win32'
+    const cmd = isWin ? process.env.ComSpec || 'C:\\Windows\\System32\\cmd.exe' : 'npm'
+    const args = isWin ? ['/d', '/s', '/c', 'npm run build'] : ['run', 'build']
+    execFile(
+      cmd,
+      args,
+      { cwd, timeout: BUILD_TIMEOUT_MS, windowsHide: true, maxBuffer: 16 * 1024 * 1024 },
+      (err, stdout, stderr) => {
+        if (err) {
+          resolve({
+            ok: false,
+            stdout: String(stdout || ''),
+            stderr: String(stderr || err.message || ''),
+            code: null
+          })
+          return
+        }
+        resolve({
+          ok: true,
+          stdout: String(stdout || ''),
+          stderr: String(stderr || ''),
+          code: 0
+        })
+      }
+    )
+  })
+}
+
+async function defaultReadBuildMetadata(appPath: string): Promise<BuildMetadata | null> {
+  const candidates = [
+    join(appPath, 'build-meta.json'),
+    join(appPath, 'out', 'main', 'build-meta.json')
+  ]
+  for (const filePath of candidates) {
+    if (!existsSync(filePath)) continue
+    try {
+      const raw = await readFile(filePath, 'utf8')
+      const parsed = JSON.parse(raw) as BuildMetadata
+      if (parsed && typeof parsed === 'object') {
+        return {
+          baseTag: typeof parsed.baseTag === 'string' ? parsed.baseTag : undefined,
+          commitsAhead: typeof parsed.commitsAhead === 'number' ? parsed.commitsAhead : undefined,
+          shortSha: typeof parsed.shortSha === 'string' ? parsed.shortSha : undefined
+        }
+      }
+    } catch {
+      // ignore malformed metadata
+    }
+  }
+  return null
+}
+
+async function fetchJsonWithTimeout<T>(
+  url: string,
+  userAgentVersion: string,
+  fetchFn: typeof fetch
+): Promise<{ status: number; ok: boolean; data?: T }> {
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS)
-
   try {
-    const res = await fetch(RELEASES_LATEST_URL, {
+    const res = await fetchFn(url, {
       method: 'GET',
       headers: {
         Accept: 'application/vnd.github+json',
-        'User-Agent': `EveryBox/${normalizedCurrent || '0.0.0'}`
+        'User-Agent': `EveryBox/${userAgentVersion || '0.0.0'}`
       },
       signal: controller.signal
     })
+    if (!res.ok) {
+      return { status: res.status, ok: false }
+    }
+    const data = (await res.json()) as T
+    return { status: res.status, ok: true, data }
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+function sanitizeInstallerFilename(rawName: string): string {
+  const base = basename(rawName).replace(/[^a-zA-Z0-9._-]/g, '_')
+  if (!base || !/\.exe$/i.test(base)) return 'EveryBox-Setup.exe'
+  return base
+}
+
+async function defaultDownloadInstaller(
+  initialUrl: string,
+  filename: string,
+  onProgress: (percent?: number) => void,
+  fetchFn: typeof fetch = fetch
+): Promise<string> {
+  let currentUrl = isAllowedAssetDownloadUrl(initialUrl)
+  if (!currentUrl) {
+    throw new Error('Blocked untrusted installer download URL.')
+  }
+
+  let response: Response | null = null
+  for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+    const res = await fetchFn(currentUrl, {
+      method: 'GET',
+      redirect: 'manual',
+      headers: { 'User-Agent': 'EveryBox-Updater' }
+    })
+    if (res.status >= 300 && res.status < 400) {
+      const location = res.headers.get('location')
+      if (!location) throw new Error('Installer download redirect missing Location header.')
+      const nextUrl = isAllowedAssetDownloadUrl(new URL(location, currentUrl).toString())
+      if (!nextUrl) throw new Error('Blocked redirect to untrusted download host.')
+      currentUrl = nextUrl
+      continue
+    }
+    if (!res.ok) {
+      throw new Error(`Installer download failed (HTTP ${res.status}).`)
+    }
+    response = res
+    break
+  }
+
+  if (!response || !response.body) {
+    throw new Error('Installer download did not return a file stream.')
+  }
+
+  const contentLengthHeader = response.headers.get('content-length')
+  const totalBytes = contentLengthHeader ? Number(contentLengthHeader) : 0
+  if (totalBytes > MAX_DOWNLOAD_BYTES) {
+    throw new Error('Installer file exceeds maximum allowed size.')
+  }
+
+  const updatesDir = join(tmpdir(), 'everybox-updates')
+  await mkdir(updatesDir, { recursive: true })
+  const destPath = join(updatesDir, sanitizeInstallerFilename(filename))
+  const fileStream = createWriteStream(destPath)
+  const reader = response.body.getReader()
+  let receivedBytes = 0
+  let lastPercent = -1
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      if (!value) continue
+      receivedBytes += value.byteLength
+      if (receivedBytes > MAX_DOWNLOAD_BYTES) {
+        throw new Error('Installer download exceeded maximum allowed size.')
+      }
+      await new Promise<void>((resolve, reject) => {
+        fileStream.write(Buffer.from(value), (err) => (err ? reject(err) : resolve()))
+      })
+      if (totalBytes > 0) {
+        const pct = Math.min(100, Math.round((receivedBytes / totalBytes) * 100))
+        if (pct !== lastPercent) {
+          lastPercent = pct
+          onProgress(pct)
+        }
+      }
+    }
+    await new Promise<void>((resolve, reject) => {
+      fileStream.end((err?: Error | null) => (err ? reject(err) : resolve()))
+    })
+    return destPath
+  } catch (err) {
+    fileStream.destroy()
+    await rm(destPath, { force: true }).catch(() => undefined)
+    throw err
+  }
+}
+
+async function defaultLaunchInstaller(installerPath: string): Promise<void> {
+  const child = spawn(installerPath, [], {
+    detached: true,
+    stdio: 'ignore',
+    windowsHide: false
+  })
+  child.unref()
+}
+
+export async function resolveRunningBuildIdentity(
+  opts: RunningBuildOptions,
+  deps: UpdaterDeps = {}
+): Promise<AppVersionInfo> {
+  const normalizedVersion = normalizeVersion(opts.appVersion) || '0.0.0'
+  const fallbackTag = normalizeTag(normalizedVersion)
+  const isPackaged = Boolean(opts.isPackaged)
+  const companionBridgeActive = Boolean(opts.companionBridgeActive)
+  const execGit = deps.execGit || defaultExecGit
+  const readMeta = deps.readBuildMetadata || defaultReadBuildMetadata
+
+  const repoDir = opts.repoDir || opts.appPath || process.cwd()
+
+  if (!isPackaged) {
+    const inside = await execGit(['rev-parse', '--is-inside-work-tree'], repoDir, GIT_LOCAL_TIMEOUT_MS)
+    if (inside.ok && inside.stdout.trim() === 'true') {
+      const [describeRes, shaRes, branchRes] = await Promise.all([
+        execGit(['describe', '--tags', '--long', '--match', 'v*'], repoDir, GIT_LOCAL_TIMEOUT_MS),
+        execGit(['rev-parse', '--short', 'HEAD'], repoDir, GIT_LOCAL_TIMEOUT_MS),
+        execGit(['rev-parse', '--abbrev-ref', 'HEAD'], repoDir, GIT_LOCAL_TIMEOUT_MS)
+      ])
+
+      const parsedDescribe = describeRes.ok ? parseGitDescribe(describeRes.stdout) : null
+      const baseTag = parsedDescribe?.baseTag || fallbackTag
+      const commitsAhead = parsedDescribe?.commitsAhead ?? 0
+      const shortSha = parsedDescribe?.shortSha || (shaRes.ok ? shaRes.stdout.trim() : undefined) || undefined
+      const gitBranch = branchRes.ok ? branchRes.stdout.trim() || undefined : undefined
+
+      return {
+        appVersion: normalizedVersion,
+        baseTag,
+        commitsAhead,
+        shortSha,
+        runningVersionDisplay: formatRunningVersionDisplay(baseTag, commitsAhead, shortSha),
+        isGitCheckout: true,
+        isPackaged: false,
+        gitBranch,
+        companionBridgeActive
+      }
+    }
+  }
+
+  // Packaged build (or non-git checkout): check optional embedded build metadata, then fall back to package version
+  const meta = opts.appPath ? await readMeta(opts.appPath).catch(() => null) : null
+  const baseTag = meta?.baseTag ? normalizeTag(meta.baseTag) : fallbackTag
+  const commitsAhead =
+    typeof meta?.commitsAhead === 'number' && Number.isFinite(meta.commitsAhead) && meta.commitsAhead > 0
+      ? Math.floor(meta.commitsAhead)
+      : 0
+  const shortSha = meta?.shortSha?.trim() || undefined
+
+  return {
+    appVersion: normalizedVersion,
+    baseTag,
+    commitsAhead,
+    shortSha,
+    runningVersionDisplay: formatRunningVersionDisplay(baseTag, commitsAhead, shortSha),
+    isGitCheckout: false,
+    isPackaged,
+    companionBridgeActive
+  }
+}
+
+async function checkStableChannel(
+  identity: AppVersionInfo,
+  deps: UpdaterDeps
+): Promise<AppUpdateStatus> {
+  const fetchFn = deps.fetchFn || fetch
+  const now = deps.now || Date.now
+  const platform = deps.platform || process.platform
+  const checkedAt = now()
+
+  try {
+    const res = await fetchJsonWithTimeout<GitHubLatestReleaseResponse>(
+      RELEASES_LATEST_URL,
+      identity.appVersion,
+      fetchFn
+    )
 
     if (res.status === 404) {
       return {
-        currentVersion: normalizedCurrent,
+        channel: 'stable',
+        currentVersion: identity.appVersion,
+        runningVersionDisplay: identity.runningVersionDisplay,
+        baseTag: identity.baseTag,
+        commitsAhead: identity.commitsAhead,
+        shortSha: identity.shortSha,
+        isGitCheckout: identity.isGitCheckout,
         updateAvailable: false,
+        commitsBehind: 0,
+        canAutoApply: false,
+        applyMode: 'external',
+        companionBridgeActive: identity.companionBridgeActive,
         checkedAt
       }
     }
 
-    if (!res.ok) {
+    if (!res.ok || !res.data) {
       return {
-        currentVersion: normalizedCurrent,
+        channel: 'stable',
+        currentVersion: identity.appVersion,
+        runningVersionDisplay: identity.runningVersionDisplay,
+        baseTag: identity.baseTag,
+        commitsAhead: identity.commitsAhead,
+        shortSha: identity.shortSha,
+        isGitCheckout: identity.isGitCheckout,
         updateAvailable: false,
+        commitsBehind: 0,
+        canAutoApply: false,
+        applyMode: 'external',
+        companionBridgeActive: identity.companionBridgeActive,
         checkedAt,
         error: `Update check failed (HTTP ${res.status})`
       }
     }
 
-    const data = (await res.json()) as GitHubLatestReleaseResponse
+    const data = res.data
     const latestVersion = data.tag_name ? normalizeVersion(data.tag_name) : undefined
-    const updateAvailable = latestVersion ? isNewerVersion(latestVersion, normalizedCurrent) : false
-    let releaseUrl: string | undefined
-    if (typeof data.html_url === 'string') {
-      try {
-        const parsed = new URL(data.html_url)
-        if (
-          parsed.protocol === 'https:' &&
-          parsed.hostname === 'github.com' &&
-          parsed.pathname.startsWith('/SmelterLabs/EveryBox/releases/')
-        ) {
-          releaseUrl = parsed.toString()
-        }
-      } catch {
-        // ignore invalid release URL
+    const compareBase = normalizeVersion(identity.baseTag) || identity.appVersion
+    const updateAvailable = latestVersion ? isNewerVersion(latestVersion, compareBase) : false
+    const releaseUrl = isAllowedReleaseUrl(data.html_url)
+    const releaseName = typeof data.name === 'string' && data.name.trim() ? data.name.trim() : undefined
+    const installer = selectWindowsInstallerAsset(data.assets)
+
+    let applyMode: UpdateApplyMode = 'external'
+    let canAutoApply = false
+    if (updateAvailable) {
+      if (installer && platform === 'win32') {
+        applyMode = 'installer'
+        canAutoApply = true
+      } else if (releaseUrl) {
+        applyMode = 'external'
+        canAutoApply = true
       }
     }
 
+    const targetVersion = latestVersion ? `v${latestVersion}` : undefined
+
     return {
-      currentVersion: normalizedCurrent,
+      channel: 'stable',
+      currentVersion: identity.appVersion,
+      runningVersionDisplay: identity.runningVersionDisplay,
+      baseTag: identity.baseTag,
+      commitsAhead: identity.commitsAhead,
+      shortSha: identity.shortSha,
+      isGitCheckout: identity.isGitCheckout,
       latestVersion,
       updateAvailable,
+      commitsBehind: 0,
+      targetVersion,
+      targetSummary: releaseName || targetVersion,
       releaseUrl,
-      releaseName: typeof data.name === 'string' && data.name.trim() ? data.name.trim() : undefined,
+      releaseName,
+      installerAssetName: installer?.name,
+      installerDownloadUrl: installer?.downloadUrl,
       publishedAt: typeof data.published_at === 'string' ? data.published_at : undefined,
+      canAutoApply,
+      applyMode,
+      companionBridgeActive: identity.companionBridgeActive,
       checkedAt
     }
   } catch (err) {
     const isAbort = err instanceof Error && err.name === 'AbortError'
     return {
-      currentVersion: normalizedCurrent,
+      channel: 'stable',
+      currentVersion: identity.appVersion,
+      runningVersionDisplay: identity.runningVersionDisplay,
+      baseTag: identity.baseTag,
+      commitsAhead: identity.commitsAhead,
+      shortSha: identity.shortSha,
+      isGitCheckout: identity.isGitCheckout,
       updateAvailable: false,
+      commitsBehind: 0,
+      canAutoApply: false,
+      applyMode: 'external',
+      companionBridgeActive: identity.companionBridgeActive,
       checkedAt,
       error: isAbort ? 'Update check timed out' : err instanceof Error ? err.message : String(err)
     }
+  }
+}
+
+async function checkMainChannelGit(
+  identity: AppVersionInfo,
+  repoDir: string,
+  deps: UpdaterDeps
+): Promise<AppUpdateStatus> {
+  const execGit = deps.execGit || defaultExecGit
+  const now = deps.now || Date.now
+  const checkedAt = now()
+
+  const fetchRes = await execGit(['fetch', 'origin', 'main', '--quiet'], repoDir, GIT_REMOTE_TIMEOUT_MS)
+  if (!fetchRes.ok) {
+    return {
+      channel: 'main',
+      currentVersion: identity.appVersion,
+      runningVersionDisplay: identity.runningVersionDisplay,
+      baseTag: identity.baseTag,
+      commitsAhead: identity.commitsAhead,
+      shortSha: identity.shortSha,
+      isGitCheckout: true,
+      updateAvailable: false,
+      commitsBehind: 0,
+      canAutoApply: false,
+      applyMode: 'git-rebuild',
+      companionBridgeActive: identity.companionBridgeActive,
+      checkedAt,
+      error: `Could not reach origin/main: ${fetchRes.stderr.trim() || 'git fetch failed'}`
+    }
+  }
+
+  const [countRes, targetShaRes, statusRes] = await Promise.all([
+    execGit(['rev-list', '--count', 'HEAD..origin/main'], repoDir, GIT_LOCAL_TIMEOUT_MS),
+    execGit(['rev-parse', '--short', 'origin/main'], repoDir, GIT_LOCAL_TIMEOUT_MS),
+    execGit(['status', '--porcelain'], repoDir, GIT_LOCAL_TIMEOUT_MS)
+  ])
+
+  const commitsBehind = countRes.ok ? Math.max(0, Number.parseInt(countRes.stdout.trim(), 10) || 0) : 0
+  const targetSha = targetShaRes.ok ? targetShaRes.stdout.trim() || undefined : undefined
+  const isDirty = statusRes.ok ? statusRes.stdout.trim().length > 0 : true
+  const onMainBranch = identity.gitBranch === 'main'
+
+  let recentCommits: UpdateCommitSummary[] = []
+  if (commitsBehind > 0) {
+    const logRes = await execGit(
+      ['log', '--format=%h%x09%s', '-n', '5', 'HEAD..origin/main'],
+      repoDir,
+      GIT_LOCAL_TIMEOUT_MS
+    )
+    if (logRes.ok) {
+      recentCommits = parseGitLogLines(logRes.stdout)
+    }
+  } else {
+    const logRes = await execGit(
+      ['log', '--format=%h%x09%s', '-n', '1', 'origin/main'],
+      repoDir,
+      GIT_LOCAL_TIMEOUT_MS
+    )
+    if (logRes.ok) {
+      recentCommits = parseGitLogLines(logRes.stdout)
+    }
+  }
+
+  let canAutoApply = false
+  let applyBlockedReason: string | undefined
+  if (commitsBehind > 0) {
+    if (isDirty) {
+      applyBlockedReason =
+        'Local git working tree has uncommitted changes. Commit or stash your changes before updating from Main.'
+    } else if (!onMainBranch) {
+      const branchLabel = identity.gitBranch || 'detached HEAD'
+      applyBlockedReason = `Currently checked out on "${branchLabel}". Switch to the main branch before auto-updating from Main.`
+    } else {
+      canAutoApply = true
+    }
+  }
+
+  return {
+    channel: 'main',
+    currentVersion: identity.appVersion,
+    runningVersionDisplay: identity.runningVersionDisplay,
+    baseTag: identity.baseTag,
+    commitsAhead: identity.commitsAhead,
+    shortSha: identity.shortSha,
+    isGitCheckout: true,
+    updateAvailable: commitsBehind > 0,
+    commitsBehind,
+    targetVersion: targetSha ? `main (${targetSha})` : 'main',
+    targetSha,
+    targetSummary: formatCommitSummary(recentCommits),
+    recentCommits,
+    releaseUrl: MAIN_COMMITS_WEB_URL,
+    canAutoApply,
+    applyMode: 'git-rebuild',
+    applyBlockedReason,
+    companionBridgeActive: identity.companionBridgeActive,
+    checkedAt
+  }
+}
+
+async function checkMainChannelRemoteApi(
+  identity: AppVersionInfo,
+  deps: UpdaterDeps
+): Promise<AppUpdateStatus> {
+  const fetchFn = deps.fetchFn || fetch
+  const now = deps.now || Date.now
+  const checkedAt = now()
+  const blockedReason =
+    'Automatic Main channel updates require a local git checkout. Run from a clean git checkout to pull and rebuild, or switch to the Stable channel.'
+
+  try {
+    // Try GitHub compare API against shortSha or baseTag to get an exact commits-behind count
+    const baseRef = identity.shortSha || identity.baseTag
+    if (baseRef) {
+      const compareUrl = `https://api.github.com/repos/${REPO_OWNER}/${REPO_NAME}/compare/${encodeURIComponent(baseRef)}...main`
+      const compareRes = await fetchJsonWithTimeout<GitHubCompareResponse>(
+        compareUrl,
+        identity.appVersion,
+        fetchFn
+      )
+      if (compareRes.ok && compareRes.data && typeof compareRes.data.ahead_by === 'number') {
+        const commitsBehind = Math.max(0, compareRes.data.ahead_by)
+        const apiCommits = Array.isArray(compareRes.data.commits) ? compareRes.data.commits : []
+        const recentCommits: UpdateCommitSummary[] = apiCommits
+          .slice(-5)
+          .reverse()
+          .map((c) => ({
+            sha: typeof c.sha === 'string' ? c.sha.slice(0, 7) : '',
+            subject: typeof c.commit?.message === 'string' ? c.commit.message.split(/\r?\n/)[0].trim() : ''
+          }))
+          .filter((c) => Boolean(c.subject))
+        const targetSha = recentCommits[0]?.sha || undefined
+
+        return {
+          channel: 'main',
+          currentVersion: identity.appVersion,
+          runningVersionDisplay: identity.runningVersionDisplay,
+          baseTag: identity.baseTag,
+          commitsAhead: identity.commitsAhead,
+          shortSha: identity.shortSha,
+          isGitCheckout: false,
+          updateAvailable: commitsBehind > 0,
+          commitsBehind,
+          targetVersion: targetSha ? `main (${targetSha})` : 'main',
+          targetSha,
+          targetSummary: formatCommitSummary(recentCommits),
+          recentCommits,
+          releaseUrl: MAIN_COMMITS_WEB_URL,
+          canAutoApply: false,
+          applyMode: 'external',
+          applyBlockedReason: commitsBehind > 0 ? blockedReason : undefined,
+          companionBridgeActive: identity.companionBridgeActive,
+          checkedAt
+        }
+      }
+    }
+
+    // Fallback: query latest commits on main directly
+    const commitsRes = await fetchJsonWithTimeout<GitHubCommitItem[]>(
+      COMMITS_MAIN_URL,
+      identity.appVersion,
+      fetchFn
+    )
+    if (!commitsRes.ok || !Array.isArray(commitsRes.data)) {
+      return {
+        channel: 'main',
+        currentVersion: identity.appVersion,
+        runningVersionDisplay: identity.runningVersionDisplay,
+        baseTag: identity.baseTag,
+        commitsAhead: identity.commitsAhead,
+        shortSha: identity.shortSha,
+        isGitCheckout: false,
+        updateAvailable: false,
+        commitsBehind: 0,
+        canAutoApply: false,
+        applyMode: 'external',
+        companionBridgeActive: identity.companionBridgeActive,
+        checkedAt,
+        error: `Update check failed (HTTP ${commitsRes.status})`
+      }
+    }
+
+    const recentCommits: UpdateCommitSummary[] = commitsRes.data
+      .map((c) => ({
+        sha: typeof c.sha === 'string' ? c.sha.slice(0, 7) : '',
+        subject: typeof c.commit?.message === 'string' ? c.commit.message.split(/\r?\n/)[0].trim() : ''
+      }))
+      .filter((c) => Boolean(c.subject))
+    const latestSha = recentCommits[0]?.sha
+    const matchesCurrent = Boolean(
+      identity.shortSha &&
+        latestSha &&
+        latestSha.toLowerCase().startsWith(identity.shortSha.toLowerCase().slice(0, 7))
+    )
+    const commitsBehind = matchesCurrent ? 0 : recentCommits.length > 0 ? 1 : 0
+
+    return {
+      channel: 'main',
+      currentVersion: identity.appVersion,
+      runningVersionDisplay: identity.runningVersionDisplay,
+      baseTag: identity.baseTag,
+      commitsAhead: identity.commitsAhead,
+      shortSha: identity.shortSha,
+      isGitCheckout: false,
+      updateAvailable: commitsBehind > 0,
+      commitsBehind,
+      targetVersion: latestSha ? `main (${latestSha})` : 'main',
+      targetSha: latestSha,
+      targetSummary: formatCommitSummary(recentCommits),
+      recentCommits,
+      releaseUrl: MAIN_COMMITS_WEB_URL,
+      canAutoApply: false,
+      applyMode: 'external',
+      applyBlockedReason: commitsBehind > 0 ? blockedReason : undefined,
+      companionBridgeActive: identity.companionBridgeActive,
+      checkedAt
+    }
+  } catch (err) {
+    const isAbort = err instanceof Error && err.name === 'AbortError'
+    return {
+      channel: 'main',
+      currentVersion: identity.appVersion,
+      runningVersionDisplay: identity.runningVersionDisplay,
+      baseTag: identity.baseTag,
+      commitsAhead: identity.commitsAhead,
+      shortSha: identity.shortSha,
+      isGitCheckout: false,
+      updateAvailable: false,
+      commitsBehind: 0,
+      canAutoApply: false,
+      applyMode: 'external',
+      companionBridgeActive: identity.companionBridgeActive,
+      checkedAt,
+      error: isAbort ? 'Update check timed out' : err instanceof Error ? err.message : String(err)
+    }
+  }
+}
+
+export async function checkForAppUpdates(
+  currentVersionOrOpts: string | UpdateCheckOptions,
+  deps: UpdaterDeps = {}
+): Promise<AppUpdateStatus> {
+  const opts: UpdateCheckOptions =
+    typeof currentVersionOrOpts === 'string'
+      ? { appVersion: currentVersionOrOpts, channel: 'stable', isPackaged: true }
+      : currentVersionOrOpts
+
+  const channel: UpdateChannel = opts.channel === 'main' ? 'main' : 'stable'
+  const identity = await resolveRunningBuildIdentity(opts, deps)
+
+  if (channel === 'main') {
+    if (identity.isGitCheckout) {
+      const repoDir = opts.repoDir || opts.appPath || process.cwd()
+      return checkMainChannelGit(identity, repoDir, deps)
+    }
+    return checkMainChannelRemoteApi(identity, deps)
+  }
+
+  return checkStableChannel(identity, deps)
+}
+
+export async function applyAppUpdate(
+  opts: UpdateApplyOptions,
+  deps: UpdaterDeps = {}
+): Promise<AppUpdateApplyResult> {
+  const channel: UpdateChannel = opts.channel === 'main' ? 'main' : 'stable'
+  const now = deps.now || Date.now
+  const emit = (
+    stage: UpdateProgressEvent['stage'],
+    message: string,
+    extra?: { percent?: number; error?: string }
+  ): void => {
+    opts.onProgress?.({
+      stage,
+      channel,
+      message,
+      percent: extra?.percent,
+      error: extra?.error,
+      timestamp: now()
+    })
+  }
+
+  if (applyInProgress) {
+    const error = 'An update is already in progress.'
+    emit('error', error, { error })
+    return {
+      ok: false,
+      applyMode: channel === 'main' ? 'git-rebuild' : 'installer',
+      error
+    }
+  }
+
+  applyInProgress = true
+  try {
+    emit('checking', channel === 'main' ? 'Refreshing origin/main…' : 'Checking latest Stable release…')
+    const status = await checkForAppUpdates({ ...opts, channel }, deps)
+
+    if (status.error) {
+      emit('error', status.error, { error: status.error })
+      return { ok: false, applyMode: status.applyMode, error: status.error }
+    }
+
+    if (!status.updateAvailable) {
+      const msg =
+        channel === 'main'
+          ? 'Already up to date with origin/main.'
+          : `${status.runningVersionDisplay} is already up to date.`
+      emit('idle', msg)
+      return { ok: false, applyMode: status.applyMode, error: msg }
+    }
+
+    if (channel === 'stable') {
+      if (status.applyMode === 'installer' && status.installerDownloadUrl) {
+        const downloadFn =
+          deps.downloadInstaller ||
+          ((url, filename, onPct) => defaultDownloadInstaller(url, filename, onPct, deps.fetchFn))
+        const launchFn = deps.launchInstaller || defaultLaunchInstaller
+
+        emit('downloading', `Downloading ${status.installerAssetName || 'EveryBox installer'}…`, {
+          percent: 0
+        })
+        const installerPath = await downloadFn(
+          status.installerDownloadUrl,
+          status.installerAssetName || `EveryBox-${status.latestVersion || 'Setup'}.exe`,
+          (percent) => {
+            emit('downloading', `Downloading ${status.installerAssetName || 'EveryBox installer'}…`, {
+              percent
+            })
+          }
+        )
+
+        emit('restarting', 'Launching installer and closing EveryBox…', { percent: 100 })
+        await launchFn(installerPath)
+        deps.quitApp?.()
+        return {
+          ok: true,
+          applyMode: 'installer',
+          relaunching: true,
+          installerPath
+        }
+      }
+
+      if (status.releaseUrl) {
+        await deps.openExternal?.(status.releaseUrl)
+        emit('idle', 'Opened GitHub Release in your browser.')
+        return {
+          ok: true,
+          applyMode: 'external',
+          openedUrl: status.releaseUrl
+        }
+      }
+
+      const error = 'No installer asset or release page URL was found for this release.'
+      emit('error', error, { error })
+      return { ok: false, applyMode: 'external', error }
+    }
+
+    // Main channel apply: requires a clean git checkout on main
+    if (!status.isGitCheckout) {
+      const error =
+        status.applyBlockedReason ||
+        'Automatic Main channel updates require a local git checkout.'
+      emit('error', error, { error })
+      return { ok: false, applyMode: 'external', error }
+    }
+
+    if (!status.canAutoApply) {
+      const error =
+        status.applyBlockedReason ||
+        'Cannot apply Main update automatically from the current git state.'
+      emit('error', error, { error })
+      return { ok: false, applyMode: 'git-rebuild', error }
+    }
+
+    const repoDir = opts.repoDir || opts.appPath || process.cwd()
+    const execGit = deps.execGit || defaultExecGit
+    const runBuild = deps.runBuild || defaultRunBuild
+
+    emit('pulling', `Pulling ${status.commitsBehind} commit${status.commitsBehind === 1 ? '' : 's'} from origin/main…`)
+    const pullRes = await execGit(['pull', '--ff-only', 'origin', 'main'], repoDir, GIT_REMOTE_TIMEOUT_MS)
+    if (!pullRes.ok) {
+      const error = `git pull --ff-only failed: ${pullRes.stderr.trim() || 'branch may have diverged from origin/main.'}`
+      emit('error', error, { error })
+      return { ok: false, applyMode: 'git-rebuild', error }
+    }
+
+    emit('building', 'Rebuilding EveryBox…')
+    const buildRes = await runBuild(repoDir)
+    if (!buildRes.ok) {
+      const error = `Build failed after pulling updates: ${buildRes.stderr.trim() || buildRes.stdout.trim() || 'npm run build exited with an error.'}`
+      emit('error', error, { error })
+      return { ok: false, applyMode: 'git-rebuild', error }
+    }
+
+    emit('restarting', 'Restarting EveryBox…')
+    deps.relaunchAndExit?.()
+    return {
+      ok: true,
+      applyMode: 'git-rebuild',
+      relaunching: true
+    }
+  } catch (err) {
+    const error = err instanceof Error ? err.message : String(err)
+    emit('error', error, { error })
+    return {
+      ok: false,
+      applyMode: channel === 'main' ? 'git-rebuild' : 'installer',
+      error
+    }
   } finally {
-    clearTimeout(timer)
+    applyInProgress = false
   }
 }
