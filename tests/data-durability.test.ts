@@ -1,0 +1,517 @@
+import { mkdtempSync, rmSync } from 'fs'
+import { tmpdir } from 'os'
+import { join } from 'path'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+
+const mocks = vi.hoisted(() => ({
+  modifyGmailThread: vi.fn(),
+  trashGmailThread: vi.fn(),
+  sendGmailMessage: vi.fn(),
+  syncGmailAccount: vi.fn(),
+  getAuthorizedGoogleClient: vi.fn(),
+  mutateImapMessages: vi.fn(),
+  sendImapSmtpMessage: vi.fn(),
+  syncImapAccount: vi.fn()
+}))
+
+vi.mock('../src/main/mail/gmail-sync', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../src/main/mail/gmail-sync')>()),
+  modifyGmailThread: (...args: unknown[]) => mocks.modifyGmailThread(...args),
+  trashGmailThread: (...args: unknown[]) => mocks.trashGmailThread(...args),
+  sendGmailMessage: (...args: unknown[]) => mocks.sendGmailMessage(...args),
+  syncGmailAccount: (...args: unknown[]) => mocks.syncGmailAccount(...args)
+}))
+
+vi.mock('../src/main/mail/gmail-oauth', () => ({
+  getAuthorizedGoogleClient: (...args: unknown[]) => mocks.getAuthorizedGoogleClient(...args)
+}))
+
+vi.mock('../src/main/mail/imap-sync', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../src/main/mail/imap-sync')>()),
+  mutateImapMessages: (...args: unknown[]) => mocks.mutateImapMessages(...args),
+  sendImapSmtpMessage: (...args: unknown[]) => mocks.sendImapSmtpMessage(...args),
+  syncImapAccount: (...args: unknown[]) => mocks.syncImapAccount(...args)
+}))
+
+import { GlassmailDB } from '../src/main/db/database'
+import {
+  classifyRemoteMutationError,
+  MAX_SCHEDULED_ATTEMPTS,
+  SyncManager
+} from '../src/main/mail/sync-manager'
+import type { SecretStore } from '../src/main/security/secrets'
+import type { Account, Message } from '../src/shared/types'
+
+const secrets = {
+  get: (key: string) => {
+    if (key.includes('google')) return 'test-google-secret'
+    if (key.startsWith('imap_pass:')) return 'test-imap-pass'
+    return null
+  },
+  has: () => true
+} as unknown as SecretStore
+
+function makeAccount(overrides: Partial<Account> = {}): Account {
+  return {
+    id: 'acc-gmail-1',
+    provider: 'gmail',
+    name: 'Work Mail',
+    email: 'user@example.com',
+    color: '#3b82f6',
+    signatureHtml: '',
+    isEnabled: true,
+    isDemo: false,
+    ...overrides
+  }
+}
+
+function makeMessage(accountId: string, overrides: Partial<Message> = {}): Message {
+  const id = overrides.id || `msg-${Math.random().toString(36).slice(2, 8)}`
+  const remoteId = overrides.remoteId || id
+  const threadId = overrides.threadId || `${accountId}|thread-${id}`
+  return {
+    id,
+    accountId,
+    threadId,
+    remoteId,
+    from: { name: 'Sender', email: 'sender@example.org' },
+    to: [{ name: 'User', email: 'user@example.com' }],
+    cc: [],
+    bcc: [],
+    subject: 'Test Subject',
+    snippet: 'Hello world',
+    bodyText: 'Hello world',
+    bodyHtml: '<p>Hello world</p>',
+    date: Date.now() - 60_000,
+    isRead: false,
+    isStarred: false,
+    isDraft: false,
+    isSent: false,
+    folderRole: 'inbox',
+    folderName: 'Inbox',
+    labels: ['INBOX'],
+    category: 'people',
+    hasAttachments: false,
+    attachments: [],
+    trackersBlocked: 0,
+    ...overrides
+  }
+}
+
+describe('Step 1 data durability & draft protection', () => {
+  let dir: string
+  let db: GlassmailDB
+  let onSyncUpdate: ReturnType<typeof vi.fn>
+  let syncManager: SyncManager
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'everybox-durability-'))
+    db = new GlassmailDB(dir)
+    db.saveSettings({
+      ...db.getSettings(),
+      googleOAuthClientId: 'test-client-id'
+    })
+    onSyncUpdate = vi.fn()
+    syncManager = new SyncManager(db, secrets, onSyncUpdate)
+
+    mocks.modifyGmailThread.mockReset().mockResolvedValue(undefined)
+    mocks.trashGmailThread.mockReset().mockResolvedValue(undefined)
+    mocks.sendGmailMessage.mockReset().mockResolvedValue(undefined)
+    mocks.syncGmailAccount.mockReset().mockResolvedValue({ synced: 0, mode: 'incremental' })
+    mocks.getAuthorizedGoogleClient.mockReset().mockReturnValue({ mocked: true })
+    mocks.mutateImapMessages.mockReset().mockResolvedValue(new Map())
+    mocks.sendImapSmtpMessage.mockReset().mockResolvedValue(undefined)
+    mocks.syncImapAccount.mockReset().mockResolvedValue({ synced: 0 })
+  })
+
+  afterEach(() => {
+    ;(db as unknown as { db: { close(): void } }).db.close()
+    rmSync(dir, { recursive: true, force: true })
+  })
+
+  describe('1. Local draft protection from folder reconciliation', () => {
+    it('exempts local-draft-* messages while removing stale remote drafts', () => {
+      const account = makeAccount({ id: 'acc-imap-1', provider: 'imap', imapHost: 'mail.example.com' })
+      db.upsertAccount(account)
+
+      const localDraftId = 'local-draft-12345'
+      db.upsertMessageAndThread(
+        makeMessage(account.id, {
+          id: localDraftId,
+          threadId: localDraftId,
+          remoteId: localDraftId,
+          subject: 'Unsynced local draft',
+          isDraft: true,
+          isRead: true,
+          folderRole: 'drafts',
+          folderName: 'Drafts',
+          labels: ['DRAFT']
+        }),
+        localDraftId
+      )
+
+      db.upsertMessageAndThread(
+        makeMessage(account.id, {
+          id: 'remote-draft-stale',
+          threadId: `${account.id}|remote-draft-stale`,
+          remoteId: '401',
+          subject: 'Deleted on server',
+          isDraft: true,
+          isRead: true,
+          folderRole: 'drafts',
+          folderName: 'Drafts',
+          labels: ['DRAFT']
+        }),
+        'remote-draft-stale'
+      )
+
+      db.upsertMessageAndThread(
+        makeMessage(account.id, {
+          id: 'remote-draft-live',
+          threadId: `${account.id}|remote-draft-live`,
+          remoteId: '402',
+          subject: 'Still on server',
+          isDraft: true,
+          isRead: true,
+          folderRole: 'drafts',
+          folderName: 'Drafts',
+          labels: ['DRAFT']
+        }),
+        'remote-draft-live'
+      )
+
+      const removed = db.reconcileFolderMessages(account.id, 'drafts', ['402'])
+      expect(removed).toBe(1)
+      expect(db.getThreadDetail(localDraftId)).not.toBeNull()
+      expect(db.getThreadDetail(`${account.id}|remote-draft-live`)).not.toBeNull()
+      expect(db.getThreadDetail(`${account.id}|remote-draft-stale`)).toBeNull()
+    })
+  })
+
+  describe('2. Persistent remote_mutation_outbox', () => {
+    it('enqueues durably, retries transient failures with backoff, and protects local state across restarts', async () => {
+      const account = makeAccount()
+      db.upsertAccount(account)
+      const threadId = `${account.id}|gm-thread-1`
+      const msg = makeMessage(account.id, { id: 'm1', remoteId: 'gm-m1', threadId, folderRole: 'inbox' })
+      db.upsertMessageAndThread(msg, 'gm-thread-1')
+
+      mocks.modifyGmailThread.mockRejectedValueOnce(new Error('socket ECONNRESET'))
+
+      db.moveThreads([threadId], 'archive')
+      await syncManager.syncThreadMutationToRemote([threadId], 'archive')
+
+      const queued = db.listRemoteMutations({ accountIds: [account.id], status: 'pending' })
+      expect(queued).toHaveLength(1)
+      expect(queued[0].action).toBe('archive')
+      expect(queued[0].attempts).toBe(1)
+      expect(queued[0].errorKind).toBe('transient')
+      expect(queued[0].nextRetryAt).toBeGreaterThan(Date.now())
+
+      // Simulate an app restart by opening a fresh GlassmailDB on the same SQLite file (no in-memory recentMutations)
+      const dbAfterRestart = new GlassmailDB(dir)
+      try {
+        // Stale server sync reports the message as still in Inbox — durable outbox must prevent silent revert
+        dbAfterRestart.upsertMessageAndThread(
+          { ...msg, folderRole: 'inbox', folderName: 'Inbox' },
+          'gm-thread-1'
+        )
+        const threadAfterStaleSync = dbAfterRestart.getThreadDetail(threadId)
+        expect(threadAfterStaleSync?.folderRole).toBe('archive')
+
+        // Once the retry window opens, handleNetworkReconnect drains the outbox and succeeds
+        dbAfterRestart.updateRemoteMutation(queued[0].id, { nextRetryAt: Date.now() - 1000 })
+        mocks.modifyGmailThread.mockResolvedValueOnce(undefined)
+        const restartedSync = new SyncManager(dbAfterRestart, secrets, vi.fn())
+        await restartedSync.handleNetworkReconnect()
+
+        expect(mocks.modifyGmailThread).toHaveBeenCalledTimes(2)
+        expect(dbAfterRestart.listRemoteMutations({ accountIds: [account.id], status: 'all' })).toHaveLength(0)
+      } finally {
+        ;(dbAfterRestart as unknown as { db: { close(): void } }).db.close()
+      }
+    })
+
+    it('defers mutations on rate limit instead of dropping them', async () => {
+      const account = makeAccount()
+      db.upsertAccount(account)
+      const threadId = `${account.id}|gm-thread-rl`
+      db.upsertMessageAndThread(makeMessage(account.id, { id: 'm-rl', remoteId: 'gm-rl', threadId }), 'gm-thread-rl')
+
+      const rateLimitErr = Object.assign(new Error('Rate Limit Exceeded'), { status: 429 })
+      mocks.modifyGmailThread.mockRejectedValueOnce(rateLimitErr)
+
+      await syncManager.syncThreadMutationToRemote([threadId], 'read')
+
+      const pending = db.listRemoteMutations({ accountIds: [account.id], status: 'pending' })
+      expect(pending).toHaveLength(1)
+      expect(pending[0].errorKind).toBe('rate_limit')
+      expect(pending[0].nextRetryAt).toBeGreaterThan(Date.now())
+    })
+
+    it('classifies permanent auth and missing-resource errors as failed and surfaces them', async () => {
+      const account = makeAccount()
+      db.upsertAccount(account)
+      const threadId = `${account.id}|gm-thread-auth`
+      db.upsertMessageAndThread(
+        makeMessage(account.id, { id: 'm-auth', remoteId: 'gm-auth', threadId }),
+        'gm-thread-auth'
+      )
+
+      mocks.getAuthorizedGoogleClient.mockReturnValueOnce(null)
+      await syncManager.syncThreadMutationToRemote([threadId], 'star')
+
+      const failedAuth = db.listRemoteMutations({ accountIds: [account.id], status: 'failed' })
+      expect(failedAuth).toHaveLength(1)
+      expect(failedAuth[0].errorKind).toBe('auth')
+      expect(failedAuth[0].lastError).toMatch(/authorization expired/i)
+      expect(onSyncUpdate).toHaveBeenCalled()
+
+      // Retry failed mutations after auth is restored
+      mocks.getAuthorizedGoogleClient.mockReturnValue({ mocked: true })
+      const resetCount = db.retryFailedRemoteMutations(account.id)
+      expect(resetCount).toBe(1)
+      const drainRes = await syncManager.drainRemoteMutationOutbox(account.id)
+      expect(drainRes.processed).toBe(1)
+      expect(db.listRemoteMutations({ accountIds: [account.id], status: 'all' })).toHaveLength(0)
+
+      // Missing folder on move -> failed with not_found
+      await syncManager.syncThreadMutationToRemote([threadId], 'move', 'custom', undefined, 'NonexistentFolder')
+      const failedNotFound = db.listRemoteMutations({ accountIds: [account.id], status: 'failed' })
+      expect(failedNotFound).toHaveLength(1)
+      expect(failedNotFound[0].errorKind).toBe('not_found')
+    })
+
+    it('treats 404 on delete/trash as completed and drains outbox automatically before syncAccount', async () => {
+      const account = makeAccount()
+      db.upsertAccount(account)
+      const threadId = `${account.id}|gm-thread-del`
+      db.upsertMessageAndThread(
+        makeMessage(account.id, { id: 'm-del', remoteId: 'gm-del', threadId }),
+        'gm-thread-del'
+      )
+
+      mocks.trashGmailThread.mockRejectedValueOnce(Object.assign(new Error('Not Found'), { status: 404 }))
+      await syncManager.syncThreadMutationToRemote([threadId], 'delete')
+      expect(db.listRemoteMutations({ accountIds: [account.id], status: 'all' })).toHaveLength(0)
+
+      // Enqueue a due mutation directly and verify syncAccount drains it before pulling
+      const callOrder: string[] = []
+      mocks.modifyGmailThread.mockImplementationOnce(async () => {
+        callOrder.push('mutate')
+      })
+      mocks.syncGmailAccount.mockImplementationOnce(async () => {
+        callOrder.push('sync')
+        return { synced: 0, mode: 'incremental' }
+      })
+      db.enqueueRemoteMutation({
+        accountId: account.id,
+        threadId: `${account.id}|gm-thread-order`,
+        action: 'archive'
+      })
+
+      await syncManager.syncAccount(account.id)
+      expect(callOrder).toEqual(['mutate', 'sync'])
+      expect(db.listRemoteMutations({ accountIds: [account.id], status: 'all' })).toHaveLength(0)
+    })
+
+    it('classifies common provider error kinds accurately', () => {
+      const gmail = { provider: 'gmail' as const }
+      expect(classifyRemoteMutationError(new Error('invalid_grant'), gmail, 1).kind).toBe('auth')
+      expect(classifyRemoteMutationError(Object.assign(new Error('Not Found'), { status: 404 }), gmail, 1).kind).toBe(
+        'not_found'
+      )
+      expect(classifyRemoteMutationError(new Error('ETIMEDOUT'), gmail, 1).kind).toBe('transient')
+      expect(classifyRemoteMutationError(Object.assign(new Error('Too Many Requests'), { status: 429 }), gmail, 1).kind).toBe(
+        'rate_limit'
+      )
+    })
+  })
+
+  describe('3. Hardened scheduled_emails persistence & retries', () => {
+    it('persists attachments and replyToMessageId and forwards them when sending', async () => {
+      const account = makeAccount()
+      db.upsertAccount(account)
+      const sendAt = Date.now() + 60_000
+      const attachmentPath = join(dir, 'report.pdf')
+
+      const scheduled = await syncManager.sendEmail({
+        accountId: account.id,
+        to: ['recipient@example.org'],
+        subject: 'Re: Quarterly Update',
+        bodyHtml: '<p>Attached.</p>',
+        bodyText: 'Attached.',
+        threadId: `${account.id}|gm-thread-reply`,
+        replyToMessageId: '<orig-msg-1@example.org>',
+        attachments: [
+          {
+            id: 'att-1',
+            filename: 'report.pdf',
+            mimeType: 'application/pdf',
+            size: 1024,
+            localPath: attachmentPath
+          }
+        ],
+        scheduleAt: sendAt
+      })
+
+      expect(scheduled.ok).toBe(true)
+      expect(scheduled.scheduledId).toBeTruthy()
+      const listed = db.listScheduledEmails([account.id])
+      expect(listed).toHaveLength(1)
+      expect(listed[0].replyToMessageId).toBe('<orig-msg-1@example.org>')
+      expect(listed[0].attachments).toHaveLength(1)
+      expect(listed[0].attachments?.[0].localPath).toBe(attachmentPath)
+      expect(db.isDraftAttachmentPathAuthorized(attachmentPath, { draftKey: `scheduled:${scheduled.scheduledId}` })).toBe(
+        true
+      )
+
+      // Make it due now and process
+      ;(db as unknown as { db: { prepare(sql: string): { run(...a: unknown[]): void } } }).db
+        .prepare('UPDATE scheduled_emails SET send_at = ? WHERE id = ?')
+        .run(Date.now() - 1000, scheduled.scheduledId)
+
+      await syncManager.processScheduledEmails()
+
+      expect(mocks.sendGmailMessage).toHaveBeenCalledTimes(1)
+      const sentPayload = mocks.sendGmailMessage.mock.calls[0][2]
+      expect(sentPayload.replyToMessageId).toBe('<orig-msg-1@example.org>')
+      expect(sentPayload.attachments).toHaveLength(1)
+      expect(sentPayload.attachments[0].localPath).toBe(attachmentPath)
+      expect(db.listScheduledEmails([account.id])).toHaveLength(0)
+      expect(db.isDraftAttachmentPathAuthorized(attachmentPath, { draftKey: `scheduled:${scheduled.scheduledId}` })).toBe(
+        false
+      )
+    })
+
+    it('retries transient scheduled-send errors with backoff and surfaces failed items in listScheduledEmails', async () => {
+      const account = makeAccount()
+      db.upsertAccount(account)
+
+      db.insertScheduledEmail({
+        id: 'sched-retry-1',
+        accountId: account.id,
+        to: ['recipient@example.org'],
+        cc: [],
+        bcc: [],
+        subject: 'Wake-up send',
+        bodyHtml: '<p>Hi</p>',
+        bodyText: 'Hi',
+        sendAt: Date.now() - 5_000,
+        status: 'pending'
+      })
+
+      // First attempt fails with transient network error (e.g., laptop woke before Wi-Fi connected)
+      mocks.sendGmailMessage.mockRejectedValueOnce(new Error('ENOTFOUND gmail.googleapis.com'))
+      await syncManager.processScheduledEmails()
+
+      const afterFirstFail = db.listScheduledEmails([account.id])
+      expect(afterFirstFail).toHaveLength(1)
+      expect(afterFirstFail[0].status).toBe('pending')
+      expect(afterFirstFail[0].attempts).toBe(1)
+      expect(afterFirstFail[0].nextRetryAt).toBeGreaterThan(Date.now())
+      expect(afterFirstFail[0].error).toContain('ENOTFOUND')
+
+      // Running processScheduledEmails immediately does not hammer before nextRetryAt
+      await syncManager.processScheduledEmails()
+      expect(mocks.sendGmailMessage).toHaveBeenCalledTimes(1)
+
+      // Exhaust remaining attempts -> transitions to 'failed' and stays visible in listScheduledEmails
+      for (let attempt = 2; attempt <= MAX_SCHEDULED_ATTEMPTS; attempt++) {
+        ;(db as unknown as { db: { prepare(sql: string): { run(...a: unknown[]): void } } }).db
+          .prepare('UPDATE scheduled_emails SET next_retry_at = ? WHERE id = ?')
+          .run(Date.now() - 1000, 'sched-retry-1')
+        mocks.sendGmailMessage.mockRejectedValueOnce(new Error('ETIMEDOUT'))
+        await syncManager.processScheduledEmails()
+      }
+
+      const afterExhausted = db.listScheduledEmails([account.id])
+      expect(afterExhausted).toHaveLength(1)
+      expect(afterExhausted[0].status).toBe('failed')
+      expect(afterExhausted[0].attempts).toBe(MAX_SCHEDULED_ATTEMPTS)
+      expect(afterExhausted[0].error).toContain('ETIMEDOUT')
+
+      // Failed items are not re-sent automatically until retried
+      const callsBefore = mocks.sendGmailMessage.mock.calls.length
+      await syncManager.processScheduledEmails()
+      expect(mocks.sendGmailMessage.mock.calls.length).toBe(callsBefore)
+    })
+  })
+
+  describe('4. SQLite composer_autosaves & durable draft attachment paths', () => {
+    it('persists autosaves and draft-scoped authorized attachment paths across restarts and purges cleanly', () => {
+      const realAccount = makeAccount({ id: 'acc-real', email: 'real@example.com', isDemo: false })
+      const demoAccount = makeAccount({ id: 'acc-demo', email: 'demo@example.com', isDemo: true })
+      db.upsertAccount(realAccount)
+      db.upsertAccount(demoAccount)
+
+      const fileA = join(dir, 'contract.pdf')
+      const fileB = join(dir, 'notes.txt')
+      const demoFile = join(dir, 'demo.png')
+
+      db.upsertComposerAutosave({
+        draftKey: 'reply:thread-1',
+        accountId: realAccount.id,
+        to: ['alice@example.org'],
+        cc: ['bob@example.net'],
+        bcc: [],
+        subject: 'Re: Proposal',
+        bodyHtml: '<p>Draft body</p>',
+        bodyText: 'Draft body',
+        attachments: [{ id: 'a1', filename: 'contract.pdf', mimeType: 'application/pdf', size: 500, localPath: fileA }],
+        quotedMessageJson: JSON.stringify({ subject: 'Proposal', from: 'alice@example.org' })
+      })
+      db.authorizeDraftAttachmentPaths('reply:thread-1', realAccount.id, [fileA, fileB])
+
+      db.upsertComposerAutosave({
+        draftKey: 'new:demo',
+        accountId: demoAccount.id,
+        to: ['sample@example.org'],
+        cc: [],
+        bcc: [],
+        subject: 'Demo draft',
+        bodyHtml: '<p>Demo</p>',
+        bodyText: 'Demo',
+        attachments: [{ id: 'd1', filename: 'demo.png', mimeType: 'image/png', size: 120, localPath: demoFile }]
+      })
+      db.authorizeDraftAttachmentPaths('new:demo', demoAccount.id, [demoFile])
+
+      // Verify durability across restart
+      const reopened = new GlassmailDB(dir)
+      try {
+        const loaded = reopened.getComposerAutosave('reply:thread-1', realAccount.id)
+        expect(loaded).not.toBeNull()
+        expect(loaded?.subject).toBe('Re: Proposal')
+        expect(loaded?.to).toEqual(['alice@example.org'])
+        expect(loaded?.cc).toEqual(['bob@example.net'])
+        expect(loaded?.attachments).toHaveLength(1)
+        expect(loaded?.attachments[0].localPath).toBe(fileA)
+        expect(loaded?.quotedMessageJson).toContain('Proposal')
+        expect(reopened.isDraftAttachmentPathAuthorized(fileA, { draftKey: 'reply:thread-1', accountId: realAccount.id })).toBe(
+          true
+        )
+        expect(reopened.isDraftAttachmentPathAuthorized(fileA, { draftKey: 'other-draft', accountId: realAccount.id })).toBe(
+          false
+        )
+
+        // Replacing attachment paths revokes removed ones
+        reopened.replaceDraftAttachmentPaths('reply:thread-1', realAccount.id, [fileA])
+        expect(reopened.isDraftAttachmentPathAuthorized(fileA)).toBe(true)
+        expect(reopened.isDraftAttachmentPathAuthorized(fileB)).toBe(false)
+
+        // Clearing demo accounts purges demo autosaves & authorized paths without touching real account
+        reopened.clearDemoAccounts()
+        expect(reopened.getComposerAutosave('new:demo', demoAccount.id)).toBeNull()
+        expect(reopened.isDraftAttachmentPathAuthorized(demoFile)).toBe(false)
+        expect(reopened.getComposerAutosave('reply:thread-1', realAccount.id)).not.toBeNull()
+
+        // Deleting a real account purges its autosaves & authorized attachment paths
+        reopened.deleteAccount(realAccount.id)
+        expect(reopened.listComposerAutosaves()).toHaveLength(0)
+        expect(reopened.isDraftAttachmentPathAuthorized(fileA)).toBe(false)
+      } finally {
+        ;(reopened as unknown as { db: { close(): void } }).db.close()
+      }
+    })
+  })
+})

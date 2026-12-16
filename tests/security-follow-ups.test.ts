@@ -51,6 +51,8 @@ function makeDesktop() {
   const row = { id: 'acc-1|imap-5', remoteId: '5', messageIdHeader: '', folderRole: 'inbox', folderName: 'INBOX' }
   const kv = new Map<string, string>([['companion_bridge_enabled', '1']])
   const secretValues = new Map<string, string>()
+  const outbox: Array<Record<string, unknown>> = []
+  let outboxSeq = 0
   const db = {
     getRawKv: (k: string) => kv.get(k) ?? null,
     setRawKv: (k: string, v: string) => void kv.set(k, v),
@@ -62,7 +64,23 @@ function makeDesktop() {
     getThreadDetail: (id: string) =>
       id === 'acc-1|t' ? { id, accountId: 'acc-1', folderRole: 'inbox', folderName: 'INBOX', subject: 's', messages: [{ ...row }] } : null,
     moveThreads: () => undefined,
-    updateMessageRemoteId: (id: string, uid: string) => void (id === row.id && (row.remoteId = uid))
+    updateMessageRemoteId: (id: string, uid: string) => void (id === row.id && (row.remoteId = uid)),
+    enqueueRemoteMutation: (item: Record<string, unknown>) => {
+      const now = Date.now()
+      const rec = { id: `m-${++outboxSeq}`, status: 'pending', attempts: 0, nextRetryAt: 0, createdAt: now, updatedAt: now, ...item }
+      outbox.push(rec)
+      return rec
+    },
+    getDueRemoteMutations: (accountId: string, now = Date.now()) =>
+      outbox.filter((m) => m.accountId === accountId && m.status === 'pending' && Number(m.nextRetryAt || 0) <= now),
+    updateRemoteMutation: (id: string, patch: Record<string, unknown>) => {
+      const rec = outbox.find((m) => m.id === id)
+      if (rec) Object.assign(rec, patch)
+    },
+    deleteRemoteMutation: (id: string) => {
+      const idx = outbox.findIndex((m) => m.id === id)
+      if (idx >= 0) outbox.splice(idx, 1)
+    }
   }
   const secrets = {
     get: (k: string) => secretValues.get(k),

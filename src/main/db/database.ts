@@ -1,4 +1,5 @@
 import { DatabaseSync } from 'node:sqlite'
+import { randomUUID } from 'crypto'
 import { mkdirSync } from 'fs'
 import { dirname, join } from 'path'
 import type {
@@ -9,6 +10,8 @@ import type {
   AutopilotLogEntry,
   AutopilotRule,
   CalendarEvent,
+  ComposerAttachment,
+  ComposerAutosave,
   CreateReminderPayload,
   EmailAddress,
   Folder,
@@ -25,6 +28,10 @@ import type {
   Message,
   ParsedSearchQuery,
   Reminder,
+  RemoteMutationAction,
+  RemoteMutationErrorKind,
+  RemoteMutationOutboxItem,
+  RemoteMutationStatus,
   ScheduledEmail,
   SenderPreference,
   SenderProfile,
@@ -280,11 +287,59 @@ export class GlassmailDB {
   }
 
   private getActiveMutation(threadId: string): RecentThreadMutation | undefined {
-    const entry = this.recentMutations.get(threadId)
-    if (!entry) return undefined
-    if (Date.now() > entry.expiresAt) {
+    let entry = this.recentMutations.get(threadId)
+    if (entry && Date.now() > entry.expiresAt) {
       this.recentMutations.delete(threadId)
-      return undefined
+      entry = undefined
+    }
+    // Also honor any durable pending remote mutations in SQLite so optimistic local state survives
+    // beyond the 90s in-memory TTL and across app restarts until remote execution succeeds.
+    try {
+      const pendingRows = this.db
+        .prepare(
+          `SELECT action, target_role, target_folder_name, created_at, updated_at
+           FROM remote_mutation_outbox
+           WHERE thread_id = ? AND status = 'pending'
+           ORDER BY created_at ASC`
+        )
+        .all(threadId) as {
+        action: RemoteMutationAction
+        target_role: string | null
+        target_folder_name: string | null
+        created_at: number
+        updated_at: number
+      }[]
+      if (pendingRows.length > 0) {
+        let merged: RecentThreadMutation = entry
+          ? { ...entry }
+          : { recordedAt: 0, expiresAt: Number.MAX_SAFE_INTEGER }
+        for (const r of pendingRows) {
+          const ts = Math.max(Number(r.created_at) || 0, Number(r.updated_at) || 0)
+          merged.recordedAt = Math.max(merged.recordedAt, ts)
+          merged.expiresAt = Number.MAX_SAFE_INTEGER
+          if (r.action === 'delete') {
+            merged.deleted = true
+          } else if (r.action === 'archive') {
+            merged.folderRole = 'archive'
+          } else if (r.action === 'trash') {
+            merged.folderRole = 'trash'
+          } else if (r.action === 'move' && r.target_role) {
+            merged.folderRole = r.target_role as Folder['role']
+            if (r.target_folder_name) merged.folderName = r.target_folder_name
+          } else if (r.action === 'read') {
+            merged.isRead = true
+          } else if (r.action === 'unread') {
+            merged.isRead = false
+          } else if (r.action === 'star') {
+            merged.isStarred = true
+          } else if (r.action === 'unstar') {
+            merged.isStarred = false
+          }
+        }
+        return merged
+      }
+    } catch {
+      // Read-only or pre-migration DB without remote_mutation_outbox
     }
     return entry
   }
@@ -292,12 +347,33 @@ export class GlassmailDB {
   private isRecentlyDeletedRemote(accountId: string, remoteId: string): boolean {
     const key = `${accountId}|${remoteId}`
     const exp = this.recentDeletedRemoteIds.get(key)
-    if (!exp) return false
-    if (Date.now() > exp) {
+    if (exp) {
+      if (Date.now() <= exp) return true
       this.recentDeletedRemoteIds.delete(key)
-      return false
     }
-    return true
+    // Also guard against resurrecting messages with a durable pending remote delete in the outbox
+    try {
+      const pendingDeletes = this.db
+        .prepare(
+          `SELECT snapshot_json FROM remote_mutation_outbox
+           WHERE account_id = ? AND status = 'pending' AND action = 'delete'`
+        )
+        .all(accountId) as { snapshot_json: string | null }[]
+      for (const row of pendingDeletes) {
+        if (!row.snapshot_json) continue
+        try {
+          const snap = JSON.parse(row.snapshot_json) as { messageRemoteIds?: string[] }
+          if (Array.isArray(snap.messageRemoteIds) && snap.messageRemoteIds.includes(remoteId)) {
+            return true
+          }
+        } catch {
+          // ignore malformed snapshot
+        }
+      }
+    } catch {
+      // Read-only or pre-migration DB
+    }
+    return false
   }
 
   private recordThreadMutation(
@@ -483,10 +559,67 @@ export class GlassmailDB {
         body_html TEXT NOT NULL,
         body_text TEXT NOT NULL,
         reply_to_thread_id TEXT,
+        reply_to_message_id TEXT,
+        attachments_json TEXT DEFAULT '[]',
         send_at INTEGER NOT NULL,
         status TEXT DEFAULT 'pending',
+        attempts INTEGER NOT NULL DEFAULT 0,
+        next_retry_at INTEGER,
         error TEXT
       );
+
+      CREATE TABLE IF NOT EXISTS remote_mutation_outbox (
+        id TEXT PRIMARY KEY,
+        account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        thread_id TEXT NOT NULL,
+        action TEXT NOT NULL,
+        target_role TEXT,
+        target_folder_name TEXT,
+        snapshot_json TEXT,
+        status TEXT NOT NULL DEFAULT 'pending',
+        attempts INTEGER NOT NULL DEFAULT 0,
+        next_retry_at INTEGER NOT NULL DEFAULT 0,
+        last_error TEXT,
+        error_kind TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_remote_mutation_outbox_account_status
+        ON remote_mutation_outbox(account_id, status, next_retry_at ASC, created_at ASC);
+      CREATE INDEX IF NOT EXISTS idx_remote_mutation_outbox_thread
+        ON remote_mutation_outbox(thread_id, status);
+
+      CREATE TABLE IF NOT EXISTS composer_autosaves (
+        draft_key TEXT NOT NULL,
+        account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        to_json TEXT NOT NULL DEFAULT '[]',
+        cc_json TEXT NOT NULL DEFAULT '[]',
+        bcc_json TEXT NOT NULL DEFAULT '[]',
+        subject TEXT NOT NULL DEFAULT '',
+        body_html TEXT NOT NULL DEFAULT '',
+        body_text TEXT NOT NULL DEFAULT '',
+        attachments_json TEXT NOT NULL DEFAULT '[]',
+        quoted_message_json TEXT,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (draft_key, account_id)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_composer_autosaves_account_updated
+        ON composer_autosaves(account_id, updated_at DESC);
+
+      CREATE TABLE IF NOT EXISTS draft_authorized_attachments (
+        draft_key TEXT NOT NULL,
+        account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        real_path TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (draft_key, account_id, real_path)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_draft_authorized_attachments_path
+        ON draft_authorized_attachments(real_path);
+      CREATE INDEX IF NOT EXISTS idx_draft_authorized_attachments_account
+        ON draft_authorized_attachments(account_id);
 
       CREATE TABLE IF NOT EXISTS snippets (
         id TEXT PRIMARY KEY,
@@ -795,6 +928,19 @@ export class GlassmailDB {
       this.db.exec(`ALTER TABLE autopilot_logs ADD COLUMN message_keys_json TEXT`)
     } catch {
       // Column already exists
+    }
+    const scheduledMigrations = [
+      `ALTER TABLE scheduled_emails ADD COLUMN reply_to_message_id TEXT`,
+      `ALTER TABLE scheduled_emails ADD COLUMN attachments_json TEXT DEFAULT '[]'`,
+      `ALTER TABLE scheduled_emails ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0`,
+      `ALTER TABLE scheduled_emails ADD COLUMN next_retry_at INTEGER`
+    ]
+    for (const sql of scheduledMigrations) {
+      try {
+        this.db.exec(sql)
+      } catch {
+        // Column already exists
+      }
     }
     const folderMigrations = [
       `ALTER TABLE folders ADD COLUMN parent_path TEXT`,
@@ -1371,7 +1517,14 @@ export class GlassmailDB {
       for (const table of ['thread_ai_meta', 'autopilot_logs', 'autopilot_rule_answers', 'user_habit_events']) {
         this.db.prepare(`DELETE FROM ${table} WHERE thread_id IN (SELECT id FROM threads WHERE account_id = ?)`).run(id)
       }
-      for (const table of ['thread_predrafts', 'reminders', 'offline_queue']) {
+      for (const table of [
+        'thread_predrafts',
+        'reminders',
+        'offline_queue',
+        'remote_mutation_outbox',
+        'composer_autosaves',
+        'draft_authorized_attachments'
+      ]) {
         this.db.prepare(`DELETE FROM ${table} WHERE account_id = ?`).run(id)
       }
       this.db.prepare('DELETE FROM accounts WHERE id = ?').run(id)
@@ -2470,6 +2623,8 @@ export class GlassmailDB {
 
     const stale = rows.filter((r) => {
       if (liveSet.has(r.remote_id)) return false
+      // Never wipe unsynced local-only drafts during remote folder reconciliation
+      if (r.remote_id.startsWith('local-draft-')) return false
       // Don't strip out a message that was just moved into this folder locally before remote sync completes
       const guard = this.getActiveMutation(r.thread_id)
       if (guard && guard.folderRole === folderRole) return false
@@ -3899,16 +4054,17 @@ export class GlassmailDB {
   }
 
   // ---- Scheduled Emails ----
-  listScheduledEmails(accountIds?: string[]): ScheduledEmail[] {
-    let sql = "SELECT * FROM scheduled_emails WHERE status = 'pending'"
-    const params: string[] = []
-    if (accountIds && accountIds.length > 0) {
-      sql += ` AND account_id IN (${accountIds.map(() => '?').join(',')})`
-      params.push(...accountIds)
+  private mapScheduledEmail(r: Record<string, unknown>): ScheduledEmail {
+    let attachments: ComposerAttachment[] = []
+    if (r.attachments_json) {
+      try {
+        const parsed = JSON.parse(String(r.attachments_json))
+        if (Array.isArray(parsed)) attachments = parsed as ComposerAttachment[]
+      } catch {
+        attachments = []
+      }
     }
-    sql += ' ORDER BY send_at ASC'
-    const rows = this.db.prepare(sql).all(...params) as Record<string, unknown>[]
-    return rows.map((r) => ({
+    return {
       id: String(r.id),
       accountId: String(r.account_id),
       to: JSON.parse(String(r.to_json)),
@@ -3918,17 +4074,43 @@ export class GlassmailDB {
       bodyHtml: String(r.body_html),
       bodyText: String(r.body_text),
       replyToThreadId: r.reply_to_thread_id ? String(r.reply_to_thread_id) : undefined,
+      replyToMessageId: r.reply_to_message_id ? String(r.reply_to_message_id) : undefined,
+      attachments,
       sendAt: Number(r.send_at),
       status: r.status as ScheduledEmail['status'],
+      attempts: r.attempts !== undefined && r.attempts !== null ? Number(r.attempts) : 0,
+      nextRetryAt: r.next_retry_at !== undefined && r.next_retry_at !== null ? Number(r.next_retry_at) : undefined,
       error: r.error ? String(r.error) : undefined
-    }))
+    }
+  }
+
+  listScheduledEmails(accountIds?: string[]): ScheduledEmail[] {
+    let sql = "SELECT * FROM scheduled_emails WHERE status IN ('pending', 'failed')"
+    const params: string[] = []
+    if (accountIds && accountIds.length > 0) {
+      sql += ` AND account_id IN (${accountIds.map(() => '?').join(',')})`
+      params.push(...accountIds)
+    }
+    sql += ' ORDER BY send_at ASC'
+    const rows = this.db.prepare(sql).all(...params) as Record<string, unknown>[]
+    return rows.map((r) => this.mapScheduledEmail(r))
+  }
+
+  getScheduledEmail(id: string): ScheduledEmail | null {
+    const row = this.db.prepare('SELECT * FROM scheduled_emails WHERE id = ?').get(id) as
+      | Record<string, unknown>
+      | undefined
+    return row ? this.mapScheduledEmail(row) : null
   }
 
   insertScheduledEmail(s: ScheduledEmail): void {
     this.db
       .prepare(`
-        INSERT INTO scheduled_emails (id, account_id, to_json, cc_json, bcc_json, subject, body_html, body_text, reply_to_thread_id, send_at, status)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO scheduled_emails (
+          id, account_id, to_json, cc_json, bcc_json, subject, body_html, body_text,
+          reply_to_thread_id, reply_to_message_id, attachments_json, send_at, status, attempts, next_retry_at, error
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `)
       .run(
         s.id,
@@ -3940,13 +4122,406 @@ export class GlassmailDB {
         s.bodyHtml,
         s.bodyText,
         s.replyToThreadId ?? null,
+        s.replyToMessageId ?? null,
+        JSON.stringify(s.attachments || []),
         s.sendAt,
-        s.status
+        s.status,
+        s.attempts ?? 0,
+        s.nextRetryAt ?? null,
+        s.error ?? null
       )
   }
 
-  updateScheduledStatus(id: string, status: ScheduledEmail['status'], error?: string): void {
-    this.db.prepare('UPDATE scheduled_emails SET status = ?, error = ? WHERE id = ?').run(status, error ?? null, id)
+  updateScheduledStatus(id: string, status: ScheduledEmail['status'], error?: string, attempts?: number): void {
+    if (attempts !== undefined) {
+      this.db
+        .prepare('UPDATE scheduled_emails SET status = ?, error = ?, attempts = ?, next_retry_at = NULL WHERE id = ?')
+        .run(status, error ?? null, attempts, id)
+    } else {
+      this.db
+        .prepare('UPDATE scheduled_emails SET status = ?, error = ?, next_retry_at = NULL WHERE id = ?')
+        .run(status, error ?? null, id)
+    }
+  }
+
+  updateScheduledRetry(id: string, attempts: number, nextRetryAt: number, error: string): void {
+    this.db
+      .prepare(
+        "UPDATE scheduled_emails SET status = 'pending', attempts = ?, next_retry_at = ?, error = ? WHERE id = ?"
+      )
+      .run(attempts, nextRetryAt, error, id)
+  }
+
+  retryScheduledEmail(id: string): void {
+    this.db
+      .prepare(
+        "UPDATE scheduled_emails SET status = 'pending', attempts = 0, next_retry_at = NULL, error = NULL WHERE id = ?"
+      )
+      .run(id)
+  }
+
+  // ---- Persistent Remote Mutation Outbox ----
+  private mapRemoteMutation(r: Record<string, unknown>): RemoteMutationOutboxItem {
+    return {
+      id: String(r.id),
+      accountId: String(r.account_id),
+      threadId: String(r.thread_id),
+      action: r.action as RemoteMutationAction,
+      targetRole: r.target_role ? (String(r.target_role) as Folder['role']) : undefined,
+      targetFolderName: r.target_folder_name ? String(r.target_folder_name) : undefined,
+      snapshotJson: r.snapshot_json ? String(r.snapshot_json) : undefined,
+      status: r.status as RemoteMutationStatus,
+      attempts: Number(r.attempts || 0),
+      nextRetryAt: Number(r.next_retry_at || 0),
+      lastError: r.last_error ? String(r.last_error) : undefined,
+      errorKind: r.error_kind ? (String(r.error_kind) as RemoteMutationErrorKind) : undefined,
+      createdAt: Number(r.created_at),
+      updatedAt: Number(r.updated_at)
+    }
+  }
+
+  enqueueRemoteMutation(input: {
+    id?: string
+    accountId: string
+    threadId: string
+    action: RemoteMutationAction
+    targetRole?: Folder['role']
+    targetFolderName?: string
+    snapshotJson?: string
+    nextRetryAt?: number
+  }): RemoteMutationOutboxItem {
+    const now = Date.now()
+    const id = input.id || randomUUID()
+    const nextRetryAt = input.nextRetryAt ?? 0
+    this.db
+      .prepare(`
+        INSERT INTO remote_mutation_outbox (
+          id, account_id, thread_id, action, target_role, target_folder_name,
+          snapshot_json, status, attempts, next_retry_at, last_error, error_kind, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, NULL, NULL, ?, ?)
+      `)
+      .run(
+        id,
+        input.accountId,
+        input.threadId,
+        input.action,
+        input.targetRole ?? null,
+        input.targetFolderName ?? null,
+        input.snapshotJson ?? null,
+        nextRetryAt,
+        now,
+        now
+      )
+    return {
+      id,
+      accountId: input.accountId,
+      threadId: input.threadId,
+      action: input.action,
+      targetRole: input.targetRole,
+      targetFolderName: input.targetFolderName,
+      snapshotJson: input.snapshotJson,
+      status: 'pending',
+      attempts: 0,
+      nextRetryAt,
+      createdAt: now,
+      updatedAt: now
+    }
+  }
+
+  listRemoteMutations(opts?: {
+    accountIds?: string[]
+    status?: RemoteMutationStatus | 'all'
+  }): RemoteMutationOutboxItem[] {
+    const where: string[] = []
+    const params: (string | number | null)[] = []
+    if (opts?.status && opts.status !== 'all') {
+      where.push('status = ?')
+      params.push(opts.status)
+    }
+    if (opts?.accountIds && opts.accountIds.length > 0) {
+      where.push(`account_id IN (${opts.accountIds.map(() => '?').join(',')})`)
+      params.push(...opts.accountIds)
+    }
+    const sql = `SELECT * FROM remote_mutation_outbox${where.length ? ' WHERE ' + where.join(' AND ') : ''} ORDER BY created_at ASC`
+    const rows = this.db.prepare(sql).all(...params) as Record<string, unknown>[]
+    return rows.map((r) => this.mapRemoteMutation(r))
+  }
+
+  getDueRemoteMutations(accountId: string, now = Date.now()): RemoteMutationOutboxItem[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM remote_mutation_outbox
+         WHERE account_id = ? AND status = 'pending' AND next_retry_at <= ?
+         ORDER BY created_at ASC`
+      )
+      .all(accountId, now) as Record<string, unknown>[]
+    return rows.map((r) => this.mapRemoteMutation(r))
+  }
+
+  updateRemoteMutation(
+    id: string,
+    patch: {
+      status?: RemoteMutationStatus
+      attempts?: number
+      nextRetryAt?: number
+      lastError?: string | null
+      errorKind?: RemoteMutationErrorKind | null
+      updatedAt?: number
+    }
+  ): void {
+    const sets: string[] = ['updated_at = ?']
+    const params: (string | number | null)[] = [patch.updatedAt ?? Date.now()]
+    if (patch.status !== undefined) {
+      sets.push('status = ?')
+      params.push(patch.status)
+    }
+    if (patch.attempts !== undefined) {
+      sets.push('attempts = ?')
+      params.push(patch.attempts)
+    }
+    if (patch.nextRetryAt !== undefined) {
+      sets.push('next_retry_at = ?')
+      params.push(patch.nextRetryAt)
+    }
+    if (patch.lastError !== undefined) {
+      sets.push('last_error = ?')
+      params.push(patch.lastError)
+    }
+    if (patch.errorKind !== undefined) {
+      sets.push('error_kind = ?')
+      params.push(patch.errorKind)
+    }
+    params.push(id)
+    this.db.prepare(`UPDATE remote_mutation_outbox SET ${sets.join(', ')} WHERE id = ?`).run(...params)
+  }
+
+  deleteRemoteMutation(id: string): void {
+    this.db.prepare('DELETE FROM remote_mutation_outbox WHERE id = ?').run(id)
+  }
+
+  retryRemoteMutation(id: string): void {
+    this.db
+      .prepare(
+        `UPDATE remote_mutation_outbox
+         SET status = 'pending', attempts = 0, next_retry_at = 0, last_error = NULL, error_kind = NULL, updated_at = ?
+         WHERE id = ?`
+      )
+      .run(Date.now(), id)
+  }
+
+  retryFailedRemoteMutations(accountId?: string): number {
+    const now = Date.now()
+    const info = accountId
+      ? this.db
+          .prepare(
+            `UPDATE remote_mutation_outbox
+             SET status = 'pending', attempts = 0, next_retry_at = 0, last_error = NULL, error_kind = NULL, updated_at = ?
+             WHERE account_id = ? AND status = 'failed'`
+          )
+          .run(now, accountId)
+      : this.db
+          .prepare(
+            `UPDATE remote_mutation_outbox
+             SET status = 'pending', attempts = 0, next_retry_at = 0, last_error = NULL, error_kind = NULL, updated_at = ?
+             WHERE status = 'failed'`
+          )
+          .run(now)
+    return Number(info.changes || 0)
+  }
+
+  // ---- Composer Autosaves & Durable Draft Attachment Paths ----
+  private mapComposerAutosave(r: Record<string, unknown>): ComposerAutosave {
+    let attachments: ComposerAttachment[] = []
+    if (r.attachments_json) {
+      try {
+        const parsed = JSON.parse(String(r.attachments_json))
+        if (Array.isArray(parsed)) attachments = parsed as ComposerAttachment[]
+      } catch {
+        attachments = []
+      }
+    }
+    return {
+      draftKey: String(r.draft_key),
+      accountId: String(r.account_id),
+      to: JSON.parse(String(r.to_json || '[]')),
+      cc: JSON.parse(String(r.cc_json || '[]')),
+      bcc: JSON.parse(String(r.bcc_json || '[]')),
+      subject: String(r.subject || ''),
+      bodyHtml: String(r.body_html || ''),
+      bodyText: String(r.body_text || ''),
+      attachments,
+      quotedMessageJson: r.quoted_message_json ? String(r.quoted_message_json) : undefined,
+      updatedAt: Number(r.updated_at)
+    }
+  }
+
+  upsertComposerAutosave(draft: Omit<ComposerAutosave, 'updatedAt'> & { updatedAt?: number }): ComposerAutosave {
+    const updatedAt = draft.updatedAt ?? Date.now()
+    this.db
+      .prepare(`
+        INSERT INTO composer_autosaves (
+          draft_key, account_id, to_json, cc_json, bcc_json, subject,
+          body_html, body_text, attachments_json, quoted_message_json, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(draft_key, account_id) DO UPDATE SET
+          to_json = excluded.to_json,
+          cc_json = excluded.cc_json,
+          bcc_json = excluded.bcc_json,
+          subject = excluded.subject,
+          body_html = excluded.body_html,
+          body_text = excluded.body_text,
+          attachments_json = excluded.attachments_json,
+          quoted_message_json = excluded.quoted_message_json,
+          updated_at = excluded.updated_at
+      `)
+      .run(
+        draft.draftKey,
+        draft.accountId,
+        JSON.stringify(draft.to || []),
+        JSON.stringify(draft.cc || []),
+        JSON.stringify(draft.bcc || []),
+        draft.subject || '',
+        draft.bodyHtml || '',
+        draft.bodyText || '',
+        JSON.stringify(draft.attachments || []),
+        draft.quotedMessageJson ?? null,
+        updatedAt
+      )
+    return {
+      draftKey: draft.draftKey,
+      accountId: draft.accountId,
+      to: draft.to || [],
+      cc: draft.cc || [],
+      bcc: draft.bcc || [],
+      subject: draft.subject || '',
+      bodyHtml: draft.bodyHtml || '',
+      bodyText: draft.bodyText || '',
+      attachments: draft.attachments || [],
+      quotedMessageJson: draft.quotedMessageJson,
+      updatedAt
+    }
+  }
+
+  getComposerAutosave(draftKey: string, accountId?: string): ComposerAutosave | null {
+    const row = (
+      accountId
+        ? this.db
+            .prepare('SELECT * FROM composer_autosaves WHERE draft_key = ? AND account_id = ?')
+            .get(draftKey, accountId)
+        : this.db
+            .prepare('SELECT * FROM composer_autosaves WHERE draft_key = ? ORDER BY updated_at DESC LIMIT 1')
+            .get(draftKey)
+    ) as Record<string, unknown> | undefined
+    return row ? this.mapComposerAutosave(row) : null
+  }
+
+  listComposerAutosaves(accountIds?: string[]): ComposerAutosave[] {
+    let sql = 'SELECT * FROM composer_autosaves'
+    const params: string[] = []
+    if (accountIds && accountIds.length > 0) {
+      sql += ` WHERE account_id IN (${accountIds.map(() => '?').join(',')})`
+      params.push(...accountIds)
+    }
+    sql += ' ORDER BY updated_at DESC'
+    const rows = this.db.prepare(sql).all(...params) as Record<string, unknown>[]
+    return rows.map((r) => this.mapComposerAutosave(r))
+  }
+
+  deleteComposerAutosave(draftKey: string, accountId?: string): void {
+    this.runInTransaction(() => {
+      if (accountId) {
+        this.db
+          .prepare('DELETE FROM composer_autosaves WHERE draft_key = ? AND account_id = ?')
+          .run(draftKey, accountId)
+        this.db
+          .prepare('DELETE FROM draft_authorized_attachments WHERE draft_key = ? AND account_id = ?')
+          .run(draftKey, accountId)
+      } else {
+        this.db.prepare('DELETE FROM composer_autosaves WHERE draft_key = ?').run(draftKey)
+        this.db.prepare('DELETE FROM draft_authorized_attachments WHERE draft_key = ?').run(draftKey)
+      }
+    })
+  }
+
+  authorizeDraftAttachmentPaths(draftKey: string, accountId: string, realPaths: string[]): void {
+    const cleaned = Array.from(new Set(realPaths.filter((p) => typeof p === 'string' && p.length > 0)))
+    if (cleaned.length === 0) return
+    const now = Date.now()
+    this.runInTransaction(() => {
+      const stmt = this.db.prepare(`
+        INSERT INTO draft_authorized_attachments (draft_key, account_id, real_path, created_at)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT(draft_key, account_id, real_path) DO NOTHING
+      `)
+      for (const p of cleaned) {
+        stmt.run(draftKey, accountId, p, now)
+      }
+    })
+  }
+
+  replaceDraftAttachmentPaths(draftKey: string, accountId: string, realPaths: string[]): void {
+    const cleaned = Array.from(new Set(realPaths.filter((p) => typeof p === 'string' && p.length > 0)))
+    const now = Date.now()
+    this.runInTransaction(() => {
+      this.db
+        .prepare('DELETE FROM draft_authorized_attachments WHERE draft_key = ? AND account_id = ?')
+        .run(draftKey, accountId)
+      if (cleaned.length === 0) return
+      const stmt = this.db.prepare(`
+        INSERT INTO draft_authorized_attachments (draft_key, account_id, real_path, created_at)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT(draft_key, account_id, real_path) DO NOTHING
+      `)
+      for (const p of cleaned) {
+        stmt.run(draftKey, accountId, p, now)
+      }
+    })
+  }
+
+  listDraftAttachmentPaths(draftKey: string, accountId?: string): string[] {
+    const rows = (
+      accountId
+        ? this.db
+            .prepare(
+              'SELECT real_path FROM draft_authorized_attachments WHERE draft_key = ? AND account_id = ? ORDER BY created_at ASC'
+            )
+            .all(draftKey, accountId)
+        : this.db
+            .prepare('SELECT DISTINCT real_path FROM draft_authorized_attachments WHERE draft_key = ? ORDER BY created_at ASC')
+            .all(draftKey)
+    ) as { real_path: string }[]
+    return rows.map((r) => r.real_path)
+  }
+
+  isDraftAttachmentPathAuthorized(
+    realPath: string,
+    opts?: { draftKey?: string; accountId?: string }
+  ): boolean {
+    if (!realPath || typeof realPath !== 'string') return false
+    const where: string[] = ['real_path = ?']
+    const params: (string | number | null)[] = [realPath]
+    if (opts?.draftKey) {
+      where.push('draft_key = ?')
+      params.push(opts.draftKey)
+    }
+    if (opts?.accountId) {
+      where.push('account_id = ?')
+      params.push(opts.accountId)
+    }
+    const row = this.db
+      .prepare(`SELECT 1 AS ok FROM draft_authorized_attachments WHERE ${where.join(' AND ')} LIMIT 1`)
+      .get(...params) as { ok: number } | undefined
+    return Boolean(row?.ok)
+  }
+
+  clearDraftAttachmentPaths(draftKey: string, accountId?: string): void {
+    if (accountId) {
+      this.db
+        .prepare('DELETE FROM draft_authorized_attachments WHERE draft_key = ? AND account_id = ?')
+        .run(draftKey, accountId)
+    } else {
+      this.db.prepare('DELETE FROM draft_authorized_attachments WHERE draft_key = ?').run(draftKey)
+    }
   }
 
   // ---- Snippets ----
