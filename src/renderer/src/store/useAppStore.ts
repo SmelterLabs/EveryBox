@@ -2169,96 +2169,107 @@ export const useAppStore = create<AppState>((set, get) => ({
     const uniqueIds = Array.from(new Set(eventIds.filter(Boolean)))
     if (uniqueIds.length === 0) return
 
-    if (typeof window !== 'undefined' && !beforeUnloadCalendarHooked) {
-      beforeUnloadCalendarHooked = true
-      window.addEventListener('beforeunload', () => {
-        void useAppStore.getState().flushPendingCalendarDeletes()
-      })
-    }
-
-    const jobId = nextCalendarDeleteJobId++
-    set((s) => ({
-      pendingDeletedCalendarEventIds: Array.from(new Set([...s.pendingDeletedCalendarEventIds, ...uniqueIds]))
-    }))
-
-    const removeHiddenIds = () => {
-      const idSet = new Set(uniqueIds)
-      set((s) => ({
-        pendingDeletedCalendarEventIds: s.pendingDeletedCalendarEventIds.filter((id) => !idSet.has(id))
-      }))
-    }
-
-    const job: PendingCalendarDeleteJob = {
-      id: jobId,
-      eventIds: uniqueIds,
-      timerId: null,
-      undoId: null,
-      settled: false,
-      commit: async () => {
-        if (job.settled) return
-        job.settled = true
-        if (job.timerId !== null) {
-          window.clearTimeout(job.timerId)
-          job.timerId = null
-        }
-        if (job.undoId !== null) {
-          get().removeUndo(job.undoId)
-          job.undoId = null
-        }
-        pendingCalendarDeletes.delete(jobId)
-
-        let firstError: string | undefined
-        for (const id of uniqueIds) {
-          try {
-            const res = await window.glassmail.deleteCalendarEvent(id)
-            if (!res.ok && !firstError) {
-              firstError = res.error || 'Could not delete event'
-            }
-          } catch (err) {
-            if (!firstError) {
-              firstError = err instanceof Error ? err.message : 'Could not delete event'
-            }
-          }
-        }
-        removeHiddenIds()
-        await get().refreshTodayEvents()
-        if (onCommitted) await onCommitted()
-        if (firstError) {
-          get().showToast(firstError, undefined, 4500)
+    void (async () => {
+      if (typeof window !== 'undefined' && typeof window.glassmail?.confirmCalendarDelete === 'function') {
+        try {
+          const confirmRes = await window.glassmail.confirmCalendarDelete(uniqueIds)
+          if (!confirmRes.ok) return
+        } catch {
+          return
         }
       }
-    }
 
-    pendingCalendarDeletes.set(jobId, job)
+      if (typeof window !== 'undefined' && !beforeUnloadCalendarHooked) {
+        beforeUnloadCalendarHooked = true
+        window.addEventListener('beforeunload', () => {
+          void useAppStore.getState().flushPendingCalendarDeletes()
+        })
+      }
 
-    if (delayMs <= 0) {
-      void job.commit()
-      return
-    }
+      const jobId = nextCalendarDeleteJobId++
+      set((s) => ({
+        pendingDeletedCalendarEventIds: Array.from(new Set([...s.pendingDeletedCalendarEventIds, ...uniqueIds]))
+      }))
 
-    job.timerId = window.setTimeout(() => {
-      void job.commit()
-    }, delayMs)
+      const removeHiddenIds = () => {
+        const idSet = new Set(uniqueIds)
+        set((s) => ({
+          pendingDeletedCalendarEventIds: s.pendingDeletedCalendarEventIds.filter((id) => !idSet.has(id))
+        }))
+      }
 
-    job.undoId = get().showToast(
-      label,
-      async () => {
-        if (job.settled) return
-        job.settled = true
-        if (job.timerId !== null) {
-          window.clearTimeout(job.timerId)
-          job.timerId = null
+      const job: PendingCalendarDeleteJob = {
+        id: jobId,
+        eventIds: uniqueIds,
+        timerId: null,
+        undoId: null,
+        settled: false,
+        commit: async () => {
+          if (job.settled) return
+          job.settled = true
+          if (job.timerId !== null) {
+            window.clearTimeout(job.timerId)
+            job.timerId = null
+          }
+          if (job.undoId !== null) {
+            get().removeUndo(job.undoId)
+            job.undoId = null
+          }
+          pendingCalendarDeletes.delete(jobId)
+
+          let firstError: string | undefined
+          for (const id of uniqueIds) {
+            try {
+              const res = await window.glassmail.deleteCalendarEvent(id)
+              if (!res.ok && !firstError) {
+                firstError = res.error || 'Could not delete event'
+              }
+            } catch (err) {
+              if (!firstError) {
+                firstError = err instanceof Error ? err.message : 'Could not delete event'
+              }
+            }
+          }
+          removeHiddenIds()
+          await get().refreshTodayEvents()
+          if (onCommitted) await onCommitted()
+          if (firstError) {
+            get().showToast(firstError, undefined, 4500)
+          }
         }
-        job.undoId = null
-        pendingCalendarDeletes.delete(jobId)
-        removeHiddenIds()
-        await get().refreshTodayEvents()
-        if (onCommitted) await onCommitted()
-        get().showToast('Event restored', undefined, 2500)
-      },
-      delayMs,
-      { expiresAt: Date.now() + delayMs, selfToast: true }
-    )
+      }
+
+      pendingCalendarDeletes.set(jobId, job)
+
+      if (delayMs <= 0) {
+        void job.commit()
+        return
+      }
+
+      job.timerId = window.setTimeout(() => {
+        void job.commit()
+      }, delayMs)
+
+      job.undoId = get().showToast(
+        label,
+        async () => {
+          if (job.settled) return
+          job.settled = true
+          if (job.timerId !== null) {
+            window.clearTimeout(job.timerId)
+            job.timerId = null
+          }
+          job.undoId = null
+          pendingCalendarDeletes.delete(jobId)
+          removeHiddenIds()
+          await get().refreshTodayEvents()
+          if (onCommitted) await onCommitted()
+          get().showToast('Event restored', undefined, 2500)
+        },
+        delayMs,
+        { expiresAt: Date.now() + delayMs, selfToast: true }
+      )
+    })()
   },
   flushPendingCalendarDeletes: async () => {
     const jobs = Array.from(pendingCalendarDeletes.values())

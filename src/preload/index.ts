@@ -1,5 +1,6 @@
 import { contextBridge, ipcRenderer } from 'electron'
 import type {
+  AIStreamEvent,
   Account,
   AppSettings,
   AppUpdateApplyOptions,
@@ -7,10 +8,14 @@ import type {
   AppUpdateCheckOptions,
   AppUpdateStatus,
   AppVersionInfo,
+  AssistantHistoryTurn,
   AssistantResponse,
   AutopilotLogEntry,
   AutopilotRule,
+  AutopilotRulePreviewResult,
   CalendarEvent,
+  CalendarRsvpResult,
+  CalendarRsvpStatus,
   CalendarSyncResult,
   ComposerAttachment,
   ComposerAutosave,
@@ -86,6 +91,13 @@ const api = {
     ipcRenderer.on('habits:new-suggestion', handler)
     return () => {
       ipcRenderer.removeListener('habits:new-suggestion', handler)
+    }
+  },
+  onAIStream: (cb: (event: AIStreamEvent) => void): (() => void) => {
+    const handler = (_: Electron.IpcRendererEvent, event: AIStreamEvent) => cb(event)
+    ipcRenderer.on('ai:stream', handler)
+    return () => {
+      ipcRenderer.removeListener('ai:stream', handler)
     }
   },
 
@@ -280,14 +292,27 @@ const api = {
     title?: string
   }): Promise<CalendarEvent | null> => ipcRenderer.invoke('calendar:find-for-invite', input),
   syncCalendars: (): Promise<CalendarSyncResult> => ipcRenderer.invoke('calendar:sync'),
+  syncCalendarRange: (startAt: number, endAt: number, accountIds?: string[]): Promise<CalendarSyncResult> =>
+    ipcRenderer.invoke('calendar:sync-range', startAt, endAt, accountIds),
   createCalendarEvent: (payload: CreateCalendarEventPayload): Promise<{ ok: boolean; id?: string; error?: string }> =>
     ipcRenderer.invoke('calendar:create', payload),
   updateCalendarEvent: (payload: UpdateCalendarEventPayload): Promise<{ ok: boolean; error?: string }> =>
     ipcRenderer.invoke('calendar:update', payload),
+  respondToCalendarEvent: (eventId: string, response: CalendarRsvpStatus): Promise<CalendarRsvpResult> =>
+    ipcRenderer.invoke('calendar:respond-event', eventId, response),
+  respondToInvite: (
+    threadId: string,
+    messageId: string,
+    response: CalendarRsvpStatus
+  ): Promise<CalendarRsvpResult> => ipcRenderer.invoke('calendar:respond-invite', threadId, messageId, response),
   addInviteToCalendar: (threadId: string, messageId: string): Promise<{ ok: boolean; id?: string; error?: string }> =>
     ipcRenderer.invoke('calendar:add-invite', threadId, messageId),
+  markImplicitEventAdded: (threadId: string, eventId: string): Promise<{ ok: boolean }> =>
+    ipcRenderer.invoke('calendar:mark-implicit-added', threadId, eventId),
   removeCancelledInvite: (threadId: string, messageId: string): Promise<{ ok: boolean; error?: string }> =>
     ipcRenderer.invoke('calendar:remove-cancelled-invite', threadId, messageId),
+  confirmCalendarDelete: (eventIds: string[]): Promise<{ ok: boolean; error?: string }> =>
+    ipcRenderer.invoke('calendar:confirm-delete', eventIds),
   deleteCalendarEvent: (eventId: string): Promise<{ ok: boolean; error?: string }> =>
     ipcRenderer.invoke('calendar:delete', eventId),
   importIcsCalendar: (
@@ -321,8 +346,10 @@ const api = {
   askAssistant: (
     question: string,
     accountIds?: string[],
-    askedAbout?: { subject: string; text: string }
-  ): Promise<AssistantResponse> => ipcRenderer.invoke('ai:ask', question, accountIds, askedAbout),
+    askedAbout?: { subject: string; text: string },
+    history?: AssistantHistoryTurn[],
+    requestId?: string
+  ): Promise<AssistantResponse> => ipcRenderer.invoke('ai:ask', question, accountIds, askedAbout, history, requestId),
   summarizeThread: (threadId: string, forceRefresh?: boolean): Promise<ThreadAISummary> =>
     ipcRenderer.invoke('ai:summarize', threadId, forceRefresh),
   draftReply: (opts: {
@@ -371,8 +398,16 @@ const api = {
     accountId: string
     instruction?: string
     voiceProfileId?: string
-  }): Promise<{ ok: boolean; preDraft?: ThreadPreDraft; error?: string; providerLabel?: string }> =>
-    ipcRenderer.invoke('predrafts:generate', opts),
+    requestId?: string
+  }): Promise<{
+    ok: boolean
+    preDraft?: ThreadPreDraft
+    error?: string
+    providerLabel?: string
+    unconfigured?: boolean
+    retryable?: boolean
+    usedCloudFailover?: boolean
+  }> => ipcRenderer.invoke('predrafts:generate', opts),
   deletePreDraft: (threadId: string): Promise<{ ok: boolean }> => ipcRenderer.invoke('predrafts:delete', threadId),
   deletePreDraftsBySender: (senderEmail: string): Promise<{ ok: boolean; removed: number }> =>
     ipcRenderer.invoke('predrafts:delete-by-sender', senderEmail),
@@ -384,7 +419,15 @@ const api = {
     prompt: string
   ): Promise<{ rule: Omit<AutopilotRule, 'id' | 'runCount' | 'lastRunAt' | 'createdAt'>; usedAI: boolean }> =>
     ipcRenderer.invoke('autopilot:compile-rule', prompt),
+  previewAutopilotRule: (
+    rule: Omit<AutopilotRule, 'id' | 'runCount' | 'lastRunAt' | 'createdAt'> & { id?: string }
+  ): Promise<AutopilotRulePreviewResult> => ipcRenderer.invoke('autopilot:preview-rule', rule),
   saveAutopilotRule: (rule: AutopilotRule): Promise<AutopilotRule> => ipcRenderer.invoke('autopilot:save-rule', rule),
+  updateAutopilotRule: (
+    ruleId: string,
+    patch: Partial<Pick<AutopilotRule, 'name' | 'prompt' | 'enabled' | 'conditions' | 'actions'>>
+  ): Promise<{ ok: boolean; rule?: AutopilotRule; error?: string }> =>
+    ipcRenderer.invoke('autopilot:update-rule', ruleId, patch),
   toggleAutopilotRule: (id: string, enabled: boolean): Promise<{ ok: boolean }> =>
     ipcRenderer.invoke('autopilot:toggle-rule', id, enabled),
   deleteAutopilotRule: (id: string): Promise<{ ok: boolean }> => ipcRenderer.invoke('autopilot:delete-rule', id),
@@ -436,6 +479,12 @@ const api = {
     ipcRenderer.invoke('voices:learn', opts),
   saveVoiceProfile: (profile: VoiceProfile): Promise<{ ok: boolean }> => ipcRenderer.invoke('voices:save', profile),
   deleteVoiceProfile: (id: string): Promise<{ ok: boolean }> => ipcRenderer.invoke('voices:delete', id),
+  previewVoiceSample: (opts: {
+    voice: VoiceProfile
+    scenario?: string
+    accountName?: string
+  }): Promise<{ sample: string; providerLabel: string; error?: string }> =>
+    ipcRenderer.invoke('voices:preview-sample', opts),
 
   // Utilities & MCP
   copyText: (text: string, notifyLabel?: string): Promise<{ ok: boolean }> =>

@@ -1,16 +1,19 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
+  AlertTriangle,
   Ban,
   Check,
   ChevronDown,
   RefreshCw,
   Reply,
   Send,
+  Settings,
   SlidersHorizontal,
   Sparkles,
   X
 } from 'lucide-react'
 import { AccountBadge } from './AccountIcon'
+import { CloudFailoverBadge } from './AISetupCard'
 import {
   buildReplyComposerState,
   formatQuotedReplyHtml,
@@ -104,6 +107,8 @@ export interface AIDraftCardProps {
   settings: AppSettings | null
   preDraft: ThreadPreDraft | null
   loading: boolean
+  streamingText?: string
+  error?: { message: string; retryable?: boolean } | null
   body: string
   onBodyChange: (nextBody: string) => void
   voiceProfiles: VoiceProfile[]
@@ -113,6 +118,7 @@ export interface AIDraftCardProps {
   onOpenInComposer: () => Promise<void> | void
   onRegenerate: () => Promise<void> | void
   onDismiss: () => Promise<void> | void
+  onOpenAISettings?: () => void
   onToggleAlwaysAutoDraft: () => Promise<void> | void
   onExcludeSender: () => Promise<void> | void
 }
@@ -123,6 +129,8 @@ export const AIDraftCard: React.FC<AIDraftCardProps> = ({
   settings,
   preDraft,
   loading,
+  streamingText = '',
+  error = null,
   body,
   onBodyChange,
   voiceProfiles,
@@ -132,6 +140,7 @@ export const AIDraftCard: React.FC<AIDraftCardProps> = ({
   onOpenInComposer,
   onRegenerate,
   onDismiss,
+  onOpenAISettings,
   onToggleAlwaysAutoDraft,
   onExcludeSender
 }) => {
@@ -225,7 +234,7 @@ export const AIDraftCard: React.FC<AIDraftCardProps> = ({
     }
   }, [voiceMenuOpen, rulesMenuOpen])
 
-  if (!loading && !preDraft) return null
+  if (!loading && !preDraft && !error) return null
 
   return (
     <section
@@ -253,20 +262,30 @@ export const AIDraftCard: React.FC<AIDraftCardProps> = ({
         style={{ borderColor: 'var(--border-subtle)' }}
       >
         <div className="flex min-w-0 flex-wrap items-center gap-2">
-          <Sparkles
-            size={13}
-            className="shrink-0"
-            style={{ color: 'var(--accent-text)' }}
-            aria-hidden="true"
-          />
+          {error && !loading ? (
+            <AlertTriangle
+              size={13}
+              className="shrink-0"
+              style={{ color: 'var(--danger)' }}
+              aria-hidden="true"
+            />
+          ) : (
+            <Sparkles
+              size={13}
+              className="shrink-0"
+              style={{ color: 'var(--accent-text)' }}
+              aria-hidden="true"
+            />
+          )}
           <span className="text-[12.5px] font-semibold" style={{ color: 'var(--text-primary)' }}>
-            {loading ? 'Drafting reply…' : 'AI Draft'}
+            {loading ? 'Drafting reply…' : error ? 'AI Draft Error' : 'AI Draft'}
           </span>
-          {preDraft && !loading && (
+          {preDraft && !loading && !error && (
             <span className="text-[11.5px] font-normal" style={{ color: 'var(--text-secondary)' }}>
               · {preDraft.providerLabel}
             </span>
           )}
+          {preDraft && !loading && !error && preDraft.usedCloudFailover && <CloudFailoverBadge />}
           {isAlways && (
             <span
               className="rounded-md px-2 py-0.5 text-[11px] font-medium"
@@ -340,7 +359,7 @@ export const AIDraftCard: React.FC<AIDraftCardProps> = ({
             </div>
           )}
 
-          {preDraft && !loading && (
+          {(preDraft || error) && !loading && (
             <button
               type="button"
               onClick={() => void onDismiss()}
@@ -404,14 +423,83 @@ export const AIDraftCard: React.FC<AIDraftCardProps> = ({
       {/* Band C — Body Surface */}
       {loading ? (
         <div className="px-4 py-4" style={{ minHeight: '112px' }}>
-          <div className="space-y-2.5" aria-hidden="true">
-            <div className="h-3 w-[92%] animate-pulse rounded-md bg-[var(--bg-hover)] motion-reduce:animate-none" />
-            <div className="h-3 w-[84%] animate-pulse rounded-md bg-[var(--bg-hover)] motion-reduce:animate-none" />
-            <div className="h-3 w-[56%] animate-pulse rounded-md bg-[var(--bg-hover)] motion-reduce:animate-none" />
+          {streamingText ? (
+            <>
+              <div
+                data-testid="ai-draft-streaming-preview"
+                className="min-h-[84px] whitespace-pre-wrap rounded-lg border px-3.5 py-2.5 text-[13.5px] leading-[1.6]"
+                style={{
+                  background: 'var(--bg-main)',
+                  borderColor: 'var(--border-subtle)',
+                  color: 'var(--text-primary)'
+                }}
+              >
+                {streamingText}
+                <span
+                  className="ml-0.5 inline-block h-3.5 w-1.5 animate-pulse align-middle rounded-sm"
+                  style={{ background: 'var(--accent)' }}
+                  aria-hidden="true"
+                />
+              </div>
+              <p className="mt-2.5 text-[11.5px]" style={{ color: 'var(--text-secondary)' }}>
+                Streaming reply…
+              </p>
+            </>
+          ) : (
+            <>
+              <div className="space-y-2.5" aria-hidden="true">
+                <div className="h-3 w-[92%] animate-pulse rounded-md bg-[var(--bg-hover)] motion-reduce:animate-none" />
+                <div className="h-3 w-[84%] animate-pulse rounded-md bg-[var(--bg-hover)] motion-reduce:animate-none" />
+                <div className="h-3 w-[56%] animate-pulse rounded-md bg-[var(--bg-hover)] motion-reduce:animate-none" />
+              </div>
+              <p className="mt-4 text-[12px]" style={{ color: 'var(--text-secondary)' }}>
+                Matching your writing style and checking context…
+              </p>
+            </>
+          )}
+        </div>
+      ) : error ? (
+        <div data-testid="ai-draft-error-card" className="px-4 py-4">
+          <div
+            className="flex items-start gap-2.5 rounded-lg border p-3 text-[12.5px]"
+            style={{
+              background: 'color-mix(in srgb, var(--danger) 8%, var(--bg-main))',
+              borderColor: 'color-mix(in srgb, var(--danger) 32%, var(--border-subtle))',
+              color: 'var(--text-primary)'
+            }}
+          >
+            <AlertTriangle size={15} className="mt-0.5 shrink-0" style={{ color: 'var(--danger)' }} aria-hidden="true" />
+            <div className="min-w-0 flex-1">
+              <div className="font-semibold">Could not generate reply draft</div>
+              <p className="mt-0.5 text-[12px] leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
+                {error.message}
+              </p>
+            </div>
           </div>
-          <p className="mt-4 text-[12px]" style={{ color: 'var(--text-secondary)' }}>
-            Matching your writing style and checking context…
-          </p>
+          <div className="mt-3 flex flex-wrap items-center gap-2">
+            {error.retryable !== false && (
+              <button
+                type="button"
+                onClick={() => void onRegenerate()}
+                className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-[12px] font-semibold text-white transition hover:opacity-90"
+                style={{ background: 'var(--accent-btn)' }}
+              >
+                <RefreshCw size={12} aria-hidden="true" />
+                <span>Retry</span>
+              </button>
+            )}
+            {onOpenAISettings && (
+              <button
+                type="button"
+                onClick={onOpenAISettings}
+                className="inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-[12px] font-medium transition hover:bg-[var(--bg-hover)]"
+                style={{ borderColor: 'var(--border-strong)', color: 'var(--text-primary)' }}
+              >
+                <Settings size={12} aria-hidden="true" />
+                <span>Open AI Settings</span>
+              </button>
+            )}
+          </div>
         </div>
       ) : preDraft ? (
         <>

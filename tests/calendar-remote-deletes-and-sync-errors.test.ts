@@ -301,6 +301,7 @@ describe('Desktop CalDAV metadata, remote-first deletes, and recurring series cl
       calendarName: 'Work',
       remoteId: 'cancel-uid',
       title: 'Cancelled Sync',
+      organizer: { name: 'Org', email: 'org@example.com' },
       startAt: startMs,
       endAt: startMs + 3600_000,
       allDay: false,
@@ -346,6 +347,7 @@ describe('Desktop CalDAV metadata, remote-first deletes, and recurring series cl
       hasAttachments: false,
       attachments: [],
       trackersBlocked: 0,
+      senderVerified: true,
       calendarInvite: inv
     }
     db.upsertMessageAndThread(msg, 'thread-cancel')

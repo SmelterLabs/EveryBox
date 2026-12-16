@@ -1,5 +1,5 @@
 import React, { useState } from 'react'
-import { Loader2, Sparkles } from 'lucide-react'
+import { AlertTriangle, Cloud, Loader2, Settings, Sparkles } from 'lucide-react'
 import { useAppStore } from '../store/useAppStore'
 import type { AISettings } from '../../../shared/types'
 
@@ -10,6 +10,71 @@ export function isRendererAIUnconfigured(ai?: AISettings | null): boolean {
     return true
   }
   return false
+}
+
+export function isAgentCliWithoutBackground(ai?: AISettings | null): boolean {
+  if (!ai) return false
+  return (
+    (ai.provider === 'codex-cli' || ai.provider === 'antigravity-cli') &&
+    !ai.backgroundProvider
+  )
+}
+
+export function getAgentCliDisplayName(ai?: AISettings | null): string {
+  return ai?.provider === 'codex-cli' ? 'Codex CLI' : 'Antigravity CLI'
+}
+
+export const CloudFailoverBadge: React.FC<{ className?: string }> = ({ className = '' }) => (
+  <span
+    data-testid="cloud-failover-badge"
+    title="Processed by your configured cloud fallback because local AI was unavailable."
+    className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10.5px] font-medium ${className}`}
+    style={{
+      background: 'color-mix(in srgb, #f5b841 12%, var(--bg-elevated))',
+      borderColor: 'color-mix(in srgb, #f5b841 36%, var(--border-subtle))',
+      color: 'var(--text-secondary)'
+    }}
+  >
+    <Cloud size={10} style={{ color: '#e5a424' }} aria-hidden="true" />
+    <span>Cloud failover</span>
+  </span>
+)
+
+export const AgentCliStatusBanner: React.FC<{ ai?: AISettings | null; className?: string }> = ({
+  ai,
+  className = ''
+}) => {
+  const openSettings = useAppStore((s) => s.openSettings)
+  if (!isAgentCliWithoutBackground(ai)) return null
+  const cliName = getAgentCliDisplayName(ai)
+  return (
+    <div
+      role="status"
+      data-testid="agent-cli-status-banner"
+      className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3 py-2 text-[11.5px] ${className}`}
+      style={{
+        background: 'color-mix(in srgb, #f5b841 10%, var(--bg-elevated))',
+        borderColor: 'color-mix(in srgb, #f5b841 36%, var(--border-subtle))',
+        color: 'var(--text-secondary)'
+      }}
+    >
+      <span className="inline-flex min-w-0 items-center gap-2">
+        <AlertTriangle size={13} className="shrink-0" style={{ color: '#e5a424' }} aria-hidden="true" />
+        <span className="truncate">
+          {cliName} runs on demand only — background AI is paused until you pick a background provider.
+        </span>
+      </span>
+      <button
+        type="button"
+        onClick={() => openSettings('ai')}
+        className="inline-flex shrink-0 items-center gap-1 font-medium hover:underline"
+        style={{ color: 'var(--accent-text)' }}
+      >
+        <Settings size={11} aria-hidden="true" />
+        <span>Open AI Settings</span>
+      </button>
+    </div>
+  )
 }
 
 interface AISetupCardProps {
