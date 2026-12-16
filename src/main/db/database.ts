@@ -4386,6 +4386,13 @@ export class GlassmailDB {
     this.db.prepare(`UPDATE remote_mutation_outbox SET ${sets.join(', ')} WHERE id = ?`).run(...params)
   }
 
+  claimRemoteMutationForExecution(id: string): boolean {
+    const info = this.db
+      .prepare("UPDATE remote_mutation_outbox SET status = 'executing', updated_at = ? WHERE id = ? AND status = 'pending'")
+      .run(Date.now(), id)
+    return Number(info.changes || 0) > 0
+  }
+
   deleteRemoteMutation(id: string): void {
     this.db.prepare('DELETE FROM remote_mutation_outbox WHERE id = ?').run(id)
   }
@@ -6163,12 +6170,18 @@ export class GlassmailDB {
    * Removes specific messages locally from SQLite only (never deletes from the remote server).
    * Used when filtering Outlook "Other" items out of EveryBox's Inbox.
    */
-  removeLocalMessagesByRemoteIds(accountId: string, remoteIds: string[]): void {
+  removeLocalMessagesByRemoteIds(accountId: string, remoteIds: string[], folderRole?: Folder['role']): void {
     if (remoteIds.length === 0) return
     const ph = remoteIds.map(() => '?').join(',')
-    const rows = this.db
-      .prepare(`SELECT id, thread_id FROM messages WHERE account_id = ? AND remote_id IN (${ph})`)
-      .all(accountId, ...remoteIds) as { id: string; thread_id: string }[]
+    const rows = (
+      folderRole
+        ? this.db
+            .prepare(`SELECT id, thread_id FROM messages WHERE account_id = ? AND folder_role = ? AND remote_id IN (${ph})`)
+            .all(accountId, folderRole, ...remoteIds)
+        : this.db
+            .prepare(`SELECT id, thread_id FROM messages WHERE account_id = ? AND remote_id IN (${ph})`)
+            .all(accountId, ...remoteIds)
+    ) as { id: string; thread_id: string }[]
     if (rows.length === 0) return
     const msgIds = rows.map((r) => r.id)
     const threadIds = Array.from(new Set(rows.map((r) => r.thread_id)))

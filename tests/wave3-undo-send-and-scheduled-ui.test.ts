@@ -20,6 +20,7 @@ describe('Step 4 Undo Send safety, failed-send recovery, legacy cleanup & Schedu
   let listFailedMutationsMock: ReturnType<typeof vi.fn>
   let retryRemoteMutationMock: ReturnType<typeof vi.fn>
   let dismissRemoteMutationMock: ReturnType<typeof vi.fn>
+  let deleteComposerAutosaveMock: ReturnType<typeof vi.fn>
   let root: Root | null = null
   let container: HTMLDivElement | null = null
 
@@ -32,6 +33,7 @@ describe('Step 4 Undo Send safety, failed-send recovery, legacy cleanup & Schedu
     listFailedMutationsMock = vi.fn().mockResolvedValue([])
     retryRemoteMutationMock = vi.fn().mockResolvedValue({ ok: true })
     dismissRemoteMutationMock = vi.fn().mockResolvedValue({ ok: true })
+    deleteComposerAutosaveMock = vi.fn().mockResolvedValue({ ok: true })
 
     ;(window as unknown as { glassmail: Record<string, unknown> }).glassmail = {
       sendEmail: sendEmailMock,
@@ -41,6 +43,7 @@ describe('Step 4 Undo Send safety, failed-send recovery, legacy cleanup & Schedu
       listFailedRemoteMutations: listFailedMutationsMock,
       retryRemoteMutation: retryRemoteMutationMock,
       dismissRemoteMutation: dismissRemoteMutationMock,
+      deleteComposerAutosave: deleteComposerAutosaveMock,
       listAccounts: vi.fn().mockResolvedValue([]),
       listWorkspaces: vi.fn().mockResolvedValue([]),
       listFolders: vi.fn().mockResolvedValue([]),
@@ -240,5 +243,34 @@ describe('Step 4 Undo Send safety, failed-send recovery, legacy cleanup & Schedu
 
     await useAppStore.getState().dismissFailedRemoteMutation('mut-1')
     expect(dismissRemoteMutationMock).toHaveBeenCalledWith('mut-1')
+  })
+
+  it('keeps autosave (and its restored attachment authorization) intact until sendEmail succeeds', async () => {
+    const callOrder: string[] = []
+    sendEmailMock.mockImplementationOnce(async () => {
+      callOrder.push('sendEmail')
+      return { ok: true }
+    })
+    deleteComposerAutosaveMock.mockImplementationOnce(async () => {
+      callOrder.push('deleteComposerAutosave')
+      return { ok: true }
+    })
+
+    useAppStore.getState().queueSendWithUndo(
+      {
+        accountId: 'acc-1',
+        to: ['alice@example.org'],
+        subject: 'Restored draft with attachment',
+        bodyHtml: '<p>Attached</p>',
+        bodyText: 'Attached',
+        attachments: [{ id: 'a1', filename: 'file.pdf', mimeType: 'application/pdf', size: 100, localPath: '/tmp/file.pdf' }]
+      },
+      { mode: 'new', accountId: 'acc-1', to: 'alice@example.org', subject: 'Restored draft with attachment', body: 'Attached' },
+      0,
+      'new'
+    )
+
+    await vi.waitFor(() => expect(deleteComposerAutosaveMock).toHaveBeenCalledWith('new'))
+    expect(callOrder).toEqual(['sendEmail', 'deleteComposerAutosave'])
   })
 })

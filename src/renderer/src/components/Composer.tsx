@@ -911,7 +911,7 @@ export const Composer: React.FC = () => {
     const mergedTo = mergeRecipients(toChips, toInput)
     const mergedCc = mergeRecipients(ccChips, ccInput)
     const mergedBcc = mergeRecipients(bccChips, bccInput)
-    clearAutosave(autosaveKey)
+    const flushedAutosaveKey = autosaveKey
     void window.glassmail
       .saveDraft({
         accountId: activeAccount?.id || accountId,
@@ -928,7 +928,10 @@ export const Composer: React.FC = () => {
         attachments
       })
       .then((res) => {
-        if (res.ok) void refreshAll()
+        if (res.ok) {
+          clearAutosave(flushedAutosaveKey)
+          void refreshAll()
+        }
       })
     return { saved: true }
   }
@@ -1106,9 +1109,8 @@ export const Composer: React.FC = () => {
     }
     const draftRestore = makeDraftRestore()
     const secs = settings?.undoSendSeconds ?? 5
-    clearAutosave(autosaveKey)
     closeComposer()
-    queueSendWithUndo(payload, draftRestore, secs)
+    queueSendWithUndo(payload, draftRestore, secs, autosaveKey)
   }
 
   const sendShortcut = getEffectiveShortcut('send', settings?.shortcuts)

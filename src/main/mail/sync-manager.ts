@@ -789,7 +789,7 @@ export class SyncManager {
       if (payload.draftThreadId) {
         this.db.deleteThreadsPermanently([payload.draftThreadId])
       } else if (draftRemoteId) {
-        this.db.removeLocalMessagesByRemoteIds(account.id, [draftRemoteId])
+        this.db.removeLocalMessagesByRemoteIds(account.id, [draftRemoteId], 'drafts')
       }
       if (payload.threadId) {
         this.db.deletePreDraft(payload.threadId)
@@ -1029,9 +1029,12 @@ export class SyncManager {
         continue
       }
       try {
-        // Mark executing before the remote call so concurrent Undo/follow-up enqueues do not cancel
-        // or reuse this row's snapshot while the server call is already in flight.
-        this.db.updateRemoteMutation(item.id, { status: 'executing' })
+        // Atomically claim the row before executing; if a concurrent Undo/supersede already deleted
+        // or updated this row while an earlier row in the same drain was running, skip it.
+        const claimed = this.db.claimRemoteMutationForExecution
+          ? this.db.claimRemoteMutationForExecution(item.id)
+          : (this.db.updateRemoteMutation(item.id, { status: 'executing' }), true)
+        if (!claimed) continue
         await this.executeRemoteMutationItem(account, item)
         this.db.deleteRemoteMutation(item.id)
         processed++

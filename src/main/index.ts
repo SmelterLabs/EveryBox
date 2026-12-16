@@ -1385,7 +1385,7 @@ function registerIpc(): void {
       db.deleteThreadsPermanently([prevDraftThreadId])
       db.clearDraftAttachmentPaths(`draft:${prevDraftThreadId}`, acc.id)
     } else if (prevDraftRemoteId && prevDraftRemoteId !== draftRemoteId) {
-      db.removeLocalMessagesByRemoteIds(acc.id, [prevDraftRemoteId])
+      db.removeLocalMessagesByRemoteIds(acc.id, [prevDraftRemoteId], 'drafts')
     }
 
     const now = Date.now()

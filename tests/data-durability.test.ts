@@ -186,6 +186,43 @@ describe('Step 1 data durability & draft protection', () => {
       expect(db.getThreadDetail(`${account.id}|remote-draft-live`)).not.toBeNull()
       expect(db.getThreadDetail(`${account.id}|remote-draft-stale`)).toBeNull()
     })
+
+    it('preserves a same-UID Inbox message when removing an old IMAP draft row by remoteId', () => {
+      const account = makeAccount({ id: 'acc-imap-uid42', provider: 'imap', imapHost: 'mail.example.com' })
+      db.upsertAccount(account)
+
+      const inboxThreadId = `${account.id}|inbox-42`
+      const draftThreadId = `${account.id}|draft-42`
+      db.upsertMessageAndThread(
+        makeMessage(account.id, {
+          id: `${account.id}|imap-inbox-42`,
+          threadId: inboxThreadId,
+          remoteId: '42',
+          subject: 'Important Inbox Email',
+          folderRole: 'inbox',
+          folderName: 'INBOX'
+        }),
+        'inbox-42'
+      )
+      db.upsertMessageAndThread(
+        makeMessage(account.id, {
+          id: `${account.id}|imap-draft-42`,
+          threadId: draftThreadId,
+          remoteId: '42',
+          subject: 'Old Draft Copy',
+          isDraft: true,
+          folderRole: 'drafts',
+          folderName: 'Drafts'
+        }),
+        'draft-42'
+      )
+
+      db.removeLocalMessagesByRemoteIds(account.id, ['42'], 'drafts')
+
+      expect(db.getThreadDetail(draftThreadId)).toBeNull()
+      expect(db.getThreadDetail(inboxThreadId)).not.toBeNull()
+      expect(db.getThreadDetail(inboxThreadId)?.messages[0].subject).toBe('Important Inbox Email')
+    })
   })
 
   describe('2. Persistent remote_mutation_outbox', () => {
@@ -575,6 +612,89 @@ describe('Step 1 data durability & draft protection', () => {
       } finally {
         ;(reopened as unknown as { db: { close(): void } }).db.close()
       }
+    })
+
+    it('skips a pending outbox row that Undo cancelled while an earlier row in the same drain was executing', async () => {
+      const imapAcc = makeAccount({
+        id: 'acc-imap-batch-undo',
+        provider: 'imap',
+        email: 'batch@example.com',
+        imapHost: 'mail.example.com'
+      })
+      db.upsertAccount(imapAcc)
+
+      const threadA = `${imapAcc.id}|t-a`
+      const threadB = `${imapAcc.id}|t-b`
+      db.upsertMessageAndThread(
+        makeMessage(imapAcc.id, {
+          id: 'm-a',
+          remoteId: '101',
+          messageIdHeader: '<a-101@example.org>',
+          threadId: threadA,
+          folderRole: 'inbox',
+          folderName: 'INBOX'
+        }),
+        't-a'
+      )
+      db.upsertMessageAndThread(
+        makeMessage(imapAcc.id, {
+          id: 'm-b',
+          remoteId: '102',
+          messageIdHeader: '<b-102@example.org>',
+          threadId: threadB,
+          folderRole: 'inbox',
+          folderName: 'INBOX'
+        }),
+        't-b'
+      )
+
+      let resolveA!: (m: Map<number, number>) => void
+      const aStarted = new Promise<void>((resolve) => {
+        mocks.mutateImapMessages.mockImplementationOnce(
+          () =>
+            new Promise<Map<number, number>>((res) => {
+              resolveA = res
+              resolve()
+            })
+        )
+      })
+      mocks.mutateImapMessages.mockResolvedValue(new Map())
+
+      const snapA = {
+        threadId: threadA,
+        accountId: imapAcc.id,
+        folderRole: 'inbox' as const,
+        folderName: 'INBOX',
+        messageRemoteIds: ['101'],
+        messageFolders: [{ id: 'm-a', remoteId: '101', messageIdHeader: '<a-101@example.org>', folderRole: 'inbox' as const, folderName: 'INBOX' }]
+      }
+      const snapB = {
+        threadId: threadB,
+        accountId: imapAcc.id,
+        folderRole: 'inbox' as const,
+        folderName: 'INBOX',
+        messageRemoteIds: ['102'],
+        messageFolders: [{ id: 'm-b', remoteId: '102', messageIdHeader: '<b-102@example.org>', folderRole: 'inbox' as const, folderName: 'INBOX' }]
+      }
+
+      db.moveThreads([threadA, threadB], 'archive')
+      const batchArchive = syncManager.syncThreadMutationToRemote([threadA, threadB], 'archive', 'archive', [snapA, snapB])
+
+      await aStarted
+
+      // While A is executing and B is still pending in the same drain loop, Undo cancels B as a no-op
+      db.moveThreads([threadB], 'inbox')
+      const undoB = syncManager.syncThreadMutationToRemote([threadB], 'move', 'inbox', [
+        { ...snapB, folderRole: 'archive', folderName: 'Archive' }
+      ])
+
+      resolveA(new Map([[101, 201]]))
+      await Promise.all([batchArchive, undoB])
+
+      // Only A was archived on the server; cancelled B was NEVER executed
+      expect(mocks.mutateImapMessages).toHaveBeenCalledTimes(1)
+      expect(mocks.mutateImapMessages.mock.calls[0][2].uids).toEqual([101])
+      expect(db.listRemoteMutations({ accountIds: [imapAcc.id], status: 'all' })).toHaveLength(0)
     })
 
     it('classifies common provider error kinds accurately', () => {

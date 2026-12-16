@@ -345,7 +345,8 @@ interface AppState {
   queueSendWithUndo: (
     payload: SendEmailPayload,
     draftRestore: Partial<ComposerState>,
-    delaySeconds: number
+    delaySeconds: number,
+    autosaveKey?: string
   ) => void
   flushPendingUndoSends: () => Promise<void>
   retryFailedRemoteMutation: (id?: string) => Promise<void>
@@ -2031,7 +2032,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     set({ toast: null })
   },
 
-  queueSendWithUndo: (payload, draftRestore, delaySeconds) => {
+  queueSendWithUndo: (payload, draftRestore, delaySeconds, autosaveKey) => {
     const ms = Math.max(0, delaySeconds) * 1000
     const jobId = nextUndoSendJobId++
 
@@ -2062,6 +2063,9 @@ export const useAppStore = create<AppState>((set, get) => ({
 
         const res = await window.glassmail.sendEmail(payload)
         if (res.ok) {
+          if (autosaveKey) {
+            void window.glassmail.deleteComposerAutosave?.(autosaveKey).catch(() => undefined)
+          }
           await get().refreshAll()
           get().showToast('Message sent', undefined, 3000)
           return
