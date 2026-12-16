@@ -56,7 +56,7 @@ For a local OpenAI-compatible server (llama.cpp, vLLM), click **Detect** or ente
 
 ## Updates & Version
 Open **Settings › Updates** to see your running version and manage updates:
-- **Version display:** Tagged releases show as `EveryBox vX.Y.Z`. Builds running ahead of the latest tagged release show as `EveryBox vX.Y.Z+N · <short-sha>`. Connected services (such as the Mobile Companion Bridge) are shown separately.
+- **Version display:** Always visible on the main screen (top bar in EveryBox and Gmail layouts; bottom-right status bar in Classic Outlook) and in **Settings › Updates**. Tagged releases show as `EveryBox vX.Y.Z`; builds running ahead of the latest tagged release show as `EveryBox vX.Y.Z+N · <short-sha>`. Clicking the version badge opens **Settings › Updates**. Connected services (such as the Mobile Companion Bridge) are shown separately.
 - **Update channels:**
   - **Stable (default):** Tracks tested GitHub Releases with ready-to-run Windows installers. Recommended for everyday use.
   - **Main:** Tracks the latest commits on `main` for contributors running EveryBox from a local git checkout.
