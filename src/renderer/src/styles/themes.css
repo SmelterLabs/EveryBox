@@ -225,7 +225,7 @@ textarea:focus-visible,
 .composer-editor {
   color: var(--text-primary);
   font-size: 14.5px;
-  line-height: 1.68;
+  line-height: 1.65;
   word-break: break-word;
   outline: none;
 }
@@ -237,23 +237,67 @@ textarea:focus-visible,
 }
 
 .composer-editor p {
-  margin: 0 0 0.65em;
+  margin: 0 0 0.7em;
 }
 
 .composer-editor p:last-child {
   margin-bottom: 0;
 }
 
+.composer-editor div {
+  min-height: 1.5em;
+}
+
+.composer-editor > div + div {
+  margin-top: 0.25em;
+}
+
+.composer-editor h1,
+.composer-editor h2,
+.composer-editor h3,
+.composer-editor h4,
+.composer-editor h5,
+.composer-editor h6 {
+  font-weight: 600;
+  line-height: 1.35;
+  margin: 0.75em 0 0.35em;
+}
+
+.composer-editor h1 {
+  font-size: 1.35em;
+}
+
+.composer-editor h2 {
+  font-size: 1.2em;
+}
+
+.composer-editor h3 {
+  font-size: 1.08em;
+}
+
 .composer-editor ul {
   list-style-type: disc;
-  padding-left: 1.5em;
-  margin: 0.4em 0 0.7em;
+  padding-left: 1.6em;
+  margin: 0.45em 0 0.75em;
+}
+
+.composer-editor ul ul {
+  list-style-type: circle;
+  margin: 0.2em 0;
 }
 
 .composer-editor ol {
   list-style-type: decimal;
-  padding-left: 1.5em;
-  margin: 0.4em 0 0.7em;
+  padding-left: 1.6em;
+  margin: 0.45em 0 0.75em;
+}
+
+.composer-editor li {
+  margin: 0.2em 0;
+}
+
+.composer-editor li > p {
+  margin: 0;
 }
 
 .composer-editor a {
@@ -263,10 +307,64 @@ textarea:focus-visible,
 }
 
 .composer-editor blockquote {
-  margin: 0.6em 0;
-  padding-left: 0.9em;
-  border-left: 2px solid var(--border-strong);
+  margin: 0.65em 0;
+  padding: 0.15em 0 0.15em 0.95em;
+  border-left: 3px solid var(--border-strong);
   color: var(--text-secondary);
+}
+
+.composer-editor pre {
+  margin: 0.6em 0;
+  padding: 0.65em 0.85em;
+  border-radius: 6px;
+  background: var(--bg-elevated);
+  overflow-x: auto;
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 0.9em;
+}
+
+.composer-editor code {
+  padding: 0.1em 0.35em;
+  border-radius: 4px;
+  background: var(--bg-elevated);
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 0.9em;
+}
+
+.composer-editor pre code {
+  padding: 0;
+  background: transparent;
+}
+
+.composer-editor table {
+  border-collapse: collapse;
+  margin: 0.65em 0;
+  max-width: 100%;
+}
+
+.composer-editor td,
+.composer-editor th {
+  border: 1px solid var(--border-subtle);
+  padding: 0.35em 0.6em;
+  text-align: left;
+  vertical-align: top;
+}
+
+.composer-editor th {
+  font-weight: 600;
+  background: var(--bg-elevated);
+}
+
+.composer-editor hr {
+  border: 0;
+  border-top: 1px solid var(--border-strong);
+  margin: 0.85em 0;
+}
+
+.composer-editor img {
+  max-width: 100%;
+  height: auto;
+  border-radius: 4px;
 }
 
 .app-drag {

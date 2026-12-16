@@ -36,7 +36,7 @@ import { usePaneZoom } from '../hooks/usePaneZoom'
 import { EmailHtmlBody, type EmailBodyContextMenuInfo } from './EmailHtmlBody'
 import { ContextMenu, type ContextMenuItem, type ContextMenuState } from './ContextMenu'
 import { AccountBadge } from './AccountIcon'
-import { AIDraftCard } from './AIDraftCard'
+import { AIDraftCard, buildAIDraftSendPayload } from './AIDraftCard'
 import { AISetupCard } from './AISetupCard'
 import { AttachmentBar } from './AttachmentBar'
 import { buildReplyComposerState } from '../utils/replyHelper'
@@ -780,47 +780,23 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
               }}
               onSend={async () => {
                 if (!activePreDraft || !editablePreDraftBody.trim()) return
-                const baseState = buildReplyComposerState(selectedThread, 'reply', latestMsg, {
-                  outlookPrefixes: settings?.uiTheme === 'outlook-classic'
+                const account = accounts.find((a) => a.id === selectedThread.accountId)
+                const { payload, composerFallback } = buildAIDraftSendPayload({
+                  thread: selectedThread,
+                  latestMsg,
+                  bodyText: editablePreDraftBody,
+                  fallbackSubject: activePreDraft.subject,
+                  account,
+                  settings
                 })
-                const toAddr = (baseState.to || latestMsg?.from.email || '').trim()
-                if (!toAddr) {
-                  openComposer({ ...baseState, body: editablePreDraftBody })
+                if (!payload) {
+                  openComposer(composerFallback)
                   return
                 }
-                const escapeHtml = (text: string): string =>
-                  text
-                    .replace(/&/g, '&amp;')
-                    .replace(/</g, '&lt;')
-                    .replace(/>/g, '&gt;')
-                    .replace(/"/g, '&quot;')
-                    .replace(/'/g, '&#39;')
-                const bodyText = editablePreDraftBody
-                const bodyHtml = bodyText
-                  .split('\n')
-                  .map((line) => (line.trim() ? `<p>${escapeHtml(line)}</p>` : '<br/>'))
-                  .join('')
                 setLocalPreDraft(null)
                 await window.glassmail.deletePreDraft(selectedThread.id)
                 await refreshAll()
-                queueSendWithUndo(
-                  {
-                    accountId: selectedThread.accountId,
-                    to: toAddr.split(',').map((s) => s.trim()).filter(Boolean),
-                    cc: [],
-                    bcc: [],
-                    subject: baseState.subject || activePreDraft.subject,
-                    bodyHtml,
-                    bodyText,
-                    replyToMessageId: latestMsg?.messageIdHeader,
-                    threadId: selectedThread.id
-                  },
-                  {
-                    ...baseState,
-                    body: editablePreDraftBody
-                  },
-                  settings?.undoSendSeconds ?? 5
-                )
+                queueSendWithUndo(payload, composerFallback, settings?.undoSendSeconds ?? 5)
               }}
               onOpenInComposer={async () => {
                 if (!activePreDraft) return

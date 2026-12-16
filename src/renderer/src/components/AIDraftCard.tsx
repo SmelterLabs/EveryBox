@@ -11,16 +11,92 @@ import {
   X
 } from 'lucide-react'
 import { AccountBadge } from './AccountIcon'
-import { buildReplyComposerState } from '../utils/replyHelper'
+import {
+  buildReplyComposerState,
+  formatQuotedReplyHtml,
+  formatQuotedReplyText
+} from '../utils/replyHelper'
+import { sanitizeEmailHtml } from '../utils/sanitizeHtml'
+import {
+  composeOutgoingEmail,
+  isAccountSignatureEnabled,
+  plainTextToRichHtml
+} from '../utils/composerHtml'
 import { formatComboForDisplay, getEffectiveShortcut, matchesCombo } from '../utils/shortcuts'
 import { stripHiddenCharacters } from '../../../../packages/shared/src/classifier'
+import type { ComposerState } from '../store/useAppStore'
 import type {
+  Account,
   AppSettings,
   Message,
+  SendEmailPayload,
   ThreadDetail,
   ThreadPreDraft,
   VoiceProfile
 } from '../../../shared/types'
+
+export function buildAIDraftSendPayload(params: {
+  thread: ThreadDetail
+  latestMsg?: Message
+  bodyText: string
+  fallbackSubject?: string
+  account?: Pick<Account, 'id' | 'signatureHtml'>
+  settings: AppSettings | null
+}): {
+  payload: SendEmailPayload | null
+  composerFallback: Partial<ComposerState>
+} {
+  const { thread, latestMsg, bodyText, fallbackSubject, account, settings } = params
+  const baseState = buildReplyComposerState(thread, 'reply', latestMsg, {
+    outlookPrefixes: settings?.uiTheme === 'outlook-classic'
+  })
+  const subject = baseState.subject || fallbackSubject || thread.subject
+  const composerFallback: Partial<ComposerState> = {
+    ...baseState,
+    subject,
+    body: bodyText
+  }
+
+  const toAddr = (baseState.to || latestMsg?.from.email || '').trim()
+  const recipients = toAddr
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean)
+  if (recipients.length === 0) {
+    return { payload: null, composerFallback }
+  }
+
+  const richBodyHtml = plainTextToRichHtml(bodyText)
+  const quotedHtml = baseState.quotedMessage
+    ? sanitizeEmailHtml(formatQuotedReplyHtml(baseState.quotedMessage)).html
+    : ''
+  const quotedText = baseState.quotedMessage ? formatQuotedReplyText(baseState.quotedMessage) : ''
+
+  const composed = composeOutgoingEmail({
+    bodyHtml: richBodyHtml,
+    bodyText,
+    signatureHtml: account?.signatureHtml,
+    signatureEnabled: isAccountSignatureEnabled(account, settings),
+    quotedHtml,
+    quotedText,
+    includeQuoted: true
+  })
+
+  return {
+    payload: {
+      accountId: thread.accountId,
+      to: recipients,
+      cc: [],
+      bcc: [],
+      subject,
+      bodyHtml: composed.bodyHtml,
+      bodyText: composed.bodyText,
+      replyToMessageId: latestMsg?.messageIdHeader,
+      threadId: thread.id
+    },
+    composerFallback
+  }
+}
 
 export interface AIDraftCardProps {
   thread: ThreadDetail
