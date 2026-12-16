@@ -38,13 +38,17 @@ import { DECISION_SECRET_KEYS, readDecisionApiKeys, testDecisionProvider } from 
 import { TriageWorker } from './ai/triage-worker'
 import { askInboxAssistant } from './ai/assistant'
 import { summarizeThread } from './ai/summarizer'
-import { draftVoiceMatchedReply, learnVoiceProfile } from './ai/writer'
+import { draftVoiceMatchedReply, learnVoiceProfile, previewVoiceSample } from './ai/writer'
 import {
   checkDueReminders,
+  clearProcessedRuleCache,
   compileNaturalLanguageRule,
   getWaitingOnYouItems,
+  previewAutopilotRule,
   resetPreDraftRetryState,
-  runAutopilotPass
+  runAutopilotPass,
+  undoAutopilotLog,
+  updateAutopilotRule
 } from './ai/autopilot'
 import { acceptHabitSuggestion, dismissHabitSuggestion, recordUserHabitAction } from './ai/habits'
 import { parseNaturalLanguageSearch } from './ai/nl-search'
@@ -1921,13 +1925,30 @@ function registerIpc(): void {
   // ---- Autopilot Rules & Logs ----
   ipcMain.handle('autopilot:list-rules', () => db.listAutopilotRules())
   ipcMain.handle('autopilot:compile-rule', (_, prompt: string) => compileNaturalLanguageRule(prompt, db, secrets))
+  ipcMain.handle('autopilot:preview-rule', (_, raw: unknown) => {
+    const rule = parseAutopilotRule(raw)
+    return previewAutopilotRule(rule, db, secrets)
+  })
   ipcMain.handle('autopilot:save-rule', (_, raw: unknown) => {
     const rule = parseAutopilotRule(raw)
     const saved: AutopilotRule = { ...rule, id: rule.id || randomUUID(), createdAt: rule.createdAt || Date.now() }
     db.upsertAutopilotRule(saved)
+    clearProcessedRuleCache(saved.id)
     broadcastDataUpdated()
     return saved
   })
+  ipcMain.handle(
+    'autopilot:update-rule',
+    (
+      _,
+      ruleId: string,
+      patch: Partial<Pick<AutopilotRule, 'name' | 'prompt' | 'enabled' | 'conditions' | 'actions'>>
+    ) => {
+      const res = updateAutopilotRule(ruleId, patch, db)
+      if (res.ok) broadcastDataUpdated()
+      return res
+    }
+  )
   ipcMain.handle('autopilot:toggle-rule', (_, id: string, enabled: boolean) => {
     db.toggleAutopilotRule(id, enabled)
     broadcastDataUpdated()
@@ -1947,75 +1968,9 @@ function registerIpc(): void {
     logId: string,
     opts?: { pauseRule?: boolean; fallbackThreadId?: string; fallbackUndoAction?: string }
   ): Promise<{ ok: boolean; error?: string }> => {
-    const log = db.getAutopilotLog(logId)
-    if (!log) {
-      if (opts?.fallbackThreadId && opts?.fallbackUndoAction) {
-        if (opts.fallbackUndoAction === 'restoreInbox') {
-          db.moveThreads([opts.fallbackThreadId], 'inbox', 'Inbox')
-        } else if (opts.fallbackUndoAction === 'markUnread') {
-          db.setThreadRead([opts.fallbackThreadId], false)
-        } else if (opts.fallbackUndoAction === 'unstar') {
-          db.setThreadStarred([opts.fallbackThreadId], false)
-        }
-        broadcastDataUpdated()
-        return { ok: true }
-      }
-      return { ok: false, error: 'Autopilot log entry not found' }
-    }
-
-    if (log.undoneAt) {
-      return { ok: true }
-    }
-
-    const threadId = log.threadId || opts?.fallbackThreadId
-    const inferredUndoAction =
-      log.undoAction ||
-      opts?.fallbackUndoAction ||
-      (log.actionType === 'archive' || log.actionType === 'trash' || log.actionType === 'moveToFolder'
-        ? 'restoreInbox'
-        : log.actionType === 'markRead'
-          ? 'markUnread'
-          : log.actionType === 'star'
-            ? 'unstar'
-            : null)
-
-    if (threadId) {
-      if (inferredUndoAction === 'restoreInbox') {
-        const detail = db.getThreadDetail(threadId)
-        const snapshots = detail
-          ? [
-              {
-                threadId: detail.id,
-                accountId: detail.accountId,
-                folderRole: detail.folderRole,
-                folderName: detail.folderName,
-                messageRemoteIds: detail.messages.map((m) => m.remoteId),
-                messageFolders: detail.messages.map((m) => ({
-                  id: m.id,
-                  remoteId: m.remoteId,
-                  folderRole: m.folderRole,
-                  folderName: m.folderName
-                }))
-              }
-            ]
-          : undefined
-        db.moveThreads([threadId], 'inbox', 'Inbox')
-        void syncManager.syncThreadMutationToRemote([threadId], 'move', 'inbox', snapshots, 'Inbox')
-      } else if (inferredUndoAction === 'markUnread') {
-        db.setThreadRead([threadId], false)
-        void syncManager.syncThreadMutationToRemote([threadId], 'unread')
-      } else if (inferredUndoAction === 'unstar') {
-        db.setThreadStarred([threadId], false)
-        void syncManager.syncThreadMutationToRemote([threadId], 'unstar')
-      }
-    }
-
-    db.markAutopilotLogUndone(logId)
-    if (opts?.pauseRule && log.ruleId) {
-      db.toggleAutopilotRule(log.ruleId, false)
-    }
-    broadcastDataUpdated()
-    return { ok: true }
+    const res = await undoAutopilotLog(logId, db, syncManager, opts)
+    if (res.ok) broadcastDataUpdated()
+    return res
   }
 
   ipcMain.handle('autopilot:undoLog', (_, logId: string, pauseRule?: boolean) =>
@@ -2082,6 +2037,11 @@ function registerIpc(): void {
     broadcastDataUpdated()
     return { ok: true }
   })
+  ipcMain.handle(
+    'voices:preview-sample',
+    (_, opts: { voice: VoiceProfile; scenario?: string; accountName?: string }) =>
+      previewVoiceSample({ ...opts, db, secrets })
+  )
 
   // ---- Utilities & MCP ----
   ipcMain.handle('util:copy-text', (_, text: string, notifyLabel?: string) => {

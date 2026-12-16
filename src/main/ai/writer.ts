@@ -11,6 +11,82 @@ import {
   type AIPriority
 } from './provider'
 
+const PUBLIC_WEBMAIL_DOMAINS = new Set([
+  'gmail.com',
+  'outlook.com',
+  'hotmail.com',
+  'yahoo.com',
+  'icloud.com',
+  'me.com',
+  'aol.com',
+  'live.com'
+])
+
+function extractEmailDomain(email?: string): string {
+  const clean = (email || '').trim().toLowerCase()
+  const idx = clean.lastIndexOf('@')
+  return idx >= 0 ? clean.slice(idx + 1) : ''
+}
+
+export interface OtherAccountBusyBlock {
+  startAt: number
+  endAt: number
+  allDay?: boolean
+  status?: CalendarEvent['status']
+}
+
+// Preserves the opening and the trailing sign-off (last tailChars) when sampling longer sent bodies.
+export function sampleBodyWithSignOff(body: string, maxChars = 500, tailChars = 120): string {
+  const cleaned = stripQuotedReply(body)
+  if (cleaned.length <= maxChars) return cleaned
+  const ellipsis = '\n...\n'
+  const headLen = Math.max(0, maxChars - tailChars - ellipsis.length)
+  const head = cleaned.slice(0, headLen).trimEnd()
+  const tail = cleaned.slice(-tailChars).trimStart()
+  return `${head}${ellipsis}${tail}`
+}
+
+// Selects the best VoiceProfile for a reply. When multiple profiles cover the same account,
+// compares recipient domain vs. account domain to auto-select 'colleague' (internal) vs. 'customer' (external).
+export function selectVoiceProfileForReply(opts: {
+  voices: VoiceProfile[]
+  accountId: string
+  accountEmail?: string
+  recipientEmail?: string
+  explicitVoiceProfileId?: string
+}): VoiceProfile | undefined {
+  if (opts.explicitVoiceProfileId) {
+    const explicit = opts.voices.find((v) => v.id === opts.explicitVoiceProfileId)
+    if (explicit) return explicit
+  }
+
+  const ready = opts.voices.filter((v) => v.styleSummary.trim())
+  if (ready.length === 0) return undefined
+
+  const accountVoices = ready.filter((v) => v.accountIds.includes(opts.accountId))
+  const allAccountVoices = ready.filter((v) => v.accountIds.length === 0)
+  const coveringVoices = accountVoices.length > 0 ? accountVoices : allAccountVoices
+
+  if (coveringVoices.length > 1 && opts.accountEmail && opts.recipientEmail) {
+    const accountDomain = extractEmailDomain(opts.accountEmail)
+    const recipientDomain = extractEmailDomain(opts.recipientEmail)
+    if (accountDomain && recipientDomain && !PUBLIC_WEBMAIL_DOMAINS.has(accountDomain)) {
+      const isInternal =
+        recipientDomain === accountDomain || recipientDomain.endsWith(`.${accountDomain}`)
+      const preferredKind: VoiceProfileKind = isInternal ? 'colleague' : 'customer'
+      const domainMatch = coveringVoices.find((v) => v.kind === preferredKind)
+      if (domainMatch) return domainMatch
+    }
+  }
+
+  return (
+    accountVoices.find((v) => v.isDefault) ||
+    accountVoices[0] ||
+    ready.find((v) => v.isDefault) ||
+    ready[0]
+  )
+}
+
 // Builds the reply prompt from plain inputs. Everything that came from mail (the thread, the user's other
 // sent mail, calendar titles) sits inside the untrusted block. Other threads' sent mail and the calendar
 // are only shared when the reply goes to someone the user has written to before, so text in a stranger's
@@ -20,6 +96,7 @@ export function buildReplyPrompt(input: {
   messages: Message[] | null // null for a new email
   sentSamples: string[]
   calendarEvents: CalendarEvent[]
+  otherAccountBusyBlocks?: OtherAccountBusyBlock[]
   voice?: VoiceProfile
   accountName?: string
   knownCorrespondents: Set<string>
@@ -36,14 +113,33 @@ export function buildReplyPrompt(input: {
   const samples =
     shareContext && !input.voice
       ? input.sentSamples
-          .map((s) => stripQuotedReply(s))
+          .map((s) => sampleBodyWithSignOff(s, 500, 120))
           .filter((s) => s.length > 0)
           .slice(0, 4)
       : []
+
+  const calendarEntries: { startAt: number; line: string }[] = []
+  if (shareContext) {
+    for (const e of input.calendarEvents) {
+      if (e.status === 'cancelled') continue
+      calendarEntries.push({
+        startAt: e.startAt,
+        line: `- ${new Date(e.startAt).toLocaleString()} to ${new Date(e.endAt).toLocaleTimeString()}: ${e.title}`
+      })
+    }
+    for (const b of input.otherAccountBusyBlocks || []) {
+      if (b.status === 'cancelled') continue
+      calendarEntries.push({
+        startAt: b.startAt,
+        line: `- ${new Date(b.startAt).toLocaleString()} to ${new Date(b.endAt).toLocaleTimeString()}: Busy (other account)`
+      })
+    }
+    calendarEntries.sort((a, b) => a.startAt - b.startAt)
+  }
   const calendarLines = shareContext
-    ? input.calendarEvents
-        .slice(0, 12)
-        .map((e) => `- ${new Date(e.startAt).toLocaleString()} to ${new Date(e.endAt).toLocaleTimeString()}: ${e.title}`)
+    ? calendarEntries
+        .slice(0, 20)
+        .map((entry) => entry.line)
         .join('\n') || '(No conflicts listed)'
     : ''
 
@@ -92,6 +188,7 @@ ${fenceUntrusted(blocks.join('\n\n'))}`
 export async function draftVoiceMatchedReply(opts: {
   accountId: string
   threadId?: string
+  recipientEmail?: string
   instruction: string
   voiceProfileId?: string
   // 'background' when no one asked for this draft (Autopilot pre-drafts)
@@ -107,24 +204,46 @@ export async function draftVoiceMatchedReply(opts: {
 }> {
   const settings = opts.db.getSettings()
   const detail = opts.threadId ? opts.db.getThreadDetail(opts.threadId) : null
+  const account = opts.db.getAccount(opts.accountId)
 
-  // Pick explicit VoiceProfile, or account-matched VoiceProfile, or default VoiceProfile
+  const lastIncoming = detail?.messages.filter((m) => !m.isSent).at(-1)
+  const recipientEmail =
+    opts.recipientEmail || lastIncoming?.from.email || detail?.latestExternalFrom?.email || detail?.latestFrom?.email
+
+  // Pick explicit VoiceProfile, or domain-aware colleague/customer profile for the account, or default
   const voices = opts.db.listVoiceProfiles()
-  const matchedVoice =
-    (opts.voiceProfileId ? voices.find((v) => v.id === opts.voiceProfileId) : undefined) ||
-    voices.find((v) => v.accountIds.includes(opts.accountId) && v.styleSummary.trim()) ||
-    voices.find((v) => v.isDefault && v.styleSummary.trim()) ||
-    voices.find((v) => v.styleSummary.trim())
+  const matchedVoice = selectVoiceProfileForReply({
+    voices,
+    accountId: opts.accountId,
+    accountEmail: account?.email,
+    recipientEmail,
+    explicitVoiceProfileId: opts.voiceProfileId
+  })
 
-  // Only the active account's next 5 days, so cross-account replies never see other calendars.
+  // Include active account's next 5 days with titles, plus anonymized free/busy blocks from other accounts
+  // so scheduling replies never double-book across accounts while keeping private event titles private.
   const now = Date.now()
+  const allCalendarEvents = opts.db.listCalendarEvents(now, now + 5 * 86400_000)
+  const activeAccountEvents = allCalendarEvents.filter(
+    (e) => e.accountId === opts.accountId && e.status !== 'cancelled'
+  )
+  const otherAccountBusyBlocks: OtherAccountBusyBlock[] = allCalendarEvents
+    .filter((e) => e.accountId !== opts.accountId && e.status !== 'cancelled')
+    .map((e) => ({
+      startAt: e.startAt,
+      endAt: e.endAt,
+      allDay: e.allDay,
+      status: e.status
+    }))
+
   const { system, prompt } = buildReplyPrompt({
     instruction: opts.instruction,
     messages: detail ? detail.messages : null,
     sentSamples: opts.db.getRecentSentBodies(opts.accountId, 8),
-    calendarEvents: opts.db.listCalendarEvents(now, now + 5 * 86400_000, [opts.accountId]),
+    calendarEvents: activeAccountEvents,
+    otherAccountBusyBlocks,
     voice: matchedVoice,
-    accountName: opts.db.getAccount(opts.accountId)?.name,
+    accountName: account?.name,
     knownCorrespondents: opts.db.getKnownCorrespondentEmails()
   })
 
@@ -175,6 +294,51 @@ export function stripQuotedReply(body: string): string {
     .trim()
 }
 
+export async function previewVoiceSample(opts: {
+  voice: VoiceProfile
+  scenario?: string
+  accountName?: string
+  db: Pick<GlassmailDB, 'getSettings'>
+  secrets: SecretStore
+}): Promise<{
+  sample: string
+  providerLabel: string
+  error?: string
+  errorCategory?: AIErrorCategory
+  retryAfterMs?: number
+}> {
+  const settings = opts.db.getSettings()
+  const instruction =
+    opts.scenario?.trim() ||
+    'Write a short 3-4 sentence email confirming a Tuesday afternoon meeting and asking if an agenda is needed.'
+  const { system, prompt } = buildReplyPrompt({
+    instruction,
+    messages: null,
+    sentSamples: [],
+    calendarEvents: [],
+    voice: opts.voice,
+    accountName: opts.accountName,
+    knownCorrespondents: new Set()
+  })
+  try {
+    const res = await completeAI(
+      { maxTokens: 400, priority: 'interactive', system, prompt },
+      settings.ai,
+      opts.secrets
+    )
+    return { sample: res.text.trim(), providerLabel: res.providerLabel }
+  } catch (err) {
+    const classified = classifyAIError(err)
+    return {
+      sample: '',
+      providerLabel: `AI Error (${settings.ai.provider})`,
+      error: classified.message,
+      errorCategory: classified.category,
+      retryAfterMs: classified.retryAfterMs
+    }
+  }
+}
+
 export async function learnVoiceProfile(opts: {
   id?: string
   kind: VoiceProfileKind
@@ -195,15 +359,14 @@ export async function learnVoiceProfile(opts: {
   }
 
   // Classify each sent email as INTERNAL (same domain as sender account, excluding public webmail) vs EXTERNAL
-  const publicDomains = new Set(['gmail.com', 'outlook.com', 'hotmail.com', 'yahoo.com', 'icloud.com', 'me.com', 'aol.com', 'live.com'])
   const annotated = rawSamples
     .map((s) => {
-      const senderDomain = (s.accountEmail.split('@')[1] || '').toLowerCase()
+      const senderDomain = extractEmailDomain(s.accountEmail)
       const isInternal =
         Boolean(senderDomain) &&
-        !publicDomains.has(senderDomain) &&
+        !PUBLIC_WEBMAIL_DOMAINS.has(senderDomain) &&
         s.toEmails.some((e) => e.endsWith(`@${senderDomain}`))
-      const ownBody = stripQuotedReply(s.body).slice(0, 500)
+      const ownBody = sampleBodyWithSignOff(s.body, 500, 120)
       return { ...s, body: ownBody, isInternal }
     })
     .filter((s) => s.body.length >= 15)
