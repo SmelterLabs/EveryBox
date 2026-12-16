@@ -1,7 +1,13 @@
 import React, { useEffect, useRef, useState } from 'react'
 import { Check, ChevronDown, Command, Eye, Layers, PanelLeft, Search, X } from 'lucide-react'
-import { isMac, modKeyPrefix } from './utils/platform'
-import { getEffectiveShortcut, matchesCombo } from './utils/shortcuts'
+import { isMac } from './utils/platform'
+import {
+  formatComboForDisplay,
+  getEffectiveShortcut,
+  hasBlockingOverlay,
+  isEditableKeyboardTarget,
+  matchesShortcutAction
+} from './utils/shortcuts'
 import { buildReplyComposerState } from './utils/replyHelper'
 import { useAppStore } from './store/useAppStore'
 import { Sidebar } from './components/Sidebar'
@@ -36,6 +42,7 @@ export const App: React.FC = () => {
     settingsOpen,
     accounts,
     activeAccountIds,
+    activeWorkspaceId,
     activeView,
     selectedThreadId,
     selectedThread,
@@ -45,6 +52,7 @@ export const App: React.FC = () => {
     workspaces,
     sidebarVisible,
     assistantOpen,
+    commandPaletteOpen,
     searchQuery,
     searchScopeAccountId,
     shortcutHelpOpen,
@@ -63,6 +71,7 @@ export const App: React.FC = () => {
     openSettings,
     openComposer,
     selectThread,
+    selectAllAccounts,
     selectWorkspace,
     runSearch,
     clearSearch,
@@ -243,23 +252,27 @@ export const App: React.FC = () => {
   // Global OS-aware & customizable keyboard shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      // Do not intercept keys while Settings or Move-To modal is open
-      if (settingsOpen || moveToPopover?.open) return
+      // Block all background shortcuts while any modal, popover, palette, or active Composer is open
+      if (
+        hasBlockingOverlay({
+          composerOpen: composer.open,
+          composerMinimized: composer.minimized,
+          confirmDialog,
+          commandPaletteOpen,
+          shortcutHelpOpen,
+          settingsOpen,
+          moveToPopoverOpen: moveToPopover?.open
+        })
+      ) {
+        return
+      }
 
-      const target = e.target as HTMLElement | null
-      const inInput =
-        Boolean(target) &&
-        (target!.tagName === 'INPUT' ||
-          target!.tagName === 'TEXTAREA' ||
-          target!.tagName === 'SELECT' ||
-          target!.isContentEditable ||
-          Boolean(target!.closest?.('[contenteditable="true"], [role="textbox"]')))
-
+      const inInput = isEditableKeyboardTarget(e.target)
       const overrides = settings?.shortcuts
-      const match = (id: Parameters<typeof getEffectiveShortcut>[0]) =>
-        matchesCombo(e, getEffectiveShortcut(id, overrides))
+      const match = (id: Parameters<typeof matchesShortcutAction>[1]) =>
+        matchesShortcutAction(e, id, overrides, { inInput })
 
-      // Always-available modifier shortcuts (even when focused in an input)
+      // Modifier shortcuts safe even when focused in an input
       if (match('commandPalette')) {
         e.preventDefault()
         setCommandPaletteOpen(true)
@@ -270,15 +283,19 @@ export const App: React.FC = () => {
         openSettings('accounts')
         return
       }
+      if (match('compose')) {
+        e.preventDefault()
+        openComposer({ mode: 'new' })
+        return
+      }
+
+      // Stop search (Mod+F), workspace switching (Ctrl+1..9), and mail shortcuts from hijacking inputs
+      if (inInput) return
+
       if (match('search')) {
         e.preventDefault()
         searchInputRef.current?.focus()
         searchInputRef.current?.select()
-        return
-      }
-      if (match('compose')) {
-        e.preventDefault()
-        openComposer({ mode: 'new' })
         return
       }
 
@@ -292,8 +309,6 @@ export const App: React.FC = () => {
         }
         return
       }
-
-      if (inInput || (composer.open && !composer.minimized)) return
 
       if (match('undo')) {
         e.preventDefault()
@@ -372,7 +387,7 @@ export const App: React.FC = () => {
         return
       }
 
-      if (match('nextThread') || (!e.ctrlKey && !e.metaKey && !e.altKey && e.key.toLowerCase() === 'j')) {
+      if (match('nextThread')) {
         e.preventDefault()
         const orderedIds = visibleThreadIds.length > 0 ? visibleThreadIds : threads.map((t) => t.id)
         if (orderedIds.length === 0) return
@@ -383,7 +398,7 @@ export const App: React.FC = () => {
         return
       }
 
-      if (match('prevThread') || (!e.ctrlKey && !e.metaKey && !e.altKey && e.key.toLowerCase() === 'k')) {
+      if (match('prevThread')) {
         e.preventDefault()
         const orderedIds = visibleThreadIds.length > 0 ? visibleThreadIds : threads.map((t) => t.id)
         if (orderedIds.length === 0) return
@@ -396,13 +411,7 @@ export const App: React.FC = () => {
 
       // Secondary convenience single-key shortcuts
       const k = e.key.toLowerCase()
-      if (!e.ctrlKey && !e.metaKey && !e.altKey && k === '/') {
-        e.preventDefault()
-        searchInputRef.current?.focus()
-      } else if (!e.ctrlKey && !e.metaKey && !e.altKey && k === 'c') {
-        e.preventDefault()
-        openComposer({ mode: 'new' })
-      } else if (!e.ctrlKey && !e.metaKey && !e.altKey && k === 'v' && activeView === 'mail' && actionTargets.length > 0) {
+      if (!e.ctrlKey && !e.metaKey && !e.altKey && k === 'v' && activeView === 'mail' && actionTargets.length > 0) {
         e.preventDefault()
         const targetAccId =
           checkedThreadIds.length > 0
@@ -428,6 +437,8 @@ export const App: React.FC = () => {
   }, [
     settingsOpen,
     moveToPopover?.open,
+    confirmDialog,
+    commandPaletteOpen,
     composer.open,
     composer.minimized,
     settings?.shortcuts,
@@ -456,6 +467,16 @@ export const App: React.FC = () => {
   const scopedSearchAccount = searchScopeAccountId
     ? accounts.find((a) => a.id === searchScopeAccountId) || null
     : null
+  const activeWorkspace = activeWorkspaceId
+    ? workspaces.find((w) => w.id === activeWorkspaceId) || null
+    : null
+  const filteredAccounts =
+    activeAccountIds.length > 0
+      ? accounts.filter((a) => activeAccountIds.includes(a.id))
+      : []
+  const showCollapsedFilterBadge = !sidebarVisible && (Boolean(activeWorkspace) || filteredAccounts.length > 0)
+  const undoShortcutLabel = formatComboForDisplay(getEffectiveShortcut('undo', settings?.shortcuts))
+  const commandPaletteShortcutLabel = formatComboForDisplay(getEffectiveShortcut('commandPalette', settings?.shortcuts))
 
   const overlays = (
     <>
@@ -489,7 +510,7 @@ export const App: React.FC = () => {
               }}
               className="relative inline-flex items-center gap-1.5 overflow-visible rounded-lg px-3.5 py-1 text-[13px] font-semibold transition hover:opacity-90"
               style={{ background: 'var(--accent-soft)', color: 'var(--accent-text)' }}
-              title={`Undo (${isMac ? '⌘Z' : 'Ctrl+Z'})`}
+              title={`Undo (${undoShortcutLabel})`}
             >
               <svg
                 className="pointer-events-none absolute inset-0 h-full w-full"
@@ -526,7 +547,7 @@ export const App: React.FC = () => {
               </svg>
               <span className="relative z-10">Undo</span>
               <span className="relative z-10 text-[10.5px] font-medium opacity-70">
-                {isMac ? '⌘Z' : 'Ctrl+Z'}
+                {undoShortcutLabel}
               </span>
             </button>
           )}
@@ -702,6 +723,57 @@ export const App: React.FC = () => {
           <span className="hidden sm:inline text-[13.5px] font-semibold tracking-tight" style={{ color: 'var(--text-secondary)' }}>
             EveryBox
           </span>
+          {showCollapsedFilterBadge && (
+            <div
+              data-testid="collapsed-filter-badge"
+              className="inline-flex max-w-[170px] items-center gap-1 rounded-full border py-0.5 pl-2 pr-1 text-[11.5px] font-medium"
+              style={{
+                background: 'var(--accent-soft)',
+                borderColor: 'color-mix(in srgb, var(--accent) 35%, transparent)',
+                color: 'var(--accent-text)'
+              }}
+            >
+              <button
+                type="button"
+                onClick={() => setSidebarVisible(true)}
+                className="inline-flex min-w-0 items-center gap-1.5 truncate text-left transition hover:opacity-80"
+                title="Active filter — click to open sidebar"
+              >
+                {activeWorkspace ? (
+                  <>
+                    <span
+                      className="h-2 w-2 shrink-0 rounded-full"
+                      style={{ background: activeWorkspace.color || 'var(--accent)' }}
+                    />
+                    <span className="truncate">{activeWorkspace.name}</span>
+                  </>
+                ) : filteredAccounts.length === 1 ? (
+                  <>
+                    <AccountBadge
+                      icon={filteredAccounts[0].icon}
+                      color={filteredAccounts[0].color}
+                      size="xs"
+                    />
+                    <span className="truncate">{filteredAccounts[0].name}</span>
+                  </>
+                ) : (
+                  <>
+                    <Layers size={11} className="shrink-0" />
+                    <span className="truncate">{filteredAccounts.length} accounts</span>
+                  </>
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={() => void selectAllAccounts()}
+                className="flex h-4 w-4 shrink-0 items-center justify-center rounded-full transition hover:bg-black/10"
+                title="Show all accounts"
+                aria-label="Clear account filter"
+              >
+                <X size={11} />
+              </button>
+            </div>
+          )}
         </div>
 
         {/* Universal Search Bar with Account Scope Toggle + Separate Command Palette Button. The row stretches
@@ -797,9 +869,13 @@ export const App: React.FC = () => {
               value={searchQuery}
               onChange={(e) => void runSearch(e.target.value)}
               onKeyDown={(e) => {
-                if (e.key === 'Escape' && searchQuery) {
+                if (e.key === 'Escape') {
                   e.preventDefault()
-                  void clearSearch()
+                  e.stopPropagation()
+                  if (searchQuery) {
+                    void clearSearch()
+                  }
+                  e.currentTarget.blur()
                 }
               }}
               placeholder={
@@ -834,11 +910,11 @@ export const App: React.FC = () => {
               borderColor: 'var(--border-subtle)',
               color: 'var(--text-secondary)'
             }}
-            title={`Command Palette (${modKeyPrefix}K)`}
+            title={`Command Palette (${commandPaletteShortcutLabel})`}
             aria-label="Open Command Palette"
           >
-            {isMac ? <Command size={11} /> : null}
-            <span>{isMac ? 'K' : 'Ctrl+K'}</span>
+            {isMac && !settings?.shortcuts?.commandPalette ? <Command size={11} /> : null}
+            <span>{isMac && !settings?.shortcuts?.commandPalette ? 'K' : commandPaletteShortcutLabel}</span>
           </button>
         </div>
 

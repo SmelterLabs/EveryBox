@@ -2,70 +2,75 @@ import React, { useEffect } from 'react'
 import { Keyboard, X } from 'lucide-react'
 import { useAppStore } from '../store/useAppStore'
 import { modKeyPrefix } from '../utils/platform'
-import { formatComboForDisplay, getEffectiveShortcut } from '../utils/shortcuts'
+import {
+  COMPOSER_SNIPPET_SHORTCUT,
+  formatComboForDisplay,
+  getEffectiveShortcut
+} from '../utils/shortcuts'
+import type { ShortcutActionId } from '../../../shared/types'
 
 interface ShortcutHelpModalProps {
   open: boolean
   onClose: () => void
 }
 
-const GROUPS: { title: string; items: { keys: string; desc: string }[] }[] = [
-  {
-    title: 'Navigation & Search',
-    items: [
-      { keys: 'J / K', desc: 'Next / previous conversation' },
-      { keys: '/', desc: 'Focus search bar' },
-      { keys: `${modKeyPrefix}K`, desc: 'Open Command Palette' },
-      { keys: `${modKeyPrefix}1–9`, desc: 'Switch account workspace' },
-      { keys: 'Esc', desc: 'Clear selection / close overlay' },
-      { keys: '?', desc: 'Show keyboard shortcuts' }
-    ]
-  },
-  {
-    title: 'Email Triage',
-    items: [
-      { keys: 'E', desc: 'Archive conversation' },
-      { keys: 'Delete', desc: 'Move to Trash' },
-      { keys: 'Shift+Del', desc: 'Permanently delete' },
-      { keys: 'S', desc: 'Star / unstar' },
-      { keys: 'H', desc: 'Snooze until tomorrow' },
-      { keys: 'U', desc: 'Mark read / unread' },
-      { keys: 'X / Shift+Click', desc: 'Select / range-select threads' }
-    ]
-  },
-  {
-    title: 'Composing & Replying',
-    items: [
-      { keys: 'C', desc: 'New message' },
-      { keys: 'R / A / F', desc: 'Reply / Reply All / Forward' },
-      { keys: `${modKeyPrefix}Enter`, desc: 'Send message' },
-      { keys: `${modKeyPrefix}B / ${modKeyPrefix}I`, desc: 'Bold / Italic in composer' },
-      { keys: `Alt+${modKeyPrefix}S`, desc: 'Insert snippet' },
-      { keys: `${modKeyPrefix}Z`, desc: 'Undo last action / cancel send' }
-    ]
-  }
-]
+export function buildShortcutHelpGroups(
+  overrides?: Partial<Record<ShortcutActionId, string>>
+): { title: string; items: { keys: string; desc: string }[] }[] {
+  const key = (id: ShortcutActionId) => formatComboForDisplay(getEffectiveShortcut(id, overrides))
+  const searchKeys = overrides?.search?.trim() ? key('search') : `${key('search')} / /`
+
+  return [
+    {
+      title: 'Navigation & Search',
+      items: [
+        { keys: `${key('nextThread')} / ${key('prevThread')}`, desc: 'Next / previous conversation' },
+        { keys: key('inboxHome'), desc: 'Back to Inbox Home' },
+        { keys: searchKeys, desc: 'Focus search bar' },
+        { keys: key('commandPalette'), desc: 'Open Command Palette' },
+        { keys: key('settings'), desc: 'Open Settings' },
+        { keys: `${modKeyPrefix}1–9`, desc: 'Switch account workspace' },
+        { keys: 'Esc', desc: 'Clear selection / close overlay' },
+        { keys: '?', desc: 'Show keyboard shortcuts' }
+      ]
+    },
+    {
+      title: 'Email Triage',
+      items: [
+        { keys: key('archive'), desc: 'Archive conversation' },
+        { keys: key('delete'), desc: 'Move to Trash' },
+        { keys: key('permanentDelete'), desc: 'Permanently delete' },
+        { keys: key('star'), desc: 'Star / unstar' },
+        { keys: key('snooze'), desc: 'Snooze until tomorrow' },
+        { keys: key('toggleRead'), desc: 'Mark read / unread' },
+        { keys: 'V', desc: 'Move to folder' },
+        { keys: 'X / Shift+Click', desc: 'Select / range-select threads' }
+      ]
+    },
+    {
+      title: 'Composing & Replying',
+      items: [
+        { keys: key('compose'), desc: 'New message' },
+        { keys: `${key('reply')} / ${key('replyAll')} / ${key('forward')}`, desc: 'Reply / Reply All / Forward' },
+        { keys: key('send'), desc: 'Send message' },
+        { keys: `${modKeyPrefix}B / ${modKeyPrefix}I`, desc: 'Bold / Italic in composer' },
+        { keys: formatComboForDisplay(COMPOSER_SNIPPET_SHORTCUT), desc: 'Insert snippet' },
+        { keys: key('undo'), desc: 'Undo last action / cancel send' }
+      ]
+    }
+  ]
+}
 
 export const ShortcutHelpModal: React.FC<ShortcutHelpModalProps> = ({ open, onClose }) => {
   const settings = useAppStore((s) => s.settings)
-  const sendKeys = formatComboForDisplay(getEffectiveShortcut('send', settings?.shortcuts))
-  const deleteKeys = formatComboForDisplay(getEffectiveShortcut('delete', settings?.shortcuts))
-  const permanentDeleteKeys = formatComboForDisplay(getEffectiveShortcut('permanentDelete', settings?.shortcuts))
-  const groups = GROUPS.map((g) => ({
-    ...g,
-    items: g.items.map((it) => {
-      if (it.desc === 'Send message') return { ...it, keys: sendKeys }
-      if (it.desc === 'Move to Trash') return { ...it, keys: deleteKeys }
-      if (it.desc === 'Permanently delete') return { ...it, keys: permanentDeleteKeys }
-      return it
-    })
-  }))
+  const groups = buildShortcutHelpGroups(settings?.shortcuts)
 
   useEffect(() => {
     if (!open) return
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape' || e.key === '?') {
         e.preventDefault()
+        e.stopPropagation()
         onClose()
       }
     }
