@@ -268,6 +268,14 @@ export class CompanionBridge {
     }
   }
 
+  /** Restarts the bridge listener after system wake/network change if enabled but no longer listening. */
+  ensureHealthy(): boolean {
+    if (!this.isEnabled()) return false
+    if (this.server?.listening) return true
+    this.start()
+    return Boolean(this.server?.listening)
+  }
+
   setEnabled(enabled: boolean): CompanionBridgeStatus {
     this.db.setRawKv?.(COMPANION_ENABLED_KV, enabled ? '1' : '0')
     if (enabled) {
