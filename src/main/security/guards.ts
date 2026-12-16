@@ -54,6 +54,17 @@ export function connectionFailureMessage(raw: string | undefined): string {
 }
 
 const ACTION_TYPES: AutopilotAction['type'][] = ['archive', 'trash', 'markRead', 'star', 'moveToFolder', 'notify', 'preDraft']
+const VALID_BUNDLES = new Set([
+  'action',
+  'waiting',
+  'fyi',
+  'finance',
+  'shipping',
+  'newsletter',
+  'promo',
+  'cold_outreach',
+  'security'
+])
 
 // A rule needs at least one condition (an empty one would act on every message) and any
 // folder it names must be a plain folder name.
@@ -66,6 +77,10 @@ export function parseAutopilotRule(raw: unknown): AutopilotRule {
     subjectContains: text(c.subjectContains, 500),
     bodyContains: text(c.bodyContains, 500),
     category: c.category === 'people' || c.category === 'updates' ? c.category : undefined,
+    bundle:
+      typeof c.bundle === 'string' && VALID_BUNDLES.has(c.bundle)
+        ? (c.bundle as AutopilotCondition['bundle'])
+        : undefined,
     hasSignInCode: c.hasSignInCode === true ? true : undefined,
     olderThanHours:
       typeof c.olderThanHours === 'number' && Number.isFinite(c.olderThanHours) && c.olderThanHours > 0 ? c.olderThanHours : undefined,

@@ -7,13 +7,30 @@ import type {
   AutopilotAction,
   AutopilotCondition,
   AutopilotRule,
+  AutopilotRulePreviewMatch,
+  AutopilotRulePreviewResult,
+  AutopilotUndoAction,
   SenderProfile,
+  ThreadAIBundle,
   ThreadSummary,
   WaitingOnYouItem
 } from '../../shared/types'
+import { parseAutopilotRule } from '../security/guards'
 import { completeAI, fenceUntrusted, type AIErrorCategory } from './provider'
 import { evaluateRuleActionsForThread } from './rules'
 import { draftVoiceMatchedReply } from './writer'
+
+const VALID_RULE_BUNDLES = new Set<ThreadAIBundle>([
+  'action',
+  'waiting',
+  'fyi',
+  'finance',
+  'shipping',
+  'newsletter',
+  'promo',
+  'cold_outreach',
+  'security'
+])
 
 export interface PreDraftRetryState {
   attempts: number
@@ -32,6 +49,19 @@ const PRE_DRAFT_TRACKER_MAX_ENTRIES = 5_000
 const processedRuleThreads = new Set<string>()
 const preDraftRetryState = new Map<string, PreDraftRetryState>()
 let autopilotRunning = false
+
+export function clearProcessedRuleCache(ruleId?: string): void {
+  if (!ruleId) {
+    processedRuleThreads.clear()
+    return
+  }
+  const prefix = `${ruleId}:`
+  for (const key of processedRuleThreads) {
+    if (key.startsWith(prefix)) {
+      processedRuleThreads.delete(key)
+    }
+  }
+}
 
 export function resetPreDraftRetryState(): void {
   preDraftRetryState.clear()
@@ -155,7 +185,9 @@ function heuristicCompileRule(prompt: string): Omit<AutopilotRule, 'id' | 'runCo
     conditions.hasSignInCode = true
   }
 
-  if (/newsletter|updates|promotional|marketing/i.test(lower)) {
+  if (/cold\s+(?:outreach|sales|pitch)/i.test(lower)) {
+    conditions.bundle = 'cold_outreach'
+  } else if (/newsletter|updates|promotional|marketing/i.test(lower)) {
     conditions.category = 'updates'
   } else if (/real person|people|human/i.test(lower)) {
     conditions.category = 'people'
@@ -201,6 +233,7 @@ function heuristicCompileRule(prompt: string): Omit<AutopilotRule, 'id' | 'runCo
     !conditions.subjectContains &&
     !conditions.bodyContains &&
     !conditions.category &&
+    !conditions.bundle &&
     !conditions.hasSignInCode
   ) {
     conditions.aiPrompt = prompt.trim()
@@ -234,6 +267,7 @@ Return ONLY valid JSON (no markdown fences, no commentary) with this exact shape
     "subjectContains": "optional substring to match subject",
     "bodyContains": "optional substring to match snippet",
     "category": "optional: 'people' or 'updates'",
+    "bundle": "optional: 'cold_outreach' | 'promo' | 'newsletter' | 'finance' | 'shipping' | 'fyi' | 'action' | 'waiting' | 'security'",
     "hasSignInCode": false,
     "olderThanHours": null,
     "aiPrompt": "optional short yes/no question ONLY if the rule requires semantic AI judgement that cannot be expressed with the fields above"
@@ -270,6 +304,9 @@ Omit null/false/empty optional fields in conditions. Always include at least one
     if (parsed.conditions?.category === 'people' || parsed.conditions?.category === 'updates') {
       cond.category = parsed.conditions.category
     }
+    if (typeof parsed.conditions?.bundle === 'string' && VALID_RULE_BUNDLES.has(parsed.conditions.bundle as ThreadAIBundle)) {
+      cond.bundle = parsed.conditions.bundle as ThreadAIBundle
+    }
     if (parsed.conditions?.hasSignInCode) cond.hasSignInCode = true
     if (typeof parsed.conditions?.olderThanHours === 'number' && parsed.conditions.olderThanHours > 0) {
       cond.olderThanHours = parsed.conditions.olderThanHours
@@ -289,6 +326,226 @@ Omit null/false/empty optional fields in conditions. Always include at least one
   } catch {
     return { rule: heuristicCompileRule(cleanPrompt), usedAI: false }
   }
+}
+
+function isMoveAction(a: AutopilotAction): boolean {
+  return a.type === 'archive' || a.type === 'trash' || a.type === 'moveToFolder'
+}
+
+// alreadyIn: messages already in the folder the thread is moving to are left where they are. On the
+// mail server, "move to Trash" for a message that is in Trash would delete it for good.
+function buildMutationSnapshot(
+  db: GlassmailDB,
+  threadId: string,
+  syncManager?: Pick<SyncManager, 'syncThreadMutationToRemote'>,
+  alreadyIn?: 'archive' | 'trash'
+): ThreadMutationSnapshot | undefined {
+  if (!syncManager) return undefined
+  const detail = db.getThreadDetail(threadId)
+  if (!detail) return undefined
+  const messages = alreadyIn ? detail.messages.filter((m) => m.folderRole !== alreadyIn) : detail.messages
+  return {
+    threadId: detail.id,
+    accountId: detail.accountId,
+    folderRole: detail.folderRole,
+    folderName: detail.folderName,
+    messageRemoteIds: messages.map((m) => m.remoteId),
+    messageFolders: messages.map((m) => ({
+      id: m.id,
+      remoteId: m.remoteId,
+      folderRole: m.folderRole,
+      folderName: m.folderName
+    }))
+  }
+}
+
+export async function previewAutopilotRule(
+  ruleInput: Pick<AutopilotRule, 'conditions' | 'actions'> &
+    Partial<Pick<AutopilotRule, 'id' | 'name' | 'prompt' | 'enabled' | 'source'>>,
+  db: GlassmailDB,
+  secrets: SecretStore,
+  opts?: { limit?: number; maxMatches?: number }
+): Promise<AutopilotRulePreviewResult> {
+  const limit = opts?.limit ?? 60
+  const maxMatches = opts?.maxMatches ?? 20
+  const inboxThreads = db.listThreads({ mailbox: 'inbox', limit })
+  const knownSenders = db.getKnownCorrespondentEmails()
+  const tempRule: AutopilotRule = {
+    id: ruleInput.id || `preview-${randomUUID()}`,
+    name: ruleInput.name || 'Preview rule',
+    prompt: ruleInput.prompt || '',
+    enabled: true,
+    conditions: ruleInput.conditions,
+    actions: ruleInput.actions,
+    runCount: 0,
+    lastRunAt: null,
+    createdAt: Date.now(),
+    source: ruleInput.source
+  }
+
+  // Do not persist AI answers for unsaved preview rules so previewing never pollutes autopilot_rule_answers
+  const previewDb = ruleInput.id
+    ? db
+    : {
+        getSettings: () => db.getSettings(),
+        getThreadAiMeta: (threadId: string) => db.getThreadAiMeta(threadId),
+        getRuleAiAnswer: () => undefined,
+        saveRuleAiAnswer: () => {}
+      }
+
+  const matches: AutopilotRulePreviewMatch[] = []
+  let matchedCount = 0
+  let skippedBySafetyCount = 0
+  let firstError: string | undefined
+
+  for (const t of inboxThreads) {
+    const evalRes = await evaluateRuleActionsForThread(t, tempRule, previewDb, secrets, knownSenders)
+    if (evalRes.error) {
+      if (!firstError) firstError = evalRes.error.message
+      if (evalRes.error.category === 'unattended-blocked') break
+      continue
+    }
+
+    let actions = evalRes.actions
+    if (actions.length > 0 && (tempRule.conditions.hasSignInCode || actions.some(isMoveAction))) {
+      const messages = db.getThreadDetail(t.id)?.messages || []
+      const sender = t.latestFrom.email.trim().toLowerCase()
+      if (tempRule.conditions.hasSignInCode && messages.some((m) => !m.signInCode)) {
+        actions = []
+        skippedBySafetyCount++
+      } else if (
+        messages.some((m) => !m.isSent && !m.isDraft && (m.from?.email || '').trim().toLowerCase() !== sender)
+      ) {
+        const before = actions.length
+        actions = actions.filter((a) => !isMoveAction(a))
+        if (actions.length < before) skippedBySafetyCount++
+      }
+    }
+
+    if (actions.length === 0) continue
+    matchedCount++
+    if (matches.length < maxMatches) {
+      matches.push({
+        threadId: t.id,
+        subject: t.subject,
+        fromName: t.latestFrom.name,
+        fromEmail: t.latestFrom.email,
+        lastMessageAt: t.lastMessageAt,
+        actions
+      })
+    }
+  }
+
+  return {
+    scannedCount: inboxThreads.length,
+    matchedCount,
+    matches,
+    skippedBySafetyCount,
+    error: firstError
+  }
+}
+
+export function updateAutopilotRule(
+  ruleId: string,
+  patch: Partial<Pick<AutopilotRule, 'name' | 'prompt' | 'enabled' | 'conditions' | 'actions'>>,
+  db: GlassmailDB
+): { ok: boolean; rule?: AutopilotRule; error?: string } {
+  const existing = db.listAutopilotRules().find((r) => r.id === ruleId)
+  if (!existing) {
+    return { ok: false, error: 'Autopilot rule not found' }
+  }
+  try {
+    const merged = parseAutopilotRule({
+      ...existing,
+      ...patch,
+      id: existing.id,
+      conditions: patch.conditions ?? existing.conditions,
+      actions: patch.actions ?? existing.actions,
+      runCount: existing.runCount,
+      lastRunAt: existing.lastRunAt,
+      createdAt: existing.createdAt,
+      source: existing.source
+    })
+    db.upsertAutopilotRule(merged)
+    clearProcessedRuleCache(existing.id)
+    return { ok: true, rule: merged }
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) }
+  }
+}
+
+export async function undoAutopilotLog(
+  logId: string,
+  db: GlassmailDB,
+  syncManager?: Pick<SyncManager, 'syncThreadMutationToRemote'>,
+  opts?: { pauseRule?: boolean; fallbackThreadId?: string; fallbackUndoAction?: string }
+): Promise<{ ok: boolean; error?: string }> {
+  const log = db.getAutopilotLog(logId)
+  if (!log) {
+    if (opts?.fallbackThreadId && opts?.fallbackUndoAction) {
+      if (opts.fallbackUndoAction === 'restoreInbox') {
+        db.moveThreads([opts.fallbackThreadId], 'inbox', 'Inbox')
+      } else if (opts.fallbackUndoAction === 'markUnread') {
+        db.setThreadRead([opts.fallbackThreadId], false)
+      } else if (opts.fallbackUndoAction === 'unstar') {
+        db.setThreadStarred([opts.fallbackThreadId], false)
+      }
+      return { ok: true }
+    }
+    return { ok: false, error: 'Autopilot log entry not found' }
+  }
+
+  if (log.undoneAt) {
+    return { ok: true }
+  }
+
+  const threadId = log.threadId || opts?.fallbackThreadId
+  const actionsToUndo: AutopilotUndoAction[] = []
+  if (log.undoActions && log.undoActions.length > 0) {
+    for (const a of log.undoActions) {
+      if (!actionsToUndo.includes(a)) actionsToUndo.push(a)
+    }
+  } else {
+    const inferred =
+      log.undoAction ||
+      (opts?.fallbackUndoAction as AutopilotUndoAction | undefined) ||
+      (log.actionType === 'archive' || log.actionType === 'trash' || log.actionType === 'moveToFolder'
+        ? 'restoreInbox'
+        : log.actionType === 'markRead'
+          ? 'markUnread'
+          : log.actionType === 'star'
+            ? 'unstar'
+            : null)
+    if (inferred) actionsToUndo.push(inferred)
+  }
+
+  if (threadId && actionsToUndo.length > 0) {
+    for (const undoAct of actionsToUndo) {
+      if (undoAct === 'restoreInbox') {
+        const snap = buildMutationSnapshot(db, threadId, syncManager)
+        db.moveThreads([threadId], 'inbox', 'Inbox')
+        if (syncManager) {
+          void syncManager.syncThreadMutationToRemote([threadId], 'move', 'inbox', snap ? [snap] : undefined, 'Inbox')
+        }
+      } else if (undoAct === 'markUnread') {
+        db.setThreadRead([threadId], false)
+        if (syncManager) {
+          void syncManager.syncThreadMutationToRemote([threadId], 'unread')
+        }
+      } else if (undoAct === 'unstar') {
+        db.setThreadStarred([threadId], false)
+        if (syncManager) {
+          void syncManager.syncThreadMutationToRemote([threadId], 'unstar')
+        }
+      }
+    }
+  }
+
+  db.markAutopilotLogUndone(logId)
+  if (opts?.pauseRule && log.ruleId) {
+    db.toggleAutopilotRule(log.ruleId, false)
+  }
+  return { ok: true }
 }
 
 export async function runAutopilotPass(
@@ -316,7 +573,11 @@ export async function runAutopilotPass(
         // A code that joined a longer conversation must not take the whole conversation with it
         if (db.getThreadDetail(t.id)?.messages.some((m) => !m.signInCode)) continue
         processedRuleThreads.add(key)
+        const snap = buildMutationSnapshot(db, t.id, syncManager, 'archive')
         db.moveThreads([t.id], 'archive', 'Archive')
+        if (syncManager) {
+          void syncManager.syncThreadMutationToRemote([t.id], 'archive', 'archive', snap ? [snap] : undefined)
+        }
         db.addAutopilotLog({
           id: randomUUID(),
           ruleName: 'Auto-clean 2FA codes',
@@ -325,6 +586,7 @@ export async function runAutopilotPass(
           actionSummary: 'Archived expired sign-in code',
           actionType: 'archive',
           undoAction: 'restoreInbox',
+          undoActions: ['restoreInbox'],
           createdAt: Date.now()
         })
         actionsTaken++
@@ -369,72 +631,52 @@ export async function runAutopilotPass(
           continue
         }
         let actions = evalRes.actions
-        const isMove = (a: AutopilotAction): boolean => a.type === 'archive' || a.type === 'trash' || a.type === 'moveToFolder'
         // The rule was judged on the newest message, but these actions reach the whole thread. A sign-in code rule
         // acts only when every message carries a code; a move skips a thread holding mail from another sender
         // (the user's own replies and drafts do not count).
-        if (actions.length > 0 && (rule.conditions.hasSignInCode || actions.some(isMove))) {
+        if (actions.length > 0 && (rule.conditions.hasSignInCode || actions.some(isMoveAction))) {
           const messages = db.getThreadDetail(t.id)?.messages || []
           const sender = t.latestFrom.email.trim().toLowerCase()
           if (rule.conditions.hasSignInCode && messages.some((m) => !m.signInCode)) {
             actions = []
           } else if (messages.some((m) => !m.isSent && !m.isDraft && (m.from?.email || '').trim().toLowerCase() !== sender)) {
-            actions = actions.filter((a) => !isMove(a))
+            actions = actions.filter((a) => !isMoveAction(a))
           }
         }
-        const moves = actions.some(isMove)
+        const moves = actions.some(isMoveAction)
         if (actions.length === 0 || (moves && movesLeft <= 0)) continue
         if (moves) movesLeft--
         processedRuleThreads.add(key)
 
         const summaries: string[] = []
         let actionType: string | undefined
-        let undoAction: 'restoreInbox' | 'markUnread' | 'unstar' | null = null
-        let retryablePreDraftFailure = false
-
-        // alreadyIn: messages already in the folder the thread is moving to are left where they are. On the
-        // mail server, "move to Trash" for a message that is in Trash would delete it for good.
-        const buildMutationSnapshot = (alreadyIn?: 'archive' | 'trash'): ThreadMutationSnapshot | undefined => {
-          if (!syncManager) return undefined
-          const detail = db.getThreadDetail(t.id)
-          if (!detail) return undefined
-          const messages = alreadyIn ? detail.messages.filter((m) => m.folderRole !== alreadyIn) : detail.messages
-          return {
-            threadId: detail.id,
-            accountId: detail.accountId,
-            folderRole: detail.folderRole,
-            folderName: detail.folderName,
-            messageRemoteIds: messages.map((m) => m.remoteId),
-            messageFolders: messages.map((m) => ({
-              id: m.id,
-              remoteId: m.remoteId,
-              folderRole: m.folderRole,
-              folderName: m.folderName
-            }))
-          }
+        const undoActions: AutopilotUndoAction[] = []
+        const recordUndoAction = (undo: AutopilotUndoAction): void => {
+          if (!undoActions.includes(undo)) undoActions.push(undo)
         }
+        let retryablePreDraftFailure = false
 
         for (const act of actions) {
           if (act.type === 'archive') {
-            const snap = buildMutationSnapshot('archive')
+            const snap = buildMutationSnapshot(db, t.id, syncManager, 'archive')
             db.moveThreads([t.id], 'archive', 'Archive')
             if (syncManager) {
               void syncManager.syncThreadMutationToRemote([t.id], 'archive', 'archive', snap ? [snap] : undefined)
             }
             summaries.push('Archived')
             actionType = 'archive'
-            undoAction = 'restoreInbox'
+            recordUndoAction('restoreInbox')
           } else if (act.type === 'trash') {
-            const snap = buildMutationSnapshot('trash')
+            const snap = buildMutationSnapshot(db, t.id, syncManager, 'trash')
             db.moveThreads([t.id], 'trash', 'Trash')
             if (syncManager) {
               void syncManager.syncThreadMutationToRemote([t.id], 'trash', 'trash', snap ? [snap] : undefined)
             }
             summaries.push('Moved to Trash')
             actionType = 'trash'
-            undoAction = 'restoreInbox'
+            recordUndoAction('restoreInbox')
           } else if (act.type === 'moveToFolder' && act.folderName) {
-            const snap = buildMutationSnapshot()
+            const snap = buildMutationSnapshot(db, t.id, syncManager)
             db.moveThreads([t.id], 'custom', act.folderName)
             if (syncManager) {
               void syncManager.syncThreadMutationToRemote(
@@ -447,25 +689,25 @@ export async function runAutopilotPass(
             }
             summaries.push(`Moved to ${act.folderName}`)
             actionType = 'moveToFolder'
-            undoAction = 'restoreInbox'
+            recordUndoAction('restoreInbox')
           } else if (act.type === 'markRead') {
-            const snap = buildMutationSnapshot()
+            const snap = buildMutationSnapshot(db, t.id, syncManager)
             db.setThreadRead([t.id], true)
             if (syncManager) {
               void syncManager.syncThreadMutationToRemote([t.id], 'read', undefined, snap ? [snap] : undefined)
             }
             summaries.push('Marked read')
             if (!actionType) actionType = 'markRead'
-            if (!undoAction) undoAction = 'markUnread'
+            recordUndoAction('markUnread')
           } else if (act.type === 'star') {
-            const snap = buildMutationSnapshot()
+            const snap = buildMutationSnapshot(db, t.id, syncManager)
             db.setThreadStarred([t.id], true)
             if (syncManager) {
               void syncManager.syncThreadMutationToRemote([t.id], 'star', undefined, snap ? [snap] : undefined)
             }
             summaries.push('Starred')
             if (!actionType) actionType = 'star'
-            if (!undoAction) undoAction = 'unstar'
+            recordUndoAction('unstar')
           } else if (act.type === 'notify') {
             // Only fire desktop alerts for unread emails so restarts/rules never spam notifications for old read mail
             if (!t.isRead && Notification.isSupported()) {
@@ -524,7 +766,8 @@ export async function runAutopilotPass(
               threadSubject: t.subject,
               actionSummary: summaries.join(' · '),
               actionType,
-              undoAction,
+              undoAction: undoActions[0] ?? null,
+              undoActions: undoActions.length > 0 ? undoActions : null,
               createdAt: Date.now()
             },
             messageKeys
@@ -798,7 +1041,7 @@ const WAITING_AUTOMATED_RE =
   /^(no-?reply|donotreply|mailer-daemon|notifications?|alerts?|updates?|news|newsletter|digest|billing|receipts?|automated|robot|system|postmaster|bounce|marketing|promotions?|offers?|deals?|hello|info|team|support|editors?|weekly|daily)[@._-]/i
 
 const WAITING_QUESTION_RE =
-  /\?|can you|could you|would you|please\s+(send|review|confirm|let me know|check|sign|approve)|let me know|your thoughts|waiting on|follow up|fyi|sow|contract|proposal|schedule|call me|meet/i
+  /\?|can you|could you|would you|please\s+(send|review|confirm|let me know|check|sign|approve)|let me know|your thoughts|waiting on|follow up|sow|contract|proposal|schedule|call me|meet/i
 
 export async function getWaitingOnYouItems(
   db: GlassmailDB,

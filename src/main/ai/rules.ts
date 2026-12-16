@@ -31,13 +31,14 @@ export function senderMatches(email: string, pattern: string): boolean {
 }
 
 // Evaluates a rule against a thread and returns both matching actions and any structured AI error.
-// A rule with no conditions matches nothing. When the only content conditions are judged by AI,
-// mail from someone the user has never written to may be starred, notified or pre-drafted,
-// but not trashed, archived, moved or marked read.
+// A rule with no conditions matches nothing. Any rule that relies on an untrusted aiPrompt
+// enforces unknown-sender safety on destructive actions (trash, archive, moveToFolder, markRead),
+// even when paired with broad deterministic conditions like category or subjectContains.
 export async function evaluateRuleActionsForThread(
   t: ThreadSummary,
   rule: AutopilotRule,
-  db: Pick<GlassmailDB, 'getSettings' | 'getRuleAiAnswer' | 'saveRuleAiAnswer'>,
+  db: Pick<GlassmailDB, 'getSettings' | 'getRuleAiAnswer' | 'saveRuleAiAnswer'> &
+    Partial<Pick<GlassmailDB, 'getThreadAiMeta'>>,
   secrets: SecretReader,
   knownSenders: Set<string>
 ): Promise<RuleEvaluationResult> {
@@ -49,6 +50,7 @@ export async function evaluateRuleActionsForThread(
     !c.subjectContains &&
     !c.bodyContains &&
     !c.category &&
+    !c.bundle &&
     !c.hasSignInCode &&
     !(c.olderThanHours && c.olderThanHours > 0)
   ) {
@@ -58,6 +60,10 @@ export async function evaluateRuleActionsForThread(
   if (c.subjectContains && !t.subject.toLowerCase().includes(c.subjectContains.toLowerCase())) return { actions: [] }
   if (c.bodyContains && !t.snippet.toLowerCase().includes(c.bodyContains.toLowerCase())) return { actions: [] }
   if (c.category && t.category !== c.category) return { actions: [] }
+  if (c.bundle) {
+    const meta = db.getThreadAiMeta?.(t.id)
+    if (!meta || meta.bundle !== c.bundle) return { actions: [] }
+  }
   if (c.hasSignInCode && !t.signInCode) return { actions: [] }
   if (c.olderThanHours && c.olderThanHours > 0 && (Date.now() - t.lastMessageAt) / 3600_000 < c.olderThanHours) {
     return { actions: [] }
@@ -99,8 +105,10 @@ export async function evaluateRuleActionsForThread(
     if (!matched) return { actions: [] }
   }
 
-  const aiOnly = Boolean(aiPrompt) && !c.fromContains && !c.subjectContains && !c.bodyContains && !c.category && !c.hasSignInCode
-  if (!aiOnly || knownSenders.has(t.latestFrom.email.toLowerCase().trim())) return { actions: rule.actions }
+  // V2-07: Any rule using an untrusted aiPrompt must enforce unknown-sender safety on destructive actions
+  // even when combined with broad deterministic conditions (e.g., category or subjectContains).
+  const usesAiPrompt = Boolean(aiPrompt)
+  if (!usesAiPrompt || knownSenders.has(t.latestFrom.email.toLowerCase().trim())) return { actions: rule.actions }
   return { actions: rule.actions.filter((a) => a.type === 'star' || a.type === 'notify' || a.type === 'preDraft') }
 }
 
@@ -108,7 +116,8 @@ export async function evaluateRuleActionsForThread(
 export async function ruleActionsForThread(
   t: ThreadSummary,
   rule: AutopilotRule,
-  db: Pick<GlassmailDB, 'getSettings' | 'getRuleAiAnswer' | 'saveRuleAiAnswer'>,
+  db: Pick<GlassmailDB, 'getSettings' | 'getRuleAiAnswer' | 'saveRuleAiAnswer'> &
+    Partial<Pick<GlassmailDB, 'getThreadAiMeta'>>,
   secrets: SecretReader,
   knownSenders: Set<string>,
   onError?: (err: RuleEvaluationError) => void

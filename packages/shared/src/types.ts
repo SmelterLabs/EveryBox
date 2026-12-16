@@ -561,6 +561,7 @@ export interface AutopilotCondition {
   subjectContains?: string
   bodyContains?: string
   category?: 'people' | 'updates'
+  bundle?: ThreadAIBundle
   hasSignInCode?: boolean
   olderThanHours?: number
   aiPrompt?: string
@@ -584,6 +585,25 @@ export interface AutopilotRule {
   source?: 'manual' | 'learned'
 }
 
+export interface AutopilotRulePreviewMatch {
+  threadId: string
+  subject: string
+  fromName: string
+  fromEmail: string
+  lastMessageAt: number
+  actions: AutopilotAction[]
+}
+
+export interface AutopilotRulePreviewResult {
+  scannedCount: number
+  matchedCount: number
+  matches: AutopilotRulePreviewMatch[]
+  skippedBySafetyCount: number
+  error?: string
+}
+
+export type AutopilotUndoAction = 'restoreInbox' | 'markUnread' | 'unstar'
+
 export interface AutopilotLogEntry {
   id: string
   ruleId?: string
@@ -592,7 +612,8 @@ export interface AutopilotLogEntry {
   threadSubject?: string
   actionSummary: string
   actionType?: string
-  undoAction?: 'restoreInbox' | 'markUnread' | 'unstar' | null
+  undoAction?: AutopilotUndoAction | null
+  undoActions?: AutopilotUndoAction[] | null
   undoneAt?: number | null
   createdAt: number
 }

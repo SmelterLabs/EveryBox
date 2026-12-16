@@ -10,6 +10,7 @@ import type {
   AssistantResponse,
   AutopilotLogEntry,
   AutopilotRule,
+  AutopilotRulePreviewResult,
   CalendarEvent,
   CalendarSyncResult,
   ComposerAttachment,
@@ -357,7 +358,15 @@ const api = {
     prompt: string
   ): Promise<{ rule: Omit<AutopilotRule, 'id' | 'runCount' | 'lastRunAt' | 'createdAt'>; usedAI: boolean }> =>
     ipcRenderer.invoke('autopilot:compile-rule', prompt),
+  previewAutopilotRule: (
+    rule: Omit<AutopilotRule, 'id' | 'runCount' | 'lastRunAt' | 'createdAt'> & { id?: string }
+  ): Promise<AutopilotRulePreviewResult> => ipcRenderer.invoke('autopilot:preview-rule', rule),
   saveAutopilotRule: (rule: AutopilotRule): Promise<AutopilotRule> => ipcRenderer.invoke('autopilot:save-rule', rule),
+  updateAutopilotRule: (
+    ruleId: string,
+    patch: Partial<Pick<AutopilotRule, 'name' | 'prompt' | 'enabled' | 'conditions' | 'actions'>>
+  ): Promise<{ ok: boolean; rule?: AutopilotRule; error?: string }> =>
+    ipcRenderer.invoke('autopilot:update-rule', ruleId, patch),
   toggleAutopilotRule: (id: string, enabled: boolean): Promise<{ ok: boolean }> =>
     ipcRenderer.invoke('autopilot:toggle-rule', id, enabled),
   deleteAutopilotRule: (id: string): Promise<{ ok: boolean }> => ipcRenderer.invoke('autopilot:delete-rule', id),
@@ -409,6 +418,12 @@ const api = {
     ipcRenderer.invoke('voices:learn', opts),
   saveVoiceProfile: (profile: VoiceProfile): Promise<{ ok: boolean }> => ipcRenderer.invoke('voices:save', profile),
   deleteVoiceProfile: (id: string): Promise<{ ok: boolean }> => ipcRenderer.invoke('voices:delete', id),
+  previewVoiceSample: (opts: {
+    voice: VoiceProfile
+    scenario?: string
+    accountName?: string
+  }): Promise<{ sample: string; providerLabel: string; error?: string }> =>
+    ipcRenderer.invoke('voices:preview-sample', opts),
 
   // Utilities & MCP
   copyText: (text: string, notifyLabel?: string): Promise<{ ok: boolean }> =>
