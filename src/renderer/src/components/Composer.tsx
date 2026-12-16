@@ -583,9 +583,10 @@ export const Composer: React.FC = () => {
     if (composer.bodyHtml) {
       const split = splitDraftHtml(composer.bodyHtml)
       initHtml = split.bodyHtml
-      initRestoredQuote = composer.quotedMessage ? '' : split.quotedHtml
+      initRestoredQuote = composer.quotedMessage ? '' : split.quotedHtml || composer.restoredQuotedHtml || ''
     } else {
       initHtml = plainTextToRichHtml(composer.body)
+      initRestoredQuote = composer.quotedMessage ? '' : composer.restoredQuotedHtml || ''
     }
     const initAttachments = composer.attachments || []
 
@@ -598,7 +599,7 @@ export const Composer: React.FC = () => {
       if (saved.bccChips.length > 0 && initBcc.length === 0) initBcc = saved.bccChips
       if (saved.subject && !initSubject) initSubject = saved.subject
       initHtml = saved.bodyHtml ? splitDraftHtml(saved.bodyHtml).bodyHtml : plainTextToRichHtml(saved.bodyText)
-      initRestoredQuote = composer.quotedMessage ? '' : saved.restoredQuotedHtml || ''
+      initRestoredQuote = composer.quotedMessage ? '' : saved.restoredQuotedHtml || initRestoredQuote
       setSaveStatus('restored')
     } else {
       setSaveStatus('idle')
@@ -652,6 +653,7 @@ export const Composer: React.FC = () => {
     composer.bodyHtml,
     composer.accountId,
     composer.quotedMessage,
+    composer.restoredQuotedHtml,
     autosaveKey
   ])
 
@@ -814,7 +816,8 @@ export const Composer: React.FC = () => {
     draftThreadId: composer.draftThreadId,
     draftRemoteId: composer.draftRemoteId,
     attachments,
-    quotedMessage: composer.quotedMessage
+    quotedMessage: composer.quotedMessage,
+    restoredQuotedHtml: composer.quotedMessage ? undefined : restoredQuotedHtml || undefined
   })
 
   // Flush current dirty draft to Drafts folder when switching away from a minimized draft
@@ -1020,6 +1023,11 @@ export const Composer: React.FC = () => {
 
   const sendShortcut = getEffectiveShortcut('send', settings?.shortcuts)
 
+  // Always invoke the latest render's handlers from keydown so toggles like
+  // includeSignature, includeQuotedInSend, and restoredQuotedHtml are never stale.
+  const keyHandlersRef = useRef({ initiateSend, handleSafeClose })
+  keyHandlersRef.current = { initiateSend, handleSafeClose }
+
   useEffect(() => {
     if (!composer.open || isMinimized) return
     const onKey = (e: KeyboardEvent) => {
@@ -1030,7 +1038,7 @@ export const Composer: React.FC = () => {
       }
       if (matchesCombo(e, sendShortcut)) {
         e.preventDefault()
-        initiateSend()
+        keyHandlersRef.current.initiateSend()
         return
       }
       if (e.key === 'Escape') {
@@ -1040,7 +1048,7 @@ export const Composer: React.FC = () => {
           setShowSchedule(false)
           setShowLinkPopover(false)
         } else {
-          void handleSafeClose()
+          void keyHandlersRef.current.handleSafeClose()
         }
       }
     }
@@ -1050,23 +1058,10 @@ export const Composer: React.FC = () => {
     composer.open,
     isMinimized,
     sendShortcut,
-    accountId,
-    toChips,
-    toInput,
-    ccChips,
-    ccInput,
-    bccChips,
-    bccInput,
-    subject,
-    bodyHtml,
-    bodyText,
-    attachments,
-    includeQuotedInSend,
     showAccountMenu,
     showSnippets,
     showSchedule,
-    showLinkPopover,
-    isDirty
+    showLinkPopover
   ])
 
   if (!composer.open) return null

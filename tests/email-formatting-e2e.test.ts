@@ -1,14 +1,20 @@
 // @vitest-environment jsdom
+import React, { act } from 'react'
+import { createRoot, type Root } from 'react-dom/client'
 import { simpleParser } from 'mailparser'
-import { describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { buildGmailRawMime } from '../src/main/mail/gmail-sync'
 import { isSafeInlineImageMime } from '../src/main/mail/inline-cid'
 import { OUTGOING_HTML_ROOT_STYLE } from '../src/main/mail/rfc822-builder'
 import { buildAIDraftSendPayload } from '../src/renderer/src/components/AIDraftCard'
+import { Composer } from '../src/renderer/src/components/Composer'
+import { useAppStore } from '../src/renderer/src/store/useAppStore'
 import { composeOutgoingEmail } from '../src/renderer/src/utils/composerHtml'
 import { collapseQuotedReplies } from '../src/renderer/src/utils/quoteCollapse'
 import { sanitizeEmailHtml } from '../src/renderer/src/utils/sanitizeHtml'
-import type { Message, SendEmailPayload, ThreadDetail } from '../src/shared/types'
+import type { Account, AppSettings, Message, SendEmailPayload, ThreadDetail } from '../src/shared/types'
+
+;(globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
 
 describe('end-to-end email formatting integration', () => {
   it('round-trips Composer HTML+text through multipart/alternative MIME and incoming reader quote collapse', async () => {
@@ -132,5 +138,197 @@ describe('end-to-end email formatting integration', () => {
 
     expect(isSafeInlineImageMime('image/svg+xml')).toBe(false)
     expect(sanitizeEmailHtml('<img src="data:image/svg+xml;base64,AAAA" alt="no">').html).not.toContain('data:image/svg+xml')
+  })
+})
+
+describe('Composer draft quote undo and send shortcut signature regressions', () => {
+  const TEST_ACCOUNT: Account = {
+    id: 'acc-1',
+    name: 'Work Mail',
+    email: 'alex@example.com',
+    provider: 'gmail',
+    color: '#2563eb',
+    signatureHtml: '<p>Best,<br>Alex Rivera</p>',
+    isEnabled: true,
+    syncStatus: 'idle'
+  }
+
+  const TEST_SETTINGS: AppSettings = {
+    theme: 'dark',
+    uiTheme: 'everybox',
+    density: 'comfortable',
+    undoSendSeconds: 5,
+    privacy: {
+      blockRemoteImages: true,
+      stripTrackingPixels: true,
+      trustedImageSenders: []
+    },
+    ai: {
+      provider: 'none'
+    },
+    autopilot: {
+      autoPreDraftPeople: false,
+      preDraftDisabledAccountIds: [],
+      preDraftAlwaysSenders: [],
+      preDraftExcludedSenders: [],
+      waitingDismissedThreadIds: [],
+      autoClean2FAHours: null
+    }
+  } as AppSettings
+
+  let container: HTMLDivElement
+  let root: Root
+  let queuedPayloads: SendEmailPayload[]
+  const originalQueueSendWithUndo = useAppStore.getState().queueSendWithUndo
+
+  beforeEach(() => {
+    localStorage.clear()
+    queuedPayloads = []
+    vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => {
+      cb(0)
+      return 1
+    })
+    ;(window as unknown as { glassmail: Record<string, unknown> }).glassmail = {
+      saveDraft: vi.fn().mockResolvedValue({ ok: true }),
+      sendEmail: vi.fn().mockResolvedValue({ ok: true }),
+      searchContacts: vi.fn().mockResolvedValue([]),
+      listAccounts: vi.fn().mockResolvedValue([TEST_ACCOUNT]),
+      listWorkspaces: vi.fn().mockResolvedValue([]),
+      listFolders: vi.fn().mockResolvedValue([]),
+      getMailboxCounts: vi.fn().mockResolvedValue({}),
+      listSnippets: vi.fn().mockResolvedValue([]),
+      listReminders: vi.fn().mockResolvedValue([]),
+      listPreDrafts: vi.fn().mockResolvedValue([]),
+      listAutopilotRules: vi.fn().mockResolvedValue([]),
+      listAutopilotLogs: vi.fn().mockResolvedValue([]),
+      listHabitSuggestions: vi.fn().mockResolvedValue([]),
+      listSenderProfiles: vi.fn().mockResolvedValue([]),
+      listVoiceProfiles: vi.fn().mockResolvedValue([]),
+      listThreads: vi.fn().mockResolvedValue([]),
+      listCalendarEvents: vi.fn().mockResolvedValue([]),
+      loadThreadAiMetaBatch: vi.fn().mockResolvedValue({})
+    }
+
+    useAppStore.setState({
+      accounts: [TEST_ACCOUNT],
+      settings: TEST_SETTINGS,
+      snippets: [],
+      toast: null,
+      queueSendWithUndo: (payload, draftRestore, seconds) => {
+        queuedPayloads.push(payload)
+        originalQueueSendWithUndo(payload, draftRestore, seconds)
+      },
+      composer: {
+        open: false,
+        minimized: false,
+        sessionId: 0,
+        mode: 'new',
+        accountId: TEST_ACCOUNT.id,
+        to: '',
+        cc: '',
+        bcc: '',
+        subject: '',
+        body: ''
+      }
+    })
+
+    container = document.createElement('div')
+    document.body.appendChild(container)
+    root = createRoot(container)
+  })
+
+  afterEach(async () => {
+    await act(async () => {
+      root.unmount()
+    })
+    useAppStore.setState({ queueSendWithUndo: originalQueueSendWithUndo })
+    container.remove()
+    vi.unstubAllGlobals()
+    vi.restoreAllMocks()
+  })
+
+  it('preserves a saved draft quote across Draft saved undo and Undo send', async () => {
+    const savedDraftHtml =
+      '<p>Following up on this.</p><div data-everybox-quote="true"><div class="gmail_quote"><div>On Mon, Oct 12, 2026 Sam wrote:</div><blockquote>Original question from Sam.</blockquote></div></div>'
+
+    await act(async () => {
+      root.render(React.createElement(Composer))
+      useAppStore.getState().openComposer({
+        mode: 'reply',
+        accountId: TEST_ACCOUNT.id,
+        to: 'sam@example.com',
+        subject: 'Re: Follow-up',
+        body: 'Following up on this.',
+        bodyHtml: savedDraftHtml,
+        draftThreadId: 'acc-1|draft-1',
+        draftRemoteId: 'draft-1'
+      })
+    })
+
+    // Close via Escape ("Draft saved" toast) and trigger Undo
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+    })
+    const draftSavedToast = useAppStore.getState().toast
+    expect(draftSavedToast?.message).toBe('Draft saved')
+    expect(draftSavedToast?.undo).toBeTypeOf('function')
+
+    await act(async () => {
+      await draftSavedToast!.undo!()
+    })
+
+    // Send via Ctrl+Enter, then trigger Undo send
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true, bubbles: true }))
+    })
+    expect(queuedPayloads).toHaveLength(1)
+    expect(queuedPayloads[0]?.bodyHtml).toContain('Original question from Sam.')
+    expect(queuedPayloads[0]?.bodyText).toContain('Original question from Sam.')
+
+    const sendToast = useAppStore.getState().toast
+    expect(sendToast?.undo).toBeTypeOf('function')
+    await act(async () => {
+      await sendToast!.undo!()
+    })
+
+    // Send again from the restored composer — quoted conversation must STILL be included
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true, bubbles: true }))
+    })
+    expect(queuedPayloads).toHaveLength(2)
+    expect(queuedPayloads[1]?.bodyHtml).toContain('Original question from Sam.')
+    expect(queuedPayloads[1]?.bodyText).toContain('Original question from Sam.')
+  })
+
+  it('honors unchecking Include signature when sending via keyboard shortcut without typing again', async () => {
+    await act(async () => {
+      root.render(React.createElement(Composer))
+      useAppStore.getState().openComposer({
+        mode: 'new',
+        accountId: TEST_ACCOUNT.id,
+        to: 'sam@example.com',
+        subject: 'Quick note',
+        body: 'Just a quick note.'
+      })
+    })
+
+    const sigCheckbox = container.querySelector('input[type="checkbox"]') as HTMLInputElement | null
+    expect(sigCheckbox).not.toBeNull()
+    expect(sigCheckbox!.checked).toBe(true)
+
+    // Uncheck "Include signature" and immediately press Ctrl+Enter without editing body text
+    await act(async () => {
+      sigCheckbox!.click()
+    })
+    expect(sigCheckbox!.checked).toBe(false)
+
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true, bubbles: true }))
+    })
+
+    expect(queuedPayloads).toHaveLength(1)
+    expect(queuedPayloads[0]?.bodyHtml).not.toContain('Alex Rivera')
+    expect(queuedPayloads[0]?.bodyHtml).not.toContain('data-everybox-signature')
+    expect(queuedPayloads[0]?.bodyText).not.toContain('Alex Rivera')
   })
 })
