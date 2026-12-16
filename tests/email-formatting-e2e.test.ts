@@ -265,6 +265,13 @@ describe('Composer draft quote undo and send shortcut signature regressions', ()
       })
     })
 
+    // Edit the reopened draft so closing via Escape saves changes and shows "Draft saved"
+    const editor = container.querySelector('[role="textbox"][aria-label="Message body"]') as HTMLDivElement
+    await act(async () => {
+      editor.innerHTML = '<p>Following up on this — updated.</p>'
+      editor.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+
     // Close via Escape ("Draft saved" toast) and trigger Undo
     await act(async () => {
       window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
