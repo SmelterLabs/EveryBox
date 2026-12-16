@@ -768,6 +768,9 @@ export interface AssistantResponse {
 }
 
 export interface ThreadAISummary {
+  ok?: boolean
+  error?: string
+  retryable?: boolean
   gist: string
   actionItems: string[]
   keyDates: string[]
