@@ -12,7 +12,8 @@ import {
 } from './utils/shortcuts'
 import { buildReplyComposerState } from './utils/replyHelper'
 import { formatSnoozeLabel, getTomorrowMorningTime } from './utils/snoozeTime'
-import { useAppStore } from './store/useAppStore'
+import { useAppStore, type DataUpdatePayload } from './store/useAppStore'
+import { ErrorBoundary } from './components/ErrorBoundary'
 import { Sidebar } from './components/Sidebar'
 import { ThreadList } from './components/ThreadList'
 import { ThreadReader } from './components/ThreadReader'
@@ -170,6 +171,8 @@ export const App: React.FC = () => {
     activeAccountIds,
     activeWorkspaceId,
     activeView,
+    activeMailbox,
+    activeFolderName,
     selectedThreadId,
     selectedThread,
     checkedThreadIds,
@@ -364,8 +367,8 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     void bootstrap()
-    const unsubData = window.glassmail.onDataUpdated(() => {
-      void refreshAll()
+    const unsubData = window.glassmail.onDataUpdated((...args: unknown[]) => {
+      void useAppStore.getState().refreshTopics(args[0] as DataUpdatePayload)
     })
     const unsubFocus = window.glassmail.onFocusThread((threadId) => {
       setActiveView('mail')
@@ -684,7 +687,14 @@ export const App: React.FC = () => {
   const overlays = (
     <>
       {/* Overlays */}
-      <Composer />
+      <ErrorBoundary
+        paneName="Composer"
+        resetKey={composer.sessionId ?? (composer.open ? 'open' : 'closed')}
+        fallbackClassName="fixed bottom-6 right-6 z-50 w-[420px] max-w-[calc(100vw-2rem)]"
+        fallbackStyle={{ background: 'transparent' }}
+      >
+        <Composer />
+      </ErrorBoundary>
       <CommandPalette />
       <MoveToFolderModal />
       <SettingsModal />
@@ -1353,12 +1363,27 @@ export const App: React.FC = () => {
                 aria-hidden="true"
               />
               <div className="fixed bottom-0 left-0 top-[48px] z-40 flex shadow-2xl">
-                <Sidebar width={Math.min(sidebarWidth, Math.max(220, viewportWidth - 48))} />
+                <ErrorBoundary
+                  paneName="Sidebar"
+                  fallbackClassName="flex h-full shrink-0 items-center justify-center border-r p-4"
+                  fallbackStyle={{
+                    width: Math.min(sidebarWidth, Math.max(220, viewportWidth - 48)),
+                    borderColor: 'var(--border-subtle)'
+                  }}
+                >
+                  <Sidebar width={Math.min(sidebarWidth, Math.max(220, viewportWidth - 48))} />
+                </ErrorBoundary>
               </div>
             </>
           ) : (
             <>
-              <Sidebar width={effectiveSidebarWidth} />
+              <ErrorBoundary
+                paneName="Sidebar"
+                fallbackClassName="flex h-full shrink-0 items-center justify-center border-r p-4"
+                fallbackStyle={{ width: effectiveSidebarWidth, borderColor: 'var(--border-subtle)' }}
+              >
+                <Sidebar width={effectiveSidebarWidth} />
+              </ErrorBoundary>
               <div
                 onMouseDown={(e) =>
                   startResize(
@@ -1382,20 +1407,54 @@ export const App: React.FC = () => {
           )
         )}
 
-        {activeView === 'calendar' && <CalendarView />}
-        {activeView === 'triage' && <TriageView />}
-        {activeView === 'subscriptions' && <SubscriptionsView />}
-        {activeView === 'autopilot' && <AutopilotView />}
+        {activeView === 'calendar' && (
+          <ErrorBoundary paneName="Calendar">
+            <CalendarView />
+          </ErrorBoundary>
+        )}
+        {activeView === 'triage' && (
+          <ErrorBoundary paneName="Triage">
+            <TriageView />
+          </ErrorBoundary>
+        )}
+        {activeView === 'subscriptions' && (
+          <ErrorBoundary paneName="Subscriptions">
+            <SubscriptionsView />
+          </ErrorBoundary>
+        )}
+        {activeView === 'autopilot' && (
+          <ErrorBoundary paneName="Autopilot">
+            <AutopilotView />
+          </ErrorBoundary>
+        )}
         {(activeView === 'mail' || activeView === 'assistant') && (
           isSinglePaneMail ? (
             selectedThreadId ? (
-              <ThreadReader />
+              <ErrorBoundary paneName="Message Reader" resetKey={selectedThreadId}>
+                <ThreadReader />
+              </ErrorBoundary>
             ) : (
-              <ThreadList width={viewportWidth} />
+              <ErrorBoundary
+                paneName="Message List"
+                resetKey={`${activeMailbox}:${activeFolderName ?? ''}`}
+                fallbackClassName="flex h-full flex-1 items-center justify-center p-4"
+              >
+                <ThreadList width={viewportWidth} />
+              </ErrorBoundary>
             )
           ) : (
             <>
-              <ThreadList width={effectiveThreadListWidth} />
+              <ErrorBoundary
+                paneName="Message List"
+                resetKey={`${activeMailbox}:${activeFolderName ?? ''}`}
+                fallbackClassName="flex h-full shrink-0 items-center justify-center border-r p-4"
+                fallbackStyle={{
+                  width: effectiveThreadListWidth,
+                  borderColor: 'var(--border-subtle)'
+                }}
+              >
+                <ThreadList width={effectiveThreadListWidth} />
+              </ErrorBoundary>
               <div
                 onMouseDown={(e) =>
                   startResize(
@@ -1415,7 +1474,15 @@ export const App: React.FC = () => {
                 className="group relative z-10 -ml-0.5 w-1.5 shrink-0 cursor-col-resize transition-colors hover:bg-[var(--accent)]/40"
                 title="Drag to resize message list (double-click to reset)"
               />
-              {selectedThreadId ? <ThreadReader /> : <TodayBrief />}
+              {selectedThreadId ? (
+                <ErrorBoundary paneName="Message Reader" resetKey={selectedThreadId}>
+                  <ThreadReader />
+                </ErrorBoundary>
+              ) : (
+                <ErrorBoundary paneName="Today Brief">
+                  <TodayBrief />
+                </ErrorBoundary>
+              )}
             </>
           )
         )}
@@ -1433,7 +1500,16 @@ export const App: React.FC = () => {
                 data-testid="assistant-overlay-drawer"
                 className="fixed bottom-0 right-0 top-[48px] z-40 flex shadow-2xl"
               >
-                <AssistantView width={Math.min(assistantWidth, Math.max(280, viewportWidth - 24))} />
+                <ErrorBoundary
+                  paneName="AI Assistant"
+                  fallbackClassName="flex h-full items-center justify-center border-l p-4"
+                  fallbackStyle={{
+                    width: Math.min(assistantWidth, Math.max(280, viewportWidth - 24)),
+                    borderColor: 'var(--border-subtle)'
+                  }}
+                >
+                  <AssistantView width={Math.min(assistantWidth, Math.max(280, viewportWidth - 24))} />
+                </ErrorBoundary>
               </div>
             </>
           ) : (
@@ -1457,7 +1533,13 @@ export const App: React.FC = () => {
                 className="group relative z-10 -mr-0.5 w-1.5 shrink-0 cursor-col-resize transition-colors hover:bg-[var(--accent)]/40"
                 title="Drag to resize AI Assistant (double-click to reset)"
               />
-              <AssistantView width={effectiveAssistantWidth} />
+              <ErrorBoundary
+                paneName="AI Assistant"
+                fallbackClassName="flex h-full shrink-0 items-center justify-center border-l p-4"
+                fallbackStyle={{ width: effectiveAssistantWidth, borderColor: 'var(--border-subtle)' }}
+              >
+                <AssistantView width={effectiveAssistantWidth} />
+              </ErrorBoundary>
             </>
           )
         )}

@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import {
+  AlertCircle,
   Archive,
   Bell,
   BellOff,
@@ -60,7 +61,14 @@ import {
   isCustomAccountIcon,
   resizeImageFileToIconDataUrl
 } from './AccountIcon'
-import type { Account, AccountIconId, Folder, MailboxId, OutlookFocusedMode } from '../../../shared/types'
+import type {
+  Account,
+  AccountIconId,
+  Folder,
+  MailboxId,
+  OutlookFocusedMode,
+  SyncErrorKind
+} from '../../../shared/types'
 
 const THREAD_DND_MIME = 'application/x-everybox-threads'
 const SPRING_LOAD_DELAY_MS = 550
@@ -77,6 +85,21 @@ const COLOR_SWATCHES = [
   '#818CF8',
   '#94A3B8'
 ]
+
+export type AccountSyncErrorKind = 'auth' | 'transient'
+
+const AUTH_ERROR_PATTERN =
+  /invalid_grant|invalid_client|unauthorized|\b401\b|auth(?:orization|entication)?\s+(?:expired|failed|invalid|revoked|required)|token\s+(?:expired|revoked|invalid)|re-?auth(?:enticate)?|please reconnect|login failed|invalid credentials|application-specific password|oauth/i
+
+export function classifyAccountSyncError(
+  syncError?: string | null,
+  syncErrorKind?: SyncErrorKind | null
+): AccountSyncErrorKind | null {
+  if (syncErrorKind === 'auth') return 'auth'
+  const msg = syncError?.trim()
+  if (!msg) return syncErrorKind ? 'transient' : null
+  return AUTH_ERROR_PATTERN.test(msg) ? 'auth' : 'transient'
+}
 
 export const Sidebar: React.FC<{ width?: number }> = ({ width = 244 }) => {
   const {
@@ -152,6 +175,50 @@ export const Sidebar: React.FC<{ width?: number }> = ({ width = 244 }) => {
     folder: Folder
   } | null>(null)
   const [syncClockMs, setSyncClockMs] = useState(() => Date.now())
+  const [busySyncAccountIds, setBusySyncAccountIds] = useState<Record<string, 'retry' | 'reconnect'>>({})
+
+  const handleRetryAccountSync = async (acc: Account) => {
+    setBusySyncAccountIds((prev) => ({ ...prev, [acc.id]: 'retry' }))
+    try {
+      await triggerSync()
+    } finally {
+      setBusySyncAccountIds((prev) => {
+        const next = { ...prev }
+        delete next[acc.id]
+        return next
+      })
+    }
+  }
+
+  const handleReconnectAccount = async (acc: Account) => {
+    if (acc.provider !== 'gmail') {
+      const section = acc.provider === 'imap' ? 'imap' : acc.provider === 'outlook-local' ? 'outlook' : undefined
+      openSettings('accounts', section)
+      showToast(`Update credentials for ${acc.name} in Settings`)
+      return
+    }
+    setBusySyncAccountIds((prev) => ({ ...prev, [acc.id]: 'reconnect' }))
+    try {
+      const res = await window.glassmail.connectGmail()
+      if (res.ok) {
+        await refreshAll()
+        showToast(`Reconnected ${acc.name}`)
+      } else {
+        showToast(res.error || `Could not reconnect ${acc.name}`)
+        if (res.error && /oauth|client|settings/i.test(res.error)) {
+          openSettings('accounts', 'gmail')
+        }
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : `Could not reconnect ${acc.name}`)
+    } finally {
+      setBusySyncAccountIds((prev) => {
+        const next = { ...prev }
+        delete next[acc.id]
+        return next
+      })
+    }
+  }
 
   useEffect(() => {
     const id = window.setInterval(() => setSyncClockMs(Date.now()), 30_000)
@@ -188,13 +255,19 @@ export const Sidebar: React.FC<{ width?: number }> = ({ width = 244 }) => {
       }
     }
     if (errored.length > 0) {
+      const authErrored = errored.filter((a) => classifyAccountSyncError(a.syncError, a.syncErrorKind) === 'auth')
       const details = errored.map((a) => `${a.name}: ${a.syncError || 'Sync failed'}`).join('\n')
+      const allAuth = authErrored.length === errored.length
       return {
         syncing: false,
         dotColor: 'var(--danger)',
         label: 'Send / Receive',
-        ageText: `${errored.length} err`,
-        tooltip: `Click to retry Send / Receive\n${details}`
+        ageText: allAuth ? `${authErrored.length} auth` : `${errored.length} err`,
+        tooltip: `${
+          authErrored.length > 0
+            ? 'Reconnect account or click to retry Send / Receive'
+            : 'Click to retry Send / Receive'
+        }\n${details}`
       }
     }
     if (realAccounts.length === 0) {
@@ -1484,6 +1557,11 @@ export const Sidebar: React.FC<{ width?: number }> = ({ width = 244 }) => {
                 : hasWash
                   ? `linear-gradient(90deg, color-mix(in srgb, ${acc.color} var(--account-wash-active, 13%), transparent) 0%, color-mix(in srgb, ${acc.color} var(--account-wash-tail, 4%), transparent) 45%, transparent 82%)`
                   : undefined
+              const hasSyncError = acc.isEnabled && !acc.isDemo && (acc.syncStatus === 'error' || Boolean(acc.syncError))
+              const syncErrorKind = hasSyncError
+                ? classifyAccountSyncError(acc.syncError, acc.syncErrorKind) || 'transient'
+                : null
+              const busySyncAction = busySyncAccountIds[acc.id]
               return (
                 <div key={acc.id}>
                   <div
@@ -1641,8 +1719,10 @@ export const Sidebar: React.FC<{ width?: number }> = ({ width = 244 }) => {
                           {acc.isDemo ? ' · Demo' : ''}
                           {!acc.isEnabled ? (
                             <span style={{ color: 'var(--warning)' }}> · Paused</span>
-                          ) : acc.syncError ? (
-                            <span style={{ color: 'var(--danger)' }}> · Sync issue</span>
+                          ) : hasSyncError ? (
+                            <span style={{ color: 'var(--danger)' }}>
+                              {syncErrorKind === 'auth' ? ' · Needs reconnect' : ' · Sync error'}
+                            </span>
                           ) : null}
                         </span>
                       </button>
@@ -1670,6 +1750,64 @@ export const Sidebar: React.FC<{ width?: number }> = ({ width = 244 }) => {
                       {renderCounts(acc.totalCount, acc.unreadCount)}
                     </div>
                   </div>
+
+                  {hasSyncError && (
+                    <div
+                      data-account-sync-error={acc.id}
+                      data-sync-error-kind={syncErrorKind || 'transient'}
+                      className="mx-1 mt-1 flex items-center justify-between gap-2 rounded-lg border px-2 py-1 text-[11px]"
+                      style={{
+                        background: 'rgba(240, 96, 96, 0.10)',
+                        borderColor: 'rgba(240, 96, 96, 0.25)',
+                        color: 'var(--danger)'
+                      }}
+                    >
+                      <span
+                        className="flex min-w-0 items-center gap-1.5"
+                        title={acc.syncError || 'Sync failed'}
+                      >
+                        <AlertCircle size={12} className="shrink-0" />
+                        <span className="truncate">
+                          {syncErrorKind === 'auth'
+                            ? 'Authorization expired'
+                            : acc.syncError || 'Sync failed'}
+                        </span>
+                      </span>
+                      {syncErrorKind === 'auth' ? (
+                        <button
+                          type="button"
+                          disabled={Boolean(busySyncAction)}
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            void handleReconnectAccount(acc)
+                          }}
+                          aria-label={`Reconnect ${acc.name}`}
+                          className="shrink-0 rounded-md px-2 py-0.5 text-[10.5px] font-semibold text-white transition hover:brightness-110 disabled:opacity-60"
+                          style={{ background: 'var(--danger)' }}
+                        >
+                          {busySyncAction === 'reconnect' ? 'Reconnecting…' : 'Reconnect'}
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={Boolean(busySyncAction) || isSyncing}
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            void handleRetryAccountSync(acc)
+                          }}
+                          aria-label={`Retry sync for ${acc.name}`}
+                          className="shrink-0 rounded-md border px-2 py-0.5 text-[10.5px] font-semibold transition hover:bg-[var(--bg-hover)] disabled:opacity-60"
+                          style={{
+                            borderColor: 'rgba(240, 96, 96, 0.45)',
+                            color: 'var(--danger)',
+                            background: 'var(--bg-main)'
+                          }}
+                        >
+                          {busySyncAction === 'retry' ? 'Retrying…' : 'Retry'}
+                        </button>
+                      )}
+                    </div>
+                  )}
 
                   {/* Per-account folder tree: System folders first, 1px divider, nested custom folders, hidden toggle */}
                   {isExpanded && (

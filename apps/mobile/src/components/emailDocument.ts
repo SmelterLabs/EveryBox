@@ -16,6 +16,42 @@ const KEPT_ATTRIBUTES = new Set([
   'align', 'alt', 'bgcolor', 'border', 'cellpadding', 'cellspacing', 'class', 'color', 'colspan', 'dir',
   'face', 'height', 'href', 'lang', 'rowspan', 'size', 'src', 'style', 'title', 'valign', 'width'
 ])
+// Match desktop's raster-only data:image allowlist so data:image/svg+xml is never rendered.
+const SAFE_DATA_IMAGE_URI_RE = /^data:image\/(?:png|jpe?g|gif|webp|bmp|avif);base64,/i
+const SAFE_CSS_URL = String.raw`(?:https:|cid:|data:image\/(?:png|jpe?g|gif|webp|bmp|avif);base64,)`
+
+function decodeCssEscapes(css: string): string {
+  return css.replace(/\\(?:([0-9a-f]{1,6})[ \t\n\r\f]?|([\s\S])|$)/gi, (_match, hex?: string, char?: string) => {
+    if (hex) {
+      const code = parseInt(hex, 16)
+      return code === 0 || code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff) ? '\ufffd' : String.fromCodePoint(code)
+    }
+    return char === undefined || /[\n\r\f]/.test(char) ? '' : char
+  })
+}
+
+function sanitizeEmailCss(css: string, allowRemoteImages: boolean): string {
+  let out = decodeCssEscapes(css)
+    // Remove leftover backslashes so decoded escapes cannot re-introduce escape sequences
+    .replace(/\\/g, '')
+    // Strip CSS comments so `position/**/:/**/fixed` cannot split tokens
+    .replace(/\/\*[\s\S]*?(?:\*\/|$)/g, ' ')
+    // Remove @import rules that can fetch remote stylesheets
+    .replace(/@import\b[^;]*(?:;|$)/gi, '')
+    // Block CSS overlay positioning that can spoof app chrome or hijack clicks
+    .replace(/\bposition\s*:\s*(?:fixed|absolute)\b/gi, 'position: static')
+    // Neutralize legacy expression/binding and unsafe CSS functions
+    .replace(/(?:-webkit-)?image-set\s*\(|(?:-webkit-)?cross-fade\s*\(|\bsrc\s*\(/gi, 'blocked(')
+    .replace(/expression\s*\(/gi, 'blocked(')
+    .replace(/behavior\s*:/gi, 'blocked:')
+    .replace(/-moz-binding\s*:/gi, 'blocked:')
+    // Neutralize CSS url(...) pointing to data:image/svg+xml or any non-allowlisted scheme
+    .replace(new RegExp(String.raw`url\s*\((?!\s*['"]?\s*${SAFE_CSS_URL})[^)]*\)`, 'gi'), 'url(blocked:)')
+  if (!allowRemoteImages) {
+    out = out.replace(/url\s*\(\s*['"]?\s*https:[^)]*\)/gi, 'url(blocked:)')
+  }
+  return out
+}
 
 /**
  * Turns an email body into the complete document the reader WebView shows.
@@ -113,7 +149,10 @@ export function buildEmailDocument(
     if (!isClosing && (DROPPED_WITH_CONTENT.has(name) || name === 'style')) {
       const end = lower.indexOf(`</${name}`, i)
       const contentEnd = end === -1 ? rawHtml.length : end
-      if (name === 'style') body += `<style>${rawHtml.slice(i, contentEnd).replace(/</g, '&lt;')}</style>`
+      if (name === 'style') {
+        const safeCss = sanitizeEmailCss(rawHtml.slice(i, contentEnd), allowRemoteImages).replace(/</g, '\\3c ')
+        body += `<style>${safeCss}</style>`
+      }
       i = contentEnd
       continue
     }
@@ -127,6 +166,11 @@ export function buildEmailDocument(
     let dropTag = false
     for (const [attribute, value] of attributes) {
       if (!KEPT_ATTRIBUTES.has(attribute)) continue
+      if (attribute === 'style') {
+        const safeInline = sanitizeEmailCss(decodeHtmlEntities(value), allowRemoteImages)
+        kept += ` style="${safeInline.replace(/"/g, '&quot;')}"`
+        continue
+      }
       if (attribute !== 'href' && attribute !== 'src') {
         kept += ` ${attribute}="${value.replace(/"/g, '&quot;')}"`
         continue
@@ -137,7 +181,7 @@ export function buildEmailDocument(
       const written = ` ${attribute}="${url.replace(/&/g, '&amp;').replace(/"/g, '&quot;')}"`
       if (attribute === 'href') {
         if (/^(?:https:\/\/|mailto:)/i.test(url)) kept += written
-      } else if (/^(?:data:image\/|cid:)/i.test(url) || (allowRemoteImages && /^https:\/\//i.test(url))) {
+      } else if (SAFE_DATA_IMAGE_URI_RE.test(url) || /^cid:/i.test(url) || (allowRemoteImages && /^https:\/\//i.test(url))) {
         kept += written
       } else {
         if (/^https:\/\//i.test(url)) hadBlockedImages = true

@@ -11,6 +11,7 @@ import {
   View
 } from 'react-native'
 import { useLocalSearchParams, useRouter } from 'expo-router'
+import Constants from 'expo-constants'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import * as Haptics from 'expo-haptics'
 import { ArrowLeft, Check, Laptop, ShieldCheck } from 'lucide-react-native'
@@ -74,7 +75,16 @@ export default function PairDesktopScreen() {
     }
     setPairing(true)
     try {
-      const [existingList, res] = await Promise.all([loadExistingAccounts(), pairWithDesktopBridge(parsedLink)])
+      const platformConsts = Platform.constants as { Brand?: string; Model?: string } | undefined
+      const fallbackModel = [platformConsts?.Brand, platformConsts?.Model].filter(Boolean).join(' ').trim()
+      const deviceName =
+        Constants.deviceName?.trim() ||
+        fallbackModel ||
+        (Platform.OS === 'ios' ? 'iPhone' : Platform.OS === 'android' ? 'Android Phone' : 'Mobile Device')
+      const [existingList, res] = await Promise.all([
+        loadExistingAccounts(),
+        pairWithDesktopBridge({ ...parsedLink, deviceName })
+      ])
       const choices = await planCompanionAccounts(res.accounts, res.credentials.desktopId, existingList)
       setPairedData({ baseUrl: res.baseUrl, credentials: res.credentials, hostName: res.hostName, choices })
       // Select new Desktop accounts and already-paired accounts from this Desktop so re-pairing refreshes LAN IPs/keys

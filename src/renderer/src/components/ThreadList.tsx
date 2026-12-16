@@ -1,4 +1,5 @@
-import React, { useEffect, useMemo, useState } from 'react'
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useShallow } from 'zustand/react/shallow'
 import {
   AlignJustify,
   Archive,
@@ -63,11 +64,77 @@ function initials(name: string): string {
   return ((parts[0]?.[0] || '') + (parts[1]?.[0] || parts[0]?.[1] || '')).toUpperCase() || '?'
 }
 
+export interface VirtualWindowResult {
+  startIndex: number
+  endIndex: number
+  topSpacerPx: number
+  bottomSpacerPx: number
+  totalHeight: number
+}
+
+export function computeVirtualWindow(
+  heights: readonly number[],
+  scrollTop: number,
+  viewportHeight: number,
+  overscan = 6
+): VirtualWindowResult {
+  const count = heights.length
+  if (count === 0) {
+    return { startIndex: 0, endIndex: 0, topSpacerPx: 0, bottomSpacerPx: 0, totalHeight: 0 }
+  }
+
+  const offsets = new Float64Array(count + 1)
+  for (let i = 0; i < count; i++) {
+    offsets[i + 1] = offsets[i] + heights[i]
+  }
+  const totalHeight = offsets[count]
+  const clampedScrollTop = Math.max(0, Math.min(scrollTop, Math.max(0, totalHeight - 1)))
+  const safeViewport = viewportHeight > 0 ? viewportHeight : 640
+  const viewportBottom = clampedScrollTop + safeViewport
+
+  let lo = 0
+  let hi = count - 1
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1
+    if (offsets[mid + 1] <= clampedScrollTop) {
+      lo = mid + 1
+    } else {
+      hi = mid
+    }
+  }
+  const visibleStart = lo
+
+  lo = visibleStart
+  hi = count - 1
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >>> 1
+    if (offsets[mid] < viewportBottom) {
+      lo = mid
+    } else {
+      hi = mid - 1
+    }
+  }
+  const visibleEnd = lo + 1
+
+  const startIndex = Math.max(0, visibleStart - overscan)
+  const endIndex = Math.min(count, visibleEnd + overscan)
+  const topSpacerPx = offsets[startIndex]
+  const bottomSpacerPx = Math.max(0, totalHeight - offsets[endIndex])
+
+  return { startIndex, endIndex, topSpacerPx, bottomSpacerPx, totalHeight }
+}
+
+type VirtualListItem =
+  | { kind: 'group'; key: string; bucket: string; count: number; isCollapsed: boolean }
+  | { kind: 'thread'; key: string; thread: ThreadSummary; bucket: string }
+
 export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
   const {
-    settings,
+    showDateGroups,
+    accountRowStyle,
+    listDensity,
     settingsOpen,
-    composer,
+    composerActive,
     accounts,
     folders,
     activeView,
@@ -75,7 +142,9 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
     activeMailbox,
     activeCategory,
     activeFolderName,
-    counts,
+    inboxCount,
+    peopleCount,
+    updatesCount,
     threads,
     preDrafts,
     threadAiMeta,
@@ -86,6 +155,8 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
     searchScopeAccountId,
     scheduledEmails,
     isSyncing,
+    settingsLoaded,
+    expectedMailboxCount,
     setActiveMailbox,
     setActiveCategory,
     selectThread,
@@ -116,7 +187,74 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
     saveSettings,
     showToast,
     refreshAll
-  } = useAppStore()
+  } = useAppStore(
+    useShallow((s) => ({
+      showDateGroups: s.settings?.showDateGroups !== false,
+      accountRowStyle: s.settings?.accountRowStyle || 'gradient',
+      listDensity: (s.settings?.listDensity || 'expanded') as ListDensity,
+      settingsOpen: s.settingsOpen,
+      composerActive: Boolean(s.composer.open && !s.composer.minimized),
+      accounts: s.accounts,
+      folders: s.folders,
+      activeView: s.activeView,
+      activeAccountIds: s.activeAccountIds,
+      activeMailbox: s.activeMailbox,
+      activeCategory: s.activeCategory,
+      activeFolderName: s.activeFolderName,
+      inboxCount: s.counts.inbox,
+      peopleCount: s.counts.people,
+      updatesCount: s.counts.updates,
+      threads: s.threads,
+      preDrafts: s.preDrafts,
+      threadAiMeta: s.threadAiMeta,
+      selectedThreadId: s.selectedThreadId,
+      checkedThreadIds: s.checkedThreadIds,
+      parsedSearch: s.parsedSearch,
+      searchIncludeTrash: s.searchIncludeTrash,
+      searchScopeAccountId: s.searchScopeAccountId,
+      scheduledEmails: s.scheduledEmails,
+      isSyncing: s.isSyncing,
+      settingsLoaded: s.settings !== null,
+      expectedMailboxCount:
+        !s.activeFolderName && !s.parsedSearch
+          ? s.activeMailbox === 'inbox' && s.activeCategory === 'people'
+            ? s.counts.people || 0
+            : s.activeMailbox === 'inbox' && s.activeCategory === 'updates'
+              ? s.counts.updates || 0
+              : s.counts[s.activeMailbox] || 0
+          : 0,
+      setActiveMailbox: s.setActiveMailbox,
+      setActiveCategory: s.setActiveCategory,
+      selectThread: s.selectThread,
+      setVisibleThreadIds: s.setVisibleThreadIds,
+      selectAllAccounts: s.selectAllAccounts,
+      runSearch: s.runSearch,
+      clearSearch: s.clearSearch,
+      dismissSearchPill: s.dismissSearchPill,
+      setSearchIncludeTrash: s.setSearchIncludeTrash,
+      setSearchScopeAccountId: s.setSearchScopeAccountId,
+      openComposer: s.openComposer,
+      toggleCheckThread: s.toggleCheckThread,
+      ctrlToggleCheckThread: s.ctrlToggleCheckThread,
+      checkThreadRange: s.checkThreadRange,
+      setCheckedThreads: s.setCheckedThreads,
+      clearCheckedThreads: s.clearCheckedThreads,
+      archiveThreads: s.archiveThreads,
+      trashThreads: s.trashThreads,
+      openMoveToPopover: s.openMoveToPopover,
+      snoozeThreads: s.snoozeThreads,
+      toggleStarThread: s.toggleStarThread,
+      setStarredThreads: s.setStarredThreads,
+      setReadThreads: s.setReadThreads,
+      requestSummarizeThread: s.requestSummarizeThread,
+      requestDraftReply: s.requestDraftReply,
+      createReminder: s.createReminder,
+      cancelScheduledEmail: s.cancelScheduledEmail,
+      saveSettings: s.saveSettings,
+      showToast: s.showToast,
+      refreshAll: s.refreshAll
+    }))
+  )
 
   const soloAccountFolderName =
     !activeFolderName && activeAccountIds.length === 1
@@ -130,9 +268,6 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
   const [showDensityMenu, setShowDensityMenu] = useState(false)
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({})
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null)
-  const showDateGroups = settings?.showDateGroups !== false
-  const accountRowStyle = settings?.accountRowStyle || 'gradient'
-  const listDensity: ListDensity = settings?.listDensity || 'expanded'
   // Rows keep their account colour when only one account is selected, so an account looks the same in every view
   const showAccountTint = accounts.length > 1
 
@@ -254,9 +389,119 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
     setVisibleThreadIds(visibleThreadIds)
   }, [visibleThreadIds, setVisibleThreadIds])
 
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null)
+  const measuredHeightsRef = useRef<Map<string, number>>(new Map())
+  const measureRafRef = useRef<number | null>(null)
+  const [scrollTop, setScrollTop] = useState(0)
+  const [viewportHeight, setViewportHeight] = useState(640)
+  const [measureVersion, setMeasureVersion] = useState(0)
+
+  useEffect(() => {
+    measuredHeightsRef.current.clear()
+    setMeasureVersion((v) => v + 1)
+  }, [listDensity, width])
+
+  useEffect(() => {
+    const el = scrollContainerRef.current
+    if (!el) return
+    const updateHeight = () => {
+      const next = el.clientHeight
+      if (next > 0) setViewportHeight((prev) => (prev === next ? prev : next))
+    }
+    updateHeight()
+    if (typeof ResizeObserver === 'undefined') return
+    const ro = new ResizeObserver(updateHeight)
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [activeMailbox])
+
+  useEffect(() => {
+    return () => {
+      if (measureRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(measureRafRef.current)
+      }
+    }
+  }, [])
+
+  const scheduleMeasureCommit = useCallback(() => {
+    if (measureRafRef.current !== null) return
+    const commit = () => {
+      measureRafRef.current = null
+      setMeasureVersion((v) => v + 1)
+    }
+    if (typeof requestAnimationFrame === 'function') {
+      measureRafRef.current = requestAnimationFrame(commit)
+    } else {
+      commit()
+    }
+  }, [])
+
+  const measureItemElement = useCallback(
+    (itemKey: string, el: HTMLElement | null) => {
+      if (!el) return
+      const rect = el.getBoundingClientRect()
+      if (rect.height <= 0) return
+      const prev = measuredHeightsRef.current.get(itemKey)
+      if (prev === undefined || Math.abs(prev - rect.height) >= 1) {
+        measuredHeightsRef.current.set(itemKey, rect.height)
+        scheduleMeasureCommit()
+      }
+    },
+    [scheduleMeasureCommit]
+  )
+
+  const preDraftThreadIds = useMemo(
+    () => new Set(preDrafts.filter((p) => p.status !== 'dismissed').map((p) => p.threadId)),
+    [preDrafts]
+  )
+
+  const virtualItems = useMemo<VirtualListItem[]>(() => {
+    const list: VirtualListItem[] = []
+    for (const [bucket, items] of Object.entries(grouped)) {
+      const isCollapsed = bucket ? Boolean(collapsedGroups[bucket]) : false
+      if (bucket) {
+        list.push({ kind: 'group', key: `group:${bucket}`, bucket, count: items.length, isCollapsed })
+      }
+      if (!isCollapsed) {
+        for (const thread of items) {
+          list.push({ kind: 'thread', key: `thread:${thread.id}`, thread, bucket })
+        }
+      }
+    }
+    return list
+  }, [grouped, collapsedGroups])
+
+  const virtualItemHeights = useMemo(() => {
+    const measured = measuredHeightsRef.current
+    const baseThreadHeight = listDensity === 'compact' ? 40 : listDensity === 'comfortable' ? 62 : 82
+    return virtualItems.map((item) => {
+      const cached = measured.get(item.key)
+      if (cached !== undefined) return cached
+      if (item.kind === 'group') return 36
+      const t = item.thread
+      let est = baseThreadHeight
+      if (listDensity !== 'compact') {
+        const aiMeta = threadAiMeta[t.id]
+        const hasSignals = Boolean(
+          (aiMeta && aiMeta.urgency >= 2) ||
+            preDraftThreadIds.has(t.id) ||
+            (aiMeta && aiMeta.needsReply && aiMeta.urgency >= 1)
+        )
+        if (hasSignals) est += 24
+        if (t.signInCode) est += 30
+      }
+      return est
+    })
+  }, [virtualItems, listDensity, threadAiMeta, preDraftThreadIds, measureVersion])
+
+  const virtualWindow = useMemo(
+    () => computeVirtualWindow(virtualItemHeights, scrollTop, viewportHeight, 6),
+    [virtualItemHeights, scrollTop, viewportHeight]
+  )
+
   const hoverLayoutKey = useMemo(
-    () => `${listDensity}:${visibleThreadIds.join(',')}`,
-    [listDensity, visibleThreadIds]
+    () => `${listDensity}:${virtualWindow.startIndex}:${virtualWindow.endIndex}:${visibleThreadIds.join(',')}`,
+    [listDensity, virtualWindow.startIndex, virtualWindow.endIndex, visibleThreadIds]
   )
   const {
     hoveredThreadId,
@@ -264,20 +509,50 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
     getRowHoverProps
   } = useInstantRowHover(hoverLayoutKey)
 
+  const virtualScrollSnapshotRef = useRef({
+    virtualItems,
+    virtualItemHeights,
+    viewportHeight
+  })
+  virtualScrollSnapshotRef.current = {
+    virtualItems,
+    virtualItemHeights,
+    viewportHeight
+  }
+
   useEffect(() => {
     if (!selectedThreadId) return
+    const {
+      virtualItems: latestItems,
+      virtualItemHeights: latestHeights,
+      viewportHeight: latestViewportHeight
+    } = virtualScrollSnapshotRef.current
     const el = document.querySelector(`[data-thread-id="${CSS.escape(selectedThreadId)}"]`)
     if (el && typeof el.scrollIntoView === 'function') {
       el.scrollIntoView({ block: 'nearest' })
+      return
+    }
+    const scroller = scrollContainerRef.current
+    if (!scroller) return
+    const idx = latestItems.findIndex((item) => item.kind === 'thread' && item.thread.id === selectedThreadId)
+    if (idx < 0) return
+    let top = 0
+    for (let i = 0; i < idx; i++) top += latestHeights[i]
+    const height = latestHeights[idx]
+    const curTop = scroller.scrollTop
+    const curBottom = curTop + (scroller.clientHeight || latestViewportHeight)
+    if (top < curTop) {
+      scroller.scrollTop = top
+      setScrollTop(top)
+    } else if (top + height > curBottom) {
+      const nextTop = Math.max(0, top + height - (scroller.clientHeight || latestViewportHeight))
+      scroller.scrollTop = nextTop
+      setScrollTop(nextTop)
     }
   }, [selectedThreadId])
 
   const isSelecting = checkedThreadIds.length > 0
   const checkedSet = useMemo(() => new Set(checkedThreadIds), [checkedThreadIds])
-  const preDraftThreadIds = useMemo(
-    () => new Set(preDrafts.filter((p) => p.status !== 'dismissed').map((p) => p.threadId)),
-    [preDrafts]
-  )
   const allVisibleSelected =
     visibleThreadIds.length > 0 && visibleThreadIds.every((id) => checkedSet.has(id))
   const selectedThreadObjs = useMemo(
@@ -290,7 +565,7 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
   // Ctrl+A / Cmd+A selects all visible emails when not typing or inside the reading pane
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (settingsOpen || (composer.open && !composer.minimized) || activeView !== 'mail' || activeMailbox === 'scheduled') return
+      if (settingsOpen || composerActive || activeView !== 'mail' || activeMailbox === 'scheduled') return
       const mod = isMac ? e.metaKey : e.ctrlKey
       if (!mod || e.altKey || e.shiftKey || e.key.toLowerCase() !== 'a') return
 
@@ -311,12 +586,12 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [settingsOpen, composer.open, composer.minimized, activeView, activeMailbox, visibleThreadIds, setCheckedThreads])
+  }, [settingsOpen, composerActive, activeView, activeMailbox, visibleThreadIds, setCheckedThreads])
 
   const categories: { id: InboxCategory; label: string; count?: number }[] = [
     { id: 'all', label: 'All' },
-    { id: 'people', label: 'People', count: counts.people },
-    { id: 'updates', label: 'Updates', count: counts.updates }
+    { id: 'people', label: 'People', count: peopleCount },
+    { id: 'updates', label: 'Updates', count: updatesCount }
   ]
 
   const copyCode = async (e: React.MouseEvent<HTMLElement>, code: string) => {
@@ -561,6 +836,7 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
         }
       )
       if (senderEmail) {
+        const settings = useAppStore.getState().settings
         const lowerSender = senderEmail.toLowerCase()
         const excluded = (settings?.autopilot?.preDraftExcludedSenders || []).map((s) => s.toLowerCase())
         const alwaysList = (settings?.autopilot?.preDraftAlwaysSenders || []).map((s) => s.toLowerCase())
@@ -731,7 +1007,7 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
                       return unreadInFolder > 0 ? `${unreadInFolder} unread · ${convLabel}` : convLabel
                     })()
                   : activeMailbox === 'inbox'
-                    ? `${counts.inbox || 0} unread`
+                    ? `${inboxCount || 0} unread`
                     : `${threads.length} conversations`}
             </p>
           </div>
@@ -784,8 +1060,9 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
                           type="button"
                           onClick={() => {
                             setShowDensityMenu(false)
-                            if (settings) {
-                              void saveSettings({ ...settings, listDensity: opt.id })
+                            const currentSettings = useAppStore.getState().settings
+                            if (currentSettings) {
+                              void saveSettings({ ...currentSettings, listDensity: opt.id })
                             }
                           }}
                           className="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left transition hover:bg-[var(--bg-hover)]"
@@ -1247,24 +1524,21 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
           )}
         </div>
       ) : (
-        /* Normal Thread List */
+        /* Normal Thread List (Virtualized) */
         <div
+          ref={scrollContainerRef}
           className="flex-1 overflow-y-auto px-2 py-2"
           {...listHoverContainerProps}
+          onScroll={(e) => {
+            listHoverContainerProps.onScroll()
+            setScrollTop(e.currentTarget.scrollTop)
+          }}
         >
           {(() => {
-            const expectedMailboxCount =
-              !activeFolderName && !parsedSearch && !inboxFilter.trim()
-                ? activeMailbox === 'inbox' && activeCategory === 'people'
-                  ? counts.people || 0
-                  : activeMailbox === 'inbox' && activeCategory === 'updates'
-                    ? counts.updates || 0
-                    : counts[activeMailbox] || 0
-                : 0
             const isLoadingThreads =
               sortedThreads.length === 0 &&
               !inboxFilter.trim() &&
-              (settings === null || (isSyncing && threads.length === 0) || expectedMailboxCount > 0)
+              (!settingsLoaded || (isSyncing && threads.length === 0) || expectedMailboxCount > 0)
 
             if (isLoadingThreads) {
               return <ThreadListSkeleton density={listDensity} />
@@ -1281,132 +1555,149 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
                 </div>
               )
             }
-            return Object.entries(grouped).map(([bucket, items]) => {
-              const isCollapsed = bucket ? Boolean(collapsedGroups[bucket]) : false
-              return (
-              <div key={bucket || 'all'} className="mb-2.5">
-                {bucket && (
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setCollapsedGroups((prev) => ({ ...prev, [bucket]: !prev[bucket] }))
-                    }
-                    className="mb-1 flex w-full items-center justify-between rounded-lg px-2.5 py-1 text-left text-[11px] font-semibold transition hover:opacity-90"
-                    style={{
-                      background: 'var(--bg-elevated)',
-                      color: 'var(--text-secondary)'
-                    }}
-                  >
-                    <span className="flex items-center gap-1.5">
-                      {isCollapsed ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
-                      <span>{bucket}</span>
-                    </span>
-                    {isCollapsed && (
-                      <span className="text-[11px] font-normal tabular-nums" style={{ color: 'var(--text-muted)' }}>
-                        {items.length}
-                      </span>
-                    )}
-                  </button>
-                )}
-                {!isCollapsed && (
-                <div className={listDensity === 'compact' ? 'space-y-0.5' : 'space-y-1'} role="list" aria-label={mailboxTitle}>
-                  {items.map((t) => {
-                    const isSelected = selectedThreadId === t.id
-                    const isChecked = checkedThreadIds.includes(t.id)
-                    const isHovered = hoveredThreadId === t.id
-                    const { targetIds: hoverTargetIds, isBulk: isBulkHover } = resolveRowActionTargets(
-                      t.id,
-                      checkedThreadIds
-                    )
-                    const hoverCount = hoverTargetIds.length
-                    const aiMeta = threadAiMeta[t.id]
-                    const hasPreDraft = preDraftThreadIds.has(t.id)
-                    const showUrgency = Boolean(aiMeta && aiMeta.urgency >= 2)
-                    const showNeedsReply = Boolean(aiMeta && aiMeta.needsReply && aiMeta.urgency >= 1)
-                    const selfEmail = (t.accountEmail || '').toLowerCase()
-                    const sentOrDraftRecipient =
-                      activeMailbox === 'sent' || activeMailbox === 'drafts'
-                        ? t.participants.find(
-                            (p) => p.email && p.email.toLowerCase() !== selfEmail
-                          )
-                        : undefined
-                    const latestIsSelf =
-                      activeMailbox !== 'sent' &&
-                      activeMailbox !== 'drafts' &&
-                      (Boolean(t.waitingSince) || (t.latestFrom.email || '').toLowerCase() === selfEmail)
-                    const repliedCorrespondent = latestIsSelf
-                      ? t.latestExternalFrom ||
-                        t.participants.find((p) => p.email && p.email.toLowerCase() !== selfEmail)
-                      : undefined
-                    const showRepliedIndicator = Boolean(latestIsSelf && repliedCorrespondent)
-                    const displayParty = sentOrDraftRecipient
-                      ? `To: ${sentOrDraftRecipient.name || sentOrDraftRecipient.email}`
-                      : activeMailbox === 'drafts'
-                        ? '(No recipient)'
-                        : repliedCorrespondent
-                          ? repliedCorrespondent.name || repliedCorrespondent.email
-                          : t.latestFrom.name || t.latestFrom.email
-                    const avatarParty = sentOrDraftRecipient
-                      ? sentOrDraftRecipient.name || sentOrDraftRecipient.email
-                      : repliedCorrespondent
-                        ? repliedCorrespondent.name || repliedCorrespondent.email
-                        : t.latestFrom.name || t.latestFrom.email
-                    const hasAccountWash = showAccountTint && accountRowStyle === 'gradient'
-                    const hasAccountBar = showAccountTint && (accountRowStyle === 'gradient' || accountRowStyle === 'bar')
-                    const rowBackground = isSelected
-                      ? hasAccountWash
-                        ? `linear-gradient(90deg, color-mix(in srgb, ${t.accountColor} 16%, var(--bg-selected)) 0%, var(--bg-selected) 58%)`
-                        : 'var(--bg-selected)'
-                      : isChecked
-                        ? 'var(--bg-elevated)'
-                        : hasAccountWash
-                          ? `linear-gradient(90deg, color-mix(in srgb, ${t.accountColor} 12%, transparent) 0%, color-mix(in srgb, ${t.accountColor} 4%, transparent) 38%, transparent 72%)`
-                          : 'transparent'
-                    const avatarCutoutColor = isSelected
-                      ? hasAccountWash
-                        ? `color-mix(in srgb, ${t.accountColor} 16%, var(--bg-selected))`
-                        : 'var(--bg-selected)'
-                      : isChecked
-                        ? 'var(--bg-elevated)'
-                        : hasAccountWash
-                          ? `color-mix(in srgb, ${t.accountColor} 12%, var(--bg-list))`
-                          : 'var(--bg-list)'
-
+            return (
+              <div
+                role="list"
+                aria-label={mailboxTitle}
+                style={{
+                  paddingTop: virtualWindow.topSpacerPx,
+                  paddingBottom: virtualWindow.bottomSpacerPx
+                }}
+              >
+                {virtualItems.slice(virtualWindow.startIndex, virtualWindow.endIndex).map((item) => {
+                  if (item.kind === 'group') {
                     return (
                       <div
-                        key={t.id}
-                        data-thread-id={t.id}
-                        role="listitem"
-                        aria-current={isSelected ? 'true' : undefined}
-                        draggable
-                        {...getRowHoverProps(t.id)}
-                        onDragStart={(e) => {
-                          const dragIds =
-                            checkedSet.has(t.id) && checkedThreadIds.length > 0 ? checkedThreadIds : [t.id]
-                          e.dataTransfer.setData(
-                            'application/x-everybox-threads',
-                            JSON.stringify({ threadIds: dragIds, accountId: t.accountId })
-                          )
-                          e.dataTransfer.setData('text/plain', t.subject || 'Conversation')
-                          e.dataTransfer.effectAllowed = 'move'
-                        }}
-                        onMouseDown={(e) => {
-                          if (e.shiftKey || e.ctrlKey || e.metaKey) e.preventDefault()
-                        }}
-                        onClick={async (e) => {
-                          if (e.shiftKey) {
-                            e.preventDefault()
-                            checkThreadRange(t.id, visibleThreadIds)
-                            return
+                        key={item.key}
+                        ref={(el) => measureItemElement(item.key, el)}
+                        className="pb-1 pt-1.5 first:pt-0"
+                      >
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setCollapsedGroups((prev) => ({ ...prev, [item.bucket]: !prev[item.bucket] }))
                           }
-                          if (e.ctrlKey || e.metaKey) {
-                            e.preventDefault()
-                            ctrlToggleCheckThread(t.id, visibleThreadIds)
-                            return
-                          }
-                          if (checkedThreadIds.length > 0) {
-                            clearCheckedThreads()
-                          }
+                          className="flex w-full items-center justify-between rounded-lg px-2.5 py-1 text-left text-[11px] font-semibold transition hover:opacity-90"
+                          style={{
+                            background: 'var(--bg-elevated)',
+                            color: 'var(--text-secondary)'
+                          }}
+                        >
+                          <span className="flex items-center gap-1.5">
+                            {item.isCollapsed ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
+                            <span>{item.bucket}</span>
+                          </span>
+                          {item.isCollapsed && (
+                            <span className="text-[11px] font-normal tabular-nums" style={{ color: 'var(--text-muted)' }}>
+                              {item.count}
+                            </span>
+                          )}
+                        </button>
+                      </div>
+                    )
+                  }
+
+                const t = item.thread
+                const isSelected = selectedThreadId === t.id
+                const isChecked = checkedSet.has(t.id)
+                const isHovered = hoveredThreadId === t.id
+                const { targetIds: hoverTargetIds, isBulk: isBulkHover } = resolveRowActionTargets(
+                  t.id,
+                  checkedThreadIds
+                )
+                const hoverCount = hoverTargetIds.length
+                const aiMeta = threadAiMeta[t.id]
+                const hasPreDraft = preDraftThreadIds.has(t.id)
+                const showUrgency = Boolean(aiMeta && aiMeta.urgency >= 2)
+                const showNeedsReply = Boolean(aiMeta && aiMeta.needsReply && aiMeta.urgency >= 1)
+                const selfEmail = (t.accountEmail || '').toLowerCase()
+                const sentOrDraftRecipient =
+                  activeMailbox === 'sent' || activeMailbox === 'drafts'
+                    ? t.participants.find(
+                        (p) => p.email && p.email.toLowerCase() !== selfEmail
+                      )
+                    : undefined
+                const latestIsSelf =
+                  activeMailbox !== 'sent' &&
+                  activeMailbox !== 'drafts' &&
+                  (Boolean(t.waitingSince) || (t.latestFrom.email || '').toLowerCase() === selfEmail)
+                const repliedCorrespondent = latestIsSelf
+                  ? t.latestExternalFrom ||
+                    t.participants.find((p) => p.email && p.email.toLowerCase() !== selfEmail)
+                  : undefined
+                const showRepliedIndicator = Boolean(latestIsSelf && repliedCorrespondent)
+                const displayParty = sentOrDraftRecipient
+                  ? `To: ${sentOrDraftRecipient.name || sentOrDraftRecipient.email}`
+                  : activeMailbox === 'drafts'
+                    ? '(No recipient)'
+                    : repliedCorrespondent
+                      ? repliedCorrespondent.name || repliedCorrespondent.email
+                      : t.latestFrom.name || t.latestFrom.email
+                const avatarParty = sentOrDraftRecipient
+                  ? sentOrDraftRecipient.name || sentOrDraftRecipient.email
+                  : repliedCorrespondent
+                    ? repliedCorrespondent.name || repliedCorrespondent.email
+                    : t.latestFrom.name || t.latestFrom.email
+                const hasAccountWash = showAccountTint && accountRowStyle === 'gradient'
+                const hasAccountBar = showAccountTint && (accountRowStyle === 'gradient' || accountRowStyle === 'bar')
+                const rowBackground = isSelected
+                  ? hasAccountWash
+                    ? `linear-gradient(90deg, color-mix(in srgb, ${t.accountColor} 16%, var(--bg-selected)) 0%, var(--bg-selected) 58%)`
+                    : 'var(--bg-selected)'
+                  : isChecked
+                    ? 'var(--bg-elevated)'
+                    : hasAccountWash
+                      ? `linear-gradient(90deg, color-mix(in srgb, ${t.accountColor} 12%, transparent) 0%, color-mix(in srgb, ${t.accountColor} 4%, transparent) 38%, transparent 72%)`
+                      : 'transparent'
+                const avatarCutoutColor = isSelected
+                  ? hasAccountWash
+                    ? `color-mix(in srgb, ${t.accountColor} 16%, var(--bg-selected))`
+                    : 'var(--bg-selected)'
+                  : isChecked
+                    ? 'var(--bg-elevated)'
+                    : hasAccountWash
+                      ? `color-mix(in srgb, ${t.accountColor} 12%, var(--bg-list))`
+                      : 'var(--bg-list)'
+
+                return (
+                  <div
+                    key={item.key}
+                    ref={(el) => measureItemElement(item.key, el)}
+                    className={listDensity === 'compact' ? 'pb-0.5' : 'pb-1'}
+                  >
+                    <div
+                      data-thread-id={t.id}
+                      role="listitem"
+                      aria-current={isSelected ? 'true' : undefined}
+                      draggable
+                      {...getRowHoverProps(t.id)}
+                      onDragStart={(e) => {
+                        const dragIds =
+                          checkedSet.has(t.id) && checkedThreadIds.length > 0 ? checkedThreadIds : [t.id]
+                        e.dataTransfer.setData(
+                          'application/x-everybox-threads',
+                          JSON.stringify({ threadIds: dragIds, accountId: t.accountId })
+                        )
+                        e.dataTransfer.setData('text/plain', t.subject || 'Conversation')
+                        e.dataTransfer.effectAllowed = 'move'
+                      }}
+                      onMouseDown={(e) => {
+                        if (e.shiftKey || e.ctrlKey || e.metaKey) e.preventDefault()
+                      }}
+                      onClick={async (e) => {
+                        if (e.shiftKey) {
+                          e.preventDefault()
+                          checkThreadRange(t.id, visibleThreadIds)
+                          return
+                        }
+                        if (e.ctrlKey || e.metaKey) {
+                          e.preventDefault()
+                          ctrlToggleCheckThread(t.id, visibleThreadIds)
+                          return
+                        }
+                        if (checkedThreadIds.length > 0) {
+                          clearCheckedThreads()
+                        }
                           if (activeMailbox === 'drafts') {
                             const detail = await window.glassmail.getThread(t.id)
                             const msg =
@@ -1906,13 +2197,11 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
                           </button>
                         </div>
                       </div>
-                    )
-                  })}
-                </div>
-                )}
+                    </div>
+                  )
+                })}
               </div>
-              )
-            })
+            )
           })()}
         </div>
       )}

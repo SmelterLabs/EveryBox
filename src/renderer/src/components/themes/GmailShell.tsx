@@ -42,6 +42,7 @@ import { EmailHtmlBody } from '../EmailHtmlBody'
 import { plainTextToSafeHtml } from '../../utils/sanitizeHtml'
 import { AttachmentBar } from '../AttachmentBar'
 import { CalendarView } from '../CalendarView'
+import { ErrorBoundary } from '../ErrorBoundary'
 import { TriageView } from '../TriageView'
 import { SubscriptionsView } from '../SubscriptionsView'
 import { AutopilotView } from '../AutopilotView'
@@ -1568,10 +1569,26 @@ export const GmailShell: React.FC<{
           className="mb-3 mr-3 flex min-w-0 flex-1 overflow-hidden rounded-2xl shadow-xs"
           style={{ background: g.surfaceBg }}
         >
-          {activeView === 'calendar' && <CalendarView />}
-          {activeView === 'triage' && <TriageView />}
-          {activeView === 'subscriptions' && <SubscriptionsView />}
-          {activeView === 'autopilot' && <AutopilotView />}
+          {activeView === 'calendar' && (
+            <ErrorBoundary paneName="Calendar">
+              <CalendarView />
+            </ErrorBoundary>
+          )}
+          {activeView === 'triage' && (
+            <ErrorBoundary paneName="Triage">
+              <TriageView />
+            </ErrorBoundary>
+          )}
+          {activeView === 'subscriptions' && (
+            <ErrorBoundary paneName="Subscriptions">
+              <SubscriptionsView />
+            </ErrorBoundary>
+          )}
+          {activeView === 'autopilot' && (
+            <ErrorBoundary paneName="Autopilot">
+              <AutopilotView />
+            </ErrorBoundary>
+          )}
           {(activeView === 'mail' || activeView === 'assistant') && (
             accounts.length === 0 ? (
               <EmptyAccountsWelcome />
@@ -1990,7 +2007,11 @@ export const GmailShell: React.FC<{
               )}
 
               {/* Full-Width Thread View (default Gmail) OR Right Split Pane */}
-              {(showFullWidthReader || splitPane) && renderThreadView()}
+              {(showFullWidthReader || splitPane) && (
+                <ErrorBoundary paneName="Message Reader" resetKey={selectedThreadId}>
+                  {renderThreadView()}
+                </ErrorBoundary>
+              )}
             </>
             )
           )}
@@ -1998,7 +2019,13 @@ export const GmailShell: React.FC<{
 
         {assistantOpen && activeView !== 'triage' && (
           <div className="mb-3 mr-3 flex overflow-hidden rounded-2xl shadow-xs">
-            <AssistantView width={380} />
+            <ErrorBoundary
+              paneName="AI Assistant"
+              fallbackClassName="flex h-full items-center justify-center p-4"
+              fallbackStyle={{ width: 380 }}
+            >
+              <AssistantView width={380} />
+            </ErrorBoundary>
           </div>
         )}
       </div>

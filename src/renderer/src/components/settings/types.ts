@@ -8,8 +8,12 @@ export interface CompanionStatus {
   urls: string[]
   addresses: Array<{ url: string; label: string; kind: 'lan' | 'vpn'; interfaceName: string }>
   hasPairedToken: boolean
+  devices?: Array<{ id: string; deviceName: string; pairedAt: number; lastSeenAt: number | null }>
   pairingLink: string | null
   pairingExpiresAt: number | null
+  bindError?: string | null
+  bindErrorCode?: string | null
+  bindRetrying?: boolean
 }
 
 export type SettingsTabId =

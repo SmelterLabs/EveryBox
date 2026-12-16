@@ -83,7 +83,31 @@ function parseSpecialFolders(json?: string): Record<string, string> {
   }
 }
 
-/** Each stored conversation of the account and when its newest message arrived, as it was before a sync. */
+/** Known message keys for companion delta sync, scaled well past the old 1,000-entry cap. */
+function listKnownCompanionMessageKeys(accountId: string, maxKeys = 25_000): string[] {
+  try {
+    const db = getMobileDb()
+    const rows = db.getAllSync<{ id: string; message_id_header: string }>(
+      `SELECT id, message_id_header FROM messages
+       WHERE account_id = ? AND (body_text <> '' OR body_html <> '')
+       ORDER BY sent_at DESC LIMIT ?;`,
+      [accountId, maxKeys]
+    )
+    const keys = new Set<string>()
+    const prefix = `${accountId}|`
+    for (const r of rows) {
+      if (r.id.startsWith(prefix)) {
+        const suffix = r.id.slice(prefix.length)
+        if (suffix) keys.add(suffix)
+      }
+      if (r.message_id_header) keys.add(r.message_id_header)
+      if (keys.size >= maxKeys) break
+    }
+    return Array.from(keys)
+  } catch {
+    return listKnownMessageKeysForAccount(accountId)
+  }
+}
 function listKnownThreadDates(accountId: string): Map<string, number> {
   const db = getMobileDb()
   const rows = db.getAllSync<{ id: string; last_message_at: number }>(
@@ -253,6 +277,9 @@ async function drainOfflineQueue(account: StoredAccount): Promise<{ flushed: num
           if (uniqueDesktopThreadIds.size === 0) {
             const sep = (payload.threadId || item.entityId || '').indexOf('::')
             if (sep >= 0) uniqueDesktopThreadIds.add((payload.threadId || item.entityId).slice(sep + 2))
+          }
+          if (uniqueDesktopThreadIds.size === 0) {
+            throw new Error('Missing desktop thread ID for companion mutation.')
           }
           for (const desktopThreadId of uniqueDesktopThreadIds) {
             await applyCompanionMutation({
@@ -692,7 +719,7 @@ async function syncAccountNow(
       const now = Date.now()
       const lastCal = lastCompanionCalSyncAt.get(account.id) ?? 0
       const includeCalendar = forceFull || now - lastCal >= COMPANION_CAL_SYNC_MS
-      const knownMessageIds = listKnownMessageKeysForAccount(account.id)
+      const knownMessageIds = listKnownCompanionMessageKeys(account.id)
       const res = await syncCompanionAccount({
         mobileAccountId: account.id,
         accountEmail: account.email,
