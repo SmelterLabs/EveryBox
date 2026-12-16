@@ -54,6 +54,14 @@ For a local OpenAI-compatible server (llama.cpp, vLLM), click **Detect** or ente
 
 **Autopilot rules:** a "from" condition matches the sender's address exactly, or a whole domain when it starts with `@` (for example `@example.com`); the display name is never used. A rule that relies only on an AI question can star, notify or pre-draft mail from people you have never written to, but it will not trash, archive, move or mark that mail read. Reply drafts include your other sent mail and calendar only when you are replying to someone you have written to before.
 
+## Updates & Version
+Open **Settings › Updates** to see your running version and manage updates:
+- **Version display:** Tagged releases show as `EveryBox vX.Y.Z`. Builds running ahead of the latest tagged release show as `EveryBox vX.Y.Z+N · <short-sha>`. Connected services (such as the Mobile Companion Bridge) are shown separately.
+- **Update channels:**
+  - **Stable (default):** Tracks tested GitHub Releases with ready-to-run Windows installers. Recommended for everyday use.
+  - **Main:** Tracks the latest commits on `main` for contributors running EveryBox from a local git checkout.
+- **Updating safely:** EveryBox checks quietly at startup and every 45 minutes. When an update is ready for your selected channel, a bright **Update available** button appears in the top bar. Clicking it opens a confirmation dialog before anything downloads or restarts, showing the version change, what happens next (installer download on Stable, or pull + rebuild + relaunch on a clean Main git checkout), whether the Mobile Companion Bridge will restart, and whether any unsent drafts or active syncs are open.
+
 ## Safety Notes
 
 **Phone Sync** is encrypted between EveryBox Desktop and the paired phone. Scanning the QR code (or opening the pairing link) only fills in the pairing screen and shows which address it will contact; tap **Pair with Desktop** to connect. For manual setup, copy the pairing link from **Settings › Phone Sync** and paste it on the phone. An account already paired with another desktop is left alone until you remove it from the phone. Right after the desktop app starts, a phone with a slow clock may see one refused sync; the next one works.
