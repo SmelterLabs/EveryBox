@@ -193,6 +193,15 @@ const IMG_DIMENSION_PATTERNS = {
   }
 }
 
+const TRACKER_1X1_URL_RE =
+  /(?:\/(?:track|tracking|open|opens|pixel|pixels|beacon|collect|imp|impression|telemetry|analytics|spy|e\/o|wf\/open|[otpx]\.gif)(?:[/?#.]|$)|[?&](?:uid|mid|eid|rid|cid|tid|sid|id|user_?id|msg_?id|email|recipient|campaign|utm_|token|hash|sig)=)/i
+
+const LAYOUT_SPACER_SRC_RE =
+  /(?:^|[/._-])(?:spacer|blank|clear|trans(?:parent)?|shim|divider|border|line|empty)\.(?:gif|png|jpe?g|webp|svg)(?:[?#]|$)/i
+
+const LAYOUT_SPACER_ATTR_RE =
+  /\b(?:role\s*=\s*(?:"(?:presentation|none)"|'(?:presentation|none)'|(?:presentation|none)\b)|class\s*=\s*(?:"[^"]*\b(?:spacer|divider)\b[^"]*"|'[^']*\b(?:spacer|divider)\b[^']*'))/i
+
 export function stripTrackingPixels(html: string): { html: string; trackersBlocked: number } {
   if (!html) return { html: '', trackersBlocked: 0 }
   let count = 0
@@ -215,10 +224,11 @@ export function stripTrackingPixels(html: string): { html: string; trackersBlock
     })
     const widthIsTiny = width.px !== null && width.px <= 1
     const heightIsTiny = height.px !== null && height.px <= 1
-    const is1x1 = (widthIsTiny && (!height.present || heightIsTiny)) || (heightIsTiny && !width.present)
+    const is1x1 = widthIsTiny && heightIsTiny
     const isHidden = /display\s*:\s*none|visibility\s*:\s*hidden|opacity\s*:\s*0(?:\D|$)/i.test(tag)
     const srcMatch = tag.match(/\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'<>`]+))/i)
     const src = (srcMatch?.[1] ?? srcMatch?.[2] ?? srcMatch?.[3] ?? '').trim().toLowerCase()
+    const isRemoteSrc = /^(?:https?:)?\/\//.test(src)
     let isKnownTracker = KNOWN_TRACKER_URL_PATTERNS.some((p) => src.includes(p))
     // Tracker prefixes are matched against the host only, so /open.png on an ordinary site is kept.
     // The host is read with a pattern because the Android runtime's URL has no hostname.
@@ -227,7 +237,10 @@ export function stripTrackingPixels(html: string): { html: string; trackersBlock
       isKnownTracker = KNOWN_TRACKER_HOST_PREFIXES.some((prefix) => host.startsWith(prefix) || host.includes('.' + prefix))
     }
 
-    if (is1x1 || isHidden || isKnownTracker) {
+    const isLayoutSpacer = LAYOUT_SPACER_SRC_RE.test(src) || LAYOUT_SPACER_ATTR_RE.test(tag)
+    const is1x1Tracker = is1x1 && isRemoteSrc && !isLayoutSpacer && TRACKER_1X1_URL_RE.test(src)
+
+    if (isKnownTracker || isHidden || is1x1Tracker) {
       count += 1
       return ''
     }
