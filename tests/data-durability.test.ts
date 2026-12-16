@@ -461,6 +461,122 @@ describe('Step 1 data durability & draft protection', () => {
       expect(db.listRemoteMutations({ accountIds: [imapAcc.id], status: 'all' })).toHaveLength(0)
     })
 
+    it('queues Undo behind an in-flight IMAP archive without cancelling it, and resets executing rows on restart', async () => {
+      const imapAcc = makeAccount({
+        id: 'acc-imap-inflight',
+        provider: 'imap',
+        email: 'inflight@example.com',
+        imapHost: 'mail.example.com'
+      })
+      db.upsertAccount(imapAcc)
+
+      const threadId = `${imapAcc.id}|imap-thread-inflight`
+      db.upsertMessageAndThread(
+        makeMessage(imapAcc.id, {
+          id: 'imap-m-inflight',
+          remoteId: '100',
+          messageIdHeader: '<inflight-100@example.org>',
+          threadId,
+          folderRole: 'inbox',
+          folderName: 'INBOX'
+        }),
+        'imap-thread-inflight'
+      )
+
+      let resolveFirstMove!: (uidMap: Map<number, number>) => void
+      const firstMoveStarted = new Promise<void>((resolve) => {
+        mocks.mutateImapMessages.mockImplementationOnce(
+          () =>
+            new Promise<Map<number, number>>((res) => {
+              resolveFirstMove = res
+              resolve()
+            })
+        )
+      })
+      mocks.mutateImapMessages.mockResolvedValueOnce(new Map([[205, 309]]))
+
+      const origSnap = {
+        threadId,
+        accountId: imapAcc.id,
+        folderRole: 'inbox' as const,
+        folderName: 'INBOX',
+        messageRemoteIds: ['100'],
+        messageFolders: [
+          {
+            id: 'imap-m-inflight',
+            remoteId: '100',
+            messageIdHeader: '<inflight-100@example.org>',
+            folderRole: 'inbox' as const,
+            folderName: 'INBOX'
+          }
+        ]
+      }
+      db.moveThreads([threadId], 'archive')
+      const archivePromise = syncManager.syncThreadMutationToRemote([threadId], 'archive', 'archive', [origSnap])
+
+      // Wait until the first IMAP call is genuinely in flight (status === 'executing')
+      await firstMoveStarted
+      expect(db.listRemoteMutations({ accountIds: [imapAcc.id], status: 'executing' })).toHaveLength(1)
+
+      // User presses Undo while the archive call is still running
+      const localArchiveSnap = {
+        threadId,
+        accountId: imapAcc.id,
+        folderRole: 'archive' as const,
+        folderName: 'Archive',
+        messageRemoteIds: ['100'],
+        messageFolders: [
+          {
+            id: 'imap-m-inflight',
+            remoteId: '100',
+            messageIdHeader: '<inflight-100@example.org>',
+            folderRole: 'archive' as const,
+            folderName: 'Archive'
+          }
+        ]
+      }
+      db.moveThreads([threadId], 'inbox')
+      const undoPromise = syncManager.syncThreadMutationToRemote([threadId], 'move', 'inbox', [localArchiveSnap])
+
+      // Undo must be queued as pending behind the executing archive, NOT dropped as a no-op
+      expect(db.listRemoteMutations({ accountIds: [imapAcc.id], status: 'pending' })).toHaveLength(1)
+
+      // Now finish the in-flight archive (server assigns new UID 205 in Archive)
+      resolveFirstMove(new Map([[100, 205]]))
+      await Promise.all([archivePromise, undoPromise])
+
+      // Both IMAP calls executed in order, and Undo used the updated UID 205 in Archive!
+      expect(mocks.mutateImapMessages).toHaveBeenCalledTimes(2)
+      expect(mocks.mutateImapMessages.mock.calls[0][2]).toMatchObject({
+        action: 'archive',
+        sourceRole: 'inbox',
+        uids: [100]
+      })
+      expect(mocks.mutateImapMessages.mock.calls[1][2]).toMatchObject({
+        action: 'move',
+        sourceRole: 'archive',
+        targetRole: 'inbox',
+        uids: [205]
+      })
+      expect(db.listRemoteMutations({ accountIds: [imapAcc.id], status: 'all' })).toHaveLength(0)
+
+      // Restart recovery: a row left in 'executing' is reset to 'pending' on DB open
+      const stuck = db.enqueueRemoteMutation({
+        accountId: imapAcc.id,
+        threadId,
+        action: 'star'
+      })!
+      db.updateRemoteMutation(stuck.id, { status: 'executing' })
+      const reopened = new GlassmailDB(dir)
+      try {
+        const recovered = reopened.listRemoteMutations({ accountIds: [imapAcc.id], status: 'pending' })
+        expect(recovered).toHaveLength(1)
+        expect(recovered[0].id).toBe(stuck.id)
+      } finally {
+        ;(reopened as unknown as { db: { close(): void } }).db.close()
+      }
+    })
+
     it('classifies common provider error kinds accurately', () => {
       const gmail = { provider: 'gmail' as const }
       expect(classifyRemoteMutationError(new Error('invalid_grant'), gmail, 1).kind).toBe('auth')

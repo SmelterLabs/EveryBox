@@ -299,8 +299,8 @@ export class GlassmailDB {
         .prepare(
           `SELECT action, target_role, target_folder_name, created_at, updated_at
            FROM remote_mutation_outbox
-           WHERE thread_id = ? AND status = 'pending'
-           ORDER BY created_at ASC`
+           WHERE thread_id = ? AND status IN ('pending', 'executing')
+           ORDER BY created_at ASC, rowid ASC`
         )
         .all(threadId) as {
         action: RemoteMutationAction
@@ -356,7 +356,7 @@ export class GlassmailDB {
       const pendingDeletes = this.db
         .prepare(
           `SELECT snapshot_json FROM remote_mutation_outbox
-           WHERE account_id = ? AND status = 'pending' AND action = 'delete'`
+           WHERE account_id = ? AND status IN ('pending', 'executing') AND action = 'delete'`
         )
         .all(accountId) as { snapshot_json: string | null }[]
       for (const row of pendingDeletes) {
@@ -928,6 +928,12 @@ export class GlassmailDB {
       this.db.exec(`ALTER TABLE autopilot_logs ADD COLUMN message_keys_json TEXT`)
     } catch {
       // Column already exists
+    }
+    // Recover any outbox mutations that were mid-execution when the app exited or crashed
+    try {
+      this.db.exec(`UPDATE remote_mutation_outbox SET status = 'pending' WHERE status = 'executing'`)
+    } catch {
+      // Ignore on pre-migration or read-only DB
     }
     const scheduledMigrations = [
       `ALTER TABLE scheduled_emails ADD COLUMN reply_to_message_id TEXT`,

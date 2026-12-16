@@ -1029,6 +1029,9 @@ export class SyncManager {
         continue
       }
       try {
+        // Mark executing before the remote call so concurrent Undo/follow-up enqueues do not cancel
+        // or reuse this row's snapshot while the server call is already in flight.
+        this.db.updateRemoteMutation(item.id, { status: 'executing' })
         await this.executeRemoteMutationItem(account, item)
         this.db.deleteRemoteMutation(item.id)
         processed++

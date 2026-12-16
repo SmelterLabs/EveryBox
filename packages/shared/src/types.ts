@@ -414,7 +414,7 @@ export type RemoteMutationAction =
 
 export type RemoteMutationErrorKind = 'transient' | 'rate_limit' | 'auth' | 'not_found' | 'permanent'
 
-export type RemoteMutationStatus = 'pending' | 'failed'
+export type RemoteMutationStatus = 'pending' | 'executing' | 'failed'
 
 export interface RemoteMutationOutboxItem {
   id: string
