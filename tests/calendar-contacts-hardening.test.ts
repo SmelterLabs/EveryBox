@@ -249,10 +249,11 @@ describe('mail classifier', () => {
     expect(desktop.classifyCategory({ from, subject: 'Lunch on Friday?', hasListUnsubscribe: false, isAutoSubmitted: false, isSent: false })).toBe('people')
   })
 
-  it('removes tracking pixels but keeps small icons and ordinary images', () => {
+  it('removes tracking pixels but keeps small icons, spacers, and ordinary images', () => {
     const html = [
-      '<img src="https://example.com/a.gif" width="1" height="1">',
+      '<img src="https://example.com/track/open.gif" width="1" height="1">',
       '<img src=https://pixel.example.com/o.gif>',
+      '<img src="https://example.com/spacer.gif" width="1" height="1">',
       '<img src="https://example.com/logo.png" width="16" height="16">',
       '<img src="https://example.com/open.png" width="40">',
       '<img src="https://example.com/b.gif" style="display:none">'
@@ -260,7 +261,7 @@ describe('mail classifier', () => {
     const result = shared.stripTrackingPixels(html)
     expect(result.trackersBlocked).toBe(3)
     expect(result.html).toBe(
-      '<img src="https://example.com/logo.png" width="16" height="16"><img src="https://example.com/open.png" width="40">'
+      '<img src="https://example.com/spacer.gif" width="1" height="1"><img src="https://example.com/logo.png" width="16" height="16"><img src="https://example.com/open.png" width="40">'
     )
   })
 

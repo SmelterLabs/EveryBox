@@ -58,6 +58,7 @@ export const SettingsModal: React.FC = () => {
     accounts,
     snippets,
     saveSettings,
+    setDefaultSendingAccount,
     refreshAll,
     showToast,
     appVersion,
@@ -3485,6 +3486,35 @@ export const SettingsModal: React.FC = () => {
                     ))}
                   </select>
                 </div>
+
+                {accounts.length > 1 && (
+                  <div>
+                    <label className="mb-1 block text-[13px] font-semibold">Default Sending Account</label>
+                    <p className="mb-2 text-[12px]" style={{ color: 'var(--text-muted)' }}>
+                      Used when composing a new message from All Accounts. Soloed accounts and workspaces still use
+                      their own primary account.
+                    </p>
+                    <select
+                      value={draft.defaultSendingAccountId || ''}
+                      onChange={(e) => {
+                        const accountId = e.target.value || null
+                        setDraft({ ...draft, defaultSendingAccountId: accountId || undefined })
+                        void setDefaultSendingAccount(accountId)
+                      }}
+                      className="w-72 max-w-full rounded-lg border px-3 py-1.5 text-[13px] outline-none"
+                      style={{ background: 'var(--bg-main)', borderColor: 'var(--border-strong)' }}
+                    >
+                      <option value="">First enabled account (automatic)</option>
+                      {accounts
+                        .filter((a) => a.isEnabled)
+                        .map((a) => (
+                          <option key={a.id} value={a.id}>
+                            {a.name} ({a.email})
+                          </option>
+                        ))}
+                    </select>
+                  </div>
+                )}
               </div>
             )}
 
