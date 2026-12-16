@@ -2,9 +2,48 @@ import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { ImageOff, Moon, Sun } from 'lucide-react'
 import type { Message } from '../../../shared/types'
 import { useAppStore } from '../store/useAppStore'
-import { isDarkTheme, normalizeEmailDarkMode, resolveDarkModePalette, rgbToCss } from '../utils/emailDarkMode'
+import {
+  detectDesignedMarketingEmailHtml,
+  isDarkTheme,
+  normalizeEmailDarkMode,
+  resolveDarkModePalette,
+  rgbToCss
+} from '../utils/emailDarkMode'
 import { linkifyElement } from '../utils/linkify'
+import { collapseQuotedReplies } from '../utils/quoteCollapse'
 import { sanitizeEmailHtml } from '../utils/sanitizeHtml'
+
+function normalizeLegacyColorAttr(raw: string): string {
+  const trimmed = raw.trim()
+  if (/^[0-9a-f]{3}([0-9a-f]{3})?$/i.test(trimmed)) return `#${trimmed}`
+  return trimmed
+}
+
+function applyBodyAttrsToRoot(emailRoot: HTMLElement, bodyAttrs: Record<string, string>): void {
+  if (bodyAttrs.class) {
+    for (const cls of bodyAttrs.class.split(/\s+/)) {
+      if (cls) emailRoot.classList.add(cls)
+    }
+  }
+  if (bodyAttrs.id) emailRoot.id = bodyAttrs.id
+  if (bodyAttrs.dir) emailRoot.setAttribute('dir', bodyAttrs.dir)
+  if (bodyAttrs.lang) emailRoot.setAttribute('lang', bodyAttrs.lang)
+  if (bodyAttrs.style) emailRoot.setAttribute('style', bodyAttrs.style)
+  if (bodyAttrs.bgcolor) {
+    emailRoot.setAttribute('bgcolor', bodyAttrs.bgcolor)
+    if (!emailRoot.style.backgroundColor && !emailRoot.style.background) {
+      emailRoot.style.backgroundColor = normalizeLegacyColorAttr(bodyAttrs.bgcolor)
+    }
+  }
+  if (bodyAttrs.text && !emailRoot.style.color) {
+    emailRoot.style.color = normalizeLegacyColorAttr(bodyAttrs.text)
+  }
+  if (bodyAttrs.background && !emailRoot.style.backgroundImage) {
+    emailRoot.setAttribute('background', bodyAttrs.background)
+    const safeUrl = bodyAttrs.background.replace(/["\\]/g, '')
+    emailRoot.style.backgroundImage = `url("${safeUrl}")`
+  }
+}
 
 export interface EmailBodyContextMenuInfo {
   x: number
@@ -36,15 +75,14 @@ export const EmailHtmlBody: React.FC<{
   const { settings, saveSettings, accounts } = useAppStore()
   // "Load images" is for this message as shown now, so it is remembered against its html
   const [loadedHtml, setLoadedHtml] = useState<string | null>(null)
-  // Per-message light-canvas override for dark mode, remembered against the current message html
-  const [lightCanvasHtml, setLightCanvasHtml] = useState<string | null>(null)
+  // Per-message light/dark canvas override in dark mode, remembered against the current message html
+  const [canvasOverride, setCanvasOverride] = useState<{ html: string; mode: 'light' | 'dark' } | null>(null)
   const resolvedTheme =
     settings?.theme ||
     (typeof document !== 'undefined' ? document.documentElement.getAttribute('data-theme') : null) ||
     'dark'
   const uiTheme = settings?.uiTheme || 'everybox'
   const darkMode = isDarkTheme(resolvedTheme)
-  const forceLightCanvas = darkMode && lightCanvasHtml === html
   const senderAddress = (message?.from.email || '').trim().toLowerCase()
   const senderDomain = senderAddress.slice(senderAddress.lastIndexOf('@') + 1)
   const senderTrusted =
@@ -61,10 +99,17 @@ export const EmailHtmlBody: React.FC<{
     !!message?.senderVerified || accounts.find((a) => a.id === message?.accountId)?.provider === 'outlook-local'
   const blockRemote =
     !!settings?.privacy.blockRemoteImages && loadedHtml !== html && !(senderTrusted && senderVouched && !unsafeFolder)
-  const { html: sanitizedHtml, remoteBlocked } = useMemo(
+  const { html: sanitizedHtml, remoteBlocked, bodyAttrs } = useMemo(
     () => sanitizeEmailHtml(html, { blockRemote }),
     [html, blockRemote]
   )
+  const isDesignedEmail = useMemo(
+    () => detectDesignedMarketingEmailHtml(sanitizedHtml, bodyAttrs),
+    [sanitizedHtml, bodyAttrs]
+  )
+  const defaultLightCanvas = darkMode && isDesignedEmail
+  const forceLightCanvas =
+    darkMode && (canvasOverride?.html === html ? canvasOverride.mode === 'light' : defaultLightCanvas)
 
   useEffect(() => {
     const host = hostRef.current
@@ -91,29 +136,66 @@ export const EmailHtmlBody: React.FC<{
           font-family: var(--email-font-family);
           font-size: 14px;
           line-height: 1.6;
-          word-break: break-word;
+          overflow-wrap: break-word;
           user-select: text;
         }
-        a {
+        .email-root {
+          display: block;
+          min-width: 0;
+        }
+        :where(a) {
           color: ${linkColor};
           text-decoration: underline;
           cursor: pointer;
         }
-        p {
+        :where(p:not(.MsoNormal):not([class*="Mso"])) {
           margin: 0 0 0.75em;
         }
-        img {
+        :where(p.MsoNormal, p[class*="Mso"]) {
+          margin: 0;
+        }
+        :where(img) {
           max-width: 100%;
+        }
+        :where(img:not([height])) {
           height: auto;
         }
-        blockquote {
+        :where(blockquote) {
           margin: 0.75em 0;
           padding-left: 0.9em;
           border-left: 2px solid ${subtleBorder};
         }
-        hr {
+        :where(hr) {
           border: none;
           border-top: 1px solid ${subtleBorder};
+        }
+        .eb-quote-collapse {
+          margin-top: 10px;
+        }
+        .eb-quote-toggle {
+          display: inline-flex;
+          align-items: center;
+          justify-content: center;
+          padding: 2px 10px;
+          margin: 2px 0 6px;
+          border-radius: 999px;
+          border: 1px solid ${subtleBorder};
+          background: ${forceLightCanvas ? '#f1f5f9' : 'rgba(148, 163, 184, 0.14)'};
+          color: ${forceLightCanvas ? '#475569' : hostColor};
+          font-family: var(--email-font-family);
+          font-size: 12px;
+          font-weight: 600;
+          letter-spacing: 0.1em;
+          line-height: 1.25;
+          cursor: pointer;
+          user-select: none;
+          transition: background-color 120ms ease, opacity 120ms ease;
+        }
+        .eb-quote-toggle:hover {
+          background: ${forceLightCanvas ? '#e2e8f0' : 'rgba(148, 163, 184, 0.24)'};
+        }
+        .eb-quote-content[hidden] {
+          display: none;
         }
         /* A quote of earlier mail is contained like the message box itself, so nothing in it can
            cover the newer text above it. In the first layer, these win over any !important rule
@@ -133,10 +215,12 @@ export const EmailHtmlBody: React.FC<{
 
     const emailRoot = shadow.querySelector('.email-root') as HTMLElement | null
     if (emailRoot) {
+      applyBodyAttrsToRoot(emailRoot, bodyAttrs)
       linkifyElement(emailRoot)
       if (palette) {
         normalizeEmailDarkMode(emailRoot, palette)
       }
+      collapseQuotedReplies(emailRoot)
     }
 
     const onClick = (e: Event) => {
@@ -180,7 +264,7 @@ export const EmailHtmlBody: React.FC<{
       shadow.removeEventListener('auxclick', onClick)
       shadow.removeEventListener('contextmenu', onContextMenu)
     }
-  }, [sanitizedHtml, fontFamily, resolvedTheme, uiTheme, darkMode, forceLightCanvas])
+  }, [sanitizedHtml, bodyAttrs, fontFamily, resolvedTheme, uiTheme, darkMode, forceLightCanvas])
 
   return (
     <div className={`${className} relative`}>
@@ -231,7 +315,7 @@ export const EmailHtmlBody: React.FC<{
           {darkMode && (
             <button
               type="button"
-              onClick={() => setLightCanvasHtml(forceLightCanvas ? null : html)}
+              onClick={() => setCanvasOverride({ html, mode: forceLightCanvas ? 'dark' : 'light' })}
               className="ml-auto inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11.5px] font-medium transition hover:brightness-110"
               style={{
                 background: forceLightCanvas ? '#f1f5f9' : 'var(--bg-elevated)',
@@ -254,6 +338,7 @@ export const EmailHtmlBody: React.FC<{
           itself but can never reach an element outside it. */}
       <div className="relative">
         <div
+          data-paper-card={forceLightCanvas ? 'true' : undefined}
           style={{
             position: 'relative',
             overflowX: 'auto',
@@ -263,8 +348,10 @@ export const EmailHtmlBody: React.FC<{
             ...(forceLightCanvas
               ? {
                   background: '#ffffff',
-                  borderRadius: '10px',
-                  padding: '16px'
+                  borderRadius: '12px',
+                  padding: '20px',
+                  border: '1px solid rgba(255, 255, 255, 0.12)',
+                  boxShadow: '0 4px 20px rgba(0, 0, 0, 0.22)'
                 }
               : {})
           }}

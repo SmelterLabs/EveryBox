@@ -221,10 +221,10 @@ const SKIP_TAGS = new Set([
   'COLGROUP'
 ])
 
-const MAX_WALK_NODES = 5000
 const MIN_TEXT_CONTRAST = 4.5
 const TARGET_DARK_SURFACE_CONTRAST = 5.5
 const TARGET_LIGHT_SURFACE_CONTRAST = 5.5
+const LIGHT_SURFACE_LUMINANCE = 0.55
 
 function clampByte(n: number): number {
   return Math.max(0, Math.min(255, Math.round(n)))
@@ -557,6 +557,21 @@ export function adjustColorForContrast(fg: RGB, bg: RGB, palette: DarkModePalett
   return contrastRatio(best, bg) >= MIN_TEXT_CONTRAST ? best : DARK_INK
 }
 
+const REAL_BG_IMAGE_URL_RE = /url\s*\(\s*['"]?(?!\s*blocked:)/i
+
+function hasElementBackgroundImage(el: HTMLElement, computed: CSSStyleDeclaration | null): boolean {
+  const bgAttr = el.getAttribute('background')
+  if (bgAttr && bgAttr.trim() && !/^blocked:/i.test(bgAttr.trim())) return true
+
+  const candidates = [computed?.backgroundImage, el.style.backgroundImage, el.style.background]
+  for (const val of candidates) {
+    if (val && val !== 'none' && REAL_BG_IMAGE_URL_RE.test(val)) {
+      return true
+    }
+  }
+  return false
+}
+
 function readElementOwnBackground(el: HTMLElement, computed: CSSStyleDeclaration | null): RGBA | null {
   const fromComputed = parseCssColor(computed?.backgroundColor)
   if (fromComputed && fromComputed.a > 0) return fromComputed
@@ -620,6 +635,37 @@ function readElementForeground(
   return { ...inheritedColor, a: 1 }
 }
 
+const BORDER_CONTAINER_TAGS = new Set(['TABLE', 'TD', 'TH', 'DIV'])
+
+type BorderSide = 'Top' | 'Right' | 'Bottom' | 'Left'
+const BORDER_SIDES: Array<{ side: BorderSide; cssProp: string }> = [
+  { side: 'Top', cssProp: 'border-top-color' },
+  { side: 'Right', cssProp: 'border-right-color' },
+  { side: 'Bottom', cssProp: 'border-bottom-color' },
+  { side: 'Left', cssProp: 'border-left-color' }
+]
+
+function hasVisibleBorderOnSide(el: HTMLElement, computed: CSSStyleDeclaration | null, side: BorderSide): boolean {
+  const styleKey = `border${side}Style` as keyof CSSStyleDeclaration
+  const widthKey = `border${side}Width` as keyof CSSStyleDeclaration
+  const colorKey = `border${side}Color` as keyof CSSStyleDeclaration
+
+  const inlineStyle = (el.style[styleKey] as string) || ''
+  const inlineColor = (el.style[colorKey] as string) || ''
+  const inlineWidth = (el.style[widthKey] as string) || ''
+  if (inlineStyle === 'none' || inlineStyle === 'hidden') return false
+  if (inlineColor && (!inlineWidth || parseFloat(inlineWidth) > 0)) return true
+
+  if (computed) {
+    const csStyle = (computed[styleKey] as string) || ''
+    const csWidth = parseFloat((computed[widthKey] as string) || '0')
+    if (csStyle && csStyle !== 'none' && csStyle !== 'hidden' && (Number.isNaN(csWidth) || csWidth > 0)) {
+      return true
+    }
+  }
+  return false
+}
+
 function fixLowContrastBorder(
   el: HTMLElement,
   computed: CSSStyleDeclaration | null,
@@ -648,43 +694,263 @@ function fixLowContrastBorder(
         el.style.setProperty('border-top-color', rgbToCss(palette.border), 'important')
       }
     }
+    return
   }
+
+  if (BORDER_CONTAINER_TAGS.has(el.tagName)) {
+    for (const { side, cssProp } of BORDER_SIDES) {
+      if (!hasVisibleBorderOnSide(el, computed, side)) continue
+      const colorKey = `border${side}Color` as keyof CSSStyleDeclaration
+      const rawColor = (computed?.[colorKey] as string) || (el.style[colorKey] as string)
+      const parsed = parseCssColor(rawColor)
+      if (!parsed || parsed.a <= 0) continue
+      const composited = compositeOver(parsed, effectiveBg)
+      const ratio = contrastRatio(composited, effectiveBg)
+      const lum = relativeLuminance(composited)
+      // Lift invisible dark borders and soften glaring near-white gridlines on dark surfaces
+      if (ratio < 1.5 || lum > 0.65) {
+        el.style.setProperty(cssProp, rgbToCss(palette.border), 'important')
+      }
+    }
+  }
+}
+
+function parseColorFromInlineStyleText(styleText: string | undefined): RGBA | null {
+  if (!styleText) return null
+  const bgColorMatch = styleText.match(/background-color\s*:\s*([^;]+)/i)
+  if (bgColorMatch) {
+    const parsed = parseCssColor(bgColorMatch[1].replace(/!important/i, '').trim())
+    if (parsed && parsed.a > 0) return parsed
+  }
+  const bgShortMatch = styleText.match(/(?:^|;)\s*background\s*:\s*([^;]+)/i)
+  if (bgShortMatch) {
+    const tokens = bgShortMatch[1].match(/#[0-9a-f]{3,8}\b|rgba?\([^)]+\)|hsla?\([^)]+\)|\b[a-z]{3,20}\b/gi)
+    if (tokens) {
+      for (const token of tokens) {
+        const parsed = parseCssColor(token)
+        if (parsed && parsed.a > 0) return parsed
+      }
+    }
+  }
+  return null
+}
+
+function parsePixelWidth(el: HTMLElement): number {
+  const widthAttr = el.getAttribute('width')
+  if (widthAttr && /^\d+(?:\.\d+)?(?:px)?$/i.test(widthAttr.trim())) {
+    return parseFloat(widthAttr)
+  }
+  const inline = el.style.maxWidth || el.style.width
+  if (inline && /^\d+(?:\.\d+)?px$/i.test(inline.trim())) {
+    return parseFloat(inline)
+  }
+  return 0
+}
+
+/**
+ * Detects whether an email is a designed marketing/newsletter/rich HTML template
+ * (explicit light page/card layout, background-image hero banners, nested/multi-column
+ * presentation tables) that looks best in a softly framed light "paper card" in dark mode,
+ * rather than simple correspondence/replies that adapt cleanly to the dark surface.
+ */
+export function isDesignedMarketingEmail(
+  root: HTMLElement,
+  bodyAttrs?: Record<string, string>
+): boolean {
+  const view = root.ownerDocument.defaultView
+
+  // 1. Check document/body explicit light canvas background
+  let hasBodyLightBg = false
+  if (bodyAttrs?.bgcolor) {
+    const c = parseCssColor(bodyAttrs.bgcolor, true)
+    if (c && c.a > 0 && relativeLuminance(c) >= LIGHT_SURFACE_LUMINANCE) hasBodyLightBg = true
+  }
+  if (!hasBodyLightBg && bodyAttrs?.style) {
+    const c = parseColorFromInlineStyleText(bodyAttrs.style)
+    if (c && relativeLuminance(c) >= LIGHT_SURFACE_LUMINANCE) hasBodyLightBg = true
+  }
+  if (!hasBodyLightBg) {
+    const rootBg = readElementOwnBackground(root, view ? view.getComputedStyle(root) : null)
+    if (rootBg && rootBg.a > 0 && relativeLuminance(rootBg) >= LIGHT_SURFACE_LUMINANCE) {
+      hasBodyLightBg = true
+    }
+  }
+
+  let hasHeroBgImage = Boolean(
+    (bodyAttrs?.background && bodyAttrs.background.trim() && !/^blocked:/i.test(bodyAttrs.background.trim())) ||
+      (bodyAttrs?.style && REAL_BG_IMAGE_URL_RE.test(bodyAttrs.style))
+  )
+
+  // Check <style> blocks for explicit light body/.email-root background or url() hero banners
+  const styles = root.querySelectorAll('style')
+  for (const styleEl of styles) {
+    const css = styleEl.textContent || ''
+    if (!hasBodyLightBg) {
+      const rootRuleMatch = css.match(/(?:\.email-root|\bbody\b)\s*\{([^}]+)\}/i)
+      if (rootRuleMatch) {
+        const c = parseColorFromInlineStyleText(rootRuleMatch[1])
+        if (c && relativeLuminance(c) >= LIGHT_SURFACE_LUMINANCE) hasBodyLightBg = true
+      }
+    }
+    if (!hasHeroBgImage && REAL_BG_IMAGE_URL_RE.test(css)) {
+      hasHeroBgImage = true
+    }
+  }
+
+  let tableCount = 0
+  let hasNestedTables = false
+  let hasPresentationOrSizedTable = false
+  let hasMultiColumnRow = false
+  let lightSurfaceCount = 0
+  let imageCount = 0
+
+  const stack: Array<{ el: HTMLElement; tableDepth: number }> = []
+  for (let child = root.firstElementChild; child; child = child.nextElementSibling) {
+    if (child instanceof HTMLElement) stack.push({ el: child, tableDepth: 0 })
+  }
+
+  while (stack.length > 0) {
+    const { el, tableDepth } = stack.pop()!
+    const tag = el.tagName
+    if (SKIP_TAGS.has(tag)) {
+      if (tag === 'IMG') {
+        const w = parseInt(el.getAttribute('width') || '0', 10)
+        const h = parseInt(el.getAttribute('height') || '0', 10)
+        // Ignore 1x1 tracking/spacer pixels
+        if (!(w > 0 && w <= 2 && h > 0 && h <= 2)) {
+          imageCount++
+        }
+      }
+      continue
+    }
+
+    let nextTableDepth = tableDepth
+    if (tag === 'TABLE') {
+      tableCount++
+      if (tableDepth > 0) hasNestedTables = true
+      nextTableDepth = tableDepth + 1
+      if (
+        el.getAttribute('role') === 'presentation' ||
+        el.hasAttribute('cellpadding') ||
+        el.hasAttribute('cellspacing') ||
+        parsePixelWidth(el) >= 400
+      ) {
+        hasPresentationOrSizedTable = true
+      }
+    } else if (tag === 'TR') {
+      let cellCount = 0
+      for (let c = el.firstElementChild; c; c = c.nextElementSibling) {
+        if (c.tagName === 'TD' || c.tagName === 'TH') cellCount++
+      }
+      if (cellCount >= 2) hasMultiColumnRow = true
+    }
+
+    if (!hasHeroBgImage && hasElementBackgroundImage(el, null)) {
+      hasHeroBgImage = true
+    }
+
+    if (tag === 'TABLE' || tag === 'TD' || tag === 'TH' || tag === 'DIV' || tag === 'SECTION' || tag === 'HEADER' || tag === 'FOOTER') {
+      const ownBg = readElementOwnBackground(el, null)
+      if (ownBg && ownBg.a > 0 && relativeLuminance(ownBg) >= LIGHT_SURFACE_LUMINANCE) {
+        lightSurfaceCount++
+      }
+    }
+
+    for (let child = el.firstElementChild; child; child = child.nextElementSibling) {
+      if (child instanceof HTMLElement) {
+        stack.push({ el: child, tableDepth: nextTableDepth })
+      }
+    }
+  }
+
+  if (hasBodyLightBg && (tableCount >= 1 || lightSurfaceCount >= 1 || imageCount >= 1 || hasHeroBgImage)) {
+    return true
+  }
+  if (hasHeroBgImage && (lightSurfaceCount >= 1 || tableCount >= 1)) {
+    return true
+  }
+  if (hasNestedTables && lightSurfaceCount >= 1) {
+    return true
+  }
+  if (hasMultiColumnRow && lightSurfaceCount >= 1 && (hasPresentationOrSizedTable || tableCount >= 2 || imageCount >= 1)) {
+    return true
+  }
+  if (hasPresentationOrSizedTable && lightSurfaceCount >= 2) {
+    return true
+  }
+  return false
+}
+
+/**
+ * Convenience wrapper that parses sanitized email HTML synchronously so
+ * EmailHtmlBody can determine the default dark-mode presentation with zero flicker.
+ */
+export function detectDesignedMarketingEmailHtml(
+  sanitizedHtml: string,
+  bodyAttrs?: Record<string, string>
+): boolean {
+  if (!sanitizedHtml || typeof DOMParser === 'undefined') return false
+  const doc = new DOMParser().parseFromString(`<div class="email-root">${sanitizedHtml}</div>`, 'text/html')
+  const root = doc.body.firstElementChild as HTMLElement | null
+  if (!root) return false
+  return isDesignedMarketingEmail(root, bodyAttrs)
 }
 
 /**
  * Walks an email's rendered DOM inside its Shadow DOM in dark mode and fixes
  * unreadable foreground/background combinations (both white-on-white cards and
  * dark-on-dark transparent text) while preserving intentional high-contrast
- * styling (dark buttons with white text, brand badges, images, etc.).
+ * styling (dark buttons with white text, brand badges, background-image hero
+ * banners, images, etc.).
+ *
+ * Uses an iterative stack with no arbitrary node cap so long threads stay
+ * readable all the way to the bottom.
  *
  * Returns the number of elements whose color was adjusted.
  */
 export function normalizeEmailDarkMode(root: HTMLElement, palette: DarkModePalette): number {
   const view = root.ownerDocument.defaultView
-  let visited = 0
   let adjustedCount = 0
 
-  const walk = (el: HTMLElement, parentBg: RGB, parentColor: RGB): void => {
-    if (visited >= MAX_WALK_NODES) return
-    visited++
+  interface WalkFrame {
+    el: HTMLElement
+    parentBg: RGB
+    parentColor: RGB
+    parentInsideBgImage: boolean
+  }
 
-    if (SKIP_TAGS.has(el.tagName)) return
+  const stack: WalkFrame[] = [
+    { el: root, parentBg: palette.bg, parentColor: palette.text, parentInsideBgImage: false }
+  ]
+
+  while (stack.length > 0) {
+    const { el, parentBg, parentColor, parentInsideBgImage } = stack.pop()!
+    if (SKIP_TAGS.has(el.tagName)) continue
 
     const computed = view ? view.getComputedStyle(el) : null
-    if (computed && computed.display === 'none') return
+    if (computed && computed.display === 'none') continue
 
     const ownBg = readElementOwnBackground(el, computed)
     const effectiveBg = ownBg ? compositeOver(ownBg, parentBg) : parentBg
 
+    const ownBgImage = hasElementBackgroundImage(el, computed)
+    const effectiveInsideBgImage = ownBgImage
+      ? true
+      : ownBg && ownBg.a >= 0.85
+        ? false
+        : parentInsideBgImage
+
     if (el.tagName === 'HR') {
       fixLowContrastBorder(el, computed, effectiveBg, palette)
-      return
+      continue
     }
 
     const fgRgba = readElementForeground(el, computed, parentColor, palette)
     let effectiveColor = parentColor
 
-    if (fgRgba.a > 0) {
+    // Never invert text over a CSS/HTML background-image hero banner — we cannot know
+    // the photo's pixel luminance and inverting light-over-photo text destroys readability.
+    if (!effectiveInsideBgImage && fgRgba.a > 0) {
       const fgRgb = compositeOver(fgRgba, effectiveBg)
       if (contrastRatio(fgRgb, effectiveBg) < MIN_TEXT_CONTRAST) {
         const adjusted = adjustColorForContrast(fgRgb, effectiveBg, palette)
@@ -694,20 +960,28 @@ export function normalizeEmailDarkMode(root: HTMLElement, palette: DarkModePalet
       } else {
         effectiveColor = fgRgb
       }
+    } else if (fgRgba.a > 0) {
+      effectiveColor = compositeOver(fgRgba, effectiveBg)
     }
 
-    if (el.tagName === 'BLOCKQUOTE') {
+    if (el.tagName === 'BLOCKQUOTE' || BORDER_CONTAINER_TAGS.has(el.tagName)) {
       fixLowContrastBorder(el, computed, effectiveBg, palette)
     }
 
+    // Push children in reverse order so we process DOM in document order
+    const children: HTMLElement[] = []
     for (let child = el.firstElementChild; child; child = child.nextElementSibling) {
-      if (child instanceof HTMLElement) {
-        walk(child, effectiveBg, effectiveColor)
-      }
+      if (child instanceof HTMLElement) children.push(child)
+    }
+    for (let i = children.length - 1; i >= 0; i--) {
+      stack.push({
+        el: children[i],
+        parentBg: effectiveBg,
+        parentColor: effectiveColor,
+        parentInsideBgImage: effectiveInsideBgImage
+      })
     }
   }
-
-  walk(root, palette.bg, palette.text)
 
   return adjustedCount
 }
