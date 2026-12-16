@@ -104,6 +104,12 @@ export interface RunningBuildOptions {
   repoDir?: string
   appPath?: string
   companionBridgeActive?: boolean
+  /**
+   * Identity captured once when this process started. The git checkout on disk can move
+   * (a manual `git pull`, a branch switch) while the app keeps running the old build, so
+   * update checks and the version badge must describe the running build, not the disk.
+   */
+  bootIdentity?: AppVersionInfo
 }
 
 export interface UpdateCheckOptions extends RunningBuildOptions {
@@ -523,10 +529,14 @@ export async function resolveRunningBuildIdentity(
   opts: RunningBuildOptions,
   deps: UpdaterDeps = {}
 ): Promise<AppVersionInfo> {
+  const companionBridgeActive = Boolean(opts.companionBridgeActive)
+  if (opts.bootIdentity) {
+    return { ...opts.bootIdentity, companionBridgeActive }
+  }
+
   const normalizedVersion = normalizeVersion(opts.appVersion) || '0.0.0'
   const fallbackTag = normalizeTag(normalizedVersion)
   const isPackaged = Boolean(opts.isPackaged)
-  const companionBridgeActive = Boolean(opts.companionBridgeActive)
   const execGit = deps.execGit || defaultExecGit
   const readMeta = deps.readBuildMetadata || defaultReadBuildMetadata
 
@@ -535,10 +545,11 @@ export async function resolveRunningBuildIdentity(
   if (!isPackaged) {
     const inside = await execGit(['rev-parse', '--is-inside-work-tree'], repoDir, GIT_LOCAL_TIMEOUT_MS)
     if (inside.ok && inside.stdout.trim() === 'true') {
-      const [describeRes, shaRes, branchRes] = await Promise.all([
+      const [describeRes, shaRes, branchRes, fullShaRes] = await Promise.all([
         execGit(['describe', '--tags', '--long', '--match', 'v*'], repoDir, GIT_LOCAL_TIMEOUT_MS),
         execGit(['rev-parse', '--short', 'HEAD'], repoDir, GIT_LOCAL_TIMEOUT_MS),
-        execGit(['rev-parse', '--abbrev-ref', 'HEAD'], repoDir, GIT_LOCAL_TIMEOUT_MS)
+        execGit(['rev-parse', '--abbrev-ref', 'HEAD'], repoDir, GIT_LOCAL_TIMEOUT_MS),
+        execGit(['rev-parse', 'HEAD'], repoDir, GIT_LOCAL_TIMEOUT_MS)
       ])
 
       const parsedDescribe = describeRes.ok ? parseGitDescribe(describeRes.stdout) : null
@@ -546,6 +557,8 @@ export async function resolveRunningBuildIdentity(
       const commitsAhead = parsedDescribe?.commitsAhead ?? 0
       const shortSha = parsedDescribe?.shortSha || (shaRes.ok ? shaRes.stdout.trim() : undefined) || undefined
       const gitBranch = branchRes.ok ? branchRes.stdout.trim() || undefined : undefined
+      const fullSha = fullShaRes.ok ? fullShaRes.stdout.trim() : ''
+      const runningSha = /^[0-9a-f]{40}$/i.test(fullSha) ? fullSha.toLowerCase() : undefined
 
       return {
         appVersion: normalizedVersion,
@@ -556,6 +569,7 @@ export async function resolveRunningBuildIdentity(
         isGitCheckout: true,
         isPackaged: false,
         gitBranch,
+        runningSha,
         companionBridgeActive
       }
     }
@@ -738,22 +752,43 @@ async function checkMainChannelGit(
     }
   }
 
-  const [countRes, targetShaRes, statusRes] = await Promise.all([
+  const runningSha = identity.runningSha
+  const parseCount = (res: ExecCommandResult): number =>
+    res.ok ? Math.max(0, Number.parseInt(res.stdout.trim(), 10) || 0) : 0
+
+  const [countRes, targetShaRes, statusRes, branchRes, runningBehindRes, diskAheadRes] = await Promise.all([
     execGit(['rev-list', '--count', 'HEAD..origin/main'], repoDir, GIT_LOCAL_TIMEOUT_MS),
     execGit(['rev-parse', '--short', 'origin/main'], repoDir, GIT_LOCAL_TIMEOUT_MS),
-    execGit(['status', '--porcelain', '--untracked-files=no'], repoDir, GIT_LOCAL_TIMEOUT_MS)
+    execGit(['status', '--porcelain', '--untracked-files=no'], repoDir, GIT_LOCAL_TIMEOUT_MS),
+    execGit(['rev-parse', '--abbrev-ref', 'HEAD'], repoDir, GIT_LOCAL_TIMEOUT_MS),
+    // Everything on origin/main or in the checkout that the RUNNING build does not contain
+    runningSha
+      ? execGit(['rev-list', '--count', 'HEAD', 'origin/main', `^${runningSha}`], repoDir, GIT_LOCAL_TIMEOUT_MS)
+      : Promise.resolve<ExecCommandResult | null>(null),
+    // Commits already pulled into the checkout but not yet running
+    runningSha
+      ? execGit(['rev-list', '--count', `${runningSha}..HEAD`], repoDir, GIT_LOCAL_TIMEOUT_MS)
+      : Promise.resolve<ExecCommandResult | null>(null)
   ])
 
-  const commitsBehind = countRes.ok ? Math.max(0, Number.parseInt(countRes.stdout.trim(), 10) || 0) : 0
+  // Commits the checkout on disk still needs from origin/main (what `git pull` would bring in)
+  const diskCommitsBehind = parseCount(countRes)
+  const diskCommitsAhead = diskAheadRes ? parseCount(diskAheadRes) : 0
+  const commitsBehind =
+    runningBehindRes && runningBehindRes.ok ? parseCount(runningBehindRes) : diskCommitsBehind
+  const restartRequired = diskCommitsBehind === 0 && diskCommitsAhead > 0
   const targetSha = targetShaRes.ok ? targetShaRes.stdout.trim() || undefined : undefined
   const dirtyTrackedPaths = statusRes.ok ? parseTrackedDirtyPaths(statusRes.stdout) : []
   const isDirty = statusRes.ok ? dirtyTrackedPaths.length > 0 : true
-  const onMainBranch = identity.gitBranch === 'main'
+  // Read the branch live: the checkout may have switched branches since this process started
+  const currentBranch = branchRes.ok ? branchRes.stdout.trim() || identity.gitBranch : identity.gitBranch
+  const onMainBranch = currentBranch === 'main'
 
   let recentCommits: UpdateCommitSummary[] = []
   if (commitsBehind > 0) {
+    const logRange = runningSha ? ['HEAD', 'origin/main', `^${runningSha}`] : ['HEAD..origin/main']
     const logRes = await execGit(
-      ['log', '--format=%h%x09%s', '-n', '5', 'HEAD..origin/main'],
+      ['log', '--format=%h%x09%s', '-n', '5', ...logRange],
       repoDir,
       GIT_LOCAL_TIMEOUT_MS
     )
@@ -773,7 +808,10 @@ async function checkMainChannelGit(
 
   let canAutoApply = false
   let applyBlockedReason: string | undefined
-  if (commitsBehind > 0) {
+  if (restartRequired) {
+    // The newer code is already in the checkout: nothing to pull, only rebuild and relaunch
+    canAutoApply = true
+  } else if (commitsBehind > 0) {
     if (isDirty) {
       const sample =
         dirtyTrackedPaths.length > 0
@@ -781,7 +819,7 @@ async function checkMainChannelGit(
           : ''
       applyBlockedReason = `Local git working tree has uncommitted changes${sample}. Commit or stash your changes before updating from Main.`
     } else if (!onMainBranch) {
-      const branchLabel = identity.gitBranch || 'detached HEAD'
+      const branchLabel = currentBranch || 'detached HEAD'
       applyBlockedReason = `Currently checked out on "${branchLabel}". Switch to the main branch before auto-updating from Main.`
     } else {
       canAutoApply = true
@@ -806,9 +844,18 @@ async function checkMainChannelGit(
     canAutoApply,
     applyMode: 'git-rebuild',
     applyBlockedReason,
+    restartRequired: restartRequired || undefined,
     companionBridgeActive: identity.companionBridgeActive,
     checkedAt
   }
+}
+
+/** Reads the full commit SHA the git checkout is on right now, or undefined when it is not a checkout. */
+export async function readCheckoutHeadSha(repoDir: string, deps: UpdaterDeps = {}): Promise<string | undefined> {
+  const execGit = deps.execGit || defaultExecGit
+  const res = await execGit(['rev-parse', 'HEAD'], repoDir, GIT_LOCAL_TIMEOUT_MS)
+  const sha = res.ok ? res.stdout.trim().toLowerCase() : ''
+  return /^[0-9a-f]{40}$/.test(sha) ? sha : undefined
 }
 
 async function checkMainChannelRemoteApi(
@@ -1089,12 +1136,14 @@ export async function applyAppUpdate(
     const execGit = deps.execGit || defaultExecGit
     const runBuild = deps.runBuild || defaultRunBuild
 
-    emit('pulling', `Pulling ${status.commitsBehind} commit${status.commitsBehind === 1 ? '' : 's'} from origin/main…`)
-    const pullRes = await execGit(['pull', '--ff-only', 'origin', 'main'], repoDir, GIT_REMOTE_TIMEOUT_MS)
-    if (!pullRes.ok) {
-      const error = `git pull --ff-only failed: ${pullRes.stderr.trim() || 'branch may have diverged from origin/main.'}`
-      emit('error', error, { error })
-      return { ok: false, applyMode: 'git-rebuild', error }
+    if (!status.restartRequired) {
+      emit('pulling', `Pulling ${status.commitsBehind} commit${status.commitsBehind === 1 ? '' : 's'} from origin/main…`)
+      const pullRes = await execGit(['pull', '--ff-only', 'origin', 'main'], repoDir, GIT_REMOTE_TIMEOUT_MS)
+      if (!pullRes.ok) {
+        const error = `git pull --ff-only failed: ${pullRes.stderr.trim() || 'branch may have diverged from origin/main.'}`
+        emit('error', error, { error })
+        return { ok: false, applyMode: 'git-rebuild', error }
+      }
     }
 
     emit('building', 'Rebuilding EveryBox…')

@@ -2892,7 +2892,9 @@ export const useAppStore = create<AppState>((set, get) => ({
           get().showToast(status.error, undefined, 4000)
         } else if (status.updateAvailable) {
           const msg =
-            status.channel === 'main'
+            status.channel === 'main' && status.restartRequired
+              ? 'Update available: newer code is already in your checkout. Restart to apply.'
+              : status.channel === 'main'
               ? `Update available: ${status.commitsBehind} commit${status.commitsBehind === 1 ? '' : 's'} behind main`
               : `Update available: ${status.targetVersion || `v${status.latestVersion}`}`
           get().showToast(msg, undefined, 4500)
