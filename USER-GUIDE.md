@@ -35,6 +35,13 @@ Open the **Calendar** tab and click **Import / Export**:
 - Both **Mail** and **Combined Calendar** obey the active account selection.
 - Switch saved **Workspaces** with `Ctrl+1`, `Ctrl+2`, `Ctrl+3`.
 
+## Reading & Composing Email
+- **Clean incoming rendering:** Emails render at crisp native 100% scale inside a sandboxed reader. In dark themes, heavily designed newsletters automatically display on a clean light paper card so colors and logos stay legible, and any message can be switched between light and dark canvas with the per-message toggle button.
+- **Collapsed quoted replies:** Previous messages in a reply chain are folded behind a `···` button so you can read the latest reply first and expand earlier context on demand.
+- **Rich-text Composer & clean drafts:** Write with paragraphs, bold/italic/underline, bullet and numbered lists, links, and clean paste handling. Reopening a saved draft keeps your editable text separate from your signature and quoted thread so nothing gets flattened or duplicated.
+- **Per-account Signatures:** Configure an optional signature for each account (and toggle it on or off per account) under **Settings › Accounts › Email Signatures**. Both Composer replies and one-click AI Draft replies use your configured signature and formatting.
+- **Consistent outgoing formatting:** Sent messages ship as standards-compliant `multipart/alternative` (both a cleanly formatted plain-text version with real paragraph breaks and bullets, and a clean sans-serif HTML version) so recipients in Gmail, Outlook, Apple Mail, and mobile clients see exactly what you wrote.
+
 ## Keyboard Shortcuts
 - `Ctrl+K` — Command Palette
 - `T` / **Start triage** — One-by-one full-window Triage (`E` Archive, `H` Snooze, `R` Reply, `J` Next, `Esc` Exit)

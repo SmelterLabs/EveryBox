@@ -117,9 +117,9 @@ function collectFromNodeToEnd(startNode: Node): Node[] {
 
 function findQuoteNodesToCollapse(root: HTMLElement): Node[] | null {
   // 1. Explicit client-specific quoted reply containers
-  const gmailQuote = root.querySelector('.gmail_quote')
-  if (gmailQuote && hasVisibleContentBefore(root, gmailQuote)) {
-    return [gmailQuote]
+  const explicitQuote = root.querySelector('[data-everybox-quote], .gmail_quote')
+  if (explicitQuote && hasVisibleContentBefore(root, explicitQuote)) {
+    return [explicitQuote]
   }
 
   const outlookReply =
