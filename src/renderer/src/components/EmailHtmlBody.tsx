@@ -9,7 +9,12 @@ import {
   resolveDarkModePalette,
   rgbToCss
 } from '../utils/emailDarkMode'
-import { formatLinkPreviewTitle, hasUrlUserInfo, linkifyElement, normalizeLinkHref } from '../utils/linkify'
+import {
+  formatLinkPreviewTitle,
+  hasUrlUserInfo,
+  linkifyElement,
+  normalizeAnchorHttpHref
+} from '../utils/linkify'
 import { collapseQuotedReplies } from '../utils/quoteCollapse'
 import { sanitizeEmailHtml } from '../utils/sanitizeHtml'
 
@@ -262,7 +267,7 @@ export const EmailHtmlBody: React.FC<{
         void window.glassmail.openExternal(link.href)
       } else if (/^https?:\/\//i.test(link.href) || /^www\./i.test(rawHref)) {
         const candidate = /^https?:\/\//i.test(rawHref) || /^www\./i.test(rawHref) ? rawHref : link.href
-        const safeHref = normalizeLinkHref(candidate)
+        const safeHref = normalizeAnchorHttpHref(candidate)
         if (safeHref) {
           void window.glassmail.openExternal(safeHref)
         }

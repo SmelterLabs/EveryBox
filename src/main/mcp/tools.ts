@@ -103,7 +103,7 @@ interface ParticipantHolder {
   bcc?: { email?: string }[]
 }
 
-interface SmallMessageRow extends ParticipantHolder {
+interface SmallMessageRow {
   folderRole?: string
   folderName?: string
   isRead: boolean
@@ -112,7 +112,10 @@ interface SmallMessageRow extends ParticipantHolder {
 }
 
 type RawSqliteHandle = {
-  prepare: (sql: string) => { all: (...params: unknown[]) => Record<string, unknown>[] }
+  prepare: (sql: string) => {
+    all: (...params: unknown[]) => Record<string, unknown>[]
+    get: (...params: unknown[]) => Record<string, unknown> | undefined
+  }
 }
 
 function parseJsonAddress(raw: unknown): { email?: string } | undefined {
@@ -204,7 +207,42 @@ export function handleToolCall(db: GlassmailDB, name: string, args: Record<strin
 
   // Computes mailbox and per-account unread counts over visible threads only, excluding hidden folders and
   // hidden senders (from/to/cc/bcc) while reading only small SQLite columns (never message bodies).
-  const computeVisibleCounts = (): { counts: Record<string, number>; unreadByAccount: Map<string, number> } => {
+  // Fast-paths to indexed SQL COUNT queries when neither hiddenFolders nor hiddenSenders is active.
+  const computeVisibleCounts = (
+    needAccountUnread = true
+  ): { counts: Record<string, number>; unreadByAccount: Map<string, number> } => {
+    const unreadByAccount = new Map<string, number>()
+    for (const id of visibleIds) unreadByAccount.set(id, 0)
+
+    const rawDb = (db as unknown as { db?: RawSqliteHandle }).db
+    if (!rawDb || typeof rawDb.prepare !== 'function') {
+      return { counts: db.getMailboxCounts(visibleIds), unreadByAccount }
+    }
+
+    const now = Date.now()
+    const ph = visibleIds.map(() => '?').join(',')
+
+    if (hiddenFolders.size === 0 && hiddenSenders.length === 0) {
+      const counts = db.getMailboxCounts(visibleIds)
+      if (needAccountUnread) {
+        const unreadRows = rawDb
+          .prepare(
+            `SELECT account_id, COUNT(*) AS c
+             FROM threads
+             WHERE folder_role = 'inbox'
+               AND is_read = 0
+               AND (snoozed_until IS NULL OR snoozed_until <= ?)
+               AND account_id IN (${ph})
+             GROUP BY account_id`
+          )
+          .all(now, ...visibleIds)
+        for (const r of unreadRows) {
+          unreadByAccount.set(String(r.account_id), Number(r.c))
+        }
+      }
+      return { counts, unreadByAccount }
+    }
+
     const counts: Record<string, number> = {
       inbox: 0,
       inboxTotal: 0,
@@ -228,16 +266,7 @@ export function handleToolCall(db: GlassmailDB, name: string, args: Record<strin
       trashUnread: 0,
       scheduled: 0
     }
-    const unreadByAccount = new Map<string, number>()
-    for (const id of visibleIds) unreadByAccount.set(id, 0)
 
-    const rawDb = (db as unknown as { db?: RawSqliteHandle }).db
-    if (!rawDb || typeof rawDb.prepare !== 'function') {
-      return { counts: db.getMailboxCounts(visibleIds), unreadByAccount }
-    }
-
-    const now = Date.now()
-    const ph = visibleIds.map(() => '?').join(',')
     const threadRows = rawDb
       .prepare(
         `SELECT id, account_id, folder_role, folder_name, category, is_read, is_starred, snoozed_until, waiting_since
@@ -246,46 +275,116 @@ export function handleToolCall(db: GlassmailDB, name: string, args: Record<strin
       )
       .all(...visibleIds)
 
-    const messageRows = rawDb
-      .prepare(
-        `SELECT thread_id, from_json, to_json, cc_json, bcc_json, folder_role, folder_name, is_read, is_draft, is_sent
-         FROM messages
-         WHERE account_id IN (${ph})
-         ORDER BY date ASC`
-      )
-      .all(...visibleIds)
+    const hiddenThreadIds = new Set<string>()
+    if (hiddenSenders.length > 0) {
+      const sqlNeedles: string[] = []
+      let canUseLikePreFilter = true
+      for (const p of hiddenSenders) {
+        if (!p || p === '@') continue
+        const needle = p.startsWith('@') ? p.slice(1) : p
+        if (!needle || !/^[a-z0-9.@+_-]+$/.test(needle)) {
+          canUseLikePreFilter = false
+          break
+        }
+        sqlNeedles.push(`%${needle.replace(/_/g, '\\_')}%`)
+      }
+
+      let candidateRows: Record<string, unknown>[] = []
+      if (!canUseLikePreFilter) {
+        candidateRows = rawDb
+          .prepare(
+            `SELECT thread_id, from_json, to_json, cc_json, bcc_json
+             FROM messages
+             WHERE account_id IN (${ph})`
+          )
+          .all(...visibleIds)
+      } else if (sqlNeedles.length > 0) {
+        const likeClauses = sqlNeedles
+          .map(
+            () =>
+              "(LOWER(from_json) LIKE ? ESCAPE '\\' OR LOWER(to_json) LIKE ? ESCAPE '\\' OR LOWER(cc_json) LIKE ? ESCAPE '\\' OR LOWER(bcc_json) LIKE ? ESCAPE '\\')"
+          )
+          .join(' OR ')
+        const likeParams = sqlNeedles.flatMap((n) => [n, n, n, n])
+        candidateRows = rawDb
+          .prepare(
+            `SELECT thread_id, from_json, to_json, cc_json, bcc_json
+             FROM messages
+             WHERE account_id IN (${ph}) AND (${likeClauses})`
+          )
+          .all(...visibleIds, ...likeParams)
+      }
+
+      for (const r of candidateRows) {
+        const tid = String(r.thread_id)
+        if (hiddenThreadIds.has(tid)) continue
+        const holder: ParticipantHolder = {
+          from: parseJsonAddress(r.from_json),
+          to: parseJsonAddressList(r.to_json),
+          cc: parseJsonAddressList(r.cc_json),
+          bcc: parseJsonAddressList(r.bcc_json)
+        }
+        if (hasHiddenParticipant([holder])) {
+          hiddenThreadIds.add(tid)
+        }
+      }
+    }
 
     const messagesByThread = new Map<string, SmallMessageRow[]>()
-    for (const r of messageRows) {
-      const tid = String(r.thread_id)
-      let list = messagesByThread.get(tid)
-      if (!list) {
-        list = []
-        messagesByThread.set(tid, list)
+    let draftThreadIds: Set<string> | null = null
+    let sentThreadIds: Set<string> | null = null
+
+    if (hiddenFolders.size > 0) {
+      const messageRows = rawDb
+        .prepare(
+          `SELECT thread_id, folder_role, folder_name, is_read, is_draft, is_sent
+           FROM messages
+           WHERE account_id IN (${ph})
+           ORDER BY date ASC`
+        )
+        .all(...visibleIds)
+      for (const r of messageRows) {
+        const tid = String(r.thread_id)
+        if (hiddenThreadIds.has(tid)) continue
+        let list = messagesByThread.get(tid)
+        if (!list) {
+          list = []
+          messagesByThread.set(tid, list)
+        }
+        list.push({
+          folderRole: r.folder_role ? String(r.folder_role) : undefined,
+          folderName: r.folder_name ? String(r.folder_name) : undefined,
+          isRead: Boolean(r.is_read),
+          isDraft: Boolean(r.is_draft),
+          isSent: Boolean(r.is_sent)
+        })
       }
-      list.push({
-        from: parseJsonAddress(r.from_json),
-        to: parseJsonAddressList(r.to_json),
-        cc: parseJsonAddressList(r.cc_json),
-        bcc: parseJsonAddressList(r.bcc_json),
-        folderRole: r.folder_role ? String(r.folder_role) : undefined,
-        folderName: r.folder_name ? String(r.folder_name) : undefined,
-        isRead: Boolean(r.is_read),
-        isDraft: Boolean(r.is_draft),
-        isSent: Boolean(r.is_sent)
-      })
+    } else {
+      draftThreadIds = new Set(
+        rawDb
+          .prepare(`SELECT DISTINCT thread_id FROM messages WHERE account_id IN (${ph}) AND is_draft = 1`)
+          .all(...visibleIds)
+          .map((r) => String(r.thread_id))
+      )
+      sentThreadIds = new Set(
+        rawDb
+          .prepare(`SELECT DISTINCT thread_id FROM messages WHERE account_id IN (${ph}) AND is_sent = 1`)
+          .all(...visibleIds)
+          .map((r) => String(r.thread_id))
+      )
     }
 
     for (const t of threadRows) {
+      const tid = String(t.id)
+      if (hiddenThreadIds.has(tid)) continue
+
       const role = String(t.folder_role || '')
       const folderName = t.folder_name ? String(t.folder_name) : undefined
       if (isFolderHidden(role, folderName)) continue
 
-      const msgs = messagesByThread.get(String(t.id)) || []
-      if (hasHiddenParticipant(msgs)) continue
-
-      const visibleMsgs = msgs.filter((m) => !isFolderHidden(m.folderRole, m.folderName))
-      if (msgs.length > 0 && visibleMsgs.length === 0) continue
+      const msgs = hiddenFolders.size > 0 ? messagesByThread.get(tid) || [] : []
+      const visibleMsgs = hiddenFolders.size > 0 ? msgs.filter((m) => !isFolderHidden(m.folderRole, m.folderName)) : []
+      if (hiddenFolders.size > 0 && msgs.length > 0 && visibleMsgs.length === 0) continue
 
       const isRead =
         hiddenFolders.size > 0 && visibleMsgs.length > 0 ? visibleMsgs.every((m) => m.isRead) : Boolean(t.is_read)
@@ -337,7 +436,7 @@ export function handleToolCall(db: GlassmailDB, name: string, args: Record<strin
       if (
         !hiddenFolders.has('drafts') &&
         notTrashOrJunk &&
-        (role === 'drafts' || visibleMsgs.some((m) => m.isDraft))
+        (role === 'drafts' || (draftThreadIds ? draftThreadIds.has(tid) : visibleMsgs.some((m) => m.isDraft)))
       ) {
         counts.drafts += 1
       }
@@ -345,7 +444,7 @@ export function handleToolCall(db: GlassmailDB, name: string, args: Record<strin
       if (
         !hiddenFolders.has('sent') &&
         notTrashOrJunk &&
-        (role === 'sent' || visibleMsgs.some((m) => m.isSent))
+        (role === 'sent' || (sentThreadIds ? sentThreadIds.has(tid) : visibleMsgs.some((m) => m.isSent)))
       ) {
         counts.sent += 1
       }
@@ -363,23 +462,34 @@ export function handleToolCall(db: GlassmailDB, name: string, args: Record<strin
     }
 
     if (!hiddenFolders.has('scheduled')) {
-      const accountEmails = new Map(db.listAccounts().map((a) => [a.id, a.email]))
-      const scheduledRows = rawDb
-        .prepare(
-          `SELECT account_id, to_json, cc_json, bcc_json
-           FROM scheduled_emails
-           WHERE status = 'pending' AND account_id IN (${ph})`
-        )
-        .all(...visibleIds)
-      for (const s of scheduledRows) {
-        const senderEmail = accountEmails.get(String(s.account_id))
-        const recipients = [
-          ...parseJsonAddressList(s.to_json),
-          ...parseJsonAddressList(s.cc_json),
-          ...parseJsonAddressList(s.bcc_json)
-        ]
-        if (isSenderHidden(senderEmail) || recipients.some((r) => isSenderHidden(r.email))) continue
-        counts.scheduled += 1
+      if (hiddenSenders.length === 0) {
+        const row = rawDb
+          .prepare(
+            `SELECT COUNT(*) AS c
+             FROM scheduled_emails
+             WHERE status = 'pending' AND account_id IN (${ph})`
+          )
+          .get(...visibleIds)
+        counts.scheduled = Number(row?.c ?? 0)
+      } else {
+        const accountEmails = new Map(db.listAccounts().map((a) => [a.id, a.email]))
+        const scheduledRows = rawDb
+          .prepare(
+            `SELECT account_id, to_json, cc_json, bcc_json
+             FROM scheduled_emails
+             WHERE status = 'pending' AND account_id IN (${ph})`
+          )
+          .all(...visibleIds)
+        for (const s of scheduledRows) {
+          const senderEmail = accountEmails.get(String(s.account_id))
+          const recipients = [
+            ...parseJsonAddressList(s.to_json),
+            ...parseJsonAddressList(s.cc_json),
+            ...parseJsonAddressList(s.bcc_json)
+          ]
+          if (isSenderHidden(senderEmail) || recipients.some((r) => isSenderHidden(r.email))) continue
+          counts.scheduled += 1
+        }
       }
     }
 
@@ -451,7 +561,7 @@ export function handleToolCall(db: GlassmailDB, name: string, args: Record<strin
     )
     const waiting = filterVisibleWaiting(db.listThreads({ accountIds: visibleIds, mailbox: 'waiting', limit: 20 }))
     const events = db.listCalendarEvents(Date.now(), Date.now() + 7 * 86400_000, visibleIds)
-    const { counts } = computeVisibleCounts()
+    const { counts } = computeVisibleCounts(false)
     return {
       periodDays: days,
       counts,

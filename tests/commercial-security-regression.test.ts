@@ -153,6 +153,7 @@ import {
   AttachmentBar,
   clearAttachmentOsIconCache
 } from '../src/renderer/src/components/AttachmentBar'
+import { AutopilotView } from '../src/renderer/src/components/AutopilotView'
 import { EmailHtmlBody } from '../src/renderer/src/components/EmailHtmlBody'
 import { PrivacySettingsSection } from '../src/renderer/src/components/settings/PrivacySettings'
 import { useAppStore } from '../src/renderer/src/store/useAppStore'
@@ -160,6 +161,7 @@ import {
   formatLinkPreviewTitle,
   hasUrlUserInfo,
   linkifyElement,
+  normalizeAnchorHttpHref,
   normalizeLinkHref
 } from '../src/renderer/src/utils/linkify'
 
@@ -931,5 +933,324 @@ describe('5. Trusted Image Senders end-to-end trust, spoof/folder guardrails & r
     const imgAfterRevoke = await renderReader(htmlB, { senderVerified: true, folderRole: 'inbox' })
     expect(imgAfterRevoke?.getAttribute('src') ?? null).toBeNull()
     expect(readerContainer.textContent).toContain('Images hidden')
+  })
+})
+
+describe('6. PR Review Regression Fixes: Autopilot delete toasts, intranet/IPv6 HTML links & MCP count fast-path', () => {
+  it('suppresses Autopilot rule and Voice profile delete toasts when native confirmation is declined and shows them when confirmed', async () => {
+    const deleteAutopilotRule = vi.fn()
+    const deleteVoiceProfile = vi.fn()
+    const refreshAll = vi.fn().mockResolvedValue(undefined)
+    const showToast = vi.fn()
+
+    ;(window as unknown as { glassmail: Record<string, unknown> }).glassmail = {
+      deleteAutopilotRule,
+      deleteVoiceProfile,
+      toggleAutopilotRule: vi.fn().mockResolvedValue({ ok: true })
+    }
+
+    useAppStore.setState({
+      settings: {
+        theme: 'dark',
+        uiTheme: 'everybox',
+        ai: { provider: 'ollama', decision: { enabled: true, provider: 'auto' } },
+        privacy: { blockRemoteImages: true, stripTrackingPixels: true, trustedImageSenders: [] },
+        mcp: { enabled: false, allowMutations: false, hiddenAccountIds: [], hiddenFolders: [], hiddenSenders: [] }
+      } as unknown as AppSettings,
+      accounts: [
+        {
+          id: 'acc-1',
+          provider: 'imap',
+          name: 'Work',
+          email: 'member@team.example',
+          color: '#3B82F6',
+          signatureHtml: '',
+          isEnabled: true,
+          isDemo: false
+        }
+      ],
+      threads: [],
+      folders: [],
+      preDrafts: [],
+      autopilotRules: [
+        {
+          id: 'rule-1',
+          name: 'Archive Alerts',
+          prompt: 'archive alerts',
+          enabled: true,
+          conditions: { fromContains: '@alerts.example' },
+          actions: [{ type: 'archive' }],
+          runCount: 0,
+          createdAt: Date.now()
+        }
+      ],
+      autopilotLogs: [],
+      autopilotDraftPrompt: null,
+      habitSuggestions: [],
+      senderProfiles: [],
+      voiceProfiles: [
+        {
+          id: 'voice-1',
+          kind: 'business',
+          name: 'Business (General)',
+          description: 'Clear, polished default voice for everyday work',
+          accountIds: [],
+          styleSummary: 'Concise paragraphs.',
+          sampleCount: 8,
+          updatedAt: Date.now()
+        }
+      ],
+      refreshAll,
+      showToast
+    })
+
+    const container = document.createElement('div')
+    document.body.appendChild(container)
+    const root = createRoot(container)
+    try {
+      await act(async () => {
+        root.render(React.createElement(AutopilotView))
+      })
+
+      const deleteRuleBtn = container.querySelector('button[title="Delete rule"]') as HTMLButtonElement
+      const deleteVoiceBtn = container.querySelector('button[title="Delete voice profile"]') as HTMLButtonElement
+      expect(deleteRuleBtn).not.toBeNull()
+      expect(deleteVoiceBtn).not.toBeNull()
+
+      // 1. Declining rule deletion neither refreshes nor displays 'Deleted rule'
+      deleteAutopilotRule.mockResolvedValueOnce({
+        ok: false,
+        error: 'Deleting the Autopilot rule was not confirmed.'
+      })
+      await act(async () => {
+        deleteRuleBtn.click()
+      })
+      expect(deleteAutopilotRule).toHaveBeenCalledWith('rule-1')
+      expect(refreshAll).not.toHaveBeenCalled()
+      expect(showToast).not.toHaveBeenCalled()
+
+      // 2. Confirming rule deletion refreshes and shows 'Deleted rule'
+      deleteAutopilotRule.mockResolvedValueOnce({ ok: true })
+      await act(async () => {
+        deleteRuleBtn.click()
+      })
+      expect(refreshAll).toHaveBeenCalledTimes(1)
+      expect(showToast).toHaveBeenCalledWith('Deleted rule')
+
+      refreshAll.mockClear()
+      showToast.mockClear()
+
+      // 3. Declining voice profile deletion neither refreshes nor displays 'Removed ... voice'
+      deleteVoiceProfile.mockResolvedValueOnce({
+        ok: false,
+        error: 'Deleting the voice profile was not confirmed.'
+      })
+      await act(async () => {
+        deleteVoiceBtn.click()
+      })
+      expect(deleteVoiceProfile).toHaveBeenCalledWith('voice-1')
+      expect(refreshAll).not.toHaveBeenCalled()
+      expect(showToast).not.toHaveBeenCalled()
+
+      // 4. Confirming voice profile deletion refreshes and shows 'Removed Business (General) voice'
+      deleteVoiceProfile.mockResolvedValueOnce({ ok: true })
+      await act(async () => {
+        deleteVoiceBtn.click()
+      })
+      expect(refreshAll).toHaveBeenCalledTimes(1)
+      expect(showToast).toHaveBeenCalledWith('Removed Business (General) voice')
+    } finally {
+      await act(async () => root.unmount())
+      container.remove()
+    }
+  })
+
+  it('opens single-label intranet and IPv6 <a href> links in EmailHtmlBody while keeping plain-text dotted-host auto-linking and blocking userinfo@host', async () => {
+    expect(normalizeAnchorHttpHref('http://intranet/wiki')).toBe('http://intranet/wiki')
+    expect(normalizeAnchorHttpHref('http://intranet:8080/wiki')).toBe('http://intranet:8080/wiki')
+    expect(normalizeAnchorHttpHref('http://[::1]:8080/health')).toBe('http://[::1]:8080/health')
+    expect(normalizeAnchorHttpHref('https://[2001:db8::1]/status')).toBe('https://[2001:db8::1]/status')
+    expect(normalizeAnchorHttpHref('http://admin@intranet/wiki')).toBeNull()
+    expect(normalizeAnchorHttpHref('http://admin@[::1]:8080/health')).toBeNull()
+    expect(normalizeAnchorHttpHref('https://vendor.example\\@intranet/wiki')).toBeNull()
+    expect(normalizeAnchorHttpHref('javascript:alert(1)')).toBeNull()
+
+    // Plain-text auto-linking keeps the dotted-host heuristic
+    expect(normalizeLinkHref('http://intranet/wiki')).toBeNull()
+
+    const openExternal = vi.fn().mockResolvedValue({ ok: true })
+    ;(window as unknown as { glassmail: unknown }).glassmail = { openExternal }
+    useAppStore.setState({
+      settings: {
+        theme: 'dark',
+        uiTheme: 'everybox',
+        privacy: { blockRemoteImages: true, stripTrackingPixels: true, trustedImageSenders: [] }
+      } as unknown as AppSettings,
+      accounts: [{ id: 'acc-1', provider: 'imap' } as Account]
+    })
+
+    const container = document.createElement('div')
+    document.body.appendChild(container)
+    const root = createRoot(container)
+    try {
+      await act(async () => {
+        root.render(
+          React.createElement(EmailHtmlBody, {
+            html: [
+              '<p>Plain intranet http://intranet/unlinked stays unlinked.</p>',
+              '<p><a id="intranet-a" href="http://intranet/wiki">Internal Wiki</a></p>',
+              '<p><a id="ipv6-a" href="http://[::1]:8080/health">Local IPv6</a></p>',
+              '<p><a id="intranet-phish" href="http://trusted.example@intranet/wiki">Spoof</a></p>'
+            ].join(''),
+            message: {
+              accountId: 'acc-1',
+              from: { name: 'IT', email: 'it@team.example' },
+              folderRole: 'inbox',
+              senderVerified: true
+            }
+          })
+        )
+      })
+
+      const host = Array.from(container.querySelectorAll('div')).find((el) => el.shadowRoot)!
+      const shadow = host.shadowRoot!
+      const allAnchors = Array.from(shadow.querySelectorAll('a'))
+      expect(allAnchors.map((a) => a.id)).toEqual(['intranet-a', 'ipv6-a', 'intranet-phish'])
+
+      const intranetAnchor = shadow.querySelector('#intranet-a') as HTMLAnchorElement
+      expect(intranetAnchor.getAttribute('title')).toBe('Opens intranet')
+      await act(async () => {
+        intranetAnchor.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 }))
+      })
+      expect(openExternal).toHaveBeenCalledWith('http://intranet/wiki')
+
+      openExternal.mockClear()
+      const ipv6Anchor = shadow.querySelector('#ipv6-a') as HTMLAnchorElement
+      expect(ipv6Anchor.getAttribute('title')).toBe('Opens [::1]:8080')
+      await act(async () => {
+        ipv6Anchor.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 }))
+      })
+      expect(openExternal).toHaveBeenCalledWith('http://[::1]:8080/health')
+
+      openExternal.mockClear()
+      const phishAnchor = shadow.querySelector('#intranet-phish') as HTMLAnchorElement
+      expect(phishAnchor.getAttribute('data-deceptive-userinfo')).toBe('true')
+      await act(async () => {
+        phishAnchor.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 }))
+      })
+      expect(openExternal).not.toHaveBeenCalled()
+    } finally {
+      await act(async () => root.unmount())
+      container.remove()
+    }
+  })
+
+  it('fast-paths MCP get_context and overview counts via getMailboxCounts when unfiltered and scopes participant JSON queries with LIKE when filtered', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'everybox-sec-mcp-fast-'))
+    const db = new GlassmailDB(dir)
+    try {
+      seedDemoDataIfEmpty(db)
+      const s = db.getSettings()
+      db.saveSettings({
+        ...s,
+        mcp: { ...s.mcp, enabled: true, hiddenAccountIds: [], hiddenFolders: [], hiddenSenders: [] }
+      })
+
+      const getMailboxCountsSpy = vi.spyOn(db, 'getMailboxCounts')
+      const prepareSpy = vi.spyOn(db.db, 'prepare')
+
+      // 1. Unfiltered fast path: uses db.getMailboxCounts and never scans messages participant JSON
+      const ctxRes = handleToolCall(db, 'get_context', {}) as {
+        accounts: { id: string; unread: number }[]
+        counts: Record<string, number>
+      }
+      expect(getMailboxCountsSpy).toHaveBeenCalledTimes(1)
+      const unfilteredSql = prepareSpy.mock.calls.map((c) => String(c[0]))
+      expect(unfilteredSql.some((sql) => /from_json.*FROM\s+messages/is.test(sql))).toBe(false)
+      expect(ctxRes.counts).toEqual(
+        db.getMailboxCounts(
+          db
+            .listAccounts()
+            .filter((a) => a.isEnabled)
+            .map((a) => a.id)
+        )
+      )
+
+      // 2. Hidden folders only (default MCP config): computeVisibleCounts queries zero participant JSON columns
+      prepareSpy.mockClear()
+      db.saveSettings({
+        ...db.getSettings(),
+        mcp: {
+          ...db.getSettings().mcp,
+          enabled: true,
+          hiddenFolders: ['junk', 'trash', 'drafts'],
+          hiddenSenders: []
+        }
+      })
+      handleToolCall(db, 'get_context', {})
+      const folderOnlyContextSql = prepareSpy.mock.calls.map((c) => String(c[0]))
+      expect(folderOnlyContextSql.some((sql) => /from_json[\s\S]*FROM\s+messages/i.test(sql))).toBe(false)
+
+      prepareSpy.mockClear()
+      handleToolCall(db, 'overview', { days: 7 })
+      const folderOnlyOverviewSql = prepareSpy.mock.calls.map((c) => String(c[0]))
+      expect(folderOnlyOverviewSql.some((sql) => /SELECT\s+thread_id,\s*from_json/i.test(sql))).toBe(false)
+
+      // 3. Hidden sender with underscore in subdomain: scopes participant JSON query with LIKE ESCAPE '\' and excludes match
+      const account = db.listAccounts()[0]
+      const baseWithHiddenFolders = (
+        handleToolCall(db, 'get_context', {}) as { counts: Record<string, number> }
+      ).counts
+      db.upsertMessageAndThread(
+        {
+          id: 'uh-msg-1',
+          accountId: account.id,
+          threadId: `${account.id}|underscore-hidden`,
+          remoteId: 'uh-1',
+          from: { name: 'Ops', email: 'ops_team@sub_dept.hidden_org.example' },
+          to: [{ name: account.name, email: account.email }],
+          cc: [],
+          bcc: [],
+          subject: 'Internal ops',
+          snippet: 'Ops update',
+          bodyText: 'Ops update',
+          bodyHtml: '',
+          date: Date.now(),
+          isRead: false,
+          isStarred: false,
+          isDraft: false,
+          isSent: false,
+          folderRole: 'inbox',
+          folderName: 'Inbox',
+          labels: [],
+          category: 'people',
+          hasAttachments: false,
+          attachments: [],
+          trackersBlocked: 0
+        },
+        'underscore-hidden'
+      )
+
+      prepareSpy.mockClear()
+      db.saveSettings({
+        ...db.getSettings(),
+        mcp: {
+          ...db.getSettings().mcp,
+          enabled: true,
+          hiddenFolders: ['junk', 'trash', 'drafts'],
+          hiddenSenders: ['@hidden_org.example']
+        }
+      })
+      const filteredCtx = handleToolCall(db, 'get_context', {}) as { counts: Record<string, number> }
+      const senderScopedSql = prepareSpy.mock.calls.map((c) => String(c[0]))
+      expect(senderScopedSql.some((sql) => /from_json[\s\S]*FROM\s+messages[\s\S]*LIKE\s+\?\s+ESCAPE/i.test(sql))).toBe(
+        true
+      )
+      expect(filteredCtx.counts.inbox).toBe(baseWithHiddenFolders.inbox)
+    } finally {
+      vi.restoreAllMocks()
+      db.db.close()
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 })

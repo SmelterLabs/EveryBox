@@ -430,7 +430,8 @@ const api = {
     ipcRenderer.invoke('autopilot:update-rule', ruleId, patch),
   toggleAutopilotRule: (id: string, enabled: boolean): Promise<{ ok: boolean }> =>
     ipcRenderer.invoke('autopilot:toggle-rule', id, enabled),
-  deleteAutopilotRule: (id: string): Promise<{ ok: boolean }> => ipcRenderer.invoke('autopilot:delete-rule', id),
+  deleteAutopilotRule: (id: string): Promise<{ ok: boolean; error?: string }> =>
+    ipcRenderer.invoke('autopilot:delete-rule', id),
   runAutopilotNow: (): Promise<{ actionsTaken: number }> => ipcRenderer.invoke('autopilot:run-now'),
   getWaitingOnYou: (accountIds?: string[], useAI?: boolean): Promise<WaitingOnYouItem[]> =>
     ipcRenderer.invoke('mail:waiting-on-you', accountIds, useAI),
@@ -478,7 +479,8 @@ const api = {
   }): Promise<{ profile?: VoiceProfile; providerLabel: string; error?: string }> =>
     ipcRenderer.invoke('voices:learn', opts),
   saveVoiceProfile: (profile: VoiceProfile): Promise<{ ok: boolean }> => ipcRenderer.invoke('voices:save', profile),
-  deleteVoiceProfile: (id: string): Promise<{ ok: boolean }> => ipcRenderer.invoke('voices:delete', id),
+  deleteVoiceProfile: (id: string): Promise<{ ok: boolean; error?: string }> =>
+    ipcRenderer.invoke('voices:delete', id),
   previewVoiceSample: (opts: {
     voice: VoiceProfile
     scenario?: string

@@ -75,6 +75,32 @@ export function normalizeLinkHref(rawUrl: string): string | null {
   }
 }
 
+/**
+ * Validates an explicit link target (such as an HTML `<a href>` or invite URL).
+ * Blocks control characters, backslashes in the authority, `userinfo@host`, and non-http(s)
+ * schemes while still permitting single-label intranet hosts (`http://intranet/wiki`) and
+ * IPv6 literals (`http://[::1]:8080/`).
+ */
+export function normalizeAnchorHttpHref(rawUrl: string): string | null {
+  const trimmed = rawUrl.trim()
+  if (!trimmed || /[\u0000-\u001f\u007f]/.test(trimmed)) return null
+  const hasHttpScheme = /^https?:\/\//i.test(trimmed)
+  const candidate = hasHttpScheme ? trimmed : /^www\./i.test(trimmed) ? `https://${trimmed}` : null
+  if (!candidate) return null
+  if (hasUrlUserInfo(candidate) || /^https?:\/\/[^/?#]*[\\@]/i.test(candidate)) return null
+  try {
+    const parsed = new URL(candidate)
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null
+    if (parsed.username || parsed.password) return null
+    const host = parsed.hostname
+    if (!host) return null
+    if (!hasHttpScheme && !/^[^.]+\..*[^.]$/.test(host)) return null
+    return candidate
+  } catch {
+    return null
+  }
+}
+
 export function formatLinkPreviewTitle(rawUrl: string): string | null {
   const trimmed = rawUrl.trim()
   if (!trimmed) return null

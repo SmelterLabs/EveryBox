@@ -3,7 +3,7 @@ import { plainTextToSafeHtml } from '../utils/sanitizeHtml'
 import {
   formatLinkPreviewTitle,
   hasUrlUserInfo,
-  normalizeLinkHref,
+  normalizeAnchorHttpHref,
   trimTrailingUrlPunctuation
 } from '../utils/linkify'
 import {
@@ -562,7 +562,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
         )
       } else {
         const previewTitle = formatLinkPreviewTitle(info.linkUrl)
-        const safeHref = normalizeLinkHref(info.linkUrl)
+        const safeHref = normalizeAnchorHttpHref(info.linkUrl)
         if (previewTitle) {
           items.push({ type: 'header', label: previewTitle })
         }
@@ -1607,14 +1607,14 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
                       ? `${startDt.toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' })} · All day`
                       : formatImplicitEventTime(inv.startIso, inv.endIso)
                     const trimmedLocation = inv.location?.trim() || ''
-                    const locSafeUrl = /^https?:\/\//i.test(trimmedLocation) ? normalizeLinkHref(trimmedLocation) : null
+                    const locSafeUrl = /^https?:\/\//i.test(trimmedLocation) ? normalizeAnchorHttpHref(trimmedLocation) : null
                     const locDeceptiveTitle =
                       !locSafeUrl && /^https?:\/\//i.test(trimmedLocation) && hasUrlUserInfo(trimmedLocation)
                         ? formatLinkPreviewTitle(trimmedLocation)
                         : null
                     const safeInviteMeetingUrl =
                       inv.meetingUrl && /^https?:\/\//i.test(inv.meetingUrl.trim())
-                        ? normalizeLinkHref(inv.meetingUrl.trim())
+                        ? normalizeAnchorHttpHref(inv.meetingUrl.trim())
                         : null
                     const organizerLabel = inv.organizerName || inv.organizerEmail
                     const attendeeCount = inv.attendees?.length || 0
@@ -1969,7 +1969,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
                                 return <React.Fragment key={idx}>{part}</React.Fragment>
                               }
                               const { url: cleanPartUrl, trailing } = trimTrailingUrlPunctuation(part)
-                              const safePartUrl = normalizeLinkHref(cleanPartUrl)
+                              const safePartUrl = normalizeAnchorHttpHref(cleanPartUrl)
                               if (safePartUrl) {
                                 return (
                                   <React.Fragment key={idx}>
