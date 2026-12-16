@@ -174,9 +174,25 @@ export const SettingsModal: React.FC = () => {
   }, [settingsOpen, settings])
 
   const updateAndSave = useCallback(
-    async (next: AppSettings) => {
+    async (next: AppSettings): Promise<boolean> => {
       setDraft(next)
-      await saveSettings(next)
+      try {
+        const res = (await saveSettings(next)) as boolean | { ok?: boolean } | void
+        const ok =
+          res === undefined ||
+          res === true ||
+          (typeof res === 'object' && res !== null && res.ok !== false)
+        if (!ok) {
+          const committed = useAppStore.getState().settings
+          setDraft(committed ? JSON.parse(JSON.stringify(committed)) : null)
+          return false
+        }
+        return true
+      } catch {
+        const committed = useAppStore.getState().settings
+        setDraft(committed ? JSON.parse(JSON.stringify(committed)) : null)
+        return false
+      }
     },
     [saveSettings]
   )
@@ -325,7 +341,6 @@ export const SettingsModal: React.FC = () => {
                 accounts={accounts}
                 initialSection={settingsInitialSection}
                 settingsOpen={settingsOpen}
-                saveSettings={saveSettings}
                 updateAndSave={updateAndSave}
                 refreshAll={refreshAll}
                 showToast={showToast}
@@ -339,7 +354,6 @@ export const SettingsModal: React.FC = () => {
                 localAI={localAI}
                 scanningAI={scanningAI}
                 runLocalAIDetection={runLocalAIDetection}
-                saveSettings={saveSettings}
                 updateAndSave={updateAndSave}
                 showToast={showToast}
               />
@@ -381,7 +395,9 @@ export const SettingsModal: React.FC = () => {
               />
             )}
 
-            {tab === 'privacy' && <PrivacyTab draft={draft} updateAndSave={updateAndSave} />}
+            {tab === 'privacy' && (
+              <PrivacyTab draft={draft} accounts={accounts} updateAndSave={updateAndSave} />
+            )}
 
             {tab === 'snippets' && <SnippetsTab snippets={snippets} refreshAll={refreshAll} />}
 

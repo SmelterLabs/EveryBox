@@ -27,24 +27,105 @@ interface AttachmentBarProps {
   className?: string
 }
 
-// Renderer-side cache of native OS file icons keyed by dotted extension (e.g. ".pdf" -> PNG data URL)
+// Fixed safe document, media, and archive extensions eligible for OS file-icon probing.
+// Executables, shortcuts, installers, scripts, icon/cursor resources, macro docs, and HTML/SVG
+// never invoke Windows SHGetFileInfo and render bundled icons instead.
+export const SAFE_OS_ICON_EXTENSIONS: ReadonlySet<string> = new Set([
+  '.pdf',
+  '.txt',
+  '.md',
+  '.csv',
+  '.rtf',
+  '.doc',
+  '.docx',
+  '.odt',
+  '.xls',
+  '.xlsx',
+  '.ods',
+  '.ppt',
+  '.pptx',
+  '.odp',
+  '.ics',
+  '.vcf',
+  '.eml',
+  '.json',
+  '.xml',
+  '.png',
+  '.jpg',
+  '.jpeg',
+  '.gif',
+  '.webp',
+  '.bmp',
+  '.tif',
+  '.tiff',
+  '.heic',
+  '.avif',
+  '.mp3',
+  '.wav',
+  '.m4a',
+  '.aac',
+  '.flac',
+  '.ogg',
+  '.mp4',
+  '.mov',
+  '.m4v',
+  '.webm',
+  '.avi',
+  '.mkv',
+  '.zip',
+  '.7z',
+  '.rar',
+  '.tar',
+  '.gz',
+  '.tgz'
+])
+
+const MAX_OS_ICON_CACHE_ENTRIES = 64
+
+// Renderer-side LRU cache of native OS file icons keyed by dotted extension (e.g. ".pdf" -> PNG data URL)
 const osIconCache = new Map<string, string | null>()
 const osIconInFlight = new Map<string, Promise<string | null>>()
 
-function fetchOsFileIcon(ext: string): Promise<string | null> {
-  if (!ext) return Promise.resolve(null)
-  if (osIconCache.has(ext)) return Promise.resolve(osIconCache.get(ext) ?? null)
+function getOsIconCached(ext: string): string | null | undefined {
+  if (!osIconCache.has(ext)) return undefined
+  const value = osIconCache.get(ext) ?? null
+  osIconCache.delete(ext)
+  osIconCache.set(ext, value)
+  return value
+}
+
+function setOsIconCached(ext: string, value: string | null): void {
+  if (osIconCache.has(ext)) {
+    osIconCache.delete(ext)
+  } else if (osIconCache.size >= MAX_OS_ICON_CACHE_ENTRIES) {
+    const oldest = osIconCache.keys().next().value
+    if (oldest !== undefined) osIconCache.delete(oldest)
+  }
+  osIconCache.set(ext, value)
+}
+
+export function clearAttachmentOsIconCache(): void {
+  osIconCache.clear()
+  osIconInFlight.clear()
+}
+
+function fetchOsFileIcon(rawExt: string): Promise<string | null> {
+  const ext = rawExt.trim().toLowerCase()
+  if (!ext || !SAFE_OS_ICON_EXTENSIONS.has(ext)) return Promise.resolve(null)
+  const cached = getOsIconCached(ext)
+  if (cached !== undefined) return Promise.resolve(cached)
   const existing = osIconInFlight.get(ext)
   if (existing) return existing
   const getter = window.glassmail?.getFileIcon
   if (typeof getter !== 'function') return Promise.resolve(null)
   const promise = getter(ext)
     .then((url) => {
-      osIconCache.set(ext, url || null)
-      return url || null
+      const normalized = url || null
+      setOsIconCached(ext, normalized)
+      return normalized
     })
     .catch(() => {
-      osIconCache.set(ext, null)
+      setOsIconCached(ext, null)
       return null
     })
     .finally(() => {
@@ -122,14 +203,19 @@ export const AttachmentBar: React.FC<AttachmentBarProps> = ({
   const uniqueExts = useMemo(
     () =>
       Array.from(
-        new Set(visible.map((a) => resolveAttachmentExtension(a.filename, a.mimeType)).filter(Boolean))
+        new Set(
+          visible
+            .map((a) => resolveAttachmentExtension(a.filename, a.mimeType))
+            .filter((ext) => Boolean(ext) && SAFE_OS_ICON_EXTENSIONS.has(ext))
+        )
       ),
     [visible]
   )
   const [osIcons, setOsIcons] = useState<Record<string, string | null>>(() => {
     const initial: Record<string, string | null> = {}
     for (const ext of uniqueExts) {
-      if (osIconCache.has(ext)) initial[ext] = osIconCache.get(ext) ?? null
+      const cached = getOsIconCached(ext)
+      if (cached !== undefined) initial[ext] = cached
     }
     return initial
   })
@@ -142,7 +228,7 @@ export const AttachmentBar: React.FC<AttachmentBarProps> = ({
         let changed = false
         const next = { ...prev }
         for (const ext of uniqueExts) {
-          const cached = osIconCache.get(ext) ?? null
+          const cached = getOsIconCached(ext) ?? null
           if (next[ext] !== cached) {
             next[ext] = cached
             changed = true

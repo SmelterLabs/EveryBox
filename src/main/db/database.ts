@@ -100,7 +100,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
     }
   },
   privacy: {
-    blockRemoteImages: false,
+    blockRemoteImages: true,
     stripTrackingPixels: true,
     trustedImageSenders: []
   },
@@ -395,6 +395,9 @@ export class GlassmailDB {
   }
 
   private initSchema(): void {
+    const isFreshDatabase = !this.db
+      .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'kv_settings'")
+      .get()
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS kv_settings (
         key TEXT PRIMARY KEY,
@@ -1070,6 +1073,54 @@ export class GlassmailDB {
     }
     // Split any legacy IMAP mega-threads where unrelated "(No subject)" emails were merged together
     this.cleanupSubjectlessMergedThreads()
+
+    // Preserve pre-existing remote-image preference on upgrades while defaulting fresh installs to blockRemoteImages=true
+    const remoteImagesMigrationFlag = this.db
+      .prepare("SELECT value FROM kv_settings WHERE key = 'migration:privacy_remote_images_default_v1'")
+      .get() as { value: string } | undefined
+    if (!remoteImagesMigrationFlag) {
+      if (!isFreshDatabase) {
+        this.preserveUpgradeRemoteImagesPreference()
+      }
+      this.db
+        .prepare("INSERT OR REPLACE INTO kv_settings (key, value) VALUES ('migration:privacy_remote_images_default_v1', '1')")
+        .run()
+    }
+  }
+
+  private preserveUpgradeRemoteImagesPreference(): void {
+    const row = this.db.prepare('SELECT value FROM kv_settings WHERE key = ?').get('app_settings') as
+      | { value: string }
+      | undefined
+    let parsed: Record<string, unknown> = {}
+    if (row) {
+      try {
+        const candidate = JSON.parse(row.value)
+        if (candidate && typeof candidate === 'object' && !Array.isArray(candidate)) {
+          parsed = candidate as Record<string, unknown>
+        }
+      } catch {
+        // Malformed settings JSON falls back to preserving prior default below
+      }
+    }
+    const existingPrivacy =
+      parsed.privacy && typeof parsed.privacy === 'object' && !Array.isArray(parsed.privacy)
+        ? (parsed.privacy as Record<string, unknown>)
+        : {}
+    if (typeof existingPrivacy.blockRemoteImages === 'boolean') {
+      return
+    }
+    const nextSettings = {
+      ...parsed,
+      privacy: {
+        ...DEFAULT_SETTINGS.privacy,
+        ...existingPrivacy,
+        blockRemoteImages: false
+      }
+    }
+    this.db
+      .prepare('INSERT INTO kv_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
+      .run('app_settings', JSON.stringify(nextSettings))
   }
 
   private cleanupSubjectlessMergedThreads(): void {
@@ -1340,13 +1391,38 @@ export class GlassmailDB {
   }
 
   // ---- Settings ----
+  private cloneDefaultSettings(): AppSettings {
+    return {
+      ...DEFAULT_SETTINGS,
+      accountOrder: [...(DEFAULT_SETTINGS.accountOrder || [])],
+      shortcuts: { ...(DEFAULT_SETTINGS.shortcuts || {}) },
+      ai: {
+        ...DEFAULT_SETTINGS.ai,
+        decision: { ...DEFAULT_SETTINGS.ai.decision! }
+      },
+      privacy: {
+        ...DEFAULT_SETTINGS.privacy,
+        trustedImageSenders: [...DEFAULT_SETTINGS.privacy.trustedImageSenders]
+      },
+      mcp: {
+        ...DEFAULT_SETTINGS.mcp,
+        hiddenAccountIds: [...DEFAULT_SETTINGS.mcp.hiddenAccountIds],
+        hiddenFolders: [...DEFAULT_SETTINGS.mcp.hiddenFolders],
+        hiddenSenders: [...DEFAULT_SETTINGS.mcp.hiddenSenders]
+      }
+    }
+  }
+
   getSettings(): AppSettings {
     const row = this.db.prepare('SELECT value FROM kv_settings WHERE key = ?').get('app_settings') as
       | { value: string }
       | undefined
-    if (!row) return { ...DEFAULT_SETTINGS }
+    if (!row) return this.cloneDefaultSettings()
     try {
       const parsed = JSON.parse(row.value)
+      const parsedTrusted = Array.isArray(parsed.privacy?.trustedImageSenders)
+        ? parsed.privacy.trustedImageSenders.filter((s: unknown): s is string => typeof s === 'string')
+        : DEFAULT_SETTINGS.privacy.trustedImageSenders
       return {
         ...DEFAULT_SETTINGS,
         ...parsed,
@@ -1359,11 +1435,15 @@ export class GlassmailDB {
             ...(parsed.ai?.decision || {})
           }
         },
-        privacy: { ...DEFAULT_SETTINGS.privacy, ...(parsed.privacy || {}) },
+        privacy: {
+          ...DEFAULT_SETTINGS.privacy,
+          ...(parsed.privacy || {}),
+          trustedImageSenders: [...parsedTrusted]
+        },
         mcp: { ...DEFAULT_SETTINGS.mcp, ...(parsed.mcp || {}) }
       }
     } catch {
-      return { ...DEFAULT_SETTINGS }
+      return this.cloneDefaultSettings()
     }
   }
 

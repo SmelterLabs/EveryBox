@@ -1197,7 +1197,13 @@ export const AutopilotView: React.FC = () => {
                         <button
                           type="button"
                           onClick={async () => {
-                            await window.glassmail.deleteAutopilotRule(rule.id)
+                            const res = await window.glassmail.deleteAutopilotRule(rule.id)
+                            if (!res?.ok) {
+                              if (res?.error && !/was not confirmed\.?$/i.test(res.error)) {
+                                showToast(res.error)
+                              }
+                              return
+                            }
                             await refreshAll()
                             showToast('Deleted rule')
                           }}
@@ -1712,7 +1718,13 @@ export const AutopilotView: React.FC = () => {
                         <button
                           type="button"
                           onClick={async () => {
-                            await window.glassmail.deleteVoiceProfile(learned.id)
+                            const res = await window.glassmail.deleteVoiceProfile(learned.id)
+                            if (!res?.ok) {
+                              if (res?.error && !/was not confirmed\.?$/i.test(res.error)) {
+                                showToast(res.error)
+                              }
+                              return
+                            }
                             await refreshAll()
                             showToast(`Removed ${learned.name} voice`)
                           }}

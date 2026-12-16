@@ -38,15 +38,91 @@ export function trimTrailingUrlPunctuation(raw: string): { url: string; trailing
   return { url, trailing }
 }
 
+function stripUrlTabAndNewline(rawUrl: string): string {
+  return rawUrl.replace(/[\t\n\r]+/g, '').trim()
+}
+
+export function hasUrlUserInfo(rawUrl: string): boolean {
+  const trimmed = stripUrlTabAndNewline(rawUrl)
+  if (!trimmed) return false
+  const candidate = /^https?:\/\//i.test(trimmed)
+    ? trimmed
+    : /^www\./i.test(trimmed)
+      ? `https://${trimmed}`
+      : null
+  if (!candidate) return false
+  if (/^https?:\/\/[^/?#\\]*@/i.test(candidate)) return true
+  try {
+    const parsed = new URL(candidate)
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false
+    return Boolean(parsed.username || parsed.password)
+  } catch {
+    return false
+  }
+}
+
 export function normalizeLinkHref(rawUrl: string): string | null {
-  const candidate = /^https?:\/\//i.test(rawUrl) ? rawUrl : `https://${rawUrl}`
+  const trimmed = rawUrl.trim()
+  if (!trimmed || /[\u0000-\u001f\u007f]/.test(trimmed)) return null
+  const candidate = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`
+  if (/^https?:\/\/[^/?#]*[\\@]/i.test(candidate)) return null
   try {
     const parsed = new URL(candidate)
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null
+    if (parsed.username || parsed.password) return null
     const host = parsed.hostname
     if (!host) return null
     if (host !== 'localhost' && !/^[^.]+\..*[^.]$/.test(host)) return null
     return candidate
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Validates an explicit link target (such as an HTML `<a href>` or invite URL).
+ * Strips ASCII tab/CR/LF the way WHATWG URL parsing does (so mailer-wrapped hrefs still open),
+ * while blocking remaining control characters, backslashes in the authority, `userinfo@host`, and
+ * non-http(s) schemes and permitting single-label intranet hosts (`http://intranet/wiki`) and
+ * IPv6 literals (`http://[::1]:8080/`).
+ */
+export function normalizeAnchorHttpHref(rawUrl: string): string | null {
+  const trimmed = stripUrlTabAndNewline(rawUrl)
+  if (!trimmed || /[\u0000-\u001f\u007f]/.test(trimmed)) return null
+  const hasHttpScheme = /^https?:\/\//i.test(trimmed)
+  const candidate = hasHttpScheme ? trimmed : /^www\./i.test(trimmed) ? `https://${trimmed}` : null
+  if (!candidate) return null
+  if (hasUrlUserInfo(candidate) || /^https?:\/\/[^/?#]*[\\@]/i.test(candidate)) return null
+  try {
+    const parsed = new URL(candidate)
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null
+    if (parsed.username || parsed.password) return null
+    const host = parsed.hostname
+    if (!host) return null
+    if (!hasHttpScheme && !/^[^.]+\..*[^.]$/.test(host)) return null
+    return candidate
+  } catch {
+    return null
+  }
+}
+
+export function formatLinkPreviewTitle(rawUrl: string): string | null {
+  const trimmed = stripUrlTabAndNewline(rawUrl)
+  if (!trimmed) return null
+  const candidate = /^https?:\/\//i.test(trimmed)
+    ? trimmed
+    : /^www\./i.test(trimmed)
+      ? `https://${trimmed}`
+      : null
+  if (!candidate) return null
+  try {
+    const parsed = new URL(candidate)
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null
+    if (!parsed.host) return null
+    if (hasUrlUserInfo(candidate)) {
+      return `Deceptive link (userinfo@host) — Opens ${parsed.host}`
+    }
+    return `Opens ${parsed.host}`
   } catch {
     return null
   }
@@ -102,6 +178,10 @@ export function linkifyElement(root: HTMLElement): void {
       anchor.textContent = url
       anchor.target = '_blank'
       anchor.rel = 'noopener noreferrer'
+      const previewTitle = formatLinkPreviewTitle(href)
+      if (previewTitle) {
+        anchor.title = previewTitle
+      }
       fragment.appendChild(anchor)
 
       if (trailing) {
