@@ -48,12 +48,15 @@ import {
 } from './ai/autopilot'
 import { acceptHabitSuggestion, dismissHabitSuggestion, recordUserHabitAction } from './ai/habits'
 import { parseNaturalLanguageSearch } from './ai/nl-search'
-import { checkForAppUpdates } from './updater'
+import { applyAppUpdate, checkForAppUpdates, resolveRunningBuildIdentity } from './updater'
 import { CompanionBridge } from './companion/bridge'
 import { WindowRefreshTracker } from './window-refresh'
 import type {
   Account,
   AppSettings,
+  AppUpdateApplyOptions,
+  AppUpdateCheckOptions,
+  AppUpdateStatus,
   AutopilotRule,
   ComposerAttachment,
   CreateCalendarEventPayload,
@@ -73,6 +76,8 @@ import type {
   Snippet,
   ThreadPreDraft,
   UpdateCalendarEventPayload,
+  UpdateChannel,
+  UpdateProgressEvent,
   VoiceProfile,
   VoiceProfileKind,
   Workspace
@@ -87,6 +92,59 @@ let syncManager: SyncManager
 let calendarManager: CalendarManager
 let triageWorker: TriageWorker
 let companionBridge: CompanionBridge
+let lastUpdateStatus: AppUpdateStatus | null = null
+
+const UPDATE_CACHE_TTL_MS = 5 * 60_000
+const UPDATE_STARTUP_DELAY_MS = 12_000
+const UPDATE_CHECK_INTERVAL_MS = 45 * 60_000
+
+function broadcastToRendererWindows(channel: string, payload: unknown): void {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send(channel, payload)
+  }
+  for (const win of threadWindows.values()) {
+    if (!win.isDestroyed()) {
+      win.webContents.send(channel, payload)
+    }
+  }
+}
+
+function resolveRequestedUpdateChannel(requested?: UpdateChannel): UpdateChannel {
+  if (requested === 'main' || requested === 'stable') return requested
+  return db?.getSettings().updateChannel === 'main' ? 'main' : 'stable'
+}
+
+function getUpdaterBaseOptions() {
+  const appPath = app.getAppPath()
+  return {
+    appVersion: app.getVersion(),
+    isPackaged: app.isPackaged,
+    appPath,
+    repoDir: app.isPackaged ? undefined : appPath,
+    companionBridgeActive: Boolean(companionBridge?.getStatus().running)
+  }
+}
+
+async function runAppUpdateCheck(opts?: AppUpdateCheckOptions): Promise<AppUpdateStatus> {
+  const channel = resolveRequestedUpdateChannel(opts?.channel)
+  const base = getUpdaterBaseOptions()
+  if (
+    opts?.force === false &&
+    lastUpdateStatus &&
+    lastUpdateStatus.channel === channel &&
+    !lastUpdateStatus.error &&
+    Date.now() - lastUpdateStatus.checkedAt < UPDATE_CACHE_TTL_MS
+  ) {
+    return {
+      ...lastUpdateStatus,
+      companionBridgeActive: base.companionBridgeActive
+    }
+  }
+  const status = await checkForAppUpdates({ ...base, channel })
+  lastUpdateStatus = status
+  broadcastToRendererWindows('app:update-status', status)
+  return status
+}
 
 // Prevent transient network/socket errors (e.g. IMAP TLS ECONNRESET) from popping up
 // Electron's blocking native modal dialog and freezing the main process.
@@ -580,6 +638,7 @@ function registerIpc(): void {
     }
     // Never faster than 5 seconds, whatever the page sends: this sets how often Google is called
     persistable.gmailCheckSeconds = Math.min(300, Math.max(5, Math.round(Number(settings.gmailCheckSeconds)) || 15))
+    persistable.updateChannel = settings.updateChannel === 'main' ? 'main' : 'stable'
     db.saveSettings(persistable)
     resetPreDraftRetryState()
     applyTitleBarOverlay(persistable)
@@ -2069,7 +2128,42 @@ function registerIpc(): void {
 
   // ---- App Version & Updates ----
   ipcMain.handle('app:getVersion', () => app.getVersion())
-  ipcMain.handle('app:checkForUpdates', () => checkForAppUpdates(app.getVersion()))
+  ipcMain.handle('app:getVersionInfo', () => resolveRunningBuildIdentity(getUpdaterBaseOptions()))
+  ipcMain.handle('app:checkForUpdates', (_, opts?: AppUpdateCheckOptions) => runAppUpdateCheck(opts))
+  ipcMain.handle('app:applyUpdate', (_, opts?: AppUpdateApplyOptions) => {
+    const channel = resolveRequestedUpdateChannel(opts?.channel)
+    return applyAppUpdate(
+      {
+        ...getUpdaterBaseOptions(),
+        channel,
+        onProgress: (progress: UpdateProgressEvent) => {
+          broadcastToRendererWindows('app:update-progress', progress)
+        }
+      },
+      {
+        openExternal: async (url: string) => {
+          await safeOpenExternal(url)
+        },
+        relaunchAndExit: () => {
+          setTimeout(() => {
+            companionBridge?.stop()
+            triageWorker?.stop()
+            syncManager?.stop()
+            app.relaunch()
+            app.exit(0)
+          }, 350)
+        },
+        quitApp: () => {
+          setTimeout(() => {
+            companionBridge?.stop()
+            triageWorker?.stop()
+            syncManager?.stop()
+            app.quit()
+          }, 350)
+        }
+      }
+    )
+  })
 
   // Desktop Companion Bridge (Mobile Pairing)
   ipcMain.handle('companion:status', () => companionBridge.getStatus())
@@ -2245,6 +2339,14 @@ if (!gotSingleInstanceLock) {
   setInterval(() => {
     void runAutopilotPass(db, secrets, broadcastDataUpdated, syncManager)
   }, 3 * 60_000)
+
+  // Quiet startup update check and periodic background check (every 45 minutes)
+  setTimeout(() => {
+    void runAppUpdateCheck({ force: true }).catch(() => undefined)
+  }, UPDATE_STARTUP_DELAY_MS)
+  setInterval(() => {
+    void runAppUpdateCheck({ force: true }).catch(() => undefined)
+  }, UPDATE_CHECK_INTERVAL_MS)
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow()

@@ -2,7 +2,11 @@ import { contextBridge, ipcRenderer } from 'electron'
 import type {
   Account,
   AppSettings,
+  AppUpdateApplyOptions,
+  AppUpdateApplyResult,
+  AppUpdateCheckOptions,
   AppUpdateStatus,
+  AppVersionInfo,
   AssistantResponse,
   AutopilotLogEntry,
   AutopilotRule,
@@ -45,6 +49,7 @@ import type {
   ThreadPreDraft,
   ThreadSummary,
   UpdateCalendarEventPayload,
+  UpdateProgressEvent,
   VoiceProfile,
   VoiceProfileKind,
   WaitingOnYouItem,
@@ -416,7 +421,25 @@ const api = {
 
   // App Version & Updates
   getAppVersion: (): Promise<string> => ipcRenderer.invoke('app:getVersion'),
-  checkForUpdates: (): Promise<AppUpdateStatus> => ipcRenderer.invoke('app:checkForUpdates'),
+  getVersionInfo: (): Promise<AppVersionInfo> => ipcRenderer.invoke('app:getVersionInfo'),
+  checkForUpdates: (opts?: AppUpdateCheckOptions): Promise<AppUpdateStatus> =>
+    ipcRenderer.invoke('app:checkForUpdates', opts),
+  applyUpdate: (opts?: AppUpdateApplyOptions): Promise<AppUpdateApplyResult> =>
+    ipcRenderer.invoke('app:applyUpdate', opts),
+  onUpdateProgress: (cb: (event: UpdateProgressEvent) => void): (() => void) => {
+    const handler = (_: Electron.IpcRendererEvent, event: UpdateProgressEvent) => cb(event)
+    ipcRenderer.on('app:update-progress', handler)
+    return () => {
+      ipcRenderer.removeListener('app:update-progress', handler)
+    }
+  },
+  onUpdateStatus: (cb: (status: AppUpdateStatus) => void): (() => void) => {
+    const handler = (_: Electron.IpcRendererEvent, status: AppUpdateStatus) => cb(status)
+    ipcRenderer.on('app:update-status', handler)
+    return () => {
+      ipcRenderer.removeListener('app:update-status', handler)
+    }
+  },
 
   // Desktop Companion Bridge (Mobile Pairing)
   getCompanionStatus: (): Promise<{
