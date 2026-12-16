@@ -260,17 +260,20 @@ function extractTimeRangeFromText(text: string): { startTime: string; endTime: s
 
 /**
  * Extracts a date, start/end time, and optional meeting URL from user-selected email text.
- * Falls back to the reference date and next rounded hour when the selection omits them.
+ * Uses `referenceDateMs` (e.g. the email's timestamp) to resolve relative/explicit dates in the text,
+ * and falls back to `fallbackNowMs` (today + next rounded hour) when the selection omits a date or time.
  */
 export function extractEventDraftFromSelection(
   selectedText: string,
-  referenceDateMs: number = Date.now()
+  referenceDateMs: number = Date.now(),
+  fallbackNowMs: number = Date.now()
 ): ExtractedSelectionDraft {
   const ref = new Date(Number.isFinite(referenceDateMs) ? referenceDateMs : Date.now())
+  const now = new Date(Number.isFinite(fallbackNowMs) ? fallbackNowMs : Date.now())
   const extractedDate = extractDateFromText(selectedText, ref)
   const extractedTime = extractTimeRangeFromText(selectedText)
 
-  const targetDate = extractedDate || new Date(ref.getFullYear(), ref.getMonth(), ref.getDate())
+  const targetDate = extractedDate || new Date(now.getFullYear(), now.getMonth(), now.getDate())
 
   let startTime: string
   let endTime: string
@@ -278,7 +281,7 @@ export function extractEventDraftFromSelection(
     startTime = extractedTime.startTime
     endTime = extractedTime.endTime
   } else {
-    const nextHour = new Date(ref)
+    const nextHour = new Date(now)
     nextHour.setMinutes(0, 0, 0)
     nextHour.setHours(nextHour.getHours() + 1)
     if (nextHour.getHours() >= 23) {

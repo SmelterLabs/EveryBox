@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Account, CalendarEvent, CalendarInvite, ThreadAIMeta, ThreadDetail } from '../src/shared/types'
 import {
   buildCancelledInviteRemovePrompt,
+  buildRemoteCalendarBatchDeletePrompt,
   buildRemoteCalendarDeletePrompt
 } from '../src/main/security/calendar-confirm'
 import { extractEventDraftFromSelection } from '../src/renderer/src/components/calendar/selectionEventParser'
@@ -136,6 +137,51 @@ describe('Remote calendar delete confirmations', () => {
       })
     ).toBeNull()
   })
+
+  it('builds one combined prompt for multi-account remote deletes and aborts queueCalendarEventDelete when declined', async () => {
+    const workAcc = makeAccount({ id: 'acc-work', provider: 'gmail', email: 'alex@acme.co' })
+    const caldavAcc = makeAccount({ id: 'acc-imap', provider: 'imap', email: 'alex@studio.io' })
+    const batchPrompt = buildRemoteCalendarBatchDeletePrompt([
+      { event: makeCalendarEvent({ id: 'ev-g', accountId: 'acc-work', source: 'google', title: 'All Hands' }), account: workAcc },
+      {
+        event: makeCalendarEvent({
+          id: 'ev-c',
+          accountId: 'acc-imap',
+          source: 'caldav',
+          title: 'All Hands',
+          caldavObjectUrl: 'https://caldav.studio.io/all-hands.ics'
+        }),
+        account: caldavAcc,
+        caldavSeriesCount: 5
+      }
+    ])
+    expect(batchPrompt).not.toBeNull()
+    expect(batchPrompt?.message).toContain('2 remote calendars')
+    expect(batchPrompt?.detail).toContain('alex@acme.co (Google Calendar)')
+    expect(batchPrompt?.detail).toContain('alex@studio.io (CalDAV)')
+    expect(batchPrompt?.detail).toContain('recurring CalDAV')
+
+    const confirmCalendarDelete = vi.fn().mockResolvedValue({ ok: false, error: 'Deleting was not confirmed.' })
+    const deleteCalendarEvent = vi.fn().mockResolvedValue({ ok: true })
+    ;(window as unknown as { glassmail: Record<string, unknown> }).glassmail = {
+      confirmCalendarDelete,
+      deleteCalendarEvent
+    }
+
+    const prevState = useAppStore.getState()
+    useAppStore.setState({ pendingDeletedCalendarEventIds: [] })
+    useAppStore.getState().queueCalendarEventDelete({
+      eventIds: ['ev-g', 'ev-c'],
+      label: 'Deleted event',
+      delayMs: 10
+    })
+    await new Promise((r) => setTimeout(r, 30))
+    expect(confirmCalendarDelete).toHaveBeenCalledTimes(1)
+    expect(confirmCalendarDelete).toHaveBeenCalledWith(['ev-g', 'ev-c'])
+    expect(deleteCalendarEvent).not.toHaveBeenCalled()
+    expect(useAppStore.getState().pendingDeletedCalendarEventIds).toEqual([])
+    useAppStore.setState(prevState, true)
+  })
 })
 
 describe('Selection-to-event date/time extraction', () => {
@@ -170,13 +216,23 @@ describe('Selection-to-event date/time extraction', () => {
     expect(res.endTime).toBe('17:15')
   })
 
-  it('falls back to next rounded hour instead of hardcoded 10:00-11:00', () => {
-    const res = extractEventDraftFromSelection('Discuss project roadmap', refMs)
-    expect(res.matchedDate).toBe(false)
-    expect(res.matchedTime).toBe(false)
-    expect(res.dateStr).toBe('2026-05-11')
-    expect(res.startTime).toBe('14:00')
-    expect(res.endTime).toBe('15:00')
+  it('falls back to today and next rounded hour from now instead of an old email date', () => {
+    const oldEmailMs = new Date(2026, 3, 2, 9, 10, 0, 0).getTime() // Weeks-old email: Apr 2, 2026
+    const todayMs = new Date(2026, 4, 11, 13, 25, 0, 0).getTime() // Today: May 11, 2026 1:25 PM
+
+    const noDateOrTime = extractEventDraftFromSelection('Discuss project roadmap', oldEmailMs, todayMs)
+    expect(noDateOrTime.matchedDate).toBe(false)
+    expect(noDateOrTime.matchedTime).toBe(false)
+    expect(noDateOrTime.dateStr).toBe('2026-05-11')
+    expect(noDateOrTime.startTime).toBe('14:00')
+    expect(noDateOrTime.endTime).toBe('15:00')
+
+    const timeOnly = extractEventDraftFromSelection('Let us sync on the budget at 3pm', oldEmailMs, todayMs)
+    expect(timeOnly.matchedDate).toBe(false)
+    expect(timeOnly.matchedTime).toBe(true)
+    expect(timeOnly.dateStr).toBe('2026-05-11')
+    expect(timeOnly.startTime).toBe('15:00')
+    expect(timeOnly.endTime).toBe('16:00')
   })
 })
 
@@ -601,5 +657,97 @@ describe('ThreadReader RSVP bridge, conflict warnings, and implicit-event review
     expect(loadThreadAiMetaBatch).toHaveBeenCalledWith(['thread-implicit'])
     expect(refreshTodayEvents).toHaveBeenCalled()
     expect(container.querySelector('#event-editor-title')).toBeNull()
+  })
+
+  it('hides RSVP buttons for unsupported account providers (e.g. outlook-local) while keeping Add to calendar and Reply', async () => {
+    const outlookAccount = makeAccount({
+      id: 'acc-outlook',
+      provider: 'outlook-local',
+      name: 'Outlook',
+      email: 'alex@corp.example'
+    })
+
+    ;(window as unknown as { glassmail: Record<string, unknown> }).glassmail = {
+      listCalendarEvents: vi.fn().mockResolvedValue([]),
+      openExternal: vi.fn().mockResolvedValue({ ok: true }),
+      copyText: vi.fn().mockResolvedValue({ ok: true })
+    }
+
+    const thread: ThreadDetail = {
+      id: 'thread-outlook',
+      accountId: 'acc-outlook',
+      accountColor: '#3b82f6',
+      accountEmail: 'alex@corp.example',
+      subject: 'Town Hall',
+      snippet: 'You are invited',
+      participants: [{ name: 'Host', email: 'host@corp.example' }],
+      lastMessageAt: Date.parse('2026-12-15T12:00:00.000Z'),
+      messageCount: 1,
+      isRead: true,
+      isStarred: false,
+      hasAttachments: false,
+      category: 'people',
+      folderRole: 'inbox',
+      labels: ['INBOX'],
+      trackersBlocked: 0,
+      latestFrom: { name: 'Host', email: 'host@corp.example' },
+      messages: [
+        {
+          id: 'msg-outlook-1',
+          accountId: 'acc-outlook',
+          threadId: 'thread-outlook',
+          remoteId: 'r-o-1',
+          from: { name: 'Host', email: 'host@corp.example' },
+          to: [{ name: 'Alex', email: 'alex@corp.example' }],
+          cc: [],
+          bcc: [],
+          subject: 'Town Hall',
+          snippet: 'Town Hall invite',
+          bodyText: 'Town Hall invite',
+          bodyHtml: '<p>Town Hall invite</p>',
+          date: Date.parse('2026-12-15T12:00:00.000Z'),
+          isRead: true,
+          isStarred: false,
+          isDraft: false,
+          isSent: false,
+          folderRole: 'inbox',
+          labels: ['INBOX'],
+          category: 'people',
+          hasAttachments: false,
+          attachments: [],
+          trackersBlocked: 0,
+          calendarInvite: {
+            uid: 'uid-townhall',
+            summary: 'Town Hall',
+            startIso: '2026-12-18T18:00:00.000Z',
+            endIso: '2026-12-18T19:00:00.000Z',
+            organizerName: 'Host',
+            organizerEmail: 'host@corp.example',
+            rawIcs: 'BEGIN:VCALENDAR\nEND:VCALENDAR'
+          }
+        }
+      ]
+    }
+
+    useAppStore.setState({
+      accounts: [outlookAccount],
+      selectedThreadId: thread.id,
+      selectedThread: thread,
+      preDrafts: [],
+      threadAiMeta: {},
+      voiceProfiles: []
+    })
+
+    await act(async () => {
+      root.render(React.createElement(ThreadReader))
+      await Promise.resolve()
+    })
+
+    const buttonLabels = Array.from(container.querySelectorAll('button')).map((b) => b.textContent?.trim())
+    expect(buttonLabels).not.toContain('Accept')
+    expect(buttonLabels).not.toContain('Maybe')
+    expect(buttonLabels).not.toContain('Decline')
+    expect(buttonLabels).toContain('Add to calendar')
+    expect(buttonLabels.some((l) => l?.includes('Reply'))).toBe(true)
   })
 })

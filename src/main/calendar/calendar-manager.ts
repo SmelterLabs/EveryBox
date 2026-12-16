@@ -292,7 +292,7 @@ export class CalendarManager {
     const invite = message?.calendarInvite
     if (!message || !invite) return { ok: false, error: 'Invite not found.' }
     if (invite.calendarEventId) return { ok: true, id: invite.calendarEventId }
-    return this.createEvent({
+    const res = await this.createEvent({
       accountId: message.accountId,
       title: invite.summary,
       location: invite.location,
@@ -301,6 +301,10 @@ export class CalendarManager {
       endAt: Date.parse(invite.endIso),
       allDay: Boolean(invite.allDay)
     })
+    if (res.ok && res.id) {
+      this.db.updateMessageInviteStatus(message.id, invite.status, res.id)
+    }
+    return res
   }
 
   private toInviteRsvpStatus(response: CalendarRsvpStatus): CalendarInvite['status'] {

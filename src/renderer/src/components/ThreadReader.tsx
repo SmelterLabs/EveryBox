@@ -1566,13 +1566,25 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
                       }
                     }
                     // Classic Outlook keeps a cancelled meeting on the calendar until it is removed
+                    const msgAccount = accounts.find((a) => a.id === m.accountId)
+                    const linkedCalendarEvent = inv.calendarEventId
+                      ? threadCalendarEvents.find((ev) => ev.id === inv.calendarEventId)
+                      : undefined
+                    const supportsRsvp =
+                      Boolean(
+                        msgAccount &&
+                          (msgAccount.isDemo || msgAccount.provider === 'gmail' || msgAccount.provider === 'imap')
+                      ) &&
+                      (!linkedCalendarEvent ||
+                        linkedCalendarEvent.source === 'google' ||
+                        linkedCalendarEvent.source === 'caldav' ||
+                        (linkedCalendarEvent.source === 'local' &&
+                          !linkedCalendarEvent.readOnly &&
+                          msgAccount?.provider === 'imap'))
                     const canRemove =
                       isCancelled &&
                       !removedInviteIds[m.id] &&
-                      Boolean(
-                        inv.calendarEventId ||
-                          accounts.find((a) => a.id === m.accountId)?.provider === 'outlook-local'
-                      )
+                      Boolean(inv.calendarEventId || msgAccount?.provider === 'outlook-local')
                     return (
                       <div
                         className="mt-4 rounded-xl border p-3.5"
@@ -1730,7 +1742,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
                                 <Video size={13} /> Join Meeting
                               </button>
                             )}
-                            {!isCancelled && !inv.calendarMismatch && (
+                            {!isCancelled && !inv.calendarMismatch && supportsRsvp && (
                               <>
                                 <button
                                   type="button"
@@ -1780,16 +1792,18 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
                                 >
                                   {rsvpBusyKey === `${m.id}:declined` ? 'Declining…' : 'Decline'}
                                 </button>
-                                <button
-                                  type="button"
-                                  onClick={() => handleReply('reply', m)}
-                                  title="Send a reply message to the organizer"
-                                  className="inline-flex items-center gap-1 rounded-lg border px-2 py-1.5 text-[12px] transition hover:bg-[var(--bg-hover)]"
-                                  style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
-                                >
-                                  <Reply size={12} /> Reply
-                                </button>
                               </>
+                            )}
+                            {!isCancelled && (
+                              <button
+                                type="button"
+                                onClick={() => handleReply('reply', m)}
+                                title="Send a reply message to the organizer"
+                                className="inline-flex items-center gap-1 rounded-lg border px-2 py-1.5 text-[12px] transition hover:bg-[var(--bg-hover)]"
+                                style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
+                              >
+                                <Reply size={12} /> Reply
+                              </button>
                             )}
                             {!isCancelled && !inv.calendarEventId && (
                               <button

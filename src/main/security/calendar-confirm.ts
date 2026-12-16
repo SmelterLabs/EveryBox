@@ -47,6 +47,50 @@ export function buildRemoteCalendarDeletePrompt(opts: {
 }
 
 /**
+ * Builds one combined native confirmation prompt for a single- or multi-account calendar delete.
+ * Returns null if none of the targeted events live on a remote Google Calendar or CalDAV server.
+ */
+export function buildRemoteCalendarBatchDeletePrompt(
+  items: Array<{
+    event: CalendarEvent
+    account: Account | null
+    caldavSeriesCount?: number
+  }>
+): MainProcessConfirmPrompt | null {
+  const remoteItems = items.filter(
+    ({ event, account }) =>
+      !event.readOnly &&
+      Boolean(account && !account.isDemo) &&
+      (event.source === 'google' || event.source === 'caldav')
+  )
+  if (remoteItems.length === 0) return null
+  if (remoteItems.length === 1) {
+    return buildRemoteCalendarDeletePrompt(remoteItems[0])
+  }
+
+  const title = (remoteItems[0].event.title || 'Untitled event').trim().slice(0, 80)
+  const destinations = Array.from(
+    new Set(
+      remoteItems.map(({ event, account }) => `${account!.email} (${calendarProviderLabel(event.source)})`)
+    )
+  )
+  const seriesItems = remoteItems.filter(
+    ({ event, caldavSeriesCount = 0 }) =>
+      event.source === 'caldav' && Boolean(event.caldavObjectUrl) && caldavSeriesCount > 1
+  )
+  const seriesNote =
+    seriesItems.length > 0
+      ? ' Deleting a recurring CalDAV event removes all occurrences in its series.'
+      : ''
+
+  return {
+    message: `Delete "${title}" from ${remoteItems.length} remote calendars?`,
+    detail: `This will delete the event from ${destinations.join(', ')} on the server too.${seriesNote} This cannot be undone.`,
+    confirmLabel: `Delete from ${remoteItems.length} calendars`
+  }
+}
+
+/**
  * Returns a native confirmation prompt when removing a cancelled invite touches a remote
  * Google Calendar, CalDAV, or Classic Outlook calendar (or null for local/demo events).
  */

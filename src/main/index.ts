@@ -13,7 +13,11 @@ import { GOOGLE_OAUTH_SECRET_KEY, SecretStore, getGoogleOAuthClientSecret } from
 import { isAppRendererFile, isAppRendererUrl } from './security/navigation'
 import { newCredentialDestinations, newRemoteAiHosts, parseSendEmailPayload } from './security/ipc-input'
 import { connectionFailureMessage, localAiDetectUrl, parseAutopilotRule } from './security/guards'
-import { buildCancelledInviteRemovePrompt, buildRemoteCalendarDeletePrompt } from './security/calendar-confirm'
+import {
+  buildCancelledInviteRemovePrompt,
+  buildRemoteCalendarBatchDeletePrompt,
+  buildRemoteCalendarDeletePrompt
+} from './security/calendar-confirm'
 import {
   ATTACHMENT_CACHE_DIR,
   OPENS_DIRECTLY,
@@ -1655,27 +1659,41 @@ function registerIpc(): void {
     if (res.ok) broadcastDataUpdated()
     return res
   })
+  const confirmedCalendarDeletes = new Map<string, number>()
+  const consumeConfirmedCalendarDelete = (eventId: string): boolean => {
+    const now = Date.now()
+    for (const [id, exp] of confirmedCalendarDeletes) {
+      if (exp <= now) confirmedCalendarDeletes.delete(id)
+    }
+    const expiresAt = confirmedCalendarDeletes.get(eventId)
+    if (expiresAt && expiresAt > now) {
+      confirmedCalendarDeletes.delete(eventId)
+      return true
+    }
+    return false
+  }
+  const countCalDavSeries = (ev: { accountId: string; source: string; caldavObjectUrl?: string; startAt: number } | null): number => {
+    if (!ev || ev.source !== 'caldav' || !ev.caldavObjectUrl) return 0
+    return db
+      .listCalendarEvents(
+        ev.startAt - 365 * 24 * 3600_000,
+        ev.startAt + 365 * 24 * 3600_000,
+        [ev.accountId]
+      )
+      .filter((other) => other.caldavObjectUrl === ev.caldavObjectUrl).length
+  }
+
   ipcMain.handle('calendar:remove-cancelled-invite', async (event, threadId: string, messageId: string) => {
     const message = db.getThreadDetail(threadId)?.messages.find((m) => m.id === messageId)
     const invite = message?.calendarInvite
     if (message && invite) {
       const account = db.getAccount(message.accountId)
       const storedEvent = invite.calendarEventId ? db.getCalendarEventById(invite.calendarEventId) : null
-      const caldavSeriesCount =
-        storedEvent?.source === 'caldav' && storedEvent.caldavObjectUrl
-          ? db
-              .listCalendarEvents(
-                storedEvent.startAt - 365 * 24 * 3600_000,
-                storedEvent.startAt + 365 * 24 * 3600_000,
-                [storedEvent.accountId]
-              )
-              .filter((other) => other.caldavObjectUrl === storedEvent.caldavObjectUrl).length
-          : 0
       const prompt = buildCancelledInviteRemovePrompt({
         invite,
         account,
         storedEvent,
-        caldavSeriesCount
+        caldavSeriesCount: countCalDavSeries(storedEvent)
       })
       if (prompt && !(await confirmInMainProcess(event.sender, prompt))) {
         return { ok: false, error: 'Removing was not confirmed.' }
@@ -1685,27 +1703,46 @@ function registerIpc(): void {
     if (res.ok) broadcastDataUpdated()
     return res
   })
-  ipcMain.handle('calendar:delete', async (event, eventId: string) => {
-    const storedEvent = db.getCalendarEventById(eventId)
-    if (storedEvent) {
-      const account = db.getAccount(storedEvent.accountId)
-      const caldavSeriesCount =
-        storedEvent.source === 'caldav' && storedEvent.caldavObjectUrl
-          ? db
-              .listCalendarEvents(
-                storedEvent.startAt - 365 * 24 * 3600_000,
-                storedEvent.startAt + 365 * 24 * 3600_000,
-                [storedEvent.accountId]
-              )
-              .filter((other) => other.caldavObjectUrl === storedEvent.caldavObjectUrl).length
-          : 0
-      const prompt = buildRemoteCalendarDeletePrompt({
-        event: storedEvent,
-        account,
-        caldavSeriesCount
+  ipcMain.handle('calendar:confirm-delete', async (event, eventIds: string[]) => {
+    const uniqueIds = Array.isArray(eventIds)
+      ? Array.from(new Set(eventIds.filter((id): id is string => typeof id === 'string' && id.length > 0)))
+      : []
+    if (uniqueIds.length === 0) return { ok: true }
+    const items = uniqueIds
+      .map((id) => {
+        const storedEvent = db.getCalendarEventById(id)
+        if (!storedEvent) return null
+        return {
+          event: storedEvent,
+          account: db.getAccount(storedEvent.accountId),
+          caldavSeriesCount: countCalDavSeries(storedEvent)
+        }
       })
-      if (prompt && !(await confirmInMainProcess(event.sender, prompt))) {
-        return { ok: false, error: 'Deleting was not confirmed.' }
+      .filter((item): item is NonNullable<typeof item> => Boolean(item))
+    const prompt = buildRemoteCalendarBatchDeletePrompt(items)
+    if (prompt && !(await confirmInMainProcess(event.sender, prompt))) {
+      return { ok: false, error: 'Deleting was not confirmed.' }
+    }
+    const expiresAt = Date.now() + 60_000
+    for (const id of uniqueIds) {
+      confirmedCalendarDeletes.set(id, expiresAt)
+    }
+    return { ok: true }
+  })
+  ipcMain.handle('calendar:delete', async (event, eventId: string) => {
+    const preConfirmed = consumeConfirmedCalendarDelete(eventId)
+    if (!preConfirmed) {
+      const storedEvent = db.getCalendarEventById(eventId)
+      if (storedEvent) {
+        const account = db.getAccount(storedEvent.accountId)
+        const prompt = buildRemoteCalendarDeletePrompt({
+          event: storedEvent,
+          account,
+          caldavSeriesCount: countCalDavSeries(storedEvent)
+        })
+        if (prompt && !(await confirmInMainProcess(event.sender, prompt))) {
+          return { ok: false, error: 'Deleting was not confirmed.' }
+        }
       }
     }
     const res = await calendarManager.deleteEvent(eventId)
