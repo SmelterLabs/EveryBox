@@ -27,6 +27,7 @@ import type {
   MailboxId,
   ParsedSearchQuery,
   Reminder,
+  RemoteMutationOutboxItem,
   ScheduledEmail,
   SendEmailPayload,
   SenderPreference,
@@ -128,6 +129,7 @@ interface AppState {
   subscriptions: SubscriptionGroup[]
   subscriptionsLoading: boolean
   scheduledEmails: ScheduledEmail[]
+  failedRemoteMutations: RemoteMutationOutboxItem[]
 
   // Calendar state
   todayEvents: CalendarEvent[]
@@ -345,6 +347,8 @@ interface AppState {
     delaySeconds: number
   ) => void
   flushPendingUndoSends: () => Promise<void>
+  retryFailedRemoteMutation: (id?: string) => Promise<void>
+  dismissFailedRemoteMutation: (id?: string) => Promise<void>
   triggerSync: () => Promise<void>
   saveSettings: (s: AppSettings) => Promise<void>
   checkForUpdates: (opts?: {
@@ -575,6 +579,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   subscriptions: [],
   subscriptionsLoading: false,
   scheduledEmails: [],
+  failedRemoteMutations: [],
 
   todayEvents: [],
   calendarEvents: [],
@@ -675,7 +680,8 @@ export const useAppStore = create<AppState>((set, get) => ({
           autopilotLogs,
           habitSuggestions,
           senderProfiles,
-          voiceProfiles
+          voiceProfiles,
+          failedRemoteMutations
         ] = await Promise.all([
           window.glassmail.listAccounts(),
           window.glassmail.listWorkspaces(),
@@ -688,7 +694,8 @@ export const useAppStore = create<AppState>((set, get) => ({
           window.glassmail.listAutopilotLogs(50),
           window.glassmail.listHabitSuggestions('pending'),
           window.glassmail.listSenderProfiles(40),
-          window.glassmail.listVoiceProfiles()
+          window.glassmail.listVoiceProfiles(),
+          window.glassmail.listFailedRemoteMutations?.(filterIds) ?? Promise.resolve([])
         ])
         set({
           accounts,
@@ -702,7 +709,8 @@ export const useAppStore = create<AppState>((set, get) => ({
           autopilotLogs,
           habitSuggestions,
           senderProfiles,
-          voiceProfiles
+          voiceProfiles,
+          failedRemoteMutations
         })
         await Promise.all([get().refreshThreads(), get().refreshTodayEvents()])
       } while (refreshAllPending)
@@ -2130,6 +2138,16 @@ export const useAppStore = create<AppState>((set, get) => ({
     const jobs = Array.from(pendingUndoSends.values())
     if (jobs.length === 0) return
     await Promise.all(jobs.map((job) => job.flush()))
+  },
+
+  retryFailedRemoteMutation: async (id) => {
+    await window.glassmail.retryRemoteMutation?.(id)
+    await get().refreshAll()
+  },
+
+  dismissFailedRemoteMutation: async (id) => {
+    await window.glassmail.dismissRemoteMutation?.(id)
+    await get().refreshAll()
   },
 
   triggerSync: async () => {

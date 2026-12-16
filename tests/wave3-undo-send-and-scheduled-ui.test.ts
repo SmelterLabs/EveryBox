@@ -17,6 +17,9 @@ describe('Step 4 Undo Send safety, failed-send recovery, legacy cleanup & Schedu
   let saveDraftMock: ReturnType<typeof vi.fn>
   let retryScheduledMock: ReturnType<typeof vi.fn>
   let cancelScheduledMock: ReturnType<typeof vi.fn>
+  let listFailedMutationsMock: ReturnType<typeof vi.fn>
+  let retryRemoteMutationMock: ReturnType<typeof vi.fn>
+  let dismissRemoteMutationMock: ReturnType<typeof vi.fn>
   let root: Root | null = null
   let container: HTMLDivElement | null = null
 
@@ -26,12 +29,18 @@ describe('Step 4 Undo Send safety, failed-send recovery, legacy cleanup & Schedu
     saveDraftMock = vi.fn().mockResolvedValue({ ok: true, draftId: 'draft-1', draftThreadId: 'acc-1|draft-1' })
     retryScheduledMock = vi.fn().mockResolvedValue({ ok: true })
     cancelScheduledMock = vi.fn().mockResolvedValue({ ok: true })
+    listFailedMutationsMock = vi.fn().mockResolvedValue([])
+    retryRemoteMutationMock = vi.fn().mockResolvedValue({ ok: true })
+    dismissRemoteMutationMock = vi.fn().mockResolvedValue({ ok: true })
 
     ;(window as unknown as { glassmail: Record<string, unknown> }).glassmail = {
       sendEmail: sendEmailMock,
       saveDraft: saveDraftMock,
       retryScheduledEmail: retryScheduledMock,
       cancelScheduledEmail: cancelScheduledMock,
+      listFailedRemoteMutations: listFailedMutationsMock,
+      retryRemoteMutation: retryRemoteMutationMock,
+      dismissRemoteMutation: dismissRemoteMutationMock,
       listAccounts: vi.fn().mockResolvedValue([]),
       listWorkspaces: vi.fn().mockResolvedValue([]),
       listFolders: vi.fn().mockResolvedValue([]),
@@ -202,5 +211,34 @@ describe('Step 4 Undo Send safety, failed-send recovery, legacy cleanup & Schedu
     })
 
     expect(retryScheduledMock).toHaveBeenCalledWith('sched-failed-1')
+  })
+
+  it('surfaces failed outbox mutations in store state and wires retry and dismiss actions', async () => {
+    const failedMutation = {
+      id: 'mut-1',
+      accountId: 'acc-1',
+      threadId: 'acc-1|t-1',
+      action: 'archive',
+      status: 'failed',
+      attempts: 1,
+      nextRetryAt: 0,
+      lastError: 'Gmail authorization expired. Please reconnect account.',
+      errorKind: 'auth',
+      createdAt: Date.now() - 5000,
+      updatedAt: Date.now()
+    }
+    listFailedMutationsMock.mockResolvedValueOnce([failedMutation])
+
+    await useAppStore.getState().refreshAll()
+    expect(useAppStore.getState().failedRemoteMutations).toHaveLength(1)
+    expect(useAppStore.getState().failedRemoteMutations[0].lastError).toContain('authorization expired')
+
+    listFailedMutationsMock.mockResolvedValueOnce([])
+    await useAppStore.getState().retryFailedRemoteMutation('mut-1')
+    expect(retryRemoteMutationMock).toHaveBeenCalledWith('mut-1')
+    expect(useAppStore.getState().failedRemoteMutations).toHaveLength(0)
+
+    await useAppStore.getState().dismissFailedRemoteMutation('mut-1')
+    expect(dismissRemoteMutationMock).toHaveBeenCalledWith('mut-1')
   })
 })

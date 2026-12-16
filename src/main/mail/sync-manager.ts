@@ -990,11 +990,14 @@ export class SyncManager {
     }
 
     const now = Date.now()
-    const due = this.db.getDueRemoteMutations(accountId, now)
-    if (due.length === 0) return { processed: 0, failed: 0, deferred: 0 }
+    const pending = this.db.listRemoteMutations
+      ? this.db.listRemoteMutations({ accountIds: [accountId], status: 'pending' })
+      : this.db.getDueRemoteMutations(accountId, now)
+    if (pending.length === 0) return { processed: 0, failed: 0, deferred: 0 }
 
     // Honor active Gmail rate-limit lockout without dropping queued mutations
     if (this.isRateLimitBackoff(account) && account.syncBackoffUntil) {
+      const due = pending.filter((item) => item.nextRetryAt <= now)
       for (const item of due) {
         this.db.updateRemoteMutation(item.id, {
           status: 'pending',
@@ -1010,8 +1013,19 @@ export class SyncManager {
     let failed = 0
     let deferred = 0
     let notified = false
+    const blockedThreads = new Set<string>()
 
-    for (const item of due) {
+    for (const item of pending) {
+      // Never execute a newer mutation for a thread while an older pending mutation for that thread is waiting to retry
+      if (blockedThreads.has(item.threadId)) {
+        deferred++
+        continue
+      }
+      if (item.nextRetryAt > now) {
+        blockedThreads.add(item.threadId)
+        deferred++
+        continue
+      }
       try {
         await this.executeRemoteMutationItem(account, item)
         this.db.deleteRemoteMutation(item.id)
@@ -1042,6 +1056,7 @@ export class SyncManager {
             errorKind: 'rate_limit',
             updatedAt: attemptNow
           })
+          blockedThreads.add(item.threadId)
           deferred++
           notified = true
           break
@@ -1070,6 +1085,7 @@ export class SyncManager {
           errorKind: classified.kind,
           updatedAt: attemptNow
         })
+        blockedThreads.add(item.threadId)
         deferred++
         notified = true
         break

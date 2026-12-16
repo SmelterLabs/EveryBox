@@ -1184,6 +1184,9 @@ function registerIpc(): void {
         }))
       }))
     db.deleteThreadsPermanently(threadIds)
+    for (const tid of threadIds) {
+      db.clearDraftAttachmentPaths(`draft:${tid}`)
+    }
     broadcastDataUpdated()
     void syncManager.syncThreadMutationToRemote(threadIds, 'delete', undefined, snapshots)
     return { ok: true }
@@ -1274,6 +1277,9 @@ function registerIpc(): void {
     const res = await syncManager.sendEmail(safePayload)
     if (res.ok) {
       db.recordSentRecipients(safePayload.accountId, safePayload.to, safePayload.cc, safePayload.bcc)
+      if (payload.draftThreadId) {
+        db.clearDraftAttachmentPaths(`draft:${payload.draftThreadId}`, safePayload.accountId)
+      }
     }
     if (res.ok && payload.threadId) {
       const preDraft = db.getPreDraft(payload.threadId)
@@ -1482,7 +1488,7 @@ function registerIpc(): void {
       const localPaths = attCheck.attachments
         .map((a) => a.localPath)
         .filter((p): p is string => Boolean(p))
-      db.replaceDraftAttachmentPaths(input.draftKey, input.accountId, localPaths)
+      db.replaceDraftAttachmentPaths(`autosave:${input.draftKey}`, input.accountId, localPaths)
       return { ok: true, autosave }
     }
   )
@@ -1772,6 +1778,35 @@ function registerIpc(): void {
     db.retryScheduledEmail(id)
     broadcastDataUpdated()
     void syncManager.processScheduledEmails()
+    return { ok: true }
+  })
+  ipcMain.handle('mail:outbox-list', (_, accountIds?: string[]) =>
+    db.listRemoteMutations({ accountIds, status: 'failed' })
+  )
+  ipcMain.handle('mail:outbox-retry', async (_, id?: string) => {
+    if (id) {
+      db.retryRemoteMutation(id)
+    } else {
+      db.retryFailedRemoteMutations()
+    }
+    broadcastDataUpdated()
+    await syncManager.drainRemoteMutationOutbox()
+    broadcastDataUpdated()
+    return { ok: true }
+  })
+  ipcMain.handle('mail:outbox-dismiss', (_, id?: string) => {
+    if (id) {
+      db.deleteRemoteMutation(id)
+    } else {
+      for (const item of db.listRemoteMutations({ status: 'failed' })) {
+        db.deleteRemoteMutation(item.id)
+      }
+    }
+    broadcastDataUpdated()
+    return { ok: true }
+  })
+  ipcMain.handle('app:network-online', async () => {
+    await syncManager.handleNetworkReconnect()
     return { ok: true }
   })
 

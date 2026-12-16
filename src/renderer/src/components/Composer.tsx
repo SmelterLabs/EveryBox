@@ -668,7 +668,7 @@ export const Composer: React.FC = () => {
       applyHydration(null)
     } else {
       applyHydration(null)
-      void loadAutosave(autosaveKey, initAccountId).then((saved) => {
+      void loadAutosave(autosaveKey).then((saved) => {
         if (saved && !cancelled) {
           applyHydration(saved)
         }

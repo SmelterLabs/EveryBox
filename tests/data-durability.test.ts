@@ -315,6 +315,45 @@ describe('Step 1 data durability & draft protection', () => {
       expect(db.listRemoteMutations({ accountIds: [account.id], status: 'all' })).toHaveLength(0)
     })
 
+    it('collapses superseded pending mutations (e.g. Undo after failed archive) and preserves strict per-thread FIFO order', async () => {
+      const account = makeAccount()
+      db.upsertAccount(account)
+      const threadId = `${account.id}|gm-thread-order-guard`
+      db.upsertMessageAndThread(
+        makeMessage(account.id, { id: 'm-ord', remoteId: 'gm-ord', threadId, folderRole: 'inbox' }),
+        'gm-thread-order-guard'
+      )
+
+      // 1. Archive fails transiently and gets a future nextRetryAt
+      mocks.modifyGmailThread.mockRejectedValueOnce(new Error('ETIMEDOUT'))
+      await syncManager.syncThreadMutationToRemote([threadId], 'archive')
+      expect(db.listRemoteMutations({ accountIds: [account.id], status: 'pending' })).toHaveLength(1)
+
+      // 2. User hits Undo (move back to inbox) -> supersedes & removes the older pending archive
+      mocks.modifyGmailThread.mockResolvedValueOnce(undefined)
+      await syncManager.syncThreadMutationToRemote([threadId], 'move', 'inbox')
+      expect(db.listRemoteMutations({ accountIds: [account.id], status: 'all' })).toHaveLength(0)
+
+      // 3. Non-superseding actions on the same thread stay strictly ordered:
+      //    if older 'star' is waiting for retry, newer 'read' does NOT jump ahead of it.
+      mocks.modifyGmailThread.mockReset()
+      mocks.modifyGmailThread.mockRejectedValueOnce(new Error('ECONNRESET'))
+      await syncManager.syncThreadMutationToRemote([threadId], 'star')
+
+      mocks.modifyGmailThread.mockResolvedValue(undefined)
+      db.enqueueRemoteMutation({
+        accountId: account.id,
+        threadId,
+        action: 'read',
+        nextRetryAt: 0
+      })
+
+      const drainRes = await syncManager.drainRemoteMutationOutbox(account.id)
+      expect(drainRes.processed).toBe(0)
+      expect(drainRes.deferred).toBe(2)
+      expect(mocks.modifyGmailThread).toHaveBeenCalledTimes(1) // only the initial failed 'star'
+    })
+
     it('classifies common provider error kinds accurately', () => {
       const gmail = { provider: 'gmail' as const }
       expect(classifyRemoteMutationError(new Error('invalid_grant'), gmail, 1).kind).toBe('auth')
@@ -509,6 +548,52 @@ describe('Step 1 data durability & draft protection', () => {
         reopened.deleteAccount(realAccount.id)
         expect(reopened.listComposerAutosaves()).toHaveLength(0)
         expect(reopened.isDraftAttachmentPathAuthorized(fileA)).toBe(false)
+      } finally {
+        ;(reopened as unknown as { db: { close(): void } }).db.close()
+      }
+    })
+
+    it('keeps saved-draft attachment authorization intact after restart when Composer autosave is cleared before send', () => {
+      const account = makeAccount({ id: 'acc-draft-att', email: 'drafts@example.com' })
+      db.upsertAccount(account)
+
+      const draftThreadId = `${account.id}|draft-42`
+      const autosaveKey = `draft:${draftThreadId}`
+      const savedDraftAuthKey = `draft:${draftThreadId}`
+      const autosaveAuthKey = `autosave:${autosaveKey}`
+      const attachmentPath = join(dir, 'signed-contract.pdf')
+
+      // 1. User attaches a file and saves to Drafts (main stores under 'draft:<draftThreadId>')
+      db.replaceDraftAttachmentPaths(savedDraftAuthKey, account.id, [attachmentPath])
+      // 2. Composer also autosaves the reopened draft (main stores autosave auth under 'autosave:<autosaveKey>')
+      db.upsertComposerAutosave({
+        draftKey: autosaveKey,
+        accountId: account.id,
+        to: ['recipient@example.org'],
+        cc: [],
+        bcc: [],
+        subject: 'Contract',
+        bodyHtml: '<p>See attached</p>',
+        bodyText: 'See attached',
+        attachments: [{ id: 'a1', filename: 'signed-contract.pdf', mimeType: 'application/pdf', size: 420, localPath: attachmentPath }]
+      })
+      db.replaceDraftAttachmentPaths(autosaveAuthKey, account.id, [attachmentPath])
+
+      // 3. Simulate app restart (new GlassmailDB instance, empty in-memory set)
+      const reopened = new GlassmailDB(dir)
+      try {
+        // 4. User clicks Send -> Composer clears autosave BEFORE mail:send runs
+        reopened.deleteComposerAutosave(autosaveKey, account.id)
+        expect(reopened.getComposerAutosave(autosaveKey, account.id)).toBeNull()
+        expect(reopened.isDraftAttachmentPathAuthorized(attachmentPath, { draftKey: autosaveAuthKey })).toBe(false)
+
+        // Saved-draft permission MUST still be authorized so mail:send / re-save succeeds!
+        expect(reopened.isDraftAttachmentPathAuthorized(attachmentPath)).toBe(true)
+        expect(reopened.isDraftAttachmentPathAuthorized(attachmentPath, { draftKey: savedDraftAuthKey })).toBe(true)
+
+        // 5. After mail:send succeeds, main clears the saved draft's permission
+        reopened.clearDraftAttachmentPaths(savedDraftAuthKey, account.id)
+        expect(reopened.isDraftAttachmentPathAuthorized(attachmentPath)).toBe(false)
       } finally {
         ;(reopened as unknown as { db: { close(): void } }).db.close()
       }

@@ -4194,25 +4194,52 @@ export class GlassmailDB {
     const now = Date.now()
     const id = input.id || randomUUID()
     const nextRetryAt = input.nextRetryAt ?? 0
-    this.db
-      .prepare(`
-        INSERT INTO remote_mutation_outbox (
-          id, account_id, thread_id, action, target_role, target_folder_name,
-          snapshot_json, status, attempts, next_retry_at, last_error, error_kind, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, NULL, NULL, ?, ?)
-      `)
-      .run(
-        id,
-        input.accountId,
-        input.threadId,
-        input.action,
-        input.targetRole ?? null,
-        input.targetFolderName ?? null,
-        input.snapshotJson ?? null,
-        nextRetryAt,
-        now,
-        now
-      )
+    this.runInTransaction(() => {
+      // Collapse older pending mutations for the same thread that this newer user action supersedes
+      if (input.action === 'delete') {
+        this.db
+          .prepare("DELETE FROM remote_mutation_outbox WHERE account_id = ? AND thread_id = ? AND status = 'pending'")
+          .run(input.accountId, input.threadId)
+      } else if (input.action === 'archive' || input.action === 'trash' || input.action === 'move') {
+        this.db
+          .prepare(
+            "DELETE FROM remote_mutation_outbox WHERE account_id = ? AND thread_id = ? AND status = 'pending' AND action IN ('archive', 'trash', 'move')"
+          )
+          .run(input.accountId, input.threadId)
+      } else if (input.action === 'read' || input.action === 'unread') {
+        this.db
+          .prepare(
+            "DELETE FROM remote_mutation_outbox WHERE account_id = ? AND thread_id = ? AND status = 'pending' AND action IN ('read', 'unread')"
+          )
+          .run(input.accountId, input.threadId)
+      } else if (input.action === 'star' || input.action === 'unstar') {
+        this.db
+          .prepare(
+            "DELETE FROM remote_mutation_outbox WHERE account_id = ? AND thread_id = ? AND status = 'pending' AND action IN ('star', 'unstar')"
+          )
+          .run(input.accountId, input.threadId)
+      }
+
+      this.db
+        .prepare(`
+          INSERT INTO remote_mutation_outbox (
+            id, account_id, thread_id, action, target_role, target_folder_name,
+            snapshot_json, status, attempts, next_retry_at, last_error, error_kind, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, NULL, NULL, ?, ?)
+        `)
+        .run(
+          id,
+          input.accountId,
+          input.threadId,
+          input.action,
+          input.targetRole ?? null,
+          input.targetFolderName ?? null,
+          input.snapshotJson ?? null,
+          nextRetryAt,
+          now,
+          now
+        )
+    })
     return {
       id,
       accountId: input.accountId,
@@ -4243,7 +4270,7 @@ export class GlassmailDB {
       where.push(`account_id IN (${opts.accountIds.map(() => '?').join(',')})`)
       params.push(...opts.accountIds)
     }
-    const sql = `SELECT * FROM remote_mutation_outbox${where.length ? ' WHERE ' + where.join(' AND ') : ''} ORDER BY created_at ASC`
+    const sql = `SELECT * FROM remote_mutation_outbox${where.length ? ' WHERE ' + where.join(' AND ') : ''} ORDER BY created_at ASC, rowid ASC`
     const rows = this.db.prepare(sql).all(...params) as Record<string, unknown>[]
     return rows.map((r) => this.mapRemoteMutation(r))
   }
@@ -4253,7 +4280,7 @@ export class GlassmailDB {
       .prepare(
         `SELECT * FROM remote_mutation_outbox
          WHERE account_id = ? AND status = 'pending' AND next_retry_at <= ?
-         ORDER BY created_at ASC`
+         ORDER BY created_at ASC, rowid ASC`
       )
       .all(accountId, now) as Record<string, unknown>[]
     return rows.map((r) => this.mapRemoteMutation(r))
@@ -4429,6 +4456,7 @@ export class GlassmailDB {
   }
 
   deleteComposerAutosave(draftKey: string, accountId?: string): void {
+    const autosaveAttachmentKey = `autosave:${draftKey}`
     this.runInTransaction(() => {
       if (accountId) {
         this.db
@@ -4436,10 +4464,10 @@ export class GlassmailDB {
           .run(draftKey, accountId)
         this.db
           .prepare('DELETE FROM draft_authorized_attachments WHERE draft_key = ? AND account_id = ?')
-          .run(draftKey, accountId)
+          .run(autosaveAttachmentKey, accountId)
       } else {
         this.db.prepare('DELETE FROM composer_autosaves WHERE draft_key = ?').run(draftKey)
-        this.db.prepare('DELETE FROM draft_authorized_attachments WHERE draft_key = ?').run(draftKey)
+        this.db.prepare('DELETE FROM draft_authorized_attachments WHERE draft_key = ?').run(autosaveAttachmentKey)
       }
     })
   }
