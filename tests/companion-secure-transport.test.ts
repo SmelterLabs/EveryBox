@@ -454,3 +454,58 @@ describe('a device that cannot seal a valid request', () => {
     expect((await pairWithDesktopBridge({ urls: [bridgeUrl], secret })).accounts).toHaveLength(1)
   })
 })
+
+describe('companion client hardening: restart retry & scaled knownMessageHashes', () => {
+  it('retries automatically on sealed bridge_restarted 503 without claiming the phone is unpaired', async () => {
+    const creds = await pairPhone([bridgeUrl])
+    let attempts = 0
+    const customServer = createServer((req, res) => {
+      let text = ''
+      req.on('data', (c) => (text += c))
+      req.on('end', () => {
+        attempts += 1
+        const opened = openCompanionRequest(JSON.parse(text), () => creds.key, Date.now())
+        if (!opened) {
+          res.writeHead(401, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ ok: false }))
+          return
+        }
+        const reply =
+          attempts === 1
+            ? { status: 503, body: { ok: false, code: 'bridge_restarted', retryable: true, error: 'Restarting' } }
+            : { status: 200, body: { ok: true, durable: true } }
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify(sealCompanionReply(creds.key, opened.nonce, reply, random)))
+      })
+    })
+    const url = `http://127.0.0.1:${await listen(customServer)}`
+    try {
+      await applyCompanionMutation({
+        mobileAccountId: 'm1',
+        baseUrl: url,
+        desktopThreadId: 't-inbox',
+        action: 'read'
+      })
+      expect(attempts).toBe(2)
+    } finally {
+      customServer.closeAllConnections()
+      customServer.close()
+    }
+  })
+
+  it('packs knownMessageHashes past 1,000 IDs so large mailboxes omit already-cached bodies', async () => {
+    await pairPhone([bridgeUrl])
+    const known = Array.from({ length: 1205 }, (_, i) => `cached-${i}`)
+    known[1200] = 'm1'
+    const synced = await syncCompanionAccount({
+      mobileAccountId: 'm1',
+      accountEmail: MARK.account,
+      baseUrl: bridgeUrl,
+      desktopAccountId: 'acc-1',
+      knownMessageIds: known
+    })
+    expect(synced.messages).toHaveLength(1)
+    expect(synced.messages[0].bodyOmitted).toBe(true)
+    expect(synced.messages[0].bodyText).toBe('')
+  })
+})

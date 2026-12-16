@@ -1,6 +1,11 @@
 import { getRandomBytes } from 'expo-crypto'
 import { getSecret, setSecret } from '../../modules/everybox-mail-native/src'
-import { openCompanionReply, sealCompanionRequest } from '@everybox/shared/companion'
+import {
+  COMPANION_MAX_KNOWN_MESSAGE_HASHES,
+  hashCompanionMessageId,
+  openCompanionReply,
+  sealCompanionRequest
+} from '@everybox/shared/companion'
 import type { GmailNormalizedMessage } from './gmailRest'
 import type { StoredAccount, StoredCalendarEventRow } from '../db/mobileDatabase'
 
@@ -54,45 +59,69 @@ async function callBridge(
   let lastErr: unknown = null
   for (let i = 0; i < ordered.length; i++) {
     const base = ordered[i]
-    const envelope = sealCompanionRequest(secret, deviceId, path, body, Date.now(), getRandomBytes)
-    const controller = new AbortController()
-    const timer = setTimeout(() => controller.abort(), i === ordered.length - 1 ? 15_000 : 2_500)
-    const raw = await fetch(`${base}/api/companion`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(envelope),
-      signal: controller.signal
-    })
-      .then((resp) => resp.json().catch(() => undefined))
-      .catch((err: unknown) => {
-        lastErr = err
-        return null
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const envelope = sealCompanionRequest(secret, deviceId, path, body, Date.now(), getRandomBytes)
+      const controller = new AbortController()
+      const timer = setTimeout(() => controller.abort(), i === ordered.length - 1 ? 15_000 : 2_500)
+      const httpRes = await fetch(`${base}/api/companion`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(envelope),
+        signal: controller.signal
       })
-      .finally(() => clearTimeout(timer))
-    const reply = openCompanionReply(secret, envelope.n, raw)
-    if (!reply) {
-      if (raw !== null) {
-        lastErr = new Error('The computer at that address did not answer as your paired EveryBox Desktop. If you unpaired this phone, pair it again.')
+        .then(async (resp) => ({ status: resp.status, json: await resp.json().catch(() => undefined) }))
+        .catch((err: unknown) => {
+          lastErr = err
+          return null
+        })
+        .finally(() => clearTimeout(timer))
+      const raw = httpRes ? httpRes.json : null
+      const reply = openCompanionReply(secret, envelope.n, raw)
+      if (!reply) {
+        if (httpRes !== null) {
+          if (httpRes.status === 429 || httpRes.status === 503) {
+            const rawErr =
+              raw && typeof raw === 'object' && typeof (raw as { error?: unknown }).error === 'string'
+                ? (raw as { error: string }).error
+                : httpRes.status === 429
+                  ? 'Too many attempts. Try again in a minute.'
+                  : 'EveryBox Desktop is temporarily unavailable. Retrying…'
+            const retryErr = new Error(rawErr) as Error & { status?: number; retryable?: boolean }
+            retryErr.status = httpRes.status
+            retryErr.retryable = true
+            lastErr = retryErr
+          } else {
+            lastErr = new Error('The computer at that address did not answer as your paired EveryBox Desktop. If you unpaired this phone, pair it again.')
+          }
+        }
+        break
       }
-      continue
+      lastWorkingUrlByList.set(cacheKey, base)
+      if (reply.status !== 200 || reply.body.ok === false) {
+        const isRestartRetry =
+          attempt === 0 &&
+          (reply.body.code === 'bridge_restarted' || (reply.status === 503 && reply.body.retryable === true))
+        if (isRestartRetry) {
+          continue
+        }
+        const err = new Error(
+          typeof reply.body.error === 'string' ? reply.body.error : `Desktop companion ${reply.status}`
+        ) as Error & { status?: number; code?: string; retryable?: boolean }
+        err.status = reply.status
+        if (typeof reply.body.code === 'string') err.code = reply.body.code
+        if (typeof reply.body.retryable === 'boolean') err.retryable = reply.body.retryable
+        throw err
+      }
+      return reply.body
     }
-    lastWorkingUrlByList.set(cacheKey, base)
-    if (reply.status !== 200 || reply.body.ok === false) {
-      const err = new Error(
-        typeof reply.body.error === 'string' ? reply.body.error : `Desktop companion ${reply.status}`
-      ) as Error & { status?: number }
-      err.status = reply.status
-      throw err
-    }
-    return reply.body
   }
-  const msg =
-    lastErr instanceof Error && lastErr.name === 'AbortError'
-      ? 'Could not reach EveryBox Desktop. Make sure your PC is awake and on the same Wi-Fi (or VPN).'
-      : lastErr instanceof Error
-        ? lastErr.message
-        : 'Could not reach EveryBox Desktop.'
-  throw new Error(msg)
+  if (lastErr instanceof Error && lastErr.name === 'AbortError') {
+    throw new Error('Could not reach EveryBox Desktop. Make sure your PC is awake and on the same Wi-Fi (or VPN).')
+  }
+  if (lastErr instanceof Error) {
+    throw lastErr
+  }
+  throw new Error('Could not reach EveryBox Desktop.')
 }
 
 async function loadCredentials(mobileAccountId: string): Promise<CompanionCredentials> {
@@ -108,7 +137,11 @@ async function loadCredentials(mobileAccountId: string): Promise<CompanionCreden
  * Pairs with the desktop named by a pairing link that `parsePairingLink` accepted. The request is
  * sealed under the link's secret, so only the desktop that showed the QR code can answer it.
  */
-export async function pairWithDesktopBridge(link: { urls: string[]; secret: string }): Promise<{
+export async function pairWithDesktopBridge(link: {
+  urls: string[]
+  secret: string
+  deviceName?: string
+}): Promise<{
   baseUrl: string
   credentials: CompanionCredentials
   hostName: string
@@ -120,7 +153,11 @@ export async function pairWithDesktopBridge(link: { urls: string[]; secret: stri
     await setSecret('companion_phone_id', phoneId)
   }
   const baseUrl = link.urls.join(',')
-  const data = await callBridge(baseUrl, link.secret, undefined, '/pair', { phoneId })
+  const pairBody: Record<string, unknown> = { phoneId }
+  if (typeof link.deviceName === 'string' && link.deviceName.trim()) {
+    pairBody.deviceName = link.deviceName.trim().slice(0, 80)
+  }
+  const data = await callBridge(baseUrl, link.secret, undefined, '/pair', pairBody)
   const accounts = (Array.isArray(data.accounts) ? data.accounts : []) as CompanionDesktopAccount[]
   const ids = new Set(accounts.map((a) => a.id))
   const emails = new Set(accounts.map((a) => String(a.email).trim().toLowerCase()))
@@ -235,7 +272,17 @@ export async function syncCompanionAccount(opts: {
   if (opts.mailSyncToken) reqBody.mailSyncToken = opts.mailSyncToken
   if (opts.calendarFingerprint) reqBody.calendarFingerprint = opts.calendarFingerprint
   if (opts.knownMessageIds && opts.knownMessageIds.length > 0) {
+    // Keep the first 1,000 raw IDs for compatibility with older desktops, and pack compact 64-bit
+    // hashes for any additional cached messages so large mailboxes do not re-download full bodies.
     reqBody.knownMessageIds = opts.knownMessageIds.slice(0, 1000)
+    if (opts.knownMessageIds.length > 1000) {
+      const overflow = opts.knownMessageIds.slice(1000, 1000 + COMPANION_MAX_KNOWN_MESSAGE_HASHES)
+      let packed = ''
+      for (const id of overflow) {
+        if (id) packed += hashCompanionMessageId(id)
+      }
+      if (packed) reqBody.knownMessageHashes = packed
+    }
   }
   const data = (await callBridge(opts.baseUrl, creds.key, creds.deviceId, '/sync', reqBody)) as {
     ok: boolean

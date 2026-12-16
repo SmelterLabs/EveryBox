@@ -450,8 +450,12 @@ const api = {
     urls: string[]
     addresses: Array<{ url: string; label: string; kind: 'lan' | 'vpn'; interfaceName: string }>
     hasPairedToken: boolean
+    devices: Array<{ id: string; deviceName: string; pairedAt: number; lastSeenAt: number | null }>
     pairingLink: string | null
     pairingExpiresAt: number | null
+    bindError: string | null
+    bindErrorCode: string | null
+    bindRetrying: boolean
   }> => ipcRenderer.invoke('companion:status'),
   setCompanionEnabled: (enabled: boolean): Promise<{
     enabled: boolean
@@ -461,8 +465,12 @@ const api = {
     urls: string[]
     addresses: Array<{ url: string; label: string; kind: 'lan' | 'vpn'; interfaceName: string }>
     hasPairedToken: boolean
+    devices: Array<{ id: string; deviceName: string; pairedAt: number; lastSeenAt: number | null }>
     pairingLink: string | null
     pairingExpiresAt: number | null
+    bindError: string | null
+    bindErrorCode: string | null
+    bindRetrying: boolean
   }> => ipcRenderer.invoke('companion:set-enabled', enabled),
   generateCompanionPairingCode: (): Promise<{
     link: string
@@ -477,9 +485,28 @@ const api = {
     urls: string[]
     addresses: Array<{ url: string; label: string; kind: 'lan' | 'vpn'; interfaceName: string }>
     hasPairedToken: boolean
+    devices: Array<{ id: string; deviceName: string; pairedAt: number; lastSeenAt: number | null }>
     pairingLink: string | null
     pairingExpiresAt: number | null
+    bindError: string | null
+    bindErrorCode: string | null
+    bindRetrying: boolean
   }> => ipcRenderer.invoke('companion:revoke-tokens'),
+  revokeCompanionDevice: (deviceId: string): Promise<{
+    enabled: boolean
+    running: boolean
+    port: number
+    hostName: string
+    urls: string[]
+    addresses: Array<{ url: string; label: string; kind: 'lan' | 'vpn'; interfaceName: string }>
+    hasPairedToken: boolean
+    devices: Array<{ id: string; deviceName: string; pairedAt: number; lastSeenAt: number | null }>
+    pairingLink: string | null
+    pairingExpiresAt: number | null
+    bindError: string | null
+    bindErrorCode: string | null
+    bindRetrying: boolean
+  }> => ipcRenderer.invoke('companion:revoke-device', deviceId),
 
   // Contact Autocomplete
   searchContacts: (
