@@ -26,6 +26,7 @@ export const ConfirmModal: React.FC<ConfirmModalProps> = ({ dialog, onClose }) =
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && !busy) {
         e.preventDefault()
+        e.stopPropagation()
         onClose()
       }
     }

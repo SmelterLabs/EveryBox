@@ -193,6 +193,27 @@ const IMG_DIMENSION_PATTERNS = {
   }
 }
 
+const TRACKER_1X1_URL_RE =
+  /(?:\/(?:track|tracking|open|opens|pixel|pixels|beacon|collect|imp|impression|telemetry|analytics|spy|e\/o|wf\/open|[otpx]\.gif)(?:[/?#.]|$)|[?&](?:uid|mid|eid|rid|cid|tid|sid|id|user_?id|msg_?id|email|recipient|campaign|utm_|token|hash|sig)=)/i
+
+// Only static CDN/asset spacer filenames with no query string and no opaque or single-letter path segments
+const STATIC_SPACER_FILENAME_RE =
+  /\/(?:spacer|blank|clear|trans(?:parent)?|shim|divider|border|line|empty)\.(?:gif|png|jpe?g|webp|svg)$/i
+
+const OPAQUE_PATH_SEGMENT_RE =
+  /(?:^[0-9a-f]{8,}$|^[a-z0-9_-]{16,}$|(?=[a-z0-9_-]*\d)(?=[a-z0-9_-]*[a-z])[a-z0-9_-]{6,}$)/i
+
+function isStaticLayoutSpacerUrl(src: string): boolean {
+  if (src.includes('?')) return false
+  const clean = src.split('#')[0]
+  if (!STATIC_SPACER_FILENAME_RE.test(clean)) return false
+  if (TRACKER_1X1_URL_RE.test(clean)) return false
+  const pathMatch = clean.match(/^(?:https?:)?\/\/[^/]+(\/.*)$/)
+  if (!pathMatch) return false
+  const segments = pathMatch[1].split('/').filter(Boolean).slice(0, -1)
+  return segments.every((seg) => seg.length >= 2 && seg.length <= 24 && !OPAQUE_PATH_SEGMENT_RE.test(seg))
+}
+
 export function stripTrackingPixels(html: string): { html: string; trackersBlocked: number } {
   if (!html) return { html: '', trackersBlocked: 0 }
   let count = 0
@@ -219,6 +240,7 @@ export function stripTrackingPixels(html: string): { html: string; trackersBlock
     const isHidden = /display\s*:\s*none|visibility\s*:\s*hidden|opacity\s*:\s*0(?:\D|$)/i.test(tag)
     const srcMatch = tag.match(/\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'<>`]+))/i)
     const src = (srcMatch?.[1] ?? srcMatch?.[2] ?? srcMatch?.[3] ?? '').trim().toLowerCase()
+    const isRemoteSrc = /^(?:https?:)?\/\//.test(src)
     let isKnownTracker = KNOWN_TRACKER_URL_PATTERNS.some((p) => src.includes(p))
     // Tracker prefixes are matched against the host only, so /open.png on an ordinary site is kept.
     // The host is read with a pattern because the Android runtime's URL has no hostname.
@@ -227,7 +249,9 @@ export function stripTrackingPixels(html: string): { html: string; trackersBlock
       isKnownTracker = KNOWN_TRACKER_HOST_PREFIXES.some((prefix) => host.startsWith(prefix) || host.includes('.' + prefix))
     }
 
-    if (is1x1 || isHidden || isKnownTracker) {
+    const is1x1Tracker = is1x1 && isRemoteSrc && !isStaticLayoutSpacerUrl(src)
+
+    if (isKnownTracker || isHidden || is1x1Tracker) {
       count += 1
       return ''
     }

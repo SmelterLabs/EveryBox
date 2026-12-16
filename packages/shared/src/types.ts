@@ -703,6 +703,7 @@ export interface AppSettings {
   signatureEnabledByAccount?: Record<string, boolean>
   shortcuts?: Partial<Record<ShortcutActionId, string>>
   defaultReplyAll: boolean
+  defaultSendingAccountId?: string
   undoSendSeconds: number
   /** How often Gmail accounts are asked for new mail. IMAP accounts are told by the server instead. */
   gmailCheckSeconds: number
@@ -1026,7 +1027,7 @@ export interface ParsedSearchQuery {
   beforeDate?: number
   folder?: string
   isUnread?: boolean
-  pills: { label: string; key: string; value: string }[]
+  pills: { label: string; key: string; value: string; rawText?: string }[]
 }
 
 export interface SubscriptionGroup {

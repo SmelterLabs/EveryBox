@@ -36,7 +36,12 @@ import {
 import { AccountBadge } from './AccountIcon'
 import { formatQuotedReplyHtml, formatQuotedReplyText } from '../utils/replyHelper'
 import { modKeyPrefix } from '../utils/platform'
-import { formatComboForDisplay, getEffectiveShortcut, matchesCombo } from '../utils/shortcuts'
+import {
+  COMPOSER_SNIPPET_SHORTCUT,
+  formatComboForDisplay,
+  getEffectiveShortcut,
+  matchesCombo
+} from '../utils/shortcuts'
 import { displayFileName } from '../utils/displayText'
 import type { ComposerAttachment } from '../../../shared/types'
 
@@ -1123,7 +1128,7 @@ export const Composer: React.FC = () => {
   useEffect(() => {
     if (!composer.open || isMinimized) return
     const onKey = (e: KeyboardEvent) => {
-      if (e.altKey && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+      if (matchesCombo(e, COMPOSER_SNIPPET_SHORTCUT)) {
         e.preventDefault()
         setShowSnippets((v) => !v)
         return
@@ -1134,6 +1139,8 @@ export const Composer: React.FC = () => {
         return
       }
       if (e.key === 'Escape') {
+        e.preventDefault()
+        e.stopPropagation()
         if (showAccountMenu || showSnippets || showSchedule || showLinkPopover) {
           setShowAccountMenu(false)
           setShowSnippets(false)
@@ -2289,7 +2296,7 @@ export const Composer: React.FC = () => {
                 background: showSnippets ? 'var(--bg-hover)' : 'transparent',
                 color: 'var(--text-secondary)'
               }}
-              title="Insert Snippet (Alt+Ctrl+S)"
+              title={`Insert Snippet (${formatComboForDisplay(COMPOSER_SNIPPET_SHORTCUT)})`}
             >
               <BookOpen size={13} />
               <span>Snippets</span>

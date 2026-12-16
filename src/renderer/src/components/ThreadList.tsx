@@ -91,6 +91,7 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
     selectAllAccounts,
     runSearch,
     clearSearch,
+    dismissSearchPill,
     setSearchIncludeTrash,
     setSearchScopeAccountId,
     openComposer,
@@ -108,6 +109,7 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
     requestSummarizeThread,
     requestDraftReply,
     createReminder,
+    cancelScheduledEmail,
     saveSettings,
     showToast,
     refreshAll
@@ -1014,10 +1016,19 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
             {parsedSearch.pills.map((p) => (
               <span
                 key={`${p.key}-${p.value}`}
-                className="rounded-md px-2 py-0.5 text-[11px] font-medium"
+                className="inline-flex items-center gap-1 rounded-md py-0.5 pl-2 pr-1 text-[11px] font-medium"
                 style={{ background: 'var(--accent-soft)', color: 'var(--accent-text)' }}
               >
-                {p.label}
+                <span>{p.label}</span>
+                <button
+                  type="button"
+                  onClick={() => void dismissSearchPill(p)}
+                  className="inline-flex h-3.5 w-3.5 items-center justify-center rounded transition hover:bg-black/15"
+                  title={`Search "${p.rawText || p.label}" as plain text`}
+                  aria-label={`Dismiss ${p.label} filter`}
+                >
+                  <X size={10} />
+                </button>
               </span>
             ))}
             {!parsedSearch.folder && (
@@ -1200,8 +1211,7 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
                         <button
                           type="button"
                           onClick={async () => {
-                            await window.glassmail.cancelScheduledEmail(s.id)
-                            await refreshAll()
+                            await cancelScheduledEmail(s.id)
                           }}
                           className="text-[11px] font-medium hover:underline"
                           style={{ color: 'var(--danger)' }}
