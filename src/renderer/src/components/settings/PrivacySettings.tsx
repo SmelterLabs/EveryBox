@@ -2,6 +2,7 @@ import React from 'react'
 import { AlertCircle, Shield, Trash2, X } from 'lucide-react'
 import type { Account, PrivacySettings } from '../../../../shared/types'
 import { stripHiddenCharacters } from '../../../../../packages/shared/src/classifier'
+import { ToggleSwitch } from './ToggleSwitch'
 
 export interface PrivacySettingsSectionProps {
   privacy: PrivacySettings
@@ -37,8 +38,8 @@ export const PrivacySettingsSection: React.FC<PrivacySettingsSectionProps> = ({
 
   return (
     <div className="space-y-4">
-      <label
-        className="flex cursor-pointer items-center justify-between gap-4 rounded-xl border p-4"
+      <div
+        className="flex items-center justify-between gap-4 rounded-xl border p-4"
         style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
       >
         <div>
@@ -47,21 +48,21 @@ export const PrivacySettingsSection: React.FC<PrivacySettingsSectionProps> = ({
             Removes invisible 1×1 open-tracking images before rendering emails.
           </div>
         </div>
-        <input
-          type="checkbox"
+        <ToggleSwitch
           checked={privacy.stripTrackingPixels}
-          onChange={(e) =>
+          ariaLabel="Strip tracking pixels"
+          testId="privacy-strip-tracking-toggle"
+          onChange={(next) =>
             onChange({
               ...privacy,
-              stripTrackingPixels: e.target.checked
+              stripTrackingPixels: next
             })
           }
-          className="h-4 w-4 shrink-0 cursor-pointer accent-[var(--accent)]"
         />
-      </label>
+      </div>
 
-      <label
-        className="flex cursor-pointer items-center justify-between gap-4 rounded-xl border p-4"
+      <div
+        className="flex items-center justify-between gap-4 rounded-xl border p-4"
         style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
       >
         <div>
@@ -71,18 +72,18 @@ export const PrivacySettingsSection: React.FC<PrivacySettingsSectionProps> = ({
             Choose Load images on a message, or Always load from its sender.
           </div>
         </div>
-        <input
-          type="checkbox"
+        <ToggleSwitch
           checked={privacy.blockRemoteImages}
-          onChange={(e) =>
+          ariaLabel="Block remote images"
+          testId="privacy-block-remote-images-toggle"
+          onChange={(next) =>
             onChange({
               ...privacy,
-              blockRemoteImages: e.target.checked
+              blockRemoteImages: next
             })
           }
-          className="h-4 w-4 shrink-0 cursor-pointer accent-[var(--accent)]"
         />
-      </label>
+      </div>
 
       {hasOutlookLocal && (
         <div

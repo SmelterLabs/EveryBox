@@ -1,4 +1,5 @@
-import React, { useEffect, useMemo, useState } from 'react'
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useShallow } from 'zustand/react/shallow'
 import {
   AlignJustify,
   Archive,
@@ -42,6 +43,7 @@ import { resolveRowActionTargets } from '../utils/threadSelection'
 import { ContextMenu, type ContextMenuItem, type ContextMenuState } from './ContextMenu'
 import { showCursorPill } from './CursorFeedbackPill'
 import { AccountBadge } from './AccountIcon'
+import { ThreadListSkeleton } from './Skeletons'
 import type { InboxCategory, ListDensity, ThreadSummary } from '../../../shared/types'
 
 type SortField = 'date' | 'sender' | 'subject' | 'unread' | 'starred' | 'account'
@@ -62,11 +64,77 @@ function initials(name: string): string {
   return ((parts[0]?.[0] || '') + (parts[1]?.[0] || parts[0]?.[1] || '')).toUpperCase() || '?'
 }
 
+export interface VirtualWindowResult {
+  startIndex: number
+  endIndex: number
+  topSpacerPx: number
+  bottomSpacerPx: number
+  totalHeight: number
+}
+
+export function computeVirtualWindow(
+  heights: readonly number[],
+  scrollTop: number,
+  viewportHeight: number,
+  overscan = 6
+): VirtualWindowResult {
+  const count = heights.length
+  if (count === 0) {
+    return { startIndex: 0, endIndex: 0, topSpacerPx: 0, bottomSpacerPx: 0, totalHeight: 0 }
+  }
+
+  const offsets = new Float64Array(count + 1)
+  for (let i = 0; i < count; i++) {
+    offsets[i + 1] = offsets[i] + heights[i]
+  }
+  const totalHeight = offsets[count]
+  const clampedScrollTop = Math.max(0, Math.min(scrollTop, Math.max(0, totalHeight - 1)))
+  const safeViewport = viewportHeight > 0 ? viewportHeight : 640
+  const viewportBottom = clampedScrollTop + safeViewport
+
+  let lo = 0
+  let hi = count - 1
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1
+    if (offsets[mid + 1] <= clampedScrollTop) {
+      lo = mid + 1
+    } else {
+      hi = mid
+    }
+  }
+  const visibleStart = lo
+
+  lo = visibleStart
+  hi = count - 1
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >>> 1
+    if (offsets[mid] < viewportBottom) {
+      lo = mid
+    } else {
+      hi = mid - 1
+    }
+  }
+  const visibleEnd = lo + 1
+
+  const startIndex = Math.max(0, visibleStart - overscan)
+  const endIndex = Math.min(count, visibleEnd + overscan)
+  const topSpacerPx = offsets[startIndex]
+  const bottomSpacerPx = Math.max(0, totalHeight - offsets[endIndex])
+
+  return { startIndex, endIndex, topSpacerPx, bottomSpacerPx, totalHeight }
+}
+
+type VirtualListItem =
+  | { kind: 'group'; key: string; bucket: string; count: number; isCollapsed: boolean }
+  | { kind: 'thread'; key: string; thread: ThreadSummary; bucket: string }
+
 export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
   const {
-    settings,
+    showDateGroups,
+    accountRowStyle,
+    listDensity,
     settingsOpen,
-    composer,
+    composerActive,
     accounts,
     folders,
     activeView,
@@ -74,7 +142,9 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
     activeMailbox,
     activeCategory,
     activeFolderName,
-    counts,
+    inboxCount,
+    peopleCount,
+    updatesCount,
     threads,
     preDrafts,
     threadAiMeta,
@@ -84,6 +154,9 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
     searchIncludeTrash,
     searchScopeAccountId,
     scheduledEmails,
+    isSyncing,
+    settingsLoaded,
+    expectedMailboxCount,
     setActiveMailbox,
     setActiveCategory,
     selectThread,
@@ -114,7 +187,74 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
     saveSettings,
     showToast,
     refreshAll
-  } = useAppStore()
+  } = useAppStore(
+    useShallow((s) => ({
+      showDateGroups: s.settings?.showDateGroups !== false,
+      accountRowStyle: s.settings?.accountRowStyle || 'gradient',
+      listDensity: (s.settings?.listDensity || 'expanded') as ListDensity,
+      settingsOpen: s.settingsOpen,
+      composerActive: Boolean(s.composer.open && !s.composer.minimized),
+      accounts: s.accounts,
+      folders: s.folders,
+      activeView: s.activeView,
+      activeAccountIds: s.activeAccountIds,
+      activeMailbox: s.activeMailbox,
+      activeCategory: s.activeCategory,
+      activeFolderName: s.activeFolderName,
+      inboxCount: s.counts.inbox,
+      peopleCount: s.counts.people,
+      updatesCount: s.counts.updates,
+      threads: s.threads,
+      preDrafts: s.preDrafts,
+      threadAiMeta: s.threadAiMeta,
+      selectedThreadId: s.selectedThreadId,
+      checkedThreadIds: s.checkedThreadIds,
+      parsedSearch: s.parsedSearch,
+      searchIncludeTrash: s.searchIncludeTrash,
+      searchScopeAccountId: s.searchScopeAccountId,
+      scheduledEmails: s.scheduledEmails,
+      isSyncing: s.isSyncing,
+      settingsLoaded: s.settings !== null,
+      expectedMailboxCount:
+        !s.activeFolderName && !s.parsedSearch
+          ? s.activeMailbox === 'inbox' && s.activeCategory === 'people'
+            ? s.counts.people || 0
+            : s.activeMailbox === 'inbox' && s.activeCategory === 'updates'
+              ? s.counts.updates || 0
+              : s.counts[s.activeMailbox] || 0
+          : 0,
+      setActiveMailbox: s.setActiveMailbox,
+      setActiveCategory: s.setActiveCategory,
+      selectThread: s.selectThread,
+      setVisibleThreadIds: s.setVisibleThreadIds,
+      selectAllAccounts: s.selectAllAccounts,
+      runSearch: s.runSearch,
+      clearSearch: s.clearSearch,
+      dismissSearchPill: s.dismissSearchPill,
+      setSearchIncludeTrash: s.setSearchIncludeTrash,
+      setSearchScopeAccountId: s.setSearchScopeAccountId,
+      openComposer: s.openComposer,
+      toggleCheckThread: s.toggleCheckThread,
+      ctrlToggleCheckThread: s.ctrlToggleCheckThread,
+      checkThreadRange: s.checkThreadRange,
+      setCheckedThreads: s.setCheckedThreads,
+      clearCheckedThreads: s.clearCheckedThreads,
+      archiveThreads: s.archiveThreads,
+      trashThreads: s.trashThreads,
+      openMoveToPopover: s.openMoveToPopover,
+      snoozeThreads: s.snoozeThreads,
+      toggleStarThread: s.toggleStarThread,
+      setStarredThreads: s.setStarredThreads,
+      setReadThreads: s.setReadThreads,
+      requestSummarizeThread: s.requestSummarizeThread,
+      requestDraftReply: s.requestDraftReply,
+      createReminder: s.createReminder,
+      cancelScheduledEmail: s.cancelScheduledEmail,
+      saveSettings: s.saveSettings,
+      showToast: s.showToast,
+      refreshAll: s.refreshAll
+    }))
+  )
 
   const soloAccountFolderName =
     !activeFolderName && activeAccountIds.length === 1
@@ -128,9 +268,6 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
   const [showDensityMenu, setShowDensityMenu] = useState(false)
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({})
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null)
-  const showDateGroups = settings?.showDateGroups !== false
-  const accountRowStyle = settings?.accountRowStyle || 'gradient'
-  const listDensity: ListDensity = settings?.listDensity || 'expanded'
   // Rows keep their account colour when only one account is selected, so an account looks the same in every view
   const showAccountTint = accounts.length > 1
 
@@ -252,9 +389,119 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
     setVisibleThreadIds(visibleThreadIds)
   }, [visibleThreadIds, setVisibleThreadIds])
 
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null)
+  const measuredHeightsRef = useRef<Map<string, number>>(new Map())
+  const measureRafRef = useRef<number | null>(null)
+  const [scrollTop, setScrollTop] = useState(0)
+  const [viewportHeight, setViewportHeight] = useState(640)
+  const [measureVersion, setMeasureVersion] = useState(0)
+
+  useEffect(() => {
+    measuredHeightsRef.current.clear()
+    setMeasureVersion((v) => v + 1)
+  }, [listDensity, width])
+
+  useEffect(() => {
+    const el = scrollContainerRef.current
+    if (!el) return
+    const updateHeight = () => {
+      const next = el.clientHeight
+      if (next > 0) setViewportHeight((prev) => (prev === next ? prev : next))
+    }
+    updateHeight()
+    if (typeof ResizeObserver === 'undefined') return
+    const ro = new ResizeObserver(updateHeight)
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [activeMailbox])
+
+  useEffect(() => {
+    return () => {
+      if (measureRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(measureRafRef.current)
+      }
+    }
+  }, [])
+
+  const scheduleMeasureCommit = useCallback(() => {
+    if (measureRafRef.current !== null) return
+    const commit = () => {
+      measureRafRef.current = null
+      setMeasureVersion((v) => v + 1)
+    }
+    if (typeof requestAnimationFrame === 'function') {
+      measureRafRef.current = requestAnimationFrame(commit)
+    } else {
+      commit()
+    }
+  }, [])
+
+  const measureItemElement = useCallback(
+    (itemKey: string, el: HTMLElement | null) => {
+      if (!el) return
+      const rect = el.getBoundingClientRect()
+      if (rect.height <= 0) return
+      const prev = measuredHeightsRef.current.get(itemKey)
+      if (prev === undefined || Math.abs(prev - rect.height) >= 1) {
+        measuredHeightsRef.current.set(itemKey, rect.height)
+        scheduleMeasureCommit()
+      }
+    },
+    [scheduleMeasureCommit]
+  )
+
+  const preDraftThreadIds = useMemo(
+    () => new Set(preDrafts.filter((p) => p.status !== 'dismissed').map((p) => p.threadId)),
+    [preDrafts]
+  )
+
+  const virtualItems = useMemo<VirtualListItem[]>(() => {
+    const list: VirtualListItem[] = []
+    for (const [bucket, items] of Object.entries(grouped)) {
+      const isCollapsed = bucket ? Boolean(collapsedGroups[bucket]) : false
+      if (bucket) {
+        list.push({ kind: 'group', key: `group:${bucket}`, bucket, count: items.length, isCollapsed })
+      }
+      if (!isCollapsed) {
+        for (const thread of items) {
+          list.push({ kind: 'thread', key: `thread:${thread.id}`, thread, bucket })
+        }
+      }
+    }
+    return list
+  }, [grouped, collapsedGroups])
+
+  const virtualItemHeights = useMemo(() => {
+    const measured = measuredHeightsRef.current
+    const baseThreadHeight = listDensity === 'compact' ? 40 : listDensity === 'comfortable' ? 62 : 82
+    return virtualItems.map((item) => {
+      const cached = measured.get(item.key)
+      if (cached !== undefined) return cached
+      if (item.kind === 'group') return 36
+      const t = item.thread
+      let est = baseThreadHeight
+      if (listDensity !== 'compact') {
+        const aiMeta = threadAiMeta[t.id]
+        const hasSignals = Boolean(
+          (aiMeta && aiMeta.urgency >= 2) ||
+            preDraftThreadIds.has(t.id) ||
+            (aiMeta && aiMeta.needsReply && aiMeta.urgency >= 1)
+        )
+        if (hasSignals) est += 24
+        if (t.signInCode) est += 30
+      }
+      return est
+    })
+  }, [virtualItems, listDensity, threadAiMeta, preDraftThreadIds, measureVersion])
+
+  const virtualWindow = useMemo(
+    () => computeVirtualWindow(virtualItemHeights, scrollTop, viewportHeight, 6),
+    [virtualItemHeights, scrollTop, viewportHeight]
+  )
+
   const hoverLayoutKey = useMemo(
-    () => `${listDensity}:${visibleThreadIds.join(',')}`,
-    [listDensity, visibleThreadIds]
+    () => `${listDensity}:${virtualWindow.startIndex}:${virtualWindow.endIndex}:${visibleThreadIds.join(',')}`,
+    [listDensity, virtualWindow.startIndex, virtualWindow.endIndex, visibleThreadIds]
   )
   const {
     hoveredThreadId,
@@ -262,20 +509,50 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
     getRowHoverProps
   } = useInstantRowHover(hoverLayoutKey)
 
+  const virtualScrollSnapshotRef = useRef({
+    virtualItems,
+    virtualItemHeights,
+    viewportHeight
+  })
+  virtualScrollSnapshotRef.current = {
+    virtualItems,
+    virtualItemHeights,
+    viewportHeight
+  }
+
   useEffect(() => {
     if (!selectedThreadId) return
+    const {
+      virtualItems: latestItems,
+      virtualItemHeights: latestHeights,
+      viewportHeight: latestViewportHeight
+    } = virtualScrollSnapshotRef.current
     const el = document.querySelector(`[data-thread-id="${CSS.escape(selectedThreadId)}"]`)
     if (el && typeof el.scrollIntoView === 'function') {
       el.scrollIntoView({ block: 'nearest' })
+      return
+    }
+    const scroller = scrollContainerRef.current
+    if (!scroller) return
+    const idx = latestItems.findIndex((item) => item.kind === 'thread' && item.thread.id === selectedThreadId)
+    if (idx < 0) return
+    let top = 0
+    for (let i = 0; i < idx; i++) top += latestHeights[i]
+    const height = latestHeights[idx]
+    const curTop = scroller.scrollTop
+    const curBottom = curTop + (scroller.clientHeight || latestViewportHeight)
+    if (top < curTop) {
+      scroller.scrollTop = top
+      setScrollTop(top)
+    } else if (top + height > curBottom) {
+      const nextTop = Math.max(0, top + height - (scroller.clientHeight || latestViewportHeight))
+      scroller.scrollTop = nextTop
+      setScrollTop(nextTop)
     }
   }, [selectedThreadId])
 
   const isSelecting = checkedThreadIds.length > 0
   const checkedSet = useMemo(() => new Set(checkedThreadIds), [checkedThreadIds])
-  const preDraftThreadIds = useMemo(
-    () => new Set(preDrafts.filter((p) => p.status !== 'dismissed').map((p) => p.threadId)),
-    [preDrafts]
-  )
   const allVisibleSelected =
     visibleThreadIds.length > 0 && visibleThreadIds.every((id) => checkedSet.has(id))
   const selectedThreadObjs = useMemo(
@@ -288,7 +565,7 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
   // Ctrl+A / Cmd+A selects all visible emails when not typing or inside the reading pane
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (settingsOpen || (composer.open && !composer.minimized) || activeView !== 'mail' || activeMailbox === 'scheduled') return
+      if (settingsOpen || composerActive || activeView !== 'mail' || activeMailbox === 'scheduled') return
       const mod = isMac ? e.metaKey : e.ctrlKey
       if (!mod || e.altKey || e.shiftKey || e.key.toLowerCase() !== 'a') return
 
@@ -309,12 +586,12 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [settingsOpen, composer.open, composer.minimized, activeView, activeMailbox, visibleThreadIds, setCheckedThreads])
+  }, [settingsOpen, composerActive, activeView, activeMailbox, visibleThreadIds, setCheckedThreads])
 
   const categories: { id: InboxCategory; label: string; count?: number }[] = [
     { id: 'all', label: 'All' },
-    { id: 'people', label: 'People', count: counts.people },
-    { id: 'updates', label: 'Updates', count: counts.updates }
+    { id: 'people', label: 'People', count: peopleCount },
+    { id: 'updates', label: 'Updates', count: updatesCount }
   ]
 
   const copyCode = async (e: React.MouseEvent<HTMLElement>, code: string) => {
@@ -403,8 +680,8 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
         icon: (
           <Star
             size={13}
-            fill={!anyUnstarred ? '#f5b841' : 'none'}
-            style={{ color: !anyUnstarred ? '#f5b841' : 'currentColor' }}
+            fill={!anyUnstarred ? 'var(--star, #f5b841)' : 'none'}
+            style={{ color: !anyUnstarred ? 'var(--star, #f5b841)' : 'currentColor' }}
           />
         ),
         shortcut: 'S',
@@ -559,6 +836,7 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
         }
       )
       if (senderEmail) {
+        const settings = useAppStore.getState().settings
         const lowerSender = senderEmail.toLowerCase()
         const excluded = (settings?.autopilot?.preDraftExcludedSenders || []).map((s) => s.toLowerCase())
         const alwaysList = (settings?.autopilot?.preDraftAlwaysSenders || []).map((s) => s.toLowerCase())
@@ -709,7 +987,7 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
                 <button
                   type="button"
                   onClick={() => void setActiveMailbox('inbox')}
-                  className="mb-1 inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11.5px] font-medium transition hover:bg-[var(--bg-hover)]"
+                  className="mb-1 inline-flex items-center gap-1 rounded-lg px-1.5 py-0.5 text-[11px] font-medium transition hover:bg-[var(--bg-hover)]"
                   style={{ color: 'var(--accent-text)' }}
                 >
                   <ArrowLeft size={12} />
@@ -719,7 +997,7 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
             <h2 className="truncate text-[20px] font-semibold leading-tight tracking-tight">
               {parsedSearch ? 'Search' : mailboxTitle}
             </h2>
-            <p className="mt-1 text-[12.5px]" style={{ color: 'var(--text-muted)' }}>
+            <p className="mt-1 text-[12px] tabular-nums" style={{ color: 'var(--text-muted)' }}>
               {parsedSearch
                 ? `${sortedThreads.length} result${sortedThreads.length === 1 ? '' : 's'}`
                 : activeFolderName
@@ -729,7 +1007,7 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
                       return unreadInFolder > 0 ? `${unreadInFolder} unread · ${convLabel}` : convLabel
                     })()
                   : activeMailbox === 'inbox'
-                    ? `${counts.inbox || 0} unread`
+                    ? `${inboxCount || 0} unread`
                     : `${threads.length} conversations`}
             </p>
           </div>
@@ -763,7 +1041,7 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
                     style={{ background: 'var(--bg-main)', borderColor: 'var(--border-strong)' }}
                   >
                     <div
-                      className="px-2.5 py-1 text-[10.5px] font-semibold uppercase tracking-wider"
+                      className="px-2.5 py-1 text-[11px] font-semibold uppercase tracking-wider"
                       style={{ color: 'var(--text-muted)' }}
                     >
                       List density
@@ -782,8 +1060,9 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
                           type="button"
                           onClick={() => {
                             setShowDensityMenu(false)
-                            if (settings) {
-                              void saveSettings({ ...settings, listDensity: opt.id })
+                            const currentSettings = useAppStore.getState().settings
+                            if (currentSettings) {
+                              void saveSettings({ ...currentSettings, listDensity: opt.id })
                             }
                           }}
                           className="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left transition hover:bg-[var(--bg-hover)]"
@@ -795,12 +1074,12 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
                             </span>
                             <span className="min-w-0">
                               <span
-                                className="block text-[12.5px] font-medium"
+                                className="block text-[12px] font-medium"
                                 style={{ color: active ? 'var(--accent-text)' : 'var(--text-primary)' }}
                               >
                                 {opt.label}
                               </span>
-                              <span className="block text-[10.5px]" style={{ color: 'var(--text-muted)' }}>
+                              <span className="block text-[11px]" style={{ color: 'var(--text-muted)' }}>
                                 {opt.desc}
                               </span>
                             </span>
@@ -850,8 +1129,11 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
                   await refreshAll()
                   showToast(`Emptied ${mailboxTitle}`)
                 }}
-                className="shrink-0 rounded-md px-2.5 py-1 text-[11.5px] font-medium transition hover:opacity-85"
-                style={{ background: 'rgba(209, 52, 56, 0.12)', color: 'var(--danger)' }}
+                className="shrink-0 rounded-lg px-2.5 py-1 text-[11px] font-medium transition hover:opacity-85"
+                style={{
+                  background: 'var(--danger-soft, color-mix(in srgb, var(--danger) 14%, transparent))',
+                  color: 'var(--danger)'
+                }}
               >
                 Empty {mailboxTitle}
               </button>
@@ -908,7 +1190,7 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
           return (
             <div className="mt-2 flex flex-wrap items-center gap-1.5">
               <span
-                className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-medium"
+                className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium"
                 style={{ background: 'var(--bg-elevated)', color: 'var(--text-primary)' }}
               >
                 <span className="h-1.5 w-1.5 rounded-full" style={{ background: scopedAcc.color }} />
@@ -917,7 +1199,7 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
               <button
                 type="button"
                 onClick={() => void setSearchScopeAccountId(null)}
-                className="text-[10.5px] font-medium hover:underline"
+                className="text-[11px] font-medium hover:underline"
                 style={{ color: 'var(--accent-text)' }}
               >
                 Search all accounts
@@ -932,7 +1214,7 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
               return (
                 <span
                   key={id}
-                  className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-medium"
+                  className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium"
                   style={{ background: 'var(--bg-elevated)', color: 'var(--text-primary)' }}
                 >
                   <span className="h-1.5 w-1.5 rounded-full" style={{ background: a.color }} />
@@ -942,7 +1224,7 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
             })}
             <button
               onClick={() => void selectAllAccounts()}
-              className="text-[10.5px] font-medium hover:underline"
+              className="text-[11px] font-medium hover:underline"
               style={{ color: 'var(--accent-text)' }}
             >
               Show all
@@ -961,14 +1243,14 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
                     <button
                       key={c.id}
                       onClick={() => void setActiveCategory(c.id)}
-                      className="rounded-md px-2.5 py-1 text-[12px] font-medium transition"
+                      className="rounded-lg px-2.5 py-1 text-[12px] font-medium transition"
                       style={{
                         background: active ? 'var(--bg-elevated)' : 'transparent',
                         color: active ? 'var(--text-primary)' : 'var(--text-muted)'
                       }}
                     >
                       {c.label}
-                      {c.count ? <span className="ml-1 opacity-70">{c.count}</span> : null}
+                      {c.count ? <span className="ml-1 tabular-nums opacity-70">{c.count}</span> : null}
                     </button>
                   )
                 })}
@@ -991,7 +1273,7 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
                     key={s.id}
                     type="button"
                     onClick={() => handleSortClick(s.id)}
-                    className="inline-flex items-center gap-0.5 rounded-md px-1.5 py-1 text-[11px] font-medium transition hover:bg-[var(--bg-hover)]"
+                    className="inline-flex items-center gap-0.5 rounded-lg px-1.5 py-1 text-[11px] font-medium transition hover:bg-[var(--bg-hover)]"
                     style={{
                       background: active ? 'var(--bg-elevated)' : 'transparent',
                       color: active ? 'var(--text-primary)' : 'var(--text-muted)'
@@ -1017,14 +1299,14 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
             {parsedSearch.pills.map((p) => (
               <span
                 key={`${p.key}-${p.value}`}
-                className="inline-flex items-center gap-1 rounded-md py-0.5 pl-2 pr-1 text-[11px] font-medium"
+                className="inline-flex items-center gap-1 rounded-full py-0.5 pl-2.5 pr-1 text-[11px] font-medium"
                 style={{ background: 'var(--accent-soft)', color: 'var(--accent-text)' }}
               >
                 <span>{p.label}</span>
                 <button
                   type="button"
                   onClick={() => void dismissSearchPill(p)}
-                  className="inline-flex h-3.5 w-3.5 items-center justify-center rounded transition hover:bg-black/15"
+                  className="inline-flex h-3.5 w-3.5 items-center justify-center rounded-full transition hover:bg-[var(--bg-hover)]"
                   title={`Search "${p.rawText || p.label}" as plain text`}
                   aria-label={`Dismiss ${p.label} filter`}
                 >
@@ -1036,10 +1318,14 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
               <button
                 type="button"
                 onClick={() => void setSearchIncludeTrash(!searchIncludeTrash)}
-                className="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10.5px] font-medium transition hover:bg-[var(--bg-hover)]"
+                className="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium transition hover:bg-[var(--bg-hover)]"
                 style={{
-                  borderColor: searchIncludeTrash ? 'var(--danger)' : 'var(--border-subtle)',
-                  background: searchIncludeTrash ? 'rgba(229, 83, 75, 0.12)' : 'var(--bg-elevated)',
+                  borderColor: searchIncludeTrash
+                    ? 'var(--danger-border, color-mix(in srgb, var(--danger) 45%, transparent))'
+                    : 'var(--border-subtle)',
+                  background: searchIncludeTrash
+                    ? 'var(--danger-soft, color-mix(in srgb, var(--danger) 14%, transparent))'
+                    : 'var(--bg-elevated)',
                   color: searchIncludeTrash ? 'var(--danger)' : 'var(--text-muted)'
                 }}
                 title={
@@ -1110,8 +1396,8 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
               >
                 <Star
                   size={14}
-                  fill={!anySelectedUnstarred ? '#f5b841' : 'none'}
-                  style={{ color: !anySelectedUnstarred ? '#f5b841' : 'currentColor' }}
+                  fill={!anySelectedUnstarred ? 'var(--star, #f5b841)' : 'none'}
+                  style={{ color: !anySelectedUnstarred ? 'var(--star, #f5b841)' : 'currentColor' }}
                 />
               </button>
               <button
@@ -1164,7 +1450,7 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
       {activeMailbox === 'scheduled' ? (
         <div className="flex-1 overflow-y-auto p-3">
           {scheduledEmails.length === 0 ? (
-            <p className="mt-10 text-center text-[12.5px]" style={{ color: 'var(--text-muted)' }}>
+            <p className="mt-10 text-center text-[12px]" style={{ color: 'var(--text-muted)' }}>
               No scheduled messages waiting to send.
             </p>
           ) : (
@@ -1177,17 +1463,19 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
                     className="rounded-xl border p-3"
                     style={{
                       background: 'var(--bg-elevated)',
-                      borderColor: isFailed ? 'color-mix(in srgb, var(--danger) 45%, var(--border-subtle))' : 'var(--border-subtle)'
+                      borderColor: isFailed
+                        ? 'var(--danger-border, color-mix(in srgb, var(--danger) 45%, var(--border-subtle)))'
+                        : 'var(--border-subtle)'
                     }}
                   >
                     <div className="flex items-center justify-between gap-2">
                       <div className="flex min-w-0 items-center gap-2">
-                        <span className="truncate text-[13px] font-semibold">{s.subject || '(No subject)'}</span>
+                        <span className="truncate text-[13.5px] font-semibold">{s.subject || '(No subject)'}</span>
                         {isFailed && (
                           <span
-                            className="shrink-0 rounded-full px-2 py-0.5 text-[10px] font-semibold"
+                            className="shrink-0 rounded-full px-2 py-0.5 text-[11px] font-semibold"
                             style={{
-                              background: 'color-mix(in srgb, var(--danger) 15%, transparent)',
+                              background: 'var(--danger-soft, color-mix(in srgb, var(--danger) 14%, transparent))',
                               color: 'var(--danger)'
                             }}
                           >
@@ -1236,138 +1524,180 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
           )}
         </div>
       ) : (
-        /* Normal Thread List */
+        /* Normal Thread List (Virtualized) */
         <div
+          ref={scrollContainerRef}
           className="flex-1 overflow-y-auto px-2 py-2"
           {...listHoverContainerProps}
+          onScroll={(e) => {
+            listHoverContainerProps.onScroll()
+            setScrollTop(e.currentTarget.scrollTop)
+          }}
         >
-          {sortedThreads.length === 0 ? (
-            <div className="mt-16 px-6 text-center">
-              <p className="text-[13px] font-medium" style={{ color: 'var(--text-secondary)' }}>
-                All clear here
-              </p>
-              <p className="mt-1 text-[12px]" style={{ color: 'var(--text-muted)' }}>
-                No conversations match the current filter.
-              </p>
-            </div>
-          ) : (
-            Object.entries(grouped).map(([bucket, items]) => {
-              const isCollapsed = bucket ? Boolean(collapsedGroups[bucket]) : false
-              return (
-              <div key={bucket || 'all'} className="mb-2.5">
-                {bucket && (
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setCollapsedGroups((prev) => ({ ...prev, [bucket]: !prev[bucket] }))
-                    }
-                    className="mb-1 flex w-full items-center justify-between rounded-lg px-2.5 py-1 text-left text-[11.5px] font-semibold transition hover:opacity-90"
-                    style={{
-                      background: 'var(--bg-elevated)',
-                      color: 'var(--text-secondary)'
-                    }}
-                  >
-                    <span className="flex items-center gap-1.5">
-                      {isCollapsed ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
-                      <span>{bucket}</span>
-                    </span>
-                    {isCollapsed && (
-                      <span className="text-[11px] font-normal" style={{ color: 'var(--text-muted)' }}>
-                        {items.length}
-                      </span>
-                    )}
-                  </button>
-                )}
-                {!isCollapsed && (
-                <div className={listDensity === 'compact' ? 'space-y-0.5' : 'space-y-1'} role="list" aria-label={mailboxTitle}>
-                  {items.map((t) => {
-                    const isSelected = selectedThreadId === t.id
-                    const isChecked = checkedThreadIds.includes(t.id)
-                    const isHovered = hoveredThreadId === t.id
-                    const { targetIds: hoverTargetIds, isBulk: isBulkHover } = resolveRowActionTargets(
-                      t.id,
-                      checkedThreadIds
-                    )
-                    const hoverCount = hoverTargetIds.length
-                    const aiMeta = threadAiMeta[t.id]
-                    const hasPreDraft = preDraftThreadIds.has(t.id)
-                    const showUrgency = Boolean(aiMeta && aiMeta.urgency >= 2)
-                    const showNeedsReply = Boolean(aiMeta && aiMeta.needsReply && aiMeta.urgency >= 1)
-                    const selfEmail = (t.accountEmail || '').toLowerCase()
-                    const sentOrDraftRecipient =
-                      activeMailbox === 'sent' || activeMailbox === 'drafts'
-                        ? t.participants.find(
-                            (p) => p.email && p.email.toLowerCase() !== selfEmail
-                          )
-                        : undefined
-                    const latestIsSelf =
-                      activeMailbox !== 'sent' &&
-                      activeMailbox !== 'drafts' &&
-                      (Boolean(t.waitingSince) || (t.latestFrom.email || '').toLowerCase() === selfEmail)
-                    const repliedCorrespondent = latestIsSelf
-                      ? t.latestExternalFrom ||
-                        t.participants.find((p) => p.email && p.email.toLowerCase() !== selfEmail)
-                      : undefined
-                    const showRepliedIndicator = Boolean(latestIsSelf && repliedCorrespondent)
-                    const displayParty = sentOrDraftRecipient
-                      ? `To: ${sentOrDraftRecipient.name || sentOrDraftRecipient.email}`
-                      : activeMailbox === 'drafts'
-                        ? '(No recipient)'
-                        : repliedCorrespondent
-                          ? repliedCorrespondent.name || repliedCorrespondent.email
-                          : t.latestFrom.name || t.latestFrom.email
-                    const avatarParty = sentOrDraftRecipient
-                      ? sentOrDraftRecipient.name || sentOrDraftRecipient.email
-                      : repliedCorrespondent
-                        ? repliedCorrespondent.name || repliedCorrespondent.email
-                        : t.latestFrom.name || t.latestFrom.email
-                    const hasAccountWash = showAccountTint && accountRowStyle === 'gradient'
-                    const hasAccountBar = showAccountTint && (accountRowStyle === 'gradient' || accountRowStyle === 'bar')
-                    const rowBackground = isSelected
-                      ? hasAccountWash
-                        ? `linear-gradient(90deg, color-mix(in srgb, ${t.accountColor} 16%, var(--bg-selected)) 0%, var(--bg-selected) 58%)`
-                        : 'var(--bg-selected)'
-                      : isChecked
-                        ? 'var(--bg-elevated)'
-                        : hasAccountWash
-                          ? `linear-gradient(90deg, color-mix(in srgb, ${t.accountColor} 12%, transparent) 0%, color-mix(in srgb, ${t.accountColor} 4%, transparent) 38%, transparent 72%)`
-                          : 'transparent'
+          {(() => {
+            const isLoadingThreads =
+              sortedThreads.length === 0 &&
+              !inboxFilter.trim() &&
+              (!settingsLoaded || (isSyncing && threads.length === 0) || expectedMailboxCount > 0)
 
+            if (isLoadingThreads) {
+              return <ThreadListSkeleton density={listDensity} />
+            }
+            if (sortedThreads.length === 0) {
+              return (
+                <div className="mt-16 px-6 text-center">
+                  <p className="text-[13.5px] font-medium" style={{ color: 'var(--text-secondary)' }}>
+                    All clear here
+                  </p>
+                  <p className="mt-1 text-[12px]" style={{ color: 'var(--text-muted)' }}>
+                    No conversations match the current filter.
+                  </p>
+                </div>
+              )
+            }
+            return (
+              <div
+                role="list"
+                aria-label={mailboxTitle}
+                style={{
+                  paddingTop: virtualWindow.topSpacerPx,
+                  paddingBottom: virtualWindow.bottomSpacerPx
+                }}
+              >
+                {virtualItems.slice(virtualWindow.startIndex, virtualWindow.endIndex).map((item) => {
+                  if (item.kind === 'group') {
                     return (
                       <div
-                        key={t.id}
-                        data-thread-id={t.id}
-                        role="listitem"
-                        aria-current={isSelected ? 'true' : undefined}
-                        draggable
-                        {...getRowHoverProps(t.id)}
-                        onDragStart={(e) => {
-                          const dragIds =
-                            checkedSet.has(t.id) && checkedThreadIds.length > 0 ? checkedThreadIds : [t.id]
-                          e.dataTransfer.setData(
-                            'application/x-everybox-threads',
-                            JSON.stringify({ threadIds: dragIds, accountId: t.accountId })
-                          )
-                          e.dataTransfer.setData('text/plain', t.subject || 'Conversation')
-                          e.dataTransfer.effectAllowed = 'move'
-                        }}
-                        onMouseDown={(e) => {
-                          if (e.shiftKey || e.ctrlKey || e.metaKey) e.preventDefault()
-                        }}
-                        onClick={async (e) => {
-                          if (e.shiftKey) {
-                            e.preventDefault()
-                            checkThreadRange(t.id, visibleThreadIds)
-                            return
+                        key={item.key}
+                        ref={(el) => measureItemElement(item.key, el)}
+                        className="pb-1 pt-1.5 first:pt-0"
+                      >
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setCollapsedGroups((prev) => ({ ...prev, [item.bucket]: !prev[item.bucket] }))
                           }
-                          if (e.ctrlKey || e.metaKey) {
-                            e.preventDefault()
-                            ctrlToggleCheckThread(t.id, visibleThreadIds)
-                            return
-                          }
-                          if (checkedThreadIds.length > 0) {
-                            clearCheckedThreads()
-                          }
+                          className="flex w-full items-center justify-between rounded-lg px-2.5 py-1 text-left text-[11px] font-semibold transition hover:opacity-90"
+                          style={{
+                            background: 'var(--bg-elevated)',
+                            color: 'var(--text-secondary)'
+                          }}
+                        >
+                          <span className="flex items-center gap-1.5">
+                            {item.isCollapsed ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
+                            <span>{item.bucket}</span>
+                          </span>
+                          {item.isCollapsed && (
+                            <span className="text-[11px] font-normal tabular-nums" style={{ color: 'var(--text-muted)' }}>
+                              {item.count}
+                            </span>
+                          )}
+                        </button>
+                      </div>
+                    )
+                  }
+
+                const t = item.thread
+                const isSelected = selectedThreadId === t.id
+                const isChecked = checkedSet.has(t.id)
+                const isHovered = hoveredThreadId === t.id
+                const { targetIds: hoverTargetIds, isBulk: isBulkHover } = resolveRowActionTargets(
+                  t.id,
+                  checkedThreadIds
+                )
+                const hoverCount = hoverTargetIds.length
+                const aiMeta = threadAiMeta[t.id]
+                const hasPreDraft = preDraftThreadIds.has(t.id)
+                const showUrgency = Boolean(aiMeta && aiMeta.urgency >= 2)
+                const showNeedsReply = Boolean(aiMeta && aiMeta.needsReply && aiMeta.urgency >= 1)
+                const selfEmail = (t.accountEmail || '').toLowerCase()
+                const sentOrDraftRecipient =
+                  activeMailbox === 'sent' || activeMailbox === 'drafts'
+                    ? t.participants.find(
+                        (p) => p.email && p.email.toLowerCase() !== selfEmail
+                      )
+                    : undefined
+                const latestIsSelf =
+                  activeMailbox !== 'sent' &&
+                  activeMailbox !== 'drafts' &&
+                  (Boolean(t.waitingSince) || (t.latestFrom.email || '').toLowerCase() === selfEmail)
+                const repliedCorrespondent = latestIsSelf
+                  ? t.latestExternalFrom ||
+                    t.participants.find((p) => p.email && p.email.toLowerCase() !== selfEmail)
+                  : undefined
+                const showRepliedIndicator = Boolean(latestIsSelf && repliedCorrespondent)
+                const displayParty = sentOrDraftRecipient
+                  ? `To: ${sentOrDraftRecipient.name || sentOrDraftRecipient.email}`
+                  : activeMailbox === 'drafts'
+                    ? '(No recipient)'
+                    : repliedCorrespondent
+                      ? repliedCorrespondent.name || repliedCorrespondent.email
+                      : t.latestFrom.name || t.latestFrom.email
+                const avatarParty = sentOrDraftRecipient
+                  ? sentOrDraftRecipient.name || sentOrDraftRecipient.email
+                  : repliedCorrespondent
+                    ? repliedCorrespondent.name || repliedCorrespondent.email
+                    : t.latestFrom.name || t.latestFrom.email
+                const hasAccountWash = showAccountTint && accountRowStyle === 'gradient'
+                const hasAccountBar = showAccountTint && (accountRowStyle === 'gradient' || accountRowStyle === 'bar')
+                const rowBackground = isSelected
+                  ? hasAccountWash
+                    ? `linear-gradient(90deg, color-mix(in srgb, ${t.accountColor} 16%, var(--bg-selected)) 0%, var(--bg-selected) 58%)`
+                    : 'var(--bg-selected)'
+                  : isChecked
+                    ? 'var(--bg-elevated)'
+                    : hasAccountWash
+                      ? `linear-gradient(90deg, color-mix(in srgb, ${t.accountColor} 12%, transparent) 0%, color-mix(in srgb, ${t.accountColor} 4%, transparent) 38%, transparent 72%)`
+                      : 'transparent'
+                const avatarCutoutColor = isSelected
+                  ? hasAccountWash
+                    ? `color-mix(in srgb, ${t.accountColor} 16%, var(--bg-selected))`
+                    : 'var(--bg-selected)'
+                  : isChecked
+                    ? 'var(--bg-elevated)'
+                    : hasAccountWash
+                      ? `color-mix(in srgb, ${t.accountColor} 12%, var(--bg-list))`
+                      : 'var(--bg-list)'
+
+                return (
+                  <div
+                    key={item.key}
+                    ref={(el) => measureItemElement(item.key, el)}
+                    className={listDensity === 'compact' ? 'pb-0.5' : 'pb-1'}
+                  >
+                    <div
+                      data-thread-id={t.id}
+                      role="listitem"
+                      aria-current={isSelected ? 'true' : undefined}
+                      draggable
+                      {...getRowHoverProps(t.id)}
+                      onDragStart={(e) => {
+                        const dragIds =
+                          checkedSet.has(t.id) && checkedThreadIds.length > 0 ? checkedThreadIds : [t.id]
+                        e.dataTransfer.setData(
+                          'application/x-everybox-threads',
+                          JSON.stringify({ threadIds: dragIds, accountId: t.accountId })
+                        )
+                        e.dataTransfer.setData('text/plain', t.subject || 'Conversation')
+                        e.dataTransfer.effectAllowed = 'move'
+                      }}
+                      onMouseDown={(e) => {
+                        if (e.shiftKey || e.ctrlKey || e.metaKey) e.preventDefault()
+                      }}
+                      onClick={async (e) => {
+                        if (e.shiftKey) {
+                          e.preventDefault()
+                          checkThreadRange(t.id, visibleThreadIds)
+                          return
+                        }
+                        if (e.ctrlKey || e.metaKey) {
+                          e.preventDefault()
+                          ctrlToggleCheckThread(t.id, visibleThreadIds)
+                          return
+                        }
+                        if (checkedThreadIds.length > 0) {
+                          clearCheckedThreads()
+                        }
                           if (activeMailbox === 'drafts') {
                             const detail = await window.glassmail.getThread(t.id)
                             const msg =
@@ -1455,9 +1785,9 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
                             }}
                             className={`group/avatar relative flex items-center justify-center rounded-full font-semibold transition ${
                               listDensity === 'compact'
-                                ? 'h-6 w-6 text-[10px]'
+                                ? 'h-6 w-6 text-[11px]'
                                 : listDensity === 'comfortable'
-                                  ? 'h-7 w-7 text-[10.5px]'
+                                  ? 'h-7 w-7 text-[11px]'
                                   : 'h-8 w-8 text-[11px]'
                             }`}
                             style={{
@@ -1505,7 +1835,7 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
                                 icon={t.accountIcon}
                                 color={t.accountColor}
                                 size={t.accountIcon && t.accountIcon !== 'none' ? 'xs' : 'sm'}
-                                borderColor={isSelected ? 'var(--bg-selected)' : 'var(--bg-list)'}
+                                borderColor={avatarCutoutColor}
                                 title={t.accountEmail}
                               />
                             </span>
@@ -1516,7 +1846,7 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
                         <div className="min-w-0 flex-1">
                           <div className="flex items-center justify-between gap-2">
                             <span
-                              className="flex min-w-0 items-center gap-1 truncate text-[13px]"
+                              className="flex min-w-0 items-center gap-1 truncate text-[13.5px]"
                               style={{
                                 fontWeight: !t.isRead ? 650 : 500,
                                 color: 'var(--text-primary)'
@@ -1534,40 +1864,57 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
                               <span className="truncate">{displayParty}</span>
                               {t.hasDraft && activeMailbox !== 'drafts' && (
                                 <span
-                                  className="ml-1 shrink-0 rounded px-1.5 py-0.2 text-[10px] font-semibold"
-                                  style={{ background: 'rgba(229, 83, 75, 0.14)', color: 'var(--danger)' }}
+                                  className="ml-1 shrink-0 rounded-full px-1.5 py-0.5 text-[11px] font-semibold leading-none"
+                                  style={{
+                                    background: 'var(--danger-soft, color-mix(in srgb, var(--danger) 14%, transparent))',
+                                    color: 'var(--danger)'
+                                  }}
                                   title="Unsent draft in this thread"
                                 >
                                   Draft
                                 </span>
                               )}
                               {t.messageCount > 1 && (
-                                <span className="ml-0.5 shrink-0 text-[11px] font-normal" style={{ color: 'var(--text-muted)' }}>
+                                <span className="ml-0.5 shrink-0 text-[11px] font-normal tabular-nums" style={{ color: 'var(--text-muted)' }}>
                                   {t.messageCount}
                                 </span>
                               )}
                             </span>
-                            <div className="flex shrink-0 items-center gap-1">
+                            <div
+                              data-row-meta-right="true"
+                              className={`flex shrink-0 items-center gap-1 transition-opacity duration-150 ${
+                                isHovered
+                                  ? 'pointer-events-none opacity-0'
+                                  : 'group-hover:pointer-events-none group-hover:opacity-0'
+                              }`}
+                            >
                               {listDensity === 'compact' && showUrgency && (
                                 <span
                                   className="h-2 w-2 rounded-full"
                                   style={{
-                                    background: aiMeta!.urgency >= 3 ? 'var(--danger)' : '#e5a424'
+                                    background: aiMeta!.urgency >= 3 ? 'var(--danger)' : 'var(--warning, #e5a424)'
                                   }}
                                   title={aiMeta!.aiReason || (aiMeta!.urgency >= 3 ? 'Urgent' : 'High priority')}
                                 />
                               )}
                               {listDensity === 'compact' && hasPreDraft && (
                                 <span
-                                  className="inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[10px] font-medium"
-                                  style={{ background: 'rgba(245, 184, 65, 0.18)', color: '#d99a1e' }}
+                                  className="inline-flex items-center gap-0.5 rounded-full px-1.5 py-0.5 text-[11px] font-medium"
+                                  style={{
+                                    background: 'var(--warning-soft, color-mix(in srgb, var(--warning, #f5b841) 18%, transparent))',
+                                    color: 'var(--warning-text, var(--warning, #e5a424))'
+                                  }}
                                   title="AI reply draft ready"
                                 >
-                                  <Sparkles size={10} fill="#f5b841" style={{ color: '#e5a424' }} />
+                                  <Sparkles
+                                    size={10}
+                                    fill="var(--warning, #f5b841)"
+                                    style={{ color: 'var(--warning, #e5a424)' }}
+                                  />
                                 </span>
                               )}
                               {t.hasAttachments && <Paperclip size={11} style={{ color: 'var(--text-muted)' }} />}
-                              <span className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                              <span className="text-[11px] tabular-nums" style={{ color: 'var(--text-muted)' }}>
                                 {formatTime(t.lastMessageAt)}
                               </span>
                             </div>
@@ -1576,7 +1923,7 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
                           {listDensity !== 'compact' && (
                             <div className="flex items-center justify-between gap-2">
                               <div
-                                className="min-w-0 flex-1 truncate text-[12.5px]"
+                                className="min-w-0 flex-1 truncate text-[12px]"
                                 style={{
                                   fontWeight: !t.isRead ? 600 : 400,
                                   color: !t.isRead ? 'var(--text-primary)' : 'var(--text-secondary)'
@@ -1607,15 +1954,20 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
                                 const isInbox = role === 'inbox'
                                 return (
                                   <span
-                                    className="inline-flex max-w-[130px] shrink-0 items-center gap-1 truncate rounded-md border px-1.5 py-0.5 text-[10px] font-medium"
+                                    data-row-folder-pill="true"
+                                    className={`inline-flex max-w-[130px] shrink-0 items-center gap-1 truncate rounded-full border px-2 py-0.5 text-[11px] font-medium leading-none transition-opacity duration-150 ${
+                                      isHovered
+                                        ? 'pointer-events-none opacity-0'
+                                        : 'group-hover:pointer-events-none group-hover:opacity-0'
+                                    }`}
                                     style={{
                                       background: isTrashOrJunk
-                                        ? 'rgba(229, 83, 75, 0.14)'
+                                        ? 'var(--danger-soft, color-mix(in srgb, var(--danger) 14%, transparent))'
                                         : isInbox
                                           ? 'var(--accent-soft)'
                                           : 'var(--bg-elevated)',
                                       borderColor: isTrashOrJunk
-                                        ? 'rgba(229, 83, 75, 0.35)'
+                                        ? 'var(--danger-border, color-mix(in srgb, var(--danger) 35%, transparent))'
                                         : isInbox
                                           ? 'transparent'
                                           : 'var(--border-subtle)',
@@ -1663,49 +2015,58 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
                             </div>
                           )}
 
-                          {/* Subtle AI Signals (max 2 tiny pills per row) */}
+                          {/* Subtle AI Signals (capped to avoid simultaneous pill clutter) */}
                           {listDensity !== 'compact' && (showUrgency || hasPreDraft || showNeedsReply) && (() => {
+                            const maxPills = t.signInCode || listDensity === 'comfortable' ? 1 : 2
                             const pills: React.ReactNode[] = []
-                            if (showUrgency && aiMeta) {
+                            if (showUrgency && aiMeta && pills.length < maxPills) {
                               const isCritical = aiMeta.urgency >= 3
                               pills.push(
                                 <span
                                   key="urgency"
-                                  className="inline-flex items-center gap-1 rounded-full px-1.5 py-0.5 text-[10px] font-medium"
+                                  className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium leading-none"
                                   style={{
                                     background: isCritical
-                                      ? 'rgba(240, 96, 96, 0.14)'
-                                      : 'rgba(245, 184, 65, 0.16)',
-                                    color: isCritical ? 'var(--danger)' : '#d99a1e'
+                                      ? 'var(--danger-soft, color-mix(in srgb, var(--danger) 14%, transparent))'
+                                      : 'var(--warning-soft, color-mix(in srgb, var(--warning, #f5b841) 16%, transparent))',
+                                    color: isCritical ? 'var(--danger)' : 'var(--warning-text, var(--warning, #e5a424))'
                                   }}
                                   title={aiMeta.aiReason || (isCritical ? 'Urgent' : 'Priority')}
                                 >
                                   <span
                                     className="h-1.5 w-1.5 rounded-full"
-                                    style={{ background: isCritical ? 'var(--danger)' : '#e5a424' }}
+                                    style={{ background: isCritical ? 'var(--danger)' : 'var(--warning, #e5a424)' }}
                                   />
                                   {isCritical ? 'Urgent' : 'Priority'}
                                 </span>
                               )
                             }
-                            if (hasPreDraft && pills.length < 2) {
+                            if (hasPreDraft && pills.length < maxPills) {
                               pills.push(
                                 <span
                                   key="draft-ready"
-                                  className="inline-flex items-center gap-1 rounded-full px-1.5 py-0.5 text-[10px] font-medium"
-                                  style={{ background: 'rgba(245, 184, 65, 0.16)', color: '#d99a1e' }}
+                                  className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium leading-none"
+                                  style={{
+                                    background: 'var(--warning-soft, color-mix(in srgb, var(--warning, #f5b841) 16%, transparent))',
+                                    color: 'var(--warning-text, var(--warning, #e5a424))'
+                                  }}
                                   title="AI reply draft ready"
                                 >
-                                  <Sparkles size={9.5} fill="#f5b841" style={{ color: '#e5a424' }} />
+                                  <Sparkles
+                                    size={9.5}
+                                    fill="var(--warning, #f5b841)"
+                                    style={{ color: 'var(--warning, #e5a424)' }}
+                                  />
                                   Draft ready
                                 </span>
                               )
                             }
-                            if (showNeedsReply && pills.length < 2) {
+                            // Omit "Needs reply" when "Draft ready" is already shown (draft ready implies reply needed)
+                            if (showNeedsReply && !hasPreDraft && pills.length < maxPills) {
                               pills.push(
                                 <span
                                   key="needs-reply"
-                                  className="inline-flex items-center gap-1 rounded-full px-1.5 py-0.5 text-[10px] font-medium"
+                                  className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium leading-none"
                                   style={{ background: 'var(--accent-soft)', color: 'var(--accent-text)' }}
                                   title={aiMeta?.aiReason || 'Reply expected'}
                                 >
@@ -1713,6 +2074,7 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
                                 </span>
                               )
                             }
+                            if (pills.length === 0) return null
                             return (
                               <div className="mt-1 flex flex-wrap items-center gap-1">
                                 {pills}
@@ -1724,7 +2086,7 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
                           {listDensity !== 'compact' && t.signInCode && (
                             <button
                               onClick={(e) => void copyCode(e, t.signInCode!)}
-                              className="mt-1.5 inline-flex items-center gap-1.5 rounded-md border px-2 py-0.5 font-mono text-[11.5px] font-semibold transition hover:opacity-90"
+                              className="mt-1.5 inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 font-mono text-[11px] font-semibold transition hover:opacity-90"
                               style={{
                                 background: 'var(--accent-soft)',
                                 borderColor: 'var(--accent)',
@@ -1796,10 +2158,10 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
                           >
                             <Star
                               size={15}
-                              fill={(isBulkHover ? !anySelectedUnstarred : t.isStarred) ? '#f5b841' : 'none'}
+                              fill={(isBulkHover ? !anySelectedUnstarred : t.isStarred) ? 'var(--star, #f5b841)' : 'none'}
                               style={{
                                 color: (isBulkHover ? !anySelectedUnstarred : t.isStarred)
-                                  ? '#f5b841'
+                                  ? 'var(--star, #f5b841)'
                                   : 'var(--text-secondary)'
                               }}
                             />
@@ -1835,14 +2197,12 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
                           </button>
                         </div>
                       </div>
-                    )
-                  })}
-                </div>
-                )}
+                    </div>
+                  )
+                })}
               </div>
-              )
-            })
-          )}
+            )
+          })()}
         </div>
       )}
       </div>

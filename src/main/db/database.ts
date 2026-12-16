@@ -37,6 +37,7 @@ import type {
   SenderProfile,
   Snippet,
   SubscriptionGroup,
+  SyncErrorKind,
   ThreadAIBundle,
   ThreadAIMeta,
   ThreadAISummary,
@@ -427,6 +428,7 @@ export class GlassmailDB {
         last_sync_at INTEGER,
         sync_status TEXT DEFAULT 'idle',
         sync_error TEXT,
+        sync_error_kind TEXT,
         calendar_sync_error TEXT,
         last_calendar_sync_at INTEGER,
         gmail_history_id TEXT
@@ -895,6 +897,11 @@ export class GlassmailDB {
       // Column already exists
     }
     try {
+      this.db.exec(`ALTER TABLE accounts ADD COLUMN sync_error_kind TEXT`)
+    } catch {
+      // Column already exists
+    }
+    try {
       this.db.exec(`ALTER TABLE accounts ADD COLUMN gmail_history_id TEXT`)
     } catch {
       // Column already exists
@@ -996,6 +1003,15 @@ export class GlassmailDB {
     try {
       this.db.exec(
         `CREATE INDEX IF NOT EXISTS idx_messages_thread_draft_sent_date ON messages(thread_id, is_draft, is_sent, date DESC)`
+      )
+      this.db.exec(
+        `CREATE INDEX IF NOT EXISTS idx_messages_thread_draft_date_cover ON messages(thread_id, is_draft, date DESC, is_sent, folder_role)`
+      )
+      this.db.exec(
+        `CREATE INDEX IF NOT EXISTS idx_messages_thread_sent_date ON messages(thread_id, is_sent, date DESC)`
+      )
+      this.db.exec(
+        `CREATE INDEX IF NOT EXISTS idx_messages_draft_sent_thread ON messages(thread_id, is_draft, is_sent) WHERE is_draft = 1 OR is_sent = 1`
       )
       this.db.exec(`CREATE INDEX IF NOT EXISTS idx_messages_account_remote ON messages(account_id, remote_id)`)
       this.db.exec(
@@ -1491,8 +1507,8 @@ export class GlassmailDB {
           imap_host, imap_port, imap_secure, smtp_host, smtp_port, smtp_secure,
           smtp_separate_auth, smtp_username, caldav_url, caldav_username, ics_feed_url,
           google_calendar_ids_json,
-          outlook_focused_mode, calendar_enabled, last_sync_at, sync_status, sync_error
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          outlook_focused_mode, calendar_enabled, last_sync_at, sync_status, sync_error, sync_error_kind
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
           name = excluded.name,
           color = excluded.color,
@@ -1515,7 +1531,8 @@ export class GlassmailDB {
           calendar_enabled = excluded.calendar_enabled,
           last_sync_at = excluded.last_sync_at,
           sync_status = excluded.sync_status,
-          sync_error = excluded.sync_error
+          sync_error = excluded.sync_error,
+          sync_error_kind = excluded.sync_error_kind
       `)
       .run(
         a.id,
@@ -1543,7 +1560,8 @@ export class GlassmailDB {
         a.calendarEnabled === false ? 0 : 1,
         a.lastSyncAt ?? null,
         a.syncStatus ?? 'idle',
-        a.syncError ?? null
+        a.syncError ?? null,
+        a.syncErrorKind ?? null
       )
   }
 
@@ -1552,24 +1570,26 @@ export class GlassmailDB {
     status: Account['syncStatus'],
     error?: string,
     backoffUntil?: number | null,
-    consecutiveErrors?: number
+    consecutiveErrors?: number,
+    errorKind?: SyncErrorKind | null
   ): void {
     if (status === 'idle') {
       this.db
         .prepare(
-          'UPDATE accounts SET sync_status = ?, sync_error = NULL, sync_backoff_until = NULL, sync_consecutive_errors = 0, last_sync_at = ? WHERE id = ?'
+          'UPDATE accounts SET sync_status = ?, sync_error = NULL, sync_error_kind = NULL, sync_backoff_until = NULL, sync_consecutive_errors = 0, last_sync_at = ? WHERE id = ?'
         )
         .run(status, Date.now(), id)
     } else if (status === 'error') {
+      const resolvedKind = errorKind !== undefined ? errorKind : error ? 'other' : null
       this.db
         .prepare(
-          'UPDATE accounts SET sync_status = ?, sync_error = ?, sync_backoff_until = ?, sync_consecutive_errors = ? WHERE id = ?'
+          'UPDATE accounts SET sync_status = ?, sync_error = ?, sync_error_kind = ?, sync_backoff_until = ?, sync_consecutive_errors = ? WHERE id = ?'
         )
-        .run(status, error ?? null, backoffUntil ?? null, consecutiveErrors ?? 1, id)
+        .run(status, error ?? null, resolvedKind, backoffUntil ?? null, consecutiveErrors ?? 1, id)
     } else {
       this.db
-        .prepare('UPDATE accounts SET sync_status = ?, sync_error = ? WHERE id = ?')
-        .run(status, error ?? null, id)
+        .prepare('UPDATE accounts SET sync_status = ?, sync_error = ?, sync_error_kind = ? WHERE id = ?')
+        .run(status, error ?? null, error ? (errorKind ?? 'other') : null, id)
     }
   }
 
@@ -1682,6 +1702,13 @@ export class GlassmailDB {
       lastSyncAt: r.last_sync_at ? Number(r.last_sync_at) : undefined,
       syncStatus: (r.sync_status as Account['syncStatus']) || 'idle',
       syncError: r.sync_error ? String(r.sync_error) : undefined,
+      syncErrorKind:
+        r.sync_error_kind === 'auth' ||
+        r.sync_error_kind === 'network' ||
+        r.sync_error_kind === 'rate_limit' ||
+        r.sync_error_kind === 'other'
+          ? r.sync_error_kind
+          : undefined,
       calendarSyncError: r.calendar_sync_error ? String(r.calendar_sync_error) : undefined,
       lastCalendarSyncAt: r.last_calendar_sync_at ? Number(r.last_calendar_sync_at) : undefined,
       syncBackoffUntil: r.sync_backoff_until ? Number(r.sync_backoff_until) : undefined,
@@ -2912,16 +2939,35 @@ export class GlassmailDB {
 
     if (isSentView) {
       const sql = `
+        WITH ranked AS (
+          SELECT
+            t.id AS thread_id,
+            COALESCE(
+              (
+                SELECT m2.date
+                FROM messages m2
+                WHERE m2.thread_id = t.id AND m2.is_sent = 1
+                ORDER BY m2.date DESC
+                LIMIT 1
+              ),
+              t.last_message_at
+            ) AS sent_date
+          FROM threads t
+          ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
+          ORDER BY sent_date DESC
+          LIMIT ? OFFSET ?
+        )
         SELECT
           t.*,
           a.color AS account_color,
           a.icon AS account_icon,
           a.email AS account_email,
           COALESCE(sm.snippet, t.snippet) AS sent_snippet,
-          COALESCE(sm.date, t.last_message_at) AS sent_date,
+          r.sent_date,
           sm.to_json AS sent_to_json,
           sm.from_json AS sent_from_json
-        FROM threads t
+        FROM ranked r
+        JOIN threads t ON t.id = r.thread_id
         JOIN accounts a ON a.id = t.account_id
         LEFT JOIN messages sm ON sm.id = (
           SELECT m2.id
@@ -2930,9 +2976,7 @@ export class GlassmailDB {
           ORDER BY m2.date DESC
           LIMIT 1
         )
-        ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
-        ORDER BY COALESCE(sm.date, t.last_message_at) DESC
-        LIMIT ? OFFSET ?
+        ORDER BY r.sent_date DESC
       `
       params.push(opts.limit ?? 200, opts.offset ?? 0)
       const rows = this.db.prepare(sql).all(...params) as Record<string, unknown>[]
@@ -2955,16 +2999,35 @@ export class GlassmailDB {
 
     if (isDraftsView) {
       const sql = `
+        WITH ranked AS (
+          SELECT
+            t.id AS thread_id,
+            COALESCE(
+              (
+                SELECT m2.date
+                FROM messages m2
+                WHERE m2.thread_id = t.id AND m2.is_draft = 1
+                ORDER BY m2.date DESC
+                LIMIT 1
+              ),
+              t.last_message_at
+            ) AS draft_date
+          FROM threads t
+          ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
+          ORDER BY draft_date DESC
+          LIMIT ? OFFSET ?
+        )
         SELECT
           t.*,
           a.color AS account_color,
           a.icon AS account_icon,
           a.email AS account_email,
           COALESCE(dm.snippet, t.snippet) AS draft_snippet,
-          COALESCE(dm.date, t.last_message_at) AS draft_date,
+          r.draft_date,
           dm.to_json AS draft_to_json,
           dm.from_json AS draft_from_json
-        FROM threads t
+        FROM ranked r
+        JOIN threads t ON t.id = r.thread_id
         JOIN accounts a ON a.id = t.account_id
         LEFT JOIN messages dm ON dm.id = (
           SELECT m2.id
@@ -2973,9 +3036,7 @@ export class GlassmailDB {
           ORDER BY m2.date DESC
           LIMIT 1
         )
-        ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
-        ORDER BY COALESCE(dm.date, t.last_message_at) DESC
-        LIMIT ? OFFSET ?
+        ORDER BY r.draft_date DESC
       `
       params.push(opts.limit ?? 200, opts.offset ?? 0)
       const rows = this.db.prepare(sql).all(...params) as Record<string, unknown>[]
@@ -3003,33 +3064,57 @@ export class GlassmailDB {
         !opts.folderName && !['trash', 'junk'].includes(opts.mailbox)
           ? "AND m2.folder_role NOT IN ('trash', 'junk')"
           : ''
+      // Stage 1 ranks candidate threads using the covering index on messages(thread_id, is_draft, date DESC, is_sent, folder_role)
+      // without touching message body pages or joining accounts/drafts until after LIMIT.
       const sql = `
+        WITH ranked AS (
+          SELECT
+            t.id AS thread_id,
+            COALESCE(
+              (
+                SELECT m2.date
+                FROM messages m2
+                WHERE m2.thread_id = t.id
+                  AND m2.is_draft = 0
+                  AND (
+                    m2.is_sent = 0
+                    OR m2.folder_role = 'inbox'
+                  )
+                  ${skipBinned}
+                ORDER BY m2.date DESC
+                LIMIT 1
+              ),
+              t.last_message_at
+            ) AS received_date
+          FROM threads t
+          ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
+          ORDER BY received_date DESC
+          LIMIT ? OFFSET ?
+        )
         SELECT
           t.*,
           a.color AS account_color,
           a.icon AS account_icon,
           a.email AS account_email,
-          rm.from_json AS latest_external_from_json,
-          COALESCE(rm.date, t.last_message_at) AS received_date,
+          (
+            SELECT m2.from_json
+            FROM messages m2
+            WHERE m2.thread_id = t.id
+              AND m2.is_draft = 0
+              AND (
+                m2.is_sent = 0
+                OR m2.folder_role = 'inbox'
+              )
+              ${skipBinned}
+            ORDER BY m2.date DESC
+            LIMIT 1
+          ) AS latest_external_from_json,
+          r.received_date,
           EXISTS (SELECT 1 FROM messages md WHERE md.thread_id = t.id AND md.is_draft = 1) AS has_draft
-        FROM threads t
+        FROM ranked r
+        JOIN threads t ON t.id = r.thread_id
         JOIN accounts a ON a.id = t.account_id
-        LEFT JOIN messages rm ON rm.id = (
-          SELECT m2.id
-          FROM messages m2
-          WHERE m2.thread_id = t.id
-            AND m2.is_draft = 0
-            AND (
-              m2.is_sent = 0
-              OR m2.folder_role = 'inbox'
-            )
-            ${skipBinned}
-          ORDER BY m2.date DESC
-          LIMIT 1
-        )
-        ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
-        ORDER BY COALESCE(rm.date, t.last_message_at) DESC
-        LIMIT ? OFFSET ?
+        ORDER BY r.received_date DESC
       `
       params.push(opts.limit ?? 200, opts.offset ?? 0)
       const rows = this.db.prepare(sql).all(...params) as Record<string, unknown>[]
@@ -3043,6 +3128,13 @@ export class GlassmailDB {
     }
 
     const sql = `
+      WITH ranked AS (
+        SELECT t.id AS thread_id, t.last_message_at
+        FROM threads t
+        ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
+        ORDER BY t.last_message_at DESC
+        LIMIT ? OFFSET ?
+      )
       SELECT
         t.*,
         a.color AS account_color,
@@ -3056,11 +3148,10 @@ export class GlassmailDB {
           LIMIT 1
         ) AS latest_external_from_json,
         EXISTS (SELECT 1 FROM messages md WHERE md.thread_id = t.id AND md.is_draft = 1) AS has_draft
-      FROM threads t
+      FROM ranked r
+      JOIN threads t ON t.id = r.thread_id
       JOIN accounts a ON a.id = t.account_id
-      ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
-      ORDER BY t.last_message_at DESC
-      LIMIT ? OFFSET ?
+      ORDER BY r.last_message_at DESC
     `
     params.push(opts.limit ?? 200, opts.offset ?? 0)
     const rows = this.db.prepare(sql).all(...params) as Record<string, unknown>[]
@@ -3873,35 +3964,75 @@ export class GlassmailDB {
   }
 
   getMailboxCounts(accountIds?: string[]): Record<string, number> {
-    const accFilter = accountIds && accountIds.length > 0 ? `AND account_id IN (${accountIds.map(() => '?').join(',')})` : ''
-    const params = accountIds && accountIds.length > 0 ? accountIds : []
+    const hasAccounts = Boolean(accountIds && accountIds.length > 0)
+    const placeholders = hasAccounts ? accountIds!.map(() => '?').join(',') : ''
+    const accParams = hasAccounts ? accountIds! : []
+    const msgAccFilter = hasAccounts ? `AND account_id IN (${placeholders})` : ''
+    const schedAccFilter = hasAccounts ? `AND account_id IN (${placeholders})` : ''
+    const threadWhere = hasAccounts ? `WHERE t.account_id IN (${placeholders})` : ''
     const now = Date.now()
 
-    const countQuery = (sql: string, extra: (string | number)[] = []) =>
-      Number((this.db.prepare(sql).get(...extra, ...params) as { c: number }).c)
+    const sql = `
+      WITH msg_flags AS (
+        SELECT
+          thread_id,
+          MAX(is_draft) AS has_draft,
+          MAX(is_sent) AS has_sent
+        FROM messages
+        WHERE (is_draft = 1 OR is_sent = 1) ${msgAccFilter}
+        GROUP BY thread_id
+      )
+      SELECT
+        COALESCE(SUM(CASE WHEN t.folder_role = 'inbox' AND t.is_read = 0 AND (t.snoozed_until IS NULL OR t.snoozed_until <= ?) THEN 1 ELSE 0 END), 0) AS inbox,
+        COALESCE(SUM(CASE WHEN t.folder_role = 'inbox' AND (t.snoozed_until IS NULL OR t.snoozed_until <= ?) THEN 1 ELSE 0 END), 0) AS inbox_total,
+        COALESCE(SUM(CASE WHEN t.folder_role = 'inbox' AND t.category = 'people' AND t.is_read = 0 AND (t.snoozed_until IS NULL OR t.snoozed_until <= ?) THEN 1 ELSE 0 END), 0) AS people,
+        COALESCE(SUM(CASE WHEN t.folder_role = 'inbox' AND t.category = 'updates' AND t.is_read = 0 AND (t.snoozed_until IS NULL OR t.snoozed_until <= ?) THEN 1 ELSE 0 END), 0) AS updates,
+        COALESCE(SUM(CASE WHEN t.is_starred = 1 AND t.folder_role NOT IN ('trash', 'junk') THEN 1 ELSE 0 END), 0) AS starred,
+        COALESCE(SUM(CASE WHEN t.is_starred = 1 AND t.is_read = 0 AND t.folder_role NOT IN ('trash', 'junk') THEN 1 ELSE 0 END), 0) AS starred_unread,
+        COALESCE(SUM(CASE WHEN t.snoozed_until IS NOT NULL AND t.snoozed_until > ? THEN 1 ELSE 0 END), 0) AS snoozed,
+        COALESCE(SUM(CASE WHEN t.snoozed_until IS NOT NULL AND t.snoozed_until > ? AND t.is_read = 0 THEN 1 ELSE 0 END), 0) AS snoozed_unread,
+        COALESCE(SUM(CASE WHEN t.waiting_since IS NOT NULL AND t.folder_role NOT IN ('drafts', 'trash', 'junk') THEN 1 ELSE 0 END), 0) AS waiting,
+        COALESCE(SUM(CASE WHEN t.waiting_since IS NOT NULL AND t.folder_role NOT IN ('drafts', 'trash', 'junk') AND t.is_read = 0 THEN 1 ELSE 0 END), 0) AS waiting_unread,
+        COALESCE(SUM(CASE WHEN t.folder_role NOT IN ('trash', 'junk') AND (t.folder_role = 'drafts' OR COALESCE(mf.has_draft, 0) = 1) THEN 1 ELSE 0 END), 0) AS drafts,
+        COALESCE(SUM(CASE WHEN t.folder_role NOT IN ('trash', 'junk') AND (t.folder_role = 'sent' OR COALESCE(mf.has_sent, 0) = 1) THEN 1 ELSE 0 END), 0) AS sent,
+        COALESCE(SUM(CASE WHEN t.folder_role = 'archive' THEN 1 ELSE 0 END), 0) AS archive,
+        COALESCE(SUM(CASE WHEN t.folder_role = 'archive' AND t.is_read = 0 THEN 1 ELSE 0 END), 0) AS archive_unread,
+        COALESCE(SUM(CASE WHEN t.folder_role = 'junk' THEN 1 ELSE 0 END), 0) AS junk,
+        COALESCE(SUM(CASE WHEN t.folder_role = 'junk' AND t.is_read = 0 THEN 1 ELSE 0 END), 0) AS junk_unread,
+        COALESCE(SUM(CASE WHEN t.folder_role = 'trash' THEN 1 ELSE 0 END), 0) AS trash,
+        COALESCE(SUM(CASE WHEN t.folder_role = 'trash' AND t.is_read = 0 THEN 1 ELSE 0 END), 0) AS trash_unread,
+        (SELECT COUNT(*) FROM scheduled_emails WHERE status = 'pending' ${schedAccFilter}) AS scheduled
+      FROM threads t
+      LEFT JOIN msg_flags mf ON mf.thread_id = t.id
+      ${threadWhere}
+    `
+
+    const row = this.db
+      .prepare(sql)
+      .get(...accParams, now, now, now, now, now, now, ...accParams, ...accParams) as Record<string, unknown>
 
     return {
-      inbox: countQuery(`SELECT COUNT(*) AS c FROM threads WHERE folder_role = 'inbox' AND is_read = 0 AND (snoozed_until IS NULL OR snoozed_until <= ?) ${accFilter}`, [now]),
-      inboxTotal: countQuery(`SELECT COUNT(*) AS c FROM threads WHERE folder_role = 'inbox' AND (snoozed_until IS NULL OR snoozed_until <= ?) ${accFilter}`, [now]),
-      people: countQuery(`SELECT COUNT(*) AS c FROM threads WHERE folder_role = 'inbox' AND category = 'people' AND is_read = 0 AND (snoozed_until IS NULL OR snoozed_until <= ?) ${accFilter}`, [now]),
-      updates: countQuery(`SELECT COUNT(*) AS c FROM threads WHERE folder_role = 'inbox' AND category = 'updates' AND is_read = 0 AND (snoozed_until IS NULL OR snoozed_until <= ?) ${accFilter}`, [now]),
-      starred: countQuery(`SELECT COUNT(*) AS c FROM threads WHERE is_starred = 1 AND folder_role NOT IN ('trash', 'junk') ${accFilter}`),
-      starredUnread: countQuery(`SELECT COUNT(*) AS c FROM threads WHERE is_starred = 1 AND is_read = 0 AND folder_role NOT IN ('trash', 'junk') ${accFilter}`),
-      snoozed: countQuery(`SELECT COUNT(*) AS c FROM threads WHERE snoozed_until IS NOT NULL AND snoozed_until > ? ${accFilter}`, [now]),
-      snoozedUnread: countQuery(`SELECT COUNT(*) AS c FROM threads WHERE snoozed_until IS NOT NULL AND snoozed_until > ? AND is_read = 0 ${accFilter}`, [now]),
-      waiting: countQuery(`SELECT COUNT(*) AS c FROM threads WHERE waiting_since IS NOT NULL AND folder_role NOT IN ('drafts', 'trash', 'junk') ${accFilter}`),
-      waitingUnread: countQuery(`SELECT COUNT(*) AS c FROM threads WHERE waiting_since IS NOT NULL AND folder_role NOT IN ('drafts', 'trash', 'junk') AND is_read = 0 ${accFilter}`),
-      drafts: countQuery(`SELECT COUNT(*) AS c FROM threads WHERE (folder_role = 'drafts' OR EXISTS (SELECT 1 FROM messages m WHERE m.thread_id = threads.id AND m.is_draft = 1)) AND folder_role NOT IN ('trash', 'junk') ${accFilter}`),
+      inbox: Number(row.inbox || 0),
+      inboxTotal: Number(row.inbox_total || 0),
+      people: Number(row.people || 0),
+      updates: Number(row.updates || 0),
+      starred: Number(row.starred || 0),
+      starredUnread: Number(row.starred_unread || 0),
+      snoozed: Number(row.snoozed || 0),
+      snoozedUnread: Number(row.snoozed_unread || 0),
+      waiting: Number(row.waiting || 0),
+      waitingUnread: Number(row.waiting_unread || 0),
+      drafts: Number(row.drafts || 0),
       draftsUnread: 0,
-      sent: countQuery(`SELECT COUNT(*) AS c FROM threads WHERE (folder_role = 'sent' OR EXISTS (SELECT 1 FROM messages m WHERE m.thread_id = threads.id AND m.is_sent = 1)) AND folder_role NOT IN ('trash', 'junk') ${accFilter}`),
+      sent: Number(row.sent || 0),
       sentUnread: 0,
-      archive: countQuery(`SELECT COUNT(*) AS c FROM threads WHERE folder_role = 'archive' ${accFilter}`),
-      archiveUnread: countQuery(`SELECT COUNT(*) AS c FROM threads WHERE folder_role = 'archive' AND is_read = 0 ${accFilter}`),
-      junk: countQuery(`SELECT COUNT(*) AS c FROM threads WHERE folder_role = 'junk' ${accFilter}`),
-      junkUnread: countQuery(`SELECT COUNT(*) AS c FROM threads WHERE folder_role = 'junk' AND is_read = 0 ${accFilter}`),
-      trash: countQuery(`SELECT COUNT(*) AS c FROM threads WHERE folder_role = 'trash' ${accFilter}`),
-      trashUnread: countQuery(`SELECT COUNT(*) AS c FROM threads WHERE folder_role = 'trash' AND is_read = 0 ${accFilter}`),
-      scheduled: countQuery(`SELECT COUNT(*) AS c FROM scheduled_emails WHERE status = 'pending' ${accFilter}`)
+      archive: Number(row.archive || 0),
+      archiveUnread: Number(row.archive_unread || 0),
+      junk: Number(row.junk || 0),
+      junkUnread: Number(row.junk_unread || 0),
+      trash: Number(row.trash || 0),
+      trashUnread: Number(row.trash_unread || 0),
+      scheduled: Number(row.scheduled || 0)
     }
   }
 

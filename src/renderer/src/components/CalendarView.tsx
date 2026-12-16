@@ -20,7 +20,7 @@ import {
   Video,
   X
 } from 'lucide-react'
-import { useAppStore } from '../store/useAppStore'
+import { normalizeDataUpdateTopics, useAppStore } from '../store/useAppStore'
 import { usePaneZoom } from '../hooks/usePaneZoom'
 import { AccountBadge } from './AccountIcon'
 import { ContextMenu, type ContextMenuItem, type ContextMenuState } from './ContextMenu'
@@ -264,8 +264,11 @@ export const CalendarView: React.FC = () => {
   }, [loadEvents])
 
   useEffect(() => {
-    const unsub = window.glassmail.onDataUpdated(() => {
-      void loadEvents()
+    const unsub = window.glassmail.onDataUpdated((payload) => {
+      const topics = normalizeDataUpdateTopics(payload)
+      if (topics === 'all' || topics.has('calendar') || topics.has('accounts')) {
+        void loadEvents()
+      }
     })
     return unsub
   }, [loadEvents])
@@ -1308,8 +1311,8 @@ export const CalendarView: React.FC = () => {
                                 <span
                                   className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-semibold tabular-nums"
                                   style={{
-                                    background: 'rgba(245, 184, 65, 0.16)',
-                                    color: '#e5a424'
+                                    background: 'var(--warning-soft)',
+                                    color: 'var(--warning)'
                                   }}
                                   title={
                                     bucket.conflicts.crossAccountPairCount > 0
@@ -1450,8 +1453,8 @@ export const CalendarView: React.FC = () => {
                                 <span
                                   className="inline-flex items-center gap-0.5 rounded-full px-1 py-0.5 text-[9.5px] font-semibold tabular-nums"
                                   style={{
-                                    background: 'rgba(245, 184, 65, 0.16)',
-                                    color: '#e5a424'
+                                    background: 'var(--warning-soft)',
+                                    color: 'var(--warning)'
                                   }}
                                   title={`${bucket.conflicts.conflictPairCount} scheduling conflict${bucket.conflicts.conflictPairCount === 1 ? '' : 's'}`}
                                 >
@@ -1611,8 +1614,8 @@ export const CalendarView: React.FC = () => {
                             <span
                               className="inline-flex items-center gap-1 rounded-full px-1.5 py-0.5 text-[10px] font-semibold tabular-nums"
                               style={{
-                                background: 'rgba(245, 184, 65, 0.16)',
-                                color: '#e5a424'
+                                background: 'var(--warning-soft)',
+                                color: 'var(--warning)'
                               }}
                               title={
                                 bucket.conflicts.crossAccountPairCount > 0
@@ -1882,7 +1885,7 @@ export const CalendarView: React.FC = () => {
                                         <AlertTriangle
                                           size={10}
                                           className="shrink-0"
-                                          style={{ color: '#e5a424' }}
+                                          style={{ color: 'var(--warning)' }}
                                           aria-label="Scheduling conflict"
                                         />
                                       )}
@@ -1910,7 +1913,7 @@ export const CalendarView: React.FC = () => {
                                         {hasConflict && (
                                           <AlertTriangle
                                             size={11}
-                                            style={{ color: '#e5a424' }}
+                                            style={{ color: 'var(--warning)' }}
                                             aria-label="Scheduling conflict"
                                           />
                                         )}

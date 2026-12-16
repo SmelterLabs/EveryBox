@@ -33,7 +33,11 @@ Open the **Calendar** tab and click **Import / Export**:
 ## Multi-Account Focus & Workspaces
 - Use the sidebar account toggles to view **All accounts**, solo a single account, or select any subset.
 - Both **Mail** and **Combined Calendar** obey the active account selection.
-- Switch saved **Workspaces** with `Ctrl+1`, `Ctrl+2`, `Ctrl+3`.
+- Switch saved **Workspaces** from the top bar switcher or with `Ctrl+1`, `Ctrl+2`, `Ctrl+3`.
+
+## Themes, Color Palettes & Experience Shells
+- **5 Curated Color Palettes:** Open **Settings › Appearance** to pick from **Dark**, **Black (OLED)**, **Graphite**, **Light**, and **Paper** using visual mini-preview swatches.
+- **3 Experience Shells:** Open **Settings › Themes** to switch between **EveryBox** (default 3-pane calm workspace), **Outlook Classic** (Office ribbon, Favorites & folder tree, right reading pane, bottom status bar), and **Gmail** (floating Compose pill, category tabs, full-width or resizable split-pane reading). All three shells share your accounts, AI Draft cards, Autopilot, Combined Calendar, and `Ctrl+scroll` pane zoom.
 
 ## Reading & Composing Email
 - **Clean incoming rendering:** Emails render at crisp native 100% scale inside a sandboxed reader. In dark themes, heavily designed newsletters automatically display on a clean light paper card so colors and logos stay legible, and any message can be switched between light and dark canvas with the per-message toggle button.

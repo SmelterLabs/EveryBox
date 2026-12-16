@@ -33,7 +33,8 @@ import {
   Tag,
   Trash2,
   Users,
-  X
+  X,
+  Zap
 } from 'lucide-react'
 import { useAppStore } from '../../store/useAppStore'
 import { groupThreadsByDate } from '../../utils/dateGroups'
@@ -41,18 +42,32 @@ import { EmailHtmlBody } from '../EmailHtmlBody'
 import { plainTextToSafeHtml } from '../../utils/sanitizeHtml'
 import { AttachmentBar } from '../AttachmentBar'
 import { CalendarView } from '../CalendarView'
+import { ErrorBoundary } from '../ErrorBoundary'
 import { TriageView } from '../TriageView'
 import { SubscriptionsView } from '../SubscriptionsView'
+import { AutopilotView } from '../AutopilotView'
 import { AssistantView } from '../AssistantView'
+import { EmptyAccountsWelcome } from '../EmptyAccountsWelcome'
 import { DemoModeBanner } from '../DemoModeBanner'
 import { RunningVersionBadge, UpdateAvailableButton, UpdateProgressBanner } from '../UpdateControls'
-import { AISetupCard } from '../AISetupCard'
+import { AISetupCard, isRendererAIUnconfigured } from '../AISetupCard'
+import { AIDraftCard, buildAIDraftSendPayload } from '../AIDraftCard'
+import { AccountBadge } from '../AccountIcon'
 import { buildReplyComposerState } from '../../utils/replyHelper'
 import { buildFolderTree, renderFolderIcon, type FolderTreeNode } from '../../utils/folderTree'
 import { useInstantRowHover } from '../../hooks/useInstantRowHover'
+import { usePaneZoom } from '../../hooks/usePaneZoom'
 import { resolveRowActionTargets } from '../../utils/threadSelection'
 import appIcon from '../../assets/icon.png'
-import type { Folder, InboxCategory, MailboxId, Message, ThreadAISummary } from '../../../../shared/types'
+import type {
+  Folder,
+  InboxCategory,
+  MailboxId,
+  Message,
+  ThreadAISummary,
+  ThreadDetail,
+  ThreadPreDraft
+} from '../../../../shared/types'
 
 const THREAD_DND_MIME = 'application/x-everybox-threads'
 
@@ -126,22 +141,47 @@ export const GmailShell: React.FC<{
     toggleReadThread,
     setReadThreads,
     triggerSync,
+    refreshAll,
     refreshTodayEvents,
-    showToast
+    saveSettings,
+    showToast,
+    preDrafts,
+    voiceProfiles,
+    pendingDraftThreadId,
+    clearPendingDraft,
+    dismissPreDraft,
+    queueSendWithUndo
   } = useAppStore()
+
+  const { ref: sidebarZoomRef, zoom: sidebarZoom, zoomBadge: sidebarZoomBadge } = usePaneZoom<HTMLElement>('sidebar')
+  const { ref: listZoomRef, zoom: listZoom, zoomBadge: listZoomBadge } = usePaneZoom<HTMLElement>('list')
+  const { ref: readerZoomRef, zoom: readerZoom, zoomBadge: readerZoomBadge } = usePaneZoom<HTMLDivElement>('reader')
 
   const isDark = ['dark', 'black', 'graphite'].includes(settings?.theme || 'dark')
   const showDateGroups = settings?.showDateGroups !== false
   const [showMoreNav, setShowMoreNav] = useState(false)
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({})
   const [splitPane, setSplitPane] = useState<boolean>(() => localStorage.getItem('everybox:gmail:splitPane') === '1')
+  const [listPaneWidth, setListPaneWidth] = useState<number>(() => {
+    const saved = Number(localStorage.getItem('everybox:gmail:listWidth'))
+    return Number.isFinite(saved) && saved >= 260 && saved <= 860 ? saved : 440
+  })
   const [summary, setSummary] = useState<ThreadAISummary | null>(null)
   const [loadingSummary, setLoadingSummary] = useState(false)
+  const [draftingThreadId, setDraftingThreadId] = useState<string | null>(null)
+  const [draftStreamingText, setDraftStreamingText] = useState('')
+  const [draftError, setDraftError] = useState<{ message: string; retryable?: boolean } | null>(null)
+  const [draftUnconfigured, setDraftUnconfigured] = useState(false)
+  const [localPreDraft, setLocalPreDraft] = useState<ThreadPreDraft | null>(null)
+  const [editablePreDraftBody, setEditablePreDraftBody] = useState('')
+  const [selectedVoiceId, setSelectedVoiceId] = useState<string | undefined>(undefined)
   const [showSnoozeMenu, setShowSnoozeMenu] = useState(false)
   const [expandedMsgIds, setExpandedMsgIds] = useState<Record<string, boolean>>({})
 
   const scrollContainerRef = useRef<HTMLDivElement | null>(null)
   const latestMsgRef = useRef<HTMLElement | null>(null)
+  const draftCardRef = useRef<HTMLDivElement | null>(null)
+  const activeDraftRequestIdRef = useRef<string | null>(null)
   const initializedThreadIdRef = useRef<string | null>(null)
 
   const groupedThreads = useMemo<[string, typeof threads][]>(() => {
@@ -168,11 +208,146 @@ export const GmailShell: React.FC<{
     getRowHoverProps
   } = useInstantRowHover(hoverLayoutKey)
 
+  const loadingDraft = Boolean(selectedThread && draftingThreadId === selectedThread.id)
+  const activePreDraft =
+    localPreDraft && localPreDraft.threadId === selectedThread?.id && localPreDraft.status !== 'dismissed'
+      ? localPreDraft
+      : preDrafts.find((p) => p.threadId === selectedThread?.id && p.status !== 'dismissed') || null
+
+  useEffect(() => {
+    setEditablePreDraftBody(activePreDraft?.body || '')
+  }, [activePreDraft?.threadId, activePreDraft?.body])
+
   useEffect(() => {
     setSummary(null)
     setLoadingSummary(false)
+    setLocalPreDraft(null)
+    setDraftStreamingText('')
+    setDraftError(null)
+    setDraftUnconfigured(false)
+    activeDraftRequestIdRef.current = null
     setShowSnoozeMenu(false)
   }, [selectedThread?.id])
+
+  useEffect(() => {
+    const unsubscribe = window.glassmail?.onAIStream?.((ev) => {
+      if (ev.kind !== 'draft' || ev.requestId !== activeDraftRequestIdRef.current) return
+      if (ev.done) return
+      setDraftStreamingText(ev.accumulated)
+    })
+    return () => {
+      if (typeof unsubscribe === 'function') unsubscribe()
+    }
+  }, [])
+
+  const generateAIDraft = async (voiceProfileId?: string) => {
+    if (!selectedThread) return
+    setDraftError(null)
+    setDraftStreamingText('')
+    if (isRendererAIUnconfigured(settings?.ai)) {
+      setDraftUnconfigured(true)
+      return
+    }
+    setDraftUnconfigured(false)
+    const threadId = selectedThread.id
+    const requestId = `draft-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+    activeDraftRequestIdRef.current = requestId
+    setDraftingThreadId(threadId)
+    try {
+      const res = await window.glassmail.generatePreDraft({
+        threadId,
+        accountId: selectedThread.accountId,
+        voiceProfileId: voiceProfileId ?? selectedVoiceId,
+        requestId
+      })
+      if (activeDraftRequestIdRef.current !== requestId) return
+      if (res.unconfigured) {
+        setDraftUnconfigured(true)
+      } else if (res.ok && res.preDraft) {
+        setLocalPreDraft(res.preDraft)
+        await refreshAll()
+      } else {
+        setDraftError({
+          message: res.error || 'Could not generate AI draft',
+          retryable: res.retryable
+        })
+      }
+    } catch (err) {
+      if (activeDraftRequestIdRef.current !== requestId) return
+      setDraftError({
+        message: err instanceof Error ? err.message : 'Could not generate AI draft',
+        retryable: true
+      })
+    } finally {
+      if (activeDraftRequestIdRef.current === requestId) {
+        activeDraftRequestIdRef.current = null
+      }
+      setDraftStreamingText('')
+      setDraftingThreadId((cur) => (cur === threadId ? null : cur))
+    }
+  }
+
+  useEffect(() => {
+    if (!selectedThread || pendingDraftThreadId !== selectedThread.id) return
+    clearPendingDraft()
+    void generateAIDraft()
+  }, [selectedThread?.id, pendingDraftThreadId])
+
+  useEffect(() => {
+    if (loadingDraft) draftCardRef.current?.scrollIntoView({ block: 'nearest', behavior: 'auto' })
+  }, [selectedThread?.id, loadingDraft])
+
+  const openDraftInComposer = (detail: ThreadDetail, msg: Message) => {
+    openComposer({
+      mode: detail.messages.length > 1 ? 'reply' : 'new',
+      accountId: detail.accountId,
+      to: msg.to.map((p) => p.email).filter(Boolean).join(', '),
+      cc: msg.cc.map((p) => p.email).filter(Boolean).join(', '),
+      bcc: msg.bcc.map((p) => p.email).filter(Boolean).join(', '),
+      subject: msg.subject || detail.subject,
+      body: msg.bodyText || '',
+      bodyHtml: msg.bodyHtml || undefined,
+      replyToThreadId: detail.messages.length > 1 ? detail.id : undefined,
+      draftThreadId: detail.messages.length === 1 ? detail.id : undefined,
+      draftRemoteId: msg.remoteId,
+      attachments: msg.attachments
+        .filter((a) => !a.isInline)
+        .map((a) => ({
+          id: a.id,
+          filename: a.filename,
+          mimeType: a.mimeType,
+          size: a.size,
+          localPath: a.localPath,
+          remoteMessageId: msg.remoteId,
+          remoteAttachmentId: a.remoteAttachmentId
+        }))
+    })
+  }
+
+  const startSplitResize = (e: React.MouseEvent) => {
+    e.preventDefault()
+    const startX = e.clientX
+    const startWidth = listPaneWidth
+    const prevCursor = document.body.style.cursor
+    const prevSelect = document.body.style.userSelect
+    document.body.style.cursor = 'col-resize'
+    document.body.style.userSelect = 'none'
+
+    const onMove = (ev: MouseEvent) => {
+      const dynamicMax = Math.min(860, Math.max(260, window.innerWidth - 420))
+      const next = Math.min(dynamicMax, Math.max(260, startWidth + (ev.clientX - startX)))
+      setListPaneWidth(next)
+      localStorage.setItem('everybox:gmail:listWidth', String(next))
+    }
+    const onUp = () => {
+      document.body.style.cursor = prevCursor
+      document.body.style.userSelect = prevSelect
+      window.removeEventListener('mousemove', onMove)
+      window.removeEventListener('mouseup', onUp)
+    }
+    window.addEventListener('mousemove', onMove)
+    window.addEventListener('mouseup', onUp)
+  }
 
   useEffect(() => {
     if (!selectedThread) {
@@ -407,7 +582,7 @@ export const GmailShell: React.FC<{
               folderId: folder.id
             })
           }}
-          className="flex h-8 w-full items-center justify-between rounded-r-full pr-3.5 text-[13px] transition hover:bg-black/5"
+          className="flex h-8 w-full items-center justify-between rounded-r-full pr-3.5 text-[13px] transition hover:bg-[var(--bg-hover)]"
           style={{
             paddingLeft: `${indentPx}px`,
             background: isDropTarget ? g.navActiveBg : active ? g.navActiveBg : 'transparent',
@@ -423,7 +598,7 @@ export const GmailShell: React.FC<{
                 e.stopPropagation()
                 toggleFolderExpanded(node.key)
               }}
-              className="mr-1 flex h-4 w-4 shrink-0 items-center justify-center rounded hover:bg-black/10"
+              className="mr-1 flex h-4 w-4 shrink-0 items-center justify-center rounded hover:bg-[var(--bg-hover)]"
               aria-label={isExpanded ? `Collapse ${node.name}` : `Expand ${node.name}`}
             >
               {isExpanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
@@ -484,7 +659,13 @@ export const GmailShell: React.FC<{
     }
 
     return (
-      <div className="flex h-full flex-1 flex-col overflow-hidden" style={{ background: g.surfaceBg }}>
+      <div
+        ref={readerZoomRef}
+        data-reading-pane="true"
+        className="relative flex h-full flex-1 flex-col overflow-hidden"
+        style={{ background: g.surfaceBg }}
+      >
+        {readerZoomBadge}
         {/* Gmail Thread Action Toolbar */}
         <div
           className="flex h-12 shrink-0 items-center justify-between border-b px-3"
@@ -494,7 +675,7 @@ export const GmailShell: React.FC<{
             {!splitPane && (
               <button
                 onClick={() => void selectThread(null)}
-                className="rounded-full p-2 transition hover:bg-black/10"
+                className="rounded-full p-2 transition hover:bg-[var(--bg-hover)]"
                 style={{ color: g.textSec }}
                 title="Back to inbox"
               >
@@ -503,7 +684,7 @@ export const GmailShell: React.FC<{
             )}
             <button
               onClick={() => void archiveThreads([selectedThread.id])}
-              className="rounded-full p-2 transition hover:bg-black/10"
+              className="rounded-full p-2 transition hover:bg-[var(--bg-hover)]"
               style={{ color: g.textSec }}
               title="Archive (E)"
             >
@@ -511,7 +692,7 @@ export const GmailShell: React.FC<{
             </button>
             <button
               onClick={() => void trashThreads([selectedThread.id])}
-              className="rounded-full p-2 transition hover:bg-black/10"
+              className="rounded-full p-2 transition hover:bg-[var(--bg-hover)]"
               style={{ color: g.textSec }}
               title="Delete"
             >
@@ -524,7 +705,7 @@ export const GmailShell: React.FC<{
                   void selectThread(null)
                 }
               }}
-              className="rounded-full p-2 transition hover:bg-black/10"
+              className="rounded-full p-2 transition hover:bg-[var(--bg-hover)]"
               style={{ color: g.textSec }}
               title={selectedThread.isRead ? 'Mark as unread' : 'Mark as read'}
             >
@@ -533,7 +714,7 @@ export const GmailShell: React.FC<{
             <div className="relative">
               <button
                 onClick={() => setShowSnoozeMenu((v) => !v)}
-                className="rounded-full p-2 transition hover:bg-black/10"
+                className="rounded-full p-2 transition hover:bg-[var(--bg-hover)]"
                 style={{ color: g.textSec }}
                 title="Snooze"
               >
@@ -556,7 +737,7 @@ export const GmailShell: React.FC<{
                         setShowSnoozeMenu(false)
                         void snoozeThreads([selectedThread.id], Date.now() + opt.h * 3600_000, opt.label)
                       }}
-                      className="block w-full px-3.5 py-2 text-left text-[12.5px] transition hover:bg-black/5"
+                      className="block w-full px-3.5 py-2 text-left text-[12.5px] transition hover:bg-[var(--bg-hover)]"
                     >
                       {opt.label}
                     </button>
@@ -575,7 +756,7 @@ export const GmailShell: React.FC<{
             <button
               disabled={curThreadIdx <= 0}
               onClick={() => curThreadIdx > 0 && void selectThread(threads[curThreadIdx - 1].id)}
-              className="rounded-full p-1.5 transition hover:bg-black/10 disabled:opacity-35"
+              className="rounded-full p-1.5 transition hover:bg-[var(--bg-hover)] disabled:opacity-35"
               title="Newer"
             >
               <ChevronLeft size={17} />
@@ -587,7 +768,7 @@ export const GmailShell: React.FC<{
                 curThreadIdx < threads.length - 1 &&
                 void selectThread(threads[curThreadIdx + 1].id)
               }
-              className="rounded-full p-1.5 transition hover:bg-black/10 disabled:opacity-35"
+              className="rounded-full p-1.5 transition hover:bg-[var(--bg-hover)] disabled:opacity-35"
               title="Older"
             >
               <ChevronRight size={17} />
@@ -597,7 +778,7 @@ export const GmailShell: React.FC<{
 
         {/* Scrollable Gmail Conversation */}
         <div ref={scrollContainerRef} className="flex-1 overflow-y-auto px-6 py-5 select-text">
-          <div className="mx-auto w-full max-w-[960px]">
+          <div className="mx-auto w-full max-w-[960px]" style={{ zoom: readerZoom }}>
             {/* Subject Row with Gmail Label Chips */}
             <div className="flex flex-wrap items-center gap-2.5 pl-12">
               <h1 className="text-[22px] font-normal leading-snug" style={{ color: g.text }}>
@@ -613,7 +794,12 @@ export const GmailShell: React.FC<{
                 className="inline-flex items-center gap-1.5 rounded px-2 py-0.5 text-[11px] font-medium"
                 style={{ background: g.chipBg, color: g.textSec }}
               >
-                <span className="h-2 w-2 rounded-full" style={{ background: selectedThread.accountColor }} />
+                <AccountBadge
+                  icon={selectedThread.accountIcon}
+                  color={selectedThread.accountColor}
+                  size="xs"
+                  title={selectedThread.accountEmail}
+                />
                 {selectedThread.accountEmail}
               </span>
               {selectedThread.messages.length > 1 && (
@@ -626,7 +812,7 @@ export const GmailShell: React.FC<{
                     })
                     setExpandedMsgIds(next)
                   }}
-                  className="inline-flex items-center gap-1 rounded-full border px-3 py-1 text-[11.5px] font-medium transition hover:bg-black/5"
+                  className="inline-flex items-center gap-1 rounded-full border px-3 py-1 text-[11.5px] font-medium transition hover:bg-[var(--bg-hover)]"
                   style={{ borderColor: g.border, color: g.textSec }}
                 >
                   {selectedThread.messages.every((m) => expandedMsgIds[m.id] !== false)
@@ -635,15 +821,169 @@ export const GmailShell: React.FC<{
                 </button>
               )}
               <button
+                onClick={() => void generateAIDraft()}
+                disabled={loadingDraft}
+                className="ml-auto inline-flex items-center gap-1 rounded-full border px-3 py-1 text-[12px] font-medium transition hover:bg-[var(--bg-hover)]"
+                style={{ borderColor: g.border, color: g.blue }}
+              >
+                <Sparkles size={13} />
+                {loadingDraft ? 'Drafting…' : 'AI Draft'}
+              </button>
+              <button
                 onClick={() => void handleSummarize()}
                 disabled={loadingSummary}
-                className="ml-auto inline-flex items-center gap-1 rounded-full border px-3 py-1 text-[12px] font-medium transition hover:bg-black/5"
+                className="inline-flex items-center gap-1 rounded-full border px-3 py-1 text-[12px] font-medium transition hover:bg-[var(--bg-hover)]"
                 style={{ borderColor: g.border, color: g.blue }}
               >
                 <Sparkles size={13} />
                 {loadingSummary ? 'Summarizing…' : 'Summarize'}
               </button>
             </div>
+
+            {draftUnconfigured ? (
+              <div className="ml-12 mt-4">
+                <AISetupCard
+                  compact
+                  onConfigured={() => {
+                    setDraftUnconfigured(false)
+                    void generateAIDraft()
+                  }}
+                />
+              </div>
+            ) : (loadingDraft || activePreDraft || draftError) ? (
+              <div ref={draftCardRef} className="ml-12 mt-4">
+                <AIDraftCard
+                  thread={selectedThread}
+                  latestMsg={selectedThread.messages[selectedThread.messages.length - 1]}
+                  settings={settings}
+                  preDraft={activePreDraft}
+                  loading={loadingDraft}
+                  streamingText={draftStreamingText}
+                  error={draftError}
+                  body={editablePreDraftBody}
+                  onBodyChange={setEditablePreDraftBody}
+                  voiceProfiles={voiceProfiles}
+                  selectedVoiceId={selectedVoiceId}
+                  onSelectVoice={(voiceId) => {
+                    setSelectedVoiceId(voiceId)
+                    void generateAIDraft(voiceId)
+                  }}
+                  onDismiss={async () => {
+                    setLocalPreDraft(null)
+                    setDraftError(null)
+                    if (activePreDraft) {
+                      await dismissPreDraft(selectedThread.id)
+                    }
+                  }}
+                  onOpenAISettings={() => openSettings('ai')}
+                  onSend={async () => {
+                    if (!activePreDraft || !editablePreDraftBody.trim()) return
+                    const latestMsg = selectedThread.messages[selectedThread.messages.length - 1]
+                    const account = accounts.find((a) => a.id === selectedThread.accountId)
+                    const { payload, composerFallback } = buildAIDraftSendPayload({
+                      thread: selectedThread,
+                      latestMsg,
+                      bodyText: editablePreDraftBody,
+                      fallbackSubject: activePreDraft.subject,
+                      account,
+                      settings
+                    })
+                    if (!payload) {
+                      openComposer(composerFallback)
+                      return
+                    }
+                    setLocalPreDraft(null)
+                    await window.glassmail.deletePreDraft(selectedThread.id)
+                    await refreshAll()
+                    queueSendWithUndo(payload, composerFallback, settings?.undoSendSeconds ?? 5)
+                  }}
+                  onOpenInComposer={async () => {
+                    if (!activePreDraft) return
+                    const latestMsg = selectedThread.messages[selectedThread.messages.length - 1]
+                    const baseState = buildReplyComposerState(selectedThread, 'reply', latestMsg)
+                    openComposer({
+                      ...baseState,
+                      subject: baseState.subject || activePreDraft.subject,
+                      body: editablePreDraftBody
+                    })
+                    setLocalPreDraft(null)
+                    await window.glassmail.deletePreDraft(selectedThread.id)
+                    await refreshAll()
+                  }}
+                  onRegenerate={() => void generateAIDraft()}
+                  onToggleAlwaysAutoDraft={async () => {
+                    const latestMsg = selectedThread.messages[selectedThread.messages.length - 1]
+                    if (!latestMsg?.from.email || !settings) return
+                    const sender = latestMsg.from.email.toLowerCase()
+                    const alwaysList = settings.autopilot?.preDraftAlwaysSenders || []
+                    const isAlways = alwaysList.some((s) => s.toLowerCase() === sender)
+                    const prevSettings = settings
+                    const nextAlways = isAlways
+                      ? alwaysList.filter((s) => s.toLowerCase() !== sender)
+                      : Array.from(new Set([...alwaysList, sender]))
+                    const nextExcluded = (settings.autopilot?.preDraftExcludedSenders || []).filter(
+                      (s) => s.toLowerCase() !== sender
+                    )
+                    await saveSettings({
+                      ...settings,
+                      autopilot: {
+                        ...settings.autopilot,
+                        autoPreDraftPeople: Boolean(settings.autopilot?.autoPreDraftPeople),
+                        preDraftDisabledAccountIds: settings.autopilot?.preDraftDisabledAccountIds || [],
+                        preDraftAlwaysSenders: nextAlways,
+                        preDraftExcludedSenders: isAlways
+                          ? settings.autopilot?.preDraftExcludedSenders || []
+                          : nextExcluded,
+                        waitingDismissedThreadIds: settings.autopilot?.waitingDismissedThreadIds || [],
+                        autoClean2FAHours: settings.autopilot?.autoClean2FAHours ?? null
+                      }
+                    })
+                    await refreshAll()
+                    showToast(
+                      isAlways
+                        ? `Removed ${sender} from Always auto-draft`
+                        : `Will always auto-draft replies for ${sender}`,
+                      async () => {
+                        await saveSettings(prevSettings)
+                        await refreshAll()
+                      }
+                    )
+                  }}
+                  onExcludeSender={async () => {
+                    const latestMsg = selectedThread.messages[selectedThread.messages.length - 1]
+                    if (!latestMsg?.from.email || !settings) return
+                    const sender = latestMsg.from.email.toLowerCase()
+                    const alwaysList = settings.autopilot?.preDraftAlwaysSenders || []
+                    const prevList = settings.autopilot?.preDraftExcludedSenders || []
+                    const nextList = Array.from(new Set([...prevList, sender]))
+                    const nextAlways = alwaysList.filter((s) => s.toLowerCase() !== sender)
+                    const prevSettings = settings
+                    await saveSettings({
+                      ...settings,
+                      autopilot: {
+                        ...settings.autopilot,
+                        autoPreDraftPeople: Boolean(settings.autopilot?.autoPreDraftPeople),
+                        preDraftDisabledAccountIds: settings.autopilot?.preDraftDisabledAccountIds || [],
+                        preDraftAlwaysSenders: nextAlways,
+                        preDraftExcludedSenders: nextList,
+                        waitingDismissedThreadIds: settings.autopilot?.waitingDismissedThreadIds || [],
+                        autoClean2FAHours: settings.autopilot?.autoClean2FAHours ?? null
+                      }
+                    })
+                    setLocalPreDraft(null)
+                    await window.glassmail.setSenderPreference(sender, 'no_autodraft', true)
+                    await window.glassmail.deletePreDraft(selectedThread.id)
+                    const purged = await window.glassmail.deletePreDraftsBySender(sender)
+                    await refreshAll()
+                    const extra = purged.removed > 0 ? ` (cleared ${purged.removed + 1} drafts)` : ''
+                    showToast(`Won't pre-draft replies for ${sender}${extra}`, async () => {
+                      await saveSettings(prevSettings)
+                      await refreshAll()
+                    })
+                  }}
+                />
+              </div>
+            ) : null}
 
             {selectedThread.scamWarning && (
               <div
@@ -696,7 +1036,7 @@ export const GmailShell: React.FC<{
                     <article
                       key={m.id}
                       onClick={() => setExpandedMsgIds((prev) => ({ ...prev, [m.id]: true }))}
-                      className="flex cursor-pointer items-center justify-between gap-3 rounded-xl border px-3.5 py-2.5 transition hover:bg-black/5"
+                      className="flex cursor-pointer items-center justify-between gap-3 rounded-xl border px-3.5 py-2.5 transition hover:bg-[var(--bg-hover)]"
                       style={{ borderColor: g.border, background: isDark ? '#242527' : '#F8FAFD' }}
                       title="Click to expand message"
                     >
@@ -760,13 +1100,33 @@ export const GmailShell: React.FC<{
                             <span className="text-[12px]" style={{ color: g.textMuted }}>
                               &lt;{m.from.email}&gt;
                             </span>
-                            {isMulti && isLatest && (
-                              <span
-                                className="rounded-full px-2 py-0.5 text-[10.5px] font-semibold"
-                                style={{ background: g.navActiveBg, color: g.blue }}
-                              >
-                                Latest
-                              </span>
+                            {m.isDraft ? (
+                              <>
+                                <span
+                                  className="rounded-full px-2 py-0.5 text-[10.5px] font-semibold"
+                                  style={{ background: 'rgba(229, 83, 75, 0.14)', color: 'var(--danger)' }}
+                                >
+                                  Unsent Draft
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => openDraftInComposer(selectedThread, m)}
+                                  className="inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[10.5px] font-semibold text-white transition hover:opacity-90"
+                                  style={{ background: g.blue }}
+                                >
+                                  Edit &amp; Send
+                                </button>
+                              </>
+                            ) : (
+                              isMulti &&
+                              isLatest && (
+                                <span
+                                  className="rounded-full px-2 py-0.5 text-[10.5px] font-semibold"
+                                  style={{ background: g.navActiveBg, color: g.blue }}
+                                >
+                                  Latest
+                                </span>
+                              )
                             )}
                           </div>
                           <div className="text-[12px]" style={{ color: g.textMuted }}>
@@ -787,7 +1147,7 @@ export const GmailShell: React.FC<{
                         </span>
                         <button
                           onClick={() => void toggleStarThread(selectedThread.id, selectedThread.isStarred)}
-                          className="rounded-full p-1.5 transition hover:bg-black/10"
+                          className="rounded-full p-1.5 transition hover:bg-[var(--bg-hover)]"
                           title="Star"
                         >
                           <Star
@@ -798,7 +1158,7 @@ export const GmailShell: React.FC<{
                         </button>
                         <button
                           onClick={() => openReply('reply', m)}
-                          className="rounded-full p-1.5 transition hover:bg-black/10"
+                          className="rounded-full p-1.5 transition hover:bg-[var(--bg-hover)]"
                           style={{ color: g.textSec }}
                           title="Reply"
                         >
@@ -806,7 +1166,7 @@ export const GmailShell: React.FC<{
                         </button>
                         <button
                           onClick={() => openReply('replyAll', m)}
-                          className="rounded-full p-1.5 transition hover:bg-black/10"
+                          className="rounded-full p-1.5 transition hover:bg-[var(--bg-hover)]"
                           style={{ color: g.textSec }}
                           title="Reply all"
                         >
@@ -814,7 +1174,7 @@ export const GmailShell: React.FC<{
                         </button>
                         <button
                           onClick={() => openReply('forward', m)}
-                          className="rounded-full p-1.5 transition hover:bg-black/10"
+                          className="rounded-full p-1.5 transition hover:bg-[var(--bg-hover)]"
                           style={{ color: g.textSec }}
                           title="Forward"
                         >
@@ -878,21 +1238,21 @@ export const GmailShell: React.FC<{
             <div className="mt-8 flex flex-wrap items-center gap-2.5 pl-[52px]">
               <button
                 onClick={() => openReply('reply')}
-                className="inline-flex items-center gap-2 rounded-full border px-5 py-2 text-[13px] font-medium transition hover:bg-black/5"
+                className="inline-flex items-center gap-2 rounded-full border px-5 py-2 text-[13px] font-medium transition hover:bg-[var(--bg-hover)]"
                 style={{ borderColor: g.textMuted, color: g.textSec }}
               >
                 <Reply size={15} /> Reply
               </button>
               <button
                 onClick={() => openReply('replyAll')}
-                className="inline-flex items-center gap-2 rounded-full border px-5 py-2 text-[13px] font-medium transition hover:bg-black/5"
+                className="inline-flex items-center gap-2 rounded-full border px-5 py-2 text-[13px] font-medium transition hover:bg-[var(--bg-hover)]"
                 style={{ borderColor: g.textMuted, color: g.textSec }}
               >
                 <ReplyAll size={15} /> Reply all
               </button>
               <button
                 onClick={() => openReply('forward')}
-                className="inline-flex items-center gap-2 rounded-full border px-5 py-2 text-[13px] font-medium transition hover:bg-black/5"
+                className="inline-flex items-center gap-2 rounded-full border px-5 py-2 text-[13px] font-medium transition hover:bg-[var(--bg-hover)]"
                 style={{ borderColor: g.textMuted, color: g.textSec }}
               >
                 <Forward size={15} /> Forward
@@ -914,12 +1274,12 @@ export const GmailShell: React.FC<{
       }}
     >
       {/* 1. Gmail Top Header Bar */}
-      <header className="app-drag app-titlebar-right-inset flex h-14 shrink-0 items-center justify-between pl-3">
+      <header className="app-drag app-titlebar-right-inset flex h-[56px] shrink-0 items-center justify-between pl-3">
         {/* Left: Hamburger + Gmail-style EveryBox Logo */}
         <div className="app-no-drag flex w-[236px] shrink-0 items-center gap-2">
           <button
             onClick={() => setSidebarVisible(!sidebarVisible)}
-            className="rounded-full p-2.5 transition hover:bg-black/10"
+            className="rounded-full p-2.5 transition hover:bg-[var(--bg-hover)]"
             style={{ color: g.textSec }}
             title="Main menu"
           >
@@ -963,7 +1323,7 @@ export const GmailShell: React.FC<{
             style={{ color: g.text }}
           />
           {searchQuery && (
-            <button type="button" onClick={() => void clearSearch()} className="rounded-full p-1 hover:bg-black/10">
+            <button type="button" onClick={() => void clearSearch()} className="rounded-full p-1 hover:bg-[var(--bg-hover)]">
               <X size={16} style={{ color: g.textSec }} />
             </button>
           )}
@@ -984,7 +1344,7 @@ export const GmailShell: React.FC<{
           <UpdateAvailableButton />
           <button
             onClick={toggleAssistant}
-            className="rounded-full p-2 transition hover:bg-black/10"
+            className="rounded-full p-2 transition hover:bg-[var(--bg-hover)]"
             style={{
               background: assistantOpen ? g.navActiveBg : 'transparent',
               color: assistantOpen ? g.blue : g.textSec
@@ -994,8 +1354,19 @@ export const GmailShell: React.FC<{
             <Sparkles size={19} />
           </button>
           <button
+            onClick={() => setActiveView(activeView === 'autopilot' ? 'mail' : 'autopilot')}
+            className="rounded-full p-2 transition hover:bg-[var(--bg-hover)]"
+            style={{
+              background: activeView === 'autopilot' ? g.navActiveBg : 'transparent',
+              color: activeView === 'autopilot' ? g.blue : g.textSec
+            }}
+            title="Autopilot"
+          >
+            <Zap size={19} fill={activeView === 'autopilot' ? '#f5b841' : 'none'} style={activeView === 'autopilot' ? { color: '#e5a424' } : undefined} />
+          </button>
+          <button
             onClick={() => setActiveView(activeView === 'calendar' ? 'mail' : 'calendar')}
-            className="rounded-full p-2 transition hover:bg-black/10"
+            className="rounded-full p-2 transition hover:bg-[var(--bg-hover)]"
             style={{
               background: activeView === 'calendar' ? g.navActiveBg : 'transparent',
               color: activeView === 'calendar' ? g.blue : g.textSec
@@ -1006,7 +1377,7 @@ export const GmailShell: React.FC<{
           </button>
           <button
             onClick={() => void triggerSync()}
-            className="rounded-full p-2 transition hover:bg-black/10"
+            className="rounded-full p-2 transition hover:bg-[var(--bg-hover)]"
             style={{ color: g.textSec }}
             title="Refresh"
           >
@@ -1014,7 +1385,7 @@ export const GmailShell: React.FC<{
           </button>
           <button
             onClick={() => openSettings('themes')}
-            className="rounded-full p-2 transition hover:bg-black/10"
+            className="rounded-full p-2 transition hover:bg-[var(--bg-hover)]"
             style={{ color: g.textSec }}
             title="Settings & Themes"
           >
@@ -1031,9 +1402,12 @@ export const GmailShell: React.FC<{
         {/* Left Gmail Sidebar */}
         {activeView !== 'triage' && (
           <aside
-            className="flex h-full shrink-0 flex-col overflow-y-auto pb-4 transition-all"
+            ref={sidebarZoomRef}
+            className="relative flex h-full shrink-0 flex-col overflow-hidden transition-all"
             style={{ width: sidebarVisible ? 252 : 68 }}
           >
+            {sidebarZoomBadge}
+            <div className="flex-1 overflow-y-auto pb-4" style={{ zoom: sidebarZoom }}>
             {/* Iconic Floating Compose Button */}
             <div className="px-3 pb-4 pt-1">
               <button
@@ -1083,7 +1457,7 @@ export const GmailShell: React.FC<{
               {/* More / Less toggle */}
               <button
                 onClick={() => setShowMoreNav((v) => !v)}
-                className="flex h-8 w-full items-center gap-4 rounded-r-full transition hover:bg-black/5"
+                className="flex h-8 w-full items-center gap-4 rounded-r-full transition hover:bg-[var(--bg-hover)]"
                 style={{
                   paddingLeft: sidebarVisible ? 24 : 22,
                   color: g.textSec
@@ -1132,7 +1506,7 @@ export const GmailShell: React.FC<{
                   </span>
                   <button
                     onClick={() => openSettings('accounts')}
-                    className="rounded-full p-1 transition hover:bg-black/10"
+                    className="rounded-full p-1 transition hover:bg-[var(--bg-hover)]"
                     style={{ color: g.textSec }}
                     title="Add or manage accounts"
                   >
@@ -1159,7 +1533,7 @@ export const GmailShell: React.FC<{
                     <button
                       key={acc.id}
                       onClick={() => void soloAccount(acc.id)}
-                      className="flex h-8 w-full items-center justify-between rounded-r-full pl-6 pr-3.5 text-[13px] transition hover:bg-black/5"
+                      className="flex h-8 w-full items-center justify-between rounded-r-full pl-6 pr-3.5 text-[13px] transition hover:bg-[var(--bg-hover)]"
                       style={{
                         background: isSolo ? g.navActiveBg : 'transparent',
                         color: isSolo ? g.navActiveText : g.textSec,
@@ -1168,7 +1542,7 @@ export const GmailShell: React.FC<{
                       title={`Focus ${acc.email}`}
                     >
                       <span className="flex min-w-0 items-center gap-2.5">
-                        <span className="h-2.5 w-2.5 shrink-0 rounded-full" style={{ background: acc.color }} />
+                        <AccountBadge icon={acc.icon} color={acc.color} size="xs" title={acc.email} />
                         <span className="truncate">{acc.name || acc.email}</span>
                       </span>
                       {renderGmailCounts(acc.totalCount, acc.unreadCount)}
@@ -1186,6 +1560,7 @@ export const GmailShell: React.FC<{
                 )}
               </div>
             )}
+            </div>
           </aside>
         )}
 
@@ -1194,20 +1569,44 @@ export const GmailShell: React.FC<{
           className="mb-3 mr-3 flex min-w-0 flex-1 overflow-hidden rounded-2xl shadow-xs"
           style={{ background: g.surfaceBg }}
         >
-          {activeView === 'calendar' && <CalendarView />}
-          {activeView === 'triage' && <TriageView />}
-          {activeView === 'subscriptions' && <SubscriptionsView />}
+          {activeView === 'calendar' && (
+            <ErrorBoundary paneName="Calendar">
+              <CalendarView />
+            </ErrorBoundary>
+          )}
+          {activeView === 'triage' && (
+            <ErrorBoundary paneName="Triage">
+              <TriageView />
+            </ErrorBoundary>
+          )}
+          {activeView === 'subscriptions' && (
+            <ErrorBoundary paneName="Subscriptions">
+              <SubscriptionsView />
+            </ErrorBoundary>
+          )}
+          {activeView === 'autopilot' && (
+            <ErrorBoundary paneName="Autopilot">
+              <AutopilotView />
+            </ErrorBoundary>
+          )}
           {(activeView === 'mail' || activeView === 'assistant') && (
+            accounts.length === 0 ? (
+              <EmptyAccountsWelcome />
+            ) : (
             <>
               {/* Inbox List (Hidden when full-width Gmail thread is open) */}
               {!showFullWidthReader && (
                 <section
-                  className="flex h-full flex-col overflow-hidden"
+                  ref={listZoomRef}
+                  className="relative flex h-full shrink-0 flex-col overflow-hidden"
                   style={{
-                    width: splitPane ? '42%' : '100%',
+                    width: splitPane ? listPaneWidth : '100%',
+                    flex: splitPane ? undefined : 1,
                     borderRight: splitPane ? `1px solid ${g.border}` : undefined
                   }}
                 >
+                  {listZoomBadge}
+                  <div className="flex min-h-0 flex-1 flex-col" style={{ zoom: listZoom }}>
                   {/* Gmail Top Action Toolbar */}
                   <div
                     className="flex h-12 shrink-0 items-center justify-between border-b px-3"
@@ -1225,7 +1624,7 @@ export const GmailShell: React.FC<{
                         <>
                           <button
                             onClick={() => void archiveThreads(checkedThreadIds)}
-                            className="rounded-full p-2 transition hover:bg-black/10"
+                            className="rounded-full p-2 transition hover:bg-[var(--bg-hover)]"
                             style={{ color: g.textSec }}
                             title="Archive selected"
                           >
@@ -1233,7 +1632,7 @@ export const GmailShell: React.FC<{
                           </button>
                           <button
                             onClick={() => void trashThreads(checkedThreadIds)}
-                            className="rounded-full p-2 transition hover:bg-black/10"
+                            className="rounded-full p-2 transition hover:bg-[var(--bg-hover)]"
                             style={{ color: g.textSec }}
                             title="Delete selected"
                           >
@@ -1243,7 +1642,7 @@ export const GmailShell: React.FC<{
                             onClick={() =>
                               void snoozeThreads(checkedThreadIds, Date.now() + 24 * 3600_000, 'Tomorrow')
                             }
-                            className="rounded-full p-2 transition hover:bg-black/10"
+                            className="rounded-full p-2 transition hover:bg-[var(--bg-hover)]"
                             style={{ color: g.textSec }}
                             title="Snooze until tomorrow"
                           >
@@ -1256,7 +1655,7 @@ export const GmailShell: React.FC<{
                       ) : (
                         <button
                           onClick={() => void triggerSync()}
-                          className="rounded-full p-2 transition hover:bg-black/10"
+                          className="rounded-full p-2 transition hover:bg-[var(--bg-hover)]"
                           style={{ color: g.textSec }}
                           title="Refresh"
                         >
@@ -1271,7 +1670,7 @@ export const GmailShell: React.FC<{
                       </span>
                       <button
                         onClick={toggleSplitPane}
-                        className="rounded-full p-1.5 transition hover:bg-black/10"
+                        className="rounded-full p-1.5 transition hover:bg-[var(--bg-hover)]"
                         style={{
                           background: splitPane ? g.navActiveBg : 'transparent',
                           color: splitPane ? g.blue : g.textSec
@@ -1298,7 +1697,7 @@ export const GmailShell: React.FC<{
                           <button
                             key={cat.id}
                             onClick={() => void setActiveCategory(cat.id)}
-                            className="relative flex h-12 min-w-[160px] items-center gap-3 px-4 text-[13.5px] font-medium transition hover:bg-black/5"
+                            className="relative flex h-12 min-w-[160px] items-center gap-3 px-4 text-[13.5px] font-medium transition hover:bg-[var(--bg-hover)]"
                             style={{ color: active ? g.tabActive : g.textSec }}
                           >
                             {cat.icon}
@@ -1393,7 +1792,7 @@ export const GmailShell: React.FC<{
                             onMouseDown={(e) => {
                               if (e.shiftKey || e.ctrlKey || e.metaKey) e.preventDefault()
                             }}
-                            onClick={(e) => {
+                            onClick={async (e) => {
                               if (e.shiftKey) {
                                 e.preventDefault()
                                 checkThreadRange(t.id, visibleThreadIds)
@@ -1406,6 +1805,16 @@ export const GmailShell: React.FC<{
                               }
                               if (checkedThreadIds.length > 0) {
                                 clearCheckedThreads()
+                              }
+                              if (activeMailbox === 'drafts') {
+                                const detail = await window.glassmail.getThread(t.id)
+                                const msg =
+                                  [...(detail?.messages || [])].reverse().find((m) => m.isDraft) ||
+                                  detail?.messages[detail.messages.length - 1]
+                                if (detail && msg) {
+                                  openDraftInComposer(detail, msg)
+                                  return
+                                }
                               }
                               void selectThread(t.id)
                             }}
@@ -1440,7 +1849,7 @@ export const GmailShell: React.FC<{
                                 e.stopPropagation()
                                 void toggleStarThread(t.id, t.isStarred)
                               }}
-                              className="shrink-0 rounded-full p-1 transition hover:bg-black/10"
+                              className="shrink-0 rounded-full p-1 transition hover:bg-[var(--bg-hover)]"
                               title={t.isStarred ? 'Starred' : 'Not starred'}
                             >
                               <Star
@@ -1459,9 +1868,10 @@ export const GmailShell: React.FC<{
                               }}
                             >
                               {activeAccountIds.length !== 1 && (
-                                <span
-                                  className="h-2 w-2 shrink-0 rounded-full"
-                                  style={{ background: t.accountColor }}
+                                <AccountBadge
+                                  icon={t.accountIcon}
+                                  color={t.accountColor}
+                                  size="xs"
                                   title={t.accountEmail}
                                 />
                               )}
@@ -1505,7 +1915,7 @@ export const GmailShell: React.FC<{
                                     e.stopPropagation()
                                     void archiveThreads(hoverTargetIds)
                                   }}
-                                  className="rounded-full p-1.5 hover:bg-black/10"
+                                  className="rounded-full p-1.5 hover:bg-[var(--bg-hover)]"
                                   style={{ color: g.textSec }}
                                   title={isBulkHover ? `Archive ${hoverCount} selected` : 'Archive'}
                                 >
@@ -1516,7 +1926,7 @@ export const GmailShell: React.FC<{
                                     e.stopPropagation()
                                     void trashThreads(hoverTargetIds)
                                   }}
-                                  className="rounded-full p-1.5 hover:bg-black/10"
+                                  className="rounded-full p-1.5 hover:bg-[var(--bg-hover)]"
                                   style={{ color: g.textSec }}
                                   title={isBulkHover ? `Delete ${hoverCount} selected` : 'Delete'}
                                 >
@@ -1531,7 +1941,7 @@ export const GmailShell: React.FC<{
                                       void toggleReadThread(t.id, t.isRead)
                                     }
                                   }}
-                                  className="rounded-full p-1.5 hover:bg-black/10"
+                                  className="rounded-full p-1.5 hover:bg-[var(--bg-hover)]"
                                   style={{ color: g.textSec }}
                                   title={
                                     isBulkHover
@@ -1550,7 +1960,7 @@ export const GmailShell: React.FC<{
                                     e.stopPropagation()
                                     void snoozeThreads(hoverTargetIds, Date.now() + 24 * 3600_000, 'Tomorrow')
                                   }}
-                                  className="rounded-full p-1.5 hover:bg-black/10"
+                                  className="rounded-full p-1.5 hover:bg-[var(--bg-hover)]"
                                   style={{ color: g.textSec }}
                                   title={
                                     isBulkHover
@@ -1579,18 +1989,43 @@ export const GmailShell: React.FC<{
                       })
                     )}
                   </div>
+                  </div>
                 </section>
               )}
 
+              {splitPane && !showFullWidthReader && (
+                <div
+                  data-testid="gmail-split-resizer"
+                  onMouseDown={startSplitResize}
+                  onDoubleClick={() => {
+                    setListPaneWidth(440)
+                    localStorage.setItem('everybox:gmail:listWidth', '440')
+                  }}
+                  className="w-1.5 shrink-0 cursor-col-resize transition-colors hover:bg-[var(--accent)]/40"
+                  title="Drag to resize message list (double-click to reset)"
+                />
+              )}
+
               {/* Full-Width Thread View (default Gmail) OR Right Split Pane */}
-              {(showFullWidthReader || splitPane) && renderThreadView()}
+              {(showFullWidthReader || splitPane) && (
+                <ErrorBoundary paneName="Message Reader" resetKey={selectedThreadId}>
+                  {renderThreadView()}
+                </ErrorBoundary>
+              )}
             </>
+            )
           )}
         </div>
 
         {assistantOpen && activeView !== 'triage' && (
           <div className="mb-3 mr-3 flex overflow-hidden rounded-2xl shadow-xs">
-            <AssistantView width={380} />
+            <ErrorBoundary
+              paneName="AI Assistant"
+              fallbackClassName="flex h-full items-center justify-center p-4"
+              fallbackStyle={{ width: 380 }}
+            >
+              <AssistantView width={380} />
+            </ErrorBoundary>
           </div>
         )}
       </div>

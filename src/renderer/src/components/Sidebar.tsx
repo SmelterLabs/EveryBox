@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import {
+  AlertCircle,
   Archive,
   Bell,
   BellOff,
@@ -56,11 +57,18 @@ import {
   ACCOUNT_ICON_OPTIONS,
   AccountBadge,
   AccountIcon,
+  getContrastForeground,
   isCustomAccountIcon,
   resizeImageFileToIconDataUrl
 } from './AccountIcon'
-import appIcon from '../assets/icon.png'
-import type { Account, AccountIconId, Folder, MailboxId, OutlookFocusedMode } from '../../../shared/types'
+import type {
+  Account,
+  AccountIconId,
+  Folder,
+  MailboxId,
+  OutlookFocusedMode,
+  SyncErrorKind
+} from '../../../shared/types'
 
 const THREAD_DND_MIME = 'application/x-everybox-threads'
 const SPRING_LOAD_DELAY_MS = 550
@@ -78,18 +86,31 @@ const COLOR_SWATCHES = [
   '#94A3B8'
 ]
 
+export type AccountSyncErrorKind = 'auth' | 'transient'
+
+const AUTH_ERROR_PATTERN =
+  /invalid_grant|invalid_client|unauthorized|\b401\b|auth(?:orization|entication)?\s+(?:expired|failed|invalid|revoked|required)|token\s+(?:expired|revoked|invalid)|re-?auth(?:enticate)?|please reconnect|login failed|invalid credentials|application-specific password|oauth/i
+
+export function classifyAccountSyncError(
+  syncError?: string | null,
+  syncErrorKind?: SyncErrorKind | null
+): AccountSyncErrorKind | null {
+  if (syncErrorKind === 'auth') return 'auth'
+  const msg = syncError?.trim()
+  if (!msg) return syncErrorKind ? 'transient' : null
+  return AUTH_ERROR_PATTERN.test(msg) ? 'auth' : 'transient'
+}
+
 export const Sidebar: React.FC<{ width?: number }> = ({ width = 244 }) => {
   const {
     settings,
     accounts,
-    workspaces,
     folders,
     counts,
     reminders,
     autopilotRules,
     habitSuggestions,
     activeAccountIds,
-    activeWorkspaceId,
     activeView,
     assistantOpen,
     activeMailbox,
@@ -106,7 +127,6 @@ export const Sidebar: React.FC<{ width?: number }> = ({ width = 244 }) => {
     soloAccount,
     selectAccountMailbox,
     toggleAccountFilter,
-    selectWorkspace,
     toggleAccountExpanded,
     setAccountExpanded,
     toggleFolderExpanded,
@@ -155,6 +175,50 @@ export const Sidebar: React.FC<{ width?: number }> = ({ width = 244 }) => {
     folder: Folder
   } | null>(null)
   const [syncClockMs, setSyncClockMs] = useState(() => Date.now())
+  const [busySyncAccountIds, setBusySyncAccountIds] = useState<Record<string, 'retry' | 'reconnect'>>({})
+
+  const handleRetryAccountSync = async (acc: Account) => {
+    setBusySyncAccountIds((prev) => ({ ...prev, [acc.id]: 'retry' }))
+    try {
+      await triggerSync()
+    } finally {
+      setBusySyncAccountIds((prev) => {
+        const next = { ...prev }
+        delete next[acc.id]
+        return next
+      })
+    }
+  }
+
+  const handleReconnectAccount = async (acc: Account) => {
+    if (acc.provider !== 'gmail') {
+      const section = acc.provider === 'imap' ? 'imap' : acc.provider === 'outlook-local' ? 'outlook' : undefined
+      openSettings('accounts', section)
+      showToast(`Update credentials for ${acc.name} in Settings`)
+      return
+    }
+    setBusySyncAccountIds((prev) => ({ ...prev, [acc.id]: 'reconnect' }))
+    try {
+      const res = await window.glassmail.connectGmail()
+      if (res.ok) {
+        await refreshAll()
+        showToast(`Reconnected ${acc.name}`)
+      } else {
+        showToast(res.error || `Could not reconnect ${acc.name}`)
+        if (res.error && /oauth|client|settings/i.test(res.error)) {
+          openSettings('accounts', 'gmail')
+        }
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : `Could not reconnect ${acc.name}`)
+    } finally {
+      setBusySyncAccountIds((prev) => {
+        const next = { ...prev }
+        delete next[acc.id]
+        return next
+      })
+    }
+  }
 
   useEffect(() => {
     const id = window.setInterval(() => setSyncClockMs(Date.now()), 30_000)
@@ -191,13 +255,19 @@ export const Sidebar: React.FC<{ width?: number }> = ({ width = 244 }) => {
       }
     }
     if (errored.length > 0) {
+      const authErrored = errored.filter((a) => classifyAccountSyncError(a.syncError, a.syncErrorKind) === 'auth')
       const details = errored.map((a) => `${a.name}: ${a.syncError || 'Sync failed'}`).join('\n')
+      const allAuth = authErrored.length === errored.length
       return {
         syncing: false,
         dotColor: 'var(--danger)',
         label: 'Send / Receive',
-        ageText: `${errored.length} err`,
-        tooltip: `Click to retry Send / Receive\n${details}`
+        ageText: allAuth ? `${authErrored.length} auth` : `${errored.length} err`,
+        tooltip: `${
+          authErrored.length > 0
+            ? 'Reconnect account or click to retry Send / Receive'
+            : 'Click to retry Send / Receive'
+        }\n${details}`
       }
     }
     if (realAccounts.length === 0) {
@@ -212,7 +282,7 @@ export const Sidebar: React.FC<{ width?: number }> = ({ width = 244 }) => {
     if (ageMs === null) {
       return {
         syncing: false,
-        dotColor: '#f59e0b',
+        dotColor: 'var(--warning)',
         label: 'Send / Receive',
         ageText: '',
         tooltip: 'Not synced yet — click to send & receive all accounts'
@@ -222,7 +292,7 @@ export const Sidebar: React.FC<{ width?: number }> = ({ width = 244 }) => {
     const ageShort = formatAge(ageMs)
     return {
       syncing: false,
-      dotColor: isStale ? '#f59e0b' : 'var(--success)',
+      dotColor: isStale ? 'var(--warning)' : 'var(--success)',
       label: 'Send / Receive',
       ageText: ageShort,
       tooltip: `Send & receive all accounts and calendars (last checked ${
@@ -244,9 +314,6 @@ export const Sidebar: React.FC<{ width?: number }> = ({ width = 244 }) => {
     })
     return unsub
   }, [])
-  const [showWorkspacesMenu, setShowWorkspacesMenu] = useState(false)
-  const [newWorkspaceName, setNewWorkspaceName] = useState('')
-  const [addingWorkspace, setAddingWorkspace] = useState(false)
   const [editingAccount, setEditingAccount] = useState<Account | null>(null)
   const [editName, setEditName] = useState('')
   const [editColor, setEditColor] = useState('#3B82F6')
@@ -689,12 +756,6 @@ export const Sidebar: React.FC<{ width?: number }> = ({ width = 244 }) => {
   }
 
   const allSelected = activeAccountIds.length === 0
-  const activeWs = workspaces.find((w) => w.id === activeWorkspaceId)
-  const headerLabel = activeWs
-    ? activeWs.name
-    : activeAccountIds.length === 1
-      ? accounts.find((a) => a.id === activeAccountIds[0])?.name || 'Focused'
-      : `${activeAccountIds.length} Accounts`
 
   const primaryMailboxes: {
     id: MailboxId
@@ -1094,163 +1155,6 @@ export const Sidebar: React.FC<{ width?: number }> = ({ width = 244 }) => {
       style={{ width, background: 'var(--bg-sidebar)', borderColor: 'var(--border-subtle)' }}
     >
       {zoomBadge}
-      {/* Top Drag + Compose Row */}
-      <div className="app-drag flex h-10 items-center justify-between px-3 pt-1">
-        <div className="app-no-drag relative">
-          <button
-            onClick={() => setShowWorkspacesMenu((v) => !v)}
-            className="flex items-center gap-2 rounded-lg px-2 py-1 text-[13px] font-semibold transition hover:bg-[var(--bg-hover)]"
-            title="Switch workspace or show all accounts"
-          >
-            <img
-              src={appIcon}
-              alt="EveryBox"
-              className="h-7 w-7 shrink-0 object-contain"
-            />
-            {activeWs && activeWs.id !== 'ws-all' && (
-              <span
-                className="h-2 w-2 shrink-0 rounded-full"
-                style={{ background: activeWs.color }}
-              />
-            )}
-            <span className="max-w-[110px] truncate">{headerLabel}</span>
-            <ChevronDown size={13} style={{ color: 'var(--text-muted)' }} />
-          </button>
-
-          {showWorkspacesMenu && (
-            <div
-              className="absolute left-0 top-9 z-40 w-60 rounded-xl border p-1.5 shadow-2xl"
-              style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-strong)' }}
-            >
-              <div className="px-2 py-1 text-[11px] font-medium" style={{ color: 'var(--text-muted)' }}>
-                Workspaces (Account Groups)
-              </div>
-              {workspaces.map((ws) => (
-                <div
-                  key={ws.id}
-                  className="group flex items-center justify-between rounded-lg px-2 py-1.5 text-[12.5px] transition hover:bg-[var(--bg-hover)]"
-                >
-                  <button
-                    onClick={() => {
-                      void selectWorkspace(ws)
-                      setShowWorkspacesMenu(false)
-                    }}
-                    className="flex min-w-0 flex-1 items-center gap-2 text-left"
-                  >
-                    <span className="h-2 w-2 shrink-0 rounded-full" style={{ background: ws.color }} />
-                    <span className="truncate">{ws.name}</span>
-                  </button>
-                  <div className="flex shrink-0 items-center gap-1">
-                    {ws.shortcutIndex && (
-                      <span className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                        {modKeyPrefix}{ws.shortcutIndex}
-                      </span>
-                    )}
-                    {ws.id !== 'ws-all' && (
-                      <button
-                        type="button"
-                        onClick={async (e) => {
-                          e.stopPropagation()
-                          await window.glassmail.deleteWorkspace(ws.id)
-                          await refreshAll()
-                          showToast(`Deleted workspace "${ws.name}"`)
-                        }}
-                        className="hidden rounded p-0.5 hover:bg-[var(--bg-selected)] group-hover:flex"
-                        style={{ color: 'var(--danger)' }}
-                        title={`Delete ${ws.name}`}
-                      >
-                        <Trash2 size={11} />
-                      </button>
-                    )}
-                  </div>
-                </div>
-              ))}
-
-              <div className="mt-1 border-t pt-1.5" style={{ borderColor: 'var(--border-subtle)' }}>
-                {!addingWorkspace ? (
-                  <button
-                    type="button"
-                    disabled={activeAccountIds.length === 0}
-                    onClick={() => setAddingWorkspace(true)}
-                    className="flex w-full items-center gap-1.5 rounded-lg px-2 py-1.5 text-left text-[12px] font-medium transition hover:bg-[var(--bg-hover)] disabled:cursor-not-allowed disabled:opacity-45"
-                    style={{ color: 'var(--accent-text)' }}
-                    title={
-                      activeAccountIds.length === 0
-                        ? 'Select 1 or more accounts (Ctrl+Click) first to save them as a Workspace'
-                        : 'Save currently selected accounts as a Workspace'
-                    }
-                  >
-                    <Plus size={12} />
-                    <span>
-                      {activeAccountIds.length > 0
-                        ? `Save ${activeAccountIds.length} selected as Workspace…`
-                        : 'Select accounts first to save group'}
-                    </span>
-                  </button>
-                ) : (
-                  <form
-                    onSubmit={async (e) => {
-                      e.preventDefault()
-                      const name = newWorkspaceName.trim()
-                      if (!name || activeAccountIds.length === 0) return
-                      const usedShortcuts = new Set(workspaces.map((w) => w.shortcutIndex).filter(Boolean))
-                      let nextShortcut: number | undefined
-                      for (let i = 2; i <= 9; i++) {
-                        if (!usedShortcuts.has(i)) {
-                          nextShortcut = i
-                          break
-                        }
-                      }
-                      const color = COLOR_SWATCHES[workspaces.length % COLOR_SWATCHES.length]
-                      await window.glassmail.saveWorkspace({
-                        id: `ws-${Date.now()}`,
-                        name,
-                        accountIds: [...activeAccountIds],
-                        color,
-                        shortcutIndex: nextShortcut
-                      })
-                      setNewWorkspaceName('')
-                      setAddingWorkspace(false)
-                      setShowWorkspacesMenu(false)
-                      await refreshAll()
-                      showToast(`Saved workspace "${name}"`)
-                    }}
-                    className="space-y-1.5 px-1 py-0.5"
-                  >
-                    <input
-                      autoFocus
-                      value={newWorkspaceName}
-                      onChange={(e) => setNewWorkspaceName(e.target.value)}
-                      placeholder="Workspace name (e.g. Work)"
-                      className="w-full rounded-md border bg-transparent px-2 py-1 text-[12px] outline-none"
-                      style={{ borderColor: 'var(--border-strong)' }}
-                    />
-                    <div className="flex justify-end gap-1">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setAddingWorkspace(false)
-                          setNewWorkspaceName('')
-                        }}
-                        className="rounded px-2 py-0.5 text-[11px] hover:bg-[var(--bg-hover)]"
-                      >
-                        Cancel
-                      </button>
-                      <button
-                        type="submit"
-                        className="rounded px-2.5 py-0.5 text-[11px] font-semibold text-white"
-                        style={{ background: 'var(--accent-btn)' }}
-                      >
-                        Save
-                      </button>
-                    </div>
-                  </form>
-                )}
-              </div>
-            </div>
-          )}
-        </div>
-      </div>
 
       {/* Prominent Primary New Message CTA */}
       <div className="shrink-0 px-3 pb-1.5 pt-2.5">
@@ -1645,13 +1549,19 @@ export const Sidebar: React.FC<{ width?: number }> = ({ width = 244 }) => {
               const hasWash = isChecked && rowStyle === 'gradient'
               const hasBar = isChecked && (rowStyle === 'gradient' || rowStyle === 'bar')
               const isFocused = !allSelected && isChecked
+              const iconFg = getContrastForeground(acc.color)
               const accBg = isFocused
                 ? hasWash
-                  ? `linear-gradient(90deg, color-mix(in srgb, ${acc.color} 18%, var(--bg-selected)) 0%, var(--bg-selected) 68%)`
+                  ? `linear-gradient(90deg, color-mix(in srgb, ${acc.color} var(--account-wash-focused, 18%), var(--bg-selected)) 0%, var(--bg-selected) 68%)`
                   : 'var(--bg-selected)'
                 : hasWash
-                  ? `linear-gradient(90deg, color-mix(in srgb, ${acc.color} 13%, transparent) 0%, color-mix(in srgb, ${acc.color} 4%, transparent) 45%, transparent 82%)`
+                  ? `linear-gradient(90deg, color-mix(in srgb, ${acc.color} var(--account-wash-active, 13%), transparent) 0%, color-mix(in srgb, ${acc.color} var(--account-wash-tail, 4%), transparent) 45%, transparent 82%)`
                   : undefined
+              const hasSyncError = acc.isEnabled && !acc.isDemo && (acc.syncStatus === 'error' || Boolean(acc.syncError))
+              const syncErrorKind = hasSyncError
+                ? classifyAccountSyncError(acc.syncError, acc.syncErrorKind) || 'transient'
+                : null
+              const busySyncAction = busySyncAccountIds[acc.id]
               return (
                 <div key={acc.id}>
                   <div
@@ -1716,7 +1626,10 @@ export const Sidebar: React.FC<{ width?: number }> = ({ width = 244 }) => {
                     {hasBar && (
                       <span
                         className="pointer-events-none absolute bottom-1 left-0.5 top-1 w-[3px] rounded-full"
-                        style={{ background: acc.color, opacity: isFocused ? 1 : 0.85 }}
+                        style={{
+                          background: acc.color,
+                          opacity: isFocused ? 1 : 'var(--account-rail-opacity, 0.85)'
+                        }}
                       />
                     )}
                     <div className="flex min-w-0 flex-1 items-center gap-0.5">
@@ -1767,9 +1680,9 @@ export const Sidebar: React.FC<{ width?: number }> = ({ width = 244 }) => {
                             />
                           ) : isChecked ? (
                             acc.icon && acc.icon !== 'none' ? (
-                              <AccountIcon icon={acc.icon} size={11} color="#ffffff" />
+                              <AccountIcon icon={acc.icon} size={11} color={iconFg} />
                             ) : (
-                              <Check size={10} className="text-white" strokeWidth={3} />
+                              <Check size={10} style={{ color: iconFg }} strokeWidth={3} />
                             )
                           ) : acc.icon && acc.icon !== 'none' ? (
                             <AccountIcon icon={acc.icon} size={10} color={acc.color} />
@@ -1805,9 +1718,11 @@ export const Sidebar: React.FC<{ width?: number }> = ({ width = 244 }) => {
                           {acc.email}
                           {acc.isDemo ? ' · Demo' : ''}
                           {!acc.isEnabled ? (
-                            <span style={{ color: '#d99a1e' }}> · Paused</span>
-                          ) : acc.syncError ? (
-                            <span style={{ color: 'var(--danger)' }}> · Sync issue</span>
+                            <span style={{ color: 'var(--warning)' }}> · Paused</span>
+                          ) : hasSyncError ? (
+                            <span style={{ color: 'var(--danger)' }}>
+                              {syncErrorKind === 'auth' ? ' · Needs reconnect' : ' · Sync error'}
+                            </span>
                           ) : null}
                         </span>
                       </button>
@@ -1835,6 +1750,64 @@ export const Sidebar: React.FC<{ width?: number }> = ({ width = 244 }) => {
                       {renderCounts(acc.totalCount, acc.unreadCount)}
                     </div>
                   </div>
+
+                  {hasSyncError && (
+                    <div
+                      data-account-sync-error={acc.id}
+                      data-sync-error-kind={syncErrorKind || 'transient'}
+                      className="mx-1 mt-1 flex items-center justify-between gap-2 rounded-lg border px-2 py-1 text-[11px]"
+                      style={{
+                        background: 'rgba(240, 96, 96, 0.10)',
+                        borderColor: 'rgba(240, 96, 96, 0.25)',
+                        color: 'var(--danger)'
+                      }}
+                    >
+                      <span
+                        className="flex min-w-0 items-center gap-1.5"
+                        title={acc.syncError || 'Sync failed'}
+                      >
+                        <AlertCircle size={12} className="shrink-0" />
+                        <span className="truncate">
+                          {syncErrorKind === 'auth'
+                            ? 'Authorization expired'
+                            : acc.syncError || 'Sync failed'}
+                        </span>
+                      </span>
+                      {syncErrorKind === 'auth' ? (
+                        <button
+                          type="button"
+                          disabled={Boolean(busySyncAction)}
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            void handleReconnectAccount(acc)
+                          }}
+                          aria-label={`Reconnect ${acc.name}`}
+                          className="shrink-0 rounded-md px-2 py-0.5 text-[10.5px] font-semibold text-white transition hover:brightness-110 disabled:opacity-60"
+                          style={{ background: 'var(--danger)' }}
+                        >
+                          {busySyncAction === 'reconnect' ? 'Reconnecting…' : 'Reconnect'}
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={Boolean(busySyncAction) || isSyncing}
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            void handleRetryAccountSync(acc)
+                          }}
+                          aria-label={`Retry sync for ${acc.name}`}
+                          className="shrink-0 rounded-md border px-2 py-0.5 text-[10.5px] font-semibold transition hover:bg-[var(--bg-hover)] disabled:opacity-60"
+                          style={{
+                            borderColor: 'rgba(240, 96, 96, 0.45)',
+                            color: 'var(--danger)',
+                            background: 'var(--bg-main)'
+                          }}
+                        >
+                          {busySyncAction === 'retry' ? 'Retrying…' : 'Retry'}
+                        </button>
+                      )}
+                    </div>
+                  )}
 
                   {/* Per-account folder tree: System folders first, 1px divider, nested custom folders, hidden toggle */}
                   {isExpanded && (
@@ -2276,7 +2249,7 @@ export const Sidebar: React.FC<{ width?: number }> = ({ width = 244 }) => {
                     title={c}
                   >
                     {editColor.toLowerCase() === c.toLowerCase() && (
-                      <Check size={13} className="text-white" strokeWidth={3} />
+                      <Check size={13} style={{ color: getContrastForeground(c) }} strokeWidth={3} />
                     )}
                   </button>
                 ))}
@@ -2303,6 +2276,7 @@ export const Sidebar: React.FC<{ width?: number }> = ({ width = 244 }) => {
               <div className="grid grid-cols-7 gap-1.5">
                 {ACCOUNT_ICON_OPTIONS.map((opt) => {
                   const active = editIcon === opt.id
+                  const activeFg = getContrastForeground(editColor)
                   return (
                     <button
                       key={opt.id}
@@ -2312,17 +2286,17 @@ export const Sidebar: React.FC<{ width?: number }> = ({ width = 244 }) => {
                       style={{
                         borderColor: active ? editColor : 'var(--border-subtle)',
                         background: active ? editColor : 'var(--bg-main)',
-                        color: active ? '#ffffff' : 'var(--text-secondary)'
+                        color: active ? activeFg : 'var(--text-secondary)'
                       }}
                       title={opt.label}
                     >
                       {opt.id === 'none' ? (
                         <span
                           className="h-2.5 w-2.5 rounded-full"
-                          style={{ background: active ? '#ffffff' : editColor }}
+                          style={{ background: active ? activeFg : editColor }}
                         />
                       ) : (
-                        <AccountIcon icon={opt.id} size={14} color={active ? '#ffffff' : undefined} />
+                        <AccountIcon icon={opt.id} size={14} color={active ? activeFg : undefined} />
                       )}
                     </button>
                   )

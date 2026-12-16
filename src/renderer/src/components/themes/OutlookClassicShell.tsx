@@ -26,7 +26,8 @@ import {
   ShieldAlert,
   Sparkles,
   Trash2,
-  X
+  X,
+  Zap
 } from 'lucide-react'
 import { useAppStore } from '../../store/useAppStore'
 import { getDateGroupLabel } from '../../utils/dateGroups'
@@ -34,19 +35,35 @@ import { EmailHtmlBody } from '../EmailHtmlBody'
 import { plainTextToSafeHtml } from '../../utils/sanitizeHtml'
 import { AttachmentBar } from '../AttachmentBar'
 import { CalendarView } from '../CalendarView'
+import { ErrorBoundary } from '../ErrorBoundary'
 import { TriageView } from '../TriageView'
 import { SubscriptionsView } from '../SubscriptionsView'
+import { AutopilotView } from '../AutopilotView'
 import { AssistantView } from '../AssistantView'
 import { TodayBrief } from '../TodayBrief'
+import { EmptyAccountsWelcome } from '../EmptyAccountsWelcome'
 import { DemoModeBanner } from '../DemoModeBanner'
 import { RunningVersionBadge, UpdateAvailableButton, UpdateProgressBanner } from '../UpdateControls'
-import { AISetupCard } from '../AISetupCard'
+import { AISetupCard, isRendererAIUnconfigured } from '../AISetupCard'
+import { AIDraftCard, buildAIDraftSendPayload } from '../AIDraftCard'
+import { AccountBadge } from '../AccountIcon'
 import { buildReplyComposerState } from '../../utils/replyHelper'
 import { buildFolderTree, renderFolderIcon, type FolderTreeNode } from '../../utils/folderTree'
 import { useInstantRowHover } from '../../hooks/useInstantRowHover'
+import { usePaneZoom } from '../../hooks/usePaneZoom'
 import { resolveRowActionTargets } from '../../utils/threadSelection'
 import appIcon from '../../assets/icon.png'
-import type { Account, Folder, InboxCategory, MailboxId, Message, ThreadAISummary, ThreadSummary } from '../../../../shared/types'
+import type {
+  Account,
+  Folder,
+  InboxCategory,
+  MailboxId,
+  Message,
+  ThreadAISummary,
+  ThreadDetail,
+  ThreadPreDraft,
+  ThreadSummary
+} from '../../../../shared/types'
 
 const THREAD_DND_MIME = 'application/x-everybox-threads'
 
@@ -118,10 +135,21 @@ export const OutlookClassicShell: React.FC<{
     setStarredThreads,
     setReadThreads,
     triggerSync,
+    refreshAll,
     refreshTodayEvents,
     saveSettings,
-    showToast
+    showToast,
+    preDrafts,
+    voiceProfiles,
+    pendingDraftThreadId,
+    clearPendingDraft,
+    dismissPreDraft,
+    queueSendWithUndo
   } = useAppStore()
+
+  const { ref: sidebarZoomRef, zoom: sidebarZoom, zoomBadge: sidebarZoomBadge } = usePaneZoom<HTMLElement>('sidebar')
+  const { ref: listZoomRef, zoom: listZoom, zoomBadge: listZoomBadge } = usePaneZoom<HTMLElement>('list')
+  const { ref: readerZoomRef, zoom: readerZoom, zoomBadge: readerZoomBadge } = usePaneZoom<HTMLElement>('reader')
 
   const isDark = ['dark', 'black', 'graphite'].includes(settings?.theme || 'dark')
   const showDateGroups = settings?.showDateGroups !== false
@@ -137,11 +165,20 @@ export const OutlookClassicShell: React.FC<{
   const [localFilter, setLocalFilter] = useState('')
   const [summary, setSummary] = useState<ThreadAISummary | null>(null)
   const [loadingSummary, setLoadingSummary] = useState(false)
+  const [draftingThreadId, setDraftingThreadId] = useState<string | null>(null)
+  const [draftStreamingText, setDraftStreamingText] = useState('')
+  const [draftError, setDraftError] = useState<{ message: string; retryable?: boolean } | null>(null)
+  const [draftUnconfigured, setDraftUnconfigured] = useState(false)
+  const [localPreDraft, setLocalPreDraft] = useState<ThreadPreDraft | null>(null)
+  const [editablePreDraftBody, setEditablePreDraftBody] = useState('')
+  const [selectedVoiceId, setSelectedVoiceId] = useState<string | undefined>(undefined)
   const [showSnoozeMenu, setShowSnoozeMenu] = useState(false)
   const [expandedMsgIds, setExpandedMsgIds] = useState<Record<string, boolean>>({})
 
   const scrollContainerRef = useRef<HTMLDivElement | null>(null)
   const latestMsgRef = useRef<HTMLElement | null>(null)
+  const draftCardRef = useRef<HTMLDivElement | null>(null)
+  const activeDraftRequestIdRef = useRef<string | null>(null)
   const initializedThreadIdRef = useRef<string | null>(null)
   const [threadDropTargetKey, setThreadDropTargetKey] = useState<string | null>(null)
   const springLoadTimerRef = useRef<number | null>(null)
@@ -209,11 +246,121 @@ export const OutlookClassicShell: React.FC<{
   })
   const [assistantWidth] = useState<number>(380)
 
+  const loadingDraft = Boolean(selectedThread && draftingThreadId === selectedThread.id)
+  const activePreDraft =
+    localPreDraft && localPreDraft.threadId === selectedThread?.id && localPreDraft.status !== 'dismissed'
+      ? localPreDraft
+      : preDrafts.find((p) => p.threadId === selectedThread?.id && p.status !== 'dismissed') || null
+
+  useEffect(() => {
+    setEditablePreDraftBody(activePreDraft?.body || '')
+  }, [activePreDraft?.threadId, activePreDraft?.body])
+
   useEffect(() => {
     setSummary(null)
     setLoadingSummary(false)
+    setLocalPreDraft(null)
+    setDraftStreamingText('')
+    setDraftError(null)
+    setDraftUnconfigured(false)
+    activeDraftRequestIdRef.current = null
     setShowSnoozeMenu(false)
   }, [selectedThread?.id])
+
+  useEffect(() => {
+    const unsubscribe = window.glassmail?.onAIStream?.((ev) => {
+      if (ev.kind !== 'draft' || ev.requestId !== activeDraftRequestIdRef.current) return
+      if (ev.done) return
+      setDraftStreamingText(ev.accumulated)
+    })
+    return () => {
+      if (typeof unsubscribe === 'function') unsubscribe()
+    }
+  }, [])
+
+  const generateAIDraft = async (voiceProfileId?: string) => {
+    if (!selectedThread) return
+    setDraftError(null)
+    setDraftStreamingText('')
+    if (isRendererAIUnconfigured(settings?.ai)) {
+      setDraftUnconfigured(true)
+      return
+    }
+    setDraftUnconfigured(false)
+    const threadId = selectedThread.id
+    const requestId = `draft-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+    activeDraftRequestIdRef.current = requestId
+    setDraftingThreadId(threadId)
+    try {
+      const res = await window.glassmail.generatePreDraft({
+        threadId,
+        accountId: selectedThread.accountId,
+        voiceProfileId: voiceProfileId ?? selectedVoiceId,
+        requestId
+      })
+      if (activeDraftRequestIdRef.current !== requestId) return
+      if (res.unconfigured) {
+        setDraftUnconfigured(true)
+      } else if (res.ok && res.preDraft) {
+        setLocalPreDraft(res.preDraft)
+        await refreshAll()
+      } else {
+        setDraftError({
+          message: res.error || 'Could not generate AI draft',
+          retryable: res.retryable
+        })
+      }
+    } catch (err) {
+      if (activeDraftRequestIdRef.current !== requestId) return
+      setDraftError({
+        message: err instanceof Error ? err.message : 'Could not generate AI draft',
+        retryable: true
+      })
+    } finally {
+      if (activeDraftRequestIdRef.current === requestId) {
+        activeDraftRequestIdRef.current = null
+      }
+      setDraftStreamingText('')
+      setDraftingThreadId((cur) => (cur === threadId ? null : cur))
+    }
+  }
+
+  useEffect(() => {
+    if (!selectedThread || pendingDraftThreadId !== selectedThread.id) return
+    clearPendingDraft()
+    void generateAIDraft()
+  }, [selectedThread?.id, pendingDraftThreadId])
+
+  useEffect(() => {
+    if (loadingDraft) draftCardRef.current?.scrollIntoView({ block: 'nearest', behavior: 'auto' })
+  }, [selectedThread?.id, loadingDraft])
+
+  const openDraftInComposer = (detail: ThreadDetail, msg: Message) => {
+    openComposer({
+      mode: detail.messages.length > 1 ? 'reply' : 'new',
+      accountId: detail.accountId,
+      to: msg.to.map((p) => p.email).filter(Boolean).join(', '),
+      cc: msg.cc.map((p) => p.email).filter(Boolean).join(', '),
+      bcc: msg.bcc.map((p) => p.email).filter(Boolean).join(', '),
+      subject: msg.subject || detail.subject,
+      body: msg.bodyText || '',
+      bodyHtml: msg.bodyHtml || undefined,
+      replyToThreadId: detail.messages.length > 1 ? detail.id : undefined,
+      draftThreadId: detail.messages.length === 1 ? detail.id : undefined,
+      draftRemoteId: msg.remoteId,
+      attachments: msg.attachments
+        .filter((a) => !a.isInline)
+        .map((a) => ({
+          id: a.id,
+          filename: a.filename,
+          mimeType: a.mimeType,
+          size: a.size,
+          localPath: a.localPath,
+          remoteMessageId: msg.remoteId,
+          remoteAttachmentId: a.remoteAttachmentId
+        }))
+    })
+  }
 
   useEffect(() => {
     if (!selectedThread) {
@@ -539,7 +686,7 @@ export const OutlookClassicShell: React.FC<{
                 e.stopPropagation()
                 toggleFolderExpanded(node.key)
               }}
-              className="mr-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded hover:bg-black/10"
+              className="mr-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded hover:bg-[var(--bg-hover)]"
               aria-label={isExpanded ? `Collapse ${node.name}` : `Expand ${node.name}`}
             >
               {isExpanded ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
@@ -588,7 +735,7 @@ export const OutlookClassicShell: React.FC<{
     >
       {/* 1. Office Blue Title Bar */}
       <header
-        className="app-drag app-titlebar-right-inset flex h-9 shrink-0 items-center justify-between gap-2 pl-2.5"
+        className="app-drag app-titlebar-right-inset flex h-[36px] shrink-0 items-center justify-between gap-2 pl-2.5"
         style={{ background: c.titleBg, color: c.titleText }}
       >
         {/* Quick Access Toolbar + App Title */}
@@ -638,7 +785,7 @@ export const OutlookClassicShell: React.FC<{
             className="min-w-0 flex-1 bg-transparent text-[12px] outline-none placeholder:opacity-70"
           />
           {searchQuery && (
-            <button type="button" onClick={() => void clearSearch()} className="rounded p-0.5 hover:bg-black/10">
+            <button type="button" onClick={() => void clearSearch()} className="rounded p-0.5 hover:bg-[var(--bg-hover)]">
               <X size={12} />
             </button>
           )}
@@ -683,7 +830,7 @@ export const OutlookClassicShell: React.FC<{
               <button
                 key={t.id}
                 onClick={() => setRibbonTab(t.id)}
-                className="relative h-full px-3 text-[12px] transition hover:bg-black/5"
+                className="relative h-full px-3 text-[12px] transition hover:bg-[var(--bg-hover)]"
                 style={{
                   fontWeight: active ? 600 : 400,
                   color: active ? c.text : c.textSec
@@ -702,7 +849,7 @@ export const OutlookClassicShell: React.FC<{
           <div className="flex-1" />
           <button
             onClick={() => openSettings('themes')}
-            className="rounded px-2 py-0.5 text-[11px] transition hover:bg-black/5"
+            className="rounded px-2 py-0.5 text-[11px] transition hover:bg-[var(--bg-hover)]"
             style={{ color: c.textMuted }}
             title="Switch Experience Theme"
           >
@@ -926,12 +1073,18 @@ export const OutlookClassicShell: React.FC<{
             {[
               { id: 'mail' as const, label: 'Mail', icon: <Mail size={18} />, active: activeView === 'mail' },
               { id: 'calendar' as const, label: 'Calendar', icon: <Calendar size={18} />, active: activeView === 'calendar' },
+              {
+                id: 'autopilot' as const,
+                label: 'Autopilot',
+                icon: <Zap size={18} fill={activeView === 'autopilot' ? '#f5b841' : 'none'} style={activeView === 'autopilot' ? { color: '#e5a424' } : undefined} />,
+                active: activeView === 'autopilot'
+              },
               { id: 'subscriptions' as const, label: 'Subscriptions', icon: <Newspaper size={18} />, active: activeView === 'subscriptions' }
             ].map((item) => (
               <button
                 key={item.id}
                 onClick={() => setActiveView(item.id)}
-                className="relative flex h-10 w-full items-center justify-center transition hover:bg-black/5"
+                className="relative flex h-10 w-full items-center justify-center transition hover:bg-[var(--bg-hover)]"
                 style={{ color: item.active ? c.blue : c.textSec }}
                 title={item.label}
               >
@@ -943,7 +1096,7 @@ export const OutlookClassicShell: React.FC<{
             ))}
             <button
               onClick={toggleAssistant}
-              className="relative flex h-10 w-full items-center justify-center transition hover:bg-black/5"
+              className="relative flex h-10 w-full items-center justify-center transition hover:bg-[var(--bg-hover)]"
               style={{ color: assistantOpen ? c.blue : c.textSec }}
               title="AI Assistant"
             >
@@ -956,7 +1109,7 @@ export const OutlookClassicShell: React.FC<{
 
           <button
             onClick={() => openSettings('accounts')}
-            className="flex h-10 w-full items-center justify-center transition hover:bg-black/5"
+            className="flex h-10 w-full items-center justify-center transition hover:bg-[var(--bg-hover)]"
             style={{ color: c.textSec }}
             title="Settings"
           >
@@ -968,9 +1121,12 @@ export const OutlookClassicShell: React.FC<{
         {sidebarVisible && activeView !== 'triage' && (
           <>
             <aside
-              className="flex h-full shrink-0 flex-col overflow-y-auto border-r py-2"
+              ref={sidebarZoomRef}
+              className="relative flex h-full shrink-0 flex-col overflow-hidden border-r"
               style={{ width: folderPaneWidth, background: c.folderBg, borderColor: c.border }}
             >
+              {sidebarZoomBadge}
+              <div className="flex-1 overflow-y-auto py-2" style={{ zoom: sidebarZoom }}>
               {/* Favorites */}
               <div className="mb-2">
                 <button
@@ -1072,7 +1228,7 @@ export const OutlookClassicShell: React.FC<{
                           onClick={() =>
                             setExpandedAccounts((prev) => ({ ...prev, [acc.id]: !prev[acc.id] }))
                           }
-                          className="rounded p-0.5 hover:bg-black/10"
+                          className="rounded p-0.5 hover:bg-[var(--bg-hover)]"
                         >
                           {isExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
                         </button>
@@ -1081,7 +1237,7 @@ export const OutlookClassicShell: React.FC<{
                           className="flex min-w-0 flex-1 items-center gap-1.5 truncate text-left"
                           title={`Focus ${acc.email}`}
                         >
-                          <span className="h-2 w-2 shrink-0 rounded-full" style={{ background: acc.color }} />
+                          <AccountBadge icon={acc.icon} color={acc.color} size="xs" title={acc.email} />
                           <span className="truncate">{acc.email}</span>
                         </button>
                         <span className="pr-1">{renderOutlookCounts(acc.totalCount, acc.unreadCount)}</span>
@@ -1146,6 +1302,7 @@ export const OutlookClassicShell: React.FC<{
                   )
                 })}
               </div>
+              </div>
             </aside>
 
             <div
@@ -1158,14 +1315,35 @@ export const OutlookClassicShell: React.FC<{
         )}
 
         {/* Active Center / Right Views */}
-        {activeView === 'calendar' && <CalendarView />}
-        {activeView === 'triage' && <TriageView />}
-        {activeView === 'subscriptions' && <SubscriptionsView />}
+        {activeView === 'calendar' && (
+          <ErrorBoundary paneName="Calendar">
+            <CalendarView />
+          </ErrorBoundary>
+        )}
+        {activeView === 'triage' && (
+          <ErrorBoundary paneName="Triage">
+            <TriageView />
+          </ErrorBoundary>
+        )}
+        {activeView === 'subscriptions' && (
+          <ErrorBoundary paneName="Subscriptions">
+            <SubscriptionsView />
+          </ErrorBoundary>
+        )}
+        {activeView === 'autopilot' && (
+          <ErrorBoundary paneName="Autopilot">
+            <AutopilotView />
+          </ErrorBoundary>
+        )}
         {(activeView === 'mail' || activeView === 'assistant') && (
+          accounts.length === 0 ? (
+            <EmptyAccountsWelcome />
+          ) : (
           <>
             {/* Message List Pane */}
             <section
-              className="flex h-full shrink-0 flex-col border-r"
+              ref={listZoomRef}
+              className="relative flex h-full shrink-0 flex-col border-r"
               style={{
                 width: readingPaneVisible ? listPaneWidth : '100%',
                 flex: readingPaneVisible ? undefined : 1,
@@ -1173,6 +1351,8 @@ export const OutlookClassicShell: React.FC<{
                 borderColor: c.border
               }}
             >
+              {listZoomBadge}
+              <div className="flex min-h-0 flex-1 flex-col" style={{ zoom: listZoom }}>
               {/* Classic Outlook List Header */}
               <div className="border-b px-3 py-2" style={{ borderColor: c.border }}>
                 <div className="flex items-center justify-between gap-2">
@@ -1215,7 +1395,7 @@ export const OutlookClassicShell: React.FC<{
                       setSortField(next)
                       setSortAsc(next === 'sender' || next === 'subject')
                     }}
-                    className="rounded px-1.5 py-0.5 text-[11px] transition hover:bg-black/5"
+                    className="rounded px-1.5 py-0.5 text-[11px] transition hover:bg-[var(--bg-hover)]"
                     style={{ color: c.textMuted }}
                     title="Cycle sort order"
                   >
@@ -1315,7 +1495,7 @@ export const OutlookClassicShell: React.FC<{
                             onMouseDown={(e) => {
                               if (e.shiftKey || e.ctrlKey || e.metaKey) e.preventDefault()
                             }}
-                            onClick={(e) => {
+                            onClick={async (e) => {
                               if (e.shiftKey) {
                                 e.preventDefault()
                                 checkThreadRange(t.id, visibleThreadIds)
@@ -1328,6 +1508,16 @@ export const OutlookClassicShell: React.FC<{
                               }
                               if (checkedThreadIds.length > 0) {
                                 clearCheckedThreads()
+                              }
+                              if (activeMailbox === 'drafts') {
+                                const detail = await window.glassmail.getThread(t.id)
+                                const msg =
+                                  [...(detail?.messages || [])].reverse().find((m) => m.isDraft) ||
+                                  detail?.messages[detail.messages.length - 1]
+                                if (detail && msg) {
+                                  openDraftInComposer(detail, msg)
+                                  return
+                                }
                               }
                               void selectThread(t.id)
                             }}
@@ -1350,9 +1540,10 @@ export const OutlookClassicShell: React.FC<{
                             <div className="flex items-center justify-between gap-2">
                               <div className="flex min-w-0 items-center gap-1.5">
                                 {activeAccountIds.length !== 1 && (
-                                  <span
-                                    className="h-2 w-2 shrink-0 rounded-full"
-                                    style={{ background: t.accountColor }}
+                                  <AccountBadge
+                                    icon={t.accountIcon}
+                                    color={t.accountColor}
+                                    size="xs"
                                     title={t.accountEmail}
                                   />
                                 )}
@@ -1387,7 +1578,7 @@ export const OutlookClassicShell: React.FC<{
                                         void toggleReadThread(t.id, t.isRead)
                                       }
                                     }}
-                                    className="rounded p-0.5 hover:bg-black/10"
+                                    className="rounded p-0.5 hover:bg-[var(--bg-hover)]"
                                     title={
                                       isBulkHover
                                         ? anyBulkUnread
@@ -1409,7 +1600,7 @@ export const OutlookClassicShell: React.FC<{
                                         void toggleStarThread(t.id, t.isStarred)
                                       }
                                     }}
-                                    className="rounded p-0.5 hover:bg-black/10"
+                                    className="rounded p-0.5 hover:bg-[var(--bg-hover)]"
                                     title={
                                       isBulkHover
                                         ? anyBulkUnstarred
@@ -1431,7 +1622,7 @@ export const OutlookClassicShell: React.FC<{
                                       e.stopPropagation()
                                       void trashThreads(hoverTargetIds)
                                     }}
-                                    className="rounded p-0.5 hover:bg-black/10"
+                                    className="rounded p-0.5 hover:bg-[var(--bg-hover)]"
                                     title={isBulkHover ? `Delete ${hoverCount} selected` : 'Delete'}
                                   >
                                     <Trash2 size={12} style={{ color: '#d13438' }} />
@@ -1478,6 +1669,7 @@ export const OutlookClassicShell: React.FC<{
                   })
                 )}
               </div>
+              </div>
             </section>
 
             {/* Resizer between List and Reading Pane */}
@@ -1491,9 +1683,16 @@ export const OutlookClassicShell: React.FC<{
                 />
 
                 {/* Right Reading Pane */}
-                <section className="flex min-w-0 flex-1 flex-col overflow-hidden" style={{ background: c.readerBg }}>
+                <section
+                  ref={readerZoomRef}
+                  data-reading-pane="true"
+                  className="relative flex min-w-0 flex-1 flex-col overflow-hidden"
+                  style={{ background: c.readerBg }}
+                >
+                  {readerZoomBadge}
                   {selectedThread ? (
                     <div ref={scrollContainerRef} className="flex h-full flex-col overflow-y-auto">
+                      <div className="flex min-h-full flex-col" style={{ zoom: readerZoom }}>
                       {/* Subject Header */}
                       <div
                         className="border-b px-6 py-3.5"
@@ -1512,7 +1711,7 @@ export const OutlookClassicShell: React.FC<{
                                   })
                                   setExpandedMsgIds(next)
                                 }}
-                                className="inline-flex items-center gap-1 rounded-[3px] border px-2.5 py-1 text-[11.5px] font-medium transition hover:bg-black/5"
+                                className="inline-flex items-center gap-1 rounded-[3px] border px-2.5 py-1 text-[11.5px] font-medium transition hover:bg-[var(--bg-hover)]"
                                 style={{ borderColor: c.border, color: c.textSec }}
                               >
                                 {selectedThread.messages.every((m) => expandedMsgIds[m.id] !== false)
@@ -1521,9 +1720,18 @@ export const OutlookClassicShell: React.FC<{
                               </button>
                             )}
                             <button
+                              onClick={() => void generateAIDraft()}
+                              disabled={loadingDraft}
+                              className="inline-flex items-center gap-1 rounded-[3px] border px-2.5 py-1 text-[11.5px] font-medium transition hover:bg-[var(--bg-hover)]"
+                              style={{ borderColor: c.border, color: c.blue }}
+                            >
+                              <Sparkles size={12} />
+                              {loadingDraft ? 'Drafting…' : 'AI Draft'}
+                            </button>
+                            <button
                               onClick={() => void handleSummarize()}
                               disabled={loadingSummary}
-                              className="inline-flex items-center gap-1 rounded-[3px] border px-2.5 py-1 text-[11.5px] font-medium transition hover:bg-black/5"
+                              className="inline-flex items-center gap-1 rounded-[3px] border px-2.5 py-1 text-[11.5px] font-medium transition hover:bg-[var(--bg-hover)]"
                               style={{ borderColor: c.border, color: c.blue }}
                             >
                               <Sparkles size={12} />
@@ -1533,14 +1741,163 @@ export const OutlookClassicShell: React.FC<{
                               className="inline-flex items-center gap-1.5 rounded-[3px] border px-2 py-1 text-[11px]"
                               style={{ borderColor: c.border, color: c.textMuted }}
                             >
-                              <span
-                                className="h-2 w-2 rounded-full"
-                                style={{ background: selectedThread.accountColor }}
+                              <AccountBadge
+                                icon={selectedThread.accountIcon}
+                                color={selectedThread.accountColor}
+                                size="xs"
+                                title={selectedThread.accountEmail}
                               />
                               {selectedThread.accountEmail}
                             </span>
                           </div>
                         </div>
+
+                        {draftUnconfigured ? (
+                          <div className="mt-3">
+                            <AISetupCard
+                              compact
+                              onConfigured={() => {
+                                setDraftUnconfigured(false)
+                                void generateAIDraft()
+                              }}
+                            />
+                          </div>
+                        ) : (loadingDraft || activePreDraft || draftError) ? (
+                          <div ref={draftCardRef} className="mt-3">
+                            <AIDraftCard
+                              thread={selectedThread}
+                              latestMsg={selectedThread.messages[selectedThread.messages.length - 1]}
+                              settings={settings}
+                              preDraft={activePreDraft}
+                              loading={loadingDraft}
+                              streamingText={draftStreamingText}
+                              error={draftError}
+                              body={editablePreDraftBody}
+                              onBodyChange={setEditablePreDraftBody}
+                              voiceProfiles={voiceProfiles}
+                              selectedVoiceId={selectedVoiceId}
+                              onSelectVoice={(voiceId) => {
+                                setSelectedVoiceId(voiceId)
+                                void generateAIDraft(voiceId)
+                              }}
+                              onDismiss={async () => {
+                                setLocalPreDraft(null)
+                                setDraftError(null)
+                                if (activePreDraft) {
+                                  await dismissPreDraft(selectedThread.id)
+                                }
+                              }}
+                              onOpenAISettings={() => openSettings('ai')}
+                              onSend={async () => {
+                                if (!activePreDraft || !editablePreDraftBody.trim()) return
+                                const latestMsg = selectedThread.messages[selectedThread.messages.length - 1]
+                                const account = accounts.find((a) => a.id === selectedThread.accountId)
+                                const { payload, composerFallback } = buildAIDraftSendPayload({
+                                  thread: selectedThread,
+                                  latestMsg,
+                                  bodyText: editablePreDraftBody,
+                                  fallbackSubject: activePreDraft.subject,
+                                  account,
+                                  settings
+                                })
+                                if (!payload) {
+                                  openComposer(composerFallback)
+                                  return
+                                }
+                                setLocalPreDraft(null)
+                                await window.glassmail.deletePreDraft(selectedThread.id)
+                                await refreshAll()
+                                queueSendWithUndo(payload, composerFallback, settings?.undoSendSeconds ?? 5)
+                              }}
+                              onOpenInComposer={async () => {
+                                if (!activePreDraft) return
+                                const latestMsg = selectedThread.messages[selectedThread.messages.length - 1]
+                                const baseState = buildReplyComposerState(selectedThread, 'reply', latestMsg, {
+                                  outlookPrefixes: true
+                                })
+                                openComposer({
+                                  ...baseState,
+                                  subject: baseState.subject || activePreDraft.subject,
+                                  body: editablePreDraftBody
+                                })
+                                setLocalPreDraft(null)
+                                await window.glassmail.deletePreDraft(selectedThread.id)
+                                await refreshAll()
+                              }}
+                              onRegenerate={() => void generateAIDraft()}
+                              onToggleAlwaysAutoDraft={async () => {
+                                const latestMsg = selectedThread.messages[selectedThread.messages.length - 1]
+                                if (!latestMsg?.from.email || !settings) return
+                                const sender = latestMsg.from.email.toLowerCase()
+                                const alwaysList = settings.autopilot?.preDraftAlwaysSenders || []
+                                const isAlways = alwaysList.some((s) => s.toLowerCase() === sender)
+                                const prevSettings = settings
+                                const nextAlways = isAlways
+                                  ? alwaysList.filter((s) => s.toLowerCase() !== sender)
+                                  : Array.from(new Set([...alwaysList, sender]))
+                                const nextExcluded = (settings.autopilot?.preDraftExcludedSenders || []).filter(
+                                  (s) => s.toLowerCase() !== sender
+                                )
+                                await saveSettings({
+                                  ...settings,
+                                  autopilot: {
+                                    ...settings.autopilot,
+                                    autoPreDraftPeople: Boolean(settings.autopilot?.autoPreDraftPeople),
+                                    preDraftDisabledAccountIds: settings.autopilot?.preDraftDisabledAccountIds || [],
+                                    preDraftAlwaysSenders: nextAlways,
+                                    preDraftExcludedSenders: isAlways
+                                      ? settings.autopilot?.preDraftExcludedSenders || []
+                                      : nextExcluded,
+                                    waitingDismissedThreadIds: settings.autopilot?.waitingDismissedThreadIds || [],
+                                    autoClean2FAHours: settings.autopilot?.autoClean2FAHours ?? null
+                                  }
+                                })
+                                await refreshAll()
+                                showToast(
+                                  isAlways
+                                    ? `Removed ${sender} from Always auto-draft`
+                                    : `Will always auto-draft replies for ${sender}`,
+                                  async () => {
+                                    await saveSettings(prevSettings)
+                                    await refreshAll()
+                                  }
+                                )
+                              }}
+                              onExcludeSender={async () => {
+                                const latestMsg = selectedThread.messages[selectedThread.messages.length - 1]
+                                if (!latestMsg?.from.email || !settings) return
+                                const sender = latestMsg.from.email.toLowerCase()
+                                const alwaysList = settings.autopilot?.preDraftAlwaysSenders || []
+                                const prevList = settings.autopilot?.preDraftExcludedSenders || []
+                                const nextList = Array.from(new Set([...prevList, sender]))
+                                const nextAlways = alwaysList.filter((s) => s.toLowerCase() !== sender)
+                                const prevSettings = settings
+                                await saveSettings({
+                                  ...settings,
+                                  autopilot: {
+                                    ...settings.autopilot,
+                                    autoPreDraftPeople: Boolean(settings.autopilot?.autoPreDraftPeople),
+                                    preDraftDisabledAccountIds: settings.autopilot?.preDraftDisabledAccountIds || [],
+                                    preDraftAlwaysSenders: nextAlways,
+                                    preDraftExcludedSenders: nextList,
+                                    waitingDismissedThreadIds: settings.autopilot?.waitingDismissedThreadIds || [],
+                                    autoClean2FAHours: settings.autopilot?.autoClean2FAHours ?? null
+                                  }
+                                })
+                                setLocalPreDraft(null)
+                                await window.glassmail.setSenderPreference(sender, 'no_autodraft', true)
+                                await window.glassmail.deletePreDraft(selectedThread.id)
+                                const purged = await window.glassmail.deletePreDraftsBySender(sender)
+                                await refreshAll()
+                                const extra = purged.removed > 0 ? ` (cleared ${purged.removed + 1} drafts)` : ''
+                                showToast(`Won't pre-draft replies for ${sender}${extra}`, async () => {
+                                  await saveSettings(prevSettings)
+                                  await refreshAll()
+                                })
+                              }}
+                            />
+                          </div>
+                        ) : null}
 
                         {selectedThread.scamWarning && (
                           <div
@@ -1593,7 +1950,7 @@ export const OutlookClassicShell: React.FC<{
                               <article
                                 key={m.id}
                                 onClick={() => setExpandedMsgIds((prev) => ({ ...prev, [m.id]: true }))}
-                                className="flex cursor-pointer items-center justify-between gap-3 rounded-[4px] border px-3 py-2 transition hover:bg-black/5"
+                                className="flex cursor-pointer items-center justify-between gap-3 rounded-[4px] border px-3 py-2 transition hover:bg-[var(--bg-hover)]"
                                 style={{ background: c.readerHeaderBg, borderColor: c.border }}
                                 title="Click to expand message"
                               >
@@ -1627,7 +1984,7 @@ export const OutlookClassicShell: React.FC<{
                                 {isMulti && !isLatest && (
                                   <button
                                     onClick={() => setExpandedMsgIds((prev) => ({ ...prev, [m.id]: false }))}
-                                    className="mt-1 rounded p-0.5 hover:bg-black/10"
+                                    className="mt-1 rounded p-0.5 hover:bg-[var(--bg-hover)]"
                                     style={{ color: c.textMuted }}
                                     title="Collapse message"
                                   >
@@ -1646,13 +2003,33 @@ export const OutlookClassicShell: React.FC<{
                                     <span className="text-[12px] font-normal" style={{ color: c.textMuted }}>
                                       &lt;{m.from.email}&gt;
                                     </span>
-                                    {isMulti && isLatest && (
-                                      <span
-                                        className="rounded px-1.5 py-0.5 text-[10px] font-semibold"
-                                        style={{ background: c.selected, color: c.blue }}
-                                      >
-                                        Latest
-                                      </span>
+                                    {m.isDraft ? (
+                                      <>
+                                        <span
+                                          className="rounded px-1.5 py-0.5 text-[10px] font-semibold"
+                                          style={{ background: 'rgba(229, 83, 75, 0.14)', color: 'var(--danger)' }}
+                                        >
+                                          Unsent Draft
+                                        </span>
+                                        <button
+                                          type="button"
+                                          onClick={() => openDraftInComposer(selectedThread, m)}
+                                          className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[10.5px] font-semibold text-white transition hover:opacity-90"
+                                          style={{ background: c.bluePrimary }}
+                                        >
+                                          Edit &amp; Send
+                                        </button>
+                                      </>
+                                    ) : (
+                                      isMulti &&
+                                      isLatest && (
+                                        <span
+                                          className="rounded px-1.5 py-0.5 text-[10px] font-semibold"
+                                          style={{ background: c.selected, color: c.blue }}
+                                        >
+                                          Latest
+                                        </span>
+                                      )
                                     )}
                                   </div>
                                   <div className="mt-0.5 text-[11.5px]" style={{ color: c.textMuted }}>
@@ -1746,9 +2123,12 @@ export const OutlookClassicShell: React.FC<{
                           )
                         })}
                       </div>
+                      </div>
                     </div>
                   ) : showBriefOnEmpty ? (
-                    <TodayBrief />
+                    <ErrorBoundary paneName="Today Brief">
+                      <TodayBrief />
+                    </ErrorBoundary>
                   ) : (
                     <div className="flex h-full flex-col items-center justify-center gap-3 p-8 text-center">
                       <Mail size={40} strokeWidth={1.25} style={{ color: c.textMuted, opacity: 0.45 }} />
@@ -1777,9 +2157,18 @@ export const OutlookClassicShell: React.FC<{
               </>
             )}
           </>
+          )
         )}
 
-        {assistantOpen && activeView !== 'triage' && <AssistantView width={assistantWidth} />}
+        {assistantOpen && activeView !== 'triage' && (
+          <ErrorBoundary
+            paneName="AI Assistant"
+            fallbackClassName="flex h-full shrink-0 items-center justify-center border-l p-4"
+            fallbackStyle={{ width: assistantWidth, borderColor: c.border }}
+          >
+            <AssistantView width={assistantWidth} />
+          </ErrorBoundary>
+        )}
       </div>
 
       {/* 4. Classic Outlook Bottom Status Bar */}

@@ -548,12 +548,12 @@ export const AutopilotView: React.FC = () => {
               data-testid="autopilot-agent-cli-warning"
               className="flex flex-wrap items-start justify-between gap-4 rounded-2xl border px-5 py-4"
               style={{
-                background: 'color-mix(in srgb, #f5b841 10%, var(--bg-elevated))',
-                borderColor: 'color-mix(in srgb, #f5b841 42%, var(--border-subtle))'
+                background: 'var(--warning-soft)',
+                borderColor: 'color-mix(in srgb, var(--warning) 42%, var(--border-subtle))'
               }}
             >
               <div className="flex min-w-0 flex-1 items-start gap-3">
-                <AlertTriangle size={18} className="mt-0.5 shrink-0" style={{ color: '#e5a424' }} />
+                <AlertTriangle size={18} className="mt-0.5 shrink-0" style={{ color: 'var(--warning)' }} />
                 <div className="min-w-0">
                   <div className="text-[13.5px] font-semibold" style={{ color: 'var(--text-primary)' }}>
                     {activeAgentCliName} does not run unattended in the background
@@ -981,12 +981,12 @@ export const AutopilotView: React.FC = () => {
                     data-testid="autopilot-heuristic-fallback-notice"
                     className="mt-2.5 flex items-start gap-2 rounded-lg border px-3 py-2 text-[11.5px]"
                     style={{
-                      background: 'color-mix(in srgb, #f5b841 10%, var(--bg-elevated))',
-                      borderColor: 'color-mix(in srgb, #f5b841 38%, var(--border-subtle))',
+                      background: 'var(--warning-soft)',
+                      borderColor: 'color-mix(in srgb, var(--warning) 38%, var(--border-subtle))',
                       color: 'var(--text-secondary)'
                     }}
                   >
-                    <AlertTriangle size={13} className="mt-0.5 shrink-0" style={{ color: '#e5a424' }} />
+                    <AlertTriangle size={13} className="mt-0.5 shrink-0" style={{ color: 'var(--warning)' }} />
                     <span>
                       Compiled with keyword matching because AI was unavailable or unconfigured — review the conditions below before enabling.
                     </span>

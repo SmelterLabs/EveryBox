@@ -40,6 +40,32 @@ export interface CompanionReply {
 /** How far a request's timestamp may be from the desktop clock; also how long nonces are remembered. */
 export const COMPANION_CLOCK_SLACK_MS = 5 * 60_000
 
+/** Raised cap on raw knownMessageIds accepted by /sync (backwards compatible with older clients). */
+export const COMPANION_MAX_KNOWN_MESSAGE_IDS = 10_000
+/** Cap on compact 64-bit message-ID hashes sent in /sync so large mailboxes avoid re-downloading bodies. */
+export const COMPANION_MAX_KNOWN_MESSAGE_HASHES = 25_000
+
+/**
+ * Deterministic 64-bit hash (two independent 32-bit FNV-1a/Murmur-mixed lanes) encoded as 16 lowercase
+ * hex characters. Pure TypeScript with no Node or RN dependencies so desktop and mobile produce identical keys.
+ */
+export function hashCompanionMessageId(id: string): string {
+  let h1 = 0x811c9dc5
+  let h2 = 0x9e3779b9
+  for (let i = 0; i < id.length; i++) {
+    const ch = id.charCodeAt(i)
+    h1 = Math.imul(h1 ^ ch, 0x01000193)
+    h2 = Math.imul(h2 ^ (ch + i), 0x85ebca6b)
+  }
+  h1 = Math.imul(h1 ^ (h1 >>> 16), 0x85ebca6b)
+  h1 = Math.imul(h1 ^ (h1 >>> 13), 0xc2b2ae35)
+  h1 = (h1 ^ (h1 >>> 16)) >>> 0
+  h2 = Math.imul(h2 ^ (h2 >>> 16), 0xc2b2ae35)
+  h2 = Math.imul(h2 ^ (h2 >>> 13), 0x27d4eb2f)
+  h2 = (h2 ^ (h2 >>> 16)) >>> 0
+  return h1.toString(16).padStart(8, '0') + h2.toString(16).padStart(8, '0')
+}
+
 const PAIRING_LINK_PREFIX = 'everybox://pair-desktop?'
 
 const B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_'
