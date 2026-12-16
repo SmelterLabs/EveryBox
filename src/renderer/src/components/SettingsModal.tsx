@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react'
-import { AlertCircle, Check, ChevronDown, ChevronRight, Copy, Download, ExternalLink, Key, Keyboard, Layout, Mail, Moon, Palette, Plus, QrCode, RefreshCw, RotateCcw, Shield, Smartphone, Sparkles, Sun, Terminal, Trash2, Upload, X } from 'lucide-react'
+import { AlertCircle, ArrowUpCircle, Check, ChevronDown, ChevronRight, Copy, Download, ExternalLink, GitBranch, Key, Keyboard, Layout, Mail, Moon, Palette, Plus, QrCode, RefreshCw, RotateCcw, Server, Shield, Smartphone, Sparkles, Sun, Terminal, Trash2, Upload, X } from 'lucide-react'
 import QRCode from 'qrcode'
 import { useAppStore } from '../store/useAppStore'
 import { AccountBadge, isCustomAccountIcon, resizeImageFileToIconDataUrl } from './AccountIcon'
@@ -28,7 +28,8 @@ import type {
   ReaderWidth,
   ShortcutActionId,
   ThemeId,
-  UIThemeId
+  UIThemeId,
+  UpdateChannel
 } from '../../../shared/types'
 
 function formatModelLabel(m: DiscoveredModel): string {
@@ -54,9 +55,11 @@ export const SettingsModal: React.FC = () => {
     refreshAll,
     showToast,
     appVersion,
+    versionInfo,
     updateStatus,
     checkingForUpdates,
-    checkForUpdates
+    checkForUpdates,
+    openUpdateDialog
   } = useAppStore()
 
   const [tab, setTab] = useState(settingsInitialTab)
@@ -480,10 +483,20 @@ export const SettingsModal: React.FC = () => {
     { id: 'shortcuts', label: 'Shortcut Keys', icon: <Keyboard size={14} className="shrink-0" /> },
     { id: 'privacy', label: 'Privacy', icon: <Shield size={14} className="shrink-0" /> },
     { id: 'snippets', label: 'Snippets', icon: <Plus size={14} className="shrink-0" /> },
-    { id: 'mcp', label: 'MCP Agents', icon: <Terminal size={14} className="shrink-0" /> }
+    { id: 'mcp', label: 'MCP Agents', icon: <Terminal size={14} className="shrink-0" /> },
+    { id: 'updates', label: 'Updates', icon: <ArrowUpCircle size={14} className="shrink-0" /> }
   ]
   const activeTabLabel =
-    tab === 'themes' ? 'Appearance › Themes' : tabs.find((t) => t.id === tab)?.label || tab
+    tab === 'themes'
+      ? 'Appearance › Themes'
+      : tab === 'updates'
+        ? 'Updates & Version'
+        : tabs.find((t) => t.id === tab)?.label || tab
+  const runningVersionDisplay =
+    versionInfo?.runningVersionDisplay ||
+    updateStatus?.runningVersionDisplay ||
+    (appVersion ? `EveryBox v${appVersion}` : 'EveryBox')
+  const selectedUpdateChannel: UpdateChannel = draft.updateChannel === 'main' ? 'main' : 'stable'
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-3 sm:p-6" onClick={closeSettings}>
@@ -529,6 +542,13 @@ export const SettingsModal: React.FC = () => {
                     {t.icon}
                     <span className="truncate">{t.label}</span>
                   </span>
+                  {t.id === 'updates' && updateStatus?.updateAvailable && (
+                    <span
+                      className="h-2 w-2 shrink-0 rounded-full"
+                      style={{ background: '#10b981', boxShadow: '0 0 6px rgba(16, 185, 129, 0.8)' }}
+                      title="Update available"
+                    />
+                  )}
                   {t.hasSubmenu && (
                     <span
                       onClick={(e) => {
@@ -3511,34 +3531,227 @@ export const SettingsModal: React.FC = () => {
                 </div>
               </div>
             )}
+
+            {/* UPDATES & VERSION TAB */}
+            {tab === 'updates' && (
+              <div className="space-y-5">
+                {/* Running Version (separated from connected services) */}
+                <div
+                  className="rounded-xl border p-4"
+                  style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
+                >
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div>
+                      <div
+                        className="text-[11px] font-semibold uppercase tracking-wider"
+                        style={{ color: 'var(--text-muted)' }}
+                      >
+                        EveryBox Desktop
+                      </div>
+                      <div
+                        data-testid="settings-running-version"
+                        className="mt-1 font-mono text-[15px] font-semibold"
+                        style={{ color: 'var(--text-primary)' }}
+                      >
+                        {runningVersionDisplay}
+                      </div>
+                      <div className="mt-1 text-[12px]" style={{ color: 'var(--text-muted)' }}>
+                        {versionInfo?.isGitCheckout
+                          ? `Running from local git checkout${versionInfo.gitBranch ? ` (${versionInfo.gitBranch})` : ''}`
+                          : 'Installed desktop build'}
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={checkingForUpdates}
+                        onClick={() => void checkForUpdates({ channel: selectedUpdateChannel, force: true })}
+                        className="inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-[12px] font-medium transition hover:bg-[var(--bg-hover)] disabled:opacity-60"
+                        style={{ borderColor: 'var(--border-strong)', color: 'var(--text-secondary)' }}
+                      >
+                        <RefreshCw size={12} className={checkingForUpdates ? 'animate-spin' : ''} />
+                        <span>{checkingForUpdates ? 'Checking…' : 'Check for updates'}</span>
+                      </button>
+
+                      {updateStatus?.updateAvailable && (
+                        <button
+                          type="button"
+                          onClick={openUpdateDialog}
+                          className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-[12px] font-semibold text-white transition hover:brightness-110"
+                          style={{
+                            background: 'linear-gradient(135deg, #10b981, #059669)',
+                            boxShadow: '0 2px 10px rgba(16, 185, 129, 0.35)'
+                          }}
+                        >
+                          <ArrowUpCircle size={13} />
+                          <span>Update available</span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Update Status Summary */}
+                  <div
+                    className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t pt-3 text-[12px]"
+                    style={{ borderColor: 'var(--border-subtle)' }}
+                  >
+                    <div>
+                      {updateStatus?.error ? (
+                        <span style={{ color: 'var(--danger)' }}>{updateStatus.error}</span>
+                      ) : updateStatus?.updateAvailable ? (
+                        <span className="font-medium" style={{ color: '#10b981' }}>
+                          {updateStatus.channel === 'main'
+                            ? `${updateStatus.commitsBehind} commit${updateStatus.commitsBehind === 1 ? '' : 's'} behind origin/main${updateStatus.targetSha ? ` (${updateStatus.targetSha})` : ''}`
+                            : `New release ready: ${updateStatus.targetVersion || `v${updateStatus.latestVersion}`}`}
+                        </span>
+                      ) : updateStatus ? (
+                        <span style={{ color: 'var(--text-secondary)' }}>
+                          Up to date on the <span className="font-medium capitalize">{updateStatus.channel}</span> channel.
+                        </span>
+                      ) : (
+                        <span style={{ color: 'var(--text-muted)' }}>Not checked yet in this session.</span>
+                      )}
+                    </div>
+                    {updateStatus?.checkedAt && (
+                      <span className="text-[11.5px]" style={{ color: 'var(--text-muted)' }}>
+                        Last checked {new Date(updateStatus.checkedAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                {/* Update Channel Toggle */}
+                <div>
+                  <h4 className="mb-1 text-[13px] font-semibold">Update Channel</h4>
+                  <p className="mb-3 text-[12px]" style={{ color: 'var(--text-muted)' }}>
+                    Choose whether EveryBox tracks tested Stable releases or bleeding-edge commits on Main.
+                  </p>
+                  <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                    {(
+                      [
+                        {
+                          id: 'stable' as const,
+                          title: 'Stable',
+                          badge: 'Default',
+                          description:
+                            'Tagged GitHub Releases with tested Windows installers. Recommended for everyday use.'
+                        },
+                        {
+                          id: 'main' as const,
+                          title: 'Main',
+                          badge: 'Bleeding-edge',
+                          description:
+                            'Tracks the latest commits on main. Supports automatic pull, rebuild, and relaunch from a clean git checkout.'
+                        }
+                      ] as const
+                    ).map((option) => {
+                      const active = selectedUpdateChannel === option.id
+                      return (
+                        <button
+                          key={option.id}
+                          type="button"
+                          data-testid={`update-channel-${option.id}`}
+                          aria-pressed={active}
+                          onClick={() => {
+                            if (active) return
+                            void updateAndSave({ ...draft, updateChannel: option.id })
+                            void checkForUpdates({ channel: option.id, force: true, silent: true })
+                          }}
+                          className="flex flex-col items-start rounded-xl border p-3.5 text-left transition hover:bg-[var(--bg-hover)]"
+                          style={{
+                            background: active ? 'var(--bg-selected)' : 'var(--bg-elevated)',
+                            borderColor: active ? 'var(--accent)' : 'var(--border-subtle)'
+                          }}
+                        >
+                          <div className="flex w-full items-center justify-between gap-2">
+                            <span className="inline-flex items-center gap-1.5 text-[13px] font-semibold">
+                              {option.id === 'main' ? (
+                                <GitBranch size={13} style={{ color: active ? 'var(--accent-text)' : 'var(--text-muted)' }} />
+                              ) : (
+                                <Check size={13} style={{ color: active ? 'var(--accent-text)' : 'var(--text-muted)' }} />
+                              )}
+                              <span>{option.title}</span>
+                            </span>
+                            <span
+                              className="rounded-full px-2 py-0.5 text-[10.5px] font-medium"
+                              style={{
+                                background: active ? 'var(--accent-soft)' : 'var(--bg-main)',
+                                color: active ? 'var(--accent-text)' : 'var(--text-muted)'
+                              }}
+                            >
+                              {option.badge}
+                            </span>
+                          </div>
+                          <p className="mt-1.5 text-[12px] leading-snug" style={{ color: 'var(--text-secondary)' }}>
+                            {option.description}
+                          </p>
+                        </button>
+                      )
+                    })}
+                  </div>
+                </div>
+
+                {/* Connected Services (displayed separately from app version per doctrine) */}
+                <div
+                  className="rounded-xl border p-3.5"
+                  style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
+                >
+                  <div className="mb-2 flex items-center gap-2 text-[12px] font-semibold">
+                    <Server size={13} style={{ color: 'var(--text-muted)' }} />
+                    <span>Connected Services</span>
+                  </div>
+                  <div className="flex items-center justify-between text-[12px]">
+                    <span style={{ color: 'var(--text-secondary)' }}>Mobile Companion Bridge</span>
+                    <span
+                      className="rounded-full px-2 py-0.5 text-[11px] font-medium"
+                      style={
+                        companionStatus?.running
+                          ? { background: 'color-mix(in srgb, #10b981 18%, transparent)', color: '#10b981' }
+                          : { background: 'var(--bg-main)', color: 'var(--text-muted)' }
+                      }
+                    >
+                      {companionStatus?.running ? `Running (port ${companionStatus.port})` : 'Off'}
+                    </span>
+                  </div>
+                </div>
+              </div>
+            )}
           </div>
           <div
             className="flex shrink-0 items-center justify-between gap-3 border-t px-6 py-3"
             style={{ borderColor: 'var(--border-subtle)' }}
           >
             <div className="flex min-w-0 flex-wrap items-center gap-2.5 text-[12px]">
-              <span className="font-medium" style={{ color: 'var(--text-muted)' }}>
-                EveryBox {appVersion ? `v${appVersion}` : ''}
+              <span className="font-mono font-medium" style={{ color: 'var(--text-muted)' }}>
+                {runningVersionDisplay}
               </span>
               <button
                 type="button"
                 disabled={checkingForUpdates}
-                onClick={() => void checkForUpdates()}
+                onClick={() => void checkForUpdates({ channel: selectedUpdateChannel, force: true })}
                 className="inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11.5px] font-medium transition hover:bg-[var(--bg-hover)] disabled:opacity-60"
                 style={{ borderColor: 'var(--border-strong)', color: 'var(--text-secondary)' }}
               >
                 <RefreshCw size={11} className={checkingForUpdates ? 'animate-spin' : ''} />
                 <span>{checkingForUpdates ? 'Checking…' : 'Check for Updates'}</span>
               </button>
-              {updateStatus?.updateAvailable && updateStatus.latestVersion && updateStatus.releaseUrl ? (
+              {updateStatus?.updateAvailable ? (
                 <button
                   type="button"
-                  onClick={() => void window.glassmail.openExternal(updateStatus.releaseUrl!)}
-                  className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[11.5px] font-semibold transition hover:opacity-90"
-                  style={{ background: 'var(--accent-soft)', color: 'var(--accent-text)' }}
+                  onClick={openUpdateDialog}
+                  className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[11.5px] font-semibold text-white transition hover:brightness-110"
+                  style={{ background: 'linear-gradient(135deg, #10b981, #059669)' }}
                 >
-                  <Download size={11} />
-                  <span>Update available (v{updateStatus.latestVersion}) — Download</span>
+                  <ArrowUpCircle size={12} />
+                  <span>
+                    Update available
+                    {updateStatus.channel === 'main'
+                      ? ` (${updateStatus.commitsBehind} behind)`
+                      : updateStatus.targetVersion
+                        ? ` (${updateStatus.targetVersion})`
+                        : ''}
+                  </span>
                 </button>
               ) : updateStatus && !updateStatus.error && !checkingForUpdates ? (
                 <span className="text-[11.5px]" style={{ color: 'var(--text-muted)' }}>
