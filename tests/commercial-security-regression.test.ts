@@ -155,8 +155,12 @@ import {
 } from '../src/renderer/src/components/AttachmentBar'
 import { AutopilotView } from '../src/renderer/src/components/AutopilotView'
 import { EmailHtmlBody } from '../src/renderer/src/components/EmailHtmlBody'
+import { SettingsModal } from '../src/renderer/src/components/SettingsModal'
 import { PrivacySettingsSection } from '../src/renderer/src/components/settings/PrivacySettings'
 import { useAppStore } from '../src/renderer/src/store/useAppStore'
+import type { LocalAIStatus } from '../src/shared/types'
+
+const realStoreSaveSettings = useAppStore.getState().saveSettings
 import {
   formatLinkPreviewTitle,
   hasUrlUserInfo,
@@ -1251,6 +1255,309 @@ describe('6. PR Review Regression Fixes: Autopilot delete toasts, intranet/IPv6 
       vi.restoreAllMocks()
       db.db.close()
       rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('rolls SettingsModal draft back when MCP, cloud-AI, or remote local-AI confirmation is declined so subsequent edits do not resend cancelled changes', async () => {
+    const initialSettings: AppSettings = {
+      theme: 'dark',
+      uiTheme: 'everybox',
+      matchSystemTheme: false,
+      lightTheme: 'light',
+      darkTheme: 'dark',
+      defaultReplyAll: false,
+      undoSendSeconds: 5,
+      gmailCheckSeconds: 15,
+      updateChannel: 'stable',
+      showDateGroups: true,
+      smartIntentBar: true,
+      ai: {
+        provider: 'ollama',
+        localOpenAiUrl: '',
+        localOpenAiModel: '',
+        ollamaUrl: 'http://localhost:11434',
+        ollamaModel: 'llama3.2:latest',
+        lmStudioUrl: 'http://localhost:1234',
+        lmStudioModel: '',
+        claudeCliModel: 'sonnet',
+        codexCliModel: 'default',
+        antigravityCliModel: 'default',
+        anthropicModel: 'claude-sonnet-4-5',
+        geminiModel: 'gemini-2.5-flash',
+        openaiModel: 'gpt-4.1-mini',
+        grokModel: 'grok-3-mini',
+        responseLanguage: 'auto',
+        decision: {
+          enabled: true,
+          provider: 'auto',
+          autoDraftMinConfidence: 0.8
+        }
+      },
+      privacy: {
+        blockRemoteImages: true,
+        stripTrackingPixels: true,
+        trustedImageSenders: []
+      },
+      mcp: {
+        enabled: false,
+        allowMutations: false,
+        hiddenAccountIds: [],
+        hiddenFolders: ['junk', 'trash', 'drafts'],
+        hiddenSenders: []
+      },
+      autopilot: {
+        autoPreDraftPeople: true,
+        autoClean2FAHours: 24
+      }
+    }
+
+    const localAIStatus: LocalAIStatus = {
+      gpuName: null,
+      localServerRunning: false,
+      localServerName: null,
+      localServerUrlUsed: '',
+      localServerModels: [],
+      ollamaInstalled: true,
+      ollamaRunning: true,
+      ollamaUrlUsed: 'http://localhost:11434',
+      ollamaModels: [{ id: 'llama3.2:latest' }],
+      lmStudioInstalled: false,
+      lmStudioRunning: false,
+      lmStudioUrlUsed: 'http://localhost:1234',
+      lmStudioModels: [],
+      claudeCliAvailable: false,
+      claudeCliTierVersions: { sonnet: null, haiku: null, opus: null },
+      codexCliAvailable: false,
+      codexCliModels: [],
+      antigravityCliAvailable: false,
+      antigravityCliModels: [],
+      apiKeysConfigured: { anthropic: true, gemini: false, openai: false, grok: false },
+      cloudModels: { anthropic: [], gemini: [], openai: [], grok: [] }
+    }
+
+    const ipcSaveSettings = vi.fn()
+    const detectLocalAI = vi.fn().mockResolvedValue(localAIStatus)
+
+    ;(window as unknown as { glassmail: Record<string, unknown> }).glassmail = {
+      saveSettings: ipcSaveSettings,
+      detectLocalAI,
+      getMcpConfig: vi.fn().mockResolvedValue('{"mcpServers":{}}'),
+      getCompanionStatus: vi.fn().mockResolvedValue({
+        enabled: false,
+        running: false,
+        port: 47832,
+        hostName: 'workstation',
+        urls: [],
+        addresses: [],
+        hasPairedToken: false,
+        pairingLink: null,
+        pairingExpiresAt: null
+      }),
+      getContactCount: vi.fn().mockResolvedValue(0),
+      copyMcpConfig: vi.fn().mockResolvedValue(undefined)
+    }
+
+    const container = document.createElement('div')
+    document.body.appendChild(container)
+    const root = createRoot(container)
+    try {
+      await act(async () => {
+        useAppStore.setState({
+          settingsOpen: true,
+          settingsInitialTab: 'mcp',
+          settings: JSON.parse(JSON.stringify(initialSettings)) as AppSettings,
+          accounts: [],
+          snippets: [],
+          saveSettings: realStoreSaveSettings
+        })
+        root.render(React.createElement(SettingsModal))
+      })
+
+      // 1. User toggles MCP on, then declines the native confirmation dialog ({ ok: false })
+      const mcpToggle = container.querySelector('[data-testid="mcp-enabled-toggle"]') as HTMLButtonElement
+      expect(mcpToggle.getAttribute('aria-checked')).toBe('false')
+
+      ipcSaveSettings.mockResolvedValueOnce({ ok: false })
+      await act(async () => {
+        mcpToggle.click()
+      })
+      expect(ipcSaveSettings).toHaveBeenCalledTimes(1)
+      expect(ipcSaveSettings.mock.calls[0][0].mcp.enabled).toBe(true)
+      // Draft rolls back immediately so the switch reflects the stored off state
+      expect(mcpToggle.getAttribute('aria-checked')).toBe('false')
+      expect(useAppStore.getState().settings?.mcp.enabled).toBe(false)
+
+      // 2. User switches to Privacy tab and flips Block remote images ({ ok: true })
+      //    The payload must NOT carry over the previously cancelled mcp.enabled = true
+      ipcSaveSettings.mockClear()
+      const privacyNavBtn = Array.from(container.querySelectorAll('button')).find(
+        (b) => b.textContent?.trim() === 'Privacy'
+      )!
+      await act(async () => {
+        privacyNavBtn.click()
+      })
+      const blockImagesToggle = container.querySelector(
+        '[data-testid="privacy-block-remote-images-toggle"]'
+      ) as HTMLButtonElement
+      expect(blockImagesToggle.getAttribute('aria-checked')).toBe('true')
+
+      ipcSaveSettings.mockResolvedValueOnce({ ok: true })
+      await act(async () => {
+        blockImagesToggle.click()
+      })
+      expect(ipcSaveSettings).toHaveBeenCalledTimes(1)
+      expect(ipcSaveSettings.mock.calls[0][0].mcp.enabled).toBe(false)
+      expect(ipcSaveSettings.mock.calls[0][0].privacy.blockRemoteImages).toBe(false)
+      expect(blockImagesToggle.getAttribute('aria-checked')).toBe('false')
+
+      // 3. User switches to AI Providers tab, clicks Anthropic API, and declines cloud confirmation
+      ipcSaveSettings.mockClear()
+      const aiNavBtn = Array.from(container.querySelectorAll('button')).find(
+        (b) => b.textContent?.trim() === 'AI Providers'
+      )!
+      await act(async () => {
+        aiNavBtn.click()
+      })
+
+      const anthropicBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+        b.textContent?.includes('Anthropic API')
+      )!
+      ipcSaveSettings.mockResolvedValueOnce({ ok: false })
+      await act(async () => {
+        anthropicBtn.click()
+      })
+      expect(ipcSaveSettings).toHaveBeenCalledTimes(1)
+      expect(ipcSaveSettings.mock.calls[0][0].ai.provider).toBe('anthropic')
+      // Cloud API key input only renders when draft.ai.provider === 'anthropic'; rollback keeps 'ollama'
+      expect(container.querySelector('input[placeholder*="Anthropic"]')).toBeNull()
+      expect(useAppStore.getState().settings?.ai.provider).toBe('ollama')
+
+      // 4. Declining a remote Ollama URL on blur rolls the input back to localhost and skips probing the remote host
+      ipcSaveSettings.mockClear()
+      detectLocalAI.mockClear()
+      const customUrlsToggle = Array.from(container.querySelectorAll('button')).find((b) =>
+        b.textContent?.includes('Using a custom port or remote Ollama')
+      )!
+      await act(async () => {
+        customUrlsToggle.click()
+      })
+      const urlInputs = Array.from(container.querySelectorAll('input'))
+      const ollamaUrlInput = urlInputs.find((inp) => inp.value === 'http://localhost:11434') as HTMLInputElement
+      expect(ollamaUrlInput).toBeDefined()
+
+      const nativeInputValueSetter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')!.set!
+      await act(async () => {
+        nativeInputValueSetter.call(ollamaUrlInput, 'http://198.51.100.25:11434')
+        ollamaUrlInput.dispatchEvent(new Event('input', { bubbles: true }))
+      })
+      expect(ollamaUrlInput.value).toBe('http://198.51.100.25:11434')
+
+      ipcSaveSettings.mockResolvedValueOnce({ ok: false })
+      await act(async () => {
+        ollamaUrlInput.focus()
+        ollamaUrlInput.blur()
+      })
+      expect(ipcSaveSettings).toHaveBeenCalledTimes(1)
+      expect(ollamaUrlInput.value).toBe('http://localhost:11434')
+      expect(detectLocalAI).not.toHaveBeenCalled()
+    } finally {
+      await act(async () => {
+        useAppStore.setState({ settingsOpen: false })
+        root.unmount()
+      })
+      container.remove()
+    }
+  })
+
+  it('opens mailer-folded <a href> links containing tabs or line breaks while still blocking non-whitespace control chars and folded userinfo@host', async () => {
+    expect(normalizeAnchorHttpHref('https://portal.vendor.example/path?\n\tid=42&\r\nview=full')).toBe(
+      'https://portal.vendor.example/path?id=42&view=full'
+    )
+    expect(normalizeAnchorHttpHref('https:\r\n//portal.vendor.example/welcome')).toBe(
+      'https://portal.vendor.example/welcome'
+    )
+    expect(normalizeAnchorHttpHref('www.vendor.example/\n\tdocs')).toBe('https://www.vendor.example/docs')
+    expect(normalizeAnchorHttpHref('https://trusted.example\n@evil.example/login')).toBeNull()
+    expect(normalizeAnchorHttpHref('https:\n//trusted.example\r\n@evil.example/login')).toBeNull()
+    expect(normalizeAnchorHttpHref('https://portal.vendor.example/\u0000bad')).toBeNull()
+    expect(normalizeAnchorHttpHref('https://portal.vendor.example/\u001bbad')).toBeNull()
+
+    expect(formatLinkPreviewTitle('https://portal.vendor.example/path?\n\tid=42')).toBe(
+      'Opens portal.vendor.example'
+    )
+    expect(formatLinkPreviewTitle('https://trusted.example\n@evil.example/login')).toBe(
+      'Deceptive link (userinfo@host) — Opens evil.example'
+    )
+
+    const openExternal = vi.fn().mockResolvedValue({ ok: true })
+    ;(window as unknown as { glassmail: unknown }).glassmail = { openExternal }
+    useAppStore.setState({
+      settings: {
+        theme: 'dark',
+        uiTheme: 'everybox',
+        privacy: { blockRemoteImages: true, stripTrackingPixels: true, trustedImageSenders: [] }
+      } as unknown as AppSettings,
+      accounts: [{ id: 'acc-1', provider: 'imap' } as Account]
+    })
+
+    const container = document.createElement('div')
+    document.body.appendChild(container)
+    const root = createRoot(container)
+    try {
+      await act(async () => {
+        root.render(
+          React.createElement(EmailHtmlBody, {
+            html: [
+              '<p><a id="folded-good" href="https://portal.vendor.example/path?\n\tid=42&amp;\r\nview=full">Open Wrapped Link</a></p>',
+              '<p><a id="folded-scheme" href="https:\r\n//portal.vendor.example/\r\n\treport">Open Wrapped Scheme</a></p>',
+              '<p><a id="folded-phish" href="https://trusted.example\n@evil.example/login">Folded Spoof</a></p>',
+              '<p><a id="esc-bad" href="https://portal.vendor.example/&#27;bad">Control Char</a></p>'
+            ].join(''),
+            message: {
+              accountId: 'acc-1',
+              from: { name: 'Updates', email: 'updates@vendor.example' },
+              folderRole: 'inbox',
+              senderVerified: true
+            }
+          })
+        )
+      })
+
+      const host = Array.from(container.querySelectorAll('div')).find((el) => el.shadowRoot)!
+      const shadow = host.shadowRoot!
+
+      const foldedGood = shadow.querySelector('#folded-good') as HTMLAnchorElement
+      expect(foldedGood.getAttribute('title')).toBe('Opens portal.vendor.example')
+      await act(async () => {
+        foldedGood.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 }))
+      })
+      expect(openExternal).toHaveBeenCalledWith('https://portal.vendor.example/path?id=42&view=full')
+
+      openExternal.mockClear()
+      const foldedScheme = shadow.querySelector('#folded-scheme') as HTMLAnchorElement
+      expect(foldedScheme.getAttribute('title')).toBe('Opens portal.vendor.example')
+      await act(async () => {
+        foldedScheme.dispatchEvent(new MouseEvent('auxclick', { bubbles: true, cancelable: true, button: 1 }))
+      })
+      expect(openExternal).toHaveBeenCalledWith('https://portal.vendor.example/report')
+
+      openExternal.mockClear()
+      const foldedPhish = shadow.querySelector('#folded-phish') as HTMLAnchorElement
+      expect(foldedPhish.getAttribute('data-deceptive-userinfo')).toBe('true')
+      await act(async () => {
+        foldedPhish.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 }))
+      })
+      expect(openExternal).not.toHaveBeenCalled()
+
+      openExternal.mockClear()
+      const escBad = shadow.querySelector('#esc-bad') as HTMLAnchorElement
+      await act(async () => {
+        escBad.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 }))
+      })
+      expect(openExternal).not.toHaveBeenCalled()
+    } finally {
+      await act(async () => root.unmount())
+      container.remove()
     }
   })
 })

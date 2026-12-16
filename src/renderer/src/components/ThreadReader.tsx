@@ -1841,7 +1841,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
                                       <span className="truncate">{inv.location}</span>
                                       <span
                                         className="shrink-0 rounded px-1.5 py-0.5 text-[10.5px] font-semibold"
-                                        style={{ background: 'rgba(229, 83, 75, 0.14)', color: 'var(--danger)' }}
+                                        style={{ background: 'var(--danger-soft, color-mix(in srgb, var(--danger) 14%, transparent))', color: 'var(--danger)' }}
                                       >
                                         {locDeceptiveTitle}
                                       </span>
@@ -2068,7 +2068,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
                                       {deceptiveTitle && (
                                         <span
                                           className="ml-1 inline-block rounded px-1.5 py-0.5 text-[10.5px] font-semibold"
-                                          style={{ background: 'rgba(229, 83, 75, 0.14)', color: 'var(--danger)' }}
+                                          style={{ background: 'var(--danger-soft, color-mix(in srgb, var(--danger) 14%, transparent))', color: 'var(--danger)' }}
                                         >
                                           {deceptiveTitle}
                                         </span>

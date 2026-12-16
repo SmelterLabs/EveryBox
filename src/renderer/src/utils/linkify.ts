@@ -38,8 +38,12 @@ export function trimTrailingUrlPunctuation(raw: string): { url: string; trailing
   return { url, trailing }
 }
 
+function stripUrlTabAndNewline(rawUrl: string): string {
+  return rawUrl.replace(/[\t\n\r]+/g, '').trim()
+}
+
 export function hasUrlUserInfo(rawUrl: string): boolean {
-  const trimmed = rawUrl.trim()
+  const trimmed = stripUrlTabAndNewline(rawUrl)
   if (!trimmed) return false
   const candidate = /^https?:\/\//i.test(trimmed)
     ? trimmed
@@ -77,12 +81,13 @@ export function normalizeLinkHref(rawUrl: string): string | null {
 
 /**
  * Validates an explicit link target (such as an HTML `<a href>` or invite URL).
- * Blocks control characters, backslashes in the authority, `userinfo@host`, and non-http(s)
- * schemes while still permitting single-label intranet hosts (`http://intranet/wiki`) and
+ * Strips ASCII tab/CR/LF the way WHATWG URL parsing does (so mailer-wrapped hrefs still open),
+ * while blocking remaining control characters, backslashes in the authority, `userinfo@host`, and
+ * non-http(s) schemes and permitting single-label intranet hosts (`http://intranet/wiki`) and
  * IPv6 literals (`http://[::1]:8080/`).
  */
 export function normalizeAnchorHttpHref(rawUrl: string): string | null {
-  const trimmed = rawUrl.trim()
+  const trimmed = stripUrlTabAndNewline(rawUrl)
   if (!trimmed || /[\u0000-\u001f\u007f]/.test(trimmed)) return null
   const hasHttpScheme = /^https?:\/\//i.test(trimmed)
   const candidate = hasHttpScheme ? trimmed : /^www\./i.test(trimmed) ? `https://${trimmed}` : null
@@ -102,7 +107,7 @@ export function normalizeAnchorHttpHref(rawUrl: string): string | null {
 }
 
 export function formatLinkPreviewTitle(rawUrl: string): string | null {
-  const trimmed = rawUrl.trim()
+  const trimmed = stripUrlTabAndNewline(rawUrl)
   if (!trimmed) return null
   const candidate = /^https?:\/\//i.test(trimmed)
     ? trimmed

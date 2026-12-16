@@ -474,7 +474,7 @@ interface AppState {
   retryFailedRemoteMutation: (id?: string) => Promise<void>
   dismissFailedRemoteMutation: (id?: string) => Promise<void>
   triggerSync: () => Promise<void>
-  saveSettings: (s: AppSettings) => Promise<void>
+  saveSettings: (s: AppSettings) => Promise<boolean | void>
   checkForUpdates: (opts?: {
     silent?: boolean
     channel?: UpdateChannel
@@ -2866,11 +2866,12 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   saveSettings: async (s) => {
     const res = await window.glassmail.saveSettings(s)
-    // Not saved (for example, a new AI server address was declined): keep what is stored
-    if (!res.ok) return
+    // Not saved (for example, a confirmation dialog was declined): keep what is stored
+    if (!res || res.ok === false) return false
     document.documentElement.setAttribute('data-theme', s.theme)
     document.documentElement.setAttribute('data-ui-theme', s.uiTheme || 'everybox')
     set({ settings: s })
+    return true
   },
 
   checkForUpdates: async (opts) => {

@@ -236,7 +236,7 @@ export const EmailHtmlBody: React.FC<{
       applyBodyAttrsToRoot(emailRoot, bodyAttrs)
       linkifyElement(emailRoot)
       for (const el of Array.from(emailRoot.querySelectorAll('[href]'))) {
-        const rawHref = (el.getAttribute('href') || '').trim()
+        const rawHref = (el.getAttribute('href') || '').replace(/[\t\n\r]+/g, '').trim()
         if (!rawHref) continue
         if (/^https?:\/\//i.test(rawHref) || /^www\./i.test(rawHref)) {
           const previewTitle = formatLinkPreviewTitle(rawHref)
@@ -262,7 +262,7 @@ export const EmailHtmlBody: React.FC<{
       e.preventDefault()
       // auxclick also fires for the right button; only a middle click opens the link
       if (e.type === 'auxclick' && (e as MouseEvent).button !== 1) return
-      const rawHref = (link.getAttribute('href') || '').trim()
+      const rawHref = (link.getAttribute('href') || '').replace(/[\t\n\r]+/g, '').trim()
       if (/^mailto:/i.test(link.href)) {
         void window.glassmail.openExternal(link.href)
       } else if (/^https?:\/\//i.test(link.href) || /^www\./i.test(rawHref)) {
