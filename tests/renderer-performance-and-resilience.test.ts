@@ -3,6 +3,7 @@ import React, { Profiler, act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ErrorBoundary } from '../src/renderer/src/components/ErrorBoundary'
+import { SettingsModal } from '../src/renderer/src/components/SettingsModal'
 import { Sidebar, classifyAccountSyncError } from '../src/renderer/src/components/Sidebar'
 import { ThreadList, computeVirtualWindow } from '../src/renderer/src/components/ThreadList'
 import { normalizeDataUpdateTopics, useAppStore } from '../src/renderer/src/store/useAppStore'
@@ -57,6 +58,7 @@ function createMockGlassmail() {
     onFocusThread: vi.fn(() => () => undefined),
     onReminderDue: vi.fn(() => () => undefined),
     onHabitSuggestion: vi.fn(() => () => undefined),
+    getSettings: vi.fn(async () => ({ theme: 'dark', uiTheme: 'everybox' })),
     listAccounts: vi.fn(async () => []),
     listWorkspaces: vi.fn(async () => []),
     listFolders: vi.fn(async () => []),
@@ -76,7 +78,41 @@ function createMockGlassmail() {
     syncCalendars: vi.fn(async () => ({ ok: true, synced: 0 })),
     connectGmail: vi.fn(async () => ({ ok: true, accountId: 'acc-1', email: 'alex@example.com' })),
     getThread: vi.fn(async () => null),
-    copyText: vi.fn(async () => undefined)
+    copyText: vi.fn(async () => undefined),
+    hasSecret: vi.fn(async () => false),
+    detectLocalAI: vi.fn(async () => ({ ollamaRunning: false, lmStudioRunning: false, localOpenAiRunning: false, claudeCliAvailable: false, codexCliAvailable: false, antigravityCliAvailable: false, models: [] })),
+    getContactCount: vi.fn(async () => 0),
+    getMcpConfig: vi.fn(async () => '{}'),
+    getCompanionStatus: vi.fn(async () => ({
+      enabled: false,
+      running: false,
+      port: 47832,
+      hostName: 'workstation',
+      urls: [],
+      addresses: [],
+      hasPairedToken: false,
+      devices: [],
+      pairingLink: null,
+      pairingExpiresAt: null,
+      bindError: null,
+      bindErrorCode: null,
+      bindRetrying: false
+    })),
+    revokeCompanionDevice: vi.fn(async () => ({
+      enabled: true,
+      running: true,
+      port: 47832,
+      hostName: 'workstation',
+      urls: ['http://192.168.1.50:47832'],
+      addresses: [{ url: 'http://192.168.1.50:47832', label: 'Wi-Fi / Local Network', kind: 'lan' as const, interfaceName: 'Ethernet' }],
+      hasPairedToken: true,
+      devices: [{ id: 'dev-2', deviceName: 'Tablet', pairedAt: Date.now(), lastSeenAt: Date.now() }],
+      pairingLink: null,
+      pairingExpiresAt: null,
+      bindError: null,
+      bindErrorCode: null,
+      bindRetrying: false
+    }))
   }
 }
 
@@ -466,5 +502,262 @@ describe('Sidebar per-account sync error classification and Retry / Reconnect UI
       retryBtn!.click()
     })
     expect(mockGlassmail.syncAll).toHaveBeenCalledTimes(1)
+  })
+
+  it('honors authoritative syncErrorKind from main process even when message text is generic', () => {
+    expect(classifyAccountSyncError('Sync failed', 'auth')).toBe('auth')
+    expect(classifyAccountSyncError(null, 'auth')).toBe('auth')
+    expect(classifyAccountSyncError('Temporary failure', 'network')).toBe('transient')
+    expect(classifyAccountSyncError('Paused', 'rate_limit')).toBe('transient')
+  })
+})
+
+describe('Wave 2 integration: topic alignment, virtualized ThreadList interactions & Companion Bridge wiring', () => {
+  const initialState = useAppStore.getState()
+  let container: HTMLDivElement
+  let root: Root
+  let mockGlassmail: ReturnType<typeof createMockGlassmail>
+
+  beforeEach(() => {
+    mockGlassmail = createMockGlassmail()
+    ;(window as unknown as { glassmail: unknown }).glassmail = mockGlassmail
+    container = document.createElement('div')
+    document.body.appendChild(container)
+    root = createRoot(container)
+  })
+
+  afterEach(async () => {
+    await act(async () => {
+      root.unmount()
+    })
+    container.remove()
+    useAppStore.setState(initialState)
+    vi.restoreAllMocks()
+  })
+
+  it('refreshes settings, habits/autopilot, and threads/predrafts granularly for main-process topic payloads', async () => {
+    expect(Array.from(normalizeDataUpdateTopics({ topics: ['settings'] }) as Set<string>)).toEqual(['settings'])
+
+    await useAppStore.getState().refreshTopics({ topics: ['settings'] })
+    expect(mockGlassmail.getSettings).toHaveBeenCalledTimes(1)
+    expect(mockGlassmail.listVoiceProfiles).toHaveBeenCalledTimes(1)
+    expect(mockGlassmail.listSnippets).toHaveBeenCalledTimes(1)
+    expect(mockGlassmail.listThreads).not.toHaveBeenCalled()
+    expect(mockGlassmail.listCalendarEvents).not.toHaveBeenCalled()
+
+    vi.clearAllMocks()
+
+    await useAppStore.getState().refreshTopics({ topics: ['habits'] })
+    expect(mockGlassmail.listHabitSuggestions).toHaveBeenCalledTimes(1)
+    expect(mockGlassmail.listAutopilotRules).toHaveBeenCalledTimes(1)
+    expect(mockGlassmail.listAutopilotLogs).toHaveBeenCalledTimes(1)
+    expect(mockGlassmail.listSenderProfiles).toHaveBeenCalledTimes(1)
+    expect(mockGlassmail.listThreads).not.toHaveBeenCalled()
+
+    vi.clearAllMocks()
+
+    await useAppStore.getState().refreshTopics({ topics: ['threads'] })
+    expect(mockGlassmail.listThreads).toHaveBeenCalledTimes(1)
+    expect(mockGlassmail.getMailboxCounts).toHaveBeenCalledTimes(1)
+    expect(mockGlassmail.listPreDrafts).toHaveBeenCalledTimes(1)
+    expect(mockGlassmail.listCalendarEvents).not.toHaveBeenCalled()
+    expect(mockGlassmail.listAccounts).not.toHaveBeenCalled()
+  })
+
+  it('supports off-screen J/K selection scrolling, preserves manual scroll, Shift+Click range select, hover tracking, and group collapse/expand', async () => {
+    const now = Date.now()
+    const manyThreads = Array.from({ length: 120 }, (_, i) =>
+      makeThread(i, {
+        // First 60 today, next 60 older so multiple date groups exist
+        lastMessageAt: i < 60 ? now - i * 10_000 : now - 10 * 86_400_000 - i * 10_000
+      })
+    )
+
+    useAppStore.setState({
+      ...initialState,
+      accounts: [makeAccount()],
+      threads: manyThreads,
+      selectedThreadId: 'thread-0',
+      checkedThreadIds: [],
+      lastCheckedThreadId: null,
+      activeView: 'mail',
+      activeMailbox: 'inbox'
+    })
+
+    await act(async () => {
+      root.render(React.createElement(ThreadList, { width: 340 }))
+    })
+
+    // 1. Virtualized list renders only a bounded slice, not all 120 threads
+    const initialRows = container.querySelectorAll('[data-thread-id]')
+    expect(initialRows.length).toBeGreaterThan(0)
+    expect(initialRows.length).toBeLessThan(35)
+    expect(container.querySelector('[data-thread-id="thread-80"]')).toBeNull()
+
+    // 2. Selecting an off-screen thread (as via repeated J/K navigation) scrolls the virtual container to mount it
+    await act(async () => {
+      useAppStore.setState({ selectedThreadId: 'thread-80' })
+    })
+    expect(container.querySelector('[data-thread-id="thread-80"]')).not.toBeNull()
+
+    // 3. Selecting back near the top (K navigation) mounts thread-0 again
+    await act(async () => {
+      useAppStore.setState({ selectedThreadId: 'thread-0' })
+    })
+    expect(container.querySelector('[data-thread-id="thread-0"]')).not.toBeNull()
+
+    // 4. Multi-select Shift+Click selects the contiguous range across rows
+    const row0Checkbox = container.querySelector('[data-thread-id="thread-0"] button[role="checkbox"]') as HTMLButtonElement | null
+    const row4Checkbox = container.querySelector('[data-thread-id="thread-4"] button[role="checkbox"]') as HTMLButtonElement | null
+    expect(row0Checkbox).toBeTruthy()
+    expect(row4Checkbox).toBeTruthy()
+
+    await act(async () => {
+      row0Checkbox!.click()
+    })
+    expect(useAppStore.getState().checkedThreadIds).toEqual(['thread-0'])
+
+    await act(async () => {
+      row4Checkbox!.dispatchEvent(new MouseEvent('click', { bubbles: true, shiftKey: true }))
+    })
+    expect(useAppStore.getState().checkedThreadIds).toEqual([
+      'thread-0',
+      'thread-1',
+      'thread-2',
+      'thread-3',
+      'thread-4'
+    ])
+
+    // 5. Instant row hover resolves the row under a stationary pointer after scroll
+    const row1 = container.querySelector('[data-thread-id="thread-1"]') as HTMLElement | null
+    const row2 = container.querySelector('[data-thread-id="thread-2"]') as HTMLElement | null
+    expect(row1).toBeTruthy()
+    expect(row2).toBeTruthy()
+    const origElementFromPoint = document.elementFromPoint
+    document.elementFromPoint = vi.fn(() => row2)
+    try {
+      await act(async () => {
+        row1!.dispatchEvent(new MouseEvent('mouseover', { bubbles: true, clientX: 50, clientY: 120 }))
+      })
+      const scroller = container.querySelector('.overflow-y-auto') as HTMLDivElement | null
+      expect(scroller).toBeTruthy()
+      await act(async () => {
+        scroller!.scrollTop = 100
+        scroller!.dispatchEvent(new Event('scroll'))
+      })
+      // Hover actions container on row2 becomes visible (`flex` instead of `hidden`) with bulk target count
+      const hoverBar = row2!.querySelector('.shadow-lg')
+      expect(hoverBar?.className).toContain('flex')
+      expect(hoverBar?.className).not.toContain('hidden')
+      expect(row2!.innerHTML).toContain('Archive 5 selected conversations')
+    } finally {
+      document.elementFromPoint = origElementFromPoint
+    }
+
+    // 6. Date-group collapse & expand hides/restores group rows and updates visibleThreadIds
+    const countBeforeCollapse = useAppStore.getState().visibleThreadIds.length
+    expect(countBeforeCollapse).toBe(120)
+    const firstGroupBtn = container.querySelector('[role="list"] button') as HTMLButtonElement | null
+    expect(firstGroupBtn).toBeTruthy()
+    await act(async () => {
+      firstGroupBtn!.click()
+    })
+    const countAfterCollapse = useAppStore.getState().visibleThreadIds.length
+    expect(countAfterCollapse).toBeLessThan(countBeforeCollapse)
+    await act(async () => {
+      firstGroupBtn!.click()
+    })
+    expect(useAppStore.getState().visibleThreadIds.length).toBe(countBeforeCollapse)
+  })
+
+  it('wires Settings > Phone Sync bindError banner and per-device revocation through window.glassmail', async () => {
+    const initialStatus = {
+      enabled: true,
+      running: false,
+      port: 47832,
+      hostName: 'workstation',
+      urls: [],
+      addresses: [],
+      hasPairedToken: true,
+      devices: [
+        { id: 'dev-1', deviceName: 'Work Phone', pairedAt: Date.now() - 86_400_000, lastSeenAt: Date.now() - 60_000 },
+        { id: 'dev-2', deviceName: 'Tablet', pairedAt: Date.now() - 3_600_000, lastSeenAt: null }
+      ],
+      pairingLink: null,
+      pairingExpiresAt: null,
+      bindError: 'Port 47832 is already in use by another app.',
+      bindErrorCode: 'EADDRINUSE',
+      bindRetrying: false
+    }
+    mockGlassmail.getCompanionStatus.mockResolvedValue(initialStatus)
+
+    useAppStore.setState({
+      ...initialState,
+      settings: {
+        theme: 'dark',
+        uiTheme: 'everybox',
+        matchSystemTheme: false,
+        lightTheme: 'light',
+        darkTheme: 'dark',
+        defaultReplyAll: false,
+        undoSendSeconds: 5,
+        gmailCheckSeconds: 15,
+        updateChannel: 'stable',
+        ai: {
+          provider: 'unconfigured',
+          localOpenAiUrl: '',
+          localOpenAiModel: '',
+          ollamaUrl: 'http://localhost:11434',
+          ollamaModel: '',
+          lmStudioUrl: 'http://localhost:1234',
+          lmStudioModel: '',
+          claudeCliModel: 'sonnet',
+          codexCliModel: 'default',
+          antigravityCliModel: 'default',
+          anthropicModel: 'claude-sonnet-4-5',
+          geminiModel: 'gemini-2.5-flash',
+          openaiModel: 'gpt-4.1-mini',
+          grokModel: 'grok-3-mini',
+          responseLanguage: 'auto'
+        },
+        privacy: {
+          blockRemoteImages: false,
+          stripTrackingPixels: true,
+          trustedImageSenders: []
+        },
+        mcp: {
+          enabled: false,
+          allowMutations: false,
+          hiddenAccountIds: [],
+          hiddenFolders: ['junk', 'trash', 'drafts'],
+          hiddenSenders: []
+        }
+      },
+      settingsOpen: true,
+      settingsInitialTab: 'phone',
+      accounts: [makeAccount()]
+    })
+
+    await act(async () => {
+      root.render(React.createElement(SettingsModal))
+    })
+
+    expect(mockGlassmail.getCompanionStatus).toHaveBeenCalled()
+    expect(container.textContent).toContain('Port unavailable')
+    expect(container.textContent).toContain('Port 47832 is already in use by another app.')
+    expect(container.textContent).toContain('Work Phone')
+    expect(container.textContent).toContain('Tablet')
+
+    const unpairButtons = Array.from(container.querySelectorAll('button')).filter(
+      (btn) => btn.textContent?.trim() === 'Unpair'
+    )
+    expect(unpairButtons).toHaveLength(2)
+
+    await act(async () => {
+      unpairButtons[0].click()
+    })
+    expect(mockGlassmail.revokeCompanionDevice).toHaveBeenCalledWith('dev-1')
+    expect(container.textContent).not.toContain('Work Phone')
+    expect(container.textContent).toContain('Tablet')
   })
 })

@@ -58,6 +58,7 @@ export type DataUpdateTopic =
   | 'profiles'
   | 'snippets'
   | 'workspaces'
+  | 'settings'
 
 export type DataUpdatePayload =
   | DataUpdateTopic
@@ -110,7 +111,9 @@ const DATA_UPDATE_TOPIC_ALIASES: Record<string, DataUpdateTopic> = {
   snippets: 'snippets',
   snippet: 'snippets',
   workspaces: 'workspaces',
-  workspace: 'workspaces'
+  workspace: 'workspaces',
+  settings: 'settings',
+  setting: 'settings'
 }
 
 export function normalizeDataUpdateTopics(payload?: DataUpdatePayload): Set<DataUpdateTopic> | 'all' {
@@ -824,16 +827,31 @@ export const useAppStore = create<AppState>((set, get) => ({
         const wantWorkspaces = batch.has('workspaces')
         const wantFolders = wantMail || batch.has('folders')
         const wantCounts = wantMail || batch.has('threads') || batch.has('counts')
-        const wantSnippets = batch.has('snippets')
+        const wantSnippets = batch.has('snippets') || batch.has('settings')
         const wantReminders = batch.has('reminders')
-        const wantPreDrafts = batch.has('predrafts')
-        const wantAutopilot = batch.has('autopilot')
+        const wantPreDrafts = wantThreads || batch.has('predrafts')
+        const wantAutopilot = batch.has('autopilot') || batch.has('habits')
         const wantHabits = batch.has('habits')
         const wantProfiles = batch.has('profiles')
+        const wantVoiceProfiles = wantProfiles || batch.has('settings')
+        const wantSenderProfiles = wantProfiles || batch.has('habits')
+        const wantSettings = batch.has('settings')
         const wantCalendar = batch.has('calendar')
 
         const patch: Partial<AppState> = {}
         const tasks: Promise<void>[] = []
+
+        if (wantSettings) {
+          tasks.push(
+            window.glassmail.getSettings().then((settings) => {
+              patch.settings = settings
+              if (typeof document !== 'undefined') {
+                document.documentElement.setAttribute('data-theme', settings.theme)
+                document.documentElement.setAttribute('data-ui-theme', settings.uiTheme || 'everybox')
+              }
+            })
+          )
+        }
 
         if (wantAccounts) {
           tasks.push(
@@ -901,11 +919,15 @@ export const useAppStore = create<AppState>((set, get) => ({
             })
           )
         }
-        if (wantProfiles) {
+        if (wantSenderProfiles) {
           tasks.push(
             window.glassmail.listSenderProfiles(40).then((senderProfiles) => {
               patch.senderProfiles = senderProfiles
-            }),
+            })
+          )
+        }
+        if (wantVoiceProfiles) {
+          tasks.push(
             window.glassmail.listVoiceProfiles().then((voiceProfiles) => {
               patch.voiceProfiles = voiceProfiles
             })

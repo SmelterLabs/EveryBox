@@ -61,7 +61,14 @@ import {
   resizeImageFileToIconDataUrl
 } from './AccountIcon'
 import appIcon from '../assets/icon.png'
-import type { Account, AccountIconId, Folder, MailboxId, OutlookFocusedMode } from '../../../shared/types'
+import type {
+  Account,
+  AccountIconId,
+  Folder,
+  MailboxId,
+  OutlookFocusedMode,
+  SyncErrorKind
+} from '../../../shared/types'
 
 const THREAD_DND_MIME = 'application/x-everybox-threads'
 const SPRING_LOAD_DELAY_MS = 550
@@ -84,9 +91,13 @@ export type AccountSyncErrorKind = 'auth' | 'transient'
 const AUTH_ERROR_PATTERN =
   /invalid_grant|invalid_client|unauthorized|\b401\b|auth(?:orization|entication)?\s+(?:expired|failed|invalid|revoked|required)|token\s+(?:expired|revoked|invalid)|re-?auth(?:enticate)?|please reconnect|login failed|invalid credentials|application-specific password|oauth/i
 
-export function classifyAccountSyncError(syncError?: string | null): AccountSyncErrorKind | null {
+export function classifyAccountSyncError(
+  syncError?: string | null,
+  syncErrorKind?: SyncErrorKind | null
+): AccountSyncErrorKind | null {
+  if (syncErrorKind === 'auth') return 'auth'
   const msg = syncError?.trim()
-  if (!msg) return null
+  if (!msg) return syncErrorKind ? 'transient' : null
   return AUTH_ERROR_PATTERN.test(msg) ? 'auth' : 'transient'
 }
 
@@ -247,7 +258,7 @@ export const Sidebar: React.FC<{ width?: number }> = ({ width = 244 }) => {
       }
     }
     if (errored.length > 0) {
-      const authErrored = errored.filter((a) => classifyAccountSyncError(a.syncError) === 'auth')
+      const authErrored = errored.filter((a) => classifyAccountSyncError(a.syncError, a.syncErrorKind) === 'auth')
       const details = errored.map((a) => `${a.name}: ${a.syncError || 'Sync failed'}`).join('\n')
       const allAuth = authErrored.length === errored.length
       return {
@@ -1715,7 +1726,9 @@ export const Sidebar: React.FC<{ width?: number }> = ({ width = 244 }) => {
                   ? `linear-gradient(90deg, color-mix(in srgb, ${acc.color} 13%, transparent) 0%, color-mix(in srgb, ${acc.color} 4%, transparent) 45%, transparent 82%)`
                   : undefined
               const hasSyncError = acc.isEnabled && !acc.isDemo && (acc.syncStatus === 'error' || Boolean(acc.syncError))
-              const syncErrorKind = hasSyncError ? classifyAccountSyncError(acc.syncError) || 'transient' : null
+              const syncErrorKind = hasSyncError
+                ? classifyAccountSyncError(acc.syncError, acc.syncErrorKind) || 'transient'
+                : null
               const busySyncAction = busySyncAccountIds[acc.id]
               return (
                 <div key={acc.id}>

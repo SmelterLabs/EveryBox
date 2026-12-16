@@ -369,16 +369,6 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
     setVisibleThreadIds(visibleThreadIds)
   }, [visibleThreadIds, setVisibleThreadIds])
 
-  const hoverLayoutKey = useMemo(
-    () => `${listDensity}:${visibleThreadIds.join(',')}`,
-    [listDensity, visibleThreadIds]
-  )
-  const {
-    hoveredThreadId,
-    containerProps: listHoverContainerProps,
-    getRowHoverProps
-  } = useInstantRowHover(hoverLayoutKey)
-
   const scrollContainerRef = useRef<HTMLDivElement | null>(null)
   const measuredHeightsRef = useRef<Map<string, number>>(new Map())
   const measureRafRef = useRef<number | null>(null)
@@ -489,8 +479,34 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
     [virtualItemHeights, scrollTop, viewportHeight]
   )
 
+  const hoverLayoutKey = useMemo(
+    () => `${listDensity}:${virtualWindow.startIndex}:${virtualWindow.endIndex}:${visibleThreadIds.join(',')}`,
+    [listDensity, virtualWindow.startIndex, virtualWindow.endIndex, visibleThreadIds]
+  )
+  const {
+    hoveredThreadId,
+    containerProps: listHoverContainerProps,
+    getRowHoverProps
+  } = useInstantRowHover(hoverLayoutKey)
+
+  const virtualScrollSnapshotRef = useRef({
+    virtualItems,
+    virtualItemHeights,
+    viewportHeight
+  })
+  virtualScrollSnapshotRef.current = {
+    virtualItems,
+    virtualItemHeights,
+    viewportHeight
+  }
+
   useEffect(() => {
     if (!selectedThreadId) return
+    const {
+      virtualItems: latestItems,
+      virtualItemHeights: latestHeights,
+      viewportHeight: latestViewportHeight
+    } = virtualScrollSnapshotRef.current
     const el = document.querySelector(`[data-thread-id="${CSS.escape(selectedThreadId)}"]`)
     if (el && typeof el.scrollIntoView === 'function') {
       el.scrollIntoView({ block: 'nearest' })
@@ -498,22 +514,22 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
     }
     const scroller = scrollContainerRef.current
     if (!scroller) return
-    const idx = virtualItems.findIndex((item) => item.kind === 'thread' && item.thread.id === selectedThreadId)
+    const idx = latestItems.findIndex((item) => item.kind === 'thread' && item.thread.id === selectedThreadId)
     if (idx < 0) return
     let top = 0
-    for (let i = 0; i < idx; i++) top += virtualItemHeights[i]
-    const height = virtualItemHeights[idx]
+    for (let i = 0; i < idx; i++) top += latestHeights[i]
+    const height = latestHeights[idx]
     const curTop = scroller.scrollTop
-    const curBottom = curTop + (scroller.clientHeight || viewportHeight)
+    const curBottom = curTop + (scroller.clientHeight || latestViewportHeight)
     if (top < curTop) {
       scroller.scrollTop = top
       setScrollTop(top)
     } else if (top + height > curBottom) {
-      const nextTop = Math.max(0, top + height - (scroller.clientHeight || viewportHeight))
+      const nextTop = Math.max(0, top + height - (scroller.clientHeight || latestViewportHeight))
       scroller.scrollTop = nextTop
       setScrollTop(nextTop)
     }
-  }, [selectedThreadId, virtualItems, virtualItemHeights, viewportHeight])
+  }, [selectedThreadId])
 
   const isSelecting = checkedThreadIds.length > 0
   const checkedSet = useMemo(() => new Set(checkedThreadIds), [checkedThreadIds])

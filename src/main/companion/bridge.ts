@@ -255,12 +255,11 @@ export class CompanionBridge {
   // Shown only inside the pairing QR code / link; never sent over the network
   private pairingSecret: string | null = null
   private pairingExpiresAt: number | null = null
-  // Nonces of requests already answered, with their arrival time, so a recording cannot be replayed
+  // Nonces of requests already answered, with their arrival time, persisted across restarts in kv_settings
+  // so a recording cannot be replayed even within COMPANION_CLOCK_SLACK_MS of a restart.
   private seenNonces = new Map<string, number>()
   private failures = new Map<string, { count: number; since: number }>()
   private lastSeenByDeviceId = new Map<string, number>()
-  // Nonces are remembered in memory only; allow COMPANION_CLOCK_SLACK_MS grace around restarts
-  // so phones with slight clock drift are never falsely treated as unpaired.
   private readonly startedAt = Date.now()
 
   constructor(
@@ -269,7 +268,47 @@ export class CompanionBridge {
     private syncManager: SyncManager,
     private broadcastDataUpdated: () => void,
     private calendarManager?: CalendarManager
-  ) {}
+  ) {
+    this.loadSeenNonces()
+  }
+
+  private loadSeenNonces(): void {
+    try {
+      const raw = this.db.getRawKv?.('companion_seen_nonces')
+      if (!raw) return
+      const parsed = JSON.parse(raw) as unknown
+      if (!Array.isArray(parsed)) return
+      const cutoff = Date.now() - 2 * COMPANION_CLOCK_SLACK_MS
+      for (const entry of parsed) {
+        if (
+          Array.isArray(entry) &&
+          typeof entry[0] === 'string' &&
+          typeof entry[1] === 'number' &&
+          entry[1] >= cutoff
+        ) {
+          this.seenNonces.set(entry[0], entry[1])
+        }
+      }
+    } catch {
+      // Ignore malformed persisted nonce cache
+    }
+  }
+
+  private persistSeenNonces(now: number): void {
+    try {
+      if (!this.db.setRawKv) return
+      const cutoff = now - 2 * COMPANION_CLOCK_SLACK_MS
+      const entries: Array<[string, number]> = []
+      for (const [nonce, seenAt] of this.seenNonces) {
+        if (seenAt >= cutoff) entries.push([nonce, seenAt])
+        else this.seenNonces.delete(nonce)
+      }
+      const bounded = entries.length > 2000 ? entries.slice(entries.length - 2000) : entries
+      this.db.setRawKv('companion_seen_nonces', JSON.stringify(bounded))
+    } catch {
+      // Non-fatal; in-memory replay map still guards this process
+    }
+  }
 
   setCalendarManager(calendarManager: CalendarManager): void {
     this.calendarManager = calendarManager
@@ -615,6 +654,7 @@ export class CompanionBridge {
       return
     }
     this.seenNonces.set(request.nonce, now)
+    this.persistSeenNonces(now)
     if (request.deviceId !== undefined) {
       this.touchDeviceLastSeen(request.deviceId, now)
     }

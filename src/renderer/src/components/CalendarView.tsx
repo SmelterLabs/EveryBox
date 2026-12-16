@@ -19,7 +19,7 @@ import {
   Video,
   X
 } from 'lucide-react'
-import { useAppStore } from '../store/useAppStore'
+import { normalizeDataUpdateTopics, useAppStore } from '../store/useAppStore'
 import { usePaneZoom } from '../hooks/usePaneZoom'
 import { AccountBadge } from './AccountIcon'
 import { ContextMenu, type ContextMenuItem, type ContextMenuState } from './ContextMenu'
@@ -258,8 +258,11 @@ export const CalendarView: React.FC = () => {
   }, [loadEvents])
 
   useEffect(() => {
-    const unsub = window.glassmail.onDataUpdated(() => {
-      void loadEvents()
+    const unsub = window.glassmail.onDataUpdated((payload) => {
+      const topics = normalizeDataUpdateTopics(payload)
+      if (topics === 'all' || topics.has('calendar') || topics.has('accounts')) {
+        void loadEvents()
+      }
     })
     return unsub
   }, [loadEvents])
