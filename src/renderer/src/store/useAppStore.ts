@@ -1,6 +1,10 @@
 import { create } from 'zustand'
 import { dismissSearchPill as dismissSearchPillQuery } from '../../../../packages/shared/src/search-parser'
-import { pruneCheckedThreads } from '../utils/threadSelection'
+import {
+  computeCtrlToggleSelection,
+  computeRangeSelection,
+  pruneCheckedThreads
+} from '../utils/threadSelection'
 import type { ConfirmDialogState } from '../components/ConfirmModal'
 import type {
   Account,
@@ -221,6 +225,7 @@ interface AppState {
 
   // Multi-select
   toggleCheckThread: (threadId: string) => void
+  ctrlToggleCheckThread: (threadId: string, orderedIds?: string[]) => void
   checkThreadRange: (targetId: string, orderedIds: string[]) => void
   setCheckedThreads: (threadIds: string[]) => void
   clearCheckedThreads: () => void
@@ -1193,31 +1198,14 @@ export const useAppStore = create<AppState>((set, get) => ({
     })
   },
 
+  ctrlToggleCheckThread: (threadId, orderedIds) => {
+    const { checkedThreadIds, selectedThreadId } = get()
+    set(computeCtrlToggleSelection(threadId, checkedThreadIds, selectedThreadId, orderedIds))
+  },
+
   checkThreadRange: (targetId, orderedIds) => {
-    const { checkedThreadIds, lastCheckedThreadId } = get()
-    const targetIdx = orderedIds.indexOf(targetId)
-    if (targetIdx === -1) {
-      get().toggleCheckThread(targetId)
-      return
-    }
-    const anchorId =
-      lastCheckedThreadId && orderedIds.includes(lastCheckedThreadId)
-        ? lastCheckedThreadId
-        : checkedThreadIds.length > 0 && orderedIds.includes(checkedThreadIds[checkedThreadIds.length - 1])
-          ? checkedThreadIds[checkedThreadIds.length - 1]
-          : null
-
-    if (!anchorId) {
-      const next = checkedThreadIds.includes(targetId) ? checkedThreadIds : [...checkedThreadIds, targetId]
-      set({ checkedThreadIds: next, lastCheckedThreadId: targetId })
-      return
-    }
-
-    const anchorIdx = orderedIds.indexOf(anchorId)
-    const [start, end] = anchorIdx <= targetIdx ? [anchorIdx, targetIdx] : [targetIdx, anchorIdx]
-    const rangeIds = orderedIds.slice(start, end + 1)
-    const merged = Array.from(new Set([...checkedThreadIds, ...rangeIds]))
-    set({ checkedThreadIds: merged, lastCheckedThreadId: targetId })
+    const { checkedThreadIds, lastCheckedThreadId, selectedThreadId } = get()
+    set(computeRangeSelection(targetId, orderedIds, checkedThreadIds, lastCheckedThreadId, selectedThreadId))
   },
 
   setCheckedThreads: (threadIds) => {
