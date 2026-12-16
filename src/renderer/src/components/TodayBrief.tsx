@@ -7,6 +7,7 @@ import { modKeyPrefix } from '../utils/platform'
 import { ContextMenu, type ContextMenuState } from './ContextMenu'
 import { AccountBadge } from './AccountIcon'
 import { EmptyAccountsWelcome } from './EmptyAccountsWelcome'
+import { TodayBriefSkeleton, TodayWaitingSkeleton } from './Skeletons'
 import {
   AgentCliStatusBanner,
   isAgentCliWithoutBackground,
@@ -44,6 +45,7 @@ export const TodayBrief: React.FC = () => {
   const { ref: zoomRef, zoom, zoomBadge } = usePaneZoom<HTMLDivElement>('reader')
 
   const [waitingItems, setWaitingItems] = useState<WaitingOnYouItem[]>([])
+  const [loadingWaiting, setLoadingWaiting] = useState(true)
   const [aiCheckingWaiting, setAiCheckingWaiting] = useState(false)
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null)
 
@@ -58,25 +60,38 @@ export const TodayBrief: React.FC = () => {
 
   // Tier 1 instant load + Tier 2 cached AI verification (skipped when AI is off or CLI-only without background provider)
   useEffect(() => {
+    if (accounts.length === 0) {
+      setLoadingWaiting(false)
+      return
+    }
     let cancelled = false
+    setLoadingWaiting(true)
     const filterIds = activeAccountIds.length > 0 ? activeAccountIds : undefined
     void (async () => {
-      const fast = await window.glassmail.getWaitingOnYou(filterIds, false)
-      if (!cancelled) setWaitingItems(fast)
-      if (canRunWaitingAI && fast.length > 0 && fast.some((x) => !x.aiVerified)) {
-        if (!cancelled) setAiCheckingWaiting(true)
-        try {
-          const verified = await window.glassmail.getWaitingOnYou(filterIds, true)
-          if (!cancelled) setWaitingItems(verified)
-        } finally {
-          if (!cancelled) setAiCheckingWaiting(false)
+      try {
+        const fast = await window.glassmail.getWaitingOnYou(filterIds, false)
+        if (!cancelled) {
+          setWaitingItems(fast)
+          setLoadingWaiting(false)
         }
+        if (canRunWaitingAI && fast.length > 0 && fast.some((x) => !x.aiVerified)) {
+          if (!cancelled) setAiCheckingWaiting(true)
+          try {
+            const verified = await window.glassmail.getWaitingOnYou(filterIds, true)
+            if (!cancelled) setWaitingItems(verified)
+          } finally {
+            if (!cancelled) setAiCheckingWaiting(false)
+          }
+        }
+      } catch {
+        if (!cancelled) setLoadingWaiting(false)
       }
     })()
     return () => {
       cancelled = true
     }
   }, [
+    accounts.length,
     activeAccountIds.join(','),
     threads.length,
     counts.inbox,
@@ -142,6 +157,10 @@ export const TodayBrief: React.FC = () => {
   const focusedAccounts =
     activeAccountIds.length > 0 ? accounts.filter((a) => activeAccountIds.includes(a.id)) : []
 
+  if (settings === null && accounts.length === 0) {
+    return <TodayBriefSkeleton maxWidth={briefMaxWidth} />
+  }
+
   if (accounts.length === 0) {
     return <EmptyAccountsWelcome />
   }
@@ -169,7 +188,7 @@ export const TodayBrief: React.FC = () => {
           ))}
         </div>
         <h1 className="mt-1.5 text-[28px] font-semibold tracking-tight">{headingGreeting}</h1>
-        <p className="mt-1.5 text-[14px]" style={{ color: 'var(--text-secondary)' }}>
+        <p className="mt-1.5 text-[13.5px] tabular-nums" style={{ color: 'var(--text-secondary)' }}>
           {counts.people || 0} conversation{counts.people === 1 ? '' : 's'} from people need you, and{' '}
           {counts.updates || 0} update{counts.updates === 1 ? '' : 's'} are unread.
         </p>
@@ -178,7 +197,7 @@ export const TodayBrief: React.FC = () => {
         <div className="mt-5 flex flex-wrap items-center gap-2.5">
           <button
             onClick={() => setActiveView('triage')}
-            className="inline-flex items-center gap-2 rounded-full px-5 py-2 text-[13px] font-semibold text-white transition hover:opacity-90"
+            className="inline-flex items-center gap-2 rounded-full px-5 py-2 text-[13.5px] font-semibold text-white transition hover:opacity-90"
             style={{ background: 'var(--accent-btn)' }}
           >
             <Inbox size={14} />
@@ -186,7 +205,7 @@ export const TodayBrief: React.FC = () => {
           </button>
           <button
             onClick={() => setAssistantOpen(true)}
-            className="inline-flex items-center gap-2 rounded-full border px-4 py-2 text-[13px] font-medium transition hover:bg-[var(--bg-hover)]"
+            className="inline-flex items-center gap-2 rounded-full border px-4 py-2 text-[13.5px] font-medium transition hover:bg-[var(--bg-hover)]"
             style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-strong)' }}
           >
             <Sparkles size={14} style={{ color: 'var(--accent)' }} />
@@ -194,7 +213,7 @@ export const TodayBrief: React.FC = () => {
           </button>
           <button
             onClick={() => setActiveView('calendar')}
-            className="inline-flex items-center gap-2 rounded-full border px-4 py-2 text-[13px] font-medium transition hover:bg-[var(--bg-hover)]"
+            className="inline-flex items-center gap-2 rounded-full border px-4 py-2 text-[13.5px] font-medium transition hover:bg-[var(--bg-hover)]"
             style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-strong)' }}
           >
             <Calendar size={14} />
@@ -219,7 +238,7 @@ export const TodayBrief: React.FC = () => {
                     await window.glassmail.copyText(t.signInCode!.replace(/\s+/g, ''))
                     showCursorPill(e, 'Copied')
                   }}
-                  className="inline-flex items-center gap-2 rounded-xl border px-3 py-2 text-[12.5px] transition hover:bg-[var(--bg-hover)]"
+                  className="inline-flex items-center gap-2 rounded-full border px-3 py-1.5 text-[12px] transition hover:bg-[var(--bg-hover)]"
                   style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
                   title={`Code from ${t.latestFrom.email}`}
                 >
@@ -260,7 +279,7 @@ export const TodayBrief: React.FC = () => {
             </button>
           </div>
           {mergedTodayEvents.length === 0 ? (
-            <p className="text-[12.5px]" style={{ color: 'var(--text-muted)' }}>
+            <p className="text-[12px]" style={{ color: 'var(--text-muted)' }}>
               Your schedule is clear for the next 48 hours.
             </p>
           ) : (
@@ -278,7 +297,7 @@ export const TodayBrief: React.FC = () => {
                     <span className="h-7 w-1 shrink-0 rounded-full" style={{ background: ev.accountColor }} />
                     <div className="min-w-0">
                       <div className="flex items-center gap-1.5">
-                        <span className="truncate text-[13px] font-medium">{ev.title}</span>
+                        <span className="truncate text-[13.5px] font-medium">{ev.title}</span>
                         {item.occurrences.length > 1 && (
                           <span
                             className="inline-flex shrink-0 items-center gap-1"
@@ -294,7 +313,7 @@ export const TodayBrief: React.FC = () => {
                           </span>
                         )}
                       </div>
-                      <div className="text-[11.5px] tabular-nums" style={{ color: 'var(--text-muted)' }}>
+                      <div className="text-[11px] tabular-nums" style={{ color: 'var(--text-muted)' }}>
                         {(() => {
                           const start = new Date(ev.startAt)
                           const nowDate = new Date()
@@ -320,7 +339,7 @@ export const TodayBrief: React.FC = () => {
                         void window.glassmail.openExternal(ev.meetingUrl!)
                       }}
                       title={`Opens ${meetingLinkHost(ev.meetingUrl)}`}
-                      className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium"
+                      className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-medium"
                       style={{ background: 'var(--accent-soft)', color: 'var(--accent-text)' }}
                     >
                       <Video size={11} /> Join
@@ -345,8 +364,10 @@ export const TodayBrief: React.FC = () => {
               )}
             </span>
           </div>
-          {waitingItems.length === 0 ? (
-            <p className="text-[12.5px]" style={{ color: 'var(--text-muted)' }}>
+          {loadingWaiting && waitingItems.length === 0 ? (
+            <TodayWaitingSkeleton count={2} />
+          ) : waitingItems.length === 0 ? (
+            <p className="text-[12px]" style={{ color: 'var(--text-muted)' }}>
               Nobody is waiting on a reply right now.
             </p>
           ) : (
@@ -403,12 +424,12 @@ export const TodayBrief: React.FC = () => {
                     <AccountBadge icon={t.accountIcon} color={t.accountColor} size="xs" />
                     <div className="min-w-0">
                       <div className="flex items-center gap-2">
-                        <span className="truncate text-[13px] font-medium">
+                        <span className="truncate text-[13.5px] font-medium">
                           {t.latestFrom.name || t.latestFrom.email}
                         </span>
                         {reason && (
                           <span
-                            className="inline-flex shrink-0 items-center gap-1 rounded-full px-2.5 py-0.5 text-[11.5px] font-medium"
+                            className="inline-flex shrink-0 items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-medium"
                             style={{
                               background: aiVerified ? 'var(--accent-soft)' : 'var(--bg-elevated)',
                               color: aiVerified ? 'var(--accent-text)' : 'var(--text-secondary)'
@@ -425,7 +446,7 @@ export const TodayBrief: React.FC = () => {
                     </div>
                   </div>
                   <div className="flex shrink-0 items-center gap-1.5">
-                    <span className="text-[11.5px] group-hover:hidden" style={{ color: 'var(--text-muted)' }}>
+                    <span className="text-[11px] tabular-nums group-hover:hidden" style={{ color: 'var(--text-muted)' }}>
                       {new Date(t.lastMessageAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}
                     </span>
                     <button
@@ -463,24 +484,24 @@ export const TodayBrief: React.FC = () => {
           </div>
         ) : null}
 
-        <div className="mt-10 flex items-center gap-4 text-[11.5px]" style={{ color: 'var(--text-muted)' }}>
+        <div className="mt-10 flex items-center gap-4 text-[11px]" style={{ color: 'var(--text-muted)' }}>
           <span>
-            <kbd className="rounded border px-1.5 py-0.5 text-[10.5px]" style={{ borderColor: 'var(--border-strong)' }}>
+            <kbd className="rounded border px-1.5 py-0.5 text-[11px]" style={{ borderColor: 'var(--border-strong)' }}>
               J
             </kbd>{' '}
-            <kbd className="rounded border px-1.5 py-0.5 text-[10.5px]" style={{ borderColor: 'var(--border-strong)' }}>
+            <kbd className="rounded border px-1.5 py-0.5 text-[11px]" style={{ borderColor: 'var(--border-strong)' }}>
               K
             </kbd>{' '}
             Move
           </span>
           <span>
-            <kbd className="rounded border px-1.5 py-0.5 text-[10.5px]" style={{ borderColor: 'var(--border-strong)' }}>
+            <kbd className="rounded border px-1.5 py-0.5 text-[11px]" style={{ borderColor: 'var(--border-strong)' }}>
               C
             </kbd>{' '}
             Compose
           </span>
           <span>
-            <kbd className="rounded border px-1.5 py-0.5 text-[10.5px]" style={{ borderColor: 'var(--border-strong)' }}>
+            <kbd className="rounded border px-1.5 py-0.5 text-[11px]" style={{ borderColor: 'var(--border-strong)' }}>
               {modKeyPrefix}K
             </kbd>{' '}
             Commands
