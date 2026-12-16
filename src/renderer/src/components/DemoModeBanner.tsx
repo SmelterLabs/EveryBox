@@ -25,27 +25,30 @@ export const DemoModeBanner: React.FC = () => {
 
   return (
     <div
-      className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b px-4 py-1.5"
+      className="flex shrink-0 flex-wrap items-center justify-between gap-2.5 border-b px-4 py-2"
       style={{
-        background: 'var(--bg-elevated)',
-        borderColor: 'var(--border-subtle)'
+        background: 'var(--accent-soft)',
+        borderColor: 'color-mix(in srgb, var(--accent) 26%, var(--border-subtle))'
       }}
       role="region"
       aria-label="Demo mode notice"
     >
-      <div className="flex items-center gap-2 text-[12.5px]" style={{ color: 'var(--text-secondary)' }}>
+      <div className="flex flex-wrap items-center gap-2.5 text-[12px]" style={{ color: 'var(--text-primary)' }}>
         <span
-          className="h-2 w-2 shrink-0 rounded-full"
-          style={{ background: 'var(--accent)' }}
-          aria-hidden="true"
-        />
-        <span>Exploring sample demo accounts</span>
+          className="inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-semibold tracking-wide text-white"
+          style={{ background: 'var(--accent-btn)' }}
+        >
+          Demo Mode
+        </span>
+        <span style={{ color: 'var(--text-secondary)' }}>
+          Exploring sample demo accounts and combined calendar
+        </span>
       </div>
       <div className="flex items-center gap-2">
         <button
           type="button"
           onClick={() => openSettings('accounts')}
-          className="rounded-lg px-3 py-1 text-[12px] font-medium text-white transition hover:opacity-90"
+          className="rounded-xl px-3.5 py-1.5 text-[12px] font-semibold text-white transition hover:opacity-90"
           style={{ background: 'var(--accent-btn)' }}
         >
           Connect Account
@@ -54,8 +57,9 @@ export const DemoModeBanner: React.FC = () => {
           type="button"
           disabled={clearing}
           onClick={() => void handleClearDemo()}
-          className="rounded-lg border px-3 py-1 text-[12px] font-medium transition hover:bg-[var(--bg-hover)] disabled:opacity-50"
+          className="rounded-lg border px-3 py-1.5 text-[12px] font-medium transition hover:bg-[var(--bg-hover)] disabled:opacity-50"
           style={{
+            background: 'var(--bg-main)',
             borderColor: 'var(--border-strong)',
             color: 'var(--text-secondary)'
           }}

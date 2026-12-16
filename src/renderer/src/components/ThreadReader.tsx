@@ -39,6 +39,7 @@ import { AccountBadge } from './AccountIcon'
 import { AIDraftCard, buildAIDraftSendPayload } from './AIDraftCard'
 import { AISetupCard, isRendererAIUnconfigured } from './AISetupCard'
 import { AttachmentBar } from './AttachmentBar'
+import { ThreadReaderSkeleton } from './Skeletons'
 import { buildReplyComposerState } from '../utils/replyHelper'
 import type {
   CalendarEvent,
@@ -94,6 +95,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
   const {
     settings,
     accounts,
+    selectedThreadId,
     selectedThread,
     preDrafts,
     threadAiMeta,
@@ -158,6 +160,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
   const [removingInviteId, setRemovingInviteId] = useState<string | null>(null)
   const [removedInviteIds, setRemovedInviteIds] = useState<Record<string, boolean>>({})
   const [rsvpBusyKey, setRsvpBusyKey] = useState<string | null>(null)
+  const [isScrolled, setIsScrolled] = useState(false)
   const [threadCalendarEvents, setThreadCalendarEvents] = useState<CalendarEvent[]>([])
   const [implicitEditorState, setImplicitEditorState] = useState<{
     threadId: string
@@ -266,15 +269,15 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
     const accountLabel = firstAccount?.name || first.primary.calendarName || first.primary.accountEmail
     return (
       <div
-        className="mt-2 flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[11.5px]"
+        className="mt-2 flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[11px]"
         style={{
-          background: 'rgba(245, 184, 65, 0.12)',
-          borderColor: 'rgba(245, 184, 65, 0.34)',
+          background: 'var(--warning-soft, color-mix(in srgb, var(--warning, #f5b841) 12%, transparent))',
+          borderColor: 'var(--warning-border, color-mix(in srgb, var(--warning, #f5b841) 34%, transparent))',
           color: 'var(--text-primary)'
         }}
         role="status"
       >
-        <AlertTriangle size={13} className="shrink-0" style={{ color: '#e5a424' }} />
+        <AlertTriangle size={13} className="shrink-0" style={{ color: 'var(--warning, #e5a424)' }} />
         <span className="min-w-0 truncate">
           <span className="font-semibold">
             {isCrossAccount ? 'Cross-account conflict' : 'Schedule conflict'}:
@@ -311,6 +314,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
     setContextMenu(null)
     setImplicitEditorState(null)
     setRsvpBusyKey(null)
+    setIsScrolled(false)
   }, [selectedThread?.id])
 
   useEffect(() => {
@@ -322,7 +326,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
       setDraftStreamingText(ev.accumulated)
     })
     return () => {
-      unsubscribe?.()
+      if (typeof unsubscribe === 'function') unsubscribe()
     }
   }, [])
 
@@ -435,6 +439,10 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
       }
     })()
   }, [selectedThread?.id, pendingSummarizeThreadId])
+
+  if (selectedThreadId && (!selectedThread || selectedThread.id !== selectedThreadId)) {
+    return <ThreadReaderSkeleton readerMaxWidth={readerMaxWidth} isPopout={isPopout} />
+  }
 
   if (!selectedThread) return null
 
@@ -648,7 +656,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
   }
 
   const actionPill =
-    'group inline-flex h-8 items-center gap-2 rounded-full px-2.5 @[680px]:px-3.5 text-[13px] font-medium text-[var(--text-primary)] transition-colors duration-150 hover:bg-[var(--accent-soft)] hover:text-[var(--accent-text)] data-[open]:bg-[var(--accent-soft)] data-[open]:text-[var(--accent-text)]'
+    'group inline-flex h-8 items-center gap-2 rounded-full px-2.5 @[680px]:px-3.5 text-[12px] font-medium text-[var(--text-primary)] transition-colors duration-150 hover:bg-[var(--accent-soft)] hover:text-[var(--accent-text)] data-[open]:bg-[var(--accent-soft)] data-[open]:text-[var(--accent-text)]'
   const actionIcon =
     'shrink-0 text-[var(--text-secondary)] transition-colors duration-150 group-hover:text-current group-data-[open]:text-current'
   const roundAction =
@@ -664,8 +672,13 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
       {zoomBadge}
       {/* Distilled Labeled Action Bar (stays single-row when narrow or AI Assistant is open) */}
       <div
-        className="flex flex-nowrap items-center justify-between gap-3 border-b px-4 py-2.5 @[680px]:px-5"
-        style={{ borderColor: 'var(--border-subtle)' }}
+        data-reader-toolbar="true"
+        data-scrolled={isScrolled ? 'true' : 'false'}
+        className="relative z-10 flex flex-nowrap items-center justify-between gap-3 border-b px-4 py-2.5 transition-[border-color,box-shadow] duration-150 @[680px]:px-5"
+        style={{
+          borderColor: isScrolled ? 'var(--border-strong)' : 'var(--border-subtle)',
+          boxShadow: isScrolled ? '0 4px 12px -4px rgba(0, 0, 0, 0.14)' : 'none'
+        }}
       >
         <div className="flex min-w-0 shrink-0 items-center gap-2">
           {!isPopout && (
@@ -863,8 +876,8 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
           >
             <Star
               size={16}
-              fill={selectedThread.isStarred ? '#f5b841' : 'none'}
-              style={{ color: selectedThread.isStarred ? '#f5b841' : 'var(--text-secondary)' }}
+              fill={selectedThread.isStarred ? 'var(--warning, #f5b841)' : 'none'}
+              style={{ color: selectedThread.isStarred ? 'var(--warning, #f5b841)' : 'var(--text-secondary)' }}
             />
           </button>
         </div>
@@ -898,12 +911,13 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
       {/* Scrollable Thread Content */}
       <div
         ref={scrollContainerRef}
+        onScroll={(e) => setIsScrolled(e.currentTarget.scrollTop > 4)}
         className={`flex-1 overflow-y-auto py-6 ${readerWidthMode === 'wide' ? 'px-6' : 'px-8'}`}
       >
         <div className="mx-auto w-full" style={{ maxWidth: readerMaxWidth, zoom }}>
-          {/* Subject + Summarize Pill */}
-          <h1 className="text-[21px] font-semibold leading-snug tracking-tight">{selectedThread.subject}</h1>
-          <div className="mt-2 flex flex-wrap items-center gap-2.5 text-[12.5px]" style={{ color: 'var(--text-secondary)' }}>
+          {/* Subject & Participant Metadata */}
+          <h1 className="text-[20px] font-semibold leading-snug tracking-tight">{selectedThread.subject}</h1>
+          <div className="mt-1.5 flex flex-wrap items-center gap-2 text-[12px]" style={{ color: 'var(--text-secondary)' }}>
             <span>
               {selectedThread.participants
                 .map((p) => p.name || p.email)
@@ -912,50 +926,65 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
                 .join(', ')}
             </span>
             <span
-              className="rounded-md px-2 py-0.5 text-[11px]"
+              className="rounded-full px-2 py-0.5 text-[11px] font-medium tabular-nums"
               style={{ background: 'var(--bg-elevated)', color: 'var(--text-muted)' }}
             >
               {selectedThread.messageCount} message{selectedThread.messageCount === 1 ? '' : 's'}
             </span>
-            {selectedThread.messages.length > 1 && (
+          </div>
+
+          {/* Quiet Secondary AI & Thread Utility Strip */}
+          <div
+            data-reader-utility-strip="true"
+            className="mt-2.5 flex flex-wrap items-center gap-2"
+          >
+            <div
+              className="inline-flex flex-wrap items-center gap-0.5 rounded-full border p-0.5"
+              style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
+            >
               <button
-                onClick={toggleExpandAll}
-                className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11.5px] font-medium transition hover:bg-[var(--bg-hover)]"
-                style={{ color: 'var(--text-secondary)' }}
+                type="button"
+                onClick={() => void handleSummarize(Boolean(effectiveSummary))}
+                disabled={loadingSummary}
+                className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[12px] font-medium transition hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                style={{ color: 'var(--accent-text)' }}
+                title={effectiveSummary ? 'Refresh AI summary' : 'Summarize this thread'}
               >
-                {allExpanded ? 'Collapse older' : `Expand all (${selectedThread.messages.length})`}
+                <Sparkles size={12} />
+                {loadingSummary ? 'Summarizing…' : effectiveSummary ? 'Refresh Summary' : 'Summarize'}
               </button>
-            )}
-            <button
-              onClick={() => void handleSummarize(Boolean(effectiveSummary))}
-              disabled={loadingSummary}
-              className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[12px] font-medium transition hover:opacity-85"
-              style={{ color: 'var(--accent-text)' }}
-              title={effectiveSummary ? 'Refresh AI summary' : 'Summarize this thread'}
-            >
-              <Sparkles size={13} />
-              {loadingSummary ? 'Summarizing…' : effectiveSummary ? 'Refresh Summary' : 'Summarize'}
-            </button>
-            <button
-              type="button"
-              onClick={() => void handleReclassify()}
-              disabled={reclassifying}
-              className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11.5px] font-medium transition hover:bg-[var(--bg-hover)] disabled:opacity-50"
-              style={{ color: 'var(--text-muted)' }}
-              title="Re-classify thread with Fast Sorter"
-              aria-label="Re-classify thread"
-            >
-              <RefreshCw size={11.5} className={reclassifying ? 'animate-spin' : ''} />
-              <span>{reclassifying ? 'Classifying…' : 'Re-classify'}</span>
-            </button>
+              <button
+                type="button"
+                onClick={() => void handleReclassify()}
+                disabled={reclassifying}
+                className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-medium transition hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                style={{ color: 'var(--text-secondary)' }}
+                title="Re-classify thread with Fast Sorter"
+                aria-label="Re-classify thread"
+              >
+                <RefreshCw size={11} className={reclassifying ? 'animate-spin' : ''} />
+                <span>{reclassifying ? 'Classifying…' : 'Re-classify'}</span>
+              </button>
+              {selectedThread.messages.length > 1 && (
+                <button
+                  type="button"
+                  onClick={toggleExpandAll}
+                  className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-medium transition hover:bg-[var(--bg-hover)]"
+                  style={{ color: 'var(--text-secondary)' }}
+                >
+                  {allExpanded ? 'Collapse older' : `Expand all (${selectedThread.messages.length})`}
+                </button>
+              )}
+            </div>
             {!(loadingDraft || activePreDraft) && (
               <button
+                type="button"
                 onClick={() => void generateAIDraft()}
                 disabled={loadingDraft}
-                className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[12px] font-medium transition hover:opacity-85"
+                className="inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-[12px] font-medium transition hover:opacity-85 disabled:opacity-50"
                 style={{ background: 'var(--accent-soft)', color: 'var(--accent-text)' }}
               >
-                <Sparkles size={13} />
+                <Sparkles size={12} />
                 Draft Reply with AI
               </button>
             )}
@@ -1108,8 +1137,12 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
           {/* Scam Warning Banner */}
           {selectedThread.scamWarning && (
             <div
-              className="mt-4 flex items-start gap-2.5 rounded-xl border p-3 text-[12.5px]"
-              style={{ background: 'rgba(229,83,75,0.12)', borderColor: 'var(--danger)', color: 'var(--text-primary)' }}
+              className="mt-4 flex items-start gap-2.5 rounded-xl border p-3 text-[12px]"
+              style={{
+                background: 'var(--danger-soft, color-mix(in srgb, var(--danger) 12%, transparent))',
+                borderColor: 'var(--danger-border, var(--danger))',
+                color: 'var(--text-primary)'
+              }}
             >
               <AlertTriangle size={16} className="mt-0.5 shrink-0" style={{ color: 'var(--danger)' }} />
               <span>{selectedThread.scamWarning}</span>
@@ -1167,12 +1200,12 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
                     </div>
                     <div className="min-w-0">
                       <div
-                        className="text-[10.5px] font-semibold uppercase tracking-wide"
+                        className="text-[11px] font-semibold uppercase tracking-wide"
                         style={{ color: 'var(--accent-text)' }}
                       >
                         Meeting detected
                       </div>
-                      <div className="truncate text-[13px] font-semibold" style={{ color: 'var(--text-primary)' }}>
+                      <div className="truncate text-[13.5px] font-semibold" style={{ color: 'var(--text-primary)' }}>
                         {implicitEv.title}
                       </div>
                       <div className="truncate text-[12px]" style={{ color: 'var(--text-secondary)' }}>
@@ -1183,8 +1216,11 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
                   </div>
                   {isImplicitAdded ? (
                     <span
-                      className="inline-flex shrink-0 items-center gap-1.5 rounded-lg px-3 py-1.5 text-[12px] font-semibold"
-                      style={{ background: 'rgba(45, 212, 191, 0.14)', color: 'var(--success)' }}
+                      className="inline-flex shrink-0 items-center gap-1.5 rounded-full px-3 py-1.5 text-[12px] font-semibold"
+                      style={{
+                        background: 'var(--success-soft, color-mix(in srgb, var(--success) 14%, transparent))',
+                        color: 'var(--success)'
+                      }}
                     >
                       <Check size={13} /> Added to Calendar
                     </span>
@@ -1222,7 +1258,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
                             setAddingImplicitEvent(false)
                           }
                         }}
-                        className="inline-flex shrink-0 items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-[12px] font-semibold text-white transition hover:opacity-90 disabled:opacity-50"
+                        className="inline-flex shrink-0 items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-[12px] font-semibold text-white transition hover:opacity-90 disabled:opacity-50"
                         style={{ background: 'var(--accent-btn)' }}
                       >
                         <CalendarPlus size={13} />
@@ -1247,7 +1283,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
               className="mt-4 rounded-xl border p-4"
               style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-strong)' }}
             >
-              <div className="flex items-center justify-between gap-2 text-[11.5px] font-medium" style={{ color: 'var(--accent-text)' }}>
+              <div className="flex items-center justify-between gap-2 text-[11px] font-medium" style={{ color: 'var(--accent-text)' }}>
                 <span className="inline-flex items-center gap-1.5">
                   <Sparkles size={13} /> Thread Summary
                 </span>
@@ -1257,7 +1293,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
                     type="button"
                     disabled={loadingSummary}
                     onClick={() => void handleSummarize(true)}
-                    className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-medium transition hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                    className="inline-flex items-center gap-1 rounded-lg px-1.5 py-0.5 text-[11px] font-medium transition hover:bg-[var(--bg-hover)] disabled:opacity-50"
                     style={{ color: 'var(--text-secondary)' }}
                     title="Regenerate thread summary"
                     aria-label="Refresh thread summary"
@@ -1269,7 +1305,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
               </div>
               <p className="mt-2 text-[13.5px] leading-relaxed">{effectiveSummary.gist}</p>
               {effectiveSummary.actionItems.length > 0 && (
-                <ul className="mt-2.5 list-disc space-y-1 pl-5 text-[12.5px]" style={{ color: 'var(--text-secondary)' }}>
+                <ul className="mt-2.5 list-disc space-y-1 pl-5 text-[12px]" style={{ color: 'var(--text-secondary)' }}>
                   {effectiveSummary.actionItems.map((item, idx) => (
                     <li key={idx}>{item}</li>
                   ))}
@@ -1280,7 +1316,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
                   {effectiveSummary.keyDates.map((d, idx) => (
                     <span
                       key={idx}
-                      className="rounded-md px-2 py-0.5 text-[11px] font-medium"
+                      className="rounded-full px-2.5 py-0.5 text-[11px] font-medium"
                       style={{ background: 'var(--accent-soft)', color: 'var(--accent-text)' }}
                     >
                       {d}
@@ -1316,22 +1352,25 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
                       >
                         {(m.from.name || m.from.email).slice(0, 2).toUpperCase()}
                       </div>
-                      <span className="shrink-0 text-[13px] font-semibold">
+                      <span className="shrink-0 text-[13.5px] font-semibold">
                         {m.from.name || m.from.email}
                       </span>
                       {m.isDraft && (
                         <span
-                          className="shrink-0 rounded-full px-2 py-0.5 text-[10.5px] font-semibold"
-                          style={{ background: 'rgba(229, 83, 75, 0.14)', color: 'var(--danger)' }}
+                          className="shrink-0 rounded-full px-2 py-0.5 text-[11px] font-semibold"
+                          style={{
+                            background: 'var(--danger-soft, color-mix(in srgb, var(--danger) 14%, transparent))',
+                            color: 'var(--danger)'
+                          }}
                         >
                           Draft
                         </span>
                       )}
-                      <span className="truncate text-[12.5px]" style={{ color: 'var(--text-muted)' }}>
+                      <span className="truncate text-[12px]" style={{ color: 'var(--text-muted)' }}>
                         {m.snippet || m.bodyText.slice(0, 120)}
                       </span>
                     </div>
-                    <div className="flex shrink-0 items-center gap-2 text-[11.5px]" style={{ color: 'var(--text-muted)' }}>
+                    <div className="flex shrink-0 items-center gap-2 text-[11px] tabular-nums" style={{ color: 'var(--text-muted)' }}>
                       {m.hasAttachments && <Paperclip size={12} />}
                       <span>
                         {new Date(m.date).toLocaleString([], {
@@ -1356,8 +1395,12 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
                       : 'border-t pt-5 first:border-t-0 first:pt-0'
                   }`}
                   style={{
-                    borderColor: m.isDraft ? 'rgba(229, 83, 75, 0.45)' : 'var(--border-subtle)',
-                    background: m.isDraft ? 'rgba(229, 83, 75, 0.04)' : undefined
+                    borderColor: m.isDraft
+                      ? 'var(--danger-border, color-mix(in srgb, var(--danger) 45%, transparent))'
+                      : 'var(--border-subtle)',
+                    background: m.isDraft
+                      ? 'color-mix(in srgb, var(--danger) 5%, transparent)'
+                      : undefined
                   }}
                 >
                   <div className="flex items-start justify-between gap-3">
@@ -1373,7 +1416,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
                         </button>
                       )}
                       <div
-                        className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-[11.5px] font-semibold"
+                        className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-[11px] font-semibold"
                         style={{ background: 'var(--bg-elevated)', color: 'var(--text-secondary)' }}
                       >
                         {(m.from.name || m.from.email).slice(0, 2).toUpperCase()}
@@ -1393,8 +1436,11 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
                           {m.isDraft ? (
                             <>
                               <span
-                                className="rounded-full px-2 py-0.5 text-[10.5px] font-semibold"
-                                style={{ background: 'rgba(229, 83, 75, 0.14)', color: 'var(--danger)' }}
+                                className="rounded-full px-2 py-0.5 text-[11px] font-semibold"
+                                style={{
+                                  background: 'var(--danger-soft, color-mix(in srgb, var(--danger) 14%, transparent))',
+                                  color: 'var(--danger)'
+                                }}
                               >
                                 Unsent Draft
                               </span>
@@ -1426,7 +1472,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
                                       }))
                                   })
                                 }
-                                className="inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[10.5px] font-semibold text-white transition hover:opacity-90"
+                                className="inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-semibold text-white transition hover:opacity-90"
                                 style={{ background: 'var(--accent-btn)' }}
                               >
                                 Edit &amp; Send
@@ -1436,7 +1482,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
                             isMulti &&
                             isLatest && (
                               <span
-                                className="rounded-full px-2 py-0.5 text-[10.5px] font-semibold"
+                                className="rounded-full px-2 py-0.5 text-[11px] font-semibold"
                                 style={{ background: 'var(--accent-soft)', color: 'var(--accent-text)' }}
                               >
                                 Latest
@@ -1444,7 +1490,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
                             )
                           )}
                         </div>
-                        <div className="text-[11.5px]" style={{ color: 'var(--text-muted)' }}>
+                        <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
                           <span className="font-medium">To</span>{' '}
                           {m.to.length > 0 ? (
                             m.to.map((r, rIdx) => {
@@ -1476,7 +1522,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
                           )}
                         </div>
                         {m.cc.length > 0 && (
-                          <div className="text-[11.5px]" style={{ color: 'var(--text-muted)' }}>
+                          <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
                             <span className="font-medium">Cc</span>{' '}
                             {m.cc.map((r, rIdx) => {
                               const showAddr =
@@ -1505,7 +1551,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
                           </div>
                         )}
                         {m.bcc.length > 0 && (
-                          <div className="text-[11.5px]" style={{ color: 'var(--text-muted)' }}>
+                          <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
                             <span className="font-medium">Bcc</span>{' '}
                             {m.bcc.map((r, rIdx) => {
                               const showAddr =
@@ -1665,29 +1711,35 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
                             <div className="min-w-0 flex-1 space-y-1">
                               <div className="flex flex-wrap items-center gap-2">
                                 <span
-                                  className={`text-[13px] font-semibold ${isCancelled ? 'line-through opacity-75' : ''}`}
+                                  className={`text-[13.5px] font-semibold ${isCancelled ? 'line-through opacity-75' : ''}`}
                                 >
                                   {inv.summary}
                                 </span>
                                 {isCancelled && (
                                   <span
-                                    className="rounded-full px-2 py-0.5 text-[10.5px] font-semibold"
-                                    style={{ background: 'rgba(239,68,68,0.14)', color: 'var(--danger)' }}
+                                    className="rounded-full px-2 py-0.5 text-[11px] font-semibold"
+                                    style={{
+                                      background: 'var(--danger-soft, color-mix(in srgb, var(--danger) 14%, transparent))',
+                                      color: 'var(--danger)'
+                                    }}
                                   >
                                     Cancelled
                                   </span>
                                 )}
                                 {inv.calendarEventId && inv.calendarMismatch && !isCancelled && (
                                   <span
-                                    className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-medium"
-                                    style={{ background: 'rgba(239,68,68,0.14)', color: 'var(--danger)' }}
+                                    className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium"
+                                    style={{
+                                      background: 'var(--danger-soft, color-mix(in srgb, var(--danger) 14%, transparent))',
+                                      color: 'var(--danger)'
+                                    }}
                                   >
                                     <AlertTriangle size={10} /> This email's link or organizer differs from your calendar
                                   </span>
                                 )}
                                 {inv.calendarEventId && !inv.calendarMismatch && !isCancelled && (
                                   <span
-                                    className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-medium"
+                                    className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium"
                                     style={{ background: 'var(--accent-soft)', color: 'var(--accent-text)' }}
                                   >
                                     <Check size={10} /> On your calendar
@@ -1695,24 +1747,33 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
                                 )}
                                 {!isCancelled && inv.status === 'ACCEPTED' && (
                                   <span
-                                    className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-medium"
-                                    style={{ background: 'rgba(45, 212, 191, 0.14)', color: 'var(--success)' }}
+                                    className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium"
+                                    style={{
+                                      background: 'var(--success-soft, color-mix(in srgb, var(--success) 14%, transparent))',
+                                      color: 'var(--success)'
+                                    }}
                                   >
                                     <Check size={10} /> Accepted
                                   </span>
                                 )}
                                 {!isCancelled && inv.status === 'TENTATIVE' && (
                                   <span
-                                    className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-medium"
-                                    style={{ background: 'rgba(245, 184, 65, 0.16)', color: '#e5a424' }}
+                                    className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium"
+                                    style={{
+                                      background: 'var(--warning-soft, color-mix(in srgb, var(--warning, #f5b841) 16%, transparent))',
+                                      color: 'var(--warning-text, var(--warning, #e5a424))'
+                                    }}
                                   >
                                     Maybe
                                   </span>
                                 )}
                                 {!isCancelled && inv.status === 'DECLINED' && (
                                   <span
-                                    className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-medium"
-                                    style={{ background: 'rgba(239,68,68,0.14)', color: 'var(--danger)' }}
+                                    className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium"
+                                    style={{
+                                      background: 'var(--danger-soft, color-mix(in srgb, var(--danger) 14%, transparent))',
+                                      color: 'var(--danger)'
+                                    }}
                                   >
                                     Declined
                                   </span>
@@ -1747,7 +1808,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
                                 </div>
                               )}
                               {attendeeCount > 0 && (
-                                <div className="flex items-center gap-1.5 text-[11.5px]" style={{ color: 'var(--text-muted)' }}>
+                                <div className="flex items-center gap-1.5 text-[11px]" style={{ color: 'var(--text-muted)' }}>
                                   <Users size={12} className="shrink-0" />
                                   <span className="truncate">
                                     {attendeeCount} {attendeeCount === 1 ? 'attendee' : 'attendees'}:{' '}
@@ -1780,7 +1841,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
                                   // The notice has done its job; a longer conversation is left where it is
                                   if (selectedThread.messages.length === 1) void trashThreads([selectedThread.id])
                                 }}
-                                className="inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-[12.5px] font-semibold text-white transition hover:opacity-90 disabled:opacity-60"
+                                className="inline-flex items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-[12px] font-semibold text-white transition hover:opacity-90 disabled:opacity-60"
                                 style={{ background: 'var(--accent-btn)' }}
                               >
                                 <CalendarX size={14} />
@@ -1800,7 +1861,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
                                 type="button"
                                 onClick={() => void window.glassmail.openExternal(inv.meetingUrl!)}
                                 title={`Opens ${meetingLinkHost(inv.meetingUrl)}`}
-                                className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-[12px] font-semibold text-white transition hover:opacity-90"
+                                className="inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-[12px] font-semibold text-white transition hover:opacity-90"
                                 style={{ background: 'var(--accent-btn)' }}
                               >
                                 <Video size={13} /> Join Meeting
@@ -1816,7 +1877,11 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
                                   className="rounded-lg px-2.5 py-1.5 text-[12px] font-semibold transition hover:opacity-90 disabled:opacity-50"
                                   style={
                                     inv.status === 'ACCEPTED'
-                                      ? { background: 'rgba(45, 212, 191, 0.18)', color: 'var(--success)', border: '1px solid rgba(45, 212, 191, 0.45)' }
+                                      ? {
+                                          background: 'var(--success-soft, color-mix(in srgb, var(--success) 16%, transparent))',
+                                          color: 'var(--success)',
+                                          border: '1px solid var(--success-border, color-mix(in srgb, var(--success) 45%, transparent))'
+                                        }
                                       : !inv.meetingUrl
                                         ? { background: 'var(--accent-btn)', color: '#ffffff' }
                                         : {
@@ -1836,7 +1901,11 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
                                   className="rounded-lg border px-2.5 py-1.5 text-[12px] font-medium transition hover:bg-[var(--bg-hover)] disabled:opacity-50"
                                   style={
                                     inv.status === 'TENTATIVE'
-                                      ? { background: 'rgba(245, 184, 65, 0.16)', borderColor: 'rgba(245, 184, 65, 0.45)', color: '#e5a424' }
+                                      ? {
+                                          background: 'var(--warning-soft, color-mix(in srgb, var(--warning, #f5b841) 16%, transparent))',
+                                          borderColor: 'var(--warning-border, color-mix(in srgb, var(--warning, #f5b841) 45%, transparent))',
+                                          color: 'var(--warning-text, var(--warning, #e5a424))'
+                                        }
                                       : { borderColor: 'var(--border-strong)', color: 'var(--text-primary)' }
                                   }
                                 >
@@ -1850,7 +1919,11 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
                                   className="rounded-lg border px-2.5 py-1.5 text-[12px] font-medium transition hover:bg-[var(--bg-hover)] disabled:opacity-50"
                                   style={
                                     inv.status === 'DECLINED'
-                                      ? { background: 'rgba(239,68,68,0.14)', borderColor: 'rgba(239,68,68,0.4)', color: 'var(--danger)' }
+                                      ? {
+                                          background: 'var(--danger-soft, color-mix(in srgb, var(--danger) 14%, transparent))',
+                                          borderColor: 'var(--danger-border, color-mix(in srgb, var(--danger) 40%, transparent))',
+                                          color: 'var(--danger)'
+                                        }
                                       : { borderColor: 'var(--border-strong)', color: 'var(--text-primary)' }
                                   }
                                 >
@@ -1969,7 +2042,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
         <div className="mx-auto flex w-full items-center gap-2" style={{ maxWidth: readerMaxWidth }}>
           <button
             onClick={() => handleReply('reply')}
-            className="flex flex-1 items-center justify-between rounded-xl border px-4 py-2.5 text-[13px] transition hover:bg-[var(--bg-hover)]"
+            className="flex flex-1 items-center justify-between rounded-xl border px-4 py-2.5 text-[13.5px] transition hover:bg-[var(--bg-hover)]"
             style={{
               background: 'var(--bg-elevated)',
               borderColor: 'var(--border-subtle)',
@@ -2001,7 +2074,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
           </button>
           <button
             onClick={() => handleReply('replyAll')}
-            className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border px-3.5 py-2.5 text-[13px] transition hover:bg-[var(--bg-hover)]"
+            className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border px-3.5 py-2.5 text-[13.5px] transition hover:bg-[var(--bg-hover)]"
             style={{
               background: 'var(--bg-elevated)',
               borderColor: 'var(--border-subtle)',
@@ -2014,7 +2087,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
           </button>
           <button
             onClick={() => handleReply('forward')}
-            className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border px-3.5 py-2.5 text-[13px] transition hover:bg-[var(--bg-hover)]"
+            className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border px-3.5 py-2.5 text-[13.5px] transition hover:bg-[var(--bg-hover)]"
             style={{
               background: 'var(--bg-elevated)',
               borderColor: 'var(--border-subtle)',
