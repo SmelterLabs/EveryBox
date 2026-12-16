@@ -23,7 +23,7 @@ import { ShortcutHelpModal } from './components/ShortcutHelpModal'
 import { CursorFeedbackPill } from './components/CursorFeedbackPill'
 import { AccountBadge } from './components/AccountIcon'
 import { DemoModeBanner } from './components/DemoModeBanner'
-import { UpdateAvailableButton, UpdateProgressBanner } from './components/UpdateControls'
+import { RunningVersionBadge, UpdateAvailableButton, UpdateProgressBanner } from './components/UpdateControls'
 import { UpdateModal } from './components/UpdateModal'
 import { OutlookClassicShell } from './components/themes/OutlookClassicShell'
 import { GmailShell } from './components/themes/GmailShell'
@@ -840,6 +840,7 @@ export const App: React.FC = () => {
         </div>
 
         <div className="app-no-drag flex shrink-0 items-center justify-end gap-2">
+          <RunningVersionBadge />
           <UpdateAvailableButton />
         </div>
       </header>

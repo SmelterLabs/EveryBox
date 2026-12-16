@@ -15,6 +15,68 @@ export function buildUpdateButtonTooltip(status: AppUpdateStatus): string {
 }
 
 /**
+ * Always-visible running build version badge per versioning doctrine:
+ * - Tagged release: `EveryBox vX.Y.Z`
+ * - Ahead of tag:   `EveryBox vX.Y.Z+N · <short-sha>`
+ * Clicking opens Settings › Updates.
+ */
+export const RunningVersionBadge: React.FC<{ compact?: boolean; bare?: boolean }> = ({
+  compact = false,
+  bare = false
+}) => {
+  const { versionInfo, appVersion, updateStatus, settings, openSettings } = useAppStore()
+
+  const label =
+    versionInfo?.runningVersionDisplay ||
+    updateStatus?.runningVersionDisplay ||
+    (appVersion ? `EveryBox v${appVersion}` : '')
+
+  if (!label) return null
+
+  const channelLabel = (settings?.updateChannel || 'stable') === 'main' ? 'Main' : 'Stable'
+  const parts = [label, `Channel: ${channelLabel}`]
+  if (versionInfo?.isGitCheckout && versionInfo.gitBranch) {
+    parts.push(`Branch: ${versionInfo.gitBranch}`)
+  }
+  if (updateStatus?.updateAvailable) {
+    parts.push(
+      updateStatus.channel === 'main'
+        ? `${updateStatus.commitsBehind} commit${updateStatus.commitsBehind === 1 ? '' : 's'} behind main`
+        : `Update ${updateStatus.targetVersion || ''} available`.trim()
+    )
+  }
+  parts.push('Click to open Settings › Updates')
+
+  return (
+    <button
+      type="button"
+      data-testid="running-version-badge"
+      onClick={() => openSettings('updates')}
+      title={parts.join(' · ')}
+      aria-label={`${label} — open Updates settings`}
+      className={
+        bare
+          ? 'app-no-drag inline-flex shrink-0 items-center font-mono text-[11px] tabular-nums opacity-85 transition hover:underline hover:opacity-100'
+          : `app-no-drag inline-flex shrink-0 items-center rounded-full border font-mono tabular-nums transition hover:bg-[var(--bg-hover)] ${
+              compact ? 'px-2 py-0.5 text-[10.5px]' : 'px-2.5 py-0.5 text-[11px]'
+            }`
+      }
+      style={
+        bare
+          ? { color: 'inherit' }
+          : {
+              background: 'var(--bg-elevated)',
+              borderColor: 'var(--border-subtle)',
+              color: 'var(--text-secondary)'
+            }
+      }
+    >
+      {label}
+    </button>
+  )
+}
+
+/**
  * Bright, unmistakable, high-contrast clickable "Update available" button.
  * Per updater doctrine, renders ONLY when an update is available for the selected channel.
  */
