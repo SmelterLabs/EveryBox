@@ -1,6 +1,12 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { plainTextToSafeHtml } from '../utils/sanitizeHtml'
 import {
+  formatLinkPreviewTitle,
+  hasUrlUserInfo,
+  normalizeLinkHref,
+  trimTrailingUrlPunctuation
+} from '../utils/linkify'
+import {
   AlertTriangle,
   Archive,
   Bell,
@@ -322,7 +328,9 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
       setDraftStreamingText(ev.accumulated)
     })
     return () => {
-      unsubscribe?.()
+      if (typeof unsubscribe === 'function') {
+        unsubscribe()
+      }
     }
   }, [])
 
@@ -536,28 +544,44 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
     if (info.linkUrl) {
       const isMailto = /^mailto:/i.test(info.linkUrl)
       const mailtoAddr = isMailto ? info.linkUrl.replace(/^mailto:/i, '').split('?')[0] : ''
-      items.push(
-        isMailto
-          ? {
-              label: `Email ${mailtoAddr}`,
-              icon: <Mail size={13} />,
-              onClick: () => openComposer({ mode: 'new', accountId: selectedThread.accountId, to: mailtoAddr })
+      if (isMailto) {
+        items.push(
+          {
+            label: `Email ${mailtoAddr}`,
+            icon: <Mail size={13} />,
+            onClick: () => openComposer({ mode: 'new', accountId: selectedThread.accountId, to: mailtoAddr })
+          },
+          {
+            label: 'Copy email address',
+            icon: <Copy size={13} />,
+            onClick: async () => {
+              await window.glassmail.copyText(mailtoAddr, 'Copied link')
+              showToast(`Copied ${mailtoAddr}`, undefined, 2500)
             }
-          : {
-              label: 'Open link in browser',
-              icon: <ExternalLink size={13} />,
-              onClick: () => void window.glassmail.openExternal(info.linkUrl!)
-            },
-        {
-          label: isMailto ? 'Copy email address' : 'Copy link address',
+          }
+        )
+      } else {
+        const previewTitle = formatLinkPreviewTitle(info.linkUrl)
+        const safeHref = normalizeLinkHref(info.linkUrl)
+        if (previewTitle) {
+          items.push({ type: 'header', label: previewTitle })
+        }
+        if (safeHref) {
+          items.push({
+            label: 'Open link in browser',
+            icon: <ExternalLink size={13} />,
+            onClick: () => void window.glassmail.openExternal(safeHref)
+          })
+        }
+        items.push({
+          label: 'Copy link address',
           icon: <Copy size={13} />,
           onClick: async () => {
-            const val = isMailto ? mailtoAddr : info.linkUrl!
-            await window.glassmail.copyText(val, 'Copied link')
-            showToast(isMailto ? `Copied ${val}` : 'Copied link address', undefined, 2500)
+            await window.glassmail.copyText(info.linkUrl!, 'Copied link')
+            showToast('Copied link address', undefined, 2500)
           }
-        }
-      )
+        })
+      }
     }
 
     if (info.selectedText) {
@@ -1582,7 +1606,16 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
                     const timeLabel = inv.allDay
                       ? `${startDt.toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' })} · All day`
                       : formatImplicitEventTime(inv.startIso, inv.endIso)
-                    const locIsUrl = Boolean(inv.location && /^https?:\/\//i.test(inv.location.trim()))
+                    const trimmedLocation = inv.location?.trim() || ''
+                    const locSafeUrl = /^https?:\/\//i.test(trimmedLocation) ? normalizeLinkHref(trimmedLocation) : null
+                    const locDeceptiveTitle =
+                      !locSafeUrl && /^https?:\/\//i.test(trimmedLocation) && hasUrlUserInfo(trimmedLocation)
+                        ? formatLinkPreviewTitle(trimmedLocation)
+                        : null
+                    const safeInviteMeetingUrl =
+                      inv.meetingUrl && /^https?:\/\//i.test(inv.meetingUrl.trim())
+                        ? normalizeLinkHref(inv.meetingUrl.trim())
+                        : null
                     const organizerLabel = inv.organizerName || inv.organizerEmail
                     const attendeeCount = inv.attendees?.length || 0
                     const descPreview = inv.description?.trim()
@@ -1732,15 +1765,26 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
                               {inv.location && (
                                 <div className="flex items-center gap-1.5 text-[12px]" style={{ color: 'var(--text-secondary)' }}>
                                   <MapPin size={12} className="shrink-0" style={{ color: 'var(--text-muted)' }} />
-                                  {locIsUrl ? (
+                                  {locSafeUrl ? (
                                     <button
                                       type="button"
-                                      onClick={() => void window.glassmail.openExternal(inv.location!.trim())}
+                                      onClick={() => void window.glassmail.openExternal(locSafeUrl)}
+                                      title={formatLinkPreviewTitle(locSafeUrl) ?? undefined}
                                       className="truncate underline hover:opacity-80"
                                       style={{ color: 'var(--accent-text)' }}
                                     >
                                       {inv.location}
                                     </button>
+                                  ) : locDeceptiveTitle ? (
+                                    <span className="inline-flex min-w-0 items-center gap-1.5" title={locDeceptiveTitle}>
+                                      <span className="truncate">{inv.location}</span>
+                                      <span
+                                        className="shrink-0 rounded px-1.5 py-0.5 text-[10.5px] font-semibold"
+                                        style={{ background: 'rgba(229, 83, 75, 0.14)', color: 'var(--danger)' }}
+                                      >
+                                        {locDeceptiveTitle}
+                                      </span>
+                                    </span>
                                   ) : (
                                     <span className="truncate">{inv.location}</span>
                                   )}
@@ -1795,11 +1839,14 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
                                 <Check size={13} /> Removed from your calendar
                               </span>
                             )}
-                            {inv.meetingUrl && !isCancelled && (
+                            {safeInviteMeetingUrl && !isCancelled && (
                               <button
                                 type="button"
-                                onClick={() => void window.glassmail.openExternal(inv.meetingUrl!)}
-                                title={`Opens ${meetingLinkHost(inv.meetingUrl)}`}
+                                onClick={() => void window.glassmail.openExternal(safeInviteMeetingUrl)}
+                                title={
+                                  formatLinkPreviewTitle(safeInviteMeetingUrl) ||
+                                  `Opens ${meetingLinkHost(safeInviteMeetingUrl)}`
+                                }
                                 className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-[12px] font-semibold text-white transition hover:opacity-90"
                                 style={{ background: 'var(--accent-btn)' }}
                               >
@@ -1917,21 +1964,49 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
                               color: 'var(--text-secondary)'
                             }}
                           >
-                            {descPreview.slice(0, 600).split(/(https?:\/\/[^\s<>"]+)/g).map((part, idx) =>
-                              /^https?:\/\//i.test(part) ? (
-                                <button
-                                  key={idx}
-                                  type="button"
-                                  onClick={() => void window.glassmail.openExternal(part)}
-                                  className="inline break-all underline hover:opacity-80"
-                                  style={{ color: 'var(--accent-text)' }}
-                                >
-                                  {part}
-                                </button>
-                              ) : (
-                                <React.Fragment key={idx}>{part}</React.Fragment>
-                              )
-                            )}
+                            {descPreview.slice(0, 600).split(/(https?:\/\/[^\s<>"]+)/g).map((part, idx) => {
+                              if (!/^https?:\/\//i.test(part)) {
+                                return <React.Fragment key={idx}>{part}</React.Fragment>
+                              }
+                              const { url: cleanPartUrl, trailing } = trimTrailingUrlPunctuation(part)
+                              const safePartUrl = normalizeLinkHref(cleanPartUrl)
+                              if (safePartUrl) {
+                                return (
+                                  <React.Fragment key={idx}>
+                                    <button
+                                      type="button"
+                                      onClick={() => void window.glassmail.openExternal(safePartUrl)}
+                                      title={formatLinkPreviewTitle(safePartUrl) ?? undefined}
+                                      className="inline break-all underline hover:opacity-80"
+                                      style={{ color: 'var(--accent-text)' }}
+                                    >
+                                      {cleanPartUrl}
+                                    </button>
+                                    {trailing}
+                                  </React.Fragment>
+                                )
+                              }
+                              if (hasUrlUserInfo(cleanPartUrl)) {
+                                const deceptiveTitle = formatLinkPreviewTitle(cleanPartUrl)
+                                return (
+                                  <React.Fragment key={idx}>
+                                    <span className="inline break-all" title={deceptiveTitle ?? undefined}>
+                                      {cleanPartUrl}
+                                      {deceptiveTitle && (
+                                        <span
+                                          className="ml-1 inline-block rounded px-1.5 py-0.5 text-[10.5px] font-semibold"
+                                          style={{ background: 'rgba(229, 83, 75, 0.14)', color: 'var(--danger)' }}
+                                        >
+                                          {deceptiveTitle}
+                                        </span>
+                                      )}
+                                    </span>
+                                    {trailing}
+                                  </React.Fragment>
+                                )
+                              }
+                              return <React.Fragment key={idx}>{part}</React.Fragment>
+                            })}
                             {descPreview.length > 600 ? '…' : ''}
                           </div>
                         )}
