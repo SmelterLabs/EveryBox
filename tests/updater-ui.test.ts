@@ -1,5 +1,7 @@
 // @vitest-environment jsdom
 import React, { act } from 'react'
+import { readFileSync } from 'fs'
+import { resolve } from 'path'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { RunningVersionBadge, UpdateAvailableButton, UpdateProgressBanner } from '../src/renderer/src/components/UpdateControls'
@@ -417,6 +419,8 @@ describe('Updater UI components', () => {
     const badge = container.querySelector('[data-testid="running-version-badge"]') as HTMLButtonElement | null
     expect(badge).not.toBeNull()
     expect(badge?.textContent).toBe('EveryBox v0.2.1+96 · d5316a7')
+    expect(badge?.className).toContain('whitespace-nowrap')
+    expect(badge?.className).toContain('shrink-0')
     expect(badge?.getAttribute('title')).toContain('Channel: Main')
 
     act(() => {
@@ -424,5 +428,23 @@ describe('Updater UI components', () => {
     })
     expect(useAppStore.getState().settingsOpen).toBe(true)
     expect(useAppStore.getState().settingsInitialTab).toBe('updates')
+  })
+
+  it('reserves pixel-based Windows titleBarOverlay clearance across all titlebar headers', () => {
+    const repoRoot = resolve(__dirname, '..')
+    const themesCss = readFileSync(resolve(repoRoot, 'src/renderer/src/styles/themes.css'), 'utf8')
+    expect(themesCss).toMatch(/\.app-titlebar-right-inset\s*\{[^}]*padding-right:\s*max\(152px,\s*calc\(100vw - env\(titlebar-area-x, 0px\) - env\(titlebar-area-width, 100vw\) \+ 12px\)\)/)
+
+    const headerFiles = [
+      'src/renderer/src/App.tsx',
+      'src/renderer/src/components/themes/GmailShell.tsx',
+      'src/renderer/src/components/themes/OutlookClassicShell.tsx',
+      'src/renderer/src/components/PopoutThreadWindow.tsx'
+    ]
+    for (const relPath of headerFiles) {
+      const source = readFileSync(resolve(repoRoot, relPath), 'utf8')
+      expect(source, `${relPath} should use app-titlebar-right-inset`).toContain('app-titlebar-right-inset')
+      expect(source, `${relPath} should not use rem-based pr-36 for titlebar clearance`).not.toContain('pr-36')
+    }
   })
 })

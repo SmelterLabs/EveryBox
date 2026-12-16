@@ -277,6 +277,13 @@ textarea:focus-visible,
   -webkit-app-region: no-drag;
 }
 
+/* Reserve right-side clearance for native Windows titleBarOverlay caption buttons
+   (138px at 100% DPI). Uses px + CSS env(titlebar-area-*) instead of rem because
+   root html font-size is 13.5px (making Tailwind pr-36 only 121.5px). */
+.app-titlebar-right-inset {
+  padding-right: max(152px, calc(100vw - env(titlebar-area-x, 0px) - env(titlebar-area-width, 100vw) + 12px));
+}
+
 ::-webkit-scrollbar {
   width: 7px;
   height: 7px;
