@@ -49,6 +49,118 @@ import type {
   Workspace
 } from '../../../shared/types'
 
+export type DataUpdateTopic =
+  | 'all'
+  | 'mail'
+  | 'threads'
+  | 'accounts'
+  | 'folders'
+  | 'counts'
+  | 'calendar'
+  | 'reminders'
+  | 'predrafts'
+  | 'autopilot'
+  | 'habits'
+  | 'profiles'
+  | 'snippets'
+  | 'workspaces'
+  | 'settings'
+
+export type DataUpdatePayload =
+  | DataUpdateTopic
+  | string
+  | readonly string[]
+  | {
+      topics?: readonly string[]
+      topic?: string
+      slices?: readonly string[]
+      scope?: string
+    }
+  | null
+  | undefined
+
+const DATA_UPDATE_TOPIC_ALIASES: Record<string, DataUpdateTopic> = {
+  all: 'all',
+  '*': 'all',
+  full: 'all',
+  mail: 'mail',
+  messages: 'mail',
+  sync: 'mail',
+  'mail-sync': 'mail',
+  threads: 'threads',
+  thread: 'threads',
+  accounts: 'accounts',
+  account: 'accounts',
+  'sync-status': 'accounts',
+  folders: 'folders',
+  folder: 'folders',
+  counts: 'counts',
+  count: 'counts',
+  badges: 'counts',
+  calendar: 'calendar',
+  events: 'calendar',
+  'calendar-sync': 'calendar',
+  reminders: 'reminders',
+  reminder: 'reminders',
+  predrafts: 'predrafts',
+  'pre-drafts': 'predrafts',
+  pre_drafts: 'predrafts',
+  'drafts-ai': 'predrafts',
+  autopilot: 'autopilot',
+  rules: 'autopilot',
+  habits: 'habits',
+  habit: 'habits',
+  profiles: 'profiles',
+  'sender-profiles': 'profiles',
+  'voice-profiles': 'profiles',
+  voice: 'profiles',
+  snippets: 'snippets',
+  snippet: 'snippets',
+  workspaces: 'workspaces',
+  workspace: 'workspaces',
+  settings: 'settings',
+  setting: 'settings'
+}
+
+export function normalizeDataUpdateTopics(payload?: DataUpdatePayload): Set<DataUpdateTopic> | 'all' {
+  if (payload == null) return 'all'
+
+  let rawTopics: string[] = []
+  if (typeof payload === 'string') {
+    rawTopics = [payload]
+  } else if (Array.isArray(payload)) {
+    rawTopics = payload.filter((item): item is string => typeof item === 'string')
+  } else if (typeof payload === 'object') {
+    const obj = payload as {
+      topics?: readonly string[]
+      topic?: string
+      slices?: readonly string[]
+      scope?: string
+    }
+    if (Array.isArray(obj.topics)) {
+      rawTopics.push(...obj.topics.filter((item): item is string => typeof item === 'string'))
+    }
+    if (Array.isArray(obj.slices)) {
+      rawTopics.push(...obj.slices.filter((item): item is string => typeof item === 'string'))
+    }
+    if (typeof obj.topic === 'string') rawTopics.push(obj.topic)
+    if (typeof obj.scope === 'string') rawTopics.push(obj.scope)
+  }
+
+  if (rawTopics.length === 0) return 'all'
+
+  const normalized = new Set<DataUpdateTopic>()
+  for (const raw of rawTopics) {
+    const key = raw.trim().toLowerCase()
+    if (!key) continue
+    const mapped = DATA_UPDATE_TOPIC_ALIASES[key]
+    if (!mapped || mapped === 'all') return 'all'
+    normalized.add(mapped)
+  }
+
+  return normalized.size > 0 ? normalized : 'all'
+}
+
 export interface QuotedMessageContext {
   fromName: string
   fromEmail: string
@@ -200,6 +312,7 @@ interface AppState {
   // Actions
   bootstrap: () => Promise<void>
   refreshAll: () => Promise<void>
+  refreshTopics: (payload?: DataUpdatePayload) => Promise<void>
   refreshThreads: () => Promise<void>
   refreshTodayEvents: () => Promise<void>
   selectThread: (threadId: string | null) => Promise<void>
@@ -377,6 +490,8 @@ interface AppState {
 let toastTimer: number | null = null
 let refreshAllInFlight: Promise<void> | null = null
 let refreshAllPending = false
+let refreshTopicsInFlight: Promise<void> | null = null
+let refreshTopicsPending: Set<DataUpdateTopic> | 'all' | null = null
 const pendingRemovedThreadIds = new Set<string>()
 
 const SEARCH_DEBOUNCE_MS = 150
@@ -863,6 +978,187 @@ export const useAppStore = create<AppState>((set, get) => ({
       refreshAllInFlight = null
     })
     await refreshAllInFlight
+  },
+
+  refreshTopics: async (payload?: DataUpdatePayload) => {
+    const incoming = normalizeDataUpdateTopics(payload)
+    if (incoming === 'all' && !refreshTopicsInFlight) {
+      await get().refreshAll()
+      return
+    }
+
+    const mergePending = (next: Set<DataUpdateTopic> | 'all') => {
+      if (refreshTopicsPending === 'all' || next === 'all') {
+        refreshTopicsPending = 'all'
+        return
+      }
+      if (!refreshTopicsPending) {
+        refreshTopicsPending = new Set(next)
+      } else {
+        for (const topic of next) refreshTopicsPending.add(topic)
+      }
+    }
+
+    mergePending(incoming)
+    if (refreshTopicsInFlight) {
+      await refreshTopicsInFlight
+      return
+    }
+
+    const run = async () => {
+      while (refreshTopicsPending) {
+        const batch = refreshTopicsPending
+        refreshTopicsPending = null
+
+        if (batch === 'all') {
+          await get().refreshAll()
+          continue
+        }
+
+        const { activeAccountIds } = get()
+        const filterIds = activeAccountIds.length > 0 ? activeAccountIds : undefined
+        const wantMail = batch.has('mail')
+        const wantThreads = wantMail || batch.has('threads')
+        const wantAccounts = wantMail || batch.has('accounts')
+        const wantWorkspaces = batch.has('workspaces')
+        const wantFolders = wantMail || batch.has('folders')
+        const wantCounts = wantMail || batch.has('threads') || batch.has('counts')
+        const wantSnippets = batch.has('snippets') || batch.has('settings')
+        const wantReminders = batch.has('reminders')
+        const wantPreDrafts = wantThreads || batch.has('predrafts')
+        const wantAutopilot = batch.has('autopilot') || batch.has('habits')
+        const wantHabits = batch.has('habits')
+        const wantProfiles = batch.has('profiles')
+        const wantVoiceProfiles = wantProfiles || batch.has('settings')
+        const wantSenderProfiles = wantProfiles || batch.has('habits')
+        const wantSettings = batch.has('settings')
+        const wantCalendar = batch.has('calendar')
+
+        const patch: Partial<AppState> = {}
+        const tasks: Promise<void>[] = []
+
+        if (wantSettings) {
+          tasks.push(
+            window.glassmail.getSettings().then((settings) => {
+              patch.settings = settings
+              if (typeof document !== 'undefined') {
+                document.documentElement.setAttribute('data-theme', settings.theme)
+                document.documentElement.setAttribute('data-ui-theme', settings.uiTheme || 'everybox')
+              }
+            })
+          )
+        }
+
+        if (wantAccounts) {
+          tasks.push(
+            window.glassmail.listAccounts().then((accounts) => {
+              patch.accounts = accounts
+            })
+          )
+        }
+        if (wantWorkspaces) {
+          tasks.push(
+            window.glassmail.listWorkspaces().then((workspaces) => {
+              patch.workspaces = workspaces
+            })
+          )
+        }
+        if (wantFolders) {
+          tasks.push(
+            window.glassmail.listFolders().then((folders) => {
+              patch.folders = folders
+            })
+          )
+        }
+        if (wantCounts) {
+          tasks.push(
+            window.glassmail.getMailboxCounts(filterIds).then((counts) => {
+              patch.counts = counts
+            })
+          )
+        }
+        if (wantCounts || wantAccounts) {
+          tasks.push(
+            (window.glassmail.listFailedRemoteMutations?.(filterIds) ?? Promise.resolve([])).then(
+              (failedRemoteMutations) => {
+                patch.failedRemoteMutations = failedRemoteMutations
+              }
+            )
+          )
+        }
+        if (wantSnippets) {
+          tasks.push(
+            window.glassmail.listSnippets().then((snippets) => {
+              patch.snippets = snippets
+            })
+          )
+        }
+        if (wantReminders) {
+          tasks.push(
+            window.glassmail.listReminders(filterIds).then((reminders) => {
+              patch.reminders = reminders
+            })
+          )
+        }
+        if (wantPreDrafts) {
+          tasks.push(
+            window.glassmail.listPreDrafts().then((preDrafts) => {
+              patch.preDrafts = preDrafts
+            })
+          )
+        }
+        if (wantAutopilot) {
+          tasks.push(
+            window.glassmail.listAutopilotRules().then((autopilotRules) => {
+              patch.autopilotRules = autopilotRules
+            }),
+            window.glassmail.listAutopilotLogs(50).then((autopilotLogs) => {
+              patch.autopilotLogs = autopilotLogs
+            })
+          )
+        }
+        if (wantHabits) {
+          tasks.push(
+            window.glassmail.listHabitSuggestions('pending').then((habitSuggestions) => {
+              patch.habitSuggestions = habitSuggestions
+            })
+          )
+        }
+        if (wantSenderProfiles) {
+          tasks.push(
+            window.glassmail.listSenderProfiles(40).then((senderProfiles) => {
+              patch.senderProfiles = senderProfiles
+            })
+          )
+        }
+        if (wantVoiceProfiles) {
+          tasks.push(
+            window.glassmail.listVoiceProfiles().then((voiceProfiles) => {
+              patch.voiceProfiles = voiceProfiles
+            })
+          )
+        }
+
+        if (tasks.length > 0) {
+          await Promise.all(tasks)
+          if (Object.keys(patch).length > 0) {
+            set(patch)
+          }
+        }
+
+        const followUps: Promise<void>[] = []
+        if (wantThreads) followUps.push(get().refreshThreads())
+        if (wantCalendar) followUps.push(get().refreshTodayEvents())
+        if (followUps.length > 0) {
+          await Promise.all(followUps)
+        }
+      }
+    }
+
+    refreshTopicsInFlight = run().finally(() => {
+      refreshTopicsInFlight = null
+    })
+    await refreshTopicsInFlight
   },
 
   refreshThreads: async () => {
