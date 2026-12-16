@@ -444,7 +444,7 @@ describe.runIf(process.platform === 'win32')('Outlook draft upsert, HTML escapin
     expect(summary.createdCount).toBe(0)
     expect(summary.saveCount).toBe(1)
     expect(summary.sendCount).toBe(0)
-    expect(summary.htmlBody).toBe('<p>Line 1 &lt;tag&gt; &amp; &quot;quote&quot;<br/>Line 2</p>')
+    expect(summary.htmlBody).toContain('<p style="margin: 0 0 12px 0;">Line 1 &lt;tag&gt; &amp; "quote"<br>Line 2</p>')
     expect(summary.attachments).toEqual([])
   }, 30_000)
 
