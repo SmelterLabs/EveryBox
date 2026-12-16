@@ -397,41 +397,33 @@ describe('hardening: clock skew, /sync scaling, durable /mutate, per-device revo
     }
   })
 
-  it('awaits upstream syncThreadMutationToRemote and persists outbox before returning 200 on /mutate', async () => {
+  it('replies immediately after durable outbox persistence, guards in-flight entries from flushMutationOutbox, and clears outbox once upstream settles', async () => {
     const device = await pair()
     let resolveRemote!: () => void
+    let remoteCalls = 0
     let sawOutboxWhileInFlight = false
     remoteMutationImpl = () =>
       new Promise<void>((resolve) => {
+        remoteCalls += 1
         const raw = kvStore.get('companion_mutation_outbox')
         sawOutboxWhileInFlight = Boolean(raw && JSON.parse(raw).length === 1)
         resolveRemote = resolve
       })
 
-    let settled = false
-    const mutPromise = call(device, '/mutate', { threadId: 't-inbox', action: 'read' }).then((r) => {
-      settled = true
-      return r
-    })
-
-    // Give the request time to enter syncThreadMutationToRemote; it must not ack 200 yet
-    await new Promise((r) => setTimeout(r, 30))
-    expect(settled).toBe(false)
-    expect(sawOutboxWhileInFlight).toBe(true)
-
-    resolveRemote()
-    const res = await mutPromise
+    // /mutate replies 200 immediately without waiting on slow upstream IMAP/Gmail servers
+    const res = await call(device, '/mutate', { threadId: 't-inbox', action: 'read' })
     expect(res.status).toBe(200)
     expect(res.json).toMatchObject({ ok: true, durable: true })
-    expect(JSON.parse(kvStore.get('companion_mutation_outbox') || '[]')).toEqual([])
 
-    // Upstream failure must return retryable 502 instead of 200 { ok: true }
-    remoteMutationImpl = async () => {
-      throw new Error('Upstream IMAP offline')
-    }
-    const failRes = await call(device, '/mutate', { threadId: 't-inbox', action: 'unread' })
-    expect(failRes.status).toBe(502)
-    expect(failRes.json).toMatchObject({ ok: false, retryable: true })
+    await vi.waitFor(() => expect(remoteCalls).toBe(1))
+    expect(sawOutboxWhileInFlight).toBe(true)
+
+    // Calling flushMutationOutbox while the mutation is still in flight must not replay it twice
+    await (bridge as unknown as { flushMutationOutbox(): Promise<void> }).flushMutationOutbox()
+    expect(remoteCalls).toBe(1)
+
+    resolveRemote()
+    await vi.waitFor(() => expect(JSON.parse(kvStore.get('companion_mutation_outbox') || '[]')).toEqual([]))
   })
 
   it('stores device metadata (name, pairedAt, lastSeenAt) and revokes a single lost phone without affecting others', async () => {

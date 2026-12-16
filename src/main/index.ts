@@ -1,4 +1,4 @@
-﻿import { app, BrowserWindow, clipboard, dialog, ipcMain, nativeImage, Notification, powerMonitor, session, shell } from 'electron'
+import { app, BrowserWindow, clipboard, dialog, ipcMain, nativeImage, Notification, powerMonitor, session, shell } from 'electron'
 import { basename, dirname, extname, join } from 'path'
 import { constants } from 'fs'
 import { copyFile, mkdir, readFile, realpath, rm, stat, writeFile } from 'fs/promises'
@@ -381,7 +381,7 @@ function openThreadWindow(threadId: string): void {
     minWidth: 620,
     minHeight: 460,
     ...(x !== undefined && y !== undefined ? { x, y } : {}),
-    title: thread?.subject ? `${thread.subject} â€” EveryBox` : 'EveryBox',
+    title: thread?.subject ? `${thread.subject} — EveryBox` : 'EveryBox',
     icon: process.platform === 'win32' ? iconPath : appIcon,
     backgroundColor: getWindowBackgroundColor(settings),
     titleBarStyle: 'hidden',
@@ -444,7 +444,7 @@ p{margin:0;color:#9aa7bc}
 <h1>Updating your mail database</h1>
 <p>This happens once and can take a few minutes. EveryBox opens by itself when it is done.</p>
 <div class="bar"><div class="fill" id="fill"></div></div>
-<div id="pct">Startingâ€¦</div>
+<div id="pct">Starting…</div>
 </body></html>`
 
 /**
@@ -481,7 +481,7 @@ async function updateMailDatabaseLayout(userData: string): Promise<void> {
     const shown = Math.max(0, Math.min(100, Math.round(percent)))
     void notice.webContents
       .executeJavaScript(
-        `document.getElementById('fill').style.width='${shown}%';document.getElementById('pct').textContent='${shown >= 90 && shown < 100 ? 'Finishingâ€¦' : `${shown}%`}';`
+        `document.getElementById('fill').style.width='${shown}%';document.getElementById('pct').textContent='${shown >= 90 && shown < 100 ? 'Finishing…' : `${shown}%`}';`
       )
       .catch(() => undefined)
   })
@@ -815,7 +815,7 @@ function registerIpc(): void {
     if (!settings.googleOAuthClientId || !clientSecret) {
       return {
         ok: false,
-        error: 'Please enter your free Google Cloud Desktop OAuth Client ID and Secret in Settings â€º Accounts first.'
+        error: 'Please enter your free Google Cloud Desktop OAuth Client ID and Secret in Settings › Accounts first.'
       }
     }
     try {

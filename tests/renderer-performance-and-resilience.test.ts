@@ -78,6 +78,7 @@ function createMockGlassmail() {
     syncCalendars: vi.fn(async () => ({ ok: true, synced: 0 })),
     connectGmail: vi.fn(async () => ({ ok: true, accountId: 'acc-1', email: 'alex@example.com' })),
     getThread: vi.fn(async () => null),
+    listFailedRemoteMutations: vi.fn(async () => []),
     copyText: vi.fn(async () => undefined),
     hasSecret: vi.fn(async () => false),
     detectLocalAI: vi.fn(async () => ({ ollamaRunning: false, lmStudioRunning: false, localOpenAiRunning: false, claudeCliAvailable: false, codexCliAvailable: false, antigravityCliAvailable: false, models: [] })),
@@ -560,8 +561,28 @@ describe('Wave 2 integration: topic alignment, virtualized ThreadList interactio
     expect(mockGlassmail.listThreads).toHaveBeenCalledTimes(1)
     expect(mockGlassmail.getMailboxCounts).toHaveBeenCalledTimes(1)
     expect(mockGlassmail.listPreDrafts).toHaveBeenCalledTimes(1)
+    expect(mockGlassmail.listFailedRemoteMutations).toHaveBeenCalledTimes(1)
     expect(mockGlassmail.listCalendarEvents).not.toHaveBeenCalled()
     expect(mockGlassmail.listAccounts).not.toHaveBeenCalled()
+
+    vi.clearAllMocks()
+    const failedItem = {
+      id: 'mut-1',
+      accountId: 'acc-1',
+      threadId: 'thread-1',
+      action: 'archive',
+      status: 'failed',
+      attempts: 3,
+      lastError: 'IMAP authentication failed',
+      errorKind: 'auth',
+      createdAt: Date.now(),
+      updatedAt: Date.now()
+    }
+    mockGlassmail.listFailedRemoteMutations.mockResolvedValueOnce([failedItem])
+    await useAppStore.getState().refreshTopics({
+      topics: ['threads', 'counts', 'accounts', 'folders', 'calendar', 'habits', 'reminders', 'settings']
+    })
+    expect(useAppStore.getState().failedRemoteMutations).toEqual([failedItem])
   })
 
   it('supports off-screen J/K selection scrolling, preserves manual scroll, Shift+Click range select, hover tracking, and group collapse/expand', async () => {

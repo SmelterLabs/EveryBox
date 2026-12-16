@@ -260,6 +260,7 @@ export class CompanionBridge {
   private seenNonces = new Map<string, number>()
   private failures = new Map<string, { count: number; since: number }>()
   private lastSeenByDeviceId = new Map<string, number>()
+  private inFlightMutationIds = new Set<string>()
 
   constructor(
     private db: GlassmailDB,
@@ -554,6 +555,8 @@ export class CompanionBridge {
   private async flushMutationOutbox(): Promise<void> {
     const pending = this.loadMutationOutbox()
     for (const entry of pending) {
+      if (this.inFlightMutationIds.has(entry.id)) continue
+      this.inFlightMutationIds.add(entry.id)
       try {
         await this.syncManager.syncThreadMutationToRemote(
           [entry.threadId],
@@ -565,6 +568,8 @@ export class CompanionBridge {
         this.removeMutationOutbox(entry.id)
       } catch {
         // Leave in outbox for the next restart/flush
+      } finally {
+        this.inFlightMutationIds.delete(entry.id)
       }
     }
   }
@@ -1184,8 +1189,9 @@ export class CompanionBridge {
         remoteSnapshots = snapshots
       }
 
-      // Durably record in the persistent mutation outbox before handing off upstream, and await
-      // upstream completion before acknowledging 200 { ok: true } so mobile never drops a failed mutation.
+      // Durably record in the persistent mutation outbox before handing off to SyncManager's
+      // SQLite remote_mutation_outbox, then reply immediately so slow IMAP/Gmail servers never
+      // exceed the mobile client's per-URL timeout and trigger duplicate retries across LAN/VPN.
       const outboxEntry: PendingCompanionMutation = {
         id: `${Date.now()}-${randomBytes(6).toString('hex')}`,
         threadId: tid,
@@ -1196,27 +1202,27 @@ export class CompanionBridge {
         createdAt: Date.now()
       }
       this.enqueueMutationOutbox(outboxEntry)
+      this.inFlightMutationIds.add(outboxEntry.id)
       this.broadcastDataUpdated()
-      try {
-        await this.syncManager.syncThreadMutationToRemote(
-          [tid],
-          remoteAction,
-          remoteTargetRole,
-          remoteSnapshots,
-          remoteTargetFolderName
+      void Promise.resolve()
+        .then(() =>
+          this.syncManager.syncThreadMutationToRemote(
+            [tid],
+            remoteAction,
+            remoteTargetRole,
+            remoteSnapshots,
+            remoteTargetFolderName
+          )
         )
-        this.removeMutationOutbox(outboxEntry.id)
-      } catch (err: unknown) {
-        this.removeMutationOutbox(outboxEntry.id)
-        return {
-          status: 502,
-          body: {
-            ok: false,
-            retryable: true,
-            error: err instanceof Error ? err.message : String(err)
-          }
-        }
-      }
+        .then(() => {
+          this.removeMutationOutbox(outboxEntry.id)
+        })
+        .catch(() => {
+          // Leave in companion_mutation_outbox for next startup/flush if SyncManager handoff threw
+        })
+        .finally(() => {
+          this.inFlightMutationIds.delete(outboxEntry.id)
+        })
       return { status: 200, body: { ok: true, durable: true } }
     }
 

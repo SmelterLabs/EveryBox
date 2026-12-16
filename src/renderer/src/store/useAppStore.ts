@@ -1077,6 +1077,15 @@ export const useAppStore = create<AppState>((set, get) => ({
             })
           )
         }
+        if (wantCounts || wantAccounts) {
+          tasks.push(
+            (window.glassmail.listFailedRemoteMutations?.(filterIds) ?? Promise.resolve([])).then(
+              (failedRemoteMutations) => {
+                patch.failedRemoteMutations = failedRemoteMutations
+              }
+            )
+          )
+        }
         if (wantSnippets) {
           tasks.push(
             window.glassmail.listSnippets().then((snippets) => {
