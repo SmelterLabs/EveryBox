@@ -119,6 +119,8 @@ export interface Account {
   caldavUrl?: string
   caldavUsername?: string
   icsFeedUrl?: string
+  /** Optional opted-in Google Calendar IDs (in addition to primary) */
+  googleCalendarIds?: string[]
   outlookFocusedMode?: OutlookFocusedMode
   calendarEnabled: boolean
   lastSyncAt?: number
@@ -723,6 +725,8 @@ export interface ImplicitCalendarEvent {
   location?: string
   confidence: number
   notes?: string
+  /** Calendar event ID once the user adds this implicit event to their calendar */
+  addedEventId?: string
 }
 
 export interface ThreadAIMeta {
@@ -930,6 +934,14 @@ export interface SendEmailPayload {
   scheduleAt?: number
 }
 
+export type CalendarRsvpStatus = 'accepted' | 'tentative' | 'declined'
+
+export interface CalendarRsvpResult {
+  ok: boolean
+  eventId?: string
+  error?: string
+}
+
 export interface CreateCalendarEventPayload {
   accountId: string
   calendarId?: string
@@ -940,6 +952,7 @@ export interface CreateCalendarEventPayload {
   endAt: number
   allDay: boolean
   attendees?: string[]
+  sendUpdates?: 'all' | 'none'
 }
 
 export interface UpdateCalendarEventPayload {
@@ -951,6 +964,7 @@ export interface UpdateCalendarEventPayload {
   endAt: number
   allDay: boolean
   attendees?: string[]
+  sendUpdates?: 'all' | 'none'
 }
 
 export interface OutlookCalendarInfo {

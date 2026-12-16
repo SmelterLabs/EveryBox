@@ -105,7 +105,7 @@ const invite = (over: Partial<CalendarInvite> = {}): CalendarInvite => ({
   ...over
 })
 
-const storeInviteMessage = (inv: CalendarInvite, fromEmail = 'boss@example.com'): Message => {
+const storeInviteMessage = (inv: CalendarInvite, fromEmail = 'boss@example.com', senderVerified = false): Message => {
   const msg = {
     id: 'acc-1|msg-1',
     accountId: 'acc-1',
@@ -131,6 +131,7 @@ const storeInviteMessage = (inv: CalendarInvite, fromEmail = 'boss@example.com')
     hasAttachments: false,
     attachments: [],
     trackersBlocked: 0,
+    senderVerified,
     calendarInvite: inv
   } as Message
   db.upsertMessageAndThread(msg, 'thread-1')
@@ -212,7 +213,11 @@ describe('adding a received invite to the calendar', () => {
       endAt: START + 30 * 60_000,
       allDay: false
     })).id!
-    storeInviteMessage(invite({ method: 'CANCEL', status: 'CANCELLED', organizerEmail: 'me@example.com' }))
+    storeInviteMessage(
+      invite({ method: 'CANCEL', status: 'CANCELLED', organizerEmail: 'me@example.com', meetingUrl: undefined }),
+      'me@example.com',
+      true
+    )
 
     expect(shownInvite().calendarEventId).toBe(eventId)
     expect(await manager.removeCancelledInvite('acc-1|thread-1', 'acc-1|msg-1')).toEqual({ ok: true })
@@ -488,7 +493,7 @@ describe.runIf(process.platform === 'win32')('Classic Outlook field limits in Wi
     expect(escapedJsonBytes(daily[0].location)).toBeLessThanOrEqual(8192)
     expect(daily[0].description.length).toBeGreaterThan(10_000)
     expect(escapedJsonBytes(daily[0].description)).toBeLessThanOrEqual(98304)
-    expect(events.find((e) => e.title === 'Dentist')).toMatchObject({ location: 'Main St', description: 'Bring card' })
+    expect(events.find((e) => e.title === 'Dentist')).toMatchObject({ location: 'Main St', description: 'Bring card', readOnly: true })
   }, 120_000)
 })
 
