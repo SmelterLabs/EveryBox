@@ -22,6 +22,7 @@ import { isFromDomainVerified } from './sender-verification'
 
 const FETCH_CHUNK_SIZE = 3
 const MAX_HISTORY_PAGES = 5
+const CACHED_LABEL_REFRESH_LIMIT = 50
 const LABELS_REFRESH_INTERVAL_MS = 15 * 60_000
 const lastLabelsRefreshByAccount = new Map<string, number>()
 // Gmail's change feed only reports what changed after it was first read, so mail it never mentions
@@ -265,13 +266,46 @@ function applyLabelIdsLocally(
   })
 }
 
+async function refreshGmailCachedMessageLabels(
+  gmail: gmail_v1.Gmail,
+  account: Account,
+  db: GlassmailDB,
+  cachedRemoteIds: string[],
+  labelMap: Map<string, string>,
+  limit = CACHED_LABEL_REFRESH_LIMIT
+): Promise<number> {
+  const idsToCheck = cachedRemoteIds.slice(0, limit)
+  if (idsToCheck.length === 0) return 0
+  let updated = 0
+  for (let i = 0; i < idsToCheck.length; i += FETCH_CHUNK_SIZE) {
+    const chunk = idsToCheck.slice(i, i + FETCH_CHUNK_SIZE)
+    await Promise.all(
+      chunk.map(async (id) => {
+        try {
+          const minRes = await gmail.users.messages.get({ userId: 'me', id, format: 'minimal' })
+          if (minRes.data.labelIds && applyLabelIdsLocally(db, account.id, id, minRes.data.labelIds, labelMap)) {
+            updated += 1
+          }
+        } catch (err) {
+          if (isGmailNotFoundError(err)) {
+            db.removeLocalMessagesByRemoteIds(account.id, [id])
+            return
+          }
+          throw err
+        }
+      })
+    )
+  }
+  return updated
+}
+
 async function syncGmailIncremental(
   account: Account,
   gmail: gmail_v1.Gmail,
   db: GlassmailDB,
   savedHistoryId: string,
   maxMessages: number
-): Promise<{ synced: number; mode: 'incremental' } | null> {
+): Promise<{ synced: number; mode: 'incremental'; hasOverflow?: boolean } | null> {
   const records: gmail_v1.Schema$History[] = []
   let latestHistoryId = savedHistoryId
   let pageToken: string | undefined
@@ -431,19 +465,24 @@ async function syncGmailIncremental(
     )
   }
 
-  // Cap full fetches per pass (keep newest additions) so burst spikes never happen
+  // Cap full fetches per pass (keep newest additions) so burst spikes never happen.
+  // Never advance historyId past unfetched messages: leave the cursor at savedHistoryId
+  // so the next incremental pass picks up the remaining unfetched messages cleanly.
+  const hasOverflow = idsToFetchFull.length > maxMessages
   const cappedRefs = idsToFetchFull.slice(-maxMessages).map((id) => ({ id }))
   if (cappedRefs.length > 0) {
     synced += await fetchAndUpsertGmailMessages(gmail, account, db, cappedRefs, labelMap)
   }
 
-  db.setGmailHistoryId(account.id, latestHistoryId)
-  return { synced, mode: 'incremental' }
+  if (!hasOverflow) {
+    db.setGmailHistoryId(account.id, latestHistoryId)
+  }
+  return { synced, mode: 'incremental', hasOverflow }
 }
 
 /**
- * Make the local Inbox match Gmail's: download Inbox mail that is not stored yet and drop local
- * Inbox copies Gmail no longer lists. One list call (5 quota units) when nothing is missing.
+ * Make the local Inbox match Gmail's: download Inbox mail that is not stored yet, refresh flags/labels
+ * for recently cached Inbox mail, and drop local Inbox copies Gmail no longer lists.
  */
 async function syncGmailInbox(
   account: Account,
@@ -460,13 +499,19 @@ async function syncGmailInbox(
   const liveIds = refs.map((m) => m.id).filter((id): id is string => Boolean(id))
 
   const knownRemoteIds = db.getKnownRemoteIds(account.id)
-  const synced = await fetchAndUpsertGmailMessages(
-    gmail,
-    account,
-    db,
-    refs.filter((ref) => ref.id && !knownRemoteIds.has(ref.id)),
-    labelMap
-  )
+  const missingRefs: gmail_v1.Schema$Message[] = []
+  const cachedIds: string[] = []
+  for (const ref of refs) {
+    if (!ref.id) continue
+    if (knownRemoteIds.has(ref.id)) {
+      cachedIds.push(ref.id)
+    } else {
+      missingRefs.push(ref)
+    }
+  }
+
+  let synced = await fetchAndUpsertGmailMessages(gmail, account, db, missingRefs, labelMap)
+  synced += await refreshGmailCachedMessageLabels(gmail, account, db, cachedIds, labelMap)
 
   // A full page means Gmail holds older Inbox mail beyond it: only judge local mail inside the listed window.
   const windowFloor = listRes.data.nextPageToken ? db.getMinMessageDateForRemoteIds(account.id, liveIds) : undefined
@@ -532,9 +577,19 @@ async function syncGmailFull(
     }
   }
 
-  // Skip messages already cached in SQLite — never re-download full bodies for unchanged mail
+  // Skip full-body downloads for messages already cached in SQLite, but refresh their minimal
+  // labelIds so read/star/archive changes made on other devices reconcile after history expiry.
   const knownRemoteIds = db.getKnownRemoteIds(account.id)
-  const missingRefs = messageRefs.filter((ref) => ref.id && !knownRemoteIds.has(ref.id))
+  const missingRefs: gmail_v1.Schema$Message[] = []
+  const cachedIds: string[] = []
+  for (const ref of messageRefs) {
+    if (!ref.id) continue
+    if (knownRemoteIds.has(ref.id)) {
+      cachedIds.push(ref.id)
+    } else {
+      missingRefs.push(ref)
+    }
+  }
 
   let synced = await fetchAndUpsertGmailMessages(gmail, account, db, missingRefs, labelMap, (msg, internalDate) => {
     if (msg.folderRole === 'drafts' && internalDate > 0) {
@@ -543,6 +598,7 @@ async function syncGmailFull(
       }
     }
   })
+  synced += await refreshGmailCachedMessageLabels(gmail, account, db, cachedIds, labelMap)
 
   // Include cached message dates when computing the capped window floor so reconciliation never evicts older messages
   const cachedMinDraftDate = db.getMinMessageDateForRemoteIds(account.id, draftLiveIds)
@@ -574,10 +630,10 @@ export async function syncGmailAccountWithClient(
   if (savedHistoryId) {
     const inc = await syncGmailIncremental(account, gmail, db, savedHistoryId, maxMessages)
     if (inc) {
-      if (Date.now() - (lastInboxCheckByAccount.get(account.id) || 0) >= INBOX_CHECK_INTERVAL_MS) {
+      if (!inc.hasOverflow && Date.now() - (lastInboxCheckByAccount.get(account.id) || 0) >= INBOX_CHECK_INTERVAL_MS) {
         inc.synced += await syncGmailInbox(account, gmail, db, buildLabelMapFromDb(db, account.id))
       }
-      return inc
+      return { synced: inc.synced, mode: inc.mode }
     }
   }
   return syncGmailFull(account, gmail, db)
@@ -785,14 +841,29 @@ export async function trashGmailThread(auth: OAuth2Client, remoteThreadId: strin
   await gmail.users.threads.trash({ userId: 'me', id: remoteThreadId })
 }
 
+async function findGmailDraftIdByMessageId(
+  gmail: gmail_v1.Gmail,
+  remoteMessageId: string
+): Promise<string | null> {
+  if (!remoteMessageId || remoteMessageId.startsWith('local-draft-')) return null
+  let pageToken: string | undefined
+  for (let page = 0; page < 5; page += 1) {
+    const list = await gmail.users.drafts.list({ userId: 'me', maxResults: 100, pageToken })
+    const match = (list.data.drafts || []).find((d) => d.message?.id === remoteMessageId)
+    if (match?.id) return match.id
+    pageToken = list.data.nextPageToken || undefined
+    if (!pageToken) break
+  }
+  return null
+}
+
 export async function deleteGmailDraftByMessageId(auth: OAuth2Client, remoteMessageId: string): Promise<void> {
   if (!remoteMessageId) return
   const gmail = createGmailClient(auth)
   try {
-    const list = await gmail.users.drafts.list({ userId: 'me', maxResults: 50 })
-    const match = (list.data.drafts || []).find((d) => d.message?.id === remoteMessageId)
-    if (match?.id) {
-      await gmail.users.drafts.delete({ userId: 'me', id: match.id })
+    const draftId = await findGmailDraftIdByMessageId(gmail, remoteMessageId)
+    if (draftId) {
+      await gmail.users.drafts.delete({ userId: 'me', id: draftId })
       return
     }
   } catch {
@@ -943,52 +1014,73 @@ export function buildGmailRawMime(
   return parts.join('\r\n')
 }
 
-export async function sendGmailMessage(
+async function buildEncodedGmailRaw(
   account: Account,
-  auth: OAuth2Client,
-  payload: SendEmailPayload,
-  remoteThreadId?: string
-): Promise<void> {
-  const gmail = createGmailClient(auth)
-
-  // Resolve any attached files (local disk files OR existing remote Gmail draft attachments)
+  gmail: gmail_v1.Gmail,
+  payload: SendEmailPayload
+): Promise<string> {
+  // Resolve every attached file (local disk files OR existing remote Gmail draft attachments).
+  // Fail loudly if any attachment cannot be read or fetched so we never send or save with missing files.
   const resolvedAttachments: { filename: string; mimeType: string; data: Buffer }[] = []
   for (const att of payload.attachments || []) {
-    try {
-      if (att.localPath) {
-        resolvedAttachments.push({
-          filename: att.filename,
-          mimeType: att.mimeType || 'application/octet-stream',
-          data: readFileSync(att.localPath)
-        })
-      } else if (att.remoteMessageId && att.remoteAttachmentId) {
+    if (att.localPath) {
+      let data: Buffer
+      try {
+        data = readFileSync(att.localPath)
+      } catch (err) {
+        const reason = err instanceof Error ? err.message : String(err)
+        throw new Error(`Failed to read attachment "${att.filename}": ${reason}`)
+      }
+      resolvedAttachments.push({
+        filename: att.filename,
+        mimeType: att.mimeType || 'application/octet-stream',
+        data
+      })
+    } else if (att.remoteMessageId && att.remoteAttachmentId) {
+      let data: Buffer
+      try {
         const res = await gmail.users.messages.attachments.get({
           userId: 'me',
           messageId: att.remoteMessageId,
           id: att.remoteAttachmentId
         })
-        const buf = decodeBase64UrlBuffer(res.data.data)
-        if (buf.length > 0) {
-          resolvedAttachments.push({
-            filename: att.filename,
-            mimeType: att.mimeType || 'application/octet-stream',
-            data: buf
-          })
+        if (res.data.data === undefined || res.data.data === null) {
+          throw new Error('Gmail returned an empty attachment payload.')
         }
+        data = decodeBase64UrlBuffer(res.data.data)
+        if (data.length === 0 && att.size > 0) {
+          throw new Error('Gmail returned zero bytes for a non-empty attachment.')
+        }
+      } catch (err) {
+        const reason = err instanceof Error ? err.message : String(err)
+        throw new Error(`Failed to fetch attachment "${att.filename}" from Gmail: ${reason}`)
       }
-    } catch {
-      // Skip unreadable attachment rather than crashing the entire send
+      resolvedAttachments.push({
+        filename: att.filename,
+        mimeType: att.mimeType || 'application/octet-stream',
+        data
+      })
+    } else {
+      throw new Error(`Attachment "${att.filename}" is missing its file source and cannot be attached.`)
     }
   }
 
   const rawMime = buildGmailRawMime(account, payload, resolvedAttachments)
 
-  const raw = Buffer.from(rawMime, 'utf8')
+  return Buffer.from(rawMime, 'utf8')
     .toString('base64')
     .replace(/\+/g, '-')
     .replace(/\//g, '_')
     .replace(/=+$/, '')
+}
 
+export async function sendGmailMessageWithClient(
+  account: Account,
+  gmail: gmail_v1.Gmail,
+  payload: SendEmailPayload,
+  remoteThreadId?: string
+): Promise<void> {
+  const raw = await buildEncodedGmailRaw(account, gmail, payload)
   await gmail.users.messages.send({
     userId: 'me',
     requestBody: {
@@ -996,6 +1088,105 @@ export async function sendGmailMessage(
       threadId: remoteThreadId
     }
   })
+}
+
+export async function sendGmailMessage(
+  account: Account,
+  auth: OAuth2Client,
+  payload: SendEmailPayload,
+  remoteThreadId?: string
+): Promise<void> {
+  const gmail = createGmailClient(auth)
+  await sendGmailMessageWithClient(account, gmail, payload, remoteThreadId)
+}
+
+export interface UpsertGmailDraftResult {
+  draftId: string
+  messageId: string
+  threadId?: string
+}
+
+export async function upsertGmailDraftWithClient(
+  account: Account,
+  gmail: gmail_v1.Gmail,
+  payload: SendEmailPayload,
+  opts?: {
+    remoteDraftId?: string
+    remoteMessageId?: string
+    remoteThreadId?: string
+  }
+): Promise<UpsertGmailDraftResult> {
+  const raw = await buildEncodedGmailRaw(account, gmail, payload)
+  const remoteThreadId = opts?.remoteThreadId
+  const messageBody: gmail_v1.Schema$Message = {
+    raw,
+    ...(remoteThreadId ? { threadId: remoteThreadId } : {})
+  }
+
+  let existingDraftId = opts?.remoteDraftId?.trim() || ''
+  if (!existingDraftId) {
+    const candidateMessageId = opts?.remoteMessageId || payload.draftRemoteId
+    if (candidateMessageId && !candidateMessageId.startsWith('local-draft-')) {
+      existingDraftId = (await findGmailDraftIdByMessageId(gmail, candidateMessageId)) || ''
+    }
+  }
+
+  if (existingDraftId) {
+    try {
+      const updated = await gmail.users.drafts.update({
+        userId: 'me',
+        id: existingDraftId,
+        requestBody: {
+          id: existingDraftId,
+          message: messageBody
+        }
+      })
+      const draftId = updated.data.id || existingDraftId
+      const messageId = updated.data.message?.id || ''
+      if (!messageId) {
+        throw new Error('Gmail did not return a message ID when updating draft.')
+      }
+      return {
+        draftId,
+        messageId,
+        threadId: updated.data.message?.threadId || remoteThreadId
+      }
+    } catch (err) {
+      if (!isGmailNotFoundError(err)) throw err
+      // Draft was already deleted/sent remotely; fall through to create a fresh draft
+    }
+  }
+
+  const created = await gmail.users.drafts.create({
+    userId: 'me',
+    requestBody: {
+      message: messageBody
+    }
+  })
+  const draftId = created.data.id || ''
+  const messageId = created.data.message?.id || ''
+  if (!draftId || !messageId) {
+    throw new Error('Gmail did not return a valid draft ID.')
+  }
+  return {
+    draftId,
+    messageId,
+    threadId: created.data.message?.threadId || remoteThreadId
+  }
+}
+
+export async function upsertGmailDraft(
+  account: Account,
+  auth: OAuth2Client,
+  payload: SendEmailPayload,
+  opts?: {
+    remoteDraftId?: string
+    remoteMessageId?: string
+    remoteThreadId?: string
+  }
+): Promise<UpsertGmailDraftResult> {
+  const gmail = createGmailClient(auth)
+  return upsertGmailDraftWithClient(account, gmail, payload, opts)
 }
 
 // ---- Gmail Label CRUD ----

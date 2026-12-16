@@ -14,6 +14,11 @@ import { isAppRendererFile, isAppRendererUrl } from './security/navigation'
 import { newCredentialDestinations, newRemoteAiHosts, parseSendEmailPayload } from './security/ipc-input'
 import { connectionFailureMessage, localAiDetectUrl, parseAutopilotRule } from './security/guards'
 import {
+  buildCancelledInviteRemovePrompt,
+  buildRemoteCalendarBatchDeletePrompt,
+  buildRemoteCalendarDeletePrompt
+} from './security/calendar-confirm'
+import {
   ATTACHMENT_CACHE_DIR,
   OPENS_DIRECTLY,
   attachmentCacheKey,
@@ -21,9 +26,9 @@ import {
   sanitizeAttachmentFilename
 } from './security/attachments'
 import { getAuthorizedGoogleClient, runGoogleOAuthLoopback } from './mail/gmail-oauth'
-import { fetchGmailAttachment } from './mail/gmail-sync'
+import { fetchGmailAttachment, upsertGmailDraft } from './mail/gmail-sync'
 import { resolveInlineCidImagesForThread } from './mail/inline-cid'
-import { fetchImapAttachment, testImapConnection } from './mail/imap-sync'
+import { fetchImapAttachment, testImapConnection, upsertImapDraft } from './mail/imap-sync'
 import {
   listOutlookStores,
   saveOutlookComAttachment,
@@ -64,7 +69,10 @@ import type {
   AppUpdateStatus,
   AssistantHistoryTurn,
   AutopilotRule,
+  CalendarRsvpResult,
+  CalendarRsvpStatus,
   ComposerAttachment,
+  ComposerAutosave,
   CreateCalendarEventPayload,
   CreateReminderPayload,
   DecisionAISettings,
@@ -212,11 +220,21 @@ async function applyMarkOfTheWeb(filePath: string): Promise<boolean> {
     )
 }
 
+function escapeDraftHtmlText(raw: string): string {
+  return raw
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
+}
+
 async function isAuthorizedAttachmentPath(candidate: string): Promise<string | null> {
   if (!candidate || typeof candidate !== 'string') return null
-  // A picked file is stored by its real path, so any other spelling of it is refused without
+  // A picked file is stored by its real path (in memory for the current session or persisted in SQLite
+  // for saved drafts / autosaves / scheduled emails), so any other spelling of it is refused without
   // opening it (a page-supplied network path never reaches the file system).
-  if (authorizedLocalAttachmentPaths.has(candidate)) {
+  if (authorizedLocalAttachmentPaths.has(candidate) || db?.isDraftAttachmentPathAuthorized(candidate)) {
     return (await realpath(candidate).catch(() => null)) === candidate ? candidate : null
   }
   return attachmentCachePath(candidate)
@@ -1179,6 +1197,9 @@ function registerIpc(): void {
         }))
       }))
     db.deleteThreadsPermanently(threadIds)
+    for (const tid of threadIds) {
+      db.clearDraftAttachmentPaths(`draft:${tid}`)
+    }
     broadcastDataUpdated()
     void syncManager.syncThreadMutationToRemote(threadIds, 'delete', undefined, snapshots)
     return { ok: true }
@@ -1188,7 +1209,13 @@ function registerIpc(): void {
     if (role !== 'trash' && role !== 'junk') {
       return { ok: false, error: 'Only trash or junk folders can be emptied.' }
     }
-    const threads = db.listThreads({ accountIds, mailbox: role, limit: 500 })
+    const PAGE_SIZE = 500
+    const threads: ReturnType<typeof db.listThreads> = []
+    for (let offset = 0; ; offset += PAGE_SIZE) {
+      const page = db.listThreads({ accountIds, mailbox: role, limit: PAGE_SIZE, offset })
+      threads.push(...page)
+      if (page.length < PAGE_SIZE) break
+    }
     const label = role === 'trash' ? 'Trash' : 'Junk'
     const from = accountIds?.length
       ? db.listAccounts().filter((a) => accountIds.includes(a.id)).map((a) => a.email).join(', ')
@@ -1197,7 +1224,7 @@ function registerIpc(): void {
       threads.length > 0 &&
       !(await confirmInMainProcess(event.sender, {
         message: `Empty ${label}?`,
-        detail: `${threads.length === 500 ? '500 or more' : threads.length} conversation${threads.length === 1 ? '' : 's'} in ${label} for ${from} will be deleted permanently, on the server too. This cannot be undone.`,
+        detail: `${threads.length} conversation${threads.length === 1 ? '' : 's'} in ${label} for ${from} will be deleted permanently, on the server too. This cannot be undone.`,
         confirmLabel: `Empty ${label}`
       }))
     ) {
@@ -1210,7 +1237,15 @@ function registerIpc(): void {
         threadId: d.id,
         accountId: d.accountId,
         folderRole: d.folderRole,
-        messageRemoteIds: d.messages.map((m) => m.remoteId)
+        folderName: d.folderName,
+        messageRemoteIds: d.messages.map((m) => m.remoteId),
+        messageFolders: d.messages.map((m) => ({
+          id: m.id,
+          remoteId: m.remoteId,
+          messageIdHeader: m.messageIdHeader,
+          folderRole: m.folderRole,
+          folderName: m.folderName
+        }))
       }))
     db.emptyFolder(role, accountIds)
     broadcastDataUpdated()
@@ -1255,6 +1290,9 @@ function registerIpc(): void {
     const res = await syncManager.sendEmail(safePayload)
     if (res.ok) {
       db.recordSentRecipients(safePayload.accountId, safePayload.to, safePayload.cc, safePayload.bcc)
+      if (payload.draftThreadId) {
+        db.clearDraftAttachmentPaths(`draft:${payload.draftThreadId}`, safePayload.accountId)
+      }
     }
     if (res.ok && payload.threadId) {
       const preDraft = db.getPreDraft(payload.threadId)
@@ -1273,21 +1311,110 @@ function registerIpc(): void {
     const attCheck = await sanitizeOutgoingAttachments(payload.attachments)
     if (!attCheck.ok) return { ok: false, error: attCheck.error }
     const safePayload: SendEmailPayload = { ...payload, attachments: attCheck.attachments }
-    if (acc.provider === 'outlook-local') {
-      await sendOrSaveOutlookComMessage(acc, safePayload, 'draft').catch(() => {})
+
+    const existingDraftDetail = payload.draftThreadId ? db.getThreadDetail(payload.draftThreadId) : null
+    const existingDraftMsg =
+      existingDraftDetail?.accountId === acc.id
+        ? existingDraftDetail.messages.find((m) => m.isDraft) || existingDraftDetail.messages[0]
+        : null
+    const prevDraftThreadId = existingDraftMsg ? existingDraftDetail!.id : undefined
+    const prevDraftRemoteId =
+      (payload.draftRemoteId && db.hasDraftMessage(acc.id, payload.draftRemoteId)
+        ? payload.draftRemoteId
+        : undefined) || existingDraftMsg?.remoteId
+
+    let draftRemoteId = prevDraftRemoteId || `local-draft-${randomUUID()}`
+    let draftThreadId = prevDraftThreadId || draftRemoteId
+    let draftMessageId = existingDraftMsg?.id || draftRemoteId
+
+    if (!acc.isDemo) {
+      if (acc.provider === 'gmail') {
+        try {
+          const settings = db.getSettings()
+          const auth = getAuthorizedGoogleClient(
+            acc.id,
+            settings.googleOAuthClientId || '',
+            getGoogleOAuthClientSecret(settings, secrets),
+            secrets
+          )
+          if (auth) {
+            const remoteThreadId =
+              payload.threadId?.includes('|')
+                ? payload.threadId.split('|')[1]
+                : prevDraftThreadId?.includes('|')
+                  ? prevDraftThreadId.split('|')[1]
+                  : undefined
+            const upserted = await upsertGmailDraft(acc, auth, safePayload, {
+              remoteMessageId: prevDraftRemoteId && !prevDraftRemoteId.startsWith('local-draft-') ? prevDraftRemoteId : undefined,
+              remoteThreadId
+            })
+            draftRemoteId = upserted.messageId
+            draftThreadId = `${acc.id}|${upserted.threadId || upserted.messageId}`
+            draftMessageId = `${acc.id}|${upserted.messageId}`
+          }
+        } catch {
+          // Offline or transient Gmail error: keep local draft safely persisted in SQLite
+        }
+      } else if (acc.provider === 'imap') {
+        try {
+          const prevUid =
+            prevDraftRemoteId && !prevDraftRemoteId.startsWith('local-draft-') ? Number(prevDraftRemoteId) : undefined
+          const upserted = await upsertImapDraft(acc, secrets, safePayload, {
+            previousUid: prevUid && Number.isFinite(prevUid) && prevUid > 0 ? prevUid : undefined,
+            db
+          })
+          if (upserted.ok && upserted.uid) {
+            draftRemoteId = String(upserted.uid)
+            draftThreadId = prevDraftThreadId && !prevDraftThreadId.startsWith('local-draft-')
+              ? prevDraftThreadId
+              : `${acc.id}|draft-${upserted.uid}`
+            draftMessageId = `${acc.id}|imap-draft-${upserted.uid}`
+          }
+        } catch {
+          // Offline or transient IMAP error: keep local draft safely persisted in SQLite
+        }
+      } else if (acc.provider === 'outlook-local') {
+        try {
+          const upserted = await sendOrSaveOutlookComMessage(
+            acc,
+            { ...safePayload, draftRemoteId: prevDraftRemoteId },
+            'draft'
+          )
+          if (upserted.ok && upserted.draftRemoteId) {
+            draftRemoteId = upserted.draftRemoteId
+            draftThreadId = prevDraftThreadId && !prevDraftThreadId.startsWith('local-draft-')
+              ? prevDraftThreadId
+              : `${acc.id}|${upserted.draftRemoteId}`
+            draftMessageId = `${acc.id}|${upserted.draftRemoteId}`
+          }
+        } catch {
+          // Outlook COM unavailable: keep local draft safely persisted in SQLite
+        }
+      }
     }
-    const draftId = `local-draft-${randomUUID()}`
+
+    // If an existing draft row was promoted to a new remote/thread id, remove the old local copy to avoid duplicates
+    if (prevDraftThreadId && prevDraftThreadId !== draftThreadId) {
+      db.deleteThreadsPermanently([prevDraftThreadId])
+      db.clearDraftAttachmentPaths(`draft:${prevDraftThreadId}`, acc.id)
+    } else if (prevDraftRemoteId && prevDraftRemoteId !== draftRemoteId) {
+      db.removeLocalMessagesByRemoteIds(acc.id, [prevDraftRemoteId], 'drafts')
+    }
+
     const now = Date.now()
     const toAddrs = (payload.to || []).filter(Boolean).map((e) => ({ name: '', email: e }))
     const ccAddrs = (payload.cc || []).filter(Boolean).map((e) => ({ name: '', email: e }))
     const bccAddrs = (payload.bcc || []).filter(Boolean).map((e) => ({ name: '', email: e }))
     const plain = (payload.bodyText || '').trim()
+    const safeHtmlFallback = `<p>${escapeDraftHtmlText(plain).replace(/\r?\n/g, '<br/>')}</p>`
+    const remoteThreadKey = draftThreadId.includes('|') ? draftThreadId.split('|')[1] : draftThreadId
+
     db.upsertMessageAndThread(
       {
-        id: draftId,
+        id: draftMessageId,
         accountId: acc.id,
-        threadId: draftId,
-        remoteId: draftId,
+        threadId: draftThreadId,
+        remoteId: draftRemoteId,
         messageIdHeader: payload.replyToMessageId,
         from: { name: acc.name, email: acc.email },
         to: toAddrs,
@@ -1296,7 +1423,7 @@ function registerIpc(): void {
         subject: payload.subject || '(No subject)',
         snippet: plain.slice(0, 180) || '(Draft)',
         bodyText: plain,
-        bodyHtml: payload.bodyHtml || `<p>${plain.replace(/\n/g, '<br/>')}</p>`,
+        bodyHtml: payload.bodyHtml || safeHtmlFallback,
         date: now,
         isRead: true,
         isStarred: false,
@@ -1308,8 +1435,8 @@ function registerIpc(): void {
         category: 'people',
         hasAttachments: Boolean(safePayload.attachments && safePayload.attachments.length > 0),
         attachments: (safePayload.attachments || []).map((a) => ({
-          id: a.id || `${draftId}|att-${randomUUID().slice(0, 8)}`,
-          messageId: draftId,
+          id: a.id || `${draftMessageId}|att-${randomUUID().slice(0, 8)}`,
+          messageId: draftMessageId,
           filename: sanitizeAttachmentFilename(a.filename),
           mimeType: a.mimeType,
           size: a.size,
@@ -1319,10 +1446,70 @@ function registerIpc(): void {
         })),
         trackersBlocked: 0
       },
-      draftId
+      remoteThreadKey
     )
+    const draftLocalPaths = (safePayload.attachments || [])
+      .map((a) => a.localPath)
+      .filter((p): p is string => Boolean(p))
+    db.replaceDraftAttachmentPaths(`draft:${draftThreadId}`, acc.id, draftLocalPaths)
     broadcastDataUpdated()
-    return { ok: true, draftId }
+    return { ok: true, draftId: draftMessageId, draftThreadId, draftRemoteId }
+  })
+
+  ipcMain.handle('composer:autosave-get', (_, draftKey: string, accountId?: string) => {
+    if (!draftKey || typeof draftKey !== 'string') return null
+    return db.getComposerAutosave(draftKey, accountId)
+  })
+
+  ipcMain.handle(
+    'composer:autosave-save',
+    async (
+      _,
+      input: {
+        draftKey: string
+        accountId: string
+        to: string[]
+        cc: string[]
+        bcc: string[]
+        subject: string
+        bodyHtml: string
+        bodyText: string
+        attachments?: ComposerAttachment[]
+        quotedMessageJson?: string
+      }
+    ): Promise<{ ok: boolean; autosave?: ComposerAutosave; error?: string }> => {
+      if (!input || typeof input.draftKey !== 'string' || !input.draftKey || typeof input.accountId !== 'string' || !input.accountId) {
+        return { ok: false, error: 'Invalid composer autosave payload.' }
+      }
+      if (!db.getAccount(input.accountId)) {
+        return { ok: false, error: 'Account not found.' }
+      }
+      const attCheck = await sanitizeOutgoingAttachments(input.attachments)
+      if (!attCheck.ok) return { ok: false, error: attCheck.error }
+      const autosave = db.upsertComposerAutosave({
+        draftKey: input.draftKey,
+        accountId: input.accountId,
+        to: Array.isArray(input.to) ? input.to.map(String) : [],
+        cc: Array.isArray(input.cc) ? input.cc.map(String) : [],
+        bcc: Array.isArray(input.bcc) ? input.bcc.map(String) : [],
+        subject: typeof input.subject === 'string' ? input.subject : '',
+        bodyHtml: typeof input.bodyHtml === 'string' ? input.bodyHtml : '',
+        bodyText: typeof input.bodyText === 'string' ? input.bodyText : '',
+        attachments: attCheck.attachments,
+        quotedMessageJson: typeof input.quotedMessageJson === 'string' ? input.quotedMessageJson : undefined
+      })
+      const localPaths = attCheck.attachments
+        .map((a) => a.localPath)
+        .filter((p): p is string => Boolean(p))
+      db.replaceDraftAttachmentPaths(`autosave:${input.draftKey}`, input.accountId, localPaths)
+      return { ok: true, autosave }
+    }
+  )
+
+  ipcMain.handle('composer:autosave-delete', (_, draftKey: string, accountId?: string) => {
+    if (!draftKey || typeof draftKey !== 'string') return { ok: true }
+    db.deleteComposerAutosave(draftKey, accountId)
+    return { ok: true }
   })
 
   ipcMain.handle('dialog:pick-attachments', async (): Promise<ComposerAttachment[]> => {
@@ -1401,7 +1588,10 @@ function registerIpc(): void {
         return { ok: false, error: 'Blocked access to unauthorized local attachment path.' }
       }
       // A file the person picked in a file dialog is their own, not email content
-      const marked = authorizedLocalAttachmentPaths.has(allowedPath) || (await applyMarkOfTheWeb(allowedPath))
+      const marked =
+        authorizedLocalAttachmentPaths.has(allowedPath) ||
+        db.isDraftAttachmentPathAuthorized(allowedPath) ||
+        (await applyMarkOfTheWeb(allowedPath))
       return { ok: true, filePath: allowedPath, safeName, marked }
     }
     const account = db.getAccount(input.accountId)
@@ -1593,7 +1783,43 @@ function registerIpc(): void {
   ipcMain.handle('mail:scheduled-list', (_, accountIds?: string[]) => db.listScheduledEmails(accountIds))
   ipcMain.handle('mail:scheduled-cancel', (_, id: string) => {
     db.updateScheduledStatus(id, 'cancelled')
+    db.clearDraftAttachmentPaths(`scheduled:${id}`)
     broadcastDataUpdated()
+    return { ok: true }
+  })
+  ipcMain.handle('mail:scheduled-retry', (_, id: string) => {
+    db.retryScheduledEmail(id)
+    broadcastDataUpdated()
+    void syncManager.processScheduledEmails()
+    return { ok: true }
+  })
+  ipcMain.handle('mail:outbox-list', (_, accountIds?: string[]) =>
+    db.listRemoteMutations({ accountIds, status: 'failed' })
+  )
+  ipcMain.handle('mail:outbox-retry', async (_, id?: string) => {
+    if (id) {
+      db.retryRemoteMutation(id)
+    } else {
+      db.retryFailedRemoteMutations()
+    }
+    broadcastDataUpdated()
+    await syncManager.drainRemoteMutationOutbox()
+    broadcastDataUpdated()
+    return { ok: true }
+  })
+  ipcMain.handle('mail:outbox-dismiss', (_, id?: string) => {
+    if (id) {
+      db.deleteRemoteMutation(id)
+    } else {
+      for (const item of db.listRemoteMutations({ status: 'failed' })) {
+        db.deleteRemoteMutation(item.id)
+      }
+    }
+    broadcastDataUpdated()
+    return { ok: true }
+  })
+  ipcMain.handle('app:network-online', async () => {
+    await syncManager.handleNetworkReconnect()
     return { ok: true }
   })
 
@@ -1622,6 +1848,11 @@ function registerIpc(): void {
     broadcastDataUpdated()
     return res
   })
+  ipcMain.handle('calendar:sync-range', async (_, startAt: number, endAt: number, accountIds?: string[]) => {
+    const res = await calendarManager.syncRange(startAt, endAt, accountIds)
+    if (res.synced > 0) broadcastDataUpdated()
+    return res
+  })
   ipcMain.handle('calendar:create', async (_, payload: CreateCalendarEventPayload) => {
     const res = await calendarManager.createEvent(payload)
     broadcastDataUpdated()
@@ -1632,19 +1863,115 @@ function registerIpc(): void {
     if (res.ok) broadcastDataUpdated()
     return res
   })
+  ipcMain.handle(
+    'calendar:respond-event',
+    async (_, eventId: string, response: CalendarRsvpStatus): Promise<CalendarRsvpResult> => {
+      const res = await calendarManager.respondToEvent(eventId, response)
+      if (res.ok) broadcastDataUpdated()
+      return res
+    }
+  )
+  ipcMain.handle(
+    'calendar:respond-invite',
+    async (_, threadId: string, messageId: string, response: CalendarRsvpStatus): Promise<CalendarRsvpResult> => {
+      const res = await calendarManager.respondToInvite(threadId, messageId, response)
+      if (res.ok) broadcastDataUpdated()
+      return res
+    }
+  )
   ipcMain.handle('calendar:add-invite', async (_, threadId: string, messageId: string) => {
     const res = await calendarManager.addInvite(threadId, messageId)
-    broadcastDataUpdated()
+    if (res.ok) broadcastDataUpdated()
     return res
   })
-  ipcMain.handle('calendar:remove-cancelled-invite', async (_, threadId: string, messageId: string) => {
+  const confirmedCalendarDeletes = new Map<string, number>()
+  const consumeConfirmedCalendarDelete = (eventId: string): boolean => {
+    const now = Date.now()
+    for (const [id, exp] of confirmedCalendarDeletes) {
+      if (exp <= now) confirmedCalendarDeletes.delete(id)
+    }
+    const expiresAt = confirmedCalendarDeletes.get(eventId)
+    if (expiresAt && expiresAt > now) {
+      confirmedCalendarDeletes.delete(eventId)
+      return true
+    }
+    return false
+  }
+  const countCalDavSeries = (ev: { accountId: string; source: string; caldavObjectUrl?: string; startAt: number } | null): number => {
+    if (!ev || ev.source !== 'caldav' || !ev.caldavObjectUrl) return 0
+    return db
+      .listCalendarEvents(
+        ev.startAt - 365 * 24 * 3600_000,
+        ev.startAt + 365 * 24 * 3600_000,
+        [ev.accountId]
+      )
+      .filter((other) => other.caldavObjectUrl === ev.caldavObjectUrl).length
+  }
+
+  ipcMain.handle('calendar:remove-cancelled-invite', async (event, threadId: string, messageId: string) => {
+    const message = db.getThreadDetail(threadId)?.messages.find((m) => m.id === messageId)
+    const invite = message?.calendarInvite
+    if (message && invite) {
+      const account = db.getAccount(message.accountId)
+      const storedEvent = invite.calendarEventId ? db.getCalendarEventById(invite.calendarEventId) : null
+      const prompt = buildCancelledInviteRemovePrompt({
+        invite,
+        account,
+        storedEvent,
+        caldavSeriesCount: countCalDavSeries(storedEvent)
+      })
+      if (prompt && !(await confirmInMainProcess(event.sender, prompt))) {
+        return { ok: false, error: 'Removing was not confirmed.' }
+      }
+    }
     const res = await calendarManager.removeCancelledInvite(threadId, messageId)
-    broadcastDataUpdated()
+    if (res.ok) broadcastDataUpdated()
     return res
   })
-  ipcMain.handle('calendar:delete', async (_, eventId: string) => {
+  ipcMain.handle('calendar:confirm-delete', async (event, eventIds: string[]) => {
+    const uniqueIds = Array.isArray(eventIds)
+      ? Array.from(new Set(eventIds.filter((id): id is string => typeof id === 'string' && id.length > 0)))
+      : []
+    if (uniqueIds.length === 0) return { ok: true }
+    const items = uniqueIds
+      .map((id) => {
+        const storedEvent = db.getCalendarEventById(id)
+        if (!storedEvent) return null
+        return {
+          event: storedEvent,
+          account: db.getAccount(storedEvent.accountId),
+          caldavSeriesCount: countCalDavSeries(storedEvent)
+        }
+      })
+      .filter((item): item is NonNullable<typeof item> => Boolean(item))
+    const prompt = buildRemoteCalendarBatchDeletePrompt(items)
+    if (prompt && !(await confirmInMainProcess(event.sender, prompt))) {
+      return { ok: false, error: 'Deleting was not confirmed.' }
+    }
+    const expiresAt = Date.now() + 60_000
+    for (const id of uniqueIds) {
+      confirmedCalendarDeletes.set(id, expiresAt)
+    }
+    return { ok: true }
+  })
+  ipcMain.handle('calendar:delete', async (event, eventId: string) => {
+    const preConfirmed = consumeConfirmedCalendarDelete(eventId)
+    if (!preConfirmed) {
+      const storedEvent = db.getCalendarEventById(eventId)
+      if (storedEvent) {
+        const account = db.getAccount(storedEvent.accountId)
+        const prompt = buildRemoteCalendarDeletePrompt({
+          event: storedEvent,
+          account,
+          caldavSeriesCount: countCalDavSeries(storedEvent)
+        })
+        if (prompt && !(await confirmInMainProcess(event.sender, prompt))) {
+          return { ok: false, error: 'Deleting was not confirmed.' }
+        }
+      }
+    }
     const res = await calendarManager.deleteEvent(eventId)
-    broadcastDataUpdated()
+    if (res.ok) broadcastDataUpdated()
     return res
   })
   ipcMain.handle('calendar:import-ics', async (_, accountId: string) => {
@@ -1701,31 +2028,7 @@ function registerIpc(): void {
       }
     ): Promise<{ ok: boolean; id?: string; error?: string }> => {
       try {
-        const startAt = Date.parse(input.event.startIso)
-        if (!Number.isFinite(startAt)) {
-          return { ok: false, error: 'Invalid event start time.' }
-        }
-        const parsedEnd = input.event.endIso ? Date.parse(input.event.endIso) : NaN
-        const endAt = Number.isFinite(parsedEnd) && parsedEnd > startAt ? parsedEnd : startAt + 60 * 60_000
-
-        const descriptionParts: string[] = []
-        if (input.event.notes?.trim()) descriptionParts.push(input.event.notes.trim())
-        if (input.threadId) {
-          const detail = db.getThreadDetail(input.threadId)
-          if (detail?.subject) {
-            descriptionParts.push(`From email: ${detail.subject}`)
-          }
-        }
-
-        const res = await calendarManager.createEvent({
-          accountId: input.accountId,
-          title: input.event.title,
-          description: descriptionParts.join('\n\n'),
-          location: input.event.location,
-          startAt,
-          endAt,
-          allDay: false
-        })
+        const res = await calendarManager.createEventFromImplicit(input)
         if (res.ok) broadcastDataUpdated()
         return res
       } catch (err) {
@@ -1733,6 +2036,11 @@ function registerIpc(): void {
       }
     }
   )
+  ipcMain.handle('calendar:mark-implicit-added', (_, threadId: string, eventId: string) => {
+    const ok = db.markImplicitEventAdded(threadId, eventId)
+    if (ok) broadcastDataUpdated()
+    return { ok }
+  })
 
   // ---- AI Suite ----
   ipcMain.handle(
@@ -2339,11 +2647,24 @@ if (!gotSingleInstanceLock) {
     })()
   }
   syncManager.startBackgroundLoop()
-  // Sync right after waking from sleep/hibernation (small delay for Wi-Fi to reconnect)
+  let wakeResumeTimer: NodeJS.Timeout | null = null
+  // Pause background sync timers and IMAP IDLE watchers cleanly before sleep/hibernation
+  powerMonitor.on('suspend', () => {
+    if (wakeResumeTimer) {
+      clearTimeout(wakeResumeTimer)
+      wakeResumeTimer = null
+    }
+    syncManager.suspendForSleep()
+  })
+  // Recover cleanly after waking from sleep/hibernation (short delay for Wi-Fi to reconnect)
   powerMonitor.on('resume', () => {
-    setTimeout(() => {
-      void syncManager.processScheduledEmails()
-      void syncManager.syncAllAccounts(false)
+    if (wakeResumeTimer) {
+      clearTimeout(wakeResumeTimer)
+    }
+    wakeResumeTimer = setTimeout(() => {
+      wakeResumeTimer = null
+      companionBridge.ensureHealthy()
+      void syncManager.resumeFromSleep()
       void calendarManager.syncAllCalendars().then(broadcastDataUpdated)
     }, 2_500)
   })

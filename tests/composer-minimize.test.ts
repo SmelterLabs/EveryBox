@@ -90,7 +90,10 @@ function installMockGlassmail() {
     listVoiceProfiles: vi.fn().mockResolvedValue([]),
     listThreads: vi.fn().mockResolvedValue([]),
     listCalendarEvents: vi.fn().mockResolvedValue([]),
-    loadThreadAiMetaBatch: vi.fn().mockResolvedValue({})
+    loadThreadAiMetaBatch: vi.fn().mockResolvedValue({}),
+    getComposerAutosave: vi.fn().mockResolvedValue(null),
+    saveComposerAutosave: vi.fn().mockResolvedValue({ ok: true }),
+    deleteComposerAutosave: vi.fn().mockResolvedValue({ ok: true })
   }
   ;(window as unknown as { glassmail: typeof refreshMocks }).glassmail = refreshMocks
   return refreshMocks
@@ -444,18 +447,21 @@ describe('Composer minimize and restore', () => {
   })
 
   it('still restores an unrelated thread autosave when switching away from a minimized draft', async () => {
-    localStorage.setItem(
-      'everybox:composerDraft:reply:thread-x',
-      JSON.stringify({
-        accountId: TEST_ACCOUNT.id,
-        toChips: ['eve@example.com'],
-        ccChips: [],
-        bccChips: [],
-        subject: 'Re: Thread X',
-        bodyHtml: '<p>Saved reply for thread X</p>',
-        bodyText: 'Saved reply for thread X',
-        savedAt: Date.now()
-      })
+    glassmail.getComposerAutosave.mockImplementation(async (key: string) =>
+      key === 'reply:thread-x'
+        ? {
+            draftKey: 'reply:thread-x',
+            accountId: TEST_ACCOUNT.id,
+            to: ['eve@example.com'],
+            cc: [],
+            bcc: [],
+            subject: 'Re: Thread X',
+            bodyHtml: '<p>Saved reply for thread X</p>',
+            bodyText: 'Saved reply for thread X',
+            attachments: [],
+            updatedAt: Date.now()
+          }
+        : null
     )
 
     await act(async () => {

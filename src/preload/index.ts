@@ -14,8 +14,11 @@ import type {
   AutopilotRule,
   AutopilotRulePreviewResult,
   CalendarEvent,
+  CalendarRsvpResult,
+  CalendarRsvpStatus,
   CalendarSyncResult,
   ComposerAttachment,
+  ComposerAutosave,
   CreateCalendarEventPayload,
   CreateReminderPayload,
   DecisionAIIpcAPI,
@@ -40,6 +43,7 @@ import type {
   OutlookStoreInfo,
   ParsedSearchQuery,
   Reminder,
+  RemoteMutationOutboxItem,
   ScheduledEmail,
   SendEmailPayload,
   SenderPreference,
@@ -192,8 +196,27 @@ const api = {
     ipcRenderer.invoke('mail:empty-folder', role, accountIds),
   sendEmail: (payload: SendEmailPayload): Promise<{ ok: boolean; scheduledId?: string; error?: string }> =>
     ipcRenderer.invoke('mail:send', payload),
-  saveDraft: (payload: SendEmailPayload): Promise<{ ok: boolean; draftId?: string; error?: string }> =>
+  saveDraft: (
+    payload: SendEmailPayload
+  ): Promise<{ ok: boolean; draftId?: string; draftThreadId?: string; draftRemoteId?: string; error?: string }> =>
     ipcRenderer.invoke('mail:save-draft', payload),
+  getComposerAutosave: (draftKey: string, accountId?: string): Promise<ComposerAutosave | null> =>
+    ipcRenderer.invoke('composer:autosave-get', draftKey, accountId),
+  saveComposerAutosave: (input: {
+    draftKey: string
+    accountId: string
+    to: string[]
+    cc: string[]
+    bcc: string[]
+    subject: string
+    bodyHtml: string
+    bodyText: string
+    attachments?: ComposerAttachment[]
+    quotedMessageJson?: string
+  }): Promise<{ ok: boolean; autosave?: ComposerAutosave; error?: string }> =>
+    ipcRenderer.invoke('composer:autosave-save', input),
+  deleteComposerAutosave: (draftKey: string, accountId?: string): Promise<{ ok: boolean }> =>
+    ipcRenderer.invoke('composer:autosave-delete', draftKey, accountId),
   pickAttachmentFiles: (): Promise<ComposerAttachment[]> => ipcRenderer.invoke('dialog:pick-attachments'),
   openAttachment: (input: {
     accountId: string
@@ -247,6 +270,12 @@ const api = {
   listScheduledEmails: (accountIds?: string[]): Promise<ScheduledEmail[]> =>
     ipcRenderer.invoke('mail:scheduled-list', accountIds),
   cancelScheduledEmail: (id: string): Promise<{ ok: boolean }> => ipcRenderer.invoke('mail:scheduled-cancel', id),
+  retryScheduledEmail: (id: string): Promise<{ ok: boolean }> => ipcRenderer.invoke('mail:scheduled-retry', id),
+  listFailedRemoteMutations: (accountIds?: string[]): Promise<RemoteMutationOutboxItem[]> =>
+    ipcRenderer.invoke('mail:outbox-list', accountIds),
+  retryRemoteMutation: (id?: string): Promise<{ ok: boolean }> => ipcRenderer.invoke('mail:outbox-retry', id),
+  dismissRemoteMutation: (id?: string): Promise<{ ok: boolean }> => ipcRenderer.invoke('mail:outbox-dismiss', id),
+  notifyNetworkOnline: (): Promise<{ ok: boolean }> => ipcRenderer.invoke('app:network-online'),
 
   // Snippets
   listSnippets: (): Promise<Snippet[]> => ipcRenderer.invoke('snippets:list'),
@@ -263,14 +292,27 @@ const api = {
     title?: string
   }): Promise<CalendarEvent | null> => ipcRenderer.invoke('calendar:find-for-invite', input),
   syncCalendars: (): Promise<CalendarSyncResult> => ipcRenderer.invoke('calendar:sync'),
+  syncCalendarRange: (startAt: number, endAt: number, accountIds?: string[]): Promise<CalendarSyncResult> =>
+    ipcRenderer.invoke('calendar:sync-range', startAt, endAt, accountIds),
   createCalendarEvent: (payload: CreateCalendarEventPayload): Promise<{ ok: boolean; id?: string; error?: string }> =>
     ipcRenderer.invoke('calendar:create', payload),
   updateCalendarEvent: (payload: UpdateCalendarEventPayload): Promise<{ ok: boolean; error?: string }> =>
     ipcRenderer.invoke('calendar:update', payload),
+  respondToCalendarEvent: (eventId: string, response: CalendarRsvpStatus): Promise<CalendarRsvpResult> =>
+    ipcRenderer.invoke('calendar:respond-event', eventId, response),
+  respondToInvite: (
+    threadId: string,
+    messageId: string,
+    response: CalendarRsvpStatus
+  ): Promise<CalendarRsvpResult> => ipcRenderer.invoke('calendar:respond-invite', threadId, messageId, response),
   addInviteToCalendar: (threadId: string, messageId: string): Promise<{ ok: boolean; id?: string; error?: string }> =>
     ipcRenderer.invoke('calendar:add-invite', threadId, messageId),
+  markImplicitEventAdded: (threadId: string, eventId: string): Promise<{ ok: boolean }> =>
+    ipcRenderer.invoke('calendar:mark-implicit-added', threadId, eventId),
   removeCancelledInvite: (threadId: string, messageId: string): Promise<{ ok: boolean; error?: string }> =>
     ipcRenderer.invoke('calendar:remove-cancelled-invite', threadId, messageId),
+  confirmCalendarDelete: (eventIds: string[]): Promise<{ ok: boolean; error?: string }> =>
+    ipcRenderer.invoke('calendar:confirm-delete', eventIds),
   deleteCalendarEvent: (eventId: string): Promise<{ ok: boolean; error?: string }> =>
     ipcRenderer.invoke('calendar:delete', eventId),
   importIcsCalendar: (

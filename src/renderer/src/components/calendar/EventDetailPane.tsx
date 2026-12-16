@@ -1,16 +1,20 @@
 import React, { useMemo } from 'react'
-import { Copy, Maximize2, Pencil, Plus, Trash2, Video, X } from 'lucide-react'
+import { Copy, Lock, Maximize2, Pencil, Plus, Trash2, Video, X } from 'lucide-react'
+import type { Account } from '../../../../shared/types'
 import { AccountBadge } from '../AccountIcon'
 import { EventDetailContent } from './EventDetailContent'
 import {
   extractMeetingUrl,
   getMeetingProviderLabel,
+  isClassicOutlookEvent,
   meetingLinkHost,
-  type MergedCalendarEvent
+  type MergedCalendarEvent,
+  type RsvpResponse
 } from './eventUtils'
 
 interface EventDetailPaneProps {
   item: MergedCalendarEvent
+  accounts?: Account[]
   heightPercent: number
   isResizing: boolean
   onStartResize: (e: React.MouseEvent) => void
@@ -19,6 +23,8 @@ interface EventDetailPaneProps {
   onEdit: (item: MergedCalendarEvent) => void
   onDuplicate: (item: MergedCalendarEvent) => void
   onDelete: (item: MergedCalendarEvent) => void
+  onRsvp?: (item: MergedCalendarEvent, response: RsvpResponse) => Promise<void> | void
+  rsvpPending?: RsvpResponse | null
   onClose: () => void
   onCopy: (text: string, message: string) => void
   onOpenExternal: (url: string) => void
@@ -45,6 +51,7 @@ function getStatusBadgeStyle(status: string): { color: string; bg: string } {
 
 export const EventDetailPane: React.FC<EventDetailPaneProps> = ({
   item,
+  accounts,
   heightPercent,
   isResizing,
   onStartResize,
@@ -53,6 +60,8 @@ export const EventDetailPane: React.FC<EventDetailPaneProps> = ({
   onEdit,
   onDuplicate,
   onDelete,
+  onRsvp,
+  rsvpPending,
   onClose,
   onCopy,
   onOpenExternal
@@ -60,6 +69,8 @@ export const EventDetailPane: React.FC<EventDetailPaneProps> = ({
   const ev = item.primary
   const meetingUrl = useMemo(() => extractMeetingUrl(ev), [ev])
   const statusStyle = getStatusBadgeStyle(ev.status)
+  const isClassicOutlook = useMemo(() => isClassicOutlookEvent(ev, accounts), [ev, accounts])
+  const isEffectivelyReadOnly = Boolean(ev.readOnly || isClassicOutlook)
 
   return (
     <section
@@ -121,14 +132,26 @@ export const EventDetailPane: React.FC<EventDetailPaneProps> = ({
               All day
             </span>
           )}
-          {ev.readOnly && (
+          {isClassicOutlook ? (
+            <span
+              className="hidden shrink-0 items-center gap-1 rounded-full border px-2 py-0.5 text-[10.5px] font-semibold sm:inline-flex"
+              style={{
+                background: 'rgba(245, 184, 65, 0.14)',
+                borderColor: 'rgba(229, 164, 36, 0.35)',
+                color: '#e5a424'
+              }}
+            >
+              <Lock size={10} />
+              Classic Outlook · Read-only
+            </span>
+          ) : ev.readOnly ? (
             <span
               className="hidden shrink-0 rounded-full px-2 py-0.5 text-[10px] font-medium sm:inline-block"
               style={{ background: 'var(--bg-main)', color: 'var(--text-muted)' }}
             >
               Read-only
             </span>
-          )}
+          ) : null}
         </div>
 
         <div className="flex shrink-0 items-center gap-1.5">
@@ -156,7 +179,7 @@ export const EventDetailPane: React.FC<EventDetailPaneProps> = ({
             </>
           )}
 
-          {!ev.readOnly && (
+          {!isEffectivelyReadOnly && (
             <button
               type="button"
               onClick={() => onEdit(item)}
@@ -185,12 +208,12 @@ export const EventDetailPane: React.FC<EventDetailPaneProps> = ({
             onClick={() => onDuplicate(item)}
             className="rounded-lg p-1.5 transition hover:bg-[var(--bg-hover)]"
             style={{ color: 'var(--text-secondary)' }}
-            title="Duplicate event"
+            title={isEffectivelyReadOnly ? 'Duplicate to editable calendar' : 'Duplicate event'}
           >
             <Plus size={14} />
           </button>
 
-          {!ev.readOnly && (
+          {!isEffectivelyReadOnly && (
             <button
               type="button"
               onClick={() => onDelete(item)}
@@ -226,6 +249,8 @@ export const EventDetailPane: React.FC<EventDetailPaneProps> = ({
           variant="pane"
           onCopy={onCopy}
           onOpenExternal={onOpenExternal}
+          onRsvp={onRsvp}
+          rsvpPending={rsvpPending}
         />
       </div>
     </section>

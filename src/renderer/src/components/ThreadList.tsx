@@ -1157,33 +1157,70 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
             </p>
           ) : (
             <div className="space-y-2">
-              {scheduledEmails.map((s) => (
-                <div
-                  key={s.id}
-                  className="rounded-xl border p-3"
-                  style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
-                >
-                  <div className="flex items-center justify-between">
-                    <span className="truncate text-[13px] font-semibold">{s.subject || '(No subject)'}</span>
-                    <button
-                      onClick={async () => {
-                        await window.glassmail.cancelScheduledEmail(s.id)
-                        await refreshAll()
-                      }}
-                      className="text-[11px] font-medium hover:underline"
-                      style={{ color: 'var(--danger)' }}
-                    >
-                      Cancel
-                    </button>
+              {scheduledEmails.map((s) => {
+                const isFailed = s.status === 'failed'
+                return (
+                  <div
+                    key={s.id}
+                    className="rounded-xl border p-3"
+                    style={{
+                      background: 'var(--bg-elevated)',
+                      borderColor: isFailed ? 'color-mix(in srgb, var(--danger) 45%, var(--border-subtle))' : 'var(--border-subtle)'
+                    }}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex min-w-0 items-center gap-2">
+                        <span className="truncate text-[13px] font-semibold">{s.subject || '(No subject)'}</span>
+                        {isFailed && (
+                          <span
+                            className="shrink-0 rounded-full px-2 py-0.5 text-[10px] font-semibold"
+                            style={{
+                              background: 'color-mix(in srgb, var(--danger) 15%, transparent)',
+                              color: 'var(--danger)'
+                            }}
+                          >
+                            Failed
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex shrink-0 items-center gap-2.5">
+                        {isFailed && (
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              await window.glassmail.retryScheduledEmail(s.id)
+                              await refreshAll()
+                            }}
+                            className="text-[11px] font-semibold hover:underline"
+                            style={{ color: 'var(--accent-text)' }}
+                          >
+                            Retry
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            await window.glassmail.cancelScheduledEmail(s.id)
+                            await refreshAll()
+                          }}
+                          className="text-[11px] font-medium hover:underline"
+                          style={{ color: 'var(--danger)' }}
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    </div>
+                    <div className="mt-1 truncate text-[12px]" style={{ color: 'var(--text-secondary)' }}>
+                      To: {s.to.join(', ')}
+                    </div>
+                    <div className="mt-1 text-[11px]" style={{ color: isFailed ? 'var(--danger)' : 'var(--accent-text)' }}>
+                      {isFailed
+                        ? s.error || 'Scheduled send failed'
+                        : `Sends ${new Date(s.sendAt).toLocaleString()}`}
+                    </div>
                   </div>
-                  <div className="mt-1 truncate text-[12px]" style={{ color: 'var(--text-secondary)' }}>
-                    To: {s.to.join(', ')}
-                  </div>
-                  <div className="mt-1 text-[11px]" style={{ color: 'var(--accent-text)' }}>
-                    Sends {new Date(s.sendAt).toLocaleString()}
-                  </div>
-                </div>
-              ))}
+                )
+              })}
             </div>
           )}
         </div>
