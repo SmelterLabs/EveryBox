@@ -96,6 +96,7 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
     setSearchScopeAccountId,
     openComposer,
     toggleCheckThread,
+    ctrlToggleCheckThread,
     checkThreadRange,
     setCheckedThreads,
     clearCheckedThreads,
@@ -1350,7 +1351,23 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
                           e.dataTransfer.setData('text/plain', t.subject || 'Conversation')
                           e.dataTransfer.effectAllowed = 'move'
                         }}
-                        onClick={async () => {
+                        onMouseDown={(e) => {
+                          if (e.shiftKey || e.ctrlKey || e.metaKey) e.preventDefault()
+                        }}
+                        onClick={async (e) => {
+                          if (e.shiftKey) {
+                            e.preventDefault()
+                            checkThreadRange(t.id, visibleThreadIds)
+                            return
+                          }
+                          if (e.ctrlKey || e.metaKey) {
+                            e.preventDefault()
+                            ctrlToggleCheckThread(t.id, visibleThreadIds)
+                            return
+                          }
+                          if (checkedThreadIds.length > 0) {
+                            clearCheckedThreads()
+                          }
                           if (activeMailbox === 'drafts') {
                             const detail = await window.glassmail.getThread(t.id)
                             const msg =

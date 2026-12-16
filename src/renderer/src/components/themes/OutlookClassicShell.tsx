@@ -102,6 +102,9 @@ export const OutlookClassicShell: React.FC<{
     setVisibleThreadIds,
     runSearch,
     clearSearch,
+    ctrlToggleCheckThread,
+    checkThreadRange,
+    clearCheckedThreads,
     openComposer,
     openSettings,
     setCommandPaletteOpen,
@@ -1277,6 +1280,7 @@ export const OutlookClassicShell: React.FC<{
                       )}
                       {!isCollapsed && items.map((t) => {
                         const isSelected = selectedThreadId === t.id
+                        const isChecked = checkedThreadIds.includes(t.id)
                         const unread = !t.isRead
                         const isHovered = hoveredThreadId === t.id
                         const { targetIds: hoverTargetIds, isBulk: isBulkHover } = resolveRowActionTargets(
@@ -1308,18 +1312,36 @@ export const OutlookClassicShell: React.FC<{
                               e.dataTransfer.effectAllowed = 'move'
                             }}
                             {...getRowHoverProps(t.id)}
-                            onClick={() => void selectThread(t.id)}
+                            onMouseDown={(e) => {
+                              if (e.shiftKey || e.ctrlKey || e.metaKey) e.preventDefault()
+                            }}
+                            onClick={(e) => {
+                              if (e.shiftKey) {
+                                e.preventDefault()
+                                checkThreadRange(t.id, visibleThreadIds)
+                                return
+                              }
+                              if (e.ctrlKey || e.metaKey) {
+                                e.preventDefault()
+                                ctrlToggleCheckThread(t.id, visibleThreadIds)
+                                return
+                              }
+                              if (checkedThreadIds.length > 0) {
+                                clearCheckedThreads()
+                              }
+                              void selectThread(t.id)
+                            }}
                             onDoubleClick={(e) => {
                               e.stopPropagation()
                               void window.glassmail.openThreadWindow(t.id)
                             }}
                             className="group relative cursor-pointer border-b py-2 pl-3 pr-2.5 transition"
                             style={{
-                              background: isSelected ? c.selected : c.listBg,
+                              background: isSelected || isChecked ? c.selected : c.listBg,
                               borderColor: c.borderSubtle,
                               borderLeft: unread
                                 ? `3px solid ${c.blue}`
-                                : isSelected
+                                : isSelected || isChecked
                                   ? `3px solid ${c.selectedBorder}`
                                   : '3px solid transparent'
                             }}

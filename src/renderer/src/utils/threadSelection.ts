@@ -44,3 +44,89 @@ export function pruneCheckedThreads(
     lastCheckedThreadId: nextLast
   }
 }
+
+export interface MultiSelectState {
+  checkedThreadIds: string[]
+  lastCheckedThreadId: string | null
+}
+
+/**
+ * Computes the next multi-selection state for a Ctrl/Cmd+Click on a thread row.
+ * If no rows are checked yet and another visible row is currently selected,
+ * both the previously selected row and the clicked row become checked.
+ */
+export function computeCtrlToggleSelection(
+  targetId: string,
+  checkedThreadIds: readonly string[],
+  selectedThreadId: string | null,
+  orderedIds?: readonly string[]
+): MultiSelectState {
+  if (checkedThreadIds.length === 0) {
+    const includeSelected =
+      Boolean(selectedThreadId) &&
+      selectedThreadId !== targetId &&
+      (!orderedIds || orderedIds.includes(selectedThreadId as string))
+    return {
+      checkedThreadIds: includeSelected ? [selectedThreadId as string, targetId] : [targetId],
+      lastCheckedThreadId: targetId
+    }
+  }
+
+  if (checkedThreadIds.includes(targetId)) {
+    const next = checkedThreadIds.filter((id) => id !== targetId)
+    return {
+      checkedThreadIds: next,
+      lastCheckedThreadId: next.length > 0 ? next[next.length - 1] : null
+    }
+  }
+
+  return {
+    checkedThreadIds: [...checkedThreadIds, targetId],
+    lastCheckedThreadId: targetId
+  }
+}
+
+/**
+ * Computes the next multi-selection state for a Shift+Click (or Shift+Arrow) range.
+ * Anchors on lastCheckedThreadId, falling back to the latest checked thread and
+ * then the currently selected thread.
+ */
+export function computeRangeSelection(
+  targetId: string,
+  orderedIds: readonly string[],
+  checkedThreadIds: readonly string[],
+  lastCheckedThreadId: string | null,
+  selectedThreadId: string | null
+): MultiSelectState {
+  const targetIdx = orderedIds.indexOf(targetId)
+  if (targetIdx === -1) {
+    const exists = checkedThreadIds.includes(targetId)
+    const next = exists
+      ? checkedThreadIds.filter((id) => id !== targetId)
+      : [...checkedThreadIds, targetId]
+    return {
+      checkedThreadIds: next,
+      lastCheckedThreadId: next.length > 0 ? targetId : null
+    }
+  }
+
+  const anchorId =
+    lastCheckedThreadId && orderedIds.includes(lastCheckedThreadId)
+      ? lastCheckedThreadId
+      : checkedThreadIds.length > 0 && orderedIds.includes(checkedThreadIds[checkedThreadIds.length - 1])
+        ? checkedThreadIds[checkedThreadIds.length - 1]
+        : selectedThreadId && orderedIds.includes(selectedThreadId)
+          ? selectedThreadId
+          : null
+
+  if (!anchorId) {
+    const next = checkedThreadIds.includes(targetId) ? [...checkedThreadIds] : [...checkedThreadIds, targetId]
+    return { checkedThreadIds: next, lastCheckedThreadId: targetId }
+  }
+
+  const anchorIdx = orderedIds.indexOf(anchorId)
+  const [start, end] = anchorIdx <= targetIdx ? [anchorIdx, targetIdx] : [targetIdx, anchorIdx]
+  const rangeIds = orderedIds.slice(start, end + 1)
+  const merged = Array.from(new Set([...checkedThreadIds, ...rangeIds]))
+  return { checkedThreadIds: merged, lastCheckedThreadId: targetId }
+}
