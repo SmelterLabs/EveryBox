@@ -150,6 +150,8 @@ export interface Account {
   caldavUrl?: string
   caldavUsername?: string
   icsFeedUrl?: string
+  /** Optional opted-in Google Calendar IDs (in addition to primary) */
+  googleCalendarIds?: string[]
   outlookFocusedMode?: OutlookFocusedMode
   calendarEnabled: boolean
   lastSyncAt?: number
@@ -425,9 +427,58 @@ export interface ScheduledEmail {
   bodyHtml: string
   bodyText: string
   replyToThreadId?: string
+  replyToMessageId?: string
+  attachments?: ComposerAttachment[]
   sendAt: number
   status: 'pending' | 'sent' | 'cancelled' | 'failed'
+  attempts?: number
+  nextRetryAt?: number
   error?: string
+}
+
+export type RemoteMutationAction =
+  | 'archive'
+  | 'trash'
+  | 'read'
+  | 'unread'
+  | 'star'
+  | 'unstar'
+  | 'move'
+  | 'delete'
+
+export type RemoteMutationErrorKind = 'transient' | 'rate_limit' | 'auth' | 'not_found' | 'permanent'
+
+export type RemoteMutationStatus = 'pending' | 'executing' | 'failed'
+
+export interface RemoteMutationOutboxItem {
+  id: string
+  accountId: string
+  threadId: string
+  action: RemoteMutationAction
+  targetRole?: Folder['role']
+  targetFolderName?: string
+  snapshotJson?: string
+  status: RemoteMutationStatus
+  attempts: number
+  nextRetryAt: number
+  lastError?: string
+  errorKind?: RemoteMutationErrorKind
+  createdAt: number
+  updatedAt: number
+}
+
+export interface ComposerAutosave {
+  draftKey: string
+  accountId: string
+  to: string[]
+  cc: string[]
+  bcc: string[]
+  subject: string
+  bodyHtml: string
+  bodyText: string
+  attachments: ComposerAttachment[]
+  quotedMessageJson?: string
+  updatedAt: number
 }
 
 export interface Snippet {
@@ -582,6 +633,7 @@ export interface ThreadPreDraft {
   subject: string
   body: string
   providerLabel: string
+  usedCloudFailover?: boolean
   createdAt: number
   messageId?: string
   status?: 'ready' | 'dismissed' | 'promoted'
@@ -593,6 +645,7 @@ export interface AutopilotCondition {
   subjectContains?: string
   bodyContains?: string
   category?: 'people' | 'updates'
+  bundle?: ThreadAIBundle
   hasSignInCode?: boolean
   olderThanHours?: number
   aiPrompt?: string
@@ -616,6 +669,25 @@ export interface AutopilotRule {
   source?: 'manual' | 'learned'
 }
 
+export interface AutopilotRulePreviewMatch {
+  threadId: string
+  subject: string
+  fromName: string
+  fromEmail: string
+  lastMessageAt: number
+  actions: AutopilotAction[]
+}
+
+export interface AutopilotRulePreviewResult {
+  scannedCount: number
+  matchedCount: number
+  matches: AutopilotRulePreviewMatch[]
+  skippedBySafetyCount: number
+  error?: string
+}
+
+export type AutopilotUndoAction = 'restoreInbox' | 'markUnread' | 'unstar'
+
 export interface AutopilotLogEntry {
   id: string
   ruleId?: string
@@ -624,7 +696,8 @@ export interface AutopilotLogEntry {
   threadSubject?: string
   actionSummary: string
   actionType?: string
-  undoAction?: 'restoreInbox' | 'markUnread' | 'unstar' | null
+  undoAction?: AutopilotUndoAction | null
+  undoActions?: AutopilotUndoAction[] | null
   undoneAt?: number | null
   createdAt: number
 }
@@ -662,6 +735,7 @@ export interface AppSettings {
   signatureEnabledByAccount?: Record<string, boolean>
   shortcuts?: Partial<Record<ShortcutActionId, string>>
   defaultReplyAll: boolean
+  defaultSendingAccountId?: string
   undoSendSeconds: number
   /** How often Gmail accounts are asked for new mail. IMAP accounts are told by the server instead. */
   gmailCheckSeconds: number
@@ -687,6 +761,13 @@ export interface AssistantCard {
   bucket: 'needs_you' | 'worth_a_look' | 'updates'
   badge: 'Urgent' | 'Reply' | 'Read' | 'Deadline' | 'Update'
   reason: string
+}
+
+export interface AssistantHistoryTurn {
+  question: string
+  answer: string
+  referencedThreadIds?: string[]
+  referencedEventIds?: string[]
 }
 
 export type AssistantProposedAction =
@@ -717,8 +798,58 @@ export type AssistantProposedAction =
       folderName: string
       preview: { threadId: string; from: string; subject: string }[]
     }
+  | {
+      id: string
+      type: 'create_calendar_event'
+      label: string
+      description: string
+      event: {
+        title: string
+        startAt: number
+        endAt: number
+        allDay: boolean
+        location?: string
+        description?: string
+        attendees?: string[]
+        accountId?: string
+      }
+    }
+  | {
+      id: string
+      type: 'find_free_slots'
+      label: string
+      description: string
+      durationMinutes: number
+      rangeStartAt: number
+      rangeEndAt: number
+      slots: { startAt: number; endAt: number; label: string }[]
+    }
+  | {
+      id: string
+      type: 'draft_reply'
+      label: string
+      description: string
+      threadId: string
+      accountId: string
+      to: string
+      subject: string
+      instruction: string
+      draftBody?: string
+      preview: { threadId: string; from: string; subject: string }[]
+    }
+
+export interface AIStreamEvent {
+  requestId: string
+  kind: 'assistant' | 'draft'
+  delta: string
+  accumulated: string
+  done?: boolean
+}
 
 export interface AssistantResponse {
+  ok: boolean
+  error?: string
+  retryable?: boolean
   summary: string
   counts: { needsYou: number; worthALook: number; updates: number }
   dateRange: string
@@ -726,10 +857,14 @@ export interface AssistantResponse {
   actions?: AssistantProposedAction[]
   followUps: string[]
   providerLabel: string
+  usedCloudFailover?: boolean
   unconfigured?: boolean
 }
 
 export interface ThreadAISummary {
+  ok?: boolean
+  error?: string
+  retryable?: boolean
   gist: string
   actionItems: string[]
   keyDates: string[]
@@ -755,6 +890,8 @@ export interface ImplicitCalendarEvent {
   location?: string
   confidence: number
   notes?: string
+  /** Calendar event ID once the user adds this implicit event to their calendar */
+  addedEventId?: string
 }
 
 export interface ThreadAIMeta {
@@ -922,7 +1059,7 @@ export interface ParsedSearchQuery {
   beforeDate?: number
   folder?: string
   isUnread?: boolean
-  pills: { label: string; key: string; value: string }[]
+  pills: { label: string; key: string; value: string; rawText?: string }[]
 }
 
 export interface SubscriptionGroup {
@@ -962,6 +1099,14 @@ export interface SendEmailPayload {
   scheduleAt?: number
 }
 
+export type CalendarRsvpStatus = 'accepted' | 'tentative' | 'declined'
+
+export interface CalendarRsvpResult {
+  ok: boolean
+  eventId?: string
+  error?: string
+}
+
 export interface CreateCalendarEventPayload {
   accountId: string
   calendarId?: string
@@ -972,6 +1117,7 @@ export interface CreateCalendarEventPayload {
   endAt: number
   allDay: boolean
   attendees?: string[]
+  sendUpdates?: 'all' | 'none'
 }
 
 export interface UpdateCalendarEventPayload {
@@ -983,6 +1129,7 @@ export interface UpdateCalendarEventPayload {
   endAt: number
   allDay: boolean
   attendees?: string[]
+  sendUpdates?: 'all' | 'none'
 }
 
 export interface OutlookCalendarInfo {

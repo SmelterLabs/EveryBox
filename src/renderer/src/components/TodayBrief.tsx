@@ -7,8 +7,13 @@ import { modKeyPrefix } from '../utils/platform'
 import { ContextMenu, type ContextMenuState } from './ContextMenu'
 import { AccountBadge } from './AccountIcon'
 import { EmptyAccountsWelcome } from './EmptyAccountsWelcome'
+import {
+  AgentCliStatusBanner,
+  isAgentCliWithoutBackground,
+  isRendererAIUnconfigured
+} from './AISetupCard'
 import type { WaitingOnYouItem } from '../../../shared/types'
-import { meetingLinkHost } from './calendar/eventUtils'
+import { meetingLinkHost, mergeDuplicateEvents, type RichCalendarEvent } from './calendar/eventUtils'
 
 export const TodayBrief: React.FC = () => {
   const {
@@ -48,14 +53,17 @@ export const TodayBrief: React.FC = () => {
     .toLocaleDateString('en-US', { weekday: 'long', day: 'numeric', month: 'long' })
     .toUpperCase()
 
-  // Tier 1 instant load + Tier 2 cached AI verification
+  const canRunWaitingAI =
+    !isRendererAIUnconfigured(settings?.ai) && !isAgentCliWithoutBackground(settings?.ai)
+
+  // Tier 1 instant load + Tier 2 cached AI verification (skipped when AI is off or CLI-only without background provider)
   useEffect(() => {
     let cancelled = false
     const filterIds = activeAccountIds.length > 0 ? activeAccountIds : undefined
     void (async () => {
       const fast = await window.glassmail.getWaitingOnYou(filterIds, false)
       if (!cancelled) setWaitingItems(fast)
-      if (fast.length > 0 && fast.some((x) => !x.aiVerified)) {
+      if (canRunWaitingAI && fast.length > 0 && fast.some((x) => !x.aiVerified)) {
         if (!cancelled) setAiCheckingWaiting(true)
         try {
           const verified = await window.glassmail.getWaitingOnYou(filterIds, true)
@@ -72,6 +80,7 @@ export const TodayBrief: React.FC = () => {
     activeAccountIds.join(','),
     threads.length,
     counts.inbox,
+    canRunWaitingAI,
     settings?.autopilot?.preDraftExcludedSenders?.length,
     settings?.autopilot?.waitingDismissedThreadIds?.length
   ])
@@ -193,6 +202,9 @@ export const TodayBrief: React.FC = () => {
           </button>
         </div>
 
+        {/* Agent CLI without background provider one-line status banner */}
+        <AgentCliStatusBanner ai={settings?.ai} className="mt-4" />
+
         {/* Recent Sign-In Codes */}
         {signInThreads.length > 0 && (
           <div className="mt-7">
@@ -224,15 +236,20 @@ export const TodayBrief: React.FC = () => {
 
         {/* Today's Combined Calendar Schedule */}
         {(() => {
-          const visibleTodayEvents =
+          const visibleRawEvents =
             pendingDeletedCalendarEventIds.length === 0
               ? todayEvents
               : todayEvents.filter((ev) => !pendingDeletedCalendarEventIds.includes(ev.id))
+          const accountPriority = new Map(accounts.map((a, idx) => [a.id, idx]))
+          const mergedTodayEvents = mergeDuplicateEvents(
+            visibleRawEvents as RichCalendarEvent[],
+            accountPriority
+          )
           return (
         <div className="mt-8">
           <div className="mb-2.5 flex items-center justify-between">
             <span className="text-[12px] font-medium" style={{ color: 'var(--text-muted)' }}>
-              Today & upcoming schedule ({visibleTodayEvents.length})
+              Today & upcoming schedule ({mergedTodayEvents.length})
             </span>
             <button
               onClick={() => setActiveView('calendar')}
@@ -242,13 +259,15 @@ export const TodayBrief: React.FC = () => {
               Open calendar
             </button>
           </div>
-          {visibleTodayEvents.length === 0 ? (
+          {mergedTodayEvents.length === 0 ? (
             <p className="text-[12.5px]" style={{ color: 'var(--text-muted)' }}>
               Your schedule is clear for the next 48 hours.
             </p>
           ) : (
             <div className="space-y-1.5">
-              {visibleTodayEvents.slice(0, 5).map((ev) => (
+              {mergedTodayEvents.slice(0, 5).map((item) => {
+                const ev = item.primary
+                return (
                 <div
                   key={ev.id}
                   onClick={() => openCalendarEvent(ev.id, ev.startAt)}
@@ -258,7 +277,23 @@ export const TodayBrief: React.FC = () => {
                   <div className="flex min-w-0 items-center gap-3">
                     <span className="h-7 w-1 shrink-0 rounded-full" style={{ background: ev.accountColor }} />
                     <div className="min-w-0">
-                      <div className="truncate text-[13px] font-medium">{ev.title}</div>
+                      <div className="flex items-center gap-1.5">
+                        <span className="truncate text-[13px] font-medium">{ev.title}</span>
+                        {item.occurrences.length > 1 && (
+                          <span
+                            className="inline-flex shrink-0 items-center gap-1"
+                            title={item.occurrences.map((o) => o.calendarName || o.email).join(' · ')}
+                          >
+                            {item.occurrences.map((occ) => (
+                              <span
+                                key={occ.eventId}
+                                className="h-1.5 w-1.5 rounded-full"
+                                style={{ background: occ.color }}
+                              />
+                            ))}
+                          </span>
+                        )}
+                      </div>
                       <div className="text-[11.5px] tabular-nums" style={{ color: 'var(--text-muted)' }}>
                         {(() => {
                           const start = new Date(ev.startAt)
@@ -270,7 +305,10 @@ export const TodayBrief: React.FC = () => {
                           } else if (start.toDateString() !== nowDate.toDateString()) {
                             dayPrefix = `${start.toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' })} · `
                           }
-                          return `${dayPrefix}${start.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })} – ${new Date(ev.endAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}${ev.location ? ` · ${ev.location}` : ''}`
+                          const timeRange = ev.allDay
+                            ? 'All day'
+                            : `${start.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })} – ${new Date(ev.endAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}`
+                          return `${dayPrefix}${timeRange}${ev.location ? ` · ${ev.location}` : ''}`
                         })()}
                       </div>
                     </div>
@@ -289,7 +327,8 @@ export const TodayBrief: React.FC = () => {
                     </button>
                   )}
                 </div>
-              ))}
+                )
+              })}
             </div>
           )}
         </div>

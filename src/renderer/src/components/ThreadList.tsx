@@ -160,10 +160,12 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
     selectAllAccounts,
     runSearch,
     clearSearch,
+    dismissSearchPill,
     setSearchIncludeTrash,
     setSearchScopeAccountId,
     openComposer,
     toggleCheckThread,
+    ctrlToggleCheckThread,
     checkThreadRange,
     setCheckedThreads,
     clearCheckedThreads,
@@ -177,6 +179,7 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
     requestSummarizeThread,
     requestDraftReply,
     createReminder,
+    cancelScheduledEmail,
     saveSettings,
     showToast,
     refreshAll
@@ -213,10 +216,12 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
       selectAllAccounts: s.selectAllAccounts,
       runSearch: s.runSearch,
       clearSearch: s.clearSearch,
+      dismissSearchPill: s.dismissSearchPill,
       setSearchIncludeTrash: s.setSearchIncludeTrash,
       setSearchScopeAccountId: s.setSearchScopeAccountId,
       openComposer: s.openComposer,
       toggleCheckThread: s.toggleCheckThread,
+      ctrlToggleCheckThread: s.ctrlToggleCheckThread,
       checkThreadRange: s.checkThreadRange,
       setCheckedThreads: s.setCheckedThreads,
       clearCheckedThreads: s.clearCheckedThreads,
@@ -230,6 +235,7 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
       requestSummarizeThread: s.requestSummarizeThread,
       requestDraftReply: s.requestDraftReply,
       createReminder: s.createReminder,
+      cancelScheduledEmail: s.cancelScheduledEmail,
       saveSettings: s.saveSettings,
       showToast: s.showToast,
       refreshAll: s.refreshAll
@@ -1276,10 +1282,19 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
             {parsedSearch.pills.map((p) => (
               <span
                 key={`${p.key}-${p.value}`}
-                className="rounded-md px-2 py-0.5 text-[11px] font-medium"
+                className="inline-flex items-center gap-1 rounded-md py-0.5 pl-2 pr-1 text-[11px] font-medium"
                 style={{ background: 'var(--accent-soft)', color: 'var(--accent-text)' }}
               >
-                {p.label}
+                <span>{p.label}</span>
+                <button
+                  type="button"
+                  onClick={() => void dismissSearchPill(p)}
+                  className="inline-flex h-3.5 w-3.5 items-center justify-center rounded transition hover:bg-black/15"
+                  title={`Search "${p.rawText || p.label}" as plain text`}
+                  aria-label={`Dismiss ${p.label} filter`}
+                >
+                  <X size={10} />
+                </button>
               </span>
             ))}
             {!parsedSearch.folder && (
@@ -1419,33 +1434,69 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
             </p>
           ) : (
             <div className="space-y-2">
-              {scheduledEmails.map((s) => (
-                <div
-                  key={s.id}
-                  className="rounded-xl border p-3"
-                  style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
-                >
-                  <div className="flex items-center justify-between">
-                    <span className="truncate text-[13px] font-semibold">{s.subject || '(No subject)'}</span>
-                    <button
-                      onClick={async () => {
-                        await window.glassmail.cancelScheduledEmail(s.id)
-                        await refreshAll()
-                      }}
-                      className="text-[11px] font-medium hover:underline"
-                      style={{ color: 'var(--danger)' }}
-                    >
-                      Cancel
-                    </button>
+              {scheduledEmails.map((s) => {
+                const isFailed = s.status === 'failed'
+                return (
+                  <div
+                    key={s.id}
+                    className="rounded-xl border p-3"
+                    style={{
+                      background: 'var(--bg-elevated)',
+                      borderColor: isFailed ? 'color-mix(in srgb, var(--danger) 45%, var(--border-subtle))' : 'var(--border-subtle)'
+                    }}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex min-w-0 items-center gap-2">
+                        <span className="truncate text-[13px] font-semibold">{s.subject || '(No subject)'}</span>
+                        {isFailed && (
+                          <span
+                            className="shrink-0 rounded-full px-2 py-0.5 text-[10px] font-semibold"
+                            style={{
+                              background: 'color-mix(in srgb, var(--danger) 15%, transparent)',
+                              color: 'var(--danger)'
+                            }}
+                          >
+                            Failed
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex shrink-0 items-center gap-2.5">
+                        {isFailed && (
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              await window.glassmail.retryScheduledEmail(s.id)
+                              await refreshAll()
+                            }}
+                            className="text-[11px] font-semibold hover:underline"
+                            style={{ color: 'var(--accent-text)' }}
+                          >
+                            Retry
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            await cancelScheduledEmail(s.id)
+                          }}
+                          className="text-[11px] font-medium hover:underline"
+                          style={{ color: 'var(--danger)' }}
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    </div>
+                    <div className="mt-1 truncate text-[12px]" style={{ color: 'var(--text-secondary)' }}>
+                      To: {s.to.join(', ')}
+                    </div>
+                    <div className="mt-1 text-[11px]" style={{ color: isFailed ? 'var(--danger)' : 'var(--accent-text)' }}>
+                      {isFailed
+                        ? s.error || 'Scheduled send failed'
+                        : `Sends ${new Date(s.sendAt).toLocaleString()}`}
+                    </div>
                   </div>
-                  <div className="mt-1 truncate text-[12px]" style={{ color: 'var(--text-secondary)' }}>
-                    To: {s.to.join(', ')}
-                  </div>
-                  <div className="mt-1 text-[11px]" style={{ color: 'var(--accent-text)' }}>
-                    Sends {new Date(s.sendAt).toLocaleString()}
-                  </div>
-                </div>
-              ))}
+                )
+              })}
             </div>
           )}
         </div>
@@ -1586,7 +1637,23 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
                         e.dataTransfer.setData('text/plain', t.subject || 'Conversation')
                         e.dataTransfer.effectAllowed = 'move'
                       }}
-                        onClick={async () => {
+                      onMouseDown={(e) => {
+                        if (e.shiftKey || e.ctrlKey || e.metaKey) e.preventDefault()
+                      }}
+                      onClick={async (e) => {
+                        if (e.shiftKey) {
+                          e.preventDefault()
+                          checkThreadRange(t.id, visibleThreadIds)
+                          return
+                        }
+                        if (e.ctrlKey || e.metaKey) {
+                          e.preventDefault()
+                          ctrlToggleCheckThread(t.id, visibleThreadIds)
+                          return
+                        }
+                        if (checkedThreadIds.length > 0) {
+                          clearCheckedThreads()
+                        }
                           if (activeMailbox === 'drafts') {
                             const detail = await window.glassmail.getThread(t.id)
                             const msg =

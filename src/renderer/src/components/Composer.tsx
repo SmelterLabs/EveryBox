@@ -21,7 +21,7 @@ import {
   Trash2,
   X
 } from 'lucide-react'
-import { registerComposerFlush, useAppStore } from '../store/useAppStore'
+import { registerComposerDirtyCheck, registerComposerFlush, useAppStore, type QuotedMessageContext } from '../store/useAppStore'
 import { EmailHtmlBody } from './EmailHtmlBody'
 import { sanitizeEmailHtml } from '../utils/sanitizeHtml'
 import {
@@ -36,7 +36,12 @@ import {
 import { AccountBadge } from './AccountIcon'
 import { formatQuotedReplyHtml, formatQuotedReplyText } from '../utils/replyHelper'
 import { modKeyPrefix } from '../utils/platform'
-import { formatComboForDisplay, getEffectiveShortcut, matchesCombo } from '../utils/shortcuts'
+import {
+  COMPOSER_SNIPPET_SHORTCUT,
+  formatComboForDisplay,
+  getEffectiveShortcut,
+  matchesCombo
+} from '../utils/shortcuts'
 import { displayFileName } from '../utils/displayText'
 import type { ComposerAttachment } from '../../../shared/types'
 
@@ -66,6 +71,8 @@ interface SavedDraftSnapshot {
   subject: string
   bodyHtml: string
   bodyText: string
+  attachments?: ComposerAttachment[]
+  quotedMessage?: QuotedMessageContext
   restoredQuotedHtml?: string
   savedAt: number
 }
@@ -148,22 +155,39 @@ function isValidEmailAddress(raw: string): boolean {
   return /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)
 }
 
-function loadAutosave(key: string): SavedDraftSnapshot | null {
+async function loadAutosave(key: string, accountId?: string): Promise<SavedDraftSnapshot | null> {
   try {
-    const raw = localStorage.getItem(AUTOSAVE_PREFIX + key)
-    if (!raw) return null
-    const parsed = JSON.parse(raw) as Partial<SavedDraftSnapshot>
-    if (typeof parsed.savedAt !== 'number') return null
+    const saved = await window.glassmail.getComposerAutosave?.(key, accountId || undefined)
+    if (!saved) return null
+    let quotedMessage: QuotedMessageContext | undefined
+    let restoredQuotedHtml = ''
+    if (saved.quotedMessageJson) {
+      try {
+        const parsed = JSON.parse(saved.quotedMessageJson) as
+          | QuotedMessageContext
+          | { quotedMessage?: QuotedMessageContext; restoredQuotedHtml?: string }
+        if (parsed && typeof parsed === 'object' && ('quotedMessage' in parsed || 'restoredQuotedHtml' in parsed)) {
+          quotedMessage = parsed.quotedMessage
+          restoredQuotedHtml = typeof parsed.restoredQuotedHtml === 'string' ? parsed.restoredQuotedHtml : ''
+        } else {
+          quotedMessage = parsed as QuotedMessageContext
+        }
+      } catch {
+        quotedMessage = undefined
+      }
+    }
     return {
-      accountId: parsed.accountId || '',
-      toChips: Array.isArray(parsed.toChips) ? parsed.toChips : [],
-      ccChips: Array.isArray(parsed.ccChips) ? parsed.ccChips : [],
-      bccChips: Array.isArray(parsed.bccChips) ? parsed.bccChips : [],
-      subject: parsed.subject || '',
-      bodyHtml: parsed.bodyHtml || '',
-      bodyText: parsed.bodyText || '',
-      restoredQuotedHtml: typeof parsed.restoredQuotedHtml === 'string' ? parsed.restoredQuotedHtml : '',
-      savedAt: parsed.savedAt
+      accountId: saved.accountId || '',
+      toChips: Array.isArray(saved.to) ? saved.to : [],
+      ccChips: Array.isArray(saved.cc) ? saved.cc : [],
+      bccChips: Array.isArray(saved.bcc) ? saved.bcc : [],
+      subject: saved.subject || '',
+      bodyHtml: saved.bodyHtml || '',
+      bodyText: saved.bodyText || '',
+      attachments: Array.isArray(saved.attachments) ? saved.attachments : [],
+      quotedMessage,
+      restoredQuotedHtml,
+      savedAt: saved.updatedAt
     }
   } catch {
     return null
@@ -171,19 +195,39 @@ function loadAutosave(key: string): SavedDraftSnapshot | null {
 }
 
 function persistAutosave(key: string, snap: SavedDraftSnapshot): void {
-  try {
-    localStorage.setItem(AUTOSAVE_PREFIX + key, JSON.stringify(snap))
-  } catch {
-    // ignore storage quota errors
-  }
+  if (!snap.accountId) return
+  void window.glassmail
+    .saveComposerAutosave?.({
+      draftKey: key,
+      accountId: snap.accountId,
+      to: snap.toChips,
+      cc: snap.ccChips,
+      bcc: snap.bccChips,
+      subject: snap.subject,
+      bodyHtml: snap.bodyHtml,
+      bodyText: snap.bodyText,
+      attachments: snap.attachments || [],
+      quotedMessageJson:
+        snap.restoredQuotedHtml
+          ? JSON.stringify({ quotedMessage: snap.quotedMessage, restoredQuotedHtml: snap.restoredQuotedHtml })
+          : snap.quotedMessage
+            ? JSON.stringify(snap.quotedMessage)
+            : undefined
+    })
+    .catch(() => {
+      // ignore persistence errors
+    })
 }
 
-function clearAutosave(key: string): void {
+function clearAutosave(key: string, accountId?: string): void {
   try {
     localStorage.removeItem(AUTOSAVE_PREFIX + key)
   } catch {
     // ignore
   }
+  void window.glassmail.deleteComposerAutosave?.(key, accountId).catch(() => {
+    // ignore
+  })
 }
 
 interface ContactSuggestionItem {
@@ -457,6 +501,36 @@ const RecipientChipInput: React.FC<RecipientChipInputProps> = ({
   )
 }
 
+function serializeDraftState(state: {
+  accountId: string
+  to: string[]
+  cc: string[]
+  bcc: string[]
+  subject: string
+  bodyHtml: string
+  bodyText: string
+  restoredQuotedHtml: string
+  attachments: ComposerAttachment[]
+}): string {
+  return JSON.stringify({
+    accountId: state.accountId,
+    to: state.to,
+    cc: state.cc,
+    bcc: state.bcc,
+    subject: state.subject,
+    bodyHtml: state.bodyHtml,
+    bodyText: state.bodyText,
+    restoredQuotedHtml: state.restoredQuotedHtml,
+    attachments: state.attachments.map((a) => ({
+      id: a.id,
+      filename: a.filename,
+      size: a.size,
+      localPath: a.localPath,
+      remoteAttachmentId: a.remoteAttachmentId
+    }))
+  })
+}
+
 export const Composer: React.FC = () => {
   const {
     composer,
@@ -493,6 +567,7 @@ export const Composer: React.FC = () => {
   // Live autosave status
   const [saveStatus, setSaveStatus] = useState<'idle' | 'saving' | 'saved' | 'restored'>('idle')
   const hydratedRef = useRef(false)
+  const initialDraftSignatureRef = useRef<string | null>(null)
   const autosaveTimerRef = useRef<number | null>(null)
   const skipAutosaveRestoreKeyRef = useRef<string | null>(null)
 
@@ -545,13 +620,16 @@ export const Composer: React.FC = () => {
     }
   }, [])
 
-  // Hydrate composer when opened (restoring unsaved autosave if present)
+  // Hydrate composer when opened (restoring unsaved SQLite autosave if present)
   useEffect(() => {
     if (!composer.open) {
       hydratedRef.current = false
+      initialDraftSignatureRef.current = null
       return
     }
     hydratedRef.current = false
+    initialDraftSignatureRef.current = null
+    let cancelled = false
 
     const skipAutosaveRestoreKey = skipAutosaveRestoreKeyRef.current
     skipAutosaveRestoreKeyRef.current = null
@@ -564,20 +642,12 @@ export const Composer: React.FC = () => {
         composer.draftRemoteId ||
         (composer.attachments && composer.attachments.length > 0)
     )
-    const saved = skipAutosaveRestore ? null : loadAutosave(autosaveKey)
-    const shouldRestoreAutosave = Boolean(
-      saved &&
-        !hasIncomingPayload &&
-        (saved.bodyText.trim() ||
-          saved.subject.trim() ||
-          (composer.mode === 'new' && saved.toChips.length > 0))
-    )
 
-    let initAccountId = composer.accountId || accounts[0]?.id || ''
-    let initTo = parseAddressList(composer.to)
-    let initCc = parseAddressList(composer.cc)
-    let initBcc = parseAddressList(composer.bcc)
-    let initSubject = composer.subject
+    const initAccountId = composer.accountId || accounts[0]?.id || ''
+    const initTo = parseAddressList(composer.to)
+    const initCc = parseAddressList(composer.cc)
+    const initBcc = parseAddressList(composer.bcc)
+    const initSubject = composer.subject
     let initHtml = ''
     let initRestoredQuote = ''
     if (composer.bodyHtml) {
@@ -590,57 +660,112 @@ export const Composer: React.FC = () => {
     }
     const initAttachments = composer.attachments || []
 
-    if (shouldRestoreAutosave && saved) {
-      if (saved.accountId && accounts.some((a) => a.id === saved.accountId)) {
-        initAccountId = saved.accountId
+    const applyHydration = (saved: SavedDraftSnapshot | null) => {
+      if (cancelled) return
+      const shouldRestoreAutosave = Boolean(
+        saved &&
+          !hasIncomingPayload &&
+          (saved.bodyText.trim() ||
+            saved.subject.trim() ||
+            (saved.attachments && saved.attachments.length > 0) ||
+            (composer.mode === 'new' && saved.toChips.length > 0))
+      )
+
+      let finalAccountId = initAccountId
+      let finalTo = initTo
+      let finalCc = initCc
+      let finalBcc = initBcc
+      let finalSubject = initSubject
+      let finalHtml = initHtml
+      let finalRestoredQuote = initRestoredQuote
+      let finalAttachments = initAttachments
+
+      if (shouldRestoreAutosave && saved) {
+        if (saved.accountId && accounts.some((a) => a.id === saved.accountId)) {
+          finalAccountId = saved.accountId
+        }
+        if (saved.toChips.length > 0 && finalTo.length === 0) finalTo = saved.toChips
+        if (saved.ccChips.length > 0 && finalCc.length === 0) finalCc = saved.ccChips
+        if (saved.bccChips.length > 0 && finalBcc.length === 0) finalBcc = saved.bccChips
+        if (saved.subject && !finalSubject) finalSubject = saved.subject
+        finalHtml = saved.bodyHtml ? splitDraftHtml(saved.bodyHtml).bodyHtml : plainTextToRichHtml(saved.bodyText)
+        finalRestoredQuote = composer.quotedMessage ? '' : saved.restoredQuotedHtml || finalRestoredQuote
+        if (saved.attachments && saved.attachments.length > 0 && finalAttachments.length === 0) {
+          finalAttachments = saved.attachments
+        }
+        setSaveStatus('restored')
+      } else {
+        setSaveStatus('idle')
       }
-      if (saved.toChips.length > 0 && initTo.length === 0) initTo = saved.toChips
-      if (saved.ccChips.length > 0 && initCc.length === 0) initCc = saved.ccChips
-      if (saved.bccChips.length > 0 && initBcc.length === 0) initBcc = saved.bccChips
-      if (saved.subject && !initSubject) initSubject = saved.subject
-      initHtml = saved.bodyHtml ? splitDraftHtml(saved.bodyHtml).bodyHtml : plainTextToRichHtml(saved.bodyText)
-      initRestoredQuote = composer.quotedMessage ? '' : saved.restoredQuotedHtml || initRestoredQuote
-      setSaveStatus('restored')
-    } else {
-      setSaveStatus('idle')
+
+      const finalAccount = accounts.find((a) => a.id === finalAccountId) || accounts[0]
+      const finalPlainText = extractPlainTextFromHtml(finalHtml)
+      initialDraftSignatureRef.current =
+        composer.draftThreadId || composer.draftRemoteId
+          ? serializeDraftState({
+              accountId: finalAccountId,
+              to: finalTo,
+              cc: finalCc,
+              bcc: finalBcc,
+              subject: finalSubject,
+              bodyHtml: finalHtml,
+              bodyText: finalPlainText,
+              restoredQuotedHtml: finalRestoredQuote,
+              attachments: finalAttachments
+            })
+          : null
+      setAccountId(finalAccountId)
+      setToChips(finalTo)
+      setToInput('')
+      setCcChips(finalCc)
+      setCcInput('')
+      setBccChips(finalBcc)
+      setBccInput('')
+      setShowCc(finalCc.length > 0)
+      setShowBcc(finalBcc.length > 0)
+      setSubject(finalSubject)
+      setBodyHtml(finalHtml)
+      setBodyText(finalPlainText)
+      setRestoredQuotedHtml(finalRestoredQuote)
+      setIncludeSignature(isAccountSignatureEnabled(finalAccount, settings))
+      setAttachments(finalAttachments)
+      setAiPrompt('')
+      setAiProviderLabel(null)
+      setShowAccountMenu(false)
+      setShowSnippets(false)
+      setShowSchedule(false)
+      setShowLinkPopover(false)
+      setShowQuotedPreview(true)
+      setIncludeQuotedInSend(true)
+
+      requestAnimationFrame(() => {
+        if (cancelled) return
+        if (editorRef.current) {
+          editorRef.current.innerHTML = finalHtml
+        }
+        hydratedRef.current = true
+        if (composer.mode === 'forward' || composer.mode === 'new' || finalTo.length === 0) {
+          toInputRef.current?.focus()
+        } else if (composer.mode === 'reply' || composer.mode === 'replyAll') {
+          editorRef.current?.focus()
+        }
+      })
     }
 
-    const initAccount = accounts.find((a) => a.id === initAccountId) || accounts[0]
-    setAccountId(initAccountId)
-    setToChips(initTo)
-    setToInput('')
-    setCcChips(initCc)
-    setCcInput('')
-    setBccChips(initBcc)
-    setBccInput('')
-    setShowCc(initCc.length > 0)
-    setShowBcc(initBcc.length > 0)
-    setSubject(initSubject)
-    setBodyHtml(initHtml)
-    setBodyText(extractPlainTextFromHtml(initHtml))
-    setRestoredQuotedHtml(initRestoredQuote)
-    setIncludeSignature(isAccountSignatureEnabled(initAccount, settings))
-    setAttachments(initAttachments)
-    setAiPrompt('')
-    setAiProviderLabel(null)
-    setShowAccountMenu(false)
-    setShowSnippets(false)
-    setShowSchedule(false)
-    setShowLinkPopover(false)
-    setShowQuotedPreview(true)
-    setIncludeQuotedInSend(true)
+    if (skipAutosaveRestore || hasIncomingPayload) {
+      applyHydration(null)
+    } else {
+      applyHydration(null)
+      void loadAutosave(autosaveKey).then((saved) => {
+        if (saved && !cancelled) {
+          applyHydration(saved)
+        }
+      })
+    }
 
-    requestAnimationFrame(() => {
-      if (editorRef.current) {
-        editorRef.current.innerHTML = initHtml
-      }
-      hydratedRef.current = true
-      if (composer.mode === 'forward' || composer.mode === 'new' || initTo.length === 0) {
-        toInputRef.current?.focus()
-      } else if (composer.mode === 'reply' || composer.mode === 'replyAll') {
-        editorRef.current?.focus()
-      }
-    })
+    return () => {
+      cancelled = true
+    }
   }, [
     composer.open,
     composer.sessionId,
@@ -658,11 +783,27 @@ export const Composer: React.FC = () => {
   ])
 
   const hasQuoted = Boolean(composer.quotedMessage || restoredQuotedHtml)
-  const isDirty = Boolean(
-    bodyText.trim() ||
-      attachments.length > 0 ||
-      (composer.mode === 'new' && (subject.trim() || toChips.length > 0 || toInput.trim()))
-  )
+  const isExistingDraft = Boolean(composer.draftThreadId || composer.draftRemoteId)
+  const currentDraftSignature = isExistingDraft
+    ? serializeDraftState({
+        accountId,
+        to: mergeRecipients(toChips, toInput),
+        cc: mergeRecipients(ccChips, ccInput),
+        bcc: mergeRecipients(bccChips, bccInput),
+        subject,
+        bodyHtml,
+        bodyText,
+        restoredQuotedHtml,
+        attachments
+      })
+    : null
+  const isDirty = isExistingDraft
+    ? initialDraftSignatureRef.current !== null && currentDraftSignature !== initialDraftSignatureRef.current
+    : Boolean(
+        bodyText.trim() ||
+          attachments.length > 0 ||
+          (composer.mode === 'new' && (subject.trim() || toChips.length > 0 || toInput.trim()))
+      )
 
   // Continuous debounced autosave (never loses typed text until explicitly deleted or sent)
   useEffect(() => {
@@ -676,13 +817,15 @@ export const Composer: React.FC = () => {
     setSaveStatus('saving')
     autosaveTimerRef.current = window.setTimeout(() => {
       persistAutosave(autosaveKey, {
-        accountId,
+        accountId: accountId || accounts[0]?.id || '',
         toChips: mergeRecipients(toChips, toInput),
         ccChips: mergeRecipients(ccChips, ccInput),
         bccChips: mergeRecipients(bccChips, bccInput),
         subject,
         bodyHtml,
         bodyText,
+        attachments,
+        quotedMessage: composer.quotedMessage,
         restoredQuotedHtml,
         savedAt: Date.now()
       })
@@ -701,6 +844,7 @@ export const Composer: React.FC = () => {
     isDirty,
     autosaveKey,
     accountId,
+    accounts,
     toChips,
     toInput,
     ccChips,
@@ -710,6 +854,8 @@ export const Composer: React.FC = () => {
     subject,
     bodyHtml,
     bodyText,
+    attachments,
+    composer.quotedMessage,
     restoredQuotedHtml
   ])
 
@@ -821,6 +967,8 @@ export const Composer: React.FC = () => {
   })
 
   // Flush current dirty draft to Drafts folder when switching away from a minimized draft
+  const isDirtyRef = useRef(false)
+  isDirtyRef.current = isDirty
   const flushDraftRef = useRef<() => { saved: boolean }>(() => ({ saved: false }))
   flushDraftRef.current = () => {
     skipAutosaveRestoreKeyRef.current = autosaveKey
@@ -832,7 +980,7 @@ export const Composer: React.FC = () => {
     const mergedTo = mergeRecipients(toChips, toInput)
     const mergedCc = mergeRecipients(ccChips, ccInput)
     const mergedBcc = mergeRecipients(bccChips, bccInput)
-    clearAutosave(autosaveKey)
+    const flushedAutosaveKey = autosaveKey
     void window.glassmail
       .saveDraft({
         accountId: activeAccount?.id || accountId,
@@ -844,10 +992,15 @@ export const Composer: React.FC = () => {
         bodyText: buildPlainText(),
         replyToMessageId: composer.replyToMessageId,
         threadId: composer.replyToThreadId,
+        draftThreadId: composer.draftThreadId,
+        draftRemoteId: composer.draftRemoteId,
         attachments
       })
       .then((res) => {
-        if (res.ok) void refreshAll()
+        if (res.ok) {
+          clearAutosave(flushedAutosaveKey)
+          void refreshAll()
+        }
       })
     return { saved: true }
   }
@@ -855,10 +1008,15 @@ export const Composer: React.FC = () => {
   useEffect(() => {
     if (!composer.open) {
       registerComposerFlush(null)
+      registerComposerDirtyCheck(null)
       return
     }
     registerComposerFlush(() => flushDraftRef.current())
-    return () => registerComposerFlush(null)
+    registerComposerDirtyCheck(() => isDirtyRef.current)
+    return () => {
+      registerComposerFlush(null)
+      registerComposerDirtyCheck(null)
+    }
   }, [composer.open])
 
   const handleMinimize = () => {
@@ -890,6 +1048,8 @@ export const Composer: React.FC = () => {
       subject,
       bodyHtml,
       bodyText,
+      attachments,
+      quotedMessage: composer.quotedMessage,
       restoredQuotedHtml,
       savedAt: Date.now()
     }
@@ -909,6 +1069,8 @@ export const Composer: React.FC = () => {
         bodyText: buildPlainText(),
         replyToMessageId: composer.replyToMessageId,
         threadId: composer.replyToThreadId,
+        draftThreadId: composer.draftThreadId,
+        draftRemoteId: composer.draftRemoteId,
         attachments
       })
       .then((res) => {
@@ -1016,9 +1178,8 @@ export const Composer: React.FC = () => {
     }
     const draftRestore = makeDraftRestore()
     const secs = settings?.undoSendSeconds ?? 5
-    clearAutosave(autosaveKey)
     closeComposer()
-    queueSendWithUndo(payload, draftRestore, secs)
+    queueSendWithUndo(payload, draftRestore, secs, autosaveKey)
   }
 
   const sendShortcut = getEffectiveShortcut('send', settings?.shortcuts)
@@ -1031,7 +1192,7 @@ export const Composer: React.FC = () => {
   useEffect(() => {
     if (!composer.open || isMinimized) return
     const onKey = (e: KeyboardEvent) => {
-      if (e.altKey && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+      if (matchesCombo(e, COMPOSER_SNIPPET_SHORTCUT)) {
         e.preventDefault()
         setShowSnippets((v) => !v)
         return
@@ -1042,6 +1203,8 @@ export const Composer: React.FC = () => {
         return
       }
       if (e.key === 'Escape') {
+        e.preventDefault()
+        e.stopPropagation()
         if (showAccountMenu || showSnippets || showSchedule || showLinkPopover) {
           setShowAccountMenu(false)
           setShowSnippets(false)
@@ -1078,6 +1241,8 @@ export const Composer: React.FC = () => {
       subject,
       bodyHtml,
       bodyText,
+      attachments,
+      quotedMessage: composer.quotedMessage,
       restoredQuotedHtml,
       savedAt: Date.now()
     })
@@ -1091,6 +1256,8 @@ export const Composer: React.FC = () => {
       bodyText: buildPlainText(),
       replyToMessageId: composer.replyToMessageId,
       threadId: composer.replyToThreadId,
+      draftThreadId: composer.draftThreadId,
+      draftRemoteId: composer.draftRemoteId,
       attachments
     })
     if (res.ok) {
@@ -2193,7 +2360,7 @@ export const Composer: React.FC = () => {
                 background: showSnippets ? 'var(--bg-hover)' : 'transparent',
                 color: 'var(--text-secondary)'
               }}
-              title="Insert Snippet (Alt+Ctrl+S)"
+              title={`Insert Snippet (${formatComboForDisplay(COMPOSER_SNIPPET_SHORTCUT)})`}
             >
               <BookOpen size={13} />
               <span>Snippets</span>

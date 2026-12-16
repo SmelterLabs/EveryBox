@@ -1,4 +1,6 @@
-import type { CalendarEvent } from '../../../../shared/types'
+import type { Account, CalendarEvent } from '../../../../shared/types'
+
+export type RsvpResponse = 'accepted' | 'tentative' | 'declined'
 
 export interface EventOrganizer {
   name?: string
@@ -27,6 +29,7 @@ export type RichCalendarEvent = Omit<CalendarEvent, 'attendees'> & {
   descriptionHtml?: string
   conferenceName?: string
   recurrence?: string
+  timeZone?: string
 }
 
 export interface EventOccurrence {
@@ -145,6 +148,9 @@ export function computeEventBounds(input: {
   const endHm = parseHm(input.endTime)
   if (!startHm || !endHm) return { error: 'Enter valid start and end times.' }
 
+  const endDay = parseLocalYmd(input.endDateStr || input.dateStr)
+  if (!endDay) return { error: 'Enter a valid end date.' }
+
   const startAt = new Date(
     startDay.getFullYear(),
     startDay.getMonth(),
@@ -155,9 +161,9 @@ export function computeEventBounds(input: {
     0
   ).getTime()
   const endAt = new Date(
-    startDay.getFullYear(),
-    startDay.getMonth(),
-    startDay.getDate(),
+    endDay.getFullYear(),
+    endDay.getMonth(),
+    endDay.getDate(),
     endHm[0],
     endHm[1],
     0,
@@ -204,7 +210,9 @@ export function formatEventSchedule(ev: CalendarEvent): {
     day: 'numeric',
     year: 'numeric'
   })
-  const timeLabel = `${formatTimeShort(ev.startAt)} – ${formatTimeShort(ev.endAt)}`
+  const timeLabel = isSameDay(start, end)
+    ? `${formatTimeShort(ev.startAt)} – ${formatTimeShort(ev.endAt)}`
+    : `${formatTimeShort(ev.startAt)} – ${end.toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' })}, ${formatTimeShort(ev.endAt)}`
   const durationLabel = formatDuration(ev.startAt, ev.endAt)
   return { dateLabel, timeLabel, durationLabel }
 }
@@ -456,6 +464,20 @@ export function formatAgendaPlainText(raw: string): string {
     .trim()
 }
 
+const MERGE_TITLE_PREFIX_RE =
+  /^(?:(?:fw|fwd|re|accepted|tentative|declined|canceled|cancelled|updated|invitation)\s*:\s*)+/i
+
+const MERGE_TIME_SKEW_MS = 5 * 60_000
+
+export function normalizeEventTitleForMerge(title: string): string {
+  return title
+    .trim()
+    .replace(MERGE_TITLE_PREFIX_RE, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase()
+}
+
 export function mergeDuplicateEvents(
   list: RichCalendarEvent[],
   accountPriority: Map<string, number>
@@ -463,10 +485,54 @@ export function mergeDuplicateEvents(
   const rankOf = (accountId: string) =>
     accountPriority.has(accountId) ? accountPriority.get(accountId)! : Number.MAX_SAFE_INTEGER
 
-  const map = new Map<string, MergedCalendarEvent>()
+  const buckets = new Map<string, MergedCalendarEvent[]>()
+  const result: MergedCalendarEvent[] = []
+
+  const richness = (e: RichCalendarEvent) =>
+    (e.readOnly ? 0 : 4) +
+    (e.meetingUrl ? 2 : 0) +
+    (e.descriptionHtml || e.description ? 1 : 0) +
+    ((e.attachments?.length || 0) > 0 ? 1 : 0)
+
+  const pickCleanerTitle = (winnerTitle: string, loserTitle: string): string => {
+    const winnerHasPrefix = MERGE_TITLE_PREFIX_RE.test(winnerTitle.trim())
+    const loserHasPrefix = MERGE_TITLE_PREFIX_RE.test(loserTitle.trim())
+    if (winnerHasPrefix && !loserHasPrefix && loserTitle.trim()) {
+      return loserTitle
+    }
+    return winnerTitle
+  }
+
+  const mergeFields = (winner: RichCalendarEvent, loser: RichCalendarEvent): RichCalendarEvent => ({
+    ...winner,
+    title: pickCleanerTitle(winner.title, loser.title),
+    meetingUrl: winner.meetingUrl || loser.meetingUrl,
+    description: winner.description || loser.description,
+    descriptionHtml: winner.descriptionHtml || loser.descriptionHtml,
+    location: winner.location || loser.location,
+    organizer: winner.organizer || loser.organizer,
+    organizerName: winner.organizerName || loser.organizerName,
+    organizerEmail: winner.organizerEmail || loser.organizerEmail,
+    htmlLink: winner.htmlLink || loser.htmlLink,
+    recurrence: winner.recurrence || loser.recurrence,
+    timeZone: winner.timeZone || loser.timeZone,
+    attendees: winner.attendees.length >= loser.attendees.length ? winner.attendees : loser.attendees,
+    attachments:
+      (winner.attachments?.length || 0) >= (loser.attachments?.length || 0)
+        ? winner.attachments
+        : loser.attachments
+  })
+
   for (const ev of list) {
-    const key = `${ev.title.trim().toLowerCase()}|${ev.startAt}|${ev.endAt}|${ev.allDay ? '1' : '0'}`
-    const existing = map.get(key)
+    const normTitle = normalizeEventTitleForMerge(ev.title)
+    const bucketKey = `${normTitle}|${ev.allDay ? '1' : '0'}`
+    const candidates = buckets.get(bucketKey)
+    const existing = candidates?.find(
+      (entry) =>
+        Math.abs(entry.primary.startAt - ev.startAt) <= MERGE_TIME_SKEW_MS &&
+        Math.abs(entry.primary.endAt - ev.endAt) <= MERGE_TIME_SKEW_MS
+    )
+
     const occ: EventOccurrence = {
       eventId: ev.id,
       accountId: ev.accountId,
@@ -476,33 +542,18 @@ export function mergeDuplicateEvents(
       icon: ev.accountIcon,
       readOnly: ev.readOnly
     }
+
     if (!existing) {
-      map.set(key, { primary: ev, occurrences: [occ] })
+      const entry: MergedCalendarEvent = { primary: ev, occurrences: [occ] }
+      if (candidates) {
+        candidates.push(entry)
+      } else {
+        buckets.set(bucketKey, [entry])
+      }
+      result.push(entry)
     } else {
       const curRank = rankOf(existing.primary.accountId)
       const newRank = rankOf(ev.accountId)
-      const richness = (e: RichCalendarEvent) =>
-        (e.readOnly ? 0 : 4) +
-        (e.meetingUrl ? 2 : 0) +
-        (e.descriptionHtml || e.description ? 1 : 0) +
-        ((e.attachments?.length || 0) > 0 ? 1 : 0)
-
-      const mergeFields = (winner: RichCalendarEvent, loser: RichCalendarEvent): RichCalendarEvent => ({
-        ...winner,
-        meetingUrl: winner.meetingUrl || loser.meetingUrl,
-        description: winner.description || loser.description,
-        descriptionHtml: winner.descriptionHtml || loser.descriptionHtml,
-        location: winner.location || loser.location,
-        organizer: winner.organizer || loser.organizer,
-        organizerName: winner.organizerName || loser.organizerName,
-        organizerEmail: winner.organizerEmail || loser.organizerEmail,
-        htmlLink: winner.htmlLink || loser.htmlLink,
-        attendees: winner.attendees.length >= loser.attendees.length ? winner.attendees : loser.attendees,
-        attachments:
-          (winner.attachments?.length || 0) >= (loser.attachments?.length || 0)
-            ? winner.attachments
-            : loser.attachments
-      })
 
       if (newRank < curRank || (newRank === curRank && richness(ev) > richness(existing.primary))) {
         existing.primary = mergeFields(ev, existing.primary)
@@ -516,10 +567,245 @@ export function mergeDuplicateEvents(
     }
   }
 
-  for (const entry of map.values()) {
+  for (const entry of result) {
     entry.occurrences.sort((a, b) => rankOf(a.accountId) - rankOf(b.accountId))
   }
-  return Array.from(map.values())
+  return result
+}
+
+export function findConflictingEvents(
+  target: {
+    startAt: number
+    endAt: number
+    allDay?: boolean
+    excludeEventIds?: string[]
+  },
+  candidates: MergedCalendarEvent[]
+): MergedCalendarEvent[] {
+  if (target.allDay || !Number.isFinite(target.startAt) || !Number.isFinite(target.endAt) || target.endAt <= target.startAt) {
+    return []
+  }
+  const excluded = new Set(target.excludeEventIds || [])
+  return candidates
+    .filter((item) => {
+      const ev = item.primary
+      if (ev.allDay || ev.status === 'cancelled') return false
+      if (excluded.has(ev.id) || item.occurrences.some((o) => excluded.has(o.eventId))) {
+        return false
+      }
+      return ev.startAt < target.endAt && ev.endAt > target.startAt
+    })
+    .sort((a, b) => a.primary.startAt - b.primary.startAt)
+}
+
+export interface DayConflictSummary {
+  conflictingEventIds: Set<string>
+  crossAccountEventIds: Set<string>
+  conflictPairCount: number
+  crossAccountPairCount: number
+  conflictsByEventId: Map<string, MergedCalendarEvent[]>
+}
+
+export function detectDayConflicts(timedEvents: MergedCalendarEvent[]): DayConflictSummary {
+  const conflictingEventIds = new Set<string>()
+  const crossAccountEventIds = new Set<string>()
+  const conflictsByEventId = new Map<string, MergedCalendarEvent[]>()
+  let conflictPairCount = 0
+  let crossAccountPairCount = 0
+
+  const active = timedEvents.filter((item) => !item.primary.allDay && item.primary.status !== 'cancelled')
+
+  const isCrossAccountPair = (a: MergedCalendarEvent, b: MergedCalendarEvent): boolean => {
+    const accountsA = new Set(a.occurrences.length > 0 ? a.occurrences.map((o) => o.accountId) : [a.primary.accountId])
+    const accountsB = new Set(b.occurrences.length > 0 ? b.occurrences.map((o) => o.accountId) : [b.primary.accountId])
+    if (accountsA.size === 1 && accountsB.size === 1) {
+      return a.primary.accountId !== b.primary.accountId
+    }
+    for (const id of accountsA) {
+      if (!accountsB.has(id)) return true
+    }
+    for (const id of accountsB) {
+      if (!accountsA.has(id)) return true
+    }
+    return false
+  }
+
+  for (let i = 0; i < active.length; i += 1) {
+    const a = active[i]
+    for (let j = i + 1; j < active.length; j += 1) {
+      const b = active[j]
+      if (a.primary.startAt < b.primary.endAt && b.primary.startAt < a.primary.endAt) {
+        conflictPairCount += 1
+        conflictingEventIds.add(a.primary.id)
+        conflictingEventIds.add(b.primary.id)
+
+        const listA = conflictsByEventId.get(a.primary.id)
+        if (listA) listA.push(b)
+        else conflictsByEventId.set(a.primary.id, [b])
+
+        const listB = conflictsByEventId.get(b.primary.id)
+        if (listB) listB.push(a)
+        else conflictsByEventId.set(b.primary.id, [a])
+
+        if (isCrossAccountPair(a, b)) {
+          crossAccountPairCount += 1
+          crossAccountEventIds.add(a.primary.id)
+          crossAccountEventIds.add(b.primary.id)
+        }
+      }
+    }
+  }
+
+  return {
+    conflictingEventIds,
+    crossAccountEventIds,
+    conflictPairCount,
+    crossAccountPairCount,
+    conflictsByEventId
+  }
+}
+
+export interface UserRsvpInfo {
+  isInvited: boolean
+  canRespond: boolean
+  currentStatus?: 'accepted' | 'tentative' | 'declined' | 'needsAction'
+  userEmail?: string
+}
+
+export function getUserRsvpInfo(item: MergedCalendarEvent): UserRsvpInfo {
+  const ev = item.primary
+  const userEmails = new Set<string>()
+  if (ev.accountEmail) userEmails.add(ev.accountEmail.trim().toLowerCase())
+  for (const occ of item.occurrences) {
+    if (occ.email) userEmails.add(occ.email.trim().toLowerCase())
+  }
+
+  const organizerInfo = getOrganizerInfo(ev)
+  const organizerEmail = organizerInfo?.email?.trim().toLowerCase()
+  const organizerAttendee = ev.attendees.find((a) => a.organizer)
+  const effectiveOrganizerEmail = organizerEmail || organizerAttendee?.email?.trim().toLowerCase()
+
+  const userAttendee = ev.attendees.find(
+    (a) => a.email && userEmails.has(a.email.trim().toLowerCase()) && !a.organizer
+  )
+
+  const userIsOrganizer =
+    Boolean(effectiveOrganizerEmail && userEmails.has(effectiveOrganizerEmail)) ||
+    ev.attendees.some((a) => a.organizer && a.email && userEmails.has(a.email.trim().toLowerCase()))
+
+  const normalizeStatus = (
+    status?: string
+  ): 'accepted' | 'tentative' | 'declined' | 'needsAction' | undefined => {
+    if (!status) return undefined
+    const s = status.toLowerCase()
+    if (s === 'accepted') return 'accepted'
+    if (s === 'tentative') return 'tentative'
+    if (s === 'declined') return 'declined'
+    if (s === 'needsaction' || s === 'needs-action') return 'needsAction'
+    return undefined
+  }
+
+  if (userAttendee) {
+    const isSelfOrganized =
+      Boolean(effectiveOrganizerEmail) &&
+      userAttendee.email.trim().toLowerCase() === effectiveOrganizerEmail
+    if (!isSelfOrganized) {
+      return {
+        isInvited: true,
+        canRespond: ev.source !== 'ics',
+        currentStatus: normalizeStatus(userAttendee.status),
+        userEmail: userAttendee.email
+      }
+    }
+  }
+
+  if (effectiveOrganizerEmail && !userIsOrganizer) {
+    return {
+      isInvited: true,
+      canRespond: ev.source !== 'ics',
+      currentStatus: ev.status === 'tentative' ? 'tentative' : undefined,
+      userEmail: ev.accountEmail
+    }
+  }
+
+  return { isInvited: false, canRespond: false }
+}
+
+export function isClassicOutlookEvent(
+  ev: Pick<RichCalendarEvent, 'calendarId' | 'source' | 'accountId'>,
+  accounts?: Pick<Account, 'id' | 'provider'>[]
+): boolean {
+  if (ev.calendarId.startsWith('outlook:') || ev.source === 'microsoft') return true
+  if (accounts && accounts.some((a) => a.id === ev.accountId && a.provider === 'outlook-local')) {
+    return true
+  }
+  return false
+}
+
+export const RECURRENCE_OPTIONS: { value: string; label: string }[] = [
+  { value: '', label: 'Does not repeat' },
+  { value: 'FREQ=DAILY', label: 'Daily' },
+  { value: 'FREQ=WEEKLY', label: 'Weekly' },
+  { value: 'FREQ=MONTHLY', label: 'Monthly' }
+]
+
+export function normalizeRecurrenceRule(raw?: string): string {
+  if (!raw) return ''
+  const cleaned = raw.trim().replace(/^RRULE:/i, '').toUpperCase()
+  if (!cleaned) return ''
+  if (cleaned === 'FREQ=DAILY' || cleaned === 'FREQ=WEEKLY' || cleaned === 'FREQ=MONTHLY') {
+    return cleaned
+  }
+  if (cleaned.startsWith('FREQ=DAILY')) return 'FREQ=DAILY'
+  if (cleaned.startsWith('FREQ=WEEKLY')) return 'FREQ=WEEKLY'
+  if (cleaned.startsWith('FREQ=MONTHLY')) return 'FREQ=MONTHLY'
+  return cleaned
+}
+
+const DEFAULT_TIMEZONES = [
+  'UTC',
+  'America/New_York',
+  'America/Chicago',
+  'America/Denver',
+  'America/Los_Angeles',
+  'America/Anchorage',
+  'Pacific/Honolulu',
+  'America/Toronto',
+  'America/Sao_Paulo',
+  'Europe/London',
+  'Europe/Paris',
+  'Europe/Berlin',
+  'Europe/Stockholm',
+  'Asia/Dubai',
+  'Asia/Kolkata',
+  'Asia/Singapore',
+  'Asia/Tokyo',
+  'Australia/Sydney',
+  'Pacific/Auckland'
+]
+
+export function getLocalTimeZone(): string {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'
+  } catch {
+    return 'UTC'
+  }
+}
+
+export function getTimeZoneOptions(currentTz?: string): string[] {
+  const local = getLocalTimeZone()
+  const out: string[] = []
+  const seen = new Set<string>()
+  const add = (tz?: string) => {
+    const trimmed = tz?.trim()
+    if (!trimmed || seen.has(trimmed)) return
+    seen.add(trimmed)
+    out.push(trimmed)
+  }
+  add(currentTz)
+  add(local)
+  for (const tz of DEFAULT_TIMEZONES) add(tz)
+  return out
 }
 
 /**
@@ -530,7 +816,7 @@ export function layoutDayTimedEvents(
   dayStartMs: number,
   hourHeightPx: number
 ): PositionedEvent[] {
-  const dayEndMs = dayStartMs + 86_400_000
+  const dayEndMs = addDays(startOfDay(new Date(dayStartMs)), 1).getTime()
   const sorted = [...items].sort((a, b) => {
     if (a.primary.startAt !== b.primary.startAt) return a.primary.startAt - b.primary.startAt
     const durA = a.primary.endAt - a.primary.startAt

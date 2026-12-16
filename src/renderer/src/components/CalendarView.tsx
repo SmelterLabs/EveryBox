@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertCircle,
+  AlertTriangle,
   Calendar as CalendarIcon,
   Check,
   ChevronLeft,
@@ -32,17 +33,21 @@ import {
 } from './calendar/EventEditorModal'
 import {
   addDays,
+  detectDayConflicts,
   extractMeetingUrl,
   formatAgendaPlainText,
   formatLocalDateInput,
   formatLocalTimeInput,
   formatTimeShort,
+  isClassicOutlookEvent,
   isSameDay,
   layoutDayTimedEvents,
   mergeDuplicateEvents,
+  normalizeRecurrenceRule,
   startOfDay,
   type MergedCalendarEvent,
-  type RichCalendarEvent
+  type RichCalendarEvent,
+  type RsvpResponse
 } from './calendar/eventUtils'
 import type { CalendarEvent, CalendarSyncError, OutlookCalendarInfo } from '../../../shared/types'
 
@@ -101,6 +106,7 @@ export const CalendarView: React.FC = () => {
   const [isResizingPane, setIsResizingPane] = useState(false)
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null)
   const [mergeDuplicates, setMergeDuplicates] = useState(true)
+  const [rsvpPending, setRsvpPending] = useState<RsvpResponse | null>(null)
   const [now, setNow] = useState(() => new Date())
 
   // Modals
@@ -280,17 +286,17 @@ export const CalendarView: React.FC = () => {
   }, [])
 
   const buildValuesFromEvent = useCallback(
-    (item: MergedCalendarEvent): EventEditorInitialValues => {
+    (item: MergedCalendarEvent, overrideAccountId?: string): EventEditorInitialValues => {
       const ev = item.primary
       const s = new Date(ev.startAt)
       const en = new Date(ev.endAt)
       const startDateStr = formatLocalDateInput(s)
       const endDateStr = ev.allDay
         ? formatLocalDateInput(new Date(Math.max(ev.startAt, ev.endAt - 60_000)))
-        : startDateStr
+        : formatLocalDateInput(en)
       return {
         title: ev.title,
-        accountId: ev.accountId || defaultAccountId,
+        accountId: overrideAccountId || ev.accountId || defaultAccountId,
         allDay: Boolean(ev.allDay),
         dateStr: startDateStr,
         endDateStr,
@@ -301,7 +307,9 @@ export const CalendarView: React.FC = () => {
         description:
           ev.descriptionHtml || ev.description
             ? formatAgendaPlainText(ev.descriptionHtml || ev.description || '')
-            : ''
+            : '',
+        recurrence: normalizeRecurrenceRule(ev.recurrence),
+        timeZone: ev.timeZone
       }
     },
     [defaultAccountId]
@@ -309,7 +317,6 @@ export const CalendarView: React.FC = () => {
 
   const openEditEvent = useCallback(
     (item: MergedCalendarEvent) => {
-      if (item.primary.readOnly) return
       setDetailModalOpen(false)
       setEditorState({
         mode: 'edit',
@@ -323,13 +330,19 @@ export const CalendarView: React.FC = () => {
   const openDuplicateEvent = useCallback(
     (item: MergedCalendarEvent) => {
       setDetailModalOpen(false)
+      const needsEditableAccount =
+        item.primary.readOnly || isClassicOutlookEvent(item.primary, accounts)
+      const editableAccount = needsEditableAccount
+        ? accounts.find((a) => a.provider !== 'outlook-local' && a.isEnabled) ||
+          accounts.find((a) => a.provider !== 'outlook-local')
+        : undefined
       setEditorState({
         mode: 'create',
-        initialValues: buildValuesFromEvent(item),
+        initialValues: buildValuesFromEvent(item, editableAccount?.id),
         editingItem: null
       })
     },
-    [buildValuesFromEvent]
+    [accounts, buildValuesFromEvent]
   )
 
   const scheduleEventDeletion = useCallback(
@@ -581,7 +594,7 @@ export const CalendarView: React.FC = () => {
       })
     }
 
-    if (!ev.readOnly) {
+    if (!ev.readOnly && !isClassicOutlookEvent(ev, accounts)) {
       items.push(
         { type: 'separator' },
         {
@@ -645,30 +658,65 @@ export const CalendarView: React.FC = () => {
   const handleSaveEditor = useCallback(
     async (data: EventEditorSubmitData): Promise<{ ok: boolean; error?: string }> => {
       if (!editorState) return { ok: false, error: 'Editor closed.' }
+      const extraFields = {
+        sendUpdates: data.sendUpdates,
+        recurrence: data.recurrence,
+        timeZone: data.timeZone
+      }
+
       if (editorState.mode === 'edit' && editorState.editingItem) {
-        const res = await window.glassmail.updateCalendarEvent({
-          eventId: editorState.editingItem.primary.id,
-          title: data.title,
-          location: data.location,
-          description: data.description,
-          startAt: data.startAt,
-          endAt: data.endAt,
-          allDay: data.allDay,
-          attendees: data.attendees
-        })
-        if (res.ok) {
-          setEditorState(null)
+        const targetIds =
+          data.targetEventIds && data.targetEventIds.length > 0
+            ? data.targetEventIds
+            : [editorState.editingItem.primary.id]
+
+        let updatedCount = 0
+        const errors: string[] = []
+        for (const eventId of targetIds) {
+          const payload = {
+            eventId,
+            title: data.title,
+            location: data.location,
+            description: data.description,
+            startAt: data.startAt,
+            endAt: data.endAt,
+            allDay: data.allDay,
+            attendees: data.attendees,
+            ...extraFields
+          }
+          const res = await window.glassmail.updateCalendarEvent(payload)
+          if (res.ok) {
+            updatedCount += 1
+          } else {
+            errors.push(res.error || 'Could not update event copy.')
+          }
+        }
+
+        if (updatedCount > 0) {
           if (data.startAt < start.getTime() || data.startAt >= end.getTime()) {
             setAnchor(startOfDay(new Date(data.startAt)))
           }
           await loadEvents()
           await refreshTodayEvents()
-          showToast('Event updated')
         }
-        return res
+
+        if (errors.length === 0) {
+          setEditorState(null)
+          showToast(
+            updatedCount > 1 ? `Event updated across ${updatedCount} calendars` : 'Event updated'
+          )
+          return { ok: true }
+        }
+        return {
+          ok: false,
+          error:
+            updatedCount > 0
+              ? `Updated ${updatedCount} of ${targetIds.length} copies: ${errors[0]}`
+              : errors[0]
+        }
       }
 
-      const res = await window.glassmail.createCalendarEvent({
+      const createPayload = {
         accountId: data.accountId,
         title: data.title,
         location: data.location,
@@ -676,8 +724,10 @@ export const CalendarView: React.FC = () => {
         startAt: data.startAt,
         endAt: data.endAt,
         allDay: data.allDay,
-        attendees: data.attendees
-      })
+        attendees: data.attendees,
+        ...extraFields
+      }
+      const res = await window.glassmail.createCalendarEvent(createPayload)
       if (res.ok) {
         setEditorState(null)
         await loadEvents()
@@ -687,6 +737,76 @@ export const CalendarView: React.FC = () => {
       return res
     },
     [editorState, end, loadEvents, refreshTodayEvents, showToast, start]
+  )
+
+  const handleRsvpEvent = useCallback(
+    async (item: MergedCalendarEvent, response: RsvpResponse) => {
+      if (rsvpPending !== null) return
+      setRsvpPending(response)
+      const labelMap: Record<RsvpResponse, string> = {
+        accepted: 'Yes',
+        tentative: 'Maybe',
+        declined: 'No'
+      }
+      try {
+        const api = window.glassmail as unknown as {
+          rsvpCalendarEvent?: (input: {
+            eventId: string
+            response: RsvpResponse
+          }) => Promise<{ ok: boolean; error?: string }>
+          respondToCalendarEvent?: (
+            eventId: string,
+            response: RsvpResponse
+          ) => Promise<{ ok: boolean; error?: string }>
+        }
+
+        let backendResult: { ok: boolean; error?: string } | null = null
+        if (typeof api.rsvpCalendarEvent === 'function') {
+          backendResult = await api.rsvpCalendarEvent({ eventId: item.primary.id, response })
+        } else if (typeof api.respondToCalendarEvent === 'function') {
+          backendResult = await api.respondToCalendarEvent(item.primary.id, response)
+        }
+
+        if (backendResult && !backendResult.ok) {
+          showToast(backendResult.error || 'Could not update RSVP', undefined, 4000)
+          return
+        }
+
+        const targetEventIds = new Set([item.primary.id, ...item.occurrences.map((o) => o.eventId)])
+        const userEmails = new Set(
+          [item.primary.accountEmail, ...item.occurrences.map((o) => o.email)]
+            .filter(Boolean)
+            .map((e) => e.trim().toLowerCase())
+        )
+
+        setEvents((prev) =>
+          prev.map((ev) => {
+            if (!targetEventIds.has(ev.id)) return ev
+            const nextAttendees = ev.attendees.map((att) =>
+              att.email && userEmails.has(att.email.trim().toLowerCase())
+                ? { ...att, status: response }
+                : att
+            )
+            return {
+              ...ev,
+              attendees: nextAttendees,
+              status: response === 'tentative' ? 'tentative' : ev.status
+            }
+          })
+        )
+
+        if (backendResult?.ok) {
+          await loadEvents()
+          await refreshTodayEvents()
+        }
+        showToast(`Responded "${labelMap[response]}" to "${item.primary.title}"`)
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Could not update RSVP', undefined, 4000)
+      } finally {
+        setRsvpPending(null)
+      }
+    },
+    [loadEvents, refreshTodayEvents, rsvpPending, showToast]
   )
 
   const handleRequestDiscardEditor = useCallback(
@@ -839,11 +959,17 @@ export const CalendarView: React.FC = () => {
     [events, pendingDeletedCalendarEventIds]
   )
 
+  const allMergedEvents = useMemo(
+    () => mergeDuplicateEvents(visibleEvents as RichCalendarEvent[], accountPriority),
+    [visibleEvents, accountPriority]
+  )
+
   // Precompute per-day all-day and timed events
   const dayBuckets = useMemo(() => {
     return days.map((d) => {
-      const dayStart = startOfDay(d).getTime()
-      const dayEnd = dayStart + 86_400_000
+      const dayStartDate = startOfDay(d)
+      const dayStart = dayStartDate.getTime()
+      const dayEnd = addDays(dayStartDate, 1).getTime()
       const rawDayEvents = visibleEvents.filter((ev) => ev.endAt > dayStart && ev.startAt < dayEnd) as RichCalendarEvent[]
       const combined: MergedCalendarEvent[] = mergeDuplicates
         ? mergeDuplicateEvents(rawDayEvents, accountPriority)
@@ -882,6 +1008,7 @@ export const CalendarView: React.FC = () => {
         })
 
       const positioned = layoutDayTimedEvents(timedEvents, dayStart, HOUR_HEIGHT)
+      const conflicts = detectDayConflicts(timedEvents)
 
       return {
         date: d,
@@ -890,7 +1017,8 @@ export const CalendarView: React.FC = () => {
         isCurrentMonth: d.getMonth() === anchor.getMonth(),
         allDayEvents,
         timedEvents,
-        positioned
+        positioned,
+        conflicts
       }
     })
   }, [days, visibleEvents, mergeDuplicates, accountPriority, rankOf, now, anchor])
@@ -1178,9 +1306,28 @@ export const CalendarView: React.FC = () => {
                             >
                               {dayLabel}
                             </h3>
-                            <span className="text-[11px] tabular-nums" style={{ color: 'var(--text-muted)' }}>
-                              {items.length} event{items.length === 1 ? '' : 's'}
-                            </span>
+                            <div className="flex items-center gap-2">
+                              {bucket.conflicts.conflictPairCount > 0 && (
+                                <span
+                                  className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-semibold tabular-nums"
+                                  style={{
+                                    background: 'rgba(245, 184, 65, 0.16)',
+                                    color: '#e5a424'
+                                  }}
+                                  title={
+                                    bucket.conflicts.crossAccountPairCount > 0
+                                      ? `${bucket.conflicts.conflictPairCount} overlapping event pair${bucket.conflicts.conflictPairCount === 1 ? '' : 's'} (${bucket.conflicts.crossAccountPairCount} across accounts)`
+                                      : `${bucket.conflicts.conflictPairCount} overlapping event pair${bucket.conflicts.conflictPairCount === 1 ? '' : 's'}`
+                                  }
+                                >
+                                  <AlertTriangle size={10} />
+                                  {bucket.conflicts.conflictPairCount} conflict{bucket.conflicts.conflictPairCount === 1 ? '' : 's'}
+                                </span>
+                              )}
+                              <span className="text-[11px] tabular-nums" style={{ color: 'var(--text-muted)' }}>
+                                {items.length} event{items.length === 1 ? '' : 's'}
+                              </span>
+                            </div>
                           </div>
                           <div className="space-y-2">
                             {items.map((item) => {
@@ -1301,12 +1448,27 @@ export const CalendarView: React.FC = () => {
                             {bucket.date.getDate()}
                           </button>
                           {allItems.length > 0 && (
-                            <span
-                              className="text-[10px] font-medium tabular-nums"
-                              style={{ color: 'var(--text-muted)', opacity: 0.7 }}
-                            >
-                              {allItems.length}
-                            </span>
+                            <div className="flex items-center gap-1">
+                              {bucket.conflicts.conflictPairCount > 0 && (
+                                <span
+                                  className="inline-flex items-center gap-0.5 rounded-full px-1 py-0.5 text-[9.5px] font-semibold tabular-nums"
+                                  style={{
+                                    background: 'rgba(245, 184, 65, 0.16)',
+                                    color: '#e5a424'
+                                  }}
+                                  title={`${bucket.conflicts.conflictPairCount} scheduling conflict${bucket.conflicts.conflictPairCount === 1 ? '' : 's'}`}
+                                >
+                                  <AlertTriangle size={9} />
+                                  {bucket.conflicts.conflictPairCount}
+                                </span>
+                              )}
+                              <span
+                                className="text-[10px] font-medium tabular-nums"
+                                style={{ color: 'var(--text-muted)', opacity: 0.7 }}
+                              >
+                                {allItems.length}
+                              </span>
+                            </div>
                           )}
                         </div>
 
@@ -1447,14 +1609,33 @@ export const CalendarView: React.FC = () => {
                             {bucket.date.getDate()}
                           </button>
                         </div>
-                        {bucket.timedEvents.length + bucket.allDayEvents.length > 0 && (
-                          <span
-                            className="text-[10.5px] font-medium tabular-nums"
-                            style={{ color: 'var(--text-muted)' }}
-                          >
-                            {bucket.timedEvents.length + bucket.allDayEvents.length}
-                          </span>
-                        )}
+                        <div className="flex items-center gap-1.5">
+                          {bucket.conflicts.conflictPairCount > 0 && (
+                            <span
+                              className="inline-flex items-center gap-1 rounded-full px-1.5 py-0.5 text-[10px] font-semibold tabular-nums"
+                              style={{
+                                background: 'rgba(245, 184, 65, 0.16)',
+                                color: '#e5a424'
+                              }}
+                              title={
+                                bucket.conflicts.crossAccountPairCount > 0
+                                  ? `${bucket.conflicts.conflictPairCount} scheduling conflict${bucket.conflicts.conflictPairCount === 1 ? '' : 's'} (${bucket.conflicts.crossAccountPairCount} across accounts)`
+                                  : `${bucket.conflicts.conflictPairCount} scheduling conflict${bucket.conflicts.conflictPairCount === 1 ? '' : 's'}`
+                              }
+                            >
+                              <AlertTriangle size={10} />
+                              {bucket.conflicts.conflictPairCount}
+                            </span>
+                          )}
+                          {bucket.timedEvents.length + bucket.allDayEvents.length > 0 && (
+                            <span
+                              className="text-[10.5px] font-medium tabular-nums"
+                              style={{ color: 'var(--text-muted)' }}
+                            >
+                              {bucket.timedEvents.length + bucket.allDayEvents.length}
+                            </span>
+                          )}
+                        </div>
                       </div>
                     ))}
                   </div>
@@ -1634,8 +1815,14 @@ export const CalendarView: React.FC = () => {
                             const isCompact = heightPx < 42
                             const isTall = heightPx >= 72
                             const isCancelled = ev.status === 'cancelled'
+                            const overlapping = bucket.conflicts.conflictsByEventId.get(ev.id) || []
+                            const hasConflict = overlapping.length > 0
+                            const isCrossAccountConflict = bucket.conflicts.crossAccountEventIds.has(ev.id)
                             const widthPct = 100 / colCount
                             const leftPct = col * widthPct
+                            const conflictSuffix = hasConflict
+                              ? ` · Conflicts with ${overlapping.map((c) => c.primary.title).join(', ')}`
+                              : ''
 
                             return (
                               <button
@@ -1662,13 +1849,17 @@ export const CalendarView: React.FC = () => {
                                     : `color-mix(in srgb, ${ev.accountColor} 12%, var(--bg-elevated))`,
                                   boxShadow: isSelected
                                     ? 'inset 0 0 0 1.5px var(--accent)'
-                                    : 'inset 0 0 0 1px var(--border-subtle)',
+                                    : hasConflict
+                                      ? isCrossAccountConflict
+                                        ? 'inset 0 0 0 1px rgba(229, 164, 36, 0.58)'
+                                        : 'inset 0 0 0 1px rgba(229, 164, 36, 0.35)'
+                                      : 'inset 0 0 0 1px var(--border-subtle)',
                                   opacity: isCancelled ? 0.58 : 1
                                 }}
                                 title={
                                   item.occurrences.length > 1
-                                    ? `${ev.title} · ${formatTimeShort(ev.startAt)} – ${formatTimeShort(ev.endAt)} (${item.occurrences.map((o) => o.email).join(', ')})`
-                                    : `${ev.title} · ${formatTimeShort(ev.startAt)} – ${formatTimeShort(ev.endAt)}`
+                                    ? `${ev.title} · ${formatTimeShort(ev.startAt)} – ${formatTimeShort(ev.endAt)} (${item.occurrences.map((o) => o.email).join(', ')})${conflictSuffix}`
+                                    : `${ev.title} · ${formatTimeShort(ev.startAt)} – ${formatTimeShort(ev.endAt)}${conflictSuffix}`
                                 }
                               >
                                 {isCompact ? (
@@ -1689,13 +1880,23 @@ export const CalendarView: React.FC = () => {
                                         {formatTimeShort(ev.startAt)}
                                       </span>
                                     </div>
-                                    {hasVideo && (
-                                      <Video
-                                        size={10}
-                                        className="shrink-0"
-                                        style={{ color: 'var(--accent-text)' }}
-                                      />
-                                    )}
+                                    <span className="flex shrink-0 items-center gap-1">
+                                      {hasConflict && (
+                                        <AlertTriangle
+                                          size={10}
+                                          className="shrink-0"
+                                          style={{ color: '#e5a424' }}
+                                          aria-label="Scheduling conflict"
+                                        />
+                                      )}
+                                      {hasVideo && (
+                                        <Video
+                                          size={10}
+                                          className="shrink-0"
+                                          style={{ color: 'var(--accent-text)' }}
+                                        />
+                                      )}
+                                    </span>
                                   </div>
                                 ) : (
                                   <div className="flex h-full flex-col">
@@ -1709,6 +1910,13 @@ export const CalendarView: React.FC = () => {
                                         {ev.title}
                                       </span>
                                       <span className="flex shrink-0 items-center gap-1 pt-0.5">
+                                        {hasConflict && (
+                                          <AlertTriangle
+                                            size={11}
+                                            style={{ color: '#e5a424' }}
+                                            aria-label="Scheduling conflict"
+                                          />
+                                        )}
                                         {hasVideo && (
                                           <Video size={11} style={{ color: 'var(--accent-text)' }} />
                                         )}
@@ -1760,6 +1968,7 @@ export const CalendarView: React.FC = () => {
           {selectedEvent && (
             <EventDetailPane
               item={selectedEvent}
+              accounts={accounts}
               heightPercent={paneHeightPct}
               isResizing={isResizingPane}
               onStartResize={handleStartResizePane}
@@ -1768,6 +1977,8 @@ export const CalendarView: React.FC = () => {
               onEdit={openEditEvent}
               onDuplicate={openDuplicateEvent}
               onDelete={handleDeleteEvent}
+              onRsvp={handleRsvpEvent}
+              rsvpPending={rsvpPending}
               onClose={() => {
                 setSelectedEvent(null)
                 setDetailModalOpen(false)
@@ -1782,10 +1993,13 @@ export const CalendarView: React.FC = () => {
         {selectedEvent && detailModalOpen && (
           <EventDetailModal
             item={selectedEvent}
+            accounts={accounts}
             onClose={() => setDetailModalOpen(false)}
             onEdit={openEditEvent}
             onDuplicate={openDuplicateEvent}
             onDelete={handleDeleteEvent}
+            onRsvp={handleRsvpEvent}
+            rsvpPending={rsvpPending}
             onCopy={(text, msg) => void handleCopy(text, msg)}
             onOpenExternal={handleOpenExternal}
           />
@@ -1989,10 +2203,12 @@ export const CalendarView: React.FC = () => {
             accounts={accounts}
             initialValues={editorState.initialValues}
             editingItem={editorState.editingItem}
+            existingEvents={allMergedEvents}
             confirmDialogOpen={Boolean(confirmDialog)}
             onRequestDiscard={handleRequestDiscardEditor}
             onSubmit={handleSaveEditor}
             onDelete={handleDeleteEvent}
+            onDuplicateToEditable={openDuplicateEvent}
             onClose={() => setEditorState(null)}
           />
         )}

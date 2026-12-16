@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest'
-import { pruneCheckedThreads, resolveRowActionTargets } from '../src/renderer/src/utils/threadSelection'
+import {
+  computeCtrlToggleSelection,
+  computeRangeSelection,
+  pruneCheckedThreads,
+  resolveRowActionTargets
+} from '../src/renderer/src/utils/threadSelection'
 
 describe('resolveRowActionTargets', () => {
   it('targets all checked threads when hovering a checked row during multi-selection', () => {
@@ -71,6 +76,77 @@ describe('pruneCheckedThreads', () => {
     expect(result).toEqual({
       checkedThreadIds: ['thread-1'],
       lastCheckedThreadId: null
+    })
+  })
+})
+
+describe('computeCtrlToggleSelection', () => {
+  const ordered = ['t1', 't2', 't3', 't4', 't5']
+
+  it('includes the currently selected row when Ctrl+Clicking a second row from single-selection', () => {
+    expect(computeCtrlToggleSelection('t3', [], 't1', ordered)).toEqual({
+      checkedThreadIds: ['t1', 't3'],
+      lastCheckedThreadId: 't3'
+    })
+  })
+
+  it('checks only the clicked row when Ctrl+Clicking the already-selected row', () => {
+    expect(computeCtrlToggleSelection('t1', [], 't1', ordered)).toEqual({
+      checkedThreadIds: ['t1'],
+      lastCheckedThreadId: 't1'
+    })
+  })
+
+  it('does not include a selected row that is not in the visible list', () => {
+    expect(computeCtrlToggleSelection('t2', [], 't99', ordered)).toEqual({
+      checkedThreadIds: ['t2'],
+      lastCheckedThreadId: 't2'
+    })
+  })
+
+  it('toggles rows on and off when multi-selection is already active', () => {
+    const added = computeCtrlToggleSelection('t4', ['t1', 't3'], 't1', ordered)
+    expect(added).toEqual({
+      checkedThreadIds: ['t1', 't3', 't4'],
+      lastCheckedThreadId: 't4'
+    })
+
+    const removed = computeCtrlToggleSelection('t3', added.checkedThreadIds, 't1', ordered)
+    expect(removed).toEqual({
+      checkedThreadIds: ['t1', 't4'],
+      lastCheckedThreadId: 't4'
+    })
+  })
+})
+
+describe('computeRangeSelection', () => {
+  const ordered = ['t1', 't2', 't3', 't4', 't5']
+
+  it('anchors on selectedThreadId when Shift+Clicking before any row is checked', () => {
+    expect(computeRangeSelection('t4', ordered, [], null, 't2')).toEqual({
+      checkedThreadIds: ['t2', 't3', 't4'],
+      lastCheckedThreadId: 't4'
+    })
+  })
+
+  it('supports upward ranges from selectedThreadId', () => {
+    expect(computeRangeSelection('t1', ordered, [], null, 't4')).toEqual({
+      checkedThreadIds: ['t1', 't2', 't3', 't4'],
+      lastCheckedThreadId: 't1'
+    })
+  })
+
+  it('anchors on lastCheckedThreadId and preserves prior disjoint selections', () => {
+    expect(computeRangeSelection('t5', ordered, ['t1', 't3'], 't3', 't1')).toEqual({
+      checkedThreadIds: ['t1', 't3', 't4', 't5'],
+      lastCheckedThreadId: 't5'
+    })
+  })
+
+  it('selects just the target row when there is no valid anchor', () => {
+    expect(computeRangeSelection('t3', ordered, [], null, null)).toEqual({
+      checkedThreadIds: ['t3'],
+      lastCheckedThreadId: 't3'
     })
   })
 })

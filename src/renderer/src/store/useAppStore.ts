@@ -1,5 +1,10 @@
 import { create } from 'zustand'
-import { pruneCheckedThreads } from '../utils/threadSelection'
+import { dismissSearchPill as dismissSearchPillQuery } from '../../../../packages/shared/src/search-parser'
+import {
+  computeCtrlToggleSelection,
+  computeRangeSelection,
+  pruneCheckedThreads
+} from '../utils/threadSelection'
 import type { ConfirmDialogState } from '../components/ConfirmModal'
 import type {
   Account,
@@ -27,6 +32,7 @@ import type {
   MailboxId,
   ParsedSearchQuery,
   Reminder,
+  RemoteMutationOutboxItem,
   ScheduledEmail,
   SendEmailPayload,
   SenderPreference,
@@ -241,6 +247,7 @@ interface AppState {
   subscriptions: SubscriptionGroup[]
   subscriptionsLoading: boolean
   scheduledEmails: ScheduledEmail[]
+  failedRemoteMutations: RemoteMutationOutboxItem[]
 
   // Calendar state
   todayEvents: CalendarEvent[]
@@ -284,7 +291,14 @@ interface AppState {
   settingsInitialTab: 'accounts' | 'phone' | 'ai' | 'general' | 'themes' | 'shortcuts' | 'privacy' | 'snippets' | 'mcp' | 'updates'
   settingsInitialSection: 'gmail' | 'imap' | 'outlook' | null
   composer: ComposerState
-  toast: { id: number; message: string; undo?: () => Promise<void>; undoId?: number; durationMs: number } | null
+  toast: {
+    id: number
+    message: string
+    undo?: () => Promise<void>
+    undoId?: number
+    actionLabel?: string
+    durationMs: number
+  } | null
   undoStack: UndoItem[]
   isSyncing: boolean
   appVersion: string
@@ -318,11 +332,13 @@ interface AppState {
   // Search
   runSearch: (query: string) => Promise<void>
   clearSearch: () => Promise<void>
+  dismissSearchPill: (pill: { key: string; value?: string; rawText?: string }) => Promise<void>
   setSearchIncludeTrash: (include: boolean) => Promise<void>
   setSearchScopeAccountId: (accountId: string | null) => Promise<void>
 
   // Multi-select
   toggleCheckThread: (threadId: string) => void
+  ctrlToggleCheckThread: (threadId: string, orderedIds?: string[]) => void
   checkThreadRange: (targetId: string, orderedIds: string[]) => void
   setCheckedThreads: (threadIds: string[]) => void
   clearCheckedThreads: () => void
@@ -412,6 +428,8 @@ interface AppState {
   createReminder: (payload: CreateReminderPayload) => Promise<void>
   completeReminder: (id: string) => Promise<void>
   deleteReminder: (id: string) => Promise<void>
+  cancelScheduledEmail: (id: string, opts?: { openInComposer?: boolean }) => Promise<void>
+  setDefaultSendingAccount: (accountId: string | null) => Promise<void>
   openCalendarCreate: (draft?: AppState['pendingCalendarDraft']) => void
   clearCalendarDraft: () => void
   openCalendarEvent: (eventId: string, startAt: number) => void
@@ -440,7 +458,7 @@ interface AppState {
     message: string,
     undo?: () => Promise<void>,
     durationMs?: number,
-    opts?: { expiresAt?: number; selfToast?: boolean }
+    opts?: { expiresAt?: number; selfToast?: boolean; actionLabel?: string }
   ) => number
   clearToast: () => void
   pushUndo: (item: Omit<UndoItem, 'id'>) => number
@@ -449,8 +467,12 @@ interface AppState {
   queueSendWithUndo: (
     payload: SendEmailPayload,
     draftRestore: Partial<ComposerState>,
-    delaySeconds: number
+    delaySeconds: number,
+    autosaveKey?: string
   ) => void
+  flushPendingUndoSends: () => Promise<void>
+  retryFailedRemoteMutation: (id?: string) => Promise<void>
+  dismissFailedRemoteMutation: (id?: string) => Promise<void>
   triggerSync: () => Promise<void>
   saveSettings: (s: AppSettings) => Promise<void>
   checkForUpdates: (opts?: {
@@ -472,6 +494,138 @@ let refreshTopicsInFlight: Promise<void> | null = null
 let refreshTopicsPending: Set<DataUpdateTopic> | 'all' | null = null
 const pendingRemovedThreadIds = new Set<string>()
 
+const SEARCH_DEBOUNCE_MS = 150
+let searchDebounceTimer: ReturnType<typeof setTimeout> | null = null
+let searchDebounceResolve: (() => void) | null = null
+let searchRequestSeq = 0
+
+function cancelPendingSearchDebounce(): void {
+  if (searchDebounceTimer !== null) {
+    clearTimeout(searchDebounceTimer)
+    searchDebounceTimer = null
+  }
+  if (searchDebounceResolve) {
+    const resolve = searchDebounceResolve
+    searchDebounceResolve = null
+    resolve()
+  }
+}
+
+interface ThreadFolderSnapshot {
+  id: string
+  accountId?: string
+  folderRole: Folder['role']
+  folderName?: string
+  subject?: string
+  lastMessageAt?: number
+}
+
+function defaultFolderNameForRole(role: Folder['role']): string {
+  switch (role) {
+    case 'inbox':
+      return 'Inbox'
+    case 'sent':
+      return 'Sent'
+    case 'drafts':
+      return 'Drafts'
+    case 'archive':
+      return 'Archive'
+    case 'junk':
+      return 'Junk'
+    case 'trash':
+      return 'Trash'
+    default:
+      return 'Inbox'
+  }
+}
+
+function captureThreadFolders(
+  threadIds: string[],
+  threads: ThreadSummary[],
+  selectedThread: ThreadDetail | null,
+  activeMailbox: MailboxId,
+  activeFolderName: string | null
+): ThreadFolderSnapshot[] {
+  const byId = new Map<string, ThreadSummary | ThreadDetail>()
+  for (const t of threads) byId.set(t.id, t)
+  if (selectedThread && !byId.has(selectedThread.id)) {
+    byId.set(selectedThread.id, selectedThread)
+  }
+  const fallbackRole: Folder['role'] = activeFolderName
+    ? 'custom'
+    : activeMailbox === 'archive' ||
+        activeMailbox === 'trash' ||
+        activeMailbox === 'junk' ||
+        activeMailbox === 'sent' ||
+        activeMailbox === 'drafts'
+      ? activeMailbox
+      : 'inbox'
+  const fallbackName = activeFolderName || defaultFolderNameForRole(fallbackRole)
+  return threadIds.map((id) => {
+    const t = byId.get(id)
+    const folderRole: Folder['role'] = t?.folderRole || fallbackRole
+    const folderName =
+      t?.folderName || (folderRole === 'custom' ? fallbackName : defaultFolderNameForRole(folderRole))
+    return {
+      id,
+      accountId: t?.accountId,
+      folderRole,
+      folderName,
+      subject: t?.subject,
+      lastMessageAt: t?.lastMessageAt
+    }
+  })
+}
+
+async function restoreThreadFolders(snapshots: ThreadFolderSnapshot[]): Promise<void> {
+  const groups = new Map<string, { role: Folder['role']; folderName?: string; ids: string[] }>()
+  for (const snap of snapshots) {
+    const key = `${snap.folderRole}\0${snap.folderName ?? ''}`
+    let group = groups.get(key)
+    if (!group) {
+      group = { role: snap.folderRole, folderName: snap.folderName, ids: [] }
+      groups.set(key, group)
+    }
+    group.ids.push(snap.id)
+  }
+  for (const group of groups.values()) {
+    await window.glassmail.moveThreads(group.ids, group.role, group.folderName)
+  }
+}
+
+export function resolveDefaultSendingAccountId(opts: {
+  explicitAccountId?: string
+  activeAccountIds: string[]
+  activeWorkspaceId: string | null
+  workspaces: Workspace[]
+  accounts: Account[]
+  defaultSendingAccountId?: string
+}): string {
+  const { explicitAccountId, activeAccountIds, activeWorkspaceId, workspaces, accounts, defaultSendingAccountId } =
+    opts
+  if (explicitAccountId) return explicitAccountId
+  const hasAccount = (id?: string | null): id is string =>
+    Boolean(id && accounts.some((a) => a.id === id))
+  if (activeAccountIds.length === 1 && hasAccount(activeAccountIds[0])) {
+    return activeAccountIds[0]
+  }
+  if (activeWorkspaceId) {
+    const ws = workspaces.find((w) => w.id === activeWorkspaceId)
+    if (ws && ws.accountIds.length > 0) {
+      const primaryInWs = ws.accountIds.find((id) => hasAccount(id))
+      if (primaryInWs) return primaryInWs
+    }
+  }
+  if (hasAccount(defaultSendingAccountId)) {
+    return defaultSendingAccountId
+  }
+  if (activeAccountIds.length > 0) {
+    const firstActive = activeAccountIds.find((id) => hasAccount(id))
+    if (firstActive) return firstActive
+  }
+  return accounts[0]?.id || ''
+}
+
 interface PendingCalendarDeleteJob {
   id: number
   eventIds: string[]
@@ -484,12 +638,49 @@ const pendingCalendarDeletes = new Map<number, PendingCalendarDeleteJob>()
 let nextCalendarDeleteJobId = 1
 let beforeUnloadCalendarHooked = false
 
+interface PendingUndoSendJob {
+  id: number
+  timerId: number | null
+  undoId: number | null
+  settled: boolean
+  flush: () => Promise<void>
+}
+const pendingUndoSends = new Map<number, PendingUndoSendJob>()
+let nextUndoSendJobId = 1
+let beforeUnloadUndoSendHooked = false
+
+const LEGACY_COMPOSER_DRAFT_PREFIX = 'everybox:composerDraft:'
+
+export function clearLegacyComposerLocalStorage(): number {
+  if (typeof window === 'undefined' || !window.localStorage) return 0
+  let removed = 0
+  try {
+    const keys: string[] = []
+    for (let i = 0; i < window.localStorage.length; i++) {
+      const k = window.localStorage.key(i)
+      if (k && k.startsWith(LEGACY_COMPOSER_DRAFT_PREFIX)) keys.push(k)
+    }
+    for (const k of keys) {
+      window.localStorage.removeItem(k)
+      removed++
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return removed
+}
+
 type ActiveComposerFlushFn = () => { saved: boolean }
 let activeComposerFlush: ActiveComposerFlushFn | null = null
+let activeComposerDirtyCheck: (() => boolean) | null = null
 let nextComposerSessionId = 1
 
 export function registerComposerFlush(fn: ActiveComposerFlushFn | null): void {
   activeComposerFlush = fn
+}
+
+export function registerComposerDirtyCheck(fn: (() => boolean) | null): void {
+  activeComposerDirtyCheck = fn
 }
 
 export function isSameComposerDraft(
@@ -646,6 +837,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   subscriptions: [],
   subscriptionsLoading: false,
   scheduledEmails: [],
+  failedRemoteMutations: [],
 
   todayEvents: [],
   calendarEvents: [],
@@ -700,6 +892,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   applyingUpdate: false,
 
   bootstrap: async () => {
+    clearLegacyComposerLocalStorage()
     const [settings, accounts, workspaces, snippets, appVersion, versionInfo] = await Promise.all([
       window.glassmail.getSettings(),
       window.glassmail.listAccounts(),
@@ -745,7 +938,8 @@ export const useAppStore = create<AppState>((set, get) => ({
           autopilotLogs,
           habitSuggestions,
           senderProfiles,
-          voiceProfiles
+          voiceProfiles,
+          failedRemoteMutations
         ] = await Promise.all([
           window.glassmail.listAccounts(),
           window.glassmail.listWorkspaces(),
@@ -758,7 +952,8 @@ export const useAppStore = create<AppState>((set, get) => ({
           window.glassmail.listAutopilotLogs(50),
           window.glassmail.listHabitSuggestions('pending'),
           window.glassmail.listSenderProfiles(40),
-          window.glassmail.listVoiceProfiles()
+          window.glassmail.listVoiceProfiles(),
+          window.glassmail.listFailedRemoteMutations?.(filterIds) ?? Promise.resolve([])
         ])
         set({
           accounts,
@@ -772,7 +967,8 @@ export const useAppStore = create<AppState>((set, get) => ({
           autopilotLogs,
           habitSuggestions,
           senderProfiles,
-          voiceProfiles
+          voiceProfiles,
+          failedRemoteMutations
         })
         await Promise.all([get().refreshThreads(), get().refreshTodayEvents()])
       } while (refreshAllPending)
@@ -970,14 +1166,17 @@ export const useAppStore = create<AppState>((set, get) => ({
 
     if (searchQuery.trim()) {
       // Top search searches All Accounts by default, or a single account when explicitly scoped in the search bar
+      const reqId = ++searchRequestSeq
       const searchAccountIds = searchScopeAccountId ? [searchScopeAccountId] : undefined
       const { parsed, threads } = await window.glassmail.searchMail(searchQuery, searchAccountIds, searchIncludeTrash)
+      if (reqId !== searchRequestSeq || get().searchQuery !== searchQuery) return
       const filtered = pendingRemovedThreadIds.size > 0 ? threads.filter((t) => !pendingRemovedThreadIds.has(t.id)) : threads
       set({ parsedSearch: parsed, threads: filtered })
       void get().loadThreadAiMetaBatch(filtered.map((t) => t.id))
       return
     }
 
+    const listReqId = ++searchRequestSeq
     if (activeMailbox === 'subscriptions') {
       set({ subscriptionsLoading: true })
       try {
@@ -998,6 +1197,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       category: activeMailbox === 'inbox' ? activeCategory : 'all',
       folderName: activeFolderName || undefined
     })
+    if (listReqId !== searchRequestSeq && get().searchQuery.trim()) return
     const filtered = pendingRemovedThreadIds.size > 0 ? threads.filter((t) => !pendingRemovedThreadIds.has(t.id)) : threads
     set({ threads: filtered, parsedSearch: null })
     void get().loadThreadAiMetaBatch(filtered.map((t) => t.id))
@@ -1227,11 +1427,39 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   runSearch: async (query) => {
     set({ searchQuery: query, activeView: 'mail' })
-    await get().refreshThreads()
+    cancelPendingSearchDebounce()
+    if (!query.trim()) {
+      ++searchRequestSeq
+      set({ parsedSearch: null })
+      await get().refreshThreads()
+      return
+    }
+    await new Promise<void>((resolve) => {
+      searchDebounceResolve = resolve
+      searchDebounceTimer = setTimeout(() => {
+        searchDebounceTimer = null
+        const done = searchDebounceResolve
+        searchDebounceResolve = null
+        void get()
+          .refreshThreads()
+          .finally(() => done?.())
+      }, SEARCH_DEBOUNCE_MS)
+    })
   },
 
   clearSearch: async () => {
+    cancelPendingSearchDebounce()
+    ++searchRequestSeq
     set({ searchQuery: '', parsedSearch: null, searchIncludeTrash: false })
+    await get().refreshThreads()
+  },
+
+  dismissSearchPill: async (pill) => {
+    const current = get().searchQuery
+    const next = dismissSearchPillQuery(current, pill)
+    if (next === current) return
+    cancelPendingSearchDebounce()
+    set({ searchQuery: next, activeView: 'mail' })
     await get().refreshThreads()
   },
 
@@ -1257,31 +1485,14 @@ export const useAppStore = create<AppState>((set, get) => ({
     })
   },
 
+  ctrlToggleCheckThread: (threadId, orderedIds) => {
+    const { checkedThreadIds, selectedThreadId } = get()
+    set(computeCtrlToggleSelection(threadId, checkedThreadIds, selectedThreadId, orderedIds))
+  },
+
   checkThreadRange: (targetId, orderedIds) => {
-    const { checkedThreadIds, lastCheckedThreadId } = get()
-    const targetIdx = orderedIds.indexOf(targetId)
-    if (targetIdx === -1) {
-      get().toggleCheckThread(targetId)
-      return
-    }
-    const anchorId =
-      lastCheckedThreadId && orderedIds.includes(lastCheckedThreadId)
-        ? lastCheckedThreadId
-        : checkedThreadIds.length > 0 && orderedIds.includes(checkedThreadIds[checkedThreadIds.length - 1])
-          ? checkedThreadIds[checkedThreadIds.length - 1]
-          : null
-
-    if (!anchorId) {
-      const next = checkedThreadIds.includes(targetId) ? checkedThreadIds : [...checkedThreadIds, targetId]
-      set({ checkedThreadIds: next, lastCheckedThreadId: targetId })
-      return
-    }
-
-    const anchorIdx = orderedIds.indexOf(anchorId)
-    const [start, end] = anchorIdx <= targetIdx ? [anchorIdx, targetIdx] : [targetIdx, anchorIdx]
-    const rangeIds = orderedIds.slice(start, end + 1)
-    const merged = Array.from(new Set([...checkedThreadIds, ...rangeIds]))
-    set({ checkedThreadIds: merged, lastCheckedThreadId: targetId })
+    const { checkedThreadIds, lastCheckedThreadId, selectedThreadId } = get()
+    set(computeRangeSelection(targetId, orderedIds, checkedThreadIds, lastCheckedThreadId, selectedThreadId))
   },
 
   setCheckedThreads: (threadIds) => {
@@ -1296,7 +1507,8 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   archiveThreads: async (threadIds) => {
     if (!threadIds.length) return
-    const { threads, visibleThreadIds, selectedThreadId, activeMailbox } = get()
+    const { threads, visibleThreadIds, selectedThreadId, selectedThread, activeMailbox, activeFolderName } = get()
+    const sourceFolders = captureThreadFolders(threadIds, threads, selectedThread, activeMailbox, activeFolderName)
     const orderedIds = visibleThreadIds.length > 0 ? visibleThreadIds : threads.map((t) => t.id)
     const currentIdx = selectedThreadId ? orderedIds.indexOf(selectedThreadId) : -1
     const removedSet = new Set(threadIds)
@@ -1319,7 +1531,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         : Promise.resolve()
 
     get().showToast(`Archived ${threadIds.length === 1 ? 'conversation' : `${threadIds.length} conversations`}`, async () => {
-      await window.glassmail.moveThreads(threadIds, 'inbox', 'Inbox')
+      await restoreThreadFolders(sourceFolders)
       await get().refreshAll()
     })
 
@@ -1358,11 +1570,21 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   trashThreads: async (threadIds) => {
     if (!threadIds.length) return
-    const { threads, visibleThreadIds, selectedThreadId, activeMailbox, searchQuery, searchIncludeTrash } = get()
+    const {
+      threads,
+      visibleThreadIds,
+      selectedThreadId,
+      selectedThread,
+      activeMailbox,
+      activeFolderName,
+      searchQuery,
+      searchIncludeTrash
+    } = get()
     if (activeMailbox === 'trash') {
       await get().deleteThreadsPermanently(threadIds)
       return
     }
+    const sourceFolders = captureThreadFolders(threadIds, threads, selectedThread, activeMailbox, activeFolderName)
     const orderedIds = visibleThreadIds.length > 0 ? visibleThreadIds : threads.map((t) => t.id)
     const currentIdx = selectedThreadId ? orderedIds.indexOf(selectedThreadId) : -1
     const removedSet = new Set(threadIds)
@@ -1388,7 +1610,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     get().showToast(
       threadIds.length === 1 ? 'Deleted email' : `Deleted ${threadIds.length} emails`,
       async () => {
-        await window.glassmail.moveThreads(threadIds, 'inbox', 'Inbox')
+        await restoreThreadFolders(sourceFolders)
         await get().refreshAll()
       },
       5000
@@ -1405,8 +1627,11 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   snoozeThreads: async (threadIds, untilMs, label) => {
     if (!threadIds.length) return
-    const { activeMailbox } = get()
+    const { threads, visibleThreadIds, selectedThreadId, activeMailbox } = get()
+    const orderedIds = visibleThreadIds.length > 0 ? visibleThreadIds : threads.map((t) => t.id)
+    const currentIdx = selectedThreadId ? orderedIds.indexOf(selectedThreadId) : -1
     const removedSet = new Set(threadIds)
+    const remainingOrdered = orderedIds.filter((id) => !removedSet.has(id))
     const shouldOptimisticallyHide = activeMailbox !== 'snoozed'
     if (shouldOptimisticallyHide) {
       for (const id of threadIds) pendingRemovedThreadIds.add(id)
@@ -1414,25 +1639,29 @@ export const useAppStore = create<AppState>((set, get) => ({
         threads: s.threads.filter((t) => !removedSet.has(t.id)),
         ...pruneCheckedThreads(s.checkedThreadIds, s.lastCheckedThreadId, removedSet)
       }))
+    } else {
+      set((s) => pruneCheckedThreads(s.checkedThreadIds, s.lastCheckedThreadId, removedSet))
     }
+
+    // Optimistically advance selection just like archive/trash instead of kicking back to TodayBrief
+    const nextSelectPromise =
+      shouldOptimisticallyHide && selectedThreadId && removedSet.has(selectedThreadId)
+        ? get().selectThread(remainingOrdered[currentIdx] || remainingOrdered[currentIdx - 1] || null)
+        : Promise.resolve()
+
+    get().showToast(`Snoozed until ${label}`, async () => {
+      await window.glassmail.snoozeThreads(threadIds, null)
+      await get().refreshAll()
+    })
+
     try {
-      await window.glassmail.snoozeThreads(threadIds, untilMs)
+      await Promise.all([window.glassmail.snoozeThreads(threadIds, untilMs), nextSelectPromise])
     } finally {
       if (shouldOptimisticallyHide) {
         for (const id of threadIds) pendingRemovedThreadIds.delete(id)
       }
     }
-    if (!shouldOptimisticallyHide) {
-      set((s) => pruneCheckedThreads(s.checkedThreadIds, s.lastCheckedThreadId, removedSet))
-    }
-    if (get().selectedThreadId && threadIds.includes(get().selectedThreadId!)) {
-      set({ selectedThreadId: null, selectedThread: null })
-    }
     await get().refreshAll()
-    get().showToast(`Snoozed until ${label}`, async () => {
-      await window.glassmail.snoozeThreads(threadIds, null)
-      await get().refreshAll()
-    })
   },
 
   toggleStarThread: async (threadId, current) => {
@@ -1503,7 +1732,18 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   moveThreadsToFolder: async (threadIds, role, folderName, targetFolderId) => {
     if (!threadIds.length) return
-    const { threads, visibleThreadIds, selectedThreadId, selectedThread, folders, activeAccountIds, recentMovedFolderIds } = get()
+    const {
+      threads,
+      visibleThreadIds,
+      selectedThreadId,
+      selectedThread,
+      folders,
+      activeAccountIds,
+      activeMailbox,
+      activeFolderName,
+      recentMovedFolderIds
+    } = get()
+    const sourceFolders = captureThreadFolders(threadIds, threads, selectedThread, activeMailbox, activeFolderName)
     const orderedIds = visibleThreadIds.length > 0 ? visibleThreadIds : threads.map((t) => t.id)
     const currentIdx = selectedThreadId ? orderedIds.indexOf(selectedThreadId) : -1
     const removedSet = new Set(threadIds)
@@ -1549,7 +1789,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     get().showToast(
       `Moved ${threadIds.length === 1 ? 'conversation' : `${threadIds.length} conversations`} to ${destLabel}`,
       async () => {
-        await window.glassmail.moveThreads(threadIds, 'inbox', 'Inbox')
+        await restoreThreadFolders(sourceFolders)
         await get().refreshAll()
       }
     )
@@ -1557,7 +1797,17 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   moveThreadsToAccount: async (threadIds, targetAccountId, role, folderName, targetFolderId) => {
     if (!threadIds.length) return
-    const { accounts, threads, visibleThreadIds, selectedThreadId, recentMovedFolderIds } = get()
+    const {
+      accounts,
+      threads,
+      visibleThreadIds,
+      selectedThreadId,
+      selectedThread,
+      activeMailbox,
+      activeFolderName,
+      recentMovedFolderIds
+    } = get()
+    const sourceSnapshots = captureThreadFolders(threadIds, threads, selectedThread, activeMailbox, activeFolderName)
     const targetAccount = accounts.find((a) => a.id === targetAccountId)
     const destAccountLabel = targetAccount?.name || targetAccount?.email || 'account'
     const destFolderLabel = folderName || role.charAt(0).toUpperCase() + role.slice(1)
@@ -1596,11 +1846,68 @@ export const useAppStore = create<AppState>((set, get) => ({
       }
     }
 
+    const canUndoMove =
+      res.ok &&
+      res.movedThreads > 0 &&
+      sourceSnapshots.some((snap) => Boolean(snap.accountId && snap.accountId !== targetAccountId))
+
+    const undoCrossAccountMove = canUndoMove
+      ? async () => {
+          const destMailbox: MailboxId = role === 'custom' ? 'inbox' : (role as MailboxId)
+          const targetList = await window.glassmail
+            .listThreads({
+              accountIds: [targetAccountId],
+              mailbox: destMailbox,
+              category: 'all',
+              folderName: role === 'custom' ? folderName : undefined
+            })
+            .catch(() => [] as ThreadSummary[])
+
+          const usedTargetIds = new Set<string>()
+          const groups = new Map<
+            string,
+            { accountId: string; role: Folder['role']; folderName?: string; ids: string[] }
+          >()
+
+          for (const snap of sourceSnapshots) {
+            if (!snap.accountId || snap.accountId === targetAccountId) continue
+            const matched =
+              targetList.find((t) => t.id === snap.id && !usedTargetIds.has(t.id)) ||
+              targetList.find(
+                (t) =>
+                  !usedTargetIds.has(t.id) &&
+                  snap.subject !== undefined &&
+                  t.subject === snap.subject &&
+                  (snap.lastMessageAt === undefined || t.lastMessageAt === snap.lastMessageAt)
+              )
+            const idToMoveBack = matched?.id || snap.id
+            if (matched) usedTargetIds.add(matched.id)
+            const key = `${snap.accountId}\0${snap.folderRole}\0${snap.folderName ?? ''}`
+            let group = groups.get(key)
+            if (!group) {
+              group = {
+                accountId: snap.accountId,
+                role: snap.folderRole,
+                folderName: snap.folderName,
+                ids: []
+              }
+              groups.set(key, group)
+            }
+            group.ids.push(idToMoveBack)
+          }
+
+          for (const group of groups.values()) {
+            await window.glassmail.moveThreadsToAccount(group.ids, group.accountId, group.role, group.folderName)
+          }
+          await get().refreshAll()
+        }
+      : undefined
+
     if (res.ok) {
       get().showToast(
         `Moved ${res.movedThreads === 1 ? 'conversation' : `${res.movedThreads} conversations`} to ${destDisplay}`,
-        undefined,
-        4000
+        undoCrossAccountMove,
+        5000
       )
     } else if (res.movedThreads > 0 && res.error) {
       get().showToast(
@@ -1878,7 +2185,14 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
     await window.glassmail.setRead(unreadIds, true)
     await get().refreshAll()
-    get().showToast(`Marked ${unreadIds.length} email${unreadIds.length === 1 ? '' : 's'} in ${label} as read`, undefined, 3000)
+    get().showToast(
+      `Marked ${unreadIds.length} email${unreadIds.length === 1 ? '' : 's'} in ${label} as read`,
+      async () => {
+        await window.glassmail.setRead(unreadIds, false)
+        await get().refreshAll()
+      },
+      5000
+    )
   },
 
   loadThreadAiMetaBatch: async (threadIds) => {
@@ -2000,13 +2314,126 @@ export const useAppStore = create<AppState>((set, get) => ({
     get().showToast(`Reminder set: ${payload.title}`, undefined, 3000)
   },
   completeReminder: async (id) => {
+    const snapshot = get().reminders.find((r) => r.id === id)
     await window.glassmail.completeReminder(id)
     await get().refreshAll()
-    get().showToast('Reminder completed', undefined, 2500)
+    get().showToast(
+      'Reminder completed',
+      snapshot
+        ? async () => {
+            await window.glassmail.createReminder({
+              accountId: snapshot.accountId,
+              threadId: snapshot.threadId,
+              threadSubject: snapshot.threadSubject,
+              threadSender: snapshot.threadSender,
+              title: snapshot.title,
+              note: snapshot.note,
+              dueAt: snapshot.dueAt,
+              onlyIfNoReply: snapshot.onlyIfNoReply
+            })
+            await get().refreshAll()
+          }
+        : undefined,
+      5000
+    )
   },
   deleteReminder: async (id) => {
+    const snapshot = get().reminders.find((r) => r.id === id)
     await window.glassmail.deleteReminder(id)
     await get().refreshAll()
+    get().showToast(
+      'Reminder deleted',
+      snapshot
+        ? async () => {
+            await window.glassmail.createReminder({
+              accountId: snapshot.accountId,
+              threadId: snapshot.threadId,
+              threadSubject: snapshot.threadSubject,
+              threadSender: snapshot.threadSender,
+              title: snapshot.title,
+              note: snapshot.note,
+              dueAt: snapshot.dueAt,
+              onlyIfNoReply: snapshot.onlyIfNoReply
+            })
+            await get().refreshAll()
+          }
+        : undefined,
+      5000
+    )
+  },
+  cancelScheduledEmail: async (id, opts) => {
+    const scheduled = get().scheduledEmails.find((s) => s.id === id)
+    await window.glassmail.cancelScheduledEmail(id)
+
+    if (scheduled) {
+      let draftRemoteId: string | undefined
+      try {
+        const saved = await window.glassmail.saveDraft({
+          accountId: scheduled.accountId,
+          to: scheduled.to,
+          cc: scheduled.cc,
+          bcc: scheduled.bcc,
+          subject: scheduled.subject,
+          bodyHtml: scheduled.bodyHtml,
+          bodyText: scheduled.bodyText,
+          threadId: scheduled.replyToThreadId
+        })
+        if (saved.ok && saved.draftId) {
+          draftRemoteId = saved.draftId
+        }
+      } catch {
+        // Still restore into composer even if remote draft save fails
+      }
+
+      const openInComposer = opts?.openInComposer !== false
+      if (openInComposer) {
+        get().openComposer({
+          mode: scheduled.replyToThreadId ? 'reply' : 'new',
+          accountId: scheduled.accountId,
+          to: scheduled.to.join(', '),
+          cc: scheduled.cc.join(', '),
+          bcc: scheduled.bcc.join(', '),
+          subject: scheduled.subject,
+          body: scheduled.bodyText,
+          bodyHtml: scheduled.bodyHtml,
+          replyToThreadId: scheduled.replyToThreadId,
+          draftRemoteId
+        })
+      }
+
+      const restoredSessionId = openInComposer ? get().composer.sessionId : undefined
+      get().showToast(
+        openInComposer ? 'Scheduled send cancelled — opened in Composer' : 'Scheduled send cancelled — saved to Drafts',
+        async () => {
+          await window.glassmail.sendEmail({
+            accountId: scheduled.accountId,
+            to: scheduled.to,
+            cc: scheduled.cc,
+            bcc: scheduled.bcc,
+            subject: scheduled.subject,
+            bodyHtml: scheduled.bodyHtml,
+            bodyText: scheduled.bodyText,
+            threadId: scheduled.replyToThreadId,
+            scheduleAt: scheduled.sendAt
+          })
+          if (restoredSessionId !== undefined && get().composer.sessionId === restoredSessionId) {
+            get().closeComposer()
+          }
+          await get().refreshAll()
+        },
+        5000
+      )
+    }
+
+    await get().refreshAll()
+  },
+  setDefaultSendingAccount: async (accountId) => {
+    const settings = get().settings
+    if (!settings) return
+    await get().saveSettings({
+      ...settings,
+      defaultSendingAccountId: accountId || undefined
+    })
   },
   openCalendarCreate: (draft) => set({ activeView: 'calendar', pendingCalendarDraft: draft || {} }),
   clearCalendarDraft: () => set({ pendingCalendarDraft: null }),
@@ -2017,96 +2444,107 @@ export const useAppStore = create<AppState>((set, get) => ({
     const uniqueIds = Array.from(new Set(eventIds.filter(Boolean)))
     if (uniqueIds.length === 0) return
 
-    if (typeof window !== 'undefined' && !beforeUnloadCalendarHooked) {
-      beforeUnloadCalendarHooked = true
-      window.addEventListener('beforeunload', () => {
-        void useAppStore.getState().flushPendingCalendarDeletes()
-      })
-    }
-
-    const jobId = nextCalendarDeleteJobId++
-    set((s) => ({
-      pendingDeletedCalendarEventIds: Array.from(new Set([...s.pendingDeletedCalendarEventIds, ...uniqueIds]))
-    }))
-
-    const removeHiddenIds = () => {
-      const idSet = new Set(uniqueIds)
-      set((s) => ({
-        pendingDeletedCalendarEventIds: s.pendingDeletedCalendarEventIds.filter((id) => !idSet.has(id))
-      }))
-    }
-
-    const job: PendingCalendarDeleteJob = {
-      id: jobId,
-      eventIds: uniqueIds,
-      timerId: null,
-      undoId: null,
-      settled: false,
-      commit: async () => {
-        if (job.settled) return
-        job.settled = true
-        if (job.timerId !== null) {
-          window.clearTimeout(job.timerId)
-          job.timerId = null
-        }
-        if (job.undoId !== null) {
-          get().removeUndo(job.undoId)
-          job.undoId = null
-        }
-        pendingCalendarDeletes.delete(jobId)
-
-        let firstError: string | undefined
-        for (const id of uniqueIds) {
-          try {
-            const res = await window.glassmail.deleteCalendarEvent(id)
-            if (!res.ok && !firstError) {
-              firstError = res.error || 'Could not delete event'
-            }
-          } catch (err) {
-            if (!firstError) {
-              firstError = err instanceof Error ? err.message : 'Could not delete event'
-            }
-          }
-        }
-        removeHiddenIds()
-        await get().refreshTodayEvents()
-        if (onCommitted) await onCommitted()
-        if (firstError) {
-          get().showToast(firstError, undefined, 4500)
+    void (async () => {
+      if (typeof window !== 'undefined' && typeof window.glassmail?.confirmCalendarDelete === 'function') {
+        try {
+          const confirmRes = await window.glassmail.confirmCalendarDelete(uniqueIds)
+          if (!confirmRes.ok) return
+        } catch {
+          return
         }
       }
-    }
 
-    pendingCalendarDeletes.set(jobId, job)
+      if (typeof window !== 'undefined' && !beforeUnloadCalendarHooked) {
+        beforeUnloadCalendarHooked = true
+        window.addEventListener('beforeunload', () => {
+          void useAppStore.getState().flushPendingCalendarDeletes()
+        })
+      }
 
-    if (delayMs <= 0) {
-      void job.commit()
-      return
-    }
+      const jobId = nextCalendarDeleteJobId++
+      set((s) => ({
+        pendingDeletedCalendarEventIds: Array.from(new Set([...s.pendingDeletedCalendarEventIds, ...uniqueIds]))
+      }))
 
-    job.timerId = window.setTimeout(() => {
-      void job.commit()
-    }, delayMs)
+      const removeHiddenIds = () => {
+        const idSet = new Set(uniqueIds)
+        set((s) => ({
+          pendingDeletedCalendarEventIds: s.pendingDeletedCalendarEventIds.filter((id) => !idSet.has(id))
+        }))
+      }
 
-    job.undoId = get().showToast(
-      label,
-      async () => {
-        if (job.settled) return
-        job.settled = true
-        if (job.timerId !== null) {
-          window.clearTimeout(job.timerId)
-          job.timerId = null
+      const job: PendingCalendarDeleteJob = {
+        id: jobId,
+        eventIds: uniqueIds,
+        timerId: null,
+        undoId: null,
+        settled: false,
+        commit: async () => {
+          if (job.settled) return
+          job.settled = true
+          if (job.timerId !== null) {
+            window.clearTimeout(job.timerId)
+            job.timerId = null
+          }
+          if (job.undoId !== null) {
+            get().removeUndo(job.undoId)
+            job.undoId = null
+          }
+          pendingCalendarDeletes.delete(jobId)
+
+          let firstError: string | undefined
+          for (const id of uniqueIds) {
+            try {
+              const res = await window.glassmail.deleteCalendarEvent(id)
+              if (!res.ok && !firstError) {
+                firstError = res.error || 'Could not delete event'
+              }
+            } catch (err) {
+              if (!firstError) {
+                firstError = err instanceof Error ? err.message : 'Could not delete event'
+              }
+            }
+          }
+          removeHiddenIds()
+          await get().refreshTodayEvents()
+          if (onCommitted) await onCommitted()
+          if (firstError) {
+            get().showToast(firstError, undefined, 4500)
+          }
         }
-        job.undoId = null
-        pendingCalendarDeletes.delete(jobId)
-        removeHiddenIds()
-        await get().refreshTodayEvents()
-        if (onCommitted) await onCommitted()
-        get().showToast('Event restored', undefined, 2500)
-      },
-      delayMs,
-      { expiresAt: Date.now() + delayMs, selfToast: true }
-    )
+      }
+
+      pendingCalendarDeletes.set(jobId, job)
+
+      if (delayMs <= 0) {
+        void job.commit()
+        return
+      }
+
+      job.timerId = window.setTimeout(() => {
+        void job.commit()
+      }, delayMs)
+
+      job.undoId = get().showToast(
+        label,
+        async () => {
+          if (job.settled) return
+          job.settled = true
+          if (job.timerId !== null) {
+            window.clearTimeout(job.timerId)
+            job.timerId = null
+          }
+          job.undoId = null
+          pendingCalendarDeletes.delete(jobId)
+          removeHiddenIds()
+          await get().refreshTodayEvents()
+          if (onCommitted) await onCommitted()
+          get().showToast('Event restored', undefined, 2500)
+        },
+        delayMs,
+        { expiresAt: Date.now() + delayMs, selfToast: true }
+      )
+    })()
   },
   flushPendingCalendarDeletes: async () => {
     const jobs = Array.from(pendingCalendarDeletes.values())
@@ -2135,9 +2573,15 @@ export const useAppStore = create<AppState>((set, get) => ({
         get().showToast('Minimized draft saved to Drafts', undefined, 3500)
       }
     }
-    const accounts = get().accounts
-    const activeIds = get().activeAccountIds
-    const defaultAccId = partial?.accountId || (activeIds.length === 1 ? activeIds[0] : accounts[0]?.id || '')
+    const { accounts, activeAccountIds, activeWorkspaceId, workspaces, settings } = get()
+    const defaultAccId = resolveDefaultSendingAccountId({
+      explicitAccountId: partial?.accountId,
+      activeAccountIds,
+      activeWorkspaceId,
+      workspaces,
+      accounts,
+      defaultSendingAccountId: settings?.defaultSendingAccountId
+    })
     set({
       composer: {
         open: true,
@@ -2237,15 +2681,16 @@ export const useAppStore = create<AppState>((set, get) => ({
       toastTimer = null
     }
     const id = Date.now() + Math.random()
-    const undoId = undo
-      ? get().pushUndo({
-          label: message,
-          undo,
-          expiresAt: opts?.expiresAt,
-          selfToast: opts?.selfToast
-        })
-      : undefined
-    set({ toast: { id, message, undo, undoId, durationMs } })
+    const undoId =
+      undo && !opts?.actionLabel
+        ? get().pushUndo({
+            label: message,
+            undo,
+            expiresAt: opts?.expiresAt,
+            selfToast: opts?.selfToast
+          })
+        : undefined
+    set({ toast: { id, message, undo, undoId, actionLabel: opts?.actionLabel, durationMs } })
     toastTimer = window.setTimeout(() => {
       if (get().toast?.id === id) {
         set({ toast: null })
@@ -2263,54 +2708,128 @@ export const useAppStore = create<AppState>((set, get) => ({
     set({ toast: null })
   },
 
-  queueSendWithUndo: (payload, draftRestore, delaySeconds) => {
+  queueSendWithUndo: (payload, draftRestore, delaySeconds, autosaveKey) => {
     const ms = Math.max(0, delaySeconds) * 1000
-    let timerId: number | null = null
-    let cancelled = false
-    let sendUndoId: number | null = null
+    const jobId = nextUndoSendJobId++
 
-    const doSend = async () => {
-      timerId = null
-      if (sendUndoId !== null) {
-        get().removeUndo(sendUndoId)
-        sendUndoId = null
-      }
-      if (cancelled) return
-      const res = await window.glassmail.sendEmail(payload)
-      if (res.ok) {
-        await get().refreshAll()
-        get().showToast('Message sent', undefined, 3000)
-      } else {
-        get().openComposer(draftRestore)
-        get().showToast(res.error || 'Failed to send message', undefined, 5000)
+    if (!beforeUnloadUndoSendHooked && typeof window !== 'undefined') {
+      beforeUnloadUndoSendHooked = true
+      window.addEventListener('beforeunload', () => {
+        void useAppStore.getState().flushPendingUndoSends()
+      })
+    }
+
+    const job: PendingUndoSendJob = {
+      id: jobId,
+      timerId: null,
+      undoId: null,
+      settled: false,
+      flush: async () => {
+        if (job.settled) return
+        job.settled = true
+        if (job.timerId !== null) {
+          window.clearTimeout(job.timerId)
+          job.timerId = null
+        }
+        if (job.undoId !== null) {
+          get().removeUndo(job.undoId)
+          job.undoId = null
+        }
+        pendingUndoSends.delete(jobId)
+
+        const res = await window.glassmail.sendEmail(payload)
+        if (res.ok) {
+          if (autosaveKey) {
+            void window.glassmail.deleteComposerAutosave?.(autosaveKey).catch(() => undefined)
+          }
+          await get().refreshAll()
+          get().showToast('Message sent', undefined, 3000)
+          return
+        }
+
+        // Never clobber an active non-minimized dirty Composer if a background send fails
+        const activeComposer = get().composer
+        const hasActiveDirtyComposer =
+          activeComposer.open &&
+          !activeComposer.minimized &&
+          (activeComposerDirtyCheck
+            ? activeComposerDirtyCheck()
+            : Boolean(
+                activeComposer.body.trim() ||
+                  activeComposer.bodyHtml?.trim() ||
+                  activeComposer.subject.trim() ||
+                  activeComposer.to.trim() ||
+                  (activeComposer.attachments && activeComposer.attachments.length > 0)
+              ))
+
+        if (hasActiveDirtyComposer) {
+          const saved = await window.glassmail.saveDraft(payload).catch(() => ({ ok: false as const, draftThreadId: undefined }))
+          await get().refreshAll()
+          const failedMsg = res.error ? `Send failed (${res.error}) — saved to Drafts` : 'Send failed — saved to Drafts'
+          get().showToast(
+            failedMsg,
+            async () => {
+              get().setActiveView('mail')
+              await get().setActiveMailbox('drafts')
+              if (saved.ok && saved.draftThreadId) {
+                await get().selectThread(saved.draftThreadId)
+              }
+            },
+            8000,
+            { actionLabel: 'Open Draft', selfToast: true }
+          )
+        } else {
+          get().openComposer(draftRestore)
+          get().showToast(res.error || 'Failed to send message', undefined, 5000)
+        }
       }
     }
 
+    pendingUndoSends.set(jobId, job)
+
     if (ms === 0) {
-      void doSend()
+      void job.flush()
       return
     }
 
     // Independent timer per send so rapid-fire sending of multiple emails/drafts never cancels earlier sends
-    timerId = window.setTimeout(() => {
-      void doSend()
+    job.timerId = window.setTimeout(() => {
+      void job.flush()
     }, ms)
 
-    sendUndoId = get().showToast(
+    job.undoId = get().showToast(
       `Sending message…`,
       async () => {
-        cancelled = true
-        if (timerId !== null) {
-          window.clearTimeout(timerId)
-          timerId = null
+        if (job.settled) return
+        job.settled = true
+        if (job.timerId !== null) {
+          window.clearTimeout(job.timerId)
+          job.timerId = null
         }
-        sendUndoId = null
+        job.undoId = null
+        pendingUndoSends.delete(jobId)
         get().openComposer(draftRestore)
         get().showToast('Send cancelled — draft restored', undefined, 3000)
       },
       ms,
       { expiresAt: Date.now() + ms, selfToast: true }
     )
+  },
+
+  flushPendingUndoSends: async () => {
+    const jobs = Array.from(pendingUndoSends.values())
+    if (jobs.length === 0) return
+    await Promise.all(jobs.map((job) => job.flush()))
+  },
+
+  retryFailedRemoteMutation: async (id) => {
+    await window.glassmail.retryRemoteMutation?.(id)
+    await get().refreshAll()
+  },
+
+  dismissFailedRemoteMutation: async (id) => {
+    await window.glassmail.dismissRemoteMutation?.(id)
+    await get().refreshAll()
   },
 
   triggerSync: async () => {

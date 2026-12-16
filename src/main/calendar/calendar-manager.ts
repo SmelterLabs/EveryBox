@@ -2,9 +2,13 @@ import type { GlassmailDB } from '../db/database'
 import { getGoogleOAuthClientSecret, type SecretStore } from '../security/secrets'
 import type {
   CalendarEvent,
+  CalendarInvite,
+  CalendarRsvpResult,
+  CalendarRsvpStatus,
   CalendarSyncError,
   CalendarSyncResult,
   CreateCalendarEventPayload,
+  ImplicitCalendarEvent,
   OutlookCalendarInfo,
   UpdateCalendarEventPayload
 } from '../../shared/types'
@@ -12,14 +16,21 @@ import { getAuthorizedGoogleClient } from '../mail/gmail-oauth'
 import {
   createGoogleCalendarEvent,
   deleteGoogleCalendarEvent,
+  findGoogleEventByICalUid,
+  listGoogleUserCalendars,
+  respondGoogleCalendarEvent,
   syncGoogleCalendar,
-  updateGoogleCalendarEvent
+  updateGoogleCalendarEvent,
+  type GoogleCalendarSummary
 } from './google-calendar'
 import {
+  buildItipReplyIcs,
   createCalDavEvent,
   deleteCalDavEvent,
   exportEventsToIcs,
   ingestIcsText,
+  respondCalDavEvent,
+  sendItipReplyEmail,
   syncImapAccountCalendars,
   updateCalDavEvent
 } from './caldav-sync'
@@ -133,6 +144,88 @@ export class CalendarManager {
     return this.db.listCalendarEvents(startAt, endAt, accountIds)
   }
 
+  /**
+   * Fetches Google Calendar events for a navigated date range beyond the default -30d..+90d
+   * window, merging results into the local cache without wiping events outside that range.
+   */
+  async syncRange(startAt: number, endAt: number, accountIds?: string[]): Promise<CalendarSyncResult> {
+    if (!Number.isFinite(startAt) || !Number.isFinite(endAt) || endAt <= startAt) {
+      return { synced: 0, errors: [] }
+    }
+    const filterSet = accountIds && accountIds.length > 0 ? new Set(accountIds) : null
+    const accounts = this.db
+      .listAccounts()
+      .filter((a) => a.isEnabled && a.calendarEnabled && !a.isDemo && (!filterSet || filterSet.has(a.id)))
+    const settings = this.db.getSettings()
+    let total = 0
+    const errors: CalendarSyncError[] = []
+
+    await Promise.all(
+      accounts.map(async (account) => {
+        if (account.provider !== 'gmail') return
+        const accountLabel = account.name || account.email
+        try {
+          const clientSecret = getGoogleOAuthClientSecret(settings, this.secrets)
+          if (!settings.googleOAuthClientId || !clientSecret) return
+          const auth = getAuthorizedGoogleClient(
+            account.id,
+            settings.googleOAuthClientId,
+            clientSecret,
+            this.secrets
+          )
+          if (!auth) return
+          const res = await syncGoogleCalendar(account, auth, this.db, {
+            timeMinMs: startAt,
+            timeMaxMs: endAt,
+            mergeRange: true
+          })
+          total += res.synced
+        } catch (err) {
+          errors.push({
+            accountId: account.id,
+            accountName: accountLabel,
+            source: 'google',
+            error: err instanceof Error ? err.message : String(err)
+          })
+        }
+      })
+    )
+
+    const error =
+      errors.length === 0
+        ? undefined
+        : errors.length === 1
+          ? `${errors[0].accountName}: ${errors[0].error}`
+          : `${errors.length} calendar sync errors (${errors[0].accountName}: ${errors[0].error})`
+
+    return { synced: total, errors, error }
+  }
+
+  async listGoogleCalendars(
+    accountId: string
+  ): Promise<{ ok: boolean; calendars: GoogleCalendarSummary[]; error?: string }> {
+    const account = this.db.getAccount(accountId)
+    if (!account || account.provider !== 'gmail') {
+      return { ok: false, calendars: [], error: 'Gmail account not found.' }
+    }
+    const settings = this.db.getSettings()
+    const auth = getAuthorizedGoogleClient(
+      account.id,
+      settings.googleOAuthClientId || '',
+      getGoogleOAuthClientSecret(settings, this.secrets),
+      this.secrets
+    )
+    if (!auth) {
+      return { ok: false, calendars: [], error: 'Gmail calendar authentication is missing or expired.' }
+    }
+    try {
+      const calendars = await listGoogleUserCalendars(auth)
+      return { ok: true, calendars }
+    } catch (err) {
+      return { ok: false, calendars: [], error: err instanceof Error ? err.message : String(err) }
+    }
+  }
+
   findEventForInvite(
     accountId: string,
     uid?: string,
@@ -199,7 +292,7 @@ export class CalendarManager {
     const invite = message?.calendarInvite
     if (!message || !invite) return { ok: false, error: 'Invite not found.' }
     if (invite.calendarEventId) return { ok: true, id: invite.calendarEventId }
-    return this.createEvent({
+    const res = await this.createEvent({
       accountId: message.accountId,
       title: invite.summary,
       location: invite.location,
@@ -208,6 +301,337 @@ export class CalendarManager {
       endAt: Date.parse(invite.endIso),
       allDay: Boolean(invite.allDay)
     })
+    if (res.ok && res.id) {
+      this.db.updateMessageInviteStatus(message.id, invite.status, res.id)
+    }
+    return res
+  }
+
+  private toInviteRsvpStatus(response: CalendarRsvpStatus): CalendarInvite['status'] {
+    if (response === 'accepted') return 'ACCEPTED'
+    if (response === 'tentative') return 'TENTATIVE'
+    return 'DECLINED'
+  }
+
+  /**
+   * Sends a real RSVP for an existing stored calendar event:
+   * - Google Calendar: patches attendees[].responseStatus with sendUpdates: 'all'
+   * - CalDAV: patches ATTENDEE PARTSTAT in-place via ical.js (and sends iTIP REPLY over SMTP if configured)
+   * - Local/demo: updates local attendee status (and sends iTIP REPLY over SMTP if configured for non-demo IMAP)
+   */
+  async respondToEvent(eventId: string, response: CalendarRsvpStatus): Promise<CalendarRsvpResult> {
+    if (response !== 'accepted' && response !== 'tentative' && response !== 'declined') {
+      return { ok: false, error: 'Invalid RSVP response.' }
+    }
+    const ev = this.db.getCalendarEventById(eventId)
+    if (!ev) return { ok: false, error: 'Event not found.' }
+
+    const account = this.db.getAccount(ev.accountId)
+    if (!account) return { ok: false, eventId: ev.id, error: 'Account not found.' }
+
+    if (account.isDemo) {
+      const selfKey = account.email.trim().toLowerCase()
+      let found = false
+      const attendees = ev.attendees.map((a) => {
+        if (a.email.trim().toLowerCase() === selfKey) {
+          found = true
+          return { ...a, status: response }
+        }
+        return a
+      })
+      if (!found) attendees.push({ name: account.name || undefined, email: account.email, status: response })
+      this.db.upsertCalendarEvent({
+        id: ev.id,
+        accountId: ev.accountId,
+        calendarId: ev.calendarId,
+        calendarName: ev.calendarName,
+        remoteId: ev.remoteId,
+        title: ev.title,
+        description: ev.description,
+        descriptionHtml: ev.descriptionHtml,
+        location: ev.location,
+        meetingUrl: ev.meetingUrl,
+        htmlLink: ev.htmlLink,
+        organizer: ev.organizer,
+        startAt: ev.startAt,
+        endAt: ev.endAt,
+        allDay: ev.allDay,
+        attendees,
+        attachments: ev.attachments,
+        status: ev.status,
+        source: ev.source,
+        readOnly: ev.readOnly,
+        caldavObjectUrl: ev.caldavObjectUrl,
+        caldavEtag: ev.caldavEtag
+      })
+      return { ok: true, eventId: ev.id }
+    }
+
+    try {
+      if (ev.source === 'google') {
+        const settings = this.db.getSettings()
+        const auth = getAuthorizedGoogleClient(
+          account.id,
+          settings.googleOAuthClientId || '',
+          getGoogleOAuthClientSecret(settings, this.secrets),
+          this.secrets
+        )
+        if (!auth) return { ok: false, eventId: ev.id, error: 'Gmail calendar auth missing.' }
+        return await respondGoogleCalendarEvent(account, auth, ev, response, this.db)
+      }
+
+      if (ev.source === 'caldav') {
+        const caldavRes = await respondCalDavEvent(account, this.secrets, ev, response, this.db)
+        if (!caldavRes.ok) return caldavRes
+        const organizerEmail = ev.organizer?.email?.trim()
+        if (
+          organizerEmail &&
+          organizerEmail.toLowerCase() !== account.email.trim().toLowerCase() &&
+          account.smtpHost
+        ) {
+          try {
+            const icsContent = buildItipReplyIcs({
+              uid: ev.remoteId || ev.id,
+              summary: ev.title,
+              startAt: ev.startAt,
+              endAt: ev.endAt,
+              allDay: ev.allDay,
+              organizerEmail,
+              organizerName: ev.organizer?.name,
+              attendeeEmail: account.email,
+              attendeeName: account.name || undefined,
+              response
+            })
+            await sendItipReplyEmail(account, this.secrets, {
+              toEmail: organizerEmail,
+              summary: ev.title,
+              response,
+              icsContent
+            })
+          } catch {
+            // CalDAV server already accepted the updated PARTSTAT; SMTP iTIP is best-effort
+          }
+        }
+        return caldavRes
+      }
+
+      if (ev.source === 'local' && !ev.readOnly && account.provider === 'imap') {
+        const organizerEmail = ev.organizer?.email?.trim()
+        if (organizerEmail && organizerEmail.toLowerCase() !== account.email.trim().toLowerCase()) {
+          const icsContent = buildItipReplyIcs({
+            uid: ev.remoteId || ev.id,
+            summary: ev.title,
+            startAt: ev.startAt,
+            endAt: ev.endAt,
+            allDay: ev.allDay,
+            organizerEmail,
+            organizerName: ev.organizer?.name,
+            attendeeEmail: account.email,
+            attendeeName: account.name || undefined,
+            response
+          })
+          const sendRes = await sendItipReplyEmail(account, this.secrets, {
+            toEmail: organizerEmail,
+            summary: ev.title,
+            response,
+            icsContent
+          })
+          if (!sendRes.ok) {
+            return { ok: false, eventId: ev.id, error: sendRes.error }
+          }
+        }
+        const selfKey = account.email.trim().toLowerCase()
+        let found = false
+        const attendees = ev.attendees.map((a) => {
+          if (a.email.trim().toLowerCase() === selfKey) {
+            found = true
+            return { ...a, status: response }
+          }
+          return a
+        })
+        if (!found) attendees.push({ name: account.name || undefined, email: account.email, status: response })
+        this.db.upsertCalendarEvent({
+          id: ev.id,
+          accountId: ev.accountId,
+          calendarId: ev.calendarId,
+          calendarName: ev.calendarName,
+          remoteId: ev.remoteId,
+          title: ev.title,
+          description: ev.description,
+          descriptionHtml: ev.descriptionHtml,
+          location: ev.location,
+          meetingUrl: ev.meetingUrl,
+          htmlLink: ev.htmlLink,
+          organizer: ev.organizer,
+          startAt: ev.startAt,
+          endAt: ev.endAt,
+          allDay: ev.allDay,
+          attendees,
+          attachments: ev.attachments,
+          status: ev.status,
+          source: ev.source,
+          readOnly: ev.readOnly
+        })
+        return { ok: true, eventId: ev.id }
+      }
+
+      return { ok: false, eventId: ev.id, error: 'RSVP is not supported for this calendar source.' }
+    } catch (err) {
+      return { ok: false, eventId: ev.id, error: err instanceof Error ? err.message : String(err) }
+    }
+  }
+
+  /**
+   * Sends a real RSVP to an email calendar invite (never creates a guestless duplicate copy).
+   * Updates Google Calendar attendees[].responseStatus or sends iTIP METHOD:REPLY via CalDAV/SMTP.
+   */
+  async respondToInvite(
+    threadId: string,
+    messageId: string,
+    response: CalendarRsvpStatus
+  ): Promise<CalendarRsvpResult> {
+    if (response !== 'accepted' && response !== 'tentative' && response !== 'declined') {
+      return { ok: false, error: 'Invalid RSVP response.' }
+    }
+    const message = this.db.getThreadDetail(threadId)?.messages.find((m) => m.id === messageId)
+    const invite = message?.calendarInvite
+    if (!message || !invite) return { ok: false, error: 'Invite not found.' }
+    if (invite.status === 'CANCELLED' || invite.method?.toUpperCase() === 'CANCEL') {
+      return { ok: false, error: 'Cannot RSVP to a cancelled meeting.' }
+    }
+    if (invite.calendarMismatch) {
+      return { ok: false, error: 'Invite details do not match the stored calendar event.' }
+    }
+
+    const account = this.db.getAccount(message.accountId)
+    if (!account) return { ok: false, error: 'Account not found.' }
+
+    const inviteStatus = this.toInviteRsvpStatus(response)
+
+    if (invite.calendarEventId) {
+      const res = await this.respondToEvent(invite.calendarEventId, response)
+      if (res.ok) {
+        this.db.updateMessageInviteStatus(message.id, inviteStatus, res.eventId)
+      }
+      return res
+    }
+
+    if (account.isDemo) {
+      this.db.updateMessageInviteStatus(message.id, inviteStatus)
+      return { ok: true }
+    }
+
+    try {
+      if (account.provider === 'gmail') {
+        const settings = this.db.getSettings()
+        const auth = getAuthorizedGoogleClient(
+          account.id,
+          settings.googleOAuthClientId || '',
+          getGoogleOAuthClientSecret(settings, this.secrets),
+          this.secrets
+        )
+        if (!auth) return { ok: false, error: 'Gmail calendar auth missing.' }
+        const remoteEv = await findGoogleEventByICalUid(account, auth, invite.uid, this.db)
+        if (!remoteEv) {
+          return {
+            ok: false,
+            error: 'Matching Google Calendar event not found. Sync your calendar and try again.'
+          }
+        }
+        const res = await respondGoogleCalendarEvent(account, auth, remoteEv, response, this.db)
+        if (res.ok) {
+          this.db.updateMessageInviteStatus(message.id, inviteStatus, remoteEv.id)
+        }
+        return res
+      }
+
+      if (account.provider === 'imap') {
+        const organizerEmail = (invite.organizerEmail || message.from.email || '').trim()
+        if (!organizerEmail) {
+          return { ok: false, error: 'Organizer email address is missing.' }
+        }
+        const startAt = Date.parse(invite.startIso)
+        const parsedEnd = Date.parse(invite.endIso)
+        const safeStart = Number.isFinite(startAt) ? startAt : Date.now()
+        const safeEnd = Number.isFinite(parsedEnd) && parsedEnd > safeStart ? parsedEnd : safeStart + 3600_000
+
+        const icsContent = buildItipReplyIcs({
+          uid: invite.uid,
+          summary: invite.summary,
+          startAt: safeStart,
+          endAt: safeEnd,
+          allDay: Boolean(invite.allDay),
+          organizerEmail,
+          organizerName: invite.organizerName,
+          attendeeEmail: account.email,
+          attendeeName: account.name || undefined,
+          response
+        })
+        const sendRes = await sendItipReplyEmail(account, this.secrets, {
+          toEmail: organizerEmail,
+          summary: invite.summary,
+          response,
+          icsContent
+        })
+        if (!sendRes.ok) {
+          return { ok: false, error: sendRes.error || 'Failed to send RSVP reply.' }
+        }
+        this.db.updateMessageInviteStatus(message.id, inviteStatus)
+        return { ok: true }
+      }
+
+      return { ok: false, error: 'RSVP is not supported for this account type.' }
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) }
+    }
+  }
+
+  /**
+   * Creates a calendar event from an AI-extracted implicit event and persists `addedEventId`
+   * in `thread_ai_meta` so it cannot be duplicated after switching threads or restarting.
+   */
+  async createEventFromImplicit(input: {
+    accountId: string
+    threadId?: string
+    event: ImplicitCalendarEvent
+  }): Promise<{ ok: boolean; id?: string; error?: string }> {
+    if (input.threadId) {
+      const meta = this.db.getThreadAiMeta(input.threadId)
+      const existingAddedId = meta?.implicitEvent?.addedEventId
+      if (existingAddedId) {
+        return { ok: true, id: existingAddedId }
+      }
+    }
+
+    const startAt = Date.parse(input.event.startIso)
+    if (!Number.isFinite(startAt)) {
+      return { ok: false, error: 'Invalid event start time.' }
+    }
+    const parsedEnd = input.event.endIso ? Date.parse(input.event.endIso) : NaN
+    const endAt = Number.isFinite(parsedEnd) && parsedEnd > startAt ? parsedEnd : startAt + 60 * 60_000
+
+    const descriptionParts: string[] = []
+    if (input.event.notes?.trim()) descriptionParts.push(input.event.notes.trim())
+    if (input.threadId) {
+      const detail = this.db.getThreadDetail(input.threadId)
+      if (detail?.subject) {
+        descriptionParts.push(`From email: ${detail.subject}`)
+      }
+    }
+
+    const res = await this.createEvent({
+      accountId: input.accountId,
+      title: input.event.title,
+      description: descriptionParts.join('\n\n'),
+      location: input.event.location,
+      startAt,
+      endAt,
+      allDay: false
+    })
+    if (res.ok && res.id && input.threadId) {
+      this.db.markImplicitEventAdded(input.threadId, res.id)
+    }
+    return res
   }
 
   // Takes a meeting the organizer cancelled off this user's calendar. Nothing is sent to anyone.
@@ -215,8 +639,14 @@ export class CalendarManager {
     const message = this.db.getThreadDetail(threadId)?.messages.find((m) => m.id === messageId)
     const invite = message?.calendarInvite
     if (!message || !invite) return { ok: false, error: 'Invite not found.' }
-    if (invite.status !== 'CANCELLED' && invite.method !== 'CANCEL') {
+    if (invite.status !== 'CANCELLED' && invite.method?.toUpperCase() !== 'CANCEL') {
       return { ok: false, error: 'This meeting has not been cancelled.' }
+    }
+    if (invite.calendarMismatch) {
+      return {
+        ok: false,
+        error: 'Refusing to remove calendar event because the cancellation details do not match the stored event.'
+      }
     }
     const account = this.db.getAccount(message.accountId)
     if (account?.provider === 'outlook-local') {
@@ -225,7 +655,28 @@ export class CalendarManager {
       if (account.caldavUrl) await importOutlookCalendar(account.caldavUrl, account, this.db)
       return { ok: true }
     }
-    return invite.calendarEventId ? this.deleteEvent(invite.calendarEventId) : { ok: true }
+    if (!message.senderVerified) {
+      return {
+        ok: false,
+        error: 'Refusing to remove calendar event because the cancellation sender could not be verified.'
+      }
+    }
+    if (!invite.calendarEventId) {
+      return { ok: false, error: 'No verified matching calendar event found to remove.' }
+    }
+    const stored = this.db.getCalendarEventById(invite.calendarEventId)
+    if (!stored) {
+      return { ok: false, error: 'Calendar event not found.' }
+    }
+    const senderEmail = (message.from?.email || '').trim().toLowerCase()
+    const organizerEmail = (stored.organizer?.email || '').trim().toLowerCase()
+    if (!senderEmail || !organizerEmail || senderEmail !== organizerEmail) {
+      return {
+        ok: false,
+        error: 'Refusing to remove calendar event because the sender does not match the event organizer.'
+      }
+    }
+    return this.deleteEvent(invite.calendarEventId)
   }
 
   async updateEvent(payload: UpdateCalendarEventPayload): Promise<{ ok: boolean; error?: string }> {

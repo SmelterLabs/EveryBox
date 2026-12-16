@@ -1,4 +1,5 @@
 import type ICAL from 'ical.js'
+import type nodemailerNs from 'nodemailer'
 import type { createDAVClient as CreateDAVClientFn } from 'tsdav'
 import { getIcal } from './ical-loader'
 
@@ -10,11 +11,22 @@ async function getCreateDAVClient(): Promise<typeof CreateDAVClientFn> {
   }
   return cachedCreateDAVClient
 }
+
+let cachedNodemailer: typeof nodemailerNs | null = null
+async function getNodemailer(): Promise<typeof nodemailerNs> {
+  if (!cachedNodemailer) {
+    const mod = await import('nodemailer')
+    cachedNodemailer = mod.default ?? (mod as unknown as typeof nodemailerNs)
+  }
+  return cachedNodemailer
+}
 import type { GlassmailDB } from '../db/database'
 import type { SecretStore } from '../security/secrets'
 import type {
   Account,
   CalendarEvent,
+  CalendarRsvpResult,
+  CalendarRsvpStatus,
   CreateCalendarEventPayload,
   UpdateCalendarEventPayload
 } from '../../shared/types'
@@ -71,19 +83,89 @@ async function fetchChecked(
   }
 }
 
-// Only hosts in the configured server's domain are ever contacted, over the configured scheme
+// Well-known multi-label public suffixes (ccTLD second-level registries & shared hosting roots)
+// so distinct tenants under e.g. *.co.uk or *.com.au are never treated as the same domain.
+const MULTI_LABEL_PUBLIC_SUFFIXES = new Set([
+  // UK
+  'ac.uk', 'co.uk', 'gov.uk', 'ltd.uk', 'me.uk', 'net.uk', 'nhs.uk', 'org.uk', 'plc.uk', 'police.uk', 'sch.uk',
+  // Australia & New Zealand
+  'asn.au', 'com.au', 'edu.au', 'gov.au', 'id.au', 'net.au', 'org.au',
+  'ac.nz', 'co.nz', 'gen.nz', 'geek.nz', 'govt.nz', 'iwi.nz', 'kiwi.nz', 'maori.nz', 'mil.nz', 'net.nz', 'org.nz', 'school.nz',
+  // Japan & Korea
+  'ac.jp', 'ad.jp', 'co.jp', 'ed.jp', 'go.jp', 'gr.jp', 'lg.jp', 'ne.jp', 'or.jp',
+  'ac.kr', 'co.kr', 'go.kr', 'hs.kr', 'kg.kr', 'mil.kr', 'ms.kr', 'ne.kr', 'or.kr', 'pe.kr', 're.kr', 'sc.kr',
+  // Americas
+  'agr.br', 'art.br', 'blog.br', 'com.br', 'edu.br', 'emp.br', 'eng.br', 'esp.br', 'etc.br', 'gov.br', 'ind.br', 'inf.br', 'mil.br', 'net.br', 'org.br', 'rec.br', 'srv.br', 'tmp.br', 'tur.br', 'tv.br', 'vlog.br', 'wiki.br',
+  'com.ar', 'edu.ar', 'gob.ar', 'gov.ar', 'int.ar', 'mil.ar', 'net.ar', 'org.ar', 'tur.ar',
+  'com.mx', 'edu.mx', 'gob.mx', 'net.mx', 'org.mx',
+  'com.co', 'edu.co', 'gov.co', 'mil.co', 'net.co', 'nom.co', 'org.co',
+  'com.pe', 'edu.pe', 'gob.pe', 'mil.pe', 'net.pe', 'nom.pe', 'org.pe',
+  'co.ve', 'com.ve', 'edu.ve', 'gob.ve', 'info.ve', 'net.ve', 'org.ve', 'web.ve',
+  'ab.ca', 'bc.ca', 'mb.ca', 'nb.ca', 'nf.ca', 'nl.ca', 'ns.ca', 'nt.ca', 'nu.ca', 'on.ca', 'pe.ca', 'qc.ca', 'sk.ca', 'yk.ca',
+  // Asia
+  'ac.cn', 'com.cn', 'edu.cn', 'gov.cn', 'mil.cn', 'net.cn', 'org.cn',
+  'com.hk', 'edu.hk', 'gov.hk', 'idv.hk', 'net.hk', 'org.hk',
+  'club.tw', 'com.tw', 'ebiz.tw', 'edu.tw', 'game.tw', 'gov.tw', 'idv.tw', 'mil.tw', 'net.tw', 'org.tw',
+  'com.sg', 'edu.sg', 'gov.sg', 'net.sg', 'org.sg', 'per.sg',
+  'ac.in', 'co.in', 'edu.in', 'firm.in', 'gen.in', 'gov.in', 'ind.in', 'mil.in', 'net.in', 'nic.in', 'org.in', 'res.in',
+  'ac.id', 'biz.id', 'co.id', 'desa.id', 'go.id', 'mil.id', 'my.id', 'net.id', 'or.id', 'ponpes.id', 'sch.id', 'web.id',
+  'com.my', 'edu.my', 'gov.my', 'mil.my', 'name.my', 'net.my', 'org.my',
+  'com.ph', 'edu.ph', 'gov.ph', 'i.ph', 'mil.ph', 'net.ph', 'ngo.ph', 'org.ph',
+  'ac.th', 'co.th', 'go.th', 'in.th', 'mi.th', 'net.th', 'or.th',
+  'ac.vn', 'biz.vn', 'com.vn', 'edu.vn', 'gov.vn', 'health.vn', 'info.vn', 'int.vn', 'name.vn', 'net.vn', 'org.vn', 'pro.vn',
+  // Europe, Middle East, Africa
+  'ac.at', 'co.at', 'gv.at', 'or.at',
+  'com.pl', 'edu.pl', 'gov.pl', 'info.pl', 'net.pl', 'org.pl',
+  'com.tr', 'edu.tr', 'gen.tr', 'gov.tr', 'k12.tr', 'mil.tr', 'net.tr', 'org.tr', 'web.tr',
+  'com.ua', 'edu.ua', 'gov.ua', 'in.ua', 'net.ua', 'org.ua',
+  'ac.il', 'co.il', 'gov.il', 'idf.il', 'k12.il', 'muni.il', 'net.il', 'org.il',
+  'ac.za', 'co.za', 'edu.za', 'gov.za', 'law.za', 'mil.za', 'net.za', 'nom.za', 'org.za', 'web.za',
+  'com.eg', 'edu.eg', 'eun.eg', 'gov.eg', 'mil.eg', 'name.eg', 'net.eg', 'org.eg', 'sci.eg',
+  'com.sa', 'edu.sa', 'gov.sa', 'med.sa', 'net.sa', 'org.sa', 'pub.sa', 'sch.sa',
+  'com.ng', 'edu.ng', 'gov.ng', 'i.ng', 'mil.ng', 'mobi.ng', 'name.ng', 'net.ng', 'org.ng', 'sch.ng',
+  'ac.ke', 'co.ke', 'go.ke', 'info.ke', 'me.ke', 'mobi.ke', 'ne.ke', 'or.ke', 'sc.ke',
+  // Common multi-tenant hosting suffixes
+  'amazonaws.com', 'appspot.com', 'azurewebsites.net', 'cloudfront.net', 'github.io', 'herokuapp.com', 'netlify.app', 'pages.dev', 'vercel.app', 'workers.dev'
+])
+
+/**
+ * Returns the public-suffix-aware registrable domain (eTLD+1) for a hostname,
+ * or the normalized IP literal / single-label host (e.g. localhost).
+ * Returns null if the input is empty or is itself a bare public suffix (e.g. "co.uk").
+ */
+export function registrableDomain(rawHost: string): string | null {
+  const host = rawHost.trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '')
+  if (!host) return null
+  // IPv4 or IPv6 literal
+  if (/^\d+(?:\.\d+){3}$/.test(host) || host.includes(':')) return host
+  const labels = host.split('.').filter(Boolean)
+  if (labels.length === 0) return null
+  if (labels.length === 1) return labels[0]
+  const lastTwo = `${labels[labels.length - 2]}.${labels[labels.length - 1]}`
+  if (MULTI_LABEL_PUBLIC_SUFFIXES.has(lastTwo)) {
+    if (labels.length < 3) return null
+    return `${labels[labels.length - 3]}.${lastTwo}`
+  }
+  return lastTwo
+}
+
+export function isSameRegistrableDomain(hostA: string, hostB: string): boolean {
+  const a = registrableDomain(hostA)
+  const b = registrableDomain(hostB)
+  return Boolean(a && b && a === b)
+}
+
+// Only hosts in the configured server's registrable domain are ever contacted, over the configured scheme
 // (providers send clients on to per-user hosts such as p12-caldav.example.com), so discovery and
-// collection URLs the server hands back cannot point the credentials anywhere else
+// collection URLs the server hands back cannot point the credentials anywhere else.
 async function openCalDavClient(account: Account, secrets: SecretStore) {
   if (!account.caldavUrl || !isAllowedCalDavUrl(account.caldavUrl)) return null
   const server = new URL(account.caldavUrl.trim())
-  // The mail password is reused only for a calendar server in the mail server's domain. This
-  // compares the last two host labels, so sites under one public suffix (co.uk) count as one domain.
-  const domainOf = (host: string) =>
-    /^[\d.]+$|:/.test(host) ? host.toLowerCase() : host.toLowerCase().split('.').slice(-2).join('.')
+  // The mail password is reused only for a calendar server in the mail server's registrable domain
+  // (public-suffix-aware, so distinct tenants under e.g. *.co.uk never share credentials).
   const password =
     secrets.get(`caldav_pass:${account.id}`) ||
-    (account.imapHost && domainOf(account.imapHost) === domainOf(server.hostname)
+    (account.imapHost && isSameRegistrableDomain(account.imapHost, server.hostname)
       ? secrets.get(`imap_pass:${account.id}`)
       : null)
   if (!password) return null
@@ -97,7 +179,7 @@ async function openCalDavClient(account: Account, secrets: SecretStore) {
       fetchChecked(
         input,
         init,
-        (url) => url.protocol === server.protocol && domainOf(url.hostname) === domainOf(server.hostname)
+        (url) => url.protocol === server.protocol && isSameRegistrableDomain(url.hostname, server.hostname)
       )
   })
 }
@@ -304,7 +386,6 @@ const VALID_ICS_STATUS = new Set(['CONFIRMED', 'TENTATIVE', 'CANCELLED'])
 // Writes at most MAX_EXPORT_EVENTS events and about MAX_EXPORT_CHARS of text; count is how many went in
 export function exportEventsToIcs(events: CalendarEvent[]): { ics: string; count: number } {
   const fmtUtc = (ms: number) => new Date(ms).toISOString().replace(/[-:]/g, '').split('.')[0] + 'Z'
-  const fmtDate = (ms: number) => new Date(ms).toISOString().slice(0, 10).replace(/-/g, '')
   const lines: string[] = [
     'BEGIN:VCALENDAR',
     'VERSION:2.0',
@@ -321,8 +402,8 @@ export function exportEventsToIcs(events: CalendarEvent[]): { ics: string; count
     lines.push(`UID:${sanitizeIcsSingleLine(ev.remoteId || ev.id)}`)
     lines.push(`DTSTAMP:${fmtUtc(Date.now())}`)
     if (ev.allDay) {
-      lines.push(`DTSTART;VALUE=DATE:${fmtDate(ev.startAt)}`)
-      lines.push(`DTEND;VALUE=DATE:${fmtDate(Math.max(ev.endAt, ev.startAt + 86400_000))}`)
+      lines.push(`DTSTART;VALUE=DATE:${formatLocalIcsDate(ev.startAt)}`)
+      lines.push(`DTEND;VALUE=DATE:${formatLocalAllDayEndIcsDate(ev.startAt, ev.endAt)}`)
     } else {
       lines.push(`DTSTART:${fmtUtc(ev.startAt)}`)
       lines.push(`DTEND:${fmtUtc(ev.endAt)}`)
@@ -511,6 +592,32 @@ function formatLocalIcsDate(ms: number): string {
   return `${y}${m}${day}`
 }
 
+function formatLocalYmdDash(ms: number): string {
+  const d = new Date(ms)
+  const y = d.getFullYear()
+  const m = String(d.getMonth() + 1).padStart(2, '0')
+  const day = String(d.getDate()).padStart(2, '0')
+  return `${y}-${m}-${day}`
+}
+
+function formatLocalAllDayEndIcsDate(startAt: number, endAt: number): string {
+  const startStr = formatLocalIcsDate(startAt)
+  const endStr = formatLocalIcsDate(endAt)
+  if (endStr > startStr) return endStr
+  const d = new Date(startAt)
+  const nextDay = new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1)
+  return formatLocalIcsDate(nextDay.getTime())
+}
+
+function formatLocalAllDayEndYmdDash(startAt: number, endAt: number): string {
+  const startStr = formatLocalYmdDash(startAt)
+  const endStr = formatLocalYmdDash(endAt)
+  if (endStr > startStr) return endStr
+  const d = new Date(startAt)
+  const nextDay = new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1)
+  return formatLocalYmdDash(nextDay.getTime())
+}
+
 function buildCalDavVEventIcs(
   uid: string,
   payload: {
@@ -649,6 +756,304 @@ function matchesCalDavUid(obj: { url?: string; data?: unknown }, uid: string): b
   return false
 }
 
+function rsvpStatusToPartstat(response: CalendarRsvpStatus): 'ACCEPTED' | 'TENTATIVE' | 'DECLINED' {
+  if (response === 'accepted') return 'ACCEPTED'
+  if (response === 'tentative') return 'TENTATIVE'
+  return 'DECLINED'
+}
+
+function stripMailtoPrefix(val: string): string {
+  return val.replace(/^mailto:/i, '').trim()
+}
+
+function findMatchingVEvent(comp: ICAL.Component, uid: string): ICAL.Component | null {
+  const vevents = comp.getAllSubcomponents('vevent')
+  if (vevents.length === 0) return null
+  const cleanUid = uid.trim()
+  const byUid = vevents.filter((v) => String(v.getFirstPropertyValue('uid') || '').trim() === cleanUid)
+  if (byUid.length > 0) {
+    return byUid.find((v) => !v.getFirstProperty('recurrence-id')) || byUid[0]
+  }
+  return vevents.find((v) => !v.getFirstProperty('recurrence-id')) || vevents[0]
+}
+
+/**
+ * Patches an existing VCALENDAR/VEVENT in-place using ical.js so RRULE, EXDATE, VALARM,
+ * ORGANIZER, ATTENDEE PARTSTAT/CN/ROLE, ATTACH, CONFERENCE, VTIMEZONE, and custom X-properties
+ * are preserved instead of being overwritten with a bare VEVENT.
+ */
+export function patchCalDavVEventIcs(
+  rawIcs: string,
+  uid: string,
+  payload: {
+    title: string
+    description?: string
+    location?: string
+    startAt: number
+    endAt: number
+    allDay: boolean
+    attendees?: string[]
+  }
+): string {
+  const ical = getIcal()
+  const jcal = ical.parse(rawIcs)
+  const comp = new ical.Component(jcal)
+  const vevent = findMatchingVEvent(comp, uid)
+  if (!vevent) {
+    return buildCalDavVEventIcs(uid, payload)
+  }
+
+  // Update DTSTAMP
+  vevent.removeAllProperties('dtstamp')
+  const dtstampProp = new ical.Property('dtstamp')
+  dtstampProp.setValue(ical.Time.fromJSDate(new Date(), true))
+  vevent.addProperty(dtstampProp)
+
+  // Update DTSTART / DTEND (remove DURATION to stay RFC 5545 valid)
+  vevent.removeAllProperties('dtstart')
+  vevent.removeAllProperties('dtend')
+  vevent.removeAllProperties('duration')
+
+  if (payload.allDay) {
+    const startProp = new ical.Property('dtstart')
+    startProp.setValue(ical.Time.fromDateString(formatLocalYmdDash(payload.startAt)))
+    vevent.addProperty(startProp)
+
+    const endProp = new ical.Property('dtend')
+    endProp.setValue(ical.Time.fromDateString(formatLocalAllDayEndYmdDash(payload.startAt, payload.endAt)))
+    vevent.addProperty(endProp)
+  } else {
+    const startProp = new ical.Property('dtstart')
+    startProp.setValue(ical.Time.fromJSDate(new Date(payload.startAt), true))
+    vevent.addProperty(startProp)
+
+    const endProp = new ical.Property('dtend')
+    endProp.setValue(ical.Time.fromJSDate(new Date(payload.endAt), true))
+    vevent.addProperty(endProp)
+  }
+
+  // Update SUMMARY, LOCATION, DESCRIPTION
+  vevent.updatePropertyWithValue('summary', payload.title)
+  if (payload.location) {
+    vevent.updatePropertyWithValue('location', payload.location)
+  } else {
+    vevent.removeAllProperties('location')
+  }
+  if (payload.description) {
+    vevent.updatePropertyWithValue('description', payload.description)
+  } else {
+    vevent.removeAllProperties('description')
+  }
+
+  // Update ATTENDEE only when explicitly supplied; preserve existing ATTENDEE properties
+  // (including PARTSTAT, CN, ROLE, RSVP, CUTYPE) for retained attendees.
+  if (payload.attendees !== undefined) {
+    const existingProps = vevent.getAllProperties('attendee')
+    const byEmail = new Map<string, ICAL.Property>()
+    for (const prop of existingProps) {
+      const email = stripMailtoPrefix(String(prop.getFirstValue() || '')).toLowerCase()
+      if (email && !byEmail.has(email)) byEmail.set(email, prop)
+    }
+    vevent.removeAllProperties('attendee')
+    const seen = new Set<string>()
+    for (const raw of payload.attendees) {
+      const email = sanitizeIcsSingleLine(raw)
+      if (!email) continue
+      const key = email.toLowerCase()
+      if (seen.has(key)) continue
+      seen.add(key)
+      const existingProp = byEmail.get(key)
+      if (existingProp) {
+        vevent.addProperty(existingProp)
+      } else {
+        const prop = new ical.Property('attendee')
+        prop.setValue(`mailto:${email}`)
+        vevent.addProperty(prop)
+      }
+    }
+  }
+
+  // Bump SEQUENCE if present
+  const seqVal = vevent.getFirstPropertyValue('sequence')
+  if (seqVal !== null && seqVal !== undefined) {
+    const nextSeq = Number(seqVal)
+    if (Number.isFinite(nextSeq)) {
+      vevent.updatePropertyWithValue('sequence', nextSeq + 1)
+    }
+  }
+
+  return comp.toString()
+}
+
+export function patchCalDavAttendeePartstat(
+  rawIcs: string,
+  uid: string,
+  attendeeEmail: string,
+  attendeeName: string | undefined,
+  response: CalendarRsvpStatus
+): string {
+  const ical = getIcal()
+  const jcal = ical.parse(rawIcs)
+  const comp = new ical.Component(jcal)
+  const vevent = findMatchingVEvent(comp, uid)
+  if (!vevent) return rawIcs
+
+  const partstat = rsvpStatusToPartstat(response)
+  const targetEmail = sanitizeIcsSingleLine(attendeeEmail).toLowerCase()
+  let updated = false
+
+  for (const prop of vevent.getAllProperties('attendee')) {
+    const email = stripMailtoPrefix(String(prop.getFirstValue() || '')).toLowerCase()
+    if (email === targetEmail) {
+      prop.setParameter('partstat', partstat)
+      updated = true
+    }
+  }
+
+  if (!updated && targetEmail) {
+    const prop = new ical.Property('attendee')
+    prop.setParameter('partstat', partstat)
+    if (attendeeName?.trim()) {
+      prop.setParameter('cn', sanitizeIcsSingleLine(attendeeName))
+    }
+    prop.setValue(`mailto:${sanitizeIcsSingleLine(attendeeEmail)}`)
+    vevent.addProperty(prop)
+  }
+
+  vevent.removeAllProperties('dtstamp')
+  const dtstampProp = new ical.Property('dtstamp')
+  dtstampProp.setValue(ical.Time.fromJSDate(new Date(), true))
+  vevent.addProperty(dtstampProp)
+
+  return comp.toString()
+}
+
+export function buildItipReplyIcs(input: {
+  uid: string
+  summary: string
+  startAt: number
+  endAt: number
+  allDay: boolean
+  organizerEmail: string
+  organizerName?: string
+  attendeeEmail: string
+  attendeeName?: string
+  response: CalendarRsvpStatus
+}): string {
+  const fmtUtc = (ms: number) => new Date(ms).toISOString().replace(/[-:]/g, '').split('.')[0] + 'Z'
+  const dateLines = input.allDay
+    ? [
+        `DTSTART;VALUE=DATE:${formatLocalIcsDate(input.startAt)}`,
+        `DTEND;VALUE=DATE:${formatLocalAllDayEndIcsDate(input.startAt, input.endAt)}`
+      ]
+    : [`DTSTART:${fmtUtc(input.startAt)}`, `DTEND:${fmtUtc(input.endAt)}`]
+
+  const orgEmail = sanitizeIcsSingleLine(input.organizerEmail)
+  const orgCn = input.organizerName ? `;CN=${quoteIcsParamValue(input.organizerName)}` : ''
+  const attEmail = sanitizeIcsSingleLine(input.attendeeEmail)
+  const attCn = input.attendeeName ? `;CN=${quoteIcsParamValue(input.attendeeName)}` : ''
+  const partstat = rsvpStatusToPartstat(input.response)
+
+  return (
+    [
+      'BEGIN:VCALENDAR',
+      'VERSION:2.0',
+      'PRODID:-//EveryBox//Calendar//EN',
+      'METHOD:REPLY',
+      'BEGIN:VEVENT',
+      `UID:${sanitizeIcsSingleLine(input.uid)}`,
+      `DTSTAMP:${fmtUtc(Date.now())}`,
+      ...dateLines,
+      `SUMMARY:${escapeIcsText(input.summary || '(No title)')}`,
+      ...(orgEmail ? [`ORGANIZER${orgCn}:mailto:${orgEmail}`] : []),
+      `ATTENDEE;PARTSTAT=${partstat}${attCn}:mailto:${attEmail}`,
+      'END:VEVENT',
+      'END:VCALENDAR'
+    ].join('\r\n') + '\r\n'
+  )
+}
+
+export async function sendItipReplyEmail(
+  account: Account,
+  secrets: SecretStore,
+  input: {
+    toEmail: string
+    summary: string
+    response: CalendarRsvpStatus
+    icsContent: string
+  }
+): Promise<{ ok: boolean; error?: string }> {
+  const pass = account.smtpSeparateAuth
+    ? secrets.get(`smtp_pass:${account.id}`) || secrets.get(`imap_pass:${account.id}`)
+    : secrets.get(`imap_pass:${account.id}`)
+  if (!pass || !account.smtpHost) {
+    return { ok: false, error: 'Missing SMTP credentials or host.' }
+  }
+  const toEmail = sanitizeIcsSingleLine(input.toEmail)
+  if (!toEmail) {
+    return { ok: false, error: 'Organizer email address is missing.' }
+  }
+
+  const label =
+    input.response === 'accepted' ? 'Accepted' : input.response === 'tentative' ? 'Tentative' : 'Declined'
+  const isImplicitTls = account.smtpSecure !== false
+  const nodemailer = await getNodemailer()
+  const transporter = nodemailer.createTransport({
+    host: account.smtpHost,
+    port: account.smtpPort || 465,
+    secure: isImplicitTls,
+    requireTLS: !isImplicitTls,
+    disableUrlAccess: true,
+    disableFileAccess: true,
+    auth: {
+      user: account.smtpSeparateAuth && account.smtpUsername ? account.smtpUsername : account.email,
+      pass
+    }
+  })
+
+  await transporter.sendMail({
+    from: { name: account.name, address: account.email },
+    to: toEmail,
+    subject: `${label}: ${input.summary || 'Meeting'}`,
+    text: `${account.name || account.email} ${label.toLowerCase()} "${input.summary || 'Meeting'}".`,
+    alternatives: [
+      {
+        contentType: 'text/calendar; charset=UTF-8; method=REPLY',
+        content: input.icsContent
+      }
+    ],
+    attachments: [
+      {
+        filename: 'invite.ics',
+        content: input.icsContent,
+        contentType: 'text/calendar; charset=UTF-8; method=REPLY'
+      }
+    ]
+  })
+  return { ok: true }
+}
+
+async function fetchTargetCalDavObject(
+  client: NonNullable<Awaited<ReturnType<typeof openCalDavClient>>>,
+  target: { url?: string },
+  uid: string,
+  objectUrl?: string
+): Promise<{ url: string; etag?: string; data?: unknown } | undefined> {
+  // Fetch ONLY the target object by URL (calendar-multiget) whenever we have its URL.
+  if (objectUrl) {
+    const byUrl = await client.fetchCalendarObjects({
+      calendar: target as never,
+      objectUrls: [objectUrl]
+    })
+    const exact = byUrl.find((obj) => obj.url === objectUrl || matchesCalDavUid(obj, uid))
+    if (exact && typeof exact.url === 'string') return exact
+  }
+  // Fallback for legacy rows without a stored caldavObjectUrl
+  const objects = await client.fetchCalendarObjects({ calendar: target as never })
+  const found = objects.find((obj) => matchesCalDavUid(obj, uid))
+  return found && typeof found.url === 'string' ? found : undefined
+}
+
 export async function updateCalDavEvent(
   account: Account,
   secrets: SecretStore,
@@ -665,32 +1070,53 @@ export async function updateCalDavEvent(
 
   const uid = existing.remoteId || `everybox-${Date.now()}@local`
   const attendees = mergeCalDavAttendees(existing.attendees, payload.attendees)
-  const iCalString = buildCalDavVEventIcs(uid, {
-    ...payload,
-    attendees: attendees.map((a) => a.email)
-  })
 
-  const objects = await client.fetchCalendarObjects({ calendar: target })
-  const match = objects.find((obj) => matchesCalDavUid(obj, uid))
+  const match = await fetchTargetCalDavObject(client, target, uid, existing.caldavObjectUrl)
 
   let caldavObjectUrl = existing.caldavObjectUrl
   let caldavEtag = existing.caldavEtag
   if (match) {
+    const iCalString =
+      typeof match.data === 'string' && match.data.trim()
+        ? patchCalDavVEventIcs(match.data, uid, {
+            title: payload.title,
+            description: payload.description,
+            location: payload.location,
+            startAt: payload.startAt,
+            endAt: payload.endAt,
+            allDay: payload.allDay,
+            attendees: payload.attendees === undefined ? undefined : attendees.map((a) => a.email)
+          })
+        : buildCalDavVEventIcs(uid, {
+            ...payload,
+            attendees: attendees.map((a) => a.email)
+          })
+
     const updateRes = await client.updateCalendarObject({
       calendarObject: {
         ...match,
         data: iCalString
       }
     })
+    if (updateRes && updateRes.ok === false) {
+      return { ok: false, error: `CalDAV update failed (HTTP ${updateRes.status})` }
+    }
     caldavObjectUrl = match.url || existing.caldavObjectUrl
     caldavEtag = updateRes?.headers?.get?.('etag') || match.etag || existing.caldavEtag
   } else {
+    const iCalString = buildCalDavVEventIcs(uid, {
+      ...payload,
+      attendees: attendees.map((a) => a.email)
+    })
     const filename = `${uid}.ics`
     const createRes = await client.createCalendarObject({
       calendar: target,
       filename,
       iCalString
     })
+    if (createRes && createRes.ok === false) {
+      return { ok: false, error: `CalDAV create failed (HTTP ${createRes.status})` }
+    }
     const baseCollectionUrl = target.url.endsWith('/') ? target.url : `${target.url}/`
     caldavObjectUrl =
       createRes?.url && createRes.url.trim() ? createRes.url.trim() : new URL(`./${filename}`, baseCollectionUrl).href
@@ -724,6 +1150,82 @@ export async function updateCalDavEvent(
     caldavEtag
   })
   return { ok: true }
+}
+
+export async function respondCalDavEvent(
+  account: Account,
+  secrets: SecretStore,
+  existing: CalendarEvent,
+  response: CalendarRsvpStatus,
+  db: GlassmailDB
+): Promise<CalendarRsvpResult> {
+  const client = await openCalDavClient(account, secrets)
+  if (!client) return { ok: false, eventId: existing.id, error: 'CalDAV connection unavailable.' }
+
+  const calendars = await client.fetchCalendars()
+  const target = calendars.find((c) => c.url === existing.calendarId) || calendars[0]
+  if (!target?.url) return { ok: false, eventId: existing.id, error: 'CalDAV calendar not found.' }
+
+  const uid = existing.remoteId || existing.id
+  const match = await fetchTargetCalDavObject(client, target, uid, existing.caldavObjectUrl)
+  if (!match || typeof match.data !== 'string' || !match.data.trim()) {
+    return { ok: false, eventId: existing.id, error: 'CalDAV event object not found on server.' }
+  }
+
+  const patchedIcs = patchCalDavAttendeePartstat(match.data, uid, account.email, account.name || undefined, response)
+  const updateRes = await client.updateCalendarObject({
+    calendarObject: {
+      ...match,
+      data: patchedIcs
+    }
+  })
+  if (updateRes && updateRes.ok === false) {
+    return { ok: false, eventId: existing.id, error: `CalDAV RSVP update failed (HTTP ${updateRes.status})` }
+  }
+
+  const selfKey = account.email.trim().toLowerCase()
+  let foundSelf = false
+  const updatedAttendees = existing.attendees.map((a) => {
+    if (a.email.trim().toLowerCase() === selfKey) {
+      foundSelf = true
+      return { ...a, status: response }
+    }
+    return a
+  })
+  if (!foundSelf) {
+    updatedAttendees.push({
+      name: account.name || undefined,
+      email: account.email,
+      status: response
+    })
+  }
+
+  db.upsertCalendarEvent({
+    id: existing.id,
+    accountId: account.id,
+    calendarId: existing.calendarId,
+    calendarName: existing.calendarName,
+    remoteId: uid,
+    title: existing.title,
+    description: existing.description,
+    descriptionHtml: existing.descriptionHtml,
+    location: existing.location,
+    meetingUrl: existing.meetingUrl,
+    htmlLink: existing.htmlLink,
+    organizer: existing.organizer,
+    startAt: existing.startAt,
+    endAt: existing.endAt,
+    allDay: existing.allDay,
+    attendees: updatedAttendees,
+    attachments: existing.attachments,
+    status: existing.status,
+    source: 'caldav',
+    readOnly: existing.readOnly,
+    caldavObjectUrl: match.url || existing.caldavObjectUrl,
+    caldavEtag: updateRes?.headers?.get?.('etag') || match.etag || existing.caldavEtag
+  })
+
+  return { ok: true, eventId: existing.id }
 }
 
 export async function deleteCalDavEvent(

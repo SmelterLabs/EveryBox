@@ -90,7 +90,10 @@ function installMockGlassmail() {
     listVoiceProfiles: vi.fn().mockResolvedValue([]),
     listThreads: vi.fn().mockResolvedValue([]),
     listCalendarEvents: vi.fn().mockResolvedValue([]),
-    loadThreadAiMetaBatch: vi.fn().mockResolvedValue({})
+    loadThreadAiMetaBatch: vi.fn().mockResolvedValue({}),
+    getComposerAutosave: vi.fn().mockResolvedValue(null),
+    saveComposerAutosave: vi.fn().mockResolvedValue({ ok: true }),
+    deleteComposerAutosave: vi.fn().mockResolvedValue({ ok: true })
   }
   ;(window as unknown as { glassmail: typeof refreshMocks }).glassmail = refreshMocks
   return refreshMocks
@@ -444,18 +447,21 @@ describe('Composer minimize and restore', () => {
   })
 
   it('still restores an unrelated thread autosave when switching away from a minimized draft', async () => {
-    localStorage.setItem(
-      'everybox:composerDraft:reply:thread-x',
-      JSON.stringify({
-        accountId: TEST_ACCOUNT.id,
-        toChips: ['eve@example.com'],
-        ccChips: [],
-        bccChips: [],
-        subject: 'Re: Thread X',
-        bodyHtml: '<p>Saved reply for thread X</p>',
-        bodyText: 'Saved reply for thread X',
-        savedAt: Date.now()
-      })
+    glassmail.getComposerAutosave.mockImplementation(async (key: string) =>
+      key === 'reply:thread-x'
+        ? {
+            draftKey: 'reply:thread-x',
+            accountId: TEST_ACCOUNT.id,
+            to: ['eve@example.com'],
+            cc: [],
+            bcc: [],
+            subject: 'Re: Thread X',
+            bodyHtml: '<p>Saved reply for thread X</p>',
+            bodyText: 'Saved reply for thread X',
+            attachments: [],
+            updatedAt: Date.now()
+          }
+        : null
     )
 
     await act(async () => {
@@ -481,6 +487,98 @@ describe('Composer minimize and restore', () => {
 
     const editor = container.querySelector('[role="textbox"][aria-label="Message body"]') as HTMLDivElement
     expect(editor.textContent).toContain('Saved reply for thread X')
+  })
+
+  it('does not re-save or duplicate an existing draft when opened and closed without edits', async () => {
+    await act(async () => {
+      root.render(React.createElement(Composer))
+      useAppStore.getState().openComposer({
+        mode: 'new',
+        accountId: TEST_ACCOUNT.id,
+        to: 'support@example.com',
+        subject: 'Re: [#1234] Privacy question',
+        body: 'Existing draft body',
+        bodyHtml: '<p>Existing draft body</p>',
+        draftThreadId: 'acc-1|draft-thread-1',
+        draftRemoteId: '2221'
+      })
+    })
+
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+    })
+
+    expect(useAppStore.getState().composer.open).toBe(false)
+    expect(glassmail.saveDraft).not.toHaveBeenCalled()
+    expect(useAppStore.getState().toast).toBeNull()
+  })
+
+  it('does not re-save an unmodified minimized existing draft when switching to another composer', async () => {
+    await act(async () => {
+      root.render(React.createElement(Composer))
+      useAppStore.getState().openComposer({
+        mode: 'new',
+        accountId: TEST_ACCOUNT.id,
+        to: 'support@example.com',
+        subject: 'Existing draft',
+        body: 'Unchanged body',
+        bodyHtml: '<p>Unchanged body</p>',
+        draftThreadId: 'acc-1|draft-thread-1',
+        draftRemoteId: '2221'
+      })
+      useAppStore.getState().minimizeComposer()
+    })
+
+    await act(async () => {
+      useAppStore.getState().openComposer({
+        mode: 'new',
+        accountId: TEST_ACCOUNT.id,
+        to: 'other@example.com',
+        subject: 'Another draft',
+        body: 'Other body',
+        bodyHtml: '<p>Other body</p>',
+        draftThreadId: 'acc-1|draft-thread-2',
+        draftRemoteId: '2222'
+      })
+    })
+
+    expect(glassmail.saveDraft).not.toHaveBeenCalled()
+  })
+
+  it('updates an existing draft in place on close when the user edits it', async () => {
+    await act(async () => {
+      root.render(React.createElement(Composer))
+      useAppStore.getState().openComposer({
+        mode: 'new',
+        accountId: TEST_ACCOUNT.id,
+        to: 'support@example.com',
+        subject: 'Existing draft',
+        body: 'Original body',
+        bodyHtml: '<p>Original body</p>',
+        draftThreadId: 'acc-1|draft-thread-1',
+        draftRemoteId: '2221'
+      })
+    })
+
+    const subjectInput = container.querySelector('input[aria-label="Subject"]') as HTMLInputElement
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!
+      setter.call(subjectInput, 'Existing draft (edited)')
+      subjectInput.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+    })
+
+    expect(glassmail.saveDraft).toHaveBeenCalledTimes(1)
+    expect(glassmail.saveDraft).toHaveBeenCalledWith(
+      expect.objectContaining({
+        draftThreadId: 'acc-1|draft-thread-1',
+        draftRemoteId: '2221',
+        subject: 'Existing draft (edited)'
+      })
+    )
   })
 })
 

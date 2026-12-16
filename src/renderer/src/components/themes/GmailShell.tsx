@@ -112,6 +112,7 @@ export const GmailShell: React.FC<{
     runSearch,
     clearSearch,
     toggleCheckThread,
+    ctrlToggleCheckThread,
     checkThreadRange,
     clearCheckedThreads,
     openComposer,
@@ -1402,7 +1403,25 @@ export const GmailShell: React.FC<{
                               e.dataTransfer.effectAllowed = 'move'
                             }}
                             {...getRowHoverProps(t.id)}
-                            onClick={() => void selectThread(t.id)}
+                            onMouseDown={(e) => {
+                              if (e.shiftKey || e.ctrlKey || e.metaKey) e.preventDefault()
+                            }}
+                            onClick={(e) => {
+                              if (e.shiftKey) {
+                                e.preventDefault()
+                                checkThreadRange(t.id, visibleThreadIds)
+                                return
+                              }
+                              if (e.ctrlKey || e.metaKey) {
+                                e.preventDefault()
+                                ctrlToggleCheckThread(t.id, visibleThreadIds)
+                                return
+                              }
+                              if (checkedThreadIds.length > 0) {
+                                clearCheckedThreads()
+                              }
+                              void selectThread(t.id)
+                            }}
                             onDoubleClick={(e) => {
                               e.stopPropagation()
                               void window.glassmail.openThreadWindow(t.id)
@@ -1421,10 +1440,7 @@ export const GmailShell: React.FC<{
                                 e.stopPropagation()
                                 if (e.shiftKey) {
                                   e.preventDefault()
-                                  checkThreadRange(
-                                    t.id,
-                                    threads.map((th) => th.id)
-                                  )
+                                  checkThreadRange(t.id, visibleThreadIds)
                                 }
                               }}
                               onChange={() => toggleCheckThread(t.id)}

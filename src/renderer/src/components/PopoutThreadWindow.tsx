@@ -4,8 +4,13 @@ import { ThreadReader } from './ThreadReader'
 import { Composer } from './Composer'
 import { ConfirmModal } from './ConfirmModal'
 import { AccountBadge } from './AccountIcon'
-import { getEffectiveShortcut, matchesCombo } from '../utils/shortcuts'
+import {
+  hasBlockingOverlay,
+  isEditableKeyboardTarget,
+  matchesShortcutAction
+} from '../utils/shortcuts'
 import { buildReplyComposerState } from '../utils/replyHelper'
+import { formatSnoozeLabel, getTomorrowMorningTime } from '../utils/snoozeTime'
 
 export const PopoutThreadWindow: React.FC<{ threadId: string }> = ({ threadId }) => {
   const {
@@ -22,8 +27,9 @@ export const PopoutThreadWindow: React.FC<{ threadId: string }> = ({ threadId })
     deleteThreadsPermanently,
     snoozeThreads,
     toggleStarThread,
+    toggleReadThread,
     closeConfirm,
-    clearToast
+    performUndo
   } = useAppStore()
 
   const [loaded, setLoaded] = useState(false)
@@ -81,14 +87,7 @@ export const PopoutThreadWindow: React.FC<{ threadId: string }> = ({ threadId })
   // Keyboard shortcuts inside pop-out window
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      const target = e.target as HTMLElement | null
-      const inInput =
-        Boolean(target) &&
-        (target!.tagName === 'INPUT' ||
-          target!.tagName === 'TEXTAREA' ||
-          target!.tagName === 'SELECT' ||
-          target!.isContentEditable ||
-          Boolean(target!.closest?.('[contenteditable="true"], [role="textbox"]')))
+      const inInput = isEditableKeyboardTarget(e.target)
 
       if (e.key === 'Escape' && !composer.open && !confirmDialog && !inInput) {
         e.preventDefault()
@@ -96,17 +95,24 @@ export const PopoutThreadWindow: React.FC<{ threadId: string }> = ({ threadId })
         return
       }
 
-      if (inInput || (composer.open && !composer.minimized) || confirmDialog) return
+      if (
+        inInput ||
+        hasBlockingOverlay({
+          composerOpen: composer.open,
+          composerMinimized: composer.minimized,
+          confirmDialog
+        })
+      ) {
+        return
+      }
 
       const overrides = settings?.shortcuts
-      const match = (id: Parameters<typeof getEffectiveShortcut>[0]) =>
-        matchesCombo(e, getEffectiveShortcut(id, overrides))
+      const match = (id: Parameters<typeof matchesShortcutAction>[1]) =>
+        matchesShortcutAction(e, id, overrides)
 
-      if (match('undo') && toast?.undo) {
+      if (match('undo')) {
         e.preventDefault()
-        const fn = toast.undo
-        clearToast()
-        void fn()
+        void performUndo()
         return
       }
 
@@ -114,17 +120,29 @@ export const PopoutThreadWindow: React.FC<{ threadId: string }> = ({ threadId })
 
       if (match('reply')) {
         e.preventDefault()
-        openComposer(buildReplyComposerState(selectedThread, 'reply'))
+        openComposer(
+          buildReplyComposerState(selectedThread, 'reply', undefined, {
+            outlookPrefixes: settings?.uiTheme === 'outlook-classic'
+          })
+        )
         return
       }
       if (match('replyAll')) {
         e.preventDefault()
-        openComposer(buildReplyComposerState(selectedThread, 'replyAll'))
+        openComposer(
+          buildReplyComposerState(selectedThread, 'replyAll', undefined, {
+            outlookPrefixes: settings?.uiTheme === 'outlook-classic'
+          })
+        )
         return
       }
       if (match('forward')) {
         e.preventDefault()
-        openComposer(buildReplyComposerState(selectedThread, 'forward'))
+        openComposer(
+          buildReplyComposerState(selectedThread, 'forward', undefined, {
+            outlookPrefixes: settings?.uiTheme === 'outlook-classic'
+          })
+        )
         return
       }
       if (match('archive')) {
@@ -144,12 +162,18 @@ export const PopoutThreadWindow: React.FC<{ threadId: string }> = ({ threadId })
       }
       if (match('snooze')) {
         e.preventDefault()
-        void snoozeThreads([selectedThread.id], Date.now() + 24 * 3600_000, 'Tomorrow')
+        const until = getTomorrowMorningTime()
+        void snoozeThreads([selectedThread.id], until, formatSnoozeLabel(until))
         return
       }
       if (match('star')) {
         e.preventDefault()
         void toggleStarThread(selectedThread.id, selectedThread.isStarred)
+        return
+      }
+      if (match('toggleRead')) {
+        e.preventDefault()
+        void toggleReadThread(selectedThread.id, selectedThread.isRead)
         return
       }
     }
@@ -162,14 +186,14 @@ export const PopoutThreadWindow: React.FC<{ threadId: string }> = ({ threadId })
     composer.open,
     composer.minimized,
     confirmDialog,
-    toast,
     openComposer,
     archiveThreads,
     trashThreads,
     deleteThreadsPermanently,
     snoozeThreads,
     toggleStarThread,
-    clearToast
+    toggleReadThread,
+    performUndo
   ])
 
   const account = accounts.find((a) => a.id === selectedThread?.accountId)
@@ -240,10 +264,8 @@ export const PopoutThreadWindow: React.FC<{ threadId: string }> = ({ threadId })
           {toast.undo && (
             <button
               key={toast.id}
-              onClick={async () => {
-                const fn = toast.undo
-                clearToast()
-                if (fn) await fn()
+              onClick={() => {
+                void performUndo()
               }}
               className="relative overflow-visible rounded-lg px-3.5 py-1 text-[13px] font-semibold transition hover:opacity-90"
               style={{ background: 'var(--accent-soft)', color: 'var(--accent-text)' }}

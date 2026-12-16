@@ -35,8 +35,77 @@ export interface GoogleTokens {
   token_type?: string | null
 }
 
+interface CachedGoogleClientEntry {
+  client: OAuth2Client
+  clientId: string
+  clientSecret: string
+  secrets: SecretStore
+  rawTokens: string
+  tokens: GoogleTokens
+  refreshInFlight: Promise<unknown> | null
+}
+
+const authorizedGoogleClients = new Map<string, CachedGoogleClientEntry>()
+
+export function clearAuthorizedGoogleClientCache(accountId?: string): void {
+  if (accountId) {
+    authorizedGoogleClients.delete(accountId)
+  } else {
+    authorizedGoogleClients.clear()
+  }
+}
+
 export function createOAuthClient(clientId: string, clientSecret: string, redirectUri: string): OAuth2Client {
   return createGoogleOAuth2Client(clientId, clientSecret, redirectUri)
+}
+
+function attachRefreshMutex(oauth2: OAuth2Client, entry: CachedGoogleClientEntry): void {
+  const originalRefresh = oauth2.refreshAccessToken.bind(oauth2) as () => Promise<unknown>
+  const originalGetAccessToken = oauth2.getAccessToken.bind(oauth2) as (...args: unknown[]) => Promise<unknown>
+
+  // Serialize concurrent token refreshes on the shared per-account client so simultaneous
+  // sync/send/calendar calls never race on Google's token endpoint or clobber saved tokens.
+  const runSerializedRefresh = async (): Promise<unknown> => {
+    if (entry.refreshInFlight) {
+      return entry.refreshInFlight
+    }
+    const promise = (async () => {
+      return await originalRefresh()
+    })()
+    entry.refreshInFlight = promise
+    try {
+      return await promise
+    } finally {
+      if (entry.refreshInFlight === promise) {
+        entry.refreshInFlight = null
+      }
+    }
+  }
+
+  ;(oauth2 as unknown as { refreshAccessToken: typeof oauth2.refreshAccessToken }).refreshAccessToken =
+    runSerializedRefresh as unknown as typeof oauth2.refreshAccessToken
+
+  ;(oauth2 as unknown as { getAccessToken: typeof oauth2.getAccessToken }).getAccessToken = (async (
+    ...args: unknown[]
+  ) => {
+    // If a refresh is already in flight, wait for it to finish before reading/refreshing the token
+    if (entry.refreshInFlight) {
+      try {
+        await entry.refreshInFlight
+      } catch {
+        // Let the caller's own getAccessToken call surface or recover from the error
+      }
+    }
+    const creds = oauth2.credentials
+    const expiryDate = creds?.expiry_date
+    const needsRefresh =
+      !creds?.access_token || (typeof expiryDate === 'number' && expiryDate <= Date.now() + 60_000)
+    if (needsRefresh && creds?.refresh_token) {
+      await runSerializedRefresh()
+      return { token: oauth2.credentials.access_token ?? null, res: null }
+    }
+    return await originalGetAccessToken(...args)
+  }) as unknown as typeof oauth2.getAccessToken
 }
 
 export function getAuthorizedGoogleClient(
@@ -45,20 +114,65 @@ export function getAuthorizedGoogleClient(
   clientSecret: string,
   secrets: SecretStore
 ): OAuth2Client | null {
-  const raw = secrets.get(`google_tokens:${accountId}`)
-  if (!raw) return null
+  const secretKey = `google_tokens:${accountId}`
+  const raw = secrets.get(secretKey)
+  if (!raw) {
+    authorizedGoogleClients.delete(accountId)
+    return null
+  }
   try {
     const tokens = JSON.parse(raw) as GoogleTokens
+    const existing = authorizedGoogleClients.get(accountId)
+    if (
+      existing &&
+      existing.clientId === clientId &&
+      existing.clientSecret === clientSecret &&
+      existing.secrets === secrets
+    ) {
+      if (existing.rawTokens !== raw) {
+        existing.tokens = tokens
+        existing.rawTokens = raw
+        existing.client.setCredentials(tokens)
+      }
+      return existing.client
+    }
+
     const oauth2 = createOAuthClient(clientId, clientSecret, 'http://127.0.0.1')
     oauth2.setCredentials(tokens)
+
+    const entry: CachedGoogleClientEntry = {
+      client: oauth2,
+      clientId,
+      clientSecret,
+      secrets,
+      rawTokens: raw,
+      tokens,
+      refreshInFlight: null
+    }
+
     oauth2.on('tokens', (newTokens) => {
-      const merged: GoogleTokens = {
-        ...tokens,
-        ...newTokens,
-        refresh_token: newTokens.refresh_token || tokens.refresh_token
+      let baseTokens = entry.tokens
+      const latestRaw = secrets.get(secretKey)
+      if (latestRaw && latestRaw !== entry.rawTokens) {
+        try {
+          baseTokens = JSON.parse(latestRaw) as GoogleTokens
+        } catch {
+          // Keep in-memory tokens if stored JSON is unreadable
+        }
       }
-      secrets.set(`google_tokens:${accountId}`, JSON.stringify(merged))
+      const merged: GoogleTokens = {
+        ...baseTokens,
+        ...newTokens,
+        refresh_token: newTokens.refresh_token || baseTokens.refresh_token
+      }
+      const serialized = JSON.stringify(merged)
+      entry.tokens = merged
+      entry.rawTokens = serialized
+      secrets.set(secretKey, serialized)
     })
+
+    attachRefreshMutex(oauth2, entry)
+    authorizedGoogleClients.set(accountId, entry)
     return oauth2
   } catch {
     return null
