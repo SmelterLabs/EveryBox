@@ -36,6 +36,7 @@ import type { Account, Attachment, EmailAddress, Folder, Message, SendEmailPaylo
 import { extensionFromMimeType } from '../../shared/attachmentUtils'
 import { cleanSnippet } from '../../shared/html-entities'
 import { htmlToText } from '../../shared/html-text'
+import { prepareOutgoingBodies } from './rfc822-builder'
 import {
   classifyCategory,
   detectScamWarning,
@@ -871,14 +872,15 @@ export async function sendImapSmtpMessage(
     }
   })
 
+  const { text, html } = prepareOutgoingBodies(payload.bodyText, payload.bodyHtml)
   const mailOpts = {
     from: { name: account.name, address: account.email },
     to: payload.to.join(', '),
     cc: payload.cc?.length ? payload.cc.join(', ') : undefined,
     bcc: payload.bcc?.length ? payload.bcc.join(', ') : undefined,
     subject: payload.subject,
-    text: payload.bodyText,
-    html: payload.bodyHtml,
+    text: text || undefined,
+    html: html || undefined,
     inReplyTo: payload.replyToMessageId,
     references: payload.replyToMessageId,
     // Attachment bytes are read here, from paths the main process already approved, so

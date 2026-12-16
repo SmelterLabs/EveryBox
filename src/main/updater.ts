@@ -701,6 +701,14 @@ async function checkStableChannel(
   }
 }
 
+function parseTrackedDirtyPaths(porcelainOutput: string): string[] {
+  return porcelainOutput
+    .split(/\r?\n/)
+    .filter((line) => line.length >= 3 && !line.startsWith('??'))
+    .map((line) => line.slice(3).trim())
+    .filter(Boolean)
+}
+
 async function checkMainChannelGit(
   identity: AppVersionInfo,
   repoDir: string,
@@ -733,12 +741,13 @@ async function checkMainChannelGit(
   const [countRes, targetShaRes, statusRes] = await Promise.all([
     execGit(['rev-list', '--count', 'HEAD..origin/main'], repoDir, GIT_LOCAL_TIMEOUT_MS),
     execGit(['rev-parse', '--short', 'origin/main'], repoDir, GIT_LOCAL_TIMEOUT_MS),
-    execGit(['status', '--porcelain'], repoDir, GIT_LOCAL_TIMEOUT_MS)
+    execGit(['status', '--porcelain', '--untracked-files=no'], repoDir, GIT_LOCAL_TIMEOUT_MS)
   ])
 
   const commitsBehind = countRes.ok ? Math.max(0, Number.parseInt(countRes.stdout.trim(), 10) || 0) : 0
   const targetSha = targetShaRes.ok ? targetShaRes.stdout.trim() || undefined : undefined
-  const isDirty = statusRes.ok ? statusRes.stdout.trim().length > 0 : true
+  const dirtyTrackedPaths = statusRes.ok ? parseTrackedDirtyPaths(statusRes.stdout) : []
+  const isDirty = statusRes.ok ? dirtyTrackedPaths.length > 0 : true
   const onMainBranch = identity.gitBranch === 'main'
 
   let recentCommits: UpdateCommitSummary[] = []
@@ -766,8 +775,11 @@ async function checkMainChannelGit(
   let applyBlockedReason: string | undefined
   if (commitsBehind > 0) {
     if (isDirty) {
-      applyBlockedReason =
-        'Local git working tree has uncommitted changes. Commit or stash your changes before updating from Main.'
+      const sample =
+        dirtyTrackedPaths.length > 0
+          ? ` (${dirtyTrackedPaths.slice(0, 3).join(', ')}${dirtyTrackedPaths.length > 3 ? `, +${dirtyTrackedPaths.length - 3} more` : ''})`
+          : ''
+      applyBlockedReason = `Local git working tree has uncommitted changes${sample}. Commit or stash your changes before updating from Main.`
     } else if (!onMainBranch) {
       const branchLabel = identity.gitBranch || 'detached HEAD'
       applyBlockedReason = `Currently checked out on "${branchLabel}". Switch to the main branch before auto-updating from Main.`

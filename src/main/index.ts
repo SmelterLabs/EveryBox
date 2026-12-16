@@ -820,7 +820,7 @@ function registerIpc(): void {
         name: existing?.name || name || email.split('@')[0],
         email,
         color,
-        signatureHtml: existing?.signatureHtml || `<p>Best,<br/>${name}</p>`,
+        signatureHtml: existing?.signatureHtml ?? '',
         isEnabled: true,
         isDemo: false,
         calendarEnabled: true,
@@ -932,7 +932,7 @@ function registerIpc(): void {
         name: input.name || input.email.split('@')[0],
         email: input.email,
         color,
-        signatureHtml: `<p>Best,<br/>${input.name || ''}</p>`,
+        signatureHtml: '',
         isEnabled: true,
         isDemo: false,
         imapHost: input.imapHost,
@@ -2368,6 +2368,7 @@ function registerIpc(): void {
             companionBridge?.stop()
             triageWorker?.stop()
             syncManager?.stop()
+            app.releaseSingleInstanceLock()
             app.relaunch()
             app.exit(0)
           }, 350)

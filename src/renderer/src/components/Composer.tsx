@@ -25,10 +25,13 @@ import { registerComposerDirtyCheck, registerComposerFlush, useAppStore, type Qu
 import { EmailHtmlBody } from './EmailHtmlBody'
 import { sanitizeEmailHtml } from '../utils/sanitizeHtml'
 import {
+  composeOutgoingEmail,
   escapeHtmlText,
   extractPlainTextFromHtml,
+  isAccountSignatureEnabled,
   plainTextToRichHtml,
-  sanitizeRichHtml
+  sanitizeRichHtml,
+  splitDraftHtml
 } from '../utils/composerHtml'
 import { AccountBadge } from './AccountIcon'
 import { formatQuotedReplyHtml, formatQuotedReplyText } from '../utils/replyHelper'
@@ -65,6 +68,7 @@ interface SavedDraftSnapshot {
   bodyText: string
   attachments?: ComposerAttachment[]
   quotedMessage?: QuotedMessageContext
+  restoredQuotedHtml?: string
   savedAt: number
 }
 
@@ -151,9 +155,18 @@ async function loadAutosave(key: string, accountId?: string): Promise<SavedDraft
     const saved = await window.glassmail.getComposerAutosave?.(key, accountId || undefined)
     if (!saved) return null
     let quotedMessage: QuotedMessageContext | undefined
+    let restoredQuotedHtml = ''
     if (saved.quotedMessageJson) {
       try {
-        quotedMessage = JSON.parse(saved.quotedMessageJson) as QuotedMessageContext
+        const parsed = JSON.parse(saved.quotedMessageJson) as
+          | QuotedMessageContext
+          | { quotedMessage?: QuotedMessageContext; restoredQuotedHtml?: string }
+        if (parsed && typeof parsed === 'object' && ('quotedMessage' in parsed || 'restoredQuotedHtml' in parsed)) {
+          quotedMessage = parsed.quotedMessage
+          restoredQuotedHtml = typeof parsed.restoredQuotedHtml === 'string' ? parsed.restoredQuotedHtml : ''
+        } else {
+          quotedMessage = parsed as QuotedMessageContext
+        }
       } catch {
         quotedMessage = undefined
       }
@@ -168,6 +181,7 @@ async function loadAutosave(key: string, accountId?: string): Promise<SavedDraft
       bodyText: saved.bodyText || '',
       attachments: Array.isArray(saved.attachments) ? saved.attachments : [],
       quotedMessage,
+      restoredQuotedHtml,
       savedAt: saved.updatedAt
     }
   } catch {
@@ -188,7 +202,12 @@ function persistAutosave(key: string, snap: SavedDraftSnapshot): void {
       bodyHtml: snap.bodyHtml,
       bodyText: snap.bodyText,
       attachments: snap.attachments || [],
-      quotedMessageJson: snap.quotedMessage ? JSON.stringify(snap.quotedMessage) : undefined
+      quotedMessageJson:
+        snap.restoredQuotedHtml
+          ? JSON.stringify({ quotedMessage: snap.quotedMessage, restoredQuotedHtml: snap.restoredQuotedHtml })
+          : snap.quotedMessage
+            ? JSON.stringify(snap.quotedMessage)
+            : undefined
     })
     .catch(() => {
       // ignore persistence errors
@@ -544,9 +563,11 @@ export const Composer: React.FC = () => {
   const [aiLoading, setAiLoading] = useState(false)
   const [aiProviderLabel, setAiProviderLabel] = useState<string | null>(null)
 
-  // Quoted original message preview (for replies)
+  // Quoted original message preview (for replies & reopened drafts) and per-message signature toggle
   const [showQuotedPreview, setShowQuotedPreview] = useState(true)
   const [includeQuotedInSend, setIncludeQuotedInSend] = useState(true)
+  const [restoredQuotedHtml, setRestoredQuotedHtml] = useState('')
+  const [includeSignature, setIncludeSignature] = useState(true)
 
   const autosaveKey = composer.replyToThreadId
     ? `reply:${composer.replyToThreadId}`
@@ -589,7 +610,16 @@ export const Composer: React.FC = () => {
     const initCc = parseAddressList(composer.cc)
     const initBcc = parseAddressList(composer.bcc)
     const initSubject = composer.subject
-    const initHtml = composer.bodyHtml ? sanitizeRichHtml(composer.bodyHtml) : plainTextToRichHtml(composer.body)
+    let initHtml = ''
+    let initRestoredQuote = ''
+    if (composer.bodyHtml) {
+      const split = splitDraftHtml(composer.bodyHtml)
+      initHtml = split.bodyHtml
+      initRestoredQuote = composer.quotedMessage ? '' : split.quotedHtml || composer.restoredQuotedHtml || ''
+    } else {
+      initHtml = plainTextToRichHtml(composer.body)
+      initRestoredQuote = composer.quotedMessage ? '' : composer.restoredQuotedHtml || ''
+    }
     const initAttachments = composer.attachments || []
 
     const applyHydration = (saved: SavedDraftSnapshot | null) => {
@@ -609,6 +639,7 @@ export const Composer: React.FC = () => {
       let finalBcc = initBcc
       let finalSubject = initSubject
       let finalHtml = initHtml
+      let finalRestoredQuote = initRestoredQuote
       let finalAttachments = initAttachments
 
       if (shouldRestoreAutosave && saved) {
@@ -619,7 +650,8 @@ export const Composer: React.FC = () => {
         if (saved.ccChips.length > 0 && finalCc.length === 0) finalCc = saved.ccChips
         if (saved.bccChips.length > 0 && finalBcc.length === 0) finalBcc = saved.bccChips
         if (saved.subject && !finalSubject) finalSubject = saved.subject
-        finalHtml = saved.bodyHtml ? sanitizeRichHtml(saved.bodyHtml) : plainTextToRichHtml(saved.bodyText)
+        finalHtml = saved.bodyHtml ? splitDraftHtml(saved.bodyHtml).bodyHtml : plainTextToRichHtml(saved.bodyText)
+        finalRestoredQuote = composer.quotedMessage ? '' : saved.restoredQuotedHtml || finalRestoredQuote
         if (saved.attachments && saved.attachments.length > 0 && finalAttachments.length === 0) {
           finalAttachments = saved.attachments
         }
@@ -628,6 +660,7 @@ export const Composer: React.FC = () => {
         setSaveStatus('idle')
       }
 
+      const finalAccount = accounts.find((a) => a.id === finalAccountId) || accounts[0]
       setAccountId(finalAccountId)
       setToChips(finalTo)
       setToInput('')
@@ -640,6 +673,8 @@ export const Composer: React.FC = () => {
       setSubject(finalSubject)
       setBodyHtml(finalHtml)
       setBodyText(extractPlainTextFromHtml(finalHtml))
+      setRestoredQuotedHtml(finalRestoredQuote)
+      setIncludeSignature(isAccountSignatureEnabled(finalAccount, settings))
       setAttachments(finalAttachments)
       setAiPrompt('')
       setAiProviderLabel(null)
@@ -690,10 +725,11 @@ export const Composer: React.FC = () => {
     composer.bodyHtml,
     composer.accountId,
     composer.quotedMessage,
+    composer.restoredQuotedHtml,
     autosaveKey
   ])
 
-  const hasQuoted = Boolean(composer.quotedMessage)
+  const hasQuoted = Boolean(composer.quotedMessage || restoredQuotedHtml)
   const isDirty = Boolean(
     bodyText.trim() ||
       attachments.length > 0 ||
@@ -721,6 +757,7 @@ export const Composer: React.FC = () => {
         bodyText,
         attachments,
         quotedMessage: composer.quotedMessage,
+        restoredQuotedHtml,
         savedAt: Date.now()
       })
       setSaveStatus('saved')
@@ -749,7 +786,8 @@ export const Composer: React.FC = () => {
     bodyHtml,
     bodyText,
     attachments,
-    composer.quotedMessage
+    composer.quotedMessage,
+    restoredQuotedHtml
   ])
 
   // Track active rich-text formatting states under the caret
@@ -811,20 +849,35 @@ export const Composer: React.FC = () => {
   }, [composer.open, isMinimized, composer.mode, toChips.length, toInput])
 
   const activeAccount = accounts.find((a) => a.id === accountId) || accounts[0]
+  const accountSignatureEnabled = isAccountSignatureEnabled(activeAccount, settings)
+  const sanitizedSignaturePreview =
+    accountSignatureEnabled && activeAccount?.signatureHtml?.trim()
+      ? sanitizeRichHtml(activeAccount.signatureHtml)
+      : ''
 
-  const buildHtml = () => {
-    const contentHtml = sanitizeRichHtml(bodyHtml) || plainTextToRichHtml(bodyText)
-    const sig = activeAccount?.signatureHtml ? `<br/>${sanitizeEmailHtml(activeAccount.signatureHtml).html}` : ''
-    const quoted =
-      includeQuotedInSend && composer.quotedMessage ? sanitizeEmailHtml(formatQuotedReplyHtml(composer.quotedMessage)).html : ''
-    return `${contentHtml}${sig}${quoted}`
+  const buildComposed = () => {
+    const quotedHtml = composer.quotedMessage
+      ? sanitizeEmailHtml(formatQuotedReplyHtml(composer.quotedMessage)).html
+      : restoredQuotedHtml
+    const quotedText = composer.quotedMessage
+      ? formatQuotedReplyText(composer.quotedMessage)
+      : restoredQuotedHtml
+        ? `\n\n${extractPlainTextFromHtml(restoredQuotedHtml)}`
+        : ''
+    return composeOutgoingEmail({
+      bodyHtml,
+      bodyText,
+      signatureHtml: activeAccount?.signatureHtml,
+      signatureEnabled: includeSignature && accountSignatureEnabled,
+      quotedHtml,
+      quotedText,
+      includeQuoted: includeQuotedInSend
+    })
   }
 
-  const buildPlainText = () => {
-    const quoted =
-      includeQuotedInSend && composer.quotedMessage ? formatQuotedReplyText(composer.quotedMessage) : ''
-    return `${bodyText}${quoted}`
-  }
+  const buildHtml = () => buildComposed().bodyHtml
+
+  const buildPlainText = () => buildComposed().bodyText
 
   const makeDraftRestore = () => ({
     mode: composer.mode,
@@ -840,7 +893,8 @@ export const Composer: React.FC = () => {
     draftThreadId: composer.draftThreadId,
     draftRemoteId: composer.draftRemoteId,
     attachments,
-    quotedMessage: composer.quotedMessage
+    quotedMessage: composer.quotedMessage,
+    restoredQuotedHtml: composer.quotedMessage ? undefined : restoredQuotedHtml || undefined
   })
 
   // Flush current dirty draft to Drafts folder when switching away from a minimized draft
@@ -924,6 +978,7 @@ export const Composer: React.FC = () => {
       bodyText,
       attachments,
       quotedMessage: composer.quotedMessage,
+      restoredQuotedHtml,
       savedAt: Date.now()
     }
     persistAutosave(autosaveKey, snapshot)
@@ -1058,6 +1113,11 @@ export const Composer: React.FC = () => {
 
   const sendShortcut = getEffectiveShortcut('send', settings?.shortcuts)
 
+  // Always invoke the latest render's handlers from keydown so toggles like
+  // includeSignature, includeQuotedInSend, and restoredQuotedHtml are never stale.
+  const keyHandlersRef = useRef({ initiateSend, handleSafeClose })
+  keyHandlersRef.current = { initiateSend, handleSafeClose }
+
   useEffect(() => {
     if (!composer.open || isMinimized) return
     const onKey = (e: KeyboardEvent) => {
@@ -1068,7 +1128,7 @@ export const Composer: React.FC = () => {
       }
       if (matchesCombo(e, sendShortcut)) {
         e.preventDefault()
-        initiateSend()
+        keyHandlersRef.current.initiateSend()
         return
       }
       if (e.key === 'Escape') {
@@ -1078,7 +1138,7 @@ export const Composer: React.FC = () => {
           setShowSchedule(false)
           setShowLinkPopover(false)
         } else {
-          void handleSafeClose()
+          void keyHandlersRef.current.handleSafeClose()
         }
       }
     }
@@ -1088,23 +1148,10 @@ export const Composer: React.FC = () => {
     composer.open,
     isMinimized,
     sendShortcut,
-    accountId,
-    toChips,
-    toInput,
-    ccChips,
-    ccInput,
-    bccChips,
-    bccInput,
-    subject,
-    bodyHtml,
-    bodyText,
-    attachments,
-    includeQuotedInSend,
     showAccountMenu,
     showSnippets,
     showSchedule,
-    showLinkPopover,
-    isDirty
+    showLinkPopover
   ])
 
   if (!composer.open) return null
@@ -1123,6 +1170,7 @@ export const Composer: React.FC = () => {
       bodyText,
       attachments,
       quotedMessage: composer.quotedMessage,
+      restoredQuotedHtml,
       savedAt: Date.now()
     })
     const res = await window.glassmail.saveDraft({
@@ -1559,6 +1607,7 @@ export const Composer: React.FC = () => {
                         type="button"
                         onClick={() => {
                           setAccountId(a.id)
+                          setIncludeSignature(isAccountSignatureEnabled(a, settings))
                           setShowAccountMenu(false)
                         }}
                         className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left transition hover:bg-[var(--bg-hover)]"
@@ -1838,6 +1887,14 @@ export const Composer: React.FC = () => {
                 const cleaned = sanitizeRichHtml(html)
                 document.execCommand('insertHTML', false, cleaned)
                 syncFromEditorDom()
+                return
+              }
+              const plain = e.clipboardData.getData('text/plain')
+              if (plain && /\r?\n/.test(plain)) {
+                e.preventDefault()
+                const formatted = plainTextToRichHtml(plain)
+                document.execCommand('insertHTML', false, formatted)
+                syncFromEditorDom()
               }
             }}
             onDragStart={() => {
@@ -1865,8 +1922,41 @@ export const Composer: React.FC = () => {
             className={`composer-editor px-6 py-4 ${hasQuoted ? 'min-h-[120px] shrink-0' : 'min-h-[220px] flex-1'}`}
           />
 
-          {composer.quotedMessage && (
+          {sanitizedSignaturePreview && (
             <div
+              data-testid="composer-signature-preview"
+              className="mx-6 mb-3 mt-1 rounded-xl border px-3.5 py-2.5"
+              style={{
+                borderColor: 'var(--border-subtle)',
+                background: 'var(--bg-elevated)',
+                opacity: includeSignature ? 1 : 0.55
+              }}
+            >
+              <div className="flex items-center justify-between gap-2 text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                <span className="font-medium uppercase tracking-wider">Signature</span>
+                <label className="flex cursor-pointer items-center gap-1.5">
+                  <input
+                    type="checkbox"
+                    checked={includeSignature}
+                    onChange={(e) => setIncludeSignature(e.target.checked)}
+                    className="h-3.5 w-3.5 rounded accent-[var(--accent)]"
+                  />
+                  Include signature
+                </label>
+              </div>
+              {includeSignature && (
+                <div
+                  className="composer-editor mt-1.5 text-[12.5px] leading-relaxed"
+                  style={{ color: 'var(--text-secondary)' }}
+                  dangerouslySetInnerHTML={{ __html: sanitizedSignaturePreview }}
+                />
+              )}
+            </div>
+          )}
+
+          {(composer.quotedMessage || restoredQuotedHtml) && (
+            <div
+              data-testid="composer-quoted-section"
               className="mx-6 mb-5 mt-2 flex flex-1 flex-col rounded-xl border"
               style={{
                 borderColor: 'var(--border-subtle)',
@@ -1887,22 +1977,26 @@ export const Composer: React.FC = () => {
                 >
                   {showQuotedPreview ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
                   <span className="truncate">
-                    {composer.quotedMessage.isForward ? (
-                      <>
-                        Forwarded message from{' '}
-                        <strong style={{ color: 'var(--text-primary)' }}>{composer.quotedMessage.fromName}</strong>
-                      </>
+                    {composer.quotedMessage ? (
+                      composer.quotedMessage.isForward ? (
+                        <>
+                          Forwarded message from{' '}
+                          <strong style={{ color: 'var(--text-primary)' }}>{composer.quotedMessage.fromName}</strong>
+                        </>
+                      ) : (
+                        <>
+                          On{' '}
+                          {new Date(composer.quotedMessage.date).toLocaleString([], {
+                            month: 'short',
+                            day: 'numeric',
+                            hour: 'numeric',
+                            minute: '2-digit'
+                          })}
+                          , <strong style={{ color: 'var(--text-primary)' }}>{composer.quotedMessage.fromName}</strong> wrote
+                        </>
+                      )
                     ) : (
-                      <>
-                        On{' '}
-                        {new Date(composer.quotedMessage.date).toLocaleString([], {
-                          month: 'short',
-                          day: 'numeric',
-                          hour: 'numeric',
-                          minute: '2-digit'
-                        })}
-                        , <strong style={{ color: 'var(--text-primary)' }}>{composer.quotedMessage.fromName}</strong> wrote
-                      </>
+                      'Quoted original message'
                     )}
                   </span>
                 </button>
@@ -1925,7 +2019,15 @@ export const Composer: React.FC = () => {
                   className="mx-3.5 my-3 select-text border-l-2 pl-3.5 text-[12.5px]"
                   style={{ borderColor: 'var(--border-strong)' }}
                 >
-                  <EmailHtmlBody html={composer.quotedMessage.bodyHtml} message={{ from: { name: composer.quotedMessage.fromName, email: composer.quotedMessage.fromEmail } }} scale={0.94} />
+                  {composer.quotedMessage ? (
+                    <EmailHtmlBody
+                      html={composer.quotedMessage.bodyHtml}
+                      message={{ from: { name: composer.quotedMessage.fromName, email: composer.quotedMessage.fromEmail } }}
+                      scale={0.94}
+                    />
+                  ) : (
+                    <EmailHtmlBody html={restoredQuotedHtml} scale={0.94} />
+                  )}
                 </div>
               )}
             </div>

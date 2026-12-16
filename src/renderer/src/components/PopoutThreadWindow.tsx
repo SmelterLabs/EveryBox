@@ -84,7 +84,11 @@ export const PopoutThreadWindow: React.FC<{ threadId: string }> = ({ threadId })
       const target = e.target as HTMLElement | null
       const inInput =
         Boolean(target) &&
-        (target!.tagName === 'INPUT' || target!.tagName === 'TEXTAREA' || target!.isContentEditable)
+        (target!.tagName === 'INPUT' ||
+          target!.tagName === 'TEXTAREA' ||
+          target!.tagName === 'SELECT' ||
+          target!.isContentEditable ||
+          Boolean(target!.closest?.('[contenteditable="true"], [role="textbox"]')))
 
       if (e.key === 'Escape' && !composer.open && !confirmDialog && !inInput) {
         e.preventDefault()
@@ -174,7 +178,7 @@ export const PopoutThreadWindow: React.FC<{ threadId: string }> = ({ threadId })
     <div className="flex h-screen w-screen flex-col overflow-hidden" style={{ background: 'var(--bg-main)' }}>
       {/* Native draggable title bar with space on right for Windows caption buttons */}
       <header
-        className="app-drag flex h-9 shrink-0 items-center gap-2 border-b pl-3.5 pr-36"
+        className="app-drag app-titlebar-right-inset flex h-9 shrink-0 items-center gap-2 border-b pl-3.5"
         style={{
           background: 'var(--bg-sidebar)',
           borderColor: 'var(--border-subtle)'

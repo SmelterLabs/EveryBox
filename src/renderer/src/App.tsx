@@ -260,7 +260,8 @@ export const App: React.FC = () => {
         (target!.tagName === 'INPUT' ||
           target!.tagName === 'TEXTAREA' ||
           target!.tagName === 'SELECT' ||
-          target!.isContentEditable)
+          target!.isContentEditable ||
+          Boolean(target!.closest?.('[contenteditable="true"], [role="textbox"]')))
 
       const overrides = settings?.shortcuts
       const match = (id: Parameters<typeof getEffectiveShortcut>[0]) =>
@@ -300,7 +301,7 @@ export const App: React.FC = () => {
         return
       }
 
-      if (inInput) return
+      if (inInput || (composer.open && !composer.minimized)) return
 
       if (match('undo')) {
         e.preventDefault()
@@ -435,6 +436,8 @@ export const App: React.FC = () => {
   }, [
     settingsOpen,
     moveToPopover?.open,
+    composer.open,
+    composer.minimized,
     settings?.shortcuts,
     activeView,
     selectedThreadId,
@@ -733,7 +736,7 @@ export const App: React.FC = () => {
     <div className="flex h-screen w-screen flex-col overflow-hidden" style={{ background: 'var(--bg-main)' }}>
       {/* Top Bar (with space on right for native Windows caption buttons) */}
       <header
-        className="app-drag flex h-12 shrink-0 items-center justify-between gap-2 sm:gap-3 border-b pl-3 pr-2 sm:pr-36"
+        className="app-drag app-titlebar-right-inset flex h-12 shrink-0 items-center justify-between gap-2 sm:gap-3 border-b pl-3"
         style={{
           background: 'var(--bg-sidebar)',
           borderColor: 'var(--border-subtle)'
@@ -763,7 +766,7 @@ export const App: React.FC = () => {
               e.preventDefault()
               void runSearch(searchQuery)
             }}
-            className="app-no-drag relative flex w-full max-w-[560px] items-center gap-2 rounded-full border py-1 pl-1.5 pr-3 transition focus-within:border-[var(--accent)]"
+            className="app-no-drag relative flex min-w-0 w-full max-w-[560px] items-center gap-2 rounded-full border py-1 pl-1.5 pr-3 transition focus-within:border-[var(--accent)]"
             style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-strong)' }}
           >
             {/* Account Scope Selector Pill (All accounts by default, or pick any single account) */}

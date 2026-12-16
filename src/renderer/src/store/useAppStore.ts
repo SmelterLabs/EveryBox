@@ -74,6 +74,7 @@ export interface ComposerState {
   draftRemoteId?: string
   attachments?: ComposerAttachment[]
   quotedMessage?: QuotedMessageContext
+  restoredQuotedHtml?: string
 }
 
 export interface UndoItem {
@@ -1922,7 +1923,8 @@ export const useAppStore = create<AppState>((set, get) => ({
         draftThreadId: partial?.draftThreadId,
         draftRemoteId: partial?.draftRemoteId,
         attachments: partial?.attachments || [],
-        quotedMessage: partial?.quotedMessage
+        quotedMessage: partial?.quotedMessage,
+        restoredQuotedHtml: partial?.restoredQuotedHtml
       }
     })
   },
