@@ -87,6 +87,7 @@ export const App: React.FC = () => {
     setStarredThreads,
     setReadThreads,
     toggleCheckThread,
+    checkThreadRange,
     clearCheckedThreads,
     clearToast,
     performUndo,
@@ -394,6 +395,33 @@ export const App: React.FC = () => {
       if (match('inboxHome')) {
         e.preventDefault()
         void selectThread(null)
+        return
+      }
+
+      if (
+        activeView === 'mail' &&
+        e.shiftKey &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey &&
+        (e.key === 'ArrowDown' || e.key === 'ArrowUp')
+      ) {
+        e.preventDefault()
+        const orderedIds = visibleThreadIds.length > 0 ? visibleThreadIds : threads.map((t) => t.id)
+        if (orderedIds.length === 0) return
+        const curIdx = selectedThreadId ? orderedIds.indexOf(selectedThreadId) : -1
+        const targetId =
+          e.key === 'ArrowDown'
+            ? curIdx === -1
+              ? orderedIds[0]
+              : orderedIds[Math.min(orderedIds.length - 1, curIdx + 1)]
+            : curIdx === -1
+              ? orderedIds[orderedIds.length - 1]
+              : orderedIds[Math.max(0, curIdx - 1)]
+        if (targetId) {
+          checkThreadRange(targetId, orderedIds)
+          if (targetId !== selectedThreadId) void selectThread(targetId)
+        }
         return
       }
 
