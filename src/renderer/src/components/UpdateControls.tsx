@@ -95,7 +95,7 @@ export const UpdateAvailableButton: React.FC<{ compact?: boolean }> = ({ compact
       onClick={openUpdateDialog}
       title={tooltip}
       aria-label="Update available"
-      className={`app-no-drag inline-flex shrink-0 items-center gap-1.5 rounded-full font-semibold text-white transition hover:brightness-110 active:scale-[0.98] ${
+      className={`app-no-drag inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full font-semibold text-white transition hover:brightness-110 active:scale-[0.98] ${
         compact ? 'px-2.5 py-0.5 text-[11px]' : 'px-3 py-1 text-[12px]'
       }`}
       style={{
