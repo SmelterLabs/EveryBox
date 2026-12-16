@@ -6,6 +6,13 @@ import { plainTextToSafeHtml } from '../utils/sanitizeHtml'
 import { AIDraftCard, buildAIDraftSendPayload } from './AIDraftCard'
 import { AISetupCard, isRendererAIUnconfigured } from './AISetupCard'
 import { buildReplyComposerState } from '../utils/replyHelper'
+import {
+  formatComboForDisplay,
+  getEffectiveShortcut,
+  hasBlockingOverlay,
+  isEditableKeyboardTarget,
+  matchesShortcutAction
+} from '../utils/shortcuts'
 import type { ThreadAIBundle, ThreadDetail, ThreadPreDraft } from '../../../shared/types'
 
 const BUNDLE_LABELS: Record<ThreadAIBundle, string> = {
@@ -46,8 +53,13 @@ function formatImplicitEventTime(startIso: string, endIso?: string): string {
 export const TriageView: React.FC = () => {
   const {
     settings,
+    settingsOpen,
     accounts,
     composer,
+    confirmDialog,
+    commandPaletteOpen,
+    shortcutHelpOpen,
+    moveToPopover,
     threads,
     preDrafts,
     threadAiMeta,
@@ -56,6 +68,8 @@ export const TriageView: React.FC = () => {
     trashThreads,
     deleteThreadsPermanently,
     snoozeThreads,
+    toggleStarThread,
+    toggleReadThread,
     openComposer,
     queueSendWithUndo,
     setActiveView,
@@ -81,7 +95,16 @@ export const TriageView: React.FC = () => {
 
   const aiUnconfigured = isRendererAIUnconfigured(settings?.ai)
 
-  const currentSummary = threads[index]
+  const clampedIndex = threads.length > 0 ? Math.min(index, threads.length - 1) : 0
+
+  useEffect(() => {
+    setIndex((cur) => {
+      const next = Math.min(cur, Math.max(0, threads.length - 1))
+      return next === cur ? cur : next
+    })
+  }, [threads.length])
+
+  const currentSummary = threads[clampedIndex]
   const aiMeta = currentSummary ? threadAiMeta[currentSummary.id] : undefined
   const loadingDraft = Boolean(detail) && draftingThreadId === detail?.id
 
@@ -133,48 +156,83 @@ export const TriageView: React.FC = () => {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (composer.open && !composer.minimized) return
-      const target = e.target as HTMLElement | null
       if (
-        target &&
-        (target instanceof HTMLInputElement ||
-          target instanceof HTMLTextAreaElement ||
-          target instanceof HTMLSelectElement ||
-          target.isContentEditable ||
-          Boolean(target.closest?.('[contenteditable="true"], [role="textbox"]')))
+        hasBlockingOverlay({
+          composerOpen: composer.open,
+          composerMinimized: composer.minimized,
+          confirmDialog,
+          commandPaletteOpen,
+          shortcutHelpOpen,
+          settingsOpen,
+          moveToPopoverOpen: moveToPopover?.open
+        })
       ) {
         return
       }
+      if (isEditableKeyboardTarget(e.target)) {
+        return
+      }
       if (e.key === 'Escape') {
+        e.preventDefault()
         setActiveView('mail')
         return
       }
       if (!currentSummary) return
-      const k = e.key.toLowerCase()
-      if (e.key === 'Delete' || e.key === 'Backspace') {
+
+      const overrides = settings?.shortcuts
+      const match = (id: Parameters<typeof matchesShortcutAction>[1]) =>
+        matchesShortcutAction(e, id, overrides)
+
+      if (match('permanentDelete')) {
         e.preventDefault()
-        if (e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
-          void deleteThreadsPermanently([currentSummary.id])
-        } else if (!e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
-          void trashThreads([currentSummary.id])
-        }
-      } else if (k === 'e') {
+        void deleteThreadsPermanently([currentSummary.id])
+      } else if (match('delete')) {
+        e.preventDefault()
+        void trashThreads([currentSummary.id])
+      } else if (match('archive')) {
+        e.preventDefault()
         void archiveThreads([currentSummary.id])
-      } else if (k === 'h' || k === 'b') {
+      } else if (match('snooze')) {
+        e.preventDefault()
         void snoozeThreads([currentSummary.id], Date.now() + 24 * 3600_000, 'Tomorrow')
-      } else if (k === 'j') {
-        setIndex((i) => Math.min(threads.length - 1, i + 1))
-      } else if (k === 'k') {
+      } else if (match('star')) {
+        e.preventDefault()
+        void toggleStarThread(currentSummary.id, currentSummary.isStarred)
+      } else if (match('toggleRead')) {
+        e.preventDefault()
+        void toggleReadThread(currentSummary.id, currentSummary.isRead)
+      } else if (match('nextThread')) {
+        e.preventDefault()
+        setIndex((i) => Math.min(Math.max(0, threads.length - 1), i + 1))
+      } else if (match('prevThread')) {
+        e.preventDefault()
         setIndex((i) => Math.max(0, i - 1))
-      } else if (k === 'r') {
+      } else if (match('reply') || match('replyAll') || match('forward')) {
+        e.preventDefault()
+        const mode: 'reply' | 'replyAll' | 'forward' = match('replyAll')
+          ? 'replyAll'
+          : match('forward')
+            ? 'forward'
+            : 'reply'
         if (detail) {
-          openComposer(buildReplyComposerState(detail, 'reply'))
+          openComposer(
+            buildReplyComposerState(detail, mode, undefined, {
+              outlookPrefixes: settings?.uiTheme === 'outlook-classic'
+            })
+          )
         } else {
           openComposer({
-            mode: 'reply',
+            mode,
             accountId: currentSummary.accountId,
-            to: currentSummary.latestFrom.email,
-            subject: /^re:/i.test(currentSummary.subject) ? currentSummary.subject : `Re: ${currentSummary.subject}`,
+            to: mode === 'forward' ? '' : currentSummary.latestFrom.email,
+            subject:
+              mode === 'forward'
+                ? /^fwd?:/i.test(currentSummary.subject)
+                  ? currentSummary.subject
+                  : `Fwd: ${currentSummary.subject}`
+                : /^re:/i.test(currentSummary.subject)
+                  ? currentSummary.subject
+                  : `Re: ${currentSummary.subject}`,
             replyToThreadId: currentSummary.id
           })
         }
@@ -182,11 +240,37 @@ export const TriageView: React.FC = () => {
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [currentSummary, detail, threads.length, composer.open, composer.minimized])
+  }, [
+    currentSummary,
+    detail,
+    threads.length,
+    composer.open,
+    composer.minimized,
+    confirmDialog,
+    commandPaletteOpen,
+    shortcutHelpOpen,
+    settingsOpen,
+    moveToPopover?.open,
+    settings?.shortcuts,
+    settings?.uiTheme,
+    archiveThreads,
+    trashThreads,
+    deleteThreadsPermanently,
+    snoozeThreads,
+    toggleStarThread,
+    toggleReadThread,
+    openComposer,
+    setActiveView
+  ])
 
-  const left = Math.max(0, threads.length - index)
+  const left = Math.max(0, threads.length - clampedIndex)
   const progressPct = Math.min(100, Math.round(((totalInitial - left) / totalInitial) * 100))
   const latestMsg = detail ? detail.messages[detail.messages.length - 1] : undefined
+  const archiveKey = formatComboForDisplay(getEffectiveShortcut('archive', settings?.shortcuts))
+  const deleteKey = formatComboForDisplay(getEffectiveShortcut('delete', settings?.shortcuts))
+  const snoozeKey = formatComboForDisplay(getEffectiveShortcut('snooze', settings?.shortcuts))
+  const replyKey = formatComboForDisplay(getEffectiveShortcut('reply', settings?.shortcuts))
+  const nextKey = formatComboForDisplay(getEffectiveShortcut('nextThread', settings?.shortcuts))
 
   return (
     <div className="relative flex h-full flex-1 flex-col overflow-hidden" style={{ background: 'var(--bg-main)' }}>
@@ -212,7 +296,7 @@ export const TriageView: React.FC = () => {
 
       {/* Focused Single Conversation */}
       <div className="flex-1 overflow-y-auto px-8 pb-24 pt-8">
-        {!detail ? (
+        {!currentSummary ? (
           <div className="mx-auto mt-20 max-w-md text-center">
             <CheckCircle2 size={42} className="mx-auto" style={{ color: 'var(--success)' }} />
             <h2 className="mt-4 text-[22px] font-semibold">Inbox zero!</h2>
@@ -226,6 +310,10 @@ export const TriageView: React.FC = () => {
             >
               Back to Inbox
             </button>
+          </div>
+        ) : !detail ? (
+          <div className="mx-auto mt-20 max-w-md text-center text-[13.5px]" style={{ color: 'var(--text-muted)' }}>
+            Loading conversation…
           </div>
         ) : (
           <div className="mx-auto max-w-[740px]">
@@ -576,7 +664,7 @@ export const TriageView: React.FC = () => {
               className="flex items-center gap-1.5 hover:opacity-80"
             >
               <kbd className="rounded border px-1.5 py-0.5 text-[10.5px]" style={{ borderColor: 'var(--border-strong)' }}>
-                E
+                {archiveKey}
               </kbd>
               Archive
             </button>
@@ -585,7 +673,7 @@ export const TriageView: React.FC = () => {
               className="flex items-center gap-1.5 hover:opacity-80"
             >
               <kbd className="rounded border px-1.5 py-0.5 text-[10.5px]" style={{ borderColor: 'var(--border-strong)' }}>
-                Del
+                {deleteKey}
               </kbd>
               Delete
             </button>
@@ -596,7 +684,7 @@ export const TriageView: React.FC = () => {
               className="flex items-center gap-1.5 hover:opacity-80"
             >
               <kbd className="rounded border px-1.5 py-0.5 text-[10.5px]" style={{ borderColor: 'var(--border-strong)' }}>
-                H
+                {snoozeKey}
               </kbd>
               Tomorrow
             </button>
@@ -619,16 +707,16 @@ export const TriageView: React.FC = () => {
               className="flex items-center gap-1.5 hover:opacity-80"
             >
               <kbd className="rounded border px-1.5 py-0.5 text-[10.5px]" style={{ borderColor: 'var(--border-strong)' }}>
-                R
+                {replyKey}
               </kbd>
               Reply
             </button>
             <button
-              onClick={() => setIndex((i) => Math.min(threads.length - 1, i + 1))}
+              onClick={() => setIndex((i) => Math.min(Math.max(0, threads.length - 1), i + 1))}
               className="flex items-center gap-1.5 hover:opacity-80"
             >
               <kbd className="rounded border px-1.5 py-0.5 text-[10.5px]" style={{ borderColor: 'var(--border-strong)' }}>
-                J
+                {nextKey}
               </kbd>
               Skip
             </button>

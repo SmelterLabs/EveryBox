@@ -7,8 +7,22 @@ export interface ShortcutDefinition {
   category: 'Mail Actions' | 'Navigation' | 'App & Search'
   defaultWin: string
   defaultMac: string
+  aliases?: string[]
   allowInInput?: boolean
 }
+
+export interface BlockingOverlayState {
+  composerOpen?: boolean
+  composerMinimized?: boolean
+  confirmDialog?: unknown
+  commandPaletteOpen?: boolean
+  shortcutHelpOpen?: boolean
+  settingsOpen?: boolean
+  moveToPopoverOpen?: boolean
+}
+
+/** Conflict-free Composer snippet shortcut (replaces Alt+Ctrl+S which collides with AltGr / dictation). */
+export const COMPOSER_SNIPPET_SHORTCUT = 'Mod+Shift+S'
 
 export const SHORTCUT_DEFINITIONS: ShortcutDefinition[] = [
   {
@@ -36,8 +50,9 @@ export const SHORTCUT_DEFINITIONS: ShortcutDefinition[] = [
     id: 'compose',
     label: 'New message',
     category: 'Mail Actions',
-    defaultWin: 'Mod+N',
-    defaultMac: 'Mod+N',
+    defaultWin: 'C',
+    defaultMac: 'C',
+    aliases: ['Mod+N'],
     allowInInput: true
   },
   {
@@ -52,22 +67,25 @@ export const SHORTCUT_DEFINITIONS: ShortcutDefinition[] = [
     id: 'reply',
     label: 'Reply',
     category: 'Mail Actions',
-    defaultWin: 'Mod+R',
-    defaultMac: 'Mod+R'
+    defaultWin: 'R',
+    defaultMac: 'R',
+    aliases: ['Mod+R']
   },
   {
     id: 'replyAll',
     label: 'Reply all',
     category: 'Mail Actions',
-    defaultWin: 'Mod+Shift+R',
-    defaultMac: 'Mod+Shift+R'
+    defaultWin: 'A',
+    defaultMac: 'A',
+    aliases: ['Mod+Shift+R']
   },
   {
     id: 'forward',
     label: 'Forward',
     category: 'Mail Actions',
-    defaultWin: 'Mod+Shift+F',
-    defaultMac: 'Mod+Shift+F'
+    defaultWin: 'F',
+    defaultMac: 'F',
+    aliases: ['Mod+Shift+F']
   },
   {
     id: 'star',
@@ -80,8 +98,9 @@ export const SHORTCUT_DEFINITIONS: ShortcutDefinition[] = [
     id: 'toggleRead',
     label: 'Mark read / unread',
     category: 'Mail Actions',
-    defaultWin: 'Mod+U',
-    defaultMac: 'Mod+U'
+    defaultWin: 'U',
+    defaultMac: 'U',
+    aliases: ['Mod+U']
   },
   {
     id: 'snooze',
@@ -101,15 +120,17 @@ export const SHORTCUT_DEFINITIONS: ShortcutDefinition[] = [
     id: 'nextThread',
     label: 'Next email',
     category: 'Navigation',
-    defaultWin: 'ArrowDown',
-    defaultMac: 'ArrowDown'
+    defaultWin: 'J',
+    defaultMac: 'J',
+    aliases: ['ArrowDown']
   },
   {
     id: 'prevThread',
     label: 'Previous email',
     category: 'Navigation',
-    defaultWin: 'ArrowUp',
-    defaultMac: 'ArrowUp'
+    defaultWin: 'K',
+    defaultMac: 'K',
+    aliases: ['ArrowUp']
   },
   {
     id: 'inboxHome',
@@ -124,7 +145,7 @@ export const SHORTCUT_DEFINITIONS: ShortcutDefinition[] = [
     category: 'App & Search',
     defaultWin: 'Mod+F',
     defaultMac: 'Mod+F',
-    allowInInput: true
+    aliases: ['/']
   },
   {
     id: 'commandPalette',
@@ -146,6 +167,34 @@ export const SHORTCUT_DEFINITIONS: ShortcutDefinition[] = [
 
 const DEF_BY_ID = new Map(SHORTCUT_DEFINITIONS.map((d) => [d.id, d]))
 
+export function isEditableKeyboardTarget(target: EventTarget | null): boolean {
+  if (!target || typeof target !== 'object') return false
+  const el = target as HTMLElement
+  const tag = typeof el.tagName === 'string' ? el.tagName.toUpperCase() : ''
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true
+  if (el.isContentEditable) return true
+  if (typeof el.closest === 'function' && Boolean(el.closest('[contenteditable="true"], [role="textbox"]'))) {
+    return true
+  }
+  return false
+}
+
+export function hasBlockingOverlay(state: BlockingOverlayState): boolean {
+  return Boolean(
+    (state.composerOpen && !state.composerMinimized) ||
+      state.confirmDialog ||
+      state.commandPaletteOpen ||
+      state.shortcutHelpOpen ||
+      state.settingsOpen ||
+      state.moveToPopoverOpen
+  )
+}
+
+export function hasModifierKey(combo: string): boolean {
+  const parts = combo.split('+').map((p) => p.trim()).filter(Boolean)
+  return parts.includes('Mod') || parts.includes('Alt')
+}
+
 export function getDefaultShortcut(id: ShortcutActionId): string {
   const def = DEF_BY_ID.get(id)
   if (!def) return ''
@@ -158,6 +207,34 @@ export function getEffectiveShortcut(
 ): string {
   const custom = overrides?.[id]?.trim()
   return custom || getDefaultShortcut(id)
+}
+
+export function getShortcutCombos(
+  id: ShortcutActionId,
+  overrides?: Partial<Record<ShortcutActionId, string>>
+): string[] {
+  const custom = overrides?.[id]?.trim()
+  if (custom) return [custom]
+  const def = DEF_BY_ID.get(id)
+  if (!def) return []
+  const primary = isMac ? def.defaultMac : def.defaultWin
+  return [primary, ...(def.aliases || [])]
+}
+
+export function matchesShortcutAction(
+  e: KeyboardEvent,
+  id: ShortcutActionId,
+  overrides?: Partial<Record<ShortcutActionId, string>>,
+  options?: { inInput?: boolean }
+): boolean {
+  const def = DEF_BY_ID.get(id)
+  if (!def) return false
+  const combos = getShortcutCombos(id, overrides)
+  const inInput = Boolean(options?.inInput)
+  return combos.some((combo) => {
+    if (inInput && (!def.allowInInput || !hasModifierKey(combo))) return false
+    return matchesCombo(e, combo)
+  })
 }
 
 function normalizeKeyName(key: string): string | null {
