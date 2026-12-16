@@ -224,7 +224,7 @@ export function stripTrackingPixels(html: string): { html: string; trackersBlock
     })
     const widthIsTiny = width.px !== null && width.px <= 1
     const heightIsTiny = height.px !== null && height.px <= 1
-    const is1x1 = widthIsTiny && heightIsTiny
+    const is1x1 = (widthIsTiny && (!height.present || heightIsTiny)) || (heightIsTiny && !width.present)
     const isHidden = /display\s*:\s*none|visibility\s*:\s*hidden|opacity\s*:\s*0(?:\D|$)/i.test(tag)
     const srcMatch = tag.match(/\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'<>`]+))/i)
     const src = (srcMatch?.[1] ?? srcMatch?.[2] ?? srcMatch?.[3] ?? '').trim().toLowerCase()
@@ -238,7 +238,7 @@ export function stripTrackingPixels(html: string): { html: string; trackersBlock
     }
 
     const isLayoutSpacer = LAYOUT_SPACER_SRC_RE.test(src) || LAYOUT_SPACER_ATTR_RE.test(tag)
-    const is1x1Tracker = is1x1 && isRemoteSrc && !isLayoutSpacer && TRACKER_1X1_URL_RE.test(src)
+    const is1x1Tracker = is1x1 && isRemoteSrc && (!isLayoutSpacer || TRACKER_1X1_URL_RE.test(src))
 
     if (isKnownTracker || isHidden || is1x1Tracker) {
       count += 1

@@ -303,6 +303,62 @@ describe('TriageView shortcut isolation and index clamping', () => {
     })
     expect(archiveThreads).not.toHaveBeenCalled()
   })
+
+  it('lets ArrowDown and ArrowUp scroll in Triage while J/K and custom overrides navigate threads', async () => {
+    const t1 = makeThreadDetail('t-1', 'First long email')
+    const t2 = makeThreadDetail('t-2', 'Second email')
+    installMockGlassmail({ 't-1': t1, 't-2': t2 })
+
+    useAppStore.setState({
+      settings: makeSettings(),
+      accounts: TEST_ACCOUNTS,
+      threads: [makeThreadSummary('t-1', 'First long email'), makeThreadSummary('t-2', 'Second email')],
+      composer: { open: false, minimized: false, sessionId: 0, mode: 'new', accountId: 'acc-1', to: '', cc: '', bcc: '', subject: '', body: '', attachments: [] },
+      confirmDialog: null,
+      commandPaletteOpen: false,
+      shortcutHelpOpen: false,
+      settingsOpen: false,
+      moveToPopover: null
+    })
+
+    await act(async () => {
+      root.render(React.createElement(TriageView))
+    })
+
+    expect(container.textContent).toContain('First long email')
+
+    // ArrowDown must not skip to thread 2 or preventDefault (so the message scrolls)
+    const downEvent = new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true })
+    await act(async () => {
+      window.dispatchEvent(downEvent)
+    })
+    expect(downEvent.defaultPrevented).toBe(false)
+    expect(container.textContent).toContain('First long email')
+
+    // J advances to thread 2
+    const jEvent = new KeyboardEvent('keydown', { key: 'j', bubbles: true, cancelable: true })
+    await act(async () => {
+      window.dispatchEvent(jEvent)
+    })
+    expect(jEvent.defaultPrevented).toBe(true)
+    expect(container.textContent).toContain('Second email')
+
+    // ArrowUp must not skip back to thread 1 or preventDefault
+    const upEvent = new KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true, cancelable: true })
+    await act(async () => {
+      window.dispatchEvent(upEvent)
+    })
+    expect(upEvent.defaultPrevented).toBe(false)
+    expect(container.textContent).toContain('Second email')
+
+    // K goes back to thread 1
+    const kEvent = new KeyboardEvent('keydown', { key: 'k', bubbles: true, cancelable: true })
+    await act(async () => {
+      window.dispatchEvent(kEvent)
+    })
+    expect(kEvent.defaultPrevented).toBe(true)
+    expect(container.textContent).toContain('First long email')
+  })
 })
 
 describe('PopoutThreadWindow undo and single-key shortcuts', () => {

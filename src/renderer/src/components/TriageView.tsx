@@ -201,10 +201,10 @@ export const TriageView: React.FC = () => {
       } else if (match('toggleRead')) {
         e.preventDefault()
         void toggleReadThread(currentSummary.id, currentSummary.isRead)
-      } else if (match('nextThread')) {
+      } else if (matchesShortcutAction(e, 'nextThread', overrides, { includeAliases: false })) {
         e.preventDefault()
         setIndex((i) => Math.min(Math.max(0, threads.length - 1), i + 1))
-      } else if (match('prevThread')) {
+      } else if (matchesShortcutAction(e, 'prevThread', overrides, { includeAliases: false })) {
         e.preventDefault()
         setIndex((i) => Math.max(0, i - 1))
       } else if (match('reply') || match('replyAll') || match('forward')) {

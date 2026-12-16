@@ -225,11 +225,14 @@ export function matchesShortcutAction(
   e: KeyboardEvent,
   id: ShortcutActionId,
   overrides?: Partial<Record<ShortcutActionId, string>>,
-  options?: { inInput?: boolean }
+  options?: { inInput?: boolean; includeAliases?: boolean }
 ): boolean {
   const def = DEF_BY_ID.get(id)
   if (!def) return false
-  const combos = getShortcutCombos(id, overrides)
+  const combos =
+    options?.includeAliases === false
+      ? [getEffectiveShortcut(id, overrides)].filter(Boolean)
+      : getShortcutCombos(id, overrides)
   const inInput = Boolean(options?.inInput)
   return combos.some((combo) => {
     if (inInput && (!def.allowInInput || !hasModifierKey(combo))) return false
@@ -271,7 +274,12 @@ export function matchesCombo(e: KeyboardEvent, combo: string): boolean {
   if (hasOtherMod) return false
   if (hasMod !== needMod) return false
   if (e.altKey !== needAlt) return false
-  if (e.shiftKey !== needShift) return false
+  const isSinglePunctuation = targetKey.length === 1 && !/[a-z0-9]/i.test(targetKey)
+  if (isSinglePunctuation) {
+    if (needShift && !e.shiftKey) return false
+  } else if (e.shiftKey !== needShift) {
+    return false
+  }
 
   const pressed = normalizeKeyName(e.key)
   if (!pressed) return false

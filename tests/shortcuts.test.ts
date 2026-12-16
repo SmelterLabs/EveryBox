@@ -104,7 +104,23 @@ describe('unified shortcut map and gating helpers', () => {
     expect(matchesShortcutAction(keyEvent({ key: 'k' }), 'prevThread')).toBe(true)
     expect(matchesShortcutAction(keyEvent({ key: 'ArrowUp' }), 'prevThread')).toBe(true)
     expect(matchesShortcutAction(keyEvent({ key: '/' }), 'search')).toBe(true)
+    expect(matchesShortcutAction(keyEvent({ key: '/', shiftKey: true }), 'search')).toBe(true)
+    expect(matchesShortcutAction(keyEvent({ key: '?', shiftKey: true }), 'search')).toBe(false)
     expect(matchesShortcutAction(keyEvent({ key: 'f', ctrlKey: true }), 'search')).toBe(true)
+  })
+
+  it('supports excluding aliases when primary-only matching is required', () => {
+    expect(matchesShortcutAction(keyEvent({ key: 'j' }), 'nextThread', undefined, { includeAliases: false })).toBe(true)
+    expect(
+      matchesShortcutAction(keyEvent({ key: 'ArrowDown' }), 'nextThread', undefined, { includeAliases: false })
+    ).toBe(false)
+    expect(matchesShortcutAction(keyEvent({ key: 'k' }), 'prevThread', undefined, { includeAliases: false })).toBe(true)
+    expect(matchesShortcutAction(keyEvent({ key: 'ArrowUp' }), 'prevThread', undefined, { includeAliases: false })).toBe(
+      false
+    )
+    expect(
+      matchesShortcutAction(keyEvent({ key: 'n' }), 'nextThread', { nextThread: 'N' }, { includeAliases: false })
+    ).toBe(true)
   })
 
   it('prevents Mod+F and single-key shortcuts from hijacking inputs', () => {
