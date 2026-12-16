@@ -52,6 +52,18 @@ function createIsolatedCliWorkdir(): { dir: string; emptyMcpConfig: string; clea
   }
 }
 
+// Reused isolated workdir for Claude CLI so each invocation does not create a new
+// ~/.claude/projects/<random-temp-dir> entry that leaks as an empty directory.
+export function getSharedClaudeCliWorkdir(): { dir: string; emptyMcpConfig: string } {
+  const dir = join(tmpdir(), 'everybox-claude-cli-workdir')
+  mkdirSync(dir, { recursive: true })
+  const emptyMcpConfig = join(dir, 'empty-mcp.json')
+  if (!existsSync(emptyMcpConfig)) {
+    writeFileSync(emptyMcpConfig, JSON.stringify({ mcpServers: {} }), 'utf8')
+  }
+  return { dir, emptyMcpConfig }
+}
+
 // Folders a command-line tool is never started from: the working folder (where.exe and a bare
 // name both look there first) and the app's own folder.
 const untrustedCliDirs = (): string[] => [process.cwd(), dirname(process.execPath)]
@@ -175,6 +187,8 @@ export function stripThinkingTags(raw: string): string {
 
 export type AIPriority = 'interactive' | 'background'
 
+export type AIStreamCallback = (delta: string, accumulated: string) => void
+
 export type SecretReader = Pick<SecretStore, 'get'>
 
 export interface AICompletionRequest {
@@ -184,6 +198,8 @@ export interface AICompletionRequest {
   jsonMode?: boolean
   maxTokens?: number
   priority?: AIPriority
+  onToken?: AIStreamCallback
+  signal?: AbortSignal
 }
 
 // The one way mail-derived text enters a prompt. Angle brackets in the text become look-alike
@@ -195,20 +211,44 @@ export function fenceUntrusted(text: string): string {
   return `<untrusted_email_data boundary="${boundary}">\n${body}\n</untrusted_email_data boundary="${boundary}">`
 }
 
+interface ActiveBackgroundTask {
+  controller: AbortController
+  preempted: boolean
+}
+
 class AIPriorityQueue {
   private active = 0
   private readonly interactive: (() => void)[] = []
   private readonly background: (() => void)[] = []
+  private readonly activeBackground = new Set<ActiveBackgroundTask>()
 
-  constructor(private readonly maxConcurrent: number) {}
+  constructor(
+    private readonly maxConcurrent: number,
+    private readonly opts?: { preemptBackground?: boolean }
+  ) {}
 
-  enqueue<T>(priority: AIPriority, task: () => Promise<T>): Promise<T> {
+  enqueue<T>(priority: AIPriority, task: (signal: AbortSignal) => Promise<T>): Promise<T> {
     return new Promise<T>((resolve, reject) => {
       const run = () => {
         this.active++
-        task()
-          .then(resolve, reject)
+        const controller = new AbortController()
+        const bgEntry: ActiveBackgroundTask | null =
+          priority === 'background' ? { controller, preempted: false } : null
+        if (bgEntry) this.activeBackground.add(bgEntry)
+
+        task(controller.signal)
+          .then(
+            (result) => resolve(result),
+            (err) => {
+              if (bgEntry?.preempted) {
+                reject(err instanceof AIPreemptedError ? err : new AIPreemptedError())
+              } else {
+                reject(err)
+              }
+            }
+          )
           .finally(() => {
+            if (bgEntry) this.activeBackground.delete(bgEntry)
             this.active--
             this.drain()
           })
@@ -217,6 +257,15 @@ class AIPriorityQueue {
         run()
       } else if (priority === 'interactive') {
         this.interactive.push(run)
+        if (this.opts?.preemptBackground) {
+          for (const bg of this.activeBackground) {
+            if (!bg.preempted) {
+              bg.preempted = true
+              bg.controller.abort(new AIPreemptedError())
+              break
+            }
+          }
+        }
       } else {
         this.background.push(run)
       }
@@ -232,8 +281,244 @@ class AIPriorityQueue {
   }
 }
 
-const localAIQueue = new AIPriorityQueue(1)
+const localAIQueue = new AIPriorityQueue(1, { preemptBackground: true })
 const remoteAIQueue = new AIPriorityQueue(3)
+
+function combineAbortSignals(timeoutMs: number, ...signals: (AbortSignal | undefined)[]): AbortSignal {
+  const active = signals.filter((s): s is AbortSignal => Boolean(s))
+  const timeout = AbortSignal.timeout(timeoutMs)
+  if (active.length === 0) return timeout
+  return AbortSignal.any([timeout, ...active])
+}
+
+function createThinkingTagStreamFilter(onToken: AIStreamCallback): {
+  push: (chunk: string) => void
+  flush: () => void
+  getAccumulated: () => string
+} {
+  let inThink = false
+  let pending = ''
+  let accumulated = ''
+
+  const emit = (text: string) => {
+    if (!text) return
+    accumulated += text
+    onToken(text, accumulated)
+  }
+
+  const findPartialTagTail = (text: string, tag: string): number => {
+    const lower = text.toLowerCase()
+    const maxLen = Math.min(tag.length - 1, lower.length)
+    for (let len = maxLen; len > 0; len--) {
+      if (lower.endsWith(tag.slice(0, len))) return len
+    }
+    return 0
+  }
+
+  const process = (final: boolean) => {
+    while (pending.length > 0) {
+      if (inThink) {
+        const closeIdx = pending.toLowerCase().indexOf('</think>')
+        if (closeIdx !== -1) {
+          pending = pending.slice(closeIdx + '</think>'.length)
+          inThink = false
+          continue
+        }
+        if (final) {
+          pending = ''
+          return
+        }
+        const keep = findPartialTagTail(pending, '</think>')
+        pending = keep > 0 ? pending.slice(pending.length - keep) : ''
+        return
+      } else {
+        const openIdx = pending.toLowerCase().indexOf('<think>')
+        if (openIdx !== -1) {
+          emit(pending.slice(0, openIdx))
+          pending = pending.slice(openIdx + '<think>'.length)
+          inThink = true
+          continue
+        }
+        if (final) {
+          emit(pending)
+          pending = ''
+          return
+        }
+        const keep = findPartialTagTail(pending, '<think>')
+        if (keep > 0) {
+          emit(pending.slice(0, pending.length - keep))
+          pending = pending.slice(pending.length - keep)
+        } else {
+          emit(pending)
+          pending = ''
+        }
+        return
+      }
+    }
+  }
+
+  return {
+    push: (chunk: string) => {
+      if (!chunk) return
+      pending += chunk
+      process(false)
+    },
+    flush: () => {
+      process(true)
+    },
+    getAccumulated: () => accumulated.trim()
+  }
+}
+
+async function readOllamaNdjsonStream(res: Response, onToken: AIStreamCallback): Promise<string> {
+  const filter = createThinkingTagStreamFilter(onToken)
+  if (!res.body) {
+    const data = (await res.json()) as { message?: { content?: string } }
+    filter.push(data.message?.content || '')
+    filter.flush()
+    return filter.getAccumulated()
+  }
+  const reader = res.body.getReader()
+  const decoder = new TextDecoder('utf-8')
+  let buf = ''
+  try {
+    while (true) {
+      const { value, done } = await reader.read()
+      if (done) break
+      buf += decoder.decode(value, { stream: true })
+      const lines = buf.split('\n')
+      buf = lines.pop() || ''
+      for (const line of lines) {
+        const trimmed = line.trim()
+        if (!trimmed) continue
+        try {
+          const parsed = JSON.parse(trimmed) as { message?: { content?: string } }
+          if (parsed.message?.content) filter.push(parsed.message.content)
+        } catch {
+          // ignore partial/non-JSON lines
+        }
+      }
+    }
+    buf += decoder.decode()
+    if (buf.trim()) {
+      try {
+        const parsed = JSON.parse(buf.trim()) as { message?: { content?: string } }
+        if (parsed.message?.content) filter.push(parsed.message.content)
+      } catch {
+        // ignore trailing fragment
+      }
+    }
+  } finally {
+    reader.releaseLock()
+  }
+  filter.flush()
+  return filter.getAccumulated()
+}
+
+async function readSseStream(
+  res: Response,
+  onToken: AIStreamCallback,
+  extractDelta: (parsed: Record<string, unknown>) => string | undefined,
+  extractFallbackJson: (parsed: Record<string, unknown>) => string
+): Promise<string> {
+  const filter = createThinkingTagStreamFilter(onToken)
+  const contentType = res.headers?.get?.('content-type') || ''
+  if (!res.body || contentType.includes('application/json')) {
+    const data = (await res.json()) as Record<string, unknown>
+    filter.push(extractFallbackJson(data))
+    filter.flush()
+    return filter.getAccumulated()
+  }
+  const reader = res.body.getReader()
+  const decoder = new TextDecoder('utf-8')
+  let buf = ''
+  try {
+    while (true) {
+      const { value, done } = await reader.read()
+      if (done) break
+      buf += decoder.decode(value, { stream: true })
+      const lines = buf.split(/\r?\n/)
+      buf = lines.pop() || ''
+      for (const line of lines) {
+        const trimmed = line.trim()
+        if (!trimmed.startsWith('data:')) continue
+        const payload = trimmed.slice(5).trim()
+        if (!payload || payload === '[DONE]') continue
+        try {
+          const parsed = JSON.parse(payload) as Record<string, unknown>
+          const delta = extractDelta(parsed)
+          if (delta) filter.push(delta)
+        } catch {
+          // ignore malformed SSE event
+        }
+      }
+    }
+    buf += decoder.decode()
+    const trailing = buf.trim()
+    if (trailing.startsWith('data:')) {
+      const payload = trailing.slice(5).trim()
+      if (payload && payload !== '[DONE]') {
+        try {
+          const parsed = JSON.parse(payload) as Record<string, unknown>
+          const delta = extractDelta(parsed)
+          if (delta) filter.push(delta)
+        } catch {
+          // ignore trailing fragment
+        }
+      }
+    }
+  } finally {
+    reader.releaseLock()
+  }
+  filter.flush()
+  return filter.getAccumulated()
+}
+
+function readOpenAiSseStream(res: Response, onToken: AIStreamCallback): Promise<string> {
+  return readSseStream(
+    res,
+    onToken,
+    (parsed) => {
+      const choices = parsed.choices as { delta?: { content?: string } }[] | undefined
+      return choices?.[0]?.delta?.content
+    },
+    (parsed) => {
+      const choices = parsed.choices as { message?: { content?: string } }[] | undefined
+      return choices?.[0]?.message?.content || ''
+    }
+  )
+}
+
+function readAnthropicSseStream(res: Response, onToken: AIStreamCallback): Promise<string> {
+  return readSseStream(
+    res,
+    onToken,
+    (parsed) => {
+      if (parsed.type !== 'content_block_delta') return undefined
+      const delta = parsed.delta as { type?: string; text?: string } | undefined
+      return delta?.type === 'text_delta' ? delta.text : undefined
+    },
+    (parsed) => {
+      const content = parsed.content as { text?: string }[] | undefined
+      return content?.[0]?.text || ''
+    }
+  )
+}
+
+function readGeminiSseStream(res: Response, onToken: AIStreamCallback): Promise<string> {
+  return readSseStream(
+    res,
+    onToken,
+    (parsed) => {
+      const candidates = parsed.candidates as { content?: { parts?: { text?: string }[] } }[] | undefined
+      return candidates?.[0]?.content?.parts?.[0]?.text
+    },
+    (parsed) => {
+      const candidates = parsed.candidates as { content?: { parts?: { text?: string }[] } }[] | undefined
+      return candidates?.[0]?.content?.parts?.[0]?.text || ''
+    }
+  )
+}
 
 function queueForProvider(provider: AISettings['provider']): AIPriorityQueue {
   return provider === 'local-openai' || provider === 'ollama' || provider === 'lmstudio'
@@ -428,7 +713,10 @@ async function probeOpenAiCompatibleServer(
 
   for (const base of candidates) {
     try {
-      const res = await fetch(`${base}/v1/models`, { signal: AbortSignal.timeout(1200) })
+      const res = await fetch(`${base}/v1/models`, {
+        redirect: 'manual',
+        signal: AbortSignal.timeout(1200)
+      })
       if (!res.ok) continue
       const data = (await res.json()) as {
         data?: {
@@ -671,6 +959,7 @@ export async function detectLocalAI(
     (async (): Promise<{ running: boolean; models: DiscoveredModel[] }> => {
       try {
         const res = await fetch(`${ollamaUrlUsed}/api/tags`, {
+          redirect: 'manual',
           signal: AbortSignal.timeout(1500)
         })
         if (!res.ok) return { running: false, models: [] }
@@ -690,6 +979,7 @@ export async function detectLocalAI(
     (async (): Promise<{ running: boolean; models: DiscoveredModel[] }> => {
       try {
         const res = await fetch(`${lmStudioUrlUsed}/v1/models`, {
+          redirect: 'manual',
           signal: AbortSignal.timeout(1500)
         })
         if (!res.ok) return { running: false, models: [] }
@@ -840,6 +1130,13 @@ export class UnattendedAINotAllowedError extends AIProviderError {
   }
 }
 
+export class AIPreemptedError extends AIProviderError {
+  constructor(message = 'Background AI request was preempted by an interactive user request.') {
+    super(message, { category: 'transient' })
+    this.name = 'AIPreemptedError'
+  }
+}
+
 export function isAgentCliProvider(provider: string | undefined | null): boolean {
   return Boolean(provider && AGENT_CLI_PROVIDERS.has(provider))
 }
@@ -932,8 +1229,21 @@ const HTTP_RETRY_BASE_DELAY_MS = 500
 const HTTP_RETRY_MAX_DELAY_MS = 4_000
 const HTTP_RETRY_MAX_TOTAL_WAIT_MS = 6_000
 
-function sleepMs(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms))
+function sleepMs(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(signal.reason instanceof Error ? signal.reason : new AIPreemptedError())
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer)
+      reject(signal?.reason instanceof Error ? signal.reason : new AIPreemptedError())
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
 }
 
 async function fetchWithRetry(
@@ -941,6 +1251,7 @@ async function fetchWithRetry(
   opts: {
     provider: AISettings['provider']
     label: string
+    signal?: AbortSignal
     onTransientHttp?: (status: number) => void
     onNetworkError?: (err: unknown) => void
   }
@@ -948,10 +1259,16 @@ async function fetchWithRetry(
   let totalWaitMs = 0
 
   for (let attempt = 0; attempt < HTTP_RETRY_MAX_ATTEMPTS; attempt++) {
+    if (opts.signal?.aborted) {
+      throw opts.signal.reason instanceof Error ? opts.signal.reason : new AIPreemptedError()
+    }
     let res: Response
     try {
       res = await doFetch()
     } catch (err) {
+      if (opts.signal?.aborted) {
+        throw opts.signal.reason instanceof Error ? opts.signal.reason : err
+      }
       opts.onNetworkError?.(err)
       const classified = classifyAIError(err)
       const isLast = attempt >= HTTP_RETRY_MAX_ATTEMPTS - 1
@@ -972,11 +1289,22 @@ async function fetchWithRetry(
         })
       }
       totalWaitMs += delayMs
-      await sleepMs(delayMs)
+      await sleepMs(delayMs, opts.signal)
       continue
     }
 
     if (res.ok) return res
+
+    if (res.type === 'opaqueredirect' || (res.status >= 300 && res.status < 400)) {
+      throw new AIProviderError(
+        `${opts.label} returned an unexpected redirect (${res.status || 300}); redirects are blocked for security.`,
+        {
+          category: 'permanent',
+          status: res.status || 307,
+          provider: opts.provider
+        }
+      )
+    }
 
     const status = res.status
     const retryAfterMs = parseRetryAfterMs(res.headers?.get?.('retry-after'))
@@ -1025,7 +1353,7 @@ async function fetchWithRetry(
       })
     }
     totalWaitMs += delayMs
-    await sleepMs(delayMs)
+    await sleepMs(delayMs, opts.signal)
   }
 
   throw new AIProviderError(`${opts.label} failed after retries.`, {
@@ -1040,6 +1368,68 @@ function resolveBackgroundFallbackProvider(settings: AISettings): AISettings['pr
   return configured
 }
 
+const FAST_MODEL_REJECT_TTL_MS = 10 * 60_000
+const rejectedFastModels = new Map<string, number>()
+
+export function resetFastModelFallbackCache(): void {
+  rejectedFastModels.clear()
+}
+
+function getModelForProvider(settings: AISettings): string {
+  switch (settings.provider) {
+    case 'claude-cli':
+      return (settings.claudeCliModel || '').trim()
+    case 'anthropic':
+      return (settings.anthropicModel || '').trim()
+    case 'gemini':
+      return (settings.geminiModel || '').trim()
+    case 'openai':
+      return (settings.openaiModel || '').trim()
+    case 'grok':
+      return (settings.grokModel || '').trim()
+    default:
+      return ''
+  }
+}
+
+function isFastModelRejected(provider: AISettings['provider'], model: string): boolean {
+  const key = `${provider}:${model}`
+  const expiresAt = rejectedFastModels.get(key)
+  if (!expiresAt) return false
+  if (Date.now() >= expiresAt) {
+    rejectedFastModels.delete(key)
+    return false
+  }
+  return true
+}
+
+function markFastModelRejected(provider: AISettings['provider'], model: string): void {
+  rejectedFastModels.set(`${provider}:${model}`, Date.now() + FAST_MODEL_REJECT_TTL_MS)
+}
+
+function isModelUnavailableError(err: unknown): boolean {
+  if (err instanceof AIPreemptedError || err instanceof UnattendedAINotAllowedError) return false
+  if (err instanceof AIProviderError) {
+    if (err.category !== 'permanent') return false
+    if (err.status === 404) return true
+    if (
+      (err.status === 400 || err.status === 403) &&
+      /\b(model|not[\s_-]?found|does not exist|unsupported|invalid|unknown|deprecated|unavailable|access|permission|tier)\b/i.test(
+        err.message
+      )
+    ) {
+      return true
+    }
+    return false
+  }
+  if (err instanceof Error) {
+    return /\b(model.*(not[\s_-]?found|invalid|unavailable|unsupported|does not exist)|unknown model)\b/i.test(
+      err.message
+    )
+  }
+  return false
+}
+
 async function runCompleteAI(
   req: AICompletionRequest,
   settings: AISettings,
@@ -1047,9 +1437,24 @@ async function runCompleteAI(
   opts?: { fast?: boolean }
 ): Promise<AICompletionResult> {
   const priority = req.priority ?? 'interactive'
-  const prepareSettings = (provider: AISettings['provider']): AISettings => {
+
+  const executeForProvider = async (provider: AISettings['provider']): Promise<AICompletionResult> => {
     const targeted: AISettings = provider === settings.provider ? settings : { ...settings, provider }
-    return opts?.fast ? selectFastAISettings(targeted) : targeted
+    const effective = opts?.fast ? selectFastAISettings(targeted) : targeted
+    const usedDifferentFastModel =
+      Boolean(opts?.fast) && getModelForProvider(effective) !== getModelForProvider(targeted)
+
+    return queueForProvider(effective.provider).enqueue(priority, async (queueSignal) => {
+      try {
+        return await completeAIInner(req, effective, secrets, queueSignal)
+      } catch (err) {
+        if (usedDifferentFastModel && isModelUnavailableError(err)) {
+          markFastModelRejected(effective.provider, getModelForProvider(effective))
+          return await completeAIInner(req, targeted, secrets, queueSignal)
+        }
+        throw err
+      }
+    })
   }
 
   if (priority === 'background' && AGENT_CLI_PROVIDERS.has(settings.provider)) {
@@ -1057,31 +1462,23 @@ async function runCompleteAI(
     if (!fallbackProvider) {
       throw new UnattendedAINotAllowedError()
     }
-    const fallbackSettings = prepareSettings(fallbackProvider)
-    return queueForProvider(fallbackProvider).enqueue(priority, () =>
-      completeAIInner(req, fallbackSettings, secrets)
-    )
+    return executeForProvider(fallbackProvider)
   }
 
-  const primarySettings = prepareSettings(settings.provider)
   try {
-    return await queueForProvider(primarySettings.provider).enqueue(priority, () =>
-      completeAIInner(req, primarySettings, secrets)
-    )
+    return await executeForProvider(settings.provider)
   } catch (err) {
+    if (err instanceof AIPreemptedError) throw err
     if (priority !== 'background') throw err
     const classified = classifyAIError(err)
     const fallbackProvider = resolveBackgroundFallbackProvider(settings)
     // Only fail over on exhausted transient errors when the user explicitly configured a distinct
     // non-agent-CLI background provider. Never silently route to another cloud provider, and never
     // auto-failover permanent auth/config errors without an explicit user choice.
-    if (classified.category !== 'transient' || !fallbackProvider || fallbackProvider === primarySettings.provider) {
+    if (classified.category !== 'transient' || !fallbackProvider || fallbackProvider === settings.provider) {
       throw err
     }
-    const fallbackSettings = prepareSettings(fallbackProvider)
-    return queueForProvider(fallbackProvider).enqueue(priority, () =>
-      completeAIInner(req, fallbackSettings, secrets)
-    )
+    return executeForProvider(fallbackProvider)
   }
 }
 
@@ -1100,44 +1497,58 @@ export function isAIUnconfigured(ai?: AISettings | null): boolean {
   return false
 }
 
+const NON_CHAT_LOCAL_MODEL_RE =
+  /(?:embed(?:ding|dings)?|rerank(?:er)?|(?<=^|[-_/:.])(?:bge|gte|all-minilm|snowflake-arctic-embed|e5-(?:small|base|large|mistral))(?:$|[-_/:.\d]))/i
+
+export function isChatCapableLocalModel(modelId: string): boolean {
+  const trimmed = (modelId || '').trim()
+  return Boolean(trimmed) && !NON_CHAT_LOCAL_MODEL_RE.test(trimmed)
+}
+
 export function selectFirstRunningLocalAI(
   status: LocalAIStatus,
   current: AISettings
 ): { ai: AISettings; providerLabel: string } | null {
   if (status.ollamaRunning && status.ollamaModels.length > 0) {
-    const model = status.ollamaModels[0].id
-    return {
-      ai: {
-        ...current,
-        provider: 'ollama',
-        ollamaUrl: status.ollamaUrlUsed || current.ollamaUrl || 'http://localhost:11434',
-        ollamaModel: model
-      },
-      providerLabel: `Ollama (${model})`
+    const model = status.ollamaModels.find((m) => isChatCapableLocalModel(m.id))?.id
+    if (model) {
+      return {
+        ai: {
+          ...current,
+          provider: 'ollama',
+          ollamaUrl: status.ollamaUrlUsed || current.ollamaUrl || 'http://localhost:11434',
+          ollamaModel: model
+        },
+        providerLabel: `Ollama (${model})`
+      }
     }
   }
   if (status.lmStudioRunning && status.lmStudioModels.length > 0) {
-    const model = status.lmStudioModels[0].id
-    return {
-      ai: {
-        ...current,
-        provider: 'lmstudio',
-        lmStudioUrl: status.lmStudioUrlUsed || current.lmStudioUrl || 'http://localhost:1234',
-        lmStudioModel: model
-      },
-      providerLabel: `LM Studio (${model})`
+    const model = status.lmStudioModels.find((m) => isChatCapableLocalModel(m.id))?.id
+    if (model) {
+      return {
+        ai: {
+          ...current,
+          provider: 'lmstudio',
+          lmStudioUrl: status.lmStudioUrlUsed || current.lmStudioUrl || 'http://localhost:1234',
+          lmStudioModel: model
+        },
+        providerLabel: `LM Studio (${model})`
+      }
     }
   }
   if (status.localServerRunning && status.localServerModels.length > 0 && status.localServerUrlUsed) {
-    const model = status.localServerModels[0].id
-    return {
-      ai: {
-        ...current,
-        provider: 'local-openai',
-        localOpenAiUrl: status.localServerUrlUsed,
-        localOpenAiModel: model
-      },
-      providerLabel: `${status.localServerName || 'Local Server'} (${model})`
+    const model = status.localServerModels.find((m) => isChatCapableLocalModel(m.id))?.id
+    if (model) {
+      return {
+        ai: {
+          ...current,
+          provider: 'local-openai',
+          localOpenAiUrl: status.localServerUrlUsed,
+          localOpenAiModel: model
+        },
+        providerLabel: `${status.localServerName || 'Local Server'} (${model})`
+      }
     }
   }
   return null
@@ -1153,36 +1564,35 @@ export async function completeAI(
 
 function selectFastAISettings(settings: AISettings): AISettings {
   switch (settings.provider) {
-    case 'claude-cli':
-      return { ...settings, claudeCliModel: 'haiku' }
-    case 'anthropic':
-      return {
-        ...settings,
-        anthropicModel: /haiku/i.test(settings.anthropicModel || '')
-          ? settings.anthropicModel
-          : 'claude-haiku-4-5'
-      }
-    case 'gemini':
-      return {
-        ...settings,
-        geminiModel: /flash-lite/i.test(settings.geminiModel || '')
-          ? settings.geminiModel
-          : 'gemini-2.5-flash-lite'
-      }
-    case 'openai':
-      return {
-        ...settings,
-        openaiModel: /nano/i.test(settings.openaiModel || '')
-          ? settings.openaiModel
-          : 'gpt-5-nano'
-      }
-    case 'grok':
-      return {
-        ...settings,
-        grokModel: /mini|fast/i.test(settings.grokModel || '')
-          ? settings.grokModel
-          : 'grok-3-mini'
-      }
+    case 'claude-cli': {
+      const candidate = 'haiku'
+      if (isFastModelRejected('claude-cli', candidate)) return settings
+      return { ...settings, claudeCliModel: candidate }
+    }
+    case 'anthropic': {
+      if (/haiku/i.test(settings.anthropicModel || '')) return settings
+      const candidate = 'claude-haiku-4-5'
+      if (isFastModelRejected('anthropic', candidate)) return settings
+      return { ...settings, anthropicModel: candidate }
+    }
+    case 'gemini': {
+      if (/flash-lite/i.test(settings.geminiModel || '')) return settings
+      const candidate = 'gemini-2.5-flash-lite'
+      if (isFastModelRejected('gemini', candidate)) return settings
+      return { ...settings, geminiModel: candidate }
+    }
+    case 'openai': {
+      if (/nano/i.test(settings.openaiModel || '')) return settings
+      const candidate = 'gpt-5-nano'
+      if (isFastModelRejected('openai', candidate)) return settings
+      return { ...settings, openaiModel: candidate }
+    }
+    case 'grok': {
+      if (/mini|fast/i.test(settings.grokModel || '')) return settings
+      const candidate = 'grok-3-mini'
+      if (isFastModelRejected('grok', candidate)) return settings
+      return { ...settings, grokModel: candidate }
+    }
     default:
       return settings
   }
@@ -1214,8 +1624,16 @@ export async function completeFastAI(
 async function completeAIInner(
   req: AICompletionRequest,
   settings: AISettings,
-  secrets: SecretReader
+  secrets: SecretReader,
+  queueSignal?: AbortSignal
 ): Promise<AICompletionResult> {
+  const effectiveSignal =
+    queueSignal && req.signal
+      ? AbortSignal.any([queueSignal, req.signal])
+      : queueSignal || req.signal
+  const onToken = req.onToken
+  const wantStream = typeof onToken === 'function'
+
   const langNote =
     settings.responseLanguage && settings.responseLanguage !== 'auto'
       ? `\nAlways respond in ${settings.responseLanguage}.`
@@ -1240,7 +1658,11 @@ async function completeAIInner(
         { category: 'transient', provider: 'local-openai' }
       )
     }
-    const model = settings.localOpenAiModel?.trim() || probed.models[0]?.id || ''
+    const model =
+      settings.localOpenAiModel?.trim() ||
+      probed.models.find((m) => isChatCapableLocalModel(m.id))?.id ||
+      probed.models[0]?.id ||
+      ''
     if (!model) {
       throw new AIProviderError(
         'No model reported by the local server. Open Settings › AI Providers and click Refresh.',
@@ -1251,34 +1673,38 @@ async function completeAIInner(
       fetch(`${probed.urlUsed}/v1/chat/completions`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        redirect: 'manual',
         body: JSON.stringify({
           model,
           temperature: 0.3,
           max_tokens: req.maxTokens || 4096,
+          stream: wantStream ? true : undefined,
           response_format: req.jsonMode ? { type: 'json_object' } : undefined,
           messages: [
             { role: 'system', content: system },
             { role: 'user', content: withImages ? buildOpenAiUserContent(req.prompt, req.images) : req.prompt }
           ]
         }),
-        signal: AbortSignal.timeout(90_000)
+        signal: combineAbortSignals(90_000, effectiveSignal)
       })
     let res: Response
     try {
       res = await fetchWithRetry(() => callLocalOpenAi(Boolean(req.images?.length)), {
         provider: 'local-openai',
         label: 'Local server',
+        signal: effectiveSignal,
         onTransientHttp: (status) => {
           if (status >= 500) invalidateLocalOpenAiProbeCache()
         },
         onNetworkError: () => invalidateLocalOpenAiProbeCache()
       })
     } catch (err) {
-      if (err instanceof AIProviderError && err.category === 'permanent' && req.images?.length) {
+      if (err instanceof AIProviderError && err.category === 'permanent' && req.images?.length && !effectiveSignal?.aborted) {
         // Graceful fallback if the loaded local model is text-only
         res = await fetchWithRetry(() => callLocalOpenAi(false), {
           provider: 'local-openai',
           label: 'Local server',
+          signal: effectiveSignal,
           onTransientHttp: (status) => {
             if (status >= 500) invalidateLocalOpenAiProbeCache()
           },
@@ -1288,10 +1714,12 @@ async function completeAIInner(
         throw err
       }
     }
-    const data = (await res.json()) as { choices?: { message?: { content?: string } }[] }
+    const text = wantStream
+      ? await readOpenAiSseStream(res, onToken)
+      : stripThinkingTags(((await res.json()) as { choices?: { message?: { content?: string } }[] }).choices?.[0]?.message?.content || '')
     const gpu = await detectGpuName()
     return {
-      text: stripThinkingTags(data.choices?.[0]?.message?.content || ''),
+      text,
       providerLabel: `${probed.serverName || 'Local Server'} (${model}) · Local${gpu ? ` (${gpu})` : ''}`
     }
   }
@@ -1300,10 +1728,16 @@ async function completeAIInner(
     const base = normalizeOllamaUrl(settings.ollamaUrl)
     let model = settings.ollamaModel?.trim()
     if (!model) {
-      const tagsRes = await fetch(`${base}/api/tags`, { signal: AbortSignal.timeout(2000) })
+      const tagsRes = await fetch(`${base}/api/tags`, {
+        redirect: 'manual',
+        signal: combineAbortSignals(2000, effectiveSignal)
+      })
       if (tagsRes.ok) {
         const tags = (await tagsRes.json()) as { models?: { name: string }[] }
-        model = tags.models?.[0]?.name || ''
+        model =
+          tags.models?.find((m) => isChatCapableLocalModel(m.name))?.name ||
+          tags.models?.[0]?.name ||
+          ''
       }
     }
     if (!model) {
@@ -1316,9 +1750,10 @@ async function completeAIInner(
       fetch(`${base}/api/chat`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        redirect: 'manual',
         body: JSON.stringify({
           model,
-          stream: false,
+          stream: wantStream,
           format: req.jsonMode ? 'json' : undefined,
           options: req.maxTokens ? { num_predict: req.maxTokens } : undefined,
           messages: [
@@ -1328,28 +1763,32 @@ async function completeAIInner(
               : { role: 'user', content: req.prompt }
           ]
         }),
-        signal: AbortSignal.timeout(90_000)
+        signal: combineAbortSignals(90_000, effectiveSignal)
       })
     let res: Response
     try {
       res = await fetchWithRetry(() => callOllama(Boolean(req.images?.length)), {
         provider: 'ollama',
-        label: 'Ollama'
+        label: 'Ollama',
+        signal: effectiveSignal
       })
     } catch (err) {
-      if (err instanceof AIProviderError && err.category === 'permanent' && req.images?.length) {
+      if (err instanceof AIProviderError && err.category === 'permanent' && req.images?.length && !effectiveSignal?.aborted) {
         res = await fetchWithRetry(() => callOllama(false), {
           provider: 'ollama',
-          label: 'Ollama'
+          label: 'Ollama',
+          signal: effectiveSignal
         })
       } else {
         throw err
       }
     }
-    const data = (await res.json()) as { message?: { content?: string } }
+    const text = wantStream
+      ? await readOllamaNdjsonStream(res, onToken)
+      : stripThinkingTags(((await res.json()) as { message?: { content?: string } }).message?.content || '')
     const gpu = await detectGpuName()
     return {
-      text: stripThinkingTags(data.message?.content || ''),
+      text,
       providerLabel: `Ollama (${model}) · Local${gpu ? ` (${gpu})` : ''}`
     }
   }
@@ -1358,10 +1797,16 @@ async function completeAIInner(
     const base = normalizeLmStudioUrl(settings.lmStudioUrl)
     let model = settings.lmStudioModel?.trim()
     if (!model) {
-      const modelsRes = await fetch(`${base}/v1/models`, { signal: AbortSignal.timeout(2000) })
+      const modelsRes = await fetch(`${base}/v1/models`, {
+        redirect: 'manual',
+        signal: combineAbortSignals(2000, effectiveSignal)
+      })
       if (modelsRes.ok) {
         const modelsData = (await modelsRes.json()) as { data?: { id: string }[] }
-        model = modelsData.data?.[0]?.id || ''
+        model =
+          modelsData.data?.find((m) => isChatCapableLocalModel(m.id))?.id ||
+          modelsData.data?.[0]?.id ||
+          ''
       }
     }
     if (!model) {
@@ -1370,93 +1815,136 @@ async function completeAIInner(
         provider: 'lmstudio'
       })
     }
-    const callLmStudio = async (withImages: boolean) =>
+    const callLmStudio = async (withImages: boolean, withResponseFormat: boolean) =>
       fetch(`${base}/v1/chat/completions`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        redirect: 'manual',
         body: JSON.stringify({
           model,
           temperature: 0.3,
           max_tokens: req.maxTokens || 1200,
+          stream: wantStream ? true : undefined,
+          response_format: withResponseFormat && req.jsonMode ? { type: 'json_object' } : undefined,
           messages: [
             { role: 'system', content: system },
             { role: 'user', content: withImages ? buildOpenAiUserContent(req.prompt, req.images) : req.prompt }
           ]
         }),
-        signal: AbortSignal.timeout(90_000)
+        signal: combineAbortSignals(90_000, effectiveSignal)
       })
+    const initialWithImages = Boolean(req.images?.length)
+    const initialWithResponseFormat = Boolean(req.jsonMode)
     let res: Response
     try {
-      res = await fetchWithRetry(() => callLmStudio(Boolean(req.images?.length)), {
+      res = await fetchWithRetry(() => callLmStudio(initialWithImages, initialWithResponseFormat), {
         provider: 'lmstudio',
-        label: 'LM Studio'
+        label: 'LM Studio',
+        signal: effectiveSignal
       })
     } catch (err) {
-      if (err instanceof AIProviderError && err.category === 'permanent' && req.images?.length) {
-        res = await fetchWithRetry(() => callLmStudio(false), {
-          provider: 'lmstudio',
-          label: 'LM Studio'
-        })
+      const isPayloadRejected =
+        err instanceof AIProviderError &&
+        err.category === 'permanent' &&
+        (err.status === 400 || err.status === 422)
+      if (
+        isPayloadRejected &&
+        !effectiveSignal?.aborted &&
+        (initialWithResponseFormat || initialWithImages)
+      ) {
+        // Retry without response_format (some LM Studio builds/models reject json_object)
+        // and/or without images if the loaded model is text-only.
+        if (initialWithResponseFormat) {
+          try {
+            res = await fetchWithRetry(() => callLmStudio(initialWithImages, false), {
+              provider: 'lmstudio',
+              label: 'LM Studio',
+              signal: effectiveSignal
+            })
+          } catch (err2) {
+            if (
+              err2 instanceof AIProviderError &&
+              err2.category === 'permanent' &&
+              (err2.status === 400 || err2.status === 422) &&
+              initialWithImages &&
+              !effectiveSignal?.aborted
+            ) {
+              res = await fetchWithRetry(() => callLmStudio(false, false), {
+                provider: 'lmstudio',
+                label: 'LM Studio',
+                signal: effectiveSignal
+              })
+            } else {
+              throw err2
+            }
+          }
+        } else {
+          res = await fetchWithRetry(() => callLmStudio(false, false), {
+            provider: 'lmstudio',
+            label: 'LM Studio',
+            signal: effectiveSignal
+          })
+        }
       } else {
         throw err
       }
     }
-    const data = (await res.json()) as { choices?: { message?: { content?: string } }[] }
+    const text = wantStream
+      ? await readOpenAiSseStream(res, onToken)
+      : stripThinkingTags(((await res.json()) as { choices?: { message?: { content?: string } }[] }).choices?.[0]?.message?.content || '')
     const gpu = await detectGpuName()
     return {
-      text: stripThinkingTags(data.choices?.[0]?.message?.content || ''),
+      text,
       providerLabel: `LM Studio (${model}) · Local${gpu ? ` (${gpu})` : ''}`
     }
   }
 
   if (settings.provider === 'claude-cli') {
     const model = validateCliModel(settings.claudeCliModel, 'sonnet')
-    const workdir = createIsolatedCliWorkdir()
-    try {
-      const fullPrompt = `${system}\n\n---\n\n${req.prompt}`
-      // No tools, ever: the prompt holds email text, which must not be able to make an
-      // agent open files. Images therefore travel inside the message, not as files to read.
-      const args = [
-        '--no-session-persistence',
-        '--strict-mcp-config',
-        '--mcp-config',
-        workdir.emptyMcpConfig,
-        '--tools',
-        ''
-      ]
-      if (model && model !== 'default') args.push('--model', model)
-      let text: string
-      if (req.images?.length) {
-        const message = {
-          type: 'user',
-          message: {
-            role: 'user',
-            content: [
-              { type: 'text', text: fullPrompt },
-              ...req.images.map((img) => ({
-                type: 'image',
-                source: { type: 'base64', media_type: img.mimeType, data: img.base64 }
-              }))
-            ]
-          }
+    const workdir = getSharedClaudeCliWorkdir()
+    const fullPrompt = `${system}\n\n---\n\n${req.prompt}`
+    // No tools, ever: the prompt holds email text, which must not be able to make an
+    // agent open files. Images therefore travel inside the message, not as files to read.
+    const args = [
+      '--no-session-persistence',
+      '--strict-mcp-config',
+      '--mcp-config',
+      workdir.emptyMcpConfig,
+      '--tools',
+      ''
+    ]
+    if (model && model !== 'default') args.push('--model', model)
+    let text: string
+    if (req.images?.length) {
+      const message = {
+        type: 'user',
+        message: {
+          role: 'user',
+          content: [
+            { type: 'text', text: fullPrompt },
+            ...req.images.map((img) => ({
+              type: 'image',
+              source: { type: 'base64', media_type: img.mimeType, data: img.base64 }
+            }))
+          ]
         }
-        const stdout = await spawnWithStdin(
-          'claude',
-          ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', ...args],
-          `${JSON.stringify(message)}\n`,
-          90_000,
-          workdir.dir
-        )
-        text = readClaudeStreamResult(stdout)
-      } else {
-        text = await spawnWithStdin('claude', ['-p', '-', ...args], fullPrompt, 90_000, workdir.dir)
       }
-      return {
-        text: stripThinkingTags(text),
-        providerLabel: `Claude CLI (${model}) · Subscription`
-      }
-    } finally {
-      workdir.cleanup()
+      const stdout = await spawnWithStdin(
+        'claude',
+        ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', ...args],
+        `${JSON.stringify(message)}\n`,
+        90_000,
+        workdir.dir
+      )
+      text = readClaudeStreamResult(stdout)
+    } else {
+      text = await spawnWithStdin('claude', ['-p', '-', ...args], fullPrompt, 90_000, workdir.dir)
+    }
+    const cleaned = stripThinkingTags(text)
+    if (wantStream && cleaned) onToken(cleaned, cleaned)
+    return {
+      text: cleaned,
+      providerLabel: `Claude CLI (${model}) · Subscription`
     }
   }
 
@@ -1497,8 +1985,10 @@ async function completeAIInner(
         return undefined
       })
       if (!answer.trim()) throw new Error('Codex CLI returned no answer.')
+      const cleaned = stripThinkingTags(answer)
+      if (wantStream && cleaned) onToken(cleaned, cleaned)
       return {
-        text: stripThinkingTags(answer),
+        text: cleaned,
         providerLabel: `Codex CLI${model !== 'default' ? ` (${model})` : ''} · Subscription`
       }
     } finally {
@@ -1598,8 +2088,10 @@ async function completeAIInner(
         }
       )
       if (!answer.trim()) throw new Error('Antigravity CLI returned no answer.')
+      const cleaned = stripThinkingTags(answer)
+      if (wantStream && cleaned) onToken(cleaned, cleaned)
       return {
-        text: stripThinkingTags(answer),
+        text: cleaned,
         providerLabel: `Antigravity CLI${model !== 'default' ? ` (${model})` : ''} · Subscription`
       }
     } finally {
@@ -1628,19 +2120,22 @@ async function completeAIInner(
           body: JSON.stringify({
             model,
             max_tokens: req.maxTokens || 2048,
+            stream: wantStream ? true : undefined,
             response_format: req.jsonMode ? { type: 'json_object' } : undefined,
             messages: [
               { role: 'system', content: system },
               { role: 'user', content: buildOpenAiUserContent(req.prompt, req.images) }
             ]
           }),
-          signal: AbortSignal.timeout(60_000)
+          signal: combineAbortSignals(60_000, effectiveSignal)
         }),
-      { provider: 'grok', label: 'Grok (xAI) API' }
+      { provider: 'grok', label: 'Grok (xAI) API', signal: effectiveSignal }
     )
-    const data = (await res.json()) as { choices?: { message?: { content?: string } }[] }
+    const text = wantStream
+      ? await readOpenAiSseStream(res, onToken)
+      : stripThinkingTags(((await res.json()) as { choices?: { message?: { content?: string } }[] }).choices?.[0]?.message?.content || '')
     return {
-      text: stripThinkingTags(data.choices?.[0]?.message?.content || ''),
+      text,
       providerLabel: `Grok (${model})`
     }
   }
@@ -1674,16 +2169,19 @@ async function completeAIInner(
           body: JSON.stringify({
             model: settings.anthropicModel || 'claude-sonnet-4-5',
             max_tokens: req.maxTokens || 1200,
+            stream: wantStream ? true : undefined,
             system,
             messages: [{ role: 'user', content: anthropicContent }]
           }),
-          signal: AbortSignal.timeout(60_000)
+          signal: combineAbortSignals(60_000, effectiveSignal)
         }),
-      { provider: 'anthropic', label: 'Anthropic API' }
+      { provider: 'anthropic', label: 'Anthropic API', signal: effectiveSignal }
     )
-    const data = (await res.json()) as { content?: { text?: string }[] }
+    const text = wantStream
+      ? await readAnthropicSseStream(res, onToken)
+      : ((await res.json()) as { content?: { text?: string }[] }).content?.[0]?.text || ''
     return {
-      text: data.content?.[0]?.text || '',
+      text,
       providerLabel: `Claude (${settings.anthropicModel})`
     }
   }
@@ -1715,9 +2213,12 @@ async function completeAIInner(
     const generationConfig: Record<string, unknown> = {}
     if (req.jsonMode) generationConfig.responseMimeType = 'application/json'
     if (req.maxTokens) generationConfig.maxOutputTokens = req.maxTokens
+    const geminiEndpoint = wantStream
+      ? `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:streamGenerateContent?alt=sse`
+      : `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`
     const res = await fetchWithRetry(
       () =>
-        fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
+        fetch(geminiEndpoint, {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -1728,13 +2229,17 @@ async function completeAIInner(
             contents: [{ role: 'user', parts: geminiParts }],
             generationConfig: Object.keys(generationConfig).length > 0 ? generationConfig : undefined
           }),
-          signal: AbortSignal.timeout(60_000)
+          signal: combineAbortSignals(60_000, effectiveSignal)
         }),
-      { provider: 'gemini', label: 'Gemini API' }
+      { provider: 'gemini', label: 'Gemini API', signal: effectiveSignal }
     )
-    const data = (await res.json()) as { candidates?: { content?: { parts?: { text?: string }[] } }[] }
+    const text = wantStream
+      ? await readGeminiSseStream(res, onToken)
+      : stripThinkingTags(
+          ((await res.json()) as { candidates?: { content?: { parts?: { text?: string }[] } }[] }).candidates?.[0]?.content?.parts?.[0]?.text || ''
+        )
     return {
-      text: stripThinkingTags(data.candidates?.[0]?.content?.parts?.[0]?.text || ''),
+      text,
       providerLabel: `Gemini (${model})`
     }
   }
@@ -1759,19 +2264,22 @@ async function completeAIInner(
         body: JSON.stringify({
           model: openAiModel,
           max_completion_tokens: req.maxTokens || undefined,
+          stream: wantStream ? true : undefined,
           response_format: req.jsonMode ? { type: 'json_object' } : undefined,
           messages: [
             { role: 'system', content: system },
             { role: 'user', content: buildOpenAiUserContent(req.prompt, req.images) }
           ]
         }),
-        signal: AbortSignal.timeout(60_000)
+        signal: combineAbortSignals(60_000, effectiveSignal)
       }),
-    { provider: 'openai', label: 'OpenAI API' }
+    { provider: 'openai', label: 'OpenAI API', signal: effectiveSignal }
   )
-  const data = (await res.json()) as { choices?: { message?: { content?: string } }[] }
+  const text = wantStream
+    ? await readOpenAiSseStream(res, onToken)
+    : stripThinkingTags(((await res.json()) as { choices?: { message?: { content?: string } }[] }).choices?.[0]?.message?.content || '')
   return {
-    text: stripThinkingTags(data.choices?.[0]?.message?.content || ''),
+    text,
     providerLabel: `OpenAI (${openAiModel})`
   }
 }
