@@ -14,6 +14,7 @@ let account: Account
 // A mailbox as Gmail would report it: every message with its labels, newest first.
 let server: { id: string; labelIds: string[]; internalDate: string }[]
 let fullFetches: string[]
+let minimalFetches: string[]
 
 const gmail = {
   users: {
@@ -31,9 +32,13 @@ const gmail = {
           }
         }
       },
-      get: async (req: { id: string }) => {
-        fullFetches.push(req.id)
+      get: async (req: { id: string; format?: string }) => {
         const m = server.find((x) => x.id === req.id)!
+        if (req.format === 'minimal') {
+          minimalFetches.push(req.id)
+          return { data: { id: m.id, threadId: m.id, labelIds: m.labelIds } }
+        }
+        fullFetches.push(req.id)
         return {
           data: {
             ...m,
@@ -75,6 +80,7 @@ beforeEach(() => {
   db.upsertAccount(account)
   resetGmailSyncRuntimeCache()
   fullFetches = []
+  minimalFetches = []
   server = ['c', 'b', 'a'].map((id, i) => ({ id, labelIds: ['INBOX'], internalDate: String(3000 - i * 1000) }))
 })
 
@@ -111,5 +117,29 @@ describe('Gmail inbox check', () => {
     server.push({ id: 'old1', labelIds: ['INBOX'], internalDate: '500' })
     await syncGmailAccountWithClient(account, gmail, db)
     expect(inboxIds()).toEqual(['a', 'b', 'c'])
+  })
+
+  it('refreshes read and starred flags for cached inbox messages via minimal fetches', async () => {
+    server = [
+      { id: 'c', labelIds: ['INBOX', 'UNREAD'], internalDate: '3000' },
+      { id: 'b', labelIds: ['INBOX'], internalDate: '2000' }
+    ]
+    await syncGmailAccountWithClient(account, gmail, db)
+    let threadC = db.getThreadDetail(`${account.id}|c`)
+    expect(threadC?.isRead).toBe(false)
+    expect(threadC?.isStarred).toBe(false)
+
+    // Remote device reads and stars message c without an incremental history event
+    server[0] = { id: 'c', labelIds: ['INBOX', 'STARRED'], internalDate: '3000' }
+    resetGmailSyncRuntimeCache()
+    fullFetches = []
+    minimalFetches = []
+    await syncGmailAccountWithClient(account, gmail, db)
+
+    expect(fullFetches).toEqual([])
+    expect(minimalFetches.sort()).toEqual(['b', 'c'])
+    threadC = db.getThreadDetail(`${account.id}|c`)
+    expect(threadC?.isRead).toBe(true)
+    expect(threadC?.isStarred).toBe(true)
   })
 })

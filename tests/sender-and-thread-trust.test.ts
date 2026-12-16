@@ -46,6 +46,10 @@ vi.mock('imapflow', () => ({
       const box = server.boxes[this.path]
       if (q.all) return box.map((m) => m.uid)
       if (q.uid) {
+        if (String(q.uid).endsWith(':*')) {
+          const minUid = Number(String(q.uid).slice(0, -2))
+          return box.filter((m) => m.uid >= minUid).map((m) => m.uid)
+        }
         const want = String(q.uid).split(',').map(Number)
         return box.filter((m) => want.includes(m.uid)).map((m) => m.uid)
       }
