@@ -5,7 +5,9 @@ import type {
   Account,
   ActiveView,
   AppSettings,
+  AppUpdateApplyResult,
   AppUpdateStatus,
+  AppVersionInfo,
   AutopilotLogEntry,
   AutopilotRule,
   CalendarEvent,
@@ -35,6 +37,8 @@ import type {
   ThreadDetail,
   ThreadPreDraft,
   ThreadSummary,
+  UpdateChannel,
+  UpdateProgressEvent,
   VoiceProfile,
   Workspace
 } from '../../../shared/types'
@@ -164,15 +168,19 @@ interface AppState {
   shortcutHelpOpen: boolean
   confirmDialog: ConfirmDialogState | null
   settingsOpen: boolean
-  settingsInitialTab: 'accounts' | 'phone' | 'ai' | 'general' | 'themes' | 'shortcuts' | 'privacy' | 'snippets' | 'mcp'
+  settingsInitialTab: 'accounts' | 'phone' | 'ai' | 'general' | 'themes' | 'shortcuts' | 'privacy' | 'snippets' | 'mcp' | 'updates'
   settingsInitialSection: 'gmail' | 'imap' | 'outlook' | null
   composer: ComposerState
   toast: { id: number; message: string; undo?: () => Promise<void>; undoId?: number; durationMs: number } | null
   undoStack: UndoItem[]
   isSyncing: boolean
   appVersion: string
+  versionInfo: AppVersionInfo | null
   updateStatus: AppUpdateStatus | null
+  updateProgress: UpdateProgressEvent | null
+  updateDialogOpen: boolean
   checkingForUpdates: boolean
+  applyingUpdate: boolean
 
   // Actions
   bootstrap: () => Promise<void>
@@ -331,7 +339,16 @@ interface AppState {
   ) => void
   triggerSync: () => Promise<void>
   saveSettings: (s: AppSettings) => Promise<void>
-  checkForUpdates: (opts?: { silent?: boolean }) => Promise<AppUpdateStatus | null>
+  checkForUpdates: (opts?: {
+    silent?: boolean
+    channel?: UpdateChannel
+    force?: boolean
+  }) => Promise<AppUpdateStatus | null>
+  setUpdateStatus: (status: AppUpdateStatus | null) => void
+  setUpdateProgress: (progress: UpdateProgressEvent | null) => void
+  openUpdateDialog: () => void
+  closeUpdateDialog: () => void
+  applyUpdate: (opts?: { channel?: UpdateChannel }) => Promise<AppUpdateApplyResult | null>
 }
 
 let toastTimer: number | null = null
@@ -559,20 +576,32 @@ export const useAppStore = create<AppState>((set, get) => ({
   undoStack: [],
   isSyncing: false,
   appVersion: '',
+  versionInfo: null,
   updateStatus: null,
+  updateProgress: null,
+  updateDialogOpen: false,
   checkingForUpdates: false,
+  applyingUpdate: false,
 
   bootstrap: async () => {
-    const [settings, accounts, workspaces, snippets, appVersion] = await Promise.all([
+    const [settings, accounts, workspaces, snippets, appVersion, versionInfo] = await Promise.all([
       window.glassmail.getSettings(),
       window.glassmail.listAccounts(),
       window.glassmail.listWorkspaces(),
       window.glassmail.listSnippets(),
-      window.glassmail.getAppVersion().catch(() => '')
+      window.glassmail.getAppVersion().catch(() => ''),
+      window.glassmail.getVersionInfo?.().catch(() => null) ?? Promise.resolve(null)
     ])
     document.documentElement.setAttribute('data-theme', settings.theme)
     document.documentElement.setAttribute('data-ui-theme', settings.uiTheme || 'everybox')
-    set({ settings, accounts, workspaces, snippets, appVersion })
+    set({
+      settings,
+      accounts,
+      workspaces,
+      snippets,
+      appVersion: versionInfo?.appVersion || appVersion,
+      versionInfo
+    })
     await get().refreshAll()
   },
 
@@ -2031,7 +2060,11 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (get().checkingForUpdates) return get().updateStatus
     set({ checkingForUpdates: true })
     try {
-      const status = await window.glassmail.checkForUpdates()
+      const channel = opts?.channel ?? get().settings?.updateChannel ?? 'stable'
+      const status = await window.glassmail.checkForUpdates({
+        channel,
+        force: opts?.force ?? true
+      })
       set({
         updateStatus: status,
         appVersion: status.currentVersion || get().appVersion
@@ -2039,10 +2072,14 @@ export const useAppStore = create<AppState>((set, get) => ({
       if (!opts?.silent) {
         if (status.error) {
           get().showToast(status.error, undefined, 4000)
-        } else if (status.updateAvailable && status.latestVersion) {
-          get().showToast(`Update available: v${status.latestVersion}`, undefined, 4500)
+        } else if (status.updateAvailable) {
+          const msg =
+            status.channel === 'main'
+              ? `Update available: ${status.commitsBehind} commit${status.commitsBehind === 1 ? '' : 's'} behind main`
+              : `Update available: ${status.targetVersion || `v${status.latestVersion}`}`
+          get().showToast(msg, undefined, 4500)
         } else {
-          get().showToast(`EveryBox v${status.currentVersion} is up to date`, undefined, 3000)
+          get().showToast(`${status.runningVersionDisplay} is up to date`, undefined, 3000)
         }
       }
       return status
@@ -2053,6 +2090,81 @@ export const useAppStore = create<AppState>((set, get) => ({
       return null
     } finally {
       set({ checkingForUpdates: false })
+    }
+  },
+
+  setUpdateStatus: (status) =>
+    set((state) => ({
+      updateStatus: status,
+      appVersion: status?.currentVersion || state.appVersion
+    })),
+
+  setUpdateProgress: (progress) =>
+    set((state) => ({
+      updateProgress: progress,
+      applyingUpdate:
+        progress && ['checking', 'downloading', 'pulling', 'building', 'restarting'].includes(progress.stage)
+          ? true
+          : progress === null || progress.stage === 'idle' || progress.stage === 'error'
+            ? false
+            : state.applyingUpdate
+    })),
+
+  openUpdateDialog: () => set({ updateDialogOpen: true }),
+
+  closeUpdateDialog: () => set({ updateDialogOpen: false }),
+
+  applyUpdate: async (opts) => {
+    if (get().applyingUpdate) return null
+    const channel = opts?.channel ?? get().updateStatus?.channel ?? get().settings?.updateChannel ?? 'stable'
+    set({
+      applyingUpdate: true,
+      updateProgress: {
+        stage: 'checking',
+        channel,
+        message: channel === 'main' ? 'Refreshing origin/main…' : 'Checking latest Stable release…',
+        timestamp: Date.now()
+      }
+    })
+    try {
+      const result = await window.glassmail.applyUpdate({ channel })
+      if (!result.ok) {
+        set({
+          applyingUpdate: false,
+          updateProgress: {
+            stage: 'error',
+            channel,
+            message: result.error || 'Update failed.',
+            error: result.error || 'Update failed.',
+            timestamp: Date.now()
+          }
+        })
+        return result
+      }
+      if (!result.relaunching) {
+        set({
+          applyingUpdate: false,
+          updateProgress: null,
+          updateDialogOpen: false
+        })
+        if (result.openedUrl) {
+          get().showToast('Opened GitHub Release in your browser', undefined, 3500)
+        }
+      }
+      return result
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Could not apply update.'
+      set({
+        applyingUpdate: false,
+        updateProgress: {
+          stage: 'error',
+          channel,
+          message: msg,
+          error: msg,
+          timestamp: Date.now()
+        }
+      })
+      return null
     }
   }
 }))
