@@ -97,9 +97,9 @@ export const EventDetailModal: React.FC<EventDetailModalProps> = ({
                 <span
                   className="inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] font-semibold"
                   style={{
-                    background: 'rgba(245, 184, 65, 0.14)',
-                    borderColor: 'rgba(229, 164, 36, 0.35)',
-                    color: '#e5a424'
+                    background: 'var(--warning-soft)',
+                    borderColor: 'color-mix(in srgb, var(--warning) 35%, transparent)',
+                    color: 'var(--warning)'
                   }}
                 >
                   <Lock size={11} />

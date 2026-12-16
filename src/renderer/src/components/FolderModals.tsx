@@ -617,12 +617,12 @@ export const DeleteFolderModal: React.FC<{
                 <div
                   className="flex items-start gap-2 rounded-xl border px-3 py-2 text-[12px]"
                   style={{
-                    borderColor: 'rgba(229, 164, 36, 0.45)',
-                    background: 'rgba(229, 164, 36, 0.1)',
+                    borderColor: 'color-mix(in srgb, var(--warning) 45%, var(--border-subtle))',
+                    background: 'var(--warning-soft)',
                     color: 'var(--text-primary)'
                   }}
                 >
-                  <AlertTriangle size={14} className="mt-0.5 shrink-0" style={{ color: '#E5A424' }} />
+                  <AlertTriangle size={14} className="mt-0.5 shrink-0" style={{ color: 'var(--warning)' }} />
                   <div>
                     <div className="font-medium">
                       {affectedRules.length} Autopilot rule{affectedRules.length === 1 ? '' : 's'} will be paused

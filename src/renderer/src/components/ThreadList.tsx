@@ -43,6 +43,7 @@ import { resolveRowActionTargets } from '../utils/threadSelection'
 import { ContextMenu, type ContextMenuItem, type ContextMenuState } from './ContextMenu'
 import { showCursorPill } from './CursorFeedbackPill'
 import { AccountBadge } from './AccountIcon'
+import { ThreadListSkeleton } from './Skeletons'
 import type { InboxCategory, ListDensity, ThreadSummary } from '../../../shared/types'
 
 type SortField = 'date' | 'sender' | 'subject' | 'unread' | 'starred' | 'account'
@@ -153,6 +154,9 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
     searchIncludeTrash,
     searchScopeAccountId,
     scheduledEmails,
+    isSyncing,
+    settingsLoaded,
+    expectedMailboxCount,
     setActiveMailbox,
     setActiveCategory,
     selectThread,
@@ -209,6 +213,16 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
       searchIncludeTrash: s.searchIncludeTrash,
       searchScopeAccountId: s.searchScopeAccountId,
       scheduledEmails: s.scheduledEmails,
+      isSyncing: s.isSyncing,
+      settingsLoaded: s.settings !== null,
+      expectedMailboxCount:
+        !s.activeFolderName && !s.parsedSearch
+          ? s.activeMailbox === 'inbox' && s.activeCategory === 'people'
+            ? s.counts.people || 0
+            : s.activeMailbox === 'inbox' && s.activeCategory === 'updates'
+              ? s.counts.updates || 0
+              : s.counts[s.activeMailbox] || 0
+          : 0,
       setActiveMailbox: s.setActiveMailbox,
       setActiveCategory: s.setActiveCategory,
       selectThread: s.selectThread,
@@ -666,8 +680,8 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
         icon: (
           <Star
             size={13}
-            fill={!anyUnstarred ? '#f5b841' : 'none'}
-            style={{ color: !anyUnstarred ? '#f5b841' : 'currentColor' }}
+            fill={!anyUnstarred ? 'var(--star, #f5b841)' : 'none'}
+            style={{ color: !anyUnstarred ? 'var(--star, #f5b841)' : 'currentColor' }}
           />
         ),
         shortcut: 'S',
@@ -973,7 +987,7 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
                 <button
                   type="button"
                   onClick={() => void setActiveMailbox('inbox')}
-                  className="mb-1 inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11.5px] font-medium transition hover:bg-[var(--bg-hover)]"
+                  className="mb-1 inline-flex items-center gap-1 rounded-lg px-1.5 py-0.5 text-[11px] font-medium transition hover:bg-[var(--bg-hover)]"
                   style={{ color: 'var(--accent-text)' }}
                 >
                   <ArrowLeft size={12} />
@@ -983,7 +997,7 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
             <h2 className="truncate text-[20px] font-semibold leading-tight tracking-tight">
               {parsedSearch ? 'Search' : mailboxTitle}
             </h2>
-            <p className="mt-1 text-[12.5px]" style={{ color: 'var(--text-muted)' }}>
+            <p className="mt-1 text-[12px] tabular-nums" style={{ color: 'var(--text-muted)' }}>
               {parsedSearch
                 ? `${sortedThreads.length} result${sortedThreads.length === 1 ? '' : 's'}`
                 : activeFolderName
@@ -1027,7 +1041,7 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
                     style={{ background: 'var(--bg-main)', borderColor: 'var(--border-strong)' }}
                   >
                     <div
-                      className="px-2.5 py-1 text-[10.5px] font-semibold uppercase tracking-wider"
+                      className="px-2.5 py-1 text-[11px] font-semibold uppercase tracking-wider"
                       style={{ color: 'var(--text-muted)' }}
                     >
                       List density
@@ -1060,12 +1074,12 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
                             </span>
                             <span className="min-w-0">
                               <span
-                                className="block text-[12.5px] font-medium"
+                                className="block text-[12px] font-medium"
                                 style={{ color: active ? 'var(--accent-text)' : 'var(--text-primary)' }}
                               >
                                 {opt.label}
                               </span>
-                              <span className="block text-[10.5px]" style={{ color: 'var(--text-muted)' }}>
+                              <span className="block text-[11px]" style={{ color: 'var(--text-muted)' }}>
                                 {opt.desc}
                               </span>
                             </span>
@@ -1115,8 +1129,11 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
                   await refreshAll()
                   showToast(`Emptied ${mailboxTitle}`)
                 }}
-                className="shrink-0 rounded-md px-2.5 py-1 text-[11.5px] font-medium transition hover:opacity-85"
-                style={{ background: 'rgba(209, 52, 56, 0.12)', color: 'var(--danger)' }}
+                className="shrink-0 rounded-lg px-2.5 py-1 text-[11px] font-medium transition hover:opacity-85"
+                style={{
+                  background: 'var(--danger-soft, color-mix(in srgb, var(--danger) 14%, transparent))',
+                  color: 'var(--danger)'
+                }}
               >
                 Empty {mailboxTitle}
               </button>
@@ -1173,7 +1190,7 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
           return (
             <div className="mt-2 flex flex-wrap items-center gap-1.5">
               <span
-                className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-medium"
+                className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium"
                 style={{ background: 'var(--bg-elevated)', color: 'var(--text-primary)' }}
               >
                 <span className="h-1.5 w-1.5 rounded-full" style={{ background: scopedAcc.color }} />
@@ -1182,7 +1199,7 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
               <button
                 type="button"
                 onClick={() => void setSearchScopeAccountId(null)}
-                className="text-[10.5px] font-medium hover:underline"
+                className="text-[11px] font-medium hover:underline"
                 style={{ color: 'var(--accent-text)' }}
               >
                 Search all accounts
@@ -1197,7 +1214,7 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
               return (
                 <span
                   key={id}
-                  className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-medium"
+                  className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium"
                   style={{ background: 'var(--bg-elevated)', color: 'var(--text-primary)' }}
                 >
                   <span className="h-1.5 w-1.5 rounded-full" style={{ background: a.color }} />
@@ -1207,7 +1224,7 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
             })}
             <button
               onClick={() => void selectAllAccounts()}
-              className="text-[10.5px] font-medium hover:underline"
+              className="text-[11px] font-medium hover:underline"
               style={{ color: 'var(--accent-text)' }}
             >
               Show all
@@ -1226,14 +1243,14 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
                     <button
                       key={c.id}
                       onClick={() => void setActiveCategory(c.id)}
-                      className="rounded-md px-2.5 py-1 text-[12px] font-medium transition"
+                      className="rounded-lg px-2.5 py-1 text-[12px] font-medium transition"
                       style={{
                         background: active ? 'var(--bg-elevated)' : 'transparent',
                         color: active ? 'var(--text-primary)' : 'var(--text-muted)'
                       }}
                     >
                       {c.label}
-                      {c.count ? <span className="ml-1 opacity-70">{c.count}</span> : null}
+                      {c.count ? <span className="ml-1 tabular-nums opacity-70">{c.count}</span> : null}
                     </button>
                   )
                 })}
@@ -1256,7 +1273,7 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
                     key={s.id}
                     type="button"
                     onClick={() => handleSortClick(s.id)}
-                    className="inline-flex items-center gap-0.5 rounded-md px-1.5 py-1 text-[11px] font-medium transition hover:bg-[var(--bg-hover)]"
+                    className="inline-flex items-center gap-0.5 rounded-lg px-1.5 py-1 text-[11px] font-medium transition hover:bg-[var(--bg-hover)]"
                     style={{
                       background: active ? 'var(--bg-elevated)' : 'transparent',
                       color: active ? 'var(--text-primary)' : 'var(--text-muted)'
@@ -1282,14 +1299,14 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
             {parsedSearch.pills.map((p) => (
               <span
                 key={`${p.key}-${p.value}`}
-                className="inline-flex items-center gap-1 rounded-md py-0.5 pl-2 pr-1 text-[11px] font-medium"
+                className="inline-flex items-center gap-1 rounded-full py-0.5 pl-2.5 pr-1 text-[11px] font-medium"
                 style={{ background: 'var(--accent-soft)', color: 'var(--accent-text)' }}
               >
                 <span>{p.label}</span>
                 <button
                   type="button"
                   onClick={() => void dismissSearchPill(p)}
-                  className="inline-flex h-3.5 w-3.5 items-center justify-center rounded transition hover:bg-black/15"
+                  className="inline-flex h-3.5 w-3.5 items-center justify-center rounded-full transition hover:bg-[var(--bg-hover)]"
                   title={`Search "${p.rawText || p.label}" as plain text`}
                   aria-label={`Dismiss ${p.label} filter`}
                 >
@@ -1301,10 +1318,14 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
               <button
                 type="button"
                 onClick={() => void setSearchIncludeTrash(!searchIncludeTrash)}
-                className="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10.5px] font-medium transition hover:bg-[var(--bg-hover)]"
+                className="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium transition hover:bg-[var(--bg-hover)]"
                 style={{
-                  borderColor: searchIncludeTrash ? 'var(--danger)' : 'var(--border-subtle)',
-                  background: searchIncludeTrash ? 'rgba(229, 83, 75, 0.12)' : 'var(--bg-elevated)',
+                  borderColor: searchIncludeTrash
+                    ? 'var(--danger-border, color-mix(in srgb, var(--danger) 45%, transparent))'
+                    : 'var(--border-subtle)',
+                  background: searchIncludeTrash
+                    ? 'var(--danger-soft, color-mix(in srgb, var(--danger) 14%, transparent))'
+                    : 'var(--bg-elevated)',
                   color: searchIncludeTrash ? 'var(--danger)' : 'var(--text-muted)'
                 }}
                 title={
@@ -1375,8 +1396,8 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
               >
                 <Star
                   size={14}
-                  fill={!anySelectedUnstarred ? '#f5b841' : 'none'}
-                  style={{ color: !anySelectedUnstarred ? '#f5b841' : 'currentColor' }}
+                  fill={!anySelectedUnstarred ? 'var(--star, #f5b841)' : 'none'}
+                  style={{ color: !anySelectedUnstarred ? 'var(--star, #f5b841)' : 'currentColor' }}
                 />
               </button>
               <button
@@ -1429,7 +1450,7 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
       {activeMailbox === 'scheduled' ? (
         <div className="flex-1 overflow-y-auto p-3">
           {scheduledEmails.length === 0 ? (
-            <p className="mt-10 text-center text-[12.5px]" style={{ color: 'var(--text-muted)' }}>
+            <p className="mt-10 text-center text-[12px]" style={{ color: 'var(--text-muted)' }}>
               No scheduled messages waiting to send.
             </p>
           ) : (
@@ -1442,17 +1463,19 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
                     className="rounded-xl border p-3"
                     style={{
                       background: 'var(--bg-elevated)',
-                      borderColor: isFailed ? 'color-mix(in srgb, var(--danger) 45%, var(--border-subtle))' : 'var(--border-subtle)'
+                      borderColor: isFailed
+                        ? 'var(--danger-border, color-mix(in srgb, var(--danger) 45%, var(--border-subtle)))'
+                        : 'var(--border-subtle)'
                     }}
                   >
                     <div className="flex items-center justify-between gap-2">
                       <div className="flex min-w-0 items-center gap-2">
-                        <span className="truncate text-[13px] font-semibold">{s.subject || '(No subject)'}</span>
+                        <span className="truncate text-[13.5px] font-semibold">{s.subject || '(No subject)'}</span>
                         {isFailed && (
                           <span
-                            className="shrink-0 rounded-full px-2 py-0.5 text-[10px] font-semibold"
+                            className="shrink-0 rounded-full px-2 py-0.5 text-[11px] font-semibold"
                             style={{
-                              background: 'color-mix(in srgb, var(--danger) 15%, transparent)',
+                              background: 'var(--danger-soft, color-mix(in srgb, var(--danger) 14%, transparent))',
                               color: 'var(--danger)'
                             }}
                           >
@@ -1511,56 +1534,68 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
             setScrollTop(e.currentTarget.scrollTop)
           }}
         >
-          {sortedThreads.length === 0 ? (
-            <div className="mt-16 px-6 text-center">
-              <p className="text-[13px] font-medium" style={{ color: 'var(--text-secondary)' }}>
-                All clear here
-              </p>
-              <p className="mt-1 text-[12px]" style={{ color: 'var(--text-muted)' }}>
-                No conversations match the current filter.
-              </p>
-            </div>
-          ) : (
-            <div
-              role="list"
-              aria-label={mailboxTitle}
-              style={{
-                paddingTop: virtualWindow.topSpacerPx,
-                paddingBottom: virtualWindow.bottomSpacerPx
-              }}
-            >
-              {virtualItems.slice(virtualWindow.startIndex, virtualWindow.endIndex).map((item) => {
-                if (item.kind === 'group') {
-                  return (
-                    <div
-                      key={item.key}
-                      ref={(el) => measureItemElement(item.key, el)}
-                      className="pb-1 pt-1.5 first:pt-0"
-                    >
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setCollapsedGroups((prev) => ({ ...prev, [item.bucket]: !prev[item.bucket] }))
-                        }
-                        className="flex w-full items-center justify-between rounded-lg px-2.5 py-1 text-left text-[11.5px] font-semibold transition hover:opacity-90"
-                        style={{
-                          background: 'var(--bg-elevated)',
-                          color: 'var(--text-secondary)'
-                        }}
+          {(() => {
+            const isLoadingThreads =
+              sortedThreads.length === 0 &&
+              !inboxFilter.trim() &&
+              (!settingsLoaded || (isSyncing && threads.length === 0) || expectedMailboxCount > 0)
+
+            if (isLoadingThreads) {
+              return <ThreadListSkeleton density={listDensity} />
+            }
+            if (sortedThreads.length === 0) {
+              return (
+                <div className="mt-16 px-6 text-center">
+                  <p className="text-[13.5px] font-medium" style={{ color: 'var(--text-secondary)' }}>
+                    All clear here
+                  </p>
+                  <p className="mt-1 text-[12px]" style={{ color: 'var(--text-muted)' }}>
+                    No conversations match the current filter.
+                  </p>
+                </div>
+              )
+            }
+            return (
+              <div
+                role="list"
+                aria-label={mailboxTitle}
+                style={{
+                  paddingTop: virtualWindow.topSpacerPx,
+                  paddingBottom: virtualWindow.bottomSpacerPx
+                }}
+              >
+                {virtualItems.slice(virtualWindow.startIndex, virtualWindow.endIndex).map((item) => {
+                  if (item.kind === 'group') {
+                    return (
+                      <div
+                        key={item.key}
+                        ref={(el) => measureItemElement(item.key, el)}
+                        className="pb-1 pt-1.5 first:pt-0"
                       >
-                        <span className="flex items-center gap-1.5">
-                          {item.isCollapsed ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
-                          <span>{item.bucket}</span>
-                        </span>
-                        {item.isCollapsed && (
-                          <span className="text-[11px] font-normal" style={{ color: 'var(--text-muted)' }}>
-                            {item.count}
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setCollapsedGroups((prev) => ({ ...prev, [item.bucket]: !prev[item.bucket] }))
+                          }
+                          className="flex w-full items-center justify-between rounded-lg px-2.5 py-1 text-left text-[11px] font-semibold transition hover:opacity-90"
+                          style={{
+                            background: 'var(--bg-elevated)',
+                            color: 'var(--text-secondary)'
+                          }}
+                        >
+                          <span className="flex items-center gap-1.5">
+                            {item.isCollapsed ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
+                            <span>{item.bucket}</span>
                           </span>
-                        )}
-                      </button>
-                    </div>
-                  )
-                }
+                          {item.isCollapsed && (
+                            <span className="text-[11px] font-normal tabular-nums" style={{ color: 'var(--text-muted)' }}>
+                              {item.count}
+                            </span>
+                          )}
+                        </button>
+                      </div>
+                    )
+                  }
 
                 const t = item.thread
                 const isSelected = selectedThreadId === t.id
@@ -1614,6 +1649,15 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
                     : hasAccountWash
                       ? `linear-gradient(90deg, color-mix(in srgb, ${t.accountColor} 12%, transparent) 0%, color-mix(in srgb, ${t.accountColor} 4%, transparent) 38%, transparent 72%)`
                       : 'transparent'
+                const avatarCutoutColor = isSelected
+                  ? hasAccountWash
+                    ? `color-mix(in srgb, ${t.accountColor} 16%, var(--bg-selected))`
+                    : 'var(--bg-selected)'
+                  : isChecked
+                    ? 'var(--bg-elevated)'
+                    : hasAccountWash
+                      ? `color-mix(in srgb, ${t.accountColor} 12%, var(--bg-list))`
+                      : 'var(--bg-list)'
 
                 return (
                   <div
@@ -1741,9 +1785,9 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
                             }}
                             className={`group/avatar relative flex items-center justify-center rounded-full font-semibold transition ${
                               listDensity === 'compact'
-                                ? 'h-6 w-6 text-[10px]'
+                                ? 'h-6 w-6 text-[11px]'
                                 : listDensity === 'comfortable'
-                                  ? 'h-7 w-7 text-[10.5px]'
+                                  ? 'h-7 w-7 text-[11px]'
                                   : 'h-8 w-8 text-[11px]'
                             }`}
                             style={{
@@ -1791,7 +1835,7 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
                                 icon={t.accountIcon}
                                 color={t.accountColor}
                                 size={t.accountIcon && t.accountIcon !== 'none' ? 'xs' : 'sm'}
-                                borderColor={isSelected ? 'var(--bg-selected)' : 'var(--bg-list)'}
+                                borderColor={avatarCutoutColor}
                                 title={t.accountEmail}
                               />
                             </span>
@@ -1802,7 +1846,7 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
                         <div className="min-w-0 flex-1">
                           <div className="flex items-center justify-between gap-2">
                             <span
-                              className="flex min-w-0 items-center gap-1 truncate text-[13px]"
+                              className="flex min-w-0 items-center gap-1 truncate text-[13.5px]"
                               style={{
                                 fontWeight: !t.isRead ? 650 : 500,
                                 color: 'var(--text-primary)'
@@ -1820,40 +1864,57 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
                               <span className="truncate">{displayParty}</span>
                               {t.hasDraft && activeMailbox !== 'drafts' && (
                                 <span
-                                  className="ml-1 shrink-0 rounded px-1.5 py-0.2 text-[10px] font-semibold"
-                                  style={{ background: 'rgba(229, 83, 75, 0.14)', color: 'var(--danger)' }}
+                                  className="ml-1 shrink-0 rounded-full px-1.5 py-0.5 text-[11px] font-semibold leading-none"
+                                  style={{
+                                    background: 'var(--danger-soft, color-mix(in srgb, var(--danger) 14%, transparent))',
+                                    color: 'var(--danger)'
+                                  }}
                                   title="Unsent draft in this thread"
                                 >
                                   Draft
                                 </span>
                               )}
                               {t.messageCount > 1 && (
-                                <span className="ml-0.5 shrink-0 text-[11px] font-normal" style={{ color: 'var(--text-muted)' }}>
+                                <span className="ml-0.5 shrink-0 text-[11px] font-normal tabular-nums" style={{ color: 'var(--text-muted)' }}>
                                   {t.messageCount}
                                 </span>
                               )}
                             </span>
-                            <div className="flex shrink-0 items-center gap-1">
+                            <div
+                              data-row-meta-right="true"
+                              className={`flex shrink-0 items-center gap-1 transition-opacity duration-150 ${
+                                isHovered
+                                  ? 'pointer-events-none opacity-0'
+                                  : 'group-hover:pointer-events-none group-hover:opacity-0'
+                              }`}
+                            >
                               {listDensity === 'compact' && showUrgency && (
                                 <span
                                   className="h-2 w-2 rounded-full"
                                   style={{
-                                    background: aiMeta!.urgency >= 3 ? 'var(--danger)' : '#e5a424'
+                                    background: aiMeta!.urgency >= 3 ? 'var(--danger)' : 'var(--warning, #e5a424)'
                                   }}
                                   title={aiMeta!.aiReason || (aiMeta!.urgency >= 3 ? 'Urgent' : 'High priority')}
                                 />
                               )}
                               {listDensity === 'compact' && hasPreDraft && (
                                 <span
-                                  className="inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[10px] font-medium"
-                                  style={{ background: 'rgba(245, 184, 65, 0.18)', color: '#d99a1e' }}
+                                  className="inline-flex items-center gap-0.5 rounded-full px-1.5 py-0.5 text-[11px] font-medium"
+                                  style={{
+                                    background: 'var(--warning-soft, color-mix(in srgb, var(--warning, #f5b841) 18%, transparent))',
+                                    color: 'var(--warning-text, var(--warning, #e5a424))'
+                                  }}
                                   title="AI reply draft ready"
                                 >
-                                  <Sparkles size={10} fill="#f5b841" style={{ color: '#e5a424' }} />
+                                  <Sparkles
+                                    size={10}
+                                    fill="var(--warning, #f5b841)"
+                                    style={{ color: 'var(--warning, #e5a424)' }}
+                                  />
                                 </span>
                               )}
                               {t.hasAttachments && <Paperclip size={11} style={{ color: 'var(--text-muted)' }} />}
-                              <span className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                              <span className="text-[11px] tabular-nums" style={{ color: 'var(--text-muted)' }}>
                                 {formatTime(t.lastMessageAt)}
                               </span>
                             </div>
@@ -1862,7 +1923,7 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
                           {listDensity !== 'compact' && (
                             <div className="flex items-center justify-between gap-2">
                               <div
-                                className="min-w-0 flex-1 truncate text-[12.5px]"
+                                className="min-w-0 flex-1 truncate text-[12px]"
                                 style={{
                                   fontWeight: !t.isRead ? 600 : 400,
                                   color: !t.isRead ? 'var(--text-primary)' : 'var(--text-secondary)'
@@ -1893,15 +1954,20 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
                                 const isInbox = role === 'inbox'
                                 return (
                                   <span
-                                    className="inline-flex max-w-[130px] shrink-0 items-center gap-1 truncate rounded-md border px-1.5 py-0.5 text-[10px] font-medium"
+                                    data-row-folder-pill="true"
+                                    className={`inline-flex max-w-[130px] shrink-0 items-center gap-1 truncate rounded-full border px-2 py-0.5 text-[11px] font-medium leading-none transition-opacity duration-150 ${
+                                      isHovered
+                                        ? 'pointer-events-none opacity-0'
+                                        : 'group-hover:pointer-events-none group-hover:opacity-0'
+                                    }`}
                                     style={{
                                       background: isTrashOrJunk
-                                        ? 'rgba(229, 83, 75, 0.14)'
+                                        ? 'var(--danger-soft, color-mix(in srgb, var(--danger) 14%, transparent))'
                                         : isInbox
                                           ? 'var(--accent-soft)'
                                           : 'var(--bg-elevated)',
                                       borderColor: isTrashOrJunk
-                                        ? 'rgba(229, 83, 75, 0.35)'
+                                        ? 'var(--danger-border, color-mix(in srgb, var(--danger) 35%, transparent))'
                                         : isInbox
                                           ? 'transparent'
                                           : 'var(--border-subtle)',
@@ -1949,49 +2015,58 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
                             </div>
                           )}
 
-                          {/* Subtle AI Signals (max 2 tiny pills per row) */}
+                          {/* Subtle AI Signals (capped to avoid simultaneous pill clutter) */}
                           {listDensity !== 'compact' && (showUrgency || hasPreDraft || showNeedsReply) && (() => {
+                            const maxPills = t.signInCode || listDensity === 'comfortable' ? 1 : 2
                             const pills: React.ReactNode[] = []
-                            if (showUrgency && aiMeta) {
+                            if (showUrgency && aiMeta && pills.length < maxPills) {
                               const isCritical = aiMeta.urgency >= 3
                               pills.push(
                                 <span
                                   key="urgency"
-                                  className="inline-flex items-center gap-1 rounded-full px-1.5 py-0.5 text-[10px] font-medium"
+                                  className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium leading-none"
                                   style={{
                                     background: isCritical
-                                      ? 'rgba(240, 96, 96, 0.14)'
-                                      : 'rgba(245, 184, 65, 0.16)',
-                                    color: isCritical ? 'var(--danger)' : '#d99a1e'
+                                      ? 'var(--danger-soft, color-mix(in srgb, var(--danger) 14%, transparent))'
+                                      : 'var(--warning-soft, color-mix(in srgb, var(--warning, #f5b841) 16%, transparent))',
+                                    color: isCritical ? 'var(--danger)' : 'var(--warning-text, var(--warning, #e5a424))'
                                   }}
                                   title={aiMeta.aiReason || (isCritical ? 'Urgent' : 'Priority')}
                                 >
                                   <span
                                     className="h-1.5 w-1.5 rounded-full"
-                                    style={{ background: isCritical ? 'var(--danger)' : '#e5a424' }}
+                                    style={{ background: isCritical ? 'var(--danger)' : 'var(--warning, #e5a424)' }}
                                   />
                                   {isCritical ? 'Urgent' : 'Priority'}
                                 </span>
                               )
                             }
-                            if (hasPreDraft && pills.length < 2) {
+                            if (hasPreDraft && pills.length < maxPills) {
                               pills.push(
                                 <span
                                   key="draft-ready"
-                                  className="inline-flex items-center gap-1 rounded-full px-1.5 py-0.5 text-[10px] font-medium"
-                                  style={{ background: 'rgba(245, 184, 65, 0.16)', color: '#d99a1e' }}
+                                  className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium leading-none"
+                                  style={{
+                                    background: 'var(--warning-soft, color-mix(in srgb, var(--warning, #f5b841) 16%, transparent))',
+                                    color: 'var(--warning-text, var(--warning, #e5a424))'
+                                  }}
                                   title="AI reply draft ready"
                                 >
-                                  <Sparkles size={9.5} fill="#f5b841" style={{ color: '#e5a424' }} />
+                                  <Sparkles
+                                    size={9.5}
+                                    fill="var(--warning, #f5b841)"
+                                    style={{ color: 'var(--warning, #e5a424)' }}
+                                  />
                                   Draft ready
                                 </span>
                               )
                             }
-                            if (showNeedsReply && pills.length < 2) {
+                            // Omit "Needs reply" when "Draft ready" is already shown (draft ready implies reply needed)
+                            if (showNeedsReply && !hasPreDraft && pills.length < maxPills) {
                               pills.push(
                                 <span
                                   key="needs-reply"
-                                  className="inline-flex items-center gap-1 rounded-full px-1.5 py-0.5 text-[10px] font-medium"
+                                  className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium leading-none"
                                   style={{ background: 'var(--accent-soft)', color: 'var(--accent-text)' }}
                                   title={aiMeta?.aiReason || 'Reply expected'}
                                 >
@@ -1999,6 +2074,7 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
                                 </span>
                               )
                             }
+                            if (pills.length === 0) return null
                             return (
                               <div className="mt-1 flex flex-wrap items-center gap-1">
                                 {pills}
@@ -2010,7 +2086,7 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
                           {listDensity !== 'compact' && t.signInCode && (
                             <button
                               onClick={(e) => void copyCode(e, t.signInCode!)}
-                              className="mt-1.5 inline-flex items-center gap-1.5 rounded-md border px-2 py-0.5 font-mono text-[11.5px] font-semibold transition hover:opacity-90"
+                              className="mt-1.5 inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 font-mono text-[11px] font-semibold transition hover:opacity-90"
                               style={{
                                 background: 'var(--accent-soft)',
                                 borderColor: 'var(--accent)',
@@ -2082,10 +2158,10 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
                           >
                             <Star
                               size={15}
-                              fill={(isBulkHover ? !anySelectedUnstarred : t.isStarred) ? '#f5b841' : 'none'}
+                              fill={(isBulkHover ? !anySelectedUnstarred : t.isStarred) ? 'var(--star, #f5b841)' : 'none'}
                               style={{
                                 color: (isBulkHover ? !anySelectedUnstarred : t.isStarred)
-                                  ? '#f5b841'
+                                  ? 'var(--star, #f5b841)'
                                   : 'var(--text-secondary)'
                               }}
                             />
@@ -2124,8 +2200,9 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
                     </div>
                   )
                 })}
-            </div>
-          )}
+              </div>
+            )
+          })()}
         </div>
       )}
       </div>

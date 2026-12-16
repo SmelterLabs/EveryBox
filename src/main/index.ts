@@ -58,6 +58,12 @@ import {
 import { acceptHabitSuggestion, dismissHabitSuggestion, recordUserHabitAction } from './ai/habits'
 import { parseNaturalLanguageSearch } from './ai/nl-search'
 import { applyAppUpdate, checkForAppUpdates, resolveRunningBuildIdentity } from './updater'
+import {
+  appendQueryParamsToUrl,
+  buildRendererQueryParams,
+  getTitleBarOverlayOptions,
+  getWindowBackgroundColor
+} from './windowChrome'
 import { CompanionBridge } from './companion/bridge'
 import { DataUpdateBroadcaster } from './data-update-broadcaster'
 import {
@@ -270,6 +276,7 @@ function loadAppIcon() {
 }
 
 function createWindow(): void {
+  const settings = db.getSettings()
   const iconPath = getAppIconPath()
   const appIcon = loadAppIcon()
   mainWindow = new BrowserWindow({
@@ -277,14 +284,11 @@ function createWindow(): void {
     height: 880,
     minWidth: 960,
     minHeight: 540,
+    show: false,
     icon: process.platform === 'win32' ? iconPath : appIcon,
-    backgroundColor: '#11151d',
+    backgroundColor: getWindowBackgroundColor(settings),
     titleBarStyle: 'hidden',
-    titleBarOverlay: {
-      color: '#11151d',
-      symbolColor: '#9aa7bc',
-      height: 36
-    },
+    titleBarOverlay: getTitleBarOverlayOptions(settings),
     webPreferences: {
       preload: join(__dirname, '../preload/index.js'),
       sandbox: true,
@@ -301,15 +305,23 @@ function createWindow(): void {
     mainWindow.setIcon(appIcon)
   }
 
-  // Explicitly show the window so launching from a hidden parent process on Windows
-  // (STARTUPINFO.wShowWindow = SW_HIDE) never leaves EveryBox running invisibly.
-  mainWindow.show()
-  mainWindow.once('ready-to-show', () => {
+  applyTitleBarOverlayToWindow(mainWindow, settings)
+
+  // Defer showing until the renderer has painted the persisted theme (eliminating any
+  // startup flash), with a fallback timer so launching from a hidden parent process on
+  // Windows (STARTUPINFO.wShowWindow = SW_HIDE) never leaves EveryBox invisible.
+  let shown = false
+  const showMainWindow = (): void => {
+    if (shown) return
+    shown = true
+    clearTimeout(fallbackShowTimer)
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.show()
       mainWindow.focus()
     }
-  })
+  }
+  const fallbackShowTimer = setTimeout(showMainWindow, 2500)
+  mainWindow.once('ready-to-show', showMainWindow)
 
   const triggerCatchUpIfNeeded = (): void => {
     if (mainWindowRefreshTracker.consumeCatchUp(mainWindow)) {
@@ -325,6 +337,7 @@ function createWindow(): void {
   mainWindow.on('restore', triggerCatchUpIfNeeded)
 
   mainWindow.on('closed', () => {
+    clearTimeout(fallbackShowTimer)
     mainWindow = null
     mainWindowRefreshTracker.reset()
   })
@@ -334,19 +347,12 @@ function createWindow(): void {
     return { action: 'deny' }
   })
 
+  const query = buildRendererQueryParams(settings)
   if (!app.isPackaged && process.env.ELECTRON_RENDERER_URL) {
-    mainWindow.loadURL(process.env.ELECTRON_RENDERER_URL)
+    mainWindow.loadURL(appendQueryParamsToUrl(process.env.ELECTRON_RENDERER_URL, query))
   } else {
-    mainWindow.loadFile(join(__dirname, '../renderer/index.html'))
+    mainWindow.loadFile(join(__dirname, '../renderer/index.html'), { query })
   }
-}
-
-function getWindowBackgroundColor(settings: AppSettings): string {
-  if (settings.theme === 'black') return '#000000'
-  if (settings.theme === 'graphite') return '#14181f'
-  if (settings.theme === 'dark') return '#11151d'
-  if (settings.theme === 'paper') return '#f2f0eb'
-  return '#f4f6fa'
 }
 
 function openThreadWindow(threadId: string): void {
@@ -385,11 +391,7 @@ function openThreadWindow(threadId: string): void {
     icon: process.platform === 'win32' ? iconPath : appIcon,
     backgroundColor: getWindowBackgroundColor(settings),
     titleBarStyle: 'hidden',
-    titleBarOverlay: {
-      color: getWindowBackgroundColor(settings),
-      symbolColor: ['dark', 'black', 'graphite'].includes(settings.theme) ? '#9aa7bc' : '#4a5568',
-      height: 36
-    },
+    titleBarOverlay: getTitleBarOverlayOptions(settings, 36),
     webPreferences: {
       preload: join(__dirname, '../preload/index.js'),
       sandbox: true,
@@ -406,7 +408,7 @@ function openThreadWindow(threadId: string): void {
     win.setIcon(appIcon)
   }
 
-  applyTitleBarOverlayToWindow(win, settings)
+  applyTitleBarOverlayToWindow(win, settings, 36)
   threadWindows.set(threadId, win)
 
   win.on('closed', () => {
@@ -418,12 +420,12 @@ function openThreadWindow(threadId: string): void {
     return { action: 'deny' }
   })
 
+  const popoutQuery = buildRendererQueryParams(settings, { popoutThread: threadId })
   if (!app.isPackaged && process.env.ELECTRON_RENDERER_URL) {
-    const sep = process.env.ELECTRON_RENDERER_URL.includes('?') ? '&' : '?'
-    win.loadURL(`${process.env.ELECTRON_RENDERER_URL}${sep}popoutThread=${encodeURIComponent(threadId)}`)
+    win.loadURL(appendQueryParamsToUrl(process.env.ELECTRON_RENDERER_URL, popoutQuery))
   } else {
     win.loadFile(join(__dirname, '../renderer/index.html'), {
-      query: { popoutThread: threadId }
+      query: popoutQuery
     })
   }
 }
@@ -542,44 +544,13 @@ function recordHabitForThread(
   }
 }
 
-function applyTitleBarOverlayToWindow(win: BrowserWindow, settings: AppSettings): void {
+function applyTitleBarOverlayToWindow(
+  win: BrowserWindow,
+  settings: AppSettings,
+  heightOverride?: number
+): void {
   if (win.isDestroyed()) return
-  const darkThemes = ['dark', 'black', 'graphite']
-  const isDark = darkThemes.includes(settings.theme)
-  const uiTheme = settings.uiTheme || 'everybox'
-
-  if (uiTheme === 'outlook-classic') {
-    win.setTitleBarOverlay?.({
-      color: isDark ? '#1F1F1F' : '#0F6CBD',
-      symbolColor: '#ffffff',
-      height: 36
-    })
-    return
-  }
-
-  if (uiTheme === 'gmail') {
-    win.setTitleBarOverlay?.({
-      color: isDark ? '#111111' : '#F6F8FC',
-      symbolColor: isDark ? '#e3e3e3' : '#444746',
-      height: 36
-    })
-    return
-  }
-
-  win.setTitleBarOverlay?.({
-    color:
-      settings.theme === 'black'
-        ? '#000000'
-        : settings.theme === 'graphite'
-          ? '#14181f'
-          : isDark
-            ? '#11151d'
-            : settings.theme === 'paper'
-              ? '#f2f0eb'
-              : '#f4f6fa',
-    symbolColor: isDark ? '#9aa7bc' : '#4a5568',
-    height: 36
-  })
+  win.setTitleBarOverlay?.(getTitleBarOverlayOptions(settings, heightOverride))
 }
 
 function applyTitleBarOverlay(settings: AppSettings): void {
@@ -587,7 +558,7 @@ function applyTitleBarOverlay(settings: AppSettings): void {
     applyTitleBarOverlayToWindow(mainWindow, settings)
   }
   for (const win of threadWindows.values()) {
-    applyTitleBarOverlayToWindow(win, settings)
+    applyTitleBarOverlayToWindow(win, settings, 36)
   }
 }
 

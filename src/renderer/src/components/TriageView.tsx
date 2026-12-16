@@ -5,6 +5,7 @@ import { EmailHtmlBody } from './EmailHtmlBody'
 import { plainTextToSafeHtml } from '../utils/sanitizeHtml'
 import { AIDraftCard, buildAIDraftSendPayload } from './AIDraftCard'
 import { AISetupCard, isRendererAIUnconfigured } from './AISetupCard'
+import { TriageSkeleton } from './Skeletons'
 import { buildReplyComposerState } from '../utils/replyHelper'
 import { formatSnoozeLabel, getTomorrowMorningTime } from '../utils/snoozeTime'
 import {
@@ -62,6 +63,8 @@ export const TriageView: React.FC = () => {
     shortcutHelpOpen,
     moveToPopover,
     threads,
+    counts,
+    isSyncing,
     preDrafts,
     threadAiMeta,
     voiceProfiles,
@@ -127,7 +130,13 @@ export const TriageView: React.FC = () => {
       setDetail(null)
       return
     }
-    void window.glassmail.getThread(currentSummary.id).then(setDetail)
+    let cancelled = false
+    void window.glassmail.getThread(currentSummary.id).then((res) => {
+      if (!cancelled) setDetail(res)
+    })
+    return () => {
+      cancelled = true
+    }
   }, [currentSummary?.id])
 
   const generateAIDraft = async (voiceProfileId?: string) => {
@@ -267,6 +276,9 @@ export const TriageView: React.FC = () => {
 
   const left = Math.max(0, threads.length - clampedIndex)
   const progressPct = Math.min(100, Math.round(((totalInitial - left) / totalInitial) * 100))
+  const isLoadingThreads =
+    threads.length === 0 && (settings === null || isSyncing || (counts.inbox || 0) > 0)
+  const isLoadingDetail = Boolean(currentSummary && (!detail || detail.id !== currentSummary.id))
   const latestMsg = detail ? detail.messages[detail.messages.length - 1] : undefined
   const archiveKey = formatComboForDisplay(getEffectiveShortcut('archive', settings?.shortcuts))
   const deleteKey = formatComboForDisplay(getEffectiveShortcut('delete', settings?.shortcuts))
@@ -283,7 +295,7 @@ export const TriageView: React.FC = () => {
       >
         <div>
           <div className="text-[13.5px] font-semibold">Triage</div>
-          <div className="text-[11.5px]" style={{ color: 'var(--text-muted)' }}>
+          <div className="text-[11px] tabular-nums" style={{ color: 'var(--text-muted)' }}>
             {left} left
           </div>
         </div>
@@ -298,32 +310,32 @@ export const TriageView: React.FC = () => {
 
       {/* Focused Single Conversation */}
       <div className="flex-1 overflow-y-auto px-8 pb-24 pt-8">
-        {!currentSummary ? (
+        {isLoadingThreads ? (
+          <TriageSkeleton />
+        ) : !currentSummary ? (
           <div className="mx-auto mt-20 max-w-md text-center">
             <CheckCircle2 size={42} className="mx-auto" style={{ color: 'var(--success)' }} />
-            <h2 className="mt-4 text-[22px] font-semibold">Inbox zero!</h2>
+            <h2 className="mt-4 text-[20px] font-semibold">Inbox zero!</h2>
             <p className="mt-1 text-[13.5px]" style={{ color: 'var(--text-secondary)' }}>
               You triaged every conversation in view.
             </p>
             <button
               onClick={() => setActiveView('mail')}
-              className="mt-5 rounded-full px-5 py-2 text-[13px] font-semibold text-white"
+              className="mt-5 rounded-xl px-5 py-2 text-[13.5px] font-semibold text-white transition hover:opacity-90"
               style={{ background: 'var(--accent-btn)' }}
             >
               Back to Inbox
             </button>
           </div>
-        ) : !detail ? (
-          <div className="mx-auto mt-20 max-w-md text-center text-[13.5px]" style={{ color: 'var(--text-muted)' }}>
-            Loading conversation…
-          </div>
+        ) : isLoadingDetail || !detail ? (
+          <TriageSkeleton />
         ) : (
           <div className="mx-auto max-w-[740px]">
-            <h1 className="text-[22px] font-semibold leading-snug tracking-tight">{detail.subject}</h1>
-            <div className="mt-1.5 flex flex-wrap items-center gap-2 text-[12.5px]" style={{ color: 'var(--text-secondary)' }}>
+            <h1 className="text-[20px] font-semibold leading-snug tracking-tight">{detail.subject}</h1>
+            <div className="mt-1.5 flex flex-wrap items-center gap-2 text-[12px]" style={{ color: 'var(--text-secondary)' }}>
               <span>{detail.latestFrom.name || detail.latestFrom.email}</span>
               <span>·</span>
-              <span>
+              <span className="tabular-nums">
                 {detail.messageCount} message{detail.messageCount === 1 ? '' : 's'}
               </span>
               <span className="inline-flex items-center gap-1" style={{ color: 'var(--accent-text)' }}>
@@ -333,7 +345,7 @@ export const TriageView: React.FC = () => {
                 <button
                   type="button"
                   onClick={() => void generateAIDraft()}
-                  className="ml-auto inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11.5px] font-medium transition hover:opacity-85"
+                  className="ml-auto inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-medium transition hover:opacity-85"
                   style={{ background: 'var(--accent-soft)', color: 'var(--accent-text)' }}
                 >
                   <Sparkles size={12} /> Draft reply
@@ -354,14 +366,19 @@ export const TriageView: React.FC = () => {
                       style={{
                         background:
                           aiMeta.urgency >= 3
-                            ? 'rgba(240, 96, 96, 0.14)'
-                            : 'rgba(245, 184, 65, 0.16)',
-                        color: aiMeta.urgency >= 3 ? 'var(--danger)' : '#d99a1e'
+                            ? 'var(--danger-soft, color-mix(in srgb, var(--danger) 14%, transparent))'
+                            : 'var(--warning-soft, color-mix(in srgb, var(--warning, #f5b841) 16%, transparent))',
+                        color:
+                          aiMeta.urgency >= 3
+                            ? 'var(--danger)'
+                            : 'var(--warning-text, var(--warning, #e5a424))'
                       }}
                     >
                       <span
                         className="h-1.5 w-1.5 rounded-full"
-                        style={{ background: aiMeta.urgency >= 3 ? 'var(--danger)' : '#e5a424' }}
+                        style={{
+                          background: aiMeta.urgency >= 3 ? 'var(--danger)' : 'var(--warning, #e5a424)'
+                        }}
                       />
                       {aiMeta.urgency >= 3 ? 'Urgent' : 'Priority'}
                     </span>
@@ -400,7 +417,7 @@ export const TriageView: React.FC = () => {
                       setReclassifying(false)
                     }
                   }}
-                  className="inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium transition hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                  className="inline-flex shrink-0 items-center gap-1 rounded-lg px-2 py-0.5 text-[11px] font-medium transition hover:bg-[var(--bg-hover)] disabled:opacity-50"
                   style={{ color: 'var(--text-muted)' }}
                   title="Re-classify thread with Fast Sorter"
                 >
@@ -423,7 +440,7 @@ export const TriageView: React.FC = () => {
             )}
             {aiMeta?.summary?.gist && !aiMeta.summary.unconfigured && (
               <div
-                className="mt-3 flex items-start gap-2 rounded-xl border px-3.5 py-2.5 text-[12.5px]"
+                className="mt-3 flex items-start gap-2 rounded-xl border px-3.5 py-2.5 text-[12px]"
                 style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
               >
                 <Sparkles size={13} className="mt-0.5 shrink-0" style={{ color: 'var(--accent-text)' }} />
@@ -448,12 +465,12 @@ export const TriageView: React.FC = () => {
                   </div>
                   <div className="min-w-0">
                     <div
-                      className="text-[10.5px] font-semibold uppercase tracking-wide"
+                      className="text-[11px] font-semibold uppercase tracking-wide"
                       style={{ color: 'var(--accent-text)' }}
                     >
                       Meeting detected
                     </div>
-                    <div className="truncate text-[13px] font-semibold" style={{ color: 'var(--text-primary)' }}>
+                    <div className="truncate text-[13.5px] font-semibold" style={{ color: 'var(--text-primary)' }}>
                       {aiMeta.implicitEvent.title}
                     </div>
                     <div className="truncate text-[12px]" style={{ color: 'var(--text-secondary)' }}>
@@ -464,8 +481,11 @@ export const TriageView: React.FC = () => {
                 </div>
                 {addedImplicitThreadIds[detail.id] ? (
                   <span
-                    className="inline-flex shrink-0 items-center gap-1.5 rounded-lg px-3 py-1.5 text-[12px] font-semibold"
-                    style={{ background: 'rgba(45, 212, 191, 0.14)', color: 'var(--success)' }}
+                    className="inline-flex shrink-0 items-center gap-1.5 rounded-full px-3 py-1.5 text-[12px] font-semibold"
+                    style={{
+                      background: 'var(--success-soft, color-mix(in srgb, var(--success) 14%, transparent))',
+                      color: 'var(--success)'
+                    }}
                   >
                     <Check size={13} /> Added to Calendar
                   </span>
@@ -489,7 +509,7 @@ export const TriageView: React.FC = () => {
                         setAddingImplicitEvent(false)
                       }
                     }}
-                    className="inline-flex shrink-0 items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-[12px] font-semibold text-white transition hover:opacity-90 disabled:opacity-50"
+                    className="inline-flex shrink-0 items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-[12px] font-semibold text-white transition hover:opacity-90 disabled:opacity-50"
                     style={{ background: 'var(--accent-btn)' }}
                   >
                     <CalendarPlus size={13} />
@@ -627,9 +647,9 @@ export const TriageView: React.FC = () => {
             <div className="mt-6 space-y-6">
               {detail.messages.map((m) => (
                 <div key={m.id} className="border-t pt-5 first:border-t-0" style={{ borderColor: 'var(--border-subtle)' }}>
-                  <div className="flex items-center justify-between text-[12.5px]">
+                  <div className="flex items-center justify-between text-[12px]">
                     <span className="font-semibold">{m.from.name || m.from.email}</span>
-                    <span style={{ color: 'var(--text-muted)' }}>{new Date(m.date).toLocaleString()}</span>
+                    <span className="tabular-nums" style={{ color: 'var(--text-muted)' }}>{new Date(m.date).toLocaleString()}</span>
                   </div>
                   <EmailHtmlBody
                     html={m.bodyHtml || plainTextToSafeHtml(m.bodyText)}
@@ -650,22 +670,26 @@ export const TriageView: React.FC = () => {
           style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-strong)' }}
         >
           <div className="flex items-center gap-2.5">
-            <div className="h-1.5 w-20 overflow-hidden rounded-full bg-white/10">
+            <div
+              data-triage-progress-track="true"
+              className="h-1.5 w-20 overflow-hidden rounded-full"
+              style={{ background: 'var(--border-strong)' }}
+            >
               <div className="h-full rounded-full transition-all" style={{ width: `${progressPct}%`, background: 'var(--accent)' }} />
             </div>
-            <span className="text-[12px]" style={{ color: 'var(--text-muted)' }}>
+            <span className="text-[12px] tabular-nums" style={{ color: 'var(--text-muted)' }}>
               {left} left
             </span>
           </div>
 
           <div className="h-4 w-px" style={{ background: 'var(--border-strong)' }} />
 
-          <div className="flex items-center gap-3 text-[12.5px]">
+          <div className="flex items-center gap-3 text-[12px]">
             <button
               onClick={() => currentSummary && void archiveThreads([currentSummary.id])}
               className="flex items-center gap-1.5 hover:opacity-80"
             >
-              <kbd className="rounded border px-1.5 py-0.5 text-[10.5px]" style={{ borderColor: 'var(--border-strong)' }}>
+              <kbd className="rounded border px-1.5 py-0.5 text-[11px]" style={{ borderColor: 'var(--border-strong)' }}>
                 {archiveKey}
               </kbd>
               Archive
@@ -674,7 +698,7 @@ export const TriageView: React.FC = () => {
               onClick={() => currentSummary && void trashThreads([currentSummary.id])}
               className="flex items-center gap-1.5 hover:opacity-80"
             >
-              <kbd className="rounded border px-1.5 py-0.5 text-[10.5px]" style={{ borderColor: 'var(--border-strong)' }}>
+              <kbd className="rounded border px-1.5 py-0.5 text-[11px]" style={{ borderColor: 'var(--border-strong)' }}>
                 {deleteKey}
               </kbd>
               Delete
@@ -687,7 +711,7 @@ export const TriageView: React.FC = () => {
               }}
               className="flex items-center gap-1.5 hover:opacity-80"
             >
-              <kbd className="rounded border px-1.5 py-0.5 text-[10.5px]" style={{ borderColor: 'var(--border-strong)' }}>
+              <kbd className="rounded border px-1.5 py-0.5 text-[11px]" style={{ borderColor: 'var(--border-strong)' }}>
                 {snoozeKey}
               </kbd>
               Tomorrow
@@ -710,7 +734,7 @@ export const TriageView: React.FC = () => {
               }}
               className="flex items-center gap-1.5 hover:opacity-80"
             >
-              <kbd className="rounded border px-1.5 py-0.5 text-[10.5px]" style={{ borderColor: 'var(--border-strong)' }}>
+              <kbd className="rounded border px-1.5 py-0.5 text-[11px]" style={{ borderColor: 'var(--border-strong)' }}>
                 {replyKey}
               </kbd>
               Reply
@@ -719,7 +743,7 @@ export const TriageView: React.FC = () => {
               onClick={() => setIndex((i) => Math.min(Math.max(0, threads.length - 1), i + 1))}
               className="flex items-center gap-1.5 hover:opacity-80"
             >
-              <kbd className="rounded border px-1.5 py-0.5 text-[10.5px]" style={{ borderColor: 'var(--border-strong)' }}>
+              <kbd className="rounded border px-1.5 py-0.5 text-[11px]" style={{ borderColor: 'var(--border-strong)' }}>
                 {nextKey}
               </kbd>
               Skip
