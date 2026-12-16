@@ -56,11 +56,13 @@ import { applyAppUpdate, checkForAppUpdates, resolveRunningBuildIdentity } from 
 import { CompanionBridge } from './companion/bridge'
 import { WindowRefreshTracker } from './window-refresh'
 import type {
+  AIStreamEvent,
   Account,
   AppSettings,
   AppUpdateApplyOptions,
   AppUpdateCheckOptions,
   AppUpdateStatus,
+  AssistantHistoryTurn,
   AutopilotRule,
   ComposerAttachment,
   CreateCalendarEventPayload,
@@ -1769,18 +1771,60 @@ function registerIpc(): void {
     }
     return { ok: true, configured: false, status }
   })
-  ipcMain.handle('ai:ask', (_, question: string, accountIds?: string[], askedAbout?: unknown) => {
-    const about = askedAbout as { subject?: unknown; text?: unknown } | undefined
-    return askInboxAssistant(
-      question,
-      accountIds,
-      db,
-      secrets,
-      about && typeof about.subject === 'string' && typeof about.text === 'string'
-        ? { subject: about.subject.slice(0, 500), text: about.text.slice(0, 2000) }
+  ipcMain.handle(
+    'ai:ask',
+    async (
+      event,
+      question: string,
+      accountIds?: string[],
+      askedAbout?: unknown,
+      history?: unknown,
+      requestId?: unknown
+    ) => {
+      const about = askedAbout as { subject?: unknown; text?: unknown } | undefined
+      const cleanHistory: AssistantHistoryTurn[] | undefined = Array.isArray(history)
+        ? history
+            .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+            .slice(-6)
+            .map((item) => ({
+              question: typeof item.question === 'string' ? item.question.slice(0, 400) : '',
+              answer: typeof item.answer === 'string' ? item.answer.slice(0, 600) : '',
+              referencedThreadIds: Array.isArray(item.referencedThreadIds)
+                ? item.referencedThreadIds.filter((id): id is string => typeof id === 'string').slice(0, 20)
+                : undefined,
+              referencedEventIds: Array.isArray(item.referencedEventIds)
+                ? item.referencedEventIds.filter((id): id is string => typeof id === 'string').slice(0, 20)
+                : undefined
+            }))
         : undefined
-    )
-  })
+      const streamReqId = typeof requestId === 'string' && requestId.trim() ? requestId.trim().slice(0, 80) : null
+      const emitStream = (payload: AIStreamEvent) => {
+        if (!event.sender.isDestroyed()) {
+          event.sender.send('ai:stream', payload)
+        }
+      }
+      try {
+        return await askInboxAssistant(
+          question,
+          accountIds,
+          db,
+          secrets,
+          about && typeof about.subject === 'string' && typeof about.text === 'string'
+            ? { subject: about.subject.slice(0, 500), text: about.text.slice(0, 2000) }
+            : undefined,
+          cleanHistory,
+          streamReqId
+            ? (delta, accumulated) =>
+                emitStream({ requestId: streamReqId, kind: 'assistant', delta, accumulated })
+            : undefined
+        )
+      } finally {
+        if (streamReqId) {
+          emitStream({ requestId: streamReqId, kind: 'assistant', delta: '', accumulated: '', done: true })
+        }
+      }
+    }
+  )
   ipcMain.handle('ai:summarize', async (_, threadId: string, forceRefresh?: boolean) => {
     const detail = db.getThreadDetail(threadId)
     const meta = db.getThreadAiMeta(threadId)
@@ -1871,39 +1915,66 @@ function registerIpc(): void {
   ipcMain.handle('predrafts:get', (_, threadId: string) => db.getPreDraft(threadId))
   ipcMain.handle(
     'predrafts:generate',
-    async (_, opts: { threadId: string; accountId: string; instruction?: string; voiceProfileId?: string }) => {
+    async (
+      event,
+      opts: { threadId: string; accountId: string; instruction?: string; voiceProfileId?: string; requestId?: string }
+    ) => {
       const detail = db.getThreadDetail(opts.threadId)
-      const res = await draftVoiceMatchedReply({
-        accountId: opts.accountId,
-        threadId: opts.threadId,
-        instruction: opts.instruction || 'Write a concise, natural, voice-matched reply to this email.',
-        voiceProfileId: opts.voiceProfileId,
-        db,
-        secrets
-      })
-      if (res.error || !res.draft) {
-        return { ok: false, error: res.error || 'Could not generate draft', providerLabel: res.providerLabel }
+      const streamReqId =
+        typeof opts.requestId === 'string' && opts.requestId.trim() ? opts.requestId.trim().slice(0, 80) : null
+      const emitStream = (payload: AIStreamEvent) => {
+        if (!event.sender.isDestroyed()) {
+          event.sender.send('ai:stream', payload)
+        }
       }
-      const subj = detail?.subject
-        ? detail.subject.startsWith('Re:')
-          ? detail.subject
-          : `Re: ${detail.subject}`
-        : 'Re:'
-      const latestMsg = detail?.messages[detail.messages.length - 1]
-      const pd: ThreadPreDraft = {
-        threadId: opts.threadId,
-        accountId: opts.accountId,
-        subject: subj,
-        body: res.draft,
-        providerLabel: res.providerLabel,
-        createdAt: Date.now(),
-        messageId: latestMsg?.id,
-        status: 'ready',
-        source: 'manual'
+      try {
+        const res = await draftVoiceMatchedReply({
+          accountId: opts.accountId,
+          threadId: opts.threadId,
+          instruction: opts.instruction || 'Write a concise, natural, voice-matched reply to this email.',
+          voiceProfileId: opts.voiceProfileId,
+          onToken: streamReqId
+            ? (delta, accumulated) => emitStream({ requestId: streamReqId, kind: 'draft', delta, accumulated })
+            : undefined,
+          db,
+          secrets
+        })
+        if (res.error || !res.draft) {
+          return {
+            ok: false,
+            error: res.error || 'Could not generate draft',
+            providerLabel: res.providerLabel,
+            unconfigured: res.unconfigured,
+            retryable: res.retryable,
+            usedCloudFailover: res.usedCloudFailover
+          }
+        }
+        const subj = detail?.subject
+          ? detail.subject.startsWith('Re:')
+            ? detail.subject
+            : `Re: ${detail.subject}`
+          : 'Re:'
+        const latestMsg = detail?.messages[detail.messages.length - 1]
+        const pd: ThreadPreDraft = {
+          threadId: opts.threadId,
+          accountId: opts.accountId,
+          subject: subj,
+          body: res.draft,
+          providerLabel: res.providerLabel,
+          ...(res.usedCloudFailover ? { usedCloudFailover: true } : {}),
+          createdAt: Date.now(),
+          messageId: latestMsg?.id,
+          status: 'ready',
+          source: 'manual'
+        }
+        db.upsertPreDraft(pd)
+        broadcastDataUpdated()
+        return { ok: true, preDraft: pd, usedCloudFailover: res.usedCloudFailover }
+      } finally {
+        if (streamReqId) {
+          emitStream({ requestId: streamReqId, kind: 'draft', delta: '', accumulated: '', done: true })
+        }
       }
-      db.upsertPreDraft(pd)
-      broadcastDataUpdated()
-      return { ok: true, preDraft: pd }
     }
   )
   ipcMain.handle('predrafts:delete', (_, threadId: string) => {

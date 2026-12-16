@@ -11,7 +11,7 @@ import type {
   CalendarEvent,
   ThreadSummary
 } from '../../shared/types'
-import { completeAI, extractJsonBlock, fenceUntrusted, isAIUnconfigured } from './provider'
+import { completeAI, extractJsonBlock, fenceUntrusted, isAIUnconfigured, type AIStreamCallback } from './provider'
 import { parseNaturalLanguageSearch } from './nl-search'
 import { ruleActionsForThread } from './rules'
 
@@ -415,7 +415,9 @@ export async function askInboxAssistant(
   // Subject and selected text of the email the user asked about; mail text, so it stays in the fence
   askedAbout?: { subject: string; text: string },
   // Recent conversation turns (last 4-6 turns) so follow-ups resolve prior context
-  history?: AssistantHistoryTurn[]
+  history?: AssistantHistoryTurn[],
+  // Optional streaming token callback for interactive UI responsiveness
+  onToken?: AIStreamCallback
 ): Promise<AssistantResponse> {
   const settings = db.getSettings()
   if (isAIUnconfigured(settings.ai)) {
@@ -690,6 +692,7 @@ export async function askInboxAssistant(
       {
         jsonMode: true,
         maxTokens: 4096,
+        onToken,
         system: `You are EveryBox's native, action-capable email & calendar AI assistant.
 Use the EXACT SQL-computed counts, daily volume table, date-window matches, inbox threads, waiting-on-others threads, keyword matches, and calendar events to directly answer the user's question.
 When the user asks for counts or date-based questions, trust and report the exact SQL numbers provided (including per-account breakdowns when helpful). If a date phrase like "last Monday" could refer to two dates that are both provided in the Date Window section, give the primary answer clearly and mention the other date's exact count too.
@@ -1091,7 +1094,8 @@ ${fenceUntrusted(mailData)}`
         cards,
         actions,
         followUps: parsed.followUps?.slice(0, 3) || ['Who hasn’t replied to me?', 'Summarize my meetings today'],
-        providerLabel: res.providerLabel
+        providerLabel: res.providerLabel,
+        ...(res.usedCloudFailover ? { usedCloudFailover: true } : {})
       }
     }
     aiError = 'AI returned a non-JSON response.'

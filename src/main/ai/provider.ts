@@ -564,6 +564,7 @@ function buildOpenAiUserContent(prompt: string, images?: AIImageInput[]): string
 export interface AICompletionResult {
   text: string
   providerLabel: string
+  usedCloudFailover?: boolean
 }
 
 let cachedGpuName: string | null | undefined
@@ -1478,7 +1479,12 @@ async function runCompleteAI(
     if (classified.category !== 'transient' || !fallbackProvider || fallbackProvider === settings.provider) {
       throw err
     }
-    return executeForProvider(fallbackProvider)
+    const res = await executeForProvider(fallbackProvider)
+    const primaryIsLocal =
+      settings.provider === 'local-openai' || settings.provider === 'ollama' || settings.provider === 'lmstudio'
+    const fallbackIsLocal =
+      fallbackProvider === 'local-openai' || fallbackProvider === 'ollama' || fallbackProvider === 'lmstudio'
+    return primaryIsLocal && !fallbackIsLocal ? { ...res, usedCloudFailover: true } : res
   }
 }
 
@@ -1617,7 +1623,8 @@ export async function completeFastAI(
   )
   return {
     text: stripThinkingTags(result.text),
-    providerLabel: result.providerLabel
+    providerLabel: result.providerLabel,
+    ...(result.usedCloudFailover ? { usedCloudFailover: true } : {})
   }
 }
 

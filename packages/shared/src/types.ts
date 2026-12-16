@@ -550,6 +550,7 @@ export interface ThreadPreDraft {
   subject: string
   body: string
   providerLabel: string
+  usedCloudFailover?: boolean
   createdAt: number
   messageId?: string
   status?: 'ready' | 'dismissed' | 'promoted'
@@ -753,6 +754,14 @@ export type AssistantProposedAction =
       preview: { threadId: string; from: string; subject: string }[]
     }
 
+export interface AIStreamEvent {
+  requestId: string
+  kind: 'assistant' | 'draft'
+  delta: string
+  accumulated: string
+  done?: boolean
+}
+
 export interface AssistantResponse {
   ok: boolean
   error?: string
@@ -764,6 +773,7 @@ export interface AssistantResponse {
   actions?: AssistantProposedAction[]
   followUps: string[]
   providerLabel: string
+  usedCloudFailover?: boolean
   unconfigured?: boolean
 }
 

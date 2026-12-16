@@ -1,5 +1,6 @@
 import { contextBridge, ipcRenderer } from 'electron'
 import type {
+  AIStreamEvent,
   Account,
   AppSettings,
   AppUpdateApplyOptions,
@@ -7,6 +8,7 @@ import type {
   AppUpdateCheckOptions,
   AppUpdateStatus,
   AppVersionInfo,
+  AssistantHistoryTurn,
   AssistantResponse,
   AutopilotLogEntry,
   AutopilotRule,
@@ -85,6 +87,13 @@ const api = {
     ipcRenderer.on('habits:new-suggestion', handler)
     return () => {
       ipcRenderer.removeListener('habits:new-suggestion', handler)
+    }
+  },
+  onAIStream: (cb: (event: AIStreamEvent) => void): (() => void) => {
+    const handler = (_: Electron.IpcRendererEvent, event: AIStreamEvent) => cb(event)
+    ipcRenderer.on('ai:stream', handler)
+    return () => {
+      ipcRenderer.removeListener('ai:stream', handler)
     }
   },
 
@@ -295,8 +304,10 @@ const api = {
   askAssistant: (
     question: string,
     accountIds?: string[],
-    askedAbout?: { subject: string; text: string }
-  ): Promise<AssistantResponse> => ipcRenderer.invoke('ai:ask', question, accountIds, askedAbout),
+    askedAbout?: { subject: string; text: string },
+    history?: AssistantHistoryTurn[],
+    requestId?: string
+  ): Promise<AssistantResponse> => ipcRenderer.invoke('ai:ask', question, accountIds, askedAbout, history, requestId),
   summarizeThread: (threadId: string, forceRefresh?: boolean): Promise<ThreadAISummary> =>
     ipcRenderer.invoke('ai:summarize', threadId, forceRefresh),
   draftReply: (opts: {
@@ -345,8 +356,16 @@ const api = {
     accountId: string
     instruction?: string
     voiceProfileId?: string
-  }): Promise<{ ok: boolean; preDraft?: ThreadPreDraft; error?: string; providerLabel?: string }> =>
-    ipcRenderer.invoke('predrafts:generate', opts),
+    requestId?: string
+  }): Promise<{
+    ok: boolean
+    preDraft?: ThreadPreDraft
+    error?: string
+    providerLabel?: string
+    unconfigured?: boolean
+    retryable?: boolean
+    usedCloudFailover?: boolean
+  }> => ipcRenderer.invoke('predrafts:generate', opts),
   deletePreDraft: (threadId: string): Promise<{ ok: boolean }> => ipcRenderer.invoke('predrafts:delete', threadId),
   deletePreDraftsBySender: (senderEmail: string): Promise<{ ok: boolean; removed: number }> =>
     ipcRenderer.invoke('predrafts:delete-by-sender', senderEmail),

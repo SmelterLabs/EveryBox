@@ -4,11 +4,13 @@ import type { SecretStore } from '../security/secrets'
 import type { CalendarEvent, Message, VoiceProfile, VoiceProfileKind } from '../../shared/types'
 import { extractEmailImages } from './images'
 import {
+  AIUnconfiguredError,
   classifyAIError,
   completeAI,
   fenceUntrusted,
   type AIErrorCategory,
-  type AIPriority
+  type AIPriority,
+  type AIStreamCallback
 } from './provider'
 
 const PUBLIC_WEBMAIL_DOMAINS = new Set([
@@ -193,11 +195,15 @@ export async function draftVoiceMatchedReply(opts: {
   voiceProfileId?: string
   // 'background' when no one asked for this draft (Autopilot pre-drafts)
   priority?: AIPriority
+  onToken?: AIStreamCallback
   db: GlassmailDB
   secrets: SecretStore
 }): Promise<{
   draft: string
   providerLabel: string
+  usedCloudFailover?: boolean
+  unconfigured?: boolean
+  retryable?: boolean
   error?: string
   errorCategory?: AIErrorCategory
   retryAfterMs?: number
@@ -251,16 +257,30 @@ export async function draftVoiceMatchedReply(opts: {
 
   try {
     const res = await completeAI(
-      { maxTokens: 2048, priority: opts.priority, images, system, prompt },
+      { maxTokens: 2048, priority: opts.priority, onToken: opts.onToken, images, system, prompt },
       settings.ai,
       opts.secrets
     )
-    return { draft: res.text.trim(), providerLabel: res.providerLabel }
+    return {
+      draft: res.text.trim(),
+      providerLabel: res.providerLabel,
+      ...(res.usedCloudFailover ? { usedCloudFailover: true } : {})
+    }
   } catch (err) {
+    if (err instanceof AIUnconfiguredError) {
+      return {
+        draft: '',
+        providerLabel: 'AI not configured',
+        unconfigured: true,
+        retryable: false,
+        error: err.message
+      }
+    }
     const classified = classifyAIError(err)
     return {
       draft: '',
       providerLabel: `AI Error (${settings.ai.provider})`,
+      retryable: classified.category === 'transient',
       error: classified.message,
       errorCategory: classified.category,
       retryAfterMs: classified.retryAfterMs

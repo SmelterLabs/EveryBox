@@ -37,7 +37,7 @@ import { EmailHtmlBody, type EmailBodyContextMenuInfo } from './EmailHtmlBody'
 import { ContextMenu, type ContextMenuItem, type ContextMenuState } from './ContextMenu'
 import { AccountBadge } from './AccountIcon'
 import { AIDraftCard, buildAIDraftSendPayload } from './AIDraftCard'
-import { AISetupCard } from './AISetupCard'
+import { AISetupCard, isRendererAIUnconfigured } from './AISetupCard'
 import { AttachmentBar } from './AttachmentBar'
 import { buildReplyComposerState } from '../utils/replyHelper'
 import type { EmailAddress, Message, ThreadAISummary, ThreadPreDraft } from '../../../shared/types'
@@ -96,6 +96,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
     dismissPreDraft,
     createCalendarEventFromImplicit,
     saveSettings,
+    openSettings,
     showToast,
     refreshAll,
     refreshTodayEvents
@@ -117,6 +118,9 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
   // The thread a draft is being written for. Kept as an id so a draft finishing for one thread
   // cannot switch off the "Drafting reply…" card of the thread opened after it.
   const [draftingThreadId, setDraftingThreadId] = useState<string | null>(null)
+  const [draftStreamingText, setDraftStreamingText] = useState('')
+  const [draftError, setDraftError] = useState<{ message: string; retryable?: boolean } | null>(null)
+  const [draftUnconfigured, setDraftUnconfigured] = useState(false)
   const [localPreDraft, setLocalPreDraft] = useState<ThreadPreDraft | null>(null)
   const [editablePreDraftBody, setEditablePreDraftBody] = useState('')
   const [selectedVoiceId, setSelectedVoiceId] = useState<string | undefined>(undefined)
@@ -132,6 +136,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
   const draftCardRef = useRef<HTMLDivElement | null>(null)
   const latestMsgRef = useRef<HTMLElement | null>(null)
   const initializedThreadIdRef = useRef<string | null>(null)
+  const activeDraftRequestIdRef = useRef<string | null>(null)
 
   const aiMeta = selectedThread ? threadAiMeta[selectedThread.id] : undefined
   const effectiveSummary = summary || aiMeta?.summary || null
@@ -152,28 +157,71 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
     setReclassifying(false)
     setAddingImplicitEvent(false)
     setLocalPreDraft(null)
+    setDraftStreamingText('')
+    setDraftError(null)
+    setDraftUnconfigured(false)
+    activeDraftRequestIdRef.current = null
     setShowSnoozeMenu(false)
     setShowRemindMenu(false)
     setContextMenu(null)
   }, [selectedThread?.id])
 
+  useEffect(() => {
+    const unsubscribe = window.glassmail?.onAIStream?.((ev) => {
+      if (ev.kind !== 'draft' || ev.requestId !== activeDraftRequestIdRef.current) return
+      if (ev.done) {
+        return
+      }
+      setDraftStreamingText(ev.accumulated)
+    })
+    return () => {
+      unsubscribe?.()
+    }
+  }, [])
+
   const generateAIDraft = async (voiceProfileId?: string) => {
     if (!selectedThread) return
+    setDraftError(null)
+    setDraftStreamingText('')
+    if (isRendererAIUnconfigured(settings?.ai)) {
+      setDraftUnconfigured(true)
+      return
+    }
+    setDraftUnconfigured(false)
     const threadId = selectedThread.id
+    const requestId = `draft-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+    activeDraftRequestIdRef.current = requestId
     setDraftingThreadId(threadId)
     try {
       const res = await window.glassmail.generatePreDraft({
         threadId,
         accountId: selectedThread.accountId,
-        voiceProfileId: voiceProfileId ?? selectedVoiceId
+        voiceProfileId: voiceProfileId ?? selectedVoiceId,
+        requestId
       })
-      if (res.ok && res.preDraft) {
+      if (activeDraftRequestIdRef.current !== requestId) return
+      if (res.unconfigured) {
+        setDraftUnconfigured(true)
+      } else if (res.ok && res.preDraft) {
         setLocalPreDraft(res.preDraft)
         await refreshAll()
       } else {
-        showToast(res.error || 'Could not generate AI draft', undefined, 4000)
+        setDraftError({
+          message: res.error || 'Could not generate AI draft',
+          retryable: res.retryable
+        })
       }
+    } catch (err) {
+      if (activeDraftRequestIdRef.current !== requestId) return
+      setDraftError({
+        message: err instanceof Error ? err.message : 'Could not generate AI draft',
+        retryable: true
+      })
     } finally {
+      if (activeDraftRequestIdRef.current === requestId) {
+        activeDraftRequestIdRef.current = null
+      }
+      setDraftStreamingText('')
       setDraftingThreadId((cur) => (cur === threadId ? null : cur))
     }
   }
@@ -758,7 +806,17 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
           </div>
 
           {/* AI Draft Ready Card (from hover button or Background Pre-Drafts) */}
-          {(loadingDraft || activePreDraft) && (
+          {draftUnconfigured ? (
+            <div ref={draftCardRef} className="mt-4">
+              <AISetupCard
+                compact
+                onConfigured={() => {
+                  setDraftUnconfigured(false)
+                  void generateAIDraft()
+                }}
+              />
+            </div>
+          ) : (loadingDraft || activePreDraft || draftError) && (
             <div ref={draftCardRef}>
             <AIDraftCard
               thread={selectedThread}
@@ -766,6 +824,8 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
               settings={settings}
               preDraft={activePreDraft}
               loading={loadingDraft}
+              streamingText={draftStreamingText}
+              error={draftError}
               body={editablePreDraftBody}
               onBodyChange={setEditablePreDraftBody}
               voiceProfiles={voiceProfiles}
@@ -776,8 +836,12 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
               }}
               onDismiss={async () => {
                 setLocalPreDraft(null)
-                await dismissPreDraft(selectedThread.id)
+                setDraftError(null)
+                if (activePreDraft) {
+                  await dismissPreDraft(selectedThread.id)
+                }
               }}
+              onOpenAISettings={() => openSettings('ai')}
               onSend={async () => {
                 if (!activePreDraft || !editablePreDraftBody.trim()) return
                 const account = accounts.find((a) => a.id === selectedThread.accountId)
