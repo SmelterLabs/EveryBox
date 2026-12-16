@@ -913,7 +913,7 @@ export const GmailShell: React.FC<{
       }}
     >
       {/* 1. Gmail Top Header Bar */}
-      <header className="app-drag flex h-14 shrink-0 items-center justify-between pl-3 pr-36">
+      <header className="app-drag app-titlebar-right-inset flex h-14 shrink-0 items-center justify-between pl-3">
         {/* Left: Hamburger + Gmail-style EveryBox Logo */}
         <div className="app-no-drag flex w-[236px] shrink-0 items-center gap-2">
           <button
@@ -949,7 +949,7 @@ export const GmailShell: React.FC<{
             e.preventDefault()
             void runSearch(searchQuery)
           }}
-          className="app-no-drag flex h-11 flex-1 max-w-[680px] items-center gap-3 rounded-full px-4 transition focus-within:shadow-md"
+          className="app-no-drag flex h-11 min-w-0 flex-1 max-w-[680px] items-center gap-3 rounded-full px-4 transition focus-within:shadow-md"
           style={{ background: g.searchBg }}
         >
           <Search size={18} style={{ color: g.textSec }} className="shrink-0" />
@@ -958,7 +958,7 @@ export const GmailShell: React.FC<{
             value={searchQuery}
             onChange={(e) => void runSearch(e.target.value)}
             placeholder="Search mail"
-            className="flex-1 bg-transparent text-[14.5px] outline-none placeholder:opacity-75"
+            className="min-w-0 flex-1 bg-transparent text-[14.5px] outline-none placeholder:opacity-75"
             style={{ color: g.text }}
           />
           {searchQuery && (
@@ -978,7 +978,7 @@ export const GmailShell: React.FC<{
         </form>
 
         {/* Right: Quick Action Icons */}
-        <div className="app-no-drag ml-3 flex items-center gap-1.5">
+        <div className="app-no-drag ml-3 flex shrink-0 items-center gap-1.5">
           <RunningVersionBadge compact />
           <UpdateAvailableButton />
           <button

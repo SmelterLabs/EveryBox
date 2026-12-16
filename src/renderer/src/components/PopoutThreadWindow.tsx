@@ -178,7 +178,7 @@ export const PopoutThreadWindow: React.FC<{ threadId: string }> = ({ threadId })
     <div className="flex h-screen w-screen flex-col overflow-hidden" style={{ background: 'var(--bg-main)' }}>
       {/* Native draggable title bar with space on right for Windows caption buttons */}
       <header
-        className="app-drag flex h-9 shrink-0 items-center gap-2 border-b pl-3.5 pr-36"
+        className="app-drag app-titlebar-right-inset flex h-9 shrink-0 items-center gap-2 border-b pl-3.5"
         style={{
           background: 'var(--bg-sidebar)',
           borderColor: 'var(--border-subtle)'

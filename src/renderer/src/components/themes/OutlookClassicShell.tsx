@@ -585,11 +585,11 @@ export const OutlookClassicShell: React.FC<{
     >
       {/* 1. Office Blue Title Bar */}
       <header
-        className="app-drag flex h-9 shrink-0 items-center justify-between pl-2.5 pr-36"
+        className="app-drag app-titlebar-right-inset flex h-9 shrink-0 items-center justify-between gap-2 pl-2.5"
         style={{ background: c.titleBg, color: c.titleText }}
       >
         {/* Quick Access Toolbar + App Title */}
-        <div className="app-no-drag flex items-center gap-1.5">
+        <div className="app-no-drag flex shrink-0 items-center gap-1.5">
           <button
             onClick={() => void triggerSync()}
             className="rounded p-1 transition hover:bg-white/15"
@@ -620,7 +620,7 @@ export const OutlookClassicShell: React.FC<{
             e.preventDefault()
             void runSearch(searchQuery)
           }}
-          className="app-no-drag flex h-[26px] w-full max-w-[460px] items-center gap-2 rounded-[4px] px-2.5"
+          className="app-no-drag flex h-[26px] min-w-0 w-full max-w-[460px] items-center gap-2 rounded-[4px] px-2.5"
           style={{
             background: isDark ? '#323130' : 'rgba(255, 255, 255, 0.92)',
             color: isDark ? '#F3F2F1' : '#242424'
@@ -632,7 +632,7 @@ export const OutlookClassicShell: React.FC<{
             value={searchQuery}
             onChange={(e) => void runSearch(e.target.value)}
             placeholder="Search"
-            className="flex-1 bg-transparent text-[12px] outline-none placeholder:opacity-70"
+            className="min-w-0 flex-1 bg-transparent text-[12px] outline-none placeholder:opacity-70"
           />
           {searchQuery && (
             <button type="button" onClick={() => void clearSearch()} className="rounded p-0.5 hover:bg-black/10">
@@ -1762,10 +1762,10 @@ export const OutlookClassicShell: React.FC<{
 
       {/* 4. Classic Outlook Bottom Status Bar */}
       <footer
-        className="flex h-6 shrink-0 items-center justify-between border-t px-3 text-[11px]"
+        className="flex h-6 shrink-0 items-center justify-between gap-3 border-t px-3 text-[11px]"
         style={{ background: c.statusBg, borderColor: c.border, color: c.textMuted }}
       >
-        <div className="flex items-center gap-3">
+        <div className="flex min-w-0 items-center gap-3">
           <span>Items: {filteredSortedThreads.length}</span>
           <span>Unread: {counts.inbox || 0}</span>
           {activeAccountIds.length > 0 && (
@@ -1778,7 +1778,7 @@ export const OutlookClassicShell: React.FC<{
             </button>
           )}
         </div>
-        <div className="flex items-center gap-3">
+        <div className="flex shrink-0 items-center gap-3">
           <span>{isSyncing ? 'Updating folders…' : 'All folders are up to date. Connected.'}</span>
           <span className="opacity-40">|</span>
           <RunningVersionBadge bare />
