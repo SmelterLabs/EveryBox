@@ -372,14 +372,15 @@ describe.runIf(process.platform === 'win32')('Classic Outlook field limits in Wi
 
   it('stores every message of a mail sync when some are huge or crowded', async () => {
     fake.outlook = [
-      "$big = \"'\" * 120000",
+      "$wordHtml = '<p>' + ('a' * 250000) + '</p>'",
+      "$big = \"'\" * 600000",
       "function New-Rcpt($name) { New-Object psobject -Property @{ Name = $name; Address = 'person@example.invalid'; Type = 1 } }",
       'function New-Mail($n, $subject, $html, $rcpts) {',
       "  New-Object psobject -Property @{ Class = 43; EntryID = \"entry-$n\"; ReceivedTime = (Get-Date).AddMinutes(-$n); FlagStatus = 0; UnRead = $true; ConversationID = \"conv-$n\"; SenderEmailType = 'SMTP'; SenderEmailAddress = 'sender@example.invalid'; SenderName = 'Sender'; Subject = $subject; Body = 'Plain body'; HTMLBody = $html; Recipients = @($rcpts); Attachments = (New-Object psobject -Property @{ Count = 0 }) }",
       '}',
-      "$crowd = @(1..600 | ForEach-Object { New-Rcpt (\"'\" * 400) })",
+      "$crowd = @(1..2200 | ForEach-Object { New-Rcpt (\"'\" * 400) })",
       "$script:inbox = New-Object psobject -Property @{ Name = 'Inbox'; FolderPath = '\\\\me@example.com\\Inbox'; UnReadItemCount = 6; Folders = @(); Items = @(",
-      "  (New-Mail 1 'Normal' '<p>Hello & welcome</p>' @(New-Rcpt 'Pat')), (New-Mail 2 'Big 1' $big @()), (New-Mail 3 'Big 2' $big @()), (New-Mail 4 'Big 3' $big @()),",
+      "  (New-Mail 1 'Normal' '<p>Hello & welcome</p>' @(New-Rcpt 'Pat')), (New-Mail 2 'Word HTML' $wordHtml @()), (New-Mail 3 'Big 1' $big @()), (New-Mail 4 'Big 2' $big @()),",
       "  (New-Mail 5 (\"'\" * 50000) '<p>x</p>' @()), (New-Mail 6 'Crowded' '<p>y</p>' $crowd)",
       ') }',
       '$store = New-Object psobject',
@@ -398,9 +399,12 @@ describe.runIf(process.platform === 'win32')('Classic Outlook field limits in Wi
     expect(message(1).subject).toBe('Normal')
     expect(message(1).bodyHtml).toContain('Hello')
     expect(message(1).to).toEqual([{ name: 'Pat', email: 'person@example.invalid' }])
-    for (const n of [2, 3, 4]) {
-      expect(message(n).bodyHtml.length).toBeGreaterThan(80_000)
-      expect(escapedJsonBytes(message(n).bodyHtml)).toBeLessThanOrEqual(524288)
+    // A 250 KB Word-HTML body is preserved in full without mid-tag truncation
+    expect(message(2).bodyHtml.length).toBeGreaterThan(250_000)
+    expect(message(2).bodyHtml.endsWith('</p>')).toBe(true)
+    for (const n of [3, 4]) {
+      expect(message(n).bodyHtml.length).toBeGreaterThan(450_000)
+      expect(escapedJsonBytes(message(n).bodyHtml)).toBeLessThanOrEqual(3_145_728)
     }
     expect(escapedJsonBytes(message(5).subject)).toBeLessThanOrEqual(8192)
     expect(message(5).subject.length).toBeGreaterThan(1_200)

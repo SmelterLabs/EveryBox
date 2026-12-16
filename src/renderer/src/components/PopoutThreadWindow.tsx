@@ -84,7 +84,11 @@ export const PopoutThreadWindow: React.FC<{ threadId: string }> = ({ threadId })
       const target = e.target as HTMLElement | null
       const inInput =
         Boolean(target) &&
-        (target!.tagName === 'INPUT' || target!.tagName === 'TEXTAREA' || target!.isContentEditable)
+        (target!.tagName === 'INPUT' ||
+          target!.tagName === 'TEXTAREA' ||
+          target!.tagName === 'SELECT' ||
+          target!.isContentEditable ||
+          Boolean(target!.closest?.('[contenteditable="true"], [role="textbox"]')))
 
       if (e.key === 'Escape' && !composer.open && !confirmDialog && !inInput) {
         e.preventDefault()

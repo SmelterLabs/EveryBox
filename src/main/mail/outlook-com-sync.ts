@@ -28,6 +28,7 @@ import {
   extractSignInCode,
   stripTrackingPixels
 } from './classifier'
+import { prepareOutgoingBodies } from './rfc822-builder'
 
 const execFileAsync = promisify(execFile)
 
@@ -543,13 +544,13 @@ function Read-FolderMessages($folder, $role, $folderLabel, $limit) {
 
         $bodyText = ''
         try { $bodyText = [string]$item.Body } catch {}
-        if ($bodyText.Length -gt 24000) { $bodyText = $bodyText.Substring(0, 24000) }
-        $bodyText = Limit-JsonBytes $bodyText 98304
+        if ($bodyText.Length -gt 200000) { $bodyText = $bodyText.Substring(0, 200000) }
+        $bodyText = Limit-JsonBytes $bodyText 262144
 
         $bodyHtml = ''
         try { $bodyHtml = [string]$item.HTMLBody } catch {}
-        if ($bodyHtml.Length -gt 120000) { $bodyHtml = $bodyHtml.Substring(0, 120000) }
-        $bodyHtml = Limit-JsonBytes $bodyHtml 524288
+        if ($bodyHtml.Length -gt 2097152) { $bodyHtml = $bodyHtml.Substring(0, 2097152) }
+        $bodyHtml = Limit-JsonBytes $bodyHtml 3145728
 
         $hasAtt = $false
         $attList = @()
@@ -682,9 +683,9 @@ function Read-FolderMessages($folder, $role, $folderLabel, $limit) {
           cached            = $false
         }
         $line = ConvertTo-Json -InputObject @{ message = $msgObj } -Depth 6 -Compress
-        # One message never outgrows 1 MB of output: one still too large after the field limits
+        # One message never outgrows 4 MB of output: one still too large after the field limits
         # (thousands of recipients or attachments) is stored without its body, recipients and files
-        if ([Text.Encoding]::UTF8.GetByteCount($line) -gt 1048576) {
+        if ([Text.Encoding]::UTF8.GetByteCount($line) -gt 4194304) {
           $msgObj.bodyText = 'This message is too large to show in EveryBox. Open it in Outlook to read it.'
           $msgObj.bodyHtml = ''
           $msgObj.to = @()
@@ -1096,7 +1097,8 @@ export async function sendOrSaveOutlookComMessage(
   const ccB64Str = toB64((payload.cc || []).join('; '))
   const bccB64Str = toB64((payload.bcc || []).join('; '))
   const subjB64 = toB64(payload.subject || '(No subject)')
-  const htmlB64 = toB64(payload.bodyHtml || `<p>${(payload.bodyText || '').replace(/\n/g, '<br/>')}</p>`)
+  const { html: outgoingHtml } = prepareOutgoingBodies(payload.bodyText, payload.bodyHtml)
+  const htmlB64 = toB64(outgoingHtml)
   const attPathsJsonB64 = toB64(
     JSON.stringify((payload.attachments || []).map((a) => a.localPath).filter((p): p is string => Boolean(p)))
   )
