@@ -2,7 +2,7 @@
 import React, { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { UpdateAvailableButton, UpdateProgressBanner } from '../src/renderer/src/components/UpdateControls'
+import { RunningVersionBadge, UpdateAvailableButton, UpdateProgressBanner } from '../src/renderer/src/components/UpdateControls'
 import { UpdateModal } from '../src/renderer/src/components/UpdateModal'
 import { SettingsModal } from '../src/renderer/src/components/SettingsModal'
 import { useAppStore } from '../src/renderer/src/store/useAppStore'
@@ -391,5 +391,38 @@ describe('Updater UI components', () => {
       channel: 'main',
       force: true
     })
+  })
+
+  it('renders RunningVersionBadge with tagged or ahead-of-tag format and opens Settings > Updates on click', () => {
+    act(() => {
+      useAppStore.setState({
+        settingsOpen: false,
+        settingsInitialTab: 'accounts',
+        settings: makeSettings({ updateChannel: 'main' }),
+        versionInfo: {
+          appVersion: '0.2.1',
+          baseTag: 'v0.2.1',
+          commitsAhead: 96,
+          shortSha: 'd5316a7',
+          runningVersionDisplay: 'EveryBox v0.2.1+96 · d5316a7',
+          isGitCheckout: true,
+          isPackaged: false,
+          gitBranch: 'main',
+          companionBridgeActive: false
+        }
+      })
+      root.render(React.createElement(RunningVersionBadge))
+    })
+
+    const badge = container.querySelector('[data-testid="running-version-badge"]') as HTMLButtonElement | null
+    expect(badge).not.toBeNull()
+    expect(badge?.textContent).toBe('EveryBox v0.2.1+96 · d5316a7')
+    expect(badge?.getAttribute('title')).toContain('Channel: Main')
+
+    act(() => {
+      badge?.click()
+    })
+    expect(useAppStore.getState().settingsOpen).toBe(true)
+    expect(useAppStore.getState().settingsInitialTab).toBe('updates')
   })
 })

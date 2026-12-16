@@ -45,7 +45,7 @@ import { TriageView } from '../TriageView'
 import { SubscriptionsView } from '../SubscriptionsView'
 import { AssistantView } from '../AssistantView'
 import { DemoModeBanner } from '../DemoModeBanner'
-import { UpdateAvailableButton, UpdateProgressBanner } from '../UpdateControls'
+import { RunningVersionBadge, UpdateAvailableButton, UpdateProgressBanner } from '../UpdateControls'
 import { AISetupCard } from '../AISetupCard'
 import { buildReplyComposerState } from '../../utils/replyHelper'
 import { buildFolderTree, renderFolderIcon, type FolderTreeNode } from '../../utils/folderTree'
@@ -979,6 +979,7 @@ export const GmailShell: React.FC<{
 
         {/* Right: Quick Action Icons */}
         <div className="app-no-drag ml-3 flex items-center gap-1.5">
+          <RunningVersionBadge compact />
           <UpdateAvailableButton />
           <button
             onClick={toggleAssistant}
