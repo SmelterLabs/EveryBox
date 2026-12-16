@@ -17,6 +17,7 @@ import {
   stripTrackingPixels
 } from './classifier'
 import { isGmailNotFoundError } from './gmail-rate-limit'
+import { prepareOutgoingBodies } from './rfc822-builder'
 import { isFromDomainVerified } from './sender-verification'
 
 const FETCH_CHUNK_SIZE = 3
@@ -70,7 +71,17 @@ function decodeBase64Url(data?: string | null): string {
   return Buffer.from(norm, 'base64').toString('utf8')
 }
 
-function extractBodyParts(
+const INLINE_IMAGE_EXT_BY_MIME: Record<string, string> = {
+  'image/png': '.png',
+  'image/jpeg': '.jpg',
+  'image/jpg': '.jpg',
+  'image/gif': '.gif',
+  'image/webp': '.webp',
+  'image/bmp': '.bmp',
+  'image/avif': '.avif'
+}
+
+export function extractBodyParts(
   payload: gmail_v1.Schema$MessagePart | undefined,
   messageId: string
 ): { text: string; html: string; attachments: Attachment[]; icsRaw?: string } {
@@ -78,24 +89,48 @@ function extractBodyParts(
   let html = ''
   let icsRaw: string | undefined
   const attachments: Attachment[] = []
+  const inlineDataUrls = new Map<string, string>()
 
   const walk = (part?: gmail_v1.Schema$MessagePart) => {
     if (!part) return
-    const mime = (part.mimeType || '').toLowerCase()
-    if (part.filename && part.filename.length > 0) {
-      const contentIdHeader = part.headers?.find((h) => h.name?.toLowerCase() === 'content-id')?.value || undefined
+    const rawMime = (part.mimeType || '').toLowerCase()
+    const mime = rawMime.split(';')[0].trim()
+    const contentIdHeader = part.headers?.find((h) => h.name?.toLowerCase() === 'content-id')?.value || undefined
+    const normalizedCid = contentIdHeader?.trim().replace(/^<|>$/g, '') || undefined
+    const hasFilename = Boolean(part.filename && part.filename.length > 0)
+    const isUnnamedInlineImage =
+      !hasFilename &&
+      Boolean(normalizedCid) &&
+      mime.startsWith('image/') &&
+      Boolean(part.body?.attachmentId || part.body?.data)
+
+    if (hasFilename || isUnnamedInlineImage) {
+      const ext = INLINE_IMAGE_EXT_BY_MIME[mime] || ''
+      const filename = hasFilename ? part.filename! : `inline-${part.partId || attachments.length}${ext}`
       attachments.push({
         id: `${messageId}|${part.partId || attachments.length}`,
         messageId,
-        filename: part.filename,
+        filename,
         mimeType: mime || 'application/octet-stream',
         size: Number(part.body?.size || 0),
-        contentId: contentIdHeader?.replace(/[<>]/g, ''),
-        isInline: Boolean(contentIdHeader),
+        contentId: normalizedCid,
+        isInline: Boolean(normalizedCid),
         remoteAttachmentId: part.body?.attachmentId || undefined
       })
       if (
-        (mime === 'text/calendar' || mime === 'application/ics' || part.filename.toLowerCase().endsWith('.ics')) &&
+        normalizedCid &&
+        !part.body?.attachmentId &&
+        part.body?.data &&
+        mime in INLINE_IMAGE_EXT_BY_MIME
+      ) {
+        const buf = decodeBase64UrlBuffer(part.body.data)
+        if (buf.length > 0 && buf.length <= 4 * 1024 * 1024) {
+          const canonicalMime = mime === 'image/jpg' ? 'image/jpeg' : mime
+          inlineDataUrls.set(normalizedCid.toLowerCase(), `data:${canonicalMime};base64,${buf.toString('base64')}`)
+        }
+      }
+      if (
+        (mime === 'text/calendar' || mime === 'application/ics' || filename.toLowerCase().endsWith('.ics')) &&
         part.body?.data
       ) {
         icsRaw = decodeBase64Url(part.body.data)
@@ -113,6 +148,18 @@ function extractBodyParts(
   }
 
   walk(payload)
+  if (html && inlineDataUrls.size > 0) {
+    html = html.replace(/cid:([^"'\s)<>]+)/gi, (full, rawId: string) => {
+      let decoded = rawId
+      try {
+        decoded = decodeURIComponent(rawId)
+      } catch {
+        // keep raw
+      }
+      const key = decoded.trim().replace(/^<|>$/g, '').toLowerCase()
+      return inlineDataUrls.get(key) || full
+    })
+  }
   if (!text && html) text = htmlToText(html)
   return { text, html, attachments, icsRaw }
 }
@@ -818,6 +865,84 @@ function formatMimeFrom(name: string, email: string): string {
   return `"${safe}" <${safeEmail}>`
 }
 
+function encodeBase64MimeBody(content: string): string {
+  return Buffer.from(content, 'utf8')
+    .toString('base64')
+    .replace(/.{1,76}/g, '$&\r\n')
+    .trimEnd()
+}
+
+export function buildGmailRawMime(
+  account: Pick<Account, 'name' | 'email'>,
+  payload: SendEmailPayload,
+  resolvedAttachments: { filename: string; mimeType: string; data: Buffer }[] = []
+): string {
+  const safeReplyTo = payload.replyToMessageId ? stripMimeHeaderBreaks(payload.replyToMessageId) : ''
+  const baseHeaders = [
+    `From: ${formatMimeFrom(account.name, account.email)}`,
+    `To: ${payload.to.map(stripMimeHeaderBreaks).filter(Boolean).join(', ')}`,
+    ...(payload.cc?.length ? [`Cc: ${payload.cc.map(stripMimeHeaderBreaks).filter(Boolean).join(', ')}`] : []),
+    ...(payload.bcc?.length ? [`Bcc: ${payload.bcc.map(stripMimeHeaderBreaks).filter(Boolean).join(', ')}`] : []),
+    `Subject: ${encodeMimeHeader(payload.subject || '')}`,
+    ...(safeReplyTo ? [`In-Reply-To: ${safeReplyTo}`, `References: ${safeReplyTo}`] : []),
+    'MIME-Version: 1.0'
+  ]
+
+  const { text, html } = prepareOutgoingBodies(payload.bodyText, payload.bodyHtml)
+  const textBodyB64 = encodeBase64MimeBody(text)
+  const htmlBodyB64 = encodeBase64MimeBody(html)
+  const altBoundary = `----=_EveryBox_Alt_${randomUUID().replace(/-/g, '')}`
+
+  const alternativeBodyLines = [
+    `--${altBoundary}`,
+    'Content-Type: text/plain; charset="UTF-8"',
+    'Content-Transfer-Encoding: base64',
+    '',
+    textBodyB64,
+    `--${altBoundary}`,
+    'Content-Type: text/html; charset="UTF-8"',
+    'Content-Transfer-Encoding: base64',
+    '',
+    htmlBodyB64,
+    `--${altBoundary}--`
+  ]
+
+  if (resolvedAttachments.length === 0) {
+    return [
+      ...baseHeaders,
+      `Content-Type: multipart/alternative; boundary="${altBoundary}"`,
+      '',
+      ...alternativeBodyLines
+    ].join('\r\n')
+  }
+
+  const mixedBoundary = `----=_EveryBox_Mix_${randomUUID().replace(/-/g, '')}`
+  const parts: string[] = [
+    ...baseHeaders,
+    `Content-Type: multipart/mixed; boundary="${mixedBoundary}"`,
+    '',
+    `--${mixedBoundary}`,
+    `Content-Type: multipart/alternative; boundary="${altBoundary}"`,
+    '',
+    ...alternativeBodyLines
+  ]
+  for (const att of resolvedAttachments) {
+    const safeName = stripMimeHeaderBreaks(att.filename).replace(/"/g, '_')
+    const safeMime = sanitizeMimeType(att.mimeType)
+    const b64 = att.data.toString('base64').replace(/.{1,76}/g, '$&\r\n').trimEnd()
+    parts.push(
+      `--${mixedBoundary}`,
+      `Content-Type: ${safeMime}; name="${safeName}"`,
+      `Content-Disposition: attachment; filename="${safeName}"`,
+      'Content-Transfer-Encoding: base64',
+      '',
+      b64
+    )
+  }
+  parts.push(`--${mixedBoundary}--`)
+  return parts.join('\r\n')
+}
+
 export async function sendGmailMessage(
   account: Account,
   auth: OAuth2Client,
@@ -856,59 +981,7 @@ export async function sendGmailMessage(
     }
   }
 
-  const safeReplyTo = payload.replyToMessageId ? stripMimeHeaderBreaks(payload.replyToMessageId) : ''
-  const baseHeaders = [
-    `From: ${formatMimeFrom(account.name, account.email)}`,
-    `To: ${payload.to.map(stripMimeHeaderBreaks).filter(Boolean).join(', ')}`,
-    ...(payload.cc?.length ? [`Cc: ${payload.cc.map(stripMimeHeaderBreaks).filter(Boolean).join(', ')}`] : []),
-    ...(payload.bcc?.length ? [`Bcc: ${payload.bcc.map(stripMimeHeaderBreaks).filter(Boolean).join(', ')}`] : []),
-    `Subject: ${encodeMimeHeader(payload.subject || '')}`,
-    ...(safeReplyTo ? [`In-Reply-To: ${safeReplyTo}`, `References: ${safeReplyTo}`] : []),
-    'MIME-Version: 1.0'
-  ]
-
-  const htmlBodyB64 = Buffer.from(payload.bodyHtml || payload.bodyText || '', 'utf8')
-    .toString('base64')
-    .replace(/.{1,76}/g, '$&\r\n')
-    .trimEnd()
-
-  let rawMime: string
-  if (resolvedAttachments.length === 0) {
-    rawMime = [
-      ...baseHeaders,
-      'Content-Type: text/html; charset="UTF-8"',
-      'Content-Transfer-Encoding: base64',
-      '',
-      htmlBodyB64
-    ].join('\r\n')
-  } else {
-    const boundary = `----=_EveryBox_${randomUUID().replace(/-/g, '')}`
-    const parts: string[] = [
-      ...baseHeaders,
-      `Content-Type: multipart/mixed; boundary="${boundary}"`,
-      '',
-      `--${boundary}`,
-      'Content-Type: text/html; charset="UTF-8"',
-      'Content-Transfer-Encoding: base64',
-      '',
-      htmlBodyB64
-    ]
-    for (const att of resolvedAttachments) {
-      const safeName = stripMimeHeaderBreaks(att.filename).replace(/"/g, '_')
-      const safeMime = sanitizeMimeType(att.mimeType)
-      const b64 = att.data.toString('base64').replace(/.{1,76}/g, '$&\r\n').trimEnd()
-      parts.push(
-        `--${boundary}`,
-        `Content-Type: ${safeMime}; name="${safeName}"`,
-        `Content-Disposition: attachment; filename="${safeName}"`,
-        'Content-Transfer-Encoding: base64',
-        '',
-        b64
-      )
-    }
-    parts.push(`--${boundary}--`)
-    rawMime = parts.join('\r\n')
-  }
+  const rawMime = buildGmailRawMime(account, payload, resolvedAttachments)
 
   const raw = Buffer.from(rawMime, 'utf8')
     .toString('base64')

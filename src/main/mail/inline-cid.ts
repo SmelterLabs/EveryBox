@@ -202,7 +202,8 @@ export function resolveInlineCidImagesForThread(
       }
       const dataUrl = (att: Attachment): string[] => {
         const buf = buffers.get(att.id)
-        const mime = att.mimeType.trim().split(';')[0].trim().toLowerCase()
+        const rawMime = att.mimeType.trim().split(';')[0].trim().toLowerCase()
+        const mime = rawMime === 'image/jpg' ? 'image/jpeg' : rawMime
         return buf ? [`data:${mime};base64,${buf.toString('base64')}`] : []
       }
 
