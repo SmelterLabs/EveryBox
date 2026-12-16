@@ -36,7 +36,7 @@ Open the **Calendar** tab and click **Import / Export**:
 - Switch saved **Workspaces** from the top bar switcher or with `Ctrl+1`, `Ctrl+2`, `Ctrl+3`.
 
 ## Themes, Color Palettes & Experience Shells
-- **5 Curated Color Palettes:** Open **Settings › Appearance** to pick from **Dark**, **Black (OLED)**, **Graphite**, **Light**, and **Paper** using visual mini-preview swatches, or enable **Match Windows theme** with independent light and dark palette choices.
+- **5 Curated Color Palettes:** Open **Settings › Appearance** to pick from **Dark**, **Black (OLED)**, **Graphite**, **Light**, and **Paper** using visual mini-preview swatches.
 - **3 Experience Shells:** Open **Settings › Themes** to switch between **EveryBox** (default 3-pane calm workspace), **Outlook Classic** (Office ribbon, Favorites & folder tree, right reading pane, bottom status bar), and **Gmail** (floating Compose pill, category tabs, full-width or resizable split-pane reading). All three shells share your accounts, AI Draft cards, Autopilot, Combined Calendar, and `Ctrl+scroll` pane zoom.
 
 ## Reading & Composing Email

@@ -405,8 +405,8 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
         icon: (
           <Star
             size={13}
-            fill={!anyUnstarred ? 'var(--warning, #f5b841)' : 'none'}
-            style={{ color: !anyUnstarred ? 'var(--warning, #f5b841)' : 'currentColor' }}
+            fill={!anyUnstarred ? 'var(--star, #f5b841)' : 'none'}
+            style={{ color: !anyUnstarred ? 'var(--star, #f5b841)' : 'currentColor' }}
           />
         ),
         shortcut: 'S',
@@ -1119,8 +1119,8 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
               >
                 <Star
                   size={14}
-                  fill={!anySelectedUnstarred ? 'var(--warning, #f5b841)' : 'none'}
-                  style={{ color: !anySelectedUnstarred ? 'var(--warning, #f5b841)' : 'currentColor' }}
+                  fill={!anySelectedUnstarred ? 'var(--star, #f5b841)' : 'none'}
+                  style={{ color: !anySelectedUnstarred ? 'var(--star, #f5b841)' : 'currentColor' }}
                 />
               </button>
               <button
@@ -1867,10 +1867,10 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
                           >
                             <Star
                               size={15}
-                              fill={(isBulkHover ? !anySelectedUnstarred : t.isStarred) ? 'var(--warning, #f5b841)' : 'none'}
+                              fill={(isBulkHover ? !anySelectedUnstarred : t.isStarred) ? 'var(--star, #f5b841)' : 'none'}
                               style={{
                                 color: (isBulkHover ? !anySelectedUnstarred : t.isStarred)
-                                  ? 'var(--warning, #f5b841)'
+                                  ? 'var(--star, #f5b841)'
                                   : 'var(--text-secondary)'
                               }}
                             />

@@ -876,8 +876,8 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
           >
             <Star
               size={16}
-              fill={selectedThread.isStarred ? 'var(--warning, #f5b841)' : 'none'}
-              style={{ color: selectedThread.isStarred ? 'var(--warning, #f5b841)' : 'var(--text-secondary)' }}
+              fill={selectedThread.isStarred ? 'var(--star, #f5b841)' : 'none'}
+              style={{ color: selectedThread.isStarred ? 'var(--star, #f5b841)' : 'var(--text-secondary)' }}
             />
           </button>
         </div>

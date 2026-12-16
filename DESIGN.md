@@ -221,8 +221,9 @@ Extracted directly from `src/renderer/src/styles/themes.css`:
 | `--accent-text` | `#60a5fa` | `#60a5fa` | `#60a5fa` | `#1d4ed8` | `#1d4ed8` | Accent text & inline links |
 | `--danger` | `#f06060` | `#f06060` | `#f06060` | `#d13438` | `#c63838` | Destructive actions, drafts, scam alerts |
 | `--danger-soft` | `rgba(240, 96, 96, 0.16)` | `rgba(240, 96, 96, 0.18)` | `rgba(240, 96, 96, 0.16)` | `rgba(209, 52, 56, 0.11)` | `rgba(198, 56, 56, 0.12)` | Soft destructive/alert pill and banner fill |
-| `--warning` | `#f5b841` | `#f5b841` | `#f5b841` | `#92400e` | `#92400e` | Warnings, conflict badges, stars, pre-draft accents (`≥5.5:1` on light/paper) |
+| `--warning` | `#f5b841` | `#f5b841` | `#f5b841` | `#92400e` | `#92400e` | Warnings, conflict badges, pre-draft accents (`≥5.5:1` on light/paper) |
 | `--warning-soft` | `rgba(245, 184, 65, 0.16)` | `rgba(245, 184, 65, 0.18)` | `rgba(245, 184, 65, 0.16)` | `rgba(146, 64, 14, 0.12)` | `rgba(146, 64, 14, 0.13)` | Soft warning/conflict pill and banner fill |
+| `--star` | `#f5b841` | `#f5b841` | `#f5b841` | `#e5a424` | `#e5a424` | Gold star icon fill/stroke across all palettes |
 | `--success` | `#2dd4bf` | `#2dd4bf` | `#2dd4bf` | `#0f766e` | `#0f766e` | Sync healthy, trackers blocked (`≥4.5:1` AA) |
 | `--success-soft` | `rgba(45, 212, 191, 0.15)` | `rgba(45, 212, 191, 0.17)` | `rgba(45, 212, 191, 0.15)` | `rgba(15, 118, 110, 0.12)` | `rgba(15, 118, 110, 0.12)` | Soft verified/success pill fill |
 

@@ -130,6 +130,7 @@ describe('Cross-theme & cross-shell integration guarantees', () => {
       '--danger-soft',
       '--warning',
       '--warning-soft',
+      '--star',
       '--success',
       '--success-soft'
     ]
@@ -154,7 +155,20 @@ describe('Cross-theme & cross-shell integration guarantees', () => {
       expect(getContrastRatio(warningLum, mainLum), `${name} --warning`).toBeGreaterThanOrEqual(4.5)
       expect(getContrastRatio(successLum, mainLum), `${name} --success`).toBeGreaterThanOrEqual(4.5)
       expect(getContrastRatio(accentTextLum, mainLum), `${name} --accent-text`).toBeGreaterThanOrEqual(4.5)
+
+      // Starred icons must remain gold (never dark brown #92400e from --warning in light palettes)
+      const starColor = extractCssVar(block, '--star').toLowerCase()
+      expect(starColor === '#f5b841' || starColor === '#e5a424', `${name} --star should be gold`).toBe(true)
     }
+  })
+
+  it('uses dedicated gold --star token for Star icons rather than dark-brown --warning', () => {
+    const threadList = readRepoFile('src/renderer/src/components/ThreadList.tsx')
+    const threadReader = readRepoFile('src/renderer/src/components/ThreadReader.tsx')
+    expect(threadList).toContain("var(--star, #f5b841)")
+    expect(threadReader).toContain("var(--star, #f5b841)")
+    expect(threadList).not.toMatch(/<Star[\s\S]{0,200}var\(--warning/)
+    expect(threadReader).not.toMatch(/<Star[\s\S]{0,200}var\(--warning/)
   })
 
   it('contains zero stale bg-white/10, raw sparkles emoji, or hardcoded #d99a1e amber across src/', () => {
