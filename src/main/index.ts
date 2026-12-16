@@ -28,7 +28,7 @@ import {
 import { getAuthorizedGoogleClient, runGoogleOAuthLoopback } from './mail/gmail-oauth'
 import { fetchGmailAttachment, upsertGmailDraft } from './mail/gmail-sync'
 import { resolveInlineCidImagesForThread } from './mail/inline-cid'
-import { fetchImapAttachment, testImapConnection, upsertImapDraft } from './mail/imap-sync'
+import { fetchImapAttachment, makeImapMessageId, testImapConnection, upsertImapDraft } from './mail/imap-sync'
 import {
   listOutlookStores,
   saveOutlookComAttachment,
@@ -1368,7 +1368,13 @@ function registerIpc(): void {
             draftThreadId = prevDraftThreadId && !prevDraftThreadId.startsWith('local-draft-')
               ? prevDraftThreadId
               : `${acc.id}|draft-${upserted.uid}`
-            draftMessageId = `${acc.id}|imap-draft-${upserted.uid}`
+            draftMessageId = makeImapMessageId(
+              acc.id,
+              'drafts',
+              upserted.path || 'Drafts',
+              upserted.uid,
+              upserted.uidValidity
+            )
           }
         } catch {
           // Offline or transient IMAP error: keep local draft safely persisted in SQLite
