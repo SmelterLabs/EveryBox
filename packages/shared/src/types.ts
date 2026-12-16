@@ -627,6 +627,7 @@ export interface AppSettings {
   smartIntentBar?: boolean
   accountSwitchBehavior?: AccountSwitchBehavior
   accountOrder?: string[]
+  signatureEnabledByAccount?: Record<string, boolean>
   shortcuts?: Partial<Record<ShortcutActionId, string>>
   defaultReplyAll: boolean
   undoSendSeconds: number
