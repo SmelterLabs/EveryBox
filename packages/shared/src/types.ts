@@ -96,6 +96,37 @@ export type AIProviderType =
 
 export type BackgroundAIProviderType = Exclude<AIProviderType, 'unconfigured' | 'codex-cli' | 'antigravity-cli'>
 
+export type SyncErrorKind = 'auth' | 'network' | 'rate_limit' | 'other'
+
+export type DataUpdateTopic =
+  | 'threads'
+  | 'counts'
+  | 'accounts'
+  | 'folders'
+  | 'calendar'
+  | 'habits'
+  | 'reminders'
+  | 'settings'
+
+export interface DataUpdatedPayload {
+  topics: DataUpdateTopic[]
+}
+
+export interface SyncAllAccountResult {
+  accountId: string
+  email: string
+  ok: boolean
+  synced: number
+  skipped?: boolean
+  error?: string
+  errorKind?: SyncErrorKind
+}
+
+export interface SyncAllResult {
+  ok: boolean
+  accounts: SyncAllAccountResult[]
+}
+
 export interface Account {
   id: string
   provider: AccountProvider
@@ -124,6 +155,7 @@ export interface Account {
   lastSyncAt?: number
   syncStatus: 'idle' | 'syncing' | 'error'
   syncError?: string
+  syncErrorKind?: SyncErrorKind
   calendarSyncError?: string
   lastCalendarSyncAt?: number
   syncBackoffUntil?: number
