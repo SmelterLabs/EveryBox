@@ -57,6 +57,9 @@ export const UpdateModal: React.FC = () => {
   if (updateStatus.applyMode === 'installer') {
     nextStepsText =
       'EveryBox will download the Windows installer to a temporary folder, launch it, and close so the installer can complete the update.'
+  } else if (updateStatus.applyMode === 'git-rebuild' && updateStatus.restartRequired) {
+    nextStepsText =
+      'The newer code is already in your local checkout. EveryBox will rebuild the desktop bundle and relaunch automatically.'
   } else if (updateStatus.applyMode === 'git-rebuild') {
     nextStepsText =
       'EveryBox will refresh origin/main, run git pull --ff-only, rebuild the desktop bundle, and relaunch automatically.'

@@ -96,7 +96,9 @@ export const UpdatesTab: React.FC<UpdatesTabProps> = ({
               <span style={{ color: 'var(--danger)' }}>{updateStatus.error}</span>
             ) : updateStatus?.updateAvailable ? (
               <span className="font-medium" style={{ color: 'var(--success)' }}>
-                {updateStatus.channel === 'main'
+                {updateStatus.channel === 'main' && updateStatus.restartRequired
+                  ? `${updateStatus.commitsBehind} newer commit${updateStatus.commitsBehind === 1 ? ' is' : 's are'} already in your checkout. Restart to run ${updateStatus.commitsBehind === 1 ? 'it' : 'them'}.`
+                  : updateStatus.channel === 'main'
                   ? `${updateStatus.commitsBehind} commit${updateStatus.commitsBehind === 1 ? '' : 's'} behind origin/main${updateStatus.targetSha ? ` (${updateStatus.targetSha})` : ''}`
                   : `New release ready: ${updateStatus.targetVersion || `v${updateStatus.latestVersion}`}`}
               </span>

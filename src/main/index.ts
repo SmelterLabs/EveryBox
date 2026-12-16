@@ -68,7 +68,7 @@ import {
 } from './ai/autopilot'
 import { acceptHabitSuggestion, dismissHabitSuggestion, recordUserHabitAction } from './ai/habits'
 import { parseNaturalLanguageSearch } from './ai/nl-search'
-import { applyAppUpdate, checkForAppUpdates, resolveRunningBuildIdentity } from './updater'
+import { applyAppUpdate, checkForAppUpdates, readCheckoutHeadSha, resolveRunningBuildIdentity } from './updater'
 import {
   appendQueryParamsToUrl,
   buildRendererQueryParams,
@@ -90,6 +90,7 @@ import type {
   AppUpdateApplyOptions,
   AppUpdateCheckOptions,
   AppUpdateStatus,
+  AppVersionInfo,
   AssistantHistoryTurn,
   AutopilotRule,
   CalendarRsvpResult,
@@ -135,6 +136,7 @@ let lastUpdateStatus: AppUpdateStatus | null = null
 const UPDATE_CACHE_TTL_MS = 5 * 60_000
 const UPDATE_STARTUP_DELAY_MS = 12_000
 const UPDATE_CHECK_INTERVAL_MS = 45 * 60_000
+const CHECKOUT_HEAD_POLL_MS = 60_000
 
 function broadcastToRendererWindows(channel: string, payload: unknown): void {
   if (mainWindow && !mainWindow.isDestroyed()) {
@@ -163,9 +165,23 @@ function getUpdaterBaseOptions() {
   }
 }
 
+// The build this process is actually running, captured once at startup. A git checkout can be
+// pulled or switched while EveryBox keeps running the old build; update checks and the version
+// badge must compare against what is running, never against whatever the disk holds now.
+let bootIdentityPromise: Promise<AppVersionInfo | null> | null = null
+function captureBootIdentity(): Promise<AppVersionInfo | null> {
+  bootIdentityPromise ??= resolveRunningBuildIdentity(getUpdaterBaseOptions()).catch(() => null)
+  return bootIdentityPromise
+}
+
+async function getUpdaterOptions() {
+  const bootIdentity = await captureBootIdentity()
+  return { ...getUpdaterBaseOptions(), bootIdentity: bootIdentity ?? undefined }
+}
+
 async function runAppUpdateCheck(opts?: AppUpdateCheckOptions): Promise<AppUpdateStatus> {
   const channel = resolveRequestedUpdateChannel(opts?.channel)
-  const base = getUpdaterBaseOptions()
+  const base = await getUpdaterOptions()
   if (
     opts?.force === false &&
     lastUpdateStatus &&
@@ -2545,13 +2561,13 @@ function registerIpc(): void {
 
   // ---- App Version & Updates ----
   ipcMain.handle('app:getVersion', () => app.getVersion())
-  ipcMain.handle('app:getVersionInfo', () => resolveRunningBuildIdentity(getUpdaterBaseOptions()))
+  ipcMain.handle('app:getVersionInfo', async () => resolveRunningBuildIdentity(await getUpdaterOptions()))
   ipcMain.handle('app:checkForUpdates', (_, opts?: AppUpdateCheckOptions) => runAppUpdateCheck(opts))
-  ipcMain.handle('app:applyUpdate', (_, opts?: AppUpdateApplyOptions) => {
+  ipcMain.handle('app:applyUpdate', async (_, opts?: AppUpdateApplyOptions) => {
     const channel = resolveRequestedUpdateChannel(opts?.channel)
     return applyAppUpdate(
       {
-        ...getUpdaterBaseOptions(),
+        ...(await getUpdaterOptions()),
         channel,
         onProgress: (progress: UpdateProgressEvent) => {
           broadcastToRendererWindows('app:update-progress', progress)
@@ -2680,6 +2696,9 @@ if (!gotSingleInstanceLock) {
   session.defaultSession.webRequest.onBeforeRequest((details, callback) => {
     callback({ cancel: details.url.startsWith('file:') && !isAppRendererFile(details.url, RENDERER_DIR) })
   })
+
+  // Record which commit this process is running before anything else can move the checkout
+  void captureBootIdentity()
 
   const userData = app.getPath('userData')
   await updateMailDatabaseLayout(userData)
@@ -2812,6 +2831,23 @@ if (!gotSingleInstanceLock) {
   setInterval(() => {
     void runAppUpdateCheck({ force: true }).catch(() => undefined)
   }, UPDATE_CHECK_INTERVAL_MS)
+
+  // A git checkout can be pulled or switched underneath the running app. Watch the checkout's
+  // HEAD (a cheap local read) and re-check as soon as it moves, so "Update available" appears
+  // within a minute instead of waiting for the next 45-minute check.
+  if (!app.isPackaged) {
+    let lastSeenHead: string | undefined
+    setInterval(() => {
+      void (async () => {
+        const boot = await captureBootIdentity()
+        if (!boot?.isGitCheckout || !boot.runningSha) return
+        const head = await readCheckoutHeadSha(app.getAppPath())
+        if (!head || head === (lastSeenHead ?? boot.runningSha)) return
+        lastSeenHead = head
+        await runAppUpdateCheck({ force: true })
+      })().catch(() => undefined)
+    }, CHECKOUT_HEAD_POLL_MS)
+  }
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow()
