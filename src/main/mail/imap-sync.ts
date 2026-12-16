@@ -988,16 +988,36 @@ export async function mutateImapMessagesWithClient(
         expectedUidValidity !== currentUidValidity
     )
 
-    // Verify UIDs exist in sourcePath; if UIDVALIDITY changed, never trust stale UIDs (they may
-    // refer to different messages now). Fall back only to exact Message-ID match for non-delete ops.
+    // Verify UIDs exist in sourcePath AND (when a Message-ID header is known) that the message at
+    // that UID actually has that Message-ID, so we never move or delete an unrelated message that
+    // happens to share the same UID in a different folder. If UIDVALIDITY changed, never trust stale UIDs.
     const knownUids = uidValidityMismatch ? [] : opts.uids.filter((uid) => uid > 0)
-    let verifiedUids: number[] = []
+    let candidateUids: number[] = []
     if (knownUids.length > 0) {
       try {
         const found = await client.search({ uid: knownUids.join(',') }, { uid: true })
-        if (Array.isArray(found)) verifiedUids = found
+        if (Array.isArray(found)) candidateUids = found
       } catch {
-        verifiedUids = knownUids
+        candidateUids = knownUids
+      }
+    }
+    const verifiedUids: number[] = []
+    for (const [i, uid] of opts.uids.entries()) {
+      if (!candidateUids.includes(uid)) continue
+      const mid = (opts.messageIdHeaders?.[i] || '').trim()
+      if (!mid) {
+        verifiedUids.push(uid)
+        continue
+      }
+      const matched = await client
+        .search({ uid: String(uid), header: { 'message-id': mid } }, { uid: true })
+        .catch(() => null)
+      if (Array.isArray(matched)) {
+        if (matched.includes(uid)) verifiedUids.push(uid)
+      } else {
+        // Fallback for servers that reject combined UID + HEADER search: check Message-ID search alone
+        const byMid = await client.search({ header: { 'message-id': mid } }, { uid: true }).catch(() => false)
+        if (Array.isArray(byMid) && byMid.includes(uid)) verifiedUids.push(uid)
       }
     }
     const staleUidByFound = new Map<number, number>()

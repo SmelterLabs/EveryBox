@@ -4190,22 +4190,74 @@ export class GlassmailDB {
     targetFolderName?: string
     snapshotJson?: string
     nextRetryAt?: number
-  }): RemoteMutationOutboxItem {
+  }): RemoteMutationOutboxItem | null {
     const now = Date.now()
     const id = input.id || randomUUID()
     const nextRetryAt = input.nextRetryAt ?? 0
+    let effectiveSnapshotJson = input.snapshotJson
+    let cancelledAsNoOp = false
+
     this.runInTransaction(() => {
-      // Collapse older pending mutations for the same thread that this newer user action supersedes
-      if (input.action === 'delete') {
-        this.db
-          .prepare("DELETE FROM remote_mutation_outbox WHERE account_id = ? AND thread_id = ? AND status = 'pending'")
-          .run(input.accountId, input.threadId)
-      } else if (input.action === 'archive' || input.action === 'trash' || input.action === 'move') {
-        this.db
+      // Collapse older pending mutations for the same thread that this newer user action supersedes.
+      // For folder-changing actions and deletes, preserve the oldest pending folder move's snapshot
+      // because that snapshot holds the true server-side source folder & UIDs (the server never
+      // executed the cancelled move). If a newer move returns to the original server folder (Undo),
+      // drop both rows as a server no-op.
+      if (
+        input.action === 'delete' ||
+        input.action === 'archive' ||
+        input.action === 'trash' ||
+        input.action === 'move'
+      ) {
+        const oldestFolderMove = this.db
           .prepare(
-            "DELETE FROM remote_mutation_outbox WHERE account_id = ? AND thread_id = ? AND status = 'pending' AND action IN ('archive', 'trash', 'move')"
+            `SELECT snapshot_json
+             FROM remote_mutation_outbox
+             WHERE account_id = ? AND thread_id = ? AND status = 'pending' AND action IN ('archive', 'trash', 'move')
+             ORDER BY created_at ASC, rowid ASC
+             LIMIT 1`
           )
-          .run(input.accountId, input.threadId)
+          .get(input.accountId, input.threadId) as { snapshot_json: string | null } | undefined
+
+        if (oldestFolderMove?.snapshot_json) {
+          effectiveSnapshotJson = oldestFolderMove.snapshot_json
+          if (input.action !== 'delete') {
+            try {
+              const origSnap = JSON.parse(oldestFolderMove.snapshot_json) as {
+                folderRole?: string
+                folderName?: string
+              }
+              const destRole =
+                input.action === 'archive'
+                  ? 'archive'
+                  : input.action === 'trash'
+                    ? 'trash'
+                    : input.targetRole
+              const destFolderName = input.action === 'move' ? input.targetFolderName : undefined
+              const sameRole = Boolean(destRole && origSnap.folderRole === destRole)
+              const sameCustomFolder =
+                destRole !== 'custom' ||
+                (origSnap.folderName || '').toLowerCase() === (destFolderName || '').toLowerCase()
+              if (sameRole && sameCustomFolder) {
+                cancelledAsNoOp = true
+              }
+            } catch {
+              // Keep effectiveSnapshotJson and proceed if snapshot JSON cannot be parsed
+            }
+          }
+        }
+
+        if (input.action === 'delete') {
+          this.db
+            .prepare("DELETE FROM remote_mutation_outbox WHERE account_id = ? AND thread_id = ? AND status = 'pending'")
+            .run(input.accountId, input.threadId)
+        } else {
+          this.db
+            .prepare(
+              "DELETE FROM remote_mutation_outbox WHERE account_id = ? AND thread_id = ? AND status = 'pending' AND action IN ('archive', 'trash', 'move')"
+            )
+            .run(input.accountId, input.threadId)
+        }
       } else if (input.action === 'read' || input.action === 'unread') {
         this.db
           .prepare(
@@ -4219,6 +4271,8 @@ export class GlassmailDB {
           )
           .run(input.accountId, input.threadId)
       }
+
+      if (cancelledAsNoOp) return
 
       this.db
         .prepare(`
@@ -4234,12 +4288,15 @@ export class GlassmailDB {
           input.action,
           input.targetRole ?? null,
           input.targetFolderName ?? null,
-          input.snapshotJson ?? null,
+          effectiveSnapshotJson ?? null,
           nextRetryAt,
           now,
           now
         )
     })
+
+    if (cancelledAsNoOp) return null
+
     return {
       id,
       accountId: input.accountId,
@@ -4247,7 +4304,7 @@ export class GlassmailDB {
       action: input.action,
       targetRole: input.targetRole,
       targetFolderName: input.targetFolderName,
-      snapshotJson: input.snapshotJson,
+      snapshotJson: effectiveSnapshotJson,
       status: 'pending',
       attempts: 0,
       nextRetryAt,

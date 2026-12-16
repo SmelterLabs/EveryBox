@@ -354,6 +354,113 @@ describe('Step 1 data durability & draft protection', () => {
       expect(mocks.modifyGmailThread).toHaveBeenCalledTimes(1) // only the initial failed 'star'
     })
 
+    it('IMAP archive-then-Undo drops both rows without touching Archive, and trash-then-delete-forever deletes from the original Inbox', async () => {
+      const imapAcc = makeAccount({
+        id: 'acc-imap-undo',
+        provider: 'imap',
+        email: 'imap-user@example.com',
+        imapHost: 'mail.example.com'
+      })
+      db.upsertAccount(imapAcc)
+
+      // Scenario A: Archive fails transiently, then user presses Undo (move back to Inbox).
+      const threadA = `${imapAcc.id}|imap-thread-a`
+      const msgA = makeMessage(imapAcc.id, {
+        id: 'imap-m-a',
+        remoteId: '100',
+        messageIdHeader: '<msg-a-100@example.org>',
+        threadId: threadA,
+        folderRole: 'inbox',
+        folderName: 'INBOX'
+      })
+      db.upsertMessageAndThread(msgA, 'imap-thread-a')
+
+      const origSnapA = {
+        threadId: threadA,
+        accountId: imapAcc.id,
+        folderRole: 'inbox' as const,
+        folderName: 'INBOX',
+        messageRemoteIds: ['100'],
+        messageFolders: [
+          { id: 'imap-m-a', remoteId: '100', messageIdHeader: '<msg-a-100@example.org>', folderRole: 'inbox' as const, folderName: 'INBOX' }
+        ]
+      }
+      mocks.mutateImapMessages.mockRejectedValueOnce(new Error('ETIMEDOUT'))
+      db.moveThreads([threadA], 'archive')
+      await syncManager.syncThreadMutationToRemote([threadA], 'archive', 'archive', [origSnapA])
+      expect(db.listRemoteMutations({ accountIds: [imapAcc.id], status: 'pending' })).toHaveLength(1)
+
+      // User presses Undo: local state is now Archive with UID 100
+      const localArchiveSnapA = {
+        threadId: threadA,
+        accountId: imapAcc.id,
+        folderRole: 'archive' as const,
+        folderName: 'Archive',
+        messageRemoteIds: ['100'],
+        messageFolders: [
+          { id: 'imap-m-a', remoteId: '100', messageIdHeader: '<msg-a-100@example.org>', folderRole: 'archive' as const, folderName: 'Archive' }
+        ]
+      }
+      db.moveThreads([threadA], 'inbox')
+      await syncManager.syncThreadMutationToRemote([threadA], 'move', 'inbox', [localArchiveSnapA])
+
+      // Both rows dropped as a no-op; Archive was NEVER touched on IMAP!
+      expect(db.listRemoteMutations({ accountIds: [imapAcc.id], status: 'all' })).toHaveLength(0)
+      expect(mocks.mutateImapMessages).toHaveBeenCalledTimes(1)
+
+      // Scenario B: Trash fails transiently, then user clicks Delete Forever from Trash.
+      mocks.mutateImapMessages.mockReset()
+      const threadB = `${imapAcc.id}|imap-thread-b`
+      const msgB = makeMessage(imapAcc.id, {
+        id: 'imap-m-b',
+        remoteId: '100',
+        messageIdHeader: '<msg-b-100@example.org>',
+        threadId: threadB,
+        folderRole: 'inbox',
+        folderName: 'INBOX'
+      })
+      db.upsertMessageAndThread(msgB, 'imap-thread-b')
+
+      const origSnapB = {
+        threadId: threadB,
+        accountId: imapAcc.id,
+        folderRole: 'inbox' as const,
+        folderName: 'INBOX',
+        messageRemoteIds: ['100'],
+        messageFolders: [
+          { id: 'imap-m-b', remoteId: '100', messageIdHeader: '<msg-b-100@example.org>', folderRole: 'inbox' as const, folderName: 'INBOX' }
+        ]
+      }
+      mocks.mutateImapMessages.mockRejectedValueOnce(new Error('ETIMEDOUT'))
+      db.moveThreads([threadB], 'trash')
+      await syncManager.syncThreadMutationToRemote([threadB], 'trash', 'trash', [origSnapB])
+      expect(db.listRemoteMutations({ accountIds: [imapAcc.id], status: 'pending' })).toHaveLength(1)
+
+      // User deletes forever from Trash: local snapshot says Trash + UID 100
+      const localTrashSnapB = {
+        threadId: threadB,
+        accountId: imapAcc.id,
+        folderRole: 'trash' as const,
+        folderName: 'Trash',
+        messageRemoteIds: ['100'],
+        messageFolders: [
+          { id: 'imap-m-b', remoteId: '100', messageIdHeader: '<msg-b-100@example.org>', folderRole: 'trash' as const, folderName: 'Trash' }
+        ]
+      }
+      mocks.mutateImapMessages.mockResolvedValueOnce(new Map())
+      db.deleteThreadsPermanently([threadB])
+      await syncManager.syncThreadMutationToRemote([threadB], 'delete', undefined, [localTrashSnapB])
+
+      // The delete MUST run against INBOX (where UID 100 actually lives on the server), NEVER Trash!
+      expect(mocks.mutateImapMessages).toHaveBeenCalledTimes(2)
+      const deleteOpts = mocks.mutateImapMessages.mock.calls[1][2]
+      expect(deleteOpts.action).toBe('delete')
+      expect(deleteOpts.sourceRole).toBe('inbox')
+      expect(deleteOpts.uids).toEqual([100])
+      expect(deleteOpts.messageIdHeaders).toEqual(['<msg-b-100@example.org>'])
+      expect(db.listRemoteMutations({ accountIds: [imapAcc.id], status: 'all' })).toHaveLength(0)
+    })
+
     it('classifies common provider error kinds accurately', () => {
       const gmail = { provider: 'gmail' as const }
       expect(classifyRemoteMutationError(new Error('invalid_grant'), gmail, 1).kind).toBe('auth')

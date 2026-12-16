@@ -912,7 +912,7 @@ export class SyncManager {
         messageRemoteIds,
         messageFolders
       }
-      this.db.enqueueRemoteMutation({
+      const enqueued = this.db.enqueueRemoteMutation({
         accountId,
         threadId: tid,
         action,
@@ -920,7 +920,9 @@ export class SyncManager {
         targetFolderName,
         snapshotJson: JSON.stringify(durableSnapshot)
       })
-      accountsToDrain.add(accountId)
+      if (enqueued) {
+        accountsToDrain.add(accountId)
+      }
     }
 
     for (const accountId of accountsToDrain) {

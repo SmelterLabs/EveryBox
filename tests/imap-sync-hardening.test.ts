@@ -112,13 +112,22 @@ function createMockImapClient(mailboxes: MockMailbox[]) {
       if (query.all) {
         return activeMailbox.messages.map((m) => m.uid)
       }
+      let candidates = activeMailbox.messages
       if (query.uid) {
         if (query.uid.endsWith(':*')) {
           const minUid = Number(query.uid.slice(0, -2))
-          return activeMailbox.messages.filter((m) => m.uid >= minUid).map((m) => m.uid)
+          candidates = candidates.filter((m) => m.uid >= minUid)
+        } else {
+          const wanted = new Set(query.uid.split(',').map((s) => Number(s)))
+          candidates = candidates.filter((m) => wanted.has(m.uid))
         }
-        const wanted = new Set(query.uid.split(',').map((s) => Number(s)))
-        return activeMailbox.messages.filter((m) => wanted.has(m.uid)).map((m) => m.uid)
+      }
+      if (query.header?.['message-id']) {
+        const wantedMid = query.header['message-id'].toLowerCase()
+        candidates = candidates.filter((m) => m.source.toString('utf8').toLowerCase().includes(`message-id: ${wantedMid}`))
+      }
+      if (query.uid || query.header) {
+        return candidates.map((m) => m.uid)
       }
       return []
     },
@@ -293,6 +302,41 @@ describe('IMAP UIDVALIDITY persistence and invalidation', () => {
 
     expect(deleteCalls).toHaveLength(0)
     expect(inbox.messages).toHaveLength(1)
+  })
+
+  it('refuses to delete a UID in mutateImapMessagesWithClient when its Message-ID does not match', async () => {
+    const archive: MockMailbox = {
+      path: 'Archive',
+      name: 'Archive',
+      specialUse: '\\Archive',
+      uidValidity: BigInt(1001),
+      messages: [
+        {
+          uid: 100,
+          flags: new Set(),
+          source: makeRawEmail({
+            from: 'Unrelated <unrelated@example.org>',
+            to: 'user@example.com',
+            subject: 'Unrelated Archive Message',
+            body: 'Must not be deleted',
+            messageId: '<unrelated-archive-100@example.org>'
+          }),
+          internalDate: new Date()
+        }
+      ]
+    }
+    const { client, deleteCalls } = createMockImapClient([archive])
+
+    await mutateImapMessagesWithClient(account, client, {
+      uids: [100],
+      messageIdHeaders: ['<target-inbox-100@example.org>'],
+      sourceRole: 'archive',
+      action: 'delete',
+      expectedUidValidity: 1001
+    })
+
+    expect(deleteCalls).toHaveLength(0)
+    expect(archive.messages).toHaveLength(1)
   })
 })
 
