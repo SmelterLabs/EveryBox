@@ -74,6 +74,7 @@ function formatRuleActionLabel(a: AutopilotAction): string {
 }
 
 interface Turn {
+  id: string
   question: string
   response: AssistantResponse
 }
@@ -337,12 +338,13 @@ export const AssistantView: React.FC<{ width?: number }> = ({ width = 390 }) => 
         history.length > 0 ? history : undefined,
         requestId
       )
-      setTurns((prev) => [...prev, { question: clean, response }])
+      setTurns((prev) => [...prev, { id: requestId, question: clean, response }])
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Something went wrong while asking AI.'
       setTurns((prev) => [
         ...prev,
         {
+          id: requestId,
           question: clean,
           response: {
             ok: false,
@@ -478,7 +480,7 @@ export const AssistantView: React.FC<{ width?: number }> = ({ width = 390 }) => 
             const updates = response.cards.filter((c) => c.bucket === 'updates')
 
             return (
-              <div key={idx} className="space-y-4">
+              <div key={turn.id} className="space-y-4">
                 {/* User bubble */}
                 <div className="flex justify-end">
                   <div
@@ -1086,7 +1088,7 @@ export const AssistantView: React.FC<{ width?: number }> = ({ width = 390 }) => 
 
                     {/* Updates bundle with 1-click Archive All */}
                     {updates.length > 0 && (() => {
-                      const updatesKey = `updates-${idx}`
+                      const updatesKey = `updates-${turn.id}`
                       const updatesDoneText = completedActions[updatesKey]
                       const updatesBusy = busyActionId === updatesKey
                       return (

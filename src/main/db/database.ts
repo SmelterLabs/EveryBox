@@ -526,6 +526,7 @@ export class GlassmailDB {
         subject TEXT NOT NULL,
         body TEXT NOT NULL,
         provider_label TEXT NOT NULL,
+        used_cloud_failover INTEGER NOT NULL DEFAULT 0,
         created_at INTEGER NOT NULL,
         message_id TEXT,
         status TEXT NOT NULL DEFAULT 'ready',
@@ -774,6 +775,11 @@ export class GlassmailDB {
     }
     try {
       this.db.exec(`ALTER TABLE thread_predrafts ADD COLUMN source TEXT NOT NULL DEFAULT 'auto'`)
+    } catch {
+      // Column already exists
+    }
+    try {
+      this.db.exec(`ALTER TABLE thread_predrafts ADD COLUMN used_cloud_failover INTEGER NOT NULL DEFAULT 0`)
     } catch {
       // Column already exists
     }
@@ -4149,6 +4155,7 @@ export class GlassmailDB {
       subject: String(r.subject),
       body: String(r.body),
       providerLabel: String(r.provider_label),
+      ...(r.used_cloud_failover ? { usedCloudFailover: true } : {}),
       createdAt: Number(r.created_at),
       messageId: r.message_id ? String(r.message_id) : undefined,
       status,
@@ -4176,12 +4183,13 @@ export class GlassmailDB {
   upsertPreDraft(pd: ThreadPreDraft): void {
     this.db
       .prepare(`
-        INSERT INTO thread_predrafts (thread_id, account_id, subject, body, provider_label, created_at, message_id, status, source)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO thread_predrafts (thread_id, account_id, subject, body, provider_label, used_cloud_failover, created_at, message_id, status, source)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(thread_id) DO UPDATE SET
           subject = excluded.subject,
           body = excluded.body,
           provider_label = excluded.provider_label,
+          used_cloud_failover = excluded.used_cloud_failover,
           created_at = excluded.created_at,
           message_id = excluded.message_id,
           status = excluded.status,
@@ -4193,6 +4201,7 @@ export class GlassmailDB {
         pd.subject,
         pd.body,
         pd.providerLabel,
+        pd.usedCloudFailover ? 1 : 0,
         pd.createdAt,
         pd.messageId ?? null,
         pd.status ?? 'ready',

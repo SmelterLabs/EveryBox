@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync } from 'fs'
+import { tmpdir } from 'os'
+import { join } from 'path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import React, { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
@@ -26,6 +29,9 @@ vi.mock('../src/renderer/src/components/EmailHtmlBody', () => ({
 }))
 
 import { completeAI } from '../src/main/ai/provider'
+import { resetPreDraftRetryState, runAutopilotPass } from '../src/main/ai/autopilot'
+import { GlassmailDB } from '../src/main/db/database'
+import type { SecretStore } from '../src/main/security/secrets'
 import { useAppStore } from '../src/renderer/src/store/useAppStore'
 import { AssistantView, extractStreamingSummaryPreview } from '../src/renderer/src/components/AssistantView'
 import { AIDraftCard } from '../src/renderer/src/components/AIDraftCard'
@@ -797,4 +803,272 @@ describe('Step 4/4 AI UI streaming, Autopilot preview/edit, Assistant memory/act
     expect(res.text).toBe('Fallback response')
     expect(res.usedCloudFailover).toBe(true)
   }, 15_000)
+
+  it('background Autopilot pre-draft failover persists usedCloudFailover in SQLite and renders Cloud failover badge in AIDraftCard', async () => {
+    resetPreDraftRetryState()
+    const tempDir = mkdtempSync(join(tmpdir(), 'everybox-failover-predraft-'))
+    const db = new GlassmailDB(tempDir)
+    try {
+      const accountId = 'acc-failover'
+      db.upsertAccount({
+        id: accountId,
+        provider: 'gmail',
+        name: 'Work',
+        email: 'alex@example.com',
+        color: '#3b82f6',
+        signatureHtml: '',
+        isEnabled: true,
+        calendarEnabled: true,
+        syncStatus: 'idle'
+      })
+      const baseSettings = db.getSettings()
+      db.saveSettings({
+        ...baseSettings,
+        ai: makeBaseAiSettings({ provider: 'ollama', backgroundProvider: 'openai' }),
+        autopilot: {
+          autoPreDraftPeople: true,
+          preDraftDisabledAccountIds: [],
+          preDraftAlwaysSenders: ['jordan@example.com'],
+          preDraftExcludedSenders: [],
+          waitingDismissedThreadIds: [],
+          autoClean2FAHours: null
+        }
+      })
+
+      const threadId = `${accountId}|thread-failover`
+      const now = Date.now()
+      db.upsertMessageAndThread(
+        {
+          id: 'msg-failover-1',
+          threadId,
+          accountId,
+          remoteId: 'remote-failover-1',
+          from: { name: 'Jordan Lee', email: 'jordan@example.com' },
+          to: [{ name: 'Alex', email: 'alex@example.com' }],
+          cc: [],
+          bcc: [],
+          subject: 'Thursday sync',
+          snippet: 'Can we meet Thursday afternoon?',
+          bodyText: 'Hi Alex, can we meet Thursday afternoon?',
+          date: now - 5 * 60_000,
+          isRead: false,
+          isStarred: false,
+          isSent: false,
+          isDraft: false,
+          hasAttachments: false,
+          attachments: [],
+          folderRole: 'inbox',
+          folderName: 'Inbox',
+          category: 'people',
+          trackingBlockedCount: 0
+        },
+        'remote-thread-failover'
+      )
+
+      const fetchMock = vi.fn().mockImplementation(async (url: string) => {
+        if (String(url).includes('127.0.0.1:11434')) {
+          return new Response('ollama unavailable', { status: 503 })
+        }
+        if (String(url).includes('api.openai.com')) {
+          return new Response(
+            JSON.stringify({ choices: [{ message: { content: 'Hi Jordan, Thursday afternoon works great!' } }] }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          )
+        }
+        throw new Error(`Unexpected URL: ${url}`)
+      })
+      vi.stubGlobal('fetch', fetchMock)
+
+      const fakeSecrets = {
+        get: (k: string) => (k === 'ai_key:openai' ? 'sk-test-key' : null),
+        has: (k: string) => k === 'ai_key:openai'
+      } as unknown as SecretStore
+
+      const passRes = await runAutopilotPass(db, fakeSecrets, () => {})
+      expect(passRes.actionsTaken).toBeGreaterThanOrEqual(1)
+
+      const stored = db.getPreDraft(threadId)
+      expect(stored).not.toBeNull()
+      expect(stored?.usedCloudFailover).toBe(true)
+      expect(stored?.body).toContain('Thursday afternoon works great')
+
+      const listed = db.listPreDrafts().find((p) => p.threadId === threadId)
+      expect(listed?.usedCloudFailover).toBe(true)
+
+      const detail = db.getThreadDetail(threadId)!
+      await act(async () => {
+        root.render(
+          React.createElement(AIDraftCard, {
+            thread: detail,
+            latestMsg: detail.messages[0],
+            settings: db.getSettings(),
+            preDraft: stored,
+            loading: false,
+            body: stored!.body,
+            onBodyChange: vi.fn(),
+            voiceProfiles: [],
+            onSelectVoice: vi.fn(),
+            onSend: vi.fn(),
+            onOpenInComposer: vi.fn(),
+            onRegenerate: vi.fn(),
+            onDismiss: vi.fn(),
+            onToggleAlwaysAutoDraft: vi.fn(),
+            onExcludeSender: vi.fn()
+          })
+        )
+      })
+      expect(container.querySelector('[data-testid="cloud-failover-badge"]')?.textContent).toContain('Cloud failover')
+    } finally {
+      try {
+        rmSync(tempDir, { recursive: true, force: true })
+      } catch {
+        // ignore Windows locked temp SQLite file cleanup
+      }
+    }
+  }, 15_000)
+
+  it('AssistantView keeps Archive all N completion pinned to the original turn when an earlier failed turn is retried', async () => {
+    const responses: AssistantResponse[] = [
+      // Turn 0 fails
+      {
+        ok: false,
+        error: 'Temporary timeout',
+        retryable: true,
+        summary: '',
+        counts: { needsYou: 0, worthALook: 0, updates: 0 },
+        dateRange: '',
+        cards: [],
+        followUps: [],
+        providerLabel: 'AI Error (ollama)'
+      },
+      // Turn 1 has 2 updates
+      {
+        ok: true,
+        summary: 'Here are 2 updates.',
+        counts: { needsYou: 0, worthALook: 0, updates: 2 },
+        dateRange: 'Today',
+        cards: [
+          {
+            threadId: 'u-a',
+            accountId: 'acc-1',
+            senderName: 'News A',
+            senderEmail: 'a@example.com',
+            subject: 'Digest A',
+            date: Date.now(),
+            bucket: 'updates',
+            badge: 'Update',
+            reason: 'Newsletter'
+          },
+          {
+            threadId: 'u-b',
+            accountId: 'acc-1',
+            senderName: 'News B',
+            senderEmail: 'b@example.com',
+            subject: 'Digest B',
+            date: Date.now(),
+            bucket: 'updates',
+            badge: 'Update',
+            reason: 'Newsletter'
+          }
+        ],
+        followUps: [],
+        providerLabel: 'Ollama (llama3.2)'
+      },
+      // Retry of Turn 0 returns 1 new update
+      {
+        ok: true,
+        summary: 'Retried answer with 1 update.',
+        counts: { needsYou: 0, worthALook: 0, updates: 1 },
+        dateRange: 'Today',
+        cards: [
+          {
+            threadId: 'u-c',
+            accountId: 'acc-1',
+            senderName: 'News C',
+            senderEmail: 'c@example.com',
+            subject: 'Digest C',
+            date: Date.now(),
+            bucket: 'updates',
+            badge: 'Update',
+            reason: 'Newsletter'
+          }
+        ],
+        followUps: [],
+        providerLabel: 'Ollama (llama3.2)'
+      }
+    ]
+    const askAssistant = vi.fn().mockImplementation(async () => responses.shift()!)
+    const archiveThreads = vi.fn().mockResolvedValue(undefined)
+
+    ;(dom.window as unknown as { glassmail: unknown }).glassmail = {
+      askAssistant,
+      onAIStream: () => () => {}
+    }
+
+    useAppStore.setState({
+      settings: makeAppSettings(),
+      accounts: [],
+      activeAccountIds: [],
+      activeMailbox: 'inbox',
+      assistantDraftPrompt: null,
+      assistantDraftAskedAbout: null,
+      archiveThreads
+    })
+
+    await act(async () => {
+      root.render(React.createElement(AssistantView))
+    })
+
+    // Trigger Turn 0 (fails) via starter button
+    const starterBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('What needs me today?')
+    ) as HTMLButtonElement
+    await act(async () => {
+      starterBtn.click()
+    })
+    expect(container.querySelector('[data-testid="assistant-error-card"]')).not.toBeNull()
+
+    // Trigger Turn 1 via input + submit
+    const input = container.querySelector('input') as HTMLInputElement
+    const reactPropsKey = Object.keys(input).find((k) => k.startsWith('__reactProps$'))!
+    await act(async () => {
+      ;(input as unknown as Record<string, { onChange: (e: { target: { value: string } }) => void }>)[
+        reactPropsKey
+      ].onChange({ target: { value: 'Show updates' } })
+    })
+    const submitBtn = container.querySelector('button[type="submit"]') as HTMLButtonElement
+    await act(async () => {
+      submitBtn.click()
+    })
+
+    // Archive Turn 1's updates
+    const archive2Btn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Archive all 2')
+    ) as HTMLButtonElement
+    await act(async () => {
+      archive2Btn.click()
+    })
+    expect(archiveThreads).toHaveBeenCalledWith(['u-a', 'u-b'])
+    expect(container.querySelector('[data-testid="assistant-updates-archived-badge"]')?.textContent).toContain(
+      'Archived 2'
+    )
+
+    // Retry Turn 0 -> Turn 1 shifts to index 0, retried Turn 0 lands at index 1
+    const retryBtn = Array.from(container.querySelectorAll('[data-testid="assistant-error-card"] button')).find((b) =>
+      b.textContent?.includes('Retry')
+    ) as HTMLButtonElement
+    await act(async () => {
+      retryBtn.click()
+    })
+
+    // Turn 1 must STILL show Archived 2, and retried turn must show its own un-archived Archive all 1 button
+    const archivedBadges = Array.from(container.querySelectorAll('[data-testid="assistant-updates-archived-badge"]'))
+    expect(archivedBadges).toHaveLength(1)
+    expect(archivedBadges[0].textContent).toContain('Archived 2')
+
+    const archive1Btn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Archive all 1')
+    )
+    expect(archive1Btn).toBeDefined()
+  })
 })
