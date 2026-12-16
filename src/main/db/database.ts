@@ -762,6 +762,11 @@ export class GlassmailDB {
       // Column already exists
     }
     try {
+      this.db.exec(`ALTER TABLE accounts ADD COLUMN google_calendar_ids_json TEXT`)
+    } catch {
+      // Column already exists
+    }
+    try {
       this.db.exec(`ALTER TABLE thread_predrafts ADD COLUMN message_id TEXT`)
     } catch {
       // Column already exists
@@ -1241,8 +1246,9 @@ export class GlassmailDB {
           id, provider, name, email, color, icon, signature_html, is_enabled, is_demo,
           imap_host, imap_port, imap_secure, smtp_host, smtp_port, smtp_secure,
           smtp_separate_auth, smtp_username, caldav_url, caldav_username, ics_feed_url,
+          google_calendar_ids_json,
           outlook_focused_mode, calendar_enabled, last_sync_at, sync_status, sync_error
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
           name = excluded.name,
           color = excluded.color,
@@ -1260,6 +1266,7 @@ export class GlassmailDB {
           caldav_url = excluded.caldav_url,
           caldav_username = excluded.caldav_username,
           ics_feed_url = excluded.ics_feed_url,
+          google_calendar_ids_json = excluded.google_calendar_ids_json,
           outlook_focused_mode = excluded.outlook_focused_mode,
           calendar_enabled = excluded.calendar_enabled,
           last_sync_at = excluded.last_sync_at,
@@ -1287,6 +1294,7 @@ export class GlassmailDB {
         a.caldavUrl ?? null,
         a.caldavUsername ?? null,
         a.icsFeedUrl ?? null,
+        a.googleCalendarIds && a.googleCalendarIds.length > 0 ? JSON.stringify(a.googleCalendarIds) : null,
         a.outlookFocusedMode ?? 'all',
         a.calendarEnabled === false ? 0 : 1,
         a.lastSyncAt ?? null,
@@ -1407,6 +1415,15 @@ export class GlassmailDB {
       caldavUrl: r.caldav_url ? String(r.caldav_url) : undefined,
       caldavUsername: r.caldav_username ? String(r.caldav_username) : undefined,
       icsFeedUrl: r.ics_feed_url ? String(r.ics_feed_url) : undefined,
+      googleCalendarIds: (() => {
+        if (!r.google_calendar_ids_json) return undefined
+        try {
+          const parsed = JSON.parse(String(r.google_calendar_ids_json))
+          return Array.isArray(parsed) ? parsed.map(String).filter(Boolean) : undefined
+        } catch {
+          return undefined
+        }
+      })(),
       outlookFocusedMode: (r.outlook_focused_mode
         ? String(r.outlook_focused_mode)
         : 'all') as Account['outlookFocusedMode'],
@@ -2881,7 +2898,8 @@ export class GlassmailDB {
           ? this.enrichCalendarInvite(
               String(m.account_id),
               JSON.parse(String(m.calendar_invite_json)),
-              JSON.parse(String(m.from_json || '{}')).email
+              JSON.parse(String(m.from_json || '{}')).email,
+              Boolean(m.sender_verified)
             )
           : undefined
       }
@@ -3700,6 +3718,7 @@ export class GlassmailDB {
           attendees_json = CASE WHEN excluded.attendees_json != '[]' THEN excluded.attendees_json ELSE calendar_events.attendees_json END,
           attachments_json = CASE WHEN excluded.attachments_json != '[]' THEN excluded.attachments_json ELSE calendar_events.attachments_json END,
           status = excluded.status,
+          read_only = excluded.read_only,
           caldav_object_url = COALESCE(NULLIF(excluded.caldav_object_url, ''), calendar_events.caldav_object_url),
           caldav_etag = COALESCE(NULLIF(excluded.caldav_etag, ''), calendar_events.caldav_etag)
       `)
@@ -3815,23 +3834,40 @@ export class GlassmailDB {
   private enrichCalendarInvite(
     accountId: string,
     invite: import('../../shared/types').CalendarInvite,
-    senderEmail?: string
+    senderEmail?: string,
+    senderVerified = false
   ): import('../../shared/types').CalendarInvite {
     try {
+      const isCancellation =
+        invite.method?.toUpperCase() === 'CANCEL' || invite.status === 'CANCELLED'
+      const normalizedSender = (senderEmail || '').trim().toLowerCase()
+
+      // Security: for incoming .ics cancellations, never trust untrusted .ics ORGANIZER headers
+      // and never link to a stored calendar event unless the email's verified From address
+      // matches the stored event's organizer.
+      if (isCancellation && (!senderVerified || !normalizedSender)) {
+        return invite
+      }
+
       const startMs = Date.parse(invite.startIso)
       const matched = this.findCalendarEventForInvite(
         accountId,
         invite.uid,
         Number.isFinite(startMs) ? startMs : undefined,
         invite.summary,
-        [senderEmail, invite.organizerEmail]
+        isCancellation ? [senderEmail] : [senderEmail, invite.organizerEmail]
       )
       if (!matched) return invite
+
+      const calendarOrganizer = (matched.organizer?.email || '').trim().toLowerCase()
+      if (isCancellation && (!calendarOrganizer || normalizedSender !== calendarOrganizer)) {
+        return invite
+      }
+
       // The email's own link and organizer are never shown for a calendar event: they come from whoever sent
       // it. When they differ from the calendar's, the card says so instead of vouching for the email.
       const linkKey = (url?: string) => (url || '').trim().toLowerCase().replace(/[?#].*$/, '').replace(/\/+$/, '')
       const inviteOrganizer = (invite.organizerEmail || '').trim().toLowerCase()
-      const calendarOrganizer = (matched.organizer?.email || '').trim().toLowerCase()
       const mismatch =
         Boolean(invite.meetingUrl && linkKey(invite.meetingUrl) !== linkKey(matched.meetingUrl)) ||
         Boolean(inviteOrganizer && calendarOrganizer && inviteOrganizer !== calendarOrganizer)
@@ -3864,6 +3900,31 @@ export class GlassmailDB {
     }
   }
 
+  updateMessageInviteStatus(
+    messageId: string,
+    status: import('../../shared/types').CalendarInvite['status'],
+    calendarEventId?: string
+  ): boolean {
+    const row = this.db
+      .prepare('SELECT calendar_invite_json FROM messages WHERE id = ?')
+      .get(messageId) as { calendar_invite_json?: string | null } | undefined
+    if (!row?.calendar_invite_json) return false
+    try {
+      const parsed = JSON.parse(row.calendar_invite_json) as import('../../shared/types').CalendarInvite
+      const next: import('../../shared/types').CalendarInvite = {
+        ...parsed,
+        status,
+        ...(calendarEventId ? { calendarEventId } : {})
+      }
+      this.db
+        .prepare('UPDATE messages SET calendar_invite_json = ? WHERE id = ?')
+        .run(JSON.stringify(next), messageId)
+      return true
+    } catch {
+      return false
+    }
+  }
+
   deleteCalendarEvent(id: string): void {
     this.db.prepare('DELETE FROM calendar_events WHERE id = ?').run(id)
   }
@@ -3890,6 +3951,28 @@ export class GlassmailDB {
       this.db
         .prepare('DELETE FROM calendar_events WHERE account_id = ? AND calendar_id = ? AND start_at >= ?')
         .run(accountId, calendarId, sinceMs)
+      write()
+      this.db.exec('COMMIT')
+    } catch (err) {
+      this.db.exec('ROLLBACK')
+      throw err
+    }
+  }
+
+  replaceCalendarEventsInRange(
+    accountId: string,
+    calendarId: string,
+    startMs: number,
+    endMs: number,
+    write: () => void
+  ): void {
+    this.db.exec('BEGIN')
+    try {
+      this.db
+        .prepare(
+          'DELETE FROM calendar_events WHERE account_id = ? AND calendar_id = ? AND start_at >= ? AND start_at <= ?'
+        )
+        .run(accountId, calendarId, startMs, endMs)
       write()
       this.db.exec('COMMIT')
     } catch (err) {
@@ -4272,7 +4355,15 @@ export class GlassmailDB {
   }
 
   upsertThreadAiMeta(meta: ThreadAIMeta): void {
-    const implicitEventJson = meta.implicitEvent ? JSON.stringify(meta.implicitEvent) : null
+    let implicitEvent = meta.implicitEvent ?? null
+    if (implicitEvent && !implicitEvent.addedEventId) {
+      const existing = this.getThreadAiMeta(meta.threadId)
+      const prevAdded = existing?.implicitEvent?.addedEventId
+      if (prevAdded) {
+        implicitEvent = { ...implicitEvent, addedEventId: prevAdded }
+      }
+    }
+    const implicitEventJson = implicitEvent ? JSON.stringify(implicitEvent) : null
     const matchedRuleIdsJson = meta.matchedRuleIds ? JSON.stringify(meta.matchedRuleIds) : null
     const summaryJson = meta.summary ? JSON.stringify(meta.summary) : null
     this.db
@@ -4322,6 +4413,21 @@ export class GlassmailDB {
         meta.modelLabel || '',
         meta.updatedAt || Date.now()
       )
+  }
+
+  markImplicitEventAdded(threadId: string, eventId: string): boolean {
+    const cleanEventId = eventId.trim()
+    if (!threadId || !cleanEventId) return false
+    const existing = this.getThreadAiMeta(threadId)
+    if (!existing?.implicitEvent) return false
+    const updatedImplicit = {
+      ...existing.implicitEvent,
+      addedEventId: cleanEventId
+    }
+    this.db
+      .prepare('UPDATE thread_ai_meta SET implicit_event_json = ?, updated_at = ? WHERE thread_id = ?')
+      .run(JSON.stringify(updatedImplicit), Date.now(), threadId)
+    return true
   }
 
   updateThreadAiSummary(threadId: string, summary: ThreadAISummary): void {

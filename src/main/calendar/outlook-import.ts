@@ -516,7 +516,7 @@ try {
         attendees,
         status,
         source: 'local',
-        readOnly: false
+        readOnly: true
       })
       imported += 1
     }
