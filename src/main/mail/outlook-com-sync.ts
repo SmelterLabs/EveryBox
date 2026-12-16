@@ -1,11 +1,10 @@
 import { execFile, spawn } from 'child_process'
 import { randomUUID } from 'crypto'
-import { unlinkSync, writeFileSync } from 'fs'
+import { accessSync, constants, unlinkSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { createInterface } from 'readline'
-import { promisify } from 'util'
-import { POWERSHELL_EXE } from '../security/guards'
+import { POWERSHELL_EXE, TASKKILL_EXE } from '../security/guards'
 import type { GlassmailDB } from '../db/database'
 import type {
   Account,
@@ -29,36 +28,90 @@ import {
   stripTrackingPixels
 } from './classifier'
 
-const execFileAsync = promisify(execFile)
+// Classic Outlook exposes a single-threaded STA COM server; serialize all PowerShell COM
+// invocations per process so concurrent polls, calendar imports, sends, and mutations never contend.
+let outlookComQueue: Promise<unknown> = Promise.resolve()
 
-async function runPowerShellJson<T>(script: string, timeoutMs = 90_000): Promise<T> {
-  // Write to a temporary .ps1 file (UTF-8 with BOM) so large scripts never hit
-  // Windows' 32 KB command-line limit (ENAMETOOLONG) on -EncodedCommand.
-  const scriptPath = join(tmpdir(), `everybox-outlook-${randomUUID()}.ps1`)
-  writeFileSync(scriptPath, `\uFEFF${script}`, 'utf8')
-  try {
-    const { stdout } = await execFileAsync(
-      // nosemgrep: javascript.lang.security.detect-child-process.detect-child-process -- fixed absolute path to Windows PowerShell, not user input
-      POWERSHELL_EXE,
-      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', scriptPath],
-      {
-        windowsHide: true,
-        timeout: timeoutMs,
-        maxBuffer: 64 * 1024 * 1024
-      }
-    )
-    const trimmed = stdout.trim()
-    if (!trimmed) {
-      throw new Error('Classic Outlook returned no data.')
-    }
-    return JSON.parse(trimmed) as T
-  } finally {
+export function enqueueOutlookCom<T>(task: () => Promise<T>): Promise<T> {
+  const run = outlookComQueue.then(task, task)
+  outlookComQueue = run.then(
+    () => undefined,
+    () => undefined
+  )
+  return run
+}
+
+function killProcessTree(child: { pid?: number; kill?: () => boolean } | undefined): void {
+  if (!child) return
+  if (process.platform === 'win32' && child.pid) {
+    // nosemgrep: javascript.lang.security.detect-child-process.detect-child-process -- fixed absolute path to taskkill.exe, not user input
+    execFile(TASKKILL_EXE, ['/T', '/F', '/PID', String(child.pid)], { windowsHide: true }, () => undefined)
+  } else if (typeof child.kill === 'function') {
     try {
-      unlinkSync(scriptPath)
+      child.kill()
     } catch {
-      // Ignore temp cleanup failure
+      // Ignore kill failure on already-exited process
     }
   }
+}
+
+function execPowerShell(
+  args: string[],
+  timeoutMs: number,
+  maxBuffer: number
+): Promise<{ stdout: string; stderr: string }> {
+  return new Promise((resolve, reject) => {
+    let settled = false
+    let child: ReturnType<typeof execFile> | undefined
+    const timer = setTimeout(() => {
+      if (settled) return
+      settled = true
+      killProcessTree(child)
+      reject(new Error(`Classic Outlook did not finish within ${Math.round(timeoutMs / 1000)} seconds.`))
+    }, timeoutMs)
+
+    // nosemgrep: javascript.lang.security.detect-child-process.detect-child-process -- fixed absolute path to Windows PowerShell, not user input
+    child = execFile(POWERSHELL_EXE, args, { windowsHide: true, maxBuffer }, (err, stdout, stderr) => {
+      clearTimeout(timer)
+      if (settled) return
+      settled = true
+      if (err) {
+        const stderrStr = typeof stderr === 'string' ? stderr.trim() : ''
+        reject(new Error(stderrStr ? `${err.message} (${stderrStr.slice(0, 500)})` : err.message))
+        return
+      }
+      const outStr = typeof stdout === 'string' ? stdout : (stdout as unknown as { stdout?: string })?.stdout ?? ''
+      const errStr = typeof stderr === 'string' ? stderr : (stdout as unknown as { stderr?: string })?.stderr ?? ''
+      resolve({ stdout: outStr, stderr: errStr })
+    })
+  })
+}
+
+async function runPowerShellJson<T>(script: string, timeoutMs = 90_000): Promise<T> {
+  return enqueueOutlookCom(async () => {
+    // Write to a temporary .ps1 file (UTF-8 with BOM) so large scripts never hit
+    // Windows' 32 KB command-line limit (ENAMETOOLONG) on -EncodedCommand.
+    const scriptPath = join(tmpdir(), `everybox-outlook-${randomUUID()}.ps1`)
+    writeFileSync(scriptPath, `\uFEFF${script}`, 'utf8')
+    try {
+      const { stdout } = await execPowerShell(
+        ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', scriptPath],
+        timeoutMs,
+        64 * 1024 * 1024
+      )
+      const trimmed = stdout.trim()
+      if (!trimmed) {
+        throw new Error('Classic Outlook returned no data.')
+      }
+      return JSON.parse(trimmed) as T
+    } finally {
+      try {
+        unlinkSync(scriptPath)
+      } catch {
+        // Ignore temp cleanup failure
+      }
+    }
+  })
 }
 
 /**
@@ -67,48 +120,66 @@ async function runPowerShellJson<T>(script: string, timeoutMs = 90_000): Promise
  * mailbox or calendar to overflow; one item's size is bounded by the script (`PS_JSON_LINE_HELPERS`).
  */
 export async function runPowerShellJsonLines(script: string, timeoutMs: number): Promise<unknown[]> {
-  const scriptPath = join(tmpdir(), `everybox-outlook-${randomUUID()}.ps1`)
-  writeFileSync(scriptPath, `\uFEFF${script}`, 'utf8')
-  const child = spawn(
-    // nosemgrep: javascript.lang.security.detect-child-process.detect-child-process -- fixed absolute path to Windows PowerShell, not user input
-    POWERSHELL_EXE,
-    ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', scriptPath],
-    { windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] }
-  )
-  let startError: Error | undefined
-  const exited = new Promise<number | null>((resolve) => {
-    child.once('error', (err) => {
-      startError = err
-      resolve(null)
+  return enqueueOutlookCom(async () => {
+    const scriptPath = join(tmpdir(), `everybox-outlook-${randomUUID()}.ps1`)
+    writeFileSync(scriptPath, `\uFEFF${script}`, 'utf8')
+    const child = spawn(
+      // nosemgrep: javascript.lang.security.detect-child-process.detect-child-process -- fixed absolute path to Windows PowerShell, not user input
+      POWERSHELL_EXE,
+      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', scriptPath],
+      { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] }
+    )
+    let stderrText = ''
+    if (child.stderr) {
+      child.stderr.setEncoding('utf8')
+      child.stderr.on('data', (chunk: string | Buffer) => {
+        if (stderrText.length < 8192) {
+          stderrText += String(chunk).slice(0, 8192 - stderrText.length)
+        }
+      })
+    }
+    let startError: Error | undefined
+    const exited = new Promise<number | null>((resolve) => {
+      child.once('error', (err) => {
+        startError = err
+        resolve(null)
+      })
+      child.once('close', resolve)
     })
-    child.once('close', resolve)
-  })
-  let timedOut = false
-  const timer = setTimeout(() => {
-    timedOut = true
-    child.kill()
-  }, timeoutMs)
-  const records: unknown[] = []
-  try {
-    for await (const raw of createInterface({ input: child.stdout!, crlfDelay: Infinity })) {
-      // trim() also drops a byte-order mark; anything that is not a JSON document is stray host output
-      const line = raw.trim()
-      if (line.startsWith('{') || line.startsWith('[')) records.push(JSON.parse(line))
-    }
-    const code = await exited
-    if (startError) throw startError
-    if (timedOut) throw new Error(`Classic Outlook did not finish within ${Math.round(timeoutMs / 1000)} seconds.`)
-    if (code !== 0) throw new Error(`Classic Outlook script exited with code ${code}.`)
-    return records
-  } finally {
-    clearTimeout(timer)
-    if (child.exitCode === null) child.kill()
+    let timedOut = false
+    const timer = setTimeout(() => {
+      timedOut = true
+      killProcessTree(child)
+    }, timeoutMs)
+    const records: unknown[] = []
     try {
-      unlinkSync(scriptPath)
-    } catch {
-      // Ignore temp cleanup failure
+      for await (const raw of createInterface({ input: child.stdout!, crlfDelay: Infinity })) {
+        // trim() also drops a byte-order mark; anything that is not a JSON document is stray host output
+        const line = raw.trim()
+        if (line.startsWith('{') || line.startsWith('[')) records.push(JSON.parse(line))
+      }
+      const code = await exited
+      if (startError) throw startError
+      if (timedOut) throw new Error(`Classic Outlook did not finish within ${Math.round(timeoutMs / 1000)} seconds.`)
+      if (code !== 0) {
+        const detail = stderrText.trim()
+        throw new Error(
+          detail
+            ? `Classic Outlook script exited with code ${code}: ${detail.slice(0, 1000)}`
+            : `Classic Outlook script exited with code ${code}.`
+        )
+      }
+      return records
+    } finally {
+      clearTimeout(timer)
+      if (child.exitCode === null) killProcessTree(child)
+      try {
+        unlinkSync(scriptPath)
+      } catch {
+        // Ignore temp cleanup failure
+      }
     }
-  }
+  })
 }
 
 /**
@@ -138,27 +209,44 @@ function toB64(str: string): string {
   return Buffer.from(str || '', 'utf8').toString('base64')
 }
 
+export function escapeHtmlText(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
+}
+
+export function normalizeOutlookContentId(raw: string): string {
+  let s = (raw || '').trim()
+  try {
+    s = decodeURIComponent(s)
+  } catch {
+    // keep raw if malformed percent-encoding
+  }
+  return s.trim().replace(/^<+|>+$/g, '').trim()
+}
+
 async function runPowerShellEncodedJson<T>(script: string, timeoutMs = 45_000): Promise<T> {
   const encoded = Buffer.from(script, 'utf16le').toString('base64')
   // Fall back to temp .ps1 if encoded command approaches Windows' 32 KB command-line ceiling
+  // (delegate before entering the queue to avoid self-deadlock).
   if (encoded.length > 24_000) {
     return runPowerShellJson<T>(script, timeoutMs)
   }
-  const { stdout } = await execFileAsync(
-    // nosemgrep: javascript.lang.security.detect-child-process.detect-child-process -- fixed absolute path to Windows PowerShell, not user input
-    POWERSHELL_EXE,
-    ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded],
-    {
-      windowsHide: true,
-      timeout: timeoutMs,
-      maxBuffer: 16 * 1024 * 1024
+  return enqueueOutlookCom(async () => {
+    const { stdout } = await execPowerShell(
+      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded],
+      timeoutMs,
+      16 * 1024 * 1024
+    )
+    const trimmed = stdout.trim()
+    if (!trimmed) {
+      throw new Error('Classic Outlook returned no data.')
     }
-  )
-  const trimmed = stdout.trim()
-  if (!trimmed) {
-    throw new Error('Classic Outlook returned no data.')
-  }
-  return JSON.parse(trimmed) as T
+    return JSON.parse(trimmed) as T
+  })
 }
 
 const PS_COMMON_HELPERS = `
@@ -177,6 +265,23 @@ function Get-OutlookApp {
 function From-B64($b64) {
   if ([string]::IsNullOrEmpty($b64)) { return '' }
   return [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($b64))
+}
+
+function Normalize-ContentId($raw) {
+  if ([string]::IsNullOrWhiteSpace($raw)) { return '' }
+  $s = ([string]$raw).Trim()
+  try { $s = [System.Uri]::UnescapeDataString($s) } catch {}
+  return $s.Trim().Trim('<', '>').Trim().ToLowerInvariant()
+}
+
+function Test-InlineCidInHtml($cid, $bodyHtml) {
+  $norm = Normalize-ContentId $cid
+  if (-not $norm -or -not $bodyHtml) { return $false }
+  $cidMatches = [regex]::Matches($bodyHtml, 'cid:<?([^"''\s)<>]+)>?', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+  foreach ($m in $cidMatches) {
+    if ((Normalize-ContentId $m.Groups[1].Value) -eq $norm) { return $true }
+  }
+  return $false
 }
 
 function Find-TargetStore($ns, $targetEmail, $targetStoreName) {
@@ -569,11 +674,12 @@ function Read-FolderMessages($folder, $role, $folderLabel, $limit) {
                 $isHidden = $false
                 try { $isHidden = [bool]$a.PropertyAccessor.GetProperty('http://schemas.microsoft.com/mapi/proptag/0x7FFE000B') } catch {}
                 $isImgExt = $fn -match '\.(png|jpe?g|gif|bmp|webp|avif|svg|ico)$'
-                $isInlineCid = [bool]($cid -and $bodyHtml -and ($bodyHtml -match [regex]::Escape("cid:$cid")))
+                $normCid = Normalize-ContentId $cid
+                $isInlineCid = [bool]($normCid -and $bodyHtml -and (Test-InlineCidInHtml $normCid $bodyHtml))
                 if (-not $isInlineCid -and $isHidden -and $isImgExt) { continue }
                 $sz = 0
                 try { $sz = [int]$a.Size } catch {}
-                $attList += [PSCustomObject]@{ filename = (Limit-JsonBytes $fn 1024); size = $sz; index = $ai; contentId = (Limit-JsonBytes $cid 1024); isInline = $isInlineCid }
+                $attList += [PSCustomObject]@{ filename = (Limit-JsonBytes $fn 1024); size = $sz; index = $ai; contentId = (Limit-JsonBytes $normCid 1024); isInline = $isInlineCid }
               } catch {}
             }
             $hasAtt = (@($attList | Where-Object { -not $_.isInline }).Count -gt 0)
@@ -1011,7 +1117,7 @@ try {
           filename: a.filename,
           mimeType,
           size: Number(a.size || 0),
-          contentId: a.contentId ? String(a.contentId).replace(/[<>]/g, '') : undefined,
+          contentId: a.contentId ? normalizeOutlookContentId(String(a.contentId)) || undefined : undefined,
           isInline: Boolean(a.isInline),
           remoteAttachmentId: String(a.index)
         }
@@ -1086,27 +1192,73 @@ export async function sendOrSaveOutlookComMessage(
   account: Account,
   payload: SendEmailPayload,
   mode: 'send' | 'draft'
-): Promise<{ ok: boolean; error?: string }> {
+): Promise<{ ok: boolean; draftRemoteId?: string; error?: string }> {
   if (process.platform !== 'win32') {
     return { ok: false, error: 'Classic Outlook Desktop is only available on Windows.' }
   }
 
+  const abortNote = mode === 'draft' ? 'Draft was not saved.' : 'Nothing was sent.'
+  const attachmentSpecs: Array<
+    | { kind: 'local'; path: string; filename: string }
+    | { kind: 'remote'; remoteMessageId: string; remoteAttachmentId: string; filename: string }
+  > = []
+
+  for (const att of payload.attachments || []) {
+    const label = att.filename || att.id || 'attachment'
+    if (att.localPath) {
+      try {
+        accessSync(att.localPath, constants.R_OK)
+      } catch {
+        return {
+          ok: false,
+          error: `Could not read attachment "${label}". ${abortNote}`
+        }
+      }
+      attachmentSpecs.push({ kind: 'local', path: att.localPath, filename: label })
+    } else if (att.remoteMessageId) {
+      attachmentSpecs.push({
+        kind: 'remote',
+        remoteMessageId: att.remoteMessageId,
+        remoteAttachmentId: att.remoteAttachmentId || '',
+        filename: label
+      })
+    } else {
+      return {
+        ok: false,
+        error: `Attachment "${label}" has no readable file source. ${abortNote}`
+      }
+    }
+  }
+
   const emailB64 = toB64(account.email)
+  const storeB64 = toB64(account.imapHost || account.email)
   const toB64Str = toB64((payload.to || []).join('; '))
   const ccB64Str = toB64((payload.cc || []).join('; '))
   const bccB64Str = toB64((payload.bcc || []).join('; '))
   const subjB64 = toB64(payload.subject || '(No subject)')
-  const htmlB64 = toB64(payload.bodyHtml || `<p>${(payload.bodyText || '').replace(/\n/g, '<br/>')}</p>`)
-  const attPathsJsonB64 = toB64(
-    JSON.stringify((payload.attachments || []).map((a) => a.localPath).filter((p): p is string => Boolean(p)))
+  const htmlBody = payload.bodyHtml || `<p>${escapeHtmlText(payload.bodyText || '').replace(/\r?\n/g, '<br/>')}</p>`
+  const htmlB64 = toB64(htmlBody)
+  const replyToB64 = toB64((payload.replyToMessageId || '').replace(/[\r\n]+/g, ' ').trim())
+  const draftEntryIdB64 = toB64(
+    mode === 'draft' && payload.draftRemoteId && !payload.draftRemoteId.startsWith('local-draft-')
+      ? payload.draftRemoteId
+      : ''
   )
+  const attSpecsJsonB64 = toB64(JSON.stringify(attachmentSpecs))
+  const abortNoteB64 = toB64(abortNote)
 
   const script = `
 ${PS_COMMON_HELPERS}
+$tempAttDirs = New-Object System.Collections.ArrayList
 try {
   $outlook = Get-OutlookApp
   $ns = $outlook.GetNamespace('MAPI')
   $targetEmail = (From-B64 '${emailB64}').ToLower()
+  $targetStore = From-B64 '${storeB64}'
+  $mode = From-B64 '${toB64(mode === 'draft' ? 'draft' : 'send')}'
+  $draftEntryId = From-B64 '${draftEntryIdB64}'
+  $replyTo = From-B64 '${replyToB64}'
+  $abortNote = From-B64 '${abortNoteB64}'
 
   $sendAs = $null
   foreach ($acc in $ns.Accounts) {
@@ -1122,7 +1274,36 @@ try {
     throw 'No Outlook account sends as this address. Add it as an account in Outlook, then try again.'
   }
 
-  $mail = $outlook.CreateItem(0)
+  $store = $null
+  try { $store = $sendAs.DeliveryStore } catch {}
+  if ($null -eq $store) {
+    try { $store = Find-TargetStore $ns $targetEmail $targetStore } catch {}
+  }
+
+  $mail = $null
+  $reusedDraft = $false
+  if ($mode -eq 'draft' -and $draftEntryId) {
+    try {
+      $existing = if ($null -ne $store -and $store.StoreID) { $ns.GetItemFromID($draftEntryId, $store.StoreID) } else { $ns.GetItemFromID($draftEntryId) }
+      if ($null -ne $existing) {
+        $inDrafts = $true
+        try {
+          $draftsFolder = if ($null -ne $store) { $store.GetDefaultFolder(16) } else { $null }
+          if ($null -ne $draftsFolder -and $null -ne $existing.Parent) {
+            $inDrafts = [bool]$ns.CompareEntryIDs([string]$existing.Parent.EntryID, [string]$draftsFolder.EntryID)
+          }
+        } catch {}
+        if ($inDrafts) {
+          $mail = $existing
+          $reusedDraft = $true
+        }
+      }
+    } catch {}
+  }
+  if ($null -eq $mail) {
+    $mail = $outlook.CreateItem(0)
+  }
+
   # A plain assignment to SendUsingAccount is silently ignored when Outlook is driven from
   # PowerShell, which leaves the default account as the sender. Setting the property through
   # reflection is the form Outlook honors; the read-back below proves it took.
@@ -1133,31 +1314,124 @@ try {
 
   $mail.To = From-B64 '${toB64Str}'
   $cc = From-B64 '${ccB64Str}'
-  if ($cc) { $mail.CC = $cc }
+  if ($cc -or $reusedDraft) { $mail.CC = $cc }
   $bcc = From-B64 '${bccB64Str}'
-  if ($bcc) { $mail.BCC = $bcc }
+  if ($bcc -or $reusedDraft) { $mail.BCC = $bcc }
   $mail.Subject = From-B64 '${subjB64}'
   $mail.HTMLBody = From-B64 '${htmlB64}'
-  $attPaths = ConvertFrom-Json (From-B64 '${attPathsJsonB64}')
-  foreach ($ap in $attPaths) {
-    if ($ap -and (Test-Path -LiteralPath $ap)) {
-      try { $null = $mail.Attachments.Add($ap) } catch {}
+
+  if ($replyTo) {
+    try {
+      $mail.PropertyAccessor.SetProperty('http://schemas.microsoft.com/mapi/proptag/0x1042001F', $replyTo)
+    } catch {
+      try { $mail.PropertyAccessor.SetProperty('http://schemas.microsoft.com/mapi/proptag/0x1042001E', $replyTo) } catch {}
+    }
+    try {
+      $mail.PropertyAccessor.SetProperty('http://schemas.microsoft.com/mapi/proptag/0x1039001F', $replyTo)
+    } catch {
+      try { $mail.PropertyAccessor.SetProperty('http://schemas.microsoft.com/mapi/proptag/0x1039001E', $replyTo) } catch {}
     }
   }
 
-  $mode = From-B64 '${toB64(mode === 'draft' ? 'draft' : 'send')}'
+  if ($reusedDraft) {
+    try {
+      for ($ai = [int]$mail.Attachments.Count; $ai -ge 1; $ai--) {
+        $mail.Attachments.Remove($ai)
+      }
+    } catch {}
+  }
+
+  $attJson = From-B64 '${attSpecsJsonB64}'
+  $attSpecs = if ($attJson -and $attJson -ne '[]') { @(ConvertFrom-Json $attJson) } else { @() }
+  foreach ($spec in $attSpecs) {
+    if ($null -eq $spec) { continue }
+    $label = if ($spec.filename) { [string]$spec.filename } else { 'attachment' }
+    if ($spec.kind -eq 'local') {
+      $ap = [string]$spec.path
+      if (-not $ap -or -not (Test-Path -LiteralPath $ap -PathType Leaf)) {
+        throw "Could not read attachment '$label'. $abortNote"
+      }
+      try {
+        $null = $mail.Attachments.Add($ap)
+      } catch {
+        throw "Failed to attach '$label': $($_.Exception.Message). $abortNote"
+      }
+    } elseif ($spec.kind -eq 'remote') {
+      $srcId = [string]$spec.remoteMessageId
+      $srcAttId = [string]$spec.remoteAttachmentId
+      $srcItem = $null
+      try {
+        $srcItem = if ($null -ne $store -and $store.StoreID) { $ns.GetItemFromID($srcId, $store.StoreID) } else { $ns.GetItemFromID($srcId) }
+      } catch {}
+      if ($null -eq $srcItem) {
+        try { $srcItem = $ns.GetItemFromID($srcId) } catch {}
+      }
+      if ($null -eq $srcItem) {
+        throw "Could not find source message for attachment '$label'. $abortNote"
+      }
+      $srcAtt = $null
+      $idx = 0
+      if ([int]::TryParse($srcAttId, [ref]$idx) -and $idx -ge 1 -and $idx -le [int]$srcItem.Attachments.Count) {
+        $srcAtt = $srcItem.Attachments.Item($idx)
+      }
+      if ($null -eq $srcAtt -and $label) {
+        for ($si = 1; $si -le [int]$srcItem.Attachments.Count; $si++) {
+          $cand = $srcItem.Attachments.Item($si)
+          if (([string]$cand.FileName).ToLower() -eq $label.ToLower()) {
+            $srcAtt = $cand
+            break
+          }
+        }
+      }
+      if ($null -eq $srcAtt) {
+        throw "Could not find remote attachment '$label'. $abortNote"
+      }
+      $tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ('everybox-att-' + [guid]::NewGuid().ToString('N'))
+      $null = New-Item -ItemType Directory -Path $tmpDir -Force
+      $null = $tempAttDirs.Add($tmpDir)
+      $safeLeaf = [System.IO.Path]::GetFileName($label)
+      if (-not $safeLeaf) { $safeLeaf = 'attachment.bin' }
+      foreach ($badChar in [System.IO.Path]::GetInvalidFileNameChars()) {
+        $safeLeaf = $safeLeaf.Replace($badChar, '_')
+      }
+      $tmpFile = Join-Path $tmpDir $safeLeaf
+      try {
+        $srcAtt.SaveAsFile($tmpFile)
+        if (-not (Test-Path -LiteralPath $tmpFile -PathType Leaf)) {
+          throw 'Saved attachment file was not created.'
+        }
+        $null = $mail.Attachments.Add($tmpFile)
+      } catch {
+        throw "Failed to attach '$label': $($_.Exception.Message). $abortNote"
+      }
+    } else {
+      throw "Unsupported attachment source for '$label'. $abortNote"
+    }
+  }
+
   if ($mode -eq 'draft') {
     $mail.Save()
+    $savedEntryId = ''
+    try { $savedEntryId = [string]$mail.EntryID } catch {}
+    if ($savedEntryId) {
+      ConvertTo-Json -InputObject @{ ok = $true; draftRemoteId = $savedEntryId } -Compress
+    } else {
+      ConvertTo-Json -InputObject @{ ok = $true } -Compress
+    }
   } else {
     $mail.Send()
+    ConvertTo-Json -InputObject @{ ok = $true } -Compress
   }
-  ConvertTo-Json -InputObject @{ ok = $true } -Compress
 } catch {
   ConvertTo-Json -InputObject @{ ok = $false; error = $_.Exception.Message } -Compress
+} finally {
+  foreach ($td in $tempAttDirs) {
+    try { Remove-Item -LiteralPath $td -Recurse -Force -ErrorAction SilentlyContinue } catch {}
+  }
 }
 `
 
-  const res = await runPowerShellJson<{ ok: boolean; error?: string }>(script, 30_000)
+  const res = await runPowerShellJson<{ ok: boolean; draftRemoteId?: string; error?: string }>(script, 30_000)
   return res
 }
 
@@ -1254,7 +1528,9 @@ try {
 
   $entryIds = ConvertFrom-Json (From-B64 '${idsB64}')
   $action = From-B64 '${toB64(
-    ['read', 'unread', 'star', 'unstar', 'move', 'delete', 'deleteDraft'].includes(opts.action) ? opts.action : ''
+    ['archive', 'trash', 'read', 'unread', 'star', 'unstar', 'move', 'delete', 'deleteDraft'].includes(opts.action)
+      ? opts.action
+      : ''
   )}'
   $targetRole = From-B64 '${toB64(
     ['inbox', 'sent', 'drafts', 'archive', 'trash', 'junk', 'custom'].includes(opts.targetRole || '')
