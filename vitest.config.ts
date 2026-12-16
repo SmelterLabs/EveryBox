@@ -4,11 +4,12 @@ export default defineConfig({
   plugins: [
     {
       name: 'vitest-externalize-node-sqlite',
-      enforce: 'post',
-      configEnvironment(_name, config) {
-        if (Array.isArray(config.resolve?.external) && !config.resolve.external.includes('node:sqlite')) {
-          config.resolve.external.push('node:sqlite')
+      enforce: 'pre',
+      resolveId(id) {
+        if (id === 'node:sqlite') {
+          return { id, external: true }
         }
+        return undefined
       }
     }
   ],
