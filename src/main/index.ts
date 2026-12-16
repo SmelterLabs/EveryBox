@@ -2200,6 +2200,7 @@ function registerIpc(): void {
     return companionBridge.generatePairingCode()
   })
   ipcMain.handle('companion:revoke-tokens', () => companionBridge.revokeTokens())
+  ipcMain.handle('companion:revoke-device', (_, deviceId: string) => companionBridge.revokeDevice(deviceId))
 }
 
 // Keep the renderer responsive to background sync updates when minimized or occluded on Windows.

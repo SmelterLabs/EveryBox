@@ -10,7 +10,10 @@ import { extractMeetingUrl, normalizeEventDescription } from '../calendar/calend
 import { parseSendEmailPayload } from '../security/ipc-input'
 import {
   COMPANION_CLOCK_SLACK_MS,
+  COMPANION_MAX_KNOWN_MESSAGE_HASHES,
+  COMPANION_MAX_KNOWN_MESSAGE_IDS,
   buildPairingLink,
+  hashCompanionMessageId,
   openCompanionRequest,
   sealCompanionReply,
   type CompanionReply
@@ -22,6 +25,8 @@ const COMPANION_DEVICES_SECRET_KEY = 'companion:devices'
 const COMPANION_ENABLED_KV = 'companion_bridge_enabled'
 // Generated once; a phone remembers it so a different desktop cannot take over its accounts
 const COMPANION_DESKTOP_ID_KV = 'companion_desktop_id'
+// Persistent outbox for in-flight /mutate handoffs so a desktop crash mid-mutation replays on restart
+const COMPANION_MUTATION_OUTBOX_KV = 'companion_mutation_outbox'
 const MAX_BODY_BYTES = 1_048_576 // 1 MiB
 // Requests that do not open (wrong key, replayed, garbage) allowed per source address per minute.
 // Failures never cancel the active pairing secret, so a stranger cannot stop a phone pairing.
@@ -30,6 +35,9 @@ const SYNC_DEFAULT_LIMIT = 120
 const SYNC_MAX_LIMIT = 250
 const SYNC_INBOX_ID_LIMIT = 500
 const SYNC_EXTRA_FOLDER_LIMIT = 40
+const SYNC_HYDRATE_BATCH_SIZE = 16
+const DEVICE_LAST_SEEN_PERSIST_INTERVAL_MS = 60_000
+const yieldToEventLoop = (): Promise<void> => new Promise((resolve) => setImmediate(resolve))
 const EXTRA_SYNC_FOLDERS: ReadonlyArray<'sent' | 'drafts' | 'archive' | 'trash' | 'junk'> = [
   'sent',
   'drafts',
@@ -74,7 +82,39 @@ interface CompanionDevice {
   key: string
   // Random id the phone keeps across pairings, so re-pairing the same phone replaces its entry
   phoneId: string
+  deviceName?: string
   pairedAt: number
+  lastSeenAt?: number
+}
+
+export interface CompanionPairedDeviceSummary {
+  id: string
+  deviceName: string
+  pairedAt: number
+  lastSeenAt: number | null
+}
+
+interface PendingCompanionMutation {
+  id: string
+  threadId: string
+  action: 'read' | 'unread' | 'star' | 'unstar' | 'move' | 'delete'
+  targetRole?: Folder['role']
+  targetFolderName?: string
+  snapshots?: Array<{
+    threadId: string
+    accountId: string
+    folderRole: Folder['role']
+    folderName?: string
+    messageRemoteIds: string[]
+    messageFolders: Array<{
+      id: string
+      remoteId: string
+      messageIdHeader?: string
+      folderRole: Folder['role']
+      folderName?: string
+    }>
+  }>
+  createdAt: number
 }
 
 // True when a request names this computer the way a phone app does: by IP address, by
@@ -106,8 +146,12 @@ export interface CompanionBridgeStatus {
   urls: string[]
   addresses: CompanionBridgeAddress[]
   hasPairedToken: boolean
+  devices: CompanionPairedDeviceSummary[]
   pairingLink: string | null
   pairingExpiresAt: number | null
+  bindError: string | null
+  bindErrorCode: string | null
+  bindRetrying: boolean
 }
 
 function sendJson(res: ServerResponse, statusCode: number, body: unknown): void {
@@ -205,14 +249,18 @@ export class CompanionBridge {
   private port = COMPANION_DEFAULT_PORT
   private listenRetryTimer: ReturnType<typeof setTimeout> | null = null
   private listenRetryAttempt = 0
+  private bindError: string | null = null
+  private bindErrorCode: string | null = null
+  private bindRetrying = false
   // Shown only inside the pairing QR code / link; never sent over the network
   private pairingSecret: string | null = null
   private pairingExpiresAt: number | null = null
   // Nonces of requests already answered, with their arrival time, so a recording cannot be replayed
   private seenNonces = new Map<string, number>()
   private failures = new Map<string, { count: number; since: number }>()
-  // Nonces are remembered in memory only, so a request sealed well before this bridge started
-  // (before an app restart) is refused: the phone's next request carries a fresh timestamp
+  private lastSeenByDeviceId = new Map<string, number>()
+  // Nonces are remembered in memory only; allow COMPANION_CLOCK_SLACK_MS grace around restarts
+  // so phones with slight clock drift are never falsely treated as unpaired.
   private readonly startedAt = Date.now()
 
   constructor(
@@ -244,6 +292,7 @@ export class CompanionBridge {
       this.pairingExpiresAt = null
     }
     const addresses = listReachableAddresses(this.port)
+    const devices = this.listPairedDevices()
     return {
       enabled,
       running: Boolean(this.server?.listening),
@@ -251,14 +300,18 @@ export class CompanionBridge {
       hostName: hostname(),
       urls: addresses.map((a) => a.url),
       addresses,
-      hasPairedToken: this.loadDevices().length > 0,
+      hasPairedToken: devices.length > 0,
+      devices,
       pairingLink: this.pairingSecret
         ? buildPairingLink(
             addresses.map((a) => a.url),
             this.pairingSecret
           )
         : null,
-      pairingExpiresAt: this.pairingExpiresAt
+      pairingExpiresAt: this.pairingExpiresAt,
+      bindError: this.bindError,
+      bindErrorCode: this.bindErrorCode,
+      bindRetrying: this.bindRetrying
     }
   }
 
@@ -295,8 +348,31 @@ export class CompanionBridge {
     }
   }
 
+  listPairedDevices(): CompanionPairedDeviceSummary[] {
+    return this.loadDevices().map((d) => ({
+      id: d.id,
+      deviceName: d.deviceName?.trim() || 'Mobile Device',
+      pairedAt: d.pairedAt,
+      lastSeenAt: this.lastSeenByDeviceId.get(d.id) ?? d.lastSeenAt ?? null
+    }))
+  }
+
+  revokeDevice(deviceId: string): CompanionBridgeStatus {
+    const id = typeof deviceId === 'string' ? deviceId.trim() : ''
+    if (!id) return this.getStatus()
+    const remaining = this.loadDevices().filter((d) => d.id !== id)
+    this.lastSeenByDeviceId.delete(id)
+    if (remaining.length === 0) {
+      this.secrets.delete(COMPANION_DEVICES_SECRET_KEY)
+    } else {
+      this.secrets.set(COMPANION_DEVICES_SECRET_KEY, JSON.stringify(remaining))
+    }
+    return this.getStatus()
+  }
+
   revokeTokens(): CompanionBridgeStatus {
     this.secrets.delete(COMPANION_DEVICES_SECRET_KEY)
+    this.lastSeenByDeviceId.clear()
     this.pairingSecret = null
     this.pairingExpiresAt = null
     return this.getStatus()
@@ -326,14 +402,22 @@ export class CompanionBridge {
       } catch {
         // ignore
       }
+      this.bindErrorCode = err.code || 'LISTEN_ERROR'
       if (err.code === 'EADDRINUSE' && this.isEnabled()) {
         this.scheduleListenRetry()
+      } else {
+        this.bindRetrying = false
+        this.bindError = err.message || `Could not start Phone Sync on port ${this.port}.`
       }
     })
     srv.listen(this.port, '0.0.0.0', () => {
       this.listenRetryAttempt = 0
+      this.bindError = null
+      this.bindErrorCode = null
+      this.bindRetrying = false
       this.clearListenRetry()
       console.log(`[CompanionBridge] Listening on port ${this.port}`)
+      void this.flushMutationOutbox()
     })
     this.server = srv
   }
@@ -341,12 +425,18 @@ export class CompanionBridge {
   private scheduleListenRetry(): void {
     this.clearListenRetry()
     if (this.listenRetryAttempt >= LISTEN_RETRY_DELAYS_MS.length) {
+      this.bindRetrying = false
+      this.bindErrorCode = 'EADDRINUSE'
+      this.bindError = `Port ${this.port} is already in use by another app or EveryBox instance. Close the conflicting app or restart EveryBox to enable Phone Sync.`
       console.error(
         `[CompanionBridge] Port ${this.port} still in use after ${this.listenRetryAttempt} retries; giving up.`
       )
       return
     }
     const delayMs = LISTEN_RETRY_DELAYS_MS[this.listenRetryAttempt++]
+    this.bindRetrying = true
+    this.bindErrorCode = 'EADDRINUSE'
+    this.bindError = `Port ${this.port} is currently in use (retrying ${this.listenRetryAttempt}/${LISTEN_RETRY_DELAYS_MS.length})…`
     console.warn(
       `[CompanionBridge] Port ${this.port} in use (EADDRINUSE); retrying in ${Math.round(delayMs / 1000)}s (attempt ${this.listenRetryAttempt}/${LISTEN_RETRY_DELAYS_MS.length})`
     )
@@ -369,6 +459,9 @@ export class CompanionBridge {
   stop(): void {
     this.clearListenRetry()
     this.listenRetryAttempt = 0
+    this.bindError = null
+    this.bindErrorCode = null
+    this.bindRetrying = false
     if (this.server) {
       try {
         this.server.close()
@@ -376,6 +469,69 @@ export class CompanionBridge {
         // ignore
       }
       this.server = null
+    }
+  }
+
+  private loadMutationOutbox(): PendingCompanionMutation[] {
+    try {
+      const raw = this.db.getRawKv?.(COMPANION_MUTATION_OUTBOX_KV)
+      if (!raw) return []
+      const parsed = JSON.parse(raw)
+      return Array.isArray(parsed) ? (parsed as PendingCompanionMutation[]) : []
+    } catch {
+      return []
+    }
+  }
+
+  private saveMutationOutbox(entries: PendingCompanionMutation[]): void {
+    try {
+      this.db.setRawKv?.(COMPANION_MUTATION_OUTBOX_KV, JSON.stringify(entries))
+    } catch {
+      // ignore storage errors on minimal test mocks
+    }
+  }
+
+  private enqueueMutationOutbox(entry: PendingCompanionMutation): void {
+    const existing = this.loadMutationOutbox()
+    existing.push(entry)
+    this.saveMutationOutbox(existing)
+  }
+
+  private removeMutationOutbox(entryId: string): void {
+    const existing = this.loadMutationOutbox()
+    const next = existing.filter((e) => e.id !== entryId)
+    if (next.length !== existing.length) {
+      this.saveMutationOutbox(next)
+    }
+  }
+
+  private async flushMutationOutbox(): Promise<void> {
+    const pending = this.loadMutationOutbox()
+    for (const entry of pending) {
+      try {
+        await this.syncManager.syncThreadMutationToRemote(
+          [entry.threadId],
+          entry.action,
+          entry.targetRole,
+          entry.snapshots,
+          entry.targetFolderName
+        )
+        this.removeMutationOutbox(entry.id)
+      } catch {
+        // Leave in outbox for the next restart/flush
+      }
+    }
+  }
+
+  private touchDeviceLastSeen(deviceId: string, now: number): void {
+    this.lastSeenByDeviceId.set(deviceId, now)
+    const devices = this.loadDevices()
+    const idx = devices.findIndex((d) => d.id === deviceId)
+    if (idx < 0) return
+    const prev = devices[idx].lastSeenAt ?? 0
+    if (now - prev >= DEVICE_LAST_SEEN_PERSIST_INTERVAL_MS) {
+      devices[idx] = { ...devices[idx], lastSeenAt: now }
+      this.secrets.set(COMPANION_DEVICES_SECRET_KEY, JSON.stringify(devices))
     }
   }
 
@@ -429,13 +585,39 @@ export class CompanionBridge {
       (deviceId) => (deviceId === undefined ? pairingSecret : devices.find((d) => d.id === deviceId)?.key),
       now
     )
-    if (!request || request.ts < this.startedAt || this.seenNonces.has(request.nonce)) {
+    if (!request || this.seenNonces.has(request.nonce)) {
       // One answer whether or not a pairing is active; a failure never cancels the pairing secret
       this.failures.set(source, failed && now - failed.since < 60_000 ? { count: failed.count + 1, since: failed.since } : { count: 1, since: now })
       sendJson(res, 401, { ok: false, error: 'This phone is not paired with this computer. Pair it again from Settings › Phone Sync.' })
       return
     }
+    if (request.ts < this.startedAt - COMPANION_CLOCK_SLACK_MS) {
+      // Validly sealed under the paired device key, but predates this desktop restart beyond clock slack.
+      // Return a sealed retryable error (never an unsealed 401 "not paired") so the phone retries cleanly.
+      sendJson(
+        res,
+        200,
+        sealCompanionReply(
+          request.secret,
+          request.nonce,
+          {
+            status: 503,
+            body: {
+              ok: false,
+              code: 'bridge_restarted',
+              retryable: true,
+              error: 'EveryBox Desktop recently restarted. Retrying…'
+            }
+          },
+          (n) => randomBytes(n)
+        )
+      )
+      return
+    }
     this.seenNonces.set(request.nonce, now)
+    if (request.deviceId !== undefined) {
+      this.touchDeviceLastSeen(request.deviceId, now)
+    }
 
     const reply = await (request.deviceId === undefined
       ? Promise.resolve(this.pair(request.path, request.body, devices, now))
@@ -453,12 +635,17 @@ export class CompanionBridge {
     this.pairingSecret = null
     this.pairingExpiresAt = null
     const phoneId = typeof body.phoneId === 'string' ? body.phoneId.slice(0, 64) : ''
+    const rawDeviceName = typeof body.deviceName === 'string' ? body.deviceName.replace(/[\r\n\t]+/g, ' ').trim().slice(0, 80) : ''
+    const deviceName = rawDeviceName || 'Mobile Device'
     const device: CompanionDevice = {
       id: randomBytes(16).toString('base64url'),
       key: randomBytes(32).toString('base64url'),
       phoneId,
-      pairedAt: now
+      deviceName,
+      pairedAt: now,
+      lastSeenAt: now
     }
+    this.lastSeenByDeviceId.set(device.id, now)
     this.secrets.set(
       COMPANION_DEVICES_SECRET_KEY,
       JSON.stringify([...devices.filter((d) => !phoneId || d.phoneId !== phoneId), device])
@@ -516,9 +703,22 @@ export class CompanionBridge {
         typeof body.calendarFingerprint === 'string' ? body.calendarFingerprint : ''
       const knownIds = new Set<string>(
         Array.isArray(body.knownMessageIds)
-          ? body.knownMessageIds.slice(0, 1000).filter((v): v is string => typeof v === 'string' && v.length > 0)
+          ? body.knownMessageIds
+              .slice(0, COMPANION_MAX_KNOWN_MESSAGE_IDS)
+              .filter((v): v is string => typeof v === 'string' && v.length > 0)
           : []
       )
+      const knownHashes = new Set<string>()
+      if (typeof body.knownMessageHashes === 'string' && body.knownMessageHashes.length >= 16) {
+        const maxLen = Math.min(body.knownMessageHashes.length, COMPANION_MAX_KNOWN_MESSAGE_HASHES * 16)
+        for (let idx = 0; idx + 16 <= maxLen; idx += 16) {
+          knownHashes.add(body.knownMessageHashes.slice(idx, idx + 16))
+        }
+      } else if (Array.isArray(body.knownMessageHashes)) {
+        for (const h of body.knownMessageHashes.slice(0, COMPANION_MAX_KNOWN_MESSAGE_HASHES)) {
+          if (typeof h === 'string' && h.length === 16) knownHashes.add(h)
+        }
+      }
       if (!accountId || !this.isSharedAccount(accountId)) {
         return { status: 400, body: { ok: false, error: 'Unknown account' } }
       }
@@ -625,65 +825,122 @@ export class CompanionBridge {
         }
       }
 
-      const hydratedThreads = mailUnchanged
-        ? []
-        : combinedThreads.map((t) => {
-            const detail = this.db.getThreadDetail(t.id)
-            const detailMessages = detail?.messages || []
-            const threadUnsubUrl = t.unsubscribeUrl || detailMessages.find((m) => m.unsubscribeUrl)?.unsubscribeUrl
-            const threadUnsubMailto = detailMessages.find((m) => m.unsubscribeMailto)?.unsubscribeMailto
-            return {
-              id: t.id,
-              subject: t.subject,
-              snippet: t.snippet,
-              latestFrom: t.latestFrom,
-              lastMessageAt: t.lastMessageAt,
-              messageCount: t.messageCount,
-              isRead: t.isRead,
-              isStarred: t.isStarred,
-              isReplied: detailMessages.some((m) => m.isSent),
-              hasAttachments: t.hasAttachments,
-              category: t.category,
-              folderRole: t.folderRole,
-              signInCode: t.signInCode,
-              scamWarning: t.scamWarning,
-              trackersBlocked: t.trackersBlocked ?? 0,
-              listUnsubscribe: formatListUnsubscribe(threadUnsubUrl, threadUnsubMailto),
-              messages: detailMessages.map((m) => {
-                const msgHeaderId = m.messageIdHeader || m.id
-                const bodyOmitted = knownIds.size > 0 && (knownIds.has(m.id) || knownIds.has(msgHeaderId))
-                return {
-                  id: m.id,
-                  remoteId: m.remoteId,
-                  messageId: m.messageIdHeader || undefined,
-                  messageIdHeader: msgHeaderId,
-                  fromName: m.from?.name || m.from?.email || 'Unknown',
-                  fromEmail: m.from?.email || '',
-                  to: normalizeAddrList(m.to),
-                  cc: normalizeAddrList(m.cc),
-                  bcc: normalizeAddrList(m.bcc),
-                  subject: m.subject,
-                  snippet: m.snippet,
-                  bodyText: bodyOmitted ? '' : m.bodyText || '',
-                  bodyHtml: bodyOmitted ? '' : m.bodyHtml || '',
-                  bodyOmitted,
-                  sentAt: m.date,
-                  folderRole: m.folderRole || t.folderRole,
-                  isRead: m.isRead,
-                  isStarred: m.isStarred,
-                  isSelf: m.isSent,
-                  listUnsubscribe: formatListUnsubscribe(m.unsubscribeUrl, m.unsubscribeMailto),
-                  attachments: (m.attachments || []).map((a) => ({
-                    id: a.id,
-                    filename: a.filename,
-                    mimeType: a.mimeType || 'application/octet-stream',
-                    contentType: a.mimeType || 'application/octet-stream',
-                    size: a.size || 0
-                  }))
-                }
-              })
-            }
+      const hydratedThreads: Array<{
+        id: string
+        subject: string
+        snippet: string
+        latestFrom: { name?: string; email: string }
+        lastMessageAt: number
+        messageCount: number
+        isRead: boolean
+        isStarred: boolean
+        isReplied: boolean
+        hasAttachments: boolean
+        category: string
+        folderRole: string
+        signInCode?: string
+        scamWarning?: string
+        trackersBlocked: number
+        listUnsubscribe?: string
+        messages: Array<{
+          id: string
+          remoteId: string
+          messageId?: string
+          messageIdHeader: string
+          fromName: string
+          fromEmail: string
+          to: Array<{ name: string; email: string }>
+          cc: Array<{ name: string; email: string }>
+          bcc: Array<{ name: string; email: string }>
+          subject: string
+          snippet: string
+          bodyText: string
+          bodyHtml: string
+          bodyOmitted: boolean
+          sentAt: number
+          folderRole: string
+          isRead: boolean
+          isStarred: boolean
+          isSelf: boolean
+          listUnsubscribe?: string
+          attachments: Array<{
+            id: string
+            filename: string
+            mimeType: string
+            contentType: string
+            size: number
+          }>
+        }>
+      }> = []
+
+      if (!mailUnchanged) {
+        for (let idx = 0; idx < combinedThreads.length; idx++) {
+          // Yield to the event loop between batches so large /sync responses never freeze Electron's main thread
+          if (idx > 0 && idx % SYNC_HYDRATE_BATCH_SIZE === 0) {
+            await yieldToEventLoop()
+          }
+          const t = combinedThreads[idx]
+          const detail = this.db.getThreadDetail(t.id)
+          const detailMessages = detail?.messages || []
+          const threadUnsubUrl = t.unsubscribeUrl || detailMessages.find((m) => m.unsubscribeUrl)?.unsubscribeUrl
+          const threadUnsubMailto = detailMessages.find((m) => m.unsubscribeMailto)?.unsubscribeMailto
+          hydratedThreads.push({
+            id: t.id,
+            subject: t.subject,
+            snippet: t.snippet,
+            latestFrom: t.latestFrom,
+            lastMessageAt: t.lastMessageAt,
+            messageCount: t.messageCount,
+            isRead: t.isRead,
+            isStarred: t.isStarred,
+            isReplied: detailMessages.some((m) => m.isSent),
+            hasAttachments: t.hasAttachments,
+            category: t.category,
+            folderRole: t.folderRole,
+            signInCode: t.signInCode,
+            scamWarning: t.scamWarning,
+            trackersBlocked: t.trackersBlocked ?? 0,
+            listUnsubscribe: formatListUnsubscribe(threadUnsubUrl, threadUnsubMailto),
+            messages: detailMessages.map((m) => {
+              const msgHeaderId = m.messageIdHeader || m.id
+              const bodyOmitted =
+                (knownIds.size > 0 && (knownIds.has(m.id) || knownIds.has(msgHeaderId))) ||
+                (knownHashes.size > 0 &&
+                  (knownHashes.has(hashCompanionMessageId(m.id)) ||
+                    knownHashes.has(hashCompanionMessageId(msgHeaderId))))
+              return {
+                id: m.id,
+                remoteId: m.remoteId,
+                messageId: m.messageIdHeader || undefined,
+                messageIdHeader: msgHeaderId,
+                fromName: m.from?.name || m.from?.email || 'Unknown',
+                fromEmail: m.from?.email || '',
+                to: normalizeAddrList(m.to),
+                cc: normalizeAddrList(m.cc),
+                bcc: normalizeAddrList(m.bcc),
+                subject: m.subject,
+                snippet: m.snippet,
+                bodyText: bodyOmitted ? '' : m.bodyText || '',
+                bodyHtml: bodyOmitted ? '' : m.bodyHtml || '',
+                bodyOmitted,
+                sentAt: m.date,
+                folderRole: m.folderRole || t.folderRole,
+                isRead: m.isRead,
+                isStarred: m.isStarred,
+                isSelf: m.isSent,
+                listUnsubscribe: formatListUnsubscribe(m.unsubscribeUrl, m.unsubscribeMailto),
+                attachments: (m.attachments || []).map((a) => ({
+                  id: a.id,
+                  filename: a.filename,
+                  mimeType: a.mimeType || 'application/octet-stream',
+                  contentType: a.mimeType || 'application/octet-stream',
+                  size: a.size || 0
+                }))
+              }
+            })
           })
+        }
+      }
 
       return {
         status: 200,
@@ -840,12 +1097,17 @@ export class CompanionBridge {
         return { status: 400, body: { ok: false, error: 'Move the conversation to Trash first.' } }
       }
       const tid = thread.id
+      let remoteAction: PendingCompanionMutation['action']
+      let remoteTargetRole: Folder['role'] | undefined
+      let remoteTargetFolderName: string | undefined
+      let remoteSnapshots: PendingCompanionMutation['snapshots']
+
       if (action === 'read' || action === 'unread') {
         this.db.setThreadRead([tid], action === 'read')
-        void this.syncManager.syncThreadMutationToRemote([tid], action)
+        remoteAction = action
       } else if (action === 'star' || action === 'unstar') {
         this.db.setThreadStarred([tid], action === 'star')
-        void this.syncManager.syncThreadMutationToRemote([tid], action)
+        remoteAction = action
       } else if (action === 'archive' || action === 'unarchive' || action === 'trash') {
         const role: Folder['role'] =
           action === 'archive' ? 'archive' : action === 'trash' ? 'trash' : 'inbox'
@@ -870,8 +1132,11 @@ export class CompanionBridge {
             ]
           : []
         this.db.moveThreads([tid], role, targetFolderName)
-        void this.syncManager.syncThreadMutationToRemote([tid], 'move', role, snapshots, targetFolderName)
-      } else if (action === 'delete') {
+        remoteAction = 'move'
+        remoteTargetRole = role
+        remoteTargetFolderName = targetFolderName
+        remoteSnapshots = snapshots
+      } else {
         const detail = this.db.getThreadDetail(tid)
         const snapshots = detail
           ? [
@@ -891,10 +1156,44 @@ export class CompanionBridge {
             ]
           : []
         this.db.deleteThreadsPermanently([tid])
-        void this.syncManager.syncThreadMutationToRemote([tid], 'delete', undefined, snapshots)
+        remoteAction = 'delete'
+        remoteSnapshots = snapshots
       }
+
+      // Durably record in the persistent mutation outbox before handing off upstream, and await
+      // upstream completion before acknowledging 200 { ok: true } so mobile never drops a failed mutation.
+      const outboxEntry: PendingCompanionMutation = {
+        id: `${Date.now()}-${randomBytes(6).toString('hex')}`,
+        threadId: tid,
+        action: remoteAction,
+        targetRole: remoteTargetRole,
+        targetFolderName: remoteTargetFolderName,
+        snapshots: remoteSnapshots,
+        createdAt: Date.now()
+      }
+      this.enqueueMutationOutbox(outboxEntry)
       this.broadcastDataUpdated()
-      return { status: 200, body: { ok: true } }
+      try {
+        await this.syncManager.syncThreadMutationToRemote(
+          [tid],
+          remoteAction,
+          remoteTargetRole,
+          remoteSnapshots,
+          remoteTargetFolderName
+        )
+        this.removeMutationOutbox(outboxEntry.id)
+      } catch (err: unknown) {
+        this.removeMutationOutbox(outboxEntry.id)
+        return {
+          status: 502,
+          body: {
+            ok: false,
+            retryable: true,
+            error: err instanceof Error ? err.message : String(err)
+          }
+        }
+      }
+      return { status: 200, body: { ok: true, durable: true } }
     }
 
     if (path === '/send') {

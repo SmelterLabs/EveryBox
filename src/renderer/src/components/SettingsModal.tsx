@@ -151,8 +151,12 @@ export const SettingsModal: React.FC = () => {
     urls: string[]
     addresses: Array<{ url: string; label: string; kind: 'lan' | 'vpn'; interfaceName: string }>
     hasPairedToken: boolean
+    devices: Array<{ id: string; deviceName: string; pairedAt: number; lastSeenAt: number | null }>
     pairingLink: string | null
     pairingExpiresAt: number | null
+    bindError: string | null
+    bindErrorCode: string | null
+    bindRetrying: boolean
   } | null>(null)
   const [companionQrDataUrl, setCompanionQrDataUrl] = useState<string | null>(null)
   const [showManualCompanion, setShowManualCompanion] = useState(false)
@@ -3042,10 +3046,23 @@ export const SettingsModal: React.FC = () => {
                       <div className="flex flex-wrap items-center justify-between gap-2 text-[12px]" style={{ color: 'var(--text-secondary)' }}>
                         <div>
                           Status:{' '}
-                          <span className="font-semibold" style={{ color: 'var(--text-primary)' }}>
-                            {companionStatus.running ? 'Ready to pair' : 'Starting…'}
+                          <span
+                            className="font-semibold"
+                            style={{
+                              color: companionStatus.bindError && !companionStatus.running ? 'var(--danger)' : 'var(--text-primary)'
+                            }}
+                          >
+                            {companionStatus.running
+                              ? 'Ready to pair'
+                              : companionStatus.bindError
+                                ? companionStatus.bindRetrying
+                                  ? 'Port in use (retrying…)'
+                                  : 'Port unavailable'
+                                : 'Starting…'}
                           </span>
-                          {companionStatus.hasPairedToken ? ' · Paired phone active' : ''}
+                          {companionStatus.hasPairedToken
+                            ? ` · ${companionStatus.devices?.length || 1} paired ${(companionStatus.devices?.length || 1) === 1 ? 'device' : 'devices'}`
+                            : ''}
                         </div>
                         <div className="flex items-center gap-2">
                           <button
@@ -3064,7 +3081,7 @@ export const SettingsModal: React.FC = () => {
                               onClick={async () => {
                                 const st = await window.glassmail.revokeCompanionTokens()
                                 setCompanionStatus(st)
-                                showToast('Revoked paired phones')
+                                showToast('Revoked all paired phones')
                               }}
                               className="rounded-lg border px-3 py-1.5 text-[12px] font-semibold cursor-pointer"
                               style={{
@@ -3073,11 +3090,69 @@ export const SettingsModal: React.FC = () => {
                                 color: 'var(--danger)'
                               }}
                             >
-                              Unpair Phones
+                              Unpair All
                             </button>
                           )}
                         </div>
                       </div>
+
+                      {companionStatus.bindError && !companionStatus.running && (
+                        <div
+                          className="rounded-lg border px-3 py-2.5 text-[12px] leading-relaxed"
+                          style={{
+                            background: 'rgba(239, 68, 68, 0.08)',
+                            borderColor: 'var(--danger)',
+                            color: 'var(--danger)'
+                          }}
+                        >
+                          {companionStatus.bindError}
+                        </div>
+                      )}
+
+                      {companionStatus.devices && companionStatus.devices.length > 0 && (
+                        <div className="space-y-1.5">
+                          <div className="text-[11px] font-semibold uppercase tracking-wide" style={{ color: 'var(--text-muted)' }}>
+                            Paired Devices
+                          </div>
+                          <div className="space-y-1.5">
+                            {companionStatus.devices.map((dev) => (
+                              <div
+                                key={dev.id}
+                                className="flex items-center justify-between gap-2 rounded-lg border px-3 py-2 text-[12px]"
+                                style={{ background: 'var(--bg-main)', borderColor: 'var(--border-subtle)' }}
+                              >
+                                <div className="min-w-0">
+                                  <div className="font-medium truncate" style={{ color: 'var(--text-primary)' }}>
+                                    {dev.deviceName}
+                                  </div>
+                                  <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                                    Paired {new Date(dev.pairedAt).toLocaleDateString()}
+                                    {dev.lastSeenAt
+                                      ? ` · Last seen ${new Date(dev.lastSeenAt).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}`
+                                      : ''}
+                                  </div>
+                                </div>
+                                <button
+                                  type="button"
+                                  onClick={async () => {
+                                    const st = await window.glassmail.revokeCompanionDevice(dev.id)
+                                    setCompanionStatus(st)
+                                    showToast(`Unpaired ${dev.deviceName}`)
+                                  }}
+                                  className="shrink-0 rounded-md border px-2.5 py-1 text-[11px] font-semibold cursor-pointer"
+                                  style={{
+                                    background: 'transparent',
+                                    borderColor: 'var(--danger)',
+                                    color: 'var(--danger)'
+                                  }}
+                                >
+                                  Unpair
+                                </button>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      )}
 
                       {companionStatus.pairingLink && companionQrDataUrl && (
                         <div
