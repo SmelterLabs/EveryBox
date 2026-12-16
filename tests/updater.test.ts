@@ -309,6 +309,34 @@ describe('Main channel update checks', () => {
     expect(status.updateAvailable).toBe(true)
     expect(status.canAutoApply).toBe(false)
     expect(status.applyBlockedReason).toMatch(/uncommitted changes/i)
+    expect(status.applyBlockedReason).toContain('src/main/updater.ts')
+  })
+
+  it('allows Main auto-apply when only untracked files exist in the working tree', async () => {
+    const execGit = vi.fn(async (args: string[]) => {
+      if (args[0] === 'rev-parse' && args[1] === '--is-inside-work-tree') return okExec('true\n')
+      if (args[0] === 'describe') return okExec('v0.2.1-1-ga1b2c3d\n')
+      if (args[0] === 'rev-parse' && args[1] === '--short' && args[2] === 'HEAD') return okExec('a1b2c3d\n')
+      if (args[0] === 'rev-parse' && args[1] === '--abbrev-ref') return okExec('main\n')
+      if (args[0] === 'fetch') return okExec('')
+      if (args[0] === 'rev-list') return okExec('2\n')
+      if (args[0] === 'rev-parse' && args[2] === 'origin/main') return okExec('f9e8d7c\n')
+      if (args[0] === 'status') {
+        expect(args).toContain('--untracked-files=no')
+        return okExec('?? marketing/brand-film/demo.mp4\n')
+      }
+      if (args[0] === 'log') return okExec('f9e8d7c\tFix bug\n')
+      return failExec('unexpected')
+    })
+
+    const status = await checkForAppUpdates(
+      { appVersion: '0.2.1', channel: 'main', isPackaged: false, repoDir: '/repo' },
+      { execGit }
+    )
+
+    expect(status.updateAvailable).toBe(true)
+    expect(status.canAutoApply).toBe(true)
+    expect(status.applyBlockedReason).toBeUndefined()
   })
 
   it('queries GitHub compare API for non-git packaged builds on Main channel', async () => {
@@ -351,7 +379,7 @@ describe('applyAppUpdate & progress events', () => {
       if (args[0] === 'fetch') return okExec('')
       if (args[0] === 'rev-list') return okExec('2\n')
       if (args[0] === 'rev-parse' && args[2] === 'origin/main') return okExec('f9e8d7c\n')
-      if (args[0] === 'status') return okExec('?? scratch.txt\n')
+      if (args[0] === 'status') return okExec(' M src/main/updater.ts\n')
       if (args[0] === 'log') return okExec('f9e8d7c\tUpdate\n')
       return failExec('unexpected')
     })
