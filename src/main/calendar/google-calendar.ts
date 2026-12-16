@@ -5,6 +5,8 @@ import type { GlassmailDB } from '../db/database'
 import type {
   Account,
   CalendarEvent,
+  CalendarRsvpResult,
+  CalendarRsvpStatus,
   CreateCalendarEventPayload,
   UpdateCalendarEventPayload
 } from '../../shared/types'
@@ -54,116 +56,207 @@ function extractGoogleMeetingUrl(
   return extractMeetingUrl(`${item.location || ''}\n${plainDescription}`, descriptionHtml)
 }
 
-export async function syncGoogleCalendar(
+export interface GoogleCalendarSummary {
+  id: string
+  summary: string
+  primary: boolean
+  accessRole: 'owner' | 'writer' | 'reader' | 'freeBusyReader'
+  backgroundColor?: string
+}
+
+export interface SyncGoogleCalendarOptions {
+  timeMinMs?: number
+  timeMaxMs?: number
+  calendarIds?: string[]
+  /** When true, only replaces events within [timeMinMs, timeMaxMs] instead of wiping all Google events. */
+  mergeRange?: boolean
+}
+
+function mapGoogleEventItem(
   account: Account,
-  auth: OAuth2Client,
-  db: GlassmailDB
-): Promise<{ synced: number }> {
+  calendarId: string,
+  calSummary: string,
+  item: calendar_v3.Schema$Event,
+  readOnly = false
+): Omit<CalendarEvent, 'accountColor' | 'accountEmail'> | null {
+  if (!item.id) return null
+  if (item.status === 'cancelled') return null
+  // Skip Google Calendar "Working Location" (Home/Office) blocks that clutter multi-account views
+  if (item.eventType === 'workingLocation') return null
+
+  const allDay = Boolean(item.start?.date && !item.start?.dateTime)
+  const startAt = item.start?.dateTime
+    ? new Date(item.start.dateTime).getTime()
+    : item.start?.date
+      ? new Date(`${item.start.date}T00:00:00`).getTime()
+      : Date.now()
+  // Google Calendar's all-day end.date is EXCLUSIVE (e.g. Nov 26 event has end.date = Nov 27).
+  // Using T00:00:00 ensures 1-day all-day events stay strictly on their own day.
+  const endAt = item.end?.dateTime
+    ? new Date(item.end.dateTime).getTime()
+    : item.end?.date
+      ? Math.max(new Date(`${item.end.date}T00:00:00`).getTime(), startAt + 3600_000)
+      : startAt + 3600_000
+
+  const { description, descriptionHtml } = normalizeEventDescription(item.description || '')
+  const meetingUrl = extractGoogleMeetingUrl(item, description, descriptionHtml)
+
+  const organizer =
+    item.organizer && (item.organizer.email || item.organizer.displayName)
+      ? {
+          name: item.organizer.displayName || undefined,
+          email: item.organizer.email || ''
+        }
+      : undefined
+
+  return {
+    id: `${account.id}|gcal|${calendarId}|${item.id}`,
+    accountId: account.id,
+    calendarId,
+    calendarName: calSummary,
+    remoteId: item.id,
+    title: item.summary || '(No title)',
+    description,
+    descriptionHtml,
+    location: item.location || '',
+    meetingUrl,
+    htmlLink: safeHttpUrl(item.htmlLink),
+    organizer,
+    startAt,
+    endAt,
+    allDay,
+    attendees: (item.attendees || []).map((a) => ({
+      name: a.displayName || undefined,
+      email: a.email || '',
+      status: normalizeAttendeeStatus(a.responseStatus),
+      organizer: a.organizer ? true : undefined,
+      optional: a.optional ? true : undefined
+    })),
+    attachments: (item.attachments || [])
+      .map((att) => ({
+        title: att.title || 'Attachment',
+        fileUrl: safeHttpUrl(att.fileUrl),
+        mimeType: att.mimeType || undefined
+      }))
+      .filter((att): att is { title: string; fileUrl: string; mimeType: string | undefined } => Boolean(att.fileUrl)),
+    status: normalizeEventStatus(item.status),
+    source: 'google',
+    readOnly
+  }
+}
+
+export async function listGoogleUserCalendars(auth: OAuth2Client): Promise<GoogleCalendarSummary[]> {
   const calendar = createCalendarClient(auth)
-
-  const timeMin = new Date(Date.now() - 30 * 24 * 3600 * 1000).toISOString()
-  const timeMax = new Date(Date.now() + 90 * 24 * 3600 * 1000).toISOString()
-
-  const freshEvents: Omit<CalendarEvent, 'accountColor' | 'accountEmail'>[] = []
-  let calSummary = account.name || account.email
+  const results: GoogleCalendarSummary[] = []
   let pageToken: string | undefined
   let pageCount = 0
 
-  // Sync strictly the account's own 'primary' calendar by default so subscribed coworker,
-  // conference-room, or duplicate holiday calendars never pollute the user's schedule.
-  // Paginate via nextPageToken so busy calendars never drop events beyond the first 250.
   while (pageCount < MAX_GCAL_PAGES) {
-    const evRes = await calendar.events.list({
-      calendarId: 'primary',
-      timeMin,
-      timeMax,
-      singleEvents: true,
-      orderBy: 'startTime',
-      maxResults: 250,
+    const res = await calendar.calendarList.list({
+      minAccessRole: 'writer',
+      maxResults: 100,
       pageToken
     })
-
-    if (pageCount === 0 && evRes.data.summary) {
-      calSummary = evRes.data.summary
-    }
-
-    for (const item of evRes.data.items || []) {
-      if (!item.id) continue
-      if (item.status === 'cancelled') continue
-      // Skip Google Calendar "Working Location" (Home/Office) blocks that clutter multi-account views
-      if (item.eventType === 'workingLocation') continue
-
-      const allDay = Boolean(item.start?.date && !item.start?.dateTime)
-      const startAt = item.start?.dateTime
-        ? new Date(item.start.dateTime).getTime()
-        : item.start?.date
-          ? new Date(`${item.start.date}T00:00:00`).getTime()
-          : Date.now()
-      // Google Calendar's all-day end.date is EXCLUSIVE (e.g. Nov 26 event has end.date = Nov 27).
-      // Using T00:00:00 ensures 1-day all-day events stay strictly on their own day.
-      const endAt = item.end?.dateTime
-        ? new Date(item.end.dateTime).getTime()
-        : item.end?.date
-          ? Math.max(new Date(`${item.end.date}T00:00:00`).getTime(), startAt + 3600_000)
-          : startAt + 3600_000
-
-      const { description, descriptionHtml } = normalizeEventDescription(item.description || '')
-      const meetingUrl = extractGoogleMeetingUrl(item, description, descriptionHtml)
-
-      const organizer =
-        item.organizer && (item.organizer.email || item.organizer.displayName)
-          ? {
-              name: item.organizer.displayName || undefined,
-              email: item.organizer.email || ''
-            }
-          : undefined
-
-      freshEvents.push({
-        id: `${account.id}|gcal|primary|${item.id}`,
-        accountId: account.id,
-        calendarId: 'primary',
-        calendarName: calSummary,
-        remoteId: item.id,
-        title: item.summary || '(No title)',
-        description,
-        descriptionHtml,
-        location: item.location || '',
-        meetingUrl,
-        htmlLink: safeHttpUrl(item.htmlLink),
-        organizer,
-        startAt,
-        endAt,
-        allDay,
-        attendees: (item.attendees || []).map((a) => ({
-          name: a.displayName || undefined,
-          email: a.email || '',
-          status: normalizeAttendeeStatus(a.responseStatus),
-          organizer: a.organizer ? true : undefined,
-          optional: a.optional ? true : undefined
-        })),
-        attachments: (item.attachments || [])
-          .map((att) => ({
-            title: att.title || 'Attachment',
-            fileUrl: safeHttpUrl(att.fileUrl),
-            mimeType: att.mimeType || undefined
-          }))
-          .filter((att): att is { title: string; fileUrl: string; mimeType: string | undefined } => Boolean(att.fileUrl)),
-        status: normalizeEventStatus(item.status),
-        source: 'google',
-        readOnly: false
+    for (const item of res.data.items || []) {
+      if (!item.id || item.deleted) continue
+      const role = item.accessRole
+      if (role !== 'owner' && role !== 'writer' && !item.primary) continue
+      results.push({
+        id: item.primary ? 'primary' : item.id,
+        summary: item.summaryOverride || item.summary || item.id,
+        primary: Boolean(item.primary),
+        accessRole: (role as GoogleCalendarSummary['accessRole']) || 'owner',
+        backgroundColor: item.backgroundColor || undefined
       })
     }
-
-    pageToken = evRes.data.nextPageToken || undefined
+    pageToken = res.data.nextPageToken || undefined
     pageCount += 1
     if (!pageToken) break
   }
 
-  db.deleteCalendarEventsBySource(account.id, 'google')
-  for (const ev of freshEvents) {
-    db.upsertCalendarEvent(ev)
+  return results
+}
+
+export async function syncGoogleCalendar(
+  account: Account,
+  auth: OAuth2Client,
+  db: GlassmailDB,
+  options?: SyncGoogleCalendarOptions
+): Promise<{ synced: number }> {
+  const calendar = createCalendarClient(auth)
+
+  const timeMinMs = options?.timeMinMs ?? Date.now() - 30 * 24 * 3600 * 1000
+  const timeMaxMs = options?.timeMaxMs ?? Date.now() + 90 * 24 * 3600 * 1000
+  const timeMin = new Date(timeMinMs).toISOString()
+  const timeMax = new Date(timeMaxMs).toISOString()
+
+  const rawCalendarIds =
+    options?.calendarIds && options.calendarIds.length > 0
+      ? options.calendarIds
+      : account.googleCalendarIds && account.googleCalendarIds.length > 0
+        ? ['primary', ...account.googleCalendarIds]
+        : ['primary']
+  const calendarIds = Array.from(new Set(rawCalendarIds.map((c) => c.trim()).filter(Boolean)))
+  if (calendarIds.length === 0) calendarIds.push('primary')
+
+  const eventsByCalendar = new Map<string, Omit<CalendarEvent, 'accountColor' | 'accountEmail'>[]>()
+  let totalSynced = 0
+
+  // Sync 'primary' by default plus any explicitly opted-in user-owned secondary calendars.
+  // Paginate via nextPageToken so busy calendars never drop events beyond the first 250.
+  for (const calendarId of calendarIds) {
+    const calEvents: Omit<CalendarEvent, 'accountColor' | 'accountEmail'>[] = []
+    let calSummary = calendarId === 'primary' ? account.name || account.email : calendarId
+    let pageToken: string | undefined
+    let pageCount = 0
+
+    while (pageCount < MAX_GCAL_PAGES) {
+      const evRes = await calendar.events.list({
+        calendarId,
+        timeMin,
+        timeMax,
+        singleEvents: true,
+        orderBy: 'startTime',
+        maxResults: 250,
+        pageToken
+      })
+
+      if (pageCount === 0 && evRes.data.summary) {
+        calSummary = evRes.data.summary
+      }
+
+      for (const item of evRes.data.items || []) {
+        const mapped = mapGoogleEventItem(account, calendarId, calSummary, item, false)
+        if (mapped) calEvents.push(mapped)
+      }
+
+      pageToken = evRes.data.nextPageToken || undefined
+      pageCount += 1
+      if (!pageToken) break
+    }
+
+    eventsByCalendar.set(calendarId, calEvents)
+    totalSynced += calEvents.length
   }
-  return { synced: freshEvents.length }
+
+  if (options?.mergeRange) {
+    for (const [calendarId, calEvents] of eventsByCalendar.entries()) {
+      db.replaceCalendarEventsInRange(account.id, calendarId, timeMinMs, timeMaxMs, () => {
+        for (const ev of calEvents) {
+          db.upsertCalendarEvent(ev)
+        }
+      })
+    }
+  } else {
+    db.deleteCalendarEventsBySource(account.id, 'google')
+    for (const calEvents of eventsByCalendar.values()) {
+      for (const ev of calEvents) {
+        db.upsertCalendarEvent(ev)
+      }
+    }
+  }
+
+  return { synced: totalSynced }
 }
 
 function formatLocalYmd(ms: number): string {
@@ -212,8 +305,8 @@ export async function createGoogleCalendarEvent(
 
   const res = await calendar.events.insert({
     calendarId,
-    // Google never emails guests about an event EveryBox creates
-    sendUpdates: 'none',
+    // Default to 'none' unless the caller explicitly requests 'all' guest notifications
+    sendUpdates: payload.sendUpdates === 'all' ? 'all' : 'none',
     requestBody: {
       summary: payload.title,
       description: payload.description,
@@ -277,8 +370,8 @@ export async function updateGoogleCalendarEvent(
   const res = await calendar.events.patch({
     calendarId,
     eventId: existing.remoteId,
-    // Google never emails guests unexpectedly when EveryBox updates an event
-    sendUpdates: 'none',
+    // Default to 'none' unless the caller explicitly requests 'all' guest notifications
+    sendUpdates: payload.sendUpdates === 'all' ? 'all' : 'none',
     requestBody: {
       summary: payload.title,
       description: payload.description ?? '',
@@ -323,14 +416,151 @@ export async function updateGoogleCalendarEvent(
   return { ok: true }
 }
 
+export async function findGoogleEventByICalUid(
+  account: Account,
+  auth: OAuth2Client,
+  iCalUid: string,
+  db: GlassmailDB,
+  calendarId = 'primary'
+): Promise<CalendarEvent | null> {
+  const cleanUid = iCalUid.trim()
+  if (!cleanUid) return null
+  const calendar = createCalendarClient(auth)
+  if (typeof calendar.events?.list !== 'function') return null
+
+  const res = await calendar.events.list({
+    calendarId,
+    iCalUID: cleanUid,
+    maxResults: 5
+  })
+  const calSummary = res.data.summary || account.name || account.email
+  for (const item of res.data.items || []) {
+    const mapped = mapGoogleEventItem(account, calendarId, calSummary, item, false)
+    if (mapped) {
+      db.upsertCalendarEvent(mapped)
+      return db.getCalendarEventById(mapped.id)
+    }
+  }
+  return null
+}
+
+export async function respondGoogleCalendarEvent(
+  account: Account,
+  auth: OAuth2Client,
+  existing: CalendarEvent,
+  response: CalendarRsvpStatus,
+  db: GlassmailDB
+): Promise<CalendarRsvpResult> {
+  const calendar = createCalendarClient(auth)
+  const calendarId = existing.calendarId || 'primary'
+  const selfEmail = account.email.trim().toLowerCase()
+
+  let remoteAttendees: calendar_v3.Schema$EventAttendee[] | null = null
+  if (typeof calendar.events?.get === 'function') {
+    try {
+      const current = await calendar.events.get({
+        calendarId,
+        eventId: existing.remoteId
+      })
+      if (Array.isArray(current.data.attendees)) {
+        remoteAttendees = current.data.attendees
+      }
+    } catch {
+      // Fall back to locally cached attendees if remote fetch is unavailable
+    }
+  }
+
+  const baseAttendees: calendar_v3.Schema$EventAttendee[] = remoteAttendees
+    ? remoteAttendees.map((a) => ({ ...a }))
+    : existing.attendees.map((a) => ({
+        email: a.email,
+        ...(a.name ? { displayName: a.name } : {}),
+        ...(a.status ? { responseStatus: a.status } : {}),
+        ...(a.organizer ? { organizer: true } : {}),
+        ...(a.optional ? { optional: true } : {})
+      }))
+
+  let matchedSelf = false
+  const updatedRemoteAttendees = baseAttendees.map((a) => {
+    const isSelf = Boolean(a.self) || (a.email || '').trim().toLowerCase() === selfEmail
+    if (isSelf) {
+      matchedSelf = true
+      return { ...a, responseStatus: response }
+    }
+    return a
+  })
+  if (!matchedSelf) {
+    updatedRemoteAttendees.push({
+      email: account.email,
+      ...(account.name ? { displayName: account.name } : {}),
+      responseStatus: response
+    })
+  }
+
+  const res = await calendar.events.patch({
+    calendarId,
+    eventId: existing.remoteId,
+    sendUpdates: 'all',
+    requestBody: {
+      attendees: updatedRemoteAttendees
+    }
+  })
+
+  const finalAttendees: CalendarEvent['attendees'] = Array.isArray(res.data?.attendees)
+    ? res.data.attendees.map((a) => ({
+        name: a.displayName || undefined,
+        email: a.email || '',
+        status: normalizeAttendeeStatus(a.responseStatus),
+        organizer: a.organizer ? true : undefined,
+        optional: a.optional ? true : undefined
+      }))
+    : updatedRemoteAttendees.map((a) => ({
+        name: a.displayName || undefined,
+        email: a.email || '',
+        status: normalizeAttendeeStatus(a.responseStatus),
+        organizer: a.organizer ? true : undefined,
+        optional: a.optional ? true : undefined
+      }))
+
+  db.upsertCalendarEvent({
+    id: existing.id,
+    accountId: account.id,
+    calendarId,
+    calendarName: existing.calendarName,
+    remoteId: existing.remoteId,
+    title: existing.title,
+    description: existing.description,
+    descriptionHtml: existing.descriptionHtml,
+    location: existing.location,
+    meetingUrl: existing.meetingUrl,
+    htmlLink: existing.htmlLink,
+    organizer: existing.organizer,
+    startAt: existing.startAt,
+    endAt: existing.endAt,
+    allDay: existing.allDay,
+    attendees: finalAttendees,
+    attachments: existing.attachments,
+    status: existing.status,
+    source: 'google',
+    readOnly: existing.readOnly
+  })
+
+  return { ok: true, eventId: existing.id }
+}
+
 export async function deleteGoogleCalendarEvent(
   auth: OAuth2Client,
   calendarId: string,
-  remoteId: string
+  remoteId: string,
+  sendUpdates: 'all' | 'none' = 'none'
 ): Promise<void> {
   const calendar = createCalendarClient(auth)
   try {
-    await calendar.events.delete({ calendarId, eventId: remoteId })
+    await calendar.events.delete({
+      calendarId,
+      eventId: remoteId,
+      ...(sendUpdates === 'all' ? { sendUpdates: 'all' } : {})
+    })
   } catch (err) {
     const e = err as { code?: number | string; status?: number; response?: { status?: number } }
     const status = Number(e?.response?.status ?? e?.status ?? e?.code)

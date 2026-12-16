@@ -1,22 +1,27 @@
 import React, { useMemo } from 'react'
 import {
   Calendar as CalendarIcon,
+  Check,
   Clock,
   Copy,
   ExternalLink,
   FileText,
+  HelpCircle,
   MapPin,
   Paperclip,
   UserCheck,
-  Users
+  Users,
+  X as XIcon
 } from 'lucide-react'
 import { AccountBadge } from '../AccountIcon'
 import {
   formatEventSchedule,
   getOrganizerInfo,
+  getUserRsvpInfo,
   parseRichDescription,
   type MergedCalendarEvent,
-  type RichTextSegment
+  type RichTextSegment,
+  type RsvpResponse
 } from './eventUtils'
 
 interface EventDetailContentProps {
@@ -24,6 +29,8 @@ interface EventDetailContentProps {
   variant: 'pane' | 'modal'
   onCopy: (text: string, message: string) => void
   onOpenExternal: (url: string) => void
+  onRsvp?: (item: MergedCalendarEvent, response: RsvpResponse) => Promise<void> | void
+  rsvpPending?: RsvpResponse | null
 }
 
 function renderSegments(
@@ -84,11 +91,14 @@ export const EventDetailContent: React.FC<EventDetailContentProps> = ({
   item,
   variant,
   onCopy,
-  onOpenExternal
+  onOpenExternal,
+  onRsvp,
+  rsvpPending = null
 }) => {
   const ev = item.primary
   const schedule = useMemo(() => formatEventSchedule(ev), [ev])
   const organizer = useMemo(() => getOrganizerInfo(ev), [ev])
+  const rsvpInfo = useMemo(() => getUserRsvpInfo(item), [item])
   const attachments = ev.attachments || []
 
   const descriptionSource = ev.descriptionHtml || ev.description || ''
@@ -348,6 +358,70 @@ export const EventDetailContent: React.FC<EventDetailContentProps> = ({
               </div>
             )}
           </div>
+
+          {rsvpInfo.isInvited && rsvpInfo.canRespond && onRsvp && (
+            <div
+              className="mb-2.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border px-2.5 py-2"
+              style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
+              role="group"
+              aria-label="Respond to invitation"
+            >
+              <span className="text-[11.5px] font-medium" style={{ color: 'var(--text-secondary)' }}>
+                Going?
+              </span>
+              <div className="flex items-center gap-1.5">
+                {(
+                  [
+                    {
+                      value: 'accepted' as RsvpResponse,
+                      label: 'Yes',
+                      icon: <Check size={12} />,
+                      activeColor: 'var(--success)',
+                      activeBg: 'color-mix(in srgb, var(--success) 16%, transparent)',
+                      activeBorder: 'color-mix(in srgb, var(--success) 45%, transparent)'
+                    },
+                    {
+                      value: 'tentative' as RsvpResponse,
+                      label: 'Maybe',
+                      icon: <HelpCircle size={12} />,
+                      activeColor: 'var(--accent-text)',
+                      activeBg: 'var(--accent-soft)',
+                      activeBorder: 'color-mix(in srgb, var(--accent) 45%, transparent)'
+                    },
+                    {
+                      value: 'declined' as RsvpResponse,
+                      label: 'No',
+                      icon: <XIcon size={12} />,
+                      activeColor: 'var(--danger)',
+                      activeBg: 'color-mix(in srgb, var(--danger) 15%, transparent)',
+                      activeBorder: 'color-mix(in srgb, var(--danger) 45%, transparent)'
+                    }
+                  ] as const
+                ).map((opt) => {
+                  const isActive = rsvpInfo.currentStatus === opt.value
+                  const isBusy = rsvpPending !== null
+                  return (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      disabled={isBusy}
+                      aria-pressed={isActive}
+                      onClick={() => void onRsvp(item, opt.value)}
+                      className="inline-flex items-center gap-1 rounded-md border px-2.5 py-1 text-[11.5px] font-semibold transition hover:bg-[var(--bg-hover)] disabled:opacity-55"
+                      style={{
+                        color: isActive ? opt.activeColor : 'var(--text-primary)',
+                        background: isActive ? opt.activeBg : 'var(--bg-main)',
+                        borderColor: isActive ? opt.activeBorder : 'var(--border-strong)'
+                      }}
+                    >
+                      {opt.icon}
+                      <span>{rsvpPending === opt.value ? 'Saving…' : opt.label}</span>
+                    </button>
+                  )
+                })}
+              </div>
+            </div>
+          )}
 
           {ev.attendees.length > 0 ? (
             <div className={`space-y-1.5 overflow-y-auto pr-0.5 ${isPane ? 'max-h-[180px]' : 'max-h-[280px]'}`}>
