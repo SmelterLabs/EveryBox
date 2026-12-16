@@ -1,6 +1,6 @@
 import { app, BrowserWindow, clipboard, dialog, ipcMain, nativeImage, Notification, powerMonitor, session, shell } from 'electron'
 import { basename, dirname, extname, join } from 'path'
-import { constants } from 'fs'
+import { constants, rmSync } from 'fs'
 import { copyFile, mkdir, readFile, realpath, rm, stat, writeFile } from 'fs/promises'
 import { randomUUID } from 'crypto'
 import { tmpdir } from 'os'
@@ -11,7 +11,18 @@ import { runMessagesRelayoutInWorker } from './db/messages-layout-runner'
 import { seedDemoDataIfEmpty } from './db/seed'
 import { GOOGLE_OAUTH_SECRET_KEY, SecretStore, getGoogleOAuthClientSecret } from './security/secrets'
 import { isAppRendererFile, isAppRendererUrl } from './security/navigation'
-import { newCredentialDestinations, newRemoteAiHosts, parseSendEmailPayload } from './security/ipc-input'
+import {
+  FileIconLruCache,
+  buildAutopilotRuleDeletePrompt,
+  buildCrossAccountMovePrompt,
+  buildVoiceProfileDeletePrompt,
+  newCloudAiProviders,
+  newCredentialDestinations,
+  newRemoteAiHosts,
+  normalizeSafeFileIconExtension,
+  parseSendEmailPayload,
+  widenedMcpVisibility
+} from './security/ipc-input'
 import { connectionFailureMessage, localAiDetectUrl, parseAutopilotRule } from './security/guards'
 import {
   buildCancelledInviteRemovePrompt,
@@ -194,6 +205,15 @@ const ALLOWED_FOLDER_ROLES = new Set<Folder['role']>([
   'junk',
   'custom'
 ])
+const ICON_PROBE_DIR = join(tmpdir(), 'everybox-icon-probe')
+
+function wipeIconProbeDirSync(): void {
+  try {
+    rmSync(ICON_PROBE_DIR, { recursive: true, force: true })
+  } catch {
+    // Best-effort cleanup on exit
+  }
+}
 // Main-process allowlist of canonical local file paths explicitly chosen via OS file dialogs
 const authorizedLocalAttachmentPaths = new Set<string>()
 
@@ -610,9 +630,13 @@ function registerIpc(): void {
     }
   })
   ipcMain.handle('settings:save', async (event, settings: AppSettings) => {
+    if (typeof settings !== 'object' || settings === null) {
+      throw new TypeError('Settings must be an object.')
+    }
+    const currentSettings = db.getSettings()
     // Email content is sent to the AI server named in settings. A new address that is not
     // on this computer needs a yes from the person, asked outside the page.
-    const remoteAiHosts = newRemoteAiHosts(db.getSettings().ai, settings.ai)
+    const remoteAiHosts = newRemoteAiHosts(currentSettings.ai, settings.ai)
     if (
       remoteAiHosts.length > 0 &&
       !(await confirmInMainProcess(event.sender, {
@@ -623,6 +647,33 @@ function registerIpc(): void {
       }))
     ) {
       return { ok: false, error: 'AI server change was not confirmed.' }
+    }
+    const cloudAiProviders = newCloudAiProviders(currentSettings.ai, settings.ai)
+    if (
+      cloudAiProviders.length > 0 &&
+      !(await confirmInMainProcess(event.sender, {
+        message: `Send email content to ${cloudAiProviders.join(' and ')}?`,
+        detail:
+          'EveryBox sends the text of your emails to the selected cloud AI provider for summaries, drafts, or background triage. Only continue if you chose this provider yourself.',
+        confirmLabel: 'Use cloud AI'
+      }))
+    ) {
+      return { ok: false, error: 'Cloud AI provider change was not confirmed.' }
+    }
+    const accountEmailsById = new Map(db.listAccounts().map((a) => [a.id, a.email]))
+    const mcpWidenings = widenedMcpVisibility(currentSettings.mcp, settings.mcp, accountEmailsById)
+    if (
+      mcpWidenings.length > 0 &&
+      !(await confirmInMainProcess(event.sender, {
+        message:
+          !currentSettings.mcp.enabled && settings.mcp.enabled
+            ? 'Allow local AI agents (MCP) to read your mail and calendar?'
+            : 'Widen what local AI agents (MCP) can read?',
+        detail: `This updates EveryBox's local MCP privacy rules (${mcpWidenings.join('; ')}). Local MCP tools on this computer will be able to read the newly exposed mail and calendar data. Only continue if you made this change yourself.`,
+        confirmLabel: 'Allow access'
+      }))
+    ) {
+      return { ok: false, error: 'MCP visibility change was not confirmed.' }
     }
     const incomingSecret = settings.googleOAuthClientSecret?.trim()
     if (incomingSecret) {
@@ -1123,7 +1174,7 @@ function registerIpc(): void {
 
   ipcMain.handle(
     'mail:move-to-account',
-    async (_, threadIds: string[], targetAccountId: string, folderRole: Folder['role'], folderName?: string) => {
+    async (event, threadIds: string[], targetAccountId: string, folderRole: Folder['role'], folderName?: string) => {
       if (!Array.isArray(threadIds) || threadIds.length === 0) {
         return { ok: false, movedThreads: 0, movedMessages: 0, error: 'No threads selected.' }
       }
@@ -1134,8 +1185,37 @@ function registerIpc(): void {
         return { ok: false, movedThreads: 0, movedMessages: 0, error: 'Invalid destination folder role.' }
       }
       const cleanIds = threadIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+      if (cleanIds.length === 0) {
+        return { ok: false, movedThreads: 0, movedMessages: 0, error: 'No threads selected.' }
+      }
+      const cleanTargetId = targetAccountId.trim()
       const cleanFolderName = typeof folderName === 'string' ? folderName.trim() || undefined : undefined
-      return syncManager.moveThreadsToAccount(cleanIds, targetAccountId.trim(), folderRole, cleanFolderName)
+      const targetAccount = db.getAccount(cleanTargetId)
+      if (targetAccount && targetAccount.isEnabled && targetAccount.provider !== 'outlook-local') {
+        const crossDetails = cleanIds
+          .map((id) => db.getThreadDetail(id, { includeDuplicates: false }))
+          .filter((d): d is NonNullable<typeof d> =>
+            Boolean(d && d.messages.length > 0 && d.accountId !== targetAccount.id)
+          )
+        const sourceEmails = crossDetails.map((d) => db.getAccount(d.accountId)?.email || d.accountEmail)
+        const prompt = buildCrossAccountMovePrompt({
+          sourceEmails,
+          targetAccount,
+          targetFolderRole: folderRole,
+          targetFolderName: cleanFolderName,
+          threadCount: crossDetails.length,
+          firstSubject: crossDetails[0]?.subject
+        })
+        if (prompt && !(await confirmInMainProcess(event.sender, prompt))) {
+          return {
+            ok: false,
+            movedThreads: 0,
+            movedMessages: 0,
+            error: 'Moving mail to another account was not confirmed.'
+          }
+        }
+      }
+      return syncManager.moveThreadsToAccount(cleanIds, cleanTargetId, folderRole, cleanFolderName)
     }
   )
 
@@ -2318,7 +2398,13 @@ function registerIpc(): void {
     broadcastDataUpdated(['habits'])
     return { ok: true }
   })
-  ipcMain.handle('autopilot:delete-rule', (_, id: string) => {
+  ipcMain.handle('autopilot:delete-rule', async (event, id: string) => {
+    if (typeof id !== 'string' || !id.trim()) return { ok: false, error: 'Invalid rule ID.' }
+    const rule = db.listAutopilotRules().find((r) => r.id === id)
+    if (!rule) return { ok: false, error: 'Autopilot rule not found.' }
+    if (!(await confirmInMainProcess(event.sender, buildAutopilotRuleDeletePrompt(rule)))) {
+      return { ok: false, error: 'Deleting the Autopilot rule was not confirmed.' }
+    }
     db.deleteAutopilotRule(id)
     broadcastDataUpdated(['habits'])
     return { ok: true }
@@ -2398,7 +2484,13 @@ function registerIpc(): void {
     broadcastDataUpdated(['settings'])
     return { ok: true }
   })
-  ipcMain.handle('voices:delete', (_, id: string) => {
+  ipcMain.handle('voices:delete', async (event, id: string) => {
+    if (typeof id !== 'string' || !id.trim()) return { ok: false, error: 'Invalid voice profile ID.' }
+    const profile = db.listVoiceProfiles().find((v) => v.id === id)
+    if (!profile) return { ok: false, error: 'Voice profile not found.' }
+    if (!(await confirmInMainProcess(event.sender, buildVoiceProfileDeletePrompt(profile)))) {
+      return { ok: false, error: 'Deleting the voice profile was not confirmed.' }
+    }
     db.deleteVoiceProfile(id)
     broadcastDataUpdated(['settings'])
     return { ok: true }
@@ -2418,13 +2510,12 @@ function registerIpc(): void {
     return { ok: true }
   })
   ipcMain.handle('util:open-external', (_, url: string) => safeOpenExternal(url))
-  const fileIconCache = new Map<string, string | null>()
-  const ICON_PROBE_DIR = join(tmpdir(), 'everybox-icon-probe')
+  const fileIconCache = new FileIconLruCache()
   ipcMain.handle('util:file-icon', async (_, rawExt: string): Promise<string | null> => {
-    if (typeof rawExt !== 'string') return null
-    const ext = rawExt.trim().toLowerCase()
-    if (!/^\.[a-z0-9]{1,12}$/.test(ext)) return null
-    if (fileIconCache.has(ext)) return fileIconCache.get(ext) ?? null
+    const ext = normalizeSafeFileIconExtension(rawExt)
+    if (!ext) return null
+    const cached = fileIconCache.get(ext)
+    if (cached !== undefined) return cached
     try {
       await mkdir(ICON_PROBE_DIR, { recursive: true })
       const probePath = join(ICON_PROBE_DIR, `probe${ext}`)
@@ -2475,6 +2566,7 @@ function registerIpc(): void {
             companionBridge?.stop()
             triageWorker?.stop()
             syncManager?.stop()
+            wipeIconProbeDirSync()
             app.releaseSingleInstanceLock()
             app.relaunch()
             app.exit(0)
@@ -2485,6 +2577,7 @@ function registerIpc(): void {
             companionBridge?.stop()
             triageWorker?.stop()
             syncManager?.stop()
+            wipeIconProbeDirSync()
             app.quit()
           }, 350)
         }
@@ -2529,6 +2622,7 @@ const gotSingleInstanceLock = app.requestSingleInstanceLock()
 if (!gotSingleInstanceLock) {
   app.quit()
 } else {
+  wipeIconProbeDirSync()
   app.on('second-instance', () => {
     if (mainWindow && !mainWindow.isDestroyed()) {
       if (mainWindow.isMinimized()) mainWindow.restore()
@@ -2554,13 +2648,17 @@ if (!gotSingleInstanceLock) {
     })
   })
 
+  app.on('will-quit', () => {
+    wipeIconProbeDirSync()
+  })
+
   app.whenReady().then(async () => {
+  wipeIconProbeDirSync()
   // Only clean session attachment cache and orphaned helper temp dirs in the primary instance
   // (never in a second-instance launch that exits immediately). Use a 1-hour minAgeMs on helper
   // temp dirs so live AI CLI / vision / Outlook scripts from concurrent work are never touched.
   void rm(ATTACHMENT_CACHE_DIR, { recursive: true, force: true }).catch(() => undefined)
   void sweepOrphanedTempDirs(undefined, { minAgeMs: 60 * 60_000 }).catch(() => undefined)
-
   // Deny browser permissions (camera, mic, geolocation, USB, etc.) by default
   session.defaultSession.setPermissionRequestHandler((_, _permission, callback) => callback(false))
   session.defaultSession.setPermissionCheckHandler(() => false)
@@ -2726,5 +2824,6 @@ app.on('window-all-closed', () => {
   companionBridge?.stop()
   triageWorker?.stop()
   syncManager?.stop()
+  if (gotSingleInstanceLock) wipeIconProbeDirSync()
   if (process.platform !== 'darwin') app.quit()
 })

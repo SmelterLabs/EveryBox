@@ -28,7 +28,7 @@ export type SettingsTabId =
   | 'mcp'
   | 'updates'
 
-export type UpdateAndSaveFn = (next: AppSettings) => Promise<void>
+export type UpdateAndSaveFn = (next: AppSettings) => Promise<boolean>
 export type ShowToastFn = (message: string, undo?: () => Promise<void>, durationMs?: number) => void
 
 export function formatModelLabel(m: DiscoveredModel): string {

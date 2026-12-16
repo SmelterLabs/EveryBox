@@ -18,7 +18,6 @@ interface AccountsTabProps {
   accounts: Account[]
   initialSection?: 'gmail' | 'imap' | 'outlook' | null
   settingsOpen: boolean
-  saveSettings: (next: AppSettings) => Promise<void>
   updateAndSave: UpdateAndSaveFn
   refreshAll: () => Promise<void>
   showToast: ShowToastFn
@@ -39,7 +38,6 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({
   accounts,
   initialSection,
   settingsOpen,
-  saveSettings,
   updateAndSave,
   refreshAll,
   showToast
@@ -225,7 +223,8 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({
       return
     }
     setGmailSetupHint(null)
-    await saveSettings(draft)
+    const saved = await updateAndSave(draft)
+    if (!saved) return
     setConnectingGmail(true)
     try {
       const res = await window.glassmail.connectGmail()
@@ -871,7 +870,7 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({
                   placeholder="Enter Client ID"
                   value={draft.googleOAuthClientId || ''}
                   onChange={(e) => setDraft({ ...draft, googleOAuthClientId: e.target.value })}
-                  onBlur={() => void saveSettings(draft)}
+                  onBlur={() => void updateAndSave(draft)}
                   className="rounded-lg border bg-transparent px-3 py-2 text-[12.5px] outline-none placeholder:text-[var(--text-muted)]"
                   style={{ borderColor: 'var(--border-strong)' }}
                 />
@@ -889,7 +888,7 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({
                   }
                   value={draft.googleOAuthClientSecret || ''}
                   onChange={(e) => setDraft({ ...draft, googleOAuthClientSecret: e.target.value })}
-                  onBlur={() => void saveSettings(draft)}
+                  onBlur={() => void updateAndSave(draft)}
                   className="rounded-lg border bg-transparent px-3 py-2 text-[12.5px] outline-none placeholder:text-[var(--text-muted)]"
                   style={{ borderColor: 'var(--border-strong)' }}
                 />

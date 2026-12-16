@@ -9,7 +9,12 @@ import {
   resolveDarkModePalette,
   rgbToCss
 } from '../utils/emailDarkMode'
-import { linkifyElement } from '../utils/linkify'
+import {
+  formatLinkPreviewTitle,
+  hasUrlUserInfo,
+  linkifyElement,
+  normalizeAnchorHttpHref
+} from '../utils/linkify'
 import { collapseQuotedReplies } from '../utils/quoteCollapse'
 import { sanitizeEmailHtml } from '../utils/sanitizeHtml'
 
@@ -95,14 +100,27 @@ export const EmailHtmlBody: React.FC<{
   // vouched for it at sync, and never in Junk or Trash. Classic Outlook cannot hand that header
   // over, so its accounts keep the address match outside those folders.
   const unsafeFolder = message?.folderRole === 'junk' || message?.folderRole === 'trash'
-  const senderVouched =
-    !!message?.senderVerified || accounts.find((a) => a.id === message?.accountId)?.provider === 'outlook-local'
+  const isOutlookLocal = accounts.find((a) => a.id === message?.accountId)?.provider === 'outlook-local'
+  const senderVouched = !!message?.senderVerified || isOutlookLocal
+  const autoLoadedForOutlookTrusted =
+    !!settings?.privacy.blockRemoteImages &&
+    loadedHtml !== html &&
+    senderTrusted &&
+    isOutlookLocal &&
+    !message?.senderVerified &&
+    !unsafeFolder
   const blockRemote =
     !!settings?.privacy.blockRemoteImages && loadedHtml !== html && !(senderTrusted && senderVouched && !unsafeFolder)
   const { html: sanitizedHtml, remoteBlocked, bodyAttrs } = useMemo(
     () => sanitizeEmailHtml(html, { blockRemote }),
     [html, blockRemote]
   )
+  const outlookAutoLoadedRemote = useMemo(
+    () => (autoLoadedForOutlookTrusted ? sanitizeEmailHtml(html, { blockRemote: true }).remoteBlocked : false),
+    [html, autoLoadedForOutlookTrusted]
+  )
+  const showOutlookVerificationNote =
+    isOutlookLocal && !unsafeFolder && ((remoteBlocked && !!senderAddress) || outlookAutoLoadedRemote)
   const isDesignedEmail = useMemo(
     () => detectDesignedMarketingEmailHtml(sanitizedHtml, bodyAttrs),
     [sanitizedHtml, bodyAttrs]
@@ -217,6 +235,19 @@ export const EmailHtmlBody: React.FC<{
     if (emailRoot) {
       applyBodyAttrsToRoot(emailRoot, bodyAttrs)
       linkifyElement(emailRoot)
+      for (const el of Array.from(emailRoot.querySelectorAll('[href]'))) {
+        const rawHref = (el.getAttribute('href') || '').replace(/[\t\n\r]+/g, '').trim()
+        if (!rawHref) continue
+        if (/^https?:\/\//i.test(rawHref) || /^www\./i.test(rawHref)) {
+          const previewTitle = formatLinkPreviewTitle(rawHref)
+          if (previewTitle) {
+            el.setAttribute('title', previewTitle)
+          }
+          if (hasUrlUserInfo(rawHref)) {
+            el.setAttribute('data-deceptive-userinfo', 'true')
+          }
+        }
+      }
       if (palette) {
         normalizeEmailDarkMode(emailRoot, palette)
       }
@@ -231,11 +262,15 @@ export const EmailHtmlBody: React.FC<{
       e.preventDefault()
       // auxclick also fires for the right button; only a middle click opens the link
       if (e.type === 'auxclick' && (e as MouseEvent).button !== 1) return
-      const rawHref = (link.getAttribute('href') || '').trim()
-      if (/^https?:\/\//i.test(link.href) || /^mailto:/i.test(link.href)) {
+      const rawHref = (link.getAttribute('href') || '').replace(/[\t\n\r]+/g, '').trim()
+      if (/^mailto:/i.test(link.href)) {
         void window.glassmail.openExternal(link.href)
-      } else if (/^www\./i.test(rawHref)) {
-        void window.glassmail.openExternal(`https://${rawHref}`)
+      } else if (/^https?:\/\//i.test(link.href) || /^www\./i.test(rawHref)) {
+        const candidate = /^https?:\/\//i.test(rawHref) || /^www\./i.test(rawHref) ? rawHref : link.href
+        const safeHref = normalizeAnchorHttpHref(candidate)
+        if (safeHref) {
+          void window.glassmail.openExternal(safeHref)
+        }
       }
     }
     const onContextMenu = (e: Event) => {
@@ -300,7 +335,9 @@ export const EmailHtmlBody: React.FC<{
                       ...settings,
                       privacy: {
                         ...settings.privacy,
-                        trustedImageSenders: [...settings.privacy.trustedImageSenders, senderAddress]
+                        trustedImageSenders: Array.from(
+                          new Set([...settings.privacy.trustedImageSenders, senderAddress])
+                        )
                       }
                     })
                   }}
@@ -330,6 +367,22 @@ export const EmailHtmlBody: React.FC<{
               <span>{forceLightCanvas ? 'Dark background' : 'Light background'}</span>
             </button>
           )}
+        </div>
+      )}
+      {showOutlookVerificationNote && (
+        <div
+          role="note"
+          data-testid="email-outlook-privacy-note"
+          className="mb-3 rounded-xl border px-3 py-1.5 text-[11.5px] leading-snug"
+          style={{
+            background: 'var(--bg-elevated)',
+            borderColor: 'var(--border-subtle)',
+            color: 'var(--text-muted)'
+          }}
+        >
+          Classic Outlook COM cannot expose <code className="font-mono text-[11px]">Authentication-Results</code> sender
+          verification, so trusted-sender auto-load relies on the <code className="font-mono text-[11px]">From:</code>{' '}
+          address.
         </div>
       )}
       {/* This box is the containing block and clip for everything in the email, so no email

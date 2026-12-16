@@ -4,7 +4,7 @@ import { join } from 'path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { GlassmailDB } from '../src/main/db/database'
 import { seedDemoDataIfEmpty } from '../src/main/db/seed'
-import { handleToolCall } from '../src/main/mcp/tools'
+import { handleToolCall, matchesHiddenSenderPattern } from '../src/main/mcp/tools'
 import type { Message } from '../src/shared/types'
 
 type Listed = { threads: { thread_id: string; from: string }[] }
@@ -166,5 +166,152 @@ describe('local agent (MCP) privacy', () => {
     expect(listedIds('')).not.toContain(threadId)
     expect(listedIds('Review')).not.toContain(threadId)
     expect(JSON.stringify(handleToolCall(db, 'overview', { days: 30 }))).not.toContain(threadId)
+    expect(handleToolCall(db, 'read_thread', { thread_id: threadId })).toEqual({
+      error: 'Thread not found or hidden.'
+    })
+  })
+
+  it('blocks read_thread and listings when a hidden sender appears in to, cc, or bcc', () => {
+    shareWithAgents({ hiddenSenders: ['counsel@legal.example'] })
+    const toThread = addMessage('hidden-to', {
+      id: 'to-1',
+      subject: 'Confidential advice To',
+      to: [{ name: 'Counsel', email: 'counsel@legal.example' }]
+    })
+    const ccThread = addMessage('hidden-cc', {
+      id: 'cc-1',
+      subject: 'Confidential advice Cc',
+      cc: [{ name: 'Counsel', email: 'counsel@legal.example' }]
+    })
+    const bccThread = addMessage('hidden-bcc', {
+      id: 'bcc-1',
+      subject: 'Confidential advice Bcc',
+      bcc: [{ name: 'Counsel', email: 'counsel@legal.example' }]
+    })
+
+    for (const tid of [toThread, ccThread, bccThread]) {
+      expect(listedIds('')).not.toContain(tid)
+      expect(handleToolCall(db, 'read_thread', { thread_id: tid })).toEqual({
+        error: 'Thread not found or hidden.'
+      })
+    }
+  })
+
+  it('matches @domain, bare domain, and subdomains for hiddenSenders without matching lookalikes', () => {
+    expect(matchesHiddenSenderPattern('alerts@mail.company.com', '@company.com')).toBe(true)
+    expect(matchesHiddenSenderPattern('alerts@mail.company.com', 'company.com')).toBe(true)
+    expect(matchesHiddenSenderPattern('ops@sub.mail.company.com', 'COMPANY.COM')).toBe(true)
+    expect(matchesHiddenSenderPattern('ceo@company.com', 'company.com')).toBe(true)
+    expect(matchesHiddenSenderPattern('ceo@notcompany.com', '@company.com')).toBe(false)
+    expect(matchesHiddenSenderPattern('ceo@notcompany.com', 'company.com')).toBe(false)
+    expect(matchesHiddenSenderPattern('ceo@company.com.evil.example', 'company.com')).toBe(false)
+
+    const subdomainThread = addMessage('subdomain-thread', {
+      id: 'sub-1',
+      subject: 'Payroll alert',
+      from: { name: 'Payroll Alerts', email: 'alerts@mail.company.com' }
+    })
+
+    shareWithAgents({ hiddenSenders: ['company.com'] })
+    expect(listedIds('')).not.toContain(subdomainThread)
+    expect(handleToolCall(db, 'read_thread', { thread_id: subdomainThread })).toEqual({
+      error: 'Thread not found or hidden.'
+    })
+
+    shareWithAgents({ hiddenSenders: ['@company.com'] })
+    expect(listedIds('')).not.toContain(subdomainThread)
+    expect(handleToolCall(db, 'read_thread', { thread_id: subdomainThread })).toEqual({
+      error: 'Thread not found or hidden.'
+    })
+  })
+
+  it('filters hidden folders and hidden senders out of get_context and overview mailbox counts', () => {
+    const visibleAccountIds = db
+      .listAccounts()
+      .filter((a) => a.isEnabled)
+      .map((a) => a.id)
+
+    shareWithAgents({ hiddenFolders: [], hiddenSenders: [] })
+    const baselineContext = handleToolCall(db, 'get_context', {}) as {
+      accounts: { id: string; unread: number }[]
+      counts: Record<string, number>
+    }
+    expect(baselineContext.counts).toEqual(db.getMailboxCounts(visibleAccountIds))
+
+    // Add unread inbox, trash, draft, and scheduled messages involving a hidden domain and hidden folders
+    addMessage('secret-inbox', {
+      id: 'sec-in-1',
+      subject: 'Private board memo',
+      from: { name: 'Alerts', email: 'alerts@mail.secretcorp.example' },
+      isRead: false,
+      isStarred: true,
+      category: 'people',
+      folderRole: 'inbox',
+      folderName: 'Inbox'
+    })
+    addMessage('secret-bcc-inbox', {
+      id: 'sec-bcc-1',
+      subject: 'Bcc board memo',
+      bcc: [{ name: 'Board', email: 'exec@secretcorp.example' }],
+      isRead: false,
+      category: 'people',
+      folderRole: 'inbox',
+      folderName: 'Inbox'
+    })
+    addMessage('hidden-trash-item', {
+      id: 'trash-1',
+      subject: 'Trashed item',
+      isRead: false,
+      folderRole: 'trash',
+      folderName: 'Trash'
+    })
+    addMessage('hidden-draft-item', {
+      id: 'draft-1',
+      subject: 'Private draft',
+      isDraft: true,
+      isRead: true,
+      folderRole: 'drafts',
+      folderName: 'Drafts'
+    })
+    db.insertScheduledEmail({
+      id: 'sched-secret',
+      accountId: visibleAccountIds[0],
+      to: ['alerts@mail.secretcorp.example'],
+      cc: [],
+      bcc: [],
+      subject: 'Scheduled private note',
+      bodyHtml: '<p>Secret</p>',
+      bodyText: 'Secret',
+      sendAt: Date.now() + 3600_000,
+      status: 'pending'
+    })
+
+    // With secretcorp.example and trash/drafts hidden, counts must match baseline (zero leakage!)
+    shareWithAgents({
+      hiddenFolders: ['trash', 'drafts'],
+      hiddenSenders: ['secretcorp.example']
+    })
+
+    const filteredContext = handleToolCall(db, 'get_context', {}) as {
+      accounts: { id: string; unread: number }[]
+      counts: Record<string, number>
+    }
+    const filteredOverview = handleToolCall(db, 'overview', { days: 7 }) as {
+      counts: Record<string, number>
+    }
+
+    expect(filteredContext.counts.inbox).toBe(baselineContext.counts.inbox)
+    expect(filteredContext.counts.inboxTotal).toBe(baselineContext.counts.inboxTotal)
+    expect(filteredContext.counts.people).toBe(baselineContext.counts.people)
+    expect(filteredContext.counts.starred).toBe(baselineContext.counts.starred)
+    expect(filteredContext.counts.starredUnread).toBe(baselineContext.counts.starredUnread)
+    expect(filteredContext.counts.scheduled).toBe(baselineContext.counts.scheduled)
+    expect(filteredContext.counts.trash).toBe(0)
+    expect(filteredContext.counts.trashUnread).toBe(0)
+    expect(filteredContext.counts.drafts).toBe(0)
+    expect(filteredOverview.counts).toEqual(filteredContext.counts)
+    expect(filteredContext.accounts.map((a) => a.unread)).toEqual(
+      baselineContext.accounts.map((a) => a.unread)
+    )
   })
 })

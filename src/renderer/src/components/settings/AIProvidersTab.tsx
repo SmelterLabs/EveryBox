@@ -24,7 +24,6 @@ interface AIProvidersTabProps {
     ollamaUrl?: string
     lmStudioUrl?: string
   }) => Promise<void>
-  saveSettings: (next: AppSettings) => Promise<void>
   updateAndSave: UpdateAndSaveFn
   showToast: ShowToastFn
 }
@@ -76,7 +75,6 @@ export const AIProvidersTab: React.FC<AIProvidersTabProps> = ({
   localAI,
   scanningAI,
   runLocalAIDetection,
-  saveSettings,
   updateAndSave,
   showToast
 }) => {
@@ -787,10 +785,12 @@ export const AIProvidersTab: React.FC<AIProvidersTabProps> = ({
                     value={draft.ai.ollamaUrl}
                     onChange={(e) => setDraft({ ...draft, ai: { ...draft.ai, ollamaUrl: e.target.value } })}
                     onBlur={() => {
-                      void saveSettings(draft)
-                      void runLocalAIDetection({
-                        ollamaUrl: draft.ai.ollamaUrl,
-                        lmStudioUrl: draft.ai.lmStudioUrl
+                      void updateAndSave(draft).then((saved) => {
+                        if (!saved) return
+                        void runLocalAIDetection({
+                          ollamaUrl: draft.ai.ollamaUrl,
+                          lmStudioUrl: draft.ai.lmStudioUrl
+                        })
                       })
                     }}
                     className="w-full rounded-lg border bg-transparent px-3 py-1.5 text-[12.5px] outline-none"
@@ -805,10 +805,12 @@ export const AIProvidersTab: React.FC<AIProvidersTabProps> = ({
                     value={draft.ai.lmStudioUrl}
                     onChange={(e) => setDraft({ ...draft, ai: { ...draft.ai, lmStudioUrl: e.target.value } })}
                     onBlur={() => {
-                      void saveSettings(draft)
-                      void runLocalAIDetection({
-                        ollamaUrl: draft.ai.ollamaUrl,
-                        lmStudioUrl: draft.ai.lmStudioUrl
+                      void updateAndSave(draft).then((saved) => {
+                        if (!saved) return
+                        void runLocalAIDetection({
+                          ollamaUrl: draft.ai.ollamaUrl,
+                          lmStudioUrl: draft.ai.lmStudioUrl
+                        })
                       })
                     }}
                     className="w-full rounded-lg border bg-transparent px-3 py-1.5 text-[12.5px] outline-none"
