@@ -393,9 +393,58 @@ export interface ScheduledEmail {
   bodyHtml: string
   bodyText: string
   replyToThreadId?: string
+  replyToMessageId?: string
+  attachments?: ComposerAttachment[]
   sendAt: number
   status: 'pending' | 'sent' | 'cancelled' | 'failed'
+  attempts?: number
+  nextRetryAt?: number
   error?: string
+}
+
+export type RemoteMutationAction =
+  | 'archive'
+  | 'trash'
+  | 'read'
+  | 'unread'
+  | 'star'
+  | 'unstar'
+  | 'move'
+  | 'delete'
+
+export type RemoteMutationErrorKind = 'transient' | 'rate_limit' | 'auth' | 'not_found' | 'permanent'
+
+export type RemoteMutationStatus = 'pending' | 'executing' | 'failed'
+
+export interface RemoteMutationOutboxItem {
+  id: string
+  accountId: string
+  threadId: string
+  action: RemoteMutationAction
+  targetRole?: Folder['role']
+  targetFolderName?: string
+  snapshotJson?: string
+  status: RemoteMutationStatus
+  attempts: number
+  nextRetryAt: number
+  lastError?: string
+  errorKind?: RemoteMutationErrorKind
+  createdAt: number
+  updatedAt: number
+}
+
+export interface ComposerAutosave {
+  draftKey: string
+  accountId: string
+  to: string[]
+  cc: string[]
+  bcc: string[]
+  subject: string
+  bodyHtml: string
+  bodyText: string
+  attachments: ComposerAttachment[]
+  quotedMessageJson?: string
+  updatedAt: number
 }
 
 export interface Snippet {

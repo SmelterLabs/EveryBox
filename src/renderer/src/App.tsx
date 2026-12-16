@@ -60,6 +60,7 @@ export const App: React.FC = () => {
     confirmDialog,
     composer,
     toast,
+    failedRemoteMutations,
     activeHabitToast,
     setSidebarVisible,
     setAssistantOpen,
@@ -88,6 +89,8 @@ export const App: React.FC = () => {
     clearCheckedThreads,
     clearToast,
     performUndo,
+    retryFailedRemoteMutation,
+    dismissFailedRemoteMutation,
     refreshHabits,
     acceptHabitSuggestion,
     dismissHabitSuggestion,
@@ -223,10 +226,15 @@ export const App: React.FC = () => {
     const unsubUpdateStatus = window.glassmail.onUpdateStatus?.((status) => {
       useAppStore.getState().setUpdateStatus(status)
     })
+    const onOnline = () => {
+      void window.glassmail.notifyNetworkOnline?.()
+    }
+    window.addEventListener('online', onOnline)
     const updateTimer = window.setTimeout(() => {
       void useAppStore.getState().checkForUpdates({ silent: true, force: false })
     }, 10_000)
     return () => {
+      window.removeEventListener('online', onOnline)
       window.clearTimeout(updateTimer)
       unsubData()
       unsubFocus()
@@ -545,12 +553,57 @@ export const App: React.FC = () => {
                   style={{ animationDuration: `${toast.durationMs}ms` }}
                 />
               </svg>
-              <span className="relative z-10">Undo</span>
-              <span className="relative z-10 text-[10.5px] font-medium opacity-70">
-                {undoShortcutLabel}
-              </span>
+              <span className="relative z-10">{toast.actionLabel || 'Undo'}</span>
+              {!toast.actionLabel && (
+                <span className="relative z-10 text-[10.5px] font-medium opacity-70">
+                  {undoShortcutLabel}
+                </span>
+              )}
             </button>
           )}
+        </div>
+      )}
+
+      {/* Persistent Remote Mutation Failure Banner (visible across all shells) */}
+      {failedRemoteMutations.length > 0 && (
+        <div
+          role="alert"
+          className="fixed bottom-4 left-4 z-50 flex max-w-[520px] items-center gap-3 rounded-xl border px-3.5 py-2.5 text-[12.5px] shadow-xl backdrop-blur-md"
+          style={{
+            background: 'color-mix(in srgb, var(--bg-elevated) 96%, transparent)',
+            borderColor: 'color-mix(in srgb, var(--danger) 55%, var(--border-strong))'
+          }}
+        >
+          <div className="min-w-0 flex-1">
+            <div className="font-semibold" style={{ color: 'var(--danger)' }}>
+              {failedRemoteMutations.length === 1
+                ? `1 mail action failed to sync (${failedRemoteMutations[0].action})`
+                : `${failedRemoteMutations.length} mail actions failed to sync`}
+            </div>
+            {failedRemoteMutations[0]?.lastError && (
+              <div className="mt-0.5 truncate text-[11.5px]" style={{ color: 'var(--text-secondary)' }}>
+                {failedRemoteMutations[0].lastError}
+              </div>
+            )}
+          </div>
+          <div className="flex shrink-0 items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => void retryFailedRemoteMutation()}
+              className="rounded-lg px-2.5 py-1 text-[11.5px] font-semibold transition hover:opacity-90"
+              style={{ background: 'var(--accent-btn)', color: '#fff' }}
+            >
+              Retry
+            </button>
+            <button
+              type="button"
+              onClick={() => void dismissFailedRemoteMutation()}
+              className="rounded-lg px-2 py-1 text-[11.5px] font-medium transition hover:bg-[var(--bg-hover)]"
+              style={{ color: 'var(--text-secondary)' }}
+            >
+              Dismiss
+            </button>
+          </div>
         </div>
       )}
 
