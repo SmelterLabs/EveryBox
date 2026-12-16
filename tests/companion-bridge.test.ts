@@ -322,31 +322,32 @@ describe('reachable address classification', () => {
 })
 
 describe('hardening: clock skew, /sync scaling, durable /mutate, per-device revoke & bind errors', () => {
-  it('allows COMPANION_CLOCK_SLACK_MS grace on pre-restart timestamps and returns a sealed retryable 503 beyond grace', async () => {
+  it('accepts fresh requests within COMPANION_CLOCK_SLACK_MS of a restart and rejects timestamps beyond slack with 401', async () => {
     const device = await pair()
-    const startedAt = (bridge as unknown as { startedAt: number }).startedAt
+    const now = Date.now()
 
-    // Phone clock 60s behind desktop at restart: accepted within COMPANION_CLOCK_SLACK_MS grace
-    const withinGrace = sealCompanionRequest(device.secret, device.deviceId, '/accounts', {}, startedAt - 60_000, random)
+    // Phone clock 60s behind desktop at restart: accepted within COMPANION_CLOCK_SLACK_MS
+    const withinGrace = sealCompanionRequest(device.secret, device.deviceId, '/accounts', {}, now - 60_000, random)
     const graceRes = await post(withinGrace)
     const graceReply = openCompanionReply(device.secret, withinGrace.n, graceRes.json)
     expect(graceReply?.status).toBe(200)
     expect(graceReply?.body.ok).toBe(true)
 
-    // Request predating restart beyond COMPANION_CLOCK_SLACK_MS (simulated via bridge startedAt ahead of clock):
-    // must return a SEALED retryable 503 error, never an unsealed 401 "not paired"
-    ;(bridge as unknown as { startedAt: number }).startedAt = Date.now() + COMPANION_CLOCK_SLACK_MS + 60_000
-    const preRestart = sealCompanionRequest(device.secret, device.deviceId, '/accounts', {}, Date.now(), random)
-    const restartRes = await post(preRestart)
-    expect(restartRes.status).toBe(200)
-    const restartReply = openCompanionReply(device.secret, preRestart.n, restartRes.json)
-    expect(restartReply).not.toBeNull()
-    expect(restartReply?.status).toBe(503)
-    expect(restartReply?.body).toMatchObject({
-      ok: false,
-      code: 'bridge_restarted',
-      retryable: true
-    })
+    // Replaying the exact same request is rejected with 401
+    const replayRes = await post(withinGrace)
+    expect(replayRes.status).toBe(401)
+
+    // Request outside COMPANION_CLOCK_SLACK_MS is rejected by openCompanionRequest with 401
+    const tooOld = sealCompanionRequest(
+      device.secret,
+      device.deviceId,
+      '/accounts',
+      {},
+      now - COMPANION_CLOCK_SLACK_MS - 60_000,
+      random
+    )
+    const oldRes = await post(tooOld)
+    expect(oldRes.status).toBe(401)
   })
 
   it('scales knownMessageIds past 1,000, supports knownMessageHashes, and yields to the event loop during /sync', async () => {

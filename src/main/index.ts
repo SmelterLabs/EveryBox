@@ -174,10 +174,6 @@ const ALLOWED_FOLDER_ROLES = new Set<Folder['role']>([
   'junk',
   'custom'
 ])
-// Cached attachments last only for the session that fetched them. A file still open in another
-// program cannot be removed now and goes at a later start. Also sweep any orphaned helper temp dirs.
-void rm(ATTACHMENT_CACHE_DIR, { recursive: true, force: true }).catch(() => undefined)
-void sweepOrphanedTempDirs().catch(() => undefined)
 // Main-process allowlist of canonical local file paths explicitly chosen via OS file dialogs
 const authorizedLocalAttachmentPaths = new Set<string>()
 
@@ -2243,6 +2239,12 @@ if (!gotSingleInstanceLock) {
   })
 
   app.whenReady().then(async () => {
+  // Only clean session attachment cache and orphaned helper temp dirs in the primary instance
+  // (never in a second-instance launch that exits immediately). Use a 1-hour minAgeMs on helper
+  // temp dirs so live AI CLI / vision / Outlook scripts from concurrent work are never touched.
+  void rm(ATTACHMENT_CACHE_DIR, { recursive: true, force: true }).catch(() => undefined)
+  void sweepOrphanedTempDirs(undefined, { minAgeMs: 60 * 60_000 }).catch(() => undefined)
+
   // Deny browser permissions (camera, mic, geolocation, USB, etc.) by default
   session.defaultSession.setPermissionRequestHandler((_, _permission, callback) => callback(false))
   session.defaultSession.setPermissionCheckHandler(() => false)

@@ -606,4 +606,19 @@ describe('Sync error classification and per-account syncAllAccounts status', () 
     expect(db.getAccount('imap-1')?.syncErrorKind).toBeUndefined()
     expect(db.getAccount('imap-1')?.syncError).toBeUndefined()
   })
+
+  it('runs temp-dir sweep only after acquiring the single-instance lock with a minimum age threshold', async () => {
+    const { readFileSync } = await import('fs')
+    const { resolve } = await import('path')
+    const mainSrc = readFileSync(resolve(process.cwd(), 'src/main/index.ts'), 'utf8')
+
+    const lockIdx = mainSrc.indexOf('const gotSingleInstanceLock = app.requestSingleInstanceLock()')
+    const whenReadyIdx = mainSrc.indexOf('app.whenReady().then(async () => {')
+    const sweepIdx = mainSrc.indexOf('sweepOrphanedTempDirs(')
+
+    expect(lockIdx).toBeGreaterThan(-1)
+    expect(whenReadyIdx).toBeGreaterThan(lockIdx)
+    expect(sweepIdx).toBeGreaterThan(whenReadyIdx)
+    expect(mainSrc.slice(sweepIdx, sweepIdx + 80)).toContain('minAgeMs:')
+  })
 })

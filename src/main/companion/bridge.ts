@@ -260,7 +260,6 @@ export class CompanionBridge {
   private seenNonces = new Map<string, number>()
   private failures = new Map<string, { count: number; since: number }>()
   private lastSeenByDeviceId = new Map<string, number>()
-  private readonly startedAt = Date.now()
 
   constructor(
     private db: GlassmailDB,
@@ -628,29 +627,6 @@ export class CompanionBridge {
       // One answer whether or not a pairing is active; a failure never cancels the pairing secret
       this.failures.set(source, failed && now - failed.since < 60_000 ? { count: failed.count + 1, since: failed.since } : { count: 1, since: now })
       sendJson(res, 401, { ok: false, error: 'This phone is not paired with this computer. Pair it again from Settings › Phone Sync.' })
-      return
-    }
-    if (request.ts < this.startedAt - COMPANION_CLOCK_SLACK_MS) {
-      // Validly sealed under the paired device key, but predates this desktop restart beyond clock slack.
-      // Return a sealed retryable error (never an unsealed 401 "not paired") so the phone retries cleanly.
-      sendJson(
-        res,
-        200,
-        sealCompanionReply(
-          request.secret,
-          request.nonce,
-          {
-            status: 503,
-            body: {
-              ok: false,
-              code: 'bridge_restarted',
-              retryable: true,
-              error: 'EveryBox Desktop recently restarted. Retrying…'
-            }
-          },
-          (n) => randomBytes(n)
-        )
-      )
       return
     }
     this.seenNonces.set(request.nonce, now)

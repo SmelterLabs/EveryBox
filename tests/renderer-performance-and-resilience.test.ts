@@ -760,4 +760,32 @@ describe('Wave 2 integration: topic alignment, virtualized ThreadList interactio
     expect(container.textContent).not.toContain('Work Phone')
     expect(container.textContent).toContain('Tablet')
   })
+
+  it('wraps Sidebar, Message List, Triage, Autopilot, and theme shell panes in ErrorBoundary', async () => {
+    const { readFileSync } = await import('fs')
+    const { resolve } = await import('path')
+
+    const appSrc = readFileSync(resolve(process.cwd(), 'src/renderer/src/App.tsx'), 'utf8')
+    expect(appSrc).toContain('paneName="Sidebar"')
+    expect(appSrc).toContain('paneName="Message List"')
+    expect(appSrc).toContain('paneName="Triage"')
+    expect(appSrc).toContain('paneName="Autopilot"')
+    expect(appSrc).toContain('paneName="Today Brief"')
+    expect(appSrc).toContain('resetKey={`${activeMailbox}:${activeFolderName ?? \'\'}`}')
+
+    const gmailSrc = readFileSync(resolve(process.cwd(), 'src/renderer/src/components/themes/GmailShell.tsx'), 'utf8')
+    expect(gmailSrc).toContain('<ErrorBoundary paneName="Calendar">')
+    expect(gmailSrc).toContain('<ErrorBoundary paneName="Triage">')
+    expect(gmailSrc).toContain('<ErrorBoundary paneName="Message Reader"')
+    expect(gmailSrc).toContain('paneName="AI Assistant"')
+
+    const outlookSrc = readFileSync(
+      resolve(process.cwd(), 'src/renderer/src/components/themes/OutlookClassicShell.tsx'),
+      'utf8'
+    )
+    expect(outlookSrc).toContain('<ErrorBoundary paneName="Calendar">')
+    expect(outlookSrc).toContain('<ErrorBoundary paneName="Triage">')
+    expect(outlookSrc).toContain('<ErrorBoundary paneName="Today Brief">')
+    expect(outlookSrc).toContain('paneName="AI Assistant"')
+  })
 })

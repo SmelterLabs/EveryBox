@@ -37,6 +37,8 @@ export const App: React.FC = () => {
     accounts,
     activeAccountIds,
     activeView,
+    activeMailbox,
+    activeFolderName,
     selectedThreadId,
     selectedThread,
     checkedThreadIds,
@@ -872,12 +874,27 @@ export const App: React.FC = () => {
                 aria-hidden="true"
               />
               <div className="fixed bottom-0 left-0 top-12 z-40 flex shadow-2xl">
-                <Sidebar width={Math.min(sidebarWidth, Math.max(220, viewportWidth - 48))} />
+                <ErrorBoundary
+                  paneName="Sidebar"
+                  fallbackClassName="flex h-full shrink-0 items-center justify-center border-r p-4"
+                  fallbackStyle={{
+                    width: Math.min(sidebarWidth, Math.max(220, viewportWidth - 48)),
+                    borderColor: 'var(--border-subtle)'
+                  }}
+                >
+                  <Sidebar width={Math.min(sidebarWidth, Math.max(220, viewportWidth - 48))} />
+                </ErrorBoundary>
               </div>
             </>
           ) : (
             <>
-              <Sidebar width={sidebarWidth} />
+              <ErrorBoundary
+                paneName="Sidebar"
+                fallbackClassName="flex h-full shrink-0 items-center justify-center border-r p-4"
+                fallbackStyle={{ width: sidebarWidth, borderColor: 'var(--border-subtle)' }}
+              >
+                <Sidebar width={sidebarWidth} />
+              </ErrorBoundary>
               <div
                 onMouseDown={(e) => startResize(e, sidebarWidth, 190, 480, 'everybox:sidebarWidth', setSidebarWidth)}
                 onDoubleClick={() => {
@@ -896,9 +913,21 @@ export const App: React.FC = () => {
             <CalendarView />
           </ErrorBoundary>
         )}
-        {activeView === 'triage' && <TriageView />}
-        {activeView === 'subscriptions' && <SubscriptionsView />}
-        {activeView === 'autopilot' && <AutopilotView />}
+        {activeView === 'triage' && (
+          <ErrorBoundary paneName="Triage">
+            <TriageView />
+          </ErrorBoundary>
+        )}
+        {activeView === 'subscriptions' && (
+          <ErrorBoundary paneName="Subscriptions">
+            <SubscriptionsView />
+          </ErrorBoundary>
+        )}
+        {activeView === 'autopilot' && (
+          <ErrorBoundary paneName="Autopilot">
+            <AutopilotView />
+          </ErrorBoundary>
+        )}
         {(activeView === 'mail' || activeView === 'assistant') && (
           isSinglePaneMail ? (
             selectedThreadId ? (
@@ -906,11 +935,27 @@ export const App: React.FC = () => {
                 <ThreadReader />
               </ErrorBoundary>
             ) : (
-              <ThreadList width={viewportWidth} />
+              <ErrorBoundary
+                paneName="Message List"
+                resetKey={`${activeMailbox}:${activeFolderName ?? ''}`}
+                fallbackClassName="flex h-full flex-1 items-center justify-center p-4"
+              >
+                <ThreadList width={viewportWidth} />
+              </ErrorBoundary>
             )
           ) : (
             <>
-              <ThreadList width={Math.min(threadListWidth, Math.max(260, viewportWidth - 360))} />
+              <ErrorBoundary
+                paneName="Message List"
+                resetKey={`${activeMailbox}:${activeFolderName ?? ''}`}
+                fallbackClassName="flex h-full shrink-0 items-center justify-center border-r p-4"
+                fallbackStyle={{
+                  width: Math.min(threadListWidth, Math.max(260, viewportWidth - 360)),
+                  borderColor: 'var(--border-subtle)'
+                }}
+              >
+                <ThreadList width={Math.min(threadListWidth, Math.max(260, viewportWidth - 360))} />
+              </ErrorBoundary>
               <div
                 onMouseDown={(e) =>
                   startResize(e, threadListWidth, 250, 960, 'everybox:threadListWidth', setThreadListWidth)
@@ -927,7 +972,9 @@ export const App: React.FC = () => {
                   <ThreadReader />
                 </ErrorBoundary>
               ) : (
-                <TodayBrief />
+                <ErrorBoundary paneName="Today Brief">
+                  <TodayBrief />
+                </ErrorBoundary>
               )}
             </>
           )
