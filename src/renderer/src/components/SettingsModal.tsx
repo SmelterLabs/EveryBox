@@ -6,6 +6,12 @@ import { AccountBadge, isCustomAccountIcon, resizeImageFileToIconDataUrl } from 
 import { isMac } from '../utils/platform'
 import { detectPresetByEmail, MAIL_PROVIDER_PRESETS, type MailProviderPreset } from '../utils/mailPresets'
 import {
+  extractPlainTextFromHtml,
+  isAccountSignatureEnabled,
+  plainTextToRichHtml,
+  sanitizeRichHtml
+} from '../utils/composerHtml'
+import {
   SHORTCUT_DEFINITIONS,
   eventToCombo,
   formatComboForDisplay,
@@ -98,6 +104,40 @@ export const SettingsModal: React.FC = () => {
   // Contact autocomplete deep harvest
   const [contactCount, setContactCount] = useState<number | null>(null)
   const [harvestingContacts, setHarvestingContacts] = useState(false)
+
+  // Per-account email signatures
+  const [sigAccountId, setSigAccountId] = useState<string>('')
+  const [sigInput, setSigInput] = useState<string>('')
+  const [savingSig, setSavingSig] = useState(false)
+
+  const selectedSigAccount = accounts.find((a) => a.id === sigAccountId) || accounts[0] || null
+
+  useEffect(() => {
+    if (!selectedSigAccount) {
+      setSigInput('')
+      return
+    }
+    if (sigAccountId !== selectedSigAccount.id) {
+      setSigAccountId(selectedSigAccount.id)
+    }
+    const raw = selectedSigAccount.signatureHtml || ''
+    if (!raw.trim()) {
+      setSigInput('')
+    } else if (/<(?:strong|b|em|i|u|a|span|table|img|ul|ol|h[1-6])\b/i.test(raw)) {
+      setSigInput(sanitizeRichHtml(raw))
+    } else {
+      setSigInput(extractPlainTextFromHtml(raw))
+    }
+  }, [selectedSigAccount?.id, selectedSigAccount?.signatureHtml, settingsOpen])
+
+  const renderSignatureInputToHtml = (raw: string): string => {
+    const trimmed = raw.trim()
+    if (!trimmed) return ''
+    if (/<(?:p|div|br|strong|b|em|i|u|a|span|table|img|ul|ol|li|h[1-6]|hr)\b/i.test(trimmed)) {
+      return sanitizeRichHtml(trimmed)
+    }
+    return plainTextToRichHtml(trimmed)
+  }
 
   // Desktop Companion Bridge (Mobile Pairing)
   const [companionStatus, setCompanionStatus] = useState<{
@@ -766,6 +806,171 @@ export const SettingsModal: React.FC = () => {
                         style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
                       >
                         Skip
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {/* Per-Account Email Signatures */}
+                {selectedSigAccount && draft && (
+                  <div
+                    data-testid="settings-signatures-section"
+                    className="rounded-xl border p-4"
+                    style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <h4 className="text-[13px] font-semibold">Email Signatures</h4>
+                        <p className="text-[12px]" style={{ color: 'var(--text-muted)' }}>
+                          Configure an optional signature per account for Composer and AI Draft replies.
+                        </p>
+                      </div>
+                      <label className="inline-flex cursor-pointer items-center gap-2 text-[12px] font-medium">
+                        <input
+                          type="checkbox"
+                          aria-label={`Enable signature for ${selectedSigAccount.name}`}
+                          checked={
+                            typeof draft.signatureEnabledByAccount?.[selectedSigAccount.id] === 'boolean'
+                              ? draft.signatureEnabledByAccount[selectedSigAccount.id]
+                              : isAccountSignatureEnabled(selectedSigAccount, draft)
+                          }
+                          onChange={async (e) => {
+                            const nextEnabled = e.target.checked
+                            await updateAndSave({
+                              ...draft,
+                              signatureEnabledByAccount: {
+                                ...(draft.signatureEnabledByAccount || {}),
+                                [selectedSigAccount.id]: nextEnabled
+                              }
+                            })
+                          }}
+                          className="h-4 w-4 rounded accent-[var(--accent)]"
+                        />
+                        <span>Enable signature</span>
+                      </label>
+                    </div>
+
+                    {accounts.length > 1 && (
+                      <div className="mt-3 flex flex-wrap items-center gap-1.5">
+                        {accounts.map((acc) => {
+                          const active = acc.id === selectedSigAccount.id
+                          return (
+                            <button
+                              key={acc.id}
+                              type="button"
+                              onClick={() => setSigAccountId(acc.id)}
+                              className="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11.5px] font-medium transition hover:bg-[var(--bg-hover)]"
+                              style={{
+                                borderColor: active ? 'var(--accent)' : 'var(--border-subtle)',
+                                background: active ? 'var(--accent-soft)' : 'var(--bg-main)',
+                                color: active ? 'var(--accent-text)' : 'var(--text-secondary)'
+                              }}
+                            >
+                              <AccountBadge icon={acc.icon} color={acc.color} size="xs" />
+                              <span>{acc.name}</span>
+                            </button>
+                          )
+                        })}
+                      </div>
+                    )}
+
+                    <div className="mt-3">
+                      <label
+                        htmlFor="settings-signature-editor"
+                        className="mb-1 block text-[11.5px] font-medium"
+                        style={{ color: 'var(--text-secondary)' }}
+                      >
+                        Signature for {selectedSigAccount.email} (supports multiple lines, **bold**, *italic*, links, or HTML)
+                      </label>
+                      <textarea
+                        id="settings-signature-editor"
+                        aria-label="Account signature"
+                        rows={4}
+                        value={sigInput}
+                        onChange={(e) => setSigInput(e.target.value)}
+                        placeholder={'Best regards,\nYour Name\nTitle · Company'}
+                        className="w-full rounded-lg border px-3 py-2 text-[12.5px] leading-relaxed outline-none focus:border-[var(--accent)]"
+                        style={{
+                          background: 'var(--bg-main)',
+                          borderColor: 'var(--border-strong)',
+                          color: 'var(--text-primary)'
+                        }}
+                      />
+                    </div>
+
+                    {renderSignatureInputToHtml(sigInput) && (
+                      <div className="mt-2.5">
+                        <div className="mb-1 text-[11px] font-medium uppercase tracking-wider" style={{ color: 'var(--text-muted)' }}>
+                          Preview
+                        </div>
+                        <div
+                          data-testid="settings-signature-preview"
+                          className="composer-editor rounded-lg border px-3 py-2 text-[12.5px]"
+                          style={{
+                            background: 'var(--bg-main)',
+                            borderColor: 'var(--border-subtle)',
+                            color: 'var(--text-primary)'
+                          }}
+                          dangerouslySetInnerHTML={{ __html: renderSignatureInputToHtml(sigInput) }}
+                        />
+                      </div>
+                    )}
+
+                    <div className="mt-3 flex items-center justify-end gap-2">
+                      {sigInput.trim() && (
+                        <button
+                          type="button"
+                          disabled={savingSig}
+                          onClick={async () => {
+                            setSavingSig(true)
+                            try {
+                              setSigInput('')
+                              await window.glassmail.updateAccount({ ...selectedSigAccount, signatureHtml: '' })
+                              await refreshAll()
+                              showToast(`Cleared signature for ${selectedSigAccount.name}`, undefined, 2500)
+                            } finally {
+                              setSavingSig(false)
+                            }
+                          }}
+                          className="rounded-lg border px-3 py-1.5 text-[12px] font-medium transition hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                          style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
+                        >
+                          Clear
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        disabled={savingSig}
+                        onClick={async () => {
+                          setSavingSig(true)
+                          try {
+                            const nextHtml = renderSignatureInputToHtml(sigInput)
+                            await window.glassmail.updateAccount({
+                              ...selectedSigAccount,
+                              signatureHtml: nextHtml
+                            })
+                            if (
+                              nextHtml &&
+                              typeof draft.signatureEnabledByAccount?.[selectedSigAccount.id] !== 'boolean'
+                            ) {
+                              await updateAndSave({
+                                ...draft,
+                                signatureEnabledByAccount: {
+                                  ...(draft.signatureEnabledByAccount || {}),
+                                  [selectedSigAccount.id]: true
+                                }
+                              })
+                            }
+                            await refreshAll()
+                            showToast(`Saved signature for ${selectedSigAccount.name}`, undefined, 2500)
+                          } finally {
+                            setSavingSig(false)
+                          }
+                        }}
+                        className="rounded-lg px-3.5 py-1.5 text-[12px] font-semibold text-white transition hover:opacity-90 disabled:opacity-50"
+                        style={{ background: 'var(--accent-btn)' }}
+                      >
+                        {savingSig ? 'Saving…' : 'Save Signature'}
                       </button>
                     </div>
                   </div>
