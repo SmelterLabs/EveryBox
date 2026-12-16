@@ -1,35 +1,46 @@
 import React, { useMemo } from 'react'
-import { Copy, Pencil, Plus, Trash2, Video, X } from 'lucide-react'
+import { Copy, Lock, Pencil, Plus, Trash2, Video, X } from 'lucide-react'
+import type { Account } from '../../../../shared/types'
 import { AccountBadge } from '../AccountIcon'
 import { EventDetailContent } from './EventDetailContent'
 import {
   extractMeetingUrl,
   getMeetingProviderLabel,
+  isClassicOutlookEvent,
   meetingLinkHost,
-  type MergedCalendarEvent
+  type MergedCalendarEvent,
+  type RsvpResponse
 } from './eventUtils'
 
 interface EventDetailModalProps {
   item: MergedCalendarEvent
+  accounts?: Account[]
   onClose: () => void
   onEdit: (item: MergedCalendarEvent) => void
   onDuplicate: (item: MergedCalendarEvent) => void
   onDelete: (item: MergedCalendarEvent) => void
+  onRsvp?: (item: MergedCalendarEvent, response: RsvpResponse) => Promise<void> | void
+  rsvpPending?: RsvpResponse | null
   onCopy: (text: string, message: string) => void
   onOpenExternal: (url: string) => void
 }
 
 export const EventDetailModal: React.FC<EventDetailModalProps> = ({
   item,
+  accounts,
   onClose,
   onEdit,
   onDuplicate,
   onDelete,
+  onRsvp,
+  rsvpPending,
   onCopy,
   onOpenExternal
 }) => {
   const ev = item.primary
   const meetingUrl = useMemo(() => extractMeetingUrl(ev), [ev])
+  const isClassicOutlook = useMemo(() => isClassicOutlookEvent(ev, accounts), [ev, accounts])
+  const isEffectivelyReadOnly = Boolean(ev.readOnly || isClassicOutlook)
 
   const statusStyle =
     ev.status === 'cancelled'
@@ -82,6 +93,19 @@ export const EventDetailModal: React.FC<EventDetailModalProps> = ({
                   All day
                 </span>
               )}
+              {isClassicOutlook && (
+                <span
+                  className="inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] font-semibold"
+                  style={{
+                    background: 'rgba(245, 184, 65, 0.14)',
+                    borderColor: 'rgba(229, 164, 36, 0.35)',
+                    color: '#e5a424'
+                  }}
+                >
+                  <Lock size={11} />
+                  Classic Outlook · Read-only
+                </span>
+              )}
             </div>
           </div>
 
@@ -128,6 +152,8 @@ export const EventDetailModal: React.FC<EventDetailModalProps> = ({
             variant="modal"
             onCopy={onCopy}
             onOpenExternal={onOpenExternal}
+            onRsvp={onRsvp}
+            rsvpPending={rsvpPending}
           />
         </div>
 
@@ -137,7 +163,7 @@ export const EventDetailModal: React.FC<EventDetailModalProps> = ({
           style={{ borderColor: 'var(--border-subtle)' }}
         >
           <div className="flex items-center gap-2">
-            {!ev.readOnly ? (
+            {!isEffectivelyReadOnly ? (
               <>
                 <button
                   type="button"
@@ -158,7 +184,7 @@ export const EventDetailModal: React.FC<EventDetailModalProps> = ({
               </>
             ) : (
               <span className="text-[11.5px]" style={{ color: 'var(--text-muted)' }}>
-                Read-only calendar event
+                {isClassicOutlook ? 'Read-only Classic Outlook event' : 'Read-only calendar event'}
               </span>
             )}
             <button
@@ -167,7 +193,7 @@ export const EventDetailModal: React.FC<EventDetailModalProps> = ({
               className="inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-[12.5px] font-medium transition hover:bg-[var(--bg-hover)]"
               style={{ borderColor: 'var(--border-strong)', color: 'var(--text-primary)' }}
             >
-              <Plus size={13} /> Duplicate
+              <Plus size={13} /> {isEffectivelyReadOnly ? 'Duplicate to editable calendar' : 'Duplicate'}
             </button>
           </div>
 
