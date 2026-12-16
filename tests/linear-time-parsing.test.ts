@@ -83,9 +83,9 @@ describe('html to text during mail sync', () => {
     const html =
       '<html><head><title>T</title><style>p { color: red }</style></head><body>' +
       '<p>Hello&nbsp;<b>there</b></p><script>alert(1)</script><div>Total: 3 &lt; 5</div></body></html>'
-    expect(htmlToText(html)).toBe('Hello there Total: 3 < 5')
+    expect(htmlToText(html)).toBe('Hello there\n\nTotal: 3 < 5')
     expect(htmlToText('a < b and c')).toBe('a < b and c')
-    expect(htmlToText('<p>kept</p><style>unclosed')).toBe('kept unclosed')
+    expect(htmlToText('<p>kept</p><style>unclosed')).toBe('kept\n\nunclosed')
   })
 })
 

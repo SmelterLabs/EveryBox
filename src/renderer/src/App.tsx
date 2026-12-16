@@ -252,7 +252,8 @@ export const App: React.FC = () => {
         (target!.tagName === 'INPUT' ||
           target!.tagName === 'TEXTAREA' ||
           target!.tagName === 'SELECT' ||
-          target!.isContentEditable)
+          target!.isContentEditable ||
+          Boolean(target!.closest?.('[contenteditable="true"], [role="textbox"]')))
 
       const overrides = settings?.shortcuts
       const match = (id: Parameters<typeof getEffectiveShortcut>[0]) =>
@@ -292,7 +293,7 @@ export const App: React.FC = () => {
         return
       }
 
-      if (inInput) return
+      if (inInput || (composer.open && !composer.minimized)) return
 
       if (match('undo')) {
         e.preventDefault()
@@ -427,6 +428,8 @@ export const App: React.FC = () => {
   }, [
     settingsOpen,
     moveToPopover?.open,
+    composer.open,
+    composer.minimized,
     settings?.shortcuts,
     activeView,
     selectedThreadId,

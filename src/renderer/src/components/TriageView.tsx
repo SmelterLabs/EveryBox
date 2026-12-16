@@ -3,7 +3,7 @@ import { CalendarPlus, Check, CheckCircle2, RefreshCw, Sparkles } from 'lucide-r
 import { useAppStore } from '../store/useAppStore'
 import { EmailHtmlBody } from './EmailHtmlBody'
 import { plainTextToSafeHtml } from '../utils/sanitizeHtml'
-import { AIDraftCard } from './AIDraftCard'
+import { AIDraftCard, buildAIDraftSendPayload } from './AIDraftCard'
 import { AISetupCard, isRendererAIUnconfigured } from './AISetupCard'
 import { buildReplyComposerState } from '../utils/replyHelper'
 import type { ThreadAIBundle, ThreadDetail, ThreadPreDraft } from '../../../shared/types'
@@ -46,6 +46,8 @@ function formatImplicitEventTime(startIso: string, endIso?: string): string {
 export const TriageView: React.FC = () => {
   const {
     settings,
+    accounts,
+    composer,
     threads,
     preDrafts,
     threadAiMeta,
@@ -131,7 +133,18 @@ export const TriageView: React.FC = () => {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return
+      if (composer.open && !composer.minimized) return
+      const target = e.target as HTMLElement | null
+      if (
+        target &&
+        (target instanceof HTMLInputElement ||
+          target instanceof HTMLTextAreaElement ||
+          target instanceof HTMLSelectElement ||
+          target.isContentEditable ||
+          Boolean(target.closest?.('[contenteditable="true"], [role="textbox"]')))
+      ) {
+        return
+      }
       if (e.key === 'Escape') {
         setActiveView('mail')
         return
@@ -169,7 +182,7 @@ export const TriageView: React.FC = () => {
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [currentSummary, detail, threads.length])
+  }, [currentSummary, detail, threads.length, composer.open, composer.minimized])
 
   const left = Math.max(0, threads.length - index)
   const progressPct = Math.min(100, Math.round(((totalInitial - left) / totalInitial) * 100))
@@ -418,47 +431,23 @@ export const TriageView: React.FC = () => {
                 }}
                 onSend={async () => {
                   if (!activePreDraft || !editablePreDraftBody.trim()) return
-                  const baseState = buildReplyComposerState(detail, 'reply', latestMsg, {
-                    outlookPrefixes: settings?.uiTheme === 'outlook-classic'
+                  const account = accounts.find((a) => a.id === detail.accountId)
+                  const { payload, composerFallback } = buildAIDraftSendPayload({
+                    thread: detail,
+                    latestMsg,
+                    bodyText: editablePreDraftBody,
+                    fallbackSubject: activePreDraft.subject,
+                    account,
+                    settings
                   })
-                  const toAddr = (baseState.to || latestMsg?.from.email || '').trim()
-                  if (!toAddr) {
-                    openComposer({ ...baseState, body: editablePreDraftBody })
+                  if (!payload) {
+                    openComposer(composerFallback)
                     return
                   }
-                  const escapeHtml = (text: string): string =>
-                    text
-                      .replace(/&/g, '&amp;')
-                      .replace(/</g, '&lt;')
-                      .replace(/>/g, '&gt;')
-                      .replace(/"/g, '&quot;')
-                      .replace(/'/g, '&#39;')
-                  const bodyText = editablePreDraftBody
-                  const bodyHtml = bodyText
-                    .split('\n')
-                    .map((line) => (line.trim() ? `<p>${escapeHtml(line)}</p>` : '<br/>'))
-                    .join('')
                   setLocalPreDraft(null)
                   await window.glassmail.deletePreDraft(detail.id)
                   await refreshAll()
-                  queueSendWithUndo(
-                    {
-                      accountId: detail.accountId,
-                      to: toAddr.split(',').map((s) => s.trim()).filter(Boolean),
-                      cc: [],
-                      bcc: [],
-                      subject: baseState.subject || activePreDraft.subject,
-                      bodyHtml,
-                      bodyText,
-                      replyToMessageId: latestMsg?.messageIdHeader,
-                      threadId: detail.id
-                    },
-                    {
-                      ...baseState,
-                      body: editablePreDraftBody
-                    },
-                    settings?.undoSendSeconds ?? 5
-                  )
+                  queueSendWithUndo(payload, composerFallback, settings?.undoSendSeconds ?? 5)
                 }}
                 onOpenInComposer={async () => {
                   if (!activePreDraft) return

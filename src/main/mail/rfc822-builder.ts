@@ -1,5 +1,85 @@
 import type nodemailerNs from 'nodemailer'
+import { htmlToText } from '../../shared/html-text'
 import type { EmailAddress, Message } from '../../shared/types'
+
+export const OUTGOING_HTML_ROOT_STYLE =
+  "font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; font-size: 14px; line-height: 1.5; color: #1a1a1a;"
+
+function escapeHtml(text: string): string {
+  return text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+}
+
+/**
+ * Converts plain text (preserving paragraphs and line breaks) into clean semantic HTML paragraphs.
+ */
+export function plainTextToOutgoingHtml(text: string): string {
+  const normalized = (text || '').replace(/\r\n?/g, '\n')
+  if (!normalized.trim()) return ''
+  const paragraphs = normalized.split(/\n{2,}/)
+  return paragraphs
+    .map((p) => `<p style="margin: 0 0 12px 0;">${escapeHtml(p).replace(/\n/g, '<br>')}</p>`)
+    .join('')
+}
+
+/**
+ * Wraps an outgoing HTML fragment in a neutral sans-serif root container when no root font-family
+ * style is already present, so Outlook desktop and Gmail recipients never fall back to Times New Roman 12pt.
+ */
+export function wrapOutgoingHtml(html: string): string {
+  const raw = html || ''
+  const trimmed = raw.trim()
+  if (!trimmed) return ''
+
+  // If the caller supplied a full HTML document, only wrap if <body> lacks font-family and there is no <style>
+  if (/^<!doctype\b|^<html\b/i.test(trimmed)) {
+    if (/<body\b[^<>]*\bstyle=["'][^"'<>]*font-family\s*:/i.test(trimmed) || /<style\b/i.test(trimmed)) {
+      return raw
+    }
+    const bodyMatch = raw.match(/<body\b[^<>]*>/i)
+    if (bodyMatch && bodyMatch.index !== undefined) {
+      const insertAt = bodyMatch.index + bodyMatch[0].length
+      const closeIdx = raw.search(/<\/body>/i)
+      if (closeIdx > insertAt) {
+        return (
+          raw.slice(0, insertAt) +
+          `<div style="${OUTGOING_HTML_ROOT_STYLE}">` +
+          raw.slice(insertAt, closeIdx) +
+          '</div>' +
+          raw.slice(closeIdx)
+        )
+      }
+    }
+    return raw
+  }
+
+  // Already has a root element declaring font-family
+  if (/^<(?:div|span|p|table|body|section|article)\b[^<>]*\bstyle=["'][^"'<>]*font-family\s*:/i.test(trimmed)) {
+    return raw
+  }
+
+  return `<div style="${OUTGOING_HTML_ROOT_STYLE}">${raw}</div>`
+}
+
+/**
+ * Normalizes outgoing email bodies so every sent message has both a well-formatted text/plain
+ * representation (preserving paragraphs and bullets) and a cleanly styled text/html representation.
+ */
+export function prepareOutgoingBodies(
+  bodyText?: string,
+  bodyHtml?: string
+): { text: string; html: string } {
+  const rawText = (bodyText || '').replace(/\r\n?/g, '\n')
+  const rawHtml = bodyHtml || ''
+
+  const text = rawText.trim() ? rawText : rawHtml.trim() ? htmlToText(rawHtml) : ''
+  const html = rawHtml.trim()
+    ? wrapOutgoingHtml(rawHtml)
+    : rawText.trim()
+      ? wrapOutgoingHtml(plainTextToOutgoingHtml(rawText))
+      : ''
+
+  return { text, html }
+}
 
 let cachedNodemailer: typeof nodemailerNs | null = null
 async function getNodemailer(): Promise<typeof nodemailerNs> {
@@ -62,6 +142,7 @@ export async function buildRfc822FromMessage(
 
   const messageId = normalizeMessageId(msg.messageIdHeader)
   const inReplyTo = normalizeMessageId(msg.inReplyTo)
+  const { text, html } = prepareOutgoingBodies(msg.bodyText, msg.bodyHtml)
 
   const info = await transporter.sendMail({
     from: formatAddress(msg.from),
@@ -72,8 +153,8 @@ export async function buildRfc822FromMessage(
     messageId,
     inReplyTo,
     references: msg.references?.trim() || undefined,
-    text: msg.bodyText || undefined,
-    html: msg.bodyHtml || undefined,
+    text: text || undefined,
+    html: html || undefined,
     attachments: attachments.map((att) => ({
       filename: att.filename,
       content: att.content,

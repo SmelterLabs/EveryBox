@@ -292,7 +292,11 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
       const target = e.target as HTMLElement | null
       const inInput =
         Boolean(target) &&
-        (target!.tagName === 'INPUT' || target!.tagName === 'TEXTAREA' || target!.isContentEditable)
+        (target!.tagName === 'INPUT' ||
+          target!.tagName === 'TEXTAREA' ||
+          target!.tagName === 'SELECT' ||
+          target!.isContentEditable ||
+          Boolean(target!.closest?.('[contenteditable="true"], [role="textbox"]')))
       if (inInput) return
       if (target?.closest('[data-reading-pane="true"]')) return
 
