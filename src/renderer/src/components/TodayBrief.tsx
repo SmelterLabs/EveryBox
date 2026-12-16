@@ -7,6 +7,11 @@ import { modKeyPrefix } from '../utils/platform'
 import { ContextMenu, type ContextMenuState } from './ContextMenu'
 import { AccountBadge } from './AccountIcon'
 import { EmptyAccountsWelcome } from './EmptyAccountsWelcome'
+import {
+  AgentCliStatusBanner,
+  isAgentCliWithoutBackground,
+  isRendererAIUnconfigured
+} from './AISetupCard'
 import type { WaitingOnYouItem } from '../../../shared/types'
 import { meetingLinkHost, mergeDuplicateEvents, type RichCalendarEvent } from './calendar/eventUtils'
 
@@ -48,14 +53,17 @@ export const TodayBrief: React.FC = () => {
     .toLocaleDateString('en-US', { weekday: 'long', day: 'numeric', month: 'long' })
     .toUpperCase()
 
-  // Tier 1 instant load + Tier 2 cached AI verification
+  const canRunWaitingAI =
+    !isRendererAIUnconfigured(settings?.ai) && !isAgentCliWithoutBackground(settings?.ai)
+
+  // Tier 1 instant load + Tier 2 cached AI verification (skipped when AI is off or CLI-only without background provider)
   useEffect(() => {
     let cancelled = false
     const filterIds = activeAccountIds.length > 0 ? activeAccountIds : undefined
     void (async () => {
       const fast = await window.glassmail.getWaitingOnYou(filterIds, false)
       if (!cancelled) setWaitingItems(fast)
-      if (fast.length > 0 && fast.some((x) => !x.aiVerified)) {
+      if (canRunWaitingAI && fast.length > 0 && fast.some((x) => !x.aiVerified)) {
         if (!cancelled) setAiCheckingWaiting(true)
         try {
           const verified = await window.glassmail.getWaitingOnYou(filterIds, true)
@@ -72,6 +80,7 @@ export const TodayBrief: React.FC = () => {
     activeAccountIds.join(','),
     threads.length,
     counts.inbox,
+    canRunWaitingAI,
     settings?.autopilot?.preDraftExcludedSenders?.length,
     settings?.autopilot?.waitingDismissedThreadIds?.length
   ])
@@ -192,6 +201,9 @@ export const TodayBrief: React.FC = () => {
             Combined calendar
           </button>
         </div>
+
+        {/* Agent CLI without background provider one-line status banner */}
+        <AgentCliStatusBanner ai={settings?.ai} className="mt-4" />
 
         {/* Recent Sign-In Codes */}
         {signInThreads.length > 0 && (

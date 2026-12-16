@@ -601,6 +601,7 @@ export interface ThreadPreDraft {
   subject: string
   body: string
   providerLabel: string
+  usedCloudFailover?: boolean
   createdAt: number
   messageId?: string
   status?: 'ready' | 'dismissed' | 'promoted'
@@ -612,6 +613,7 @@ export interface AutopilotCondition {
   subjectContains?: string
   bodyContains?: string
   category?: 'people' | 'updates'
+  bundle?: ThreadAIBundle
   hasSignInCode?: boolean
   olderThanHours?: number
   aiPrompt?: string
@@ -635,6 +637,25 @@ export interface AutopilotRule {
   source?: 'manual' | 'learned'
 }
 
+export interface AutopilotRulePreviewMatch {
+  threadId: string
+  subject: string
+  fromName: string
+  fromEmail: string
+  lastMessageAt: number
+  actions: AutopilotAction[]
+}
+
+export interface AutopilotRulePreviewResult {
+  scannedCount: number
+  matchedCount: number
+  matches: AutopilotRulePreviewMatch[]
+  skippedBySafetyCount: number
+  error?: string
+}
+
+export type AutopilotUndoAction = 'restoreInbox' | 'markUnread' | 'unstar'
+
 export interface AutopilotLogEntry {
   id: string
   ruleId?: string
@@ -643,7 +664,8 @@ export interface AutopilotLogEntry {
   threadSubject?: string
   actionSummary: string
   actionType?: string
-  undoAction?: 'restoreInbox' | 'markUnread' | 'unstar' | null
+  undoAction?: AutopilotUndoAction | null
+  undoActions?: AutopilotUndoAction[] | null
   undoneAt?: number | null
   createdAt: number
 }
@@ -708,6 +730,13 @@ export interface AssistantCard {
   reason: string
 }
 
+export interface AssistantHistoryTurn {
+  question: string
+  answer: string
+  referencedThreadIds?: string[]
+  referencedEventIds?: string[]
+}
+
 export type AssistantProposedAction =
   | {
       id: string
@@ -736,8 +765,58 @@ export type AssistantProposedAction =
       folderName: string
       preview: { threadId: string; from: string; subject: string }[]
     }
+  | {
+      id: string
+      type: 'create_calendar_event'
+      label: string
+      description: string
+      event: {
+        title: string
+        startAt: number
+        endAt: number
+        allDay: boolean
+        location?: string
+        description?: string
+        attendees?: string[]
+        accountId?: string
+      }
+    }
+  | {
+      id: string
+      type: 'find_free_slots'
+      label: string
+      description: string
+      durationMinutes: number
+      rangeStartAt: number
+      rangeEndAt: number
+      slots: { startAt: number; endAt: number; label: string }[]
+    }
+  | {
+      id: string
+      type: 'draft_reply'
+      label: string
+      description: string
+      threadId: string
+      accountId: string
+      to: string
+      subject: string
+      instruction: string
+      draftBody?: string
+      preview: { threadId: string; from: string; subject: string }[]
+    }
+
+export interface AIStreamEvent {
+  requestId: string
+  kind: 'assistant' | 'draft'
+  delta: string
+  accumulated: string
+  done?: boolean
+}
 
 export interface AssistantResponse {
+  ok: boolean
+  error?: string
+  retryable?: boolean
   summary: string
   counts: { needsYou: number; worthALook: number; updates: number }
   dateRange: string
@@ -745,10 +824,14 @@ export interface AssistantResponse {
   actions?: AssistantProposedAction[]
   followUps: string[]
   providerLabel: string
+  usedCloudFailover?: boolean
   unconfigured?: boolean
 }
 
 export interface ThreadAISummary {
+  ok?: boolean
+  error?: string
+  retryable?: boolean
   gist: string
   actionItems: string[]
   keyDates: string[]

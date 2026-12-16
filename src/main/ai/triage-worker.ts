@@ -3,7 +3,7 @@ import type { SecretStore } from '../security/secrets'
 import type { Message, ThreadAIBundle, ThreadAIMeta } from '../../shared/types'
 import { evaluateEmailDecisions, readDecisionApiKeys } from './decisions'
 import { extractImplicitCalendarEvent } from './extract-event'
-import { classifyAIError, UnattendedAINotAllowedError } from './provider'
+import { AIPreemptedError, classifyAIError, UnattendedAINotAllowedError } from './provider'
 
 const BACKFILL_MAX_AGE_MS = 14 * 24 * 3600_000
 const DEBOUNCE_MS = 500
@@ -220,8 +220,9 @@ export class TriageWorker {
         this.queue.delete(threadId)
       }
 
-      for (const [threadId, opts] of batch) {
+      for (let i = 0; i < batch.length; i++) {
         if (this.stopped) break
+        const [threadId, opts] = batch[i]
         try {
           const meta = await this.classifySingleThread(threadId, {
             force: opts.force,
@@ -232,6 +233,22 @@ export class TriageWorker {
             updatedCount++
           }
         } catch (err) {
+          // Preempted by an interactive user request: requeue this thread and the remainder
+          // of the batch cleanly without burning retry attempts, then yield.
+          if (err instanceof AIPreemptedError) {
+            const requeueAt = Date.now() + this.debounceMs
+            for (let j = i; j < batch.length; j++) {
+              const [remId, remOpts] = batch[j]
+              const existing = this.queue.get(remId)
+              this.queue.set(remId, {
+                force: Boolean(existing?.force || remOpts.force),
+                skipAgeLimit: Boolean(existing?.skipAgeLimit || remOpts.skipAgeLimit),
+                attempts: existing ? Math.min(existing.attempts, remOpts.attempts) : remOpts.attempts,
+                readyAt: Math.max(requeueAt, existing?.readyAt ?? 0)
+              })
+            }
+            break
+          }
           // Expected when the chosen provider is an agent CLI: incoming mail is not sent to it.
           if (err instanceof UnattendedAINotAllowedError) continue
           const classified = classifyAIError(err)

@@ -5,6 +5,7 @@ import {
   ChevronDown,
   Eye,
   Mic,
+  Pencil,
   Play,
   Plus,
   RefreshCw,
@@ -13,6 +14,7 @@ import {
   Sparkles,
   Trash2,
   Users,
+  X,
   Zap
 } from 'lucide-react'
 import { useAppStore } from '../store/useAppStore'
@@ -20,7 +22,10 @@ import { HabitSuggestionPreview } from './HabitSuggestionPreview'
 import { IntentSlotBar, type IntentSlotSelection } from './intent/IntentSlotBar'
 import { buildAutopilotRuleFromSlots } from '../../../shared/intent-slots'
 import type {
+  AutopilotAction,
+  AutopilotCondition,
   AutopilotRule,
+  AutopilotRulePreviewResult,
   SenderPreference,
   SenderProfile,
   VoiceProfile,
@@ -62,13 +67,14 @@ const STARTER_PROMPTS = [
   'Star urgent emails and notify me'
 ]
 
-function formatConditions(r: AutopilotRule): string[] {
+function formatConditions(r: Pick<AutopilotRule, 'conditions'>): string[] {
   const pills: string[] = []
   const c = r.conditions
   if (c.fromContains) pills.push(`From ${c.fromContains}`)
   if (c.subjectContains) pills.push(`Subject contains "${c.subjectContains}"`)
   if (c.bodyContains) pills.push(`Body contains "${c.bodyContains}"`)
   if (c.category) pills.push(`Category: ${c.category}`)
+  if (c.bundle) pills.push(`Bundle: ${c.bundle}`)
   if (c.hasSignInCode) pills.push('Has 2FA code')
   if (c.olderThanHours) pills.push(`Older than ${c.olderThanHours}h`)
   if (c.aiPrompt) pills.push(`AI check: "${c.aiPrompt}"`)
@@ -148,6 +154,29 @@ export const AutopilotView: React.FC = () => {
   const [buildingRule, setBuildingRule] = useState(false)
   const [runningPass, setRunningPass] = useState(false)
 
+  // Review & Preview Matches step before enabling a newly compiled rule
+  const [pendingRuleReview, setPendingRuleReview] = useState<{
+    rule: Omit<AutopilotRule, 'id' | 'runCount' | 'lastRunAt' | 'createdAt'>
+    usedAI: boolean
+    preview: AutopilotRulePreviewResult | null
+    loadingPreview: boolean
+    saving: boolean
+  } | null>(null)
+
+  // Inline rule editing state
+  const [editingRuleId, setEditingRuleId] = useState<string | null>(null)
+  const [editRuleName, setEditRuleName] = useState('')
+  const [editFromContains, setEditFromContains] = useState('')
+  const [editSubjectContains, setEditSubjectContains] = useState('')
+  const [editBodyContains, setEditBodyContains] = useState('')
+  const [editOlderThanHours, setEditOlderThanHours] = useState('')
+  const [editAiPrompt, setEditAiPrompt] = useState('')
+  const [editActionType, setEditActionType] = useState<AutopilotAction['type']>('archive')
+  const [editFolderName, setEditFolderName] = useState('')
+  const [editRulePreview, setEditRulePreview] = useState<AutopilotRulePreviewResult | null>(null)
+  const [loadingEditPreview, setLoadingEditPreview] = useState(false)
+  const [savingEditRule, setSavingEditRule] = useState(false)
+
   useEffect(() => {
     if (autopilotDraftPrompt) {
       setRulePrompt(autopilotDraftPrompt)
@@ -166,6 +195,9 @@ export const AutopilotView: React.FC = () => {
   const [editStyleSummary, setEditStyleSummary] = useState('')
   const [editGreeting, setEditGreeting] = useState('')
   const [editSignOff, setEditSignOff] = useState('')
+  const [voicePreviewById, setVoicePreviewById] = useState<
+    Record<string, { loading: boolean; sample?: string; providerLabel?: string; error?: string }>
+  >({})
 
   const autoPreDraftPeople = Boolean(settings?.autopilot?.autoPreDraftPeople)
   const preDraftDisabledAccountIds = settings?.autopilot?.preDraftDisabledAccountIds || []
@@ -217,18 +249,151 @@ export const AutopilotView: React.FC = () => {
     setBuildingRule(true)
     try {
       const { rule, usedAI } = await window.glassmail.compileAutopilotRule(text)
+      setPendingRuleReview({
+        rule,
+        usedAI,
+        preview: null,
+        loadingPreview: true,
+        saving: false
+      })
+      try {
+        const preview = await window.glassmail.previewAutopilotRule?.(rule)
+        setPendingRuleReview((cur) => (cur ? { ...cur, preview: preview ?? null, loadingPreview: false } : cur))
+      } catch {
+        setPendingRuleReview((cur) => (cur ? { ...cur, preview: null, loadingPreview: false } : cur))
+      }
+    } finally {
+      setBuildingRule(false)
+    }
+  }
+
+  const handleConfirmPendingRule = async () => {
+    if (!pendingRuleReview || pendingRuleReview.saving) return
+    setPendingRuleReview((cur) => (cur ? { ...cur, saving: true } : cur))
+    try {
       await window.glassmail.saveAutopilotRule({
-        ...rule,
+        ...pendingRuleReview.rule,
         id: '',
         runCount: 0,
         lastRunAt: null,
         createdAt: Date.now()
       })
+      const savedName = pendingRuleReview.rule.name
+      const usedAI = pendingRuleReview.usedAI
+      setPendingRuleReview(null)
       setRulePrompt('')
       await refreshAll()
-      showToast(usedAI ? `AI created rule: ${rule.name}` : `Created rule: ${rule.name}`)
+      showToast(usedAI ? `AI created rule: ${savedName}` : `Created rule: ${savedName}`)
+    } catch (err) {
+      setPendingRuleReview((cur) => (cur ? { ...cur, saving: false } : cur))
+      showToast(err instanceof Error ? err.message : 'Could not save rule', undefined, 4000)
+    }
+  }
+
+  const startEditRule = (rule: AutopilotRule) => {
+    setEditingRuleId(rule.id)
+    setEditRuleName(rule.name)
+    setEditFromContains(rule.conditions.fromContains || '')
+    setEditSubjectContains(rule.conditions.subjectContains || '')
+    setEditBodyContains(rule.conditions.bodyContains || '')
+    setEditOlderThanHours(rule.conditions.olderThanHours ? String(rule.conditions.olderThanHours) : '')
+    setEditAiPrompt(rule.conditions.aiPrompt || '')
+    const primary = rule.actions[0]
+    setEditActionType(primary?.type || 'archive')
+    setEditFolderName(primary?.folderName || '')
+    setEditRulePreview(null)
+  }
+
+  const buildEditedRulePatch = (rule: AutopilotRule): {
+    name: string
+    conditions: AutopilotCondition
+    actions: AutopilotAction[]
+  } => {
+    const conditions: AutopilotCondition = {
+      ...(rule.conditions.category ? { category: rule.conditions.category } : {}),
+      ...(rule.conditions.bundle ? { bundle: rule.conditions.bundle } : {}),
+      ...(rule.conditions.hasSignInCode ? { hasSignInCode: true } : {})
+    }
+    if (editFromContains.trim()) conditions.fromContains = editFromContains.trim()
+    if (editSubjectContains.trim()) conditions.subjectContains = editSubjectContains.trim()
+    if (editBodyContains.trim()) conditions.bodyContains = editBodyContains.trim()
+    const hoursNum = Number(editOlderThanHours.trim())
+    if (editOlderThanHours.trim() && Number.isFinite(hoursNum) && hoursNum > 0) {
+      conditions.olderThanHours = Math.round(hoursNum)
+    }
+    if (editAiPrompt.trim()) conditions.aiPrompt = editAiPrompt.trim()
+
+    const primaryAction: AutopilotAction =
+      editActionType === 'moveToFolder'
+        ? { type: 'moveToFolder', folderName: editFolderName.trim() || 'Archive' }
+        : { type: editActionType }
+    const remainingActions = rule.actions.slice(1)
+    return {
+      name: editRuleName.trim() || rule.name,
+      conditions,
+      actions: [primaryAction, ...remainingActions]
+    }
+  }
+
+  const handlePreviewEditedRule = async (rule: AutopilotRule) => {
+    setLoadingEditPreview(true)
+    try {
+      const patch = buildEditedRulePatch(rule)
+      const preview = await window.glassmail.previewAutopilotRule({
+        ...rule,
+        ...patch
+      })
+      setEditRulePreview(preview)
+    } catch {
+      setEditRulePreview(null)
     } finally {
-      setBuildingRule(false)
+      setLoadingEditPreview(false)
+    }
+  }
+
+  const handleSaveEditedRule = async (rule: AutopilotRule) => {
+    if (savingEditRule) return
+    setSavingEditRule(true)
+    try {
+      const patch = buildEditedRulePatch(rule)
+      const res = await window.glassmail.updateAutopilotRule(rule.id, patch)
+      if (!res.ok) {
+        showToast(res.error || 'Could not update rule', undefined, 4000)
+        return
+      }
+      setEditingRuleId(null)
+      setEditRulePreview(null)
+      await refreshAll()
+      showToast(`Updated rule: ${patch.name}`)
+    } finally {
+      setSavingEditRule(false)
+    }
+  }
+
+  const handlePreviewVoiceSample = async (vp: VoiceProfile) => {
+    setVoicePreviewById((prev) => ({
+      ...prev,
+      [vp.id]: { loading: true }
+    }))
+    try {
+      const res = await window.glassmail.previewVoiceSample({ voice: vp })
+      setVoicePreviewById((prev) => ({
+        ...prev,
+        [vp.id]: {
+          loading: false,
+          sample: res.sample,
+          providerLabel: res.providerLabel,
+          error: res.error
+        }
+      }))
+    } catch (err) {
+      setVoicePreviewById((prev) => ({
+        ...prev,
+        [vp.id]: {
+          loading: false,
+          error: err instanceof Error ? err.message : 'Could not generate sample reply'
+        }
+      }))
     }
   }
 
@@ -785,94 +950,427 @@ export const AutopilotView: React.FC = () => {
               ))}
             </div>
 
+            {/* Review & Preview Matches Card (before enabling a newly compiled rule) */}
+            {pendingRuleReview && (
+              <div
+                data-testid="autopilot-rule-review-card"
+                className="mt-4 rounded-xl border p-4"
+                style={{
+                  background: 'var(--bg-main)',
+                  borderColor: 'color-mix(in srgb, var(--accent) 45%, var(--border-strong))'
+                }}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-[13px] font-semibold" style={{ color: 'var(--text-primary)' }}>
+                    <Eye size={14} style={{ color: 'var(--accent-text)' }} />
+                    <span>Review &amp; Preview Matches</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setPendingRuleReview(null)}
+                    className="rounded-lg p-1 transition hover:bg-[var(--bg-hover)]"
+                    style={{ color: 'var(--text-muted)' }}
+                    aria-label="Cancel rule review"
+                  >
+                    <X size={14} />
+                  </button>
+                </div>
+
+                {!pendingRuleReview.usedAI && (
+                  <div
+                    data-testid="autopilot-heuristic-fallback-notice"
+                    className="mt-2.5 flex items-start gap-2 rounded-lg border px-3 py-2 text-[11.5px]"
+                    style={{
+                      background: 'color-mix(in srgb, #f5b841 10%, var(--bg-elevated))',
+                      borderColor: 'color-mix(in srgb, #f5b841 38%, var(--border-subtle))',
+                      color: 'var(--text-secondary)'
+                    }}
+                  >
+                    <AlertTriangle size={13} className="mt-0.5 shrink-0" style={{ color: '#e5a424' }} />
+                    <span>
+                      Compiled with keyword matching because AI was unavailable or unconfigured — review the conditions below before enabling.
+                    </span>
+                  </div>
+                )}
+
+                <div className="mt-3">
+                  <input
+                    value={pendingRuleReview.rule.name}
+                    onChange={(e) =>
+                      setPendingRuleReview((cur) =>
+                        cur ? { ...cur, rule: { ...cur.rule, name: e.target.value } } : cur
+                      )
+                    }
+                    aria-label="Rule name"
+                    className="w-full rounded-lg border bg-transparent px-2.5 py-1.5 text-[13px] font-semibold outline-none"
+                    style={{ borderColor: 'var(--border-strong)', color: 'var(--text-primary)' }}
+                  />
+                  <div className="mt-2 flex flex-wrap items-center gap-1.5 text-[11px]">
+                    {formatConditions(pendingRuleReview.rule).map((c, idx) => (
+                      <span
+                        key={idx}
+                        className="rounded-md px-2 py-0.5"
+                        style={{ background: 'var(--bg-elevated)', color: 'var(--text-secondary)' }}
+                      >
+                        {c}
+                      </span>
+                    ))}
+                    <span style={{ color: 'var(--text-muted)' }}>→</span>
+                    {pendingRuleReview.rule.actions.map((a, idx) => (
+                      <span
+                        key={idx}
+                        className="rounded-md px-2 py-0.5 font-medium"
+                        style={{ background: 'var(--accent-soft)', color: 'var(--accent-text)' }}
+                      >
+                        {formatActionLabel(a)}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+
+                <div
+                  className="mt-3 rounded-lg border p-3 text-[12px]"
+                  style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
+                >
+                  {pendingRuleReview.loadingPreview ? (
+                    <div className="flex items-center gap-2" style={{ color: 'var(--text-secondary)' }}>
+                      <RefreshCw size={12} className="animate-spin" />
+                      <span>Checking current inbox for matching emails…</span>
+                    </div>
+                  ) : pendingRuleReview.preview ? (
+                    <>
+                      <div className="font-medium" style={{ color: 'var(--text-primary)' }}>
+                        Matched {pendingRuleReview.preview.matchedCount} of {pendingRuleReview.preview.scannedCount}{' '}
+                        inbox email{pendingRuleReview.preview.scannedCount === 1 ? '' : 's'}
+                        {pendingRuleReview.preview.skippedBySafetyCount > 0 && (
+                          <span className="font-normal" style={{ color: 'var(--text-muted)' }}>
+                            {' '}
+                            · {pendingRuleReview.preview.skippedBySafetyCount} skipped by safety rules
+                          </span>
+                        )}
+                      </div>
+                      {pendingRuleReview.preview.matches.length > 0 ? (
+                        <div className="mt-2 max-h-40 space-y-1 overflow-y-auto">
+                          {pendingRuleReview.preview.matches.slice(0, 8).map((m) => (
+                            <button
+                              key={m.threadId}
+                              type="button"
+                              onClick={() => {
+                                setActiveView('mail')
+                                void selectThread(m.threadId)
+                              }}
+                              className="block w-full truncate rounded px-1.5 py-0.5 text-left text-[11.5px] transition hover:bg-[var(--bg-hover)]"
+                              style={{ color: 'var(--text-secondary)' }}
+                            >
+                              <span className="font-medium" style={{ color: 'var(--text-primary)' }}>
+                                {m.fromName || m.fromEmail}
+                              </span>{' '}
+                              · {m.subject || '(no subject)'}
+                            </button>
+                          ))}
+                        </div>
+                      ) : (
+                        <p className="mt-1 text-[11.5px]" style={{ color: 'var(--text-muted)' }}>
+                          No current inbox emails match — this rule will apply to future incoming mail.
+                        </p>
+                      )}
+                    </>
+                  ) : (
+                    <p className="text-[11.5px]" style={{ color: 'var(--text-muted)' }}>
+                      Preview unavailable — review the conditions above before enabling.
+                    </p>
+                  )}
+                </div>
+
+                <div className="mt-3 flex flex-wrap items-center justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setPendingRuleReview(null)}
+                    className="rounded-lg border px-3 py-1.5 text-[12px] font-medium transition hover:bg-[var(--bg-hover)]"
+                    style={{ borderColor: 'var(--border-strong)', color: 'var(--text-secondary)' }}
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    disabled={pendingRuleReview.saving}
+                    onClick={() => void handleConfirmPendingRule()}
+                    className="inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-[12px] font-semibold text-white transition hover:opacity-90 disabled:opacity-50"
+                    style={{ background: 'var(--accent-btn)' }}
+                  >
+                    <Check size={13} />
+                    {pendingRuleReview.saving ? 'Enabling…' : 'Enable Rule'}
+                  </button>
+                </div>
+              </div>
+            )}
+
             {/* Active Rules List */}
             {autopilotRules.length > 0 && (
               <div className="mt-4 space-y-2">
-                {autopilotRules.map((rule) => (
+                {autopilotRules.map((rule) => {
+                  const isEditingThisRule = editingRuleId === rule.id
+                  return (
                   <div
                     key={rule.id}
-                    className="flex items-start justify-between gap-3 rounded-xl border p-3.5"
+                    className="rounded-xl border p-3.5"
                     style={{
                       background: 'var(--bg-main)',
-                      borderColor: 'var(--border-subtle)',
-                      opacity: rule.enabled ? 1 : 0.55
+                      borderColor: isEditingThisRule
+                        ? 'color-mix(in srgb, var(--accent) 45%, var(--border-strong))'
+                        : 'var(--border-subtle)',
+                      opacity: rule.enabled || isEditingThisRule ? 1 : 0.55
                     }}
                   >
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-2">
-                        <span className="text-[13px] font-semibold">{rule.name}</span>
-                        {rule.source === 'learned' && (
-                          <span
-                            className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-semibold"
-                            style={{ background: 'var(--accent-soft)', color: 'var(--accent-text)' }}
-                          >
-                            <Sparkles size={9} /> Learned
-                          </span>
-                        )}
-                        {rule.runCount > 0 && (
-                          <span
-                            className="rounded-full px-2 py-0.5 text-[10.5px]"
-                            style={{ background: 'var(--bg-elevated)', color: 'var(--text-muted)' }}
-                          >
-                            Ran {rule.runCount}×
-                          </span>
-                        )}
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-2">
+                          <span className="text-[13px] font-semibold">{rule.name}</span>
+                          {rule.source === 'learned' && (
+                            <span
+                              className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-semibold"
+                              style={{ background: 'var(--accent-soft)', color: 'var(--accent-text)' }}
+                            >
+                              <Sparkles size={9} /> Learned
+                            </span>
+                          )}
+                          {rule.runCount > 0 && (
+                            <span
+                              className="rounded-full px-2 py-0.5 text-[10.5px]"
+                              style={{ background: 'var(--bg-elevated)', color: 'var(--text-muted)' }}
+                            >
+                              Ran {rule.runCount}×
+                            </span>
+                          )}
+                        </div>
+                        <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[11px]">
+                          {formatConditions(rule).map((c, idx) => (
+                            <span
+                              key={idx}
+                              className="rounded-md px-2 py-0.5"
+                              style={{ background: 'var(--bg-elevated)', color: 'var(--text-secondary)' }}
+                            >
+                              {c}
+                            </span>
+                          ))}
+                          <span style={{ color: 'var(--text-muted)' }}>→</span>
+                          {rule.actions.map((a, idx) => (
+                            <span
+                              key={idx}
+                              className="rounded-md px-2 py-0.5 font-medium"
+                              style={{ background: 'var(--accent-soft)', color: 'var(--accent-text)' }}
+                            >
+                              {formatActionLabel(a)}
+                            </span>
+                          ))}
+                        </div>
                       </div>
-                      <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[11px]">
-                        {formatConditions(rule).map((c, idx) => (
+
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            isEditingThisRule ? setEditingRuleId(null) : startEditRule(rule)
+                          }
+                          className="rounded-lg p-1.5 transition hover:bg-[var(--bg-hover)]"
+                          style={{ color: isEditingThisRule ? 'var(--accent-text)' : 'var(--text-secondary)' }}
+                          title="Edit rule"
+                          aria-label={`Edit rule ${rule.name}`}
+                        >
+                          <Pencil size={13.5} />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            await window.glassmail.toggleAutopilotRule(rule.id, !rule.enabled)
+                            await refreshAll()
+                          }}
+                          className="relative h-5 w-9 rounded-full transition"
+                          style={{ background: rule.enabled ? 'var(--accent)' : 'var(--border-strong)' }}
+                          title={rule.enabled ? 'Pause rule' : 'Enable rule'}
+                        >
                           <span
-                            key={idx}
-                            className="rounded-md px-2 py-0.5"
-                            style={{ background: 'var(--bg-elevated)', color: 'var(--text-secondary)' }}
-                          >
-                            {c}
-                          </span>
-                        ))}
-                        <span style={{ color: 'var(--text-muted)' }}>→</span>
-                        {rule.actions.map((a, idx) => (
-                          <span
-                            key={idx}
-                            className="rounded-md px-2 py-0.5 font-medium"
-                            style={{ background: 'var(--accent-soft)', color: 'var(--accent-text)' }}
-                          >
-                            {formatActionLabel(a)}
-                          </span>
-                        ))}
+                            className="absolute top-0.5 h-4 w-4 rounded-full bg-white shadow transition-all"
+                            style={{ left: rule.enabled ? '18px' : '2px' }}
+                          />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            await window.glassmail.deleteAutopilotRule(rule.id)
+                            await refreshAll()
+                            showToast('Deleted rule')
+                          }}
+                          className="rounded-lg p-1.5 transition hover:bg-[var(--bg-hover)]"
+                          style={{ color: 'var(--danger)' }}
+                          title="Delete rule"
+                        >
+                          <Trash2 size={14} />
+                        </button>
                       </div>
                     </div>
 
-                    <div className="flex shrink-0 items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={async () => {
-                          await window.glassmail.toggleAutopilotRule(rule.id, !rule.enabled)
-                          await refreshAll()
-                        }}
-                        className="relative h-5 w-9 rounded-full transition"
-                        style={{ background: rule.enabled ? 'var(--accent)' : 'var(--border-strong)' }}
-                        title={rule.enabled ? 'Pause rule' : 'Enable rule'}
+                    {isEditingThisRule && (
+                      <div
+                        data-testid="autopilot-rule-inline-editor"
+                        className="mt-3 space-y-2.5 border-t pt-3"
+                        style={{ borderColor: 'var(--border-subtle)' }}
                       >
-                        <span
-                          className="absolute top-0.5 h-4 w-4 rounded-full bg-white shadow transition-all"
-                          style={{ left: rule.enabled ? '18px' : '2px' }}
-                        />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={async () => {
-                          await window.glassmail.deleteAutopilotRule(rule.id)
-                          await refreshAll()
-                          showToast('Deleted rule')
-                        }}
-                        className="rounded-lg p-1.5 transition hover:bg-[var(--bg-hover)]"
-                        style={{ color: 'var(--danger)' }}
-                        title="Delete rule"
-                      >
-                        <Trash2 size={14} />
-                      </button>
-                    </div>
+                        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                          <label className="block text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                            Rule name
+                            <input
+                              value={editRuleName}
+                              onChange={(e) => setEditRuleName(e.target.value)}
+                              className="mt-1 w-full rounded-lg border bg-transparent px-2.5 py-1.5 text-[12px] outline-none"
+                              style={{ borderColor: 'var(--border-strong)', color: 'var(--text-primary)' }}
+                            />
+                          </label>
+                          <label className="block text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                            From (email or @domain)
+                            <input
+                              value={editFromContains}
+                              onChange={(e) => setEditFromContains(e.target.value)}
+                              placeholder="e.g. @billing.example.com"
+                              className="mt-1 w-full rounded-lg border bg-transparent px-2.5 py-1.5 text-[12px] outline-none"
+                              style={{ borderColor: 'var(--border-strong)', color: 'var(--text-primary)' }}
+                            />
+                          </label>
+                          <label className="block text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                            Subject contains
+                            <input
+                              value={editSubjectContains}
+                              onChange={(e) => setEditSubjectContains(e.target.value)}
+                              placeholder="e.g. Invoice"
+                              className="mt-1 w-full rounded-lg border bg-transparent px-2.5 py-1.5 text-[12px] outline-none"
+                              style={{ borderColor: 'var(--border-strong)', color: 'var(--text-primary)' }}
+                            />
+                          </label>
+                          <label className="block text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                            Body contains
+                            <input
+                              value={editBodyContains}
+                              onChange={(e) => setEditBodyContains(e.target.value)}
+                              placeholder="Optional text match"
+                              className="mt-1 w-full rounded-lg border bg-transparent px-2.5 py-1.5 text-[12px] outline-none"
+                              style={{ borderColor: 'var(--border-strong)', color: 'var(--text-primary)' }}
+                            />
+                          </label>
+                          <label className="block text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                            Older than (hours)
+                            <input
+                              type="number"
+                              min={0}
+                              value={editOlderThanHours}
+                              onChange={(e) => setEditOlderThanHours(e.target.value)}
+                              placeholder="Optional"
+                              className="mt-1 w-full rounded-lg border bg-transparent px-2.5 py-1.5 text-[12px] outline-none"
+                              style={{ borderColor: 'var(--border-strong)', color: 'var(--text-primary)' }}
+                            />
+                          </label>
+                          <label className="block text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                            Action
+                            <select
+                              value={editActionType}
+                              onChange={(e) => setEditActionType(e.target.value as AutopilotAction['type'])}
+                              className="mt-1 w-full rounded-lg border px-2.5 py-1.5 text-[12px] outline-none"
+                              style={{
+                                background: 'var(--bg-elevated)',
+                                borderColor: 'var(--border-strong)',
+                                color: 'var(--text-primary)'
+                              }}
+                            >
+                              <option value="archive">Archive</option>
+                              <option value="trash">Move to Trash</option>
+                              <option value="markRead">Mark read</option>
+                              <option value="star">Star</option>
+                              <option value="moveToFolder">Move to folder</option>
+                              <option value="notify">Desktop notify</option>
+                              <option value="preDraft">Pre-draft reply</option>
+                            </select>
+                          </label>
+                        </div>
+
+                        {editActionType === 'moveToFolder' && (
+                          <label className="block text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                            Destination folder
+                            <input
+                              value={editFolderName}
+                              onChange={(e) => setEditFolderName(e.target.value)}
+                              placeholder="e.g. Receipts"
+                              className="mt-1 w-full rounded-lg border bg-transparent px-2.5 py-1.5 text-[12px] outline-none"
+                              style={{ borderColor: 'var(--border-strong)', color: 'var(--text-primary)' }}
+                            />
+                          </label>
+                        )}
+
+                        <label className="block text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                          Optional AI check prompt
+                          <input
+                            value={editAiPrompt}
+                            onChange={(e) => setEditAiPrompt(e.target.value)}
+                            placeholder="Optional yes/no AI check"
+                            className="mt-1 w-full rounded-lg border bg-transparent px-2.5 py-1.5 text-[12px] outline-none"
+                            style={{ borderColor: 'var(--border-strong)', color: 'var(--text-primary)' }}
+                          />
+                        </label>
+
+                        {editRulePreview && (
+                          <div
+                            className="rounded-lg border px-3 py-2 text-[11.5px]"
+                            style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
+                          >
+                            <span className="font-medium" style={{ color: 'var(--text-primary)' }}>
+                              Matched {editRulePreview.matchedCount} of {editRulePreview.scannedCount} inbox emails
+                            </span>
+                            {editRulePreview.matches.slice(0, 3).map((m) => (
+                              <div key={m.threadId} className="mt-0.5 truncate" style={{ color: 'var(--text-secondary)' }}>
+                                {m.fromName || m.fromEmail} · {m.subject || '(no subject)'}
+                              </div>
+                            ))}
+                          </div>
+                        )}
+
+                        <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                          <button
+                            type="button"
+                            disabled={loadingEditPreview}
+                            onClick={() => void handlePreviewEditedRule(rule)}
+                            className="inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[11.5px] font-medium transition hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                            style={{ borderColor: 'var(--border-strong)', color: 'var(--text-secondary)' }}
+                          >
+                            <Eye size={12} />
+                            {loadingEditPreview ? 'Checking…' : 'Preview matches'}
+                          </button>
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditingRuleId(null)
+                                setEditRulePreview(null)
+                              }}
+                              className="rounded-lg px-2.5 py-1.5 text-[11.5px] transition hover:bg-[var(--bg-hover)]"
+                              style={{ color: 'var(--text-secondary)' }}
+                            >
+                              Cancel
+                            </button>
+                            <button
+                              type="button"
+                              disabled={savingEditRule}
+                              onClick={() => void handleSaveEditedRule(rule)}
+                              className="inline-flex items-center gap-1 rounded-lg px-3 py-1.5 text-[11.5px] font-semibold text-white transition hover:opacity-90 disabled:opacity-50"
+                              style={{ background: 'var(--accent-btn)' }}
+                            >
+                              <Check size={12} />
+                              {savingEditRule ? 'Saving…' : 'Save Changes'}
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    )}
                   </div>
-                ))}
+                  )
+                })}
               </div>
             )}
           </section>
@@ -1114,10 +1612,60 @@ export const AutopilotView: React.FC = () => {
                           </div>
                         </div>
                       )}
+                      {learned && voicePreviewById[learned.id] && (
+                        <div
+                          data-testid="voice-preview-result"
+                          className="mt-3 rounded-lg border p-2.5 text-[11.5px]"
+                          style={{
+                            background: 'var(--bg-elevated)',
+                            borderColor: 'color-mix(in srgb, var(--accent) 32%, var(--border-subtle))'
+                          }}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-semibold" style={{ color: 'var(--accent-text)' }}>
+                              Sample reply preview
+                              {voicePreviewById[learned.id].providerLabel
+                                ? ` · ${voicePreviewById[learned.id].providerLabel}`
+                                : ''}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setVoicePreviewById((prev) => {
+                                  const next = { ...prev }
+                                  delete next[learned.id]
+                                  return next
+                                })
+                              }
+                              className="rounded p-0.5 hover:bg-[var(--bg-hover)]"
+                              style={{ color: 'var(--text-muted)' }}
+                              aria-label="Close voice preview"
+                            >
+                              <X size={12} />
+                            </button>
+                          </div>
+                          {voicePreviewById[learned.id].loading ? (
+                            <p className="mt-1.5" style={{ color: 'var(--text-muted)' }}>
+                              Drafting sample reply in this voice…
+                            </p>
+                          ) : voicePreviewById[learned.id].error ? (
+                            <p className="mt-1.5" style={{ color: 'var(--danger)' }}>
+                              {voicePreviewById[learned.id].error}
+                            </p>
+                          ) : (
+                            <div
+                              className="mt-1.5 whitespace-pre-wrap leading-relaxed"
+                              style={{ color: 'var(--text-primary)' }}
+                            >
+                              {voicePreviewById[learned.id].sample}
+                            </div>
+                          )}
+                        </div>
+                      )}
                     </div>
 
                     <div className="mt-3 flex items-center justify-between gap-2 pt-2">
-                      <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
+                      <div className="flex flex-wrap items-center gap-2">
                         <button
                           type="button"
                           disabled={Boolean(learningKind)}
@@ -1132,6 +1680,23 @@ export const AutopilotView: React.FC = () => {
                           <Sparkles size={13} style={{ color: 'var(--accent-text)' }} />
                           {isLearning ? 'Analyzing sent emails…' : learned ? 'Re-learn Voice' : 'Learn My Voice'}
                         </button>
+                        {learned && (
+                          <button
+                            type="button"
+                            data-testid="voice-preview-btn"
+                            disabled={Boolean(voicePreviewById[learned.id]?.loading)}
+                            onClick={() => void handlePreviewVoiceSample(learned)}
+                            className="inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-[11.5px] font-medium transition hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                            style={{
+                              borderColor: 'var(--border-strong)',
+                              color: 'var(--text-secondary)'
+                            }}
+                            title="Generate a sample reply using this voice"
+                          >
+                            <Play size={11} />
+                            <span>Test voice on sample email</span>
+                          </button>
+                        )}
                         {learned && (learned.lastLearnedAt || learned.updatedAt) && (
                           <span
                             className="text-[10.5px]"
@@ -1187,7 +1752,8 @@ export const AutopilotView: React.FC = () => {
                     (log.actionType === 'archive' ||
                       log.actionType === 'trash' ||
                       log.actionType === 'moveToFolder' ||
-                      Boolean(log.undoAction && log.threadId))
+                      Boolean(log.undoAction && log.threadId) ||
+                      Boolean(log.undoActions && log.undoActions.length > 0 && log.threadId))
                   const isUndoing = busyUndoLogId === log.id
                   return (
                     <div
