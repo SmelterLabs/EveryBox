@@ -657,6 +657,13 @@ export interface AssistantCard {
   reason: string
 }
 
+export interface AssistantHistoryTurn {
+  question: string
+  answer: string
+  referencedThreadIds?: string[]
+  referencedEventIds?: string[]
+}
+
 export type AssistantProposedAction =
   | {
       id: string
@@ -685,8 +692,50 @@ export type AssistantProposedAction =
       folderName: string
       preview: { threadId: string; from: string; subject: string }[]
     }
+  | {
+      id: string
+      type: 'create_calendar_event'
+      label: string
+      description: string
+      event: {
+        title: string
+        startAt: number
+        endAt: number
+        allDay: boolean
+        location?: string
+        description?: string
+        attendees?: string[]
+        accountId?: string
+      }
+    }
+  | {
+      id: string
+      type: 'find_free_slots'
+      label: string
+      description: string
+      durationMinutes: number
+      rangeStartAt: number
+      rangeEndAt: number
+      slots: { startAt: number; endAt: number; label: string }[]
+    }
+  | {
+      id: string
+      type: 'draft_reply'
+      label: string
+      description: string
+      threadId: string
+      accountId: string
+      to: string
+      subject: string
+      instruction: string
+      draftBody?: string
+      preview: { threadId: string; from: string; subject: string }[]
+    }
 
 export interface AssistantResponse {
+  ok: boolean
+  error?: string
+  retryable?: boolean
   summary: string
   counts: { needsYou: number; worthALook: number; updates: number }
   dateRange: string
