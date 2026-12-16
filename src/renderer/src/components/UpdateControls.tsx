@@ -56,8 +56,8 @@ export const RunningVersionBadge: React.FC<{ compact?: boolean; bare?: boolean }
       aria-label={`${label} — open Updates settings`}
       className={
         bare
-          ? 'app-no-drag inline-flex shrink-0 items-center font-mono text-[11px] tabular-nums opacity-85 transition hover:underline hover:opacity-100'
-          : `app-no-drag inline-flex shrink-0 items-center rounded-full border font-mono tabular-nums transition hover:bg-[var(--bg-hover)] ${
+          ? 'app-no-drag inline-flex shrink-0 items-center whitespace-nowrap font-mono text-[11px] tabular-nums opacity-85 transition hover:underline hover:opacity-100'
+          : `app-no-drag inline-flex shrink-0 items-center whitespace-nowrap rounded-full border font-mono tabular-nums transition hover:bg-[var(--bg-hover)] ${
               compact ? 'px-2 py-0.5 text-[10.5px]' : 'px-2.5 py-0.5 text-[11px]'
             }`
       }
