@@ -104,8 +104,9 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
   const readerWidthMode = settings?.readerWidth || 'comfortable'
   const readerMaxWidth =
     readerWidthMode === 'narrow' ? '640px' : readerWidthMode === 'wide' ? 'none' : '880px'
-  const readerBodyScale =
-    readerWidthMode === 'narrow' ? 1 : readerWidthMode === 'wide' ? 1.35 : 1.15
+  // Keep incoming email HTML at native 1.0 scale across width modes so 600px newsletters
+  // stay crisp without blurry horizontal overflow; manual zoom still works via usePaneZoom.
+  const readerBodyScale = 1
   const { ref: zoomRef, zoom, zoomBadge } = usePaneZoom<HTMLDivElement>('reader')
 
   const [summary, setSummary] = useState<ThreadAISummary | null>(null)

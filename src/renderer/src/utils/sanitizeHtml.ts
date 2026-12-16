@@ -5,17 +5,25 @@ import DOMPurify from 'dompurify'
 // Allow safe URI schemes plus non-scheme values (no leading "scheme:"), while enforcing the
 // strict URI allowlist on actual URI-bearing attributes in afterSanitizeAttributes.
 const EMAIL_ALLOWED_URI_REGEXP =
-  /^(?:(?:https?|mailto|tel):|data:image\/(?:png|jpe?g|gif|webp);base64,|cid:|#|[^a-z]|[a-z+.-]+(?:[^a-z+.-:]|$))/i
+  /^(?:(?:https?|mailto|tel):|data:image\/(?:png|jpe?g|gif|webp|bmp|avif);base64,|cid:|#|[^a-z]|[a-z+.-]+(?:[^a-z+.-:]|$))/i
 
 // Every URL in an email must name its scheme. A relative URL would resolve against the
 // app's own file: page, so "/\server\share\x.png" becomes a network-share request and
 // "/C:/..." a local file.
 const STRICT_EMAIL_URI_REGEXP =
-  /^(?:(?:https?|mailto|tel):|data:image\/(?:png|jpe?g|gif|webp);base64,|cid:|#)/i
+  /^(?:(?:https?|mailto|tel):|data:image\/(?:png|jpe?g|gif|webp|bmp|avif);base64,|cid:|#)/i
 
-const SAFE_CSS_URL = String.raw`(?:https?:|cid:|data:image\/(?:png|jpe?g|gif|webp)[;,])`
+const SAFE_CSS_URL = String.raw`(?:https?:|cid:|data:image\/(?:png|jpe?g|gif|webp|bmp|avif)[;,])`
 
 const URI_ATTRIBUTES = ['href', 'src', 'background', 'cite', 'poster']
+
+const PRESERVED_BODY_ATTRS = ['style', 'bgcolor', 'background', 'text', 'dir', 'lang', 'class', 'id'] as const
+
+export interface SanitizedEmailHtml {
+  html: string
+  remoteBlocked: boolean
+  bodyAttrs: Record<string, string>
+}
 
 let hooksRegistered = false
 
@@ -69,13 +77,239 @@ function stripDangerousCss(css: string): string {
     .replace(/</g, '\\3c ')
 }
 
+const NESTED_AT_RULES = /^@(?:media|supports|layer|container|document|scope)\b/i
+
+function remapSingleSelector(selector: string): string {
+  // Rewrite standalone `html` and `body` type selectors to `.email-root` while skipping
+  // quoted strings and `[...]` attribute selectors.
+  let out = ''
+  let i = 0
+  let attrDepth = 0
+  let quote: string | null = null
+
+  while (i < selector.length) {
+    const ch = selector[i]
+    if (quote) {
+      out += ch
+      if (ch === quote) quote = null
+      i++
+      continue
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch
+      out += ch
+      i++
+      continue
+    }
+    if (ch === '[') {
+      attrDepth++
+      out += ch
+      i++
+      continue
+    }
+    if (ch === ']') {
+      if (attrDepth > 0) attrDepth--
+      out += ch
+      i++
+      continue
+    }
+
+    if (attrDepth === 0) {
+      const rest = selector.slice(i)
+      const match = rest.match(/^(?:html|body)(?![a-z0-9_-])/i)
+      if (match) {
+        const prev = i > 0 ? selector[i - 1] : ''
+        // Only treat as a type selector when preceded by start, whitespace, combinator, or `(`
+        if (!prev || /[\s>+~(]/.test(prev)) {
+          out += '.email-root'
+          i += match[0].length
+          continue
+        }
+      }
+    }
+
+    out += ch
+    i++
+  }
+
+  // Collapse redundant `html body` / `html > body` remaps into a single `.email-root`
+  return out.replace(/\.email-root(?:\s*(?:>\s*)?\.email-root)+/g, '.email-root')
+}
+
+function remapSelectorList(prelude: string): string {
+  const parts: string[] = []
+  let current = ''
+  let parenDepth = 0
+  let bracketDepth = 0
+  let quote: string | null = null
+
+  for (let i = 0; i < prelude.length; i++) {
+    const ch = prelude[i]
+    if (quote) {
+      current += ch
+      if (ch === quote) quote = null
+      continue
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch
+      current += ch
+      continue
+    }
+    if (ch === '(') parenDepth++
+    else if (ch === ')' && parenDepth > 0) parenDepth--
+    else if (ch === '[') bracketDepth++
+    else if (ch === ']' && bracketDepth > 0) bracketDepth--
+
+    if (ch === ',' && parenDepth === 0 && bracketDepth === 0) {
+      parts.push(current)
+      current = ''
+      continue
+    }
+    current += ch
+  }
+  parts.push(current)
+
+  const seen = new Set<string>()
+  const remapped: string[] = []
+  const lastTrailing = parts[parts.length - 1]?.match(/\s*$/)?.[0] ?? ''
+  for (const part of parts) {
+    const leading = part.match(/^\s*/)?.[0] ?? ''
+    const trailing = part.match(/\s*$/)?.[0] ?? ''
+    const trimmed = part.trim()
+    if (!trimmed) {
+      remapped.push(part)
+      continue
+    }
+    const next = remapSingleSelector(trimmed)
+    if (seen.has(next)) continue
+    seen.add(next)
+    remapped.push(`${leading}${next}${trailing}`)
+  }
+
+  let joined = remapped.join(',')
+  if (lastTrailing && !joined.endsWith(lastTrailing)) {
+    joined = joined.replace(/\s*$/, '') + lastTrailing
+  }
+  return joined
+}
+
+/**
+ * Remaps `html` and `body` selectors in sanitized `<style>` blocks to `.email-root`
+ * so document-level email styles (canvas background, default font, margins) apply
+ * faithfully inside the Shadow DOM container.
+ */
+export function remapDocumentSelectors(css: string): string {
+  if (!/\b(?:html|body)\b/i.test(css)) return css
+
+  const parseBlock = (src: string, start: number): { out: string; nextIndex: number } => {
+    let out = ''
+    let prelude = ''
+    let i = start
+    let quote: string | null = null
+
+    while (i < src.length) {
+      const ch = src[i]
+      if (quote) {
+        prelude += ch
+        if (ch === quote) quote = null
+        i++
+        continue
+      }
+      if (ch === '"' || ch === "'") {
+        quote = ch
+        prelude += ch
+        i++
+        continue
+      }
+      if (ch === '}') {
+        out += prelude
+        return { out, nextIndex: i }
+      }
+      if (ch === ';') {
+        out += prelude + ';'
+        prelude = ''
+        i++
+        continue
+      }
+      if (ch === '{') {
+        const trimmedPrelude = prelude.trim()
+        if (trimmedPrelude.startsWith('@')) {
+          out += prelude + '{'
+          if (NESTED_AT_RULES.test(trimmedPrelude)) {
+            const nested = parseBlock(src, i + 1)
+            out += nested.out
+            i = nested.nextIndex
+            if (i < src.length && src[i] === '}') {
+              out += '}'
+              i++
+            }
+          } else {
+            // Non-nested at-rule (@font-face, @keyframes, @page): copy verbatim until matching `}`
+            let depth = 1
+            let j = i + 1
+            let innerQuote: string | null = null
+            while (j < src.length && depth > 0) {
+              const c = src[j]
+              if (innerQuote) {
+                if (c === innerQuote) innerQuote = null
+              } else if (c === '"' || c === "'") {
+                innerQuote = c
+              } else if (c === '{') {
+                depth++
+              } else if (c === '}') {
+                depth--
+              }
+              j++
+            }
+            out += src.slice(i + 1, j)
+            i = j
+          }
+          prelude = ''
+          continue
+        }
+
+        // Regular style rule: remap selector prelude, copy declaration block verbatim
+        out += remapSelectorList(prelude) + '{'
+        let depth = 1
+        let j = i + 1
+        let innerQuote: string | null = null
+        while (j < src.length && depth > 0) {
+          const c = src[j]
+          if (innerQuote) {
+            if (c === innerQuote) innerQuote = null
+          } else if (c === '"' || c === "'") {
+            innerQuote = c
+          } else if (c === '{') {
+            depth++
+          } else if (c === '}') {
+            depth--
+          }
+          j++
+        }
+        out += src.slice(i + 1, j)
+        i = j
+        prelude = ''
+        continue
+      }
+
+      prelude += ch
+      i++
+    }
+
+    out += prelude
+    return { out, nextIndex: i }
+  }
+
+  return parseBlock(css, 0).out
+}
+
 function ensureHooks(): void {
   if (hooksRegistered) return
   hooksRegistered = true
 
   DOMPurify.addHook('uponSanitizeElement', (node, data) => {
     if (data.tagName === 'style' && node.textContent) {
-      node.textContent = stripDangerousCss(node.textContent)
+      node.textContent = remapDocumentSelectors(stripDangerousCss(node.textContent))
     }
   })
 
@@ -147,13 +381,14 @@ export function plainTextToSafeHtml(text: string): string {
 export function sanitizeEmailHtml(
   rawHtml: string,
   { blockRemote = false } = {}
-): { html: string; remoteBlocked: boolean } {
-  if (!rawHtml) return { html: '', remoteBlocked: false }
+): SanitizedEmailHtml {
+  if (!rawHtml) return { html: '', remoteBlocked: false, bodyAttrs: {} }
   ensureHooks()
   remotePolicy = { block: blockRemote, blocked: false }
-  const html = DOMPurify.sanitize(rawHtml, {
+  const docEl = DOMPurify.sanitize(rawHtml, {
     USE_PROFILES: { html: true },
-    FORCE_BODY: true,
+    WHOLE_DOCUMENT: true,
+    RETURN_DOM: true,
     ADD_TAGS: ['style'],
     FORBID_TAGS: [
       'script',
@@ -198,8 +433,36 @@ export function sanitizeEmailHtml(
     ],
     ALLOW_DATA_ATTR: false,
     ALLOWED_URI_REGEXP: EMAIL_ALLOWED_URI_REGEXP
-  })
+  }) as unknown as HTMLElement
+
+  const headEl = docEl.querySelector('head')
+  const bodyEl = docEl.querySelector('body') || docEl
+
+  const headStyles = headEl
+    ? Array.from(headEl.querySelectorAll('style'))
+        .map((s) => s.outerHTML)
+        .join('')
+    : ''
+
+  const bodyAttrs: Record<string, string> = {}
+  for (const attr of PRESERVED_BODY_ATTRS) {
+    const val = bodyEl.getAttribute(attr)
+    if (val !== null && val.trim() !== '') {
+      bodyAttrs[attr] = val
+    }
+  }
+  // Inherit dir / lang from <html> when not set on <body>
+  for (const attr of ['dir', 'lang'] as const) {
+    if (!bodyAttrs[attr]) {
+      const val = docEl.getAttribute(attr)
+      if (val !== null && val.trim() !== '') {
+        bodyAttrs[attr] = val
+      }
+    }
+  }
+
+  const html = `${headStyles}${bodyEl.innerHTML}`
   const remoteBlocked = remotePolicy.blocked
   remotePolicy = { block: false, blocked: false }
-  return { html, remoteBlocked }
+  return { html, remoteBlocked, bodyAttrs }
 }
