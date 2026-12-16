@@ -72,6 +72,13 @@ export const AssistantView: React.FC<{ width?: number }> = ({ width = 390 }) => 
     opts?: { alsoApplyExisting?: boolean }
   ) => {
     if (busyActionId) return
+    if (
+      action.type === 'create_calendar_event' ||
+      action.type === 'find_free_slots' ||
+      action.type === 'draft_reply'
+    ) {
+      return
+    }
     setBusyActionId(action.id)
     // Acts on exactly the threads the card lists
     const shownIds = action.preview.map((p) => p.threadId)
@@ -448,6 +455,29 @@ export const AssistantView: React.FC<{ width?: number }> = ({ width = 390 }) => 
                                     </button>
                                   )}
                                 </div>
+                              </div>
+                            )
+                          }
+
+                          if (
+                            action.type === 'create_calendar_event' ||
+                            action.type === 'find_free_slots' ||
+                            action.type === 'draft_reply'
+                          ) {
+                            return (
+                              <div
+                                key={action.id}
+                                className="rounded-xl border p-3"
+                                style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
+                              >
+                                <div className="text-[12.5px] font-semibold" style={{ color: 'var(--text-primary)' }}>
+                                  {action.label}
+                                </div>
+                                {action.description && (
+                                  <div className="mt-0.5 text-[11.5px]" style={{ color: 'var(--text-muted)' }}>
+                                    {action.description}
+                                  </div>
+                                )}
                               </div>
                             )
                           }
