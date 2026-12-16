@@ -1172,6 +1172,8 @@ export interface AppVersionInfo {
   isGitCheckout: boolean
   isPackaged: boolean
   gitBranch?: string
+  /** Full commit SHA the running process was started from (git checkouts only). */
+  runningSha?: string
   companionBridgeActive: boolean
 }
 
@@ -1198,6 +1200,11 @@ export interface AppUpdateStatus {
   canAutoApply: boolean
   applyMode: UpdateApplyMode
   applyBlockedReason?: string
+  /**
+   * The git checkout on disk already holds newer commits than the running process
+   * (for example after a manual `git pull`); applying only needs a rebuild and restart.
+   */
+  restartRequired?: boolean
   companionBridgeActive: boolean
   progress?: UpdateProgressEvent
   checkedAt: number

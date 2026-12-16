@@ -566,6 +566,138 @@ describe('applyAppUpdate & progress events', () => {
   })
 })
 
+describe('checkout moved underneath the running app', () => {
+  // The app started on c0326e7 (v0.2.1+109). While it ran, the checkout was pulled to the
+  // v0.3.0 release commit a8495e1, which is also origin/main. The disk is "up to date";
+  // the running build is not.
+  const RUNNING_SHA = 'c0326e7' + '0'.repeat(33)
+  const bootIdentity = {
+    appVersion: '0.2.1',
+    baseTag: 'v0.2.1',
+    commitsAhead: 109,
+    shortSha: 'c0326e7',
+    runningVersionDisplay: 'EveryBox v0.2.1+109 · c0326e7',
+    isGitCheckout: true,
+    isPackaged: false,
+    gitBranch: 'main',
+    runningSha: RUNNING_SHA,
+    companionBridgeActive: false
+  }
+
+  function pulledCheckoutGit(steps: string[] = []) {
+    return vi.fn(async (args: string[]) => {
+      // Disk identity would now say v0.3.0; it must never be used for the running build
+      if (args[0] === 'describe') return okExec('v0.3.0-0-ga8495e1\n')
+      if (args[0] === 'fetch') {
+        steps.push('fetch')
+        return okExec('')
+      }
+      if (args[0] === 'rev-list' && args[2] === 'HEAD..origin/main') return okExec('0\n')
+      if (args[0] === 'rev-list' && args[2] === `${RUNNING_SHA}..HEAD`) return okExec('1\n')
+      if (args[0] === 'rev-list' && args.includes(`^${RUNNING_SHA}`)) return okExec('1\n')
+      if (args[0] === 'rev-parse' && args[2] === 'origin/main') return okExec('a8495e1\n')
+      if (args[0] === 'rev-parse' && args[1] === '--abbrev-ref') return okExec('main\n')
+      if (args[0] === 'status') return okExec('?? marketing/brand-film/\n')
+      if (args[0] === 'log') return okExec('a8495e1\tchore(release): prepare EveryBox v0.3.0 (#215)\n')
+      if (args[0] === 'pull') {
+        steps.push('pull')
+        return okExec('')
+      }
+      return failExec('unexpected')
+    })
+  }
+
+  it('keeps reporting the build that is running, not the moved checkout', async () => {
+    const execGit = pulledCheckoutGit()
+    const info = await resolveRunningBuildIdentity(
+      { appVersion: '0.3.0', isPackaged: false, repoDir: '/repo', bootIdentity, companionBridgeActive: true },
+      { execGit }
+    )
+    expect(info.runningVersionDisplay).toBe('EveryBox v0.2.1+109 · c0326e7')
+    expect(info.companionBridgeActive).toBe(true)
+    expect(execGit).not.toHaveBeenCalled()
+  })
+
+  it('shows Update available on Main with a restart-only apply', async () => {
+    const status = await checkForAppUpdates(
+      { appVersion: '0.3.0', channel: 'main', isPackaged: false, repoDir: '/repo', bootIdentity },
+      { execGit: pulledCheckoutGit() }
+    )
+    expect(status.updateAvailable).toBe(true)
+    expect(status.restartRequired).toBe(true)
+    expect(status.commitsBehind).toBe(1)
+    expect(status.canAutoApply).toBe(true)
+    expect(status.applyMode).toBe('git-rebuild')
+    expect(status.runningVersionDisplay).toBe('EveryBox v0.2.1+109 · c0326e7')
+    expect(status.targetSummary).toContain('v0.3.0')
+  })
+
+  it('applies by rebuilding and relaunching without pulling again', async () => {
+    const steps: string[] = []
+    const progress: UpdateProgressEvent[] = []
+    const result = await applyAppUpdate(
+      {
+        appVersion: '0.3.0',
+        channel: 'main',
+        isPackaged: false,
+        repoDir: '/repo',
+        bootIdentity,
+        onProgress: (e) => progress.push(e)
+      },
+      {
+        execGit: pulledCheckoutGit(steps),
+        runBuild: vi.fn(async () => {
+          steps.push('build')
+          return okExec('ok')
+        }),
+        relaunchAndExit: vi.fn(() => {
+          steps.push('relaunch')
+        })
+      }
+    )
+    expect(result).toEqual({ ok: true, applyMode: 'git-rebuild', relaunching: true })
+    expect(steps).toEqual(['fetch', 'build', 'relaunch'])
+    expect(progress.map((p) => p.stage)).toEqual(['checking', 'building', 'restarting'])
+  })
+
+  it('counts commits the running build lacks on Main when the checkout is also behind', async () => {
+    const execGit = vi.fn(async (args: string[]) => {
+      if (args[0] === 'fetch') return okExec('')
+      if (args[0] === 'rev-list' && args[2] === 'HEAD..origin/main') return okExec('2\n')
+      if (args[0] === 'rev-list' && args[2] === `${RUNNING_SHA}..HEAD`) return okExec('1\n')
+      if (args[0] === 'rev-list' && args.includes(`^${RUNNING_SHA}`)) return okExec('3\n')
+      if (args[0] === 'rev-parse' && args[2] === 'origin/main') return okExec('f9e8d7c\n')
+      if (args[0] === 'rev-parse' && args[1] === '--abbrev-ref') return okExec('main\n')
+      if (args[0] === 'status') return okExec('')
+      if (args[0] === 'log') return okExec('f9e8d7c\tNewest\n')
+      return failExec('unexpected')
+    })
+    const status = await checkForAppUpdates(
+      { appVersion: '0.3.0', channel: 'main', isPackaged: false, repoDir: '/repo', bootIdentity },
+      { execGit }
+    )
+    expect(status.commitsBehind).toBe(3)
+    expect(status.restartRequired).toBeUndefined()
+    expect(status.canAutoApply).toBe(true)
+  })
+
+  it('compares Stable releases against the running build, not the moved checkout', async () => {
+    const fetchFn = vi.fn(async () =>
+      mockResponse(200, {
+        tag_name: 'v0.3.0',
+        html_url: 'https://github.com/SmelterLabs/EveryBox/releases/tag/v0.3.0',
+        assets: []
+      })
+    )
+    const status = await checkForAppUpdates(
+      { appVersion: '0.3.0', channel: 'stable', isPackaged: false, repoDir: '/repo', bootIdentity },
+      { execGit: pulledCheckoutGit(), fetchFn: fetchFn as unknown as typeof fetch, platform: 'win32' }
+    )
+    expect(status.updateAvailable).toBe(true)
+    expect(status.targetVersion).toBe('v0.3.0')
+  })
+})
+
 describe('settings persistence for updateChannel', () => {
   it('defaults updateChannel to stable and persists main/stable cleanly', () => {
     const dir = mkdtempSync(join(tmpdir(), 'everybox-updater-db-'))
