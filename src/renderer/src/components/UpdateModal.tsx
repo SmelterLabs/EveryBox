@@ -7,6 +7,7 @@ import {
   ExternalLink,
   GitBranch,
   Loader2,
+  RefreshCw,
   Server,
   ShieldAlert,
   X
@@ -19,6 +20,8 @@ export const UpdateModal: React.FC = () => {
     closeUpdateDialog,
     updateStatus,
     updateProgress,
+    checkingForUpdates,
+    checkForUpdates,
     applyingUpdate,
     applyUpdate,
     composer,
@@ -360,7 +363,7 @@ export const UpdateModal: React.FC = () => {
             Later
           </button>
 
-          {!updateStatus.canAutoApply && updateStatus.releaseUrl ? (
+          {updateStatus.applyMode === 'external' && updateStatus.releaseUrl ? (
             <button
               type="button"
               onClick={() => void window.glassmail.openExternal(updateStatus.releaseUrl!)}
@@ -371,18 +374,32 @@ export const UpdateModal: React.FC = () => {
               <span>View on GitHub</span>
             </button>
           ) : (
-            <button
-              type="button"
-              disabled={!updateStatus.canAutoApply || applyingUpdate}
-              onClick={() => void applyUpdate({ channel: updateStatus.channel })}
-              className="inline-flex items-center gap-1.5 rounded-lg px-4 py-1.5 text-[12.5px] font-semibold text-white transition hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-50"
-              style={{
-                background: 'linear-gradient(135deg, #10b981, #059669)'
-              }}
-            >
-              {applyingUpdate ? <Loader2 size={13} className="animate-spin" /> : <ArrowUpCircle size={13} />}
-              <span>{applyingUpdate ? 'Updating…' : confirmLabel}</span>
-            </button>
+            <>
+              {!updateStatus.canAutoApply && (
+                <button
+                  type="button"
+                  disabled={checkingForUpdates || applyingUpdate}
+                  onClick={() => void checkForUpdates({ channel: updateStatus.channel, force: true })}
+                  className="inline-flex items-center gap-1.5 rounded-lg border px-3.5 py-1.5 text-[12.5px] font-medium transition hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                  style={{ borderColor: 'var(--border-strong)', color: 'var(--text-primary)' }}
+                >
+                  <RefreshCw size={13} className={checkingForUpdates ? 'animate-spin' : ''} />
+                  <span>{checkingForUpdates ? 'Checking…' : 'Re-check'}</span>
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={!updateStatus.canAutoApply || applyingUpdate}
+                onClick={() => void applyUpdate({ channel: updateStatus.channel })}
+                className="inline-flex items-center gap-1.5 rounded-lg px-4 py-1.5 text-[12.5px] font-semibold text-white transition hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-50"
+                style={{
+                  background: 'linear-gradient(135deg, #10b981, #059669)'
+                }}
+              >
+                {applyingUpdate ? <Loader2 size={13} className="animate-spin" /> : <ArrowUpCircle size={13} />}
+                <span>{applyingUpdate ? 'Updating…' : confirmLabel}</span>
+              </button>
+            </>
           )}
         </div>
       </div>

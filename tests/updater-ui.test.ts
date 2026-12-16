@@ -447,4 +447,45 @@ describe('Updater UI components', () => {
       expect(source, `${relPath} should not use rem-based pr-36 for titlebar clearance`).not.toContain('pr-36')
     }
   })
+
+  it('keeps UpdateAvailableButton single-line (whitespace-nowrap) and never swaps blocked git-rebuild modal to View on GitHub', async () => {
+    act(() => {
+      useAppStore.setState({
+        updateStatus: makeMainStatus()
+      })
+      root.render(React.createElement(UpdateAvailableButton))
+    })
+    const topBtn = container.querySelector('[data-testid="update-available-button"]') as HTMLButtonElement | null
+    expect(topBtn?.className).toContain('whitespace-nowrap')
+    expect(topBtn?.className).toContain('shrink-0')
+
+    act(() => {
+      useAppStore.setState({
+        updateDialogOpen: true,
+        updateStatus: makeMainStatus({
+          canAutoApply: false,
+          applyMode: 'git-rebuild',
+          applyBlockedReason: 'Local git working tree has uncommitted changes (src/main/updater.ts).'
+        })
+      })
+      root.render(React.createElement(UpdateModal))
+    })
+
+    const modal = container.querySelector('[data-testid="update-modal"]')
+    const buttons = Array.from(modal?.querySelectorAll('button') || [])
+    expect(buttons.some((b) => b.textContent?.includes('View on GitHub'))).toBe(false)
+    const updateBtn = buttons.find((b) => b.textContent?.includes('Update & Restart'))
+    expect(updateBtn).toBeDefined()
+    expect(updateBtn?.disabled).toBe(true)
+
+    const recheckBtn = buttons.find((b) => b.textContent?.includes('Re-check'))
+    expect(recheckBtn).toBeDefined()
+    await act(async () => {
+      recheckBtn?.click()
+    })
+    expect(mockGlassmail.checkForUpdates).toHaveBeenCalledWith({
+      channel: 'main',
+      force: true
+    })
+  })
 })

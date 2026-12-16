@@ -2149,6 +2149,7 @@ function registerIpc(): void {
             companionBridge?.stop()
             triageWorker?.stop()
             syncManager?.stop()
+            app.releaseSingleInstanceLock()
             app.relaunch()
             app.exit(0)
           }, 350)
