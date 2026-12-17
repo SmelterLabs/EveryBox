@@ -1202,7 +1202,7 @@ export class CompanionBridge {
       const thread =
         typeof body.threadId === 'string'
           ? typeof this.db.getThreadMetadata === 'function'
-            ? this.db.getThreadMetadata(body.threadId, { includeDuplicates: true })
+            ? this.db.getThreadMetadata(body.threadId)
             : this.db.getThreadDetail(body.threadId)
           : null
       if (!thread || !action || !this.isSharedAccount(thread.accountId)) {
