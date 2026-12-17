@@ -38,6 +38,7 @@ import { usePaneZoom } from '../hooks/usePaneZoom'
 import { useInstantRowHover } from '../hooks/useInstantRowHover'
 import { getDateGroupLabel } from '../utils/dateGroups'
 import { isMac } from '../utils/platform'
+import { folderDisplayName } from '../utils/messageFolder'
 import { buildReplyComposerState } from '../utils/replyHelper'
 import { resolveRowActionTargets } from '../utils/threadSelection'
 import { ContextMenu, type ContextMenuItem, type ContextMenuState } from './ContextMenu'
@@ -1934,22 +1935,7 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
                               {(Boolean(parsedSearch) ||
                                 (!activeFolderName && (activeMailbox === 'starred' || activeMailbox === 'waiting'))) && (() => {
                                 const role = t.folderRole
-                                const folderLabel =
-                                  role === 'custom'
-                                    ? t.folderName || 'Folder'
-                                    : role === 'inbox'
-                                      ? 'Inbox'
-                                      : role === 'sent'
-                                        ? 'Sent'
-                                        : role === 'drafts'
-                                          ? 'Drafts'
-                                          : role === 'archive'
-                                            ? 'Archive'
-                                            : role === 'trash'
-                                              ? 'Trash'
-                                              : role === 'junk'
-                                                ? 'Junk'
-                                                : t.folderName || role
+                                const folderLabel = folderDisplayName(role, t.folderName)
                                 const isTrashOrJunk = role === 'trash' || role === 'junk'
                                 const isInbox = role === 'inbox'
                                 return (
