@@ -222,6 +222,7 @@ export function ingestIcsText(
   caldavMeta?: { objectUrl?: string; etag?: string }
 ): number {
   if (!icsText || icsText.length > MAX_ICS_BYTES) return 0
+  const eventsToUpsert: Array<Omit<CalendarEvent, 'accountColor' | 'accountEmail'>> = []
   let count = 0
   let storedChars = 0
   const ingestDeadline = Date.now() + MAX_RECUR_MS_PER_INGEST
@@ -276,7 +277,7 @@ export function ingestIcsText(
             const occStart = next.toJSDate().getTime()
             if (occStart > windowEnd) break
             if (occStart >= windowStart) {
-              db.upsertCalendarEvent({
+              eventsToUpsert.push({
                 id: `${account.id}|${source}|${calendarId}|${details.uid}|${occStart}`,
                 accountId: account.id,
                 calendarId,
@@ -310,7 +311,7 @@ export function ingestIcsText(
         } else {
           const idSuffix =
             details.recurrenceIdMs !== undefined ? `|${details.recurrenceIdMs}` : ''
-          db.upsertCalendarEvent({
+          eventsToUpsert.push({
             id: `${account.id}|${source}|${calendarId}|${details.uid}${idSuffix}`,
             accountId: account.id,
             calendarId,
@@ -347,6 +348,15 @@ export function ingestIcsText(
   }
   recurStepsLeft = Infinity
   recurDeadline = Infinity
+  if (eventsToUpsert.length > 0) {
+    if (typeof db.upsertCalendarEventsBatch === 'function') {
+      db.upsertCalendarEventsBatch(eventsToUpsert)
+    } else {
+      for (const ev of eventsToUpsert) {
+        db.upsertCalendarEvent(ev)
+      }
+    }
+  }
   return count
 }
 

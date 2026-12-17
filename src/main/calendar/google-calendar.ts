@@ -240,17 +240,34 @@ export async function syncGoogleCalendar(
   }
 
   if (options?.mergeRange) {
-    for (const [calendarId, calEvents] of eventsByCalendar.entries()) {
-      db.replaceCalendarEventsInRange(account.id, calendarId, timeMinMs, timeMaxMs, () => {
-        for (const ev of calEvents) {
-          db.upsertCalendarEvent(ev)
-        }
-      })
+    const writeRanges = () => {
+      for (const [calendarId, calEvents] of eventsByCalendar.entries()) {
+        db.replaceCalendarEventsInRange(account.id, calendarId, timeMinMs, timeMaxMs, () => {
+          if (typeof db.upsertCalendarEventsBatch === 'function') {
+            db.upsertCalendarEventsBatch(calEvents)
+          } else {
+            for (const ev of calEvents) {
+              db.upsertCalendarEvent(ev)
+            }
+          }
+        })
+      }
+    }
+    if (typeof db.runTransaction === 'function') {
+      db.runTransaction(writeRanges)
+    } else {
+      writeRanges()
     }
   } else {
-    db.deleteCalendarEventsBySource(account.id, 'google')
+    const allEvents: Omit<CalendarEvent, 'accountColor' | 'accountEmail'>[] = []
     for (const calEvents of eventsByCalendar.values()) {
-      for (const ev of calEvents) {
+      allEvents.push(...calEvents)
+    }
+    if (typeof db.replaceCalendarEventsBySource === 'function') {
+      db.replaceCalendarEventsBySource(account.id, 'google', allEvents)
+    } else {
+      db.deleteCalendarEventsBySource(account.id, 'google')
+      for (const ev of allEvents) {
         db.upsertCalendarEvent(ev)
       }
     }

@@ -8,7 +8,8 @@ import type {
   HabitActionType,
   HabitSuggestion,
   SenderProfile,
-  ThreadAIBundle
+  ThreadAIBundle,
+  ThreadDetail
 } from '../../shared/types'
 import { compileNaturalLanguageRule } from './autopilot'
 
@@ -77,6 +78,35 @@ function maybeCreateSuggestion(
   }
   db.upsertHabitSuggestion(suggestion)
   return suggestion
+}
+
+export function recordHabitForThreadMetadata(
+  db: GlassmailDB,
+  threadId: string,
+  action: HabitActionType,
+  opts?: { folderName?: string; threadMetadata?: ThreadDetail | null }
+): { profile: SenderProfile; newSuggestion: HabitSuggestion | null } | null {
+  const detail = opts?.threadMetadata !== undefined ? opts.threadMetadata : db.getThreadMetadata(threadId)
+  if (!detail) return null
+  const accEmail = (detail.accountEmail || '').toLowerCase().trim()
+  const inboundMsgs = detail.messages.filter(
+    (m) => !m.isDraft && !m.isSent && (m.from?.email || '').toLowerCase().trim() !== accEmail
+  )
+  const latestInbound = inboundMsgs.length > 0 ? inboundMsgs[inboundMsgs.length - 1] : null
+  const sender = latestInbound?.from || detail.latestExternalFrom || detail.latestFrom
+  const senderEmail = (sender?.email || '').trim().toLowerCase()
+  if (!senderEmail || senderEmail === accEmail) return null
+
+  const meta = db.getThreadAiMeta(threadId)
+  return recordUserHabitAction(db, {
+    senderEmail,
+    displayName: sender?.name || '',
+    action,
+    folderName: opts?.folderName ?? null,
+    bundle: meta?.bundle ?? null,
+    hadOpened: detail.isRead,
+    threadId
+  })
 }
 
 export function recordUserHabitAction(

@@ -27,6 +27,8 @@ const COMPANION_ENABLED_KV = 'companion_bridge_enabled'
 const COMPANION_DESKTOP_ID_KV = 'companion_desktop_id'
 // Persistent outbox for in-flight /mutate handoffs so a desktop crash mid-mutation replays on restart
 const COMPANION_MUTATION_OUTBOX_KV = 'companion_mutation_outbox'
+// Non-secret per-device lastSeenAt timestamps persisted in kv_settings (avoids DPAPI re-encryption on bursts)
+const COMPANION_DEVICE_LAST_SEEN_KV = 'companion_device_last_seen'
 const MAX_BODY_BYTES = 1_048_576 // 1 MiB
 // Requests that do not open (wrong key, replayed, garbage) allowed per source address per minute.
 // Failures never cancel the active pairing secret, so a stranger cannot stop a phone pairing.
@@ -260,6 +262,9 @@ export class CompanionBridge {
   private seenNonces = new Map<string, number>()
   private failures = new Map<string, { count: number; since: number }>()
   private lastSeenByDeviceId = new Map<string, number>()
+  private lastSeenPersistedAt = new Map<string, number>()
+  private lastSeenPersistTimer: ReturnType<typeof setTimeout> | null = null
+  private lastSeenDirty = false
   private inFlightMutationIds = new Set<string>()
 
   constructor(
@@ -270,6 +275,52 @@ export class CompanionBridge {
     private calendarManager?: CalendarManager
   ) {
     this.loadSeenNonces()
+    this.loadDeviceLastSeen()
+  }
+
+  private loadDeviceLastSeen(): void {
+    try {
+      const raw = this.db.getRawKv?.(COMPANION_DEVICE_LAST_SEEN_KV)
+      if (!raw) return
+      const parsed = JSON.parse(raw) as unknown
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return
+      for (const [id, ts] of Object.entries(parsed as Record<string, unknown>)) {
+        if (typeof id === 'string' && typeof ts === 'number' && Number.isFinite(ts) && ts > 0) {
+          this.lastSeenByDeviceId.set(id, ts)
+          this.lastSeenPersistedAt.set(id, ts)
+        }
+      }
+    } catch {
+      // Ignore malformed persisted lastSeen cache
+    }
+  }
+
+  private persistDeviceLastSeenNow(): void {
+    if (this.lastSeenPersistTimer) {
+      clearTimeout(this.lastSeenPersistTimer)
+      this.lastSeenPersistTimer = null
+    }
+    this.lastSeenDirty = false
+    try {
+      if (!this.db.setRawKv) return
+      const obj: Record<string, number> = {}
+      for (const [id, ts] of this.lastSeenByDeviceId) {
+        obj[id] = ts
+      }
+      this.db.setRawKv(COMPANION_DEVICE_LAST_SEEN_KV, JSON.stringify(obj))
+    } catch {
+      // Non-fatal; in-memory map still reflects latest lastSeenAt
+    }
+  }
+
+  private schedulePersistDeviceLastSeen(): void {
+    this.lastSeenDirty = true
+    if (this.lastSeenPersistTimer) return
+    this.lastSeenPersistTimer = setTimeout(() => {
+      this.lastSeenPersistTimer = null
+      this.persistDeviceLastSeenNow()
+    }, 0)
+    this.lastSeenPersistTimer.unref?.()
   }
 
   private loadSeenNonces(): void {
@@ -409,6 +460,8 @@ export class CompanionBridge {
     if (!id) return this.getStatus()
     const remaining = this.loadDevices().filter((d) => d.id !== id)
     this.lastSeenByDeviceId.delete(id)
+    this.lastSeenPersistedAt.delete(id)
+    this.persistDeviceLastSeenNow()
     if (remaining.length === 0) {
       this.secrets.delete(COMPANION_DEVICES_SECRET_KEY)
     } else {
@@ -420,6 +473,8 @@ export class CompanionBridge {
   revokeTokens(): CompanionBridgeStatus {
     this.secrets.delete(COMPANION_DEVICES_SECRET_KEY)
     this.lastSeenByDeviceId.clear()
+    this.lastSeenPersistedAt.clear()
+    this.persistDeviceLastSeenNow()
     this.pairingSecret = null
     this.pairingExpiresAt = null
     return this.getStatus()
@@ -505,6 +560,9 @@ export class CompanionBridge {
 
   stop(): void {
     this.clearListenRetry()
+    if (this.lastSeenDirty || this.lastSeenPersistTimer) {
+      this.persistDeviceLastSeenNow()
+    }
     this.listenRetryAttempt = 0
     this.bindError = null
     this.bindErrorCode = null
@@ -576,13 +634,10 @@ export class CompanionBridge {
 
   private touchDeviceLastSeen(deviceId: string, now: number): void {
     this.lastSeenByDeviceId.set(deviceId, now)
-    const devices = this.loadDevices()
-    const idx = devices.findIndex((d) => d.id === deviceId)
-    if (idx < 0) return
-    const prev = devices[idx].lastSeenAt ?? 0
-    if (now - prev >= DEVICE_LAST_SEEN_PERSIST_INTERVAL_MS) {
-      devices[idx] = { ...devices[idx], lastSeenAt: now }
-      this.secrets.set(COMPANION_DEVICES_SECRET_KEY, JSON.stringify(devices))
+    const prevPersisted = this.lastSeenPersistedAt.get(deviceId) ?? 0
+    if (now - prevPersisted >= DEVICE_LAST_SEEN_PERSIST_INTERVAL_MS) {
+      this.lastSeenPersistedAt.set(deviceId, now)
+      this.schedulePersistDeviceLastSeen()
     }
   }
 
@@ -903,71 +958,98 @@ export class CompanionBridge {
       }> = []
 
       if (!mailUnchanged) {
-        for (let idx = 0; idx < combinedThreads.length; idx++) {
+        const useMetadataLookup = typeof this.db.getThreadMetadata === 'function'
+        const useBatchBodyLookup = typeof this.db.getMessageBodies === 'function'
+        for (let batchStart = 0; batchStart < combinedThreads.length; batchStart += SYNC_HYDRATE_BATCH_SIZE) {
           // Yield to the event loop between batches so large /sync responses never freeze Electron's main thread
-          if (idx > 0 && idx % SYNC_HYDRATE_BATCH_SIZE === 0) {
+          if (batchStart > 0) {
             await yieldToEventLoop()
           }
-          const t = combinedThreads[idx]
-          const detail = this.db.getThreadDetail(t.id)
-          const detailMessages = detail?.messages || []
-          const threadUnsubUrl = t.unsubscribeUrl || detailMessages.find((m) => m.unsubscribeUrl)?.unsubscribeUrl
-          const threadUnsubMailto = detailMessages.find((m) => m.unsubscribeMailto)?.unsubscribeMailto
-          hydratedThreads.push({
-            id: t.id,
-            subject: t.subject,
-            snippet: t.snippet,
-            latestFrom: t.latestFrom,
-            lastMessageAt: t.lastMessageAt,
-            messageCount: t.messageCount,
-            isRead: t.isRead,
-            isStarred: t.isStarred,
-            isReplied: detailMessages.some((m) => m.isSent),
-            hasAttachments: t.hasAttachments,
-            category: t.category,
-            folderRole: t.folderRole,
-            signInCode: t.signInCode,
-            scamWarning: t.scamWarning,
-            trackersBlocked: t.trackersBlocked ?? 0,
-            listUnsubscribe: formatListUnsubscribe(threadUnsubUrl, threadUnsubMailto),
-            messages: detailMessages.map((m) => {
+          const batch = combinedThreads.slice(batchStart, batchStart + SYNC_HYDRATE_BATCH_SIZE)
+          const batchDetails = batch.map((t) => ({
+            thread: t,
+            detail: useMetadataLookup
+              ? this.db.getThreadMetadata(t.id, { includeAttachments: true })
+              : this.db.getThreadDetail(t.id)
+          }))
+
+          const neededBodyIds: string[] = []
+          const omittedByMsgId = new Map<string, boolean>()
+          for (const { detail } of batchDetails) {
+            for (const m of detail?.messages || []) {
               const msgHeaderId = m.messageIdHeader || m.id
               const bodyOmitted =
                 (knownIds.size > 0 && (knownIds.has(m.id) || knownIds.has(msgHeaderId))) ||
                 (knownHashes.size > 0 &&
                   (knownHashes.has(hashCompanionMessageId(m.id)) ||
                     knownHashes.has(hashCompanionMessageId(msgHeaderId))))
-              return {
-                id: m.id,
-                remoteId: m.remoteId,
-                messageId: m.messageIdHeader || undefined,
-                messageIdHeader: msgHeaderId,
-                fromName: m.from?.name || m.from?.email || 'Unknown',
-                fromEmail: m.from?.email || '',
-                to: normalizeAddrList(m.to),
-                cc: normalizeAddrList(m.cc),
-                bcc: normalizeAddrList(m.bcc),
-                subject: m.subject,
-                snippet: m.snippet,
-                bodyText: bodyOmitted ? '' : m.bodyText || '',
-                bodyHtml: bodyOmitted ? '' : m.bodyHtml || '',
-                bodyOmitted,
-                sentAt: m.date,
-                folderRole: m.folderRole || t.folderRole,
-                isRead: m.isRead,
-                isStarred: m.isStarred,
-                isSelf: m.isSent,
-                listUnsubscribe: formatListUnsubscribe(m.unsubscribeUrl, m.unsubscribeMailto),
-                attachments: (m.attachments || []).map((a) => ({
-                  id: a.id,
-                  filename: a.filename,
-                  mimeType: a.mimeType || 'application/octet-stream',
-                  contentType: a.mimeType || 'application/octet-stream',
-                  size: a.size || 0
-                }))
+              omittedByMsgId.set(m.id, bodyOmitted)
+              if (!bodyOmitted && useMetadataLookup && useBatchBodyLookup) {
+                neededBodyIds.push(m.id)
               }
+            }
+          }
+
+          const bodiesById =
+            neededBodyIds.length > 0 && useBatchBodyLookup ? this.db.getMessageBodies(neededBodyIds) : null
+
+          for (const { thread: t, detail } of batchDetails) {
+            const detailMessages = detail?.messages || []
+            const threadUnsubUrl = t.unsubscribeUrl || detailMessages.find((m) => m.unsubscribeUrl)?.unsubscribeUrl
+            const threadUnsubMailto = detailMessages.find((m) => m.unsubscribeMailto)?.unsubscribeMailto
+            hydratedThreads.push({
+              id: t.id,
+              subject: t.subject,
+              snippet: t.snippet,
+              latestFrom: t.latestFrom,
+              lastMessageAt: t.lastMessageAt,
+              messageCount: t.messageCount,
+              isRead: t.isRead,
+              isStarred: t.isStarred,
+              isReplied: detailMessages.some((m) => m.isSent),
+              hasAttachments: t.hasAttachments,
+              category: t.category,
+              folderRole: t.folderRole,
+              signInCode: t.signInCode,
+              scamWarning: t.scamWarning,
+              trackersBlocked: t.trackersBlocked ?? 0,
+              listUnsubscribe: formatListUnsubscribe(threadUnsubUrl, threadUnsubMailto),
+              messages: detailMessages.map((m) => {
+                const msgHeaderId = m.messageIdHeader || m.id
+                const bodyOmitted = omittedByMsgId.get(m.id) ?? false
+                const fetchedBody = !bodyOmitted && bodiesById ? bodiesById.get(m.id) : undefined
+                return {
+                  id: m.id,
+                  remoteId: m.remoteId,
+                  messageId: m.messageIdHeader || undefined,
+                  messageIdHeader: msgHeaderId,
+                  fromName: m.from?.name || m.from?.email || 'Unknown',
+                  fromEmail: m.from?.email || '',
+                  to: normalizeAddrList(m.to),
+                  cc: normalizeAddrList(m.cc),
+                  bcc: normalizeAddrList(m.bcc),
+                  subject: m.subject,
+                  snippet: m.snippet,
+                  bodyText: bodyOmitted ? '' : fetchedBody ? fetchedBody.bodyText : m.bodyText || '',
+                  bodyHtml: bodyOmitted ? '' : fetchedBody ? fetchedBody.bodyHtml : m.bodyHtml || '',
+                  bodyOmitted,
+                  sentAt: m.date,
+                  folderRole: m.folderRole || t.folderRole,
+                  isRead: m.isRead,
+                  isStarred: m.isStarred,
+                  isSelf: m.isSent,
+                  listUnsubscribe: formatListUnsubscribe(m.unsubscribeUrl, m.unsubscribeMailto),
+                  attachments: (m.attachments || []).map((a) => ({
+                    id: a.id,
+                    filename: a.filename,
+                    mimeType: a.mimeType || 'application/octet-stream',
+                    contentType: a.mimeType || 'application/octet-stream',
+                    size: a.size || 0
+                  }))
+                }
+              })
             })
-          })
+          }
         }
       }
 
@@ -1117,7 +1199,12 @@ export class CompanionBridge {
       const action = ALLOWED_MUTATE_ACTIONS.has(rawAction)
         ? (rawAction as 'read' | 'unread' | 'star' | 'unstar' | 'archive' | 'unarchive' | 'trash' | 'delete')
         : undefined
-      const thread = typeof body.threadId === 'string' ? this.db.getThreadDetail(body.threadId) : null
+      const thread =
+        typeof body.threadId === 'string'
+          ? typeof this.db.getThreadMetadata === 'function'
+            ? this.db.getThreadMetadata(body.threadId, { includeDuplicates: true })
+            : this.db.getThreadDetail(body.threadId)
+          : null
       if (!thread || !action || !this.isSharedAccount(thread.accountId)) {
         return { status: 400, body: { ok: false, error: 'Unknown thread or action' } }
       }
@@ -1141,49 +1228,43 @@ export class CompanionBridge {
         const role: Folder['role'] =
           action === 'archive' ? 'archive' : action === 'trash' ? 'trash' : 'inbox'
         const targetFolderName = action === 'unarchive' ? 'Inbox' : undefined
-        const detail = this.db.getThreadDetail(tid)
-        const snapshots = detail
-          ? [
-              {
-                threadId: detail.id,
-                accountId: detail.accountId,
-                folderRole: detail.folderRole,
-                folderName: detail.folderName,
-                messageRemoteIds: detail.messages.map((m) => m.remoteId),
-                messageFolders: detail.messages.map((m) => ({
-                  id: m.id,
-                  remoteId: m.remoteId,
-                  messageIdHeader: m.messageIdHeader,
-                  folderRole: m.folderRole,
-                  folderName: m.folderName
-                }))
-              }
-            ]
-          : []
+        const snapshots = [
+          {
+            threadId: thread.id,
+            accountId: thread.accountId,
+            folderRole: thread.folderRole,
+            folderName: thread.folderName,
+            messageRemoteIds: thread.messages.map((m) => m.remoteId),
+            messageFolders: thread.messages.map((m) => ({
+              id: m.id,
+              remoteId: m.remoteId,
+              messageIdHeader: m.messageIdHeader,
+              folderRole: m.folderRole,
+              folderName: m.folderName
+            }))
+          }
+        ]
         this.db.moveThreads([tid], role, targetFolderName)
         remoteAction = 'move'
         remoteTargetRole = role
         remoteTargetFolderName = targetFolderName
         remoteSnapshots = snapshots
       } else {
-        const detail = this.db.getThreadDetail(tid)
-        const snapshots = detail
-          ? [
-              {
-                threadId: detail.id,
-                accountId: detail.accountId,
-                folderRole: detail.folderRole,
-                messageRemoteIds: detail.messages.map((m) => m.remoteId),
-                messageFolders: detail.messages.map((m) => ({
-                  id: m.id,
-                  remoteId: m.remoteId,
-                  messageIdHeader: m.messageIdHeader,
-                  folderRole: m.folderRole,
-                  folderName: m.folderName
-                }))
-              }
-            ]
-          : []
+        const snapshots = [
+          {
+            threadId: thread.id,
+            accountId: thread.accountId,
+            folderRole: thread.folderRole,
+            messageRemoteIds: thread.messages.map((m) => m.remoteId),
+            messageFolders: thread.messages.map((m) => ({
+              id: m.id,
+              remoteId: m.remoteId,
+              messageIdHeader: m.messageIdHeader,
+              folderRole: m.folderRole,
+              folderName: m.folderName
+            }))
+          }
+        ]
         this.db.deleteThreadsPermanently([tid])
         remoteAction = 'delete'
         remoteSnapshots = snapshots
@@ -1241,10 +1322,12 @@ export class CompanionBridge {
       const inReplyTo = cleanHeaderValue(body.inReplyTo)
       const references = cleanHeaderValue(body.references)
       const replyToMessageId = cleanHeaderValue(sent.replyToMessageId) || inReplyTo
-      const threadId =
-        sent.threadId && this.db.getThreadDetail(sent.threadId)?.accountId === sent.accountId
-          ? sent.threadId
-          : undefined
+      const replyThread = sent.threadId
+        ? typeof this.db.getThreadMetadata === 'function'
+          ? this.db.getThreadMetadata(sent.threadId)
+          : this.db.getThreadDetail(sent.threadId)
+        : null
+      const threadId = sent.threadId && replyThread?.accountId === sent.accountId ? sent.threadId : undefined
 
       const escapedText = sent.bodyText.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
       const payload: SendEmailPayload & { inReplyTo?: string; references?: string } = {
