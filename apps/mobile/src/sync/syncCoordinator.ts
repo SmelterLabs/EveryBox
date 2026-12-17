@@ -500,7 +500,7 @@ const companionCalendarFingerprints = new Map<string, string>()
 const lastCompanionCalSyncAt = new Map<string, number>()
 const lastGmailReconcileAt = new Map<string, number>()
 const lastImapReconcileAt = new Map<string, number>()
-const COMPANION_CAL_SYNC_MS = 10 * 60_000
+const COMPANION_CAL_SYNC_MS = 2 * 60_000
 const GMAIL_RECONCILE_INTERVAL_MS = 5 * 60_000
 const IMAP_RECONCILE_INTERVAL_MS = 3 * 60_000
 // A request with no time limit can wait for ever on a dead connection. A sync older than this is given up
@@ -565,6 +565,7 @@ export async function checkMail(opts: {
   accountId?: string
   polledOnly?: boolean
   forceFull?: boolean
+  companionOnly?: boolean
 }): Promise<number> {
   await openMobileDb()
   const now = Date.now()
@@ -572,6 +573,7 @@ export async function checkMail(opts: {
     (account) =>
       account.isEnabled &&
       (!opts.accountId || account.id === opts.accountId) &&
+      (!opts.companionOnly || account.provider === 'companion') &&
       // IMAP servers announce new mail (InboxWatcher), so foreground ticks skip them except for a
       // periodic full reconcile every 3 minutes so flags/archives/deletions never drift
       !(
@@ -579,9 +581,9 @@ export async function checkMail(opts: {
         account.provider === 'imap' &&
         now - (lastImapReconcileAt.get(account.id) ?? 0) < IMAP_RECONCILE_INTERVAL_MS
       ) &&
-      // A timer round does not queue up behind a sync that is still running; a named account always runs,
-      // because its server has just announced mail the running sync may have missed
-      (opts.accountId || !busySync(account.id))
+      // A timer round does not queue up behind a sync that is still running; a named account or
+      // explicit full refresh always queues behind any in-flight sync so it never gets skipped
+      (opts.accountId || opts.forceFull || !busySync(account.id))
   )
   // Side by side, so one slow or unreachable server does not hold up the others.
   // A failure is already on the account row; the other accounts are still checked.
@@ -777,7 +779,9 @@ async function syncAccountNow(
         syncBackoffUntil: null
       })
       await notifyNewUnreadThreads(account, previousThreadIds, threads)
-      return { syncedCount: messages.length + reconciledCount + res.calendarEvents.length }
+      // Count calendarSynced as at least 1 change even when calendarEvents is empty (e.g. last event deleted)
+      const calendarChanges = res.calendarSynced ? Math.max(1, res.calendarEvents.length) : 0
+      return { syncedCount: messages.length + reconciledCount + calendarChanges }
     }
 
     // Default: IMAP via native Angus Mail engine

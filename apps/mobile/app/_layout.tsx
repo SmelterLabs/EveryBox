@@ -6,7 +6,7 @@ import { GestureHandlerRootView } from 'react-native-gesture-handler'
 import { SafeAreaProvider, useSafeAreaInsets } from 'react-native-safe-area-context'
 import { getThemeTokens } from '@everybox/shared'
 import { watchInboxesWhileOpen } from '../modules/everybox-mail-native/src'
-import { checkMailQuietly, useMobileStore } from '../src/store/useMobileStore'
+import { checkMailQuietly, syncCalendarsQuietly, useMobileStore } from '../src/store/useMobileStore'
 import { UndoFuseSnackbar } from '../src/components/UndoFuseSnackbar'
 
 function GlobalSnackbarHost() {
@@ -50,12 +50,14 @@ export default function RootLayout() {
       if (useMobileStore.getState().initialized && now - lastCheckedAt >= RESUME_DEBOUNCE_MS) {
         lastCheckedAt = now
         void checkMailQuietly({})
+        void syncCalendarsQuietly()
       }
       timer = setInterval(() => {
         // A slow server must not let checks pile up behind each other
         if (checking) return
         checking = true
         lastCheckedAt = Date.now()
+        void syncCalendarsQuietly()
         void checkMailQuietly({ polledOnly: true }).finally(() => {
           checking = false
         })
