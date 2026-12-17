@@ -66,7 +66,7 @@ import {
   undoAutopilotLog,
   updateAutopilotRule
 } from './ai/autopilot'
-import { acceptHabitSuggestion, dismissHabitSuggestion, recordUserHabitAction } from './ai/habits'
+import { acceptHabitSuggestion, dismissHabitSuggestion, recordHabitForThreadMetadata } from './ai/habits'
 import { parseNaturalLanguageSearch } from './ai/nl-search'
 import { applyAppUpdate, checkForAppUpdates, readCheckoutHeadSha, resolveRunningBuildIdentity } from './updater'
 import {
@@ -83,6 +83,7 @@ import {
   sweepOrphanedTempDirs
 } from './temp-cleanup'
 import { WindowRefreshTracker } from './window-refresh'
+import { StallDiagnosticsLogger } from './diagnostics/stall-logger'
 import type {
   AIStreamEvent,
   Account,
@@ -113,6 +114,7 @@ import type {
   SendEmailPayload,
   SenderPreference,
   Snippet,
+  ThreadDetail,
   ThreadPreDraft,
   UpdateCalendarEventPayload,
   UpdateChannel,
@@ -123,6 +125,7 @@ import type {
 } from '../shared/types'
 
 let mainWindow: BrowserWindow | null = null
+let stallLogger: StallDiagnosticsLogger | null = null
 const mainWindowRefreshTracker = new WindowRefreshTracker()
 const threadWindows = new Map<string, BrowserWindow>()
 let db: GlassmailDB
@@ -371,6 +374,7 @@ function createWindow(): void {
   })
   mainWindow.on('show', triggerCatchUpIfNeeded)
   mainWindow.on('restore', triggerCatchUpIfNeeded)
+  stallLogger?.attachWindow(mainWindow, 'main')
 
   mainWindow.on('closed', () => {
     clearTimeout(fallbackShowTimer)
@@ -401,7 +405,7 @@ function openThreadWindow(threadId: string): void {
   }
 
   const settings = db.getSettings()
-  const thread = db.getThreadDetail(threadId)
+  const thread = db.getThreadMetadata(threadId)
   const iconPath = getAppIconPath()
   const appIcon = loadAppIcon()
 
@@ -445,6 +449,7 @@ function openThreadWindow(threadId: string): void {
   }
 
   applyTitleBarOverlayToWindow(win, settings, 36)
+  stallLogger?.attachWindow(win, 'thread-popout')
   threadWindows.set(threadId, win)
 
   win.on('closed', () => {
@@ -544,32 +549,11 @@ function broadcastDataUpdated(topics?: DataUpdateTopic | readonly DataUpdateTopi
 function recordHabitForThread(
   threadId: string,
   action: HabitActionType,
-  opts?: { folderName?: string }
+  opts?: { folderName?: string; threadMetadata?: ThreadDetail | null }
 ): void {
   try {
-    const detail = db.getThreadDetail(threadId)
-    if (!detail) return
-    const accEmail = (detail.accountEmail || '').toLowerCase().trim()
-    const inboundMsgs = detail.messages.filter(
-      (m) => !m.isDraft && !m.isSent && (m.from?.email || '').toLowerCase().trim() !== accEmail
-    )
-    const latestInbound = inboundMsgs.length > 0 ? inboundMsgs[inboundMsgs.length - 1] : null
-    const sender = latestInbound?.from || detail.latestExternalFrom || detail.latestFrom
-    const senderEmail = (sender?.email || '').trim().toLowerCase()
-    if (!senderEmail || senderEmail === accEmail) return
-
-    const meta = db.getThreadAiMeta(threadId)
-    const res = recordUserHabitAction(db, {
-      senderEmail,
-      displayName: sender?.name || '',
-      action,
-      folderName: opts?.folderName ?? null,
-      bundle: meta?.bundle ?? null,
-      hadOpened: detail.isRead,
-      threadId
-    })
-
-    if (res.newSuggestion) {
+    const res = recordHabitForThreadMetadata(db, threadId, action, opts)
+    if (res?.newSuggestion) {
       if (mainWindow && !mainWindow.isDestroyed()) {
         mainWindow.webContents.send('habits:new-suggestion', res.newSuggestion)
       }
@@ -1143,12 +1127,14 @@ function registerIpc(): void {
   })
 
   ipcMain.handle('mail:set-starred', async (_, threadIds: string[], isStarred: boolean) => {
-    db.setThreadStarred(threadIds, isStarred)
-    if (isStarred) {
-      for (const tid of threadIds) {
-        recordHabitForThread(tid, 'star')
+    db.runTransaction(() => {
+      db.setThreadStarred(threadIds, isStarred)
+      if (isStarred) {
+        for (const tid of threadIds) {
+          recordHabitForThread(tid, 'star')
+        }
       }
-    }
+    })
     broadcastDataUpdated(['threads', 'counts'])
     void syncManager.syncThreadMutationToRemote(threadIds, isStarred ? 'star' : 'unstar')
     return { ok: true }
@@ -1158,10 +1144,14 @@ function registerIpc(): void {
     if (!ALLOWED_FOLDER_ROLES.has(folderRole)) {
       return { ok: false, error: 'Invalid folder role.' }
     }
-    const snapshots = threadIds
-      .map((tid) => db.getThreadDetail(tid, { includeDuplicates: true }))
-      .filter((d): d is NonNullable<typeof d> => Boolean(d))
-      .map((d) => ({
+    const endMoveOp = stallLogger?.beginOperation('mail:move')
+    try {
+      const metadataByThreadId = new Map<string, ThreadDetail>()
+      for (const tid of threadIds) {
+        const meta = db.getThreadMetadata(tid, { includeDuplicates: true })
+        if (meta) metadataByThreadId.set(tid, meta)
+      }
+      const snapshots = Array.from(metadataByThreadId.values()).map((d) => ({
         threadId: d.id,
         accountId: d.accountId,
         folderRole: d.folderRole,
@@ -1175,17 +1165,31 @@ function registerIpc(): void {
           folderName: m.folderName
         }))
       }))
-    db.moveThreads(threadIds, folderRole, folderName)
-    if (folderRole === 'archive') {
-      for (const tid of threadIds) recordHabitForThread(tid, 'archive')
-    } else if (folderRole === 'trash') {
-      for (const tid of threadIds) recordHabitForThread(tid, 'trash')
-    } else if (folderRole === 'custom' && folderName) {
-      for (const tid of threadIds) recordHabitForThread(tid, 'move_folder', { folderName })
+      db.runTransaction(() => {
+        db.moveThreads(threadIds, folderRole, folderName)
+        if (folderRole === 'archive') {
+          for (const tid of threadIds) {
+            recordHabitForThread(tid, 'archive', { threadMetadata: metadataByThreadId.get(tid) ?? null })
+          }
+        } else if (folderRole === 'trash') {
+          for (const tid of threadIds) {
+            recordHabitForThread(tid, 'trash', { threadMetadata: metadataByThreadId.get(tid) ?? null })
+          }
+        } else if (folderRole === 'custom' && folderName) {
+          for (const tid of threadIds) {
+            recordHabitForThread(tid, 'move_folder', {
+              folderName,
+              threadMetadata: metadataByThreadId.get(tid) ?? null
+            })
+          }
+        }
+      })
+      broadcastDataUpdated(['threads', 'counts'])
+      void syncManager.syncThreadMutationToRemote(threadIds, 'move', folderRole, snapshots, folderName)
+      return { ok: true }
+    } finally {
+      endMoveOp?.()
     }
-    broadcastDataUpdated(['threads', 'counts'])
-    void syncManager.syncThreadMutationToRemote(threadIds, 'move', folderRole, snapshots, folderName)
-    return { ok: true }
   })
 
   ipcMain.handle(
@@ -1209,7 +1213,7 @@ function registerIpc(): void {
       const targetAccount = db.getAccount(cleanTargetId)
       if (targetAccount && targetAccount.isEnabled && targetAccount.provider !== 'outlook-local') {
         const crossDetails = cleanIds
-          .map((id) => db.getThreadDetail(id, { includeDuplicates: false }))
+          .map((id) => db.getThreadMetadata(id, { includeDuplicates: false }))
           .filter((d): d is NonNullable<typeof d> =>
             Boolean(d && d.messages.length > 0 && d.accountId !== targetAccount.id)
           )
@@ -1243,7 +1247,7 @@ function registerIpc(): void {
 
   ipcMain.handle('mail:delete-permanently', async (event, threadIds: string[]) => {
     const details = threadIds
-      .map((tid) => db.getThreadDetail(tid, { includeDuplicates: true }))
+      .map((tid) => db.getThreadMetadata(tid, { includeDuplicates: true }))
       .filter((d): d is NonNullable<typeof d> => Boolean(d))
     // Discarding the person's own draft needs no question; any other mail cannot be brought back
     const mail = details.filter((d) => !d.messages.every((m) => m.isDraft))
@@ -1271,10 +1275,12 @@ function registerIpc(): void {
           folderName: m.folderName
         }))
       }))
-    db.deleteThreadsPermanently(threadIds)
-    for (const tid of threadIds) {
-      db.clearDraftAttachmentPaths(`draft:${tid}`)
-    }
+    db.runTransaction(() => {
+      db.deleteThreadsPermanently(threadIds)
+      for (const tid of threadIds) {
+        db.clearDraftAttachmentPaths(`draft:${tid}`)
+      }
+    })
     broadcastDataUpdated(['threads', 'counts'])
     void syncManager.syncThreadMutationToRemote(threadIds, 'delete', undefined, snapshots)
     return { ok: true }
@@ -1306,7 +1312,7 @@ function registerIpc(): void {
       return { ok: false, error: `Emptying ${label} was not confirmed.` }
     }
     const snapshots = threads
-      .map((t) => db.getThreadDetail(t.id, { includeDuplicates: true }))
+      .map((t) => db.getThreadMetadata(t.id, { includeDuplicates: true }))
       .filter((d): d is NonNullable<typeof d> => Boolean(d))
       .map((d) => ({
         threadId: d.id,
@@ -2701,6 +2707,8 @@ if (!gotSingleInstanceLock) {
   void captureBootIdentity()
 
   const userData = app.getPath('userData')
+  stallLogger = new StallDiagnosticsLogger({ logDir: userData })
+  stallLogger.start()
   await updateMailDatabaseLayout(userData)
   db = new GlassmailDB(userData)
   secrets = new SecretStore(userData)
@@ -2736,7 +2744,11 @@ if (!gotSingleInstanceLock) {
   // Defer contacts backfill until after first paint so startup window creation is never blocked
   setTimeout(() => {
     try {
-      db.backfillContactsFromMessages()
+      if (stallLogger) {
+        stallLogger.trackOperation('db:contacts-backfill', () => db.backfillContactsFromMessages())
+      } else {
+        db.backfillContactsFromMessages()
+      }
     } catch (err) {
       console.warn('[EveryBox contacts backfill]', err)
     }
@@ -2781,6 +2793,7 @@ if (!gotSingleInstanceLock) {
   let wakeResumeTimer: NodeJS.Timeout | null = null
   // Pause background sync timers and IMAP IDLE watchers cleanly before sleep/hibernation
   powerMonitor.on('suspend', () => {
+    stallLogger?.pause()
     if (wakeResumeTimer) {
       clearTimeout(wakeResumeTimer)
       wakeResumeTimer = null
@@ -2789,6 +2802,7 @@ if (!gotSingleInstanceLock) {
   })
   // Recover cleanly after waking from sleep/hibernation (short delay for Wi-Fi to reconnect)
   powerMonitor.on('resume', () => {
+    stallLogger?.resume()
     if (wakeResumeTimer) {
       clearTimeout(wakeResumeTimer)
     }
@@ -2796,7 +2810,11 @@ if (!gotSingleInstanceLock) {
       wakeResumeTimer = null
       companionBridge.ensureHealthy()
       void syncManager.resumeFromSleep()
-      void calendarManager.syncAllCalendars().then(() => broadcastDataUpdated(['calendar', 'accounts']))
+      const endCalSync = stallLogger?.beginOperation('calendar:sync-resume')
+      void calendarManager
+        .syncAllCalendars()
+        .then(() => broadcastDataUpdated(['calendar', 'accounts']))
+        .finally(() => endCalSync?.())
     }, 2_500)
   })
   // Triage recent inbox & sent threads shortly after startup
@@ -2804,11 +2822,18 @@ if (!gotSingleInstanceLock) {
     triageWorker.enqueueRecentInbox(40)
   }, 4_000)
   // Sync calendars on startup and every 5 minutes so primary-calendar updates appear automatically
+  const runCalendarSync = (tag: string): void => {
+    const endOp = stallLogger?.beginOperation(tag)
+    void calendarManager
+      .syncAllCalendars()
+      .then(() => broadcastDataUpdated(['calendar', 'accounts']))
+      .finally(() => endOp?.())
+  }
   setTimeout(() => {
-    void calendarManager.syncAllCalendars().then(() => broadcastDataUpdated(['calendar', 'accounts']))
+    runCalendarSync('calendar:sync-startup')
   }, 1500)
   setInterval(() => {
-    void calendarManager.syncAllCalendars().then(() => broadcastDataUpdated(['calendar', 'accounts']))
+    runCalendarSync('calendar:sync-periodic')
   }, 5 * 60_000)
 
   // Check due reminders every 20 seconds (Windows native notifications + auto-cancel on reply)
@@ -2856,6 +2881,7 @@ if (!gotSingleInstanceLock) {
 }
 
 app.on('window-all-closed', () => {
+  stallLogger?.stop()
   dataUpdateBroadcaster.stop()
   companionBridge?.stop()
   triageWorker?.stop()

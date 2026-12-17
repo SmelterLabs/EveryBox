@@ -807,10 +807,12 @@ export class CalendarManager {
       }
     }
 
-    if (ev.source === 'caldav' && ev.caldavObjectUrl) {
-      this.db.deleteCalendarEventsByCalDavObjectUrl(ev.accountId, ev.caldavObjectUrl)
-    }
-    this.db.deleteCalendarEvent(eventId)
+    this.db.runTransaction(() => {
+      if (ev.source === 'caldav' && ev.caldavObjectUrl) {
+        this.db.deleteCalendarEventsByCalDavObjectUrl(ev.accountId, ev.caldavObjectUrl)
+      }
+      this.db.deleteCalendarEvent(eventId)
+    })
     return { ok: true }
   }
 

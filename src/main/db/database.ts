@@ -57,6 +57,16 @@ import { CREATE_MESSAGES_TABLE_SQL, relayoutMessagesTable } from './messages-lay
 // Counts distinct messages in a thread by normalized RFC Message-ID header so
 // duplicate folder copies (e.g. a self-sent email present in both Sent and Inbox)
 // count as one message rather than inflating the thread badge.
+// Small columns of `messages` (strictly preceding `calendar_invite_json`, `body_text`, `body_html`
+// per `messages-layout.ts`). Selecting only these columns avoids walking overflow pages for large bodies.
+const MESSAGE_METADATA_COLUMNS = `
+  id, account_id, thread_id, remote_id, message_id_header,
+  from_json, to_json, cc_json, bcc_json, subject, snippet, date,
+  is_read, is_starred, is_draft, is_sent, folder_role, folder_name,
+  labels_json, category, has_attachments, sign_in_code, trackers_blocked,
+  scam_warning, unsubscribe_url, unsubscribe_mailto, sender_verified
+`
+
 const DISTINCT_THREAD_MESSAGE_COUNT_SQL = `COUNT(DISTINCT CASE WHEN TRIM(COALESCE(message_id_header, '')) <> '' THEN LOWER(TRIM(message_id_header)) ELSE id END)`
 
 export const DEFAULT_SETTINGS: AppSettings = {
@@ -173,6 +183,10 @@ export class GlassmailDB {
   }
 
   private txDepth = 0
+
+  runTransaction<T>(fn: () => T): T {
+    return this.runInTransaction(fn)
+  }
 
   private runInTransaction<T>(fn: () => T): T {
     if (this.txDepth > 0) {
@@ -3158,7 +3172,10 @@ export class GlassmailDB {
     return rows.map((r) => this.mapThreadSummary(r))
   }
 
-  getThreadDetail(threadId: string, opts?: { includeDuplicates?: boolean }): ThreadDetail | null {
+  private buildThreadDetail(
+    threadId: string,
+    opts: { includeDuplicates?: boolean; includeBodies: boolean; includeAttachments: boolean }
+  ): ThreadDetail | null {
     const row = this.db
       .prepare(`
         SELECT t.*, a.color AS account_color, a.icon AS account_icon, a.email AS account_email
@@ -3169,12 +3186,13 @@ export class GlassmailDB {
       .get(threadId) as Record<string, unknown> | undefined
     if (!row) return null
 
-    const msgRows = this.db
-      .prepare('SELECT * FROM messages WHERE thread_id = ? ORDER BY date ASC')
-      .all(threadId) as Record<string, unknown>[]
+    const msgSql = opts.includeBodies
+      ? 'SELECT * FROM messages WHERE thread_id = ? ORDER BY date ASC'
+      : `SELECT ${MESSAGE_METADATA_COLUMNS} FROM messages WHERE thread_id = ? ORDER BY date ASC`
+    const msgRows = this.db.prepare(msgSql).all(threadId) as Record<string, unknown>[]
 
     const attachmentsByMessageId = new Map<string, Attachment[]>()
-    if (msgRows.length > 0) {
+    if (opts.includeAttachments && msgRows.length > 0) {
       const CHUNK = 500
       const msgIds = msgRows.map((m) => String(m.id))
       for (let i = 0; i < msgIds.length; i += CHUNK) {
@@ -3220,8 +3238,8 @@ export class GlassmailDB {
         bcc: JSON.parse(String(m.bcc_json || '[]')),
         subject: String(m.subject || ''),
         snippet: cleanSnippet(String(m.snippet || '')),
-        bodyText: String(m.body_text || ''),
-        bodyHtml: String(m.body_html || ''),
+        bodyText: opts.includeBodies ? String(m.body_text || '') : '',
+        bodyHtml: opts.includeBodies ? String(m.body_html || '') : '',
         date: Number(m.date),
         isRead: Boolean(m.is_read),
         isStarred: Boolean(m.is_starred),
@@ -3239,24 +3257,70 @@ export class GlassmailDB {
         unsubscribeUrl: m.unsubscribe_url ? String(m.unsubscribe_url) : undefined,
         unsubscribeMailto: m.unsubscribe_mailto ? String(m.unsubscribe_mailto) : undefined,
         senderVerified: Boolean(m.sender_verified),
-        calendarInvite: m.calendar_invite_json
-          ? this.enrichCalendarInvite(
-              String(m.account_id),
-              JSON.parse(String(m.calendar_invite_json)),
-              JSON.parse(String(m.from_json || '{}')).email,
-              Boolean(m.sender_verified)
-            )
-          : undefined
+        calendarInvite:
+          opts.includeBodies && m.calendar_invite_json
+            ? this.enrichCalendarInvite(
+                String(m.account_id),
+                JSON.parse(String(m.calendar_invite_json)),
+                JSON.parse(String(m.from_json || '{}')).email,
+                Boolean(m.sender_verified)
+              )
+            : undefined
       }
     })
 
-    const finalMessages = opts?.includeDuplicates ? messages : dedupeThreadMessages(messages)
+    const finalMessages = opts.includeDuplicates ? messages : dedupeThreadMessages(messages)
     const summary = this.mapThreadSummary(row)
     return {
       ...summary,
-      messageCount: opts?.includeDuplicates ? summary.messageCount : finalMessages.length,
+      messageCount: opts.includeDuplicates ? summary.messageCount : finalMessages.length,
       messages: finalMessages
     }
+  }
+
+  getThreadDetail(threadId: string, opts?: { includeDuplicates?: boolean }): ThreadDetail | null {
+    return this.buildThreadDetail(threadId, {
+      includeDuplicates: opts?.includeDuplicates,
+      includeBodies: true,
+      includeAttachments: true
+    })
+  }
+
+  /**
+   * Lightweight thread + message lookup that omits `body_text`, `body_html`, and `calendar_invite_json`
+   * so SQLite never walks overflow pages for message bodies. Use for move/delete snapshots, habit
+   * recording, and metadata-first sync hydration.
+   */
+  getThreadMetadata(
+    threadId: string,
+    opts?: { includeDuplicates?: boolean; includeAttachments?: boolean }
+  ): ThreadDetail | null {
+    return this.buildThreadDetail(threadId, {
+      includeDuplicates: opts?.includeDuplicates,
+      includeBodies: false,
+      includeAttachments: Boolean(opts?.includeAttachments)
+    })
+  }
+
+  /** Fetches `body_text` and `body_html` only for the specified message IDs. */
+  getMessageBodies(messageIds: string[]): Map<string, { bodyText: string; bodyHtml: string }> {
+    const result = new Map<string, { bodyText: string; bodyHtml: string }>()
+    if (messageIds.length === 0) return result
+    const CHUNK = 500
+    for (let i = 0; i < messageIds.length; i += CHUNK) {
+      const slice = messageIds.slice(i, i + CHUNK)
+      const ph = slice.map(() => '?').join(',')
+      const rows = this.db
+        .prepare(`SELECT id, body_text, body_html FROM messages WHERE id IN (${ph})`)
+        .all(...slice) as Array<{ id: string; body_text?: string | null; body_html?: string | null }>
+      for (const r of rows) {
+        result.set(String(r.id), {
+          bodyText: String(r.body_text || ''),
+          bodyHtml: String(r.body_html || '')
+        })
+      }
+    }
+    return result
   }
 
   // What to look for when a search names a person: the typed word itself plus the addresses of contacts whose
@@ -3824,50 +3888,54 @@ export class GlassmailDB {
     const ph = threadIds.map(() => '?').join(',')
     const name = folderName || folderRole.charAt(0).toUpperCase() + folderRole.slice(1)
 
-    // Capture previous custom folder names so custom-to-custom moves drop the previous custom label
-    const prevByThread = new Map<string, { folder_role: string; folder_name: string | null; labels_json: string | null }>()
-    if (folderRole === 'custom' && folderName) {
-      const prevRows = this.db
-        .prepare(`SELECT id, folder_role, folder_name, labels_json FROM threads WHERE id IN (${ph})`)
-        .all(...threadIds) as { id: string; folder_role: string; folder_name: string | null; labels_json: string | null }[]
-      for (const r of prevRows) {
-        prevByThread.set(r.id, r)
-      }
-    }
-
-    this.db
-      .prepare(`UPDATE threads SET folder_role = ?, folder_name = ?, snoozed_until = NULL WHERE id IN (${ph})`)
-      .run(folderRole, name, ...threadIds)
-    this.db
-      .prepare(`UPDATE messages SET folder_role = ?, folder_name = ? WHERE thread_id IN (${ph})`)
-      .run(folderRole, name, ...threadIds)
-    this.recordThreadMutation(threadIds, { deleted: false, folderRole, folderName: name }, 90_000)
-
-    // Keep labels_json in sync when moving to a custom folder (e.g. Gmail labels)
-    if (folderRole === 'custom' && folderName) {
-      for (const tid of threadIds) {
-        const prev = prevByThread.get(tid)
-        let labels: string[] = []
-        try {
-          labels = JSON.parse(prev?.labels_json || '[]') as string[]
-        } catch {
-          labels = []
+    this.runInTransaction(() => {
+      // Capture previous custom folder names so custom-to-custom moves drop the previous custom label
+      const prevByThread = new Map<string, { folder_role: string; folder_name: string | null; labels_json: string | null }>()
+      if (folderRole === 'custom' && folderName) {
+        const prevRows = this.db
+          .prepare(`SELECT id, folder_role, folder_name, labels_json FROM threads WHERE id IN (${ph})`)
+          .all(...threadIds) as { id: string; folder_role: string; folder_name: string | null; labels_json: string | null }[]
+        for (const r of prevRows) {
+          prevByThread.set(r.id, r)
         }
-        const prevCustomNameLow =
-          prev?.folder_role === 'custom' && prev.folder_name && prev.folder_name.toLowerCase() !== folderName.toLowerCase()
-            ? prev.folder_name.toLowerCase()
-            : null
-        const nextLabels = Array.from(
-          new Set([
-            ...labels.filter((l) => l !== 'INBOX' && (!prevCustomNameLow || l.toLowerCase() !== prevCustomNameLow)),
-            folderName
-          ])
-        )
-        const serialized = JSON.stringify(nextLabels)
-        this.db.prepare('UPDATE threads SET labels_json = ? WHERE id = ?').run(serialized, tid)
-        this.db.prepare('UPDATE messages SET labels_json = ? WHERE thread_id = ?').run(serialized, tid)
       }
-    }
+
+      this.db
+        .prepare(`UPDATE threads SET folder_role = ?, folder_name = ?, snoozed_until = NULL WHERE id IN (${ph})`)
+        .run(folderRole, name, ...threadIds)
+      this.db
+        .prepare(`UPDATE messages SET folder_role = ?, folder_name = ? WHERE thread_id IN (${ph})`)
+        .run(folderRole, name, ...threadIds)
+      this.recordThreadMutation(threadIds, { deleted: false, folderRole, folderName: name }, 90_000)
+
+      // Keep labels_json in sync when moving to a custom folder (e.g. Gmail labels)
+      if (folderRole === 'custom' && folderName) {
+        const updateThreadLabels = this.db.prepare('UPDATE threads SET labels_json = ? WHERE id = ?')
+        const updateMessageLabels = this.db.prepare('UPDATE messages SET labels_json = ? WHERE thread_id = ?')
+        for (const tid of threadIds) {
+          const prev = prevByThread.get(tid)
+          let labels: string[] = []
+          try {
+            labels = JSON.parse(prev?.labels_json || '[]') as string[]
+          } catch {
+            labels = []
+          }
+          const prevCustomNameLow =
+            prev?.folder_role === 'custom' && prev.folder_name && prev.folder_name.toLowerCase() !== folderName.toLowerCase()
+              ? prev.folder_name.toLowerCase()
+              : null
+          const nextLabels = Array.from(
+            new Set([
+              ...labels.filter((l) => l !== 'INBOX' && (!prevCustomNameLow || l.toLowerCase() !== prevCustomNameLow)),
+              folderName
+            ])
+          )
+          const serialized = JSON.stringify(nextLabels)
+          updateThreadLabels.run(serialized, tid)
+          updateMessageLabels.run(serialized, tid)
+        }
+      }
+    })
   }
 
   snoozeThreads(threadIds: string[], untilMs: number | null): void {
@@ -4328,20 +4396,50 @@ export class GlassmailDB {
     this.db.prepare('DELETE FROM calendar_events WHERE account_id = ? AND calendar_id = ?').run(accountId, calendarId)
   }
 
+  upsertCalendarEventsBatch(events: Array<Omit<CalendarEvent, 'accountColor' | 'accountEmail'>>): void {
+    if (events.length === 0) return
+    this.runInTransaction(() => {
+      for (const ev of events) {
+        this.upsertCalendarEvent(ev)
+      }
+    })
+  }
+
+  replaceCalendarEventsBySource(
+    accountId: string,
+    source: CalendarEvent['source'],
+    events: Array<Omit<CalendarEvent, 'accountColor' | 'accountEmail'>>
+  ): void {
+    this.runInTransaction(() => {
+      this.deleteCalendarEventsBySource(accountId, source)
+      for (const ev of events) {
+        this.upsertCalendarEvent(ev)
+      }
+    })
+  }
+
+  replaceCalendarEventsByCalendarId(
+    accountId: string,
+    calendarId: string,
+    events: Array<Omit<CalendarEvent, 'accountColor' | 'accountEmail'>>
+  ): void {
+    this.runInTransaction(() => {
+      this.deleteCalendarEventsByCalendarId(accountId, calendarId)
+      for (const ev of events) {
+        this.upsertCalendarEvent(ev)
+      }
+    })
+  }
+
   // One transaction: drop the calendar's rows that start at or after sinceMs, then let `write`
   // store the fresh copy, so a re-sync replaces rows instead of piling up new ones
   replaceCalendarEvents(accountId: string, calendarId: string, sinceMs: number, write: () => void): void {
-    this.db.exec('BEGIN')
-    try {
+    this.runInTransaction(() => {
       this.db
         .prepare('DELETE FROM calendar_events WHERE account_id = ? AND calendar_id = ? AND start_at >= ?')
         .run(accountId, calendarId, sinceMs)
       write()
-      this.db.exec('COMMIT')
-    } catch (err) {
-      this.db.exec('ROLLBACK')
-      throw err
-    }
+    })
   }
 
   replaceCalendarEventsInRange(
@@ -4351,19 +4449,14 @@ export class GlassmailDB {
     endMs: number,
     write: () => void
   ): void {
-    this.db.exec('BEGIN')
-    try {
+    this.runInTransaction(() => {
       this.db
         .prepare(
           'DELETE FROM calendar_events WHERE account_id = ? AND calendar_id = ? AND start_at >= ? AND start_at <= ?'
         )
         .run(accountId, calendarId, startMs, endMs)
       write()
-      this.db.exec('COMMIT')
-    } catch (err) {
-      this.db.exec('ROLLBACK')
-      throw err
-    }
+    })
   }
 
   // ---- Scheduled Emails ----
