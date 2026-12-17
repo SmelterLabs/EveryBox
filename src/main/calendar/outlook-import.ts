@@ -411,8 +411,7 @@ try {
 
     const calName = raw.calendarName || 'Outlook Calendar'
     const calendarId = `outlook:${folderPath}`
-    db.deleteCalendarEventsByCalendarId(account.id, calendarId)
-    let imported = 0
+    const mappedEvents: Array<Omit<CalendarEvent, 'accountColor' | 'accountEmail'>> = []
     for (const ev of raw.events || []) {
       const startAt = Date.parse(ev.startIso)
       const endAt = Date.parse(ev.endIso)
@@ -498,7 +497,7 @@ try {
         status = 'tentative'
       }
 
-      db.upsertCalendarEvent({
+      mappedEvents.push({
         id: `${account.id}|local|outlook:${folderPath}|${uid}|${startAt}`,
         accountId: account.id,
         calendarId: `outlook:${folderPath}`,
@@ -518,10 +517,18 @@ try {
         source: 'local',
         readOnly: true
       })
-      imported += 1
     }
 
-    return { ok: true, imported, calendarName: calName }
+    if (typeof db.replaceCalendarEventsByCalendarId === 'function') {
+      db.replaceCalendarEventsByCalendarId(account.id, calendarId, mappedEvents)
+    } else {
+      db.deleteCalendarEventsByCalendarId(account.id, calendarId)
+      for (const ev of mappedEvents) {
+        db.upsertCalendarEvent(ev)
+      }
+    }
+
+    return { ok: true, imported: mappedEvents.length, calendarName: calName }
   } catch (err) {
     return {
       ok: false,
