@@ -221,6 +221,7 @@ interface MobileAppState {
   calendarFeeds: StoredCalendarFeed[]
   calendarSyncErrors: MobileCalendarSyncError[]
   isSyncing: boolean
+  isCalendarSyncing: boolean
   toast: UndoToastState | null
 
   initApp: () => Promise<void>
@@ -288,6 +289,7 @@ interface MobileAppState {
   dismissToast: () => void
   triggerUndo: () => void
   triggerSync: () => Promise<void>
+  triggerCalendarSync: () => Promise<void>
 }
 
 let toastSeq = 1
@@ -297,6 +299,7 @@ const pendingFlushFns = new Map<string, () => void>()
 let activeUndoFlushKey: string | null = null
 let lastWorkManagerSig: string | null = null
 let lastCalendarSyncAt = 0
+let calendarSyncInFlight: Promise<void> | null = null
 const CALENDAR_SYNC_COOLDOWN_MS = 5 * 60_000
 const UNDO_TRIAGE_MS = 3500
 
@@ -384,6 +387,7 @@ export async function checkMailQuietly(opts: {
   accountId?: string
   polledOnly?: boolean
   forceFull?: boolean
+  companionOnly?: boolean
   /** Set when the native side started the check and waits to hear that it is over */
   checkId?: number
 }): Promise<void> {
@@ -396,6 +400,60 @@ export async function checkMailQuietly(opts: {
   } finally {
     if (opts.checkId) mailCheckFinished(opts.checkId)
   }
+}
+
+/**
+ * Syncs direct mobile calendars (Google, Microsoft, ICS) with cooldown and in-flight deduplication,
+ * and always refreshes calendarEvents from SQLite afterward so deletions/prunes reach the UI.
+ */
+export function syncCalendarsQuietly(opts?: {
+  force?: boolean
+  showErrorToast?: () => boolean
+}): Promise<void> {
+  const state = useMobileStore.getState()
+  if (!state.initialized || state.isDemoMode) return Promise.resolve()
+  if (calendarSyncInFlight) return calendarSyncInFlight
+  const now = Date.now()
+  if (
+    !opts?.force &&
+    now - lastCalendarSyncAt < CALENDAR_SYNC_COOLDOWN_MS &&
+    state.calendarSyncErrors.length === 0
+  ) {
+    return Promise.resolve()
+  }
+  const run = syncAllCalendars()
+    .then((res) => {
+      lastCalendarSyncAt = Date.now()
+      const current = useMobileStore.getState()
+      if (current.isDemoMode) {
+        useMobileStore.setState({ calendarSyncErrors: res.errors })
+        return
+      }
+      useMobileStore.setState({
+        calendarSyncErrors: res.errors,
+        calendarEvents: loadCalendarEventsForUi(listAccounts())
+      })
+      if (res.errors.length > 0 && opts?.showErrorToast?.()) {
+        const first = res.errors[0]
+        current.showToast(`Calendar sync issue: ${first.targetName}: ${first.error}`, undefined, 4000)
+      }
+    })
+    .catch((err) => {
+      const msg = err instanceof Error ? err.message : String(err)
+      useMobileStore.setState({
+        calendarSyncErrors: [
+          { targetId: 'calendar', targetName: 'Calendar', source: 'ics', error: msg }
+        ]
+      })
+      if (opts?.showErrorToast?.()) {
+        useMobileStore.getState().showToast(`Calendar sync failed: ${msg}`, undefined, 4000)
+      }
+    })
+    .finally(() => {
+      if (calendarSyncInFlight === run) calendarSyncInFlight = null
+    })
+  calendarSyncInFlight = run
+  return run
 }
 
 export const useMobileStore = create<MobileAppState>((set, get) => {
@@ -456,6 +514,7 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
   calendarFeeds: [],
   calendarSyncErrors: [],
   isSyncing: false,
+  isCalendarSyncing: false,
   toast: null,
 
   initApp: async () => {
@@ -514,23 +573,7 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
         })
         // Quiet initial sync so launching the app never flashes a spinner or "Synced" toast
         void checkMailQuietly({ forceFull: true })
-        void syncAllCalendars()
-          .then((res) => {
-            lastCalendarSyncAt = Date.now()
-            set({ calendarSyncErrors: res.errors })
-            if (res.synced > 0 && !get().isDemoMode) {
-              const accs = listAccounts()
-              set({ calendarEvents: loadCalendarEventsForUi(accs) })
-            }
-          })
-          .catch((err) => {
-            const msg = err instanceof Error ? err.message : String(err)
-            set({
-              calendarSyncErrors: [
-                { targetId: 'calendar', targetName: 'Calendar', source: 'ics', error: msg }
-              ]
-            })
-          })
+        void syncCalendarsQuietly({ force: true })
       } else {
         set({
           initialized: true,
@@ -599,6 +642,7 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
       const storedDrafts = listDrafts()
       if (storedAccounts.length > 0) {
         const storedThreads = loadThreadsForUi(storedAccounts)
+        const storedEvents = loadCalendarEventsForUi(storedAccounts)
         const currentFocus = get().focusAccountId
         const nextFocus =
           currentFocus === 'all' || storedAccounts.some((a) => a.id === currentFocus)
@@ -610,6 +654,7 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
           isDemoMode: false,
           accounts: storedAccounts,
           threads: storedThreads,
+          calendarEvents: storedEvents,
           unreadCountsByAccount,
           folderCounts,
           drafts: storedDrafts,
@@ -1570,35 +1615,8 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
 
     set({ isSyncing: true })
     try {
-      const now = Date.now()
-      const shouldSyncCal =
-        now - lastCalendarSyncAt >= CALENDAR_SYNC_COOLDOWN_MS || get().calendarSyncErrors.length > 0
       let mailHadErrors = false
-      const calPromise = shouldSyncCal
-        ? syncAllCalendars()
-            .then((calRes) => {
-              lastCalendarSyncAt = Date.now()
-              set({ calendarSyncErrors: calRes.errors })
-              if (calRes.synced > 0 && !get().isDemoMode) {
-                set({ calendarEvents: loadCalendarEventsForUi(listAccounts()) })
-              }
-              if (calRes.errors.length > 0 && !mailHadErrors) {
-                const first = calRes.errors[0]
-                get().showToast(`Calendar sync issue: ${first.targetName}: ${first.error}`, undefined, 4000)
-              }
-            })
-            .catch((err) => {
-              const msg = err instanceof Error ? err.message : String(err)
-              set({
-                calendarSyncErrors: [
-                  { targetId: 'calendar', targetName: 'Calendar', source: 'ics', error: msg }
-                ]
-              })
-              if (!mailHadErrors) {
-                get().showToast(`Calendar sync failed: ${msg}`, undefined, 4000)
-              }
-            })
-        : Promise.resolve()
+      const calPromise = syncCalendarsQuietly({ showErrorToast: () => !mailHadErrors })
 
       const res = await syncAllAccounts({ forceFull: true })
       get().reloadThreadsFromDb()
@@ -1613,6 +1631,31 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
       get().showToast(`Sync failed: ${msg}`, undefined, 3600)
     } finally {
       set({ isSyncing: false })
+    }
+  },
+
+  triggerCalendarSync: async () => {
+    if (get().isCalendarSyncing) return
+    if (get().isDemoMode) {
+      set({ isCalendarSyncing: true })
+      setTimeout(() => {
+        set({ isCalendarSyncing: false })
+        get().showToast('Demo calendar up to date', undefined, 2200)
+      }, 400)
+      return
+    }
+
+    set({ isCalendarSyncing: true })
+    try {
+      await Promise.all([
+        syncCalendarsQuietly({ force: true, showErrorToast: () => true }),
+        checkMailQuietly({ forceFull: true, companionOnly: true })
+      ])
+      if (!get().isDemoMode) {
+        set({ calendarEvents: loadCalendarEventsForUi(listAccounts()) })
+      }
+    } finally {
+      set({ isCalendarSyncing: false })
     }
   }
 }})

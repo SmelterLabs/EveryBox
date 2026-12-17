@@ -1,12 +1,12 @@
 import React, { useCallback, useMemo, useState } from 'react'
-import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native'
+import { Pressable, RefreshControl, ScrollView, StyleSheet, Text, View } from 'react-native'
 import { useFocusEffect, useRouter } from 'expo-router'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import * as Clipboard from 'expo-clipboard'
 import * as Haptics from 'expo-haptics'
 import { Archive, Check, Copy, Settings, Sparkles, Video } from 'lucide-react-native'
 import { getThemeTokens } from '@everybox/shared'
-import { useMobileStore } from '../../src/store/useMobileStore'
+import { checkMailQuietly, syncCalendarsQuietly, useMobileStore } from '../../src/store/useMobileStore'
 import { FocusPillStrip } from '../../src/components/FocusPillStrip'
 import { AccountBadge } from '../../src/components/AccountBadge'
 
@@ -27,6 +27,8 @@ export default function BriefScreen() {
   const focusAccountId = useMobileStore((s) => s.focusAccountId)
   const threads = useMobileStore((s) => s.threads)
   const calendarEvents = useMobileStore((s) => s.calendarEvents)
+  const isSyncing = useMobileStore((s) => s.isSyncing)
+  const triggerSync = useMobileStore((s) => s.triggerSync)
   const markThreadRead = useMobileStore((s) => s.markThreadRead)
   const archiveThread = useMobileStore((s) => s.archiveThread)
   const showToast = useMobileStore((s) => s.showToast)
@@ -37,6 +39,8 @@ export default function BriefScreen() {
   useFocusEffect(
     useCallback(() => {
       setTodayKey(getTodayKey())
+      void syncCalendarsQuietly()
+      void checkMailQuietly({ companionOnly: true })
     }, [])
   )
 
@@ -143,7 +147,17 @@ export default function BriefScreen() {
 
       <FocusPillStrip showUnreadCounts />
 
-      <ScrollView contentContainerStyle={styles.scrollContent}>
+      <ScrollView
+        contentContainerStyle={styles.scrollContent}
+        refreshControl={
+          <RefreshControl
+            refreshing={isSyncing}
+            onRefresh={() => void triggerSync()}
+            tintColor={theme.accent}
+            colors={[theme.accent]}
+          />
+        }
+      >
         <Text style={[styles.greeting, { color: theme.textPrimary }]}>{greetingText}</Text>
         <Text style={[styles.summaryText, { color: theme.textSecondary }]}>
           {needsYou.length} conversation{needsYou.length === 1 ? '' : 's'} from people need you,{' '}
