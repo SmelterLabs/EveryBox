@@ -3,6 +3,7 @@ import {
   Linking,
   Modal,
   Pressable,
+  RefreshControl,
   ScrollView,
   StyleSheet,
   Text,
@@ -28,7 +29,7 @@ import {
   X
 } from 'lucide-react-native'
 import { getThemeTokens, hexToRgba } from '@everybox/shared'
-import { useMobileStore } from '../../src/store/useMobileStore'
+import { checkMailQuietly, syncCalendarsQuietly, useMobileStore } from '../../src/store/useMobileStore'
 import type { MobileCalendarItem } from '../../src/data/demoData'
 import { FocusPillStrip } from '../../src/components/FocusPillStrip'
 import { AccountBadge } from '../../src/components/AccountBadge'
@@ -85,8 +86,10 @@ export default function CombinedCalendarScreen() {
   const accounts = useMobileStore((s) => s.accounts)
   const focusAccountId = useMobileStore((s) => s.focusAccountId)
   const calendarEvents = useMobileStore((s) => s.calendarEvents)
+  const isCalendarSyncing = useMobileStore((s) => s.isCalendarSyncing)
   const createCalendarEvent = useMobileStore((s) => s.createCalendarEvent)
   const deleteCalendarEvent = useMobileStore((s) => s.deleteCalendarEvent)
+  const triggerCalendarSync = useMobileStore((s) => s.triggerCalendarSync)
   const showToast = useMobileStore((s) => s.showToast)
 
   const [mode, setMode] = useState<'agenda' | '3day'>('agenda')
@@ -108,6 +111,8 @@ export default function CombinedCalendarScreen() {
   useFocusEffect(
     useCallback(() => {
       setTodayKey(getTodayDateKey())
+      void syncCalendarsQuietly()
+      void checkMailQuietly({ companionOnly: true })
     }, [])
   )
 
@@ -563,6 +568,14 @@ export default function CombinedCalendarScreen() {
       <ScrollView
         style={styles.bodyScroll}
         contentContainerStyle={{ padding: 12, paddingBottom: 24 }}
+        refreshControl={
+          <RefreshControl
+            refreshing={isCalendarSyncing}
+            onRefresh={() => void triggerCalendarSync()}
+            tintColor={theme.accent}
+            colors={[theme.accent]}
+          />
+        }
       >
         {mode === 'agenda' ? (
           <>
