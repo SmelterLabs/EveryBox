@@ -6,6 +6,32 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- **Folders on Android:** A folder pane with accounts, built-in folders and your own folders (create, rename, delete) for accounts synced through EveryBox Desktop, a searchable Move-to-Folder picker for one conversation or a selection (including moves between accounts), and a per-message folder tag in conversations that span folders.
+- **Tablet layouts in the Android app:** One build adapts to the window width: folders, list and reader side by side on a wide screen, list and reader on a medium one, and a single pane with a slide-out folder drawer on a phone.
+- **Propose a new time and forward an invite:** A meeting invite in the reader can be answered with a different time for the organizer to consider, and forwarded to other people as a real calendar invite they can add to their own calendar.
+- **Meeting invites on Android:** Invite cards in a conversation with Accept, Maybe and Decline, a warning when the meeting overlaps something on your calendar, Remove from calendar for a cancelled meeting, Propose new time and Forward invite, for accounts synced through EveryBox Desktop.
+- **Week and Month views, and event editing, on Android:** The calendar adds a week grid and a month view beside Agenda and 3-Day, sized for phones and tablets, and events can be edited as well as created and deleted. Meetings EveryBox found in your email appear as one-tap suggestions.
+- **Attachments on Android:** Tap an attached file in a conversation to open it in the app that handles it, or share it to another app. In the composer, attach files or photos, see each one's size and remove it before sending. Works for accounts synced through EveryBox Desktop (up to 25 MB a message) and Google accounts signed in on the device (up to 10 MB).
+- **Picture controls on Android:** A message with hidden remote pictures offers **Load images** for that message and **Always load from this sender**. Trusted senders are listed in Settings and shared with EveryBox Desktop when the phone is paired.
+- **Recipient suggestions, send later and snippets on Android:** To, Cc and Bcc suggest people as you type. The clock in the composer picks a send time from quick choices or any day and time, and Settings lists the messages waiting to send so one can be cancelled. Snippets insert reusable text and are managed in Settings; a paired phone uses the same snippets as the desktop.
+- **Search filters on Android:** Chips under the search box filter by folder, date range, attachments, sender and account. With a paired desktop, the search also covers all the mail on the computer, not only what has synced to the device.
+- **Snooze and follow-up reminders on Android:** Snooze a conversation from the reader, a selection or Triage, with quick choices or any day and time; it leaves the Inbox and comes back on time. **Remind me** sets a follow-up on a conversation. Rows show a clock or bell marker, a banner says when follow-ups are due, and **Snoozed and reminders** lists both.
+- **Saved workspaces on Android:** Save a named set of accounts and switch to it from the folder pane, the Mail header or Settings. Mail, the Brief and the Calendar then show only those accounts. Workspaces made of desktop-synced accounts are the same ones EveryBox Desktop shows.
+- **Triage and Subscriptions on Android:** Triage goes through the Inbox one conversation at a time with Archive, Trash, Snooze and Keep. Subscriptions lists mailing-list senders with **Unsubscribe** and **Archive all**.
+- **Inbox Assistant and Autopilot rules on Android:** Ask questions about your mail in a multi-turn chat answered by the private AI set up in EveryBox Desktop, with conversation cards and actions for mail, calendar events and reply drafts. Settings lists your Autopilot rules to switch on or off, edit, create (from a plain description or by hand) and delete. Both need a paired desktop.
+- **Phone Sync workflow and AI support:** The desktop bridge snoozes conversations, keeps follow-up reminders, lists, saves and deletes workspaces, lists subscriptions with unsubscribe and archive-all, answers Inbox Assistant questions with the desktop's own AI, and lists, drafts, saves, toggles and deletes Autopilot rules for a paired phone.
+- **Phone Sync attachment, composing and search support:** The desktop bridge hands a paired phone received attachments in pieces, accepts files the phone attaches, schedules, lists and cancels send-later messages, looks up contacts, saves and deletes snippets, shares the trusted picture senders list, and searches mail with structured filters.
+- **Phone Sync invite and calendar support:** The desktop bridge answers invites, checks for conflicts, removes cancelled meetings, proposes a new time, forwards an invite and updates a calendar event for a paired phone.
+- **Phone Sync folder and move support:** The desktop bridge lists, creates, renames and deletes custom folders for a paired phone, moves conversations to any folder or another shared account, and includes each message's folder in synced conversations.
+
+### Changed
+- **Android calendar navigation:** The day strip shows the week that holds the selected day, starting on Sunday, and deleting an event asks first.
+- **Android inbox header:** The folder switcher sheet is replaced by the folder pane, and the static "Swipe to triage" label is removed.
+- **Android search scope:** The "Search all accounts" switch is replaced by an account filter chip, and the hidden-pictures notice in a message now explains why they are hidden.
+- **Android account lists:** While a workspace is in use, the account strip and the folder pane list only that workspace's accounts.
+- **Android send later:** The clock in the composer opens a time picker instead of only offering tomorrow at 8:00 AM. For an account synced through EveryBox Desktop the computer keeps the message and sends it on time, so the phone can be off.
+
 ## [0.3.0] - 2026-12-16
 
 ### Added

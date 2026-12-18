@@ -3302,6 +3302,48 @@ export class GlassmailDB {
     })
   }
 
+  /**
+   * The calendar invites carried by the given messages, matched against the calendar like the
+   * reader's. Reads the invite column only (it sits before the bodies), for callers that looked
+   * the messages up with `getThreadMetadata`.
+   */
+  getMessageCalendarInvites(messageIds: string[]): Map<string, import('../../shared/types').CalendarInvite> {
+    const result = new Map<string, import('../../shared/types').CalendarInvite>()
+    const CHUNK = 500
+    for (let i = 0; i < messageIds.length; i += CHUNK) {
+      const slice = messageIds.slice(i, i + CHUNK)
+      const ph = slice.map(() => '?').join(',')
+      const rows = this.db
+        .prepare(
+          `SELECT id, account_id, from_json, sender_verified, calendar_invite_json FROM messages
+           WHERE id IN (${ph}) AND calendar_invite_json IS NOT NULL AND calendar_invite_json <> ''`
+        )
+        .all(...slice) as Array<{
+        id: string
+        account_id: string
+        from_json?: string | null
+        sender_verified?: number | null
+        calendar_invite_json: string
+      }>
+      for (const r of rows) {
+        try {
+          result.set(
+            String(r.id),
+            this.enrichCalendarInvite(
+              String(r.account_id),
+              JSON.parse(String(r.calendar_invite_json)),
+              JSON.parse(String(r.from_json || '{}')).email,
+              Boolean(r.sender_verified)
+            )
+          )
+        } catch {
+          // A stored invite that no longer parses is left out
+        }
+      }
+    }
+    return result
+  }
+
   /** Fetches `body_text` and `body_html` only for the specified message IDs. */
   getMessageBodies(messageIds: string[]): Map<string, { bodyText: string; bodyHtml: string }> {
     const result = new Map<string, { bodyText: string; bodyHtml: string }>()

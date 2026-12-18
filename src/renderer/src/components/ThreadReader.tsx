@@ -20,6 +20,7 @@ import {
   Copy,
   ExternalLink,
   FolderInput,
+  CalendarClock,
   Forward,
   Home,
   Mail,
@@ -98,6 +99,14 @@ function formatImplicitEventTime(startIso: string, endIso?: string): string {
   return datePart
 }
 
+/** A time as the value of a `datetime-local` input, in this computer's own time zone. */
+function toLocalInputValue(ms: number): string {
+  if (!Number.isFinite(ms)) return ''
+  const d = new Date(ms)
+  const pad = (n: number): string => String(n).padStart(2, '0')
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`
+}
+
 export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = false }) => {
   const {
     settings,
@@ -167,6 +176,13 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
   const [removingInviteId, setRemovingInviteId] = useState<string | null>(null)
   const [removedInviteIds, setRemovedInviteIds] = useState<Record<string, boolean>>({})
   const [rsvpBusyKey, setRsvpBusyKey] = useState<string | null>(null)
+  // The small form under an invite card: proposing another time, or forwarding the invite
+  const [inviteForm, setInviteForm] = useState<{ messageId: string; kind: 'propose' | 'forward' } | null>(null)
+  const [proposeStart, setProposeStart] = useState('')
+  const [proposeEnd, setProposeEnd] = useState('')
+  const [inviteFormNote, setInviteFormNote] = useState('')
+  const [forwardTo, setForwardTo] = useState('')
+  const [inviteFormBusy, setInviteFormBusy] = useState(false)
   const [isScrolled, setIsScrolled] = useState(false)
   const [threadCalendarEvents, setThreadCalendarEvents] = useState<CalendarEvent[]>([])
   const [implicitEditorState, setImplicitEditorState] = useState<{
@@ -1731,6 +1747,11 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
                         (linkedCalendarEvent.source === 'local' &&
                           !linkedCalendarEvent.readOnly &&
                           msgAccount?.provider === 'imap'))
+                    const isOrganizerSelf = Boolean(
+                      msgAccount &&
+                        inv.organizerEmail &&
+                        inv.organizerEmail.trim().toLowerCase() === msgAccount.email.trim().toLowerCase()
+                    )
                     const canRemove =
                       isCancelled &&
                       !removedInviteIds[m.id] &&
@@ -1996,6 +2017,47 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
                                 <Reply size={12} /> Reply
                               </button>
                             )}
+                            {!isCancelled && !isOrganizerSelf && (
+                              <button
+                                type="button"
+                                aria-expanded={inviteForm?.messageId === m.id && inviteForm.kind === 'propose'}
+                                onClick={() => {
+                                  if (inviteForm?.messageId === m.id && inviteForm.kind === 'propose') {
+                                    setInviteForm(null)
+                                    return
+                                  }
+                                  setProposeStart(toLocalInputValue(invStartMs))
+                                  setProposeEnd(toLocalInputValue(invEndMs))
+                                  setInviteFormNote('')
+                                  setInviteForm({ messageId: m.id, kind: 'propose' })
+                                }}
+                                title="Suggest another time to the organizer"
+                                className="inline-flex items-center gap-1 rounded-lg border px-2 py-1.5 text-[12px] transition hover:bg-[var(--bg-hover)]"
+                                style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
+                              >
+                                <CalendarClock size={12} /> Propose new time
+                              </button>
+                            )}
+                            {!isCancelled && Boolean(inv.rawIcs) && (
+                              <button
+                                type="button"
+                                aria-expanded={inviteForm?.messageId === m.id && inviteForm.kind === 'forward'}
+                                onClick={() => {
+                                  if (inviteForm?.messageId === m.id && inviteForm.kind === 'forward') {
+                                    setInviteForm(null)
+                                    return
+                                  }
+                                  setForwardTo('')
+                                  setInviteFormNote('')
+                                  setInviteForm({ messageId: m.id, kind: 'forward' })
+                                }}
+                                title="Send this meeting invite, with its calendar file, to someone else"
+                                className="inline-flex items-center gap-1 rounded-lg border px-2 py-1.5 text-[12px] transition hover:bg-[var(--bg-hover)]"
+                                style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
+                              >
+                                <Forward size={12} /> Forward invite
+                              </button>
+                            )}
                             {!isCancelled && !inv.calendarEventId && (
                               <button
                                 type="button"
@@ -2035,6 +2097,210 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
                           </div>
                         </div>
                         {renderConflictWarning(inviteConflicts, m.accountId)}
+                        {inviteForm?.messageId === m.id && inviteForm.kind === 'propose' && (() => {
+                          const startMs = Date.parse(proposeStart)
+                          const endMs = Date.parse(proposeEnd)
+                          const valid = Number.isFinite(startMs) && Number.isFinite(endMs) && endMs > startMs
+                          const proposedConflicts = valid
+                            ? getConflictsForWindow(startMs, endMs, { excludeEventId: inv.calendarEventId, summary: inv.summary })
+                            : []
+                          return (
+                            <form
+                              data-invite-form="propose"
+                              className="mt-2.5 space-y-2 rounded-lg border px-3 py-2.5"
+                              style={{ background: 'var(--bg-main)', borderColor: 'var(--border-subtle)' }}
+                              onSubmit={async (e) => {
+                                e.preventDefault()
+                                if (!valid || inviteFormBusy) return
+                                setInviteFormBusy(true)
+                                try {
+                                  const res = await window.glassmail.proposeInviteNewTime(m.threadId, m.id, {
+                                    startAt: startMs,
+                                    endAt: endMs,
+                                    comment: inviteFormNote.trim() || undefined
+                                  })
+                                  if (!res.ok) {
+                                    showToast(res.error || 'Could not send the proposed time', undefined, 4500)
+                                    return
+                                  }
+                                  setInviteForm(null)
+                                  showToast(
+                                    res.delivery === 'email'
+                                      ? `Proposed time emailed to ${organizerLabel || 'the organizer'}`
+                                      : `New time proposed to ${organizerLabel || 'the organizer'}`,
+                                    undefined,
+                                    3500
+                                  )
+                                } finally {
+                                  setInviteFormBusy(false)
+                                }
+                              }}
+                            >
+                              <div className="text-[12px] font-semibold" style={{ color: 'var(--text-primary)' }}>
+                                Propose a new time
+                              </div>
+                              <div className="flex flex-wrap items-center gap-2 text-[12px]" style={{ color: 'var(--text-secondary)' }}>
+                                <label className="inline-flex items-center gap-1.5">
+                                  Starts
+                                  <input
+                                    type="datetime-local"
+                                    required
+                                    value={proposeStart}
+                                    onChange={(e) => {
+                                      const next = e.target.value
+                                      // Moving the start keeps the meeting's length
+                                      const prevStart = Date.parse(proposeStart)
+                                      const prevEnd = Date.parse(proposeEnd)
+                                      const nextStart = Date.parse(next)
+                                      if (Number.isFinite(prevStart) && Number.isFinite(prevEnd) && Number.isFinite(nextStart)) {
+                                        setProposeEnd(toLocalInputValue(nextStart + Math.max(prevEnd - prevStart, 5 * 60_000)))
+                                      }
+                                      setProposeStart(next)
+                                    }}
+                                    className="rounded-md border px-2 py-1 text-[12px]"
+                                    style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-strong)', color: 'var(--text-primary)' }}
+                                  />
+                                </label>
+                                <label className="inline-flex items-center gap-1.5">
+                                  Ends
+                                  <input
+                                    type="datetime-local"
+                                    required
+                                    value={proposeEnd}
+                                    onChange={(e) => setProposeEnd(e.target.value)}
+                                    className="rounded-md border px-2 py-1 text-[12px]"
+                                    style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-strong)', color: 'var(--text-primary)' }}
+                                  />
+                                </label>
+                              </div>
+                              {!valid && proposeStart && proposeEnd && (
+                                <div className="text-[11px]" style={{ color: 'var(--danger)' }}>
+                                  The end must be after the start.
+                                </div>
+                              )}
+                              {renderConflictWarning(proposedConflicts, m.accountId)}
+                              <input
+                                type="text"
+                                value={inviteFormNote}
+                                maxLength={500}
+                                onChange={(e) => setInviteFormNote(e.target.value)}
+                                placeholder="Add a note for the organizer (optional)"
+                                aria-label="Note for the organizer"
+                                className="w-full rounded-md border px-2 py-1.5 text-[12px]"
+                                style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-strong)', color: 'var(--text-primary)' }}
+                              />
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                                  {msgAccount?.provider === 'imap' || msgAccount?.isDemo
+                                    ? 'Sent to the organizer as a calendar counter-proposal. Your own answer does not change.'
+                                    : 'Sent to the organizer as an email with the proposed time attached as a calendar file. Your own answer does not change.'}
+                                </span>
+                                <span className="flex shrink-0 items-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={() => setInviteForm(null)}
+                                    className="rounded-lg px-2.5 py-1.5 text-[12px]"
+                                    style={{ color: 'var(--text-secondary)' }}
+                                  >
+                                    Cancel
+                                  </button>
+                                  <button
+                                    type="submit"
+                                    disabled={!valid || inviteFormBusy}
+                                    className="rounded-lg px-3 py-1.5 text-[12px] font-semibold text-white transition hover:opacity-90 disabled:opacity-50"
+                                    style={{ background: 'var(--accent-btn)' }}
+                                  >
+                                    {inviteFormBusy ? 'Sending…' : 'Send proposal'}
+                                  </button>
+                                </span>
+                              </div>
+                            </form>
+                          )
+                        })()}
+                        {inviteForm?.messageId === m.id && inviteForm.kind === 'forward' && (() => {
+                          const recipients = forwardTo
+                            .split(/[,;\s]+/)
+                            .map((r) => r.trim())
+                            .filter(Boolean)
+                          return (
+                            <form
+                              data-invite-form="forward"
+                              className="mt-2.5 space-y-2 rounded-lg border px-3 py-2.5"
+                              style={{ background: 'var(--bg-main)', borderColor: 'var(--border-subtle)' }}
+                              onSubmit={async (e) => {
+                                e.preventDefault()
+                                if (recipients.length === 0 || inviteFormBusy) return
+                                setInviteFormBusy(true)
+                                try {
+                                  const res = await window.glassmail.forwardInvite(m.threadId, m.id, {
+                                    to: recipients,
+                                    note: inviteFormNote.trim() || undefined
+                                  })
+                                  if (!res.ok) {
+                                    showToast(res.error || 'Could not forward the invite', undefined, 4500)
+                                    return
+                                  }
+                                  setInviteForm(null)
+                                  showToast(
+                                    `Invite forwarded to ${recipients.length === 1 ? recipients[0] : `${recipients.length} people`}`,
+                                    undefined,
+                                    3500
+                                  )
+                                } finally {
+                                  setInviteFormBusy(false)
+                                }
+                              }}
+                            >
+                              <div className="text-[12px] font-semibold" style={{ color: 'var(--text-primary)' }}>
+                                Forward this invite
+                              </div>
+                              <input
+                                type="text"
+                                value={forwardTo}
+                                autoFocus
+                                onChange={(e) => setForwardTo(e.target.value)}
+                                placeholder="To: name@example.com, another@example.com"
+                                aria-label="Forward to"
+                                className="w-full rounded-md border px-2 py-1.5 text-[12px]"
+                                style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-strong)', color: 'var(--text-primary)' }}
+                              />
+                              <input
+                                type="text"
+                                value={inviteFormNote}
+                                maxLength={500}
+                                onChange={(e) => setInviteFormNote(e.target.value)}
+                                placeholder="Add a note (optional)"
+                                aria-label="Note"
+                                className="w-full rounded-md border px-2 py-1.5 text-[12px]"
+                                style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-strong)', color: 'var(--text-primary)' }}
+                              />
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                                  The meeting goes out with its calendar file, so it opens as an invitation. The organizer stays{' '}
+                                  {organizerLabel || 'the same'}.
+                                </span>
+                                <span className="flex shrink-0 items-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={() => setInviteForm(null)}
+                                    className="rounded-lg px-2.5 py-1.5 text-[12px]"
+                                    style={{ color: 'var(--text-secondary)' }}
+                                  >
+                                    Cancel
+                                  </button>
+                                  <button
+                                    type="submit"
+                                    disabled={recipients.length === 0 || inviteFormBusy}
+                                    className="rounded-lg px-3 py-1.5 text-[12px] font-semibold text-white transition hover:opacity-90 disabled:opacity-50"
+                                    style={{ background: 'var(--accent-btn)' }}
+                                  >
+                                    {inviteFormBusy ? 'Forwarding…' : 'Forward invite'}
+                                  </button>
+                                </span>
+                              </div>
+                            </form>
+                          )
+                        })()}
                         {descPreview && (
                           <div
                             className="mt-2.5 max-h-28 overflow-y-auto whitespace-pre-wrap break-words rounded-lg border px-3 py-2 text-[12px] leading-relaxed"

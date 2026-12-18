@@ -6,6 +6,7 @@ import { Plus } from 'lucide-react-native'
 import { getThemeTokens } from '@everybox/shared'
 import { useMobileStore } from '../store/useMobileStore'
 import { AccountBadge } from './AccountBadge'
+import { useAccountScope } from '../store/useWorkflowStore'
 
 interface FocusPillStripProps {
   showUnreadCounts?: boolean
@@ -15,7 +16,13 @@ export const FocusPillStrip: React.FC<FocusPillStripProps> = React.memo(({ showU
   const router = useRouter()
   const themeId = useMobileStore((s) => s.themeId)
   const isDemoMode = useMobileStore((s) => s.isDemoMode)
-  const accounts = useMobileStore((s) => s.accounts)
+  const allAccounts = useMobileStore((s) => s.accounts)
+  // A saved workspace narrows the strip to its own accounts
+  const accountScope = useAccountScope()
+  const accounts = useMemo(
+    () => (accountScope ? allAccounts.filter((a) => accountScope.includes(a.id)) : allAccounts),
+    [allAccounts, accountScope]
+  )
   const threads = useMobileStore((s) => s.threads)
   const unreadCountsByAccount = useMobileStore((s) => s.unreadCountsByAccount)
   const focusAccountId = useMobileStore((s) => s.focusAccountId)
@@ -27,7 +34,7 @@ export const FocusPillStrip: React.FC<FocusPillStripProps> = React.memo(({ showU
     if (isDemoMode) {
       let total = 0
       for (const t of threads) {
-        if (t.folderRole === 'inbox' && !t.isRead) {
+        if (t.folderRole === 'inbox' && !t.isRead && (!accountScope || accountScope.includes(t.accountId))) {
           total += 1
           byAcc.set(t.accountId, (byAcc.get(t.accountId) ?? 0) + 1)
         }
@@ -41,7 +48,7 @@ export const FocusPillStrip: React.FC<FocusPillStripProps> = React.memo(({ showU
       total += cnt
     }
     return { totalUnread: total, unreadByAccount: byAcc }
-  }, [isDemoMode, threads, accounts, unreadCountsByAccount])
+  }, [isDemoMode, threads, accounts, unreadCountsByAccount, accountScope])
 
   const handlePress = (id: string | 'all') => {
     void Haptics.selectionAsync()

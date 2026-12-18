@@ -8,10 +8,16 @@ import type {
   CalendarSyncError,
   CalendarSyncResult,
   CreateCalendarEventPayload,
+  ForwardInvitePayload,
   ImplicitCalendarEvent,
+  Message,
   OutlookCalendarInfo,
+  ProposeNewTimePayload,
+  ProposeNewTimeResult,
+  SendEmailPayload,
   UpdateCalendarEventPayload
 } from '../../shared/types'
+import { findTimeConflicts } from '../../../packages/shared/src/calendar-conflicts'
 import { getAuthorizedGoogleClient } from '../mail/gmail-oauth'
 import {
   createGoogleCalendarEvent,
@@ -24,11 +30,13 @@ import {
   type GoogleCalendarSummary
 } from './google-calendar'
 import {
+  buildItipCounterIcs,
   buildItipReplyIcs,
   createCalDavEvent,
   deleteCalDavEvent,
   exportEventsToIcs,
   ingestIcsText,
+  prepareForwardIcs,
   respondCalDavEvent,
   sendItipReplyEmail,
   syncImapAccountCalendars,
@@ -38,8 +46,40 @@ import { extractMeetingUrl, normalizeEventDescription } from './calendar-utils'
 import { importOutlookCalendar, listOutlookCalendars } from './outlook-import'
 import { removeOutlookCancelledMeeting } from '../mail/outlook-com-sync'
 
+/** Sends one message from an account; the mail side of the app provides it (`SyncManager.sendEmail`). */
+export type CalendarMailSender = (payload: SendEmailPayload) => Promise<{ ok: boolean; error?: string }>
+
+const MAX_FORWARD_RECIPIENTS = 20
+const MAX_INVITE_NOTE_LENGTH = 1000
+const MAX_PROPOSED_DURATION_MS = 14 * 24 * 3600_000
+// One plain address: no display name, no list, nothing that could add a header
+const PLAIN_ADDRESS_RE = /^[^\s<>(),;:"@]+@[^\s<>(),;:"@]+\.[^\s<>(),;:"@]+$/
+
+function cleanNote(raw: unknown): string {
+  if (typeof raw !== 'string') return ''
+  // eslint-disable-next-line no-control-regex
+  return raw.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '').trim().slice(0, MAX_INVITE_NOTE_LENGTH)
+}
+
+function formatWhen(startAt: number, endAt: number, allDay: boolean): string {
+  const start = new Date(startAt)
+  const end = new Date(endAt)
+  const day: Intl.DateTimeFormatOptions = { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' }
+  if (allDay) return `${start.toLocaleDateString(undefined, day)} (all day)`
+  const time: Intl.DateTimeFormatOptions = { hour: 'numeric', minute: '2-digit' }
+  const sameDay = start.toDateString() === end.toDateString()
+  const zone =
+    new Intl.DateTimeFormat(undefined, { timeZoneName: 'short' })
+      .formatToParts(start)
+      .find((p) => p.type === 'timeZoneName')?.value || ''
+  return sameDay
+    ? `${start.toLocaleDateString(undefined, day)}, ${start.toLocaleTimeString(undefined, time)} – ${end.toLocaleTimeString(undefined, time)} ${zone}`.trim()
+    : `${start.toLocaleString(undefined, { ...day, ...time })} – ${end.toLocaleString(undefined, { ...day, ...time })} ${zone}`.trim()
+}
+
 export class CalendarManager {
   private syncing = false
+  private mailSender: CalendarMailSender | null = null
 
   constructor(
     private db: GlassmailDB,
@@ -632,6 +672,189 @@ export class CalendarManager {
       this.db.markImplicitEventAdded(input.threadId, res.id)
     }
     return res
+  }
+
+  /** Proposing a new time and forwarding an invite send mail from the invite's own account. */
+  setMailSender(sender: CalendarMailSender): void {
+    this.mailSender = sender
+  }
+
+  private findInviteMessage(
+    threadId: string,
+    messageId: string
+  ): { message: Message; invite: CalendarInvite } | null {
+    const message = this.db.getThreadDetail(threadId)?.messages.find((m) => m.id === messageId)
+    const invite = message?.calendarInvite
+    return message && invite ? { message, invite } : null
+  }
+
+  private inviteWindow(invite: CalendarInvite): { startAt: number; endAt: number } | null {
+    const startAt = Date.parse(invite.startIso)
+    if (!Number.isFinite(startAt)) return null
+    const parsedEnd = Date.parse(invite.endIso)
+    return { startAt, endAt: Number.isFinite(parsedEnd) && parsedEnd > startAt ? parsedEnd : startAt + 3600_000 }
+  }
+
+  /**
+   * The calendar entries that clash with an invite's time, across the given accounts (every
+   * account when none are named), for a caller that has no window to compute it in.
+   */
+  inviteConflicts(threadId: string, messageId: string, accountIds?: string[]): CalendarEvent[] {
+    const found = this.findInviteMessage(threadId, messageId)
+    if (!found) return []
+    const { invite } = found
+    if (invite.allDay || invite.status === 'CANCELLED' || invite.method?.toUpperCase() === 'CANCEL') return []
+    const window = this.inviteWindow(invite)
+    if (!window) return []
+    return findTimeConflicts(
+      {
+        ...window,
+        excludeEventIds: invite.calendarEventId ? [invite.calendarEventId] : [],
+        summary: invite.summary
+      },
+      this.db.listCalendarEvents(window.startAt - 86_400_000, window.endAt + 86_400_000, accountIds)
+    )
+  }
+
+  /**
+   * Suggests another time for a meeting to its organizer. The mail carries an iTIP
+   * counter-proposal (METHOD:COUNTER): over SMTP as a calendar body part the organizer's calendar
+   * can act on; on Gmail and Classic Outlook, which have no counter-proposal a mail app can send, as
+   * an email stating the proposed time with the same calendar file attached. The stored invite and
+   * this user's own answer are left as they are.
+   */
+  async proposeNewTime(
+    threadId: string,
+    messageId: string,
+    proposal: ProposeNewTimePayload
+  ): Promise<ProposeNewTimeResult> {
+    const found = this.findInviteMessage(threadId, messageId)
+    if (!found) return { ok: false, error: 'Invite not found.' }
+    const { message, invite } = found
+    if (invite.status === 'CANCELLED' || invite.method?.toUpperCase() === 'CANCEL') {
+      return { ok: false, error: 'This meeting was cancelled.' }
+    }
+    const startAt = Number(proposal?.startAt)
+    const endAt = Number(proposal?.endAt)
+    if (!Number.isFinite(startAt) || !Number.isFinite(endAt) || endAt <= startAt) {
+      return { ok: false, error: 'The proposed end time must be after the start time.' }
+    }
+    if (endAt - startAt > MAX_PROPOSED_DURATION_MS) {
+      return { ok: false, error: 'The proposed time is too long.' }
+    }
+    const account = this.db.getAccount(message.accountId)
+    if (!account) return { ok: false, error: 'Account not found.' }
+    const organizerEmail = (invite.organizerEmail || message.from?.email || '').trim()
+    if (!PLAIN_ADDRESS_RE.test(organizerEmail)) {
+      return { ok: false, error: 'Organizer email address is missing.' }
+    }
+    if (organizerEmail.toLowerCase() === account.email.trim().toLowerCase()) {
+      return { ok: false, error: 'You organize this meeting. Change its time in your calendar instead.' }
+    }
+    if (!this.mailSender) return { ok: false, error: 'Sending mail is not available.' }
+
+    const comment = cleanNote(proposal.comment)
+    const allDay = Boolean(invite.allDay)
+    const summary = invite.summary || 'Meeting'
+    const original = this.inviteWindow(invite)
+    const ics = buildItipCounterIcs({
+      uid: invite.uid,
+      summary,
+      proposedStartAt: startAt,
+      proposedEndAt: endAt,
+      allDay,
+      organizerEmail,
+      organizerName: invite.organizerName,
+      attendeeEmail: account.email,
+      attendeeName: account.name || undefined,
+      location: invite.location,
+      comment
+    })
+    const lines = [
+      `${account.name || account.email} proposed a new time for "${summary}".`,
+      '',
+      `Proposed: ${formatWhen(startAt, endAt, allDay)}`,
+      ...(original ? [`Current: ${formatWhen(original.startAt, original.endAt, allDay)}`] : []),
+      ...(comment ? ['', comment] : [])
+    ]
+    const sent = await this.mailSender({
+      accountId: account.id,
+      to: [organizerEmail],
+      subject: `New time proposed: ${summary}`.replace(/[\r\n]+/g, ' '),
+      bodyText: lines.join('\n'),
+      bodyHtml: '',
+      replyToMessageId: message.messageIdHeader || undefined,
+      threadId: message.threadId,
+      calendarPart: { method: 'COUNTER', content: ics }
+    })
+    if (!sent.ok) return { ok: false, error: sent.error || 'The proposal could not be sent.' }
+    return { ok: true, delivery: account.provider === 'imap' || account.isDemo ? 'counter' : 'email' }
+  }
+
+  /**
+   * Sends a received invite on to other people with its calendar file, so it opens as a meeting
+   * in their calendar rather than as plain text. The organizer and meeting identity stay the
+   * original's; nothing changes on this user's calendar.
+   */
+  async forwardInvite(
+    threadId: string,
+    messageId: string,
+    payload: ForwardInvitePayload
+  ): Promise<{ ok: boolean; error?: string }> {
+    const found = this.findInviteMessage(threadId, messageId)
+    if (!found) return { ok: false, error: 'Invite not found.' }
+    const { message, invite } = found
+    if (invite.status === 'CANCELLED' || invite.method?.toUpperCase() === 'CANCEL') {
+      return { ok: false, error: 'This meeting was cancelled.' }
+    }
+    const rawRecipients = Array.isArray(payload?.to) ? payload.to : []
+    const recipients: string[] = []
+    const seen = new Set<string>()
+    for (const raw of rawRecipients) {
+      const address = typeof raw === 'string' ? raw.trim() : ''
+      if (!PLAIN_ADDRESS_RE.test(address)) {
+        return { ok: false, error: `"${String(raw).slice(0, 80)}" is not an email address.` }
+      }
+      if (seen.has(address.toLowerCase())) continue
+      seen.add(address.toLowerCase())
+      recipients.push(address)
+    }
+    if (recipients.length === 0) return { ok: false, error: 'Add at least one recipient.' }
+    if (recipients.length > MAX_FORWARD_RECIPIENTS) {
+      return { ok: false, error: `An invite can be forwarded to at most ${MAX_FORWARD_RECIPIENTS} people at once.` }
+    }
+    const ics = prepareForwardIcs(invite.rawIcs)
+    if (!ics) return { ok: false, error: 'This invite has no calendar file to forward.' }
+    const account = this.db.getAccount(message.accountId)
+    if (!account) return { ok: false, error: 'Account not found.' }
+    if (!this.mailSender) return { ok: false, error: 'Sending mail is not available.' }
+
+    const note = cleanNote(payload.note)
+    const summary = invite.summary || 'Meeting'
+    const window = this.inviteWindow(invite)
+    const organizer = invite.organizerName
+      ? `${invite.organizerName} <${invite.organizerEmail || ''}>`.replace(' <>', '')
+      : invite.organizerEmail || message.from?.email || ''
+    const lines = [
+      ...(note ? [note, ''] : []),
+      '---------- Forwarded meeting invite ----------',
+      `Meeting: ${summary}`,
+      ...(window ? [`When: ${formatWhen(window.startAt, window.endAt, Boolean(invite.allDay))}`] : []),
+      ...(invite.location?.trim() ? [`Where: ${invite.location.trim()}`] : []),
+      ...(organizer ? [`Organizer: ${organizer}`] : []),
+      ...(invite.meetingUrl ? [`Link: ${invite.meetingUrl}`] : []),
+      '',
+      'Open the attached invite to add this meeting to your calendar.'
+    ]
+    const sent = await this.mailSender({
+      accountId: account.id,
+      to: recipients,
+      subject: `Fwd: ${summary}`.replace(/[\r\n]+/g, ' '),
+      bodyText: lines.join('\n'),
+      bodyHtml: '',
+      calendarPart: { method: 'REQUEST', content: ics }
+    })
+    return sent.ok ? { ok: true } : { ok: false, error: sent.error || 'The invite could not be forwarded.' }
   }
 
   // Takes a meeting the organizer cancelled off this user's calendar. Nothing is sent to anyone.

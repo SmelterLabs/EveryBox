@@ -12,7 +12,7 @@ import Animated, {
 import { LinearGradient } from 'expo-linear-gradient'
 import * as Clipboard from 'expo-clipboard'
 import * as Haptics from 'expo-haptics'
-import { Archive, Check, Copy, Inbox, Paperclip, Reply, Sparkles, Star, Trash2 } from 'lucide-react-native'
+import { Archive, Bell, Check, Clock, Copy, Inbox, Paperclip, Reply, Sparkles, Star, Trash2 } from 'lucide-react-native'
 import {
   getThemeTokens,
   hexToRgba,
@@ -32,8 +32,16 @@ interface SwipeableThreadRowProps {
   rowStyle: AccountRowStyle
   showAccountTint: boolean
   isSelected?: boolean
+  /** Open in the reader pane beside the list (tablet layouts) */
+  isActive?: boolean
   rightSwipeLabel?: string
   rightSwipeIcon?: 'archive' | 'inbox'
+  /** When a snoozed conversation comes back, such as "Tomorrow"; absent when it is not snoozed */
+  snoozeLabel?: string
+  /** When its follow-up reminder is due; absent when it has none */
+  reminderLabel?: string
+  /** True once that reminder is due */
+  reminderDue?: boolean
   onPress: (thread: MobileThreadItem) => void
   onLongPress?: () => void
   onArchive: (threadId: string) => void
@@ -46,8 +54,12 @@ export const SwipeableThreadRow: React.FC<SwipeableThreadRowProps> = React.memo(
   rowStyle,
   showAccountTint,
   isSelected = false,
+  isActive = false,
   rightSwipeLabel = 'Archive',
   rightSwipeIcon = 'archive',
+  snoozeLabel,
+  reminderLabel,
+  reminderDue = false,
   onPress,
   onLongPress,
   onArchive,
@@ -245,11 +257,11 @@ export const SwipeableThreadRow: React.FC<SwipeableThreadRowProps> = React.memo(
             style={[
               styles.row,
               {
-                backgroundColor: isSelected ? theme.bgSelected : theme.bgList
+                backgroundColor: isSelected || isActive ? theme.bgSelected : theme.bgList
               }
             ]}
           >
-            {showGradient && !isSelected && (
+            {showGradient && !isSelected && !isActive && (
               <LinearGradient
                 pointerEvents="none"
                 colors={[
@@ -351,6 +363,24 @@ export const SwipeableThreadRow: React.FC<SwipeableThreadRowProps> = React.memo(
                       <Sparkles size={11} color={theme.amber} strokeWidth={2.2} />
                     </View>
                   )}
+                  {snoozeLabel && (
+                    <View accessible accessibilityLabel={`Snoozed until ${snoozeLabel}`} style={styles.markerPill}>
+                      <Clock size={11} color={theme.accentText} strokeWidth={2.2} />
+                      <Text style={[styles.markerText, { color: theme.accentText }]}>{snoozeLabel}</Text>
+                    </View>
+                  )}
+                  {reminderLabel && (
+                    <View
+                      accessible
+                      accessibilityLabel={reminderDue ? 'Follow-up due' : `Follow-up reminder ${reminderLabel}`}
+                      style={styles.markerPill}
+                    >
+                      <Bell size={11} color={reminderDue ? theme.amber : theme.textSecondary} strokeWidth={2.2} />
+                      <Text style={[styles.markerText, { color: reminderDue ? theme.amber : theme.textSecondary }]}>
+                        {reminderDue ? 'Due' : reminderLabel}
+                      </Text>
+                    </View>
+                  )}
                   {thread.hasAttachments && (
                     <Paperclip size={12} color={theme.textMuted} strokeWidth={2.1} />
                   )}
@@ -419,6 +449,8 @@ export const SwipeableThreadRow: React.FC<SwipeableThreadRowProps> = React.memo(
 })
 
 const styles = StyleSheet.create({
+  markerPill: { flexDirection: 'row', alignItems: 'center', gap: 3 },
+  markerText: { fontSize: 11, fontWeight: '700' },
   outerWrap: {
     marginHorizontal: 8,
     marginBottom: 4,

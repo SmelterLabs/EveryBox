@@ -98,6 +98,11 @@ vi.mock('../apps/mobile/src/sync/gmailRest', () => ({
   applyGmailMutation: vi.fn(),
   sendGmailMessage: vi.fn()
 }))
+vi.mock('../apps/mobile/src/data/attachmentFiles', () => ({
+  discardPickedFiles: vi.fn(),
+  readFileBase64: vi.fn(async () => ''),
+  readFileChunkBase64: vi.fn(async () => '')
+}))
 vi.mock('../apps/mobile/src/sync/calendarSync', () => ({
   syncAllCalendars: (...args: unknown[]) => mockSyncAllCalendars(...args),
   createRemoteOrLocalEvent: vi.fn(),
