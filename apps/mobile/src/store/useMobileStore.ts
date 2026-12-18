@@ -9,11 +9,21 @@ import type {
 import {
   DEMO_ACCOUNTS,
   DEMO_CALENDAR_EVENTS,
+  DEMO_FOLDERS,
   DEMO_THREADS,
   type MobileCalendarItem,
+  type MobileFolder,
+  type MobileFolderRole,
   type MobileFolderView,
   type MobileThreadItem
 } from '../data/demoData'
+import {
+  accountHasCustomFolders,
+  destinationLabel,
+  folderLeafName,
+  type MoveDestination,
+  type OpenFolderRef
+} from '../data/folderLogic'
 import {
   configureBackgroundSync,
   deleteSecret,
@@ -30,24 +40,31 @@ import {
   signInWithMicrosoftPkce
 } from '../sync/oauthClients'
 import {
+  cancelQueuedMove,
   cancelQueuedMutation,
   deleteAccountById,
   deleteCalendarEventById,
   deleteCalendarFeedById,
   deleteDraft,
+  deleteThreadsLocally,
   enqueueSendEmail,
+  enqueueThreadMove,
   enqueueThreadMutation,
   getKvSetting,
   getLatestExternalSenderEmail,
   listAccounts,
   listCalendarFeeds,
   listDrafts,
+  listFolders,
   loadCalendarEventsForUi,
   loadFolderCounts,
   loadSavedPreferences,
   loadThreadsForUi,
   loadUnreadCountsByAccount,
   openMobileDb,
+  reconcileFolderThreads,
+  renameFolderLocally,
+  replaceFoldersForAccount,
   saveDraft,
   savePreference,
   setAccountEnabled,
@@ -57,7 +74,8 @@ import {
   upsertCalendarFeed,
   type StoredAccount,
   type StoredCalendarFeed,
-  type StoredDraft
+  type StoredDraft,
+  type ThreadFolderSnapshot
 } from '../db/mobileDatabase'
 import {
   createRemoteOrLocalEvent,
@@ -68,7 +86,12 @@ import {
 } from '../sync/calendarSync'
 import {
   companionSecretKey,
+  createCompanionFolder,
+  deleteCompanionFolder,
+  listCompanionFolders,
+  moveCompanionThreads,
   planCompanionAccounts,
+  renameCompanionFolder,
   saveCompanionToken,
   type CompanionCredentials,
   type CompanionDesktopAccount
@@ -80,8 +103,10 @@ import {
 import {
   checkMail,
   flushAccountQueue,
+  forgetCompanionSyncToken,
   secretKeyForAccount,
   syncAllAccounts,
+  syncFolderContents,
   syncSingleAccount
 } from '../sync/syncCoordinator'
 
@@ -185,7 +210,7 @@ function computeDemoFolderCounts(
   const counts: Record<MobileFolderView, number> = { ...EMPTY_FOLDER_COUNTS }
   for (const t of threads) {
     if (focusAccountId !== 'all' && t.accountId !== focusAccountId) continue
-    counts[t.folderRole] += 1
+    if (t.folderRole !== 'custom') counts[t.folderRole] += 1
     if (t.folderRole !== 'trash' && t.folderRole !== 'junk') {
       counts.all += 1
       if (t.isStarred) counts.starred += 1
@@ -208,6 +233,11 @@ interface MobileAppState {
   smartIntentBarEnabled: boolean
   aiConfig: MobileAiConfig
   activeFolder: MobileFolderView
+  /** The custom folder being viewed; `activeFolder` is the built-in view shown when this is null */
+  openFolder: OpenFolderRef | null
+  /** Folders of every account that lists them, for the folder pane and the Move-to-Folder picker */
+  folders: MobileFolder[]
+  isFolderLoading: boolean
   focusAccountId: string | 'all'
   category: InboxCategory
   unreadOnly: boolean
@@ -236,6 +266,12 @@ interface MobileAppState {
   setSmartIntentBarEnabled: (enabled: boolean) => void
   setAiConfig: (patch: Partial<MobileAiConfig>) => void
   setActiveFolder: (folder: MobileFolderView) => void
+  openCustomFolder: (folder: MobileFolder) => void
+  refreshOpenFolder: () => Promise<void>
+  createFolder: (accountId: string, name: string, parent?: MobileFolder | null) => Promise<boolean>
+  renameFolder: (folder: MobileFolder, newName: string) => Promise<boolean>
+  deleteFolder: (folder: MobileFolder) => Promise<boolean>
+  moveThreadsToFolder: (threadIds: string[], destination: MoveDestination) => void
   setFocusAccount: (id: string | 'all') => void
   selectFocusAccount: (id: string | 'all') => void
   setCategory: (category: InboxCategory) => void
@@ -501,6 +537,9 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
   smartIntentBarEnabled: true,
   aiConfig: DEFAULT_AI_CONFIG,
   activeFolder: 'inbox',
+  openFolder: null,
+  folders: [],
+  isFolderLoading: false,
   focusAccountId: 'all',
   category: 'all',
   unreadOnly: false,
@@ -545,6 +584,7 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
             : 'all'
         const storedThreads = loadThreadsForUi(storedAccounts)
         const storedEvents = loadCalendarEventsForUi(storedAccounts)
+        const storedFolders = listFolders()
         const unreadCountsByAccount = loadUnreadCountsByAccount()
         const folderCounts = loadFolderCounts(restoredFocus === 'all' ? null : restoredFocus)
         syncWorkManagerSchedule(bgEnabled, storedAccounts)
@@ -568,6 +608,7 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
           drafts: storedDrafts,
           accounts: storedAccounts,
           threads: storedThreads,
+          folders: storedFolders,
           calendarEvents: storedEvents,
           calendarFeeds: feeds
         })
@@ -608,6 +649,8 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
     set({
       isDemoMode: true,
       activeFolder: 'inbox',
+      openFolder: null,
+      folders: DEMO_FOLDERS,
       focusAccountId: 'all',
       unreadOnly: false,
       selectedThreadIds: [],
@@ -624,6 +667,8 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
     set({
       isDemoMode: false,
       activeFolder: 'inbox',
+      openFolder: null,
+      folders: [],
       focusAccountId: 'all',
       unreadOnly: false,
       selectedThreadIds: [],
@@ -641,7 +686,12 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
       const storedAccounts = listAccounts()
       const storedDrafts = listDrafts()
       if (storedAccounts.length > 0) {
-        const storedThreads = loadThreadsForUi(storedAccounts)
+        const storedFolders = listFolders()
+        // An open folder that no longer exists (deleted or renamed elsewhere) falls back to the built-in view
+        const stillOpen = get().openFolder
+        const openFolder =
+          stillOpen && storedFolders.some((f) => f.id === stillOpen.id) ? stillOpen : null
+        const storedThreads = loadThreadsForUi(storedAccounts, { openFolder })
         const storedEvents = loadCalendarEventsForUi(storedAccounts)
         const currentFocus = get().focusAccountId
         const nextFocus =
@@ -654,6 +704,8 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
           isDemoMode: false,
           accounts: storedAccounts,
           threads: storedThreads,
+          folders: storedFolders,
+          openFolder,
           calendarEvents: storedEvents,
           unreadCountsByAccount,
           folderCounts,
@@ -672,7 +724,12 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
       const feeds = listCalendarFeeds()
       const storedDrafts = listDrafts()
       if (storedAccounts.length > 0) {
-        const storedThreads = loadThreadsForUi(storedAccounts)
+        const storedFolders = listFolders()
+        // An open folder that no longer exists (deleted or renamed elsewhere) falls back to the built-in view
+        const stillOpen = get().openFolder
+        const openFolder =
+          stillOpen && storedFolders.some((f) => f.id === stillOpen.id) ? stillOpen : null
+        const storedThreads = loadThreadsForUi(storedAccounts, { openFolder })
         const storedEvents = loadCalendarEventsForUi(storedAccounts)
         const currentFocus = get().focusAccountId
         const nextFocus =
@@ -686,6 +743,8 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
           isDemoMode: false,
           accounts: storedAccounts,
           threads: storedThreads,
+          folders: storedFolders,
+          openFolder,
           unreadCountsByAccount,
           folderCounts,
           drafts: storedDrafts,
@@ -704,6 +763,8 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
           drafts: storedDrafts,
           accounts: [],
           threads: [],
+          folders: [],
+          openFolder: null,
           calendarEvents: [],
           calendarFeeds: feeds
         })
@@ -853,13 +914,403 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
   },
 
   setActiveFolder: (activeFolder) => {
-    set({ activeFolder, selectedThreadIds: [] })
+    set({ activeFolder, openFolder: null, selectedThreadIds: [] })
     try {
       if (!get().isDemoMode) savePreference('activeFolder', activeFolder)
     } catch {
       // Ignore persistence error
     }
     refreshCounts()
+  },
+
+  openCustomFolder: (folder) => {
+    void (async () => {
+      set({
+        openFolder: { id: folder.id, accountId: folder.accountId, name: folder.name },
+        selectedThreadIds: []
+      })
+      if (get().isDemoMode) return
+      // What is stored for the folder shows at once; the desktop's current listing follows
+      get().reloadThreadsFromDb()
+      await get().refreshOpenFolder()
+    })()
+  },
+
+  refreshOpenFolder: async () => {
+    const open = get().openFolder
+    if (!open || get().isDemoMode) return
+    const folder = get().folders.find((f) => f.id === open.id)
+    if (!folder) return
+    set({ isFolderLoading: true })
+    try {
+      await syncFolderContents(open.accountId, folder)
+      get().reloadThreadsFromDb()
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      get().showToast(`Could not load ${folderLeafName(folder)}: ${msg}`, undefined, 3600)
+    } finally {
+      set({ isFolderLoading: false })
+    }
+  },
+
+  createFolder: async (accountId, name, parent) => {
+    const clean = name.trim()
+    const account = get().accounts.find((a) => a.id === accountId)
+    if (!clean || !account) return false
+    if (get().isDemoMode) {
+      const fullName = parent ? `${parent.name}/${clean}` : clean
+      if (get().folders.some((f) => f.accountId === accountId && f.name.toLowerCase() === fullName.toLowerCase())) {
+        get().showToast(`A folder named "${clean}" already exists`, undefined, 2600)
+        return false
+      }
+      set((state) => ({
+        folders: [
+          ...state.folders,
+          {
+            id: `${accountId}|${fullName}`,
+            accountId,
+            remoteId: fullName,
+            name: fullName,
+            path: fullName,
+            role: 'custom',
+            parentPath: parent ? parent.name : null,
+            delimiter: '/',
+            unreadCount: 0,
+            totalCount: 0,
+            color: null,
+            sortOrder: state.folders.length,
+            isPinned: false
+          }
+        ]
+      }))
+      get().showToast(`Created "${clean}"`, undefined, 2200)
+      return true
+    }
+    try {
+      await createCompanionFolder(account, clean, parent)
+      replaceFoldersForAccount(account.id, await listCompanionFolders(account))
+      forgetCompanionSyncToken(account.id)
+      set({ folders: listFolders() })
+      get().showToast(`Created "${clean}"`, undefined, 2200)
+      return true
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      get().showToast(`Could not create the folder: ${msg}`, undefined, 4000)
+      return false
+    }
+  },
+
+  renameFolder: async (folder, newName) => {
+    const clean = newName.trim()
+    const account = get().accounts.find((a) => a.id === folder.accountId)
+    if (!clean || !account || clean === folderLeafName(folder)) return false
+    const wasOpen = get().openFolder?.id === folder.id
+    if (get().isDemoMode) {
+      const fullName = folder.parentPath ? `${folder.parentPath}/${clean}` : clean
+      const childPrefix = `${folder.name}/`
+      const rename = (n: string | undefined): string | undefined =>
+        n === folder.name ? fullName : n && n.startsWith(childPrefix) ? `${fullName}/${n.slice(childPrefix.length)}` : n
+      set((state) => ({
+        folders: state.folders.map((f) => {
+          if (f.accountId !== folder.accountId) return f
+          const next = rename(f.name)
+          if (next === f.name) return f
+          const nextName = next || f.name
+          return {
+            ...f,
+            id: `${f.accountId}|${nextName}`,
+            remoteId: nextName,
+            name: nextName,
+            path: nextName,
+            parentPath: f.id === folder.id ? f.parentPath : rename(f.parentPath ?? undefined) ?? null
+          }
+        }),
+        threads: state.threads.map((t) =>
+          t.accountId === folder.accountId
+            ? {
+                ...t,
+                folderName: rename(t.folderName),
+                customFolders: t.customFolders?.map((n) => rename(n) || n),
+                messages: t.messages.map((m) => ({ ...m, folderName: rename(m.folderName) }))
+              }
+            : t
+        ),
+        openFolder: wasOpen
+          ? { id: `${folder.accountId}|${fullName}`, accountId: folder.accountId, name: fullName }
+          : state.openFolder
+      }))
+      get().showToast(`Renamed to "${clean}"`, undefined, 2200)
+      return true
+    }
+    try {
+      const fullName = await renameCompanionFolder(account, folder, clean)
+      const fresh = await listCompanionFolders(account)
+      if (fullName) renameFolderLocally(account.id, folder.name, fullName, folder.delimiter)
+      replaceFoldersForAccount(account.id, fresh)
+      forgetCompanionSyncToken(account.id)
+      const renamed = fullName ? fresh.find((f) => f.name === fullName) : undefined
+      if (wasOpen && renamed) {
+        set({ openFolder: { id: renamed.id, accountId: renamed.accountId, name: renamed.name } })
+      }
+      get().reloadThreadsFromDb()
+      get().showToast(`Renamed to "${clean}"`, undefined, 2200)
+      return true
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      get().showToast(`Could not rename the folder: ${msg}`, undefined, 4000)
+      return false
+    }
+  },
+
+  deleteFolder: async (folder) => {
+    const account = get().accounts.find((a) => a.id === folder.accountId)
+    if (!account) return false
+    const leaf = folderLeafName(folder)
+    if (get().isDemoMode) {
+      const childPrefix = `${folder.name}/`
+      if (get().folders.some((f) => f.accountId === folder.accountId && f.name.startsWith(childPrefix))) {
+        get().showToast('This folder contains other folders. Delete those first.', undefined, 3200)
+        return false
+      }
+      set((state) => ({
+        folders: state.folders.filter((f) => f.id !== folder.id),
+        threads: state.threads.map((t) =>
+          t.accountId === folder.accountId && (t.folderName === folder.name || t.customFolders?.includes(folder.name))
+            ? {
+                ...t,
+                folderRole: t.folderRole === 'custom' ? 'archive' : t.folderRole,
+                folderName: undefined,
+                customFolders: t.customFolders?.filter((n) => n !== folder.name),
+                messages: t.messages.map((m) =>
+                  m.folderRole === 'custom' && m.folderName === folder.name
+                    ? { ...m, folderRole: 'archive' as MobileFolderRole, folderName: undefined }
+                    : m
+                )
+              }
+            : t
+        ),
+        openFolder: state.openFolder?.id === folder.id ? null : state.openFolder,
+        activeFolder: state.openFolder?.id === folder.id ? 'inbox' : state.activeFolder
+      }))
+      refreshCounts()
+      get().showToast(`Deleted "${leaf}". Its mail is in Archive.`, undefined, 2800)
+      return true
+    }
+    try {
+      await deleteCompanionFolder(account, folder)
+      // The desktop keeps the folder's mail (Archive, or the label taken off); the same is done here at once
+      reconcileFolderThreads(account.id, folder.name, new Set())
+      replaceFoldersForAccount(account.id, await listCompanionFolders(account))
+      forgetCompanionSyncToken(account.id)
+      if (get().openFolder?.id === folder.id) set({ openFolder: null, activeFolder: 'inbox' })
+      get().reloadThreadsFromDb()
+      get().showToast(`Deleted "${leaf}". Its mail was kept.`, undefined, 2800)
+      return true
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      get().showToast(`Could not delete the folder: ${msg}`, undefined, 4000)
+      return false
+    }
+  },
+
+  moveThreadsToFolder: (threadIds, destination) => {
+    const state = get()
+    const idSet = new Set(threadIds)
+    const targets = state.threads.filter((t) => idSet.has(t.id))
+    const destAccount = state.accounts.find((a) => a.id === destination.accountId)
+    if (targets.length === 0 || !destAccount) return
+    if (destination.role === 'custom' && !destination.folderName?.trim()) return
+
+    const label = destinationLabel(destination, destAccount.provider)
+    const noun = (n: number): string => (n === 1 ? 'conversation' : `${n} conversations`)
+    const refile = (t: MobileThreadItem): MobileThreadItem => {
+      const hasNonSent = t.messages.some((m) => m.folderRole !== 'sent')
+      return {
+        ...t,
+        folderRole: destination.role,
+        folderName: destination.role === 'custom' ? destination.folderName : undefined,
+        customFolders:
+          destination.role === 'custom' && destination.folderName ? [destination.folderName] : undefined,
+        messages: t.messages.map((m) =>
+          hasNonSent && m.folderRole === 'sent'
+            ? m
+            : {
+                ...m,
+                folderRole: destination.role,
+                folderName: destination.role === 'custom' ? destination.folderName : undefined
+              }
+        )
+      }
+    }
+
+    if (state.isDemoMode) {
+      const before = new Map(targets.map((t) => [t.id, t]))
+      set((s) => ({
+        selectedThreadIds: [],
+        threads: s.threads.map((t) => {
+          if (!before.has(t.id)) return t
+          const moved = refile(t)
+          return t.accountId === destAccount.id
+            ? moved
+            : {
+                ...moved,
+                accountId: destAccount.id,
+                accountColor: destAccount.color,
+                accountIcon: destAccount.icon,
+                accountEmail: destAccount.email,
+                accountName: destAccount.name
+              }
+        })
+      }))
+      refreshCounts()
+      get().showToast(
+        `Moved ${noun(targets.length)} to ${label}`,
+        () => {
+          set((s) => ({ threads: s.threads.map((t) => before.get(t.id) ?? t) }))
+          refreshCounts()
+        },
+        UNDO_TRIAGE_MS
+      )
+      return
+    }
+
+    const accountById = new Map(state.accounts.map((a) => [a.id, a]))
+    const sameAccount = targets.filter((t) => t.accountId === destAccount.id)
+    const otherAccount = targets.filter((t) => t.accountId !== destAccount.id)
+    let notMovable = 0
+
+    // --- Within one account: applied here at once, queued for the server, undoable ---
+    const undoSteps: Array<() => void> = []
+    const moved: MobileThreadItem[] = []
+    const affectedAccounts = new Set<string>()
+    for (const t of sameAccount) {
+      const account = accountById.get(t.accountId)
+      if (!account) continue
+      if (account.provider === 'companion') {
+        const { queueId, snapshot } = enqueueThreadMove({
+          accountId: t.accountId,
+          threadId: t.id,
+          targetRole: destination.role,
+          targetFolderName: destination.folderName
+        })
+        undoSteps.push(() => cancelQueuedMove(queueId, snapshot as ThreadFolderSnapshot | null))
+      } else if (destination.role === 'inbox' || destination.role === 'archive' || destination.role === 'trash') {
+        // An account signed in on this device directly moves mail between these three folders
+        const prevRole = t.folderRole
+        const queueId = enqueueThreadMutation({
+          accountId: t.accountId,
+          threadId: t.id,
+          action: destination.role === 'inbox' ? 'unarchive' : destination.role
+        })
+        undoSteps.push(() => cancelQueuedMutation(queueId, t.id, { folderRole: prevRole }))
+      } else {
+        notMovable += 1
+        continue
+      }
+      moved.push(t)
+      affectedAccounts.add(t.accountId)
+    }
+
+    // --- Into another account: carried out by the desktop both accounts are paired with ---
+    const crossBySource = new Map<string, MobileThreadItem[]>()
+    for (const t of otherAccount) {
+      const source = accountById.get(t.accountId)
+      if (
+        !source ||
+        source.provider !== 'companion' ||
+        destAccount.provider !== 'companion' ||
+        !source.imapHost ||
+        source.imapHost !== destAccount.imapHost
+      ) {
+        notMovable += 1
+        continue
+      }
+      const list = crossBySource.get(source.id) ?? []
+      list.push(t)
+      crossBySource.set(source.id, list)
+    }
+    const crossing = Array.from(crossBySource.values()).flat()
+
+    if (moved.length === 0 && crossing.length === 0) {
+      get().showToast(
+        destination.role === 'custom' || destination.role === 'junk' || otherAccount.length > 0
+          ? 'That move needs an account synced through EveryBox Desktop.'
+          : 'Nothing was moved.',
+        undefined,
+        3600
+      )
+      return
+    }
+
+    const movedIds = new Set(moved.map((t) => t.id))
+    const crossingIds = new Set(crossing.map((t) => t.id))
+    const before = new Map(moved.map((t) => [t.id, t]))
+    set((s) => ({
+      selectedThreadIds: [],
+      threads: s.threads
+        .filter((t) => !crossingIds.has(t.id))
+        .map((t) => (movedIds.has(t.id) ? refile(t) : t))
+    }))
+    refreshCounts()
+
+    if (moved.length > 0) {
+      const flushKey = `move-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
+      const suffix = notMovable > 0 ? ` (${notMovable} could not be moved there)` : ''
+      get().showToast(
+        `Moved ${noun(moved.length)} to ${label}${suffix}`,
+        () => {
+          cancelBackgroundFlush(flushKey)
+          for (const undo of undoSteps) undo()
+          set((s) => ({ threads: s.threads.map((t) => before.get(t.id) ?? t) }))
+          refreshCounts()
+        },
+        UNDO_TRIAGE_MS
+      )
+      activeUndoFlushKey = flushKey
+      scheduleBackgroundFlush(flushKey, UNDO_TRIAGE_MS + 100, () => {
+        for (const accId of affectedAccounts) flushQueueWithErrorToast(accId)
+      })
+    }
+
+    if (crossing.length > 0) {
+      void (async () => {
+        if (moved.length === 0) {
+          get().showToast(`Moving ${noun(crossing.length)} to ${destAccount.name}…`, undefined, 6000)
+        }
+        try {
+          let pending = false
+          for (const [sourceId, list] of crossBySource) {
+            const source = accountById.get(sourceId)
+            if (!source) continue
+            const res = await moveCompanionThreads({
+              account: source,
+              desktopThreadIds: list.map((t) => t.id.slice(t.id.indexOf('::') + 2)),
+              folderRole: destination.role,
+              folderName: destination.folderName,
+              targetAccount: destAccount
+            })
+            pending = pending || res.pending
+            // They now belong to the other account and come back under it with its next sync
+            deleteThreadsLocally(list.map((t) => t.id))
+            forgetCompanionSyncToken(source.id)
+          }
+          forgetCompanionSyncToken(destAccount.id)
+          get().reloadThreadsFromDb()
+          get().showToast(
+            pending
+              ? `Moving ${noun(crossing.length)} to ${destAccount.name} › ${label}. They appear there shortly.`
+              : `Moved ${noun(crossing.length)} to ${destAccount.name} › ${label}`,
+            undefined,
+            3600
+          )
+          void checkMailQuietly({ accountId: destAccount.id, forceFull: true })
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err)
+          get().reloadThreadsFromDb()
+          get().showToast(`Could not move to ${destAccount.name}: ${msg}`, undefined, 4500)
+        }
+      })()
+    }
   },
 
   setFocusAccount: (id) => {
@@ -1620,6 +2071,8 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
 
       const res = await syncAllAccounts({ forceFull: true })
       get().reloadThreadsFromDb()
+      // The open custom folder is read on request, so a manual sync reads it again too
+      if (get().openFolder) await get().refreshOpenFolder()
       if (res.errors.length > 0) {
         mailHadErrors = true
         get().showToast(`Sync issue: ${res.errors[0]}`, undefined, 3600)

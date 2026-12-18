@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- **Folders on Android:** A folder pane with accounts, built-in folders and your own folders (create, rename, delete) for accounts synced through EveryBox Desktop, a searchable Move-to-Folder picker for one conversation or a selection (including moves between accounts), and a per-message folder tag in conversations that span folders.
+- **Tablet layouts in the Android app:** One build adapts to the window width: folders, list and reader side by side on a wide screen, list and reader on a medium one, and a single pane with a slide-out folder drawer on a phone.
+- **Phone Sync folder and move support:** The desktop bridge lists, creates, renames and deletes custom folders for a paired phone, moves conversations to any folder or another shared account, and includes each message's folder in synced conversations.
+
+### Changed
+- **Android inbox header:** The folder switcher sheet is replaced by the folder pane, and the static "Swipe to triage" label is removed.
+
 ## [0.3.0] - 2026-12-16
 
 ### Added

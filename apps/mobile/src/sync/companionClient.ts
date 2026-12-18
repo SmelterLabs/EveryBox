@@ -8,6 +8,7 @@ import {
 } from '@everybox/shared/companion'
 import type { GmailNormalizedMessage } from './gmailRest'
 import type { StoredAccount, StoredCalendarEventRow } from '../db/mobileDatabase'
+import type { MobileFolder, MobileFolderRole } from '../data/demoData'
 
 export interface CompanionDesktopAccount {
   id: string
@@ -231,7 +232,8 @@ const VALID_COMPANION_ROLES = new Set<GmailNormalizedMessage['folderRole']>([
   'drafts',
   'archive',
   'trash',
-  'junk'
+  'junk',
+  'custom'
 ])
 
 function normalizeCompanionRole(raw?: string): GmailNormalizedMessage['folderRole'] {
@@ -239,8 +241,185 @@ function normalizeCompanionRole(raw?: string): GmailNormalizedMessage['folderRol
   return VALID_COMPANION_ROLES.has(lower) ? lower : 'inbox'
 }
 
+/** One conversation as the desktop sends it, in `/sync` and in a folder's listing. */
+interface CompanionWireThread {
+  id: string
+  subject: string
+  snippet: string
+  folderRole: string
+  folderName?: string | null
+  labels?: unknown
+  category?: string
+  signInCode?: string | null
+  scamWarning?: string | null
+  trackersBlocked?: number
+  listUnsubscribe?: string | null
+  isRead: boolean
+  isStarred: boolean
+  isReplied: boolean
+  messages: Array<{
+    id: string
+    remoteId: string
+    messageId?: string
+    messageIdHeader?: string
+    folderRole?: string
+    folderName?: string | null
+    labels?: unknown
+    fromName: string
+    fromEmail: string
+    to?: Array<{ name?: string; email: string }>
+    cc?: Array<{ name?: string; email: string }>
+    bcc?: Array<{ name?: string; email: string }>
+    subject: string
+    snippet: string
+    bodyText: string
+    bodyHtml: string
+    bodyOmitted?: boolean
+    sentAt: number
+    isRead?: boolean
+    isStarred?: boolean
+    isSelf: boolean
+    listUnsubscribe?: string | null
+    attachments?: Array<{
+      id?: string
+      filename: string
+      contentType?: string
+      mimeType?: string
+      size: number
+    }>
+  }>
+}
+
+function cleanLabels(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return []
+  return raw.filter((l): l is string => typeof l === 'string' && l.length > 0).slice(0, 100)
+}
+
+/** The desktop's folder list for one account, keyed for this device; anything malformed is dropped. */
+function parseCompanionFolders(mobileAccountId: string, raw: unknown): MobileFolder[] | null {
+  if (!Array.isArray(raw)) return null
+  const folders: MobileFolder[] = []
+  for (const item of raw.slice(0, 500)) {
+    if (!item || typeof item !== 'object') continue
+    const f = item as Record<string, unknown>
+    if (typeof f.id !== 'string' || !f.id || typeof f.name !== 'string' || !f.name.trim()) continue
+    const role = normalizeCompanionRole(typeof f.role === 'string' ? f.role : 'custom')
+    folders.push({
+      id: `${mobileAccountId}|${f.id}`,
+      accountId: mobileAccountId,
+      remoteId: f.id,
+      name: f.name,
+      path: typeof f.path === 'string' && f.path ? f.path : f.name,
+      role,
+      parentPath: typeof f.parentPath === 'string' && f.parentPath ? f.parentPath : null,
+      delimiter: typeof f.delimiter === 'string' && f.delimiter ? f.delimiter : '/',
+      unreadCount: typeof f.unreadCount === 'number' ? f.unreadCount : 0,
+      totalCount: typeof f.totalCount === 'number' ? f.totalCount : 0,
+      color: typeof f.color === 'string' && f.color ? f.color : null,
+      sortOrder: typeof f.sortOrder === 'number' ? f.sortOrder : 0,
+      isPinned: f.isPinned === true
+    })
+  }
+  return folders
+}
+
+function normalizeCompanionThreads(
+  threads: CompanionWireThread[] | undefined,
+  accountEmail: string
+): GmailNormalizedMessage[] {
+  const messages: GmailNormalizedMessage[] = []
+  for (const t of threads || []) {
+    const threadFolderRole = normalizeCompanionRole(t.folderRole)
+    const threadFolderName =
+      threadFolderRole === 'custom' && typeof t.folderName === 'string' ? t.folderName : undefined
+    const threadLabels = cleanLabels(t.labels)
+    const threadCategory: 'people' | 'updates' | undefined =
+      t.category === 'updates' || t.category === 'people' ? t.category : undefined
+    const threadSignInCode = t.signInCode ?? null
+    const threadScamWarning = t.scamWarning ?? null
+    const threadTrackersBlocked = typeof t.trackersBlocked === 'number' ? t.trackersBlocked : undefined
+    const threadListUnsubscribe = t.listUnsubscribe ?? null
+
+    for (const m of t.messages || []) {
+      const toAddresses = m.to || []
+      const ccAddresses = m.cc || []
+      const bccAddresses = m.bcc || []
+      const toLabel =
+        toAddresses.length > 0
+          ? `to ${toAddresses.map((addr) => addr.name || addr.email).join(', ')}`
+          : 'to you'
+      const msgFolderRole = m.folderRole ? normalizeCompanionRole(m.folderRole) : threadFolderRole
+      messages.push({
+        localId: m.id,
+        remoteId: t.id, // store Desktop threadId so mutations relay directly to Desktop
+        threadId: t.id,
+        folderRole: msgFolderRole,
+        // Always set (empty when none) so a message taken out of a folder loses the name here too
+        folderName:
+          msgFolderRole === 'custom' ? (typeof m.folderName === 'string' ? m.folderName : threadFolderName) || '' : '',
+        labels: cleanLabels(m.labels),
+        messageIdHeader: m.messageIdHeader || m.messageId || '',
+        fromName: m.fromName || m.fromEmail || 'Unknown',
+        fromEmail: m.fromEmail || '',
+        toLabel,
+        toAddresses,
+        ccAddresses,
+        bccAddresses,
+        subject: m.subject || t.subject || '(No subject)',
+        snippet: m.snippet || t.snippet || '',
+        bodyText: m.bodyOmitted ? '' : m.bodyText || m.snippet || '',
+        bodyHtml: m.bodyOmitted ? '' : m.bodyHtml || '',
+        bodyOmitted: Boolean(m.bodyOmitted),
+        listUnsubscribe: m.listUnsubscribe || threadListUnsubscribe || undefined,
+        sentAt: m.sentAt || Date.now(),
+        isRead: typeof m.isRead === 'boolean' ? m.isRead : Boolean(t.isRead),
+        isStarred: typeof m.isStarred === 'boolean' ? m.isStarred : Boolean(t.isStarred),
+        isReplied: Boolean(t.isReplied),
+        isSelf: Boolean(m.isSelf) || (m.fromEmail || '').toLowerCase() === accountEmail.toLowerCase(),
+        attachments: (m.attachments || []).map((a) => ({
+          id: a.id,
+          filename: a.filename,
+          contentType: a.contentType || a.mimeType || 'application/octet-stream',
+          mimeType: a.mimeType || a.contentType || 'application/octet-stream',
+          size: a.size || 0
+        })),
+        threadCategory,
+        threadSignInCode,
+        threadScamWarning,
+        threadTrackersBlocked,
+        threadListUnsubscribe,
+        threadFolderRole,
+        threadFolderName,
+        threadLabels,
+        threadIsRead: Boolean(t.isRead),
+        threadIsStarred: Boolean(t.isStarred),
+        threadIsReplied: Boolean(t.isReplied)
+      })
+    }
+  }
+  return messages
+}
+
+/** Packs the ids of messages this device already holds, so the desktop sends their bodies only once. */
+function addKnownMessages(reqBody: Record<string, unknown>, knownMessageIds?: string[]): void {
+  if (!knownMessageIds || knownMessageIds.length === 0) return
+  // Keep the first 1,000 raw IDs for compatibility with older desktops, and pack compact 64-bit
+  // hashes for any additional cached messages so large mailboxes do not re-download full bodies.
+  reqBody.knownMessageIds = knownMessageIds.slice(0, 1000)
+  if (knownMessageIds.length > 1000) {
+    const overflow = knownMessageIds.slice(1000, 1000 + COMPANION_MAX_KNOWN_MESSAGE_HASHES)
+    let packed = ''
+    for (const id of overflow) {
+      if (id) packed += hashCompanionMessageId(id)
+    }
+    if (packed) reqBody.knownMessageHashes = packed
+  }
+}
+
 export interface CompanionSyncResult {
   messages: GmailNormalizedMessage[]
+  /** The account's folder list, or null when the reply carried none (unchanged mail, or an older desktop) */
+  folders: MobileFolder[] | null
   calendarEvents: StoredCalendarEventRow[]
   mailSyncToken: string | null
   inboxThreadIds: string[] | null
@@ -271,19 +450,7 @@ export async function syncCompanionAccount(opts: {
   }
   if (opts.mailSyncToken) reqBody.mailSyncToken = opts.mailSyncToken
   if (opts.calendarFingerprint) reqBody.calendarFingerprint = opts.calendarFingerprint
-  if (opts.knownMessageIds && opts.knownMessageIds.length > 0) {
-    // Keep the first 1,000 raw IDs for compatibility with older desktops, and pack compact 64-bit
-    // hashes for any additional cached messages so large mailboxes do not re-download full bodies.
-    reqBody.knownMessageIds = opts.knownMessageIds.slice(0, 1000)
-    if (opts.knownMessageIds.length > 1000) {
-      const overflow = opts.knownMessageIds.slice(1000, 1000 + COMPANION_MAX_KNOWN_MESSAGE_HASHES)
-      let packed = ''
-      for (const id of overflow) {
-        if (id) packed += hashCompanionMessageId(id)
-      }
-      if (packed) reqBody.knownMessageHashes = packed
-    }
-  }
+  addKnownMessages(reqBody, opts.knownMessageIds)
   const data = (await callBridge(opts.baseUrl, creds.key, creds.deviceId, '/sync', reqBody)) as {
     ok: boolean
     unchanged?: boolean
@@ -292,49 +459,8 @@ export async function syncCompanionAccount(opts: {
     inboxTruncated?: boolean
     calendarFingerprint?: string
     calendarSynced?: boolean
-    threads?: Array<{
-      id: string
-      subject: string
-      snippet: string
-      folderRole: string
-      category?: string
-      signInCode?: string | null
-      scamWarning?: string | null
-      trackersBlocked?: number
-      listUnsubscribe?: string | null
-      isRead: boolean
-      isStarred: boolean
-      isReplied: boolean
-      messages: Array<{
-        id: string
-        remoteId: string
-        messageId?: string
-        messageIdHeader?: string
-        folderRole?: string
-        fromName: string
-        fromEmail: string
-        to?: Array<{ name?: string; email: string }>
-        cc?: Array<{ name?: string; email: string }>
-        bcc?: Array<{ name?: string; email: string }>
-        subject: string
-        snippet: string
-        bodyText: string
-        bodyHtml: string
-        bodyOmitted?: boolean
-        sentAt: number
-        isRead?: boolean
-        isStarred?: boolean
-        isSelf: boolean
-        listUnsubscribe?: string | null
-        attachments?: Array<{
-          id?: string
-          filename: string
-          contentType?: string
-          mimeType?: string
-          size: number
-        }>
-      }>
-    }>
+    threads?: CompanionWireThread[]
+    folders?: unknown
     calendarEvents?: Array<{
       id: string
       calendarId: string
@@ -351,67 +477,7 @@ export async function syncCompanionAccount(opts: {
     }>
   }
 
-  const messages: GmailNormalizedMessage[] = []
-  for (const t of data.threads || []) {
-    const threadFolderRole = normalizeCompanionRole(t.folderRole)
-    const threadCategory: 'people' | 'updates' | undefined =
-      t.category === 'updates' || t.category === 'people' ? t.category : undefined
-    const threadSignInCode = t.signInCode ?? null
-    const threadScamWarning = t.scamWarning ?? null
-    const threadTrackersBlocked = typeof t.trackersBlocked === 'number' ? t.trackersBlocked : undefined
-    const threadListUnsubscribe = t.listUnsubscribe ?? null
-
-    for (const m of t.messages || []) {
-      const toAddresses = m.to || []
-      const ccAddresses = m.cc || []
-      const bccAddresses = m.bcc || []
-      const toLabel =
-        toAddresses.length > 0
-          ? `to ${toAddresses.map((addr) => addr.name || addr.email).join(', ')}`
-          : 'to you'
-      const msgFolderRole = m.folderRole ? normalizeCompanionRole(m.folderRole) : threadFolderRole
-      messages.push({
-        localId: m.id,
-        remoteId: t.id, // store Desktop threadId so mutations relay directly to Desktop
-        threadId: t.id,
-        folderRole: msgFolderRole,
-        messageIdHeader: m.messageIdHeader || m.messageId || '',
-        fromName: m.fromName || m.fromEmail || 'Unknown',
-        fromEmail: m.fromEmail || '',
-        toLabel,
-        toAddresses,
-        ccAddresses,
-        bccAddresses,
-        subject: m.subject || t.subject || '(No subject)',
-        snippet: m.snippet || t.snippet || '',
-        bodyText: m.bodyOmitted ? '' : m.bodyText || m.snippet || '',
-        bodyHtml: m.bodyOmitted ? '' : m.bodyHtml || '',
-        bodyOmitted: Boolean(m.bodyOmitted),
-        listUnsubscribe: m.listUnsubscribe || threadListUnsubscribe || undefined,
-        sentAt: m.sentAt || Date.now(),
-        isRead: typeof m.isRead === 'boolean' ? m.isRead : Boolean(t.isRead),
-        isStarred: typeof m.isStarred === 'boolean' ? m.isStarred : Boolean(t.isStarred),
-        isReplied: Boolean(t.isReplied),
-        isSelf: Boolean(m.isSelf) || (m.fromEmail || '').toLowerCase() === opts.accountEmail.toLowerCase(),
-        attachments: (m.attachments || []).map((a) => ({
-          id: a.id,
-          filename: a.filename,
-          contentType: a.contentType || a.mimeType || 'application/octet-stream',
-          mimeType: a.mimeType || a.contentType || 'application/octet-stream',
-          size: a.size || 0
-        })),
-        threadCategory,
-        threadSignInCode,
-        threadScamWarning,
-        threadTrackersBlocked,
-        threadListUnsubscribe,
-        threadFolderRole,
-        threadIsRead: Boolean(t.isRead),
-        threadIsStarred: Boolean(t.isStarred),
-        threadIsReplied: Boolean(t.isReplied)
-      })
-    }
-  }
+  const messages = normalizeCompanionThreads(data.threads, opts.accountEmail)
 
   const calendarEvents: StoredCalendarEventRow[] = (data.calendarEvents || []).map((ev) => ({
     id: `comp|${opts.mobileAccountId}|${ev.id}`,
@@ -438,6 +504,7 @@ export async function syncCompanionAccount(opts: {
 
   return {
     messages,
+    folders: parseCompanionFolders(opts.mobileAccountId, data.folders),
     calendarEvents,
     mailSyncToken: typeof data.mailSyncToken === 'string' ? data.mailSyncToken : null,
     inboxThreadIds,
@@ -462,6 +529,109 @@ export async function applyCompanionMutation(opts: {
 }
 
 export const mutateCompanionThread = applyCompanionMutation
+
+function companionTarget(account: StoredAccount): { baseUrl: string; desktopAccountId: string } {
+  if (!account.imapHost || !account.username) {
+    throw new Error('No Desktop Companion URL configured.')
+  }
+  return { baseUrl: account.imapHost, desktopAccountId: account.username }
+}
+
+/** The account's folders as the desktop lists them now. */
+export async function listCompanionFolders(account: StoredAccount): Promise<MobileFolder[]> {
+  const { baseUrl, desktopAccountId } = companionTarget(account)
+  const creds = await loadCredentials(account.id)
+  const data = await callBridge(baseUrl, creds.key, creds.deviceId, '/folders', { accountId: desktopAccountId })
+  return parseCompanionFolders(account.id, data.folders) ?? []
+}
+
+/** The conversations filed in one custom folder, newest first. */
+export async function fetchCompanionFolderThreads(
+  account: StoredAccount,
+  folder: MobileFolder,
+  opts?: { limit?: number; knownMessageIds?: string[] }
+): Promise<{ messages: GmailNormalizedMessage[]; threadIds: string[]; truncated: boolean }> {
+  const { baseUrl, desktopAccountId } = companionTarget(account)
+  const creds = await loadCredentials(account.id)
+  const reqBody: Record<string, unknown> = {
+    accountId: desktopAccountId,
+    folderId: folder.remoteId,
+    limit: opts?.limit ?? 60
+  }
+  addKnownMessages(reqBody, opts?.knownMessageIds)
+  const data = (await callBridge(baseUrl, creds.key, creds.deviceId, '/folders/threads', reqBody)) as {
+    threads?: CompanionWireThread[]
+    threadIds?: unknown
+    truncated?: unknown
+  }
+  return {
+    messages: normalizeCompanionThreads(data.threads, account.email),
+    threadIds: Array.isArray(data.threadIds)
+      ? data.threadIds.filter((id): id is string => typeof id === 'string')
+      : (data.threads || []).map((t) => t.id),
+    truncated: data.truncated === true
+  }
+}
+
+export async function createCompanionFolder(
+  account: StoredAccount,
+  name: string,
+  parent?: MobileFolder | null
+): Promise<void> {
+  const { baseUrl, desktopAccountId } = companionTarget(account)
+  const creds = await loadCredentials(account.id)
+  await callBridge(baseUrl, creds.key, creds.deviceId, '/folders/create', {
+    accountId: desktopAccountId,
+    name,
+    ...(parent ? { parentFolderId: parent.remoteId } : {})
+  })
+}
+
+export async function renameCompanionFolder(
+  account: StoredAccount,
+  folder: MobileFolder,
+  newName: string
+): Promise<string | null> {
+  const { baseUrl } = companionTarget(account)
+  const creds = await loadCredentials(account.id)
+  const data = await callBridge(baseUrl, creds.key, creds.deviceId, '/folders/rename', {
+    folderId: folder.remoteId,
+    newName
+  })
+  // The folder's full name after the rename, parents included
+  const renamed = data.folder as { name?: unknown } | undefined
+  return renamed && typeof renamed.name === 'string' && renamed.name ? renamed.name : null
+}
+
+/** Deletes one folder on the desktop and its server. The mail in it is kept (moved to Archive, or unlabelled). */
+export async function deleteCompanionFolder(account: StoredAccount, folder: MobileFolder): Promise<void> {
+  const { baseUrl } = companionTarget(account)
+  const creds = await loadCredentials(account.id)
+  await callBridge(baseUrl, creds.key, creds.deviceId, '/folders/delete', { folderId: folder.remoteId })
+}
+
+/**
+ * Moves conversations to a folder. With `targetAccount` they are moved into that account, which
+ * must be shared by the same desktop; `pending` means the desktop is still copying the mail across.
+ */
+export async function moveCompanionThreads(opts: {
+  account: StoredAccount
+  desktopThreadIds: string[]
+  folderRole: Exclude<MobileFolderRole, 'sent' | 'drafts'>
+  folderName?: string | null
+  targetAccount?: StoredAccount | null
+}): Promise<{ pending: boolean }> {
+  const { baseUrl } = companionTarget(opts.account)
+  const creds = await loadCredentials(opts.account.id)
+  const body: Record<string, unknown> = {
+    threadIds: opts.desktopThreadIds,
+    folderRole: opts.folderRole
+  }
+  if (opts.folderRole === 'custom' && opts.folderName) body.folderName = opts.folderName
+  if (opts.targetAccount) body.targetAccountId = companionTarget(opts.targetAccount).desktopAccountId
+  const data = await callBridge(baseUrl, creds.key, creds.deviceId, '/move', body)
+  return { pending: data.pending === true }
+}
 
 export async function sendCompanionMessage(opts: {
   mobileAccountId: string

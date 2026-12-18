@@ -9,8 +9,30 @@ import {
 
 export type VoiceToneKey = 'colleague' | 'executive' | 'personal'
 
-export type MobileFolderRole = 'inbox' | 'sent' | 'drafts' | 'archive' | 'trash' | 'junk'
-export type MobileFolderView = MobileFolderRole | 'starred' | 'all'
+export type MobileSystemFolderRole = 'inbox' | 'sent' | 'drafts' | 'archive' | 'trash' | 'junk'
+/** Where a message or conversation is filed: a system folder, or a folder the person made. */
+export type MobileFolderRole = MobileSystemFolderRole | 'custom'
+/** The built-in mail views; an open custom folder is tracked beside this (see the store). */
+export type MobileFolderView = MobileSystemFolderRole | 'starred' | 'all'
+
+/** A folder of one account, as listed in the folder pane and the Move-to-Folder picker. */
+export interface MobileFolder {
+  /** Unique on this device: the account id and the folder's id on its server or desktop. */
+  id: string
+  accountId: string
+  remoteId: string
+  /** Full name, parents included ("Projects/Atlas"); this is what a move names. */
+  name: string
+  path: string
+  role: MobileFolderRole
+  parentPath: string | null
+  delimiter: string
+  unreadCount: number
+  totalCount: number
+  color: string | null
+  sortOrder: number
+  isPinned: boolean
+}
 
 export interface MobileThreadItem {
   id: string
@@ -33,6 +55,12 @@ export interface MobileThreadItem {
   hasAttachments: boolean
   category: Exclude<InboxCategory, 'all'>
   folderRole: MobileFolderRole
+  /** The custom folder's name when `folderRole` is `custom`. */
+  folderName?: string
+  /** Labels on the conversation (a Gmail label files mail without changing its folder). */
+  labels?: string[]
+  /** Names of every custom folder one of this conversation's messages is filed in. */
+  customFolders?: string[]
   signInCode?: string
   scamWarning?: string
   listUnsubscribe?: string
@@ -54,6 +82,8 @@ export interface MobileThreadItem {
     bodyHtml?: string
     isSelf?: boolean
     folderRole?: MobileFolderRole
+    folderName?: string
+    labels?: string[]
     messageIdHeader?: string
     isRead?: boolean
     isStarred?: boolean
@@ -452,9 +482,143 @@ function buildDemoThreads(): MobileThreadItem[] {
           body: 'Limited-time holiday travel deals ending midnight Sunday.'
         }
       ]
+    },
+    {
+      id: 't-folder-lisbon',
+      accountId: 'acc-personal',
+      accountColor: '#E87A48',
+      accountIcon: 'home',
+      accountEmail: 'alex.rivera@example.org',
+      accountName: 'Personal',
+      group: 'Earlier',
+      subject: 'Lisbon in March — flights and the apartment',
+      snippet: 'You: Booked. Sending the confirmation over now.',
+      latestFrom: { name: 'Noor Haddad', email: 'noor@haddad.example' },
+      initials: 'NH',
+      lastMessageAt: now - 2 * day,
+      timeLabel: 'Nov 24',
+      messageCount: 3,
+      isRead: true,
+      isStarred: false,
+      isReplied: true,
+      hasAttachments: false,
+      category: 'people',
+      folderRole: 'custom',
+      folderName: 'Travel',
+      customFolders: ['Travel'],
+      trackersBlocked: 0,
+      messages: [
+        {
+          id: 'm-lis-1',
+          fromName: 'Noor Haddad',
+          fromEmail: 'noor@haddad.example',
+          initials: 'NH',
+          toLabel: 'to alex.rivera@example.org',
+          timeLabel: '9:12 AM',
+          dateLabel: 'Nov 23',
+          snippet: 'Found two flights that land before noon. Which one works for you?',
+          body: 'Found two flights that land before noon. Which one works for you?\n\nThe apartment in Alfama is still free for the whole week.',
+          folderRole: 'custom',
+          folderName: 'Travel'
+        },
+        {
+          id: 'm-lis-2',
+          fromName: 'Alex Rivera',
+          fromEmail: 'alex.rivera@example.org',
+          initials: 'AR',
+          toLabel: 'to Noor Haddad',
+          timeLabel: '10:40 AM',
+          dateLabel: 'Nov 23',
+          snippet: 'The earlier one. I can book the apartment tonight.',
+          body: 'The earlier one. I can book the apartment tonight.',
+          isSelf: true,
+          folderRole: 'sent'
+        },
+        {
+          id: 'm-lis-3',
+          fromName: 'Noor Haddad',
+          fromEmail: 'noor@haddad.example',
+          initials: 'NH',
+          toLabel: 'to alex.rivera@example.org',
+          timeLabel: '6:05 PM',
+          dateLabel: 'Nov 24',
+          snippet: 'Perfect. Forwarding the airline receipt once it arrives.',
+          body: 'Perfect. Forwarding the airline receipt once it arrives.',
+          folderRole: 'archive'
+        }
+      ]
+    },
+    {
+      id: 't-folder-receipt',
+      accountId: 'acc-studio',
+      accountColor: '#34C77B',
+      accountIcon: 'rocket',
+      accountEmail: 'alex@foundry.example.com',
+      accountName: 'Studio',
+      group: 'Earlier',
+      subject: 'Receipt for your studio lighting order',
+      snippet: 'Thanks for your order. Your receipt is attached below.',
+      latestFrom: { name: 'Lumen Supply', email: 'orders@lumensupply.example' },
+      initials: 'LS',
+      lastMessageAt: now - 4 * day,
+      timeLabel: 'Nov 22',
+      messageCount: 1,
+      isRead: true,
+      isStarred: false,
+      isReplied: false,
+      hasAttachments: false,
+      category: 'updates',
+      folderRole: 'custom',
+      folderName: 'Receipts',
+      customFolders: ['Receipts'],
+      trackersBlocked: 1,
+      messages: [
+        {
+          id: 'm-rcp-1',
+          fromName: 'Lumen Supply',
+          fromEmail: 'orders@lumensupply.example',
+          initials: 'LS',
+          toLabel: 'to alex@foundry.example.com',
+          timeLabel: '3:30 PM',
+          dateLabel: 'Nov 22',
+          snippet: 'Thanks for your order. Your receipt is attached below.',
+          body: 'Thanks for your order.\n\nTwo softbox kits — $318.00\nShipping — $12.00\nTotal — $330.00',
+          folderRole: 'custom',
+          folderName: 'Receipts'
+        }
+      ]
     }
   ]
 }
+
+function demoFolder(accountId: string, name: string, sortOrder: number): MobileFolder {
+  const slash = name.lastIndexOf('/')
+  return {
+    id: `${accountId}|${name}`,
+    accountId,
+    remoteId: name,
+    name,
+    path: name,
+    role: 'custom',
+    parentPath: slash >= 0 ? name.slice(0, slash) : null,
+    delimiter: '/',
+    unreadCount: 0,
+    totalCount: 0,
+    color: null,
+    sortOrder,
+    isPinned: false
+  }
+}
+
+export const DEMO_FOLDERS: MobileFolder[] = [
+  demoFolder('acc-work', 'Clients', 0),
+  demoFolder('acc-work', 'Clients/Northwind', 1),
+  demoFolder('acc-work', 'Hiring', 2),
+  demoFolder('acc-studio', 'Receipts', 0),
+  demoFolder('acc-studio', 'Suppliers', 1),
+  demoFolder('acc-personal', 'Travel', 0),
+  demoFolder('acc-personal', 'Family', 1)
+]
 
 export const DEMO_THREADS: MobileThreadItem[] = buildDemoThreads()
 

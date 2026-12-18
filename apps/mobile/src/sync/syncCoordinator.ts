@@ -27,7 +27,9 @@ import {
   openMobileDb,
   pruneCalendarEvents,
   pruneExpiredMutationGuards,
+  reconcileFolderThreads,
   reconcileInboxThreads,
+  replaceFoldersForAccount,
   updateAccountSyncMeta,
   updateImapMessageFlags,
   updateMessagesByRemoteId,
@@ -39,6 +41,8 @@ import {
 } from '../db/mobileDatabase'
 import {
   applyCompanionMutation,
+  fetchCompanionFolderThreads,
+  moveCompanionThreads,
   sendCompanionMessage,
   syncCompanionAccount
 } from './companionClient'
@@ -55,6 +59,7 @@ import {
   syncMicrosoftAccount
 } from './graphDelta'
 import { createImapThreader, loadImapThreadingCandidates } from './imapThreading'
+import type { MobileFolder } from '../data/demoData'
 
 export function secretKeyForAccount(accountId: string): string {
   return `imap_pass:${accountId}`
@@ -150,7 +155,7 @@ function isPermanentQueueError(err: unknown, message: string): boolean {
   if (status === 400 || status === 404) return true
   if (/\b(?:400|404)\b/.test(message)) return true
   if (
-    /unknown thread|unknown account|not found|move the conversation to trash first|invalid thread/i.test(
+    /unknown thread|unknown account|unknown destination|not found|move the conversation to trash first|invalid thread|cannot be moved to that folder/i.test(
       message
     )
   ) {
@@ -237,6 +242,42 @@ async function drainOfflineQueue(account: StoredAccount): Promise<{ flushed: num
             sentFolderPath: specialFolders.sent
           })
         }
+        markQueueItemComplete(item.id)
+        flushed += 1
+      } else if (item.action === 'move') {
+        const payload = JSON.parse(item.payloadJson) as {
+          threadId?: string
+          targetRole?: string
+          targetFolderName?: string | null
+          targets?: Array<{ remoteId?: string }>
+        }
+        // Filing into any folder is carried out by the desktop; an account signed in on this device
+        // directly moves mail only between Inbox, Archive and Trash (queued as those actions)
+        if (account.provider !== 'companion') {
+          throw new Error('This account cannot be moved to that folder from this device.')
+        }
+        const desktopThreadIds = new Set<string>()
+        for (const t of payload.targets || []) {
+          if (t.remoteId) desktopThreadIds.add(t.remoteId)
+        }
+        if (desktopThreadIds.size === 0) {
+          const raw = payload.threadId || item.entityId || ''
+          const sep = raw.indexOf('::')
+          if (sep >= 0) desktopThreadIds.add(raw.slice(sep + 2))
+        }
+        const role = payload.targetRole
+        if (
+          desktopThreadIds.size === 0 ||
+          (role !== 'inbox' && role !== 'archive' && role !== 'trash' && role !== 'junk' && role !== 'custom')
+        ) {
+          throw new Error('Unknown destination folder for this move.')
+        }
+        await moveCompanionThreads({
+          account,
+          desktopThreadIds: Array.from(desktopThreadIds),
+          folderRole: role,
+          folderName: payload.targetFolderName
+        })
         markQueueItemComplete(item.id)
         flushed += 1
       } else {
@@ -391,7 +432,13 @@ function buildRecordsFromNormalized(
 
     const guard = getActiveMutationGuard(`thread:${threadId}`)
     if (guard) {
-      if (guard.folderRole === 'inbox' || guard.folderRole === 'archive' || guard.folderRole === 'trash') {
+      if (
+        guard.folderRole === 'inbox' ||
+        guard.folderRole === 'archive' ||
+        guard.folderRole === 'trash' ||
+        guard.folderRole === 'junk' ||
+        guard.folderRole === 'custom'
+      ) {
         folderRole = guard.folderRole
       }
       if (guard.isRead !== null && guard.isRead !== undefined) isRead = Boolean(guard.isRead)
@@ -438,6 +485,9 @@ function buildRecordsFromNormalized(
         remoteId: m.remoteId,
         remoteFolder: m.folderRole,
         folderRole: m.folderRole,
+        // Undefined for sources that do not sync folder names or labels, which leaves stored values alone
+        folderName: m.folderName,
+        labelsJson: m.labels ? JSON.stringify(m.labels) : undefined,
         messageIdHeader: m.messageIdHeader,
         fromName: m.fromName,
         fromEmail: m.fromEmail,
@@ -482,6 +532,7 @@ function buildRecordsFromNormalized(
       hasAttachments,
       category,
       folderRole,
+      labelsJson: latest.threadLabels ? JSON.stringify(latest.threadLabels) : undefined,
       signInCode,
       scamWarning,
       listUnsubscribe: threadListUnsubscribe,
@@ -533,6 +584,45 @@ export function flushAccountQueue(accountId: string): Promise<{ flushed: number;
   })
   syncing.set(accountId, { settled, askedAt: Date.now() })
   return run
+}
+
+/**
+ * Fetches the conversations filed in one custom folder and stores them, after the account's queued
+ * changes have been sent. Only accounts paired with EveryBox Desktop list custom folders.
+ * Returns how many messages and refiled conversations changed.
+ */
+export function syncFolderContents(accountId: string, folder: MobileFolder): Promise<number> {
+  const run = (busySync(accountId) ?? Promise.resolve()).then(async () => {
+    await openMobileDb()
+    const account = listAccounts().find((a) => a.id === accountId && a.isEnabled)
+    if (!account || account.provider !== 'companion') return 0
+    const drained = await drainOfflineQueue(account)
+    if (drained.flushed > 0) companionMailSyncTokens.delete(account.id)
+    const res = await fetchCompanionFolderThreads(account, folder, {
+      knownMessageIds: listKnownCompanionMessageKeys(account.id)
+    })
+    const { threads, messages } = buildRecordsFromNormalized(account, res.messages)
+    if (threads.length > 0 || messages.length > 0) {
+      upsertSyncedThreadsAndMessages(threads, messages)
+    }
+    const refiled = reconcileFolderThreads(
+      account.id,
+      folder.name,
+      new Set(res.threadIds.map((tid) => `${account.id}::${tid}`)),
+      { truncated: res.truncated }
+    )
+    return messages.length + refiled
+  })
+  const settled = run.catch(() => {}).then(() => {
+    if (syncing.get(accountId)?.settled === settled) syncing.delete(accountId)
+  })
+  syncing.set(accountId, { settled, askedAt: Date.now() })
+  return run
+}
+
+/** Forgets the desktop's "nothing changed" marker, so the next sync of this account reads everything again. */
+export function forgetCompanionSyncToken(accountId: string): void {
+  companionMailSyncTokens.delete(accountId)
 }
 
 /**
@@ -755,10 +845,12 @@ async function syncAccountNow(
       if (threads.length > 0 || messages.length > 0) {
         upsertSyncedThreadsAndMessages(threads, messages)
       }
-      let reconciledCount = 0
+      // No list in the reply (unchanged mail, or a desktop from before folders were shared) keeps the stored one
+      const foldersChanged = Array.isArray(res.folders) && replaceFoldersForAccount(account.id, res.folders)
+      let reconciledCount = foldersChanged ? 1 : 0
       if (res.inboxThreadIds !== null) {
         const remoteInboxSet = new Set(res.inboxThreadIds.map((tid) => `${account.id}::${tid}`))
-        reconciledCount = reconcileInboxThreads(account.id, remoteInboxSet, {
+        reconciledCount += reconcileInboxThreads(account.id, remoteInboxSet, {
           truncated: res.inboxTruncated
         })
       }

@@ -215,7 +215,7 @@ export default function BriefScreen() {
             needsYou.map((t) => (
               <Pressable
                 key={t.id}
-                onPress={() => router.push({ pathname: '/thread/[id]', params: { id: t.id } })}
+                onPress={() => router.push({ pathname: '/thread/[id]', params: { id: t.id, from: 'brief' } })}
                 style={[
                   styles.briefCard,
                   { backgroundColor: theme.bgElevated, borderColor: theme.borderSubtle }
@@ -255,7 +255,7 @@ export default function BriefScreen() {
             {waitingOnYou.slice(0, 8).map((t) => (
               <Pressable
                 key={`wait-${t.id}`}
-                onPress={() => router.push({ pathname: '/thread/[id]', params: { id: t.id } })}
+                onPress={() => router.push({ pathname: '/thread/[id]', params: { id: t.id, from: 'brief' } })}
                 style={[
                   styles.briefCard,
                   { backgroundColor: theme.bgElevated, borderColor: theme.borderSubtle }
@@ -347,7 +347,7 @@ export default function BriefScreen() {
             {worthALook.map((t) => (
               <Pressable
                 key={t.id}
-                onPress={() => router.push({ pathname: '/thread/[id]', params: { id: t.id } })}
+                onPress={() => router.push({ pathname: '/thread/[id]', params: { id: t.id, from: 'brief' } })}
                 style={[
                   styles.briefCard,
                   { backgroundColor: theme.bgElevated, borderColor: theme.borderSubtle }

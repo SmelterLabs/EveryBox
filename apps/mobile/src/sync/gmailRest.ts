@@ -5,7 +5,11 @@ export interface GmailNormalizedMessage {
   localId?: string
   remoteId: string
   threadId: string
-  folderRole: 'inbox' | 'sent' | 'drafts' | 'archive' | 'trash' | 'junk'
+  folderRole: 'inbox' | 'sent' | 'drafts' | 'archive' | 'trash' | 'junk' | 'custom'
+  /** The custom folder's name when `folderRole` is `custom` (set by sources that sync folders) */
+  folderName?: string
+  /** Label names on this message (set by sources that sync them) */
+  labels?: string[]
   messageIdHeader: string
   fromName: string
   fromEmail: string
@@ -33,7 +37,9 @@ export interface GmailNormalizedMessage {
   threadScamWarning?: string | null
   threadTrackersBlocked?: number
   threadListUnsubscribe?: string | null
-  threadFolderRole?: 'inbox' | 'sent' | 'drafts' | 'archive' | 'trash' | 'junk'
+  threadFolderRole?: 'inbox' | 'sent' | 'drafts' | 'archive' | 'trash' | 'junk' | 'custom'
+  threadFolderName?: string
+  threadLabels?: string[]
   threadIsRead?: boolean
   threadIsStarred?: boolean
   threadIsReplied?: boolean

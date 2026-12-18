@@ -24,7 +24,8 @@ const FOLDER_LABELS: Record<MobileFolderRole, string> = {
   drafts: 'Drafts',
   archive: 'Archive',
   trash: 'Trash',
-  junk: 'Junk'
+  junk: 'Junk',
+  custom: 'Folder'
 }
 
 function normalizeSearchFolder(raw: string): MobileFolderRole | 'starred' | 'all' | null {
@@ -210,7 +211,8 @@ export default function SearchScreen() {
     ({ item: t }: { item: MobileThreadItem }) => {
       const isTrashOrJunk = t.folderRole === 'trash' || t.folderRole === 'junk'
       const isInbox = t.folderRole === 'inbox'
-      const folderLabel = FOLDER_LABELS[t.folderRole] ?? 'Inbox'
+      const folderLabel =
+        (t.folderRole === 'custom' && t.folderName) || FOLDER_LABELS[t.folderRole] || 'Inbox'
       const badgeBg = isTrashOrJunk
         ? theme.dangerSoft
         : isInbox
@@ -224,7 +226,7 @@ export default function SearchScreen() {
 
       return (
         <Pressable
-          onPress={() => router.push({ pathname: '/thread/[id]', params: { id: t.id } })}
+          onPress={() => router.push({ pathname: '/thread/[id]', params: { id: t.id, from: 'search' } })}
           style={[
             styles.resultRow,
             { backgroundColor: theme.bgElevated, borderColor: theme.borderSubtle }

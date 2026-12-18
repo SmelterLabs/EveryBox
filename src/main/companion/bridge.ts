@@ -5,7 +5,7 @@ import type { GlassmailDB } from '../db/database'
 import type { SecretStore } from '../security/secrets'
 import type { SyncManager } from '../mail/sync-manager'
 import type { CalendarManager } from '../calendar/calendar-manager'
-import type { CreateCalendarEventPayload, Folder, SendEmailPayload } from '../../shared/types'
+import type { CreateCalendarEventPayload, Folder, SendEmailPayload, ThreadSummary } from '../../shared/types'
 import { extractMeetingUrl, normalizeEventDescription } from '../calendar/calendar-utils'
 import { parseSendEmailPayload } from '../security/ipc-input'
 import {
@@ -58,6 +58,122 @@ const ALLOWED_MUTATE_ACTIONS = new Set([
   'delete'
 ])
 const LISTEN_RETRY_DELAYS_MS = [3_000, 6_000, 10_000, 15_000, 20_000]
+// Where a paired phone may move a conversation. Sent and Drafts are filled by sending and saving only.
+const ALLOWED_MOVE_ROLES = new Set<Folder['role']>(['inbox', 'archive', 'trash', 'junk', 'custom'])
+const MOVE_MAX_THREADS = 100
+const FOLDER_THREADS_DEFAULT_LIMIT = 60
+const FOLDER_THREADS_MAX_LIMIT = 150
+const FOLDER_NAME_MAX_LENGTH = 120
+// A move into another account copies mail to a second server, which can outlast one request. The
+// phone gets an answer after this long, and a repeat of the same request joins the running move.
+const CROSS_ACCOUNT_MOVE_REPLY_MS = 8_000
+const CROSS_ACCOUNT_MOVE_REMEMBER_MS = 60_000
+
+type CrossAccountMoveResult = { ok: boolean; movedThreads: number; movedMessages: number; error?: string }
+
+/** A folder name a phone may create or rename to: one line of visible text, or null. */
+function cleanFolderName(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null
+  const name = raw.trim()
+  if (!name || name.length > FOLDER_NAME_MAX_LENGTH) return null
+  for (let i = 0; i < name.length; i++) {
+    const code = name.charCodeAt(i)
+    if (code < 0x20 || code === 0x7f) return null
+  }
+  return name
+}
+
+function folderPayload(f: Folder): Record<string, unknown> {
+  return {
+    id: f.id,
+    accountId: f.accountId,
+    name: f.name,
+    path: f.path,
+    role: f.role,
+    parentPath: f.parentPath ?? null,
+    delimiter: f.delimiter || '/',
+    unreadCount: f.unreadCount || 0,
+    totalCount: f.totalCount || 0,
+    color: f.color ?? null,
+    icon: f.icon ?? null,
+    isPinned: Boolean(f.isPinned),
+    sortOrder: f.sortOrder ?? 0
+  }
+}
+
+function parseKnownMessages(body: Record<string, unknown>): { knownIds: Set<string>; knownHashes: Set<string> } {
+  const knownIds = new Set<string>(
+    Array.isArray(body.knownMessageIds)
+      ? body.knownMessageIds
+          .slice(0, COMPANION_MAX_KNOWN_MESSAGE_IDS)
+          .filter((v): v is string => typeof v === 'string' && v.length > 0)
+      : []
+  )
+  const knownHashes = new Set<string>()
+  if (typeof body.knownMessageHashes === 'string' && body.knownMessageHashes.length >= 16) {
+    const maxLen = Math.min(body.knownMessageHashes.length, COMPANION_MAX_KNOWN_MESSAGE_HASHES * 16)
+    for (let idx = 0; idx + 16 <= maxLen; idx += 16) {
+      knownHashes.add(body.knownMessageHashes.slice(idx, idx + 16))
+    }
+  } else if (Array.isArray(body.knownMessageHashes)) {
+    for (const h of body.knownMessageHashes.slice(0, COMPANION_MAX_KNOWN_MESSAGE_HASHES)) {
+      if (typeof h === 'string' && h.length === 16) knownHashes.add(h)
+    }
+  }
+  return { knownIds, knownHashes }
+}
+
+interface HydratedCompanionThread {
+  id: string
+  subject: string
+  snippet: string
+  latestFrom: { name?: string; email: string }
+  lastMessageAt: number
+  messageCount: number
+  isRead: boolean
+  isStarred: boolean
+  isReplied: boolean
+  hasAttachments: boolean
+  category: string
+  folderRole: string
+  folderName?: string
+  labels: string[]
+  signInCode?: string
+  scamWarning?: string
+  trackersBlocked: number
+  listUnsubscribe?: string
+  messages: Array<{
+    id: string
+    remoteId: string
+    messageId?: string
+    messageIdHeader: string
+    fromName: string
+    fromEmail: string
+    to: Array<{ name: string; email: string }>
+    cc: Array<{ name: string; email: string }>
+    bcc: Array<{ name: string; email: string }>
+    subject: string
+    snippet: string
+    bodyText: string
+    bodyHtml: string
+    bodyOmitted: boolean
+    sentAt: number
+    folderRole: string
+    folderName?: string
+    labels: string[]
+    isRead: boolean
+    isStarred: boolean
+    isSelf: boolean
+    listUnsubscribe?: string
+    attachments: Array<{
+      id: string
+      filename: string
+      mimeType: string
+      contentType: string
+      size: number
+    }>
+  }>
+}
 
 function formatListUnsubscribe(url?: string, mailto?: string): string | undefined {
   const parts: string[] = []
@@ -266,6 +382,7 @@ export class CompanionBridge {
   private lastSeenPersistTimer: ReturnType<typeof setTimeout> | null = null
   private lastSeenDirty = false
   private inFlightMutationIds = new Set<string>()
+  private crossAccountMoves = new Map<string, Promise<CrossAccountMoveResult>>()
 
   constructor(
     private db: GlassmailDB,
@@ -759,6 +876,218 @@ export class CompanionBridge {
     }
   }
 
+  /** The folders of one shared account as a phone sees them: hidden folders stay on the desktop. */
+  private listSharedFolders(accountId: string): Array<ReturnType<typeof folderPayload>> {
+    if (typeof this.db.listFolders !== 'function') return []
+    return this.db
+      .listFolders([accountId])
+      .filter((f) => !f.isHidden)
+      .map(folderPayload)
+  }
+
+  /** A folder the person made, in an account this phone was shown; system folders are never returned. */
+  private sharedCustomFolder(folderId: unknown): Folder | null {
+    if (typeof folderId !== 'string' || !folderId.trim()) return null
+    const folder = this.db.getFolderById(folderId.trim())
+    if (!folder || folder.role !== 'custom' || !this.isSharedAccount(folder.accountId)) return null
+    return folder
+  }
+
+  /**
+   * Records a change already made locally in the companion outbox, then hands it to SyncManager
+   * without waiting, so a slow mail server never holds up the phone's request.
+   */
+  private handOffToRemote(
+    threadIds: string[],
+    action: PendingCompanionMutation['action'],
+    targetRole: Folder['role'] | undefined,
+    snapshots: NonNullable<PendingCompanionMutation['snapshots']>,
+    targetFolderName: string | undefined
+  ): void {
+    const createdAt = Date.now()
+    const entries: PendingCompanionMutation[] = threadIds.map((threadId) => ({
+      id: `${createdAt}-${randomBytes(6).toString('hex')}`,
+      threadId,
+      action,
+      targetRole,
+      targetFolderName,
+      snapshots: snapshots.filter((s) => s.threadId === threadId),
+      createdAt
+    }))
+    this.saveMutationOutbox([...this.loadMutationOutbox(), ...entries])
+    for (const entry of entries) this.inFlightMutationIds.add(entry.id)
+    this.broadcastDataUpdated()
+    void Promise.resolve()
+      .then(() =>
+        this.syncManager.syncThreadMutationToRemote(threadIds, action, targetRole, snapshots, targetFolderName)
+      )
+      .then(() => {
+        const done = new Set(entries.map((e) => e.id))
+        this.saveMutationOutbox(this.loadMutationOutbox().filter((e) => !done.has(e.id)))
+      })
+      .catch(() => {
+        // Left in companion_mutation_outbox for the next start
+      })
+      .finally(() => {
+        for (const entry of entries) this.inFlightMutationIds.delete(entry.id)
+      })
+  }
+
+  /**
+   * Moves conversations into another shared account. The same request arriving again (the phone
+   * tries each of the desktop's addresses in turn) joins the move already running, or gets the
+   * answer of the one that just finished, so mail is never copied twice.
+   */
+  private async moveToAccount(
+    threadIds: string[],
+    targetAccountId: string,
+    role: Folder['role'],
+    folderName: string | undefined
+  ): Promise<CrossAccountMoveResult | 'pending'> {
+    const key = JSON.stringify([[...threadIds].sort(), targetAccountId, role, folderName || ''])
+    let run = this.crossAccountMoves.get(key)
+    if (!run) {
+      run = this.syncManager
+        .moveThreadsToAccount(threadIds, targetAccountId, role, folderName)
+        .catch(
+          (err: unknown): CrossAccountMoveResult => ({
+            ok: false,
+            movedThreads: 0,
+            movedMessages: 0,
+            error: err instanceof Error ? err.message : String(err)
+          })
+        )
+        .then((result) => {
+          this.broadcastDataUpdated()
+          const forget = setTimeout(() => this.crossAccountMoves.delete(key), CROSS_ACCOUNT_MOVE_REMEMBER_MS)
+          forget.unref?.()
+          return result
+        })
+      this.crossAccountMoves.set(key, run)
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const waited = new Promise<'pending'>((resolve) => {
+      timer = setTimeout(() => resolve('pending'), CROSS_ACCOUNT_MOVE_REPLY_MS)
+      timer.unref?.()
+    })
+    try {
+      return await Promise.race([run, waited])
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
+  /**
+   * Full payloads for a list of threads, bodies left out for messages the phone already holds.
+   * Reads metadata first and yields between batches so a large reply never freezes the main thread.
+   */
+  private async hydrateThreads(
+    threads: ThreadSummary[],
+    knownIds: Set<string>,
+    knownHashes: Set<string>
+  ): Promise<HydratedCompanionThread[]> {
+    const hydratedThreads: HydratedCompanionThread[] = []
+    const useMetadataLookup = typeof this.db.getThreadMetadata === 'function'
+    const useBatchBodyLookup = typeof this.db.getMessageBodies === 'function'
+    for (let batchStart = 0; batchStart < threads.length; batchStart += SYNC_HYDRATE_BATCH_SIZE) {
+      // Yield to the event loop between batches so large /sync responses never freeze Electron's main thread
+      if (batchStart > 0) {
+        await yieldToEventLoop()
+      }
+      const batch = threads.slice(batchStart, batchStart + SYNC_HYDRATE_BATCH_SIZE)
+      const batchDetails = batch.map((t) => ({
+        thread: t,
+        detail: useMetadataLookup
+          ? this.db.getThreadMetadata(t.id, { includeAttachments: true })
+          : this.db.getThreadDetail(t.id)
+      }))
+
+      const neededBodyIds: string[] = []
+      const omittedByMsgId = new Map<string, boolean>()
+      for (const { detail } of batchDetails) {
+        for (const m of detail?.messages || []) {
+          const msgHeaderId = m.messageIdHeader || m.id
+          const bodyOmitted =
+            (knownIds.size > 0 && (knownIds.has(m.id) || knownIds.has(msgHeaderId))) ||
+            (knownHashes.size > 0 &&
+              (knownHashes.has(hashCompanionMessageId(m.id)) ||
+                knownHashes.has(hashCompanionMessageId(msgHeaderId))))
+          omittedByMsgId.set(m.id, bodyOmitted)
+          if (!bodyOmitted && useMetadataLookup && useBatchBodyLookup) {
+            neededBodyIds.push(m.id)
+          }
+        }
+      }
+
+      const bodiesById =
+        neededBodyIds.length > 0 && useBatchBodyLookup ? this.db.getMessageBodies(neededBodyIds) : null
+
+      for (const { thread: t, detail } of batchDetails) {
+        const detailMessages = detail?.messages || []
+        const threadUnsubUrl = t.unsubscribeUrl || detailMessages.find((m) => m.unsubscribeUrl)?.unsubscribeUrl
+        const threadUnsubMailto = detailMessages.find((m) => m.unsubscribeMailto)?.unsubscribeMailto
+        hydratedThreads.push({
+          id: t.id,
+          subject: t.subject,
+          snippet: t.snippet,
+          latestFrom: t.latestFrom,
+          lastMessageAt: t.lastMessageAt,
+          messageCount: t.messageCount,
+          isRead: t.isRead,
+          isStarred: t.isStarred,
+          isReplied: detailMessages.some((m) => m.isSent),
+          hasAttachments: t.hasAttachments,
+          category: t.category,
+          folderRole: t.folderRole,
+          folderName: t.folderName || undefined,
+          labels: Array.isArray(t.labels) ? t.labels : [],
+          signInCode: t.signInCode,
+          scamWarning: t.scamWarning,
+          trackersBlocked: t.trackersBlocked ?? 0,
+          listUnsubscribe: formatListUnsubscribe(threadUnsubUrl, threadUnsubMailto),
+          messages: detailMessages.map((m) => {
+            const msgHeaderId = m.messageIdHeader || m.id
+            const bodyOmitted = omittedByMsgId.get(m.id) ?? false
+            const fetchedBody = !bodyOmitted && bodiesById ? bodiesById.get(m.id) : undefined
+            return {
+              id: m.id,
+              remoteId: m.remoteId,
+              messageId: m.messageIdHeader || undefined,
+              messageIdHeader: msgHeaderId,
+              fromName: m.from?.name || m.from?.email || 'Unknown',
+              fromEmail: m.from?.email || '',
+              to: normalizeAddrList(m.to),
+              cc: normalizeAddrList(m.cc),
+              bcc: normalizeAddrList(m.bcc),
+              subject: m.subject,
+              snippet: m.snippet,
+              bodyText: bodyOmitted ? '' : fetchedBody ? fetchedBody.bodyText : m.bodyText || '',
+              bodyHtml: bodyOmitted ? '' : fetchedBody ? fetchedBody.bodyHtml : m.bodyHtml || '',
+              bodyOmitted,
+              sentAt: m.date,
+              // Where this one message is filed: a conversation holds mail from several folders
+              folderRole: m.folderRole || t.folderRole,
+              folderName: m.folderName || undefined,
+              labels: Array.isArray(m.labels) ? m.labels : [],
+              isRead: m.isRead,
+              isStarred: m.isStarred,
+              isSelf: m.isSent,
+              listUnsubscribe: formatListUnsubscribe(m.unsubscribeUrl, m.unsubscribeMailto),
+              attachments: (m.attachments || []).map((a) => ({
+                id: a.id,
+                filename: a.filename,
+                mimeType: a.mimeType || 'application/octet-stream',
+                contentType: a.mimeType || 'application/octet-stream',
+                size: a.size || 0
+              }))
+            }
+          })
+        })
+      }
+    }
+    return hydratedThreads
+  }
+
   // What an authenticated, paired phone may do
   private async route(path: string, body: Record<string, unknown>): Promise<CompanionReply> {
     if (path === '/accounts') {
@@ -785,24 +1114,7 @@ export class CompanionBridge {
       const clientMailSyncToken = typeof body.mailSyncToken === 'string' ? body.mailSyncToken : ''
       const clientCalendarFingerprint =
         typeof body.calendarFingerprint === 'string' ? body.calendarFingerprint : ''
-      const knownIds = new Set<string>(
-        Array.isArray(body.knownMessageIds)
-          ? body.knownMessageIds
-              .slice(0, COMPANION_MAX_KNOWN_MESSAGE_IDS)
-              .filter((v): v is string => typeof v === 'string' && v.length > 0)
-          : []
-      )
-      const knownHashes = new Set<string>()
-      if (typeof body.knownMessageHashes === 'string' && body.knownMessageHashes.length >= 16) {
-        const maxLen = Math.min(body.knownMessageHashes.length, COMPANION_MAX_KNOWN_MESSAGE_HASHES * 16)
-        for (let idx = 0; idx + 16 <= maxLen; idx += 16) {
-          knownHashes.add(body.knownMessageHashes.slice(idx, idx + 16))
-        }
-      } else if (Array.isArray(body.knownMessageHashes)) {
-        for (const h of body.knownMessageHashes.slice(0, COMPANION_MAX_KNOWN_MESSAGE_HASHES)) {
-          if (typeof h === 'string' && h.length === 16) knownHashes.add(h)
-        }
-      }
+      const { knownIds, knownHashes } = parseKnownMessages(body)
       if (!accountId || !this.isSharedAccount(accountId)) {
         return { status: 400, body: { ok: false, error: 'Unknown account' } }
       }
@@ -834,14 +1146,18 @@ export class CompanionBridge {
       }
 
       const now = Date.now()
+      // The account's folder list rides along with changed mail, so the phone's folder pane and
+      // Move-to-Folder picker follow folders made, renamed or removed on the desktop.
+      const folderList = this.listSharedFolders(accountId)
       const mailSyncToken = createHash('sha256')
         .update(
           [
             includeFolders ? 'folders:1' : 'folders:0',
             `inbox:${inboxThreadIds.join(',')}`,
+            ...folderList.map((f) => `folder:${f.id}|${f.name}|${f.role}|${f.parentPath ?? ''}|${f.sortOrder}`),
             ...combinedThreads.map(
               (t) =>
-                `${t.id}|${t.folderRole}|${t.category}|${t.isRead ? 1 : 0}|${t.isStarred ? 1 : 0}|${t.messageCount}|${t.lastMessageAt}`
+                `${t.id}|${t.folderRole}|${t.folderName || ''}|${t.category}|${t.isRead ? 1 : 0}|${t.isStarred ? 1 : 0}|${t.messageCount}|${t.lastMessageAt}`
             )
           ].join('\n')
         )
@@ -909,149 +1225,7 @@ export class CompanionBridge {
         }
       }
 
-      const hydratedThreads: Array<{
-        id: string
-        subject: string
-        snippet: string
-        latestFrom: { name?: string; email: string }
-        lastMessageAt: number
-        messageCount: number
-        isRead: boolean
-        isStarred: boolean
-        isReplied: boolean
-        hasAttachments: boolean
-        category: string
-        folderRole: string
-        signInCode?: string
-        scamWarning?: string
-        trackersBlocked: number
-        listUnsubscribe?: string
-        messages: Array<{
-          id: string
-          remoteId: string
-          messageId?: string
-          messageIdHeader: string
-          fromName: string
-          fromEmail: string
-          to: Array<{ name: string; email: string }>
-          cc: Array<{ name: string; email: string }>
-          bcc: Array<{ name: string; email: string }>
-          subject: string
-          snippet: string
-          bodyText: string
-          bodyHtml: string
-          bodyOmitted: boolean
-          sentAt: number
-          folderRole: string
-          isRead: boolean
-          isStarred: boolean
-          isSelf: boolean
-          listUnsubscribe?: string
-          attachments: Array<{
-            id: string
-            filename: string
-            mimeType: string
-            contentType: string
-            size: number
-          }>
-        }>
-      }> = []
-
-      if (!mailUnchanged) {
-        const useMetadataLookup = typeof this.db.getThreadMetadata === 'function'
-        const useBatchBodyLookup = typeof this.db.getMessageBodies === 'function'
-        for (let batchStart = 0; batchStart < combinedThreads.length; batchStart += SYNC_HYDRATE_BATCH_SIZE) {
-          // Yield to the event loop between batches so large /sync responses never freeze Electron's main thread
-          if (batchStart > 0) {
-            await yieldToEventLoop()
-          }
-          const batch = combinedThreads.slice(batchStart, batchStart + SYNC_HYDRATE_BATCH_SIZE)
-          const batchDetails = batch.map((t) => ({
-            thread: t,
-            detail: useMetadataLookup
-              ? this.db.getThreadMetadata(t.id, { includeAttachments: true })
-              : this.db.getThreadDetail(t.id)
-          }))
-
-          const neededBodyIds: string[] = []
-          const omittedByMsgId = new Map<string, boolean>()
-          for (const { detail } of batchDetails) {
-            for (const m of detail?.messages || []) {
-              const msgHeaderId = m.messageIdHeader || m.id
-              const bodyOmitted =
-                (knownIds.size > 0 && (knownIds.has(m.id) || knownIds.has(msgHeaderId))) ||
-                (knownHashes.size > 0 &&
-                  (knownHashes.has(hashCompanionMessageId(m.id)) ||
-                    knownHashes.has(hashCompanionMessageId(msgHeaderId))))
-              omittedByMsgId.set(m.id, bodyOmitted)
-              if (!bodyOmitted && useMetadataLookup && useBatchBodyLookup) {
-                neededBodyIds.push(m.id)
-              }
-            }
-          }
-
-          const bodiesById =
-            neededBodyIds.length > 0 && useBatchBodyLookup ? this.db.getMessageBodies(neededBodyIds) : null
-
-          for (const { thread: t, detail } of batchDetails) {
-            const detailMessages = detail?.messages || []
-            const threadUnsubUrl = t.unsubscribeUrl || detailMessages.find((m) => m.unsubscribeUrl)?.unsubscribeUrl
-            const threadUnsubMailto = detailMessages.find((m) => m.unsubscribeMailto)?.unsubscribeMailto
-            hydratedThreads.push({
-              id: t.id,
-              subject: t.subject,
-              snippet: t.snippet,
-              latestFrom: t.latestFrom,
-              lastMessageAt: t.lastMessageAt,
-              messageCount: t.messageCount,
-              isRead: t.isRead,
-              isStarred: t.isStarred,
-              isReplied: detailMessages.some((m) => m.isSent),
-              hasAttachments: t.hasAttachments,
-              category: t.category,
-              folderRole: t.folderRole,
-              signInCode: t.signInCode,
-              scamWarning: t.scamWarning,
-              trackersBlocked: t.trackersBlocked ?? 0,
-              listUnsubscribe: formatListUnsubscribe(threadUnsubUrl, threadUnsubMailto),
-              messages: detailMessages.map((m) => {
-                const msgHeaderId = m.messageIdHeader || m.id
-                const bodyOmitted = omittedByMsgId.get(m.id) ?? false
-                const fetchedBody = !bodyOmitted && bodiesById ? bodiesById.get(m.id) : undefined
-                return {
-                  id: m.id,
-                  remoteId: m.remoteId,
-                  messageId: m.messageIdHeader || undefined,
-                  messageIdHeader: msgHeaderId,
-                  fromName: m.from?.name || m.from?.email || 'Unknown',
-                  fromEmail: m.from?.email || '',
-                  to: normalizeAddrList(m.to),
-                  cc: normalizeAddrList(m.cc),
-                  bcc: normalizeAddrList(m.bcc),
-                  subject: m.subject,
-                  snippet: m.snippet,
-                  bodyText: bodyOmitted ? '' : fetchedBody ? fetchedBody.bodyText : m.bodyText || '',
-                  bodyHtml: bodyOmitted ? '' : fetchedBody ? fetchedBody.bodyHtml : m.bodyHtml || '',
-                  bodyOmitted,
-                  sentAt: m.date,
-                  folderRole: m.folderRole || t.folderRole,
-                  isRead: m.isRead,
-                  isStarred: m.isStarred,
-                  isSelf: m.isSent,
-                  listUnsubscribe: formatListUnsubscribe(m.unsubscribeUrl, m.unsubscribeMailto),
-                  attachments: (m.attachments || []).map((a) => ({
-                    id: a.id,
-                    filename: a.filename,
-                    mimeType: a.mimeType || 'application/octet-stream',
-                    contentType: a.mimeType || 'application/octet-stream',
-                    size: a.size || 0
-                  }))
-                }
-              })
-            })
-          }
-        }
-      }
+      const hydratedThreads = mailUnchanged ? [] : await this.hydrateThreads(combinedThreads, knownIds, knownHashes)
 
       return {
         status: 200,
@@ -1063,10 +1237,257 @@ export class CompanionBridge {
           inboxThreadIds,
           inboxTruncated,
           threads: hydratedThreads,
+          ...(mailUnchanged ? {} : { folders: folderList }),
           calendarEvents: events,
           ...(calendarFingerprint ? { calendarFingerprint } : {}),
           calendarSynced: includeCalendar
         }
+      }
+    }
+
+    if (path === '/folders') {
+      const accountId = typeof body.accountId === 'string' ? body.accountId.trim() : ''
+      if (!accountId || !this.isSharedAccount(accountId)) {
+        return { status: 400, body: { ok: false, error: 'Unknown account' } }
+      }
+      return { status: 200, body: { ok: true, folders: this.listSharedFolders(accountId) } }
+    }
+
+    if (path === '/folders/threads') {
+      const accountId = typeof body.accountId === 'string' ? body.accountId.trim() : ''
+      if (!accountId || !this.isSharedAccount(accountId)) {
+        return { status: 400, body: { ok: false, error: 'Unknown account' } }
+      }
+      const folder = this.sharedCustomFolder(body.folderId)
+      if (!folder || folder.accountId !== accountId) {
+        return { status: 404, body: { ok: false, error: 'Folder not found' } }
+      }
+      const limit = Math.min(
+        FOLDER_THREADS_MAX_LIMIT,
+        Math.max(10, Number(body.limit) || FOLDER_THREADS_DEFAULT_LIMIT)
+      )
+      const { knownIds, knownHashes } = parseKnownMessages(body)
+      // One more than asked for tells the phone whether the folder holds more than it was sent
+      const listed = this.db.listThreads({
+        accountIds: [accountId],
+        mailbox: 'inbox',
+        folderName: folder.name,
+        limit: limit + 1
+      })
+      const page = listed.slice(0, limit)
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          folder: folderPayload(folder),
+          threadIds: page.map((t) => t.id),
+          truncated: listed.length > limit,
+          threads: await this.hydrateThreads(page, knownIds, knownHashes)
+        }
+      }
+    }
+
+    if (path === '/folders/create') {
+      const accountId = typeof body.accountId === 'string' ? body.accountId.trim() : ''
+      if (!accountId || !this.isSharedAccount(accountId)) {
+        return { status: 400, body: { ok: false, error: 'Unknown account' } }
+      }
+      const name = cleanFolderName(body.name)
+      if (!name) {
+        return { status: 400, body: { ok: false, error: 'Enter a folder name.' } }
+      }
+      let parentPath: string | undefined
+      if (body.parentFolderId !== undefined && body.parentFolderId !== null) {
+        const parent = this.sharedCustomFolder(body.parentFolderId)
+        if (!parent || parent.accountId !== accountId) {
+          return { status: 404, body: { ok: false, error: 'Parent folder not found' } }
+        }
+        parentPath = parent.path
+      }
+      const result = await this.syncManager.createFolder({ accountId, name, parentPath })
+      if (!result.ok) {
+        return { status: 400, body: { ok: false, error: result.error || 'The folder could not be created.' } }
+      }
+      this.broadcastDataUpdated()
+      return {
+        status: 200,
+        body: { ok: true, ...(result.folder ? { folder: folderPayload(result.folder) } : {}) }
+      }
+    }
+
+    if (path === '/folders/rename') {
+      const folder = this.sharedCustomFolder(body.folderId)
+      if (!folder) {
+        return { status: 404, body: { ok: false, error: 'Folder not found' } }
+      }
+      const newName = cleanFolderName(body.newName)
+      if (!newName) {
+        return { status: 400, body: { ok: false, error: 'Enter a folder name.' } }
+      }
+      const result = await this.syncManager.renameFolder({ folderId: folder.id, newName })
+      if (!result.ok) {
+        return { status: 400, body: { ok: false, error: result.error || 'The folder could not be renamed.' } }
+      }
+      this.broadcastDataUpdated()
+      return {
+        status: 200,
+        body: { ok: true, ...(result.folder ? { folder: folderPayload(result.folder) } : {}) }
+      }
+    }
+
+    if (path === '/folders/delete') {
+      const folder = this.sharedCustomFolder(body.folderId)
+      if (!folder) {
+        return { status: 404, body: { ok: false, error: 'Folder not found' } }
+      }
+      const preview = this.syncManager.getFolderDeletePreview(folder.id)
+      if (!preview) {
+        return { status: 404, body: { ok: false, error: 'Folder not found' } }
+      }
+      // A phone removes one folder at a time and never the mail in it: a folder that holds other
+      // folders is left for the desktop, which shows what the deletion takes with it.
+      if (preview.childCount > 0) {
+        return {
+          status: 400,
+          body: {
+            ok: false,
+            error: 'This folder contains other folders. Delete it from EveryBox on your computer.'
+          }
+        }
+      }
+      const provider = this.db.getAccount(folder.accountId)?.provider
+      const result = await this.syncManager.deleteFolder(
+        provider === 'gmail'
+          ? { folderId: folder.id, strategy: 'remove-label', deleteChildren: false }
+          : { folderId: folder.id, strategy: 'move-messages', moveMessagesToRole: 'archive', deleteChildren: false }
+      )
+      if (!result.ok) {
+        return { status: 400, body: { ok: false, error: result.error || 'The folder could not be deleted.' } }
+      }
+      this.broadcastDataUpdated()
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          keptMessages: preview.messageCount,
+          messagesMovedTo: provider === 'gmail' ? null : 'archive'
+        }
+      }
+    }
+
+    if (path === '/move') {
+      const threadIds = Array.isArray(body.threadIds)
+        ? Array.from(
+            new Set(body.threadIds.filter((v): v is string => typeof v === 'string' && v.trim().length > 0))
+          )
+        : []
+      if (threadIds.length === 0 || threadIds.length > MOVE_MAX_THREADS) {
+        return {
+          status: 400,
+          body: { ok: false, error: `Choose between 1 and ${MOVE_MAX_THREADS} conversations to move.` }
+        }
+      }
+      const role = typeof body.folderRole === 'string' ? (body.folderRole as Folder['role']) : undefined
+      if (!role || !ALLOWED_MOVE_ROLES.has(role)) {
+        return { status: 400, body: { ok: false, error: 'Unknown destination folder' } }
+      }
+      if (body.folderName !== undefined && body.folderName !== null && typeof body.folderName !== 'string') {
+        return { status: 400, body: { ok: false, error: 'Unknown destination folder' } }
+      }
+      const requestedFolderName = typeof body.folderName === 'string' ? body.folderName.trim() : ''
+      if (role === 'custom' && !requestedFolderName) {
+        return { status: 400, body: { ok: false, error: 'Unknown destination folder' } }
+      }
+      if (
+        body.targetAccountId !== undefined &&
+        body.targetAccountId !== null &&
+        typeof body.targetAccountId !== 'string'
+      ) {
+        return { status: 400, body: { ok: false, error: 'Unknown account' } }
+      }
+      const targetAccountId = typeof body.targetAccountId === 'string' ? body.targetAccountId.trim() : ''
+      if (targetAccountId && !this.isSharedAccount(targetAccountId)) {
+        return { status: 400, body: { ok: false, error: 'Unknown account' } }
+      }
+
+      const details = threadIds.map((id) =>
+        typeof this.db.getThreadMetadata === 'function'
+          ? this.db.getThreadMetadata(id, { includeDuplicates: true })
+          : this.db.getThreadDetail(id, { includeDuplicates: true })
+      )
+      // Every conversation must be one this phone was shown, or nothing moves
+      if (details.some((d) => !d || !this.isSharedAccount(d.accountId))) {
+        return { status: 400, body: { ok: false, error: 'Unknown thread' } }
+      }
+      const threads = details.filter((d): d is NonNullable<typeof d> => Boolean(d))
+
+      // A custom destination must be a folder that exists in the account the mail ends up in,
+      // so a phone can never file mail under a name no folder has.
+      const destinationAccountIds = new Set(threads.map((t) => targetAccountId || t.accountId))
+      let folderName: string | undefined
+      if (role === 'custom') {
+        for (const destAccountId of destinationAccountIds) {
+          const folder = this.db.getFolderByName(destAccountId, requestedFolderName)
+          if (!folder || folder.role !== 'custom') {
+            return { status: 404, body: { ok: false, error: 'Folder not found' } }
+          }
+          folderName = folder.name
+        }
+        // Two accounts may spell the same folder differently; each move below names its own
+        if (destinationAccountIds.size > 1) folderName = requestedFolderName
+      } else if (role === 'inbox') {
+        folderName = 'Inbox'
+      }
+
+      const sameAccount = threads.filter((t) => !targetAccountId || t.accountId === targetAccountId)
+      const crossAccount = threads.filter((t) => targetAccountId && t.accountId !== targetAccountId)
+
+      if (sameAccount.length > 0) {
+        const sameIds = sameAccount.map((t) => t.id)
+        const snapshots = sameAccount.map((t) => ({
+          threadId: t.id,
+          accountId: t.accountId,
+          folderRole: t.folderRole,
+          folderName: t.folderName,
+          messageRemoteIds: t.messages.map((m) => m.remoteId),
+          messageFolders: t.messages.map((m) => ({
+            id: m.id,
+            remoteId: m.remoteId,
+            messageIdHeader: m.messageIdHeader,
+            folderRole: m.folderRole,
+            folderName: m.folderName
+          }))
+        }))
+        this.db.moveThreads(sameIds, role, folderName)
+        this.handOffToRemote(sameIds, 'move', role, snapshots, folderName)
+      }
+
+      if (crossAccount.length === 0) {
+        return { status: 200, body: { ok: true, durable: true, moved: sameAccount.length, movedToAccount: 0 } }
+      }
+
+      const crossIds = crossAccount.map((t) => t.id)
+      const outcome = await this.moveToAccount(crossIds, targetAccountId, role, folderName)
+      if (outcome === 'pending') {
+        return {
+          status: 200,
+          body: { ok: true, durable: true, moved: sameAccount.length, movedToAccount: 0, pending: true }
+        }
+      }
+      if (!outcome.ok) {
+        return {
+          status: 500,
+          body: {
+            ok: false,
+            moved: sameAccount.length,
+            movedToAccount: outcome.movedThreads,
+            error: outcome.error || 'The conversations could not be moved to the other account.'
+          }
+        }
+      }
+      return {
+        status: 200,
+        body: { ok: true, durable: true, moved: sameAccount.length, movedToAccount: outcome.movedThreads }
       }
     }
 

@@ -12,6 +12,7 @@ import {
 } from '@everybox/shared'
 import type {
   MobileCalendarItem,
+  MobileFolder,
   MobileFolderRole,
   MobileFolderView,
   MobileThreadItem
@@ -35,7 +36,17 @@ export interface OfflineQueueItem {
   accountId: string
   entityType: 'thread' | 'message' | 'send'
   entityId: string
-  action: 'archive' | 'unarchive' | 'trash' | 'delete' | 'read' | 'unread' | 'star' | 'unstar' | 'send'
+  action:
+    | 'archive'
+    | 'unarchive'
+    | 'trash'
+    | 'delete'
+    | 'read'
+    | 'unread'
+    | 'star'
+    | 'unstar'
+    | 'move'
+    | 'send'
   payloadJson: string
   status: 'pending' | 'in_flight' | 'failed'
   attempts: number
@@ -49,6 +60,7 @@ export interface MutationGuard {
   guardKey: string
   accountId: string
   folderRole?: string | null
+  folderName?: string | null
   isDeleted: number
   isRead?: number | null
   isStarred?: number | null
@@ -65,6 +77,10 @@ export interface StoredMessageRecord {
   remoteId?: string
   remoteFolder: string
   folderRole?: MobileFolderRole
+  /** The custom folder's name when `folderRole` is `custom`; left undefined by sources that do not know it. */
+  folderName?: string | null
+  /** JSON array of label names; left undefined by sources that do not know it. */
+  labelsJson?: string
   messageIdHeader: string
   fromName: string
   fromEmail: string
@@ -101,6 +117,8 @@ export interface StoredThreadRecord {
   hasAttachments: boolean
   category: 'people' | 'updates'
   folderRole: MobileFolderRole
+  folderName?: string | null
+  labelsJson?: string
   signInCode?: string | null
   scamWarning?: string | null
   listUnsubscribe?: string | null
@@ -125,7 +143,7 @@ export interface StoredDraft {
 // Older builds kept an unencrypted database under this name; it is migrated once and then deleted
 const LEGACY_DB_NAME = 'everybox.sqlite'
 const DB_NAME = 'everybox-encrypted.sqlite'
-const CURRENT_SCHEMA_VERSION = 8
+const CURRENT_SCHEMA_VERSION = 9
 export const MAX_QUEUE_ATTEMPTS = 5
 
 const VALID_FOLDER_ROLES = new Set<MobileFolderRole>([
@@ -134,7 +152,8 @@ const VALID_FOLDER_ROLES = new Set<MobileFolderRole>([
   'drafts',
   'archive',
   'trash',
-  'junk'
+  'junk',
+  'custom'
 ])
 
 const VALID_FOLDER_VIEWS = new Set<MobileFolderView>([
@@ -432,6 +451,14 @@ function runMigrations(db: SQLite.SQLiteDatabase): void {
         END;
       `)
     }
+    if (version < 9) {
+      // Added ahead of the version 6 step below: it recomputes threads, which reads these columns
+      addColumnIfMissing(db, 'threads', 'folder_name', 'TEXT')
+      addColumnIfMissing(db, 'threads', 'labels_json', "TEXT NOT NULL DEFAULT '[]'")
+      addColumnIfMissing(db, 'messages', 'folder_name', 'TEXT')
+      addColumnIfMissing(db, 'messages', 'labels_json', "TEXT NOT NULL DEFAULT '[]'")
+      addColumnIfMissing(db, 'mutation_guards', 'folder_name', 'TEXT')
+    }
     if (version < 6) {
       // Re-classify any stored messages whose remote_folder clearly indicates a non-inbox folder,
       // recompute every existing thread's folder_role/aggregates from its stored messages, and
@@ -511,6 +538,31 @@ function runMigrations(db: SQLite.SQLiteDatabase): void {
           ON messages(account_id, message_id_header);
         CREATE INDEX IF NOT EXISTS idx_threads_account_last_msg
           ON threads(account_id, last_message_at DESC);
+      `)
+    }
+    if (version < 9) {
+      // Custom folders per account, and where each message and conversation is filed
+      db.execSync(`
+        CREATE TABLE IF NOT EXISTS folders (
+          id TEXT PRIMARY KEY,
+          account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+          remote_id TEXT NOT NULL,
+          name TEXT NOT NULL,
+          path TEXT NOT NULL DEFAULT '',
+          role TEXT NOT NULL DEFAULT 'custom',
+          parent_path TEXT,
+          delimiter TEXT NOT NULL DEFAULT '/',
+          unread_count INTEGER NOT NULL DEFAULT 0,
+          total_count INTEGER NOT NULL DEFAULT 0,
+          color TEXT,
+          sort_order INTEGER NOT NULL DEFAULT 0,
+          is_pinned INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_folders_account ON folders(account_id, sort_order, name);
+      `)
+      db.execSync(`
+        CREATE INDEX IF NOT EXISTS idx_messages_custom_folder
+          ON messages(account_id, folder_name) WHERE folder_role = 'custom';
       `)
     }
     db.execSync(`PRAGMA user_version = ${CURRENT_SCHEMA_VERSION};`)
@@ -772,6 +824,7 @@ function getActiveMutationGuardWithDb(
     guardKey: String(r.guard_key),
     accountId: String(r.account_id),
     folderRole: r.folder_role ? String(r.folder_role) : null,
+    folderName: r.folder_name ? String(r.folder_name) : null,
     isDeleted: Number(r.is_deleted || 0),
     isRead: r.is_read != null ? Number(r.is_read) : null,
     isStarred: r.is_starred != null ? Number(r.is_starred) : null,
@@ -949,6 +1002,284 @@ export function cancelQueuedMutation(queueId: string, threadId: string, restore:
       ])
     }
   })
+}
+
+/** Where a conversation and each of its messages was filed before a move, so Undo puts it all back. */
+export interface ThreadFolderSnapshot {
+  threadId: string
+  folderRole: MobileFolderRole
+  folderName: string | null
+  messages: Array<{ id: string; folderRole: MobileFolderRole; folderName: string | null }>
+}
+
+function snapshotThreadFolders(db: SQLite.SQLiteDatabase, threadId: string): ThreadFolderSnapshot | null {
+  const t = db.getFirstSync<{ folder_role: string; folder_name: string | null }>(
+    'SELECT folder_role, folder_name FROM threads WHERE id = ?;',
+    [threadId]
+  )
+  if (!t) return null
+  const msgs = db.getAllSync<{ id: string; folder_role: string; folder_name: string | null }>(
+    'SELECT id, folder_role, folder_name FROM messages WHERE thread_id = ?;',
+    [threadId]
+  )
+  return {
+    threadId,
+    folderRole: normalizeFolderRole(t.folder_role),
+    folderName: t.folder_name ?? null,
+    messages: msgs.map((m) => ({
+      id: m.id,
+      folderRole: normalizeFolderRole(m.folder_role),
+      folderName: m.folder_name ?? null
+    }))
+  }
+}
+
+/**
+ * Files a conversation in any folder of its own account: applied here at once, queued for the
+ * account's server (or desktop), and guarded so a sync that still sees the old folder does not undo it.
+ * The person's own sent copies stay in Sent, as with Archive and Trash.
+ */
+export function enqueueThreadMove(opts: {
+  accountId: string
+  threadId: string
+  targetRole: Exclude<MobileFolderRole, 'sent' | 'drafts'>
+  targetFolderName?: string | null
+}): { queueId: string; snapshot: ThreadFolderSnapshot | null } {
+  const db = getMobileDb()
+  const now = Date.now()
+  const queueId = `q-${now}-${Math.random().toString(36).slice(2, 8)}`
+  const folderName = opts.targetRole === 'custom' ? (opts.targetFolderName || '').trim() : ''
+  if (opts.targetRole === 'custom' && !folderName) {
+    throw new Error('Choose a folder to move to.')
+  }
+  let snapshot: ThreadFolderSnapshot | null = null
+
+  db.withTransactionSync(() => {
+    snapshot = snapshotThreadFolders(db, opts.threadId)
+    const msgs = db.getAllSync<{ remote_uid: number; remote_id: string; remote_folder: string }>(
+      'SELECT remote_uid, remote_id, remote_folder FROM messages WHERE thread_id = ?;',
+      [opts.threadId]
+    )
+    const payload = JSON.stringify({
+      threadId: opts.threadId,
+      targetRole: opts.targetRole,
+      targetFolderName: folderName || null,
+      targets: msgs.map((m) => ({
+        uid: m.remote_uid,
+        remoteId: m.remote_id,
+        folderPath: m.remote_folder
+      }))
+    })
+
+    const storedName = folderName || null
+    db.runSync('UPDATE threads SET folder_role = ?, folder_name = ? WHERE id = ?;', [
+      opts.targetRole,
+      storedName,
+      opts.threadId
+    ])
+    const nonSent = db.getFirstSync<{ cnt: number }>(
+      "SELECT COUNT(*) AS cnt FROM messages WHERE thread_id = ? AND folder_role != 'sent';",
+      [opts.threadId]
+    )
+    db.runSync(
+      (nonSent?.cnt ?? 0) > 0
+        ? "UPDATE messages SET folder_role = ?, folder_name = ? WHERE thread_id = ? AND folder_role != 'sent';"
+        : 'UPDATE messages SET folder_role = ?, folder_name = ? WHERE thread_id = ?;',
+      [opts.targetRole, storedName, opts.threadId]
+    )
+
+    db.runSync(
+      `INSERT INTO offline_queue (id, account_id, entity_type, entity_id, action, payload_json, status, attempts, next_retry_at, send_after, created_at)
+       VALUES (?, ?, 'thread', ?, 'move', ?, 'pending', 0, 0, 0, ?);`,
+      [queueId, opts.accountId, opts.threadId, payload, now]
+    )
+    db.runSync(
+      `INSERT INTO mutation_guards (guard_key, account_id, folder_role, folder_name, is_deleted, is_read, is_starred, queue_id, recorded_at, expires_at)
+       VALUES (?, ?, ?, ?, 0, NULL, NULL, ?, ?, NULL)
+       ON CONFLICT(guard_key) DO UPDATE SET
+         folder_role = excluded.folder_role,
+         folder_name = excluded.folder_name,
+         queue_id = excluded.queue_id,
+         recorded_at = excluded.recorded_at,
+         expires_at = NULL;`,
+      [`thread:${opts.threadId}`, opts.accountId, opts.targetRole, storedName, queueId, now]
+    )
+  })
+
+  return { queueId, snapshot }
+}
+
+/** Undo of a queued move: drops the queue entry and its guard and files every message where it was. */
+export function cancelQueuedMove(queueId: string, snapshot: ThreadFolderSnapshot | null): void {
+  const db = getMobileDb()
+  db.withTransactionSync(() => {
+    db.runSync('DELETE FROM offline_queue WHERE id = ?;', [queueId])
+    db.runSync('DELETE FROM mutation_guards WHERE queue_id = ?;', [queueId])
+    if (!snapshot) return
+    db.runSync('UPDATE threads SET folder_role = ?, folder_name = ? WHERE id = ?;', [
+      snapshot.folderRole,
+      snapshot.folderName,
+      snapshot.threadId
+    ])
+    for (const m of snapshot.messages) {
+      db.runSync('UPDATE messages SET folder_role = ?, folder_name = ? WHERE id = ?;', [
+        m.folderRole,
+        m.folderName,
+        m.id
+      ])
+    }
+  })
+}
+
+/** Removes conversations that now live in another account; they return under that account's sync. */
+export function deleteThreadsLocally(threadIds: string[]): void {
+  if (threadIds.length === 0) return
+  const db = getMobileDb()
+  db.withTransactionSync(() => {
+    for (const tid of threadIds) {
+      db.runSync('DELETE FROM mutation_guards WHERE guard_key = ?;', [`thread:${tid}`])
+      db.runSync('DELETE FROM threads WHERE id = ?;', [tid])
+    }
+  })
+}
+
+function mapFolderRow(r: Record<string, unknown>): MobileFolder {
+  return {
+    id: String(r.id),
+    accountId: String(r.account_id),
+    remoteId: String(r.remote_id),
+    name: String(r.name),
+    path: String(r.path || r.name),
+    role: normalizeFolderRole(r.role, 'custom'),
+    parentPath: r.parent_path ? String(r.parent_path) : null,
+    delimiter: String(r.delimiter || '/'),
+    unreadCount: Number(r.unread_count || 0),
+    totalCount: Number(r.total_count || 0),
+    color: r.color ? String(r.color) : null,
+    sortOrder: Number(r.sort_order || 0),
+    isPinned: Boolean(r.is_pinned)
+  }
+}
+
+/** Every stored folder, pinned first, then in the account's own order. */
+export function listFolders(accountId?: string | null): MobileFolder[] {
+  const db = getMobileDb()
+  const rows = accountId
+    ? db.getAllSync<Record<string, unknown>>(
+        'SELECT * FROM folders WHERE account_id = ? ORDER BY is_pinned DESC, sort_order ASC, name COLLATE NOCASE ASC;',
+        [accountId]
+      )
+    : db.getAllSync<Record<string, unknown>>(
+        'SELECT * FROM folders ORDER BY account_id, is_pinned DESC, sort_order ASC, name COLLATE NOCASE ASC;'
+      )
+  return rows.map(mapFolderRow)
+}
+
+/** Stores an account's folder list as its source now reports it: folders it no longer lists are dropped. */
+export function replaceFoldersForAccount(accountId: string, folders: MobileFolder[]): boolean {
+  const db = getMobileDb()
+  const fingerprint = (list: MobileFolder[]): string =>
+    list
+      .map(
+        (f) =>
+          `${f.id}|${f.name}|${f.path}|${f.role}|${f.parentPath ?? ''}|${f.unreadCount}|${f.totalCount}|${f.color ?? ''}|${f.sortOrder}|${f.isPinned ? 1 : 0}`
+      )
+      .sort()
+      .join('\n')
+  if (fingerprint(listFolders(accountId)) === fingerprint(folders)) return false
+  db.withTransactionSync(() => {
+    db.runSync('DELETE FROM folders WHERE account_id = ?;', [accountId])
+    for (const f of folders) {
+      db.runSync(
+        `INSERT OR REPLACE INTO folders (
+           id, account_id, remote_id, name, path, role, parent_path, delimiter,
+           unread_count, total_count, color, sort_order, is_pinned
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`,
+        [
+          f.id,
+          accountId,
+          f.remoteId,
+          f.name,
+          f.path,
+          f.role,
+          f.parentPath,
+          f.delimiter,
+          f.unreadCount,
+          f.totalCount,
+          f.color,
+          f.sortOrder,
+          f.isPinned ? 1 : 0
+        ]
+      )
+    }
+  })
+  return true
+}
+
+/** Follows a folder's rename on this device: mail filed in it, or in a folder inside it, keeps its place. */
+export function renameFolderLocally(accountId: string, oldName: string, newName: string, delimiter = '/'): void {
+  if (!oldName || !newName || oldName === newName) return
+  const db = getMobileDb()
+  const childPrefix = `${oldName}${delimiter}`
+  db.withTransactionSync(() => {
+    for (const table of ['threads', 'messages']) {
+      db.runSync(`UPDATE ${table} SET folder_name = ? WHERE account_id = ? AND folder_name = ?;`, [
+        newName,
+        accountId,
+        oldName
+      ])
+      db.runSync(
+        `UPDATE ${table} SET folder_name = ? || substr(folder_name, ?)
+         WHERE account_id = ? AND substr(folder_name, 1, ?) = ?;`,
+        [newName, oldName.length + 1, accountId, childPrefix.length, childPrefix]
+      )
+    }
+  })
+}
+
+/**
+ * Conversations stored as filed in a folder that the folder's source no longer lists there are
+ * refiled under Archive on this device, like Inbox mail archived elsewhere. Guarded moves are left alone.
+ */
+export function reconcileFolderThreads(
+  accountId: string,
+  folderName: string,
+  remoteThreadIds: Set<string>,
+  opts?: { truncated?: boolean }
+): number {
+  const db = getMobileDb()
+  const local = db.getAllSync<{ id: string; last_message_at: number }>(
+    "SELECT id, last_message_at FROM threads WHERE account_id = ? AND folder_role = 'custom' AND folder_name = ?;",
+    [accountId, folderName]
+  )
+  let oldestRemoteAt: number | null = null
+  if (opts?.truncated) {
+    for (const row of local) {
+      if (remoteThreadIds.has(row.id) && (oldestRemoteAt === null || row.last_message_at < oldestRemoteAt)) {
+        oldestRemoteAt = row.last_message_at
+      }
+    }
+  }
+  const stale = local.filter(
+    (row) =>
+      !remoteThreadIds.has(row.id) &&
+      !getActiveMutationGuard(`thread:${row.id}`) &&
+      (!opts?.truncated || oldestRemoteAt === null || row.last_message_at >= oldestRemoteAt)
+  )
+  if (stale.length === 0) return 0
+  db.withTransactionSync(() => {
+    for (const row of stale) {
+      db.runSync(
+        "UPDATE messages SET folder_role = 'archive', folder_name = NULL WHERE thread_id = ? AND folder_role = 'custom' AND folder_name = ?;",
+        [row.id, folderName]
+      )
+    }
+    recomputeThreadsFromMessages(
+      db,
+      stale.map((r) => r.id)
+    )
+  })
+  return stale.length
 }
 
 export function enqueueSendEmail(opts: {
@@ -1131,10 +1462,11 @@ export function recomputeThreadsFromMessages(
       is_starred: number
       is_replied: number
       folder_role: string
+      folder_name: string | null
       list_unsubscribe: string | null
     }>(
       `SELECT id, from_name, from_email, snippet, attachments_json, sent_at,
-              is_self, is_read, is_starred, is_replied, folder_role, list_unsubscribe
+              is_self, is_read, is_starred, is_replied, folder_role, folder_name, list_unsubscribe
        FROM messages
        WHERE thread_id = ?
        ORDER BY sent_at ASC;`,
@@ -1159,11 +1491,23 @@ export function recomputeThreadsFromMessages(
     let folderRole: MobileFolderRole = 'archive'
     if (roles.has('inbox')) folderRole = 'inbox'
     else if (roles.has('drafts')) folderRole = 'drafts'
+    // A filed conversation stays in its folder when the only other mail in it is the person's own replies
+    else if (roles.has('custom')) folderRole = 'custom'
     else if (roles.has('sent')) folderRole = 'sent'
     else if (roles.has('junk')) folderRole = 'junk'
     else if (roles.has('trash')) folderRole = 'trash'
+    let folderName: string | null = null
+    if (folderRole === 'custom') {
+      for (let i = msgs.length - 1; i >= 0; i--) {
+        if (normalizeFolderRole(msgs[i].folder_role) === 'custom' && msgs[i].folder_name) {
+          folderName = String(msgs[i].folder_name)
+          break
+        }
+      }
+    }
     if (guardApplies && guard.folderRole) {
       folderRole = normalizeFolderRole(guard.folderRole, folderRole)
+      folderName = folderRole === 'custom' ? guard.folderName || folderName : null
     }
 
     const nonSelfMsgs = msgs.filter((m) => Number(m.is_self) !== 1)
@@ -1219,6 +1563,7 @@ export function recomputeThreadsFromMessages(
          is_replied = ?,
          has_attachments = ?,
          folder_role = ?,
+         folder_name = ?,
          list_unsubscribe = COALESCE(?, list_unsubscribe)
        WHERE id = ?;`,
       [
@@ -1232,6 +1577,7 @@ export function recomputeThreadsFromMessages(
         isReplied ? 1 : 0,
         hasAttachments ? 1 : 0,
         folderRole,
+        folderName,
         msgListUnsub,
         tid
       ]
@@ -1258,6 +1604,8 @@ export function upsertSyncedThreadsAndMessages(
     if (m.bodyOmitted) stat.omitted += 1
     threadMsgStats.set(m.threadId, stat)
   }
+
+  const folderDetailWrites: Array<{ id: string; folderName: string | null; labelsJson: string }> = []
 
   db.withTransactionSync(() => {
     for (const t of threads) {
@@ -1377,11 +1725,29 @@ export function upsertSyncedThreadsAndMessages(
       }
     }
 
+    // Labels are known per conversation only to sources that sync them (the desktop); others leave them alone
+    for (const t of threads) {
+      if (t.labelsJson === undefined) continue
+      db.runSync('UPDATE threads SET labels_json = ? WHERE id = ? AND labels_json IS NOT ?;', [
+        t.labelsJson,
+        t.id,
+        t.labelsJson
+      ])
+    }
+
     const touchedThreadIds = new Set<string>()
     for (const m of messages) {
       touchedThreadIds.add(m.threadId)
       const from = cleanEmailAddress({ name: m.fromName, email: m.fromEmail })
       const msgFolderRole = inferMessageFolderRole(m, threadRoleMap)
+      if (m.folderName !== undefined || m.labelsJson !== undefined) {
+        // Runs before the row is written when the message is new, so it is repeated after the loop
+        folderDetailWrites.push({
+          id: m.id,
+          folderName: msgFolderRole === 'custom' ? m.folderName ?? null : null,
+          labelsJson: m.labelsJson ?? '[]'
+        })
+      }
       if (m.bodyOmitted) {
         // Metadata-only refresh for a message whose body is already stored locally: never blank out body_text/body_html
         db.runSync(
@@ -1497,6 +1863,14 @@ export function upsertSyncedThreadsAndMessages(
           m.bccJson ?? '[]',
           m.listUnsubscribe ?? null
         ]
+      )
+    }
+
+    for (const w of folderDetailWrites) {
+      db.runSync(
+        `UPDATE messages SET folder_name = ?, labels_json = ?
+         WHERE id = ? AND (folder_name IS NOT ? OR labels_json IS NOT ?);`,
+        [w.folderName, w.labelsJson, w.id, w.folderName, w.labelsJson]
       )
     }
 
@@ -1762,6 +2136,16 @@ function parseAddressListJson(raw: unknown): Array<{ name?: string; email: strin
   }
 }
 
+function parseLabelsJson(raw: unknown): string[] {
+  if (!raw || raw === '[]') return []
+  try {
+    const parsed = JSON.parse(String(raw))
+    return Array.isArray(parsed) ? parsed.filter((l): l is string => typeof l === 'string' && l.length > 0) : []
+  } catch {
+    return []
+  }
+}
+
 export function loadThreadMessages(threadId: string): MobileThreadItem['messages'] {
   const db = getMobileDb()
   const msgRows = db.getAllSync<Record<string, unknown>>(
@@ -1818,6 +2202,8 @@ export function loadThreadMessages(threadId: string): MobileThreadItem['messages
       bodyHtml: r.body_html ? String(r.body_html) : undefined,
       isSelf: Boolean(r.is_self),
       folderRole: normalizeFolderRole(r.folder_role),
+      folderName: r.folder_name ? String(r.folder_name) : undefined,
+      labels: parseLabelsJson(r.labels_json),
       messageIdHeader,
       isRead: Boolean(r.is_read),
       isStarred: Boolean(r.is_starred),
@@ -1845,7 +2231,8 @@ export function getLatestExternalSenderEmail(threadId: string): string | null {
 
 function mapThreadRowToUi(
   r: Record<string, unknown>,
-  accountMap: Map<string, StoredAccount>
+  accountMap: Map<string, StoredAccount>,
+  customFoldersByThread?: Map<string, string[]>
 ): MobileThreadItem | null {
   const acc = accountMap.get(String(r.account_id))
   if (!acc) return null
@@ -1876,6 +2263,9 @@ function mapThreadRowToUi(
     hasAttachments: Boolean(r.has_attachments),
     category: String(r.category) === 'updates' ? 'updates' : 'people',
     folderRole,
+    folderName: folderRole === 'custom' && r.folder_name ? String(r.folder_name) : undefined,
+    labels: parseLabelsJson(r.labels_json),
+    customFolders: customFoldersByThread?.get(tid),
     signInCode: r.sign_in_code ? String(r.sign_in_code) : undefined,
     scamWarning: r.scam_warning ? String(r.scam_warning) : undefined,
     listUnsubscribe: r.list_unsubscribe ? String(r.list_unsubscribe) : undefined,
@@ -1885,24 +2275,81 @@ function mapThreadRowToUi(
   }
 }
 
-export function loadThreadsForUi(accounts: StoredAccount[]): MobileThreadItem[] {
+/** For each conversation, the custom folders its messages are filed in (one query, partial index). */
+function loadCustomFoldersByThread(db: SQLite.SQLiteDatabase): Map<string, string[]> {
+  const rows = db.getAllSync<{ thread_id: string; folder_name: string }>(
+    `SELECT DISTINCT thread_id, folder_name FROM messages
+     WHERE folder_role = 'custom' AND folder_name IS NOT NULL AND folder_name <> '';`
+  )
+  const map = new Map<string, string[]>()
+  for (const r of rows) {
+    const list = map.get(r.thread_id) ?? []
+    list.push(String(r.folder_name))
+    map.set(r.thread_id, list)
+  }
+  return map
+}
+
+/** LIKE pattern that finds one label inside a stored JSON array of label names. */
+function labelLikePattern(name: string): string {
+  const quoted = JSON.stringify(name).replace(/[\\%_]/g, (c) => `\\${c}`)
+  return `%${quoted}%`
+}
+
+export function loadThreadsForUi(
+  accounts: StoredAccount[],
+  opts?: { openFolder?: { accountId: string; name: string } | null }
+): MobileThreadItem[] {
   const db = getMobileDb()
   const accountMap = new Map(accounts.map((a) => [a.id, a]))
-  // Fetch up to 300 inbox threads UNION ALL up to 200 non-inbox threads so Sent/Archive/Trash never evict Inbox
+  // Up to 300 inbox threads, 200 from the other system folders and 300 filed in custom folders, each
+  // with its own limit so no folder evicts another
   const threadRows = db.getAllSync<Record<string, unknown>>(
     `SELECT * FROM (
        SELECT * FROM threads WHERE folder_role = 'inbox' ORDER BY last_message_at DESC LIMIT 300
      )
      UNION ALL
      SELECT * FROM (
-       SELECT * FROM threads WHERE folder_role != 'inbox' ORDER BY last_message_at DESC LIMIT 200
+       SELECT * FROM threads WHERE folder_role NOT IN ('inbox', 'custom') ORDER BY last_message_at DESC LIMIT 200
+     )
+     UNION ALL
+     SELECT * FROM (
+       SELECT * FROM threads WHERE folder_role = 'custom' ORDER BY last_message_at DESC LIMIT 300
      )
      ORDER BY last_message_at DESC;`
   )
 
+  // The folder being viewed is loaded in full, whatever the limits above left out (a labelled
+  // conversation keeps its own folder, and a filed one may hold newer mail elsewhere)
+  const seen = new Set(threadRows.map((r) => String(r.id)))
+  if (opts?.openFolder) {
+    const { accountId, name } = opts.openFolder
+    const folderRows = db.getAllSync<Record<string, unknown>>(
+      `SELECT * FROM threads
+       WHERE account_id = ?
+         AND (
+           (folder_role = 'custom' AND folder_name = ?)
+           OR id IN (
+             SELECT thread_id FROM messages
+             WHERE account_id = ? AND folder_role = 'custom' AND folder_name = ?
+           )
+           OR (labels_json LIKE ? ESCAPE '\\' AND folder_role NOT IN ('trash', 'junk'))
+         )
+       ORDER BY last_message_at DESC LIMIT 300;`,
+      [accountId, name, accountId, name, labelLikePattern(name)]
+    )
+    for (const r of folderRows) {
+      if (seen.has(String(r.id))) continue
+      seen.add(String(r.id))
+      threadRows.push(r)
+    }
+    threadRows.sort((a, b) => Number(b.last_message_at || 0) - Number(a.last_message_at || 0))
+  }
+
+  const customFoldersByThread = loadCustomFoldersByThread(db)
   const out: MobileThreadItem[] = []
   for (const r of threadRows) {
-    const mapped = mapThreadRowToUi(r, accountMap)
+    const mapped = mapThreadRowToUi(r, accountMap, customFoldersByThread)
     if (mapped) out.push(mapped)
   }
 
@@ -1975,7 +2422,7 @@ export function loadFolderCounts(accountId?: string | null): Record<MobileFolder
   for (const r of roleRows) {
     const role = normalizeFolderRole(r.folder_role)
     const cnt = Number(r.cnt || 0)
-    counts[role] += cnt
+    if (role !== 'custom') counts[role] += cnt
     if (role !== 'trash' && role !== 'junk') {
       counts.all += cnt
     }

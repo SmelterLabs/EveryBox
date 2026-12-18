@@ -32,6 +32,8 @@ interface SwipeableThreadRowProps {
   rowStyle: AccountRowStyle
   showAccountTint: boolean
   isSelected?: boolean
+  /** Open in the reader pane beside the list (tablet layouts) */
+  isActive?: boolean
   rightSwipeLabel?: string
   rightSwipeIcon?: 'archive' | 'inbox'
   onPress: (thread: MobileThreadItem) => void
@@ -46,6 +48,7 @@ export const SwipeableThreadRow: React.FC<SwipeableThreadRowProps> = React.memo(
   rowStyle,
   showAccountTint,
   isSelected = false,
+  isActive = false,
   rightSwipeLabel = 'Archive',
   rightSwipeIcon = 'archive',
   onPress,
@@ -245,11 +248,11 @@ export const SwipeableThreadRow: React.FC<SwipeableThreadRowProps> = React.memo(
             style={[
               styles.row,
               {
-                backgroundColor: isSelected ? theme.bgSelected : theme.bgList
+                backgroundColor: isSelected || isActive ? theme.bgSelected : theme.bgList
               }
             ]}
           >
-            {showGradient && !isSelected && (
+            {showGradient && !isSelected && !isActive && (
               <LinearGradient
                 pointerEvents="none"
                 colors={[

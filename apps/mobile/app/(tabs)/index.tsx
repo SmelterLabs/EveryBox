@@ -2,13 +2,14 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react'
 import {
   ActivityIndicator,
   Linking,
-  Modal,
   Pressable,
   RefreshControl,
   StyleSheet,
   Text,
   View
 } from 'react-native'
+import { Gesture, GestureDetector } from 'react-native-gesture-handler'
+import { runOnJS } from 'react-native-reanimated'
 import { useLocalSearchParams, useNavigationContainerRef, useRouter } from 'expo-router'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import { FlashList } from '@shopify/flash-list'
@@ -16,51 +17,47 @@ import * as Haptics from 'expo-haptics'
 import {
   AlertTriangle,
   Archive,
-  Check,
   ChevronDown,
   ChevronRight,
   FileEdit,
+  Folder as FolderIcon,
+  FolderInput,
   Inbox,
   Mail,
   MailOpen,
+  Menu,
+  PanelLeftClose,
+  PanelLeftOpen,
   Pencil,
   RefreshCw,
-  Send,
   Settings,
-  ShieldAlert,
   Star,
   Trash2,
-  X,
-  type LucideIcon
+  X
 } from 'lucide-react-native'
 import { getThemeTokens, type InboxCategory } from '@everybox/shared'
 import { useMobileStore } from '../../src/store/useMobileStore'
-import type { MobileFolderView, MobileThreadItem } from '../../src/data/demoData'
+import type { MobileThreadItem } from '../../src/data/demoData'
+import { folderLeafName, threadIsInFolder, threadMatchesView } from '../../src/data/folderLogic'
 import type { StoredDraft } from '../../src/db/mobileDatabase'
 import { FocusPillStrip } from '../../src/components/FocusPillStrip'
+import { FolderDrawer } from '../../src/components/FolderDrawer'
+import { BUILT_IN_VIEWS, FolderPane } from '../../src/components/FolderPane'
+import { MoveToFolderSheet } from '../../src/components/MoveToFolderSheet'
 import { SwipeableThreadRow } from '../../src/components/SwipeableThreadRow'
+import { ThreadReaderView } from '../../src/components/ThreadReaderView'
+import { useLayoutMode } from '../../src/components/useLayoutMode'
 
 type ListRow =
   | { type: 'header'; id: string; label: string; count: number }
   | { type: 'draft'; id: string; draft: StoredDraft }
   | { type: 'thread'; id: string; thread: MobileThreadItem }
 
-interface FolderOption {
-  id: MobileFolderView
-  label: string
-  icon: LucideIcon
-}
-
-const FOLDER_OPTIONS: FolderOption[] = [
-  { id: 'inbox', label: 'Inbox', icon: Inbox },
-  { id: 'starred', label: 'Starred', icon: Star },
-  { id: 'sent', label: 'Sent', icon: Send },
-  { id: 'drafts', label: 'Drafts', icon: FileEdit },
-  { id: 'archive', label: 'Archive', icon: Archive },
-  { id: 'trash', label: 'Trash', icon: Trash2 },
-  { id: 'junk', label: 'Junk', icon: ShieldAlert },
-  { id: 'all', label: 'All Mail', icon: Mail }
-]
+// Widths of the side-by-side panes on tablet layouts
+const FOLDER_PANE_WIDTH = 292
+const LIST_PANE_WIDTH_WIDE = 392
+// A swipe that starts within this distance of the left edge opens the folder drawer
+const DRAWER_EDGE_WIDTH = 36
 
 // The notification tap already opened, so the same tap is not opened again when this screen comes back
 let openedNotificationTap: string | undefined
@@ -87,16 +84,17 @@ export default function UnifiedInboxScreen() {
   const themeId = useMobileStore((s) => s.themeId)
   const rowStyle = useMobileStore((s) => s.rowStyle)
   const activeFolder = useMobileStore((s) => s.activeFolder)
+  const openFolder = useMobileStore((s) => s.openFolder)
+  const folders = useMobileStore((s) => s.folders)
+  const isFolderLoading = useMobileStore((s) => s.isFolderLoading)
   const focusAccountId = useMobileStore((s) => s.focusAccountId)
   const category = useMobileStore((s) => s.category)
   const unreadOnly = useMobileStore((s) => s.unreadOnly)
-  const folderCounts = useMobileStore((s) => s.folderCounts)
   const selectedThreadIds = useMobileStore((s) => s.selectedThreadIds)
   const drafts = useMobileStore((s) => s.drafts)
   const threads = useMobileStore((s) => s.threads)
   const isSyncing = useMobileStore((s) => s.isSyncing)
   const hasToast = useMobileStore((s) => Boolean(s.toast))
-  const setActiveFolder = useMobileStore((s) => s.setActiveFolder)
   const setCategory = useMobileStore((s) => s.setCategory)
   const setUnreadOnly = useMobileStore((s) => s.setUnreadOnly)
   const setFocusAccount = useMobileStore((s) => s.setFocusAccount)
@@ -111,17 +109,77 @@ export default function UnifiedInboxScreen() {
   const triggerSync = useMobileStore((s) => s.triggerSync)
 
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({})
-  const [folderPickerOpen, setFolderPickerOpen] = useState(false)
+  const [drawerOpen, setDrawerOpen] = useState(false)
+  const [folderPaneHidden, setFolderPaneHidden] = useState(false)
+  const [readerThreadId, setReaderThreadId] = useState<string | null>(null)
+  const [moveThreadIds, setMoveThreadIds] = useState<string[] | null>(null)
   const [dismissedErrorKey, setDismissedErrorKey] = useState<string | null>(null)
   const theme = getThemeTokens(themeId)
 
-  const activeFolderMeta = useMemo(
-    () => FOLDER_OPTIONS.find((f) => f.id === activeFolder) ?? FOLDER_OPTIONS[0],
+  // One APK for phone and tablet: the panes follow the window's width, so rotation and split screen re-lay out
+  const { mode: layoutMode, width: windowWidth } = useLayoutMode()
+  const hasReaderPane = layoutMode !== 'compact'
+  const hasPersistentFolderPane = layoutMode === 'wide'
+  const showFolderPane = hasPersistentFolderPane && !folderPaneHidden
+
+  const openFolderMeta = useMemo(
+    () => (openFolder ? folders.find((f) => f.id === openFolder.id) ?? null : null),
+    [folders, openFolder]
+  )
+  const activeViewMeta = useMemo(
+    () => BUILT_IN_VIEWS.find((f) => f.id === activeFolder) ?? BUILT_IN_VIEWS[0],
     [activeFolder]
   )
-  const ActiveFolderIcon = activeFolderMeta.icon
+  const activeTitle = openFolder
+    ? openFolderMeta
+      ? folderLeafName(openFolderMeta)
+      : openFolder.name
+    : activeViewMeta.label
+  const ActiveFolderIcon = openFolder ? FolderIcon : activeViewMeta.icon
   const isRestoreFolder =
-    activeFolder === 'archive' || activeFolder === 'trash' || activeFolder === 'junk'
+    !openFolder && (activeFolder === 'archive' || activeFolder === 'trash' || activeFolder === 'junk')
+  const showInboxCategories = !openFolder && activeFolder === 'inbox'
+  const showDraftsView = !openFolder && activeFolder === 'drafts'
+
+  // The drawer belongs to the narrow layouts; a wider window shows the pane itself
+  useEffect(() => {
+    if (hasPersistentFolderPane) setDrawerOpen(false)
+  }, [hasPersistentFolderPane])
+
+  // A conversation that left the list (deleted, or moved to another account) leaves the reader pane too
+  const readerThreadExists = useMemo(
+    () => readerThreadId !== null && threads.some((t) => t.id === readerThreadId),
+    [threads, readerThreadId]
+  )
+  useEffect(() => {
+    if (readerThreadId !== null && !readerThreadExists) setReaderThreadId(null)
+  }, [readerThreadId, readerThreadExists])
+
+  const toggleFolders = useCallback(() => {
+    void Haptics.selectionAsync()
+    if (hasPersistentFolderPane) setFolderPaneHidden((hidden) => !hidden)
+    else setDrawerOpen(true)
+  }, [hasPersistentFolderPane])
+
+  const openDrawerFromEdge = useCallback(() => {
+    void Haptics.selectionAsync()
+    setDrawerOpen(true)
+  }, [])
+
+  // Swipe in from the left edge to open the folder drawer. Thread rows ignore touches that start in
+  // this strip, so the two gestures never compete.
+  const edgeSwipe = useMemo(
+    () =>
+      Gesture.Pan()
+        .enabled(!hasPersistentFolderPane)
+        .hitSlop({ left: 0, width: DRAWER_EDGE_WIDTH })
+        .activeOffsetX(16)
+        .failOffsetY([-14, 14])
+        .onEnd((e) => {
+          if (e.translationX > 48 || e.velocityX > 500) runOnJS(openDrawerFromEdge)()
+        }),
+    [hasPersistentFolderPane, openDrawerFromEdge]
+  )
 
   useEffect(() => {
     if (initialized && !isDemoMode && accounts.length === 0) {
@@ -162,37 +220,21 @@ export default function UnifiedInboxScreen() {
     [threads, focusAccountId]
   )
 
-  const folderScopedThreads = useMemo(() => {
-    switch (activeFolder) {
-      case 'inbox':
-        return accountScopedThreads.filter((t) => t.folderRole === 'inbox')
-      case 'starred':
-        return accountScopedThreads.filter(
-          (t) => t.isStarred && t.folderRole !== 'trash' && t.folderRole !== 'junk'
-        )
-      case 'sent':
-        return accountScopedThreads.filter((t) => t.folderRole === 'sent')
-      case 'drafts':
-        return accountScopedThreads.filter((t) => t.folderRole === 'drafts')
-      case 'archive':
-        return accountScopedThreads.filter((t) => t.folderRole === 'archive')
-      case 'trash':
-        return accountScopedThreads.filter((t) => t.folderRole === 'trash')
-      case 'junk':
-        return accountScopedThreads.filter((t) => t.folderRole === 'junk')
-      case 'all':
-        return accountScopedThreads.filter(
-          (t) => t.folderRole !== 'trash' && t.folderRole !== 'junk'
-        )
-    }
-  }, [accountScopedThreads, activeFolder])
+  const folderScopedThreads = useMemo(
+    () =>
+      openFolder
+        ? // A custom folder belongs to one account, whichever account is in focus
+          threads.filter((t) => threadIsInFolder(t, openFolder))
+        : accountScopedThreads.filter((t) => threadMatchesView(t, activeFolder)),
+    [threads, accountScopedThreads, activeFolder, openFolder]
+  )
 
   const visibleDrafts = useMemo(() => {
-    if (activeFolder !== 'drafts') return []
+    if (!showDraftsView) return []
     return drafts.filter(
       (d) => focusAccountId === 'all' || d.accountId === focusAccountId
     )
-  }, [activeFolder, drafts, focusAccountId])
+  }, [showDraftsView, drafts, focusAccountId])
 
   const totalUnread = useMemo(
     () => folderScopedThreads.filter((t) => !t.isRead).length,
@@ -209,18 +251,18 @@ export default function UnifiedInboxScreen() {
 
   const visibleThreads = useMemo(() => {
     let list = folderScopedThreads
-    if (activeFolder === 'inbox' && category !== 'all') {
+    if (showInboxCategories && category !== 'all') {
       list = list.filter((t) => t.category === category)
     }
     if (unreadOnly) {
       list = list.filter((t) => !t.isRead)
     }
     return list
-  }, [folderScopedThreads, activeFolder, category, unreadOnly])
+  }, [folderScopedThreads, showInboxCategories, category, unreadOnly])
 
   const listData = useMemo<ListRow[]>(() => {
     const rows: ListRow[] = []
-    if (activeFolder === 'drafts' && visibleDrafts.length > 0) {
+    if (showDraftsView && visibleDrafts.length > 0) {
       rows.push({
         type: 'header',
         id: 'hdr-local-drafts',
@@ -248,7 +290,7 @@ export default function UnifiedInboxScreen() {
       }
     }
     return rows
-  }, [activeFolder, visibleDrafts, visibleThreads, collapsedGroups])
+  }, [showDraftsView, visibleDrafts, visibleThreads, collapsedGroups])
 
   const selectedSet = useMemo(() => new Set(selectedThreadIds), [selectedThreadIds])
   const selectionMode = selectedThreadIds.length > 0
@@ -270,9 +312,9 @@ export default function UnifiedInboxScreen() {
   )
   const showErrorBanner = errorAccounts.length > 0 && dismissedErrorKey !== errorBannerKey
 
-  const showAccountTint = focusAccountId === 'all'
+  const showAccountTint = focusAccountId === 'all' && !openFolder
   const hasActiveFilters =
-    focusAccountId !== 'all' || (activeFolder === 'inbox' && category !== 'all') || unreadOnly
+    (!openFolder && focusAccountId !== 'all') || (showInboxCategories && category !== 'all') || unreadOnly
 
   const categories: { id: InboxCategory; label: string; count?: number }[] = [
     { id: 'all', label: 'All' },
@@ -288,9 +330,11 @@ export default function UnifiedInboxScreen() {
         return
       }
       if (!thread.isRead) markThreadRead(thread.id, true)
-      router.push({ pathname: '/thread/[id]', params: { id: thread.id } })
+      // Beside the list on a tablet; its own screen on a phone
+      if (hasReaderPane) setReaderThreadId(thread.id)
+      else router.push({ pathname: '/thread/[id]', params: { id: thread.id } })
     },
-    [markThreadRead, router, toggleThreadSelection]
+    [markThreadRead, router, toggleThreadSelection, hasReaderPane]
   )
 
   const handleLongPressThread = useCallback(
@@ -401,6 +445,7 @@ export default function UnifiedInboxScreen() {
           rowStyle={rowStyle}
           showAccountTint={showAccountTint}
           isSelected={selectedSet.has(item.thread.id)}
+          isActive={hasReaderPane && item.thread.id === readerThreadId}
           rightSwipeLabel={isRestoreFolder ? 'Move to Inbox' : 'Archive'}
           rightSwipeIcon={isRestoreFolder ? 'inbox' : 'archive'}
           onPress={openThread}
@@ -426,7 +471,9 @@ export default function UnifiedInboxScreen() {
       trashThread,
       accountById,
       router,
-      deleteLocalDraft
+      deleteLocalDraft,
+      hasReaderPane,
+      readerThreadId
     ]
   )
 
@@ -439,16 +486,20 @@ export default function UnifiedInboxScreen() {
         <Text style={[styles.emptyTitle, { color: theme.textPrimary }]}>
           {accounts.length === 0
             ? 'No accounts connected yet'
-            : activeFolder === 'drafts'
+            : showDraftsView
               ? 'No drafts saved'
-              : 'All clear here'}
+              : openFolder && isFolderLoading
+                ? `Loading ${activeTitle}…`
+                : 'All clear here'}
         </Text>
         <Text style={[styles.emptySub, { color: theme.textMuted }]}>
           {accounts.length === 0
             ? 'Connect your first email account to get started.'
             : hasActiveFilters
               ? 'No conversations match this account and filter.'
-              : `No conversations in ${activeFolderMeta.label}. Pull down to sync.`}
+              : openFolder && isFolderLoading
+                ? 'Fetching this folder from EveryBox on your computer.'
+                : `No conversations in ${activeTitle}. Pull down to sync.`}
         </Text>
         {accounts.length === 0 ? (
           <Pressable
@@ -480,8 +531,10 @@ export default function UnifiedInboxScreen() {
     [
       ActiveFolderIcon,
       accounts.length,
-      activeFolder,
-      activeFolderMeta.label,
+      showDraftsView,
+      openFolder,
+      isFolderLoading,
+      activeTitle,
       hasActiveFilters,
       router,
       setCategory,
@@ -491,8 +544,30 @@ export default function UnifiedInboxScreen() {
     ]
   )
 
+  const listPaneWidth =
+    layoutMode === 'wide'
+      ? LIST_PANE_WIDTH_WIDE
+      : Math.round(Math.max(320, Math.min(420, windowWidth * 0.42)))
+  const FoldersIcon = hasPersistentFolderPane ? (folderPaneHidden ? PanelLeftOpen : PanelLeftClose) : Menu
+
   return (
-    <View style={[styles.container, { backgroundColor: theme.bgList }]}>
+    <View style={[styles.frame, { backgroundColor: theme.bgMain }]}>
+      {/* Left folder pane: always there on a wide screen, a slide-out drawer on a narrower one */}
+      {showFolderPane && (
+        <View style={[styles.folderPane, { width: FOLDER_PANE_WIDTH, borderRightColor: theme.borderSubtle }]}>
+          <FolderPane topInset={insets.top} />
+        </View>
+      )}
+
+      <GestureDetector gesture={edgeSwipe}>
+    <View
+      collapsable={false}
+      style={[
+        styles.container,
+        { backgroundColor: theme.bgList },
+        hasReaderPane && { flex: 0, width: listPaneWidth }
+      ]}
+    >
       {/* Top App Bar OR Multi-Select Action Bar */}
       {selectionMode ? (
         <View
@@ -518,8 +593,12 @@ export default function UnifiedInboxScreen() {
             >
               <X size={21} color={theme.textPrimary} strokeWidth={2.2} />
             </Pressable>
-            <Text style={[styles.selectionCount, { color: theme.textPrimary }]}>
-              {selectedThreadIds.length} selected
+            {/* The number alone: five actions share this bar on a phone-width list */}
+            <Text
+              accessibilityLabel={`${selectedThreadIds.length} selected`}
+              style={[styles.selectionCount, { color: theme.textPrimary }]}
+            >
+              {selectedThreadIds.length}
             </Text>
           </View>
 
@@ -541,6 +620,18 @@ export default function UnifiedInboxScreen() {
               ) : (
                 <Archive size={20} color={theme.textPrimary} strokeWidth={2} />
               )}
+            </Pressable>
+
+            <Pressable
+              onPress={() => {
+                void Haptics.selectionAsync()
+                setMoveThreadIds(selectedThreadIds)
+              }}
+              accessibilityRole="button"
+              accessibilityLabel="Move selected to a folder"
+              style={styles.iconBtn}
+            >
+              <FolderInput size={20} color={theme.textPrimary} strokeWidth={2} />
             </Pressable>
 
             <Pressable
@@ -599,28 +690,38 @@ export default function UnifiedInboxScreen() {
             }
           ]}
         >
-          <Pressable
-            onPress={() => {
-              void Haptics.selectionAsync()
-              setFolderPickerOpen(true)
-            }}
-            accessibilityRole="button"
-            accessibilityLabel={`Current folder ${activeFolderMeta.label}, tap to switch folders`}
-            style={styles.folderTrigger}
-          >
-            <View style={[styles.brandBadge, { backgroundColor: theme.accentSoft }]}>
-              <ActiveFolderIcon size={18} color={theme.accentText} strokeWidth={2.2} />
-            </View>
-            <Text style={[styles.screenTitle, { color: theme.textPrimary }]}>
-              {activeFolderMeta.label}
-            </Text>
-            <ChevronDown size={17} color={theme.textSecondary} strokeWidth={2.3} />
-            {activeFolder === 'inbox' && (
-              <Text style={[styles.unreadMeta, { color: theme.textMuted }]}>
-                {totalUnread} unread
+          <View style={styles.titleWrap}>
+            <Pressable
+              onPress={toggleFolders}
+              accessibilityRole="button"
+              accessibilityLabel={
+                hasPersistentFolderPane
+                  ? folderPaneHidden
+                    ? 'Show folders'
+                    : 'Hide folders'
+                  : 'Open folders'
+              }
+              style={styles.iconBtn}
+            >
+              <FoldersIcon size={22} color={theme.textPrimary} strokeWidth={2.1} />
+            </Pressable>
+            <Pressable
+              onPress={toggleFolders}
+              accessibilityRole="button"
+              accessibilityLabel={`${activeTitle}, tap to ${
+                hasPersistentFolderPane ? (folderPaneHidden ? 'show' : 'hide') : 'open'
+              } folders`}
+              style={styles.folderTrigger}
+            >
+              <ActiveFolderIcon size={19} color={theme.accentText} strokeWidth={2.2} />
+              <Text numberOfLines={1} style={[styles.screenTitle, { color: theme.textPrimary }]}>
+                {activeTitle}
               </Text>
-            )}
-          </Pressable>
+              {(showInboxCategories || openFolder) && totalUnread > 0 && (
+                <Text style={[styles.unreadMeta, { color: theme.textMuted }]}>{totalUnread} unread</Text>
+              )}
+            </Pressable>
+          </View>
 
           <View style={styles.topRight}>
             <Pressable
@@ -639,23 +740,25 @@ export default function UnifiedInboxScreen() {
                 <RefreshCw size={20} color={theme.textSecondary} strokeWidth={2} />
               )}
             </Pressable>
-            <Pressable
-              onPress={() => {
-                void Haptics.selectionAsync()
-                router.push('/settings')
-              }}
-              accessibilityRole="button"
-              accessibilityLabel="Accounts and Settings"
-              style={styles.iconBtn}
-            >
-              <Settings size={20} color={theme.textSecondary} strokeWidth={2} />
-            </Pressable>
+            {!showFolderPane && (
+              <Pressable
+                onPress={() => {
+                  void Haptics.selectionAsync()
+                  router.push('/settings')
+                }}
+                accessibilityRole="button"
+                accessibilityLabel="Accounts and Settings"
+                style={styles.iconBtn}
+              >
+                <Settings size={20} color={theme.textSecondary} strokeWidth={2} />
+              </Pressable>
+            )}
           </View>
         </View>
       )}
 
-      {/* Synchronized Multi-Account Focus Pill Strip */}
-      <FocusPillStrip showUnreadCounts />
+      {/* Account focus pills; the folder pane lists the accounts itself when it is showing */}
+      {!showFolderPane && <FocusPillStrip showUnreadCounts />}
 
       {/* Compact Sync Error Banner */}
       {showErrorBanner && (
@@ -694,7 +797,7 @@ export default function UnifiedInboxScreen() {
       )}
 
       {/* Category & Unread Filter Row */}
-      {activeFolder !== 'drafts' && (
+      {!showDraftsView && (
         <View
           style={[
             styles.filterRow,
@@ -702,7 +805,7 @@ export default function UnifiedInboxScreen() {
           ]}
         >
           <View style={styles.catGroup}>
-            {activeFolder === 'inbox' &&
+            {showInboxCategories &&
               categories.map((c) => {
                 const active = category === c.id
                 return (
@@ -772,9 +875,7 @@ export default function UnifiedInboxScreen() {
             </Pressable>
           </View>
 
-          <Text style={[styles.swipeHint, { color: theme.textMuted }]}>
-            {selectionMode ? 'Tap to select' : 'Swipe to triage'}
-          </Text>
+          {openFolder && isFolderLoading && <ActivityIndicator size="small" color={theme.accent} />}
         </View>
       )}
 
@@ -784,7 +885,7 @@ export default function UnifiedInboxScreen() {
         keyExtractor={(item) => item.id}
         getItemType={(item) => item.type}
         estimatedItemSize={86}
-        extraData={selectedThreadIds}
+        extraData={`${selectedThreadIds.join(',')}|${hasReaderPane ? readerThreadId : ''}`}
         contentContainerStyle={{ paddingTop: 6, paddingBottom: 108 }}
         ListEmptyComponent={renderEmpty}
         refreshControl={
@@ -820,111 +921,95 @@ export default function UnifiedInboxScreen() {
         </Pressable>
       )}
 
-      {/* Folder Switcher Bottom Sheet Modal */}
-      <Modal
-        visible={folderPickerOpen}
-        transparent
-        animationType="fade"
-        onRequestClose={() => setFolderPickerOpen(false)}
-      >
-        <Pressable
-          style={styles.modalBackdrop}
-          onPress={() => setFolderPickerOpen(false)}
-        >
-          <Pressable
-            style={[
-              styles.sheet,
-              {
-                backgroundColor: theme.bgElevated,
-                borderColor: theme.borderStrong,
-                paddingBottom: Math.max(20, insets.bottom + 12)
-              }
-            ]}
-            onPress={(e) => e.stopPropagation()}
-          >
-            <View style={styles.sheetHeader}>
-              <Text style={[styles.sheetTitle, { color: theme.textPrimary }]}>
-                Folders
-              </Text>
-              <Pressable
-                onPress={() => setFolderPickerOpen(false)}
-                accessibilityRole="button"
-                accessibilityLabel="Close folders"
-                style={styles.sheetCloseBtn}
-              >
-                <X size={20} color={theme.textSecondary} strokeWidth={2.2} />
-              </Pressable>
-            </View>
+    </View>
+      </GestureDetector>
 
-            {FOLDER_OPTIONS.map((folder) => {
-              const Icon = folder.icon
-              const active = folder.id === activeFolder
-              const count = folderCounts[folder.id] ?? 0
-              return (
-                <Pressable
-                  key={folder.id}
-                  onPress={() => {
-                    void Haptics.selectionAsync()
-                    setActiveFolder(folder.id)
-                    setFolderPickerOpen(false)
-                  }}
-                  accessibilityRole="button"
-                  accessibilityState={{ selected: active }}
-                  style={[
-                    styles.folderRow,
-                    active && { backgroundColor: theme.accentSoft }
-                  ]}
-                >
-                  <View style={styles.folderRowLeft}>
-                    <Icon
-                      size={18}
-                      color={active ? theme.accentText : theme.textSecondary}
-                      strokeWidth={active ? 2.3 : 2}
-                    />
-                    <Text
-                      style={[
-                        styles.folderRowLabel,
-                        { color: active ? theme.accentText : theme.textPrimary }
-                      ]}
-                    >
-                      {folder.label}
-                    </Text>
-                  </View>
-                  <View style={styles.folderRowRight}>
-                    {count > 0 && (
-                      <Text
-                        style={[
-                          styles.folderRowCount,
-                          { color: active ? theme.accentText : theme.textMuted }
-                        ]}
-                      >
-                        {count}
-                      </Text>
-                    )}
-                    {active && <Check size={16} color={theme.accentText} strokeWidth={2.5} />}
-                  </View>
-                </Pressable>
-              )
-            })}
-          </Pressable>
-        </Pressable>
-      </Modal>
+      {/* Reader pane beside the list on tablet layouts */}
+      {hasReaderPane && (
+        <View style={[styles.readerPane, { borderLeftColor: theme.borderSubtle, backgroundColor: theme.bgMain }]}>
+          {readerThreadId && readerThreadExists ? (
+            <ThreadReaderView
+              key={readerThreadId}
+              threadId={readerThreadId}
+              onClose={() => setReaderThreadId(null)}
+            />
+          ) : (
+            <View style={styles.readerEmpty}>
+              <View style={[styles.emptyIcon, { backgroundColor: theme.bgElevated }]}>
+                <MailOpen size={26} color={theme.textMuted} strokeWidth={1.9} />
+              </View>
+              <Text style={[styles.emptyTitle, { color: theme.textPrimary }]}>No conversation open</Text>
+              <Text style={[styles.emptySub, { color: theme.textMuted }]}>
+                Choose a conversation from the list to read it here.
+              </Text>
+            </View>
+          )}
+        </View>
+      )}
+
+      {!hasPersistentFolderPane && (
+        <FolderDrawer
+          open={drawerOpen}
+          onClose={() => setDrawerOpen(false)}
+          width={Math.min(320, Math.round(windowWidth * 0.86))}
+          themeId={themeId}
+        >
+          <FolderPane
+            topInset={insets.top}
+            bottomInset={insets.bottom}
+            onNavigate={() => setDrawerOpen(false)}
+          />
+        </FolderDrawer>
+      )}
+
+      <MoveToFolderSheet
+        visible={moveThreadIds !== null}
+        threadIds={moveThreadIds ?? []}
+        onClose={() => setMoveThreadIds(null)}
+      />
     </View>
   )
 }
 
 const styles = StyleSheet.create({
+  frame: {
+    flex: 1,
+    flexDirection: 'row'
+  },
+  folderPane: {
+    borderRightWidth: 1
+  },
+  readerPane: {
+    flex: 1,
+    minWidth: 0,
+    borderLeftWidth: 1
+  },
+  readerEmpty: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 32
+  },
   container: {
     flex: 1
+  },
+  titleWrap: {
+    flex: 1,
+    minWidth: 0,
+    flexDirection: 'row',
+    alignItems: 'center'
   },
   topBar: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    paddingHorizontal: 14,
+    paddingLeft: 4,
+    paddingRight: 8,
     paddingBottom: 6
   },
   folderTrigger: {
+    flex: 1,
+    minWidth: 0,
     flexDirection: 'row',
     alignItems: 'center',
     gap: 8,
@@ -940,14 +1025,8 @@ const styles = StyleSheet.create({
     fontWeight: '700',
     fontVariant: ['tabular-nums']
   },
-  brandBadge: {
-    width: 34,
-    height: 34,
-    borderRadius: 10,
-    alignItems: 'center',
-    justifyContent: 'center'
-  },
   screenTitle: {
+    flexShrink: 1,
     fontSize: 21,
     fontWeight: '700',
     letterSpacing: -0.3
@@ -1016,10 +1095,6 @@ const styles = StyleSheet.create({
     fontSize: 12,
     fontWeight: '600',
     fontVariant: ['tabular-nums']
-  },
-  swipeHint: {
-    fontSize: 12,
-    fontWeight: '500'
   },
   groupHdr: {
     marginHorizontal: 8,
@@ -1148,62 +1223,4 @@ const styles = StyleSheet.create({
     fontSize: 14.5,
     fontWeight: '700'
   },
-  modalBackdrop: {
-    flex: 1,
-    backgroundColor: 'rgba(0, 0, 0, 0.5)',
-    justifyContent: 'flex-end'
-  },
-  sheet: {
-    borderTopLeftRadius: 20,
-    borderTopRightRadius: 20,
-    borderTopWidth: 1,
-    paddingHorizontal: 14,
-    paddingTop: 12
-  },
-  sheetHeader: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    paddingHorizontal: 6,
-    paddingBottom: 8
-  },
-  sheetTitle: {
-    fontSize: 16,
-    fontWeight: '700'
-  },
-  sheetCloseBtn: {
-    width: 40,
-    height: 40,
-    borderRadius: 999,
-    alignItems: 'center',
-    justifyContent: 'center'
-  },
-  folderRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    paddingHorizontal: 12,
-    paddingVertical: 12,
-    borderRadius: 12,
-    marginBottom: 2
-  },
-  folderRowLeft: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 12
-  },
-  folderRowLabel: {
-    fontSize: 15,
-    fontWeight: '600'
-  },
-  folderRowRight: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8
-  },
-  folderRowCount: {
-    fontSize: 13,
-    fontWeight: '600',
-    fontVariant: ['tabular-nums']
-  }
 })
