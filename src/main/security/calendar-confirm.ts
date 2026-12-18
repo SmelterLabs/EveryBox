@@ -106,11 +106,12 @@ export function buildCancelledInviteRemovePrompt(opts: {
   if (invite.calendarMismatch) return null
 
   const title = (storedEvent?.title || invite.summary || 'Untitled meeting').trim().slice(0, 80)
+  const what = invite.removedFromMeeting ? 'meeting you were removed from' : 'cancelled meeting'
 
   if (account.provider === 'outlook-local') {
     return {
       message: `Remove "${title}" from Classic Outlook?`,
-      detail: `This removes the cancelled meeting from Classic Outlook (${account.email}). This cannot be undone.`,
+      detail: `This removes the ${what} from Classic Outlook (${account.email}). This cannot be undone.`,
       confirmLabel: 'Remove from calendar'
     }
   }
@@ -126,7 +127,7 @@ export function buildCancelledInviteRemovePrompt(opts: {
     message: `Remove "${title}" from ${provider}?`,
     detail: isCalDavSeries
       ? `This removes all ${caldavSeriesCount} occurrences of this cancelled CalDAV series from ${account.email} (${provider}) on the server. This cannot be undone.`
-      : `This removes the cancelled meeting from ${account.email} (${provider}) on the server too. This cannot be undone.`,
+      : `This removes the ${what} from ${account.email} (${provider}) on the server too. This cannot be undone.`,
     confirmLabel: 'Remove from calendar'
   }
 }

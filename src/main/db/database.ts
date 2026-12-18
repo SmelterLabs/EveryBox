@@ -52,6 +52,7 @@ import { cleanSnippet, repairMojibake } from '../../shared/html-entities'
 import { walkHtml } from '../../shared/html-text'
 import { dedupeThreadMessages, type ThreadLookup } from '../mail/threading'
 import { cleanEmailAddress } from '../../../packages/shared/src/classifier'
+import { isRemovedFromMeeting, selfAnswerOnEvent } from '../../../packages/shared/src/invite-actions'
 import { CREATE_MESSAGES_TABLE_SQL, relayoutMessagesTable } from './messages-layout'
 
 // Counts distinct messages in a thread by normalized RFC Message-ID header so
@@ -4333,6 +4334,8 @@ export class GlassmailDB {
     senderVerified = false
   ): import('../../shared/types').CalendarInvite {
     try {
+      // Already taken off the calendar from this card: nothing left to match
+      if (invite.removedFromCalendar) return invite
       const isCancellation =
         invite.method?.toUpperCase() === 'CANCEL' || invite.status === 'CANCELLED'
       const normalizedSender = (senderEmail || '').trim().toLowerCase()
@@ -4366,8 +4369,32 @@ export class GlassmailDB {
       const mismatch =
         Boolean(invite.meetingUrl && linkKey(invite.meetingUrl) !== linkKey(matched.meetingUrl)) ||
         Boolean(inviteOrganizer && calendarOrganizer && inviteOrganizer !== calendarOrganizer)
+
+      // The calendar is the live record of this user's answer and of a meeting that was called off for them
+      let status = invite.status
+      let removedFromMeeting: boolean | undefined
+      if (!isCancellation) {
+        const account = this.getAccount(accountId)
+        const selfEmail = account?.email || matched.accountEmail
+        const answer = selfAnswerOnEvent(matched, selfEmail)
+        if (answer) status = answer
+        // The calendar event's organizer must have sent it. Classic Outlook mail carries no sender-verification
+        // result (Exchange already delivered it as a meeting item), so there only the address must match.
+        const fromOrganizer =
+          Boolean(normalizedSender) &&
+          normalizedSender === calendarOrganizer &&
+          (senderVerified || account?.provider === 'outlook-local')
+        if (fromOrganizer && matched.status === 'cancelled') {
+          status = 'CANCELLED'
+        } else if (fromOrganizer && isRemovedFromMeeting(invite, matched, selfEmail)) {
+          status = 'CANCELLED'
+          removedFromMeeting = true
+        }
+      }
       return {
         ...invite,
+        status,
+        ...(removedFromMeeting ? { removedFromMeeting } : {}),
         summary: matched.title || invite.summary,
         description:
           matched.description && matched.description.length > (invite.description?.length || 0)
@@ -4414,6 +4441,27 @@ export class GlassmailDB {
       this.db
         .prepare('UPDATE messages SET calendar_invite_json = ? WHERE id = ?')
         .run(JSON.stringify(next), messageId)
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  /** The invite card's meeting was taken off the calendar: it stays shown as cancelled and removed. */
+  markMessageInviteRemoved(messageId: string): boolean {
+    const row = this.db
+      .prepare('SELECT calendar_invite_json FROM messages WHERE id = ?')
+      .get(messageId) as { calendar_invite_json?: string | null } | undefined
+    if (!row?.calendar_invite_json) return false
+    try {
+      const parsed = JSON.parse(row.calendar_invite_json) as import('../../shared/types').CalendarInvite
+      const next: import('../../shared/types').CalendarInvite = {
+        ...parsed,
+        status: 'CANCELLED',
+        removedFromCalendar: true
+      }
+      delete next.calendarEventId
+      this.db.prepare('UPDATE messages SET calendar_invite_json = ? WHERE id = ?').run(JSON.stringify(next), messageId)
       return true
     } catch {
       return false
