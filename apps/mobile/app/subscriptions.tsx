@@ -8,12 +8,14 @@ import { getThemeTokens } from '@everybox/shared'
 import { useMobileStore } from '../src/store/useMobileStore'
 import { desktopLink, useAccountScope } from '../src/store/useWorkflowStore'
 import {
+  httpsUrlOnly,
   accountInScope,
   groupLocalSubscriptions,
   phoneThreadId,
   shortWhen,
   type MobileSubscription
 } from '../src/data/workflowLogic'
+import { offerComposeAccount } from '../src/data/composeHandoff'
 import { actOnCompanionSubscription, companionDesktopAccountId, listCompanionSubscriptions } from '../src/sync/companionClient'
 import { ScreenHeader } from '../src/components/ScreenHeader'
 import { AccountBadge } from '../src/components/AccountBadge'
@@ -66,7 +68,8 @@ export default function SubscriptionsScreen(): React.JSX.Element {
               senderName: g.senderName,
               count: g.count,
               latestAt: g.latestAt,
-              unsubscribeUrl: g.unsubscribeUrl,
+              // The desktop may list a plain http link; this device only ever opens https ones
+              unsubscribeUrl: httpsUrlOnly(g.unsubscribeUrl),
               unsubscribeMailto: g.unsubscribeMailto,
               threadIds: g.threadIds.map((id) => phoneThreadId(phoneAccountId, id)),
               origin: 'desktop'
@@ -135,15 +138,11 @@ export default function SubscriptionsScreen(): React.JSX.Element {
       }
     } else if (g.unsubscribeMailto) {
       // Some lists only take an email; the message is put ready to send from the same account
+      // Sent from the account the list writes to, or the sender would not recognize the address
+      offerComposeAccount(g.accountId)
       router.push({
         pathname: '/compose',
-        params: {
-          to: g.unsubscribeMailto,
-          subject: 'Unsubscribe',
-          body: 'Please remove this address from your mailing list.',
-          // Sent from the account the list writes to, or the sender would not recognize the address
-          accountId: g.accountId
-        }
+        params: { to: g.unsubscribeMailto, subject: 'Unsubscribe', body: 'Please remove this address from your mailing list.' }
       })
     }
     if (archive) await archiveAll(g, true)

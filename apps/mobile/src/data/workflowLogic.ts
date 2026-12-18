@@ -256,6 +256,11 @@ export function parseListUnsubscribe(header: string | undefined | null): { url?:
   return out
 }
 
+/** A web address this device may open: https only. Anything else, including plain http, is dropped. */
+export function httpsUrlOnly(url: string | undefined | null): string | undefined {
+  return url && /^https:\/\/[^\s<>"]+$/i.test(url) ? url : undefined
+}
+
 export interface SubscriptionCandidate {
   id: string
   accountId: string

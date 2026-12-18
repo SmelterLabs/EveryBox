@@ -12,6 +12,7 @@ import {
   View
 } from 'react-native'
 import { useLocalSearchParams, useRouter } from 'expo-router'
+import { takeComposeAccount } from '../src/data/composeHandoff'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import * as Haptics from 'expo-haptics'
 import {
@@ -191,9 +192,9 @@ export default function ComposerScreen() {
     mode?: string
     inReplyTo?: string
     references?: string
-    /** The account to send from, when the caller knows it; ignored unless it is one of the accounts here */
-    accountId?: string
   }>()
+  // An account asked for by a screen inside the app, handed over in memory and read once
+  const [offeredAccountId] = useState(() => takeComposeAccount())
   const router = useRouter()
   const insets = useSafeAreaInsets()
 
@@ -248,7 +249,7 @@ export default function ComposerScreen() {
   const initialAccId =
     existingDraft?.accountId ||
     replyThread?.accountId ||
-    (params.accountId && accounts.some((a) => a.id === params.accountId && a.isEnabled) ? params.accountId : undefined) ||
+    (offeredAccountId && accounts.some((a) => a.id === offeredAccountId && a.isEnabled) ? offeredAccountId : undefined) ||
     (focusAccountId !== 'all' ? focusAccountId : accounts[0]?.id) ||
     'acc-work'
 

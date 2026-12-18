@@ -11,6 +11,7 @@ import {
   desktopThreadIdOf,
   dueReminders,
   groupLocalSubscriptions,
+  httpsUrlOnly,
   isSnoozed,
   parseListUnsubscribe,
   parseReminders,
@@ -27,6 +28,7 @@ import {
   workspaceScope,
   type MobileWorkspace
 } from '../apps/mobile/src/data/workflowLogic'
+import { offerComposeAccount, takeComposeAccount } from '../apps/mobile/src/data/composeHandoff'
 
 const at = (y: number, m: number, d: number, h = 0, min = 0): number => new Date(y, m - 1, d, h, min).getTime()
 
@@ -199,6 +201,28 @@ describe('subscriptions', () => {
       unsubscribeUrl: 'https://lists.example.com/u',
       unsubscribeMailto: 'off@lists.example.com'
     })
+  })
+})
+
+describe('links and account handed to other screens', () => {
+  it('keeps only https links the desktop lists', () => {
+    expect(httpsUrlOnly('https://news.example.com/u?id=1')).toBe('https://news.example.com/u?id=1')
+    expect(httpsUrlOnly('http://news.example.com/u')).toBeUndefined()
+    expect(httpsUrlOnly('javascript:alert(1)')).toBeUndefined()
+    expect(httpsUrlOnly('https://news.example.com/u "x"')).toBeUndefined()
+    expect(httpsUrlOnly(undefined)).toBeUndefined()
+  })
+
+  it('hands the composer an account once, and only for a few seconds', () => {
+    expect(takeComposeAccount(1_000)).toBeNull()
+    offerComposeAccount('acct-2', 1_000)
+    expect(takeComposeAccount(1_500)).toBe('acct-2')
+    // Read once: a composer opened later by a link gets nothing
+    expect(takeComposeAccount(1_600)).toBeNull()
+    offerComposeAccount('acct-2', 1_000)
+    expect(takeComposeAccount(20_000)).toBeNull()
+    // An expired offer is still cleared
+    expect(takeComposeAccount(1_500)).toBeNull()
   })
 })
 
