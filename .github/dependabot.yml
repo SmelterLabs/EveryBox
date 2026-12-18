@@ -22,6 +22,15 @@ updates:
       npm-security:
         applies-to: security-updates
         patterns: ["*"]
+    ignore:
+      # Expo SDK 53 pins these as a matched set; upgrade via `npx expo install --fix`
+      - dependency-name: "expo"
+      - dependency-name: "expo-*"
+      - dependency-name: "react"
+      - dependency-name: "react-dom"
+      - dependency-name: "react-native"
+      - dependency-name: "react-native-*"
+      - dependency-name: "query-string"
   - package-ecosystem: github-actions
     directory: /
     schedule:
