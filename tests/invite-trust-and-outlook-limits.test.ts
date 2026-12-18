@@ -470,6 +470,38 @@ describe.runIf(process.platform === 'win32')('Classic Outlook field limits in Wi
     delete process.env.EVERYBOX_TEST_MARK
   }, 60_000)
 
+  it('removes a request that drops the user only when the organizer sent it and it no longer lists them', async () => {
+    const fakeOutlook = (sender: string, recipients: string[]) =>
+      [
+        "$script:org = New-Object psobject -Property @{ Address = 'host@example.invalid' }",
+        "$script:org | Add-Member -MemberType ScriptMethod -Name GetExchangeUser -Value { $null }",
+        "$script:appt = New-Object psobject -Property @{ MeetingStatus = 3 }",
+        "$script:appt | Add-Member -MemberType ScriptMethod -Name GetOrganizer -Value { $script:org }",
+        "$script:appt | Add-Member -MemberType ScriptMethod -Name Delete -Value { Set-Content -LiteralPath $env:EVERYBOX_TEST_MARK -Value 'deleted' }",
+        `$script:recips = @(${recipients.map((r) => `(New-Object psobject -Property @{ Address = '${r}' })`).join(', ')})`,
+        `$script:item = New-Object psobject -Property @{ Class = 53; SenderEmailAddress = '${sender}'; Recipients = $script:recips }`,
+        '$script:item | Add-Member -MemberType ScriptMethod -Name GetAssociatedAppointment -Value { param($add) $script:appt }',
+        '$script:fakeNs = New-Object psobject',
+        '$script:fakeNs | Add-Member -MemberType ScriptMethod -Name GetItemFromID -Value { param($id) $script:item }',
+        '$outlook = New-Object psobject',
+        '$outlook | Add-Member -MemberType ScriptMethod -Name GetNamespace -Value { param($n) $script:fakeNs }'
+      ].join('\r\n')
+    const mark = join(dir, 'removed.txt')
+    process.env.EVERYBOX_TEST_MARK = mark
+
+    // Still listed, or forwarded by someone who is not the organizer: left alone
+    fake.outlook = fakeOutlook('host@example.invalid', ['me@example.invalid', 'other@example.invalid'])
+    expect((await removeOutlookCancelledMeeting('entry-1', 'me@example.invalid')).ok).toBe(false)
+    fake.outlook = fakeOutlook('teammate@example.invalid', ['other@example.invalid'])
+    expect((await removeOutlookCancelledMeeting('entry-1', 'me@example.invalid')).ok).toBe(false)
+    expect(existsSync(mark)).toBe(false)
+
+    fake.outlook = fakeOutlook('Host@Example.invalid', ['other@example.invalid'])
+    expect(await removeOutlookCancelledMeeting('entry-1', 'me@example.invalid')).toEqual({ ok: true })
+    expect(existsSync(mark)).toBe(true)
+    delete process.env.EVERYBOX_TEST_MARK
+  }, 60_000)
+
   it('answers a meeting request through Outlook, sends the response, and refuses any other email', async () => {
     const fakeOutlook = (cls: number, meetingStatus = 3) =>
       [

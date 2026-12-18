@@ -4378,10 +4378,12 @@ export class GlassmailDB {
         const selfEmail = account?.email || matched.accountEmail
         const answer = selfAnswerOnEvent(matched, selfEmail)
         if (answer) status = answer
-        // Classic Outlook decides itself which meeting a notice belongs to; elsewhere the organizer must have sent it
+        // The calendar event's organizer must have sent it. Classic Outlook mail carries no sender-verification
+        // result (Exchange already delivered it as a meeting item), so there only the address must match.
         const fromOrganizer =
-          account?.provider === 'outlook-local' ||
-          (senderVerified && Boolean(normalizedSender) && normalizedSender === calendarOrganizer)
+          Boolean(normalizedSender) &&
+          normalizedSender === calendarOrganizer &&
+          (senderVerified || account?.provider === 'outlook-local')
         if (fromOrganizer && matched.status === 'cancelled') {
           status = 'CANCELLED'
         } else if (fromOrganizer && isRemovedFromMeeting(invite, matched, selfEmail)) {

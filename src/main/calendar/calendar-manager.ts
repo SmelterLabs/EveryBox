@@ -564,11 +564,13 @@ export class CalendarManager {
         return { ok: false, error: err instanceof Error ? err.message : String(err) }
       }
       this.db.updateMessageInviteStatus(message.id, inviteStatus)
+      // Outlook takes a declined meeting off its calendar; EveryBox's copy goes too, even if the re-import fails
+      if (response === 'declined' && invite.calendarEventId) this.db.deleteCalendarEvent(invite.calendarEventId)
       if (account.caldavUrl) {
         // The answer is already sent; a calendar refresh that fails only delays the Calendar view
         await importOutlookCalendar(account.caldavUrl, account, this.db).catch(() => undefined)
       }
-      return { ok: true, eventId: invite.calendarEventId }
+      return { ok: true, eventId: response === 'declined' ? undefined : invite.calendarEventId }
     }
 
     if (invite.calendarEventId) {

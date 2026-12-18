@@ -162,6 +162,23 @@ describe('answering an invite, per account type', () => {
     expect(shown().calendarEventId).toBe('acc-1|cal|meeting')
     expect((await manager.respondToInvite('acc-1|thread-1', 'acc-1|msg-1', 'declined')).ok).toBe(true)
     expect(com.respond).toHaveBeenCalledWith('entry-1', 'declined')
+    // Declined meetings leave EveryBox's calendar too, even with no Outlook calendar re-import
+    expect(db.getCalendarEventById('acc-1|cal|meeting')).toBeNull()
+    expect(shown().status).toBe('DECLINED')
+  })
+
+  it('on Classic Outlook, only an update from the organizer can mark the user removed', () => {
+    db.upsertAccount(account())
+    db.upsertCalendarEvent(calendarEvent({ source: 'local', readOnly: true }))
+    const dropped = invite({ attendees: [{ email: 'teammate@example.invalid' }] })
+    db.upsertMessageAndThread(
+      message(dropped, { id: 'acc-1|fwd', senderVerified: false, from: { name: 'Teammate', email: 'teammate@example.invalid' } }),
+      'thread-1'
+    )
+    db.upsertMessageAndThread(message(dropped, { id: 'acc-1|org', senderVerified: false }), 'thread-1')
+    const byId = (id: string) => db.getThreadDetail('acc-1|thread-1')!.messages.find((m) => m.id === id)!.calendarInvite!
+    expect(byId('acc-1|fwd').removedFromMeeting).toBeUndefined()
+    expect(byId('acc-1|org')).toMatchObject({ removedFromMeeting: true, status: 'CANCELLED' })
   })
 
   it('reports an Outlook failure and leaves the stored answer alone', async () => {

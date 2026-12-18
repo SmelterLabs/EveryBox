@@ -1561,16 +1561,37 @@ try {
     # A request: only when Outlook shows the meeting cancelled, or the request no longer lists this user
     $appt = $item.GetAssociatedAppointment($false)
     if ($null -eq $appt) { throw 'Outlook could not find the meeting on your calendar.' }
-    $self = (From-B64 '${toB64(selfEmail.trim().toLowerCase())}')
-    $listed = $false
-    foreach ($r in $item.Recipients) {
-      $a = ''
-      try { $a = [string]$r.PropertyAccessor.GetProperty('http://schemas.microsoft.com/mapi/proptag/0x39FE001E') } catch {}
-      if (-not $a) { try { $a = [string]$r.Address } catch {} }
-      if ($a -and $a.Trim().ToLower() -eq $self) { $listed = $true; break }
+    if ([int]$appt.MeetingStatus -eq 7) {
+      $appt.Delete()
+    } else {
+      # Removed attendee: the request must come from the meeting's organizer and no longer list this user
+      $self = (From-B64 '${toB64(selfEmail.trim().toLowerCase())}')
+      if (-not $self) { throw 'Outlook still shows you invited to this meeting.' }
+      $listed = $false
+      foreach ($r in $item.Recipients) {
+        $a = ''
+        try { $a = [string]$r.PropertyAccessor.GetProperty('http://schemas.microsoft.com/mapi/proptag/0x39FE001E') } catch {}
+        if (-not $a) { try { $ex = $r.AddressEntry.GetExchangeUser(); if ($null -ne $ex) { $a = [string]$ex.PrimarySmtpAddress } } catch {} }
+        if (-not $a) { try { $a = [string]$r.Address } catch {} }
+        if ($a -and $a.Trim().ToLower() -eq $self) { $listed = $true; break }
+      }
+      $sender = ''
+      try { $sender = [string]$item.PropertyAccessor.GetProperty('http://schemas.microsoft.com/mapi/proptag/0x5D01001E') } catch {}
+      if (-not $sender) { try { $ex = $item.Sender.GetExchangeUser(); if ($null -ne $ex) { $sender = [string]$ex.PrimarySmtpAddress } } catch {} }
+      if (-not $sender) { try { $sender = [string]$item.SenderEmailAddress } catch {} }
+      $organizer = ''
+      try {
+        $oe = $appt.GetOrganizer()
+        if ($null -ne $oe) {
+          try { $organizer = [string]$oe.PropertyAccessor.GetProperty('http://schemas.microsoft.com/mapi/proptag/0x39FE001E') } catch {}
+          if (-not $organizer) { try { $ex = $oe.GetExchangeUser(); if ($null -ne $ex) { $organizer = [string]$ex.PrimarySmtpAddress } } catch {} }
+          if (-not $organizer) { try { $organizer = [string]$oe.Address } catch {} }
+        }
+      } catch {}
+      $fromOrganizer = $sender -and $organizer -and ($sender.Trim().ToLower() -eq $organizer.Trim().ToLower())
+      if ($listed -or -not $fromOrganizer) { throw 'Outlook still shows you invited to this meeting.' }
+      $appt.Delete()
     }
-    if ([int]$appt.MeetingStatus -eq 7 -or ($self -and -not $listed)) { $appt.Delete() }
-    else { throw 'Outlook still shows you invited to this meeting.' }
   } else {
     throw 'This email is not a meeting cancellation.'
   }
