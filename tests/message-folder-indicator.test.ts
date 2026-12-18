@@ -111,6 +111,23 @@ describe('getMessageFolderIndicator', () => {
     expect(getMessageFolderIndicator(msg('custom', 'Travel'), 2, view)?.label).toBe('Travel')
   })
 
+  it('still marks a trashed or spammed message that keeps the open label', () => {
+    const view: ReaderFolderView = { activeMailbox: 'inbox', activeFolderName: 'Receipts' }
+    expect(
+      getMessageFolderIndicator(msg('trash', 'Trash', { labels: ['Receipts'] }), 2, view, 'gmail')?.label
+    ).toBe('Trash')
+    expect(
+      getMessageFolderIndicator(msg('junk', 'Spam', { labels: ['Receipts'] }), 2, view, 'gmail')?.label
+    ).toBe('Spam')
+    // A trash folder opened by the server's own name is still the viewed folder
+    expect(
+      getMessageFolderIndicator(msg('trash', 'Deleted Items'), 2, {
+        activeMailbox: 'inbox',
+        activeFolderName: 'Deleted Items'
+      })
+    ).toBeNull()
+  })
+
   it('matches a system folder opened by its name', () => {
     const view: ReaderFolderView = { activeMailbox: 'inbox', activeFolderName: 'Spam' }
     expect(getMessageFolderIndicator(msg('junk', 'Junk Email'), 2, view)).toBeNull()

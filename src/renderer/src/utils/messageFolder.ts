@@ -73,9 +73,11 @@ function isInViewedFolder(
   const openFolder = view.searchActive ? '' : (view.activeFolderName || '').trim().toLowerCase()
   if (openFolder) {
     if ((message.folderName || '').trim().toLowerCase() === openFolder) return true
+    if (SYSTEM_FOLDER_NAMES[openFolder] === message.folderRole) return true
+    // A trashed or spammed message keeps its labels, but a label's list never shows it
+    if (message.folderRole === 'trash' || message.folderRole === 'junk') return false
     // A Gmail label is not a folder: the message keeps its own role and carries the label
-    if ((message.labels || []).some((l) => l.trim().toLowerCase() === openFolder)) return true
-    return SYSTEM_FOLDER_NAMES[openFolder] === message.folderRole
+    return (message.labels || []).some((l) => l.trim().toLowerCase() === openFolder)
   }
   // Search, Starred, Snoozed, Waiting and the like span folders, so the Inbox is the reference
   const viewedRole = (!view.searchActive && SINGLE_FOLDER_MAILBOXES[view.activeMailbox]) || 'inbox'
