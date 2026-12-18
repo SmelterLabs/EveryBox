@@ -1,5 +1,5 @@
 import { randomUUID } from 'crypto'
-import { readFileSync, unlinkSync } from 'fs'
+import { mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import type { GlassmailDB } from '../db/database'
@@ -942,6 +942,28 @@ export class SyncManager {
       return { ok: true }
     }
 
+    // A calendar part goes out as an attached .ics file on every kind of account (SMTP also sends it
+    // as a calendar body part). The file lives only for the length of this send.
+    let calendarTempDir: string | undefined
+    if (payload.calendarPart) {
+      calendarTempDir = mkdtempSync(join(tmpdir(), 'everybox-invite-'))
+      const icsPath = join(calendarTempDir, 'invite.ics')
+      writeFileSync(icsPath, payload.calendarPart.content, 'utf8')
+      payload = {
+        ...payload,
+        attachments: [
+          ...(payload.attachments || []),
+          {
+            id: 'calendar-part',
+            filename: payload.calendarPart.filename || 'invite.ics',
+            mimeType: 'text/calendar',
+            size: Buffer.byteLength(payload.calendarPart.content, 'utf8'),
+            localPath: icsPath
+          }
+        ]
+      }
+    }
+
     // The page names the draft to remove after sending; only a message stored in this account's Drafts is removed
     const draftRemoteId =
       payload.draftRemoteId && this.db.hasDraftMessage(account.id, payload.draftRemoteId) ? payload.draftRemoteId : undefined
@@ -996,6 +1018,14 @@ export class SyncManager {
       return { ok: true }
     } catch (err) {
       return { ok: false, error: err instanceof Error ? err.message : String(err) }
+    } finally {
+      if (calendarTempDir) {
+        try {
+          rmSync(calendarTempDir, { recursive: true, force: true })
+        } catch {
+          // Left for the startup sweep of orphaned temp folders
+        }
+      }
     }
   }
 

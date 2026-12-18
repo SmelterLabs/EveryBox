@@ -96,6 +96,9 @@ import type {
   AutopilotRule,
   CalendarRsvpResult,
   CalendarRsvpStatus,
+  ForwardInvitePayload,
+  ProposeNewTimePayload,
+  ProposeNewTimeResult,
   ComposerAttachment,
   ComposerAutosave,
   CreateCalendarEventPayload,
@@ -1727,6 +1730,13 @@ function registerIpc(): void {
     return { ok: true, filePath: dest, safeName, marked: await applyMarkOfTheWeb(dest) }
   }
 
+  // A paired phone reads attachments through the same resolver as the desktop window, and the files
+  // it sends wait in the app's own data folder so a scheduled message still has them after a restart
+  companionBridge.setFileAccess({
+    resolveAttachment: (input) => resolveAttachmentToCache(input),
+    uploadDir: join(app.getPath('userData'), 'companion-uploads')
+  })
+
   // Copies into dir under the first free name ("name", "name (1)", ...). COPYFILE_EXCL creates
   // and claims the name in one step, so a file that appears in the meantime is never overwritten.
   const copyToFreeName = async (source: string, dir: string, safeName: string): Promise<string> => {
@@ -1963,6 +1973,35 @@ function registerIpc(): void {
     async (_, threadId: string, messageId: string, response: CalendarRsvpStatus): Promise<CalendarRsvpResult> => {
       const res = await calendarManager.respondToInvite(threadId, messageId, response)
       if (res.ok) broadcastDataUpdated()
+      return res
+    }
+  )
+  ipcMain.handle(
+    'calendar:propose-new-time',
+    async (_, threadId: string, messageId: string, proposal: ProposeNewTimePayload): Promise<ProposeNewTimeResult> => {
+      if (typeof threadId !== 'string' || typeof messageId !== 'string' || typeof proposal !== 'object' || !proposal) {
+        return { ok: false, error: 'Invite not found.' }
+      }
+      const res = await calendarManager.proposeNewTime(threadId, messageId, {
+        startAt: Number(proposal.startAt),
+        endAt: Number(proposal.endAt),
+        comment: typeof proposal.comment === 'string' ? proposal.comment : undefined
+      })
+      if (res.ok) broadcastDataUpdated(['threads'])
+      return res
+    }
+  )
+  ipcMain.handle(
+    'calendar:forward-invite',
+    async (_, threadId: string, messageId: string, payload: ForwardInvitePayload) => {
+      if (typeof threadId !== 'string' || typeof messageId !== 'string' || typeof payload !== 'object' || !payload) {
+        return { ok: false, error: 'Invite not found.' }
+      }
+      const res = await calendarManager.forwardInvite(threadId, messageId, {
+        to: Array.isArray(payload.to) ? payload.to.filter((v): v is string => typeof v === 'string') : [],
+        note: typeof payload.note === 'string' ? payload.note : undefined
+      })
+      if (res.ok) broadcastDataUpdated(['threads'])
       return res
     }
   )
@@ -2389,6 +2428,12 @@ function registerIpc(): void {
   })
 
   // ---- Autopilot Rules & Logs ----
+  // A paired phone uses the same assistant and rule compiler as this window
+  companionBridge.setAssistantAccess({
+    ask: (question, accountIds, about, history) => askInboxAssistant(question, accountIds, db, secrets, about, history),
+    compileRule: (prompt) => compileNaturalLanguageRule(prompt, db, secrets),
+    ruleSaved: (ruleId) => clearProcessedRuleCache(ruleId)
+  })
   ipcMain.handle('autopilot:list-rules', () => db.listAutopilotRules())
   ipcMain.handle('autopilot:compile-rule', (_, prompt: string) => compileNaturalLanguageRule(prompt, db, secrets))
   ipcMain.handle('autopilot:preview-rule', (_, raw: unknown) => {
@@ -2723,6 +2768,7 @@ if (!gotSingleInstanceLock) {
 
   syncManager = new SyncManager(db, secrets, broadcastDataUpdated)
   calendarManager = new CalendarManager(db, secrets)
+  calendarManager.setMailSender((payload) => syncManager.sendEmail(payload))
   triageWorker = new TriageWorker(db, secrets, () => broadcastDataUpdated(['threads']))
   companionBridge = new CompanionBridge(
     db,

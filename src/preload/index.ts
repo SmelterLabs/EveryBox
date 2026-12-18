@@ -16,6 +16,9 @@ import type {
   CalendarEvent,
   CalendarRsvpResult,
   CalendarRsvpStatus,
+  ForwardInvitePayload,
+  ProposeNewTimePayload,
+  ProposeNewTimeResult,
   CalendarSyncResult,
   ComposerAttachment,
   ComposerAutosave,
@@ -306,6 +309,17 @@ const api = {
     messageId: string,
     response: CalendarRsvpStatus
   ): Promise<CalendarRsvpResult> => ipcRenderer.invoke('calendar:respond-invite', threadId, messageId, response),
+  proposeInviteNewTime: (
+    threadId: string,
+    messageId: string,
+    proposal: ProposeNewTimePayload
+  ): Promise<ProposeNewTimeResult> => ipcRenderer.invoke('calendar:propose-new-time', threadId, messageId, proposal),
+  forwardInvite: (
+    threadId: string,
+    messageId: string,
+    payload: ForwardInvitePayload
+  ): Promise<{ ok: boolean; error?: string }> =>
+    ipcRenderer.invoke('calendar:forward-invite', threadId, messageId, payload),
   addInviteToCalendar: (threadId: string, messageId: string): Promise<{ ok: boolean; id?: string; error?: string }> =>
     ipcRenderer.invoke('calendar:add-invite', threadId, messageId),
   markImplicitEventAdded: (threadId: string, eventId: string): Promise<{ ok: boolean }> =>

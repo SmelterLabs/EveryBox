@@ -4,6 +4,7 @@ import {
   listAccounts,
   listCalendarFeeds,
   pruneCalendarEvents,
+  updateCalendarEventFields,
   upsertCalendarEvents,
   upsertCalendarFeed,
   type StoredAccount,
@@ -534,6 +535,97 @@ export async function deleteRemoteOrLocalEvent(
   }
 
   deleteCalendarEventById(event.id)
+}
+
+export interface CalendarEventEdit {
+  title: string
+  startAt: number
+  endAt: number
+  allDay: boolean
+  location: string
+  description: string
+}
+
+/** The local calendar date of a moment, as YYYY-MM-DD (all-day events are whole local days). */
+function localDateString(ms: number): string {
+  const d = new Date(ms)
+  const pad = (n: number): string => String(n).padStart(2, '0')
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
+}
+
+/**
+ * Saves an edit to an event where it lives (the paired desktop, Google, Microsoft, or this device
+ * only), then to this device's copy. Throws when the service refuses, leaving the stored event as it was.
+ */
+export async function updateRemoteOrLocalEvent(
+  account: StoredAccount | undefined,
+  event: CalendarEvent,
+  edit: CalendarEventEdit
+): Promise<void> {
+  if (event.readOnly || (event.source as string) === 'ics') {
+    throw new Error('This calendar is read-only.')
+  }
+  const isLocalOnly = event.source === 'local' || event.id.startsWith('local|')
+  if (!isLocalOnly && account) {
+    if (account.provider === 'companion') {
+      const prefix = `comp|${account.id}|`
+      const desktopEventId = event.id.startsWith(prefix) ? event.id.slice(prefix.length) : event.remoteId || event.id
+      const { updateCompanionCalendarEvent } = await import('./companionClient')
+      await updateCompanionCalendarEvent(account, desktopEventId, edit)
+    } else if (account.provider === 'gmail' && event.source === 'google' && event.remoteId) {
+      const token = await getValidOAuthAccessToken('gmail', account.id)
+      const calId = encodeURIComponent(event.calendarId || 'primary')
+      const evId = encodeURIComponent(event.remoteId)
+      const resp = await fetch(`https://www.googleapis.com/calendar/v3/calendars/${calId}/events/${evId}`, {
+        method: 'PATCH',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          summary: edit.title,
+          location: edit.location,
+          description: edit.description,
+          // The unused half of each pair is cleared, so a timed event can become all-day and back
+          start: edit.allDay
+            ? { date: localDateString(edit.startAt), dateTime: null }
+            : { dateTime: new Date(edit.startAt).toISOString(), date: null },
+          end: edit.allDay
+            ? { date: localDateString(edit.endAt), dateTime: null }
+            : { dateTime: new Date(edit.endAt).toISOString(), date: null }
+        })
+      })
+      if (!resp.ok) {
+        const body = await resp.text().catch(() => '')
+        throw new Error(`Google Calendar update ${resp.status}: ${body.slice(0, 160)}`)
+      }
+    } else if (account.provider === 'microsoft' && event.source === 'microsoft' && event.remoteId) {
+      const token = await getValidOAuthAccessToken('microsoft', account.id)
+      const resp = await fetch(`https://graph.microsoft.com/v1.0/me/events/${encodeURIComponent(event.remoteId)}`, {
+        method: 'PATCH',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          subject: edit.title,
+          isAllDay: edit.allDay,
+          body: { contentType: 'Text', content: edit.description },
+          location: { displayName: edit.location },
+          // An all-day event must start and end at midnight, so its dates are sent as written
+          start: edit.allDay
+            ? { dateTime: `${localDateString(edit.startAt)}T00:00:00`, timeZone: 'UTC' }
+            : { dateTime: new Date(edit.startAt).toISOString(), timeZone: 'UTC' },
+          end: edit.allDay
+            ? { dateTime: `${localDateString(edit.endAt)}T00:00:00`, timeZone: 'UTC' }
+            : { dateTime: new Date(edit.endAt).toISOString(), timeZone: 'UTC' }
+        })
+      })
+      if (!resp.ok) {
+        const body = await resp.text().catch(() => '')
+        throw new Error(`Microsoft Calendar update ${resp.status}: ${body.slice(0, 160)}`)
+      }
+    }
+  }
+
+  updateCalendarEventFields(event.id, {
+    ...edit,
+    meetingUrl: extractMeetingUrl(`${edit.location}\n${edit.description}`)
+  })
 }
 
 export interface MobileCalendarSyncError {

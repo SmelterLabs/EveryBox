@@ -75,6 +75,11 @@ vi.mock('../apps/mobile/src/sync/companionClient', () => ({
     unchanged: true
   }))
 }))
+vi.mock('../apps/mobile/src/data/attachmentFiles', () => ({
+  discardPickedFiles: vi.fn(),
+  readFileBase64: vi.fn(async () => ''),
+  readFileChunkBase64: vi.fn(async () => '')
+}))
 vi.mock('../apps/mobile/src/sync/graphDelta', () => ({}))
 vi.mock('../apps/mobile/src/sync/gmailRest', () => ({
   applyGmailMutation: vi.fn(),

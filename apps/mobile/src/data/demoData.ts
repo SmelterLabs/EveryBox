@@ -9,8 +9,70 @@ import {
 
 export type VoiceToneKey = 'colleague' | 'executive' | 'personal'
 
-export type MobileFolderRole = 'inbox' | 'sent' | 'drafts' | 'archive' | 'trash' | 'junk'
-export type MobileFolderView = MobileFolderRole | 'starred' | 'all'
+export type MobileSystemFolderRole = 'inbox' | 'sent' | 'drafts' | 'archive' | 'trash' | 'junk'
+/** Where a message or conversation is filed: a system folder, or a folder the person made. */
+export type MobileFolderRole = MobileSystemFolderRole | 'custom'
+/** The built-in mail views; an open custom folder is tracked beside this (see the store). */
+export type MobileFolderView = MobileSystemFolderRole | 'starred' | 'all'
+
+/** A folder of one account, as listed in the folder pane and the Move-to-Folder picker. */
+export interface MobileFolder {
+  /** Unique on this device: the account id and the folder's id on its server or desktop. */
+  id: string
+  accountId: string
+  remoteId: string
+  /** Full name, parents included ("Projects/Atlas"); this is what a move names. */
+  name: string
+  path: string
+  role: MobileFolderRole
+  parentPath: string | null
+  delimiter: string
+  unreadCount: number
+  totalCount: number
+  color: string | null
+  sortOrder: number
+  isPinned: boolean
+}
+
+/** A meeting invite carried by one message, as the reader's invite card shows it. */
+export interface MobileInvite {
+  uid: string
+  summary: string
+  description: string
+  location: string
+  meetingUrl?: string
+  startIso: string
+  endIso: string
+  allDay: boolean
+  organizerEmail?: string
+  organizerName?: string
+  attendees: Array<{ name?: string; email: string; status?: string }>
+  attendeeCount: number
+  method?: string
+  status?: string
+  /** The desktop's id of the calendar entry this invite matches, when it is on the calendar. */
+  calendarEventId?: string
+  calendarMismatch: boolean
+  canRsvp: boolean
+  canRemoveCancelled: boolean
+  canProposeNewTime: boolean
+  canForward: boolean
+  /** What this person last answered from this device, shown until the next sync confirms it. */
+  myResponse?: 'accepted' | 'tentative' | 'declined'
+  /** Set once a cancelled meeting was taken off the calendar from this device. */
+  removedFromCalendar?: boolean
+}
+
+/** A meeting the desktop's AI found in a conversation's text. */
+export interface MobileImplicitEvent {
+  title: string
+  startIso: string
+  endIso?: string
+  location?: string
+  confidence: number
+  /** Set once the event was added to the calendar. */
+  addedEventId?: string
+}
 
 export interface MobileThreadItem {
   id: string
@@ -33,10 +95,17 @@ export interface MobileThreadItem {
   hasAttachments: boolean
   category: Exclude<InboxCategory, 'all'>
   folderRole: MobileFolderRole
+  /** The custom folder's name when `folderRole` is `custom`. */
+  folderName?: string
+  /** Labels on the conversation (a Gmail label files mail without changing its folder). */
+  labels?: string[]
+  /** Names of every custom folder one of this conversation's messages is filed in. */
+  customFolders?: string[]
   signInCode?: string
   scamWarning?: string
   listUnsubscribe?: string
   trackersBlocked: number
+  implicitEvent?: MobileImplicitEvent
   aiDrafts?: Record<VoiceToneKey, string>
   messages: Array<{
     id: string
@@ -54,10 +123,13 @@ export interface MobileThreadItem {
     bodyHtml?: string
     isSelf?: boolean
     folderRole?: MobileFolderRole
+    folderName?: string
+    labels?: string[]
     messageIdHeader?: string
     isRead?: boolean
     isStarred?: boolean
     listUnsubscribe?: string
+    invite?: MobileInvite
     attachment?: { filename: string; sizeLabel: string }
     attachments?: Array<{ id?: string; filename: string; sizeLabel: string; mimeType?: string }>
   }>
@@ -133,6 +205,9 @@ export const DEMO_ACCOUNTS: Account[] = [
 ]
 
 function buildDemoThreads(): MobileThreadItem[] {
+  const midnight = new Date()
+  midnight.setHours(0, 0, 0, 0)
+  const demoDayStart = midnight.getTime()
   const otpBody =
     'Enter this one-time verification code to finish signing in on your Android device: 482 917. This code expires in 10 minutes.'
   const otpCode = extractSignInCode('Your sign-in verification code', otpBody) ?? '482 917'
@@ -214,6 +289,125 @@ function buildDemoThreads(): MobileThreadItem[] {
           snippet: 'I folded in feedback from design and support…',
           body: "Hi Alex,\n\nI folded in feedback from design and support. My recommendation is to ship the importer first and move the migration window two weeks later to stay clear of the release freeze.\n\nCan you confirm section 3 before Thursday's 10:30 AM review?\n\nThanks,\nMaya",
           attachment: { filename: 'Q4-roadmap-v7.pdf', sizeLabel: '689 KB' }
+        }
+      ]
+    },
+    {
+      id: 't-invite',
+      accountId: 'acc-work',
+      accountColor: '#3B82F6',
+      accountIcon: 'briefcase',
+      accountEmail: 'alex@northwind.example.com',
+      accountName: 'Work',
+      group: 'Today',
+      subject: 'Invitation: Importer launch sync',
+      snippet: 'Maya Okafor invited you to Importer launch sync.',
+      latestFrom: { name: 'Maya Okafor', email: 'maya@northwind.example.com' },
+      initials: 'MO',
+      lastMessageAt: now - 40 * 60_000,
+      timeLabel: '9:03 AM',
+      messageCount: 1,
+      isRead: false,
+      isStarred: false,
+      isReplied: false,
+      hasAttachments: true,
+      category: 'people',
+      folderRole: 'inbox',
+      trackersBlocked: 0,
+      messages: [
+        {
+          id: 'm-invite-1',
+          fromName: 'Maya Okafor',
+          fromEmail: 'maya@northwind.example.com',
+          initials: 'MO',
+          toLabel: 'to Alex, Devon',
+          timeLabel: '9:03 AM',
+          dateLabel: 'Today',
+          snippet: 'Maya Okafor invited you to Importer launch sync.',
+          body: 'Hi both,\n\nLet\'s walk through the importer launch checklist together before the release freeze. Agenda and notes are in the shared doc.\n\nMaya',
+          attachment: { filename: 'invite.ics', sizeLabel: '2 KB' },
+          invite: {
+            uid: 'demo-importer-launch-sync',
+            summary: 'Importer launch sync',
+            description: 'Walk through the importer launch checklist before the release freeze.',
+            location: 'Video call',
+            meetingUrl: 'https://meet.example.com/importer-launch',
+            startIso: new Date(demoDayStart + day + 11 * hour).toISOString(),
+            endIso: new Date(demoDayStart + day + 11.75 * hour).toISOString(),
+            allDay: false,
+            organizerEmail: 'maya@northwind.example.com',
+            organizerName: 'Maya Okafor',
+            attendees: [
+              { name: 'Alex Rivera', email: 'alex@northwind.example.com', status: 'NEEDS-ACTION' },
+              { name: 'Devon Park', email: 'devon@foundry.example.com', status: 'ACCEPTED' }
+            ],
+            attendeeCount: 2,
+            method: 'REQUEST',
+            status: 'NEEDS-ACTION',
+            calendarMismatch: false,
+            canRsvp: true,
+            canRemoveCancelled: false,
+            canProposeNewTime: true,
+            canForward: true
+          }
+        }
+      ]
+    },
+    {
+      id: 't-invite-cancelled',
+      accountId: 'acc-studio',
+      accountColor: '#34C77B',
+      accountIcon: 'rocket',
+      accountEmail: 'alex@foundry.example.com',
+      accountName: 'Studio',
+      group: 'Today',
+      subject: 'Cancelled: Vendor pricing call',
+      snippet: 'Devon Park cancelled Vendor pricing call.',
+      latestFrom: { name: 'Devon Park', email: 'devon@foundry.example.com' },
+      initials: 'DP',
+      lastMessageAt: now - 95 * 60_000,
+      timeLabel: '8:08 AM',
+      messageCount: 1,
+      isRead: true,
+      isStarred: false,
+      isReplied: false,
+      hasAttachments: true,
+      category: 'people',
+      folderRole: 'inbox',
+      trackersBlocked: 0,
+      messages: [
+        {
+          id: 'm-invite-cancelled-1',
+          fromName: 'Devon Park',
+          fromEmail: 'devon@foundry.example.com',
+          initials: 'DP',
+          toLabel: 'to Alex',
+          timeLabel: '8:08 AM',
+          dateLabel: 'Today',
+          snippet: 'Devon Park cancelled Vendor pricing call.',
+          body: 'The vendor asked to move this to next month, so I am cancelling for now. I will send a new invite once they confirm a date.\n\nDevon',
+          attachment: { filename: 'invite.ics', sizeLabel: '1 KB' },
+          invite: {
+            uid: 'demo-vendor-pricing-call',
+            summary: 'Vendor pricing call',
+            description: '',
+            location: 'Conference room B',
+            startIso: new Date(demoDayStart + 2 * day + 10 * hour).toISOString(),
+            endIso: new Date(demoDayStart + 2 * day + 10.5 * hour).toISOString(),
+            allDay: false,
+            organizerEmail: 'devon@foundry.example.com',
+            organizerName: 'Devon Park',
+            attendees: [{ name: 'Alex Rivera', email: 'alex@foundry.example.com', status: 'ACCEPTED' }],
+            attendeeCount: 1,
+            method: 'CANCEL',
+            status: 'CANCELLED',
+            calendarEventId: 'cal-vendor-call',
+            calendarMismatch: false,
+            canRsvp: false,
+            canRemoveCancelled: true,
+            canProposeNewTime: false,
+            canForward: false
+          }
         }
       ]
     },
@@ -354,6 +548,13 @@ function buildDemoThreads(): MobileThreadItem[] {
       accountName: 'Personal',
       group: 'Yesterday',
       subject: 'Weekend dinner & airport pickup timing',
+      implicitEvent: {
+        title: 'Dinner with Jordan',
+        startIso: new Date(demoDayStart + 2 * day + 18.5 * hour).toISOString(),
+        endIso: new Date(demoDayStart + 2 * day + 20 * hour).toISOString(),
+        location: 'Thai food, on the way back from the airport',
+        confidence: 0.82
+      },
       snippet: 'Flight lands at 4:25 PM Terminal B — text me when you head over!',
       latestFrom: { name: 'Jordan Morales', email: 'jordan@family.example.org' },
       initials: 'JM',
@@ -383,6 +584,7 @@ function buildDemoThreads(): MobileThreadItem[] {
     },
     {
       id: 't-stripe',
+      listUnsubscribe: '<https://payouts.example.com/unsubscribe>',
       accountId: 'acc-studio',
       accountColor: '#34C77B',
       accountIcon: 'rocket',
@@ -413,7 +615,10 @@ function buildDemoThreads(): MobileThreadItem[] {
           timeLabel: '2:05 PM',
           dateLabel: 'Nov 25',
           snippet: 'Your transfer of $4,820.00 is scheduled to arrive in your checking account.',
-          body: "Hello Foundry Studio,\n\nYour November payout of $4,820.00 has been initiated and is expected to arrive in your checking account within 1–2 business days."
+          body: "Hello Foundry Studio,\n\nYour November payout of $4,820.00 has been initiated and is expected to arrive in your checking account within 1–2 business days.",
+          // A formatted message with a remote picture, so the picture controls can be tried in the demo
+          bodyHtml:
+            '<div style="font-family:sans-serif"><img src="https://images.example.com/payouts/header.png" width="240" height="48" alt="Payouts"><p>Hello Foundry Studio,</p><p>Your November payout of <b>$4,820.00</b> has been initiated and is expected to arrive in your checking account within 1–2 business days.</p></div>'
         }
       ]
     },
@@ -452,9 +657,144 @@ function buildDemoThreads(): MobileThreadItem[] {
           body: 'Limited-time holiday travel deals ending midnight Sunday.'
         }
       ]
+    },
+    {
+      id: 't-folder-lisbon',
+      accountId: 'acc-personal',
+      accountColor: '#E87A48',
+      accountIcon: 'home',
+      accountEmail: 'alex.rivera@example.org',
+      accountName: 'Personal',
+      group: 'Earlier',
+      subject: 'Lisbon in March — flights and the apartment',
+      snippet: 'You: Booked. Sending the confirmation over now.',
+      latestFrom: { name: 'Noor Haddad', email: 'noor@haddad.example' },
+      initials: 'NH',
+      lastMessageAt: now - 2 * day,
+      timeLabel: 'Nov 24',
+      messageCount: 3,
+      isRead: true,
+      isStarred: false,
+      isReplied: true,
+      hasAttachments: false,
+      category: 'people',
+      folderRole: 'custom',
+      folderName: 'Travel',
+      customFolders: ['Travel'],
+      trackersBlocked: 0,
+      messages: [
+        {
+          id: 'm-lis-1',
+          fromName: 'Noor Haddad',
+          fromEmail: 'noor@haddad.example',
+          initials: 'NH',
+          toLabel: 'to alex.rivera@example.org',
+          timeLabel: '9:12 AM',
+          dateLabel: 'Nov 23',
+          snippet: 'Found two flights that land before noon. Which one works for you?',
+          body: 'Found two flights that land before noon. Which one works for you?\n\nThe apartment in Alfama is still free for the whole week.',
+          folderRole: 'custom',
+          folderName: 'Travel'
+        },
+        {
+          id: 'm-lis-2',
+          fromName: 'Alex Rivera',
+          fromEmail: 'alex.rivera@example.org',
+          initials: 'AR',
+          toLabel: 'to Noor Haddad',
+          timeLabel: '10:40 AM',
+          dateLabel: 'Nov 23',
+          snippet: 'The earlier one. I can book the apartment tonight.',
+          body: 'The earlier one. I can book the apartment tonight.',
+          isSelf: true,
+          folderRole: 'sent'
+        },
+        {
+          id: 'm-lis-3',
+          fromName: 'Noor Haddad',
+          fromEmail: 'noor@haddad.example',
+          initials: 'NH',
+          toLabel: 'to alex.rivera@example.org',
+          timeLabel: '6:05 PM',
+          dateLabel: 'Nov 24',
+          snippet: 'Perfect. Forwarding the airline receipt once it arrives.',
+          body: 'Perfect. Forwarding the airline receipt once it arrives.',
+          folderRole: 'archive'
+        }
+      ]
+    },
+    {
+      id: 't-folder-receipt',
+      listUnsubscribe: '<mailto:unsubscribe@lumensupply.example>',
+      accountId: 'acc-studio',
+      accountColor: '#34C77B',
+      accountIcon: 'rocket',
+      accountEmail: 'alex@foundry.example.com',
+      accountName: 'Studio',
+      group: 'Earlier',
+      subject: 'Receipt for your studio lighting order',
+      snippet: 'Thanks for your order. Your receipt is attached below.',
+      latestFrom: { name: 'Lumen Supply', email: 'orders@lumensupply.example' },
+      initials: 'LS',
+      lastMessageAt: now - 4 * day,
+      timeLabel: 'Nov 22',
+      messageCount: 1,
+      isRead: true,
+      isStarred: false,
+      isReplied: false,
+      hasAttachments: false,
+      category: 'updates',
+      folderRole: 'custom',
+      folderName: 'Receipts',
+      customFolders: ['Receipts'],
+      trackersBlocked: 1,
+      messages: [
+        {
+          id: 'm-rcp-1',
+          fromName: 'Lumen Supply',
+          fromEmail: 'orders@lumensupply.example',
+          initials: 'LS',
+          toLabel: 'to alex@foundry.example.com',
+          timeLabel: '3:30 PM',
+          dateLabel: 'Nov 22',
+          snippet: 'Thanks for your order. Your receipt is attached below.',
+          body: 'Thanks for your order.\n\nTwo softbox kits — $318.00\nShipping — $12.00\nTotal — $330.00',
+          folderRole: 'custom',
+          folderName: 'Receipts'
+        }
+      ]
     }
   ]
 }
+
+function demoFolder(accountId: string, name: string, sortOrder: number): MobileFolder {
+  const slash = name.lastIndexOf('/')
+  return {
+    id: `${accountId}|${name}`,
+    accountId,
+    remoteId: name,
+    name,
+    path: name,
+    role: 'custom',
+    parentPath: slash >= 0 ? name.slice(0, slash) : null,
+    delimiter: '/',
+    unreadCount: 0,
+    totalCount: 0,
+    color: null,
+    sortOrder,
+    isPinned: false
+  }
+}
+
+export const DEMO_FOLDERS: MobileFolder[] = [
+  demoFolder('acc-work', 'Clients', 0),
+  demoFolder('acc-work', 'Clients/Northwind', 1),
+  demoFolder('acc-work', 'Hiring', 2),
+  demoFolder('acc-studio', 'Receipts', 0),
+  demoFolder('acc-studio', 'Suppliers', 1),
+  demoFolder('acc-personal', 'Travel', 0),
+  demoFolder('acc-personal', 'Family', 1)
+]
 
 export const DEMO_THREADS: MobileThreadItem[] = buildDemoThreads()
 
@@ -463,6 +803,31 @@ todayMidnight.setHours(0, 0, 0, 0)
 const baseDay = todayMidnight.getTime()
 
 export const DEMO_CALENDAR_EVENTS: MobileCalendarItem[] = [
+  {
+    id: 'cal-vendor-call',
+    accountId: 'acc-studio',
+    accountColor: '#34C77B',
+    accountIcon: 'rocket',
+    accountEmail: 'alex@foundry.example.com',
+    calendarId: 'studio-caldav',
+    calendarName: 'Studio',
+    remoteId: 'cd-ev-140',
+    title: 'Vendor pricing call',
+    description: '',
+    location: 'Conference room B',
+    startAt: baseDay + 2 * day + 10 * hour,
+    endAt: baseDay + 2 * day + 10.5 * hour,
+    allDay: false,
+    attendees: [{ name: 'Devon Park', email: 'devon@foundry.example.com', status: 'accepted' }],
+    status: 'confirmed',
+    source: 'caldav',
+    readOnly: false,
+    dayKey: 'sat',
+    dayLabel: 'Sat',
+    startLabel: '10:00 AM',
+    endLabel: '10:30 AM',
+    durationLabel: '30 min'
+  },
   {
     id: 'cal-allday-freeze',
     accountId: 'acc-work',
