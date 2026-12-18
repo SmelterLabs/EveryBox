@@ -49,6 +49,8 @@ import { linkToOpen } from './emailDocument'
 import { MessageFolderPill } from './MessageFolderPill'
 import { MoveToFolderSheet } from './MoveToFolderSheet'
 import { SandboxedEmailView } from './SandboxedEmailView'
+import { AttachmentChip } from './AttachmentChip'
+import { canDownloadAttachments } from '../data/attachmentFiles'
 
 const VOICE_OPTIONS: { key: VoiceToneKey; label: string }[] = [
   { key: 'colleague', label: 'Colleague' },
@@ -900,7 +902,7 @@ export function ThreadReaderView({ threadId: id, onClose, spansFolders = false }
               )}
 
               {m.bodyHtml && m.bodyHtml.trim().length > 0 ? (
-                <SandboxedEmailView html={m.bodyHtml} themeId={themeId} />
+                <SandboxedEmailView html={m.bodyHtml} themeId={themeId} senderEmail={m.fromEmail} senderName={m.fromName} />
               ) : (
                 <Text style={[styles.bodyText, { color: theme.textPrimary }]}>{m.body}</Text>
               )}
@@ -908,18 +910,26 @@ export function ThreadReaderView({ threadId: id, onClose, spansFolders = false }
               {msgAttachments.length > 0 && (
                 <View style={styles.attList}>
                   {msgAttachments.map((att, aIdx) => (
-                    <View
+                    <AttachmentChip
                       key={`${m.id}-att-${aIdx}-${att.filename}`}
-                      style={[styles.attChip, { backgroundColor: theme.bgElevated }]}
-                    >
-                      <Paperclip size={14} color={theme.accentText} />
-                      <Text numberOfLines={1} style={[styles.attName, { color: theme.textPrimary }]}>
-                        {att.filename}
-                      </Text>
-                      <Text style={[styles.attSize, { color: theme.textMuted }]}>
-                        {att.sizeLabel}
-                      </Text>
-                    </View>
+                      theme={theme}
+                      attachment={{
+                        messageId: m.id,
+                        attachmentId: 'id' in att && typeof att.id === 'string' ? att.id : undefined,
+                        index: aIdx,
+                        filename: att.filename,
+                        mimeType: 'mimeType' in att && typeof att.mimeType === 'string' ? att.mimeType : undefined,
+                        sizeLabel: att.sizeLabel
+                      }}
+                      unavailableReason={
+                        isDemoMode
+                          ? 'This is sample mail. Attachments open once you add a real account.'
+                          : canDownloadAttachments({ provider: accountProvider ?? 'imap' })
+                            ? null
+                            : 'Attachments for this account open in EveryBox on your computer.'
+                      }
+                      onNotice={(message) => showToast(message, undefined, 3600)}
+                    />
                   ))}
                 </View>
               )}

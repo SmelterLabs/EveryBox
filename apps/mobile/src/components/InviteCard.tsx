@@ -72,6 +72,7 @@ export const InviteCard: React.FC<{
   const [remoteClashes, setRemoteClashes] = useState<Clash[] | null>(null)
   const [proposeOpen, setProposeOpen] = useState(false)
   const [forwardOpen, setForwardOpen] = useState(false)
+  const [done, setDone] = useState<string | null>(null)
 
   const cancelled = isInviteCancelled(invite)
   const window = useMemo(() => inviteWindow(invite), [invite])
@@ -288,6 +289,12 @@ export const InviteCard: React.FC<{
           {error}
         </Text>
       )}
+      {done && !error && (
+        <View style={styles.metaRow} accessibilityLiveRegion="polite">
+          <Check size={14} color={theme.success} />
+          <Text style={[styles.meta, { color: theme.textSecondary }]}>{done}</Text>
+        </View>
+      )}
 
       <ProposeTimeSheet
         visible={proposeOpen}
@@ -296,6 +303,7 @@ export const InviteCard: React.FC<{
         messageId={messageId}
         invite={invite}
         onClose={() => setProposeOpen(false)}
+        onDone={setDone}
       />
       <ForwardInviteSheet
         visible={forwardOpen}
@@ -304,6 +312,7 @@ export const InviteCard: React.FC<{
         messageId={messageId}
         invite={invite}
         onClose={() => setForwardOpen(false)}
+        onDone={setDone}
       />
     </View>
   )
@@ -316,7 +325,8 @@ const ProposeTimeSheet: React.FC<{
   messageId: string
   invite: MobileInvite
   onClose: () => void
-}> = ({ visible, theme, threadId, messageId, invite, onClose }) => {
+  onDone: (message: string) => void
+}> = ({ visible, theme, threadId, messageId, invite, onClose, onDone }) => {
   const calendarEvents = useMobileStore((s) => s.calendarEvents)
   const proposeInviteNewTime = useMobileStore((s) => s.proposeInviteNewTime)
   const original = useMemo(() => inviteWindow(invite), [invite])
@@ -356,6 +366,7 @@ const ProposeTimeSheet: React.FC<{
     setSending(false)
     if (res.ok) {
       void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success)
+      onDone(`New time sent to ${invite.organizerName || invite.organizerEmail || 'the organizer'}`)
       onClose()
     } else {
       setError(res.error || 'The proposal could not be sent.')
@@ -432,7 +443,8 @@ const ForwardInviteSheet: React.FC<{
   messageId: string
   invite: MobileInvite
   onClose: () => void
-}> = ({ visible, theme, threadId, messageId, invite, onClose }) => {
+  onDone: (message: string) => void
+}> = ({ visible, theme, threadId, messageId, invite, onClose, onDone }) => {
   const forwardInvite = useMobileStore((s) => s.forwardInvite)
   const [to, setTo] = useState('')
   const [note, setNote] = useState('')
@@ -459,6 +471,7 @@ const ForwardInviteSheet: React.FC<{
     setSending(false)
     if (res.ok) {
       void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success)
+      onDone(`Invite forwarded to ${recipients.valid.length === 1 ? recipients.valid[0] : `${recipients.valid.length} people`}`)
       onClose()
     } else {
       setError(res.error || 'The invite could not be forwarded.')

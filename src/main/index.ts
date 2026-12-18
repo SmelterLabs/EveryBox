@@ -1730,6 +1730,13 @@ function registerIpc(): void {
     return { ok: true, filePath: dest, safeName, marked: await applyMarkOfTheWeb(dest) }
   }
 
+  // A paired phone reads attachments through the same resolver as the desktop window, and the files
+  // it sends wait in the app's own data folder so a scheduled message still has them after a restart
+  companionBridge.setFileAccess({
+    resolveAttachment: (input) => resolveAttachmentToCache(input),
+    uploadDir: join(app.getPath('userData'), 'companion-uploads')
+  })
+
   // Copies into dir under the first free name ("name", "name (1)", ...). COPYFILE_EXCL creates
   // and claims the name in one step, so a file that appears in the meantime is never overwritten.
   const copyToFreeName = async (source: string, dir: string, safeName: string): Promise<string> => {

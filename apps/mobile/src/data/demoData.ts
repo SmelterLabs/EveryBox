@@ -614,7 +614,10 @@ function buildDemoThreads(): MobileThreadItem[] {
           timeLabel: '2:05 PM',
           dateLabel: 'Nov 25',
           snippet: 'Your transfer of $4,820.00 is scheduled to arrive in your checking account.',
-          body: "Hello Foundry Studio,\n\nYour November payout of $4,820.00 has been initiated and is expected to arrive in your checking account within 1–2 business days."
+          body: "Hello Foundry Studio,\n\nYour November payout of $4,820.00 has been initiated and is expected to arrive in your checking account within 1–2 business days.",
+          // A formatted message with a remote picture, so the picture controls can be tried in the demo
+          bodyHtml:
+            '<div style="font-family:sans-serif"><img src="https://images.example.com/payouts/header.png" width="240" height="48" alt="Payouts"><p>Hello Foundry Studio,</p><p>Your November payout of <b>$4,820.00</b> has been initiated and is expected to arrive in your checking account within 1–2 business days.</p></div>'
         }
       ]
     },

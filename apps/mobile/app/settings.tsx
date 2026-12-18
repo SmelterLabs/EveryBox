@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react'
+import React, { useEffect, useMemo, useState } from 'react'
 import {
   ActivityIndicator,
   Alert,
@@ -49,6 +49,8 @@ import {
 } from '../src/ai/mobileAi'
 import { DEFAULT_GOOGLE_ANDROID_CLIENT_ID } from '../src/sync/oauthClients'
 import { useMobileStore } from '../src/store/useMobileStore'
+import { useExtrasStore } from '../src/store/useExtrasStore'
+import { ScheduledMessagesSheet, SnippetManagerSheet, TrustedSendersSheet } from '../src/components/SettingsSheets'
 import { AccountBadge, AccountIconGlyph } from '../src/components/AccountBadge'
 
 function getSwatchCheckColor(hex: string): string {
@@ -138,6 +140,11 @@ export default function SettingsScreen() {
   const [editingAccountId, setEditingAccountId] = useState<string | null>(null)
   const [editNameDraft, setEditNameDraft] = useState('')
   const [showAddAccount, setShowAddAccount] = useState(false)
+  const [openSheet, setOpenSheet] = useState<'snippets' | 'scheduled' | 'trusted' | null>(null)
+  const snippetCount = useExtrasStore((st) => st.snippets.length)
+  const trustedCount = useExtrasStore((st) => st.trustedImageSenders.length)
+  const ensureExtrasLoaded = useExtrasStore((st) => st.ensureLoaded)
+  useEffect(() => ensureExtrasLoaded(), [ensureExtrasLoaded])
   const [showAdvanced, setShowAdvanced] = useState(false)
   const [feedName, setFeedName] = useState('')
   const [feedUrl, setFeedUrl] = useState('')
@@ -293,6 +300,51 @@ export default function SettingsScreen() {
                 </Pressable>
               )
             })}
+          </View>
+        </View>
+
+        {/* Writing and reading: snippets, scheduled messages, picture senders */}
+        <View style={styles.section}>
+          <Text style={[styles.sectionTitle, { color: theme.textPrimary, marginBottom: 8 }]}>
+            Writing and reading
+          </Text>
+          <View style={{ gap: 8 }}>
+            {(
+              [
+                {
+                  key: 'snippets',
+                  title: 'Snippets',
+                  desc: snippetCount === 0 ? 'Reusable text for your messages' : `${snippetCount} saved`
+                },
+                {
+                  key: 'scheduled',
+                  title: 'Scheduled messages',
+                  desc: 'See or cancel messages waiting to send'
+                },
+                {
+                  key: 'trusted',
+                  title: 'Senders that load pictures',
+                  desc: trustedCount === 0 ? 'Pictures stay hidden until you ask' : `${trustedCount} trusted`
+                }
+              ] as const
+            ).map((row) => (
+              <Pressable
+                key={row.key}
+                onPress={() => {
+                  void Haptics.selectionAsync()
+                  setOpenSheet(row.key)
+                }}
+                accessibilityRole="button"
+                accessibilityLabel={`${row.title}. ${row.desc}`}
+                style={[
+                  styles.rowStyleCard,
+                  { backgroundColor: theme.bgElevated, borderColor: theme.borderSubtle, flex: 0 }
+                ]}
+              >
+                <Text style={[styles.rowStyleTitle, { color: theme.textPrimary }]}>{row.title}</Text>
+                <Text style={[styles.rowStyleDesc, { color: theme.textMuted }]}>{row.desc}</Text>
+              </Pressable>
+            ))}
           </View>
         </View>
 
@@ -1080,6 +1132,9 @@ export default function SettingsScreen() {
           </>
         )}
       </ScrollView>
+      <SnippetManagerSheet visible={openSheet === 'snippets'} theme={theme} onClose={() => setOpenSheet(null)} />
+      <ScheduledMessagesSheet visible={openSheet === 'scheduled'} theme={theme} onClose={() => setOpenSheet(null)} />
+      <TrustedSendersSheet visible={openSheet === 'trusted'} theme={theme} onClose={() => setOpenSheet(null)} />
     </View>
   )
 }

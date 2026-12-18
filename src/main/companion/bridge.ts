@@ -1,6 +1,8 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'http'
 import { networkInterfaces, hostname } from 'os'
 import { createHash, randomBytes } from 'crypto'
+import { mkdir, open, readdir, rm, stat } from 'fs/promises'
+import { join } from 'path'
 import type { GlassmailDB } from '../db/database'
 import type { SecretStore } from '../security/secrets'
 import type { SyncManager } from '../mail/sync-manager'
@@ -11,10 +13,13 @@ import type {
   CalendarRsvpStatus,
   CreateCalendarEventPayload,
   Folder,
+  ComposerAttachment,
   ImplicitCalendarEvent,
+  ParsedSearchQuery,
   SendEmailPayload,
   ThreadSummary
 } from '../../shared/types'
+import { parseNaturalLanguageSearch } from '../ai/nl-search'
 import { extractMeetingUrl, normalizeEventDescription } from '../calendar/calendar-utils'
 import { parseSendEmailPayload } from '../security/ipc-input'
 import {
@@ -42,6 +47,18 @@ const MAX_BODY_BYTES = 1_048_576 // 1 MiB
 // Requests that do not open (wrong key, replayed, garbage) allowed per source address per minute.
 // Failures never cancel the active pairing secret, so a stranger cannot stop a phone pairing.
 const MAX_FAILED_PER_MINUTE = 10
+// Files cross the bridge in pieces, because one request or reply stays under MAX_BODY_BYTES once sealed
+export const COMPANION_FILE_CHUNK_BYTES = 256 * 1024
+export const COMPANION_FILE_MAX_BYTES = 25 * 1024 * 1024
+const UPLOADS_PER_MESSAGE_MAX = 10
+// A file a phone started sending but never used is removed after this long
+const UPLOAD_STALE_MS = 2 * 86_400_000
+const SEARCH_RESULT_LIMIT = 60
+const SNIPPET_TITLE_MAX = 120
+const SNIPPET_SHORTCUT_MAX = 40
+const SNIPPET_BODY_MAX = 20_000
+const SNIPPETS_MAX = 200
+const TRUSTED_SENDERS_MAX = 500
 const SYNC_DEFAULT_LIMIT = 120
 const SYNC_MAX_LIMIT = 250
 const SYNC_INBOX_ID_LIMIT = 500
@@ -425,6 +442,69 @@ function listReachableUrls(port: number): string[] {
   return listReachableAddresses(port).map((a) => a.url)
 }
 
+/** What the desktop app lends the bridge so a phone can read and send files. */
+export interface CompanionFileAccess {
+  /** Brings a received attachment onto this computer and says where it is. */
+  resolveAttachment(input: {
+    accountId: string
+    filename: string
+    mimeType?: string
+    remoteMessageId?: string
+    remoteAttachmentId?: string
+    folderRole?: Folder['role']
+    folderName?: string
+  }): Promise<{ ok: true; filePath: string; safeName: string } | { ok: false; error: string }>
+  /** Folder that keeps the files a phone is sending until their message has gone. */
+  uploadDir: string
+}
+
+// An upload id is made by the phone; it becomes a file name here, so only plain characters pass
+function cleanUploadId(value: unknown): string {
+  return typeof value === 'string' && /^[A-Za-z0-9_-]{8,64}$/.test(value) ? value : ''
+}
+
+function cleanUploadFilename(value: unknown): string {
+  const raw = typeof value === 'string' ? value : ''
+  const name = raw
+    .replace(/[\\/:*?"<>|\0-\x1f]/g, '_')
+    .replace(/^\.+/, '')
+    .trim()
+    .slice(0, 180)
+  return name || 'attachment'
+}
+
+/** One sender a person trusts to load pictures from: an address, or a whole domain. */
+export function cleanTrustedSender(value: unknown): string {
+  const v = typeof value === 'string' ? value.trim().toLowerCase() : ''
+  if (v.length > 254) return ''
+  if (/^[^\s@<>,;"']+@[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(v)) return v
+  if (/^[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(v)) return v
+  return ''
+}
+
+function searchDate(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : undefined
+}
+
+/** The filters a phone's search chips send, laid over what was typed in the search box. */
+export function applySearchFilters(parsed: ParsedSearchQuery, raw: unknown): ParsedSearchQuery {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return parsed
+  const f = raw as Record<string, unknown>
+  const next: ParsedSearchQuery = { ...parsed, pills: [...parsed.pills] }
+  const textOf = (v: unknown, max: number): string => (typeof v === 'string' ? v.trim().slice(0, max) : '')
+  const from = textOf(f.from, 254)
+  if (from) next.from = from
+  const folder = textOf(f.folder, 120)
+  if (folder) next.folder = folder
+  if (f.hasAttachment === true) next.hasAttachment = true
+  if (f.isUnread === true) next.isUnread = true
+  const after = searchDate(f.after)
+  if (after !== undefined) next.afterDate = after
+  const before = searchDate(f.before)
+  if (before !== undefined) next.beforeDate = before
+  return next
+}
+
 export class CompanionBridge {
   private server: Server | null = null
   private port = COMPANION_DEFAULT_PORT
@@ -446,6 +526,7 @@ export class CompanionBridge {
   private lastSeenDirty = false
   private inFlightMutationIds = new Set<string>()
   private crossAccountMoves = new Map<string, Promise<CrossAccountMoveResult>>()
+  private fileAccess: CompanionFileAccess | null = null
 
   constructor(
     private db: GlassmailDB,
@@ -456,6 +537,72 @@ export class CompanionBridge {
   ) {
     this.loadSeenNonces()
     this.loadDeviceLastSeen()
+  }
+
+  /** Lets paired phones read received attachments and send files of their own. */
+  setFileAccess(access: CompanionFileAccess): void {
+    this.fileAccess = access
+  }
+
+  private uploadPath(uploadId: string): string | null {
+    // The id passed cleanUploadId, so it has no separators and stays inside the upload folder
+    return this.fileAccess ? join(this.fileAccess.uploadDir, uploadId) : null
+  }
+
+  /** Removes files a phone began sending and then abandoned; files of a message still waiting stay. */
+  private async sweepStaleUploads(): Promise<void> {
+    if (!this.fileAccess) return
+    const dir = this.fileAccess.uploadDir
+    const waiting = new Set<string>()
+    for (const item of this.db.listScheduledEmails()) {
+      for (const att of item.attachments || []) if (att.localPath) waiting.add(att.localPath)
+    }
+    const names = await readdir(dir).catch(() => [] as string[])
+    for (const name of names) {
+      if (!cleanUploadId(name)) continue
+      const filePath = join(dir, name)
+      if (waiting.has(filePath)) continue
+      const info = await stat(filePath).catch(() => null)
+      if (info && Date.now() - info.mtimeMs > UPLOAD_STALE_MS) await rm(filePath, { force: true }).catch(() => {})
+    }
+  }
+
+  /** The uploaded files a message names, as attachments the mail sender can read. */
+  private async uploadedAttachments(
+    raw: unknown
+  ): Promise<{ ok: true; attachments: ComposerAttachment[] } | { ok: false; error: string }> {
+    if (raw === undefined || raw === null) return { ok: true, attachments: [] }
+    if (!Array.isArray(raw)) return { ok: false, error: 'Attachments must be a list.' }
+    if (raw.length === 0) return { ok: true, attachments: [] }
+    if (raw.length > UPLOADS_PER_MESSAGE_MAX) {
+      return { ok: false, error: `A message can carry up to ${UPLOADS_PER_MESSAGE_MAX} files.` }
+    }
+    const attachments: ComposerAttachment[] = []
+    let total = 0
+    for (const item of raw) {
+      const entry = item && typeof item === 'object' ? (item as Record<string, unknown>) : {}
+      const uploadId = cleanUploadId(entry.uploadId)
+      const filePath = uploadId ? this.uploadPath(uploadId) : null
+      const info = filePath ? await stat(filePath).catch(() => null) : null
+      if (!uploadId || !filePath || !info || !info.isFile()) {
+        return { ok: false, error: 'An attached file did not finish uploading. Attach it again.' }
+      }
+      total += info.size
+      if (total > COMPANION_FILE_MAX_BYTES) {
+        return { ok: false, error: 'The attached files are larger than 25 MB in total.' }
+      }
+      attachments.push({
+        id: `upload-${uploadId}`,
+        filename: cleanUploadFilename(entry.filename),
+        mimeType:
+          typeof entry.mimeType === 'string' && /^[\w.+-]+\/[\w.+-]+$/.test(entry.mimeType)
+            ? entry.mimeType
+            : 'application/octet-stream',
+        size: info.size,
+        localPath: filePath
+      })
+    }
+    return { ok: true, attachments }
   }
 
   private loadDeviceLastSeen(): void {
@@ -1978,11 +2125,272 @@ export class CompanionBridge {
       return { status: 200, body: { ok: true, durable: true } }
     }
 
+    if (path === '/attachment/fetch') {
+      if (!this.fileAccess) {
+        return { status: 503, body: { ok: false, error: 'Attachments are not available on this computer yet.' } }
+      }
+      const threadId = typeof body.threadId === 'string' ? body.threadId.trim() : ''
+      const messageId = typeof body.messageId === 'string' ? body.messageId.trim() : ''
+      const attachmentId = typeof body.attachmentId === 'string' ? body.attachmentId.trim() : ''
+      const offset = Number.isSafeInteger(body.offset) && (body.offset as number) >= 0 ? (body.offset as number) : 0
+      const message =
+        threadId && messageId
+          ? this.db.getThreadDetail(threadId)?.messages.find((m) => m.id === messageId)
+          : undefined
+      const attachment = message?.attachments?.find((a) => a.id === attachmentId)
+      if (!message || !attachment || !this.isSharedAccount(message.accountId)) {
+        return { status: 404, body: { ok: false, error: 'Attachment not found' } }
+      }
+      if ((attachment.size || 0) > COMPANION_FILE_MAX_BYTES) {
+        return { status: 413, body: { ok: false, error: 'This file is larger than 25 MB. Open it on your computer.' } }
+      }
+      const resolved = await this.fileAccess.resolveAttachment({
+        accountId: message.accountId,
+        filename: attachment.filename,
+        mimeType: attachment.mimeType,
+        remoteMessageId: message.remoteId,
+        remoteAttachmentId: attachment.remoteAttachmentId,
+        folderRole: message.folderRole,
+        folderName: message.folderName
+      })
+      if (!resolved.ok) return { status: 502, body: { ok: false, error: resolved.error } }
+      const handle = await open(resolved.filePath, 'r')
+      try {
+        const size = (await handle.stat()).size
+        if (size > COMPANION_FILE_MAX_BYTES) {
+          return { status: 413, body: { ok: false, error: 'This file is larger than 25 MB. Open it on your computer.' } }
+        }
+        if (offset > size) return { status: 400, body: { ok: false, error: 'Offset is past the end of the file' } }
+        const length = Math.min(COMPANION_FILE_CHUNK_BYTES, size - offset)
+        const chunk = Buffer.alloc(length)
+        if (length > 0) await handle.read(chunk, 0, length, offset)
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            filename: resolved.safeName,
+            mimeType: attachment.mimeType || 'application/octet-stream',
+            size,
+            offset,
+            data: chunk.toString('base64'),
+            done: offset + length >= size
+          }
+        }
+      } finally {
+        await handle.close()
+      }
+    }
+
+    if (path === '/attachment/upload') {
+      if (!this.fileAccess) {
+        return { status: 503, body: { ok: false, error: 'Attachments are not available on this computer yet.' } }
+      }
+      const uploadId = cleanUploadId(body.uploadId)
+      const filePath = uploadId ? this.uploadPath(uploadId) : null
+      if (!uploadId || !filePath) return { status: 400, body: { ok: false, error: 'Invalid upload' } }
+      if (body.discard === true) {
+        await rm(filePath, { force: true })
+        return { status: 200, body: { ok: true, discarded: true } }
+      }
+      const offset = Number.isSafeInteger(body.offset) && (body.offset as number) >= 0 ? (body.offset as number) : -1
+      const data = typeof body.data === 'string' && /^[A-Za-z0-9+/]*={0,2}$/.test(body.data) ? body.data : null
+      if (offset < 0 || data === null) return { status: 400, body: { ok: false, error: 'Invalid upload' } }
+      const chunk = Buffer.from(data, 'base64')
+      if (chunk.length > COMPANION_FILE_CHUNK_BYTES * 2 || offset + chunk.length > COMPANION_FILE_MAX_BYTES) {
+        return { status: 413, body: { ok: false, error: 'Files larger than 25 MB cannot be sent from the phone.' } }
+      }
+      await mkdir(this.fileAccess.uploadDir, { recursive: true })
+      if (offset === 0) void this.sweepStaleUploads()
+      const current = offset === 0 ? 0 : await stat(filePath).then((i) => i.size, () => -1)
+      // Pieces arrive in order; a piece that does not continue the file means the phone must start over
+      if (current !== offset) {
+        return { status: 409, body: { ok: false, error: 'Upload out of order', received: Math.max(0, current) } }
+      }
+      const handle = await open(filePath, offset === 0 ? 'w' : 'a')
+      try {
+        await handle.write(chunk)
+      } finally {
+        await handle.close()
+      }
+      return { status: 200, body: { ok: true, received: offset + chunk.length } }
+    }
+
+    if (path === '/contacts/search') {
+      const query = typeof body.query === 'string' ? body.query.slice(0, 120) : ''
+      const limit = Math.min(12, Math.max(1, Number(body.limit) || 8))
+      const contacts = this.db.searchContacts(query, limit).map((c) => ({
+        email: c.email,
+        name: c.name || '',
+        sentCount: c.sentCount,
+        lastContactedAt: c.lastContactedAt
+      }))
+      return { status: 200, body: { ok: true, contacts } }
+    }
+
+    if (path === '/scheduled/list') {
+      const shared = this.sharedAccountIds()
+      const items = shared.length
+        ? this.db.listScheduledEmails(shared).map((s) => ({
+            id: s.id,
+            accountId: s.accountId,
+            to: s.to,
+            cc: s.cc,
+            bcc: s.bcc,
+            subject: s.subject,
+            preview: (s.bodyText || '').replace(/\s+/g, ' ').trim().slice(0, 160),
+            sendAt: s.sendAt,
+            status: s.status,
+            error: s.error || undefined,
+            attachmentCount: (s.attachments || []).length
+          }))
+        : []
+      return { status: 200, body: { ok: true, scheduled: items } }
+    }
+
+    if (path === '/scheduled/cancel') {
+      const id = typeof body.id === 'string' ? body.id.trim() : ''
+      const item = id ? this.db.getScheduledEmail(id) : null
+      if (!item || !this.isSharedAccount(item.accountId)) {
+        return { status: 404, body: { ok: false, error: 'Scheduled message not found' } }
+      }
+      if (item.status !== 'pending' && item.status !== 'failed') {
+        return { status: 409, body: { ok: false, error: 'This message has already been sent or cancelled.' } }
+      }
+      this.db.updateScheduledStatus(id, 'cancelled')
+      this.db.clearDraftAttachmentPaths(`scheduled:${id}`)
+      // Files that came from a phone were kept only for this message
+      const uploadDir = this.fileAccess?.uploadDir
+      for (const att of item.attachments || []) {
+        if (uploadDir && att.localPath && att.id.startsWith('upload-') && att.localPath.startsWith(uploadDir)) {
+          await rm(att.localPath, { force: true }).catch(() => {})
+        }
+      }
+      this.broadcastDataUpdated()
+      return { status: 200, body: { ok: true } }
+    }
+
+    if (path === '/snippets/list') {
+      return { status: 200, body: { ok: true, snippets: this.db.listSnippets() } }
+    }
+
+    if (path === '/snippets/save') {
+      const raw = body.snippet && typeof body.snippet === 'object' ? (body.snippet as Record<string, unknown>) : {}
+      const id = typeof raw.id === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(raw.id) ? raw.id : ''
+      const title = typeof raw.title === 'string' ? raw.title.trim() : ''
+      const snippetBody = typeof raw.body === 'string' ? raw.body : ''
+      const shortcut = typeof raw.shortcut === 'string' ? raw.shortcut.trim() : ''
+      if (!id || !title || !snippetBody.trim()) {
+        return { status: 400, body: { ok: false, error: 'A snippet needs a name and some text.' } }
+      }
+      if (title.length > SNIPPET_TITLE_MAX || shortcut.length > SNIPPET_SHORTCUT_MAX || snippetBody.length > SNIPPET_BODY_MAX) {
+        return { status: 400, body: { ok: false, error: 'That snippet is too long.' } }
+      }
+      const existing = this.db.listSnippets()
+      if (!existing.some((s) => s.id === id) && existing.length >= SNIPPETS_MAX) {
+        return { status: 400, body: { ok: false, error: `You can keep up to ${SNIPPETS_MAX} snippets.` } }
+      }
+      this.db.upsertSnippet({ id, title, shortcut, body: snippetBody })
+      this.broadcastDataUpdated()
+      return { status: 200, body: { ok: true, snippets: this.db.listSnippets() } }
+    }
+
+    if (path === '/snippets/delete') {
+      const id = typeof body.id === 'string' ? body.id.trim() : ''
+      if (!id) return { status: 400, body: { ok: false, error: 'Missing snippet' } }
+      this.db.deleteSnippet(id)
+      this.broadcastDataUpdated()
+      return { status: 200, body: { ok: true, snippets: this.db.listSnippets() } }
+    }
+
+    if (path === '/search') {
+      const query = typeof body.query === 'string' ? body.query.slice(0, 300) : ''
+      const shared = this.sharedAccountIds()
+      const asked = Array.isArray(body.accountIds)
+        ? body.accountIds.filter((id): id is string => typeof id === 'string' && shared.includes(id))
+        : []
+      const accountIds = asked.length > 0 ? asked : shared
+      if (accountIds.length === 0) return { status: 200, body: { ok: true, threadIds: [], threads: [], truncated: false } }
+      const parsed = applySearchFilters(parseNaturalLanguageSearch(query), body.filters)
+      const hasFilter = Boolean(
+        parsed.textQuery.trim() ||
+          parsed.from ||
+          parsed.to ||
+          parsed.folder ||
+          parsed.hasAttachment ||
+          parsed.attachmentType ||
+          parsed.afterDate ||
+          parsed.beforeDate ||
+          parsed.isUnread
+      )
+      if (!hasFilter) return { status: 200, body: { ok: true, threadIds: [], threads: [], truncated: false } }
+      const includeTrashAndJunk = body.includeTrashAndJunk === true
+      // Mail in a folder hidden on the desktop stays there, as it does for /sync
+      const hidden = new Set(
+        typeof this.db.listFolders === 'function'
+          ? this.db
+              .listFolders(accountIds)
+              .filter((f) => f.isHidden)
+              .map((f) => `${f.accountId}\n${f.name.toLowerCase()}`)
+          : []
+      )
+      const found = this.db
+        .searchThreads(parsed, accountIds, includeTrashAndJunk)
+        .filter((t) => !hidden.has(`${t.accountId}\n${(t.folderName || '').toLowerCase()}`))
+      const page = found.slice(0, SEARCH_RESULT_LIMIT)
+      const { knownIds, knownHashes } = parseKnownMessages(body)
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          threadIds: page.map((t) => t.id),
+          truncated: found.length > page.length,
+          threads: await this.hydrateThreads(page, knownIds, knownHashes)
+        }
+      }
+    }
+
+    if (path === '/image-trust/list' || path === '/image-trust/add' || path === '/image-trust/remove') {
+      const settings = this.db.getSettings()
+      const current = (settings.privacy?.trustedImageSenders || []).map((s) => s.toLowerCase())
+      if (path === '/image-trust/list') {
+        return {
+          status: 200,
+          body: { ok: true, senders: current, blockRemoteImages: settings.privacy?.blockRemoteImages !== false }
+        }
+      }
+      const sender = cleanTrustedSender(body.sender)
+      if (!sender) return { status: 400, body: { ok: false, error: 'That is not an email address or a domain.' } }
+      let next = current
+      if (path === '/image-trust/add') {
+        if (!current.includes(sender)) {
+          if (current.length >= TRUSTED_SENDERS_MAX) {
+            return { status: 400, body: { ok: false, error: 'The trusted sender list is full.' } }
+          }
+          next = [...current, sender]
+        }
+      } else {
+        next = current.filter((s) => s !== sender)
+      }
+      if (next !== current) {
+        this.db.saveSettings({ ...settings, privacy: { ...settings.privacy, trustedImageSenders: next } })
+        this.broadcastDataUpdated()
+      }
+      return { status: 200, body: { ok: true, senders: next } }
+    }
+
     if (path === '/send') {
       // Checked like a message from the desktop window: every field must be plain text
-      const sent = parseSendEmailPayload(body)
+      // The phone names its files by upload id; a path on this computer is never taken from it
+      const sent = parseSendEmailPayload({ ...body, attachments: undefined })
       if (sent.to.length === 0 || !this.isSharedAccount(sent.accountId)) {
         return { status: 400, body: { ok: false, error: 'Missing recipients or unknown account' } }
+      }
+      const uploads = await this.uploadedAttachments(body.attachments)
+      if (!uploads.ok) return { status: 400, body: { ok: false, error: uploads.error } }
+      const scheduleAt =
+        typeof sent.scheduleAt === 'number' && sent.scheduleAt > Date.now() + 10_000 ? sent.scheduleAt : undefined
+      if (scheduleAt && scheduleAt > Date.now() + 366 * 86_400_000) {
+        return { status: 400, body: { ok: false, error: 'Pick a send time within the next year.' } }
       }
       if (body.inReplyTo !== undefined && body.inReplyTo !== null && typeof body.inReplyTo !== 'string') {
         throw new TypeError('inReplyTo must be text.')
@@ -2012,9 +2420,17 @@ export class CompanionBridge {
         ...(replyToMessageId ? { replyToMessageId } : {}),
         ...(inReplyTo ? { inReplyTo } : {}),
         ...(references ? { references } : {}),
-        ...(threadId ? { threadId } : {})
+        ...(threadId ? { threadId } : {}),
+        ...(uploads.attachments.length > 0 ? { attachments: uploads.attachments } : {}),
+        ...(scheduleAt ? { scheduleAt } : {})
       }
       const result = await this.syncManager.sendEmail(payload)
+      // A file sent now is finished with; one that waits for a scheduled time stays until then
+      if (result.ok && !result.scheduledId) {
+        for (const att of uploads.attachments) {
+          if (att.localPath) await rm(att.localPath, { force: true }).catch(() => {})
+        }
+      }
       this.broadcastDataUpdated()
       return { status: result.ok ? 200 : 500, body: { ...result } }
     }

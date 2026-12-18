@@ -1,3 +1,5 @@
+import { discardPickedFiles, readFileBase64, readFileChunkBase64 } from '../data/attachmentFiles'
+import type { OutgoingAttachment } from '../data/composeLogic'
 import {
   classifyCategory,
   cleanSnippet,
@@ -43,7 +45,10 @@ import {
   applyCompanionMutation,
   fetchCompanionFolderThreads,
   moveCompanionThreads,
-  sendCompanionMessage,
+  sendCompanionMessageWithExtras,
+  uploadCompanionAttachmentChunk,
+  COMPANION_FILE_CHUNK_BYTES,
+  searchCompanionMail,
   syncCompanionAccount
 } from './companionClient'
 import {
@@ -185,6 +190,13 @@ async function drainOfflineQueue(account: StoredAccount): Promise<{ flushed: num
           references?: string
           threadId?: string
           gmailThreadId?: string
+          attachments?: OutgoingAttachment[]
+          /** A send time the desktop keeps; set only for accounts that send through it */
+          scheduleAt?: number
+        }
+        const files = Array.isArray(payload.attachments) ? payload.attachments : []
+        if (files.length > 0 && account.provider !== 'companion' && account.provider !== 'gmail') {
+          throw new Error('This account cannot send attachments from this device yet.')
         }
         const rawThreadId = payload.gmailThreadId || payload.threadId || ''
         const sep = rawThreadId.indexOf('::')
@@ -200,7 +212,10 @@ async function drainOfflineQueue(account: StoredAccount): Promise<{ flushed: num
             bodyText: payload.bodyText,
             inReplyTo: payload.inReplyTo,
             references: payload.references,
-            threadId: remoteThreadId
+            threadId: remoteThreadId,
+            attachments: await Promise.all(
+              files.map(async (f) => ({ filename: f.name, mimeType: f.mimeType, base64: await readFileBase64(f.uri) }))
+            )
           })
         } else if (account.provider === 'microsoft') {
           await sendMicrosoftMessage(account.id, {
@@ -216,10 +231,21 @@ async function drainOfflineQueue(account: StoredAccount): Promise<{ flushed: num
           if (!account.imapHost || !account.username) {
             throw new Error('Companion desktop connection is not configured.')
           }
-          await sendCompanionMessage({
-            mobileAccountId: account.id,
-            baseUrl: account.imapHost,
-            desktopAccountId: account.username,
+          // Each file goes up in pieces under an id tied to this queued message, so a retry starts the
+          // same upload again from the beginning instead of leaving a second copy on the desktop
+          const uploads: Array<{ uploadId: string; filename: string; mimeType: string }> = []
+          for (let i = 0; i < files.length; i++) {
+            const uploadId = `${item.id.replace(/[^A-Za-z0-9_-]/g, '')}-${i}`.slice(-64)
+            let offset = 0
+            do {
+              const piece = await readFileChunkBase64(files[i].uri, offset, COMPANION_FILE_CHUNK_BYTES)
+              const received = await uploadCompanionAttachmentChunk(account, uploadId, offset, piece)
+              if (received <= offset && files[i].size > 0) throw new Error('The desktop did not accept the attachment.')
+              offset = received
+            } while (offset < files[i].size)
+            uploads.push({ uploadId, filename: files[i].name, mimeType: files[i].mimeType })
+          }
+          await sendCompanionMessageWithExtras(account, {
             to: payload.to,
             cc: payload.cc,
             bcc: payload.bcc,
@@ -227,7 +253,9 @@ async function drainOfflineQueue(account: StoredAccount): Promise<{ flushed: num
             bodyText: payload.bodyText,
             inReplyTo: payload.inReplyTo,
             references: payload.references,
-            threadId: remoteThreadId
+            threadId: remoteThreadId,
+            attachments: uploads,
+            scheduleAt: payload.scheduleAt
           })
         } else {
           await sendImapMessage(buildNativeConfig(account), {
@@ -243,6 +271,7 @@ async function drainOfflineQueue(account: StoredAccount): Promise<{ flushed: num
           })
         }
         markQueueItemComplete(item.id)
+        discardPickedFiles(files)
         flushed += 1
       } else if (item.action === 'move') {
         const payload = JSON.parse(item.payloadJson) as {
@@ -626,6 +655,42 @@ export function syncFolderContents(accountId: string, folder: MobileFolder): Pro
   })
   syncing.set(accountId, { settled, askedAt: Date.now() })
   return run
+}
+
+/**
+ * Searches the mail the desktop holds for every account that syncs through it, stores what it finds
+ * so the conversations open like any other, and returns their ids. Accounts that fail are skipped:
+ * the search on this device still answers.
+ */
+export async function searchDesktopMail(
+  query: string,
+  filters: Record<string, unknown>,
+  opts: { accountId?: string; includeTrashAndJunk?: boolean }
+): Promise<{ threadIds: string[]; truncated: boolean; searched: number; failed: number }> {
+  await openMobileDb()
+  const accounts = listAccounts().filter(
+    (a) => a.isEnabled && a.provider === 'companion' && (!opts.accountId || opts.accountId === 'all' || a.id === opts.accountId)
+  )
+  const threadIds: string[] = []
+  let truncated = false
+  let failed = 0
+  await Promise.all(
+    accounts.map(async (account) => {
+      try {
+        const res = await searchCompanionMail(account, query, filters, {
+          knownMessageIds: listKnownCompanionMessageKeys(account.id),
+          includeTrashAndJunk: opts.includeTrashAndJunk
+        })
+        const { threads, messages } = buildRecordsFromNormalized(account, res.messages)
+        if (threads.length > 0 || messages.length > 0) upsertSyncedThreadsAndMessages(threads, messages)
+        for (const tid of res.threadIds) threadIds.push(`${account.id}::${tid}`)
+        if (res.truncated) truncated = true
+      } catch {
+        failed += 1
+      }
+    })
+  )
+  return { threadIds, truncated, searched: accounts.length, failed }
 }
 
 /** Forgets the desktop's "nothing changed" marker, so the next sync of this account reads everything again. */

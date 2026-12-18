@@ -1,10 +1,10 @@
-import React, { useCallback, useMemo, useState } from 'react'
+import React, { useCallback, useEffect, useMemo, useState } from 'react'
 import { Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native'
 import { useRouter } from 'expo-router'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import { FlashList } from '@shopify/flash-list'
 import * as Haptics from 'expo-haptics'
-import { Search as SearchIcon, Trash2, X } from 'lucide-react-native'
+import { Calendar, Check, ChevronDown, Folder, Monitor, Paperclip, Search as SearchIcon, Trash2, User, Users, X } from 'lucide-react-native'
 import { getThemeTokens, parseSearchQuery } from '@everybox/shared'
 import { useMobileStore } from '../../src/store/useMobileStore'
 import type { MobileFolderRole, MobileThreadItem } from '../../src/data/demoData'
@@ -15,6 +15,16 @@ import {
 } from '../../src/db/mobileDatabase'
 import { AccountBadge } from '../../src/components/AccountBadge'
 import { IntentSlotBar } from '../../src/components/IntentSlotBar'
+import { SheetModal } from '../../src/components/calendar/SheetModal'
+import {
+  DATE_RANGE_OPTIONS,
+  EMPTY_SEARCH_FILTERS,
+  activeFilterCount,
+  bridgeSearchFilters,
+  matchesSearchFilters,
+  type SearchFilters
+} from '../../src/data/composeLogic'
+import { searchDesktopMail } from '../../src/sync/syncCoordinator'
 
 const EXAMPLE_QUERIES = ['pdf from maya', 'is:unread', 'from:devon', 'code']
 
@@ -54,11 +64,68 @@ export default function SearchScreen() {
   const bulkThreadAction = useMobileStore((s) => s.bulkThreadAction)
 
   const [query, setQuery] = useState('')
-  const [searchAllAccounts, setSearchAllAccounts] = useState(true)
   const [includeTrash, setIncludeTrash] = useState(false)
+  const [filters, setFilters] = useState<SearchFilters>(EMPTY_SEARCH_FILTERS)
+  const [openPicker, setOpenPicker] = useState<'folder' | 'date' | 'from' | 'account' | null>(null)
+  const [fromDraft, setFromDraft] = useState('')
+  const folders = useMobileStore((s) => s.folders)
+  // What the desktop found in the mail it holds, beyond what has synced to this device
+  const [desktop, setDesktop] = useState<{
+    ids: Set<string>
+    state: 'idle' | 'searching' | 'done' | 'unreachable'
+    truncated: boolean
+  }>({ ids: new Set(), state: 'idle', truncated: false })
+  const hasDesktopAccounts = useMemo(
+    () => !isDemoMode && accounts.some((a) => a.provider === 'companion'),
+    [accounts, isDemoMode]
+  )
+  const filterCount = activeFilterCount(filters)
 
   const theme = getThemeTokens(themeId)
-  const activeAccount = accounts.find((a) => a.id === focusAccountId)
+  const filterAccount = accounts.find((a) => a.id === filters.accountId)
+
+  // Folders the person made, offered next to the standard ones; one account's when one is chosen
+  const customFolderNames = useMemo(() => {
+    const names = new Set<string>()
+    for (const f of folders) {
+      if (f.role !== 'custom') continue
+      if (filters.accountId !== 'all' && f.accountId !== filters.accountId) continue
+      names.add(f.name)
+    }
+    return [...names].sort((a, b) => a.localeCompare(b))
+  }, [folders, filters.accountId])
+
+  useEffect(() => {
+    const text = query.trim()
+    if (!hasDesktopAccounts || (!text && filterCount === 0)) {
+      setDesktop({ ids: new Set(), state: 'idle', truncated: false })
+      return
+    }
+    let live = true
+    setDesktop((prev) => ({ ...prev, state: 'searching' }))
+    // Waits for a pause in typing before asking the computer
+    const timer = setTimeout(() => {
+      void searchDesktopMail(text, bridgeSearchFilters(filters, Date.now()), {
+        accountId: filters.accountId,
+        includeTrashAndJunk: includeTrash
+      })
+        .then((res) => {
+          if (!live) return
+          setDesktop({
+            ids: new Set(res.threadIds),
+            state: res.searched > 0 && res.failed === res.searched ? 'unreachable' : 'done',
+            truncated: res.truncated
+          })
+        })
+        .catch(() => {
+          if (live) setDesktop({ ids: new Set(), state: 'unreachable', truncated: false })
+        })
+    }, 450)
+    return () => {
+      live = false
+      clearTimeout(timer)
+    }
+  }, [query, filters, filterCount, includeTrash, hasDesktopAccounts])
 
   const parsed = useMemo(() => parseSearchQuery(query), [query])
 
@@ -69,10 +136,10 @@ export default function SearchScreen() {
 
   // Hydrate older threads matched by FTS that aren't in the in-memory Zustand slice
   const candidateThreads = useMemo(() => {
-    if (isDemoMode || !ftsHits || ftsHits.size === 0) return threads
+    if (isDemoMode || ((!ftsHits || ftsHits.size === 0) && desktop.ids.size === 0)) return threads
     const inMemoryIds = new Set(threads.map((t) => t.id))
     const missingIds: string[] = []
-    for (const id of ftsHits) {
+    for (const id of [...(ftsHits ?? []), ...desktop.ids]) {
       if (!inMemoryIds.has(id)) missingIds.push(id)
     }
     if (missingIds.length === 0) return threads
@@ -83,7 +150,7 @@ export default function SearchScreen() {
     } catch {
       return threads
     }
-  }, [threads, ftsHits, isDemoMode])
+  }, [threads, ftsHits, isDemoMode, desktop.ids])
 
   const results = useMemo(() => {
     const requestedFolder = parsed.folder ? normalizeSearchFolder(parsed.folder) : null
@@ -109,15 +176,25 @@ export default function SearchScreen() {
       }
     }
 
+    const now = Date.now()
     return candidateThreads.filter((t) => {
+      // The desktop applied the same words and chips to all the mail it holds
+      if (desktop.ids.has(t.id)) return true
       if (
-        !includeTrash &&
-        !allowTrashByFolder &&
-        (t.folderRole === 'trash' || t.folderRole === 'junk')
+        !matchesSearchFilters(
+          { ...t, senders: filters.from.trim() ? getMessages(t).map((m) => ({ name: m.fromName, email: m.fromEmail })) : [] },
+          filters,
+          now
+        )
       ) {
         return false
       }
-      if (!searchAllAccounts && focusAccountId !== 'all' && t.accountId !== focusAccountId) {
+      if (
+        !includeTrash &&
+        !filters.folder &&
+        !allowTrashByFolder &&
+        (t.folderRole === 'trash' || t.folderRole === 'junk')
+      ) {
         return false
       }
       if (requestedFolder && requestedFolder !== 'all') {
@@ -205,7 +282,7 @@ export default function SearchScreen() {
 
       return true
     })
-  }, [candidateThreads, parsed, ftsHits, includeTrash, searchAllAccounts, focusAccountId, isDemoMode])
+  }, [candidateThreads, parsed, ftsHits, includeTrash, filters, desktop.ids, isDemoMode])
 
   const renderResult = useCallback(
     ({ item: t }: { item: MobileThreadItem }) => {
@@ -255,6 +332,31 @@ export default function SearchScreen() {
     [router, theme]
   )
 
+  const renderOption = (label: string, selected: boolean, onPress: () => void) => (
+    <Pressable
+      key={label}
+      onPress={() => {
+        void Haptics.selectionAsync()
+        onPress()
+        setOpenPicker(null)
+      }}
+      accessibilityRole="radio"
+      accessibilityState={{ selected }}
+      style={({ pressed }) => [
+        styles.optionRow,
+        {
+          backgroundColor: selected ? theme.accentSoft : pressed ? theme.bgMain : 'transparent',
+          borderColor: selected ? theme.accent : theme.borderSubtle
+        }
+      ]}
+    >
+      <Text numberOfLines={1} style={[styles.optionText, { color: selected ? theme.accentText : theme.textPrimary }]}>
+        {label}
+      </Text>
+      {selected && <Check size={16} color={theme.accentText} />}
+    </Pressable>
+  )
+
   return (
     <View style={[styles.container, { backgroundColor: theme.bgMain }]}>
       <View style={[styles.searchHeader, { paddingTop: insets.top + 8 }]}>
@@ -284,36 +386,123 @@ export default function SearchScreen() {
           )}
         </View>
 
-        {/* Scope & Trash Toggles */}
+        {/* Filter chips: folder, date, attachments, sender, account, then Trash & Junk */}
         <ScrollView
           horizontal
           showsHorizontalScrollIndicator={false}
           contentContainerStyle={styles.toggleRow}
+          keyboardShouldPersistTaps="handled"
         >
+          {(
+            [
+              {
+                key: 'folder',
+                icon: Folder,
+                active: Boolean(filters.folder),
+                label: filters.folder ? FOLDER_LABELS[filters.folder as MobileFolderRole] || filters.folder.split('/').pop() || filters.folder : 'Folder',
+                hint: 'Filter by folder'
+              },
+              {
+                key: 'date',
+                icon: Calendar,
+                active: filters.dateRange !== 'any',
+                label: filters.dateRange === 'any' ? 'Date' : DATE_RANGE_OPTIONS.find((o) => o.key === filters.dateRange)?.label || 'Date',
+                hint: 'Filter by date'
+              }
+            ] as const
+          ).map((chip) => (
+            <Pressable
+              key={chip.key}
+              onPress={() => {
+                void Haptics.selectionAsync()
+                setOpenPicker(chip.key)
+              }}
+              accessibilityRole="button"
+              accessibilityLabel={chip.active ? `${chip.hint}: ${chip.label}` : chip.hint}
+              style={[
+                styles.filterChip,
+                {
+                  backgroundColor: chip.active ? theme.accentSoft : theme.bgElevated,
+                  borderColor: chip.active ? theme.accent : theme.borderSubtle
+                }
+              ]}
+            >
+              <chip.icon size={13} color={chip.active ? theme.accentText : theme.textMuted} />
+              <Text numberOfLines={1} style={[styles.filterChipText, { color: chip.active ? theme.accentText : theme.textSecondary }]}>
+                {chip.label}
+              </Text>
+              <ChevronDown size={13} color={chip.active ? theme.accentText : theme.textMuted} />
+            </Pressable>
+          ))}
+
           <Pressable
             onPress={() => {
               void Haptics.selectionAsync()
-              setSearchAllAccounts((v) => !v)
+              setFilters((f) => ({ ...f, hasAttachment: !f.hasAttachment }))
             }}
+            accessibilityRole="switch"
+            accessibilityState={{ checked: filters.hasAttachment }}
+            accessibilityLabel="Only mail with attachments"
             style={[
               styles.filterChip,
               {
-                backgroundColor: searchAllAccounts ? theme.accentSoft : theme.bgElevated,
-                borderColor: searchAllAccounts ? theme.accent : theme.borderSubtle
+                backgroundColor: filters.hasAttachment ? theme.accentSoft : theme.bgElevated,
+                borderColor: filters.hasAttachment ? theme.accent : theme.borderSubtle
               }
             ]}
           >
-            <Text
-              style={[
-                styles.filterChipText,
-                { color: searchAllAccounts ? theme.accentText : theme.textSecondary }
-              ]}
-            >
-              {searchAllAccounts
-                ? 'Search all accounts'
-                : `Scoped: ${activeAccount?.name || 'All'}`}
+            <Paperclip size={13} color={filters.hasAttachment ? theme.accentText : theme.textMuted} />
+            <Text style={[styles.filterChipText, { color: filters.hasAttachment ? theme.accentText : theme.textSecondary }]}>
+              Has attachment
             </Text>
           </Pressable>
+
+          <Pressable
+            onPress={() => {
+              void Haptics.selectionAsync()
+              setFromDraft(filters.from)
+              setOpenPicker('from')
+            }}
+            accessibilityRole="button"
+            accessibilityLabel={filters.from ? `Filter by sender: ${filters.from}` : 'Filter by sender'}
+            style={[
+              styles.filterChip,
+              {
+                backgroundColor: filters.from ? theme.accentSoft : theme.bgElevated,
+                borderColor: filters.from ? theme.accent : theme.borderSubtle
+              }
+            ]}
+          >
+            <User size={13} color={filters.from ? theme.accentText : theme.textMuted} />
+            <Text numberOfLines={1} style={[styles.filterChipText, { color: filters.from ? theme.accentText : theme.textSecondary }]}>
+              {filters.from ? `From ${filters.from}` : 'From'}
+            </Text>
+            <ChevronDown size={13} color={filters.from ? theme.accentText : theme.textMuted} />
+          </Pressable>
+
+          {accounts.length > 1 && (
+            <Pressable
+              onPress={() => {
+                void Haptics.selectionAsync()
+                setOpenPicker('account')
+              }}
+              accessibilityRole="button"
+              accessibilityLabel={filterAccount ? `Filter by account: ${filterAccount.name}` : 'Filter by account'}
+              style={[
+                styles.filterChip,
+                {
+                  backgroundColor: filterAccount ? theme.accentSoft : theme.bgElevated,
+                  borderColor: filterAccount ? theme.accent : theme.borderSubtle
+                }
+              ]}
+            >
+              <Users size={13} color={filterAccount ? theme.accentText : theme.textMuted} />
+              <Text numberOfLines={1} style={[styles.filterChipText, { color: filterAccount ? theme.accentText : theme.textSecondary }]}>
+                {filterAccount ? filterAccount.name : 'All accounts'}
+              </Text>
+              <ChevronDown size={13} color={filterAccount ? theme.accentText : theme.textMuted} />
+            </Pressable>
+          )}
 
           <Pressable
             onPress={() => {
@@ -338,6 +527,21 @@ export default function SearchScreen() {
               {includeTrash ? 'Including Trash & Junk' : 'Include Trash & Junk'}
             </Text>
           </Pressable>
+
+          {filterCount > 0 && (
+            <Pressable
+              onPress={() => {
+                void Haptics.selectionAsync()
+                setFilters(EMPTY_SEARCH_FILTERS)
+              }}
+              accessibilityRole="button"
+              accessibilityLabel="Clear all filters"
+              style={[styles.filterChip, { backgroundColor: 'transparent', borderColor: 'transparent' }]}
+            >
+              <X size={13} color={theme.textSecondary} />
+              <Text style={[styles.filterChipText, { color: theme.textSecondary }]}>Clear filters</Text>
+            </Pressable>
+          )}
         </ScrollView>
 
         {/* Parsed Natural-Language Pills */}
@@ -383,7 +587,7 @@ export default function SearchScreen() {
                 />
               )}
 
-              {query.trim().length === 0 && (
+              {query.trim().length === 0 && filterCount === 0 && (
                 <View style={styles.quickQueries}>
                   <Text style={[styles.sectionLabel, { color: theme.textMuted }]}>Quick filters</Text>
                   <View style={styles.quickChips}>
@@ -409,11 +613,99 @@ export default function SearchScreen() {
               <Text style={[styles.sectionLabel, { color: theme.textMuted }]}>
                 {results.length} result{results.length === 1 ? '' : 's'}
               </Text>
+              {hasDesktopAccounts && desktop.state !== 'idle' && (
+                <View style={styles.desktopNote}>
+                  <Monitor size={13} color={theme.textMuted} />
+                  <Text style={[styles.desktopNoteText, { color: theme.textMuted }]}>
+                    {desktop.state === 'searching'
+                      ? 'Also searching the mail on your computer…'
+                      : desktop.state === 'unreachable'
+                        ? 'Your computer could not be reached, so this shows only mail already on this device.'
+                        : desktop.truncated
+                          ? 'Includes mail on your computer. There are more matches: add a word or a filter to narrow it.'
+                          : 'Includes mail on your computer.'}
+                  </Text>
+                </View>
+              )}
+              {results.length === 0 && (query.trim().length > 0 || filterCount > 0) && desktop.state !== 'searching' && (
+                <View style={styles.emptyBox}>
+                  <Text style={[styles.emptyTitle, { color: theme.textPrimary }]}>Nothing matches</Text>
+                  <Text style={[styles.emptyText, { color: theme.textSecondary }]}>
+                    {filterCount > 0 ? 'Try removing a filter, or use fewer words.' : 'Try fewer or different words.'}
+                  </Text>
+                </View>
+              )}
             </View>
           }
           renderItem={renderResult}
         />
       </View>
+
+      <SheetModal
+        visible={openPicker === 'folder'}
+        title="Folder"
+        theme={theme}
+        onClose={() => setOpenPicker(null)}
+      >
+        {[
+          { value: '', label: 'Any folder' },
+          { value: 'inbox', label: 'Inbox' },
+          { value: 'sent', label: 'Sent' },
+          { value: 'archive', label: 'Archive' },
+          { value: 'drafts', label: 'Drafts' },
+          ...customFolderNames.map((name) => ({ value: name, label: name }))
+        ].map((opt) => renderOption(opt.label, filters.folder === opt.value, () => setFilters((f) => ({ ...f, folder: opt.value }))))}
+      </SheetModal>
+
+      <SheetModal visible={openPicker === 'date'} title="Date" theme={theme} onClose={() => setOpenPicker(null)}>
+        {DATE_RANGE_OPTIONS.map((opt) =>
+          renderOption(opt.label, filters.dateRange === opt.key, () => setFilters((f) => ({ ...f, dateRange: opt.key })))
+        )}
+      </SheetModal>
+
+      <SheetModal visible={openPicker === 'account'} title="Account" theme={theme} onClose={() => setOpenPicker(null)}>
+        {renderOption('All accounts', filters.accountId === 'all', () => setFilters((f) => ({ ...f, accountId: 'all', folder: '' })))}
+        {accounts.map((a) =>
+          renderOption(`${a.name} · ${a.email}`, filters.accountId === a.id, () =>
+            // A folder picked for another account may not exist in this one
+            setFilters((f) => ({ ...f, accountId: a.id, folder: FOLDER_LABELS[f.folder as MobileFolderRole] ? f.folder : '' }))
+          )
+        )}
+      </SheetModal>
+
+      <SheetModal visible={openPicker === 'from'} title="From" theme={theme} onClose={() => setOpenPicker(null)}>
+        <Text style={[styles.emptyText, { color: theme.textSecondary, textAlign: 'left' }]}>
+          Show only mail from a person or address. Part of a name or address is enough.
+        </Text>
+        <TextInput
+          value={fromDraft}
+          onChangeText={setFromDraft}
+          onSubmitEditing={() => {
+            setFilters((f) => ({ ...f, from: fromDraft.trim() }))
+            setOpenPicker(null)
+          }}
+          placeholder="Name or email address"
+          placeholderTextColor={theme.textMuted}
+          accessibilityLabel="Sender name or address"
+          autoCapitalize="none"
+          autoCorrect={false}
+          autoFocus
+          returnKeyType="done"
+          style={[styles.fromInput, { color: theme.textPrimary, borderColor: theme.borderStrong, backgroundColor: theme.bgMain }]}
+        />
+        <Pressable
+          onPress={() => {
+            setFilters((f) => ({ ...f, from: fromDraft.trim() }))
+            setOpenPicker(null)
+          }}
+          accessibilityRole="button"
+          style={[styles.applyBtn, { backgroundColor: theme.accentBtn }]}
+        >
+          <Text style={[styles.applyBtnText, { color: theme.onPrimary }]}>
+            {fromDraft.trim() ? 'Show mail from this sender' : 'Show mail from anyone'}
+          </Text>
+        </Pressable>
+      </SheetModal>
     </View>
   )
 }
@@ -448,6 +740,25 @@ const styles = StyleSheet.create({
   parsedPillText: { fontSize: 12, fontWeight: '700' },
   resultsScroll: { padding: 14, paddingBottom: 100 },
   quickQueries: { marginBottom: 12 },
+  desktopNote: { flexDirection: 'row', alignItems: 'flex-start', gap: 6, marginBottom: 10 },
+  desktopNoteText: { fontSize: 12, lineHeight: 16, flex: 1 },
+  emptyBox: { alignItems: 'center', paddingVertical: 28, gap: 4 },
+  emptyTitle: { fontSize: 15, fontWeight: '700' },
+  emptyText: { fontSize: 13, lineHeight: 18, textAlign: 'center' },
+  optionRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 10,
+    minHeight: 48,
+    paddingHorizontal: 12,
+    borderRadius: 10,
+    borderWidth: 1
+  },
+  optionText: { fontSize: 14.5, fontWeight: '600', flex: 1 },
+  fromInput: { borderWidth: 1, borderRadius: 10, paddingHorizontal: 12, minHeight: 46, fontSize: 15 },
+  applyBtn: { minHeight: 48, borderRadius: 11, alignItems: 'center', justifyContent: 'center' },
+  applyBtnText: { fontSize: 15, fontWeight: '700' },
   sectionLabel: { fontSize: 12.5, fontWeight: '700', marginBottom: 8 },
   quickChips: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
   quickChip: {

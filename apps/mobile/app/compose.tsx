@@ -20,7 +20,10 @@ import {
   ChevronDown,
   ChevronUp,
   Clock,
+  FileText,
+  Image as ImageIcon,
   List,
+  Paperclip,
   Send,
   Sparkles,
   Trash2,
@@ -32,6 +35,25 @@ import { getDraft, loadThreadMessages } from '../src/db/mobileDatabase'
 import { useMobileStore } from '../src/store/useMobileStore'
 import type { MobileThreadItem } from '../src/data/demoData'
 import { AccountBadge } from '../src/components/AccountBadge'
+import {
+  AttachmentStrip,
+  RecipientSuggestions,
+  ScheduleSendSheet,
+  SnippetPickerSheet,
+  useRecipientSuggestions
+} from '../src/components/compose/ComposeExtras'
+import { SnippetManagerSheet } from '../src/components/SettingsSheets'
+import { discardPickedFiles, pickFilesToAttach } from '../src/data/attachmentFiles'
+import {
+  attachmentLimitBytes,
+  attachmentLimitError,
+  completeRecipient,
+  formatScheduleLabel,
+  insertAtCursor,
+  scheduleTimeError,
+  type OutgoingAttachment
+} from '../src/data/composeLogic'
+import { useExtrasStore } from '../src/store/useExtrasStore'
 
 type ToneKey = 'shorter' | 'warmer' | 'polish' | 'executive'
 type NormalizedMode = 'new' | 'reply' | 'replyAll' | 'forward'
@@ -72,13 +94,6 @@ function formatForwardSubject(subject: string): string {
   const trimmed = (subject || '').trim()
   if (!trimmed) return 'Fwd: (No subject)'
   return /^(?:fwd|fw):/i.test(trimmed) ? trimmed : `Fwd: ${trimmed}`
-}
-
-function computeTomorrowEightAm(): number {
-  const d = new Date()
-  d.setDate(d.getDate() + 1)
-  d.setHours(8, 0, 0, 0)
-  return d.getTime()
 }
 
 function hasValidRecipientEmail(raw: string): boolean {
@@ -285,7 +300,21 @@ export default function ComposerScreen() {
   const [body, setBody] = useState(initialBody)
   const [activeTone, setActiveTone] = useState<ToneKey | null>(null)
   const [rewriting, setRewriting] = useState(false)
-  const [scheduled, setScheduled] = useState(false)
+  // When to send, or null for now
+  const [scheduleAt, setScheduleAt] = useState<number | null>(null)
+  const scheduled = scheduleAt !== null
+  const [scheduleSheetOpen, setScheduleSheetOpen] = useState(false)
+  const [attachments, setAttachments] = useState<OutgoingAttachment[]>([])
+  const attachmentsRef = useRef<OutgoingAttachment[]>([])
+  attachmentsRef.current = attachments
+  const [picking, setPicking] = useState(false)
+  const [focusedField, setFocusedField] = useState<'to' | 'cc' | 'bcc' | null>(null)
+  const [bodySelection, setBodySelection] = useState<{ start: number; end: number } | undefined>(undefined)
+  const [snippetSheetOpen, setSnippetSheetOpen] = useState(false)
+  const [snippetManagerOpen, setSnippetManagerOpen] = useState(false)
+  const snippets = useExtrasStore((s) => s.snippets)
+  const ensureExtrasLoaded = useExtrasStore((s) => s.ensureLoaded)
+  useEffect(() => ensureExtrasLoaded(), [ensureExtrasLoaded])
   const [draftStatus, setDraftStatus] = useState<'idle' | 'saving' | 'saved'>(
     existingDraft ? 'saved' : 'idle'
   )
@@ -298,6 +327,47 @@ export default function ComposerScreen() {
   const hasDraftContent = Boolean(
     toInput.trim() || ccInput.trim() || bccInput.trim() || subject.trim() || body.trim()
   )
+
+  const toSuggestions = useRecipientSuggestions(toInput, focusedField === 'to', activeAccount?.email ?? '')
+  const ccSuggestions = useRecipientSuggestions(ccInput, focusedField === 'cc', activeAccount?.email ?? '')
+  const bccSuggestions = useRecipientSuggestions(bccInput, focusedField === 'bcc', activeAccount?.email ?? '')
+
+  // Files are sent by the desktop, or by this device for a Google account; other accounts signed in
+  // directly on the device cannot carry them yet
+  const canAttach =
+    isDemoMode || activeAccount?.provider === 'companion' || activeAccount?.provider === 'gmail'
+  const attachLimit = attachmentLimitBytes(isDemoMode ? 'companion' : activeAccount?.provider)
+
+  const handleAttach = async (kind: 'any' | 'images') => {
+    if (picking) return
+    if (!canAttach) {
+      showToast('This account cannot send attachments from this device yet. Send from your computer instead.', undefined, 4200)
+      return
+    }
+    void Haptics.selectionAsync()
+    setPicking(true)
+    try {
+      const picked = await pickFilesToAttach(kind)
+      if (picked.length === 0) return
+      const next = [...attachmentsRef.current, ...picked]
+      const problem = attachmentLimitError(next, attachLimit)
+      if (problem) {
+        discardPickedFiles(picked)
+        showToast(problem, undefined, 3600)
+        return
+      }
+      setAttachments(next)
+    } catch (err) {
+      showToast(`Could not attach: ${err instanceof Error ? err.message : String(err)}`, undefined, 3600)
+    } finally {
+      setPicking(false)
+    }
+  }
+
+  const removeAttachment = (uri: string) => {
+    discardPickedFiles(attachmentsRef.current.filter((f) => f.uri === uri))
+    setAttachments((prev) => prev.filter((f) => f.uri !== uri))
+  }
 
   const persistDraftNow = () => {
     if (!activeAccount || !hasDraftContent || closedOrSentRef.current) return
@@ -346,11 +416,16 @@ export default function ComposerScreen() {
     if (saveTimerRef.current) clearTimeout(saveTimerRef.current)
     if (!hasDraftContent) {
       closedOrSentRef.current = true
+      discardPickedFiles(attachmentsRef.current)
       router.back()
       return
     }
 
-    Alert.alert('Save draft?', 'Do you want to keep this message as a draft?', [
+    const draftNote =
+      attachmentsRef.current.length > 0
+        ? 'Do you want to keep this message as a draft? Attached files are not kept with a draft.'
+        : 'Do you want to keep this message as a draft?'
+    Alert.alert('Save draft?', draftNote, [
       { text: 'Keep editing', style: 'cancel' },
       {
         text: 'Discard',
@@ -358,6 +433,7 @@ export default function ComposerScreen() {
         onPress: () => {
           closedOrSentRef.current = true
           deleteLocalDraft(draftIdRef.current)
+          discardPickedFiles(attachmentsRef.current)
           router.back()
         }
       },
@@ -366,6 +442,7 @@ export default function ComposerScreen() {
         onPress: () => {
           persistDraftNow()
           closedOrSentRef.current = true
+          discardPickedFiles(attachmentsRef.current)
           router.back()
         }
       }
@@ -376,6 +453,7 @@ export default function ComposerScreen() {
     if (saveTimerRef.current) clearTimeout(saveTimerRef.current)
     if (!hasDraftContent) {
       closedOrSentRef.current = true
+      discardPickedFiles(attachmentsRef.current)
       router.back()
       return
     }
@@ -387,6 +465,7 @@ export default function ComposerScreen() {
         onPress: () => {
           closedOrSentRef.current = true
           deleteLocalDraft(draftIdRef.current)
+          discardPickedFiles(attachmentsRef.current)
           router.back()
         }
       }
@@ -422,6 +501,18 @@ export default function ComposerScreen() {
       showToast('Enter a valid recipient email', undefined, 2600)
       return
     }
+    if (scheduleAt !== null) {
+      const problem = scheduleTimeError(scheduleAt, Date.now())
+      if (problem) {
+        showToast(`${problem} Tap the clock to change it.`, undefined, 3600)
+        return
+      }
+    }
+    const sizeProblem = attachmentLimitError(attachments, attachLimit)
+    if (sizeProblem || (attachments.length > 0 && !canAttach)) {
+      showToast(sizeProblem || 'This account cannot send attachments from this device yet.', undefined, 3600)
+      return
+    }
 
     if (saveTimerRef.current) clearTimeout(saveTimerRef.current)
     closedOrSentRef.current = true
@@ -437,9 +528,10 @@ export default function ComposerScreen() {
       body,
       inReplyTo: effectiveInReplyTo,
       references: effectiveReferences,
-      sendAfter: scheduled ? computeTomorrowEightAm() : undefined,
-      scheduledLabel: scheduled ? 'Tomorrow, 8:00 AM' : undefined,
-      draftId: draftIdRef.current
+      sendAfter: scheduleAt ?? undefined,
+      scheduledLabel: scheduleAt !== null ? formatScheduleLabel(scheduleAt, Date.now()) : undefined,
+      draftId: draftIdRef.current,
+      attachments
     })
     router.back()
   }
@@ -520,9 +612,9 @@ export default function ComposerScreen() {
           <Pressable
             onPress={() => {
               void Haptics.selectionAsync()
-              setScheduled((v) => !v)
+              setScheduleSheetOpen(true)
             }}
-            accessibilityLabel="Toggle schedule send"
+            accessibilityLabel={scheduled ? "Change send time" : "Send later"}
             style={styles.iconBtn}
           >
             <Clock
@@ -593,6 +685,9 @@ export default function ComposerScreen() {
         <TextInput
           value={toInput}
           onChangeText={setToInput}
+          onFocus={() => setFocusedField('to')}
+          accessibilityLabel="To"
+          autoCorrect={false}
           placeholder="Add recipients…"
           placeholderTextColor={theme.textMuted}
           keyboardType="email-address"
@@ -617,6 +712,14 @@ export default function ComposerScreen() {
         </Pressable>
       </View>
 
+      {focusedField === 'to' && (
+        <RecipientSuggestions
+          theme={theme}
+          suggestions={toSuggestions}
+          onPick={(email) => setToInput((prev) => completeRecipient(prev, email))}
+        />
+      )}
+
       {/* Expandable Cc & Bcc Fields */}
       {showCcBcc && (
         <>
@@ -630,6 +733,9 @@ export default function ComposerScreen() {
             <TextInput
               value={ccInput}
               onChangeText={setCcInput}
+              onFocus={() => setFocusedField('cc')}
+              accessibilityLabel="Cc"
+              autoCorrect={false}
               placeholder="Add Cc recipients…"
               placeholderTextColor={theme.textMuted}
               keyboardType="email-address"
@@ -637,6 +743,13 @@ export default function ComposerScreen() {
               style={[styles.toInput, { color: theme.textPrimary }]}
             />
           </View>
+          {focusedField === 'cc' && (
+            <RecipientSuggestions
+              theme={theme}
+              suggestions={ccSuggestions}
+              onPick={(email) => setCcInput((prev) => completeRecipient(prev, email))}
+            />
+          )}
           <View
             style={[
               styles.fieldRow,
@@ -647,6 +760,9 @@ export default function ComposerScreen() {
             <TextInput
               value={bccInput}
               onChangeText={setBccInput}
+              onFocus={() => setFocusedField('bcc')}
+              accessibilityLabel="Bcc"
+              autoCorrect={false}
               placeholder="Add Bcc recipients…"
               placeholderTextColor={theme.textMuted}
               keyboardType="email-address"
@@ -654,6 +770,13 @@ export default function ComposerScreen() {
               style={[styles.toInput, { color: theme.textPrimary }]}
             />
           </View>
+          {focusedField === 'bcc' && (
+            <RecipientSuggestions
+              theme={theme}
+              suggestions={bccSuggestions}
+              onPick={(email) => setBccInput((prev) => completeRecipient(prev, email))}
+            />
+          )}
         </>
       )}
 
@@ -662,25 +785,33 @@ export default function ComposerScreen() {
         <TextInput
           value={subject}
           onChangeText={setSubject}
+          onFocus={() => setFocusedField(null)}
           placeholder="Subject"
           placeholderTextColor={theme.textMuted}
           style={[styles.subjectInput, { color: theme.textPrimary }]}
         />
       </View>
 
-      {scheduled && (
+      {scheduleAt !== null && (
         <View style={[styles.scheduleBanner, { backgroundColor: theme.accentSoft }]}>
-          <View style={styles.scheduleLeft}>
+          <Pressable
+            onPress={() => setScheduleSheetOpen(true)}
+            accessibilityRole="button"
+            accessibilityLabel="Change send time"
+            style={styles.scheduleLeft}
+          >
             <Clock size={14} color={theme.accentText} />
             <Text style={[styles.scheduleText, { color: theme.accentText }]}>
-              Scheduled · Tomorrow, 8:00 AM
+              Sends {formatScheduleLabel(scheduleAt, Date.now())}
             </Text>
-          </View>
-          <Pressable onPress={() => setScheduled(false)}>
+          </Pressable>
+          <Pressable onPress={() => setScheduleAt(null)} accessibilityRole="button" hitSlop={8}>
             <Text style={[styles.clearLink, { color: theme.accentText }]}>Clear</Text>
           </Pressable>
         </View>
       )}
+
+      <AttachmentStrip theme={theme} files={attachments} maxBytes={attachLimit} onRemove={removeAttachment} />
 
       {/* Body Canvas */}
       <ScrollView
@@ -691,6 +822,8 @@ export default function ComposerScreen() {
         <TextInput
           value={body}
           onChangeText={setBody}
+          onFocus={() => setFocusedField(null)}
+          onSelectionChange={(e) => setBodySelection(e.nativeEvent.selection)}
           placeholder="Write your message…"
           placeholderTextColor={theme.textMuted}
           multiline
@@ -768,6 +901,30 @@ export default function ComposerScreen() {
             <List size={18} color={theme.textSecondary} />
           </Pressable>
           <Pressable
+            onPress={() => void handleAttach('any')}
+            accessibilityLabel="Attach a file"
+            style={[styles.fmtBtn, { opacity: canAttach ? 1 : 0.45 }]}
+          >
+            <Paperclip size={18} color={attachments.length > 0 ? theme.accentText : theme.textSecondary} />
+          </Pressable>
+          <Pressable
+            onPress={() => void handleAttach('images')}
+            accessibilityLabel="Attach a photo"
+            style={[styles.fmtBtn, { opacity: canAttach ? 1 : 0.45 }]}
+          >
+            <ImageIcon size={18} color={theme.textSecondary} />
+          </Pressable>
+          <Pressable
+            onPress={() => {
+              void Haptics.selectionAsync()
+              setSnippetSheetOpen(true)
+            }}
+            accessibilityLabel="Insert a snippet"
+            style={styles.fmtBtn}
+          >
+            <FileText size={18} color={theme.textSecondary} />
+          </Pressable>
+          <Pressable
             onPress={() => {
               void Haptics.selectionAsync()
               setShowCcBcc((v) => !v)
@@ -787,9 +944,9 @@ export default function ComposerScreen() {
           <Pressable
             onPress={() => {
               void Haptics.selectionAsync()
-              setScheduled((v) => !v)
+              setScheduleSheetOpen(true)
             }}
-            accessibilityLabel="Toggle schedule send"
+            accessibilityLabel={scheduled ? "Change send time" : "Send later"}
             style={styles.fmtBtn}
           >
             <Clock size={18} color={scheduled ? theme.accentText : theme.textSecondary} />
@@ -803,6 +960,28 @@ export default function ComposerScreen() {
           <Trash2 size={18} color={theme.textSecondary} />
         </Pressable>
       </View>
+
+      <ScheduleSendSheet
+        visible={scheduleSheetOpen}
+        theme={theme}
+        current={scheduleAt}
+        sentByDesktop={activeAccount.provider === 'companion'}
+        onClose={() => setScheduleSheetOpen(false)}
+        onPick={setScheduleAt}
+      />
+      <SnippetPickerSheet
+        visible={snippetSheetOpen}
+        theme={theme}
+        snippets={snippets}
+        onClose={() => setSnippetSheetOpen(false)}
+        onPick={(snippet) => {
+          const next = insertAtCursor(body, snippet.body, bodySelection)
+          setBody(next.text)
+          setBodySelection({ start: next.cursor, end: next.cursor })
+        }}
+        onManage={() => setSnippetManagerOpen(true)}
+      />
+      <SnippetManagerSheet visible={snippetManagerOpen} theme={theme} onClose={() => setSnippetManagerOpen(false)} />
 
       {/* Send-From Account Switcher Bottom Sheet */}
       <Modal

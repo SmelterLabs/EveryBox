@@ -893,3 +893,223 @@ export async function forwardCompanionInvite(
 ): Promise<void> {
   await callInvite(ref, '/invite/forward', { to: payload.to, ...(payload.note ? { note: payload.note } : {}) })
 }
+
+// ---- Attachments, composing and search ------------------------------------------------------
+
+/** Files cross the bridge in pieces this size, the same as the desktop reads and accepts. */
+export const COMPANION_FILE_CHUNK_BYTES = 256 * 1024
+
+export interface CompanionAttachmentChunk {
+  filename: string
+  mimeType: string
+  size: number
+  offset: number
+  /** Standard base64 */
+  data: string
+  done: boolean
+}
+
+/** One piece of a received attachment, read from the mail server by the desktop. */
+export async function fetchCompanionAttachmentChunk(
+  account: StoredAccount,
+  ref: { threadId: string; messageId: string; attachmentId: string },
+  offset: number
+): Promise<CompanionAttachmentChunk> {
+  const { baseUrl } = companionTarget(account)
+  const creds = await loadCredentials(account.id)
+  const data = await callBridge(baseUrl, creds.key, creds.deviceId, '/attachment/fetch', { ...ref, offset })
+  if (typeof data.data !== 'string' || typeof data.size !== 'number') {
+    throw new Error('EveryBox Desktop sent an attachment this app could not read. Update EveryBox on your computer.')
+  }
+  return {
+    filename: typeof data.filename === 'string' ? data.filename : 'attachment',
+    mimeType: typeof data.mimeType === 'string' ? data.mimeType : 'application/octet-stream',
+    size: data.size,
+    offset: typeof data.offset === 'number' ? data.offset : offset,
+    data: data.data,
+    done: data.done === true
+  }
+}
+
+/** Sends one piece of a file being attached; pieces go in order starting at 0. */
+export async function uploadCompanionAttachmentChunk(
+  account: StoredAccount,
+  uploadId: string,
+  offset: number,
+  base64: string
+): Promise<number> {
+  const { baseUrl } = companionTarget(account)
+  const creds = await loadCredentials(account.id)
+  const data = await callBridge(baseUrl, creds.key, creds.deviceId, '/attachment/upload', {
+    uploadId,
+    offset,
+    data: base64
+  })
+  return typeof data.received === 'number' ? data.received : -1
+}
+
+export async function discardCompanionUpload(account: StoredAccount, uploadId: string): Promise<void> {
+  const { baseUrl } = companionTarget(account)
+  const creds = await loadCredentials(account.id)
+  await callBridge(baseUrl, creds.key, creds.deviceId, '/attachment/upload', { uploadId, discard: true })
+}
+
+/** Sends through the desktop, optionally with uploaded files and at a later time the desktop keeps. */
+export async function sendCompanionMessageWithExtras(
+  account: StoredAccount,
+  message: {
+    to: string[]
+    cc?: string[]
+    bcc?: string[]
+    subject: string
+    bodyText: string
+    inReplyTo?: string
+    references?: string
+    threadId?: string
+    attachments?: Array<{ uploadId: string; filename: string; mimeType: string }>
+    scheduleAt?: number
+  }
+): Promise<{ scheduledId?: string }> {
+  const { baseUrl, desktopAccountId } = companionTarget(account)
+  const creds = await loadCredentials(account.id)
+  const data = await callBridge(baseUrl, creds.key, creds.deviceId, '/send', {
+    accountId: desktopAccountId,
+    to: message.to,
+    cc: message.cc,
+    bcc: message.bcc,
+    subject: message.subject,
+    bodyText: message.bodyText,
+    inReplyTo: message.inReplyTo,
+    references: message.references,
+    threadId: message.threadId,
+    ...(message.attachments?.length ? { attachments: message.attachments } : {}),
+    ...(message.scheduleAt ? { scheduleAt: message.scheduleAt } : {})
+  })
+  return { scheduledId: typeof data.scheduledId === 'string' ? data.scheduledId : undefined }
+}
+
+export async function searchCompanionContacts(
+  account: StoredAccount,
+  query: string,
+  limit = 8
+): Promise<Array<{ email: string; name: string }>> {
+  const { baseUrl } = companionTarget(account)
+  const creds = await loadCredentials(account.id)
+  const data = await callBridge(baseUrl, creds.key, creds.deviceId, '/contacts/search', { query, limit })
+  if (!Array.isArray(data.contacts)) return []
+  const out: Array<{ email: string; name: string }> = []
+  for (const raw of data.contacts) {
+    const c = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {}
+    if (typeof c.email === 'string' && c.email.includes('@')) {
+      out.push({ email: c.email, name: typeof c.name === 'string' ? c.name : '' })
+    }
+  }
+  return out
+}
+
+export interface CompanionScheduledMessage {
+  id: string
+  /** The phone's id of the account it goes out from */
+  accountId: string
+  to: string[]
+  subject: string
+  preview: string
+  sendAt: number
+  status: 'pending' | 'failed'
+  error?: string
+  attachmentCount: number
+}
+
+/** Messages the desktop is holding to send later, for the accounts this phone was shown. */
+export async function listCompanionScheduled(
+  account: StoredAccount,
+  companionAccounts: StoredAccount[]
+): Promise<CompanionScheduledMessage[]> {
+  const { baseUrl } = companionTarget(account)
+  const creds = await loadCredentials(account.id)
+  const data = await callBridge(baseUrl, creds.key, creds.deviceId, '/scheduled/list', {})
+  if (!Array.isArray(data.scheduled)) return []
+  const byDesktopId = new Map(companionAccounts.map((a) => [a.username, a.id]))
+  const out: CompanionScheduledMessage[] = []
+  for (const raw of data.scheduled) {
+    const s = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {}
+    const mobileAccountId = typeof s.accountId === 'string' ? byDesktopId.get(s.accountId) : undefined
+    if (typeof s.id !== 'string' || typeof s.sendAt !== 'number' || !mobileAccountId) continue
+    out.push({
+      id: s.id,
+      accountId: mobileAccountId,
+      to: Array.isArray(s.to) ? s.to.filter((t): t is string => typeof t === 'string') : [],
+      subject: typeof s.subject === 'string' ? s.subject : '',
+      preview: typeof s.preview === 'string' ? s.preview : '',
+      sendAt: s.sendAt,
+      status: s.status === 'failed' ? 'failed' : 'pending',
+      error: typeof s.error === 'string' ? s.error : undefined,
+      attachmentCount: typeof s.attachmentCount === 'number' ? s.attachmentCount : 0
+    })
+  }
+  return out.sort((a, b) => a.sendAt - b.sendAt)
+}
+
+export async function cancelCompanionScheduled(account: StoredAccount, id: string): Promise<void> {
+  const { baseUrl } = companionTarget(account)
+  const creds = await loadCredentials(account.id)
+  await callBridge(baseUrl, creds.key, creds.deviceId, '/scheduled/cancel', { id })
+}
+
+/** Snippets as the desktop keeps them; each change answers with the full list. */
+export async function companionSnippets(
+  account: StoredAccount,
+  change?: { save: { id: string; title: string; shortcut: string; body: string } } | { deleteId: string }
+): Promise<unknown> {
+  const { baseUrl } = companionTarget(account)
+  const creds = await loadCredentials(account.id)
+  const data = !change
+    ? await callBridge(baseUrl, creds.key, creds.deviceId, '/snippets/list', {})
+    : 'save' in change
+      ? await callBridge(baseUrl, creds.key, creds.deviceId, '/snippets/save', { snippet: change.save })
+      : await callBridge(baseUrl, creds.key, creds.deviceId, '/snippets/delete', { id: change.deleteId })
+  return data.snippets
+}
+
+/** The senders whose pictures the desktop loads without asking; a change answers with the new list. */
+export async function companionTrustedSenders(
+  account: StoredAccount,
+  change?: { add: string } | { remove: string }
+): Promise<string[]> {
+  const { baseUrl } = companionTarget(account)
+  const creds = await loadCredentials(account.id)
+  const data = !change
+    ? await callBridge(baseUrl, creds.key, creds.deviceId, '/image-trust/list', {})
+    : 'add' in change
+      ? await callBridge(baseUrl, creds.key, creds.deviceId, '/image-trust/add', { sender: change.add })
+      : await callBridge(baseUrl, creds.key, creds.deviceId, '/image-trust/remove', { sender: change.remove })
+  return Array.isArray(data.senders) ? data.senders.filter((s): s is string => typeof s === 'string') : []
+}
+
+/** Searches all the mail the desktop holds for this account, not only what this phone has synced. */
+export async function searchCompanionMail(
+  account: StoredAccount,
+  query: string,
+  filters: Record<string, unknown>,
+  opts?: { knownMessageIds?: string[]; includeTrashAndJunk?: boolean }
+): Promise<{ messages: GmailNormalizedMessage[]; threadIds: string[]; truncated: boolean }> {
+  const { baseUrl, desktopAccountId } = companionTarget(account)
+  const creds = await loadCredentials(account.id)
+  const reqBody: Record<string, unknown> = {
+    query,
+    filters,
+    accountIds: [desktopAccountId],
+    includeTrashAndJunk: opts?.includeTrashAndJunk === true
+  }
+  addKnownMessages(reqBody, opts?.knownMessageIds)
+  const data = (await callBridge(baseUrl, creds.key, creds.deviceId, '/search', reqBody)) as {
+    threads?: CompanionWireThread[]
+    threadIds?: unknown
+    truncated?: unknown
+  }
+  return {
+    messages: normalizeCompanionThreads(data.threads, account.email),
+    threadIds: Array.isArray(data.threadIds) ? data.threadIds.filter((id): id is string => typeof id === 'string') : [],
+    truncated: data.truncated === true
+  }
+}

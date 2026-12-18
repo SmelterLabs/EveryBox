@@ -1,4 +1,4 @@
-import { buildPlainTextMessage } from './mimeMessage'
+import { buildMessageWithAttachments, buildPlainTextMessage, type MimeAttachment } from './mimeMessage'
 import { getValidOAuthAccessToken } from './oauthClients'
 import type { MobileImplicitEvent, MobileInvite } from '../data/demoData'
 
@@ -127,7 +127,7 @@ function parseAddressList(raw: string): Array<{ name?: string; email: string }> 
 interface GmailPart {
   mimeType?: string
   filename?: string
-  body?: { data?: string; size?: number }
+  body?: { data?: string; size?: number; attachmentId?: string }
   parts?: GmailPart[]
 }
 
@@ -502,9 +502,17 @@ export async function sendGmailMessage(
     inReplyTo?: string
     references?: string
     threadId?: string
+    attachments?: MimeAttachment[]
   }
 ): Promise<void> {
-  let mime = buildPlainTextMessage(payload)
+  let mime =
+    payload.attachments && payload.attachments.length > 0
+      ? buildMessageWithAttachments(
+          payload,
+          payload.attachments,
+          `everybox-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`
+        )
+      : buildPlainTextMessage(payload)
   const cleanRefs = sanitizeReferencesHeader(payload.references)
   if (cleanRefs) {
     const splitIdx = mime.indexOf('\r\n\r\n')
@@ -526,4 +534,42 @@ export async function sendGmailMessage(
     method: 'POST',
     body: JSON.stringify(body)
   })
+}
+
+function collectAttachmentParts(part: GmailPart | undefined, out: GmailPart[]): void {
+  if (!part) return
+  if (part.filename && part.filename.trim().length > 0) out.push(part)
+  for (const child of part.parts || []) collectAttachmentParts(child, out)
+}
+
+/**
+ * One attachment of a Gmail message as standard base64. The part is found again by its place among
+ * the message's attachments, checked against the file name, because Gmail's part ids do not last.
+ */
+export async function fetchGmailAttachmentBase64(
+  accountId: string,
+  gmailMessageId: string,
+  filename: string,
+  index: number
+): Promise<string> {
+  const { data: msg } = await gmailFetch<{ payload?: GmailPart }>(
+    accountId,
+    `/messages/${encodeURIComponent(gmailMessageId)}?format=full`
+  )
+  const parts: GmailPart[] = []
+  collectAttachmentParts(msg.payload, parts)
+  const part = parts[index]?.filename === filename ? parts[index] : parts.find((p) => p.filename === filename)
+  if (!part) throw new Error('That attachment is no longer on the message.')
+  let data = part.body?.data
+  if (!data) {
+    if (!part.body?.attachmentId) throw new Error('Gmail did not give this attachment.')
+    const res = await gmailFetch<{ data?: string }>(
+      accountId,
+      `/messages/${encodeURIComponent(gmailMessageId)}/attachments/${encodeURIComponent(part.body.attachmentId)}`
+    )
+    data = res.data.data
+  }
+  if (!data) throw new Error('The attachment was empty.')
+  const std = data.replace(/-/g, '+').replace(/_/g, '/')
+  return std + '='.repeat((4 - (std.length % 4)) % 4)
 }

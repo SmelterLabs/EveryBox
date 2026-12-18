@@ -54,3 +54,55 @@ export function buildPlainTextMessage(m: {
     m.bodyText
   ].join('\r\n')
 }
+
+export interface MimeAttachment {
+  filename: string
+  mimeType: string
+  /** The file's bytes in standard base64, with or without line breaks */
+  base64: string
+}
+
+/**
+ * The same message with files attached: a multipart/mixed message whose first part is the text.
+ * `boundary` must be random text that cannot appear in the message; file names and types are cleaned
+ * so neither can add a header.
+ */
+export function buildMessageWithAttachments(
+  m: Parameters<typeof buildPlainTextMessage>[0],
+  attachments: MimeAttachment[],
+  boundary: string
+): string {
+  const plain = buildPlainTextMessage(m)
+  if (attachments.length === 0) return plain
+  if (!/^[A-Za-z0-9'()+_,.\/:=?-]{8,70}$/.test(boundary)) throw new Error('Invalid MIME boundary.')
+  const split = plain.indexOf('\r\n\r\n')
+  const headers = plain
+    .slice(0, split)
+    .split('\r\n')
+    .filter((line) => !/^Content-Type:/i.test(line))
+  const parts: string[] = [
+    `--${boundary}`,
+    'Content-Type: text/plain; charset="UTF-8"',
+    'Content-Transfer-Encoding: 8bit',
+    '',
+    m.bodyText
+  ]
+  for (const att of attachments) {
+    const name = att.filename.replace(/[\r\n\0]/g, '').trim() || 'attachment'
+    // Quoted form for old readers (plain characters only) plus the full name for everyone else
+    const asciiName = name.replace(/[^\x20-\x7e]/g, '_').replace(/["\\]/g, '_')
+    const encodedName = encodeURIComponent(name).replace(/['()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`)
+    const type = /^[\w.+-]+\/[\w.+-]+$/.test(att.mimeType) ? att.mimeType : 'application/octet-stream'
+    const data = att.base64.replace(/[^A-Za-z0-9+/=]/g, '')
+    parts.push(
+      `--${boundary}`,
+      `Content-Type: ${type}; name="${asciiName}"`,
+      'Content-Transfer-Encoding: base64',
+      `Content-Disposition: attachment; filename="${asciiName}"; filename*=UTF-8''${encodedName}`,
+      '',
+      data.replace(/(.{76})/g, '$1\r\n').replace(/\r\n$/, '')
+    )
+  }
+  parts.push(`--${boundary}--`, '')
+  return [...headers, `Content-Type: multipart/mixed; boundary="${boundary}"`, '', ...parts].join('\r\n')
+}

@@ -1,19 +1,31 @@
-import React, { useMemo, useState } from 'react'
+import React, { useEffect, useMemo, useState } from 'react'
 import { Linking, Pressable, StyleSheet, Text, View } from 'react-native'
 import { WebView } from 'react-native-webview'
 import * as Crypto from 'expo-crypto'
-import { Eye, Moon, Shield, Sun } from 'lucide-react-native'
+import { Eye, Moon, Shield, ShieldCheck, Sun } from 'lucide-react-native'
 import { getThemeTokens, type ThemeId } from '@everybox/shared'
 import { buildEmailDocument, linkToOpen } from './emailDocument'
+import { isTrustedImageSender, normalizeTrustedSender } from '../data/composeLogic'
+import { useExtrasStore } from '../store/useExtrasStore'
 
 interface SandboxedEmailViewProps {
   html: string
   themeId: ThemeId
+  /** Who the message is from; lets the person trust this sender's pictures from now on */
+  senderEmail?: string
+  senderName?: string
 }
 
-export const SandboxedEmailView: React.FC<SandboxedEmailViewProps> = ({ html, themeId }) => {
+export const SandboxedEmailView: React.FC<SandboxedEmailViewProps> = ({ html, themeId, senderEmail, senderName }) => {
   const theme = getThemeTokens(themeId)
-  const [allowImages, setAllowImages] = useState(false)
+  const trustedSenders = useExtrasStore((s) => s.trustedImageSenders)
+  const trustImageSender = useExtrasStore((s) => s.trustImageSender)
+  const ensureExtrasLoaded = useExtrasStore((s) => s.ensureLoaded)
+  useEffect(() => ensureExtrasLoaded(), [ensureExtrasLoaded])
+  const [shownOnce, setShownOnce] = useState(false)
+  const senderTrusted = isTrustedImageSender(senderEmail, trustedSenders)
+  const allowImages = shownOnce || senderTrusted
+  const canTrustSender = Boolean(normalizeTrustedSender(senderEmail || ''))
   const [forceLightCanvas, setForceLightCanvas] = useState(false)
   const [height, setHeight] = useState(140)
 
@@ -40,16 +52,33 @@ export const SandboxedEmailView: React.FC<SandboxedEmailViewProps> = ({ html, th
           <View style={styles.bannerLeft}>
             <Shield size={14} color={theme.textMuted} />
             <Text style={[styles.bannerText, { color: theme.textSecondary }]}>
-              Remote images hidden for privacy
+              Pictures in this message are hidden so the sender cannot tell you opened it.
             </Text>
           </View>
-          <Pressable
-            onPress={() => setAllowImages(true)}
-            style={[styles.showBtn, { backgroundColor: theme.accentSoft }]}
-          >
-            <Eye size={13} color={theme.accentText} />
-            <Text style={[styles.showBtnText, { color: theme.accentText }]}>Show</Text>
-          </Pressable>
+          <View style={styles.bannerActions}>
+            <Pressable
+              onPress={() => setShownOnce(true)}
+              accessibilityRole="button"
+              accessibilityLabel="Load images once for this message"
+              style={[styles.showBtn, { backgroundColor: theme.accentSoft }]}
+            >
+              <Eye size={13} color={theme.accentText} />
+              <Text style={[styles.showBtnText, { color: theme.accentText }]}>Load images</Text>
+            </Pressable>
+            {canTrustSender && (
+              <Pressable
+                onPress={() => trustImageSender(senderEmail || '')}
+                accessibilityRole="button"
+                accessibilityLabel={`Always load images from ${senderName || senderEmail}`}
+                style={[styles.showBtn, { borderColor: theme.borderStrong, borderWidth: 1 }]}
+              >
+                <ShieldCheck size={13} color={theme.textPrimary} />
+                <Text numberOfLines={1} style={[styles.showBtnText, { color: theme.textPrimary, flexShrink: 1 }]}>
+                  Always load from this sender
+                </Text>
+              </Pressable>
+            )}
+          </View>
         </View>
       )}
 
@@ -128,24 +157,24 @@ export const SandboxedEmailView: React.FC<SandboxedEmailViewProps> = ({ html, th
 const styles = StyleSheet.create({
   wrap: { marginTop: 10 },
   imageBanner: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
     paddingHorizontal: 10,
-    paddingVertical: 8,
+    paddingVertical: 9,
     borderRadius: 10,
     borderWidth: 1,
-    marginBottom: 8
+    marginBottom: 8,
+    gap: 8
   },
-  bannerLeft: { flexDirection: 'row', alignItems: 'center', gap: 6, flex: 1 },
-  bannerText: { fontSize: 12.5, fontWeight: '500' },
+  bannerLeft: { flexDirection: 'row', alignItems: 'flex-start', gap: 6 },
+  bannerText: { fontSize: 12.5, fontWeight: '500', flex: 1, lineHeight: 17 },
+  bannerActions: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
   showBtn: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 5,
-    paddingHorizontal: 10,
-    paddingVertical: 5,
-    borderRadius: 8
+    paddingHorizontal: 11,
+    minHeight: 36,
+    borderRadius: 8,
+    maxWidth: '100%'
   },
   showBtnText: { fontSize: 12, fontWeight: '700' },
   canvasToggleRow: {

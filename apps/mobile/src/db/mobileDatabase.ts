@@ -1304,6 +1304,8 @@ export function enqueueSendEmail(opts: {
   references?: string
   threadId?: string
   sendAfter?: number
+  attachments?: Array<{ uri: string; name: string; mimeType: string; size: number }>
+  scheduleAt?: number
 }): string {
   const db = getMobileDb()
   const now = Date.now()
@@ -1315,6 +1317,70 @@ export function enqueueSendEmail(opts: {
     [queueId, opts.accountId, opts.threadId || queueId, JSON.stringify(opts), sendAfter, now]
   )
   return queueId
+}
+
+export interface LocalScheduledSend {
+  id: string
+  accountId: string
+  to: string[]
+  subject: string
+  preview: string
+  sendAt: number
+  attachments: Array<{ uri: string }>
+}
+
+/** Messages this device is holding to send later (accounts signed in directly on it). */
+export function listLocalScheduledSends(now = Date.now()): LocalScheduledSend[] {
+  const rows = getMobileDb().getAllSync<Record<string, unknown>>(
+    `SELECT id, account_id, payload_json, send_after FROM offline_queue
+     WHERE action = 'send' AND status = 'pending' AND send_after > ? ORDER BY send_after ASC;`,
+    [now]
+  )
+  const out: LocalScheduledSend[] = []
+  for (const r of rows) {
+    try {
+      const p = JSON.parse(String(r.payload_json)) as {
+        to?: string[]
+        subject?: string
+        bodyText?: string
+        attachments?: Array<{ uri: string }>
+      }
+      out.push({
+        id: String(r.id),
+        accountId: String(r.account_id),
+        to: Array.isArray(p.to) ? p.to : [],
+        subject: p.subject || '',
+        preview: (p.bodyText || '').replace(/\s+/g, ' ').trim().slice(0, 160),
+        sendAt: Number(r.send_after),
+        attachments: Array.isArray(p.attachments) ? p.attachments : []
+      })
+    } catch {
+      // A row that cannot be read is left for the queue to report
+    }
+  }
+  return out
+}
+
+/** Takes a waiting scheduled message off this device's queue; false when it has already gone. */
+export function cancelLocalScheduledSend(id: string): boolean {
+  const res = getMobileDb().runSync(
+    "DELETE FROM offline_queue WHERE id = ? AND action = 'send' AND status = 'pending' AND send_after > ?;",
+    [id, Date.now()]
+  )
+  return res.changes > 0
+}
+
+/** People this device has mail from, matched on name or address, most frequent first. */
+export function searchLocalContacts(query: string, limit = 8): Array<{ email: string; name: string }> {
+  const q = query.trim().toLowerCase().replace(/[%_\\]/g, '')
+  if (!q) return []
+  const rows = getMobileDb().getAllSync<{ from_email: string; from_name: string }>(
+    `SELECT from_email, MAX(from_name) AS from_name FROM messages
+     WHERE is_self = 0 AND from_email LIKE '%@%' AND (LOWER(from_email) LIKE ? OR LOWER(from_name) LIKE ?)
+     GROUP BY LOWER(from_email) ORDER BY COUNT(*) DESC, MAX(sent_at) DESC LIMIT ?;`,
+    [`%${q}%`, `%${q}%`, limit]
+  )
+  return rows.map((r) => ({ email: String(r.from_email).toLowerCase(), name: String(r.from_name || '') }))
 }
 
 function mapQueueRow(r: Record<string, unknown>): OfflineQueueItem {

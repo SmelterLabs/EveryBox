@@ -64,7 +64,10 @@ export const WhenPicker: React.FC<{
   onChange: (next: WhenValue) => void
   theme: EveryBoxThemeTokens
   allowAllDay?: boolean
-}> = ({ value, onChange, theme, allowAllDay = true }) => {
+  /** False when only a moment is being chosen, such as when to send a message */
+  showLength?: boolean
+  startLabel?: string
+}> = ({ value, onChange, theme, allowAllDay = true, showLength = true, startLabel = 'Starts' }) => {
   const timeScroll = useRef<ScrollView>(null)
 
   // Half-hour slots through the day, plus the current time when it sits between two of them
@@ -81,16 +84,21 @@ export const WhenPicker: React.FC<{
   )
 
   const selectedIndex = slots.indexOf(value.startMin)
+  // Brings the chosen time into view once the row has been laid out. Only the first time a sheet
+  // shows a time: scrolling on every tap would move the row under the finger
+  const scrolledToTime = useRef(false)
   useEffect(() => {
-    if (value.allDay || selectedIndex < 0) return
-    // Brings the chosen time into view when the sheet opens
-    const timer = setTimeout(() => {
-      timeScroll.current?.scrollTo({ x: Math.max(0, (selectedIndex - 1) * (CHIP_WIDTH + 6)), animated: false })
-    }, 0)
-    return () => clearTimeout(timer)
-    // Only when the sheet first shows a time; scrolling on every tap would move the row under the finger
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    if (value.allDay) scrolledToTime.current = false
   }, [value.allDay])
+  const showSelectedTime = (): void => {
+    if (scrolledToTime.current || value.allDay || selectedIndex < 0) return
+    scrolledToTime.current = true
+    const lead = allowAllDay ? 1 : 0
+    timeScroll.current?.scrollTo({
+      x: Math.max(0, (selectedIndex + lead - 1) * (CHIP_WIDTH + 6)),
+      animated: false
+    })
+  }
 
   const today = startOfDay(Date.now())
   const dayText = new Date(value.dayStart).toLocaleDateString([], {
@@ -161,10 +169,11 @@ export const WhenPicker: React.FC<{
       </View>
 
       <View style={styles.block}>
-        <Text style={[styles.label, { color: theme.textSecondary }]}>Starts</Text>
+        <Text style={[styles.label, { color: theme.textSecondary }]}>{startLabel}</Text>
         <ScrollView
           ref={timeScroll}
           horizontal
+          onContentSizeChange={showSelectedTime}
           showsHorizontalScrollIndicator={false}
           keyboardShouldPersistTaps="handled"
           contentContainerStyle={styles.chipRow}
@@ -196,7 +205,7 @@ export const WhenPicker: React.FC<{
         </ScrollView>
       </View>
 
-      {!value.allDay && (
+      {!value.allDay && showLength && (
         <View style={styles.block}>
           <Text style={[styles.label, { color: theme.textSecondary }]}>Length</Text>
           <ScrollView

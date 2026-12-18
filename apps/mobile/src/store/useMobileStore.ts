@@ -20,6 +20,8 @@ import {
   type MobileThreadItem
 } from '../data/demoData'
 import { inviteWindow, type InviteResponse } from '../data/calendarLogic'
+import type { OutgoingAttachment } from '../data/composeLogic'
+import { discardPickedFiles } from '../data/attachmentFiles'
 import {
   accountHasCustomFolders,
   destinationLabel,
@@ -189,6 +191,8 @@ export interface SendComposedEmailInput {
   bcc?: string | string[]
   sendAfter?: number
   draftId?: string
+  /** Files picked in the composer; removed from the device once the message has gone */
+  attachments?: OutgoingAttachment[]
 }
 
 function parseRecipientList(input?: string | string[]): string[] | undefined {
@@ -2323,7 +2327,8 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
     cc,
     bcc,
     sendAfter,
-    draftId
+    draftId,
+    attachments
   }) => {
     const label = scheduledLabel
       ? `Scheduled for ${scheduledLabel}`
@@ -2335,13 +2340,22 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
       .map((s) => s.trim())
       .filter((s) => s.includes('@'))
     const isScheduled = typeof sendAfter === 'number' && sendAfter > Date.now()
+    // An account that sends through the desktop hands a scheduled message over straight away: the
+    // computer keeps it and sends it on time even if this phone is off. Other accounts wait here.
+    const heldByDesktop = isScheduled && get().accounts.find((a) => a.id === accountId)?.provider === 'companion'
+    const files = attachments ?? []
 
     scheduleBackgroundFlush(sendKey, 4500, () => {
       if (draftId) {
         get().deleteLocalDraft(draftId)
       }
-      if (get().isDemoMode || recipients.length === 0) return
+      if (get().isDemoMode || recipients.length === 0) {
+        discardPickedFiles(files)
+        return
+      }
       enqueueSendEmail({
+        ...(files.length > 0 ? { attachments: files } : {}),
+        ...(heldByDesktop ? { scheduleAt: sendAfter } : {}),
         accountId,
         to: recipients,
         cc: parseRecipientList(cc),
@@ -2351,9 +2365,9 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
         inReplyTo,
         references,
         threadId: gmailThreadId ? `${accountId}::${gmailThreadId}` : undefined,
-        sendAfter
+        sendAfter: heldByDesktop ? undefined : sendAfter
       })
-      if (!isScheduled) {
+      if (!isScheduled || heldByDesktop) {
         flushQueueWithErrorToast(accountId)
       }
     })
@@ -2362,6 +2376,7 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
       label,
       () => {
         cancelBackgroundFlush(sendKey)
+        discardPickedFiles(files)
       },
       4500
     )
