@@ -473,6 +473,8 @@ interface RawComMeetingInvite {
   organizerEmail?: string
   onlineMeetingUrl?: string
   method?: string
+  /** OlResponseStatus of this user's own answer (2 tentative, 3 accepted, 4 declined) */
+  responseStatus?: number
   attendees?: { name?: string; email?: string; type?: number; status?: number }[]
 }
 
@@ -740,6 +742,11 @@ function Read-FolderMessages($folder, $role, $folderLabel, $limit) {
                 }
               } catch {}
               $mMethod = if ($cls -eq 54) { 'CANCEL' } elseif ($cls -eq 53) { 'REQUEST' } else { 'REPLY' }
+              # This user's own answer: the appointment's ResponseStatus for a request; for a response item
+              # its class (55 = declined, 56 = accepted, 57 = tentative)
+              $mResp = 0
+              if ($cls -eq 53) { try { $mResp = [int]$appt.ResponseStatus } catch {} }
+              elseif ($cls -eq 55) { $mResp = 4 } elseif ($cls -eq 56) { $mResp = 3 } elseif ($cls -eq 57) { $mResp = 2 }
               $mBody = ''
               try {
                 $mBody = [string]$appt.Body
@@ -758,6 +765,7 @@ function Read-FolderMessages($folder, $role, $folderLabel, $limit) {
                 organizerEmail   = (Limit-JsonBytes $mOrgEmail 1024)
                 onlineMeetingUrl = $mUrl
                 method           = $mMethod
+                responseStatus   = $mResp
                 attendees        = @($mAtts)
               }
             }
@@ -1068,7 +1076,7 @@ try {
             organizer: a.status === 1 ? true : undefined
           })),
         method: mi.method,
-        status: mi.method === 'CANCEL' ? 'CANCELLED' : 'NEEDS-ACTION',
+        status: mi.method === 'CANCEL' ? 'CANCELLED' : outlookResponseToInviteStatus(mi.responseStatus),
         rawIcs: ''
       }
     }
@@ -1475,9 +1483,65 @@ try {
   return runPowerShellJson<{ ok: boolean; error?: string }>(script, 30_000)
 }
 
-// "Remove from calendar" for a meeting the organizer cancelled. Only a cancellation notice may delete
-// an appointment, and Outlook itself picks which one: the single occurrence or the whole series.
-export async function removeOutlookCancelledMeeting(entryId: string): Promise<{ ok: boolean; error?: string }> {
+/** Outlook's OlResponseStatus for this user's own answer, as the invite card stores it. */
+export function outlookResponseToInviteStatus(code: number | undefined): CalendarInvite['status'] {
+  if (code === 3) return 'ACCEPTED'
+  if (code === 2) return 'TENTATIVE'
+  if (code === 4) return 'DECLINED'
+  return 'NEEDS-ACTION'
+}
+
+// OlMeetingResponse values for AppointmentItem.Respond
+const OUTLOOK_MEETING_RESPONSE = { tentative: 2, accepted: 3, declined: 4 } as const
+
+/**
+ * Answers a meeting request the way Outlook's own Accept / Tentative / Decline buttons do: the response
+ * goes to the organizer and Outlook updates its calendar (a declined meeting is taken off it).
+ * Respond(response, noUI = true) only builds the response; it is sent explicitly.
+ */
+export async function respondOutlookMeeting(
+  entryId: string,
+  response: 'accepted' | 'tentative' | 'declined'
+): Promise<{ ok: boolean; error?: string }> {
+  if (process.platform !== 'win32') return { ok: false, error: 'Only available on Windows.' }
+  const code = OUTLOOK_MEETING_RESPONSE[response]
+  if (!code) return { ok: false, error: 'Invalid RSVP response.' }
+
+  const script = `
+${PS_COMMON_HELPERS}
+try {
+  $outlook = Get-OutlookApp
+  $ns = $outlook.GetNamespace('MAPI')
+  $item = $ns.GetItemFromID((From-B64 '${toB64(entryId)}'))
+  if ($null -eq $item) { throw 'This invite is no longer in Outlook.' }
+  # 53 = olMeetingRequest
+  if ([int]$item.Class -ne 53) { throw 'This email is not a meeting request.' }
+  $appt = $item.GetAssociatedAppointment($true)
+  if ($null -eq $appt) { throw 'Outlook could not find the meeting on your calendar.' }
+  # 7 = olMeetingReceivedAndCanceled
+  if ([int]$appt.MeetingStatus -eq 7) { throw 'This meeting has been cancelled.' }
+  $reply = $appt.Respond(${code}, $true)
+  if ($null -ne $reply) { $reply.Send() }
+  if (${code} -eq 4) {
+    # Outlook normally removes a declined meeting itself; make sure it is gone
+    try { $appt.Delete() } catch {}
+  }
+  Write-JsonLine @{ ok = $true }
+} catch {
+  Write-JsonLine @{ ok = $false; error = $_.Exception.Message }
+}
+`
+  const [res] = (await runPowerShellJsonLines(script, 45_000)) as { ok: boolean; error?: string }[]
+  return res || { ok: false, error: 'Outlook did not answer.' }
+}
+
+// "Remove from calendar" for a meeting the organizer cancelled, or an update that no longer lists this
+// user. Outlook itself picks the appointment (the single occurrence or the whole series), and only one
+// it shows as cancelled, or a request whose attendees no longer include `selfEmail`, is deleted.
+export async function removeOutlookCancelledMeeting(
+  entryId: string,
+  selfEmail = ''
+): Promise<{ ok: boolean; error?: string }> {
   if (process.platform !== 'win32') return { ok: false, error: 'Only available on Windows.' }
 
   const script = `
@@ -1487,11 +1551,29 @@ try {
   $ns = $outlook.GetNamespace('MAPI')
   $item = $ns.GetItemFromID((From-B64 '${toB64(entryId)}'))
   if ($null -eq $item) { throw 'Message not found in Outlook.' }
+  $cls = [int]$item.Class
   # 54 = olMeetingCancellation
-  if ([int]$item.Class -ne 54) { throw 'This email is not a meeting cancellation.' }
-  $appt = $item.GetAssociatedAppointment($false)
-  # 7 = olMeetingReceivedAndCanceled: an appointment Outlook does not itself show as cancelled is left alone
-  if ($null -ne $appt -and [int]$appt.MeetingStatus -eq 7) { $appt.Delete() }
+  if ($cls -eq 54) {
+    $appt = $item.GetAssociatedAppointment($false)
+    # 7 = olMeetingReceivedAndCanceled: an appointment Outlook does not itself show as cancelled is left alone
+    if ($null -ne $appt -and [int]$appt.MeetingStatus -eq 7) { $appt.Delete() }
+  } elseif ($cls -eq 53) {
+    # A request: only when Outlook shows the meeting cancelled, or the request no longer lists this user
+    $appt = $item.GetAssociatedAppointment($false)
+    if ($null -eq $appt) { throw 'Outlook could not find the meeting on your calendar.' }
+    $self = (From-B64 '${toB64(selfEmail.trim().toLowerCase())}')
+    $listed = $false
+    foreach ($r in $item.Recipients) {
+      $a = ''
+      try { $a = [string]$r.PropertyAccessor.GetProperty('http://schemas.microsoft.com/mapi/proptag/0x39FE001E') } catch {}
+      if (-not $a) { try { $a = [string]$r.Address } catch {} }
+      if ($a -and $a.Trim().ToLower() -eq $self) { $listed = $true; break }
+    }
+    if ([int]$appt.MeetingStatus -eq 7 -or ($self -and -not $listed)) { $appt.Delete() }
+    else { throw 'Outlook still shows you invited to this meeting.' }
+  } else {
+    throw 'This email is not a meeting cancellation.'
+  }
   Write-JsonLine @{ ok = $true }
 } catch {
   Write-JsonLine @{ ok = $false; error = $_.Exception.Message }

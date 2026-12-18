@@ -75,6 +75,7 @@ import {
 } from './calendar/EventEditorModal'
 import { extractEventDraftFromSelection } from './calendar/selectionEventParser'
 import { stripHiddenCharacters } from '../../../../packages/shared/src/classifier'
+import { findOwnAnswerInThread, getInviteCardActions } from '../../../../packages/shared/src/invite-actions'
 
 function formatImplicitEventTime(startIso: string, endIso?: string): string {
   const start = new Date(startIso)
@@ -1687,8 +1688,27 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
                         : null
                     const organizerLabel = inv.organizerName || inv.organizerEmail
                     const attendeeCount = inv.attendees?.length || 0
-                    const descPreview = inv.description?.trim()
-                    const isCancelled = inv.status === 'CANCELLED' || inv.method === 'CANCEL'
+                    const squash = (t: string) => t.replace(/\s+/g, ' ').trim().toLowerCase()
+                    const rawDesc = inv.description?.trim()
+                    // The email body usually carries the same text (Teams and Google invites); show it once
+                    const descPreview =
+                      rawDesc && !squash(m.bodyText || '').includes(squash(rawDesc).slice(0, 200)) ? rawDesc : undefined
+                    const msgAccount = accounts.find((a) => a.id === m.accountId)
+                    const linkedCalendarEvent = inv.calendarEventId
+                      ? threadCalendarEvents.find((ev) => ev.id === inv.calendarEventId)
+                      : undefined
+                    const inviteActions = getInviteCardActions({
+                      invite: inv,
+                      account: msgAccount,
+                      linkedEvent: linkedCalendarEvent,
+                      removed: Boolean(removedInviteIds[m.id]),
+                      threadAnswer: findOwnAnswerInThread(selectedThread.messages, inv, m.date, msgAccount?.email)
+                    })
+                    const isCancelled = inviteActions.cancelled
+                    const isOrganizerSelf = inviteActions.isOrganizer
+                    const supportsRsvp = inviteActions.canRsvp
+                    const canRemove = inviteActions.canRemove
+                    const inviteAnswer = inviteActions.answer
                     const invStartMs = Date.parse(inv.startIso)
                     const invParsedEndMs = Date.parse(inv.endIso)
                     const invEndMs =
@@ -1731,37 +1751,12 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
                         setRsvpBusyKey((cur) => (cur === busyKey ? null : cur))
                       }
                     }
-                    // Classic Outlook keeps a cancelled meeting on the calendar until it is removed
-                    const msgAccount = accounts.find((a) => a.id === m.accountId)
-                    const linkedCalendarEvent = inv.calendarEventId
-                      ? threadCalendarEvents.find((ev) => ev.id === inv.calendarEventId)
-                      : undefined
-                    const supportsRsvp =
-                      Boolean(
-                        msgAccount &&
-                          (msgAccount.isDemo || msgAccount.provider === 'gmail' || msgAccount.provider === 'imap')
-                      ) &&
-                      (!linkedCalendarEvent ||
-                        linkedCalendarEvent.source === 'google' ||
-                        linkedCalendarEvent.source === 'caldav' ||
-                        (linkedCalendarEvent.source === 'local' &&
-                          !linkedCalendarEvent.readOnly &&
-                          msgAccount?.provider === 'imap'))
-                    const isOrganizerSelf = Boolean(
-                      msgAccount &&
-                        inv.organizerEmail &&
-                        inv.organizerEmail.trim().toLowerCase() === msgAccount.email.trim().toLowerCase()
-                    )
-                    const canRemove =
-                      isCancelled &&
-                      !removedInviteIds[m.id] &&
-                      Boolean(inv.calendarEventId || msgAccount?.provider === 'outlook-local')
                     return (
                       <div
                         className="mt-4 rounded-xl border p-3.5"
                         style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-strong)' }}
                       >
-                        <div className="flex flex-wrap items-start justify-between gap-3">
+                        <div className="flex flex-col gap-3">
                           <div className="flex min-w-0 flex-1 items-start gap-3">
                             <div
                               className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-lg"
@@ -1784,7 +1779,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
                                       color: 'var(--danger)'
                                     }}
                                   >
-                                    Cancelled
+                                    {inv.removedFromMeeting ? 'You were removed from this meeting' : 'Cancelled'}
                                   </span>
                                 )}
                                 {inv.calendarEventId && inv.calendarMismatch && !isCancelled && (
@@ -1798,7 +1793,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
                                     <AlertTriangle size={10} /> This email's link or organizer differs from your calendar
                                   </span>
                                 )}
-                                {inv.calendarEventId && !inv.calendarMismatch && !isCancelled && (
+                                {inviteActions.showOnCalendar && (
                                   <span
                                     className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium"
                                     style={{ background: 'var(--accent-soft)', color: 'var(--accent-text)' }}
@@ -1806,7 +1801,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
                                     <Check size={10} /> On your calendar
                                   </span>
                                 )}
-                                {!isCancelled && inv.status === 'ACCEPTED' && (
+                                {inviteAnswer === 'ACCEPTED' && (
                                   <span
                                     className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium"
                                     style={{
@@ -1817,7 +1812,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
                                     <Check size={10} /> Accepted
                                   </span>
                                 )}
-                                {!isCancelled && inv.status === 'TENTATIVE' && (
+                                {inviteAnswer === 'TENTATIVE' && (
                                   <span
                                     className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium"
                                     style={{
@@ -1828,7 +1823,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
                                     Maybe
                                   </span>
                                 )}
-                                {!isCancelled && inv.status === 'DECLINED' && (
+                                {inviteAnswer === 'DECLINED' && (
                                   <span
                                     className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium"
                                     style={{
@@ -1894,7 +1889,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
                               )}
                             </div>
                           </div>
-                          <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                          <div className="flex flex-wrap items-center gap-1.5 pl-12">
                             {canRemove && (
                               <button
                                 type="button"
@@ -1920,7 +1915,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
                                 {removingInviteId === m.id ? 'Removing…' : 'Remove from calendar'}
                               </button>
                             )}
-                            {isCancelled && removedInviteIds[m.id] && (
+                            {inviteActions.removed && (
                               <span
                                 className="inline-flex items-center gap-1 text-[12px]"
                                 style={{ color: 'var(--text-secondary)' }}
@@ -1942,69 +1937,49 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
                                 <Video size={13} /> Join Meeting
                               </button>
                             )}
-                            {!isCancelled && !inv.calendarMismatch && supportsRsvp && (
-                              <>
-                                <button
-                                  type="button"
-                                  disabled={isRsvpBusy}
-                                  aria-pressed={inv.status === 'ACCEPTED'}
-                                  onClick={() => void handleInviteRsvp('accepted')}
-                                  className="rounded-lg px-2.5 py-1.5 text-[12px] font-semibold transition hover:opacity-90 disabled:opacity-50"
-                                  style={
-                                    inv.status === 'ACCEPTED'
-                                      ? {
-                                          background: 'var(--success-soft, color-mix(in srgb, var(--success) 16%, transparent))',
-                                          color: 'var(--success)',
-                                          border: '1px solid var(--success-border, color-mix(in srgb, var(--success) 45%, transparent))'
+                            {supportsRsvp && (
+                              <div
+                                role="group"
+                                aria-label={inviteAnswer ? 'Change your answer' : 'Answer this invite'}
+                                className="inline-flex items-center gap-1.5"
+                              >
+                                {([
+                                  ['accepted', 'ACCEPTED', 'Accept', 'Accepting…', 'var(--success)'],
+                                  ['tentative', 'TENTATIVE', 'Maybe', 'Saving…', 'var(--warning-text, var(--warning, #e5a424))'],
+                                  ['declined', 'DECLINED', 'Decline', 'Declining…', 'var(--danger)']
+                                ] as const).map(([response, status, label, busyLabel, tone]) => {
+                                  const chosen = inviteAnswer === status
+                                  // Unanswered: Accept is the main action. Answered: the current answer is marked.
+                                  const style: React.CSSProperties = chosen
+                                    ? {
+                                        background: `color-mix(in srgb, ${tone} 16%, transparent)`,
+                                        color: tone,
+                                        border: `1px solid color-mix(in srgb, ${tone} 50%, transparent)`
+                                      }
+                                    : response === 'accepted' && !inviteAnswer
+                                      ? { background: 'var(--accent-btn)', color: '#ffffff', border: '1px solid transparent' }
+                                      : {
+                                          background: 'var(--bg-main)',
+                                          color: 'var(--text-primary)',
+                                          border: '1px solid var(--border-strong)'
                                         }
-                                      : !inv.meetingUrl
-                                        ? { background: 'var(--accent-btn)', color: '#ffffff' }
-                                        : {
-                                            background: 'var(--bg-main)',
-                                            color: 'var(--text-primary)',
-                                            border: '1px solid var(--border-strong)'
-                                          }
-                                  }
-                                >
-                                  {rsvpBusyKey === `${m.id}:accepted` ? 'Accepting…' : 'Accept'}
-                                </button>
-                                <button
-                                  type="button"
-                                  disabled={isRsvpBusy}
-                                  aria-pressed={inv.status === 'TENTATIVE'}
-                                  onClick={() => void handleInviteRsvp('tentative')}
-                                  className="rounded-lg border px-2.5 py-1.5 text-[12px] font-medium transition hover:bg-[var(--bg-hover)] disabled:opacity-50"
-                                  style={
-                                    inv.status === 'TENTATIVE'
-                                      ? {
-                                          background: 'var(--warning-soft, color-mix(in srgb, var(--warning, #f5b841) 16%, transparent))',
-                                          borderColor: 'var(--warning-border, color-mix(in srgb, var(--warning, #f5b841) 45%, transparent))',
-                                          color: 'var(--warning-text, var(--warning, #e5a424))'
-                                        }
-                                      : { borderColor: 'var(--border-strong)', color: 'var(--text-primary)' }
-                                  }
-                                >
-                                  {rsvpBusyKey === `${m.id}:tentative` ? 'Saving…' : 'Maybe'}
-                                </button>
-                                <button
-                                  type="button"
-                                  disabled={isRsvpBusy}
-                                  aria-pressed={inv.status === 'DECLINED'}
-                                  onClick={() => void handleInviteRsvp('declined')}
-                                  className="rounded-lg border px-2.5 py-1.5 text-[12px] font-medium transition hover:bg-[var(--bg-hover)] disabled:opacity-50"
-                                  style={
-                                    inv.status === 'DECLINED'
-                                      ? {
-                                          background: 'var(--danger-soft, color-mix(in srgb, var(--danger) 14%, transparent))',
-                                          borderColor: 'var(--danger-border, color-mix(in srgb, var(--danger) 40%, transparent))',
-                                          color: 'var(--danger)'
-                                        }
-                                      : { borderColor: 'var(--border-strong)', color: 'var(--text-primary)' }
-                                  }
-                                >
-                                  {rsvpBusyKey === `${m.id}:declined` ? 'Declining…' : 'Decline'}
-                                </button>
-                              </>
+                                  return (
+                                    <button
+                                      key={response}
+                                      type="button"
+                                      disabled={isRsvpBusy}
+                                      aria-pressed={chosen}
+                                      onClick={() => void handleInviteRsvp(response)}
+                                      title={chosen ? `Your answer: ${label}` : `${label} and tell the organizer`}
+                                      className="inline-flex items-center gap-1 rounded-xl px-3 py-1.5 text-[12px] font-semibold transition hover:opacity-90 disabled:opacity-50"
+                                      style={style}
+                                    >
+                                      {chosen && <Check size={12} aria-hidden="true" />}
+                                      {rsvpBusyKey === `${m.id}:${response}` ? busyLabel : label}
+                                    </button>
+                                  )
+                                })}
+                              </div>
                             )}
                             {!isCancelled && (
                               <button

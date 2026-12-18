@@ -659,10 +659,10 @@ describe('ThreadReader RSVP bridge, conflict warnings, and implicit-event review
     expect(container.querySelector('#event-editor-title')).toBeNull()
   })
 
-  it('hides RSVP buttons for unsupported account providers (e.g. outlook-local) while keeping Add to calendar and Reply', async () => {
+  it('hides RSVP buttons for account types that cannot answer invites while keeping Add to calendar and Reply', async () => {
     const outlookAccount = makeAccount({
       id: 'acc-outlook',
-      provider: 'outlook-local',
+      provider: 'microsoft',
       name: 'Outlook',
       email: 'alex@corp.example'
     })

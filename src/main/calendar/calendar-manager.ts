@@ -44,7 +44,8 @@ import {
 } from './caldav-sync'
 import { extractMeetingUrl, normalizeEventDescription } from './calendar-utils'
 import { importOutlookCalendar, listOutlookCalendars } from './outlook-import'
-import { removeOutlookCancelledMeeting } from '../mail/outlook-com-sync'
+import { removeOutlookCancelledMeeting, respondOutlookMeeting } from '../mail/outlook-com-sync'
+import { isInviteCancelled } from '../../../packages/shared/src/invite-actions'
 
 /** Sends one message from an account; the mail side of the app provides it (`SyncManager.sendEmail`). */
 export type CalendarMailSender = (payload: SendEmailPayload) => Promise<{ ok: boolean; error?: string }>
@@ -536,7 +537,7 @@ export class CalendarManager {
     const message = this.db.getThreadDetail(threadId)?.messages.find((m) => m.id === messageId)
     const invite = message?.calendarInvite
     if (!message || !invite) return { ok: false, error: 'Invite not found.' }
-    if (invite.status === 'CANCELLED' || invite.method?.toUpperCase() === 'CANCEL') {
+    if (isInviteCancelled(invite)) {
       return { ok: false, error: 'Cannot RSVP to a cancelled meeting.' }
     }
     if (invite.calendarMismatch) {
@@ -545,8 +546,30 @@ export class CalendarManager {
 
     const account = this.db.getAccount(message.accountId)
     if (!account) return { ok: false, error: 'Account not found.' }
+    const organizerEmail = (invite.organizerEmail || '').trim().toLowerCase()
+    if (organizerEmail && organizerEmail === account.email.trim().toLowerCase()) {
+      return { ok: false, error: 'You organized this meeting.' }
+    }
 
     const inviteStatus = this.toInviteRsvpStatus(response)
+
+    // Classic Outlook answers through Outlook itself, which notifies the organizer and updates its calendar
+    if (account.provider === 'outlook-local' && !account.isDemo) {
+      const method = invite.method?.toUpperCase()
+      if (method && method !== 'REQUEST') return { ok: false, error: 'This email is not a meeting request.' }
+      try {
+        const res = await respondOutlookMeeting(message.remoteId, response)
+        if (!res?.ok) return { ok: false, error: res?.error || 'Outlook could not send the response.' }
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) }
+      }
+      this.db.updateMessageInviteStatus(message.id, inviteStatus)
+      if (account.caldavUrl) {
+        // The answer is already sent; a calendar refresh that fails only delays the Calendar view
+        await importOutlookCalendar(account.caldavUrl, account, this.db).catch(() => undefined)
+      }
+      return { ok: true, eventId: invite.calendarEventId }
+    }
 
     if (invite.calendarEventId) {
       const res = await this.respondToEvent(invite.calendarEventId, response)
@@ -862,7 +885,8 @@ export class CalendarManager {
     const message = this.db.getThreadDetail(threadId)?.messages.find((m) => m.id === messageId)
     const invite = message?.calendarInvite
     if (!message || !invite) return { ok: false, error: 'Invite not found.' }
-    if (invite.status !== 'CANCELLED' && invite.method?.toUpperCase() !== 'CANCEL') {
+    // `removedFromMeeting` is set only when reading the invite against the calendar (an update that no longer lists the user)
+    if (!isInviteCancelled(invite)) {
       return { ok: false, error: 'This meeting has not been cancelled.' }
     }
     if (invite.calendarMismatch) {
@@ -872,10 +896,19 @@ export class CalendarManager {
       }
     }
     const account = this.db.getAccount(message.accountId)
+    // Demo accounts never reach a real calendar app
+    if (account?.isDemo) {
+      if (invite.calendarEventId) this.db.deleteCalendarEvent(invite.calendarEventId)
+      this.db.markMessageInviteRemoved(message.id)
+      return { ok: true }
+    }
     if (account?.provider === 'outlook-local') {
-      const res = await removeOutlookCancelledMeeting(message.remoteId)
-      if (!res.ok) return res
-      if (account.caldavUrl) await importOutlookCalendar(account.caldavUrl, account, this.db)
+      const res = await removeOutlookCancelledMeeting(message.remoteId, account.email)
+      if (!res?.ok) return res || { ok: false, error: 'Outlook did not answer.' }
+      // EveryBox's own copy goes too, even when the Outlook calendar is not imported
+      if (invite.calendarEventId) this.db.deleteCalendarEvent(invite.calendarEventId)
+      if (account.caldavUrl) await importOutlookCalendar(account.caldavUrl, account, this.db).catch(() => undefined)
+      this.db.markMessageInviteRemoved(message.id)
       return { ok: true }
     }
     if (!message.senderVerified) {
@@ -899,7 +932,9 @@ export class CalendarManager {
         error: 'Refusing to remove calendar event because the sender does not match the event organizer.'
       }
     }
-    return this.deleteEvent(invite.calendarEventId)
+    const res = await this.deleteEvent(invite.calendarEventId)
+    if (res.ok) this.db.markMessageInviteRemoved(message.id)
+    return res
   }
 
   async updateEvent(payload: UpdateCalendarEventPayload): Promise<{ ok: boolean; error?: string }> {

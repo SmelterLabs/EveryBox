@@ -465,6 +465,19 @@ try {
         addFallback(ev.optionalAttendees, true)
       }
 
+      // An attendee's copy lists everyone with no real answer; this user's own answer is the
+      // appointment's ResponseStatus (2 tentative, 3 accepted, 4 declined)
+      const selfAnswer =
+        ev.responseStatus === 2 || ev.responseStatus === 3 || ev.responseStatus === 4
+          ? normalizeAttendeeStatus(ev.responseStatus)
+          : undefined
+      const selfKey = (account.email || '').trim().toLowerCase()
+      if (selfAnswer && selfKey) {
+        for (const a of attendees) {
+          if (!a.organizer && a.email.trim().toLowerCase() === selfKey) a.status = selfAnswer
+        }
+      }
+
       const rtfUrls = (Array.isArray(ev.rtfUrls) ? ev.rtfUrls : ev.rtfUrls ? [String(ev.rtfUrls)] : [])
         .map((u) => cleanExtractedUrl(String(u)))
         .filter((u) => /^https?:\/\//i.test(u))
