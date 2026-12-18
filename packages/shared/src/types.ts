@@ -292,6 +292,10 @@ export interface CalendarInvite {
   calendarEventId?: string
   /** Set when the email's meeting link or organizer differs from the matched calendar event's. */
   calendarMismatch?: boolean
+  /** An update from the organizer that no longer lists this user: treated as a cancellation for them. */
+  removedFromMeeting?: boolean
+  /** The user already took this meeting off their calendar from the invite card. */
+  removedFromCalendar?: boolean
   rawIcs: string
 }
 

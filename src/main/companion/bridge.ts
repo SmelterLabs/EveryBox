@@ -25,6 +25,7 @@ import type {
 } from '../../shared/types'
 import { parseNaturalLanguageSearch } from '../ai/nl-search'
 import { extractMeetingUrl, normalizeEventDescription } from '../calendar/calendar-utils'
+import { getInviteCardActions } from '../../../packages/shared/src/invite-actions'
 import { parseSendEmailPayload } from '../security/ipc-input'
 import { parseAutopilotRule } from '../security/guards'
 import {
@@ -162,10 +163,8 @@ const INVITE_ATTENDEES_MAX = 50
  * out. The raw calendar file stays on the desktop, which sends it when an invite is forwarded.
  */
 function invitePayload(invite: CalendarInvite, account: Account | null | undefined): Record<string, unknown> {
-  const cancelled = invite.status === 'CANCELLED' || invite.method?.toUpperCase() === 'CANCEL'
-  const organizerEmail = (invite.organizerEmail || '').trim().toLowerCase()
-  const isOrganizer = Boolean(account && organizerEmail && organizerEmail === account.email.trim().toLowerCase())
-  const rsvpProvider = Boolean(account && (account.provider === 'gmail' || account.provider === 'imap'))
+  const actions = getInviteCardActions({ invite, account })
+  const { cancelled, isOrganizer } = actions
   return {
     uid: invite.uid,
     summary: invite.summary,
@@ -184,11 +183,12 @@ function invitePayload(invite: CalendarInvite, account: Account | null | undefin
     })),
     attendeeCount: (invite.attendees || []).length,
     method: invite.method,
-    status: invite.status,
+    // The phone reads a removed attendee as a cancellation, and an answer found on the calendar as the status
+    status: cancelled ? 'CANCELLED' : actions.answer || invite.status,
     calendarEventId: invite.calendarEventId,
     calendarMismatch: Boolean(invite.calendarMismatch),
-    canRsvp: !cancelled && !invite.calendarMismatch && rsvpProvider,
-    canRemoveCancelled: cancelled && Boolean(invite.calendarEventId || account?.provider === 'outlook-local'),
+    canRsvp: actions.canRsvp,
+    canRemoveCancelled: actions.canRemove,
     canProposeNewTime: !cancelled && !isOrganizer,
     canForward: !cancelled && Boolean(invite.rawIcs)
   }
