@@ -8,7 +8,7 @@ import {
 } from '@everybox/shared/companion'
 import type { GmailNormalizedMessage } from './gmailRest'
 import type { StoredAccount, StoredCalendarEventRow } from '../db/mobileDatabase'
-import type { MobileFolder, MobileFolderRole } from '../data/demoData'
+import type { MobileFolder, MobileFolderRole, MobileImplicitEvent, MobileInvite } from '../data/demoData'
 
 export interface CompanionDesktopAccount {
   id: string
@@ -257,9 +257,11 @@ interface CompanionWireThread {
   isRead: boolean
   isStarred: boolean
   isReplied: boolean
+  implicitEvent?: unknown
   messages: Array<{
     id: string
     remoteId: string
+    calendarInvite?: unknown
     messageId?: string
     messageIdHeader?: string
     folderRole?: string
@@ -288,6 +290,69 @@ interface CompanionWireThread {
       size: number
     }>
   }>
+}
+
+function text(raw: unknown, max: number): string {
+  return typeof raw === 'string' ? raw.slice(0, max) : ''
+}
+
+/** A meeting invite as the desktop sends it; anything without an id, a title or valid times is dropped. */
+export function parseCompanionInvite(raw: unknown): MobileInvite | null {
+  if (!raw || typeof raw !== 'object') return null
+  const v = raw as Record<string, unknown>
+  const uid = text(v.uid, 1000)
+  const startIso = text(v.startIso, 64)
+  const endIso = text(v.endIso, 64)
+  if (!uid || !Number.isFinite(Date.parse(startIso)) || !Number.isFinite(Date.parse(endIso))) return null
+  const attendees: MobileInvite['attendees'] = []
+  if (Array.isArray(v.attendees)) {
+    for (const item of v.attendees.slice(0, 50)) {
+      if (!item || typeof item !== 'object') continue
+      const a = item as Record<string, unknown>
+      const email = text(a.email, 320)
+      if (!email) continue
+      attendees.push({ name: text(a.name, 200) || undefined, email, status: text(a.status, 32) || undefined })
+    }
+  }
+  return {
+    uid,
+    summary: text(v.summary, 500) || '(No title)',
+    description: text(v.description, 2000),
+    location: text(v.location, 500),
+    meetingUrl: /^https:\/\//i.test(text(v.meetingUrl, 2000)) ? text(v.meetingUrl, 2000) : undefined,
+    startIso,
+    endIso,
+    allDay: v.allDay === true,
+    organizerEmail: text(v.organizerEmail, 320) || undefined,
+    organizerName: text(v.organizerName, 200) || undefined,
+    attendees,
+    attendeeCount: typeof v.attendeeCount === 'number' ? v.attendeeCount : attendees.length,
+    method: text(v.method, 32) || undefined,
+    status: text(v.status, 32) || undefined,
+    calendarEventId: text(v.calendarEventId, 1000) || undefined,
+    calendarMismatch: v.calendarMismatch === true,
+    canRsvp: v.canRsvp === true,
+    canRemoveCancelled: v.canRemoveCancelled === true,
+    canProposeNewTime: v.canProposeNewTime === true,
+    canForward: v.canForward === true
+  }
+}
+
+export function parseCompanionImplicitEvent(raw: unknown): MobileImplicitEvent | null {
+  if (!raw || typeof raw !== 'object') return null
+  const v = raw as Record<string, unknown>
+  const title = text(v.title, 500)
+  const startIso = text(v.startIso, 64)
+  if (!title || !Number.isFinite(Date.parse(startIso))) return null
+  const endIso = text(v.endIso, 64)
+  return {
+    title,
+    startIso,
+    endIso: Number.isFinite(Date.parse(endIso)) ? endIso : undefined,
+    location: text(v.location, 500) || undefined,
+    confidence: typeof v.confidence === 'number' ? v.confidence : 0,
+    addedEventId: text(v.addedEventId, 1000) || undefined
+  }
 }
 
 function cleanLabels(raw: unknown): string[] {
@@ -339,6 +404,8 @@ function normalizeCompanionThreads(
     const threadScamWarning = t.scamWarning ?? null
     const threadTrackersBlocked = typeof t.trackersBlocked === 'number' ? t.trackersBlocked : undefined
     const threadListUnsubscribe = t.listUnsubscribe ?? null
+    // The desktop always says whether there is one, so "none" clears what was stored
+    const threadImplicitEvent = parseCompanionImplicitEvent(t.implicitEvent)
 
     for (const m of t.messages || []) {
       const toAddresses = m.to || []
@@ -393,7 +460,9 @@ function normalizeCompanionThreads(
         threadLabels,
         threadIsRead: Boolean(t.isRead),
         threadIsStarred: Boolean(t.isStarred),
-        threadIsReplied: Boolean(t.isReplied)
+        threadIsReplied: Boolean(t.isReplied),
+        calendarInvite: parseCompanionInvite(m.calendarInvite),
+        threadImplicitEvent
       })
     }
   }
@@ -711,4 +780,116 @@ export async function deleteCompanionCalendarEvent(
     ok: data.ok !== false,
     error: typeof data.error === 'string' ? data.error : undefined
   }
+}
+
+export async function updateCompanionCalendarEvent(
+  account: StoredAccount,
+  desktopEventId: string,
+  payload: { title: string; startAt: number; endAt: number; allDay: boolean; location?: string; description?: string }
+): Promise<void> {
+  const { baseUrl } = companionTarget(account)
+  const creds = await loadCredentials(account.id)
+  await callBridge(baseUrl, creds.key, creds.deviceId, '/calendar/update', {
+    eventId: desktopEventId,
+    title: payload.title,
+    startAt: payload.startAt,
+    endAt: payload.endAt,
+    allDay: payload.allDay,
+    location: payload.location ?? '',
+    description: payload.description ?? ''
+  })
+}
+
+/** Adds the meeting the desktop found in a conversation to that account's calendar; returns its id there. */
+export async function createCompanionEventFromImplicit(
+  account: StoredAccount,
+  desktopThreadId: string
+): Promise<string | null> {
+  const { baseUrl } = companionTarget(account)
+  const creds = await loadCredentials(account.id)
+  const data = await callBridge(baseUrl, creds.key, creds.deviceId, '/calendar/create-from-implicit', {
+    threadId: desktopThreadId
+  })
+  return typeof data.id === 'string' ? data.id : null
+}
+
+/** One invite on the desktop, named by its conversation and message there. */
+export interface CompanionInviteRef {
+  account: StoredAccount
+  desktopThreadId: string
+  desktopMessageId: string
+}
+
+async function callInvite(
+  ref: CompanionInviteRef,
+  path: string,
+  extra: Record<string, unknown> = {}
+): Promise<Record<string, unknown>> {
+  const { baseUrl } = companionTarget(ref.account)
+  const creds = await loadCredentials(ref.account.id)
+  return callBridge(baseUrl, creds.key, creds.deviceId, path, {
+    threadId: ref.desktopThreadId,
+    messageId: ref.desktopMessageId,
+    ...extra
+  })
+}
+
+export async function respondCompanionInvite(
+  ref: CompanionInviteRef,
+  response: 'accepted' | 'tentative' | 'declined'
+): Promise<{ eventId: string | null }> {
+  const data = await callInvite(ref, '/invite/respond', { response })
+  return { eventId: typeof data.eventId === 'string' ? data.eventId : null }
+}
+
+export interface CompanionInviteConflict {
+  id: string
+  title: string
+  startAt: number
+  endAt: number
+  calendarName: string
+}
+
+/** The calendar entries, across every account the desktop shares, that overlap an invite. */
+export async function fetchCompanionInviteConflicts(ref: CompanionInviteRef): Promise<CompanionInviteConflict[]> {
+  const data = await callInvite(ref, '/invite/conflicts')
+  if (!Array.isArray(data.conflicts)) return []
+  const out: CompanionInviteConflict[] = []
+  for (const item of data.conflicts.slice(0, 20)) {
+    if (!item || typeof item !== 'object') continue
+    const c = item as Record<string, unknown>
+    if (typeof c.startAt !== 'number' || typeof c.endAt !== 'number') continue
+    out.push({
+      id: text(c.id, 1000),
+      title: text(c.title, 500) || '(No title)',
+      startAt: c.startAt,
+      endAt: c.endAt,
+      calendarName: text(c.calendarName, 200)
+    })
+  }
+  return out
+}
+
+export async function removeCompanionCancelledInvite(ref: CompanionInviteRef): Promise<void> {
+  await callInvite(ref, '/invite/remove-cancelled')
+}
+
+/** `counter`: sent as a calendar counter-proposal. `email`: sent as an email with the time attached. */
+export async function proposeCompanionInviteTime(
+  ref: CompanionInviteRef,
+  proposal: { startAt: number; endAt: number; comment?: string }
+): Promise<'counter' | 'email'> {
+  const data = await callInvite(ref, '/invite/propose-time', {
+    startAt: proposal.startAt,
+    endAt: proposal.endAt,
+    ...(proposal.comment ? { comment: proposal.comment } : {})
+  })
+  return data.delivery === 'email' ? 'email' : 'counter'
+}
+
+export async function forwardCompanionInvite(
+  ref: CompanionInviteRef,
+  payload: { to: string[]; note?: string }
+): Promise<void> {
+  await callInvite(ref, '/invite/forward', { to: payload.to, ...(payload.note ? { note: payload.note } : {}) })
 }

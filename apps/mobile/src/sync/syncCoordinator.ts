@@ -488,6 +488,8 @@ function buildRecordsFromNormalized(
         // Undefined for sources that do not sync folder names or labels, which leaves stored values alone
         folderName: m.folderName,
         labelsJson: m.labels ? JSON.stringify(m.labels) : undefined,
+        calendarInviteJson:
+          m.calendarInvite === undefined ? undefined : m.calendarInvite ? JSON.stringify(m.calendarInvite) : null,
         messageIdHeader: m.messageIdHeader,
         fromName: m.fromName,
         fromEmail: m.fromEmail,
@@ -533,6 +535,12 @@ function buildRecordsFromNormalized(
       category,
       folderRole,
       labelsJson: latest.threadLabels ? JSON.stringify(latest.threadLabels) : undefined,
+      implicitEventJson:
+        latest.threadImplicitEvent === undefined
+          ? undefined
+          : latest.threadImplicitEvent
+            ? JSON.stringify(latest.threadImplicitEvent)
+            : null,
       signInCode,
       scamWarning,
       listUnsubscribe: threadListUnsubscribe,

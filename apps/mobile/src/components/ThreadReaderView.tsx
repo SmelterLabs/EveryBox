@@ -44,6 +44,7 @@ import { useMobileStore } from '../store/useMobileStore'
 import type { MobileThreadItem, VoiceToneKey } from '../data/demoData'
 import { messageFolderPill } from '../data/folderLogic'
 import { AccountBadge } from './AccountBadge'
+import { FoundEventCard, InviteCard } from './InviteCard'
 import { linkToOpen } from './emailDocument'
 import { MessageFolderPill } from './MessageFolderPill'
 import { MoveToFolderSheet } from './MoveToFolderSheet'
@@ -162,6 +163,8 @@ export function ThreadReaderView({ threadId: id, onClose, spansFolders = false }
   const showToast = useMobileStore((s) => s.showToast)
   const activeFolder = useMobileStore((s) => s.activeFolder)
   const openFolderName = useMobileStore((s) => s.openFolder?.name ?? null)
+  // Bumped when an invite is answered or a found meeting is added, so the stored messages are read again
+  const inviteRevision = useMobileStore((s) => s.inviteRevision)
   // Gmail calls its junk folder Spam; other services, and accounts synced through the desktop, say Junk
   const accountProvider = useMobileStore((s) => s.accounts.find((a) => a.id === thread?.accountId)?.provider)
 
@@ -176,7 +179,15 @@ export function ThreadReaderView({ threadId: id, onClose, spansFolders = false }
     } catch {
       return []
     }
-  }, [thread?.id, thread?.messageCount, thread?.lastMessageAt, thread?.folderRole, thread?.folderName, isDemoMode])
+  }, [
+    thread?.id,
+    thread?.messageCount,
+    thread?.lastMessageAt,
+    thread?.folderRole,
+    thread?.folderName,
+    isDemoMode,
+    inviteRevision
+  ])
 
   const messages = useMemo(() => {
     if (!thread) return []
@@ -683,6 +694,11 @@ export function ThreadReaderView({ threadId: id, onClose, spansFolders = false }
           </Pressable>
         )}
 
+        {/* A meeting found in the conversation's text */}
+        {thread.implicitEvent && !messages.some((m) => m.invite) && (
+          <FoundEventCard threadId={thread.id} event={thread.implicitEvent} theme={theme} />
+        )}
+
         {/* Collapsible Message Stack */}
         {messages.map((m, idx) => {
           const isLatest = idx === messages.length - 1
@@ -871,6 +887,16 @@ export function ThreadReaderView({ threadId: id, onClose, spansFolders = false }
                     Tap any address to copy · {m.dateLabel}, {m.timeLabel}
                   </Text>
                 </View>
+              )}
+
+              {m.invite && (
+                <InviteCard
+                  threadId={thread.id}
+                  messageId={m.id}
+                  invite={m.invite}
+                  accountEmail={thread.accountEmail}
+                  theme={theme}
+                />
               )}
 
               {m.bodyHtml && m.bodyHtml.trim().length > 0 ? (

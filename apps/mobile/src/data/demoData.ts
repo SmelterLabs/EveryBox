@@ -34,6 +34,46 @@ export interface MobileFolder {
   isPinned: boolean
 }
 
+/** A meeting invite carried by one message, as the reader's invite card shows it. */
+export interface MobileInvite {
+  uid: string
+  summary: string
+  description: string
+  location: string
+  meetingUrl?: string
+  startIso: string
+  endIso: string
+  allDay: boolean
+  organizerEmail?: string
+  organizerName?: string
+  attendees: Array<{ name?: string; email: string; status?: string }>
+  attendeeCount: number
+  method?: string
+  status?: string
+  /** The desktop's id of the calendar entry this invite matches, when it is on the calendar. */
+  calendarEventId?: string
+  calendarMismatch: boolean
+  canRsvp: boolean
+  canRemoveCancelled: boolean
+  canProposeNewTime: boolean
+  canForward: boolean
+  /** What this person last answered from this device, shown until the next sync confirms it. */
+  myResponse?: 'accepted' | 'tentative' | 'declined'
+  /** Set once a cancelled meeting was taken off the calendar from this device. */
+  removedFromCalendar?: boolean
+}
+
+/** A meeting the desktop's AI found in a conversation's text. */
+export interface MobileImplicitEvent {
+  title: string
+  startIso: string
+  endIso?: string
+  location?: string
+  confidence: number
+  /** Set once the event was added to the calendar. */
+  addedEventId?: string
+}
+
 export interface MobileThreadItem {
   id: string
   accountId: string
@@ -65,6 +105,7 @@ export interface MobileThreadItem {
   scamWarning?: string
   listUnsubscribe?: string
   trackersBlocked: number
+  implicitEvent?: MobileImplicitEvent
   aiDrafts?: Record<VoiceToneKey, string>
   messages: Array<{
     id: string
@@ -88,6 +129,7 @@ export interface MobileThreadItem {
     isRead?: boolean
     isStarred?: boolean
     listUnsubscribe?: string
+    invite?: MobileInvite
     attachment?: { filename: string; sizeLabel: string }
     attachments?: Array<{ id?: string; filename: string; sizeLabel: string; mimeType?: string }>
   }>
@@ -163,6 +205,9 @@ export const DEMO_ACCOUNTS: Account[] = [
 ]
 
 function buildDemoThreads(): MobileThreadItem[] {
+  const midnight = new Date()
+  midnight.setHours(0, 0, 0, 0)
+  const demoDayStart = midnight.getTime()
   const otpBody =
     'Enter this one-time verification code to finish signing in on your Android device: 482 917. This code expires in 10 minutes.'
   const otpCode = extractSignInCode('Your sign-in verification code', otpBody) ?? '482 917'
@@ -244,6 +289,125 @@ function buildDemoThreads(): MobileThreadItem[] {
           snippet: 'I folded in feedback from design and support…',
           body: "Hi Alex,\n\nI folded in feedback from design and support. My recommendation is to ship the importer first and move the migration window two weeks later to stay clear of the release freeze.\n\nCan you confirm section 3 before Thursday's 10:30 AM review?\n\nThanks,\nMaya",
           attachment: { filename: 'Q4-roadmap-v7.pdf', sizeLabel: '689 KB' }
+        }
+      ]
+    },
+    {
+      id: 't-invite',
+      accountId: 'acc-work',
+      accountColor: '#3B82F6',
+      accountIcon: 'briefcase',
+      accountEmail: 'alex@northwind.example.com',
+      accountName: 'Work',
+      group: 'Today',
+      subject: 'Invitation: Importer launch sync',
+      snippet: 'Maya Okafor invited you to Importer launch sync.',
+      latestFrom: { name: 'Maya Okafor', email: 'maya@northwind.example.com' },
+      initials: 'MO',
+      lastMessageAt: now - 40 * 60_000,
+      timeLabel: '9:03 AM',
+      messageCount: 1,
+      isRead: false,
+      isStarred: false,
+      isReplied: false,
+      hasAttachments: true,
+      category: 'people',
+      folderRole: 'inbox',
+      trackersBlocked: 0,
+      messages: [
+        {
+          id: 'm-invite-1',
+          fromName: 'Maya Okafor',
+          fromEmail: 'maya@northwind.example.com',
+          initials: 'MO',
+          toLabel: 'to Alex, Devon',
+          timeLabel: '9:03 AM',
+          dateLabel: 'Today',
+          snippet: 'Maya Okafor invited you to Importer launch sync.',
+          body: 'Hi both,\n\nLet\'s walk through the importer launch checklist together before the release freeze. Agenda and notes are in the shared doc.\n\nMaya',
+          attachment: { filename: 'invite.ics', sizeLabel: '2 KB' },
+          invite: {
+            uid: 'demo-importer-launch-sync',
+            summary: 'Importer launch sync',
+            description: 'Walk through the importer launch checklist before the release freeze.',
+            location: 'Video call',
+            meetingUrl: 'https://meet.example.com/importer-launch',
+            startIso: new Date(demoDayStart + day + 11 * hour).toISOString(),
+            endIso: new Date(demoDayStart + day + 11.75 * hour).toISOString(),
+            allDay: false,
+            organizerEmail: 'maya@northwind.example.com',
+            organizerName: 'Maya Okafor',
+            attendees: [
+              { name: 'Alex Rivera', email: 'alex@northwind.example.com', status: 'NEEDS-ACTION' },
+              { name: 'Devon Park', email: 'devon@foundry.example.com', status: 'ACCEPTED' }
+            ],
+            attendeeCount: 2,
+            method: 'REQUEST',
+            status: 'NEEDS-ACTION',
+            calendarMismatch: false,
+            canRsvp: true,
+            canRemoveCancelled: false,
+            canProposeNewTime: true,
+            canForward: true
+          }
+        }
+      ]
+    },
+    {
+      id: 't-invite-cancelled',
+      accountId: 'acc-studio',
+      accountColor: '#34C77B',
+      accountIcon: 'rocket',
+      accountEmail: 'alex@foundry.example.com',
+      accountName: 'Studio',
+      group: 'Today',
+      subject: 'Cancelled: Vendor pricing call',
+      snippet: 'Devon Park cancelled Vendor pricing call.',
+      latestFrom: { name: 'Devon Park', email: 'devon@foundry.example.com' },
+      initials: 'DP',
+      lastMessageAt: now - 95 * 60_000,
+      timeLabel: '8:08 AM',
+      messageCount: 1,
+      isRead: true,
+      isStarred: false,
+      isReplied: false,
+      hasAttachments: true,
+      category: 'people',
+      folderRole: 'inbox',
+      trackersBlocked: 0,
+      messages: [
+        {
+          id: 'm-invite-cancelled-1',
+          fromName: 'Devon Park',
+          fromEmail: 'devon@foundry.example.com',
+          initials: 'DP',
+          toLabel: 'to Alex',
+          timeLabel: '8:08 AM',
+          dateLabel: 'Today',
+          snippet: 'Devon Park cancelled Vendor pricing call.',
+          body: 'The vendor asked to move this to next month, so I am cancelling for now. I will send a new invite once they confirm a date.\n\nDevon',
+          attachment: { filename: 'invite.ics', sizeLabel: '1 KB' },
+          invite: {
+            uid: 'demo-vendor-pricing-call',
+            summary: 'Vendor pricing call',
+            description: '',
+            location: 'Conference room B',
+            startIso: new Date(demoDayStart + 2 * day + 10 * hour).toISOString(),
+            endIso: new Date(demoDayStart + 2 * day + 10.5 * hour).toISOString(),
+            allDay: false,
+            organizerEmail: 'devon@foundry.example.com',
+            organizerName: 'Devon Park',
+            attendees: [{ name: 'Alex Rivera', email: 'alex@foundry.example.com', status: 'ACCEPTED' }],
+            attendeeCount: 1,
+            method: 'CANCEL',
+            status: 'CANCELLED',
+            calendarEventId: 'cal-vendor-call',
+            calendarMismatch: false,
+            canRsvp: false,
+            canRemoveCancelled: true,
+            canProposeNewTime: false,
+            canForward: false
+          }
         }
       ]
     },
@@ -384,6 +548,13 @@ function buildDemoThreads(): MobileThreadItem[] {
       accountName: 'Personal',
       group: 'Yesterday',
       subject: 'Weekend dinner & airport pickup timing',
+      implicitEvent: {
+        title: 'Dinner with Jordan',
+        startIso: new Date(demoDayStart + 2 * day + 18.5 * hour).toISOString(),
+        endIso: new Date(demoDayStart + 2 * day + 20 * hour).toISOString(),
+        location: 'Thai food, on the way back from the airport',
+        confidence: 0.82
+      },
       snippet: 'Flight lands at 4:25 PM Terminal B — text me when you head over!',
       latestFrom: { name: 'Jordan Morales', email: 'jordan@family.example.org' },
       initials: 'JM',
@@ -627,6 +798,31 @@ todayMidnight.setHours(0, 0, 0, 0)
 const baseDay = todayMidnight.getTime()
 
 export const DEMO_CALENDAR_EVENTS: MobileCalendarItem[] = [
+  {
+    id: 'cal-vendor-call',
+    accountId: 'acc-studio',
+    accountColor: '#34C77B',
+    accountIcon: 'rocket',
+    accountEmail: 'alex@foundry.example.com',
+    calendarId: 'studio-caldav',
+    calendarName: 'Studio',
+    remoteId: 'cd-ev-140',
+    title: 'Vendor pricing call',
+    description: '',
+    location: 'Conference room B',
+    startAt: baseDay + 2 * day + 10 * hour,
+    endAt: baseDay + 2 * day + 10.5 * hour,
+    allDay: false,
+    attendees: [{ name: 'Devon Park', email: 'devon@foundry.example.com', status: 'accepted' }],
+    status: 'confirmed',
+    source: 'caldav',
+    readOnly: false,
+    dayKey: 'sat',
+    dayLabel: 'Sat',
+    startLabel: '10:00 AM',
+    endLabel: '10:30 AM',
+    durationLabel: '30 min'
+  },
   {
     id: 'cal-allday-freeze',
     accountId: 'acc-work',

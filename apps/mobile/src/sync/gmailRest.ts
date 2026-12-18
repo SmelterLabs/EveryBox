@@ -1,5 +1,6 @@
 import { buildPlainTextMessage } from './mimeMessage'
 import { getValidOAuthAccessToken } from './oauthClients'
+import type { MobileImplicitEvent, MobileInvite } from '../data/demoData'
 
 export interface GmailNormalizedMessage {
   localId?: string
@@ -43,6 +44,10 @@ export interface GmailNormalizedMessage {
   threadIsRead?: boolean
   threadIsStarred?: boolean
   threadIsReplied?: boolean
+  /** The message's meeting invite; null when the source knows there is none, undefined when it cannot tell. */
+  calendarInvite?: MobileInvite | null
+  /** A meeting found in the conversation's text; null and undefined as for `calendarInvite`. */
+  threadImplicitEvent?: MobileImplicitEvent | null
 }
 
 const GMAIL_BASE = 'https://gmail.googleapis.com/gmail/v1/users/me'

@@ -15,8 +15,11 @@ import {
   type MobileFolder,
   type MobileFolderRole,
   type MobileFolderView,
+  type MobileImplicitEvent,
+  type MobileInvite,
   type MobileThreadItem
 } from '../data/demoData'
+import { inviteWindow, type InviteResponse } from '../data/calendarLogic'
 import {
   accountHasCustomFolders,
   destinationLabel,
@@ -44,6 +47,10 @@ import {
   cancelQueuedMutation,
   deleteAccountById,
   deleteCalendarEventById,
+  getMessageRemoteRef,
+  loadThreadMessages,
+  updateMessageInvite,
+  updateThreadImplicitEvent,
   deleteCalendarFeedById,
   deleteDraft,
   deleteThreadsLocally,
@@ -82,11 +89,21 @@ import {
   deleteRemoteOrLocalEvent,
   isPublicHttpsUrl,
   syncAllCalendars,
+  updateRemoteOrLocalEvent,
+  type CalendarEventEdit,
   type MobileCalendarSyncError
 } from '../sync/calendarSync'
 import {
   companionSecretKey,
+  createCompanionEventFromImplicit,
   createCompanionFolder,
+  fetchCompanionInviteConflicts,
+  forwardCompanionInvite,
+  proposeCompanionInviteTime,
+  removeCompanionCancelledInvite,
+  respondCompanionInvite,
+  type CompanionInviteConflict,
+  type CompanionInviteRef,
   deleteCompanionFolder,
   listCompanionFolders,
   moveCompanionThreads,
@@ -302,6 +319,26 @@ interface MobileAppState {
     description?: string
   }) => Promise<void>
   deleteCalendarEvent: (eventId: string) => Promise<void>
+  /** Saves an edit to an event; false (with a message shown) when it could not be saved. */
+  updateCalendarEvent: (eventId: string, edit: CalendarEventEdit) => Promise<boolean>
+  /** Counts changes to invites and found meetings, so an open conversation re-reads them. */
+  inviteRevision: number
+  respondToInvite: (threadId: string, messageId: string, response: InviteResponse) => Promise<InviteActionResult>
+  removeCancelledInvite: (threadId: string, messageId: string) => Promise<InviteActionResult>
+  proposeInviteNewTime: (
+    threadId: string,
+    messageId: string,
+    proposal: { startAt: number; endAt: number; comment?: string }
+  ) => Promise<InviteActionResult>
+  forwardInvite: (
+    threadId: string,
+    messageId: string,
+    payload: { to: string[]; note?: string }
+  ) => Promise<InviteActionResult>
+  /** The desktop's clash check across every shared account; null when it cannot be asked. */
+  loadInviteConflicts: (threadId: string, messageId: string) => Promise<CompanionInviteConflict[] | null>
+  /** Adds the meeting found in a conversation's text to the calendar. */
+  addImplicitEvent: (threadId: string) => Promise<InviteActionResult>
   addIcsFeed: (name: string, url: string, color?: string) => Promise<void>
   removeIcsFeed: (feedId: string) => void
   dismissCalendarSyncErrors: () => void
@@ -419,6 +456,97 @@ function askToShowNotifications(): void {
  * The mail check with no toast, run by the open-app timer, a server announcement and the background
  * schedule (the "EveryBoxMailCheck" task in index.js). The screen is refreshed only when mail changed.
  */
+export interface InviteActionResult {
+  ok: boolean
+  error?: string
+}
+
+/** Names an invite on the paired desktop; null when its account is not synced through one. */
+function companionInviteRef(threadId: string, messageId: string): CompanionInviteRef | null {
+  const thread = useMobileStore.getState().threads.find((t) => t.id === threadId)
+  const account = thread ? listAccounts().find((a) => a.id === thread.accountId) : undefined
+  if (!account || account.provider !== 'companion') return null
+  const ref = getMessageRemoteRef(messageId)
+  const prefix = `${account.id}|`
+  if (!ref || !ref.remoteId || !messageId.startsWith(prefix)) return null
+  return { account, desktopThreadId: ref.remoteId, desktopMessageId: messageId.slice(prefix.length) }
+}
+
+const NEEDS_DESKTOP = 'Meeting invites can be answered for accounts synced through EveryBox Desktop.'
+
+/** Applies a change to one message's invite: in memory for the demo, in the database otherwise. */
+function patchInvite(threadId: string, messageId: string, change: (invite: MobileInvite) => MobileInvite): void {
+  const state = useMobileStore.getState()
+  if (state.isDemoMode) {
+    useMobileStore.setState({
+      threads: state.threads.map((t) =>
+        t.id === threadId
+          ? { ...t, messages: t.messages.map((m) => (m.id === messageId && m.invite ? { ...m, invite: change(m.invite) } : m)) }
+          : t
+      ),
+      inviteRevision: state.inviteRevision + 1
+    })
+    return
+  }
+  const invite = loadThreadMessages(threadId).find((m) => m.id === messageId)?.invite
+  if (invite) updateMessageInvite(messageId, change(invite))
+  useMobileStore.setState({ inviteRevision: state.inviteRevision + 1 })
+}
+
+function patchImplicitEvent(threadId: string, event: MobileImplicitEvent): void {
+  const state = useMobileStore.getState()
+  if (!state.isDemoMode) updateThreadImplicitEvent(threadId, event)
+  useMobileStore.setState({
+    threads: state.threads.map((t) => (t.id === threadId ? { ...t, implicitEvent: event } : t)),
+    inviteRevision: state.inviteRevision + 1
+  })
+}
+
+function findInvite(threadId: string, messageId: string): MobileInvite | undefined {
+  const state = useMobileStore.getState()
+  const messages = state.isDemoMode
+    ? state.threads.find((t) => t.id === threadId)?.messages ?? []
+    : loadThreadMessages(threadId)
+  return messages.find((m) => m.id === messageId)?.invite
+}
+
+function demoCalendarItem(
+  thread: MobileThreadItem,
+  id: string,
+  fields: { title: string; startAt: number; endAt: number; allDay: boolean; location?: string; meetingUrl?: string }
+): MobileCalendarItem {
+  const time = (ms: number): string => new Date(ms).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
+  const mins = Math.round((fields.endAt - fields.startAt) / 60_000)
+  return {
+    id,
+    accountId: thread.accountId,
+    accountColor: thread.accountColor,
+    accountIcon: thread.accountIcon,
+    accountEmail: thread.accountEmail,
+    calendarId: 'demo',
+    calendarName: thread.accountName,
+    remoteId: id,
+    title: fields.title,
+    description: '',
+    location: fields.location || '',
+    meetingUrl: fields.meetingUrl,
+    startAt: fields.startAt,
+    endAt: fields.endAt,
+    allDay: fields.allDay,
+    attendees: [],
+    status: 'confirmed',
+    source: 'local',
+    readOnly: false,
+    dayKey: 'thu',
+    dayLabel: '',
+    startLabel: fields.allDay ? 'All day' : time(fields.startAt),
+    endLabel: fields.allDay ? '' : time(fields.endAt),
+    durationLabel: fields.allDay ? 'All day' : mins < 60 ? `${mins} min` : mins % 60 === 0 ? `${mins / 60}h` : `${Math.floor(mins / 60)}h ${mins % 60}m`
+  }
+}
+
+const errorText = (err: unknown): string => (err instanceof Error ? err.message : String(err))
+
 export async function checkMailQuietly(opts: {
   accountId?: string
   polledOnly?: boolean
@@ -876,6 +1004,216 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
       set({ calendarEvents: loadCalendarEventsForUi(listAccounts()) })
       const msg = err instanceof Error ? err.message : String(err)
       get().showToast(`Could not delete event: ${msg}`, undefined, 3800)
+    }
+  },
+
+  updateCalendarEvent: async (eventId, edit) => {
+    const existing = get().calendarEvents.find((e) => e.id === eventId)
+    if (!existing) {
+      get().showToast('That event is no longer on the calendar.', undefined, 3000)
+      return false
+    }
+    if (get().isDemoMode) {
+      set((state) => ({
+        calendarEvents: state.calendarEvents.map((e) =>
+          e.id === eventId
+            ? {
+                ...demoCalendarItem(
+                  { ...DEMO_THREADS[0], accountId: e.accountId, accountColor: e.accountColor, accountIcon: e.accountIcon ?? 'home', accountEmail: e.accountEmail, accountName: e.calendarName },
+                  e.id,
+                  { ...edit, meetingUrl: e.meetingUrl }
+                ),
+                ...{ calendarId: e.calendarId, remoteId: e.remoteId, description: edit.description, attendees: e.attendees, source: e.source }
+              }
+            : e
+        )
+      }))
+      get().showToast('Event updated', undefined, 2000)
+      return true
+    }
+    try {
+      const account = listAccounts().find((a) => a.id === existing.accountId)
+      await updateRemoteOrLocalEvent(account, existing, edit)
+      set({ calendarEvents: loadCalendarEventsForUi(listAccounts()) })
+      get().showToast('Event updated', undefined, 2000)
+      return true
+    } catch (err) {
+      get().showToast(`Could not update the event: ${errorText(err)}`, undefined, 4000)
+      return false
+    }
+  },
+
+  inviteRevision: 0,
+
+  respondToInvite: async (threadId, messageId, response) => {
+    const invite = findInvite(threadId, messageId)
+    const thread = get().threads.find((t) => t.id === threadId)
+    if (!invite || !thread) return { ok: false, error: 'This invite is no longer available.' }
+    const label = response === 'accepted' ? 'Accepted' : response === 'tentative' ? 'Replied maybe' : 'Declined'
+    const mine = thread.accountEmail.trim().toLowerCase()
+    const applied = (eventId?: string | null): ((inv: MobileInvite) => MobileInvite) => (inv) => ({
+      ...inv,
+      myResponse: response,
+      status: response.toUpperCase(),
+      calendarEventId: eventId || inv.calendarEventId,
+      attendees: inv.attendees.map((a) =>
+        a.email.trim().toLowerCase() === mine ? { ...a, status: response.toUpperCase() } : a
+      )
+    })
+    if (get().isDemoMode) {
+      const eventId = `demo-invite-${invite.uid}`
+      patchInvite(threadId, messageId, applied(response === 'declined' ? null : eventId))
+      const window = inviteWindow(invite)
+      set((state) => {
+        const rest = state.calendarEvents.filter((e) => e.id !== eventId)
+        return {
+          calendarEvents:
+            response === 'declined'
+              ? rest
+              : [...rest, demoCalendarItem(thread, eventId, { title: invite.summary, ...window, allDay: invite.allDay, location: invite.location, meetingUrl: invite.meetingUrl })]
+        }
+      })
+      get().showToast(`${label}: ${invite.summary}`, undefined, 2400)
+      return { ok: true }
+    }
+    const ref = companionInviteRef(threadId, messageId)
+    if (!ref) return { ok: false, error: NEEDS_DESKTOP }
+    try {
+      const { eventId } = await respondCompanionInvite(ref, response)
+      patchInvite(threadId, messageId, applied(eventId))
+      get().showToast(`${label}: ${invite.summary}`, undefined, 2400)
+      // The desktop put the meeting on the calendar (or took it off): fetch that now
+      forgetCompanionSyncToken(ref.account.id)
+      void checkMailQuietly({ accountId: ref.account.id, companionOnly: true })
+      return { ok: true }
+    } catch (err) {
+      return { ok: false, error: errorText(err) }
+    }
+  },
+
+  removeCancelledInvite: async (threadId, messageId) => {
+    const invite = findInvite(threadId, messageId)
+    if (!invite) return { ok: false, error: 'This invite is no longer available.' }
+    const removed = (inv: MobileInvite): MobileInvite => ({
+      ...inv,
+      removedFromCalendar: true,
+      canRemoveCancelled: false,
+      calendarEventId: undefined
+    })
+    const ownId = invite.calendarEventId
+    if (get().isDemoMode) {
+      patchInvite(threadId, messageId, removed)
+      if (ownId) set((state) => ({ calendarEvents: state.calendarEvents.filter((e) => e.id !== ownId) }))
+      get().showToast('Removed from your calendar', undefined, 2400)
+      return { ok: true }
+    }
+    const ref = companionInviteRef(threadId, messageId)
+    if (!ref) return { ok: false, error: NEEDS_DESKTOP }
+    try {
+      await removeCompanionCancelledInvite(ref)
+      patchInvite(threadId, messageId, removed)
+      if (ownId) deleteCalendarEventById(`comp|${ref.account.id}|${ownId}`)
+      set({ calendarEvents: loadCalendarEventsForUi(listAccounts()) })
+      get().showToast('Removed from your calendar', undefined, 2400)
+      void checkMailQuietly({ accountId: ref.account.id, companionOnly: true })
+      return { ok: true }
+    } catch (err) {
+      return { ok: false, error: errorText(err) }
+    }
+  },
+
+  proposeInviteNewTime: async (threadId, messageId, proposal) => {
+    if (!(proposal.endAt > proposal.startAt)) return { ok: false, error: 'The end time must be after the start time.' }
+    if (get().isDemoMode) {
+      get().showToast('New time proposed to the organizer', undefined, 2600)
+      return { ok: true }
+    }
+    const ref = companionInviteRef(threadId, messageId)
+    if (!ref) return { ok: false, error: NEEDS_DESKTOP }
+    try {
+      const delivery = await proposeCompanionInviteTime(ref, proposal)
+      get().showToast(
+        delivery === 'email'
+          ? 'New time emailed to the organizer, with the time attached'
+          : 'New time proposed to the organizer',
+        undefined,
+        3000
+      )
+      return { ok: true }
+    } catch (err) {
+      return { ok: false, error: errorText(err) }
+    }
+  },
+
+  forwardInvite: async (threadId, messageId, payload) => {
+    if (payload.to.length === 0) return { ok: false, error: 'Add at least one recipient.' }
+    const sent = `Invite forwarded to ${payload.to.length === 1 ? payload.to[0] : `${payload.to.length} people`}`
+    if (get().isDemoMode) {
+      get().showToast(sent, undefined, 2600)
+      return { ok: true }
+    }
+    const ref = companionInviteRef(threadId, messageId)
+    if (!ref) return { ok: false, error: NEEDS_DESKTOP }
+    try {
+      await forwardCompanionInvite(ref, payload)
+      get().showToast(sent, undefined, 2600)
+      return { ok: true }
+    } catch (err) {
+      return { ok: false, error: errorText(err) }
+    }
+  },
+
+  loadInviteConflicts: async (threadId, messageId) => {
+    if (get().isDemoMode) return null
+    const ref = companionInviteRef(threadId, messageId)
+    if (!ref) return null
+    try {
+      return await fetchCompanionInviteConflicts(ref)
+    } catch {
+      // Offline or an older desktop: the card keeps the clashes found on this device
+      return null
+    }
+  },
+
+  addImplicitEvent: async (threadId) => {
+    const thread = get().threads.find((t) => t.id === threadId)
+    const found = thread?.implicitEvent
+    if (!thread || !found) return { ok: false, error: 'No event was found in this conversation.' }
+    if (found.addedEventId) return { ok: true }
+    if (get().isDemoMode) {
+      const startAt = Date.parse(found.startIso)
+      const parsedEnd = found.endIso ? Date.parse(found.endIso) : NaN
+      const eventId = `demo-found-${thread.id}`
+      set((state) => ({
+        calendarEvents: [
+          ...state.calendarEvents.filter((e) => e.id !== eventId),
+          demoCalendarItem(thread, eventId, {
+            title: found.title,
+            startAt,
+            endAt: parsedEnd > startAt ? parsedEnd : startAt + 3_600_000,
+            allDay: false,
+            location: found.location
+          })
+        ]
+      }))
+      patchImplicitEvent(threadId, { ...found, addedEventId: eventId })
+      get().showToast(`Added "${found.title}"`, undefined, 2400)
+      return { ok: true }
+    }
+    const account = listAccounts().find((a) => a.id === thread.accountId)
+    const prefix = account ? `${account.id}::` : ''
+    if (!account || account.provider !== 'companion' || !threadId.startsWith(prefix)) {
+      return { ok: false, error: NEEDS_DESKTOP }
+    }
+    try {
+      const eventId = await createCompanionEventFromImplicit(account, threadId.slice(prefix.length))
+      patchImplicitEvent(threadId, { ...found, addedEventId: eventId || 'added' })
+      get().showToast(`Added "${found.title}"`, undefined, 2400)
+      forgetCompanionSyncToken(account.id)
+      void checkMailQuietly({ accountId: account.id, companionOnly: true })
+      return { ok: true }
+    } catch (err) {
+      return { ok: false, error: errorText(err) }
     }
   },
 

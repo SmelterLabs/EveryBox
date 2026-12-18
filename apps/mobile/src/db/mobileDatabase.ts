@@ -13,6 +13,8 @@ import {
 import type {
   MobileCalendarItem,
   MobileFolder,
+  MobileImplicitEvent,
+  MobileInvite,
   MobileFolderRole,
   MobileFolderView,
   MobileThreadItem
@@ -81,6 +83,8 @@ export interface StoredMessageRecord {
   folderName?: string | null
   /** JSON array of label names; left undefined by sources that do not know it. */
   labelsJson?: string
+  /** The message's meeting invite as JSON; null clears it, undefined leaves the stored one alone. */
+  calendarInviteJson?: string | null
   messageIdHeader: string
   fromName: string
   fromEmail: string
@@ -119,6 +123,8 @@ export interface StoredThreadRecord {
   folderRole: MobileFolderRole
   folderName?: string | null
   labelsJson?: string
+  /** A meeting found in the conversation's text, as JSON; null clears it, undefined leaves it alone. */
+  implicitEventJson?: string | null
   signInCode?: string | null
   scamWarning?: string | null
   listUnsubscribe?: string | null
@@ -143,7 +149,7 @@ export interface StoredDraft {
 // Older builds kept an unencrypted database under this name; it is migrated once and then deleted
 const LEGACY_DB_NAME = 'everybox.sqlite'
 const DB_NAME = 'everybox-encrypted.sqlite'
-const CURRENT_SCHEMA_VERSION = 9
+const CURRENT_SCHEMA_VERSION = 10
 export const MAX_QUEUE_ATTEMPTS = 5
 
 const VALID_FOLDER_ROLES = new Set<MobileFolderRole>([
@@ -564,6 +570,11 @@ function runMigrations(db: SQLite.SQLiteDatabase): void {
         CREATE INDEX IF NOT EXISTS idx_messages_custom_folder
           ON messages(account_id, folder_name) WHERE folder_role = 'custom';
       `)
+    }
+    if (version < 10) {
+      // Meeting invites on messages, and meetings found in a conversation's text
+      addColumnIfMissing(db, 'messages', 'calendar_invite_json', 'TEXT')
+      addColumnIfMissing(db, 'threads', 'implicit_event_json', 'TEXT')
     }
     db.execSync(`PRAGMA user_version = ${CURRENT_SCHEMA_VERSION};`)
   })
@@ -1606,6 +1617,7 @@ export function upsertSyncedThreadsAndMessages(
   }
 
   const folderDetailWrites: Array<{ id: string; folderName: string | null; labelsJson: string }> = []
+  const inviteWrites: Array<{ id: string; json: string | null }> = []
 
   db.withTransactionSync(() => {
     for (const t of threads) {
@@ -1735,9 +1747,19 @@ export function upsertSyncedThreadsAndMessages(
       ])
     }
 
+    for (const t of threads) {
+      if (t.implicitEventJson === undefined) continue
+      db.runSync('UPDATE threads SET implicit_event_json = ? WHERE id = ? AND implicit_event_json IS NOT ?;', [
+        t.implicitEventJson,
+        t.id,
+        t.implicitEventJson
+      ])
+    }
+
     const touchedThreadIds = new Set<string>()
     for (const m of messages) {
       touchedThreadIds.add(m.threadId)
+      if (m.calendarInviteJson !== undefined) inviteWrites.push({ id: m.id, json: m.calendarInviteJson })
       const from = cleanEmailAddress({ name: m.fromName, email: m.fromEmail })
       const msgFolderRole = inferMessageFolderRole(m, threadRoleMap)
       if (m.folderName !== undefined || m.labelsJson !== undefined) {
@@ -1874,8 +1896,49 @@ export function upsertSyncedThreadsAndMessages(
       )
     }
 
+    for (const w of inviteWrites) {
+      db.runSync(
+        'UPDATE messages SET calendar_invite_json = ? WHERE id = ? AND calendar_invite_json IS NOT ?;',
+        [w.json, w.id, w.json]
+      )
+    }
+
     recomputeThreadsFromMessages(db, touchedThreadIds)
   })
+}
+
+function parseJsonObject<T>(raw: unknown): T | undefined {
+  if (typeof raw !== 'string' || !raw) return undefined
+  try {
+    const parsed = JSON.parse(raw) as unknown
+    return parsed && typeof parsed === 'object' ? (parsed as T) : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/** Stores a change this device made to a message's invite (an answer given, a cancelled meeting removed). */
+export function updateMessageInvite(messageId: string, invite: MobileInvite | null): void {
+  getMobileDb().runSync('UPDATE messages SET calendar_invite_json = ? WHERE id = ?;', [
+    invite ? JSON.stringify(invite) : null,
+    messageId
+  ])
+}
+
+export function updateThreadImplicitEvent(threadId: string, event: MobileImplicitEvent | null): void {
+  getMobileDb().runSync('UPDATE threads SET implicit_event_json = ? WHERE id = ?;', [
+    event ? JSON.stringify(event) : null,
+    threadId
+  ])
+}
+
+/** Where a stored message lives on its server or desktop, for actions that name it there. */
+export function getMessageRemoteRef(messageId: string): { accountId: string; remoteId: string } | null {
+  const row = getMobileDb().getFirstSync<{ account_id: string; remote_id: string }>(
+    'SELECT account_id, remote_id FROM messages WHERE id = ?;',
+    [messageId]
+  )
+  return row ? { accountId: String(row.account_id), remoteId: String(row.remote_id || '') } : null
 }
 
 export function listKnownMessageKeysForAccount(accountId: string, limit = 600): string[] {
@@ -2208,6 +2271,7 @@ export function loadThreadMessages(threadId: string): MobileThreadItem['messages
       isRead: Boolean(r.is_read),
       isStarred: Boolean(r.is_starred),
       listUnsubscribe,
+      invite: parseJsonObject<MobileInvite>(r.calendar_invite_json),
       attachment: attachments[0]
         ? { filename: attachments[0].filename, sizeLabel: attachments[0].sizeLabel }
         : undefined,
@@ -2270,6 +2334,7 @@ function mapThreadRowToUi(
     scamWarning: r.scam_warning ? String(r.scam_warning) : undefined,
     listUnsubscribe: r.list_unsubscribe ? String(r.list_unsubscribe) : undefined,
     trackersBlocked: Number(r.trackers_blocked || 0),
+    implicitEvent: parseJsonObject<MobileImplicitEvent>(r.implicit_event_json),
     // Full messages & HTML bodies are loaded lazily from SQLite when a thread is opened
     messages: []
   }
@@ -2538,6 +2603,29 @@ export function upsertCalendarEvents(events: StoredCalendarEventRow[]): void {
   })
 }
 
+/** Rewrites what one stored event says and when it is; its calendar, guests and source stay as they are. */
+export function updateCalendarEventFields(
+  id: string,
+  fields: { title: string; description: string; location: string; startAt: number; endAt: number; allDay: boolean; meetingUrl?: string }
+): void {
+  getMobileDb().runSync(
+    `UPDATE calendar_events SET title = ?, description = ?, location = ?, start_at = ?, end_at = ?,
+       all_day = ?, meeting_url = ?, updated_at = ?
+     WHERE id = ?;`,
+    [
+      fields.title,
+      fields.description,
+      fields.location,
+      fields.startAt,
+      fields.endAt,
+      fields.allDay ? 1 : 0,
+      fields.meetingUrl ?? null,
+      Date.now(),
+      id
+    ]
+  )
+}
+
 export function deleteCalendarEventById(id: string): void {
   const db = getMobileDb()
   db.runSync('DELETE FROM calendar_events WHERE id = ?;', [id])
@@ -2613,8 +2701,9 @@ export function loadCalendarEventsForUi(accounts: StoredAccount[]): MobileCalend
   const accountMap = new Map(accounts.map((a) => [a.id, a]))
   const feedMap = new Map(listCalendarFeeds().map((f) => [f.id, f]))
   const now = Date.now()
-  const rangeStart = now - 14 * 86_400_000
-  const rangeEnd = now + 60 * 86_400_000
+  // Wide enough for the month view to page a few months either way
+  const rangeStart = now - 62 * 86_400_000
+  const rangeEnd = now + 184 * 86_400_000
 
   const rows = db.getAllSync<Record<string, unknown>>(
     `SELECT * FROM calendar_events
