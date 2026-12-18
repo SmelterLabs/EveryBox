@@ -41,6 +41,7 @@ import { groupThreadsByDate } from '../../utils/dateGroups'
 import { EmailHtmlBody } from '../EmailHtmlBody'
 import { plainTextToSafeHtml } from '../../utils/sanitizeHtml'
 import { AttachmentBar } from '../AttachmentBar'
+import { MessageFolderPill } from '../MessageFolderPill'
 import { CalendarView } from '../CalendarView'
 import { ErrorBoundary } from '../ErrorBoundary'
 import { TriageView } from '../TriageView'
@@ -1056,6 +1057,7 @@ export const GmailShell: React.FC<{
                       </div>
                       <div className="flex shrink-0 items-center gap-2 text-[12px]" style={{ color: g.textMuted }}>
                         {m.hasAttachments && <Paperclip size={13} />}
+                        <MessageFolderPill message={m} messageCount={selectedThread.messages.length} />
                         <span>
                           {new Date(m.date).toLocaleString([], {
                             month: 'short',
@@ -1128,6 +1130,11 @@ export const GmailShell: React.FC<{
                                 </span>
                               )
                             )}
+                            <MessageFolderPill
+                              message={m}
+                              messageCount={selectedThread.messages.length}
+                              className="self-center"
+                            />
                           </div>
                           <div className="text-[12px]" style={{ color: g.textMuted }}>
                             to {m.to.map((r) => r.name || r.email).join(', ') || 'me'}
