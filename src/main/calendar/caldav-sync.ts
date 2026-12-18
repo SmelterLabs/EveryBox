@@ -983,6 +983,80 @@ export function buildItipReplyIcs(input: {
   )
 }
 
+/**
+ * An iTIP counter-proposal (RFC 5546 METHOD:COUNTER): the invited person keeps the meeting's UID and
+ * organizer and offers another start and end. The organizer's calendar can accept or decline it.
+ */
+export function buildItipCounterIcs(input: {
+  uid: string
+  summary: string
+  proposedStartAt: number
+  proposedEndAt: number
+  allDay: boolean
+  organizerEmail: string
+  organizerName?: string
+  attendeeEmail: string
+  attendeeName?: string
+  location?: string
+  comment?: string
+}): string {
+  const fmtUtc = (ms: number) => new Date(ms).toISOString().replace(/[-:]/g, '').split('.')[0] + 'Z'
+  const dateLines = input.allDay
+    ? [
+        `DTSTART;VALUE=DATE:${formatLocalIcsDate(input.proposedStartAt)}`,
+        `DTEND;VALUE=DATE:${formatLocalAllDayEndIcsDate(input.proposedStartAt, input.proposedEndAt)}`
+      ]
+    : [`DTSTART:${fmtUtc(input.proposedStartAt)}`, `DTEND:${fmtUtc(input.proposedEndAt)}`]
+
+  const orgEmail = sanitizeIcsSingleLine(input.organizerEmail)
+  const orgCn = input.organizerName ? `;CN=${quoteIcsParamValue(input.organizerName)}` : ''
+  const attEmail = sanitizeIcsSingleLine(input.attendeeEmail)
+  const attCn = input.attendeeName ? `;CN=${quoteIcsParamValue(input.attendeeName)}` : ''
+  const location = input.location?.trim()
+  const comment = input.comment?.trim()
+
+  return (
+    [
+      'BEGIN:VCALENDAR',
+      'VERSION:2.0',
+      'PRODID:-//EveryBox//Calendar//EN',
+      'METHOD:COUNTER',
+      'BEGIN:VEVENT',
+      `UID:${sanitizeIcsSingleLine(input.uid)}`,
+      `DTSTAMP:${fmtUtc(Date.now())}`,
+      ...dateLines,
+      `SUMMARY:${escapeIcsText(input.summary || '(No title)')}`,
+      ...(location ? [`LOCATION:${escapeIcsText(location)}`] : []),
+      ...(orgEmail ? [`ORGANIZER${orgCn}:mailto:${orgEmail}`] : []),
+      `ATTENDEE;PARTSTAT=TENTATIVE${attCn}:mailto:${attEmail}`,
+      ...(comment ? [`COMMENT:${escapeIcsText(comment)}`] : []),
+      'END:VEVENT',
+      'END:VCALENDAR'
+    ].join('\r\n') + '\r\n'
+  )
+}
+
+/**
+ * The calendar text of a received invite, made ready to send on to someone else: it must be one
+ * calendar holding an event, and it goes out as a request (the organizer and UID stay the
+ * original's, so the recipient's reply reaches the organizer). Returns null for anything else.
+ */
+export function prepareForwardIcs(rawIcs: string): string | null {
+  const text = (rawIcs || '').replace(/\r\n|\r|\n/g, '\r\n').trim()
+  if (!text || text.length > 1_000_000) return null
+  if (!/^BEGIN:VCALENDAR\r\n/i.test(text) || !/\r\nEND:VCALENDAR$/i.test(text)) return null
+  if (!/\r\nBEGIN:VEVENT\r\n/i.test(text)) return null
+  if ((text.match(/\r\nBEGIN:VCALENDAR\r\n/gi) || []).length > 0) return null
+  const lines = text.split('\r\n')
+  const methodIdx = lines.findIndex((l) => /^METHOD:/i.test(l))
+  if (methodIdx >= 0) {
+    lines[methodIdx] = 'METHOD:REQUEST'
+  } else {
+    lines.splice(1, 0, 'METHOD:REQUEST')
+  }
+  return lines.join('\r\n') + '\r\n'
+}
+
 export async function sendItipReplyEmail(
   account: Account,
   secrets: SecretStore,

@@ -881,6 +881,15 @@ export async function sendImapSmtpMessage(
     subject: payload.subject,
     text: text || undefined,
     html: html || undefined,
+    // A calendar client reads an invite or counter-proposal from a calendar body part
+    alternatives: payload.calendarPart
+      ? [
+          {
+            contentType: `text/calendar; charset=UTF-8; method=${payload.calendarPart.method}`,
+            content: payload.calendarPart.content
+          }
+        ]
+      : undefined,
     inReplyTo: payload.replyToMessageId,
     references: payload.replyToMessageId,
     // Attachment bytes are read here, from paths the main process already approved, so

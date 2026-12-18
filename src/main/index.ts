@@ -96,6 +96,9 @@ import type {
   AutopilotRule,
   CalendarRsvpResult,
   CalendarRsvpStatus,
+  ForwardInvitePayload,
+  ProposeNewTimePayload,
+  ProposeNewTimeResult,
   ComposerAttachment,
   ComposerAutosave,
   CreateCalendarEventPayload,
@@ -1966,6 +1969,35 @@ function registerIpc(): void {
       return res
     }
   )
+  ipcMain.handle(
+    'calendar:propose-new-time',
+    async (_, threadId: string, messageId: string, proposal: ProposeNewTimePayload): Promise<ProposeNewTimeResult> => {
+      if (typeof threadId !== 'string' || typeof messageId !== 'string' || typeof proposal !== 'object' || !proposal) {
+        return { ok: false, error: 'Invite not found.' }
+      }
+      const res = await calendarManager.proposeNewTime(threadId, messageId, {
+        startAt: Number(proposal.startAt),
+        endAt: Number(proposal.endAt),
+        comment: typeof proposal.comment === 'string' ? proposal.comment : undefined
+      })
+      if (res.ok) broadcastDataUpdated(['threads'])
+      return res
+    }
+  )
+  ipcMain.handle(
+    'calendar:forward-invite',
+    async (_, threadId: string, messageId: string, payload: ForwardInvitePayload) => {
+      if (typeof threadId !== 'string' || typeof messageId !== 'string' || typeof payload !== 'object' || !payload) {
+        return { ok: false, error: 'Invite not found.' }
+      }
+      const res = await calendarManager.forwardInvite(threadId, messageId, {
+        to: Array.isArray(payload.to) ? payload.to.filter((v): v is string => typeof v === 'string') : [],
+        note: typeof payload.note === 'string' ? payload.note : undefined
+      })
+      if (res.ok) broadcastDataUpdated(['threads'])
+      return res
+    }
+  )
   ipcMain.handle('calendar:add-invite', async (_, threadId: string, messageId: string) => {
     const res = await calendarManager.addInvite(threadId, messageId)
     if (res.ok) broadcastDataUpdated(['calendar'])
@@ -2723,6 +2755,7 @@ if (!gotSingleInstanceLock) {
 
   syncManager = new SyncManager(db, secrets, broadcastDataUpdated)
   calendarManager = new CalendarManager(db, secrets)
+  calendarManager.setMailSender((payload) => syncManager.sendEmail(payload))
   triageWorker = new TriageWorker(db, secrets, () => broadcastDataUpdated(['threads']))
   companionBridge = new CompanionBridge(
     db,

@@ -10,7 +10,8 @@ export const ATTACHMENT_CACHE_PRUNE_INTERVAL_MS = 30 * 60_000
 export const ORPHAN_TEMP_DIR_PREFIXES = [
   'everybox-ai-cli-',
   'everybox-vision-',
-  'everybox-outlook-'
+  'everybox-outlook-',
+  'everybox-invite-'
 ] as const
 
 interface CacheEntryStats {

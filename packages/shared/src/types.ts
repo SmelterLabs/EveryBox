@@ -1097,6 +1097,44 @@ export interface SendEmailPayload {
   draftRemoteId?: string
   attachments?: ComposerAttachment[]
   scheduleAt?: number
+  /**
+   * A calendar object sent with the message (a forwarded invite, a proposed new time). Only the
+   * main process sets this: a message parsed from the window or a paired phone never carries it.
+   */
+  calendarPart?: OutgoingCalendarPart
+}
+
+export interface OutgoingCalendarPart {
+  /** iTIP method named in the part's content type: REQUEST, COUNTER or REPLY. */
+  method: 'REQUEST' | 'COUNTER' | 'REPLY'
+  /** The complete VCALENDAR text. */
+  content: string
+  filename?: string
+}
+
+/** A different time an invited person suggests to the organizer. */
+export interface ProposeNewTimePayload {
+  startAt: number
+  endAt: number
+  /** A short note to the organizer. */
+  comment?: string
+}
+
+export interface ProposeNewTimeResult {
+  ok: boolean
+  /**
+   * `counter`: sent as a calendar counter-proposal the organizer's calendar can act on.
+   * `email`: the account's service has no counter-proposal, so the organizer got an email that
+   * states the proposed time and carries it as an attached calendar file.
+   */
+  delivery?: 'counter' | 'email'
+  error?: string
+}
+
+export interface ForwardInvitePayload {
+  to: string[]
+  /** A short note placed above the meeting details. */
+  note?: string
 }
 
 export type CalendarRsvpStatus = 'accepted' | 'tentative' | 'declined'

@@ -5,7 +5,16 @@ import type { GlassmailDB } from '../db/database'
 import type { SecretStore } from '../security/secrets'
 import type { SyncManager } from '../mail/sync-manager'
 import type { CalendarManager } from '../calendar/calendar-manager'
-import type { CreateCalendarEventPayload, Folder, SendEmailPayload, ThreadSummary } from '../../shared/types'
+import type {
+  Account,
+  CalendarInvite,
+  CalendarRsvpStatus,
+  CreateCalendarEventPayload,
+  Folder,
+  ImplicitCalendarEvent,
+  SendEmailPayload,
+  ThreadSummary
+} from '../../shared/types'
 import { extractMeetingUrl, normalizeEventDescription } from '../calendar/calendar-utils'
 import { parseSendEmailPayload } from '../security/ipc-input'
 import {
@@ -123,6 +132,57 @@ function parseKnownMessages(body: Record<string, unknown>): { knownIds: Set<stri
   return { knownIds, knownHashes }
 }
 
+const INVITE_DESCRIPTION_MAX = 2000
+const INVITE_ATTENDEES_MAX = 50
+
+/**
+ * An invite as a phone needs it: what the card shows and which actions this account can carry
+ * out. The raw calendar file stays on the desktop, which sends it when an invite is forwarded.
+ */
+function invitePayload(invite: CalendarInvite, account: Account | null | undefined): Record<string, unknown> {
+  const cancelled = invite.status === 'CANCELLED' || invite.method?.toUpperCase() === 'CANCEL'
+  const organizerEmail = (invite.organizerEmail || '').trim().toLowerCase()
+  const isOrganizer = Boolean(account && organizerEmail && organizerEmail === account.email.trim().toLowerCase())
+  const rsvpProvider = Boolean(account && (account.provider === 'gmail' || account.provider === 'imap'))
+  return {
+    uid: invite.uid,
+    summary: invite.summary,
+    description: (invite.description || '').slice(0, INVITE_DESCRIPTION_MAX),
+    location: invite.location || '',
+    meetingUrl: invite.meetingUrl,
+    startIso: invite.startIso,
+    endIso: invite.endIso,
+    allDay: Boolean(invite.allDay),
+    organizerEmail: invite.organizerEmail,
+    organizerName: invite.organizerName,
+    attendees: (invite.attendees || []).slice(0, INVITE_ATTENDEES_MAX).map((a) => ({
+      name: a.name,
+      email: a.email,
+      status: a.status
+    })),
+    attendeeCount: (invite.attendees || []).length,
+    method: invite.method,
+    status: invite.status,
+    calendarEventId: invite.calendarEventId,
+    calendarMismatch: Boolean(invite.calendarMismatch),
+    canRsvp: !cancelled && !invite.calendarMismatch && rsvpProvider,
+    canRemoveCancelled: cancelled && Boolean(invite.calendarEventId || account?.provider === 'outlook-local'),
+    canProposeNewTime: !cancelled && !isOrganizer,
+    canForward: !cancelled && Boolean(invite.rawIcs)
+  }
+}
+
+function implicitEventPayload(ev: ImplicitCalendarEvent): Record<string, unknown> {
+  return {
+    title: ev.title,
+    startIso: ev.startIso,
+    endIso: ev.endIso,
+    location: ev.location,
+    confidence: ev.confidence,
+    addedEventId: ev.addedEventId
+  }
+}
+
 interface HydratedCompanionThread {
   id: string
   subject: string
@@ -142,6 +202,8 @@ interface HydratedCompanionThread {
   scamWarning?: string
   trackersBlocked: number
   listUnsubscribe?: string
+  /** A meeting the desktop's AI found in the conversation's text, when it has one */
+  implicitEvent?: Record<string, unknown>
   messages: Array<{
     id: string
     remoteId: string
@@ -165,6 +227,7 @@ interface HydratedCompanionThread {
     isStarred: boolean
     isSelf: boolean
     listUnsubscribe?: string
+    calendarInvite?: Record<string, unknown>
     attachments: Array<{
       id: string
       filename: string
@@ -876,6 +939,28 @@ export class CompanionBridge {
     }
   }
 
+  /**
+   * The invite a request names, when its conversation belongs to an account this phone was shown.
+   * Every invite action goes through this, so a phone can never act on another account's meeting.
+   */
+  private sharedInvite(
+    body: Record<string, unknown>
+  ): { threadId: string; messageId: string; accountId: string; invite: CalendarInvite } | null {
+    const threadId = typeof body.threadId === 'string' ? body.threadId.trim() : ''
+    const messageId = typeof body.messageId === 'string' ? body.messageId.trim() : ''
+    if (!threadId || !messageId) return null
+    const message = this.db.getThreadDetail(threadId)?.messages.find((m) => m.id === messageId)
+    if (!message?.calendarInvite || !this.isSharedAccount(message.accountId)) return null
+    return { threadId, messageId, accountId: message.accountId, invite: message.calendarInvite }
+  }
+
+  private sharedAccountIds(): string[] {
+    return this.db
+      .listAccounts()
+      .filter((acc) => !acc.isDemo && acc.isEnabled)
+      .map((acc) => acc.id)
+  }
+
   /** The folders of one shared account as a phone sees them: hidden folders stay on the desktop. */
   private listSharedFolders(accountId: string): Array<ReturnType<typeof folderPayload>> {
     if (typeof this.db.listFolders !== 'function') return []
@@ -1021,11 +1106,19 @@ export class CompanionBridge {
 
       const bodiesById =
         neededBodyIds.length > 0 && useBatchBodyLookup ? this.db.getMessageBodies(neededBodyIds) : null
+      // The metadata lookup leaves invites out; they are read for this batch in one query
+      const invitesById =
+        useMetadataLookup && typeof this.db.getMessageCalendarInvites === 'function'
+          ? this.db.getMessageCalendarInvites(Array.from(omittedByMsgId.keys()))
+          : null
 
       for (const { thread: t, detail } of batchDetails) {
         const detailMessages = detail?.messages || []
         const threadUnsubUrl = t.unsubscribeUrl || detailMessages.find((m) => m.unsubscribeUrl)?.unsubscribeUrl
         const threadUnsubMailto = detailMessages.find((m) => m.unsubscribeMailto)?.unsubscribeMailto
+        const threadAccount = this.db.getAccount(t.accountId)
+        const implicitEvent =
+          typeof this.db.getThreadAiMeta === 'function' ? this.db.getThreadAiMeta(t.id)?.implicitEvent : null
         hydratedThreads.push({
           id: t.id,
           subject: t.subject,
@@ -1045,8 +1138,10 @@ export class CompanionBridge {
           scamWarning: t.scamWarning,
           trackersBlocked: t.trackersBlocked ?? 0,
           listUnsubscribe: formatListUnsubscribe(threadUnsubUrl, threadUnsubMailto),
+          ...(implicitEvent ? { implicitEvent: implicitEventPayload(implicitEvent) } : {}),
           messages: detailMessages.map((m) => {
             const msgHeaderId = m.messageIdHeader || m.id
+            const invite = invitesById ? invitesById.get(m.id) : m.calendarInvite
             const bodyOmitted = omittedByMsgId.get(m.id) ?? false
             const fetchedBody = !bodyOmitted && bodiesById ? bodiesById.get(m.id) : undefined
             return {
@@ -1073,6 +1168,7 @@ export class CompanionBridge {
               isStarred: m.isStarred,
               isSelf: m.isSent,
               listUnsubscribe: formatListUnsubscribe(m.unsubscribeUrl, m.unsubscribeMailto),
+              ...(invite ? { calendarInvite: invitePayload(invite, threadAccount) } : {}),
               attachments: (m.attachments || []).map((a) => ({
                 id: a.id,
                 filename: a.filename,
@@ -1613,6 +1709,160 @@ export class CompanionBridge {
         this.broadcastDataUpdated()
       }
       return { status: result.ok ? 200 : 500, body: { ...result } }
+    }
+
+    if (path.startsWith('/invite/') || path === '/calendar/update' || path === '/calendar/create-from-implicit') {
+      if (!this.calendarManager) {
+        return { status: 503, body: { ok: false, error: 'The calendar is not ready yet. Try again in a moment.' } }
+      }
+    }
+
+    if (path === '/invite/respond') {
+      const target = this.sharedInvite(body)
+      if (!target) return { status: 404, body: { ok: false, error: 'Invite not found' } }
+      const response = body.response
+      if (response !== 'accepted' && response !== 'tentative' && response !== 'declined') {
+        return { status: 400, body: { ok: false, error: 'Unknown response' } }
+      }
+      const result = await this.calendarManager!.respondToInvite(
+        target.threadId,
+        target.messageId,
+        response as CalendarRsvpStatus
+      )
+      if (result.ok) this.broadcastDataUpdated()
+      return { status: result.ok ? 200 : 400, body: { ...result } }
+    }
+
+    if (path === '/invite/conflicts') {
+      const target = this.sharedInvite(body)
+      if (!target) return { status: 404, body: { ok: false, error: 'Invite not found' } }
+      // Clashes are looked for in every account the phone was shown, as on the desktop
+      const conflicts = this.calendarManager!.inviteConflicts(
+        target.threadId,
+        target.messageId,
+        this.sharedAccountIds()
+      )
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          conflicts: conflicts.slice(0, 20).map((ev) => ({
+            id: ev.id,
+            accountId: ev.accountId,
+            title: ev.title,
+            startAt: ev.startAt,
+            endAt: ev.endAt,
+            calendarName: ev.calendarName
+          }))
+        }
+      }
+    }
+
+    if (path === '/invite/remove-cancelled') {
+      const target = this.sharedInvite(body)
+      if (!target) return { status: 404, body: { ok: false, error: 'Invite not found' } }
+      // The manager refuses anything that is not a verified cancellation from the event's organizer
+      const result = await this.calendarManager!.removeCancelledInvite(target.threadId, target.messageId)
+      if (result.ok) this.broadcastDataUpdated()
+      return { status: result.ok ? 200 : 400, body: { ...result } }
+    }
+
+    if (path === '/invite/propose-time') {
+      const target = this.sharedInvite(body)
+      if (!target) return { status: 404, body: { ok: false, error: 'Invite not found' } }
+      if (typeof body.startAt !== 'number' || typeof body.endAt !== 'number') {
+        return { status: 400, body: { ok: false, error: 'Invalid start or end time' } }
+      }
+      if (body.comment !== undefined && body.comment !== null && typeof body.comment !== 'string') {
+        return { status: 400, body: { ok: false, error: 'Invalid note' } }
+      }
+      const result = await this.calendarManager!.proposeNewTime(target.threadId, target.messageId, {
+        startAt: body.startAt,
+        endAt: body.endAt,
+        comment: typeof body.comment === 'string' ? body.comment : undefined
+      })
+      if (result.ok) this.broadcastDataUpdated()
+      return { status: result.ok ? 200 : 400, body: { ...result } }
+    }
+
+    if (path === '/invite/forward') {
+      const target = this.sharedInvite(body)
+      if (!target) return { status: 404, body: { ok: false, error: 'Invite not found' } }
+      if (!Array.isArray(body.to) || !body.to.every((v) => typeof v === 'string')) {
+        return { status: 400, body: { ok: false, error: 'Add at least one recipient.' } }
+      }
+      if (body.note !== undefined && body.note !== null && typeof body.note !== 'string') {
+        return { status: 400, body: { ok: false, error: 'Invalid note' } }
+      }
+      const result = await this.calendarManager!.forwardInvite(target.threadId, target.messageId, {
+        to: body.to as string[],
+        note: typeof body.note === 'string' ? body.note : undefined
+      })
+      if (result.ok) this.broadcastDataUpdated()
+      return { status: result.ok ? 200 : 400, body: { ...result } }
+    }
+
+    if (path === '/calendar/update') {
+      const eventId = typeof body.eventId === 'string' ? body.eventId.trim() : ''
+      const ev = eventId ? this.db.getCalendarEventById(eventId) : null
+      if (!ev) return { status: 404, body: { ok: false, error: 'Event not found' } }
+      if (!this.isSharedAccount(ev.accountId)) {
+        return { status: 400, body: { ok: false, error: 'Unknown account' } }
+      }
+      if (ev.readOnly) {
+        return { status: 403, body: { ok: false, error: 'Read-only calendar events cannot be edited' } }
+      }
+      const title = typeof body.title === 'string' ? body.title.trim().slice(0, 500) : ''
+      if (!title) return { status: 400, body: { ok: false, error: 'Event title is required' } }
+      const { startAt, endAt } = body
+      if (
+        typeof startAt !== 'number' ||
+        !Number.isFinite(startAt) ||
+        typeof endAt !== 'number' ||
+        !Number.isFinite(endAt) ||
+        endAt <= startAt
+      ) {
+        return { status: 400, body: { ok: false, error: 'Invalid start or end time' } }
+      }
+      for (const field of ['description', 'location'] as const) {
+        if (body[field] !== undefined && body[field] !== null && typeof body[field] !== 'string') {
+          return { status: 400, body: { ok: false, error: `Invalid event ${field}` } }
+        }
+      }
+      // Guests are left as they are: a phone edits what the event says and when it is
+      const result = await this.calendarManager!.updateEvent({
+        eventId: ev.id,
+        title,
+        description: typeof body.description === 'string' ? body.description : undefined,
+        location: typeof body.location === 'string' ? body.location : undefined,
+        startAt,
+        endAt,
+        allDay: Boolean(body.allDay)
+      })
+      if (result.ok) this.broadcastDataUpdated()
+      return { status: result.ok ? 200 : 400, body: { ...result } }
+    }
+
+    if (path === '/calendar/create-from-implicit') {
+      const threadId = typeof body.threadId === 'string' ? body.threadId.trim() : ''
+      const thread = threadId
+        ? typeof this.db.getThreadMetadata === 'function'
+          ? this.db.getThreadMetadata(threadId)
+          : this.db.getThreadDetail(threadId)
+        : null
+      if (!thread || !this.isSharedAccount(thread.accountId)) {
+        return { status: 404, body: { ok: false, error: 'Conversation not found' } }
+      }
+      // The event is the one the desktop found, never one the phone describes
+      const implicit = this.db.getThreadAiMeta(thread.id)?.implicitEvent
+      if (!implicit) return { status: 404, body: { ok: false, error: 'No event was found in this conversation' } }
+      const result = await this.calendarManager!.createEventFromImplicit({
+        accountId: thread.accountId,
+        threadId: thread.id,
+        event: implicit
+      })
+      if (result.ok) this.broadcastDataUpdated()
+      return { status: result.ok ? 200 : 400, body: { ...result } }
     }
 
     if (path === '/mutate') {
