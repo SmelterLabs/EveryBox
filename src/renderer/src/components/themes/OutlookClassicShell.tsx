@@ -34,6 +34,7 @@ import { getDateGroupLabel } from '../../utils/dateGroups'
 import { EmailHtmlBody } from '../EmailHtmlBody'
 import { plainTextToSafeHtml } from '../../utils/sanitizeHtml'
 import { AttachmentBar } from '../AttachmentBar'
+import { MessageFolderPill } from '../MessageFolderPill'
 import { CalendarView } from '../CalendarView'
 import { ErrorBoundary } from '../ErrorBoundary'
 import { TriageView } from '../TriageView'
@@ -1965,6 +1966,7 @@ export const OutlookClassicShell: React.FC<{
                                 </div>
                                 <div className="flex shrink-0 items-center gap-2 text-[11.5px]" style={{ color: c.textMuted }}>
                                   {m.hasAttachments && <Paperclip size={11} />}
+                                  <MessageFolderPill message={m} messageCount={selectedThread.messages.length} />
                                   <span>{formatOutlookTime(m.date)}</span>
                                 </div>
                               </article>
@@ -2031,6 +2033,10 @@ export const OutlookClassicShell: React.FC<{
                                         </span>
                                       )
                                     )}
+                                    <MessageFolderPill
+                                      message={m}
+                                      messageCount={selectedThread.messages.length}
+                                    />
                                   </div>
                                   <div className="mt-0.5 text-[11.5px]" style={{ color: c.textMuted }}>
                                     {new Date(m.date).toLocaleString([], {

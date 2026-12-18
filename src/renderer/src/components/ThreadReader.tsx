@@ -45,6 +45,7 @@ import { AccountBadge } from './AccountIcon'
 import { AIDraftCard, buildAIDraftSendPayload } from './AIDraftCard'
 import { AISetupCard, isRendererAIUnconfigured } from './AISetupCard'
 import { AttachmentBar } from './AttachmentBar'
+import { MessageFolderPill } from './MessageFolderPill'
 import { ThreadReaderSkeleton } from './Skeletons'
 import { buildReplyComposerState } from '../utils/replyHelper'
 import type {
@@ -1400,6 +1401,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
                     </div>
                     <div className="flex shrink-0 items-center gap-2 text-[11px] tabular-nums" style={{ color: 'var(--text-muted)' }}>
                       {m.hasAttachments && <Paperclip size={12} />}
+                      <MessageFolderPill message={m} messageCount={selectedThread.messages.length} />
                       <span>
                         {new Date(m.date).toLocaleString([], {
                           month: 'short',
@@ -1517,6 +1519,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
                               </span>
                             )
                           )}
+                          <MessageFolderPill message={m} messageCount={selectedThread.messages.length} />
                         </div>
                         <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
                           <span className="font-medium">To</span>{' '}
