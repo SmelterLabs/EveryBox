@@ -15,14 +15,17 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import { FlashList } from '@shopify/flash-list'
 import * as Haptics from 'expo-haptics'
 import {
+  AlarmClock,
   AlertTriangle,
   Archive,
+  BellRing,
   ChevronDown,
   ChevronRight,
   FileEdit,
   Folder as FolderIcon,
   FolderInput,
   Inbox,
+  Layers,
   Mail,
   MailOpen,
   Menu,
@@ -47,6 +50,10 @@ import { MoveToFolderSheet } from '../../src/components/MoveToFolderSheet'
 import { SwipeableThreadRow } from '../../src/components/SwipeableThreadRow'
 import { ThreadReaderView } from '../../src/components/ThreadReaderView'
 import { useLayoutMode } from '../../src/components/useLayoutMode'
+import { WorkflowPaneSection } from '../../src/components/WorkflowPaneSection'
+import { SnoozeSheet, SnoozedAndRemindersSheet, WorkspaceSheet } from '../../src/components/WorkflowSheets'
+import { useAccountScope, useActiveWorkspace, useWorkflowStore } from '../../src/store/useWorkflowStore'
+import { accountInScope, dueReminders, isSnoozed, remindersByThread, shortWhen } from '../../src/data/workflowLogic'
 
 type ListRow =
   | { type: 'header'; id: string; label: string; count: number }
@@ -212,12 +219,36 @@ export default function UnifiedInboxScreen() {
     return () => clearTimeout(retry)
   }, [linked.thread, linked.n, navigation, router])
 
+  // Workflow tools: the saved workspace in use, what is snoozed, and follow-up reminders
+  const accountScope = useAccountScope()
+  const activeWorkspace = useActiveWorkspace()
+  const snoozed = useWorkflowStore((s) => s.snoozed)
+  const reminders = useWorkflowStore((s) => s.reminders)
+  const workflowPanel = useWorkflowStore((s) => s.openPanel)
+  const setWorkflowPanel = useWorkflowStore((s) => s.setOpenPanel)
+  const setActiveWorkspace = useWorkflowStore((s) => s.setActiveWorkspace)
+  const ensureWorkflowLoaded = useWorkflowStore((s) => s.ensureLoaded)
+  const refreshWorkflow = useWorkflowStore((s) => s.refreshFromDesktop)
+  const [snoozeIds, setSnoozeIds] = useState<string[] | null>(null)
+  // Re-read once a minute so a snoozed conversation comes back, and a reminder turns due, on time
+  const [nowTick, setNowTick] = useState(() => Date.now())
+  useEffect(() => {
+    ensureWorkflowLoaded()
+    const timer = setInterval(() => setNowTick(Date.now()), 60_000)
+    return () => clearInterval(timer)
+  }, [ensureWorkflowLoaded])
+  useEffect(() => {
+    // After each sync the desktop's snoozes, reminders and workspaces are read again
+    if (!isSyncing) void refreshWorkflow()
+  }, [isSyncing, refreshWorkflow])
+  const reminderByThread = useMemo(() => remindersByThread(reminders), [reminders])
+  // Changes whenever a row's snooze or reminder marker would, so the list redraws those rows
+  const workflowMarks = useMemo(() => JSON.stringify([snoozed, reminders.map((r) => [r.id, r.dueAt]), nowTick]), [snoozed, reminders, nowTick])
+  const dueCount = useMemo(() => dueReminders(reminders, nowTick).length, [reminders, nowTick])
+
   const accountScopedThreads = useMemo(
-    () =>
-      threads.filter(
-        (t) => focusAccountId === 'all' || t.accountId === focusAccountId
-      ),
-    [threads, focusAccountId]
+    () => threads.filter((t) => accountInScope(t.accountId, focusAccountId, accountScope)),
+    [threads, focusAccountId, accountScope]
   )
 
   const folderScopedThreads = useMemo(
@@ -225,16 +256,19 @@ export default function UnifiedInboxScreen() {
       openFolder
         ? // A custom folder belongs to one account, whichever account is in focus
           threads.filter((t) => threadIsInFolder(t, openFolder))
-        : accountScopedThreads.filter((t) => threadMatchesView(t, activeFolder)),
-    [threads, accountScopedThreads, activeFolder, openFolder]
+        : accountScopedThreads.filter(
+            (t) =>
+              threadMatchesView(t, activeFolder) &&
+              // A snoozed conversation is out of the Inbox until its time; other views still show it
+              !(activeFolder === 'inbox' && isSnoozed(snoozed, t.id, nowTick))
+          ),
+    [threads, accountScopedThreads, activeFolder, openFolder, snoozed, nowTick]
   )
 
   const visibleDrafts = useMemo(() => {
     if (!showDraftsView) return []
-    return drafts.filter(
-      (d) => focusAccountId === 'all' || d.accountId === focusAccountId
-    )
-  }, [showDraftsView, drafts, focusAccountId])
+    return drafts.filter((d) => accountInScope(d.accountId, focusAccountId, accountScope))
+  }, [showDraftsView, drafts, focusAccountId, accountScope])
 
   const totalUnread = useMemo(
     () => folderScopedThreads.filter((t) => !t.isRead).length,
@@ -448,6 +482,13 @@ export default function UnifiedInboxScreen() {
           isActive={hasReaderPane && item.thread.id === readerThreadId}
           rightSwipeLabel={isRestoreFolder ? 'Move to Inbox' : 'Archive'}
           rightSwipeIcon={isRestoreFolder ? 'inbox' : 'archive'}
+          snoozeLabel={
+            isSnoozed(snoozed, item.thread.id, nowTick) ? shortWhen(snoozed[item.thread.id], nowTick) : undefined
+          }
+          reminderLabel={
+            reminderByThread[item.thread.id] ? shortWhen(reminderByThread[item.thread.id].dueAt, nowTick) : undefined
+          }
+          reminderDue={Boolean(reminderByThread[item.thread.id] && reminderByThread[item.thread.id].dueAt <= nowTick)}
           onPress={openThread}
           onLongPress={() => handleLongPressThread(item.thread.id)}
           onArchive={isRestoreFolder ? unarchiveThread : archiveThread}
@@ -473,7 +514,10 @@ export default function UnifiedInboxScreen() {
       router,
       deleteLocalDraft,
       hasReaderPane,
-      readerThreadId
+      readerThreadId,
+      snoozed,
+      reminderByThread,
+      nowTick
     ]
   )
 
@@ -555,7 +599,7 @@ export default function UnifiedInboxScreen() {
       {/* Left folder pane: always there on a wide screen, a slide-out drawer on a narrower one */}
       {showFolderPane && (
         <View style={[styles.folderPane, { width: FOLDER_PANE_WIDTH, borderRightColor: theme.borderSubtle }]}>
-          <FolderPane topInset={insets.top} />
+          <FolderPane topInset={insets.top} workspacesSlot={<WorkflowPaneSection />} />
         </View>
       )}
 
@@ -620,6 +664,18 @@ export default function UnifiedInboxScreen() {
               ) : (
                 <Archive size={20} color={theme.textPrimary} strokeWidth={2} />
               )}
+            </Pressable>
+
+            <Pressable
+              onPress={() => {
+                void Haptics.selectionAsync()
+                setSnoozeIds(selectedThreadIds)
+              }}
+              accessibilityRole="button"
+              accessibilityLabel="Snooze selected"
+              style={styles.iconBtn}
+            >
+              <AlarmClock size={20} color={theme.textPrimary} strokeWidth={2} />
             </Pressable>
 
             <Pressable
@@ -727,6 +783,19 @@ export default function UnifiedInboxScreen() {
             <Pressable
               onPress={() => {
                 void Haptics.selectionAsync()
+                setWorkflowPanel('workspaces')
+              }}
+              accessibilityRole="button"
+              accessibilityLabel={
+                activeWorkspace ? `Workspace: ${activeWorkspace.name}. Change workspace` : 'Workspaces: all accounts'
+              }
+              style={styles.iconBtn}
+            >
+              <Layers size={20} color={activeWorkspace ? theme.accentText : theme.textSecondary} strokeWidth={2} />
+            </Pressable>
+            <Pressable
+              onPress={() => {
+                void Haptics.selectionAsync()
                 void triggerSync()
               }}
               disabled={isSyncing}
@@ -759,6 +828,45 @@ export default function UnifiedInboxScreen() {
 
       {/* Account focus pills; the folder pane lists the accounts itself when it is showing */}
       {!showFolderPane && <FocusPillStrip showUnreadCounts />}
+
+      {/* The workspace in use, so it is clear why some accounts are not showing */}
+      {activeWorkspace && (
+        <View style={[styles.errorBanner, { backgroundColor: theme.accentSoft, borderBottomColor: theme.borderSubtle }]}>
+          <View style={[styles.workspaceDot, { backgroundColor: activeWorkspace.color }]} />
+          <Text numberOfLines={1} style={[styles.errorBannerText, { color: theme.textPrimary }]}>
+            Workspace: {activeWorkspace.name}
+          </Text>
+          <Pressable
+            onPress={() => {
+              void Haptics.selectionAsync()
+              setActiveWorkspace(null)
+            }}
+            hitSlop={8}
+            accessibilityRole="button"
+            accessibilityLabel="Show all accounts"
+          >
+            <Text style={[styles.bannerAction, { color: theme.accentText }]}>Show all</Text>
+          </Pressable>
+        </View>
+      )}
+
+      {/* Follow-up reminders that have come due */}
+      {dueCount > 0 && (
+        <Pressable
+          onPress={() => {
+            void Haptics.selectionAsync()
+            setWorkflowPanel('snoozed')
+          }}
+          accessibilityRole="button"
+          style={[styles.errorBanner, { backgroundColor: theme.amberSoft, borderBottomColor: theme.borderSubtle }]}
+        >
+          <BellRing size={15} color={theme.amber} strokeWidth={2.2} />
+          <Text numberOfLines={1} style={[styles.errorBannerText, { color: theme.textPrimary }]}>
+            {dueCount === 1 ? '1 follow-up is due' : `${dueCount} follow-ups are due`}
+          </Text>
+          <Text style={[styles.bannerAction, { color: theme.accentText }]}>Review</Text>
+        </Pressable>
+      )}
 
       {/* Compact Sync Error Banner */}
       {showErrorBanner && (
@@ -885,7 +993,7 @@ export default function UnifiedInboxScreen() {
         keyExtractor={(item) => item.id}
         getItemType={(item) => item.type}
         estimatedItemSize={86}
-        extraData={`${selectedThreadIds.join(',')}|${hasReaderPane ? readerThreadId : ''}`}
+        extraData={`${selectedThreadIds.join(',')}|${hasReaderPane ? readerThreadId : ''}|${workflowMarks}`}
         contentContainerStyle={{ paddingTop: 6, paddingBottom: 108 }}
         ListEmptyComponent={renderEmpty}
         refreshControl={
@@ -958,10 +1066,33 @@ export default function UnifiedInboxScreen() {
             topInset={insets.top}
             bottomInset={insets.bottom}
             onNavigate={() => setDrawerOpen(false)}
+            workspacesSlot={<WorkflowPaneSection onNavigate={() => setDrawerOpen(false)} />}
           />
         </FolderDrawer>
       )}
 
+      <WorkspaceSheet
+        visible={workflowPanel === 'workspaces' || workflowPanel === 'new-workspace'}
+        theme={theme}
+        startNew={workflowPanel === 'new-workspace'}
+        onClose={() => setWorkflowPanel(null)}
+      />
+      <SnoozedAndRemindersSheet
+        visible={workflowPanel === 'snoozed'}
+        theme={theme}
+        onClose={() => setWorkflowPanel(null)}
+        onOpenThread={(threadId) => {
+          const found = threads.find((t) => t.id === threadId)
+          if (found) openThread(found)
+        }}
+      />
+      <SnoozeSheet
+        visible={snoozeIds !== null}
+        theme={theme}
+        threadIds={snoozeIds ?? []}
+        onClose={() => setSnoozeIds(null)}
+        onSnoozed={clearSelection}
+      />
       <MoveToFolderSheet
         visible={moveThreadIds !== null}
         threadIds={moveThreadIds ?? []}
@@ -1055,6 +1186,8 @@ const styles = StyleSheet.create({
     gap: 8,
     borderBottomWidth: 1
   },
+  workspaceDot: { width: 10, height: 10, borderRadius: 3 },
+  bannerAction: { fontSize: 12.5, fontWeight: '700' },
   errorBannerText: {
     flex: 1,
     fontSize: 12.5,

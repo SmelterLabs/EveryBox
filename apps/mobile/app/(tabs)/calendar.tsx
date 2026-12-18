@@ -22,6 +22,8 @@ import {
   Video,
   X
 } from 'lucide-react-native'
+import { useAccountScope } from '../../src/store/useWorkflowStore'
+import { accountInScope } from '../../src/data/workflowLogic'
 import { getThemeTokens, hexToRgba } from '@everybox/shared'
 import { checkMailQuietly, syncCalendarsQuietly, useMobileStore } from '../../src/store/useMobileStore'
 import type { MobileCalendarItem } from '../../src/data/demoData'
@@ -78,6 +80,7 @@ export default function CombinedCalendarScreen() {
   const themeId = useMobileStore((s) => s.themeId)
   const accounts = useMobileStore((s) => s.accounts)
   const focusAccountId = useMobileStore((s) => s.focusAccountId)
+  const accountScope = useAccountScope()
   const calendarEvents = useMobileStore((s) => s.calendarEvents)
   const threads = useMobileStore((s) => s.threads)
   const isCalendarSyncing = useMobileStore((s) => s.isCalendarSyncing)
@@ -117,8 +120,8 @@ export default function CombinedCalendarScreen() {
   const priorityRank = useMemo(() => new Map(accounts.map((a, idx) => [a.id, idx])), [accounts])
 
   const scopedEvents = useMemo(
-    () => calendarEvents.filter((ev) => focusAccountId === 'all' || ev.accountId === focusAccountId),
-    [calendarEvents, focusAccountId]
+    () => calendarEvents.filter((ev) => accountInScope(ev.accountId, focusAccountId, accountScope)),
+    [calendarEvents, focusAccountId, accountScope]
   )
 
   const combinedEvents = useMemo<MergedEvent[]>(() => {
@@ -202,12 +205,12 @@ export default function CombinedCalendarScreen() {
             !t.implicitEvent.addedEventId &&
             t.folderRole !== 'trash' &&
             t.folderRole !== 'junk' &&
-            (focusAccountId === 'all' || t.accountId === focusAccountId) &&
+            accountInScope(t.accountId, focusAccountId, accountScope) &&
             Date.parse(t.implicitEvent.startIso) >= today
         )
         .sort((a, b) => Date.parse(a.implicitEvent!.startIso) - Date.parse(b.implicitEvent!.startIso))
         .slice(0, 5),
-    [threads, focusAccountId, today]
+    [threads, focusAccountId, accountScope, today]
   )
 
   const headerTitle = useMemo(() => {

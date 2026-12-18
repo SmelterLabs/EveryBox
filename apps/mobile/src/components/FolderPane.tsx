@@ -21,6 +21,7 @@ import {
 } from 'lucide-react-native'
 import { getThemeTokens } from '@everybox/shared'
 import { useMobileStore } from '../store/useMobileStore'
+import { useAccountScope } from '../store/useWorkflowStore'
 import type { MobileFolder, MobileFolderView } from '../data/demoData'
 import {
   accountHasCustomFolders,
@@ -84,7 +85,12 @@ export const FolderPane: React.FC<{
   const [nameDialog, setNameDialog] = useState<NameDialog | null>(null)
   const [actionsFor, setActionsFor] = useState<MobileFolder | null>(null)
 
-  const enabledAccounts = useMemo(() => accounts.filter((a) => a.isEnabled), [accounts])
+  // A saved workspace narrows the pane to its own accounts
+  const accountScope = useAccountScope()
+  const enabledAccounts = useMemo(
+    () => accounts.filter((a) => a.isEnabled && (!accountScope || accountScope.includes(a.id))),
+    [accounts, accountScope]
+  )
   const totalUnread = useMemo(
     () => enabledAccounts.reduce((sum, a) => sum + (unreadCountsByAccount[a.id] ?? 0), 0),
     [enabledAccounts, unreadCountsByAccount]

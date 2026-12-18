@@ -963,6 +963,25 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
   },
 
   createCalendarEvent: async (opts) => {
+    if (get().isDemoMode) {
+      // The sample inbox has no stored accounts or calendars; the event lives in memory like the rest of it
+      const owner = get().threads.find((t) => t.accountId === opts.accountId) ?? get().threads[0] ?? DEMO_THREADS[0]
+      const id = `demo-event-${Date.now()}`
+      set((state) => ({
+        calendarEvents: [
+          ...state.calendarEvents,
+          demoCalendarItem(owner, id, {
+            title: opts.title,
+            startAt: opts.startAt,
+            endAt: opts.endAt,
+            allDay: Boolean(opts.allDay),
+            location: opts.location
+          })
+        ]
+      }))
+      get().showToast(`Added "${opts.title}"`, undefined, 2200)
+      return
+    }
     const storedAccounts = listAccounts()
     const targetAcc = opts.accountId
       ? storedAccounts.find((a) => a.id === opts.accountId)

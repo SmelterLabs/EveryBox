@@ -25,7 +25,12 @@ export const SheetModal: React.FC<{
     <Modal visible={visible} transparent animationType={centred ? 'fade' : 'slide'} onRequestClose={onClose} statusBarTranslucent>
       <KeyboardAvoidingView
         behavior="padding"
-        style={[styles.backdrop, centred ? styles.backdropCentred : styles.backdropBottom]}
+        style={[
+          styles.backdrop,
+          centred ? styles.backdropCentred : styles.backdropBottom,
+          // A centred card stays clear of the status bar and the system navigation or task bar
+          centred && { paddingTop: insets.top + 24, paddingBottom: insets.bottom + 24 }
+        ]}
       >
         {/* Tap outside to dismiss; the close button is the labelled way out for a screen reader */}
         <Pressable style={StyleSheet.absoluteFill} onPress={onClose} importantForAccessibility="no" />
@@ -36,7 +41,7 @@ export const SheetModal: React.FC<{
               backgroundColor: theme.bgElevated,
               borderTopColor: accentColor || theme.accent,
               borderColor: theme.borderStrong,
-              maxHeight: Math.max(320, height - insets.top - 24),
+              maxHeight: Math.max(320, height - insets.top - 24 - (centred ? insets.bottom + 24 : 0)),
               paddingBottom: centred ? 18 : Math.max(18, insets.bottom + 12)
             }
           ]}

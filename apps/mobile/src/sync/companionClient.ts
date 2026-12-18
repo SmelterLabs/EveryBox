@@ -6,6 +6,14 @@ import {
   openCompanionReply,
   sealCompanionRequest
 } from '@everybox/shared/companion'
+import type {
+  AssistantHistoryTurn,
+  AssistantResponse,
+  AutopilotRule,
+  Reminder,
+  SubscriptionGroup,
+  Workspace
+} from '@everybox/shared'
 import type { GmailNormalizedMessage } from './gmailRest'
 import type { StoredAccount, StoredCalendarEventRow } from '../db/mobileDatabase'
 import type { MobileFolder, MobileFolderRole, MobileImplicitEvent, MobileInvite } from '../data/demoData'
@@ -43,7 +51,9 @@ async function callBridge(
   secret: string,
   deviceId: string | undefined,
   path: string,
-  body: Record<string, unknown>
+  body: Record<string, unknown>,
+  // For a request the desktop needs a while to answer, such as a question for its AI
+  opts?: { slowAnswerMs?: number }
 ): Promise<Record<string, unknown>> {
   // Addresses were checked when the pairing link was read; only that list is ever stored
   const urls = rawUrls.split(',').filter(Boolean)
@@ -63,7 +73,12 @@ async function callBridge(
     for (let attempt = 0; attempt < 2; attempt++) {
       const envelope = sealCompanionRequest(secret, deviceId, path, body, Date.now(), getRandomBytes)
       const controller = new AbortController()
-      const timer = setTimeout(() => controller.abort(), i === ordered.length - 1 ? 15_000 : 2_500)
+      // The long wait is only given to the address that answered last time, or the last one left
+      const patient = i === ordered.length - 1 || base === preferred
+      const timer = setTimeout(
+        () => controller.abort(),
+        patient ? Math.max(15_000, opts?.slowAnswerMs ?? 0) : 2_500
+      )
       const httpRes = await fetch(`${base}/api/companion`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -1112,4 +1127,152 @@ export async function searchCompanionMail(
     threadIds: Array.isArray(data.threadIds) ? data.threadIds.filter((id): id is string => typeof id === 'string') : [],
     truncated: data.truncated === true
   }
+}
+
+// ---- Workflow tools kept by the desktop: snooze, reminders, workspaces, subscriptions, AI, rules ----
+
+async function bridgeCall(
+  account: StoredAccount,
+  path: string,
+  body: Record<string, unknown> = {},
+  opts?: { slowAnswerMs?: number }
+): Promise<Record<string, unknown>> {
+  const { baseUrl } = companionTarget(account)
+  const creds = await loadCredentials(account.id)
+  return callBridge(baseUrl, creds.key, creds.deviceId, path, body, opts)
+}
+
+/** The desktop's id of the account a paired account stands for. */
+export function companionDesktopAccountId(account: StoredAccount): string {
+  return companionTarget(account).desktopAccountId
+}
+
+/** Which conversations the desktop has snoozed, and its open reminders. */
+export async function companionWorkflowState(
+  account: StoredAccount
+): Promise<{ snoozed: Array<{ threadId: string; accountId: string; until: number }>; reminders: Reminder[] }> {
+  const data = await bridgeCall(account, '/workflow/state')
+  const snoozed = Array.isArray(data.snoozed)
+    ? (data.snoozed as Array<Record<string, unknown>>)
+        .filter((s) => s && typeof s.threadId === 'string' && typeof s.accountId === 'string' && typeof s.until === 'number')
+        .map((s) => ({ threadId: String(s.threadId), accountId: String(s.accountId), until: Number(s.until) }))
+    : []
+  return { snoozed, reminders: Array.isArray(data.reminders) ? (data.reminders as Reminder[]) : [] }
+}
+
+/** Snoozes conversations on the desktop until a time, or wakes them when the time is null. */
+export async function snoozeCompanionThreads(
+  account: StoredAccount,
+  desktopThreadIds: string[],
+  until: number | null
+): Promise<void> {
+  await bridgeCall(account, '/snooze', { threadIds: desktopThreadIds, until })
+}
+
+export async function createCompanionReminder(
+  account: StoredAccount,
+  input: { desktopThreadId?: string; title?: string; dueAt: number; onlyIfNoReply?: boolean }
+): Promise<Reminder> {
+  const data = await bridgeCall(account, '/reminders/create', {
+    threadId: input.desktopThreadId,
+    title: input.title,
+    dueAt: input.dueAt,
+    onlyIfNoReply: input.onlyIfNoReply === true
+  })
+  return data.reminder as Reminder
+}
+
+/** Completes, moves or deletes a reminder on the desktop; answers with the reminders left. */
+export async function changeCompanionReminder(
+  account: StoredAccount,
+  change: { complete: string } | { delete: string } | { snooze: string; dueAt: number }
+): Promise<Reminder[]> {
+  const data =
+    'complete' in change
+      ? await bridgeCall(account, '/reminders/complete', { id: change.complete })
+      : 'delete' in change
+        ? await bridgeCall(account, '/reminders/delete', { id: change.delete })
+        : await bridgeCall(account, '/reminders/snooze', { id: change.snooze, dueAt: change.dueAt })
+  return Array.isArray(data.reminders) ? (data.reminders as Reminder[]) : []
+}
+
+/** Saved workspaces as the desktop keeps them; each change answers with the full list. */
+export async function companionWorkspaces(
+  account: StoredAccount,
+  change?: { save: { id?: string; name: string; accountIds: string[]; color: string } } | { deleteId: string }
+): Promise<Workspace[]> {
+  const data = !change
+    ? await bridgeCall(account, '/workspaces/list')
+    : 'save' in change
+      ? await bridgeCall(account, '/workspaces/save', change.save)
+      : await bridgeCall(account, '/workspaces/delete', { id: change.deleteId })
+  return Array.isArray(data.workspaces) ? (data.workspaces as Workspace[]) : []
+}
+
+export async function listCompanionSubscriptions(account: StoredAccount): Promise<SubscriptionGroup[]> {
+  const data = await bridgeCall(account, '/subscriptions/list')
+  return Array.isArray(data.subscriptions) ? (data.subscriptions as SubscriptionGroup[]) : []
+}
+
+/** Archives all Inbox mail from a mailing list, and for an unsubscribe also answers with its link. */
+export async function actOnCompanionSubscription(
+  account: StoredAccount,
+  input: { kind: 'archive-all' | 'unsubscribe'; desktopAccountId: string; senderEmail: string; archive?: boolean }
+): Promise<{ archived: number; unsubscribeUrl?: string; unsubscribeMailto?: string }> {
+  const data = await bridgeCall(account, `/subscriptions/${input.kind}`, {
+    accountId: input.desktopAccountId,
+    senderEmail: input.senderEmail,
+    archive: input.archive === true
+  })
+  return {
+    archived: Number(data.archived) || 0,
+    unsubscribeUrl: typeof data.unsubscribeUrl === 'string' ? data.unsubscribeUrl : undefined,
+    unsubscribeMailto: typeof data.unsubscribeMailto === 'string' ? data.unsubscribeMailto : undefined
+  }
+}
+
+/** How long the phone waits for the desktop's AI before giving up on an answer. */
+export const COMPANION_ASSISTANT_WAIT_MS = 120_000
+
+/** Asks the desktop's Inbox Assistant, which answers with its own private AI. */
+export async function askCompanionAssistant(
+  account: StoredAccount,
+  input: {
+    question: string
+    history: AssistantHistoryTurn[]
+    desktopAccountIds: string[]
+    about?: { subject: string; text: string }
+  }
+): Promise<AssistantResponse> {
+  const data = await bridgeCall(
+    account,
+    '/assistant/ask',
+    { question: input.question, history: input.history, accountIds: input.desktopAccountIds, about: input.about },
+    { slowAnswerMs: COMPANION_ASSISTANT_WAIT_MS }
+  )
+  return data.answer as AssistantResponse
+}
+
+/** Autopilot rules as the desktop keeps them; a change answers with the full list. */
+export async function companionAutopilotRules(
+  account: StoredAccount,
+  change?: { save: Record<string, unknown> } | { toggle: string; enabled: boolean } | { deleteId: string }
+): Promise<AutopilotRule[]> {
+  const data = !change
+    ? await bridgeCall(account, '/autopilot/list')
+    : 'save' in change
+      ? await bridgeCall(account, '/autopilot/save', { rule: change.save })
+      : 'toggle' in change
+        ? await bridgeCall(account, '/autopilot/toggle', { id: change.toggle, enabled: change.enabled })
+        : await bridgeCall(account, '/autopilot/delete', { id: change.deleteId })
+  return Array.isArray(data.rules) ? (data.rules as AutopilotRule[]) : []
+}
+
+/** Has the desktop turn a plain-language description into a rule to review; nothing is saved. */
+export async function compileCompanionRule(
+  account: StoredAccount,
+  prompt: string
+): Promise<{ rule: Record<string, unknown>; usedAI: boolean }> {
+  const data = await bridgeCall(account, '/autopilot/compile', { prompt }, { slowAnswerMs: 60_000 })
+  return { rule: (data.rule || {}) as Record<string, unknown>, usedAI: data.usedAI === true }
 }

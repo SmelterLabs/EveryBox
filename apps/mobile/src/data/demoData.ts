@@ -584,6 +584,7 @@ function buildDemoThreads(): MobileThreadItem[] {
     },
     {
       id: 't-stripe',
+      listUnsubscribe: '<https://payouts.example.com/unsubscribe>',
       accountId: 'acc-studio',
       accountColor: '#34C77B',
       accountIcon: 'rocket',
@@ -724,6 +725,7 @@ function buildDemoThreads(): MobileThreadItem[] {
     },
     {
       id: 't-folder-receipt',
+      listUnsubscribe: '<mailto:unsubscribe@lumensupply.example>',
       accountId: 'acc-studio',
       accountColor: '#34C77B',
       accountIcon: 'rocket',

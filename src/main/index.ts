@@ -2428,6 +2428,12 @@ function registerIpc(): void {
   })
 
   // ---- Autopilot Rules & Logs ----
+  // A paired phone uses the same assistant and rule compiler as this window
+  companionBridge.setAssistantAccess({
+    ask: (question, accountIds, about, history) => askInboxAssistant(question, accountIds, db, secrets, about, history),
+    compileRule: (prompt) => compileNaturalLanguageRule(prompt, db, secrets),
+    ruleSaved: (ruleId) => clearProcessedRuleCache(ruleId)
+  })
   ipcMain.handle('autopilot:list-rules', () => db.listAutopilotRules())
   ipcMain.handle('autopilot:compile-rule', (_, prompt: string) => compileNaturalLanguageRule(prompt, db, secrets))
   ipcMain.handle('autopilot:preview-rule', (_, raw: unknown) => {

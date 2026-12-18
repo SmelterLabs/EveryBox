@@ -1,6 +1,6 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'http'
 import { networkInterfaces, hostname } from 'os'
-import { createHash, randomBytes } from 'crypto'
+import { createHash, randomBytes, randomUUID } from 'crypto'
 import { mkdir, open, readdir, rm, stat } from 'fs/promises'
 import { join } from 'path'
 import type { GlassmailDB } from '../db/database'
@@ -9,6 +9,8 @@ import type { SyncManager } from '../mail/sync-manager'
 import type { CalendarManager } from '../calendar/calendar-manager'
 import type {
   Account,
+  AssistantHistoryTurn,
+  AssistantResponse,
   CalendarInvite,
   CalendarRsvpStatus,
   CreateCalendarEventPayload,
@@ -16,12 +18,15 @@ import type {
   ComposerAttachment,
   ImplicitCalendarEvent,
   ParsedSearchQuery,
+  Reminder,
+  Workspace,
   SendEmailPayload,
   ThreadSummary
 } from '../../shared/types'
 import { parseNaturalLanguageSearch } from '../ai/nl-search'
 import { extractMeetingUrl, normalizeEventDescription } from '../calendar/calendar-utils'
 import { parseSendEmailPayload } from '../security/ipc-input'
+import { parseAutopilotRule } from '../security/guards'
 import {
   COMPANION_CLOCK_SLACK_MS,
   COMPANION_MAX_KNOWN_MESSAGE_HASHES,
@@ -458,6 +463,47 @@ export interface CompanionFileAccess {
   uploadDir: string
 }
 
+/** What the desktop app lends the bridge so a phone can use its private AI and its rules. */
+export interface CompanionAssistantAccess {
+  /** Asks the Inbox Assistant, limited to the accounts given. */
+  ask(
+    question: string,
+    accountIds: string[],
+    about: { subject: string; text: string } | undefined,
+    history: AssistantHistoryTurn[] | undefined
+  ): Promise<AssistantResponse>
+  /** Turns a plain-language instruction into a rule a person can review before saving. */
+  compileRule(prompt: string): Promise<{ rule: unknown; usedAI: boolean }>
+  /** Told when a rule was saved, so mail it already looked at is looked at again. */
+  ruleSaved(ruleId: string): void
+}
+
+/** The furthest ahead a phone may snooze a conversation or set a reminder. */
+export const COMPANION_MAX_AHEAD_MS = 366 * 24 * 60 * 60 * 1000
+
+/** A time a phone asked for, when it is a real moment in the coming year; otherwise null. */
+export function cleanFutureTime(value: unknown, now: number): number | null {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return null
+  if (value <= now || value > now + COMPANION_MAX_AHEAD_MS) return null
+  return Math.floor(value)
+}
+
+/** The turns of an assistant conversation a phone sent back, trimmed to what the assistant reads. */
+export function cleanAssistantHistory(raw: unknown): AssistantHistoryTurn[] | undefined {
+  if (!Array.isArray(raw)) return undefined
+  const ids = (value: unknown): string[] | undefined =>
+    Array.isArray(value) ? value.filter((id): id is string => typeof id === 'string').slice(0, 20) : undefined
+  return raw
+    .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+    .slice(-6)
+    .map((item) => ({
+      question: typeof item.question === 'string' ? item.question.slice(0, 400) : '',
+      answer: typeof item.answer === 'string' ? item.answer.slice(0, 600) : '',
+      referencedThreadIds: ids(item.referencedThreadIds),
+      referencedEventIds: ids(item.referencedEventIds)
+    }))
+}
+
 // An upload id is made by the phone; it becomes a file name here, so only plain characters pass
 function cleanUploadId(value: unknown): string {
   return typeof value === 'string' && /^[A-Za-z0-9_-]{8,64}$/.test(value) ? value : ''
@@ -527,6 +573,7 @@ export class CompanionBridge {
   private inFlightMutationIds = new Set<string>()
   private crossAccountMoves = new Map<string, Promise<CrossAccountMoveResult>>()
   private fileAccess: CompanionFileAccess | null = null
+  private assistantAccess: CompanionAssistantAccess | null = null
 
   constructor(
     private db: GlassmailDB,
@@ -542,6 +589,42 @@ export class CompanionBridge {
   /** Lets paired phones read received attachments and send files of their own. */
   setFileAccess(access: CompanionFileAccess): void {
     this.fileAccess = access
+  }
+
+  setAssistantAccess(access: CompanionAssistantAccess): void {
+    this.assistantAccess = access
+  }
+
+  /** Reminders a phone may see: ones about a shared account, and ones about no account at all. */
+  private sharedReminders(): Reminder[] {
+    const shared = new Set(this.sharedAccountIds())
+    return this.db.listReminders().filter((r) => !r.accountId || shared.has(r.accountId))
+  }
+
+  /** Saved workspaces as a phone sees them: only shared accounts, and none that would be empty of them. */
+  private sharedWorkspaces(): Workspace[] {
+    const shared = new Set(this.sharedAccountIds())
+    return this.db
+      .listWorkspaces()
+      .map((w) => ({ ...w, wasAll: w.accountIds.length === 0, accountIds: w.accountIds.filter((id) => shared.has(id)) }))
+      .filter((w) => w.wasAll || w.accountIds.length > 0)
+      .map(({ wasAll: _wasAll, ...w }) => w)
+  }
+
+  /** Archives every Inbox conversation from one mailing-list sender; returns how many moved. */
+  private async archiveSubscription(accountId: string, senderEmail: string): Promise<number | null> {
+    const group = this.db
+      .listSubscriptions([accountId])
+      .find((g) => g.accountId === accountId && g.senderEmail === senderEmail)
+    if (!group) return null
+    let archived = 0
+    for (const threadId of group.threadIds) {
+      const thread = this.db.getThreadMetadata(threadId)
+      if (!thread || thread.folderRole !== 'inbox') continue
+      const reply = await this.route('/mutate', { threadId, action: 'archive' })
+      if (reply.status === 200) archived++
+    }
+    return archived
   }
 
   private uploadPath(uploadId: string): string | null {
@@ -2376,6 +2459,245 @@ export class CompanionBridge {
         this.broadcastDataUpdated()
       }
       return { status: 200, body: { ok: true, senders: next } }
+    }
+
+    if (path === '/workflow/state') {
+      const shared = this.sharedAccountIds()
+      const snoozed = shared.length
+        ? this.db
+            .listThreads({ accountIds: shared, mailbox: 'snoozed', limit: 500 })
+            .filter((t) => typeof t.snoozedUntil === 'number')
+            .map((t) => ({ threadId: t.id, accountId: t.accountId, until: t.snoozedUntil as number }))
+        : []
+      return { status: 200, body: { ok: true, snoozed, reminders: this.sharedReminders() } }
+    }
+
+    if (path === '/snooze') {
+      const now = Date.now()
+      const until = body.until === null ? null : cleanFutureTime(body.until, now)
+      if (body.until !== null && until === null) {
+        return { status: 400, body: { ok: false, error: 'Pick a time in the future, within a year.' } }
+      }
+      const asked = Array.isArray(body.threadIds) ? body.threadIds : [body.threadId]
+      const threadIds = asked
+        .filter((id): id is string => typeof id === 'string')
+        .slice(0, 200)
+        .filter((id) => {
+          const thread = this.db.getThreadMetadata(id)
+          return Boolean(thread && this.isSharedAccount(thread.accountId))
+        })
+      if (threadIds.length === 0) return { status: 404, body: { ok: false, error: 'Unknown conversation' } }
+      this.db.snoozeThreads(threadIds, until)
+      this.broadcastDataUpdated()
+      return { status: 200, body: { ok: true, threadIds, until } }
+    }
+
+    if (path === '/reminders/list') {
+      return { status: 200, body: { ok: true, reminders: this.sharedReminders() } }
+    }
+
+    if (path === '/reminders/create') {
+      const dueAt = cleanFutureTime(body.dueAt, Date.now())
+      if (dueAt === null) return { status: 400, body: { ok: false, error: 'Pick a time in the future, within a year.' } }
+      const thread = typeof body.threadId === 'string' ? this.db.getThreadMetadata(body.threadId) : null
+      if (typeof body.threadId === 'string' && (!thread || !this.isSharedAccount(thread.accountId))) {
+        return { status: 404, body: { ok: false, error: 'Unknown conversation' } }
+      }
+      const typed = typeof body.title === 'string' ? body.title.trim().slice(0, 200) : ''
+      const title = typed || (thread ? `Follow up: ${thread.subject || '(no subject)'}`.slice(0, 200) : '')
+      if (!title) return { status: 400, body: { ok: false, error: 'Give the reminder a title.' } }
+      const sender = thread?.messages[thread.messages.length - 1]?.from
+      const reminder = this.db.createReminder(randomUUID(), {
+        accountId: thread?.accountId,
+        threadId: thread?.id,
+        threadSubject: thread?.subject,
+        threadSender: sender ? sender.name || sender.email : undefined,
+        title,
+        note: typeof body.note === 'string' && body.note.trim() ? body.note.trim().slice(0, 1000) : undefined,
+        dueAt,
+        onlyIfNoReply: body.onlyIfNoReply === true
+      })
+      this.broadcastDataUpdated()
+      return { status: 200, body: { ok: true, reminder } }
+    }
+
+    if (path === '/reminders/complete' || path === '/reminders/snooze' || path === '/reminders/delete') {
+      const reminder = this.sharedReminders().find((r) => r.id === body.id)
+      if (!reminder) return { status: 404, body: { ok: false, error: 'That reminder is no longer there.' } }
+      if (path === '/reminders/complete') {
+        this.db.completeReminder(reminder.id)
+      } else if (path === '/reminders/delete') {
+        this.db.deleteReminder(reminder.id)
+      } else {
+        const dueAt = cleanFutureTime(body.dueAt, Date.now())
+        if (dueAt === null) return { status: 400, body: { ok: false, error: 'Pick a time in the future, within a year.' } }
+        this.db.snoozeReminder(reminder.id, dueAt)
+      }
+      this.broadcastDataUpdated()
+      return { status: 200, body: { ok: true, reminders: this.sharedReminders() } }
+    }
+
+    if (path === '/workspaces/list') {
+      return { status: 200, body: { ok: true, workspaces: this.sharedWorkspaces() } }
+    }
+
+    if (path === '/workspaces/save') {
+      const name = typeof body.name === 'string' ? body.name.trim().slice(0, 60) : ''
+      if (!name) return { status: 400, body: { ok: false, error: 'Give the workspace a name.' } }
+      const shared = new Set(this.sharedAccountIds())
+      const asked = Array.isArray(body.accountIds)
+        ? [...new Set(body.accountIds.filter((id): id is string => typeof id === 'string'))]
+        : []
+      if (asked.some((id) => !shared.has(id))) {
+        return { status: 400, body: { ok: false, error: 'That account is not shared with this device.' } }
+      }
+      const all = this.db.listWorkspaces()
+      const existing = typeof body.id === 'string' ? all.find((w) => w.id === body.id) : undefined
+      if (typeof body.id === 'string' && body.id && !existing) {
+        return { status: 404, body: { ok: false, error: 'That workspace is no longer there.' } }
+      }
+      if (!existing && all.length >= 30) {
+        return { status: 400, body: { ok: false, error: 'There are already 30 workspaces.' } }
+      }
+      // Accounts the phone cannot see stay in the workspace; it only chooses among the shared ones
+      const unseen = existing ? existing.accountIds.filter((id) => !shared.has(id)) : []
+      const color = typeof body.color === 'string' && /^#[0-9a-fA-F]{6}$/.test(body.color) ? body.color : existing?.color || '#3b82f6'
+      const saved: Workspace = {
+        id: existing?.id || randomUUID(),
+        name,
+        accountIds: asked.length === 0 && unseen.length === 0 ? [] : [...asked, ...unseen],
+        color,
+        shortcutIndex: existing?.shortcutIndex
+      }
+      this.db.upsertWorkspace(saved)
+      this.broadcastDataUpdated()
+      return { status: 200, body: { ok: true, id: saved.id, workspaces: this.sharedWorkspaces() } }
+    }
+
+    if (path === '/workspaces/delete') {
+      const target = this.sharedWorkspaces().find((w) => w.id === body.id)
+      if (!target) return { status: 404, body: { ok: false, error: 'That workspace is no longer there.' } }
+      this.db.deleteWorkspace(target.id)
+      this.broadcastDataUpdated()
+      return { status: 200, body: { ok: true, workspaces: this.sharedWorkspaces() } }
+    }
+
+    if (path === '/subscriptions/list') {
+      const shared = this.sharedAccountIds()
+      const subscriptions = shared.length
+        ? this.db.listSubscriptions(shared).map((g) => ({
+            senderEmail: g.senderEmail,
+            senderName: g.senderName,
+            accountId: g.accountId,
+            count: g.count,
+            latestAt: g.latestAt,
+            // Only a web address is handed to the phone to open; anything else is left out
+            unsubscribeUrl: g.unsubscribeUrl && /^https?:\/\//i.test(g.unsubscribeUrl) ? g.unsubscribeUrl : undefined,
+            unsubscribeMailto: g.unsubscribeMailto,
+            threadIds: g.threadIds.slice(0, 200)
+          }))
+        : []
+      return { status: 200, body: { ok: true, subscriptions } }
+    }
+
+    if (path === '/subscriptions/archive-all' || path === '/subscriptions/unsubscribe') {
+      const accountId = typeof body.accountId === 'string' ? body.accountId : ''
+      const senderEmail = typeof body.senderEmail === 'string' ? body.senderEmail.trim().toLowerCase() : ''
+      if (!accountId || !senderEmail || !this.isSharedAccount(accountId)) {
+        return { status: 404, body: { ok: false, error: 'Unknown sender' } }
+      }
+      const group = this.db
+        .listSubscriptions([accountId])
+        .find((g) => g.accountId === accountId && g.senderEmail === senderEmail)
+      if (!group) return { status: 404, body: { ok: false, error: 'Unknown sender' } }
+      const unsubscribeUrl =
+        group.unsubscribeUrl && /^https?:\/\//i.test(group.unsubscribeUrl) ? group.unsubscribeUrl : undefined
+      if (path === '/subscriptions/unsubscribe' && !unsubscribeUrl && !group.unsubscribeMailto) {
+        return { status: 400, body: { ok: false, error: 'This sender gave no way to unsubscribe.' } }
+      }
+      const archive = path === '/subscriptions/archive-all' || body.archive === true
+      const archived = archive ? (await this.archiveSubscription(accountId, senderEmail)) ?? 0 : 0
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          archived,
+          ...(path === '/subscriptions/unsubscribe'
+            ? { unsubscribeUrl, unsubscribeMailto: group.unsubscribeMailto }
+            : {})
+        }
+      }
+    }
+
+    if (path === '/assistant/ask') {
+      if (!this.assistantAccess) return { status: 503, body: { ok: false, error: 'The assistant is not ready yet.' } }
+      const question = typeof body.question === 'string' ? body.question.trim().slice(0, 2000) : ''
+      if (!question) return { status: 400, body: { ok: false, error: 'Ask a question first.' } }
+      const shared = this.sharedAccountIds()
+      const asked = Array.isArray(body.accountIds)
+        ? body.accountIds.filter((id): id is string => typeof id === 'string' && shared.includes(id))
+        : []
+      const accountIds = asked.length > 0 ? asked : shared
+      if (accountIds.length === 0) {
+        return { status: 400, body: { ok: false, error: 'No account is shared with this device.' } }
+      }
+      const about = body.about as { subject?: unknown; text?: unknown } | undefined
+      const answer = await this.assistantAccess.ask(
+        question,
+        accountIds,
+        about && typeof about.subject === 'string' && typeof about.text === 'string'
+          ? { subject: about.subject.slice(0, 500), text: about.text.slice(0, 2000) }
+          : undefined,
+        cleanAssistantHistory(body.history)
+      )
+      return { status: 200, body: { ok: true, answer } }
+    }
+
+    if (path === '/autopilot/list') {
+      return { status: 200, body: { ok: true, rules: this.db.listAutopilotRules() } }
+    }
+
+    if (path === '/autopilot/compile') {
+      if (!this.assistantAccess) return { status: 503, body: { ok: false, error: 'Rules are not ready yet.' } }
+      const prompt = typeof body.prompt === 'string' ? body.prompt.trim().slice(0, 2000) : ''
+      if (!prompt) return { status: 400, body: { ok: false, error: 'Describe what the rule should do.' } }
+      const compiled = await this.assistantAccess.compileRule(prompt)
+      return { status: 200, body: { ok: true, rule: compiled.rule, usedAI: compiled.usedAI } }
+    }
+
+    if (path === '/autopilot/save') {
+      let rule
+      try {
+        rule = parseAutopilotRule(body.rule)
+      } catch (err) {
+        return { status: 400, body: { ok: false, error: err instanceof Error ? err.message : 'That rule cannot be saved.' } }
+      }
+      const rules = this.db.listAutopilotRules()
+      const existing = rule.id ? rules.find((r) => r.id === rule.id) : undefined
+      if (rule.id && !existing) return { status: 404, body: { ok: false, error: 'That rule is no longer there.' } }
+      if (!existing && rules.length >= 200) return { status: 400, body: { ok: false, error: 'There are already 200 rules.' } }
+      // How often a rule has run is the desktop's own record, never the phone's
+      const saved = {
+        ...rule,
+        id: existing?.id || randomUUID(),
+        runCount: existing?.runCount ?? 0,
+        lastRunAt: existing?.lastRunAt ?? null,
+        createdAt: existing?.createdAt || Date.now(),
+        source: existing?.source ?? rule.source
+      }
+      this.db.upsertAutopilotRule(saved)
+      this.assistantAccess?.ruleSaved(saved.id)
+      this.broadcastDataUpdated()
+      return { status: 200, body: { ok: true, rule: saved, rules: this.db.listAutopilotRules() } }
+    }
+
+    if (path === '/autopilot/toggle' || path === '/autopilot/delete') {
+      const rule = this.db.listAutopilotRules().find((r) => r.id === body.id)
+      if (!rule) return { status: 404, body: { ok: false, error: 'That rule is no longer there.' } }
+      if (path === '/autopilot/toggle') this.db.toggleAutopilotRule(rule.id, body.enabled === true)
+      else this.db.deleteAutopilotRule(rule.id)
+      this.broadcastDataUpdated()
+      return { status: 200, body: { ok: true, rules: this.db.listAutopilotRules() } }
     }
 
     if (path === '/send') {

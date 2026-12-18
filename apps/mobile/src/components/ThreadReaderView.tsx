@@ -16,9 +16,11 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import * as Clipboard from 'expo-clipboard'
 import * as Haptics from 'expo-haptics'
 import {
+  AlarmClock,
   AlertTriangle,
   Archive,
   ArrowLeft,
+  Bell,
   ChevronDown,
   ChevronRight,
   Copy,
@@ -48,6 +50,8 @@ import { FoundEventCard, InviteCard } from './InviteCard'
 import { linkToOpen } from './emailDocument'
 import { MessageFolderPill } from './MessageFolderPill'
 import { MoveToFolderSheet } from './MoveToFolderSheet'
+import { ReminderSheet, SnoozeSheet } from './WorkflowSheets'
+import { useWorkflowStore } from '../store/useWorkflowStore'
 import { SandboxedEmailView } from './SandboxedEmailView'
 import { AttachmentChip } from './AttachmentChip'
 import { canDownloadAttachments } from '../data/attachmentFiles'
@@ -172,6 +176,9 @@ export function ThreadReaderView({ threadId: id, onClose, spansFolders = false }
 
   const theme = getThemeTokens(themeId)
   const [moveOpen, setMoveOpen] = useState(false)
+  const [snoozeOpen, setSnoozeOpen] = useState(false)
+  const [remindOpen, setRemindOpen] = useState(false)
+  const hasReminder = useWorkflowStore((st) => st.reminders.some((r) => r.threadId === id))
 
   // Lazy-load this thread's messages/HTML from SQLite on demand instead of holding every body in Zustand
   const dbMessages = useMemo(() => {
@@ -503,6 +510,32 @@ export function ThreadReaderView({ threadId: id, onClose, spansFolders = false }
         </Pressable>
 
         <View style={styles.topActions}>
+          {thread.folderRole === 'inbox' && (
+            <Pressable
+              onPress={() => {
+                void Haptics.selectionAsync()
+                setSnoozeOpen(true)
+              }}
+              accessibilityRole="button"
+              accessibilityLabel="Snooze"
+              style={styles.iconBtn}
+            >
+              <AlarmClock size={20} color={theme.textSecondary} strokeWidth={2} />
+            </Pressable>
+          )}
+
+          <Pressable
+            onPress={() => {
+              void Haptics.selectionAsync()
+              setRemindOpen(true)
+            }}
+            accessibilityRole="button"
+            accessibilityLabel={hasReminder ? 'Follow-up reminder is set. Add another' : 'Remind me to follow up'}
+            style={styles.iconBtn}
+          >
+            <Bell size={20} color={hasReminder ? theme.accentText : theme.textSecondary} strokeWidth={2} />
+          </Pressable>
+
           <Pressable
             onPress={() => {
               void Haptics.selectionAsync()
@@ -1147,6 +1180,24 @@ export function ThreadReaderView({ threadId: id, onClose, spansFolders = false }
           <Forward size={20} color={theme.textSecondary} />
         </Pressable>
       </View>
+      <SnoozeSheet
+        visible={snoozeOpen}
+        theme={theme}
+        threadIds={[thread.id]}
+        onClose={() => setSnoozeOpen(false)}
+        onSnoozed={() => close()}
+      />
+      <ReminderSheet
+        visible={remindOpen}
+        theme={theme}
+        target={{
+          threadId: thread.id,
+          accountId: thread.accountId,
+          subject: thread.subject,
+          sender: thread.latestFrom.name || thread.latestFrom.email
+        }}
+        onClose={() => setRemindOpen(false)}
+      />
       <MoveToFolderSheet
         visible={moveOpen}
         threadIds={[thread.id]}

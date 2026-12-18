@@ -191,6 +191,8 @@ export default function ComposerScreen() {
     mode?: string
     inReplyTo?: string
     references?: string
+    /** The account to send from, when the caller knows it; ignored unless it is one of the accounts here */
+    accountId?: string
   }>()
   const router = useRouter()
   const insets = useSafeAreaInsets()
@@ -246,6 +248,7 @@ export default function ComposerScreen() {
   const initialAccId =
     existingDraft?.accountId ||
     replyThread?.accountId ||
+    (params.accountId && accounts.some((a) => a.id === params.accountId && a.isEnabled) ? params.accountId : undefined) ||
     (focusAccountId !== 'all' ? focusAccountId : accounts[0]?.id) ||
     'acc-work'
 

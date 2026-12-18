@@ -51,6 +51,9 @@ import { DEFAULT_GOOGLE_ANDROID_CLIENT_ID } from '../src/sync/oauthClients'
 import { useMobileStore } from '../src/store/useMobileStore'
 import { useExtrasStore } from '../src/store/useExtrasStore'
 import { ScheduledMessagesSheet, SnippetManagerSheet, TrustedSendersSheet } from '../src/components/SettingsSheets'
+import { AutopilotSheet } from '../src/components/AutopilotSheet'
+import { WorkspaceSheet } from '../src/components/WorkflowSheets'
+import { useActiveWorkspace, useWorkflowStore } from '../src/store/useWorkflowStore'
 import { AccountBadge, AccountIconGlyph } from '../src/components/AccountBadge'
 
 function getSwatchCheckColor(hex: string): string {
@@ -140,7 +143,13 @@ export default function SettingsScreen() {
   const [editingAccountId, setEditingAccountId] = useState<string | null>(null)
   const [editNameDraft, setEditNameDraft] = useState('')
   const [showAddAccount, setShowAddAccount] = useState(false)
-  const [openSheet, setOpenSheet] = useState<'snippets' | 'scheduled' | 'trusted' | null>(null)
+  const [openSheet, setOpenSheet] = useState<'snippets' | 'scheduled' | 'trusted' | 'workspaces' | 'autopilot' | null>(null)
+  const workspaceCount = useWorkflowStore((s) => s.workspaces.length)
+  const activeWorkspace = useActiveWorkspace()
+  const ensureWorkflowLoaded = useWorkflowStore((s) => s.ensureLoaded)
+  useEffect(() => {
+    ensureWorkflowLoaded()
+  }, [ensureWorkflowLoaded])
   const snippetCount = useExtrasStore((st) => st.snippets.length)
   const trustedCount = useExtrasStore((st) => st.trustedImageSenders.length)
   const ensureExtrasLoaded = useExtrasStore((st) => st.ensureLoaded)
@@ -300,6 +309,50 @@ export default function SettingsScreen() {
                 </Pressable>
               )
             })}
+          </View>
+        </View>
+
+        {/* Workspaces and Autopilot rules */}
+        <View style={styles.section}>
+          <Text style={[styles.sectionTitle, { color: theme.textPrimary, marginBottom: 8 }]}>
+            Workspaces and automation
+          </Text>
+          <View style={{ gap: 8 }}>
+            {(
+              [
+                {
+                  key: 'workspaces',
+                  title: 'Workspaces',
+                  desc: activeWorkspace
+                    ? `Using ${activeWorkspace.name}`
+                    : workspaceCount === 0
+                      ? 'Save a set of accounts to switch to in one tap'
+                      : `${workspaceCount} saved · showing all accounts`
+                },
+                {
+                  key: 'autopilot',
+                  title: 'Autopilot rules',
+                  desc: 'Rules your desktop runs on new mail'
+                }
+              ] as const
+            ).map((row) => (
+              <Pressable
+                key={row.key}
+                onPress={() => {
+                  void Haptics.selectionAsync()
+                  setOpenSheet(row.key)
+                }}
+                accessibilityRole="button"
+                accessibilityLabel={`${row.title}. ${row.desc}`}
+                style={[
+                  styles.rowStyleCard,
+                  { backgroundColor: theme.bgElevated, borderColor: theme.borderSubtle, flex: 0 }
+                ]}
+              >
+                <Text style={[styles.rowStyleTitle, { color: theme.textPrimary }]}>{row.title}</Text>
+                <Text style={[styles.rowStyleDesc, { color: theme.textMuted }]}>{row.desc}</Text>
+              </Pressable>
+            ))}
           </View>
         </View>
 
@@ -1132,6 +1185,8 @@ export default function SettingsScreen() {
           </>
         )}
       </ScrollView>
+      <WorkspaceSheet visible={openSheet === 'workspaces'} theme={theme} onClose={() => setOpenSheet(null)} />
+      <AutopilotSheet visible={openSheet === 'autopilot'} theme={theme} onClose={() => setOpenSheet(null)} />
       <SnippetManagerSheet visible={openSheet === 'snippets'} theme={theme} onClose={() => setOpenSheet(null)} />
       <ScheduledMessagesSheet visible={openSheet === 'scheduled'} theme={theme} onClose={() => setOpenSheet(null)} />
       <TrustedSendersSheet visible={openSheet === 'trusted'} theme={theme} onClose={() => setOpenSheet(null)} />

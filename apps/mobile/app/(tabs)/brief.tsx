@@ -5,6 +5,8 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import * as Clipboard from 'expo-clipboard'
 import * as Haptics from 'expo-haptics'
 import { Archive, Check, Copy, Settings, Sparkles, Video } from 'lucide-react-native'
+import { useAccountScope } from '../../src/store/useWorkflowStore'
+import { accountInScope } from '../../src/data/workflowLogic'
 import { getThemeTokens } from '@everybox/shared'
 import { checkMailQuietly, syncCalendarsQuietly, useMobileStore } from '../../src/store/useMobileStore'
 import { FocusPillStrip } from '../../src/components/FocusPillStrip'
@@ -25,6 +27,7 @@ export default function BriefScreen() {
   const themeId = useMobileStore((s) => s.themeId)
   const isDemoMode = useMobileStore((s) => s.isDemoMode)
   const focusAccountId = useMobileStore((s) => s.focusAccountId)
+  const accountScope = useAccountScope()
   const threads = useMobileStore((s) => s.threads)
   const calendarEvents = useMobileStore((s) => s.calendarEvents)
   const isSyncing = useMobileStore((s) => s.isSyncing)
@@ -59,9 +62,9 @@ export default function BriefScreen() {
       threads.filter(
         (t) =>
           t.folderRole === 'inbox' &&
-          (focusAccountId === 'all' || t.accountId === focusAccountId)
+          accountInScope(t.accountId, focusAccountId, accountScope)
       ),
-    [threads, focusAccountId]
+    [threads, focusAccountId, accountScope]
   )
 
   const signInThreads = useMemo(
@@ -103,7 +106,7 @@ export default function BriefScreen() {
         .filter(
           (ev) =>
             (ev.allDay || ev.dayKey === 'thu') &&
-            (focusAccountId === 'all' || ev.accountId === focusAccountId)
+            accountInScope(ev.accountId, focusAccountId, accountScope)
         )
         .sort((a, b) => Number(b.allDay) - Number(a.allDay) || a.startAt - b.startAt)
     }
@@ -115,10 +118,10 @@ export default function BriefScreen() {
         (ev) =>
           ev.startAt < endToday &&
           ev.endAt > startToday &&
-          (focusAccountId === 'all' || ev.accountId === focusAccountId)
+          accountInScope(ev.accountId, focusAccountId, accountScope)
       )
       .sort((a, b) => Number(b.allDay) - Number(a.allDay) || a.startAt - b.startAt)
-  }, [calendarEvents, focusAccountId, isDemoMode, todayKey])
+  }, [calendarEvents, focusAccountId, accountScope, isDemoMode, todayKey])
 
   const visibleMeetings = showAllMeetings ? todayMeetings : todayMeetings.slice(0, 3)
 
