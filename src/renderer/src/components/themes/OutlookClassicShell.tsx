@@ -67,6 +67,8 @@ import type {
 } from '../../../../shared/types'
 
 const THREAD_DND_MIME = 'application/x-everybox-threads'
+/** Message list width used until the divider is dragged, and restored by double-clicking it */
+const OUTLOOK_DEFAULT_LIST_WIDTH = 344
 
 type RibbonTab = 'home' | 'send-receive' | 'view'
 type ListFilter = 'all' | 'unread' | 'people' | 'updates'
@@ -243,7 +245,7 @@ export const OutlookClassicShell: React.FC<{
   })
   const [listPaneWidth, setListPaneWidth] = useState<number>(() => {
     const saved = Number(localStorage.getItem('everybox:outlook:listWidth'))
-    return Number.isFinite(saved) && saved >= 260 && saved <= 620 ? saved : 344
+    return Number.isFinite(saved) && saved >= 260 && saved <= 620 ? saved : OUTLOOK_DEFAULT_LIST_WIDTH
   })
   const [assistantWidth] = useState<number>(380)
 
@@ -1677,10 +1679,17 @@ export const OutlookClassicShell: React.FC<{
             {readingPaneVisible && (
               <>
                 <div
+                  data-testid="outlook-list-resizer"
                   onMouseDown={(e) =>
                     startResize(e, listPaneWidth, 260, 620, 'everybox:outlook:listWidth', setListPaneWidth)
                   }
-                  className="w-1 shrink-0 cursor-col-resize hover:bg-[#0F6CBD]/40"
+                  onDoubleClick={() => {
+                    setListPaneWidth(OUTLOOK_DEFAULT_LIST_WIDTH)
+                    localStorage.setItem('everybox:outlook:listWidth', String(OUTLOOK_DEFAULT_LIST_WIDTH))
+                  }}
+                  className="pane-splitter"
+                  style={{ '--splitter-accent': '#0F6CBD' } as React.CSSProperties}
+                  title="Drag to resize message list (double-click to reset)"
                 />
 
                 {/* Right Reading Pane */}

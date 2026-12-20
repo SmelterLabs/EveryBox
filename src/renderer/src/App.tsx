@@ -1471,7 +1471,8 @@ export const App: React.FC = () => {
                   setThreadListWidth(340)
                   localStorage.setItem('everybox:threadListWidth', '340')
                 }}
-                className="group relative z-10 -ml-0.5 w-1.5 shrink-0 cursor-col-resize transition-colors hover:bg-[var(--accent)]/40"
+                data-testid="thread-list-resizer"
+                className="pane-splitter -ml-0.5"
                 title="Drag to resize message list (double-click to reset)"
               />
               {selectedThreadId ? (

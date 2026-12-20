@@ -21,6 +21,7 @@ import type {
 } from '../data/demoData'
 import { getSecret, setSecret } from '../../modules/everybox-mail-native/src'
 import { openEncryptedDatabase } from './encryptedOpen'
+import { parseSavedListPaneWidth } from '../data/paneLayout'
 
 export interface StoredAccount extends Account {
   username?: string
@@ -601,6 +602,8 @@ export interface SavedPreferences {
   focusAccountId: string | null
   category: InboxCategory
   unreadOnly: boolean
+  /** Thread list width the person dragged the tablet divider to; null means the layout's default */
+  listPaneWidth: number | null
 }
 
 export function loadSavedPreferences(): SavedPreferences {
@@ -624,7 +627,8 @@ export function loadSavedPreferences(): SavedPreferences {
     activeFolder,
     focusAccountId,
     category,
-    unreadOnly
+    unreadOnly,
+    listPaneWidth: parseSavedListPaneWidth(getKvSetting('listPaneWidth'))
   }
 }
 

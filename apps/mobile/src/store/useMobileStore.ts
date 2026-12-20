@@ -249,6 +249,8 @@ interface MobileAppState {
   isDemoMode: boolean
   themeId: ThemeId
   rowStyle: AccountRowStyle
+  /** Tablet thread list width the person dragged the divider to; null means the layout's default */
+  listPaneWidth: number | null
   backgroundSyncEnabled: boolean
   instantNotificationsEnabled: boolean
   smartIntentBarEnabled: boolean
@@ -282,6 +284,8 @@ interface MobileAppState {
   exitDemoMode: () => void
   setThemeId: (id: ThemeId) => void
   setRowStyle: (style: AccountRowStyle) => void
+  /** Saves the tablet thread list width (call when a drag ends); null goes back to the default */
+  setListPaneWidth: (width: number | null) => void
   setBackgroundSyncEnabled: (enabled: boolean) => void
   setInstantNotificationsEnabled: (enabled: boolean) => void
   setSmartIntentBarEnabled: (enabled: boolean) => void
@@ -664,6 +668,7 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
   isDemoMode: false,
   themeId: 'dark',
   rowStyle: 'gradient',
+  listPaneWidth: null,
   backgroundSyncEnabled: true,
   instantNotificationsEnabled: false,
   smartIntentBarEnabled: true,
@@ -726,6 +731,7 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
           isDemoMode: false,
           themeId: prefs.themeId,
           rowStyle: prefs.rowStyle,
+          listPaneWidth: prefs.listPaneWidth,
           backgroundSyncEnabled: bgEnabled,
           instantNotificationsEnabled: instantEnabled,
           smartIntentBarEnabled: smartEnabled,
@@ -753,6 +759,7 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
           isDemoMode: false,
           themeId: prefs.themeId,
           rowStyle: prefs.rowStyle,
+          listPaneWidth: prefs.listPaneWidth,
           backgroundSyncEnabled: bgEnabled,
           instantNotificationsEnabled: instantEnabled,
           smartIntentBarEnabled: smartEnabled,
@@ -929,6 +936,17 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
     set({ rowStyle })
     try {
       setKvSetting('rowStyle', rowStyle)
+    } catch {
+      // Ignore persistence error
+    }
+  },
+
+  setListPaneWidth: (width) => {
+    const next = width === null ? null : Math.round(width)
+    if (get().listPaneWidth === next) return
+    set({ listPaneWidth: next })
+    try {
+      savePreference('listPaneWidth', next === null ? null : String(next))
     } catch {
       // Ignore persistence error
     }

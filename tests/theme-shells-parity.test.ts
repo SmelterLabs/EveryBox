@@ -446,6 +446,54 @@ describe('OutlookClassicShell and GmailShell parity', () => {
     expect(dom.window.localStorage.getItem('everybox:gmail:listWidth')).toBe('440')
   })
 
+  it('supports drag-to-resize and double-click reset of the message list in OutlookClassicShell', () => {
+    dom.window.localStorage.setItem('everybox:outlook:listWidth', '400')
+
+    const acc = makeAccount()
+    const threadSummary = makeThreadSummary()
+    const threadDetail = makeThreadDetail()
+
+    useAppStore.setState({
+      settings: makeAppSettings('outlook-classic'),
+      accounts: [acc],
+      activeView: 'mail',
+      activeMailbox: 'inbox',
+      threads: [threadSummary],
+      selectedThreadId: threadDetail.id,
+      selectedThread: threadDetail,
+      sidebarVisible: true
+    })
+
+    act(() => {
+      root.render(React.createElement(OutlookClassicShell, { searchInputRef: { current: null } }))
+    })
+
+    const resizer = container.querySelector('[data-testid="outlook-list-resizer"]') as HTMLElement | null
+    expect(resizer).not.toBeNull()
+    expect(resizer!.classList.contains('pane-splitter')).toBe(true)
+    expect(resizer!.getAttribute('title')).toContain('double-click to reset')
+
+    const listSection = resizer!.previousElementSibling as HTMLElement | null
+    expect(listSection).not.toBeNull()
+    expect(listSection!.style.width).toBe('400px')
+
+    act(() => {
+      resizer!.dispatchEvent(new dom.window.MouseEvent('mousedown', { bubbles: true, clientX: 500 }))
+      dom.window.dispatchEvent(new dom.window.MouseEvent('mousemove', { bubbles: true, clientX: 560 }))
+      dom.window.dispatchEvent(new dom.window.MouseEvent('mouseup', { bubbles: true }))
+    })
+
+    expect(listSection!.style.width).toBe('460px')
+    expect(dom.window.localStorage.getItem('everybox:outlook:listWidth')).toBe('460')
+
+    act(() => {
+      resizer!.dispatchEvent(new dom.window.MouseEvent('dblclick', { bubbles: true }))
+    })
+
+    expect(listSection!.style.width).toBe('344px')
+    expect(dom.window.localStorage.getItem('everybox:outlook:listWidth')).toBe('344')
+  })
+
   it('supports Ctrl+wheel usePaneZoom on the reading pane in both shells', () => {
     const acc = makeAccount()
     const threadSummary = makeThreadSummary()

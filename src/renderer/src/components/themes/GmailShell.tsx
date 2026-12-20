@@ -2011,7 +2011,7 @@ export const GmailShell: React.FC<{
                     setListPaneWidth(440)
                     localStorage.setItem('everybox:gmail:listWidth', '440')
                   }}
-                  className="w-1.5 shrink-0 cursor-col-resize transition-colors hover:bg-[var(--accent)]/40"
+                  className="pane-splitter"
                   title="Drag to resize message list (double-click to reset)"
                 />
               )}

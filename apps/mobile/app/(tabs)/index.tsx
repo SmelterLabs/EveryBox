@@ -9,7 +9,7 @@ import {
   View
 } from 'react-native'
 import { Gesture, GestureDetector } from 'react-native-gesture-handler'
-import { runOnJS } from 'react-native-reanimated'
+import Animated, { runOnJS, useAnimatedStyle, useSharedValue, withTiming } from 'react-native-reanimated'
 import { useLocalSearchParams, useNavigationContainerRef, useRouter } from 'expo-router'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import { FlashList } from '@shopify/flash-list'
@@ -53,6 +53,8 @@ import { BUILT_IN_VIEWS, FolderPane } from '../../src/components/FolderPane'
 import { MoveToFolderSheet } from '../../src/components/MoveToFolderSheet'
 import { SwipeableThreadRow } from '../../src/components/SwipeableThreadRow'
 import { ThreadReaderView } from '../../src/components/ThreadReaderView'
+import { PaneDivider } from '../../src/components/PaneDivider'
+import { FOLDER_PANE_WIDTH, listPaneBounds, resolveListPaneWidth } from '../../src/data/paneLayout'
 import { useLayoutMode } from '../../src/components/useLayoutMode'
 import { WorkflowPaneSection } from '../../src/components/WorkflowPaneSection'
 import { SnoozeSheet, SnoozedAndRemindersSheet, WorkspaceSheet } from '../../src/components/WorkflowSheets'
@@ -64,9 +66,6 @@ type ListRow =
   | { type: 'draft'; id: string; draft: StoredDraft }
   | { type: 'thread'; id: string; thread: MobileThreadItem }
 
-// Widths of the side-by-side panes on tablet layouts
-const FOLDER_PANE_WIDTH = 292
-const LIST_PANE_WIDTH_WIDE = 392
 // A swipe that starts within this distance of the left edge opens the folder drawer
 const DRAWER_EDGE_WIDTH = 36
 
@@ -94,6 +93,8 @@ export default function UnifiedInboxScreen() {
   const accounts = useMobileStore((s) => s.accounts)
   const themeId = useMobileStore((s) => s.themeId)
   const rowStyle = useMobileStore((s) => s.rowStyle)
+  const savedListPaneWidth = useMobileStore((s) => s.listPaneWidth)
+  const setListPaneWidth = useMobileStore((s) => s.setListPaneWidth)
   const activeFolder = useMobileStore((s) => s.activeFolder)
   const openFolder = useMobileStore((s) => s.openFolder)
   const folders = useMobileStore((s) => s.folders)
@@ -663,10 +664,29 @@ export default function UnifiedInboxScreen() {
     ]
   )
 
-  const listPaneWidth =
-    layoutMode === 'wide'
-      ? LIST_PANE_WIDTH_WIDE
-      : Math.round(Math.max(320, Math.min(420, windowWidth * 0.42)))
+  // The list width on tablet layouts: the width the person dragged the divider to (or the layout's
+  // default), held so both panes keep their minimum after rotation, split screen or the folder pane toggling
+  const folderPaneOffset = showFolderPane ? FOLDER_PANE_WIDTH : 0
+  const listBounds = useMemo(
+    () => listPaneBounds({ windowWidth, layoutMode, showFolderPane, folderPaneWidth: FOLDER_PANE_WIDTH }),
+    [windowWidth, layoutMode, showFolderPane]
+  )
+  const listPaneWidth = hasReaderPane
+    ? resolveListPaneWidth({
+        windowWidth,
+        layoutMode,
+        showFolderPane,
+        folderPaneWidth: FOLDER_PANE_WIDTH,
+        savedWidth: savedListPaneWidth
+      })
+    : windowWidth
+  // Dragging moves this value on the UI thread; the store (and SQLite) are written once, when the drag ends
+  const liveListWidth = useSharedValue(listPaneWidth)
+  useEffect(() => {
+    liveListWidth.value = withTiming(listPaneWidth, { duration: 160 })
+  }, [listPaneWidth, liveListWidth])
+  const listPaneSizeStyle = useAnimatedStyle(() => ({ width: liveListWidth.value }))
+  const resetListPaneWidth = useCallback(() => setListPaneWidth(null), [setListPaneWidth])
   const FoldersIcon = hasPersistentFolderPane ? (folderPaneHidden ? PanelLeftOpen : PanelLeftClose) : Menu
 
   return (
@@ -679,12 +699,12 @@ export default function UnifiedInboxScreen() {
       )}
 
       <GestureDetector gesture={edgeSwipe}>
-    <View
+    <Animated.View
       collapsable={false}
       style={[
         styles.container,
-        { backgroundColor: theme.bgList },
-        hasReaderPane && { flex: 0, width: listPaneWidth }
+        { backgroundColor: theme.bgList, flex: hasReaderPane ? 0 : 1 },
+        listPaneSizeStyle
       ]}
     >
       {/* Top App Bar OR Multi-Select Action Bar */}
@@ -1104,7 +1124,7 @@ export default function UnifiedInboxScreen() {
         </Pressable>
       )}
 
-    </View>
+    </Animated.View>
       </GestureDetector>
 
       {/* Reader pane beside the list on tablet layouts */}
@@ -1138,6 +1158,20 @@ export default function UnifiedInboxScreen() {
             </View>
           )}
         </View>
+      )}
+
+      {/* Drag the bar between list and reader to resize them; double-tap it for the default width */}
+      {hasReaderPane && (
+        <PaneDivider
+          listWidth={liveListWidth}
+          offsetLeft={folderPaneOffset}
+          min={listBounds.min}
+          max={listBounds.max}
+          onCommit={setListPaneWidth}
+          onReset={resetListPaneWidth}
+          gripColor={theme.borderStrong}
+          activeColor={theme.accent}
+        />
       )}
 
       {!hasPersistentFolderPane && (
