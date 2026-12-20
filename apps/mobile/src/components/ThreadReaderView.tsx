@@ -41,7 +41,8 @@ import {
 } from 'lucide-react-native'
 import { getThemeTokens } from '@everybox/shared'
 import { draftThreadReplyAi, summarizeThreadAi } from '../ai/mobileAi'
-import { loadThreadMessages } from '../db/mobileDatabase'
+import { listAccounts, loadThreadMessages, updateMessageBodyHtml } from '../db/mobileDatabase'
+import { companionResolveInlineImages } from '../sync/companionClient'
 import { useMobileStore } from '../store/useMobileStore'
 import type { MobileThreadItem, VoiceToneKey } from '../data/demoData'
 import { messageFolderPill } from '../data/folderLogic'
@@ -199,6 +200,7 @@ export function ThreadReaderView({
   const [moveOpen, setMoveOpen] = useState(false)
   const [snoozeOpen, setSnoozeOpen] = useState(false)
   const [remindOpen, setRemindOpen] = useState(false)
+  const [inlineRevision, setInlineRevision] = useState(0)
   const hasReminder = useWorkflowStore((st) => st.reminders.some((r) => r.threadId === id))
 
   // Lazy-load this thread's messages/HTML from SQLite on demand instead of holding every body in Zustand
@@ -216,8 +218,46 @@ export function ThreadReaderView({
     thread?.folderRole,
     thread?.folderName,
     isDemoMode,
-    inviteRevision
+    inviteRevision,
+    inlineRevision
   ])
+
+  // Resolve inline `cid:` images from Desktop on demand when viewing a companion-synced thread
+  const cidRequestedRef = useRef<Set<string>>(new Set())
+  useEffect(() => {
+    if (!thread || isDemoMode || accountProvider !== 'companion') return
+    if (cidRequestedRef.current.has(thread.id)) return
+    const hasUnresolvedCid = dbMessages.some((m) => Boolean(m.bodyHtml && /cid:/i.test(m.bodyHtml)))
+    if (!hasUnresolvedCid) return
+    const account = listAccounts().find((a) => a.id === thread.accountId && a.provider === 'companion')
+    if (!account) return
+    const sep = thread.id.indexOf('::')
+    const desktopThreadId = sep >= 0 ? thread.id.slice(sep + 2) : thread.id
+    if (!desktopThreadId) return
+    cidRequestedRef.current.add(thread.id)
+    let cancelled = false
+    void companionResolveInlineImages(account, desktopThreadId)
+      .then((resolved) => {
+        if (cancelled || resolved.length === 0) return
+        let changed = false
+        for (const item of resolved) {
+          if (!item.bodyHtml) continue
+          const match = dbMessages.find((m) => m.id === `${account.id}|${item.id}` || m.id === item.id)
+          if (match && match.bodyHtml !== item.bodyHtml) {
+            updateMessageBodyHtml(match.id, item.bodyHtml)
+            changed = true
+          }
+        }
+        if (changed) setInlineRevision((n) => n + 1)
+      })
+      .catch(() => {
+        // Allow retry next time this thread is opened if Desktop was momentarily unreachable
+        cidRequestedRef.current.delete(thread.id)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [thread?.id, thread?.accountId, isDemoMode, accountProvider, dbMessages])
 
   const messages = useMemo(() => {
     if (!thread) return []

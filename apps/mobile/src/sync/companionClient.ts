@@ -1122,6 +1122,25 @@ export async function companionTrustedSenders(
   return res.senders
 }
 
+/** Asks Desktop to resolve inline `cid:` images for a thread and return the updated HTML per message. */
+export async function companionResolveInlineImages(
+  account: StoredAccount,
+  desktopThreadId: string
+): Promise<Array<{ id: string; bodyHtml: string }>> {
+  const { baseUrl } = companionTarget(account)
+  const creds = await loadCredentials(account.id)
+  const data = (await callBridge(baseUrl, creds.key, creds.deviceId, '/thread/inline-images', {
+    threadId: desktopThreadId
+  })) as { messages?: unknown }
+  if (!Array.isArray(data.messages)) return []
+  return data.messages
+    .filter(
+      (m): m is { id: string; bodyHtml: string } =>
+        Boolean(m) && typeof (m as { id?: unknown }).id === 'string' && typeof (m as { bodyHtml?: unknown }).bodyHtml === 'string'
+    )
+    .map((m) => ({ id: m.id, bodyHtml: m.bodyHtml }))
+}
+
 /** Searches all the mail the desktop holds for this account, not only what this phone has synced. */
 export async function searchCompanionMail(
   account: StoredAccount,

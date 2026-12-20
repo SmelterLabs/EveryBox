@@ -1995,6 +1995,11 @@ export function updateMessageInvite(messageId: string, invite: MobileInvite | nu
   ])
 }
 
+/** Persists resolved HTML (for example after inline cid: images are fetched from Desktop). */
+export function updateMessageBodyHtml(messageId: string, bodyHtml: string): void {
+  getMobileDb().runSync('UPDATE messages SET body_html = ? WHERE id = ?;', [bodyHtml, messageId])
+}
+
 export function updateThreadImplicitEvent(threadId: string, event: MobileImplicitEvent | null): void {
   getMobileDb().runSync('UPDATE threads SET implicit_event_json = ? WHERE id = ?;', [
     event ? JSON.stringify(event) : null,

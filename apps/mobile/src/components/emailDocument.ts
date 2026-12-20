@@ -13,12 +13,73 @@ const DROPPED_WITH_CONTENT = new Set([
   'noembed', 'noframes', 'xmp'
 ])
 const KEPT_ATTRIBUTES = new Set([
-  'align', 'alt', 'bgcolor', 'border', 'cellpadding', 'cellspacing', 'class', 'color', 'colspan', 'dir',
-  'face', 'height', 'href', 'lang', 'rowspan', 'size', 'src', 'style', 'title', 'valign', 'width'
+  'align', 'alt', 'background', 'bgcolor', 'border', 'cellpadding', 'cellspacing', 'class', 'color', 'colspan', 'dir',
+  'face', 'height', 'href', 'lang', 'rowspan', 'size', 'src', 'srcset', 'style', 'title', 'valign', 'width'
 ])
 // Match desktop's raster-only data:image allowlist so data:image/svg+xml is never rendered.
 const SAFE_DATA_IMAGE_URI_RE = /^data:image\/(?:png|jpe?g|gif|webp|bmp|avif);base64,/i
 const SAFE_CSS_URL = String.raw`(?:https:|cid:|data:image\/(?:png|jpe?g|gif|webp|bmp|avif);base64,)`
+
+function normalizeImageUrl(rawValue: string): string {
+  const rawUrl = decodeHtmlEntities(rawValue).trim()
+  return /^\/\/[^\s]+/.test(rawUrl) ? `https:${rawUrl}` : rawUrl
+}
+
+function isSafeInlineImageUrl(url: string): boolean {
+  return SAFE_DATA_IMAGE_URI_RE.test(url) || /^cid:/i.test(url)
+}
+
+/**
+ * Splits an HTML srcset attribute into candidate strings without breaking URLs that contain
+ * commas (such as image-proxy URLs like `https://cdn.example/w_183,c_limit/photo.jpg 183w`).
+ */
+function splitSrcsetCandidates(raw: string): string[] {
+  const parts: string[] = []
+  let start = 0
+  let i = 0
+  const len = raw.length
+  while (i < len) {
+    while (i < len && /[\s,]/.test(raw[i])) i++
+    if (i >= len) break
+    start = i
+    // Read URL token (stops at whitespace; trailing commas belong to candidate separator)
+    while (i < len && !/\s/.test(raw[i])) i++
+    // If URL ended with commas (no descriptor), split right after URL
+    let urlEnd = i
+    while (urlEnd > start && raw[urlEnd - 1] === ',') urlEnd--
+    if (urlEnd < i) {
+      parts.push(raw.slice(start, urlEnd))
+      continue
+    }
+    // Otherwise read optional descriptor up to the next comma
+    while (i < len && raw[i] !== ',') i++
+    parts.push(raw.slice(start, i).trim())
+    if (i < len && raw[i] === ',') i++
+  }
+  return parts.filter(Boolean)
+}
+
+function sanitizeSrcset(
+  rawValue: string,
+  allowRemoteImages: boolean
+): { value: string | null; hadBlockedImages: boolean } {
+  const decoded = decodeHtmlEntities(rawValue).trim()
+  if (!decoded) return { value: null, hadBlockedImages: false }
+  let hadBlockedImages = false
+  const kept: string[] = []
+  for (const part of splitSrcsetCandidates(decoded)) {
+    const match = part.match(/^(\S+)(?:\s+(\d+(?:\.\d+)?[wx]))?$/i)
+    if (!match) continue
+    const url = normalizeImageUrl(match[1])
+    const descriptor = match[2]
+    if (isSafeInlineImageUrl(url) || (allowRemoteImages && /^https:\/\//i.test(url))) {
+      kept.push(descriptor ? `${url} ${descriptor}` : url)
+    } else if (/^https:\/\//i.test(url)) {
+      hadBlockedImages = true
+    }
+  }
+  return { value: kept.length > 0 ? kept.join(', ') : null, hadBlockedImages }
+}
 
 function decodeCssEscapes(css: string): string {
   return css.replace(/\\(?:([0-9a-f]{1,6})[ \t\n\r\f]?|([\s\S])|$)/gi, (_match, hex?: string, char?: string) => {
@@ -30,7 +91,11 @@ function decodeCssEscapes(css: string): string {
   })
 }
 
-function sanitizeEmailCss(css: string, allowRemoteImages: boolean): string {
+function sanitizeEmailCss(
+  css: string,
+  allowRemoteImages: boolean
+): { css: string; hadBlockedImages: boolean } {
+  let hadBlockedImages = false
   let out = decodeCssEscapes(css)
     // Remove leftover backslashes so decoded escapes cannot re-introduce escape sequences
     .replace(/\\/g, '')
@@ -45,12 +110,17 @@ function sanitizeEmailCss(css: string, allowRemoteImages: boolean): string {
     .replace(/expression\s*\(/gi, 'blocked(')
     .replace(/behavior\s*:/gi, 'blocked:')
     .replace(/-moz-binding\s*:/gi, 'blocked:')
+    // Upgrade protocol-relative CSS image URLs (`url(//cdn.example/x.png)`) to https
+    .replace(/url\s*\(\s*(['"]?)\s*\/\/([^)'"]+)\1\s*\)/gi, (_m, q: string, rest: string) => `url(${q}https://${rest}${q})`)
     // Neutralize CSS url(...) pointing to data:image/svg+xml or any non-allowlisted scheme
     .replace(new RegExp(String.raw`url\s*\((?!\s*['"]?\s*${SAFE_CSS_URL})[^)]*\)`, 'gi'), 'url(blocked:)')
   if (!allowRemoteImages) {
-    out = out.replace(/url\s*\(\s*['"]?\s*https:[^)]*\)/gi, 'url(blocked:)')
+    out = out.replace(/url\s*\(\s*['"]?\s*https:[^)]*\)/gi, () => {
+      hadBlockedImages = true
+      return 'url(blocked:)'
+    })
   }
-  return out
+  return { css: out, hadBlockedImages }
 }
 
 /**
@@ -150,7 +220,9 @@ export function buildEmailDocument(
       const end = lower.indexOf(`</${name}`, i)
       const contentEnd = end === -1 ? rawHtml.length : end
       if (name === 'style') {
-        const safeCss = sanitizeEmailCss(rawHtml.slice(i, contentEnd), allowRemoteImages).replace(/</g, '\\3c ')
+        const sanitized = sanitizeEmailCss(rawHtml.slice(i, contentEnd), allowRemoteImages)
+        if (sanitized.hadBlockedImages) hadBlockedImages = true
+        const safeCss = sanitized.css.replace(/</g, '\\3c ')
         body += `<style>${safeCss}</style>`
       }
       i = contentEnd
@@ -167,22 +239,38 @@ export function buildEmailDocument(
     for (const [attribute, value] of attributes) {
       if (!KEPT_ATTRIBUTES.has(attribute)) continue
       if (attribute === 'style') {
-        const safeInline = sanitizeEmailCss(decodeHtmlEntities(value), allowRemoteImages)
-        kept += ` style="${safeInline.replace(/"/g, '&quot;')}"`
+        const sanitized = sanitizeEmailCss(decodeHtmlEntities(value), allowRemoteImages)
+        if (sanitized.hadBlockedImages) hadBlockedImages = true
+        kept += ` style="${sanitized.css.replace(/"/g, '&quot;')}"`
         continue
       }
-      if (attribute !== 'href' && attribute !== 'src') {
+      if (attribute === 'srcset') {
+        const sanitized = sanitizeSrcset(value, allowRemoteImages)
+        if (sanitized.hadBlockedImages) hadBlockedImages = true
+        if (sanitized.value) {
+          kept += ` srcset="${sanitized.value.replace(/&/g, '&amp;').replace(/"/g, '&quot;')}"`
+        }
+        continue
+      }
+      if (attribute !== 'href' && attribute !== 'src' && attribute !== 'background') {
         kept += ` ${attribute}="${value.replace(/"/g, '&quot;')}"`
         continue
       }
       // Check the decoded address and write that same decoded address back, so the WebView
       // reads exactly what was checked.
-      const rawUrl = decodeHtmlEntities(value).trim()
-      const url = attribute === 'src' && /^\/\/[^\s]+/.test(rawUrl) ? `https:${rawUrl}` : rawUrl
+      const url = attribute === 'href' ? decodeHtmlEntities(value).trim() : normalizeImageUrl(value)
       const written = ` ${attribute}="${url.replace(/&/g, '&amp;').replace(/"/g, '&quot;')}"`
       if (attribute === 'href') {
         if (/^(?:https:\/\/|mailto:)/i.test(url)) kept += written
-      } else if (SAFE_DATA_IMAGE_URI_RE.test(url) || /^cid:/i.test(url) || (allowRemoteImages && /^https:\/\//i.test(url))) {
+      } else if (attribute === 'background') {
+        // HTML background attribute on table/td/th carries remote hero/card images (e.g. Zillow).
+        // When blocked or disallowed, drop only the attribute so the element and its text remain.
+        if (isSafeInlineImageUrl(url) || (allowRemoteImages && /^https:\/\//i.test(url))) {
+          kept += written
+        } else if (/^https:\/\//i.test(url)) {
+          hadBlockedImages = true
+        }
+      } else if (isSafeInlineImageUrl(url) || (allowRemoteImages && /^https:\/\//i.test(url))) {
         kept += written
       } else {
         if (/^https:\/\//i.test(url)) hadBlockedImages = true

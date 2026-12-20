@@ -112,6 +112,48 @@ describe('mobile email document: link and image addresses', () => {
     expect(blocked.root.querySelector('img')).toBeNull()
   })
 
+  it('keeps HTML background attribute images (e.g. Zillow property cards) when allowed and strips only the attribute when blocked', () => {
+    const html =
+      '<table><tr><th background="https://photos.example.com/home.jpg" style="background-size: cover">For sale</th></tr></table>'
+    const allowed = render(html, true)
+    const thAllowed = allowed.root.querySelector('th')
+    expect(thAllowed?.getAttribute('background')).toBe('https://photos.example.com/home.jpg')
+    expect(thAllowed?.textContent).toContain('For sale')
+
+    const blocked = render(html, false)
+    const thBlocked = blocked.root.querySelector('th')
+    expect(blocked.hadBlockedImages).toBe(true)
+    expect(thBlocked?.hasAttribute('background')).toBe(false)
+    expect(thBlocked?.textContent).toContain('For sale')
+
+    // Unsafe schemes in background are dropped without removing the cell
+    const unsafe = render('<table><tr><td background="javascript:alert(1)">Safe text</td></tr></table>', true)
+    expect(unsafe.root.querySelector('td')?.hasAttribute('background')).toBe(false)
+    expect(unsafe.root.querySelector('td')?.textContent).toContain('Safe text')
+  })
+
+  it('preserves safe srcset URLs (including commas inside CDN URLs) and blocks them when remote images are off', () => {
+    const html =
+      '<img src="https://cdn.example.com/base.jpg" srcset="https://cdn.example.com/w_183,c_limit/photo.jpg 183w, //cdn.example.com/w_366,c_limit/photo.jpg 366w, http://insecure.example.com/bad.jpg 720w">'
+    const allowed = render(html, true)
+    const srcset = allowed.root.querySelector('img')?.getAttribute('srcset')
+    expect(srcset).toBe('https://cdn.example.com/w_183,c_limit/photo.jpg 183w, https://cdn.example.com/w_366,c_limit/photo.jpg 366w')
+
+    const blocked = render('<img src="data:image/png;base64,AAAA" srcset="https://cdn.example.com/a.jpg 2x">', false)
+    expect(blocked.hadBlockedImages).toBe(true)
+    expect(blocked.root.querySelector('img')?.hasAttribute('srcset')).toBe(false)
+  })
+
+  it('upgrades protocol-relative CSS url(...) and reports hadBlockedImages when remote CSS backgrounds are blocked', () => {
+    const html = '<div style="background-image: url(//cdn.example.com/hero.jpg)">Hero</div>'
+    const allowed = render(html, true)
+    expect(allowed.root.querySelector('div')?.getAttribute('style')).toContain('https://cdn.example.com/hero.jpg')
+
+    const blocked = render(html, false)
+    expect(blocked.hadBlockedImages).toBe(true)
+    expect(blocked.root.querySelector('div')?.getAttribute('style')).toContain('url(blocked:)')
+  })
+
   it('blocks data:image/svg+xml images while keeping safe raster data URIs', () => {
     const html =
       '<img src="data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=">' +

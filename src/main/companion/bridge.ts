@@ -25,6 +25,7 @@ import type {
 } from '../../shared/types'
 import { parseNaturalLanguageSearch } from '../ai/nl-search'
 import { extractMeetingUrl, normalizeEventDescription } from '../calendar/calendar-utils'
+import { resolveInlineCidImagesForThread } from '../mail/inline-cid'
 import { getInviteCardActions } from '../../../packages/shared/src/invite-actions'
 import { parseSendEmailPayload } from '../security/ipc-input'
 import { parseAutopilotRule } from '../security/guards'
@@ -2481,6 +2482,23 @@ export class CompanionBridge {
         this.broadcastDataUpdated()
       }
       return { status: 200, body: { ok: true, senders: next, blockRemoteImages } }
+    }
+
+    if (path === '/thread/inline-images') {
+      const threadId = typeof body.threadId === 'string' ? body.threadId.trim() : ''
+      if (!threadId) {
+        return { status: 400, body: { ok: false, error: 'Missing threadId.' } }
+      }
+      const detail = this.db.getThreadDetail(threadId)
+      if (!detail || !this.isSharedAccount(detail.accountId)) {
+        return { status: 404, body: { ok: false, error: 'Conversation not found.' } }
+      }
+      const resolved = await resolveInlineCidImagesForThread(detail, this.db, this.secrets)
+      const messages = (resolved?.messages || detail.messages || []).map((m) => ({
+        id: m.id,
+        bodyHtml: m.bodyHtml || ''
+      }))
+      return { status: 200, body: { ok: true, messages } }
     }
 
     if (path === '/workflow/state') {
