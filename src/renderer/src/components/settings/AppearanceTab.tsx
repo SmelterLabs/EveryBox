@@ -417,12 +417,12 @@ export const AppearanceTab: React.FC<AppearanceTabProps> = ({
         <div className="grid grid-cols-3 gap-2">
           {(
             [
-              { id: 'home', label: 'Inbox Home', desc: 'Show Today Brief & triage summary' },
+              { id: 'first-email', label: 'Newest Email', desc: 'Open the top email in that account' },
               { id: 'last-email', label: 'Last Viewed Email', desc: 'Resume your last email in that account' },
-              { id: 'first-email', label: 'Newest Email', desc: 'Open the top email in that account' }
+              { id: 'home', label: 'Inbox Home', desc: 'Show Today Brief & triage summary' }
             ] as { id: AccountSwitchBehavior; label: string; desc: string }[]
           ).map((opt) => {
-            const active = (draft.accountSwitchBehavior || 'home') === opt.id
+            const active = (draft.accountSwitchBehavior || 'first-email') === opt.id
             return (
               <button
                 key={opt.id}

@@ -79,7 +79,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   readerWidth: 'comfortable',
   showDateGroups: true,
   smartIntentBar: true,
-  accountSwitchBehavior: 'home',
+  accountSwitchBehavior: 'first-email',
   accountOrder: [],
   shortcuts: {},
   defaultReplyAll: false,
@@ -1099,6 +1099,35 @@ export class GlassmailDB {
       }
       this.db
         .prepare("INSERT OR REPLACE INTO kv_settings (key, value) VALUES ('migration:privacy_remote_images_default_v1', '1')")
+        .run()
+    }
+
+    // One-time upgrade of legacy default accountSwitchBehavior ('home' -> 'first-email')
+    // so existing installs adopt the new default of showing the top email in the detail pane.
+    const defaultTopEmailFlag = this.db
+      .prepare("SELECT value FROM kv_settings WHERE key = 'migration:default_top_email_v1'")
+      .get() as { value: string } | undefined
+    if (!defaultTopEmailFlag) {
+      if (!isFreshDatabase) {
+        const row = this.db.prepare('SELECT value FROM kv_settings WHERE key = ?').get('app_settings') as
+          | { value: string }
+          | undefined
+        if (row) {
+          try {
+            const parsed = JSON.parse(row.value)
+            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && parsed.accountSwitchBehavior === 'home') {
+              parsed.accountSwitchBehavior = 'first-email'
+              this.db
+                .prepare('INSERT INTO kv_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
+                .run('app_settings', JSON.stringify(parsed))
+            }
+          } catch {
+            // Malformed settings JSON falls back to DEFAULT_SETTINGS
+          }
+        }
+      }
+      this.db
+        .prepare("INSERT OR REPLACE INTO kv_settings (key, value) VALUES ('migration:default_top_email_v1', '1')")
         .run()
     }
   }

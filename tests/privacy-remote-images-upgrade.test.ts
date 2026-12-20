@@ -133,4 +133,26 @@ describe('privacy-first blockRemoteImages defaults & upgrade preservation', () =
     expect(DEFAULT_SETTINGS.privacy.trustedImageSenders).toEqual([])
     expect(db.getSettings().privacy.trustedImageSenders).toEqual([])
   })
+
+  it('defaults accountSwitchBehavior to first-email and migrates legacy home default once', () => {
+    expect(DEFAULT_SETTINGS.accountSwitchBehavior).toBe('first-email')
+
+    const dir = makeTempDir()
+    const raw = new DatabaseSync(join(dir, 'glassmail.sqlite'))
+    raw.exec('CREATE TABLE kv_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);')
+    raw
+      .prepare('INSERT INTO kv_settings (key, value) VALUES (?, ?)')
+      .run('app_settings', JSON.stringify({ theme: 'light', accountSwitchBehavior: 'home' }))
+    raw.close()
+
+    const upgraded = openGlassmailDb(dir)
+    expect(upgraded.getSettings().accountSwitchBehavior).toBe('first-email')
+
+    // Subsequent explicit user choice of Inbox Home is preserved across restarts
+    upgraded.saveSettings({ ...upgraded.getSettings(), accountSwitchBehavior: 'home' })
+    upgraded.db.close()
+
+    const reopened = openGlassmailDb(dir)
+    expect(reopened.getSettings().accountSwitchBehavior).toBe('home')
+  })
 })

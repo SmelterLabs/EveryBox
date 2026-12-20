@@ -3,7 +3,9 @@ import { dismissSearchPill as dismissSearchPillQuery } from '../../../../package
 import {
   computeCtrlToggleSelection,
   computeRangeSelection,
-  pruneCheckedThreads
+  pruneCheckedThreads,
+  resolveNextThreadAfterRemoval,
+  resolveOrderedThreadIds
 } from '../utils/threadSelection'
 import type { ConfirmDialogState } from '../components/ConfirmModal'
 import type {
@@ -237,6 +239,8 @@ interface AppState {
   visibleThreadIds: string[]
   selectedThreadId: string | null
   selectedThread: ThreadDetail | null
+  inboxHomeRequested: boolean
+  selectionIsAutoDefault: boolean
   lastSelectedThreadByAccount: Record<string, string>
   checkedThreadIds: string[]
   lastCheckedThreadId: string | null
@@ -313,9 +317,12 @@ interface AppState {
   bootstrap: () => Promise<void>
   refreshAll: () => Promise<void>
   refreshTopics: (payload?: DataUpdatePayload) => Promise<void>
-  refreshThreads: () => Promise<void>
+  refreshThreads: (opts?: { passive?: boolean }) => Promise<void>
   refreshTodayEvents: () => Promise<void>
-  selectThread: (threadId: string | null) => Promise<void>
+  selectThread: (
+    threadId: string | null,
+    opts?: { markRead?: boolean; keepHome?: boolean; autoDefault?: boolean }
+  ) => Promise<void>
   setVisibleThreadIds: (ids: string[]) => void
   setActiveView: (view: ActiveView) => void
   setActiveMailbox: (mailbox: MailboxId) => Promise<void>
@@ -802,6 +809,30 @@ function saveRecentMovedFolderIds(ids: string[]): void {
 const initialSidebarTree = loadSidebarTreeState()
 const initialRecentMovedFolderIds = loadRecentMovedFolderIds()
 
+function shouldAutoSelectTopThread(
+  state: Pick<AppState, 'activeView' | 'activeMailbox' | 'settings'>
+): boolean {
+  if (state.activeView !== 'mail') return false
+  if (state.activeMailbox === 'subscriptions' || state.activeMailbox === 'scheduled') return false
+  const uiTheme = state.settings?.uiTheme || 'everybox'
+  if (uiTheme === 'gmail') {
+    if (typeof window === 'undefined') return false
+    try {
+      return window.localStorage?.getItem('everybox:gmail:splitPane') === '1'
+    } catch {
+      return false
+    }
+  }
+  if (uiTheme === 'everybox' && typeof window !== 'undefined') {
+    const width = Math.min(
+      window.innerWidth || 0,
+      document.documentElement?.clientWidth || window.innerWidth || 0
+    )
+    if (width > 0 && width < 720) return false
+  }
+  return true
+}
+
 export const useAppStore = create<AppState>((set, get) => ({
   settings: null,
   accounts: [],
@@ -827,6 +858,8 @@ export const useAppStore = create<AppState>((set, get) => ({
   visibleThreadIds: [],
   selectedThreadId: null,
   selectedThread: null,
+  inboxHomeRequested: false,
+  selectionIsAutoDefault: false,
   lastSelectedThreadByAccount: {},
   checkedThreadIds: [],
   lastCheckedThreadId: null,
@@ -1147,7 +1180,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         }
 
         const followUps: Promise<void>[] = []
-        if (wantThreads) followUps.push(get().refreshThreads())
+        if (wantThreads) followUps.push(get().refreshThreads({ passive: true }))
         if (wantCalendar) followUps.push(get().refreshTodayEvents())
         if (followUps.length > 0) {
           await Promise.all(followUps)
@@ -1161,7 +1194,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     await refreshTopicsInFlight
   },
 
-  refreshThreads: async () => {
+  refreshThreads: async (opts) => {
     const {
       activeAccountIds,
       activeMailbox,
@@ -1172,6 +1205,61 @@ export const useAppStore = create<AppState>((set, get) => ({
       searchScopeAccountId
     } = get()
     const filterIds = activeAccountIds.length > 0 ? activeAccountIds : undefined
+    const prevThreadsCount = get().threads.length
+    const prevOrdered = resolveOrderedThreadIds(get().threads, get().visibleThreadIds)
+
+    const reconcileSelection = async (filtered: ThreadSummary[], nextVisible: string[]) => {
+      const orderedIds = resolveOrderedThreadIds(filtered, nextVisible)
+      const state = get()
+      const autoSelect = !state.inboxHomeRequested && shouldAutoSelectTopThread(state)
+      const selId = state.selectedThreadId
+
+      if (selId) {
+        const cur = state.selectedThread
+        const summary = filtered.find((t) => t.id === selId)
+        if (!summary) {
+          if (autoSelect) {
+            const prevIdx = prevOrdered.indexOf(selId)
+            const nextId =
+              (prevIdx !== -1 ? (orderedIds[prevIdx] ?? orderedIds[prevIdx - 1]) : null) ?? orderedIds[0] ?? null
+            if (nextId) {
+              await get().selectThread(nextId, { autoDefault: true, markRead: !opts?.passive })
+            } else {
+              await get().selectThread(null, { keepHome: false })
+            }
+            return
+          }
+          const detail = await window.glassmail.getThread(selId)
+          if (get().selectedThreadId === selId) {
+            set(detail ? { selectedThread: detail } : { selectedThreadId: null, selectedThread: null })
+          }
+          return
+        }
+        // Keep selected thread fresh if open — only re-fetch when it actually changed (or has unresolved cid: images)
+        // so background syncs & unrelated actions don't re-sanitize and re-mount the open email.
+        const needsReload =
+          !cur ||
+          cur.id !== selId ||
+          cur.messageCount !== summary.messageCount ||
+          cur.lastMessageAt !== summary.lastMessageAt ||
+          cur.isStarred !== summary.isStarred ||
+          cur.isRead !== summary.isRead ||
+          cur.folderRole !== summary.folderRole ||
+          cur.messages.some((m) => m.bodyHtml && m.bodyHtml.includes('cid:'))
+        if (needsReload) {
+          const detail = await window.glassmail.getThread(selId)
+          if (get().selectedThreadId === selId) {
+            set({ selectedThread: detail })
+          }
+        }
+        return
+      }
+
+      if (autoSelect && orderedIds.length > 0) {
+        const markRead = !(opts?.passive && prevThreadsCount === 0)
+        await get().selectThread(orderedIds[0], { autoDefault: true, markRead })
+      }
+    }
 
     if (searchQuery.trim()) {
       // Top search searches All Accounts by default, or a single account when explicitly scoped in the search bar
@@ -1180,8 +1268,11 @@ export const useAppStore = create<AppState>((set, get) => ({
       const { parsed, threads } = await window.glassmail.searchMail(searchQuery, searchAccountIds, searchIncludeTrash)
       if (reqId !== searchRequestSeq || get().searchQuery !== searchQuery) return
       const filtered = pendingRemovedThreadIds.size > 0 ? threads.filter((t) => !pendingRemovedThreadIds.has(t.id)) : threads
-      set({ parsedSearch: parsed, threads: filtered })
+      const present = new Set(filtered.map((t) => t.id))
+      const nextVisible = get().visibleThreadIds.filter((id) => present.has(id))
+      set({ parsedSearch: parsed, threads: filtered, visibleThreadIds: nextVisible })
       void get().loadThreadAiMetaBatch(filtered.map((t) => t.id))
+      await reconcileSelection(filtered, nextVisible)
       return
     }
 
@@ -1208,32 +1299,11 @@ export const useAppStore = create<AppState>((set, get) => ({
     })
     if (listReqId !== searchRequestSeq && get().searchQuery.trim()) return
     const filtered = pendingRemovedThreadIds.size > 0 ? threads.filter((t) => !pendingRemovedThreadIds.has(t.id)) : threads
-    set({ threads: filtered, parsedSearch: null })
+    const present = new Set(filtered.map((t) => t.id))
+    const nextVisible = get().visibleThreadIds.filter((id) => present.has(id))
+    set({ threads: filtered, visibleThreadIds: nextVisible, parsedSearch: null })
     void get().loadThreadAiMetaBatch(filtered.map((t) => t.id))
-
-    // Keep selected thread fresh if open — only re-fetch when it actually changed (or has unresolved cid: images)
-    // so background syncs & unrelated actions don't re-sanitize and re-mount the open email.
-    const selId = get().selectedThreadId
-    if (selId) {
-      const cur = get().selectedThread
-      const summary = filtered.find((t) => t.id === selId)
-      const needsReload =
-        !cur ||
-        cur.id !== selId ||
-        !summary ||
-        cur.messageCount !== summary.messageCount ||
-        cur.lastMessageAt !== summary.lastMessageAt ||
-        cur.isStarred !== summary.isStarred ||
-        cur.isRead !== summary.isRead ||
-        cur.folderRole !== summary.folderRole ||
-        cur.messages.some((m) => m.bodyHtml && m.bodyHtml.includes('cid:'))
-      if (needsReload) {
-        const detail = await window.glassmail.getThread(selId)
-        if (get().selectedThreadId === selId) {
-          set({ selectedThread: detail })
-        }
-      }
-    }
+    await reconcileSelection(filtered, nextVisible)
   },
 
   refreshTodayEvents: async () => {
@@ -1246,43 +1316,69 @@ export const useAppStore = create<AppState>((set, get) => ({
     set({ todayEvents })
   },
 
-  selectThread: async (threadId) => {
+  selectThread: async (threadId, opts) => {
     if (!threadId) {
-      set({ selectedThreadId: null, selectedThread: null })
+      set({
+        selectedThreadId: null,
+        selectedThread: null,
+        selectionIsAutoDefault: false,
+        inboxHomeRequested: opts?.keepHome !== false
+      })
       return
     }
-    set({ selectedThreadId: threadId })
+    const shouldMarkRead = opts?.markRead !== false
+    set({
+      selectedThreadId: threadId,
+      inboxHomeRequested: false,
+      selectionIsAutoDefault: Boolean(opts?.autoDefault)
+    })
+    if (!window.glassmail?.getThread) return
     const detail = await window.glassmail.getThread(threadId)
     // Ignore stale response if the user already clicked another email
     if (get().selectedThreadId !== threadId) return
     const wasUnread = Boolean(detail && !detail.isRead)
-    const displayDetail = wasUnread && detail ? { ...detail, isRead: true } : detail
+    const markAsReadNow = wasUnread && shouldMarkRead
+    const displayDetail = markAsReadNow && detail ? { ...detail, isRead: true } : detail
     set((s) => ({
       selectedThread: displayDetail,
-      threads: wasUnread
+      threads: markAsReadNow
         ? s.threads.map((t) => (t.id === threadId ? { ...t, isRead: true } : t))
         : s.threads,
       lastSelectedThreadByAccount: detail
         ? { ...s.lastSelectedThreadByAccount, [detail.accountId]: threadId }
         : s.lastSelectedThreadByAccount
     }))
-    if (!get().threadAiMeta[threadId]) {
+    if (!get().threadAiMeta[threadId] && window.glassmail?.getThreadAiMeta) {
       void window.glassmail.getThreadAiMeta(threadId).then((meta) => {
         if (meta) {
           set((s) => ({ threadAiMeta: { ...s.threadAiMeta, [threadId]: meta } }))
         }
       })
     }
-    if (wasUnread) {
+    if (markAsReadNow && window.glassmail?.setRead) {
       // Mark read in the background; main's broadcastDataUpdated() refreshes sidebar counts
       void window.glassmail.setRead([threadId], true)
     }
   },
 
   setVisibleThreadIds: (ids) => {
-    const cur = get().visibleThreadIds
-    if (cur.length === ids.length && cur.every((id, i) => id === ids[i])) return
-    set({ visibleThreadIds: ids })
+    const state = get()
+    const cur = state.visibleThreadIds
+    const unchanged = cur.length === ids.length && cur.every((id, i) => id === ids[i])
+    if (!unchanged) {
+      set({ visibleThreadIds: ids })
+    }
+    if (ids.length === 0) return
+    const autoSelect = !state.inboxHomeRequested && shouldAutoSelectTopThread(state)
+    if (!autoSelect) return
+    if (!state.selectedThreadId) {
+      void get().selectThread(ids[0])
+    } else if (state.selectionIsAutoDefault) {
+      set({ selectionIsAutoDefault: false })
+      if (state.selectedThreadId !== ids[0]) {
+        void get().selectThread(ids[0])
+      }
+    }
   },
 
   setActiveView: (view) => {
@@ -1297,8 +1393,11 @@ export const useAppStore = create<AppState>((set, get) => ({
       activeView: mailbox === 'subscriptions' ? 'subscriptions' : 'mail',
       activeMailbox: mailbox,
       activeFolderName: null,
+      visibleThreadIds: [],
       selectedThreadId: null,
       selectedThread: null,
+      inboxHomeRequested: false,
+      selectionIsAutoDefault: false,
       checkedThreadIds: [],
       lastCheckedThreadId: null,
       searchQuery: '',
@@ -1308,7 +1407,13 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   setActiveCategory: async (cat) => {
-    set({ activeCategory: cat, checkedThreadIds: [], lastCheckedThreadId: null })
+    set({
+      activeCategory: cat,
+      visibleThreadIds: [],
+      inboxHomeRequested: false,
+      checkedThreadIds: [],
+      lastCheckedThreadId: null
+    })
     await get().refreshThreads()
   },
 
@@ -1316,8 +1421,11 @@ export const useAppStore = create<AppState>((set, get) => ({
     set({
       activeView: 'mail',
       activeFolderName: folderName,
+      visibleThreadIds: [],
       selectedThreadId: null,
       selectedThread: null,
+      inboxHomeRequested: false,
+      selectionIsAutoDefault: false,
       checkedThreadIds: [],
       lastCheckedThreadId: null
     })
@@ -1341,8 +1449,11 @@ export const useAppStore = create<AppState>((set, get) => ({
       activeAccountIds: [],
       activeWorkspaceId: 'ws-all',
       activeFolderName: null,
+      visibleThreadIds: [],
       selectedThreadId: null,
       selectedThread: null,
+      inboxHomeRequested: false,
+      selectionIsAutoDefault: false,
       checkedThreadIds: [],
       lastCheckedThreadId: null
     })
@@ -1351,36 +1462,35 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   soloAccount: async (accountId) => {
     const current = get().activeAccountIds
-    const wasOnHome = !get().selectedThreadId
-    // If already soloed on this account, clicking again returns to All Accounts (Inbox Home)
+    const wasOnHome = get().inboxHomeRequested
+    // If already soloed on this account, clicking again returns to All Accounts
     if (current.length === 1 && current[0] === accountId) {
       await get().selectAllAccounts()
       return
     }
+    const behavior = get().settings?.accountSwitchBehavior || 'first-email'
+    const stayOnHome = wasOnHome || behavior === 'home'
     set({
       activeAccountIds: [accountId],
       activeWorkspaceId: null,
       activeFolderName: null,
+      visibleThreadIds: [],
       selectedThreadId: null,
       selectedThread: null,
+      inboxHomeRequested: stayOnHome,
+      selectionIsAutoDefault: false,
       checkedThreadIds: [],
       lastCheckedThreadId: null
     })
     await get().refreshAll()
 
-    // If Inbox Home was already open, keep Inbox Home open for the new account
-    if (wasOnHome) return
+    // If Inbox Home was explicitly requested (or configured for account switches), keep it open
+    if (stayOnHome) return
 
-    const behavior = get().settings?.accountSwitchBehavior || 'home'
     if (behavior === 'last-email') {
       const lastId = get().lastSelectedThreadByAccount[accountId]
-      if (lastId && get().threads.some((t) => t.id === lastId)) {
+      if (lastId && lastId !== get().selectedThreadId && get().threads.some((t) => t.id === lastId)) {
         await get().selectThread(lastId)
-      }
-    } else if (behavior === 'first-email') {
-      const first = get().threads[0]
-      if (first) {
-        await get().selectThread(first.id)
       }
     }
   },
@@ -1392,8 +1502,11 @@ export const useAppStore = create<AppState>((set, get) => ({
       activeView: mailbox === 'subscriptions' ? 'subscriptions' : 'mail',
       activeMailbox: mailbox,
       activeFolderName: folderName,
+      visibleThreadIds: [],
       selectedThreadId: null,
       selectedThread: null,
+      inboxHomeRequested: false,
+      selectionIsAutoDefault: false,
       checkedThreadIds: [],
       searchQuery: '',
       parsedSearch: null
@@ -1425,17 +1538,29 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (next.length === 0 || next.length === accounts.length) {
       next = []
     }
-    set({ activeAccountIds: next, activeWorkspaceId: next.length === 0 ? 'ws-all' : null, activeFolderName: null })
+    set({
+      activeAccountIds: next,
+      activeWorkspaceId: next.length === 0 ? 'ws-all' : null,
+      activeFolderName: null,
+      visibleThreadIds: [],
+      inboxHomeRequested: false
+    })
     await get().refreshAll()
   },
 
   selectWorkspace: async (ws) => {
-    set({ activeAccountIds: ws.accountIds, activeWorkspaceId: ws.id, activeFolderName: null })
+    set({
+      activeAccountIds: ws.accountIds,
+      activeWorkspaceId: ws.id,
+      activeFolderName: null,
+      visibleThreadIds: [],
+      inboxHomeRequested: false
+    })
     await get().refreshAll()
   },
 
   runSearch: async (query) => {
-    set({ searchQuery: query, activeView: 'mail' })
+    set({ searchQuery: query, activeView: 'mail', inboxHomeRequested: false })
     cancelPendingSearchDebounce()
     if (!query.trim()) {
       ++searchRequestSeq
@@ -1459,7 +1584,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   clearSearch: async () => {
     cancelPendingSearchDebounce()
     ++searchRequestSeq
-    set({ searchQuery: '', parsedSearch: null, searchIncludeTrash: false })
+    set({ searchQuery: '', parsedSearch: null, searchIncludeTrash: false, visibleThreadIds: [], inboxHomeRequested: false })
     await get().refreshThreads()
   },
 
@@ -1516,17 +1641,17 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   archiveThreads: async (threadIds) => {
     if (!threadIds.length) return
-    const { threads, visibleThreadIds, selectedThreadId, selectedThread, activeMailbox, activeFolderName } = get()
+    const state = get()
+    const { threads, visibleThreadIds, selectedThreadId, selectedThread, activeMailbox, activeFolderName } = state
     const sourceFolders = captureThreadFolders(threadIds, threads, selectedThread, activeMailbox, activeFolderName)
-    const orderedIds = visibleThreadIds.length > 0 ? visibleThreadIds : threads.map((t) => t.id)
-    const currentIdx = selectedThreadId ? orderedIds.indexOf(selectedThreadId) : -1
+    const orderedIds = resolveOrderedThreadIds(threads, visibleThreadIds)
     const removedSet = new Set(threadIds)
-    const remainingOrdered = orderedIds.filter((id) => !removedSet.has(id))
     const shouldOptimisticallyHide = activeMailbox !== 'archive'
     if (shouldOptimisticallyHide) {
       for (const id of threadIds) pendingRemovedThreadIds.add(id)
       set((s) => ({
         threads: s.threads.filter((t) => !removedSet.has(t.id)),
+        visibleThreadIds: s.visibleThreadIds.filter((id) => !removedSet.has(id)),
         ...pruneCheckedThreads(s.checkedThreadIds, s.lastCheckedThreadId, removedSet)
       }))
     } else {
@@ -1534,9 +1659,19 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
 
     // Advance immediately so archiving feels instant instead of waiting for IPC + full refresh
+    const nextId = shouldOptimisticallyHide
+      ? resolveNextThreadAfterRemoval(
+          orderedIds,
+          selectedThreadId,
+          removedSet,
+          !state.inboxHomeRequested && shouldAutoSelectTopThread(state)
+        )
+      : undefined
     const nextSelectPromise =
-      selectedThreadId && removedSet.has(selectedThreadId)
-        ? get().selectThread(remainingOrdered[currentIdx] || remainingOrdered[currentIdx - 1] || null)
+      nextId !== undefined
+        ? nextId
+          ? get().selectThread(nextId)
+          : get().selectThread(null, { keepHome: false })
         : Promise.resolve()
 
     get().showToast(`Archived ${threadIds.length === 1 ? 'conversation' : `${threadIds.length} conversations`}`, async () => {
@@ -1557,18 +1692,23 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (!threadIds.length) return
     // Asked about in a native dialog; nothing changes when it is declined
     if (!(await window.glassmail.deleteThreadsPermanently(threadIds)).ok) return
-    const { threads, visibleThreadIds, selectedThreadId } = get()
-    const orderedIds = visibleThreadIds.length > 0 ? visibleThreadIds : threads.map((t) => t.id)
-    const currentIdx = selectedThreadId ? orderedIds.indexOf(selectedThreadId) : -1
+    const state = get()
+    const { threads, visibleThreadIds, selectedThreadId } = state
+    const orderedIds = resolveOrderedThreadIds(threads, visibleThreadIds)
     const removedSet = new Set(threadIds)
-    const remainingOrdered = orderedIds.filter((id) => !removedSet.has(id))
     set((s) => ({
       threads: s.threads.filter((t) => !removedSet.has(t.id)),
+      visibleThreadIds: s.visibleThreadIds.filter((id) => !removedSet.has(id)),
       ...pruneCheckedThreads(s.checkedThreadIds, s.lastCheckedThreadId, removedSet)
     }))
-    if (selectedThreadId && removedSet.has(selectedThreadId)) {
-      const nextId = remainingOrdered[currentIdx] || remainingOrdered[currentIdx - 1] || null
-      await get().selectThread(nextId)
+    const nextId = resolveNextThreadAfterRemoval(
+      orderedIds,
+      selectedThreadId,
+      removedSet,
+      !state.inboxHomeRequested && shouldAutoSelectTopThread(state)
+    )
+    if (nextId !== undefined) {
+      await (nextId ? get().selectThread(nextId) : get().selectThread(null, { keepHome: false }))
     }
     get().showToast(
       threadIds.length === 1 ? 'Permanently deleted email' : `Permanently deleted ${threadIds.length} emails`,
@@ -1579,6 +1719,7 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   trashThreads: async (threadIds) => {
     if (!threadIds.length) return
+    const state = get()
     const {
       threads,
       visibleThreadIds,
@@ -1588,22 +1729,21 @@ export const useAppStore = create<AppState>((set, get) => ({
       activeFolderName,
       searchQuery,
       searchIncludeTrash
-    } = get()
+    } = state
     if (activeMailbox === 'trash') {
       await get().deleteThreadsPermanently(threadIds)
       return
     }
     const sourceFolders = captureThreadFolders(threadIds, threads, selectedThread, activeMailbox, activeFolderName)
-    const orderedIds = visibleThreadIds.length > 0 ? visibleThreadIds : threads.map((t) => t.id)
-    const currentIdx = selectedThreadId ? orderedIds.indexOf(selectedThreadId) : -1
+    const orderedIds = resolveOrderedThreadIds(threads, visibleThreadIds)
     const removedSet = new Set(threadIds)
-    const remainingOrdered = orderedIds.filter((id) => !removedSet.has(id))
 
     const shouldOptimisticallyHide = !(searchQuery.trim() && searchIncludeTrash)
     if (shouldOptimisticallyHide) {
       for (const id of threadIds) pendingRemovedThreadIds.add(id)
       set((s) => ({
         threads: s.threads.filter((t) => !removedSet.has(t.id)),
+        visibleThreadIds: s.visibleThreadIds.filter((id) => !removedSet.has(id)),
         ...pruneCheckedThreads(s.checkedThreadIds, s.lastCheckedThreadId, removedSet)
       }))
     } else {
@@ -1611,9 +1751,19 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
 
     // Advance immediately so deleting feels instant instead of waiting for IPC + full refresh
+    const nextId = shouldOptimisticallyHide
+      ? resolveNextThreadAfterRemoval(
+          orderedIds,
+          selectedThreadId,
+          removedSet,
+          !state.inboxHomeRequested && shouldAutoSelectTopThread(state)
+        )
+      : undefined
     const nextSelectPromise =
-      selectedThreadId && removedSet.has(selectedThreadId)
-        ? get().selectThread(remainingOrdered[currentIdx] || remainingOrdered[currentIdx - 1] || null)
+      nextId !== undefined
+        ? nextId
+          ? get().selectThread(nextId)
+          : get().selectThread(null, { keepHome: false })
         : Promise.resolve()
 
     get().showToast(
@@ -1636,16 +1786,16 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   snoozeThreads: async (threadIds, untilMs, label) => {
     if (!threadIds.length) return
-    const { threads, visibleThreadIds, selectedThreadId, activeMailbox } = get()
-    const orderedIds = visibleThreadIds.length > 0 ? visibleThreadIds : threads.map((t) => t.id)
-    const currentIdx = selectedThreadId ? orderedIds.indexOf(selectedThreadId) : -1
+    const state = get()
+    const { threads, visibleThreadIds, selectedThreadId, activeMailbox } = state
+    const orderedIds = resolveOrderedThreadIds(threads, visibleThreadIds)
     const removedSet = new Set(threadIds)
-    const remainingOrdered = orderedIds.filter((id) => !removedSet.has(id))
     const shouldOptimisticallyHide = activeMailbox !== 'snoozed'
     if (shouldOptimisticallyHide) {
       for (const id of threadIds) pendingRemovedThreadIds.add(id)
       set((s) => ({
         threads: s.threads.filter((t) => !removedSet.has(t.id)),
+        visibleThreadIds: s.visibleThreadIds.filter((id) => !removedSet.has(id)),
         ...pruneCheckedThreads(s.checkedThreadIds, s.lastCheckedThreadId, removedSet)
       }))
     } else {
@@ -1653,9 +1803,19 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
 
     // Optimistically advance selection just like archive/trash instead of kicking back to TodayBrief
+    const nextId = shouldOptimisticallyHide
+      ? resolveNextThreadAfterRemoval(
+          orderedIds,
+          selectedThreadId,
+          removedSet,
+          !state.inboxHomeRequested && shouldAutoSelectTopThread(state)
+        )
+      : undefined
     const nextSelectPromise =
-      shouldOptimisticallyHide && selectedThreadId && removedSet.has(selectedThreadId)
-        ? get().selectThread(remainingOrdered[currentIdx] || remainingOrdered[currentIdx - 1] || null)
+      nextId !== undefined
+        ? nextId
+          ? get().selectThread(nextId)
+          : get().selectThread(null, { keepHome: false })
         : Promise.resolve()
 
     get().showToast(`Snoozed until ${label}`, async () => {
@@ -1741,6 +1901,7 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   moveThreadsToFolder: async (threadIds, role, folderName, targetFolderId) => {
     if (!threadIds.length) return
+    const state = get()
     const {
       threads,
       visibleThreadIds,
@@ -1751,12 +1912,10 @@ export const useAppStore = create<AppState>((set, get) => ({
       activeMailbox,
       activeFolderName,
       recentMovedFolderIds
-    } = get()
+    } = state
     const sourceFolders = captureThreadFolders(threadIds, threads, selectedThread, activeMailbox, activeFolderName)
-    const orderedIds = visibleThreadIds.length > 0 ? visibleThreadIds : threads.map((t) => t.id)
-    const currentIdx = selectedThreadId ? orderedIds.indexOf(selectedThreadId) : -1
+    const orderedIds = resolveOrderedThreadIds(threads, visibleThreadIds)
     const removedSet = new Set(threadIds)
-    const remainingOrdered = orderedIds.filter((id) => !removedSet.has(id))
 
     // Resolve target folder ID for fast Move-To recency ranking
     let resolvedFolderId = targetFolderId
@@ -1787,12 +1946,21 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
 
     await window.glassmail.moveThreads(threadIds, role, folderName)
-    set({ checkedThreadIds: [], lastCheckedThreadId: null })
+    set((s) => ({
+      visibleThreadIds: s.visibleThreadIds.filter((id) => !removedSet.has(id)),
+      checkedThreadIds: [],
+      lastCheckedThreadId: null
+    }))
     await get().refreshAll()
 
-    if (selectedThreadId && removedSet.has(selectedThreadId)) {
-      const nextId = remainingOrdered[currentIdx] || remainingOrdered[currentIdx - 1] || null
-      await get().selectThread(nextId)
+    const nextId = resolveNextThreadAfterRemoval(
+      orderedIds,
+      selectedThreadId,
+      removedSet,
+      !state.inboxHomeRequested && shouldAutoSelectTopThread(state)
+    )
+    if (nextId !== undefined) {
+      await (nextId ? get().selectThread(nextId) : get().selectThread(null, { keepHome: false }))
     }
     const destLabel = folderName || role.charAt(0).toUpperCase() + role.slice(1)
     get().showToast(
@@ -1806,6 +1974,7 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   moveThreadsToAccount: async (threadIds, targetAccountId, role, folderName, targetFolderId) => {
     if (!threadIds.length) return
+    const state = get()
     const {
       accounts,
       threads,
@@ -1815,7 +1984,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       activeMailbox,
       activeFolderName,
       recentMovedFolderIds
-    } = get()
+    } = state
     const sourceSnapshots = captureThreadFolders(threadIds, threads, selectedThread, activeMailbox, activeFolderName)
     const targetAccount = accounts.find((a) => a.id === targetAccountId)
     const destAccountLabel = targetAccount?.name || targetAccount?.email || 'account'
@@ -1825,10 +1994,8 @@ export const useAppStore = create<AppState>((set, get) => ({
         ? `${destAccountLabel} · Inbox`
         : `${destAccountLabel} · ${destFolderLabel}`
 
-    const orderedIds = visibleThreadIds.length > 0 ? visibleThreadIds : threads.map((t) => t.id)
-    const currentIdx = selectedThreadId ? orderedIds.indexOf(selectedThreadId) : -1
+    const orderedIds = resolveOrderedThreadIds(threads, visibleThreadIds)
     const removedSet = new Set(threadIds)
-    const remainingOrdered = orderedIds.filter((id) => !removedSet.has(id))
 
     get().showToast(
       `Moving ${threadIds.length === 1 ? 'conversation' : `${threadIds.length} conversations`} to ${destDisplay}…`,
@@ -1847,11 +2014,20 @@ export const useAppStore = create<AppState>((set, get) => ({
         saveRecentMovedFolderIds(nextRecent)
         set({ recentMovedFolderIds: nextRecent })
       }
-      set({ checkedThreadIds: [], lastCheckedThreadId: null })
+      set((s) => ({
+        visibleThreadIds: s.visibleThreadIds.filter((id) => !removedSet.has(id)),
+        checkedThreadIds: [],
+        lastCheckedThreadId: null
+      }))
       await get().refreshAll()
-      if (selectedThreadId && removedSet.has(selectedThreadId)) {
-        const nextId = remainingOrdered[currentIdx] || remainingOrdered[currentIdx - 1] || null
-        await get().selectThread(nextId)
+      const nextId = resolveNextThreadAfterRemoval(
+        orderedIds,
+        selectedThreadId,
+        removedSet,
+        !state.inboxHomeRequested && shouldAutoSelectTopThread(state)
+      )
+      if (nextId !== undefined) {
+        await (nextId ? get().selectThread(nextId) : get().selectThread(null, { keepHome: false }))
       }
     }
 
@@ -2069,8 +2245,11 @@ export const useAppStore = create<AppState>((set, get) => ({
             activeView: 'mail',
             activeMailbox: 'inbox',
             activeFolderName: null,
+            visibleThreadIds: [],
             selectedThreadId: null,
             selectedThread: null,
+            inboxHomeRequested: false,
+            selectionIsAutoDefault: false,
             checkedThreadIds: [],
             lastCheckedThreadId: null
           })

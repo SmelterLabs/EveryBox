@@ -130,3 +130,43 @@ export function computeRangeSelection(
   const merged = Array.from(new Set([...checkedThreadIds, ...rangeIds]))
   return { checkedThreadIds: merged, lastCheckedThreadId: targetId }
 }
+
+/**
+ * Returns thread IDs in current display order, pruning any stale visibleThreadIds
+ * (e.g. already removed during rapid deletes or left over from a previous folder)
+ * and falling back to the store's thread order when no valid visible IDs remain.
+ */
+export function resolveOrderedThreadIds(
+  threads: readonly { id: string }[],
+  visibleThreadIds: readonly string[]
+): string[] {
+  if (threads.length === 0) return []
+  if (visibleThreadIds.length > 0) {
+    const present = new Set(threads.map((t) => t.id))
+    const valid = visibleThreadIds.filter((id) => present.has(id))
+    if (valid.length > 0) return valid
+  }
+  return threads.map((t) => t.id)
+}
+
+/**
+ * Determines which thread should be displayed after one or more threads leave the list.
+ * Returns `undefined` when the current selection should remain unchanged.
+ */
+export function resolveNextThreadAfterRemoval(
+  orderedIds: readonly string[],
+  selectedThreadId: string | null,
+  removedIds: ReadonlySet<string>,
+  autoSelectTop: boolean
+): string | null | undefined {
+  const remaining = orderedIds.filter((id) => !removedIds.has(id))
+  if (selectedThreadId && removedIds.has(selectedThreadId)) {
+    const currentIdx = orderedIds.indexOf(selectedThreadId)
+    if (currentIdx === -1) return remaining[0] ?? null
+    return remaining[currentIdx] ?? remaining[currentIdx - 1] ?? null
+  }
+  if (!selectedThreadId && autoSelectTop) {
+    return remaining[0] ?? null
+  }
+  return undefined
+}

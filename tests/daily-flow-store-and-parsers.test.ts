@@ -166,6 +166,8 @@ function resetStore() {
     visibleThreadIds: [],
     selectedThreadId: null,
     selectedThread: null,
+    inboxHomeRequested: false,
+    selectionIsAutoDefault: false,
     checkedThreadIds: [],
     lastCheckedThreadId: null,
     searchQuery: '',
@@ -613,5 +615,92 @@ describe('useAppStore undo, snooze, search debounce, and sending defaults', () =
     await useAppStore.getState().dismissSearchPill({ key: 'from', value: 'maya' })
     expect(useAppStore.getState().searchQuery).toBe('pdf "from maya"')
     expect(api.searchMail).toHaveBeenCalledWith('pdf "from maya"', undefined, false)
+  })
+
+  it('defaults the detail pane to the top email on load and moves to the next top email on delete', async () => {
+    const t1 = makeThread({ id: 't1', subject: 'First' })
+    const t2 = makeThread({ id: 't2', subject: 'Second' })
+    const t3 = makeThread({ id: 't3', subject: 'Third' })
+    let serverThreads = [t1, t2, t3]
+    installGlassmailMock({
+      getSettings: vi.fn(async () => makeSettings({ uiTheme: 'everybox', accountSwitchBehavior: 'first-email' })),
+      getAppVersion: vi.fn(async () => '0.3.0'),
+      listThreads: vi.fn(async () => serverThreads),
+      deleteThreadsPermanently: vi.fn(async () => ({ ok: true }))
+    })
+
+    // Launch defaults detail pane to top email (t1)
+    await useAppStore.getState().bootstrap()
+    expect(useAppStore.getState().selectedThreadId).toBe('t1')
+    expect(useAppStore.getState().selectedThread?.id).toBe('t1')
+
+    // Deleting top email immediately moves detail pane to next top email (t2)
+    serverThreads = [t2, t3]
+    await useAppStore.getState().trashThreads(['t1'])
+    expect(useAppStore.getState().selectedThreadId).toBe('t2')
+    expect(useAppStore.getState().selectedThread?.id).toBe('t2')
+
+    // Deleting the new top email immediately moves to t3 (even without ThreadList re-pushing visibleThreadIds)
+    serverThreads = [t3]
+    await useAppStore.getState().trashThreads(['t2'])
+    expect(useAppStore.getState().selectedThreadId).toBe('t3')
+    expect(useAppStore.getState().selectedThread?.id).toBe('t3')
+
+    // Deleting the final email clears detail selection without locking Inbox Home
+    serverThreads = []
+    await useAppStore.getState().trashThreads(['t3'])
+    expect(useAppStore.getState().selectedThreadId).toBeNull()
+    expect(useAppStore.getState().inboxHomeRequested).toBe(false)
+  })
+
+  it('aligns to sorted top row, respects explicit Inbox Home, and stays stable during background syncs', async () => {
+    const t0 = makeThread({ id: 't0', subject: 'Brand new arrival', isRead: false })
+    const t1 = makeThread({ id: 't1', subject: 'Top by date', isRead: false })
+    const t2 = makeThread({ id: 't2', subject: 'Top by custom sort', isRead: false })
+    let serverThreads = [t1, t2]
+    installGlassmailMock({
+      listThreads: vi.fn(async () => serverThreads)
+    })
+
+    await useAppStore.getState().refreshThreads()
+    expect(useAppStore.getState().selectedThreadId).toBe('t1')
+
+    // When list UI reports a custom sort order where t2 is visually first, initial auto-selection aligns to t2
+    useAppStore.getState().setVisibleThreadIds(['t2', 't1'])
+    await Promise.resolve()
+    expect(useAppStore.getState().selectedThreadId).toBe('t2')
+
+    // A new email arriving during a passive background sync must NOT jump away from the open email
+    serverThreads = [t0, t1, t2]
+    await useAppStore.getState().refreshTopics({ topics: ['threads'] })
+    expect(useAppStore.getState().selectedThreadId).toBe('t2')
+
+    // Explicitly going to Inbox Home stays on Inbox Home across passive background refreshes
+    await useAppStore.getState().selectThread(null)
+    expect(useAppStore.getState().selectedThreadId).toBeNull()
+    expect(useAppStore.getState().inboxHomeRequested).toBe(true)
+    await useAppStore.getState().refreshTopics({ topics: ['threads'] })
+    expect(useAppStore.getState().selectedThreadId).toBeNull()
+
+    // Clicking a mailbox or switching accounts defaults back to showing the top email
+    await useAppStore.getState().setActiveMailbox('inbox')
+    expect(useAppStore.getState().selectedThreadId).toBe('t0')
+  })
+
+  it('does not auto-select in single-pane Gmail mode unless Split Pane is enabled', async () => {
+    const t1 = makeThread({ id: 't1' })
+    installGlassmailMock({
+      listThreads: vi.fn(async () => [t1])
+    })
+    window.localStorage.setItem('everybox:gmail:splitPane', '0')
+    useAppStore.setState({ settings: makeSettings({ uiTheme: 'gmail' }) })
+
+    await useAppStore.getState().refreshThreads()
+    expect(useAppStore.getState().selectedThreadId).toBeNull()
+
+    window.localStorage.setItem('everybox:gmail:splitPane', '1')
+    await useAppStore.getState().refreshThreads()
+    expect(useAppStore.getState().selectedThreadId).toBe('t1')
+    window.localStorage.removeItem('everybox:gmail:splitPane')
   })
 })

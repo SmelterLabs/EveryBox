@@ -3,6 +3,8 @@ import {
   computeCtrlToggleSelection,
   computeRangeSelection,
   pruneCheckedThreads,
+  resolveNextThreadAfterRemoval,
+  resolveOrderedThreadIds,
   resolveRowActionTargets
 } from '../src/renderer/src/utils/threadSelection'
 
@@ -148,5 +150,42 @@ describe('computeRangeSelection', () => {
       checkedThreadIds: ['t3'],
       lastCheckedThreadId: 't3'
     })
+  })
+})
+
+describe('resolveOrderedThreadIds', () => {
+  it('preserves display order while pruning stale visible IDs', () => {
+    const threads = [{ id: 't2' }, { id: 't3' }]
+    expect(resolveOrderedThreadIds(threads, ['t1', 't3', 't2'])).toEqual(['t3', 't2'])
+  })
+
+  it('falls back to store thread order when visibleThreadIds are all stale or empty', () => {
+    const threads = [{ id: 's1' }, { id: 's2' }]
+    expect(resolveOrderedThreadIds(threads, ['old-1', 'old-2'])).toEqual(['s1', 's2'])
+    expect(resolveOrderedThreadIds(threads, [])).toEqual(['s1', 's2'])
+    expect(resolveOrderedThreadIds([], ['t1'])).toEqual([])
+  })
+})
+
+describe('resolveNextThreadAfterRemoval', () => {
+  it('moves to the next top email when the selected top email is deleted', () => {
+    expect(resolveNextThreadAfterRemoval(['t1', 't2', 't3'], 't1', new Set(['t1']), true)).toBe('t2')
+  })
+
+  it('moves to the previous email when the selected last email is deleted', () => {
+    expect(resolveNextThreadAfterRemoval(['t1', 't2'], 't2', new Set(['t2']), true)).toBe('t1')
+  })
+
+  it('returns null when deleting the last remaining email', () => {
+    expect(resolveNextThreadAfterRemoval(['t1'], 't1', new Set(['t1']), true)).toBeNull()
+  })
+
+  it('keeps an unrelated open email unchanged when another row is deleted', () => {
+    expect(resolveNextThreadAfterRemoval(['t1', 't2', 't3'], 't3', new Set(['t1']), true)).toBeUndefined()
+  })
+
+  it('picks the next top email if nothing was selected and autoSelectTop is enabled', () => {
+    expect(resolveNextThreadAfterRemoval(['t1', 't2'], null, new Set(['t1']), true)).toBe('t2')
+    expect(resolveNextThreadAfterRemoval(['t1', 't2'], null, new Set(['t1']), false)).toBeUndefined()
   })
 })

@@ -382,6 +382,9 @@ export const GmailShell: React.FC<{
     const next = !splitPane
     setSplitPane(next)
     localStorage.setItem('everybox:gmail:splitPane', next ? '1' : '0')
+    if (next && !selectedThreadId && visibleThreadIds.length > 0) {
+      void selectThread(visibleThreadIds[0])
+    }
   }
 
   // Gmail Material You Color Tokens (Light vs Dark)
