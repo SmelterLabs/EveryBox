@@ -1,7 +1,7 @@
 // Panels opened from Settings (and, for snippets, from the composer): reusable snippets, messages
 // waiting to be sent later, and senders whose pictures load without asking.
 import React, { useCallback, useEffect, useState } from 'react'
-import { ActivityIndicator, Alert, Pressable, StyleSheet, Text, TextInput, View } from 'react-native'
+import { ActivityIndicator, Alert, Pressable, StyleSheet, Switch, Text, TextInput, View } from 'react-native'
 import * as Haptics from 'expo-haptics'
 import { ChevronLeft, Clock, FileText, Paperclip, Plus, ShieldCheck, Trash2 } from 'lucide-react-native'
 import type { EveryBoxThemeTokens } from '@everybox/shared'
@@ -380,6 +380,8 @@ export const TrustedSendersSheet: React.FC<{
   theme: EveryBoxThemeTokens
   onClose: () => void
 }> = ({ visible, theme, onClose }) => {
+  const blockRemoteImages = useExtrasStore((s) => s.blockRemoteImages)
+  const setBlockRemoteImages = useExtrasStore((s) => s.setBlockRemoteImages)
   const senders = useExtrasStore((s) => s.trustedImageSenders)
   const shared = useExtrasStore((s) => s.sharedWithDesktop)
   const ensureLoaded = useExtrasStore((s) => s.ensureLoaded)
@@ -409,11 +411,32 @@ export const TrustedSendersSheet: React.FC<{
   }
 
   return (
-    <SheetModal visible={visible} title="Senders that load pictures" theme={theme} onClose={onClose}>
+    <SheetModal visible={visible} title="Images & trusted senders" theme={theme} onClose={onClose}>
+      <View style={[styles.policyRow, { backgroundColor: theme.bgMain, borderColor: theme.borderSubtle }]}>
+        <View style={{ flex: 1 }}>
+          <Text style={[styles.rowTitle, { color: theme.textPrimary }]}>Load images automatically</Text>
+          <Text style={[styles.rowSub, { color: theme.textSecondary }]}>
+            {!blockRemoteImages
+              ? 'Remote images load in every email.'
+              : 'Remote images stay hidden unless the sender is trusted below.'}
+          </Text>
+        </View>
+        <Switch
+          value={!blockRemoteImages}
+          onValueChange={(val) => {
+            void Haptics.selectionAsync()
+            setBlockRemoteImages(!val)
+          }}
+          accessibilityLabel="Load images automatically"
+          trackColor={{ false: theme.borderStrong, true: theme.accent }}
+          thumbColor="#ffffff"
+        />
+      </View>
       <Text style={[styles.lead, { color: theme.textSecondary }]}>
-        Pictures in a message are hidden until you ask for them, because loading one tells the sender you opened it.
-        Senders listed here load theirs straight away.
-        {shared ? ' The list is shared with EveryBox on your computer.' : ''}
+        {!blockRemoteImages
+          ? 'All remote images are currently shown automatically. You can still maintain a trusted sender list below in case you turn image blocking back on.'
+          : 'Pictures in a message are hidden until you ask for them, because loading one tells the sender you opened it. Senders listed here load theirs straight away.'}
+        {shared ? ' These settings are shared with EveryBox on your computer.' : ''}
       </Text>
       <View style={styles.addRow}>
         <TextInput
@@ -515,6 +538,16 @@ const styles = StyleSheet.create({
   addRow: { flexDirection: 'row', gap: 8, alignItems: 'center' },
   addInput: { flex: 1 },
   addBtn: { minHeight: 46, paddingHorizontal: 18, borderRadius: 10, alignItems: 'center', justifyContent: 'center' },
+  policyRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 12,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    borderRadius: 10,
+    borderWidth: 1
+  },
   senderRow: {
     flexDirection: 'row',
     alignItems: 'center',

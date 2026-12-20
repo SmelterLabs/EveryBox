@@ -2432,13 +2432,35 @@ export class CompanionBridge {
       }
     }
 
-    if (path === '/image-trust/list' || path === '/image-trust/add' || path === '/image-trust/remove') {
+    if (
+      path === '/image-trust/list' ||
+      path === '/image-trust/add' ||
+      path === '/image-trust/remove' ||
+      path === '/image-trust/policy'
+    ) {
       const settings = this.db.getSettings()
       const current = (settings.privacy?.trustedImageSenders || []).map((s) => s.toLowerCase())
+      const blockRemoteImages = settings.privacy?.blockRemoteImages !== false
       if (path === '/image-trust/list') {
         return {
           status: 200,
-          body: { ok: true, senders: current, blockRemoteImages: settings.privacy?.blockRemoteImages !== false }
+          body: { ok: true, senders: current, blockRemoteImages }
+        }
+      }
+      if (path === '/image-trust/policy') {
+        if (typeof body.blockRemoteImages !== 'boolean') {
+          return { status: 400, body: { ok: false, error: 'Missing blockRemoteImages boolean.' } }
+        }
+        if (body.blockRemoteImages !== blockRemoteImages) {
+          this.db.saveSettings({
+            ...settings,
+            privacy: { ...settings.privacy, blockRemoteImages: body.blockRemoteImages }
+          })
+          this.broadcastDataUpdated()
+        }
+        return {
+          status: 200,
+          body: { ok: true, senders: current, blockRemoteImages: body.blockRemoteImages }
         }
       }
       const sender = cleanTrustedSender(body.sender)
@@ -2458,7 +2480,7 @@ export class CompanionBridge {
         this.db.saveSettings({ ...settings, privacy: { ...settings.privacy, trustedImageSenders: next } })
         this.broadcastDataUpdated()
       }
-      return { status: 200, body: { ok: true, senders: next } }
+      return { status: 200, body: { ok: true, senders: next, blockRemoteImages } }
     }
 
     if (path === '/workflow/state') {

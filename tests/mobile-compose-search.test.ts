@@ -19,6 +19,7 @@ import {
   rankContactSuggestions,
   schedulePresets,
   scheduleTimeError,
+  shouldAllowRemoteImages,
   snippetError
 } from '../apps/mobile/src/data/composeLogic'
 import { buildMessageWithAttachments, buildPlainTextMessage } from '../apps/mobile/src/sync/mimeMessage'
@@ -113,6 +114,41 @@ describe('pictures from trusted senders', () => {
     expect(normalizeTrustedSender('shop')).toBe('')
     expect(normalizeTrustedSender('a b@shop.example')).toBe('')
     expect(mergeTrustedSenders(['b@x.example', 'bad'], ['A@x.example', 'b@x.example'])).toEqual(['a@x.example', 'b@x.example'])
+  })
+
+  it('allows remote images automatically when blocking is off and gates by trust when blocking is on', () => {
+    expect(
+      shouldAllowRemoteImages({
+        blockRemoteImages: false,
+        shownOnce: false,
+        senderEmail: 'unknown@brand.example',
+        trustedSenders: []
+      })
+    ).toBe(true)
+    expect(
+      shouldAllowRemoteImages({
+        blockRemoteImages: true,
+        shownOnce: false,
+        senderEmail: 'unknown@brand.example',
+        trustedSenders: ['trusted@other.example']
+      })
+    ).toBe(false)
+    expect(
+      shouldAllowRemoteImages({
+        blockRemoteImages: true,
+        shownOnce: true,
+        senderEmail: 'unknown@brand.example',
+        trustedSenders: []
+      })
+    ).toBe(true)
+    expect(
+      shouldAllowRemoteImages({
+        blockRemoteImages: true,
+        shownOnce: false,
+        senderEmail: 'News@Partner.Example',
+        trustedSenders: ['partner.example']
+      })
+    ).toBe(true)
   })
 })
 

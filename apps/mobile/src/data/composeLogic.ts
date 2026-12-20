@@ -69,6 +69,17 @@ export function isTrustedImageSender(senderEmail: string | undefined, trusted: r
   })
 }
 
+/** True when remote images in a message should load automatically without a click-through banner. */
+export function shouldAllowRemoteImages(options: {
+  blockRemoteImages: boolean
+  shownOnce: boolean
+  senderEmail?: string
+  trustedSenders: readonly string[]
+}): boolean {
+  if (!options.blockRemoteImages || options.shownOnce) return true
+  return isTrustedImageSender(options.senderEmail, options.trustedSenders)
+}
+
 export function mergeTrustedSenders(...lists: Array<readonly string[]>): string[] {
   const seen = new Set<string>()
   for (const list of lists) {

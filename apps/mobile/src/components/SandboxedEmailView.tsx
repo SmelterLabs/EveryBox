@@ -5,7 +5,7 @@ import * as Crypto from 'expo-crypto'
 import { Eye, Moon, Shield, ShieldCheck, Sun } from 'lucide-react-native'
 import { getThemeTokens, type ThemeId } from '@everybox/shared'
 import { buildEmailDocument, linkToOpen } from './emailDocument'
-import { isTrustedImageSender, normalizeTrustedSender } from '../data/composeLogic'
+import { normalizeTrustedSender, shouldAllowRemoteImages } from '../data/composeLogic'
 import { useExtrasStore } from '../store/useExtrasStore'
 
 interface SandboxedEmailViewProps {
@@ -18,13 +18,21 @@ interface SandboxedEmailViewProps {
 
 export const SandboxedEmailView: React.FC<SandboxedEmailViewProps> = ({ html, themeId, senderEmail, senderName }) => {
   const theme = getThemeTokens(themeId)
+  const blockRemoteImages = useExtrasStore((s) => s.blockRemoteImages)
   const trustedSenders = useExtrasStore((s) => s.trustedImageSenders)
   const trustImageSender = useExtrasStore((s) => s.trustImageSender)
   const ensureExtrasLoaded = useExtrasStore((s) => s.ensureLoaded)
   useEffect(() => ensureExtrasLoaded(), [ensureExtrasLoaded])
   const [shownOnce, setShownOnce] = useState(false)
-  const senderTrusted = isTrustedImageSender(senderEmail, trustedSenders)
-  const allowImages = shownOnce || senderTrusted
+  useEffect(() => {
+    setShownOnce(false)
+  }, [html])
+  const allowImages = shouldAllowRemoteImages({
+    blockRemoteImages,
+    shownOnce,
+    senderEmail,
+    trustedSenders
+  })
   const canTrustSender = Boolean(normalizeTrustedSender(senderEmail || ''))
   const [forceLightCanvas, setForceLightCanvas] = useState(false)
   const [height, setHeight] = useState(140)

@@ -177,7 +177,8 @@ export function buildEmailDocument(
       }
       // Check the decoded address and write that same decoded address back, so the WebView
       // reads exactly what was checked.
-      const url = decodeHtmlEntities(value).trim()
+      const rawUrl = decodeHtmlEntities(value).trim()
+      const url = attribute === 'src' && /^\/\/[^\s]+/.test(rawUrl) ? `https:${rawUrl}` : rawUrl
       const written = ` ${attribute}="${url.replace(/&/g, '&amp;').replace(/"/g, '&quot;')}"`
       if (attribute === 'href') {
         if (/^(?:https:\/\/|mailto:)/i.test(url)) kept += written
@@ -315,10 +316,29 @@ export function buildEmailDocument(
       event.preventDefault();
       if (event.isTrusted && link.href) post({ link: link.href });
     }, true);
-    document.addEventListener('DOMContentLoaded', sendHeight);
+    function watchImages() {
+      var imgs = document.querySelectorAll('img');
+      for (var k = 0; k < imgs.length; k++) {
+        imgs[k].addEventListener('load', sendHeight);
+        imgs[k].addEventListener('error', sendHeight);
+      }
+      if (typeof ResizeObserver === 'function') {
+        var root = document.getElementById('eb-root');
+        if (root) {
+          try {
+            new ResizeObserver(sendHeight).observe(root);
+          } catch (_) {}
+        }
+      }
+    }
+    document.addEventListener('DOMContentLoaded', function () {
+      watchImages();
+      sendHeight();
+    });
     window.addEventListener('load', sendHeight);
     setTimeout(sendHeight, 250);
     setTimeout(sendHeight, 800);
+    setTimeout(sendHeight, 2000);
   })();
 </script>
 <style>

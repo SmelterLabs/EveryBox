@@ -58,6 +58,7 @@ import { FOLDER_PANE_WIDTH, listPaneBounds, resolveListPaneWidth } from '../../s
 import { useLayoutMode } from '../../src/components/useLayoutMode'
 import { WorkflowPaneSection } from '../../src/components/WorkflowPaneSection'
 import { SnoozeSheet, SnoozedAndRemindersSheet, WorkspaceSheet } from '../../src/components/WorkflowSheets'
+import { useExtrasStore } from '../../src/store/useExtrasStore'
 import { useAccountScope, useActiveWorkspace, useWorkflowStore } from '../../src/store/useWorkflowStore'
 import { accountInScope, dueReminders, isSnoozed, remindersByThread, shortWhen } from '../../src/data/workflowLogic'
 
@@ -229,18 +230,24 @@ export default function UnifiedInboxScreen() {
   const setActiveWorkspace = useWorkflowStore((s) => s.setActiveWorkspace)
   const ensureWorkflowLoaded = useWorkflowStore((s) => s.ensureLoaded)
   const refreshWorkflow = useWorkflowStore((s) => s.refreshFromDesktop)
+  const ensureExtrasLoaded = useExtrasStore((s) => s.ensureLoaded)
+  const refreshExtras = useExtrasStore((s) => s.refreshFromDesktop)
   const [snoozeIds, setSnoozeIds] = useState<string[] | null>(null)
   // Re-read once a minute so a snoozed conversation comes back, and a reminder turns due, on time
   const [nowTick, setNowTick] = useState(() => Date.now())
   useEffect(() => {
     ensureWorkflowLoaded()
+    ensureExtrasLoaded()
     const timer = setInterval(() => setNowTick(Date.now()), 60_000)
     return () => clearInterval(timer)
-  }, [ensureWorkflowLoaded])
+  }, [ensureWorkflowLoaded, ensureExtrasLoaded])
   useEffect(() => {
-    // After each sync the desktop's snoozes, reminders and workspaces are read again
-    if (!isSyncing) void refreshWorkflow()
-  }, [isSyncing, refreshWorkflow])
+    // After each sync the desktop's snoozes, reminders, workspaces and image settings are read again
+    if (!isSyncing) {
+      void refreshWorkflow()
+      void refreshExtras()
+    }
+  }, [isSyncing, refreshWorkflow, refreshExtras])
   const reminderByThread = useMemo(() => remindersByThread(reminders), [reminders])
   // Changes whenever a row's snooze or reminder marker would, so the list redraws those rows
   const workflowMarks = useMemo(() => JSON.stringify([snoozed, reminders.map((r) => [r.id, r.dueAt]), nowTick]), [snoozed, reminders, nowTick])

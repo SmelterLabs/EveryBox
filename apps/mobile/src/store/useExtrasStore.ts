@@ -4,6 +4,7 @@
 import { create } from 'zustand'
 import { getKvSetting, listAccounts, searchLocalContacts, setKvSetting, type StoredAccount } from '../db/mobileDatabase'
 import {
+  companionImageSettings,
   companionSnippets,
   companionTrustedSenders,
   searchCompanionContacts
@@ -20,6 +21,7 @@ import {
 import { useMobileStore } from './useMobileStore'
 
 const TRUSTED_KV = 'trustedImageSenders'
+const BLOCK_REMOTE_IMAGES_KV = 'blockRemoteImages'
 const SNIPPETS_KV = 'snippets'
 
 const DEMO_SNIPPETS: Snippet[] = [
@@ -56,12 +58,15 @@ function readList(key: string): unknown {
 interface ExtrasState {
   /** Which mode the lists below were loaded for; null before the first load */
   loadedFor: 'demo' | 'real' | null
+  /** Whether remote images in emails are hidden until requested. Defaults to false (images load). */
+  blockRemoteImages: boolean
   trustedImageSenders: string[]
   snippets: Snippet[]
   /** True when snippets and trusted senders are shared with EveryBox Desktop */
   sharedWithDesktop: boolean
   ensureLoaded: () => void
   refreshFromDesktop: () => Promise<void>
+  setBlockRemoteImages: (block: boolean) => void
   trustImageSender: (sender: string) => void
   untrustImageSender: (sender: string) => void
   /** Saves a new or changed snippet; an error message when it could not be saved */
@@ -71,6 +76,7 @@ interface ExtrasState {
 
 export const useExtrasStore = create<ExtrasState>((set, get) => ({
   loadedFor: null,
+  blockRemoteImages: false,
   trustedImageSenders: [],
   snippets: [],
   sharedWithDesktop: false,
@@ -79,12 +85,19 @@ export const useExtrasStore = create<ExtrasState>((set, get) => ({
     const mode = useMobileStore.getState().isDemoMode ? 'demo' : 'real'
     if (get().loadedFor === mode) return
     if (mode === 'demo') {
-      set({ loadedFor: mode, trustedImageSenders: [], snippets: DEMO_SNIPPETS, sharedWithDesktop: false })
+      set({
+        loadedFor: mode,
+        blockRemoteImages: false,
+        trustedImageSenders: [],
+        snippets: DEMO_SNIPPETS,
+        sharedWithDesktop: false
+      })
       return
     }
     try {
       set({
         loadedFor: mode,
+        blockRemoteImages: getKvSetting(BLOCK_REMOTE_IMAGES_KV) === '1',
         trustedImageSenders: mergeTrustedSenders(
           (readList(TRUSTED_KV) as unknown[]).filter((s): s is string => typeof s === 'string')
         ),
@@ -104,17 +117,22 @@ export const useExtrasStore = create<ExtrasState>((set, get) => ({
     set({ sharedWithDesktop: Boolean(account) })
     if (!account) return
     try {
-      // Senders trusted on this phone while the desktop was unreachable are sent up, then both lists match
-      const remote = await companionTrustedSenders(account)
+      // Senders trusted on this device while the desktop was unreachable are sent up, then both lists match
+      const remote = await companionImageSettings(account)
       const local = get().trustedImageSenders
       for (const sender of local) {
-        if (!remote.includes(sender)) await companionTrustedSenders(account, { add: sender })
+        if (!remote.senders.includes(sender)) await companionTrustedSenders(account, { add: sender })
       }
-      const merged = mergeTrustedSenders(remote, local)
+      const merged = mergeTrustedSenders(remote.senders, local)
       setKvSetting(TRUSTED_KV, JSON.stringify(merged))
-      set({ trustedImageSenders: merged })
+      if (typeof remote.blockRemoteImages === 'boolean') {
+        setKvSetting(BLOCK_REMOTE_IMAGES_KV, remote.blockRemoteImages ? '1' : '0')
+        set({ trustedImageSenders: merged, blockRemoteImages: remote.blockRemoteImages })
+      } else {
+        set({ trustedImageSenders: merged })
+      }
     } catch {
-      // An older or unreachable desktop: the list on this device still applies
+      // An older or unreachable desktop: the settings on this device still apply
     }
     try {
       const snippets = parseSnippets(await companionSnippets(account))
@@ -123,6 +141,14 @@ export const useExtrasStore = create<ExtrasState>((set, get) => ({
     } catch {
       // Same: keep the copy on this device
     }
+  },
+
+  setBlockRemoteImages: (block) => {
+    set({ blockRemoteImages: block })
+    if (useMobileStore.getState().isDemoMode) return
+    setKvSetting(BLOCK_REMOTE_IMAGES_KV, block ? '1' : '0')
+    const account = desktopAccount()
+    if (account) void companionImageSettings(account, { blockRemoteImages: block }).catch(() => {})
   },
 
   trustImageSender: (sender) => {

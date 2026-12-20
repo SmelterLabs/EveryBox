@@ -151,6 +151,8 @@ export default function SettingsScreen() {
     ensureWorkflowLoaded()
   }, [ensureWorkflowLoaded])
   const snippetCount = useExtrasStore((st) => st.snippets.length)
+  const blockRemoteImages = useExtrasStore((st) => st.blockRemoteImages)
+  const setBlockRemoteImages = useExtrasStore((st) => st.setBlockRemoteImages)
   const trustedCount = useExtrasStore((st) => st.trustedImageSenders.length)
   const ensureExtrasLoaded = useExtrasStore((st) => st.ensureLoaded)
   useEffect(() => ensureExtrasLoaded(), [ensureExtrasLoaded])
@@ -362,6 +364,38 @@ export default function SettingsScreen() {
             Writing and reading
           </Text>
           <View style={{ gap: 8 }}>
+            <View
+              style={[
+                styles.accountCard,
+                {
+                  backgroundColor: theme.bgElevated,
+                  borderColor: theme.borderSubtle,
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 12
+                }
+              ]}
+            >
+              <View style={{ flex: 1 }}>
+                <Text style={[styles.rowStyleTitle, { color: theme.textPrimary }]}>
+                  Load images in emails
+                </Text>
+                <Text style={[styles.rowStyleDesc, { color: theme.textMuted, marginTop: 2 }]}>
+                  Show remote images automatically when you open an email. Turn off to block them unless a sender is trusted.
+                </Text>
+              </View>
+              <Switch
+                value={!blockRemoteImages}
+                onValueChange={(val) => {
+                  void Haptics.selectionAsync()
+                  setBlockRemoteImages(!val)
+                }}
+                accessibilityLabel="Load images in emails"
+                trackColor={{ false: theme.borderStrong, true: theme.accent }}
+                thumbColor="#ffffff"
+              />
+            </View>
             {(
               [
                 {
@@ -377,7 +411,11 @@ export default function SettingsScreen() {
                 {
                   key: 'trusted',
                   title: 'Senders that load pictures',
-                  desc: trustedCount === 0 ? 'Pictures stay hidden until you ask' : `${trustedCount} trusted`
+                  desc: !blockRemoteImages
+                    ? 'All remote images load automatically'
+                    : trustedCount === 0
+                      ? 'Pictures stay hidden until you ask'
+                      : `${trustedCount} trusted`
                 }
               ] as const
             ).map((row) => (

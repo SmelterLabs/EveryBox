@@ -100,6 +100,18 @@ describe('mobile email document: link and image addresses', () => {
     expect(render('<img src="http://example.com/a.png">', true).root.querySelector('img')).toBeNull()
   })
 
+  it('upgrades protocol-relative image URLs to https and watches image loads for WebView resizing', () => {
+    const allowed = render('<img src="//cdn.example.com/banner.png">', true)
+    const img = allowed.root.querySelector('img')
+    expect(img?.getAttribute('src')).toBe('https://cdn.example.com/banner.png')
+    expect(allowed.documentHtml).toContain('watchImages')
+    expect(allowed.documentHtml).toContain('ResizeObserver')
+
+    const blocked = render('<img src="//cdn.example.com/banner.png">', false)
+    expect(blocked.hadBlockedImages).toBe(true)
+    expect(blocked.root.querySelector('img')).toBeNull()
+  })
+
   it('blocks data:image/svg+xml images while keeping safe raster data URIs', () => {
     const html =
       '<img src="data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=">' +

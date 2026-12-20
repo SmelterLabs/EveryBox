@@ -576,9 +576,27 @@ describe('Companion Bridge: trusted picture senders', () => {
     await call(device, '/image-trust/add', { sender: 'partner.example' })
     expect(db.getSettings().privacy.trustedImageSenders).toEqual(['news@shop.example', 'partner.example'])
     expect((await call(device, '/image-trust/add', { sender: 'not an address' })).status).toBe(400)
-    expect((await call(device, '/image-trust/remove', { sender: 'news@shop.example' })).json.senders).toEqual(['partner.example'])
+    expect((await call(device, '/image-trust/remove', { sender: 'news@shop.example' })).json).toMatchObject({
+      senders: ['partner.example'],
+      blockRemoteImages: true
+    })
     expect(db.getSettings().privacy.trustedImageSenders).toEqual(['partner.example'])
     // Other privacy choices are left as they were
+    expect(db.getSettings().privacy.blockRemoteImages).toBe(true)
+  })
+
+  it('updates blockRemoteImages via /image-trust/policy and reflects it in /image-trust/list', async () => {
+    const device = await pair()
+    expect((await call(device, '/image-trust/policy', { blockRemoteImages: 'no' })).status).toBe(400)
+    const allowRes = await call(device, '/image-trust/policy', { blockRemoteImages: false })
+    expect(allowRes.status).toBe(200)
+    expect(allowRes.json).toMatchObject({ ok: true, blockRemoteImages: false })
+    expect(db.getSettings().privacy.blockRemoteImages).toBe(false)
+    expect((await call(device, '/image-trust/list')).json).toMatchObject({ blockRemoteImages: false })
+
+    const blockRes = await call(device, '/image-trust/policy', { blockRemoteImages: true })
+    expect(blockRes.status).toBe(200)
+    expect(blockRes.json).toMatchObject({ ok: true, blockRemoteImages: true })
     expect(db.getSettings().privacy.blockRemoteImages).toBe(true)
   })
 })

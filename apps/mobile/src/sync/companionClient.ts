@@ -1086,19 +1086,40 @@ export async function companionSnippets(
   return data.snippets
 }
 
+export interface CompanionImageSettings {
+  senders: string[]
+  blockRemoteImages?: boolean
+}
+
+/** Reads or updates the desktop's trusted image senders and remote-image blocking policy. */
+export async function companionImageSettings(
+  account: StoredAccount,
+  change?: { add: string } | { remove: string } | { blockRemoteImages: boolean }
+): Promise<CompanionImageSettings> {
+  const { baseUrl } = companionTarget(account)
+  const creds = await loadCredentials(account.id)
+  const data = !change
+    ? await callBridge(baseUrl, creds.key, creds.deviceId, '/image-trust/list', {})
+    : 'blockRemoteImages' in change
+      ? await callBridge(baseUrl, creds.key, creds.deviceId, '/image-trust/policy', {
+          blockRemoteImages: change.blockRemoteImages
+        })
+      : 'add' in change
+        ? await callBridge(baseUrl, creds.key, creds.deviceId, '/image-trust/add', { sender: change.add })
+        : await callBridge(baseUrl, creds.key, creds.deviceId, '/image-trust/remove', { sender: change.remove })
+  return {
+    senders: Array.isArray(data.senders) ? data.senders.filter((s): s is string => typeof s === 'string') : [],
+    blockRemoteImages: typeof data.blockRemoteImages === 'boolean' ? data.blockRemoteImages : undefined
+  }
+}
+
 /** The senders whose pictures the desktop loads without asking; a change answers with the new list. */
 export async function companionTrustedSenders(
   account: StoredAccount,
   change?: { add: string } | { remove: string }
 ): Promise<string[]> {
-  const { baseUrl } = companionTarget(account)
-  const creds = await loadCredentials(account.id)
-  const data = !change
-    ? await callBridge(baseUrl, creds.key, creds.deviceId, '/image-trust/list', {})
-    : 'add' in change
-      ? await callBridge(baseUrl, creds.key, creds.deviceId, '/image-trust/add', { sender: change.add })
-      : await callBridge(baseUrl, creds.key, creds.deviceId, '/image-trust/remove', { sender: change.remove })
-  return Array.isArray(data.senders) ? data.senders.filter((s): s is string => typeof s === 'string') : []
+  const res = await companionImageSettings(account, change)
+  return res.senders
 }
 
 /** Searches all the mail the desktop holds for this account, not only what this phone has synced. */
