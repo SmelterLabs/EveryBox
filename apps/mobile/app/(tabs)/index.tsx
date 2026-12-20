@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react'
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ActivityIndicator,
   Linking,
@@ -42,6 +42,10 @@ import { getThemeTokens, type InboxCategory } from '@everybox/shared'
 import { useMobileStore } from '../../src/store/useMobileStore'
 import type { MobileThreadItem } from '../../src/data/demoData'
 import { folderLeafName, threadIsInFolder, threadMatchesView } from '../../src/data/folderLogic'
+import {
+  pickNextTabletReaderThreadId,
+  resolveTabletReaderThreadId
+} from '../../src/data/readerSelection'
 import type { StoredDraft } from '../../src/db/mobileDatabase'
 import { FocusPillStrip } from '../../src/components/FocusPillStrip'
 import { FolderDrawer } from '../../src/components/FolderDrawer'
@@ -119,6 +123,10 @@ export default function UnifiedInboxScreen() {
   const [drawerOpen, setDrawerOpen] = useState(false)
   const [folderPaneHidden, setFolderPaneHidden] = useState(false)
   const [readerThreadId, setReaderThreadId] = useState<string | null>(null)
+  const [readerDismissed, setReaderDismissed] = useState(false)
+  const [readerOutsideScope, setReaderOutsideScope] = useState(false)
+  const prevVisibleIdsRef = useRef<string[]>([])
+  const prevScopeKeyRef = useRef<string | null>(null)
   const [moveThreadIds, setMoveThreadIds] = useState<string[] | null>(null)
   const [dismissedErrorKey, setDismissedErrorKey] = useState<string | null>(null)
   const theme = getThemeTokens(themeId)
@@ -152,15 +160,6 @@ export default function UnifiedInboxScreen() {
   useEffect(() => {
     if (hasPersistentFolderPane) setDrawerOpen(false)
   }, [hasPersistentFolderPane])
-
-  // A conversation that left the list (deleted, or moved to another account) leaves the reader pane too
-  const readerThreadExists = useMemo(
-    () => readerThreadId !== null && threads.some((t) => t.id === readerThreadId),
-    [threads, readerThreadId]
-  )
-  useEffect(() => {
-    if (readerThreadId !== null && !readerThreadExists) setReaderThreadId(null)
-  }, [readerThreadId, readerThreadExists])
 
   const toggleFolders = useCallback(() => {
     void Haptics.selectionAsync()
@@ -326,6 +325,77 @@ export default function UnifiedInboxScreen() {
     return rows
   }, [showDraftsView, visibleDrafts, visibleThreads, collapsedGroups])
 
+  const inScopeThreadIds = useMemo(() => {
+    let list = folderScopedThreads
+    if (showInboxCategories && category !== 'all') {
+      list = list.filter((t) => t.category === category)
+    }
+    return list.map((t) => t.id)
+  }, [folderScopedThreads, showInboxCategories, category])
+
+  const displayedThreadIds = useMemo(() => {
+    const ids: string[] = []
+    for (const row of listData) {
+      if (row.type === 'thread') ids.push(row.thread.id)
+    }
+    return ids.length > 0 ? ids : visibleThreads.map((t) => t.id)
+  }, [listData, visibleThreads])
+
+  const allThreadIds = useMemo(() => threads.map((t) => t.id), [threads])
+
+  const scopeKey = `${activeFolder}|${openFolder?.id ?? ''}|${focusAccountId}|${activeWorkspace?.id ?? ''}|${category}|${unreadOnly ? 1 : 0}`
+  const scopeChanged = prevScopeKeyRef.current !== null && prevScopeKeyRef.current !== scopeKey
+
+  const resolvedReaderThreadId = useMemo(
+    () =>
+      resolveTabletReaderThreadId({
+        hasReaderPane,
+        currentThreadId: readerThreadId,
+        visibleThreadIds: displayedThreadIds,
+        inScopeThreadIds,
+        allThreadIds,
+        prevVisibleThreadIds: prevVisibleIdsRef.current,
+        dismissed: readerDismissed,
+        scopeChanged,
+        allowOutOfScopeCurrent: readerOutsideScope
+      }),
+    [
+      hasReaderPane,
+      readerThreadId,
+      displayedThreadIds,
+      inScopeThreadIds,
+      allThreadIds,
+      readerDismissed,
+      scopeChanged,
+      readerOutsideScope
+    ]
+  )
+
+  const readerThreadExists = useMemo(
+    () => resolvedReaderThreadId !== null && threads.some((t) => t.id === resolvedReaderThreadId),
+    [threads, resolvedReaderThreadId]
+  )
+
+  useEffect(() => {
+    const didScopeChange = prevScopeKeyRef.current !== null && prevScopeKeyRef.current !== scopeKey
+    prevScopeKeyRef.current = scopeKey
+    prevVisibleIdsRef.current = displayedThreadIds
+    if (didScopeChange) {
+      if (readerDismissed) setReaderDismissed(false)
+      if (readerOutsideScope) setReaderOutsideScope(false)
+    }
+    if (resolvedReaderThreadId !== readerThreadId) {
+      setReaderThreadId(resolvedReaderThreadId)
+    }
+  }, [
+    scopeKey,
+    displayedThreadIds,
+    resolvedReaderThreadId,
+    readerThreadId,
+    readerDismissed,
+    readerOutsideScope
+  ])
+
   const selectedSet = useMemo(() => new Set(selectedThreadIds), [selectedThreadIds])
   const selectionMode = selectedThreadIds.length > 0
 
@@ -365,10 +435,15 @@ export default function UnifiedInboxScreen() {
       }
       if (!thread.isRead) markThreadRead(thread.id, true)
       // Beside the list on a tablet; its own screen on a phone
-      if (hasReaderPane) setReaderThreadId(thread.id)
-      else router.push({ pathname: '/thread/[id]', params: { id: thread.id } })
+      if (hasReaderPane) {
+        setReaderDismissed(false)
+        setReaderOutsideScope(!inScopeThreadIds.includes(thread.id))
+        setReaderThreadId(thread.id)
+      } else {
+        router.push({ pathname: '/thread/[id]', params: { id: thread.id } })
+      }
     },
-    [markThreadRead, router, toggleThreadSelection, hasReaderPane]
+    [markThreadRead, router, toggleThreadSelection, hasReaderPane, inScopeThreadIds]
   )
 
   const handleLongPressThread = useCallback(
@@ -479,7 +554,7 @@ export default function UnifiedInboxScreen() {
           rowStyle={rowStyle}
           showAccountTint={showAccountTint}
           isSelected={selectedSet.has(item.thread.id)}
-          isActive={hasReaderPane && item.thread.id === readerThreadId}
+          isActive={hasReaderPane && item.thread.id === resolvedReaderThreadId}
           rightSwipeLabel={isRestoreFolder ? 'Move to Inbox' : 'Archive'}
           rightSwipeIcon={isRestoreFolder ? 'inbox' : 'archive'}
           snoozeLabel={
@@ -514,7 +589,7 @@ export default function UnifiedInboxScreen() {
       router,
       deleteLocalDraft,
       hasReaderPane,
-      readerThreadId,
+      resolvedReaderThreadId,
       snoozed,
       reminderByThread,
       nowTick
@@ -993,7 +1068,7 @@ export default function UnifiedInboxScreen() {
         keyExtractor={(item) => item.id}
         getItemType={(item) => item.type}
         estimatedItemSize={86}
-        extraData={`${selectedThreadIds.join(',')}|${hasReaderPane ? readerThreadId : ''}|${workflowMarks}`}
+        extraData={`${selectedThreadIds.join(',')}|${hasReaderPane ? resolvedReaderThreadId : ''}|${workflowMarks}`}
         contentContainerStyle={{ paddingTop: 6, paddingBottom: 108 }}
         ListEmptyComponent={renderEmpty}
         refreshControl={
@@ -1035,11 +1110,21 @@ export default function UnifiedInboxScreen() {
       {/* Reader pane beside the list on tablet layouts */}
       {hasReaderPane && (
         <View style={[styles.readerPane, { borderLeftColor: theme.borderSubtle, backgroundColor: theme.bgMain }]}>
-          {readerThreadId && readerThreadExists ? (
+          {resolvedReaderThreadId && readerThreadExists ? (
             <ThreadReaderView
-              key={readerThreadId}
-              threadId={readerThreadId}
-              onClose={() => setReaderThreadId(null)}
+              key={resolvedReaderThreadId}
+              threadId={resolvedReaderThreadId}
+              autoMarkRead={!unreadOnly}
+              onClose={() => {
+                setReaderDismissed(true)
+                setReaderOutsideScope(false)
+                setReaderThreadId(null)
+              }}
+              onThreadRemoved={(removedId) => {
+                setReaderDismissed(false)
+                setReaderOutsideScope(false)
+                setReaderThreadId(pickNextTabletReaderThreadId(displayedThreadIds, [removedId]))
+              }}
             />
           ) : (
             <View style={styles.readerEmpty}>

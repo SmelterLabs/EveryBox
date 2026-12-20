@@ -138,6 +138,17 @@ export interface ThreadReaderViewProps {
    * clears the pane instead of going back a screen.
    */
   onClose?: () => void
+  /**
+   * Called when an action inside the embedded reader removes the thread from the current list
+   * (trash, permanent delete, archive, restore, snooze, or move), so the tablet pane can advance
+   * directly to the next email instead of closing to an empty pane.
+   */
+  onThreadRemoved?: (threadId: string) => void
+  /**
+   * Whether opening the conversation automatically marks it read. Defaults to true;
+   * set false in unread-only tablet views so auto-selecting the top email does not cascade-read the list.
+   */
+  autoMarkRead?: boolean
   /** True when opened from a list that spans folders (Search, Brief): the Inbox is then the reference folder. */
   spansFolders?: boolean
 }
@@ -146,13 +157,23 @@ export interface ThreadReaderViewProps {
  * The conversation reader. It is the whole `/thread/[id]` screen on a phone and the right-hand
  * pane of the two- and three-pane tablet layouts.
  */
-export function ThreadReaderView({ threadId: id, onClose, spansFolders = false }: ThreadReaderViewProps) {
+export function ThreadReaderView({
+  threadId: id,
+  onClose,
+  onThreadRemoved,
+  autoMarkRead = true,
+  spansFolders = false
+}: ThreadReaderViewProps) {
   const router = useRouter()
   const insets = useSafeAreaInsets()
   const embedded = Boolean(onClose)
   const close = (): void => {
     if (onClose) onClose()
     else router.back()
+  }
+  const closeAfterRemoval = (removedId: string): void => {
+    if (onThreadRemoved) onThreadRemoved(removedId)
+    else close()
   }
 
   const themeId = useMobileStore((s) => s.themeId)
@@ -223,14 +244,14 @@ export function ThreadReaderView({ threadId: id, onClose, spansFolders = false }
   // Auto-mark thread read once when opened (covers Brief, Search, and Push Notifications)
   const autoMarkedReadRef = useRef<string | null>(null)
   useEffect(() => {
-    if (!thread) return
+    if (!thread || !autoMarkRead) return
     if (autoMarkedReadRef.current !== thread.id) {
       autoMarkedReadRef.current = thread.id
       if (!thread.isRead) {
         markThreadRead(thread.id, true)
       }
     }
-  }, [thread?.id])
+  }, [thread?.id, autoMarkRead])
 
   useEffect(() => {
     if (!thread) return
@@ -457,7 +478,7 @@ export function ThreadReaderView({ threadId: id, onClose, spansFolders = false }
           onPress: () => {
             void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning)
             deleteThreadPermanently(thread.id)
-            close()
+            closeAfterRemoval(thread.id)
           }
         }
       ]
@@ -565,7 +586,7 @@ export function ThreadReaderView({ threadId: id, onClose, spansFolders = false }
               onPress={() => {
                 void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light)
                 unarchiveThread(thread.id)
-                close()
+                closeAfterRemoval(thread.id)
               }}
               accessibilityLabel="Move to Inbox"
               style={styles.iconBtn}
@@ -579,7 +600,7 @@ export function ThreadReaderView({ threadId: id, onClose, spansFolders = false }
               onPress={() => {
                 void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light)
                 archiveThread(thread.id)
-                close()
+                closeAfterRemoval(thread.id)
               }}
               accessibilityLabel="Archive thread"
               style={styles.iconBtn}
@@ -601,7 +622,7 @@ export function ThreadReaderView({ threadId: id, onClose, spansFolders = false }
               onPress={() => {
                 void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light)
                 trashThread(thread.id)
-                close()
+                closeAfterRemoval(thread.id)
               }}
               accessibilityLabel="Move to Trash"
               style={styles.iconBtn}
@@ -1185,7 +1206,7 @@ export function ThreadReaderView({ threadId: id, onClose, spansFolders = false }
         theme={theme}
         threadIds={[thread.id]}
         onClose={() => setSnoozeOpen(false)}
-        onSnoozed={() => close()}
+        onSnoozed={() => closeAfterRemoval(thread.id)}
       />
       <ReminderSheet
         visible={remindOpen}
@@ -1202,7 +1223,7 @@ export function ThreadReaderView({ threadId: id, onClose, spansFolders = false }
         visible={moveOpen}
         threadIds={[thread.id]}
         onClose={() => setMoveOpen(false)}
-        onMoved={() => close()}
+        onMoved={() => closeAfterRemoval(thread.id)}
       />
     </KeyboardAvoidingView>
   )
