@@ -1,36 +1,60 @@
 <div align="center">
   <img src="build/icon.png" alt="EveryBox Logo" width="96" height="96" />
   <h1>EveryBox</h1>
-  <p><strong>Every inbox and calendar in one calm Windows desktop app — with multi-account focus toggles, fast private AI, Habit Learning, and a built-in MCP server.</strong></p>
-  <p><em>Android companion app now in active build (<code>apps/mobile</code>) · iOS coming next.</em></p>
+  <p><strong>Every inbox and calendar in one calm place — with instant multi-account focus, &#36;0 extra-cost private AI, and encrypted Android phone &amp; tablet sync.</strong></p>
+  <p><em>Windows 10 / 11 Desktop (Shipped) · Android Phone &amp; Tablet Companion (<code>apps/mobile</code>) · macOS &amp; iOS Planned Next</em></p>
 
   <p>
-    <a href="https://github.com/SmelterLabs/EveryBox/releases/latest"><img src="https://img.shields.io/github/v/release/SmelterLabs/EveryBox?style=flat-square&color=2563EB&label=Windows%20Release" alt="Latest Release" /></a>
-    <img src="https://img.shields.io/badge/Android-In%20Active%20Build-059669?style=flat-square&logo=android&logoColor=white" alt="Android App" />
-    <img src="https://img.shields.io/badge/Stack-Electron%20%2B%20React%2019%20%2B%20TypeScript-3178C6?style=flat-square&logo=typescript&logoColor=white" alt="Tech Stack" />
-    <img src="https://img.shields.io/badge/Storage-Local%20SQLite%20%2B%20DPAPI-0F766E?style=flat-square" alt="Local-First" />
-    <img src="https://img.shields.io/badge/AI-Fast%20Sorter%20%2B%20Local%20%2F%20CLI%20%2F%20BYOK-6D28D9?style=flat-square" alt="Private AI" />
-    <img src="https://img.shields.io/badge/Agents-Built--in%20MCP%20Server-111827?style=flat-square" alt="MCP Server" />
+    <a href="https://github.com/SmelterLabs/EveryBox/releases/latest"><img src="https://img.shields.io/github/v/release/SmelterLabs/EveryBox?style=flat-square&color=2563EB&label=Windows%20Release" alt="Latest Windows Release" /></a>
+    <img src="https://img.shields.io/badge/Android-Phone%20%26%20Tablet%20Companion-059669?style=flat-square&logo=android&logoColor=white" alt="Android Phone & Tablet Companion" />
+    <img src="https://img.shields.io/badge/Storage-Local%20SQLite%20%2B%20DPAPI-0F766E?style=flat-square&logo=sqlite&logoColor=white" alt="Local-First SQLite + DPAPI" />
+    <img src="https://img.shields.io/badge/Private%20AI-%240%20Extra%20Cost-6D28D9?style=flat-square" alt="Private AI $0 Extra Cost" />
+    <img src="https://img.shields.io/badge/Agents-Built--in%20MCP%20Server-111827?style=flat-square" alt="Built-in MCP Server" />
     <a href="https://github.com/SmelterLabs/EveryBox/actions/workflows/ci.yml"><img src="https://github.com/SmelterLabs/EveryBox/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   </p>
 
+  <p>
+    <a href="https://github.com/SmelterLabs/EveryBox/releases/latest"><strong>Download for Windows</strong></a> ·
+    <a href="#why-you-need-everybox">Why EveryBox?</a> ·
+    <a href="#top-10-features-ranked-by-impact">Top 10 Features</a> ·
+    <a href="#inside-everybox">Screenshots</a> ·
+    <a href="#quick-start">Quick Start</a> ·
+    <a href="#connect-ai-agents-via-the-built-in-local-mcp-server">MCP Server</a>
+  </p>
+
   <br />
-  <img src="docs/screenshots/inbox.png" alt="EveryBox Unified Inbox & Today Brief" width="100%" />
+  <img src="docs/screenshots/inbox.png" alt="EveryBox Unified Inbox and Today Brief" width="100%" />
 </div>
 
 ---
 
-## Why EveryBox?
+## Why You Need EveryBox
 
-Most modern email apps force an ugly trade-off: **pay \$20–\$40/month** to hand your entire mailbox to a third-party AI cloud, **fight browser tabs** across 5 different accounts, or **put up with sluggish web-wrapped clients** like New Outlook.
+Your email and calendar shouldn't feel like a second job — and you shouldn't have to pick between three bad options:
 
-**EveryBox takes a different path:**
+1. **Drowning in browser tabs** across 4–6 Gmail, work, and custom-domain IMAP accounts while double-booking meetings across disconnected calendars.
+2. **Paying a \$20–\$40/month "AI email tax"** just to route your private correspondence through a third-party cloud relay.
+3. **Fighting sluggish web-wrapped clients** like New Outlook that strip away local speed, Classic Outlook workflows, and legacy IMAP calendars.
 
-- **One Calm Workspace for Every Hat You Wear** — Combine multiple Gmail, IMAP/SMTP, and Classic Outlook accounts alongside a unified calendar, then filter *both* mail and calendar together with 1-click account toggles and `Ctrl+1..9` Workspaces.
-- **Two-Speed Private AI Without a Monthly AI Tax** — Pair a blazing-fast **Fast Sorter (Decision AI)** tier for instant classification, priority pills, and implicit calendar event detection with your heavier drafting model — powered by local **Ollama / LM Studio / OpenAI-compatible servers**, your existing **Claude CLI / Codex CLI / Antigravity CLI subscriptions**, or your own API keys (Anthropic, Gemini, OpenAI, Grok). Zero third-party cloud mail proxy sits between you and your inbox.
-- **Learns How You Work (Habit Learning + Voice Personas)** — EveryBox quietly observes your real inbox patterns locally and proposes 1-click Autopilot automations (with a **Human Safety Lock** so it never auto-archives people you reply to), while **Voice Personas** (`Personal`, `Business`, `Customer`, `Colleague`, `Executive`, `Custom`) learn your exact tone, greeting, and sign-off from your sent mail.
-- **Built for Windows & Classic Outlook Refugees** — Local-first SQLite + FTS5 speed, Windows DPAPI credential encryption, a familiar **Classic Outlook UI mode**, live Classic Outlook COM/MAPI bridge, built-in local calendars for IMAP accounts, and **1-click Classic Outlook calendar import**.
-- **Agent-Ready by Design (Local MCP Server)** — Give Claude Desktop, Cursor, or your own local AI agents safe, read-only access to your unified inbox and calendar via EveryBox's built-in **Model Context Protocol (MCP)** server — with `<email_content>` prompt-injection wrapping and per-account, per-folder, and per-sender privacy controls.
+**EveryBox ends the trade-off.** It puts every inbox and every calendar into **one fast, local-first workspace** — with instant multi-account focus toggles, private AI that costs **\$0 extra**, encrypted desktop-to-Android phone and tablet sync, and a built-in read-only MCP server for your AI agents.
+
+### What Changes the Day You Switch
+- **Calm clarity in seconds:** Open EveryBox and immediately see what actually needs you — *Unread from People*, *Waiting on You*, today's deduplicated combined schedule with 1-click **Join** buttons, and 1-click **2FA sign-in code copy pills**.
+- **One click to switch hats:** Running personal mail, a company inbox, and client accounts? Hit `Ctrl+1..9` or click an account toggle and watch **both your inbox and your combined calendar** filter together instantly.
+- **Private AI with zero monthly upcharge and zero cloud middleman:** Run 100% locally on **Ollama / LM Studio**, bridge your existing **Claude / Codex / Antigravity CLI** subscriptions, or bring your own API keys. EveryBox connects straight from your device to your mail providers — and stays 100% functional even with AI turned completely off.
+- **Built like real desktop software:** ~1-second cold startup, local SQLite + FTS5 full-text search, IMAP IDLE push arrival, a persistent mutation outbox so actions survive restarts, and your choice of **EveryBox**, **Classic Outlook**, or **Gmail** desktop layouts across 5 calibrated themes.
+
+### EveryBox vs. The Usual Trade-Offs
+
+| What Matters Daily | EveryBox | Browser Webmail Tabs | Web-Wrapped New Outlook | Paid Cloud-AI Mail Apps |
+| :--- | :---: | :---: | :---: | :---: |
+| **Coupled Mail + Calendar focus toggles (`Ctrl+1..9`)** | Yes | No | No | Rare / limited |
+| **\$0 extra-cost private AI (Local LLM / CLI / BYOK)** | Yes | No | Paid Copilot add-on | \$20–\$40/mo cloud fee |
+| **No third-party cloud mail proxy** | Local SQLite on disk | Provider-siloed | Microsoft cloud sync | Cloud-relayed |
+| **Classic Outlook UI mode + 1-click COM calendar import** | Yes | No | Being phased out | No |
+| **Built-in local calendar for IMAP accounts** | Yes | No | Limited | No |
+| **Encrypted Desktop ↔ Android Phone & Tablet sync** | XChaCha20-Poly1305 LAN/VPN | Separate web apps | Cloud-only | Cloud-only |
+| **Built-in read-only local MCP server for AI agents** | Yes (with prompt-injection guard) | No | No | No |
 
 ---
 
@@ -40,92 +64,85 @@ Most modern email apps force an ugly trade-off: **pay \$20–\$40/month** to han
   <tr>
     <td width="50%" valign="top">
       <strong>Autopilot Rules, Habit Learning &amp; Voice Personas</strong><br />
-      Plain-English AI rules, background VIP pre-drafts, 2FA auto-clean, Habit Learning rule suggestions, and learned writing voices for Personal, Customer, Colleague, and Executive email.<br /><br />
+      Plain-English AI rules with Match Preview and undo logs, background pre-drafts, 2FA auto-clean, local Habit Learning suggestions, and distinct learned writing voices for Personal, Customer, Colleague, and Executive mail.<br /><br />
       <img src="docs/screenshots/autopilot.png" alt="EveryBox Autopilot and Voice Personas" width="100%" />
     </td>
     <td width="50%" valign="top">
-      <strong>Combined Multi-Account Calendar</strong><br />
-      Day / Week / Month views obeying your sidebar account focus toggles, with two-way Google Calendar, CalDAV/ICS, implicit email event detection, and 1-click Outlook import.<br /><br />
+      <strong>Combined Multi-Account Calendar &amp; Real RSVPs</strong><br />
+      Day / Week / Month views obeying your account focus toggles, cross-account duplicate merging, real Accept / Maybe / Decline RSVPs, Propose New Time, Forward Invite, conflict warnings, implicit email event detection, and 1-click Outlook import.<br /><br />
       <img src="docs/screenshots/calendar.png" alt="EveryBox Combined Calendar" width="100%" />
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <strong>Classic Outlook UI Mode (1-Click Switch)</strong><br />
-      Prefer Classic Outlook's familiar ribbon, favorites, Focused/Other split, and reading pane? Switch UI themes anytime — with AI Summary and AI Assistant built right in.<br /><br />
-      <img src="docs/screenshots/outlook-classic.png" alt="EveryBox Classic Outlook UI Theme" width="100%" />
+      <strong>Classic Outlook &amp; Gmail Shells (1-Click Switch)</strong><br />
+      Prefer Classic Outlook's familiar ribbon, Favorites, Focused/Other split, and reading pane — or a clean Gmail layout? Switch UI shells anytime across 5 WCAG-calibrated themes, with private AI built right in.<br /><br />
+      <img src="docs/screenshots/outlook-classic.png" alt="EveryBox Classic Outlook UI Shell" width="100%" />
     </td>
     <td width="50%" valign="top">
-      <strong>EveryBox for Android (<code>apps/mobile</code>)</strong><br />
-      Native Expo/React Native Android companion sharing <code>@everybox/shared</code> logic — coupled Mail + Calendar focus pills, swipe-safe triage with Undo Fuse, and Voice-Matched AI drafts.<br /><br />
-      <img src="docs/screenshots/mobile-android.png" alt="EveryBox Android Mobile Preview" width="100%" />
+      <strong>Android Phone &amp; Tablet Companion (<code>apps/mobile</code>)</strong><br />
+      One adaptive Android build for phones and tablets (1-, 2-, and 3-pane layouts) with encrypted QR-paired Companion Bridge sync, folders, calendar views, meeting invites, attachments, Workspaces, Triage, Inbox Assistant, and Autopilot.<br /><br />
+      <img src="docs/screenshots/mobile-android.png" alt="EveryBox Android Mobile Companion" width="100%" />
     </td>
   </tr>
 </table>
 
 ---
 
-## Ways You Can Use EveryBox
+## Top 10 Features (Ranked by Impact)
 
-| Persona / Workflow | How EveryBox Makes It Effortless |
-| :--- | :--- |
-| **Multi-Entity Founder / Fractional Exec** | Create Workspaces (`Ctrl+1` Personal, `Ctrl+2` Company A, `Ctrl+3` Client B). Toggle one account or any subset and watch both your inbox and combined calendar filter instantly. Switch **Voice Personas** per account so replies always match the right role. |
-| **Classic Outlook Escape Hatch** | Switch the UI theme to **Classic Outlook**, bridge live Classic Outlook Desktop stores or import local *"Calendar (This computer only)"* folders in one click via Windows COM/MAPI, and keep legacy IMAP accounts (Network Solutions, GoDaddy, Fastmail, cPanel) fast and offline-ready. |
-| **5-Minute Morning Triage** | Let the **Fast Sorter (Decision AI)** tag incoming mail with priority pills and pre-draft only threads that actually need a human reply. Open the **Today Brief**, hit `T` for AI-assisted keyboard triage (`E`/`H`/`R`/`J`), and add implicit meeting dates straight to your calendar in 1 click. |
-| **Local-AI & Subscription Purist** | Point EveryBox at your local Ollama / LM Studio model (with automatic GPU detection) or connect your existing **Claude / Codex / Antigravity CLI subscription** for \$0 extra API cost. Tracking pixels and remote images are blocked by default, suspicious senders get scam warnings, and expired 2FA codes auto-clean themselves. |
-| **AI Agent & MCP Power User** | Connect Claude Desktop, Cursor, or custom local agents to EveryBox's local MCP server (`npm run mcp`). Ask *"What am I waiting on from vendors this week?"* or *"Prep me for tomorrow's meetings"* across all accounts without handing raw Gmail OAuth tokens to every agent. |
-| **Self-Optimizing Inbox (Habit Learning)** | Just use your inbox normally — when EveryBox notices you consistently archive, move, or triage a sender or category the same way, it proposes a 1-click Autopilot rule (and permanently mutes any suggestion you dismiss). |
+Ordered from EveryBox's most transformative everyday advantages to the craft details that make you never want to go back.
+
+### 1. Unified Multi-Account Focus & Workspaces (`Ctrl+1..9`)
+Combine multiple **Gmail**, **IMAP/SMTP**, and **Classic Outlook** accounts in one calm inbox, then slice down to All Accounts, a single inbox, or any saved **Workspace** (`Personal`, `Company A`, `Client B`) in one click or keystroke. Focus toggles filter **Mail, Search, Today Brief, and Combined Calendar together**, while per-account colors, icons, and row tints (`gradient`, `bar`, `dot`) make it effortless to know which identity you're acting from.
+
+### 2. Private, \$0 Extra-Cost Two-Speed AI & Learned Voice Personas
+EveryBox pairs a blazing-fast **Fast Sorter (Decision AI)** tier for post-ingest classification, priority pills, and implicit event extraction with a heavier **Writer & Assistant** tier for live-streamed drafting, vision/image-aware summaries, and multi-turn **Inbox Assistant** chat — all powered by **Ollama / LM Studio / local OpenAI-compatible servers**, your existing **Claude / Codex / Antigravity CLI** subscriptions (sandboxed with tools disabled), or your own API keys (Anthropic, Gemini, OpenAI, Grok). Scan your sent mail locally to build distinct **Voice Personas** (`Personal`, `Business`, `Customer`, `Colleague`, `Executive`, `Custom`) with 1-click sample previews so replies actually sound like you.
+
+### 3. Combined Multi-Account Calendar & Full Meeting Invite Lifecycle
+See **Google Calendar**, **CalDAV**, read-only **ICS feeds**, built-in **local SQLite calendars for IMAP accounts**, and **1-click Classic Outlook COM/MAPI imports** on one unified Day / Week / Month grid with optional cross-account duplicate merging (`Merged` vs. `Raw`). Answer meeting invites directly inside any thread with **real Accept / Maybe / Decline RSVPs across all accounts (including Classic Outlook)**, inline cross-account conflict warnings, **Propose New Time**, **Forward Invite**, cancelled-meeting removal, AI-detected implicit calendar events from plain emails, and text-selection-to-event date parsing.
+
+### 4. Encrypted Android Phone & Tablet Companion (Desktop Parity, No Cloud Relay)
+Bring your desktop workspace to Android without surrendering your mail to a third-party sync cloud. Pair phones and tablets via a single-use QR code over EveryBox's **XChaCha20-Poly1305 encrypted LAN/VPN Companion Bridge** — or sync accounts directly on-device with an encrypted **SQLCipher** store, IMAP IDLE, WorkManager, and opt-in Instant Mail notifications. One adaptive Android build scales seamlessly across phones and tablets (1-, 2-, and 3-pane layouts with a draggable splitter) and brings custom folders & cross-account moves, Agenda / 3-Day / Week / Month calendars, meeting invites & RSVPs, chunked attachments, Send Later, Snippets, Snooze, follow-up reminders, Workspaces, Triage, Subscriptions, Inbox Assistant, and Autopilot rules right to your pocket.
+
+### 5. Plain-English Autopilot Rules & Local Habit Learning
+Stop filing the same receipts, notifications, and newsletters by hand. Describe automations in plain English, test them safely with **Review & Preview Matches** before turning them on, and roll back any compound rule run from the undo log. EveryBox's local **Habit Learning** engine quietly spots your repetitive archiving and filing patterns and proposes 1-click Autopilot rules — protected by a **Human Safety Lock** so it never auto-archives real people you reply to, VIPs, or security/action threads. Smart 6-point gating also pre-drafts replies only when an email truly expects a human response.
+
+### 6. Classic Outlook Escape Hatch & Three Native Desktop Shells
+Switch between **EveryBox**, **Classic Outlook** (ribbon, Favorites, Focused/Other split), and **Gmail** desktop shells in one click — paired with 5 WCAG-calibrated themes (`Light`, `Paper`, `Dark`, `Black (OLED)`, `Graphite`) and matched Windows titlebar chrome. Bridge live **Classic Outlook Desktop** stores via Windows COM/MAPI, import local *"Calendar (This computer only)"* folders without duplicates, and keep legacy IMAP hosts (Network Solutions, GoDaddy, Fastmail, cPanel) fast and offline-ready.
+
+### 7. Built-In Read-Only Local MCP Server (Agent-Ready Firewall)
+Give **Claude Desktop**, **Cursor**, or your own local AI agents structured, read-only access to your unified inbox and calendar over stdio JSON-RPC 2.0 — without scattering raw Gmail or IMAP credentials across every agent tool. Enforces per-account, per-folder, and per-sender (`from`/`to`/`cc`/`bcc`, `@domain`, `domain`, and subdomain) privacy filters, asks for native main-process confirmation before widening visibility, and wraps every email snippet and body in `<email_content>` tags to defend against indirect prompt injection.
+
+### 8. Local-First Speed, Offline Durability & Instant Mail Arrival
+Engineered to feel instantaneous even on large, multi-year mailboxes: ~1-second cold startup, local SQLite + FTS5 full-text and natural-language search (`"pdf from maya last week"`), overflow-free message table layout (bodies stored last so folder listing never churns disk), zero-dependency virtualized `ThreadList`, granular UI topic updates, and isolated per-pane React error boundaries (`Reload pane` recovery). **IMAP IDLE push** and configurable Gmail polling bring new mail in fast, while a persistent SQLite **remote mutation outbox**, IMAP `UIDVALIDITY` reconciliation, Windows sleep/wake recovery, and 1-click **Reconnect / Retry** sync health keep every action reliable.
+
+### 9. Commercial-Grade Privacy & Anti-Phishing Protection
+All synced mail, calendar events, Habit Learning profiles, and search indexes stay on your machine (`%APPDATA%\everybox\`), with credentials encrypted via Windows **DPAPI** (`Electron safeStorage`) and Android Keystore / SQLCipher on mobile. Ships with Shadow-DOM sanitized HTML email rendering, tracking-pixel stripping, default remote-image blocking with a revocable **Trusted Image Senders** list, `Opens <host>` link tooltips with `userinfo@host` anti-phishing blocking, scam and lookalike sender warnings, Mark-of-the-Web protected attachment opening, and native confirmation gates before destructive actions or switching to cloud/CLI AI.
+
+### 10. High-Velocity Daily Triage & Everyday Craft
+Turn a 45-minute morning inbox slog into 5 calm minutes: **Today Brief**, full-window keyboard **Triage** (`E` Archive · `H` Snooze · `R` Reply · `J` Next), People vs. Updates split, **1-click 2FA code copy pills** with auto-clean, conditional **"Only If No Reply"** follow-up reminders, **Snooze**, **Undo Send**, **Send Later**, reusable **Snippets** (`Alt+Ctrl+S`), a Gmail-style **minimize-to-bottom Composer dock** with SQLite autosave and synced-draft editing/sending across desktop and mobile, pop-out thread windows, multi-select (`Ctrl/Cmd+Click`, `Shift+Click`, `Shift+Arrow`), per-message folder tags in multi-folder conversations, draggable pane splitters, 1-click Subscriptions Unsubscribe, customizable shortcuts, and a built-in **Stable / Main in-app updater**.
 
 ---
 
-## Feature Highlights
+## Built for How You Actually Work
 
-### Multi-Account Mail & Focus
-- **Multi-Gmail + IMAP/SMTP + Classic Outlook COM:** Native Gmail OAuth2 API sync, universal IMAP/SMTP (`imapflow` + `nodemailer`) with built-in provider presets, and live Windows Classic Outlook COM/MAPI bridging.
-- **Workspaces & Focus Toggles:** View all accounts, solo one account, or select any custom subset (`Ctrl+1..9`).
-- **People vs. Updates Split:** Separates real human conversations from newsletters, receipts, and automated noise.
-- **Themes & UI Layouts:** 5 color themes (`Light`, `Paper`, `Dark`, `Black`, `Graphite`) plus `EveryBox`, `Classic Outlook`, and `Gmail` UI shells.
-
-### Combined Calendar
-- **Unified Multi-Account Grid:** Day / Week / Month views obeying your active account focus toggles.
-- **Implicit Calendar Event Detection:** Automatically spots dates and times mentioned in regular emails (even without an `.ics` attachment) and surfaces a 1-click **"Add to Calendar"** banner right inside the thread reader.
-- **Two-Way Google Calendar + CalDAV + ICS Feeds:** Full Google Calendar sync, optional CalDAV/ICS subscriptions, inline `.ics` email invite RSVPs, and meeting-link extraction (`Join` buttons right in your Today Brief).
-- **Local SQLite Calendars + Outlook Import:** Every IMAP account gets a built-in local calendar out of the box, with deduplicated **1-click Classic Outlook COM/MAPI import** and standard `.ics` import/export.
-
-### Private AI, Fast Sorter, Habit Learning & Voice Personas
-- **Two-Speed AI Architecture (Fast Sorter + Writer):** Configure a lightweight, fast **Decision AI** tier with a provider priority queue for instant post-ingest sorting, priority badges, and triage — while reserving heavier models for voice-matched drafting and deep synthesis.
-- **Flexible AI Backends (\$0 Extra Cost):** Run 100% locally via **Ollama**, **LM Studio**, or any local OpenAI-compatible server; bridge your existing **Claude CLI**, **Codex CLI**, or **Antigravity CLI** subscriptions; or bring your own API keys (Anthropic, Gemini, OpenAI, Grok).
-- **Habit Learning Engine:** Locally learns your repetitive inbox habits (archiving, moving, starring, drafting) and suggests 1-click Autopilot rules — protected by a **Human Safety Lock** (never touches people you reply to, VIPs, or security/action threads) and permanent one-click dismissal.
-- **Smart 6-Point Auto-Draft Gating:** Automatically pre-drafts replies only when an email actually warrants a human response — skipping newsletters, automated alerts, and FYIs.
-- **Voice Personas (Per Scenario & Account):** Scan your own sent emails to learn distinct writing styles — **Personal**, **Business (General)**, **Customer**, **Colleague**, **Executive**, or **Custom** — complete with your greeting, sign-off, and tone, plus optional recipient/domain filtering.
-- **Vision / Image-Aware AI:** Reads embedded images and screenshots inside email threads when summarizing or drafting replies.
-- **Natural-Language Search & Summaries:** Query locally with plain English (`"pdf from maya last week"`), get instant thread gists + action items + key dates, and chat with your inbox in **AI Assistant**.
-
-### Android Mobile Companion (`apps/mobile` + `@everybox/shared`)
-- **Shared Core Architecture:** Monorepo workspace (`packages/shared`) shares types, themes, mail presets, classifier, and search parsing cleanly between Windows Desktop and Mobile.
-- **Built for Speed on the Go:** Unified Inbox, coupled Focus Pill Strip, Swipeable Thread Rows with Undo Fuse, Thread Reader, Combined Calendar, Today Brief, Search, Compose, native Kotlin mail bridge, and all 5 canonical themes.
-
-### Little Details That Make a Big Difference
-- **Pop-Out Thread Windows:** Pop any email thread out into its own independent window to reference side-by-side while composing or working.
-- **Conditional "Only If No Reply" Reminders:** Set follow-up reminders on any thread that automatically cancel themselves if the recipient replies before your deadline.
-- **1-Click 2FA Code Copy Pills + Auto-Clean:** Surface sign-in codes right in the thread list and Today Brief, copy in one click, and auto-archive expired codes after a configurable window.
-- **Visual Account Identity:** Customize each account with its own color, icon (briefcase, home, rocket, shield, etc.), row style (`gradient`, `bar`, `dot`), and custom sidebar order.
-- **Per-Pane Zoom & Reader Width:** Independently zoom panes and toggle Narrow / Comfortable / Wide reading widths for ultrawide monitors.
-- **Customizable Keyboard Shortcuts:** Rebind shortcuts to match your Gmail or Outlook muscle memory, with an in-app cheat sheet.
-- **Built-in Update Checker & Everyday Polish:** In-app release update notifications, Waiting On You / Waiting On Others tracking, Snooze, Send Later, Undo Send, Snippets (`Alt+Ctrl+S`), Markdown composer, auto-linkified plain-text URLs, multilingual AI responses, and 1-click Subscriptions Unsubscribe.
-
-### Privacy & Security First
-- **100% Local Database:** All synced mail, calendar events, Habit Learning profiles, and FTS5 search indexes stay on your machine (`%APPDATA%\everybox\`).
-- **Encrypted Credentials:** Passwords and OAuth tokens are encrypted at rest with Windows **DPAPI** (`Electron safeStorage`).
-- **Inbox Hygiene:** Tracking-pixel stripping, remote-image blocking with trusted-sender allowlists, and scam warnings.
+| Persona / Workflow | How EveryBox Makes It Effortless |
+| :--- | :--- |
+| **Multi-Entity Founder / Fractional Exec** | Create Workspaces (`Ctrl+1` Personal, `Ctrl+2` Company A, `Ctrl+3` Client B). Toggle one account or any subset and watch both your inbox and combined calendar filter instantly. Match **Voice Personas** to each role so replies always strike the right tone. |
+| **Classic Outlook Escape Hatch** | Switch the UI shell to **Classic Outlook**, bridge live Classic Outlook Desktop stores or import local *"Calendar (This computer only)"* folders in 1 click via Windows COM/MAPI, and keep IMAP accounts fast and offline-ready. |
+| **5-Minute Morning Triage** | Let the **Fast Sorter** tag priority threads and pre-draft replies that need a human response. Scan **Today Brief**, copy 2FA codes in one click, hit `T` for keyboard triage, and add implicit meeting dates to your calendar with a single click. |
+| **Local-AI & Privacy Purist** | Point EveryBox at local Ollama / LM Studio or connect your existing **Claude / Codex / Antigravity CLI** subscription for \$0 extra API cost. Remote images and trackers stay blocked by default, deceptive `userinfo@host` links are blocked, and expired 2FA codes auto-clean. |
+| **AI Agent & MCP Power User** | Connect Claude Desktop, Cursor, or custom local agents to EveryBox's local MCP server (`npm run mcp`). Ask *"What am I waiting on from vendors this week?"* or *"Prep me for tomorrow's meetings"* across all accounts without exposing raw OAuth tokens. |
+| **Desk-to-Pocket Android Workflow** | Pair your Android phone or tablet by scanning one QR code in **Settings › Phone Sync**. Triage on the train, RSVP to meetings with live cross-account conflict warnings, search your entire desktop archive, or ask your desktop's private AI from your phone. |
 
 ---
 
 ## Quick Start
 
-> **Download the latest Windows build** directly from **[GitHub Releases](https://github.com/SmelterLabs/EveryBox/releases/latest)** — or run from source below.
+> **Download the latest Windows build** directly from **[GitHub Releases](https://github.com/SmelterLabs/EveryBox/releases/latest)** (NSIS installer & portable `.exe`) — or run from source below.
 >
-> **Try it immediately with Demo Data:** On first launch (before you connect any real accounts), EveryBox automatically seeds realistic demo accounts, threads, and calendar events so you can explore the UI, Workspaces, Triage, Calendar, Voice Personas, and AI workflows right away. Demo data clears automatically as soon as you connect your first real account.
+> **Explore immediately with Demo Mode:** On first launch (before connecting any real accounts), EveryBox seeds realistic sample Gmail & IMAP accounts, threads, and calendar events so you can test Workspaces, Combined Calendar, Classic Outlook mode, Triage, Voice Personas, and AI workflows with zero risk. Demo data clears automatically as soon as you connect your first real account.
 
 ### Prerequisites (From Source)
 - **Windows 10 / 11**
@@ -143,17 +160,18 @@ npm run dev
 ### Build & Package for Windows
 ```powershell
 npm run typecheck  # TypeScript check (main + renderer)
+npm test           # Vitest suite
 npm run build      # Production build -> out/
 npm run package    # Windows NSIS installer & portable .exe -> dist/
 ```
 
-Or double-click `launch-everybox.bat` after building to launch the production Electron app directly.
+Or double-click `launch-everybox.bat` after building to launch the production Electron app directly. For the Android phone & tablet companion in `apps/mobile`, run `npm run mobile:typecheck` or `npm run mobile:android`.
 
 ---
 
-## Connect AI Agents via Built-in MCP Server
+## Connect AI Agents via the Built-In Local MCP Server
 
-EveryBox ships with a **read-only local MCP server** (`everybox-windows`) over stdio JSON-RPC 2.0. Enable it in **Settings › MCP**, choose which accounts, folders, or senders to hide, and point your MCP client (Claude Desktop, Cursor, etc.) at the built server:
+EveryBox ships with a **read-only local MCP server** (`everybox-windows`) over stdio JSON-RPC 2.0. Enable it in **Settings › MCP**, configure per-account, per-folder, and per-sender/domain privacy filters, and point your MCP client (Claude Desktop, Cursor, etc.) at the built server:
 
 ```json
 {
@@ -166,7 +184,7 @@ EveryBox ships with a **read-only local MCP server** (`everybox-windows`) over s
 }
 ```
 
-**Exposed read-only tools:** `get_context`, `search_mail`, `overview`, `read_thread`, `list_waiting`, and `upcoming_calendar` — with every email snippet and body wrapped in `<email_content>` tags to defend against indirect prompt injection.
+**Exposed read-only tools:** `get_context`, `search_mail`, `overview`, `read_thread`, `list_waiting`, and `upcoming_calendar` — with every email snippet and body wrapped in `<email_content>` tags to defend against indirect prompt injection, plus native confirmation before widening agent visibility.
 
 ---
 
@@ -175,26 +193,33 @@ EveryBox ships with a **read-only local MCP server** (`everybox-windows`) over s
 | Shortcut | Action |
 | :--- | :--- |
 | `Ctrl+K` | Open Command Palette |
-| `Ctrl+1..9` | Switch saved Workspaces |
+| `Ctrl+1..9` | Switch saved Workspaces (coupled Mail + Calendar focus) |
 | `T` | Start full-window Triage (`E` Archive · `H` Snooze · `R` Reply · `J` Next · `Esc` Exit) |
+| `J` / `K` | Navigate threads up / down |
+| `Ctrl+Click` / `Shift+Click` | Multi-select or range-select threads (plus `Shift+Arrow`) |
 | `Alt+Ctrl+S` | Insert Snippet while composing |
+| `Shift+Delete` | Permanently delete selected thread(s) |
+
+*(Every shortcut is customizable in **Settings › Shortcuts** to match your Gmail or Outlook muscle memory.)*
 
 ---
 
 ## Roadmap
 
-- **Android Companion Full Native Sync & Companion AI** (finishing live IMAP/Gmail sync and Desktop-to-Mobile companion pairing in `apps/mobile`)
-- **iOS Companion App** (built on the same `@everybox/shared` core)
-- **Microsoft 365 / Outlook.com OAuth2** (native Mail + Calendar sync alongside Classic Outlook COM import)
-- **Standalone Calendars** (Apple iCloud, Fastmail, Yahoo, Zoho, and decoupled CalDAV/ICS feeds)
-- **Signed Public Windows Releases & Verified Google Cloud OAuth Client**
+- **Android Companion Play Store Release & Direct-Account Polish** — expanding direct on-device attachment and calendar support alongside the full desktop-parity Companion Bridge (`apps/mobile`)
+- **macOS Desktop & iOS Companion Apps** — built on the same `@everybox/shared` core with native platform ergonomics
+- **Microsoft 365 / Outlook.com Native OAuth2** — Graph Mail + Calendar sync alongside Windows Classic Outlook COM/MAPI
+- **Standalone Calendar Providers** — Apple iCloud, Fastmail, Yahoo, Zoho, and decoupled CalDAV/ICS feeds
+- **Code-Signed Public Releases & Verified OAuth Clients**
 
 ---
 
 ## Documentation
 
-- [User Guide](USER-GUIDE.md) — Connecting accounts, Classic Outlook import, Workspaces, shortcuts, and AI setup
-- [Technical Guide](TECHNICAL-GUIDE.md) — Architecture, SQLite/FTS5 storage, DPAPI security, IPC, and build commands
-- [Product Spec](PRODUCT.md) — Product vision, user workflows, and feature specifications
-- [Design System](DESIGN.md) — Visual language, themes, typography, and layout details
+- [User Guide](USER-GUIDE.md) — Connecting accounts, Classic Outlook import, Workspaces, Phone Sync, shortcuts, and AI setup
+- [Feature Map](FEATURE-MAP.md) — Complete capability index grouped by workflow with source and test links
+- [Changelog](CHANGELOG.md) — Release history and latest additions
+- [Technical Guide](TECHNICAL-GUIDE.md) — Architecture, SQLite/FTS5 storage, DPAPI & security boundaries, IPC, and build commands
+- [Product Spec](PRODUCT.md) — Product vision, positioning, principles, and constraints
+- [Design System](DESIGN.md) — Visual language, 5 themes, typography, and layout details
 - [Android Architecture Plan](docs/mobile/ARCHITECTURE-PLAN.md) & [Android Design Spec](docs/mobile/ANDROID-DESIGN-SPEC.md)
