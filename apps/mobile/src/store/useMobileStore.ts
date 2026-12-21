@@ -20,7 +20,7 @@ import {
   type MobileThreadItem
 } from '../data/demoData'
 import { inviteWindow, type InviteResponse } from '../data/calendarLogic'
-import type { OutgoingAttachment } from '../data/composeLogic'
+import type { OutgoingAttachment, SourceDraftRef } from '../data/composeLogic'
 import { discardPickedFiles } from '../data/attachmentFiles'
 import {
   accountHasCustomFolders,
@@ -193,6 +193,8 @@ export interface SendComposedEmailInput {
   draftId?: string
   /** Files picked in the composer; removed from the device once the message has gone */
   attachments?: OutgoingAttachment[]
+  /** Synced server draft being sent (removed from Drafts after send; optionally preserves HTML/attachments) */
+  sourceDraft?: SourceDraftRef
 }
 
 function parseRecipientList(input?: string | string[]): string[] | undefined {
@@ -2365,7 +2367,8 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
     bcc,
     sendAfter,
     draftId,
-    attachments
+    attachments,
+    sourceDraft
   }) => {
     const label = scheduledLabel
       ? `Scheduled for ${scheduledLabel}`
@@ -2382,6 +2385,22 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
     const heldByDesktop = isScheduled && get().accounts.find((a) => a.id === accountId)?.provider === 'companion'
     const files = attachments ?? []
 
+    // Optimistically remove a standalone synced draft from Drafts while sending, restoring it on Undo
+    const draftThreadSnapshot = sourceDraft
+      ? get().threads.find((t) => t.id === sourceDraft.threadId)
+      : undefined
+    const removedDraftThread =
+      draftThreadSnapshot && draftThreadSnapshot.folderRole === 'drafts' && draftThreadSnapshot.messageCount <= 1
+        ? draftThreadSnapshot
+        : undefined
+    if (removedDraftThread) {
+      set((state) => ({
+        threads: state.threads.filter((t) => t.id !== removedDraftThread.id),
+        selectedThreadIds: state.selectedThreadIds.filter((id) => id !== removedDraftThread.id)
+      }))
+      refreshCounts()
+    }
+
     scheduleBackgroundFlush(sendKey, 4500, () => {
       if (draftId) {
         get().deleteLocalDraft(draftId)
@@ -2393,6 +2412,7 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
       enqueueSendEmail({
         ...(files.length > 0 ? { attachments: files } : {}),
         ...(heldByDesktop ? { scheduleAt: sendAfter } : {}),
+        ...(sourceDraft ? { sourceDraft } : {}),
         accountId,
         to: recipients,
         cc: parseRecipientList(cc),
@@ -2414,6 +2434,14 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
       () => {
         cancelBackgroundFlush(sendKey)
         discardPickedFiles(files)
+        if (removedDraftThread) {
+          set((state) => ({
+            threads: state.threads.some((t) => t.id === removedDraftThread.id)
+              ? state.threads
+              : [removedDraftThread, ...state.threads]
+          }))
+          refreshCounts()
+        }
       },
       4500
     )

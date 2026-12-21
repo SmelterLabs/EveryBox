@@ -845,6 +845,81 @@ export async function syncImapAccount(
   }
 }
 
+async function resolveImapOutgoingAttachments(
+  account: Account,
+  attachments: SendEmailPayload['attachments'],
+  opts: { secrets?: SecretStore; client?: ImapFlow }
+): Promise<Array<{ filename: string; content: Buffer; contentType?: string }>> {
+  const list = attachments || []
+  if (list.length === 0) return []
+
+  const needsRemote = list.some((a) => !a.localPath && Boolean(a.remoteMessageId))
+  const remoteBuffers = new Map<number, Buffer>()
+
+  if (needsRemote) {
+    const fetchAllWithClient = async (client: ImapFlow): Promise<void> => {
+      for (let i = 0; i < list.length; i++) {
+        const a = list[i]
+        if (a.localPath || !a.remoteMessageId) continue
+        const uid = Number(a.remoteMessageId)
+        if (!Number.isFinite(uid) || uid <= 0) {
+          throw new Error(`Attachment "${a.filename}" is missing a valid IMAP message ID.`)
+        }
+        const buf = await fetchImapAttachmentWithClient(client, { uid, filename: a.filename })
+        if (!buf) {
+          throw new Error(`Failed to fetch attachment "${a.filename}" from Drafts on ${account.email}.`)
+        }
+        remoteBuffers.set(i, buf)
+      }
+    }
+    if (opts.client) {
+      const mailboxes = await opts.client.list()
+      const draftsMb =
+        mailboxes.find((mb) => mapImapRole(mb.specialUse, mb.name) === 'drafts' && Boolean(mb.specialUse)) ||
+        mailboxes.find((mb) => mapImapRole(mb.specialUse, mb.name) === 'drafts')
+      if (!draftsMb) {
+        throw new Error(`Drafts folder was not found on ${account.email}.`)
+      }
+      const lock = await opts.client.getMailboxLock(draftsMb.path)
+      try {
+        await fetchAllWithClient(opts.client)
+      } finally {
+        lock.release()
+      }
+    } else if (opts.secrets) {
+      await inImapMessageFolder(account, opts.secrets, 'drafts', undefined, fetchAllWithClient)
+    } else {
+      throw new Error('Missing IMAP credentials to fetch draft attachments.')
+    }
+  }
+
+  const resolved: Array<{ filename: string; content: Buffer; contentType?: string }> = []
+  for (let i = 0; i < list.length; i++) {
+    const a = list[i]
+    if (a.localPath) {
+      try {
+        resolved.push({
+          filename: a.filename,
+          content: await readFile(a.localPath),
+          contentType: a.mimeType
+        })
+      } catch (err) {
+        const reason = err instanceof Error ? err.message : String(err)
+        throw new Error(`Failed to read attachment "${a.filename}": ${reason}`)
+      }
+    } else if (remoteBuffers.has(i)) {
+      resolved.push({
+        filename: a.filename,
+        content: remoteBuffers.get(i)!,
+        contentType: a.mimeType
+      })
+    } else {
+      throw new Error(`Attachment "${a.filename}" is missing its file source and cannot be attached.`)
+    }
+  }
+  return resolved
+}
+
 export async function sendImapSmtpMessage(
   account: Account,
   secrets: SecretStore,
@@ -873,6 +948,9 @@ export async function sendImapSmtpMessage(
   })
 
   const { text, html } = prepareOutgoingBodies(payload.bodyText, payload.bodyHtml)
+  // Attachment bytes are read here (local approved files or existing remote IMAP draft parts),
+  // so the mail library itself can run with file access switched off.
+  const resolvedAttachments = await resolveImapOutgoingAttachments(account, payload.attachments, { secrets })
   const mailOpts = {
     from: { name: account.name, address: account.email },
     to: payload.to.join(', '),
@@ -881,6 +959,9 @@ export async function sendImapSmtpMessage(
     subject: payload.subject,
     text: text || undefined,
     html: html || undefined,
+    // Convert embedded data:image/... URIs (e.g. synced drafts with inline photos) into real
+    // multipart/related cid: parts so Gmail, Outlook, and Apple Mail display them.
+    attachDataUrls: true,
     // A calendar client reads an invite or counter-proposal from a calendar body part
     alternatives: payload.calendarPart
       ? [
@@ -892,17 +973,7 @@ export async function sendImapSmtpMessage(
       : undefined,
     inReplyTo: payload.replyToMessageId,
     references: payload.replyToMessageId,
-    // Attachment bytes are read here, from paths the main process already approved, so
-    // the mail library itself can run with file access switched off.
-    attachments: await Promise.all(
-      (payload.attachments || [])
-        .filter((a) => Boolean(a.localPath))
-        .map(async (a) => ({
-          filename: a.filename,
-          content: await readFile(a.localPath!),
-          contentType: a.mimeType
-        }))
-    )
+    attachments: resolvedAttachments
   }
 
   await transporter.sendMail(mailOpts)
@@ -1650,23 +1721,7 @@ export async function upsertImapDraftWithClient(
   }
 ): Promise<UpsertImapDraftResult> {
   const nodemailer = await getNodemailer()
-  const resolvedAttachments = await Promise.all(
-    (payload.attachments || []).map(async (a) => {
-      if (!a.localPath) {
-        throw new Error(`Attachment "${a.filename}" is missing its file source and cannot be saved to draft.`)
-      }
-      try {
-        return {
-          filename: a.filename,
-          content: await readFile(a.localPath),
-          contentType: a.mimeType
-        }
-      } catch (err) {
-        const reason = err instanceof Error ? err.message : String(err)
-        throw new Error(`Failed to read attachment "${a.filename}": ${reason}`)
-      }
-    })
-  )
+  const resolvedAttachments = await resolveImapOutgoingAttachments(account, payload.attachments, { client })
 
   const rawMime = await new Promise<Buffer>((resolve, reject) => {
     const streamTransport = nodemailer.createTransport({
@@ -1684,6 +1739,7 @@ export async function upsertImapDraftWithClient(
         subject: payload.subject,
         text: payload.bodyText,
         html: payload.bodyHtml,
+        attachDataUrls: true,
         inReplyTo: payload.replyToMessageId,
         references: payload.replyToMessageId,
         attachments: resolvedAttachments

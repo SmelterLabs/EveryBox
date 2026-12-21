@@ -8,7 +8,10 @@ import {
   bridgeSearchFilters,
   completeRecipient,
   enteredRecipients,
+  extractCompanionDraftIds,
+  findDraftMessage,
   formatBytes,
+  hasRichHtmlDraft,
   formatScheduleLabel,
   insertAtCursor,
   isTrustedImageSender,
@@ -306,5 +309,38 @@ describe('search chips', () => {
     // Anyone who wrote in the conversation counts, not only the latest sender
     expect(matchesSearchFilters(thread, { ...f, from: 'sam@studio' }, now)).toBe(true)
     expect(matchesSearchFilters(thread, { ...f, from: 'priya' }, now)).toBe(false)
+  })
+})
+
+describe('synced drafts helpers', () => {
+  it('finds the latest draft message in a Drafts thread or reply thread', () => {
+    const inboxMsg = { id: 'm1', folderRole: 'inbox' }
+    const draftMsg = { id: 'm2', folderRole: 'drafts' }
+    const legacyDraft = { id: 'm3', folderRole: undefined }
+    expect(findDraftMessage('inbox', [inboxMsg])).toBeUndefined()
+    expect(findDraftMessage('inbox', [inboxMsg, draftMsg])).toBe(draftMsg)
+    expect(findDraftMessage('drafts', [legacyDraft])).toBe(legacyDraft)
+    expect(findDraftMessage('drafts', [])).toBeUndefined()
+  })
+
+  it('strips mobile account prefixes to recover desktop thread and message IDs', () => {
+    expect(
+      extractCompanionDraftIds(
+        'companion-imap-1',
+        'companion-imap-1::imap-1|thread-42',
+        'companion-imap-1|imap-1|imap-v100-drafts-2239'
+      )
+    ).toEqual({
+      desktopThreadId: 'imap-1|thread-42',
+      desktopMessageId: 'imap-1|imap-v100-drafts-2239'
+    })
+  })
+
+  it('detects rich HTML formatting and inline images vs plain paragraphs', () => {
+    expect(hasRichHtmlDraft(undefined)).toBe(false)
+    expect(hasRichHtmlDraft('<p>Plain text reply</p>')).toBe(false)
+    expect(hasRichHtmlDraft('<div><img src="data:image/png;base64,AAA"></div>')).toBe(true)
+    expect(hasRichHtmlDraft('<p style="color:red">Styled</p>')).toBe(true)
+    expect(hasRichHtmlDraft('<table><tr><td>Summary</td></tr></table>')).toBe(true)
   })
 })

@@ -511,6 +511,64 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
     openComposer(buildReplyComposerState(selectedThread, mode, targetMsg || latestMsg))
   }
 
+  const isDraftMessage = (m: Message): boolean => Boolean(m.isDraft || m.folderRole === 'drafts')
+  const latestDraftMsg = [...selectedThread.messages].reverse().find(isDraftMessage)
+
+  const buildDraftComposerState = (m: Message) => ({
+    mode: (selectedThread.messages.length > 1 ? 'reply' : 'new') as 'reply' | 'new',
+    accountId: selectedThread.accountId,
+    to: m.to.map((p) => p.email).filter(Boolean).join(', '),
+    cc: m.cc.map((p) => p.email).filter(Boolean).join(', '),
+    bcc: m.bcc.map((p) => p.email).filter(Boolean).join(', '),
+    subject: m.subject || selectedThread.subject,
+    body: m.bodyText || '',
+    bodyHtml: m.bodyHtml || undefined,
+    replyToThreadId: selectedThread.messages.length > 1 ? selectedThread.id : undefined,
+    draftThreadId: selectedThread.messages.length === 1 ? selectedThread.id : undefined,
+    draftRemoteId: m.remoteId,
+    attachments: m.attachments
+      .filter((a) => !a.isInline)
+      .map((a) => ({
+        id: a.id,
+        filename: a.filename,
+        mimeType: a.mimeType,
+        size: a.size,
+        localPath: a.localPath,
+        remoteMessageId: m.remoteId,
+        remoteAttachmentId: a.remoteAttachmentId
+      }))
+  })
+
+  const openDraftInComposer = (m: Message) => {
+    openComposer(buildDraftComposerState(m))
+  }
+
+  const sendDraftDirectly = (m: Message) => {
+    const to = m.to.map((p) => p.email.trim()).filter((e) => e.includes('@'))
+    if (to.length === 0) {
+      openDraftInComposer(m)
+      showToast('Add a recipient before sending', undefined, 3000)
+      return
+    }
+    const cc = m.cc.map((p) => p.email.trim()).filter((e) => e.includes('@'))
+    const bcc = m.bcc.map((p) => p.email.trim()).filter((e) => e.includes('@'))
+    const draftRestore = buildDraftComposerState(m)
+    const payload = {
+      accountId: selectedThread.accountId,
+      to,
+      cc,
+      bcc,
+      subject: m.subject || selectedThread.subject || '(No subject)',
+      bodyHtml: m.bodyHtml || plainTextToSafeHtml(m.bodyText || ''),
+      bodyText: m.bodyText || '',
+      threadId: selectedThread.messages.length > 1 ? selectedThread.id : undefined,
+      draftThreadId: selectedThread.messages.length === 1 ? selectedThread.id : undefined,
+      draftRemoteId: m.remoteId,
+      attachments: draftRestore.attachments
+    }
+    queueSendWithUndo(payload, draftRestore, settings?.undoSendSeconds ?? 5)
+  }
+
   const allExpanded =
     selectedThread.messages.length > 1 && selectedThread.messages.every((m) => expandedMsgIds[m.id] !== false)
 
@@ -926,6 +984,35 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
               style={{ color: selectedThread.isStarred ? 'var(--star, #f5b841)' : 'var(--text-secondary)' }}
             />
           </button>
+          {latestDraftMsg && (
+            <div className="flex items-center gap-1.5">
+              {latestDraftMsg.to.some((p) => p.email?.includes('@')) && (
+                <button
+                  type="button"
+                  onClick={() => sendDraftDirectly(latestDraftMsg)}
+                  className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full px-3.5 text-[12px] font-semibold text-white transition hover:opacity-90"
+                  style={{ background: 'var(--accent-btn)' }}
+                  title="Send this draft now"
+                >
+                  <Send size={13} />
+                  <span>Send Draft</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => openDraftInComposer(latestDraftMsg)}
+                className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full border px-3 text-[12px] font-medium transition hover:bg-[var(--bg-hover)]"
+                style={{
+                  borderColor: 'var(--border-strong)',
+                  background: 'var(--bg-elevated)',
+                  color: 'var(--text-primary)'
+                }}
+                title="Open draft in composer to edit before sending"
+              >
+                <span>Edit Draft</span>
+              </button>
+            </div>
+          )}
         </div>
 
         <div className="flex min-w-0 items-center gap-2 text-[12px]" style={{ color: 'var(--text-muted)' }}>
@@ -1401,7 +1488,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
                       <span className="shrink-0 text-[13.5px] font-semibold">
                         {m.from.name || m.from.email}
                       </span>
-                      {m.isDraft && (
+                      {isDraftMessage(m) && (
                         <span
                           className="shrink-0 rounded-full px-2 py-0.5 text-[11px] font-semibold"
                           style={{
@@ -1437,15 +1524,15 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
                   key={m.id}
                   ref={isLatest ? latestMsgRef : undefined}
                   className={`scroll-mt-4 ${
-                    m.isDraft
+                    isDraftMessage(m)
                       ? 'rounded-2xl border border-dashed p-4'
                       : 'border-t pt-5 first:border-t-0 first:pt-0'
                   }`}
                   style={{
-                    borderColor: m.isDraft
+                    borderColor: isDraftMessage(m)
                       ? 'var(--danger-border, color-mix(in srgb, var(--danger) 45%, transparent))'
                       : 'var(--border-subtle)',
-                    background: m.isDraft
+                    background: isDraftMessage(m)
                       ? 'color-mix(in srgb, var(--danger) 5%, transparent)'
                       : undefined
                   }}
@@ -1480,7 +1567,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
                               <bdi>{m.from.email}</bdi>
                             </span>
                           </div>
-                          {m.isDraft ? (
+                          {isDraftMessage(m) ? (
                             <>
                               <span
                                 className="rounded-full px-2 py-0.5 text-[11px] font-semibold"
@@ -1491,36 +1578,26 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
                               >
                                 Unsent Draft
                               </span>
+                              {m.to.some((p) => p.email?.includes('@')) && (
+                                <button
+                                  type="button"
+                                  onClick={() => sendDraftDirectly(m)}
+                                  className="inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-semibold text-white transition hover:opacity-90"
+                                  style={{ background: 'var(--accent-btn)' }}
+                                >
+                                  <Send size={10} />
+                                  Send Draft
+                                </button>
+                              )}
                               <button
                                 type="button"
-                                onClick={() =>
-                                  openComposer({
-                                    mode: 'reply',
-                                    accountId: selectedThread.accountId,
-                                    to: m.to.map((p) => p.email).filter(Boolean).join(', '),
-                                    cc: m.cc.map((p) => p.email).filter(Boolean).join(', '),
-                                    bcc: m.bcc.map((p) => p.email).filter(Boolean).join(', '),
-                                    subject: m.subject || selectedThread.subject,
-                                    body: m.bodyText || '',
-                                    bodyHtml: m.bodyHtml || undefined,
-                                    replyToThreadId: selectedThread.id,
-                                    draftThreadId: selectedThread.messages.length === 1 ? selectedThread.id : undefined,
-                                    draftRemoteId: m.remoteId,
-                                    attachments: m.attachments
-                                      .filter((a) => !a.isInline)
-                                      .map((a) => ({
-                                        id: a.id,
-                                        filename: a.filename,
-                                        mimeType: a.mimeType,
-                                        size: a.size,
-                                        localPath: a.localPath,
-                                        remoteMessageId: m.remoteId,
-                                        remoteAttachmentId: a.remoteAttachmentId
-                                      }))
-                                  })
-                                }
-                                className="inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-semibold text-white transition hover:opacity-90"
-                                style={{ background: 'var(--accent-btn)' }}
+                                onClick={() => openDraftInComposer(m)}
+                                className="inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] font-semibold transition hover:bg-[var(--bg-hover)]"
+                                style={{
+                                  borderColor: 'var(--border-strong)',
+                                  background: 'var(--bg-elevated)',
+                                  color: 'var(--text-primary)'
+                                }}
                               >
                                 Edit &amp; Send
                               </button>

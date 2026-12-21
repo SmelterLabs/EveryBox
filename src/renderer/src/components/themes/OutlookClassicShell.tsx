@@ -338,31 +338,60 @@ export const OutlookClassicShell: React.FC<{
     if (loadingDraft) draftCardRef.current?.scrollIntoView({ block: 'nearest', behavior: 'auto' })
   }, [selectedThread?.id, loadingDraft])
 
+  const buildDraftComposerState = (detail: ThreadDetail, msg: Message) => ({
+    mode: (detail.messages.length > 1 ? 'reply' : 'new') as 'reply' | 'new',
+    accountId: detail.accountId,
+    to: msg.to.map((p) => p.email).filter(Boolean).join(', '),
+    cc: msg.cc.map((p) => p.email).filter(Boolean).join(', '),
+    bcc: msg.bcc.map((p) => p.email).filter(Boolean).join(', '),
+    subject: msg.subject || detail.subject,
+    body: msg.bodyText || '',
+    bodyHtml: msg.bodyHtml || undefined,
+    replyToThreadId: detail.messages.length > 1 ? detail.id : undefined,
+    draftThreadId: detail.messages.length === 1 ? detail.id : undefined,
+    draftRemoteId: msg.remoteId,
+    attachments: msg.attachments
+      .filter((a) => !a.isInline)
+      .map((a) => ({
+        id: a.id,
+        filename: a.filename,
+        mimeType: a.mimeType,
+        size: a.size,
+        localPath: a.localPath,
+        remoteMessageId: msg.remoteId,
+        remoteAttachmentId: a.remoteAttachmentId
+      }))
+  })
+
   const openDraftInComposer = (detail: ThreadDetail, msg: Message) => {
-    openComposer({
-      mode: detail.messages.length > 1 ? 'reply' : 'new',
-      accountId: detail.accountId,
-      to: msg.to.map((p) => p.email).filter(Boolean).join(', '),
-      cc: msg.cc.map((p) => p.email).filter(Boolean).join(', '),
-      bcc: msg.bcc.map((p) => p.email).filter(Boolean).join(', '),
-      subject: msg.subject || detail.subject,
-      body: msg.bodyText || '',
-      bodyHtml: msg.bodyHtml || undefined,
-      replyToThreadId: detail.messages.length > 1 ? detail.id : undefined,
-      draftThreadId: detail.messages.length === 1 ? detail.id : undefined,
-      draftRemoteId: msg.remoteId,
-      attachments: msg.attachments
-        .filter((a) => !a.isInline)
-        .map((a) => ({
-          id: a.id,
-          filename: a.filename,
-          mimeType: a.mimeType,
-          size: a.size,
-          localPath: a.localPath,
-          remoteMessageId: msg.remoteId,
-          remoteAttachmentId: a.remoteAttachmentId
-        }))
-    })
+    openComposer(buildDraftComposerState(detail, msg))
+  }
+
+  const sendDraftDirectly = (detail: ThreadDetail, msg: Message) => {
+    const to = msg.to.map((p) => p.email.trim()).filter((e) => e.includes('@'))
+    if (to.length === 0) {
+      openDraftInComposer(detail, msg)
+      showToast('Add a recipient before sending', undefined, 3000)
+      return
+    }
+    const draftRestore = buildDraftComposerState(detail, msg)
+    queueSendWithUndo(
+      {
+        accountId: detail.accountId,
+        to,
+        cc: msg.cc.map((p) => p.email.trim()).filter((e) => e.includes('@')),
+        bcc: msg.bcc.map((p) => p.email.trim()).filter((e) => e.includes('@')),
+        subject: msg.subject || detail.subject || '(No subject)',
+        bodyHtml: msg.bodyHtml || plainTextToSafeHtml(msg.bodyText || ''),
+        bodyText: msg.bodyText || '',
+        threadId: detail.messages.length > 1 ? detail.id : undefined,
+        draftThreadId: detail.messages.length === 1 ? detail.id : undefined,
+        draftRemoteId: msg.remoteId,
+        attachments: draftRestore.attachments
+      },
+      draftRestore,
+      settings?.undoSendSeconds ?? 5
+    )
   }
 
   useEffect(() => {
@@ -2014,7 +2043,7 @@ export const OutlookClassicShell: React.FC<{
                                     <span className="text-[12px] font-normal" style={{ color: c.textMuted }}>
                                       &lt;{m.from.email}&gt;
                                     </span>
-                                    {m.isDraft ? (
+                                    {m.isDraft || m.folderRole === 'drafts' ? (
                                       <>
                                         <span
                                           className="rounded px-1.5 py-0.5 text-[10px] font-semibold"
@@ -2022,11 +2051,21 @@ export const OutlookClassicShell: React.FC<{
                                         >
                                           Unsent Draft
                                         </span>
+                                        {m.to.some((p) => p.email?.includes('@')) && (
+                                          <button
+                                            type="button"
+                                            onClick={() => sendDraftDirectly(selectedThread, m)}
+                                            className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[10.5px] font-semibold text-white transition hover:opacity-90"
+                                            style={{ background: c.bluePrimary }}
+                                          >
+                                            Send Draft
+                                          </button>
+                                        )}
                                         <button
                                           type="button"
                                           onClick={() => openDraftInComposer(selectedThread, m)}
-                                          className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[10.5px] font-semibold text-white transition hover:opacity-90"
-                                          style={{ background: c.bluePrimary }}
+                                          className="inline-flex items-center gap-1 rounded border px-2 py-0.5 text-[10.5px] font-semibold transition hover:opacity-90"
+                                          style={{ borderColor: c.border, color: c.text }}
                                         >
                                           Edit &amp; Send
                                         </button>

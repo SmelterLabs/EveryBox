@@ -1310,6 +1310,12 @@ export function enqueueSendEmail(opts: {
   sendAfter?: number
   attachments?: Array<{ uri: string; name: string; mimeType: string; size: number }>
   scheduleAt?: number
+  sourceDraft?: {
+    threadId: string
+    messageId: string
+    preserveHtml?: boolean
+    keepAttachmentIds?: string[]
+  }
 }): string {
   const db = getMobileDb()
   const now = Date.now()

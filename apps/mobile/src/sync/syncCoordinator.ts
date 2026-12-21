@@ -1,5 +1,5 @@
 import { discardPickedFiles, readFileBase64, readFileChunkBase64 } from '../data/attachmentFiles'
-import type { OutgoingAttachment } from '../data/composeLogic'
+import { extractCompanionDraftIds, type OutgoingAttachment, type SourceDraftRef } from '../data/composeLogic'
 import {
   classifyCategory,
   cleanSnippet,
@@ -17,9 +17,12 @@ import {
 } from '../../modules/everybox-mail-native/src'
 import {
   deleteMessagesByRemoteIds,
+  deleteThreadsLocally,
   getActiveMutationGuard,
+  getMessageRemoteRef,
   getMobileDb,
   listAccounts,
+  loadThreadMessages,
   listKnownImapUidsByFolder,
   listKnownMessageKeysForAccount,
   listPendingQueueForAccount,
@@ -54,6 +57,7 @@ import {
 import {
   applyGmailMutation,
   applyGmailThreadMutation,
+  deleteGmailDraftMessage,
   sendGmailMessage,
   syncGmailAccount,
   type GmailNormalizedMessage
@@ -193,6 +197,7 @@ async function drainOfflineQueue(account: StoredAccount): Promise<{ flushed: num
           attachments?: OutgoingAttachment[]
           /** A send time the desktop keeps; set only for accounts that send through it */
           scheduleAt?: number
+          sourceDraft?: SourceDraftRef
         }
         const files = Array.isArray(payload.attachments) ? payload.attachments : []
         if (files.length > 0 && account.provider !== 'companion' && account.provider !== 'gmail') {
@@ -201,6 +206,8 @@ async function drainOfflineQueue(account: StoredAccount): Promise<{ flushed: num
         const rawThreadId = payload.gmailThreadId || payload.threadId || ''
         const sep = rawThreadId.indexOf('::')
         const remoteThreadId = sep >= 0 ? rawThreadId.slice(sep + 2) : rawThreadId || undefined
+        const sourceDraft = payload.sourceDraft
+        const draftRemoteRef = sourceDraft ? getMessageRemoteRef(sourceDraft.messageId) : null
 
         if (account.provider === 'gmail') {
           await sendGmailMessage(account.id, {
@@ -217,6 +224,9 @@ async function drainOfflineQueue(account: StoredAccount): Promise<{ flushed: num
               files.map(async (f) => ({ filename: f.name, mimeType: f.mimeType, base64: await readFileBase64(f.uri) }))
             )
           })
+          if (draftRemoteRef?.remoteId) {
+            await deleteGmailDraftMessage(account.id, draftRemoteRef.remoteId).catch(() => undefined)
+          }
         } else if (account.provider === 'microsoft') {
           await sendMicrosoftMessage(account.id, {
             to: payload.to,
@@ -227,6 +237,9 @@ async function drainOfflineQueue(account: StoredAccount): Promise<{ flushed: num
             inReplyTo: payload.inReplyTo,
             references: payload.references
           })
+          if (draftRemoteRef?.remoteId) {
+            await applyMicrosoftMutation(account.id, 'delete', draftRemoteRef.remoteId).catch(() => undefined)
+          }
         } else if (account.provider === 'companion') {
           if (!account.imapHost || !account.username) {
             throw new Error('Companion desktop connection is not configured.')
@@ -245,6 +258,9 @@ async function drainOfflineQueue(account: StoredAccount): Promise<{ flushed: num
             } while (offset < files[i].size)
             uploads.push({ uploadId, filename: files[i].name, mimeType: files[i].mimeType })
           }
+          const companionDraft = sourceDraft
+            ? extractCompanionDraftIds(account.id, sourceDraft.threadId, sourceDraft.messageId)
+            : null
           await sendCompanionMessageWithExtras(account, {
             to: payload.to,
             cc: payload.cc,
@@ -255,7 +271,15 @@ async function drainOfflineQueue(account: StoredAccount): Promise<{ flushed: num
             references: payload.references,
             threadId: remoteThreadId,
             attachments: uploads,
-            scheduleAt: payload.scheduleAt
+            scheduleAt: payload.scheduleAt,
+            ...(companionDraft
+              ? {
+                  draftThreadId: companionDraft.desktopThreadId,
+                  draftMessageId: companionDraft.desktopMessageId,
+                  preserveDraftHtml: sourceDraft?.preserveHtml,
+                  keepDraftAttachmentIds: sourceDraft?.keepAttachmentIds
+                }
+              : {})
           })
         } else {
           await sendImapMessage(buildNativeConfig(account), {
@@ -269,9 +293,32 @@ async function drainOfflineQueue(account: StoredAccount): Promise<{ flushed: num
             references: payload.references,
             sentFolderPath: specialFolders.sent
           })
+          if (sourceDraft) {
+            const row = getMobileDb().getFirstSync<{ remote_uid: number; remote_folder: string }>(
+              'SELECT remote_uid, remote_folder FROM messages WHERE id = ?;',
+              [sourceDraft.messageId]
+            )
+            if (row && Number(row.remote_uid) > 0 && row.remote_folder) {
+              await applyImapMutation(
+                buildNativeConfig(account),
+                'delete',
+                String(row.remote_folder),
+                Number(row.remote_uid),
+                null
+              ).catch(() => undefined)
+            }
+          }
         }
         markQueueItemComplete(item.id)
         discardPickedFiles(files)
+        if (sourceDraft) {
+          const remaining = loadThreadMessages(sourceDraft.threadId)
+          if (remaining.length <= 1) {
+            deleteThreadsLocally([sourceDraft.threadId])
+          } else {
+            getMobileDb().runSync('DELETE FROM messages WHERE id = ?;', [sourceDraft.messageId])
+          }
+        }
         flushed += 1
       } else if (item.action === 'move') {
         const payload = JSON.parse(item.payloadJson) as {

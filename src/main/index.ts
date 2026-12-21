@@ -1399,7 +1399,7 @@ function registerIpc(): void {
     const existingDraftDetail = payload.draftThreadId ? db.getThreadDetail(payload.draftThreadId) : null
     const existingDraftMsg =
       existingDraftDetail?.accountId === acc.id
-        ? existingDraftDetail.messages.find((m) => m.isDraft) || existingDraftDetail.messages[0]
+        ? existingDraftDetail.messages.find((m) => m.isDraft || m.folderRole === 'drafts') || existingDraftDetail.messages[0]
         : null
     const prevDraftThreadId = existingDraftMsg ? existingDraftDetail!.id : undefined
     const prevDraftRemoteId =

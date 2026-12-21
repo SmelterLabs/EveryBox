@@ -24,6 +24,7 @@ import {
   ChevronDown,
   ChevronRight,
   Copy,
+  FileEdit,
   FolderInput,
   Forward,
   Inbox,
@@ -45,6 +46,7 @@ import { listAccounts, loadThreadMessages, updateMessageBodyHtml } from '../db/m
 import { companionResolveInlineImages } from '../sync/companionClient'
 import { useMobileStore } from '../store/useMobileStore'
 import type { MobileThreadItem, VoiceToneKey } from '../data/demoData'
+import { findDraftMessage } from '../data/composeLogic'
 import { messageFolderPill } from '../data/folderLogic'
 import { AccountBadge } from './AccountBadge'
 import { FoundEventCard, InviteCard } from './InviteCard'
@@ -188,6 +190,7 @@ export function ThreadReaderView({
   const trashThread = useMobileStore((s) => s.trashThread)
   const deleteThreadPermanently = useMobileStore((s) => s.deleteThreadPermanently)
   const sendReplyWithUndo = useMobileStore((s) => s.sendReplyWithUndo)
+  const sendComposedEmailWithUndo = useMobileStore((s) => s.sendComposedEmailWithUndo)
   const showToast = useMobileStore((s) => s.showToast)
   const activeFolder = useMobileStore((s) => s.activeFolder)
   const openFolderName = useMobileStore((s) => s.openFolder?.name ?? null)
@@ -351,9 +354,76 @@ export function ThreadReaderView({
 
   const latestMessage = messages[messages.length - 1]
   const latestExternal = [...messages].reverse().find((m) => !m.isSelf) ?? latestMessage
+  const draftMessage = findDraftMessage(thread.folderRole, messages)
+  const isStandaloneDraft = thread.folderRole === 'drafts' && messages.length <= 1
+  const draftRecipients = (draftMessage?.toAddresses ?? [])
+    .map((a) => a.email.trim())
+    .filter((e) => e.includes('@'))
+  const draftAttachmentCount = draftMessage?.attachments?.length ?? 0
 
-  const showLiveAiCard = !isDemoMode && aiConfig.provider !== 'off'
-  const showCompanionDraftCard = Boolean(thread.aiDrafts) && !showLiveAiCard
+  const showLiveAiCard = !isDemoMode && aiConfig.provider !== 'off' && !isStandaloneDraft
+  const showCompanionDraftCard = Boolean(thread.aiDrafts) && !showLiveAiCard && !isStandaloneDraft
+
+  const openDraftInComposer = (msg: MobileThreadItem['messages'][number]) => {
+    void Haptics.selectionAsync()
+    router.push({
+      pathname: '/compose',
+      params: {
+        sourceDraftThreadId: thread.id,
+        sourceDraftMessageId: msg.id
+      }
+    })
+  }
+
+  const handleSendDraftNow = (msg: MobileThreadItem['messages'][number]) => {
+    const toEmails = (msg.toAddresses ?? []).map((a) => a.email.trim()).filter((e) => e.includes('@'))
+    if (toEmails.length === 0) {
+      openDraftInComposer(msg)
+      showToast('Add a recipient before sending', undefined, 2600)
+      return
+    }
+    const ccEmails = (msg.ccAddresses ?? []).map((a) => a.email.trim()).filter((e) => e.includes('@'))
+    const bccEmails = (msg.bccAddresses ?? []).map((a) => a.email.trim()).filter((e) => e.includes('@'))
+    const attCount = msg.attachments?.length ?? 0
+    const attNote = attCount > 0 ? `\nAttachments: ${attCount} file${attCount === 1 ? '' : 's'}` : ''
+    Alert.alert(
+      'Send draft?',
+      `To: ${toEmails.join(', ')}\nSubject: ${thread.subject || '(No subject)'}${attNote}`,
+      [
+        { text: 'Cancel', style: 'cancel' },
+        { text: 'Edit First', onPress: () => openDraftInComposer(msg) },
+        {
+          text: 'Send',
+          onPress: () => {
+            void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success)
+            const keepAttachmentIds = (msg.attachments ?? [])
+              .map((a) => a.id)
+              .filter((attId): attId is string => Boolean(attId))
+            sendComposedEmailWithUndo({
+              accountId: thread.accountId,
+              to: toEmails.join(', '),
+              cc: ccEmails.length > 0 ? ccEmails.join(', ') : undefined,
+              bcc: bccEmails.length > 0 ? bccEmails.join(', ') : undefined,
+              subject: thread.subject || '(No subject)',
+              body: msg.body,
+              inReplyTo: !isStandaloneDraft ? latestExternal?.messageIdHeader : undefined,
+              references: !isStandaloneDraft ? latestExternal?.messageIdHeader : undefined,
+              gmailThreadId: !isStandaloneDraft ? thread.id.split('::')[1] : undefined,
+              sourceDraft: {
+                threadId: thread.id,
+                messageId: msg.id,
+                preserveHtml: Boolean(msg.bodyHtml && msg.bodyHtml.trim().length > 0),
+                keepAttachmentIds
+              }
+            })
+            if (isStandaloneDraft) {
+              closeAfterRemoval(thread.id)
+            }
+          }
+        }
+      ]
+    )
+  }
 
   const copyAddress = async (email: string) => {
     if (!email) return
@@ -741,6 +811,74 @@ export function ThreadReaderView({
             </Pressable>
           )}
         </View>
+
+        {/* Synced Draft Action Banner */}
+        {draftMessage && (
+          <View
+            style={[
+              styles.draftBanner,
+              {
+                backgroundColor: theme.bgElevated,
+                borderColor: theme.borderStrong
+              }
+            ]}
+          >
+            <View style={styles.draftBannerHeader}>
+              <View style={[styles.draftBadge, { backgroundColor: theme.amberSoft }]}>
+                <FileEdit size={13} color={theme.amber} strokeWidth={2.2} />
+                <Text style={[styles.draftBadgeText, { color: theme.amber }]}>Unsent Draft</Text>
+              </View>
+              <Text numberOfLines={1} style={[styles.draftMetaText, { color: theme.textSecondary }]}>
+                {draftRecipients.length > 0
+                  ? `To: ${draftRecipients.join(', ')}`
+                  : 'No recipient yet'}
+                {draftAttachmentCount > 0
+                  ? ` · ${draftAttachmentCount} attachment${draftAttachmentCount === 1 ? '' : 's'}`
+                  : ''}
+              </Text>
+            </View>
+            <View style={styles.draftBannerActions}>
+              {draftRecipients.length > 0 && (
+                <Pressable
+                  onPress={() => handleSendDraftNow(draftMessage)}
+                  accessibilityRole="button"
+                  accessibilityLabel="Send draft"
+                  style={[styles.primaryBtn, { backgroundColor: theme.accentBtn }]}
+                >
+                  <Send size={14} color={theme.onPrimary} strokeWidth={2.3} />
+                  <Text style={[styles.primaryBtnText, { color: theme.onPrimary }]}>Send Draft</Text>
+                </Pressable>
+              )}
+              <Pressable
+                onPress={() => openDraftInComposer(draftMessage)}
+                accessibilityRole="button"
+                accessibilityLabel="Edit draft"
+                style={[
+                  draftRecipients.length > 0 ? styles.secondaryBtn : styles.primaryBtn,
+                  {
+                    backgroundColor: draftRecipients.length > 0 ? theme.bgMain : theme.accentBtn,
+                    borderWidth: draftRecipients.length > 0 ? 1 : 0,
+                    borderColor: theme.borderStrong
+                  }
+                ]}
+              >
+                <FileEdit
+                  size={14}
+                  color={draftRecipients.length > 0 ? theme.textPrimary : theme.onPrimary}
+                  strokeWidth={2.2}
+                />
+                <Text
+                  style={[
+                    draftRecipients.length > 0 ? styles.secondaryBtnText : styles.primaryBtnText,
+                    { color: draftRecipients.length > 0 ? theme.textPrimary : theme.onPrimary }
+                  ]}
+                >
+                  Edit & Send
+                </Text>
+              </Pressable>
+            </View>
+          </View>
+        )}
 
         {/* Scam Warning Banner */}
         {Boolean(thread.scamWarning) && (
@@ -1184,63 +1322,115 @@ export function ThreadReaderView({
         )}
       </ScrollView>
 
-      {/* Sticky Bottom Quick Reply Bar */}
-      <View
-        style={[
-          styles.quickReplyBar,
-          {
-            backgroundColor: theme.bgNavBar,
-            borderTopColor: theme.borderSubtle,
-            // Beside the list, the tab bar below already keeps clear of the system bar
-            paddingBottom: embedded ? 10 : Math.max(10, insets.bottom + 4)
-          }
-        ]}
-      >
+      {/* Sticky Bottom Action Bar: Send/Edit controls for Drafts, Quick Reply for received mail */}
+      {isStandaloneDraft && draftMessage ? (
         <View
           style={[
-            styles.quickInputWrap,
-            { backgroundColor: theme.bgElevated, borderColor: theme.borderSubtle }
+            styles.draftBottomBar,
+            {
+              backgroundColor: theme.bgNavBar,
+              borderTopColor: theme.borderSubtle,
+              paddingBottom: embedded ? 10 : Math.max(10, insets.bottom + 4)
+            }
           ]}
         >
           <Pressable
-            onPress={() => openCompose('Reply', quickReply.trim() ? quickReply : undefined)}
-            accessibilityLabel="Reply in full composer"
-            hitSlop={6}
+            onPress={() => openDraftInComposer(draftMessage)}
+            accessibilityRole="button"
+            accessibilityLabel="Edit draft"
+            style={[
+              styles.draftBarBtn,
+              {
+                backgroundColor: draftRecipients.length > 0 ? theme.bgElevated : theme.accentBtn,
+                borderWidth: draftRecipients.length > 0 ? 1 : 0,
+                borderColor: theme.borderStrong
+              }
+            ]}
           >
-            <Reply size={16} color={theme.textMuted} />
+            <FileEdit
+              size={15}
+              color={draftRecipients.length > 0 ? theme.textPrimary : theme.onPrimary}
+              strokeWidth={2.2}
+            />
+            <Text
+              style={[
+                styles.primaryBtnText,
+                { color: draftRecipients.length > 0 ? theme.textPrimary : theme.onPrimary }
+              ]}
+            >
+              Edit & Send
+            </Text>
           </Pressable>
-          <TextInput
-            value={quickReply}
-            onChangeText={setQuickReply}
-            placeholder={`Quick reply to ${thread.latestFrom.name.split(' ')[0]}…`}
-            placeholderTextColor={theme.textMuted}
-            returnKeyType="send"
-            onSubmitEditing={handleQuickSend}
-            style={[styles.quickInput, { color: theme.textPrimary }]}
-          />
-          {quickReply.trim().length > 0 && (
-            <Pressable onPress={handleQuickSend} style={styles.quickSendBtn}>
-              <Send size={16} color={theme.accentText} />
+          {draftRecipients.length > 0 && (
+            <Pressable
+              onPress={() => handleSendDraftNow(draftMessage)}
+              accessibilityRole="button"
+              accessibilityLabel="Send draft now"
+              style={[styles.draftBarBtn, { backgroundColor: theme.accentBtn }]}
+            >
+              <Send size={15} color={theme.onPrimary} strokeWidth={2.3} />
+              <Text style={[styles.primaryBtnText, { color: theme.onPrimary }]}>Send Draft</Text>
             </Pressable>
           )}
         </View>
-
-        <Pressable
-          onPress={() => openCompose('Reply All')}
-          accessibilityLabel="Reply all"
-          style={styles.iconBtn}
+      ) : (
+        <View
+          style={[
+            styles.quickReplyBar,
+            {
+              backgroundColor: theme.bgNavBar,
+              borderTopColor: theme.borderSubtle,
+              // Beside the list, the tab bar below already keeps clear of the system bar
+              paddingBottom: embedded ? 10 : Math.max(10, insets.bottom + 4)
+            }
+          ]}
         >
-          <ReplyAll size={20} color={theme.textSecondary} />
-        </Pressable>
+          <View
+            style={[
+              styles.quickInputWrap,
+              { backgroundColor: theme.bgElevated, borderColor: theme.borderSubtle }
+            ]}
+          >
+            <Pressable
+              onPress={() => openCompose('Reply', quickReply.trim() ? quickReply : undefined)}
+              accessibilityLabel="Reply in full composer"
+              hitSlop={6}
+            >
+              <Reply size={16} color={theme.textMuted} />
+            </Pressable>
+            <TextInput
+              value={quickReply}
+              onChangeText={setQuickReply}
+              placeholder={`Quick reply to ${thread.latestFrom.name.split(' ')[0]}…`}
+              placeholderTextColor={theme.textMuted}
+              returnKeyType="send"
+              onSubmitEditing={handleQuickSend}
+              style={[styles.quickInput, { color: theme.textPrimary }]}
+            />
+            {quickReply.trim().length > 0 && (
+              <Pressable onPress={handleQuickSend} style={styles.quickSendBtn}>
+                <Send size={16} color={theme.accentText} />
+              </Pressable>
+            )}
+          </View>
 
-        <Pressable
-          onPress={() => openCompose('Forward')}
-          accessibilityLabel="Forward"
-          style={styles.iconBtn}
-        >
-          <Forward size={20} color={theme.textSecondary} />
-        </Pressable>
-      </View>
+          <Pressable
+            onPress={() => openCompose('Reply All')}
+            accessibilityLabel="Reply all"
+            style={styles.iconBtn}
+          >
+            <ReplyAll size={20} color={theme.textSecondary} />
+          </Pressable>
+
+          <Pressable
+            onPress={() => openCompose('Forward')}
+            accessibilityLabel="Forward"
+            style={styles.iconBtn}
+          >
+            <Forward size={20} color={theme.textSecondary} />
+          </Pressable>
+        </View>
+      )}
       <SnoozeSheet
         visible={snoozeOpen}
         theme={theme}
@@ -1484,10 +1674,58 @@ const styles = StyleSheet.create({
     height: 44,
     paddingHorizontal: 14,
     borderRadius: 12,
+    flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'center'
+    justifyContent: 'center',
+    gap: 7
   },
   secondaryBtnText: { fontSize: 13.5, fontWeight: '600' },
+  draftBanner: {
+    marginTop: 12,
+    padding: 12,
+    borderRadius: 12,
+    borderWidth: 1,
+    gap: 10
+  },
+  draftBannerHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    flexWrap: 'wrap',
+    gap: 8
+  },
+  draftBadge: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderRadius: 999
+  },
+  draftBadgeText: { fontSize: 12, fontWeight: '700' },
+  draftMetaText: { fontSize: 12.5, flex: 1, minWidth: 120 },
+  draftBannerActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    flexWrap: 'wrap',
+    gap: 10
+  },
+  draftBottomBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    paddingTop: 10,
+    paddingHorizontal: 14,
+    borderTopWidth: 1
+  },
+  draftBarBtn: {
+    flex: 1,
+    height: 44,
+    borderRadius: 12,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 7
+  },
   quickReplyBar: {
     flexDirection: 'row',
     alignItems: 'center',

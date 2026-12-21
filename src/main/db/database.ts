@@ -6731,7 +6731,7 @@ export class GlassmailDB {
   hasDraftMessage(accountId: string, remoteId: string): boolean {
     return Boolean(
       this.db
-        .prepare("SELECT 1 FROM messages WHERE account_id = ? AND remote_id = ? AND folder_role = 'drafts'")
+        .prepare("SELECT 1 FROM messages WHERE account_id = ? AND remote_id = ? AND (folder_role = 'drafts' OR is_draft = 1)")
         .get(accountId, remoteId)
     )
   }

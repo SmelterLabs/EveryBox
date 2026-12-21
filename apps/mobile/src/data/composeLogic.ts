@@ -344,3 +344,54 @@ export function matchesSearchFilters(
   }
   return true
 }
+
+// ---- Synced server drafts ---------------------------------------------------------------------
+
+export interface SourceDraftRef {
+  /** Mobile thread ID (`${accountId}::${remoteOrDesktopThreadId}`). */
+  threadId: string
+  /** Mobile message ID (`${accountId}|${remoteOrDesktopMessageId}`). */
+  messageId: string
+  /** True when the synced draft's original rich HTML & inline images should be kept as-is. */
+  preserveHtml?: boolean
+  /** Attachment IDs from the synced draft that should still be sent. */
+  keepAttachmentIds?: string[]
+}
+
+/** Finds the latest unsent draft message in a conversation, if any. */
+export function findDraftMessage<T extends { folderRole?: string }>(
+  threadFolderRole: string,
+  messages: readonly T[]
+): T | undefined {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i].folderRole === 'drafts') return messages[i]
+  }
+  return threadFolderRole === 'drafts' && messages.length > 0 ? messages[messages.length - 1] : undefined
+}
+
+/** Strips mobile account prefixes to recover Desktop thread and message IDs for `/send`. */
+export function extractCompanionDraftIds(
+  accountId: string,
+  threadId: string,
+  messageId: string
+): { desktopThreadId: string; desktopMessageId: string } {
+  const threadPrefix = `${accountId}::`
+  const msgPrefix = `${accountId}|`
+  const desktopThreadId = threadId.startsWith(threadPrefix)
+    ? threadId.slice(threadPrefix.length)
+    : threadId.includes('::')
+      ? threadId.slice(threadId.indexOf('::') + 2)
+      : threadId
+  const desktopMessageId = messageId.startsWith(msgPrefix) ? messageId.slice(msgPrefix.length) : messageId
+  return { desktopThreadId, desktopMessageId }
+}
+
+/** True when a draft carries rich HTML formatting or inline images beyond plain paragraphs. */
+export function hasRichHtmlDraft(bodyHtml: string | undefined): boolean {
+  const raw = (bodyHtml || '').trim()
+  if (!raw) return false
+  return (
+    /<(?:img|table|thead|tbody|tr|td|th|style|h[1-6]|ul|ol|li|blockquote|a|hr|font)\b/i.test(raw) ||
+    /\bstyle\s*=/i.test(raw)
+  )
+}

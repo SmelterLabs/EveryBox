@@ -49,7 +49,9 @@ import {
   attachmentLimitBytes,
   attachmentLimitError,
   completeRecipient,
+  findDraftMessage,
   formatScheduleLabel,
+  hasRichHtmlDraft,
   insertAtCursor,
   scheduleTimeError,
   type OutgoingAttachment
@@ -183,6 +185,8 @@ export default function ComposerScreen() {
   // account and recipient come from that thread.
   const params = useLocalSearchParams<{
     draftId?: string
+    sourceDraftThreadId?: string
+    sourceDraftMessageId?: string
     threadId?: string
     to?: string
     cc?: string
@@ -223,7 +227,31 @@ export default function ComposerScreen() {
     }
   }, [params.draftId, drafts, isDemoMode])
 
-  const effectiveThreadId = existingDraft?.threadId || params.threadId
+  const sourceDraftThread = useMobileStore((s) =>
+    params.sourceDraftThreadId ? s.threads.find((t) => t.id === params.sourceDraftThreadId) : undefined
+  )
+  const sourceDraftMessages = useMemo(() => {
+    if (!sourceDraftThread) return []
+    if (isDemoMode || sourceDraftThread.messages.length > 0) return sourceDraftThread.messages
+    try {
+      return loadThreadMessages(sourceDraftThread.id)
+    } catch {
+      return []
+    }
+  }, [sourceDraftThread, isDemoMode])
+  const sourceDraftMsg = useMemo(() => {
+    if (!sourceDraftThread || sourceDraftMessages.length === 0) return undefined
+    if (params.sourceDraftMessageId) {
+      const hit = sourceDraftMessages.find((m) => m.id === params.sourceDraftMessageId)
+      if (hit) return hit
+    }
+    return findDraftMessage(sourceDraftThread.folderRole, sourceDraftMessages)
+  }, [sourceDraftThread, sourceDraftMessages, params.sourceDraftMessageId])
+  const sourceDraftIsReply = Boolean(sourceDraftThread && sourceDraftMessages.length > 1)
+  const sourceDraftHasRichHtml = Boolean(sourceDraftMsg && hasRichHtmlDraft(sourceDraftMsg.bodyHtml))
+
+  const effectiveThreadId =
+    existingDraft?.threadId || (sourceDraftIsReply ? sourceDraftThread?.id : undefined) || params.threadId
   const replyThread = useMobileStore((s) =>
     effectiveThreadId ? s.threads.find((t) => t.id === effectiveThreadId) : undefined
   )
@@ -238,7 +266,7 @@ export default function ComposerScreen() {
     }
   }, [replyThread, isDemoMode])
 
-  const mode = normalizeMode(existingDraft?.mode || params.mode)
+  const mode = normalizeMode(existingDraft?.mode || (sourceDraftIsReply ? 'reply' : params.mode))
   const latestReplyMsg = replyMessages[replyMessages.length - 1]
 
   const derivedRecipients = useMemo(() => {
@@ -248,6 +276,7 @@ export default function ComposerScreen() {
 
   const initialAccId =
     existingDraft?.accountId ||
+    sourceDraftThread?.accountId ||
     replyThread?.accountId ||
     (offeredAccountId && accounts.some((a) => a.id === offeredAccountId && a.isEnabled) ? offeredAccountId : undefined) ||
     (focusAccountId !== 'all' ? focusAccountId : accounts[0]?.id) ||
@@ -255,6 +284,7 @@ export default function ComposerScreen() {
 
   const initialSubject = (() => {
     if (existingDraft?.subject) return existingDraft.subject
+    if (sourceDraftThread) return sourceDraftThread.subject || ''
     if (params.subject) return params.subject
     if (replyThread) {
       if (mode === 'forward') return formatForwardSubject(replyThread.subject)
@@ -265,6 +295,7 @@ export default function ComposerScreen() {
 
   const initialBody = (() => {
     if (existingDraft) return existingDraft.bodyText
+    if (sourceDraftMsg) return sourceDraftMsg.body || ''
     if (params.body !== undefined && params.body !== '') return params.body
     if (replyThread) {
       if (mode === 'forward') return buildForwardedBody(replyThread.subject, latestReplyMsg)
@@ -273,13 +304,29 @@ export default function ComposerScreen() {
     return ''
   })()
 
-  const initialTo = existingDraft ? existingDraft.toText : derivedRecipients.to
-  const initialCc = existingDraft ? existingDraft.ccText : derivedRecipients.cc
-  const initialBcc = existingDraft ? existingDraft.bccText : params.bcc || ''
+  const initialTo = existingDraft
+    ? existingDraft.toText
+    : sourceDraftMsg
+      ? (sourceDraftMsg.toAddresses ?? []).map((a) => a.email).filter(Boolean).join(', ')
+      : derivedRecipients.to
+  const initialCc = existingDraft
+    ? existingDraft.ccText
+    : sourceDraftMsg
+      ? (sourceDraftMsg.ccAddresses ?? []).map((a) => a.email).filter(Boolean).join(', ')
+      : derivedRecipients.cc
+  const initialBcc = existingDraft
+    ? existingDraft.bccText
+    : sourceDraftMsg
+      ? (sourceDraftMsg.bccAddresses ?? []).map((a) => a.email).filter(Boolean).join(', ')
+      : params.bcc || ''
 
+  const latestSourceExternal = sourceDraftIsReply
+    ? [...sourceDraftMessages].reverse().find((m) => m.id !== sourceDraftMsg?.id && !m.isSelf)
+    : undefined
   const effectiveInReplyTo =
     existingDraft?.inReplyTo ||
     params.inReplyTo ||
+    latestSourceExternal?.messageIdHeader ||
     (mode === 'reply' || mode === 'replyAll' ? latestReplyMsg?.messageIdHeader : undefined) ||
     undefined
   const effectiveReferences =
@@ -311,6 +358,23 @@ export default function ComposerScreen() {
   const [attachments, setAttachments] = useState<OutgoingAttachment[]>([])
   const attachmentsRef = useRef<OutgoingAttachment[]>([])
   attachmentsRef.current = attachments
+  const [keptDraftAttachments, setKeptDraftAttachments] = useState<
+    Array<{ id?: string; filename: string; sizeLabel: string; mimeType?: string }>
+  >(() => sourceDraftMsg?.attachments ?? [])
+  const initialSourceBodyRef = useRef(sourceDraftMsg?.body ?? '')
+  const sourceDraftUnmodified =
+    Boolean(sourceDraftMsg) &&
+    toInput === initialTo &&
+    ccInput === initialCc &&
+    bccInput === initialBcc &&
+    subject === initialSubject &&
+    body === initialSourceBodyRef.current &&
+    attachments.length === 0
+  const preserveSourceDraftHtml = Boolean(
+    sourceDraftMsg &&
+      sourceDraftHasRichHtml &&
+      body === initialSourceBodyRef.current
+  )
   const [picking, setPicking] = useState(false)
   const [focusedField, setFocusedField] = useState<'to' | 'cc' | 'bcc' | null>(null)
   const [bodySelection, setBodySelection] = useState<{ start: number; end: number } | undefined>(undefined)
@@ -324,9 +388,9 @@ export default function ComposerScreen() {
   )
 
   const activeAccount = accounts.find((a) => a.id === accountId) || accounts[0]
-  const modeLabel = replyThread ? formatModeLabel(mode) : 'New Message'
+  const modeLabel = sourceDraftMsg ? 'Draft' : replyThread ? formatModeLabel(mode) : 'New Message'
   const filledByLink =
-    !replyThread && !existingDraft && Boolean(params.to || params.subject || params.body)
+    !replyThread && !existingDraft && !sourceDraftMsg && Boolean(params.to || params.subject || params.body)
 
   const hasDraftContent = Boolean(
     toInput.trim() || ccInput.trim() || bccInput.trim() || subject.trim() || body.trim()
@@ -397,7 +461,7 @@ export default function ComposerScreen() {
       didMountRef.current = true
       return
     }
-    if (closedOrSentRef.current || !activeAccount) return
+    if (closedOrSentRef.current || !activeAccount || sourceDraftUnmodified) return
 
     if (saveTimerRef.current) clearTimeout(saveTimerRef.current)
 
@@ -414,11 +478,11 @@ export default function ComposerScreen() {
     return () => {
       if (saveTimerRef.current) clearTimeout(saveTimerRef.current)
     }
-  }, [accountId, toInput, ccInput, bccInput, subject, body])
+  }, [accountId, toInput, ccInput, bccInput, subject, body, sourceDraftUnmodified])
 
   const handleClose = () => {
     if (saveTimerRef.current) clearTimeout(saveTimerRef.current)
-    if (!hasDraftContent) {
+    if (!hasDraftContent || sourceDraftUnmodified) {
       closedOrSentRef.current = true
       discardPickedFiles(attachmentsRef.current)
       router.back()
@@ -523,6 +587,9 @@ export default function ComposerScreen() {
     deleteLocalDraft(draftIdRef.current)
 
     void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success)
+    const keepAttachmentIds = keptDraftAttachments
+      .map((a) => a.id)
+      .filter((attId): attId is string => Boolean(attId))
     sendComposedEmailWithUndo({
       accountId: activeAccount.id,
       to: toInput.trim(),
@@ -532,10 +599,21 @@ export default function ComposerScreen() {
       body,
       inReplyTo: effectiveInReplyTo,
       references: effectiveReferences,
+      gmailThreadId: sourceDraftIsReply && sourceDraftThread ? sourceDraftThread.id.split('::')[1] : undefined,
       sendAfter: scheduleAt ?? undefined,
       scheduledLabel: scheduleAt !== null ? formatScheduleLabel(scheduleAt, Date.now()) : undefined,
       draftId: draftIdRef.current,
-      attachments
+      attachments,
+      ...(sourceDraftThread && sourceDraftMsg
+        ? {
+            sourceDraft: {
+              threadId: sourceDraftThread.id,
+              messageId: sourceDraftMsg.id,
+              preserveHtml: preserveSourceDraftHtml,
+              keepAttachmentIds
+            }
+          }
+        : {})
     })
     router.back()
   }
@@ -812,6 +890,46 @@ export default function ComposerScreen() {
           <Pressable onPress={() => setScheduleAt(null)} accessibilityRole="button" hitSlop={8}>
             <Text style={[styles.clearLink, { color: theme.accentText }]}>Clear</Text>
           </Pressable>
+        </View>
+      )}
+
+      {sourceDraftHasRichHtml && (
+        <Text
+          style={[
+            styles.linkNotice,
+            { color: theme.textSecondary, borderBottomColor: theme.borderSubtle }
+          ]}
+        >
+          {preserveSourceDraftHtml
+            ? 'Formatted draft: original layout & inline images will be kept if you only change recipients or subject.'
+            : 'Draft text edited: message will send as plain text (existing attachments are still kept).'}
+        </Text>
+      )}
+
+      {keptDraftAttachments.length > 0 && (
+        <View style={[styles.keptAttStrip, { borderBottomColor: theme.borderSubtle }]}>
+          {keptDraftAttachments.map((att, idx) => (
+            <View
+              key={att.id || `${att.filename}-${idx}`}
+              style={[styles.keptAttChip, { backgroundColor: theme.bgElevated, borderColor: theme.borderSubtle }]}
+            >
+              <Paperclip size={13} color={theme.accentText} strokeWidth={2.1} />
+              <Text numberOfLines={1} style={[styles.keptAttName, { color: theme.textPrimary }]}>
+                {att.filename}
+              </Text>
+              <Text style={[styles.keptAttSize, { color: theme.textMuted }]}>{att.sizeLabel}</Text>
+              <Pressable
+                onPress={() =>
+                  setKeptDraftAttachments((prev) => prev.filter((_, i) => i !== idx))
+                }
+                hitSlop={8}
+                accessibilityRole="button"
+                accessibilityLabel={`Remove ${att.filename}`}
+              >
+                <X size={13} color={theme.textMuted} />
+              </Pressable>
+            </View>
+          ))}
         </View>
       )}
 
@@ -1138,6 +1256,26 @@ const styles = StyleSheet.create({
     paddingVertical: 8,
     borderBottomWidth: StyleSheet.hairlineWidth
   },
+  keptAttStrip: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 8,
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+    borderBottomWidth: StyleSheet.hairlineWidth
+  },
+  keptAttChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    maxWidth: '100%',
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 8,
+    borderWidth: 1
+  },
+  keptAttName: { fontSize: 12.5, fontWeight: '600', maxWidth: 180 },
+  keptAttSize: { fontSize: 11.5 },
   subjectRow: { paddingHorizontal: 14, paddingVertical: 10, borderBottomWidth: 1 },
   subjectInput: { fontSize: 16, fontWeight: '700' },
   scheduleBanner: {

@@ -51,16 +51,19 @@ let attachmentBytes: Buffer
 function storeMessage(opts: {
   id: string
   accountId?: string
+  threadId?: string
   subject: string
   body?: string
+  bodyHtml?: string
   from?: { name: string; email: string }
   date?: number
-  folderRole?: 'inbox' | 'archive' | 'trash'
+  isDraft?: boolean
+  folderRole?: 'inbox' | 'archive' | 'trash' | 'drafts'
   folderName?: string
   attachments?: Attachment[]
 }): { threadId: string; messageId: string } {
   const accountId = opts.accountId ?? 'acc-work'
-  const threadId = `${accountId}|thread-${opts.id}`
+  const threadId = opts.threadId ?? `${accountId}|thread-${opts.id}`
   const messageId = `${accountId}|msg-${opts.id}`
   const attachments = (opts.attachments || []).map((a) => ({ ...a, messageId }))
   db.upsertMessageAndThread(
@@ -77,14 +80,14 @@ function storeMessage(opts: {
       subject: opts.subject,
       snippet: opts.body ?? opts.subject,
       bodyText: opts.body ?? opts.subject,
-      bodyHtml: `<p>${opts.body ?? opts.subject}</p>`,
+      bodyHtml: opts.bodyHtml ?? `<p>${opts.body ?? opts.subject}</p>`,
       date: opts.date ?? Date.now() - DAY,
       isRead: true,
       isStarred: false,
-      isDraft: false,
+      isDraft: opts.isDraft ?? opts.folderRole === 'drafts',
       isSent: false,
       folderRole: opts.folderRole ?? 'inbox',
-      folderName: opts.folderName ?? 'Inbox',
+      folderName: opts.folderName ?? (opts.folderRole === 'drafts' ? 'Drafts' : 'Inbox'),
       labels: ['INBOX'],
       category: 'people',
       hasAttachments: attachments.length > 0,
@@ -598,5 +601,118 @@ describe('Companion Bridge: trusted picture senders', () => {
     expect(blockRes.status).toBe(200)
     expect(blockRes.json).toMatchObject({ ok: true, blockRemoteImages: true })
     expect(db.getSettings().privacy.blockRemoteImages).toBe(true)
+  })
+})
+
+describe('Companion Bridge: sending synced drafts', () => {
+  it('preserves rich HTML, keeps selected non-inline attachments, and forwards draft cleanup IDs', async () => {
+    const device = await pair()
+    const inlineImg: Attachment = {
+      id: 'att-inline',
+      messageId: '',
+      filename: 'photo.png',
+      mimeType: 'image/png',
+      size: 512,
+      isInline: true,
+      remoteAttachmentId: 'part-inline'
+    }
+    const keptDoc = pdf('att-keep', 2048)
+    const droppedDoc: Attachment = { ...pdf('att-drop', 1024), filename: 'Old notes.pdf' }
+    const richHtml = '<div><h2>Update</h2><img src="data:image/png;base64,AAAA" /></div>'
+    const draft = storeMessage({
+      id: 'draft-1',
+      subject: 'Trip photos',
+      body: 'Update',
+      bodyHtml: richHtml,
+      folderRole: 'drafts',
+      isDraft: false,
+      attachments: [inlineImg, keptDoc, droppedDoc]
+    })
+
+    const res = await call(device, '/send', {
+      accountId: 'acc-work',
+      to: ['sam@studio.example'],
+      subject: 'Trip photos',
+      bodyText: 'Update',
+      draftThreadId: draft.threadId,
+      draftMessageId: draft.messageId,
+      preserveDraftHtml: true,
+      keepDraftAttachmentIds: ['att-keep', 'att-inline']
+    })
+    expect(res.status).toBe(200)
+    expect(sent).toHaveLength(1)
+    expect(sent[0]).toMatchObject({
+      accountId: 'acc-work',
+      bodyHtml: richHtml,
+      draftThreadId: draft.threadId,
+      draftRemoteId: 'remote-draft-1'
+    })
+    expect(sent[0].attachments).toEqual([
+      expect.objectContaining({
+        filename: 'Q3 plan.pdf',
+        size: 2048,
+        remoteMessageId: 'remote-draft-1',
+        remoteAttachmentId: 'part-2'
+      })
+    ])
+  })
+
+  it('uses edited text when preserveDraftHtml is false and keeps multi-message threads intact', async () => {
+    const device = await pair()
+    const root = storeMessage({ id: 'thread-root', subject: 'Re: Plans', body: 'Original message', folderRole: 'inbox' })
+    const replyDraft = storeMessage({
+      id: 'reply-draft',
+      threadId: root.threadId,
+      subject: 'Re: Plans',
+      body: 'Old draft text',
+      bodyHtml: '<p>Old <b>rich</b> draft</p>',
+      folderRole: 'drafts',
+      date: Date.now()
+    })
+
+    const res = await call(device, '/send', {
+      accountId: 'acc-work',
+      to: ['jordan@partner.example'],
+      subject: 'Re: Plans',
+      bodyText: 'Updated reply text',
+      draftThreadId: replyDraft.threadId,
+      draftMessageId: replyDraft.messageId,
+      preserveDraftHtml: false
+    })
+    expect(res.status).toBe(200)
+    expect(sent[0]).toMatchObject({
+      threadId: root.threadId,
+      draftRemoteId: 'remote-reply-draft',
+      bodyText: 'Updated reply text',
+      bodyHtml: '<p>Updated reply text</p>'
+    })
+    expect(sent[0].draftThreadId).toBeUndefined()
+  })
+
+  it('rejects non-draft messages or drafts from another account', async () => {
+    const device = await pair()
+    const inboxMsg = storeMessage({ id: 'inbox-1', subject: 'Hello', folderRole: 'inbox' })
+    const otherDraft = storeMessage({ id: 'other-draft', accountId: 'acc-off', subject: 'Private', folderRole: 'drafts' })
+
+    const r1 = await call(device, '/send', {
+      accountId: 'acc-work',
+      to: ['sam@studio.example'],
+      subject: 'Hello',
+      bodyText: 'Hi',
+      draftThreadId: inboxMsg.threadId,
+      draftMessageId: inboxMsg.messageId
+    })
+    expect(r1.status).toBe(404)
+
+    const r2 = await call(device, '/send', {
+      accountId: 'acc-work',
+      to: ['sam@studio.example'],
+      subject: 'Private',
+      bodyText: 'Hi',
+      draftThreadId: otherDraft.threadId,
+      draftMessageId: otherDraft.messageId
+    })
+    expect(r2.status).toBe(404)
+    expect(sent).toHaveLength(0)
   })
 })

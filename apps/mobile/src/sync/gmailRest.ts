@@ -536,6 +536,26 @@ export async function sendGmailMessage(
   })
 }
 
+/** Removes a synced Gmail draft by its message ID after it has been sent. */
+export async function deleteGmailDraftMessage(accountId: string, gmailMessageId: string): Promise<void> {
+  const id = gmailMessageId.trim()
+  if (!id) return
+  try {
+    const { data } = await gmailFetch<{ drafts?: Array<{ id?: string; message?: { id?: string } }> }>(
+      accountId,
+      '/drafts?maxResults=100'
+    )
+    const hit = (data.drafts || []).find((d) => d.message?.id === id)
+    if (hit?.id) {
+      await gmailFetch(accountId, `/drafts/${encodeURIComponent(hit.id)}`, { method: 'DELETE' })
+      return
+    }
+  } catch {
+    // Fall back to trashing the draft message directly
+  }
+  await gmailFetch(accountId, `/messages/${encodeURIComponent(id)}/trash`, { method: 'POST' })
+}
+
 function collectAttachmentParts(part: GmailPart | undefined, out: GmailPart[]): void {
   if (!part) return
   if (part.filename && part.filename.trim().length > 0) out.push(part)

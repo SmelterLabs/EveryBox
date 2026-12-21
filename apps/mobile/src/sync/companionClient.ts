@@ -969,7 +969,7 @@ export async function discardCompanionUpload(account: StoredAccount, uploadId: s
   await callBridge(baseUrl, creds.key, creds.deviceId, '/attachment/upload', { uploadId, discard: true })
 }
 
-/** Sends through the desktop, optionally with uploaded files and at a later time the desktop keeps. */
+/** Sends through the desktop, optionally with uploaded files, a synced draft to promote, and a later send time. */
 export async function sendCompanionMessageWithExtras(
   account: StoredAccount,
   message: {
@@ -983,6 +983,10 @@ export async function sendCompanionMessageWithExtras(
     threadId?: string
     attachments?: Array<{ uploadId: string; filename: string; mimeType: string }>
     scheduleAt?: number
+    draftThreadId?: string
+    draftMessageId?: string
+    preserveDraftHtml?: boolean
+    keepDraftAttachmentIds?: string[]
   }
 ): Promise<{ scheduledId?: string }> {
   const { baseUrl, desktopAccountId } = companionTarget(account)
@@ -998,7 +1002,11 @@ export async function sendCompanionMessageWithExtras(
     references: message.references,
     threadId: message.threadId,
     ...(message.attachments?.length ? { attachments: message.attachments } : {}),
-    ...(message.scheduleAt ? { scheduleAt: message.scheduleAt } : {})
+    ...(message.scheduleAt ? { scheduleAt: message.scheduleAt } : {}),
+    ...(message.draftThreadId ? { draftThreadId: message.draftThreadId } : {}),
+    ...(message.draftMessageId ? { draftMessageId: message.draftMessageId } : {}),
+    ...(message.preserveDraftHtml ? { preserveDraftHtml: true } : {}),
+    ...(message.keepDraftAttachmentIds ? { keepDraftAttachmentIds: message.keepDraftAttachmentIds } : {})
   })
   return { scheduledId: typeof data.scheduledId === 'string' ? data.scheduledId : undefined }
 }

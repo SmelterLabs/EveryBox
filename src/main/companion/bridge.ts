@@ -1400,13 +1400,15 @@ export class CompanionBridge {
               isSelf: m.isSent,
               listUnsubscribe: formatListUnsubscribe(m.unsubscribeUrl, m.unsubscribeMailto),
               ...(invite ? { calendarInvite: invitePayload(invite, threadAccount) } : {}),
-              attachments: (m.attachments || []).map((a) => ({
-                id: a.id,
-                filename: a.filename,
-                mimeType: a.mimeType || 'application/octet-stream',
-                contentType: a.mimeType || 'application/octet-stream',
-                size: a.size || 0
-              }))
+              attachments: (m.attachments || [])
+                .filter((a) => !a.isInline)
+                .map((a) => ({
+                  id: a.id,
+                  filename: a.filename,
+                  mimeType: a.mimeType || 'application/octet-stream',
+                  contentType: a.mimeType || 'application/octet-stream',
+                  size: a.size || 0
+                }))
             }
           })
         })
@@ -2763,27 +2765,84 @@ export class CompanionBridge {
       const inReplyTo = cleanHeaderValue(body.inReplyTo)
       const references = cleanHeaderValue(body.references)
       const replyToMessageId = cleanHeaderValue(sent.replyToMessageId) || inReplyTo
+      const rawDraftThreadId = typeof body.draftThreadId === 'string' ? body.draftThreadId.trim() : ''
+      const rawDraftMessageId = typeof body.draftMessageId === 'string' ? body.draftMessageId.trim() : ''
+      const preserveDraftHtml = body.preserveDraftHtml === true
+      const keepDraftAttachmentIds = Array.isArray(body.keepDraftAttachmentIds)
+        ? body.keepDraftAttachmentIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0).slice(0, 25)
+        : null
+
+      let resolvedDraftThreadId: string | undefined
+      let resolvedDraftRemoteId: string | undefined
+      let resolvedDraftHtml: string | undefined
+      let resolvedDraftText: string | undefined
+      let draftReplyThreadId: string | undefined
+      const keptDraftAttachments: NonNullable<SendEmailPayload['attachments']> = []
+
+      if (rawDraftThreadId) {
+        const draftDetail = this.db.getThreadDetail(rawDraftThreadId)
+        const draftMsg =
+          draftDetail && draftDetail.accountId === sent.accountId
+            ? rawDraftMessageId
+              ? draftDetail.messages.find((m) => m.id === rawDraftMessageId)
+              : [...draftDetail.messages].reverse().find((m) => m.isDraft || m.folderRole === 'drafts')
+            : undefined
+        if (!draftDetail || !draftMsg || (!draftMsg.isDraft && draftMsg.folderRole !== 'drafts')) {
+          return { status: 404, body: { ok: false, error: 'Draft not found' } }
+        }
+        resolvedDraftRemoteId = draftMsg.remoteId
+        if (draftDetail.messages.length === 1) {
+          resolvedDraftThreadId = draftDetail.id
+        } else {
+          draftReplyThreadId = draftDetail.id
+        }
+        if (preserveDraftHtml && draftMsg.bodyHtml?.trim()) {
+          resolvedDraftHtml = draftMsg.bodyHtml
+          resolvedDraftText = draftMsg.bodyText || ''
+        }
+        if (keepDraftAttachmentIds && keepDraftAttachmentIds.length > 0) {
+          const wanted = new Set(keepDraftAttachmentIds)
+          for (const a of draftMsg.attachments || []) {
+            if (a.isInline || !wanted.has(a.id)) continue
+            keptDraftAttachments.push({
+              id: a.id,
+              filename: a.filename,
+              mimeType: a.mimeType || 'application/octet-stream',
+              size: a.size || 0,
+              localPath: a.localPath,
+              remoteMessageId: draftMsg.remoteId,
+              remoteAttachmentId: a.remoteAttachmentId
+            })
+          }
+        }
+      }
+
       const replyThread = sent.threadId
         ? typeof this.db.getThreadMetadata === 'function'
           ? this.db.getThreadMetadata(sent.threadId)
           : this.db.getThreadDetail(sent.threadId)
         : null
-      const threadId = sent.threadId && replyThread?.accountId === sent.accountId ? sent.threadId : undefined
+      const threadId =
+        (sent.threadId && replyThread?.accountId === sent.accountId ? sent.threadId : undefined) || draftReplyThreadId
 
-      const escapedText = sent.bodyText.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+      const finalBodyText = sent.bodyText.trim() ? sent.bodyText : resolvedDraftText ?? sent.bodyText
+      const escapedText = finalBodyText.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+      const allAttachments = [...keptDraftAttachments, ...uploads.attachments]
       const payload: SendEmailPayload & { inReplyTo?: string; references?: string } = {
         accountId: sent.accountId,
         to: sent.to,
         cc: sent.cc || [],
         bcc: sent.bcc || [],
         subject: sent.subject || '(No subject)',
-        bodyHtml: `<p>${escapedText.replace(/\n/g, '<br/>')}</p>`,
-        bodyText: sent.bodyText,
+        bodyHtml: resolvedDraftHtml || `<p>${escapedText.replace(/\n/g, '<br/>')}</p>`,
+        bodyText: finalBodyText,
         ...(replyToMessageId ? { replyToMessageId } : {}),
         ...(inReplyTo ? { inReplyTo } : {}),
         ...(references ? { references } : {}),
         ...(threadId ? { threadId } : {}),
-        ...(uploads.attachments.length > 0 ? { attachments: uploads.attachments } : {}),
+        ...(resolvedDraftThreadId ? { draftThreadId: resolvedDraftThreadId } : {}),
+        ...(resolvedDraftRemoteId ? { draftRemoteId: resolvedDraftRemoteId } : {}),
+        ...(allAttachments.length > 0 ? { attachments: allAttachments } : {}),
         ...(scheduleAt ? { scheduleAt } : {})
       }
       const result = await this.syncManager.sendEmail(payload)
