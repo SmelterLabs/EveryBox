@@ -79,7 +79,7 @@ Open the **Calendar** tab and click **Import / Export**:
 Open **Settings › AI** to choose your preferred engine:
 - **Ollama / LM Studio** (100% local on your PC)
 - **Claude CLI / Codex CLI / Antigravity CLI** (uses your existing subscription). EveryBox runs these tools with their command, file, web and app tools switched off, so an email cannot make them do anything on your PC. If one reaches for a tool anyway, EveryBox stops it and tells you instead of showing its answer; that usually means the email contains instructions aimed at the AI. Codex CLI and Antigravity CLI run when you ask for something (a summary, a draft, the AI Assistant), not on mail that just arrives.
-- Optional **Anthropic / Gemini / OpenAI** API keys
+- Optional **Anthropic / Gemini / OpenAI** API keys. With an Anthropic key, EveryBox writes with Claude Sonnet 5.6 and does quick background checks with Claude Haiku 5.5; pick another model in the list that appears once your key is saved. The Android app uses Claude Haiku 5.5 unless you enter another model.
 
 For a local OpenAI-compatible server (llama.cpp, vLLM), click **Detect** or enter its address. EveryBox sends mail only to the address you saved; with no address saved, background AI does not run.
 

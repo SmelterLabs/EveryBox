@@ -46,7 +46,7 @@ function makeBaseAiSettings(overrides: Partial<AISettings> = {}): AISettings {
     ollamaModel: 'llama3.2',
     lmStudioUrl: 'http://127.0.0.1:1234',
     lmStudioModel: 'local-model',
-    anthropicModel: 'claude-sonnet-4-5',
+    anthropicModel: 'claude-sonnet-5-6',
     geminiModel: 'gemini-2.5-flash',
     openaiModel: 'gpt-4.1-mini',
     grokModel: 'grok-3-mini',

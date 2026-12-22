@@ -1,3 +1,11 @@
+import {
+  ANTHROPIC_FAST_MODEL,
+  ANTHROPIC_MESSAGES_URL,
+  anthropicFailure,
+  anthropicText,
+  buildAnthropicRequest,
+  currentAnthropicModel
+} from '@everybox/shared'
 import { deleteSecret, getSecret, setSecret } from '../../modules/everybox-mail-native/src'
 import type { MobileThreadItem, VoiceToneKey } from '../data/demoData'
 
@@ -29,7 +37,7 @@ export const AI_PROVIDER_DEFAULTS: Record<
   },
   anthropic: {
     label: 'Anthropic (Claude)',
-    defaultModel: 'claude-haiku-4-5-20251001',
+    defaultModel: ANTHROPIC_FAST_MODEL,
     needsKey: true,
     hint: 'Direct device-to-Anthropic HTTPS with your own API key stored in Android Keystore.'
   },
@@ -112,26 +120,25 @@ async function runCompletion(
   }
 
   if (config.provider === 'anthropic') {
-    const resp = await fetchWithTimeout('https://api.anthropic.com/v1/messages', {
+    const resp = await fetchWithTimeout(ANTHROPIC_MESSAGES_URL, {
       method: 'POST',
-      headers: {
-        'x-api-key': apiKey!,
-        'anthropic-version': '2023-06-01',
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify({
-        model,
-        max_tokens: 600,
+      ...buildAnthropicRequest({
+        apiKey: apiKey!,
+        model: currentAnthropicModel(model),
+        answerTokens: 600,
         system: systemPrompt,
-        messages: [{ role: 'user', content: userPrompt }]
+        content: userPrompt
       })
     })
     if (!resp.ok) {
       const txt = await resp.text().catch(() => '')
       throw new Error(`Anthropic ${resp.status}: ${txt.slice(0, 140)}`)
     }
-    const data = (await resp.json()) as { content?: Array<{ text?: string }> }
-    return (data.content?.[0]?.text || '').trim()
+    const data = (await resp.json()) as { content?: unknown; stop_reason?: string }
+    const text = anthropicText(data).trim()
+    const failure = anthropicFailure(data.stop_reason, text)
+    if (failure) throw new Error(failure.message)
+    return text
   }
 
   if (config.provider === 'gemini') {

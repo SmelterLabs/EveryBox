@@ -1282,7 +1282,7 @@ describe('6. PR Review Regression Fixes: Autopilot delete toasts, intranet/IPv6 
         claudeCliModel: 'sonnet',
         codexCliModel: 'default',
         antigravityCliModel: 'default',
-        anthropicModel: 'claude-sonnet-4-5',
+        anthropicModel: 'claude-sonnet-5-6',
         geminiModel: 'gemini-2.5-flash',
         openaiModel: 'gpt-4.1-mini',
         grokModel: 'grok-3-mini',

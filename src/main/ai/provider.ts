@@ -5,6 +5,14 @@ import { homedir, tmpdir } from 'os'
 import { dirname, join } from 'path'
 import { promisify } from 'util'
 import type { AISettings, DiscoveredModel, LocalAIStatus } from '../../shared/types'
+import {
+  ANTHROPIC_DEFAULT_MODEL,
+  ANTHROPIC_FAST_MODEL,
+  ANTHROPIC_MESSAGES_URL,
+  anthropicFailure,
+  anthropicText,
+  buildAnthropicRequest
+} from '../../../packages/shared/src/anthropic'
 import type { SecretStore } from '../security/secrets'
 import type { AIImageInput } from './images'
 import { POWERSHELL_EXE, TASKKILL_EXE, WHERE_EXE, pickCliCandidate } from '../security/guards'
@@ -489,20 +497,26 @@ function readOpenAiSseStream(res: Response, onToken: AIStreamCallback): Promise<
   )
 }
 
-function readAnthropicSseStream(res: Response, onToken: AIStreamCallback): Promise<string> {
-  return readSseStream(
+async function readAnthropicSseStream(
+  res: Response,
+  onToken: AIStreamCallback
+): Promise<{ text: string; stopReason?: string }> {
+  let stopReason: string | undefined
+  const text = await readSseStream(
     res,
     onToken,
     (parsed) => {
+      const delta = parsed.delta as { type?: string; text?: string; stop_reason?: string } | undefined
+      if (parsed.type === 'message_delta') stopReason = delta?.stop_reason ?? stopReason
       if (parsed.type !== 'content_block_delta') return undefined
-      const delta = parsed.delta as { type?: string; text?: string } | undefined
       return delta?.type === 'text_delta' ? delta.text : undefined
     },
     (parsed) => {
-      const content = parsed.content as { text?: string }[] | undefined
-      return content?.[0]?.text || ''
+      stopReason = parsed.stop_reason as string | undefined
+      return anthropicText(parsed)
     }
   )
+  return { text, stopReason }
 }
 
 function readGeminiSseStream(res: Response, onToken: AIStreamCallback): Promise<string> {
@@ -1577,7 +1591,7 @@ function selectFastAISettings(settings: AISettings): AISettings {
     }
     case 'anthropic': {
       if (/haiku/i.test(settings.anthropicModel || '')) return settings
-      const candidate = 'claude-haiku-4-5'
+      const candidate = ANTHROPIC_FAST_MODEL
       if (isFastModelRejected('anthropic', candidate)) return settings
       return { ...settings, anthropicModel: candidate }
     }
@@ -2164,32 +2178,43 @@ async function completeAIInner(
           { type: 'text', text: req.prompt }
         ]
       : req.prompt
+    const model = settings.anthropicModel || ANTHROPIC_DEFAULT_MODEL
+    const request = buildAnthropicRequest({
+      apiKey: key,
+      model,
+      answerTokens: req.maxTokens || 1200,
+      system,
+      content: anthropicContent,
+      stream: wantStream
+    })
     const res = await fetchWithRetry(
       () =>
-        fetch('https://api.anthropic.com/v1/messages', {
+        fetch(ANTHROPIC_MESSAGES_URL, {
           method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'x-api-key': key,
-            'anthropic-version': '2023-06-01'
-          },
-          body: JSON.stringify({
-            model: settings.anthropicModel || 'claude-sonnet-4-5',
-            max_tokens: req.maxTokens || 1200,
-            stream: wantStream ? true : undefined,
-            system,
-            messages: [{ role: 'user', content: anthropicContent }]
-          }),
+          ...request,
           signal: combineAbortSignals(60_000, effectiveSignal)
         }),
       { provider: 'anthropic', label: 'Anthropic API', signal: effectiveSignal }
     )
-    const text = wantStream
-      ? await readAnthropicSseStream(res, onToken)
-      : ((await res.json()) as { content?: { text?: string }[] }).content?.[0]?.text || ''
+    let text: string
+    let stopReason: string | undefined
+    if (wantStream) {
+      ;({ text, stopReason } = await readAnthropicSseStream(res, onToken))
+    } else {
+      const message = (await res.json()) as { content?: unknown; stop_reason?: string }
+      text = anthropicText(message)
+      stopReason = message.stop_reason
+    }
+    const failure = anthropicFailure(stopReason, text)
+    if (failure) {
+      throw new AIProviderError(failure.message, {
+        category: failure.retryable ? 'transient' : 'permanent',
+        provider: 'anthropic'
+      })
+    }
     return {
       text,
-      providerLabel: `Claude (${settings.anthropicModel})`
+      providerLabel: `Claude (${model})`
     }
   }
 

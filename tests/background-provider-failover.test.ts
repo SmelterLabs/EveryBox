@@ -41,7 +41,7 @@ function makeBaseAiSettings(overrides: Partial<AISettings> = {}): AISettings {
     ollamaModel: 'llama3.2',
     lmStudioUrl: 'http://127.0.0.1:1234',
     lmStudioModel: 'local-model',
-    anthropicModel: 'claude-sonnet-4-5',
+    anthropicModel: 'claude-sonnet-5-6',
     geminiModel: 'gemini-2.5-flash',
     openaiModel: 'gpt-4.1-mini',
     grokModel: 'grok-3-mini',
@@ -210,7 +210,7 @@ describe('completeAI HTTP retry backoff and explicit background failover', () =>
 
   it('routes background calls to explicit backgroundProvider when primary is an agent CLI, and uses fast model in completeFastAI', async () => {
     const fetchMock = vi.fn<typeof fetch>().mockResolvedValueOnce(
-      jsonResponse({ content: [{ text: 'YES' }] })
+      jsonResponse({ content: [{ type: 'text', text: 'YES' }], stop_reason: 'end_turn' })
     )
     globalThis.fetch = fetchMock
 
@@ -219,7 +219,7 @@ describe('completeAI HTTP retry backoff and explicit background failover', () =>
       makeBaseAiSettings({
         provider: 'codex-cli',
         backgroundProvider: 'anthropic',
-        anthropicModel: 'claude-sonnet-4-5'
+        anthropicModel: 'claude-sonnet-5-6'
       }),
       makeSecrets({ 'ai_key:anthropic': 'sk-ant-valid' })
     )
@@ -228,7 +228,7 @@ describe('completeAI HTTP retry backoff and explicit background failover', () =>
     expect(fetchMock).toHaveBeenCalledTimes(1)
     expect(String(fetchMock.mock.calls[0][0])).toContain('api.anthropic.com')
     const sentBody = JSON.parse(String(fetchMock.mock.calls[0][1]?.body))
-    expect(sentBody.model).toBe('claude-haiku-4-5')
+    expect(sentBody.model).toBe('claude-haiku-5-5')
   })
 
   it('fails over to explicit backgroundProvider when primary exhausts transient retries', async () => {
@@ -237,7 +237,7 @@ describe('completeAI HTTP retry backoff and explicit background failover', () =>
       .mockResolvedValueOnce(textResponse('overloaded', 503))
       .mockResolvedValueOnce(textResponse('overloaded', 503))
       .mockResolvedValueOnce(textResponse('overloaded', 503))
-      .mockResolvedValueOnce(jsonResponse({ content: [{ text: 'Fallback succeeded' }] }))
+      .mockResolvedValueOnce(jsonResponse({ content: [{ type: 'text', text: 'Fallback succeeded' }], stop_reason: 'end_turn' }))
     globalThis.fetch = fetchMock
 
     const promise = completeAI(

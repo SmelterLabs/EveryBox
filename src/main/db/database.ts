@@ -51,6 +51,7 @@ import type {
 import { cleanSnippet, repairMojibake } from '../../shared/html-entities'
 import { walkHtml } from '../../shared/html-text'
 import { dedupeThreadMessages, type ThreadLookup } from '../mail/threading'
+import { ANTHROPIC_DEFAULT_MODEL, currentAnthropicModel } from '../../../packages/shared/src/anthropic'
 import { cleanEmailAddress } from '../../../packages/shared/src/classifier'
 import { isRemovedFromMeeting, selfAnswerOnEvent } from '../../../packages/shared/src/invite-actions'
 import { CREATE_MESSAGES_TABLE_SQL, relayoutMessagesTable } from './messages-layout'
@@ -99,7 +100,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
     claudeCliModel: 'sonnet',
     codexCliModel: 'default',
     antigravityCliModel: 'default',
-    anthropicModel: 'claude-sonnet-4-5',
+    anthropicModel: ANTHROPIC_DEFAULT_MODEL,
     geminiModel: 'gemini-2.5-flash',
     openaiModel: 'gpt-4.1-mini',
     grokModel: 'grok-3-mini',
@@ -1474,6 +1475,7 @@ export class GlassmailDB {
         ai: {
           ...DEFAULT_SETTINGS.ai,
           ...(parsed.ai || {}),
+          anthropicModel: currentAnthropicModel(String(parsed.ai?.anthropicModel || ANTHROPIC_DEFAULT_MODEL)),
           decision: {
             ...DEFAULT_SETTINGS.ai.decision!,
             ...(parsed.ai?.decision || {})

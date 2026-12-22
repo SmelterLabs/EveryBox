@@ -25,7 +25,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Phone Sync invite and calendar support:** The desktop bridge answers invites, checks for conflicts, removes cancelled meetings, proposes a new time, forwards an invite and updates a calendar event for a paired phone.
 - **Phone Sync folder and move support:** The desktop bridge lists, creates, renames and deletes custom folders for a paired phone, moves conversations to any folder or another shared account, and includes each message's folder in synced conversations.
 
+### Fixed
+- **Claude with your own API key works again:** The default model, Claude Sonnet 4.5, was retired by Anthropic. EveryBox now uses Claude Sonnet 5.6, and a saved setting that still names the retired model is moved automatically.
+- **No more blank or cut-off answers from newer Claude models:** EveryBox reads the answer correctly when Claude thinks first, leaves room for it, and shows a clear message if Claude declines or returns nothing.
+
 ### Changed
+- **Claude Haiku 5.5 for quick Claude API work:** Fast background checks on desktop, and the Android app's default for a newly chosen Anthropic provider, move from Claude Haiku 4.5 to Claude Haiku 5.5.
 - **Android calendar navigation:** The day strip shows the week that holds the selected day, starting on Sunday, and deleting an event asks first.
 - **Android inbox header:** The folder switcher sheet is replaced by the folder pane, and the static "Swipe to triage" label is removed.
 - **Android search scope:** The "Search all accounts" switch is replaced by an account filter chip, and the hidden-pictures notice in a message now explains why they are hidden.

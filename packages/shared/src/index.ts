@@ -1,4 +1,5 @@
 export * from './types'
+export * from './anthropic'
 export * from './themes'
 export * from './html-entities'
 export * from './html-text'
