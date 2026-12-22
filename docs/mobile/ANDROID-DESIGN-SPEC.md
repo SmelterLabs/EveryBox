@@ -1,6 +1,6 @@
 # EveryBox — Android Design Specification
 
-> **Status:** Design Spec v1.1 — Reconciled with `PRODUCT.md`, `DESIGN.md`, and `docs/mobile/ARCHITECTURE-PLAN.md`
+> **Status:** Design Spec v1.1 — Reconciled with `PRODUCT.md`, `DESIGN.md`, and `docs/mobile/ARCHITECTURE.md`
 > **Creative North Star:** *"The Calm Nordic Tray"* (Nordic Prism visual identity)
 > **Surface Mode:** Operate (Material Design 3 native Android)
 > **Implementation Stack:** React Native (New Architecture / Fabric) + Expo SDK 53+ CNG (`@shopify/flash-list`, `react-native-gesture-handler`, `react-native-reanimated`, `react-native-webview`) + `everybox-mail-native` Kotlin module
