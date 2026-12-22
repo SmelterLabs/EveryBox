@@ -1,3 +1,4 @@
+import { regionLocale } from '../../../shared/region'
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useShallow } from 'zustand/react/shallow'
 import {
@@ -36,7 +37,7 @@ import {
 import { useAppStore } from '../store/useAppStore'
 import { usePaneZoom } from '../hooks/usePaneZoom'
 import { useInstantRowHover } from '../hooks/useInstantRowHover'
-import { getDateGroupLabel } from '../utils/dateGroups'
+import { dateGroupsKey, getDateGroupLabel } from '../utils/dateGroups'
 import { isMac } from '../utils/platform'
 import { folderDisplayName } from '../utils/messageFolder'
 import { buildReplyComposerState } from '../utils/replyHelper'
@@ -55,9 +56,9 @@ function formatTime(ms: number): string {
   const now = new Date()
   const isToday = d.toDateString() === now.toDateString()
   if (isToday) {
-    return d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
+    return d.toLocaleTimeString(regionLocale(), { hour: 'numeric', minute: '2-digit' })
   }
-  return d.toLocaleDateString([], { month: 'short', day: 'numeric' })
+  return d.toLocaleDateString(regionLocale(), { month: 'short', day: 'numeric' })
 }
 
 function initials(name: string): string {
@@ -191,6 +192,9 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
   } = useAppStore(
     useShallow((s) => ({
       showDateGroups: s.settings?.showDateGroups !== false,
+      // Read so that a change in Settings redraws the list's dates
+      dateFormat: s.settings?.dateFormat,
+      firstDaySetting: s.settings?.firstDayOfWeek,
       accountRowStyle: s.settings?.accountRowStyle || 'gradient',
       listDensity: (s.settings?.listDensity || 'expanded') as ListDensity,
       settingsOpen: s.settingsOpen,
@@ -345,6 +349,7 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
     return copy
   }, [threads, inboxFilter, sortField, sortDir])
 
+  const regionKey = dateGroupsKey()
   const grouped = useMemo(() => {
     if (!showDateGroups) {
       return { '': sortedThreads }
@@ -375,7 +380,7 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
       acc[b].push(t)
       return acc
     }, {})
-  }, [sortedThreads, sortField, sortDir, showDateGroups])
+  }, [sortedThreads, sortField, sortDir, showDateGroups, regionKey])
 
   const visibleThreadIds = useMemo(() => {
     const ids: string[] = []
@@ -1516,7 +1521,7 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
                     <div className="mt-1 text-[11px]" style={{ color: isFailed ? 'var(--danger)' : 'var(--accent-text)' }}>
                       {isFailed
                         ? s.error || 'Scheduled send failed'
-                        : `Sends ${new Date(s.sendAt).toLocaleString()}`}
+                        : `Sends ${new Date(s.sendAt).toLocaleString(regionLocale())}`}
                     </div>
                   </div>
                 )

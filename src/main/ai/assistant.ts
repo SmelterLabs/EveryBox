@@ -1,3 +1,4 @@
+import { DEFAULT_WORKING_HOURS, calendarLocale, daysIntoWeek, firstDayOfWeek } from '../../shared/region'
 import { randomUUID } from 'crypto'
 import type { GlassmailDB } from '../db/database'
 import type { SecretStore } from '../security/secrets'
@@ -9,7 +10,8 @@ import type {
   AutopilotAction,
   AutopilotCondition,
   CalendarEvent,
-  ThreadSummary
+  ThreadSummary,
+  WorkingHours
 } from '../../shared/types'
 import { completeAI, extractJsonBlock, fenceUntrusted, isAIUnconfigured, type AIStreamCallback } from './provider'
 import { parseNaturalLanguageSearch } from './nl-search'
@@ -53,11 +55,11 @@ function endOfDay(d: Date): number {
 }
 
 function fmtShortDate(ms: number): string {
-  return new Date(ms).toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' })
+  return new Date(ms).toLocaleDateString(calendarLocale(), { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' })
 }
 
 function fmtDateTime(ms: number): string {
-  return new Date(ms).toLocaleString('en-US', {
+  return new Date(ms).toLocaleString(calendarLocale(), {
     weekday: 'short',
     month: 'short',
     day: 'numeric',
@@ -68,7 +70,7 @@ function fmtDateTime(ms: number): string {
 }
 
 function fmtTimeOnly(ms: number): string {
-  return new Date(ms).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' })
+  return new Date(ms).toLocaleTimeString(calendarLocale(), { hour: 'numeric', minute: '2-digit' })
 }
 
 export function isScheduleQuestion(question: string, history?: CondensedHistoryTurn[]): boolean {
@@ -169,7 +171,7 @@ export function resolveQuestionDateWindows(
 
   // "this week" / "last week" / "next week"
   if (/\bthis week\b/.test(q)) {
-    const weekStart = new Date(now.getFullYear(), now.getMonth(), now.getDate() - now.getDay())
+    const weekStart = new Date(now.getFullYear(), now.getMonth(), now.getDate() - daysIntoWeek(now.getDay(), firstDayOfWeek()))
     const weekEnd = new Date(weekStart.getFullYear(), weekStart.getMonth(), weekStart.getDate() + 6)
     windows.push({
       label: `This week (${fmtShortDate(weekStart.getTime())} – ${fmtShortDate(weekEnd.getTime())})`,
@@ -178,7 +180,7 @@ export function resolveQuestionDateWindows(
     })
   }
   if (/\blast week\b/.test(q)) {
-    const thisWeekStart = new Date(now.getFullYear(), now.getMonth(), now.getDate() - now.getDay())
+    const thisWeekStart = new Date(now.getFullYear(), now.getMonth(), now.getDate() - daysIntoWeek(now.getDay(), firstDayOfWeek()))
     const lastWeekStart = new Date(thisWeekStart.getFullYear(), thisWeekStart.getMonth(), thisWeekStart.getDate() - 7)
     const lastWeekEnd = new Date(thisWeekStart.getFullYear(), thisWeekStart.getMonth(), thisWeekStart.getDate() - 1)
     windows.push({
@@ -188,7 +190,7 @@ export function resolveQuestionDateWindows(
     })
   }
   if (/\bnext week\b/.test(q)) {
-    const thisWeekStart = new Date(now.getFullYear(), now.getMonth(), now.getDate() - now.getDay())
+    const thisWeekStart = new Date(now.getFullYear(), now.getMonth(), now.getDate() - daysIntoWeek(now.getDay(), firstDayOfWeek()))
     const nextWeekStart = new Date(thisWeekStart.getFullYear(), thisWeekStart.getMonth(), thisWeekStart.getDate() + 7)
     const nextWeekEnd = new Date(thisWeekStart.getFullYear(), thisWeekStart.getMonth(), thisWeekStart.getDate() + 13)
     windows.push({
@@ -225,7 +227,7 @@ export function resolveQuestionDateWindows(
     const start = new Date(now.getFullYear(), now.getMonth(), 1)
     const end = new Date(now.getFullYear(), now.getMonth() + 1, 0)
     windows.push({
-      label: start.toLocaleDateString('en-US', { month: 'long', year: 'numeric' }),
+      label: start.toLocaleDateString(calendarLocale(), { month: 'long', year: 'numeric' }),
       startMs: startOfDay(start),
       endMs: endOfDay(end)
     })
@@ -234,7 +236,7 @@ export function resolveQuestionDateWindows(
     const start = new Date(now.getFullYear(), now.getMonth() - 1, 1)
     const end = new Date(now.getFullYear(), now.getMonth(), 0)
     windows.push({
-      label: start.toLocaleDateString('en-US', { month: 'long', year: 'numeric' }),
+      label: start.toLocaleDateString(calendarLocale(), { month: 'long', year: 'numeric' }),
       startMs: startOfDay(start),
       endMs: endOfDay(end)
     })
@@ -243,7 +245,7 @@ export function resolveQuestionDateWindows(
     const start = new Date(now.getFullYear(), now.getMonth() + 1, 1)
     const end = new Date(now.getFullYear(), now.getMonth() + 2, 0)
     windows.push({
-      label: start.toLocaleDateString('en-US', { month: 'long', year: 'numeric' }),
+      label: start.toLocaleDateString(calendarLocale(), { month: 'long', year: 'numeric' }),
       startMs: startOfDay(start),
       endMs: endOfDay(end)
     })
@@ -320,7 +322,8 @@ export function computeFreeSlots(
   rangeEndAt: number,
   durationMinutes: number,
   nowMs: number,
-  maxSlots = 6
+  maxSlots = 6,
+  workingHours: WorkingHours = DEFAULT_WORKING_HOURS
 ): { startAt: number; endAt: number; label: string }[] {
   const durationMs = Math.max(15, Math.min(480, Math.round(durationMinutes))) * 60_000
   const effectiveStart = Math.max(rangeStartAt, Math.ceil(nowMs / (15 * 60_000)) * 15 * 60_000)
@@ -345,16 +348,16 @@ export function computeFreeSlots(
   const startDay = new Date(effectiveStart)
   const endDay = new Date(rangeEndAt)
   const spanDays = Math.min(31, Math.max(1, Math.ceil((endOfDay(endDay) - startOfDay(startDay)) / 86400_000)))
-  const allowWeekends = spanDays <= 2
+  // Someone asking about one or two days means those days, even when they are days off
+  const allowDaysOff = spanDays <= 2
 
   const slots: { startAt: number; endAt: number; label: string }[] = []
   for (let d = 0; d < spanDays && slots.length < maxSlots; d++) {
     const day = new Date(startDay.getFullYear(), startDay.getMonth(), startDay.getDate() + d)
-    const dow = day.getDay()
-    if (!allowWeekends && (dow === 0 || dow === 6)) continue
+    if (!allowDaysOff && !workingHours.days.includes(day.getDay())) continue
 
-    const workStart = Math.max(effectiveStart, new Date(day.getFullYear(), day.getMonth(), day.getDate(), 9, 0, 0, 0).getTime())
-    const workEnd = Math.min(rangeEndAt, new Date(day.getFullYear(), day.getMonth(), day.getDate(), 17, 0, 0, 0).getTime())
+    const workStart = Math.max(effectiveStart, new Date(day.getFullYear(), day.getMonth(), day.getDate(), 0, workingHours.startMinute).getTime())
+    const workEnd = Math.min(rangeEndAt, new Date(day.getFullYear(), day.getMonth(), day.getDate(), 0, workingHours.endMinute).getTime())
     if (workStart + durationMs > workEnd) continue
 
     let cursor = workStart
@@ -684,7 +687,7 @@ export async function askInboxAssistant(
   const dateRange =
     dateWindows.length > 0
       ? dateWindows.map((w) => w.label).join(' · ')
-      : `${new Date(now - 7 * 86400_000).toLocaleDateString('en-US', { day: 'numeric', month: 'short' })} – ${new Date(now).toLocaleDateString('en-US', { day: 'numeric', month: 'short' })}`
+      : `${new Date(now - 7 * 86400_000).toLocaleDateString(calendarLocale(), { day: 'numeric', month: 'short' })} – ${new Date(now).toLocaleDateString(calendarLocale(), { day: 'numeric', month: 'short' })}`
 
   let aiError: string | null = null
   try {
@@ -700,10 +703,10 @@ When the user asks for counts or date-based questions, trust and report the exac
 CRITICAL — YOU HAVE NATIVE AUTOPILOT RULES, MAIL ACTIONS, REPLY DRAFTING & CALENDAR SCHEDULING:
 NEVER say "I can't create rules", "I can't delete/archive/move messages", "I can't schedule calendar events", or tell the user to set up filters in another email client. EveryBox has built-in Autopilot rules, 1-click mail actions, reply drafting, and calendar actions!
 - When conversation history is provided, resolve follow-ups like "Archive those", "Trash them", "Reply to that one", or "What about next week?" using the prior turns and their referencedThreadIds/referencedEventIds.
-- When the user asks to auto-delete, auto-trash, auto-archive, auto-file/move, auto-star, auto-mark-read, or create any ongoing rule/filter (e.g. "auto-delete anything from Legacy Box"):
-  1. Look at the matching emails in context to extract the best sender domain or email (e.g. "legacybox.com" or "help@legacybox.com"). If none are in context, use the sender/brand name they gave.
+- When the user asks to auto-delete, auto-trash, auto-archive, auto-file/move, auto-star, auto-mark-read, or create any ongoing rule/filter (e.g. "auto-delete anything from Example Shop"):
+  1. Look at the matching emails in context to extract the best sender domain or email (e.g. "shop.example" or "help@shop.example"). If none are in context, use the sender/brand name they gave.
   2. Emit a "create_rule" action in "actions" with clean conditions and actions, AND include any currently-in-Inbox matching threadIds in "alsoApplyThreadIds" so the user can turn on the rule AND clean up the existing matching emails in 1 click!
-  3. In "summary", confirm confidently what rule you prepared and how many existing matching emails are ready to clean up (e.g. "I've prepared an Autopilot rule to auto-trash emails from @legacybox.com, plus 2 existing Legacybox emails in your inbox ready to delete now.").
+  3. In "summary", confirm confidently what rule you prepared and how many existing matching emails are ready to clean up (e.g. "I've prepared an Autopilot rule to auto-trash emails from @shop.example, plus 2 existing Example Shop emails in your inbox ready to delete now.").
 - When the user asks to delete, archive, move, star, or mark read/unread specific existing emails right now (without an ongoing rule):
   Emit a "trash_threads", "archive_threads", "move_threads", "mark_read", "mark_unread", or "star_threads" action in "actions" with the exact matching threadIds from context.
 - When the user asks to schedule, create, or book a meeting or calendar event:
@@ -730,7 +733,7 @@ Return STRICT JSON matching this exact schema:
   "actions": [
     {
       "type": "create_rule",
-      "label": "Short action title, e.g. Auto-trash emails from Legacybox",
+      "label": "Short action title, e.g. Auto-trash emails from Example Shop",
       "description": "1 short sentence explaining what the rule will do",
       "rule": {
         "name": "Short 3-7 word rule name",
@@ -752,7 +755,7 @@ Return STRICT JSON matching this exact schema:
     },
     {
       "type": "trash_threads" | "archive_threads" | "move_threads" | "mark_read" | "mark_unread" | "star_threads",
-      "label": "Short button label, e.g. Trash 2 Legacybox emails",
+      "label": "Short button label, e.g. Trash 2 Example Shop emails",
       "description": "1 short sentence describing which emails this affects",
       "threadIds": ["exact threadIds from context"],
       "folderName": "required only for move_threads"
@@ -1018,7 +1021,15 @@ ${fenceUntrusted(mailData)}`
               rangeStartAt >= calRange.startMs && rangeEndAt <= calRange.endMs
                 ? calendarEvents
                 : db.listCalendarEvents(rangeStartAt, rangeEndAt, effectiveAccountIds)
-            const slots = computeFreeSlots(eventsForRange, rangeStartAt, rangeEndAt, durationMinutes, now)
+            const slots = computeFreeSlots(
+              eventsForRange,
+              rangeStartAt,
+              rangeEndAt,
+              durationMinutes,
+              now,
+              undefined,
+              settings.workingHours
+            )
             return {
               id: randomUUID(),
               type: 'find_free_slots',

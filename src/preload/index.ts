@@ -67,7 +67,12 @@ import type {
   Workspace
 } from '../shared/types'
 
+const REGION_ARG = '--everybox-region='
+
 const api = {
+  /** The Windows region format (for example "en-GB"), which can differ from the app's language */
+  systemLocale: process.argv.find((arg) => arg.startsWith(REGION_ARG))?.slice(REGION_ARG.length) || '',
+
   // Events
   onDataUpdated: (cb: (payload?: DataUpdatedPayload) => void): (() => void) => {
     const handler = (_: Electron.IpcRendererEvent, payload?: DataUpdatedPayload) => cb(payload)

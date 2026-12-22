@@ -234,4 +234,4 @@ Or double-click `launch-everybox.bat` after building to launch the production El
 - [Technical Guide](TECHNICAL-GUIDE.md) — Architecture, SQLite/FTS5 storage, DPAPI & security boundaries, IPC, and build commands
 - [Product Spec](PRODUCT.md) — Product vision, positioning, principles, and constraints
 - [Design System](DESIGN.md) — Visual language, 5 themes, typography, and layout details
-- [Android Architecture Plan](docs/mobile/ARCHITECTURE-PLAN.md) & [Android Design Spec](docs/mobile/ANDROID-DESIGN-SPEC.md)
+- [Android Architecture](docs/mobile/ARCHITECTURE.md) & [Android Design Spec](docs/mobile/ANDROID-DESIGN-SPEC.md)

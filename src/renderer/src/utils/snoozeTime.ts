@@ -1,3 +1,5 @@
+import { regionLocale } from '../../../shared/region'
+
 export interface SnoozePreset {
   id: 'later_today' | 'tomorrow_morning' | 'next_week'
   label: string
@@ -95,7 +97,7 @@ export function getCustomSnoozeTime(dateStr: string, timeStr = '09:00'): number 
 export function formatSnoozeLabel(timestampMs: number, now?: Date | number): string {
   const base = toDate(now)
   const target = new Date(timestampMs)
-  const timePart = target.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
+  const timePart = target.toLocaleTimeString(regionLocale(), { hour: 'numeric', minute: '2-digit' })
 
   const sameDay = (a: Date, b: Date): boolean =>
     a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate()
@@ -110,7 +112,7 @@ export function formatSnoozeLabel(timestampMs: number, now?: Date | number): str
     return `Tomorrow, ${timePart}`
   }
 
-  const datePart = target.toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' })
+  const datePart = target.toLocaleDateString(regionLocale(), { weekday: 'short', month: 'short', day: 'numeric' })
   return `${datePart}, ${timePart}`
 }
 

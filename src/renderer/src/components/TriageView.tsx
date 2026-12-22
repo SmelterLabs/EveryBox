@@ -1,3 +1,4 @@
+import { regionLocale } from '../../../shared/region'
 import React, { useEffect, useState } from 'react'
 import { CalendarPlus, Check, CheckCircle2, RefreshCw, Sparkles } from 'lucide-react'
 import { useAppStore } from '../store/useAppStore'
@@ -32,7 +33,7 @@ const BUNDLE_LABELS: Record<ThreadAIBundle, string> = {
 function formatImplicitEventTime(startIso: string, endIso?: string): string {
   const start = new Date(startIso)
   if (Number.isNaN(start.getTime())) return startIso
-  const datePart = start.toLocaleString([], {
+  const datePart = start.toLocaleString(regionLocale(), {
     weekday: 'short',
     month: 'short',
     day: 'numeric',
@@ -44,8 +45,8 @@ function formatImplicitEventTime(startIso: string, endIso?: string): string {
     if (!Number.isNaN(end.getTime())) {
       const sameDay = start.toDateString() === end.toDateString()
       const endPart = sameDay
-        ? end.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
-        : end.toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })
+        ? end.toLocaleTimeString(regionLocale(), { hour: 'numeric', minute: '2-digit' })
+        : end.toLocaleString(regionLocale(), { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })
       return `${datePart} – ${endPart}`
     }
   }
@@ -649,7 +650,7 @@ export const TriageView: React.FC = () => {
                 <div key={m.id} className="border-t pt-5 first:border-t-0" style={{ borderColor: 'var(--border-subtle)' }}>
                   <div className="flex items-center justify-between text-[12px]">
                     <span className="font-semibold">{m.from.name || m.from.email}</span>
-                    <span className="tabular-nums" style={{ color: 'var(--text-muted)' }}>{new Date(m.date).toLocaleString()}</span>
+                    <span className="tabular-nums" style={{ color: 'var(--text-muted)' }}>{new Date(m.date).toLocaleString(regionLocale())}</span>
                   </div>
                   <EmailHtmlBody
                     html={m.bodyHtml || plainTextToSafeHtml(m.bodyText)}

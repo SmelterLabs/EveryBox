@@ -1,3 +1,4 @@
+import { regionLocale } from '../../../../shared/region'
 import React from 'react'
 import { ArrowUpCircle, Check, GitBranch, RefreshCw, Server } from 'lucide-react'
 import type { AppSettings, AppUpdateStatus, AppVersionInfo, UpdateChannel } from '../../../../shared/types'
@@ -113,7 +114,7 @@ export const UpdatesTab: React.FC<UpdatesTabProps> = ({
           {updateStatus?.checkedAt && (
             <span className="text-[11.5px]" style={{ color: 'var(--text-muted)' }}>
               Last checked{' '}
-              {new Date(updateStatus.checkedAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}
+              {new Date(updateStatus.checkedAt).toLocaleTimeString(regionLocale(), { hour: 'numeric', minute: '2-digit' })}
             </span>
           )}
         </div>

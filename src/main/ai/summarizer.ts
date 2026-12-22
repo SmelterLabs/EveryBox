@@ -1,3 +1,4 @@
+import { regionLocale } from '../../shared/region'
 import type { GlassmailDB } from '../db/database'
 import type { SecretStore } from '../security/secrets'
 import type { ThreadAISummary } from '../../shared/types'
@@ -42,7 +43,7 @@ export async function summarizeThread(
   const transcript = detail.messages
     .map(
       (m) =>
-        `From: ${m.from.name} <${m.from.email}> (${new Date(m.date).toLocaleString()})\n${m.bodyText.slice(0, 1800)}`
+        `From: ${m.from.name} <${m.from.email}> (${new Date(m.date).toLocaleString(regionLocale())})\n${m.bodyText.slice(0, 1800)}`
     )
     .join('\n\n---\n\n')
 

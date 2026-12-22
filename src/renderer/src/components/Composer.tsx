@@ -1,3 +1,4 @@
+import { formatMinuteOfDay, regionLocale } from '../../../shared/region'
 import React, { useCallback, useEffect, useRef, useState } from 'react'
 import {
   AlertCircle,
@@ -1145,7 +1146,7 @@ export const Composer: React.FC = () => {
       clearAutosave(autosaveKey)
       closeComposer()
       await refreshAll()
-      showToast(`Scheduled for ${new Date(scheduleAt).toLocaleString()}`)
+      showToast(`Scheduled for ${new Date(scheduleAt).toLocaleString(regionLocale())}`)
     } else {
       showToast(res.error || 'Failed to schedule message')
     }
@@ -2059,7 +2060,7 @@ export const Composer: React.FC = () => {
                       ) : (
                         <>
                           On{' '}
-                          {new Date(composer.quotedMessage.date).toLocaleString([], {
+                          {new Date(composer.quotedMessage.date).toLocaleString(regionLocale(), {
                             month: 'short',
                             day: 'numeric',
                             hour: 'numeric',
@@ -2453,14 +2454,14 @@ export const Composer: React.FC = () => {
                   }}
                   className="block w-full rounded-lg px-2.5 py-1.5 text-left text-[12.5px] transition hover:bg-[var(--bg-hover)]"
                 >
-                  Tomorrow · 8:00 AM
+                  Tomorrow · {formatMinuteOfDay(8 * 60, regionLocale())}
                 </button>
                 <button
                   type="button"
                   onClick={() => initiateSend(nextMondayMorning())}
                   className="block w-full rounded-lg px-2.5 py-1.5 text-left text-[12.5px] transition hover:bg-[var(--bg-hover)]"
                 >
-                  Monday · 8:00 AM
+                  Monday · {formatMinuteOfDay(8 * 60, regionLocale())}
                 </button>
               </div>
             )}

@@ -1,3 +1,4 @@
+import { regionLocale } from '../../../../shared/region'
 import type { Account, CalendarEvent } from '../../../../shared/types'
 
 export type RsvpResponse = 'accepted' | 'tentative' | 'declined'
@@ -186,7 +187,7 @@ export function formatDuration(startAt: number, endAt: number): string {
 }
 
 export function formatTimeShort(ts: number): string {
-  return new Date(ts).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
+  return new Date(ts).toLocaleTimeString(regionLocale(), { hour: 'numeric', minute: '2-digit' })
 }
 
 export function formatEventSchedule(ev: CalendarEvent): {
@@ -200,11 +201,11 @@ export function formatEventSchedule(ev: CalendarEvent): {
     const endDisplay = new Date(Math.max(ev.startAt, ev.endAt - 60_000))
     const multiDay = !isSameDay(start, endDisplay)
     const dateLabel = multiDay
-      ? `${start.toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' })} – ${endDisplay.toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' })}`
-      : start.toLocaleDateString([], { weekday: 'long', month: 'long', day: 'numeric', year: 'numeric' })
+      ? `${start.toLocaleDateString(regionLocale(), { weekday: 'short', month: 'short', day: 'numeric' })} – ${endDisplay.toLocaleDateString(regionLocale(), { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' })}`
+      : start.toLocaleDateString(regionLocale(), { weekday: 'long', month: 'long', day: 'numeric', year: 'numeric' })
     return { dateLabel, timeLabel: 'All day', durationLabel: 'All day' }
   }
-  const dateLabel = start.toLocaleDateString([], {
+  const dateLabel = start.toLocaleDateString(regionLocale(), {
     weekday: 'long',
     month: 'long',
     day: 'numeric',
@@ -212,7 +213,7 @@ export function formatEventSchedule(ev: CalendarEvent): {
   })
   const timeLabel = isSameDay(start, end)
     ? `${formatTimeShort(ev.startAt)} – ${formatTimeShort(ev.endAt)}`
-    : `${formatTimeShort(ev.startAt)} – ${end.toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' })}, ${formatTimeShort(ev.endAt)}`
+    : `${formatTimeShort(ev.startAt)} – ${end.toLocaleDateString(regionLocale(), { weekday: 'short', month: 'short', day: 'numeric' })}, ${formatTimeShort(ev.endAt)}`
   const durationLabel = formatDuration(ev.startAt, ev.endAt)
   return { dateLabel, timeLabel, durationLabel }
 }

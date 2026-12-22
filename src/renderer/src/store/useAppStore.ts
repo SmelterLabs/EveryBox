@@ -1,3 +1,4 @@
+import { configureRegion } from '../../../shared/region'
 import { create } from 'zustand'
 import { dismissSearchPill as dismissSearchPillQuery } from '../../../../packages/shared/src/search-parser'
 import {
@@ -934,6 +935,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       window.glassmail.getAppVersion().catch(() => ''),
       window.glassmail.getVersionInfo?.().catch(() => null) ?? Promise.resolve(null)
     ])
+    configureRegion(settings, window.glassmail.systemLocale)
     document.documentElement.setAttribute('data-theme', settings.theme)
     document.documentElement.setAttribute('data-ui-theme', settings.uiTheme || 'everybox')
     set({
@@ -1074,6 +1076,7 @@ export const useAppStore = create<AppState>((set, get) => ({
           tasks.push(
             window.glassmail.getSettings().then((settings) => {
               patch.settings = settings
+              configureRegion(settings)
               if (typeof document !== 'undefined') {
                 document.documentElement.setAttribute('data-theme', settings.theme)
                 document.documentElement.setAttribute('data-ui-theme', settings.uiTheme || 'everybox')
@@ -3047,6 +3050,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     const res = await window.glassmail.saveSettings(s)
     // Not saved (for example, a confirmation dialog was declined): keep what is stored
     if (!res || res.ok === false) return false
+    configureRegion(s)
     document.documentElement.setAttribute('data-theme', s.theme)
     document.documentElement.setAttribute('data-ui-theme', s.uiTheme || 'everybox')
     set({ settings: s })

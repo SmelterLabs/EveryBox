@@ -1,9 +1,11 @@
 package app.everybox.mailnative
 
+import android.icu.util.Calendar
 import android.os.Build
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
 import org.json.JSONObject
+import java.util.Locale
 
 class EveryBoxMailNativeModule : Module() {
   private val vault: SecretVault by lazy {
@@ -71,6 +73,14 @@ class EveryBoxMailNativeModule : Module() {
           "instant-notifications"
         )
       )
+    }
+
+    // The day the device's region starts its week on, 0 (Sunday) to 6 (Saturday). Android 14 and later
+    // let the person pick it; that choice arrives as the locale's "fw" value.
+    Function("getFirstDayOfWeek") {
+      val locale = Locale.getDefault(Locale.Category.FORMAT)
+      val chosen = listOf("sun", "mon", "tue", "wed", "thu", "fri", "sat").indexOf(locale.getUnicodeLocaleType("fw") ?: "")
+      if (chosen >= 0) chosen else Calendar.getInstance(locale).firstDayOfWeek - 1
     }
 
     AsyncFunction("configureBackgroundSync") { enabled: Boolean, intervalMinutes: Int, accountsJson: String ->

@@ -1,11 +1,16 @@
+import { calendarLocale, daysIntoWeek, firstDayOfWeek, weekdayName } from '../../../shared/region'
 import type { ThreadSummary } from '../../../shared/types'
 
-const WEEKDAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday']
 const DAY_MS = 86_400_000
+
+/** Changes when date headers have to be worked out again because a region setting changed. */
+export function dateGroupsKey(): string {
+  return `${calendarLocale()}|${firstDayOfWeek()}`
+}
 
 /**
  * Classic Outlook style day & date group bucket:
- * Today, Yesterday, <Weekday> (earlier in current Sun-Sat week),
+ * Today, Yesterday, <Weekday> (earlier in the current week),
  * Last Week, Two Weeks Ago, Three Weeks Ago, Last Month, Older.
  */
 export function getDateGroupLabel(ms: number, nowDate: Date = new Date()): string {
@@ -17,11 +22,12 @@ export function getDateGroupLabel(ms: number, nowDate: Date = new Date()): strin
   if (diffDays <= 0) return 'Today'
   if (diffDays === 1) return 'Yesterday'
 
-  const thisWeekStart = todayStart - nowDate.getDay() * DAY_MS
-  const msgWeekStart = msgDayStart - d.getDay() * DAY_MS
+  const firstDay = firstDayOfWeek()
+  const thisWeekStart = todayStart - daysIntoWeek(nowDate.getDay(), firstDay) * DAY_MS
+  const msgWeekStart = msgDayStart - daysIntoWeek(d.getDay(), firstDay) * DAY_MS
   const diffWeeks = Math.round((thisWeekStart - msgWeekStart) / (7 * DAY_MS))
 
-  if (diffWeeks === 0) return WEEKDAYS[d.getDay()]
+  if (diffWeeks === 0) return weekdayName(d.getDay(), calendarLocale(), 'long')
   if (diffWeeks === 1) return 'Last Week'
   if (diffWeeks === 2) return 'Two Weeks Ago'
   if (diffWeeks === 3) return 'Three Weeks Ago'

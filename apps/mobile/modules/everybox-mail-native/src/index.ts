@@ -120,6 +120,7 @@ export interface NativeSendPayload {
 
 interface EveryBoxMailNativeModuleType {
   getNativeBridgeStatus(): NativeBridgeStatus
+  getFirstDayOfWeek?(): number
   setSecret(key: string, value: string): Promise<boolean>
   getSecret(key: string): Promise<string | null>
   deleteSecret(key: string): Promise<boolean>
@@ -179,6 +180,15 @@ interface EveryBoxMailNativeModuleType {
 }
 
 const NativeModule = requireOptionalNativeModule<EveryBoxMailNativeModuleType>('EveryBoxMailNative')
+
+/** The day the device's region starts its week on, 0 (Sunday) to 6 (Saturday); null when Android was not asked. */
+export function getSystemFirstDayOfWeek(): number | null {
+  try {
+    return NativeModule?.getFirstDayOfWeek?.() ?? null
+  } catch {
+    return null
+  }
+}
 
 export function getNativeBridgeStatus(): NativeBridgeStatus {
   if (NativeModule) {

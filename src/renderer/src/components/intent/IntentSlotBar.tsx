@@ -1,3 +1,4 @@
+import { regionLocale } from '../../../../shared/region'
 import React, { useMemo, useState } from 'react'
 import { Search, Sparkles, X } from 'lucide-react'
 import {
@@ -67,9 +68,9 @@ function formatPreviewDate(ms: number): string {
   if (Number.isNaN(d.getTime())) return ''
   const now = new Date()
   if (d.getFullYear() === now.getFullYear()) {
-    return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' })
+    return d.toLocaleDateString(regionLocale(), { month: 'short', day: 'numeric' })
   }
-  return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' })
+  return d.toLocaleDateString(regionLocale(), { month: 'short', day: 'numeric', year: 'numeric' })
 }
 
 export const IntentSlotBar: React.FC<IntentSlotBarProps> = ({

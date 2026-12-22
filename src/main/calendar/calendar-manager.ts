@@ -1,3 +1,4 @@
+import { regionLocale } from '../../shared/region'
 import type { GlassmailDB } from '../db/database'
 import { getGoogleOAuthClientSecret, type SecretStore } from '../security/secrets'
 import type {
@@ -66,16 +67,16 @@ function formatWhen(startAt: number, endAt: number, allDay: boolean): string {
   const start = new Date(startAt)
   const end = new Date(endAt)
   const day: Intl.DateTimeFormatOptions = { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' }
-  if (allDay) return `${start.toLocaleDateString(undefined, day)} (all day)`
+  if (allDay) return `${start.toLocaleDateString(regionLocale(), day)} (all day)`
   const time: Intl.DateTimeFormatOptions = { hour: 'numeric', minute: '2-digit' }
   const sameDay = start.toDateString() === end.toDateString()
   const zone =
-    new Intl.DateTimeFormat(undefined, { timeZoneName: 'short' })
+    new Intl.DateTimeFormat(regionLocale(), { timeZoneName: 'short' })
       .formatToParts(start)
       .find((p) => p.type === 'timeZoneName')?.value || ''
   return sameDay
-    ? `${start.toLocaleDateString(undefined, day)}, ${start.toLocaleTimeString(undefined, time)} – ${end.toLocaleTimeString(undefined, time)} ${zone}`.trim()
-    : `${start.toLocaleString(undefined, { ...day, ...time })} – ${end.toLocaleString(undefined, { ...day, ...time })} ${zone}`.trim()
+    ? `${start.toLocaleDateString(regionLocale(), day)}, ${start.toLocaleTimeString(regionLocale(), time)} – ${end.toLocaleTimeString(regionLocale(), time)} ${zone}`.trim()
+    : `${start.toLocaleString(regionLocale(), { ...day, ...time })} – ${end.toLocaleString(regionLocale(), { ...day, ...time })} ${zone}`.trim()
 }
 
 export class CalendarManager {

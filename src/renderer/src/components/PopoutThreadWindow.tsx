@@ -1,3 +1,4 @@
+import { configureRegion } from '../../../shared/region'
 import React, { useEffect, useState } from 'react'
 import { useAppStore } from '../store/useAppStore'
 import { ThreadReader } from './ThreadReader'
@@ -48,6 +49,7 @@ export const PopoutThreadWindow: React.FC<{ threadId: string }> = ({ threadId })
           window.glassmail.listVoiceProfiles()
         ])
       if (!active) return
+      configureRegion(nextSettings, window.glassmail.systemLocale)
       document.documentElement.setAttribute('data-theme', nextSettings.theme)
       document.documentElement.setAttribute('data-ui-theme', nextSettings.uiTheme || 'everybox')
       useAppStore.setState({
