@@ -295,7 +295,7 @@ describe('reachable address classification', () => {
       'vEthernet (Default Switch)': [{ address: '172.24.176.1', family: 'IPv4', internal: false }],
       'vEthernet (WSL)': [{ address: '172.28.0.1', family: 'IPv4', internal: false }],
       Loopback: [{ address: '127.0.0.1', family: 'IPv4', internal: true }],
-      Tailscale: [{ address: '100.66.81.110', family: 'IPv4', internal: false }],
+      Tailscale: [{ address: '100.64.0.7', family: 'IPv4', internal: false }],
       Ethernet: [
         { address: '192.168.1.50', family: 'IPv4', internal: false },
         { address: 'fe80::1', family: 'IPv6', internal: false }
@@ -312,7 +312,7 @@ describe('reachable address classification', () => {
         interfaceName: 'Ethernet'
       },
       {
-        url: 'http://100.66.81.110:47832',
+        url: 'http://100.64.0.7:47832',
         label: 'VPN (works away from home)',
         kind: 'vpn',
         interfaceName: 'Tailscale'

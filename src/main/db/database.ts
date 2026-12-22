@@ -3399,7 +3399,7 @@ export class GlassmailDB {
 
   // What to look for when a search names a person: the typed word itself plus the addresses of contacts whose
   // name or address contains it. When no contact contains it, contacts whose name is one or two letters off
-  // count instead, so a misspelt or misheard name ("Berkeley" for "Berkley") still finds the person.
+  // count instead, so a misspelt or misheard name ("Katherine" for "Kathryn") still finds the person.
   personPatterns(term: string): string[] {
     const q = term.trim().toLowerCase()
     if (!q) return []

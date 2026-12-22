@@ -328,9 +328,9 @@ describe('pairing link', () => {
   const link = (u: string): string => `everybox://pair-desktop?u=${encodeURIComponent(u)}&s=${secret}`
 
   it('accepts private, Tailscale and loopback addresses', () => {
-    expect(parsePairingLink(link('http://192.168.1.50:47832,http://100.66.81.110:47832'))).toEqual({
+    expect(parsePairingLink(link('http://192.168.1.50:47832,http://100.64.0.7:47832'))).toEqual({
       ok: true,
-      urls: ['http://192.168.1.50:47832', 'http://100.66.81.110:47832'],
+      urls: ['http://192.168.1.50:47832', 'http://100.64.0.7:47832'],
       secret
     })
     for (const u of ['http://10.0.0.5:47832', 'http://172.20.1.1:47832', 'http://127.0.0.1:47832', 'http://desk.tail1234.ts.net:47832', 'http://localhost:47832']) {

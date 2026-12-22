@@ -5,6 +5,7 @@ EveryBox is a **public / commercial Windows desktop email and combined-calendar 
 
 ## Public Repository Rules (Non-Negotiable)
 - **Product only, nothing personal:** Every feature, UI string, default, fixture, doc, and commit message must be built for **any end user** who downloads and installs EveryBox. Never hardcode personal names, personal hardware, real email addresses, OAuth credentials, or local machine paths into tracked files.
+- **Private-terms check:** `python scripts/check_private_terms.py` fails when a tracked file or commit message holds a word on the maintainer's own hashed list, which stays outside the repository. Turn the hooks on with `git config core.hooksPath .githooks`; without a list the check passes.
 - **Keep `AGENTS.md` canonical:** `CLAUDE.md` imports `@AGENTS.md`. Put durable architecture and decisions in `TECHNICAL-GUIDE.md` and user-facing docs in `USER-GUIDE.md`. Maintainer-specific notes, journals, and WIP trackers belong in gitignored `.local/` (never committed).
 
 ## Startup Reads
