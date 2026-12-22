@@ -1,0 +1,3 @@
+# Ignored build output Meridian may delete once a task PR has merged.
+cleanup_extra_paths:
+  - out
