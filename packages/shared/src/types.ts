@@ -723,6 +723,18 @@ export interface VoiceProfile {
   updatedAt: number
 }
 
+/** 'system' follows the operating system's region; 'us' keeps US English dates in the calendar, Today and the assistant */
+export type DateFormatSetting = 'system' | 'us'
+export type FirstDaySetting = 'system' | 'sunday' | 'monday' | 'saturday'
+
+export interface WorkingHours {
+  /** 0 (Sunday) to 6 (Saturday) */
+  days: number[]
+  /** Minutes after midnight */
+  startMinute: number
+  endMinute: number
+}
+
 export interface AppSettings {
   theme: ThemeId
   uiTheme?: UIThemeId
@@ -753,6 +765,10 @@ export interface AppSettings {
   demoDismissed?: boolean
   aiAutoDetectDone?: boolean
   updateChannel?: UpdateChannel
+  dateFormat?: DateFormatSetting
+  firstDayOfWeek?: FirstDaySetting
+  /** When "find free time" may offer a meeting */
+  workingHours?: WorkingHours
 }
 
 export interface AssistantCard {

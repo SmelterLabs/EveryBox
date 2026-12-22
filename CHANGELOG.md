@@ -24,6 +24,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Phone Sync attachment, composing and search support:** The desktop bridge hands a paired phone received attachments in pieces, accepts files the phone attaches, schedules, lists and cancels send-later messages, looks up contacts, saves and deletes snippets, shares the trusted picture senders list, and searches mail with structured filters.
 - **Phone Sync invite and calendar support:** The desktop bridge answers invites, checks for conflicts, removes cancelled meetings, proposes a new time, forwards an invite and updates a calendar event for a paired phone.
 - **Phone Sync folder and move support:** The desktop bridge lists, creates, renames and deletes custom folders for a paired phone, moves conversations to any folder or another shared account, and includes each message's folder in synced conversations.
+- **Dates and weeks that follow your region:** The calendar, Today view, mail list and assistant write dates and times the way your Windows region does, and weeks start on your region's first day. **Settings › Appearance** has the date format and the first day of the week; the Android app has the first day and the hour style under **Settings → Calendar**. If you already use EveryBox, your dates and Sunday week start stay as they are until you change them.
+- **Working days and hours:** Choose which days and times the assistant offers when you ask for free time, in **Settings › Appearance**. It starts as Monday to Friday, 9 to 5.
 
 ### Fixed
 - **Claude with your own API key works again:** The default model, Claude Sonnet 4.5, was retired by Anthropic. EveryBox now uses Claude Sonnet 5.6, and a saved setting that still names the retired model is moved automatically.
@@ -31,7 +33,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 - **Claude Haiku 5.5 for quick Claude API work:** Fast background checks on desktop, and the Android app's default for a newly chosen Anthropic provider, move from Claude Haiku 4.5 to Claude Haiku 5.5.
-- **Android calendar navigation:** The day strip shows the week that holds the selected day, starting on Sunday, and deleting an event asks first.
+- **Android calendar navigation:** The day strip shows the week that holds the selected day, and deleting an event asks first.
 - **Android inbox header:** The folder switcher sheet is replaced by the folder pane, and the static "Swipe to triage" label is removed.
 - **Android search scope:** The "Search all accounts" switch is replaced by an account filter chip, and the hidden-pictures notice in a message now explains why they are hidden.
 - **Android account lists:** While a workspace is in use, the account strip and the folder pane list only that workspace's accounts.

@@ -1,3 +1,4 @@
+import { regionLocale } from '../../shared/region'
 import { randomUUID } from 'crypto'
 import type { GlassmailDB } from '../db/database'
 import type { SecretStore } from '../security/secrets'
@@ -126,14 +127,14 @@ export function buildReplyPrompt(input: {
       if (e.status === 'cancelled') continue
       calendarEntries.push({
         startAt: e.startAt,
-        line: `- ${new Date(e.startAt).toLocaleString()} to ${new Date(e.endAt).toLocaleTimeString()}: ${e.title}`
+        line: `- ${new Date(e.startAt).toLocaleString(regionLocale())} to ${new Date(e.endAt).toLocaleTimeString(regionLocale())}: ${e.title}`
       })
     }
     for (const b of input.otherAccountBusyBlocks || []) {
       if (b.status === 'cancelled') continue
       calendarEntries.push({
         startAt: b.startAt,
-        line: `- ${new Date(b.startAt).toLocaleString()} to ${new Date(b.endAt).toLocaleTimeString()}: Busy (other account)`
+        line: `- ${new Date(b.startAt).toLocaleString(regionLocale())} to ${new Date(b.endAt).toLocaleTimeString(regionLocale())}: Busy (other account)`
       })
     }
     calendarEntries.sort((a, b) => a.startAt - b.startAt)

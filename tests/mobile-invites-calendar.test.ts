@@ -371,7 +371,7 @@ describe('recipients typed when forwarding an invite', () => {
 
 describe('week and month layout', () => {
   it('starts a week on Sunday and lists seven days', () => {
-    const days = logic.weekDays(at(2031, 3, 12, 15))
+    const days = logic.weekDays(at(2031, 3, 12, 15), 0)
     expect(days).toHaveLength(7)
     expect(new Date(days[0]).getDay()).toBe(0)
     expect(days[0]).toBe(at(2031, 3, 9))
@@ -380,11 +380,11 @@ describe('week and month layout', () => {
 
   it('shows whole weeks covering the month: four, five or six of them', () => {
     // February 2026 starts on a Sunday and has 28 days
-    expect(logic.monthGridDays(at(2026, 2, 10))).toHaveLength(28)
-    const march = logic.monthGridDays(at(2031, 3, 12))
+    expect(logic.monthGridDays(at(2026, 2, 10), 0)).toHaveLength(28)
+    const march = logic.monthGridDays(at(2031, 3, 12), 0)
     expect(march).toHaveLength(42)
     expect(march[0]).toBe(at(2031, 2, 23))
-    expect(logic.monthGridDays(at(2031, 4, 1))).toHaveLength(35)
+    expect(logic.monthGridDays(at(2031, 4, 1), 0)).toHaveLength(35)
     for (const day of march) expect(new Date(day).getHours()).toBe(0)
   })
 

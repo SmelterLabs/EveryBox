@@ -6,6 +6,7 @@ import { randomUUID } from 'crypto'
 import { tmpdir } from 'os'
 import { extensionFromMimeType } from '../shared/attachmentUtils'
 import { GlassmailDB } from './db/database'
+import { cleanDateFormat, cleanFirstDay, cleanWorkingHours, configureRegion } from '../shared/region'
 import { messagesFileNeedsRelayout } from './db/messages-layout'
 import { runMessagesRelayoutInWorker } from './db/messages-layout-runner'
 import { seedDemoDataIfEmpty } from './db/seed'
@@ -333,6 +334,7 @@ function createWindow(): void {
     titleBarOverlay: getTitleBarOverlayOptions(settings),
     webPreferences: {
       preload: join(__dirname, '../preload/index.js'),
+      additionalArguments: [`--everybox-region=${app.getSystemLocale()}`],
       sandbox: true,
       contextIsolation: true,
       nodeIntegration: false,
@@ -437,6 +439,7 @@ function openThreadWindow(threadId: string): void {
     titleBarOverlay: getTitleBarOverlayOptions(settings, 36),
     webPreferences: {
       preload: join(__dirname, '../preload/index.js'),
+      additionalArguments: [`--everybox-region=${app.getSystemLocale()}`],
       sandbox: true,
       contextIsolation: true,
       nodeIntegration: false,
@@ -690,7 +693,11 @@ function registerIpc(): void {
     // Never faster than 5 seconds, whatever the page sends: this sets how often Google is called
     persistable.gmailCheckSeconds = Math.min(300, Math.max(5, Math.round(Number(settings.gmailCheckSeconds)) || 15))
     persistable.updateChannel = settings.updateChannel === 'main' ? 'main' : 'stable'
+    persistable.dateFormat = cleanDateFormat(settings.dateFormat)
+    persistable.firstDayOfWeek = cleanFirstDay(settings.firstDayOfWeek)
+    persistable.workingHours = cleanWorkingHours(settings.workingHours)
     db.saveSettings(persistable)
+    configureRegion(persistable)
     resetPreDraftRetryState()
     applyTitleBarOverlay(persistable)
     // Clear any stale pre-drafts for excluded senders immediately when settings are saved
@@ -2759,6 +2766,7 @@ if (!gotSingleInstanceLock) {
   secrets = new SecretStore(userData)
   // Migrate any legacy plaintext Google OAuth Client Secret out of SQLite into DPAPI SecretStore
   const initialSettings = db.getSettings()
+  configureRegion(initialSettings, app.getSystemLocale())
   if (initialSettings.googleOAuthClientSecret?.trim()) {
     secrets.set(GOOGLE_OAUTH_SECRET_KEY, initialSettings.googleOAuthClientSecret.trim())
     const { googleOAuthClientSecret: _legacy, ...cleaned } = initialSettings

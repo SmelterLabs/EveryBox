@@ -1,3 +1,4 @@
+import { regionLocale } from '../../../shared/region'
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { plainTextToSafeHtml } from '../utils/sanitizeHtml'
 import {
@@ -80,7 +81,7 @@ import { findOwnAnswerInThread, getInviteCardActions } from '../../../../package
 function formatImplicitEventTime(startIso: string, endIso?: string): string {
   const start = new Date(startIso)
   if (Number.isNaN(start.getTime())) return startIso
-  const datePart = start.toLocaleString([], {
+  const datePart = start.toLocaleString(regionLocale(), {
     weekday: 'short',
     month: 'short',
     day: 'numeric',
@@ -92,8 +93,8 @@ function formatImplicitEventTime(startIso: string, endIso?: string): string {
     if (!Number.isNaN(end.getTime())) {
       const sameDay = start.toDateString() === end.toDateString()
       const endPart = sameDay
-        ? end.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
-        : end.toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })
+        ? end.toLocaleTimeString(regionLocale(), { hour: 'numeric', minute: '2-digit' })
+        : end.toLocaleString(regionLocale(), { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })
       return `${datePart} – ${endPart}`
     }
   }
@@ -1507,7 +1508,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
                       {m.hasAttachments && <Paperclip size={12} />}
                       <MessageFolderPill message={m} messageCount={selectedThread.messages.length} />
                       <span>
-                        {new Date(m.date).toLocaleString([], {
+                        {new Date(m.date).toLocaleString(regionLocale(), {
                           month: 'short',
                           day: 'numeric',
                           hour: 'numeric',
@@ -1709,7 +1710,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
 
                     <div className="flex shrink-0 items-center gap-1">
                       <span className="mr-1.5 text-[12px]" style={{ color: 'var(--text-muted)' }}>
-                        {new Date(m.date).toLocaleString([], {
+                        {new Date(m.date).toLocaleString(regionLocale(), {
                           month: 'short',
                           day: 'numeric',
                           hour: 'numeric',
@@ -1751,7 +1752,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
                     const inv = m.calendarInvite
                     const startDt = new Date(inv.startIso)
                     const timeLabel = inv.allDay
-                      ? `${startDt.toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' })} · All day`
+                      ? `${startDt.toLocaleDateString(regionLocale(), { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' })} · All day`
                       : formatImplicitEventTime(inv.startIso, inv.endIso)
                     const trimmedLocation = inv.location?.trim() || ''
                     const locSafeUrl = /^https?:\/\//i.test(trimmedLocation) ? normalizeAnchorHttpHref(trimmedLocation) : null

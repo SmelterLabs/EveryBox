@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef } from 'react'
 import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native'
-import { hexToRgba, type EveryBoxThemeTokens } from '@everybox/shared'
+import { formatHourLabel, hexToRgba, type EveryBoxThemeTokens } from '@everybox/shared'
+import { useHourLabelLocale } from '../../store/useMobileStore'
 import { firstBusyHour, isOnDay, layoutDayBlocks, startOfDay, type TimedItem } from '../../data/calendarLogic'
 
 export interface GridEvent extends TimedItem {
@@ -9,12 +10,6 @@ export interface GridEvent extends TimedItem {
 }
 
 const HOURS = Array.from({ length: 24 }, (_, h) => h)
-
-function hourLabel(h: number): string {
-  if (h === 0) return '12 AM'
-  if (h === 12) return '12 PM'
-  return h > 12 ? `${h - 12} PM` : `${h} AM`
-}
 
 /**
  * Days side by side on an hour grid, entries drawn at their time and length. Used for the week
@@ -40,6 +35,7 @@ export function WeekGrid<T extends GridEvent>({
   onSelectDay: (dayStart: number) => void
   onOpenEvent: (event: T) => void
 }): React.ReactElement {
+  const hourLocale = useHourLabelLocale()
   const hourHeight = wide ? 56 : 48
   const scroll = useRef<ScrollView>(null)
   const today = startOfDay(Date.now())
@@ -131,7 +127,7 @@ export function WeekGrid<T extends GridEvent>({
           <View style={styles.gutter}>
             {HOURS.map((h) => (
               <View key={h} style={{ height: hourHeight }}>
-                {h > 0 && <Text style={[styles.gutterText, styles.hourText, { color: theme.textMuted }]}>{hourLabel(h)}</Text>}
+                {h > 0 && <Text style={[styles.gutterText, styles.hourText, { color: theme.textMuted }]}>{formatHourLabel(h, hourLocale)}</Text>}
               </View>
             ))}
           </View>

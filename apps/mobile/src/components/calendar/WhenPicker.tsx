@@ -2,8 +2,9 @@ import React, { useEffect, useMemo, useRef } from 'react'
 import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native'
 import * as Haptics from 'expo-haptics'
 import { ChevronLeft, ChevronRight } from 'lucide-react-native'
-import type { EveryBoxThemeTokens } from '@everybox/shared'
+import { formatMinuteOfDay, type EveryBoxThemeTokens } from '@everybox/shared'
 import { addDays, startOfDay } from '../../data/calendarLogic'
+import { useHourLabelLocale } from '../../store/useMobileStore'
 
 /** A day, a start time and a length, as the event form and the propose-a-time sheet edit them. */
 export interface WhenValue {
@@ -45,14 +46,6 @@ const SLOT_END_MIN = 22 * 60 + 30
 const DURATIONS = [15, 30, 45, 60, 90, 120]
 const CHIP_WIDTH = 84
 
-function timeLabel(min: number): string {
-  const h = Math.floor(min / 60)
-  const m = min % 60
-  const suffix = h >= 12 ? 'PM' : 'AM'
-  const h12 = h % 12 === 0 ? 12 : h % 12
-  return `${h12}:${String(m).padStart(2, '0')} ${suffix}`
-}
-
 function durationLabel(min: number): string {
   if (min < 60) return `${min} min`
   if (min % 60 === 0) return min === 60 ? '1 hour' : `${min / 60} hours`
@@ -68,6 +61,7 @@ export const WhenPicker: React.FC<{
   showLength?: boolean
   startLabel?: string
 }> = ({ value, onChange, theme, allowAllDay = true, showLength = true, startLabel = 'Starts' }) => {
+  const hourLocale = useHourLabelLocale()
   const timeScroll = useRef<ScrollView>(null)
 
   // Half-hour slots through the day, plus the current time when it sits between two of them
@@ -198,7 +192,7 @@ export const WhenPicker: React.FC<{
                 accessibilityState={{ selected: active }}
                 style={[styles.timeChip, chip(active)]}
               >
-                <Text style={[styles.chipText, chipText(active)]}>{timeLabel(min)}</Text>
+                <Text style={[styles.chipText, chipText(active)]}>{formatMinuteOfDay(min, hourLocale)}</Text>
               </Pressable>
             )
           })}

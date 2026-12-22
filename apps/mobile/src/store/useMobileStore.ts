@@ -1,10 +1,16 @@
 import { PermissionsAndroid } from 'react-native'
 import { create } from 'zustand'
-import type {
-  AccountIconId,
-  AccountRowStyle,
-  InboxCategory,
-  ThemeId
+import {
+  cleanDateFormat,
+  cleanFirstDay,
+  firstDayForLocale,
+  resolveFirstDay,
+  type AccountIconId,
+  type AccountRowStyle,
+  type DateFormatSetting,
+  type FirstDaySetting,
+  type InboxCategory,
+  type ThemeId
 } from '@everybox/shared'
 import {
   DEMO_ACCOUNTS,
@@ -33,6 +39,7 @@ import {
   configureBackgroundSync,
   deleteSecret,
   ensureNotificationChannels,
+  getSystemFirstDayOfWeek,
   mailCheckFinished,
   setInstantNotifications,
   setSecret,
@@ -256,6 +263,9 @@ interface MobileAppState {
   backgroundSyncEnabled: boolean
   instantNotificationsEnabled: boolean
   smartIntentBarEnabled: boolean
+  firstDayOfWeek: FirstDaySetting
+  /** 'us' keeps AM/PM labels on the calendar's hours and in time pickers */
+  hourLabels: DateFormatSetting
   aiConfig: MobileAiConfig
   activeFolder: MobileFolderView
   /** The custom folder being viewed; `activeFolder` is the built-in view shown when this is null */
@@ -291,6 +301,8 @@ interface MobileAppState {
   setBackgroundSyncEnabled: (enabled: boolean) => void
   setInstantNotificationsEnabled: (enabled: boolean) => void
   setSmartIntentBarEnabled: (enabled: boolean) => void
+  setFirstDayOfWeek: (day: FirstDaySetting) => void
+  setHourLabels: (format: DateFormatSetting) => void
   setAiConfig: (patch: Partial<MobileAiConfig>) => void
   setActiveFolder: (folder: MobileFolderView) => void
   openCustomFolder: (folder: MobileFolder) => void
@@ -674,6 +686,8 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
   backgroundSyncEnabled: true,
   instantNotificationsEnabled: false,
   smartIntentBarEnabled: true,
+  firstDayOfWeek: 'system',
+  hourLabels: 'system',
   aiConfig: DEFAULT_AI_CONFIG,
   activeFolder: 'inbox',
   openFolder: null,
@@ -701,6 +715,10 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
     try {
       await openMobileDb()
       const prefs = loadSavedPreferences()
+      set({
+        firstDayOfWeek: cleanFirstDay(getKvSetting('firstDayOfWeek')),
+        hourLabels: cleanDateFormat(getKvSetting('hourLabels'))
+      })
       const bgPref = getKvSetting('backgroundSyncEnabled')
       const bgEnabled = bgPref === null ? true : bgPref === '1'
       const instantEnabled = getKvSetting('instantNotificationsEnabled') === '1'
@@ -977,6 +995,24 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
     set({ smartIntentBarEnabled: enabled })
     try {
       setKvSetting('smartIntentBarEnabled', enabled ? '1' : '0')
+    } catch {
+      // Ignore persistence error
+    }
+  },
+
+  setFirstDayOfWeek: (firstDayOfWeek) => {
+    set({ firstDayOfWeek })
+    try {
+      setKvSetting('firstDayOfWeek', firstDayOfWeek)
+    } catch {
+      // Ignore persistence error
+    }
+  },
+
+  setHourLabels: (hourLabels) => {
+    set({ hourLabels })
+    try {
+      setKvSetting('hourLabels', hourLabels)
     } catch {
       // Ignore persistence error
     }
@@ -2530,3 +2566,18 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
     }
   }
 }})
+
+/** The day weeks start on, 0 (Sunday) to 6 (Saturday): the setting, or the device's region. */
+export function useFirstDayOfWeek(): number {
+  const setting = useMobileStore((s) => s.firstDayOfWeek)
+  return resolveFirstDay(setting, systemFirstDay())
+}
+
+export function systemFirstDay(): number {
+  return getSystemFirstDayOfWeek() ?? firstDayForLocale()
+}
+
+/** The locale for hour labels; undefined is the device's own. */
+export function useHourLabelLocale(): string | undefined {
+  return useMobileStore((s) => (s.hourLabels === 'us' ? 'en-US' : undefined))
+}

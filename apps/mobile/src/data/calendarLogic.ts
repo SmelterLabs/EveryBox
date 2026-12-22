@@ -1,4 +1,4 @@
-import { findTimeConflicts } from '@everybox/shared'
+import { daysIntoWeek, findTimeConflicts } from '@everybox/shared'
 import type { MobileInvite } from './demoData'
 
 /** The fields of a calendar entry the layout and clash rules read. */
@@ -25,14 +25,14 @@ export function addDays(ms: number, days: number): number {
   return new Date(d.getFullYear(), d.getMonth(), d.getDate() + days).getTime()
 }
 
-/** The start of the Sunday on or before `ms`. */
-export function startOfWeek(ms: number): number {
-  return addDays(ms, -new Date(ms).getDay())
+/** The start of the week holding `ms`, for weeks that start on `firstDay` (0 is Sunday). */
+export function startOfWeek(ms: number, firstDay: number): number {
+  return addDays(ms, -daysIntoWeek(new Date(ms).getDay(), firstDay))
 }
 
-/** The seven day-starts of the week holding `ms`, Sunday first. */
-export function weekDays(ms: number): number[] {
-  const first = startOfWeek(ms)
+/** The seven day-starts of the week holding `ms`. */
+export function weekDays(ms: number, firstDay: number): number[] {
+  const first = startOfWeek(ms, firstDay)
   return [0, 1, 2, 3, 4, 5, 6].map((i) => addDays(first, i))
 }
 
@@ -43,15 +43,16 @@ export function addMonths(ms: number, months: number): number {
 }
 
 /**
- * The day-starts a month view shows: whole weeks, Sunday first, covering the month holding `ms`.
+ * The day-starts a month view shows: whole weeks covering the month holding `ms`.
  * Five weeks when the month fits, six when it does not.
  */
-export function monthGridDays(ms: number): number[] {
+export function monthGridDays(ms: number, firstDay: number): number[] {
   const d = new Date(ms)
   const first = new Date(d.getFullYear(), d.getMonth(), 1)
   const daysInMonth = new Date(d.getFullYear(), d.getMonth() + 1, 0).getDate()
-  const cells = first.getDay() + daysInMonth > 35 ? 42 : first.getDay() + daysInMonth > 28 ? 35 : 28
-  const gridStart = addDays(first.getTime(), -first.getDay())
+  const lead = daysIntoWeek(first.getDay(), firstDay)
+  const cells = lead + daysInMonth > 35 ? 42 : lead + daysInMonth > 28 ? 35 : 28
+  const gridStart = addDays(first.getTime(), -lead)
   return Array.from({ length: cells }, (_, i) => addDays(gridStart, i))
 }
 

@@ -1,3 +1,4 @@
+import { regionLocale } from '../../../shared/region'
 import type { EmailAddress, Message, ThreadDetail } from '../../../shared/types'
 import type { ComposerState, QuotedMessageContext } from '../store/useAppStore'
 
@@ -132,7 +133,7 @@ export function buildReplyComposerState(
 const QUOTE_BLOCK_STYLE = 'position:relative;z-index:0;isolation:isolate;overflow-x:auto;overflow-y:hidden;'
 
 export function formatQuotedReplyHtml(q: QuotedMessageContext): string {
-  const dateStr = new Date(q.date).toLocaleString([], {
+  const dateStr = new Date(q.date).toLocaleString(regionLocale(), {
     weekday: 'short',
     month: 'short',
     day: 'numeric',
@@ -173,7 +174,7 @@ export function formatQuotedReplyHtml(q: QuotedMessageContext): string {
 }
 
 export function formatQuotedReplyText(q: QuotedMessageContext): string {
-  const dateStr = new Date(q.date).toLocaleString()
+  const dateStr = new Date(q.date).toLocaleString(regionLocale())
   const sender = q.fromName && q.fromName !== q.fromEmail ? `${q.fromName} <${q.fromEmail}>` : q.fromEmail
   if (q.isForward) {
     const toLine = q.to ? `\nTo: ${q.to}` : ''

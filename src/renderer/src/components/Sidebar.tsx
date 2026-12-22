@@ -1,3 +1,4 @@
+import { regionLocale } from '../../../shared/region'
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertCircle,
@@ -1143,7 +1144,7 @@ export const Sidebar: React.FC<{ width?: number }> = ({ width = 244 }) => {
     const hours = Math.round(mins / 60)
     if (hours < 24) return { text: `in ${hours}h`, overdue: false }
     const d = new Date(dueAt)
-    return { text: d.toLocaleDateString([], { month: 'short', day: 'numeric' }), overdue: false }
+    return { text: d.toLocaleDateString(regionLocale(), { month: 'short', day: 'numeric' }), overdue: false }
   }
 
   const activeAutopilotCount = autopilotRules.filter((r) => r.enabled).length

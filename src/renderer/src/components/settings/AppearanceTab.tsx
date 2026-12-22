@@ -9,6 +9,7 @@ import type {
   ReaderWidth,
   ThemeId
 } from '../../../../shared/types'
+import { RegionSettings } from './RegionSettings'
 import { ToggleSwitch } from './ToggleSwitch'
 import type { UpdateAndSaveFn } from './types'
 
@@ -446,6 +447,8 @@ export const AppearanceTab: React.FC<AppearanceTabProps> = ({
           })}
         </div>
       </div>
+
+      <RegionSettings draft={draft} updateAndSave={updateAndSave} />
 
       {/* Undo Send Window */}
       <div>

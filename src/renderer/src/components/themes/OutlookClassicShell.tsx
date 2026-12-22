@@ -1,3 +1,4 @@
+import { regionLocale } from '../../../../shared/region'
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertTriangle,
@@ -30,7 +31,7 @@ import {
   Zap
 } from 'lucide-react'
 import { useAppStore } from '../../store/useAppStore'
-import { getDateGroupLabel } from '../../utils/dateGroups'
+import { dateGroupsKey, getDateGroupLabel } from '../../utils/dateGroups'
 import { EmailHtmlBody } from '../EmailHtmlBody'
 import { plainTextToSafeHtml } from '../../utils/sanitizeHtml'
 import { AttachmentBar } from '../AttachmentBar'
@@ -78,13 +79,13 @@ function formatOutlookTime(ms: number): string {
   const d = new Date(ms)
   const now = new Date()
   if (d.toDateString() === now.toDateString()) {
-    return d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
+    return d.toLocaleTimeString(regionLocale(), { hour: 'numeric', minute: '2-digit' })
   }
   const diffDays = Math.floor((now.getTime() - d.getTime()) / 86400_000)
   if (diffDays < 7) {
-    return d.toLocaleDateString([], { weekday: 'short', month: 'numeric', day: 'numeric' })
+    return d.toLocaleDateString(regionLocale(), { weekday: 'short', month: 'numeric', day: 'numeric' })
   }
-  return d.toLocaleDateString([], { month: 'numeric', day: 'numeric', year: '2-digit' })
+  return d.toLocaleDateString(regionLocale(), { month: 'numeric', day: 'numeric', year: '2-digit' })
 }
 
 export const OutlookClassicShell: React.FC<{
@@ -538,6 +539,7 @@ export const OutlookClassicShell: React.FC<{
     return list
   }, [threads, listFilter, localFilter, sortField, sortAsc])
 
+  const regionKey = dateGroupsKey()
   const groupedThreads = useMemo(() => {
     if (!showDateGroups) {
       return { '': filteredSortedThreads }
@@ -552,7 +554,7 @@ export const OutlookClassicShell: React.FC<{
       acc[b].push(t)
       return acc
     }, {})
-  }, [filteredSortedThreads, sortField, showDateGroups])
+  }, [filteredSortedThreads, sortField, showDateGroups, regionKey])
 
   const visibleThreadIds = useMemo(() => {
     const ids: string[] = []
@@ -2087,7 +2089,7 @@ export const OutlookClassicShell: React.FC<{
                                     />
                                   </div>
                                   <div className="mt-0.5 text-[11.5px]" style={{ color: c.textMuted }}>
-                                    {new Date(m.date).toLocaleString([], {
+                                    {new Date(m.date).toLocaleString(regionLocale(), {
                                       weekday: 'short',
                                       month: 'numeric',
                                       day: 'numeric',
@@ -2139,7 +2141,7 @@ export const OutlookClassicShell: React.FC<{
                                   <div>
                                     <div className="text-[12.5px] font-semibold">{m.calendarInvite.summary}</div>
                                     <div className="text-[11.5px]" style={{ color: c.textMuted }}>
-                                      {new Date(m.calendarInvite.startIso).toLocaleString()}
+                                      {new Date(m.calendarInvite.startIso).toLocaleString(regionLocale())}
                                     </div>
                                   </div>
                                 </div>

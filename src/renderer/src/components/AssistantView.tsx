@@ -1,3 +1,4 @@
+import { regionLocale } from '../../../shared/region'
 import React, { useEffect, useRef, useState } from 'react'
 import {
   AlertTriangle,
@@ -83,9 +84,9 @@ function formatCardDate(ms: number): string {
   const d = new Date(ms)
   const now = new Date()
   if (d.toDateString() === now.toDateString()) {
-    return d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
+    return d.toLocaleTimeString(regionLocale(), { hour: 'numeric', minute: '2-digit' })
   }
-  return d.toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })
+  return d.toLocaleString(regionLocale(), { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })
 }
 
 export const AssistantView: React.FC<{ width?: number }> = ({ width = 390 }) => {
@@ -710,8 +711,8 @@ export const AssistantView: React.FC<{ width?: number }> = ({ width = 390 }) => 
                             const startDate = new Date(ev.startAt)
                             const endDate = new Date(ev.endAt)
                             const timeLabel = ev.allDay
-                              ? `${startDate.toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' })} · All day`
-                              : `${startDate.toLocaleString([], { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })} – ${endDate.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}`
+                              ? `${startDate.toLocaleDateString(regionLocale(), { weekday: 'short', month: 'short', day: 'numeric' })} · All day`
+                              : `${startDate.toLocaleString(regionLocale(), { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })} – ${endDate.toLocaleTimeString(regionLocale(), { hour: 'numeric', minute: '2-digit' })}`
                             return (
                               <div
                                 key={action.id}
@@ -827,7 +828,7 @@ export const AssistantView: React.FC<{ width?: number }> = ({ width = 390 }) => 
                                   </div>
                                 ) : (
                                   <p className="mt-2 text-[11.5px]" style={{ color: 'var(--text-muted)' }}>
-                                    No open {action.durationMinutes}-minute slots found in this range.
+                                    No open {action.durationMinutes}-minute slots found in this range. Working days and hours are set in Settings › Appearance.
                                   </p>
                                 )}
                               </div>

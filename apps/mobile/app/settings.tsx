@@ -30,12 +30,15 @@ import {
 import {
   COLOR_SWATCHES,
   EVERYBOX_THEMES,
+  formatHourLabel,
   getThemeTokens,
   MAIL_PROVIDER_PRESETS,
   THEME_IDS,
+  weekdayName,
   type Account,
   type AccountIconId,
   type AccountRowStyle,
+  type EveryBoxThemeTokens,
   type ThemeId
 } from '@everybox/shared'
 import {
@@ -48,13 +51,50 @@ import {
   type MobileAiProvider
 } from '../src/ai/mobileAi'
 import { DEFAULT_GOOGLE_ANDROID_CLIENT_ID } from '../src/sync/oauthClients'
-import { useMobileStore } from '../src/store/useMobileStore'
+import { systemFirstDay, useMobileStore } from '../src/store/useMobileStore'
 import { useExtrasStore } from '../src/store/useExtrasStore'
 import { ScheduledMessagesSheet, SnippetManagerSheet, TrustedSendersSheet } from '../src/components/SettingsSheets'
 import { AutopilotSheet } from '../src/components/AutopilotSheet'
 import { WorkspaceSheet } from '../src/components/WorkflowSheets'
 import { useActiveWorkspace, useWorkflowStore } from '../src/store/useWorkflowStore'
 import { AccountBadge, AccountIconGlyph } from '../src/components/AccountBadge'
+
+function ChoiceChip({
+  label,
+  group,
+  active,
+  theme,
+  onPress
+}: {
+  label: string
+  group: string
+  active: boolean
+  theme: EveryBoxThemeTokens
+  onPress: () => void
+}): React.ReactElement {
+  return (
+    <Pressable
+      onPress={() => {
+        void Haptics.selectionAsync()
+        onPress()
+      }}
+      accessibilityRole="radio"
+      accessibilityState={{ checked: active }}
+      accessibilityLabel={`${group}: ${label}`}
+      style={[
+        styles.choiceChip,
+        {
+          backgroundColor: active ? theme.accentSoft : theme.bgElevated,
+          borderColor: active ? theme.accent : theme.borderSubtle
+        }
+      ]}
+    >
+      <Text style={{ fontSize: 13, fontWeight: '600', color: active ? theme.accentText : theme.textSecondary }}>
+        {label}
+      </Text>
+    </Pressable>
+  )
+}
 
 function getSwatchCheckColor(hex: string): string {
   const clean = hex.replace('#', '').trim()
@@ -123,6 +163,10 @@ export default function SettingsScreen() {
   const instantNotificationsEnabled = useMobileStore((s) => s.instantNotificationsEnabled)
   const setInstantNotificationsEnabled = useMobileStore((s) => s.setInstantNotificationsEnabled)
   const smartIntentBarEnabled = useMobileStore((s) => s.smartIntentBarEnabled)
+  const firstDayOfWeek = useMobileStore((s) => s.firstDayOfWeek)
+  const hourLabels = useMobileStore((s) => s.hourLabels)
+  const setFirstDayOfWeek = useMobileStore((s) => s.setFirstDayOfWeek)
+  const setHourLabels = useMobileStore((s) => s.setHourLabels)
   const setSmartIntentBarEnabled = useMobileStore((s) => s.setSmartIntentBarEnabled)
   const aiConfig = useMobileStore((s) => s.aiConfig)
   const accounts = useMobileStore((s) => s.accounts)
@@ -435,6 +479,51 @@ export default function SettingsScreen() {
                 <Text style={[styles.rowStyleTitle, { color: theme.textPrimary }]}>{row.title}</Text>
                 <Text style={[styles.rowStyleDesc, { color: theme.textMuted }]}>{row.desc}</Text>
               </Pressable>
+            ))}
+          </View>
+        </View>
+
+        {/* Calendar: first day of the week and hour labels */}
+        <View style={styles.section}>
+          <Text style={[styles.sectionTitle, { color: theme.textPrimary, marginBottom: 8 }]}>Calendar</Text>
+          <Text style={[styles.rowStyleDesc, { color: theme.textMuted, marginBottom: 6 }]}>First day of the week</Text>
+          <View style={styles.choiceWrap}>
+            {(
+              [
+                { id: 'system', label: `Device region (${weekdayName(systemFirstDay(), undefined)})` },
+                { id: 'sunday', label: weekdayName(0, undefined, 'long') },
+                { id: 'monday', label: weekdayName(1, undefined, 'long') },
+                { id: 'saturday', label: weekdayName(6, undefined, 'long') }
+              ] as const
+            ).map((opt) => (
+              <ChoiceChip
+                key={opt.id}
+                label={opt.label}
+                group="First day of the week"
+                active={firstDayOfWeek === opt.id}
+                theme={theme}
+                onPress={() => setFirstDayOfWeek(opt.id)}
+              />
+            ))}
+          </View>
+          <Text style={[styles.rowStyleDesc, { color: theme.textMuted, marginTop: 12, marginBottom: 6 }]}>
+            Hours in the calendar and time pickers
+          </Text>
+          <View style={styles.choiceWrap}>
+            {(
+              [
+                { id: 'system', label: `Device region (${formatHourLabel(15, undefined)})` },
+                { id: 'us', label: '12-hour (3 PM)' }
+              ] as const
+            ).map((opt) => (
+              <ChoiceChip
+                key={opt.id}
+                label={opt.label}
+                group="Hours"
+                active={hourLabels === opt.id}
+                theme={theme}
+                onPress={() => setHourLabels(opt.id)}
+              />
             ))}
           </View>
         </View>
@@ -1282,6 +1371,8 @@ const styles = StyleSheet.create({
     justifyContent: 'center'
   },
   rowStyleGroup: { flexDirection: 'row', gap: 8 },
+  choiceWrap: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
+  choiceChip: { minHeight: 48, justifyContent: 'center', borderWidth: 1, borderRadius: 12, paddingHorizontal: 14 },
   rowStyleCard: {
     flex: 1,
     padding: 12,

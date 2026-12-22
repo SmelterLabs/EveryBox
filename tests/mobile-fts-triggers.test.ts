@@ -299,6 +299,20 @@ afterEach(() => {
   }
 })
 
+describe('mobile region settings', () => {
+  it('keeps the Sunday week and AM/PM hours on an install from before the settings', async () => {
+    const { mod } = await loadFreshMobileDb(createSchemaV6Database())
+    expect(mod.getKvSetting('firstDayOfWeek')).toBe('sunday')
+    expect(mod.getKvSetting('hourLabels')).toBe('us')
+  })
+
+  it("follows the device's region on a new install", async () => {
+    const { mod } = await loadFreshMobileDb()
+    expect(mod.getKvSetting('firstDayOfWeek')).toBeNull()
+    expect(mod.getKvSetting('hourLabels')).toBeNull()
+  })
+})
+
 describe('mobile DB FTS5 rowid lookup table and triggers', () => {
   it('migrates an existing v6 database to v7, backfills messages_fts_rowids, and maintains sync on subsequent mutations', async () => {
     const v6Db = createSchemaV6Database()

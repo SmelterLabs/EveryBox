@@ -1,3 +1,4 @@
+import { calendarLocale, regionLocale } from '../../../shared/region'
 import React, { useEffect, useState } from 'react'
 import { Archive, Ban, Calendar, Copy, Inbox, MailOpen, RefreshCw, Sparkles, Video, X } from 'lucide-react'
 import { useAppStore } from '../store/useAppStore'
@@ -52,7 +53,7 @@ export const TodayBrief: React.FC = () => {
   const hour = new Date().getHours()
   const greeting = hour < 12 ? 'Good morning' : hour < 18 ? 'Good afternoon' : 'Good evening'
   const dateLabel = new Date()
-    .toLocaleDateString('en-US', { weekday: 'long', day: 'numeric', month: 'long' })
+    .toLocaleDateString(calendarLocale(), { weekday: 'long', day: 'numeric', month: 'long' })
     .toUpperCase()
 
   const canRunWaitingAI =
@@ -322,11 +323,11 @@ export const TodayBrief: React.FC = () => {
                           if (start.toDateString() === tomorrow.toDateString()) {
                             dayPrefix = 'Tomorrow · '
                           } else if (start.toDateString() !== nowDate.toDateString()) {
-                            dayPrefix = `${start.toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' })} · `
+                            dayPrefix = `${start.toLocaleDateString(regionLocale(), { weekday: 'short', month: 'short', day: 'numeric' })} · `
                           }
                           const timeRange = ev.allDay
                             ? 'All day'
-                            : `${start.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })} – ${new Date(ev.endAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}`
+                            : `${start.toLocaleTimeString(regionLocale(), { hour: 'numeric', minute: '2-digit' })} – ${new Date(ev.endAt).toLocaleTimeString(regionLocale(), { hour: 'numeric', minute: '2-digit' })}`
                           return `${dayPrefix}${timeRange}${ev.location ? ` · ${ev.location}` : ''}`
                         })()}
                       </div>
@@ -447,7 +448,7 @@ export const TodayBrief: React.FC = () => {
                   </div>
                   <div className="flex shrink-0 items-center gap-1.5">
                     <span className="text-[11px] tabular-nums group-hover:hidden" style={{ color: 'var(--text-muted)' }}>
-                      {new Date(t.lastMessageAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}
+                      {new Date(t.lastMessageAt).toLocaleTimeString(regionLocale(), { hour: 'numeric', minute: '2-digit' })}
                     </span>
                     <button
                       type="button"

@@ -1,3 +1,4 @@
+import { DEFAULT_WORKING_HOURS, calendarLocale, daysIntoWeek, firstDayOfWeek } from '../../shared/region'
 import { randomUUID } from 'crypto'
 import type { GlassmailDB } from '../db/database'
 import type { SecretStore } from '../security/secrets'
@@ -9,7 +10,8 @@ import type {
   AutopilotAction,
   AutopilotCondition,
   CalendarEvent,
-  ThreadSummary
+  ThreadSummary,
+  WorkingHours
 } from '../../shared/types'
 import { completeAI, extractJsonBlock, fenceUntrusted, isAIUnconfigured, type AIStreamCallback } from './provider'
 import { parseNaturalLanguageSearch } from './nl-search'
@@ -53,11 +55,11 @@ function endOfDay(d: Date): number {
 }
 
 function fmtShortDate(ms: number): string {
-  return new Date(ms).toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' })
+  return new Date(ms).toLocaleDateString(calendarLocale(), { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' })
 }
 
 function fmtDateTime(ms: number): string {
-  return new Date(ms).toLocaleString('en-US', {
+  return new Date(ms).toLocaleString(calendarLocale(), {
     weekday: 'short',
     month: 'short',
     day: 'numeric',
@@ -68,7 +70,7 @@ function fmtDateTime(ms: number): string {
 }
 
 function fmtTimeOnly(ms: number): string {
-  return new Date(ms).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' })
+  return new Date(ms).toLocaleTimeString(calendarLocale(), { hour: 'numeric', minute: '2-digit' })
 }
 
 export function isScheduleQuestion(question: string, history?: CondensedHistoryTurn[]): boolean {
@@ -169,7 +171,7 @@ export function resolveQuestionDateWindows(
 
   // "this week" / "last week" / "next week"
   if (/\bthis week\b/.test(q)) {
-    const weekStart = new Date(now.getFullYear(), now.getMonth(), now.getDate() - now.getDay())
+    const weekStart = new Date(now.getFullYear(), now.getMonth(), now.getDate() - daysIntoWeek(now.getDay(), firstDayOfWeek()))
     const weekEnd = new Date(weekStart.getFullYear(), weekStart.getMonth(), weekStart.getDate() + 6)
     windows.push({
       label: `This week (${fmtShortDate(weekStart.getTime())} – ${fmtShortDate(weekEnd.getTime())})`,
@@ -178,7 +180,7 @@ export function resolveQuestionDateWindows(
     })
   }
   if (/\blast week\b/.test(q)) {
-    const thisWeekStart = new Date(now.getFullYear(), now.getMonth(), now.getDate() - now.getDay())
+    const thisWeekStart = new Date(now.getFullYear(), now.getMonth(), now.getDate() - daysIntoWeek(now.getDay(), firstDayOfWeek()))
     const lastWeekStart = new Date(thisWeekStart.getFullYear(), thisWeekStart.getMonth(), thisWeekStart.getDate() - 7)
     const lastWeekEnd = new Date(thisWeekStart.getFullYear(), thisWeekStart.getMonth(), thisWeekStart.getDate() - 1)
     windows.push({
@@ -188,7 +190,7 @@ export function resolveQuestionDateWindows(
     })
   }
   if (/\bnext week\b/.test(q)) {
-    const thisWeekStart = new Date(now.getFullYear(), now.getMonth(), now.getDate() - now.getDay())
+    const thisWeekStart = new Date(now.getFullYear(), now.getMonth(), now.getDate() - daysIntoWeek(now.getDay(), firstDayOfWeek()))
     const nextWeekStart = new Date(thisWeekStart.getFullYear(), thisWeekStart.getMonth(), thisWeekStart.getDate() + 7)
     const nextWeekEnd = new Date(thisWeekStart.getFullYear(), thisWeekStart.getMonth(), thisWeekStart.getDate() + 13)
     windows.push({
@@ -225,7 +227,7 @@ export function resolveQuestionDateWindows(
     const start = new Date(now.getFullYear(), now.getMonth(), 1)
     const end = new Date(now.getFullYear(), now.getMonth() + 1, 0)
     windows.push({
-      label: start.toLocaleDateString('en-US', { month: 'long', year: 'numeric' }),
+      label: start.toLocaleDateString(calendarLocale(), { month: 'long', year: 'numeric' }),
       startMs: startOfDay(start),
       endMs: endOfDay(end)
     })
@@ -234,7 +236,7 @@ export function resolveQuestionDateWindows(
     const start = new Date(now.getFullYear(), now.getMonth() - 1, 1)
     const end = new Date(now.getFullYear(), now.getMonth(), 0)
     windows.push({
-      label: start.toLocaleDateString('en-US', { month: 'long', year: 'numeric' }),
+      label: start.toLocaleDateString(calendarLocale(), { month: 'long', year: 'numeric' }),
       startMs: startOfDay(start),
       endMs: endOfDay(end)
     })
@@ -243,7 +245,7 @@ export function resolveQuestionDateWindows(
     const start = new Date(now.getFullYear(), now.getMonth() + 1, 1)
     const end = new Date(now.getFullYear(), now.getMonth() + 2, 0)
     windows.push({
-      label: start.toLocaleDateString('en-US', { month: 'long', year: 'numeric' }),
+      label: start.toLocaleDateString(calendarLocale(), { month: 'long', year: 'numeric' }),
       startMs: startOfDay(start),
       endMs: endOfDay(end)
     })
@@ -320,7 +322,8 @@ export function computeFreeSlots(
   rangeEndAt: number,
   durationMinutes: number,
   nowMs: number,
-  maxSlots = 6
+  maxSlots = 6,
+  workingHours: WorkingHours = DEFAULT_WORKING_HOURS
 ): { startAt: number; endAt: number; label: string }[] {
   const durationMs = Math.max(15, Math.min(480, Math.round(durationMinutes))) * 60_000
   const effectiveStart = Math.max(rangeStartAt, Math.ceil(nowMs / (15 * 60_000)) * 15 * 60_000)
@@ -345,16 +348,16 @@ export function computeFreeSlots(
   const startDay = new Date(effectiveStart)
   const endDay = new Date(rangeEndAt)
   const spanDays = Math.min(31, Math.max(1, Math.ceil((endOfDay(endDay) - startOfDay(startDay)) / 86400_000)))
-  const allowWeekends = spanDays <= 2
+  // Someone asking about one or two days means those days, even when they are days off
+  const allowDaysOff = spanDays <= 2
 
   const slots: { startAt: number; endAt: number; label: string }[] = []
   for (let d = 0; d < spanDays && slots.length < maxSlots; d++) {
     const day = new Date(startDay.getFullYear(), startDay.getMonth(), startDay.getDate() + d)
-    const dow = day.getDay()
-    if (!allowWeekends && (dow === 0 || dow === 6)) continue
+    if (!allowDaysOff && !workingHours.days.includes(day.getDay())) continue
 
-    const workStart = Math.max(effectiveStart, new Date(day.getFullYear(), day.getMonth(), day.getDate(), 9, 0, 0, 0).getTime())
-    const workEnd = Math.min(rangeEndAt, new Date(day.getFullYear(), day.getMonth(), day.getDate(), 17, 0, 0, 0).getTime())
+    const workStart = Math.max(effectiveStart, new Date(day.getFullYear(), day.getMonth(), day.getDate(), 0, workingHours.startMinute).getTime())
+    const workEnd = Math.min(rangeEndAt, new Date(day.getFullYear(), day.getMonth(), day.getDate(), 0, workingHours.endMinute).getTime())
     if (workStart + durationMs > workEnd) continue
 
     let cursor = workStart
@@ -684,7 +687,7 @@ export async function askInboxAssistant(
   const dateRange =
     dateWindows.length > 0
       ? dateWindows.map((w) => w.label).join(' · ')
-      : `${new Date(now - 7 * 86400_000).toLocaleDateString('en-US', { day: 'numeric', month: 'short' })} – ${new Date(now).toLocaleDateString('en-US', { day: 'numeric', month: 'short' })}`
+      : `${new Date(now - 7 * 86400_000).toLocaleDateString(calendarLocale(), { day: 'numeric', month: 'short' })} – ${new Date(now).toLocaleDateString(calendarLocale(), { day: 'numeric', month: 'short' })}`
 
   let aiError: string | null = null
   try {
@@ -1018,7 +1021,15 @@ ${fenceUntrusted(mailData)}`
               rangeStartAt >= calRange.startMs && rangeEndAt <= calRange.endMs
                 ? calendarEvents
                 : db.listCalendarEvents(rangeStartAt, rangeEndAt, effectiveAccountIds)
-            const slots = computeFreeSlots(eventsForRange, rangeStartAt, rangeEndAt, durationMinutes, now)
+            const slots = computeFreeSlots(
+              eventsForRange,
+              rangeStartAt,
+              rangeEndAt,
+              durationMinutes,
+              now,
+              undefined,
+              settings.workingHours
+            )
             return {
               id: randomUUID(),
               type: 'find_free_slots',

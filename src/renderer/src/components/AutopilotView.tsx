@@ -1,3 +1,4 @@
+import { regionLocale } from '../../../shared/region'
 import React, { useEffect, useState } from 'react'
 import {
   AlertTriangle,
@@ -99,14 +100,14 @@ function formatVoiceTimestamp(ms: number): string {
   const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime()
   const targetDayStart = new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime()
   const diffDays = Math.round((todayStart - targetDayStart) / 86_400_000)
-  const timeStr = date.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
+  const timeStr = date.toLocaleTimeString(regionLocale(), { hour: 'numeric', minute: '2-digit' })
 
   if (diffDays === 0) return `Today, ${timeStr}`
   if (diffDays === 1) return `Yesterday, ${timeStr}`
   if (date.getFullYear() === now.getFullYear()) {
-    return `${date.toLocaleDateString([], { month: 'short', day: 'numeric' })}, ${timeStr}`
+    return `${date.toLocaleDateString(regionLocale(), { month: 'short', day: 'numeric' })}, ${timeStr}`
   }
-  return `${date.toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric' })}, ${timeStr}`
+  return `${date.toLocaleDateString(regionLocale(), { month: 'short', day: 'numeric', year: 'numeric' })}, ${timeStr}`
 }
 
 function formatSenderStats(p: SenderProfile): string {
@@ -1707,7 +1708,7 @@ export const AutopilotView: React.FC = () => {
                           <span
                             className="text-[10.5px]"
                             style={{ color: 'var(--text-muted)' }}
-                            title={`Last run ${new Date(learned.lastLearnedAt || learned.updatedAt).toLocaleString()}`}
+                            title={`Last run ${new Date(learned.lastLearnedAt || learned.updatedAt).toLocaleString(regionLocale())}`}
                           >
                             Last run {formatVoiceTimestamp(learned.lastLearnedAt || learned.updatedAt)}
                           </span>
@@ -1803,7 +1804,7 @@ export const AutopilotView: React.FC = () => {
 
                       <div className="flex shrink-0 items-center gap-2">
                         <span className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                          {new Date(log.createdAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}
+                          {new Date(log.createdAt).toLocaleTimeString(regionLocale(), { hour: 'numeric', minute: '2-digit' })}
                         </span>
                         {log.undoneAt ? (
                           <span

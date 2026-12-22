@@ -16,6 +16,7 @@ export function MonthGrid<T extends GridEvent>({
   theme,
   wide,
   selectedDay,
+  firstDay,
   onSelectDay
 }: {
   /** Any moment inside the month shown. */
@@ -24,10 +25,12 @@ export function MonthGrid<T extends GridEvent>({
   theme: EveryBoxThemeTokens
   wide: boolean
   selectedDay: number
+  /** The day weeks start on, 0 (Sunday) to 6 (Saturday). */
+  firstDay: number
   onSelectDay: (dayStart: number) => void
 }): React.ReactElement {
   const today = startOfDay(Date.now())
-  const days = useMemo(() => monthGridDays(monthStart), [monthStart])
+  const days = useMemo(() => monthGridDays(monthStart, firstDay), [monthStart, firstDay])
   const byDay = useMemo(
     () =>
       days.map((day) =>

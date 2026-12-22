@@ -85,6 +85,7 @@ vi.mock('electron', () => {
       isPackaged: true,
       getAppPath: () => process.cwd(),
       getVersion: () => '0.2.1',
+      getSystemLocale: () => 'en-US',
       getPath: () => electronState.userDataDir,
       commandLine: { appendSwitch: vi.fn() },
       setAppUserModelId: vi.fn(),

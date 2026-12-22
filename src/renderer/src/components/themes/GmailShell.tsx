@@ -1,3 +1,4 @@
+import { regionLocale } from '../../../../shared/region'
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertTriangle,
@@ -37,7 +38,7 @@ import {
   Zap
 } from 'lucide-react'
 import { useAppStore } from '../../store/useAppStore'
-import { groupThreadsByDate } from '../../utils/dateGroups'
+import { dateGroupsKey, groupThreadsByDate } from '../../utils/dateGroups'
 import { EmailHtmlBody } from '../EmailHtmlBody'
 import { plainTextToSafeHtml } from '../../utils/sanitizeHtml'
 import { AttachmentBar } from '../AttachmentBar'
@@ -76,12 +77,12 @@ function formatGmailDate(ms: number): string {
   const d = new Date(ms)
   const now = new Date()
   if (d.toDateString() === now.toDateString()) {
-    return d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
+    return d.toLocaleTimeString(regionLocale(), { hour: 'numeric', minute: '2-digit' })
   }
   if (d.getFullYear() === now.getFullYear()) {
-    return d.toLocaleDateString([], { month: 'short', day: 'numeric' })
+    return d.toLocaleDateString(regionLocale(), { month: 'short', day: 'numeric' })
   }
-  return d.toLocaleDateString([], { month: 'numeric', day: 'numeric', year: '2-digit' })
+  return d.toLocaleDateString(regionLocale(), { month: 'numeric', day: 'numeric', year: '2-digit' })
 }
 
 function avatarColor(str: string): string {
@@ -185,10 +186,11 @@ export const GmailShell: React.FC<{
   const activeDraftRequestIdRef = useRef<string | null>(null)
   const initializedThreadIdRef = useRef<string | null>(null)
 
+  const regionKey = dateGroupsKey()
   const groupedThreads = useMemo<[string, typeof threads][]>(() => {
     if (!showDateGroups) return [['', threads]]
     return groupThreadsByDate(threads)
-  }, [threads, showDateGroups])
+  }, [threads, showDateGroups, regionKey])
 
   const visibleThreadIds = useMemo(() => {
     const ids: string[] = []
@@ -1091,7 +1093,7 @@ export const GmailShell: React.FC<{
                         {m.hasAttachments && <Paperclip size={13} />}
                         <MessageFolderPill message={m} messageCount={selectedThread.messages.length} />
                         <span>
-                          {new Date(m.date).toLocaleString([], {
+                          {new Date(m.date).toLocaleString(regionLocale(), {
                             month: 'short',
                             day: 'numeric',
                             hour: 'numeric',
@@ -1186,7 +1188,7 @@ export const GmailShell: React.FC<{
 
                       <div className="flex shrink-0 items-center gap-1">
                         <span className="mr-1 text-[12px]" style={{ color: g.textMuted }}>
-                          {new Date(m.date).toLocaleString([], {
+                          {new Date(m.date).toLocaleString(regionLocale(), {
                             month: 'short',
                             day: 'numeric',
                             year: 'numeric',
@@ -1243,7 +1245,7 @@ export const GmailShell: React.FC<{
                             <div>
                               <div className="text-[13px] font-medium">{m.calendarInvite.summary}</div>
                               <div className="text-[12px]" style={{ color: g.textMuted }}>
-                                {new Date(m.calendarInvite.startIso).toLocaleString()}
+                                {new Date(m.calendarInvite.startIso).toLocaleString(regionLocale())}
                               </div>
                             </div>
                           </div>

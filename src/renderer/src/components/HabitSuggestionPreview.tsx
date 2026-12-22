@@ -1,3 +1,4 @@
+import { regionLocale } from '../../../shared/region'
 import React, { useEffect, useState } from 'react'
 import { ChevronDown, ChevronRight, ExternalLink, Mail, Sparkles } from 'lucide-react'
 import type { HabitActionType, HabitSuggestion, HabitSuggestionSample } from '../../../shared/types'
@@ -19,7 +20,7 @@ function formatRelativeDate(ts: number): string {
   const days = Math.floor(hours / 24)
   if (days === 1) return 'Yesterday'
   if (days < 7) return `${days}d ago`
-  return new Date(ts).toLocaleDateString([], { month: 'short', day: 'numeric' })
+  return new Date(ts).toLocaleDateString(regionLocale(), { month: 'short', day: 'numeric' })
 }
 
 function formatActionBadge(

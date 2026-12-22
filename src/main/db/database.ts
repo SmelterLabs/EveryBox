@@ -1,3 +1,4 @@
+import { DEFAULT_WORKING_HOURS, calendarLocale, cleanDateFormat, cleanFirstDay, cleanWorkingHours } from '../../shared/region'
 import { DatabaseSync } from 'node:sqlite'
 import { randomUUID } from 'crypto'
 import { mkdirSync } from 'fs'
@@ -89,6 +90,9 @@ export const DEFAULT_SETTINGS: AppSettings = {
   demoDismissed: false,
   aiAutoDetectDone: false,
   updateChannel: 'stable',
+  dateFormat: 'system',
+  firstDayOfWeek: 'system',
+  workingHours: DEFAULT_WORKING_HOURS,
   ai: {
     provider: 'unconfigured',
     localOpenAiUrl: '',
@@ -1131,6 +1135,34 @@ export class GlassmailDB {
         .prepare("INSERT OR REPLACE INTO kv_settings (key, value) VALUES ('migration:default_top_email_v1', '1')")
         .run()
     }
+
+    // New installs follow the system's region. An install from before that setting keeps the US
+    // English calendar dates and Sunday week start it has always shown.
+    const regionFlag = this.db
+      .prepare("SELECT value FROM kv_settings WHERE key = 'migration:region_formats_v1'")
+      .get() as { value: string } | undefined
+    if (!regionFlag) {
+      if (!isFreshDatabase) this.preserveUpgradeRegionFormats()
+      this.db
+        .prepare("INSERT OR REPLACE INTO kv_settings (key, value) VALUES ('migration:region_formats_v1', '1')")
+        .run()
+    }
+  }
+
+  private preserveUpgradeRegionFormats(): void {
+    const row = this.db.prepare('SELECT value FROM kv_settings WHERE key = ?').get('app_settings') as
+      | { value: string }
+      | undefined
+    let parsed: Record<string, unknown> = {}
+    try {
+      const candidate = JSON.parse(row?.value || '{}')
+      if (candidate && typeof candidate === 'object' && !Array.isArray(candidate)) parsed = candidate
+    } catch {
+      // Malformed settings JSON already reads as the defaults
+    }
+    this.db
+      .prepare('INSERT INTO kv_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
+      .run('app_settings', JSON.stringify({ dateFormat: 'us', firstDayOfWeek: 'sunday', ...parsed }))
   }
 
   private preserveUpgradeRemoteImagesPreference(): void {
@@ -1441,6 +1473,7 @@ export class GlassmailDB {
       ...DEFAULT_SETTINGS,
       accountOrder: [...(DEFAULT_SETTINGS.accountOrder || [])],
       shortcuts: { ...(DEFAULT_SETTINGS.shortcuts || {}) },
+      workingHours: cleanWorkingHours(undefined),
       ai: {
         ...DEFAULT_SETTINGS.ai,
         decision: { ...DEFAULT_SETTINGS.ai.decision! }
@@ -1472,6 +1505,9 @@ export class GlassmailDB {
         ...DEFAULT_SETTINGS,
         ...parsed,
         updateChannel: parsed.updateChannel === 'main' ? 'main' : 'stable',
+        dateFormat: cleanDateFormat(parsed.dateFormat),
+        firstDayOfWeek: cleanFirstDay(parsed.firstDayOfWeek),
+        workingHours: cleanWorkingHours(parsed.workingHours),
         ai: {
           ...DEFAULT_SETTINGS.ai,
           ...(parsed.ai || {}),
@@ -3692,7 +3728,7 @@ export class GlassmailDB {
     for (let i = 0; i < days; i++) {
       const d = new Date(start.getFullYear(), start.getMonth(), start.getDate() + i)
       const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
-      const label = d.toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' })
+      const label = d.toLocaleDateString(calendarLocale(), { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' })
       bucketMap.set(key, { dateKey: key, label, received: 0, inboxReceived: 0, sent: 0, unread: 0, byAccount: {} })
     }
 

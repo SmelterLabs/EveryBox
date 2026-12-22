@@ -1,3 +1,5 @@
+import { regionLocale } from '../../shared/region'
+
 export interface GmailRateLimitInfo {
   isRateLimit: boolean
   retryAfterMs?: number
@@ -116,7 +118,7 @@ export function isGmailNotFoundError(err: unknown): boolean {
 
 export function formatRetryTime(targetMs: number): string {
   try {
-    return new Date(targetMs).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
+    return new Date(targetMs).toLocaleTimeString(regionLocale(), { hour: 'numeric', minute: '2-digit' })
   } catch {
     return new Date(targetMs).toISOString()
   }

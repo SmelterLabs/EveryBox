@@ -1,3 +1,4 @@
+import { regionLocale } from '../../../../shared/region'
 import React, { useEffect, useState } from 'react'
 import { ChevronDown, ChevronRight, Copy, QrCode } from 'lucide-react'
 import QRCode from 'qrcode'
@@ -176,9 +177,9 @@ export const PhoneSyncTab: React.FC<PhoneSyncTabProps> = ({
                           {dev.deviceName}
                         </div>
                         <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                          Paired {new Date(dev.pairedAt).toLocaleDateString()}
+                          Paired {new Date(dev.pairedAt).toLocaleDateString(regionLocale())}
                           {dev.lastSeenAt
-                            ? ` · Last seen ${new Date(dev.lastSeenAt).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}`
+                            ? ` · Last seen ${new Date(dev.lastSeenAt).toLocaleString(regionLocale(), { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}`
                             : ''}
                         </div>
                       </div>

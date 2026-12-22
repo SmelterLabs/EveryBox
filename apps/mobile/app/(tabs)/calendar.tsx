@@ -25,7 +25,7 @@ import {
 import { useAccountScope } from '../../src/store/useWorkflowStore'
 import { accountInScope } from '../../src/data/workflowLogic'
 import { getThemeTokens, hexToRgba } from '@everybox/shared'
-import { checkMailQuietly, syncCalendarsQuietly, useMobileStore } from '../../src/store/useMobileStore'
+import { checkMailQuietly, syncCalendarsQuietly, useFirstDayOfWeek, useMobileStore } from '../../src/store/useMobileStore'
 import type { MobileCalendarItem } from '../../src/data/demoData'
 import {
   addDays,
@@ -90,6 +90,8 @@ export default function CombinedCalendarScreen() {
   const addImplicitEvent = useMobileStore((s) => s.addImplicitEvent)
   const triggerCalendarSync = useMobileStore((s) => s.triggerCalendarSync)
   const showToast = useMobileStore((s) => s.showToast)
+
+  const firstDay = useFirstDayOfWeek()
 
   const [mode, setMode] = useState<CalendarViewMode>('agenda')
   const [merged, setMerged] = useState(true)
@@ -174,7 +176,7 @@ export default function CombinedCalendarScreen() {
     [combinedEvents]
   )
 
-  const stripDays = useMemo(() => weekDays(selectedDay), [selectedDay])
+  const stripDays = useMemo(() => weekDays(selectedDay, firstDay), [selectedDay, firstDay])
   const stripDots = useMemo(
     () =>
       stripDays.map((day) =>
@@ -686,6 +688,7 @@ export default function CombinedCalendarScreen() {
                 theme={theme}
                 wide={wide}
                 selectedDay={selectedDay}
+                firstDay={firstDay}
                 onSelectDay={(day) => {
                   void Haptics.selectionAsync()
                   setSelectedDay(day)

@@ -150,7 +150,7 @@ export interface StoredDraft {
 // Older builds kept an unencrypted database under this name; it is migrated once and then deleted
 const LEGACY_DB_NAME = 'everybox.sqlite'
 const DB_NAME = 'everybox-encrypted.sqlite'
-const CURRENT_SCHEMA_VERSION = 10
+const CURRENT_SCHEMA_VERSION = 11
 export const MAX_QUEUE_ATTEMPTS = 5
 
 const VALID_FOLDER_ROLES = new Set<MobileFolderRole>([
@@ -576,6 +576,14 @@ function runMigrations(db: SQLite.SQLiteDatabase): void {
       // Meeting invites on messages, and meetings found in a conversation's text
       addColumnIfMissing(db, 'messages', 'calendar_invite_json', 'TEXT')
       addColumnIfMissing(db, 'threads', 'implicit_event_json', 'TEXT')
+    }
+    if (version >= 1 && version < 11) {
+      // New installs follow the device's region. An install from before that setting keeps the Sunday
+      // week start and AM/PM hour labels it has always shown
+      db.execSync(`
+        INSERT OR IGNORE INTO kv_settings (key, value) VALUES ('firstDayOfWeek', 'sunday');
+        INSERT OR IGNORE INTO kv_settings (key, value) VALUES ('hourLabels', 'us');
+      `)
     }
     db.execSync(`PRAGMA user_version = ${CURRENT_SCHEMA_VERSION};`)
   })

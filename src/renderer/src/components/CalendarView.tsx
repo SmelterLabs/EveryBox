@@ -1,3 +1,4 @@
+import { calendarLocale, daysIntoWeek, firstDayOfWeek, formatHourLabel, regionLocale, weekdayName } from '../../../shared/region'
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertCircle,
@@ -55,25 +56,22 @@ type CalMode = 'day' | 'week' | 'month' | 'agenda'
 
 const HOUR_HEIGHT = 56
 const HOURS = Array.from({ length: 24 }, (_, i) => i)
-const WEEKDAY_LABELS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat']
 const DEFAULT_PANE_HEIGHT_PCT = 44
 const MIN_PANE_HEIGHT_PCT = 22
 const MAX_PANE_HEIGHT_PCT = 72
 
-function formatHourLabel(hour: number): string {
-  if (hour === 0) return '12 AM'
-  if (hour < 12) return `${hour} AM`
-  if (hour === 12) return '12 PM'
-  return `${hour - 12} PM`
-}
-
 function getLocalTzShort(): string {
   try {
-    const parts = new Intl.DateTimeFormat('en-US', { timeZoneName: 'short' }).formatToParts(new Date())
+    const parts = new Intl.DateTimeFormat(calendarLocale(), { timeZoneName: 'short' }).formatToParts(new Date())
     return parts.find((p) => p.type === 'timeZoneName')?.value || ''
   } catch {
     return ''
   }
+}
+
+/** "9 AM" for "9:00 AM" where space is short. A 24-hour time keeps its minutes when it follows the region. */
+function compactTime(ts: number): string {
+  return formatTimeShort(ts).replace(regionLocale() ? /:00(?=\s?[ap]\.?m)/i : ':00', '')
 }
 
 export const CalendarView: React.FC = () => {
@@ -230,13 +228,17 @@ export const CalendarView: React.FC = () => {
     setAnchor(startOfDay(new Date(pendingCalendarEvent.startAt)))
   }, [pendingCalendarEvent])
 
+  // Both follow Settings; read on every render so a change there shows at once
+  const weekStart = firstDayOfWeek()
+  const locale = calendarLocale()
+
   const { start, end, days } = useMemo(() => {
     if (mode === 'day') {
       const s = startOfDay(anchor)
       return { start: s, end: addDays(s, 1), days: [s] }
     }
     if (mode === 'week') {
-      const s = addDays(startOfDay(anchor), -anchor.getDay())
+      const s = addDays(startOfDay(anchor), -daysIntoWeek(anchor.getDay(), weekStart))
       const d = Array.from({ length: 7 }, (_, i) => addDays(s, i))
       return { start: s, end: addDays(s, 7), days: d }
     }
@@ -247,11 +249,12 @@ export const CalendarView: React.FC = () => {
     }
     const first = new Date(anchor.getFullYear(), anchor.getMonth(), 1)
     const last = new Date(anchor.getFullYear(), anchor.getMonth() + 1, 0)
-    const s = addDays(first, -first.getDay())
-    const totalCells = first.getDay() + last.getDate() > 35 ? 42 : 35
+    const lead = daysIntoWeek(first.getDay(), weekStart)
+    const s = addDays(first, -lead)
+    const totalCells = lead + last.getDate() > 35 ? 42 : 35
     const d = Array.from({ length: totalCells }, (_, i) => addDays(s, i))
     return { start: s, end: addDays(s, totalCells), days: d }
-  }, [mode, anchor])
+  }, [mode, anchor, weekStart])
 
   const loadEvents = useCallback(async () => {
     const filterIds = activeAccountIds.length > 0 ? activeAccountIds : undefined
@@ -925,7 +928,7 @@ export const CalendarView: React.FC = () => {
 
   const headerTitle = useMemo(() => {
     if (mode === 'day') {
-      return anchor.toLocaleDateString('en-US', {
+      return anchor.toLocaleDateString(locale, {
         weekday: 'long',
         month: 'long',
         day: 'numeric',
@@ -935,21 +938,20 @@ export const CalendarView: React.FC = () => {
     if (mode === 'agenda') {
       const firstDay = days[0]
       const lastDay = days[days.length - 1]
-      return `Agenda · ${firstDay.toLocaleDateString('en-US', { month: 'short', day: 'numeric' })} – ${lastDay.toLocaleDateString('en-US', { month: 'short', day: 'numeric' })}`
+      return `Agenda · ${firstDay.toLocaleDateString(locale, { month: 'short', day: 'numeric' })} – ${lastDay.toLocaleDateString(locale, { month: 'short', day: 'numeric' })}`
     }
     if (mode === 'week') {
       const firstDay = days[0]
       const lastDay = days[days.length - 1]
-      if (firstDay.getMonth() === lastDay.getMonth()) {
-        return `${firstDay.toLocaleDateString('en-US', { month: 'long' })} ${firstDay.getDate()} – ${lastDay.getDate()}, ${lastDay.getFullYear()}`
-      }
-      if (firstDay.getFullYear() === lastDay.getFullYear()) {
-        return `${firstDay.toLocaleDateString('en-US', { month: 'short', day: 'numeric' })} – ${lastDay.toLocaleDateString('en-US', { month: 'short', day: 'numeric' })}, ${lastDay.getFullYear()}`
-      }
-      return `${firstDay.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })} – ${lastDay.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })}`
+      // formatRange puts day, month and year in the order the region uses
+      return new Intl.DateTimeFormat(locale, {
+        month: firstDay.getMonth() === lastDay.getMonth() ? 'long' : 'short',
+        day: 'numeric',
+        year: 'numeric'
+      }).formatRange(firstDay, lastDay)
     }
-    return anchor.toLocaleDateString('en-US', { month: 'long', year: 'numeric' })
-  }, [mode, anchor, days])
+    return anchor.toLocaleDateString(locale, { month: 'long', year: 'numeric' })
+  }, [mode, anchor, days, locale])
 
   const visibleEvents = useMemo(
     () =>
@@ -1295,8 +1297,8 @@ export const CalendarView: React.FC = () => {
                     return nonEmptyBuckets.map((bucket) => {
                       const items = [...bucket.allDayEvents, ...bucket.timedEvents]
                       const dayLabel = bucket.isToday
-                        ? `Today · ${bucket.date.toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric' })}`
-                        : bucket.date.toLocaleDateString('en-US', { weekday: 'long', month: 'short', day: 'numeric' })
+                        ? `Today · ${bucket.date.toLocaleDateString(calendarLocale(), { weekday: 'short', month: 'short', day: 'numeric' })}`
+                        : bucket.date.toLocaleDateString(calendarLocale(), { weekday: 'long', month: 'short', day: 'numeric' })
                       return (
                         <section key={bucket.dayStart}>
                           <div className="mb-2 flex items-center justify-between">
@@ -1390,7 +1392,7 @@ export const CalendarView: React.FC = () => {
                   className="grid shrink-0 grid-cols-7 border-b"
                   style={{ borderColor: 'var(--border-subtle)', background: 'var(--bg-list)' }}
                 >
-                  {WEEKDAY_LABELS.map((dayName) => (
+                  {Array.from({ length: 7 }, (_, i) => weekdayName((weekStart + i) % 7, locale)).map((dayName) => (
                     <div
                       key={dayName}
                       className="px-3 py-2 text-[11px] font-semibold uppercase tracking-[0.05em]"
@@ -1513,7 +1515,7 @@ export const CalendarView: React.FC = () => {
                                     className="shrink-0 text-[10px] font-medium tabular-nums"
                                     style={{ color: 'var(--text-muted)' }}
                                   >
-                                    {formatTimeShort(ev.startAt).replace(':00', '')}
+                                    {compactTime(ev.startAt)}
                                   </span>
                                 )}
                                 <span
@@ -1587,7 +1589,7 @@ export const CalendarView: React.FC = () => {
                               color: bucket.isToday ? 'var(--accent-text)' : 'var(--text-muted)'
                             }}
                           >
-                            {bucket.date.toLocaleDateString('en-US', { weekday: 'short' })}
+                            {bucket.date.toLocaleDateString(calendarLocale(), { weekday: 'short' })}
                           </span>
                           <button
                             type="button"
@@ -1734,7 +1736,7 @@ export const CalendarView: React.FC = () => {
                             opacity: h === 0 ? 0 : 0.85
                           }}
                         >
-                          {formatHourLabel(h)}
+                          {formatHourLabel(h, calendarLocale())}
                         </div>
                       ))}
 
@@ -1747,7 +1749,7 @@ export const CalendarView: React.FC = () => {
                             background: 'var(--accent-btn)'
                           }}
                         >
-                          {now.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }).replace(/\s?[AP]M$/i, '')}
+                          {now.toLocaleTimeString(regionLocale(), { hour: 'numeric', minute: '2-digit' }).replace(/\s?[AP]M$/i, '')}
                         </div>
                       )}
                     </div>
@@ -1777,7 +1779,7 @@ export const CalendarView: React.FC = () => {
                                 height: `${HOUR_HEIGHT}px`,
                                 borderColor: 'var(--border-subtle)'
                               }}
-                              title={`Double-click to add event at ${formatHourLabel(h)}`}
+                              title={`Double-click to add event at ${formatHourLabel(h, calendarLocale())}`}
                             >
                               <div
                                 className="pointer-events-none absolute right-0 left-0 border-b border-dashed"
