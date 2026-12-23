@@ -107,6 +107,7 @@ Open **Settings › Updates** to see your running version and manage updates:
   - **Stable (default):** Tracks tested GitHub Releases with ready-to-run Windows installers. Recommended for everyday use.
   - **Main:** Tracks the latest commits on `main` for contributors running EveryBox from a local git checkout.
 - **Updating safely:** EveryBox checks quietly at startup and every 45 minutes. When an update is ready for your selected channel, a bright **Update available** button appears in the top bar. Clicking it opens a confirmation dialog before anything downloads or restarts, showing the version change, what happens next (installer download on Stable, or pull + rebuild + relaunch on a clean Main git checkout), whether the Mobile Companion Bridge will restart, and whether any unsent drafts or active syncs are open.
+- **Checked before it installs:** On Stable, EveryBox compares the downloaded installer with the SHA-256 checksum published in the same release and starts it only when they match. If the checksum is missing, unreadable or different, EveryBox deletes any downloaded installer, says why, and keeps running the version you have. The checksums are in `SHA256SUMS.txt` on each release page if you want to check a manual download yourself.
 
 ## Safety & Privacy Notes
 
