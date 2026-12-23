@@ -28,6 +28,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Working days and hours:** Choose which days and times the assistant offers when you ask for free time, in **Settings › Appearance**. It starts as Monday to Friday, 9 to 5.
 
 ### Fixed
+- **Deleting an email in its own window closes the window:** Undo moves to the main window and puts the email back in its original folder. The window stays open if the delete fails or a reply is in progress there. Deleting an email opened from Trash in its own window now asks first, as the main window does.
 - **Claude with your own API key works again:** The default model, Claude Sonnet 4.5, was retired by Anthropic. EveryBox now uses Claude Sonnet 5.6, and a saved setting that still names the retired model is moved automatically.
 - **No more blank or cut-off answers from newer Claude models:** EveryBox reads the answer correctly when Claude thinks first, leaves room for it, and shows a clear message if Claude declines or returns nothing.
 

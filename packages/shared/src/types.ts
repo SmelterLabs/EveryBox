@@ -376,6 +376,13 @@ export interface ThreadSummary {
   hasDraft?: boolean
 }
 
+/** A conversation deleted from its own window, with the folder Undo puts it back in */
+export interface DeletedThreadFolder {
+  id: string
+  folderRole: Folder['role']
+  folderName?: string
+}
+
 export interface ThreadDetail extends ThreadSummary {
   messages: Message[]
 }

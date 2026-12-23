@@ -374,6 +374,9 @@ export const App: React.FC = () => {
       setActiveView('mail')
       void selectThread(threadId)
     })
+    const unsubPopoutDeleted = window.glassmail.onPopoutThreadDeleted?.((deleted) => {
+      useAppStore.getState().showPopoutDeletedToast(deleted)
+    })
     const unsubHabit = window.glassmail.onHabitSuggestion((s) => {
       setActiveHabitToast(s)
       void refreshHabits()
@@ -396,6 +399,7 @@ export const App: React.FC = () => {
       window.clearTimeout(updateTimer)
       unsubData()
       unsubFocus()
+      unsubPopoutDeleted?.()
       unsubHabit()
       unsubUpdateProgress?.()
       unsubUpdateStatus?.()

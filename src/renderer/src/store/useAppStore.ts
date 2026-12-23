@@ -21,6 +21,7 @@ import type {
   CalendarEvent,
   ComposerAttachment,
   CreateReminderPayload,
+  DeletedThreadFolder,
   Folder,
   FolderCreateInput,
   FolderDeleteInput,
@@ -355,6 +356,10 @@ interface AppState {
   archiveThreads: (threadIds: string[]) => Promise<void>
   trashThreads: (threadIds: string[]) => Promise<void>
   deleteThreadsPermanently: (threadIds: string[]) => Promise<void>
+  /** Pop-out window only: deletes the open conversation, then closes the window */
+  deletePopoutThread: (opts?: { permanent?: boolean }) => Promise<void>
+  /** Main window: Undo for a conversation deleted from a pop-out that has closed */
+  showPopoutDeletedToast: (deleted: DeletedThreadFolder) => void
   moveThreadsToFolder: (
     threadIds: string[],
     role: Folder['role'],
@@ -585,7 +590,7 @@ function captureThreadFolders(
   })
 }
 
-async function restoreThreadFolders(snapshots: ThreadFolderSnapshot[]): Promise<void> {
+async function restoreThreadFolders(snapshots: DeletedThreadFolder[]): Promise<void> {
   const groups = new Map<string, { role: Folder['role']; folderName?: string; ids: string[] }>()
   for (const snap of snapshots) {
     const key = `${snap.folderRole}\0${snap.folderName ?? ''}`
@@ -689,6 +694,15 @@ export function registerComposerFlush(fn: ActiveComposerFlushFn | null): void {
 
 export function registerComposerDirtyCheck(fn: (() => boolean) | null): void {
   activeComposerDirtyCheck = fn
+}
+
+let inlineReplyDirtyCheck: (() => boolean) | null = null
+let popoutDeleteInFlight = false
+const POPOUT_DELETE_FAILED = 'Could not delete this email. Try again.'
+
+/** The reader registers this so a pop-out is not closed over reply text typed into it */
+export function registerInlineReplyDirtyCheck(fn: (() => boolean) | null): void {
+  inlineReplyDirtyCheck = fn
 }
 
 export function isSameComposerDraft(
@@ -1785,6 +1799,65 @@ export const useAppStore = create<AppState>((set, get) => ({
         for (const id of threadIds) pendingRemovedThreadIds.delete(id)
       }
     }
+  },
+
+  deletePopoutThread: async (opts) => {
+    const thread = get().selectedThread
+    if (!thread || popoutDeleteInFlight) return
+    popoutDeleteInFlight = true
+    // A composer, edited inline reply or reply still in its Undo Send countdown keeps the window open
+    const closeUnlessReplying = async (deleted?: DeletedThreadFolder): Promise<boolean> => {
+      if (get().composer.open || inlineReplyDirtyCheck?.() || pendingUndoSends.size > 0) return false
+      try {
+        return (await window.glassmail.closeThreadWindowAfterDelete(deleted)).ok
+      } catch {
+        return false
+      }
+    }
+    try {
+      // Moving mail that is already in Trash to Trash deletes it for good on IMAP, so ask first
+      if (opts?.permanent || thread.folderRole === 'trash') {
+        // The reader, and the text typed into it, goes away with the conversation
+        if (inlineReplyDirtyCheck?.()) {
+          get().showToast('Send or dismiss your reply before deleting this email permanently')
+          return
+        }
+        // Asked about in a native dialog; nothing changes when it is declined
+        if (!(await window.glassmail.deleteThreadsPermanently([thread.id])).ok) return
+        if (!(await closeUnlessReplying())) get().showToast('Permanently deleted email', undefined, 3500)
+        return
+      }
+
+      const [source] = captureThreadFolders([thread.id], [], thread, 'inbox', null)
+      const deleted: DeletedThreadFolder = {
+        id: source.id,
+        folderRole: source.folderRole,
+        folderName: source.folderName
+      }
+      if (!(await window.glassmail.moveThreads([thread.id], 'trash', 'Trash')).ok) {
+        get().showToast(POPOUT_DELETE_FAILED)
+        return
+      }
+      if (!(await closeUnlessReplying(deleted))) {
+        // This window reloads its conversation by itself when the restore is announced
+        get().showToast('Deleted email', () => restoreThreadFolders([deleted]), 5000)
+      }
+    } catch {
+      get().showToast(POPOUT_DELETE_FAILED)
+    } finally {
+      popoutDeleteInFlight = false
+    }
+  },
+
+  showPopoutDeletedToast: (deleted) => {
+    get().showToast(
+      'Deleted email',
+      async () => {
+        await restoreThreadFolders([deleted])
+        await get().refreshAll()
+      },
+      5000
+    )
   },
 
   snoozeThreads: async (threadIds, untilMs, label) => {
