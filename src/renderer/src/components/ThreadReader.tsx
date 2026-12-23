@@ -39,7 +39,7 @@ import {
   Users,
   Video
 } from 'lucide-react'
-import { useAppStore } from '../store/useAppStore'
+import { registerInlineReplyDirtyCheck, useAppStore } from '../store/useAppStore'
 import { usePaneZoom } from '../hooks/usePaneZoom'
 import { EmailHtmlBody, type EmailBodyContextMenuInfo } from './EmailHtmlBody'
 import { ContextMenu, type ContextMenuItem, type ContextMenuState } from './ContextMenu'
@@ -124,6 +124,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
     runSearch,
     archiveThreads,
     trashThreads,
+    deletePopoutThread,
     openMoveToPopover,
     moveToPopover,
     snoozeThreads,
@@ -324,6 +325,18 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
     setEditablePreDraftBody(activePreDraft?.body || '')
   }, [activePreDraft?.threadId, activePreDraft?.body])
 
+  // Text typed into this reader and not sent: an edited AI draft, or a note on an invite form
+  const inlineReplyDirtyRef = useRef(false)
+  inlineReplyDirtyRef.current = Boolean(
+    (activePreDraft && editablePreDraftBody.trim() && editablePreDraftBody !== activePreDraft.body) ||
+      (inviteForm && (inviteFormNote.trim() || forwardTo.trim()))
+  )
+  useEffect(() => {
+    if (!isPopout) return
+    registerInlineReplyDirtyCheck(() => inlineReplyDirtyRef.current)
+    return () => registerInlineReplyDirtyCheck(null)
+  }, [isPopout])
+
   useEffect(() => {
     setSummary(null)
     setLoadingSummary(false)
@@ -476,6 +489,8 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
   }
 
   if (!selectedThread) return null
+
+  const deleteOpenThread = () => (isPopout ? deletePopoutThread() : trashThreads([selectedThread.id]))
 
   const latestMsg = selectedThread.messages[selectedThread.messages.length - 1]
 
@@ -839,7 +854,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
 
             <button
               type="button"
-              onClick={() => void trashThreads([selectedThread.id])}
+              onClick={() => void deleteOpenThread()}
               className={`${actionPill} hover:!bg-[color-mix(in_srgb,var(--danger)_14%,transparent)] hover:!text-[var(--danger)]`}
               title="Delete"
               aria-label="Delete"
@@ -1984,7 +1999,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
                                   await refreshTodayEvents()
                                   showToast('Removed from your calendar')
                                   // The notice has done its job; a longer conversation is left where it is
-                                  if (selectedThread.messages.length === 1) void trashThreads([selectedThread.id])
+                                  if (selectedThread.messages.length === 1) void deleteOpenThread()
                                 }}
                                 className="inline-flex items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-[12px] font-semibold text-white transition hover:opacity-90 disabled:opacity-60"
                                 style={{ background: 'var(--accent-btn)' }}

@@ -28,6 +28,7 @@ import type {
   DecisionAIIpcAPI,
   DecisionAISettings,
   DecisionProviderTestResult,
+  DeletedThreadFolder,
   Folder,
   FolderCreateInput,
   FolderCrudIpcAPI,
@@ -86,6 +87,13 @@ const api = {
     ipcRenderer.on('glassmail:focus-thread', handler)
     return () => {
       ipcRenderer.removeListener('glassmail:focus-thread', handler)
+    }
+  },
+  onPopoutThreadDeleted: (cb: (deleted: DeletedThreadFolder) => void): (() => void) => {
+    const handler = (_: Electron.IpcRendererEvent, deleted: DeletedThreadFolder) => cb(deleted)
+    ipcRenderer.on('glassmail:popout-thread-deleted', handler)
+    return () => {
+      ipcRenderer.removeListener('glassmail:popout-thread-deleted', handler)
     }
   },
   onReminderDue: (cb: (reminderId: string) => void): (() => void) => {
@@ -514,6 +522,9 @@ const api = {
   openExternal: (url: string): Promise<{ ok: boolean }> => ipcRenderer.invoke('util:open-external', url),
   openThreadWindow: (threadId: string): Promise<{ ok: boolean }> =>
     ipcRenderer.invoke('window:open-thread', threadId),
+  /** Closes the calling pop-out; `deleted` makes the main window offer Undo */
+  closeThreadWindowAfterDelete: (deleted?: DeletedThreadFolder): Promise<{ ok: boolean }> =>
+    ipcRenderer.invoke('window:close-after-delete', deleted),
   getMcpConfig: (): Promise<string> => ipcRenderer.invoke('mcp:get-config'),
   copyMcpConfig: (): Promise<{ ok: boolean }> => ipcRenderer.invoke('mcp:copy-config'),
 

@@ -84,6 +84,7 @@ import {
   sweepOrphanedTempDirs
 } from './temp-cleanup'
 import { WindowRefreshTracker } from './window-refresh'
+import { closeThreadWindowAfterDelete } from './popout-delete'
 import { StallDiagnosticsLogger } from './diagnostics/stall-logger'
 import type {
   AIStreamEvent,
@@ -2607,6 +2608,15 @@ function registerIpc(): void {
     openThreadWindow(threadId)
     return { ok: true }
   })
+  ipcMain.handle('window:close-after-delete', (event, deleted?: unknown) => ({
+    ok: closeThreadWindowAfterDelete({
+      threadWindows,
+      mainWindow,
+      sender: event.sender,
+      deleted,
+      allowedRoles: ALLOWED_FOLDER_ROLES
+    })
+  }))
   // The page shows the agent configuration with placeholders; the real paths (which name the
   // Windows user and the install folder) only go to the clipboard, from here.
   const mcpConfigJson = (serverPath: string, dataDir: string): string =>

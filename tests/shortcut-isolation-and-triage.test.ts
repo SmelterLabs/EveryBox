@@ -155,6 +155,7 @@ function installMockGlassmail(threadMap: Record<string, ThreadDetail>) {
     searchContacts: vi.fn().mockResolvedValue([]),
     onDataUpdated: vi.fn().mockReturnValue(() => {}),
     onFocusThread: vi.fn().mockReturnValue(() => {}),
+    onPopoutThreadDeleted: vi.fn().mockReturnValue(() => {}),
     onHabitSuggestion: vi.fn().mockReturnValue(() => {}),
     onUpdateProgress: vi.fn().mockReturnValue(() => {}),
     onUpdateStatus: vi.fn().mockReturnValue(() => {}),
