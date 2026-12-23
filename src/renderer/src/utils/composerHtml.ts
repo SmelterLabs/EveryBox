@@ -339,14 +339,18 @@ export function sanitizeInsertedHtml(html: string): string {
 }
 
 /** Pass webImages: false for text a model wrote: mail it read could have it load an address that carries what it knows */
+const MAX_MARKDOWN_CHARS = 20_000
+
 export function plainTextToRichHtml(text: string, options: { webImages?: boolean } = {}): string {
   if (!text) return ''
   const normalized = text
     .replace(/\r\n?/g, '\n')
     .replace(/^([ \t]*)•[ \t]+/gm, '$1- ')
 
-  // The lengths are limited so that text full of open brackets is not read to its end from each one
+  // Longer than any draft, text shows as it is: reading marks that never close takes ever longer. The lengths in
+  // the pattern are limited for the same reason.
   const looksLikeMarkdown =
+    normalized.length <= MAX_MARKDOWN_CHARS &&
     /(\*\*[^*\n]+\*\*|(?<!\*)\*[^*\s\n][^*\n]*\*|\[[^\]]{1,1000}\]\([^)]{1,4000}\)|^[ \t]*[-*]\s+|^[ \t]*\d+\.\s+|^[ \t]*#{1,6}\s+|^[ \t]*>\s+|`[^`\n]+`)/m.test(
       normalized
     )

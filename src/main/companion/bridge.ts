@@ -756,6 +756,7 @@ export class CompanionBridge {
     if (current !== offset) {
       return { status: 409, body: { ok: false, error: 'Upload out of order', received: Math.max(0, current) } }
     }
+    // nosemgrep: javascript.lang.security.audit.path-traversal.path-join-resolve-traversal.path-join-resolve-traversal -- names read from the app's own upload folder
     const others = (await readdir(dir)).map((name) => join(dir, name)).filter((p) => p !== filePath)
     const sizes = await Promise.all(others.map((p) => stat(p).then((i) => i.size, () => 0)))
     if (

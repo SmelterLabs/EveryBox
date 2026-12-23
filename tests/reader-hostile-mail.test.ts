@@ -43,7 +43,8 @@ describe('an email cannot freeze the reader', () => {
     ['many paragraphs in a draft made into text', () => extractPlainTextFromHtml('<p>a</p>'.repeat(8000))],
     ['unclosed links in a plain draft', () => plainTextToRichHtml(`${'['.repeat(120_000)}`)],
     ['links without an end in a plain draft', () => plainTextToRichHtml(`${'[a]('.repeat(10_000)}`)],
-    ['unclosed emphasis in a plain draft', () => plainTextToRichHtml(`${'**a'.repeat(20_000)}`)]
+    ['unclosed emphasis in a plain draft', () => plainTextToRichHtml(`${'**a'.repeat(200_000)}`)],
+    ['as much unclosed emphasis as is read', () => plainTextToRichHtml(`${'**a'.repeat(6_600)}`)]
   ])('with %s', (_name, work) => {
     const started = performance.now()
     work()

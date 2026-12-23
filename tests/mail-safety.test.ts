@@ -992,9 +992,10 @@ describe('calendar times are worked out within a limit', () => {
 
   it('shows what is coming up in a series that repeats many times a day', () => {
     const rows: { remoteId: string; startAt: number }[] = []
-    const year = new Date().getUTCFullYear() - 1
+    // Far more hours than are kept for one series, but few enough to work out on a slow computer
+    const daysAgo = (days: number) => new Date(Date.now() - days * 86_400_000).toISOString().replace(/-|:|\.\d+/g, '')
     ingestIcsText(
-      wrap(event('hourly', `DTSTART:${year}0106T150000Z`, 'RRULE:FREQ=HOURLY'), event('daily', `DTSTART:${year}0106T150000Z`, 'RRULE:FREQ=DAILY')),
+      wrap(event('hourly', `DTSTART:${daysAgo(60)}`, 'RRULE:FREQ=HOURLY'), event('daily', `DTSTART:${daysAgo(400)}`, 'RRULE:FREQ=DAILY')),
       account, 'cal', 'Cal', 'ics', true, { upsertCalendarEventsBatch: (r: typeof rows) => void rows.push(...r) } as never
     )
     const days = (id: string) => rows.filter((r) => r.remoteId.startsWith(id)).map((r) => (r.startAt - Date.now()) / 86_400_000)

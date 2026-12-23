@@ -11,7 +11,9 @@ const { judgeSender } = await import('../packages/shared/src/sender-verification
 afterEach(() => vi.unstubAllGlobals())
 
 const b64 = (text: string): string => Buffer.from(text, 'utf-8').toString('base64url')
-const json = (body: unknown): Response => new Response(JSON.stringify(body), { status: 200 })
+// "DEEP" stands for parts nested 2000 deep, which some versions of Node cannot turn into text themselves
+const DEEP = '{"mimeType":"multipart/mixed","parts":['.repeat(2000) + '{"mimeType":"text/plain"}' + ']}'.repeat(2000)
+const json = (body: unknown): Response => new Response(JSON.stringify(body).replace('"DEEP"', DEEP), { status: 200 })
 
 /** Runs a first Gmail sync over one message with these headers and payload. */
 async function syncOne(headers: Record<string, string>, payload: Record<string, unknown> = {}, labelIds = ['INBOX']) {
@@ -130,9 +132,7 @@ describe('Gmail sync: headers and bodies written by a stranger', () => {
     expect(many.message.attachments.length).toBeGreaterThan(400)
     expect(many.message.attachments.length).toBeLessThanOrEqual(1000)
 
-    let deep: Record<string, unknown> = { mimeType: 'text/plain', body: { data: b64('deep') } }
-    for (let i = 0; i < 2000; i++) deep = { mimeType: 'multipart/mixed', parts: [deep] }
-    const nested = await syncOne({ From: 'dana@example.com' }, { mimeType: 'multipart/mixed', body: {}, parts: [text, deep] })
+    const nested = await syncOne({ From: 'dana@example.com' }, { mimeType: 'multipart/mixed', body: {}, parts: [text, 'DEEP'] })
     expect(nested.message.bodyText).toBe('the text')
   })
 })
