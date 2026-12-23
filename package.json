@@ -84,7 +84,11 @@
     }
   },
   "overrides": {
-    "tar": "^8.0.2"
+    "tar": "^8.0.2",
+    "domutils": "^4.1.2",
+    "@expo/metro-config": {
+      "postcss": "^8.5.35"
+    }
   },
   "allowScripts": {
     "electron@42.11.18": true,
