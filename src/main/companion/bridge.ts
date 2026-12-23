@@ -726,7 +726,7 @@ export class CompanionBridge {
 
   private uploadPath(uploadId: string): string | null {
     // The id passed cleanUploadId, so it has no separators and stays inside the upload folder
-    return this.fileAccess ? join(this.fileAccess.uploadDir, uploadId) : null
+    return this.fileAccess ? join(this.fileAccess.uploadDir, uploadId) : null // nosemgrep: javascript.lang.security.audit.path-traversal.path-join-resolve-traversal.path-join-resolve-traversal -- both callers pass an id that cleanUploadId limited to letters, digits, _ and -
   }
 
   /** Removes files a phone began sending and then abandoned; files of a message still waiting stay. */

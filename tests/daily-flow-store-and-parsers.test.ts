@@ -329,6 +329,14 @@ describe('natural-language search parser & pill dismissal', () => {
     expect(reparsed.textQuery).toBe('from maya')
     expect(reparsed.pills.some((p) => p.key === 'from')).toBe(false)
   })
+
+  it('keeps special characters in a dismissed pill exactly as typed', () => {
+    for (const sender of ['$&', "$'x", '$$', '(a+)+$', '[x', 'a\\b.*']) {
+      const raw = `report from:${sender}`
+      const pill = parseNaturalLanguageSearch(raw).pills.find((p) => p.key === 'from')!
+      expect(dismissSearchPill(raw, pill)).toBe(`report "from:${sender}"`)
+    }
+  })
 })
 
 describe('stripTrackingPixels refinement', () => {

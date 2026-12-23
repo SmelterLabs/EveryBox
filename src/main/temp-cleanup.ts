@@ -35,7 +35,7 @@ async function measureEntry(targetPath: string): Promise<CacheEntryStats | null>
   let newestMtime = info.mtimeMs
   const children = await readdir(targetPath, { withFileTypes: true }).catch(() => [])
   for (const child of children) {
-    const childPath = join(targetPath, child.name)
+    const childPath = join(targetPath, child.name) // nosemgrep: javascript.lang.security.audit.path-traversal.path-join-resolve-traversal.path-join-resolve-traversal -- a name read from this folder; links are not followed
     const childStats = await measureEntry(childPath)
     if (!childStats) continue
     bytes += childStats.bytes
@@ -53,6 +53,7 @@ async function measureEntry(targetPath: string): Promise<CacheEntryStats | null>
 /**
  * Prunes the attachment cache directory by both age and total size so multi-day sessions
  * never grow unboundedly. Files currently locked by another program are skipped safely.
+ * Only a real folder is pruned, and a link inside it is removed without touching its target.
  */
 export async function pruneAttachmentCache(
   cacheDir: string = ATTACHMENT_CACHE_DIR,
@@ -62,6 +63,9 @@ export async function pruneAttachmentCache(
   const maxBytes = opts?.maxBytes ?? ATTACHMENT_CACHE_MAX_BYTES
   const nowMs = opts?.nowMs ?? Date.now()
 
+  const root = await lstat(cacheDir).catch(() => null)
+  if (!root?.isDirectory()) return { removedEntries: 0, freedBytes: 0 }
+
   const dirents = await readdir(cacheDir, { withFileTypes: true }).catch(() => null)
   if (!dirents || dirents.length === 0) {
     return { removedEntries: 0, freedBytes: 0 }
@@ -69,7 +73,7 @@ export async function pruneAttachmentCache(
 
   const entries: CacheEntryStats[] = []
   for (const dirent of dirents) {
-    const stats = await measureEntry(join(cacheDir, dirent.name))
+    const stats = await measureEntry(join(cacheDir, dirent.name)) // nosemgrep: javascript.lang.security.audit.path-traversal.path-join-resolve-traversal.path-join-resolve-traversal -- a name read from the cache folder; links are not followed
     if (stats) entries.push(stats)
   }
 
@@ -134,7 +138,7 @@ export async function sweepOrphanedTempDirs(
   const removed: string[] = []
   for (const dirent of dirents) {
     if (!prefixes.some((prefix) => dirent.name.startsWith(prefix))) continue
-    const fullPath = join(baseTmpDir, dirent.name)
+    const fullPath = join(baseTmpDir, dirent.name) // nosemgrep: javascript.lang.security.audit.path-traversal.path-join-resolve-traversal.path-join-resolve-traversal -- a name read from the temp folder; removing a link leaves its target alone
     if (minAgeMs > 0) {
       const info = await lstat(fullPath).catch(() => null)
       if (!info || nowMs - info.mtimeMs < minAgeMs) continue

@@ -512,7 +512,7 @@ p{margin:0;color:#9aa7bc}
  * rewrite runs in a worker thread, so the notice window keeps answering however long it takes.
  */
 async function updateMailDatabaseLayout(userData: string): Promise<void> {
-  const dbPath = join(userData, 'glassmail.sqlite')
+  const dbPath = join(userData, 'glassmail.sqlite') // nosemgrep: javascript.lang.security.audit.path-traversal.path-join-resolve-traversal.path-join-resolve-traversal -- the app's own data folder plus a fixed file name
   if (!messagesFileNeedsRelayout(dbPath)) return
 
   const notice = new BrowserWindow({
