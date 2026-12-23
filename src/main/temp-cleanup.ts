@@ -7,11 +7,16 @@ export const ATTACHMENT_CACHE_MAX_AGE_MS = 24 * 60 * 60_000
 export const ATTACHMENT_CACHE_MAX_BYTES = 250 * 1024 * 1024
 export const ATTACHMENT_CACHE_PRUNE_INTERVAL_MS = 30 * 60_000
 
+/** Each update download gets its own folder: this prefix plus a random suffix. */
+export const UPDATE_TEMP_DIR_PREFIX = 'everybox-update-'
+
 export const ORPHAN_TEMP_DIR_PREFIXES = [
   'everybox-ai-cli-',
   'everybox-vision-',
   'everybox-outlook-',
-  'everybox-invite-'
+  'everybox-invite-',
+  UPDATE_TEMP_DIR_PREFIX,
+  'everybox-updates' // download folder used by earlier versions
 ] as const
 
 interface CacheEntryStats {
@@ -120,7 +125,7 @@ export async function pruneAttachmentCache(
 
 /**
  * Sweeps orphaned EveryBox temporary directories left behind by crashed or interrupted
- * AI CLI, vision, or Outlook helper processes.
+ * AI CLI, vision, or Outlook helper processes, and installers left by finished updates.
  */
 export async function sweepOrphanedTempDirs(
   baseTmpDir: string = tmpdir(),
