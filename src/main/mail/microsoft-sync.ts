@@ -204,13 +204,19 @@ export async function deleteMicrosoftFolder(
     for (;;) {
       const { value = [] } = await graph.json<{ value?: GraphMessage[] }>(`${folderPath(id)}/messages?$top=100&$select=id`)
       if (value.length === 0) break
-      await Promise.all(
+      const moved = await Promise.all(
         value.map((m) =>
-          graph.json(`${messagePath(m.id)}/move`, { method: 'POST', body: { destinationId: destination } }).catch((err) => {
-            if (!isGraphNotFound(err)) throw err
-          })
+          graph.json(`${messagePath(m.id)}/move`, { method: 'POST', body: { destinationId: destination } }).then(
+            () => true,
+            (err) => {
+              if (!isGraphNotFound(err)) throw err
+              return false
+            }
+          )
         )
       )
+      // One message can be gone; when none could be moved, the folder they should go to is
+      if (!moved.includes(true)) throw new Error('The mail in this folder could not be moved, so the folder was not deleted.')
     }
   }
   for (const id of doomed) {

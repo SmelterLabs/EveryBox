@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- **Sign in with Microsoft:** Outlook.com, Hotmail, Live and Microsoft 365 accounts connect directly, without Classic Outlook: two-way mail, folders, drafts and calendar, plus address suggestions from your contacts. Classic Outlook accounts keep working as before.
+
 ### Changed
 - **Updates are checked before they install:** On the Stable channel, EveryBox compares the downloaded installer with the SHA-256 checksum published in the same release and starts it only when they match. If the checksum is missing, unreadable or different, EveryBox says why and keeps running the version you have.
 - **Update downloads are tidied up:** Installers left over from earlier updates are removed from the temporary folder when EveryBox starts.

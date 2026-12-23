@@ -474,6 +474,10 @@ describe('changing Microsoft mail', () => {
     intercept = (method, path) => (path === '/me/messages/b/move' ? json({ error: { code: 'x', message: 'no' } }, 403) : undefined)
     expect((await sync.deleteFolder({ folderId: id('Acme') })).ok).toBe(false)
     expect(boxes.some((b) => b.id === 'Acme')).toBe(true)
+    // The folder the mail should go to is gone: it stops, and nothing is deleted
+    intercept = (method, path) => (path.endsWith('/move') ? missing() : undefined)
+    expect((await sync.deleteFolder({ folderId: id('Acme') })).ok).toBe(false)
+    expect(boxes.some((b) => b.id === 'Acme')).toBe(true)
     intercept = undefined
     expect((await sync.deleteFolder({ folderId: id('Acme') })).ok).toBe(true)
     expect(boxes.some((b) => b.id === 'Acme')).toBe(false)
