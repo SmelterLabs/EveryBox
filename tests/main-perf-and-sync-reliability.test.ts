@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'fs'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -495,6 +495,44 @@ describe('Temp cache pruning and orphan directory sweep', () => {
     expect(existsSync(visionDir)).toBe(false)
     expect(existsSync(outlookDir)).toBe(false)
     expect(existsSync(keepDir)).toBe(true)
+  })
+
+  it('removes folder links without measuring or deleting what they point to', async () => {
+    const outside = join(rootDir, 'outside')
+    const outsideFile = join(outside, 'keep.bin')
+    mkdirSync(outside)
+    writeFileSync(outsideFile, Buffer.alloc(5000, 0x41))
+    const cacheDir = join(rootDir, 'attachments')
+    const nested = join(cacheDir, 'nested')
+    mkdirSync(nested, { recursive: true })
+    const topLink = join(cacheDir, 'link')
+    symlinkSync(outside, topLink, 'junction')
+    symlinkSync(outside, join(nested, 'link'), 'junction')
+    const helperLink = join(rootDir, 'everybox-vision-link')
+    symlinkSync(outside, helperLink, 'junction')
+
+    const pruned = await pruneAttachmentCache(cacheDir, { maxAgeMs: 1000, nowMs: Date.now() + 60_000 })
+    expect(pruned.removedEntries).toBe(2)
+    expect(pruned.freedBytes).toBeLessThan(5000)
+    expect(existsSync(topLink)).toBe(false)
+    expect(existsSync(nested)).toBe(false)
+
+    expect((await sweepOrphanedTempDirs(rootDir)).removed).toEqual(['everybox-vision-link'])
+    expect(existsSync(helperLink)).toBe(false)
+    expect(existsSync(outsideFile)).toBe(true)
+  })
+
+  it('leaves the cache alone when the cache folder itself is a link', async () => {
+    const outside = join(rootDir, 'outside')
+    const outsideFile = join(outside, 'keep.bin')
+    mkdirSync(outside)
+    writeFileSync(outsideFile, 'keep')
+    const cacheDir = join(rootDir, 'attachments')
+    symlinkSync(outside, cacheDir, 'junction')
+
+    const res = await pruneAttachmentCache(cacheDir, { maxAgeMs: 1000, nowMs: Date.now() + 60_000 })
+    expect(res).toEqual({ removedEntries: 0, freedBytes: 0 })
+    expect(existsSync(outsideFile)).toBe(true)
   })
 })
 

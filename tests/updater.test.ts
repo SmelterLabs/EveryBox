@@ -1,12 +1,15 @@
-import { mkdtempSync, rmSync } from 'fs'
+import { createHash } from 'crypto'
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
-import { join } from 'path'
-import { describe, expect, it, vi } from 'vitest'
+import { basename, dirname, join } from 'path'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { GlassmailDB } from '../src/main/db/database'
+import { sweepOrphanedTempDirs, UPDATE_TEMP_DIR_PREFIX } from '../src/main/temp-cleanup'
 import {
   applyAppUpdate,
   checkForAppUpdates,
   compareSemver,
+  findPublishedSha256,
   formatRunningVersionDisplay,
   isAllowedAssetDownloadUrl,
   isAllowedReleaseUrl,
@@ -489,58 +492,6 @@ describe('applyAppUpdate & progress events', () => {
     expect(progress[progress.length - 1]?.stage).toBe('error')
   })
 
-  it('downloads and launches Windows installer on Stable channel', async () => {
-    const progress: UpdateProgressEvent[] = []
-    const fetchFn = vi.fn(async () =>
-      mockResponse(200, {
-        tag_name: 'v0.3.0',
-        name: 'EveryBox v0.3.0',
-        html_url: 'https://github.com/SmelterLabs/EveryBox/releases/tag/v0.3.0',
-        assets: [
-          {
-            name: 'EveryBox-Setup-0.3.0.exe',
-            browser_download_url:
-              'https://github.com/SmelterLabs/EveryBox/releases/download/v0.3.0/EveryBox-Setup-0.3.0.exe'
-          }
-        ]
-      })
-    )
-    const downloadInstaller = vi.fn(async (_url: string, _name: string, onPct: (p?: number) => void) => {
-      onPct(50)
-      onPct(100)
-      return '/tmp/EveryBox-Setup-0.3.0.exe'
-    })
-    const launchInstaller = vi.fn(async () => undefined)
-    const quitApp = vi.fn()
-
-    const result = await applyAppUpdate(
-      {
-        appVersion: '0.2.1',
-        channel: 'stable',
-        isPackaged: true,
-        onProgress: (e) => progress.push(e)
-      },
-      {
-        fetchFn: fetchFn as unknown as typeof fetch,
-        downloadInstaller,
-        launchInstaller,
-        quitApp,
-        platform: 'win32'
-      }
-    )
-
-    expect(result).toEqual({
-      ok: true,
-      applyMode: 'installer',
-      relaunching: true,
-      installerPath: '/tmp/EveryBox-Setup-0.3.0.exe'
-    })
-    expect(launchInstaller).toHaveBeenCalledWith('/tmp/EveryBox-Setup-0.3.0.exe')
-    expect(quitApp).toHaveBeenCalledTimes(1)
-    expect(progress.map((p) => p.stage)).toContain('downloading')
-    expect(progress[progress.length - 1]?.stage).toBe('restarting')
-  })
-
   it('opens external release URL when Stable release has no installer asset', async () => {
     const fetchFn = vi.fn(async () =>
       mockResponse(200, {
@@ -563,6 +514,213 @@ describe('applyAppUpdate & progress events', () => {
       openedUrl: 'https://github.com/SmelterLabs/EveryBox/releases/tag/v0.3.0'
     })
     expect(openExternal).toHaveBeenCalledWith('https://github.com/SmelterLabs/EveryBox/releases/tag/v0.3.0')
+  })
+})
+
+describe('Stable installer verification', () => {
+  const RELEASE = 'https://github.com/SmelterLabs/EveryBox/releases/download/v0.4.0'
+  const SETUP_BYTES = Buffer.from('setup installer bytes')
+  const PORTABLE_BYTES = Buffer.from('portable app bytes')
+  const sha256 = (data: Buffer): string => createHash('sha256').update(data).digest('hex')
+  const SETUP_HASH = sha256(SETUP_BYTES)
+  const PORTABLE_HASH = sha256(PORTABLE_BYTES)
+  // The asset names use dots while the checksum file uses spaces, as the v0.4.0 release does
+  const SPACED_SUMS = `${PORTABLE_HASH}  EveryBox 0.4.0.exe\r\n${SETUP_HASH}  EveryBox Setup 0.4.0.exe\r\n`
+  const downloadDirs = (): string[] =>
+    readdirSync(tempRoot).filter((name) => name.startsWith(UPDATE_TEMP_DIR_PREFIX))
+
+  let tempRoot: string
+
+  beforeEach(() => {
+    tempRoot = mkdtempSync(join(tmpdir(), 'everybox-verify-test-'))
+    // os.tmpdir() reads these on each call, so downloads land in this test's own folder
+    for (const name of ['TEMP', 'TMP', 'TMPDIR']) vi.stubEnv(name, tempRoot)
+    vi.spyOn(console, 'error').mockImplementation(() => undefined)
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+    vi.unstubAllEnvs()
+    vi.restoreAllMocks()
+    rmSync(tempRoot, { recursive: true, force: true })
+  })
+
+  interface Scenario {
+    /** Checksum file text, or a function that answers the request. Null leaves the asset out. */
+    sums: string | null | ((init?: RequestInit) => Promise<Response>)
+    setupBytes?: Buffer
+    deps?: UpdaterDeps
+  }
+
+  async function applyRelease({ sums, setupBytes = SETUP_BYTES, deps = {} }: Scenario) {
+    const progress: UpdateProgressEvent[] = []
+    const requested: string[] = []
+    const names = ['EveryBox.0.4.0.exe', 'EveryBox.Setup.0.4.0.exe', ...(sums === null ? [] : ['SHA256SUMS.txt'])]
+    const fetchFn = vi.fn(async (input: string, init?: RequestInit) => {
+      const url = String(input)
+      requested.push(url)
+      if (url.startsWith('https://api.github.com/')) {
+        return mockResponse(200, {
+          tag_name: 'v0.4.0',
+          html_url: 'https://github.com/SmelterLabs/EveryBox/releases/tag/v0.4.0',
+          assets: names.map((name) => ({ name, browser_download_url: `${RELEASE}/${name}` }))
+        })
+      }
+      if (url === `${RELEASE}/SHA256SUMS.txt`) {
+        return typeof sums === 'function' ? sums(init) : new Response(sums)
+      }
+      if (url === `${RELEASE}/EveryBox.Setup.0.4.0.exe`) {
+        return new Response(null, {
+          status: 302,
+          headers: { location: 'https://release-assets.githubusercontent.com/setup' }
+        })
+      }
+      if (url === 'https://release-assets.githubusercontent.com/setup') {
+        return new Response(new Uint8Array(setupBytes), {
+          headers: { 'content-length': String(setupBytes.length) }
+        })
+      }
+      return new Response(null, { status: 404 })
+    })
+    const launchInstaller = vi.fn(async (_path: string) => undefined)
+    const quitApp = vi.fn()
+    const result = await applyAppUpdate(
+      { appVersion: '0.3.0', channel: 'stable', isPackaged: true, onProgress: (e) => progress.push(e) },
+      { fetchFn: fetchFn as unknown as typeof fetch, launchInstaller, quitApp, platform: 'win32', ...deps }
+    )
+    return { result, progress, requested, launchInstaller, quitApp }
+  }
+
+  function expectRefused(run: Awaited<ReturnType<typeof applyRelease>>, message: RegExp): void {
+    expect(run.result.ok).toBe(false)
+    expect(run.result.error).toMatch(message)
+    expect(run.result.error).toContain('The update was not installed')
+    expect(run.progress.at(-1)).toMatchObject({ stage: 'error', error: run.result.error })
+    expect(run.progress.map((p) => p.stage)).not.toContain('restarting')
+    expect(run.launchInstaller).not.toHaveBeenCalled()
+    expect(run.quitApp).not.toHaveBeenCalled()
+    expect(downloadDirs()).toEqual([])
+  }
+
+  it.each([
+    ['spaces, as in v0.4.0', SPACED_SUMS],
+    ['the exact asset names', SPACED_SUMS.replace('EveryBox 0', 'EveryBox.0').replace('EveryBox Setup 0', 'EveryBox.Setup.0')]
+  ])('launches a matching installer when the checksum file lists %s', async (_label, sums) => {
+    const { result, progress, launchInstaller, quitApp } = await applyRelease({ sums })
+
+    expect(result).toMatchObject({ ok: true, applyMode: 'installer', relaunching: true })
+    const installerPath = result.installerPath as string
+    expect(launchInstaller).toHaveBeenCalledWith(installerPath)
+    expect(basename(installerPath)).toBe('EveryBox.Setup.0.4.0.exe')
+    expect(readFileSync(installerPath)).toEqual(SETUP_BYTES)
+    expect(quitApp).toHaveBeenCalledTimes(1)
+    expect(progress.map((p) => p.stage)).toContain('downloading')
+    expect(progress.at(-1)?.stage).toBe('restarting')
+  })
+
+  it('uses a new folder for each download, and the temp sweep removes it', async () => {
+    const first = (await applyRelease({ sums: SPACED_SUMS })).result.installerPath as string
+    const second = (await applyRelease({ sums: SPACED_SUMS })).result.installerPath as string
+    expect(dirname(first)).not.toBe(dirname(second))
+    expect(downloadDirs()).toHaveLength(2)
+
+    await sweepOrphanedTempDirs(tempRoot)
+    expect(downloadDirs()).toEqual([])
+  })
+
+  it('refuses and deletes an installer whose hash differs', async () => {
+    const run = await applyRelease({ sums: SPACED_SUMS, setupBytes: Buffer.from('other bytes') })
+    expect(run.requested).toContain('https://release-assets.githubusercontent.com/setup')
+    expectRefused(run, /does not match the checksum/)
+  })
+
+  it('refuses a download that only matches the portable app', async () => {
+    expectRefused(await applyRelease({ sums: SPACED_SUMS, setupBytes: PORTABLE_BYTES }), /does not match the checksum/)
+  })
+
+  it('checks the file on disk, not the bytes that were received', async () => {
+    const installerPath = join(mkdtempSync(join(tempRoot, 'other-')), 'changed.exe')
+    const run = await applyRelease({
+      sums: SPACED_SUMS,
+      deps: {
+        downloadInstaller: async () => {
+          writeFileSync(installerPath, 'changed after download')
+          return installerPath
+        }
+      }
+    })
+    expectRefused(run, /does not match the checksum/)
+    expect(existsSync(installerPath)).toBe(false)
+  })
+
+  it('deletes the installer when it cannot be started', async () => {
+    const run = await applyRelease({
+      sums: SPACED_SUMS,
+      deps: { launchInstaller: async () => Promise.reject(new Error('spawn EACCES')) }
+    })
+    expect(run.result).toMatchObject({ ok: false, error: 'spawn EACCES' })
+    expect(run.quitApp).not.toHaveBeenCalled()
+    expect(downloadDirs()).toEqual([])
+  })
+
+  it('keeps EveryBox open when Windows cannot run the installer file', async () => {
+    // The real launcher, given a file that is plain text rather than a program
+    const run = await applyRelease({ sums: SPACED_SUMS, deps: { launchInstaller: undefined } })
+    expect(run.result.ok).toBe(false)
+    expect(run.result.error).toMatch(/spawn/)
+    expect(run.quitApp).not.toHaveBeenCalled()
+    expect(downloadDirs()).toEqual([])
+  })
+
+  const setupLine = `${SETUP_HASH}  EveryBox Setup 0.4.0.exe`
+  it.each<[string, Scenario['sums'], RegExp]>([
+    ['is missing from the release', null, /has no checksum file/],
+    ['returns an error', async () => new Response(null, { status: 500 }), /could not download the checksum file/],
+    ['cannot be reached', async () => Promise.reject(new TypeError('fetch failed')), /could not download the checksum file/],
+    [
+      'redirects to an untrusted host',
+      async () => new Response(null, { status: 302, headers: { location: 'https://example.com/SHA256SUMS.txt' } }),
+      /could not download the checksum file/
+    ],
+    ['is too large', `${setupLine}\n`.repeat(2000), /could not download the checksum file/],
+    ['is empty', '\n', /not readable/],
+    ['is a web page', '<html>Not found</html>', /not readable/],
+    ['has a bad line beside a good one', `${setupLine}\nnot a checksum line\n`, /not readable/],
+    ['has a shortened hash', `${SETUP_HASH.slice(1)}  EveryBox Setup 0.4.0.exe\n`, /not readable/],
+    ['has a path in a name', `${SETUP_HASH}  dist/EveryBox Setup 0.4.0.exe\n`, /not readable/],
+    ['lists only the portable app', `${PORTABLE_HASH}  EveryBox 0.4.0.exe\n`, /does not list the installer/],
+    ['has the installer hash under the portable name', `${SETUP_HASH}  EveryBox 0.4.0.exe\n`, /does not list the installer/],
+    ['uses other separators', `${SETUP_HASH}  EveryBox-Setup-0.4.0.exe\n`, /does not list the installer/],
+    ['uses other letter case', `${SETUP_HASH}  everybox setup 0.4.0.exe\n`, /does not list the installer/],
+    ['lists the installer twice', `${setupLine}\n${SETUP_HASH}  EveryBox.Setup.0.4.0.exe\n`, /more than once/]
+  ])('refuses before downloading the installer when the checksum file %s', async (_label, sums, message) => {
+    const run = await applyRelease({ sums })
+    expectRefused(run, message)
+    expect(run.requested.some((url) => url.includes('.exe'))).toBe(false)
+  })
+
+  it('gives up on a checksum download that never answers', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const pending = applyRelease({
+      sums: (init) =>
+        new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(new Error('aborted')))
+          setTimeout(() => reject(new Error('no timeout was set')), 60_000)
+          void Promise.resolve().then(() => vi.advanceTimersByTime(15_000))
+        })
+    })
+    const run = await pending
+    expectRefused(run, /could not download the checksum file/)
+    expect(vi.mocked(console.error).mock.calls[0][1]).toMatchObject({ message: 'aborted' })
+  })
+
+  it('accepts the exact text of the v0.4.0 checksum file', () => {
+    const published =
+      '4f3f562892d8b754195a4de9deec12a6583fadc2bce6a686e8855864d2a70d48  EveryBox 0.4.0.exe\r\n' +
+      'ba9e7a12372cc79ae84da3dde1c8aea26cf012a91d58706b565530c2e88b35d1  EveryBox Setup 0.4.0.exe\r\n'
+    expect(findPublishedSha256(published, 'EveryBox.Setup.0.4.0.exe')).toBe(
+      'ba9e7a12372cc79ae84da3dde1c8aea26cf012a91d58706b565530c2e88b35d1'
+    )
   })
 })
 

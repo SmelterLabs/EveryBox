@@ -241,7 +241,7 @@ export function dismissSearchPill(
   if (!rawText) return rawQuery
 
   const quoted = `"${rawText.replace(/"/g, '')}"`
-  const pattern = new RegExp(escapeRegExp(rawText), 'i')
+  const pattern = new RegExp(escapeRegExp(rawText), 'i') // nosemgrep: javascript.lang.security.audit.detect-non-literal-regexp.detect-non-literal-regexp -- every special character is escaped, so the pattern is plain text
 
   // Avoid modifying inside already-quoted segments
   let replaced = false
@@ -251,7 +251,7 @@ export function dismissSearchPill(
       if (replaced || (part.startsWith('"') && part.endsWith('"'))) return part
       if (pattern.test(part)) {
         replaced = true
-        return part.replace(pattern, quoted)
+        return part.replace(pattern, () => quoted)
       }
       return part
     })

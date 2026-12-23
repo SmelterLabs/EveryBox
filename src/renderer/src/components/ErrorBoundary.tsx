@@ -31,8 +31,7 @@ export class ErrorBoundary extends React.Component<ErrorBoundaryProps, State> {
   }
 
   componentDidCatch(error: Error, info: React.ErrorInfo): void {
-    const scope = this.props.paneName ? ` (${this.props.paneName})` : ''
-    console.error(`[EveryBox] Uncaught UI error${scope}:`, error, info.componentStack)
+    console.error('[EveryBox] Uncaught UI error:', this.props.paneName ?? 'app', error, info.componentStack)
   }
 
   componentDidUpdate(prevProps: ErrorBoundaryProps): void {

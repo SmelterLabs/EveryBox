@@ -30,6 +30,10 @@ jobs:
       - name: Generate SHA256SUMS.txt
         shell: pwsh
         run: |
+          # GitHub turns spaces in asset names into dots, so rename first: the checksum file then
+          # lists the exact names people download.
+          Get-ChildItem -Path "dist\*.exe" | Where-Object { $_.Name.Contains(' ') } |
+            Rename-Item -NewName { $_.Name.Replace(' ', '.') }
           $files = Get-ChildItem -Path "dist\*.exe" | Sort-Object Name
           if ($files.Count -eq 0) {
             Write-Error "No .exe release artifacts found in dist/"

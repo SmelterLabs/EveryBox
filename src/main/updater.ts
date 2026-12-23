@@ -1,8 +1,9 @@
 import { execFile, spawn } from 'child_process'
-import { createWriteStream, existsSync } from 'fs'
-import { mkdir, readFile, rm } from 'fs/promises'
+import { createHash } from 'crypto'
+import { createReadStream, createWriteStream, existsSync } from 'fs'
+import { mkdtemp, readFile, rm, rmdir } from 'fs/promises'
 import { tmpdir } from 'os'
-import { basename, join } from 'path'
+import { basename, dirname, join } from 'path'
 import type {
   AppUpdateApplyResult,
   AppUpdateStatus,
@@ -12,6 +13,7 @@ import type {
   UpdateCommitSummary,
   UpdateProgressEvent
 } from '../shared/types'
+import { UPDATE_TEMP_DIR_PREFIX } from './temp-cleanup'
 
 const REPO_OWNER = 'SmelterLabs'
 const REPO_NAME = 'EveryBox'
@@ -25,6 +27,19 @@ const GIT_REMOTE_TIMEOUT_MS = 20_000
 const BUILD_TIMEOUT_MS = 180_000
 const MAX_DOWNLOAD_BYTES = 512 * 1024 * 1024 // 512 MB safety cap
 const MAX_REDIRECTS = 5
+const CHECKSUMS_ASSET_NAME = 'SHA256SUMS.txt'
+const CHECKSUMS_TIMEOUT_MS = 15_000
+const MAX_CHECKSUMS_BYTES = 64 * 1024
+
+const NOT_INSTALLED = 'The update was not installed and EveryBox is unchanged.'
+const UNVERIFIED_MESSAGES = {
+  missing: `This release has no checksum file, so EveryBox cannot confirm the installer is genuine. ${NOT_INSTALLED}`,
+  downloadFailed: `EveryBox could not download the checksum file that confirms the installer is genuine. ${NOT_INSTALLED} Check your connection and try again.`,
+  malformed: `This release's checksum file is not readable, so EveryBox cannot confirm the installer is genuine. ${NOT_INSTALLED}`,
+  noEntry: `This release's checksum file does not list the installer, so EveryBox cannot confirm it is genuine. ${NOT_INSTALLED}`,
+  ambiguous: `This release's checksum file lists the installer more than once, so EveryBox cannot confirm it is genuine. ${NOT_INSTALLED}`,
+  mismatch: `The downloaded installer does not match the checksum published with this release, so it was deleted. ${NOT_INSTALLED} Try again to download a fresh copy.`
+} as const
 
 const ALLOWED_ASSET_HOSTS = new Set([
   'github.com',
@@ -65,6 +80,11 @@ interface GitHubCompareResponse {
   ahead_by?: number
   behind_by?: number
   commits?: GitHubCommitItem[]
+}
+
+/** Update status plus the checksum file that belongs to the same release as the installer. */
+interface ReleaseUpdateStatus extends AppUpdateStatus {
+  checksumsDownloadUrl?: string
 }
 
 export interface BuildMetadata {
@@ -290,6 +310,12 @@ export function selectWindowsInstallerAsset(
   return setupExe
 }
 
+function selectChecksumsUrl(assets: GitHubReleaseAsset[] | undefined): string | undefined {
+  if (!Array.isArray(assets)) return undefined
+  const found = assets.filter((asset) => asset.name === CHECKSUMS_ASSET_NAME)
+  return found.length === 1 ? isAllowedAssetDownloadUrl(found[0].browser_download_url) : undefined
+}
+
 function formatCommitSummary(commits: UpdateCommitSummary[]): string | undefined {
   if (commits.length === 0) return undefined
   if (commits.length === 1) return commits[0].subject
@@ -380,8 +406,8 @@ function defaultRunBuild(cwd: string): Promise<ExecCommandResult> {
 
 async function defaultReadBuildMetadata(appPath: string): Promise<BuildMetadata | null> {
   const candidates = [
-    join(appPath, 'build-meta.json'),
-    join(appPath, 'out', 'main', 'build-meta.json')
+    join(appPath, 'build-meta.json'), // nosemgrep: javascript.lang.security.audit.path-traversal.path-join-resolve-traversal.path-join-resolve-traversal -- the app's own install folder plus a fixed file name
+    join(appPath, 'out', 'main', 'build-meta.json') // nosemgrep: javascript.lang.security.audit.path-traversal.path-join-resolve-traversal.path-join-resolve-traversal -- the app's own install folder plus a fixed file name
   ]
   for (const filePath of candidates) {
     if (!existsSync(filePath)) continue
@@ -434,53 +460,147 @@ function sanitizeInstallerFilename(rawName: string): string {
   return base
 }
 
-async function defaultDownloadInstaller(
+/**
+ * Requests a release asset, following redirects by hand so every hop is checked against the
+ * trusted hosts. `label` starts the error text, for example "Installer download".
+ */
+async function fetchReleaseAsset(
   initialUrl: string,
-  filename: string,
-  onProgress: (percent?: number) => void,
-  fetchFn: typeof fetch = fetch
-): Promise<string> {
+  label: string,
+  fetchFn: typeof fetch,
+  signal?: AbortSignal
+): Promise<Response & { body: ReadableStream<Uint8Array> }> {
   let currentUrl = isAllowedAssetDownloadUrl(initialUrl)
   if (!currentUrl) {
-    throw new Error('Blocked untrusted installer download URL.')
+    throw new Error(`${label} blocked: untrusted download URL.`)
   }
 
-  let response: Response | null = null
   for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
     const res = await fetchFn(currentUrl, {
       method: 'GET',
       redirect: 'manual',
-      headers: { 'User-Agent': 'EveryBox-Updater' }
+      headers: { 'User-Agent': 'EveryBox-Updater' },
+      signal
     })
     if (res.status >= 300 && res.status < 400) {
       const location = res.headers.get('location')
-      if (!location) throw new Error('Installer download redirect missing Location header.')
+      if (!location) throw new Error(`${label} redirect missing Location header.`)
       const nextUrl = isAllowedAssetDownloadUrl(new URL(location, currentUrl).toString())
-      if (!nextUrl) throw new Error('Blocked redirect to untrusted download host.')
+      if (!nextUrl) throw new Error(`${label} blocked: redirect to untrusted host.`)
       currentUrl = nextUrl
       continue
     }
     if (!res.ok) {
-      throw new Error(`Installer download failed (HTTP ${res.status}).`)
+      throw new Error(`${label} failed (HTTP ${res.status}).`)
     }
-    response = res
-    break
+    if (!res.body) break
+    return res as Response & { body: ReadableStream<Uint8Array> }
   }
+  throw new Error(`${label} did not return a file stream.`)
+}
 
-  if (!response || !response.body) {
-    throw new Error('Installer download did not return a file stream.')
+/** Downloads the release's checksum file. Its text is not trusted until it has been parsed. */
+async function downloadChecksums(url: string, fetchFn: typeof fetch): Promise<string> {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), CHECKSUMS_TIMEOUT_MS)
+  try {
+    const response = await fetchReleaseAsset(url, 'Checksum download', fetchFn, controller.signal)
+    const reader = response.body.getReader()
+    const chunks: Uint8Array[] = []
+    let receivedBytes = 0
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      if (!value) continue
+      receivedBytes += value.byteLength
+      if (receivedBytes > MAX_CHECKSUMS_BYTES) {
+        await reader.cancel().catch(() => undefined)
+        throw new Error('Checksum file exceeds maximum allowed size.')
+      }
+      chunks.push(value)
+    }
+    return Buffer.concat(chunks).toString('utf8')
+  } finally {
+    clearTimeout(timer)
   }
+}
 
+/**
+ * GitHub replaces spaces in uploaded asset names with dots, so a checksum file written before
+ * the upload can say "EveryBox Setup 1.0.0.exe" for the asset "EveryBox.Setup.1.0.0.exe".
+ * Space and dot are the only characters treated as equal.
+ */
+function checksumNameKey(name: string): string {
+  return name.replace(/ /g, '.')
+}
+
+/**
+ * Returns the SHA-256 that a SHA256SUMS file lists for `assetName`. Throws unless every line is
+ * well formed and exactly one of them names the asset.
+ */
+export function findPublishedSha256(checksumsText: string, assetName: string): string {
+  const lines = checksumsText.split(/\r?\n/).filter((line) => line.trim())
+  const entries = lines.map((line) => {
+    const match = line.match(/^([0-9a-f]{64}) [ *]([^\s/\\](?:[^/\\]*[^\s/\\])?)$/i)
+    if (!match) throw new Error(UNVERIFIED_MESSAGES.malformed)
+    return { hash: match[1].toLowerCase(), name: match[2] }
+  })
+  if (entries.length === 0) throw new Error(UNVERIFIED_MESSAGES.malformed)
+
+  const wanted = checksumNameKey(assetName)
+  const matches = entries.filter((entry) => checksumNameKey(entry.name) === wanted)
+  if (matches.length === 0) throw new Error(UNVERIFIED_MESSAGES.noEntry)
+  if (matches.length > 1) throw new Error(UNVERIFIED_MESSAGES.ambiguous)
+  return matches[0].hash
+}
+
+async function fetchPublishedSha256(
+  checksumsUrl: string | undefined,
+  assetName: string,
+  fetchFn: typeof fetch
+): Promise<string> {
+  if (!checksumsUrl) throw new Error(UNVERIFIED_MESSAGES.missing)
+  let text: string
+  try {
+    text = await downloadChecksums(checksumsUrl, fetchFn)
+  } catch (err) {
+    console.error('[EveryBox updater] checksum download failed', err)
+    throw new Error(UNVERIFIED_MESSAGES.downloadFailed)
+  }
+  return findPublishedSha256(text, assetName)
+}
+
+async function sha256OfFile(filePath: string): Promise<string> {
+  const hash = createHash('sha256')
+  for await (const chunk of createReadStream(filePath)) hash.update(chunk as Buffer)
+  return hash.digest('hex')
+}
+
+/** Deletes a downloaded installer, and its folder when nothing else is in it. */
+async function discardInstaller(installerPath: string): Promise<void> {
+  await rm(installerPath, { force: true, maxRetries: 3 }).catch(() => undefined)
+  await rmdir(dirname(installerPath)).catch(() => undefined)
+}
+
+async function defaultDownloadInstaller(
+  url: string,
+  filename: string,
+  onProgress: (percent?: number) => void,
+  fetchFn: typeof fetch = fetch
+): Promise<string> {
+  const response = await fetchReleaseAsset(url, 'Installer download', fetchFn)
   const contentLengthHeader = response.headers.get('content-length')
   const totalBytes = contentLengthHeader ? Number(contentLengthHeader) : 0
   if (totalBytes > MAX_DOWNLOAD_BYTES) {
     throw new Error('Installer file exceeds maximum allowed size.')
   }
 
-  const updatesDir = join(tmpdir(), 'everybox-updates')
-  await mkdir(updatesDir, { recursive: true })
-  const destPath = join(updatesDir, sanitizeInstallerFilename(filename))
-  const fileStream = createWriteStream(destPath)
+  // A new randomly named folder for each download; temp-cleanup.ts sweeps this prefix
+  const downloadDir = await mkdtemp(join(tmpdir(), UPDATE_TEMP_DIR_PREFIX))
+  const destPath = join(downloadDir, sanitizeInstallerFilename(filename))
+  const fileStream = createWriteStream(destPath, { flags: 'wx' })
+  // Write failures reach the callbacks below; without a listener the event itself would be uncaught
+  fileStream.on('error', () => undefined)
   const reader = response.body.getReader()
   let receivedBytes = 0
   let lastPercent = -1
@@ -510,17 +630,29 @@ async function defaultDownloadInstaller(
     })
     return destPath
   } catch (err) {
-    fileStream.destroy()
-    await rm(destPath, { force: true }).catch(() => undefined)
+    void reader.cancel().catch(() => undefined)
+    // Windows keeps the folder in use until the file handle is closed
+    await new Promise<void>((resolve) => {
+      if (fileStream.closed) return resolve()
+      fileStream.once('close', () => resolve())
+      fileStream.destroy()
+    })
+    await discardInstaller(destPath)
     throw err
   }
 }
 
 async function defaultLaunchInstaller(installerPath: string): Promise<void> {
+  // nosemgrep: javascript.lang.security.detect-child-process.detect-child-process -- the installer this updater downloaded, run without a shell after its SHA-256 matched the release's checksum file
   const child = spawn(installerPath, [], {
     detached: true,
     stdio: 'ignore',
     windowsHide: false
+  })
+  // A failed start is reported as an event, so wait for one or the other before EveryBox closes
+  await new Promise<void>((resolve, reject) => {
+    child.once('spawn', () => resolve())
+    child.once('error', reject)
   })
   child.unref()
 }
@@ -599,7 +731,7 @@ export async function resolveRunningBuildIdentity(
 async function checkStableChannel(
   identity: AppVersionInfo,
   deps: UpdaterDeps
-): Promise<AppUpdateStatus> {
+): Promise<ReleaseUpdateStatus> {
   const fetchFn = deps.fetchFn || fetch
   const now = deps.now || Date.now
   const platform = deps.platform || process.platform
@@ -688,6 +820,7 @@ async function checkStableChannel(
       releaseName,
       installerAssetName: installer?.name,
       installerDownloadUrl: installer?.downloadUrl,
+      checksumsDownloadUrl: selectChecksumsUrl(data.assets),
       publishedAt: typeof data.published_at === 'string' ? data.published_at : undefined,
       canAutoApply,
       applyMode,
@@ -999,7 +1132,7 @@ async function checkMainChannelRemoteApi(
 export async function checkForAppUpdates(
   currentVersionOrOpts: string | UpdateCheckOptions,
   deps: UpdaterDeps = {}
-): Promise<AppUpdateStatus> {
+): Promise<ReleaseUpdateStatus> {
   const opts: UpdateCheckOptions =
     typeof currentVersionOrOpts === 'string'
       ? { appVersion: currentVersionOrOpts, channel: 'stable', isPackaged: true }
@@ -1079,6 +1212,12 @@ export async function applyAppUpdate(
         emit('downloading', `Downloading ${status.installerAssetName || 'EveryBox installer'}…`, {
           percent: 0
         })
+        // Read first: without a usable checksum there is no reason to download the installer
+        const expectedSha256 = await fetchPublishedSha256(
+          status.checksumsDownloadUrl,
+          status.installerAssetName || '',
+          deps.fetchFn || fetch
+        )
         const installerPath = await downloadFn(
           status.installerDownloadUrl,
           status.installerAssetName || `EveryBox-${status.latestVersion || 'Setup'}.exe`,
@@ -1089,8 +1228,18 @@ export async function applyAppUpdate(
           }
         )
 
-        emit('restarting', 'Launching installer and closing EveryBox…', { percent: 100 })
-        await launchFn(installerPath)
+        try {
+          emit('downloading', 'Checking the downloaded installer…', { percent: 100 })
+          // Hash what is on disk now, since that is the file Windows will run
+          if ((await sha256OfFile(installerPath)) !== expectedSha256) {
+            throw new Error(UNVERIFIED_MESSAGES.mismatch)
+          }
+          emit('restarting', 'Launching installer and closing EveryBox…', { percent: 100 })
+          await launchFn(installerPath)
+        } catch (err) {
+          await discardInstaller(installerPath)
+          throw err
+        }
         deps.quitApp?.()
         return {
           ok: true,

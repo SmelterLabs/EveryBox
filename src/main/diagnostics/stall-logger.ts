@@ -55,7 +55,7 @@ export class StallDiagnosticsLogger {
 
   constructor(options: StallLoggerOptions) {
     const fileName = options.fileName || STALL_LOG_FILENAME
-    this.logPath = join(options.logDir, fileName)
+    this.logPath = join(options.logDir, fileName) // nosemgrep: javascript.lang.security.audit.path-traversal.path-join-resolve-traversal.path-join-resolve-traversal -- the app's own data folder plus a fixed file name
     this.backupPath = `${this.logPath}.1`
     this.thresholdMs = Math.max(100, options.thresholdMs ?? DEFAULT_STALL_THRESHOLD_MS)
     this.checkIntervalMs = Math.max(50, options.checkIntervalMs ?? DEFAULT_CHECK_INTERVAL_MS)
