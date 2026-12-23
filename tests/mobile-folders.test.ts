@@ -492,3 +492,34 @@ describe('folder logic shared by the folder pane, picker and reader', () => {
     expect(logic.destinationLabel({ accountId: 'a', role: 'junk' }, 'gmail')).toBe('Spam')
   })
 })
+
+describe('mobile DB: what is remembered about a message', () => {
+  it('names stored messages to the desktop by its own ids, never by an id a sender picked', () => {
+    mobileDb.upsertSyncedThreadsAndMessages(
+      [threadRecord('acc-1::t', 'acc-1', 'inbox')],
+      [
+        messageRecord('acc-1|own-id', 'acc-1::t', 'acc-1', 'inbox', { messageIdHeader: 'some-other-message' }),
+        messageRecord('acc-1|no-body', 'acc-1::t', 'acc-1', 'inbox', { bodyText: '' })
+      ]
+    )
+    expect(mobileDb.listKnownMessageKeysForAccount('acc-1', 100)).toEqual(['own-id'])
+  })
+
+  it('keeps whether the sender was vouched for, and leaves it alone when a sync does not say', () => {
+    const store = (senderVerified?: boolean): boolean | undefined => {
+      mobileDb.upsertSyncedThreadsAndMessages(
+        [threadRecord('acc-1::v', 'acc-1', 'inbox')],
+        [messageRecord('acc-1|v', 'acc-1::v', 'acc-1', 'inbox', { senderVerified })]
+      )
+      return mobileDb.loadThreadMessages('acc-1::v')[0].senderVerified
+    }
+    const open = () => mobileDb.listInboxWithoutSenderVerdict('acc-1', 10).filter((m) => m.id === 'acc-1|v').length
+    expect(store()).toBe(false)
+    expect(open()).toBe(1)
+    mobileDb.setSenderVerdicts([{ id: 'acc-1|v', verified: true }])
+    expect(open()).toBe(0)
+    expect(store()).toBe(true)
+    expect(store(false)).toBe(false)
+    expect(store(true)).toBe(true)
+  })
+})

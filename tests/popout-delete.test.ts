@@ -221,7 +221,7 @@ describe('deleting from a pop-out window', () => {
     expect(useAppStore.getState().toast?.message).toBe('Deleted email')
 
     await act(async () => void (await useAppStore.getState().performUndo()))
-    expect(api.moveThreads).toHaveBeenLastCalledWith(['t-1'], 'custom', 'Projects/Alpha')
+    expect(api.moveThreads).toHaveBeenLastCalledWith(['t-1'], 'custom', 'Projects/Alpha', true)
   })
 
   it('stays open over an edited inline reply, but not over an untouched suggestion', async () => {
@@ -287,7 +287,7 @@ describe('deleting from a pop-out window', () => {
     await act(async () => announce(ORIGINAL_FOLDER))
     expect(useAppStore.getState().toast).toMatchObject({ message: 'Deleted email', durationMs: 5000 })
     await act(async () => void (await useAppStore.getState().performUndo()))
-    expect(api.moveThreads).toHaveBeenCalledExactlyOnceWith(['t-1'], 'custom', 'Projects/Alpha')
+    expect(api.moveThreads).toHaveBeenCalledExactlyOnceWith(['t-1'], 'custom', 'Projects/Alpha', true)
   })
 
   it('leaves a delete in the main window as it was: no window is asked to close', async () => {

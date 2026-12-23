@@ -14,6 +14,8 @@ vi.mock('../apps/mobile/modules/everybox-mail-native/src', () => ({
   deleteSecret: async () => undefined
 }))
 
+vi.mock('expo-crypto', () => ({ getRandomBytes: (n: number) => new Uint8Array(n) }))
+
 const secrets = { get: () => 'test-key' }
 const ask = { system: 'Sys', prompt: 'Hello', maxTokens: 20 }
 const realFetch = globalThis.fetch

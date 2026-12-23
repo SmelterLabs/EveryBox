@@ -101,6 +101,7 @@ function addMessage(
     hasAttachments: false,
     attachments: [],
     signInCode: over.signInCode,
+    senderVerified: over.senderVerified,
     trackersBlocked: 0
   }
   db.upsertMessageAndThread(msg, msg.threadId)
@@ -565,6 +566,7 @@ describe('Voice profiles and cross-account scheduling safety', () => {
       threadId,
       from: { name: 'Client', email: 'client@partner.example' },
       subject: 'Can we meet tomorrow?',
+      senderVerified: true,
       bodyText: 'Are you free tomorrow afternoon?'
     })
 

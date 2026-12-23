@@ -36,6 +36,7 @@ import {
   addDays,
   detectDayConflicts,
   extractMeetingUrl,
+  meetingLinkHost,
   formatAgendaPlainText,
   formatLocalDateInput,
   formatLocalTimeInput,
@@ -550,7 +551,7 @@ export const CalendarView: React.FC = () => {
     if (meetingUrl) {
       items.push(
         {
-          label: 'Join meeting',
+          label: `Join meeting (${meetingLinkHost(meetingUrl)})`,
           icon: <Video size={13} />,
           onClick: () => handleOpenExternal(meetingUrl)
         },
@@ -863,7 +864,7 @@ export const CalendarView: React.FC = () => {
         const msg =
           res.imported === 0
             ? `Checked "${res.calendarName || 'Outlook'}" — 0 events found in the active date window.`
-            : `Imported ${res.imported} event${res.imported === 1 ? '' : 's'} from "${res.calendarName || 'Outlook'}" into ${targetName}.`
+            : `Imported ${res.imported} event${res.imported === 1 ? '' : 's'} from "${res.calendarName || 'Outlook'}" into ${targetName}.${res.notice ? ` ${res.notice}` : ''}`
         setImportStatus(msg)
         showToast(msg)
       } else {

@@ -14,6 +14,17 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 
+// Any sender can mail a code under any display name, so the title of a sign-in code names the sending
+// domain and nothing the sender wrote. A long domain keeps its end, the part that says whose it is.
+internal fun signInCodeTitle(senderEmail: String): String {
+  val domain = senderEmail.substringAfterLast("@", "").trim().lowercase()
+  return when {
+    domain.isEmpty() -> "Sign-in code"
+    domain.length > 30 -> "Sign-in code from …${domain.takeLast(29)}"
+    else -> "Sign-in code from $domain"
+  }
+}
+
 internal class NotificationHelper(context: Context) {
   private val appContext = context.applicationContext
 
@@ -106,16 +117,9 @@ internal class NotificationHelper(context: Context) {
       null
     }
 
-    // Any sender can mail a code under any display name, so a sign-in code names the sending domain
-    val senderDomain = senderEmail.substringAfterLast("@", "").lowercase()
-    val title = if (!signInCode.isNullOrBlank()) {
-      if (senderDomain.isNotBlank()) "$senderName ($senderDomain) · Sign-in code" else "$senderName · Sign-in code"
-    } else {
-      senderName
-    }
-
+    val title = if (!signInCode.isNullOrBlank()) signInCodeTitle(senderEmail) else senderName
     val message = if (snippet.isNotBlank()) "$subject — $snippet" else subject
-    val body = if (!signInCode.isNullOrBlank()) "Code $signInCode\n$message" else message
+    val body = if (!signInCode.isNullOrBlank()) "Code $signInCode\n$senderName: $message" else message
 
     // The lock screen shows only this redacted version; the code and the mail text need an unlocked device
     val publicVersion = NotificationCompat.Builder(appContext, channelId)

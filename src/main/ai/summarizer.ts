@@ -1,9 +1,10 @@
 import { regionLocale } from '../../shared/region'
 import type { GlassmailDB } from '../db/database'
 import type { SecretStore } from '../security/secrets'
+import { summaryText } from '../../shared/thread-summary'
 import type { ThreadAISummary } from '../../shared/types'
 import { extractEmailImages } from './images'
-import { classifyAIError, completeAI, extractJsonBlock, fenceUntrusted, isAIUnconfigured, stripThinkingTags } from './provider'
+import { classifyAIError, completeAI, extractJsonBlock, fenceUntrusted, isAIUnconfigured, stripCodeFence, stripThinkingTags } from './provider'
 
 export interface SummarizeThreadOptions {
   cachedSummary?: ThreadAISummary | null
@@ -11,9 +12,7 @@ export interface SummarizeThreadOptions {
 }
 
 function cleanProseFallback(raw: string): string {
-  const withoutThink = stripThinkingTags(raw)
-  const unfenced = withoutThink.replace(/^```(?:json|text|markdown)?\s*/i, '').replace(/\s*```$/i, '')
-  return unfenced.replace(/\r\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim()
+  return stripCodeFence(stripThinkingTags(raw)).replace(/\r\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim()
 }
 
 export async function summarizeThread(
@@ -70,13 +69,11 @@ Return STRICT JSON:
       secrets
     )
 
-    const parsed = extractJsonBlock<{ gist: string; actionItems?: string[]; keyDates?: string[] }>(res.text)
-    if (parsed?.gist) {
+    const summary = summaryText(extractJsonBlock(res.text))
+    if (summary.gist) {
       return {
         ok: true,
-        gist: parsed.gist,
-        actionItems: parsed.actionItems || [],
-        keyDates: parsed.keyDates || [],
+        ...summary,
         providerLabel: res.providerLabel
       }
     }

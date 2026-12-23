@@ -233,6 +233,35 @@ describe('Mobile calendar refresh parity', () => {
     expect(useMobileStore.getState().calendarEvents).toEqual([])
   })
 
+  it('keeps an event the desktop had no room for in its reply', async () => {
+    const startAt = Date.now() + 3_600_000
+    const row = (id: string) => ({
+      id: `comp|acc-comp|${id}`,
+      accountId: 'acc-comp',
+      calendarId: 'primary',
+      calendarName: 'Work Companion',
+      remoteId: id,
+      title: id,
+      description: '',
+      location: '',
+      startAt,
+      endAt: startAt + 1_800_000,
+      allDay: false,
+      attendees: [],
+      source: 'companion'
+    })
+    const reply = { messages: [], mailSyncToken: 'tok-1', inboxThreadIds: [], inboxTruncated: false, calendarFingerprint: 'fp', calendarSynced: true, unchanged: false }
+    const titles = () => useMobileStore.getState().calendarEvents.map((e) => e.title).sort()
+    mockSyncCompanionAccount.mockResolvedValueOnce({ ...reply, calendarEvents: [row('near'), row('far')] })
+    await checkMailQuietly({ forceFull: true, companionOnly: true })
+    mockSyncCompanionAccount.mockResolvedValueOnce({ ...reply, calendarCut: true, calendarEvents: [row('near'), row('new')] })
+    await checkMailQuietly({ forceFull: true, companionOnly: true })
+    expect(titles()).toEqual(['far', 'near', 'new'])
+    mockSyncCompanionAccount.mockResolvedValueOnce({ ...reply, calendarEvents: [row('near')] })
+    await checkMailQuietly({ forceFull: true, companionOnly: true })
+    expect(titles()).toEqual(['near'])
+  })
+
   it('syncCalendarsQuietly reloads UI even when all events are pruned (synced === 0) and respects cooldown', async () => {
     const now = Date.now()
     mobileDb.upsertCalendarEvents([

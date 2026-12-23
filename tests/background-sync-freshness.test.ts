@@ -6,13 +6,18 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 const outlookMock = vi.hoisted(() => ({
   calls: [] as string[],
   delayMs: 0,
-  mutatePromise: null as Promise<void> | null
+  mutatePromise: null as Promise<void> | null,
+  stops: null as null | ((db: import('../src/main/db/database').GlassmailDB) => void)
 }))
 
 vi.mock('../src/main/mail/outlook-com-sync', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../src/main/mail/outlook-com-sync')>()),
-  syncOutlookComAccount: async (account: { id: string }) => {
+  syncOutlookComAccount: async (account: { id: string }, db: import('../src/main/db/database').GlassmailDB) => {
     outlookMock.calls.push(account.id)
+    if (outlookMock.stops) {
+      outlookMock.stops(db)
+      throw new Error('Classic Outlook did not finish within 120 seconds.')
+    }
     if (outlookMock.delayMs > 0) {
       await new Promise((resolve) => setTimeout(resolve, outlookMock.delayMs))
     }
@@ -114,6 +119,25 @@ describe('SyncManager background cadence guard', () => {
     await vi.advanceTimersByTimeAsync(BACKGROUND_SYNC_MIN_GAP_MS)
     await manager.syncAllAccounts(false)
     expect(outlookMock.calls).toHaveLength(3)
+  })
+
+  it('shows what came in before a sync was stopped', async () => {
+    outlookMock.stops = (store) =>
+      store.upsertMessageAndThread(
+        {
+          id: 'outlook-1|e1', accountId: 'outlook-1', threadId: 'outlook-1|t1', remoteId: 'e1', from: { name: '', email: 'pat@example.org' }, to: [], cc: [], bcc: [],
+          subject: 'New', snippet: '', bodyText: 'x', bodyHtml: '', date: Date.now(), isRead: false, isStarred: false, isDraft: false, isSent: false,
+          folderRole: 'inbox', folderName: 'Inbox', labels: [], category: 'people', hasAttachments: false, attachments: [], trackersBlocked: 0
+        },
+        't1'
+      )
+    const topics: string[] = []
+    const synced: string[] = []
+    manager = new SyncManager(db, secrets, (t) => topics.push(...(t || [])), (ids) => synced.push(...ids))
+    expect(await manager.syncAccount('outlook-1')).toMatchObject({ ok: false })
+    outlookMock.stops = null
+    expect(topics).toEqual(expect.arrayContaining(['threads', 'counts']))
+    expect(synced).toEqual(['outlook-1|t1'])
   })
 
   it('still respects error backoff and pending remote mutations on non-forced syncs', async () => {

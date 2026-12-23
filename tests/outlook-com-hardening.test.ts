@@ -277,7 +277,7 @@ describe.runIf(process.platform === 'win32')('mutateOutlookComMessages — all a
       `$script:logFile = $env:EVERYBOX_MUTATION_LOG`,
       `function Write-Log($entry) { Add-Content -LiteralPath $script:logFile -Value $entry }`,
       `$script:archiveFolder = New-Object psobject -Property @{ Name = 'Archive'; FolderPath = '\\\\user@example.com\\Archive'; EntryID = 'folder-archive'; Folders = @() }`,
-      `$script:projectsFolder = New-Object psobject -Property @{ Name = 'Projects'; FolderPath = '\\\\user@example.com\\Projects'; EntryID = 'folder-projects'; Folders = @() }`,
+      `$script:projectsFolder = New-Object psobject -Property @{ Name = 'Projects'; FolderPath = '\\\\user@example.com\\Projects'; EntryID = 'folder-projects'; Folders = @(New-Object psobject -Property @{ Name = 'Invoices'; FolderPath = '\\\\user@example.com\\Projects\\Invoices'; EntryID = 'folder-invoices'; Folders = @() }) }`,
       `$script:inboxFolder = New-Object psobject -Property @{ Name = 'Inbox'; FolderPath = '\\\\user@example.com\\Inbox'; EntryID = 'folder-inbox'; Folders = @() }`,
       `$script:deletedFolder = New-Object psobject -Property @{ Name = 'Deleted Items'; FolderPath = '\\\\user@example.com\\Deleted Items'; EntryID = 'folder-deleted'; Folders = @() }`,
       `$script:draftsFolder = New-Object psobject -Property @{ Name = 'Drafts'; FolderPath = '\\\\user@example.com\\Drafts'; EntryID = 'folder-drafts'; Folders = @() }`,
@@ -293,7 +293,9 @@ describe.runIf(process.platform === 'win32')('mutateOutlookComMessages — all a
       `$script:store | Add-Member -MemberType ScriptMethod -Name GetRootFolder -Value { $script:rootFolder }`,
       `$script:store | Add-Member -MemberType ScriptMethod -Name GetDefaultFolder -Value { param($id) if ($id -eq 3) { $script:deletedFolder } elseif ($id -eq 6) { $script:inboxFolder } elseif ($id -eq 16) { $script:draftsFolder } elseif ($id -eq 23) { $script:junkFolder } else { $null } }`,
       `$script:fakeNs = New-Object psobject -Property @{ Accounts = @(New-Object psobject -Property @{ SmtpAddress = 'user@example.com'; DeliveryStore = $script:store }); Stores = @($script:store) }`,
-      `$script:fakeNs | Add-Member -MemberType ScriptMethod -Name GetItemFromID -Value { param($eid, $sid) $script:item }`,
+      `$script:locked = New-Object psobject -Property @{ Parent = (New-Object psobject -Property @{ EntryID = 'folder-inbox' }) }`,
+      `$script:locked | Add-Member -MemberType ScriptMethod -Name Delete -Value { throw 'The item is locked.' }`,
+      `$script:fakeNs | Add-Member -MemberType ScriptMethod -Name GetItemFromID -Value { param($eid, $sid) if ($eid -eq 'gone') { throw 'The operation failed. An object cannot be found.' }; if ($eid -eq 'locked') { $script:locked } else { $script:item } }`,
       `$script:fakeNs | Add-Member -MemberType ScriptMethod -Name CompareEntryIDs -Value { param($a, $b) return ([string]$a -eq [string]$b) }`,
       `$outlook = New-Object psobject`,
       `$outlook | Add-Member -MemberType ScriptMethod -Name GetNamespace -Value { param($n) $script:fakeNs }`
@@ -337,6 +339,18 @@ describe.runIf(process.platform === 'win32')('mutateOutlookComMessages — all a
     ])
     expect(await runAction({ entryIds: ['entry-1'], action: 'deleteDraft' }, 'folder-drafts')).toEqual(['delete'])
     expect(await runAction({ entryIds: ['entry-1'], action: 'deleteDraft' }, 'folder-inbox')).toEqual([])
+  }, 60_000)
+
+  it('finds a folder inside another by its own name', async () => {
+    expect(await runAction({ entryIds: ['entry-1'], action: 'move', targetFolderName: 'Invoices' })).toEqual(['move:Invoices'])
+    expect(await runAction({ entryIds: ['entry-1'], action: 'move', targetFolderName: 'Projects/Invoices' })).toEqual(['move:Invoices'])
+  }, 60_000)
+
+  it('says so when the folder is not there or Outlook refuses, and passes over a message that is gone', async () => {
+    const run = (action: 'move' | 'trash' | 'read', id = 'entry-1', targetFolderName?: string) => runAction({ entryIds: [id], action, targetFolderName })
+    await expect(run('move', 'entry-1', 'Nowhere')).rejects.toThrow(/"Nowhere" was not found/)
+    await expect(run('trash', 'locked')).rejects.toThrow(/item is locked/)
+    expect(await run('read', 'gone')).toEqual([])
   }, 60_000)
 })
 

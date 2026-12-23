@@ -602,7 +602,7 @@ async function restoreThreadFolders(snapshots: DeletedThreadFolder[]): Promise<v
     group.ids.push(snap.id)
   }
   for (const group of groups.values()) {
-    await window.glassmail.moveThreads(group.ids, group.role, group.folderName)
+    await window.glassmail.moveThreads(group.ids, group.role, group.folderName, true)
   }
 }
 
@@ -2627,29 +2627,31 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
   cancelScheduledEmail: async (id, opts) => {
     const scheduled = get().scheduledEmails.find((s) => s.id === id)
-    await window.glassmail.cancelScheduledEmail(id)
+    const cancelled = await window.glassmail.cancelScheduledEmail(id)
+    if (!cancelled.ok) {
+      get().showToast(cancelled.error || 'Could not cancel this message.')
+      // The list it was cancelled from can be out of date
+      await get().refreshAll()
+      return
+    }
 
     if (scheduled) {
-      let draftRemoteId: string | undefined
-      try {
-        const saved = await window.glassmail.saveDraft({
-          accountId: scheduled.accountId,
-          to: scheduled.to,
-          cc: scheduled.cc,
-          bcc: scheduled.bcc,
-          subject: scheduled.subject,
-          bodyHtml: scheduled.bodyHtml,
-          bodyText: scheduled.bodyText,
-          threadId: scheduled.replyToThreadId
-        })
-        if (saved.ok && saved.draftId) {
-          draftRemoteId = saved.draftId
-        }
-      } catch {
-        // Still restore into composer even if remote draft save fails
+      const message = {
+        accountId: scheduled.accountId,
+        to: scheduled.to,
+        cc: scheduled.cc,
+        bcc: scheduled.bcc,
+        subject: scheduled.subject,
+        bodyHtml: scheduled.bodyHtml,
+        bodyText: scheduled.bodyText,
+        threadId: scheduled.replyToThreadId,
+        replyToMessageId: scheduled.replyToMessageId,
+        attachments: scheduled.attachments
       }
+      // Still restore into composer even if the draft save fails
+      const saved = await window.glassmail.saveDraft(message).catch(() => ({ ok: false as const, draftThreadId: undefined, draftRemoteId: undefined }))
 
-      const openInComposer = opts?.openInComposer !== false
+      const openInComposer = opts?.openInComposer !== false || !saved.ok
       if (openInComposer) {
         get().openComposer({
           mode: scheduled.replyToThreadId ? 'reply' : 'new',
@@ -2661,7 +2663,10 @@ export const useAppStore = create<AppState>((set, get) => ({
           body: scheduled.bodyText,
           bodyHtml: scheduled.bodyHtml,
           replyToThreadId: scheduled.replyToThreadId,
-          draftRemoteId
+          replyToMessageId: scheduled.replyToMessageId,
+          attachments: scheduled.attachments,
+          draftThreadId: saved.draftThreadId,
+          draftRemoteId: saved.draftRemoteId
         })
       }
 
@@ -2669,17 +2674,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       get().showToast(
         openInComposer ? 'Scheduled send cancelled — opened in Composer' : 'Scheduled send cancelled — saved to Drafts',
         async () => {
-          await window.glassmail.sendEmail({
-            accountId: scheduled.accountId,
-            to: scheduled.to,
-            cc: scheduled.cc,
-            bcc: scheduled.bcc,
-            subject: scheduled.subject,
-            bodyHtml: scheduled.bodyHtml,
-            bodyText: scheduled.bodyText,
-            threadId: scheduled.replyToThreadId,
-            scheduleAt: scheduled.sendAt
-          })
+          await window.glassmail.sendEmail({ ...message, scheduleAt: scheduled.sendAt })
           if (restoredSessionId !== undefined && get().composer.sessionId === restoredSessionId) {
             get().closeComposer()
           }

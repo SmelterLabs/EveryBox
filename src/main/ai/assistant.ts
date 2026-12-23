@@ -420,8 +420,12 @@ export async function askInboxAssistant(
   // Recent conversation turns (last 4-6 turns) so follow-ups resolve prior context
   history?: AssistantHistoryTurn[],
   // Optional streaming token callback for interactive UI responsiveness
-  onToken?: AIStreamCallback
+  onToken?: AIStreamCallback,
+  // Set when a paired phone asks. Its accountIds are all it may see, so no wording of the question goes past
+  // them: "all my accounts" then means the shared ones. Withheld mail is left out.
+  phone?: { accountIds: string[]; isWithheld: (thread: ThreadSummary) => boolean }
 ): Promise<AssistantResponse> {
+  const shown = <T extends ThreadSummary>(threads: T[]): T[] => (phone ? threads.filter((t) => !phone.isWithheld(t)) : threads)
   const settings = db.getSettings()
   if (isAIUnconfigured(settings.ai)) {
     return {
@@ -446,7 +450,7 @@ export async function askInboxAssistant(
   const asksAllAccounts = /\b(all\s+(my\s+)?(inboxes|accounts|mailboxes|emails)|across\s+all|every\s+(inbox|account))\b/i.test(
     question
   )
-  const effectiveAccountIds = asksAllAccounts ? undefined : accountIds
+  const effectiveAccountIds = asksAllAccounts ? phone?.accountIds : (accountIds ?? phone?.accountIds)
 
   const accounts = db.listAccounts().filter((a) => a.isEnabled)
   const scopedAccounts =
@@ -454,15 +458,15 @@ export async function askInboxAssistant(
       ? accounts.filter((a) => effectiveAccountIds.includes(a.id))
       : accounts
 
-  const inboxThreads = db.listThreads({ accountIds: effectiveAccountIds, mailbox: 'inbox', limit: 35 })
-  const waitingThreads = db.listThreads({ accountIds: effectiveAccountIds, mailbox: 'waiting', limit: 15 })
+  const inboxThreads = shown(db.listThreads({ accountIds: effectiveAccountIds, mailbox: 'inbox', limit: 35 }))
+  const waitingThreads = shown(db.listThreads({ accountIds: effectiveAccountIds, mailbox: 'waiting', limit: 15 }))
 
   // Exact SQL analytics for any date window mentioned in the question + 14-day daily volume table
   const dateWindows = resolveQuestionDateWindows(question, nowDate, { preferFuture: scheduleQuery })
-  const dateWindowStats = dateWindows.map((w) => ({
-    window: w,
-    data: db.getMailDateWindowData(w.startMs, w.endMs, effectiveAccountIds)
-  }))
+  const dateWindowStats = dateWindows.map((w) => {
+    const data = db.getMailDateWindowData(w.startMs, w.endMs, effectiveAccountIds)
+    return { window: w, data: { ...data, threads: shown(data.threads) } }
+  })
   const dailyVolume = db.getDailyMailVolume(14, effectiveAccountIds)
   const mailboxCounts = db.getMailboxCounts(effectiveAccountIds)
 
@@ -490,12 +494,12 @@ export async function askInboxAssistant(
   const person = (asked.to || asked.from || '').toLowerCase()
   const personLabel = asked.to ? `Mail ${asked.sentByMe ? 'the user sent ' : ''}to "${asked.to}"` : `Mail from "${asked.from}"`
   const personMatches = person
-    ? db
-        .searchThreads(
+    ? shown(
+        db.searchThreads(
           { raw: question, textQuery: '', to: asked.to, from: asked.to ? undefined : asked.from, sentByMe: asked.sentByMe, pills: [] },
           effectiveAccountIds
         )
-        .slice(0, 20)
+      ).slice(0, 20)
     : []
 
   const keywords = question
@@ -508,7 +512,7 @@ export async function askInboxAssistant(
 
   // All the words together first; when no single email holds them all, each word on its own
   const keywordSearch = (words: string[]): ThreadSummary[] =>
-    db.searchThreads({ raw: words.join(' '), textQuery: words.join(' '), pills: [] }, effectiveAccountIds)
+    shown(db.searchThreads({ raw: words.join(' '), textQuery: words.join(' '), pills: [] }, effectiveAccountIds))
   let searchMatches = keywords.length > 0 ? keywordSearch(keywords).slice(0, 20) : []
   if (searchMatches.length === 0 && keywords.length > 1) {
     const seen = new Set<string>()
@@ -532,7 +536,7 @@ export async function askInboxAssistant(
     for (const id of priorThreadIds) {
       if (allPool.has(id)) continue
       const detail = db.getThreadDetail(id)
-      if (!detail) continue
+      if (!detail || shown([detail]).length === 0) continue
       if (effectiveAccountIds && effectiveAccountIds.length > 0 && !effectiveAccountIds.includes(detail.accountId)) {
         continue
       }
@@ -857,6 +861,24 @@ ${fenceUntrusted(mailData)}`
           .map((t) => ({ threadId: t.id, from: t.latestFrom.email, subject: t.subject }))
       }
 
+      // The model has read mail from anyone, so what it writes may be a stranger's idea. A guest is kept only
+      // when the user typed the address, or named someone they have written to before.
+      const known = db.getKnownCorrespondentEmails()
+      const askedText = [question, ...condensedHistory.map((h) => h.question)].join(' ').toLowerCase()
+      const askedAddresses = new Set(askedText.split(/[\s,;:<>()[\]"'“”]+/).map((w) => w.replace(/[.!?]+$/, '')))
+      const wordsOf = (text: string): string[] => text.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter((w) => w.length > 1)
+      const askedWords = new Set(wordsOf(askedText))
+      const isNamedByUser = (email: string): boolean => {
+        if (askedAddresses.has(email)) return true
+        if (!known.has(email)) return false
+        const names = [...allPool.values()]
+          .flatMap((t) => [t.latestFrom, ...t.participants])
+          .filter((p) => (p.email || '').toLowerCase() === email)
+          .map((p) => p.name || '')
+        return wordsOf([email.slice(0, email.lastIndexOf('@')), ...names].join(' ')).some((w) => askedWords.has(w))
+      }
+      const notes: string[] = []
+
       const actions: AssistantProposedAction[] = (Array.isArray(parsed.actions) ? parsed.actions : [])
         .map((raw): AssistantProposedAction | null => {
           if (!raw || typeof raw !== 'object') return null
@@ -981,14 +1003,21 @@ ${fenceUntrusted(mailData)}`
               typeof rawEvent.description === 'string' && rawEvent.description.trim()
                 ? rawEvent.description.trim()
                 : undefined
-            const attendees = Array.isArray(rawEvent.attendees)
-              ? rawEvent.attendees
-                  .filter((a): a is string => typeof a === 'string' && a.trim().includes('@'))
-                  .map((a) => a.trim())
-              : undefined
+            const proposed = (Array.isArray(rawEvent.attendees) ? rawEvent.attendees : [])
+              .map((a) => (typeof a === 'string' ? a : '').replace(/^.*<([^<>]*)>\s*$/, '$1').trim().toLowerCase())
+              .filter((a) => /^[^\s@<>,;"]+@[^\s@<>,;"]+$/.test(a))
+            const attendees = [...new Set(proposed)].filter(isNamedByUser)
+            const leftOut = [...new Set(proposed)].filter((a) => !attendees.includes(a))
+            if (leftOut.length > 0) {
+              notes.push(`Not invited, because you did not name them: ${leftOut.join(', ')}. You can add them in the event.`)
+            }
+            // Guests can read an event's notes, so text the model wrote does not go there
+            if (eventDescription && attendees.length > 0) {
+              notes.push('The suggested event notes were left out, because guests would see them.')
+            }
             const requestedAccountId = typeof rawEvent.accountId === 'string' ? rawEvent.accountId.trim() : ''
             const accountId =
-              (requestedAccountId && accounts.some((a) => a.id === requestedAccountId)
+              (requestedAccountId && scopedAccounts.some((a) => a.id === requestedAccountId)
                 ? requestedAccountId
                 : scopedAccounts[0]?.id) || undefined
             return {
@@ -1002,8 +1031,8 @@ ${fenceUntrusted(mailData)}`
                 endAt,
                 allDay,
                 ...(location ? { location } : {}),
-                ...(eventDescription ? { description: eventDescription } : {}),
-                ...(attendees && attendees.length > 0 ? { attendees } : {}),
+                ...(eventDescription && attendees.length === 0 ? { description: eventDescription } : {}),
+                ...(attendees.length > 0 ? { attendees } : {}),
                 ...(accountId ? { accountId } : {})
               }
             }
@@ -1050,8 +1079,12 @@ ${fenceUntrusted(mailData)}`
               (typeof raw.instruction === 'string' && raw.instruction.trim()) ||
               description ||
               question
+            // This text was written with all the mail above in view. For a sender the user never wrote to it is
+            // not used; the reply writer drafts from that conversation alone.
             const draftBody =
-              typeof raw.draftBody === 'string' && raw.draftBody.trim() ? raw.draftBody.trim() : undefined
+              typeof raw.draftBody === 'string' && raw.draftBody.trim() && known.has((t.latestFrom.email || '').toLowerCase().trim())
+                ? raw.draftBody.trim()
+                : undefined
             return {
               id: randomUUID(),
               type: 'draft_reply',
@@ -1095,7 +1128,7 @@ ${fenceUntrusted(mailData)}`
 
       return {
         ok: true,
-        summary: parsed.summary,
+        summary: [parsed.summary, ...new Set(notes)].join(' '),
         counts: {
           needsYou: cards.filter((c) => c.bucket === 'needs_you').length,
           worthALook: cards.filter((c) => c.bucket === 'worth_a_look').length,

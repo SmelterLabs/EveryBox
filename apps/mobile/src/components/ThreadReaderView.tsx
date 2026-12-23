@@ -46,11 +46,12 @@ import { listAccounts, loadThreadMessages, updateMessageBodyHtml } from '../db/m
 import { companionResolveInlineImages } from '../sync/companionClient'
 import { useMobileStore } from '../store/useMobileStore'
 import type { MobileThreadItem, VoiceToneKey } from '../data/demoData'
-import { findDraftMessage } from '../data/composeLogic'
+import { answerRecipients, findDraftMessage, isPlainAddress, messageToAnswer, recipientsIn, sendingDomain } from '../data/composeLogic'
+import { offerCompose } from '../data/composeHandoff'
+import { unsubscribeLink } from '../data/workflowLogic'
 import { messageFolderPill } from '../data/folderLogic'
 import { AccountBadge } from './AccountBadge'
 import { FoundEventCard, InviteCard } from './InviteCard'
-import { linkToOpen } from './emailDocument'
 import { MessageFolderPill } from './MessageFolderPill'
 import { MoveToFolderSheet } from './MoveToFolderSheet'
 import { ReminderSheet, SnoozeSheet } from './WorkflowSheets'
@@ -65,74 +66,7 @@ const VOICE_OPTIONS: { key: VoiceToneKey; label: string }[] = [
   { key: 'personal', label: 'Warm' }
 ]
 
-function formatReplySubject(subject: string): string {
-  const trimmed = (subject || '').trim()
-  if (!trimmed) return 'Re: (No subject)'
-  return /^re:/i.test(trimmed) ? trimmed : `Re: ${trimmed}`
-}
-
-function formatForwardSubject(subject: string): string {
-  const trimmed = (subject || '').trim()
-  if (!trimmed) return 'Fwd: (No subject)'
-  return /^(?:fwd|fw):/i.test(trimmed) ? trimmed : `Fwd: ${trimmed}`
-}
-
-function parseSafeUnsubscribeUrl(raw?: string | null): string | null {
-  if (!raw || !raw.trim()) return null
-  const candidates: string[] = []
-  const bracketMatches = raw.match(/<([^>]+)>/g)
-  if (bracketMatches && bracketMatches.length > 0) {
-    for (const m of bracketMatches) {
-      candidates.push(m.slice(1, -1).trim())
-    }
-  } else {
-    for (const part of raw.split(',')) {
-      candidates.push(part.trim())
-    }
-  }
-
-  let mailtoFallback: string | null = null
-  for (const c of candidates) {
-    const normalized = /^https:\/\/[^/]+$/i.test(c) ? `${c}/` : c
-    const safe = linkToOpen(normalized)
-    if (!safe) continue
-    if (safe.startsWith('https://')) return safe
-    if (safe.startsWith('mailto:') && !mailtoFallback) mailtoFallback = safe
-  }
-  return mailtoFallback
-}
-
-function buildQuotedBody(msg: MobileThreadItem['messages'][number] | undefined): string {
-  if (!msg) return ''
-  const header = `On ${msg.dateLabel} at ${msg.timeLabel}, ${msg.fromName} <${msg.fromEmail}> wrote:`
-  const quoted = (msg.body || msg.snippet || '')
-    .split('\n')
-    .map((line) => `> ${line}`)
-    .join('\n')
-  return `\n\n${header}\n${quoted}`
-}
-
-function buildForwardedBody(
-  subject: string,
-  msg: MobileThreadItem['messages'][number] | undefined
-): string {
-  if (!msg) return ''
-  const toLine =
-    msg.toAddresses && msg.toAddresses.length > 0
-      ? msg.toAddresses.map((a) => (a.name ? `${a.name} <${a.email}>` : a.email)).join(', ')
-      : msg.toLabel
-  return [
-    '',
-    '',
-    '---------- Forwarded message ----------',
-    `From: ${msg.fromName} <${msg.fromEmail}>`,
-    `Date: ${msg.dateLabel}, ${msg.timeLabel}`,
-    `Subject: ${subject}`,
-    `To: ${toLine}`,
-    '',
-    msg.body || msg.snippet || ''
-  ].join('\n')
-}
+type ThreadMessage = MobileThreadItem['messages'][number]
 
 export interface ThreadReaderViewProps {
   threadId: string | undefined
@@ -281,6 +215,10 @@ export function ThreadReaderView({
   const [voice, setVoice] = useState<VoiceToneKey>('colleague')
   const [draftText, setDraftText] = useState(thread?.aiDrafts?.colleague ?? '')
   const [quickReply, setQuickReply] = useState('')
+  // The message a reply was begun to. It stays when a newer message arrives meanwhile, so nobody who writes
+  // into the conversation can turn a reply that is being typed or read over towards themselves.
+  const [quickReplyTo, setQuickReplyTo] = useState<ThreadMessage | undefined>()
+  const [draftReplyTo, setDraftReplyTo] = useState<ThreadMessage | undefined>()
   const [aiSummary, setAiSummary] = useState<string | null>(null)
   const [aiBusy, setAiBusy] = useState(false)
 
@@ -306,12 +244,14 @@ export function ThreadReaderView({
     setExpandedDetailsIds({})
     setVoice('colleague')
     setDraftText(thread.aiDrafts?.colleague ?? '')
+    setDraftReplyTo(messageToAnswer(messages, thread.accountEmail))
+    setQuickReplyTo(undefined)
     setAiSummary(null)
   }, [thread?.id])
 
   const unsubscribeUrl = useMemo(() => {
     if (!thread) return null
-    return parseSafeUnsubscribeUrl(
+    return unsubscribeLink(
       thread.listUnsubscribe || [...messages].reverse().find((m) => m.listUnsubscribe)?.listUnsubscribe
     )
   }, [thread?.listUnsubscribe, messages])
@@ -353,7 +293,7 @@ export function ThreadReaderView({
   }
 
   const latestMessage = messages[messages.length - 1]
-  const latestExternal = [...messages].reverse().find((m) => !m.isSelf) ?? latestMessage
+  const latestExternal = messageToAnswer(messages, thread.accountEmail)
   const draftMessage = findDraftMessage(thread.folderRole, messages)
   const isStandaloneDraft = thread.folderRole === 'drafts' && messages.length <= 1
   const draftRecipients = (draftMessage?.toAddresses ?? [])
@@ -432,91 +372,10 @@ export function ThreadReaderView({
     showToast(`Copied ${email}`, undefined, 2000)
   }
 
-  const buildReplyAllRecipients = () => {
-    const ownEmail = thread.accountEmail.trim().toLowerCase()
-    const seen = new Set<string>()
-    const toList: string[] = []
-    const ccList: string[] = []
-
-    const pushTo = (email?: string) => {
-      const clean = (email || '').trim()
-      if (!clean) return
-      const lower = clean.toLowerCase()
-      if (lower === ownEmail || seen.has(lower)) return
-      seen.add(lower)
-      toList.push(clean)
-    }
-
-    const pushCc = (email?: string) => {
-      const clean = (email || '').trim()
-      if (!clean) return
-      const lower = clean.toLowerCase()
-      if (lower === ownEmail || seen.has(lower)) return
-      seen.add(lower)
-      ccList.push(clean)
-    }
-
-    pushTo(latestExternal?.fromEmail || thread.latestFrom.email)
-    for (const addr of latestMessage?.toAddresses ?? []) pushTo(addr.email)
-    if (latestExternal && latestExternal !== latestMessage) {
-      for (const addr of latestExternal.toAddresses ?? []) pushTo(addr.email)
-    }
-    for (const addr of latestMessage?.ccAddresses ?? []) pushCc(addr.email)
-    if (latestExternal && latestExternal !== latestMessage) {
-      for (const addr of latestExternal.ccAddresses ?? []) pushCc(addr.email)
-    }
-
-    return {
-      to: toList.join(', '),
-      cc: ccList.join(', ')
-    }
-  }
-
-  const openCompose = (mode: 'Reply' | 'Reply All' | 'Forward', customBody?: string) => {
-    const inReplyTo = latestMessage?.messageIdHeader || ''
-    if (mode === 'Forward') {
-      router.push({
-        pathname: '/compose',
-        params: {
-          threadId: thread.id,
-          mode: 'Forward',
-          subject: formatForwardSubject(thread.subject),
-          body: customBody ?? buildForwardedBody(thread.subject, latestMessage),
-          inReplyTo
-        }
-      })
-      return
-    }
-
-    if (mode === 'Reply All') {
-      const { to, cc } = buildReplyAllRecipients()
-      router.push({
-        pathname: '/compose',
-        params: {
-          threadId: thread.id,
-          mode: 'Reply All',
-          subject: formatReplySubject(thread.subject),
-          to,
-          cc,
-          body: customBody ?? buildQuotedBody(latestMessage),
-          inReplyTo
-        }
-      })
-      return
-    }
-
-    const replyTo = latestExternal?.fromEmail || thread.latestFrom.email
-    router.push({
-      pathname: '/compose',
-      params: {
-        threadId: thread.id,
-        mode: 'Reply',
-        subject: formatReplySubject(thread.subject),
-        to: replyTo,
-        body: customBody ?? buildQuotedBody(latestMessage),
-        inReplyTo
-      }
-    })
+  // The composer takes the recipients, subject and quoted text from the conversation itself
+  const openCompose = (mode: 'Reply' | 'Reply All' | 'Forward', body?: string) => {
+    offerCompose({ body })
+    router.push({ pathname: '/compose', params: { threadId: thread.id, mode } })
   }
 
   const handleSelectVoice = async (nextVoice: VoiceToneKey) => {
@@ -531,6 +390,7 @@ export function ThreadReaderView({
       try {
         const res = await draftThreadReplyAi(aiConfig, hydratedThread, nextVoice)
         setDraftText(res)
+        setDraftReplyTo(latestExternal)
       } catch (err) {
         showToast(err instanceof Error ? err.message : String(err), undefined, 2800)
       } finally {
@@ -552,28 +412,43 @@ export function ThreadReaderView({
     }
   }
 
-  const handleSendAiDraft = () => {
+  const replyPeople = (answered: ThreadMessage | undefined): Array<{ name: string; email: string }> =>
+    (answered ? answerRecipients(answered, thread.accountEmail) : [thread.latestFrom]).flatMap((p) =>
+      recipientsIn(p.email).slice(0, 1).map((email) => ({ name: p.name || email, email }))
+    )
+  const replyAddress = (answered: ThreadMessage | undefined): string =>
+    replyPeople(answered).map((p) => p.email).join(', ')
+
+  const sendReplyTo = (answered: ThreadMessage | undefined, body: string): boolean => {
+    const people = replyPeople(answered)
+    const unusable = people.find((p) => !isPlainAddress(p.email, accountProvider === 'imap'))
+    if (people.length === 0 || unusable) {
+      showToast(unusable ? `This account cannot send to "${unusable.email}"` : 'There is no address to reply to', undefined, 3600)
+      return false
+    }
     void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success)
-    const inReplyTo = latestMessage?.messageIdHeader || undefined
+    const inReplyTo = answered?.messageIdHeader || latestMessage?.messageIdHeader || undefined
     sendReplyWithUndo(
       thread.id,
-      thread.latestFrom.name,
-      draftText,
+      people,
+      body,
       inReplyTo ? { inReplyTo, references: inReplyTo } : undefined
     )
+    return true
+  }
+
+  const handleSendAiDraft = () => {
+    sendReplyTo(draftReplyTo ?? latestExternal, draftText)
+  }
+
+  const handleQuickReplyText = (text: string) => {
+    if (!quickReply.trim()) setQuickReplyTo(latestExternal)
+    setQuickReply(text)
   }
 
   const handleQuickSend = () => {
     if (!quickReply.trim()) return
-    void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success)
-    const inReplyTo = latestMessage?.messageIdHeader || undefined
-    sendReplyWithUndo(
-      thread.id,
-      thread.latestFrom.name,
-      quickReply,
-      inReplyTo ? { inReplyTo, references: inReplyTo } : undefined
-    )
-    setQuickReply('')
+    if (sendReplyTo(quickReplyTo ?? latestExternal, quickReply)) setQuickReply('')
   }
 
   const handleDeletePermanently = () => {
@@ -916,9 +791,14 @@ export function ThreadReaderView({
               }
             ]}
           >
-            <Text style={{ color: theme.accentText, fontSize: 13, fontWeight: '700' }}>
-              Sign-in code: {thread.signInCode}
-            </Text>
+            <View style={{ flex: 1, gap: 2 }}>
+              <Text style={{ color: theme.accentText, fontSize: 13, fontWeight: '700' }}>
+                Sign-in code: {thread.signInCode}
+              </Text>
+              <Text numberOfLines={1} ellipsizeMode="head" style={{ color: theme.accentText, fontSize: 12 }}>
+                from {sendingDomain(thread.latestFrom.email)}
+              </Text>
+            </View>
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}>
               <Copy size={14} color={theme.accentText} />
               <Text style={{ color: theme.accentText, fontSize: 12.5, fontWeight: '700' }}>
@@ -1134,7 +1014,14 @@ export function ThreadReaderView({
               )}
 
               {m.bodyHtml && m.bodyHtml.trim().length > 0 ? (
-                <SandboxedEmailView html={m.bodyHtml} themeId={themeId} senderEmail={m.fromEmail} senderName={m.fromName} />
+                <SandboxedEmailView
+                  html={m.bodyHtml}
+                  themeId={themeId}
+                  senderEmail={m.fromEmail}
+                  senderName={m.fromName}
+                  senderVerified={m.senderVerified}
+                  folderRole={m.folderRole ?? thread.folderRole}
+                />
               ) : (
                 <Text style={[styles.bodyText, { color: theme.textPrimary }]}>{m.body}</Text>
               )}
@@ -1236,6 +1123,9 @@ export function ThreadReaderView({
                   multiline
                   style={[styles.draftInput, { color: theme.textPrimary }]}
                 />
+                <Text style={[styles.replyToText, { color: theme.textSecondary }]}>
+                  To {replyAddress(draftReplyTo ?? latestExternal)}
+                </Text>
                 <View style={styles.aiActions}>
                   <Pressable
                     onPress={handleSendAiDraft}
@@ -1300,6 +1190,9 @@ export function ThreadReaderView({
               multiline
               style={[styles.draftInput, { color: theme.textPrimary }]}
             />
+            <Text style={[styles.replyToText, { color: theme.textSecondary }]}>
+              To {replyAddress(draftReplyTo ?? latestExternal)}
+            </Text>
 
             <View style={styles.aiActions}>
               <Pressable
@@ -1374,61 +1267,66 @@ export function ThreadReaderView({
           )}
         </View>
       ) : (
-        <View
-          style={[
-            styles.quickReplyBar,
-            {
-              backgroundColor: theme.bgNavBar,
-              borderTopColor: theme.borderSubtle,
-              // Beside the list, the tab bar below already keeps clear of the system bar
-              paddingBottom: embedded ? 10 : Math.max(10, insets.bottom + 4)
-            }
-          ]}
-        >
+        <View style={{ backgroundColor: theme.bgNavBar, borderTopColor: theme.borderSubtle, borderTopWidth: 1 }}>
+          {quickReply.trim().length > 0 && (
+            <Text style={[styles.replyToText, styles.quickReplyTo, { color: theme.textSecondary }]}>
+              To {replyAddress(quickReplyTo ?? latestExternal)}
+            </Text>
+          )}
           <View
             style={[
-              styles.quickInputWrap,
-              { backgroundColor: theme.bgElevated, borderColor: theme.borderSubtle }
+              styles.quickReplyBar,
+              {
+                // Beside the list, the tab bar below already keeps clear of the system bar
+                paddingBottom: embedded ? 10 : Math.max(10, insets.bottom + 4)
+              }
             ]}
           >
-            <Pressable
-              onPress={() => openCompose('Reply', quickReply.trim() ? quickReply : undefined)}
-              accessibilityLabel="Reply in full composer"
-              hitSlop={6}
+            <View
+              style={[
+                styles.quickInputWrap,
+                { backgroundColor: theme.bgElevated, borderColor: theme.borderSubtle }
+              ]}
             >
-              <Reply size={16} color={theme.textMuted} />
-            </Pressable>
-            <TextInput
-              value={quickReply}
-              onChangeText={setQuickReply}
-              placeholder={`Quick reply to ${thread.latestFrom.name.split(' ')[0]}…`}
-              placeholderTextColor={theme.textMuted}
-              returnKeyType="send"
-              onSubmitEditing={handleQuickSend}
-              style={[styles.quickInput, { color: theme.textPrimary }]}
-            />
-            {quickReply.trim().length > 0 && (
-              <Pressable onPress={handleQuickSend} style={styles.quickSendBtn}>
-                <Send size={16} color={theme.accentText} />
+              <Pressable
+                onPress={() => openCompose('Reply', quickReply.trim() ? quickReply : undefined)}
+                accessibilityLabel="Reply in full composer"
+                hitSlop={6}
+              >
+                <Reply size={16} color={theme.textMuted} />
               </Pressable>
-            )}
+              <TextInput
+                value={quickReply}
+                onChangeText={handleQuickReplyText}
+                placeholder={`Quick reply to ${thread.latestFrom.name.split(' ')[0]}…`}
+                placeholderTextColor={theme.textMuted}
+                returnKeyType="send"
+                onSubmitEditing={handleQuickSend}
+                style={[styles.quickInput, { color: theme.textPrimary }]}
+              />
+              {quickReply.trim().length > 0 && (
+                <Pressable onPress={handleQuickSend} style={styles.quickSendBtn}>
+                  <Send size={16} color={theme.accentText} />
+                </Pressable>
+              )}
+            </View>
+
+            <Pressable
+              onPress={() => openCompose('Reply All')}
+              accessibilityLabel="Reply all"
+              style={styles.iconBtn}
+            >
+              <ReplyAll size={20} color={theme.textSecondary} />
+            </Pressable>
+
+            <Pressable
+              onPress={() => openCompose('Forward')}
+              accessibilityLabel="Forward"
+              style={styles.iconBtn}
+            >
+              <Forward size={20} color={theme.textSecondary} />
+            </Pressable>
           </View>
-
-          <Pressable
-            onPress={() => openCompose('Reply All')}
-            accessibilityLabel="Reply all"
-            style={styles.iconBtn}
-          >
-            <ReplyAll size={20} color={theme.textSecondary} />
-          </Pressable>
-
-          <Pressable
-            onPress={() => openCompose('Forward')}
-            accessibilityLabel="Forward"
-            style={styles.iconBtn}
-          >
-            <Forward size={20} color={theme.textSecondary} />
-          </Pressable>
         </View>
       )}
       <SnoozeSheet
@@ -1732,9 +1630,10 @@ const styles = StyleSheet.create({
     gap: 4,
     paddingTop: 8,
     paddingLeft: 12,
-    paddingRight: 4,
-    borderTopWidth: 1
+    paddingRight: 4
   },
+  quickReplyTo: { paddingTop: 8, paddingHorizontal: 16 },
+  replyToText: { fontSize: 12, lineHeight: 16 },
   quickInputWrap: {
     flex: 1,
     height: 46,

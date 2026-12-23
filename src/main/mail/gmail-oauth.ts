@@ -228,8 +228,15 @@ export async function runGoogleOAuthLoopback(
       }
 
       server.on('request', async (req, res) => {
+        // Any page or program on this computer can call this address; only a request with the right state ends the sign-in
+        const target = redirectUri.replace(/\/oauth2callback$/, '') + (req.url || '/')
+        if (!URL.canParse(target)) {
+          res.writeHead(400, { Connection: 'close' })
+          res.end()
+          return
+        }
         try {
-          const reqUrl = new URL(req.url || '/', redirectUri)
+          const reqUrl = new URL(target)
           if (reqUrl.pathname !== '/oauth2callback') {
             res.writeHead(404, { Connection: 'close' })
             res.end()

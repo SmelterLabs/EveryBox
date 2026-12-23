@@ -89,14 +89,12 @@ export const SettingsModal: React.FC = () => {
           if (!prev) return prev
           let changed = false
           const nextAi = { ...prev.ai }
-          if (res.localServerRunning && res.localServerModels.length > 0) {
+          // Any program on this PC can answer on these ports, and mail is sent to the address that is
+          // saved. So an address found here is only offered; the person picks it in the provider list.
+          if (res.localServerRunning && res.localServerModels.length > 0 && nextAi.localOpenAiUrl) {
             const ids = res.localServerModels.map((m) => m.id)
             if (!nextAi.localOpenAiModel || !ids.includes(nextAi.localOpenAiModel)) {
               nextAi.localOpenAiModel = ids[0]
-              changed = true
-            }
-            if (!nextAi.localOpenAiUrl) {
-              nextAi.localOpenAiUrl = res.localServerUrlUsed
               changed = true
             }
           }

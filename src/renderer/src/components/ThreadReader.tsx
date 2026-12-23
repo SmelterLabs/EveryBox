@@ -44,12 +44,12 @@ import { usePaneZoom } from '../hooks/usePaneZoom'
 import { EmailHtmlBody, type EmailBodyContextMenuInfo } from './EmailHtmlBody'
 import { ContextMenu, type ContextMenuItem, type ContextMenuState } from './ContextMenu'
 import { AccountBadge } from './AccountIcon'
-import { AIDraftCard, buildAIDraftSendPayload } from './AIDraftCard'
+import { AIDraftCard, buildAIDraftSendPayload, draftedFor } from './AIDraftCard'
 import { AISetupCard, isRendererAIUnconfigured } from './AISetupCard'
 import { AttachmentBar } from './AttachmentBar'
 import { MessageFolderPill } from './MessageFolderPill'
 import { ThreadReaderSkeleton } from './Skeletons'
-import { buildReplyComposerState } from '../utils/replyHelper'
+import { buildReplyComposerState, replyRecipients } from '../utils/replyHelper'
 import type {
   CalendarEvent,
   CalendarRsvpStatus,
@@ -493,6 +493,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
   const deleteOpenThread = () => (isPopout ? deletePopoutThread() : trashThreads([selectedThread.id]))
 
   const latestMsg = selectedThread.messages[selectedThread.messages.length - 1]
+  const draftMessage = draftedFor(selectedThread, loadingDraft ? null : activePreDraft)
 
   const handleSummarize = async (forceRefresh = false) => {
     if (!forceRefresh && aiMeta?.summary && !summary) {
@@ -1154,7 +1155,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
             <div ref={draftCardRef}>
             <AIDraftCard
               thread={selectedThread}
-              latestMsg={latestMsg}
+              latestMsg={draftMessage}
               settings={settings}
               preDraft={activePreDraft}
               loading={loadingDraft}
@@ -1181,7 +1182,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
                 const account = accounts.find((a) => a.id === selectedThread.accountId)
                 const { payload, composerFallback } = buildAIDraftSendPayload({
                   thread: selectedThread,
-                  latestMsg,
+                  latestMsg: draftMessage,
                   bodyText: editablePreDraftBody,
                   fallbackSubject: activePreDraft.subject,
                   account,
@@ -1198,22 +1199,23 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
               }}
               onOpenInComposer={async () => {
                 if (!activePreDraft) return
-                const baseState = buildReplyComposerState(selectedThread, 'reply', latestMsg, {
-                  outlookPrefixes: settings?.uiTheme === 'outlook-classic'
-                })
-                openComposer({
-                  ...baseState,
-                  subject: baseState.subject || activePreDraft.subject,
-                  body: editablePreDraftBody
-                })
+                openComposer(
+                  buildAIDraftSendPayload({
+                    thread: selectedThread,
+                    latestMsg: draftMessage,
+                    bodyText: editablePreDraftBody,
+                    fallbackSubject: activePreDraft.subject,
+                    settings
+                  }).composerFallback
+                )
                 setLocalPreDraft(null)
                 await window.glassmail.deletePreDraft(selectedThread.id)
                 await refreshAll()
               }}
               onRegenerate={() => void generateAIDraft()}
               onToggleAlwaysAutoDraft={async () => {
-                if (!latestMsg?.from.email || !settings) return
-                const sender = latestMsg.from.email.toLowerCase()
+                if (!draftMessage?.from.email || !settings) return
+                const sender = draftMessage.from.email.toLowerCase()
                 const alwaysList = settings.autopilot?.preDraftAlwaysSenders || []
                 const isAlways = alwaysList.some((s) => s.toLowerCase() === sender)
                 const prevSettings = settings
@@ -1249,8 +1251,8 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
                 )
               }}
               onExcludeSender={async () => {
-                if (!latestMsg?.from.email || !settings) return
-                const sender = latestMsg.from.email.toLowerCase()
+                if (!draftMessage?.from.email || !settings) return
+                const sender = draftMessage.from.email.toLowerCase()
                 const alwaysList = settings.autopilot?.preDraftAlwaysSenders || []
                 const prevList = settings.autopilot?.preDraftExcludedSenders || []
                 const nextList = Array.from(new Set([...prevList, sender]))
@@ -1883,7 +1885,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
                                       color: 'var(--danger)'
                                     }}
                                   >
-                                    <AlertTriangle size={10} /> This email's link or organizer differs from your calendar
+                                    <AlertTriangle size={10} /> This email's link, time or organizer differs from your calendar
                                   </span>
                                 )}
                                 {inviteActions.showOnCalendar && (
@@ -2470,12 +2472,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
               <span className="truncate">
                 Reply to{' '}
                 {(() => {
-                  const selfEmail = (selectedThread.accountEmail || '').toLowerCase()
-                  const latestExternal = [...selectedThread.messages]
-                    .reverse()
-                    .find((m) => !m.isSent && (m.from.email || '').toLowerCase() !== selfEmail)?.from
-                  const nonSelfTo = latestMsg?.to.find((p) => p.email && p.email.toLowerCase() !== selfEmail)
-                  const target = latestExternal || nonSelfTo || latestMsg?.from
+                  const target = latestMsg && replyRecipients(selectedThread, latestMsg)[0]
                   return target?.name || target?.email || 'sender'
                 })()}
                 …

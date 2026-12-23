@@ -21,6 +21,7 @@ import {
 } from 'lucide-react'
 import { useAppStore } from '../store/useAppStore'
 import { usePaneZoom } from '../hooks/usePaneZoom'
+import { stripHiddenCharacters } from '../../../../packages/shared/src/classifier'
 import {
   AISetupCard,
   AgentCliStatusBanner,
@@ -78,6 +79,11 @@ interface Turn {
   id: string
   question: string
   response: AssistantResponse
+}
+
+// The notes of a proposed event, as shown on its card and as saved: without characters nobody can see
+function eventNotes(description?: string): string {
+  return (description || '').split(/\r?\n/).map(stripHiddenCharacters).join('\n').trim()
 }
 
 function formatCardDate(ms: number): string {
@@ -146,7 +152,7 @@ export const AssistantView: React.FC<{ width?: number }> = ({ width = 390 }) => 
     showToast(
       threadIds.length === 1 ? 'Moved email to Trash' : `Moved ${threadIds.length} emails to Trash`,
       async () => {
-        await window.glassmail.moveThreads(threadIds, 'inbox', 'Inbox')
+        await window.glassmail.moveThreads(threadIds, 'inbox', 'Inbox', true)
         await refreshAll()
       },
       5000
@@ -174,7 +180,7 @@ export const AssistantView: React.FC<{ width?: number }> = ({ width = 390 }) => 
           endAt: action.event.endAt,
           allDay: action.event.allDay,
           location: action.event.location,
-          description: action.event.description,
+          description: eventNotes(action.event.description) || undefined,
           attendees: action.event.attendees
         })
         if (res.ok) {
@@ -743,8 +749,25 @@ export const AssistantView: React.FC<{ width?: number }> = ({ width = 390 }) => 
                                       </div>
                                     )}
                                     {ev.attendees && ev.attendees.length > 0 && (
-                                      <div className="mt-0.5 truncate text-[11.5px]" style={{ color: 'var(--text-muted)' }}>
-                                        Attendees: {ev.attendees.join(', ')}
+                                      <div className="mt-1.5 text-[11.5px]" style={{ color: 'var(--text-secondary)' }}>
+                                        Guests, who can see this event and its notes:
+                                        {ev.attendees.map((guest, i) => (
+                                          <div key={i} className="break-all">
+                                            <bdi>{guest}</bdi>
+                                          </div>
+                                        ))}
+                                      </div>
+                                    )}
+                                    {eventNotes(ev.description) && (
+                                      <div
+                                        className="mt-2 whitespace-pre-wrap break-words rounded-lg border px-2.5 py-2 text-[12px] leading-relaxed"
+                                        style={{
+                                          background: 'var(--bg-main)',
+                                          borderColor: 'var(--border-subtle)',
+                                          color: 'var(--text-secondary)'
+                                        }}
+                                      >
+                                        {eventNotes(ev.description)}
                                       </div>
                                     )}
                                   </div>

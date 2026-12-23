@@ -164,8 +164,11 @@ try {
 export async function importOutlookCalendar(
   folderPath: string,
   account: Account,
-  db: GlassmailDB
-): Promise<{ ok: boolean; imported: number; calendarName?: string; error?: string }> {
+  db: GlassmailDB,
+  // Well inside the limit after which the script is stopped and nothing of it is kept
+  readSeconds = 70,
+  maxEvents = 3000
+): Promise<{ ok: boolean; imported: number; calendarName?: string; notice?: string; error?: string }> {
   if (process.platform !== 'win32') {
     return { ok: false, imported: 0, error: 'Classic Outlook import is only available on Windows.' }
   }
@@ -175,6 +178,7 @@ export async function importOutlookCalendar(
   const script = `
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $ErrorActionPreference = 'Stop'
+$clock = [System.Diagnostics.Stopwatch]::StartNew()
 $targetPath = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${targetPathB64}'))
 ${PS_JSON_LINE_HELPERS}
 
@@ -239,13 +243,21 @@ try {
   $filter = "[Start] <= '$winEnd' AND [End] >= '$winStart'"
   $restricted = $items.Restrict($filter)
 
-  $limit = 3000
+  $limit = ${maxEvents}
   $i = 0
   # A recurring series is read for at most 160 occurrences (a daily meeting across the whole window)
   $seriesSeen = @{}
+  $seriesDetails = @{}
+  $recipientsRead = 0
 
   foreach ($item in $restricted) {
-    if ($i -ge $limit) { break }
+    # No more room or time: what was read is kept, and the calendar from here on stays as it was
+    if ($i -ge $limit -or $clock.Elapsed.TotalSeconds -ge ${readSeconds}) {
+      $stoppedAt = ''
+      try { $stoppedAt = ([DateTime]$item.Start).ToUniversalTime().ToString('o') } catch {}
+      Write-JsonLine @{ stoppedAt = $stoppedAt }
+      break
+    }
     $i++
     try {
       $uid = ''
@@ -258,95 +270,112 @@ try {
       $startUtc = ([DateTime]$item.Start).ToUniversalTime().ToString('o')
       $endUtc = ([DateTime]$item.End).ToUniversalTime().ToString('o')
 
-      $body = ''
-      try {
-        $body = [string]$item.Body
-        if ($body.Length -gt 20000) { $body = $body.Substring(0, 20000) }
-        $body = Limit-JsonBytes $body 98304
-      } catch {}
+      # Plain dates of a series share everything but their time, so it is read from Outlook once
+      $isSeriesDate = $false
+      try { $isSeriesDate = [int]$item.RecurrenceState -eq 2 } catch {}
+      $shared = $null
+      if ($isSeriesDate) { $shared = $seriesDetails[$uid] }
+      if ($null -ne $shared) {
+        $body, $bodyHtml, $onlineMeetingUrl, $rtfUrls, $orgName, $orgEmail, $recips, $req, $opt = $shared
+      } else {
+        $body = ''
+        try {
+          $body = [string]$item.Body
+          if ($body.Length -gt 20000) { $body = $body.Substring(0, 20000) }
+          $body = Limit-JsonBytes $body 98304
+        } catch {}
 
-      # Extract PR_HTML if present
-      $bodyHtml = ''
-      try {
-        $htmlBytes = $item.PropertyAccessor.GetProperty('http://schemas.microsoft.com/mapi/proptag/0x10130102')
-        if ($htmlBytes -and $htmlBytes.Length -gt 0) {
-          $bodyHtml = [System.Text.Encoding]::UTF8.GetString($htmlBytes)
-          if ($bodyHtml.Length -gt 60000) { $bodyHtml = $bodyHtml.Substring(0, 60000) }
-          $bodyHtml = Limit-JsonBytes $bodyHtml 262144
+        # Extract PR_HTML if present
+        $bodyHtml = ''
+        try {
+          $htmlBytes = $item.PropertyAccessor.GetProperty('http://schemas.microsoft.com/mapi/proptag/0x10130102')
+          if ($htmlBytes -and $htmlBytes.Length -gt 0) {
+            $bodyHtml = [System.Text.Encoding]::UTF8.GetString($htmlBytes)
+            if ($bodyHtml.Length -gt 60000) { $bodyHtml = $bodyHtml.Substring(0, 60000) }
+            $bodyHtml = Limit-JsonBytes $bodyHtml 262144
+          }
+        } catch {}
+
+        # Extract Teams / Online Meeting URL from MAPI named properties
+        $onlineMeetingUrl = ''
+        foreach ($propUri in @(
+          'http://schemas.microsoft.com/mapi/string/{00020329-0000-0000-C000-000000000046}/SkypeTeamsMeetingUrl',
+          'http://schemas.microsoft.com/mapi/string/{00020329-0000-0000-C000-000000000046}/OnlineMeetingExternalLink'
+        )) {
+          if (-not $onlineMeetingUrl) {
+            try {
+              $val = [string]$item.PropertyAccessor.GetProperty($propUri)
+              if ($val -and $val -match '^https?://') { $onlineMeetingUrl = Limit-JsonBytes $val 4096 }
+            } catch {}
+          }
         }
-      } catch {}
 
-      # Extract Teams / Online Meeting URL from MAPI named properties
-      $onlineMeetingUrl = ''
-      foreach ($propUri in @(
-        'http://schemas.microsoft.com/mapi/string/{00020329-0000-0000-C000-000000000046}/SkypeTeamsMeetingUrl',
-        'http://schemas.microsoft.com/mapi/string/{00020329-0000-0000-C000-000000000046}/OnlineMeetingExternalLink'
-      )) {
-        if (-not $onlineMeetingUrl) {
-          try {
-            $val = [string]$item.PropertyAccessor.GetProperty($propUri)
-            if ($val -and $val -match '^https?://') { $onlineMeetingUrl = Limit-JsonBytes $val 4096 }
-          } catch {}
+        # Extract HYPERLINK URLs embedded in RTFBody (Outlook strips hrefs from plain Body!)
+        $rtfUrls = New-Object System.Collections.ArrayList
+        try {
+          $rtfBytes = $item.RTFBody
+          if ($rtfBytes -and $rtfBytes.Length -gt 0) {
+            $rtfText = [System.Text.Encoding]::ASCII.GetString($rtfBytes)
+            $matches = [regex]::Matches($rtfText, 'HYPERLINK\s+"(https?://[^"\\]+)"')
+            foreach ($m in $matches) {
+              $u = $m.Groups[1].Value
+              if ($rtfUrls.Count -ge 50) { break }
+              if ($u -and $u.Length -le 4096 -and -not $rtfUrls.Contains($u)) {
+                $null = $rtfUrls.Add($u)
+              }
+            }
+          }
+        } catch {}
+
+        $orgName = ''
+        $orgEmail = ''
+        try { $orgName = Limit-JsonBytes $item.Organizer 2048 } catch {}
+        try {
+          $orgEntry = $item.GetOrganizer()
+          $orgEmail = Limit-JsonBytes (Resolve-AddressEntryEmail $orgEntry) 1024
+        } catch {}
+
+        $recips = New-Object System.Collections.ArrayList
+        # Each one takes several calls into Outlook; once many were read, later meetings show their first few
+        $recipientCap = if ($recipientsRead -ge 5000) { 25 } else { 500 }
+        try {
+          foreach ($rec in $item.Recipients) {
+            if ($recips.Count -ge $recipientCap) { break }
+            try {
+              $addr = ''
+              try { $addr = [string]$rec.PropertyAccessor.GetProperty('http://schemas.microsoft.com/mapi/proptag/0x39FE001E') } catch {}
+              if (-not $addr) { $addr = Resolve-AddressEntryEmail $rec.AddressEntry }
+              if (-not $addr) {
+                try {
+                  $rawAddr = [string]$rec.Address
+                  if ($rawAddr -and -not $rawAddr.StartsWith('/')) { $addr = $rawAddr }
+                } catch {}
+              }
+              $rStatus = 0
+              try { $rStatus = [int]$rec.MeetingResponseStatus } catch {}
+              $rType = 1
+              try { $rType = [int]$rec.Type } catch {}
+              $null = $recips.Add([PSCustomObject]@{
+                name   = (Limit-JsonBytes $rec.Name 2048)
+                email  = (Limit-JsonBytes $addr 1024)
+                type   = $rType
+                status = $rStatus
+              })
+            } catch {}
+          }
+        } catch {}
+
+        $recipientsRead += $recips.Count
+
+        $req = ''
+        try { $req = Limit-JsonBytes $item.RequiredAttendees 16384 } catch {}
+        $opt = ''
+        try { $opt = Limit-JsonBytes $item.OptionalAttendees 16384 } catch {}
+        if ($isSeriesDate) {
+          $seriesDetails[$uid] = @($body, $bodyHtml, $onlineMeetingUrl, $rtfUrls, $orgName, $orgEmail, $recips, $req, $opt)
         }
       }
 
-      # Extract HYPERLINK URLs embedded in RTFBody (Outlook strips hrefs from plain Body!)
-      $rtfUrls = New-Object System.Collections.ArrayList
-      try {
-        $rtfBytes = $item.RTFBody
-        if ($rtfBytes -and $rtfBytes.Length -gt 0) {
-          $rtfText = [System.Text.Encoding]::ASCII.GetString($rtfBytes)
-          $matches = [regex]::Matches($rtfText, 'HYPERLINK\s+"(https?://[^"\\]+)"')
-          foreach ($m in $matches) {
-            $u = $m.Groups[1].Value
-            if ($rtfUrls.Count -ge 50) { break }
-            if ($u -and $u.Length -le 4096 -and -not $rtfUrls.Contains($u)) {
-              $null = $rtfUrls.Add($u)
-            }
-          }
-        }
-      } catch {}
-
-      $orgName = ''
-      $orgEmail = ''
-      try { $orgName = Limit-JsonBytes $item.Organizer 2048 } catch {}
-      try {
-        $orgEntry = $item.GetOrganizer()
-        $orgEmail = Limit-JsonBytes (Resolve-AddressEntryEmail $orgEntry) 1024
-      } catch {}
-
-      $recips = New-Object System.Collections.ArrayList
-      try {
-        foreach ($rec in $item.Recipients) {
-          if ($recips.Count -ge 500) { break }
-          try {
-            $addr = ''
-            try { $addr = [string]$rec.PropertyAccessor.GetProperty('http://schemas.microsoft.com/mapi/proptag/0x39FE001E') } catch {}
-            if (-not $addr) { $addr = Resolve-AddressEntryEmail $rec.AddressEntry }
-            if (-not $addr) {
-              try {
-                $rawAddr = [string]$rec.Address
-                if ($rawAddr -and -not $rawAddr.StartsWith('/')) { $addr = $rawAddr }
-              } catch {}
-            }
-            $rStatus = 0
-            try { $rStatus = [int]$rec.MeetingResponseStatus } catch {}
-            $rType = 1
-            try { $rType = [int]$rec.Type } catch {}
-            $null = $recips.Add([PSCustomObject]@{
-              name   = (Limit-JsonBytes $rec.Name 2048)
-              email  = (Limit-JsonBytes $addr 1024)
-              type   = $rType
-              status = $rStatus
-            })
-          } catch {}
-        }
-      } catch {}
-
-      $req = ''
-      try { $req = Limit-JsonBytes $item.RequiredAttendees 16384 } catch {}
-      $opt = ''
-      try { $opt = Limit-JsonBytes $item.OptionalAttendees 16384 } catch {}
       $mStatus = 0
       try { $mStatus = [int]$item.MeetingStatus } catch {}
       $bStatus = 2
@@ -399,6 +428,7 @@ try {
       calendarName?: string
       event?: RawOutlookEvent
       error?: string
+      stoppedAt?: string
     }[]
     const failure = records.find((r) => r.error)
     if (failure) {
@@ -500,7 +530,7 @@ try {
 
       const organizer =
         ev.organizerEmail || ev.organizerName
-          ? { name: ev.organizerName || undefined, email: ev.organizerEmail || '' }
+          ? { name: ev.organizerName || undefined, email: ev.organizerEmail || attendees.find((a) => a.organizer)?.email || '' }
           : undefined
 
       let status: CalendarEvent['status'] = 'confirmed'
@@ -530,6 +560,17 @@ try {
         source: 'local',
         readOnly: true
       })
+    }
+
+    const stop = records.find((r) => r.stoppedAt !== undefined)
+    if (stop) {
+      // Outlook gives the dates in order, so everything before the one it stopped at was read
+      const stoppedAt = Date.parse(stop.stoppedAt!) || 0
+      db.replaceCalendarEventsInRange(account.id, calendarId, 0, stoppedAt - 1, () => {
+        for (const ev of mappedEvents) db.upsertCalendarEvent(ev)
+      })
+      const notice = 'This Outlook calendar was too large to read to the end. Its later events stay as they were.'
+      return { ok: true, imported: mappedEvents.length, calendarName: calName, notice }
     }
 
     if (typeof db.replaceCalendarEventsByCalendarId === 'function') {

@@ -1,4 +1,6 @@
 import DOMPurify from 'dompurify'
+import { isNestedTooDeep } from '../../../../packages/shared/src/css-nesting'
+import { limitStyles } from './parseHtml'
 
 // DOMPurify validates ALLOWED_URI_REGEXP against non-URI HTML layout attributes as well
 // (width, height, align, valign, cellpadding, cellspacing, border, bgcolor, dir, target, etc.).
@@ -33,14 +35,16 @@ let remotePolicy = { block: false, blocked: false }
 
 // CSS lets any character be written as a backslash escape (`u\72l(` is `url(`), which a
 // text filter cannot see. Resolve every escape first so the filters below read the same
-// text the browser will.
+// text the browser will. An escaped quote, line break, bracket or semicolon is only ever text, so
+// it becomes a space: written out it would start or end a string, a block or a declaration.
 function decodeCssEscapes(css: string): string {
   return css.replace(/\\(?:([0-9a-f]{1,6})[ \t\n\r\f]?|([\s\S])|$)/gi, (_match, hex?: string, char?: string) => {
     if (hex) {
       const code = parseInt(hex, 16)
-      return code === 0 || code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff) ? '\ufffd' : String.fromCodePoint(code)
+      if (code === 0 || code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff)) return '\ufffd'
+      return String.fromCodePoint(code).replace(/["';{}()[\]\n\r\f]/, ' ')
     }
-    return char === undefined || /[\n\r\f]/.test(char) ? '' : char
+    return char === undefined || /[\n\r\f]/.test(char) ? '' : char.replace(/["';{}()[\]]/, ' ')
   })
 }
 
@@ -53,18 +57,22 @@ function stripDangerousCss(css: string): string {
     // the browser. Each comment becomes a space (an unclosed one runs to the end) before any
     // filter below; this comes after the backslash removal, which can turn `/\*` into `/*`.
     .replace(/\/\*[\s\S]*?(?:\*\/|$)/g, ' ')
-    // Remove @import rules that can fetch remote stylesheets or exfiltrate data
-    .replace(/@import\b[^;]*(?:;|$)/gi, '')
+    // Remove @import rules that can fetch remote stylesheets or exfiltrate data. A space stays, so
+    // the text on both sides cannot join into a word these filters are looking for.
+    .replace(/@import\b[^;]*(?:;|$)/gi, ' ')
     // Functions that accept a bare string as an address, bypassing the url() check below
     .replace(/(?:-webkit-)?image-set\s*\(|(?:-webkit-)?cross-fade\s*\(|\bsrc\s*\(/gi, 'blocked(')
     // Remove legacy/IE expression(), behavior:, -moz-binding
     .replace(/expression\s*\(/gi, 'blocked(')
     .replace(/behavior\s*:/gi, 'blocked:')
     .replace(/-moz-binding\s*:/gi, 'blocked:')
+    // White space around the address goes first: a pattern that allows for it in two places takes
+    // quadratic time on a long run of spaces
+    .replace(/url\s*\(\s*(['"]?)\s*/gi, 'url($1')
     // Neutralize every CSS url(...) that is not a web or inline-image address
-    .replace(new RegExp(String.raw`url\s*\((?!\s*['"]?\s*${SAFE_CSS_URL})`, 'gi'), 'url(blocked:')
+    .replace(new RegExp(String.raw`url\((?!['"]?${SAFE_CSS_URL})`, 'gi'), 'url(blocked:')
     // Web addresses as well while remote content is blocked for this message
-    .replace(/url\s*\(\s*(['"]?)\s*https?:/gi, (match, quote: string) => {
+    .replace(/url\((['"]?)https?:/gi, (match, quote: string) => {
       if (!remotePolicy.block) return match
       remotePolicy.blocked = true
       return `url(${quote}blocked:`
@@ -171,10 +179,11 @@ function remapSelectorList(prelude: string): string {
 
   const seen = new Set<string>()
   const remapped: string[] = []
-  const lastTrailing = parts[parts.length - 1]?.match(/\s*$/)?.[0] ?? ''
+  const lastPart = parts[parts.length - 1]
+  const lastTrailing = lastPart.slice(lastPart.trimEnd().length)
   for (const part of parts) {
-    const leading = part.match(/^\s*/)?.[0] ?? ''
-    const trailing = part.match(/\s*$/)?.[0] ?? ''
+    const leading = part.slice(0, part.length - part.trimStart().length)
+    const trailing = part.slice(part.trimEnd().length)
     const trimmed = part.trim()
     if (!trimmed) {
       remapped.push(part)
@@ -188,7 +197,7 @@ function remapSelectorList(prelude: string): string {
 
   let joined = remapped.join(',')
   if (lastTrailing && !joined.endsWith(lastTrailing)) {
-    joined = joined.replace(/\s*$/, '') + lastTrailing
+    joined = joined.trimEnd() + lastTrailing
   }
   return joined
 }
@@ -201,10 +210,12 @@ function remapSelectorList(prelude: string): string {
 export function remapDocumentSelectors(css: string): string {
   if (!/\b(?:html|body)\b/i.test(css)) return css
 
-  const parseBlock = (src: string, start: number): { out: string; nextIndex: number } => {
+  // How many @media-like blocks are open. A counter, not recursion: an email can nest them without end.
+  const parseBlock = (src: string): string => {
+    let openBlocks = 0
     let out = ''
     let prelude = ''
-    let i = start
+    let i = 0
     let quote: string | null = null
 
     while (i < src.length) {
@@ -223,7 +234,12 @@ export function remapDocumentSelectors(css: string): string {
       }
       if (ch === '}') {
         out += prelude
-        return { out, nextIndex: i }
+        if (openBlocks === 0) return out
+        openBlocks -= 1
+        out += '}'
+        prelude = ''
+        i++
+        continue
       }
       if (ch === ';') {
         out += prelude + ';'
@@ -236,13 +252,8 @@ export function remapDocumentSelectors(css: string): string {
         if (trimmedPrelude.startsWith('@')) {
           out += prelude + '{'
           if (NESTED_AT_RULES.test(trimmedPrelude)) {
-            const nested = parseBlock(src, i + 1)
-            out += nested.out
-            i = nested.nextIndex
-            if (i < src.length && src[i] === '}') {
-              out += '}'
-              i++
-            }
+            openBlocks += 1
+            i++
           } else {
             // Non-nested at-rule (@font-face, @keyframes, @page): copy verbatim until matching `}`
             let depth = 1
@@ -296,11 +307,10 @@ export function remapDocumentSelectors(css: string): string {
       i++
     }
 
-    out += prelude
-    return { out, nextIndex: i }
+    return out + prelude
   }
 
-  return parseBlock(css, 0).out
+  return parseBlock(css)
 }
 
 function ensureHooks(): void {
@@ -309,7 +319,8 @@ function ensureHooks(): void {
 
   DOMPurify.addHook('uponSanitizeElement', (node, data) => {
     if (data.tagName === 'style' && node.textContent) {
-      node.textContent = remapDocumentSelectors(stripDangerousCss(node.textContent))
+      const css = stripDangerousCss(node.textContent)
+      node.textContent = isNestedTooDeep(css) ? '' : remapDocumentSelectors(css)
     }
   })
 
@@ -317,7 +328,9 @@ function ensureHooks(): void {
     if (node instanceof Element) {
       const styleAttr = node.getAttribute('style')
       if (styleAttr) {
-        node.setAttribute('style', stripDangerousCss(styleAttr))
+        const css = stripDangerousCss(styleAttr)
+        if (isNestedTooDeep(css)) node.removeAttribute('style')
+        else node.setAttribute('style', css)
       }
       for (const attr of URI_ATTRIBUTES) {
         const val = node.getAttribute(attr)
@@ -351,6 +364,8 @@ function ensureHooks(): void {
           node.removeAttribute('srcset')
         }
       }
+      // Hover text inside a link would hide the destination set below
+      if (node.tagName !== 'A' && node.hasAttribute('title') && node.closest('a')) node.removeAttribute('title')
       if (node.tagName === 'A') {
         node.setAttribute('rel', 'noopener noreferrer')
         // The hover text is the real destination, whatever the link text or the sender's own title says
@@ -376,49 +391,44 @@ export function plainTextToSafeHtml(text: string): string {
   return `<p>${escapeHtml(text).replace(/\r?\n/g, '<br/>')}</p>`
 }
 
-// With blockRemote, nothing in the result makes a network request when shown: web addresses
-// are removed from image attributes and CSS; attached (cid:) and inline images stay.
-export function sanitizeEmailHtml(
-  rawHtml: string,
-  { blockRemote = false } = {}
-): SanitizedEmailHtml {
-  if (!rawHtml) return { html: '', remoteBlocked: false, bodyAttrs: {} }
+const EMAIL_FORBIDDEN_TAGS = [
+  'script',
+  'iframe',
+  'frame',
+  'frameset',
+  'object',
+  'embed',
+  'applet',
+  'form',
+  'input',
+  'button',
+  'select',
+  'textarea',
+  'base',
+  'meta',
+  'link',
+  'title',
+  'noscript',
+  'audio',
+  'video',
+  'source',
+  'track',
+  'canvas',
+  'svg',
+  'math',
+  // Image maps are links the reader's click handling does not see
+  'map',
+  'area'
+]
+
+function sanitizeToDocument(rawHtml: string, forbiddenTags: string[]): HTMLElement {
   ensureHooks()
-  remotePolicy = { block: blockRemote, blocked: false }
-  const docEl = DOMPurify.sanitize(rawHtml, {
+  return DOMPurify.sanitize(limitStyles(rawHtml), {
     USE_PROFILES: { html: true },
     WHOLE_DOCUMENT: true,
     RETURN_DOM: true,
     ADD_TAGS: ['style'],
-    FORBID_TAGS: [
-      'script',
-      'iframe',
-      'frame',
-      'frameset',
-      'object',
-      'embed',
-      'applet',
-      'form',
-      'input',
-      'button',
-      'select',
-      'textarea',
-      'base',
-      'meta',
-      'link',
-      'title',
-      'noscript',
-      'audio',
-      'video',
-      'source',
-      'track',
-      'canvas',
-      'svg',
-      'math',
-      // Image maps are links the reader's click handling does not see
-      'map',
-      'area'
-    ],
+    FORBID_TAGS: forbiddenTags,
     FORBID_ATTR: [
       'srcdoc',
       'formaction',
@@ -434,6 +444,46 @@ export function sanitizeEmailHtml(
     ALLOW_DATA_ATTR: false,
     ALLOWED_URI_REGEXP: EMAIL_ALLOWED_URI_REGEXP
   }) as unknown as HTMLElement
+}
+
+/**
+ * Someone else's mail, made safe to travel inside the person's own message. A style element or an
+ * open dialog in it would reach the whole message in the recipient's client, and a positioned,
+ * shifted or floated element could cover the words above, so none of these stay. The checks run on
+ * the tree that is written out: written out and read again, other markup can turn into elements.
+ */
+export function sanitizeQuotedHtml(rawHtml: string): string {
+  if (!rawHtml) return ''
+  remotePolicy = { block: false, blocked: false }
+  const docEl = sanitizeToDocument(rawHtml, [...EMAIL_FORBIDDEN_TAGS, 'style', 'template', 'dialog'])
+  const body = docEl.querySelector('body') || docEl
+  body.querySelectorAll<HTMLElement>('[style]').forEach((el) => {
+    for (const name of Array.from(el.style)) {
+      const value = el.style.getPropertyValue(name)
+      if (
+        /^(?:--.*|position|z-index|top|right|bottom|left|inset.*|transform.*|translate|rotate|scale|float|offset.*)$/.test(name) ||
+        (name.startsWith('margin') && (value === '' || value.includes('-'))) ||
+        // Written with an escape, it could read differently in another client
+        value.includes('\\')
+      ) {
+        el.style.removeProperty(name)
+      }
+    }
+    if (el.style.cssText) el.setAttribute('style', el.style.cssText)
+    else el.removeAttribute('style')
+  })
+  return body.innerHTML
+}
+
+// With blockRemote, nothing in the result makes a network request when shown: web addresses
+// are removed from image attributes and CSS; attached (cid:) and inline images stay.
+export function sanitizeEmailHtml(
+  rawHtml: string,
+  { blockRemote = false } = {}
+): SanitizedEmailHtml {
+  if (!rawHtml) return { html: '', remoteBlocked: false, bodyAttrs: {} }
+  remotePolicy = { block: blockRemote, blocked: false }
+  const docEl = sanitizeToDocument(rawHtml, EMAIL_FORBIDDEN_TAGS)
 
   const headEl = docEl.querySelector('head')
   const bodyEl = docEl.querySelector('body') || docEl

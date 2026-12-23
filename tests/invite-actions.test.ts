@@ -1,3 +1,4 @@
+import { pairAsPhone } from './pairing-helper'
 import { createServer, request, type IncomingMessage, type Server, type ServerResponse } from 'http'
 import type { AddressInfo } from 'net'
 import { randomBytes } from 'crypto'
@@ -394,7 +395,7 @@ describe('Companion Bridge: invites and event editing', () => {
   }
   async function pair(): Promise<Device> {
     const secret = new URL(bridge.generatePairingCode().link).searchParams.get('s') ?? ''
-    const res = await call({ secret }, '/pair', { phoneId: 'phone-1' })
+    const res = await pairAsPhone(bridge, call, secret, { phoneId: 'phone-1' })
     return { secret: String(res.json.deviceKey), deviceId: String(res.json.deviceId) }
   }
   const target = { threadId: THREAD, messageId: MESSAGE }
@@ -421,9 +422,9 @@ describe('Companion Bridge: invites and event editing', () => {
 
   it('answers an invite: Accept, Maybe and Decline reach the calendar and the stored invite', async () => {
     storeInvite(invite())
-    // On the calendar already, organized by this user, so the answer needs no outgoing mail
-    const added = await manager.addInvite(THREAD, MESSAGE)
-    expect(added.ok).toBe(true)
+    // On the calendar already, as an event of this user's own, so the answer needs no outgoing mail
+    const added = await manager.createEvent({ accountId: 'acc-work', title: 'Partner Kickoff', startAt: START, endAt: END, allDay: false })
+    db.updateMessageInviteStatus(MESSAGE, 'NEEDS-ACTION', String(added.id))
     const device = await pair()
     for (const [response, status] of [
       ['accepted', 'ACCEPTED'],

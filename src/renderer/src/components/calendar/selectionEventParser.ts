@@ -1,4 +1,4 @@
-import { formatLocalDateInput, formatLocalTimeInput } from './eventUtils'
+import { cleanTrailingPunctuation, formatLocalDateInput, formatLocalTimeInput } from './eventUtils'
 
 export interface ExtractedSelectionDraft {
   dateStr: string
@@ -190,7 +190,7 @@ function formatHm(totalMinutes: number): string {
 function extractTimeRangeFromText(text: string): { startTime: string; endTime: string } | null {
   // 1. Time range with 12-hour meridiem on end (and optionally start): "2-3pm", "2:30 PM - 3:45 PM", "10am to 11:30am"
   const range12Re =
-    /\b(1[0-2]|0?[1-9])(?::([0-5]\d))?\s*(a\.?m\.?|p\.?m\.?)?\s*(?:-|–|—|to)\s*(1[0-2]|0?[1-9])(?::([0-5]\d))?\s*(a\.?m\.?|p\.?m\.?)\b/i
+    /\b(1[0-2]|0?[1-9])(?::([0-5]\d))?\s*(?:(a\.?m\.?|p\.?m\.?)\s*)?(?:-|–|—|to)\s*(1[0-2]|0?[1-9])(?::([0-5]\d))?\s*(a\.?m\.?|p\.?m\.?)\b/i
   const r12 = range12Re.exec(text)
   if (r12) {
     const startH = Number(r12[1])
@@ -270,8 +270,10 @@ export function extractEventDraftFromSelection(
 ): ExtractedSelectionDraft {
   const ref = new Date(Number.isFinite(referenceDateMs) ? referenceDateMs : Date.now())
   const now = new Date(Number.isFinite(fallbackNowMs) ? fallbackNowMs : Date.now())
-  const extractedDate = extractDateFromText(selectedText, ref)
-  const extractedTime = extractTimeRangeFromText(selectedText)
+  // The text comes from an email, so its length and its runs of white space are the sender's choice
+  const text = selectedText.replace(/\s+/g, ' ').slice(0, 10_000)
+  const extractedDate = extractDateFromText(text, ref)
+  const extractedTime = extractTimeRangeFromText(text)
 
   const targetDate = extractedDate || new Date(now.getFullYear(), now.getMonth(), now.getDate())
 
@@ -294,8 +296,8 @@ export function extractEventDraftFromSelection(
     }
   }
 
-  const urlMatch = MEETING_URL_RE.exec(selectedText)
-  const location = urlMatch?.[0]?.replace(/[.,;:!?)]+$/, '')
+  const urlMatch = MEETING_URL_RE.exec(text)
+  const location = urlMatch ? cleanTrailingPunctuation(urlMatch[0]) : undefined
 
   return {
     dateStr: formatLocalDateInput(targetDate),

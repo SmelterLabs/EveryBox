@@ -6,6 +6,7 @@ import * as LegacyFileSystem from 'expo-file-system'
 import { Directory, File, Paths } from 'expo-file-system/next'
 import * as IntentLauncher from 'expo-intent-launcher'
 import * as Sharing from 'expo-sharing'
+import { stripHiddenCharacters } from '@everybox/shared'
 import { getMessageRemoteRef, listAccounts, type StoredAccount } from '../db/mobileDatabase'
 import { COMPANION_FILE_CHUNK_BYTES, fetchCompanionAttachmentChunk } from '../sync/companionClient'
 import { fetchGmailAttachmentBase64 } from '../sync/gmailRest'
@@ -43,7 +44,7 @@ function base64ToBytes(base64: string): Uint8Array {
 
 /** A file name that is safe as one path segment. */
 export function safeFileName(name: string): string {
-  const clean = (name || '')
+  const clean = stripHiddenCharacters(name || '')
     .replace(/[\\/:*?"<>|\0-\x1f]/g, '_')
     .replace(/^\.+/, '')
     .trim()

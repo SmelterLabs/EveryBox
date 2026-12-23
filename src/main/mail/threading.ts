@@ -26,17 +26,48 @@ function prefersCandidate(candidate: Message, current: Message): boolean {
   return a[2] > b[2]
 }
 
+// The result for each message, worked out once: a sender can send any number of messages with one Message-ID
+function oncePerMessage(read: (m: Message) => string): (m: Message) => string {
+  const known = new Map<Message, string>()
+  return (m) => {
+    const value = known.get(m) ?? read(m)
+    known.set(m, value)
+    return value
+  }
+}
+
+const readPlainText = (m: Message): string => (m.bodyText || m.snippet || '').replace(/\s+/g, ' ').trim()
+
+// Everything a message shows. Pictures are left out of the HTML, since they are filled in one copy at a time.
+function readShownContent(m: Message): string {
+  const html = (m.bodyHtml || '').replace(/data:image\/[a-z+.-]+;base64,[a-z0-9+/=\s]*|cid:[^"'\s)<>]+/gi, '').replace(/\s+/g, ' ').trim()
+  const files = (m.attachments || []).map((a) => `${a.filename}|${a.size}`).sort()
+  return JSON.stringify([readPlainText(m), html, files])
+}
+
 /**
  * Collapses duplicate folder copies of the same email inside one thread (e.g. a
  * self-sent message synced from both Sent and Inbox with identical Message-ID).
- * The sender writes the Message-ID, so a shared id alone is not enough: copies
- * collapse only when they agree on From and either one sits in Sent or both carry
- * the same subject. Prefers the Inbox / non-Sent copy while preserving starred state and order.
+ * The sender writes the Message-ID, From and subject, so copies collapse only when they also
+ * show the same content; otherwise a later message could take the place of one that is already
+ * there. Prefers the Inbox / non-Sent copy while preserving starred state and order.
+ * What comes back of the person's own mail with more text around it (a mailing list's footer) collapses
+ * into their Sent copy, unless every differing message is asked for (`exactOnly`). Either way it is known as
+ * their own, with the recipients of the Sent copy: a returned one can name others.
  */
-export function dedupeThreadMessages(messages: Message[]): Message[] {
+export function dedupeThreadMessages(messages: Message[], exactOnly = false): Message[] {
   const result: Message[] = []
   const indexesByMessageId = new Map<string, number[]>()
   const subjectOf = (m: Message) => (m.subject || '').replace(/^(?:(?:re|fwd?)\s*:\s*)+/i, '').trim().toLowerCase()
+  const plainText = oncePerMessage(readPlainText)
+  const shownContent = oncePerMessage(readShownContent)
+  const returnedWithMore = (sent: Message, other: Message): boolean =>
+    !exactOnly &&
+    sent.folderRole === 'sent' &&
+    other.folderRole !== 'sent' &&
+    plainText(sent) !== '' &&
+    (other.attachments?.length ?? 0) === (sent.attachments?.length ?? 0) &&
+    plainText(other).includes(plainText(sent))
 
   for (const msg of messages) {
     const key = (msg.messageIdHeader || '').trim().toLowerCase()
@@ -48,8 +79,11 @@ export function dedupeThreadMessages(messages: Message[]): Message[] {
     const existingIdx = indexes.find((i) => {
       const other = result[i]
       return (
+        // A draft can carry the Message-ID of the message it answers
+        Boolean(other.isDraft) === Boolean(msg.isDraft) &&
         (other.from?.email || '').toLowerCase() === (msg.from?.email || '').toLowerCase() &&
-        (other.folderRole === 'sent' || msg.folderRole === 'sent' || subjectOf(other) === subjectOf(msg))
+        (other.folderRole === 'sent' || msg.folderRole === 'sent' || subjectOf(other) === subjectOf(msg)) &&
+        (shownContent(other) === shownContent(msg) || returnedWithMore(other, msg) || returnedWithMore(msg, other))
       )
     })
     if (existingIdx === undefined) {
@@ -58,10 +92,13 @@ export function dedupeThreadMessages(messages: Message[]): Message[] {
       continue
     }
     const existing = result[existingIdx]
-    const winner = prefersCandidate(msg, existing) ? msg : existing
+    const sentCopy = shownContent(existing) === shownContent(msg) ? undefined : [existing, msg].find((m) => m.folderRole === 'sent')
+    const winner = sentCopy ?? (prefersCandidate(msg, existing) ? msg : existing)
     const loser = winner === msg ? existing : msg
+    const own = [winner, loser].find((m) => m.isSent)
     result[existingIdx] = {
       ...winner,
+      ...(own ? { isSent: true, to: own.to, cc: own.cc, bcc: own.bcc } : {}),
       isStarred: winner.isStarred || loser.isStarred
     }
   }
@@ -69,19 +106,58 @@ export function dedupeThreadMessages(messages: Message[]): Message[] {
   return result
 }
 
+/**
+ * The messages of a conversation that a move or a delete for good acts on. A conversation can hold mail
+ * filed in several folders, some of it only because a sender named a stored message in the headers.
+ * - Deleting from Trash or Junk takes the messages that are in that folder.
+ * - Marking as junk takes the Inbox messages (or, when there are none, those of the folder it is shown
+ *   in), and a move out of Junk takes the junk ones, so filed mail is never carried in or out of Junk.
+ * Everything else acts on the whole conversation, except that on IMAP a Sent copy stays in Sent
+ * (`sentStays`) unless the conversation is shown there, or the rest of it is in Trash already and it is
+ * deleted once more: that is how a reply is deleted from the Sent list.
+ */
+export function messagesActedOn<T extends { folderRole: Folder['role']; folderName?: string }>(
+  messages: T[],
+  thread: { folderRole: Folder['role']; folderName?: string },
+  action: 'delete' | 'move',
+  targetRole?: Folder['role'],
+  sentStays = false
+): T[] {
+  const { folderRole: from } = thread
+  if (sentStays && action === 'move' && from !== 'sent') {
+    const others = messages.filter((m) => m.folderRole !== 'sent')
+    const onlySentLeft = targetRole === 'trash' && others.every((m) => m.folderRole === 'trash')
+    if (!onlySentLeft && others.length < messages.length) return messagesActedOn(others, thread, action, targetRole)
+  }
+  if (action === 'delete') return from === 'trash' || from === 'junk' ? messages.filter((m) => m.folderRole === from) : messages
+  if (targetRole !== 'junk' && from !== 'junk') return messages
+  const main = from === 'junk' ? 'junk' : 'inbox'
+  const inMain = messages.filter((m) => m.folderRole === main)
+  if (inMain.length > 0) return inMain
+  const inShown = messages.filter(
+    (m) => m.folderRole === from && (m.folderName || '').toLowerCase() === (thread.folderName || '').toLowerCase()
+  )
+  return inShown.length > 0 ? inShown : messages
+}
+
 // A message that only shares a subject with a thread joins it only if that thread was active this recently
 export const SUBJECT_JOIN_WINDOW_MS = 30 * 24 * 60 * 60 * 1000
 
 export interface ThreadLookup {
   // Already-stored messages of the account that carry one of the asked Message-ID headers, with their From address
-  stored: { messageId: string; threadId: string; from: string }[]
+  // and whether the message itself is in Junk
+  stored: { messageId: string; threadId: string; from: string; inJunk?: boolean }[]
   // Threads of the account that started with the same subject, with the From address of each of their messages
   subjectThreads: { id: string; lastMessageAt: number; participants: string[] }[]
 }
 
 // Decides which thread a newly downloaded IMAP message belongs to. A message joins a thread when it is a stored
 // message's copy (same Message-ID and same From) or names a stored message in In-Reply-To or References. A matching subject is only a fallback and
-// needs a shared participant and recent activity, so a stranger cannot slip mail into a conversation by its subject.
+// needs a shared participant and recent activity, so a stranger cannot slip mail into a conversation by its subject;
+// when the mail server checks senders, a message it did not vouch for does not join by subject at all.
+// Mail the server filed as junk joins no conversation: its headers are the sender's word, and a conversation shows
+// under the folder of its newest message, so it would carry the person's own filed mail into Junk with it.
+// The exception is the copy of a stored message that is in Junk: what a message the person marked as junk becomes.
 export function resolveImapThread(
   msg: {
     accountId: string
@@ -94,6 +170,10 @@ export function resolveImapThread(
     from: string
     // Unique local key used when the message has no Message-ID
     fallbackKey: string
+    // The server filed the message in Junk
+    fromJunk?: boolean
+    // The mail server checks senders and did not vouch for this one
+    unverified?: boolean
     now: number
   },
   lookup: (messageIds: string[], subjectKey: string) => ThreadLookup
@@ -106,9 +186,17 @@ export function resolveImapThread(
   const stripped = msg.subject.replace(/^(?:(?:re|fwd?)\s*:\s*)+/i, '').trim().toLowerCase()
   const subjectKey = stripped === '(no subject)' || stripped === 'no subject' ? '' : stripped
   const remoteThreadId = subjectKey || ownId || msg.fallbackKey
+  const threadIdFor = (key: string): string =>
+    `${msg.accountId}|${createHash('sha256').update(`${msg.accountId}|${key}`).digest('hex')}`
+  const sender = msg.from.toLowerCase()
+  if (msg.fromJunk) {
+    const copy = ownId ? lookup([ownId], '').stored.find((s) => s.inJunk && s.from.toLowerCase() === sender) : undefined
+    return copy
+      ? { threadId: copy.threadId, remoteThreadId }
+      : { threadId: threadIdFor(`junk|${msg.fallbackKey}`), remoteThreadId: msg.fallbackKey }
+  }
 
   const found = lookup(messageIds, subjectKey)
-  const sender = msg.from.toLowerCase()
   // Anyone can reuse a stored Message-ID, so a copy must also come from the same address
   const linked = messageIds
     .map((id) => found.stored.find((s) => s.messageId === id && (id !== ownId || s.from.toLowerCase() === sender))?.threadId)
@@ -118,7 +206,7 @@ export function resolveImapThread(
   // The sender must already be the From of a message in the thread. Addresses in To or Cc do not
   // count: any stranger can copy a participant in.
   const bySubject =
-    subjectKey && sender && sender !== msg.accountEmail.toLowerCase()
+    subjectKey && sender && !msg.unverified && sender !== msg.accountEmail.toLowerCase()
       ? found.subjectThreads.find(
           (t) =>
             t.lastMessageAt >= msg.now - SUBJECT_JOIN_WINDOW_MS && t.participants.some((p) => p.toLowerCase() === sender)
@@ -126,6 +214,5 @@ export function resolveImapThread(
       : undefined
   if (bySubject) return { threadId: bySubject.id, remoteThreadId }
 
-  const digest = createHash('sha256').update(`${msg.accountId}|${ownId || msg.fallbackKey}`).digest('hex')
-  return { threadId: `${msg.accountId}|${digest}`, remoteThreadId }
+  return { threadId: threadIdFor(ownId || msg.fallbackKey), remoteThreadId }
 }

@@ -1,6 +1,7 @@
 import { regionLocale } from '../../../shared/region'
 import type { EmailAddress, Message, ThreadDetail } from '../../../shared/types'
 import type { ComposerState, QuotedMessageContext } from '../store/useAppStore'
+import { sanitizeQuotedHtml } from './sanitizeHtml'
 
 function formatAddress(addr: EmailAddress): string {
   if (!addr) return ''
@@ -21,30 +22,6 @@ function escapeHtml(text: string): string {
 }
 
 export function buildQuotedMessageContext(msg: Message, fallbackSubject: string): QuotedMessageContext {
-  // The quote travels inside the user's own message. A <style> element would apply to the
-  // whole outgoing mail in the recipient's client, so only the quote's inline styles stay.
-  let quotedHtml = ''
-  if (msg.bodyHtml) {
-    const doc = new DOMParser().parseFromString(msg.bodyHtml, 'text/html')
-    doc.querySelectorAll('style').forEach((el) => el.remove())
-    // Nor may anything in the quote leave its own block and paint over the user's words above
-    // it: positioning, stacking, offsets, transforms, floats and negative (or computed) margins
-    // go. Each style is written back as the CSS parser read it, so escapes and comments cannot
-    // hide a property from this check.
-    doc.body.querySelectorAll<HTMLElement>('[style]').forEach((el) => {
-      for (const name of Array.from(el.style)) {
-        const value = el.style.getPropertyValue(name)
-        if (
-          /^(?:position|z-index|top|right|bottom|left|inset.*|transform.*|translate|rotate|scale|float|offset.*)$/.test(name) ||
-          (name.startsWith('margin') && (value === '' || value.includes('-')))
-        ) {
-          el.style.removeProperty(name)
-        }
-      }
-      el.setAttribute('style', el.style.cssText)
-    })
-    quotedHtml = doc.body.innerHTML
-  }
   return {
     fromName: msg.from.name || msg.from.email,
     fromEmail: msg.from.email,
@@ -52,9 +29,33 @@ export function buildQuotedMessageContext(msg: Message, fallbackSubject: string)
     cc: msg.cc.length > 0 ? formatAddressList(msg.cc) : undefined,
     date: msg.date,
     subject: msg.subject || fallbackSubject,
-    bodyHtml: quotedHtml || `<p>${escapeHtml(msg.bodyText || '').replace(/\n/g, '<br/>')}</p>`,
+    bodyHtml: sanitizeQuotedHtml(msg.bodyHtml) || `<p>${escapeHtml(msg.bodyText || '').replace(/\n/g, '<br/>')}</p>`,
     bodyText: msg.bodyText || ''
   }
+}
+
+/**
+ * Who an answer to a message goes to: its sender, or for the person's own message the people they
+ * wrote to. Anyone can write the account's address into From, so that alone does not make it theirs.
+ */
+export function replyRecipients(thread: Pick<ThreadDetail, 'accountEmail'>, msg: Message): EmailAddress[] {
+  const isSelf = (email?: string): boolean => (email || '').toLowerCase() === (thread.accountEmail || '').toLowerCase()
+  if (msg.isSent || msg.isDraft || (msg.senderVerified && isSelf(msg.from.email))) {
+    const others = msg.to.filter((p) => p.email && !isSelf(p.email))
+    if (others.length > 0) return others
+  }
+  return msg.from.email ? [msg.from] : []
+}
+
+export function replySubject(
+  thread: Pick<ThreadDetail, 'subject'>,
+  msg: Message,
+  mode: 'reply' | 'replyAll' | 'forward',
+  opts?: { outlookPrefixes?: boolean }
+): string {
+  const subject = (thread.subject || msg.subject || '').trim()
+  if (mode === 'forward') return /^(fwd|fw):/i.test(subject) ? subject : `${opts?.outlookPrefixes ? 'FW: ' : 'Fwd: '}${subject}`
+  return /^re:/i.test(subject) ? subject : `${opts?.outlookPrefixes ? 'RE: ' : 'Re: '}${subject}`
 }
 
 export function buildReplyComposerState(
@@ -66,34 +67,9 @@ export function buildReplyComposerState(
   const msg = targetMsg || thread.messages[thread.messages.length - 1]
   if (!msg) return {}
 
-  const rawSubject = (thread.subject || msg.subject || '').trim()
-  const isAlreadyRe = /^re:/i.test(rawSubject)
-  const isAlreadyFwd = /^(fwd|fw):/i.test(rawSubject)
-  const rePrefix = opts?.outlookPrefixes ? 'RE: ' : 'Re: '
-  const fwdPrefix = opts?.outlookPrefixes ? 'FW: ' : 'Fwd: '
-
-  const subject =
-    mode === 'forward'
-      ? isAlreadyFwd
-        ? rawSubject
-        : `${fwdPrefix}${rawSubject}`
-      : isAlreadyRe
-        ? rawSubject
-        : `${rePrefix}${rawSubject}`
-
+  const subject = replySubject(thread, msg, mode, opts)
   const selfEmail = (thread.accountEmail || '').toLowerCase()
-  const fromEmailLower = (msg.from.email || '').toLowerCase()
-
-  // If replying to a message sent by this account, target the original recipients instead of self
-  let toList: string[] = []
-  if (mode !== 'forward') {
-    if (fromEmailLower && fromEmailLower !== selfEmail) {
-      toList = [msg.from.email]
-    } else {
-      const nonSelfTo = msg.to.map((p) => p.email).filter((e) => e && e.toLowerCase() !== selfEmail)
-      toList = nonSelfTo.length > 0 ? nonSelfTo : msg.from.email ? [msg.from.email] : []
-    }
-  }
+  const toList = mode === 'forward' ? [] : replyRecipients(thread, msg).map((p) => p.email)
 
   const toLowerSet = new Set(toList.map((e) => e.toLowerCase()))
   const ccList =
@@ -110,7 +86,7 @@ export function buildReplyComposerState(
         )
       : []
 
-  const quotedBase = buildQuotedMessageContext(msg, rawSubject)
+  const quotedBase = buildQuotedMessageContext(msg, (thread.subject || msg.subject || '').trim())
   const quotedMessage: QuotedMessageContext =
     mode === 'forward' ? { ...quotedBase, isForward: true } : quotedBase
 
@@ -128,9 +104,9 @@ export function buildReplyComposerState(
   }
 }
 
-// The quote is the containing block, clip and stacking context for everything quoted, so in
-// the recipient's client nothing in it can cover the reply above. Wide content still scrolls.
-const QUOTE_BLOCK_STYLE = 'position:relative;z-index:0;isolation:isolate;overflow-x:auto;overflow-y:hidden;'
+// The quoted message has a box of its own, so nothing in it can paint over the lines that say who
+// wrote it. Wide content still scrolls. (The block around the whole quote: wrapQuotedReplyHtml.)
+const QUOTED_BODY_STYLE = 'overflow-x:auto;overflow-y:hidden;'
 
 export function formatQuotedReplyHtml(q: QuotedMessageContext): string {
   const dateStr = new Date(q.date).toLocaleString(regionLocale(), {
@@ -149,7 +125,7 @@ export function formatQuotedReplyHtml(q: QuotedMessageContext): string {
     const toRow = q.to ? `<div><strong>To:</strong> ${escapeHtml(q.to)}</div>` : ''
     const ccRow = q.cc ? `<div><strong>Cc:</strong> ${escapeHtml(q.cc)}</div>` : ''
     return `
-      <div style="${QUOTE_BLOCK_STYLE}margin-top:20px;padding-top:12px;border-top:1px solid #d0d7de;color:#57606a;font-size:13px;">
+      <div style="margin-top:20px;padding-top:12px;border-top:1px solid #d0d7de;color:#57606a;font-size:13px;">
         <div style="margin-bottom:10px;line-height:1.5;">
           <div style="font-weight:600;margin-bottom:4px;">---------- Forwarded message ----------</div>
           <div><strong>From:</strong> ${senderLabel}</div>
@@ -158,15 +134,15 @@ export function formatQuotedReplyHtml(q: QuotedMessageContext): string {
           ${toRow}
           ${ccRow}
         </div>
-        <div>${q.bodyHtml}</div>
+        <div style="${QUOTED_BODY_STYLE}">${q.bodyHtml}</div>
       </div>
     `.trim()
   }
 
   return `
-    <div style="${QUOTE_BLOCK_STYLE}margin-top:16px;padding-top:12px;border-top:1px solid #d0d7de;color:#57606a;font-size:13px;">
+    <div style="margin-top:16px;padding-top:12px;border-top:1px solid #d0d7de;color:#57606a;font-size:13px;">
       <div style="margin-bottom:8px;">On ${escapeHtml(dateStr)}, ${senderLabel} wrote:</div>
-      <blockquote style="margin:0 0 0 8px;padding-left:12px;border-left:2px solid #d0d7de;">
+      <blockquote style="${QUOTED_BODY_STYLE}margin:0 0 0 8px;padding-left:12px;border-left:2px solid #d0d7de;">
         ${q.bodyHtml}
       </blockquote>
     </div>

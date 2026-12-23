@@ -42,6 +42,13 @@ internal class ImapSmtpEngine {
   companion object {
     private const val MAX_INBOX_RECONCILE_UIDS = 500
     private const val DEFAULT_SECONDARY_FOLDER_LIMIT = 25
+    // A sync stops downloading new mail after this long and hands over what it has; the next one goes on from there
+    private const val DOWNLOAD_BUDGET_NANOS = 60_000_000_000L
+    // A sender decides how many parts a message has. Every text part costs one request to the server
+    private const val MAX_PARTS = 1_000
+    private const val MAX_TEXT_PARTS = 50
+    // Written by a server that received the message from somewhere else, never on a copy the owner saved
+    private val DELIVERY_HEADERS = listOf("Delivered-To", "Return-Path", "Authentication-Results")
   }
 
   private fun createImapProperties(cfg: ImapAccountConfig, readTimeoutMs: Int): Properties {
@@ -170,6 +177,7 @@ internal class ImapSmtpEngine {
     var store: Store? = null
     try {
       store = openImapStore(cfg)
+      val downloadUntil = System.nanoTime() + DOWNLOAD_BUDGET_NANOS
       val specialFolders = discoverSpecialFolders(store)
       val messagesOut = mutableListOf<Map<String, Any?>>()
       val flagUpdatesOut = mutableListOf<Map<String, Any?>>()
@@ -253,12 +261,12 @@ internal class ImapSmtpEngine {
             if (newMsgs.isNotEmpty()) {
               val envFp = FetchProfile()
               envFp.add(FetchProfile.Item.ENVELOPE)
-              envFp.add("In-Reply-To")
-              envFp.add("References")
-              envFp.add("List-Unsubscribe")
-              envFp.add("Auto-Submitted")
+              // All of them at once: the order of some tells which ones the receiving server wrote
+              envFp.add(IMAPFolder.FetchProfileItem.HEADERS)
               folder.fetch(newMsgs.map { it.first }.toTypedArray(), envFp)
               for ((msg, uid) in newMsgs) {
+                // Never before one message is through, so every sync gets further
+                if (messagesOut.isNotEmpty() && System.nanoTime() > downloadUntil) break
                 try {
                   val parsed = parseMessage(msg, role, folderPath, uid, cfg.email)
                   messagesOut.add(parsed)
@@ -434,13 +442,13 @@ internal class ImapSmtpEngine {
     mime.setFrom(fromAddr)
 
     toList.filter { it.isNotBlank() }.forEach {
-      mime.addRecipient(Message.RecipientType.TO, InternetAddress(it.trim()))
+      mime.addRecipient(Message.RecipientType.TO, plainRecipient(it))
     }
     ccList.filter { it.isNotBlank() }.forEach {
-      mime.addRecipient(Message.RecipientType.CC, InternetAddress(it.trim()))
+      mime.addRecipient(Message.RecipientType.CC, plainRecipient(it))
     }
     bccList.filter { it.isNotBlank() }.forEach {
-      mime.addRecipient(Message.RecipientType.BCC, InternetAddress(it.trim()))
+      mime.addRecipient(Message.RecipientType.BCC, plainRecipient(it))
     }
 
     mime.setSubject(subject, "UTF-8")
@@ -450,13 +458,8 @@ internal class ImapSmtpEngine {
     mime.setHeader("Message-ID", msgId)
     // Reply ids come from received mail: only a well-formed list of <id> values is written, so a
     // line break in one can never start a new header
-    val msgIdList = Regex("^<[^<>\\s]+>( +<[^<>\\s]+>)*$")
-    if (!inReplyTo.isNullOrBlank() && msgIdList.matches(inReplyTo.trim())) {
-      mime.setHeader("In-Reply-To", inReplyTo.trim())
-    }
-    if (!references.isNullOrBlank() && msgIdList.matches(references.trim())) {
-      mime.setHeader("References", references.trim())
-    }
+    plainMessageIds(inReplyTo)?.let { mime.setHeader("In-Reply-To", it) }
+    plainMessageIds(references)?.let { mime.setHeader("References", it) }
     mime.setText(bodyText, "UTF-8")
     mime.saveChanges()
 
@@ -541,7 +544,13 @@ internal class ImapSmtpEngine {
       ""
     }
     val snippet = fallbackText.replace(Regex("\\s+"), " ").trim().take(180)
-    val isSelf = from["email"].toString().equals(accountEmail, ignoreCase = true)
+    // Anyone can write the account's address into From, so mail counts as the owner's by where the server
+    // filed it. Outside Sent and the folders strangers reach, a copy with no trace of a delivery is theirs too
+    val isSelf = folderRole == "sent" || (
+      folderRole != "inbox" && folderRole != "junk" &&
+        from["email"].toString().equals(accountEmail, ignoreCase = true) &&
+        DELIVERY_HEADERS.none { msg.getHeader(it) != null }
+      )
 
     return mapOf(
       "uid" to uid,
@@ -552,6 +561,7 @@ internal class ImapSmtpEngine {
       "references" to references,
       "listUnsubscribe" to listUnsubscribe,
       "autoSubmitted" to autoSubmitted,
+      "senderCheckHeaders" to senderCheckHeaders(msg),
       "fromName" to from["name"],
       "fromEmail" to from["email"],
       "to" to toList,
@@ -583,13 +593,15 @@ internal class ImapSmtpEngine {
   }
 
   private class ExtractedContent {
+    var parts = 0
+    var textParts = 0
     val text = StringBuilder()
     val html = StringBuilder()
     val attachments = mutableListOf<Map<String, Any?>>()
   }
 
   private fun extractPart(part: Part, out: ExtractedContent, depth: Int) {
-    if (depth > 8) return
+    if (depth > 8 || ++out.parts > MAX_PARTS) return
     val disposition = try { part.disposition } catch (_: Throwable) { null }
     val fileName = try { part.fileName?.let { decodeHeader(it) } } catch (_: Throwable) { null }
 
@@ -606,6 +618,7 @@ internal class ImapSmtpEngine {
 
     // Each text part is read only up to the room left in its body budget (50,000 chars of text,
     // 150,000 of HTML), so a huge part is neither downloaded nor held in memory
+    if (part.isMimeType("text/*") && ++out.textParts > MAX_TEXT_PARTS) return
     when {
       part.isMimeType("text/plain") -> {
         val room = 50_000 - out.text.length - 1
@@ -621,7 +634,7 @@ internal class ImapSmtpEngine {
       }
       part.isMimeType("multipart/*") -> {
         val mp = try { part.content as? Multipart } catch (_: Throwable) { null } ?: return
-        for (i in 0 until mp.count) {
+        for (i in 0 until minOf(mp.count, MAX_PARTS)) {
           val bp: BodyPart = mp.getBodyPart(i)
           extractPart(bp, out, depth + 1)
         }
@@ -649,6 +662,44 @@ internal class ImapSmtpEngine {
     }
   }
 }
+
+// SMTP commands and headers go out one byte per character, so a letter outside ASCII could arrive as a
+// line break and start a command or header of its own
+// What the receiving server says about the sender, and where its own lines end. A server puts them on top of what
+// it was sent, so they are passed on in their order and judged by the shared rule (sender-verification.ts).
+internal fun senderCheckHeaders(msg: Message): String {
+  val lines = mutableListOf<String>()
+  val headers = msg.getMatchingHeaders(arrayOf("Authentication-Results", "Received"))
+  while (headers.hasMoreElements() && lines.size < 24) {
+    val header = headers.nextElement()
+    lines.add(
+      if (header.name.equals("Received", ignoreCase = true)) "Received: x"
+      // A longer one than any server writes is cut where the rule still sees that it is too long to read
+      else "Authentication-Results: " + header.value.replace(Regex("[\\r\\n]+"), " ").take(8200)
+    )
+  }
+  return lines.joinToString("\n")
+}
+
+private fun isPlainAscii(text: String, except: String): Boolean =
+  text.isNotEmpty() && text.all { it in '!'..'~' && it !in except }
+
+/** A recipient as it may be named to the server: one plain address in printable ASCII. */
+internal fun plainRecipient(raw: String): InternetAddress {
+  val address = raw.trim()
+  val local = address.substringBeforeLast("@", "")
+  val domain = address.substringAfterLast("@", "")
+  require(isPlainAscii(local, "<>()[],;:@\"\\") && Regex("[A-Za-z0-9.-]+").matches(domain)) {
+    "Not a single valid email address: ${address.take(80)}"
+  }
+  return InternetAddress(address)
+}
+
+/** The list of <id> values as it may be written into a header, or null when it is anything else. */
+internal fun plainMessageIds(raw: String?): String? =
+  raw?.trim()?.takeIf { list ->
+    list.split(Regex(" +")).all { it.startsWith("<") && it.endsWith(">") && isPlainAscii(it.drop(1).dropLast(1), "<>") }
+  }
 
 // A text part is read as a stream in its own charset (UTF-8 when it names none or an unknown one)
 // and reading stops at maxChars, so the download and the memory used stop there too, whatever size

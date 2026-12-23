@@ -5,6 +5,8 @@
 import type { GlassmailDB } from '../db/database'
 import type { ThreadSummary } from '../../shared/types'
 import { parseNaturalLanguageSearch } from '../ai/nl-search'
+import { folderNamesInside } from '../../../packages/shared/src/message-folder'
+import { isHiddenFromAgents, isThreadHiddenFromAgents, parseLabels, type FiledMessage } from '../db/agent-visibility'
 
 export const TOOLS = [
   {
@@ -97,15 +99,14 @@ export function matchesHiddenSenderPattern(email: string, pattern: string): bool
 }
 
 interface ParticipantHolder {
-  from?: { email?: string }
-  to?: { email?: string }[]
-  cc?: { email?: string }[]
-  bcc?: { email?: string }[]
+  accountId?: string
+  from?: { name?: string; email?: string }
+  to?: { name?: string; email?: string }[]
+  cc?: { name?: string; email?: string }[]
+  bcc?: { name?: string; email?: string }[]
 }
 
-interface SmallMessageRow {
-  folderRole?: string
-  folderName?: string
+interface SmallMessageRow extends FiledMessage {
   isRead: boolean
   isDraft: boolean
   isSent: boolean
@@ -157,29 +158,46 @@ export function handleToolCall(db: GlassmailDB, name: string, args: Record<strin
   const hiddenSenders = (settings.mcp.hiddenSenders || []).map((s) => s.trim().toLowerCase()).filter(Boolean)
   const isSenderHidden = (email?: string): boolean => {
     if (!email || hiddenSenders.length === 0) return false
+    // An Exchange name that has no email address could be anyone's
+    if (email.startsWith('/')) return true
     return hiddenSenders.some((pattern) => matchesHiddenSenderPattern(email, pattern))
   }
 
-  const isFolderHidden = (role?: string, folderName?: string): boolean => {
-    if (role && hiddenFolders.has(role.trim().toLowerCase())) return true
-    if (folderName && hiddenFolders.has(folderName.trim().toLowerCase())) return true
-    return false
-  }
+  // Folders inside a hidden one (a deleted folder is kept under Trash) are hidden with it. A message knows its
+  // folder by name only, so another folder of that name is hidden too.
+  const nestedInHidden = hiddenFolders.size > 0 ? folderNamesInside(db.listFolders(visibleIds), hiddenFolders) : new Set<string>()
+  const isNested = (m: FiledMessage): boolean =>
+    m.folderRole === 'custom' && nestedInHidden.has((m.folderName || '').trim().toLowerCase())
+  const isMessageHidden = (m: FiledMessage): boolean => isHiddenFromAgents(hiddenFolders, m) || isNested(m)
+  const isThreadHidden = (t: FiledMessage): boolean => isThreadHiddenFromAgents(hiddenFolders, t) || isNested(t)
 
+  const outlookIds = new Set(db.listAccounts().filter((a) => a.provider === 'outlook-local').map((a) => a.id))
   const hasHiddenParticipant = (messages: ParticipantHolder[]): boolean =>
     hiddenSenders.length > 0 &&
     messages.some((m) =>
-      [m.from, ...(m.to || []), ...(m.cc || []), ...(m.bcc || [])].some((p) => isSenderHidden(p?.email))
+      [m.from, ...(m.to || []), ...(m.cc || []), ...(m.bcc || [])].some(
+        // Classic Outlook stores a name without an address when Exchange does not give one: it could be anyone's
+        (p) => isSenderHidden(p?.email) || Boolean(p?.name && !p.email && m.accountId && outlookIds.has(m.accountId))
+      )
     )
+  // Judged on every stored copy: the Sent copy names people in Bcc that the delivered one does not
+  const involvesHiddenPerson = (threadId: string): boolean =>
+    hiddenSenders.length > 0 && hasHiddenParticipant(db.getThreadMetadata(threadId, { includeDuplicates: true })?.messages || [])
+
+  // Without meetings held with hidden people, and without times no calendar can show
+  const visibleEvents = (days: number) =>
+    db
+      .listCalendarEvents(Date.now(), Date.now() + days * 86400_000, visibleIds)
+      .filter((e) => !Number.isNaN(new Date(e.startAt).getTime()) && !Number.isNaN(new Date(e.endAt).getTime()))
+      .filter((e) => ![e.organizer, ...e.attendees].some((p) => isSenderHidden(p?.email)))
 
   // Listings are judged on the thread's stored messages, like read_thread: a thread is left out when a hidden
   // sender took part in any message (from/to/cc/bcc), and its subject, snippet and sender come from its newest visible message.
   const filterVisible = (items: ThreadSummary[]): ThreadSummary[] =>
     items.flatMap((t) => {
-      if (isFolderHidden(t.folderRole, t.folderName)) return []
+      if (isThreadHidden(t) || involvesHiddenPerson(t.id)) return []
       const messages = db.getThreadDetail(t.id)?.messages || []
-      if (hasHiddenParticipant(messages)) return []
-      const visibleMsgs = messages.filter((m) => !isFolderHidden(m.folderRole, m.folderName))
+      const visibleMsgs = messages.filter((m) => !isMessageHidden(m))
       const newest = visibleMsgs[visibleMsgs.length - 1]
       return newest
         ? [
@@ -200,7 +218,7 @@ export function handleToolCall(db: GlassmailDB, name: string, args: Record<strin
     return filterVisible(items).filter((t) => {
       if (hiddenFolders.size === 0) return true
       const messages = db.getThreadDetail(t.id)?.messages || []
-      const visibleNonDrafts = messages.filter((m) => !m.isDraft && !isFolderHidden(m.folderRole, m.folderName))
+      const visibleNonDrafts = messages.filter((m) => !m.isDraft && !isMessageHidden(m))
       return Boolean(visibleNonDrafts[visibleNonDrafts.length - 1]?.isSent)
     })
   }
@@ -269,7 +287,7 @@ export function handleToolCall(db: GlassmailDB, name: string, args: Record<strin
 
     const threadRows = rawDb
       .prepare(
-        `SELECT id, account_id, folder_role, folder_name, category, is_read, is_starred, snoozed_until, waiting_since
+        `SELECT id, account_id, folder_role, folder_name, labels_json, category, is_read, is_starred, snoozed_until, waiting_since
          FROM threads
          WHERE account_id IN (${ph})`
       )
@@ -337,7 +355,7 @@ export function handleToolCall(db: GlassmailDB, name: string, args: Record<strin
     if (hiddenFolders.size > 0) {
       const messageRows = rawDb
         .prepare(
-          `SELECT thread_id, folder_role, folder_name, is_read, is_draft, is_sent
+          `SELECT thread_id, folder_role, folder_name, labels_json, is_read, is_draft, is_sent
            FROM messages
            WHERE account_id IN (${ph})
            ORDER BY date ASC`
@@ -354,6 +372,7 @@ export function handleToolCall(db: GlassmailDB, name: string, args: Record<strin
         list.push({
           folderRole: r.folder_role ? String(r.folder_role) : undefined,
           folderName: r.folder_name ? String(r.folder_name) : undefined,
+          labels: parseLabels(r.labels_json),
           isRead: Boolean(r.is_read),
           isDraft: Boolean(r.is_draft),
           isSent: Boolean(r.is_sent)
@@ -380,10 +399,10 @@ export function handleToolCall(db: GlassmailDB, name: string, args: Record<strin
 
       const role = String(t.folder_role || '')
       const folderName = t.folder_name ? String(t.folder_name) : undefined
-      if (isFolderHidden(role, folderName)) continue
+      if (isThreadHidden({ folderRole: role, folderName, labels: parseLabels(t.labels_json) })) continue
 
       const msgs = hiddenFolders.size > 0 ? messagesByThread.get(tid) || [] : []
-      const visibleMsgs = hiddenFolders.size > 0 ? msgs.filter((m) => !isFolderHidden(m.folderRole, m.folderName)) : []
+      const visibleMsgs = hiddenFolders.size > 0 ? msgs.filter((m) => !isMessageHidden(m)) : []
       if (hiddenFolders.size > 0 && msgs.length > 0 && visibleMsgs.length === 0) continue
 
       const isRead =
@@ -537,7 +556,7 @@ export function handleToolCall(db: GlassmailDB, name: string, args: Record<strin
     }
     const accFilter = args.account_id ? [String(args.account_id)] : visibleIds
     const parsed = parseNaturalLanguageSearch(query)
-    const threads = filterVisible(db.searchThreads(parsed, accFilter, false, [...hiddenFolders])).slice(0, 30)
+    const threads = filterVisible(db.searchThreads(parsed, accFilter, false, [...hiddenFolders], isSenderHidden)).slice(0, 30)
     return {
       understood: parsed.pills,
       total: threads.length,
@@ -560,7 +579,7 @@ export function handleToolCall(db: GlassmailDB, name: string, args: Record<strin
       (t) => t.lastMessageAt >= since
     )
     const waiting = filterVisibleWaiting(db.listThreads({ accountIds: visibleIds, mailbox: 'waiting', limit: 20 }))
-    const events = db.listCalendarEvents(Date.now(), Date.now() + 7 * 86400_000, visibleIds)
+    const events = visibleEvents(7)
     const { counts } = computeVisibleCounts(false)
     return {
       periodDays: days,
@@ -589,10 +608,10 @@ export function handleToolCall(db: GlassmailDB, name: string, args: Record<strin
   if (name === 'read_thread') {
     const detail = db.getThreadDetail(String(args.thread_id || ''))
     if (!detail || !visibleIds.includes(detail.accountId)) return { error: 'Thread not found or hidden.' }
-    if (isFolderHidden(detail.folderRole, detail.folderName) || hasHiddenParticipant(detail.messages)) {
+    if (isThreadHidden(detail) || involvesHiddenPerson(detail.id)) {
       return { error: 'Thread not found or hidden.' }
     }
-    const visibleMessages = detail.messages.filter((m) => !isFolderHidden(m.folderRole, m.folderName))
+    const visibleMessages = detail.messages.filter((m) => !isMessageHidden(m))
     if (visibleMessages.length === 0) {
       return { error: 'Thread not found or hidden.' }
     }
@@ -629,7 +648,7 @@ export function handleToolCall(db: GlassmailDB, name: string, args: Record<strin
 
   if (name === 'upcoming_calendar') {
     const days = clampDays(args.days, 7)
-    const events = db.listCalendarEvents(Date.now(), Date.now() + days * 86400_000, visibleIds).slice(0, 100)
+    const events = visibleEvents(days).slice(0, 100)
     return {
       events: events.map((e) => ({
         title: wrapUntrusted(e.title),

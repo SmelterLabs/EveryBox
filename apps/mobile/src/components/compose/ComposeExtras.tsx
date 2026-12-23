@@ -21,7 +21,13 @@ import { SheetModal } from '../calendar/SheetModal'
 import { WhenPicker, rangeFromWhen, whenFromRange, type WhenValue } from '../calendar/WhenPicker'
 
 /** The people matching what is being typed in one recipient field. */
-export function useRecipientSuggestions(fieldText: string, active: boolean, ownEmail: string): ContactSuggestion[] {
+export function useRecipientSuggestions(
+  fieldText: string,
+  active: boolean,
+  sendingAccount: { id: string; email: string } | undefined
+): ContactSuggestion[] {
+  const ownEmail = sendingAccount?.email ?? ''
+  const accountId = sendingAccount?.id ?? ''
   const [suggestions, setSuggestions] = useState<ContactSuggestion[]>([])
   const token = active ? activeRecipientToken(fieldText) : ''
   useEffect(() => {
@@ -33,7 +39,7 @@ export function useRecipientSuggestions(fieldText: string, active: boolean, ownE
     const exclude = [...enteredRecipients(fieldText.slice(0, fieldText.length - token.length)), ownEmail]
     // A short wait, so each keystroke does not start a search of its own
     const timer = setTimeout(() => {
-      void suggestContacts(token, exclude, (more) => {
+      void suggestContacts(accountId, token, exclude, (more) => {
         if (live) setSuggestions(more)
       }).then((list) => {
         if (live) setSuggestions(list)
@@ -45,7 +51,7 @@ export function useRecipientSuggestions(fieldText: string, active: boolean, ownE
     }
     // The text before the token only changes together with the token
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [token, ownEmail])
+  }, [token, ownEmail, accountId])
   return suggestions
 }
 

@@ -1,5 +1,7 @@
 import { regionLocale } from '../../../../shared/region'
 import type { Account, CalendarEvent } from '../../../../shared/types'
+import { normalizeAnchorHttpHref } from '../../utils/linkify'
+import { parseHtml } from '../../utils/parseHtml'
 
 export type RsvpResponse = 'accepted' | 'tentative' | 'declined'
 
@@ -225,16 +227,15 @@ const MEETING_URL_REGEX =
 const MAX_URL_CHARS = 4096
 
 // A backward walk: an end-anchored pattern would rescan a long punctuation run from every position
-function cleanTrailingPunctuation(url: string): string {
+export function cleanTrailingPunctuation(url: string): string {
   let end = url.length
   while (end > 0 && '.,;:!?)]'.includes(url[end - 1])) end -= 1
   return url.slice(0, end)
 }
 
 export function extractMeetingUrl(ev: RichCalendarEvent): string | undefined {
-  if (ev.meetingUrl && /^https?:\/\//i.test(ev.meetingUrl.trim())) {
-    return ev.meetingUrl.trim()
-  }
+  const own = ev.meetingUrl && normalizeAnchorHttpHref(ev.meetingUrl)
+  if (own) return own
   const sources = [ev.location, ev.descriptionHtml, ev.description]
   for (const src of sources) {
     if (!src) continue
@@ -334,11 +335,10 @@ export function parseRichDescription(raw: string): RichTextLine[] {
       })
   }
 
-  const parser = new DOMParser()
-  const doc = parser.parseFromString(raw, 'text/html')
+  const doc = parseHtml(raw)
 
   // Remove style/script/head elements
-  doc.querySelectorAll('script, style, head, meta, link').forEach((el) => el.remove())
+  doc.querySelectorAll('script, style, noembed, head, meta, link').forEach((el) => el.remove())
 
   const lines: RichTextLine[] = []
   let current: RichTextLine = { isBullet: false, segments: [] }
@@ -479,6 +479,38 @@ export function normalizeEventTitleForMerge(title: string): string {
     .toLowerCase()
 }
 
+// The Outlook import is stored as local, but it is a calendar of its own beside the local one
+function calendarServiceOf(ev: Pick<RichCalendarEvent, 'calendarId' | 'source'>): string {
+  return ev.calendarId.startsWith('outlook:') ? 'outlook' : ev.source
+}
+
+/** The id every calendar gives one meeting (its iCalendar UID), read from the form each service keeps it in. */
+function meetingUidOf(ev: RichCalendarEvent): string {
+  let uid = ev.remoteId
+  if (ev.source === 'google') {
+    // One date of a series has its start behind the id. A meeting from elsewhere has its UID in base32hex.
+    const id = uid.replace(/_\d{8}(?:T\d{6}Z)?$/, '')
+    uid = `${id}@google.com`
+    if (id.startsWith('_')) {
+      const bits = Array.from(id.slice(1), (c) => parseInt(c, 32).toString(2).padStart(5, '0')).join('')
+      uid = (bits.match(/[01]{8}/g) ?? []).map((byte) => String.fromCharCode(parseInt(byte, 2))).join('')
+    }
+  } else if (calendarServiceOf(ev) === 'outlook' && /^[0-9a-f]{80,}$/i.test(uid)) {
+    // Outlook wraps the UID of a meeting from elsewhere ("vCal-Uid"), and writes the date of a series into its own
+    uid = /^7643616c2d556964/i.test(uid.slice(80))
+      ? (uid.slice(104).match(/../g) ?? []).map((byte) => String.fromCharCode(parseInt(byte, 16))).join('').replace(/\0.*$/s, '')
+      : `${uid.slice(0, 32)}00000000${uid.slice(40)}`
+  }
+  return uid.toLowerCase()
+}
+
+/**
+ * Shows the copies of one meeting in several calendars as one event. A title and a time are easy to
+ * know, so they are not enough: the same person must organize both, and two copies from one calendar
+ * service must have the same id. Copies from two services with the same meeting id are also one when one
+ * has no address for the organizer, or another address of the same domain. Otherwise a stranger's
+ * invitation could take the place of a real meeting, or put its link and guests there.
+ */
 export function mergeDuplicateEvents(
   list: RichCalendarEvent[],
   accountPriority: Map<string, number>
@@ -504,9 +536,31 @@ export function mergeDuplicateEvents(
     return winnerTitle
   }
 
+  const ownAddresses = new Set(list.map((e) => e.accountEmail.trim().toLowerCase()))
+  // '' is an event the person keeps for themselves
+  const organizerOf = (e: RichCalendarEvent): string => {
+    const info = getOrganizerInfo(e)
+    const email = info?.email?.trim().toLowerCase()
+    if (!email) return info?.name || ''
+    return ownAddresses.has(email) || email === e.calendarId.toLowerCase() ? '' : email
+  }
+  const isSameMeeting = (a: RichCalendarEvent, b: RichCalendarEvent): boolean => {
+    const [organizer, other] = [organizerOf(a), organizerOf(b)]
+    const twoServices = calendarServiceOf(a) !== calendarServiceOf(b)
+    if (organizer === other) return !organizer || twoServices || a.remoteId === b.remoteId
+    const domainOf = (address: string): string => address.split('@')[1] ?? ''
+    const canBeSamePerson = !domainOf(organizer) || !domainOf(other) || domainOf(organizer) === domainOf(other)
+    return twoServices && canBeSamePerson && meetingUidOf(a) === meetingUidOf(b)
+  }
+
   const mergeFields = (winner: RichCalendarEvent, loser: RichCalendarEvent): RichCalendarEvent => ({
     ...winner,
     title: pickCleanerTitle(winner.title, loser.title),
+    // Whoever publishes a subscribed feed writes what they like in it, so it adds nothing
+    ...(loser.source === 'ics' ? {} : fillIn(winner, loser))
+  })
+
+  const fillIn = (winner: RichCalendarEvent, loser: RichCalendarEvent): Partial<RichCalendarEvent> => ({
     meetingUrl: winner.meetingUrl || loser.meetingUrl,
     description: winner.description || loser.description,
     descriptionHtml: winner.descriptionHtml || loser.descriptionHtml,
@@ -531,7 +585,8 @@ export function mergeDuplicateEvents(
     const existing = candidates?.find(
       (entry) =>
         Math.abs(entry.primary.startAt - ev.startAt) <= MERGE_TIME_SKEW_MS &&
-        Math.abs(entry.primary.endAt - ev.endAt) <= MERGE_TIME_SKEW_MS
+        Math.abs(entry.primary.endAt - ev.endAt) <= MERGE_TIME_SKEW_MS &&
+        isSameMeeting(entry.primary, ev)
     )
 
     const occ: EventOccurrence = {
@@ -555,8 +610,14 @@ export function mergeDuplicateEvents(
     } else {
       const curRank = rankOf(existing.primary.accountId)
       const newRank = rankOf(ev.accountId)
+      const curFeed = existing.primary.source === 'ics'
+      const newFeed = ev.source === 'ics'
 
-      if (newRank < curRank || (newRank === curRank && richness(ev) > richness(existing.primary))) {
+      if (
+        curFeed !== newFeed
+          ? curFeed
+          : newRank < curRank || (newRank === curRank && richness(ev) > richness(existing.primary))
+      ) {
         existing.primary = mergeFields(ev, existing.primary)
       } else {
         existing.primary = mergeFields(existing.primary, ev)

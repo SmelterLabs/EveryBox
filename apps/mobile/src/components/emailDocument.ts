@@ -1,4 +1,4 @@
-import { decodeHtmlEntities, type EveryBoxThemeTokens } from '@everybox/shared'
+import { decodeHtmlEntities, isNestedTooDeep, type EveryBoxThemeTokens } from '@everybox/shared'
 
 // Formatting elements an email body may keep. Any other tag is dropped and its text kept.
 const KEPT_TAGS = new Set([
@@ -18,6 +18,8 @@ const KEPT_ATTRIBUTES = new Set([
 ])
 // Match desktop's raster-only data:image allowlist so data:image/svg+xml is never rendered.
 const SAFE_DATA_IMAGE_URI_RE = /^data:image\/(?:png|jpe?g|gif|webp|bmp|avif);base64,/i
+// The values of `position` that cannot lay an element over the rest of the message or the app
+const SAFE_CSS_POSITION = 'static|relative|sticky|inherit|initial|unset|revert'
 const SAFE_CSS_URL = String.raw`(?:https:|cid:|data:image\/(?:png|jpe?g|gif|webp|bmp|avif);base64,)`
 
 function normalizeImageUrl(rawValue: string): string {
@@ -91,6 +93,8 @@ function decodeCssEscapes(css: string): string {
   })
 }
 
+// Every pattern here must take linear time however the CSS is written: none may scan ahead for a closing
+// bracket, or allow for white space in two places next to each other.
 function sanitizeEmailCss(
   css: string,
   allowRemoteImages: boolean
@@ -102,25 +106,33 @@ function sanitizeEmailCss(
     // Strip CSS comments so `position/**/:/**/fixed` cannot split tokens
     .replace(/\/\*[\s\S]*?(?:\*\/|$)/g, ' ')
     // Remove @import rules that can fetch remote stylesheets
-    .replace(/@import\b[^;]*(?:;|$)/gi, '')
-    // Block CSS overlay positioning that can spoof app chrome or hijack clicks
-    .replace(/\bposition\s*:\s*(?:fixed|absolute)\b/gi, 'position: static')
+    // (a space stays, so the text on both sides cannot join into a word the filters look for)
+    .replace(/@import\b[^;]*(?:;|$)/gi, ' ')
+    // Block CSS overlay positioning that can spoof app chrome or hijack clicks, also when the value
+    // comes from a variable or function this filter cannot read. The value ends at a bracket or quote too:
+    // in a feature query or a selector, what follows is the rest of the style sheet
+    .replace(
+      new RegExp(String.raw`(^|[^\w-])position\s*:(?!\s*(?:${SAFE_CSS_POSITION})\s*(?:[!;})]|$))[^;}){"']*`, 'gi'),
+      '$1position: static'
+    )
     // Neutralize legacy expression/binding and unsafe CSS functions
     .replace(/(?:-webkit-)?image-set\s*\(|(?:-webkit-)?cross-fade\s*\(|\bsrc\s*\(/gi, 'blocked(')
     .replace(/expression\s*\(/gi, 'blocked(')
     .replace(/behavior\s*:/gi, 'blocked:')
     .replace(/-moz-binding\s*:/gi, 'blocked:')
+    .replace(/url\s*\(\s*(['"]?)\s*/gi, 'url($1')
     // Upgrade protocol-relative CSS image URLs (`url(//cdn.example/x.png)`) to https
-    .replace(/url\s*\(\s*(['"]?)\s*\/\/([^)'"]+)\1\s*\)/gi, (_m, q: string, rest: string) => `url(${q}https://${rest}${q})`)
+    .replace(/url\((['"]?)\/\//gi, 'url($1https://')
     // Neutralize CSS url(...) pointing to data:image/svg+xml or any non-allowlisted scheme
-    .replace(new RegExp(String.raw`url\s*\((?!\s*['"]?\s*${SAFE_CSS_URL})[^)]*\)`, 'gi'), 'url(blocked:)')
+    .replace(new RegExp(String.raw`url\((['"]?)(?!['"]?${SAFE_CSS_URL})`, 'gi'), 'url($1blocked:')
   if (!allowRemoteImages) {
-    out = out.replace(/url\s*\(\s*['"]?\s*https:[^)]*\)/gi, () => {
+    out = out.replace(/url\((['"]?)https:/gi, (_match, quote: string) => {
       hadBlockedImages = true
-      return 'url(blocked:)'
+      return `url(${quote}blocked:`
     })
   }
-  return { css: out, hadBlockedImages }
+  // Read by the WebView, styles nested this deep end the page or stall it for minutes
+  return { css: isNestedTooDeep(out) ? '' : out, hadBlockedImages }
 }
 
 /**
@@ -145,7 +157,9 @@ export function buildEmailDocument(
   const { allowRemoteImages, nonce, theme, forceLightCanvas = false } = options
   const useLightCanvas = forceLightCanvas || !theme.isDark
   const useDarkNormalization = theme.isDark && !forceLightCanvas
-  const lower = rawHtml.toLowerCase()
+  // Only ASCII letters matter to HTML, and full lower-casing can change the length ("İ" becomes two
+  // characters), which would shift every position taken from this copy
+  const lower = rawHtml.replace(/[A-Z]+/g, (letters) => letters.toLowerCase())
   let body = ''
   let hadBlockedImages = false
   let i = 0
@@ -241,7 +255,8 @@ export function buildEmailDocument(
       if (attribute === 'style') {
         const sanitized = sanitizeEmailCss(decodeHtmlEntities(value), allowRemoteImages)
         if (sanitized.hadBlockedImages) hadBlockedImages = true
-        kept += ` style="${sanitized.css.replace(/"/g, '&quot;')}"`
+        // Written back escaped, so the WebView reads exactly the text that was checked
+        kept += ` style="${sanitized.css.replace(/&/g, '&amp;').replace(/"/g, '&quot;')}"`
         continue
       }
       if (attribute === 'srcset') {
@@ -452,6 +467,24 @@ export function buildEmailDocument(
     padding-left: 10px;
     border-left: 2px solid ${quoteBorder};
     color: ${quoteText};
+  }
+  /* A quote of earlier mail is held in its own box, so nothing in it can cover the newer text above it.
+     In the first layer, these win over any !important rule in the email's own styles. */
+  @layer quote {
+    blockquote {
+      display: block !important;
+      position: relative !important;
+      inset: auto !important;
+      z-index: 0 !important;
+      isolation: isolate !important;
+      overflow-x: auto !important;
+      overflow-y: hidden !important;
+      margin: 8px 0 !important;
+      transform: none !important;
+      translate: none !important;
+      rotate: none !important;
+      scale: none !important;
+    }
   }
 </style>
 </head>

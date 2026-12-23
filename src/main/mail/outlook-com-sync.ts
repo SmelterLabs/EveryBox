@@ -27,7 +27,8 @@ import {
   extractSignInCode,
   stripTrackingPixels
 } from './classifier'
-import { prepareOutgoingBodies } from './rfc822-builder'
+import { MaybeSentError, prepareOutgoingBodies } from './rfc822-builder'
+import { judgeSender, learnAuthServerOverTime } from '../../../packages/shared/src/sender-verification'
 
 // Classic Outlook exposes a single-threaded STA COM server; serialize all PowerShell COM
 // invocations per process so concurrent polls, calendar imports, sends, and mutations never contend.
@@ -88,13 +89,20 @@ function execPowerShell(
   })
 }
 
-async function runPowerShellJson<T>(script: string, timeoutMs = 90_000): Promise<T> {
+// `data` reaches the script as the lines of $data, through a file that lives as long as the script does. Windows can
+// keep the text of a script in a log that other people on the computer read, so no message is ever part of it.
+async function runPowerShellJson<T>(script: string, timeoutMs = 90_000, data?: string[]): Promise<T> {
   return enqueueOutlookCom(async () => {
     // Write to a temporary .ps1 file (UTF-8 with BOM) so large scripts never hit
     // Windows' 32 KB command-line limit (ENAMETOOLONG) on -EncodedCommand.
     const scriptPath = join(tmpdir(), `everybox-outlook-${randomUUID()}.ps1`)
-    writeFileSync(scriptPath, `\uFEFF${script}`, 'utf8')
+    const dataPath = `${scriptPath}.txt`
+    const readData = data
+      ? `$data = @([System.IO.File]::ReadAllLines([System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${toB64(dataPath)}'))))\r\n`
+      : ''
     try {
+      if (data) writeFileSync(dataPath, data.map(toB64).join('\r\n'), 'utf8')
+      writeFileSync(scriptPath, `\uFEFF${readData}${script}`, 'utf8')
       const { stdout } = await execPowerShell(
         ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', scriptPath],
         timeoutMs,
@@ -106,10 +114,12 @@ async function runPowerShellJson<T>(script: string, timeoutMs = 90_000): Promise
       }
       return JSON.parse(trimmed) as T
     } finally {
-      try {
-        unlinkSync(scriptPath)
-      } catch {
-        // Ignore temp cleanup failure
+      for (const path of data ? [scriptPath, dataPath] : [scriptPath]) {
+        try {
+          unlinkSync(path)
+        } catch {
+          // Ignore temp cleanup failure
+        }
       }
     }
   })
@@ -119,8 +129,9 @@ async function runPowerShellJson<T>(script: string, timeoutMs = 90_000): Promise
  * Runs a script that writes one compressed JSON document per line (`Write-JsonLine`) and returns the
  * documents. Lines are parsed as they arrive, so no whole-output buffer limit exists for a large
  * mailbox or calendar to overflow; one item's size is bounded by the script (`PS_JSON_LINE_HELPERS`).
+ * With `onTimeout`, a script that runs out of time gives the documents it wrote until then.
  */
-export async function runPowerShellJsonLines(script: string, timeoutMs: number): Promise<unknown[]> {
+export async function runPowerShellJsonLines(script: string, timeoutMs: number, onTimeout?: (error: Error) => void): Promise<unknown[]> {
   return enqueueOutlookCom(async () => {
     const scriptPath = join(tmpdir(), `everybox-outlook-${randomUUID()}.ps1`)
     writeFileSync(scriptPath, `\uFEFF${script}`, 'utf8')
@@ -157,11 +168,22 @@ export async function runPowerShellJsonLines(script: string, timeoutMs: number):
       for await (const raw of createInterface({ input: child.stdout!, crlfDelay: Infinity })) {
         // trim() also drops a byte-order mark; anything that is not a JSON document is stray host output
         const line = raw.trim()
-        if (line.startsWith('{') || line.startsWith('[')) records.push(JSON.parse(line))
+        if (!line.startsWith('{') && !line.startsWith('[')) continue
+        try {
+          records.push(JSON.parse(line))
+        } catch (err) {
+          // The last line of a script that was stopped can be cut off
+          if (!timedOut) throw err
+        }
       }
       const code = await exited
       if (startError) throw startError
-      if (timedOut) throw new Error(`Classic Outlook did not finish within ${Math.round(timeoutMs / 1000)} seconds.`)
+      if (timedOut) {
+        const error = new Error(`Classic Outlook did not finish within ${Math.round(timeoutMs / 1000)} seconds.`)
+        if (!onTimeout) throw error
+        onTimeout(error)
+        return records
+      }
       if (code !== 0) {
         const detail = stderrText.trim()
         throw new Error(
@@ -275,14 +297,18 @@ function Normalize-ContentId($raw) {
   return $s.Trim().Trim('<', '>').Trim().ToLowerInvariant()
 }
 
-function Test-InlineCidInHtml($cid, $bodyHtml) {
-  $norm = Normalize-ContentId $cid
-  if (-not $norm -or -not $bodyHtml) { return $false }
-  $cidMatches = [regex]::Matches($bodyHtml, 'cid:<?([^"''\s)<>]+)>?', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
-  foreach ($m in $cidMatches) {
-    if ((Normalize-ContentId $m.Groups[1].Value) -eq $norm) { return $true }
+# The Content-IDs a message's HTML names. Read once per message and only so many of them: a sender can repeat
+# them hundreds of thousands of times and add an attachment for each.
+function Get-InlineCids($bodyHtml) {
+  $cids = New-Object 'System.Collections.Generic.HashSet[string]'
+  if ($bodyHtml) {
+    $m = [regex]::Match($bodyHtml, 'cid:<?([^"''\\s)<>]+)>?', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+    for ($n = 0; $m.Success -and $n -lt 2000; $n++) {
+      $null = $cids.Add((Normalize-ContentId $m.Groups[1].Value))
+      $m = $m.NextMatch()
+    }
   }
-  return $false
+  return , $cids
 }
 
 function Find-TargetStore($ns, $targetEmail, $targetStoreName) {
@@ -307,6 +333,50 @@ function Find-TargetStore($ns, $targetEmail, $targetStoreName) {
   return $null
 }
 
+function Get-MapiText($item, $tag) {
+  try { return [string]$item.PropertyAccessor.GetProperty("http://schemas.microsoft.com/mapi/proptag/$tag") } catch { return '' }
+}
+
+# The email address of an address book entry: a person, or a distribution list
+function Resolve-AddressEntry($entry) {
+  try {
+    $ex = $entry.GetExchangeUser()
+    if ($null -ne $ex -and $ex.PrimarySmtpAddress) { return [string]$ex.PrimarySmtpAddress }
+  } catch {}
+  try {
+    $dl = $entry.GetExchangeDistributionList()
+    if ($null -ne $dl -and $dl.PrimarySmtpAddress) { return [string]$dl.PrimarySmtpAddress }
+  } catch {}
+  return (Get-MapiText $entry '0x39FE001E')
+}
+
+# Who a message is from: its From line, which mail servers check, and not the Sender line beside it, which a sender
+# can fill in with any name and address. Outlook keeps From as the "sent representing" properties and gives Sender
+# as SenderName and SenderEmailAddress; for most mail both are the same.
+function Resolve-From($item) {
+  $name = Get-MapiText $item '0x0042001F'
+  $email = Get-MapiText $item '0x5D02001F'
+  if (-not $email) {
+    $raw = Get-MapiText $item '0x0065001F'
+    $sender = ''
+    try { $sender = [string]$item.SenderEmailAddress } catch {}
+    if ($raw -and -not $raw.StartsWith('/')) {
+      $email = $raw
+    } elseif ($raw -and $raw -ne $sender) {
+      # Sent for someone else inside the organisation
+      try {
+        $rcpt = $item.Session.CreateRecipient($raw)
+        if ($rcpt.Resolve()) { $email = Resolve-AddressEntry $rcpt.AddressEntry }
+      } catch {}
+    }
+  }
+  if (-not $email) {
+    $email = Resolve-SenderEmail $item
+    try { $name = [string]$item.SenderName } catch {}
+  }
+  return @{ name = $name; email = $email }
+}
+
 function Resolve-SenderEmail($item) {
   try {
     $t = [string]$item.SenderEmailType
@@ -319,6 +389,8 @@ function Resolve-SenderEmail($item) {
         $smtp = [string]$item.PropertyAccessor.GetProperty('http://schemas.microsoft.com/mapi/proptag/0x5D01001F')
         if ($smtp) { return $smtp }
       } catch {}
+      # What is left is a directory path, which is no address
+      return ''
     }
     return [string]$item.SenderEmailAddress
   } catch {
@@ -329,28 +401,26 @@ function Resolve-SenderEmail($item) {
 function Resolve-Recipients($item) {
   $toList = New-Object System.Collections.ArrayList
   $ccList = New-Object System.Collections.ArrayList
+  $bccList = New-Object System.Collections.ArrayList
   try {
+    $n = 0
     foreach ($rec in $item.Recipients) {
+      # Each one takes several calls into Outlook, and a sender can list thousands
+      if ($n -ge 500) { break }
+      $n++
       $addr = ''
-      try {
-        $addr = [string]$rec.PropertyAccessor.GetProperty('http://schemas.microsoft.com/mapi/proptag/0x39FE001E')
-      } catch {}
-      if (-not $addr) {
-        try {
-          $ex = $rec.AddressEntry.GetExchangeUser()
-          if ($null -ne $ex -and $ex.PrimarySmtpAddress) { $addr = [string]$ex.PrimarySmtpAddress }
-        } catch {}
+      try { $addr = [string]$rec.Address } catch {}
+      if (-not $addr.Contains('@') -or $addr.StartsWith('/')) {
+        $addr = Get-MapiText $rec '0x39FE001E'
+        if (-not $addr) { $addr = Resolve-AddressEntry $rec.AddressEntry }
       }
-      if (-not $addr) {
-        try { $addr = [string]$rec.Address } catch {}
-      }
-      if ($addr -and $addr.StartsWith('/')) { $addr = '' }
       $obj = [PSCustomObject]@{ name = (Limit-JsonBytes $rec.Name 2048); email = (Limit-JsonBytes $addr 1024) }
       if ($rec.Type -eq 1) { $null = $toList.Add($obj) }
       elseif ($rec.Type -eq 2) { $null = $ccList.Add($obj) }
+      elseif ($rec.Type -eq 3) { $null = $bccList.Add($obj) }
     }
   } catch {}
-  return @{ to = @($toList); cc = @($ccList) }
+  return @{ to = @($toList); cc = @($ccList); bcc = @($bccList) }
 }
 `
 
@@ -488,6 +558,7 @@ interface RawComMessage {
   fromEmail?: string
   to?: EmailAddress[]
   cc?: EmailAddress[]
+  bcc?: EmailAddress[]
   subject?: string
   bodyText?: string
   bodyHtml?: string
@@ -501,15 +572,23 @@ interface RawComMessage {
   meetingInvite?: RawComMeetingInvite | null
   isOther: boolean
   cached?: boolean
+  /** The Received (name only) and Authentication-Results lines at the top of the headers; absent when not read */
+  checkHeaders?: string
+  /** False when Outlook has no transport headers for the message */
+  hasHeaders?: boolean
+  /** SenderEmailType: EX for a sender inside the Exchange organization */
+  senderType?: string
 }
 
 const lastFolderWalkByAccount = new Map<string, number>()
+// Stored mail whose headers were read in this run of the app, with the server it was to be judged by
+const senderChecksRead = new Set<string>()
 
 export async function syncOutlookComAccount(
   account: Account,
   db: GlassmailDB,
   singleFolder?: Folder
-): Promise<{ synced: number }> {
+): Promise<{ synced: number; /** Time ran out before everything was read; the next sync reads on */ cutShort?: boolean }> {
   if (process.platform !== 'win32') return { synced: 0 }
 
   const knownRemoteIds = db.getKnownRemoteIds(account.id)
@@ -517,7 +596,10 @@ export async function syncOutlookComAccount(
   for (const rid of missingAttRemoteIds) {
     knownRemoteIds.delete(rid)
   }
-  const isIncremental = !singleFolder && Boolean(account.lastSyncAt) && knownRemoteIds.size > 0
+  // The first read of an account goes further back; one that ran out of time is taken up again, not counted as done
+  const firstReadKey = `outlook_first_read:${account.id}`
+  const isIncremental =
+    !singleFolder && Boolean(account.lastSyncAt) && knownRemoteIds.size > 0 && db.getRawKv(firstReadKey) !== 'cut short'
   const lastWalk = lastFolderWalkByAccount.get(account.id) || 0
   const shouldWalkCustomFolders = !singleFolder && (!isIncremental || Date.now() - lastWalk > 10 * 60_000)
 
@@ -525,8 +607,22 @@ export async function syncOutlookComAccount(
   const sentLimit = isIncremental ? 25 : 160
   const otherLimit = isIncremental ? 15 : 30
 
+  // Stored mail is not read again, except its headers, once, where nothing says yet whether a server vouched for
+  // the sender: to learn that server, and to judge the message when it is known
+  const authSampleKey = `outlook_auth_servers:${account.id}`
+  const knownAuthServer = learnAuthServerOverTime(db.getRawKv(authSampleKey), []).server
+  const readKey = (remoteId: string, server: string | undefined): string => JSON.stringify([account.id, server ?? null, remoteId])
+  const unjudged = new Map(
+    singleFolder
+      ? []
+      : db
+          .listMailWithoutSenderVerdict(account.id, 5000)
+          .filter((m) => !senderChecksRead.has(readKey(m.remoteId, knownAuthServer)))
+          .map((m) => [m.remoteId, m])
+  )
+
   const knownFile = join(tmpdir(), `everybox-known-${randomUUID()}.txt`)
-  writeFileSync(knownFile, Array.from(knownRemoteIds).join('\n'), 'utf8')
+  writeFileSync(knownFile, Array.from(knownRemoteIds, (id) => (unjudged.has(id) ? `?${id}` : id)).join('\n'), 'utf8')
 
   const targetEmailB64 = toB64(account.email)
   const targetStoreB64 = toB64(account.imapHost || account.email)
@@ -542,12 +638,44 @@ $knownPath   = From-B64 '${knownFileB64}'
 $walkCustom  = ${shouldWalkCustomFolders ? '$true' : '$false'}
 $skipOther   = ${account.outlookFocusedMode === 'focused-only' ? '$true' : '$false'}
 
+# Marked with a question mark: stored, but the headers that say who sent it are still wanted
 $knownSet = @{}
+$unjudgedSet = @{}
 if ($knownPath -and (Test-Path -LiteralPath $knownPath)) {
   foreach ($line in [System.IO.File]::ReadLines($knownPath)) {
+    if ($line.StartsWith('?')) { $line = $line.Substring(1); $unjudgedSet[$line] = $true }
     if ($line) { $knownSet[$line] = $true }
   }
 }
+
+# What the receiving server says about the sender. It adds its lines on top of what it was sent, and the first
+# Received line shows where they end, so the top is passed on as it stands and judged by the caller.
+function Read-SenderCheck($item) {
+  $check = @{ headers = ''; hasHeaders = $false; type = '' }
+  try { $check.type = [string]$item.SenderEmailType } catch {}
+  try {
+    $all = [string]$item.PropertyAccessor.GetProperty('http://schemas.microsoft.com/mapi/proptag/0x007D001F')
+    $check.hasHeaders = [bool]$all.Trim()
+    $lines = New-Object System.Collections.ArrayList
+    $m = [regex]::Match($all, '(?im)^(Received|Authentication-Results):((?:[^\\r\\n]+|\\r?\\n[ \\t])*)')
+    for ($n = 0; $m.Success -and $n -lt 24; $n++) {
+      if ($m.Groups[1].Value -eq 'Received') { $null = $lines.Add('Received: x') }
+      else {
+        # A longer one than any server writes is cut where the caller still sees that it is too long to read
+        $value = $m.Groups[2].Value -replace '\\s+', ' '
+        $null = $lines.Add('Authentication-Results:' + $value.Substring(0, [Math]::Min($value.Length, 8200)))
+      }
+      $m = $m.NextMatch()
+    }
+    $check.headers = $lines -join "\`n"
+  } catch {}
+  return $check
+}
+
+# Reading stops here, well before the script is stopped; what is left is read by the next sync
+$clock = [System.Diagnostics.Stopwatch]::StartNew()
+$readSeconds = 80
+$script:cutShort = $false
 
 function Read-FolderMessages($folder, $role, $folderLabel, $limit) {
   try {
@@ -563,6 +691,7 @@ function Read-FolderMessages($folder, $role, $folderLabel, $limit) {
     foreach ($item in $items) {
       # Hidden "Other" mail is looked past (up to 1000 of it) so it cannot crowd Focused mail out of the window
       if ($taken -ge $limit -or $hiddenOther -ge 1000) { break }
+      if ($clock.Elapsed.TotalSeconds -gt $readSeconds) { $script:cutShort = $true; break }
       try {
         # 43 = olMail; 53 = olMeetingRequest; 54 = olMeetingCancellation; 55-57 = olMeetingResponse*
         $cls = [int]$item.Class
@@ -613,6 +742,7 @@ function Read-FolderMessages($folder, $role, $folderLabel, $limit) {
 
         # Fast path: skip expensive HTMLBody/Body/Recipients/Header COM reads for emails already cached in SQLite
         if ($knownSet.ContainsKey($entryId)) {
+          $check = if ($unjudgedSet.ContainsKey($entryId)) { Read-SenderCheck $item } else { @{} }
           Write-JsonLine @{ message = [PSCustomObject]@{
             entryId    = $entryId
             folderRole = $role
@@ -623,6 +753,9 @@ function Read-FolderMessages($folder, $role, $folderLabel, $limit) {
             isDraft    = ($role -eq 'drafts')
             isOther    = $isOther
             cached     = $true
+            checkHeaders = $check.headers
+            hasHeaders = $check.hasHeaders
+            senderType = $check.type
           } }
           continue
         }
@@ -638,14 +771,16 @@ function Read-FolderMessages($folder, $role, $folderLabel, $limit) {
         try { $convId = [string]$item.ConversationID } catch {}
         if (-not $convId) { $convId = $entryId }
 
+        $check = Read-SenderCheck $item
+
         $msgIdHdr = ''
         try {
           $msgIdHdr = [string]$item.PropertyAccessor.GetProperty('http://schemas.microsoft.com/mapi/proptag/0x1035001E')
         } catch {}
 
-        $fromEmail = Resolve-SenderEmail $item
-        $fromName = ''
-        try { $fromName = Limit-JsonBytes $item.SenderName 2048 } catch {}
+        $from = Resolve-From $item
+        $fromEmail = Limit-JsonBytes $from.email 1024
+        $fromName = Limit-JsonBytes $from.name 2048
         if (-not $fromEmail -and $role -eq 'sent') { $fromEmail = $targetEmail }
         $recips = Resolve-Recipients $item
 
@@ -660,10 +795,12 @@ function Read-FolderMessages($folder, $role, $folderLabel, $limit) {
         $bodyHtml = Limit-JsonBytes $bodyHtml 3145728
 
         $hasAtt = $false
-        $attList = @()
+        $attList = New-Object System.Collections.ArrayList
         try {
-          $attCount = [int]$item.Attachments.Count
+          # Like recipients: no ordinary message has more files than this
+          $attCount = [Math]::Min([int]$item.Attachments.Count, 250)
           if ($attCount -gt 0) {
+            $inlineCids = Get-InlineCids $bodyHtml
             for ($ai = 1; $ai -le $attCount; $ai++) {
               try {
                 $a = $item.Attachments.Item($ai)
@@ -678,11 +815,11 @@ function Read-FolderMessages($folder, $role, $folderLabel, $limit) {
                 try { $isHidden = [bool]$a.PropertyAccessor.GetProperty('http://schemas.microsoft.com/mapi/proptag/0x7FFE000B') } catch {}
                 $isImgExt = $fn -match '\.(png|jpe?g|gif|bmp|webp|avif|svg|ico)$'
                 $normCid = Normalize-ContentId $cid
-                $isInlineCid = [bool]($normCid -and $bodyHtml -and (Test-InlineCidInHtml $normCid $bodyHtml))
+                $isInlineCid = [bool]($normCid -and $inlineCids.Contains($normCid))
                 if (-not $isInlineCid -and $isHidden -and $isImgExt) { continue }
                 $sz = 0
                 try { $sz = [int]$a.Size } catch {}
-                $attList += [PSCustomObject]@{ filename = (Limit-JsonBytes $fn 1024); size = $sz; index = $ai; contentId = (Limit-JsonBytes $normCid 1024); isInline = $isInlineCid }
+                $null = $attList.Add([PSCustomObject]@{ filename = (Limit-JsonBytes $fn 1024); size = $sz; index = $ai; contentId = (Limit-JsonBytes $normCid 1024); isInline = $isInlineCid })
               } catch {}
             }
             $hasAtt = (@($attList | Where-Object { -not $_.isInline }).Count -gt 0)
@@ -776,12 +913,16 @@ function Read-FolderMessages($folder, $role, $folderLabel, $limit) {
           entryId           = $entryId
           conversationId    = $convId
           internetMessageId = $msgIdHdr
+          checkHeaders      = $check.headers
+          hasHeaders        = $check.hasHeaders
+          senderType        = $check.type
           folderRole        = $role
           folderName        = $folderLabel
           fromName          = $fromName
           fromEmail         = $fromEmail
           to                = $recips.to
           cc                = $recips.cc
+          bcc               = $recips.bcc
           subject           = (Limit-JsonBytes $item.Subject 8192)
           bodyText          = $bodyText
           bodyHtml          = $bodyHtml
@@ -804,6 +945,7 @@ function Read-FolderMessages($folder, $role, $folderLabel, $limit) {
           $msgObj.bodyHtml = ''
           $msgObj.to = @()
           $msgObj.cc = @()
+          $msgObj.bcc = @()
           $msgObj.hasAttachments = $false
           $msgObj.attachments = @()
           $msgObj.meetingInvite = $null
@@ -839,6 +981,7 @@ try {
     if ($null -ne $targetF) {
       Read-FolderMessages $targetF 'custom' ([string]$targetF.Name) 50
     }
+    if ($script:cutShort) { Write-JsonLine @{ cutShort = $true } }
     exit 0
   }
 
@@ -905,6 +1048,7 @@ try {
     }
     Walk-MailFolders $root '' 0
   }
+  if ($script:cutShort) { Write-JsonLine @{ cutShort = $true } }
 } catch {
   Write-JsonLine @{ error = $_.Exception.Message }
 }
@@ -912,15 +1056,23 @@ try {
 
   // One line per folder and per message, so one large message cannot fail the whole sync
   const raw: { folders: RawComFolder[]; messages: RawComMessage[]; error?: string } = { folders: [], messages: [] }
+  // Not every message was looked at, so one that is missing from the answer is not one that is gone
+  let cutShort = false
+  let timeoutError: Error | undefined
   try {
-    const records = (await runPowerShellJsonLines(script, 120_000)) as {
+    const records = (await runPowerShellJsonLines(script, 120_000, (error) => {
+      timeoutError = error
+      cutShort = true
+    })) as {
       folder?: RawComFolder
       message?: RawComMessage
+      cutShort?: boolean
       error?: string
     }[]
     for (const record of records) {
       if (record.folder) raw.folders.push(record.folder)
       if (record.message) raw.messages.push(record.message)
+      if (record.cutShort) cutShort = true
       if (record.error) raw.error = record.error
     }
   } finally {
@@ -934,8 +1086,10 @@ try {
   if (raw.error) {
     throw new Error(raw.error)
   }
+  if (!singleFolder && !isIncremental) db.setRawKv(firstReadKey, cutShort ? 'cut short' : 'done')
 
-  if (shouldWalkCustomFolders) {
+  const walkedAllFolders = shouldWalkCustomFolders && !timeoutError
+  if (walkedAllFolders) {
     lastFolderWalkByAccount.set(account.id, Date.now())
   }
 
@@ -963,7 +1117,7 @@ try {
       isSelectable: true
     })
   }
-  if (shouldWalkCustomFolders && liveFolderPaths.length > 0) {
+  if (walkedAllFolders && liveFolderPaths.length > 0) {
     db.pruneMissingFolders(account.id, liveFolderPaths)
   }
 
@@ -979,6 +1133,21 @@ try {
     }
     if (keptEntryId) cur.ids.push(keptEntryId)
     liveByRole.set(role, cur)
+  }
+  const { server: authServer, sample } = learnAuthServerOverTime(
+    db.getRawKv(authSampleKey),
+    raw.messages
+      // Colleagues' mail often has no result, and says nothing about whether the server checks the rest
+      .filter((m) => m.folderRole === 'inbox' && m.hasHeaders && m.senderType !== 'EX')
+      .map((m) => ({ key: m.entryId, headers: m.checkHeaders, receivedAt: Date.parse(m.dateIso) }))
+  )
+  db.setRawKv(authSampleKey, sample)
+  // Mail that never left the organization has no transport headers, and Exchange itself knows who sent it. Some of
+  // it has headers without a word on the sender: that is not a check the sender failed.
+  const judge = (m: RawComMessage, from: string): ReturnType<typeof judgeSender> => {
+    if (!m.hasHeaders) return { verified: m.senderType === 'EX', refused: false }
+    const verdict = judgeSender(m.checkHeaders || '', from, authServer)
+    return m.senderType === 'EX' && !verdict.verified && !verdict.refused ? { verified: undefined, refused: false } : verdict
   }
   let synced = 0
   let processedInSlice = 0
@@ -996,6 +1165,11 @@ try {
     // Fast path for already-cached emails: only sync read/star flag changes without re-parsing HTML
     if (m.cached) {
       db.updateLocalMessageFlagsByRemoteId(account.id, m.entryId, m.isSent ? true : m.isRead, m.isStarred)
+      const stored = m.senderType == null ? undefined : unjudged.get(m.entryId)
+      if (stored) {
+        db.setSenderVerdict(stored.id, judge(m, stored.from))
+        senderChecksRead.add(readKey(m.entryId, authServer))
+      }
       processedInSlice += 1
       if (processedInSlice % 15 === 0) {
         await yieldToLoop()
@@ -1007,6 +1181,7 @@ try {
       name: m.fromName || m.fromEmail || account.name,
       email: m.fromEmail || ''
     }
+    const sender = judge(m, from.email)
     const toList = Array.isArray(m.to) ? m.to : []
     const ccList = Array.isArray(m.cc) ? m.cc : []
     const escapedText = (m.bodyText || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
@@ -1047,7 +1222,13 @@ try {
     if (m.meetingInvite && (m.meetingInvite.startIso || m.meetingInvite.summary)) {
       const mi = m.meetingInvite
       const rawAttList = Array.isArray(mi.attendees) ? mi.attendees : []
-      const normalized = normalizeEventDescription(mi.description || m.bodyText || '', m.bodyHtml || undefined)
+      let normalized: ReturnType<typeof normalizeEventDescription> = { description: mi.description || '' }
+      try {
+        normalized = normalizeEventDescription(mi.description || m.bodyText || '', m.bodyHtml || undefined)
+      } catch (err) {
+        // The sender writes this text; one that cannot be read must not keep the rest of the mail from arriving
+        console.error('[EveryBox Outlook] A meeting description could not be read:', err instanceof Error ? err.message : String(err))
+      }
       const meetingUrl =
         (mi.onlineMeetingUrl && /^https?:\/\//i.test(mi.onlineMeetingUrl)
           ? cleanExtractedUrl(mi.onlineMeetingUrl)
@@ -1090,7 +1271,7 @@ try {
       from,
       to: toList,
       cc: ccList,
-      bcc: [],
+      bcc: Array.isArray(m.bcc) ? m.bcc : [],
       subject: m.subject || '(No subject)',
       snippet: (m.bodyText || '').replace(/\s+/g, ' ').trim().slice(0, 180),
       bodyText: m.bodyText || '',
@@ -1134,8 +1315,10 @@ try {
       signInCode,
       trackersBlocked,
       scamWarning,
-      calendarInvite
+      calendarInvite,
+      senderVerified: sender.verified
     }
+    if (calendarInvite && sender.refused) calendarInvite.senderRefused = true
 
     db.upsertMessageAndThread(msg, remoteThreadId)
     synced++
@@ -1145,7 +1328,7 @@ try {
 
   // Reconcile synced standard folders against live Outlook EntryIDs so emails deleted or moved
   // in Outlook Webmail / mobile / Classic Outlook disappear from EveryBox on the next sync.
-  if (!singleFolder) {
+  if (!singleFolder && !cutShort) {
     const limitsByRole: Partial<Record<Folder['role'], number>> = {
       inbox: inboxLimit,
       drafts: otherLimit,
@@ -1194,7 +1377,9 @@ try {
     }
   }
 
-  return { synced }
+  // What was read is stored, so the next sync starts further on
+  if (timeoutError) throw timeoutError
+  return cutShort ? { synced, cutShort } : { synced }
 }
 
 export async function sendOrSaveOutlookComMessage(
@@ -1241,19 +1426,21 @@ export async function sendOrSaveOutlookComMessage(
 
   const emailB64 = toB64(account.email)
   const storeB64 = toB64(account.imapHost || account.email)
-  const toB64Str = toB64((payload.to || []).join('; '))
-  const ccB64Str = toB64((payload.cc || []).join('; '))
-  const bccB64Str = toB64((payload.bcc || []).join('; '))
-  const subjB64 = toB64(payload.subject || '(No subject)')
   const { html: outgoingHtml } = prepareOutgoingBodies(payload.bodyText, payload.bodyHtml)
-  const htmlB64 = toB64(outgoingHtml)
+  const data = [
+    (payload.to || []).join('; '),
+    (payload.cc || []).join('; '),
+    (payload.bcc || []).join('; '),
+    payload.subject || '(No subject)',
+    outgoingHtml,
+    JSON.stringify(attachmentSpecs)
+  ]
   const replyToB64 = toB64((payload.replyToMessageId || '').replace(/[\r\n]+/g, ' ').trim())
   const draftEntryIdB64 = toB64(
     mode === 'draft' && payload.draftRemoteId && !payload.draftRemoteId.startsWith('local-draft-')
       ? payload.draftRemoteId
       : ''
   )
-  const attSpecsJsonB64 = toB64(JSON.stringify(attachmentSpecs))
   const abortNoteB64 = toB64(abortNote)
 
   const script = `
@@ -1321,13 +1508,13 @@ try {
     throw 'Outlook did not accept this address as the sender. Nothing was sent.'
   }
 
-  $mail.To = From-B64 '${toB64Str}'
-  $cc = From-B64 '${ccB64Str}'
+  $mail.To = From-B64 $data[0]
+  $cc = From-B64 $data[1]
   if ($cc -or $reusedDraft) { $mail.CC = $cc }
-  $bcc = From-B64 '${bccB64Str}'
+  $bcc = From-B64 $data[2]
   if ($bcc -or $reusedDraft) { $mail.BCC = $bcc }
-  $mail.Subject = From-B64 '${subjB64}'
-  $mail.HTMLBody = From-B64 '${htmlB64}'
+  $mail.Subject = From-B64 $data[3]
+  $mail.HTMLBody = From-B64 $data[4]
 
   if ($replyTo) {
     try {
@@ -1350,7 +1537,7 @@ try {
     } catch {}
   }
 
-  $attJson = From-B64 '${attSpecsJsonB64}'
+  $attJson = From-B64 $data[5]
   $attSpecs = if ($attJson -and $attJson -ne '[]') { @(ConvertFrom-Json $attJson) } else { @() }
   foreach ($spec in $attSpecs) {
     if ($null -eq $spec) { continue }
@@ -1440,8 +1627,12 @@ try {
 }
 `
 
-  const res = await runPowerShellJson<{ ok: boolean; draftRemoteId?: string; error?: string }>(script, 30_000)
-  return res
+  try {
+    return await runPowerShellJson<{ ok: boolean; draftRemoteId?: string; error?: string }>(script, 30_000, data)
+  } catch (err) {
+    if (mode === 'send' && /did not finish within|returned no data/.test(String(err))) throw new MaybeSentError(err)
+    throw err
+  }
 }
 
 export async function saveOutlookComAttachment(
@@ -1575,10 +1766,7 @@ try {
         if (-not $a) { try { $a = [string]$r.Address } catch {} }
         if ($a -and $a.Trim().ToLower() -eq $self) { $listed = $true; break }
       }
-      $sender = ''
-      try { $sender = [string]$item.PropertyAccessor.GetProperty('http://schemas.microsoft.com/mapi/proptag/0x5D01001E') } catch {}
-      if (-not $sender) { try { $ex = $item.Sender.GetExchangeUser(); if ($null -ne $ex) { $sender = [string]$ex.PrimarySmtpAddress } } catch {} }
-      if (-not $sender) { try { $sender = [string]$item.SenderEmailAddress } catch {} }
+      $sender = [string](Resolve-From $item).email
       $organizer = ''
       try {
         $oe = $appt.GetOrganizer()
@@ -1628,7 +1816,7 @@ try {
   $targetEmail = From-B64 '${emailB64}'
   $targetStore = From-B64 '${storeB64}'
   $store = Find-TargetStore $ns $targetEmail $targetStore
-  if ($null -eq $store) { exit 0 }
+  if ($null -eq $store) { throw 'This account is not open in Classic Outlook.' }
 
   $entryIds = ConvertFrom-Json (From-B64 '${idsB64}')
   $action = From-B64 '${toB64(
@@ -1688,7 +1876,7 @@ try {
       $rootF = $store.GetRootFolder()
       $exact = Find-FolderRecursive $rootF '' $targetFolderName 0
       if ($null -ne $exact) { return $exact }
-      if (-not $targetFolderName.Contains('/') -and -not $targetFolderName.Contains('\')) {
+      if (-not $targetFolderName.Contains('/') -and -not $targetFolderName.Contains('\\')) {
         return Find-FolderByLeafName $rootF $targetFolderName 0
       }
     }
@@ -1698,12 +1886,15 @@ try {
   $dest = $null
   if ($action -in @('archive', 'move')) {
     $dest = Resolve-DestFolder
+    if ($null -eq $dest) { throw "The folder ""$targetFolderName"" was not found in Outlook." }
   }
 
+  $failed = ''
   foreach ($eid in $entryIds) {
+    # A message that was moved or deleted elsewhere has no such number any more
+    try { $item = $ns.GetItemFromID([string]$eid, $store.StoreID) } catch { continue }
+    if ($null -eq $item) { continue }
     try {
-      $item = $ns.GetItemFromID([string]$eid, $store.StoreID)
-      if ($null -eq $item) { continue }
       if ($action -eq 'read') {
         $item.UnRead = $false
         $item.Save()
@@ -1717,7 +1908,8 @@ try {
         $item.FlagStatus = 0
         $item.Save()
       } elseif ($action -eq 'trash') {
-        $item.Delete()
+        # Deleting an item that is already in Deleted Items would remove it for good
+        if (-not $ns.CompareEntryIDs([string]$item.Parent.EntryID, [string]$store.GetDefaultFolder(3).EntryID)) { $item.Delete() }
       } elseif ($action -eq 'delete') {
         $deletedFolder = $store.GetDefaultFolder(3)
         if ($null -ne $deletedFolder -and -not $ns.CompareEntryIDs([string]$item.Parent.EntryID, [string]$deletedFolder.EntryID)) {
@@ -1729,18 +1921,22 @@ try {
       } elseif ($action -eq 'deleteDraft') {
         # Only an item that is still in this store's Drafts folder is removed
         if ($ns.CompareEntryIDs([string]$item.Parent.EntryID, [string]$store.GetDefaultFolder(16).EntryID)) { $item.Delete() }
-      } elseif (($action -eq 'archive' -or $action -eq 'move') -and $null -ne $dest) {
+      } elseif ($action -eq 'archive' -or $action -eq 'move') {
         $null = $item.Move($dest)
       }
-    } catch {}
+    } catch {
+      $failed = $_.Exception.Message
+    }
   }
+  if ($failed) { throw $failed }
   ConvertTo-Json -InputObject @{ ok = $true } -Compress
 } catch {
   ConvertTo-Json -InputObject @{ ok = $false; error = $_.Exception.Message } -Compress
 }
 `
 
-  await runPowerShellJson<{ ok: boolean }>(script, 45_000).catch(() => {})
+  const res = await runPowerShellJson<{ ok: boolean; error?: string }>(script, 45_000)
+  if (!res.ok) throw new Error(res.error || 'Classic Outlook did not make the change.')
 }
 
 // ---- Classic Outlook COM Folder CRUD ----
@@ -2016,7 +2212,7 @@ try {
 export async function deleteOutlookFolder(
   account: Account,
   folderPath: string,
-  opts?: { moveMessagesToRole?: 'archive' | 'inbox' | 'trash' }
+  opts?: { moveMessagesToRole?: 'archive' | 'inbox' | 'trash'; deleteChildren?: boolean }
 ): Promise<{ ok: boolean; error?: string }> {
   if (process.platform !== 'win32') {
     return { ok: false, error: 'Classic Outlook Desktop is only available on Windows.' }
@@ -2049,6 +2245,10 @@ try {
     throw 'Cannot delete a default Outlook system folder.'
   }
 
+  if (${opts?.deleteChildren === false ? '$true' : '$false'} -and @($target.Folders).Count -gt 0) {
+    throw 'This folder contains other folders, so it was not deleted.'
+  }
+
   $moveRole = From-B64 '${toB64(['archive', 'inbox', 'trash'].includes(moveRole) ? moveRole : '')}'
   if ($moveRole) {
     $dest = $null
@@ -2061,19 +2261,27 @@ try {
       if ($null -eq $dest) { $dest = $root.Folders.Add('Archive') }
     }
 
-    if ($null -ne $dest -and ([string]$dest.EntryID) -ne ([string]$target.EntryID)) {
-      function Move-AllItems($f, $d, $depth) {
-        if ($depth -gt 8) { return }
-        foreach ($sub in $f.Folders) {
-          Move-AllItems $sub $d ($depth + 1)
-        }
-        $cnt = [int]$f.Items.Count
-        for ($i = $cnt; $i -ge 1; $i--) {
-          try { $null = $f.Items.Item($i).Move($d) } catch {}
-        }
-      }
-      Move-AllItems $target $dest 0
+    # The folder that is deleted, or one inside it, cannot be where its mail is kept
+    $inTarget = ([string]$target.FolderPath) + '\\'
+    if ($null -eq $dest -or ([string]$dest.EntryID) -eq ([string]$target.EntryID) -or ([string]$dest.FolderPath).ToLower().StartsWith($inTarget.ToLower())) {
+      $dest = $store.GetDefaultFolder(6)
     }
+    function Move-AllItems($f, $d) {
+      foreach ($sub in $f.Folders) { Move-AllItems $sub $d }
+      $cnt = [int]$f.Items.Count
+      for ($i = $cnt; $i -ge 1; $i--) {
+        try { $null = $f.Items.Item($i).Move($d) } catch {}
+      }
+    }
+    function Get-ItemCount($f) {
+      $left = [int]$f.Items.Count
+      foreach ($sub in $f.Folders) { $left += Get-ItemCount $sub }
+      return $left
+    }
+    Move-AllItems $target $dest
+    # Deleting the folder takes what is still in it along
+    $left = Get-ItemCount $target
+    if ($left -gt 0) { throw "Outlook could not move $left of its messages, so the folder was not deleted." }
   }
 
   $target.Delete()

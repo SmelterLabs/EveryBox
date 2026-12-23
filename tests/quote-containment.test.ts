@@ -4,7 +4,7 @@ import React, { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import type { Message } from '../packages/shared/src/types'
 import { buildQuotedMessageContext, formatQuotedReplyHtml } from '../src/renderer/src/utils/replyHelper'
-import { sanitizeEmailHtml } from '../src/renderer/src/utils/sanitizeHtml'
+import { composeOutgoingEmail } from '../src/renderer/src/utils/composerHtml'
 import { EmailHtmlBody } from '../src/renderer/src/components/EmailHtmlBody'
 
 function message(bodyHtml: string): Message {
@@ -69,7 +69,7 @@ describe('quoted mail stays inside its own block', () => {
   ])('wraps a %s quote in a positioned, clipped block of its own', (_label, isForward) => {
     const quoted = buildQuotedMessageContext(message('<p>Quoted</p>'), 'Hello')
     const root = document.createElement('div')
-    root.innerHTML = sanitizeEmailHtml(formatQuotedReplyHtml({ ...quoted, isForward })).html
+    root.innerHTML = composeOutgoingEmail({ quotedHtml: formatQuotedReplyHtml({ ...quoted, isForward }) }).bodyHtml
     const wrapper = root.firstElementChild as HTMLElement
     expect(wrapper.style.position).toBe('relative')
     expect(wrapper.style.overflowY).toBe('hidden')
@@ -81,6 +81,53 @@ describe('quoted mail stays inside its own block', () => {
 })
 
 describe('message bodies shown in the app', () => {
+  async function shown(html: string): Promise<{ shadow: ShadowRoot; css: string; close: () => Promise<void> }> {
+    const container = document.createElement('div')
+    document.body.appendChild(container)
+    const root = createRoot(container)
+    ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
+    await act(async () => root.render(React.createElement(EmailHtmlBody, { html })))
+    const shadow = Array.from(container.querySelectorAll('div')).find((el) => el.shadowRoot)!.shadowRoot!
+    const css = shadow.querySelector('style')!.textContent!
+    return { shadow, css, close: () => act(async () => root.unmount()) }
+  }
+
+  it('holds a quote in place whatever its own styles say', async () => {
+    const { shadow, css, close } = await shown(
+      '<p>Mine</p><blockquote style="position:static!important;overflow:visible!important;margin-top:-400px!important;display:contents">Old</blockquote>' +
+        '<div class="gmail_quote" style="margin-bottom:-90px;color:red!important">Older</div><blockquote style="display:none">Hidden</blockquote>'
+    )
+    const [quote, hidden] = shadow.querySelectorAll('blockquote')
+    const gmail = shadow.querySelector<HTMLElement>('.gmail_quote')!
+    for (const el of [quote, gmail]) {
+      for (const name of ['position', 'overflow-x', 'overflow-y']) expect(el.style.getPropertyPriority(name)).toBe('')
+      expect(el.style.marginTop).toBe('0px')
+      expect(el.style.marginBottom).toMatch(/^\d+(?:\.\d+)?px$/)
+      expect(el.style.display).toBe('block')
+    }
+    expect(gmail.style.color).not.toBe('')
+    expect(hidden.style.display).toBe('none')
+    // The rules that hold it are in a layer without a name, which no style in the email can add to
+    expect(css).toMatch(/@layer\s*\{[^{}]*blockquote\s*\{[^}]*contain: layout paint !important/)
+    expect(css).not.toMatch(/@layer\s+\w/)
+    expect(css).toMatch(/\.eb-quote-content\[hidden\]\s*\{\s*display: none !important/)
+    await close()
+  })
+
+  it('keeps styles that came with a quote inside that quote', async () => {
+    const { shadow, close } = await shown(
+      '<style>i{color:green}</style><p>Mine</p><blockquote><div><style>p{display:none} } body{color:red} b{color:blue}</style></div><p>Old</p></blockquote>'
+    )
+    const quote = shadow.querySelector('blockquote')!
+    const style = quote.querySelector('style')!
+    expect(style.parentElement).toBe(quote)
+    expect(style.textContent).toMatch(/^@scope \{[^]*display: none[^]*\}$/)
+    expect(style.textContent!.split('{').length).toBe(style.textContent!.split('}').length)
+    expect(style.textContent).not.toContain('.email-root')
+    expect(shadow.querySelector('.email-root > style')!.textContent).toBe('i{color:green}')
+    await close()
+  })
+
   it('contains every quote block in the message box', async () => {
     const container = document.createElement('div')
     document.body.appendChild(container)

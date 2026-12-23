@@ -1,4 +1,4 @@
-import React, { useCallback, useMemo, useState } from 'react'
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ActivityIndicator,
   KeyboardAvoidingView,
@@ -28,8 +28,14 @@ import { AccountBadge } from '../src/components/AccountBadge'
 import { listAccounts, openMobileDb, type StoredAccount } from '../src/db/mobileDatabase'
 
 export default function PairDesktopScreen() {
-  const router = useRouter()
   const params = useLocalSearchParams<{ u?: string; s?: string }>()
+  const link = typeof params.u === 'string' && typeof params.s === 'string' ? buildPairingLink(params.u.split(','), params.s) : ''
+  // A code scanned while the screen is open starts it over
+  return <PairDesktop key={link} link={link} />
+}
+
+function PairDesktop({ link }: { link: string }) {
+  const router = useRouter()
   const insets = useSafeAreaInsets()
   const themeId = useMobileStore((s) => s.themeId)
   const storeAccounts = useMobileStore((s) => s.accounts)
@@ -46,11 +52,13 @@ export default function PairDesktopScreen() {
   }, [storeAccounts])
 
   // A pairing link or QR code only fills in the screen: nothing is contacted until Pair is pressed
-  const [pairingLink, setPairingLink] = useState(
-    typeof params.u === 'string' && typeof params.s === 'string' ? buildPairingLink(params.u.split(','), params.s) : ''
-  )
+  const [pairingLink, setPairingLink] = useState(link)
   const parsedLink = useMemo(() => (pairingLink.trim() ? parsePairingLink(pairingLink) : null), [pairingLink])
   const [pairing, setPairing] = useState(false)
+  // The pairing under way, if any. Leaving the screen ends it, and the question on the computer with it.
+  const underWay = useRef<AbortController | null>(null)
+  useEffect(() => () => underWay.current?.abort(), [])
+  const [code, setCode] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
 
@@ -64,6 +72,8 @@ export default function PairDesktopScreen() {
   const [selectedEmails, setSelectedEmails] = useState<Record<string, boolean>>({})
 
   const handlePair = async () => {
+    // A second tap can arrive before the button is drawn as busy
+    if (underWay.current) return
     setErrorMsg(null)
     if (!parsedLink) {
       setErrorMsg('Paste the pairing link shown in EveryBox Desktop Settings › Phone Sync, or scan its QR code.')
@@ -73,6 +83,7 @@ export default function PairDesktopScreen() {
       setErrorMsg(parsedLink.error)
       return
     }
+    const { signal } = (underWay.current = new AbortController())
     setPairing(true)
     try {
       const platformConsts = Platform.constants as { Brand?: string; Model?: string } | undefined
@@ -81,13 +92,17 @@ export default function PairDesktopScreen() {
         Constants.deviceName?.trim() ||
         fallbackModel ||
         (Platform.OS === 'ios' ? 'iPhone' : Platform.OS === 'android' ? 'Android Phone' : 'Mobile Device')
-      const [existingList, res] = await Promise.all([
-        loadExistingAccounts(),
-        pairWithDesktopBridge({ ...parsedLink, deviceName })
-      ])
-      const choices = await planCompanionAccounts(res.accounts, res.credentials.desktopId, existingList)
+      const existingList = await loadExistingAccounts()
+      const res = await pairWithDesktopBridge({ ...parsedLink, deviceName }, existingList, setCode, signal)
+      const choices = await planCompanionAccounts(
+        res.accounts,
+        res.credentials.desktopId,
+        existingList,
+        res.provenAccountIds
+      )
       setPairedData({ baseUrl: res.baseUrl, credentials: res.credentials, hostName: res.hostName, choices })
-      // Select new Desktop accounts and already-paired accounts from this Desktop so re-pairing refreshes LAN IPs/keys
+      // Select new Desktop accounts and already-paired accounts from this Desktop so re-pairing refreshes LAN IPs/keys.
+      // An account whose computer could not be recognized is left for the person to choose
       const defaults: Record<string, boolean> = {}
       for (const choice of choices) {
         defaults[choice.account.email.trim().toLowerCase()] =
@@ -96,22 +111,26 @@ export default function PairDesktopScreen() {
       setSelectedEmails(defaults)
       void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success)
     } catch (err) {
+      if (signal.aborted) return
       void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error)
       setErrorMsg(err instanceof Error ? err.message : String(err))
     } finally {
+      underWay.current = null
+      setCode(null)
       setPairing(false)
     }
   }
 
   const handleFinishConnect = async () => {
-    if (!pairedData) return
+    if (!pairedData || underWay.current) return
     const chosen = pairedData.choices
-      .filter((c) => (c.state === 'new' || c.state === 'refresh') && selectedEmails[c.account.email.trim().toLowerCase()])
+      .filter((c) => c.state !== 'direct' && c.state !== 'other-desktop' && selectedEmails[c.account.email.trim().toLowerCase()])
       .map((c) => c.account)
     if (chosen.length === 0) {
       setErrorMsg('Select at least one account to sync from your Desktop.')
       return
     }
+    underWay.current = new AbortController()
     setSaving(true)
     setErrorMsg(null)
     try {
@@ -126,6 +145,7 @@ export default function PairDesktopScreen() {
       void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error)
       setErrorMsg(err instanceof Error ? err.message : String(err))
     } finally {
+      underWay.current = null
       setSaving(false)
     }
   }
@@ -210,6 +230,19 @@ export default function PairDesktopScreen() {
               </View>
             )}
 
+            {code && (
+              <View
+                accessibilityLiveRegion="polite"
+                style={[styles.infoCard, { backgroundColor: theme.bgElevated, borderColor: theme.accent }]}
+              >
+                <Text style={[styles.infoTitle, { color: theme.textPrimary, flex: 0 }]}>Check your computer</Text>
+                <Text style={[styles.code, { color: theme.textPrimary }]}>{code}</Text>
+                <Text style={[styles.infoText, { color: theme.textSecondary }]}>
+                  EveryBox on your computer is asking whether to pair this phone. Agree only if it shows this same code.
+                </Text>
+              </View>
+            )}
+
             <Pressable
               disabled={pairing}
               onPress={() => void handlePair()}
@@ -270,7 +303,9 @@ export default function PairDesktopScreen() {
                           ? ' · Paired with another desktop (remove it from this phone first)'
                           : state === 'refresh'
                             ? ' · Already paired (refreshes connection)'
-                            : ''}
+                            : state === 'unproven'
+                              ? ' · Already paired, but this computer could not be recognized as the same one. Choose it only if you unpaired this phone there; its mail will then go through this computer.'
+                              : ''}
                     </Text>
                   </View>
                   <View
@@ -331,6 +366,7 @@ const styles = StyleSheet.create({
   infoHdr: { flexDirection: 'row', alignItems: 'center', gap: 8 },
   infoTitle: { fontSize: 14, fontWeight: '700', flex: 1 },
   infoText: { fontSize: 13, lineHeight: 19 },
+  code: { fontSize: 34, fontWeight: '800', letterSpacing: 3, textAlign: 'center' },
   fieldGroup: { gap: 6 },
   label: { fontSize: 12.5, fontWeight: '600' },
   input: { height: 48, borderRadius: 10, borderWidth: 1, paddingHorizontal: 12, fontSize: 15 },

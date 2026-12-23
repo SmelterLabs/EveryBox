@@ -1,3 +1,4 @@
+import { pairAsPhone } from './pairing-helper'
 import { mkdtempSync, readFileSync, rmSync, statSync, existsSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
@@ -433,10 +434,18 @@ describe('Companion Bridge /sync body omission & non-blocking lastSeenAt', () =>
     // Pair device
     const pairing = bridge.generatePairingCode()
     const secret = new URL(pairing.link).searchParams.get('s') ?? ''
-    const pairRes = await callBridge(secret, undefined, '/pair', { deviceName: 'Test Phone', phoneId: 'phone-1' })
+    const pairRes = await pairAsPhone(
+      bridge,
+      async (device, path, body) => {
+        const reply = await callBridge(device.secret, undefined, path, body)
+        return { status: reply.status, json: reply.body }
+      },
+      secret,
+      { deviceName: 'Test Phone', phoneId: 'phone-1' }
+    )
     expect(pairRes.status).toBe(200)
-    const deviceId = String(pairRes.body.deviceId)
-    const deviceKey = String(pairRes.body.deviceKey)
+    const deviceId = String(pairRes.json.deviceId)
+    const deviceKey = String(pairRes.json.deviceKey)
 
     // Clear spy calls after pairing
     secretsSetSpy.mockClear()
@@ -467,7 +476,7 @@ describe('Companion Bridge /sync body omission & non-blocking lastSeenAt', () =>
     expect(syncThreads2[0].messages[0].bodyText).toBe('Full plain body')
     expect(syncThreads2[0].messages[0].bodyHtml).toBe('<p>Full HTML body</p>')
     expect(getThreadDetailSpy).not.toHaveBeenCalled()
-    expect(getMessageBodiesSpy).toHaveBeenCalledWith(['m-1'])
+    expect(getMessageBodiesSpy).toHaveBeenCalledWith(['m-1'], expect.any(Number))
 
     // 3. touchDeviceLastSeen never calls secrets.set; persists via kv_settings after deferred tick
     expect(secretsSetSpy).not.toHaveBeenCalled()

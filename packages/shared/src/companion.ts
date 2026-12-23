@@ -3,12 +3,17 @@
 // The carrier is plain HTTP on the local network, so every request and reply body is sealed
 // with XChaCha20-Poly1305 under a key only the two ends hold:
 // - pairing: a fresh random secret the desktop shows only inside the pairing QR code / link;
-// - afterwards: a per-device key the desktop hands out inside the sealed pairing reply.
+// - afterwards: a per-device key the desktop hands out once the person has confirmed the pairing.
+// Another app on the phone can catch the link, so holding its secret is not enough to pair. The two
+// ends also agree on a key of their own (X25519) and each shows a short code made from it. The phone
+// commits to its public key before it sees the desktop's, so nobody in between can search for keys that
+// give both ends the same code.
 // A request names its device id in the clear and carries the route, payload and a timestamp
 // inside the envelope; its random nonce doubles as the replay guard. A reply is sealed under
 // the same key and bound to the request nonce, so a recorded reply cannot answer another request.
 // Pure TypeScript: no Node or React Native imports, randomness is passed in.
 import { xchacha20poly1305 } from '@noble/ciphers/chacha'
+import { x25519 } from '@noble/curves/ed25519'
 import { hkdf } from '@noble/hashes/hkdf'
 import { sha256 } from '@noble/hashes/sha2'
 
@@ -203,6 +208,51 @@ export function openCompanionReply(secret: string, requestNonce: string, raw: un
   const inner = open(secret, 'reply', `reply:${requestNonce}`, raw.n, raw.c)
   if (!isRecord(inner) || typeof inner.status !== 'number' || !isRecord(inner.body)) return null
   return { status: inner.status, body: inner.body }
+}
+
+export interface PairingKeys {
+  secretKey: string
+  publicKey: string
+}
+
+export function newPairingKeys(random: RandomBytes): PairingKeys {
+  const secretKey = random(32)
+  return { secretKey: toBase64Url(secretKey), publicKey: toBase64Url(x25519.getPublicKey(secretKey)) }
+}
+
+/** What the phone sends first: it fixes the phone's public key without showing it. */
+export function pairingCommitment(phoneKey: string): string {
+  return toBase64Url(sha256(jsonBytes(`everybox-companion/pairing-commitment/${phoneKey}`)))
+}
+
+/**
+ * The key both ends hold after exchanging public keys, and the code each shows to the person. Null when
+ * the other side's key is not usable.
+ */
+export function agreePairing(ownSecretKey: string, phoneKey: string, desktopKey: string, side: 'phone' | 'desktop'): { key: string; code: string } | null {
+  const own = fromBase64Url(ownSecretKey)
+  const other = fromBase64Url(side === 'phone' ? desktopKey : phoneKey)
+  if (!own || other?.length !== 32) return null
+  let shared: Uint8Array
+  try {
+    shared = x25519.getSharedSecret(own, other)
+  } catch {
+    return null
+  }
+  const derive = (use: string, length: number) => hkdf(sha256, shared, undefined, `everybox-companion/pairing-${use}/${phoneKey}/${desktopKey}`, length)
+  const digits = String(derive('code', 6).reduce((n, byte) => n * 256 + byte, 0) % 1_000_000).padStart(6, '0')
+  return { key: toBase64Url(derive('key', 32)), code: `${digits.slice(0, 3)} ${digits.slice(3)}` }
+}
+
+// The pairing answer is sealed once more under the agreed key, so the link's secret alone does not open it
+const PAIRING_ANSWER = 'pairing-answer'
+
+export function sealPairingAnswer(key: string, body: Record<string, unknown>, random: RandomBytes): CompanionEnvelope {
+  return sealCompanionReply(key, PAIRING_ANSWER, { status: 200, body }, random)
+}
+
+export function openPairingAnswer(key: string, raw: unknown): Record<string, unknown> | null {
+  return openCompanionReply(key, PAIRING_ANSWER, raw)?.body ?? null
 }
 
 export function buildPairingLink(urls: string[], secret: string): string {

@@ -21,6 +21,7 @@ import {
   inviteWindow,
   isInviteCancelled,
   localConflicts,
+  meetingLink,
   myInviteResponse,
   parseRecipients,
   type InviteResponse
@@ -117,7 +118,7 @@ export const InviteCard: React.FC<{
   }
 
   const organizer = invite.organizerName || invite.organizerEmail
-  const meetingHost = invite.meetingUrl?.match(/^https:\/\/(?:[^@/?#]*@)?([^:/?#]+)/i)?.[1]
+  const meeting = cancelled ? null : meetingLink(invite.meetingUrl)
   const tint = cancelled ? theme.danger : theme.accent
 
   return (
@@ -176,7 +177,7 @@ export const InviteCard: React.FC<{
         <View style={[styles.notice, { backgroundColor: theme.amberSoft }]}>
           <AlertTriangle size={15} color={theme.amber} />
           <Text style={[styles.noticeText, { color: theme.textPrimary }]}>
-            This email's meeting link or organizer does not match the event on your calendar. Check with the organizer
+            This email's link, time or organizer does not match the event on your calendar. Check with the organizer
             before answering.
           </Text>
         </View>
@@ -247,7 +248,7 @@ export const InviteCard: React.FC<{
         </Pressable>
       )}
 
-      {(invite.canProposeNewTime || invite.canForward || (meetingHost && !cancelled)) && (
+      {(invite.canProposeNewTime || invite.canForward || meeting) && (
         <View style={styles.secondaryRow}>
           {invite.canProposeNewTime && (
             <Pressable
@@ -269,15 +270,15 @@ export const InviteCard: React.FC<{
               <Text style={[styles.secondaryText, { color: theme.textPrimary }]}>Forward invite</Text>
             </Pressable>
           )}
-          {meetingHost && !cancelled && (
+          {meeting && (
             <Pressable
-              onPress={() => void Linking.openURL(invite.meetingUrl!).catch(() => setError('Could not open the meeting link.'))}
+              onPress={() => void Linking.openURL(meeting.url).catch(() => setError('Could not open the meeting link.'))}
               accessibilityRole="button"
               style={[styles.secondaryBtn, { borderColor: theme.borderStrong }]}
             >
               <Video size={15} color={theme.textPrimary} />
-              <Text numberOfLines={1} style={[styles.secondaryText, { color: theme.textPrimary }]}>
-                Join on {meetingHost}
+              <Text numberOfLines={1} ellipsizeMode="head" style={[styles.secondaryText, { color: theme.textPrimary }]}>
+                Join on {meeting.host}
               </Text>
             </Pressable>
           )}

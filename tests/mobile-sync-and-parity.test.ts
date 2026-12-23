@@ -478,6 +478,236 @@ describe('Gmail REST sync: error propagation & DRAFT folder mapping', () => {
       })
     ).rejects.toThrow(/429/)
   })
+
+  // A mailbox whose history grows; records are numbered 101, 102, ... and each changes one message
+  // unless `perRecord` says otherwise. History comes in pages, as Gmail returns it.
+  function mailbox(records: number, perRecord = 1, pageSize = 100) {
+    const history = Array.from({ length: records }, (_, r) => ({
+      id: String(101 + r),
+      messagesAdded: Array.from({ length: perRecord }, (_, m) => ({ message: { id: `m${r * perRecord + m + 1}` } }))
+    }))
+    const json = (data: unknown) => new Response(JSON.stringify(data), { status: 200 })
+    globalThis.fetch = vi.fn(async (input: unknown) => {
+      const url = new URL(String(input))
+      if (url.pathname.endsWith('/history')) {
+        const since = Number(url.searchParams.get('startHistoryId'))
+        const from = Number(url.searchParams.get('pageToken') || 0)
+        const changed = history.filter((h) => Number(h.id) > since)
+        const more = from + pageSize < changed.length
+        return json({
+          historyId: String(100 + records),
+          history: changed.slice(from, from + pageSize),
+          ...(more ? { nextPageToken: String(from + pageSize) } : {})
+        })
+      }
+      if (url.pathname.endsWith('/threads')) return json({ threads: [] })
+      const id = url.pathname.split('/').pop()!
+      return json({ id, threadId: id, labelIds: ['INBOX'], internalDate: '1000', payload: { headers: [{ name: 'From', value: 'pat@example.org' }] } })
+    }) as typeof fetch
+  }
+  async function syncUntilCurrent(latest: string, maxPasses: number): Promise<{ seen: Set<string>; passes: number }> {
+    const seen = new Set<string>()
+    let historyId: string | null = '100'
+    // What the app keeps between passes, and across restarts
+    let failedFetches: Record<string, number> | undefined
+    let passes = 0
+    while (historyId !== latest && passes < maxPasses) {
+      const res = await syncGmailAccount({ accountId: 'gm-1', accountEmail: 'me@example.com', historyId, failedFetches })
+      failedFetches = res.failedFetches
+      for (const m of res.messages) seen.add(m.remoteId)
+      historyId = res.historyId
+      passes += 1
+    }
+    return { seen, passes }
+  }
+
+  it.each([
+    ['the server never returns', () => new Response('broken', { status: 500 })],
+    ['comes back unreadable', () => new Response('<html>', { status: 200 })],
+    ['has a header without a name', () => new Response(JSON.stringify({ id: 'm3', threadId: 'm3', labelIds: ['INBOX'], payload: { headers: [{ value: 'x' }] } }), { status: 200 })]
+  ])('is not held back for ever by one message that %s', async (_name, reply) => {
+    mailbox(80)
+    const working = globalThis.fetch
+    globalThis.fetch = vi.fn(async (input: unknown) => (String(input).includes('/messages/m3?') ? reply() : working(input as string))) as typeof fetch
+    const { seen } = await syncUntilCurrent('180', 12)
+    expect(seen.size).toBeGreaterThanOrEqual(79)
+  })
+
+  it('shows a message it could not fetch in full by its preview once it stops waiting for it', async () => {
+    mailbox(3)
+    const working = globalThis.fetch
+    globalThis.fetch = vi.fn(async (input: unknown) => {
+      if (!String(input).includes('/messages/m2?')) return working(input as string)
+      if (!String(input).includes('format=metadata')) return new Response('broken', { status: 500 })
+      return new Response(JSON.stringify({ id: 'm2', threadId: 't2', labelIds: ['INBOX', 'UNREAD'], snippet: 'Preview text', internalDate: '5', payload: { headers: [{ name: 'Subject', value: 'Hello' }] } }), { status: 200 })
+    }) as typeof fetch
+    let failedFetches: Record<string, number> | undefined
+    for (let pass = 1; pass <= 5; pass += 1) {
+      const res = await syncGmailAccount({ accountId: 'gm-1', accountEmail: 'me@example.com', historyId: '100', failedFetches })
+      failedFetches = res.failedFetches
+      expect(res.historyId).toBe(pass < 5 ? '100' : '103')
+      if (pass === 5) expect(res.messages.find((m) => m.remoteId === 'm2')).toMatchObject({ threadId: 't2', subject: 'Hello', bodyOmitted: true, bodyText: 'Preview text', isRead: false, folderRole: 'inbox' })
+    }
+    expect(failedFetches).toEqual({})
+  })
+
+  it('stores a message without a preview too once it stops waiting for it', async () => {
+    mailbox(3)
+    const working = globalThis.fetch
+    globalThis.fetch = vi.fn(async (input: unknown) => {
+      if (!String(input).includes('/messages/m2?')) return working(input as string)
+      if (!String(input).includes('format=metadata')) return new Response('broken', { status: 500 })
+      return new Response(JSON.stringify({ id: 'm2', threadId: 't2', labelIds: ['INBOX'], internalDate: '5', payload: { headers: [{ name: 'Subject', value: 'Photo' }] } }), { status: 200 })
+    }) as typeof fetch
+    const res = await syncGmailAccount({ accountId: 'gm-1', accountEmail: 'me@example.com', historyId: '100', failedFetches: { m2: 4 } })
+    expect(res.messages.find((m) => m.remoteId === 'm2')).toMatchObject({ subject: 'Photo', bodyOmitted: true, bodyText: 'This message could not be loaded.' })
+  })
+
+  it('keeps waiting for every message while Gmail limits the rate', async () => {
+    mailbox(10)
+    const working = globalThis.fetch
+    globalThis.fetch = vi.fn(async (input: unknown) => (String(input).includes('/messages/m3?') ? new Response('', { status: 429 }) : working(input as string))) as typeof fetch
+    for (let i = 0; i < 12; i += 1) {
+      const res = await syncGmailAccount({ accountId: 'gm-limited', accountEmail: 'me@example.com', historyId: '100' })
+      expect(res.historyId).toBe('100')
+    }
+  })
+
+  it.each([
+    ['80 messages, one per change', 80, 1, 100, 3],
+    ['a single change that covers 90 messages', 1, 90, 100, 1],
+    ['more history than one sync reads', 60, 1, 5, 4]
+  ])('catches up after %s', async (_name, records, perRecord, pageSize, maxPasses) => {
+    mailbox(records, perRecord, pageSize)
+    const { seen } = await syncUntilCurrent(String(100 + records), maxPasses)
+    expect(seen.size).toBe(records * perRecord)
+  })
+})
+
+describe('Deleting for good from Trash on the phone', () => {
+  it('names only the trashed messages, and keeps the rest of the conversation', async () => {
+    await mobileDb.openMobileDb()
+    const db = mobileDb.getMobileDb()
+    db.runSync("INSERT INTO accounts (id, provider, name, email, color) VALUES ('im-1', 'imap', 'Mail', 'im@example.com', '#888888');")
+    const add = (thread: string, id: string, folder: string, role: string, uid: number, sentAt: number) => {
+      db.runSync("INSERT OR IGNORE INTO threads (id, account_id, subject, last_message_at, folder_role) VALUES (?, 'im-1', 'S', 9, 'trash');", [thread])
+      db.runSync(
+        "INSERT INTO messages (id, thread_id, account_id, remote_uid, remote_id, remote_folder, folder_role, sent_at) VALUES (?, ?, 'im-1', ?, ?, ?, ?, ?);",
+        [id, thread, uid, id, folder, role, sentAt]
+      )
+    }
+    add('mixed', 'old', 'Archive', 'archive', 5, 1)
+    add('mixed', 'new', 'Trash', 'trash', 6, 2)
+    add('all', 'only', 'Trash', 'trash', 7, 3)
+    for (const threadId of ['mixed', 'all']) mobileDb.enqueueThreadMutation({ accountId: 'im-1', threadId, action: 'delete' })
+
+    const queued = db.getAllSync<{ payload_json: string }>("SELECT payload_json FROM offline_queue WHERE account_id = 'im-1' ORDER BY rowid;")
+    expect(queued.map((q) => JSON.parse(q.payload_json).targets.map((t: { uid: number }) => t.uid))).toEqual([[6], [7]])
+    expect(db.getAllSync('SELECT id, folder_role, message_count FROM threads WHERE account_id = ?;', ['im-1'])).toEqual([
+      { id: 'mixed', folder_role: 'archive', message_count: 1 }
+    ])
+  })
+})
+
+describe('A message that arrives as a preview only', () => {
+  const record = (over: Record<string, unknown>) => ({
+    id: 'pv|m', threadId: 'pv::t', accountId: 'pv', remoteUid: 0, remoteId: 'm', remoteFolder: 'inbox', folderRole: 'inbox',
+    messageIdHeader: '', fromName: 'P', fromEmail: 'p@example.org', toLabel: '', subject: 'S', snippet: 'Preview', bodyText: 'Preview', bodyHtml: '',
+    attachmentsJson: '[]', sentAt: 1, isSelf: false, isRead: true, isStarred: false, isReplied: false, ...over
+  })
+  const thread = {
+    id: 'pv::t', accountId: 'pv', subject: 'S', snippet: 'Preview', latestFromName: 'P', latestFromEmail: 'p@example.org', lastMessageAt: 1, messageCount: 1,
+    isRead: true, isStarred: false, isReplied: false, hasAttachments: false, category: 'people', folderRole: 'inbox', signInCode: null, trackersBlocked: 0
+  }
+  it('is stored when new, and never replaces a message that is already stored in full', async () => {
+    await mobileDb.openMobileDb()
+    const db = mobileDb.getMobileDb()
+    db.runSync("INSERT INTO accounts (id, provider, name, email, color) VALUES ('pv', 'gmail', 'Mail', 'pv@example.com', '#888888');")
+    const save = (over: Record<string, unknown>) => mobileDb.upsertSyncedThreadsAndMessages([thread] as never, [record(over)] as never)
+    const body = () => db.getFirstSync<{ body_text: string; attachments_json: string }>("SELECT body_text, attachments_json FROM messages WHERE id = 'pv|m';")
+    save({ bodyOmitted: true })
+    expect(body()?.body_text).toBe('Preview')
+    save({ bodyText: 'The whole text', attachmentsJson: '[{"filename":"a.pdf"}]' })
+    save({ bodyOmitted: true, isRead: false })
+    expect(body()).toMatchObject({ body_text: 'The whole text', attachments_json: '[{"filename":"a.pdf"}]' })
+  })
+})
+
+describe('Trashing a conversation that also has filed mail on the phone (IMAP)', () => {
+  const setUp = async (acc: string, roles: string[]) => {
+    await mobileDb.openMobileDb()
+    const db = mobileDb.getMobileDb()
+    db.runSync("INSERT INTO accounts (id, provider, name, email, color) VALUES (?, 'imap', 'Mail', ?, '#888888');", [acc, `${acc}@example.com`])
+    db.runSync("INSERT INTO threads (id, account_id, subject, last_message_at, folder_role) VALUES (?, ?, 'S', 9, ?);", [`${acc}::t`, acc, roles[0]])
+    for (const [i, role] of roles.entries()) {
+      db.runSync(
+        "INSERT INTO messages (id, thread_id, account_id, remote_uid, remote_id, remote_folder, folder_role, sent_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?);",
+        [`${acc}-${role}`, `${acc}::t`, acc, i + 1, `r-${role}`, role, role, i]
+      )
+    }
+    const rolesNow = () => db.getAllSync<{ folder_role: string }>('SELECT folder_role FROM messages WHERE account_id = ? ORDER BY remote_uid;', [acc]).map((m) => m.folder_role)
+    const act = (action: 'trash' | 'delete') => mobileDb.enqueueThreadMutation({ accountId: acc, threadId: `${acc}::t`, action })
+    return { db, rolesNow, act }
+  }
+
+  it('marks only the messages the server is asked to move, and undo brings only those back', async () => {
+    const { rolesNow, act } = await setUp('mix', ['inbox', 'archive', 'sent'])
+    const queueId = act('trash')
+    expect(rolesNow()).toEqual(['trash', 'archive', 'sent'])
+    mobileDb.cancelQueuedMutation(queueId, 'mix::t', { folderRole: 'inbox' })
+    expect(rolesNow()).toEqual(['inbox', 'archive', 'sent'])
+  })
+
+  it('keeps the filed message when it is then deleted for good', async () => {
+    const { db, rolesNow, act } = await setUp('mix2', ['inbox', 'archive'])
+    act('trash')
+    act('delete')
+    expect(rolesNow()).toEqual(['archive'])
+    const last = db.getFirstSync<{ payload_json: string }>("SELECT payload_json FROM offline_queue WHERE account_id = 'mix2' AND action = 'delete';")
+    expect(JSON.parse(last!.payload_json).targets.map((t: { uid: number }) => t.uid)).toEqual([1])
+  })
+
+  it.each([
+    [['archive', 'sent'], 'archive'],
+    [['inbox', 'sent'], 'inbox'],
+    [['inbox', 'archive'], 'inbox']
+  ] as const)('puts every message back where it was on undo: %j', async (roles, shown) => {
+    const acc = `un-${roles.join('-')}`
+    const { rolesNow, act } = await setUp(acc, [...roles])
+    mobileDb.cancelQueuedMutation(act('trash'), `${acc}::t`, { folderRole: shown })
+    expect(rolesNow()).toEqual([...roles])
+  })
+
+  it('takes the whole conversation when none of it is in the Inbox', async () => {
+    const { rolesNow, act } = await setUp('mix3', ['archive', 'sent'])
+    act('trash')
+    act('delete')
+    expect(rolesNow()).toEqual([])
+  })
+})
+
+describe('Deleting for good a conversation that was just trashed on the phone', () => {
+  it.each([
+    ['gmail', []],
+    ['imap', ['sent']]
+  ])('leaves on %s what the server keeps', async (provider, left) => {
+    await mobileDb.openMobileDb()
+    const db = mobileDb.getMobileDb()
+    const acc = `tr-${provider}`
+    const thread = `${acc}::t`
+    db.runSync("INSERT INTO accounts (id, provider, name, email, color) VALUES (?, ?, 'Mail', ?, '#888888');", [acc, provider, `${acc}@example.com`])
+    db.runSync("INSERT INTO threads (id, account_id, subject, last_message_at, folder_role) VALUES (?, ?, 'S', 9, 'inbox');", [thread, acc])
+    for (const [i, role] of ['inbox', 'sent'].entries()) {
+      db.runSync(
+        "INSERT INTO messages (id, thread_id, account_id, remote_uid, remote_id, remote_folder, folder_role, sent_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?);",
+        [`${acc}-${role}`, thread, acc, i + 1, `r-${role}`, role, role, i]
+      )
+    }
+    mobileDb.enqueueThreadMutation({ accountId: acc, threadId: thread, action: 'trash' })
+    mobileDb.enqueueThreadMutation({ accountId: acc, threadId: thread, action: 'delete' })
+    expect(db.getAllSync<{ folder_role: string }>('SELECT folder_role FROM messages WHERE account_id = ?;', [acc]).map((m) => m.folder_role)).toEqual(left)
+    expect(db.getAllSync('SELECT id FROM threads WHERE account_id = ?;', [acc])).toHaveLength(left.length)
+  })
 })
 
 describe('Mobile email dark-mode normalization & light-canvas toggle', () => {

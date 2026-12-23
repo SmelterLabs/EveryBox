@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-23
+
 ### Added
 - **Folders on Android:** A folder pane with accounts, built-in folders and your own folders (create, rename, delete) for accounts synced through EveryBox Desktop, a searchable Move-to-Folder picker for one conversation or a selection (including moves between accounts), and a per-message folder tag in conversations that span folders.
 - **Tablet layouts in the Android app:** One build adapts to the window width: folders, list and reader side by side on a wide screen, list and reader on a medium one, and a single pane with a slide-out folder drawer on a phone.
@@ -31,8 +33,44 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Deleting an email in its own window closes the window:** Undo moves to the main window and puts the email back in its original folder. The window stays open if the delete fails or a reply is in progress there. Deleting an email opened from Trash in its own window now asks first, as the main window does.
 - **Claude with your own API key works again:** The default model, Claude Sonnet 4.5, was retired by Anthropic. EveryBox now uses Claude Sonnet 5.6, and a saved setting that still names the retired model is moved automatically.
 - **No more blank or cut-off answers from newer Claude models:** EveryBox reads the answer correctly when Claude thinks first, leaves room for it, and shows a clear message if Claude declines or returns nothing.
+- **Deleting a folder never loses its mail:** On IMAP accounts, a folder is deleted only after all its mail has been moved out. If the mail server cannot move it, the folder stays and EveryBox says why.
+- **Emptying Trash or Junk deletes only what is in it:** Messages of the same conversation that are filed in Archive, Sent or your own folders stay where they are, on the desktop and on Android. Your replies stay in Sent even when Trash is emptied right after trashing a conversation.
+- **Marking spam as junk leaves your filed mail alone:** On IMAP and Outlook accounts, only the message in the Inbox moves to Junk, not older messages of the conversation in other folders.
+- **Mail keeps arriving:** Gmail sync carries on past a message it cannot read, and the Android app catches up after a large number of changes.
+- **Moving to Trash never erases:** A message that is already in Trash stays there when you trash the rest of its conversation. An IMAP account without a Trash folder keeps the message and says so.
+- **Steadier calendars:** Calendar invites and feeds with malformed dates no longer slow EveryBox down, and repeating events that began long ago now show up.
+- **Claude CLI sees only the email:** Text in an email that looks like a file reference is treated as plain text.
+- **Any message opens quickly:** Very large, broken or unusually built messages, invites and calendar feeds no longer stall EveryBox or hold up other mail, on the desktop, in Classic Outlook and on Android.
+- **AI drafts go to the right person:** A draft keeps the recipient it was written for when someone else joins the conversation, and the card always shows the whole address.
+- **One meeting, not two mixed up:** The calendar combines copies of an event only when the same person organizes them, and an invite is checked against your calendar by time, link and organizer before you can answer it.
+- **Classic Outlook shows the real From address** and Bcc recipients.
+- **Scheduled mail:** A message you cancel is not sent and keeps its files, and one slow mail server no longer delays the others. When the connection breaks just as a message goes out, EveryBox asks you to look in Sent instead of sending it twice.
+- **Archiving without an Archive folder:** On an IMAP account that has none, EveryBox creates it, so the message leaves the Inbox on the server too.
+- **Sending from the phone:** A message goes out once, even when the connection drops before the answer arrives.
+- **Reminders:** "If no reply" reminders are no longer cleared by Junk, drafts or strangers.
+- **Undo of a delete** leaves messages of the conversation that were in Trash before where they are.
+- **A meeting that moves** takes the copy on your local calendar with it, instead of leaving the old time behind.
+- **Answers reach the organizer:** Accept, Maybe or Decline on an invite you had already added to a local calendar is now sent.
+- **Fewer false scam warnings:** A brand's own country sites and names that only contain a brand no longer trigger one.
+- **Moving a Gmail conversation to another account** leaves messages that were not copied where they are.
+- **Replying to your own sent mail on Android** goes to the people you wrote to.
+
+### Security
+- **Verified senders:** A sender counts as verified only when your own mail server says so, in every kind of account. Pictures from trusted senders load on their own only then. EveryBox learns which server that is from a few days of mail; until then nothing counts as verified.
+- **Remote images stay blocked while you write:** Reopening a draft that quotes someone's mail no longer loads its images; **Load images** shows them. AI drafts never bring in images from the web.
+- **Quoted mail stays in its place,** in mail you send and mail you read.
+- **Clearer senders and links:** Triage shows the sender's address and warnings, sign-in codes name the domain they came from, meeting buttons show the real host, and the scam warning recognises more look-alikes.
+- **EveryBox asks first** before it uses an AI server found on your PC, sends mail to an Ollama cloud model, sends your mail password to a calendar server on another address, or shares a newly added account with AI agents.
+- **Pairing a phone needs your yes:** EveryBox on your computer asks before it pairs a phone, and both show a code to compare. Phones you already paired stay paired; a new pairing needs this version on both.
+- **Phone Sync:** Turning it off or unpairing a phone takes effect at once. Folders you hid on the desktop stay on the desktop, except mail in the Inbox.
+- **The assistant invites only people you name,** and its cards show every guest and the full notes.
+- **AI replies use only what the recipient may see,** and Autopilot leaves a conversation where it is when your mail server could not confirm the sender, and says so in its log.
+- **AI agents** no longer see folders kept inside Trash, Junk or Drafts.
+- **Permanently deleted mail** takes its AI summary, reply draft and search words with it.
+- **Safer sending on Android:** Recipients are checked before they reach the mail server, and each assistant card says exactly what it will do.
 
 ### Changed
+- **Background cloud AI has a daily limit** of 1,000 requests, so a flood of mail cannot use up your quota.
 - **Claude Haiku 5.5 for quick Claude API work:** Fast background checks on desktop, and the Android app's default for a newly chosen Anthropic provider, move from Claude Haiku 4.5 to Claude Haiku 5.5.
 - **Android calendar navigation:** The day strip shows the week that holds the selected day, and deleting an event asks first.
 - **Android inbox header:** The folder switcher sheet is replaced by the folder pane, and the static "Swipe to triage" label is removed.

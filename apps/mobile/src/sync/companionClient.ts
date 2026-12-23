@@ -1,9 +1,13 @@
 import { getRandomBytes } from 'expo-crypto'
-import { getSecret, setSecret } from '../../modules/everybox-mail-native/src'
+import { cancelPost, getSecret, postJson, setSecret } from '../../modules/everybox-mail-native/src'
 import {
   COMPANION_MAX_KNOWN_MESSAGE_HASHES,
+  agreePairing,
   hashCompanionMessageId,
+  newPairingKeys,
   openCompanionReply,
+  openPairingAnswer,
+  pairingCommitment,
   sealCompanionRequest
 } from '@everybox/shared/companion'
 import type {
@@ -14,6 +18,7 @@ import type {
   SubscriptionGroup,
   Workspace
 } from '@everybox/shared'
+import { meetingLink } from '../data/calendarLogic'
 import type { GmailNormalizedMessage } from './gmailRest'
 import type { StoredAccount, StoredCalendarEventRow } from '../db/mobileDatabase'
 import type { MobileFolder, MobileFolderRole, MobileImplicitEvent, MobileInvite } from '../data/demoData'
@@ -41,10 +46,29 @@ export function companionSecretKey(accountId: string): string {
 
 const lastWorkingUrlByList = new Map<string, string>()
 
+// A computer that no longer knows this phone's key takes only a few requests under it a minute, and pairing
+// again needs those. So a key that an address turned away rests there, for every account that shares it.
+const REFUSED_KEY_REST_MS = 60_000
+const refusedKeys = new Map<string, number>()
+
+// Far above any real reply; what an unknown host at the address may make this device hold in memory
+const BRIDGE_REPLY_MAX_BYTES = 64 * 1024 * 1024
+// Longer than the two minutes the person has to compare the codes on the desktop
+const PAIRING_WAIT_MS = 130_000
+const BRIDGE_REFUSED =
+  'The computer at that address did not answer as your paired EveryBox Desktop. If you unpaired this phone, pair it again.'
+const LINK_USED =
+  'EveryBox Desktop did not accept this pairing link. A link works once and for five minutes: make a new QR code on your computer.'
+const PAIRING_STOPPED = 'Pairing was stopped.'
+const UPDATE_DESKTOP = 'Update EveryBox on your computer, then pair this phone again.'
+const BRIDGE_UNREACHABLE =
+  'Could not reach EveryBox Desktop. Make sure your PC is awake and on the same Wi-Fi (or VPN).'
+
 /**
  * Sends one sealed request to the paired desktop, trying each saved address in turn. An answer
  * that does not open under `secret` (another host on that address, an error page, plain JSON)
- * counts as an unreachable address: the next one is tried and the host is never remembered.
+ * counts as an unreachable address: the next one is tried, the host is never remembered, and
+ * nothing it wrote is shown or acted on, only its status code.
  */
 async function callBridge(
   rawUrls: string,
@@ -52,8 +76,16 @@ async function callBridge(
   deviceId: string | undefined,
   path: string,
   body: Record<string, unknown>,
-  // For a request the desktop needs a while to answer, such as a question for its AI
-  opts?: { slowAnswerMs?: number }
+  opts?: {
+    /** For a request the desktop needs a while to answer, such as a question for its AI */
+    slowAnswerMs?: number
+    /** For a request that must not be carried out twice: once an address took it, no other is tried */
+    once?: boolean
+    /** Asks even while the key rests: whether the computer still knows it is the question */
+    evenIfRefused?: boolean
+    /** Ends the request when the person walks away from it: the desktop sees the phone hang up */
+    signal?: AbortSignal
+  }
 ): Promise<Record<string, unknown>> {
   // Addresses were checked when the pairing link was read; only that list is ever stored
   const urls = rawUrls.split(',').filter(Boolean)
@@ -62,57 +94,57 @@ async function callBridge(
   }
   const cacheKey = urls.join(',')
   const preferred = lastWorkingUrlByList.get(cacheKey)
-  const ordered =
+  const isResting = (base: string): boolean =>
+    !opts?.evenIfRefused && Math.abs(Date.now() - (refusedKeys.get(`${deviceId} ${base}`) ?? 0)) < REFUSED_KEY_REST_MS
+  const ordered = (
     preferred && urls.includes(preferred)
       ? [preferred, ...urls.filter((u) => u !== preferred)]
       : urls
+  ).filter((base) => !isResting(base))
 
-  let lastErr: unknown = null
+  let lastErr = new Error(ordered.length > 0 ? BRIDGE_UNREACHABLE : BRIDGE_REFUSED)
   for (let i = 0; i < ordered.length; i++) {
     const base = ordered[i]
+    // A long wait for the connection is only given to the address that answered last time, or the last one left
+    const patient = i === ordered.length - 1 || base === preferred
     for (let attempt = 0; attempt < 2; attempt++) {
       const envelope = sealCompanionRequest(secret, deviceId, path, body, Date.now(), getRandomBytes)
-      const controller = new AbortController()
-      // The long wait is only given to the address that answered last time, or the last one left
-      const patient = i === ordered.length - 1 || base === preferred
-      const timer = setTimeout(
-        () => controller.abort(),
-        patient ? Math.max(15_000, opts?.slowAnswerMs ?? 0) : 2_500
-      )
-      const httpRes = await fetch(`${base}/api/companion`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(envelope),
-        signal: controller.signal
-      })
-        .then(async (resp) => ({ status: resp.status, json: await resp.json().catch(() => undefined) }))
-        .catch((err: unknown) => {
-          lastErr = err
-          return null
-        })
-        .finally(() => clearTimeout(timer))
-      const raw = httpRes ? httpRes.json : null
-      const reply = openCompanionReply(secret, envelope.n, raw)
+      if (opts?.signal?.aborted) throw new Error(PAIRING_STOPPED)
+      const hangUp = (): void => void cancelPost(envelope.n)
+      opts?.signal?.addEventListener('abort', hangUp)
+      const answer = await postJson(
+        `${base}/api/companion`,
+        JSON.stringify(envelope),
+        patient ? 10_000 : 2_500,
+        Math.max(15_000, opts?.slowAnswerMs ?? 0),
+        BRIDGE_REPLY_MAX_BYTES,
+        envelope.n
+      ).finally(() => opts?.signal?.removeEventListener('abort', hangUp))
+      const reply = openCompanionReply(secret, envelope.n, parseJson(answer.body))
       if (!reply) {
-        if (httpRes !== null) {
-          if (httpRes.status === 429 || httpRes.status === 503) {
-            const rawErr =
-              raw && typeof raw === 'object' && typeof (raw as { error?: unknown }).error === 'string'
-                ? (raw as { error: string }).error
-                : httpRes.status === 429
-                  ? 'Too many attempts. Try again in a minute.'
-                  : 'EveryBox Desktop is temporarily unavailable. Retrying…'
-            const retryErr = new Error(rawErr) as Error & { status?: number; retryable?: boolean }
-            retryErr.status = httpRes.status
-            retryErr.retryable = true
-            lastErr = retryErr
-          } else {
-            lastErr = new Error('The computer at that address did not answer as your paired EveryBox Desktop. If you unpaired this phone, pair it again.')
+        if (answer.status === 0) {
+          if (opts?.signal?.aborted) throw new Error(PAIRING_STOPPED)
+          if (answer.connected && opts?.once) {
+            throw new Error('EveryBox Desktop took the request but did not confirm it in time.')
           }
+          lastErr = new Error(BRIDGE_UNREACHABLE)
+        } else if (answer.status === 429 || answer.status === 503) {
+          lastErr = Object.assign(
+            new Error(
+              answer.status === 429
+                ? 'Too many attempts. Try again in a minute.'
+                : 'EveryBox Desktop is temporarily unavailable. Retrying…'
+            ),
+            { status: answer.status, retryable: true }
+          )
+        } else {
+          lastErr = new Error(answer.status === 401 && !deviceId ? LINK_USED : BRIDGE_REFUSED)
+          if (answer.status === 401 && deviceId) refusedKeys.set(`${deviceId} ${base}`, Date.now())
         }
         break
       }
       lastWorkingUrlByList.set(cacheKey, base)
+      refusedKeys.delete(`${deviceId} ${base}`)
       if (reply.status !== 200 || reply.body.ok === false) {
         const isRestartRetry =
           attempt === 0 &&
@@ -131,13 +163,15 @@ async function callBridge(
       return reply.body
     }
   }
-  if (lastErr instanceof Error && lastErr.name === 'AbortError') {
-    throw new Error('Could not reach EveryBox Desktop. Make sure your PC is awake and on the same Wi-Fi (or VPN).')
+  throw lastErr
+}
+
+function parseJson(text: string): unknown {
+  try {
+    return JSON.parse(text)
+  } catch {
+    return undefined
   }
-  if (lastErr instanceof Error) {
-    throw lastErr
-  }
-  throw new Error('Could not reach EveryBox Desktop.')
 }
 
 async function loadCredentials(mobileAccountId: string): Promise<CompanionCredentials> {
@@ -152,40 +186,82 @@ async function loadCredentials(mobileAccountId: string): Promise<CompanionCreden
 /**
  * Pairs with the desktop named by a pairing link that `parsePairingLink` accepted. The request is
  * sealed under the link's secret, so only the desktop that showed the QR code can answer it.
+ * `onCode` gets the code to show while the person confirms on the desktop that it shows the same one.
+ *
+ * Any computer can name itself with another desktop's id, so each account already paired is first
+ * asked about under the key it was given then. `provenAccountIds` holds the ones the new computer
+ * could answer for. (Asked before pairing, which replaces this phone's old key on the desktop.) Those
+ * accounts get the new key at once, so they keep working when the person leaves without choosing any.
+ *
+ * Aborting `signal` hangs up, which takes the question off the desktop.
  */
-export async function pairWithDesktopBridge(link: {
-  urls: string[]
-  secret: string
-  deviceName?: string
-}): Promise<{
+export async function pairWithDesktopBridge(
+  link: { urls: string[]; secret: string; deviceName?: string },
+  phoneAccounts: StoredAccount[] = [],
+  onCode?: (code: string) => void,
+  signal?: AbortSignal
+): Promise<{
   baseUrl: string
   credentials: CompanionCredentials
   hostName: string
   accounts: CompanionDesktopAccount[]
+  provenAccountIds: Set<string>
 }> {
   let phoneId = await getSecret('companion_phone_id')
   if (!phoneId) {
-    phoneId = Array.from(getRandomBytes(16), (b) => b.toString(16).padStart(2, '0')).join('')
+    phoneId = newRequestId()
     await setSecret('companion_phone_id', phoneId)
   }
   const baseUrl = link.urls.join(',')
-  const pairBody: Record<string, unknown> = { phoneId }
+  const provenAccountIds = new Set<string>()
+  const answered = new Map<string, boolean>()
+  for (const account of phoneAccounts) {
+    if (account.provider !== 'companion') continue
+    const saved = await loadCredentials(account.id).catch(() => null)
+    if (!saved) continue
+    if (!answered.has(saved.deviceId)) {
+      const proof = callBridge(baseUrl, saved.key, saved.deviceId, '/accounts', {}, { evenIfRefused: true, signal })
+      answered.set(saved.deviceId, await proof.then(() => true, () => false))
+    }
+    if (answered.get(saved.deviceId)) provenAccountIds.add(account.id)
+  }
+  const keys = newPairingKeys(getRandomBytes)
+  const pairBody: Record<string, unknown> = { phoneId, commitment: pairingCommitment(keys.publicKey) }
   if (typeof link.deviceName === 'string' && link.deviceName.trim()) {
     pairBody.deviceName = link.deviceName.trim().slice(0, 80)
   }
-  const data = await callBridge(baseUrl, link.secret, undefined, '/pair', pairBody)
+  const offer = await callBridge(baseUrl, link.secret, undefined, '/pair/start', pairBody, { once: true, signal }).catch((err: Error & { status?: number }) => {
+    // A desktop from before the codes: it left the link and the key this phone has as they were
+    if (err.status === 404) throw new Error(UPDATE_DESKTOP)
+    throw err
+  })
+  const agreed = typeof offer.desktopKey === 'string' ? agreePairing(keys.secretKey, keys.publicKey, offer.desktopKey, 'phone') : null
+  if (!agreed) throw new Error(UPDATE_DESKTOP)
+  onCode?.(agreed.code)
+  const reply = await callBridge(baseUrl, link.secret, undefined, '/pair/confirm', { phoneKey: keys.publicKey }, { once: true, slowAnswerMs: PAIRING_WAIT_MS, signal })
+  const data = openPairingAnswer(agreed.key, reply.answer)
+  if (!data) throw new Error('EveryBox could not confirm who answered. Pairing was stopped.')
   const accounts = (Array.isArray(data.accounts) ? data.accounts : []) as CompanionDesktopAccount[]
   const ids = new Set(accounts.map((a) => a.id))
   const emails = new Set(accounts.map((a) => String(a.email).trim().toLowerCase()))
   if (ids.size !== accounts.length || emails.size !== accounts.length) {
     throw new Error('EveryBox Desktop listed the same account twice. Pairing was stopped.')
   }
+  const credentials = { deviceId: String(data.deviceId), key: String(data.deviceKey), desktopId: String(data.desktopId) }
+  for (const accountId of provenAccountIds) {
+    if ((await loadCredentials(accountId)).desktopId === credentials.desktopId) await saveCompanionToken(accountId, credentials)
+  }
   return {
     baseUrl,
-    credentials: { deviceId: String(data.deviceId), key: String(data.deviceKey), desktopId: String(data.desktopId) },
+    credentials,
     hostName: typeof data.hostName === 'string' && data.hostName ? data.hostName : 'EveryBox Desktop',
-    accounts
+    accounts,
+    provenAccountIds
   }
+}
+
+function newRequestId(): string {
+  return Array.from(getRandomBytes(16), (b) => b.toString(16).padStart(2, '0')).join('')
 }
 
 export async function saveCompanionToken(accountId: string, credentials: CompanionCredentials): Promise<void> {
@@ -196,10 +272,12 @@ export interface CompanionAccountChoice {
   account: CompanionDesktopAccount
   /**
    * new: not on this phone yet; refresh: a companion account from this same desktop;
+   * unproven: the computer names itself as that desktop but could not answer under the key this
+   * phone holds from it, so connecting it is the person's decision;
    * direct: already signed in directly on this phone; other-desktop: a companion account paired
    * with a different desktop, which is never overwritten (remove it first).
    */
-  state: 'new' | 'refresh' | 'direct' | 'other-desktop'
+  state: 'new' | 'refresh' | 'unproven' | 'direct' | 'other-desktop'
   existing?: StoredAccount
 }
 
@@ -207,7 +285,8 @@ export interface CompanionAccountChoice {
 export async function planCompanionAccounts(
   desktopAccounts: CompanionDesktopAccount[],
   desktopId: string,
-  phoneAccounts: StoredAccount[]
+  phoneAccounts: StoredAccount[],
+  provenAccountIds: ReadonlySet<string> = new Set()
 ): Promise<CompanionAccountChoice[]> {
   const byEmail = new Map(phoneAccounts.map((a) => [a.email.trim().toLowerCase(), a]))
   const seen = new Set<string>()
@@ -235,7 +314,8 @@ export async function planCompanionAccounts(
         }
       }
       const sameDesktop = savedDesktopId === desktopId
-      choices.push({ account, state: sameDesktop ? 'refresh' : 'other-desktop', existing })
+      const state = !sameDesktop ? 'other-desktop' : provenAccountIds.has(existing.id) ? 'refresh' : 'unproven'
+      choices.push({ account, state, existing })
     }
   }
   return choices
@@ -296,6 +376,8 @@ interface CompanionWireThread {
     isRead?: boolean
     isStarred?: boolean
     isSelf: boolean
+    /** Whether the receiving mail server vouched for the sender's domain; absent from an older desktop */
+    senderVerified?: boolean
     listUnsubscribe?: string | null
     attachments?: Array<{
       id?: string
@@ -334,7 +416,7 @@ export function parseCompanionInvite(raw: unknown): MobileInvite | null {
     summary: text(v.summary, 500) || '(No title)',
     description: text(v.description, 2000),
     location: text(v.location, 500),
-    meetingUrl: /^https:\/\//i.test(text(v.meetingUrl, 2000)) ? text(v.meetingUrl, 2000) : undefined,
+    meetingUrl: meetingLink(text(v.meetingUrl, 2000))?.url,
     startIso,
     endIso,
     allDay: v.allDay === true,
@@ -404,8 +486,7 @@ function parseCompanionFolders(mobileAccountId: string, raw: unknown): MobileFol
 }
 
 function normalizeCompanionThreads(
-  threads: CompanionWireThread[] | undefined,
-  accountEmail: string
+  threads: CompanionWireThread[] | undefined
 ): GmailNormalizedMessage[] {
   const messages: GmailNormalizedMessage[] = []
   for (const t of threads || []) {
@@ -457,7 +538,9 @@ function normalizeCompanionThreads(
         isRead: typeof m.isRead === 'boolean' ? m.isRead : Boolean(t.isRead),
         isStarred: typeof m.isStarred === 'boolean' ? m.isStarred : Boolean(t.isStarred),
         isReplied: Boolean(t.isReplied),
-        isSelf: Boolean(m.isSelf) || (m.fromEmail || '').toLowerCase() === accountEmail.toLowerCase(),
+        // The desktop decides by where the server filed the message; a draft is the person's own as well
+        isSelf: Boolean(m.isSelf) || msgFolderRole === 'drafts',
+        senderVerified: m.senderVerified === true,
         attachments: (m.attachments || []).map((a) => ({
           id: a.id,
           filename: a.filename,
@@ -510,12 +593,13 @@ export interface CompanionSyncResult {
   inboxTruncated: boolean
   calendarFingerprint: string | null
   calendarSynced: boolean
+  /** The desktop had more events than fit in its reply, so one that is missing may still exist */
+  calendarCut: boolean
   unchanged: boolean
 }
 
 export async function syncCompanionAccount(opts: {
   mobileAccountId: string
-  accountEmail: string
   baseUrl: string
   desktopAccountId: string
   limit?: number
@@ -543,6 +627,7 @@ export async function syncCompanionAccount(opts: {
     inboxTruncated?: boolean
     calendarFingerprint?: string
     calendarSynced?: boolean
+    calendarCut?: boolean
     threads?: CompanionWireThread[]
     folders?: unknown
     calendarEvents?: Array<{
@@ -561,7 +646,7 @@ export async function syncCompanionAccount(opts: {
     }>
   }
 
-  const messages = normalizeCompanionThreads(data.threads, opts.accountEmail)
+  const messages = normalizeCompanionThreads(data.threads)
 
   const calendarEvents: StoredCalendarEventRow[] = (data.calendarEvents || []).map((ev) => ({
     id: `comp|${opts.mobileAccountId}|${ev.id}`,
@@ -575,7 +660,7 @@ export async function syncCompanionAccount(opts: {
     startAt: ev.startAt,
     endAt: ev.endAt,
     allDay: Boolean(ev.allDay),
-    meetingUrl: ev.meetingUrl,
+    meetingUrl: meetingLink(ev.meetingUrl)?.url,
     attendees: ev.attendees || [],
     source: 'companion' as StoredCalendarEventRow['source']
   }))
@@ -595,6 +680,7 @@ export async function syncCompanionAccount(opts: {
     inboxTruncated: Boolean(data.inboxTruncated),
     calendarFingerprint: typeof data.calendarFingerprint === 'string' ? data.calendarFingerprint : null,
     calendarSynced: Boolean(data.calendarSynced),
+    calendarCut: Boolean(data.calendarCut),
     unchanged: Boolean(data.unchanged)
   }
 }
@@ -649,7 +735,7 @@ export async function fetchCompanionFolderThreads(
     truncated?: unknown
   }
   return {
-    messages: normalizeCompanionThreads(data.threads, account.email),
+    messages: normalizeCompanionThreads(data.threads),
     threadIds: Array.isArray(data.threadIds)
       ? data.threadIds.filter((id): id is string => typeof id === 'string')
       : (data.threads || []).map((t) => t.id),
@@ -741,7 +827,7 @@ export async function sendCompanionMessage(opts: {
     inReplyTo: opts.inReplyTo,
     references: opts.references,
     threadId: opts.threadId
-  })
+  }, { once: true })
 }
 
 export async function createCompanionCalendarEvent(
@@ -762,6 +848,7 @@ export async function createCompanionCalendarEvent(
   }
   const creds = await loadCredentials(account.id)
   const data = await callBridge(account.imapHost, creds.key, creds.deviceId, '/calendar/create', {
+    requestId: newRequestId(),
     accountId: account.username,
     title: payload.title,
     startAt: payload.startAt,
@@ -771,7 +858,7 @@ export async function createCompanionCalendarEvent(
     description: payload.description,
     calendarId: payload.calendarId,
     attendees: payload.attendees
-  })
+  }, { once: true })
   return {
     ok: data.ok !== false,
     id: typeof data.id === 'string' ? data.id : undefined,
@@ -824,7 +911,7 @@ export async function createCompanionEventFromImplicit(
   const creds = await loadCredentials(account.id)
   const data = await callBridge(baseUrl, creds.key, creds.deviceId, '/calendar/create-from-implicit', {
     threadId: desktopThreadId
-  })
+  }, { once: true })
   return typeof data.id === 'string' ? data.id : null
 }
 
@@ -846,7 +933,7 @@ async function callInvite(
     threadId: ref.desktopThreadId,
     messageId: ref.desktopMessageId,
     ...extra
-  })
+  }, { once: path !== '/invite/conflicts' })
 }
 
 export async function respondCompanionInvite(
@@ -987,11 +1074,14 @@ export async function sendCompanionMessageWithExtras(
     draftMessageId?: string
     preserveDraftHtml?: boolean
     keepDraftAttachmentIds?: string[]
+    /** Names this message; the same on every try, so the desktop can tell a repeat from a new message */
+    requestId?: string
   }
 ): Promise<{ scheduledId?: string }> {
   const { baseUrl, desktopAccountId } = companionTarget(account)
   const creds = await loadCredentials(account.id)
   const data = await callBridge(baseUrl, creds.key, creds.deviceId, '/send', {
+    ...(message.requestId ? { requestId: message.requestId } : {}),
     accountId: desktopAccountId,
     to: message.to,
     cc: message.cc,
@@ -1007,7 +1097,8 @@ export async function sendCompanionMessageWithExtras(
     ...(message.draftMessageId ? { draftMessageId: message.draftMessageId } : {}),
     ...(message.preserveDraftHtml ? { preserveDraftHtml: true } : {}),
     ...(message.keepDraftAttachmentIds ? { keepDraftAttachmentIds: message.keepDraftAttachmentIds } : {})
-  })
+    // The desktop answers once the mail server has taken the whole message, attachments included
+  }, { once: true, slowAnswerMs: 60_000 })
   return { scheduledId: typeof data.scheduledId === 'string' ? data.scheduledId : undefined }
 }
 
@@ -1171,7 +1262,7 @@ export async function searchCompanionMail(
     truncated?: unknown
   }
   return {
-    messages: normalizeCompanionThreads(data.threads, account.email),
+    messages: normalizeCompanionThreads(data.threads),
     threadIds: Array.isArray(data.threadIds) ? data.threadIds.filter((id): id is string => typeof id === 'string') : [],
     truncated: data.truncated === true
   }

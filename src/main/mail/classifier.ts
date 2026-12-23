@@ -33,7 +33,9 @@ export function parseIcsInvite(rawIcs: string, accountEmail?: string): CalendarI
     let status: CalendarInvite['status'] = 'NEEDS-ACTION'
     if (method === 'CANCEL' || details.status === 'cancelled') {
       status = 'CANCELLED'
-    } else if (accountEmail) {
+    } else if (accountEmail && method === 'REPLY') {
+      // Only a reply states its attendee's answer. In a request the organizer writes these lines, so the
+      // person's own answer comes from their calendar or from what they chose here.
       const selfAtt = details.attendees.find(
         (a) => a.email && a.email.toLowerCase() === accountEmail.toLowerCase()
       )

@@ -15,7 +15,7 @@ import {
   shortWhen,
   type MobileSubscription
 } from '../src/data/workflowLogic'
-import { offerComposeAccount } from '../src/data/composeHandoff'
+import { offerCompose } from '../src/data/composeHandoff'
 import { actOnCompanionSubscription, companionDesktopAccountId, listCompanionSubscriptions } from '../src/sync/companionClient'
 import { ScreenHeader } from '../src/components/ScreenHeader'
 import { AccountBadge } from '../src/components/AccountBadge'
@@ -139,7 +139,7 @@ export default function SubscriptionsScreen(): React.JSX.Element {
     } else if (g.unsubscribeMailto) {
       // Some lists only take an email; the message is put ready to send from the same account
       // Sent from the account the list writes to, or the sender would not recognize the address
-      offerComposeAccount(g.accountId)
+      offerCompose({ accountId: g.accountId })
       router.push({
         pathname: '/compose',
         params: { to: g.unsubscribeMailto, subject: 'Unsubscribe', body: 'Please remove this address from your mailing list.' }

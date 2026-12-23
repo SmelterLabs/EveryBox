@@ -175,7 +175,7 @@ describe('answering an invite, per account type', () => {
       message(dropped, { id: 'acc-1|fwd', senderVerified: false, from: { name: 'Teammate', email: 'teammate@example.invalid' } }),
       'thread-1'
     )
-    db.upsertMessageAndThread(message(dropped, { id: 'acc-1|org', senderVerified: false }), 'thread-1')
+    db.upsertMessageAndThread(message(dropped, { id: 'acc-1|org', senderVerified: undefined }), 'thread-1')
     const byId = (id: string) => db.getThreadDetail('acc-1|thread-1')!.messages.find((m) => m.id === id)!.calendarInvite!
     expect(byId('acc-1|fwd').removedFromMeeting).toBeUndefined()
     expect(byId('acc-1|org')).toMatchObject({ removedFromMeeting: true, status: 'CANCELLED' })
@@ -199,8 +199,19 @@ describe('answering an invite, per account type', () => {
     expect(shown().status).toBe('ACCEPTED')
   })
 
+  it('still tells the organizer when the invite was added to the calendar first', async () => {
+    const manager = store(account({ provider: 'imap' }), invite())
+    expect((await manager.addInvite('acc-1|thread-1', 'acc-1|msg-1')).ok).toBe(true)
+    expect((await manager.respondToInvite('acc-1|thread-1', 'acc-1|msg-1', 'accepted')).ok).toBe(true)
+    expect(com.sendItip).toHaveBeenCalledTimes(1)
+    const reply = (com.sendItip.mock.calls[0] as unknown[])[2] as { toEmail: string; icsContent: string }
+    expect(reply.toEmail).toBe(ORGANIZER)
+    expect(reply.icsContent).toContain('UID:meeting-uid-1')
+    expect(shown().status).toBe('ACCEPTED')
+  })
+
   it('answers a Gmail invite on the matching Google Calendar event', async () => {
-    com.findGoogle.mockResolvedValueOnce({ id: 'acc-1|gcal|primary|ev' })
+    com.findGoogle.mockResolvedValueOnce(calendarEvent({ id: 'acc-1|gcal|primary|ev' }))
     com.respondGoogle.mockResolvedValueOnce({ ok: true, eventId: 'acc-1|gcal|primary|ev' })
     const manager = store(account({ provider: 'gmail' }), invite())
     expect((await manager.respondToInvite('acc-1|thread-1', 'acc-1|msg-1', 'declined')).ok).toBe(true)

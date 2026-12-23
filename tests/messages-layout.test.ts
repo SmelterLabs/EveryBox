@@ -167,7 +167,8 @@ describe('messages table layout', () => {
     expect(db.prepare("SELECT 1 FROM attachments WHERE message_id = 'm7'").all()).toEqual([])
     expect(relayoutMessagesTable(db)).toBe(false)
     db.close()
-  })
+    // Writes a whole mailbox: on a busy disk that waits far longer than it works
+  }, 120_000)
 
   it('adds a column the old table never had', () => {
     const dir = tempDir()

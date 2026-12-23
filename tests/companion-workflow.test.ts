@@ -1,3 +1,4 @@
+import { pairAsPhone } from './pairing-helper'
 import { createServer, request, type IncomingMessage, type Server, type ServerResponse } from 'http'
 import type { AddressInfo } from 'net'
 import { randomBytes } from 'crypto'
@@ -169,7 +170,7 @@ async function call(device: Device, path: string, body: Record<string, unknown> 
 
 async function pair(): Promise<Device> {
   const secret = new URL(bridge.generatePairingCode().link).searchParams.get('s') ?? ''
-  const res = await call({ secret }, '/pair', { phoneId: 'phone-1' })
+  const res = await pairAsPhone(bridge, call, secret, { phoneId: 'phone-1' })
   return { secret: String(res.json.deviceKey), deviceId: String(res.json.deviceId) }
 }
 

@@ -1,5 +1,6 @@
+import { createHash } from 'crypto'
 import type ICAL from 'ical.js'
-import { getIcal } from './ical-loader'
+import { getIcal, withinRecurLimits, type RecurAllowance } from './ical-loader'
 import { decodeHtmlEntities } from '../../shared/html-entities'
 import { walkHtml } from '../../shared/html-text'
 import type { CalendarEvent } from '../../shared/types'
@@ -19,6 +20,11 @@ const MAX_LOCATION_CHARS = 4096
 const MAX_NAME_CHARS = 512
 const MAX_ATTENDEES = 500
 const MAX_ATTACHMENTS = 50
+// An id is stored twice with every occurrence; a longer one is kept as its hash
+const MAX_UID_CHARS = 512
+const MAX_MISSING_LINKS = 20
+// ical.js walks a duration month by month, so one longer than this (ten years) is not used
+const MAX_DURATION_SECONDS = 10 * 366 * 24 * 3600
 
 // A value longer than MAX_URL_CHARS is not a link and comes back empty
 export function cleanExtractedUrl(raw: string): string {
@@ -145,13 +151,11 @@ export function normalizeEventDescription(
   rawDescription?: string,
   rawHtml?: string
 ): { description: string; descriptionHtml?: string } {
-  const htmlCandidate = rawHtml?.trim()
-    ? rawHtml.trim()
-    : rawDescription && looksLikeHtml(rawDescription)
-      ? rawDescription.trim()
-      : undefined
+  const cutHtml = rawHtml?.slice(0, MAX_DESCRIPTION_CHARS).trim()
+  const cutText = rawDescription?.slice(0, MAX_DESCRIPTION_CHARS).trim()
+  const htmlCandidate = cutHtml || (cutText && looksLikeHtml(cutText) ? cutText : undefined)
 
-  let plain = rawDescription ? rawDescription.trim() : ''
+  let plain = cutText || ''
   if (plain && looksLikeHtml(plain)) {
     plain = htmlToPlainTextWithLinks(plain)
   }
@@ -162,8 +166,8 @@ export function normalizeEventDescription(
       plain = htmlPlain
     } else {
       // Ensure any important http(s) hrefs present in HTML (e.g. Teams join links) are not missing from plain text
-      const missingHrefs = extractHrefUrls(htmlCandidate).filter((u) => !plain.includes(u))
-      const importantMissing = missingHrefs.filter((u) => MEETING_URL_REGEX.test(u))
+      const meetingLinks = [...new Set(extractHrefUrls(htmlCandidate))].filter((u) => MEETING_URL_REGEX.test(u))
+      const importantMissing = meetingLinks.slice(0, MAX_MISSING_LINKS).filter((u) => !plain.includes(u))
       if (importantMissing.length > 0) {
         plain = `${plain}\n\n${importantMissing.join('\n')}`.trim()
       }
@@ -237,15 +241,33 @@ function filenameFromUrl(url: string): string {
   }
 }
 
-export function extractIcsVEventDetails(vevent: ICAL.Component): ParsedIcsVEventDetails | null {
+/** Throws when the event's dates take too long to work out (see withinRecurLimits). */
+export function extractIcsVEventDetails(
+  vevent: ICAL.Component,
+  allowance?: RecurAllowance
+): ParsedIcsVEventDetails | null {
   const ical = getIcal()
-  const ev = new ical.Event(vevent)
-  if (!ev.startDate) return null
+  const duration = vevent.getFirstPropertyValue('duration') as ICAL.Duration | null
+  if (duration && !(Math.abs(duration.toSeconds()) <= MAX_DURATION_SECONDS)) vevent.removeAllProperties('duration')
 
-  const startAt = ev.startDate.toJSDate().getTime()
-  const rawEndAt = ev.endDate ? ev.endDate.toJSDate().getTime() : startAt + 3600_000
+  // Converting a date can expand the rules of the time zone the calendar defines for it
+  const times = withinRecurLimits(() => {
+    // Without the option, every event would gather the changed occurrences of all the others
+    const event = new ical.Event(vevent, { exceptions: [] })
+    if (!event.startDate) return null
+    const recurrenceId = vevent.getFirstPropertyValue('recurrence-id') as ICAL.Time | null
+    return {
+      event,
+      startAt: event.startDate.toJSDate().getTime(),
+      rawEndAt: event.endDate.toJSDate().getTime(),
+      recurrenceIdMs: typeof recurrenceId?.toJSDate === 'function' ? recurrenceId.toJSDate().getTime() : undefined
+    }
+  }, allowance)
+  if (!times) return null
+  const { event: ev, startAt, rawEndAt, recurrenceIdMs } = times
   const endAt = rawEndAt > startAt ? rawEndAt : startAt + 3600_000
-  const uid = ev.uid || `${startAt}-${ev.summary || 'event'}`
+  const fullUid = ev.uid || `${startAt}-${ev.summary || 'event'}`
+  const uid = fullUid.length > MAX_UID_CHARS ? createHash('sha256').update(fullUid).digest('hex') : fullUid
 
   // Description + X-ALT-DESC (HTML)
   const altDescProp = vevent.getFirstProperty('x-alt-desc')
@@ -340,12 +362,6 @@ export function extractIcsVEventDetails(vevent: ICAL.Component): ParsedIcsVEvent
 
   const statusProp = vevent.getFirstPropertyValue('status')
   const status = normalizeEventStatus(statusProp ? String(statusProp) : undefined)
-
-  const recIdProp = vevent.getFirstPropertyValue('recurrence-id')
-  let recurrenceIdMs: number | undefined
-  if (recIdProp && typeof (recIdProp as ICAL.Time).toJSDate === 'function') {
-    recurrenceIdMs = (recIdProp as ICAL.Time).toJSDate().getTime()
-  }
 
   return {
     uid,

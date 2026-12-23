@@ -65,10 +65,11 @@ const REPLY_SUBJECT = /^\s*(accepted|tentatively accepted|tentative|declined)\s*
 
 /**
  * The user's latest answer found in the conversation itself: their own meeting reply sent after the
- * invite (an iTIP REPLY, or an "Accepted:" / "Declined:" response another app sent for them).
+ * invite (an iTIP REPLY, or an "Accepted:" / "Declined:" response another app sent for them). Anyone can
+ * write the user's address into From, so a message outside Sent counts only when the mail server vouched for it.
  */
 export function findOwnAnswerInThread(
-  messages: Pick<Message, 'date' | 'isSent' | 'from' | 'subject' | 'calendarInvite'>[],
+  messages: Pick<Message, 'date' | 'isSent' | 'from' | 'subject' | 'calendarInvite' | 'senderVerified'>[],
   invite: Pick<CalendarInvite, 'uid'>,
   inviteDate: number,
   selfEmail: string | undefined
@@ -76,7 +77,7 @@ export function findOwnAnswerInThread(
   let latest: { date: number; answer: InviteAnswer } | undefined
   for (const m of messages) {
     if (m.date < inviteDate) continue
-    const fromSelf = m.isSent || sameEmail(m.from?.email, selfEmail)
+    const fromSelf = m.isSent || (Boolean(m.senderVerified) && sameEmail(m.from?.email, selfEmail))
     if (!fromSelf) continue
     let answer: InviteAnswer | undefined
     const ci = m.calendarInvite

@@ -443,3 +443,35 @@ describe('week and month layout', () => {
     expect(logic.firstBusyHour([[{ startMin: 14 * 60 }]])).toBe(8)
   })
 })
+
+describe('the meeting link a Join button offers', () => {
+  it('names the host the link really opens', () => {
+    expect(logic.meetingLink('https://meet.google.com/abc-defg-hij')).toEqual({
+      url: 'https://meet.google.com/abc-defg-hij',
+      host: 'meet.google.com'
+    })
+    for (const url of ['https://Zoom.us:443/j/1?pwd=a%40b#x', 'https://teams.microsoft.com/l/meetup-join/19%3a@thread.v2/0']) {
+      const link = logic.meetingLink(url)
+      expect(link?.host).toBe(new URL(url).hostname)
+      expect(link?.url).toBe(url)
+    }
+  })
+
+  it('refuses a link whose host can be read in two ways, and anything but https', () => {
+    for (const url of [
+      'https://x@zoom.us:443@evil.example/j/1',
+      'https://evil.example\\@zoom.us/j/1',
+      'https://zoom.us\\.evil.example/',
+      'https://zoom.us@evil.example/',
+      'https://zoom.us /j',
+      'https://zoom.us/j\nx',
+      'https://\u0437oom.us/j',
+      'http://zoom.us/j/1',
+      'javascript:alert(1)',
+      'https://',
+      undefined
+    ]) {
+      expect(logic.meetingLink(url), String(url)).toBeNull()
+    }
+  })
+})

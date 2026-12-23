@@ -224,7 +224,8 @@ export const PhoneSyncTab: React.FC<PhoneSyncTabProps> = ({
                     <li>
                       2. Tap the <strong>EveryBox</strong> link, check the address it shows and tap Pair with Desktop.
                     </li>
-                    <li>3. Confirm which accounts to mirror (all are selected by default).</li>
+                    <li>3. Compare the code on your phone with the one this computer shows, and confirm it here.</li>
+                    <li>4. On the phone, pick which accounts to mirror (new ones are selected).</li>
                   </ol>
                   <div className="pt-1 text-[11px]" style={{ color: 'var(--text-muted)' }}>
                     Code expires in 5 minutes · Carries your local Wi-Fi

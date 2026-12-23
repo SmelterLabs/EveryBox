@@ -45,6 +45,8 @@ export interface NativeImapMessage {
   references?: string | null
   listUnsubscribe?: string | null
   autoSubmitted?: boolean
+  /** The Authentication-Results and Received lines at the top of the headers, as `judgeSender` reads them */
+  senderCheckHeaders?: string | null
   fromName: string
   fromEmail: string
   to: NativeImapAddress[]
@@ -69,6 +71,16 @@ export interface NativeImapMessage {
 export interface NativeHttpsResponse {
   status: number
   location: string | null
+  body: string
+  /** The server was reached at an address outside the public internet (this device, a local network, a VPN) */
+  privateAddress?: boolean
+}
+
+export interface NativePostResponse {
+  /** False when nothing at the address took the connection, so the request was never sent */
+  connected: boolean
+  /** 0 when no whole answer came */
+  status: number
   body: string
 }
 
@@ -176,7 +188,9 @@ interface EveryBoxMailNativeModuleType {
     accountsJson: string
   ): Promise<boolean>
   triggerBackgroundSyncNow(): Promise<boolean>
-  httpsGetWithoutRedirects(url: string, maxBytes: number, timeoutMs: number): Promise<NativeHttpsResponse>
+  httpsGetWithoutRedirects(url: string, maxBytes: number, timeoutMs: number, publicOnly: boolean): Promise<NativeHttpsResponse>
+  postJson(url: string, json: string, connectTimeoutMs: number, timeoutMs: number, maxBytes: number, id: string): Promise<NativePostResponse>
+  cancelPost(id: string): Promise<boolean>
 }
 
 const NativeModule = requireOptionalNativeModule<EveryBoxMailNativeModuleType>('EveryBoxMailNative')
@@ -229,8 +243,30 @@ export function hasSecret(key: string): Promise<boolean> {
   return requireNative().hasSecret(key)
 }
 
-export function httpsGetWithoutRedirects(url: string, maxBytes: number, timeoutMs: number): Promise<NativeHttpsResponse> {
-  return requireNative().httpsGetWithoutRedirects(url, maxBytes, timeoutMs)
+/** With `publicOnly`, a server whose name leads to a private address is refused before anything is sent to it. */
+export function httpsGetWithoutRedirects(
+  url: string,
+  maxBytes: number,
+  timeoutMs: number,
+  publicOnly: boolean
+): Promise<NativeHttpsResponse> {
+  return requireNative().httpsGetWithoutRedirects(url, maxBytes, timeoutMs, publicOnly)
+}
+
+/** One JSON POST that follows no redirect, is never repeated, and stops at a size and a time limit, or at `cancelPost(id)`. */
+export function postJson(
+  url: string,
+  json: string,
+  connectTimeoutMs: number,
+  timeoutMs: number,
+  maxBytes: number,
+  id: string
+): Promise<NativePostResponse> {
+  return requireNative().postJson(url, json, connectTimeoutMs, timeoutMs, maxBytes, id)
+}
+
+export function cancelPost(id: string): Promise<boolean> {
+  return requireNative().cancelPost(id)
 }
 
 export function testImapConnection(config: NativeImapConfig): Promise<NativeTestConnectionResult> {

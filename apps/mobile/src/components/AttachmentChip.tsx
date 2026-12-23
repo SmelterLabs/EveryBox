@@ -2,7 +2,7 @@ import React, { useState } from 'react'
 import { ActivityIndicator, Pressable, StyleSheet, Text, View } from 'react-native'
 import * as Haptics from 'expo-haptics'
 import { AlertCircle, Paperclip, Share2 } from 'lucide-react-native'
-import type { EveryBoxThemeTokens } from '@everybox/shared'
+import { stripHiddenCharacters, type EveryBoxThemeTokens } from '@everybox/shared'
 import {
   downloadAttachment,
   openCachedAttachment,
@@ -49,6 +49,8 @@ export const AttachmentChip: React.FC<{
   }
 
   const percent = Math.round(progress * 100)
+  // A sender-written name could otherwise read backwards and pass for another type of file
+  const name = stripHiddenCharacters(attachment.filename)
   return (
     <View
       style={[
@@ -60,13 +62,13 @@ export const AttachmentChip: React.FC<{
         onPress={() => void run('open')}
         disabled={Boolean(busy)}
         accessibilityRole="button"
-        accessibilityLabel={`Open ${attachment.filename}, ${attachment.sizeLabel}`}
+        accessibilityLabel={`Open ${name}, ${attachment.sizeLabel}`}
         accessibilityState={{ busy: busy === 'open' }}
         style={({ pressed }) => [styles.main, { opacity: pressed ? 0.7 : 1 }]}
       >
         {failed ? <AlertCircle size={14} color={theme.danger} /> : <Paperclip size={14} color={theme.accentText} />}
         <Text numberOfLines={1} style={[styles.name, { color: theme.textPrimary }]}>
-          {attachment.filename}
+          {name}
         </Text>
         <Text style={[styles.size, { color: theme.textMuted }]}>
           {busy ? (percent > 0 && percent < 100 ? `${percent}%` : 'Getting…') : failed ? 'Tap to retry' : attachment.sizeLabel}
@@ -77,7 +79,7 @@ export const AttachmentChip: React.FC<{
         onPress={() => void run('share')}
         disabled={Boolean(busy)}
         accessibilityRole="button"
-        accessibilityLabel={`Share ${attachment.filename}`}
+        accessibilityLabel={`Share ${name}`}
         hitSlop={6}
         style={({ pressed }) => [styles.share, { opacity: pressed ? 0.6 : 1 }]}
       >

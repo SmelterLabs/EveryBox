@@ -50,21 +50,21 @@ const MIME_TO_EXT: Record<string, string> = {
 export function extensionFromMimeType(mimeType?: string | null): string {
   if (!mimeType) return ''
   const base = mimeType.split(';')[0].trim().toLowerCase()
-  return MIME_TO_EXT[base] || ''
+  return Object.hasOwn(MIME_TO_EXT, base) ? MIME_TO_EXT[base] : ''
 }
 
 /**
- * Extracts a clean lowercase dotted extension (e.g. ".pdf") from a filename,
- * falling back to the attachment's MIME type when the filename has no extension.
+ * The lowercase dotted extension (e.g. ".pdf") the file will be saved with: the name is cleaned like
+ * sanitizeAttachmentFilename in the main process does. The sender's MIME type counts only when the name has
+ * no extension at all, so it never covers up another type.
  */
 export function resolveAttachmentExtension(filename: string, mimeType?: string | null): string {
-  const trimmed = (filename || '').trim()
-  const lastDot = trimmed.lastIndexOf('.')
-  if (lastDot > 0 && lastDot < trimmed.length - 1) {
-    const candidate = trimmed.slice(lastDot).toLowerCase()
-    if (/^\.[a-z0-9]{1,12}$/.test(candidate)) {
-      return candidate
-    }
-  }
-  return extensionFromMimeType(mimeType)
+  const name = (filename || '')
+    .normalize('NFKC')
+    .replace(/[\p{Cc}\p{Cf}\p{Cs}\p{Default_Ignorable_Code_Point}]/gu, '')
+    .replace(/^[\s\p{Z}]+|[.\s\p{Z}]+$/gu, '')
+  const lastDot = name.lastIndexOf('.')
+  if (lastDot <= 0) return extensionFromMimeType(mimeType)
+  const extension = name.slice(lastDot).toLowerCase()
+  return /^\.[a-z0-9]{1,12}$/.test(extension) ? extension : ''
 }

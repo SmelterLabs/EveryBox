@@ -1,9 +1,14 @@
 import { discardPickedFiles, readFileBase64, readFileChunkBase64 } from '../data/attachmentFiles'
-import { extractCompanionDraftIds, type OutgoingAttachment, type SourceDraftRef } from '../data/composeLogic'
+import { extractCompanionDraftIds, recipientsIn, type OutgoingAttachment, type SourceDraftRef } from '../data/composeLogic'
 import {
   classifyCategory,
+  cleanEmailAddress,
   cleanSnippet,
+  detectScamWarning,
   extractSignInCode,
+  judgeSender,
+  learnAuthServerOverTime,
+  stripHiddenCharacters,
   stripTrackingPixels
 } from '@everybox/shared'
 import {
@@ -18,11 +23,14 @@ import {
 import {
   deleteMessagesByRemoteIds,
   deleteThreadsLocally,
+  getKvSetting,
+  setKvSetting,
   getActiveMutationGuard,
   getMessageRemoteRef,
   getMobileDb,
   listAccounts,
   loadThreadMessages,
+  listInboxWithoutSenderVerdict,
   listKnownImapUidsByFolder,
   listKnownMessageKeysForAccount,
   listPendingQueueForAccount,
@@ -35,6 +43,7 @@ import {
   reconcileFolderThreads,
   reconcileInboxThreads,
   replaceFoldersForAccount,
+  setSenderVerdicts,
   updateAccountSyncMeta,
   updateImapMessageFlags,
   updateMessagesByRemoteId,
@@ -58,12 +67,16 @@ import {
   applyGmailMutation,
   applyGmailThreadMutation,
   deleteGmailDraftMessage,
+  fetchGmailSenderHeaders,
+  GMAIL_AUTH_SERVER,
   sendGmailMessage,
   syncGmailAccount,
   type GmailNormalizedMessage
 } from './gmailRest'
 import {
   applyMicrosoftMutation,
+  fetchMicrosoftSenderHeaders,
+  MICROSOFT_AUTH_SERVER,
   sendMicrosoftMessage,
   syncMicrosoftAccount
 } from './graphDelta'
@@ -97,31 +110,9 @@ function parseSpecialFolders(json?: string): Record<string, string> {
   }
 }
 
-/** Known message keys for companion delta sync, scaled well past the old 1,000-entry cap. */
-function listKnownCompanionMessageKeys(accountId: string, maxKeys = 25_000): string[] {
-  try {
-    const db = getMobileDb()
-    const rows = db.getAllSync<{ id: string; message_id_header: string }>(
-      `SELECT id, message_id_header FROM messages
-       WHERE account_id = ? AND (body_text <> '' OR body_html <> '')
-       ORDER BY sent_at DESC LIMIT ?;`,
-      [accountId, maxKeys]
-    )
-    const keys = new Set<string>()
-    const prefix = `${accountId}|`
-    for (const r of rows) {
-      if (r.id.startsWith(prefix)) {
-        const suffix = r.id.slice(prefix.length)
-        if (suffix) keys.add(suffix)
-      }
-      if (r.message_id_header) keys.add(r.message_id_header)
-      if (keys.size >= maxKeys) break
-    }
-    return Array.from(keys)
-  } catch {
-    return listKnownMessageKeysForAccount(accountId)
-  }
-}
+// How many messages the desktop is told this device already holds, newest first
+const MAX_KNOWN_MESSAGES = 25_000
+
 function listKnownThreadDates(accountId: string): Map<string, number> {
   const db = getMobileDb()
   const rows = db.getAllSync<{ id: string; last_message_at: number }>(
@@ -145,12 +136,14 @@ async function notifyNewUnreadThreads(
     const before = previousDates.get(t.id)
     if (before !== undefined && t.lastMessageAt <= before) continue
     if (t.folderRole !== 'inbox' || t.isRead) continue
+    // Cleaned as it is when stored, so a name cannot reorder, hide or push away the text beside it
+    const from = cleanEmailAddress({ name: t.latestFromName.replace(/\s+/g, ' ').trim().slice(0, 80), email: t.latestFromEmail })
     await showMailNotification({
       threadId: t.id,
-      senderName: t.latestFromName,
-      senderEmail: t.latestFromEmail,
-      subject: t.subject,
-      snippet: t.snippet,
+      senderName: from.name || from.email,
+      senderEmail: from.email,
+      subject: stripHiddenCharacters(t.subject),
+      snippet: stripHiddenCharacters(t.snippet),
       accountName: account.name,
       category: t.category,
       signInCode: t.signInCode
@@ -164,13 +157,22 @@ function isPermanentQueueError(err: unknown, message: string): boolean {
   if (status === 400 || status === 404) return true
   if (/\b(?:400|404)\b/.test(message)) return true
   if (
-    /unknown thread|unknown account|unknown destination|not found|move the conversation to trash first|invalid thread|cannot be moved to that folder/i.test(
+    /unknown thread|unknown account|unknown destination|not found|move the conversation to trash first|has no trash folder|invalid thread|cannot be moved to that folder/i.test(
       message
     )
   ) {
     return true
   }
   return false
+}
+
+// Kept across restarts, so a message that never arrives is given up even when the app is closed often
+function loadFailedFetches(accountId: string): Record<string, number> {
+  try {
+    return JSON.parse(getKvSetting(`gmailFailedFetches:${accountId}`) || '{}') as Record<string, number>
+  } catch {
+    return {}
+  }
 }
 
 async function drainOfflineQueue(account: StoredAccount): Promise<{ flushed: number; errors: string[] }> {
@@ -199,6 +201,15 @@ async function drainOfflineQueue(account: StoredAccount): Promise<{ flushed: num
           scheduleAt?: number
           sourceDraft?: SourceDraftRef
         }
+        // An older version of the app stored a recipient as it was typed
+        const plain = (list: string[]): string[] =>
+          list.flatMap((entry) => {
+            const found = recipientsIn(entry)
+            return found.length > 0 ? found : [entry]
+          })
+        payload.to = plain(payload.to)
+        payload.cc = payload.cc && plain(payload.cc)
+        payload.bcc = payload.bcc && plain(payload.bcc)
         const files = Array.isArray(payload.attachments) ? payload.attachments : []
         if (files.length > 0 && account.provider !== 'companion' && account.provider !== 'gmail') {
           throw new Error('This account cannot send attachments from this device yet.')
@@ -272,6 +283,7 @@ async function drainOfflineQueue(account: StoredAccount): Promise<{ flushed: num
             threadId: remoteThreadId,
             attachments: uploads,
             scheduleAt: payload.scheduleAt,
+            requestId: item.id,
             ...(companionDraft
               ? {
                   draftThreadId: companionDraft.desktopThreadId,
@@ -367,7 +379,8 @@ async function drainOfflineQueue(account: StoredAccount): Promise<{ flushed: num
         if (account.provider === 'gmail') {
           const sep = (payload.threadId || item.entityId || '').indexOf('::')
           const gmailThreadId = sep >= 0 ? (payload.threadId || item.entityId).slice(sep + 2) : ''
-          if (gmailThreadId) {
+          // Gmail deletes a whole thread wherever its messages are, so the trashed ones are named
+          if (gmailThreadId && mutAction !== 'delete') {
             await applyGmailThreadMutation(account.id, mutAction, gmailThreadId)
           } else {
             await Promise.all(
@@ -416,7 +429,7 @@ async function drainOfflineQueue(account: StoredAccount): Promise<{ flushed: num
                   ? specialFolders.inbox || 'INBOX'
                   : null
           // Without a destination folder nothing is touched on the server, so mail is never deleted by accident
-          if ((mutAction === 'archive' || mutAction === 'trash') && !targetFolder) {
+          if (((mutAction === 'archive' || mutAction === 'trash') && !targetFolder) || (mutAction === 'delete' && !specialFolders.trash)) {
             throw new Error(
               `This account has no ${mutAction === 'archive' ? 'Archive' : 'Trash'} folder, so the message was left where it is.`
             )
@@ -427,6 +440,9 @@ async function drainOfflineQueue(account: StoredAccount): Promise<{ flushed: num
           const uidsByFolder = new Map<string, number[]>()
           for (const t of targets) {
             if (t.uid && t.folderPath) {
+              // Deleting for good reaches only the Trash folder, whatever was queued (older versions named
+              // every message of the conversation)
+              if (mutAction === 'delete' && t.folderPath.toLowerCase() !== specialFolders.trash?.toLowerCase()) continue
               if (
                 mutAction === 'unarchive' &&
                 targetFolder &&
@@ -463,6 +479,11 @@ async function drainOfflineQueue(account: StoredAccount): Promise<{ flushed: num
   }
 
   return { flushed, errors }
+}
+
+/** The warning a conversation carries when the sender of its newest received message looks like an imitation. */
+function scamWarningFor(m: { isSelf: boolean; fromName: string; fromEmail: string; subject: string }): string | null {
+  return m.isSelf ? null : detectScamWarning({ name: m.fromName, email: m.fromEmail }, m.subject) ?? null
 }
 
 function buildRecordsFromNormalized(
@@ -543,7 +564,10 @@ function buildRecordsFromNormalized(
           ? null
           : extractSignInCode(latest.subject, latest.bodyText || latest.snippet) ?? null
 
-    const scamWarning = latest.threadScamWarning ?? latestExternal.threadScamWarning ?? null
+    const scamWarning =
+      account.provider === 'companion'
+        ? latest.threadScamWarning ?? latestExternal.threadScamWarning ?? null
+        : scamWarningFor(latestExternal)
     const threadListUnsubscribe =
       latest.threadListUnsubscribe ?? latestExternal.listUnsubscribe ?? latest.listUnsubscribe ?? null
 
@@ -582,6 +606,7 @@ function buildRecordsFromNormalized(
         attachmentsJson: JSON.stringify(m.attachments),
         sentAt: m.sentAt,
         isSelf: m.isSelf,
+        senderVerified: m.senderVerified,
         isRead: m.isRead,
         isStarred: m.isStarred,
         isReplied: m.isReplied
@@ -625,6 +650,30 @@ function buildRecordsFromNormalized(
   }
 
   return { threads: threadRecords, messages: messageRecords }
+}
+
+/**
+ * Asks the mail service who sent the newest stored Inbox mail that has no answer to that yet: what just came in
+ * without one, and mail stored by an older version. The rest waits for the next syncs, as does everything when
+ * the service does not answer.
+ */
+async function judgeStoredSenders(
+  account: StoredAccount,
+  server: string,
+  readHeaders: (accountId: string, remoteIds: string[]) => Promise<Map<string, string>>
+): Promise<void> {
+  const stored = listInboxWithoutSenderVerdict(account.id, 40)
+  if (stored.length === 0) return
+  try {
+    const headers = await readHeaders(account.id, stored.map((m) => m.remoteId))
+    setSenderVerdicts(
+      stored
+        .filter((m) => headers.has(m.remoteId))
+        .map((m) => ({ id: m.id, verified: judgeSender(headers.get(m.remoteId)!, m.fromEmail, server).verified === true }))
+    )
+  } catch (err) {
+    console.warn('[EveryBox] The senders of stored mail could not be checked:', err instanceof Error ? err.message : String(err))
+  }
 }
 
 // The sync each account is running or waiting for, if any, and when it was asked for
@@ -683,7 +732,7 @@ export function syncFolderContents(accountId: string, folder: MobileFolder): Pro
     const drained = await drainOfflineQueue(account)
     if (drained.flushed > 0) companionMailSyncTokens.delete(account.id)
     const res = await fetchCompanionFolderThreads(account, folder, {
-      knownMessageIds: listKnownCompanionMessageKeys(account.id)
+      knownMessageIds: listKnownMessageKeysForAccount(account.id, MAX_KNOWN_MESSAGES)
     })
     const { threads, messages } = buildRecordsFromNormalized(account, res.messages)
     if (threads.length > 0 || messages.length > 0) {
@@ -725,7 +774,7 @@ export async function searchDesktopMail(
     accounts.map(async (account) => {
       try {
         const res = await searchCompanionMail(account, query, filters, {
-          knownMessageIds: listKnownCompanionMessageKeys(account.id),
+          knownMessageIds: listKnownMessageKeysForAccount(account.id, MAX_KNOWN_MESSAGES),
           includeTrashAndJunk: opts.includeTrashAndJunk
         })
         const { threads, messages } = buildRecordsFromNormalized(account, res.messages)
@@ -839,7 +888,8 @@ async function syncAccountNow(
         accountId: account.id,
         accountEmail: account.email,
         historyId: account.gmailHistoryId,
-        reconcileInbox
+        reconcileInbox,
+        failedFetches: loadFailedFetches(account.id)
       })
       const { threads, messages } = buildRecordsFromNormalized(account, res.messages)
       const db = getMobileDb()
@@ -860,6 +910,7 @@ async function syncAccountNow(
       if (threads.length > 0 || messages.length > 0) {
         upsertSyncedThreadsAndMessages(threads, messages)
       }
+      await judgeStoredSenders(account, GMAIL_AUTH_SERVER, fetchGmailSenderHeaders)
       // Reconcile local inbox threads that were archived or trashed on another device
       let reconciledCount = 0
       if (res.inboxThreadIds !== null) {
@@ -876,17 +927,23 @@ async function syncAccountNow(
         gmailHistoryId: res.historyId,
         syncBackoffUntil: null
       })
+      setKvSetting(`gmailFailedFetches:${account.id}`, JSON.stringify(res.failedFetches ?? {}))
       await notifyNewUnreadThreads(account, previousThreadIds, threads)
       return { syncedCount: messages.length + res.deletedRemoteIds.length + reconciledCount }
     }
 
     if (account.provider === 'microsoft') {
       let existingDelta: string | null = null
+      // Set while the mail that was already there when the account was added is still coming in
+      let fillingUp = false
       if (account.graphDeltaLinksJson) {
         try {
-          existingDelta = (JSON.parse(account.graphDeltaLinksJson) as { inbox?: string }).inbox ?? null
+          const saved = JSON.parse(account.graphDeltaLinksJson) as { inbox?: string; fillingUp?: boolean }
+          existingDelta = saved.inbox ?? null
+          fillingUp = saved.fillingUp === true
         } catch {}
       }
+      let fromStart = existingDelta === null
       let res = await syncMicrosoftAccount({
         accountId: account.id,
         accountEmail: account.email,
@@ -898,6 +955,7 @@ async function syncAccountNow(
           syncStatus: 'syncing',
           graphDeltaLinksJson: ''
         })
+        fromStart = true
         res = await syncMicrosoftAccount({
           accountId: account.id,
           accountEmail: account.email,
@@ -915,14 +973,17 @@ async function syncAccountNow(
       if (threads.length > 0 || messages.length > 0) {
         upsertSyncedThreadsAndMessages(threads, messages)
       }
+      await judgeStoredSenders(account, MICROSOFT_AUTH_SERVER, fetchMicrosoftSenderHeaders)
       updateAccountSyncMeta(account.id, {
         syncStatus: 'idle',
         lastSyncAt: Date.now(),
         lastError: null,
-        graphDeltaLinksJson: res.deltaLink ? JSON.stringify({ inbox: res.deltaLink }) : '',
+        graphDeltaLinksJson: res.deltaLink
+          ? JSON.stringify({ inbox: res.deltaLink, fillingUp: !res.caughtUp && (fromStart || fillingUp) })
+          : '',
         syncBackoffUntil: null
       })
-      await notifyNewUnreadThreads(account, previousThreadIds, threads)
+      if (!fillingUp) await notifyNewUnreadThreads(account, previousThreadIds, threads)
       return { syncedCount: messages.length + removedCount + res.flagUpdates.length }
     }
 
@@ -931,10 +992,9 @@ async function syncAccountNow(
       const now = Date.now()
       const lastCal = lastCompanionCalSyncAt.get(account.id) ?? 0
       const includeCalendar = forceFull || now - lastCal >= COMPANION_CAL_SYNC_MS
-      const knownMessageIds = listKnownCompanionMessageKeys(account.id)
+      const knownMessageIds = listKnownMessageKeysForAccount(account.id, MAX_KNOWN_MESSAGES)
       const res = await syncCompanionAccount({
         mobileAccountId: account.id,
-        accountEmail: account.email,
         baseUrl: account.imapHost,
         desktopAccountId: account.username,
         mailSyncToken: forceFull ? null : companionMailSyncTokens.get(account.id) ?? null,
@@ -978,11 +1038,13 @@ async function syncAccountNow(
         if (res.calendarEvents.length > 0) {
           upsertCalendarEvents(res.calendarEvents)
         }
-        pruneCalendarEvents(
-          account.id,
-          'companion',
-          res.calendarEvents.map((e) => e.id)
-        )
+        if (!res.calendarCut) {
+          pruneCalendarEvents(
+            account.id,
+            'companion',
+            res.calendarEvents.map((e) => e.id)
+          )
+        }
       }
       updateAccountSyncMeta(account.id, {
         syncStatus: 'idle',
@@ -1003,6 +1065,20 @@ async function syncAccountNow(
       { role?: string; uidValidity?: number; lastUid?: number; messageCount?: number }
     >
     const knownUidsByFolder = listKnownImapUidsByFolder(account.id, previousStates)
+    // Stored Inbox mail without an answer to who sent it is downloaded again: once to learn the server that
+    // checks senders, and once more when that is known
+    const authSampleKey = `imapAuthServers:${account.id}:${account.imapHost}`
+    const readAgainKey = `imapSendersRead:${account.id}`
+    const serverKnown = learnAuthServerOverTime(getKvSetting(authSampleKey), []).server !== undefined
+    const readBefore = getKvSetting(readAgainKey)
+    const readAgain = new Set(
+      newestInboxOnly || readBefore === 'judged' || (readBefore === 'sampled' && !serverKnown)
+        ? []
+        : listInboxWithoutSenderVerdict(account.id, 40).map((m) => m.id)
+    )
+    for (const [folderPath, known] of Object.entries(knownUidsByFolder)) {
+      known.uids = known.uids.filter((uid) => !readAgain.has(`${account.id}|${folderPath}|${known.uidValidity}|${uid}`))
+    }
     const hasKnown = Object.keys(knownUidsByFolder).length > 0
     // Pass already-cached UIDs so the native engine fetches flags only for stored messages and
     // downloads full MIME bodies only for messages not yet in SQLite
@@ -1041,6 +1117,26 @@ async function syncAccountNow(
       )
     })
     const uidValidityOf = (folderPath: string) => res.folderStates[folderPath]?.uidValidity ?? 0
+
+    const { server: authServer, sample } = learnAuthServerOverTime(
+      getKvSetting(authSampleKey),
+      res.messages
+        .filter((m) => m.folderRole === 'inbox')
+        // The time shown for a message is when the server received it
+        .map((m) => ({ key: `${uidValidityOf(m.folderPath)}|${m.uid}`, headers: m.senderCheckHeaders, receivedAt: m.sentAt }))
+    )
+    setKvSetting(authSampleKey, sample)
+    if (!newestInboxOnly) {
+      const got = new Set(res.messages.map((m) => `${account.id}|${m.folderPath}|${uidValidityOf(m.folderPath)}|${m.uid}`))
+      const stillThere = Object.entries(res.folderStates).flatMap(([folderPath, state]) =>
+        (state.presentUids ?? []).map((uid) => `${account.id}|${folderPath}|${state.uidValidity}|${uid}`)
+      )
+      // Time can run out before all of it is read; then the next sync goes on
+      if (!stillThere.some((id) => readAgain.has(id) && !got.has(id))) {
+        const judged = readBefore === 'judged' || (authServer !== undefined && (serverKnown || readBefore === null))
+        setKvSetting(readAgainKey, judged ? 'judged' : 'sampled')
+      }
+    }
 
     // Fast path: apply flag updates for already-cached messages without re-downloading bodies
     let flagChanges = 0
@@ -1155,6 +1251,8 @@ async function syncAccountNow(
             attachmentsJson: JSON.stringify(m.attachments || []),
             sentAt: m.sentAt,
             isSelf: m.isSelf,
+            senderVerified:
+              authServer === undefined ? undefined : judgeSender(m.senderCheckHeaders || '', m.fromEmail || '', authServer).verified === true,
             isRead: m.isRead,
             isStarred: m.isStarred,
             isReplied: m.isReplied
@@ -1177,7 +1275,7 @@ async function syncAccountNow(
           category,
           folderRole,
           signInCode: signInCode ?? null,
-          scamWarning: null,
+          scamWarning: scamWarningFor(latestExternal),
           listUnsubscribe: latestExternal.listUnsubscribe ?? latest.listUnsubscribe ?? null,
           trackersBlocked: totalTrackersBlocked
         })

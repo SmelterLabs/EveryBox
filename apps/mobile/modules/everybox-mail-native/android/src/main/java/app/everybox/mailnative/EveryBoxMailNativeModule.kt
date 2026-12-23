@@ -2,10 +2,14 @@ package app.everybox.mailnative
 
 import android.icu.util.Calendar
 import android.os.Build
+import expo.modules.kotlin.functions.Coroutine
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 
 class EveryBoxMailNativeModule : Module() {
   private val vault: SecretVault by lazy {
@@ -21,6 +25,7 @@ class EveryBoxMailNativeModule : Module() {
   }
 
   private val imapEngine = ImapSmtpEngine()
+  private val syncing = ConcurrentHashMap.newKeySet<String>()
 
   private fun buildConfig(raw: Map<String, Any?>): ImapAccountConfig {
     val email = raw["email"]?.toString()?.trim().orEmpty()
@@ -156,78 +161,97 @@ class EveryBoxMailNativeModule : Module() {
       vault.hasSecret(key)
     }
 
-    AsyncFunction("httpsGetWithoutRedirects") { url: String, maxBytes: Int, timeoutMs: Int ->
-      httpsGetWithoutRedirects(url, maxBytes, timeoutMs)
+    // Requests to servers run outside the queue all other calls share, or one slow or hostile server would
+    // hold up every account, the stored passwords and the notifications
+    AsyncFunction("httpsGetWithoutRedirects") Coroutine { url: String, maxBytes: Int, timeoutMs: Int, publicOnly: Boolean ->
+      withContext(Dispatchers.IO) { httpsGetWithoutRedirects(url, maxBytes, timeoutMs, publicOnly) }
     }
 
-    AsyncFunction("testImapConnection") { rawConfig: Map<String, Any?> ->
-      val cfg = buildConfig(rawConfig)
-      imapEngine.testConnection(cfg)
+    AsyncFunction("postJson") Coroutine { url: String, json: String, connectTimeoutMs: Int, timeoutMs: Int, maxBytes: Int, id: String ->
+      withContext(Dispatchers.IO) { postJson(url, json, connectTimeoutMs, timeoutMs, maxBytes, id) }
     }
 
-    AsyncFunction("syncImapAccount") { rawConfig: Map<String, Any?>, maxInbox: Int, maxSent: Int ->
-      val cfg = buildConfig(rawConfig)
-      imapEngine.syncAccount(cfg, maxInbox, maxSent)
+    AsyncFunction("cancelPost") { id: String ->
+      cancelPost(id)
+      true
     }
 
-    AsyncFunction("syncImapAccountIncremental") { rawConfig: Map<String, Any?>, maxInbox: Int, maxSent: Int, knownUidsJson: String ->
-      val cfg = buildConfig(rawConfig)
-      val known = mutableMapOf<String, Pair<Long, Set<Long>>>()
-      if (knownUidsJson.isNotBlank()) {
-        try {
-          val root = JSONObject(knownUidsJson)
-          val keys = root.keys()
-          while (keys.hasNext()) {
-            val folderPath = keys.next()
-            val entry = root.optJSONObject(folderPath) ?: continue
-            val uidValidity = entry.optLong("uidValidity", 0L)
-            val arr = entry.optJSONArray("uids") ?: continue
-            val set = HashSet<Long>(arr.length())
-            for (i in 0 until arr.length()) {
-              set.add(arr.optLong(i))
-            }
-            if (uidValidity != 0L && set.isNotEmpty()) {
-              known[folderPath] = uidValidity to set
-            }
+    AsyncFunction("testImapConnection") Coroutine { rawConfig: Map<String, Any?> ->
+      withContext(Dispatchers.IO) { imapEngine.testConnection(buildConfig(rawConfig)) }
+    }
+
+    AsyncFunction("syncImapAccount") Coroutine { rawConfig: Map<String, Any?>, maxInbox: Int, maxSent: Int ->
+      withContext(Dispatchers.IO) { syncOnce(buildConfig(rawConfig), maxInbox, maxSent, emptyMap()) }
+    }
+
+    AsyncFunction("syncImapAccountIncremental") Coroutine { rawConfig: Map<String, Any?>, maxInbox: Int, maxSent: Int, knownUidsJson: String ->
+      withContext(Dispatchers.IO) { syncOnce(buildConfig(rawConfig), maxInbox, maxSent, parseKnownUids(knownUidsJson)) }
+    }
+
+    AsyncFunction("applyImapMutation") Coroutine { rawConfig: Map<String, Any?>, action: String, folderPath: String, uid: Double, targetFolderPath: String? ->
+      withContext(Dispatchers.IO) { imapEngine.applyMutation(buildConfig(rawConfig), action, folderPath, uid.toLong(), targetFolderPath) }
+    }
+
+    AsyncFunction("applyImapMutations") Coroutine { rawConfig: Map<String, Any?>, action: String, folderPath: String, uids: List<Double>, targetFolderPath: String? ->
+      withContext(Dispatchers.IO) { imapEngine.applyMutations(buildConfig(rawConfig), action, folderPath, uids.map { it.toLong() }, targetFolderPath) }
+    }
+
+    AsyncFunction("sendImapMessage") Coroutine { rawConfig: Map<String, Any?>, payload: Map<String, Any?> ->
+      withContext(Dispatchers.IO) { send(buildConfig(rawConfig), payload) }
+    }
+  }
+
+  private fun parseKnownUids(knownUidsJson: String): Map<String, Pair<Long, Set<Long>>> {
+    val known = mutableMapOf<String, Pair<Long, Set<Long>>>()
+    if (knownUidsJson.isNotBlank()) {
+      try {
+        val root = JSONObject(knownUidsJson)
+        val keys = root.keys()
+        while (keys.hasNext()) {
+          val folderPath = keys.next()
+          val entry = root.optJSONObject(folderPath) ?: continue
+          val uidValidity = entry.optLong("uidValidity", 0L)
+          val arr = entry.optJSONArray("uids") ?: continue
+          val set = HashSet<Long>(arr.length())
+          for (i in 0 until arr.length()) {
+            set.add(arr.optLong(i))
           }
-        } catch (_: Throwable) {
-          // Fall back to full fetch if malformed
+          if (uidValidity != 0L && set.isNotEmpty()) {
+            known[folderPath] = uidValidity to set
+          }
         }
+      } catch (_: Throwable) {
+        // Fall back to full fetch if malformed
       }
-      imapEngine.syncAccount(cfg, maxInbox, maxSent, known)
     }
+    return known
+  }
 
-    AsyncFunction("applyImapMutation") { rawConfig: Map<String, Any?>, action: String, folderPath: String, uid: Double, targetFolderPath: String? ->
-      val cfg = buildConfig(rawConfig)
-      imapEngine.applyMutation(cfg, action, folderPath, uid.toLong(), targetFolderPath)
+  // The app stops waiting for a sync after two minutes and asks again. A server that never finishes must not
+  // collect one more waiting thread each time, so an account has one sync on the network at most.
+  private fun syncOnce(cfg: ImapAccountConfig, maxInbox: Int, maxSent: Int, known: Map<String, Pair<Long, Set<Long>>>): Map<String, Any?> {
+    val key = "${cfg.username}@${cfg.imapHost}"
+    check(syncing.add(key)) { "The mail server is still busy with the last check. EveryBox tries again by itself." }
+    try {
+      return imapEngine.syncAccount(cfg, maxInbox, maxSent, known)
+    } finally {
+      syncing.remove(key)
     }
+  }
 
-    AsyncFunction("applyImapMutations") { rawConfig: Map<String, Any?>, action: String, folderPath: String, uids: List<Double>, targetFolderPath: String? ->
-      val cfg = buildConfig(rawConfig)
-      imapEngine.applyMutations(cfg, action, folderPath, uids.map { it.toLong() }, targetFolderPath)
-    }
-
-    AsyncFunction("sendImapMessage") { rawConfig: Map<String, Any?>, payload: Map<String, Any?> ->
-      val cfg = buildConfig(rawConfig)
-      @Suppress("UNCHECKED_CAST")
-      val toList = (payload["to"] as? List<*>)?.map { it.toString() } ?: emptyList()
-      @Suppress("UNCHECKED_CAST")
-      val ccList = (payload["cc"] as? List<*>)?.map { it.toString() } ?: emptyList()
-      @Suppress("UNCHECKED_CAST")
-      val bccList = (payload["bcc"] as? List<*>)?.map { it.toString() } ?: emptyList()
-
-      imapEngine.sendMessage(
-        cfg = cfg,
-        fromName = payload["fromName"]?.toString(),
-        toList = toList,
-        ccList = ccList,
-        bccList = bccList,
-        subject = payload["subject"]?.toString() ?: "(No subject)",
-        bodyText = payload["bodyText"]?.toString() ?: "",
-        inReplyTo = payload["inReplyTo"]?.toString(),
-        references = payload["references"]?.toString(),
-        sentFolderPath = payload["sentFolderPath"]?.toString()
-      )
-    }
+  private fun send(cfg: ImapAccountConfig, payload: Map<String, Any?>): Map<String, Any?> {
+    fun addresses(key: String) = (payload[key] as? List<*>)?.map { it.toString() } ?: emptyList()
+    return imapEngine.sendMessage(
+      cfg = cfg,
+      fromName = payload["fromName"]?.toString(),
+      toList = addresses("to"),
+      ccList = addresses("cc"),
+      bccList = addresses("bcc"),
+      subject = payload["subject"]?.toString() ?: "(No subject)",
+      bodyText = payload["bodyText"]?.toString() ?: "",
+      inReplyTo = payload["inReplyTo"]?.toString(),
+      references = payload["references"]?.toString(),
+      sentFolderPath = payload["sentFolderPath"]?.toString()
+    )
   }
 }

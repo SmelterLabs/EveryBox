@@ -8,6 +8,7 @@ import type {
   SendEmailPayload,
   VoiceProfile
 } from '../../shared/types'
+import { ollamaCloudModelInUse } from '../ai/provider'
 import type { MainProcessConfirmPrompt } from './calendar-confirm'
 
 // Everything the page sends over IPC is unchecked data: TypeScript types do not exist at
@@ -102,7 +103,8 @@ export function newRemoteAiHosts(prev: AISettings, next: AISettings): string[] {
   for (const field of AI_URL_FIELDS) {
     const url = (next[field] || '').trim()
     if (!url || url === (prev?.[field] || '').trim()) continue
-    if (!URL.canParse(url) || !/^https?:$/.test(new URL(url).protocol)) {
+    // new URL() also reads "http:/host", which the request would send to a host named "http"
+    if (!/^https?:\/\/[^/\\]/i.test(url) || !URL.canParse(url)) {
       throw new TypeError(`AI server address must be an http or https URL: ${url.slice(0, 80)}`)
     }
     const parsed = new URL(url)
@@ -126,6 +128,21 @@ const CLOUD_DECISION_PROVIDER_LABELS: Readonly<Record<string, string>> = {
   'openrouter-jev': 'OpenRouter Decision AI (openrouter.ai)',
   'gemini-decisions': 'Google Gemini Decision AI (generativelanguage.googleapis.com)',
   'openai-decisions': 'OpenAI Decision AI (api.openai.com)'
+}
+
+const AI_PROVIDERS = new Set(['unconfigured', 'local-openai', 'ollama', 'lmstudio', ...Object.keys(CLOUD_AI_PROVIDER_LABELS)])
+const DECISION_PROVIDERS = new Set(['auto', 'local-fast', 'off', ...Object.keys(CLOUD_DECISION_PROVIDER_LABELS)])
+
+// Only providers this app knows: any other name would pass the checks below without a question
+export function cleanAiSettings(next: AISettings, prev: AISettings): AISettings {
+  if (typeof next !== 'object' || next === null) throw new TypeError('AI settings must be an object.')
+  const check = (known: ReadonlySet<string>, name: string | undefined, saved: string | undefined): void => {
+    if (name && name !== saved && !known.has(name)) throw new TypeError(`Unknown AI provider: ${String(name).slice(0, 40)}`)
+  }
+  check(AI_PROVIDERS, next.provider, prev?.provider)
+  check(AI_PROVIDERS, next.backgroundProvider, prev?.backgroundProvider)
+  check(DECISION_PROVIDERS, next.decision?.provider, prev?.decision?.provider)
+  return next
 }
 
 // Cloud AI providers newly selected for interactive AI, background failover AI, or Decision AI.
@@ -153,6 +170,12 @@ export function newCloudAiProviders(prev: AISettings, next: AISettings): string[
   if (nextBg && nextBg !== prev?.backgroundProvider) {
     const label = CLOUD_AI_PROVIDER_LABELS[nextBg]
     if (label) addUnique(`${label} (background AI)`)
+  }
+
+  // Ollama's own cloud models look local (same server address) but are not
+  const ollamaCloud = ollamaCloudModelInUse(next)
+  if (ollamaCloud && ollamaCloud !== prev?.ollamaCloudApproved) {
+    addUnique(`Ollama's cloud service (${ollamaCloud})`)
   }
 
   const nextDec = next.decision?.provider

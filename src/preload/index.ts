@@ -196,8 +196,9 @@ const api = {
     ipcRenderer.invoke('mail:set-read', threadIds, isRead),
   setStarred: (threadIds: string[], isStarred: boolean): Promise<{ ok: boolean }> =>
     ipcRenderer.invoke('mail:set-starred', threadIds, isStarred),
-  moveThreads: (threadIds: string[], folderRole: Folder['role'], folderName?: string): Promise<{ ok: boolean }> =>
-    ipcRenderer.invoke('mail:move', threadIds, folderRole, folderName),
+  // undo: messages that were in Trash before the move that is taken back stay there
+  moveThreads: (threadIds: string[], folderRole: Folder['role'], folderName?: string, undo?: boolean): Promise<{ ok: boolean }> =>
+    ipcRenderer.invoke('mail:move', threadIds, folderRole, folderName, undo),
   moveThreadsToAccount: (
     threadIds: string[],
     targetAccountId: string,
@@ -286,7 +287,7 @@ const api = {
     ipcRenderer.invoke('mail:subscriptions', accountIds),
   listScheduledEmails: (accountIds?: string[]): Promise<ScheduledEmail[]> =>
     ipcRenderer.invoke('mail:scheduled-list', accountIds),
-  cancelScheduledEmail: (id: string): Promise<{ ok: boolean }> => ipcRenderer.invoke('mail:scheduled-cancel', id),
+  cancelScheduledEmail: (id: string): Promise<{ ok: boolean; error?: string }> => ipcRenderer.invoke('mail:scheduled-cancel', id),
   retryScheduledEmail: (id: string): Promise<{ ok: boolean }> => ipcRenderer.invoke('mail:scheduled-retry', id),
   listFailedRemoteMutations: (accountIds?: string[]): Promise<RemoteMutationOutboxItem[]> =>
     ipcRenderer.invoke('mail:outbox-list', accountIds),
@@ -356,7 +357,7 @@ const api = {
   importOutlookCalendar: (
     accountId: string,
     folderPath: string
-  ): Promise<{ ok: boolean; imported: number; calendarName?: string; error?: string }> =>
+  ): Promise<{ ok: boolean; imported: number; calendarName?: string; notice?: string; error?: string }> =>
     ipcRenderer.invoke('calendar:outlook-import', accountId, folderPath),
 
   // AI Suite
@@ -368,6 +369,7 @@ const api = {
   autoDetectAndSelectAI: (): Promise<{
     ok: boolean
     configured: boolean
+    declined?: boolean
     providerLabel?: string
     status: LocalAIStatus
   }> => ipcRenderer.invoke('ai:auto-detect-and-select'),
@@ -383,6 +385,7 @@ const api = {
   draftReply: (opts: {
     accountId: string
     threadId?: string
+    recipientEmails?: string[]
     instruction: string
     voiceProfileId?: string
   }): Promise<{ draft: string; providerLabel: string; error?: string }> => ipcRenderer.invoke('ai:draft', opts),

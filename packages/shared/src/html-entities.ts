@@ -1,4 +1,6 @@
-const NAMED_HTML_ENTITIES: Record<string, string> = {
+// The sender chooses the names looked up here, so this is a Map: a plain object would also answer
+// for names every object has, such as `constructor`.
+const NAMED_HTML_ENTITIES = new Map<string, string>(Object.entries({
   amp: '&',
   lt: '<',
   gt: '>',
@@ -42,7 +44,7 @@ const NAMED_HTML_ENTITIES: Record<string, string> = {
   zwnj: '',
   zwj: '',
   shy: ''
-}
+}))
 
 const ENTITY_REGEX = /&(?:#(\d+)|#x([0-9a-fA-F]+)|([a-zA-Z][a-zA-Z0-9]*));/g
 
@@ -68,7 +70,7 @@ export function decodeHtmlEntities(input: string): string {
       return match
     }
     if (named) {
-      const decoded = NAMED_HTML_ENTITIES[named] ?? NAMED_HTML_ENTITIES[named.toLowerCase()]
+      const decoded = NAMED_HTML_ENTITIES.get(named) ?? NAMED_HTML_ENTITIES.get(named.toLowerCase())
       if (decoded !== undefined) return decoded
     }
     return match

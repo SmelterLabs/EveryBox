@@ -271,6 +271,10 @@ function parseHexColor(hex: string): RGBA | null {
   return null
 }
 
+// Colours in a longer style value. The length limit keeps a run of unclosed `rgb(` from being read again
+// from every one of them.
+const COLOR_TOKENS = /#[0-9a-f]{3,8}\b|(?:rgb|hsl)a?\([^()]{1,100}\)|\b[a-z]{3,20}\b/gi
+
 function parseRgbChannel(token: string): number | null {
   const t = token.trim()
   if (t.endsWith('%')) {
@@ -304,7 +308,7 @@ export function parseCssColor(raw: string | null | undefined, allowBareHex = fal
   if (value.startsWith('#')) {
     return parseHexColor(value)
   }
-  const named = NAMED_COLORS[value]
+  const named = Object.hasOwn(NAMED_COLORS, value) ? NAMED_COLORS[value] : undefined
   if (named) {
     return parseHexColor(named)
   }
@@ -312,7 +316,7 @@ export function parseCssColor(raw: string | null | undefined, allowBareHex = fal
     return parseHexColor(value)
   }
 
-  const rgbMatch = value.match(/^rgba?\(\s*([^)]+)\s*\)$/)
+  const rgbMatch = value.match(/^rgba?\(([^)]+)\)$/)
   if (rgbMatch) {
     const body = rgbMatch[1].trim()
     let parts: string[]
@@ -335,7 +339,7 @@ export function parseCssColor(raw: string | null | undefined, allowBareHex = fal
     }
   }
 
-  const hslMatch = value.match(/^hsla?\(\s*([^)]+)\s*\)$/)
+  const hslMatch = value.match(/^hsla?\(([^)]+)\)$/)
   if (hslMatch) {
     const body = hslMatch[1].trim()
     let parts: string[]
@@ -474,7 +478,7 @@ export function resolveDarkModePalette(host: HTMLElement, theme: string | null |
  */
 function parseGradientColor(bgImage: string): RGBA | null {
   if (!bgImage || !/gradient\s*\(/i.test(bgImage)) return null
-  const tokens = bgImage.match(/#[0-9a-f]{3,8}\b|rgba?\([^)]+\)|hsla?\([^)]+\)|\b[a-z]{3,20}\b/gi)
+  const tokens = bgImage.match(COLOR_TOKENS)
   if (!tokens) return null
   const colors: RGBA[] = []
   for (const token of tokens) {
@@ -557,7 +561,7 @@ export function adjustColorForContrast(fg: RGB, bg: RGB, palette: DarkModePalett
   return contrastRatio(best, bg) >= MIN_TEXT_CONTRAST ? best : DARK_INK
 }
 
-const REAL_BG_IMAGE_URL_RE = /url\s*\(\s*['"]?(?!\s*blocked:)/i
+const REAL_BG_IMAGE_URL_RE = /url\((?!['"]?blocked:)/i
 
 function hasElementBackgroundImage(el: HTMLElement, computed: CSSStyleDeclaration | null): boolean {
   const bgAttr = el.getAttribute('background')
@@ -589,7 +593,7 @@ function readElementOwnBackground(el: HTMLElement, computed: CSSStyleDeclaration
   // Fallback for shorthand `style="background: #fff ..."` in environments where
   // getComputedStyle may not expand the shorthand (e.g. jsdom)
   if (el.style.background) {
-    const tokens = el.style.background.match(/#[0-9a-f]{3,8}\b|rgba?\([^)]+\)|hsla?\([^)]+\)|\b[a-z]{3,20}\b/gi)
+    const tokens = el.style.background.match(COLOR_TOKENS)
     if (tokens) {
       for (const token of tokens) {
         const parsed = parseCssColor(token)
@@ -724,7 +728,7 @@ function parseColorFromInlineStyleText(styleText: string | undefined): RGBA | nu
   }
   const bgShortMatch = styleText.match(/(?:^|;)\s*background\s*:\s*([^;]+)/i)
   if (bgShortMatch) {
-    const tokens = bgShortMatch[1].match(/#[0-9a-f]{3,8}\b|rgba?\([^)]+\)|hsla?\([^)]+\)|\b[a-z]{3,20}\b/gi)
+    const tokens = bgShortMatch[1].match(COLOR_TOKENS)
     if (tokens) {
       for (const token of tokens) {
         const parsed = parseCssColor(token)
@@ -786,7 +790,7 @@ export function isDesignedMarketingEmail(
   for (const styleEl of styles) {
     const css = styleEl.textContent || ''
     if (!hasBodyLightBg) {
-      const rootRuleMatch = css.match(/(?:\.email-root|\bbody\b)\s*\{([^}]+)\}/i)
+      const rootRuleMatch = css.match(/(?:\.email-root|\bbody\b)\s*\{([^{}]+)\}/i)
       if (rootRuleMatch) {
         const c = parseColorFromInlineStyleText(rootRuleMatch[1])
         if (c && relativeLuminance(c) >= LIGHT_SURFACE_LUMINANCE) hasBodyLightBg = true

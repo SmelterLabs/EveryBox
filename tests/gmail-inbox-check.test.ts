@@ -38,6 +38,10 @@ const gmail = {
           minimalFetches.push(req.id)
           return { data: { id: m.id, threadId: m.id, labelIds: m.labelIds } }
         }
+        if (req.format === 'metadata') {
+          const headers = [{ name: 'Received', value: 'by x' }, { name: 'Authentication-Results', value: `mx.google.com; dmarc=${m.id === 'b' ? 'fail' : 'pass'} header.from=example.org` }]
+          return { data: { id: m.id, threadId: m.id, labelIds: m.labelIds, payload: { headers } } }
+        }
         fullFetches.push(req.id)
         return {
           data: {
@@ -110,6 +114,25 @@ describe('Gmail inbox check', () => {
     resetGmailSyncRuntimeCache()
     await syncGmailAccountWithClient(account, gmail, db)
     expect(inboxIds()).toEqual(['a', 'c'])
+  })
+
+  it('asks once who sent the mail an older version stored', async () => {
+    server = Array.from({ length: 60 }, (_, i) => ({ id: `m${i}`, labelIds: ['INBOX'], internalDate: String(90_000 - i * 1000) }))
+    server.push({ id: 'b', labelIds: ['INBOX'], internalDate: '500' })
+    await syncGmailAccountWithClient(account, gmail, db)
+    // Filed since then
+    db.db.exec("UPDATE messages SET folder_role = 'archive' WHERE remote_id = 'm59'")
+    server.find((m) => m.id === 'm59')!.labelIds = []
+    // Every sender counted for one that Gmail vouched for
+    db.db.exec('UPDATE messages SET sender_verified = 1')
+    const verdict = (id: string) => db.getThreadDetail(`${account.id}|${id}`)!.messages[0].senderVerified
+    expect([verdict('m0'), verdict('b')]).toEqual([undefined, undefined])
+    for (let i = 0; i < 2; i += 1) {
+      resetGmailSyncRuntimeCache()
+      await syncGmailAccountWithClient(account, gmail, db)
+    }
+    expect([verdict('m0'), verdict('m59'), verdict('b')]).toEqual([true, true, false])
+    expect(db.listMailWithoutSenderVerdict(account.id, 500)).toEqual([])
   })
 
   it('does not compare the inbox again on the next poll', async () => {

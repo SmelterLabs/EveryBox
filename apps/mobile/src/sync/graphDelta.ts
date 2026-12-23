@@ -1,5 +1,6 @@
+import { headerLines } from '@everybox/shared'
 import { getValidOAuthAccessToken } from './oauthClients'
-import type { GmailNormalizedMessage } from './gmailRest'
+import { cutHtmlBody, cutTextBody, type GmailNormalizedMessage } from './gmailRest'
 
 const GRAPH_BASE = 'https://graph.microsoft.com/v1.0/me'
 
@@ -33,7 +34,10 @@ export interface GraphFlagUpdate {
 }
 
 export interface MicrosoftSyncResult {
+  /** Where the next sync goes on: after everything read so far, whether or not that was everything there is */
   deltaLink: string | null
+  /** False while a backlog is being worked through and the next sync has more to read */
+  caughtUp: boolean
   deltaExpired: boolean
   messages: GmailNormalizedMessage[]
   removedRemoteIds: string[]
@@ -100,6 +104,7 @@ export async function syncMicrosoftAccount(opts: {
   const removedRemoteIds: string[] = []
   const flagUpdates: GraphFlagUpdate[] = []
   let finalDeltaLink: string | null = opts.deltaLink ?? null
+  let caughtUp = true
 
   const MAX_DELTA_PAGES = 10
   for (let page = 0; page < MAX_DELTA_PAGES && nextUrl; page++) {
@@ -115,9 +120,13 @@ export async function syncMicrosoftAccount(opts: {
         '@odata.deltaLink'?: string
       }>(opts.accountId, nextUrl)
     } catch (err) {
-      if ((err as { status?: number })?.status === 410) {
+      // 410: the saved place has run out. Servers also answer 400 or 404 to one they no longer know, and
+      // asking there again would fail on every sync
+      const status = (err as { status?: number })?.status
+      if (status === 410 || (page === 0 && opts.deltaLink && (status === 400 || status === 404))) {
         return {
           deltaLink: null,
+          caughtUp: false,
           deltaExpired: true,
           messages: [],
           removedRemoteIds: [],
@@ -151,13 +160,8 @@ export async function syncMicrosoftAccount(opts: {
       const bccAddresses = mapGraphRecipients(m.bccRecipients)
       const toList = toAddresses.map((r) => r.name || r.email)
       const isHtml = (m.body?.contentType || '').toLowerCase() === 'html'
-      const fullHtml = isHtml ? m.body?.content || '' : ''
-      // Very large HTML bodies are cut so one message cannot stall sync or the reader
-      const bodyHtml =
-        fullHtml.length > 2_000_000
-          ? `${fullHtml.slice(0, 2_000_000)}<p>[This message was too large to show in full.]</p>`
-          : fullHtml
-      const bodyText = isHtml ? m.bodyPreview || '' : m.body?.content || m.bodyPreview || ''
+      const bodyHtml = cutHtmlBody(isHtml ? m.body?.content || '' : '')
+      const bodyText = isHtml ? m.bodyPreview || '' : cutTextBody(m.body?.content || '') || m.bodyPreview || ''
 
       messages.push({
         remoteId: m.id,
@@ -179,7 +183,8 @@ export async function syncMicrosoftAccount(opts: {
         isRead: Boolean(m.isRead),
         isStarred: m.flag?.flagStatus === 'flagged',
         isReplied: false,
-        isSelf: fromEmail === opts.accountEmail.toLowerCase(),
+        // Only the Inbox is read here, and anyone can write the account's address into From
+        isSelf: false,
         attachments: m.hasAttachments
           ? [{ filename: 'Attachment', contentType: 'application/octet-stream', size: 0 }]
           : []
@@ -192,15 +197,48 @@ export async function syncMicrosoftAccount(opts: {
       break
     }
     nextUrl = res['@odata.nextLink']
+    if (nextUrl) {
+      // Kept even when this pass stops here, or a backlog longer than one pass would be read from its start for ever
+      finalDeltaLink = nextUrl
+      caughtUp = page + 1 < MAX_DELTA_PAGES
+    }
   }
 
   return {
     deltaLink: finalDeltaLink,
+    caughtUp,
     deltaExpired: false,
     messages,
     removedRemoteIds,
     flagUpdates
   }
+}
+
+/** Microsoft writes its check of a sender without naming the server */
+export const MICROSOFT_AUTH_SERVER = ''
+
+/**
+ * What Microsoft says about the senders of messages, as `judgeSender` reads it; '' for one that is gone. Asked
+ * for on its own: the inbox feed of an account keeps the fields it was started with.
+ */
+export async function fetchMicrosoftSenderHeaders(accountId: string, remoteIds: string[]): Promise<Map<string, string>> {
+  const found = new Map<string, string>()
+  // One mailbox answers four requests at a time
+  for (let i = 0; i < remoteIds.length; i += 4) {
+    const ids = remoteIds.slice(i, i + 4)
+    const { responses } = await graphFetch<{
+      responses?: Array<{ id: string; status: number; body?: { internetMessageHeaders?: Array<{ name?: string; value?: string }> } }>
+    }>(accountId, 'https://graph.microsoft.com/v1.0/$batch', {
+      method: 'POST',
+      body: JSON.stringify({
+        requests: ids.map((id, n) => ({ id: String(n), method: 'GET', url: `/me/messages/${encodeURIComponent(id)}?$select=internetMessageHeaders` }))
+      })
+    })
+    for (const r of responses || []) {
+      if (r.status === 200 || r.status === 404) found.set(ids[Number(r.id)], headerLines(r.body?.internetMessageHeaders))
+    }
+  }
+  return found
 }
 
 export async function applyMicrosoftMutation(

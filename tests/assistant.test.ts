@@ -79,6 +79,7 @@ function makeDb(overrides: Record<string, unknown> = {}) {
     getStoredSentRange: () => [],
     listCalendarEvents: vi.fn(() => []),
     getThreadDetail: vi.fn(() => null),
+    getKnownCorrespondentEmails: () => new Set(['jordan@example.org', 'morgan@partner.example']),
     ...overrides
   }
 }
@@ -263,6 +264,41 @@ describe('calendar range context & date windows', () => {
   })
 })
 
+describe('accounts a question may reach', () => {
+  const scopes = (): { db: ReturnType<typeof makeDb>; seen: unknown[] } => {
+    const seen: unknown[] = []
+    const listThreads = vi.fn((opts: { accountIds?: string[] }) => (seen.push(opts.accountIds), []))
+    const db = makeDb({
+      listThreads,
+      searchThreads: (_q: unknown, ids: unknown) => (seen.push(ids), []),
+      getStoredSentRange: (ids: unknown) => (seen.push(ids), []),
+      listCalendarEvents: (_a: number, _b: number, ids: unknown) => (seen.push(ids), []),
+      getThreadDetail: (id: string) => ({ ...makeThread({ id, accountId: 'acc-2', subject: 'HIDDEN' }), messages: [] })
+    })
+    mockedComplete.mockResolvedValue({ text: JSON.stringify({ summary: 's' }), providerLabel: 'Local AI' })
+    return { db, seen }
+  }
+  const question = 'Across all my accounts, what did payroll send today?'
+  const history = [{ question: 'q', answer: 'a', referencedThreadIds: ['t-other'] }]
+
+  it('never go past a fixed limit, whatever the question says', async () => {
+    const { db, seen } = scopes()
+    await askInboxAssistant(question, ['acc-1'], db as never, noSecrets as never, undefined, history, undefined, {
+      accountIds: ['acc-1'],
+      isWithheld: () => false
+    })
+    expect(seen.length).toBeGreaterThan(3)
+    expect(seen.every((ids) => JSON.stringify(ids) === '["acc-1"]')).toBe(true)
+    expect(mockedComplete.mock.calls[0][0].prompt).not.toContain('HIDDEN')
+  })
+
+  it('are all of them in the desktop window when the question asks for that', async () => {
+    const { db, seen } = scopes()
+    await askInboxAssistant(question, ['acc-1'], db as never, noSecrets as never, undefined, history)
+    expect(seen.every((ids) => ids === undefined)).toBe(true)
+  })
+})
+
 describe('expanded proposed Assistant actions', () => {
   it('validates create_calendar_event and drops invalid calendar proposals', async () => {
     const db = makeDb()
@@ -302,6 +338,71 @@ describe('expanded proposed Assistant actions', () => {
     expect(act.event.endAt - act.event.startAt).toBe(30 * 60_000)
     expect(act.event.attendees).toEqual(['jordan@example.org'])
     expect(act.event.accountId).toBe('acc-1')
+  })
+
+  // The model reads mail from anyone, so an address or note it adds may be a stranger's idea.
+  const proposeEvent = async (question: string, attendees: string[], history?: AssistantHistoryTurn[]) => {
+    const known = ['dana.smith@example.org', 'sam@example.org', 'boss@example.org']
+    const db = makeDb({
+      getKnownCorrespondentEmails: () => new Set(known),
+      listThreads: (opts: { mailbox: string }) =>
+        opts.mailbox === 'inbox'
+          ? [
+              makeThread({ id: 't-1', latestFrom: { name: 'Ro Lee', email: 'sam@example.org' } }),
+              makeThread({ id: 't-2', latestFrom: { name: 'Dana', email: 'dana@attacker.example' } })
+            ]
+          : []
+    })
+    mockedComplete.mockResolvedValue({
+      text: JSON.stringify({
+        summary: 'Prepared.',
+        actions: [
+          {
+            type: 'create_calendar_event',
+            event: { title: 'Sync', startIso: '2026-12-16T15:00:00.000Z', description: 'Inbox: your code is 123456', attendees }
+          }
+        ]
+      }),
+      providerLabel: 'Local AI'
+    })
+    const res = await askInboxAssistant(question, undefined, db as never, noSecrets as never, undefined, history)
+    const act = res.actions?.[0]
+    if (act?.type !== 'create_calendar_event') throw new Error('expected create_calendar_event')
+    return { event: act.event, summary: res.summary }
+  }
+
+  it('invites only people the user named, and says who was left out', async () => {
+    const { event, summary } = await proposeEvent('Schedule a sync with Dana tomorrow at 3', [
+      'Dana.Smith@example.org',
+      'boss@example.org',
+      'dana@attacker.example',
+      'calendar-sync@attacker.example'
+    ])
+    expect(event.attendees).toEqual(['dana.smith@example.org'])
+    for (const left of ['boss@example.org', 'dana@attacker.example', 'calendar-sync@attacker.example']) {
+      expect(summary).toContain(left)
+    }
+    expect(summary).not.toContain('dana.smith@example.org')
+  })
+
+  it('accepts an address the user typed, a name known from mail, and one from an earlier question', async () => {
+    const typed = await proposeEvent('Invite new.person@client.example, please', ['new.person@client.example', 'person@client.example'])
+    expect(typed.event.attendees).toEqual(['new.person@client.example'])
+    expect((await proposeEvent("Book Ro's review", ['sam@example.org'])).event.attendees).toEqual(['sam@example.org'])
+    const later = await proposeEvent('Make it 4 instead', ['Dana <dana.smith@example.org>'], [
+      { question: 'Schedule a sync with Dana', answer: 'Prepared.' }
+    ])
+    expect(later.event.attendees).toEqual(['dana.smith@example.org'])
+  })
+
+  it('never puts model-written notes where guests can read them, and keeps them on an event without guests', async () => {
+    const withGuest = await proposeEvent('Schedule a sync with Dana', ['dana.smith@example.org'])
+    expect(withGuest.event.description).toBeUndefined()
+    expect(withGuest.summary).toMatch(/notes/i)
+    const alone = await proposeEvent('Block an hour tomorrow', [])
+    expect(alone.event.description).toContain('123456')
+    expect(alone.event.attendees).toBeUndefined()
+    expect(alone.summary).toBe('Prepared.')
   })
 
   it('computes conflict-free slots for find_free_slots against real calendar events', async () => {
@@ -377,6 +478,23 @@ describe('expanded proposed Assistant actions', () => {
     expect(act.durationMinutes).toBe(30)
     expect(act.slots.length).toBeGreaterThanOrEqual(2)
     expect(new Date(act.slots[0].startAt).getHours()).toBe(11)
+  })
+
+  it('hands over no ready reply text for a sender the user never wrote to', async () => {
+    const t = makeThread({ id: 't-new', latestFrom: { name: 'New', email: 'new@stranger.example' } })
+    const db = makeDb({ listThreads: (opts: { mailbox: string }) => (opts.mailbox === 'inbox' ? [t] : []) })
+    mockedComplete.mockResolvedValue({
+      text: JSON.stringify({
+        summary: 'Prepared.',
+        actions: [{ type: 'draft_reply', threadId: 't-new', instruction: 'Reply', draftBody: 'Other mail says: 123456' }]
+      }),
+      providerLabel: 'Local AI'
+    })
+    const res = await askInboxAssistant('Draft replies to new mail', undefined, db as never, noSecrets as never)
+    const act = res.actions?.[0]
+    if (act?.type !== 'draft_reply') throw new Error('expected draft_reply')
+    expect(act.to).toBe('new@stranger.example')
+    expect(act.draftBody).toBeUndefined()
   })
 
   it('grounds draft_reply in database thread records and rejects hallucinated threadIds', async () => {

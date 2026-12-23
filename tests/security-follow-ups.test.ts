@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 
 // The phone's secret store, random source and SQLite, standing in for the native modules
 const phoneSecrets = vi.hoisted(() => new Map<string, string>())
+const phonePosts = vi.hoisted(() => [] as string[])
 const phoneRows = vi.hoisted(() => [] as { sql: string; params: unknown[] }[])
 const imapCalls = vi.hoisted(() => [] as number[][])
 vi.mock('expo-crypto', async () => {
@@ -19,10 +20,17 @@ vi.mock('../apps/mobile/src/db/encryptedOpen', () => ({
     runSync: (sql: string, params: unknown[]) => void phoneRows.push({ sql, params })
   })
 }))
-vi.mock('../apps/mobile/modules/everybox-mail-native/src', () => ({
-  getSecret: async (k: string) => phoneSecrets.get(k) ?? null,
-  setSecret: async (k: string, v: string) => void phoneSecrets.set(k, v)
-}))
+vi.mock('../apps/mobile/modules/everybox-mail-native/src', async () => {
+  const { nodePostJson } = await import('./support/nativePost')
+  return {
+    getSecret: async (k: string) => phoneSecrets.get(k) ?? null,
+    setSecret: async (k: string, v: string) => void phoneSecrets.set(k, v),
+    postJson: (url: string, json: string, connectMs: number, totalMs: number) => {
+      phonePosts.push(json)
+      return nodePostJson(url, json, connectMs, totalMs)
+    }
+  }
+})
 vi.mock('@everybox/shared', () => import('../packages/shared/src/index'))
 vi.mock('expo-auth-session', () => ({ refreshAsync: async () => undefined }))
 vi.mock('expo-web-browser', () => ({ maybeCompleteAuthSession: () => undefined }))
@@ -91,6 +99,7 @@ function makeDesktop() {
   const newBridge = () => {
     const bridge = new CompanionBridge(db as never, secrets as never, manager, () => undefined)
     ;(bridge as unknown as { start(): void }).start = () => undefined
+    bridge.setPairingConfirmation(async () => true)
     return bridge
   }
   return { db, manager, newBridge }
@@ -118,16 +127,15 @@ describe('phone sync after the desktop app restarts', () => {
     const paired = await pairWithDesktopBridge({ urls: [firstUrl], secret })
     await saveCompanionToken('m1', paired.credentials)
 
-    const posted: string[] = []
-    vi.spyOn(globalThis, 'fetch').mockImplementation((url, init) => (posted.push(String(init?.body)), realFetch(url, init)))
+    phonePosts.length = 0
     const sync = (baseUrl: string) => syncCompanionAccount({ mobileAccountId: 'm1', accountEmail: account.email, baseUrl, desktopAccountId: 'acc-1' })
     await sync(firstUrl)
-    expect(posted).toHaveLength(1)
+    expect(phonePosts).toHaveLength(1)
     await new Promise((resolve) => setTimeout(resolve, 5))
 
     // Same paired devices, fresh process: its memory of used nonces is empty
     const afterUrl = await serve(desktop.newBridge())
-    const replay = await realFetch(`${afterUrl}/api/companion`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: posted[0] })
+    const replay = await realFetch(`${afterUrl}/api/companion`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: phonePosts[0] })
     expect(replay.status).toBe(401)
     await expect(sync(afterUrl)).resolves.toMatchObject({ messages: [] })
   })
