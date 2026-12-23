@@ -102,6 +102,8 @@ export interface StoredMessageRecord {
   attachmentsJson: string
   sentAt: number
   isSelf: boolean
+  /** Whether the receiving mail server vouched for the sender's domain; undefined leaves the stored answer alone. */
+  senderVerified?: boolean
   isRead: boolean
   isStarred: boolean
   isReplied: boolean
@@ -150,7 +152,7 @@ export interface StoredDraft {
 // Older builds kept an unencrypted database under this name; it is migrated once and then deleted
 const LEGACY_DB_NAME = 'everybox.sqlite'
 const DB_NAME = 'everybox-encrypted.sqlite'
-const CURRENT_SCHEMA_VERSION = 11
+const CURRENT_SCHEMA_VERSION = 12
 export const MAX_QUEUE_ATTEMPTS = 5
 
 const VALID_FOLDER_ROLES = new Set<MobileFolderRole>([
@@ -585,6 +587,10 @@ function runMigrations(db: SQLite.SQLiteDatabase): void {
         INSERT OR IGNORE INTO kv_settings (key, value) VALUES ('hourLabels', 'us');
       `)
     }
+    if (version < 12) {
+      // NULL until the mail server was asked: mail stored before this is judged by the next syncs
+      addColumnIfMissing(db, 'messages', 'sender_verified', 'INTEGER')
+    }
     db.execSync(`PRAGMA user_version = ${CURRENT_SCHEMA_VERSION};`)
   })
 }
@@ -879,6 +885,7 @@ export function enqueueThreadMutation(opts: {
 
     // Capture message folder/UID and remoteId snapshot for IMAP/Gmail/Graph actions.
     // For IMAP archive/trash, only snapshot inbox messages so Sent messages are never moved out of IMAP Sent.
+    // Deleting for good takes only the messages that are in Trash: mail of the conversation filed elsewhere stays.
     let msgs: Array<{ remote_uid: number; remote_id: string; remote_folder: string }> = []
     if (isImap && (opts.action === 'archive' || opts.action === 'trash')) {
       msgs = db.getAllSync<{ remote_uid: number; remote_id: string; remote_folder: string }>(
@@ -886,7 +893,20 @@ export function enqueueThreadMutation(opts: {
         [opts.threadId]
       )
     }
-    if (msgs.length === 0) {
+    // Only these are asked of the server, so only these are marked here; without any, all messages are
+    const onlyInbox = msgs.length > 0
+    // Except on IMAP, moving a conversation to Trash takes its Sent messages along; here they are marked
+    // so only by the next sync, and until then the guard of that move tells.
+    const inTrash =
+      !isImap && getActiveMutationGuardWithDb(db, `thread:${opts.threadId}`, now)?.folderRole === 'trash'
+        ? "folder_role IN ('trash', 'sent')"
+        : "folder_role = 'trash'"
+    if (opts.action === 'delete') {
+      msgs = db.getAllSync<{ remote_uid: number; remote_id: string; remote_folder: string }>(
+        `SELECT remote_uid, remote_id, remote_folder FROM messages WHERE thread_id = ? AND ${inTrash};`,
+        [opts.threadId]
+      )
+    } else if (msgs.length === 0) {
       msgs = db.getAllSync<{ remote_uid: number; remote_id: string; remote_folder: string }>(
         'SELECT remote_uid, remote_id, remote_folder FROM messages WHERE thread_id = ?;',
         [opts.threadId]
@@ -899,9 +919,15 @@ export function enqueueThreadMutation(opts: {
         uid: m.remote_uid,
         remoteId: m.remote_id,
         folderPath: m.remote_folder
-      }))
+      })),
+      // For undo
+      before: db.getAllSync<{ id: string; folder_role: string }>('SELECT id, folder_role FROM messages WHERE thread_id = ?;', [
+        opts.threadId
+      ])
     })
 
+    // Where the rest of the conversation is after its trashed messages were deleted, if any is left
+    let keptFolder: string | null = null
     if (opts.action === 'archive') {
       db.runSync("UPDATE threads SET folder_role = 'archive' WHERE id = ?;", [opts.threadId])
       db.runSync(
@@ -924,12 +950,23 @@ export function enqueueThreadMutation(opts: {
       }
     } else if (opts.action === 'trash') {
       db.runSync("UPDATE threads SET folder_role = 'trash' WHERE id = ?;", [opts.threadId])
-      db.runSync(
-        "UPDATE messages SET folder_role = 'trash' WHERE thread_id = ? AND folder_role != 'sent';",
-        [opts.threadId]
-      )
+      const moved = onlyInbox ? "folder_role = 'inbox'" : isImap ? '1 = 1' : "folder_role != 'sent'"
+      db.runSync(`UPDATE messages SET folder_role = 'trash' WHERE thread_id = ? AND ${moved};`, [opts.threadId])
     } else if (opts.action === 'delete') {
-      db.runSync('DELETE FROM threads WHERE id = ?;', [opts.threadId])
+      db.runSync(`DELETE FROM messages WHERE thread_id = ? AND ${inTrash};`, [opts.threadId])
+      keptFolder =
+        db.getFirstSync<{ folder_role: string }>(
+          'SELECT folder_role FROM messages WHERE thread_id = ? ORDER BY sent_at DESC LIMIT 1;',
+          [opts.threadId]
+        )?.folder_role ?? null
+      if (keptFolder) {
+        db.runSync(
+          'UPDATE threads SET folder_role = ?, message_count = (SELECT COUNT(*) FROM messages WHERE thread_id = ?) WHERE id = ?;',
+          [keptFolder, opts.threadId, opts.threadId]
+        )
+      } else {
+        db.runSync('DELETE FROM threads WHERE id = ?;', [opts.threadId])
+      }
     } else if (opts.action === 'read') {
       db.runSync('UPDATE threads SET is_read = 1 WHERE id = ?;', [opts.threadId])
       db.runSync('UPDATE messages SET is_read = 1 WHERE thread_id = ?;', [opts.threadId])
@@ -957,8 +994,8 @@ export function enqueueThreadMutation(opts: {
           ? 'inbox'
           : opts.action === 'trash'
             ? 'trash'
-            : null
-    const guardDeleted = opts.action === 'delete' ? 1 : 0
+            : keptFolder
+    const guardDeleted = opts.action === 'delete' && !keptFolder ? 1 : 0
     const guardRead = opts.action === 'read' ? 1 : opts.action === 'unread' ? 0 : null
     const guardStar = opts.action === 'star' ? 1 : opts.action === 'unstar' ? 0 : null
 
@@ -996,11 +1033,18 @@ export function cancelQueuedMutation(queueId: string, threadId: string, restore:
 }): void {
   const db = getMobileDb()
   db.withTransactionSync(() => {
+    const queued = db.getFirstSync<{ payload_json: string }>('SELECT payload_json FROM offline_queue WHERE id = ?;', [queueId])
     db.runSync('DELETE FROM offline_queue WHERE id = ?;', [queueId])
     db.runSync('DELETE FROM mutation_guards WHERE queue_id = ?;', [queueId])
     if (restore.folderRole) {
       db.runSync('UPDATE threads SET folder_role = ? WHERE id = ?;', [restore.folderRole, threadId])
-      if (restore.folderRole === 'inbox') {
+      // Each message goes back to where it was: the conversation can have some that were filed before the change
+      const before = queued
+        ? (JSON.parse(queued.payload_json) as { before?: Array<{ id: string; folder_role: string }> }).before
+        : undefined
+      if (before) {
+        for (const m of before) db.runSync('UPDATE messages SET folder_role = ? WHERE id = ?;', [m.folder_role, m.id])
+      } else if (restore.folderRole === 'inbox') {
         db.runSync(
           "UPDATE messages SET folder_role = 'inbox' WHERE thread_id = ? AND folder_role IN ('archive', 'trash');",
           [threadId]
@@ -1702,6 +1746,7 @@ export function upsertSyncedThreadsAndMessages(
 
   const folderDetailWrites: Array<{ id: string; folderName: string | null; labelsJson: string }> = []
   const inviteWrites: Array<{ id: string; json: string | null }> = []
+  const verifiedWrites: Array<{ id: string; verified: number }> = []
 
   db.withTransactionSync(() => {
     for (const t of threads) {
@@ -1844,6 +1889,7 @@ export function upsertSyncedThreadsAndMessages(
     for (const m of messages) {
       touchedThreadIds.add(m.threadId)
       if (m.calendarInviteJson !== undefined) inviteWrites.push({ id: m.id, json: m.calendarInviteJson })
+      if (m.senderVerified !== undefined) verifiedWrites.push({ id: m.id, verified: m.senderVerified ? 1 : 0 })
       const from = cleanEmailAddress({ name: m.fromName, email: m.fromEmail })
       const msgFolderRole = inferMessageFolderRole(m, threadRoleMap)
       if (m.folderName !== undefined || m.labelsJson !== undefined) {
@@ -1854,7 +1900,10 @@ export function upsertSyncedThreadsAndMessages(
           labelsJson: m.labelsJson ?? '[]'
         })
       }
-      if (m.bodyOmitted) {
+      // A message known only by its preview is stored like any other when it is new
+      const previewIsNew =
+        m.bodyOmitted && m.bodyText && !db.getFirstSync<{ id: string }>('SELECT id FROM messages WHERE id = ?;', [m.id])
+      if (m.bodyOmitted && !previewIsNew) {
         // Metadata-only refresh for a message whose body is already stored locally: never blank out body_text/body_html
         db.runSync(
           `UPDATE messages SET
@@ -1987,6 +2036,14 @@ export function upsertSyncedThreadsAndMessages(
       )
     }
 
+    for (const w of verifiedWrites) {
+      db.runSync('UPDATE messages SET sender_verified = ? WHERE id = ? AND sender_verified IS NOT ?;', [
+        w.verified,
+        w.id,
+        w.verified
+      ])
+    }
+
     recomputeThreadsFromMessages(db, touchedThreadIds)
   })
 }
@@ -2030,24 +2087,39 @@ export function getMessageRemoteRef(messageId: string): { accountId: string; rem
   return row ? { accountId: String(row.account_id), remoteId: String(row.remote_id || '') } : null
 }
 
-export function listKnownMessageKeysForAccount(accountId: string, limit = 600): string[] {
+/**
+ * The desktop's own ids of the messages whose bodies are stored here, newest first. Never their Message-ID
+ * headers: a sender picks those, and could name another message to keep its body from being sent.
+ */
+export function listKnownMessageKeysForAccount(accountId: string, limit: number): string[] {
   const db = getMobileDb()
-  const rows = db.getAllSync<{ id: string; message_id_header: string }>(
-    `SELECT id, message_id_header FROM messages
+  const rows = db.getAllSync<{ id: string }>(
+    `SELECT id FROM messages
      WHERE account_id = ? AND (body_text <> '' OR body_html <> '')
      ORDER BY sent_at DESC LIMIT ?;`,
     [accountId, limit]
   )
-  const keys = new Set<string>()
   const prefix = `${accountId}|`
-  for (const r of rows) {
-    if (r.id.startsWith(prefix)) {
-      const suffix = r.id.slice(prefix.length)
-      if (suffix) keys.add(suffix)
-    }
-    if (r.message_id_header) keys.add(r.message_id_header)
-  }
-  return Array.from(keys).slice(0, 1000)
+  return rows.filter((r) => r.id.startsWith(prefix)).map((r) => r.id.slice(prefix.length)).filter(Boolean)
+}
+
+/** Inbox mail, newest first, for which nothing says yet whether the mail server vouched for the sender. */
+export function listInboxWithoutSenderVerdict(accountId: string, limit: number): Array<{ id: string; remoteId: string; fromEmail: string }> {
+  return getMobileDb()
+    .getAllSync<{ id: string; remote_id: string; from_email: string }>(
+      `SELECT id, remote_id, from_email FROM messages
+       WHERE account_id = ? AND folder_role = 'inbox' AND sender_verified IS NULL
+       ORDER BY sent_at DESC LIMIT ?;`,
+      [accountId, limit]
+    )
+    .map((r) => ({ id: r.id, remoteId: r.remote_id, fromEmail: r.from_email }))
+}
+
+export function setSenderVerdicts(verdicts: Array<{ id: string; verified: boolean }>): void {
+  const db = getMobileDb()
+  db.withTransactionSync(() => {
+    for (const v of verdicts) db.runSync('UPDATE messages SET sender_verified = ? WHERE id = ?;', [v.verified ? 1 : 0, v.id])
+  })
 }
 
 export function listKnownImapUidsByFolder(
@@ -2353,6 +2425,7 @@ export function loadThreadMessages(threadId: string): MobileThreadItem['messages
       body: String(r.body_text || r.snippet || ''),
       bodyHtml: r.body_html ? String(r.body_html) : undefined,
       isSelf: Boolean(r.is_self),
+      senderVerified: Boolean(r.sender_verified),
       folderRole: normalizeFolderRole(r.folder_role),
       folderName: r.folder_name ? String(r.folder_name) : undefined,
       labels: parseLabelsJson(r.labels_json),
@@ -2370,17 +2443,6 @@ export function loadThreadMessages(threadId: string): MobileThreadItem['messages
 }
 
 export const loadMessagesForThread = loadThreadMessages
-
-export function getLatestExternalSenderEmail(threadId: string): string | null {
-  const db = getMobileDb()
-  const row = db.getFirstSync<{ from_email: string }>(
-    `SELECT from_email FROM messages
-     WHERE thread_id = ? AND is_self = 0 AND from_email <> ''
-     ORDER BY sent_at DESC LIMIT 1;`,
-    [threadId]
-  )
-  return row?.from_email ?? null
-}
 
 function mapThreadRowToUi(
   r: Record<string, unknown>,

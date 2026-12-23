@@ -5,8 +5,9 @@ import * as Crypto from 'expo-crypto'
 import { Eye, Moon, Shield, ShieldCheck, Sun } from 'lucide-react-native'
 import { getThemeTokens, type ThemeId } from '@everybox/shared'
 import { buildEmailDocument, linkToOpen } from './emailDocument'
-import { normalizeTrustedSender, shouldAllowRemoteImages } from '../data/composeLogic'
+import { normalizeTrustedSender, senderCanBeTrusted, shouldAllowRemoteImages } from '../data/composeLogic'
 import { useExtrasStore } from '../store/useExtrasStore'
+import { useMobileStore } from '../store/useMobileStore'
 
 interface SandboxedEmailViewProps {
   html: string
@@ -14,9 +15,20 @@ interface SandboxedEmailViewProps {
   /** Who the message is from; lets the person trust this sender's pictures from now on */
   senderEmail?: string
   senderName?: string
+  /** Whether the receiving mail server vouched for the sender's domain */
+  senderVerified?: boolean
+  /** Where the message is filed; in Junk and Trash no sender is trusted */
+  folderRole?: string
 }
 
-export const SandboxedEmailView: React.FC<SandboxedEmailViewProps> = ({ html, themeId, senderEmail, senderName }) => {
+export const SandboxedEmailView: React.FC<SandboxedEmailViewProps> = ({
+  html,
+  themeId,
+  senderEmail,
+  senderName,
+  senderVerified,
+  folderRole
+}) => {
   const theme = getThemeTokens(themeId)
   const blockRemoteImages = useExtrasStore((s) => s.blockRemoteImages)
   const trustedSenders = useExtrasStore((s) => s.trustedImageSenders)
@@ -27,13 +39,20 @@ export const SandboxedEmailView: React.FC<SandboxedEmailViewProps> = ({ html, th
   useEffect(() => {
     setShownOnce(false)
   }, [html])
+  // The first message shown after a start can come before the saved settings
+  const isDemoMode = useMobileStore((s) => s.isDemoMode)
+  const settingsLoaded = useExtrasStore((s) => s.loadedFor) === (isDemoMode ? 'demo' : 'real')
   const allowImages = shouldAllowRemoteImages({
+    settingsLoaded,
     blockRemoteImages,
     shownOnce,
     senderEmail,
+    senderVerified,
+    folderRole,
     trustedSenders
   })
-  const canTrustSender = Boolean(normalizeTrustedSender(senderEmail || ''))
+  const canTrustSender =
+    senderCanBeTrusted({ senderVerified, folderRole }) && Boolean(normalizeTrustedSender(senderEmail || ''))
   const [forceLightCanvas, setForceLightCanvas] = useState(false)
   const [height, setHeight] = useState(140)
 
@@ -50,7 +69,7 @@ export const SandboxedEmailView: React.FC<SandboxedEmailViewProps> = ({ html, th
 
   return (
     <View style={styles.wrap}>
-      {hadBlockedImages && !allowImages && (
+      {hadBlockedImages && !allowImages && settingsLoaded && (
         <View
           style={[
             styles.imageBanner,

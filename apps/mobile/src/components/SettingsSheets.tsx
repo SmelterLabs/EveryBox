@@ -435,7 +435,7 @@ export const TrustedSendersSheet: React.FC<{
       <Text style={[styles.lead, { color: theme.textSecondary }]}>
         {!blockRemoteImages
           ? 'All remote images are currently shown automatically. You can still maintain a trusted sender list below in case you turn image blocking back on.'
-          : 'Pictures in a message are hidden until you ask for them, because loading one tells the sender you opened it. Senders listed here load theirs straight away.'}
+          : 'Pictures in a message are hidden until you ask for them, because loading one tells the sender you opened it. Senders listed here load theirs straight away, as long as your mail server confirms the message is really from them.'}
         {shared ? ' These settings are shared with EveryBox on your computer.' : ''}
       </Text>
       <View style={styles.addRow}>

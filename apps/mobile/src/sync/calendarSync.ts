@@ -58,50 +58,79 @@ function unescapeIcsText(s: string): string {
 const MAX_ICS_BYTES = 5 * 1024 * 1024
 const ICS_FETCH_TIMEOUT_MS = 15_000
 
+/** An IPv6 address as its eight 16-bit groups, however it is shortened; null when it is not one. */
+function ipv6Groups(host: string): number[] | null {
+  // The last 32 bits may be written as an IPv4 address
+  const text = host.replace(/(\d+)\.(\d+)\.(\d+)\.(\d+)$/, (_m, a: string, b: string, c: string, d: string) =>
+    [(Number(a) << 8) | Number(b), (Number(c) << 8) | Number(d)].map((n) => n.toString(16)).join(':')
+  )
+  const sides = text.split('::')
+  if (sides.length > 2) return null
+  const [head, tail] = [sides[0], sides[1] ?? ''].map((side) => (side ? side.split(':') : []))
+  const missing = 8 - head.length - tail.length
+  if (sides.length === 2 ? missing < 1 : missing !== 0) return null
+  const groups = [...head, ...Array<string>(missing).fill('0'), ...tail]
+  return groups.every((g) => /^[0-9a-f]{1,4}$/.test(g)) ? groups.map((g) => parseInt(g, 16)) : null
+}
+
+function isPublicIpv4(a: number, b: number): boolean {
+  return !(
+    a === 0 ||
+    a === 10 ||
+    a === 127 ||
+    (a === 100 && b >= 64 && b <= 127) ||
+    (a === 169 && b === 254) ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 168)
+  )
+}
+
 // A feed address must be https and must not name a loopback, private, link-local or metadata
-// address literally (names that resolve to private addresses are not checked). React Native's URL
-// cannot read a host, so it is taken with a pattern; an address with a backslash, white space or a
-// second @ before the path is refused, since HTTP clients disagree on where its host starts.
+// address literally (where a name leads is checked by the native side when it connects). React
+// Native's URL cannot read a host, so it is taken with a pattern; an address with a backslash, white
+// space or a second @ before the path is refused, since HTTP clients disagree on where its host
+// starts, and so is a host with an escape or a number that is not a whole plain IPv4 address.
 export function isPublicHttpsUrl(raw: string): boolean {
   if (/[\\\s]|@[^/?#]*@/.test(raw)) return false
-  const host = raw
-    .match(/^https:\/\/(?:[^@/\\?#]*@)?(\[[^\]]*\]|[^:/\\?#]*)/i)?.[1]
-    ?.toLowerCase()
-    .replace(/^\[|\]$/g, '')
-  if (!host) return false
-  if (host === 'localhost' || host.endsWith('.localhost') || host === 'metadata.google.internal') return false
-  // An IPv4-mapped IPv6 address (::ffff:7f00:1) is judged by the IPv4 address it carries
-  const mapped = host.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/)
-  const ipv4 = mapped
-    ? [mapped[1], mapped[2]].flatMap((group) => [parseInt(group, 16) >> 8, parseInt(group, 16) & 255])
-    : /^\d+\.\d+\.\d+\.\d+$/.test(host)
-      ? host.split('.').map(Number)
-      : null
-  if (ipv4) {
-    const [a, b] = ipv4
-    return !(
-      a === 0 ||
-      a === 10 ||
-      a === 127 ||
-      (a === 100 && b >= 64 && b <= 127) ||
-      (a === 169 && b === 254) ||
-      (a === 172 && b >= 16 && b <= 31) ||
-      (a === 192 && b === 168)
-    )
+  const authority = raw.match(/^https:\/\/(?:[^@/\\?#]*@)?(\[[^\]]*\]|[^:/\\?#]*)/i)?.[1]?.toLowerCase() ?? ''
+  if (authority.startsWith('[')) {
+    const g = ipv6Groups(authority.slice(1, -1))
+    if (!g) return false
+    // Forms that carry an IPv4 address are judged by it: ::a.b.c.d, ::ffff:a.b.c.d, 64:ff9b::a.b.c.d, 2002:ab:cd::
+    const zeros = g.slice(0, 5).every((n) => n === 0)
+    if ((zeros && (g[5] === 0 || g[5] === 0xffff)) || (g[0] === 0x64 && g[1] === 0xff9b)) return isPublicIpv4(g[6] >> 8, g[6] & 255)
+    if (g[0] === 0x2002) return isPublicIpv4(g[1] >> 8, g[1] & 255)
+    // Unique-local, link-local and the older site-local ranges
+    return !((g[0] & 0xfe00) === 0xfc00 || (g[0] & 0xff80) === 0xfe80)
   }
-  if (host.includes(':')) return !(host === '::' || host === '::1' || /^f[cd]/.test(host) || /^fe[89ab]/.test(host))
+  const host = authority.replace(/\.$/, '')
+  if (!host || host.includes('%')) return false
+  if (host === 'localhost' || host.endsWith('.localhost') || host === 'metadata.google.internal') return false
+  if (/(?:^|\.)(?:\d+|0x[0-9a-f]*)$/.test(host)) {
+    const parts = host.split('.')
+    return parts.length === 4 && parts.every((p) => /^(?:0|[1-9]\d{0,2})$/.test(p)) && isPublicIpv4(Number(parts[0]), Number(parts[1]))
+  }
   return true
 }
+
+// The screens show about two months back and six ahead. A feed keeps what falls in or near that range, up
+// to the same number of events as the desktop, so no feed can fill the phone with entries nobody sees.
+const FEED_DAYS_BACK = 93
+const FEED_DAYS_AHEAD = 366
+const MAX_FEED_EVENTS = 2000
 
 export function parseIcsFeed(
   icsText: string,
   feedId: string,
-  feedName: string
+  feedName: string,
+  now = Date.now()
 ): StoredCalendarEventRow[] {
   // Unfold RFC 5545 folded lines
   const unfolded = icsText.replace(/\r?\n[ \t]/g, '')
   const lines = unfolded.split(/\r?\n/)
   const out: StoredCalendarEventRow[] = []
+  const from = now - FEED_DAYS_BACK * 86_400_000
+  const until = now + FEED_DAYS_AHEAD * 86_400_000
 
   let inEvent = false
   let uid = ''
@@ -125,11 +154,12 @@ export function parseIcsFeed(
     if (line === 'END:VEVENT') {
       inEvent = false
       const start = parseIcsDate(startRaw)
-      if (start && summary) {
+      if (start && summary && start.ts <= until) {
         const end = parseIcsDate(endRaw) ?? {
           ts: start.ts + (start.allDay ? 86_400_000 : 3600_000),
           allDay: start.allDay
         }
+        if (Math.max(end.ts, start.ts) < from) continue
         const meetingUrl = extractMeetingUrl(`${location}\n${description}`)
         out.push({
           id: `ics|${feedId}|${uid || start.ts}`,
@@ -137,9 +167,9 @@ export function parseIcsFeed(
           calendarId: feedId,
           calendarName: feedName,
           remoteId: uid || String(start.ts),
-          title: unescapeIcsText(summary),
-          description: unescapeIcsText(description),
-          location: unescapeIcsText(location),
+          title: unescapeIcsText(summary.slice(0, 500)),
+          description: unescapeIcsText(description.slice(0, 10_000)),
+          location: unescapeIcsText(location.slice(0, 1000)),
           startAt: start.ts,
           endAt: Math.max(end.ts, start.ts + 900_000),
           allDay: start.allDay,
@@ -147,6 +177,7 @@ export function parseIcsFeed(
           attendees: [],
           source: 'ics'
         })
+        if (out.length >= MAX_FEED_EVENTS) break
       }
       continue
     }
@@ -166,34 +197,60 @@ export function parseIcsFeed(
   return out
 }
 
+const CALENDAR_PAGE_SIZE = 250
+const MAX_CALENDAR_PAGES = 10
+
+/**
+ * Reads a calendar listing page by page. `complete` is false when there was more than the page limit takes:
+ * what is missing from the list may then still exist, so nothing may be removed because of it.
+ */
+async function readCalendarPages<T, P>(
+  firstUrl: string,
+  token: string,
+  label: string,
+  read: (page: P) => { items?: T[]; next?: string }
+): Promise<{ items: T[]; complete: boolean }> {
+  const items: T[] = []
+  let url: string | undefined = firstUrl
+  for (let page = 0; page < MAX_CALENDAR_PAGES && url; page++) {
+    const resp = await fetch(url, { headers: { Authorization: `Bearer ${token}` } })
+    if (!resp.ok) throw new Error(`${label} Calendar sync failed (HTTP ${resp.status})`)
+    const { items: found, next } = read((await resp.json()) as P)
+    items.push(...(found || []))
+    url = next
+  }
+  return { items, complete: !url }
+}
+
 async function syncGoogleCalendar(account: StoredAccount): Promise<number> {
   const token = await getValidOAuthAccessToken('gmail', account.id)
   const now = Date.now()
   const timeMin = new Date(now - 7 * 86_400_000).toISOString()
   const timeMax = new Date(now + 35 * 86_400_000).toISOString()
 
-  const url = `https://www.googleapis.com/calendar/v3/calendars/primary/events?singleEvents=true&orderBy=startTime&timeMin=${encodeURIComponent(timeMin)}&timeMax=${encodeURIComponent(timeMax)}&maxResults=100`
-  const resp = await fetch(url, {
-    headers: { Authorization: `Bearer ${token}` }
-  })
-  if (!resp.ok) {
-    throw new Error(`Google Calendar sync failed (HTTP ${resp.status})`)
+  const url = `https://www.googleapis.com/calendar/v3/calendars/primary/events?singleEvents=true&orderBy=startTime&timeMin=${encodeURIComponent(timeMin)}&timeMax=${encodeURIComponent(timeMax)}&maxResults=${CALENDAR_PAGE_SIZE}`
+  interface GoogleEvent {
+    id: string
+    summary?: string
+    description?: string
+    location?: string
+    hangoutLink?: string
+    start?: { dateTime?: string; date?: string }
+    end?: { dateTime?: string; date?: string }
+    attendees?: Array<{ displayName?: string; email?: string }>
   }
-  const data = (await resp.json()) as {
-    items?: Array<{
-      id: string
-      summary?: string
-      description?: string
-      location?: string
-      hangoutLink?: string
-      start?: { dateTime?: string; date?: string }
-      end?: { dateTime?: string; date?: string }
-      attendees?: Array<{ displayName?: string; email?: string }>
-    }>
-  }
+  const { items, complete } = await readCalendarPages<GoogleEvent, { items?: GoogleEvent[]; nextPageToken?: string }>(
+    url,
+    token,
+    'Google',
+    (page) => ({
+      items: page.items,
+      next: page.nextPageToken ? `${url}&pageToken=${encodeURIComponent(page.nextPageToken)}` : undefined
+    })
+  )
 
   const rows: StoredCalendarEventRow[] = []
-  for (const item of data.items || []) {
+  for (const item of items) {
     if (!item.id || !item.start) continue
     const allDay = Boolean(item.start.date && !item.start.dateTime)
     const startAt = item.start.dateTime
@@ -229,7 +286,7 @@ async function syncGoogleCalendar(account: StoredAccount): Promise<number> {
   }
 
   upsertCalendarEvents(rows)
-  if (typeof pruneCalendarEvents === 'function') {
+  if (complete) {
     pruneCalendarEvents(
       account.id,
       'google',
@@ -244,30 +301,33 @@ async function syncMicrosoftCalendar(account: StoredAccount): Promise<number> {
   const now = Date.now()
   const startIso = new Date(now - 7 * 86_400_000).toISOString()
   const endIso = new Date(now + 35 * 86_400_000).toISOString()
-  const url = `https://graph.microsoft.com/v1.0/me/calendarView?startDateTime=${encodeURIComponent(startIso)}&endDateTime=${encodeURIComponent(endIso)}&$top=100`
-
-  const resp = await fetch(url, {
-    headers: { Authorization: `Bearer ${token}` }
-  })
-  if (!resp.ok) {
-    throw new Error(`Microsoft Calendar sync failed (HTTP ${resp.status})`)
+  const url = `https://graph.microsoft.com/v1.0/me/calendarView?startDateTime=${encodeURIComponent(startIso)}&endDateTime=${encodeURIComponent(endIso)}&$top=${CALENDAR_PAGE_SIZE}`
+  interface GraphEvent {
+    id: string
+    subject?: string
+    bodyPreview?: string
+    location?: { displayName?: string }
+    start?: { dateTime?: string }
+    end?: { dateTime?: string }
+    isAllDay?: boolean
+    onlineMeeting?: { joinUrl?: string }
+    attendees?: Array<{ emailAddress?: { name?: string; address?: string } }>
   }
-  const data = (await resp.json()) as {
-    value?: Array<{
-      id: string
-      subject?: string
-      bodyPreview?: string
-      location?: { displayName?: string }
-      start?: { dateTime?: string }
-      end?: { dateTime?: string }
-      isAllDay?: boolean
-      onlineMeeting?: { joinUrl?: string }
-      attendees?: Array<{ emailAddress?: { name?: string; address?: string } }>
-    }>
-  }
+  const { items, complete } = await readCalendarPages<GraphEvent, { value?: GraphEvent[]; '@odata.nextLink'?: string }>(
+    url,
+    token,
+    'Microsoft',
+    (page) => {
+      const next = page['@odata.nextLink']
+      if (next && !next.startsWith('https://graph.microsoft.com/')) {
+        throw new Error('Refused to send the Microsoft sign-in to an address outside Microsoft Graph')
+      }
+      return { items: page.value, next }
+    }
+  )
 
   const rows: StoredCalendarEventRow[] = []
-  for (const item of data.value || []) {
+  for (const item of items) {
     if (!item.id || !item.start?.dateTime) continue
     const startAt = Date.parse(
       item.start.dateTime.endsWith('Z') ? item.start.dateTime : `${item.start.dateTime}Z`
@@ -301,7 +361,7 @@ async function syncMicrosoftCalendar(account: StoredAccount): Promise<number> {
   }
 
   upsertCalendarEvents(rows)
-  if (typeof pruneCalendarEvents === 'function') {
+  if (complete) {
     pruneCalendarEvents(
       account.id,
       'microsoft',
@@ -678,15 +738,18 @@ export async function syncAllCalendars(): Promise<MobileCalendarSyncResult> {
     try {
       // React Native's fetch on Android follows redirects itself, so feeds are read with the native
       // GET that never does: redirects are followed here, at most 5, and each address is checked
-      // before it is requested. The native side caps the body and the time spent reading it.
-      let resp = await httpsGetWithoutRedirects(feed.url, MAX_ICS_BYTES, ICS_FETCH_TIMEOUT_MS)
+      // before it is requested. The native side caps the body and the time the whole request takes.
+      let resp = await httpsGetWithoutRedirects(feed.url, MAX_ICS_BYTES, ICS_FETCH_TIMEOUT_MS, false)
+      // A calendar on the person's own network may send them on within it; one on the internet may not
+      // send this device to a server only it can reach
+      const publicOnly = resp.privateAddress !== true
       let refusedRedirect = false
       for (let hop = 0; hop < 5 && resp.status >= 300 && resp.status < 400; hop++) {
         if (!resp.location || !isPublicHttpsUrl(resp.location)) {
           refusedRedirect = true
           break
         }
-        resp = await httpsGetWithoutRedirects(resp.location, MAX_ICS_BYTES, ICS_FETCH_TIMEOUT_MS)
+        resp = await httpsGetWithoutRedirects(resp.location, MAX_ICS_BYTES, ICS_FETCH_TIMEOUT_MS, publicOnly)
       }
       if (refusedRedirect) {
         errors.push({
@@ -703,6 +766,16 @@ export async function syncAllCalendars(): Promise<MobileCalendarSyncResult> {
           targetName: feedName,
           source: 'ics',
           error: `Calendar feed request failed (HTTP ${resp.status})`
+        })
+        continue
+      }
+      // An answer that is not a calendar (a sign-in page on hotel Wi-Fi) leaves the stored events alone
+      if (!/^\s*BEGIN:VCALENDAR/i.test(resp.body.slice(0, 1024))) {
+        errors.push({
+          targetId: feed.id,
+          targetName: feedName,
+          source: 'ics',
+          error: 'Calendar feed did not return a calendar.'
         })
         continue
       }

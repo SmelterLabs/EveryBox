@@ -6,6 +6,7 @@ import * as Clipboard from 'expo-clipboard'
 import * as Haptics from 'expo-haptics'
 import { Archive, Check, Copy, Settings, Sparkles, Video } from 'lucide-react-native'
 import { useAccountScope } from '../../src/store/useWorkflowStore'
+import { sendingDomain } from '../../src/data/composeLogic'
 import { accountInScope } from '../../src/data/workflowLogic'
 import { getThemeTokens } from '@everybox/shared'
 import { checkMailQuietly, syncCalendarsQuietly, useMobileStore } from '../../src/store/useMobileStore'
@@ -190,9 +191,22 @@ export default function BriefScreen() {
               >
                 <View style={styles.codeLeft}>
                   <AccountBadge icon={t.accountIcon} color={t.accountColor} size="sm" />
-                  <Text style={[styles.cardSender, { color: theme.textPrimary }]}>
-                    {t.latestFrom.name}
-                  </Text>
+                  {/* Any sender can mail a code under any name, so the card says where it came from */}
+                  <View style={styles.codeSender}>
+                    <Text numberOfLines={1} style={[styles.cardSender, { color: theme.textPrimary }]}>
+                      {t.latestFrom.name}
+                    </Text>
+                    <Text
+                      numberOfLines={1}
+                      ellipsizeMode="head"
+                      style={[styles.codeDomain, { color: t.scamWarning ? theme.danger : theme.textSecondary }]}
+                    >
+                      from {sendingDomain(t.latestFrom.email)}
+                    </Text>
+                    {t.scamWarning ? (
+                      <Text style={[styles.codeDomain, { color: theme.danger }]}>{t.scamWarning}</Text>
+                    ) : null}
+                  </View>
                 </View>
                 <View style={[styles.codeChip, { backgroundColor: theme.accentSoft }]}>
                   <Text style={[styles.codeMono, { color: theme.accentText }]}>
@@ -452,7 +466,9 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     minHeight: 54
   },
-  codeLeft: { flexDirection: 'row', alignItems: 'center', gap: 10 },
+  codeLeft: { flex: 1, flexDirection: 'row', alignItems: 'center', gap: 10, marginRight: 10 },
+  codeSender: { flex: 1, gap: 1 },
+  codeDomain: { fontSize: 12, lineHeight: 16 },
   codeChip: {
     flexDirection: 'row',
     alignItems: 'center',

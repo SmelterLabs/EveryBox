@@ -18,10 +18,12 @@ import type {
   RemoteMutationAction,
   RemoteMutationErrorKind,
   RemoteMutationOutboxItem,
+  ScheduledEmail,
   SendEmailPayload,
   SyncAllAccountResult,
   SyncAllResult,
-  SyncErrorKind
+  SyncErrorKind,
+  ThreadDetail
 } from '../../shared/types'
 import { getAuthorizedGoogleClient } from './gmail-oauth'
 import {
@@ -41,6 +43,7 @@ import {
   sendGmailMessage,
   syncGmailAccount,
   syncGmailLabel,
+  trashGmailMessages,
   trashGmailThread,
   updateGmailLabelColor
 } from './gmail-sync'
@@ -65,22 +68,49 @@ import {
   sendOrSaveOutlookComMessage,
   syncOutlookComAccount
 } from './outlook-com-sync'
-import { buildRfc822FromMessage, type Rfc822AttachmentInput } from './rfc822-builder'
+import { buildRfc822FromMessage, MaybeSentError, withoutAuthResults, type Rfc822AttachmentInput } from './rfc822-builder'
+import { dedupeThreadMessages, messagesActedOn } from './threading'
 
 export interface ThreadMutationSnapshot {
   threadId: string
   accountId: string
   folderRole: Folder['role']
   folderName?: string
+  // Only the messages listed here are meant; the rest of the conversation stays as it is
+  partial?: boolean
+  // Gmail messages that go back to Trash after the conversation was taken out of it as a whole (Undo)
+  keepInTrash?: string[]
   messageRemoteIds: string[]
   messageFolders?: {
     // Local message row id; when given, the row's current UID is used
     id?: string
     remoteId: string
     messageIdHeader?: string
+    // From address
+    sender?: string
     folderRole: Folder['role']
     folderName?: string
   }[]
+}
+
+/** What a move of a stored conversation tells the server; `stay` are messages that it leaves in Trash. */
+export function moveSnapshot(d: ThreadDetail, stay: Set<string> = new Set()): ThreadMutationSnapshot {
+  const messages = d.messages.filter((m) => !stay.has(m.id))
+  return {
+    threadId: d.id,
+    accountId: d.accountId,
+    folderRole: d.folderRole,
+    folderName: d.folderName,
+    keepInTrash: stay.size > 0 ? d.messages.filter((m) => stay.has(m.id)).map((m) => m.remoteId) : undefined,
+    messageRemoteIds: messages.map((m) => m.remoteId),
+    messageFolders: messages.map((m) => ({
+      id: m.id,
+      remoteId: m.remoteId,
+      messageIdHeader: m.messageIdHeader,
+      folderRole: m.folderRole,
+      folderName: m.folderName
+    }))
+  }
 }
 
 export const BACKGROUND_SYNC_INTERVAL_MS = 45_000
@@ -350,6 +380,8 @@ export function classifyRemoteMutationError(
 
   if (
     lower.includes('account not found') ||
+    /has no (?:trash|junk) folder/.test(lower) ||
+    lower.includes('there are several folders named') ||
     lower.includes('invalid recipient') ||
     lower.includes('recipient rejected') ||
     lower.includes('blocked unauthorized attachment') ||
@@ -410,6 +442,38 @@ export function classifyRemoteMutationError(
   }
 }
 
+// The messages a queued change names to the server (see messagesActedOn). Gmail moves whole conversations,
+// so only its deletes are narrowed.
+function mutationMessages(
+  provider: Account['provider'],
+  action: RemoteMutationAction,
+  targetRole: Folder['role'] | undefined,
+  thread: { folderRole: Folder['role']; folderName?: string },
+  remoteIds: string[],
+  messages: NonNullable<ThreadMutationSnapshot['messageFolders']>
+): { messageRemoteIds: string[]; messageFolders: NonNullable<ThreadMutationSnapshot['messageFolders']> } {
+  const flagsOnly = action === 'read' || action === 'unread' || action === 'star' || action === 'unstar'
+  const rows = messages.map(({ id, remoteId, messageIdHeader, sender, folderRole, folderName }) => ({
+    id,
+    remoteId,
+    messageIdHeader,
+    sender,
+    folderRole,
+    folderName
+  }))
+  if (rows.length === 0 || flagsOnly || (provider === 'gmail' && action !== 'delete')) {
+    return { messageRemoteIds: remoteIds, messageFolders: rows }
+  }
+  const covered = messagesActedOn(
+    rows,
+    thread,
+    action === 'delete' ? 'delete' : 'move',
+    action === 'move' ? targetRole : action === 'trash' ? 'trash' : undefined,
+    provider === 'imap'
+  )
+  return { messageRemoteIds: covered.map((m) => m.remoteId), messageFolders: covered }
+}
+
 export class SyncManager {
   private timer: NodeJS.Timeout | null = null
   private startupSyncTimer: NodeJS.Timeout | null = null
@@ -429,7 +493,8 @@ export class SyncManager {
     string,
     { accountId: string; remoteId: string; action: 'create' | 'rename-old' | 'delete'; expiresAt: number }
   >()
-  private processingScheduled = false
+  // The accounts whose due scheduled mail is being sent, each with the message that is going out right now
+  private sendingScheduled = new Map<string, string>()
 
   private recordFolderMutation(
     accountId: string,
@@ -553,7 +618,8 @@ export class SyncManager {
     this.watchImapInboxes({ forceRestart: true })
     this.startBackgroundLoop()
     await this.drainRemoteMutationOutbox()
-    await this.processScheduledEmails()
+    // Not waited for: one mail server that does not answer would hold up new mail for every account
+    void this.processScheduledEmails()
     await this.syncAllAccounts(true)
   }
 
@@ -650,7 +716,7 @@ export class SyncManager {
             try {
               const res = await syncOutlookComAccount(account, this.db, folder)
               totalSynced += res.synced
-              this.db.markFolderSynced(folder.id)
+              if (!res.cutShort) this.db.markFolderSynced(folder.id)
             } catch (err) {
               console.warn('[EveryBox backfill Outlook]', account.email, folder.name, err instanceof Error ? err.message : err)
             } finally {
@@ -846,7 +912,12 @@ export class SyncManager {
       }
       return { ok: true, synced }
     } catch (err) {
-      this.db.endSyncThreadCapture(accountId)
+      // What came in before the sync failed is stored, and shown
+      const stored = this.db.endSyncThreadCapture(accountId)
+      if (stored.length > 0) {
+        this.onSyncUpdate(['threads', 'counts', 'folders'])
+        this.onThreadsSynced?.(stored)
+      }
       const nextErrors = (account.syncConsecutiveErrors || 0) + 1
       const errNow = Date.now()
       if (account.provider === 'gmail') {
@@ -873,7 +944,7 @@ export class SyncManager {
     }
   }
 
-  async sendEmail(payload: SendEmailPayload): Promise<{ ok: boolean; scheduledId?: string; error?: string }> {
+  async sendEmail(payload: SendEmailPayload): Promise<{ ok: boolean; scheduledId?: string; error?: string; maybeSent?: boolean }> {
     const account = this.db.getAccount(payload.accountId)
     if (!account) return { ok: false, error: 'Account not found.' }
 
@@ -992,20 +1063,26 @@ export class SyncManager {
           }).catch(() => undefined)
         }
       } else {
-        await sendImapSmtpMessage(account, this.secrets, payload)
+        await sendImapSmtpMessage(account, this.secrets, payload, this.db)
         if (draftRemoteId) {
           const uid = Number(draftRemoteId)
           if (Number.isFinite(uid) && uid > 0) {
             await mutateImapMessages(account, this.secrets, {
               uids: [uid],
+              // Some programs save a draft without marking it as one; then it is known by these
+              messageIdHeaders: [this.db.getOwnDraftMessageId(account.id, draftRemoteId)],
+              senders: [account.email],
               sourceRole: 'drafts',
-              action: 'delete'
+              action: 'delete',
+              db: this.db
             }).catch(() => undefined)
           }
         }
       }
-      if (payload.draftThreadId) {
-        this.db.deleteThreadsPermanently([payload.draftThreadId])
+      // The page names this conversation too: it goes only when it is this account's and holds nothing but drafts
+      const draftThread = payload.draftThreadId ? this.db.getThreadMetadata(payload.draftThreadId, { includeDuplicates: true }) : null
+      if (draftThread?.accountId === account.id && draftThread.messages.every((m) => m.isDraft)) {
+        this.db.deleteThreadsPermanently([draftThread.id])
       } else if (draftRemoteId) {
         this.db.removeLocalMessagesByRemoteIds(account.id, [draftRemoteId], 'drafts')
       }
@@ -1017,7 +1094,11 @@ export class SyncManager {
       void this.syncAccount(account.id)
       return { ok: true }
     } catch (err) {
-      return { ok: false, error: err instanceof Error ? err.message : String(err) }
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+        ...(err instanceof MaybeSentError ? { maybeSent: true } : {})
+      }
     } finally {
       if (calendarTempDir) {
         try {
@@ -1035,6 +1116,7 @@ export class SyncManager {
       .filter((a) => a.isEnabled && !a.isDemo && (!accountIds || accountIds.length === 0 || accountIds.includes(a.id)))
     let totalSynced = 0
     const settings = this.db.getSettings()
+    let changed = false
 
     await Promise.all(
       accounts.map(async (account) => {
@@ -1063,7 +1145,7 @@ export class SyncManager {
           } else if (account.provider === 'outlook-local') {
             const res = await syncOutlookComAccount(account, this.db, folder)
             totalSynced += res.synced
-            this.db.markFolderSynced(folder.id)
+            if (!res.cutShort) this.db.markFolderSynced(folder.id)
           } else {
             const res = await syncImapAccount(account, this.secrets, this.db, 50, folder)
             totalSynced += res.synced
@@ -1086,13 +1168,14 @@ export class SyncManager {
           this.inFlightFolders.delete(folderLockKey)
           touched = this.db.endSyncThreadCapture(account.id)
           if (touched.length > 0) {
+            changed = true
             this.onThreadsSynced?.(touched)
           }
         }
       })
     )
 
-    if (totalSynced > 0) {
+    if (totalSynced > 0 || changed) {
       this.onSyncUpdate(['threads', 'counts', 'folders'])
     }
     return { ok: true, synced: totalSynced }
@@ -1114,27 +1197,27 @@ export class SyncManager {
       const accountId = snap?.accountId || detail?.accountId
       const sourceRole = snap?.folderRole || detail?.folderRole || 'inbox'
       const sourceFolderName = snap?.folderName || detail?.folderName
-      const messageRemoteIds = snap?.messageRemoteIds || detail?.messages.map((m) => m.remoteId) || []
-      const messageFolders =
-        snap?.messageFolders ||
-        detail?.messages.map((m) => ({
-          id: m.id,
-          remoteId: m.remoteId,
-          messageIdHeader: m.messageIdHeader,
-          folderRole: m.folderRole,
-          folderName: m.folderName
-        })) ||
-        []
-
       if (!accountId) continue
       const account = this.db.getAccount(accountId)
       if (!account || account.isDemo) continue
+
+      const { messageRemoteIds, messageFolders } = mutationMessages(
+        account.provider,
+        action,
+        targetRole,
+        { folderRole: sourceRole, folderName: sourceFolderName },
+        snap?.messageRemoteIds || detail?.messages.map((m) => m.remoteId) || [],
+        snap?.messageFolders || detail?.messages || []
+      )
+      if (action === 'delete' && messageRemoteIds.length === 0) continue
 
       const durableSnapshot: ThreadMutationSnapshot = {
         threadId: tid,
         accountId,
         folderRole: sourceRole,
         folderName: sourceFolderName,
+        partial: snap?.partial,
+        keepInTrash: snap?.keepInTrash,
         messageRemoteIds,
         messageFolders
       }
@@ -1346,18 +1429,16 @@ export class SyncManager {
     const detail = snap ? null : this.db.getThreadDetail(item.threadId, { includeDuplicates: true })
     const sourceRole = snap?.folderRole || detail?.folderRole || 'inbox'
     const sourceFolderName = snap?.folderName || detail?.folderName
-    const messageRemoteIds = snap?.messageRemoteIds || detail?.messages.map((m) => m.remoteId) || []
-    const messageFolders =
-      snap?.messageFolders ||
-      detail?.messages.map((m) => ({
-        id: m.id,
-        remoteId: m.remoteId,
-        messageIdHeader: m.messageIdHeader,
-        folderRole: m.folderRole,
-        folderName: m.folderName
-      })) ||
-      []
     const { action, targetRole, targetFolderName } = item
+    // Applied again here for a mutation queued by a version that did not have this rule
+    const { messageRemoteIds, messageFolders } = mutationMessages(
+      account.provider,
+      action,
+      targetRole,
+      { folderRole: sourceRole, folderName: sourceFolderName },
+      snap?.messageRemoteIds || detail?.messages.map((m) => m.remoteId) || [],
+      snap?.messageFolders || detail?.messages || []
+    )
 
     if (account.provider === 'gmail') {
       const auth = getAuthorizedGoogleClient(
@@ -1372,8 +1453,12 @@ export class SyncManager {
 
       if (action === 'archive' || (action === 'move' && targetRole === 'archive')) {
         await modifyGmailThread(auth, remoteThreadId, [], ['INBOX'])
-      } else if (action === 'trash' || action === 'delete' || (action === 'move' && targetRole === 'trash')) {
-        await trashGmailThread(auth, remoteThreadId)
+      } else if (action === 'delete') {
+        // Named one by one: the server can hold more of the conversation than is stored here
+        await trashGmailMessages(auth, messageRemoteIds.filter((id) => !id.startsWith('local-draft-')))
+      } else if (action === 'trash' || (action === 'move' && targetRole === 'trash')) {
+        if (snap?.partial) await trashGmailMessages(auth, messageRemoteIds.filter((id) => !id.startsWith('local-draft-')))
+        else await trashGmailThread(auth, remoteThreadId)
       } else if (action === 'move' && targetRole === 'custom' && targetFolderName) {
         const targetFolder = this.db.getFolderByName(account.id, targetFolderName)
         if (!targetFolder?.remoteId) {
@@ -1391,8 +1476,10 @@ export class SyncManager {
           }
         }
         await modifyGmailThread(auth, remoteThreadId, [targetFolder.remoteId], removeIds)
+        if (snap?.keepInTrash?.length) await trashGmailMessages(auth, snap.keepInTrash)
       } else if (action === 'move' && targetRole === 'inbox') {
         await modifyGmailThread(auth, remoteThreadId, ['INBOX'], ['TRASH', 'SPAM'])
+        if (snap?.keepInTrash?.length) await trashGmailMessages(auth, snap.keepInTrash)
       } else if (action === 'move' && targetRole === 'junk') {
         await modifyGmailThread(auth, remoteThreadId, ['SPAM'], ['INBOX'])
       } else if (action === 'read') {
@@ -1427,7 +1514,7 @@ export class SyncManager {
       // Group UIDs by their actual source IMAP folder so multi-folder threads (e.g. Inbox + Sent) move cleanly
       const groups = new Map<
         string,
-        { role: Folder['role']; name?: string; uids: number[]; messageIdHeaders: string[]; rowIds: (string | undefined)[] }
+        { role: Folder['role']; name?: string; uids: number[]; messageIdHeaders: string[]; senders: string[]; rowIds: (string | undefined)[] }
       >()
       const rows: NonNullable<ThreadMutationSnapshot['messageFolders']> =
         messageFolders.length > 0
@@ -1443,20 +1530,21 @@ export class SyncManager {
         const uid = Number(live?.remoteId ?? mf.remoteId)
         const messageIdHeader = mf.messageIdHeader || live?.messageIdHeader || ''
         if ((!Number.isFinite(uid) || uid <= 0) && !messageIdHeader) continue
-        // When moving/trashing from Inbox, don't yank Sent copies out of Sent
-        if ((action === 'trash' || action === 'archive' || action === 'move') && sourceRole === 'inbox' && mf.folderRole === 'sent') {
-          continue
-        }
+        // A delete with an Inbox source took over a move to Trash that never reached the server, so like that
+        // move it leaves the Sent copies
+        if (action === 'delete' && sourceRole === 'inbox' && mf.folderRole === 'sent') continue
         const key = `${mf.folderRole}|${mf.folderName || ''}`
         const g = groups.get(key) || {
           role: mf.folderRole,
           name: mf.folderName,
           uids: [],
           messageIdHeaders: [],
+          senders: [],
           rowIds: []
         }
         g.uids.push(Number.isFinite(uid) && uid > 0 ? uid : 0)
         g.messageIdHeaders.push(messageIdHeader)
+        g.senders.push(mf.sender || live?.from?.email || '')
         g.rowIds.push(live?.id)
         groups.set(key, g)
       }
@@ -1464,11 +1552,13 @@ export class SyncManager {
         const movedUidMap = await mutateImapMessages(account, this.secrets, {
           uids: g.uids,
           messageIdHeaders: g.messageIdHeaders,
+          senders: g.senders,
           sourceRole: g.role,
           sourceFolderName: g.name,
           action,
           targetRole,
-          targetFolderName
+          targetFolderName,
+          db: this.db
         })
         for (const [i, rowId] of g.rowIds.entries()) {
           const newUid = movedUidMap.get(g.uids[i])
@@ -1479,14 +1569,28 @@ export class SyncManager {
   }
 
   async processScheduledEmails(): Promise<void> {
-    if (this.processingScheduled) return
-    this.processingScheduled = true
+    const now = Date.now()
+    const due = new Map<string, ScheduledEmail[]>()
+    for (const s of this.db.listScheduledEmails()) {
+      if (s.status !== 'pending' || s.sendAt > now || (s.nextRetryAt ?? 0) > now) continue
+      if (!this.sendingScheduled.has(s.accountId)) due.set(s.accountId, [...(due.get(s.accountId) ?? []), s])
+    }
+    // Each account on its own, so a mail server that keeps a send waiting holds up no other account
+    await Promise.all([...due].map(([accountId, items]) => this.sendScheduledEmails(accountId, items)))
+  }
+
+  // Whether a scheduled message is on its way to the mail server, when it can no longer be cancelled
+  isSendingScheduled(id: string): boolean {
+    return [...this.sendingScheduled.values()].includes(id)
+  }
+
+  private async sendScheduledEmails(accountId: string, items: ScheduledEmail[]): Promise<void> {
+    const isPending = (id: string): boolean => this.db.getScheduledEmail(id)?.status === 'pending'
     try {
-      const now = Date.now()
-      const due = this.db
-        .listScheduledEmails()
-        .filter((s) => s.status === 'pending' && s.sendAt <= now && (s.nextRetryAt ?? 0) <= now)
-      for (const item of due) {
+      for (const item of items) {
+        // It can have been cancelled while an earlier one was being sent
+        if (!isPending(item.id)) continue
+        this.sendingScheduled.set(accountId, item.id)
         const res = await this.sendEmail({
           accountId: item.accountId,
           to: item.to,
@@ -1503,7 +1607,7 @@ export class SyncManager {
           this.db.updateScheduledStatus(item.id, 'sent')
           this.db.clearDraftAttachmentPaths(`scheduled:${item.id}`, item.accountId)
           this.onSyncUpdate()
-        } else {
+        } else if (isPending(item.id)) {
           const attemptNow = Date.now()
           const nextAttempts = (item.attempts || 0) + 1
           const account = this.db.getAccount(item.accountId)
@@ -1513,7 +1617,7 @@ export class SyncManager {
             nextAttempts,
             attemptNow
           )
-          if (classified.retryable && nextAttempts < MAX_SCHEDULED_ATTEMPTS) {
+          if (!res.maybeSent && classified.retryable && nextAttempts < MAX_SCHEDULED_ATTEMPTS) {
             const backoffIdx = Math.min(nextAttempts - 1, SCHEDULED_RETRY_BACKOFF_MS.length - 1)
             const retryAt = classified.retryAfterMs || attemptNow + SCHEDULED_RETRY_BACKOFF_MS[backoffIdx]
             this.db.updateScheduledRetry(item.id, nextAttempts, retryAt, classified.message)
@@ -1524,7 +1628,7 @@ export class SyncManager {
         }
       }
     } finally {
-      this.processingScheduled = false
+      this.sendingScheduled.delete(accountId)
     }
   }
 
@@ -1961,6 +2065,10 @@ export class SyncManager {
     const deleteChildren = input.deleteChildren !== false
     const strategy =
       input.strategy || (account.provider === 'gmail' ? 'remove-label' : 'move-messages')
+    // The question the person answered says what happens to the mail, so a way that does something else here is refused
+    if ((strategy === 'remove-label') !== (account.provider === 'gmail') && !account.isDemo) {
+      return { ok: false, error: 'A folder of this account cannot be deleted that way.' }
+    }
     const moveMessagesToRole =
       strategy === 'move-messages' ? input.moveMessagesToRole || 'archive' : undefined
 
@@ -1997,7 +2105,7 @@ export class SyncManager {
           oldPath: folder.path
         })
       } else if (account.provider === 'outlook-local') {
-        const res = await deleteOutlookFolder(account, folder.path, { moveMessagesToRole })
+        const res = await deleteOutlookFolder(account, folder.path, { moveMessagesToRole, deleteChildren })
         if (!res.ok) return { ok: false, error: res.error || 'Could not delete Outlook folder.' }
       } else {
         await deleteImapFolder(account, this.secrets, folder.path, {
@@ -2109,18 +2217,21 @@ export class SyncManager {
     let lastError: string | undefined
 
     for (const tid of threadIds) {
-      const detail = this.db.getThreadDetail(tid, { includeDuplicates: false })
-      if (!detail || detail.messages.length === 0) continue
+      // Every stored message is moved to Trash at the end, so every one is copied first, except the exact copy of another
+      const fullDetail = this.db.getThreadDetail(tid, { includeDuplicates: true })
+      if (!fullDetail || fullDetail.messages.length === 0) continue
+      const detail = { ...fullDetail, messages: dedupeThreadMessages(fullDetail.messages, true) }
 
       const srcAccount = this.db.getAccount(detail.accountId)
       if (!srcAccount) continue
 
-      const fullDetail = this.db.getThreadDetail(tid, { includeDuplicates: true }) || detail
       const snapshot: ThreadMutationSnapshot = {
         threadId: fullDetail.id,
         accountId: fullDetail.accountId,
         folderRole: fullDetail.folderRole,
         folderName: fullDetail.folderName,
+        // Going to another account, only what is copied is trashed: Gmail can hold more of the conversation
+        partial: srcAccount.id !== targetAccount.id || undefined,
         messageRemoteIds: fullDetail.messages.map((m) => m.remoteId),
         messageFolders: fullDetail.messages.map((m) => ({
           id: m.id,
@@ -2172,7 +2283,7 @@ export class SyncManager {
             const uid = Number(msg.remoteId)
             const fetched = await fetchImapRawMessage(srcAccount, this.secrets, {
               uid: Number.isFinite(uid) ? uid : 0,
-              messageIdHeader: msg.messageIdHeader,
+              known: { messageId: msg.messageIdHeader, sender: msg.from.email, draft: msg.isDraft },
               folderRole: msg.folderRole,
               folderName: msg.folderName
             })
@@ -2230,6 +2341,7 @@ export class SyncManager {
           if (!raw || raw.length === 0) {
             throw new Error(`Empty message body while exporting "${msg.subject || '(No Subject)'}".`)
           }
+          if (!msg.senderVerified) raw = withoutAuthResults(raw)
 
           if (targetAccount.provider === 'gmail' && destGmailAuth) {
             const ins = await insertGmailRawMessage(destGmailAuth, {

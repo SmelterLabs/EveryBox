@@ -1,3 +1,4 @@
+import { pairAsPhone } from './pairing-helper'
 import { createServer, request, type IncomingMessage, type Server, type ServerResponse } from 'http'
 import type { AddressInfo } from 'net'
 import { randomBytes } from 'crypto'
@@ -42,6 +43,8 @@ let dir: string
 let uploadDir: string
 let db: GlassmailDB
 let server: Server
+// Whether the scheduled message is being sent
+let sendingNow = false
 let bridge: CompanionBridge
 let sent: SendEmailPayload[]
 let sendResult: { ok: boolean; scheduledId?: string; error?: string }
@@ -121,6 +124,7 @@ beforeEach(async () => {
     delete: (k: string) => void secretValues.delete(k)
   }
   const syncManager = {
+    isSendingScheduled: () => sendingNow,
     syncThreadMutationToRemote: async () => undefined,
     sendEmail: async (payload: SendEmailPayload) => {
       // The real sender reads the files while it sends, so they must exist at this moment
@@ -183,7 +187,7 @@ async function call(device: Device, path: string, body: Record<string, unknown> 
 
 async function pair(): Promise<Device> {
   const secret = new URL(bridge.generatePairingCode().link).searchParams.get('s') ?? ''
-  const res = await call({ secret }, '/pair', { phoneId: 'phone-1' })
+  const res = await pairAsPhone(bridge, call, secret, { phoneId: 'phone-1' })
   return { secret: String(res.json.deviceKey), deviceId: String(res.json.deviceId) }
 }
 
@@ -444,6 +448,12 @@ describe('Companion Bridge: scheduled send', () => {
     expect(JSON.stringify(list.json)).not.toContain('localPath')
     expect((await call(device, '/scheduled/cancel', { id: 'sched-off' })).status).toBe(404)
     expect((await call(device, '/scheduled/cancel', { id: 'missing' })).status).toBe(404)
+    // On its way to the mail server: nothing is taken back, and its file is kept
+    sendingNow = true
+    expect((await call(device, '/scheduled/cancel', { id: 'sched-1' })).status).toBe(409)
+    expect(db.getScheduledEmail('sched-1')?.status).toBe('pending')
+    expect(existsSync(filePath)).toBe(true)
+    sendingNow = false
     expect((await call(device, '/scheduled/cancel', { id: 'sched-1' })).status).toBe(200)
     expect(db.getScheduledEmail('sched-1')?.status).toBe('cancelled')
     expect(existsSync(filePath)).toBe(false)
@@ -455,9 +465,12 @@ describe('Companion Bridge: scheduled send', () => {
 describe('Companion Bridge: contacts and snippets', () => {
   it('suggests people the account has written to', async () => {
     const raw = (db as unknown as { db: { prepare(sql: string): { run(...a: unknown[]): void } } }).db
-    const add = raw.prepare(
+    const insert = raw.prepare(
       'INSERT INTO contacts (email, name, sent_count, received_count, last_contacted_at, dismissed) VALUES (?, ?, ?, ?, ?, 0)'
     )
+    const link = raw.prepare('INSERT INTO contact_accounts (email, account_id) VALUES (?, ?)')
+    const account = db.listAccounts().find((a) => a.isEnabled && !a.isDemo)!.id
+    const add = { run: (email: string, ...rest: unknown[]) => (insert.run(email, ...rest), link.run(email, account)) }
     add.run('sam@studio.example', 'Sam Rivera', 5, 2, Date.now())
     add.run('samira@partner.example', 'Samira Cole', 1, 0, Date.now() - DAY)
     add.run('priya@studio.example', 'Priya Nair', 3, 0, Date.now())

@@ -1,5 +1,8 @@
 import { marked } from 'marked'
 import { linkifyElement } from './linkify'
+import { isNestedTooDeep } from '../../../../packages/shared/src/css-nesting'
+import { parseHtml } from './parseHtml'
+import { sanitizeQuotedHtml } from './sanitizeHtml'
 import type { Account, AppSettings } from '../../../shared/types'
 
 export function escapeHtmlText(text: string): string {
@@ -65,7 +68,8 @@ const DROP_SUBTREE_TAGS = new Set([
   'TEXTAREA',
   'SELECT',
   'SVG',
-  'NOSCRIPT'
+  'NOSCRIPT',
+  'NOEMBED'
 ])
 
 const HEADING_TAGS = new Set(['H1', 'H2', 'H3', 'H4', 'H5', 'H6'])
@@ -129,10 +133,12 @@ const STYLE_ALLOWED_TAGS = new Set([
 ])
 
 const EMAIL_SKIP_TAGS = new Set(['A', 'CODE', 'PRE', 'SCRIPT', 'STYLE', 'TEXTAREA', 'TITLE', 'NOSCRIPT', 'SVG'])
-const EMAIL_REGEX = /(?<![\w.+-])([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})(?![\w.-])/g
+const EMAIL_REGEX = /(?<![\w.%+-])([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})(?![\w.-])/g
 
 const SAFE_HREF_REGEX = /^(?:https?:|mailto:|tel:|#)/i
 const SAFE_IMG_SRC_REGEX = /^(?:https?:|data:image\/(?:png|jpe?g|gif|webp);base64,|cid:)/i
+
+const WEB_ADDRESS_REGEX = /^https?:/i
 
 export function sanitizeInlineStyle(rawStyle: string | null): string {
   if (!rawStyle) return ''
@@ -150,7 +156,7 @@ export function sanitizeInlineStyle(rawStyle: string | null): string {
       continue
     }
     if (prop.startsWith('margin') && val.includes('-')) continue
-    if (/[<>"]/.test(val)) continue
+    if (/[<>"]/.test(val) || isNestedTooDeep(val)) continue
     out.push(`${prop}:${val}`)
   }
 
@@ -210,9 +216,10 @@ function linkifyEmails(root: HTMLElement): void {
   }
 }
 
-export function sanitizeRichHtml(rawHtml: string): string {
+/** With webImages off, only attached and inline images stay */
+export function sanitizeRichHtml(rawHtml: string, { webImages = true } = {}): string {
   if (!rawHtml) return ''
-  const doc = new DOMParser().parseFromString(rawHtml, 'text/html')
+  const doc = parseHtml(rawHtml)
   // Auto-link bare URLs and email addresses in text nodes
   linkifyElement(doc.body)
   linkifyEmails(doc.body)
@@ -230,7 +237,7 @@ export function sanitizeRichHtml(rawHtml: string): string {
 
     if (tag === 'IMG') {
       const src = (el.getAttribute('src') || '').trim()
-      if (!src || !SAFE_IMG_SRC_REGEX.test(src)) return ''
+      if (!src || !SAFE_IMG_SRC_REGEX.test(src) || (!webImages && WEB_ADDRESS_REGEX.test(src))) return ''
       const attrs: string[] = [`src="${escapeHtmlText(src)}"`]
       const alt = el.getAttribute('alt')
       if (alt !== null) attrs.push(`alt="${escapeHtmlText(alt)}"`)
@@ -280,19 +287,76 @@ export function sanitizeRichHtml(rawHtml: string): string {
   return Array.from(doc.body.childNodes).map(walk).join('')
 }
 
-export function plainTextToRichHtml(text: string): string {
+/** The attribute that holds the address of a web image which the editor does not load */
+const HELD_IMAGE_ATTR = 'data-held-src'
+export const HELD_IMAGE_SELECTOR = `img[${HELD_IMAGE_ATTR}]`
+
+// Web images the person put into a message or asked to see, until the app closes
+const wantedImages = new Set<string>()
+
+/**
+ * What the editor shows for a message while remote images are blocked. A draft can quote someone
+ * else's mail, and showing its images would tell them it is being answered. Their addresses are
+ * put aside, except for images the person wanted.
+ */
+export function holdWebImages(html: string): string {
+  const { body } = parseHtml(html)
+  body.querySelectorAll('img[src]').forEach((img) => {
+    const src = img.getAttribute('src')!
+    if (!WEB_ADDRESS_REGEX.test(src) || wantedImages.has(src)) return
+    img.setAttribute(HELD_IMAGE_ATTR, src)
+    img.removeAttribute('src')
+  })
+  return body.innerHTML
+}
+
+/** The message as it is saved and sent, from what the editor shows */
+export function releaseWebImages(html: string): string {
+  if (!html.includes(HELD_IMAGE_ATTR)) return html
+  const { body } = parseHtml(html)
+  body.querySelectorAll(HELD_IMAGE_SELECTOR).forEach((img) => {
+    img.setAttribute('src', img.getAttribute(HELD_IMAGE_ATTR)!)
+    img.removeAttribute(HELD_IMAGE_ATTR)
+  })
+  return body.innerHTML
+}
+
+/** Loads the images that were put aside in an editor */
+export function loadHeldImages(editor: HTMLElement): void {
+  editor.querySelectorAll(HELD_IMAGE_SELECTOR).forEach((img) => {
+    const src = img.getAttribute(HELD_IMAGE_ATTR)!
+    wantedImages.add(src)
+    img.removeAttribute(HELD_IMAGE_ATTR)
+    img.setAttribute('src', src)
+  })
+}
+
+/** Pasted or dropped HTML. Its images are the person's choice, unless they were put aside before. */
+export function sanitizeInsertedHtml(html: string): string {
+  const { body } = parseHtml(sanitizeRichHtml(html))
+  body.querySelectorAll('img[src]').forEach((img) => wantedImages.add(img.getAttribute('src')!))
+  return sanitizeRichHtml(releaseWebImages(html))
+}
+
+/** Pass webImages: false for text a model wrote: mail it read could have it load an address that carries what it knows */
+const MAX_MARKDOWN_CHARS = 20_000
+
+export function plainTextToRichHtml(text: string, options: { webImages?: boolean } = {}): string {
   if (!text) return ''
   const normalized = text
     .replace(/\r\n?/g, '\n')
     .replace(/^([ \t]*)•[ \t]+/gm, '$1- ')
 
+  // Longer than any draft, text shows as it is: reading marks that never close takes ever longer. The lengths in
+  // the pattern are limited for the same reason.
   const looksLikeMarkdown =
-    /(\*\*[^*\n]+\*\*|(?<!\*)\*[^*\s\n][^*\n]*\*|\[[^\]]+\]\([^)]+\)|^[ \t]*[-*]\s+|^[ \t]*\d+\.\s+|^[ \t]*#{1,6}\s+|^[ \t]*>\s+|`[^`\n]+`)/m.test(
+    normalized.length <= MAX_MARKDOWN_CHARS &&
+    /(\*\*[^*\n]+\*\*|(?<!\*)\*[^*\s\n][^*\n]*\*|\[[^\]]{1,1000}\]\([^)]{1,4000}\)|^[ \t]*[-*]\s+|^[ \t]*\d+\.\s+|^[ \t]*#{1,6}\s+|^[ \t]*>\s+|`[^`\n]+`)/m.test(
       normalized
     )
 
   if (looksLikeMarkdown) {
-    return sanitizeRichHtml(String(marked.parse(normalized, { breaks: true, gfm: true })).trim())
+    return sanitizeRichHtml(String(marked.parse(normalized, { breaks: true, gfm: true })).trim(), options)
   }
 
   // Convert plain text paragraphs (separated by blank lines) and single line breaks (<br>)
@@ -332,17 +396,19 @@ export function plainTextToRichHtml(text: string): string {
 
 export function extractPlainTextFromHtml(html: string): string {
   if (!html) return ''
-  const doc = new DOMParser().parseFromString(html, 'text/html')
+  const doc = parseHtml(html)
   const parts: string[] = []
+  // Line breaks at the end of what was written so far
+  let trailing = 0
+  const write = (text: string): void => {
+    parts.push(text)
+    let end = text.length
+    while (end > 0 && text[end - 1] === '\n') end -= 1
+    trailing = text.length - end + (end === 0 ? trailing : 0)
+  }
 
   const ensureNewline = (count = 1) => {
-    if (parts.length === 0) return
-    const joined = parts.join('')
-    let trailing = 0
-    for (let i = joined.length - 1; i >= 0 && joined[i] === '\n'; i--) trailing++
-    if (trailing < count) {
-      parts.push('\n'.repeat(count - trailing))
-    }
+    if (parts.length > 0 && trailing < count) write('\n'.repeat(count - trailing))
   }
 
   const walk = (
@@ -352,7 +418,7 @@ export function extractPlainTextFromHtml(html: string): string {
   ): void => {
     if (node.nodeType === Node.TEXT_NODE) {
       const text = (node.textContent || '').replace(/\u00a0/g, ' ')
-      if (text) parts.push(text)
+      if (text) write(text)
       return
     }
     if (node.nodeType !== Node.ELEMENT_NODE) return
@@ -361,7 +427,7 @@ export function extractPlainTextFromHtml(html: string): string {
     if (DROP_SUBTREE_TAGS.has(tag)) return
 
     if (tag === 'BR') {
-      parts.push('\n')
+      write('\n')
       return
     }
 
@@ -384,9 +450,9 @@ export function extractPlainTextFromHtml(html: string): string {
       ensureNewline(1)
       if (listCtx) {
         listCtx.index += 1
-        parts.push(listCtx.ordered ? `${listCtx.index}. ` : '- ')
+        write(listCtx.ordered ? `${listCtx.index}. ` : '- ')
       } else {
-        parts.push('- ')
+        write('- ')
       }
       for (const child of Array.from(el.childNodes)) {
         walk(child)
@@ -408,7 +474,7 @@ export function extractPlainTextFromHtml(html: string): string {
     if (tag === 'TD' || tag === 'TH') {
       if (rowCtx) {
         if (rowCtx.cellIndex > 0) {
-          parts.push('\t')
+          write('\t')
         }
         rowCtx.cellIndex += 1
       }
@@ -444,7 +510,7 @@ export function extractPlainTextFromHtml(html: string): string {
         el.firstChild?.nodeType === Node.ELEMENT_NODE &&
         (el.firstChild as HTMLElement).tagName.toUpperCase() === 'BR'
       if (isOnlyBr) {
-        parts.push('\n')
+        write('\n')
       } else {
         for (const child of Array.from(el.childNodes)) {
           walk(child)
@@ -465,7 +531,7 @@ export function extractPlainTextFromHtml(html: string): string {
 
   return parts
     .join('')
-    .replace(/[ ]+\n/g, '\n')
+    .replace(/(?<! ) +\n/g, '\n')
     .replace(/\n{3,}/g, '\n\n')
     .trimEnd()
 }
@@ -493,13 +559,14 @@ export function formatSignaturePlainText(signatureHtml: string): string {
   return text ? `\n\n${text}` : ''
 }
 
-export function wrapQuotedReplyHtml(quotedHtml: string): string {
-  const trimmed = quotedHtml.trim()
-  if (!trimmed) return ''
-  if (/data-everybox-quote\s*=\s*["']true["']/i.test(trimmed)) {
-    return trimmed
-  }
-  return `<div data-everybox-quote="true">${trimmed}</div>`
+// The quote is the containing block, clip and stacking context for everything quoted, so in
+// the recipient's client nothing in it can cover the reply above. Wide content still scrolls.
+const QUOTE_BLOCK_STYLE = 'position:relative;z-index:0;isolation:isolate;overflow-x:auto;overflow-y:hidden;'
+
+/** The one way a quote gets into outgoing mail, wherever it came from: a new reply or a reopened draft */
+function wrapQuotedReplyHtml(quotedHtml: string): string {
+  const clean = sanitizeQuotedHtml(quotedHtml).trim()
+  return clean ? `<div data-everybox-quote="true" style="${QUOTE_BLOCK_STYLE}">${clean}</div>` : ''
 }
 
 function isEmptySpacerNode(node: Node | null): boolean {
@@ -532,7 +599,7 @@ export interface SplitDraftResult {
  */
 export function splitDraftHtml(rawHtml: string): SplitDraftResult {
   if (!rawHtml) return { bodyHtml: '', signatureHtml: '', quotedHtml: '' }
-  const doc = new DOMParser().parseFromString(rawHtml, 'text/html')
+  const doc = parseHtml(rawHtml)
 
   let signatureHtml = ''
   let quotedHtml = ''

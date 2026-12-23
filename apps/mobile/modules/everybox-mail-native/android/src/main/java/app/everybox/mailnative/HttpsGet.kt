@@ -3,8 +3,19 @@ package app.everybox.mailnative
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStream
+import java.net.HttpURLConnection
+import java.net.InetAddress
+import java.net.Socket
 import java.net.URL
+import java.util.concurrent.Callable
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.net.ssl.HttpsURLConnection
+import javax.net.ssl.SSLSocketFactory
 
 // One HTTPS GET that never follows a redirect, so the caller can check every Location before it
 // asks for it. Only https can be opened (anything else is not an HttpsURLConnection and fails).
@@ -31,20 +42,128 @@ internal fun readBounded(input: InputStream, maxBytes: Int, deadlineNanos: Long)
   }
 }
 
-// status, Location resolved against the requested address (null when absent) and, for a 2xx
-// answer only, the body as UTF-8 text
-internal fun httpsGetWithoutRedirects(url: String, maxBytes: Int, timeoutMs: Int): Map<String, Any?> {
+private val requestThreads = Executors.newCachedThreadPool { task ->
+  Thread(task, "everybox-http").apply { isDaemon = true }
+}
+
+// Runs a whole request on a thread of its own and gives up on it after timeoutMs. The connection's read
+// timeout starts again with every byte, so a server that drips its handshake or headers never trips it.
+private fun <T> within(timeoutMs: Int, connection: HttpURLConnection, request: () -> T): T {
+  val task = requestThreads.submit(Callable(request))
+  try {
+    return task.get(timeoutMs.toLong(), TimeUnit.MILLISECONDS)
+  } catch (e: ExecutionException) {
+    throw e.cause ?: e
+  } catch (_: TimeoutException) {
+    throw IOException("The response took too long.")
+  } finally {
+    // Ends a request that was given up on; not waited for, since it may be held up by that request
+    requestThreads.execute { connection.disconnect() }
+  }
+}
+
+/** Whether an address is on this device, a local network, a VPN or otherwise not on the public internet. */
+internal fun isPrivateAddress(address: InetAddress): Boolean {
+  if (address.isAnyLocalAddress || address.isLoopbackAddress || address.isLinkLocalAddress || address.isSiteLocalAddress) return true
+  val b = address.address
+  fun at(i: Int) = b[i].toInt() and 255
+  if (b.size == 4) return at(0) == 0 || (at(0) == 100 && at(1) in 64..127)
+  if (at(0) and 0xfe == 0xfc) return true
+  // Address forms that carry an IPv4 address are judged by it: ::a.b.c.d, 64:ff9b::a.b.c.d and 2002:ab:cd::
+  val carried = when {
+    (0..11).all { at(it) == 0 } || (at(0) == 0 && at(1) == 0x64 && at(2) == 0xff && at(3) == 0x9b) -> b.copyOfRange(12, 16)
+    at(0) == 0x20 && at(1) == 0x02 -> b.copyOfRange(2, 6)
+    else -> return false
+  }
+  return isPrivateAddress(InetAddress.getByAddress(carried))
+}
+
+// Sees the address a connection was really made to, after any name was looked up and before anything is
+// sent over it. With publicOnly a connection to a private address ends there.
+private class PeerCheck(private val tls: SSLSocketFactory, private val publicOnly: Boolean) : SSLSocketFactory() {
+  @Volatile var peerIsPrivate = false
+    private set
+
+  override fun createSocket(connected: Socket, host: String?, port: Int, autoClose: Boolean): Socket {
+    peerIsPrivate = isPrivateAddress(connected.inetAddress)
+    if (peerIsPrivate && publicOnly) throw IOException("The address leads to a private network.")
+    return tls.createSocket(connected, host, port, autoClose)
+  }
+
+  // An HTTPS connection always lays TLS over a socket it has connected itself
+  private fun unused(): Nothing = throw IOException("Not supported.")
+  override fun createSocket(host: String?, port: Int): Socket = unused()
+  override fun createSocket(host: String?, port: Int, localHost: InetAddress?, localPort: Int): Socket = unused()
+  override fun createSocket(host: InetAddress?, port: Int): Socket = unused()
+  override fun createSocket(address: InetAddress?, port: Int, localAddress: InetAddress?, localPort: Int): Socket = unused()
+  override fun getDefaultCipherSuites(): Array<String> = tls.defaultCipherSuites
+  override fun getSupportedCipherSuites(): Array<String> = tls.supportedCipherSuites
+}
+
+// status, Location resolved against the requested address (null when absent), whether the server is at a
+// private address and, for a 2xx answer only, the body as UTF-8 text. With publicOnly a server at a
+// private address is refused before anything is sent to it.
+internal fun httpsGetWithoutRedirects(url: String, maxBytes: Int, timeoutMs: Int, publicOnly: Boolean): Map<String, Any?> {
   val deadline = System.nanoTime() + timeoutMs * 1_000_000L
   val connection = openHttpsGet(url, timeoutMs)
-  try {
+  val peer = PeerCheck(connection.sslSocketFactory, publicOnly)
+  connection.sslSocketFactory = peer
+  return within(timeoutMs, connection) {
     val status = connection.responseCode
     val body = if (status in 200..299) connection.inputStream.use { readBounded(it, maxBytes, deadline) } else ByteArray(0)
-    return mapOf(
+    mapOf(
       "status" to status,
       "location" to connection.getHeaderField("Location")?.let { URL(URL(url), it).toString() },
-      "body" to String(body, Charsets.UTF_8)
+      "body" to String(body, Charsets.UTF_8),
+      "privateAddress" to peer.peerIsPrivate
     )
+  }
+}
+
+// The running requests that can be cancelled, by the id their caller gave them
+private val running = ConcurrentHashMap<String, HttpURLConnection>()
+
+/** Hangs up on a request made with this id, which then ends like one that got no answer. */
+internal fun cancelPost(id: String) {
+  running.remove(id)?.let { requestThreads.execute { it.disconnect() } }
+}
+
+// One JSON POST for the paired computer, answered with whether a server took the connection at all, the
+// status (0 when no whole answer came) and the body. Whoever holds the address may answer, so a redirect is
+// not followed, the body is read as sent (never unpacked) up to maxBytes, and the whole call has a time
+// limit. The request goes out once: a fixed length keeps the HTTP client from sending it again by itself.
+internal fun postJson(url: String, json: String, connectTimeoutMs: Int, timeoutMs: Int, maxBytes: Int, id: String = ""): Map<String, Any?> {
+  val deadline = System.nanoTime() + timeoutMs * 1_000_000L
+  val bytes = json.toByteArray(Charsets.UTF_8)
+  val connection = (URL(url).openConnection() as HttpURLConnection).apply {
+    instanceFollowRedirects = false
+    requestMethod = "POST"
+    doOutput = true
+    connectTimeout = connectTimeoutMs
+    readTimeout = timeoutMs
+    useCaches = false
+    setFixedLengthStreamingMode(bytes.size)
+    setRequestProperty("Content-Type", "application/json")
+    setRequestProperty("Accept-Encoding", "identity")
+    setRequestProperty("Connection", "close")
+  }
+  val connected = AtomicBoolean(false)
+  running[id] = connection
+  try {
+    return within(timeoutMs, connection) {
+      connection.connect()
+      connected.set(true)
+      // Cancelled while it was still connecting, when there was nothing to hang up on
+      if (!running.containsKey(id)) throw IOException("The request was cancelled.")
+      connection.outputStream.use { it.write(bytes) }
+      val status = connection.responseCode
+      val stream = if (status >= 400) connection.errorStream else connection.inputStream
+      val body = stream?.use { readBounded(it, maxBytes, deadline) } ?: ByteArray(0)
+      mapOf("connected" to true, "status" to status, "body" to String(body, Charsets.UTF_8))
+    }
+  } catch (_: IOException) {
+    return mapOf("connected" to connected.get(), "status" to 0, "body" to "")
   } finally {
-    connection.disconnect()
+    running.remove(id)
   }
 }

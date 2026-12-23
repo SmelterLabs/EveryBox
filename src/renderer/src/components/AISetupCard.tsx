@@ -99,7 +99,7 @@ export const AISetupCard: React.FC<AISetupCardProps> = ({ compact = false, onCon
         await refreshAll()
         showToast(`Connected ${res.providerLabel || 'local AI'}`)
         onConfigured?.()
-      } else {
+      } else if (!res.declined) {
         setStatusMessage(
           'No running local AI server was found. Start Ollama or LM Studio, or configure an API key in AI Settings.'
         )

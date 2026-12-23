@@ -1,6 +1,10 @@
 // The rules behind the workflow tools: snooze, follow-up reminders, saved workspaces, triage,
 // subscriptions, the Inbox Assistant and Autopilot rules. Nothing here touches the screen, the
 // database or the network, so every decision can be checked on its own.
+import { stripHiddenCharacters } from '@everybox/shared'
+import { linkToOpen } from '../components/emailDocument'
+import { formatTimeRange } from './calendarLogic'
+import { isPlainAddress } from './composeLogic'
 import type {
   AssistantHistoryTurn,
   AssistantProposedAction,
@@ -244,16 +248,38 @@ export interface MobileSubscription {
   origin: 'device' | 'desktop'
 }
 
+/** The entries of a List-Unsubscribe header. `[^<>]` keeps each match inside one entry, so any header takes linear time. */
+function unsubscribeEntries(header: string | undefined | null): string[] {
+  const text = (header || '').slice(0, 8000)
+  return (text.match(/<[^<>]+>/g)?.map((p) => p.slice(1, -1)) ?? text.split(',')).map((p) => p.trim())
+}
+
 /** The web link and the address in a List-Unsubscribe header; only https and mailto are kept. */
 export function parseListUnsubscribe(header: string | undefined | null): { url?: string; mailto?: string } {
-  if (!header) return {}
-  const parts = header.match(/<[^>]+>/g)?.map((p) => p.slice(1, -1).trim()) ?? header.split(',').map((p) => p.trim())
   const out: { url?: string; mailto?: string } = {}
-  for (const part of parts) {
+  for (const part of unsubscribeEntries(header)) {
     if (!out.url && /^https:\/\/[^\s<>"]+$/i.test(part)) out.url = part
-    else if (!out.mailto && /^mailto:[^\s<>"@]+@[^\s<>"]+$/i.test(part)) out.mailto = part.slice(7).split('?')[0]
+    else if (!out.mailto && /^mailto:/i.test(part)) out.mailto = mailtoAddress(part)
   }
   return out
+}
+
+/** The one plain address a mailto link names, read as it will be used: with its escapes resolved. */
+function mailtoAddress(link: string): string | undefined {
+  try {
+    const address = decodeURIComponent(link.slice('mailto:'.length).split('?')[0])
+    return isPlainAddress(address) ? address : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/** The address the reader's Unsubscribe button opens: the first https link, else the first mailto link. */
+export function unsubscribeLink(header: string | undefined | null): string | null {
+  const safe = unsubscribeEntries(header)
+    .map((entry) => linkToOpen(/^https:\/\/[^/]+$/i.test(entry) ? `${entry}/` : entry))
+    .filter((link): link is string => link !== null)
+  return safe.find((link) => link.startsWith('https://')) ?? safe[0] ?? null
 }
 
 /** A web address this device may open: https only. Anything else, including plain http, is dropped. */
@@ -355,6 +381,62 @@ export function assistantBulkAction(
   if (type === 'mark_unread') return 'unread'
   if (type === 'star_threads') return 'star'
   return null
+}
+
+/**
+ * What a proposed action really does, in the app's own words, taken from the action itself. The model
+ * writes the action's label and description, and a received email can steer the model, so those two are
+ * never what the person decides by. `affected` are the conversations on this device the action reaches.
+ */
+export function describeAssistantAction(
+  action: AssistantProposedAction,
+  affected: Array<{ from: { name: string; email: string }; subject: string }>
+): { button: string; facts: string[] } {
+  const clean = (value: string): string => stripHiddenCharacters(value.replace(/\s+/g, ' ')).trim()
+  const count = `${affected.length} conversation${affected.length === 1 ? '' : 's'}`
+  const conversations =
+    affected.length > 0
+      ? affected.map((t) => `${clean(t.from.name)} <${clean(t.from.email)}>: ${clean(t.subject) || '(no subject)'}`)
+      : ['None of these conversations is on this device yet.']
+  switch (action.type) {
+    case 'archive_threads':
+      return { button: `Archive ${count}`, facts: conversations }
+    case 'trash_threads':
+      return { button: `Move ${count} to Trash`, facts: conversations }
+    case 'mark_read':
+      return { button: `Mark ${count} as read`, facts: conversations }
+    case 'mark_unread':
+      return { button: `Mark ${count} as unread`, facts: conversations }
+    case 'star_threads':
+      return { button: `Star ${count}`, facts: conversations }
+    case 'move_threads':
+      return { button: `Move ${count} to “${clean(action.folderName)}”`, facts: conversations }
+    case 'create_calendar_event': {
+      const ev = action.event
+      return {
+        button: 'Add to calendar',
+        facts: [
+          `Title: ${clean(ev.title)}`,
+          `When: ${formatTimeRange(ev.startAt, ev.endAt, ev.allDay)}`,
+          ...(ev.location ? [`Location: ${clean(ev.location)}`] : []),
+          ...(ev.description ? [`Notes: ${clean(ev.description)}`] : [])
+        ]
+      }
+    }
+    case 'create_rule':
+      return {
+        button: 'Save rule…',
+        facts: [
+          `Name: ${clean(action.rule.name)}`,
+          `For: ${clean(describeRuleConditions(action.rule.conditions))}`,
+          `Does: ${clean(describeRuleActions(action.rule.actions))}`
+        ]
+      }
+    case 'draft_reply':
+      return { button: `Draft a reply to ${clean(action.to)}`, facts: [`Subject: ${clean(action.subject)}`] }
+    case 'find_free_slots':
+      return { button: `Free times of ${action.durationMinutes} minutes`, facts: [] }
+  }
 }
 
 // ---- Autopilot rules ----

@@ -1,5 +1,5 @@
-import type { ImapFlow, MessageStructureObject } from 'imapflow'
-import type { simpleParser as SimpleParserFn } from 'mailparser'
+import type { FetchMessageObject, FetchQueryObject, ImapFlow, ListResponse, MessageStructureObject } from 'imapflow'
+import type { ParsedMail, simpleParser as SimpleParserFn } from 'mailparser'
 import type nodemailerNs from 'nodemailer'
 
 let cachedImapFlowCtor: typeof ImapFlow | null = null
@@ -36,7 +36,9 @@ import type { Account, Attachment, EmailAddress, Folder, Message, SendEmailPaylo
 import { extensionFromMimeType } from '../../shared/attachmentUtils'
 import { cleanSnippet } from '../../shared/html-entities'
 import { htmlToText } from '../../shared/html-text'
-import { prepareOutgoingBodies } from './rfc822-builder'
+import { cleanEmailAddress } from '../../../packages/shared/src/classifier'
+import { MAX_INLINED_HTML_CHARS } from './cid-html'
+import { MaybeSentError, prepareOutgoingBodies } from './rfc822-builder'
 import {
   classifyCategory,
   detectScamWarning,
@@ -46,7 +48,7 @@ import {
   stripTrackingPixels
 } from './classifier'
 import { resolveImapThread } from './threading'
-import { isFromDomainVerified } from './sender-verification'
+import { judgeSender, learnAuthServerOverTime } from '../../../packages/shared/src/sender-verification'
 
 export interface ImapFolderSyncState {
   uidValidity: number
@@ -55,6 +57,13 @@ export interface ImapFolderSyncState {
 }
 
 export const DEFAULT_MAX_IMAP_ATTACHMENT_BYTES = 25 * 1024 * 1024
+
+// A message larger than this is read up to here: its text comes first, and a file cut off at the end is fetched
+// on its own when it is opened. 25 MB of files take about 35 MB in a message.
+export const MAX_SYNC_SOURCE_BYTES = 40 * 1024 * 1024
+// The text of a message kept on this computer; its HTML may add the pictures filled into it
+export const MAX_STORED_TEXT_CHARS = 2_000_000
+const TOO_LONG_NOTE = 'This message is too long to show in full.'
 
 function imapSyncStateKey(accountId: string): string {
   return `imap_folder_state:${accountId}`
@@ -275,42 +284,94 @@ function reconcileCustomImapFolderMessages(
 function mapImapRole(specialUse?: string, name?: string): Folder['role'] {
   const su = (specialUse || '').toLowerCase()
   const n = (name || '').toLowerCase().trim()
+  // Whole words and the usual run-together names only: "Presentations" is not the Sent folder. The library marks
+  // names in other languages.
+  const named = (words: RegExp): boolean => words.test(n)
   if (su === '\\inbox' || n === 'inbox') return 'inbox'
-  if (
-    su === '\\sent' ||
-    n === 'sent' ||
-    n === 'sent items' ||
-    n === 'sent mail' ||
-    n === 'sent messages' ||
-    n.includes('sent')
-  ) {
-    return 'sent'
-  }
-  if (su === '\\drafts' || n === 'drafts' || n === 'draft' || n.includes('draft')) return 'drafts'
-  if (
-    su === '\\trash' ||
-    n === 'trash' ||
-    n === 'bin' ||
-    n === 'deleted' ||
-    n === 'deleted items' ||
-    n === 'deleted messages' ||
-    n.includes('trash') ||
-    n.includes('deleted')
-  ) {
-    return 'trash'
-  }
-  if (
-    su === '\\junk' ||
-    n === 'junk' ||
-    n === 'spam' ||
-    n === 'bulk mail' ||
-    n.includes('spam') ||
-    n.includes('junk')
-  ) {
-    return 'junk'
-  }
-  if (su === '\\archive' || n === 'archive' || n === 'archived' || n.includes('archive')) return 'archive'
+  if (su === '\\sent' || named(/(?:^|[^a-z])sent(?:items|mails?|messages)?(?![a-z])/)) return 'sent'
+  if (su === '\\drafts' || named(/(?:^|[^a-z])drafts?(?![a-z])/)) return 'drafts'
+  if (su === '\\trash' || n === 'bin' || named(/(?:^|[^a-z])(?:trash|deleted(?:items|messages)?)(?![a-z])/)) return 'trash'
+  if (su === '\\junk' || n === 'bulk mail' || named(/(?:^|[^a-z])(?:spam|junk)/)) return 'junk'
+  if (su === '\\archive' || named(/(?:^|[^a-z])archived?(?![a-z])/)) return 'archive'
   return 'custom'
+}
+
+// The role of each server folder, by path. A role belongs to one folder: the one the server marks or, without a
+// mark, the topmost whose name says so. Any other of that name ("Archives/2023/Sent") is an ordinary folder.
+function imapRoles(mailboxes: ListResponse[]): Map<string, Folder['role']> {
+  const roles = new Map<string, Folder['role']>(mailboxes.map((mb) => [mb.path, 'custom']))
+  const depth = (mb: ListResponse): number => mb.path.split(mb.delimiter || '/').length
+  for (const role of ['inbox', 'sent', 'drafts', 'junk', 'trash', 'archive'] as const) {
+    const named = mailboxes
+      .filter((mb) => !mb.flags?.has('\\Noselect') && !mb.flags?.has('\\NonExistent') && mapImapRole(mb.specialUse, mb.name) === role)
+      .sort((a, b) => depth(a) - depth(b))
+    const chosen =
+      role === 'inbox'
+        ? mailboxes.find((mb) => mb.path.toUpperCase() === 'INBOX')
+        : (named.find((mb) => mapImapRole(mb.specialUse) === role) ?? named[0])
+    if (chosen) roles.set(chosen.path, role)
+  }
+  return roles
+}
+
+// The server folders a stored folder can stand for. A message knows its own folder only by its last name, and
+// two of them can share one ("Client A/Invoices", "Client B/Invoices"), so every match is returned.
+function mailboxPathsFor(mailboxes: ListResponse[], role: Folder['role'], folderName?: string): string[] {
+  if (role === 'inbox') return ['INBOX']
+  const roles = imapRoles(mailboxes)
+  if (role === 'custom') {
+    const low = (folderName || '').toLowerCase()
+    if (!low) return []
+    const isPath = (mb: ListResponse): boolean => mb.path.toLowerCase() === low
+    const matches = mailboxes
+      .filter((mb) => isPath(mb) || mb.name.toLowerCase() === low)
+      .sort((a, b) => Number(isPath(b)) - Number(isPath(a)))
+    const ordinary = matches.filter((mb) => roles.get(mb.path) === 'custom')
+    return (ordinary.length > 0 ? ordinary : matches).map((mb) => mb.path)
+  }
+  const found = mailboxes.find((mb) => roles.get(mb.path) === role)
+  return found ? [found.path] : []
+}
+
+// What is stored about a message, to tell it from another one that now has its number
+interface KnownMessage {
+  messageId?: string
+  sender?: string
+  // Saved in Drafts, where the stored Message-ID can be that of the message it answers
+  draft?: boolean
+}
+
+// Where a message is now, when it no longer has the number stored for it. Anyone can write a Message-ID, so the
+// sender must be the same as well, and only one message may match.
+async function findKnownMessage(client: ImapFlow, known: KnownMessage): Promise<number | undefined> {
+  const id = (known.messageId || '').trim()
+  const sender = (known.sender || '').trim()
+  if (!id || !sender) return undefined
+  const found = await client.search({ header: { 'message-id': id }, from: sender }, { uid: true }).catch(() => false)
+  if (!Array.isArray(found) || found.length !== 1) return undefined
+  return (await isKnownMessage(client, found[0], { messageId: id, sender })) ? found[0] : undefined
+}
+
+async function fetchByUid(client: ImapFlow, uid: number, query: FetchQueryObject): Promise<FetchMessageObject | undefined> {
+  let found: FetchMessageObject | undefined
+  for await (const msg of client.fetch(String(uid), query, { uid: true })) found = msg
+  return found
+}
+
+// Whether the message with this number is the one that is meant. Numbers are given out per folder and can be
+// given out again, so this decides before a message is acted on or shown as another one. Its headers go through
+// the parser that read them at sync, since a server keeps a malformed Message-ID as it was sent.
+async function isKnownMessage(client: ImapFlow, uid: number, known: KnownMessage): Promise<boolean> {
+  const found = await fetchByUid(client, uid, { uid: true, flags: true, headers: ['message-id', 'from'] })
+  if (!found) return false
+  if (known.draft && found.flags?.has('\\Draft')) return true
+  if (!found.headers) return false
+  const parse = await getSimpleParser()
+  const { messageId, from } = await parse(found.headers)
+  const address = (email?: string): string => cleanEmailAddress({ name: '', email: email || '' }).email.trim().toLowerCase()
+  const sameSender = address(from?.value?.[0]?.address) === address(known.sender)
+  const id = (known.messageId || '').trim()
+  return (messageId || '').trim() === id && (sameSender || Boolean(id && !known.sender))
 }
 
 export async function createImapClient(opts: {
@@ -336,7 +397,13 @@ export async function createImapClient(opts: {
     logger: false,
     connectionTimeout: 20_000,
     greetingTimeout: 15_000,
-    socketTimeout: opts.socketTimeout ?? 45_000
+    socketTimeout: opts.socketTimeout ?? 45_000,
+    // A server can send any amount; without a limit the library buffers up to 2 GB of it, and unpacks as much from
+    // a few compressed bytes. A line holds at most a list of about a million message numbers.
+    maxLineLength: 8 * 1024 * 1024,
+    maxLiteralSize: 160 * 1024 * 1024,
+    maxResponseSize: 176 * 1024 * 1024,
+    disableCompression: true
   })
   // Always attach an error listener so server-side resets (ECONNRESET, ETIMEDOUT)
   // never become uncaught exceptions in Electron's main process.
@@ -442,6 +509,126 @@ export function watchImapInbox(account: Account, secrets: SecretStore, onNewMail
   }
 }
 
+// What a server says about senders, and what shows where its own lines end
+const SENDER_CHECK_HEADERS = ['authentication-results', 'received']
+// The accounts whose Inbox was looked at in this run of the app
+const sampledInboxes = new WeakMap<GlassmailDB, Set<string>>()
+
+// Kept for each mail server, so an account that moves to another one learns anew
+const authSampleKey = (account: Account): string => `imap_auth_servers:${account.id}:${(account.imapHost || '').toLowerCase()}`
+
+// Learns the server that checks senders from messages of the open Inbox (sequence numbers, or UIDs of new mail),
+// and returns its name
+async function learnImapAuthServer(
+  account: Account,
+  client: ImapFlow,
+  db: GlassmailDB,
+  range: string,
+  byUid: boolean
+): Promise<string | undefined> {
+  const uidValidity = client.mailbox ? Number(client.mailbox.uidValidity || 0) : 0
+  const seen: Parameters<typeof learnAuthServerOverTime>[1] = []
+  for await (const msg of client.fetch(range, { uid: true, internalDate: true, headers: SENDER_CHECK_HEADERS }, { uid: byUid })) {
+    seen.push({
+      key: `${uidValidity}|${msg.uid}`,
+      headers: msg.headers?.toString('latin1'),
+      receivedAt: msg.internalDate ? new Date(msg.internalDate).getTime() : NaN
+    })
+  }
+  const { server, sample } = learnAuthServerOverTime(db.getRawKv(authSampleKey(account)), seen)
+  db.setRawKv(authSampleKey(account), sample)
+  return server
+}
+
+// The stored messages that got no answer in this run of the app, for each folder; 'done' when no other is left
+const judgedFolders = new WeakMap<GlassmailDB, Map<string, Set<string> | 'done'>>()
+
+// Mail that was stored before the server was known, or by a version that believed any server, is judged once by
+// its headers on the server, some of it at each sync of its folder. Only a message downloaded from the open folder
+// that still has its number there.
+async function judgeStoredMail(
+  account: Account,
+  client: ImapFlow,
+  db: GlassmailDB,
+  folder: { role: Folder['role']; name: string; path: string },
+  uidValidity: number,
+  authServer: string
+): Promise<void> {
+  const folders = judgedFolders.get(db) ?? new Map<string, Set<string> | 'done'>()
+  judgedFolders.set(db, folders)
+  const key = JSON.stringify([account.id, folder.path, uidValidity, authServer])
+  const seen = folders.get(key) ?? new Set<string>()
+  if (seen === 'done') return
+  const open = db.listMailWithoutSenderVerdict(account.id, 500 + seen.size, folder).filter((m) => !seen.has(m.id))
+  folders.set(key, open.length === 0 ? 'done' : seen)
+  const stored = new Map(
+    open
+      .filter((m) => m.id === makeImapMessageId(account.id, folder.role, folder.path, Number(m.remoteId), uidValidity || undefined))
+      .map((m) => [Number(m.remoteId), m])
+  )
+  const answered = new Set<string>()
+  const uids = [...stored.keys()]
+  for (let i = 0; i < uids.length; i += 100) {
+    for await (const msg of client.fetch(uids.slice(i, i + 100).join(','), { uid: true, headers: SENDER_CHECK_HEADERS }, { uid: true })) {
+      const m = stored.get(msg.uid)
+      if (!m || !msg.headers) continue
+      const verdict = judgeSender(msg.headers.toString('latin1'), m.from, authServer)
+      db.setSenderVerdict(m.id, verdict)
+      if (verdict.verified !== undefined) answered.add(m.id)
+    }
+  }
+  for (const m of open) if (!answered.has(m.id)) seen.add(m.id)
+}
+
+// The server that checks senders for this account, if one is known. The Inbox is looked at once in every run of
+// the app before any folder is read, so mail of other folders is not judged by a server still to be learned.
+async function imapAuthServer(account: Account, client: ImapFlow, db: GlassmailDB): Promise<string | undefined> {
+  const sampled = sampledInboxes.get(db) ?? new Set<string>()
+  sampledInboxes.set(db, sampled)
+  const known = learnAuthServerOverTime(db.getRawKv(authSampleKey(account)), []).server
+  if (sampled.has(account.id)) return known
+  try {
+    const lock = await client.getMailboxLock('INBOX')
+    try {
+      const total = client.mailbox ? Number(client.mailbox.exists || 0) : 0
+      if (total === 0) return known
+      const server = await learnImapAuthServer(account, client, db, `${Math.max(1, total - 199)}:${total}`, false)
+      sampled.add(account.id)
+      return server
+    } finally {
+      lock.release()
+    }
+  } catch {
+    // Mail comes in without this check, and is judged when it works
+    return known
+  }
+}
+
+// Stands in for a message the parser gave up on, so it is shown (and can be deleted) instead of being
+// downloaded again at every sync
+function unreadableMail(msg: FetchMessageObject): ParsedMail {
+  const e = msg.envelope
+  const list = (addresses?: { name?: string; address?: string }[]) => ({
+    value: (addresses || []).map((a) => ({ name: a.name || '', address: a.address || '' })),
+    html: '',
+    text: ''
+  })
+  return {
+    from: list(e?.from),
+    to: list(e?.to),
+    cc: list(e?.cc),
+    subject: e?.subject,
+    messageId: e?.messageId,
+    inReplyTo: e?.inReplyTo,
+    date: e?.date ? new Date(e.date) : undefined,
+    text: 'EveryBox could not read this message. Open it in your mail provider\'s own app to see it.',
+    html: false,
+    headers: new Map(),
+    headerLines: [],
+    attachments: []
+  } as ParsedMail
+}
+
 export async function syncImapAccountWithClient(
   account: Account,
   client: ImapFlow,
@@ -470,6 +657,9 @@ export async function syncImapAccountWithClient(
     const nonExistentFiltered = mailboxes.filter((mb) => !mb.flags?.has('\\NonExistent'))
     const selectableMailboxes = nonExistentFiltered.filter((mb) => !mb.flags?.has('\\Noselect'))
     const liveRemoteIds: string[] = []
+    const roles = imapRoles(mailboxes)
+    const roleOf = (mb: ListResponse): Folder['role'] => roles.get(mb.path) ?? 'custom'
+    const rolesBefore = new Map(db.listFolders([account.id]).map((f) => [f.path, f.role]))
 
     for (const mb of nonExistentFiltered) {
       const delimiter = mb.delimiter || '/'
@@ -477,6 +667,13 @@ export async function syncImapAccountWithClient(
       const parentPath = parts.length > 1 ? parts.slice(0, -1).join(delimiter) : null
       const isSelectable = !mb.flags?.has('\\Noselect')
       liveRemoteIds.push(mb.path)
+      // An older version filed this folder's mail under a standard one; it is read again as what it is. Under
+      // the standard folder's own name, or the one a move in the app gives, the two cannot be told apart
+      const before = rolesBefore.get(mb.path)
+      if (before && before !== 'custom' && roleOf(mb) === 'custom') {
+        const taken = [before, mailboxes.find((other) => roleOf(other) === before)?.name.toLowerCase()]
+        if (!taken.includes(mb.name.toLowerCase())) db.removeMessagesFiledAs(account.id, before, mb.name)
+      }
       db.upsertFolder({
         id: `${account.id}|${mb.path}`,
         accountId: account.id,
@@ -485,7 +682,7 @@ export async function syncImapAccountWithClient(
         path: mb.path,
         parentPath,
         delimiter,
-        role: mapImapRole(mb.specialUse, mb.name),
+        role: roleOf(mb),
         unreadCount: 0,
         totalCount: 0,
         isSelectable
@@ -495,7 +692,7 @@ export async function syncImapAccountWithClient(
       db.pruneMissingFolders(account.id, liveRemoteIds)
     }
 
-    // Pick the best mailbox for each standard role (preferring RFC 6154 \SpecialUse flags)
+    // The mailbox of each standard role
     const standardRoles: { role: Folder['role']; limit: number }[] = [
       { role: 'inbox', limit: maxMessages },
       { role: 'sent', limit: 35 },
@@ -508,16 +705,7 @@ export async function syncImapAccountWithClient(
     const seenPaths = new Set<string>()
 
     for (const { role, limit } of standardRoles) {
-      let match = selectableMailboxes.find(
-        (mb) => mapImapRole(mb.specialUse, mb.name) === role && Boolean(mb.specialUse)
-      )
-      if (!match) {
-        if (role === 'inbox') {
-          match = selectableMailboxes.find((mb) => mb.path.toUpperCase() === 'INBOX')
-        } else {
-          match = selectableMailboxes.find((mb) => mapImapRole(mb.specialUse, mb.name) === role)
-        }
-      }
+      const match = selectableMailboxes.find((mb) => roleOf(mb) === role)
       if (match && !seenPaths.has(match.path.toLowerCase())) {
         seenPaths.add(match.path.toLowerCase())
         foldersToSync.push({ path: match.path, name: match.name, role, limit })
@@ -530,6 +718,9 @@ export async function syncImapAccountWithClient(
 
   // Cache existing local message IDs so polling only fetches raw MIME for new messages
   const cachedMessageIds = db.getCachedMessageIds(account.id)
+
+  // Without an answer mail is stored as not checked, and judged once there is one
+  let authServer = await imapAuthServer(account, client, db)
 
   // Sync each folder sequentially over the single IMAP connection
   for (const target of foldersToSync) {
@@ -576,6 +767,7 @@ export async function syncImapAccountWithClient(
         if (total > 0) {
           const startSeq = Math.max(1, total - target.limit + 1)
           const missingUids: number[] = []
+          const largeUids: number[] = []
           const makeMsgId = (uid: number) =>
             makeImapMessageId(account.id, target.role, target.path, uid, currentUidValidity || undefined)
           const makeLegacyMsgId = (uid: number) =>
@@ -584,7 +776,8 @@ export async function syncImapAccountWithClient(
           // Fast pass: fetch only UID + flags so already-cached messages never re-download MIME bodies or rebuild FTS5
           for await (const meta of client.fetch(`${startSeq}:${total}`, {
             uid: true,
-            flags: true
+            flags: true,
+            size: true
           })) {
             fetchedLiveUids.add(meta.uid)
             if (meta.uid > highestUid) highestUid = meta.uid
@@ -603,27 +796,43 @@ export async function syncImapAccountWithClient(
                 f.has('\\Flagged')
               )
             } else {
-              missingUids.push(meta.uid)
+              ;((meta.size || 0) > MAX_SYNC_SOURCE_BYTES ? largeUids : missingUids).push(meta.uid)
             }
           }
 
-          if (missingUids.length > 0) {
-            for await (const msg of client.fetch(
-              missingUids.join(','),
-              {
-                uid: true,
-                flags: true,
-                envelope: true,
-                internalDate: true,
-                source: true
-              },
-              { uid: true }
-            )) {
+          if (target.role === 'inbox' && missingUids.length + largeUids.length > 0) {
+            // Only a check of the senders: mail comes in without it
+            try {
+              authServer = await learnImapAuthServer(account, client, db, [...missingUids, ...largeUids].join(','), true)
+            } catch {
+              // Tried again with the next new mail
+            }
+          }
+          if (authServer !== undefined && prevState && !uidValidityChanged && target.role !== 'sent' && target.role !== 'drafts') {
+            try {
+              await judgeStoredMail(account, client, db, target, currentUidValidity, authServer)
+            } catch {
+              // Tried again at the next sync
+            }
+          }
+
+          const fetchMissing = async function* (): AsyncGenerator<FetchMessageObject> {
+            const query = { uid: true, flags: true, envelope: true, internalDate: true }
+            if (missingUids.length > 0) yield* client.fetch(missingUids.join(','), { ...query, source: true }, { uid: true })
+            if (largeUids.length > 0) {
+              yield* client.fetch(largeUids.join(','), { ...query, source: { start: 0, maxLength: MAX_SYNC_SOURCE_BYTES } }, { uid: true })
+            }
+          }
+          if (missingUids.length + largeUids.length > 0) {
+            for await (const msg of fetchMissing()) {
               try {
                 if (!msg.source) continue
                 if (msg.uid > highestUid) highestUid = msg.uid
                 const parse = await getSimpleParser()
-                const parsed = await parse(msg.source)
+                const parsed = await parse(msg.source, {
+                  maxInlinedImagesSize: MAX_INLINED_HTML_CHARS,
+                  maxHtmlLengthToParse: MAX_STORED_TEXT_CHARS
+                }).catch(() => unreadableMail(msg))
                 const fromObj = parsed.from?.value?.[0]
                 const from: EmailAddress = {
                   name: fromObj?.name || fromObj?.address?.split('@')[0] || 'Unknown',
@@ -639,8 +848,14 @@ export async function syncImapAccountWithClient(
 
                 const rawSubject = (parsed.subject || '').trim()
                 const subject = rawSubject || '(No subject)'
-                const rawHtml = typeof parsed.html === 'string' ? parsed.html : ''
-                const text = parsed.text || htmlToText(rawHtml)
+                const fullHtml = typeof parsed.html === 'string' ? parsed.html : ''
+                const rawHtml =
+                  fullHtml.length > MAX_INLINED_HTML_CHARS + MAX_STORED_TEXT_CHARS
+                    ? `<p>${TOO_LONG_NOTE}</p>${fullHtml.slice(0, MAX_INLINED_HTML_CHARS)}`
+                    : fullHtml
+                const fullText = parsed.text || htmlToText(rawHtml)
+                const text =
+                  fullText.length > MAX_STORED_TEXT_CHARS ? `${fullText.slice(0, MAX_STORED_TEXT_CHARS)}\n\n${TOO_LONG_NOTE}` : fullText
                 const stripped = privacy.stripTrackingPixels
                   ? stripTrackingPixels(rawHtml)
                   : { html: rawHtml, trackersBlocked: 0 }
@@ -663,6 +878,7 @@ export async function syncImapAccountWithClient(
 
                 // Key message IDs by UIDVALIDITY + folder + UID so UID renumbering never collides
                 const msgId = makeMsgId(msg.uid)
+                const sender = judgeSender(parsed.headerLines.map((l) => l.line).join('\r\n'), from.email, authServer)
                 const { threadId, remoteThreadId } = resolveImapThread(
                   {
                     accountId: account.id,
@@ -673,6 +889,8 @@ export async function syncImapAccountWithClient(
                     subject: rawSubject,
                     from: from.email,
                     fallbackKey: msgId,
+                    fromJunk: target.role === 'junk',
+                    unverified: target.role !== 'sent' && sender.verified === false,
                     now: Date.now()
                   },
                   (messageIds, subjectKey) => db.findImapThreadCandidates(account.id, messageIds, subjectKey)
@@ -695,6 +913,9 @@ export async function syncImapAccountWithClient(
                     isInline: a.contentDisposition === 'inline'
                   }
                 })
+
+                const calendarInvite = icsRaw ? parseIcsInvite(icsRaw, account.email) : undefined
+                if (calendarInvite && sender.refused) calendarInvite.senderRefused = true
 
                 // The sender writes the Date header, so it can never place a message later than the server received
                 // it (or than now, when the server gives no receive time). An earlier header date is kept, so mail
@@ -735,8 +956,8 @@ export async function syncImapAccountWithClient(
                   scamWarning: detectScamWarning(from, subject),
                   unsubscribeUrl: unsub.url,
                   unsubscribeMailto: unsub.mailto,
-                  calendarInvite: icsRaw ? parseIcsInvite(icsRaw, account.email) : undefined,
-                  senderVerified: isFromDomainVerified(parsed.headerLines.filter((l) => l.key === 'authentication-results').map((l) => l.line.slice(l.line.indexOf(':') + 1)), from.email)
+                  calendarInvite,
+                  senderVerified: sender.verified
                 }
 
                 db.upsertMessageAndThread(message, remoteThreadId)
@@ -744,8 +965,9 @@ export async function syncImapAccountWithClient(
                 synced += 1
                 // Yield to the event loop between messages so UI IPC calls stay responsive during folder downloads
                 await new Promise<void>((r) => setImmediate(r))
-              } catch {
-                // Skip malformed single email so rest of folder still loads
+              } catch (err) {
+                // One message that cannot be stored does not keep the rest of the folder from loading
+                console.error('[EveryBox IMAP] A message could not be stored:', err instanceof Error ? err.message : String(err))
               }
             }
           }
@@ -848,7 +1070,7 @@ export async function syncImapAccount(
 async function resolveImapOutgoingAttachments(
   account: Account,
   attachments: SendEmailPayload['attachments'],
-  opts: { secrets?: SecretStore; client?: ImapFlow }
+  opts: { secrets?: SecretStore; client?: ImapFlow; db?: GlassmailDB }
 ): Promise<Array<{ filename: string; content: Buffer; contentType?: string }>> {
   const list = attachments || []
   if (list.length === 0) return []
@@ -858,6 +1080,12 @@ async function resolveImapOutgoingAttachments(
 
   if (needsRemote) {
     const fetchAllWithClient = async (client: ImapFlow): Promise<void> => {
+      // After the server renumbered the folder, the draft's number can be another draft with a file of the same name
+      const { path, uidValidity } = client.mailbox || { path: '', uidValidity: 0 }
+      const known = opts.db && path ? getImapFolderSyncState(opts.db, account.id, path)?.uidValidity : undefined
+      if (known && uidValidity && known !== Number(uidValidity)) {
+        throw new Error(`The Drafts folder on ${account.email} has changed. Open the draft again from Drafts, then send it.`)
+      }
       for (let i = 0; i < list.length; i++) {
         const a = list[i]
         if (a.localPath || !a.remoteMessageId) continue
@@ -873,21 +1101,21 @@ async function resolveImapOutgoingAttachments(
       }
     }
     if (opts.client) {
-      const mailboxes = await opts.client.list()
-      const draftsMb =
-        mailboxes.find((mb) => mapImapRole(mb.specialUse, mb.name) === 'drafts' && Boolean(mb.specialUse)) ||
-        mailboxes.find((mb) => mapImapRole(mb.specialUse, mb.name) === 'drafts')
-      if (!draftsMb) {
+      const [draftsPath] = mailboxPathsFor(await opts.client.list(), 'drafts')
+      if (!draftsPath) {
         throw new Error(`Drafts folder was not found on ${account.email}.`)
       }
-      const lock = await opts.client.getMailboxLock(draftsMb.path)
+      const lock = await opts.client.getMailboxLock(draftsPath)
       try {
         await fetchAllWithClient(opts.client)
       } finally {
         lock.release()
       }
     } else if (opts.secrets) {
-      await inImapMessageFolder(account, opts.secrets, 'drafts', undefined, fetchAllWithClient)
+      await inImapMessageFolder(account, opts.secrets, { folderRole: 'drafts' }, async (client) => {
+        await fetchAllWithClient(client)
+        return true
+      })
     } else {
       throw new Error('Missing IMAP credentials to fetch draft attachments.')
     }
@@ -923,7 +1151,8 @@ async function resolveImapOutgoingAttachments(
 export async function sendImapSmtpMessage(
   account: Account,
   secrets: SecretStore,
-  payload: SendEmailPayload
+  payload: SendEmailPayload,
+  db?: GlassmailDB
 ): Promise<void> {
   const pass = account.smtpSeparateAuth
     ? secrets.get(`smtp_pass:${account.id}`) || secrets.get(`imap_pass:${account.id}`)
@@ -932,6 +1161,15 @@ export async function sendImapSmtpMessage(
     throw new Error('Missing SMTP credentials or host.')
   }
 
+  // Whether the server was told that the message itself comes next
+  let handedOver = false
+  const quiet = (): void => undefined
+  const logger = {
+    level: quiet, trace: quiet, info: quiet, warn: quiet, error: quiet, fatal: quiet,
+    debug: (entry: { tnx?: string } | undefined, text: unknown): void => {
+      if (entry?.tnx === 'client' && /^DATA$/i.test(String(text).trim())) handedOver = true
+    }
+  }
   const isImplicitTls = account.smtpSecure !== false
   const nodemailer = await getNodemailer()
   const transporter = nodemailer.createTransport({
@@ -939,6 +1177,8 @@ export async function sendImapSmtpMessage(
     port: account.smtpPort || 465,
     secure: isImplicitTls,
     requireTLS: !isImplicitTls,
+    logger,
+    transactionLog: true,
     disableUrlAccess: true,
     disableFileAccess: true,
     auth: {
@@ -950,7 +1190,7 @@ export async function sendImapSmtpMessage(
   const { text, html } = prepareOutgoingBodies(payload.bodyText, payload.bodyHtml)
   // Attachment bytes are read here (local approved files or existing remote IMAP draft parts),
   // so the mail library itself can run with file access switched off.
-  const resolvedAttachments = await resolveImapOutgoingAttachments(account, payload.attachments, { secrets })
+  const resolvedAttachments = await resolveImapOutgoingAttachments(account, payload.attachments, { secrets, db })
   const mailOpts = {
     from: { name: account.name, address: account.email },
     to: payload.to.join(', '),
@@ -976,7 +1216,9 @@ export async function sendImapSmtpMessage(
     attachments: resolvedAttachments
   }
 
-  await transporter.sendMail(mailOpts)
+  await transporter.sendMail(mailOpts).catch((err: unknown) => {
+    throw handedOver && !(err as { responseCode?: number }).responseCode ? new MaybeSentError(err) : err
+  })
 
   // Best-effort append to IMAP Sent folder so sent items appear across devices
   const imapPass = secrets.get(`imap_pass:${account.id}`)
@@ -1003,13 +1245,8 @@ export async function sendImapSmtpMessage(
       })
       await imapClient.connect()
       try {
-        const mailboxes = await imapClient.list()
-        const sentMb =
-          mailboxes.find((mb) => mapImapRole(mb.specialUse, mb.name) === 'sent' && Boolean(mb.specialUse)) ||
-          mailboxes.find((mb) => mapImapRole(mb.specialUse, mb.name) === 'sent')
-        if (sentMb) {
-          await imapClient.append(sentMb.path, rawMime, ['\\Seen'])
-        }
+        const [sentPath] = mailboxPathsFor(await imapClient.list(), 'sent')
+        if (sentPath) await imapClient.append(sentPath, rawMime, ['\\Seen'])
       } finally {
         await closeImapClient(imapClient)
       }
@@ -1019,13 +1256,28 @@ export async function sendImapSmtpMessage(
   }
 }
 
+// Moves messages of the open mailbox, or throws with every original still in place. On a server
+// without MOVE the library copies and then deletes the originals even when the copy was refused,
+// so there the two steps are taken here.
+async function moveImapMessages(client: ImapFlow, uidRange: string, destPath: string): Promise<unknown> {
+  const canMove = client.capabilities?.has('MOVE') ?? true
+  const moved = canMove
+    ? await client.messageMove(uidRange, destPath, { uid: true })
+    : await client.messageCopy(uidRange, destPath, { uid: true })
+  if (!moved) throw new Error(`The mail server did not move the mail to "${destPath}", so it is still where it was and nothing was deleted.`)
+  if (!canMove) await client.messageDelete(uidRange, { uid: true })
+  return moved
+}
+
 export async function mutateImapMessagesWithClient(
   account: Account,
   client: ImapFlow,
   opts: {
     uids: number[]
-    // Message-ID of each entry of uids, in the same order; only used to find a UID that is no longer there
+    // Message-ID and From address of each entry of uids, in the same order. A message is acted on only when they
+    // are those of the message on the server
     messageIdHeaders?: string[]
+    senders?: string[]
     sourceRole: Folder['role']
     sourceFolderName?: string
     action: 'archive' | 'trash' | 'read' | 'unread' | 'star' | 'unstar' | 'move' | 'delete'
@@ -1039,128 +1291,146 @@ export async function mutateImapMessagesWithClient(
   if (opts.uids.length === 0) return uidMap
 
   const mailboxes = await client.list()
-  const findMailboxPath = (role: Folder['role'], folderName?: string): string | null => {
-    if (role === 'custom' && folderName) {
-      const exact = mailboxes.find(
-        (mb) =>
-          mb.path.toLowerCase() === folderName.toLowerCase() ||
-          mb.name.toLowerCase() === folderName.toLowerCase()
+  const emptying = opts.action === 'delete' && (opts.sourceRole === 'trash' || opts.sourceRole === 'junk')
+  const sources = mailboxPathsFor(mailboxes, opts.sourceRole, opts.sourceFolderName)
+  const messages = opts.uids.map((uid, i) => ({
+    uid,
+    messageId: (opts.messageIdHeaders?.[i] || '').trim(),
+    sender: (opts.senders?.[i] || '').trim(),
+    draft: opts.sourceRole === 'drafts'
+  }))
+
+  // Acts on those of `wanted` that are in this folder, under the number stored for them (`byUid`) or, when that
+  // is not there any more, wherever they are in it now (`bySearch`), and returns the others
+  const actIn = async (
+    sourcePath: string,
+    wanted: typeof messages,
+    byUid: boolean,
+    bySearch: boolean
+  ): Promise<typeof messages> => {
+    const lock = await client.getMailboxLock(sourcePath)
+    try {
+      const currentUidValidity =
+        client.mailbox && client.mailbox.uidValidity ? Number(client.mailbox.uidValidity) : 0
+      const expectedUidValidity =
+        opts.expectedUidValidity ??
+        (opts.db ? getImapFolderSyncState(opts.db, account.id, sourcePath)?.uidValidity : undefined)
+      const uidValidityMismatch = Boolean(
+        expectedUidValidity &&
+          expectedUidValidity > 0 &&
+          currentUidValidity > 0 &&
+          expectedUidValidity !== currentUidValidity
       )
-      return exact ? exact.path : null
-    }
-    if (role === 'inbox') return 'INBOX'
-    const bySpecial = mailboxes.find((mb) => mapImapRole(mb.specialUse, mb.name) === role && Boolean(mb.specialUse))
-    if (bySpecial) return bySpecial.path
-    const byName = mailboxes.find((mb) => mapImapRole(mb.specialUse, mb.name) === role)
-    return byName ? byName.path : null
-  }
 
-  const sourcePath = findMailboxPath(opts.sourceRole, opts.sourceFolderName) || 'INBOX'
-  const lock = await client.getMailboxLock(sourcePath)
-  try {
-    const currentUidValidity =
-      client.mailbox && client.mailbox.uidValidity ? Number(client.mailbox.uidValidity) : 0
-    const expectedUidValidity =
-      opts.expectedUidValidity ??
-      (opts.db ? getImapFolderSyncState(opts.db, account.id, sourcePath)?.uidValidity : undefined)
-    const uidValidityMismatch = Boolean(
-      expectedUidValidity &&
-        expectedUidValidity > 0 &&
-        currentUidValidity > 0 &&
-        expectedUidValidity !== currentUidValidity
-    )
-
-    // Verify UIDs exist in sourcePath AND (when a Message-ID header is known) that the message at
-    // that UID actually has that Message-ID, so we never move or delete an unrelated message that
-    // happens to share the same UID in a different folder. If UIDVALIDITY changed, never trust stale UIDs.
-    const knownUids = uidValidityMismatch ? [] : opts.uids.filter((uid) => uid > 0)
-    let candidateUids: number[] = []
-    if (knownUids.length > 0) {
-      try {
-        const found = await client.search({ uid: knownUids.join(',') }, { uid: true })
-        if (Array.isArray(found)) candidateUids = found
-      } catch {
-        candidateUids = knownUids
-      }
-    }
-    const verifiedUids: number[] = []
-    for (const [i, uid] of opts.uids.entries()) {
-      if (!candidateUids.includes(uid)) continue
-      const mid = (opts.messageIdHeaders?.[i] || '').trim()
-      if (!mid) {
-        verifiedUids.push(uid)
-        continue
-      }
-      const matched = await client
-        .search({ uid: String(uid), header: { 'message-id': mid } }, { uid: true })
-        .catch(() => null)
-      if (Array.isArray(matched)) {
-        if (matched.includes(uid)) verifiedUids.push(uid)
-      } else {
-        // Fallback for servers that reject combined UID + HEADER search: check Message-ID search alone
-        const byMid = await client.search({ header: { 'message-id': mid } }, { uid: true }).catch(() => false)
-        if (Array.isArray(byMid) && byMid.includes(uid)) verifiedUids.push(uid)
-      }
-    }
-    const staleUidByFound = new Map<number, number>()
-    for (const [i, uid] of opts.uids.entries()) {
-      const mid = (opts.messageIdHeaders?.[i] || '').trim()
-      if (verifiedUids.includes(uid) || !mid) continue
-      const found = await client.search({ header: { 'message-id': mid } }, { uid: true }).catch(() => false)
-      if (Array.isArray(found) && found.length === 1 && !verifiedUids.includes(found[0])) {
-        staleUidByFound.set(found[0], uid)
-      }
-    }
-    const resolvedUids = [...new Set([...verifiedUids, ...staleUidByFound.keys()])]
-    if (resolvedUids.length === 0) return uidMap
-
-    const uidRange = resolvedUids.join(',')
-    const recordMoveUidMap = (res: unknown): void => {
-      const map =
-        res && typeof res === 'object' && 'uidMap' in res
-          ? (res as { uidMap?: Map<number, number> }).uidMap
-          : undefined
-      if (map instanceof Map) {
-        for (const [oldUid, newUid] of map.entries()) {
-          // A message found by Message-ID is reported under the UID the caller knew it by
-          uidMap.set(staleUidByFound.get(oldUid) ?? oldUid, newUid)
+      // Verify that UIDs exist in sourcePath AND that the message at that UID is the one meant, so we never
+      // move or delete an unrelated message that happens to share the same UID in a different folder.
+      // If UIDVALIDITY changed, never trust the UIDs.
+      const knownUids = uidValidityMismatch || !byUid ? [] : wanted.filter((m) => m.uid > 0).map((m) => m.uid)
+      let candidateUids: number[] = []
+      if (knownUids.length > 0) {
+        try {
+          const found = await client.search({ uid: knownUids.join(',') }, { uid: true })
+          if (Array.isArray(found)) candidateUids = found
+        } catch {
+          candidateUids = knownUids
         }
       }
-    }
+      const verifiedUids: number[] = []
+      const staleUidByFound = new Map<number, number>()
+      const notHere: typeof messages = []
+      for (const known of wanted) {
+        const { uid, messageId } = known
+        if (candidateUids.includes(uid)) {
+          const matched = messageId
+            ? await client.search({ uid: String(uid), header: { 'message-id': messageId } }, { uid: true }).catch(() => false)
+            : false
+          // The server compares the header as it was sent, which can differ from the stored form
+          if ((Array.isArray(matched) && matched.includes(uid)) || (await isKnownMessage(client, uid, known).catch(() => false))) {
+            verifiedUids.push(uid)
+            continue
+          }
+        }
+        const found = bySearch ? await findKnownMessage(client, known) : undefined
+        if (found && !verifiedUids.includes(found)) staleUidByFound.set(found, uid)
+        else notHere.push(known)
+      }
+      const resolvedUids = [...new Set([...verifiedUids, ...staleUidByFound.keys()])]
+      if (resolvedUids.length === 0) return notHere
 
-    if (opts.action === 'delete') {
-      if (verifiedUids.length > 0) await client.messageDelete(verifiedUids.join(','), { uid: true })
-    } else if (opts.action === 'trash' || (opts.action === 'move' && opts.targetRole === 'trash')) {
-      const trashPath = findMailboxPath('trash')
-      if (trashPath && trashPath.toLowerCase() !== sourcePath.toLowerCase()) {
-        const res = await client.messageMove(uidRange, trashPath, { uid: true })
-        recordMoveUidMap(res)
-      } else if (verifiedUids.length > 0) {
-        await client.messageDelete(verifiedUids.join(','), { uid: true })
+      const uidRange = resolvedUids.join(',')
+      const recordMoveUidMap = (res: unknown): void => {
+        const map =
+          res && typeof res === 'object' && 'uidMap' in res
+            ? (res as { uidMap?: Map<number, number> }).uidMap
+            : undefined
+        if (map instanceof Map) {
+          for (const [oldUid, newUid] of map.entries()) {
+            // A message found by Message-ID is reported under the UID the caller knew it by
+            uidMap.set(staleUidByFound.get(oldUid) ?? oldUid, newUid)
+          }
+        }
       }
-    } else if (opts.action === 'archive' || (opts.action === 'move' && opts.targetRole === 'archive')) {
-      const archivePath = findMailboxPath('archive')
-      if (archivePath && archivePath.toLowerCase() !== sourcePath.toLowerCase()) {
-        const res = await client.messageMove(uidRange, archivePath, { uid: true })
-        recordMoveUidMap(res)
+
+      if (opts.action === 'delete') {
+        // In Trash or Junk a message can have a newer UID than the one known here, when its move was still running
+        const uids = emptying ? resolvedUids : verifiedUids
+        if (uids.length > 0) await client.messageDelete(uids.join(','), { uid: true })
+      } else if (opts.action === 'trash' || (opts.action === 'move' && opts.targetRole === 'trash')) {
+        // Moving to Trash never deletes: a message that is already there stays, and without a Trash folder nothing moves
+        const [trashPath] = mailboxPathsFor(mailboxes, 'trash')
+        if (!trashPath) throw new Error('This account has no Trash folder, so the message was left where it is.')
+        if (trashPath.toLowerCase() !== sourcePath.toLowerCase()) {
+          const res = await moveImapMessages(client, uidRange, trashPath)
+          recordMoveUidMap(res)
+        }
+      } else if (opts.action === 'archive' || (opts.action === 'move' && opts.targetRole === 'archive')) {
+        // Made when the account has none, so archived mail leaves the Inbox on the server too
+        const archivePath = mailboxPathsFor(mailboxes, 'archive')[0] ?? (await client.mailboxCreate(['Archive'])).path
+        if (archivePath.toLowerCase() !== sourcePath.toLowerCase()) {
+          const res = await moveImapMessages(client, uidRange, archivePath)
+          recordMoveUidMap(res)
+        }
+      } else if (opts.action === 'move' && opts.targetRole) {
+        const [targetPath] = mailboxPathsFor(mailboxes, opts.targetRole, opts.targetFolderName)
+        if (!targetPath) {
+          throw new Error(
+            opts.targetRole === 'junk'
+              ? 'This account has no Junk folder, so the message was left where it is.'
+              : `The folder "${opts.targetFolderName || opts.targetRole}" was not found, so the message was left where it is.`
+          )
+        }
+        if (targetPath.toLowerCase() !== sourcePath.toLowerCase()) {
+          const res = await moveImapMessages(client, uidRange, targetPath)
+          recordMoveUidMap(res)
+        }
+      } else if (opts.action === 'read') {
+        await client.messageFlagsAdd(uidRange, ['\\Seen'], { uid: true })
+      } else if (opts.action === 'unread') {
+        await client.messageFlagsRemove(uidRange, ['\\Seen'], { uid: true })
+      } else if (opts.action === 'star') {
+        await client.messageFlagsAdd(uidRange, ['\\Flagged'], { uid: true })
+      } else if (opts.action === 'unstar') {
+        await client.messageFlagsRemove(uidRange, ['\\Flagged'], { uid: true })
       }
-    } else if (opts.action === 'move' && opts.targetRole) {
-      const targetPath = findMailboxPath(opts.targetRole, opts.targetFolderName)
-      if (targetPath && targetPath.toLowerCase() !== sourcePath.toLowerCase()) {
-        const res = await client.messageMove(uidRange, targetPath, { uid: true })
-        recordMoveUidMap(res)
-      }
-    } else if (opts.action === 'read') {
-      await client.messageFlagsAdd(uidRange, ['\\Seen'], { uid: true })
-    } else if (opts.action === 'unread') {
-      await client.messageFlagsRemove(uidRange, ['\\Seen'], { uid: true })
-    } else if (opts.action === 'star') {
-      await client.messageFlagsAdd(uidRange, ['\\Flagged'], { uid: true })
-    } else if (opts.action === 'unstar') {
-      await client.messageFlagsRemove(uidRange, ['\\Flagged'], { uid: true })
+      return notHere
+    } finally {
+      lock.release()
     }
-  } finally {
-    lock.release()
+  }
+
+  if (sources.length === 1) {
+    await actIn(sources[0], messages, true, true)
+  } else if (sources.length > 1) {
+    // Several folders have this name; only a message that can be recognised is looked for in each
+    let left = messages.filter((m) => m.messageId)
+    for (const path of sources) if (left.length > 0) left = await actIn(path, left, true, false)
+    for (const path of sources) if (left.length > 0) left = await actIn(path, left, false, true)
+    if (left.length > 0 || messages.some((m) => !m.messageId)) {
+      throw new Error(`There are several folders named "${opts.sourceFolderName}", and EveryBox cannot tell which one holds this message. Nothing was done to it.`)
+    }
+  } else if (opts.action !== 'delete') {
+    // Without the folder there is nothing to delete, and the Inbox may hold a copy of the message
+    await actIn('INBOX', messages, false, true)
   }
   return uidMap
 }
@@ -1170,8 +1440,8 @@ export async function mutateImapMessages(
   secrets: SecretStore,
   opts: {
     uids: number[]
-    // Message-ID of each entry of uids, in the same order; only used to find a UID that is no longer there
     messageIdHeaders?: string[]
+    senders?: string[]
     sourceRole: Folder['role']
     sourceFolderName?: string
     action: 'archive' | 'trash' | 'read' | 'unread' | 'star' | 'unstar' | 'move' | 'delete'
@@ -1202,12 +1472,12 @@ export async function mutateImapMessages(
   }
 }
 
-// Opens one connection to the message's own folder (UIDs are numbered per folder) and runs `use` there.
+// Opens one connection to the message's own folder (UIDs are numbered per folder) and runs `use` there. When
+// several folders have that name, only a message that can be recognised (`known`) is looked for in each.
 async function inImapMessageFolder<T>(
   account: Account,
   secrets: SecretStore,
-  folderRole: Folder['role'],
-  folderName: string | undefined,
+  at: { folderRole: Folder['role']; folderName?: string; known?: KnownMessage },
   use: (client: ImapFlow) => Promise<T | null>
 ): Promise<T | null> {
   const password = secrets.get(`imap_pass:${account.id}`)
@@ -1223,29 +1493,18 @@ async function inImapMessageFolder<T>(
 
   await client.connect()
   try {
-    const mailboxes = await client.list()
-    const findPath = (role: Folder['role'], name?: string): string | null => {
-      if (role === 'custom' && name) {
-        const exact = mailboxes.find(
-          (mb) => mb.path.toLowerCase() === name.toLowerCase() || mb.name.toLowerCase() === name.toLowerCase()
-        )
-        return exact ? exact.path : null
+    const paths = mailboxPathsFor(await client.list(), at.folderRole, at.folderName)
+    if (paths.length > 1 && !at.known?.messageId) return null
+    for (const path of paths) {
+      const lock = await client.getMailboxLock(path)
+      try {
+        const result = await use(client)
+        if (result !== null) return result
+      } finally {
+        lock.release()
       }
-      if (role === 'inbox') return 'INBOX'
-      const bySpecial = mailboxes.find((mb) => mapImapRole(mb.specialUse, mb.name) === role && Boolean(mb.specialUse))
-      if (bySpecial) return bySpecial.path
-      const byName = mailboxes.find((mb) => mapImapRole(mb.specialUse, mb.name) === role)
-      return byName ? byName.path : null
     }
-
-    const mbPath = findPath(folderRole, folderName)
-    if (!mbPath) return null
-    const lock = await client.getMailboxLock(mbPath)
-    try {
-      return await use(client)
-    } finally {
-      lock.release()
-    }
+    return null
   } finally {
     await closeImapClient(client)
   }
@@ -1367,15 +1626,50 @@ export async function fetchImapAttachment(
   secrets: SecretStore,
   opts: {
     uid: number
-    folderRole: Folder['role']
+    folderRole?: Folder['role']
     folderName?: string
     filename: string
     maxBytes?: number
+    // Where the message is stored; the file is then taken only from that message
+    db?: GlassmailDB
   }
 ): Promise<Buffer | null> {
   if (!Number.isFinite(opts.uid) || opts.uid <= 0) return null
+  const stored = (opts.db?.db
+    .prepare(
+      `SELECT m.message_id_header, m.from_json, m.is_draft, m.folder_role, m.folder_name FROM messages m
+       WHERE m.account_id = ? AND m.remote_id = ? AND EXISTS (SELECT 1 FROM attachments a WHERE a.message_id = m.id AND a.filename = ?)`
+    )
+    .all(account.id, String(opts.uid), opts.filename) ?? []) as {
+    message_id_header: string | null
+    from_json: string
+    is_draft: number
+    folder_role: Folder['role']
+    folder_name: string | null
+  }[]
+  const rows = stored.filter(
+    (r) =>
+      (!opts.folderRole || r.folder_role === opts.folderRole) &&
+      (!opts.folderName || (r.folder_name || '').toLowerCase() === opts.folderName.toLowerCase())
+  )
+  const knownBy = (row: (typeof rows)[number]): KnownMessage => ({
+    messageId: row.message_id_header || undefined,
+    sender: (JSON.parse(row.from_json || '{}') as { email?: string }).email,
+    draft: Boolean(row.is_draft)
+  })
+  // Two folders of one name can hold a message with the same number and the same file name. A message moved in
+  // the app is stored twice after the next sync, which is no reason to doubt which one is meant
+  if (new Set(rows.map((r) => JSON.stringify(knownBy(r)))).size > 1) return null
+  const [row] = rows
+  const known = row && knownBy(row)
+  const at = {
+    folderRole: row?.folder_role ?? opts.folderRole ?? ('inbox' as const),
+    folderName: row ? row.folder_name || undefined : opts.folderName,
+    known
+  }
   // Only an attachment with the listed name is returned; anything else is a different file.
-  return inImapMessageFolder(account, secrets, opts.folderRole, opts.folderName, async (client) => {
+  return inImapMessageFolder(account, secrets, at, async (client) => {
+    if (known && !(await isKnownMessage(client, opts.uid, known))) return null
     return fetchImapAttachmentWithClient(client, {
       uid: opts.uid,
       filename: opts.filename,
@@ -1395,11 +1689,13 @@ export async function fetchImapInlineImages(
     folderName?: string
     contentIds: Set<string>
     maxBytes: number
+    known: KnownMessage
   }
 ): Promise<Map<string, Buffer>> {
   const found = new Map<string, Buffer>()
   if (!Number.isFinite(opts.uid) || opts.uid <= 0 || opts.contentIds.size === 0) return found
-  await inImapMessageFolder(account, secrets, opts.folderRole, opts.folderName, async (client) => {
+  await inImapMessageFolder(account, secrets, opts, async (client) => {
+    if (!(await isKnownMessage(client, opts.uid, opts.known))) return null
     const fetched = await client.fetchOne(String(opts.uid), { bodyStructure: true }, { uid: true })
     const nodes: MessageStructureObject[] = fetched && fetched.bodyStructure ? [fetched.bodyStructure] : []
     while (nodes.length > 0) {
@@ -1415,7 +1711,7 @@ export async function fetchImapInlineImages(
       const buf = Buffer.concat(chunks)
       if (buf.length > 0 && buf.length <= opts.maxBytes) found.set(cid, buf)
     }
-    return null
+    return true
   })
   return found
 }
@@ -1536,14 +1832,6 @@ export async function deleteImapFolder(
     const existingMb = mailboxes.find((mb) => mb.path.toLowerCase() === path.toLowerCase())
     const delimiter = existingMb?.delimiter || mailboxes.find((mb) => Boolean(mb.delimiter))?.delimiter || '/'
 
-    const findRolePath = (role: Folder['role']): string | null => {
-      if (role === 'inbox') return 'INBOX'
-      const bySpecial = mailboxes.find((mb) => mapImapRole(mb.specialUse, mb.name) === role && Boolean(mb.specialUse))
-      if (bySpecial) return bySpecial.path
-      const byName = mailboxes.find((mb) => mapImapRole(mb.specialUse, mb.name) === role)
-      return byName ? byName.path : null
-    }
-
     const prefixLow = `${path.toLowerCase()}${delimiter.toLowerCase()}`
     const descendants =
       opts?.deleteChildren !== false
@@ -1558,28 +1846,39 @@ export async function deleteImapFolder(
       { path, selectable: !existingMb?.flags?.has('\\Noselect') }
     ]
 
-    let destPath: string | null = null
-    if (opts?.moveMessagesToRole) {
-      destPath = findRolePath(opts.moveMessagesToRole) || (opts.moveMessagesToRole === 'archive' ? 'INBOX' : null)
+    // Deleting a mailbox deletes the mail in it for good. So when the mail is to be kept, all of it
+    // is moved out and every mailbox is seen to be empty before the first one is deleted; anything
+    // that goes wrong before then stops here with the mail still on the server.
+    const role = opts?.moveMessagesToRole
+    const assertEmpty = async (mailbox: string): Promise<void> => {
+      const left = await client.status(mailbox, { messages: true })
+      if (!left || left.messages !== 0) throw new Error(`"${mailbox}" still has mail in it, so it was not deleted.`)
+    }
+    if (role) {
+      const doomed = new Set(targets.map((t) => t.path.toLowerCase()))
+      const destPath =
+        mailboxPathsFor(mailboxes.filter((mb) => !doomed.has(mb.path.toLowerCase())), role)[0] ?? (role === 'archive' ? 'INBOX' : null)
+      if (!destPath) throw new Error('This account has no Trash folder to move the mail to, so nothing was deleted.')
+
+      for (const target of targets.filter((t) => t.selectable)) {
+        const lock = await client.getMailboxLock(target.path)
+        try {
+          const uids = (await client.search({ all: true }, { uid: true })) || []
+          // Servers limit the length of one command
+          for (let i = 0; i < uids.length; i += 500) {
+            await moveImapMessages(client, uids.slice(i, i + 500).join(','), destPath)
+          }
+        } finally {
+          lock.release()
+        }
+        await assertEmpty(target.path)
+      }
     }
 
     const deletedPaths: string[] = []
     for (const target of targets) {
-      if (destPath && target.selectable && target.path.toLowerCase() !== destPath.toLowerCase()) {
-        let lock: Awaited<ReturnType<typeof client.getMailboxLock>> | null = null
-        try {
-          lock = await client.getMailboxLock(target.path)
-          const exists = client.mailbox ? Number(client.mailbox.exists || 0) : 0
-          if (exists > 0) {
-            await client.messageMove('1:*', destPath)
-          }
-        } catch {
-          // If mailbox is empty or cannot be locked, proceed to delete
-        } finally {
-          lock?.release()
-        }
-      }
-
+      // Again, since mail can have arrived in it while the others were moved
+      if (role && target.selectable) await assertEmpty(target.path)
       await client.mailboxDelete(target.path)
       deletedPaths.push(target.path)
     }
@@ -1595,30 +1894,15 @@ export async function fetchImapRawMessage(
   secrets: SecretStore,
   opts: {
     uid: number
-    messageIdHeader?: string
     folderRole: Folder['role']
     folderName?: string
+    known: KnownMessage
   }
 ): Promise<{ raw: Buffer; isRead: boolean; isStarred: boolean; internalDate?: Date } | null> {
-  return inImapMessageFolder(account, secrets, opts.folderRole, opts.folderName, async (client) => {
-    let resolvedUid = Number.isFinite(opts.uid) && opts.uid > 0 ? opts.uid : 0
-    if (resolvedUid > 0) {
-      try {
-        const found = await client.search({ uid: String(resolvedUid) }, { uid: true })
-        if (!Array.isArray(found) || !found.includes(resolvedUid)) resolvedUid = 0
-      } catch {
-        // Keep resolvedUid if search isn't supported
-      }
-    }
-    if (resolvedUid <= 0 && opts.messageIdHeader?.trim()) {
-      const found = await client
-        .search({ header: { 'message-id': opts.messageIdHeader.trim() } }, { uid: true })
-        .catch(() => false)
-      if (Array.isArray(found) && found.length === 1) {
-        resolvedUid = found[0]
-      }
-    }
-    if (resolvedUid <= 0) return null
+  return inImapMessageFolder(account, secrets, opts, async (client) => {
+    const isAt = Number.isFinite(opts.uid) && opts.uid > 0 && (await isKnownMessage(client, opts.uid, opts.known))
+    const resolvedUid = isAt ? opts.uid : await findKnownMessage(client, opts.known)
+    if (!resolvedUid) return null
 
     const fetched = await client.fetchOne(
       String(resolvedUid),
@@ -1662,24 +1946,7 @@ export async function appendImapRawMessage(
 
   await client.connect()
   try {
-    const mailboxes = await client.list()
-    const findMailboxPath = (role: Folder['role'], folderName?: string): string | null => {
-      if (role === 'custom' && folderName) {
-        const exact = mailboxes.find(
-          (mb) =>
-            mb.path.toLowerCase() === folderName.toLowerCase() ||
-            mb.name.toLowerCase() === folderName.toLowerCase()
-        )
-        return exact ? exact.path : null
-      }
-      if (role === 'inbox') return 'INBOX'
-      const bySpecial = mailboxes.find((mb) => mapImapRole(mb.specialUse, mb.name) === role && Boolean(mb.specialUse))
-      if (bySpecial) return bySpecial.path
-      const byName = mailboxes.find((mb) => mapImapRole(mb.specialUse, mb.name) === role)
-      return byName ? byName.path : null
-    }
-
-    const destPath = findMailboxPath(opts.targetRole, opts.targetFolderName)
+    const [destPath] = mailboxPathsFor(await client.list(), opts.targetRole, opts.targetFolderName)
     if (!destPath) {
       return {
         ok: false,
@@ -1721,7 +1988,7 @@ export async function upsertImapDraftWithClient(
   }
 ): Promise<UpsertImapDraftResult> {
   const nodemailer = await getNodemailer()
-  const resolvedAttachments = await resolveImapOutgoingAttachments(account, payload.attachments, { client })
+  const resolvedAttachments = await resolveImapOutgoingAttachments(account, payload.attachments, { client, db: opts?.db })
 
   const rawMime = await new Promise<Buffer>((resolve, reject) => {
     const streamTransport = nodemailer.createTransport({
@@ -1751,16 +2018,13 @@ export async function upsertImapDraftWithClient(
     )
   })
 
-  const mailboxes = await client.list()
-  const draftsMb =
-    mailboxes.find((mb) => mapImapRole(mb.specialUse, mb.name) === 'drafts' && Boolean(mb.specialUse)) ||
-    mailboxes.find((mb) => mapImapRole(mb.specialUse, mb.name) === 'drafts')
-  if (!draftsMb) {
+  const [draftsPath] = mailboxPathsFor(await client.list(), 'drafts')
+  if (!draftsPath) {
     return { ok: false, error: `Drafts folder was not found on ${account.email}.` }
   }
 
   // Append the updated draft first so a transient failure never deletes the prior remote copy
-  const appendRes = await client.append(draftsMb.path, rawMime, ['\\Draft', '\\Seen'])
+  const appendRes = await client.append(draftsPath, rawMime, ['\\Draft', '\\Seen'])
   const newUid =
     appendRes && typeof appendRes === 'object' && 'uid' in appendRes && typeof appendRes.uid === 'number' && appendRes.uid > 0
       ? appendRes.uid
@@ -1773,34 +2037,26 @@ export async function upsertImapDraftWithClient(
       ? Number(appendRes.uidValidity)
       : undefined
 
-  const fallbackPrevUid =
-    payload.draftRemoteId && !payload.draftRemoteId.startsWith('local-draft-')
-      ? Number(payload.draftRemoteId)
-      : NaN
-  const previousUid =
-    opts?.previousUid && opts.previousUid > 0
-      ? opts.previousUid
-      : Number.isFinite(fallbackPrevUid) && fallbackPrevUid > 0
-        ? fallbackPrevUid
-        : 0
+  const previousUid = opts?.previousUid ?? 0
 
   if (previousUid > 0 && previousUid !== newUid) {
     try {
-      const lock = await client.getMailboxLock(draftsMb.path)
+      const lock = await client.getMailboxLock(draftsPath)
       try {
         const currentUidValidity =
           client.mailbox && client.mailbox.uidValidity ? Number(client.mailbox.uidValidity) : 0
         if (!uidValidity && currentUidValidity > 0) uidValidity = currentUidValidity
         const expectedUidValidity =
           opts?.previousUidValidity ??
-          (opts?.db ? getImapFolderSyncState(opts.db, account.id, draftsMb.path)?.uidValidity : undefined)
+          (opts?.db ? getImapFolderSyncState(opts.db, account.id, draftsPath)?.uidValidity : undefined)
         const uidValidityMismatch = Boolean(
           expectedUidValidity &&
             expectedUidValidity > 0 &&
             currentUidValidity > 0 &&
             expectedUidValidity !== currentUidValidity
         )
-        if (!uidValidityMismatch) {
+        // Only a draft is replaced: received mail can have been moved into this folder
+        if (!uidValidityMismatch && (await fetchByUid(client, previousUid, { uid: true, flags: true }))?.flags?.has('\\Draft')) {
           await client.messageDelete(String(previousUid), { uid: true })
         }
       } finally {
@@ -1811,7 +2067,7 @@ export async function upsertImapDraftWithClient(
     }
   }
 
-  return { ok: true, uid: newUid, path: draftsMb.path, uidValidity }
+  return { ok: true, uid: newUid, path: draftsPath, uidValidity }
 }
 
 export async function upsertImapDraft(

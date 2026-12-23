@@ -1,50 +1,114 @@
-const ON_WROTE_RE = /^on\s+[\s\S]{4,300}\bwrote:\s*$/i
 const ORIGINAL_MSG_RE = /^-{2,}\s*(?:original message|forwarded message)\s*-{2,}$/i
 const FROM_HEADER_RE = /\bfrom:\s*.+/i
 const SENT_OR_DATE_RE = /\b(?:sent|date):\s*.+/i
 const TO_OR_SUBJECT_RE = /\b(?:to|subject):\s*.+/i
 
+const HEADER_START_RE = /^(?:[-_\s]*(?:original message|forwarded message)[-_\s]*)?from:/i
+// How much of a message (text and elements) is read again to find a reply header before giving up
+const MAX_HEADER_WORK = 1_000_000
+
 const SKIP_TEXT_PARENTS = new Set(['STYLE', 'SCRIPT', 'NOSCRIPT', 'TEMPLATE', 'TITLE'])
 
-/**
- * Returns true if `root` contains visible content (non-whitespace text or an image)
- * strictly before `target` in document order. Prevents collapsing the entire email
- * when a message starts immediately with a blockquote.
- */
-function hasVisibleContentBefore(root: HTMLElement, target: Node): boolean {
-  const doc = root.ownerDocument
-  const walker = doc.createTreeWalker(root, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT)
-  let current: Node | null
-  while ((current = walker.nextNode())) {
-    if (current === target) return false
-    if (current.nodeType === Node.ELEMENT_NODE) {
-      const el = current as Element
-      if (el.tagName === 'IMG') return true
-    } else if (current.nodeType === Node.TEXT_NODE) {
-      const parentTag = current.parentElement?.tagName
-      if (parentTag && SKIP_TEXT_PARENTS.has(parentTag)) continue
-      if (current.nodeValue && current.nodeValue.trim().length > 0) return true
+// Where things are in the message, from one walk over it. The questions below are asked for many
+// elements, and answering each by walking again takes quadratic time on a message made for that.
+interface MessageOutline {
+  /** Position of a node in document order, and of the last node inside it */
+  start: Map<Node, number>
+  end: Map<Node, number>
+  /** Characters of text, without white space, before each element ends minus before it starts */
+  textLength: Map<Node, number>
+  insideBlockquote: Set<Node>
+  /** First and last node a reader sees: text or an image */
+  firstVisible: number
+  lastText: number
+  images: HTMLImageElement[]
+}
+
+function outlineMessage(root: HTMLElement): MessageOutline {
+  const outline: MessageOutline = {
+    start: new Map(),
+    end: new Map(),
+    textLength: new Map(),
+    insideBlockquote: new Set(),
+    firstVisible: Infinity,
+    lastText: -1,
+    images: []
+  }
+  let position = 0
+  let textSoFar = 0
+  let quotes = 0
+  const textBefore = new Map<Node, number>()
+  const enter = (node: Node): void => {
+    position += 1
+    outline.start.set(node, position)
+    textBefore.set(node, textSoFar)
+    if (node.nodeType === Node.ELEMENT_NODE) {
+      if (quotes > 0) outline.insideBlockquote.add(node)
+      const tag = (node as Element).tagName
+      if (tag === 'BLOCKQUOTE') quotes += 1
+      if (tag === 'IMG') {
+        outline.images.push(node as HTMLImageElement)
+        outline.firstVisible = Math.min(outline.firstVisible, position)
+      }
+    } else if (node.nodeType === Node.TEXT_NODE) {
+      const length = (node.nodeValue || '').replace(/\s+/g, '').length
+      textSoFar += length
+      if (length > 0 && !SKIP_TEXT_PARENTS.has(node.parentElement?.tagName || '')) {
+        outline.firstVisible = Math.min(outline.firstVisible, position)
+        outline.lastText = position
+      }
     }
   }
-  return false
+  const leave = (node: Node): void => {
+    outline.end.set(node, position)
+    outline.textLength.set(node, textSoFar - textBefore.get(node)!)
+    if (node.nodeType === Node.ELEMENT_NODE && (node as Element).tagName === 'BLOCKQUOTE') quotes -= 1
+  }
+  let node: Node | null = root.firstChild
+  while (node && node !== root) {
+    enter(node)
+    if (node.firstChild) {
+      node = node.firstChild
+      continue
+    }
+    leave(node)
+    while (node !== root && !node.nextSibling) {
+      node = node.parentNode!
+      if (node !== root) leave(node)
+    }
+    if (node !== root) node = node.nextSibling
+  }
+  return outline
 }
 
 /**
- * Returns true if there is meaningful visible content after `lastNode` within `root`.
+ * Returns true if there is visible content (non-whitespace text or an image) strictly before
+ * `target` in document order. Prevents collapsing the entire email when a message starts
+ * immediately with a blockquote.
  */
-function hasSignificantContentAfter(root: HTMLElement, lastNode: Node): boolean {
-  let cursor: Node | null = lastNode
-  while (cursor && cursor !== root) {
-    let sibling = cursor.nextSibling
-    while (sibling) {
-      const text = (sibling.textContent || '').trim()
-      if (text.length > 0) return true
-      if (sibling instanceof Element && sibling.querySelector('img')) return true
-      sibling = sibling.nextSibling
-    }
-    cursor = cursor.parentNode
-  }
-  return false
+function hasVisibleContentBefore(outline: MessageOutline, target: Node): boolean {
+  return outline.firstVisible < outline.start.get(target)!
+}
+
+/**
+ * Returns true if there is meaningful visible content after `lastNode`. An image right beside it, or
+ * beside something it is in, is not: that is where tracking pixels are.
+ */
+function hasSignificantContentAfter(outline: MessageOutline, lastNode: Node): boolean {
+  const end = outline.end.get(lastNode)!
+  if (outline.lastText > end) return true
+  const later = outline.images.slice(-50).filter((img) => outline.start.get(img)! > end)
+  return later.some((img) => {
+    const parent = img.parentNode!
+    return outline.end.has(parent) && !(outline.start.get(parent)! <= end && outline.end.get(parent)! >= end)
+  })
+}
+
+// "On <date>, <name> wrote:"
+function isOnWroteLine(text: string): boolean {
+  if (!/^on\s/i.test(text) || !/\bwrote:$/i.test(text)) return false
+  const middle = text.slice(2, -'wrote:'.length)
+  return middle.length > 4 && middle.trimStart().length <= 300
 }
 
 function isAttributionElement(el: Element | null): boolean {
@@ -52,7 +116,7 @@ function isAttributionElement(el: Element | null): boolean {
   if (el.classList.contains('gmail_attr') || el.classList.contains('moz-cite-prefix')) return true
   const text = (el.textContent || '').trim()
   if (!text || text.length > 400) return false
-  return ON_WROTE_RE.test(text) || ORIGINAL_MSG_RE.test(text)
+  return isOnWroteLine(text) || ORIGINAL_MSG_RE.test(text)
 }
 
 function getElementTextWithBreaks(el: Element): string {
@@ -75,13 +139,13 @@ function getElementTextWithBreaks(el: Element): string {
 function isFromSentHeaderBlock(el: Element): boolean {
   const tag = el.tagName
   if (tag !== 'DIV' && tag !== 'P' && tag !== 'BLOCKQUOTE' && tag !== 'TABLE') return false
+  // Must start near "From:" (or a horizontal rule / Original Message marker)
+  if (!HEADER_START_RE.test((el.textContent || '').trim())) return false
   // Avoid matching the entire email wrapper that happens to contain From:/Sent: deep inside
   const text = getElementTextWithBreaks(el)
   if (!text || text.length > 1200) return false
   if (!FROM_HEADER_RE.test(text) || !SENT_OR_DATE_RE.test(text)) return false
-  if (!TO_OR_SUBJECT_RE.test(text)) return false
-  // Must start near "From:" (or a horizontal rule / Original Message marker)
-  return /^(?:[-_\s]*(?:original message|forwarded message)[-_\s]*)?from:/i.test(text)
+  return TO_OR_SUBJECT_RE.test(text)
 }
 
 function previousMeaningfulElement(node: Element): Element | null {
@@ -116,9 +180,10 @@ function collectFromNodeToEnd(startNode: Node): Node[] {
 }
 
 function findQuoteNodesToCollapse(root: HTMLElement): Node[] | null {
+  const outline = outlineMessage(root)
   // 1. Explicit client-specific quoted reply containers
   const explicitQuote = root.querySelector('[data-everybox-quote], .gmail_quote')
-  if (explicitQuote && hasVisibleContentBefore(root, explicitQuote)) {
+  if (explicitQuote && hasVisibleContentBefore(outline, explicitQuote)) {
     return [explicitQuote]
   }
 
@@ -131,7 +196,7 @@ function findQuoteNodesToCollapse(root: HTMLElement): Node[] | null {
     if (prevEl && (prevEl.tagName === 'HR' || prevEl.id === 'appendonsend')) {
       startEl = prevEl
     }
-    if (hasVisibleContentBefore(root, startEl)) {
+    if (hasVisibleContentBefore(outline, startEl)) {
       return collectFromNodeToEnd(startEl)
     }
   }
@@ -141,7 +206,7 @@ function findQuoteNodesToCollapse(root: HTMLElement): Node[] | null {
   if (citeQuote) {
     const prevEl = previousMeaningfulElement(citeQuote)
     const startEl = prevEl && isAttributionElement(prevEl) ? prevEl : citeQuote
-    if (hasVisibleContentBefore(root, startEl)) {
+    if (hasVisibleContentBefore(outline, startEl)) {
       if (startEl !== citeQuote) {
         const nodes: Node[] = []
         let cur: Node | null = startEl
@@ -158,15 +223,19 @@ function findQuoteNodesToCollapse(root: HTMLElement): Node[] | null {
 
   // 3. Classic "On ... wrote:", "-----Original Message-----", or "From: ... Sent: ..." reply blocks
   const allElements = root.querySelectorAll('div, p, span, hr')
+  let work = 0
   for (const el of allElements) {
-    if (el.closest('blockquote')) continue
+    // A reply header is short, so anything longer is a wrapper
+    if (outline.insideBlockquote.has(el) || outline.textLength.get(el)! > 1200) continue
+    work += outline.end.get(el)! - outline.start.get(el)! + outline.textLength.get(el)!
+    if (work > MAX_HEADER_WORK) break
     const text = (el.textContent || '').trim()
 
     // Check "On ... wrote:" or "-----Original Message-----"
-    if (text && text.length <= 400 && (ON_WROTE_RE.test(text) || ORIGINAL_MSG_RE.test(text))) {
+    if (text && text.length <= 400 && (isOnWroteLine(text) || ORIGINAL_MSG_RE.test(text))) {
       // Only match leaf-ish attribution elements (not a big wrapper containing the whole message)
       const nextSib = el.nextElementSibling
-      if (nextSib && hasVisibleContentBefore(root, el)) {
+      if (nextSib && hasVisibleContentBefore(outline, el)) {
         if (nextSib.tagName === 'BLOCKQUOTE') {
           const nodes: Node[] = []
           let cur: Node | null = el
@@ -195,26 +264,24 @@ function findQuoteNodesToCollapse(root: HTMLElement): Node[] | null {
       if (prevEl && prevEl.tagName === 'HR') {
         startEl = prevEl
       }
-      if (hasVisibleContentBefore(root, startEl)) {
+      if (hasVisibleContentBefore(outline, startEl)) {
         return collectFromNodeToEnd(startEl)
       }
     }
   }
 
   // 4. Standard reply <blockquote> (nested reply blockquote or trailing blockquote after reply text)
-  const blockquotes = Array.from(root.querySelectorAll('blockquote')).filter(
-    (bq) => !bq.parentElement?.closest('blockquote')
-  )
+  const blockquotes = Array.from(root.querySelectorAll('blockquote')).filter((bq) => !outline.insideBlockquote.has(bq))
   for (const bq of blockquotes) {
     const prevEl = previousMeaningfulElement(bq)
     const hasAttr = prevEl ? isAttributionElement(prevEl) : false
     const isNestedReply = Boolean(bq.querySelector('blockquote'))
-    const isTrailing = !hasSignificantContentAfter(root, bq)
+    const isTrailing = !hasSignificantContentAfter(outline, bq)
 
     if (!hasAttr && !isNestedReply && !isTrailing) continue
 
     const startEl = hasAttr && prevEl ? prevEl : bq
-    if (!hasVisibleContentBefore(root, startEl)) continue
+    if (!hasVisibleContentBefore(outline, startEl)) continue
 
     if (startEl !== bq) {
       const nodes: Node[] = []
@@ -230,6 +297,40 @@ function findQuoteNodesToCollapse(root: HTMLElement): Node[] | null {
   }
 
   return null
+}
+
+const QUOTES = 'blockquote, .gmail_quote'
+
+/**
+ * Keeps quoted mail in its own place. Someone else wrote it, so it must not cover or restyle the
+ * newer text around it. The reader's stylesheet pins each quote; this takes away what would win over
+ * those rules (inline !important), and settles what a stylesheet cannot: negative margins, and a
+ * display that leaves no box to hold the content.
+ */
+export function containQuotes(root: HTMLElement): void {
+  // Last one first, since each goes to the front of its quote
+  for (const style of Array.from(root.querySelectorAll<HTMLStyleElement>(`:is(${QUOTES}) style`)).reverse()) {
+    // Written back from the parsed rules, so a stray brace cannot end the scope: the style's parent
+    const rules = Array.from(style.sheet?.cssRules || [], (rule) => rule.cssText).join('\n')
+    style.textContent = `@scope {${rules.replaceAll('.email-root', ':scope')}}`
+    style.closest(QUOTES)!.prepend(style)
+  }
+
+  const quotes = Array.from(root.querySelectorAll<HTMLElement>(QUOTES))
+  // All reads before all writes: in turns, the browser would work out the styles again every time
+  const boxes = quotes.map((quote) => {
+    const { display, marginTop, marginBottom } = getComputedStyle(quote)
+    return { display: display === 'none' ? 'none' : 'block', 'margin-top': marginTop, 'margin-bottom': marginBottom }
+  })
+  quotes.forEach((quote, i) => {
+    for (const name of Array.from(quote.style)) {
+      if (quote.style.getPropertyPriority(name)) quote.style.setProperty(name, quote.style.getPropertyValue(name))
+    }
+    quote.style.setProperty('display', boxes[i].display, 'important')
+    for (const side of ['margin-top', 'margin-bottom'] as const) {
+      quote.style.setProperty(side, `${Math.max(0, parseFloat(boxes[i][side]) || 0)}px`, 'important')
+    }
+  })
 }
 
 /**

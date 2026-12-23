@@ -18,11 +18,13 @@ import {
   formatEventSchedule,
   getOrganizerInfo,
   getUserRsvpInfo,
+  meetingLinkHost,
   parseRichDescription,
   type MergedCalendarEvent,
   type RichTextSegment,
   type RsvpResponse
 } from './eventUtils'
+import { formatLinkPreviewTitle, normalizeAnchorHttpHref } from '../../utils/linkify'
 
 interface EventDetailContentProps {
   item: MergedCalendarEvent
@@ -33,26 +35,39 @@ interface EventDetailContentProps {
   rsvpPending?: RsvpResponse | null
 }
 
+// The same check as for links in mail: an address that pretends to go somewhere else does not open
+function safeUrl(url: string): string | null {
+  return /^https?:/i.test(url.trim()) ? normalizeAnchorHttpHref(url) : url
+}
+
 function renderSegments(
   segments: RichTextSegment[],
   onOpenExternal: (url: string) => void
 ): React.ReactNode {
-  return segments.map((seg, idx) =>
-    seg.type === 'link' ? (
+  return segments.map((seg, idx) => {
+    if (seg.type !== 'link') return <React.Fragment key={idx}>{seg.text}</React.Fragment>
+    const url = safeUrl(seg.url)
+    const title = formatLinkPreviewTitle(seg.url) || seg.url
+    if (!url) {
+      return (
+        <span key={idx} title={title} className="break-all line-through" style={{ color: 'var(--text-muted)' }}>
+          {seg.label}
+        </span>
+      )
+    }
+    return (
       <button
         key={idx}
         type="button"
-        onClick={() => onOpenExternal(seg.url)}
-        title={seg.url}
+        onClick={() => onOpenExternal(url)}
+        title={title}
         className="inline cursor-pointer break-all text-left underline decoration-1 underline-offset-2 transition hover:opacity-80"
         style={{ color: 'var(--accent-text)' }}
       >
         {seg.label}
       </button>
-    ) : (
-      <React.Fragment key={idx}>{seg.text}</React.Fragment>
     )
-  )
+  })
 }
 
 function getRsvpStyle(status?: string): { label: string; color: string; bg: string } | null {
@@ -100,6 +115,10 @@ export const EventDetailContent: React.FC<EventDetailContentProps> = ({
   const organizer = useMemo(() => getOrganizerInfo(ev), [ev])
   const rsvpInfo = useMemo(() => getUserRsvpInfo(item), [item])
   const attachments = ev.attachments || []
+  // Only Google gives a link to its own page for the event. Any other is what the event's author wrote.
+  const eventLink = ev.htmlLink ? safeUrl(ev.htmlLink) : null
+  const eventLinkHost = eventLink ? meetingLinkHost(eventLink) : ''
+  const isProviderLink = ev.source === 'google' && /^(?:www|calendar)\.google\.com$/.test(eventLinkHost)
 
   const descriptionSource = ev.descriptionHtml || ev.description || ''
   const richLines = useMemo(() => parseRichDescription(descriptionSource), [descriptionSource])
@@ -253,9 +272,10 @@ export const EventDetailContent: React.FC<EventDetailContentProps> = ({
                 <button
                   key={`${att.fileUrl}-${idx}`}
                   type="button"
-                  onClick={() => onOpenExternal(att.fileUrl)}
-                  title={att.fileUrl}
-                  className="inline-flex items-center gap-2 rounded-lg border px-2.5 py-1.5 text-[12px] font-medium transition hover:bg-[var(--bg-hover)]"
+                  disabled={!safeUrl(att.fileUrl)}
+                  onClick={() => onOpenExternal(safeUrl(att.fileUrl)!)}
+                  title={formatLinkPreviewTitle(att.fileUrl) || att.fileUrl}
+                  className="inline-flex items-center gap-2 rounded-lg border px-2.5 py-1.5 text-[12px] font-medium transition hover:bg-[var(--bg-hover)] disabled:line-through disabled:opacity-60"
                   style={{
                     background: 'var(--bg-elevated)',
                     borderColor: 'var(--border-strong)',
@@ -287,14 +307,15 @@ export const EventDetailContent: React.FC<EventDetailContentProps> = ({
               <CalendarIcon size={12} />
               Calendar{item.occurrences.length > 1 ? 's' : ''}
             </span>
-            {ev.htmlLink && (
+            {eventLinkHost && (
               <button
                 type="button"
-                onClick={() => onOpenExternal(ev.htmlLink!)}
+                onClick={() => onOpenExternal(eventLink!)}
+                title={`Opens ${eventLinkHost}`}
                 className="inline-flex items-center gap-1 text-[11px] font-medium hover:underline"
                 style={{ color: 'var(--accent-text)' }}
               >
-                Open in provider <ExternalLink size={10} />
+                {isProviderLink ? 'Open in provider' : `Open ${eventLinkHost}`} <ExternalLink size={10} />
               </button>
             )}
           </div>

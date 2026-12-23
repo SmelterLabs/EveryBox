@@ -5,10 +5,13 @@ import { join } from 'path'
 import type { Account, Attachment, Message, ThreadDetail } from '../../shared/types'
 import type { GlassmailDB } from '../db/database'
 import { getGoogleOAuthClientSecret, type SecretStore } from '../security/secrets'
+import { MAX_INLINED_HTML_CHARS, normalizeContentId, replaceCidImagesInHtml } from './cid-html'
 import { getAuthorizedGoogleClient } from './gmail-oauth'
 import { fetchGmailAttachment } from './gmail-sync'
 import { fetchImapInlineImages } from './imap-sync'
 import { saveOutlookComAttachment } from './outlook-com-sync'
+
+export { MAX_INLINED_HTML_CHARS, normalizeContentId, replaceCidImagesInHtml }
 
 export const SAFE_INLINE_IMAGE_MIME = /^image\/(png|jpeg|jpg|gif|webp|bmp|avif)$/i
 export const MAX_INLINE_IMAGE_BYTES = 4 * 1024 * 1024 // 4 MiB per inline image
@@ -18,10 +21,6 @@ const MAX_INLINE_IMAGES_PER_MESSAGE = 20
 // by an earlier version of stripTrackingPixels (which capped returned tags at 4096 bytes).
 // `[^<>]` keeps each try inside one tag, so repeated unterminated `<img ` stays linear.
 const TRUNCATED_DATA_IMG_RE = /<img\b[^<>]*\bsrc=["']data:image\/(?:png|jpe?g|gif|webp|bmp|avif);base64,[A-Za-z0-9+/=\s]*(?=<)/gi
-
-export function normalizeContentId(raw: string): string {
-  return raw.trim().replace(/^<|>$/g, '').toLowerCase()
-}
 
 export function isSafeInlineImageMime(mimeType: string): boolean {
   return SAFE_INLINE_IMAGE_MIME.test((mimeType || '').trim().split(';')[0].trim())
@@ -51,6 +50,8 @@ export function hasTruncatedDataImageTag(bodyHtml: string): boolean {
   return TRUNCATED_DATA_IMG_RE.test(bodyHtml)
 }
 
+// A cut-off tag is replaced by the next picture. Those left over when the pictures run out are removed: a
+// browser cannot show them, a sender can write any number of them, and each would start this work again.
 export function repairTruncatedDataImageTags(
   bodyHtml: string,
   replacementDataUrls: string[]
@@ -58,35 +59,15 @@ export function repairTruncatedDataImageTags(
   if (!bodyHtml || replacementDataUrls.length === 0) return { html: bodyHtml, replacedCount: 0 }
   let idx = 0
   let replacedCount = 0
+  let length = bodyHtml.length
   TRUNCATED_DATA_IMG_RE.lastIndex = 0
-  const html = bodyHtml.replace(TRUNCATED_DATA_IMG_RE, (full) => {
+  const html = bodyHtml.replace(TRUNCATED_DATA_IMG_RE, () => {
     const dataUrl = replacementDataUrls[idx]
-    if (!dataUrl) return full
+    if (!dataUrl || length + dataUrl.length > MAX_INLINED_HTML_CHARS) return ''
     idx += 1
+    length += dataUrl.length
     replacedCount += 1
     return `<img src="${dataUrl}" style="max-width:100%;height:auto;display:block;" />`
-  })
-  return { html, replacedCount }
-}
-
-export function replaceCidImagesInHtml(
-  bodyHtml: string,
-  cidDataUrls: Map<string, string>
-): { html: string; replacedCount: number } {
-  if (!bodyHtml || cidDataUrls.size === 0) return { html: bodyHtml, replacedCount: 0 }
-  let replacedCount = 0
-  const html = bodyHtml.replace(/cid:([^"'\s)<>]+)/gi, (full, rawId: string) => {
-    let decoded = rawId
-    try {
-      decoded = decodeURIComponent(rawId)
-    } catch {
-      // keep raw
-    }
-    const key = normalizeContentId(decoded)
-    const dataUrl = cidDataUrls.get(key)
-    if (!dataUrl) return full
-    replacedCount += 1
-    return dataUrl
   })
   return { html, replacedCount }
 }
@@ -107,7 +88,8 @@ async function fetchInlineImages(
       folderRole: msg.folderRole || 'inbox',
       folderName: msg.folderName,
       contentIds: new Set(images.flatMap((att) => (att.contentId ? [normalizeContentId(att.contentId)] : []))),
-      maxBytes: MAX_INLINE_IMAGE_BYTES
+      maxBytes: MAX_INLINE_IMAGE_BYTES,
+      known: { messageId: msg.messageIdHeader, sender: msg.from?.email, draft: msg.isDraft }
     })
     for (const att of images) {
       const buf = att.contentId ? byCid.get(normalizeContentId(att.contentId)) : undefined
@@ -133,10 +115,11 @@ async function fetchInlineImages(
   return found
 }
 
-// Messages whose inline images could not all be fetched, with the time of that try. They are not asked again
-// until FAILED_LOOKUP_RETRY_MS has passed, so a broken or hostile message is not refetched on every open.
-const failedLookups = new Map<string, number>()
-const FAILED_LOOKUP_RETRY_MS = 30 * 60_000
+// When the pictures of a message were last fetched. A message that still names pictures after that (one could
+// not be fetched, or the message is as long as it may get) is not tried again until LOOKUP_RETRY_MS has
+// passed, so a broken or hostile message is not refetched on every open.
+const lastLookups = new Map<string, number>()
+const LOOKUP_RETRY_MS = 30 * 60_000
 // A thread that is still being resolved; another open of it waits for that work instead of fetching again.
 const inFlight = new Map<string, Promise<ThreadDetail | null>>()
 
@@ -174,8 +157,8 @@ export function resolveInlineCidImagesForThread(
   const job = (async () => {
     for (const msg of detail.messages) {
       if (!msg.bodyHtml) continue
-      const failedAt = failedLookups.get(msg.id)
-      if (failedAt !== undefined && Date.now() - failedAt < FAILED_LOOKUP_RETRY_MS) continue
+      const triedAt = lastLookups.get(msg.id)
+      if (triedAt !== undefined && Date.now() - triedAt < LOOKUP_RETRY_MS) continue
       const referenced = extractReferencedCidIds(msg.bodyHtml)
       const truncated = hasTruncatedDataImageTag(msg.bodyHtml)
       if (referenced.size === 0 && !truncated) continue
@@ -196,10 +179,8 @@ export function resolveInlineCidImagesForThread(
       const buffers = await fetchInlineImages(account, msg, wanted, secrets, getGmailAuth).catch(
         () => new Map<string, Buffer>()
       )
-      if (buffers.size < wanted.length) {
-        if (failedLookups.size > 5000) failedLookups.clear()
-        failedLookups.set(msg.id, Date.now())
-      }
+      if (lastLookups.size > 5000) lastLookups.clear()
+      lastLookups.set(msg.id, Date.now())
       const dataUrl = (att: Attachment): string[] => {
         const buf = buffers.get(att.id)
         const rawMime = att.mimeType.trim().split(';')[0].trim().toLowerCase()

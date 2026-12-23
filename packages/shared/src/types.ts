@@ -290,10 +290,12 @@ export interface CalendarInvite {
   method?: string
   status?: 'NEEDS-ACTION' | 'ACCEPTED' | 'TENTATIVE' | 'DECLINED' | 'CANCELLED'
   calendarEventId?: string
-  /** Set when the email's meeting link or organizer differs from the matched calendar event's. */
+  /** Set when the email's meeting link, time or organizer differs from the matched calendar event's. */
   calendarMismatch?: boolean
   /** An update from the organizer that no longer lists this user: treated as a cancellation for them. */
   removedFromMeeting?: boolean
+  /** The receiving mail server found that the From domain did not send this invite */
+  senderRefused?: boolean
   /** The user already took this meeting off their calendar from the invite card. */
   removedFromCalendar?: boolean
   rawIcs: string
@@ -343,7 +345,10 @@ export interface Message {
   unsubscribeUrl?: string
   unsubscribeMailto?: string
   calendarInvite?: CalendarInvite
-  /** The receiving mail server vouched for the From domain (decided at sync from Authentication-Results) */
+  /**
+   * Whether the account's mail server vouched for the From domain; undefined when nobody checked. Decided when
+   * the message is synced (`judgeSender` in sender-verification.ts, whose `mayActForSender` reads it).
+   */
   senderVerified?: boolean
 }
 
@@ -523,6 +528,8 @@ export interface AISettings {
   localOpenAiModel?: string
   ollamaUrl: string
   ollamaModel: string
+  /** The Ollama cloud model the person agreed to send mail to; set only by the main process. */
+  ollamaCloudApproved?: string
   lmStudioUrl: string
   lmStudioModel: string
   claudeCliModel?: string
@@ -541,6 +548,8 @@ export interface DiscoveredModel {
   label?: string
   sizeBytes?: number
   parameterSize?: string
+  /** Runs on the maker's cloud service although a local server lists it (Ollama cloud models). */
+  isCloud?: boolean
 }
 
 export interface LocalAIStatus {
@@ -647,6 +656,8 @@ export interface ThreadPreDraft {
   usedCloudFailover?: boolean
   createdAt: number
   messageId?: string
+  /** The answered message as its sender wrote it, to find it again after a move stored it under another id */
+  answers?: { messageIdHeader: string; fromEmail: string }
   status?: 'ready' | 'dismissed' | 'promoted'
   source?: 'auto' | 'manual'
 }

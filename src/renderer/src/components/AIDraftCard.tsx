@@ -17,9 +17,10 @@ import { CloudFailoverBadge } from './AISetupCard'
 import {
   buildReplyComposerState,
   formatQuotedReplyHtml,
-  formatQuotedReplyText
+  formatQuotedReplyText,
+  replyRecipients,
+  replySubject
 } from '../utils/replyHelper'
-import { sanitizeEmailHtml } from '../utils/sanitizeHtml'
 import {
   composeOutgoingEmail,
   isAccountSignatureEnabled,
@@ -38,6 +39,26 @@ import type {
   VoiceProfile
 } from '../../../shared/types'
 
+/**
+ * The message a stored draft answers. Mail that joins the conversation later must not change who the
+ * draft goes to; undefined means that message is no longer there. A message stored again under another id
+ * must have the same sender too, since anyone can write a known Message-ID into their own mail.
+ */
+export function draftedFor(thread: ThreadDetail, preDraft: ThreadPreDraft | null): Message | undefined {
+  if (!preDraft?.messageId) return thread.messages[thread.messages.length - 1]
+  const { messageId, answers } = preDraft
+  return (
+    thread.messages.find((m) => m.id === messageId) ??
+    thread.messages.find(
+      (m) =>
+        answers?.messageIdHeader &&
+        m.messageIdHeader === answers.messageIdHeader &&
+        m.from.email.toLowerCase() === answers.fromEmail.toLowerCase()
+    )
+  )
+}
+
+/** Without latestMsg, the message being answered, there is nobody to send to */
 export function buildAIDraftSendPayload(params: {
   thread: ThreadDetail
   latestMsg?: Message
@@ -50,6 +71,13 @@ export function buildAIDraftSendPayload(params: {
   composerFallback: Partial<ComposerState>
 } {
   const { thread, latestMsg, bodyText, fallbackSubject, account, settings } = params
+  if (!latestMsg) {
+    const subject = fallbackSubject || thread.subject
+    return {
+      payload: null,
+      composerFallback: { mode: 'reply', accountId: thread.accountId, to: '', subject, body: bodyText, replyToThreadId: thread.id }
+    }
+  }
   const baseState = buildReplyComposerState(thread, 'reply', latestMsg, {
     outlookPrefixes: settings?.uiTheme === 'outlook-classic'
   })
@@ -60,7 +88,7 @@ export function buildAIDraftSendPayload(params: {
     body: bodyText
   }
 
-  const toAddr = (baseState.to || latestMsg?.from.email || '').trim()
+  const toAddr = (baseState.to || '').trim()
   const recipients = toAddr
     .split(',')
     .map((s) => s.trim())
@@ -69,9 +97,9 @@ export function buildAIDraftSendPayload(params: {
     return { payload: null, composerFallback }
   }
 
-  const richBodyHtml = plainTextToRichHtml(bodyText)
+  const richBodyHtml = plainTextToRichHtml(bodyText, { webImages: false })
   const quotedHtml = baseState.quotedMessage
-    ? sanitizeEmailHtml(formatQuotedReplyHtml(baseState.quotedMessage)).html
+    ? formatQuotedReplyHtml(baseState.quotedMessage)
     : ''
   const quotedText = baseState.quotedMessage ? formatQuotedReplyText(baseState.quotedMessage) : ''
 
@@ -94,7 +122,7 @@ export function buildAIDraftSendPayload(params: {
       subject,
       bodyHtml: composed.bodyHtml,
       bodyText: composed.bodyText,
-      replyToMessageId: latestMsg?.messageIdHeader,
+      replyToMessageId: latestMsg.messageIdHeader,
       threadId: thread.id
     },
     composerFallback
@@ -160,28 +188,25 @@ export const AIDraftCard: React.FC<AIDraftCardProps> = ({
     senderEmail && alwaysList.some((s) => s.toLowerCase() === senderEmail)
   )
 
-  const replyMeta = useMemo(() => {
-    const baseState = buildReplyComposerState(thread, 'reply', latestMsg, {
-      outlookPrefixes: settings?.uiTheme === 'outlook-classic'
-    })
-    // Mail stored before names were cleaned can still hold direction controls, so the name and
-    // address are cleaned for the tooltip and isolated from each other on screen
-    const toAddr = stripHiddenCharacters(baseState.to || latestMsg?.from.email || '').trim()
-    const recipientName =
-      latestMsg?.from.email && latestMsg.from.email.toLowerCase() === toAddr.toLowerCase()
-        ? stripHiddenCharacters(latestMsg.from.name || '')
-        : ''
-    const recipientDisplay = recipientName ? `${recipientName} <${toAddr}>` : toAddr || 'No recipient'
-    const replySubject = baseState.subject || preDraft?.subject || thread.subject || '(No subject)'
-    return { recipientName, toAddr, recipientDisplay, replySubject }
-  }, [thread, latestMsg, settings?.uiTheme, preDraft?.subject])
+  // Mail stored before names were cleaned can still hold direction controls, so the name and
+  // address are cleaned for the tooltip and isolated from each other on screen
+  const recipients = latestMsg ? replyRecipients(thread, latestMsg) : []
+  const toAddr = stripHiddenCharacters(recipients.map((p) => p.email).join(', ')).trim()
+  const recipientName = recipients.length === 1 ? stripHiddenCharacters(recipients[0].name || '') : ''
+  const subjectLine =
+    (latestMsg
+      ? replySubject(thread, latestMsg, 'reply', { outlookPrefixes: settings?.uiTheme === 'outlook-classic' })
+      : preDraft?.subject || thread.subject) || '(No subject)'
 
   const activeVoice = useMemo(
     () => voiceProfiles.find((vp) => vp.id === selectedVoiceId) || null,
     [voiceProfiles, selectedVoiceId]
   )
 
-  const canSend = body.trim().length > 0
+  const canSend = body.trim().length > 0 && Boolean(latestMsg)
+  const newerMail =
+    Boolean(preDraft && latestMsg) &&
+    thread.messages.slice(thread.messages.indexOf(latestMsg!) + 1).some((m) => !m.isSent && !m.isDraft)
   const undoSeconds = settings?.undoSendSeconds ?? 5
 
   // Auto-grow textarea cleanly without manual resize handles
@@ -381,17 +406,23 @@ export const AIDraftCard: React.FC<AIDraftCardProps> = ({
       >
         <div className="inline-flex min-w-0 items-center gap-1.5">
           <span style={{ color: 'var(--text-secondary)' }}>To</span>
-          <span
-            className="max-w-[260px] truncate font-medium"
-            style={{ color: 'var(--text-primary)' }}
-            title={replyMeta.recipientDisplay}
-          >
-            {replyMeta.recipientName ? (
+          {/* The sender chooses the name, so a long one is cut off and never the address */}
+          {recipientName && (
+            <span
+              className="max-w-[160px] truncate font-medium"
+              style={{ color: 'var(--text-primary)' }}
+              title={recipientName}
+            >
+              <bdi>{recipientName}</bdi>
+            </span>
+          )}
+          <span className="min-w-0 break-all font-medium" style={{ color: 'var(--text-primary)' }}>
+            {recipientName ? (
               <>
-                <bdi>{replyMeta.recipientName}</bdi> &lt;<bdi>{replyMeta.toAddr}</bdi>&gt;
+                &lt;<bdi>{toAddr}</bdi>&gt;
               </>
             ) : (
-              <bdi>{replyMeta.recipientDisplay}</bdi>
+              <bdi>{toAddr || 'No recipient'}</bdi>
             )}
           </span>
         </div>
@@ -413,12 +444,24 @@ export const AIDraftCard: React.FC<AIDraftCardProps> = ({
           <span
             className="max-w-[260px] truncate"
             style={{ color: 'var(--text-secondary)' }}
-            title={replyMeta.replySubject}
+            title={subjectLine}
           >
-            {replyMeta.replySubject}
+            {subjectLine}
           </span>
         </div>
       </div>
+
+      {!loading && !error && (newerMail || !latestMsg) && (
+        <div
+          role="note"
+          className="border-b px-4 py-2 text-[12px]"
+          style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
+        >
+          {latestMsg
+            ? 'Newer mail has arrived since this draft was written. It still answers the earlier message. Regenerate it to answer the newest one.'
+            : 'The message this draft answers is no longer in this conversation. Regenerate it, or open it in the composer and choose who it goes to.'}
+        </div>
+      )}
 
       {/* Band C — Body Surface */}
       {loading ? (

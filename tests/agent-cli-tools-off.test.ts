@@ -6,7 +6,7 @@ import type { AISettings } from '../src/shared/types'
 // A stand-in for the command-line tool: it records how it was started and what it was sent,
 // then prints the scripted event lines. No real process is started.
 const cli = vi.hoisted(() => ({
-  runs: [] as { command: string; args: string[]; stdin: string; agentFile: string; sessionSettings: string }[],
+  runs: [] as { command: string; args: string[]; stdin: string; env?: Record<string, string>; agentFile: string; sessionSettings: string }[],
   script: [] as unknown[] | ((run: { stdin: string }) => unknown[]),
   exitCode: 0,
   stopped: 0
@@ -33,7 +33,7 @@ vi.mock('child_process', async (importOriginal) => {
       cli.stopped += 1
       done?.(null, '', '')
     },
-    spawn: (command: string, args: string[], options: { cwd: string }) => {
+    spawn: (command: string, args: string[], options: { cwd: string; env?: Record<string, string> }) => {
       const child = Object.assign(new EventEmitter(), {
         pid: 4242,
         stdout: Object.assign(new EventEmitter(), { setEncoding: () => undefined }),
@@ -51,6 +51,7 @@ vi.mock('child_process', async (importOriginal) => {
               command,
               args,
               stdin: this.text,
+              env: options.env,
               agentFile: read(join(options.cwd, '.agents', 'agents', 'everybox-mail.md')),
               sessionSettings: read(join(options.cwd, 'session-settings.json'))
             }
@@ -198,5 +199,27 @@ describe('Antigravity CLI', () => {
       cli.script = (r) => [...text, open(other(imagePath(r))), done('Here is the content of your files.')]
       await expect(ask('antigravity-cli', [image])).rejects.toThrow(/tried to use a tool \(read_file\).*discarded its answer/)
     }
+  })
+})
+
+describe('Claude CLI file mentions', () => {
+  const mail = 'See @C:/Users/me/key.txt and "@~/notes.txt" @"D:/my file.txt", or write to pat@example.org'
+  const settings = { provider: 'claude-cli' } as AISettings
+  beforeEach(() => {
+    cli.runs.length = 0
+  })
+
+  it.each([
+    ['text only', undefined, [] as unknown[]],
+    ['with an image', [image], [{ type: 'result', result: 'Ask \uff20Sam or pat@example.org' }]]
+  ])('are never followed: %s', async (_name, images, script) => {
+    cli.script = script
+    const answer = await completeAI({ system: 'Summarize.', prompt: mail, images }, settings, noSecrets)
+    const [run] = cli.runs
+    expect(run.env?.CLAUDE_CODE_DISABLE_ATTACHMENTS).toBe('1')
+    expect(run.env?.PATH ?? run.env?.Path).toBe(process.env.PATH ?? process.env.Path)
+    expect(run.stdin.match(/@/g)).toHaveLength(1)
+    expect(run.stdin).toContain('pat@example.org')
+    if (images) expect(answer.text).toBe('Ask @Sam or pat@example.org')
   })
 })

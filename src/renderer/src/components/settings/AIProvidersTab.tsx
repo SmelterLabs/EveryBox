@@ -204,6 +204,15 @@ export const AIProvidersTab: React.FC<AIProvidersTabProps> = ({
   const activeProviderUnavailable = Boolean(localAI && activeLocalEntry && !activeLocalEntry.available)
 
   const bgProvider = draft.ai.backgroundProvider || ''
+  // The local server that was found, for when the person chooses it. A saved address stays.
+  const discoveredServer = (): Partial<AppSettings['ai']> => {
+    const ids = localAI?.localServerModels.map((m) => m.id) || []
+    if (!localAI || ids.length === 0) return {}
+    return {
+      localOpenAiModel: ids.find((id) => id === draft.ai.localOpenAiModel) || ids[0],
+      localOpenAiUrl: draft.ai.localOpenAiUrl || localAI.localServerUrlUsed
+    }
+  }
   const mainIsAgentCli = draft.ai.provider === 'codex-cli' || draft.ai.provider === 'antigravity-cli'
 
   const decision: DecisionAISettings = draft.ai.decision || {
@@ -439,16 +448,7 @@ export const AIProvidersTab: React.FC<AIProvidersTabProps> = ({
                     disabled={disabled}
                     onClick={() => {
                       if (disabled) return
-                      const nextAi = { ...draft.ai, provider: p.id }
-                      if (p.id === 'local-openai' && localAI && localAI.localServerModels.length > 0) {
-                        const ids = localAI.localServerModels.map((m) => m.id)
-                        if (!nextAi.localOpenAiModel || !ids.includes(nextAi.localOpenAiModel)) {
-                          nextAi.localOpenAiModel = ids[0]
-                        }
-                        if (!nextAi.localOpenAiUrl) {
-                          nextAi.localOpenAiUrl = localAI.localServerUrlUsed
-                        }
-                      }
+                      const nextAi = { ...draft.ai, ...(p.id === 'local-openai' && discoveredServer()), provider: p.id }
                       if (p.id === 'ollama' && localAI && localAI.ollamaModels.length > 0) {
                         const ids = localAI.ollamaModels.map((m) => m.id)
                         if (!nextAi.ollamaModel || !ids.includes(nextAi.ollamaModel)) {
@@ -522,6 +522,16 @@ export const AIProvidersTab: React.FC<AIProvidersTabProps> = ({
                   {localAI.localServerModels.length} available at {localAI.localServerUrlUsed}
                 </span>
               </div>
+              {!draft.ai.localOpenAiUrl && localAI.localServerModels.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => void updateAndSave({ ...draft, ai: { ...draft.ai, ...discoveredServer() } })}
+                  className="rounded-lg px-3 py-1.5 text-[12px] font-semibold text-white transition hover:opacity-90"
+                  style={{ background: 'var(--accent-btn)' }}
+                >
+                  Use this server
+                </button>
+              )}
               {localAI.localServerModels.length > 0 ? (
                 <select
                   value={
@@ -989,6 +999,7 @@ export const AIProvidersTab: React.FC<AIProvidersTabProps> = ({
                     ...draft,
                     ai: {
                       ...draft.ai,
+                      ...(val === 'local-openai' && discoveredServer()),
                       backgroundProvider: val || undefined
                     }
                   })

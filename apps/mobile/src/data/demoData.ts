@@ -122,6 +122,8 @@ export interface MobileThreadItem {
     body: string
     bodyHtml?: string
     isSelf?: boolean
+    /** Whether the receiving mail server vouched for the sender's domain */
+    senderVerified?: boolean
     folderRole?: MobileFolderRole
     folderName?: string
     labels?: string[]

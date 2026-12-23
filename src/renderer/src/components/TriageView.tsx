@@ -1,10 +1,10 @@
 import { regionLocale } from '../../../shared/region'
 import React, { useEffect, useState } from 'react'
-import { CalendarPlus, Check, CheckCircle2, RefreshCw, Sparkles } from 'lucide-react'
+import { AlertTriangle, CalendarPlus, Check, CheckCircle2, RefreshCw, Sparkles } from 'lucide-react'
 import { useAppStore } from '../store/useAppStore'
 import { EmailHtmlBody } from './EmailHtmlBody'
 import { plainTextToSafeHtml } from '../utils/sanitizeHtml'
-import { AIDraftCard, buildAIDraftSendPayload } from './AIDraftCard'
+import { AIDraftCard, buildAIDraftSendPayload, draftedFor } from './AIDraftCard'
 import { AISetupCard, isRendererAIUnconfigured } from './AISetupCard'
 import { TriageSkeleton } from './Skeletons'
 import { buildReplyComposerState } from '../utils/replyHelper'
@@ -16,7 +16,7 @@ import {
   isEditableKeyboardTarget,
   matchesShortcutAction
 } from '../utils/shortcuts'
-import type { ThreadAIBundle, ThreadDetail, ThreadPreDraft } from '../../../shared/types'
+import type { EmailAddress, ThreadAIBundle, ThreadDetail, ThreadPreDraft } from '../../../shared/types'
 
 const BUNDLE_LABELS: Record<ThreadAIBundle, string> = {
   action: 'Action',
@@ -52,6 +52,19 @@ function formatImplicitEventTime(startIso: string, endIso?: string): string {
   }
   return datePart
 }
+
+// The sender chooses the name, so the address is always shown with it
+const SenderLabel: React.FC<{ from: EmailAddress; nameClass?: string }> = ({ from, nameClass }) => (
+  <span className="min-w-0 break-words">
+    <bdi className={nameClass}>{from.name || from.email}</bdi>
+    {from.name && from.name !== from.email && (
+      <span style={{ color: 'var(--text-muted)' }}>
+        {' '}
+        &lt;<bdi>{from.email}</bdi>&gt;
+      </span>
+    )}
+  </span>
+)
 
 export const TriageView: React.FC = () => {
   const {
@@ -117,6 +130,7 @@ export const TriageView: React.FC = () => {
     localPreDraft && localPreDraft.threadId === detail?.id && localPreDraft.status !== 'dismissed'
       ? localPreDraft
       : preDrafts.find((p) => p.threadId === detail?.id && p.status !== 'dismissed') || null
+  const draftMessage = detail ? draftedFor(detail, loadingDraft ? null : activePreDraft) : undefined
 
   useEffect(() => {
     setEditablePreDraftBody(activePreDraft?.body || '')
@@ -280,7 +294,6 @@ export const TriageView: React.FC = () => {
   const isLoadingThreads =
     threads.length === 0 && (settings === null || isSyncing || (counts.inbox || 0) > 0)
   const isLoadingDetail = Boolean(currentSummary && (!detail || detail.id !== currentSummary.id))
-  const latestMsg = detail ? detail.messages[detail.messages.length - 1] : undefined
   const archiveKey = formatComboForDisplay(getEffectiveShortcut('archive', settings?.shortcuts))
   const deleteKey = formatComboForDisplay(getEffectiveShortcut('delete', settings?.shortcuts))
   const snoozeKey = formatComboForDisplay(getEffectiveShortcut('snooze', settings?.shortcuts))
@@ -334,7 +347,7 @@ export const TriageView: React.FC = () => {
           <div className="mx-auto max-w-[740px]">
             <h1 className="text-[20px] font-semibold leading-snug tracking-tight">{detail.subject}</h1>
             <div className="mt-1.5 flex flex-wrap items-center gap-2 text-[12px]" style={{ color: 'var(--text-secondary)' }}>
-              <span>{detail.latestFrom.name || detail.latestFrom.email}</span>
+              <SenderLabel from={detail.latestFrom} />
               <span>·</span>
               <span className="tabular-nums">
                 {detail.messageCount} message{detail.messageCount === 1 ? '' : 's'}
@@ -353,6 +366,20 @@ export const TriageView: React.FC = () => {
                 </button>
               )}
             </div>
+
+            {detail.scamWarning && (
+              <div
+                className="mt-3.5 flex items-start gap-2.5 rounded-xl border p-3 text-[12px]"
+                style={{
+                  background: 'var(--danger-soft, color-mix(in srgb, var(--danger) 12%, transparent))',
+                  borderColor: 'var(--danger-border, var(--danger))',
+                  color: 'var(--text-primary)'
+                }}
+              >
+                <AlertTriangle size={16} className="mt-0.5 shrink-0" style={{ color: 'var(--danger)' }} />
+                <span>{detail.scamWarning}</span>
+              </div>
+            )}
 
             {/* Persisted AI Triage Signals (Urgency, Bundle & Reason) */}
             {aiMeta && (
@@ -524,7 +551,7 @@ export const TriageView: React.FC = () => {
             {(loadingDraft || activePreDraft) && (
               <AIDraftCard
                 thread={detail}
-                latestMsg={latestMsg}
+                latestMsg={draftMessage}
                 settings={settings}
                 preDraft={activePreDraft}
                 loading={loadingDraft}
@@ -545,7 +572,7 @@ export const TriageView: React.FC = () => {
                   const account = accounts.find((a) => a.id === detail.accountId)
                   const { payload, composerFallback } = buildAIDraftSendPayload({
                     thread: detail,
-                    latestMsg,
+                    latestMsg: draftMessage,
                     bodyText: editablePreDraftBody,
                     fallbackSubject: activePreDraft.subject,
                     account,
@@ -562,22 +589,23 @@ export const TriageView: React.FC = () => {
                 }}
                 onOpenInComposer={async () => {
                   if (!activePreDraft) return
-                  const baseState = buildReplyComposerState(detail, 'reply', latestMsg, {
-                    outlookPrefixes: settings?.uiTheme === 'outlook-classic'
-                  })
-                  openComposer({
-                    ...baseState,
-                    subject: baseState.subject || activePreDraft.subject,
-                    body: editablePreDraftBody
-                  })
+                  openComposer(
+                    buildAIDraftSendPayload({
+                      thread: detail,
+                      latestMsg: draftMessage,
+                      bodyText: editablePreDraftBody,
+                      fallbackSubject: activePreDraft.subject,
+                      settings
+                    }).composerFallback
+                  )
                   setLocalPreDraft(null)
                   await window.glassmail.deletePreDraft(detail.id)
                   await refreshAll()
                 }}
                 onRegenerate={() => void generateAIDraft()}
                 onToggleAlwaysAutoDraft={async () => {
-                  if (!latestMsg?.from.email || !settings) return
-                  const sender = latestMsg.from.email.toLowerCase()
+                  if (!draftMessage?.from.email || !settings) return
+                  const sender = draftMessage.from.email.toLowerCase()
                   const alwaysList = settings.autopilot?.preDraftAlwaysSenders || []
                   const isAlways = alwaysList.some((s) => s.toLowerCase() === sender)
                   const prevSettings = settings
@@ -613,8 +641,8 @@ export const TriageView: React.FC = () => {
                   )
                 }}
                 onExcludeSender={async () => {
-                  if (!latestMsg?.from.email || !settings) return
-                  const sender = latestMsg.from.email.toLowerCase()
+                  if (!draftMessage?.from.email || !settings) return
+                  const sender = draftMessage.from.email.toLowerCase()
                   const alwaysList = settings.autopilot?.preDraftAlwaysSenders || []
                   const prevList = settings.autopilot?.preDraftExcludedSenders || []
                   const nextList = Array.from(new Set([...prevList, sender]))
@@ -649,8 +677,8 @@ export const TriageView: React.FC = () => {
               {detail.messages.map((m) => (
                 <div key={m.id} className="border-t pt-5 first:border-t-0" style={{ borderColor: 'var(--border-subtle)' }}>
                   <div className="flex items-center justify-between text-[12px]">
-                    <span className="font-semibold">{m.from.name || m.from.email}</span>
-                    <span className="tabular-nums" style={{ color: 'var(--text-muted)' }}>{new Date(m.date).toLocaleString(regionLocale())}</span>
+                    <SenderLabel from={m.from} nameClass="font-semibold" />
+                    <span className="ml-3 shrink-0 tabular-nums" style={{ color: 'var(--text-muted)' }}>{new Date(m.date).toLocaleString(regionLocale())}</span>
                   </div>
                   <EmailHtmlBody
                     html={m.bodyHtml || plainTextToSafeHtml(m.bodyText)}

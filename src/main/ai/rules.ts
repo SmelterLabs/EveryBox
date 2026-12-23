@@ -1,6 +1,8 @@
 import type { GlassmailDB } from '../db/database'
 import type { AutopilotAction, AutopilotRule, ThreadSummary } from '../../shared/types'
+import { registrableDomain } from '../calendar/caldav-sync'
 import {
+  BackgroundAILimitError,
   classifyAIError,
   completeAI,
   fenceUntrusted,
@@ -20,14 +22,28 @@ export interface RuleEvaluationResult {
 }
 
 // A sender pattern is an exact address, or a domain when it starts with '@' (a bare 'example.com'
-// from older rules counts as a domain too). The display name is never compared.
+// from older rules counts as a domain too). A domain covers its sub-domains, except for an ending that
+// many owners share (@com, @co.uk): that is only mail from exactly that address part, never everyone
+// under it. The display name is never compared.
 export function senderMatches(email: string, pattern: string): boolean {
   const address = email.toLowerCase().trim()
   const p = pattern.toLowerCase().trim()
   const domain = p.startsWith('@') ? p.slice(1) : !p.includes('@') && /^[a-z0-9.-]+\.[a-z]{2,}$/.test(p) ? p : ''
   if (!domain) return address === p
   const addressDomain = address.slice(address.lastIndexOf('@') + 1)
-  return address.includes('@') && (addressDomain === domain || addressDomain.endsWith(`.${domain}`))
+  if (!address.includes('@')) return false
+  const hasOneOwner = domain.includes('.') && registrableDomain(domain) !== null
+  return addressDomain === domain || (hasOneOwner && addressDomain.endsWith(`.${domain}`))
+}
+
+// A question the provider refuses for good (the text of a mail can cause that) is asked three times and
+// then only after a pause that doubles up to a day, so one mail cannot be sent to a paid model on every
+// pass. Not stored: a restart, or saving settings, asks again.
+const MAX_REFUSED_QUESTIONS = 5_000
+const refusedQuestions = new Map<string, { count: number; retryAt: number; error: RuleEvaluationError }>()
+
+export function resetRefusedRuleQuestions(): void {
+  refusedQuestions.clear()
 }
 
 // Evaluates a rule against a thread and returns both matching actions and any structured AI error.
@@ -74,6 +90,9 @@ export async function evaluateRuleActionsForThread(
     // asked once per new message, not on every pass or after every restart.
     let matched = db.getRuleAiAnswer(rule.id, t.id, aiPrompt, t.lastMessageAt)
     if (matched === undefined) {
+      const questionKey = JSON.stringify([rule.id, t.id, t.lastMessageAt, aiPrompt])
+      const refused = refusedQuestions.get(questionKey)
+      if (refused && Date.now() < refused.retryAt) return { actions: [], error: refused.error }
       const email = `From: ${t.latestFrom.name} <${t.latestFrom.email}>\nSubject: ${t.subject.slice(0, 300)}\nSnippet: ${t.snippet}`
       try {
         const res = await completeAI(
@@ -90,16 +109,21 @@ export async function evaluateRuleActionsForThread(
         matched = /^yes\b/i.test(res.text.trim())
         db.saveRuleAiAnswer(rule.id, t.id, aiPrompt, t.lastMessageAt, matched)
       } catch (err) {
-        // A failed call is not remembered, so the rule is asked again once the provider works.
+        // A failed call is not an answer, so the rule is asked again once the provider works.
         const classified = classifyAIError(err)
-        return {
-          actions: [],
-          error: {
-            category: classified.category,
-            message: classified.message,
-            retryAfterMs: classified.retryAfterMs
-          }
+        const error: RuleEvaluationError = {
+          // At the daily limit the rest of the rule's mail would be turned down too: wait for a later pass
+          category: err instanceof BackgroundAILimitError ? 'unattended-blocked' : classified.category,
+          message: classified.message,
+          retryAfterMs: classified.retryAfterMs
         }
+        if (error.category === 'permanent') {
+          const count = (refused?.count ?? 0) + 1
+          const pauseMs = count < 3 ? 0 : Math.min(24, 2 ** (count - 3)) * 3600_000
+          if (refusedQuestions.size >= MAX_REFUSED_QUESTIONS) refusedQuestions.clear()
+          refusedQuestions.set(questionKey, { count, retryAt: Date.now() + pauseMs, error })
+        }
+        return { actions: [], error }
       }
     }
     if (!matched) return { actions: [] }

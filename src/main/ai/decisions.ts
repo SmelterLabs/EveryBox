@@ -7,6 +7,7 @@ import type {
 } from '../../shared/types'
 import {
   completeFastAI,
+  countBackgroundCloudCall,
   extractJsonBlock,
   fenceUntrusted,
   stripThinkingTags,
@@ -734,6 +735,8 @@ export async function evaluateEmailDecisions(
   }
 
   const resolved = resolveDecisionProvider(decision)
+
+  if (resolved !== 'local-fast' && (input.priority ?? 'background') === 'background') countBackgroundCloudCall()
 
   const runProvider = async (provider: ResolvedDecisionProvider): Promise<EmailDecisionResult> => {
     switch (provider) {

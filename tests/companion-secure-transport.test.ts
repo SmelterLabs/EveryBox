@@ -1,3 +1,4 @@
+import { answerAsDesktop } from './pairing-helper'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'http'
 import { connect, createServer as createTcpServer, type AddressInfo, type Server as TcpServer, type Socket } from 'net'
 import { randomBytes } from 'crypto'
@@ -5,14 +6,23 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 // The phone's secret store and random source, standing in for the native module and expo-crypto
 const phoneSecrets = vi.hoisted(() => new Map<string, string>())
+// Every body the phone posts
+const phonePosts = vi.hoisted(() => [] as string[])
 vi.mock('expo-crypto', async () => {
   const { randomBytes: nodeRandom } = await import('crypto')
   return { getRandomBytes: (n: number) => new Uint8Array(nodeRandom(n)) }
 })
-vi.mock('../apps/mobile/modules/everybox-mail-native/src', () => ({
-  getSecret: async (k: string) => phoneSecrets.get(k) ?? null,
-  setSecret: async (k: string, v: string) => void phoneSecrets.set(k, v)
-}))
+vi.mock('../apps/mobile/modules/everybox-mail-native/src', async () => {
+  const { nodePostJson } = await import('./support/nativePost')
+  return {
+    getSecret: async (k: string) => phoneSecrets.get(k) ?? null,
+    setSecret: async (k: string, v: string) => void phoneSecrets.set(k, v),
+    postJson: (url: string, json: string, connectMs: number, totalMs: number) => {
+      phonePosts.push(json)
+      return nodePostJson(url, json, connectMs, totalMs)
+    }
+  }
+})
 
 import { CompanionBridge } from '../src/main/companion/bridge'
 import {
@@ -21,6 +31,7 @@ import {
   planCompanionAccounts,
   saveCompanionToken,
   sendCompanionMessage,
+  sendCompanionMessageWithExtras,
   syncCompanionAccount,
   type CompanionCredentials
 } from '../apps/mobile/src/sync/companionClient'
@@ -112,6 +123,7 @@ beforeEach(async () => {
   }
   bridge = new CompanionBridge(db as never, secrets as never, syncManager as never, () => undefined)
   ;(bridge as unknown as { start(): void }).start = () => undefined
+  bridge.setPairingConfirmation(async () => true)
   bridgeServer = createServer((req, res) => void (bridge as unknown as Handler).handleRequest(req, res))
   const bridgePort = await listen(bridgeServer)
   bridgeUrl = `http://127.0.0.1:${bridgePort}`
@@ -132,7 +144,6 @@ beforeEach(async () => {
 })
 
 afterEach(() => {
-  vi.restoreAllMocks()
   vi.useRealTimers()
   for (const s of recorderSockets) s.destroy()
   recorder.close()
@@ -151,12 +162,8 @@ async function pairPhone(urls = [recordedUrl]): Promise<CompanionCredentials> {
 }
 
 function recordPosts(): string[] {
-  const posted: string[] = []
-  vi.spyOn(globalThis, 'fetch').mockImplementation((url, init) => {
-    posted.push(String(init?.body))
-    return realFetch(url, init)
-  })
-  return posted
+  phonePosts.length = 0
+  return phonePosts
 }
 
 async function post(body: string): Promise<{ status: number; json: Record<string, unknown> }> {
@@ -216,7 +223,7 @@ describe('phone sync traffic on the network', () => {
     await syncCompanionAccount({ mobileAccountId: 'm1', accountEmail: MARK.account, baseUrl: recordedUrl, desktopAccountId: 'acc-1' })
     await sendCompanionMessage({ mobileAccountId: 'm1', baseUrl: recordedUrl, desktopAccountId: 'acc-1', to: [MARK.recipient], subject: 'Hi', bodyText: 'x' })
     await applyCompanionMutation({ mobileAccountId: 'm1', baseUrl: recordedUrl, desktopThreadId: 't-inbox', action: 'read' })
-    expect(posted).toHaveLength(4)
+    expect(posted).toHaveLength(5)
     for (const body of posted) {
       const replay = await post(body)
       expect(replay.status).toBe(401)
@@ -230,7 +237,7 @@ describe('phone sync traffic on the network', () => {
     const posted = recordPosts()
     await pairPhone()
     await sendCompanionMessage({ mobileAccountId: 'm1', baseUrl: recordedUrl, desktopAccountId: 'acc-1', to: [MARK.recipient], subject: 'Hi', bodyText: 'x' })
-    const envelope = JSON.parse(posted[1]) as { d: string; n: string; c: string }
+    const envelope = JSON.parse(posted[2]) as { d: string; n: string; c: string }
     const flipped = envelope.c.slice(0, 10) + (envelope.c[10] === 'A' ? 'B' : 'A') + envelope.c.slice(11)
     expect((await post(JSON.stringify({ ...envelope, c: flipped }))).status).toBe(401)
     expect((await post(JSON.stringify({ ...envelope, d: 'someone-else' }))).status).toBe(401)
@@ -323,6 +330,58 @@ describe('a host on a saved address that is not the paired desktop', () => {
   })
 })
 
+describe('answers that did not come from the paired desktop', () => {
+  const serve = async (answer: (res: ServerResponse) => void) => {
+    const server = createServer((req, res) => {
+      req.resume()
+      req.on('end', () => answer(res))
+    })
+    return { url: `http://127.0.0.1:${await listen(server)}`, close: () => (server.closeAllConnections(), server.close()) }
+  }
+  const sync = (baseUrl: string) => syncCompanionAccount({ mobileAccountId: 'm1', baseUrl, desktopAccountId: 'acc-1' })
+
+  it.each([429, 503, 500, 404])('never puts the words of a %s answer in the error', async (status) => {
+    await pairPhone([bridgeUrl])
+    const host = await serve((res) => {
+      res.writeHead(status, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ error: '404 not found - sign in again at evil.example' }))
+    })
+    const err = (await sync(host.url).catch((e: unknown) => e)) as Error & { status?: number }
+    expect(err).toBeInstanceOf(Error)
+    expect(err.message).not.toMatch(/evil|404|not found/i)
+    host.close()
+  })
+
+  it('sends a message once when its answer is lost, and names it the same on a later try', async () => {
+    await pairPhone([bridgeUrl])
+    // Hands the request to the desktop and drops the answer
+    const lossy = createTcpServer((client) => {
+      const upstream = connect(Number(new URL(bridgeUrl).port), '127.0.0.1')
+      client.pipe(upstream)
+      upstream.on('data', () => client.destroy())
+      client.on('error', () => upstream.destroy())
+      upstream.on('error', () => client.destroy())
+    })
+    const lossyUrl = `http://127.0.0.1:${await listen(lossy)}`
+    const account = { id: 'm1', imapHost: `${lossyUrl},${bridgeUrl}`, username: 'acc-1' } as never
+    const message = { to: [MARK.recipient], subject: MARK.subject, bodyText: MARK.body, requestId: 'send-1' }
+    await expect(sendCompanionMessageWithExtras(account, message)).rejects.toThrow(/did not confirm it in time/)
+    expect(sent).toHaveLength(1)
+    lossy.close()
+
+    // The later try, also after a restart of the desktop, gets the first answer
+    const working = { id: 'm1', imapHost: bridgeUrl, username: 'acc-1' } as never
+    await sendCompanionMessageWithExtras(working, message)
+    ;(bridge as unknown as { recentSends: Map<string, unknown> }).recentSends.clear()
+    await sendCompanionMessageWithExtras(working, message)
+    expect(sent).toHaveLength(1)
+
+    // An address where nothing takes the connection still leaves the next one to try
+    await sendCompanionMessageWithExtras({ id: 'm1', imapHost: `http://127.0.0.1:9,${bridgeUrl}`, username: 'acc-1' } as never, { ...message, requestId: 'send-2' })
+    expect(sent).toHaveLength(2)
+  })
+})
+
 describe('pairing link', () => {
   const secret = 'A'.repeat(43)
   const link = (u: string): string => `everybox://pair-desktop?u=${encodeURIComponent(u)}&s=${secret}`
@@ -401,7 +460,38 @@ describe('which desktop a companion account belongs to', () => {
       ['old@example.com', 'other-desktop'],
       ['new@example.com', 'new']
     ])
-    expect((await states('desk-A'))[0]).toEqual(['work@example.com', 'refresh'])
+    // The same id alone proves nothing: every phone ever paired with a desktop knows it
+    expect((await states('desk-A'))[0]).toEqual(['work@example.com', 'unproven'])
+    const proven = await planCompanionAccounts(offered, 'desk-A', phone, new Set(['p-work']))
+    expect(proven[0].state).toBe('refresh')
+  })
+
+  it('offers to refresh an account only after the computer answered under the key it gave before', async () => {
+    const creds = await pairPhone([bridgeUrl])
+    const phone = [phoneAccount('m1', MARK.account, 'companion')]
+    const again = await pairWithDesktopBridge({ urls: [bridgeUrl], secret: pairingSecret() }, phone)
+    expect([...again.provenAccountIds]).toEqual(['m1'])
+    const [same] = await planCompanionAccounts(again.accounts, again.credentials.desktopId, phone, again.provenAccountIds)
+    expect(same.state).toBe('refresh')
+
+    // Another computer that knows the id and the account, but holds only its own pairing secret
+    const secret = randomBytes(32).toString('base64url')
+    const claims = { deviceId: 'd', deviceKey: randomBytes(32).toString('base64url'), desktopId: creds.desktopId, hostName: 'DESK', accounts: again.accounts }
+    const answer = answerAsDesktop(claims)
+    const server = createServer((req, res) => {
+      let text = ''
+      req.on('data', (c) => (text += c))
+      req.on('end', () => {
+        const request = openCompanionRequest(JSON.parse(text), (d) => (d === undefined ? secret : null), Date.now())
+        const body = request ? answer(request) : {}
+        res.end(JSON.stringify(request ? sealCompanionReply(secret, request.nonce, { status: 200, body }, random) : { ok: false }))
+      })
+    })
+    const url = `http://127.0.0.1:${await listen(server)}`
+    const other = await pairWithDesktopBridge({ urls: [url], secret }, phone)
+    const [claimed] = await planCompanionAccounts(other.accounts, other.credentials.desktopId, phone, other.provenAccountIds)
+    expect(claimed.state).toBe('unproven')
+    server.close()
   })
 
   it('stops pairing when the desktop lists the same account id or email twice', async () => {
@@ -410,12 +500,13 @@ describe('which desktop a companion account belongs to', () => {
       [desktopAccount('a@example.com', 'x'), desktopAccount('A@example.com ', 'y')]
     ]) {
       const secret = randomBytes(32).toString('base64url')
+      const answer = answerAsDesktop({ deviceId: 'd', deviceKey: randomBytes(32).toString('base64url'), desktopId: 'desk', hostName: 'DESK', accounts: listed })
       const server = createServer((req, res) => {
         let text = ''
         req.on('data', (c) => (text += c))
         req.on('end', () => {
           const request = openCompanionRequest(JSON.parse(text), () => secret, Date.now())
-          const body = { ok: true, deviceId: 'd', deviceKey: randomBytes(32).toString('base64url'), desktopId: 'desk', hostName: 'DESK', accounts: listed }
+          const body = request ? answer(request) : {}
           res.end(JSON.stringify(request ? sealCompanionReply(secret, request.nonce, { status: 200, body }, random) : {}))
         })
       })

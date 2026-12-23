@@ -5,7 +5,7 @@ import { mkdir, open, readdir, rm, stat } from 'fs/promises'
 import { join } from 'path'
 import type { GlassmailDB } from '../db/database'
 import type { SecretStore } from '../security/secrets'
-import type { SyncManager } from '../mail/sync-manager'
+import type { SyncManager, ThreadMutationSnapshot } from '../mail/sync-manager'
 import type { CalendarManager } from '../calendar/calendar-manager'
 import type {
   Account,
@@ -26,18 +26,25 @@ import type {
 import { parseNaturalLanguageSearch } from '../ai/nl-search'
 import { extractMeetingUrl, normalizeEventDescription } from '../calendar/calendar-utils'
 import { resolveInlineCidImagesForThread } from '../mail/inline-cid'
+import { stripHiddenCharacters } from '../../../packages/shared/src/classifier'
 import { getInviteCardActions } from '../../../packages/shared/src/invite-actions'
 import { parseSendEmailPayload } from '../security/ipc-input'
 import { parseAutopilotRule } from '../security/guards'
+import { threadUnsubscribeMessage } from '../db/unsubscribe'
 import {
   COMPANION_CLOCK_SLACK_MS,
   COMPANION_MAX_KNOWN_MESSAGE_HASHES,
   COMPANION_MAX_KNOWN_MESSAGE_IDS,
+  agreePairing,
   buildPairingLink,
   hashCompanionMessageId,
+  newPairingKeys,
   openCompanionRequest,
+  pairingCommitment,
   sealCompanionReply,
-  type CompanionReply
+  sealPairingAnswer,
+  type CompanionReply,
+  type PairingKeys
 } from '../../../packages/shared/src/companion'
 
 export const COMPANION_DEFAULT_PORT = 47832
@@ -60,6 +67,29 @@ export const COMPANION_FILE_MAX_BYTES = 25 * 1024 * 1024
 const UPLOADS_PER_MESSAGE_MAX = 10
 // A file a phone started sending but never used is removed after this long
 const UPLOAD_STALE_MS = 2 * 86_400_000
+// Files phones may leave waiting here at once, together
+const UPLOADS_WAITING_MAX = 100
+const UPLOADS_WAITING_MAX_BYTES = 500 * 1024 * 1024
+// How long a request may take to arrive in full
+const REQUEST_ARRIVAL_MS = 60_000
+// Sizes are counted as they travel: one byte per ASCII character, six for any other. A reply is
+// sealed in one step on the main thread, so what goes into it is bounded.
+const REPLY_MAIL_MAX = 12 * 1024 * 1024
+const REPLY_CALENDAR_MAX = 4 * 1024 * 1024
+const REPLY_IMAGES_MAX = 32 * 1024 * 1024
+const REPLY_BODY_MAX = 1024 * 1024
+const REPLY_MESSAGE_MAX = 3 * 1024 * 1024
+const BODY_CUT_NOTICE = '\n\n[This message is too long to show in full here. Open it on your computer.]'
+const EVENT_CUT_NOTICE = '[The notes of this event are left out here. Open it on your computer.]'
+// Stands for a picture stored inside a message: the phone asks for the pictures of a message that names one
+const PICTURE_ON_REQUEST = 'cid:picture-on-request'
+// How much HTML one reply may read to take the pictures out of it
+const REPLY_HTML_READ_MAX = 100 * 1024 * 1024
+// Replies in a row that may leave some mail for the next one while the phone takes in nothing new, before
+// it is told it has it all
+const MAX_PARTIAL_SYNCS = 12
+const SCHEDULED_WAITING_MAX = 50
+const SCHEDULED_TEXT_MAX = 100_000
 const SEARCH_RESULT_LIMIT = 60
 const SNIPPET_TITLE_MAX = 120
 const SNIPPET_SHORTCUT_MAX = 40
@@ -101,6 +131,33 @@ const FOLDER_NAME_MAX_LENGTH = 120
 // phone gets an answer after this long, and a repeat of the same request joins the running move.
 const CROSS_ACCOUNT_MOVE_REPLY_MS = 8_000
 const CROSS_ACCOUNT_MOVE_REMEMBER_MS = 60_000
+const SEND_REMEMBER_MS = 60_000
+// Sends that went out, by the id the phone gave them: a phone that never got the answer asks again, perhaps
+// days later or after a restart, and gets the first answer instead of sending the mail twice
+const COMPANION_SENT_KV = 'companion_sent_requests'
+const SENT_REQUESTS_KEPT = 500
+
+/** How much of a reply a text takes up once sealed. */
+function wireSize(text: string): number {
+  let size = text.length
+  for (let i = 0; i < text.length; i++) if (text.charCodeAt(i) > 0x7e) size += 5
+  return size
+}
+
+/** The start of a text that is too long for a phone, with a note to read the rest on the computer. */
+function cutBody(text: string): string {
+  let size = 0
+  let end = 0
+  while (end < text.length && size < REPLY_BODY_MAX) size += text.charCodeAt(end++) > 0x7e ? 6 : 1
+  return text.slice(0, end) + BODY_CUT_NOTICE
+}
+
+/** The paired phone that asked; `onAnswered` runs once it has been sent the answer, never when it hung up. */
+interface CompanionCaller {
+  deviceId: string
+  onAnswered: (then: () => void) => void
+}
+const NO_CALLER: CompanionCaller = { deviceId: '', onAnswered: () => undefined }
 
 type CrossAccountMoveResult = { ok: boolean; movedThreads: number; movedMessages: number; error?: string }
 
@@ -304,20 +361,7 @@ interface PendingCompanionMutation {
   action: 'read' | 'unread' | 'star' | 'unstar' | 'move' | 'delete'
   targetRole?: Folder['role']
   targetFolderName?: string
-  snapshots?: Array<{
-    threadId: string
-    accountId: string
-    folderRole: Folder['role']
-    folderName?: string
-    messageRemoteIds: string[]
-    messageFolders: Array<{
-      id: string
-      remoteId: string
-      messageIdHeader?: string
-      folderRole: Folder['role']
-      folderName?: string
-    }>
-  }>
+  snapshots?: ThreadMutationSnapshot[]
   createdAt: number
 }
 
@@ -464,6 +508,14 @@ export interface CompanionFileAccess {
   uploadDir: string
 }
 
+/** Where a conversation is filed. */
+interface FiledThread {
+  accountId: string
+  folderRole?: string
+  folderName?: string
+  labels?: string[]
+}
+
 /** What the desktop app lends the bridge so a phone can use its private AI and its rules. */
 export interface CompanionAssistantAccess {
   /** Asks the Inbox Assistant, limited to the accounts given. */
@@ -471,7 +523,9 @@ export interface CompanionAssistantAccess {
     question: string,
     accountIds: string[],
     about: { subject: string; text: string } | undefined,
-    history: AssistantHistoryTurn[] | undefined
+    history: AssistantHistoryTurn[] | undefined,
+    /** Every account shared with phones, and which of their conversations are not */
+    phone: { accountIds: string[]; isWithheld: (thread: FiledThread) => boolean }
   ): Promise<AssistantResponse>
   /** Turns a plain-language instruction into a rule a person can review before saving. */
   compileRule(prompt: string): Promise<{ rule: unknown; usedAI: boolean }>
@@ -552,6 +606,23 @@ export function applySearchFilters(parsed: ParsedSearchQuery, raw: unknown): Par
   return next
 }
 
+// How long the person has to compare the codes; the phone waits a little longer (PAIRING_WAIT_MS there)
+const PAIRING_ANSWER_MS = 2 * 60_000
+
+/** Resolves to true only when the person says the phone shows the same code. `signal` takes the question back. */
+export type ConfirmPairing = (opts: { deviceName: string; code: string; signal: AbortSignal }) => Promise<boolean>
+
+interface PendingPairing {
+  secret: string
+  keys: PairingKeys
+  commitment: string
+  phoneId: string
+  deviceName: string
+  revealBy: number
+  asked: boolean
+  ended: AbortController
+}
+
 export class CompanionBridge {
   private server: Server | null = null
   private port = COMPANION_DEFAULT_PORT
@@ -563,6 +634,9 @@ export class CompanionBridge {
   // Shown only inside the pairing QR code / link; never sent over the network
   private pairingSecret: string | null = null
   private pairingExpiresAt: number | null = null
+  // The phone that used the pairing secret, until the person has answered on this computer
+  private pendingPairing: PendingPairing | null = null
+  private confirmPairing: ConfirmPairing | null = null
   // Nonces of requests already answered, with their arrival time, persisted across restarts in kv_settings
   // so a recording cannot be replayed even within COMPANION_CLOCK_SLACK_MS of a restart.
   private seenNonces = new Map<string, number>()
@@ -573,6 +647,9 @@ export class CompanionBridge {
   private lastSeenDirty = false
   private inFlightMutationIds = new Set<string>()
   private crossAccountMoves = new Map<string, Promise<CrossAccountMoveResult>>()
+  private recentSends = new Map<string, Promise<CompanionReply>>()
+  private partialSyncs = new Map<string, { token: string; held: number; count: number }>()
+  private uploadQueue: Promise<unknown> = Promise.resolve()
   private fileAccess: CompanionFileAccess | null = null
   private assistantAccess: CompanionAssistantAccess | null = null
 
@@ -587,6 +664,18 @@ export class CompanionBridge {
     this.loadDeviceLastSeen()
   }
 
+  /** Asks the person at this computer whether to pair a phone. Without it no phone can pair. */
+  setPairingConfirmation(confirm: ConfirmPairing): void {
+    this.confirmPairing = confirm
+  }
+
+  private endPairing(): void {
+    this.pairingSecret = null
+    this.pairingExpiresAt = null
+    this.pendingPairing?.ended.abort()
+    this.pendingPairing = null
+  }
+
   /** Lets paired phones read received attachments and send files of their own. */
   setFileAccess(access: CompanionFileAccess): void {
     this.fileAccess = access
@@ -599,7 +688,11 @@ export class CompanionBridge {
   /** Reminders a phone may see: ones about a shared account, and ones about no account at all. */
   private sharedReminders(): Reminder[] {
     const shared = new Set(this.sharedAccountIds())
-    return this.db.listReminders().filter((r) => !r.accountId || shared.has(r.accountId))
+    return this.db.listReminders().filter((r) => {
+      if (r.accountId && !shared.has(r.accountId)) return false
+      const thread = r.threadId ? this.db.getThreadMetadata(r.threadId) : null
+      return !thread || !this.isWithheld(thread)
+    })
   }
 
   /** Saved workspaces as a phone sees them: only shared accounts, and none that would be empty of them. */
@@ -614,9 +707,7 @@ export class CompanionBridge {
 
   /** Archives every Inbox conversation from one mailing-list sender; returns how many moved. */
   private async archiveSubscription(accountId: string, senderEmail: string): Promise<number | null> {
-    const group = this.db
-      .listSubscriptions([accountId])
-      .find((g) => g.accountId === accountId && g.senderEmail === senderEmail)
+    const group = this.sharedSubscriptions([accountId]).find((g) => g.senderEmail === senderEmail)
     if (!group) return null
     let archived = 0
     for (const threadId of group.threadIds) {
@@ -626,6 +717,11 @@ export class CompanionBridge {
       if (reply.status === 200) archived++
     }
     return archived
+  }
+
+  private sharedSubscriptions(accountIds: string[]): ReturnType<GlassmailDB['listSubscriptions']> {
+    const hidden = this.hiddenFolderKeys(accountIds)
+    return this.db.listSubscriptions(accountIds, (t) => this.isWithheld(t, hidden))
   }
 
   private uploadPath(uploadId: string): string | null {
@@ -649,6 +745,34 @@ export class CompanionBridge {
       const info = await stat(filePath).catch(() => null)
       if (info && Date.now() - info.mtimeMs > UPLOAD_STALE_MS) await rm(filePath, { force: true }).catch(() => {})
     }
+  }
+
+  private async storeUploadPiece(filePath: string, offset: number, chunk: Buffer): Promise<CompanionReply> {
+    const dir = this.fileAccess!.uploadDir
+    await mkdir(dir, { recursive: true })
+    if (offset === 0) await this.sweepStaleUploads()
+    const current = offset === 0 ? 0 : await stat(filePath).then((i) => i.size, () => -1)
+    // Pieces arrive in order; a piece that does not continue the file means the phone must start over
+    if (current !== offset) {
+      return { status: 409, body: { ok: false, error: 'Upload out of order', received: Math.max(0, current) } }
+    }
+    // nosemgrep: javascript.lang.security.audit.path-traversal.path-join-resolve-traversal.path-join-resolve-traversal -- names read from the app's own upload folder
+    const others = (await readdir(dir)).map((name) => join(dir, name)).filter((p) => p !== filePath)
+    const sizes = await Promise.all(others.map((p) => stat(p).then((i) => i.size, () => 0)))
+    if (
+      others.length >= UPLOADS_WAITING_MAX ||
+      sizes.reduce((a, b) => a + b, offset + chunk.length) > UPLOADS_WAITING_MAX_BYTES
+    ) {
+      const error = 'Too many files are waiting on your computer. Send or cancel some messages first.'
+      return { status: 413, body: { ok: false, error } }
+    }
+    const handle = await open(filePath, offset === 0 ? 'w' : 'a')
+    try {
+      await handle.write(chunk)
+    } finally {
+      await handle.close()
+    }
+    return { status: 200, body: { ok: true, received: offset + chunk.length } }
   }
 
   /** The uploaded files a message names, as attachments the mail sender can read. */
@@ -846,6 +970,7 @@ export class CompanionBridge {
     } else if (!this.server?.listening) {
       this.start()
     }
+    this.endPairing()
     // 256 random bits per attempt, single use, valid five minutes
     this.pairingSecret = randomBytes(32).toString('base64url')
     this.pairingExpiresAt = Date.now() + 5 * 60_000
@@ -886,8 +1011,7 @@ export class CompanionBridge {
     this.lastSeenByDeviceId.clear()
     this.lastSeenPersistedAt.clear()
     this.persistDeviceLastSeenNow()
-    this.pairingSecret = null
-    this.pairingExpiresAt = null
+    this.endPairing()
     return this.getStatus()
   }
 
@@ -905,6 +1029,8 @@ export class CompanionBridge {
     const srv = createServer((req, res) => {
       void this.handleRequest(req, res)
     })
+    srv.requestTimeout = REQUEST_ARRIVAL_MS
+    srv.headersTimeout = 15_000
     srv.on('error', (err: NodeJS.ErrnoException) => {
       console.error('[CompanionBridge] Server error:', err.message)
       if (this.server === srv) {
@@ -931,6 +1057,7 @@ export class CompanionBridge {
       this.clearListenRetry()
       console.log(`[CompanionBridge] Listening on port ${this.port}`)
       void this.flushMutationOutbox()
+      void this.sweepStaleUploads()
     })
     this.server = srv
   }
@@ -978,12 +1105,15 @@ export class CompanionBridge {
     this.bindError = null
     this.bindErrorCode = null
     this.bindRetrying = false
+    this.endPairing()
     if (this.server) {
       try {
         this.server.close()
       } catch {
         // ignore
       }
+      // close() alone leaves a connection that is in the middle of a request working
+      this.server.closeAllConnections()
       this.server = null
     }
   }
@@ -1070,6 +1200,39 @@ export class CompanionBridge {
     return Boolean(account && !account.isDemo && account.isEnabled)
   }
 
+  /** The person's own folders that are hidden on the desktop, by account and name. */
+  private hiddenFolderKeys(accountIds: string[]): Set<string> {
+    if (typeof this.db.listFolders !== 'function') return new Set()
+    return new Set(
+      this.db
+        .listFolders(accountIds)
+        .filter((f) => f.isHidden && f.role === 'custom')
+        .flatMap((f) => [f.name, f.path].map((name) => `${f.accountId}\n${name.toLowerCase()}`))
+    )
+  }
+
+  /**
+   * Whether a conversation is filed in a folder (or, on Gmail, under a label) hidden on the desktop.
+   * Such mail stays on the desktop, whatever a phone asks for. The Inbox is never hidden: what has
+   * just arrived reaches the phone whatever label it carries.
+   */
+  private isWithheld(thread: FiledThread, hidden = this.hiddenFolderKeys([thread.accountId])): boolean {
+    if (hidden.size === 0 || thread.folderRole === 'inbox') return false
+    return [thread.folderName, ...(thread.labels || [])].some(
+      (name) => Boolean(name) && hidden.has(`${thread.accountId}\n${name!.toLowerCase()}`)
+    )
+  }
+
+  /** Whether one message of a conversation the phone may see is itself filed in a hidden folder. */
+  private isWithheldMessage(accountId: string, m: { folderRole?: string; folderName?: string }, hidden?: Set<string>): boolean {
+    return m.folderRole === 'custom' && this.isWithheld({ accountId, folderRole: m.folderRole, folderName: m.folderName }, hidden)
+  }
+
+  /** Whether a paired phone may read and change this conversation. */
+  private isSharedThread<T extends FiledThread>(thread: T | null | undefined): thread is T {
+    return Boolean(thread && this.isSharedAccount(thread.accountId) && !this.isWithheld(thread))
+  }
+
   private async handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
     // The phone app is not a web page: it sends no Origin header and names this computer
     // directly. Anything else is a browser being used to reach this port.
@@ -1082,13 +1245,28 @@ export class CompanionBridge {
       return
     }
 
-    const now = Date.now()
     const source = req.socket.remoteAddress || ''
-    const failed = this.failures.get(source)
-    if (failed && now - failed.since < 60_000 && failed.count >= MAX_FAILED_PER_MINUTE) {
+    const tooManyFailures = (): boolean => {
+      const f = this.failures.get(source)
+      return Boolean(f && Date.now() - f.since < 60_000 && f.count >= MAX_FAILED_PER_MINUTE)
+    }
+    if (tooManyFailures()) {
       sendJson(res, 429, { ok: false, error: 'Too many attempts. Try again in a minute.' })
       return
     }
+    // The sender decides how long this takes, so the clock, the paired phones, the pairing secret and
+    // the on/off switch are all read after it, and nothing waits between reading them and using them.
+    const raw = await readJsonBody(req).catch(() => null)
+    if (!this.isEnabled()) {
+      req.destroy()
+      return
+    }
+    if (tooManyFailures()) {
+      sendJson(res, 429, { ok: false, error: 'Too many attempts. Try again in a minute.' })
+      return
+    }
+    const now = Date.now()
+    const failed = this.failures.get(source)
     for (const [nonce, seenAt] of this.seenNonces) {
       if (now - seenAt > 2 * COMPANION_CLOCK_SLACK_MS) this.seenNonces.delete(nonce)
     }
@@ -1096,13 +1274,21 @@ export class CompanionBridge {
     // Every request is sealed: a pairing request under the secret shown in the QR code, every
     // other request under the key of the device id it names in the clear.
     const devices = this.loadDevices()
-    const pairingSecret = this.pairingSecret && this.pairingExpiresAt && this.pairingExpiresAt >= now ? this.pairingSecret : null
+    const pending = this.pendingPairing
+    const pairingSecret =
+      this.pairingSecret && this.pairingExpiresAt && this.pairingExpiresAt >= now
+        ? this.pairingSecret
+        : pending && !pending.asked && pending.revealBy >= now
+          ? pending.secret
+          : null
     const request = openCompanionRequest(
-      await readJsonBody(req).catch(() => null),
+      raw,
       (deviceId) => (deviceId === undefined ? pairingSecret : devices.find((d) => d.id === deviceId)?.key),
       now
     )
-    if (!request || this.seenNonces.has(request.nonce)) {
+    // A pairing secret opens one request: the first, or the second for the phone that sent it
+    const outOfTurn = request && request.deviceId === undefined && (request.path === '/pair/confirm') !== (request.secret === pending?.secret)
+    if (!request || outOfTurn || this.seenNonces.has(request.nonce)) {
       // One answer whether or not a pairing is active; a failure never cancels the pairing secret
       this.failures.set(source, failed && now - failed.since < 60_000 ? { count: failed.count + 1, since: failed.since } : { count: 1, since: now })
       sendJson(res, 401, { ok: false, error: 'This phone is not paired with this computer. Pair it again from Settings › Phone Sync.' })
@@ -1115,23 +1301,71 @@ export class CompanionBridge {
     }
 
     const reply = await (request.deviceId === undefined
-      ? Promise.resolve(this.pair(request.path, request.body, devices, now))
-      : this.route(request.path, request.body)
+      ? this.pair(request.path, request.body, request.secret, now, res)
+      : this.route(request.path, request.body, {
+          deviceId: request.deviceId,
+          onAnswered: (then) => void res.once('finish', then)
+        })
     ).catch((err: unknown) => ({
       status: 500,
       body: { ok: false, error: err instanceof Error ? err.message : String(err) }
     }))
-    sendJson(res, 200, sealCompanionReply(request.secret, request.nonce, reply, (n) => randomBytes(n)))
+    if (res.destroyed) return
+    const seal = (r: CompanionReply) => sealCompanionReply(request.secret, request.nonce, r, (n) => randomBytes(n))
+    let sealed
+    try {
+      sealed = seal(reply)
+    } catch {
+      sealed = seal({ status: 500, body: { ok: false, error: 'This is too large to send to the phone. Open it on your computer.' } })
+    }
+    sendJson(res, 200, sealed)
   }
 
-  private pair(path: string, body: Record<string, unknown>, devices: CompanionDevice[], now: number): CompanionReply {
-    if (path !== '/pair') return { status: 404, body: { ok: false, error: 'Not found' } }
-    // Single use
-    this.pairingSecret = null
-    this.pairingExpiresAt = null
-    const phoneId = typeof body.phoneId === 'string' ? body.phoneId.slice(0, 64) : ''
-    const rawDeviceName = typeof body.deviceName === 'string' ? body.deviceName.replace(/[\r\n\t]+/g, ' ').trim().slice(0, 80) : ''
-    const deviceName = rawDeviceName || 'Mobile Device'
+  private async pair(path: string, body: Record<string, unknown>, secret: string, now: number, res: ServerResponse): Promise<CompanionReply> {
+    if (path === '/pair/confirm') return this.finishPairing(body, res)
+    // Phone apps that show no code ask here. Newer ones begin at /pair/start, which an older desktop refuses
+    // before it uses up the link or replaces the key this phone has
+    if (path === '/pair') {
+      return { status: 426, body: { ok: false, error: 'Update EveryBox on this phone, then pair it again.' } }
+    }
+    if (path !== '/pair/start' || typeof body.commitment !== 'string') return { status: 404, body: { ok: false, error: 'Not found' } }
+    // Single use, and one desktop key for each pairing link
+    this.endPairing()
+    const keys = newPairingKeys((n) => randomBytes(n))
+    const name = typeof body.deviceName === 'string' ? stripHiddenCharacters(body.deviceName.slice(0, 200)).replace(/\s+/g, ' ').trim() : ''
+    this.pendingPairing = {
+      secret,
+      keys,
+      commitment: body.commitment,
+      phoneId: typeof body.phoneId === 'string' ? body.phoneId.slice(0, 64) : '',
+      deviceName: name.slice(0, 80) || 'Mobile Device',
+      revealBy: now + 60_000,
+      asked: false,
+      ended: new AbortController()
+    }
+    return { status: 200, body: { ok: true, desktopKey: keys.publicKey } }
+  }
+
+  private async finishPairing(body: Record<string, unknown>, res: ServerResponse): Promise<CompanionReply> {
+    const pending = this.pendingPairing!
+    pending.asked = true
+    const { phoneId, deviceName, keys, ended } = pending
+    const phoneKey = typeof body.phoneKey === 'string' ? body.phoneKey : ''
+    const agreed = pairingCommitment(phoneKey) === pending.commitment ? agreePairing(keys.secretKey, phoneKey, keys.publicKey, 'desktop') : null
+    // A phone that hangs up, a newer QR code and turning Phone Sync off all take the question away
+    const hungUp = (): void => ended.abort()
+    res.once('close', hungUp)
+    const timer = setTimeout(hungUp, PAIRING_ANSWER_MS)
+    const yes = Boolean(agreed) && (await this.confirmPairing?.({ deviceName, code: agreed!.code, signal: ended.signal }).catch(() => false))
+    clearTimeout(timer)
+    res.off('close', hungUp)
+    const stillWanted = this.pendingPairing === pending && !ended.signal.aborted && this.isEnabled()
+    if (this.pendingPairing === pending) this.pendingPairing = null
+    if (!agreed || !yes || !stillWanted) {
+      return { status: 403, body: { ok: false, error: 'This phone was not paired. To try again, make a new QR code in EveryBox Desktop.' } }
+    }
+    const now = Date.now()
+    const devices = this.loadDevices()
     const device: CompanionDevice = {
       id: randomBytes(16).toString('base64url'),
       key: randomBytes(32).toString('base64url'),
@@ -1157,17 +1391,8 @@ export class CompanionBridge {
         icon: acc.icon,
         calendarEnabled: acc.calendarEnabled !== false
       }))
-    return {
-      status: 200,
-      body: {
-        ok: true,
-        deviceId: device.id,
-        deviceKey: device.key,
-        desktopId: this.desktopId(),
-        hostName: hostname(),
-        accounts
-      }
-    }
+    const answer = { deviceId: device.id, deviceKey: device.key, desktopId: this.desktopId(), hostName: hostname(), accounts }
+    return { status: 200, body: { ok: true, answer: sealPairingAnswer(agreed.key, answer, (n) => randomBytes(n)) } }
   }
 
   /**
@@ -1180,8 +1405,10 @@ export class CompanionBridge {
     const threadId = typeof body.threadId === 'string' ? body.threadId.trim() : ''
     const messageId = typeof body.messageId === 'string' ? body.messageId.trim() : ''
     if (!threadId || !messageId) return null
-    const message = this.db.getThreadDetail(threadId)?.messages.find((m) => m.id === messageId)
-    if (!message?.calendarInvite || !this.isSharedAccount(message.accountId)) return null
+    const thread = this.db.getThreadDetail(threadId)
+    if (!this.isSharedThread(thread)) return null
+    const message = thread.messages.find((m) => m.id === messageId)
+    if (!message?.calendarInvite || this.isWithheldMessage(message.accountId, message)) return null
     return { threadId, messageId, accountId: message.accountId, invite: message.calendarInvite }
   }
 
@@ -1201,11 +1428,11 @@ export class CompanionBridge {
       .map(folderPayload)
   }
 
-  /** A folder the person made, in an account this phone was shown; system folders are never returned. */
+  /** A folder the person made and shows, in an account this phone was shown; system folders are never returned. */
   private sharedCustomFolder(folderId: unknown): Folder | null {
     if (typeof folderId !== 'string' || !folderId.trim()) return null
     const folder = this.db.getFolderById(folderId.trim())
-    if (!folder || folder.role !== 'custom' || !this.isSharedAccount(folder.accountId)) return null
+    if (!folder || folder.role !== 'custom' || folder.isHidden || !this.isSharedAccount(folder.accountId)) return null
     return folder
   }
 
@@ -1296,13 +1523,21 @@ export class CompanionBridge {
   /**
    * Full payloads for a list of threads, bodies left out for messages the phone already holds.
    * Reads metadata first and yields between batches so a large reply never freezes the main thread.
+   * One reply carries a bounded amount: the newest messages go in first, the ones that do not fit are
+   * left out and `complete` is false, so the phone's next request gets them.
    */
   private async hydrateThreads(
     threads: ThreadSummary[],
     knownIds: Set<string>,
     knownHashes: Set<string>
-  ): Promise<HydratedCompanionThread[]> {
+  ): Promise<{ threads: HydratedCompanionThread[]; complete: boolean; held: number }> {
     const hydratedThreads: HydratedCompanionThread[] = []
+    let room = REPLY_MAIL_MAX
+    let htmlRead = 0
+    let complete = true
+    // How many of these messages the phone already holds
+    let held = 0
+    const hidden = this.hiddenFolderKeys([...new Set(threads.map((t) => t.accountId))])
     const useMetadataLookup = typeof this.db.getThreadMetadata === 'function'
     const useBatchBodyLookup = typeof this.db.getMessageBodies === 'function'
     for (let batchStart = 0; batchStart < threads.length; batchStart += SYNC_HYDRATE_BATCH_SIZE) {
@@ -1318,25 +1553,14 @@ export class CompanionBridge {
           : this.db.getThreadDetail(t.id)
       }))
 
-      const neededBodyIds: string[] = []
       const omittedByMsgId = new Map<string, boolean>()
       for (const { detail } of batchDetails) {
         for (const m of detail?.messages || []) {
-          const msgHeaderId = m.messageIdHeader || m.id
-          const bodyOmitted =
-            (knownIds.size > 0 && (knownIds.has(m.id) || knownIds.has(msgHeaderId))) ||
-            (knownHashes.size > 0 &&
-              (knownHashes.has(hashCompanionMessageId(m.id)) ||
-                knownHashes.has(hashCompanionMessageId(msgHeaderId))))
-          omittedByMsgId.set(m.id, bodyOmitted)
-          if (!bodyOmitted && useMetadataLookup && useBatchBodyLookup) {
-            neededBodyIds.push(m.id)
-          }
+          // Only the desktop's own id says which message the phone holds: a sender can reuse a Message-ID
+          omittedByMsgId.set(m.id, knownIds.has(m.id) || (knownHashes.size > 0 && knownHashes.has(hashCompanionMessageId(m.id))))
         }
       }
 
-      const bodiesById =
-        neededBodyIds.length > 0 && useBatchBodyLookup ? this.db.getMessageBodies(neededBodyIds) : null
       // The metadata lookup leaves invites out; they are read for this batch in one query
       const invitesById =
         useMetadataLookup && typeof this.db.getMessageCalendarInvites === 'function'
@@ -1344,15 +1568,95 @@ export class CompanionBridge {
           : null
 
       for (const { thread: t, detail } of batchDetails) {
-        const detailMessages = detail?.messages || []
-        const threadUnsubUrl = t.unsubscribeUrl || detailMessages.find((m) => m.unsubscribeUrl)?.unsubscribeUrl
-        const threadUnsubMailto = detailMessages.find((m) => m.unsubscribeMailto)?.unsubscribeMailto
+        const detailMessages = (detail?.messages || []).filter((m) => !this.isWithheldMessage(t.accountId, m, hidden))
+        const unsubscribe = threadUnsubscribeMessage(detailMessages)
         const threadAccount = this.db.getAccount(t.accountId)
         const implicitEvent =
           typeof this.db.getThreadAiMeta === 'function' ? this.db.getThreadAiMeta(t.id)?.implicitEvent : null
+        const payloads: HydratedCompanionThread['messages'] = []
+        for (const m of [...detailMessages].reverse()) {
+          const invite = invitesById ? invitesById.get(m.id) : m.calendarInvite
+          const bodyOmitted = omittedByMsgId.get(m.id) ?? false
+          if (bodyOmitted) held++
+          const body =
+            bodyOmitted || room <= 0
+              ? { bodyText: '', bodyHtml: '' }
+              : (useMetadataLookup && useBatchBodyLookup
+                  ? this.db.getMessageBodies([m.id], REPLY_BODY_MAX + 1).get(m.id)
+                  : undefined) || { bodyText: m.bodyText || '', bodyHtml: m.bodyHtml || '' }
+          // Pictures stored inside a message can make it many times longer than all of its text and layout
+          if (wireSize(body.bodyHtml) > REPLY_BODY_MAX) {
+            const cutShort = useMetadataLookup && useBatchBodyLookup && body.bodyHtml.length > REPLY_BODY_MAX
+            const html = (cutShort && this.db.getMessageBodies([m.id]).get(m.id)?.bodyHtml) || body.bodyHtml
+            htmlRead += html.length
+            body.bodyHtml = html.replace(/data:image\/[^"'\s)<>]*/gi, PICTURE_ON_REQUEST)
+            await yieldToEventLoop()
+          }
+          // Half a page of HTML is not a page, so a message that is too long is sent as the start of its text
+          const tooLong = wireSize(body.bodyText) > REPLY_BODY_MAX || wireSize(body.bodyHtml) > REPLY_BODY_MAX
+          const payload = {
+            id: m.id,
+            remoteId: m.remoteId,
+            messageId: m.messageIdHeader || undefined,
+            messageIdHeader: m.messageIdHeader || m.id,
+            fromName: m.from?.name || m.from?.email || 'Unknown',
+            fromEmail: m.from?.email || '',
+            to: normalizeAddrList(m.to),
+            cc: normalizeAddrList(m.cc),
+            bcc: normalizeAddrList(m.bcc),
+            subject: m.subject,
+            snippet: m.snippet,
+            bodyText: tooLong ? cutBody(body.bodyText || m.snippet || '') : body.bodyText,
+            bodyHtml: tooLong ? '' : body.bodyHtml,
+            bodyOmitted,
+            sentAt: m.date,
+            // Where this one message is filed: a conversation holds mail from several folders
+            folderRole: m.folderRole || t.folderRole,
+            folderName: m.folderName || undefined,
+            labels: Array.isArray(m.labels) ? m.labels : [],
+            isRead: m.isRead,
+            isStarred: m.isStarred,
+            isSelf: m.isSent,
+            senderVerified: m.senderVerified === true,
+            listUnsubscribe: formatListUnsubscribe(m.unsubscribeUrl, m.unsubscribeMailto),
+            ...(invite ? { calendarInvite: invitePayload(invite, threadAccount) } : {}),
+            attachments: (m.attachments || [])
+              .filter((a) => !a.isInline)
+              .map((a) => ({
+                id: a.id,
+                filename: a.filename,
+                mimeType: a.mimeType || 'application/octet-stream',
+                contentType: a.mimeType || 'application/octet-stream',
+                size: a.size || 0
+              }))
+          }
+          let size = wireSize(JSON.stringify(payload))
+          // With its text already bounded, only absurd lists or a huge subject make one message this large
+          if (size > REPLY_MESSAGE_MAX) {
+            const cut = <T>(list: T[] | undefined): T[] => (list || []).slice(0, 100)
+            Object.assign(payload, {
+              to: cut(payload.to),
+              cc: cut(payload.cc),
+              bcc: cut(payload.bcc),
+              labels: cut(payload.labels),
+              attachments: cut(payload.attachments),
+              subject: payload.subject.slice(0, 1000),
+              snippet: payload.snippet.slice(0, 1000)
+            })
+            size = wireSize(JSON.stringify(payload))
+          }
+          if (size > room) {
+            room = 0
+            if (!bodyOmitted) complete = false
+            continue
+          }
+          room = htmlRead > REPLY_HTML_READ_MAX ? 0 : room - size
+          payloads.unshift(payload)
+        }
+        if (payloads.length === 0 && detailMessages.length > 0) continue
         hydratedThreads.push({
           id: t.id,
-          subject: t.subject,
+          subject: t.subject.slice(0, 1000),
           snippet: t.snippet,
           latestFrom: t.latestFrom,
           lastMessageAt: t.lastMessageAt,
@@ -1368,57 +1672,33 @@ export class CompanionBridge {
           signInCode: t.signInCode,
           scamWarning: t.scamWarning,
           trackersBlocked: t.trackersBlocked ?? 0,
-          listUnsubscribe: formatListUnsubscribe(threadUnsubUrl, threadUnsubMailto),
+          listUnsubscribe: formatListUnsubscribe(unsubscribe?.unsubscribeUrl, unsubscribe?.unsubscribeMailto),
           ...(implicitEvent ? { implicitEvent: implicitEventPayload(implicitEvent) } : {}),
-          messages: detailMessages.map((m) => {
-            const msgHeaderId = m.messageIdHeader || m.id
-            const invite = invitesById ? invitesById.get(m.id) : m.calendarInvite
-            const bodyOmitted = omittedByMsgId.get(m.id) ?? false
-            const fetchedBody = !bodyOmitted && bodiesById ? bodiesById.get(m.id) : undefined
-            return {
-              id: m.id,
-              remoteId: m.remoteId,
-              messageId: m.messageIdHeader || undefined,
-              messageIdHeader: msgHeaderId,
-              fromName: m.from?.name || m.from?.email || 'Unknown',
-              fromEmail: m.from?.email || '',
-              to: normalizeAddrList(m.to),
-              cc: normalizeAddrList(m.cc),
-              bcc: normalizeAddrList(m.bcc),
-              subject: m.subject,
-              snippet: m.snippet,
-              bodyText: bodyOmitted ? '' : fetchedBody ? fetchedBody.bodyText : m.bodyText || '',
-              bodyHtml: bodyOmitted ? '' : fetchedBody ? fetchedBody.bodyHtml : m.bodyHtml || '',
-              bodyOmitted,
-              sentAt: m.date,
-              // Where this one message is filed: a conversation holds mail from several folders
-              folderRole: m.folderRole || t.folderRole,
-              folderName: m.folderName || undefined,
-              labels: Array.isArray(m.labels) ? m.labels : [],
-              isRead: m.isRead,
-              isStarred: m.isStarred,
-              isSelf: m.isSent,
-              listUnsubscribe: formatListUnsubscribe(m.unsubscribeUrl, m.unsubscribeMailto),
-              ...(invite ? { calendarInvite: invitePayload(invite, threadAccount) } : {}),
-              attachments: (m.attachments || [])
-                .filter((a) => !a.isInline)
-                .map((a) => ({
-                  id: a.id,
-                  filename: a.filename,
-                  mimeType: a.mimeType || 'application/octet-stream',
-                  contentType: a.mimeType || 'application/octet-stream',
-                  size: a.size || 0
-                }))
-            }
-          })
+          messages: payloads
         })
       }
     }
-    return hydratedThreads
+    return { threads: hydratedThreads, complete, held }
+  }
+
+  /**
+   * True once a phone may be told it has this state of an account's mail: when the reply carries all
+   * of it, or after many replies in a row from which it kept nothing, so it never fetches the same mail
+   * for ever.
+   */
+  private syncIsSettled(syncKey: string, token: string, mail: { complete: boolean; held: number }): boolean {
+    const before = this.partialSyncs.get(syncKey)
+    const count = before?.token === token && mail.held <= before.held ? before.count + 1 : 1
+    if (mail.complete || count >= MAX_PARTIAL_SYNCS) {
+      this.partialSyncs.delete(syncKey)
+      return true
+    }
+    this.partialSyncs.set(syncKey, { token, held: mail.held, count })
+    return false
   }
 
   // What an authenticated, paired phone may do
-  private async route(path: string, body: Record<string, unknown>): Promise<CompanionReply> {
+  private async route(path: string, body: Record<string, unknown>, phone = NO_CALLER): Promise<CompanionReply> {
     if (path === '/accounts') {
       const accounts = this.db
         .listAccounts()
@@ -1448,6 +1728,7 @@ export class CompanionBridge {
         return { status: 400, body: { ok: false, error: 'Unknown account' } }
       }
 
+      const hidden = this.hiddenFolderKeys([accountId])
       const inboxAll = this.db.listThreads({
         accountIds: [accountId],
         mailbox: 'inbox',
@@ -1467,7 +1748,7 @@ export class CompanionBridge {
             limit: SYNC_EXTRA_FOLDER_LIMIT
           })
           for (const t of folderThreads) {
-            if (seenThreadIds.has(t.id)) continue
+            if (seenThreadIds.has(t.id) || this.isWithheld(t, hidden)) continue
             seenThreadIds.add(t.id)
             combinedThreads.push(t)
           }
@@ -1495,6 +1776,8 @@ export class CompanionBridge {
 
       const mailUnchanged = Boolean(clientMailSyncToken && clientMailSyncToken === mailSyncToken)
 
+      let calendarRoom = REPLY_CALENDAR_MAX
+      let calendarCut = false
       const events = includeCalendar
         ? this.db
             .listCalendarEvents(now - 7 * 86_400_000, now + 35 * 86_400_000, [accountId])
@@ -1513,6 +1796,18 @@ export class CompanionBridge {
               attendees: ev.attendees || [],
               readOnly: Boolean(ev.readOnly)
             }))
+            .flatMap((ev) => {
+              let size = wireSize(JSON.stringify(ev))
+              // The phone removes what a reply leaves out, so an event is made short before it is left out
+              if (size > calendarRoom) {
+                ev = { ...ev, description: ev.description && EVENT_CUT_NOTICE, attendees: ev.attendees.slice(0, 10) }
+                size = wireSize(JSON.stringify(ev))
+              }
+              calendarRoom -= size
+              if (calendarRoom > -REPLY_CALENDAR_MAX) return [ev]
+              calendarCut = true
+              return []
+            })
         : []
 
       const calendarFingerprint = includeCalendar
@@ -1554,7 +1849,10 @@ export class CompanionBridge {
         }
       }
 
-      const hydratedThreads = mailUnchanged ? [] : await this.hydrateThreads(combinedThreads, knownIds, knownHashes)
+      const mail = mailUnchanged
+        ? { threads: [], complete: true, held: 0 }
+        : await this.hydrateThreads(combinedThreads, knownIds, knownHashes)
+      const settled = this.syncIsSettled(`${phone.deviceId}|${accountId}`, mailSyncToken, mail)
 
       return {
         status: 200,
@@ -1562,14 +1860,16 @@ export class CompanionBridge {
           ok: true,
           syncedAt: now,
           unchanged: false,
-          mailSyncToken,
+          // Without a token the phone asks again, and gets what did not fit
+          ...(settled ? { mailSyncToken } : {}),
           inboxThreadIds,
           inboxTruncated,
-          threads: hydratedThreads,
+          threads: mail.threads,
           ...(mailUnchanged ? {} : { folders: folderList }),
           calendarEvents: events,
           ...(calendarFingerprint ? { calendarFingerprint } : {}),
-          calendarSynced: includeCalendar
+          calendarSynced: includeCalendar,
+          ...(calendarCut ? { calendarCut } : {})
         }
       }
     }
@@ -1604,14 +1904,15 @@ export class CompanionBridge {
         limit: limit + 1
       })
       const page = listed.slice(0, limit)
+      const mail = await this.hydrateThreads(page, knownIds, knownHashes)
       return {
         status: 200,
         body: {
           ok: true,
           folder: folderPayload(folder),
           threadIds: page.map((t) => t.id),
-          truncated: listed.length > limit,
-          threads: await this.hydrateThreads(page, knownIds, knownHashes)
+          truncated: listed.length > limit || !mail.complete,
+          threads: mail.threads
         }
       }
     }
@@ -1745,7 +2046,7 @@ export class CompanionBridge {
           : this.db.getThreadDetail(id, { includeDuplicates: true })
       )
       // Every conversation must be one this phone was shown, or nothing moves
-      if (details.some((d) => !d || !this.isSharedAccount(d.accountId))) {
+      if (details.some((d) => !this.isSharedThread(d))) {
         return { status: 400, body: { ok: false, error: 'Unknown thread' } }
       }
       const threads = details.filter((d): d is NonNullable<typeof d> => Boolean(d))
@@ -1757,7 +2058,7 @@ export class CompanionBridge {
       if (role === 'custom') {
         for (const destAccountId of destinationAccountIds) {
           const folder = this.db.getFolderByName(destAccountId, requestedFolderName)
-          if (!folder || folder.role !== 'custom') {
+          if (!folder || folder.role !== 'custom' || folder.isHidden) {
             return { status: 404, body: { ok: false, error: 'Folder not found' } }
           }
           folderName = folder.name
@@ -2066,7 +2367,10 @@ export class CompanionBridge {
       const result = await this.calendarManager!.updateEvent({
         eventId: ev.id,
         title,
-        description: typeof body.description === 'string' ? body.description : undefined,
+        description:
+          typeof body.description === 'string'
+            ? body.description.replace(EVENT_CUT_NOTICE, () => ev.description || '')
+            : undefined,
         location: typeof body.location === 'string' ? body.location : undefined,
         startAt,
         endAt,
@@ -2083,7 +2387,7 @@ export class CompanionBridge {
           ? this.db.getThreadMetadata(threadId)
           : this.db.getThreadDetail(threadId)
         : null
-      if (!thread || !this.isSharedAccount(thread.accountId)) {
+      if (!this.isSharedThread(thread)) {
         return { status: 404, body: { ok: false, error: 'Conversation not found' } }
       }
       // The event is the one the desktop found, never one the phone describes
@@ -2109,7 +2413,7 @@ export class CompanionBridge {
             ? this.db.getThreadMetadata(body.threadId)
             : this.db.getThreadDetail(body.threadId)
           : null
-      if (!thread || !action || !this.isSharedAccount(thread.accountId)) {
+      if (!action || !this.isSharedThread(thread)) {
         return { status: 400, body: { ok: false, error: 'Unknown thread or action' } }
       }
       // Mail can only be deleted for good from Trash, as on the desktop
@@ -2154,24 +2458,8 @@ export class CompanionBridge {
         remoteTargetFolderName = targetFolderName
         remoteSnapshots = snapshots
       } else {
-        const snapshots = [
-          {
-            threadId: thread.id,
-            accountId: thread.accountId,
-            folderRole: thread.folderRole,
-            messageRemoteIds: thread.messages.map((m) => m.remoteId),
-            messageFolders: thread.messages.map((m) => ({
-              id: m.id,
-              remoteId: m.remoteId,
-              messageIdHeader: m.messageIdHeader,
-              folderRole: m.folderRole,
-              folderName: m.folderName
-            }))
-          }
-        ]
-        this.db.deleteThreadsPermanently([tid])
         remoteAction = 'delete'
-        remoteSnapshots = snapshots
+        remoteSnapshots = this.db.deleteMessagesInFolder([tid], 'trash')
       }
 
       // Durably record in the persistent mutation outbox before handing off to SyncManager's
@@ -2219,12 +2507,10 @@ export class CompanionBridge {
       const messageId = typeof body.messageId === 'string' ? body.messageId.trim() : ''
       const attachmentId = typeof body.attachmentId === 'string' ? body.attachmentId.trim() : ''
       const offset = Number.isSafeInteger(body.offset) && (body.offset as number) >= 0 ? (body.offset as number) : 0
-      const message =
-        threadId && messageId
-          ? this.db.getThreadDetail(threadId)?.messages.find((m) => m.id === messageId)
-          : undefined
+      const thread = threadId && messageId ? this.db.getThreadDetail(threadId) : null
+      const message = this.isSharedThread(thread) ? thread.messages.find((m) => m.id === messageId) : undefined
       const attachment = message?.attachments?.find((a) => a.id === attachmentId)
-      if (!message || !attachment || !this.isSharedAccount(message.accountId)) {
+      if (!message || !attachment || this.isWithheldMessage(message.accountId, message)) {
         return { status: 404, body: { ok: false, error: 'Attachment not found' } }
       }
       if ((attachment.size || 0) > COMPANION_FILE_MAX_BYTES) {
@@ -2285,26 +2571,16 @@ export class CompanionBridge {
       if (chunk.length > COMPANION_FILE_CHUNK_BYTES * 2 || offset + chunk.length > COMPANION_FILE_MAX_BYTES) {
         return { status: 413, body: { ok: false, error: 'Files larger than 25 MB cannot be sent from the phone.' } }
       }
-      await mkdir(this.fileAccess.uploadDir, { recursive: true })
-      if (offset === 0) void this.sweepStaleUploads()
-      const current = offset === 0 ? 0 : await stat(filePath).then((i) => i.size, () => -1)
-      // Pieces arrive in order; a piece that does not continue the file means the phone must start over
-      if (current !== offset) {
-        return { status: 409, body: { ok: false, error: 'Upload out of order', received: Math.max(0, current) } }
-      }
-      const handle = await open(filePath, offset === 0 ? 'w' : 'a')
-      try {
-        await handle.write(chunk)
-      } finally {
-        await handle.close()
-      }
-      return { status: 200, body: { ok: true, received: offset + chunk.length } }
+      // One piece at a time, so what is checked still holds when the piece is written
+      const run = this.uploadQueue.then(() => this.storeUploadPiece(filePath, offset, chunk))
+      this.uploadQueue = run.catch(() => undefined)
+      return run
     }
 
     if (path === '/contacts/search') {
       const query = typeof body.query === 'string' ? body.query.slice(0, 120) : ''
       const limit = Math.min(12, Math.max(1, Number(body.limit) || 8))
-      const contacts = this.db.searchContacts(query, limit).map((c) => ({
+      const contacts = this.db.searchContacts(query, limit, this.sharedAccountIds()).map((c) => ({
         email: c.email,
         name: c.name || '',
         sentCount: c.sentCount,
@@ -2341,6 +2617,9 @@ export class CompanionBridge {
       }
       if (item.status !== 'pending' && item.status !== 'failed') {
         return { status: 409, body: { ok: false, error: 'This message has already been sent or cancelled.' } }
+      }
+      if (this.syncManager.isSendingScheduled(id)) {
+        return { status: 409, body: { ok: false, error: 'This message is already being sent.' } }
       }
       this.db.updateScheduledStatus(id, 'cancelled')
       this.db.clearDraftAttachmentPaths(`scheduled:${id}`)
@@ -2410,27 +2689,20 @@ export class CompanionBridge {
       )
       if (!hasFilter) return { status: 200, body: { ok: true, threadIds: [], threads: [], truncated: false } }
       const includeTrashAndJunk = body.includeTrashAndJunk === true
-      // Mail in a folder hidden on the desktop stays there, as it does for /sync
-      const hidden = new Set(
-        typeof this.db.listFolders === 'function'
-          ? this.db
-              .listFolders(accountIds)
-              .filter((f) => f.isHidden)
-              .map((f) => `${f.accountId}\n${f.name.toLowerCase()}`)
-          : []
-      )
+      const hidden = this.hiddenFolderKeys(accountIds)
       const found = this.db
         .searchThreads(parsed, accountIds, includeTrashAndJunk)
-        .filter((t) => !hidden.has(`${t.accountId}\n${(t.folderName || '').toLowerCase()}`))
+        .filter((t) => !this.isWithheld(t, hidden))
       const page = found.slice(0, SEARCH_RESULT_LIMIT)
       const { knownIds, knownHashes } = parseKnownMessages(body)
+      const mail = await this.hydrateThreads(page, knownIds, knownHashes)
       return {
         status: 200,
         body: {
           ok: true,
           threadIds: page.map((t) => t.id),
-          truncated: found.length > page.length,
-          threads: await this.hydrateThreads(page, knownIds, knownHashes)
+          truncated: found.length > page.length || !mail.complete,
+          threads: mail.threads
         }
       }
     }
@@ -2492,23 +2764,25 @@ export class CompanionBridge {
         return { status: 400, body: { ok: false, error: 'Missing threadId.' } }
       }
       const detail = this.db.getThreadDetail(threadId)
-      if (!detail || !this.isSharedAccount(detail.accountId)) {
+      if (!this.isSharedThread(detail)) {
         return { status: 404, body: { ok: false, error: 'Conversation not found.' } }
       }
-      const resolved = await resolveInlineCidImagesForThread(detail, this.db, this.secrets)
-      const messages = (resolved?.messages || detail.messages || []).map((m) => ({
-        id: m.id,
-        bodyHtml: m.bodyHtml || ''
-      }))
+      const visible = { ...detail, messages: detail.messages.filter((m) => !this.isWithheldMessage(detail.accountId, m)) }
+      const resolved = await resolveInlineCidImagesForThread(visible, this.db, this.secrets)
+      let room = REPLY_IMAGES_MAX
+      const messages = (resolved?.messages || visible.messages)
+        .map((m) => ({ id: m.id, bodyHtml: m.bodyHtml || '' }))
+        .filter((m) => (room -= wireSize(m.bodyHtml)) > 0)
       return { status: 200, body: { ok: true, messages } }
     }
 
     if (path === '/workflow/state') {
       const shared = this.sharedAccountIds()
+      const hidden = this.hiddenFolderKeys(shared)
       const snoozed = shared.length
         ? this.db
             .listThreads({ accountIds: shared, mailbox: 'snoozed', limit: 500 })
-            .filter((t) => typeof t.snoozedUntil === 'number')
+            .filter((t) => typeof t.snoozedUntil === 'number' && !this.isWithheld(t, hidden))
             .map((t) => ({ threadId: t.id, accountId: t.accountId, until: t.snoozedUntil as number }))
         : []
       return { status: 200, body: { ok: true, snoozed, reminders: this.sharedReminders() } }
@@ -2524,10 +2798,7 @@ export class CompanionBridge {
       const threadIds = asked
         .filter((id): id is string => typeof id === 'string')
         .slice(0, 200)
-        .filter((id) => {
-          const thread = this.db.getThreadMetadata(id)
-          return Boolean(thread && this.isSharedAccount(thread.accountId))
-        })
+        .filter((id) => this.isSharedThread(this.db.getThreadMetadata(id)))
       if (threadIds.length === 0) return { status: 404, body: { ok: false, error: 'Unknown conversation' } }
       this.db.snoozeThreads(threadIds, until)
       this.broadcastDataUpdated()
@@ -2542,7 +2813,7 @@ export class CompanionBridge {
       const dueAt = cleanFutureTime(body.dueAt, Date.now())
       if (dueAt === null) return { status: 400, body: { ok: false, error: 'Pick a time in the future, within a year.' } }
       const thread = typeof body.threadId === 'string' ? this.db.getThreadMetadata(body.threadId) : null
-      if (typeof body.threadId === 'string' && (!thread || !this.isSharedAccount(thread.accountId))) {
+      if (typeof body.threadId === 'string' && !this.isSharedThread(thread)) {
         return { status: 404, body: { ok: false, error: 'Unknown conversation' } }
       }
       const typed = typeof body.title === 'string' ? body.title.trim().slice(0, 200) : ''
@@ -2594,7 +2865,8 @@ export class CompanionBridge {
         return { status: 400, body: { ok: false, error: 'That account is not shared with this device.' } }
       }
       const all = this.db.listWorkspaces()
-      const existing = typeof body.id === 'string' ? all.find((w) => w.id === body.id) : undefined
+      const listed = typeof body.id === 'string' ? this.sharedWorkspaces().find((w) => w.id === body.id) : undefined
+      const existing = listed && all.find((w) => w.id === listed.id)
       if (typeof body.id === 'string' && body.id && !existing) {
         return { status: 404, body: { ok: false, error: 'That workspace is no longer there.' } }
       }
@@ -2627,7 +2899,7 @@ export class CompanionBridge {
     if (path === '/subscriptions/list') {
       const shared = this.sharedAccountIds()
       const subscriptions = shared.length
-        ? this.db.listSubscriptions(shared).map((g) => ({
+        ? this.sharedSubscriptions(shared).map((g) => ({
             senderEmail: g.senderEmail,
             senderName: g.senderName,
             accountId: g.accountId,
@@ -2648,9 +2920,7 @@ export class CompanionBridge {
       if (!accountId || !senderEmail || !this.isSharedAccount(accountId)) {
         return { status: 404, body: { ok: false, error: 'Unknown sender' } }
       }
-      const group = this.db
-        .listSubscriptions([accountId])
-        .find((g) => g.accountId === accountId && g.senderEmail === senderEmail)
+      const group = this.sharedSubscriptions([accountId]).find((g) => g.senderEmail === senderEmail)
       if (!group) return { status: 404, body: { ok: false, error: 'Unknown sender' } }
       const unsubscribeUrl =
         group.unsubscribeUrl && /^https?:\/\//i.test(group.unsubscribeUrl) ? group.unsubscribeUrl : undefined
@@ -2690,7 +2960,8 @@ export class CompanionBridge {
         about && typeof about.subject === 'string' && typeof about.text === 'string'
           ? { subject: about.subject.slice(0, 500), text: about.text.slice(0, 2000) }
           : undefined,
-        cleanAssistantHistory(body.history)
+        cleanAssistantHistory(body.history),
+        { accountIds: shared, isWithheld: (t) => this.isWithheld(t) }
       )
       return { status: 200, body: { ok: true, answer } }
     }
@@ -2743,119 +3014,168 @@ export class CompanionBridge {
     }
 
     if (path === '/send') {
-      // Checked like a message from the desktop window: every field must be plain text
-      // The phone names its files by upload id; a path on this computer is never taken from it
-      const sent = parseSendEmailPayload({ ...body, attachments: undefined })
-      if (sent.to.length === 0 || !this.isSharedAccount(sent.accountId)) {
-        return { status: 400, body: { ok: false, error: 'Missing recipients or unknown account' } }
+      // A phone that got no answer sends the same request again, to each of the desktop's addresses in
+      // turn: it joins the send already running, or gets the answer of the one that just finished.
+      const requestId =
+        typeof body.requestId === 'string' && /^[\w-]{1,100}$/.test(body.requestId) ? `${String(body.accountId)}|${body.requestId}` : undefined
+      const key = requestId ?? createHash('sha256').update(JSON.stringify(body)).digest('base64')
+      const remember = (send: Promise<CompanionReply>): (() => void) => {
+        const forget = (): void => void (this.recentSends.get(key) === send && this.recentSends.delete(key))
+        // An older phone app gives no id: once it has its answer, the same words again are another message
+        if (!requestId) phone.onAnswered(forget)
+        return forget
       }
-      const uploads = await this.uploadedAttachments(body.attachments)
-      if (!uploads.ok) return { status: 400, body: { ok: false, error: uploads.error } }
-      const scheduleAt =
-        typeof sent.scheduleAt === 'number' && sent.scheduleAt > Date.now() + 10_000 ? sent.scheduleAt : undefined
-      if (scheduleAt && scheduleAt > Date.now() + 366 * 86_400_000) {
-        return { status: 400, body: { ok: false, error: 'Pick a send time within the next year.' } }
+      const running = this.recentSends.get(key)
+      if (running) {
+        remember(running)
+        return running
       }
-      if (body.inReplyTo !== undefined && body.inReplyTo !== null && typeof body.inReplyTo !== 'string') {
-        throw new TypeError('inReplyTo must be text.')
-      }
-      if (body.references !== undefined && body.references !== null && typeof body.references !== 'string') {
-        throw new TypeError('references must be text.')
-      }
-      const inReplyTo = cleanHeaderValue(body.inReplyTo)
-      const references = cleanHeaderValue(body.references)
-      const replyToMessageId = cleanHeaderValue(sent.replyToMessageId) || inReplyTo
-      const rawDraftThreadId = typeof body.draftThreadId === 'string' ? body.draftThreadId.trim() : ''
-      const rawDraftMessageId = typeof body.draftMessageId === 'string' ? body.draftMessageId.trim() : ''
-      const preserveDraftHtml = body.preserveDraftHtml === true
-      const keepDraftAttachmentIds = Array.isArray(body.keepDraftAttachmentIds)
-        ? body.keepDraftAttachmentIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0).slice(0, 25)
-        : null
-
-      let resolvedDraftThreadId: string | undefined
-      let resolvedDraftRemoteId: string | undefined
-      let resolvedDraftHtml: string | undefined
-      let resolvedDraftText: string | undefined
-      let draftReplyThreadId: string | undefined
-      const keptDraftAttachments: NonNullable<SendEmailPayload['attachments']> = []
-
-      if (rawDraftThreadId) {
-        const draftDetail = this.db.getThreadDetail(rawDraftThreadId)
-        const draftMsg =
-          draftDetail && draftDetail.accountId === sent.accountId
-            ? rawDraftMessageId
-              ? draftDetail.messages.find((m) => m.id === rawDraftMessageId)
-              : [...draftDetail.messages].reverse().find((m) => m.isDraft || m.folderRole === 'drafts')
-            : undefined
-        if (!draftDetail || !draftMsg || (!draftMsg.isDraft && draftMsg.folderRole !== 'drafts')) {
-          return { status: 404, body: { ok: false, error: 'Draft not found' } }
+      const answered = requestId && this.sentRequests().find(([id]) => id === requestId)
+      if (answered) return { status: 200, body: answered[1] }
+      const run = this.sendFromPhone(body).then((reply) => {
+        if (requestId && reply.status === 200) {
+          this.db.setRawKv?.(COMPANION_SENT_KV, JSON.stringify([...this.sentRequests(), [requestId, reply.body]].slice(-SENT_REQUESTS_KEPT)))
         }
-        resolvedDraftRemoteId = draftMsg.remoteId
-        if (draftDetail.messages.length === 1) {
-          resolvedDraftThreadId = draftDetail.id
-        } else {
-          draftReplyThreadId = draftDetail.id
-        }
-        if (preserveDraftHtml && draftMsg.bodyHtml?.trim()) {
-          resolvedDraftHtml = draftMsg.bodyHtml
-          resolvedDraftText = draftMsg.bodyText || ''
-        }
-        if (keepDraftAttachmentIds && keepDraftAttachmentIds.length > 0) {
-          const wanted = new Set(keepDraftAttachmentIds)
-          for (const a of draftMsg.attachments || []) {
-            if (a.isInline || !wanted.has(a.id)) continue
-            keptDraftAttachments.push({
-              id: a.id,
-              filename: a.filename,
-              mimeType: a.mimeType || 'application/octet-stream',
-              size: a.size || 0,
-              localPath: a.localPath,
-              remoteMessageId: draftMsg.remoteId,
-              remoteAttachmentId: a.remoteAttachmentId
-            })
-          }
-        }
-      }
-
-      const replyThread = sent.threadId
-        ? typeof this.db.getThreadMetadata === 'function'
-          ? this.db.getThreadMetadata(sent.threadId)
-          : this.db.getThreadDetail(sent.threadId)
-        : null
-      const threadId =
-        (sent.threadId && replyThread?.accountId === sent.accountId ? sent.threadId : undefined) || draftReplyThreadId
-
-      const finalBodyText = sent.bodyText.trim() ? sent.bodyText : resolvedDraftText ?? sent.bodyText
-      const escapedText = finalBodyText.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
-      const allAttachments = [...keptDraftAttachments, ...uploads.attachments]
-      const payload: SendEmailPayload & { inReplyTo?: string; references?: string } = {
-        accountId: sent.accountId,
-        to: sent.to,
-        cc: sent.cc || [],
-        bcc: sent.bcc || [],
-        subject: sent.subject || '(No subject)',
-        bodyHtml: resolvedDraftHtml || `<p>${escapedText.replace(/\n/g, '<br/>')}</p>`,
-        bodyText: finalBodyText,
-        ...(replyToMessageId ? { replyToMessageId } : {}),
-        ...(inReplyTo ? { inReplyTo } : {}),
-        ...(references ? { references } : {}),
-        ...(threadId ? { threadId } : {}),
-        ...(resolvedDraftThreadId ? { draftThreadId: resolvedDraftThreadId } : {}),
-        ...(resolvedDraftRemoteId ? { draftRemoteId: resolvedDraftRemoteId } : {}),
-        ...(allAttachments.length > 0 ? { attachments: allAttachments } : {}),
-        ...(scheduleAt ? { scheduleAt } : {})
-      }
-      const result = await this.syncManager.sendEmail(payload)
-      // A file sent now is finished with; one that waits for a scheduled time stays until then
-      if (result.ok && !result.scheduledId) {
-        for (const att of uploads.attachments) {
-          if (att.localPath) await rm(att.localPath, { force: true }).catch(() => {})
-        }
-      }
-      this.broadcastDataUpdated()
-      return { status: result.ok ? 200 : 500, body: { ...result } }
+        return reply
+      })
+      this.recentSends.set(key, run)
+      const forget = remember(run)
+      run.then((reply) => (reply.status === 200 ? setTimeout(forget, SEND_REMEMBER_MS).unref?.() : forget()), forget)
+      return run
     }
 
     return { status: 404, body: { ok: false, error: 'Not found' } }
+  }
+
+  private sentRequests(): [string, Record<string, unknown>][] {
+    try {
+      const saved = JSON.parse(this.db.getRawKv?.(COMPANION_SENT_KV) || '[]')
+      return Array.isArray(saved) ? saved : []
+    } catch {
+      return []
+    }
+  }
+
+  private async sendFromPhone(body: Record<string, unknown>): Promise<CompanionReply> {
+    // Checked like a message from the desktop window: every field must be plain text
+    // The phone names its files by upload id; a path on this computer is never taken from it
+    const sent = parseSendEmailPayload({ ...body, attachments: undefined })
+    if (sent.to.length === 0 || !this.isSharedAccount(sent.accountId)) {
+      return { status: 400, body: { ok: false, error: 'Missing recipients or unknown account' } }
+    }
+    const uploads = await this.uploadedAttachments(body.attachments)
+    if (!uploads.ok) return { status: 400, body: { ok: false, error: uploads.error } }
+    const scheduleAt =
+      typeof sent.scheduleAt === 'number' && sent.scheduleAt > Date.now() + 10_000 ? sent.scheduleAt : undefined
+    if (scheduleAt && scheduleAt > Date.now() + 366 * 86_400_000) {
+      return { status: 400, body: { ok: false, error: 'Pick a send time within the next year.' } }
+    }
+    // Every message that waits is read again on each sync, so their number and length are limited
+    if (scheduleAt && (sent.bodyText.length > SCHEDULED_TEXT_MAX || sent.subject.length > 1000)) {
+      return { status: 400, body: { ok: false, error: 'This message is too long to send later. Shorten it, or send it now.' } }
+    }
+    const waiting = scheduleAt ? this.db.listScheduledEmails([sent.accountId]).filter((s) => s.status === 'pending').length : 0
+    if (waiting >= SCHEDULED_WAITING_MAX) {
+      const error = `There are already ${SCHEDULED_WAITING_MAX} messages waiting to be sent. Cancel one, or send this one now.`
+      return { status: 400, body: { ok: false, error } }
+    }
+    if (body.inReplyTo !== undefined && body.inReplyTo !== null && typeof body.inReplyTo !== 'string') {
+      throw new TypeError('inReplyTo must be text.')
+    }
+    if (body.references !== undefined && body.references !== null && typeof body.references !== 'string') {
+      throw new TypeError('references must be text.')
+    }
+    const inReplyTo = cleanHeaderValue(body.inReplyTo)
+    const references = cleanHeaderValue(body.references)
+    const replyToMessageId = cleanHeaderValue(sent.replyToMessageId) || inReplyTo
+    const rawDraftThreadId = typeof body.draftThreadId === 'string' ? body.draftThreadId.trim() : ''
+    const rawDraftMessageId = typeof body.draftMessageId === 'string' ? body.draftMessageId.trim() : ''
+    const preserveDraftHtml = body.preserveDraftHtml === true
+    const keepDraftAttachmentIds = Array.isArray(body.keepDraftAttachmentIds)
+      ? body.keepDraftAttachmentIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0).slice(0, 25)
+      : null
+
+    let resolvedDraftThreadId: string | undefined
+    let resolvedDraftRemoteId: string | undefined
+    let resolvedDraftHtml: string | undefined
+    let resolvedDraftText: string | undefined
+    let draftReplyThreadId: string | undefined
+    const keptDraftAttachments: NonNullable<SendEmailPayload['attachments']> = []
+
+    if (rawDraftThreadId) {
+      const draftDetail = this.db.getThreadDetail(rawDraftThreadId)
+      const draftMsg =
+        draftDetail && draftDetail.accountId === sent.accountId && this.isSharedThread(draftDetail)
+          ? rawDraftMessageId
+            ? draftDetail.messages.find((m) => m.id === rawDraftMessageId)
+            : [...draftDetail.messages].reverse().find((m) => m.isDraft || m.folderRole === 'drafts')
+          : undefined
+      if (!draftDetail || !draftMsg || (!draftMsg.isDraft && draftMsg.folderRole !== 'drafts')) {
+        return { status: 404, body: { ok: false, error: 'Draft not found' } }
+      }
+      resolvedDraftRemoteId = draftMsg.remoteId
+      if (draftDetail.messages.length === 1) {
+        resolvedDraftThreadId = draftDetail.id
+      } else {
+        draftReplyThreadId = draftDetail.id
+      }
+      if (preserveDraftHtml && draftMsg.bodyHtml?.trim()) {
+        resolvedDraftHtml = draftMsg.bodyHtml
+        resolvedDraftText = draftMsg.bodyText || ''
+      }
+      if (keepDraftAttachmentIds && keepDraftAttachmentIds.length > 0) {
+        const wanted = new Set(keepDraftAttachmentIds)
+        for (const a of draftMsg.attachments || []) {
+          if (a.isInline || !wanted.has(a.id)) continue
+          keptDraftAttachments.push({
+            id: a.id,
+            filename: a.filename,
+            mimeType: a.mimeType || 'application/octet-stream',
+            size: a.size || 0,
+            localPath: a.localPath,
+            remoteMessageId: draftMsg.remoteId,
+            remoteAttachmentId: a.remoteAttachmentId
+          })
+        }
+      }
+    }
+
+    const replyThread = sent.threadId
+      ? typeof this.db.getThreadMetadata === 'function'
+        ? this.db.getThreadMetadata(sent.threadId)
+        : this.db.getThreadDetail(sent.threadId)
+      : null
+    const threadId =
+      (sent.threadId && replyThread?.accountId === sent.accountId ? sent.threadId : undefined) || draftReplyThreadId
+
+    const finalBodyText = sent.bodyText.trim() ? sent.bodyText : resolvedDraftText ?? sent.bodyText
+    const escapedText = finalBodyText.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    const allAttachments = [...keptDraftAttachments, ...uploads.attachments]
+    const payload: SendEmailPayload & { inReplyTo?: string; references?: string } = {
+      accountId: sent.accountId,
+      to: sent.to,
+      cc: sent.cc || [],
+      bcc: sent.bcc || [],
+      subject: sent.subject || '(No subject)',
+      bodyHtml: resolvedDraftHtml || `<p>${escapedText.replace(/\n/g, '<br/>')}</p>`,
+      bodyText: finalBodyText,
+      ...(replyToMessageId ? { replyToMessageId } : {}),
+      ...(inReplyTo ? { inReplyTo } : {}),
+      ...(references ? { references } : {}),
+      ...(threadId ? { threadId } : {}),
+      ...(resolvedDraftThreadId ? { draftThreadId: resolvedDraftThreadId } : {}),
+      ...(resolvedDraftRemoteId ? { draftRemoteId: resolvedDraftRemoteId } : {}),
+      ...(allAttachments.length > 0 ? { attachments: allAttachments } : {}),
+      ...(scheduleAt ? { scheduleAt } : {})
+    }
+    const result = await this.syncManager.sendEmail(payload)
+    // A file sent now is finished with; one that waits for a scheduled time stays until then
+    if (result.ok && !result.scheduledId) {
+      for (const att of uploads.attachments) {
+        if (att.localPath) await rm(att.localPath, { force: true }).catch(() => {})
+      }
+    }
+    this.broadcastDataUpdated()
+    return { status: result.ok ? 200 : 500, body: { ...result } }
   }
 }

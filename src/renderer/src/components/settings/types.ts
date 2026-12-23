@@ -33,6 +33,7 @@ export type ShowToastFn = (message: string, undo?: () => Promise<void>, duration
 
 export function formatModelLabel(m: DiscoveredModel): string {
   const parts = [m.id]
+  if (m.isCloud) parts.push('Cloud')
   if (m.parameterSize) parts.push(m.parameterSize)
   if (m.sizeBytes && m.sizeBytes > 0) {
     const gb = m.sizeBytes / (1024 * 1024 * 1024)

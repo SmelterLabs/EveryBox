@@ -9,6 +9,7 @@ import {
   ChevronRight,
   Clock,
   FileText,
+  ImageOff,
   Italic,
   Link2,
   List,
@@ -24,13 +25,17 @@ import {
 } from 'lucide-react'
 import { registerComposerDirtyCheck, registerComposerFlush, useAppStore, type QuotedMessageContext } from '../store/useAppStore'
 import { EmailHtmlBody } from './EmailHtmlBody'
-import { sanitizeEmailHtml } from '../utils/sanitizeHtml'
 import {
   composeOutgoingEmail,
   escapeHtmlText,
   extractPlainTextFromHtml,
+  HELD_IMAGE_SELECTOR,
+  holdWebImages,
   isAccountSignatureEnabled,
+  loadHeldImages,
   plainTextToRichHtml,
+  releaseWebImages,
+  sanitizeInsertedHtml,
   sanitizeRichHtml,
   splitDraftHtml
 } from '../utils/composerHtml'
@@ -250,7 +255,7 @@ interface RecipientChipInputProps {
   externalInputRef?: React.RefObject<HTMLInputElement | null>
 }
 
-const RecipientChipInput: React.FC<RecipientChipInputProps> = ({
+export const RecipientChipInput: React.FC<RecipientChipInputProps> = ({
   label,
   chips,
   input,
@@ -265,6 +270,8 @@ const RecipientChipInput: React.FC<RecipientChipInputProps> = ({
   const [suggestions, setSuggestions] = useState<ContactSuggestionItem[]>([])
   const [openDropdown, setOpenDropdown] = useState(false)
   const [activeIndex, setActiveIndex] = useState(0)
+  // A suggestion replaces a complete address only when the person moved to it
+  const [movedToSuggestion, setMovedToSuggestion] = useState(false)
 
   const commit = (raw: string) => {
     const parsed = parseAddressList(raw)
@@ -309,6 +316,7 @@ const RecipientChipInput: React.FC<RecipientChipInputProps> = ({
 
   useEffect(() => {
     const q = input.trim()
+    setMovedToSuggestion(false)
     if (!q) {
       setSuggestions([])
       setOpenDropdown(false)
@@ -392,11 +400,13 @@ const RecipientChipInput: React.FC<RecipientChipInputProps> = ({
             if (openDropdown && suggestions.length > 0) {
               if (e.key === 'ArrowDown') {
                 e.preventDefault()
+                setMovedToSuggestion(true)
                 setActiveIndex((i) => (i + 1) % suggestions.length)
                 return
               }
               if (e.key === 'ArrowUp') {
                 e.preventDefault()
+                setMovedToSuggestion(true)
                 setActiveIndex((i) => (i - 1 + suggestions.length) % suggestions.length)
                 return
               }
@@ -405,7 +415,8 @@ const RecipientChipInput: React.FC<RecipientChipInputProps> = ({
                 setOpenDropdown(false)
                 return
               }
-              if (e.key === 'Enter' || e.key === 'Tab') {
+              const typedInFull = !movedToSuggestion && isValidEmailAddress(input.trim())
+              if ((e.key === 'Enter' || e.key === 'Tab') && !typedInFull) {
                 e.preventDefault()
                 const chosen = suggestions[activeIndex] || suggestions[0]
                 if (chosen) {
@@ -612,13 +623,23 @@ export const Composer: React.FC = () => {
       ? `draft:${composer.draftThreadId || composer.draftRemoteId}`
       : 'new'
 
+  // Everything written into the editor goes through here: the page loads whatever images it shows
+  const [hasHeldImages, setHasHeldImages] = useState(false)
+  const editorView = (html: string): string =>
+    useAppStore.getState().settings?.privacy?.blockRemoteImages === false ? html : holdWebImages(html)
+  const showInEditor = useCallback((html: string) => {
+    const el = editorRef.current
+    if (!el) return
+    const view = editorView(html)
+    if (el.innerHTML !== view) el.innerHTML = view
+    setHasHeldImages(Boolean(el.querySelector(HELD_IMAGE_SELECTOR)))
+  }, [])
+
   const setEditorHtml = useCallback((html: string) => {
     const clean = sanitizeRichHtml(html)
     setBodyHtml(clean)
     setBodyText(extractPlainTextFromHtml(clean))
-    if (editorRef.current && editorRef.current.innerHTML !== clean) {
-      editorRef.current.innerHTML = clean
-    }
+    showInEditor(clean)
   }, [])
 
   // Hydrate composer when opened (restoring unsaved SQLite autosave if present)
@@ -656,7 +677,7 @@ export const Composer: React.FC = () => {
       initHtml = split.bodyHtml
       initRestoredQuote = composer.quotedMessage ? '' : split.quotedHtml || composer.restoredQuotedHtml || ''
     } else {
-      initHtml = plainTextToRichHtml(composer.body)
+      initHtml = plainTextToRichHtml(composer.body, { webImages: false })
       initRestoredQuote = composer.quotedMessage ? '' : composer.restoredQuotedHtml || ''
     }
     const initAttachments = composer.attachments || []
@@ -689,7 +710,7 @@ export const Composer: React.FC = () => {
         if (saved.ccChips.length > 0 && finalCc.length === 0) finalCc = saved.ccChips
         if (saved.bccChips.length > 0 && finalBcc.length === 0) finalBcc = saved.bccChips
         if (saved.subject && !finalSubject) finalSubject = saved.subject
-        finalHtml = saved.bodyHtml ? splitDraftHtml(saved.bodyHtml).bodyHtml : plainTextToRichHtml(saved.bodyText)
+        finalHtml = saved.bodyHtml ? splitDraftHtml(saved.bodyHtml).bodyHtml : plainTextToRichHtml(saved.bodyText, { webImages: false })
         finalRestoredQuote = composer.quotedMessage ? '' : saved.restoredQuotedHtml || finalRestoredQuote
         if (saved.attachments && saved.attachments.length > 0 && finalAttachments.length === 0) {
           finalAttachments = saved.attachments
@@ -741,9 +762,7 @@ export const Composer: React.FC = () => {
 
       requestAnimationFrame(() => {
         if (cancelled) return
-        if (editorRef.current) {
-          editorRef.current.innerHTML = finalHtml
-        }
+        showInEditor(finalHtml)
         hydratedRef.current = true
         if (composer.mode === 'forward' || composer.mode === 'new' || finalTo.length === 0) {
           toInputRef.current?.focus()
@@ -927,7 +946,7 @@ export const Composer: React.FC = () => {
 
   const buildComposed = () => {
     const quotedHtml = composer.quotedMessage
-      ? sanitizeEmailHtml(formatQuotedReplyHtml(composer.quotedMessage)).html
+      ? formatQuotedReplyHtml(composer.quotedMessage)
       : restoredQuotedHtml
     const quotedText = composer.quotedMessage
       ? formatQuotedReplyText(composer.quotedMessage)
@@ -1278,13 +1297,18 @@ export const Composer: React.FC = () => {
       const res = await window.glassmail.draftReply({
         accountId: activeAccount?.id || accountId,
         threadId: composer.replyToThreadId,
+        recipientEmails: [
+          ...mergeRecipients(toChips, toInput),
+          ...mergeRecipients(ccChips, ccInput),
+          ...mergeRecipients(bccChips, bccInput)
+        ],
         instruction: instruction.trim()
       })
       if (res.error || !res.draft) {
         setAiProviderLabel(`${res.providerLabel}: ${res.error || 'No draft returned'}`)
         showToast(res.error || 'AI draft failed — check Settings › AI Providers', undefined, 7000)
       } else {
-        setEditorHtml(plainTextToRichHtml(res.draft))
+        setEditorHtml(plainTextToRichHtml(res.draft, { webImages: false }))
         setAiProviderLabel(res.providerLabel)
         setAiPrompt('')
       }
@@ -1304,8 +1328,9 @@ export const Composer: React.FC = () => {
   const syncFromEditorDom = () => {
     const el = editorRef.current
     if (!el) return
-    setBodyHtml(el.innerHTML)
+    setBodyHtml(releaseWebImages(el.innerHTML))
     setBodyText(extractPlainTextFromHtml(el.innerHTML))
+    setHasHeldImages(Boolean(el.querySelector(HELD_IMAGE_SELECTOR)))
     refreshFormatState()
   }
 
@@ -1943,6 +1968,27 @@ export const Composer: React.FC = () => {
             if (e.target === e.currentTarget) editorRef.current?.focus()
           }}
         >
+          {hasHeldImages && (
+            <div
+              className="mx-6 mt-3 flex flex-wrap items-center gap-2 self-start rounded-xl border px-3 py-1.5 text-[12px]"
+              style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
+            >
+              <ImageOff size={14} className="shrink-0" />
+              <span>Images hidden. They stay in the message.</span>
+              <button
+                type="button"
+                onClick={() => {
+                  loadHeldImages(editorRef.current!)
+                  setHasHeldImages(false)
+                }}
+                className="shrink-0 rounded-lg px-2 py-0.5 font-semibold transition hover:opacity-80"
+                style={{ color: 'var(--accent-text)' }}
+              >
+                Load images
+              </button>
+            </div>
+          )}
+
           <div
             ref={editorRef}
             contentEditable
@@ -1958,15 +2004,14 @@ export const Composer: React.FC = () => {
               const html = e.clipboardData.getData('text/html')
               if (html) {
                 e.preventDefault()
-                const cleaned = sanitizeRichHtml(html)
-                document.execCommand('insertHTML', false, cleaned)
+                document.execCommand('insertHTML', false, editorView(sanitizeInsertedHtml(html)))
                 syncFromEditorDom()
                 return
               }
               const plain = e.clipboardData.getData('text/plain')
               if (plain && /\r?\n/.test(plain)) {
                 e.preventDefault()
-                const formatted = plainTextToRichHtml(plain)
+                const formatted = sanitizeInsertedHtml(plainTextToRichHtml(plain))
                 document.execCommand('insertHTML', false, formatted)
                 syncFromEditorDom()
               }
@@ -1990,7 +2035,7 @@ export const Composer: React.FC = () => {
                 sel.removeAllRanges()
                 sel.addRange(range)
               }
-              document.execCommand('insertHTML', false, sanitizeRichHtml(html))
+              document.execCommand('insertHTML', false, editorView(sanitizeInsertedHtml(html)))
               syncFromEditorDom()
             }}
             className={`composer-editor px-6 py-4 ${hasQuoted ? 'min-h-[120px] shrink-0' : 'min-h-[220px] flex-1'}`}
@@ -2195,7 +2240,7 @@ export const Composer: React.FC = () => {
                       key={s.id}
                       type="button"
                       onClick={() => {
-                        const extra = plainTextToRichHtml(s.body)
+                        const extra = sanitizeInsertedHtml(plainTextToRichHtml(s.body))
                         setEditorHtml(bodyHtml ? `${bodyHtml}<p><br></p>${extra}` : extra)
                         setShowSnippets(false)
                       }}

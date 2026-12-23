@@ -2,6 +2,8 @@
 // as a trusted picture sender, how a recipient field is completed, when a message can be scheduled,
 // and what the search chips mean.
 
+import { cleanEmailAddress, stripHiddenCharacters } from '@everybox/shared'
+
 export const ATTACHMENT_MAX_BYTES = 25 * 1024 * 1024
 export const ATTACHMENTS_MAX_COUNT = 10
 
@@ -69,15 +71,41 @@ export function isTrustedImageSender(senderEmail: string | undefined, trusted: r
   })
 }
 
+/**
+ * Whether trusting a sender can count for this message. Anyone can write a trusted address into From, so it
+ * counts only when the receiving server vouched for it, and never in Junk or Trash.
+ */
+export function senderCanBeTrusted(message: { senderVerified?: boolean; folderRole?: string }): boolean {
+  return message.senderVerified === true && message.folderRole !== 'junk' && message.folderRole !== 'trash'
+}
+
 /** True when remote images in a message should load automatically without a click-through banner. */
 export function shouldAllowRemoteImages(options: {
+  /** False until the saved settings have been read; nothing loads by itself before that */
+  settingsLoaded: boolean
   blockRemoteImages: boolean
   shownOnce: boolean
   senderEmail?: string
+  senderVerified?: boolean
+  folderRole?: string
   trustedSenders: readonly string[]
 }): boolean {
-  if (!options.blockRemoteImages || options.shownOnce) return true
-  return isTrustedImageSender(options.senderEmail, options.trustedSenders)
+  if (options.shownOnce) return true
+  if (!options.settingsLoaded) return false
+  if (!options.blockRemoteImages) return true
+  return senderCanBeTrusted(options) && isTrustedImageSender(options.senderEmail, options.trustedSenders)
+}
+
+/** Senders trusted or untrusted on this device that the desktop has not been told about yet. */
+export type TrustedSenderChanges = Record<string, 'add' | 'remove'>
+
+export function parseTrustedSenderChanges(raw: unknown): TrustedSenderChanges {
+  const out: TrustedSenderChanges = {}
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out
+  for (const [sender, change] of Object.entries(raw as Record<string, unknown>)) {
+    if (normalizeTrustedSender(sender) === sender && (change === 'add' || change === 'remove')) out[sender] = change
+  }
+  return out
 }
 
 export function mergeTrustedSenders(...lists: Array<readonly string[]>): string[] {
@@ -89,6 +117,94 @@ export function mergeTrustedSenders(...lists: Array<readonly string[]>): string[
     }
   }
   return [...seen].sort()
+}
+
+// ---- Recipients -------------------------------------------------------------------------------
+
+/** One address with nothing around it. Mail servers on the older rules take only plain ASCII ones (`asciiOnly`). */
+export function isPlainAddress(address: string, asciiOnly = true): boolean {
+  return (
+    /^[^\s@<>()[\],;:"\\]+@[^\s@<>()[\],;:"\\]+$/.test(address) &&
+    !/[\u0000-\u001f\u007f]/.test(address) &&
+    (!asciiOnly || /^[\x21-\x7e]+$/.test(address))
+  )
+}
+
+/**
+ * What stands between the commas, semicolons and spaces of a recipient field. An invisible character comes
+ * along when an address is pasted; left in, it would name another domain.
+ */
+export function recipientParts(fieldText: string): string[] {
+  return fieldText
+    .replace(/\ufeff/g, '') // counts as white space, so it would cut an address in two
+    .split(/[,;\s]+/)
+    .map((part) => stripHiddenCharacters(part).replace(/^<|>$/g, ''))
+    .filter(Boolean)
+}
+
+/** The addresses in a recipient field, each cleaned the way stored ones are (an international domain in its xn-- form). */
+export function recipientsIn(fieldText: string): string[] {
+  return recipientParts(fieldText)
+    .map((part) => cleanEmailAddress({ name: '', email: part }).email)
+    .filter((email) => email.includes('@'))
+}
+
+/** Recipients a link filled in, one after the other, so none can sit out of sight behind white space. */
+export function linkRecipients(param: string | string[] | undefined): string {
+  return recipientsIn([param ?? []].flat().join(' ')).join(', ')
+}
+
+interface AnsweredMessage {
+  isSelf?: boolean
+  fromName?: string
+  fromEmail: string
+  senderVerified?: boolean
+  toAddresses?: ReadonlyArray<{ name?: string; email: string }>
+  ccAddresses?: ReadonlyArray<{ name?: string; email: string }>
+}
+
+const isSameAddress = (a: string, b: string): boolean => a.trim().toLowerCase() === b.trim().toLowerCase()
+
+/**
+ * Who an answer to a message goes to: its sender, or for the person's own message the people they wrote to.
+ * Anyone can write the account's address into From, so that alone does not make a message theirs.
+ */
+export function answerRecipients(message: AnsweredMessage, accountEmail: string): Array<{ name?: string; email: string }> {
+  if (message.isSelf || (message.senderVerified && isSameAddress(message.fromEmail, accountEmail))) {
+    for (const people of [message.toAddresses, message.ccAddresses]) {
+      const others = (people ?? []).filter((p) => p.email.trim() && !isSameAddress(p.email, accountEmail))
+      if (others.length > 0) return others
+    }
+  }
+  return message.fromEmail.trim() ? [{ name: message.fromName, email: message.fromEmail }] : []
+}
+
+/**
+ * The message a reply answers: the newest from someone else, or the person's newest to someone else. The
+ * account's own address counts as someone else only when there is neither, since any sender can write it into From.
+ */
+export function messageToAnswer<T extends AnsweredMessage>(messages: readonly T[], accountEmail: string): T | undefined {
+  const received = messages.filter((m) => !m.isSelf)
+  const others = received.filter((m) => !isSameAddress(m.fromEmail, accountEmail))
+  const written = messages.filter(
+    (m) => m.isSelf && answerRecipients(m, accountEmail).some((p) => !isSameAddress(p.email, m.fromEmail))
+  )
+  return (
+    others[others.length - 1] ?? written[written.length - 1] ?? received[received.length - 1] ?? messages[messages.length - 1]
+  )
+}
+
+/** The domain a message was sent from, for showing beside the name its sender chose. */
+export function sendingDomain(email: string): string {
+  return email.slice(email.lastIndexOf('@') + 1).trim().toLowerCase()
+}
+
+/** A composer body as the person's own text and the quoted or forwarded message under it. */
+export function splitQuotedText(body: string): { own: string; quoted: string } {
+  const at = body.search(/^(?:On .* wrote:\n>|-{10} Forwarded message -{10}$)/m)
+  if (at < 0) return { own: body, quoted: '' }
+  const own = body.slice(0, at).trimEnd()
+  return { own, quoted: body.slice(own.length) }
 }
 
 // ---- Recipient autocomplete -------------------------------------------------------------------

@@ -47,7 +47,7 @@ import { EmptyAccountsWelcome } from '../EmptyAccountsWelcome'
 import { DemoModeBanner } from '../DemoModeBanner'
 import { RunningVersionBadge, UpdateAvailableButton, UpdateProgressBanner } from '../UpdateControls'
 import { AISetupCard, isRendererAIUnconfigured } from '../AISetupCard'
-import { AIDraftCard, buildAIDraftSendPayload } from '../AIDraftCard'
+import { AIDraftCard, buildAIDraftSendPayload, draftedFor } from '../AIDraftCard'
 import { AccountBadge } from '../AccountIcon'
 import { buildReplyComposerState } from '../../utils/replyHelper'
 import { buildFolderTree, renderFolderIcon, type FolderTreeNode } from '../../utils/folderTree'
@@ -255,6 +255,7 @@ export const OutlookClassicShell: React.FC<{
     localPreDraft && localPreDraft.threadId === selectedThread?.id && localPreDraft.status !== 'dismissed'
       ? localPreDraft
       : preDrafts.find((p) => p.threadId === selectedThread?.id && p.status !== 'dismissed') || null
+  const draftMessage = selectedThread ? draftedFor(selectedThread, loadingDraft ? null : activePreDraft) : undefined
 
   useEffect(() => {
     setEditablePreDraftBody(activePreDraft?.body || '')
@@ -1807,7 +1808,7 @@ export const OutlookClassicShell: React.FC<{
                           <div ref={draftCardRef} className="mt-3">
                             <AIDraftCard
                               thread={selectedThread}
-                              latestMsg={selectedThread.messages[selectedThread.messages.length - 1]}
+                              latestMsg={draftMessage}
                               settings={settings}
                               preDraft={activePreDraft}
                               loading={loadingDraft}
@@ -1831,11 +1832,10 @@ export const OutlookClassicShell: React.FC<{
                               onOpenAISettings={() => openSettings('ai')}
                               onSend={async () => {
                                 if (!activePreDraft || !editablePreDraftBody.trim()) return
-                                const latestMsg = selectedThread.messages[selectedThread.messages.length - 1]
                                 const account = accounts.find((a) => a.id === selectedThread.accountId)
                                 const { payload, composerFallback } = buildAIDraftSendPayload({
                                   thread: selectedThread,
-                                  latestMsg,
+                                  latestMsg: draftMessage,
                                   bodyText: editablePreDraftBody,
                                   fallbackSubject: activePreDraft.subject,
                                   account,
@@ -1852,24 +1852,23 @@ export const OutlookClassicShell: React.FC<{
                               }}
                               onOpenInComposer={async () => {
                                 if (!activePreDraft) return
-                                const latestMsg = selectedThread.messages[selectedThread.messages.length - 1]
-                                const baseState = buildReplyComposerState(selectedThread, 'reply', latestMsg, {
-                                  outlookPrefixes: true
-                                })
-                                openComposer({
-                                  ...baseState,
-                                  subject: baseState.subject || activePreDraft.subject,
-                                  body: editablePreDraftBody
-                                })
+                                openComposer(
+                                  buildAIDraftSendPayload({
+                                    thread: selectedThread,
+                                    latestMsg: draftMessage,
+                                    bodyText: editablePreDraftBody,
+                                    fallbackSubject: activePreDraft.subject,
+                                    settings
+                                  }).composerFallback
+                                )
                                 setLocalPreDraft(null)
                                 await window.glassmail.deletePreDraft(selectedThread.id)
                                 await refreshAll()
                               }}
                               onRegenerate={() => void generateAIDraft()}
                               onToggleAlwaysAutoDraft={async () => {
-                                const latestMsg = selectedThread.messages[selectedThread.messages.length - 1]
-                                if (!latestMsg?.from.email || !settings) return
-                                const sender = latestMsg.from.email.toLowerCase()
+                                if (!draftMessage?.from.email || !settings) return
+                                const sender = draftMessage.from.email.toLowerCase()
                                 const alwaysList = settings.autopilot?.preDraftAlwaysSenders || []
                                 const isAlways = alwaysList.some((s) => s.toLowerCase() === sender)
                                 const prevSettings = settings
@@ -1905,9 +1904,8 @@ export const OutlookClassicShell: React.FC<{
                                 )
                               }}
                               onExcludeSender={async () => {
-                                const latestMsg = selectedThread.messages[selectedThread.messages.length - 1]
-                                if (!latestMsg?.from.email || !settings) return
-                                const sender = latestMsg.from.email.toLowerCase()
+                                if (!draftMessage?.from.email || !settings) return
+                                const sender = draftMessage.from.email.toLowerCase()
                                 const alwaysList = settings.autopilot?.preDraftAlwaysSenders || []
                                 const prevList = settings.autopilot?.preDraftExcludedSenders || []
                                 const nextList = Array.from(new Set([...prevList, sender]))

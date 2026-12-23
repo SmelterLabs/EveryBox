@@ -1,5 +1,16 @@
 import { daysIntoWeek, findTimeConflicts } from '@everybox/shared'
+import { recipientParts } from './composeLogic'
 import type { MobileInvite } from './demoData'
+
+/**
+ * A meeting address as it may be offered to join: the address to open and the host it leads to, read from
+ * the same match so the button can never name another one. Null for anything but a plain https address:
+ * browsers take the host after the last "@" and read a backslash as "/", so an address with either is refused.
+ */
+export function meetingLink(url: string | undefined): { url: string; host: string } | null {
+  const match = url?.match(/^https:\/\/([a-z0-9.-]+)(?::\d{1,5})?(?:[/?#][\x21-\x5b\x5d-\x7e]*)?$/i)
+  return match ? { url: match[0], host: match[1].toLowerCase() } : null
+}
 
 /** The fields of a calendar entry the layout and clash rules read. */
 export interface TimedItem {
@@ -183,9 +194,7 @@ export function parseRecipients(raw: string): { valid: string[]; invalid: string
   const valid: string[] = []
   const invalid: string[] = []
   const seen = new Set<string>()
-  for (const part of raw.split(/[,;\s]+/)) {
-    const entry = part.trim().replace(/^<|>$/g, '')
-    if (!entry) continue
+  for (const entry of recipientParts(raw)) {
     if (!EMAIL_PATTERN.test(entry)) {
       invalid.push(entry)
       continue

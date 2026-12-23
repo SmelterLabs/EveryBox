@@ -146,6 +146,50 @@ class MailEngineLimitsTest {
     assertEquals(50_000, body.length)
   }
 
+  private fun multipart(parts: List<String>): MimeMessage {
+    val body = parts.joinToString("") { "--b0undary\r\n$it\r\n" } + "--b0undary--\r\n"
+    return message("From: sender@example.com\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=b0undary", body)
+  }
+
+  @Test
+  fun aMessageOfVeryManyPartsIsReadOnlyInPart() {
+    val file = "Content-Type: image/png; name=a.png\r\nContent-Disposition: attachment; filename=a.png\r\n\r\nx"
+    val files = parse(multipart(List(5_000) { file }))["attachments"] as List<*>
+    assertTrue("${files.size} attachments", files.size in 500..1_000)
+
+    // Each text part costs a request to the server, whether or not it holds any text
+    val words = parse(multipart(List(5_000) { "Content-Type: text/plain\r\n\r\nword" }))["bodyText"] as String
+    assertTrue("${words.lines().size} text parts", words.lines().size in 10..50)
+  }
+
+  @Test
+  fun mailCountsAsMineOnlyWhereTheServerFiledIt() {
+    val mine = "From: Me <me@example.com>\r\nMessage-ID: <a@example.com>"
+    fun isSelf(role: String, headers: String) =
+      ImapSmtpEngine().parseMessage(message(headers, "hi"), role, role, 1L, "me@example.com")["isSelf"]
+    assertEquals(false, isSelf("inbox", mine))
+    assertEquals(false, isSelf("junk", mine))
+    assertEquals(true, isSelf("sent", mine))
+    assertEquals(true, isSelf("sent", "From: alias@example.com"))
+    assertEquals(true, isSelf("archive", mine))
+    assertEquals(true, isSelf("drafts", mine))
+    // A copy filed elsewhere that was delivered from outside is not mine, whatever From says
+    for (delivered in listOf("Delivered-To: me@example.com", "Return-Path: <x@example.org>", "Authentication-Results: mx.example.com; spf=fail")) {
+      assertEquals(false, isSelf("archive", "$delivered\r\n$mine"))
+    }
+  }
+
+  @Test
+  fun aMessageCarriesWhatItsMailServerSaysOfTheSenderInOrder() {
+    val headers = "Authentication-Results: mx.example.com;\r\n dkim=pass header.d=example.com\r\nX-Other: 1\r\nReceived: from a by b\r\n" +
+      "Authentication-Results: forged; dmarc=pass\r\nFrom: a@example.com"
+    assertEquals(
+      "Authentication-Results: mx.example.com;  dkim=pass header.d=example.com\nReceived: x\nAuthentication-Results: forged; dmarc=pass",
+      parse(message(headers, "hi"))["senderCheckHeaders"]
+    )
+    assertEquals("", parse(message("From: a@example.com", "hi"))["senderCheckHeaders"])
+  }
+
   @Test
   fun messageWithoutMessageIdGetsNone() {
     val missing = parse(message("From: sender@example.com\r\nSubject: Ping", "hello"))

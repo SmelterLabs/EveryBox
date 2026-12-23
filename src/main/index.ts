@@ -19,12 +19,14 @@ import {
   buildVoiceProfileDeletePrompt,
   newCloudAiProviders,
   newCredentialDestinations,
+  cleanAiSettings,
   newRemoteAiHosts,
   normalizeSafeFileIconExtension,
   parseSendEmailPayload,
   widenedMcpVisibility
 } from './security/ipc-input'
 import { connectionFailureMessage, localAiDetectUrl, parseAutopilotRule } from './security/guards'
+import { askAboutSavedOllamaCloudModel, confirmLocalAi, shareNewAccountWithAgents } from './security/consent'
 import {
   buildCancelledInviteRemovePrompt,
   buildRemoteCalendarBatchDeletePrompt,
@@ -46,10 +48,18 @@ import {
   saveOutlookComAttachment,
   sendOrSaveOutlookComMessage
 } from './mail/outlook-com-sync'
-import { SyncManager } from './mail/sync-manager'
+import { SyncManager, moveSnapshot, type ThreadMutationSnapshot } from './mail/sync-manager'
 import { harvestContacts } from './mail/contact-harvester'
 import { CalendarManager } from './calendar/calendar-manager'
-import { detectLocalAI, isAIUnconfigured, isAgentCliProvider, selectFirstRunningLocalAI } from './ai/provider'
+import { mailPasswordCalendarHost } from './calendar/caldav-sync'
+import {
+  detectLocalAI,
+  isAIUnconfigured,
+  isAgentCliProvider,
+  ollamaCloudModelInUse,
+  selectFirstRunningLocalAI,
+  setOllamaCloudRefusedHandler
+} from './ai/provider'
 import { parseGoogleOAuthClientJson } from './oauth/googleJson'
 import { DECISION_SECRET_KEYS, readDecisionApiKeys, testDecisionProvider } from './ai/decisions'
 import { TriageWorker } from './ai/triage-worker'
@@ -594,9 +604,34 @@ const ALLOWED_RENDERER_SECRET_KEY_RE =
 
 // A yes/no question shown by the main process as a native dialog. The page cannot
 // answer it, so it still protects the person if the page itself is ever compromised.
+// Runs beside the connecting account, which agents do not see until the answer
+function askToShareWithAgents(sender: Electron.WebContents, account: { id: string; email: string }): void {
+  void shareNewAccountWithAgents(db, account, (opts) => confirmInMainProcess(sender, opts))
+    .catch((err) => console.warn('[EveryBox agents]', err))
+    .finally(() => broadcastDataUpdated(['settings']))
+  broadcastDataUpdated(['settings'])
+}
+
+// Takes the words of deleted mail out of the search index, in small steps with pauses, while `mayGoOn`
+let searchIndexTidyRunning = false
+function tidySearchIndex(mayGoOn: () => boolean): void {
+  if (searchIndexTidyRunning) return
+  searchIndexTidyRunning = true
+  const step = (): void => {
+    try {
+      searchIndexTidyRunning = mayGoOn() && db.tidySearchIndex()
+    } catch (err) {
+      searchIndexTidyRunning = false
+      console.warn('[EveryBox search index]', err)
+    }
+    if (searchIndexTidyRunning) setTimeout(step, 50).unref?.()
+  }
+  step()
+}
+
 async function confirmInMainProcess(
-  sender: Electron.WebContents,
-  opts: { message: string; detail: string; confirmLabel: string }
+  sender: Electron.WebContents | null,
+  opts: { message: string; detail: string; confirmLabel: string; signal?: AbortSignal }
 ): Promise<boolean> {
   const dialogOpts: Electron.MessageBoxOptions = {
     type: 'warning',
@@ -605,9 +640,10 @@ async function confirmInMainProcess(
     cancelId: 0,
     noLink: true,
     message: opts.message,
-    detail: opts.detail
+    detail: opts.detail,
+    signal: opts.signal
   }
-  const win = BrowserWindow.fromWebContents(sender) || mainWindow
+  const win = (sender && BrowserWindow.fromWebContents(sender)) || mainWindow
   const res = win ? await dialog.showMessageBox(win, dialogOpts) : await dialog.showMessageBox(dialogOpts)
   return res.response === 1
 }
@@ -641,6 +677,7 @@ function registerIpc(): void {
       throw new TypeError('Settings must be an object.')
     }
     const currentSettings = db.getSettings()
+    cleanAiSettings(settings.ai, currentSettings.ai)
     // Email content is sent to the AI server named in settings. A new address that is not
     // on this computer needs a yes from the person, asked outside the page.
     const remoteAiHosts = newRemoteAiHosts(currentSettings.ai, settings.ai)
@@ -690,6 +727,11 @@ function registerIpc(): void {
     // Never allow agent CLI providers as unattended background failover targets.
     if (persistable.ai?.backgroundProvider && isAgentCliProvider(persistable.ai.backgroundProvider)) {
       persistable.ai = { ...persistable.ai, backgroundProvider: undefined }
+    }
+    // Confirmed above, or already before: recorded here so the page cannot claim it
+    persistable.ai = {
+      ...persistable.ai,
+      ollamaCloudApproved: ollamaCloudModelInUse(persistable.ai) ?? currentSettings.ai.ollamaCloudApproved
     }
     // Never faster than 5 seconds, whatever the page sends: this sets how often Google is called
     persistable.gmailCheckSeconds = Math.min(300, Math.max(5, Math.round(Number(settings.gmailCheckSeconds)) || 15))
@@ -800,6 +842,7 @@ function registerIpc(): void {
       }).catch(() => undefined)
     }
     db.deleteAccount(id)
+    tidySearchIndex(() => true)
     secrets.delete(`google_tokens:${id}`)
     secrets.delete(`imap_pass:${id}`)
     secrets.delete(`smtp_pass:${id}`)
@@ -825,6 +868,7 @@ function registerIpc(): void {
     }
     db.upsertAccount(account)
     if (prev && !prev.isEnabled && account.isEnabled) {
+      askToShareWithAgents(event.sender, prev)
       db.updateAccountSyncState(account.id, 'idle')
       void syncManager.syncAccount(account.id)
     } else if (
@@ -842,7 +886,7 @@ function registerIpc(): void {
     return { ok: true }
   })
 
-  ipcMain.handle('accounts:connect-gmail', async () => {
+  ipcMain.handle('accounts:connect-gmail', async (event) => {
     const settings = db.getSettings()
     const clientSecret = getGoogleOAuthClientSecret(settings, secrets)
     if (!settings.googleOAuthClientId || !clientSecret) {
@@ -862,6 +906,9 @@ function registerIpc(): void {
       const id = existing?.id || `gmail-${randomUUID().slice(0, 8)}`
       const color = existing?.color || ACCOUNT_COLORS[db.listAccounts().length % ACCOUNT_COLORS.length]
       secrets.set(`google_tokens:${id}`, JSON.stringify(tokens))
+      if (!existing?.isEnabled) {
+        askToShareWithAgents(event.sender, { id, email })
+      }
       db.upsertAccount({
         id,
         provider: 'gmail',
@@ -890,7 +937,7 @@ function registerIpc(): void {
   ipcMain.handle(
     'accounts:connect-outlook-local',
     async (
-      _,
+      event,
       input: {
         name?: string
         email: string
@@ -921,6 +968,7 @@ function registerIpc(): void {
           syncStatus: 'idle'
         }
         db.clearDemoAccounts()
+        askToShareWithAgents(event.sender, account)
         db.upsertAccount(account)
         broadcastDataUpdated(['accounts', 'folders'])
         void syncManager
@@ -937,7 +985,7 @@ function registerIpc(): void {
   ipcMain.handle(
     'accounts:add-imap',
     async (
-      _,
+      event,
       input: {
         name: string
         email: string
@@ -957,6 +1005,17 @@ function registerIpc(): void {
         icsFeedUrl?: string
       }
     ) => {
+      const calendarHost = input.caldavPassword ? null : mailPasswordCalendarHost(input.imapHost, input.caldavUrl)
+      if (
+        calendarHost &&
+        !(await confirmInMainProcess(event.sender, {
+          message: `Send this account's mail password to ${calendarHost}?`,
+          detail: `The calendar server you entered (${calendarHost}) is not your mail server (${input.imapHost}). EveryBox signs in to it with your mail password. Only continue if both belong to your mail provider.`,
+          confirmLabel: 'Use this server'
+        }))
+      ) {
+        return { ok: false, error: 'The calendar server was not confirmed. Remove its address to add the account without it.' }
+      }
       const test = await testImapConnection({
         host: input.imapHost,
         port: input.imapPort,
@@ -977,6 +1036,7 @@ function registerIpc(): void {
         secrets.set(`caldav_pass:${id}`, input.caldavPassword)
       }
 
+      askToShareWithAgents(event.sender, { id, email: input.email })
       db.upsertAccount({
         id,
         provider: 'imap',
@@ -1054,7 +1114,7 @@ function registerIpc(): void {
     if (
       !(await confirmInMainProcess(event.sender, {
         message: `Delete the folder "${preview.folderName}"?`,
-        detail: `${(input.strategy || preview.defaultStrategy) === 'delete-messages' ? `Its ${messages} are deleted too.` : `Its ${messages} are kept.`}${input.deleteChildren && preview.childCount > 0 ? ` ${preview.childCount} folder${preview.childCount === 1 ? '' : 's'} inside it are deleted too.` : ''} The folder is deleted on the server as well. This cannot be undone.`,
+        detail: `${(input.strategy || preview.defaultStrategy) === 'delete-messages' ? `Its ${messages} are deleted too.` : `Its ${messages} are kept.`}${input.deleteChildren !== false && preview.childCount > 0 ? ` ${preview.childCount} folder${preview.childCount === 1 ? '' : 's'} inside it are deleted too.` : ''} The folder is deleted on the server as well. This cannot be undone.`,
         confirmLabel: 'Delete folder'
       }))
     ) {
@@ -1151,7 +1211,7 @@ function registerIpc(): void {
     return { ok: true }
   })
 
-  ipcMain.handle('mail:move', async (_, threadIds: string[], folderRole: Folder['role'], folderName?: string) => {
+  ipcMain.handle('mail:move', async (_, threadIds: string[], folderRole: Folder['role'], folderName?: string, undo?: boolean) => {
     if (!ALLOWED_FOLDER_ROLES.has(folderRole)) {
       return { ok: false, error: 'Invalid folder role.' }
     }
@@ -1162,22 +1222,11 @@ function registerIpc(): void {
         const meta = db.getThreadMetadata(tid, { includeDuplicates: true })
         if (meta) metadataByThreadId.set(tid, meta)
       }
-      const snapshots = Array.from(metadataByThreadId.values()).map((d) => ({
-        threadId: d.id,
-        accountId: d.accountId,
-        folderRole: d.folderRole,
-        folderName: d.folderName,
-        messageRemoteIds: d.messages.map((m) => m.remoteId),
-        messageFolders: d.messages.map((m) => ({
-          id: m.id,
-          remoteId: m.remoteId,
-          messageIdHeader: m.messageIdHeader,
-          folderRole: m.folderRole,
-          folderName: m.folderName
-        }))
-      }))
+      const snapshots = Array.from(metadataByThreadId.values()).map((d) =>
+        moveSnapshot(d, undo === true ? db.messagesTrashedBefore(d.id) : undefined)
+      )
       db.runTransaction(() => {
-        db.moveThreads(threadIds, folderRole, folderName)
+        db.moveThreads(threadIds, folderRole, folderName, { undo: undo === true })
         if (folderRole === 'archive') {
           for (const tid of threadIds) {
             recordHabitForThread(tid, 'archive', { threadMetadata: metadataByThreadId.get(tid) ?? null })
@@ -1272,7 +1321,10 @@ function registerIpc(): void {
     ) {
       return { ok: false, error: 'Deleting was not confirmed.' }
     }
-    const snapshots = details
+    // From Trash or Junk only the messages in that folder go; mail of the conversation filed elsewhere stays
+    const idsIn = (role: Folder['role']): string[] => details.filter((d) => d.folderRole === role).map((d) => d.id)
+    const wholeThreads = details.filter((d) => d.folderRole !== 'trash' && d.folderRole !== 'junk')
+    const snapshots: ThreadMutationSnapshot[] = wholeThreads
       .map((d) => ({
         threadId: d.id,
         accountId: d.accountId,
@@ -1287,13 +1339,19 @@ function registerIpc(): void {
         }))
       }))
     db.runTransaction(() => {
-      db.deleteThreadsPermanently(threadIds)
+      snapshots.push(...db.deleteMessagesInFolder(idsIn('trash'), 'trash'), ...db.deleteMessagesInFolder(idsIn('junk'), 'junk'))
+      db.deleteThreadsPermanently(wholeThreads.map((d) => d.id))
       for (const tid of threadIds) {
         db.clearDraftAttachmentPaths(`draft:${tid}`)
       }
     })
     broadcastDataUpdated(['threads', 'counts'])
-    void syncManager.syncThreadMutationToRemote(threadIds, 'delete', undefined, snapshots)
+    void syncManager.syncThreadMutationToRemote(
+      snapshots.map((s) => s.threadId),
+      'delete',
+      undefined,
+      snapshots
+    )
     return { ok: true }
   })
 
@@ -1322,24 +1380,10 @@ function registerIpc(): void {
     ) {
       return { ok: false, error: `Emptying ${label} was not confirmed.` }
     }
-    const snapshots = threads
-      .map((t) => db.getThreadMetadata(t.id, { includeDuplicates: true }))
-      .filter((d): d is NonNullable<typeof d> => Boolean(d))
-      .map((d) => ({
-        threadId: d.id,
-        accountId: d.accountId,
-        folderRole: d.folderRole,
-        folderName: d.folderName,
-        messageRemoteIds: d.messages.map((m) => m.remoteId),
-        messageFolders: d.messages.map((m) => ({
-          id: m.id,
-          remoteId: m.remoteId,
-          messageIdHeader: m.messageIdHeader,
-          folderRole: m.folderRole,
-          folderName: m.folderName
-        }))
-      }))
-    db.emptyFolder(role, accountIds)
+    const snapshots = db.deleteMessagesInFolder(
+      threads.map((t) => t.id),
+      role
+    )
     broadcastDataUpdated(['threads', 'counts'])
     if (snapshots.length > 0) {
       void syncManager.syncThreadMutationToRemote(
@@ -1407,8 +1451,9 @@ function registerIpc(): void {
     const existingDraftDetail = payload.draftThreadId ? db.getThreadDetail(payload.draftThreadId) : null
     const existingDraftMsg =
       existingDraftDetail?.accountId === acc.id
-        ? existingDraftDetail.messages.find((m) => m.isDraft || m.folderRole === 'drafts') || existingDraftDetail.messages[0]
-        : null
+        ? existingDraftDetail.messages.find((m) => m.isDraft && m.remoteId === payload.draftRemoteId) ??
+          existingDraftDetail.messages.find((m) => m.isDraft)
+        : undefined
     const prevDraftThreadId = existingDraftMsg ? existingDraftDetail!.id : undefined
     const prevDraftRemoteId =
       (payload.draftRemoteId && db.hasDraftMessage(acc.id, payload.draftRemoteId)
@@ -1491,9 +1536,10 @@ function registerIpc(): void {
       }
     }
 
-    // If an existing draft row was promoted to a new remote/thread id, remove the old local copy to avoid duplicates
-    if (prevDraftThreadId && prevDraftThreadId !== draftThreadId) {
-      db.deleteThreadsPermanently([prevDraftThreadId])
+    // If an existing draft row was promoted to a new remote/thread id, remove the old local copy to avoid duplicates.
+    // Only the draft itself: a reply is saved in a conversation that holds other mail.
+    if (existingDraftMsg && prevDraftThreadId && prevDraftThreadId !== draftThreadId) {
+      db.removeLocalMessages([{ id: existingDraftMsg.id, thread_id: prevDraftThreadId }])
       db.clearDraftAttachmentPaths(`draft:${prevDraftThreadId}`, acc.id)
     } else if (prevDraftRemoteId && prevDraftRemoteId !== draftRemoteId) {
       db.removeLocalMessagesByRemoteIds(acc.id, [prevDraftRemoteId], 'drafts')
@@ -1695,8 +1741,13 @@ function registerIpc(): void {
     const account = db.getAccount(input.accountId)
     if (!account) return { ok: false, error: 'Account not found.' }
 
+    // A mail server can give an IMAP message's number to another message later, so its file is kept under the stored message
+    const remoteMessageId =
+      account.provider === 'imap' && input.remoteMessageId
+        ? JSON.stringify(db.db.prepare('SELECT id FROM messages WHERE account_id = ? AND remote_id = ? ORDER BY id').all(account.id, input.remoteMessageId))
+        : input.remoteMessageId
     // The folder is a hex digest and the sanitized name has no separators, so neither leaves the cache
-    const dest = join(ATTACHMENT_CACHE_DIR, attachmentCacheKey({ ...input, filename: safeName }), safeName) // nosemgrep: javascript.lang.security.audit.path-traversal.path-join-resolve-traversal.path-join-resolve-traversal
+    const dest = join(ATTACHMENT_CACHE_DIR, attachmentCacheKey({ ...input, remoteMessageId, filename: safeName }), safeName) // nosemgrep: javascript.lang.security.audit.path-traversal.path-join-resolve-traversal.path-join-resolve-traversal
     await mkdir(dirname(dest), { recursive: true })
 
     const cached = await stat(dest).then(
@@ -1720,9 +1771,10 @@ function registerIpc(): void {
         const uid = Number(input.remoteMessageId)
         const buf = await fetchImapAttachment(account, secrets, {
           uid,
-          folderRole: input.folderRole || 'inbox',
+          folderRole: input.folderRole,
           folderName: input.folderName,
-          filename: input.filename
+          filename: input.filename,
+          db
         })
         if (!buf || buf.length === 0) {
           return { ok: false, error: 'Could not download attachment from IMAP server.' }
@@ -1887,7 +1939,11 @@ function registerIpc(): void {
   ipcMain.handle('mail:subscriptions', (_, accountIds?: string[]) => db.listSubscriptions(accountIds))
   ipcMain.handle('mail:scheduled-list', (_, accountIds?: string[]) => db.listScheduledEmails(accountIds))
   ipcMain.handle('mail:scheduled-cancel', (_, id: string) => {
-    db.updateScheduledStatus(id, 'cancelled')
+    if (syncManager.isSendingScheduled(id)) return { ok: false, error: 'This message is already being sent.' }
+    const item = db.cancelScheduledEmail(id)
+    if (!item) return { ok: false, error: 'This message has already been sent or cancelled.' }
+    // Its files go into the draft it becomes, so they can still be attached until the app closes
+    for (const att of item.attachments || []) if (att.localPath) authorizedLocalAttachmentPaths.add(att.localPath)
     db.clearDraftAttachmentPaths(`scheduled:${id}`)
     broadcastDataUpdated(['threads', 'counts'])
     return { ok: true }
@@ -2067,6 +2123,7 @@ function registerIpc(): void {
       ? Array.from(new Set(eventIds.filter((id): id is string => typeof id === 'string' && id.length > 0)))
       : []
     if (uniqueIds.length === 0) return { ok: true }
+    // Only an event that was looked at here is settled; one the store does not have is asked about when deleted
     const items = uniqueIds
       .map((id) => {
         const storedEvent = db.getCalendarEventById(id)
@@ -2083,8 +2140,8 @@ function registerIpc(): void {
       return { ok: false, error: 'Deleting was not confirmed.' }
     }
     const expiresAt = Date.now() + 60_000
-    for (const id of uniqueIds) {
-      confirmedCalendarDeletes.set(id, expiresAt)
+    for (const { event: storedEvent } of items) {
+      confirmedCalendarDeletes.set(storedEvent.id, expiresAt)
     }
     return { ok: true }
   })
@@ -2195,13 +2252,16 @@ function registerIpc(): void {
       )
     }
   )
-  ipcMain.handle('ai:auto-detect-and-select', async () => {
+  ipcMain.handle('ai:auto-detect-and-select', async (event) => {
     const currentSettings = db.getSettings()
     const status = await detectLocalAI(currentSettings.ai, secrets)
     const picked = selectFirstRunningLocalAI(status, currentSettings.ai)
     if (picked) {
+      if (!(await confirmLocalAi(picked, (opts) => confirmInMainProcess(event.sender, opts)))) {
+        return { ok: true, configured: false, declined: true, status }
+      }
       db.saveSettings({
-        ...currentSettings,
+        ...db.getSettings(),
         aiAutoDetectDone: true,
         ai: picked.ai
       })
@@ -2282,7 +2342,7 @@ function registerIpc(): void {
   })
   ipcMain.handle(
     'ai:draft',
-    (_, opts: { accountId: string; threadId?: string; instruction: string; voiceProfileId?: string }) =>
+    (_, opts: { accountId: string; threadId?: string; recipientEmails?: string[]; instruction: string; voiceProfileId?: string }) =>
       draftVoiceMatchedReply({ ...opts, db, secrets })
   )
 
@@ -2438,7 +2498,8 @@ function registerIpc(): void {
   // ---- Autopilot Rules & Logs ----
   // A paired phone uses the same assistant and rule compiler as this window
   companionBridge.setAssistantAccess({
-    ask: (question, accountIds, about, history) => askInboxAssistant(question, accountIds, db, secrets, about, history),
+    ask: (question, accountIds, about, history, phone) =>
+      askInboxAssistant(question, accountIds, db, secrets, about, history, undefined, phone),
     compileRule: (prompt) => compileNaturalLanguageRule(prompt, db, secrets),
     ruleSaved: (ruleId) => clearProcessedRuleCache(ruleId)
   })
@@ -2795,7 +2856,28 @@ if (!gotSingleInstanceLock) {
     () => broadcastDataUpdated(['threads', 'counts', 'accounts', 'folders']),
     calendarManager
   )
+  companionBridge.setPairingConfirmation(async ({ deviceName, code, signal }) => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      if (mainWindow.isMinimized()) mainWindow.restore()
+      mainWindow.show()
+      mainWindow.focus()
+    }
+    return confirmInMainProcess(null, {
+      message: `Pair this phone?  ${code}`,
+      detail: `“${deviceName}” wants to read, send and delete mail through this computer.\n\nPair it only if EveryBox on your phone shows the same code: ${code}. If your phone shows another code or none, choose Cancel.`,
+      confirmLabel: 'Codes match, pair',
+      signal
+    })
+  })
   syncManager.setOnThreadsSynced((threadIds) => triageWorker.enqueueThreads(threadIds))
+
+  setOllamaCloudRefusedHandler(() => {
+    void askAboutSavedOllamaCloudModel(db, (opts) => confirmInMainProcess(null, opts)).then((yes) => {
+      if (!yes) return
+      broadcastDataUpdated(['settings'])
+      triageWorker.enqueueRecentInbox(40)
+    })
+  })
 
   registerIpc()
   createWindow()
@@ -2813,10 +2895,17 @@ if (!gotSingleInstanceLock) {
       } else {
         db.backfillContactsFromMessages()
       }
+      db.forgetMissingThreads()
     } catch (err) {
       console.warn('[EveryBox contacts backfill]', err)
     }
   }, 2_000)
+
+  // Now and then a step waits on the disk for a second, so this runs while nobody is at the computer
+  const tidyTimer = setInterval(() => {
+    if (powerMonitor.getSystemIdleTime() >= 120) tidySearchIndex(() => powerMonitor.getSystemIdleTime() >= 120)
+  }, 10 * 60_000)
+  tidyTimer.unref?.()
 
   // Periodically prune cached attachments by age and total size during multi-day sessions
   const attachmentPruneTimer = setInterval(() => {
@@ -2842,11 +2931,14 @@ if (!gotSingleInstanceLock) {
           return
         }
         const picked = status ? selectFirstRunningLocalAI(status, latest.ai) : null
-        if (picked) {
-          db.saveSettings({ ...latest, aiAutoDetectDone: true, ai: picked.ai })
+        const use = picked && mainWindow ? await confirmLocalAi(picked, (opts) => confirmInMainProcess(mainWindow!.webContents, opts)) : false
+        // Settings may have changed while the question was open
+        const current = db.getSettings()
+        if (picked && use && isAIUnconfigured(current.ai)) {
+          db.saveSettings({ ...current, aiAutoDetectDone: true, ai: { ...current.ai, ...picked.ai } })
           broadcastDataUpdated(['settings'])
         } else {
-          db.saveSettings({ ...latest, aiAutoDetectDone: true })
+          db.saveSettings({ ...current, aiAutoDetectDone: true })
         }
       } catch {
         // Non-fatal: startup continues cleanly without AI configured

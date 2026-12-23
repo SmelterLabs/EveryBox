@@ -179,6 +179,61 @@ describe('adding a received invite to the calendar', () => {
     expect(stored.attendees).toEqual([])
   })
 
+  it('keeps whose meeting it is on a calendar of this computer, when the organizer sent it', async () => {
+    db.upsertAccount(account({ provider: 'imap' }))
+    storeInviteMessage(invite())
+    const res = await new CalendarManager(db, {} as never).addInvite('acc-1|thread-1', 'acc-1|msg-1')
+    expect(db.getCalendarEventById(res.id!)).toMatchObject({
+      remoteId: 'invite-uid@example.invalid',
+      organizer: { name: 'Boss', email: 'boss@example.com' },
+      meetingUrl: 'https://meet.example.com/abc-defg-hij',
+      attendees: []
+    })
+    expect(shownInvite()).toMatchObject({ calendarEventId: res.id, organizerEmail: 'boss@example.com' })
+    expect(shownInvite().calendarMismatch).toBeUndefined()
+
+    // Nothing updates this copy, so the organizer's new time is offered to be added, not shown as on the calendar
+    const matchAt = (start?: number) =>
+      db.findCalendarEventForInvite('acc-1', 'invite-uid@example.invalid', start, 'Weekly sync', ['boss@example.com'])?.id
+    expect(matchAt(START + 3 * 3600_000)).toBeUndefined()
+    expect(matchAt(START)).toBe(res.id)
+    expect(matchAt()).toBe(res.id)
+  })
+
+  it.each([
+    ['a stranger', 'x@else.example', {}],
+    ['a forged address', 'boss@example.com', { senderRefused: true }]
+  ])('does not name the organizer an invite from %s claims', async (_label, from, more) => {
+    db.upsertAccount(account({ provider: 'imap' }))
+    storeInviteMessage(invite(more), from)
+    const res = await new CalendarManager(db, {} as never).addInvite('acc-1|thread-1', 'acc-1|msg-1')
+    const stored = db.getCalendarEventById(res.id!)!
+    expect(stored.organizer?.email).toBe('me@example.com')
+    expect(stored.remoteId).not.toBe('invite-uid@example.invalid')
+  })
+
+  it("moves the person's copy to the organizer's new time, and nobody else's", async () => {
+    db.upsertAccount(account({ provider: 'imap' }))
+    const manager = new CalendarManager(db, {} as never)
+    const add = async (hours: number, more: Partial<CalendarInvite> = {}, from?: string) => {
+      const at = START + hours * 3600_000
+      // Each comes in a message of its own
+      db.db.exec('DELETE FROM messages')
+      storeInviteMessage(invite({ startIso: new Date(at).toISOString(), endIso: new Date(at + 30 * 60_000).toISOString(), ...more }), from)
+      return (await manager.addInvite('acc-1|thread-1', 'acc-1|msg-1')).id
+    }
+    const times = () => db.listCalendarEvents(START - 86_400_000, START + 7 * 86_400_000).map((e) => (e.startAt - START) / 3600_000)
+    const first = await add(0)
+    expect(await add(2)).toBe(first)
+    expect(times()).toEqual([2])
+    // A stranger's own meeting that uses the same id
+    expect(await add(4, { organizerEmail: 'x@else.example' }, 'x@else.example')).not.toBe(first)
+    expect(times()).toEqual([2, 4])
+    // One date of a series
+    expect(await add(6, { rawIcs: 'BEGIN:VEVENT\r\nRECURRENCE-ID:20300101T100000Z\r\nEND:VEVENT' })).not.toBe(first)
+    expect(times()).toEqual([2, 4, 6])
+  })
+
   it('does nothing for a message that has no invite', async () => {
     db.upsertAccount(account())
     storeInviteMessage(undefined as unknown as CalendarInvite)
@@ -262,6 +317,22 @@ describe('invite card matched to a calendar event', () => {
     expect(inv.meetingUrl).toBe('https://meet.example.com/abc-defg-hij')
     expect(inv.calendarEventId).toBeTruthy()
     expect(inv.calendarMismatch).toBe(true)
+  })
+
+  it('flags a new time from an address the mail server knows to be forged, and believes the real organizer', () => {
+    db.upsertAccount(account())
+    storeCalendarEvent({ remoteId: 'invite-uid@example.invalid' })
+    const later = { startIso: new Date(Date.now() + 9 * 86_400_000).toISOString(), endIso: new Date(Date.now() + 9 * 86_400_000 + 3_600_000).toISOString() }
+    storeInviteMessage(invite({ ...later, organizerEmail: 'boss@example.com', senderRefused: true }), 'boss@example.com')
+    expect(shownInvite().calendarMismatch).toBe(true)
+  })
+
+  it('believes a new time from the organizer when no server spoke against the sender', () => {
+    db.upsertAccount(account())
+    storeCalendarEvent({ remoteId: 'invite-uid@example.invalid' })
+    const later = { startIso: new Date(Date.now() + 9 * 86_400_000).toISOString(), endIso: new Date(Date.now() + 9 * 86_400_000 + 3_600_000).toISOString() }
+    storeInviteMessage(invite({ ...later, organizerEmail: 'boss@example.com' }), 'boss@example.com')
+    expect(shownInvite().calendarMismatch).toBeUndefined()
   })
 
   it('flags an invite whose organizer differs from the calendar event organizer', () => {
@@ -384,9 +455,10 @@ describe.runIf(process.platform === 'win32')('Classic Outlook field limits in Wi
       "  New-Object psobject -Property @{ Class = 43; EntryID = \"entry-$n\"; ReceivedTime = (Get-Date).AddMinutes(-$n); FlagStatus = 0; UnRead = $true; ConversationID = \"conv-$n\"; SenderEmailType = 'SMTP'; SenderEmailAddress = 'sender@example.invalid'; SenderName = 'Sender'; Subject = $subject; Body = 'Plain body'; HTMLBody = $html; Recipients = @($rcpts); Attachments = (New-Object psobject -Property @{ Count = 0 }) }",
       '}',
       "$crowd = @(1..2200 | ForEach-Object { New-Rcpt (\"'\" * 400) })",
+      "$crowded = New-Mail 6 'Crowded' $big $crowd; $crowded.Body = $big",
       "$script:inbox = New-Object psobject -Property @{ Name = 'Inbox'; FolderPath = '\\\\me@example.com\\Inbox'; UnReadItemCount = 6; Folders = @(); Items = @(",
       "  (New-Mail 1 'Normal' '<p>Hello & welcome</p>' @(New-Rcpt 'Pat')), (New-Mail 2 'Word HTML' $wordHtml @()), (New-Mail 3 'Big 1' $big @()), (New-Mail 4 'Big 2' $big @()),",
-      "  (New-Mail 5 (\"'\" * 50000) '<p>x</p>' @()), (New-Mail 6 'Crowded' '<p>y</p>' $crowd)",
+      "  (New-Mail 5 (\"'\" * 50000) '<p>x</p>' @()), $crowded",
       ') }',
       '$store = New-Object psobject',
       '$store | Add-Member -MemberType ScriptMethod -Name GetDefaultFolder -Value { param($id) if ($id -eq 6) { $script:inbox } else { $null } }',
@@ -558,6 +630,79 @@ describe.runIf(process.platform === 'win32')('Classic Outlook field limits in Wi
     expect(daily[0].description.length).toBeGreaterThan(10_000)
     expect(escapedJsonBytes(daily[0].description)).toBeLessThanOrEqual(98304)
     expect(events.find((e) => e.title === 'Dentist')).toMatchObject({ location: 'Main St', description: 'Bring card', readOnly: true })
+  }, 120_000)
+})
+
+describe.runIf(process.platform === 'win32')('importing meetings with many guests from Classic Outlook', () => {
+  // Every reading of a guest list leaves a line in the file; $slow makes each one take a while
+  const outlookWith = (appointments: string, slowMs = 0): string =>
+    [
+      `function New-Appt($uid, $subject, $day, $state, $guests) {`,
+      "  $a = New-Object psobject -Property @{ GlobalAppointmentID = $uid; Subject = $subject; Location = 'Room'; Body = \"About $subject\"; Start = (Get-Date).Date.AddDays($day).AddHours(9); End = (Get-Date).Date.AddDays($day).AddHours(10); AllDayEvent = $false; Organizer = 'Host'; RecurrenceState = $state; RequiredAttendees = ''; OptionalAttendees = ''; MeetingStatus = 1; BusyStatus = 2; ResponseStatus = 0; Guests = $guests }",
+      `  $a | Add-Member -MemberType ScriptProperty -Name Recipients -Value { Add-Content -LiteralPath $env:EVERYBOX_TEST_MARK -Value $this.Subject; Start-Sleep -Milliseconds ${slowMs}; 1..$this.Guests | ForEach-Object { New-Object psobject -Property @{ Name = "g$_"; Address = "g$_@example.invalid"; Type = 1; MeetingResponseStatus = 0 } } } -PassThru`,
+      '}',
+      `$script:occ = @(${appointments})`,
+      '$items = New-Object psobject -Property @{ IncludeRecurrences = $false }',
+      '$items | Add-Member -MemberType ScriptMethod -Name Sort -Value { param($k) }',
+      '$items | Add-Member -MemberType ScriptMethod -Name Restrict -Value { param($f) $script:occ }',
+      "$script:fakeNs = New-Object psobject -Property @{ Folders = @(New-Object psobject -Property @{ FolderPath = '\\\\me@example.com\\Calendar'; Name = 'Calendar'; Folders = @(); Items = $items }) }",
+      '$outlook = New-Object psobject',
+      '$outlook | Add-Member -MemberType ScriptMethod -Name GetNamespace -Value { param($n) $script:fakeNs }'
+    ].join('\r\n')
+  const run = async (readSeconds?: number, maxEvents?: number) => {
+    const acc = account({ provider: 'outlook-local' })
+    db.upsertAccount(acc)
+    const res = await importOutlookCalendar('\\\\me@example.com\\Calendar', acc, db, readSeconds, maxEvents)
+    return { res, events: db.listCalendarEvents(Date.now() - 86_400_000, Date.now() + 400 * 86_400_000, ['acc-1']) }
+  }
+  let mark: string
+  beforeEach(() => {
+    mark = join(dir, 'guest-lists.txt')
+    process.env.EVERYBOX_TEST_MARK = mark
+  })
+  afterEach(() => {
+    delete process.env.EVERYBOX_TEST_MARK
+  })
+
+  it('reads the guests of a series once, and those of a changed date on their own', async () => {
+    fake.outlook = outlookWith("(1..40 | ForEach-Object { New-Appt 's' 'Daily' $_ 2 3 }) + @(New-Appt 's' 'Moved' 41 3 5)")
+    const { res, events } = await run()
+    expect(res).toMatchObject({ ok: true, imported: 41 })
+    expect(readFileSync(mark, 'utf8').trim().split(/\r?\n/)).toEqual(['Daily', 'Moved'])
+    expect(events.filter((e) => e.title === 'Daily').map((e) => [e.attendees.length, e.description])).toEqual(Array(40).fill([3, 'About Daily']))
+    expect(events.find((e) => e.title === 'Moved')!.attendees).toHaveLength(5)
+  }, 60_000)
+
+  it('takes the address of an organizer Outlook gives only by name from the guest it marks as the organizer', async () => {
+    fake.outlook = outlookWith("@(New-Appt 'u' 'Review' 3 0 3)").replace('MeetingResponseStatus = 0', 'MeetingResponseStatus = [int]($_ -eq 2)')
+    const { events } = await run()
+    expect(events[0].organizer).toEqual({ name: 'Host', email: 'g2@example.invalid' })
+  }, 60_000)
+
+  it('keeps what it read when time runs out, and what it had from there on', async () => {
+    fake.outlook = outlookWith("(1..3 | ForEach-Object { New-Appt \"u$_\" \"Old $_\" ($_ * 10) 0 1 })")
+    const { events: old } = await run()
+    const calledOff = { ...old[2], id: 'called-off', title: 'Called off', status: 'cancelled' as const }
+    const farAway = { ...old[2], id: 'far-away', title: 'Far away', startAt: Date.now() + 500 * 86_400_000, endAt: Date.now() + 501 * 86_400_000 }
+    for (const e of [calledOff, farAway]) db.upsertCalendarEvent(e)
+    fake.outlook = outlookWith("(1..3 | ForEach-Object { New-Appt \"u$_\" \"New $_\" ($_ * 10) 0 1 })", 3000)
+    const { res, events } = await run(2)
+    expect(res).toMatchObject({ ok: true, imported: 1, notice: expect.stringMatching(/later events stay/) })
+    expect(events.map((e) => e.title)).toEqual(['New 1', 'Old 2', 'Old 3'])
+    expect(db.getCalendarEventById('called-off')?.status).toBe('cancelled')
+    expect(db.getCalendarEventById('far-away')).toBeTruthy()
+  }, 60_000)
+
+  it('keeps what it had after the last event one import reads, and removes what is gone before it', async () => {
+    const many = (n: number): string => outlookWith(`(1..${n} | ForEach-Object { New-Appt "u$_" "Event $_" $_ 0 0 })`)
+    fake.outlook = many(2)
+    const { events } = await run()
+    const later = { ...events[0], id: 'later', startAt: Date.now() + 300 * 86_400_000, endAt: Date.now() + 301 * 86_400_000 }
+    for (const e of [later, { ...events[0], id: 'gone' }]) db.upsertCalendarEvent(e)
+    fake.outlook = many(41)
+    const { res } = await run(undefined, 40)
+    expect(res).toMatchObject({ ok: true, imported: 40, notice: expect.any(String) })
+    expect([db.getCalendarEventById('later'), db.getCalendarEventById('gone')].map(Boolean)).toEqual([true, false])
   }, 120_000)
 })
 

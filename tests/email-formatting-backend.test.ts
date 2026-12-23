@@ -203,6 +203,7 @@ describe('AI writer stripQuotedReply and style samples', () => {
         {
           from: { name: 'Sam', email: 'sam@example.com' },
           isSent: false,
+          senderVerified: true,
           bodyText: 'Does Thursday at 2pm work?'
         } as Message
       ],

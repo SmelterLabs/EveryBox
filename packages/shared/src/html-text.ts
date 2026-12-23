@@ -5,11 +5,13 @@ const MAX_HTML_TEXT_INPUT = 200_000
 
 // Elements whose content is never text. A closing tag is looked for at most once per element
 // kind: when it is missing, later openings of that kind are plain tags, so nothing is rescanned.
-const SKIPPED_CONTENT: Record<string, RegExp> = {
-  style: /<\/style>/gi,
-  script: /<\/script>/gi,
-  head: /<\/head>/gi
-}
+// The sender chooses the tag names looked up here, so this is a Map: a plain object would also
+// answer for names every object has, such as `constructor`.
+const SKIPPED_CONTENT = new Map([
+  ['style', /<\/style>/gi],
+  ['script', /<\/script>/gi],
+  ['head', /<\/head>/gi]
+])
 
 export interface HtmlVisitor {
   text(text: string): void
@@ -34,7 +36,7 @@ export function walkHtml(html: string, visit: HtmlVisitor): void {
     const raw = html.slice(open, close + 1)
     const name = (raw.slice(0, 40).match(/^<(\/?[a-z][a-z0-9]*)/i)?.[1] ?? '').toLowerCase()
     i = close + 1
-    const endTag = SKIPPED_CONTENT[name]
+    const endTag = SKIPPED_CONTENT.get(name)
     if (endTag && !missingClose.has(name)) {
       endTag.lastIndex = i
       if (endTag.exec(html)) {
@@ -198,11 +200,12 @@ export function htmlToText(html: string): string {
     }
   })
 
+  // Runs of blanks become one space first: a pattern for blanks before a line break would otherwise
+  // start over at every blank of a run a sender can make as long as the input
   return decodeHtmlEntities(out)
     .replace(/\r\n?/g, '\n')
-    .replace(/[ \t]+\n/g, '\n')
-    .replace(/\n[ \t]+/g, '\n')
     .replace(/[ \t]{2,}/g, ' ')
+    .replace(/[ \t]?\n[ \t]?/g, '\n')
     .replace(/\n{3,}/g, '\n\n')
     .trim()
 }

@@ -32,6 +32,7 @@ import {
   addMonths,
   formatTimeRange,
   isOnDay,
+  meetingLink,
   startOfDay,
   weekDays,
   type CalendarViewMode
@@ -326,19 +327,19 @@ export default function CombinedCalendarScreen() {
       ? dayTimed.find((e) => e.primary.endAt > Date.now()) ?? dayTimed[0] ?? null
       : null
 
-  // The button names the host it opens, so a lookalike meeting address is visible before the tap
-  const meetingHost = (url?: string) => url?.match(/^https?:\/\/(?:[^@/?#]*@)?([^:/?#]+)/i)?.[1] ?? ''
+  // The button names the host it opens, so a lookalike meeting address is visible before the tap. When a
+  // host is too long to show, its end stays: the part that says whose it is
+  const dockedMeeting = meetingLink(dockedEvent?.primary.meetingUrl)
+  const selectedMeeting = meetingLink(selectedEvent?.primary.meetingUrl)
 
-  const handleJoinMeeting = (url?: string) => {
-    if (!url) return
+  const handleJoinMeeting = (url: string) => {
     void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light)
     void Linking.openURL(url).catch(() => {
       showToast('Could not open meeting link')
     })
   }
 
-  const handleCopyMeetingLink = async (url?: string) => {
-    if (!url) return
+  const handleCopyMeetingLink = async (url: string) => {
     await Clipboard.setStringAsync(url)
     void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success)
     showToast('Copied meeting link', undefined, 2400)
@@ -781,20 +782,20 @@ export default function CombinedCalendarScreen() {
             </Text>
           </Pressable>
           <View style={[styles.sheetActions, styles.dockedActions]}>
-            {dockedEvent.primary.meetingUrl ? (
+            {dockedMeeting ? (
               <>
                 <Pressable
-                  onPress={() => handleJoinMeeting(dockedEvent.primary.meetingUrl)}
+                  onPress={() => handleJoinMeeting(dockedMeeting.url)}
                   accessibilityRole="button"
                   style={[styles.joinBtn, { backgroundColor: theme.accentBtn }]}
                 >
                   <Video size={17} color={theme.onPrimary} strokeWidth={2.2} />
-                  <Text numberOfLines={1} style={[styles.joinBtnText, { color: theme.onPrimary }]}>
-                    Join on {meetingHost(dockedEvent.primary.meetingUrl)}
+                  <Text numberOfLines={1} ellipsizeMode="head" style={[styles.joinBtnText, { color: theme.onPrimary }]}>
+                    Join on {dockedMeeting.host}
                   </Text>
                 </Pressable>
                 <Pressable
-                  onPress={() => void handleCopyMeetingLink(dockedEvent.primary.meetingUrl)}
+                  onPress={() => void handleCopyMeetingLink(dockedMeeting.url)}
                   accessibilityRole="button"
                   accessibilityLabel="Copy meeting link"
                   style={[styles.copyLinkBtn, { backgroundColor: theme.bgMain }]}
@@ -894,20 +895,20 @@ export default function CombinedCalendarScreen() {
                 </ScrollView>
               )}
 
-              {selectedEvent.primary.meetingUrl && (
+              {selectedMeeting && (
                 <View style={[styles.sheetActions, { marginTop: 14 }]}>
                   <Pressable
-                    onPress={() => handleJoinMeeting(selectedEvent.primary.meetingUrl)}
+                    onPress={() => handleJoinMeeting(selectedMeeting.url)}
                     accessibilityRole="button"
                     style={[styles.joinBtn, { backgroundColor: theme.accentBtn }]}
                   >
                     <Video size={17} color={theme.onPrimary} />
-                    <Text numberOfLines={1} style={[styles.joinBtnText, { color: theme.onPrimary }]}>
-                      Join on {meetingHost(selectedEvent.primary.meetingUrl)}
+                    <Text numberOfLines={1} ellipsizeMode="head" style={[styles.joinBtnText, { color: theme.onPrimary }]}>
+                      Join on {selectedMeeting.host}
                     </Text>
                   </Pressable>
                   <Pressable
-                    onPress={() => void handleCopyMeetingLink(selectedEvent.primary.meetingUrl)}
+                    onPress={() => void handleCopyMeetingLink(selectedMeeting.url)}
                     accessibilityRole="button"
                     accessibilityLabel="Copy meeting link"
                     style={[styles.copyLinkBtn, { backgroundColor: theme.bgMain }]}
@@ -1204,7 +1205,7 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     gap: 8
   },
-  joinBtnText: { fontSize: 14, fontWeight: '700' },
+  joinBtnText: { fontSize: 14, fontWeight: '700', flexShrink: 1 },
   copyLinkBtn: {
     width: 48,
     height: 48,

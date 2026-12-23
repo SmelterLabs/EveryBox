@@ -16,6 +16,7 @@ import {
 } from './AISetupCard'
 import type { WaitingOnYouItem } from '../../../shared/types'
 import { meetingLinkHost, mergeDuplicateEvents, type RichCalendarEvent } from './calendar/eventUtils'
+import { normalizeAnchorHttpHref } from '../utils/linkify'
 
 export const TodayBrief: React.FC = () => {
   const {
@@ -247,6 +248,9 @@ export const TodayBrief: React.FC = () => {
                   <span className="font-mono font-semibold" style={{ color: 'var(--accent-text)' }}>
                     {t.signInCode}
                   </span>
+                  <span className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                    from {t.latestFrom.email.split('@').pop()}
+                  </span>
                   <Copy size={12} style={{ color: 'var(--text-muted)' }} />
                 </button>
               ))}
@@ -287,6 +291,7 @@ export const TodayBrief: React.FC = () => {
             <div className="space-y-1.5">
               {mergedTodayEvents.slice(0, 5).map((item) => {
                 const ev = item.primary
+                const meetingUrl = ev.meetingUrl && normalizeAnchorHttpHref(ev.meetingUrl)
                 return (
                 <div
                   key={ev.id}
@@ -333,13 +338,13 @@ export const TodayBrief: React.FC = () => {
                       </div>
                     </div>
                   </div>
-                  {ev.meetingUrl && (
+                  {meetingUrl && (
                     <button
                       onClick={(e) => {
                         e.stopPropagation()
-                        void window.glassmail.openExternal(ev.meetingUrl!)
+                        void window.glassmail.openExternal(meetingUrl)
                       }}
-                      title={`Opens ${meetingLinkHost(ev.meetingUrl)}`}
+                      title={`Opens ${meetingLinkHost(meetingUrl)}`}
                       className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-medium"
                       style={{ background: 'var(--accent-soft)', color: 'var(--accent-text)' }}
                     >

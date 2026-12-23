@@ -12,7 +12,7 @@ import {
   View
 } from 'react-native'
 import { useLocalSearchParams, useRouter } from 'expo-router'
-import { takeComposeAccount } from '../src/data/composeHandoff'
+import { takeCompose } from '../src/data/composeHandoff'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import * as Haptics from 'expo-haptics'
 import {
@@ -30,7 +30,7 @@ import {
   Trash2,
   X
 } from 'lucide-react-native'
-import { getThemeTokens, hexToRgba } from '@everybox/shared'
+import { getThemeTokens, hexToRgba, stripHiddenCharacters } from '@everybox/shared'
 import { rewriteDraftAi } from '../src/ai/mobileAi'
 import { getDraft, loadThreadMessages } from '../src/db/mobileDatabase'
 import { useMobileStore } from '../src/store/useMobileStore'
@@ -53,7 +53,13 @@ import {
   formatScheduleLabel,
   hasRichHtmlDraft,
   insertAtCursor,
+  isPlainAddress,
+  answerRecipients,
+  linkRecipients,
+  messageToAnswer,
+  recipientsIn,
   scheduleTimeError,
+  splitQuotedText,
   type OutgoingAttachment
 } from '../src/data/composeLogic'
 import { useExtrasStore } from '../src/store/useExtrasStore'
@@ -99,13 +105,6 @@ function formatForwardSubject(subject: string): string {
   return /^(?:fwd|fw):/i.test(trimmed) ? trimmed : `Fwd: ${trimmed}`
 }
 
-function hasValidRecipientEmail(raw: string): boolean {
-  return raw
-    .split(/[,;\s]+/)
-    .map((s) => s.trim())
-    .some((token) => /^[^\s@,;]+@[^\s@,;]+\.[^\s@,;]+$/.test(token) || /^[^\s@,;]+@[^\s@,;]+$/.test(token))
-}
-
 function buildQuotedBody(msg: MobileThreadItem['messages'][number] | undefined): string {
   if (!msg) return ''
   const header = `On ${msg.dateLabel} at ${msg.timeLabel}, ${msg.fromName} <${msg.fromEmail}> wrote:`
@@ -145,11 +144,11 @@ function deriveReplyRecipients(
 ): { to: string; cc: string } {
   if (mode === 'forward') return { to: '', cc: '' }
   const latestMessage = messages[messages.length - 1]
-  const latestExternal = [...messages].reverse().find((m) => !m.isSelf) ?? latestMessage
-  const primarySender = latestExternal?.fromEmail || thread.latestFrom.email
+  const latestExternal = messageToAnswer(messages, thread.accountEmail)
+  const answered = latestExternal ? answerRecipients(latestExternal, thread.accountEmail) : [thread.latestFrom]
 
   if (mode !== 'replyAll') {
-    return { to: primarySender, cc: '' }
+    return { to: answered.map((p) => p.email).join(', '), cc: '' }
   }
 
   const ownEmail = thread.accountEmail.trim().toLowerCase()
@@ -166,7 +165,7 @@ function deriveReplyRecipients(
     target.push(clean)
   }
 
-  pushUnique(toList, primarySender)
+  for (const addr of answered) pushUnique(toList, addr.email)
   for (const addr of latestMessage?.toAddresses ?? []) pushUnique(toList, addr.email)
   if (latestExternal && latestExternal !== latestMessage) {
     for (const addr of latestExternal.toAddresses ?? []) pushUnique(toList, addr.email)
@@ -180,25 +179,21 @@ function deriveReplyRecipients(
 }
 
 export default function ComposerScreen() {
-  // Any app, web page or email can open this screen with these params, so none of them may pick
-  // the sending account or a recipient the user did not see: a reply names its thread, and the
-  // account and recipient come from that thread.
+  // Any app, web page or email can open this screen with these params, so there is none for the
+  // sending account, Cc, Bcc or the message being answered: a reply names its thread, and all of that
+  // comes from the thread. What a link did fill in is marked as such on the screen.
   const params = useLocalSearchParams<{
     draftId?: string
     sourceDraftThreadId?: string
     sourceDraftMessageId?: string
     threadId?: string
     to?: string
-    cc?: string
-    bcc?: string
     subject?: string
     body?: string
     mode?: string
-    inReplyTo?: string
-    references?: string
   }>()
-  // An account asked for by a screen inside the app, handed over in memory and read once
-  const [offeredAccountId] = useState(() => takeComposeAccount())
+  // The account and text a screen inside the app opened this one with, handed over in memory and read once
+  const [offered] = useState(() => takeCompose())
   const router = useRouter()
   const insets = useSafeAreaInsets()
 
@@ -258,11 +253,13 @@ export default function ComposerScreen() {
 
   const replyMessages = useMemo(() => {
     if (!replyThread) return []
-    if (isDemoMode || replyThread.messages.length > 0) return replyThread.messages
+    if (isDemoMode) return replyThread.messages
     try {
-      return loadThreadMessages(replyThread.id)
+      // A reply sent a moment ago is only in the thread itself until the next sync
+      const stored = loadThreadMessages(replyThread.id)
+      return [...stored, ...replyThread.messages.filter((m) => !stored.some((s) => s.id === m.id))]
     } catch {
-      return []
+      return replyThread.messages
     }
   }, [replyThread, isDemoMode])
 
@@ -270,15 +267,15 @@ export default function ComposerScreen() {
   const latestReplyMsg = replyMessages[replyMessages.length - 1]
 
   const derivedRecipients = useMemo(() => {
-    if (!replyThread) return { to: params.to || '', cc: params.cc || '' }
+    if (!replyThread) return { to: linkRecipients(params.to), cc: '' }
     return deriveReplyRecipients(replyThread, replyMessages, mode)
-  }, [replyThread, replyMessages, mode, params.to, params.cc])
+  }, [replyThread, replyMessages, mode, params.to])
 
   const initialAccId =
     existingDraft?.accountId ||
     sourceDraftThread?.accountId ||
     replyThread?.accountId ||
-    (offeredAccountId && accounts.some((a) => a.id === offeredAccountId && a.isEnabled) ? offeredAccountId : undefined) ||
+    accounts.find((a) => a.id === offered.accountId && a.isEnabled)?.id ||
     (focusAccountId !== 'all' ? focusAccountId : accounts[0]?.id) ||
     'acc-work'
 
@@ -296,7 +293,8 @@ export default function ComposerScreen() {
   const initialBody = (() => {
     if (existingDraft) return existingDraft.bodyText
     if (sourceDraftMsg) return sourceDraftMsg.body || ''
-    if (params.body !== undefined && params.body !== '') return params.body
+    if (offered.body) return offered.body
+    if (params.body) return params.body
     if (replyThread) {
       if (mode === 'forward') return buildForwardedBody(replyThread.subject, latestReplyMsg)
       if (mode === 'reply' || mode === 'replyAll') return buildQuotedBody(latestReplyMsg)
@@ -318,19 +316,18 @@ export default function ComposerScreen() {
     ? existingDraft.bccText
     : sourceDraftMsg
       ? (sourceDraftMsg.bccAddresses ?? []).map((a) => a.email).filter(Boolean).join(', ')
-      : params.bcc || ''
+      : ''
 
   const latestSourceExternal = sourceDraftIsReply
     ? [...sourceDraftMessages].reverse().find((m) => m.id !== sourceDraftMsg?.id && !m.isSelf)
     : undefined
   const effectiveInReplyTo =
     existingDraft?.inReplyTo ||
-    params.inReplyTo ||
     latestSourceExternal?.messageIdHeader ||
-    (mode === 'reply' || mode === 'replyAll' ? latestReplyMsg?.messageIdHeader : undefined) ||
+    latestReplyMsg?.messageIdHeader ||
     undefined
   const effectiveReferences =
-    existingDraft?.referencesHeader || params.references || effectiveInReplyTo || undefined
+    existingDraft?.referencesHeader || effectiveInReplyTo || undefined
 
   const draftIdRef = useRef<string>(
     existingDraft?.id || params.draftId || `draft-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`
@@ -390,15 +387,17 @@ export default function ComposerScreen() {
   const activeAccount = accounts.find((a) => a.id === accountId) || accounts[0]
   const modeLabel = sourceDraftMsg ? 'Draft' : replyThread ? formatModeLabel(mode) : 'New Message'
   const filledByLink =
-    !replyThread && !existingDraft && !sourceDraftMsg && Boolean(params.to || params.subject || params.body)
+    !existingDraft &&
+    !sourceDraftMsg &&
+    Boolean((!replyThread && params.to) || params.subject || (params.body && !offered.body))
 
   const hasDraftContent = Boolean(
     toInput.trim() || ccInput.trim() || bccInput.trim() || subject.trim() || body.trim()
   )
 
-  const toSuggestions = useRecipientSuggestions(toInput, focusedField === 'to', activeAccount?.email ?? '')
-  const ccSuggestions = useRecipientSuggestions(ccInput, focusedField === 'cc', activeAccount?.email ?? '')
-  const bccSuggestions = useRecipientSuggestions(bccInput, focusedField === 'bcc', activeAccount?.email ?? '')
+  const toSuggestions = useRecipientSuggestions(toInput, focusedField === 'to', activeAccount)
+  const ccSuggestions = useRecipientSuggestions(ccInput, focusedField === 'cc', activeAccount)
+  const bccSuggestions = useRecipientSuggestions(bccInput, focusedField === 'bcc', activeAccount)
 
   // Files are sent by the desktop, or by this device for a Google account; other accounts signed in
   // directly on the device cannot carry them yet
@@ -547,14 +546,16 @@ export default function ComposerScreen() {
       setBody(TONE_REWRITES[tone])
       return
     }
-    if (!body.trim()) {
+    // Only the person's own words are rewritten; the message quoted under them stays as it was written
+    const { own, quoted } = splitQuotedText(body)
+    if (!own.trim()) {
       showToast('Write a draft first to rewrite its tone', undefined, 2000)
       return
     }
     setRewriting(true)
     try {
-      const rewritten = await rewriteDraftAi(aiConfig, body, tone)
-      setBody(rewritten)
+      const rewritten = await rewriteDraftAi(aiConfig, own, tone)
+      setBody(rewritten + quoted)
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err), undefined, 2800)
     } finally {
@@ -564,9 +565,11 @@ export default function ComposerScreen() {
 
   const handleSend = () => {
     if (!activeAccount) return
-    if (!hasValidRecipientEmail(toInput)) {
+    const recipients = [toInput, ccInput, bccInput].map(recipientsIn)
+    const unusable = recipients.flat().find((email) => !isPlainAddress(email, activeAccount.provider === 'imap'))
+    if (recipients[0].length === 0 || unusable) {
       void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error)
-      showToast('Enter a valid recipient email', undefined, 2600)
+      showToast(unusable ? `This account cannot send to "${unusable}"` : 'Enter a valid recipient email', undefined, 2600)
       return
     }
     if (scheduleAt !== null) {
@@ -915,7 +918,7 @@ export default function ComposerScreen() {
             >
               <Paperclip size={13} color={theme.accentText} strokeWidth={2.1} />
               <Text numberOfLines={1} style={[styles.keptAttName, { color: theme.textPrimary }]}>
-                {att.filename}
+                {stripHiddenCharacters(att.filename)}
               </Text>
               <Text style={[styles.keptAttSize, { color: theme.textMuted }]}>{att.sizeLabel}</Text>
               <Pressable
@@ -924,7 +927,7 @@ export default function ComposerScreen() {
                 }
                 hitSlop={8}
                 accessibilityRole="button"
-                accessibilityLabel={`Remove ${att.filename}`}
+                accessibilityLabel={`Remove ${stripHiddenCharacters(att.filename)}`}
               >
                 <X size={13} color={theme.textMuted} />
               </Pressable>

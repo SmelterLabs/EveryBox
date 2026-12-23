@@ -37,6 +37,7 @@ import {
   deleteCalDavEvent,
   exportEventsToIcs,
   ingestIcsText,
+  PLAIN_ADDRESS_RE,
   prepareForwardIcs,
   respondCalDavEvent,
   sendItipReplyEmail,
@@ -44,18 +45,19 @@ import {
   updateCalDavEvent
 } from './caldav-sync'
 import { extractMeetingUrl, normalizeEventDescription } from './calendar-utils'
+import { inviteDiffersFromEvent, isFromOrganizer } from './invite-match'
 import { importOutlookCalendar, listOutlookCalendars } from './outlook-import'
 import { removeOutlookCancelledMeeting, respondOutlookMeeting } from '../mail/outlook-com-sync'
 import { isInviteCancelled } from '../../../packages/shared/src/invite-actions'
+import { mayActForSender } from '../../../packages/shared/src/sender-verification'
 
 /** Sends one message from an account; the mail side of the app provides it (`SyncManager.sendEmail`). */
 export type CalendarMailSender = (payload: SendEmailPayload) => Promise<{ ok: boolean; error?: string }>
 
 const MAX_FORWARD_RECIPIENTS = 20
+const INVITE_DIFFERS = 'This invite does not match the event on your calendar, so nothing was sent.'
 const MAX_INVITE_NOTE_LENGTH = 1000
 const MAX_PROPOSED_DURATION_MS = 14 * 24 * 3600_000
-// One plain address: no display name, no list, nothing that could add a header
-const PLAIN_ADDRESS_RE = /^[^\s<>(),;:"@]+@[^\s<>(),;:"@]+\.[^\s<>(),;:"@]+$/
 
 function cleanNote(raw: unknown): string {
   if (typeof raw !== 'string') return ''
@@ -133,7 +135,8 @@ export class CalendarManager {
                 const res = await importOutlookCalendar(account.caldavUrl, account, this.db)
                 if (res.ok) {
                   total += res.imported
-                  this.db.updateAccountCalendarSyncState(account.id, null)
+                  if (res.notice) recordError('outlook-local', res.notice)
+                  this.db.updateAccountCalendarSyncState(account.id, res.notice ?? null)
                 } else {
                   const msg = res.error || 'Outlook calendar import failed.'
                   recordError('outlook-local', msg)
@@ -277,26 +280,35 @@ export class CalendarManager {
     return this.db.findCalendarEventForInvite(accountId, uid, startAt, title)
   }
 
-  async createEvent(payload: CreateCalendarEventPayload): Promise<{ ok: boolean; id?: string; error?: string }> {
+  /** `invite` is the meeting an event on a calendar of this computer is the person's copy of. */
+  async createEvent(
+    payload: CreateCalendarEventPayload,
+    invite?: CalendarInvite
+  ): Promise<{ ok: boolean; id?: string; error?: string }> {
     const account = this.db.getAccount(payload.accountId)
     if (!account) return { ok: false, error: 'Account not found.' }
 
     if (account.isDemo || account.provider === 'outlook-local' || (account.provider === 'imap' && !account.caldavUrl)) {
-      const id = `${account.id}|local|primary|${Date.now()}`
+      // The organizer's new time moves the copy that is there; a change to one date of a series is no new time for all
+      const isOneDate = /^RECURRENCE-ID/im.test(invite?.rawIcs || '')
+      const copy = invite?.uid && !isOneDate ? this.db.findOwnCopyOfInvite(account.id, invite.uid, invite.organizerEmail || '') : null
+      const id = copy ?? `${account.id}|local|primary|${Date.now()}`
       const { description, descriptionHtml } = normalizeEventDescription(payload.description || '')
-      const meetingUrl = extractMeetingUrl(`${payload.location || ''}\n${description}`, descriptionHtml)
+      const meetingUrl = invite?.meetingUrl || extractMeetingUrl(`${payload.location || ''}\n${description}`, descriptionHtml)
       this.db.upsertCalendarEvent({
         id,
         accountId: account.id,
         calendarId: 'primary',
         calendarName: account.name,
-        remoteId: id,
+        remoteId: invite?.uid || id,
         title: payload.title,
         description,
         descriptionHtml,
         location: payload.location || '',
         meetingUrl,
-        organizer: { name: account.name || undefined, email: account.email },
+        organizer: invite?.organizerEmail
+          ? { name: invite.organizerName, email: invite.organizerEmail }
+          : { name: account.name || undefined, email: account.email },
         startAt: payload.startAt,
         endAt: payload.endAt,
         allDay: payload.allDay,
@@ -334,15 +346,21 @@ export class CalendarManager {
     const invite = message?.calendarInvite
     if (!message || !invite) return { ok: false, error: 'Invite not found.' }
     if (invite.calendarEventId) return { ok: true, id: invite.calendarEventId }
-    const res = await this.createEvent({
-      accountId: message.accountId,
-      title: invite.summary,
-      location: invite.location,
-      description: invite.description,
-      startAt: Date.parse(invite.startIso),
-      endAt: Date.parse(invite.endIso),
-      allDay: Boolean(invite.allDay)
-    })
+    // Whose meeting it is counts only when that person sent the invite: a stranger could name anyone
+    const sender = { email: invite.senderRefused ? undefined : message.from.email, folderRole: message.folderRole }
+    const fromOrganizer = isFromOrganizer(sender, { organizer: { email: invite.organizerEmail || '' } })
+    const res = await this.createEvent(
+      {
+        accountId: message.accountId,
+        title: invite.summary,
+        location: invite.location,
+        description: invite.description,
+        startAt: Date.parse(invite.startIso),
+        endAt: Date.parse(invite.endIso),
+        allDay: Boolean(invite.allDay)
+      },
+      fromOrganizer ? invite : undefined
+    )
     if (res.ok && res.id) {
       this.db.updateMessageInviteStatus(message.id, invite.status, res.id)
     }
@@ -604,6 +622,12 @@ export class CalendarManager {
             error: 'Matching Google Calendar event not found. Sync your calendar and try again.'
           }
         }
+        // Found by an id the email's writer chose: it must be the meeting the person was shown
+        const sender = { email: message.from.email, folderRole: message.folderRole }
+        const sameTitle = remoteEv.title.trim().toLowerCase() === (invite.summary || '').trim().toLowerCase()
+        if (inviteDiffersFromEvent(invite, remoteEv, sender) || !(sameTitle || isFromOrganizer(sender, remoteEv))) {
+          return { ok: false, error: 'Invite details do not match the calendar event.' }
+        }
         const res = await respondGoogleCalendarEvent(account, auth, remoteEv, response, this.db)
         if (res.ok) {
           this.db.updateMessageInviteStatus(message.id, inviteStatus, remoteEv.id)
@@ -714,6 +738,29 @@ export class CalendarManager {
     return message && invite ? { message, invite } : null
   }
 
+  /** The email's calendar file, or one with what the card shows when somebody else wrote the file. */
+  private fileToForward(message: Message, invite: CalendarInvite): string {
+    const event = invite.calendarEventId ? this.db.getCalendarEventById(invite.calendarEventId) : null
+    if (!event || isFromOrganizer({ email: message.from.email, folderRole: message.folderRole }, event)) return invite.rawIcs
+    const stored = this.db.getStoredInvite(message.id)
+    const shown = (i: CalendarInvite | null): string => JSON.stringify([i?.summary, i?.location, i?.description, i?.organizerEmail])
+    const window = this.inviteWindow(invite)
+    if (!window || shown(stored) === shown(invite)) return invite.rawIcs
+    return exportEventsToIcs([
+      {
+        ...event,
+        ...window,
+        remoteId: invite.uid,
+        title: invite.summary,
+        description: invite.description,
+        location: invite.location,
+        meetingUrl: invite.meetingUrl,
+        htmlLink: undefined,
+        allDay: Boolean(invite.allDay)
+      }
+    ]).ics
+  }
+
   private inviteWindow(invite: CalendarInvite): { startAt: number; endAt: number } | null {
     const startAt = Date.parse(invite.startIso)
     if (!Number.isFinite(startAt)) return null
@@ -756,10 +803,13 @@ export class CalendarManager {
   ): Promise<ProposeNewTimeResult> {
     const found = this.findInviteMessage(threadId, messageId)
     if (!found) return { ok: false, error: 'Invite not found.' }
-    const { message, invite } = found
-    if (invite.status === 'CANCELLED' || invite.method?.toUpperCase() === 'CANCEL') {
+    const { message } = found
+    if (found.invite.status === 'CANCELLED' || found.invite.method?.toUpperCase() === 'CANCEL') {
       return { ok: false, error: 'This meeting was cancelled.' }
     }
+    if (found.invite.calendarMismatch) return { ok: false, error: INVITE_DIFFERS }
+    // With no organizer on the calendar event the mail goes to the sender, so it says only what they wrote
+    const invite = (!found.invite.organizerEmail && this.db.getStoredInvite(message.id)) || found.invite
     const startAt = Number(proposal?.startAt)
     const endAt = Number(proposal?.endAt)
     if (!Number.isFinite(startAt) || !Number.isFinite(endAt) || endAt <= startAt) {
@@ -833,6 +883,7 @@ export class CalendarManager {
     if (invite.status === 'CANCELLED' || invite.method?.toUpperCase() === 'CANCEL') {
       return { ok: false, error: 'This meeting was cancelled.' }
     }
+    if (invite.calendarMismatch) return { ok: false, error: INVITE_DIFFERS }
     const rawRecipients = Array.isArray(payload?.to) ? payload.to : []
     const recipients: string[] = []
     const seen = new Set<string>()
@@ -849,7 +900,7 @@ export class CalendarManager {
     if (recipients.length > MAX_FORWARD_RECIPIENTS) {
       return { ok: false, error: `An invite can be forwarded to at most ${MAX_FORWARD_RECIPIENTS} people at once.` }
     }
-    const ics = prepareForwardIcs(invite.rawIcs)
+    const ics = prepareForwardIcs(this.fileToForward(message, invite))
     if (!ics) return { ok: false, error: 'This invite has no calendar file to forward.' }
     const account = this.db.getAccount(message.accountId)
     if (!account) return { ok: false, error: 'Account not found.' }
@@ -914,7 +965,7 @@ export class CalendarManager {
       this.db.markMessageInviteRemoved(message.id)
       return { ok: true }
     }
-    if (!message.senderVerified) {
+    if (!mayActForSender(message.senderVerified)) {
       return {
         ok: false,
         error: 'Refusing to remove calendar event because the cancellation sender could not be verified.'
@@ -927,9 +978,7 @@ export class CalendarManager {
     if (!stored) {
       return { ok: false, error: 'Calendar event not found.' }
     }
-    const senderEmail = (message.from?.email || '').trim().toLowerCase()
-    const organizerEmail = (stored.organizer?.email || '').trim().toLowerCase()
-    if (!senderEmail || !organizerEmail || senderEmail !== organizerEmail) {
+    if (!isFromOrganizer({ email: message.from?.email, folderRole: message.folderRole }, stored)) {
       return {
         ok: false,
         error: 'Refusing to remove calendar event because the sender does not match the event organizer.'
@@ -1105,7 +1154,7 @@ export class CalendarManager {
   async importOutlookCalendar(
     accountId: string,
     folderPath: string
-  ): Promise<{ ok: boolean; imported: number; calendarName?: string; error?: string }> {
+  ): Promise<{ ok: boolean; imported: number; calendarName?: string; notice?: string; error?: string }> {
     const account = this.db.getAccount(accountId)
     if (!account) return { ok: false, imported: 0, error: 'Account not found.' }
     return importOutlookCalendar(folderPath, account, this.db)

@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 const mocks = vi.hoisted(() => ({
   modifyGmailThread: vi.fn(),
   trashGmailThread: vi.fn(),
+  trashGmailMessages: vi.fn(),
   sendGmailMessage: vi.fn(),
   syncGmailAccount: vi.fn(),
   getAuthorizedGoogleClient: vi.fn(),
@@ -18,6 +19,7 @@ vi.mock('../src/main/mail/gmail-sync', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../src/main/mail/gmail-sync')>()),
   modifyGmailThread: (...args: unknown[]) => mocks.modifyGmailThread(...args),
   trashGmailThread: (...args: unknown[]) => mocks.trashGmailThread(...args),
+  trashGmailMessages: (...args: unknown[]) => mocks.trashGmailMessages(...args),
   sendGmailMessage: (...args: unknown[]) => mocks.sendGmailMessage(...args),
   syncGmailAccount: (...args: unknown[]) => mocks.syncGmailAccount(...args)
 }))
@@ -37,7 +39,8 @@ import { GlassmailDB } from '../src/main/db/database'
 import {
   classifyRemoteMutationError,
   MAX_SCHEDULED_ATTEMPTS,
-  SyncManager
+  SyncManager,
+  moveSnapshot
 } from '../src/main/mail/sync-manager'
 import type { SecretStore } from '../src/main/security/secrets'
 import type { Account, Message } from '../src/shared/types'
@@ -116,6 +119,7 @@ describe('Step 1 data durability & draft protection', () => {
 
     mocks.modifyGmailThread.mockReset().mockResolvedValue(undefined)
     mocks.trashGmailThread.mockReset().mockResolvedValue(undefined)
+    mocks.trashGmailMessages.mockReset().mockResolvedValue(undefined)
     mocks.sendGmailMessage.mockReset().mockResolvedValue(undefined)
     mocks.syncGmailAccount.mockReset().mockResolvedValue({ synced: 0, mode: 'incremental' })
     mocks.getAuthorizedGoogleClient.mockReset().mockReturnValue({ mocked: true })
@@ -269,6 +273,56 @@ describe('Step 1 data durability & draft protection', () => {
       }
     })
 
+    it('deletes only the trashed message of a Gmail conversation, and lets the rest keep syncing', async () => {
+      const account = makeAccount()
+      db.upsertAccount(account)
+      const threadId = `${account.id}|gm-mixed`
+      const filed = makeMessage(account.id, { id: 'm-filed', remoteId: 'gm-filed', threadId, folderRole: 'archive', folderName: 'Archive', date: Date.now() - 90_000 })
+      const trashed = makeMessage(account.id, { id: 'm-trashed', remoteId: 'gm-trashed', threadId, folderRole: 'trash', folderName: 'Trash' })
+      db.upsertMessageAndThread(filed, 'gm-mixed')
+      db.upsertMessageAndThread(trashed, 'gm-mixed')
+
+      mocks.trashGmailMessages.mockRejectedValueOnce(new Error('socket ECONNRESET'))
+      const snapshots = db.deleteMessagesInFolder([threadId], 'trash')
+      await syncManager.syncThreadMutationToRemote([threadId], 'delete', undefined, snapshots)
+      expect(mocks.trashGmailMessages.mock.calls.map((c) => c[1])).toEqual([['gm-trashed']])
+      expect(mocks.trashGmailThread).not.toHaveBeenCalled()
+
+      // The delete still waits for a retry: the filed message can sync, the deleted one cannot come back
+      db.upsertMessageAndThread({ ...filed, isStarred: true }, 'gm-mixed')
+      db.upsertMessageAndThread(trashed, 'gm-mixed')
+      expect(db.getThreadDetail(threadId)?.messages.map((m) => [m.id, m.isStarred])).toEqual([['m-filed', true]])
+      expect(db.getThreadDetail(threadId)?.folderRole).toBe('archive')
+    })
+
+    it('takes a deleted Gmail conversation back as a whole, and returns to Trash only what was there before', async () => {
+      const account = makeAccount()
+      db.upsertAccount(account)
+      const threadId = `${account.id}|gm-undo`
+      db.upsertMessageAndThread(makeMessage(account.id, { id: 'm-old', remoteId: 'gm-old', threadId, folderRole: 'trash', folderName: 'Trash', date: Date.now() - 90_000 }), 'gm-undo')
+      db.upsertMessageAndThread(makeMessage(account.id, { id: 'm-new', remoteId: 'gm-new', threadId, folderRole: 'inbox' }), 'gm-undo')
+      const detail = () => db.getThreadMetadata(threadId, { includeDuplicates: true })!
+      const away = moveSnapshot(detail())
+      db.moveThreads([threadId], 'trash', 'Trash')
+      await syncManager.syncThreadMutationToRemote([threadId], 'move', 'trash', [away], 'Trash')
+      const back = moveSnapshot(detail(), db.messagesTrashedBefore(threadId))
+      db.moveThreads([threadId], 'inbox', 'Inbox', { undo: true })
+      await syncManager.syncThreadMutationToRemote([threadId], 'move', 'inbox', [back], 'Inbox')
+      expect(mocks.modifyGmailThread.mock.calls.map((c) => c.slice(1))).toEqual([['gm-undo', ['INBOX'], ['TRASH', 'SPAM']]])
+      expect(mocks.trashGmailMessages.mock.calls.map((c) => c[1])).toEqual([['gm-old']])
+      expect(detail().messages.map((m) => `${m.id} ${m.folderRole}`).sort()).toEqual(['m-new inbox', 'm-old trash'])
+    })
+
+    it('names the messages when emptying Gmail Trash, since the server may hold more of the conversation', async () => {
+      const account = makeAccount()
+      db.upsertAccount(account)
+      const threadId = `${account.id}|gm-old`
+      db.upsertMessageAndThread(makeMessage(account.id, { id: 'm-t', remoteId: 'gm-t', threadId, folderRole: 'trash', folderName: 'Trash' }), 'gm-old')
+      await syncManager.syncThreadMutationToRemote([threadId], 'delete', undefined, db.deleteMessagesInFolder([threadId], 'trash'))
+      expect(mocks.trashGmailMessages.mock.calls.map((c) => c[1])).toEqual([['gm-t']])
+      expect(mocks.trashGmailThread).not.toHaveBeenCalled()
+    })
+
     it('defers mutations on rate limit instead of dropping them', async () => {
       const account = makeAccount()
       db.upsertAccount(account)
@@ -328,7 +382,7 @@ describe('Step 1 data durability & draft protection', () => {
         'gm-thread-del'
       )
 
-      mocks.trashGmailThread.mockRejectedValueOnce(Object.assign(new Error('Not Found'), { status: 404 }))
+      mocks.trashGmailMessages.mockRejectedValueOnce(Object.assign(new Error('Not Found'), { status: 404 }))
       await syncManager.syncThreadMutationToRemote([threadId], 'delete')
       expect(db.listRemoteMutations({ accountIds: [account.id], status: 'all' })).toHaveLength(0)
 

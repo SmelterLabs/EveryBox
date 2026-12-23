@@ -1,7 +1,9 @@
+import { randomUUID } from 'crypto'
+import { lookup } from 'dns/promises'
 import type ICAL from 'ical.js'
 import type nodemailerNs from 'nodemailer'
 import type { createDAVClient as CreateDAVClientFn } from 'tsdav'
-import { getIcal } from './ical-loader'
+import { getIcal, withinRecurLimits } from './ical-loader'
 
 let cachedCreateDAVClient: typeof CreateDAVClientFn | null = null
 async function getCreateDAVClient(): Promise<typeof CreateDAVClientFn> {
@@ -37,13 +39,26 @@ export { extractMeetingUrl }
 const MAX_ICS_BYTES = 5 * 1024 * 1024
 const MAX_VEVENTS_PER_INGEST = 2000
 const MAX_OCCURRENCES_PER_INGEST = 5000
+// Stored of one series: this many to come, and this many of the latest past ones
+const MAX_OCCURRENCES_PER_SERIES = 250
 // Text written to the database by one ingest (rows times their text), on top of the row cap
 const MAX_STORED_CHARS_PER_INGEST = 32 * 1024 * 1024
-// Steps ical.js may take looking for the occurrences of one repeating event
-const MAX_RECUR_STEPS_PER_EVENT = 20_000
-// Some rules make each step slow, so the same search is also bounded by the clock
-const MAX_RECUR_MS_PER_EVENT = 250
+// Time all the events of one calendar may take together to work out their dates
 const MAX_RECUR_MS_PER_INGEST = 1500
+// Reading one calendar stops here whatever it is spending its time on
+const MAX_INGEST_MS = 4000
+// What all the calendars of one server may take together: rows, text, time on repeating dates and time in all
+const MAX_ROWS_PER_SERVER = 20_000
+const MAX_CHARS_PER_SERVER = 64 * 1024 * 1024
+const MAX_RECUR_MS_PER_SERVER = 6000
+const MAX_INGEST_MS_PER_SERVER = 15_000
+const MAX_CALENDARS_PER_SERVER = 100
+// One answer of a CalDAV server, and all of one sync
+const MAX_DAV_BYTES = 50 * 1024 * 1024
+const DAV_REQUEST_TIMEOUT_MS = 60_000
+const DAV_SYNC_TIMEOUT_MS = 5 * 60_000
+// Extra and excluded dates one repeating event may list (over 13 years of a daily one)
+const MAX_LISTED_DATES = 5000
 const MAX_EXPORT_EVENTS = 20_000
 const MAX_EXPORT_CHARS = 32 * 1024 * 1024
 const ICS_FETCH_TIMEOUT_MS = 15_000
@@ -70,11 +85,11 @@ function isAllowedCalDavUrl(raw: string): boolean {
 async function fetchChecked(
   input: RequestInfo | URL,
   init: RequestInit | undefined,
-  allowed: (url: URL) => boolean
+  allowed: (url: URL) => boolean | Promise<boolean>
 ): Promise<Response> {
   let url = new URL(input instanceof Request ? input.url : input)
   for (let hop = 0; ; hop += 1) {
-    if (!allowed(url)) throw new Error(`Calendar request to ${url.origin} refused`)
+    if (!(await allowed(url))) throw new Error(`Calendar request to ${url.origin} refused`)
     const res = await fetch(url.href, { ...init, redirect: 'manual' })
     const location = res.headers.get('location')
     if (init?.redirect === 'manual' || res.status < 300 || res.status > 399 || !location) return res
@@ -82,6 +97,76 @@ async function fetchChecked(
     url = new URL(location, url)
   }
 }
+
+// The whole body, or null when it is longer than the cap: reading stops there, whatever Content-Length says
+async function readCapped(res: Response, maxBytes: number): Promise<Buffer | null> {
+  if (!res.body) return Buffer.alloc(0)
+  const reader = res.body.getReader()
+  const chunks: Uint8Array[] = []
+  let size = 0
+  for (let part = await reader.read(); !part.done; part = await reader.read()) {
+    size += part.value.byteLength
+    if (size > maxBytes) {
+      await reader.cancel()
+      return null
+    }
+    chunks.push(part.value)
+  }
+  return Buffer.concat(chunks)
+}
+
+// False for an address of this computer, the local network, a VPN or a cloud's own services. An IPv6
+// address that carries an IPv4 one (mapped, NAT64 or 6to4) is judged by the address it carries.
+function isPublicAddress(raw: string): boolean {
+  if (/^\d+\.\d+\.\d+\.\d+$/.test(raw)) {
+    const [a, b] = raw.split('.').map(Number)
+    return !(
+      a === 0 ||
+      a === 10 ||
+      a === 127 ||
+      a >= 224 ||
+      (a === 100 && b >= 64 && b <= 127) ||
+      (a === 169 && b === 254) ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168)
+    )
+  }
+  // The URL parser writes every IPv6 address one way, in hexadecimal groups
+  const zoneless = raw.replace(/%.*$/, '')
+  if (!URL.canParse(`https://[${zoneless}]/`)) return false
+  const [head, tail] = new URL(`https://[${zoneless}]/`).hostname.slice(1, -1).split('::')
+  const groupsOf = (part?: string): number[] => (part ? part.split(':').map((g) => parseInt(g, 16)) : [])
+  const start = groupsOf(head)
+  const end = groupsOf(tail)
+  const g = [...start, ...Array<number>(8 - start.length - end.length).fill(0), ...end]
+  const ipv4 = (hi: number, lo: number): boolean => isPublicAddress([hi >> 8, hi & 255, lo >> 8, lo & 255].join('.'))
+  if (g.slice(0, 5).every((n) => n === 0) && (g[5] === 0 || g[5] === 0xffff)) return ipv4(g[6], g[7])
+  if (g[0] === 0x64 && g[1] === 0xff9b) return ipv4(g[6], g[7])
+  if (g[0] === 0x2002) return ipv4(g[1], g[2])
+  // fc00::/7 private, fe80::/10 link-local, fec0::/10 site-local, ff00::/8 multicast
+  return !((g[0] & 0xfe00) === 0xfc00 || (g[0] & 0xff80) === 0xfe80 || g[0] >= 0xff00)
+}
+
+function isPublicHttps(url: URL): boolean {
+  if (url.protocol !== 'https:') return false
+  const host = url.hostname.toLowerCase().replace(/\.+$/, '')
+  if (host.startsWith('[')) return isPublicAddress(host.slice(1, -1))
+  if (/^\d+\.\d+\.\d+\.\d+$/.test(host)) return isPublicAddress(host)
+  return !(host === 'localhost' || host.endsWith('.localhost') || host === 'metadata.google.internal')
+}
+
+// A name that does not resolve is left to the request itself, which reports it
+async function resolvesPublicly(host: string): Promise<boolean> {
+  const addresses = await lookup(host, { all: true }).catch(() => [])
+  return addresses.every((a) => isPublicAddress(a.address))
+}
+
+// Second-level labels under which country registries sell names (com.pk, co.tz, or.at). Under any
+// two-letter domain these count as part of the suffix, whether or not the list below names them.
+const REGISTRY_LABELS = new Set(['ac', 'co', 'com', 'edu', 'go', 'gob', 'gouv', 'gov', 'mil', 'ne', 'net', 'nom', 'or', 'org', 'sch'])
+
+// Hosting names whose customers sit at different depths: every host below them stands alone
+const SHARED_HOSTING = ['amazonaws.com', 'appspot.com', 'azure.com', 'cloudfront.net', 'railway.app', 'run.app', 'ts.net']
 
 // Well-known multi-label public suffixes (ccTLD second-level registries & shared hosting roots)
 // so distinct tenants under e.g. *.co.uk or *.com.au are never treated as the same domain.
@@ -125,7 +210,13 @@ const MULTI_LABEL_PUBLIC_SUFFIXES = new Set([
   'com.ng', 'edu.ng', 'gov.ng', 'i.ng', 'mil.ng', 'mobi.ng', 'name.ng', 'net.ng', 'org.ng', 'sch.ng',
   'ac.ke', 'co.ke', 'go.ke', 'info.ke', 'me.ke', 'mobi.ke', 'ne.ke', 'or.ke', 'sc.ke',
   // Common multi-tenant hosting suffixes
-  'amazonaws.com', 'appspot.com', 'azurewebsites.net', 'cloudfront.net', 'github.io', 'herokuapp.com', 'netlify.app', 'pages.dev', 'vercel.app', 'workers.dev'
+  'azurewebsites.net', 'github.io', 'gitlab.io', 'herokuapp.com', 'netlify.app', 'pages.dev', 'vercel.app', 'workers.dev',
+  'firebaseapp.com', 'fly.dev', 'onrender.com', 'web.app', 'your-storageshare.de', 'ngrok.app', 'ngrok.io', 'ngrok-free.app',
+  // Names handed out for home servers
+  'ddns.net', 'diskstation.me', 'dscloud.me', 'duckdns.org', 'dynu.net', 'dynv6.net', 'freeddns.org', 'hopto.org', 'i234.me',
+  'myds.me', 'myfritz.net', 'myqnapcloud.com', 'mywire.org', 'no-ip.org', 'selfhost.eu', 'spdns.de', 'synology.me', 'sytes.net', 'zapto.org',
+  // Names sold below a company's own domain
+  'br.com', 'cn.com', 'co.com', 'com.de', 'de.com', 'eu.com', 'gb.net', 'jpn.com', 'ru.com', 'sa.com', 'se.net', 'uk.com', 'uk.net', 'us.com', 'za.com'
 ])
 
 /**
@@ -142,7 +233,9 @@ export function registrableDomain(rawHost: string): string | null {
   if (labels.length === 0) return null
   if (labels.length === 1) return labels[0]
   const lastTwo = `${labels[labels.length - 2]}.${labels[labels.length - 1]}`
-  if (MULTI_LABEL_PUBLIC_SUFFIXES.has(lastTwo)) {
+  if (SHARED_HOSTING.some((s) => host.endsWith(`.${s}`))) return host
+  const [secondLevel, topLevel] = labels.slice(-2)
+  if (MULTI_LABEL_PUBLIC_SUFFIXES.has(lastTwo) || (topLevel.length === 2 && REGISTRY_LABELS.has(secondLevel))) {
     if (labels.length < 3) return null
     return `${labels[labels.length - 3]}.${lastTwo}`
   }
@@ -155,10 +248,25 @@ export function isSameRegistrableDomain(hostA: string, hostB: string): boolean {
   return Boolean(a && b && a === b)
 }
 
+// Mail and calendar hosts of one provider, where nobody needs asking
+const KNOWN_CALENDAR_HOSTS: Readonly<Record<string, string>> = { 'imap.fastmail.com': 'caldav.fastmail.com' }
+
+/**
+ * The calendar server that would be sent an account's mail password, when it is not the mail server
+ * itself: the person is asked before such an address is saved. Null when the password goes nowhere new.
+ */
+export function mailPasswordCalendarHost(imapHost: string | undefined, caldavUrl: string | undefined): string | null {
+  if (!imapHost || !caldavUrl || !isAllowedCalDavUrl(caldavUrl)) return null
+  const mail = imapHost.trim().toLowerCase()
+  const calendar = new URL(caldavUrl.trim()).hostname
+  if (calendar === mail || KNOWN_CALENDAR_HOSTS[mail] === calendar) return null
+  return isSameRegistrableDomain(mail, calendar) ? calendar : null
+}
+
 // Only hosts in the configured server's registrable domain are ever contacted, over the configured scheme
 // (providers send clients on to per-user hosts such as p12-caldav.example.com), so discovery and
 // collection URLs the server hands back cannot point the credentials anywhere else.
-async function openCalDavClient(account: Account, secrets: SecretStore) {
+async function openCalDavClient(account: Account, secrets: SecretStore, untilSignal?: AbortSignal) {
   if (!account.caldavUrl || !isAllowedCalDavUrl(account.caldavUrl)) return null
   const server = new URL(account.caldavUrl.trim())
   // The mail password is reused only for a calendar server in the mail server's registrable domain
@@ -175,40 +283,65 @@ async function openCalDavClient(account: Account, secrets: SecretStore) {
     credentials: { username: account.caldavUsername || account.email, password },
     authMethod: 'Basic',
     defaultAccountType: 'caldav',
-    fetch: (input, init) =>
-      fetchChecked(
+    // The library reads every answer whole, so it is handed one that has already arrived within limits
+    fetch: async (input, init) => {
+      const timeout = AbortSignal.timeout(DAV_REQUEST_TIMEOUT_MS)
+      const res = await fetchChecked(
         input,
-        init,
+        { ...init, signal: untilSignal ? AbortSignal.any([timeout, untilSignal]) : timeout },
         (url) => url.protocol === server.protocol && isSameRegistrableDomain(url.hostname, server.hostname)
       )
+      const body = await readCapped(res, MAX_DAV_BYTES)
+      if (!body) throw new Error('The calendar server sent too much data at once.')
+      const { status, statusText, headers } = res
+      const whole = new Response(body.length > 0 ? new Uint8Array(body) : null, { status, statusText, headers })
+      Object.defineProperty(whole, 'url', { value: res.url })
+      return whole
+    }
   })
 }
 
-// ical.js looks for the next occurrence in loops that end only when a date matches the rule, so a
-// rule that can never match (February 30) or matches very rarely spins inside a single call: the
-// search loop of iterator.next() calls check_contracting_rules on every pass, and the yearly
-// set-up loop calls expand_year_days for every year it tries. Both spend from one budget of steps
-// and time; when it is gone they throw, and ingestIcsText skips that event.
-let recurStepsLeft = Infinity
-let recurDeadline = Infinity
-const spendRecurStep = (): void => {
-  recurStepsLeft -= 1
-  if (recurStepsLeft < 0 || Date.now() > recurDeadline) throw new Error('This repeat rule takes too long to expand')
+type CalendarRow = Omit<CalendarEvent, 'accountColor' | 'accountEmail'>
+
+// What the objects of one server still have between them
+interface IngestBudget {
+  rowsLeft: number
+  charsLeft: number
+  recurMsLeft: number
+  msLeft: number
+  /** Ids of events that were not read to the end; what is stored of them stays */
+  unread: Set<string>
+  /** Ids to read before the others: those the last reading did not get to */
+  readFirst?: Set<string>
+  /** Ids of events that were begun and not read to the end. They wait their turn, so none of them keeps the rest out */
+  begun: Set<string>
+  /** Set when a calendar had more than one reading may take */
+  cutShort?: boolean
+  /** Set when the text was not a whole calendar file */
+  unreadable?: boolean
 }
-let recurBudgetPatched = false
-function ensureRecurBudgetPatched(ical: typeof ICAL): void {
-  if (recurBudgetPatched) return
-  recurBudgetPatched = true
-  const checkContractingRules = ical.RecurIterator.prototype.check_contracting_rules
-  ical.RecurIterator.prototype.check_contracting_rules = function (this: ICAL.RecurIterator) {
-    spendRecurStep()
-    return checkContractingRules.call(this)
-  }
-  const expandYearDays = ical.RecurIterator.prototype.expand_year_days
-  ical.RecurIterator.prototype.expand_year_days = function (this: ICAL.RecurIterator, year: number) {
-    spendRecurStep()
-    return expandYearDays.call(this, year)
-  }
+
+const newServerBudget = (): IngestBudget => ({
+  rowsLeft: MAX_ROWS_PER_SERVER,
+  charsLeft: MAX_CHARS_PER_SERVER,
+  recurMsLeft: MAX_RECUR_MS_PER_SERVER,
+  msLeft: MAX_INGEST_MS_PER_SERVER,
+  unread: new Set(),
+  begun: new Set()
+})
+const isSpent = (b: IngestBudget): boolean => b.rowsLeft <= 0 || b.charsLeft <= 0 || b.recurMsLeft <= 0 || b.msLeft <= 0
+
+// Per account, the calendars and events the last sync had no room for: the next one starts with them, so
+// over a few syncs everything is read, and what comes first in the list cannot keep the rest out
+const leftForNextSync = new Map<string, Set<string>>()
+
+// What was left comes first and in the order it was left, as in a queue. In the calendar's own order, what was
+// read at the sync before could go ahead of what has never been read, again and again.
+function leftFirst<T>(list: T[], left: Set<string> | undefined, keyOf: (item: T) => string): T[] {
+  if (!left?.size) return list
+  const place = new Map([...left].map((key, i) => [key, i]))
+  const waiting = list.filter((item) => place.has(keyOf(item)))
+  return [...waiting.sort((a, b) => place.get(keyOf(a))! - place.get(keyOf(b))!), ...list.filter((item) => !place.has(keyOf(item)))]
 }
 
 export function ingestIcsText(
@@ -221,36 +354,73 @@ export function ingestIcsText(
   db: GlassmailDB,
   caldavMeta?: { objectUrl?: string; etag?: string }
 ): number {
-  if (!icsText || icsText.length > MAX_ICS_BYTES) return 0
-  const eventsToUpsert: Array<Omit<CalendarEvent, 'accountColor' | 'accountEmail'>> = []
+  const rows = readIcsRows(icsText, account, calendarId, calendarName, source, readOnly, newServerBudget(), caldavMeta)
+  storeCalendarRows(db, rows)
+  return rows.length
+}
+
+function storeCalendarRows(db: GlassmailDB, rows: CalendarRow[]): void {
+  if (rows.length === 0) return
+  if (typeof db.upsertCalendarEventsBatch === 'function') {
+    db.upsertCalendarEventsBatch(rows)
+  } else {
+    for (const ev of rows) db.upsertCalendarEvent(ev)
+  }
+}
+
+function readIcsRows(
+  icsText: string,
+  account: Account,
+  calendarId: string,
+  calendarName: string,
+  source: 'caldav' | 'ics' | 'local',
+  readOnly: boolean,
+  budget: IngestBudget,
+  caldavMeta?: { objectUrl?: string; etag?: string }
+): CalendarRow[] {
+  if (!icsText || icsText.length > MAX_ICS_BYTES) return []
+  const eventsToUpsert: CalendarRow[] = []
   let count = 0
   let storedChars = 0
-  const ingestDeadline = Date.now() + MAX_RECUR_MS_PER_INGEST
+  const maxRows = Math.min(MAX_OCCURRENCES_PER_INGEST, budget.rowsLeft)
+  const maxChars = Math.min(MAX_STORED_CHARS_PER_INGEST, budget.charsLeft)
+  const recurMs = Math.min(MAX_RECUR_MS_PER_INGEST, budget.recurMsLeft)
+  const allowance = { msLeft: recurMs }
+  const startedAt = Date.now()
   try {
     const ical = getIcal()
-    ensureRecurBudgetPatched(ical)
     const jcal = ical.parse(icsText)
     const comp = new ical.Component(jcal)
     const vevents = comp.getAllSubcomponents('vevent').slice(0, MAX_VEVENTS_PER_INGEST)
-    const windowStart = Date.now() - 180 * 24 * 3600 * 1000
-    const windowEnd = Date.now() + 365 * 24 * 3600 * 1000
+    const now = Date.now()
+    const windowStart = now - 180 * 24 * 3600 * 1000
+    const windowEnd = now + 365 * 24 * 3600 * 1000
 
-    // Process master/regular VEVENTs first, then RECURRENCE-ID override VEVENTs so overrides win cleanly.
-    const masters: ICAL.Component[] = []
-    const overrides: ICAL.Component[] = []
-    for (const vevent of vevents) {
-      if (vevent.getFirstProperty('recurrence-id')) overrides.push(vevent)
-      else masters.push(vevent)
-    }
+    // Single events first, so the time a large calendar's series take is never at their expense
+    const isSeries = (v: ICAL.Component): boolean =>
+      !v.hasProperty('recurrence-id') && (v.hasProperty('rrule') || v.hasProperty('rdate'))
+    const uidOf = (v: ICAL.Component): string => String(v.getFirstPropertyValue('uid') ?? '')
+    const inOrder = [...vevents.filter((v) => !isSeries(v)), ...leftFirst(vevents.filter(isSeries), budget.readFirst, uidOf)]
+    // Changed occurrences are stored last, so they replace the ones their series gives
+    const changed: CalendarRow[] = []
+    // Past occurrences of the series, stored after what is coming up in all of them
+    const history: (() => void)[] = []
+    const stopAt = startedAt + Math.min(MAX_INGEST_MS, budget.msLeft)
+    const isOver = (): boolean => count >= maxRows || storedChars > maxChars || Date.now() > stopAt
+    const markUnread = (v: ICAL.Component): unknown => budget.unread.add(uidOf(v))
 
-    for (const vevent of [...masters, ...overrides]) {
-      if (count >= MAX_OCCURRENCES_PER_INGEST || storedChars > MAX_STORED_CHARS_PER_INGEST) break
-      // An event ical.js cannot read, or whose repeat rule takes too long, is skipped (occurrences
+    for (const vevent of inOrder) {
+      if (isOver()) {
+        budget.cutShort = true
+        markUnread(vevent)
+        continue
+      }
+      if (allowance.msLeft > 0) budget.begun.add(uidOf(vevent))
+      // An event ical.js cannot read, or whose dates take too long, is skipped (occurrences
       // already found are kept); the rest of the calendar is still stored
       try {
-        const details = extractIcsVEventDetails(vevent)
+        const details = extractIcsVEventDetails(vevent, allowance)
         if (!details) continue
-        const ev = new ical.Event(vevent)
         // Every row of this event carries the same text, so its size is counted once per row
         const rowChars =
           details.title.length +
@@ -258,60 +428,73 @@ export function ingestIcsText(
           (details.descriptionHtml?.length ?? 0) +
           details.location.length +
           JSON.stringify(details.attendees).length +
-          JSON.stringify(details.attachments).length
+          JSON.stringify(details.attachments).length +
+          2 * details.uid.length +
+          (details.meetingUrl?.length ?? 0) +
+          (details.htmlLink?.length ?? 0) +
+          (caldavMeta?.objectUrl?.length ?? 0) +
+          (caldavMeta?.etag?.length ?? 0)
 
         if (details.isRecurring && details.recurrenceIdMs === undefined) {
+          // These lists are sorted by inserting one date at a time
+          const listed = ['exdate', 'rdate'].flatMap((name) => vevent.getAllProperties(name))
+          if (listed.reduce((n, p) => n + p.toJSON().length - 3, 0) > MAX_LISTED_DATES) continue
           const durationMs = Math.max(details.endAt - details.startAt, 15 * 60_000)
-          recurStepsLeft = MAX_RECUR_STEPS_PER_EVENT
-          recurDeadline = Math.min(Date.now() + MAX_RECUR_MS_PER_EVENT, ingestDeadline)
-          const iter = ev.iterator()
-          let next = iter.next()
-          let guard = 0
-          while (
-            next &&
-            guard < 250 &&
-            count < MAX_OCCURRENCES_PER_INGEST &&
-            storedChars <= MAX_STORED_CHARS_PER_INGEST
-          ) {
-            guard += 1
-            const occStart = next.toJSDate().getTime()
-            if (occStart > windowEnd) break
-            if (occStart >= windowStart) {
-              eventsToUpsert.push({
-                id: `${account.id}|${source}|${calendarId}|${details.uid}|${occStart}`,
-                accountId: account.id,
-                calendarId,
-                calendarName,
-                remoteId: details.uid,
-                title: details.title,
-                description: details.description,
-                descriptionHtml: details.descriptionHtml,
-                location: details.location,
-                meetingUrl: details.meetingUrl,
-                htmlLink: details.htmlLink,
-                organizer: details.organizer,
-                startAt: occStart,
-                endAt: occStart + durationMs,
-                allDay: details.allDay,
-                attendees: details.attendees,
-                attachments: details.attachments,
-                status: details.status,
-                source,
-                readOnly,
-                caldavObjectUrl: caldavMeta?.objectUrl,
-                caldavEtag: caldavMeta?.etag
-              })
-              count += 1
-              storedChars += rowChars
-            }
-            next = iter.next()
+          const store = (startAt: number): void => {
+            if (count >= maxRows || storedChars > maxChars) return
+            eventsToUpsert.push({
+              id: `${account.id}|${source}|${calendarId}|${details.uid}|${startAt}`,
+              accountId: account.id,
+              calendarId,
+              calendarName,
+              remoteId: details.uid,
+              title: details.title,
+              description: details.description,
+              descriptionHtml: details.descriptionHtml,
+              location: details.location,
+              meetingUrl: details.meetingUrl,
+              htmlLink: details.htmlLink,
+              organizer: details.organizer,
+              startAt,
+              endAt: startAt + durationMs,
+              allDay: details.allDay,
+              attendees: details.attendees,
+              attachments: details.attachments,
+              status: details.status,
+              source,
+              readOnly,
+              caldavObjectUrl: caldavMeta?.objectUrl,
+              caldavEtag: caldavMeta?.etag
+            })
+            count += 1
+            storedChars += rowChars
           }
-          recurStepsLeft = Infinity
-          recurDeadline = Infinity
+          const past: number[] = []
+          history.push(() => past.forEach(store))
+          withinRecurLimits(() => {
+            const iter = new ical.Event(vevent, { exceptions: [] }).iterator()
+            let upcoming = 0
+            for (
+              let next = iter.next();
+              next && upcoming < MAX_OCCURRENCES_PER_SERIES && count < maxRows && storedChars <= maxChars;
+              next = iter.next()
+            ) {
+              const occStart = next.toJSDate().getTime()
+              if (occStart > windowEnd) break
+              if (occStart + durationMs >= now) {
+                store(occStart)
+                upcoming += 1
+              } else if (occStart >= windowStart) {
+                past.push(occStart)
+                if (past.length > MAX_OCCURRENCES_PER_SERIES) past.shift()
+              }
+            }
+          }, allowance)
         } else {
           const idSuffix =
             details.recurrenceIdMs !== undefined ? `|${details.recurrenceIdMs}` : ''
-          eventsToUpsert.push({
+          const rows = details.recurrenceIdMs !== undefined ? changed : eventsToUpsert
+          rows.push({
             id: `${account.id}|${source}|${calendarId}|${details.uid}${idSuffix}`,
             accountId: account.id,
             calendarId,
@@ -338,26 +521,23 @@ export function ingestIcsText(
           count += 1
           storedChars += rowChars
         }
+        if (isOver()) markUnread(vevent)
       } catch {
-        recurStepsLeft = Infinity
-        recurDeadline = Infinity
+        markUnread(vevent)
       }
     }
+    // Events whose times need no working out are still read after that time is used up
+    if (allowance.msLeft <= 0) budget.cutShort = true
+    for (const storePast of history) storePast()
+    for (const row of changed) eventsToUpsert.push(row)
   } catch {
-    // Ignore a calendar that does not parse at all
+    budget.unreadable = true
   }
-  recurStepsLeft = Infinity
-  recurDeadline = Infinity
-  if (eventsToUpsert.length > 0) {
-    if (typeof db.upsertCalendarEventsBatch === 'function') {
-      db.upsertCalendarEventsBatch(eventsToUpsert)
-    } else {
-      for (const ev of eventsToUpsert) {
-        db.upsertCalendarEvent(ev)
-      }
-    }
-  }
-  return count
+  budget.rowsLeft -= count
+  budget.charsLeft -= storedChars
+  budget.recurMsLeft -= recurMs - allowance.msLeft
+  budget.msLeft -= Date.now() - startedAt
+  return eventsToUpsert
 }
 
 function escapeIcsText(val: string): string {
@@ -407,6 +587,7 @@ export function exportEventsToIcs(events: CalendarEvent[]): { ics: string; count
   let count = 0
   for (const ev of events) {
     if (count >= MAX_EXPORT_EVENTS || chars > MAX_EXPORT_CHARS) break
+    if (Number.isNaN(new Date(ev.startAt).getTime()) || Number.isNaN(new Date(ev.endAt).getTime())) continue
     const first = lines.length
     lines.push('BEGIN:VEVENT')
     lines.push(`UID:${sanitizeIcsSingleLine(ev.remoteId || ev.id)}`)
@@ -452,7 +633,7 @@ export async function syncImapAccountCalendars(
   // 1. Optional Two-Way CalDAV (require HTTPS unless loopback)
   if (account.caldavUrl) {
     try {
-      const client = await openCalDavClient(account, secrets)
+      const client = await openCalDavClient(account, secrets, AbortSignal.timeout(DAV_SYNC_TIMEOUT_MS))
       if (!client) {
         errors.push({
           source: 'caldav',
@@ -464,30 +645,48 @@ export async function syncImapAccountCalendars(
           start: new Date(Date.now() - 30 * 24 * 3600 * 1000).toISOString(),
           end: new Date(Date.now() + 90 * 24 * 3600 * 1000).toISOString()
         }
-        for (const cal of calendars) {
+        const budget = newServerBudget()
+        const leftBefore = leftForNextSync.get(account.id)
+        const leftNow = new Set<string>()
+        const urlOf = (item: { url?: string }): string => String(item.url)
+        for (const [i, cal] of leftFirst(calendars, leftBefore, urlOf).entries()) {
           const calUrl = cal.url
           if (!calUrl) continue
+          // With nothing left, a calendar keeps what is stored of it
+          if (isSpent(budget) || i >= MAX_CALENDARS_PER_SERVER) {
+            leftNow.add(calUrl)
+            continue
+          }
           const objects = await client.fetchCalendarObjects({ calendar: cal, timeRange })
-          // The server's answer for the range replaces what is stored for it (older rows are kept)
-          db.replaceCalendarEvents(account.id, calUrl, Date.parse(timeRange.start), () => {
-            for (const obj of objects) {
-              if (typeof obj.data === 'string') {
-                synced += ingestIcsText(
-                  obj.data,
-                  account,
-                  calUrl,
-                  String(cal.displayName || 'CalDAV'),
-                  'caldav',
-                  false,
-                  db,
-                  {
-                    objectUrl: obj.url ? String(obj.url) : undefined,
-                    etag: obj.etag ? String(obj.etag) : undefined
-                  }
-                )
-              }
+          const rows: CalendarRow[] = []
+          let busySince = Date.now()
+          for (const obj of leftFirst(objects, leftBefore, urlOf)) {
+            if (typeof obj.data === 'string' && !isSpent(budget)) {
+              const name = String(cal.displayName || 'CalDAV')
+              const read = readIcsRows(obj.data, account, calUrl, name, 'caldav', false, budget, {
+                objectUrl: obj.url ? String(obj.url) : undefined,
+                etag: obj.etag ? String(obj.etag) : undefined
+              })
+              for (const row of read) rows.push(row)
             }
+            // Not read, or perhaps not to its end
+            if (isSpent(budget)) leftNow.add(String(obj.url))
+            if (Date.now() - busySince > 30) {
+              await new Promise((resolve) => setImmediate(resolve))
+              busySince = Date.now()
+            }
+          }
+          // The server's answer for the range replaces what is stored for it (older rows are kept), but never
+          // what is stored of an event that was not read
+          db.replaceCalendarEvents(account.id, calUrl, Date.parse(timeRange.start), () => storeCalendarRows(db, rows), {
+            remoteIds: [...budget.unread],
+            objectUrls: [...leftNow]
           })
+          synced += rows.length
+        }
+        leftForNextSync.set(account.id, leftNow)
+        if (isSpent(budget) || calendars.length > MAX_CALENDARS_PER_SERVER) {
+          errors.push({ source: 'caldav', error: 'This calendar server has more events than EveryBox can read at once. Some were left out.' })
         }
       }
     } catch (err) {
@@ -499,38 +698,18 @@ export async function syncImapAccountCalendars(
     }
   }
 
-  // 2. Optional Read-Only ICS Feed URL: https only (webcal means https), never a literal private,
-  // loopback, link-local or metadata address. Names that resolve to private addresses are not checked.
+  // 2. Optional Read-Only ICS Feed URL: https only (webcal means https), never a private, loopback,
+  // link-local or metadata address. The server the person named may be on their own network under a
+  // name; it cannot send the request on to another name there.
   if (account.icsFeedUrl) {
     try {
-      const isPublicHttps = (url: URL): boolean => {
-        if (url.protocol !== 'https:') return false
-        const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, '')
-        if (host === 'localhost' || host.endsWith('.localhost') || host === 'metadata.google.internal') return false
-        // An IPv4-mapped IPv6 address (::ffff:7f00:1) is judged by the IPv4 address it carries
-        const mapped = host.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/)
-        const ipv4 = mapped
-          ? [mapped[1], mapped[2]].flatMap((group) => [parseInt(group, 16) >> 8, parseInt(group, 16) & 255])
-          : /^\d+\.\d+\.\d+\.\d+$/.test(host)
-            ? host.split('.').map(Number)
-            : null
-        if (ipv4) {
-          const [a, b] = ipv4
-          return !(
-            a === 0 ||
-            a === 10 ||
-            a === 127 ||
-            (a === 100 && b >= 64 && b <= 127) ||
-            (a === 169 && b === 254) ||
-            (a === 172 && b >= 16 && b <= 31) ||
-            (a === 192 && b === 168)
-          )
-        }
-        if (host.includes(':')) return !(host === '::' || host === '::1' || /^f[cd]/.test(host) || /^fe[89ab]/.test(host))
-        return true
-      }
       const feedUrl = account.icsFeedUrl.trim().replace(/^webcal:/i, 'https:')
-      const res = await fetchChecked(feedUrl, { signal: AbortSignal.timeout(ICS_FETCH_TIMEOUT_MS) }, isPublicHttps)
+      const feedHost = new URL(feedUrl).hostname
+      const res = await fetchChecked(
+        feedUrl,
+        { signal: AbortSignal.timeout(ICS_FETCH_TIMEOUT_MS) },
+        async (url) => isPublicHttps(url) && (url.hostname === feedHost || (await resolvesPublicly(url.hostname)))
+      )
       if (!res.ok) {
         errors.push({
           source: 'ics',
@@ -542,31 +721,26 @@ export async function syncImapAccountCalendars(
           error: 'ICS feed returned an empty response.'
         })
       } else {
-        // Read as a stream and stop at the cap: a missing or false Content-Length cannot get past it
-        const reader = res.body.getReader()
-        const chunks: Uint8Array[] = []
-        let size = 0
-        for (let part = await reader.read(); !part.done; part = await reader.read()) {
-          size += part.value.byteLength
-          if (size > MAX_ICS_BYTES) {
-            await reader.cancel()
-            break
-          }
-          chunks.push(part.value)
-        }
-        if (size > MAX_ICS_BYTES) {
+        const body = await readCapped(res, MAX_ICS_BYTES)
+        if (!body) {
           errors.push({
             source: 'ics',
             error: 'ICS feed exceeds the 5 MB size limit.'
           })
         } else {
-          const text = Buffer.concat(chunks).toString('utf8')
-          // The feed is the whole calendar, so each fetch replaces every stored row of it. An answer
-          // that is not a calendar at all (a sign-in page on hotel Wi-Fi) leaves the stored copy alone.
-          if (/^\s*BEGIN:VCALENDAR/i.test(text.slice(0, 1024))) {
-            db.replaceCalendarEvents(account.id, 'ics-feed', 0, () => {
-              synced += ingestIcsText(text, account, 'ics-feed', `${account.name} Feed`, 'ics', true, db)
-            })
+          const text = body.toString('utf8')
+          const feedKey = `${account.id}|ics-feed`
+          const budget = { ...newServerBudget(), readFirst: leftForNextSync.get(feedKey) }
+          const rows = readIcsRows(text, account, 'ics-feed', `${account.name} Feed`, 'ics', true, budget)
+          // The feed is the whole calendar, so each fetch replaces every stored row of it. An answer that is no
+          // calendar (a sign-in page on hotel Wi-Fi) or only part of one leaves the stored copy alone.
+          if (/^\s*BEGIN:VCALENDAR/i.test(text.slice(0, 1024)) && !budget.unreadable) {
+            db.replaceCalendarEvents(account.id, 'ics-feed', 0, () => storeCalendarRows(db, rows), { remoteIds: [...budget.unread] })
+            leftForNextSync.set(feedKey, new Set([...budget.unread].filter((uid) => !budget.begun.has(uid))))
+            synced += rows.length
+            if (budget.cutShort) {
+              errors.push({ source: 'ics', error: 'This calendar feed has more events than EveryBox can read at once. Some were left out.' })
+            }
           } else {
             errors.push({
               source: 'ics',
@@ -1057,6 +1231,9 @@ export function prepareForwardIcs(rawIcs: string): string | null {
   return lines.join('\r\n') + '\r\n'
 }
 
+// One plain address: no display name, no list, nothing that could add a recipient or a header
+export const PLAIN_ADDRESS_RE = /^[^\s<>(),;:"@]+@[^\s<>(),;:"@]+\.[^\s<>(),;:"@]+$/
+
 export async function sendItipReplyEmail(
   account: Account,
   secrets: SecretStore,
@@ -1074,7 +1251,7 @@ export async function sendItipReplyEmail(
     return { ok: false, error: 'Missing SMTP credentials or host.' }
   }
   const toEmail = sanitizeIcsSingleLine(input.toEmail)
-  if (!toEmail) {
+  if (!PLAIN_ADDRESS_RE.test(toEmail)) {
     return { ok: false, error: 'Organizer email address is missing.' }
   }
 
@@ -1097,7 +1274,7 @@ export async function sendItipReplyEmail(
 
   await transporter.sendMail({
     from: { name: account.name, address: account.email },
-    to: toEmail,
+    to: { name: '', address: toEmail },
     subject: `${label}: ${input.summary || 'Meeting'}`,
     text: `${account.name || account.email} ${label.toLowerCase()} "${input.summary || 'Meeting'}".`,
     alternatives: [
@@ -1192,7 +1369,8 @@ export async function updateCalDavEvent(
       ...payload,
       attendees: attendees.map((a) => a.email)
     })
-    const filename = `${uid}.ics`
+    // Never the event's own id: whoever wrote the event chose it, and it would pick the address written to
+    const filename = `everybox-${randomUUID()}.ics`
     const createRes = await client.createCalendarObject({
       calendar: target,
       filename,

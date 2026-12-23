@@ -99,6 +99,24 @@ describe('every prompt builder fences mail through the one function', () => {
     expectOneFence(lastPrompt(mockedComplete))
   })
 
+  it.each([
+    [{ gist: { a: 1 }, actionItems: 'x', keyDates: { b: 2 } }],
+    [{ gist: 'ok', actionItems: 'x', keyDates: [{ task: 'pay' }, 'Friday', 7] }],
+    [{ gist: ['a'], actionItems: null }]
+  ])('a summary only ever holds text, whatever the model returns: %j', async (answer) => {
+    mockedComplete.mockResolvedValue({ text: JSON.stringify(answer), providerLabel: 'p' })
+    const db = {
+      getThreadDetail: () => ({ subject: 's', messages: [{ from: { name: 'n', email: 'x@example.invalid' }, date: 0, bodyText: 'b' } as Message] }),
+      getSettings: () => ({ ai: {} })
+    }
+    const summary = await summarizeThread('t', db as never, noSecrets as never)
+    expect(typeof summary.gist).toBe('string')
+    for (const list of [summary.actionItems, summary.keyDates]) {
+      expect(Array.isArray(list) && list.every((item) => typeof item === 'string')).toBe(true)
+    }
+    if (answer.gist === 'ok') expect(summary.keyDates).toEqual(['Friday'])
+  })
+
   it('reply writer', () => {
     const { prompt } = buildReplyPrompt({
       instruction: 'Reply politely',
@@ -222,7 +240,8 @@ describe('Inbox assistant', () => {
     searchThreads: () => [archived],
     getStoredSentRange: () => [],
     listCalendarEvents: () => [{ startAt: t0, title: `Standup" ${NESTED}`, accountEmail: 'me@example.com' }],
-    getMailDateWindowData: () => ({ byAccount: [], threads: [], totalReceived: 0, inboxReceived: 0, unreadReceived: 0, totalSent: 0 })
+    getMailDateWindowData: () => ({ byAccount: [], threads: [], totalReceived: 0, inboxReceived: 0, unreadReceived: 0, totalSent: 0 }),
+    getKnownCorrespondentEmails: () => new Set<string>()
   }
 
   async function ask(answer: unknown, askedAbout?: { subject: string; text: string }) {

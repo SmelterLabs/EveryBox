@@ -344,10 +344,10 @@ describe('unified AI rule verdicts in autopilot_rule_answers', () => {
     })
     db.upsertAutopilotRule(rule)
 
-    const worker = new TriageWorker(db, fakeSecrets, () => {})
-    const meta = await worker.classifyThreadNow(tier0Thread.id, true)
-
-    expect(meta?.modelLabel).toBe('tier0-rules')
+    const worker = new TriageWorker(db, fakeSecrets, () => {}, { debounceMs: 0 })
+    worker.enqueueThreads([tier0Thread.id])
+    await vi.waitFor(() => expect(db.getThreadAiMeta(tier0Thread.id)?.modelLabel).toBe('tier0-rules'))
+    worker.stop()
     expect(mockedEvaluateEmailDecisions).not.toHaveBeenCalled()
     expect(db.getRuleAiAnswer('r-tier0', tier0Thread.id, 'Is this a digest?', msgAt)).toBeUndefined()
 

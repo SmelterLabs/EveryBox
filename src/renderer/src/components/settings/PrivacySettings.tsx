@@ -99,11 +99,10 @@ export const PrivacySettingsSection: React.FC<PrivacySettingsSectionProps> = ({
           <AlertCircle size={15} className="mt-0.5 shrink-0" style={{ color: 'var(--accent-text)' }} />
           <div>
             <span className="font-semibold" style={{ color: 'var(--text-primary)' }}>
-              Classic Outlook sender verification note:{' '}
+              Classic Outlook:{' '}
             </span>
-            Classic Outlook COM cannot expose <code className="font-mono text-[11.5px]">Authentication-Results</code>{' '}
-            sender verification headers, so trusted-sender auto-load on Classic Outlook accounts relies on the{' '}
-            <code className="font-mono text-[11.5px]">From:</code> address (and never auto-loads in Junk or Trash).
+            images from a trusted sender load on their own only when your mail server confirmed who sent the message.
+            Mail from inside an Exchange organization often has no such confirmation, so it asks each time.
           </div>
         </div>
       )}

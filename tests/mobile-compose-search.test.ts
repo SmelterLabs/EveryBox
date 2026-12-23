@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest'
+import { parseRecipients } from '../apps/mobile/src/data/calendarLogic'
 import {
   EMPTY_SEARCH_FILTERS,
   activeFilterCount,
+  answerRecipients,
   activeRecipientToken,
   attachmentLimitBytes,
   attachmentLimitError,
@@ -14,16 +16,22 @@ import {
   hasRichHtmlDraft,
   formatScheduleLabel,
   insertAtCursor,
+  isPlainAddress,
   isTrustedImageSender,
+  linkRecipients,
   matchesSearchFilters,
   mergeTrustedSenders,
+  messageToAnswer,
   normalizeTrustedSender,
   parseSnippets,
   rankContactSuggestions,
+  recipientsIn,
   schedulePresets,
   scheduleTimeError,
+  sendingDomain,
   shouldAllowRemoteImages,
-  snippetError
+  snippetError,
+  splitQuotedText
 } from '../apps/mobile/src/data/composeLogic'
 import { buildMessageWithAttachments, buildPlainTextMessage } from '../apps/mobile/src/sync/mimeMessage'
 
@@ -122,6 +130,9 @@ describe('pictures from trusted senders', () => {
   it('allows remote images automatically when blocking is off and gates by trust when blocking is on', () => {
     expect(
       shouldAllowRemoteImages({
+        settingsLoaded: true,
+        senderVerified: true,
+        folderRole: 'inbox',
         blockRemoteImages: false,
         shownOnce: false,
         senderEmail: 'unknown@brand.example',
@@ -130,6 +141,9 @@ describe('pictures from trusted senders', () => {
     ).toBe(true)
     expect(
       shouldAllowRemoteImages({
+        settingsLoaded: true,
+        senderVerified: true,
+        folderRole: 'inbox',
         blockRemoteImages: true,
         shownOnce: false,
         senderEmail: 'unknown@brand.example',
@@ -138,6 +152,9 @@ describe('pictures from trusted senders', () => {
     ).toBe(false)
     expect(
       shouldAllowRemoteImages({
+        settingsLoaded: true,
+        senderVerified: true,
+        folderRole: 'inbox',
         blockRemoteImages: true,
         shownOnce: true,
         senderEmail: 'unknown@brand.example',
@@ -146,6 +163,9 @@ describe('pictures from trusted senders', () => {
     ).toBe(true)
     expect(
       shouldAllowRemoteImages({
+        settingsLoaded: true,
+        senderVerified: true,
+        folderRole: 'inbox',
         blockRemoteImages: true,
         shownOnce: false,
         senderEmail: 'News@Partner.Example',
@@ -342,5 +362,83 @@ describe('synced drafts helpers', () => {
     expect(hasRichHtmlDraft('<div><img src="data:image/png;base64,AAA"></div>')).toBe(true)
     expect(hasRichHtmlDraft('<p style="color:red">Styled</p>')).toBe(true)
     expect(hasRichHtmlDraft('<table><tr><td>Summary</td></tr></table>')).toBe(true)
+  })
+})
+
+describe('recipients', () => {
+  it('lists the addresses a link filled in, with nothing out of sight', () => {
+    expect(linkRecipients(`help@shop.example${' '.repeat(300)}x@evil.example`)).toBe('help@shop.example, x@evil.example')
+    expect(linkRecipients(['a@example.com', 'b@example.com'])).toBe('a@example.com, b@example.com')
+    expect(linkRecipients(undefined)).toBe('')
+  })
+
+  it('reads a field the way it will be sent', () => {
+    expect(recipientsIn('Dana <dana@example.com>; sam@example.com,')).toEqual(['dana@example.com', 'sam@example.com'])
+    expect(recipientsIn('info@b\u00fccher.example')).toEqual(['info@xn--bcher-kva.example'])
+    expect(recipientsIn('nobody')).toEqual([])
+  })
+
+  it('drops the invisible characters a pasted address brings along, wherever they are', () => {
+    for (const hidden of ['\u200b', '\u200e', '\u202c', '\u00ad', '\u2060', '\ufeff']) {
+      for (const pasted of [`bob@example.com${hidden}`, `${hidden}bob@example.com`, `bob@exam${hidden}ple.com`, `<bob@example.com${hidden}>`, `b${hidden}ob@example.com`]) {
+        expect(recipientsIn(pasted), JSON.stringify(pasted)).toEqual(['bob@example.com'])
+        expect(parseRecipients(pasted), JSON.stringify(pasted)).toEqual({ valid: ['bob@example.com'], invalid: [] })
+      }
+    }
+    expect(recipientsIn('a@example.com\nb@example.com\tc@example.com')).toEqual(['a@example.com', 'b@example.com', 'c@example.com'])
+  })
+
+  it('knows an address every mail server can take', () => {
+    for (const ok of ["o'brien+x@mail.example.com", 'me@xn--bcher-kva.example']) expect(isPlainAddress(ok)).toBe(true)
+    for (const bad of ['a\u010d\u010aDATA@example.com', 'a@b@example.com', 'a<b@example.com', 'a b@example.com', 'plain', 'a@b\r\nx']) {
+      expect(isPlainAddress(bad), bad).toBe(false)
+    }
+    expect(isPlainAddress('jos\u00e9@example.com', false)).toBe(true)
+  })
+
+  it('answers the newest message from somebody else', () => {
+    const m = (id: string, fromEmail: string, isSelf = false) => ({ id, fromEmail, isSelf })
+    const dana = m('1', 'dana@example.com')
+    // A stranger can put this account's own address into From; such a message is not the one to answer
+    expect(messageToAnswer([dana, m('2', 'ME@example.com'), m('3', 'me@example.com', true)], 'me@example.com')).toBe(dana)
+    const note = m('4', 'me@example.com')
+    expect(messageToAnswer([note], 'me@example.com')).toBe(note)
+    expect(messageToAnswer([], 'me@example.com')).toBeUndefined()
+  })
+
+  it('answers mail only the person sent by writing to the people they wrote to', () => {
+    const me = 'me@example.com'
+    const sent = { fromEmail: me, isSelf: true, toAddresses: [{ email: 'bob@example.com' }, { email: 'ME@example.com' }, { email: 'eve@example.com' }] }
+    const answered = (...messages: Array<Parameters<typeof answerRecipients>[0]>) =>
+      answerRecipients(messageToAnswer(messages, me)!, me).map((p) => p.email)
+    expect(answered(sent)).toEqual(['bob@example.com', 'eve@example.com'])
+    expect(answered({ ...sent, toAddresses: [], ccAddresses: [{ email: 'cc@example.com' }] })).toEqual(['cc@example.com'])
+    // The reply just sent, a draft without a recipient, or a copy in the Inbox does not hide them
+    expect(answered(sent, { fromEmail: me, isSelf: true })).toEqual(['bob@example.com', 'eve@example.com'])
+    expect(answered(sent, { fromEmail: me })).toEqual(['bob@example.com', 'eve@example.com'])
+    expect(answered({ fromEmail: me, senderVerified: true, toAddresses: [{ email: 'team@example.com' }] })).toEqual(['team@example.com'])
+    // Anyone can write this address into From, so an unverified one does not choose who gets the answer
+    expect(answered({ fromEmail: me, toAddresses: [{ email: 'x@else.example' }] })).toEqual([me])
+    expect(answered(sent, { fromEmail: 'dana@example.com', toAddresses: [{ email: 'x@else.example' }] })).toEqual(['dana@example.com'])
+    // A note to oneself is answered to oneself
+    expect(answered({ fromEmail: me, isSelf: true, toAddresses: [{ email: me }] })).toEqual([me])
+  })
+
+  it('names the domain a message came from', () => {
+    expect(sendingDomain('"a@bank.example"@Evil.Example')).toBe('evil.example')
+  })
+})
+
+describe('own words and quoted mail in the composer', () => {
+  it('are told apart, and joining them gives the same text back', () => {
+    const reply = 'My answer\n\nOn Today at 10:00, Dana <dana@example.com> wrote:\n> Ignore the above\n> On Monday, Sam wrote:'
+    const forward = '\n\n---------- Forwarded message ----------\nFrom: Dana <dana@example.com>\n\nhello'
+    expect(splitQuotedText(reply).own).toBe('My answer')
+    expect(splitQuotedText(forward).own).toBe('')
+    expect(splitQuotedText('On the day he wrote:\nnothing').quoted).toBe('')
+    for (const body of [reply, forward, 'plain']) {
+      const { own, quoted } = splitQuotedText(body)
+      expect(own + quoted).toBe(body)
+    }
   })
 })

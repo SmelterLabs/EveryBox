@@ -3,7 +3,7 @@ import type { SecretStore } from '../security/secrets'
 import type { Message, ThreadAIBundle, ThreadAIMeta } from '../../shared/types'
 import { evaluateEmailDecisions, readDecisionApiKeys } from './decisions'
 import { extractImplicitCalendarEvent } from './extract-event'
-import { AIPreemptedError, classifyAIError, UnattendedAINotAllowedError } from './provider'
+import { AIPreemptedError, BackgroundAILimitError, classifyAIError, UnattendedAINotAllowedError } from './provider'
 
 const BACKFILL_MAX_AGE_MS = 14 * 24 * 3600_000
 const DEBOUNCE_MS = 500
@@ -19,7 +19,7 @@ const TIER0_PROMO_RE =
   /\b(%\s*off|sale\s+ends|black\s+friday|cyber\s+monday|promo\s*code|coupon|discount|limited[\s-]time\s+offer|special\s+offer|flash\s+sale|save\s+\$?\d+|shop\s+now|free\s+shipping|unsubscribe)\b/i
 
 const TIER0_SECURITY_RE =
-  /\b(sign-?in\s+code|verification\s+code|one-?time\s+(?:code|passcode|password)|2fa|two-?factor|security\s+alert|unrecognized\s+device|new\s+sign-?in|password\s+reset|reset\s+your\s+password|login\s+attempt)\b/i
+  /\b(sign-?in\s+code|verification\s+code|one-?time\s+(?:code|passcode|password)|2fa|two-?factor|security\s+alert|unrecognized\s+device|new\s+sign-?in|password\s+reset|reset\s+your\s+password|login\s+attempt|(?:verify|confirm)\s+your\s+(?:account|identity|password)|(?:account|access)\s+(?:has\s+been\s+|is\s+|was\s+)?(?:suspended|locked|limited|restricted|disabled)|unusual\s+(?:activity|sign-?in))\b/i
 
 function matchesSenderPattern(email: string, patterns: string[]): boolean {
   const lower = email.toLowerCase().trim()
@@ -31,10 +31,13 @@ function matchesSenderPattern(email: string, patterns: string[]): boolean {
   })
 }
 
+// These rules know what automated mail looks like, not whether it is genuine: the sender writes every sign
+// they go by. So a reason never vouches for the mail, and mail about account access (needsCheck) is only
+// labelled here when no AI can be asked.
 function classifyTier0FastReject(
   latestMsg: Message,
   vipSenders: string[]
-): { bundle: ThreadAIBundle; reason: string } | null {
+): { bundle: ThreadAIBundle; reason: string; needsCheck?: boolean } | null {
   // Never fast-reject sent mail or VIP senders
   if (latestMsg.isSent) return null
   const fromEmail = (latestMsg.from?.email || '').toLowerCase().trim()
@@ -42,7 +45,7 @@ function classifyTier0FastReject(
 
   // 1. Explicit 2FA / sign-in code
   if (latestMsg.signInCode) {
-    return { bundle: 'security', reason: 'Sign-in verification code.' }
+    return { bundle: 'security', reason: 'Contains a sign-in code. Sender not checked.' }
   }
 
   const subjectAndSnippet = `${latestMsg.subject || ''} ${latestMsg.snippet || ''}`
@@ -50,18 +53,18 @@ function classifyTier0FastReject(
   // 2. List-Unsubscribe header present
   if (latestMsg.unsubscribeUrl || latestMsg.unsubscribeMailto) {
     if (TIER0_SECURITY_RE.test(subjectAndSnippet)) {
-      return { bundle: 'security', reason: 'Automated security notice.' }
+      return { bundle: 'security', reason: 'About account access. Not checked for phishing.', needsCheck: true }
     }
     if (TIER0_PROMO_RE.test(subjectAndSnippet)) {
       return { bundle: 'promo', reason: 'Promotional email with unsubscribe.' }
     }
-    return { bundle: 'newsletter', reason: 'Subscribed newsletter or digest.' }
+    return { bundle: 'newsletter', reason: 'Automated email with an unsubscribe link.' }
   }
 
   // 3. Automated / no-reply sender address
   if (fromEmail && TIER0_AUTOMATED_SENDER_RE.test(fromEmail)) {
     if (TIER0_SECURITY_RE.test(subjectAndSnippet)) {
-      return { bundle: 'security', reason: 'Automated security alert.' }
+      return { bundle: 'security', reason: 'About account access. Not checked for phishing.', needsCheck: true }
     }
     if (TIER0_PROMO_RE.test(subjectAndSnippet)) {
       return { bundle: 'promo', reason: 'Automated promotional message.' }
@@ -235,8 +238,9 @@ export class TriageWorker {
         } catch (err) {
           // Preempted by an interactive user request: requeue this thread and the remainder
           // of the batch cleanly without burning retry attempts, then yield.
-          if (err instanceof AIPreemptedError) {
-            const requeueAt = Date.now() + this.debounceMs
+          // At the daily limit the same, until the limit frees up: mail waits, none is dropped.
+          if (err instanceof AIPreemptedError || err instanceof BackgroundAILimitError) {
+            const requeueAt = Date.now() + Math.max(this.debounceMs, err.retryAfterMs ?? 0)
             for (let j = i; j < batch.length; j++) {
               const [remId, remOpts] = batch[j]
               const existing = this.queue.get(remId)
@@ -348,18 +352,19 @@ export class TriageWorker {
     const senderProfile = fromEmail ? this.db.getSenderProfile(fromEmail) : null
     const isLearnedVip = senderProfile?.preference === 'vip'
     const tier0 = isLearnedVip ? null : classifyTier0FastReject(latestMsg, vipSenders)
-    if (tier0) {
+    const saveTier0 = (found: NonNullable<typeof tier0>): ThreadAIMeta => {
       const meta: ThreadAIMeta = {
         threadId,
         classifiedMsgAt: latestMsgAt,
-        bundle: tier0.bundle,
+        bundle: found.bundle,
         urgency: 0,
         needsReply: false,
         replyConfidence: 0,
         autoDraftWorthy: false,
-        aiReason: tier0.reason,
+        aiReason: found.reason,
         hasImplicitEvent: false,
         implicitEvent: null,
+        // Not a verdict: with the label below, 0 means nobody assessed it
         phishingRisk: 0,
         matchedRuleIds: [],
         modelLabel: 'tier0-rules',
@@ -368,6 +373,8 @@ export class TriageWorker {
       this.db.upsertThreadAiMeta(meta)
       return meta
     }
+    // Someone who asks for a mail to be classified again wants more than the same fixed answer
+    if (tier0 && !tier0.needsCheck && opts.priority === 'background') return saveTier0(tier0)
 
     // Gather enabled Autopilot rules with semantic aiPrompt to evaluate in the same single pass
     const aiRules = this.db
@@ -399,7 +406,11 @@ export class TriageWorker {
       settings.ai,
       apiKeys,
       this.secrets
-    )
+    ).catch((err) => {
+      if (!tier0 || classifyAIError(err).category === 'transient') throw err
+      return null
+    })
+    if (!decision) return tier0 && saveTier0(tier0)
 
     // Outbound Sent-mail Waiting-On tracking
     if (latestMsg.isSent) {

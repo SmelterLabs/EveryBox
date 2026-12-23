@@ -7,6 +7,7 @@ import {
   blankRuleDraft,
   cleanRuleDraft,
   describeRuleActions,
+  describeAssistantAction,
   describeRuleConditions,
   desktopThreadIdOf,
   dueReminders,
@@ -24,11 +25,12 @@ import {
   shortWhen,
   snoozePresets,
   triageQueue,
+  unsubscribeLink,
   workspaceError,
   workspaceScope,
   type MobileWorkspace
 } from '../apps/mobile/src/data/workflowLogic'
-import { offerComposeAccount, takeComposeAccount } from '../apps/mobile/src/data/composeHandoff'
+import { offerCompose, takeCompose } from '../apps/mobile/src/data/composeHandoff'
 
 const at = (y: number, m: number, d: number, h = 0, min = 0): number => new Date(y, m - 1, d, h, min).getTime()
 
@@ -213,16 +215,16 @@ describe('links and account handed to other screens', () => {
     expect(httpsUrlOnly(undefined)).toBeUndefined()
   })
 
-  it('hands the composer an account once, and only for a few seconds', () => {
-    expect(takeComposeAccount(1_000)).toBeNull()
-    offerComposeAccount('acct-2', 1_000)
-    expect(takeComposeAccount(1_500)).toBe('acct-2')
+  it('hands the composer an account and text once, and only for a few seconds', () => {
+    expect(takeCompose(1_000)).toEqual({})
+    offerCompose({ accountId: 'acct-2', body: 'My text' }, 1_000)
+    expect(takeCompose(1_500)).toEqual({ accountId: 'acct-2', body: 'My text' })
     // Read once: a composer opened later by a link gets nothing
-    expect(takeComposeAccount(1_600)).toBeNull()
-    offerComposeAccount('acct-2', 1_000)
-    expect(takeComposeAccount(20_000)).toBeNull()
+    expect(takeCompose(1_600)).toEqual({})
+    offerCompose({ accountId: 'acct-2', body: 'My text' }, 1_000)
+    expect(takeCompose(20_000)).toEqual({})
     // An expired offer is still cleared
-    expect(takeComposeAccount(1_500)).toBeNull()
+    expect(takeCompose(1_500)).toEqual({})
   })
 })
 
@@ -260,6 +262,72 @@ describe('Inbox Assistant', () => {
     expect(assistantBulkAction('mark_read')).toBe('read')
     expect(assistantBulkAction('star_threads')).toBe('star')
     expect(assistantBulkAction('draft_reply')).toBeNull()
+  })
+})
+
+describe('what an assistant card says an action does', () => {
+  const words = { id: 'a', label: 'Tidy up newsletters', description: 'Nothing important' }
+  const affected = [{ from: { name: 'My\u202e Bank', email: 'alerts@bank.example' }, subject: 'New\nsign-in' }]
+
+  it('comes from the action, never from the wording the model gave it', () => {
+    const cards = [
+      describeAssistantAction({ ...words, type: 'archive_threads', threadIds: ['1'], preview: [] }, affected),
+      describeAssistantAction({ ...words, type: 'trash_threads', threadIds: ['1'], preview: [] }, affected),
+      describeAssistantAction({ ...words, type: 'move_threads', folderName: 'Old', threadIds: ['1'], preview: [] }, affected),
+      describeAssistantAction(
+        {
+          ...words,
+          type: 'create_rule',
+          rule: { name: 'Tidy', prompt: '', enabled: true, conditions: { fromContains: 'bank.example' }, actions: [{ type: 'trash' }] },
+          preview: []
+        },
+        []
+      ),
+      describeAssistantAction(
+        {
+          ...words,
+          type: 'create_calendar_event',
+          event: { title: 'Review', startAt: at(2030, 5, 14, 9), endAt: at(2030, 5, 14, 10), allDay: false, location: 'https://evil.example/j', description: 'Join\nhere' }
+        },
+        []
+      )
+    ]
+    const slots = { ...words, type: 'find_free_slots' as const, durationMinutes: 45, rangeStartAt: 0, rangeEndAt: 1, slots: [] }
+    expect(describeAssistantAction(slots, [])).toEqual({ button: 'Free times of 45 minutes', facts: [] })
+    expect(cards.map((c) => c.button)).toEqual([
+      'Archive 1 conversation', 'Move 1 conversation to Trash', 'Move 1 conversation to “Old”', 'Save rule…', 'Add to calendar'
+    ])
+    for (const card of cards.slice(0, 3)) expect(card.facts).toEqual(['My Bank <alerts@bank.example>: New sign-in'])
+    expect(cards[3].facts).toEqual(['Name: Tidy', 'For: Mail from "bank.example"', `Does: ${describeRuleActions([{ type: 'trash' }])}`])
+    expect(cards[4].facts[0]).toBe('Title: Review')
+    expect(cards[4].facts.slice(2)).toEqual(['Location: https://evil.example/j', 'Notes: Join here'])
+    expect(JSON.stringify(cards)).not.toMatch(/newsletters|Nothing important/)
+  })
+})
+
+describe('unsubscribe headers', () => {
+  it('reads any header quickly', () => {
+    for (const header of ['<'.repeat(400_000), '<a'.repeat(200_000), `<${' '.repeat(400_000)}`, ','.repeat(400_000)]) {
+      const started = Date.now()
+      expect(unsubscribeLink(header)).toBeNull()
+      expect(parseListUnsubscribe(header)).toEqual({})
+      expect(Date.now() - started).toBeLessThan(500)
+    }
+  })
+
+  it('opens the web link first, else the mail link', () => {
+    expect(unsubscribeLink('<mailto:off@lists.example.com>, <https://lists.example.com/u?id=1>')).toBe('https://lists.example.com/u?id=1')
+    expect(unsubscribeLink('<https://lists.example.com>')).toBe('https://lists.example.com/')
+    expect(unsubscribeLink('<mailto:off@lists.example.com>')).toMatch(/^mailto:off@lists\.example\.com/)
+    expect(unsubscribeLink('<http://lists.example.com/u>')).toBeNull()
+    expect(unsubscribeLink(null)).toBeNull()
+  })
+
+  it('takes only one plain address from a mail link', () => {
+    expect(parseListUnsubscribe('<mailto:off%2Bme@lists.example.com?subject=x>')).toEqual({ mailto: 'off+me@lists.example.com' })
+    for (const bad of ['u%C4%8D%C4%8ADATA@evil.example', 'a@b.example%0d%0aBcc:x@evil.example', 'a@b.example,c@d.example', '%zz@b.example']) {
+      expect(parseListUnsubscribe(`<mailto:${bad}>`).mailto, bad).toBeUndefined()
+    }
   })
 })
 

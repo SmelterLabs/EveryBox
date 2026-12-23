@@ -102,3 +102,26 @@ export function getMessageFolderIndicator(
   const label = folderDisplayName(message.folderRole, message.folderName, provider)
   return { role: message.folderRole, label, tooltip: `This message is in ${label}` }
 }
+
+/**
+ * The lower-case names of the custom folders that lie inside a folder whose role or name is in `outer`, at any
+ * depth: both the full name and the last part of it, since a message can carry either.
+ */
+export function folderNamesInside(folders: Folder[], outer: ReadonlySet<string>): Set<string> {
+  const at = (accountId: string, path: string): string => `${accountId}|${path.toLowerCase()}`
+  const byPath = new Map(folders.map((f) => [at(f.accountId, f.path), f]))
+  const names = new Set<string>()
+  for (const folder of folders) {
+    if (folder.role !== 'custom') continue
+    let parent = folder.parentPath ? byPath.get(at(folder.accountId, folder.parentPath)) : undefined
+    for (let depth = 0; parent && depth < 50; depth++) {
+      if (outer.has(parent.role) || outer.has(parent.name.toLowerCase())) {
+        names.add(folder.name.toLowerCase())
+        names.add((folder.path.split(folder.delimiter || '/').pop() || folder.name).toLowerCase())
+        break
+      }
+      parent = parent.parentPath ? byPath.get(at(parent.accountId, parent.parentPath)) : undefined
+    }
+  }
+  return names
+}

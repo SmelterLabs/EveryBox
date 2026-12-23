@@ -330,11 +330,11 @@ describe('Step 1a: Real Google & CalDAV/SMTP RSVPs', () => {
     expect(res).toEqual({ ok: true })
     expect(mockSendMail).toHaveBeenCalledTimes(1)
     const sent = mockSendMail.mock.calls[0][0] as {
-      to: string
+      to: { address: string }
       subject: string
       alternatives: Array<{ contentType: string; content: string }>
     }
-    expect(sent.to).toBe('organizer@example.com')
+    expect(sent.to.address).toBe('organizer@example.com')
     expect(sent.subject).toContain('Accepted:')
     expect(sent.alternatives[0].contentType).toContain('method=REPLY')
     expect(sent.alternatives[0].content).toContain('METHOD:REPLY')

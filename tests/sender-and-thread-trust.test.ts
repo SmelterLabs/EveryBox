@@ -7,7 +7,7 @@ import type { SecretStore } from '../src/main/security/secrets'
 
 // A small in-memory IMAP server standing in for imapflow
 const server = vi.hoisted(() => ({
-  boxes: {} as Record<string, { uid: number; messageId?: string; source?: string; internalDate?: Date }[]>,
+  boxes: {} as Record<string, { uid: number; messageId?: string; from?: string; source?: string; internalDate?: Date }[]>,
   calls: [] as string[]
 }))
 
@@ -30,19 +30,20 @@ vi.mock('imapflow', () => ({
     async status() {
       return { unseen: 0, messages: server.boxes[this.path].length }
     }
-    async *fetch(range: string, query: { source?: boolean }) {
-      const wanted = query.source ? String(range).split(',').map(Number) : null
+    async *fetch(range: string, query: { source?: boolean }, opts?: { uid?: boolean }) {
+      const wanted = opts?.uid ? String(range).split(',').map(Number) : null
       for (const m of server.boxes[this.path]) {
         if (wanted && !wanted.includes(m.uid)) continue
         yield {
           uid: m.uid,
           flags: new Set<string>(),
+          headers: Buffer.from(`${m.messageId ? `Message-ID: ${m.messageId}\r\n` : ''}From: ${m.from ?? 'vendor@example.invalid'}\r\n\r\n`),
           internalDate: m.internalDate,
           source: query.source && m.source ? Buffer.from(m.source) : undefined
         }
       }
     }
-    async search(q: { all?: boolean; uid?: string; header?: Record<string, string> }) {
+    async search(q: { all?: boolean; uid?: string; from?: string; header?: Record<string, string> }) {
       const box = server.boxes[this.path]
       if (q.all) return box.map((m) => m.uid)
       if (q.uid) {
@@ -53,7 +54,7 @@ vi.mock('imapflow', () => ({
         const want = String(q.uid).split(',').map(Number)
         return box.filter((m) => want.includes(m.uid)).map((m) => m.uid)
       }
-      if (q.header) return box.filter((m) => m.messageId === q.header?.['message-id']).map((m) => m.uid)
+      if (q.header) return box.filter((m) => m.messageId === q.header?.['message-id'] && (!q.from || (m.from ?? 'vendor@example.invalid') === q.from)).map((m) => m.uid)
       return []
     }
     async messageMove(range: string, dest: string) {
@@ -333,10 +334,12 @@ describe('acting on IMAP messages', () => {
     expect(remoteIds).toEqual({ 'acc-1|imap-sent-812': '812', 'acc-1|imap-4031': '9000', 'acc-1|imap-sent-4031': '4031' })
   })
 
-  it('looks a missing UID up by Message-ID only when exactly one message has it, and never expunges that match', async () => {
+  it('looks a missing UID up by Message-ID and sender only when exactly one message has both, and never expunges that match', async () => {
     server.boxes = { INBOX: [{ uid: 50, messageId: sharedId }], Trash: [] }
-    const stale = { uids: [40], messageIdHeaders: [sharedId], sourceRole: 'inbox' as const }
+    const stale = { uids: [40], messageIdHeaders: [sharedId], senders: ['vendor@example.invalid'], sourceRole: 'inbox' as const }
     await mutateImapMessages(account, secrets, { ...stale, action: 'delete' })
+    await mutateImapMessages(account, secrets, { ...stale, senders: ['someone@example.invalid'], action: 'trash' })
+    await mutateImapMessages(account, secrets, { ...stale, senders: undefined, action: 'trash' })
     expect(server.calls).toEqual([])
     const moved = await mutateImapMessages(account, secrets, { ...stale, action: 'trash' })
     expect(server.calls).toEqual(['move INBOX 50 -> Trash'])
@@ -356,6 +359,7 @@ describe('acting on IMAP messages', () => {
     await mutateImapMessages(account, secrets, {
       uids: [10, 40],
       messageIdHeaders: ['<a@example.com>', sharedId],
+      senders: ['vendor@example.invalid', 'vendor@example.invalid'],
       sourceRole: 'inbox',
       action: 'trash'
     })

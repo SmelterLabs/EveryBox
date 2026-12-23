@@ -21,6 +21,7 @@ import {
   type ThemeId
 } from '@everybox/shared'
 import type { MobileThreadItem } from '../data/demoData'
+import { sendingDomain } from '../data/composeLogic'
 import { AccountBadge } from './AccountBadge'
 
 const SWIPE_THRESHOLD = 84
@@ -412,7 +413,7 @@ export const SwipeableThreadRow: React.FC<SwipeableThreadRowProps> = React.memo(
                   onPress={() => void handleCopyCode()}
                   hitSlop={{ top: 8, bottom: 8, left: 8, right: 12 }}
                   accessibilityRole="button"
-                  accessibilityLabel={`Copy sign-in code ${thread.signInCode}`}
+                  accessibilityLabel={`Copy sign-in code ${thread.signInCode} from ${sendingDomain(thread.latestFrom.email)}`}
                   style={[
                     styles.codePill,
                     {
@@ -432,6 +433,13 @@ export const SwipeableThreadRow: React.FC<SwipeableThreadRowProps> = React.memo(
                     ]}
                   >
                     {copiedCode ? `Copied ${thread.signInCode}` : thread.signInCode}
+                  </Text>
+                  <Text
+                    numberOfLines={1}
+                    ellipsizeMode="head"
+                    style={[styles.codePillDomain, { color: copiedCode ? theme.success : theme.accentText }]}
+                  >
+                    from {sendingDomain(thread.latestFrom.email)}
                   </Text>
                   <Copy
                     size={12}
@@ -577,6 +585,7 @@ const styles = StyleSheet.create({
   codePill: {
     marginTop: 8,
     alignSelf: 'flex-start',
+    maxWidth: '100%',
     flexDirection: 'row',
     alignItems: 'center',
     gap: 6,
@@ -585,6 +594,7 @@ const styles = StyleSheet.create({
     borderRadius: 6,
     borderWidth: 1
   },
+  codePillDomain: { fontSize: 11.5, flexShrink: 1 },
   codePillText: {
     fontFamily: 'monospace',
     fontSize: 12.5,

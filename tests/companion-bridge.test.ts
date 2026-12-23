@@ -1,3 +1,4 @@
+import { pairAsPhone } from './pairing-helper'
 import { createServer, request, type IncomingMessage, type Server, type ServerResponse } from 'http'
 import type { AddressInfo } from 'net'
 import { randomBytes } from 'crypto'
@@ -126,7 +127,7 @@ beforeEach(async () => {
     setThreadRead: () => undefined,
     setThreadStarred: () => undefined,
     moveThreads: () => undefined,
-    deleteThreadsPermanently: (ids: string[]) => void deleted.push(...ids)
+    deleteMessagesInFolder: (ids: string[]) => (deleted.push(...ids), [])
   }
   const secrets = {
     get: (k: string) => secretValues.get(k),
@@ -176,14 +177,14 @@ function pairingSecret(): string {
 }
 
 async function pair(): Promise<Device> {
-  const res = await call({ secret: pairingSecret() }, '/pair', { phoneId: 'phone-1' })
+  const res = await pairAsPhone(bridge, call, pairingSecret(), { phoneId: 'phone-1' })
   return { secret: String(res.json.deviceKey), deviceId: String(res.json.deviceId) }
 }
 
 describe('pairing', () => {
   it('pairs with the secret from the pairing link, once', async () => {
     const secret = pairingSecret()
-    const res = await call({ secret }, '/pair')
+    const res = await pairAsPhone(bridge, call, secret)
     expect(res.status).toBe(200)
     expect(typeof res.json.deviceKey).toBe('string')
     expect(typeof res.json.desktopId).toBe('string')
@@ -427,9 +428,9 @@ describe('hardening: clock skew, /sync scaling, durable /mutate, per-device revo
   })
 
   it('stores device metadata (name, pairedAt, lastSeenAt) and revokes a single lost phone without affecting others', async () => {
-    const resA = await call({ secret: pairingSecret() }, '/pair', { phoneId: 'phone-a', deviceName: 'Work Phone' })
+    const resA = await pairAsPhone(bridge, call, pairingSecret(), { phoneId: 'phone-a', deviceName: 'Work Phone' })
     const devA: Device = { secret: String(resA.json.deviceKey), deviceId: String(resA.json.deviceId) }
-    const resB = await call({ secret: pairingSecret() }, '/pair', { phoneId: 'phone-b', deviceName: 'Personal Phone' })
+    const resB = await pairAsPhone(bridge, call, pairingSecret(), { phoneId: 'phone-b', deviceName: 'Personal Phone' })
     const devB: Device = { secret: String(resB.json.deviceKey), deviceId: String(resB.json.deviceId) }
 
     const statusBefore = bridge.getStatus()

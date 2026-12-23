@@ -388,7 +388,7 @@ describe('useAppStore undo, snooze, search debounce, and sending defaults', () =
     api.moveThreads.mockClear()
 
     await useAppStore.getState().performUndo()
-    expect(api.moveThreads).toHaveBeenCalledWith(['t-custom'], 'custom', 'Projects/Alpha')
+    expect(api.moveThreads).toHaveBeenCalledWith(['t-custom'], 'custom', 'Projects/Alpha', true)
 
     // Multi-folder trash restores each thread to its respective original folder
     useAppStore.setState({ threads: [tCustom, tArchive], visibleThreadIds: ['t-custom', 't-archive'] })
@@ -398,8 +398,8 @@ describe('useAppStore undo, snooze, search debounce, and sending defaults', () =
     api.moveThreads.mockClear()
 
     await useAppStore.getState().performUndo()
-    expect(api.moveThreads).toHaveBeenCalledWith(['t-custom'], 'custom', 'Projects/Alpha')
-    expect(api.moveThreads).toHaveBeenCalledWith(['t-archive'], 'archive', 'Archive')
+    expect(api.moveThreads).toHaveBeenCalledWith(['t-custom'], 'custom', 'Projects/Alpha', true)
+    expect(api.moveThreads).toHaveBeenCalledWith(['t-archive'], 'archive', 'Archive', true)
 
     // moveThreadsToFolder restores to original custom folder
     useAppStore.setState({ threads: [tCustom], visibleThreadIds: ['t-custom'] })
@@ -409,7 +409,7 @@ describe('useAppStore undo, snooze, search debounce, and sending defaults', () =
     api.moveThreads.mockClear()
 
     await useAppStore.getState().performUndo()
-    expect(api.moveThreads).toHaveBeenCalledWith(['t-custom'], 'custom', 'Projects/Alpha')
+    expect(api.moveThreads).toHaveBeenCalledWith(['t-custom'], 'custom', 'Projects/Alpha', true)
   })
 
   it('supports Undo for markFolderRead, moveThreadsToAccount, completeReminder, deleteReminder, and cancelScheduledEmail', async () => {
@@ -440,7 +440,10 @@ describe('useAppStore undo, snooze, search debounce, and sending defaults', () =
       bodyHtml: '<p>Hello</p>',
       bodyText: 'Hello',
       sendAt: 1_900_000_000_000,
-      status: 'pending'
+      status: 'pending',
+      replyToThreadId: 'acc-2|t9',
+      replyToMessageId: '<asked@example.com>',
+      attachments: [{ id: 'f1', filename: 'plan.pdf', mimeType: 'application/pdf', size: 3, localPath: 'plan.pdf' }]
     }
 
     const api = installGlassmailMock({
@@ -482,16 +485,25 @@ describe('useAppStore undo, snooze, search debounce, and sending defaults', () =
     expect(api.createReminder).toHaveBeenCalledWith(expect.objectContaining({ title: 'Follow up', dueAt: rem.dueAt }))
 
     // 5. cancelScheduledEmail -> saves draft, opens Composer, and Undo re-schedules & closes Composer
+    // One that is already going out stays as it is, and nothing opens
+    api.cancelScheduledEmail.mockResolvedValueOnce({ ok: false, error: 'This message is already being sent.' } as never)
+    api.saveDraft.mockClear()
+    await useAppStore.getState().cancelScheduledEmail('sched-1')
+    expect(api.saveDraft).not.toHaveBeenCalled()
+    expect(useAppStore.getState().toast?.message).toBe('This message is already being sent.')
+
     await useAppStore.getState().cancelScheduledEmail('sched-1')
     expect(api.cancelScheduledEmail).toHaveBeenCalledWith('sched-1')
-    expect(api.saveDraft).toHaveBeenCalledWith(expect.objectContaining({ accountId: 'acc-2', subject: 'Scheduled note' }))
+    const kept = { replyToMessageId: '<asked@example.com>', attachments: sched.attachments }
+    expect(api.saveDraft).toHaveBeenCalledWith(expect.objectContaining({ accountId: 'acc-2', subject: 'Scheduled note', ...kept }))
+    expect(useAppStore.getState().composer).toMatchObject(kept)
     expect(useAppStore.getState().composer.open).toBe(true)
     expect(useAppStore.getState().composer.subject).toBe('Scheduled note')
     expect(useAppStore.getState().composer.to).toBe('recipient@example.com')
 
     await useAppStore.getState().performUndo()
     expect(api.sendEmail).toHaveBeenCalledWith(
-      expect.objectContaining({ accountId: 'acc-2', subject: 'Scheduled note', scheduleAt: sched.sendAt })
+      expect.objectContaining({ accountId: 'acc-2', subject: 'Scheduled note', scheduleAt: sched.sendAt, ...kept })
     )
     expect(useAppStore.getState().composer.open).toBe(false)
   })

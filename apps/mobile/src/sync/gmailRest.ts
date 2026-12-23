@@ -1,4 +1,5 @@
 import { buildMessageWithAttachments, buildPlainTextMessage, type MimeAttachment } from './mimeMessage'
+import { headerLines, judgeSender } from '@everybox/shared'
 import { getValidOAuthAccessToken } from './oauthClients'
 import type { MobileImplicitEvent, MobileInvite } from '../data/demoData'
 
@@ -31,6 +32,8 @@ export interface GmailNormalizedMessage {
   isStarred: boolean
   isReplied: boolean
   isSelf: boolean
+  /** Whether the receiving mail server vouched for the sender's domain; undefined when it is not known */
+  senderVerified?: boolean
   attachments: Array<{ id?: string; filename: string; contentType: string; mimeType?: string; size: number }>
   // Optional desktop-computed thread metadata preserved across Companion sync
   threadCategory?: 'people' | 'updates'
@@ -49,6 +52,9 @@ export interface GmailNormalizedMessage {
   /** A meeting found in the conversation's text; null and undefined as for `calendarInvite`. */
   threadImplicitEvent?: MobileImplicitEvent | null
 }
+
+/** The name Gmail signs its check of a sender with */
+export const GMAIL_AUTH_SERVER = 'google.com'
 
 const GMAIL_BASE = 'https://gmail.googleapis.com/gmail/v1/users/me'
 
@@ -76,12 +82,15 @@ function encodeBase64Url(str: string): string {
   return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
 }
 
+// The last <...> is looked up, not matched by a pattern: one that allows for spaces before it takes
+// quadratic time on a long run of them
 function parseEmailHeader(raw: string): { name: string; email: string } {
   const trimmed = (raw || '').trim()
-  const match = trimmed.match(/^(.*?)\s*<([^<>]+)>$/)
-  if (match) {
-    const name = match[1].replace(/^["']|["']$/g, '').trim()
-    const email = match[2].trim().toLowerCase()
+  const open = trimmed.lastIndexOf('<')
+  const address = open >= 0 && trimmed.endsWith('>') ? trimmed.slice(open + 1, -1) : ''
+  if (address && !address.includes('>')) {
+    const name = trimmed.slice(0, open).trim().replace(/^["']|["']$/g, '').trim()
+    const email = address.trim().toLowerCase()
     return { name: name || email.split('@')[0], email }
   }
   return { name: trimmed.split('@')[0] || 'Unknown', email: trimmed.toLowerCase() }
@@ -131,26 +140,51 @@ interface GmailPart {
   parts?: GmailPart[]
 }
 
+// Very large bodies are cut, and say so, so one message cannot stall sync or the reader
+const MAX_HTML_BODY = 2_000_000
+const MAX_TEXT_BODY = 100_000
+const CUT_NOTE = '[This message was too large to show in full.]'
+
+export function cutHtmlBody(html: string): string {
+  return html.length > MAX_HTML_BODY ? `${html.slice(0, MAX_HTML_BODY)}<p>${CUT_NOTE}</p>` : html
+}
+
+export function cutTextBody(text: string): string {
+  return text.length > MAX_TEXT_BODY ? `${text.slice(0, MAX_TEXT_BODY)}\n\n${CUT_NOTE}` : text
+}
+
+// A sender decides how many parts a message has and how deep they nest; the first of this many are read
+const MAX_PARTS = 1000
+
+/** A message's parts in the order they appear in it. */
+function listParts(root: GmailPart | undefined): GmailPart[] {
+  const out: GmailPart[] = []
+  const waiting = root ? [root] : []
+  while (waiting.length > 0 && out.length < MAX_PARTS) {
+    const part = waiting.pop()!
+    out.push(part)
+    for (let i = (part.parts?.length ?? 0) - 1; i >= 0; i--) waiting.push(part.parts![i])
+  }
+  return out
+}
+
 function extractGmailParts(
-  part: GmailPart | undefined,
+  root: GmailPart | undefined,
   out: { text: string; html: string; attachments: Array<{ filename: string; contentType: string; size: number }> }
 ): void {
-  if (!part) return
-  if (part.filename && part.filename.trim().length > 0) {
-    out.attachments.push({
-      filename: part.filename,
-      contentType: part.mimeType || 'application/octet-stream',
-      size: part.body?.size ?? 0
-    })
-  }
-  if (part.mimeType === 'text/plain' && part.body?.data && !out.text) {
-    out.text = decodeBase64Url(part.body.data)
-  } else if (part.mimeType === 'text/html' && part.body?.data && !out.html) {
-    out.html = decodeBase64Url(part.body.data)
-  }
-  if (part.parts) {
-    for (const child of part.parts) {
-      extractGmailParts(child, out)
+  for (const part of listParts(root)) {
+    if (part.filename && part.filename.trim().length > 0) {
+      out.attachments.push({
+        filename: part.filename,
+        contentType: part.mimeType || 'application/octet-stream',
+        size: part.body?.size ?? 0
+      })
+    }
+    // Four base64 characters hold at least one character of text, so nothing that would be kept is left out
+    if (part.mimeType === 'text/plain' && part.body?.data && !out.text) {
+      out.text = decodeBase64Url(part.body.data.slice(0, 4 * (MAX_TEXT_BODY + 1)))
+    } else if (part.mimeType === 'text/html' && part.body?.data && !out.html) {
+      out.html = decodeBase64Url(part.body.data.slice(0, 4 * (MAX_HTML_BODY + 1)))
     }
   }
 }
@@ -191,18 +225,25 @@ async function gmailFetch<T>(
   return { data }
 }
 
+// A message that could not be fetched in this many passes is shown without its body, or it would hold back all
+// later mail for ever.
+const MAX_FETCH_PASSES = 5
+
 export async function syncGmailAccount(opts: {
   accountId: string
   accountEmail: string
   historyId?: string | null
   maxMessages?: number
   reconcileInbox?: boolean
+  // From the previous pass: in how many passes each message could not be fetched
+  failedFetches?: Record<string, number>
 }): Promise<{
   historyId: string | null
   messages: GmailNormalizedMessage[]
   deletedRemoteIds: string[]
   inboxThreadIds: string[] | null
   inboxTruncated: boolean
+  failedFetches: Record<string, number>
 }> {
   const maxMessages = opts.maxMessages ?? 35
   const messageIds = new Set<string>()
@@ -210,11 +251,15 @@ export async function syncGmailAccount(opts: {
   let latestHistoryId: string | null = opts.historyId ?? null
   let usedHistorySync = false
   let historyIncomplete = false
+  // Set when this pass stops before the end of the history: the last change it took in. The next pass
+  // starts after it, so a backlog of any size is worked through instead of read from the start again.
+  let stoppedAfter: string | null = null
 
   if (opts.historyId) {
     try {
       usedHistorySync = true
       let pageToken: string | undefined
+      let lastTaken = opts.historyId
       const MAX_HISTORY_PAGES = 5
       for (let page = 0; page < MAX_HISTORY_PAGES; page++) {
         const tokenParam = pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : ''
@@ -222,6 +267,7 @@ export async function syncGmailAccount(opts: {
           historyId?: string
           nextPageToken?: string
           history?: Array<{
+            id?: string
             messagesAdded?: Array<{ message?: { id?: string } }>
             messagesDeleted?: Array<{ message?: { id?: string } }>
             labelsAdded?: Array<{ message?: { id?: string } }>
@@ -232,16 +278,16 @@ export async function syncGmailAccount(opts: {
           `/history?startHistoryId=${encodeURIComponent(opts.historyId)}&historyTypes=messageAdded&historyTypes=messageDeleted&historyTypes=labelAdded&historyTypes=labelRemoved${tokenParam}`
         )
         if (data.historyId) latestHistoryId = data.historyId
+        let full = false
         for (const h of data.history || []) {
-          for (const added of h.messagesAdded || []) {
-            if (added.message?.id) messageIds.add(added.message.id)
-          }
-          for (const labeled of h.labelsAdded || []) {
-            if (labeled.message?.id) messageIds.add(labeled.message.id)
-          }
-          for (const unlabeled of h.labelsRemoved || []) {
-            if (unlabeled.message?.id) messageIds.add(unlabeled.message.id)
-          }
+          const changed = [...(h.messagesAdded || []), ...(h.labelsAdded || []), ...(h.labelsRemoved || [])]
+            .map((c) => c.message?.id)
+            .filter((id): id is string => Boolean(id))
+          // A change is taken in whole, and the first one always, so every pass gets further
+          full = messageIds.size > 0 && new Set([...messageIds, ...changed]).size > maxMessages
+          if (full) break
+          for (const id of changed) messageIds.add(id)
+          lastTaken = h.id ?? lastTaken
           for (const deleted of h.messagesDeleted || []) {
             if (deleted.message?.id) {
               deletedRemoteIds.add(deleted.message.id)
@@ -249,12 +295,11 @@ export async function syncGmailAccount(opts: {
             }
           }
         }
-        if (!data.nextPageToken) break
-        if (page === MAX_HISTORY_PAGES - 1) {
-          // Hit page cap while more history pages remain; do not advance historyId
-          historyIncomplete = true
+        if (full || (data.nextPageToken && page === MAX_HISTORY_PAGES - 1)) {
+          stoppedAfter = lastTaken
           break
         }
+        if (!data.nextPageToken) break
         pageToken = data.nextPageToken
       }
     } catch (err) {
@@ -262,7 +307,7 @@ export async function syncGmailAccount(opts: {
       if (status === 404) {
         // 404 history expired — fall back cleanly to windowed list
         usedHistorySync = false
-        historyIncomplete = false
+        stoppedAfter = null
         latestHistoryId = null
         messageIds.clear()
         deletedRemoteIds.clear()
@@ -305,12 +350,10 @@ export async function syncGmailAccount(opts: {
   }
 
   const normalized: GmailNormalizedMessage[] = []
-  const allIds = Array.from(messageIds)
-  if (usedHistorySync && allIds.length > maxMessages) {
-    // Modified messages exceed per-tick cap; do not advance historyId so remaining changes are not skipped
-    historyIncomplete = true
-  }
-  const ids = allIds.slice(0, maxMessages)
+  const ids = Array.from(messageIds)
+  const unfetched: string[] = []
+  const failedBefore = new Map(Object.entries(opts.failedFetches ?? {}))
+  const failedFetches: Record<string, number> = {}
 
   // Fetch messages in small parallel batches instead of strictly one-by-one
   const CONCURRENCY = 5
@@ -318,6 +361,7 @@ export async function syncGmailAccount(opts: {
     const batch = ids.slice(offset, offset + CONCURRENCY)
     const results = await Promise.all(
       batch.map(async (id): Promise<GmailNormalizedMessage | null> => {
+        const format = (failedBefore.get(id) ?? 0) >= MAX_FETCH_PASSES - 1 ? 'metadata' : 'full'
         try {
           const { data: msg } = await gmailFetch<{
             id: string
@@ -326,11 +370,11 @@ export async function syncGmailAccount(opts: {
             snippet?: string
             internalDate?: string
             payload?: GmailPart & { headers?: Array<{ name: string; value: string }> }
-          }>(opts.accountId, `/messages/${encodeURIComponent(id)}?format=full`)
+          }>(opts.accountId, `/messages/${encodeURIComponent(id)}?format=${format}`)
 
           const headers = new Map<string, string>()
           for (const h of msg.payload?.headers || []) {
-            headers.set(h.name.toLowerCase(), h.value)
+            if (h.name) headers.set(h.name.toLowerCase(), h.value || '')
           }
 
           const from = parseEmailHeader(headers.get('from') || '')
@@ -361,7 +405,11 @@ export async function syncGmailAccount(opts: {
             html: '',
             attachments: [] as Array<{ filename: string; contentType: string; size: number }>
           }
-          extractGmailParts(msg.payload, extracted)
+          try {
+            extractGmailParts(msg.payload, extracted)
+          } catch {
+            // Shown by its preview: counted as not fetched, it would hold back all later mail
+          }
 
           return {
             remoteId: msg.id,
@@ -376,25 +424,30 @@ export async function syncGmailAccount(opts: {
             bccAddresses,
             subject,
             snippet: msg.snippet || extracted.text.slice(0, 160),
-            bodyText: extracted.text || msg.snippet || '',
-            // Very large HTML bodies are cut so one message cannot stall sync or the reader
-            bodyHtml:
-              extracted.html.length > 2_000_000
-                ? `${extracted.html.slice(0, 2_000_000)}<p>[This message was too large to show in full.]</p>`
-                : extracted.html,
+            bodyText: cutTextBody(extracted.text) || msg.snippet || (format === 'metadata' ? 'This message could not be loaded.' : ''),
+            bodyOmitted: format === 'metadata',
+            bodyHtml: cutHtmlBody(extracted.html),
             listUnsubscribe: headers.get('list-unsubscribe'),
             isAutoSubmitted,
             sentAt: Number(msg.internalDate || Date.now()),
             isRead: !labels.has('UNREAD'),
             isStarred: labels.has('STARRED'),
             isReplied: labels.has('SENT'),
-            isSelf: from.email === opts.accountEmail.toLowerCase(),
+            // The person's own only where Gmail filed it as sent or as a draft: anyone can write their address
+            // into From. Mail in the Inbox from someone else can carry the SENT label too (shared senders)
+            isSelf:
+              labels.has('DRAFT') ||
+              (labels.has('SENT') && (from.email === opts.accountEmail.toLowerCase() || !labels.has('INBOX'))),
+            senderVerified: judgeSender(headerLines(msg.payload?.headers), from.email, GMAIL_AUTH_SERVER).verified === true,
             attachments: extracted.attachments
           }
         } catch (err) {
           // A 404 means the message was deleted between history listing and fetch; any other error is incomplete
-          if (usedHistorySync && (err as { status?: number })?.status !== 404) {
-            historyIncomplete = true
+          const status = (err as { status?: number })?.status
+          if (usedHistorySync && status !== 404) {
+            // Refused for the whole account, not for this message: wait as long as it takes
+            if (status === 401 || status === 403 || status === 429) historyIncomplete = true
+            else unfetched.push(id)
           }
           return null
         }
@@ -404,14 +457,45 @@ export async function syncGmailAccount(opts: {
       if (item) normalized.push(item)
     }
   }
+  for (const id of unfetched) {
+    // Counted only while other mail does arrive, so an outage never makes a message be given up
+    const passes = (failedBefore.get(id) ?? 0) + (normalized.length > 0 ? 1 : 0)
+    if (passes < MAX_FETCH_PASSES) {
+      failedFetches[id] = passes
+      historyIncomplete = true
+    }
+  }
 
   return {
-    historyId: usedHistorySync && historyIncomplete ? (opts.historyId ?? null) : latestHistoryId,
+    historyId: usedHistorySync && historyIncomplete ? (opts.historyId ?? null) : (stoppedAfter ?? latestHistoryId),
     messages: normalized,
     deletedRemoteIds: Array.from(deletedRemoteIds),
     inboxThreadIds,
-    inboxTruncated
+    inboxTruncated,
+    failedFetches
   }
+}
+
+/** What Gmail says about the senders of stored messages, as `judgeSender` reads it; '' for one that is gone. */
+export async function fetchGmailSenderHeaders(accountId: string, remoteIds: string[]): Promise<Map<string, string>> {
+  const found = new Map<string, string>()
+  for (let i = 0; i < remoteIds.length; i += 5) {
+    await Promise.all(
+      remoteIds.slice(i, i + 5).map(async (id) => {
+        try {
+          const { data } = await gmailFetch<{ payload?: { headers?: Array<{ name?: string; value?: string }> } }>(
+            accountId,
+            `/messages/${encodeURIComponent(id)}?format=metadata&metadataHeaders=Authentication-Results&metadataHeaders=Received`
+          )
+          found.set(id, headerLines(data.payload?.headers))
+        } catch (err) {
+          if ((err as { status?: number })?.status !== 404) throw err
+          found.set(id, '')
+        }
+      })
+    )
+  }
+  return found
 }
 
 export async function applyGmailThreadMutation(
@@ -480,16 +564,6 @@ export async function applyGmailMutation(
   })
 }
 
-function sanitizeReferencesHeader(raw?: string): string {
-  if (!raw) return ''
-  const tokens = raw
-    .replace(/[\r\n\0]/g, ' ')
-    .trim()
-    .split(/\s+/)
-    .filter((tok) => /^<[^<>\s]+>$/.test(tok))
-  return tokens.join(' ')
-}
-
 export async function sendGmailMessage(
   accountId: string,
   payload: {
@@ -505,7 +579,7 @@ export async function sendGmailMessage(
     attachments?: MimeAttachment[]
   }
 ): Promise<void> {
-  let mime =
+  const mime =
     payload.attachments && payload.attachments.length > 0
       ? buildMessageWithAttachments(
           payload,
@@ -513,18 +587,6 @@ export async function sendGmailMessage(
           `everybox-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`
         )
       : buildPlainTextMessage(payload)
-  const cleanRefs = sanitizeReferencesHeader(payload.references)
-  if (cleanRefs) {
-    const splitIdx = mime.indexOf('\r\n\r\n')
-    if (splitIdx > 0) {
-      const head = mime.slice(0, splitIdx)
-      const tail = mime.slice(splitIdx)
-      const updatedHead = /^References:/im.test(head)
-        ? head.replace(/^References:[^\r\n]*/im, `References: ${cleanRefs}`)
-        : `${head}\r\nReferences: ${cleanRefs}`
-      mime = `${updatedHead}${tail}`
-    }
-  }
   const raw = encodeBase64Url(mime)
   const body: { raw: string; threadId?: string } = { raw }
   if (payload.threadId && payload.threadId.trim()) {
@@ -556,12 +618,6 @@ export async function deleteGmailDraftMessage(accountId: string, gmailMessageId:
   await gmailFetch(accountId, `/messages/${encodeURIComponent(id)}/trash`, { method: 'POST' })
 }
 
-function collectAttachmentParts(part: GmailPart | undefined, out: GmailPart[]): void {
-  if (!part) return
-  if (part.filename && part.filename.trim().length > 0) out.push(part)
-  for (const child of part.parts || []) collectAttachmentParts(child, out)
-}
-
 /**
  * One attachment of a Gmail message as standard base64. The part is found again by its place among
  * the message's attachments, checked against the file name, because Gmail's part ids do not last.
@@ -576,8 +632,7 @@ export async function fetchGmailAttachmentBase64(
     accountId,
     `/messages/${encodeURIComponent(gmailMessageId)}?format=full`
   )
-  const parts: GmailPart[] = []
-  collectAttachmentParts(msg.payload, parts)
+  const parts = listParts(msg.payload).filter((p) => p.filename && p.filename.trim().length > 0)
   const part = parts[index]?.filename === filename ? parts[index] : parts.find((p) => p.filename === filename)
   if (!part) throw new Error('That attachment is no longer on the message.')
   let data = part.body?.data

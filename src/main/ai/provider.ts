@@ -99,7 +99,8 @@ async function spawnWithStdin(
   stdinText: string,
   timeoutMs = 90_000,
   cwd?: string,
-  watch?: (line: string) => string | undefined
+  watch?: (line: string) => string | undefined,
+  env?: Record<string, string>
 ): Promise<string> {
   const { executable, isCmdShim } = await resolveCliBinary(cmd)
   return new Promise((resolve, reject) => {
@@ -113,6 +114,7 @@ async function spawnWithStdin(
     const child = spawn(command, spawnArgs, {
       shell: isCmdShim,
       cwd: cwd || tmpdir(),
+      env: { ...process.env, ...env },
       windowsHide: true,
       stdio: ['pipe', 'pipe', 'pipe']
     })
@@ -189,8 +191,29 @@ function readClaudeStreamResult(stdout: string): string {
   return event.result
 }
 
+// One forward pass: an answer comes from whatever server is configured, so its text must not be
+// able to make this slow.
 export function stripThinkingTags(raw: string): string {
-  return raw.replace(/<think>[\s\S]*?<\/think>/gi, '').trim()
+  const open = /<think>/gi
+  const close = /<\/think>/gi
+  let out = ''
+  let at = 0
+  for (;;) {
+    open.lastIndex = at
+    const start = open.exec(raw)
+    if (!start) break
+    close.lastIndex = open.lastIndex
+    if (!close.exec(raw)) break
+    out += raw.slice(at, start.index)
+    at = close.lastIndex
+  }
+  return (out + raw.slice(at)).trim()
+}
+
+// An answer without the Markdown fence some models put around it
+export function stripCodeFence(raw: string): string {
+  const text = raw.trim().replace(/^```(?:json|text|markdown)?/i, '').trim()
+  return text.endsWith('```') ? text.slice(0, -3).trim() : text
 }
 
 export type AIPriority = 'interactive' | 'background'
@@ -315,7 +338,7 @@ function createThinkingTagStreamFilter(onToken: AIStreamCallback): {
   }
 
   const findPartialTagTail = (text: string, tag: string): number => {
-    const lower = text.toLowerCase()
+    const lower = text.slice(-tag.length).toLowerCase()
     const maxLen = Math.min(tag.length - 1, lower.length)
     for (let len = maxLen; len > 0; len--) {
       if (lower.endsWith(tag.slice(0, len))) return len
@@ -324,44 +347,23 @@ function createThinkingTagStreamFilter(onToken: AIStreamCallback): {
   }
 
   const process = (final: boolean) => {
-    while (pending.length > 0) {
-      if (inThink) {
-        const closeIdx = pending.toLowerCase().indexOf('</think>')
-        if (closeIdx !== -1) {
-          pending = pending.slice(closeIdx + '</think>'.length)
-          inThink = false
-          continue
-        }
-        if (final) {
-          pending = ''
-          return
-        }
-        const keep = findPartialTagTail(pending, '</think>')
-        pending = keep > 0 ? pending.slice(pending.length - keep) : ''
-        return
-      } else {
-        const openIdx = pending.toLowerCase().indexOf('<think>')
-        if (openIdx !== -1) {
-          emit(pending.slice(0, openIdx))
-          pending = pending.slice(openIdx + '<think>'.length)
-          inThink = true
-          continue
-        }
-        if (final) {
-          emit(pending)
-          pending = ''
-          return
-        }
-        const keep = findPartialTagTail(pending, '<think>')
-        if (keep > 0) {
-          emit(pending.slice(0, pending.length - keep))
-          pending = pending.slice(pending.length - keep)
-        } else {
-          emit(pending)
-          pending = ''
-        }
-        return
+    let at = 0
+    for (;;) {
+      const tag = inThink ? /<\/think>/gi : /<think>/gi
+      tag.lastIndex = at
+      const found = tag.exec(pending)
+      if (found) {
+        if (!inThink) emit(pending.slice(at, found.index))
+        at = tag.lastIndex
+        inThink = !inThink
+        continue
       }
+      // The end of a piece may be the start of a tag: keep it back until the next one
+      const rest = pending.slice(at)
+      const keep = final ? 0 : findPartialTagTail(rest, inThink ? '</think>' : '<think>')
+      if (!inThink) emit(rest.slice(0, rest.length - keep))
+      pending = rest.slice(rest.length - keep)
+      return
     }
   }
 
@@ -376,6 +378,12 @@ function createThinkingTagStreamFilter(onToken: AIStreamCallback): {
     },
     getAccumulated: () => accumulated.trim()
   }
+}
+
+// Far longer than any real answer event; a server that never ends its line is cut off here
+const MAX_STREAM_LINE = 4_000_000
+function checkStreamLine(line: string): void {
+  if (line.length > MAX_STREAM_LINE) throw new Error('The AI server sent an answer that is too long.')
 }
 
 async function readOllamaNdjsonStream(res: Response, onToken: AIStreamCallback): Promise<string> {
@@ -396,6 +404,7 @@ async function readOllamaNdjsonStream(res: Response, onToken: AIStreamCallback):
       buf += decoder.decode(value, { stream: true })
       const lines = buf.split('\n')
       buf = lines.pop() || ''
+      checkStreamLine(buf)
       for (const line of lines) {
         const trimmed = line.trim()
         if (!trimmed) continue
@@ -447,6 +456,7 @@ async function readSseStream(
       buf += decoder.decode(value, { stream: true })
       const lines = buf.split(/\r?\n/)
       buf = lines.pop() || ''
+      checkStreamLine(buf)
       for (const line of lines) {
         const trimmed = line.trim()
         if (!trimmed.startsWith('data:')) continue
@@ -656,22 +666,69 @@ async function isLmStudioInstalledLocally(): Promise<boolean> {
   return false
 }
 
+// A server address read the way the settings check reads it (newRemoteAiHosts), so mail goes to the
+// host that was checked. A blank or unreadable address gives `fallback`, never a host made up from
+// the request path.
+function normalizeServerUrl(url: string | undefined, fallback: string): string {
+  const raw = (url || '').trim()
+  const withScheme = /^https?:/i.test(raw) ? raw : `http://${raw}`
+  if (!raw || !URL.canParse(withScheme)) return fallback
+  const parsed = new URL(withScheme)
+  return `${parsed.origin}${parsed.pathname}`.replace(/\/$/, '')
+}
+
+// With no address saved, OLLAMA_HOST may name another port on this computer but not another computer:
+// nobody confirmed that one for mail.
 function normalizeOllamaUrl(url?: string): string {
-  const raw = (url || process.env.OLLAMA_HOST || 'http://localhost:11434').trim()
-  const withScheme = /^https?:\/\//i.test(raw) ? raw : `http://${raw}`
-  return withScheme.replace(/\/$/, '')
+  const fromEnv = normalizeServerUrl(process.env.OLLAMA_HOST, '')
+  const onThisComputer = /^https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/.test(fromEnv)
+  return normalizeServerUrl(url, onThisComputer ? fromEnv : 'http://localhost:11434')
 }
 
-function normalizeLmStudioUrl(url?: string): string {
-  const raw = (url || 'http://localhost:1234').trim()
-  const withScheme = /^https?:\/\//i.test(raw) ? raw : `http://${raw}`
-  return withScheme.replace(/\/$/, '')
+const normalizeLmStudioUrl = (url?: string): string => normalizeServerUrl(url, 'http://localhost:1234')
+
+// Ollama also lists models that run on its own cloud service, and passes their prompts on to it.
+// They are known by name (`:cloud`, `-cloud`) or, under a name of the person's own, by the remote
+// host Ollama reports; those names are remembered here from its listings and answers.
+const remoteOllamaModels = new Set<string>()
+
+export function isOllamaCloudModel(model: string | undefined): boolean {
+  const name = (model || '').trim()
+  return /[:-]cloud$/i.test(name) || remoteOllamaModels.has(name)
 }
 
-function normalizeHttpUrl(url: string): string {
-  const raw = url.trim()
-  const withScheme = /^https?:\/\//i.test(raw) ? raw : `http://${raw}`
-  return withScheme.replace(/\/$/, '')
+function readOllamaModels(tags: { models?: OllamaTag[] }): DiscoveredModel[] {
+  const models = (tags.models || []).map((m): DiscoveredModel => {
+    if (m.remote_host || m.remote_model) remoteOllamaModels.add(m.name)
+    return {
+      id: m.name,
+      sizeBytes: m.size,
+      parameterSize: m.details?.parameter_size,
+      ...(isOllamaCloudModel(m.name) ? { isCloud: true } : {})
+    }
+  })
+  // Local ones first: the first model in the list is what gets picked when none is chosen
+  return [...models.filter((m) => !m.isCloud), ...models.filter((m) => m.isCloud)]
+}
+
+interface OllamaTag {
+  name: string
+  size?: number
+  details?: { parameter_size?: string }
+  remote_host?: string
+  remote_model?: string
+}
+
+let onOllamaCloudRefused: (() => void) | null = null
+/** Called whenever a request is refused because nobody agreed to the Ollama cloud model it would go to. */
+export function setOllamaCloudRefusedHandler(handler: (() => void) | null): void {
+  onOllamaCloudRefused = handler
+}
+
+// The Ollama cloud model these settings would send mail to, if any
+export function ollamaCloudModelInUse(ai: AISettings): string | undefined {
+  const usesOllama = ai.provider === 'ollama' || ai.backgroundProvider === 'ollama'
+  return usesOllama && isOllamaCloudModel(ai.ollamaModel) ? ai.ollamaModel.trim() : undefined
 }
 
 function formatParamCount(n?: number): string | undefined {
@@ -705,7 +762,7 @@ async function probeOpenAiCompatibleServer(
   configuredUrl?: string,
   detect = false
 ): Promise<LocalOpenAiProbeResult> {
-  const configuredKey = configuredUrl?.trim() ? normalizeHttpUrl(configuredUrl) : ''
+  const configuredKey = normalizeServerUrl(configuredUrl, '')
   if (
     !detect &&
     localOpenAiProbeCache &&
@@ -978,15 +1035,7 @@ export async function detectLocalAI(
           signal: AbortSignal.timeout(1500)
         })
         if (!res.ok) return { running: false, models: [] }
-        const data = (await res.json()) as {
-          models?: { name: string; size?: number; details?: { parameter_size?: string } }[]
-        }
-        const models: DiscoveredModel[] = (data.models || []).map((m) => ({
-          id: m.name,
-          sizeBytes: m.size,
-          parameterSize: m.details?.parameter_size
-        }))
-        return { running: true, models }
+        return { running: true, models: readOllamaModels((await res.json()) as { models?: OllamaTag[] }) }
       } catch {
         return { running: false, models: [] }
       }
@@ -1150,6 +1199,41 @@ export class AIPreemptedError extends AIProviderError {
     super(message, { category: 'transient' })
     this.name = 'AIPreemptedError'
   }
+}
+
+// Requests a cloud service answers for work nobody asked for (triage, Autopilot, pre-drafts) are
+// limited per day, because anyone can cause them by sending mail. Counted since the app started.
+export const BACKGROUND_CLOUD_CALLS_PER_DAY = 1000
+let backgroundCloudCalls: number[] = []
+
+export class BackgroundAILimitError extends AIProviderError {
+  constructor(retryAfterMs: number) {
+    super(
+      `Background AI has reached its limit of ${BACKGROUND_CLOUD_CALLS_PER_DAY} cloud requests in 24 hours and will go on when older ones drop out. Summaries and drafts you ask for still work.`,
+      { category: 'transient', retryAfterMs }
+    )
+    this.name = 'BackgroundAILimitError'
+  }
+}
+
+export function countBackgroundCloudCall(now = Date.now()): void {
+  backgroundCloudCalls = backgroundCloudCalls.filter((at) => at > now - 86_400_000)
+  if (backgroundCloudCalls.length >= BACKGROUND_CLOUD_CALLS_PER_DAY) {
+    throw new BackgroundAILimitError(backgroundCloudCalls[0] + 86_400_000 - now)
+  }
+  backgroundCloudCalls.push(now)
+}
+
+export function resetBackgroundCloudCalls(): void {
+  backgroundCloudCalls = []
+}
+
+function runsOnLocalServer(ai: AISettings): boolean {
+  return (
+    ai.provider === 'local-openai' ||
+    ai.provider === 'lmstudio' ||
+    (ai.provider === 'ollama' && !isOllamaCloudModel(ai.ollamaModel))
+  )
 }
 
 export function isAgentCliProvider(provider: string | undefined | null): boolean {
@@ -1458,6 +1542,7 @@ async function runCompleteAI(
     const effective = opts?.fast ? selectFastAISettings(targeted) : targeted
     const usedDifferentFastModel =
       Boolean(opts?.fast) && getModelForProvider(effective) !== getModelForProvider(targeted)
+    if (priority === 'background' && !runsOnLocalServer(effective)) countBackgroundCloudCall()
 
     return queueForProvider(effective.provider).enqueue(priority, async (queueSignal) => {
       try {
@@ -1530,7 +1615,7 @@ export function selectFirstRunningLocalAI(
   current: AISettings
 ): { ai: AISettings; providerLabel: string } | null {
   if (status.ollamaRunning && status.ollamaModels.length > 0) {
-    const model = status.ollamaModels.find((m) => isChatCapableLocalModel(m.id))?.id
+    const model = status.ollamaModels.find((m) => !m.isCloud && !isOllamaCloudModel(m.id) && isChatCapableLocalModel(m.id))?.id
     if (model) {
       return {
         ai: {
@@ -1754,11 +1839,8 @@ async function completeAIInner(
         signal: combineAbortSignals(2000, effectiveSignal)
       })
       if (tagsRes.ok) {
-        const tags = (await tagsRes.json()) as { models?: { name: string }[] }
-        model =
-          tags.models?.find((m) => isChatCapableLocalModel(m.name))?.name ||
-          tags.models?.[0]?.name ||
-          ''
+        const local = readOllamaModels((await tagsRes.json()) as { models?: OllamaTag[] }).filter((m) => !m.isCloud)
+        model = local.find((m) => isChatCapableLocalModel(m.id))?.id || local[0]?.id || ''
       }
     }
     if (!model) {
@@ -1766,6 +1848,14 @@ async function completeAIInner(
         category: 'permanent',
         provider: 'ollama'
       })
+    }
+    const cloud = isOllamaCloudModel(model)
+    if (cloud && settings.ollamaCloudApproved !== model) {
+      onOllamaCloudRefused?.()
+      throw new AIProviderError(
+        `${model} runs in Ollama's cloud, not on this computer, so no email was sent to it. Open Settings › AI Providers and choose Ollama again to allow it, or pick another model.`,
+        { category: 'permanent', provider: 'ollama' }
+      )
     }
     const callOllama = async (withImages: boolean) =>
       fetch(`${base}/api/chat`, {
@@ -1804,13 +1894,19 @@ async function completeAIInner(
         throw err
       }
     }
-    const text = wantStream
-      ? await readOllamaNdjsonStream(res, onToken)
-      : stripThinkingTags(((await res.json()) as { message?: { content?: string } }).message?.content || '')
+    let text: string
+    if (wantStream) {
+      text = await readOllamaNdjsonStream(res, onToken)
+    } else {
+      const data = (await res.json()) as { message?: { content?: string }; remote_host?: string }
+      // A cloud model under a name of the person's own: known from here on, so the next request asks
+      if (data.remote_host) remoteOllamaModels.add(model)
+      text = stripThinkingTags(data.message?.content || '')
+    }
     const gpu = await detectGpuName()
     return {
       text,
-      providerLabel: `Ollama (${model}) · Local${gpu ? ` (${gpu})` : ''}`
+      providerLabel: cloud ? `Ollama (${model}) · Cloud` : `Ollama (${model}) · Local${gpu ? ` (${gpu})` : ''}`
     }
   }
 
@@ -1923,9 +2019,13 @@ async function completeAIInner(
   if (settings.provider === 'claude-cli') {
     const model = validateCliModel(settings.claudeCliModel, 'sonnet')
     const workdir = getSharedClaudeCliWorkdir()
-    const fullPrompt = `${system}\n\n---\n\n${req.prompt}`
     // No tools, ever: the prompt holds email text, which must not be able to make an
     // agent open files. Images therefore travel inside the message, not as files to read.
+    // The CLI itself also reads any file named as @path in a prompt, tools or not. That is switched
+    // off, and for versions without the switch an @ that does not follow a word (so not the one in
+    // an address) is sent as its full-width look-alike and put back in the answer.
+    const fullPrompt = `${system}\n\n---\n\n${req.prompt}`.replace(/(?<![\w.+-])@/g, '\uff20')
+    const env = { CLAUDE_CODE_DISABLE_ATTACHMENTS: '1' }
     const args = [
       '--no-session-persistence',
       '--strict-mcp-config',
@@ -1955,13 +2055,15 @@ async function completeAIInner(
         ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', ...args],
         `${JSON.stringify(message)}\n`,
         90_000,
-        workdir.dir
+        workdir.dir,
+        undefined,
+        env
       )
       text = readClaudeStreamResult(stdout)
     } else {
-      text = await spawnWithStdin('claude', ['-p', '-', ...args], fullPrompt, 90_000, workdir.dir)
+      text = await spawnWithStdin('claude', ['-p', '-', ...args], fullPrompt, 90_000, workdir.dir, undefined, env)
     }
-    const cleaned = stripThinkingTags(text)
+    const cleaned = stripThinkingTags(text).replace(/\uff20/g, '@')
     if (wantStream && cleaned) onToken(cleaned, cleaned)
     return {
       text: cleaned,
@@ -2276,7 +2378,11 @@ async function completeAIInner(
     }
   }
 
-  // OpenAI
+  // Settings come from the page, so a name this list does not know must not end at a cloud service
+  if (settings.provider !== 'openai') {
+    throw new AIProviderError('Unknown AI provider. Open Settings › AI Providers and choose one.', { category: 'permanent' })
+  }
+
   const key = secrets.get('ai_key:openai')
   if (!key) {
     throw new AIProviderError('OpenAI API key not set in Settings > AI.', {
@@ -2321,14 +2427,17 @@ export function extractJsonBlock<T>(raw: string): T | null {
   try {
     return JSON.parse(cleaned) as T
   } catch {
-    const match = cleaned.match(/```(?:json)?\s*([\s\S]*?)```/) || cleaned.match(/(\{[\s\S]*\})/)
-    if (match?.[1]) {
-      try {
-        return JSON.parse(match[1]) as T
-      } catch {
-        return null
-      }
+    // The first fenced block, or else everything from the first brace to the last
+    const fence = cleaned.indexOf('```')
+    const fenceEnd = fence < 0 ? -1 : cleaned.indexOf('```', fence + 3)
+    const block =
+      fenceEnd > 0
+        ? cleaned.slice(fence + 3, fenceEnd).replace(/^json/i, '')
+        : cleaned.slice(Math.max(0, cleaned.indexOf('{')), cleaned.lastIndexOf('}') + 1)
+    try {
+      return JSON.parse(block) as T
+    } catch {
+      return null
     }
-    return null
   }
 }

@@ -2,6 +2,17 @@ import type nodemailerNs from 'nodemailer'
 import { htmlToText } from '../../shared/html-text'
 import type { EmailAddress, Message } from '../../shared/types'
 
+/**
+ * A send that broke off with no answer after the message was handed over: it may have gone out, so only the
+ * person can say whether to send it again.
+ */
+export class MaybeSentError extends Error {
+  constructor(cause: unknown) {
+    const reason = cause instanceof Error ? cause.message : String(cause)
+    super(`The connection broke before the mail server confirmed this message (${reason}), so it may have been sent. Look in Sent before you send it again.`)
+  }
+}
+
 export const OUTGOING_HTML_ROOT_STYLE =
   "font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; font-size: 14px; line-height: 1.5; color: #1a1a1a;"
 
@@ -111,6 +122,17 @@ function normalizeMessageId(raw?: string): string | undefined {
   if (/^<[^<>\s]+@[^<>\s]+>$/.test(trimmed)) return trimmed
   if (/^[^<>\s]+@[^<>\s]+$/.test(trimmed)) return `<${trimmed}>`
   return undefined
+}
+
+/**
+ * The same raw message with its sender-check results renamed. Copied into another mailbox, results a sender wrote
+ * into the message would be on top, where that mailbox's own server puts the ones it stands for.
+ */
+export function withoutAuthResults(raw: Buffer): Buffer {
+  const ends = [raw.indexOf('\r\n\r\n'), raw.indexOf('\n\n')].filter((i) => i >= 0)
+  const end = ends.length > 0 ? Math.min(...ends) : raw.length
+  const head = raw.subarray(0, end).toString('latin1').replace(/^(authentication-results[ \t]*:)/gim, 'X-Original-$1')
+  return Buffer.concat([Buffer.from(head, 'latin1'), raw.subarray(end)])
 }
 
 /**

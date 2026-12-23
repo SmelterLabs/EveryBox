@@ -134,7 +134,7 @@ describe('Settings > Privacy: Trusted Image Senders revocation & Classic Outlook
     })
   })
 
-  it('renders empty state and displays the Classic Outlook COM verification note when outlook-local is connected', async () => {
+  it('renders empty state and displays the Classic Outlook verification note when outlook-local is connected', async () => {
     await renderPrivacy(
       {
         blockRemoteImages: true,
@@ -147,12 +147,11 @@ describe('Settings > Privacy: Trusted Image Senders revocation & Classic Outlook
     expect(container.querySelector('[data-testid="trusted-senders-empty"]')).not.toBeNull()
     const note = container.querySelector('[data-testid="outlook-local-privacy-note"]')
     expect(note).not.toBeNull()
-    expect(note!.textContent).toContain('Authentication-Results')
-    expect(note!.textContent).toContain('From:')
+    expect(note!.textContent).toContain('your mail server confirmed who sent the message')
   })
 })
 
-describe('EmailHtmlBody: outlook-local privacy note & deceptive link protection', () => {
+describe('EmailHtmlBody: deceptive link protection', () => {
   let root: Root | null = null
   let container: HTMLDivElement
   const openExternal = vi.fn().mockResolvedValue({ ok: true })
@@ -201,37 +200,6 @@ describe('EmailHtmlBody: outlook-local privacy note & deceptive link protection'
     const host = Array.from(container.querySelectorAll('div')).find((el) => el.shadowRoot)
     return { container, shadow: host!.shadowRoot! }
   }
-
-  it('shows the Classic Outlook privacy note for outlook-local remote-image messages (blocked or trusted) but not imap', async () => {
-    const htmlWithImg = '<p>Digest</p><img src="https://cdn.publisher.example/banner.png">'
-
-    const outlookBlocked = await renderBody({ html: htmlWithImg, provider: 'outlook-local', trustedSenders: [] })
-    const note1 = outlookBlocked.container.querySelector('[data-testid="email-outlook-privacy-note"]')
-    expect(note1).not.toBeNull()
-    expect(note1!.textContent).toContain('Authentication-Results')
-    expect(note1!.textContent).toContain('From:')
-
-    await act(async () => root!.unmount())
-    root = null
-
-    const outlookTrusted = await renderBody({
-      html: htmlWithImg,
-      provider: 'outlook-local',
-      trustedSenders: ['news@publisher.example']
-    })
-    expect(outlookTrusted.container.querySelector('[data-testid="email-outlook-privacy-note"]')).not.toBeNull()
-
-    await act(async () => root!.unmount())
-    root = null
-
-    const imapTrusted = await renderBody({
-      html: htmlWithImg,
-      provider: 'imap',
-      trustedSenders: ['news@publisher.example'],
-      senderVerified: true
-    })
-    expect(imapTrusted.container.querySelector('[data-testid="email-outlook-privacy-note"]')).toBeNull()
-  })
 
   it('sets Opens <host> on linkified anchors and flags + blocks userinfo@host HTML anchors', async () => {
     const { shadow } = await renderBody({

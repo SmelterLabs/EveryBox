@@ -22,11 +22,14 @@ import {
   assistantActionKind,
   assistantBulkAction,
   assistantHistory,
+  cleanRuleDraft,
+  describeAssistantAction,
   phoneThreadId,
   type AssistantTurn
 } from '../src/data/workflowLogic'
 import { askCompanionAssistant, companionAutopilotRules, companionDesktopAccountId } from '../src/sync/companionClient'
 import { formatScheduleLabel } from '../src/data/composeLogic'
+import { offerCompose } from '../src/data/composeHandoff'
 import { ScreenHeader } from '../src/components/ScreenHeader'
 
 const STARTERS = ['What needs a reply today?', 'Summarize my unread mail', 'When am I free tomorrow afternoon?']
@@ -200,19 +203,28 @@ export default function AssistantScreen(): React.JSX.Element {
 
   const markDone = (actionId: string): void => setDoneActions((prev) => new Set(prev).add(actionId))
 
+  /** The conversations on this device an action would change; shown on its card and used when it is tapped. */
+  const affectedThreads = (action: AssistantProposedAction): typeof threads => {
+    if (!('threadIds' in action)) return []
+    const found = action.threadIds.flatMap((desktopId) => {
+      const id = localThreadIdFromDesktopId(desktopId)
+      return threads.filter((t) => t.id === id)
+    })
+    // A folder belongs to one account, so a move takes the conversations of the first one's account
+    return action.type === 'move_threads' ? found.filter((t) => t.accountId === found[0].accountId) : found
+  }
+
   const runAction = async (turnId: string, action: AssistantProposedAction): Promise<void> => {
     const key = `${turnId}:${action.id}`
     void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light)
-    const present = (ids: string[]): string[] =>
-      ids
-        .map((id) => localThreadIdFromDesktopId(id))
-        .filter((id): id is string => Boolean(id && threads.some((t) => t.id === id)))
+    const affected = affectedThreads(action)
+    const ids = affected.map((t) => t.id)
+    const { button, facts } = describeAssistantAction(action, affected.map((t) => ({ from: t.latestFrom, subject: t.subject })))
 
     switch (assistantActionKind(action)) {
       case 'threads': {
         if (!('threadIds' in action)) return
         const bulk = assistantBulkAction(action.type)
-        const ids = present(action.threadIds)
         if (!bulk || ids.length === 0) {
           showToast('Those conversations are not on this device yet. Sync, then try again.')
           return
@@ -222,7 +234,7 @@ export default function AssistantScreen(): React.JSX.Element {
           markDone(key)
         }
         if (bulk === 'trash') {
-          Alert.alert(`Move ${ids.length} to Trash?`, action.description, [
+          Alert.alert(`${button}?`, facts.join('\n'), [
             { text: 'Cancel', style: 'cancel' },
             { text: 'Move to Trash', style: 'destructive', onPress: go }
           ])
@@ -231,8 +243,7 @@ export default function AssistantScreen(): React.JSX.Element {
       }
       case 'move': {
         if (action.type !== 'move_threads') return
-        const ids = present(action.threadIds)
-        const accountId = threads.find((t) => t.id === ids[0])?.accountId
+        const accountId = affected[0]?.accountId
         const wanted = action.folderName.toLowerCase()
         const folder = folders.find(
           (f) => f.accountId === accountId && (f.name.toLowerCase() === wanted || f.name.toLowerCase().endsWith(`/${wanted}`))
@@ -241,10 +252,7 @@ export default function AssistantScreen(): React.JSX.Element {
           showToast(`The folder "${action.folderName}" is not on this device. Make it first, or do this on your computer.`)
           return
         }
-        moveThreadsToFolder(
-          ids.filter((id) => threads.find((t) => t.id === id)?.accountId === accountId),
-          { accountId, role: 'custom', folderName: folder.name }
-        )
+        moveThreadsToFolder(ids, { accountId, role: 'custom', folderName: folder.name })
         markDone(key)
         return
       }
@@ -273,10 +281,11 @@ export default function AssistantScreen(): React.JSX.Element {
         if (action.type !== 'draft_reply') return
         const threadId = localThreadId(action.accountId, action.threadId)
         const known = threads.some((t) => t.id === threadId)
+        if (known) offerCompose({ body: action.draftBody })
         router.push({
           pathname: '/compose',
           params: known
-            ? { threadId, mode: 'reply', body: action.draftBody ?? '' }
+            ? { threadId, mode: 'reply' }
             : { to: action.to, subject: action.subject, body: action.draftBody ?? '' }
         })
         markDone(key)
@@ -290,13 +299,20 @@ export default function AssistantScreen(): React.JSX.Element {
         }
         const link = desktopLink()
         if (!link) return
-        try {
-          await companionAutopilotRules(link.channel, { save: { ...action.rule, enabled: true } })
-          showToast(`Rule "${action.rule.name}" saved and switched on`)
-          markDone(key)
-        } catch (err) {
-          showToast(`The rule could not be saved: ${err instanceof Error ? err.message : String(err)}`)
+        const save = async (): Promise<void> => {
+          try {
+            await companionAutopilotRules(link.channel, { save: { ...cleanRuleDraft(action.rule), enabled: true } })
+            showToast('Rule saved and switched on')
+            markDone(key)
+          } catch (err) {
+            showToast(`The rule could not be saved: ${err instanceof Error ? err.message : String(err)}`)
+          }
         }
+        // A rule goes on acting on future mail, so it takes a second look
+        Alert.alert('Switch on this rule?', `${facts.join('\n')}\n\nIt acts on new mail by itself until you switch it off.`, [
+          { text: 'Cancel', style: 'cancel' },
+          { text: 'Save and switch on', onPress: () => void save() }
+        ])
         return
       }
       default:
@@ -415,7 +431,7 @@ export default function AssistantScreen(): React.JSX.Element {
           if (action.type === 'find_free_slots') {
             return (
               <View key={action.id} style={styles.actionBlock}>
-                <Text style={[styles.actionTitle, { color: theme.textPrimary }]}>{action.label}</Text>
+                <Text style={[styles.actionTitle, { color: theme.textPrimary }]}>{describeAssistantAction(action, []).button}</Text>
                 {action.slots.length === 0 && (
                   <Text style={[styles.meta, { color: theme.textSecondary }]}>No free time was found in that range.</Text>
                 )}
@@ -440,13 +456,22 @@ export default function AssistantScreen(): React.JSX.Element {
               </View>
             )
           }
+          const { button, facts } = describeAssistantAction(
+            action,
+            affectedThreads(action).map((t) => ({ from: t.latestFrom, subject: t.subject }))
+          )
           return (
             <View key={action.id} style={styles.actionBlock}>
+              {facts.map((fact, i) => (
+                <Text key={i} style={[styles.meta, { color: theme.textSecondary }]}>
+                  {fact}
+                </Text>
+              ))}
               <Pressable
                 onPress={() => void runAction(turn.id, action)}
                 disabled={done}
                 accessibilityRole="button"
-                accessibilityLabel={done ? `${action.label}, done` : action.label}
+                accessibilityLabel={done ? `${button}, done` : button}
                 style={[
                   styles.actionBtn,
                   done
@@ -456,12 +481,9 @@ export default function AssistantScreen(): React.JSX.Element {
               >
                 {done ? <Check size={16} color={theme.success} /> : <Zap size={16} color={theme.onPrimary} />}
                 <Text numberOfLines={2} style={[styles.actionBtnText, { color: done ? theme.success : theme.onPrimary }]}>
-                  {done ? 'Done' : action.label}
+                  {done ? 'Done' : button}
                 </Text>
               </Pressable>
-              {action.description ? (
-                <Text style={[styles.meta, { color: theme.textSecondary }]}>{action.description}</Text>
-              ) : null}
             </View>
           )
         })}

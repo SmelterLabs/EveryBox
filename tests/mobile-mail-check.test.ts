@@ -6,6 +6,11 @@ type Row = Record<string, unknown>
 let accounts: Row[] = []
 let storedThreads: { id: string; account_id: string; last_message_at: number }[] = []
 let gmailInbox: Row[] = []
+let imapInbox: Row[] = []
+let graphResult: Row = {}
+const accountMeta: Row[] = []
+let storedThreadRecords: Row[] = []
+let storedMessageRecords: Row[] = []
 const notifications: Row[] = []
 const synced: string[] = []
 const imapAsked: number[][] = []
@@ -14,14 +19,22 @@ const gmailThreadMutated: Array<{ action: string; threadId: string }> = []
 const companionMutated: Array<{ action: string; desktopThreadId: string }> = []
 let pendingQueue: Row[] = []
 let gmailRunning = 0
+// Settings the phone keeps, and Inbox mail nobody judged yet
+const kv = new Map<string, string>()
+let unjudged: { id: string; remoteId: string; fromEmail: string }[] = []
+let knownUids: number[] = []
+const imapKnown: (number[] | undefined)[] = []
+const verdicts: { id: string; verified: boolean }[] = []
+let senderHeaders = new Map<string, string>()
 let gmailOverlapped = false
 
 vi.mock('../apps/mobile/modules/everybox-mail-native/src', () => ({
   showMailNotification: async (payload: Row) => void notifications.push(payload),
-  syncImapAccount: async (cfg: { email: string }, maxInbox: number, maxSent: number) => {
+  syncImapAccount: async (cfg: { email: string }, maxInbox: number, maxSent: number, known?: Record<string, { uids: number[] }>) => {
     synced.push(cfg.email)
+    imapKnown.push(known?.INBOX?.uids)
     imapAsked.push([maxInbox, maxSent])
-    return { ok: true, specialFolders: {}, folderStates: {}, messages: [] }
+    return { ok: true, specialFolders: {}, folderStates: { INBOX: { role: 'inbox', uidValidity: 7, presentUids: knownUids } }, messages: imapInbox }
   },
   applyImapMutation: vi.fn(async () => ({ ok: true })),
   applyImapMutations: vi.fn(async (_cfg: unknown, action: string, folderPath: string, uids: number[]) => {
@@ -31,6 +44,10 @@ vi.mock('../apps/mobile/modules/everybox-mail-native/src', () => ({
   sendImapMessage: vi.fn()
 }))
 vi.mock('../apps/mobile/src/db/mobileDatabase', () => ({
+  getKvSetting: (key: string) => kv.get(key) ?? null,
+  setKvSetting: (key: string, value: string) => void kv.set(key, value),
+  listInboxWithoutSenderVerdict: () => unjudged,
+  setSenderVerdicts: (list: typeof verdicts) => void verdicts.push(...list),
   openMobileDb: async () => undefined,
   getMobileDb: () => ({
     getAllSync: (sql: string, params: unknown[]) =>
@@ -44,14 +61,16 @@ vi.mock('../apps/mobile/src/db/mobileDatabase', () => ({
   listPendingQueueForAccount: (accountId: string) =>
     pendingQueue.filter((q) => q.accountId === accountId),
   listKnownMessageKeysForAccount: () => [],
-  listKnownImapUidsByFolder: () => ({}),
+  listKnownImapUidsByFolder: () => (knownUids.length > 0 ? { INBOX: { uidValidity: 7, uids: knownUids } } : {}),
   updateImapMessageFlags: () => 0,
   reconcileInboxThreads: () => 0,
   getActiveMutationGuard: () => null,
   pruneExpiredMutationGuards: () => undefined,
-  updateAccountSyncMeta: () => undefined,
+  updateAccountSyncMeta: (_id: string, patch: Row) => void accountMeta.push(patch),
   upsertCalendarEvents: () => undefined,
-  upsertSyncedThreadsAndMessages: (threads: { id: string; accountId: string; lastMessageAt: number }[]) => {
+  upsertSyncedThreadsAndMessages: (threads: { id: string; accountId: string; lastMessageAt: number }[], messages: Row[]) => {
+    storedThreadRecords.push(...threads)
+    storedMessageRecords.push(...messages)
     for (const t of threads) {
       storedThreads = storedThreads.filter((s) => s.id !== t.id)
       storedThreads.push({ id: t.id, account_id: t.accountId, last_message_at: t.lastMessageAt })
@@ -80,8 +99,17 @@ vi.mock('../apps/mobile/src/data/attachmentFiles', () => ({
   readFileBase64: vi.fn(async () => ''),
   readFileChunkBase64: vi.fn(async () => '')
 }))
-vi.mock('../apps/mobile/src/sync/graphDelta', () => ({}))
+vi.mock('../apps/mobile/src/sync/graphDelta', () => ({
+  syncMicrosoftAccount: async () => graphResult,
+  fetchMicrosoftSenderHeaders: async () => senderHeaders,
+  MICROSOFT_AUTH_SERVER: ''
+}))
 vi.mock('../apps/mobile/src/sync/gmailRest', () => ({
+  fetchGmailSenderHeaders: async () => {
+    if (senderHeaders.size === 0) throw new Error('offline')
+    return senderHeaders
+  },
+  GMAIL_AUTH_SERVER: 'google.com',
   applyGmailMutation: vi.fn(),
   applyGmailThreadMutation: async (_accountId: string, action: string, threadId: string) => {
     gmailThreadMutated.push({ action, threadId })
@@ -126,6 +154,10 @@ beforeEach(() => {
   accounts = [gmail, imap]
   storedThreads = []
   gmailInbox = []
+  imapInbox = []
+  accountMeta.length = 0
+  storedThreadRecords = []
+  storedMessageRecords = []
   notifications.length = 0
   synced.length = 0
   imapAsked.length = 0
@@ -134,6 +166,27 @@ beforeEach(() => {
   companionMutated.length = 0
   pendingQueue = []
   gmailOverlapped = false
+  kv.clear()
+  unjudged = []
+  knownUids = []
+  imapKnown.length = 0
+  verdicts.length = 0
+  senderHeaders = new Map()
+})
+
+describe('a message waiting to be sent', () => {
+  it('goes to plain addresses, also when an older version of the app stored them another way', async () => {
+    const send = vi.mocked((await import('../apps/mobile/modules/everybox-mail-native/src')).sendImapMessage)
+    const payload = { to: ['<a@example.com>', 'Dana Smith <dana@example.com>', 'plain@example.com\u200b'], cc: ['info@b\u00fccher.example'], bcc: ['nobody'], subject: 'Hi', bodyText: 'x' }
+    pendingQueue = [{ id: 'q', accountId: 'i1', entityType: 'message', entityId: 'q', action: 'send', payloadJson: JSON.stringify(payload), status: 'pending', attempts: 0, nextRetryAt: 0, createdAt: 1 }]
+    expect(await flushAccountQueue('i1')).toEqual({ flushed: 1, errors: [] })
+    expect(send.mock.calls[0][1]).toMatchObject({
+      to: ['a@example.com', 'dana@example.com', 'plain@example.com'],
+      cc: ['info@xn--bcher-kva.example'],
+      // Never left out without a word: the engine refuses what is no address
+      bcc: ['nobody']
+    })
+  })
 })
 
 describe('phone mail check', () => {
@@ -266,5 +319,151 @@ describe('phone mail check', () => {
 
     // None of the mutation flushes triggered a full inbox pull
     expect(synced).toEqual([])
+  })
+
+  it('deletes for good only what is in the Trash folder, also for a delete queued by an older version', async () => {
+    accounts = [{ ...imap, specialFoldersJson: JSON.stringify({ trash: 'Trash', archive: 'Archive' }) }]
+    imapBatched.length = 0
+    const { applyImapMutation } = await import('../apps/mobile/modules/everybox-mail-native/src')
+    vi.mocked(applyImapMutation).mockClear()
+    const targets = [
+      { uid: 5, folderPath: 'Archive' },
+      { uid: 6, folderPath: 'Sent' },
+      { uid: 7, folderPath: 'INBOX' },
+      { uid: 8, folderPath: 'trash' }
+    ]
+    pendingQueue = [
+      { id: 'q-old', accountId: 'i1', entityType: 'thread', entityId: 't', action: 'delete', payloadJson: JSON.stringify({ threadId: 't', targets }), status: 'pending', attempts: 0 }
+    ]
+    await flushAccountQueue('i1')
+    expect(pendingQueue).toEqual([])
+    expect(imapBatched).toEqual([])
+    expect(vi.mocked(applyImapMutation).mock.calls.map((c) => c.slice(1, 4))).toEqual([['delete', 'trash', 8]])
+  })
+})
+
+describe('mail that imitates someone', () => {
+  const imapMessage = (uid: number, extra: Row = {}): Row => ({
+    uid,
+    folderRole: 'inbox',
+    folderPath: 'INBOX',
+    messageId: `<${uid}@example.org>`,
+    fromName: 'Pat',
+    fromEmail: 'pat@example.org',
+    to: [],
+    cc: [],
+    subject: 'Hello',
+    snippet: 'hello',
+    bodyText: 'hello',
+    bodyHtml: '',
+    sentAt: uid * 1000,
+    isRead: false,
+    isStarred: false,
+    isReplied: false,
+    isSelf: false,
+    attachments: [],
+    ...extra
+  })
+  const imitation = { fromName: 'PayPal Security', fromEmail: 'help@unrelated.example' }
+
+  it('carries the warning on accounts signed in on the phone', async () => {
+    gmailInbox = [{ ...message('t', 'm', 2000), ...imitation }]
+    imapInbox = [imapMessage(1, imitation)]
+    await checkMail({ accountId: 'g1' })
+    await checkMail({ accountId: 'i1' })
+    expect(storedThreadRecords).toHaveLength(2)
+    for (const thread of storedThreadRecords) expect(thread.scamWarning).toMatch(/mentions "paypal"/i)
+  })
+
+  it('leaves ordinary senders and the person\'s own mail without one', async () => {
+    gmailInbox = [message('t', 'm', 2000), { ...message('u', 'n', 2000), ...imitation, isSelf: true }]
+    await checkMail({ accountId: 'g1' })
+    expect(storedThreadRecords.map((t) => t.scamWarning)).toEqual([null, null])
+  })
+
+  it('announces a sender by a cleaned, short name and the plain form of the domain', async () => {
+    gmailInbox = [
+      { ...message('t', 'm', 2000), fromName: `Pay\u202epal${' '.repeat(300)}(paypal.com)`, fromEmail: 'a@p\u0430ypal.com', subject: 'Code\u202e' }
+    ]
+    await checkMail({ accountId: 'g1' })
+    expect(notifications[0]).toMatchObject({ senderName: 'Paypal (paypal.com)', subject: 'Code' })
+    expect(notifications[0].senderEmail).toMatch(/^a@xn--/)
+  })
+
+  const DAY = 86_400_000
+  const own = 'Authentication-Results: mx.example.org; dmarc=pass header.from=example.org\nReceived: x'
+  // Ordinary mail of several days, from which the server that checks senders is learned
+  const ordinary = (from: number, n = 12) => Array.from({ length: n }, (_, i) => imapMessage(from + i, { subject: `more ${i}`, senderCheckHeaders: own, sentAt: (20_000 + (i % 5)) * DAY + i }))
+  const verdict = (uid: number) => storedMessageRecords.filter((m) => m.remoteId === String(uid)).at(-1)?.senderVerified
+
+  it('stores whether the receiving server vouched for the sender', async () => {
+    imapInbox = [
+      imapMessage(1, { subject: 'one', senderCheckHeaders: own }),
+      imapMessage(2, { subject: 'two', senderCheckHeaders: 'Authentication-Results: mx.example.org; dmarc=fail header.from=example.org' }),
+      imapMessage(3, { subject: 'three' }),
+      // Written by the sender, in the name of another server
+      imapMessage(4, { subject: 'four', senderCheckHeaders: 'Authentication-Results: mx.elsewhere.example; dmarc=pass header.from=example.org' }),
+      ...ordinary(5)
+    ]
+    await checkMail({ forceFull: true })
+    expect([1, 2, 3, 4, 5].map(verdict)).toEqual([true, false, false, false, true])
+  })
+
+  it('asks again about stored mail: once to learn the server, once when it is known', async () => {
+    accounts = [imap]
+    knownUids = [1, 2]
+    unjudged = [1, 2].map((uid) => ({ id: `i1|INBOX|7|${uid}`, remoteId: String(uid), fromEmail: 'pat@example.org' }))
+    const pass = async (...inbox: Row[]) => {
+      imapInbox = inbox
+      // The stand-in for the database knows no conversations to join
+      storedThreads = []
+      await checkMail({ forceFull: true })
+      return imapKnown.at(-1)
+    }
+    const [one, two] = [imapMessage(1, { senderCheckHeaders: own }), imapMessage(2, { senderCheckHeaders: own })]
+    // Time ran out before the second one
+    expect(await pass(one)).toEqual([])
+    expect(await pass(one, two)).toEqual([])
+    expect(verdict(1)).toBeUndefined()
+    expect(await pass()).toEqual([1, 2])
+    expect(await pass(...ordinary(5))).toEqual([1, 2])
+    expect(await pass(one, two)).toEqual([])
+    expect(verdict(1)).toBe(true)
+    expect(await pass()).toEqual([1, 2])
+  })
+
+  it('asks Gmail and Microsoft about mail that came in or was stored without an answer', async () => {
+    accounts = [gmail, { id: 'ms', provider: 'microsoft', name: 'O', email: 'me@example.com', isEnabled: true, lastSyncAt: 1 }]
+    graphResult = { deltaLink: 'l', caughtUp: true, deltaExpired: false, messages: [], removedRemoteIds: [], flagUpdates: [] }
+    unjudged = [{ id: 'a', remoteId: '1', fromEmail: 'pat@example.org' }, { id: 'b', remoteId: '2', fromEmail: 'pat@example.org' }]
+    // Gmail does not answer: the mail itself still came in
+    await checkMail({ accountId: 'g1' })
+    expect(verdicts).toEqual([])
+    expect(accountMeta.at(-1)).toMatchObject({ syncStatus: 'idle' })
+    senderHeaders = new Map([['1', 'Authentication-Results: mx.google.com; dmarc=pass header.from=example.org']])
+    await checkMail({ accountId: 'g1' })
+    expect(verdicts).toEqual([{ id: 'a', verified: true }])
+    senderHeaders = new Map([['1', 'Authentication-Results: spf=none; dmarc=pass header.from=example.org'], ['2', '']])
+    await checkMail({ accountId: 'ms' })
+    expect(verdicts.slice(1)).toEqual([{ id: 'a', verified: true }, { id: 'b', verified: false }])
+  })
+})
+
+describe('a large Microsoft inbox on a new account', () => {
+  it('comes in over several checks without announcing old mail', async () => {
+    const microsoft: Row = { id: 'ms', provider: 'microsoft', name: 'O', email: 'me@example.com', isEnabled: true, lastSyncAt: null }
+    accounts = [microsoft]
+    const pass = async (id: string, caughtUp: boolean) => {
+      graphResult = { deltaLink: `link-${id}`, caughtUp, deltaExpired: false, messages: [message(id, id, 1000)], removedRemoteIds: [], flagUpdates: [] }
+      await checkMail({ accountId: 'ms' })
+      const saved = accountMeta.filter((m) => m.graphDeltaLinksJson).pop()
+      Object.assign(microsoft, { lastSyncAt: 1, graphDeltaLinksJson: saved?.graphDeltaLinksJson })
+    }
+    await pass('a', false)
+    await pass('b', false)
+    await pass('c', true)
+    expect(notifications).toEqual([])
+    await pass('d', true)
+    expect(notifications.map((n) => n.threadId)).toEqual(['ms::d'])
   })
 })

@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { ImageOff, Moon, Sun } from 'lucide-react'
 import type { Message } from '../../../shared/types'
 import { useAppStore } from '../store/useAppStore'
+import { ErrorBoundary } from './ErrorBoundary'
 import {
   detectDesignedMarketingEmailHtml,
   isDarkTheme,
@@ -15,7 +16,7 @@ import {
   linkifyElement,
   normalizeAnchorHttpHref
 } from '../utils/linkify'
-import { collapseQuotedReplies } from '../utils/quoteCollapse'
+import { collapseQuotedReplies, containQuotes } from '../utils/quoteCollapse'
 import { sanitizeEmailHtml } from '../utils/sanitizeHtml'
 
 function normalizeLegacyColorAttr(raw: string): string {
@@ -57,15 +58,25 @@ export interface EmailBodyContextMenuInfo {
   linkUrl: string | null
 }
 
-export const EmailHtmlBody: React.FC<{
+interface EmailHtmlBodyProps {
   html: string
   /** The message shown; its sender is matched against the trusted image senders in privacy settings */
-  message?: Pick<Message, 'from'> & Partial<Pick<Message, 'accountId' | 'folderRole' | 'senderVerified'>>
+  message?: Pick<Message, 'from'> & Partial<Pick<Message, 'folderRole' | 'senderVerified'>>
   scale?: number
   fontFamily?: string
   className?: string
   onBodyContextMenu?: (info: EmailBodyContextMenuInfo) => void
-}> = ({
+}
+
+// If a message cannot be shown, only its own place says so: the list and the rest of the window
+// stay usable, so the person can move on or delete it
+export const EmailHtmlBody: React.FC<EmailHtmlBodyProps> = (props) => (
+  <ErrorBoundary paneName="This message" resetKey={props.html}>
+    <EmailHtmlContent {...props} />
+  </ErrorBoundary>
+)
+
+const EmailHtmlContent: React.FC<EmailHtmlBodyProps> = ({
   html,
   message,
   scale = 1,
@@ -77,7 +88,7 @@ export const EmailHtmlBody: React.FC<{
   const shadowRef = useRef<ShadowRoot | null>(null)
   const contextMenuCbRef = useRef(onBodyContextMenu)
   contextMenuCbRef.current = onBodyContextMenu
-  const { settings, saveSettings, accounts } = useAppStore()
+  const { settings, saveSettings } = useAppStore()
   // "Load images" is for this message as shown now, so it is remembered against its html
   const [loadedHtml, setLoadedHtml] = useState<string | null>(null)
   // Per-message light/dark canvas override in dark mode, remembered against the current message html
@@ -97,30 +108,15 @@ export const EmailHtmlBody: React.FC<{
       return trusted === senderAddress || trusted === senderDomain
     })
   // Anyone can write a trusted address into From, so it counts only when the receiving server
-  // vouched for it at sync, and never in Junk or Trash. Classic Outlook cannot hand that header
-  // over, so its accounts keep the address match outside those folders.
+  // vouched for it at sync, and never in Junk or Trash.
   const unsafeFolder = message?.folderRole === 'junk' || message?.folderRole === 'trash'
-  const isOutlookLocal = accounts.find((a) => a.id === message?.accountId)?.provider === 'outlook-local'
-  const senderVouched = !!message?.senderVerified || isOutlookLocal
-  const autoLoadedForOutlookTrusted =
-    !!settings?.privacy.blockRemoteImages &&
-    loadedHtml !== html &&
-    senderTrusted &&
-    isOutlookLocal &&
-    !message?.senderVerified &&
-    !unsafeFolder
+  const senderVouched = !!message?.senderVerified
   const blockRemote =
     !!settings?.privacy.blockRemoteImages && loadedHtml !== html && !(senderTrusted && senderVouched && !unsafeFolder)
   const { html: sanitizedHtml, remoteBlocked, bodyAttrs } = useMemo(
     () => sanitizeEmailHtml(html, { blockRemote }),
     [html, blockRemote]
   )
-  const outlookAutoLoadedRemote = useMemo(
-    () => (autoLoadedForOutlookTrusted ? sanitizeEmailHtml(html, { blockRemote: true }).remoteBlocked : false),
-    [html, autoLoadedForOutlookTrusted]
-  )
-  const showOutlookVerificationNote =
-    isOutlookLocal && !unsafeFolder && ((remoteBlocked && !!senderAddress) || outlookAutoLoadedRemote)
   const isDesignedEmail = useMemo(
     () => detectDesignedMarketingEmailHtml(sanitizedHtml, bodyAttrs),
     [sanitizedHtml, bodyAttrs]
@@ -187,9 +183,6 @@ export const EmailHtmlBody: React.FC<{
           border: none;
           border-top: 1px solid ${subtleBorder};
         }
-        .eb-quote-collapse {
-          margin-top: 10px;
-        }
         .eb-quote-toggle {
           display: inline-flex;
           align-items: center;
@@ -212,19 +205,36 @@ export const EmailHtmlBody: React.FC<{
         .eb-quote-toggle:hover {
           background: ${forceLightCanvas ? '#e2e8f0' : 'rgba(148, 163, 184, 0.24)'};
         }
-        .eb-quote-content[hidden] {
-          display: none;
-        }
         /* A quote of earlier mail is contained like the message box itself, so nothing in it can
-           cover the newer text above it. In the first layer, these win over any !important rule
-           in the email's own style elements. */
-        @layer quote {
-          blockquote {
+           cover the newer text above it, and it cannot be moved there either. In the first layer,
+           these win over any !important rule in the email's own style elements. The layer has no
+           name, so the email cannot add to it. See containQuotes for inline styles. */
+        @layer {
+          .gmail_quote, .eb-quote-collapse, .eb-quote-content, blockquote {
             position: relative !important;
+            inset: auto !important;
             z-index: 0 !important;
             isolation: isolate !important;
             overflow-x: auto !important;
             overflow-y: hidden !important;
+            contain: layout paint !important;
+            transform: none !important;
+            translate: none !important;
+            rotate: none !important;
+            scale: none !important;
+            offset: none !important;
+            float: none !important;
+          }
+          .eb-quote-collapse {
+            display: block !important;
+            margin: 10px 0 0 !important;
+          }
+          .eb-quote-content {
+            display: block !important;
+            margin: 0 !important;
+          }
+          .eb-quote-content[hidden] {
+            display: none !important;
           }
         }
       </style>
@@ -248,6 +258,7 @@ export const EmailHtmlBody: React.FC<{
           }
         }
       }
+      containQuotes(emailRoot)
       if (palette) {
         normalizeEmailDarkMode(emailRoot, palette)
       }
@@ -367,22 +378,6 @@ export const EmailHtmlBody: React.FC<{
               <span>{forceLightCanvas ? 'Dark background' : 'Light background'}</span>
             </button>
           )}
-        </div>
-      )}
-      {showOutlookVerificationNote && (
-        <div
-          role="note"
-          data-testid="email-outlook-privacy-note"
-          className="mb-3 rounded-xl border px-3 py-1.5 text-[11.5px] leading-snug"
-          style={{
-            background: 'var(--bg-elevated)',
-            borderColor: 'var(--border-subtle)',
-            color: 'var(--text-muted)'
-          }}
-        >
-          Classic Outlook COM cannot expose <code className="font-mono text-[11px]">Authentication-Results</code> sender
-          verification, so trusted-sender auto-load relies on the <code className="font-mono text-[11px]">From:</code>{' '}
-          address.
         </div>
       )}
       {/* This box is the containing block and clip for everything in the email, so no email

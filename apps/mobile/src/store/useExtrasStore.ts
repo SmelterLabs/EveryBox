@@ -13,15 +13,22 @@ import {
   mergeTrustedSenders,
   normalizeTrustedSender,
   parseSnippets,
+  parseTrustedSenderChanges,
   rankContactSuggestions,
   snippetError,
   type ContactSuggestion,
-  type Snippet
+  type Snippet,
+  type TrustedSenderChanges
 } from '../data/composeLogic'
 import { useMobileStore } from './useMobileStore'
 
 const TRUSTED_KV = 'trustedImageSenders'
 const BLOCK_REMOTE_IMAGES_KV = 'blockRemoteImages'
+// Choices made here that the desktop has not been told yet. Without this list, a sender removed on the desktop
+// could not be told from one trusted here while it was away, and each would undo the other.
+const TRUSTED_CHANGES_KV = 'trustedImageSenderChanges'
+// '1' while the desktop has not been told what this device's image setting was changed to
+const BLOCK_CHANGED_KV = 'blockRemoteImagesChanged'
 const SNIPPETS_KV = 'snippets'
 
 const DEMO_SNIPPETS: Snippet[] = [
@@ -55,6 +62,25 @@ function readList(key: string): unknown {
   }
 }
 
+const senderChanges = (): TrustedSenderChanges => parseTrustedSenderChanges(readList(TRUSTED_CHANGES_KV))
+const saveSenderChanges = (changes: TrustedSenderChanges): void =>
+  setKvSetting(TRUSTED_CHANGES_KV, JSON.stringify(changes))
+
+/** Tells the desktop what was chosen here since it last answered; each choice is forgotten once it is told. */
+async function sendImageChoices(account: StoredAccount): Promise<void> {
+  if (getKvSetting(BLOCK_CHANGED_KV) === '1') {
+    const block = getKvSetting(BLOCK_REMOTE_IMAGES_KV) === '1'
+    await companionImageSettings(account, { blockRemoteImages: block })
+    // Unless it was changed again meanwhile
+    if ((getKvSetting(BLOCK_REMOTE_IMAGES_KV) === '1') === block) setKvSetting(BLOCK_CHANGED_KV, '0')
+  }
+  for (const [sender, change] of Object.entries(senderChanges())) {
+    await companionTrustedSenders(account, change === 'add' ? { add: sender } : { remove: sender })
+    const { [sender]: told, ...rest } = senderChanges()
+    if (told === change) saveSenderChanges(rest)
+  }
+}
+
 interface ExtrasState {
   /** Which mode the lists below were loaded for; null before the first load */
   loadedFor: 'demo' | 'real' | null
@@ -72,6 +98,12 @@ interface ExtrasState {
   /** Saves a new or changed snippet; an error message when it could not be saved */
   saveSnippet: (snippet: Snippet) => Promise<string | null>
   deleteSnippet: (id: string) => Promise<string | null>
+}
+
+function tellLater(): void {
+  useMobileStore
+    .getState()
+    .showToast('Saved on this device. Your computer was not reachable; it is told at the next sync.', undefined, 4200)
 }
 
 export const useExtrasStore = create<ExtrasState>((set, get) => ({
@@ -95,12 +127,17 @@ export const useExtrasStore = create<ExtrasState>((set, get) => ({
       return
     }
     try {
+      const trusted = mergeTrustedSenders(
+        (readList(TRUSTED_KV) as unknown[]).filter((s): s is string => typeof s === 'string')
+      )
+      // Senders trusted before changes were kept track of are told to the first desktop this device pairs with
+      if (getKvSetting(TRUSTED_CHANGES_KV) === null && !desktopAccount()) {
+        saveSenderChanges(Object.fromEntries(trusted.map((sender) => [sender, 'add' as const])))
+      }
       set({
         loadedFor: mode,
         blockRemoteImages: getKvSetting(BLOCK_REMOTE_IMAGES_KV) === '1',
-        trustedImageSenders: mergeTrustedSenders(
-          (readList(TRUSTED_KV) as unknown[]).filter((s): s is string => typeof s === 'string')
-        ),
+        trustedImageSenders: trusted,
         snippets: parseSnippets(readList(SNIPPETS_KV)),
         sharedWithDesktop: Boolean(desktopAccount())
       })
@@ -117,19 +154,20 @@ export const useExtrasStore = create<ExtrasState>((set, get) => ({
     set({ sharedWithDesktop: Boolean(account) })
     if (!account) return
     try {
-      // Senders trusted on this device while the desktop was unreachable are sent up, then both lists match
+      // What was chosen here goes up first; after that the desktop's settings are the ones that count
+      await sendImageChoices(account)
       const remote = await companionImageSettings(account)
-      const local = get().trustedImageSenders
-      for (const sender of local) {
-        if (!remote.senders.includes(sender)) await companionTrustedSenders(account, { add: sender })
-      }
-      const merged = mergeTrustedSenders(remote.senders, local)
-      setKvSetting(TRUSTED_KV, JSON.stringify(merged))
-      if (typeof remote.blockRemoteImages === 'boolean') {
+      // A choice made while the answer was on its way still stands, and goes up next time
+      const waiting = senderChanges()
+      const senders = mergeTrustedSenders(
+        remote.senders.filter((sender) => waiting[sender] !== 'remove'),
+        Object.keys(waiting).filter((sender) => waiting[sender] === 'add')
+      )
+      setKvSetting(TRUSTED_KV, JSON.stringify(senders))
+      set({ trustedImageSenders: senders })
+      if (typeof remote.blockRemoteImages === 'boolean' && getKvSetting(BLOCK_CHANGED_KV) !== '1') {
         setKvSetting(BLOCK_REMOTE_IMAGES_KV, remote.blockRemoteImages ? '1' : '0')
-        set({ trustedImageSenders: merged, blockRemoteImages: remote.blockRemoteImages })
-      } else {
-        set({ trustedImageSenders: merged })
+        set({ blockRemoteImages: remote.blockRemoteImages })
       }
     } catch {
       // An older or unreachable desktop: the settings on this device still apply
@@ -148,7 +186,9 @@ export const useExtrasStore = create<ExtrasState>((set, get) => ({
     if (useMobileStore.getState().isDemoMode) return
     setKvSetting(BLOCK_REMOTE_IMAGES_KV, block ? '1' : '0')
     const account = desktopAccount()
-    if (account) void companionImageSettings(account, { blockRemoteImages: block }).catch(() => {})
+    if (!account) return
+    setKvSetting(BLOCK_CHANGED_KV, '1')
+    void sendImageChoices(account).catch(() => tellLater())
   },
 
   trustImageSender: (sender) => {
@@ -158,8 +198,9 @@ export const useExtrasStore = create<ExtrasState>((set, get) => ({
     set({ trustedImageSenders: next })
     if (useMobileStore.getState().isDemoMode) return
     setKvSetting(TRUSTED_KV, JSON.stringify(next))
+    saveSenderChanges({ ...senderChanges(), [clean]: 'add' })
     const account = desktopAccount()
-    if (account) void companionTrustedSenders(account, { add: clean }).catch(() => {})
+    if (account) void sendImageChoices(account).catch(() => tellLater())
   },
 
   untrustImageSender: (sender) => {
@@ -168,14 +209,9 @@ export const useExtrasStore = create<ExtrasState>((set, get) => ({
     set({ trustedImageSenders: next })
     if (useMobileStore.getState().isDemoMode) return
     setKvSetting(TRUSTED_KV, JSON.stringify(next))
+    saveSenderChanges({ ...senderChanges(), [clean]: 'remove' })
     const account = desktopAccount()
-    if (account) {
-      void companionTrustedSenders(account, { remove: clean }).catch(() => {
-        useMobileStore
-          .getState()
-          .showToast('Removed here. Your computer was not reachable, so remove it there too.', undefined, 4200)
-      })
-    }
+    if (account) void sendImageChoices(account).catch(() => tellLater())
   },
 
   saveSnippet: async (snippet) => {
@@ -223,9 +259,11 @@ export function newSnippetId(): string {
 
 /**
  * People to offer while a recipient is typed: senders in the mail on this device at once, joined by
- * the desktop's contact list (people the account has written to) when it answers.
+ * the contact list of the desktop the sending account syncs through (people it has written to) when it
+ * answers. No other computer is told what is typed, and its suggestions come after this device's own.
  */
 export async function suggestContacts(
+  sendingAccountId: string,
   token: string,
   exclude: string[],
   onMore?: (list: ContactSuggestion[]) => void
@@ -246,10 +284,10 @@ export async function suggestContacts(
   } catch {
     local = []
   }
-  const account = desktopAccount()
+  const account = listAccounts().find((a) => a.id === sendingAccountId && a.isEnabled && a.provider === 'companion')
   if (account && onMore) {
     void searchCompanionContacts(account, token, 8)
-      .then((remote) => onMore(rankContactSuggestions(token, [remote, local], exclude)))
+      .then((remote) => onMore(rankContactSuggestions(token, [local, remote], exclude)))
       .catch(() => {})
   }
   return rankContactSuggestions(token, [local], exclude)

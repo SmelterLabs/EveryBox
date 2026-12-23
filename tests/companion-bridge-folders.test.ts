@@ -2,6 +2,7 @@ import { createServer, request, type IncomingMessage, type Server, type ServerRe
 import type { AddressInfo } from 'net'
 import { randomBytes } from 'crypto'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { pairAsPhone } from './pairing-helper'
 import { CompanionBridge } from '../src/main/companion/bridge'
 import { openCompanionReply, sealCompanionRequest } from '../packages/shared/src/companion'
 
@@ -249,7 +250,7 @@ async function call(device: Device, path: string, body: Record<string, unknown> 
 
 async function pair(): Promise<Device> {
   const secret = new URL(bridge.generatePairingCode().link).searchParams.get('s') ?? ''
-  const res = await call({ secret }, '/pair', { phoneId: 'phone-1' })
+  const res = await pairAsPhone(bridge, call, secret, { phoneId: 'phone-1' })
   return { secret: String(res.json.deviceKey), deviceId: String(res.json.deviceId) }
 }
 

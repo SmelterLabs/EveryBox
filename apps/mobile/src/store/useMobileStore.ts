@@ -27,6 +27,7 @@ import {
 } from '../data/demoData'
 import { inviteWindow, type InviteResponse } from '../data/calendarLogic'
 import type { OutgoingAttachment, SourceDraftRef } from '../data/composeLogic'
+import { recipientsIn } from '../data/composeLogic'
 import { discardPickedFiles } from '../data/attachmentFiles'
 import {
   accountHasCustomFolders,
@@ -67,7 +68,6 @@ import {
   enqueueThreadMove,
   enqueueThreadMutation,
   getKvSetting,
-  getLatestExternalSenderEmail,
   listAccounts,
   listCalendarFeeds,
   listDrafts,
@@ -206,8 +206,7 @@ export interface SendComposedEmailInput {
 
 function parseRecipientList(input?: string | string[]): string[] | undefined {
   if (!input) return undefined
-  const raw = Array.isArray(input) ? input : input.split(/[,;\s]+/)
-  const parsed = raw.map((s) => s.trim()).filter((s) => s.includes('@'))
+  const parsed = recipientsIn([input].flat().join(' '))
   return parsed.length > 0 ? parsed : undefined
 }
 
@@ -375,7 +374,8 @@ interface MobileAppState {
   deleteLocalDraft: (draftId: string) => void
   sendReplyWithUndo: (
     threadId: string,
-    recipientName: string,
+    /** Whose message is answered, chosen when the reply was begun */
+    recipients: Array<{ name: string; email: string }>,
     body: string,
     opts?: SendReplyOptions
   ) => void
@@ -2302,7 +2302,7 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
     refreshCounts()
   },
 
-  sendReplyWithUndo: (threadId, recipientName, body, opts) => {
+  sendReplyWithUndo: (threadId, recipients, body, opts) => {
     const prev = get().threads.find((t) => t.id === threadId)
     const trimmed = body.trim()
     if (!prev || !trimmed) return
@@ -2310,10 +2310,6 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
     const newMsgId = `m-sent-${Date.now()}`
     const senderAcc = get().accounts.find((a) => a.id === prev.accountId)
     const fromName = senderAcc?.name || 'You'
-    const recipientEmail =
-      [...prev.messages].reverse().find((m) => !m.isSelf)?.fromEmail ||
-      (!get().isDemoMode ? getLatestExternalSenderEmail(prev.id) : null) ||
-      prev.latestFrom.email
     const isScheduled = typeof opts?.sendAfter === 'number' && opts.sendAfter > Date.now()
 
     if (!isScheduled) {
@@ -2335,7 +2331,8 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
                     fromName,
                     fromEmail: t.accountEmail,
                     initials: fromName.slice(0, 2).toUpperCase(),
-                    toLabel: `to ${recipientName}`,
+                    toLabel: `to ${recipients.map((r) => r.name).join(', ')}`,
+                    toAddresses: recipients,
                     timeLabel: 'Just now',
                     dateLabel: 'Today',
                     snippet: trimmed.slice(0, 80),
@@ -2358,8 +2355,7 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
       if (get().isDemoMode) return
       enqueueSendEmail({
         accountId: prev.accountId,
-        // The sender of the newest message on screen, not whoever the thread summary names
-        to: [recipientEmail],
+        to: recipients.map((r) => r.email),
         cc: parseRecipientList(opts?.cc),
         bcc: parseRecipientList(opts?.bcc),
         subject: prev.subject.toLowerCase().startsWith('re:')
@@ -2376,8 +2372,9 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
       }
     })
 
+    const addresses = recipients.map((r) => r.email).join(', ')
     get().showToast(
-      isScheduled ? `Scheduled reply to ${recipientName}` : `Sending reply to ${recipientName}…`,
+      isScheduled ? `Scheduled reply to ${addresses}` : `Sending reply to ${addresses}…`,
       () => {
         cancelBackgroundFlush(sendKey)
         if (!isScheduled) {
@@ -2411,10 +2408,7 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
       : `Sending to ${to || 'recipient'}…`
 
     const sendKey = `send-compose-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
-    const recipients = to
-      .split(/[,;\s]+/)
-      .map((s) => s.trim())
-      .filter((s) => s.includes('@'))
+    const recipients = recipientsIn(to)
     const isScheduled = typeof sendAfter === 'number' && sendAfter > Date.now()
     // An account that sends through the desktop hands a scheduled message over straight away: the
     // computer keeps it and sends it on time even if this phone is off. Other accounts wait here.

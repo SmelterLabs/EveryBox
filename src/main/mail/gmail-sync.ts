@@ -16,11 +16,14 @@ import {
   parseListUnsubscribe,
   stripTrackingPixels
 } from './classifier'
+import { replaceCidImagesInHtml } from './cid-html'
 import { isGmailNotFoundError } from './gmail-rate-limit'
-import { prepareOutgoingBodies } from './rfc822-builder'
-import { isFromDomainVerified } from './sender-verification'
+import { MaybeSentError, prepareOutgoingBodies } from './rfc822-builder'
+import { headerLines, judgeSender } from '../../../packages/shared/src/sender-verification'
 
 const FETCH_CHUNK_SIZE = 3
+// The name Gmail signs its check of a sender with
+const GMAIL_AUTH_SERVER = 'google.com'
 const MAX_HISTORY_PAGES = 5
 const CACHED_LABEL_REFRESH_LIMIT = 50
 const LABELS_REFRESH_INTERVAL_MS = 15 * 60_000
@@ -48,20 +51,72 @@ const GMAIL_BUILTIN_LABELS = new Set([
   'CATEGORY_FORUMS'
 ])
 
-function parseAddressString(raw?: string | null): EmailAddress {
+// One mailbox: `Name <address>`, `"Name" <address>` or a bare address. A bracket inside a quoted name or a
+// comment is text the sender chose, never the address. One pass: a sender decides how long this is.
+function parseAddressString(raw?: string | null, quotes = true, comments = true): EmailAddress {
   if (!raw) return { name: '', email: '' }
-  const match = raw.match(/^(?:"?([^"<]*)"?\s*)?<([^>]+)>$/)
-  if (match) {
-    return { name: (match[1] || '').trim() || match[2].trim(), email: match[2].trim() }
+  let name = ''
+  let bare = ''
+  let address = ''
+  let inAddress = false
+  let inQuotes = false
+  let depth = 0
+  for (let i = 0; i < raw.length; i += 1) {
+    const escaped = inQuotes && raw[i] === '\\' && i + 1 < raw.length
+    const ch = escaped ? raw[(i += 1)] : raw[i]
+    if (ch === '"' && !escaped && quotes && depth === 0) {
+      inQuotes = !inQuotes
+      if (inAddress) address += ch
+      else bare += ch
+    } else if (inQuotes) {
+      if (inAddress) address += ch
+      else {
+        name += ch
+        bare += ch
+      }
+    } else if (inAddress) {
+      if (ch === '>') inAddress = false
+      else if (ch === '<') address = ''
+      else address += ch
+    } else if (ch === '(' && comments) depth += 1
+    else if (ch === ')' && comments) depth = Math.max(0, depth - 1)
+    else if (depth > 0) continue
+    else if (ch === '<') {
+      inAddress = true
+      address = ''
+    } else {
+      name += ch
+      bare += ch
+    }
   }
-  const email = raw.trim()
-  return { name: email.split('@')[0] || email, email }
+  // A quote that never closes is a stray character, not the start of a name
+  if (inQuotes) return parseAddressString(raw, false, comments)
+  // Nor is a parenthesis that never closes the start of a comment ("Sad :( <a@b.example>")
+  if (depth > 0) return parseAddressString(raw, quotes, false)
+  name = quotes ? name.trim() : name.replace(/"/g, '').trim()
+  address = address.trim()
+  if (address && !inAddress) return { name: name || address, email: address }
+  const email = bare.trim() || raw.trim()
+  return { name: email.replace(/@[^@]*$/, '') || email, email }
 }
 
-function parseAddressList(raw?: string | null): EmailAddress[] {
+export function parseAddressList(raw?: string | null): EmailAddress[] {
   if (!raw) return []
-  return raw
-    .split(/,(?=(?:[^"]*"[^"]*")*[^"]*$)/)
+  // A comma separates two addresses when an even number of quotes follows it. Read from the end, in one pass:
+  // a sender decides how long this header is.
+  const parts: string[] = []
+  let end = raw.length
+  let quoted = false
+  for (let i = raw.length - 1; i >= 0; i -= 1) {
+    if (raw[i] === '"') quoted = !quoted
+    else if (raw[i] === ',' && !quoted) {
+      parts.push(raw.slice(i + 1, end))
+      end = i
+    }
+  }
+  parts.push(raw.slice(0, end))
+  parts.reverse()
+  return parts
     .map((s) => parseAddressString(s.trim()))
     .filter((a) => a.email)
 }
@@ -106,7 +161,7 @@ export function extractBodyParts(
       Boolean(part.body?.attachmentId || part.body?.data)
 
     if (hasFilename || isUnnamedInlineImage) {
-      const ext = INLINE_IMAGE_EXT_BY_MIME[mime] || ''
+      const ext = Object.hasOwn(INLINE_IMAGE_EXT_BY_MIME, mime) ? INLINE_IMAGE_EXT_BY_MIME[mime] : ''
       const filename = hasFilename ? part.filename! : `inline-${part.partId || attachments.length}${ext}`
       attachments.push({
         id: `${messageId}|${part.partId || attachments.length}`,
@@ -122,7 +177,7 @@ export function extractBodyParts(
         normalizedCid &&
         !part.body?.attachmentId &&
         part.body?.data &&
-        mime in INLINE_IMAGE_EXT_BY_MIME
+        Object.hasOwn(INLINE_IMAGE_EXT_BY_MIME, mime)
       ) {
         const buf = decodeBase64UrlBuffer(part.body.data)
         if (buf.length > 0 && buf.length <= 4 * 1024 * 1024) {
@@ -149,18 +204,7 @@ export function extractBodyParts(
   }
 
   walk(payload)
-  if (html && inlineDataUrls.size > 0) {
-    html = html.replace(/cid:([^"'\s)<>]+)/gi, (full, rawId: string) => {
-      let decoded = rawId
-      try {
-        decoded = decodeURIComponent(rawId)
-      } catch {
-        // keep raw
-      }
-      const key = decoded.trim().replace(/^<|>$/g, '').toLowerCase()
-      return inlineDataUrls.get(key) || full
-    })
-  }
+  html = replaceCidImagesInHtml(html, inlineDataUrls).html
   if (!text && html) text = htmlToText(html)
   return { text, html, attachments, icsRaw }
 }
@@ -274,7 +318,10 @@ async function refreshGmailCachedMessageLabels(
   labelMap: Map<string, string>,
   limit = CACHED_LABEL_REFRESH_LIMIT
 ): Promise<number> {
-  const idsToCheck = cachedRemoteIds.slice(0, limit)
+  // Mail stored by a version that did not keep Gmail's word on the sender: its headers are read once, some of it
+  // at each check, whatever folder it is in
+  const unjudged = new Map(db.listMailWithoutSenderVerdict(account.id, limit).map((m) => [m.remoteId, m]))
+  const idsToCheck = [...new Set([...cachedRemoteIds.slice(0, limit), ...unjudged.keys()])]
   if (idsToCheck.length === 0) return 0
   let updated = 0
   for (let i = 0; i < idsToCheck.length; i += FETCH_CHUNK_SIZE) {
@@ -282,7 +329,13 @@ async function refreshGmailCachedMessageLabels(
     await Promise.all(
       chunk.map(async (id) => {
         try {
-          const minRes = await gmail.users.messages.get({ userId: 'me', id, format: 'minimal' })
+          const stored = unjudged.get(id)
+          const minRes = await gmail.users.messages.get({
+            userId: 'me',
+            id,
+            ...(stored ? { format: 'metadata', metadataHeaders: ['Authentication-Results', 'Received'] } : { format: 'minimal' })
+          })
+          if (stored) db.setSenderVerdict(stored.id, judgeSender(headerLines(minRes.data.payload?.headers), stored.from, GMAIL_AUTH_SERVER))
           if (minRes.data.labelIds && applyLabelIdsLocally(db, account.id, id, minRes.data.labelIds, labelMap)) {
             updated += 1
           }
@@ -659,6 +712,17 @@ export function resetGmailSyncRuntimeCache(accountId?: string): void {
   }
 }
 
+// The history cursor moves on only after every message of a pass is stored, so a body the parser
+// throws on would be fetched again, and fail again, on every later pass. It is shown by its preview.
+function readBodyParts(data: gmail_v1.Schema$Message, msgId: string): ReturnType<typeof extractBodyParts> {
+  try {
+    return extractBodyParts(data.payload, msgId)
+  } catch (err) {
+    console.error('[EveryBox Gmail] A message body could not be read:', err instanceof Error ? err.message : String(err))
+    return { text: data.snippet || '', html: '', attachments: [] }
+  }
+}
+
 async function fetchAndUpsertGmailMessages(
   gmail: gmail_v1.Gmail,
   account: Account,
@@ -706,7 +770,7 @@ async function fetchAndUpsertGmailMessages(
         const msgId = `${account.id}|${data.id}`
         const threadId = `${account.id}|${data.threadId || data.id}`
 
-        const { text, html, attachments, icsRaw } = extractBodyParts(data.payload, msgId)
+        const { text, html, attachments, icsRaw } = readBodyParts(data, msgId)
         const stripped = privacy.stripTrackingPixels ? stripTrackingPixels(html) : { html, trackersBlocked: 0 }
         const unsub = parseListUnsubscribe(h('List-Unsubscribe'))
         const isAutoSubmitted = Boolean(h('Auto-Submitted') && h('Auto-Submitted').toLowerCase() !== 'no')
@@ -720,6 +784,8 @@ async function fetchAndUpsertGmailMessages(
         const signInCode = extractSignInCode(subject, text)
         const scamWarning = detectScamWarning(from, subject)
         const calendarInvite = icsRaw ? parseIcsInvite(icsRaw, account.email) : undefined
+        const sender = judgeSender(headerLines(headers), from.email, GMAIL_AUTH_SERVER)
+        if (calendarInvite && sender.refused) calendarInvite.senderRefused = true
 
         const msg: Message = {
           id: msgId,
@@ -759,7 +825,7 @@ async function fetchAndUpsertGmailMessages(
           unsubscribeUrl: unsub.url,
           unsubscribeMailto: unsub.mailto,
           calendarInvite,
-          senderVerified: isFromDomainVerified(headers.filter((x) => x.name?.toLowerCase() === 'authentication-results').map((x) => x.value || ''), from.email)
+          senderVerified: sender.verified
         }
 
         onMessage?.(msg, Number(data.internalDate || 0))
@@ -839,6 +905,18 @@ export async function modifyGmailThread(
 export async function trashGmailThread(auth: OAuth2Client, remoteThreadId: string): Promise<void> {
   const gmail = createGmailClient(auth)
   await gmail.users.threads.trash({ userId: 'me', id: remoteThreadId })
+}
+
+export async function trashGmailMessages(auth: OAuth2Client, remoteMessageIds: string[]): Promise<void> {
+  const gmail = createGmailClient(auth)
+  for (const id of remoteMessageIds) {
+    try {
+      await gmail.users.messages.trash({ userId: 'me', id })
+    } catch (err) {
+      // Already gone
+      if (!isGmailNotFoundError(err)) throw err
+    }
+  }
 }
 
 async function findGmailDraftIdByMessageId(
@@ -1081,13 +1159,22 @@ export async function sendGmailMessageWithClient(
   remoteThreadId?: string
 ): Promise<void> {
   const raw = await buildEncodedGmailRaw(account, gmail, payload)
-  await gmail.users.messages.send({
-    userId: 'me',
-    requestBody: {
-      raw,
-      threadId: remoteThreadId
+  try {
+    await gmail.users.messages.send({
+      userId: 'me',
+      requestBody: {
+        raw,
+        threadId: remoteThreadId
+      }
+    })
+  } catch (err) {
+    // No answer, and not because Gmail could not be reached at all
+    const { response, code, status } = err as { response?: unknown; code?: unknown; status?: unknown }
+    if (!response && !status && /^(?:ECONNRESET|ETIMEDOUT|ESOCKETTIMEDOUT|EPIPE|ECONNABORTED|ERR_STREAM_PREMATURE_CLOSE)$/.test(String(code))) {
+      throw new MaybeSentError(err)
     }
-  })
+    throw err
+  }
 }
 
 export async function sendGmailMessage(

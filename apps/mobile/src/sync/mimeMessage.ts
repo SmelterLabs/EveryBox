@@ -9,6 +9,7 @@ export function buildPlainTextMessage(m: {
   subject: string
   bodyText: string
   inReplyTo?: string
+  references?: string
 }): string {
   const clean = (value: string) => value.replace(/[\r\n\0]/g, '').trim()
   const addresses = (list: string[]) =>
@@ -39,7 +40,10 @@ export function buildPlainTextMessage(m: {
     words.push(chunk.map((b) => String.fromCharCode(b)).join(''))
     encodedSubject = words.map((w) => `=?UTF-8?B?${btoa(w)}?=`).join('\r\n ')
   }
-  const inReplyTo = clean(m.inReplyTo ?? '')
+  const isMessageId = (value: string) => /^<[^<>\s]+>$/.test(value)
+  const inReplyTo = [clean(m.inReplyTo ?? '')].filter(isMessageId)
+  const references = (m.references ?? '').split(/[\s\0]+/).filter(isMessageId)
+  const chain = references.length > 0 ? references : inReplyTo
 
   return [
     `From: ${addresses([m.fromEmail])}`,
@@ -47,7 +51,8 @@ export function buildPlainTextMessage(m: {
     ...(m.cc?.length ? [`Cc: ${addresses(m.cc)}`] : []),
     ...(m.bcc?.length ? [`Bcc: ${addresses(m.bcc)}`] : []),
     `Subject: ${encodedSubject}`,
-    ...(/^<[^<>\s]+>$/.test(inReplyTo) ? [`In-Reply-To: ${inReplyTo}`, `References: ${inReplyTo}`] : []),
+    ...inReplyTo.map((id) => `In-Reply-To: ${id}`),
+    ...(chain.length > 0 ? [`References: ${chain.join(' ')}`] : []),
     'MIME-Version: 1.0',
     'Content-Type: text/plain; charset="UTF-8"',
     '',

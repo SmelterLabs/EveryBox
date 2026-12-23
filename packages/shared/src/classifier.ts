@@ -1,3 +1,4 @@
+import { decodeHtmlEntities } from './html-entities'
 import type { EmailAddress } from './types'
 
 const AUTOMATED_LOCAL_PARTS = [
@@ -30,17 +31,53 @@ const AUTOMATED_LOCAL_PARTS = [
 
 const TRUSTED_BRAND_DOMAINS: Record<string, string[]> = {
   paypal: ['paypal.com'],
-  chase: ['chase.com', 'jpmorgan.com'],
+  chase: ['chase.com', 'chase.co.uk', 'jpmorgan.com'],
   'bank of america': ['bankofamerica.com'],
-  apple: ['apple.com', 'icloud.com'],
+  apple: ['apple.com'],
   google: ['google.com', 'accounts.google.com'],
-  microsoft: ['microsoft.com', 'outlook.com', 'live.com'],
-  amazon: ['amazon.com'],
+  microsoft: ['microsoft.com', 'microsoftonline.com'],
+  amazon: ['amazon.com', 'amazon.com.be'],
   stripe: ['stripe.com'],
   coinbase: ['coinbase.com'],
   schwab: ['schwab.com'],
   fidelity: ['fidelity.com']
 }
+
+// Where a brand's own site and mail live under a country's ending (amazon.de, amazon.co.uk). Endings sold as
+// general ones (.co, .me, .io) or open to anyone (com.de) are left out: a stranger may hold the name there.
+const COUNTRY_ENDINGS = new Set(
+  (
+    'ae at be bg ca ch cl cn cz de dk ee es fi fr gr hk hr hu ie in is it jp kr lt lu lv mx nl no nz pl pt ro rs ru sa se sg ' +
+    'si sk tr tw ua uk us vn za co.id co.il co.in co.jp co.ke co.kr co.nz co.th co.uk co.za com.ar com.au com.br ' +
+    'com.cn com.co com.eg com.hk com.mx com.my com.pe com.ph com.pl com.sa com.sg com.tr com.tw com.ua com.vn'
+  ).split(' ')
+)
+
+// The brands that hold their name there. For others a country's site is somebody else's
+const BRANDS_WITH_COUNTRY_SITES = new Set(['amazon', 'apple', 'google', 'microsoft', 'paypal'])
+
+// Mail services that belong to a brand. Anyone can open a mailbox there, except the one the service writes from.
+const BRAND_MAIL_SERVICES: Record<string, string[]> = {
+  apple: ['icloud.com', 'me.com', 'mac.com'],
+  microsoft: ['outlook.com', 'live.com', 'hotmail.com', 'msn.com']
+}
+
+// Brands that are ordinary words or names, and so turn up inside others: "Purchase Orders", "Jane Appleton"
+const ORDINARY_WORD_BRANDS = new Set(['chase', 'apple', 'amazon', 'stripe', 'schwab', 'fidelity'])
+
+// What a sender posing as a company puts beside its name
+const COMPANY_WORDS = new Set(
+  (
+    'account accounts admin alert alerts auto bank banking billing business card cards care center centre checking claims client ' +
+    'commercial consumer contact credit customer customers debit department deposit dept desk digital disputes email fraud freedom help ' +
+    'helpdesk helpline home id inc info invoice jpmorgan loan loans login mail manhattan message messages mobile morgan mortgage ' +
+    'notice notification notifications notify offer offers official online pay payment payments prime private quickpay refund refunds ' +
+    'relief reward rewards sapphire savings secure security service services sign slate statement statements store support team transfer travel update updates usa ' +
+    'verification verify visa web wire zelle'
+  )
+    .split(' ')
+    .map(foldAsciiLookalikes)
+)
 
 const KNOWN_TRACKER_HOST_PREFIXES = ['trk.', 'track.', 'click.', 'open.', 'pixel.']
 
@@ -182,15 +219,48 @@ export function extractSignInCode(subject: string, bodyText: string): string | u
 }
 
 // An attribute size wins over a CSS size; only a plain pixel number counts as a size
-const IMG_DIMENSION_PATTERNS = {
-  width: {
-    attr: /\bwidth\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`/]+))/i,
-    css: /(?:^|;)\s*width\s*:\s*([^;]+)/i
-  },
-  height: {
-    attr: /\bheight\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`/]+))/i,
-    css: /(?:^|;)\s*height\s*:\s*([^;]+)/i
+const CSS_DIMENSION = {
+  width: /(?:^|;)\s*width\s*:\s*([^;]+)/i,
+  height: /(?:^|;)\s*height\s*:\s*([^;]+)/i
+}
+const TAG_SPACE = /[\s/]/
+
+/**
+ * Reads the attributes of the tag whose name ends at `at`, the way a browser does: quoted values are
+ * units, the first of two equal names counts, entities are decoded. `end` is the index after the
+ * closing `>`, or -1 when the tag never closes. One pass, whatever the sender wrote.
+ */
+function readTagAttributes(html: string, at: number): { end: number; attributes: Map<string, string> } {
+  const attributes = new Map<string, string>()
+  let i = at
+  while (i < html.length) {
+    while (i < html.length && TAG_SPACE.test(html[i])) i++
+    if (html[i] === '>') return { end: i + 1, attributes }
+    const nameStart = i
+    // A name may start with an equals sign
+    if (html[i] === '=') i++
+    while (i < html.length && html[i] !== '=' && html[i] !== '>' && !TAG_SPACE.test(html[i])) i++
+    const name = html.slice(nameStart, i).toLowerCase()
+    while (i < html.length && /\s/.test(html[i])) i++
+    let value = ''
+    if (html[i] === '=') {
+      i++
+      while (i < html.length && /\s/.test(html[i])) i++
+      const quote = html[i]
+      if (quote === '"' || quote === "'") {
+        const close = html.indexOf(quote, i + 1)
+        if (close === -1) break
+        value = html.slice(i + 1, close)
+        i = close + 1
+      } else {
+        const valueStart = i
+        while (i < html.length && html[i] !== '>' && !/\s/.test(html[i])) i++
+        value = html.slice(valueStart, i)
+      }
+    }
+    if (name && !attributes.has(name)) attributes.set(name, decodeHtmlEntities(value))
   }
+  return { end: -1, attributes }
 }
 
 const TRACKER_1X1_URL_RE =
@@ -217,47 +287,61 @@ function isStaticLayoutSpacerUrl(src: string): boolean {
 export function stripTrackingPixels(html: string): { html: string; trackersBlocked: number } {
   if (!html) return { html: '', trackersBlocked: 0 }
   let count = 0
-  // `[^<>]` keeps each match inside one tag, so the scan stays linear on unterminated tags
-  const cleaned = html.replace(/<img\b[^<>]*>/gi, (fullTag) => {
-    // Real tags are short; capping what the per-tag patterns read bounds their work
-    const tag = fullTag.slice(0, 4096)
-    const styleMatch = tag.match(/\bstyle\s*=\s*(?:"([^"]*)"|'([^']*)')/i)
-    const style = styleMatch?.[1] ?? styleMatch?.[2] ?? ''
+  // Whether the picture whose tag has these attributes only tells the sender that the email was opened
+  const isTracker = (attributes: Map<string, string>): boolean => {
+    // Real values are short; capping what the patterns read bounds their work
+    const style = (attributes.get('style') ?? '').slice(0, 4096)
     const [width, height] = (['width', 'height'] as const).map((prop) => {
-      const pattern = IMG_DIMENSION_PATTERNS[prop]
-      const attrMatch = tag.match(pattern.attr)
-      const cssMatch = attrMatch ? null : style.match(pattern.css)
-      if (!attrMatch && !cssMatch) return { present: false, px: null }
-      const raw = attrMatch
-        ? (attrMatch[1] ?? attrMatch[2] ?? attrMatch[3] ?? '').trim()
-        : (cssMatch?.[1] ?? '').replace(/!important/i, '').trim()
-      const numMatch = raw.match(/^(\d+(?:\.\d+)?)(?:px)?$/i)
+      const attr = attributes.get(prop)?.trim().slice(0, 64)
+      const css = attr === undefined ? style.match(CSS_DIMENSION[prop])?.[1].replace(/!important/i, '').trim() : undefined
+      if (attr === undefined && css === undefined) return { present: false, px: null }
+      // Browsers read the number an attribute starts with, unless it is a percentage
+      const numMatch =
+        attr !== undefined ? attr.match(/^\+?(\d+(?:\.\d+)?)(?![\d.]*%)/) : css!.match(/^(\d+(?:\.\d+)?)(?:px)?$/i)
       return { present: true, px: numMatch ? Number(numMatch[1]) : null }
     })
     const widthIsTiny = width.px !== null && width.px <= 1
     const heightIsTiny = height.px !== null && height.px <= 1
     const is1x1 = (widthIsTiny && (!height.present || heightIsTiny)) || (heightIsTiny && !width.present)
-    const isHidden = /display\s*:\s*none|visibility\s*:\s*hidden|opacity\s*:\s*0(?:\D|$)/i.test(tag)
-    const srcMatch = tag.match(/\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'<>`]+))/i)
-    const src = (srcMatch?.[1] ?? srcMatch?.[2] ?? srcMatch?.[3] ?? '').trim().toLowerCase()
-    const isRemoteSrc = /^(?:https?:)?\/\//.test(src)
-    let isKnownTracker = KNOWN_TRACKER_URL_PATTERNS.some((p) => src.includes(p))
-    // Tracker prefixes are matched against the host only, so /open.png on an ordinary site is kept.
-    // The host is read with a pattern because the Android runtime's URL has no hostname.
-    const host = src.match(/^(?:https?:)?\/\/(?:[^/?#@]*@)?([^/?#:]+)/)?.[1] ?? ''
-    if (!isKnownTracker && host) {
-      isKnownTracker = KNOWN_TRACKER_HOST_PREFIXES.some((prefix) => host.startsWith(prefix) || host.includes('.' + prefix))
-    }
+    const isHidden = /display\s*:\s*none|visibility\s*:\s*hidden|opacity\s*:\s*0(?:\D|$)/i.test(style)
+    // Browsers drop line breaks and tabs inside an address and read a backslash as a slash
+    const addresses = [
+      (attributes.get('src') ?? '').slice(0, 4096),
+      ...((attributes.get('srcset') ?? '').slice(0, 16_384).match(/[^\s,][^\s]*/g) ?? [])
+    ].map((a) => a.replace(/[\t\r\n]/g, '').trim().toLowerCase())
+    return (
+      isHidden ||
+      addresses.some((address) => {
+        if (/^(?:cid|data):/.test(address)) return false
+        const src = address.replace(/^[^?#]*/, (path) => path.replace(/\\/g, '/'))
+        if (KNOWN_TRACKER_URL_PATTERNS.some((p) => src.includes(p))) return true
+        // Tracker prefixes are matched against the host only, so /open.png on an ordinary site is kept.
+        // The host is read with a pattern because the Android runtime's URL has no hostname.
+        const host = src.match(/^(?:https?:)?\/\/(?:[^/?#@]*@)?([^/?#:]+)/)?.[1] ?? ''
+        if (host && KNOWN_TRACKER_HOST_PREFIXES.some((prefix) => host.startsWith(prefix) || host.includes('.' + prefix))) return true
+        // An entity that is still there could spell the start of a web address
+        const isRemote = /^(?:https?:)?\/\//.test(src) || src.split(/[/?#]/, 1)[0].includes('&')
+        return is1x1 && isRemote && !isStaticLayoutSpacerUrl(src)
+      })
+    )
+  }
 
-    const is1x1Tracker = is1x1 && isRemoteSrc && !isStaticLayoutSpacerUrl(src)
-
-    if (isKnownTracker || isHidden || is1x1Tracker) {
+  let cleaned = ''
+  let kept = 0
+  // Browsers read <image> as <img>
+  const openTag = /<(?:img|image)(?=[\s/>])/gi
+  for (let match = openTag.exec(html); match; match = openTag.exec(html)) {
+    const { end, attributes } = readTagAttributes(html, openTag.lastIndex)
+    // Without a closing > the rest of the message is part of this tag
+    if (end === -1) break
+    if (isTracker(attributes)) {
       count += 1
-      return ''
+      cleaned += html.slice(kept, match.index)
+      kept = end
     }
-    return fullTag
-  })
-  return { html: cleaned, trackersBlocked: count }
+    openTag.lastIndex = end
+  }
+  return { html: cleaned + html.slice(kept), trackersBlocked: count }
 }
 
 // Direction overrides and isolates can make the text beside them read backwards
@@ -324,14 +408,25 @@ function punycodeLabel(label: string): string {
 
 // An internationalised domain in its ASCII (xn--) form, so a look-alike cannot pass for the
 // real name. Only labels with a character outside ASCII change, and hidden characters stay in
-// the label (and so in its xn-- form) instead of being dropped. Longer than any real domain
-// (253) is left as it is.
+// the label (and so in its xn-- form) instead of being dropped. A real domain is at most 253
+// characters in its ASCII form, which can be up to 500 once decoded; what is longer than that
+// names no server and is cut, with every character that could mislead shown as a question mark.
 function asciiDomain(domain: string): string {
-  if (domain.length > 253) return domain
+  if (domain.length > 600) return domain.slice(0, 253).replace(/[^\x21-\x7e]/g, '?') + '?'
   return domain
     .split('.')
     .map((label) => (/[^\u0000-\u007f]/.test(label) ? punycodeLabel(label) : label))
     .join('.')
+}
+
+// The domain follows the last @: what stands before an earlier one is only the mailbox name
+function domainOf(email: string): string {
+  return email.slice(email.lastIndexOf('@') + 1)
+}
+
+// Letters that look alike in most fonts, folded together: PayPaI, Goog1e, Arnazon
+function foldAsciiLookalikes(text: string): string {
+  return text.toLowerCase().replace(/[i1|]/g, 'l').replace(/0/g, 'o').replace(/rn/g, 'm')
 }
 
 // A participant as it is stored: no character in the name or address can reorder or hide the
@@ -349,29 +444,67 @@ export function cleanEmailAddress(address: EmailAddress): EmailAddress {
   }
 }
 
+// Whether text is nothing but company words, one or several written as one: "customerservice"
+function isCompanyText(text: string): boolean {
+  if (text.length > 60) return false
+  const ends = [true]
+  for (let i = 1; i <= text.length; i++) {
+    ends[i] = ends.some((ok, from) => ok && COMPANY_WORDS.has(text.slice(from, i)))
+  }
+  return ends[text.length]
+}
+
+// Whether a sender name, folded to the letters it looks like, claims to be a brand
+function namesBrand(nameFolded: string, brand: string): boolean {
+  const folded = foldAsciiLookalikes(brand)
+  if (!ORDINARY_WORD_BRANDS.has(brand)) return nameFolded.includes(folded)
+  const words = nameFolded.split(/[^a-z]+/).filter(Boolean)
+  // "Chase" is also a first name: a full name with it and no company word is a person
+  if (brand === 'chase' && words.includes(brand)) {
+    const plain = nameFolded.normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+    const isCompanyWord = (word: string): boolean => COMPANY_WORDS.has(word.replace(/[^a-z]/g, ''))
+    if (/^[a-z]+,? (?:[a-z]\.? )?[a-z'\u2019-]+$/.test(plain) && !plain.split(' ').some(isCompanyWord)) return false
+  }
+  return words.some((word) => {
+    const at = word.indexOf(folded)
+    return at >= 0 && isCompanyText(word.slice(0, at)) && isCompanyText(word.slice(at + folded.length))
+  })
+}
+
+function isBrandAddress(email: string, domain: string, brand: string, brandDomains: string[]): boolean {
+  if (brandDomains.some((d) => domain === d || domain.endsWith('.' + d))) return true
+  const labels = domain.split('.')
+  const at = labels.lastIndexOf(brand)
+  if (at >= 0 && BRANDS_WITH_COUNTRY_SITES.has(brand) && COUNTRY_ENDINGS.has(labels.slice(at + 1).join('.'))) return true
+  return /^no-?reply@[^@]*$/.test(email) && Boolean(BRAND_MAIL_SERVICES[brand]?.includes(domain))
+}
+
 export function detectScamWarning(from: EmailAddress, subject: string): string | undefined {
   // The name is read as it looks: compatibility forms folded, invisible characters removed and
   // Cyrillic or Greek look-alikes read as the Latin letters they imitate
-  const nameLower = Array.from(stripHiddenCharacters((from.name || '').normalize('NFKC')), (c) => LATIN_LOOKALIKES[c] ?? c)
-    .join('')
-    .toLowerCase()
+  const visibleName = stripHiddenCharacters((from.name || '').normalize('NFKC').replace(/[\t\r\n]/g, ' ')).replace(/\s+/g, ' ')
+  const nameFolded = foldAsciiLookalikes(Array.from(visibleName, (c) => LATIN_LOOKALIKES[c] ?? c).join(''))
   const emailLower = (from.email || '').toLowerCase()
-  const domain = asciiDomain(emailLower.split('@')[1] || '')
+  if (!emailLower.includes('@')) return undefined
+  const domain = asciiDomain(domainOf(emailLower))
   if (!domain) return undefined
 
   // Check brand impersonation: display name claims major brand, domain doesn't match
   for (const [brand, allowedDomains] of Object.entries(TRUSTED_BRAND_DOMAINS)) {
-    if (nameLower.includes(brand)) {
-      const ok = allowedDomains.some((d) => domain === d || domain.endsWith('.' + d))
-      if (!ok) {
-        return `Sender name mentions "${brand}" but was sent from ${domain}. Verify before clicking links.`
-      }
+    if (namesBrand(nameFolded, brand) && !isBrandAddress(emailLower, domain, brand, allowedDomains)) {
+      return `Sender name mentions "${brand}" but was sent from ${domain}. Verify before clicking links.`
     }
   }
 
   // Punycode / IDN lookalike domain warning (a Unicode domain is in its xn-- form by now)
-  if (domain.includes('xn--') || /[^\u0000-\u007f]/.test(domain)) {
+  if (domain.includes('xn--')) {
     return `Sender uses an internationalized punycode domain (${domain}), which can mimic a trusted address.`
+  }
+  if (domain.endsWith('?')) {
+    return `Sender address has a domain that is too long to be real (${domain.slice(0, 60)}...).`
+  }
+  if (emailLower.indexOf('@') !== emailLower.lastIndexOf('@')) {
+    return `Sender address has more than one @. It was sent from ${domain}.`
   }
 
   // Urgent wire / account suspension phishing heuristic from free webmail

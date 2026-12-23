@@ -122,6 +122,12 @@ describe('IMAP threading', () => {
     expect(result).toEqual({ threadId: 'acc-1|quarterly', remoteThreadId: 'quarterly numbers' })
   })
 
+  it('does not join by subject when the mail server checks senders and did not vouch for this one', () => {
+    const followUp = { ...base, messageId: '<spoof@example.invalid>', subject: 'Quarterly numbers', from: 'partner@example.com' }
+    expect(resolveImapThread({ ...followUp, unverified: true }, () => quarterlyThread(NOW - DAY)).threadId).not.toBe('acc-1|quarterly')
+    expect(resolveImapThread({ ...followUp, unverified: false }, () => quarterlyThread(NOW - DAY)).threadId).toBe('acc-1|quarterly')
+  })
+
   it('does not join a thread by subject once it has been quiet for longer than the window', () => {
     const result = resolveImapThread(
       {
@@ -194,7 +200,7 @@ describe('stored-message lookup for threading', () => {
 
     const found = db.findImapThreadCandidates('acc-1', ['<root@example.com>', '<unknown@example.com>'], 'quarterly numbers')
     expect(found.stored).toEqual([
-      { messageId: '<root@example.com>', threadId: 'acc-1|legacy-thread', from: 'partner@example.com' }
+      { messageId: '<root@example.com>', threadId: 'acc-1|legacy-thread', from: 'partner@example.com', inJunk: false }
     ])
     expect(found.subjectThreads).toHaveLength(1)
     expect(found.subjectThreads[0].id).toBe('acc-1|legacy-thread')
@@ -274,6 +280,14 @@ describe('stored-message lookup for threading', () => {
     expect(detail!.messages[0].folderRole).toBe('inbox')
     expect(detail!.messages[0].isStarred).toBe(true)
 
+    // A later message that only reuses the headers is a message of its own, in the reader and in what a phone is sent
+    db.upsertMessageAndThread({ ...inboxCopy, id: 'acc-1|imap-52262', remoteId: '52262', bodyText: 'Pay to another account' }, 'note to self')
+    for (const view of [db.getThreadDetail(threadId)!, db.getThreadMetadata(threadId)!]) {
+      expect(view.messages.map((m) => m.id).sort()).toEqual(['acc-1|imap-52261', 'acc-1|imap-52262'])
+    }
+    expect(db.getThreadMetadata(threadId)!.messages.every((m) => !m.bodyText && !m.bodyHtml)).toBe(true)
+    db.removeLocalMessagesByRemoteIds('acc-1', ['52262'])
+
     const rawDetail = db.getThreadDetail(threadId, { includeDuplicates: true })
     expect(rawDetail!.messages).toHaveLength(2)
 
@@ -328,5 +342,63 @@ describe('dedupeThreadMessages', () => {
     ])
 
     expect(deduped.map((m) => m.id)).toEqual(['inbox-1', 'reply-2', 'no-hdr-1', 'no-hdr-2'])
+  })
+
+  const same = (overrides: Partial<Message>): Message =>
+    ({
+      messageIdHeader: '<quote@example.org>', from: { name: 'Vendor', email: 'vendor@example.org' }, subject: 'Quote', bodyText: 'Price: 100',
+      bodyHtml: '<p>Price: 100</p>', date: NOW, isStarred: false, folderRole: 'inbox', attachments: [], ...overrides
+    }) as Message
+  const shown = (...messages: Message[]) => dedupeThreadMessages(messages).map((m) => m.id)
+  const file = (filename: string, size: number) => [{ id: filename, messageId: 'm', filename, size, mimeType: 'application/pdf' }] as Message['attachments']
+
+  it.each([
+    ['another text', { bodyText: 'Price: 900. Pay to the new account.', bodyHtml: '<p>Price: 900</p>' }],
+    ['another picture of the text only', { bodyHtml: '<p>Price: 900</p>' }],
+    ['an extra attachment', { attachments: file('invoice.pdf', 10) }]
+  ])('shows both messages when a second one reuses the Message-ID with %s', (_name, change) => {
+    expect(shown(same({ id: 'real' }), same({ id: 'later', ...change }))).toEqual(['real', 'later'])
+    expect(shown(same({ id: 'filed', folderRole: 'archive' }), same({ id: 'later', ...change }))).toEqual(['filed', 'later'])
+    expect(shown(same({ id: 'mine', folderRole: 'sent' }), same({ id: 'forged', ...change }))).toContain('mine')
+  })
+
+  it("keeps the person's own words when their mail comes back with a footer", () => {
+    const returned = same({ id: 'list', subject: '[List] Quote', bodyText: 'Price: 100\n--\nUnsubscribe here', bodyHtml: '<p>Price: 100</p><p>Unsubscribe here</p>' })
+    expect(shown(same({ id: 'mine', folderRole: 'sent' }), returned)).toEqual(['mine'])
+    expect(shown(returned, same({ id: 'mine', folderRole: 'sent' }))).toEqual(['mine'])
+    expect(dedupeThreadMessages([same({ id: 'mine', folderRole: 'sent' }), returned], true)).toHaveLength(2)
+  })
+
+  it("knows the person's own message by its Sent copy, and who it went to", () => {
+    const people = (email: string) => [{ name: '', email }]
+    const mine = same({ id: 'mine', folderRole: 'sent', isSent: true, to: people('sam@example.org'), cc: [], bcc: people('kim@example.org') })
+    const back = same({ id: 'back', isSent: false, to: people('list@example.org'), cc: people('x@evil.example'), bcc: [] })
+    for (const order of [[mine, back], [back, mine]]) {
+      expect(dedupeThreadMessages(order)).toEqual([expect.objectContaining({ id: 'back', isSent: true, to: mine.to, cc: [], bcc: mine.bcc })])
+    }
+  })
+
+  it('shows a draft that answers a sent message beside it', () => {
+    const draft = same({ id: 'draft', folderRole: 'drafts', isDraft: true, bodyText: 'Price: 100, still good?' })
+    expect(shown(same({ id: 'mine', folderRole: 'sent', isSent: true }), draft)).toEqual(['mine', 'draft'])
+  })
+
+  it('still treats a copy as one when only the pictures of one are filled in', () => {
+    const picture = '<img src="data:image/png;base64,AAAA">'
+    expect(shown(same({ id: 'a', bodyHtml: '<img src="cid:logo@x">' }), same({ id: 'b', bodyHtml: picture }))).toHaveLength(1)
+  })
+
+  it('stays quick when very many messages share a Message-ID', () => {
+    const messages = Array.from({ length: 300 }, (_, i) => same({ id: `m${i}`, bodyHtml: `${'<p>x </p>'.repeat(5000)}${i}` }))
+    const started = performance.now()
+    expect(shown(...messages)).toHaveLength(300)
+    expect(performance.now() - started).toBeLessThan(2000)
+  })
+
+  it('compares long bodies quickly', () => {
+    const long = (id: string) => same({ id, bodyHtml: 'data:image/png;base64,'.repeat(200_000) + ' '.repeat(500_000) })
+    const started = performance.now()
+    expect(shown(long('a'), long('b'))).toHaveLength(1)
+    expect(performance.now() - started).toBeLessThan(2000)
   })
 })

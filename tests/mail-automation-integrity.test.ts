@@ -23,6 +23,7 @@ const imap = vi.hoisted(() => ({
   fetchQueries: [] as Record<string, unknown>[],
   downloads: [] as string[],
   structure: null as unknown,
+  headers: '',
   parts: new Map<string, Buffer>()
 }))
 vi.mock('imapflow', () => ({
@@ -41,6 +42,10 @@ vi.mock('imapflow', () => ({
     async fetchOne(_uid: string, query: Record<string, unknown>): Promise<unknown> {
       imap.fetchQueries.push(query)
       return { uid: 7, bodyStructure: imap.structure }
+    }
+    // The headers that tell which message this is
+    async *fetch(): AsyncGenerator<unknown> {
+      yield { uid: 7, headers: Buffer.from(imap.headers) }
     }
     async download(_uid: string, part: string): Promise<unknown> {
       imap.downloads.push(part)
@@ -395,11 +400,14 @@ describe('inline images of IMAP mail', () => {
     }
     childNodes.push({ part: String(count + 2), type: 'application/octet-stream', size: 30 * 1024 * 1024 })
     imap.structure = { type: 'multipart/related', childNodes }
+    imap.headers = 'Message-ID: <pictures@example.invalid>\r\nFrom: pictures@example.invalid\r\n\r\n'
     addMessage({
       id: msgId,
       accountId,
       threadId,
       remoteId: '7',
+      messageIdHeader: '<pictures@example.invalid>',
+      from: { name: 'Pictures', email: 'pictures@example.invalid' },
       bodyHtml: attachments.map((_, i) => `<img src="CID:X${i}@example.invalid">`).join(''),
       hasAttachments: true,
       attachments

@@ -129,6 +129,7 @@ describe('Step 4 sleep/wake lifecycle & folder pagination', () => {
     db.upsertAccount(acc)
     const baseTime = Date.now() - 1_000_000
 
+    db.runTransaction(() => {
     for (let i = 0; i < 525; i++) {
       const id = `trash-msg-${i}`
       const msg: Message = {
@@ -159,6 +160,7 @@ describe('Step 4 sleep/wake lifecycle & folder pagination', () => {
       }
       db.upsertMessageAndThread(msg, `t-${i}`)
     }
+    })
 
     const collected = new Set<string>()
     for (let offset = 0; ; offset += 500) {

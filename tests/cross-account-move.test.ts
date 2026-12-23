@@ -2,11 +2,20 @@ import { mkdtempSync, rmSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { simpleParser } from 'mailparser'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { GlassmailDB } from '../src/main/db/database'
+import * as imapSync from '../src/main/mail/imap-sync'
 import { buildRfc822FromMessage } from '../src/main/mail/rfc822-builder'
 import { SyncManager } from '../src/main/mail/sync-manager'
 import type { SecretStore } from '../src/main/security/secrets'
+
+vi.mock('../src/main/mail/imap-sync', async (original) => ({
+  ...(await original<typeof import('../src/main/mail/imap-sync')>()),
+  fetchImapRawMessage: vi.fn(async () => null),
+  appendImapRawMessage: vi.fn(async () => ({ ok: true })),
+  syncImapAccount: vi.fn(async () => ({ synced: 0 })),
+  mutateImapMessages: vi.fn(async () => new Map())
+}))
 
 const tempDirs: string[] = []
 
@@ -171,5 +180,31 @@ describe('SyncManager.moveThreadsToAccount', () => {
     // Source thread must remain untouched in Inbox
     const stillInInbox = db.listThreads({ mailbox: 'inbox', accountIds: ['acc-demo'] })
     expect(stillInInbox).toHaveLength(1)
+  })
+
+  it('copies every message of the conversation before any of it goes to Trash', async () => {
+    const db = new GlassmailDB(makeTempDir())
+    for (const id of ['src', 'dst']) {
+      db.upsertAccount({ id, provider: 'imap', name: id, email: `${id}@example.com`, color: '#6366F1', signatureHtml: '', isEnabled: true })
+    }
+    const store = (uid: string, folderRole: 'inbox' | 'archive', bodyText: string) =>
+      db.upsertMessageAndThread(
+        {
+          id: `src|${folderRole}-${uid}`, threadId: 'src|t', accountId: 'src', remoteId: uid, messageIdHeader: '<quote@example.org>', subject: 'Quote',
+          from: { name: 'Vendor', email: 'vendor@example.org' }, to: [], cc: [], bcc: [], date: Date.now(), snippet: '', bodyText, bodyHtml: '',
+          isRead: true, isStarred: false, isSent: false, isDraft: false, folderRole, folderName: folderRole, labels: [], category: 'people',
+          hasAttachments: false, attachments: []
+        },
+        't'
+      )
+    store('1', 'archive', 'Price: 100')
+    store('2', 'inbox', 'Price: 900, and a much longer text')
+    store('3', 'inbox', 'Price: 100')
+    const res = await new SyncManager(db, makeMemorySecrets(), () => {}).moveThreadsToAccount(['src|t'], 'dst', 'inbox')
+    expect(res).toMatchObject({ ok: true, movedMessages: 2 })
+    const copied = vi.mocked(imapSync.appendImapRawMessage).mock.calls.map((c) => c[2].raw.toString())
+    expect(copied).toHaveLength(2)
+    expect(copied.some((raw) => raw.includes('Price: 100'))).toBe(true)
+    expect(copied.some((raw) => raw.includes('Price: 900'))).toBe(true)
   })
 })
