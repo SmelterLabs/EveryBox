@@ -423,7 +423,7 @@ export interface CalendarEvent {
 export interface CalendarSyncError {
   accountId: string
   accountName: string
-  source: 'google' | 'caldav' | 'ics' | 'outlook-local'
+  source: 'google' | 'microsoft' | 'caldav' | 'ics' | 'outlook-local'
   error: string
 }
 
@@ -780,6 +780,8 @@ export interface AppSettings {
   googleOAuthClientId?: string
   googleOAuthClientSecret?: string
   hasGoogleOAuthClientSecret?: boolean
+  /** Another registration than EveryBox's own to sign in to Microsoft with, for organizations that ask for one */
+  microsoftOAuthClientId?: string
   demoDismissed?: boolean
   aiAutoDetectDone?: boolean
   updateChannel?: UpdateChannel

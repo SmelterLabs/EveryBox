@@ -6,6 +6,14 @@ export interface MainProcessConfirmPrompt {
   confirmLabel: string
 }
 
+const REMOTE_SOURCES = new Set<CalendarEvent['source']>(['google', 'microsoft', 'caldav'])
+
+// Outlook does this by itself, whoever asks for the deletion
+function outlookTellsGuests(event: CalendarEvent, account: Account): string {
+  const isOrganizer = event.organizer?.email.toLowerCase() === account.email.toLowerCase()
+  return event.source === 'microsoft' && isOrganizer && event.attendees.length > 0 ? ' Outlook tells the guests that it is cancelled.' : ''
+}
+
 function calendarProviderLabel(source: CalendarEvent['source']): string {
   if (source === 'google') return 'Google Calendar'
   if (source === 'caldav') return 'CalDAV'
@@ -25,7 +33,7 @@ export function buildRemoteCalendarDeletePrompt(opts: {
   const { event, account, caldavSeriesCount = 0 } = opts
   if (event.readOnly) return null
   if (!account || account.isDemo) return null
-  if (event.source !== 'google' && event.source !== 'caldav') return null
+  if (!REMOTE_SOURCES.has(event.source)) return null
 
   const title = (event.title || 'Untitled event').trim().slice(0, 80)
   const provider = calendarProviderLabel(event.source)
@@ -41,7 +49,7 @@ export function buildRemoteCalendarDeletePrompt(opts: {
 
   return {
     message: `Delete "${title}" from ${provider}?`,
-    detail: `This will delete the event from ${account.email} (${provider}) on the server too. This cannot be undone.`,
+    detail: `This will delete the event from ${account.email} (${provider}) on the server too.${outlookTellsGuests(event, account)} This cannot be undone.`,
     confirmLabel: 'Delete event'
   }
 }
@@ -61,7 +69,7 @@ export function buildRemoteCalendarBatchDeletePrompt(
     ({ event, account }) =>
       !event.readOnly &&
       Boolean(account && !account.isDemo) &&
-      (event.source === 'google' || event.source === 'caldav')
+      REMOTE_SOURCES.has(event.source)
   )
   if (remoteItems.length === 0) return null
   if (remoteItems.length === 1) {
@@ -85,7 +93,7 @@ export function buildRemoteCalendarBatchDeletePrompt(
 
   return {
     message: `Delete "${title}" from ${remoteItems.length} remote calendars?`,
-    detail: `This will delete the event from ${destinations.join(', ')} on the server too.${seriesNote} This cannot be undone.`,
+    detail: `This will delete the event from ${destinations.join(', ')} on the server too.${seriesNote}${remoteItems.map(({ event, account }) => outlookTellsGuests(event, account!)).find(Boolean) ?? ''} This cannot be undone.`,
     confirmLabel: `Delete from ${remoteItems.length} calendars`
   }
 }
@@ -117,7 +125,7 @@ export function buildCancelledInviteRemovePrompt(opts: {
   }
 
   if (!storedEvent || storedEvent.readOnly) return null
-  if (storedEvent.source !== 'google' && storedEvent.source !== 'caldav') return null
+  if (!REMOTE_SOURCES.has(storedEvent.source)) return null
 
   const provider = calendarProviderLabel(storedEvent.source)
   const isCalDavSeries =

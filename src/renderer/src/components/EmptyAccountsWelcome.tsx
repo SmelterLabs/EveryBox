@@ -17,7 +17,7 @@ import { detectPresetByEmail } from '../utils/mailPresets'
 import appIcon from '../assets/icon.png'
 import type { OutlookStoreInfo } from '../../../shared/types'
 
-type QuickProvider = 'gmail' | 'imap' | 'outlook'
+type QuickProvider = 'gmail' | 'microsoft' | 'imap' | 'outlook'
 
 export const EmptyAccountsWelcome: React.FC = () => {
   const openSettings = useAppStore((s) => s.openSettings)
@@ -31,6 +31,10 @@ export const EmptyAccountsWelcome: React.FC = () => {
   const [connectingGmail, setConnectingGmail] = useState(false)
   const [importingOAuth, setImportingOAuth] = useState(false)
   const [gmailError, setGmailError] = useState<string | null>(null)
+
+  // Microsoft quick-connect state
+  const [connectingMicrosoft, setConnectingMicrosoft] = useState(false)
+  const [microsoftError, setMicrosoftError] = useState<string | null>(null)
 
   // IMAP quick-connect state
   const [imapEmail, setImapEmail] = useState('')
@@ -112,6 +116,24 @@ export const EmptyAccountsWelcome: React.FC = () => {
       setGmailError(err instanceof Error ? err.message : 'Could not start Google sign-in.')
     } finally {
       setConnectingGmail(false)
+    }
+  }
+
+  const handleConnectMicrosoft = async () => {
+    setConnectingMicrosoft(true)
+    setMicrosoftError(null)
+    try {
+      const res = await window.glassmail.connectMicrosoft()
+      if (res.ok) {
+        await refreshAll()
+        showToast(`Connected ${res.email}`)
+      } else if (res.needsClientId) {
+        openSettings('accounts', 'microsoft')
+      } else {
+        setMicrosoftError(res.error || 'Microsoft sign-in failed.')
+      }
+    } finally {
+      setConnectingMicrosoft(false)
     }
   }
 
@@ -275,7 +297,7 @@ export const EmptyAccountsWelcome: React.FC = () => {
 
         {/* Step 1: Provider Selection */}
         {!selectedProvider ? (
-          <div className="mt-6 grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+          <div className="mt-6 grid grid-cols-1 gap-2.5 sm:grid-cols-2">
             <button
               type="button"
               onClick={() => {
@@ -292,6 +314,26 @@ export const EmptyAccountsWelcome: React.FC = () => {
               <Mail size={18} />
               <span className="text-[12px] font-semibold">Connect Gmail</span>
               <span className="text-[11px] opacity-80">Google OAuth</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setMicrosoftError(null)
+                setSelectedProvider('microsoft')
+              }}
+              className="flex flex-col items-center gap-1.5 rounded-xl border px-4 py-3.5 text-center transition hover:bg-[var(--bg-hover)]"
+              style={{
+                background: 'var(--bg-main)',
+                borderColor: 'var(--border-strong)',
+                color: 'var(--text-primary)'
+              }}
+            >
+              <Mail size={18} style={{ color: 'var(--accent)' }} />
+              <span className="text-[12px] font-semibold">Connect Microsoft</span>
+              <span className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                Outlook.com, Microsoft 365
+              </span>
             </button>
 
             <button
@@ -406,6 +448,43 @@ export const EmptyAccountsWelcome: React.FC = () => {
                     {importingOAuth ? 'Importing…' : 'Import OAuth JSON'}
                   </button>
                 </div>
+              </div>
+            )}
+
+            {selectedProvider === 'microsoft' && (
+              <div className="space-y-3">
+                <div>
+                  <h2 className="text-[15.5px] font-semibold" style={{ color: 'var(--text-primary)' }}>
+                    Connect Outlook.com or Microsoft 365
+                  </h2>
+                  <p className="mt-0.5 text-[12px]" style={{ color: 'var(--text-secondary)' }}>
+                    Sign in on Microsoft&apos;s own page to sync mail and calendar. Works with personal, work and school
+                    accounts.
+                  </p>
+                </div>
+                {microsoftError && (
+                  <div
+                    role="alert"
+                    className="rounded-lg border px-3 py-2 text-[12px]"
+                    style={{
+                      background: 'var(--danger-soft, color-mix(in srgb, var(--danger) 12%, transparent))',
+                      borderColor: 'var(--danger-border, color-mix(in srgb, var(--danger) 35%, transparent))',
+                      color: 'var(--danger)'
+                    }}
+                  >
+                    {microsoftError}
+                  </div>
+                )}
+                <button
+                  type="button"
+                  disabled={connectingMicrosoft}
+                  onClick={() => void handleConnectMicrosoft()}
+                  className="inline-flex w-full items-center justify-center gap-2 rounded-xl px-4 py-2 text-[13.5px] font-semibold text-white transition hover:opacity-90 disabled:opacity-60"
+                  style={{ background: 'var(--accent-btn)' }}
+                >
+                  {connectingMicrosoft ? <Loader2 size={14} className="animate-spin" /> : <Mail size={14} />}
+                  {connectingMicrosoft ? 'Waiting for Microsoft sign-in…' : 'Sign in with Microsoft'}
+                </button>
               </div>
             )}
 

@@ -192,7 +192,7 @@ export const Sidebar: React.FC<{ width?: number }> = ({ width = 244 }) => {
   }
 
   const handleReconnectAccount = async (acc: Account) => {
-    if (acc.provider !== 'gmail') {
+    if (acc.provider !== 'gmail' && acc.provider !== 'microsoft') {
       const section = acc.provider === 'imap' ? 'imap' : acc.provider === 'outlook-local' ? 'outlook' : undefined
       openSettings('accounts', section)
       showToast(`Update credentials for ${acc.name} in Settings`)
@@ -200,14 +200,18 @@ export const Sidebar: React.FC<{ width?: number }> = ({ width = 244 }) => {
     }
     setBusySyncAccountIds((prev) => ({ ...prev, [acc.id]: 'reconnect' }))
     try {
-      const res = await window.glassmail.connectGmail()
-      if (res.ok) {
+      const isMicrosoft = acc.provider === 'microsoft'
+      const res = isMicrosoft ? await window.glassmail.connectMicrosoft(acc.email) : await window.glassmail.connectGmail()
+      if (res.ok && isMicrosoft && res.accountId !== acc.id) {
+        await refreshAll()
+        showToast(`That signed in ${res.email}. ${acc.name} still needs its own sign-in.`)
+      } else if (res.ok) {
         await refreshAll()
         showToast(`Reconnected ${acc.name}`)
       } else {
         showToast(res.error || `Could not reconnect ${acc.name}`)
         if (res.error && /oauth|client|settings/i.test(res.error)) {
-          openSettings('accounts', 'gmail')
+          openSettings('accounts', isMicrosoft ? 'microsoft' : 'gmail')
         }
       }
     } catch (err) {

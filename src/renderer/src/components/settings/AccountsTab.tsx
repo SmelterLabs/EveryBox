@@ -16,7 +16,7 @@ interface AccountsTabProps {
   draft: AppSettings
   setDraft: React.Dispatch<React.SetStateAction<AppSettings | null>>
   accounts: Account[]
-  initialSection?: 'gmail' | 'imap' | 'outlook' | null
+  initialSection?: 'gmail' | 'microsoft' | 'imap' | 'outlook' | null
   settingsOpen: boolean
   updateAndSave: UpdateAndSaveFn
   refreshAll: () => Promise<void>
@@ -54,7 +54,13 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({
   })
   const [gmailSetupHint, setGmailSetupHint] = useState<string | null>(null)
 
+  // Microsoft sign-in
+  const [connectingMicrosoft, setConnectingMicrosoft] = useState(false)
+  const [microsoftError, setMicrosoftError] = useState<string | null>(null)
+  const [showMicrosoftClientId, setShowMicrosoftClientId] = useState(Boolean(draft.microsoftOAuthClientId))
+
   const gmailSectionRef = useRef<HTMLDivElement>(null)
+  const microsoftSectionRef = useRef<HTMLDivElement>(null)
   const outlookSectionRef = useRef<HTMLDivElement>(null)
   const imapSectionRef = useRef<HTMLDivElement>(null)
 
@@ -99,6 +105,8 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({
     requestAnimationFrame(() => {
       if (initialSection === 'gmail') {
         gmailSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+      } else if (initialSection === 'microsoft') {
+        microsoftSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
       } else if (initialSection === 'imap') {
         imapSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
       } else if (initialSection === 'outlook') {
@@ -239,6 +247,25 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({
       }
     } finally {
       setConnectingGmail(false)
+    }
+  }
+
+  const handleConnectMicrosoft = async () => {
+    setMicrosoftError(null)
+    setConnectingMicrosoft(true)
+    try {
+      if (!(await updateAndSave(draft))) return
+      const res = await window.glassmail.connectMicrosoft()
+      if (res.ok) {
+        showToast(`Connected ${res.email} (mail, calendar and contacts)`)
+        await refreshAll()
+        if (res.email) setPendingContactPrompt({ accountId: res.accountId, email: res.email })
+      } else {
+        setMicrosoftError(res.error || 'Microsoft sign-in failed.')
+        if (res.needsClientId) setShowMicrosoftClientId(true)
+      }
+    } finally {
+      setConnectingMicrosoft(false)
     }
   }
 
@@ -916,6 +943,70 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({
         </div>
       </div>
 
+      {/* Connect Outlook.com or Microsoft 365 by signing in */}
+      <div
+        ref={microsoftSectionRef}
+        className="space-y-3 rounded-xl border p-5"
+        style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
+      >
+        <div>
+          <h4 className="text-[14px] font-semibold">Connect Outlook.com or Microsoft 365</h4>
+          <p className="mt-0.5 text-[12px]" style={{ color: 'var(--text-muted)' }}>
+            Two-way sync for mail, folders and your calendar, for personal (Outlook, Hotmail, Live) and work or school
+            accounts. You sign in on Microsoft&apos;s own page; EveryBox never sees your password. Some organizations ask
+            their IT department to approve an app first.
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-2.5">
+          <button
+            type="button"
+            onClick={() => void handleConnectMicrosoft()}
+            disabled={connectingMicrosoft}
+            className="inline-flex items-center gap-2 rounded-lg px-4 py-2 text-[12.5px] font-semibold text-white transition hover:opacity-90 disabled:opacity-50"
+            style={{ background: 'var(--accent-btn)' }}
+          >
+            <Plus size={14} /> {connectingMicrosoft ? 'Waiting for Microsoft sign-in…' : 'Sign in with Microsoft'}
+          </button>
+          <button
+            type="button"
+            aria-expanded={showMicrosoftClientId}
+            onClick={() => setShowMicrosoftClientId((v) => !v)}
+            className="text-[11.5px] hover:underline"
+            style={{ color: 'var(--text-muted)' }}
+          >
+            {showMicrosoftClientId ? 'Hide app registration' : 'Use your own app registration'}
+          </button>
+        </div>
+        {microsoftError && (
+          <div
+            role="alert"
+            className="rounded-lg border px-3 py-2 text-[12px]"
+            style={{ borderColor: 'var(--danger)', color: 'var(--danger)' }}
+          >
+            {microsoftError}
+          </div>
+        )}
+        {showMicrosoftClientId && (
+          <label className="flex max-w-md flex-col gap-1">
+            <span className="text-[11px] font-medium" style={{ color: 'var(--text-secondary)' }}>
+              Microsoft Application (client) ID
+            </span>
+            <input
+              placeholder="00000000-0000-0000-0000-000000000000"
+              value={draft.microsoftOAuthClientId || ''}
+              onChange={(e) => setDraft({ ...draft, microsoftOAuthClientId: e.target.value })}
+              onBlur={() => void updateAndSave(draft)}
+              className="rounded-lg border bg-transparent px-3 py-2 text-[12.5px] outline-none placeholder:text-[var(--text-muted)]"
+              style={{ borderColor: 'var(--border-strong)' }}
+            />
+            <span className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+              From an app registered in Microsoft Entra for personal and work accounts, with the desktop redirect address
+              http://localhost. No client secret is needed.
+            </span>
+          </label>
+        )}
+      </div>
+
       {/* Connect Microsoft 365 / Exchange via Classic Outlook Desktop */}
       <div
         ref={outlookSectionRef}
@@ -924,10 +1015,10 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({
       >
         <div className="flex items-center justify-between gap-3">
           <div>
-            <h4 className="text-[13.5px] font-semibold">Connect Microsoft 365 / Exchange (via Classic Outlook)</h4>
+            <h4 className="text-[13.5px] font-semibold">Connect Classic Outlook on this PC</h4>
             <p className="text-[12px]" style={{ color: 'var(--text-muted)' }}>
-              Sync corporate Exchange or Microsoft 365 accounts signed into Classic Outlook Desktop — full Mail,
-              Calendar, and AI with zero IT approval.
+              For Exchange and Microsoft 365 accounts already open in Classic Outlook, when your organization does not
+              allow signing in to other apps.
             </p>
           </div>
           {outlookStores && (

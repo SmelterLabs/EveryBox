@@ -140,6 +140,11 @@ const api = {
     ipcRenderer.invoke('accounts:reorder', accountIds),
   connectGmail: (): Promise<{ ok: boolean; accountId?: string; email?: string; error?: string }> =>
     ipcRenderer.invoke('accounts:connect-gmail'),
+  /** Opens the Microsoft sign-in page; `loginHint` is the address of an account that has to sign in again. */
+  connectMicrosoft: (
+    loginHint?: string
+  ): Promise<{ ok: boolean; accountId?: string; email?: string; needsClientId?: boolean; error?: string }> =>
+    ipcRenderer.invoke('accounts:connect-microsoft', loginHint),
   addImapAccount: (input: Record<string, unknown>): Promise<{ ok: boolean; accountId?: string; error?: string }> =>
     ipcRenderer.invoke('accounts:add-imap', input),
   listOutlookStores: (): Promise<{ available: boolean; stores: OutlookStoreInfo[]; error?: string }> =>

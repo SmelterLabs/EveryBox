@@ -140,6 +140,9 @@ export function messagesActedOn<T extends { folderRole: Folder['role']; folderNa
   return inShown.length > 0 ? inShown : messages
 }
 
+/** Whether a conversation's Sent copies stay in Sent when the rest of it is filed (`sentStays` above). */
+export const sentCopiesStay = (provider: string): boolean => provider === 'imap' || provider === 'microsoft'
+
 // A message that only shares a subject with a thread joins it only if that thread was active this recently
 export const SUBJECT_JOIN_WINDOW_MS = 30 * 24 * 60 * 60 * 1000
 

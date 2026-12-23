@@ -797,7 +797,7 @@ export function isClassicOutlookEvent(
   ev: Pick<RichCalendarEvent, 'calendarId' | 'source' | 'accountId'>,
   accounts?: Pick<Account, 'id' | 'provider'>[]
 ): boolean {
-  if (ev.calendarId.startsWith('outlook:') || ev.source === 'microsoft') return true
+  if (ev.calendarId.startsWith('outlook:')) return true
   if (accounts && accounts.some((a) => a.id === ev.accountId && a.provider === 'outlook-local')) {
     return true
   }

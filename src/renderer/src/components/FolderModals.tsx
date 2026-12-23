@@ -537,9 +537,10 @@ export const DeleteFolderModal: React.FC<{
 
               {isOutlook && (
                 <p className="text-[12.5px] leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
-                  This folder
+                  {provider === 'microsoft' ? 'The emails in this folder' : 'This folder'}
                   {childCount > 0 ? ` and its ${childCount} subfolder${childCount === 1 ? '' : 's'}` : ''} will be
                   moved to <strong>Deleted Items</strong> so you can recover them if needed.
+                  {provider === 'microsoft' && ' The folder itself is deleted.'}
                 </p>
               )}
 

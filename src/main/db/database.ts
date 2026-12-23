@@ -53,7 +53,7 @@ import type {
 import { cleanSnippet, repairMojibake } from '../../shared/html-entities'
 import { walkHtml } from '../../shared/html-text'
 import { summaryText } from '../../shared/thread-summary'
-import { dedupeThreadMessages, messagesActedOn, type ThreadLookup } from '../mail/threading'
+import { dedupeThreadMessages, messagesActedOn, sentCopiesStay, type ThreadLookup } from '../mail/threading'
 import { ANTHROPIC_DEFAULT_MODEL, currentAnthropicModel } from '../../../packages/shared/src/anthropic'
 import { cleanEmailAddress } from '../../../packages/shared/src/classifier'
 import { isRemovedFromMeeting, selfAnswerOnEvent } from '../../../packages/shared/src/invite-actions'
@@ -166,6 +166,17 @@ interface UnsubscribeRow {
   senderVerified?: boolean
   unsubscribeUrl?: string
   unsubscribeMailto?: string
+}
+
+/** Where a stored message is and how it is marked, without its text. */
+export interface StoredMail {
+  remoteId: string
+  folderRole: Folder['role']
+  folderName: string
+  isRead: boolean
+  isStarred: boolean
+  isDraft: boolean
+  date: number
 }
 
 interface RecentThreadMutation {
@@ -1860,7 +1871,7 @@ export class GlassmailDB {
       ]) {
         this.db.prepare(`DELETE FROM ${table} WHERE account_id = ?`).run(id)
       }
-      for (const kind of ['imap_folder_state', 'imap_auth_servers', 'outlook_auth_servers', 'outlook_first_read']) {
+      for (const kind of ['imap_folder_state', 'imap_auth_servers', 'outlook_auth_servers', 'outlook_first_read', 'microsoft_delta']) {
         this.db
           .prepare("DELETE FROM kv_settings WHERE key = ?1 OR substr(key, 1, length(?1) + 1) = ?1 || ':'")
           .run(`${kind}:${id}`)
@@ -4038,6 +4049,30 @@ export class GlassmailDB {
   }
 
   // ---- Thread mutations ----
+  /** Where every stored message of an account is and how it is marked, for comparing with the server. */
+  listStoredMail(accountId: string): StoredMail[] {
+    const rows = this.db
+      .prepare('SELECT remote_id, folder_role, folder_name, is_read, is_starred, is_draft, date FROM messages WHERE account_id = ?')
+      .all(accountId) as {
+      remote_id: string
+      folder_role: Folder['role']
+      folder_name: string
+      is_read: number
+      is_starred: number
+      is_draft: number
+      date: number
+    }[]
+    return rows.map((r) => ({
+      remoteId: r.remote_id,
+      folderRole: r.folder_role,
+      folderName: r.folder_name,
+      isRead: r.is_read === 1,
+      isStarred: r.is_starred === 1,
+      isDraft: r.is_draft === 1,
+      date: r.date
+    }))
+  }
+
   getKnownRemoteIds(accountId: string): Set<string> {
     const rows = this.db
       .prepare('SELECT remote_id FROM messages WHERE account_id = ?')
@@ -4360,7 +4395,7 @@ export class GlassmailDB {
       ).map((m) => ({ id: m.id, folderRole: m.folder_role, folderName: m.folder_name ?? undefined }))
       const from = { folderRole: thread.folder_role, folderName: thread.folder_name ?? undefined }
       return (
-        thread.provider === 'gmail' ? messages : messagesActedOn(messages, from, 'move', targetRole, thread.provider === 'imap')
+        thread.provider === 'gmail' ? messages : messagesActedOn(messages, from, 'move', targetRole, sentCopiesStay(thread.provider))
       ).map((m) => m.id)
     })
   }

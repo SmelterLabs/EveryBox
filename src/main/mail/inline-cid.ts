@@ -9,6 +9,8 @@ import { MAX_INLINED_HTML_CHARS, normalizeContentId, replaceCidImagesInHtml } fr
 import { getAuthorizedGoogleClient } from './gmail-oauth'
 import { fetchGmailAttachment } from './gmail-sync'
 import { fetchImapInlineImages } from './imap-sync'
+import { createGraphClient } from './microsoft-graph'
+import { fetchMicrosoftAttachment } from './microsoft-sync'
 import { saveOutlookComAttachment } from './outlook-com-sync'
 
 export { MAX_INLINED_HTML_CHARS, normalizeContentId, replaceCidImagesInHtml }
@@ -102,6 +104,8 @@ async function fetchInlineImages(
     if (account.provider === 'gmail' && msg.remoteId && att.remoteAttachmentId) {
       const auth = await getGmailAuth()
       if (auth) buf = await fetchGmailAttachment(auth, msg.remoteId, att.remoteAttachmentId)
+    } else if (account.provider === 'microsoft' && msg.remoteId && att.remoteAttachmentId) {
+      buf = await fetchMicrosoftAttachment(createGraphClient(account.id, secrets), msg.remoteId, att.remoteAttachmentId)
     } else if (account.provider === 'outlook-local' && msg.remoteId && att.filename) {
       const tempPath = join(tmpdir(), `everybox-cid-${randomUUID()}.bin`)
       try {

@@ -9,7 +9,11 @@ const ANSWERS: ReadonlySet<string> = new Set(['ACCEPTED', 'TENTATIVE', 'DECLINED
 export function accountSupportsRsvp(account: Pick<Account, 'provider' | 'isDemo'> | null | undefined): boolean {
   if (!account) return false
   return Boolean(
-    account.isDemo || account.provider === 'gmail' || account.provider === 'imap' || account.provider === 'outlook-local'
+    account.isDemo ||
+      account.provider === 'gmail' ||
+      account.provider === 'imap' ||
+      account.provider === 'microsoft' ||
+      account.provider === 'outlook-local'
   )
 }
 
@@ -132,6 +136,7 @@ export function getInviteCardActions(opts: {
     provider === 'outlook-local' ||
     Boolean(account?.isDemo) ||
     linkedEvent.source === 'google' ||
+    linkedEvent.source === 'microsoft' ||
     linkedEvent.source === 'caldav' ||
     (linkedEvent.source === 'local' && !linkedEvent.readOnly && provider === 'imap')
   const canRsvp =

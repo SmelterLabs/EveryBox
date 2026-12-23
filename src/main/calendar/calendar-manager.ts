@@ -44,6 +44,15 @@ import {
   syncImapAccountCalendars,
   updateCalDavEvent
 } from './caldav-sync'
+import { createGraphClient } from '../mail/microsoft-graph'
+import {
+  createMicrosoftEvent,
+  deleteMicrosoftEvent,
+  findMicrosoftEventForMessage,
+  respondMicrosoftEvent,
+  syncMicrosoftCalendar,
+  updateMicrosoftEvent
+} from './microsoft-calendar'
 import { extractMeetingUrl, normalizeEventDescription } from './calendar-utils'
 import { inviteDiffersFromEvent, isFromOrganizer } from './invite-match'
 import { importOutlookCalendar, listOutlookCalendars } from './outlook-import'
@@ -130,6 +139,9 @@ export class CalendarManager {
               const res = await syncGoogleCalendar(account, auth, this.db)
               total += res.synced
               this.db.updateAccountCalendarSyncState(account.id, null)
+            } else if (account.provider === 'microsoft') {
+              total += (await syncMicrosoftCalendar(account, createGraphClient(account.id, this.secrets), this.db)).synced
+              this.db.updateAccountCalendarSyncState(account.id, null)
             } else if (account.provider === 'outlook-local') {
               if (account.caldavUrl) {
                 const res = await importOutlookCalendar(account.caldavUrl, account, this.db)
@@ -161,8 +173,8 @@ export class CalendarManager {
             const source: CalendarSyncError['source'] =
               account.provider === 'gmail'
                 ? 'google'
-                : account.provider === 'outlook-local'
-                  ? 'outlook-local'
+                : account.provider === 'outlook-local' || account.provider === 'microsoft'
+                  ? account.provider
                   : account.icsFeedUrl && !account.caldavUrl
                     ? 'ics'
                     : 'caldav'
@@ -190,7 +202,7 @@ export class CalendarManager {
   }
 
   /**
-   * Fetches Google Calendar events for a navigated date range beyond the default -30d..+90d
+   * Fetches Google and Microsoft calendar events for a navigated date range beyond the default -30d..+90d
    * window, merging results into the local cache without wiping events outside that range.
    */
   async syncRange(startAt: number, endAt: number, accountIds?: string[]): Promise<CalendarSyncResult> {
@@ -207,9 +219,13 @@ export class CalendarManager {
 
     await Promise.all(
       accounts.map(async (account) => {
-        if (account.provider !== 'gmail') return
+        if (account.provider !== 'gmail' && account.provider !== 'microsoft') return
         const accountLabel = account.name || account.email
         try {
+          if (account.provider === 'microsoft') {
+            total += (await syncMicrosoftCalendar(account, createGraphClient(account.id, this.secrets), this.db, { startAt, endAt })).synced
+            return
+          }
           const clientSecret = getGoogleOAuthClientSecret(settings, this.secrets)
           if (!settings.googleOAuthClientId || !clientSecret) return
           const auth = getAuthorizedGoogleClient(
@@ -229,7 +245,7 @@ export class CalendarManager {
           errors.push({
             accountId: account.id,
             accountName: accountLabel,
-            source: 'google',
+            source: account.provider === 'microsoft' ? 'microsoft' : 'google',
             error: err instanceof Error ? err.message : String(err)
           })
         }
@@ -331,6 +347,8 @@ export class CalendarManager {
         )
         if (!auth) throw new Error('Gmail calendar auth missing.')
         return await createGoogleCalendarEvent(account, auth, payload, this.db)
+      } else if (account.provider === 'microsoft') {
+        return await createMicrosoftEvent(account, createGraphClient(account.id, this.secrets), payload, this.db)
       } else {
         return await createCalDavEvent(account, this.secrets, payload, this.db)
       }
@@ -438,6 +456,10 @@ export class CalendarManager {
         )
         if (!auth) return { ok: false, eventId: ev.id, error: 'Gmail calendar auth missing.' }
         return await respondGoogleCalendarEvent(account, auth, ev, response, this.db)
+      }
+
+      if (ev.source === 'microsoft') {
+        return await respondMicrosoftEvent(account, createGraphClient(account.id, this.secrets), ev, response, this.db)
       }
 
       if (ev.source === 'caldav') {
@@ -632,6 +654,16 @@ export class CalendarManager {
         if (res.ok) {
           this.db.updateMessageInviteStatus(message.id, inviteStatus, remoteEv.id)
         }
+        return res
+      }
+
+      if (account.provider === 'microsoft') {
+        // Outlook itself made this event from this very message, so there is nothing to compare
+        const graph = createGraphClient(account.id, this.secrets)
+        const event = await findMicrosoftEventForMessage(account, graph, message.remoteId, this.db)
+        if (!event) return { ok: false, error: 'This meeting is not on your Outlook calendar.' }
+        const res = await respondMicrosoftEvent(account, graph, event, response, this.db)
+        this.db.updateMessageInviteStatus(message.id, inviteStatus, res.eventId)
         return res
       }
 
@@ -1013,7 +1045,6 @@ export class CalendarManager {
     const isLocalOnly =
       account.isDemo ||
       ev.source === 'local' ||
-      ev.source === 'microsoft' ||
       account.provider === 'outlook-local' ||
       (account.provider === 'imap' && !account.caldavUrl)
 
@@ -1076,6 +1107,9 @@ export class CalendarManager {
         if (!auth) throw new Error('Gmail calendar auth missing.')
         return await updateGoogleCalendarEvent(account, auth, ev, normalizedPayload, this.db)
       }
+      if (ev.source === 'microsoft') {
+        return await updateMicrosoftEvent(account, createGraphClient(account.id, this.secrets), ev, normalizedPayload, this.db)
+      }
       if (ev.source === 'caldav') {
         return await updateCalDavEvent(account, this.secrets, ev, normalizedPayload, this.db)
       }
@@ -1105,6 +1139,12 @@ export class CalendarManager {
         }
         try {
           await deleteGoogleCalendarEvent(auth, ev.calendarId, ev.remoteId)
+        } catch (err) {
+          return { ok: false, error: err instanceof Error ? err.message : String(err) }
+        }
+      } else if (ev.source === 'microsoft') {
+        try {
+          await deleteMicrosoftEvent(createGraphClient(account.id, this.secrets), ev)
         } catch (err) {
           return { ok: false, error: err instanceof Error ? err.message : String(err) }
         }
