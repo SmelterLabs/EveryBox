@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-24
+
 ### Added
 - **Sign in with Microsoft:** Outlook.com, Hotmail, Live and Microsoft 365 accounts connect directly, without Classic Outlook: two-way mail, folders, drafts and calendar, plus address suggestions from your contacts. Classic Outlook accounts keep working as before.
 - **EveryBox for Linux:** A `.deb` package for Zorin OS, Ubuntu, Linux Mint and other Debian-based desktops. Passwords and sign-ins are kept in the desktop keyring. Classic Outlook is a Windows program, so its options are not shown on Linux.

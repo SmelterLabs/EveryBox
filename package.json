@@ -1,7 +1,7 @@
 {
   "name": "everybox",
-  "version": "0.4.0",
-  "description": "EveryBox for Windows — every inbox and calendar in one calm place, with private local AI",
+  "version": "0.5.0",
+  "description": "EveryBox — every inbox and calendar in one calm place, with private local AI",
   "homepage": "https://github.com/SmelterLabs/EveryBox",
   "main": "./out/main/index.js",
   "workspaces": [
