@@ -152,7 +152,7 @@ Engineered to feel instantaneous even on large, multi-year mailboxes: ~1-second 
 All synced mail, calendar events, Habit Learning profiles, and search indexes stay on your machine (`%APPDATA%\everybox\`), with credentials encrypted via Windows **DPAPI** (`Electron safeStorage`) and Android Keystore / SQLCipher on mobile. Ships with Shadow-DOM sanitized HTML email rendering, tracking-pixel stripping, default remote-image blocking with a revocable **Trusted Image Senders** list, `Opens <host>` link tooltips with `userinfo@host` anti-phishing blocking, scam and lookalike sender warnings, Mark-of-the-Web protected attachment opening, and native confirmation gates before destructive actions or switching to cloud/CLI AI.
 
 ### 10. High-Velocity Daily Triage & Everyday Craft
-Turn a 45-minute morning inbox slog into 5 calm minutes: **Today Brief**, full-window keyboard **Triage** (`E` Archive · `H` Snooze · `R` Reply · `J` Next), People vs. Updates split, **1-click 2FA code copy pills** with auto-clean, conditional **"Only If No Reply"** follow-up reminders, **Snooze**, **Undo Send**, **Send Later**, reusable **Snippets** (`Alt+Ctrl+S`), a Gmail-style **minimize-to-bottom Composer dock** with SQLite autosave and synced-draft editing/sending across desktop and mobile, pop-out thread windows, multi-select (`Ctrl/Cmd+Click`, `Shift+Click`, `Shift+Arrow`), per-message folder tags in multi-folder conversations, draggable pane splitters, 1-click Subscriptions Unsubscribe, customizable shortcuts, and a built-in **Stable / Main in-app updater**.
+Turn a 45-minute morning inbox slog into 5 calm minutes: **Today Brief**, full-window keyboard **Triage** (`E` Archive · `H` Snooze · `R` Reply · `J` Next), People vs. Updates split, **1-click 2FA code copy pills** with auto-clean, conditional **"Only If No Reply"** follow-up reminders, **Snooze**, **Undo Send**, **Send Later**, reusable **Snippets** (`Ctrl+Shift+S`), a Gmail-style **minimize-to-bottom Composer dock** with SQLite autosave and synced-draft editing/sending across desktop and mobile, pop-out thread windows, multi-select (`Ctrl/Cmd+Click`, `Shift+Click`, `Shift+Arrow`), per-message folder tags in multi-folder conversations, draggable pane splitters, 1-click Subscriptions Unsubscribe, customizable shortcuts, and a built-in **Stable / Main in-app updater**.
 
 ---
 
@@ -163,7 +163,7 @@ Turn a 45-minute morning inbox slog into 5 calm minutes: **Today Brief**, full-w
 | **AI Agent & MCP Power User** | Connect Claude Desktop, Cursor, or custom local agents to EveryBox's **read-only MCP prompt-injection firewall** (`npm run mcp`). Ask *"What am I waiting on from vendors this week?"* or *"Prep me for tomorrow's meetings"* across every account — with randomized untrusted-content boundaries, hidden folders/senders, zero write/send surface, and zero raw OAuth tokens exposed. |
 | **Multi-Entity Founder / Fractional Exec** | Create Workspaces (`Ctrl+1` Personal, `Ctrl+2` Company A, `Ctrl+3` Client B). Toggle one account or any subset and watch both your inbox and combined calendar filter instantly. Match **Voice Personas** to each role so replies always strike the right tone. |
 | **Classic Outlook Escape Hatch** | Switch the UI shell to **Classic Outlook**, bridge live Classic Outlook Desktop stores or import local *"Calendar (This computer only)"* folders in 1 click via Windows COM/MAPI, and keep IMAP accounts fast and offline-ready. |
-| **5-Minute Morning Triage** | Let the **Fast Sorter** tag priority threads and pre-draft replies that need a human response. Scan **Today Brief**, copy 2FA codes in one click, hit `T` for keyboard triage, and add implicit meeting dates to your calendar with a single click. |
+| **5-Minute Morning Triage** | Let the **Fast Sorter** tag priority threads and pre-draft replies that need a human response. Scan **Today Brief**, copy 2FA codes in one click, click **Start triage** for keyboard triage, and add implicit meeting dates to your calendar with a single click. |
 | **Local-AI & Privacy Purist** | Point EveryBox at local Ollama / LM Studio or connect your existing **Claude / Codex / Antigravity CLI** subscription for \$0 extra API cost. Remote images and trackers stay blocked by default, deceptive `userinfo@host` links are blocked, and expired 2FA codes auto-clean. |
 | **Desk-to-Pocket Android Workflow** | Pair your Android phone or tablet by scanning one QR code in **Settings › Phone Sync**. Triage on the train, RSVP to meetings with live cross-account conflict warnings, search your entire desktop archive, or ask your desktop's private AI from your phone. |
 
@@ -206,10 +206,10 @@ Or double-click `launch-everybox.bat` after building to launch the production El
 | :--- | :--- |
 | `Ctrl+K` | Open Command Palette |
 | `Ctrl+1..9` | Switch saved Workspaces (coupled Mail + Calendar focus) |
-| `T` | Start full-window Triage (`E` Archive · `H` Snooze · `R` Reply · `J` Next · `Esc` Exit) |
+| `E` · `H` · `R` · `J` · `Esc` | In full-window Triage (open it with **Start triage** in Today Brief or from the Command Palette): Archive · Snooze · Reply · Next · Exit |
 | `J` / `K` | Navigate threads up / down |
 | `Ctrl+Click` / `Shift+Click` | Multi-select or range-select threads (plus `Shift+Arrow`) |
-| `Alt+Ctrl+S` | Insert Snippet while composing |
+| `Ctrl+Shift+S` | Insert Snippet while composing |
 | `Shift+Delete` | Permanently delete selected thread(s); in Gmail accounts, move them to Trash |
 
 *(Every shortcut is customizable in **Settings › Shortcuts** to match your Gmail or Outlook muscle memory.)*

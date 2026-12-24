@@ -43,7 +43,7 @@ After some updates, EveryBox reorganizes the mail stored on your computer the fi
 - **Search filters:** under the search box, chips narrow the results by **Folder**, **Date**, **Has attachment**, **From** and account, alone or together with words you type. When the phone is paired, the search also covers all the mail on your computer, and a line under the result count says so (or says the computer could not be reached).
 - **Meetings found in your email:** when EveryBox on your computer spots a meeting in an email's text, the Calendar tab shows it as a suggestion with **Add**, and the email itself shows an **Add to calendar** card.
 - **Tablets:** the same app adapts to the screen. A wide screen (landscape tablet) shows folders, the conversation list and the open conversation side by side; the menu button hides or shows the folder pane. A medium screen (portrait tablet) shows the list and the open conversation, with folders in the slide-out pane. Rotating or resizing the window switches between them. Drag the bar between the list and the open conversation (it has a small grip in the middle) to make the list wider or narrower; the app remembers the width, and double-tapping the bar puts it back to the default.
-- **While the app is open:** IMAP mail shows up about ten seconds after it reaches your mail server; other accounts are checked every 15 seconds.
+- **While the app is open:** IMAP mail shows up about ten seconds after it reaches your mail server; other accounts are checked every 45 seconds, and when you come back to the app after 25 seconds or more.
 - **While the app is closed:** every account is checked about every 15 minutes (Android may wait longer when the phone has been sitting idle), and you get a notification for new mail and sign-in codes. Tapping a notification opens that email. Turn this off under **Accounts & Settings › Advanced › New Mail While EveryBox Is Closed**.
 - **Instant notifications (optional, same place):** keeps a connection open so IMAP mail is announced in about ten seconds and other accounts within a minute or two. It uses more battery, and Android shows a small permanent notification while it is on.
 - Allow notifications when the app asks, or nothing will be shown.
@@ -85,8 +85,8 @@ If you used EveryBox before these settings existed, it keeps US English dates in
 
 ## Keyboard Shortcuts
 - `Ctrl+K` — Command Palette
-- `T` / **Start triage** — One-by-one full-window Triage (`E` Archive, `H` Snooze, `R` Reply, `J` Next, `Esc` Exit)
-- `Alt+Ctrl+S` — Insert Snippet while composing
+- **Start triage** (in Today Brief, or **Start Triage Mode** in the Command Palette) — One-by-one full-window Triage (`E` Archive, `H` Snooze, `R` Reply, `J` Next, `Esc` Exit)
+- `Ctrl+Shift+S` — Insert Snippet while composing
 
 ## Private AI ($0 Extra API Cost)
 Open **Settings › AI** to choose your preferred engine:
