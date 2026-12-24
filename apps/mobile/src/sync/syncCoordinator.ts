@@ -239,8 +239,11 @@ async function drainOfflineQueue(account: StoredAccount): Promise<{ flushed: num
           const problem = unlisted
             ? 'An older version of the app prepared this message without the files on its draft. Open the draft and send it again.'
             : draftSendProblem(account, sourceDraft, files.reduce((sum, f) => sum + f.size, 0))
-          // Status 400: trying again cannot help
-          if (problem) throw Object.assign(new Error(`${problem} The message was not sent.`), { status: 400 })
+          if (problem) {
+            const err = new Error(`${problem} The message was not sent.`) as Error & { status?: number }
+            err.status = 400 // trying again cannot help
+            throw err
+          }
         }
         // An account can only remove its own draft: in another one, the same number names other mail
         const isOwnDraft = Boolean(sourceDraft?.messageId.startsWith(`${account.id}|`))
