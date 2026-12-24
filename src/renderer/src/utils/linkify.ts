@@ -1,28 +1,8 @@
+import { BARE_URL_REGEX, trimTrailingUrlPunctuation } from '../../../../packages/shared/src/links'
+
+export { trimTrailingUrlPunctuation }
+
 const SKIP_TAGS = new Set(['A', 'SCRIPT', 'STYLE', 'TEXTAREA', 'TITLE', 'NOSCRIPT', 'SVG'])
-
-// Match http(s)://... or www.<domain>... (not preceded by a word char or @)
-const URL_REGEX = /(?:https?:\/\/|(?<![\w@])www\.)[^\s<>"'`]+/gi
-const TRAILING_PUNCT = '.,;:!?\'"`>'
-
-// One pass over the text and one back from its end: a sender decides how long it is
-export function trimTrailingUrlPunctuation(raw: string): { url: string; trailing: string } {
-  // Closing brackets that have no opening one, by closing bracket
-  const unmatched: Record<string, number> = { ')': 0, ']': 0, '}': 0 }
-  for (const ch of raw) {
-    if (ch === ')' || ch === ']' || ch === '}') unmatched[ch] += 1
-    else if (ch === '(') unmatched[')'] -= 1
-    else if (ch === '[') unmatched[']'] -= 1
-    else if (ch === '{') unmatched['}'] -= 1
-  }
-  let end = raw.length
-  for (; end > 0; end -= 1) {
-    const last = raw[end - 1]
-    if (TRAILING_PUNCT.includes(last)) continue
-    if (!(last === ')' || last === ']' || last === '}') || unmatched[last] <= 0) break
-    unmatched[last] -= 1
-  }
-  return { url: raw.slice(0, end), trailing: raw.slice(end) }
-}
 
 function stripUrlTabAndNewline(rawUrl: string): string {
   return rawUrl.replace(/[\t\n\r]+/g, '').trim()
@@ -144,12 +124,12 @@ export function linkifyElement(root: HTMLElement): void {
 
   for (const textNode of textNodes) {
     const text = textNode.nodeValue || ''
-    URL_REGEX.lastIndex = 0
+    BARE_URL_REGEX.lastIndex = 0
     let match: RegExpExecArray | null
     let lastIndex = 0
     let fragment: DocumentFragment | null = null
 
-    while ((match = URL_REGEX.exec(text)) !== null) {
+    while ((match = BARE_URL_REGEX.exec(text)) !== null) {
       const { url, trailing } = trimTrailingUrlPunctuation(match[0])
       const href = normalizeLinkHref(url)
       if (!href) continue

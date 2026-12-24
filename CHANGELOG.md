@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Fixed
+- **Web addresses in Android mail are links:** An `https://` or `www.` address written as plain text in a message is now shown as a link and opens with a tap, as on the computer. In a message without formatting, the first 500 addresses become links.
 - **Deleting Gmail mail says what it does:** Google does not let EveryBox delete mail for good, so for Gmail accounts deleting is called **Move to Trash**, and mail already in Trash has no permanent delete; Gmail deletes it by itself after 30 days. This holds on the computer, on the phone and for Gmail accounts reached through a paired computer. Other accounts are unchanged.
 - **iCloud accounts added from the welcome screen can send:** Mail servers that use port 587, such as iCloud's, are now set up the same way there as in Settings. Accounts already added this way start sending after the update, without being added again.
 - **Older search results open on Android:** A conversation too old for the mail lists no longer opens to "Conversation not found".

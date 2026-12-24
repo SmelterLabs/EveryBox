@@ -1,4 +1,6 @@
+import { DecodingMode, EntityDecoder, htmlDecodeTree } from 'entities/lib/decode.js'
 import { decodeHtmlEntities, isNestedTooDeep, type EveryBoxThemeTokens } from '@everybox/shared'
+import { findBareHttpsLinks } from './bareLinks'
 
 // Formatting elements an email body may keep. Any other tag is dropped and its text kept.
 const KEPT_TAGS = new Set([
@@ -135,15 +137,60 @@ function sanitizeEmailCss(
   return { css: isNestedTooDeep(out) ? '' : out, hadBlockedImages }
 }
 
+// Marks the links the app itself made. No attribute of this name is kept from an email.
+const BARE_LINK_ATTRIBUTE = 'data-eb-link'
+
+/**
+ * Puts bare web addresses in a run of text between two tags into links. The addresses are read from
+ * the decoded text; the text itself is written back exactly as it came, so only the tags are new.
+ */
+function linkifyHtmlText(raw: string): string {
+  // Where each reference ends in the decoded text, and how much longer the raw text is up to there
+  const references: Array<{ end: number; shift: number }> = []
+  let text = ''
+  let copied = 0
+  let decoded = ''
+  // Every name HTML knows, with or without its semicolon, just as the WebView will read the text
+  const decoder = new EntityDecoder(htmlDecodeTree, (codePoint) => {
+    decoded += String.fromCodePoint(codePoint)
+  })
+  for (let at = raw.indexOf('&'); at !== -1; at = raw.indexOf('&', Math.max(copied, at + 1))) {
+    decoded = ''
+    decoder.startEntity(DecodingMode.Legacy)
+    const written = decoder.write(raw, at + 1)
+    const length = written < 0 ? decoder.end() : written
+    if (length === 0) continue
+    text += raw.slice(copied, at) + decoded
+    copied = at + length
+    references.push({ end: text.length, shift: copied - text.length })
+  }
+  text += raw.slice(copied)
+  let next = 0
+  const rawPosition = (position: number): number => {
+    while (next < references.length && references[next].end <= position) next++
+    return position + (next > 0 ? references[next - 1].shift : 0)
+  }
+  let out = ''
+  let done = 0
+  for (const { start, end, href } of findBareHttpsLinks(text)) {
+    const rawStart = rawPosition(start)
+    const rawEnd = rawPosition(end)
+    const written = href.replace(/&/g, '&amp;').replace(/"/g, '&quot;')
+    out += `${raw.slice(done, rawStart)}<a ${BARE_LINK_ATTRIBUTE} href="${written}">${raw.slice(rawStart, rawEnd)}</a>`
+    done = rawEnd
+  }
+  return out + raw.slice(done)
+}
+
 /**
  * Turns an email body into the complete document the reader WebView shows.
  *
  * The body goes through an allowlist tokenizer that reads the input once from start to end, so a
  * hostile message cannot stall the reader. Nothing that can navigate or fetch survives it (forms,
  * controls, meta, base, link, frames, targets, scripts), links keep only `https:` and `mailto:`
- * addresses, and remote images stay out until `allowRemoteImages`. The content policy backs this
- * up: the only script that may run is the app's own, marked with `nonce`, which must be new for
- * every document.
+ * addresses, bare `https://` and `www.` addresses in the text become such links, and remote images
+ * stay out until `allowRemoteImages`. The content policy backs this up: the only script that may run
+ * is the app's own, marked with `nonce`, which must be new for every document.
  */
 export function buildEmailDocument(
   rawHtml: string,
@@ -163,13 +210,17 @@ export function buildEmailDocument(
   let body = ''
   let hadBlockedImages = false
   let i = 0
+  let insideLink = false
+  const keepText = (text: string): void => {
+    body += insideLink ? text : linkifyHtmlText(text)
+  }
   while (i < rawHtml.length) {
     const lt = rawHtml.indexOf('<', i)
     if (lt === -1) {
-      body += rawHtml.slice(i)
+      keepText(rawHtml.slice(i))
       break
     }
-    body += rawHtml.slice(i, lt)
+    keepText(rawHtml.slice(i, lt))
     i = lt + 1
     const isClosing = rawHtml[i] === '/'
     const nameStart = isClosing ? i + 1 : i
@@ -245,9 +296,12 @@ export function buildEmailDocument(
     if (!KEPT_TAGS.has(name)) continue
     if (isClosing) {
       body += `</${name}>`
+      if (name === 'a') insideLink = false
       continue
     }
 
+    // Also when the tag itself is dropped below: its text was a link's label, not a bare address
+    if (name === 'a') insideLink = true
     let kept = ''
     let dropTag = false
     for (const [attribute, value] of attributes) {
@@ -467,6 +521,16 @@ export function buildEmailDocument(
     padding-left: 10px;
     border-left: 2px solid ${quoteBorder};
     color: ${quoteText};
+  }
+  /* Links the app made from bare addresses always look like links and take taps. The first layer wins over any
+     !important rule in the email's own styles, and without a name the email cannot add to it. */
+  @layer {
+    a[${BARE_LINK_ATTRIBUTE}] {
+      color: ${baseLink} !important;
+      -webkit-text-fill-color: currentcolor !important;
+      text-decoration: underline solid currentcolor auto !important;
+      pointer-events: auto !important;
+    }
   }
   /* A quote of earlier mail is held in its own box, so nothing in it can cover the newer text above it.
      In the first layer, these win over any !important rule in the email's own styles. */
