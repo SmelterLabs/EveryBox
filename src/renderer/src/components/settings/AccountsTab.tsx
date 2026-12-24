@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react'
 import { Check, ChevronDown, ChevronRight, ExternalLink, Mail, Plus, RotateCcw, Trash2, Upload } from 'lucide-react'
 import { AccountBadge, isCustomAccountIcon, resizeImageFileToIconDataUrl } from '../AccountIcon'
 import { detectPresetByEmail, MAIL_PROVIDER_PRESETS, type MailProviderPreset } from '../../utils/mailPresets'
+import { hasClassicOutlook } from '../../utils/platform'
 import {
   extractPlainTextFromHtml,
   isAccountSignatureEnabled,
@@ -1008,141 +1009,143 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({
       </div>
 
       {/* Connect Microsoft 365 / Exchange via Classic Outlook Desktop */}
-      <div
-        ref={outlookSectionRef}
-        className="space-y-3 rounded-xl border p-4"
-        style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
-      >
-        <div className="flex items-center justify-between gap-3">
-          <div>
-            <h4 className="text-[13.5px] font-semibold">Connect Classic Outlook on this PC</h4>
-            <p className="text-[12px]" style={{ color: 'var(--text-muted)' }}>
-              For Exchange and Microsoft 365 accounts already open in Classic Outlook, when your organization does not
-              allow signing in to other apps.
-            </p>
+      {hasClassicOutlook && (
+        <div
+          ref={outlookSectionRef}
+          className="space-y-3 rounded-xl border p-4"
+          style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
+        >
+          <div className="flex items-center justify-between gap-3">
+            <div>
+              <h4 className="text-[13.5px] font-semibold">Connect Classic Outlook on this PC</h4>
+              <p className="text-[12px]" style={{ color: 'var(--text-muted)' }}>
+                For Exchange and Microsoft 365 accounts already open in Classic Outlook, when your organization does not
+                allow signing in to other apps.
+              </p>
+            </div>
+            {outlookStores && (
+              <button
+                type="button"
+                onClick={() => {
+                  setOutlookStores(null)
+                  setOutlookStoreError(null)
+                }}
+                className="shrink-0 text-[11.5px] hover:underline"
+                style={{ color: 'var(--text-muted)' }}
+              >
+                Hide
+              </button>
+            )}
           </div>
-          {outlookStores && (
+
+          <div className="flex items-center gap-3">
             <button
               type="button"
-              onClick={() => {
-                setOutlookStores(null)
+              disabled={scanningOutlookStores}
+              onClick={async () => {
+                setScanningOutlookStores(true)
                 setOutlookStoreError(null)
+                try {
+                  const res = await window.glassmail.listOutlookStores()
+                  if (res.available) {
+                    setOutlookStores(res.stores)
+                    if (res.stores.length === 0) {
+                      setOutlookStoreError('No mail accounts found in Classic Outlook Desktop.')
+                    }
+                  } else {
+                    setOutlookStoreError(res.error || 'Could not detect Classic Outlook Desktop.')
+                  }
+                } finally {
+                  setScanningOutlookStores(false)
+                }
               }}
-              className="shrink-0 text-[11.5px] hover:underline"
-              style={{ color: 'var(--text-muted)' }}
+              className="inline-flex items-center gap-2 rounded-lg border px-4 py-2 text-[12.5px] font-semibold transition hover:bg-[var(--bg-hover)] disabled:opacity-50"
+              style={{ borderColor: 'var(--border-strong)', background: 'var(--bg-main)' }}
             >
-              Hide
+              <Plus size={14} /> {scanningOutlookStores ? 'Scanning Classic Outlook…' : 'Scan Classic Outlook Accounts'}
             </button>
+          </div>
+
+          {outlookStoreError && (
+            <div
+              className="rounded-lg border px-3 py-2 text-[12px]"
+              style={{ borderColor: 'var(--danger)', color: 'var(--danger)' }}
+            >
+              {outlookStoreError}
+            </div>
+          )}
+
+          {outlookStores && outlookStores.length > 0 && (
+            <div className="space-y-2 pt-1">
+              {outlookStores.map((st) => {
+                const alreadyConnected = accounts.some(
+                  (a) => !a.isDemo && a.email.toLowerCase() === st.email.toLowerCase()
+                )
+                const isConnecting = connectingOutlookEmail === st.email
+                return (
+                  <div
+                    key={st.storeId}
+                    className="flex items-center justify-between gap-3 rounded-lg border px-3 py-2.5"
+                    style={{ background: 'var(--bg-main)', borderColor: 'var(--border-subtle)' }}
+                  >
+                    <div className="min-w-0">
+                      <div className="truncate text-[13px] font-semibold">
+                        {st.email}{' '}
+                        <span className="text-[11px] font-normal" style={{ color: 'var(--text-muted)' }}>
+                          ({st.storeType})
+                        </span>
+                      </div>
+                      <div className="text-[11.5px]" style={{ color: 'var(--text-muted)' }}>
+                        {st.inboxCount} in Inbox · {st.unreadCount} unread
+                        {st.calendarPath ? ' · Calendar detected' : ''}
+                      </div>
+                    </div>
+                    {alreadyConnected ? (
+                      <span
+                        className="inline-flex shrink-0 items-center gap-1 text-[11.5px] font-medium"
+                        style={{ color: 'var(--success)' }}
+                      >
+                        <Check size={13} /> Connected
+                      </span>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={Boolean(connectingOutlookEmail)}
+                        onClick={async () => {
+                          setConnectingOutlookEmail(st.email)
+                          try {
+                            const domainLabel = st.email.split('@')[1]?.split('.')[0] || st.displayName
+                            const friendlyName = domainLabel.charAt(0).toUpperCase() + domainLabel.slice(1)
+                            const res = await window.glassmail.connectOutlookLocalAccount({
+                              name: friendlyName,
+                              email: st.email,
+                              storeName: st.displayName,
+                              calendarPath: st.calendarPath
+                            })
+                            if (res.ok) {
+                              await refreshAll()
+                              showToast(`Connected ${st.email} — syncing mail & calendar…`)
+                              setPendingContactPrompt({ accountId: res.accountId, email: st.email })
+                            } else {
+                              showToast(res.error || 'Could not connect Outlook account')
+                            }
+                          } finally {
+                            setConnectingOutlookEmail(null)
+                          }
+                        }}
+                        className="shrink-0 rounded-lg px-3.5 py-1.5 text-[12px] font-semibold text-white transition hover:opacity-90 disabled:opacity-50"
+                        style={{ background: 'var(--accent-btn)' }}
+                      >
+                        {isConnecting ? 'Connecting…' : 'Connect'}
+                      </button>
+                    )}
+                  </div>
+                )
+              })}
+            </div>
           )}
         </div>
-
-        <div className="flex items-center gap-3">
-          <button
-            type="button"
-            disabled={scanningOutlookStores}
-            onClick={async () => {
-              setScanningOutlookStores(true)
-              setOutlookStoreError(null)
-              try {
-                const res = await window.glassmail.listOutlookStores()
-                if (res.available) {
-                  setOutlookStores(res.stores)
-                  if (res.stores.length === 0) {
-                    setOutlookStoreError('No mail accounts found in Classic Outlook Desktop.')
-                  }
-                } else {
-                  setOutlookStoreError(res.error || 'Could not detect Classic Outlook Desktop.')
-                }
-              } finally {
-                setScanningOutlookStores(false)
-              }
-            }}
-            className="inline-flex items-center gap-2 rounded-lg border px-4 py-2 text-[12.5px] font-semibold transition hover:bg-[var(--bg-hover)] disabled:opacity-50"
-            style={{ borderColor: 'var(--border-strong)', background: 'var(--bg-main)' }}
-          >
-            <Plus size={14} /> {scanningOutlookStores ? 'Scanning Classic Outlook…' : 'Scan Classic Outlook Accounts'}
-          </button>
-        </div>
-
-        {outlookStoreError && (
-          <div
-            className="rounded-lg border px-3 py-2 text-[12px]"
-            style={{ borderColor: 'var(--danger)', color: 'var(--danger)' }}
-          >
-            {outlookStoreError}
-          </div>
-        )}
-
-        {outlookStores && outlookStores.length > 0 && (
-          <div className="space-y-2 pt-1">
-            {outlookStores.map((st) => {
-              const alreadyConnected = accounts.some(
-                (a) => !a.isDemo && a.email.toLowerCase() === st.email.toLowerCase()
-              )
-              const isConnecting = connectingOutlookEmail === st.email
-              return (
-                <div
-                  key={st.storeId}
-                  className="flex items-center justify-between gap-3 rounded-lg border px-3 py-2.5"
-                  style={{ background: 'var(--bg-main)', borderColor: 'var(--border-subtle)' }}
-                >
-                  <div className="min-w-0">
-                    <div className="truncate text-[13px] font-semibold">
-                      {st.email}{' '}
-                      <span className="text-[11px] font-normal" style={{ color: 'var(--text-muted)' }}>
-                        ({st.storeType})
-                      </span>
-                    </div>
-                    <div className="text-[11.5px]" style={{ color: 'var(--text-muted)' }}>
-                      {st.inboxCount} in Inbox · {st.unreadCount} unread
-                      {st.calendarPath ? ' · Calendar detected' : ''}
-                    </div>
-                  </div>
-                  {alreadyConnected ? (
-                    <span
-                      className="inline-flex shrink-0 items-center gap-1 text-[11.5px] font-medium"
-                      style={{ color: 'var(--success)' }}
-                    >
-                      <Check size={13} /> Connected
-                    </span>
-                  ) : (
-                    <button
-                      type="button"
-                      disabled={Boolean(connectingOutlookEmail)}
-                      onClick={async () => {
-                        setConnectingOutlookEmail(st.email)
-                        try {
-                          const domainLabel = st.email.split('@')[1]?.split('.')[0] || st.displayName
-                          const friendlyName = domainLabel.charAt(0).toUpperCase() + domainLabel.slice(1)
-                          const res = await window.glassmail.connectOutlookLocalAccount({
-                            name: friendlyName,
-                            email: st.email,
-                            storeName: st.displayName,
-                            calendarPath: st.calendarPath
-                          })
-                          if (res.ok) {
-                            await refreshAll()
-                            showToast(`Connected ${st.email} — syncing mail & calendar…`)
-                            setPendingContactPrompt({ accountId: res.accountId, email: st.email })
-                          } else {
-                            showToast(res.error || 'Could not connect Outlook account')
-                          }
-                        } finally {
-                          setConnectingOutlookEmail(null)
-                        }
-                      }}
-                      className="shrink-0 rounded-lg px-3.5 py-1.5 text-[12px] font-semibold text-white transition hover:opacity-90 disabled:opacity-50"
-                      style={{ background: 'var(--accent-btn)' }}
-                    >
-                      {isConnecting ? 'Connecting…' : 'Connect'}
-                    </button>
-                  )}
-                </div>
-              )
-            })}
-          </div>
-        )}
-      </div>
+      )}
 
       {/* Connect IMAP / SMTP Account with 1-Click Provider Presets */}
       <div

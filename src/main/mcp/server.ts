@@ -12,7 +12,12 @@ import { TOOLS, handleToolCall } from './tools'
 const userDataDir =
   process.env.EVERYBOX_DATA_DIR ||
   process.env.GLASSMAIL_DATA_DIR ||
-  join(process.env.APPDATA || join(homedir(), 'AppData', 'Roaming'), 'everybox')
+  join(
+    process.platform === 'win32'
+      ? process.env.APPDATA || join(homedir(), 'AppData', 'Roaming')
+      : process.env.XDG_CONFIG_HOME || join(homedir(), '.config'),
+    'everybox'
+  )
 
 const db = new GlassmailDB(userDataDir, { readOnly: true })
 

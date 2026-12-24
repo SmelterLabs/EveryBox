@@ -121,7 +121,7 @@ const api = {
   // Settings & Secrets
   getSettings: (): Promise<AppSettings> => ipcRenderer.invoke('settings:get'),
   saveSettings: (settings: AppSettings): Promise<{ ok: boolean }> => ipcRenderer.invoke('settings:save', settings),
-  setSecret: (key: string, value: string): Promise<{ ok: boolean }> => ipcRenderer.invoke('secrets:set', key, value),
+  setSecret: (key: string, value: string): Promise<{ ok: boolean; error?: string }> => ipcRenderer.invoke('secrets:set', key, value),
   hasSecret: (key: string): Promise<boolean> => ipcRenderer.invoke('secrets:has', key),
 
   // Accounts & Workspaces
@@ -402,7 +402,7 @@ const api = {
   saveDecisionApiKey: (
     provider: 'jev' | 'openrouter' | 'gemini' | 'openai',
     apiKey: string
-  ): Promise<{ ok: boolean }> => ipcRenderer.invoke('ai:saveDecisionApiKey', provider, apiKey),
+  ): Promise<{ ok: boolean; error?: string }> => ipcRenderer.invoke('ai:saveDecisionApiKey', provider, apiKey),
   testDecisionProvider: (override?: Partial<DecisionAISettings>): Promise<DecisionProviderTestResult> =>
     ipcRenderer.invoke('ai:testDecisionProvider', override),
   getThreadAiMeta: (threadId: string): Promise<ThreadAIMeta | null> =>

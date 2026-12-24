@@ -1,8 +1,13 @@
 # EveryBox — User Guide
 
-EveryBox brings all of your email accounts and calendars into one calm Windows desktop app, with multi-account focus toggles and private local AI.
+EveryBox brings all of your email accounts and calendars into one calm desktop app for Windows and Linux, with multi-account focus toggles and private local AI.
 
 ## Getting Started
+
+### Installing on Linux
+Download the `.deb` file from the release page and double-click it (Zorin OS, Ubuntu, Linux Mint and other Debian-based systems). Your system warns that the app comes from outside its store and asks for your password. To update, download and install the newer `.deb`; **Settings › Updates** tells you when there is one.
+
+EveryBox keeps passwords in your desktop's keyring. If your computer signs you in without a password, the keyring may ask you to choose or enter one when EveryBox starts. Without an unlocked keyring EveryBox opens, but cannot save or use accounts.
 
 ### Connecting Email & Calendars
 Open **Settings › Accounts** (gear icon in the sidebar):

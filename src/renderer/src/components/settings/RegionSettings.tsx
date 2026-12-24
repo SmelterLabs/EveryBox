@@ -7,6 +7,7 @@ import {
   regionLocale,
   weekdayName
 } from '../../../../shared/region'
+import { osName } from '../../utils/platform'
 import type { AppSettings, DateFormatSetting, FirstDaySetting, WorkingHours } from '../../../../shared/types'
 import type { UpdateAndSaveFn } from './types'
 
@@ -40,7 +41,10 @@ export const RegionSettings: React.FC<{ draft: AppSettings; updateAndSave: Updat
           Date &amp; Time Format
         </label>
         <p className="mb-2 text-[12px]" style={{ color: 'var(--text-muted)' }}>
-          The Windows region is set in Windows Settings › Time &amp; language. EveryBox reads it when it starts.
+          {osName === 'Windows'
+            ? 'The Windows region is set in Windows Settings › Time & language.'
+            : `The ${osName} region is set in your system settings.`}{' '}
+          EveryBox reads it when it starts.
         </p>
         <select
           id="region-date-format"
@@ -49,7 +53,7 @@ export const RegionSettings: React.FC<{ draft: AppSettings; updateAndSave: Updat
           className={`w-80 max-w-full ${SELECT_CLASS}`}
           style={SELECT_STYLE}
         >
-          <option value="system">Windows region ({example})</option>
+          <option value="system">{osName} region ({example})</option>
           <option value="us">US English calendar and assistant</option>
         </select>
       </div>
@@ -68,7 +72,7 @@ export const RegionSettings: React.FC<{ draft: AppSettings; updateAndSave: Updat
           className={`w-80 max-w-full ${SELECT_CLASS}`}
           style={SELECT_STYLE}
         >
-          <option value="system">Windows region ({weekdayName(firstDayForLocale(systemLocale), locale, 'long')})</option>
+          <option value="system">{osName} region ({weekdayName(firstDayForLocale(systemLocale), locale, 'long')})</option>
           <option value="sunday">{weekdayName(0, locale, 'long')}</option>
           <option value="monday">{weekdayName(1, locale, 'long')}</option>
           <option value="saturday">{weekdayName(6, locale, 'long')}</option>

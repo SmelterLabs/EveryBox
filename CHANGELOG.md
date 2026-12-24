@@ -6,13 +6,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-### Added
-- **Sign in with Microsoft:** Outlook.com, Hotmail, Live and Microsoft 365 accounts connect directly, without Classic Outlook: two-way mail, folders, drafts and calendar, plus address suggestions from your contacts. Classic Outlook accounts keep working as before.
-
-### Changed
-- **Updates are checked before they install:** On the Stable channel, EveryBox compares the downloaded installer with the SHA-256 checksum published in the same release and starts it only when they match. If the checksum is missing, unreadable or different, EveryBox says why and keeps running the version you have.
-- **Update downloads are tidied up:** Installers left over from earlier updates are removed from the temporary folder when EveryBox starts.
-
 ### Fixed
 - **Deleting Gmail mail says what it does:** Google does not let EveryBox delete mail for good, so for Gmail accounts deleting is called **Move to Trash**, and mail already in Trash has no permanent delete; Gmail deletes it by itself after 30 days. This holds on the computer, on the phone and for Gmail accounts reached through a paired computer. Other accounts are unchanged.
 - **iCloud accounts added from the welcome screen can send:** Mail servers that use port 587, such as iCloud's, are now set up the same way there as in Settings. Accounts already added this way start sending after the update, without being added again.
@@ -23,9 +16,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **The redirect address shown when adding a Google account on Android is the one used:** It follows the client ID you enter.
 - **The phone's assistant keeps to the accounts you are showing:** When the account filter leaves none that EveryBox on your computer has, it says so instead of answering from the others, and "all my accounts" in a question no longer goes past the filter. Searches from the phone follow the same rule.
 - **Your replies stay in Sent in Classic Outlook accounts:** Archiving, moving or deleting a conversation no longer takes your own sent replies out of Sent Items, as was already so for IMAP and Microsoft accounts.
-- **Dismissing a search filter keeps your text:** Removing a filter chip keeps its words in the search as quoted text, with characters such as `$` unchanged.
 - **Saved drafts keep their files when sent from Android:** On a Google account signed in on the device, a saved draft goes out with its attachments, pictures and original formatting. Where an account cannot send them from the device, EveryBox says so and keeps the draft instead of sending it without them.
 - **A message that fails to send on Android is never silent:** The Mail screen shows a banner and Android a notification, with who the message was to and why it did not go out. Try it again with its files, edit it, or delete it, also after restarting the app. A message that may have gone out already is marked as such and never sent again by itself.
+
+## [0.5.0] - 2026-12-24
+
+### Added
+- **Sign in with Microsoft:** Outlook.com, Hotmail, Live and Microsoft 365 accounts connect directly, without Classic Outlook: two-way mail, folders, drafts and calendar, plus address suggestions from your contacts. Classic Outlook accounts keep working as before.
+- **EveryBox for Linux:** A `.deb` package for Zorin OS, Ubuntu, Linux Mint and other Debian-based desktops. Passwords and sign-ins are kept in the desktop keyring. Classic Outlook is a Windows program, so its options are not shown on Linux.
+
+### Changed
+- **Updates are checked before they install:** On the Stable channel, EveryBox compares the downloaded installer with the SHA-256 checksum published in the same release and starts it only when they match. If the checksum is missing, unreadable or different, EveryBox says why and keeps running the version you have.
+- **Update downloads are tidied up:** Installers left over from earlier updates are removed from the temporary folder when EveryBox starts.
+
+### Fixed
+- **A key or password that cannot be saved says so:** EveryBox shows the reason instead of nothing.
+- **Dismissing a search filter keeps your text:** Removing a filter chip keeps its words in the search as quoted text, with characters such as `$` unchanged.
 
 ## [0.4.0] - 2026-12-23
 

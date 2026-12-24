@@ -14,6 +14,7 @@ import {
 } from 'lucide-react'
 import { useAppStore } from '../store/useAppStore'
 import { detectPresetByEmail } from '../utils/mailPresets'
+import { hasClassicOutlook } from '../utils/platform'
 import appIcon from '../assets/icon.png'
 import type { OutlookStoreInfo } from '../../../shared/types'
 
@@ -358,25 +359,27 @@ export const EmptyAccountsWelcome: React.FC = () => {
               </span>
             </button>
 
-            <button
-              type="button"
-              onClick={() => {
-                setOutlookError(null)
-                setSelectedProvider('outlook')
-              }}
-              className="flex flex-col items-center gap-1.5 rounded-xl border px-4 py-3.5 text-center transition hover:bg-[var(--bg-hover)]"
-              style={{
-                background: 'var(--bg-main)',
-                borderColor: 'var(--border-strong)',
-                color: 'var(--text-primary)'
-              }}
-            >
-              <Building2 size={18} style={{ color: 'var(--accent)' }} />
-              <span className="text-[12px] font-semibold">Classic Outlook</span>
-              <span className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                Local Windows sync
-              </span>
-            </button>
+            {hasClassicOutlook && (
+              <button
+                type="button"
+                onClick={() => {
+                  setOutlookError(null)
+                  setSelectedProvider('outlook')
+                }}
+                className="flex flex-col items-center gap-1.5 rounded-xl border px-4 py-3.5 text-center transition hover:bg-[var(--bg-hover)]"
+                style={{
+                  background: 'var(--bg-main)',
+                  borderColor: 'var(--border-strong)',
+                  color: 'var(--text-primary)'
+                }}
+              >
+                <Building2 size={18} style={{ color: 'var(--accent)' }} />
+                <span className="text-[12px] font-semibold">Classic Outlook</span>
+                <span className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                  Local Windows sync
+                </span>
+              </button>
+            )}
           </div>
         ) : (
           /* Step 2: Direct Provider Quick-Connect */

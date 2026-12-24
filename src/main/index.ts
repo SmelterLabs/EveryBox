@@ -724,7 +724,8 @@ function registerIpc(): void {
     }
     const incomingSecret = settings.googleOAuthClientSecret?.trim()
     if (incomingSecret) {
-      secrets.set(GOOGLE_OAUTH_SECRET_KEY, incomingSecret)
+      const saved = secrets.trySet(GOOGLE_OAUTH_SECRET_KEY, incomingSecret)
+      if (!saved.ok) return saved
     }
     const { googleOAuthClientSecret: _scrubbed, hasGoogleOAuthClientSecret: _flag, ...persistable } = settings
     // Never allow agent CLI providers as unattended background failover targets.
@@ -764,8 +765,7 @@ function registerIpc(): void {
     if (typeof value !== 'string' || !value.trim() || value.length > 8192) {
       return { ok: false, error: 'A secret must be a non-empty piece of text.' }
     }
-    secrets.set(key, value)
-    return { ok: true }
+    return secrets.trySet(key, value)
   })
   ipcMain.handle('secrets:has', (_, key: string) => {
     if (typeof key !== 'string' || !ALLOWED_RENDERER_SECRET_KEY_RE.test(key)) return false
@@ -1070,10 +1070,11 @@ function registerIpc(): void {
       })
       if (!test.ok) return { ok: false, error: connectionFailureMessage(test.error) }
 
-      db.clearDemoAccounts()
       const id = `imap-${randomUUID().slice(0, 8)}`
+      const saved = secrets.trySet(`imap_pass:${id}`, input.password)
+      if (!saved.ok) return saved
+      db.clearDemoAccounts()
       const color = ACCOUNT_COLORS[db.listAccounts().length % ACCOUNT_COLORS.length]
-      secrets.set(`imap_pass:${id}`, input.password)
       if (input.smtpSeparateAuth && input.smtpPassword) {
         secrets.set(`smtp_pass:${id}`, input.smtpPassword)
       }
@@ -2444,11 +2445,8 @@ function registerIpc(): void {
       }
       const secretKey = DECISION_SECRET_KEYS[provider]
       const trimmed = (apiKey || '').trim()
-      if (trimmed) {
-        secrets.set(secretKey, trimmed)
-      } else {
-        secrets.delete(secretKey)
-      }
+      if (trimmed) return secrets.trySet(secretKey, trimmed)
+      secrets.delete(secretKey)
       return { ok: true }
     }
   )

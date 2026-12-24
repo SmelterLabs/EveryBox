@@ -214,6 +214,29 @@ describe('Stable channel update checks', () => {
     expect(status.companionBridgeActive).toBe(true)
   })
 
+  it('opens the release page on Linux instead of offering the Windows installer', async () => {
+    const fetchFn = vi.fn(async () =>
+      mockResponse(200, {
+        tag_name: 'v0.3.0',
+        name: 'EveryBox v0.3.0',
+        html_url: 'https://github.com/SmelterLabs/EveryBox/releases/tag/v0.3.0',
+        assets: [
+          {
+            name: 'EveryBox-0.3.0-setup.exe',
+            browser_download_url: 'https://github.com/SmelterLabs/EveryBox/releases/download/v0.3.0/EveryBox-0.3.0-setup.exe'
+          }
+        ]
+      })
+    )
+    const status = await checkForAppUpdates(
+      { appVersion: '0.2.1', channel: 'stable', isPackaged: true },
+      { fetchFn: fetchFn as unknown as typeof fetch, platform: 'linux' }
+    )
+    expect(status.updateAvailable).toBe(true)
+    expect(status.applyMode).toBe('external')
+    expect(status.installerAssetName).toBeUndefined()
+  })
+
   it('falls back to external release URL when no installer asset is attached', async () => {
     const fetchFn = vi.fn(async () =>
       mockResponse(200, {
