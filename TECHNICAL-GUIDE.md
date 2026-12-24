@@ -8,7 +8,7 @@ EveryBox is an Electron + Vite + React 19 + TypeScript + Tailwind v4 desktop ema
   - `index.ts` — Electron lifecycle, window creation, IPC handlers, background sync loop.
   - `db/database.ts` — Local SQLite via built-in `node:sqlite` + FTS5 full-text search. Database lives at `%APPDATA%\everybox\glassmail.sqlite`.
   - `db/seed.ts` — Demo data seeded on first run when no accounts exist (cleared when a real account is connected).
-  - `security/secrets.ts` — Windows DPAPI encryption via Electron `safeStorage` (`secrets.dpapi.json`).
+  - `security/secrets.ts` — Encryption via Electron `safeStorage` (`secrets.dpapi.json`): Windows DPAPI, or the desktop keyring (GNOME Keyring, KWallet) on Linux.
   - `mail/` — Multi-Gmail OAuth2 (`gmail-oauth.ts`, `gmail-sync.ts`), Microsoft Graph (`microsoft-graph.ts` sign-in, tokens and requests; `microsoft-sync.ts` mail), IMAP/SMTP (`imap-sync.ts` via `imapflow` + `nodemailer`), `sync-manager.ts`, `classifier.ts` (People vs. Updates, 2FA code extraction, scam/tracker checks).
   - `calendar/` — `calendar-manager.ts` (unified coordinator), `google-calendar.ts` (two-way Google Calendar API), `microsoft-calendar.ts` (two-way Outlook calendar through Graph), `caldav-sync.ts` (two-way CalDAV via `tsdav`, read-only ICS feeds, recurring ICS parsing via `ical.js`, RFC 5545 `.ics` export, meeting URL extraction), `outlook-import.ts` (Windows Classic Outlook COM/MAPI calendar discovery & deduplicated import via PowerShell `-EncodedCommand`).
   - `ai/` — Dual-tier zero-extra-cost AI layer:
@@ -246,6 +246,8 @@ To launch the built app directly on Windows, run `launch-everybox.bat` (or `.\no
 
 ## Gotchas
 - **Gmail OAuth:** Currently supports user-supplied Google OAuth Client ID/Secret in **Settings › Accounts** (with the client secret migrated to and stored in DPAPI `secrets.dpapi.json`).
+- **Linux is one `.deb` from the same code.** `npm run package:linux` must run on Linux; the release workflow builds it next to the Windows installers and adds it to `SHA256SUMS.txt`. The icon is the folder `build/icons` with one file per standard size, because menus ignore a lone 1024-pixel icon. The package installs an AppArmor profile so Chromium's sandbox works on Ubuntu 24.04 and its relatives. EveryBox does not install its own update on Linux: Stable opens the release page. Classic Outlook parts are hidden with `hasClassicOutlook` (`src/renderer/src/utils/platform.ts`).
+- **Without an unlocked keyring nothing is stored.** `SecretStore.trySet` returns the reason for the screen to show; plain text is never written.
 - **Windows builds are not code-signed:** Windows SmartScreen can warn when a downloaded installer is opened. A build that adds signing must sign `EveryBox.exe` after `build/after-pack.cjs` has set the Electron fuses, because changing fuses alters the file and invalidates an earlier signature, and must create `SHA256SUMS.txt` after signing.
 - **Classic Outlook COM import:** Works with Classic Outlook Desktop on Windows (`Outlook.Application` MAPI COM). New Outlook (WebView2) and non-Windows platforms fall back cleanly to **Import .ics File**.
 - **Launching GUI from headless agent shells on Windows:** Direct `Start-Process` from non-interactive terminals can spawn on a hidden desktop or exit with the shell; use a one-shot Interactive Scheduled Task when launching visibly for the user.

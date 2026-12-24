@@ -91,7 +91,7 @@ export const MAIL_PROVIDER_PRESETS: MailProviderPreset[] = [
     imapPort: 993,
     smtpHost: 'smtpout.secureserver.net',
     smtpPort: 465,
-    hint: 'For GoDaddy Workspace Email accounts (use Classic Outlook if hosted on Microsoft 365).'
+    hint: 'For GoDaddy Workspace Email accounts (use Sign in with Microsoft if hosted on Microsoft 365).'
   },
   {
     id: 'netsol',

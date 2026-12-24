@@ -23,6 +23,7 @@ import {
 } from 'lucide-react'
 import { normalizeDataUpdateTopics, useAppStore } from '../store/useAppStore'
 import { usePaneZoom } from '../hooks/usePaneZoom'
+import { hasClassicOutlook } from '../utils/platform'
 import { AccountBadge } from './AccountIcon'
 import { ContextMenu, type ContextMenuItem, type ContextMenuState } from './ContextMenu'
 import { EventDetailPane } from './calendar/EventDetailPane'
@@ -2085,87 +2086,89 @@ export const CalendarView: React.FC = () => {
               )}
 
               {/* Classic Outlook Desktop (Windows) */}
-              <div
-                className="space-y-2.5 rounded-xl border p-3.5"
-                style={{ background: 'var(--bg-main)', borderColor: 'var(--border-subtle)' }}
-              >
-                <div className="flex items-center justify-between gap-3">
-                  <div>
-                    <div className="text-[13px] font-semibold">Import from Classic Outlook (Windows)</div>
-                    <div className="text-[11.5px]" style={{ color: 'var(--text-muted)' }}>
-                      Reads local &ldquo;This computer only&rdquo; and Outlook Desktop calendars directly. Safe to re-run
-                      without duplicates.
+              {hasClassicOutlook && (
+                <div
+                  className="space-y-2.5 rounded-xl border p-3.5"
+                  style={{ background: 'var(--bg-main)', borderColor: 'var(--border-subtle)' }}
+                >
+                  <div className="flex items-center justify-between gap-3">
+                    <div>
+                      <div className="text-[13px] font-semibold">Import from Classic Outlook (Windows)</div>
+                      <div className="text-[11.5px]" style={{ color: 'var(--text-muted)' }}>
+                        Reads local &ldquo;This computer only&rdquo; and Outlook Desktop calendars directly. Safe to re-run
+                        without duplicates.
+                      </div>
                     </div>
+                    <button
+                      type="button"
+                      onClick={() => void handleScanOutlook()}
+                      disabled={scanningOutlook}
+                      className="shrink-0 rounded-lg px-3 py-1.5 text-[12px] font-semibold text-white transition hover:brightness-110 disabled:opacity-50"
+                      style={{ background: 'var(--accent-btn)' }}
+                    >
+                      {scanningOutlook ? 'Scanning…' : outlookCalendars ? 'Rescan' : 'Scan Outlook'}
+                    </button>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => void handleScanOutlook()}
-                    disabled={scanningOutlook}
-                    className="shrink-0 rounded-lg px-3 py-1.5 text-[12px] font-semibold text-white transition hover:brightness-110 disabled:opacity-50"
-                    style={{ background: 'var(--accent-btn)' }}
-                  >
-                    {scanningOutlook ? 'Scanning…' : outlookCalendars ? 'Rescan' : 'Scan Outlook'}
-                  </button>
-                </div>
 
-                {outlookError && (
-                  <div
-                    className="rounded-lg border px-3 py-2 text-[11.5px]"
-                    style={{ borderColor: 'var(--border-strong)', color: 'var(--text-secondary)' }}
-                  >
-                    {outlookError}
-                  </div>
-                )}
+                  {outlookError && (
+                    <div
+                      className="rounded-lg border px-3 py-2 text-[11.5px]"
+                      style={{ borderColor: 'var(--border-strong)', color: 'var(--text-secondary)' }}
+                    >
+                      {outlookError}
+                    </div>
+                  )}
 
-                {outlookCalendars && outlookCalendars.length > 0 && (
-                  <div className="max-h-44 space-y-1.5 overflow-y-auto pt-1">
-                    {outlookCalendars.map((cal) => {
-                      const done = importedFolders[cal.folderPath]
-                      return (
-                        <div
-                          key={cal.folderPath}
-                          className="flex items-center justify-between gap-2 rounded-lg border px-3 py-2"
-                          style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
-                        >
-                          <div className="min-w-0">
-                            <div className="truncate text-[12.5px] font-medium">{cal.folderName}</div>
-                            <div className="truncate text-[11px] tabular-nums" style={{ color: 'var(--text-muted)' }}>
-                              {cal.storeName} · {cal.itemCount} item{cal.itemCount === 1 ? '' : 's'}
+                  {outlookCalendars && outlookCalendars.length > 0 && (
+                    <div className="max-h-44 space-y-1.5 overflow-y-auto pt-1">
+                      {outlookCalendars.map((cal) => {
+                        const done = importedFolders[cal.folderPath]
+                        return (
+                          <div
+                            key={cal.folderPath}
+                            className="flex items-center justify-between gap-2 rounded-lg border px-3 py-2"
+                            style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
+                          >
+                            <div className="min-w-0">
+                              <div className="truncate text-[12.5px] font-medium">{cal.folderName}</div>
+                              <div className="truncate text-[11px] tabular-nums" style={{ color: 'var(--text-muted)' }}>
+                                {cal.storeName} · {cal.itemCount} item{cal.itemCount === 1 ? '' : 's'}
+                              </div>
                             </div>
+                            {done ? (
+                              <button
+                                type="button"
+                                onClick={() => void handleImportOutlook(cal.folderPath)}
+                                disabled={importingFolder !== null}
+                                className="inline-flex shrink-0 items-center gap-1 rounded-lg border px-2.5 py-1 text-[11.5px] font-medium transition hover:opacity-80 disabled:opacity-50"
+                                style={{
+                                  borderColor: 'var(--success)',
+                                  color: 'var(--success)',
+                                  background: 'transparent'
+                                }}
+                                title={`Imported into ${done.targetName}. Click to re-import.`}
+                              >
+                                <Check size={12} />
+                                {done.count === 0 ? 'Imported (0)' : `Imported (${done.count})`}
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => void handleImportOutlook(cal.folderPath)}
+                                disabled={importingFolder !== null}
+                                className="shrink-0 rounded-lg border px-2.5 py-1 text-[11.5px] font-semibold transition hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                                style={{ borderColor: 'var(--border-strong)' }}
+                              >
+                                {importingFolder === cal.folderPath ? 'Importing…' : 'Import'}
+                              </button>
+                            )}
                           </div>
-                          {done ? (
-                            <button
-                              type="button"
-                              onClick={() => void handleImportOutlook(cal.folderPath)}
-                              disabled={importingFolder !== null}
-                              className="inline-flex shrink-0 items-center gap-1 rounded-lg border px-2.5 py-1 text-[11.5px] font-medium transition hover:opacity-80 disabled:opacity-50"
-                              style={{
-                                borderColor: 'var(--success)',
-                                color: 'var(--success)',
-                                background: 'transparent'
-                              }}
-                              title={`Imported into ${done.targetName}. Click to re-import.`}
-                            >
-                              <Check size={12} />
-                              {done.count === 0 ? 'Imported (0)' : `Imported (${done.count})`}
-                            </button>
-                          ) : (
-                            <button
-                              type="button"
-                              onClick={() => void handleImportOutlook(cal.folderPath)}
-                              disabled={importingFolder !== null}
-                              className="shrink-0 rounded-lg border px-2.5 py-1 text-[11.5px] font-semibold transition hover:bg-[var(--bg-hover)] disabled:opacity-50"
-                              style={{ borderColor: 'var(--border-strong)' }}
-                            >
-                              {importingFolder === cal.folderPath ? 'Importing…' : 'Import'}
-                            </button>
-                          )}
-                        </div>
-                      )
-                    })}
-                  </div>
-                )}
-              </div>
+                        )
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
 
               {/* Universal .ics File Import & Export */}
               <div className="grid grid-cols-2 gap-2.5">

@@ -134,7 +134,7 @@ export const UpdatesTab: React.FC<UpdatesTabProps> = ({
                 title: 'Stable',
                 badge: 'Default',
                 description:
-                  'Tagged GitHub Releases with tested Windows installers. Recommended for everyday use.'
+                  'Tagged GitHub Releases with tested installers. Recommended for everyday use.'
               },
               {
                 id: 'main' as const,

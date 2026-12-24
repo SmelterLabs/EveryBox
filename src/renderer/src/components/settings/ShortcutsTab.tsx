@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react'
 import { RotateCcw } from 'lucide-react'
-import { isMac } from '../../utils/platform'
+import { osName } from '../../utils/platform'
 import {
   SHORTCUT_DEFINITIONS,
   eventToCombo,
@@ -59,7 +59,7 @@ export const ShortcutsTab: React.FC<ShortcutsTabProps> = ({
       <div className="flex items-center justify-between gap-3">
         <div>
           <div className="text-[13px] font-semibold">
-            Keyboard Shortcuts ({isMac ? 'macOS' : 'Windows'} Defaults)
+            Keyboard Shortcuts ({osName} Defaults)
           </div>
           <div className="text-[11.5px]" style={{ color: 'var(--text-muted)' }}>
             Click any shortcut to rebind it. Press Esc to cancel while recording.
