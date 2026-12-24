@@ -2741,7 +2741,7 @@ function registerIpc(): void {
     if (cached !== undefined) return cached
     try {
       await mkdir(ICON_PROBE_DIR, { recursive: true })
-      const probePath = join(ICON_PROBE_DIR, `probe${ext}`)
+      const probePath = join(ICON_PROBE_DIR, `probe${ext}`) // nosemgrep: javascript.lang.security.audit.path-traversal.path-join-resolve-traversal.path-join-resolve-traversal -- the app's own temp folder, and an extension from a fixed list
       await writeFile(probePath, '', { flag: 'a' })
       const icon = await app.getFileIcon(probePath, { size: 'normal' })
       const dataUrl = icon && !icon.isEmpty() ? icon.toDataURL() : null
