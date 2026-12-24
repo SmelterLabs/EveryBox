@@ -329,12 +329,11 @@ async function syncMicrosoftCalendar(account: StoredAccount): Promise<number> {
   const rows: StoredCalendarEventRow[] = []
   for (const item of items) {
     if (!item.id || !item.start?.dateTime) continue
-    const startAt = Date.parse(
-      item.start.dateTime.endsWith('Z') ? item.start.dateTime : `${item.start.dateTime}Z`
-    )
-    const endAt = item.end?.dateTime
-      ? Date.parse(item.end.dateTime.endsWith('Z') ? item.end.dateTime : `${item.end.dateTime}Z`)
-      : startAt + 3600_000
+    // An all-day event is written as midnight UTC but means that date here
+    const timeOf = (dateTime: string): number =>
+      Date.parse(item.isAllDay ? `${dateTime.slice(0, 10)}T00:00:00` : dateTime.endsWith('Z') ? dateTime : `${dateTime}Z`)
+    const startAt = timeOf(item.start.dateTime)
+    const endAt = item.end?.dateTime ? timeOf(item.end.dateTime) : startAt + 3600_000
     const loc = item.location?.displayName || ''
     const meetingUrl =
       item.onlineMeeting?.joinUrl ||
@@ -393,8 +392,8 @@ export async function createRemoteOrLocalEvent(opts: {
             summary: opts.title,
             location: opts.location || '',
             description: opts.description || '',
-            start: { date: new Date(opts.startAt).toISOString().slice(0, 10) },
-            end: { date: new Date(opts.endAt).toISOString().slice(0, 10) }
+            start: { date: localDateString(opts.startAt) },
+            end: { date: allDayEndDate(opts) }
           }
         : {
             summary: opts.title,
@@ -455,8 +454,15 @@ export async function createRemoteOrLocalEvent(opts: {
           isAllDay: opts.allDay,
           body: { contentType: 'Text', content: opts.description || '' },
           location: { displayName: opts.location || '' },
-          start: { dateTime: new Date(opts.startAt).toISOString(), timeZone: 'UTC' },
-          end: { dateTime: new Date(opts.endAt).toISOString(), timeZone: 'UTC' }
+          // An all-day event must start and end at midnight, so its dates are sent as written
+          start: {
+            dateTime: opts.allDay ? `${localDateString(opts.startAt)}T00:00:00` : new Date(opts.startAt).toISOString(),
+            timeZone: 'UTC'
+          },
+          end: {
+            dateTime: opts.allDay ? `${allDayEndDate(opts)}T00:00:00` : new Date(opts.endAt).toISOString(),
+            timeZone: 'UTC'
+          }
         })
       })
       if (resp.ok) {
@@ -613,6 +619,12 @@ function localDateString(ms: number): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
 }
 
+/** The date after an all-day event's last day, never its first day: 24 hours end before midnight when clocks go back. */
+function allDayEndDate({ startAt, endAt }: { startAt: number; endAt: number }): string {
+  const start = new Date(startAt)
+  return localDateString(Math.max(endAt, new Date(start.getFullYear(), start.getMonth(), start.getDate() + 1).getTime()))
+}
+
 /**
  * Saves an edit to an event where it lives (the paired desktop, Google, Microsoft, or this device
  * only), then to this device's copy. Throws when the service refuses, leaving the stored event as it was.
@@ -648,7 +660,7 @@ export async function updateRemoteOrLocalEvent(
             ? { date: localDateString(edit.startAt), dateTime: null }
             : { dateTime: new Date(edit.startAt).toISOString(), date: null },
           end: edit.allDay
-            ? { date: localDateString(edit.endAt), dateTime: null }
+            ? { date: allDayEndDate(edit), dateTime: null }
             : { dateTime: new Date(edit.endAt).toISOString(), date: null }
         })
       })
@@ -671,7 +683,7 @@ export async function updateRemoteOrLocalEvent(
             ? { dateTime: `${localDateString(edit.startAt)}T00:00:00`, timeZone: 'UTC' }
             : { dateTime: new Date(edit.startAt).toISOString(), timeZone: 'UTC' },
           end: edit.allDay
-            ? { dateTime: `${localDateString(edit.endAt)}T00:00:00`, timeZone: 'UTC' }
+            ? { dateTime: `${allDayEndDate(edit)}T00:00:00`, timeZone: 'UTC' }
             : { dateTime: new Date(edit.endAt).toISOString(), timeZone: 'UTC' }
         })
       })

@@ -19,6 +19,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Older search results open on Android:** A conversation too old for the mail lists no longer opens to "Conversation not found".
 - **Snoozes last on Android when a computer is paired too:** Conversations of accounts signed in on the device itself stay snoozed until their time.
 - **Gmail attachments open in the right app on Android:** The file type is kept with the mail, and taken from the file name when the mail does not say.
+- **All-day events stay on their day on Android:** A new all-day event in Google Calendar no longer lands a day early east of London, and all-day events in Microsoft calendars are saved and shown on the right day in every time zone.
 - **Dismissing a search filter keeps your text:** Removing a filter chip keeps its words in the search as quoted text, with characters such as `$` unchanged.
 - **Saved drafts keep their files when sent from Android:** On a Google account signed in on the device, a saved draft goes out with its attachments, pictures and original formatting. Where an account cannot send them from the device, EveryBox says so and keeps the draft instead of sending it without them.
 - **A message that fails to send on Android is never silent:** The Mail screen shows a banner and Android a notification, with who the message was to and why it did not go out. Try it again with its files, edit it, or delete it, also after restarting the app. A message that may have gone out already is marked as such and never sent again by itself.
