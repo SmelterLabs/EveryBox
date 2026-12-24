@@ -3,7 +3,7 @@ import { tmpdir } from 'os'
 import { join } from 'path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-const electron = vi.hoisted(() => ({ packaged: true }))
+const electron = vi.hoisted(() => ({ packaged: true, keyring: true }))
 vi.mock('electron', () => ({
   app: {
     get isPackaged() {
@@ -11,7 +11,7 @@ vi.mock('electron', () => ({
     }
   },
   safeStorage: {
-    isEncryptionAvailable: () => true,
+    isEncryptionAvailable: () => electron.keyring,
     encryptString: (s: string) => Buffer.from(`sealed:${s}`, 'utf8'),
     decryptString: (b: Buffer) => {
       const s = b.toString('utf8')
@@ -31,7 +31,9 @@ const b64 = (s: string): string => Buffer.from(s, 'utf8').toString('base64')
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), 'everybox-secrets-'))
   electron.packaged = true
+  electron.keyring = true
 })
+afterEach(() => vi.unstubAllEnvs())
 afterEach(() => rmSync(dir, { recursive: true, force: true }))
 
 describe('secret store', () => {
@@ -43,6 +45,17 @@ describe('secret store', () => {
     expect(aside).toHaveLength(1)
     expect(readFileSync(join(dir, aside[0]), 'utf8')).toBe('{"imap_pass:a": "trunc')
     expect(existsSync(vaultPath())).toBe(true)
+  })
+
+  it('saves nothing and says so when the system cannot encrypt', () => {
+    vi.stubEnv('NODE_ENV', 'production')
+    electron.keyring = false
+    const store = new SecretStore(dir)
+    expect(store.trySet('ai_key:openai', 'value-1')).toEqual({ ok: false, error: expect.stringMatching(/nothing was saved/) })
+    expect(existsSync(vaultPath())).toBe(false)
+    electron.keyring = true
+    expect(store.trySet('ai_key:openai', 'value-1')).toEqual({ ok: true })
+    expect(store.get('ai_key:openai')).toBe('value-1')
   })
 
   it('refuses unencrypted legacy entries in the installed app', () => {

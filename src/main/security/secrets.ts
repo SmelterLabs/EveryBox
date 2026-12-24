@@ -12,7 +12,7 @@ export function getGoogleOAuthClientSecret(
 }
 
 interface SecretVault {
-  [key: string]: string // base64 encrypted buffer (DPAPI on Windows)
+  [key: string]: string // base64 encrypted buffer (DPAPI on Windows, the desktop keyring on Linux)
 }
 
 export class SecretStore {
@@ -53,9 +53,23 @@ export class SecretStore {
       // Fallback strictly in headless test environment without OS keyring
       this.cache[key] = Buffer.from(`plain:${plaintext}`, 'utf8').toString('base64')
     } else {
-      throw new Error('OS credential encryption (DPAPI/safeStorage) is unavailable; refusing to store plaintext secret.')
+      throw new Error(
+        process.platform === 'linux'
+          ? 'This computer has no unlocked keyring to protect passwords with, so nothing was saved. Install or unlock GNOME Keyring or KWallet, then restart EveryBox.'
+          : 'The operating system could not encrypt this password, so nothing was saved. Restart EveryBox and try again.'
+      )
     }
     this.persist()
+  }
+
+  /** Saves for a screen that has to tell the person when it did not work. */
+  trySet(key: string, plaintext: string): { ok: true } | { ok: false; error: string } {
+    try {
+      this.set(key, plaintext)
+      return { ok: true }
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) }
+    }
   }
 
   get(key: string): string | null {

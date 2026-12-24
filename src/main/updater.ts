@@ -787,12 +787,13 @@ async function checkStableChannel(
     const updateAvailable = latestVersion ? isNewerVersion(latestVersion, compareBase) : false
     const releaseUrl = isAllowedReleaseUrl(data.html_url)
     const releaseName = typeof data.name === 'string' && data.name.trim() ? data.name.trim() : undefined
-    const installer = selectWindowsInstallerAsset(data.assets)
+    // Only Windows installs its own update; elsewhere the release page is opened
+    const installer = platform === 'win32' ? selectWindowsInstallerAsset(data.assets) : undefined
 
     let applyMode: UpdateApplyMode = 'external'
     let canAutoApply = false
     if (updateAvailable) {
-      if (installer && platform === 'win32') {
+      if (installer) {
         applyMode = 'installer'
         canAutoApply = true
       } else if (releaseUrl) {

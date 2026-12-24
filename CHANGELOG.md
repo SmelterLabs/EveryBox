@@ -6,14 +6,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-24
+
 ### Added
 - **Sign in with Microsoft:** Outlook.com, Hotmail, Live and Microsoft 365 accounts connect directly, without Classic Outlook: two-way mail, folders, drafts and calendar, plus address suggestions from your contacts. Classic Outlook accounts keep working as before.
+- **EveryBox for Linux:** A `.deb` package for Zorin OS, Ubuntu, Linux Mint and other Debian-based desktops. Passwords and sign-ins are kept in the desktop keyring. Classic Outlook is a Windows program, so its options are not shown on Linux.
 
 ### Changed
 - **Updates are checked before they install:** On the Stable channel, EveryBox compares the downloaded installer with the SHA-256 checksum published in the same release and starts it only when they match. If the checksum is missing, unreadable or different, EveryBox says why and keeps running the version you have.
 - **Update downloads are tidied up:** Installers left over from earlier updates are removed from the temporary folder when EveryBox starts.
 
 ### Fixed
+- **A key or password that cannot be saved says so:** EveryBox shows the reason instead of nothing.
 - **Dismissing a search filter keeps your text:** Removing a filter chip keeps its words in the search as quoted text, with characters such as `$` unchanged.
 
 ## [0.4.0] - 2026-12-23

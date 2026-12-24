@@ -1,4 +1,4 @@
-// Electron Fuses hardening applied after electron-builder packs the Windows app.
+// Electron Fuses hardening applied after electron-builder packs the app.
 // Disables RunAsNode, NODE_OPTIONS, and V8 inspect arguments, and enables cookie
 // encryption plus ASAR integrity validation so local tampering is blocked.
 const path = require('path')
@@ -9,7 +9,9 @@ exports.default = async function afterPack(context) {
   const exeName =
     electronPlatformName === 'win32'
       ? `${packager.appInfo.productFilename}.exe`
-      : packager.appInfo.productFilename
+      : electronPlatformName === 'linux'
+        ? packager.executableName
+        : packager.appInfo.productFilename
   const executablePath = path.join(appOutDir, exeName)
 
   await flipFuses(executablePath, {

@@ -2,10 +2,10 @@
   <img src="build/icon.png" alt="EveryBox Logo" width="96" height="96" />
   <h1>EveryBox</h1>
   <p><strong>Every inbox and calendar in one calm place — with instant multi-account focus, &#36;0 extra-cost private AI, a built-in MCP prompt-injection firewall for AI agents, and encrypted Android phone &amp; tablet sync.</strong></p>
-  <p><em>Windows 10 / 11 Desktop (Shipped) · Android Phone &amp; Tablet Companion (<code>apps/mobile</code>) · macOS &amp; iOS Planned Next</em></p>
+  <p><em>Windows 10 / 11 Desktop · Linux Desktop (<code>.deb</code>, new) · Android Phone &amp; Tablet Companion (<code>apps/mobile</code>) · macOS &amp; iOS Planned Next</em></p>
 
   <p>
-    <a href="https://github.com/SmelterLabs/EveryBox/releases/latest"><img src="https://img.shields.io/github/v/release/SmelterLabs/EveryBox?style=flat-square&color=2563EB&label=Windows%20Release" alt="Latest Windows Release" /></a>
+    <a href="https://github.com/SmelterLabs/EveryBox/releases/latest"><img src="https://img.shields.io/github/v/release/SmelterLabs/EveryBox?style=flat-square&color=2563EB&label=Release" alt="Latest Release" /></a>
     <img src="https://img.shields.io/badge/Android-Phone%20%26%20Tablet%20Companion-059669?style=flat-square&logo=android&logoColor=white" alt="Android Phone & Tablet Companion" />
     <img src="https://img.shields.io/badge/MCP-Prompt--Injection%20Firewall-DC2626?style=flat-square" alt="MCP Prompt-Injection Firewall" />
     <img src="https://img.shields.io/badge/Private%20AI-%240%20Extra%20Cost-6D28D9?style=flat-square" alt="Private AI $0 Extra Cost" />
@@ -14,7 +14,7 @@
   </p>
 
   <p>
-    <a href="https://github.com/SmelterLabs/EveryBox/releases/latest"><strong>Download for Windows</strong></a> ·
+    <a href="https://github.com/SmelterLabs/EveryBox/releases/latest"><strong>Download for Windows or Linux</strong></a> ·
     <a href="#why-you-need-everybox">Why EveryBox?</a> ·
     <a href="#built-in-mcp-prompt-injection-firewall-for-ai-agents">MCP Firewall</a> ·
     <a href="#top-10-features-ranked-by-impact">Top 10 Features</a> ·
@@ -149,7 +149,7 @@ Switch between **EveryBox**, **Classic Outlook** (ribbon, Favorites, Focused/Oth
 Engineered to feel instantaneous even on large, multi-year mailboxes: ~1-second cold startup, local SQLite + FTS5 full-text and natural-language search (`"pdf from maya last week"`), overflow-free message table layout (bodies stored last so folder listing never churns disk), zero-dependency virtualized `ThreadList`, granular UI topic updates, and isolated per-pane React error boundaries (`Reload pane` recovery). **IMAP IDLE push** and configurable Gmail polling bring new mail in fast, while a persistent SQLite **remote mutation outbox**, IMAP `UIDVALIDITY` reconciliation, Windows sleep/wake recovery, and 1-click **Reconnect / Retry** sync health keep every action reliable.
 
 ### 9. Commercial-Grade Privacy & Anti-Phishing Protection
-All synced mail, calendar events, Habit Learning profiles, and search indexes stay on your machine (`%APPDATA%\everybox\`), with credentials encrypted via Windows **DPAPI** (`Electron safeStorage`) and Android Keystore / SQLCipher on mobile. Ships with Shadow-DOM sanitized HTML email rendering, tracking-pixel stripping, default remote-image blocking with a revocable **Trusted Image Senders** list, `Opens <host>` link tooltips with `userinfo@host` anti-phishing blocking, scam and lookalike sender warnings, Mark-of-the-Web protected attachment opening, and native confirmation gates before destructive actions or switching to cloud/CLI AI.
+All synced mail, calendar events, Habit Learning profiles, and search indexes stay on your machine (`%APPDATA%\everybox\`, or `~/.config/everybox/` on Linux), with credentials encrypted via Windows **DPAPI** or the Linux desktop keyring (`Electron safeStorage`) and Android Keystore / SQLCipher on mobile. Ships with Shadow-DOM sanitized HTML email rendering, tracking-pixel stripping, default remote-image blocking with a revocable **Trusted Image Senders** list, `Opens <host>` link tooltips with `userinfo@host` anti-phishing blocking, scam and lookalike sender warnings, Mark-of-the-Web protected attachment opening, and native confirmation gates before destructive actions or switching to cloud/CLI AI.
 
 ### 10. High-Velocity Daily Triage & Everyday Craft
 Turn a 45-minute morning inbox slog into 5 calm minutes: **Today Brief**, full-window keyboard **Triage** (`E` Archive · `H` Snooze · `R` Reply · `J` Next), People vs. Updates split, **1-click 2FA code copy pills** with auto-clean, conditional **"Only If No Reply"** follow-up reminders, **Snooze**, **Undo Send**, **Send Later**, reusable **Snippets** (`Alt+Ctrl+S`), a Gmail-style **minimize-to-bottom Composer dock** with SQLite autosave and synced-draft editing/sending across desktop and mobile, pop-out thread windows, multi-select (`Ctrl/Cmd+Click`, `Shift+Click`, `Shift+Arrow`), per-message folder tags in multi-folder conversations, draggable pane splitters, 1-click Subscriptions Unsubscribe, customizable shortcuts, and a built-in **Stable / Main in-app updater**.
@@ -171,12 +171,12 @@ Turn a 45-minute morning inbox slog into 5 calm minutes: **Today Brief**, full-w
 
 ## Quick Start
 
-> **Download the latest Windows build** directly from **[GitHub Releases](https://github.com/SmelterLabs/EveryBox/releases/latest)** (NSIS installer & portable `.exe`) — or run from source below.
+> **Download the latest build** directly from **[GitHub Releases](https://github.com/SmelterLabs/EveryBox/releases/latest)**: an installer or portable `.exe` for Windows, or a `.deb` for Zorin OS, Ubuntu, Linux Mint and other Debian-based systems (64-bit Intel or AMD) — or run from source below.
 >
 > **Explore immediately with Demo Mode:** On first launch (before connecting any real accounts), EveryBox seeds realistic sample Gmail & IMAP accounts, threads, and calendar events so you can test Workspaces, Combined Calendar, Classic Outlook mode, Triage, Voice Personas, MCP filtering, and AI workflows with zero risk. Demo data clears automatically as soon as you connect your first real account.
 
 ### Prerequisites (From Source)
-- **Windows 10 / 11**
+- **Windows 10 / 11**, or a 64-bit Debian-based Linux desktop
 - **Node.js 22+** (uses built-in `node:sqlite`)
 - *(Optional)* **Ollama** or **LM Studio** for 100% local AI inference
 
@@ -188,12 +188,13 @@ npm install
 npm run dev
 ```
 
-### Build & Package for Windows
+### Build & Package
 ```powershell
 npm run typecheck  # TypeScript check (main + renderer)
 npm test           # Vitest suite
 npm run build      # Production build -> out/
-npm run package    # Windows NSIS installer & portable .exe -> dist/
+npm run package    # On Windows: NSIS installer & portable .exe -> dist/
+npm run package:linux  # On Linux: .deb package -> dist/
 ```
 
 Or double-click `launch-everybox.bat` after building to launch the production Electron app directly. For the Android phone & tablet companion in `apps/mobile`, run `npm run mobile:typecheck` or `npm run mobile:android`.

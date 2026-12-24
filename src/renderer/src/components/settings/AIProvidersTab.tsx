@@ -887,7 +887,7 @@ export const AIProvidersTab: React.FC<AIProvidersTabProps> = ({
                 <div className="space-y-3">
                   <div className="space-y-2">
                     <label className="block text-[12px]" style={{ color: 'var(--text-muted)' }}>
-                      API Key (stored encrypted in Windows DPAPI)
+                      API Key (stored encrypted on this computer)
                     </label>
                     <div className="flex gap-2">
                       <input
@@ -902,7 +902,11 @@ export const AIProvidersTab: React.FC<AIProvidersTabProps> = ({
                         type="button"
                         onClick={async () => {
                           if (!apiKeyInput.trim()) return
-                          await window.glassmail.setSecret(`ai_key:${draft.ai.provider}`, apiKeyInput.trim())
+                          const res = await window.glassmail.setSecret(`ai_key:${draft.ai.provider}`, apiKeyInput.trim())
+                          if (!res.ok) {
+                            showToast(res.error || 'The key could not be saved.', undefined, 10_000)
+                            return
+                          }
                           setApiKeyInput('')
                           showToast(`Saved ${draft.ai.provider} key securely`)
                           void runLocalAIDetection({
@@ -1155,7 +1159,11 @@ export const AIProvidersTab: React.FC<AIProvidersTabProps> = ({
                           if (!trimmed) return
                           setSavingDecisionKey(true)
                           try {
-                            await window.glassmail.saveDecisionApiKey(decisionKeyMeta.keyProvider, trimmed)
+                            const res = await window.glassmail.saveDecisionApiKey(decisionKeyMeta.keyProvider, trimmed)
+                            if (!res.ok) {
+                              showToast(res.error || 'The key could not be saved.', undefined, 10_000)
+                              return
+                            }
                             setDecisionApiKeyInput('')
                             setDecisionTestResult(null)
                             showToast(`Saved ${decisionKeyMeta.label} securely`)
