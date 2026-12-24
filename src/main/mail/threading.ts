@@ -112,7 +112,7 @@ export function dedupeThreadMessages(messages: Message[], exactOnly = false): Me
  * - Deleting from Trash or Junk takes the messages that are in that folder.
  * - Marking as junk takes the Inbox messages (or, when there are none, those of the folder it is shown
  *   in), and a move out of Junk takes the junk ones, so filed mail is never carried in or out of Junk.
- * Everything else acts on the whole conversation, except that on IMAP a Sent copy stays in Sent
+ * Everything else acts on the whole conversation, except that outside Gmail a Sent copy stays in Sent
  * (`sentStays`) unless the conversation is shown there, or the rest of it is in Trash already and it is
  * deleted once more: that is how a reply is deleted from the Sent list.
  */
@@ -141,7 +141,7 @@ export function messagesActedOn<T extends { folderRole: Folder['role']; folderNa
 }
 
 /** Whether a conversation's Sent copies stay in Sent when the rest of it is filed (`sentStays` above). */
-export const sentCopiesStay = (provider: string): boolean => provider === 'imap' || provider === 'microsoft'
+export const sentCopiesStay = (provider: string): boolean => provider !== 'gmail'
 
 // A message that only shares a subject with a thread joins it only if that thread was active this recently
 export const SUBJECT_JOIN_WINDOW_MS = 30 * 24 * 60 * 60 * 1000

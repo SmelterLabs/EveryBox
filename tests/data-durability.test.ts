@@ -12,7 +12,8 @@ const mocks = vi.hoisted(() => ({
   getAuthorizedGoogleClient: vi.fn(),
   mutateImapMessages: vi.fn(),
   sendImapSmtpMessage: vi.fn(),
-  syncImapAccount: vi.fn()
+  syncImapAccount: vi.fn(),
+  mutateOutlookComMessages: vi.fn()
 }))
 
 vi.mock('../src/main/mail/gmail-sync', async (importOriginal) => ({
@@ -22,6 +23,11 @@ vi.mock('../src/main/mail/gmail-sync', async (importOriginal) => ({
   trashGmailMessages: (...args: unknown[]) => mocks.trashGmailMessages(...args),
   sendGmailMessage: (...args: unknown[]) => mocks.sendGmailMessage(...args),
   syncGmailAccount: (...args: unknown[]) => mocks.syncGmailAccount(...args)
+}))
+
+vi.mock('../src/main/mail/outlook-com-sync', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../src/main/mail/outlook-com-sync')>()),
+  mutateOutlookComMessages: (...args: unknown[]) => mocks.mutateOutlookComMessages(...args)
 }))
 
 vi.mock('../src/main/mail/gmail-oauth', () => ({
@@ -126,6 +132,7 @@ describe('Step 1 data durability & draft protection', () => {
     mocks.mutateImapMessages.mockReset().mockResolvedValue(new Map())
     mocks.sendImapSmtpMessage.mockReset().mockResolvedValue(undefined)
     mocks.syncImapAccount.mockReset().mockResolvedValue({ synced: 0 })
+    mocks.mutateOutlookComMessages.mockReset().mockResolvedValue(undefined)
   })
 
   afterEach(() => {
@@ -994,6 +1001,71 @@ describe('Step 1 data durability & draft protection', () => {
       } finally {
         ;(reopened as unknown as { db: { close(): void } }).db.close()
       }
+    })
+  })
+
+  describe('Sent replies in Classic Outlook', () => {
+    const outlook = makeAccount({ id: 'acc-outlook', provider: 'outlook-local', email: 'user@example.com' })
+    const talk = 'acc-outlook|talk'
+    const add = (id: string, over: Partial<Message> = {}) =>
+      db.upsertMessageAndThread(makeMessage(outlook.id, { id: `acc-outlook|${id}`, remoteId: id, threadId: talk, ...over }), 'talk')
+    const reply = { folderRole: 'sent' as const, folderName: 'Sent', isSent: true, labels: [], from: { name: 'User', email: 'user@example.com' } }
+    const filed = (from = db) =>
+      Object.fromEntries(from.getThreadDetail(talk, { includeDuplicates: true })!.messages.map((m) => [m.remoteId, [m.folderRole, m.isSent]]))
+    /** The items Outlook was asked to change, by what was done with them. */
+    const asked = () => mocks.mutateOutlookComMessages.mock.calls.map(([, o]) => [o.action, ...o.entryIds])
+
+    beforeEach(() => {
+      db.upsertAccount(outlook)
+      add('question', { date: Date.now() - 90_000 })
+      add('reply', reply)
+    })
+
+    it.each([
+      ['archive', undefined, 'archive', 'Archive'],
+      ['move', 'custom', 'custom', 'Clients'],
+      ['move', 'trash', 'trash', 'Trash']
+    ] as const)('stay in Sent, marked as sent, when the conversation goes by "%s" to %s', async (action, target, role, name) => {
+      const before = moveSnapshot(db.getThreadDetail(talk, { includeDuplicates: true })!)
+      db.moveThreads([talk], role, name)
+      await syncManager.syncThreadMutationToRemote([talk], action, target, [before], name)
+      expect(asked()).toEqual([[action, 'question']])
+      expect(filed()).toEqual({ question: [role, false], reply: ['sent', true] })
+
+      // The next start checks which mail is marked as sent
+      const reopened = new GlassmailDB(dir)
+      expect(filed(reopened)).toEqual({ question: [role, false], reply: ['sent', true] })
+      ;(reopened as unknown as { db: { close(): void } }).db.close()
+    })
+
+    it('can still be deleted from the Sent list', async () => {
+      const before = moveSnapshot(db.getThreadDetail(talk, { includeDuplicates: true })!)
+      db.moveThreads([talk], 'trash', 'Trash')
+      await syncManager.syncThreadMutationToRemote([talk], 'move', 'trash', [before])
+      expect(asked()).toEqual([['move', 'question']])
+      // Listed in Sent after the rest is in Trash: deleted once more, it goes too
+      const snapshot = moveSnapshot(db.getThreadDetail(talk, { includeDuplicates: true })!)
+      db.moveThreads([talk], 'trash', 'Trash')
+      await syncManager.syncThreadMutationToRemote([talk], 'move', 'trash', [snapshot])
+      expect(asked()[1]).toContain('reply')
+      expect(filed().reply[0]).toBe('trash')
+
+      // A message that was answered by nobody is a conversation of its own in Sent
+      db.upsertMessageAndThread(makeMessage(outlook.id, { ...reply, id: 'acc-outlook|alone', remoteId: 'alone', threadId: 'acc-outlook|alone' }), 'alone')
+      const alone = moveSnapshot(db.getThreadDetail('acc-outlook|alone', { includeDuplicates: true })!)
+      db.moveThreads(['acc-outlook|alone'], 'trash', 'Trash')
+      await syncManager.syncThreadMutationToRemote(['acc-outlook|alone'], 'move', 'trash', [alone])
+      expect(asked()[2]).toEqual(['move', 'alone'])
+    })
+
+    it('stay when Trash is emptied before Outlook was told of the move there', async () => {
+      const before = moveSnapshot(db.getThreadDetail(talk, { includeDuplicates: true })!)
+      mocks.mutateOutlookComMessages.mockRejectedValueOnce(new Error('ETIMEDOUT'))
+      db.moveThreads([talk], 'trash', 'Trash')
+      await syncManager.syncThreadMutationToRemote([talk], 'move', 'trash', [before])
+      const emptied = db.deleteMessagesInFolder([talk], 'trash')
+      await syncManager.syncThreadMutationToRemote([talk], 'delete', undefined, emptied)
+      expect(asked().at(-1)).toEqual(['delete', 'question'])
     })
   })
 })

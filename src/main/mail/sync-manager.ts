@@ -1549,8 +1549,14 @@ export class SyncManager {
       return
     }
 
+    // A delete with an Inbox source took over a move to Trash that never reached the server, so like that move
+    // it leaves the Sent copies
+    const sent = new Set(
+      action === 'delete' && sourceRole === 'inbox' ? messageFolders.filter((m) => m.folderRole === 'sent').map((m) => m.remoteId) : []
+    )
+
     if (account.provider === 'outlook-local') {
-      const entryIds = messageRemoteIds.filter((id) => Boolean(id) && !id.startsWith('local-draft-'))
+      const entryIds = messageRemoteIds.filter((id) => Boolean(id) && !id.startsWith('local-draft-') && !sent.has(id))
       if (entryIds.length === 0) return
       await mutateOutlookComMessages(account, {
         entryIds,
@@ -1562,11 +1568,6 @@ export class SyncManager {
     }
 
     if (account.provider === 'microsoft') {
-      // A delete with an Inbox source took over a move to Trash that never reached the server, so like that move
-      // it leaves the Sent copies
-      const sent = new Set(
-        action === 'delete' && sourceRole === 'inbox' ? messageFolders.filter((m) => m.folderRole === 'sent').map((m) => m.remoteId) : []
-      )
       await mutateMicrosoftMessages(account, createGraphClient(account.id, this.secrets), this.db, {
         remoteIds: messageRemoteIds.filter((id) => !sent.has(id)),
         action,
