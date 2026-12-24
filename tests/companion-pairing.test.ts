@@ -19,7 +19,7 @@ vi.mock('../apps/mobile/modules/everybox-mail-native/src', () => ({
 
 import { CompanionBridge, type ConfirmPairing } from '../src/main/companion/bridge'
 import type { StoredAccount } from '../apps/mobile/src/db/mobileDatabase'
-import { companionTrustedSenders, pairWithDesktopBridge, saveCompanionToken } from '../apps/mobile/src/sync/companionClient'
+import { askCompanionAssistant, companionTrustedSenders, pairWithDesktopBridge, saveCompanionToken } from '../apps/mobile/src/sync/companionClient'
 import {
   agreePairing,
   newPairingKeys,
@@ -309,5 +309,19 @@ describe('another app on the phone that caught the pairing link', () => {
     expect(openPairingAnswer(secret, reply.body.answer)).toBeNull()
     const agreed = agreePairing(keys.secretKey, keys.publicKey, String(offer.body.desktopKey), 'phone')!
     expect(openPairingAnswer(agreed.key, reply.body.answer)).toMatchObject({ deviceId: expect.any(String), deviceKey: expect.any(String) })
+  })
+})
+
+describe('the assistant on the phone', () => {
+  it('does not ask when none of the accounts shown is on the computer: an older one would answer from all of them', async () => {
+    const requests: string[] = []
+    const desktop = await listen(createServer((req, res) => (requests.push(String(req.url)), void res.end('{}'))))
+    await saveCompanionToken('phone-acc', { deviceId: 'd', key: randomBytes(32).toString('base64url'), desktopId: 'x' })
+    const account = { id: 'phone-acc', provider: 'companion', imapHost: desktop, username: 'acc-1' } as StoredAccount
+    const ask = (desktopAccountIds: string[]) => askCompanionAssistant(account, { question: 'What is new?', history: [], desktopAccountIds })
+    await expect(ask([])).rejects.toThrow(/accounts you are showing are not on your computer/)
+    expect(requests).toEqual([])
+    await expect(ask(['acc-1'])).rejects.toThrow()
+    expect(requests.length).toBeGreaterThan(0)
   })
 })

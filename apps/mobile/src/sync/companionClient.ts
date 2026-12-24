@@ -1393,6 +1393,10 @@ export async function askCompanionAssistant(
     about?: { subject: string; text: string }
   }
 ): Promise<AssistantResponse> {
+  // An older desktop takes an empty list for all its accounts, which the person has just filtered out
+  if (input.desktopAccountIds.length === 0) {
+    throw new Error('The accounts you are showing are not on your computer, which answers for the assistant. Show another account or all accounts, then ask again.')
+  }
   const data = await bridgeCall(
     account,
     '/assistant/ask',
