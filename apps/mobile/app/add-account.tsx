@@ -35,7 +35,7 @@ import {
 import { useMobileStore } from '../src/store/useMobileStore'
 import {
   DEFAULT_GOOGLE_ANDROID_CLIENT_ID,
-  getOAuthRedirectUri
+  oauthRedirectUri
 } from '../src/sync/oauthClients'
 import { AccountBadge } from '../src/components/AccountBadge'
 
@@ -67,11 +67,11 @@ export default function AddAccountScreen() {
   )
   const isOAuthPreset =
     initialPreset?.provider === 'gmail' || initialPreset?.provider === 'microsoft'
-  const redirectUri = useMemo(() => getOAuthRedirectUri(), [])
 
   const [oauthClientId, setOauthClientId] = useState(
     initialPreset?.provider === 'gmail' ? DEFAULT_GOOGLE_ANDROID_CLIENT_ID : ''
   )
+  const redirectUri = oauthRedirectUri(initialPreset?.provider === 'gmail' ? 'gmail' : 'microsoft', oauthClientId)
   const [name, setName] = useState('')
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
@@ -301,7 +301,9 @@ export default function AddAccountScreen() {
             </View>
 
             <Pressable
+              disabled={!redirectUri}
               onPress={async () => {
+                if (!redirectUri) return
                 await Clipboard.setStringAsync(redirectUri)
                 void Haptics.selectionAsync()
                 showToast('Copied redirect URI', undefined, 2000)
@@ -314,11 +316,11 @@ export default function AddAccountScreen() {
               <View style={styles.hintHeader}>
                 <Copy size={14} color={theme.accentText} />
                 <Text style={[styles.hintTitle, { color: theme.accentText }]}>
-                  Redirect URI (tap to copy)
+                  {redirectUri ? 'Redirect URI (tap to copy)' : 'Redirect URI'}
                 </Text>
               </View>
               <Text style={[styles.hintBody, { color: theme.textSecondary, fontFamily: 'monospace' }]}>
-                {redirectUri}
+                {redirectUri ?? 'Enter the client ID above to see the address.'}
               </Text>
             </Pressable>
           </>
