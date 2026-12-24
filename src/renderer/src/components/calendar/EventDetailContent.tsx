@@ -115,10 +115,12 @@ export const EventDetailContent: React.FC<EventDetailContentProps> = ({
   const organizer = useMemo(() => getOrganizerInfo(ev), [ev])
   const rsvpInfo = useMemo(() => getUserRsvpInfo(item), [item])
   const attachments = ev.attachments || []
-  // Only Google gives a link to its own page for the event. Any other is what the event's author wrote.
+  // Google and Microsoft give a link to their own page for the event. Any other is what the event's author wrote.
   const eventLink = ev.htmlLink ? safeUrl(ev.htmlLink) : null
   const eventLinkHost = eventLink ? meetingLinkHost(eventLink) : ''
-  const isProviderLink = ev.source === 'google' && /^(?:www|calendar)\.google\.com$/.test(eventLinkHost)
+  const isProviderLink =
+    (ev.source === 'google' && /^(?:www|calendar)\.google\.com$/.test(eventLinkHost)) ||
+    (ev.source === 'microsoft' && /^outlook\.(?:live|office|office365)\.com$/.test(eventLinkHost))
 
   const descriptionSource = ev.descriptionHtml || ev.description || ''
   const richLines = useMemo(() => parseRichDescription(descriptionSource), [descriptionSource])

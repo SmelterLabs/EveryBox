@@ -654,7 +654,11 @@ export const CalendarView: React.FC = () => {
       .map((a) => ({
         accountId: a.id,
         accountName: a.name || a.email,
-        source: (a.provider === 'gmail' ? 'google' : a.provider === 'outlook-local' ? 'outlook-local' : 'caldav') as CalendarSyncError['source'],
+        source: (a.provider === 'gmail'
+          ? 'google'
+          : a.provider === 'outlook-local' || a.provider === 'microsoft'
+            ? a.provider
+            : 'caldav') as CalendarSyncError['source'],
         error: a.calendarSyncError!
       }))
   }, [syncErrors, accounts])

@@ -466,12 +466,12 @@ export const AppearanceTab: React.FC<AppearanceTabProps> = ({
         />
       </div>
 
-      {/* Check Gmail for New Mail */}
+      {/* Check Gmail and Microsoft for New Mail */}
       <div>
-        <label className="mb-1 block text-[13px] font-semibold">Check Gmail for New Mail</label>
+        <label className="mb-1 block text-[13px] font-semibold">Check Gmail and Microsoft for New Mail</label>
         <p className="mb-2 text-[12px]" style={{ color: 'var(--text-muted)' }}>
-          IMAP accounts show new mail the moment it arrives. Gmail accounts are checked on this timer; a shorter time
-          shows sign-in codes sooner and uses a little more network data.
+          IMAP accounts show new mail the moment it arrives. Gmail and Microsoft accounts are checked on this
+          timer; a shorter time shows sign-in codes sooner and uses a little more network data.
         </p>
         <select
           value={draft.gmailCheckSeconds}

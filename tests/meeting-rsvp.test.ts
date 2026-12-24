@@ -233,7 +233,7 @@ describe('answering an invite, per account type', () => {
   })
 
   it('refuses an account type that cannot answer invites', async () => {
-    const manager = store(account({ provider: 'microsoft' }), invite())
+    const manager = store(account({ provider: 'companion' }), invite())
     expect(await manager.respondToInvite('acc-1|thread-1', 'acc-1|msg-1', 'accepted')).toEqual({
       ok: false,
       error: 'RSVP is not supported for this account type.'
@@ -339,10 +339,10 @@ describe('cancellation and removed-attendee detection', () => {
   it('decides the card actions per account type and state', () => {
     const acts = (inv: CalendarInvite, acc: Partial<Account> = {}, extra = {}) =>
       getInviteCardActions({ invite: inv, account: account(acc), ...extra })
-    for (const provider of ['outlook-local', 'gmail', 'imap'] as const) {
+    for (const provider of ['outlook-local', 'gmail', 'imap', 'microsoft'] as const) {
       expect(acts(invite(), { provider }).canRsvp).toBe(true)
     }
-    expect(acts(invite(), { provider: 'microsoft' }).canRsvp).toBe(false)
+    expect(acts(invite(), { provider: 'companion' }).canRsvp).toBe(false)
     expect(acts(invite({ organizerEmail: ME })).canRsvp).toBe(false)
     expect(acts(invite({ method: 'REPLY' })).canRsvp).toBe(false)
     expect(acts(invite({ calendarMismatch: true })).canRsvp).toBe(false)

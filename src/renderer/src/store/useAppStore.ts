@@ -295,7 +295,7 @@ interface AppState {
   confirmDialog: ConfirmDialogState | null
   settingsOpen: boolean
   settingsInitialTab: 'accounts' | 'phone' | 'ai' | 'general' | 'themes' | 'shortcuts' | 'privacy' | 'snippets' | 'mcp' | 'updates'
-  settingsInitialSection: 'gmail' | 'imap' | 'outlook' | null
+  settingsInitialSection: 'gmail' | 'microsoft' | 'imap' | 'outlook' | null
   composer: ComposerState
   toast: {
     id: number

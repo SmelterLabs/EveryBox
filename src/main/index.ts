@@ -48,6 +48,8 @@ import {
   saveOutlookComAttachment,
   sendOrSaveOutlookComMessage
 } from './mail/outlook-com-sync'
+import { createGraphClient, microsoftClientId, microsoftSecretKey, runMicrosoftSignIn } from './mail/microsoft-graph'
+import { fetchMicrosoftAttachment, saveMicrosoftDraft } from './mail/microsoft-sync'
 import { SyncManager, moveSnapshot, type ThreadMutationSnapshot } from './mail/sync-manager'
 import { harvestContacts } from './mail/contact-harvester'
 import { CalendarManager } from './calendar/calendar-manager'
@@ -844,6 +846,7 @@ function registerIpc(): void {
     db.deleteAccount(id)
     tidySearchIndex(() => true)
     secrets.delete(`google_tokens:${id}`)
+    secrets.delete(microsoftSecretKey(id))
     secrets.delete(`imap_pass:${id}`)
     secrets.delete(`smtp_pass:${id}`)
     secrets.delete(`caldav_pass:${id}`)
@@ -925,6 +928,47 @@ function registerIpc(): void {
       // Kick off mail + calendar sync in background
       void syncManager
         .syncAccount(id)
+        .then(() => calendarManager.syncAllCalendars())
+        .then(() => broadcastDataUpdated(['calendar', 'accounts']))
+      return { ok: true, accountId: id, email }
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) }
+    }
+  })
+
+  ipcMain.handle('accounts:connect-microsoft', async (event, loginHint?: unknown) => {
+    const clientId = microsoftClientId(db.getSettings())
+    if (!clientId) return { ok: false, needsClientId: true, error: 'This version of EveryBox needs a Microsoft Client ID first.' }
+    try {
+      const { email, name, tokens } = await runMicrosoftSignIn(clientId, typeof loginHint === 'string' ? loginHint : undefined)
+      const existing = db.listAccounts().find((a) => !a.isDemo && a.email.toLowerCase() === email)
+      if (existing && existing.provider !== 'microsoft') {
+        return {
+          ok: false,
+          error: `${email} is already connected ${existing.provider === 'outlook-local' ? 'through Classic Outlook' : 'another way'}. Remove that account first to sign in with Microsoft instead.`
+        }
+      }
+      db.clearDemoAccounts()
+      const accounts = db.listAccounts()
+      const id = existing?.id || `microsoft-${randomUUID().slice(0, 8)}`
+      secrets.set(microsoftSecretKey(id), JSON.stringify(tokens))
+      if (!existing?.isEnabled) askToShareWithAgents(event.sender, { id, email })
+      db.upsertAccount({
+        ...existing,
+        id,
+        provider: 'microsoft',
+        name: existing?.name || name,
+        email,
+        color: existing?.color || ACCOUNT_COLORS[accounts.length % ACCOUNT_COLORS.length],
+        signatureHtml: existing?.signatureHtml ?? '',
+        isEnabled: true,
+        isDemo: false,
+        calendarEnabled: existing?.calendarEnabled ?? true,
+        syncStatus: 'syncing'
+      })
+      broadcastDataUpdated(['accounts', 'folders'])
+      void syncManager
+        .syncAccount(id, { ignoreGenericBackoff: true })
         .then(() => calendarManager.syncAllCalendars())
         .then(() => broadcastDataUpdated(['calendar', 'accounts']))
       return { ok: true, accountId: id, email }
@@ -1271,7 +1315,7 @@ function registerIpc(): void {
       const cleanTargetId = targetAccountId.trim()
       const cleanFolderName = typeof folderName === 'string' ? folderName.trim() || undefined : undefined
       const targetAccount = db.getAccount(cleanTargetId)
-      if (targetAccount && targetAccount.isEnabled && targetAccount.provider !== 'outlook-local') {
+      if (targetAccount && targetAccount.isEnabled && targetAccount.provider !== 'outlook-local' && targetAccount.provider !== 'microsoft') {
         const crossDetails = cleanIds
           .map((id) => db.getThreadMetadata(id, { includeDuplicates: false }))
           .filter((d): d is NonNullable<typeof d> =>
@@ -1533,6 +1577,19 @@ function registerIpc(): void {
         } catch {
           // Outlook COM unavailable: keep local draft safely persisted in SQLite
         }
+      } else if (acc.provider === 'microsoft') {
+        try {
+          const saved = await saveMicrosoftDraft(
+            createGraphClient(acc.id, secrets),
+            safePayload,
+            prevDraftRemoteId && !prevDraftRemoteId.startsWith('local-draft-') ? prevDraftRemoteId : undefined
+          )
+          draftRemoteId = saved.id
+          draftThreadId = `${acc.id}|${saved.conversationId}`
+          draftMessageId = `${acc.id}|${saved.id}`
+        } catch {
+          // Offline or transient Microsoft error: keep local draft safely persisted in SQLite
+        }
       }
     }
 
@@ -1765,6 +1822,10 @@ function registerIpc(): void {
         )
         if (!auth) return { ok: false, error: 'Gmail authorization missing.' }
         const buf = await fetchGmailAttachment(auth, input.remoteMessageId, input.remoteAttachmentId)
+        if (buf.length === 0) return { ok: false, error: 'Attachment was empty.' }
+        await writeFile(dest, buf)
+      } else if (account.provider === 'microsoft' && input.remoteMessageId && input.remoteAttachmentId) {
+        const buf = await fetchMicrosoftAttachment(createGraphClient(account.id, secrets), input.remoteMessageId, input.remoteAttachmentId)
         if (buf.length === 0) return { ok: false, error: 'Attachment was empty.' }
         await writeFile(dest, buf)
       } else if (account.provider === 'imap' && input.remoteMessageId) {

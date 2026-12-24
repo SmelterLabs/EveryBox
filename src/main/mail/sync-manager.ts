@@ -68,8 +68,20 @@ import {
   sendOrSaveOutlookComMessage,
   syncOutlookComAccount
 } from './outlook-com-sync'
+import { createGraphClient, GraphError } from './microsoft-graph'
+import {
+  createMicrosoftFolder,
+  deleteMicrosoftDraft,
+  deleteMicrosoftFolder,
+  fetchMicrosoftRawMessage,
+  moveMicrosoftFolder,
+  mutateMicrosoftMessages,
+  renameMicrosoftFolder,
+  sendMicrosoftMessage,
+  syncMicrosoftAccount
+} from './microsoft-sync'
 import { buildRfc822FromMessage, MaybeSentError, withoutAuthResults, type Rfc822AttachmentInput } from './rfc822-builder'
-import { dedupeThreadMessages, messagesActedOn } from './threading'
+import { dedupeThreadMessages, messagesActedOn, sentCopiesStay } from './threading'
 
 export interface ThreadMutationSnapshot {
   threadId: string
@@ -469,7 +481,7 @@ function mutationMessages(
     thread,
     action === 'delete' ? 'delete' : 'move',
     action === 'move' ? targetRole : action === 'trash' ? 'trash' : undefined,
-    provider === 'imap'
+    sentCopiesStay(provider)
   )
   return { messageRemoteIds: covered.map((m) => m.remoteId), messageFolders: covered }
 }
@@ -553,12 +565,12 @@ export class SyncManager {
       this.watchImapInboxes()
     }, BACKGROUND_SYNC_INTERVAL_MS)
 
-    // New mail in between: IMAP servers announce it (watchImapInboxes); Gmail is asked on a short timer.
+    // New mail in between: IMAP servers announce it (watchImapInboxes); Gmail and Microsoft are asked on a short timer.
     // The timer re-reads the setting each round, so a change in Settings applies without a restart.
     const scheduleGmailCheck = (): void => {
       this.gmailCheckTimer = setTimeout(() => {
         scheduleGmailCheck()
-        void this.checkGmailForNewMail()
+        void this.checkForNewMail()
       }, this.db.getSettings().gmailCheckSeconds * 1000)
     }
     scheduleGmailCheck()
@@ -651,13 +663,16 @@ export class SyncManager {
     }
   }
 
-  /** Asks Gmail's change feed what is new (one small request per account when nothing is). */
-  private async checkGmailForNewMail(): Promise<void> {
+  /** Asks the change feeds of Gmail and Microsoft what is new (one small request per account when nothing is). */
+  private async checkForNewMail(): Promise<void> {
     const accounts = this.db
       .listAccounts()
-      .filter((a) => a.provider === 'gmail' && a.isEnabled && !a.isDemo && !this.pendingRemoteMutations.get(a.id))
+      .filter(
+        (a) =>
+          (a.provider === 'gmail' || a.provider === 'microsoft') && a.isEnabled && !a.isDemo && !this.pendingRemoteMutations.get(a.id)
+      )
     if (accounts.length === 0) return
-    await Promise.all(accounts.map((a) => this.syncAccount(a.id, { quiet: true })))
+    await Promise.all(accounts.map((a) => this.syncAccount(a.id, { quiet: true, inboxOnly: true })))
     // Quiet checks repaint the window only when mail changed; this keeps "last synced" in the sidebar current
     if (Date.now() - this.lastQuietBroadcastAt >= 30_000) {
       this.lastQuietBroadcastAt = Date.now()
@@ -754,6 +769,21 @@ export class SyncManager {
           } finally {
             this.inFlightFolders.delete(key)
           }
+        } else if (account.provider === 'microsoft') {
+          const folder = dueFolders[0]
+          const key = `${account.id}|${(folder.path || folder.remoteId || folder.name).toLowerCase()}`
+          if (this.inFlightFolders.has(key)) continue
+          this.inFlightFolders.add(key)
+          try {
+            totalSynced += (await syncMicrosoftAccount(account, createGraphClient(account.id, this.secrets), this.db, folder)).synced
+            this.db.markFolderSynced(folder.id)
+          } catch (err) {
+            if (!this.pauseWhenMicrosoftLimits(account, err)) {
+              console.warn('[EveryBox backfill Microsoft]', account.email, folder.name, err instanceof Error ? err.message : err)
+            }
+          } finally {
+            this.inFlightFolders.delete(key)
+          }
         }
       }
 
@@ -765,9 +795,18 @@ export class SyncManager {
     }
   }
 
+  /** Waits as long as Microsoft asks for when it says a mailbox was asked too much; whether that was the error. */
+  private pauseWhenMicrosoftLimits(account: Account, err: unknown): boolean {
+    if (!(err instanceof GraphError) || !err.retryAt) return false
+    const msg = `Microsoft asked EveryBox to slow down — paused until ${formatRetryTime(err.retryAt)}`
+    this.db.updateAccountSyncState(account.id, 'error', msg, err.retryAt, (account.syncConsecutiveErrors || 0) + 1, 'rate_limit')
+    this.onSyncUpdate(['accounts'])
+    return true
+  }
+
   private isRateLimitBackoff(account: Account): boolean {
     return Boolean(
-      account.provider === 'gmail' &&
+      (account.provider === 'gmail' || account.provider === 'microsoft') &&
         account.syncBackoffUntil &&
         Date.now() < account.syncBackoffUntil &&
         (account.syncErrorKind === 'rate_limit' || account.syncError?.startsWith('Gmail rate-limited'))
@@ -836,9 +875,9 @@ export class SyncManager {
     opts?: {
       ignoreGenericBackoff?: boolean
       ignoreRateLimit?: boolean
-      /** No "syncing" state and no window repaint unless something changed (the frequent Gmail check). */
+      /** No "syncing" state and no window repaint unless something changed (the frequent check for new mail). */
       quiet?: boolean
-      /** IMAP: read only the Inbox (the server just announced new mail there). */
+      /** IMAP and Microsoft: read only the Inbox. */
       inboxOnly?: boolean
     }
   ): Promise<{ ok: boolean; synced: number; error?: string; errorKind?: SyncErrorKind }> {
@@ -891,6 +930,9 @@ export class SyncManager {
       } else if (account.provider === 'outlook-local') {
         const res = await syncOutlookComAccount(account, this.db)
         synced = res.synced
+      } else if (account.provider === 'microsoft') {
+        const inbox = opts?.inboxOnly ? this.db.listFolders([accountId]).find((f) => f.role === 'inbox') : undefined
+        synced = (await syncMicrosoftAccount(account, createGraphClient(account.id, this.secrets), this.db, inbox)).synced
       } else {
         const inbox = opts?.inboxOnly
           ? this.db.listFolders([accountId]).find((f) => f.role === 'inbox')
@@ -929,6 +971,9 @@ export class SyncManager {
           this.onSyncUpdate(['accounts'])
           return { ok: false, synced: 0, error: msg, errorKind: 'rate_limit' }
         }
+      }
+      if (this.pauseWhenMicrosoftLimits(account, err)) {
+        return { ok: false, synced: 0, error: this.db.getAccount(accountId)?.syncError, errorKind: 'rate_limit' }
       }
       const msg = err instanceof Error ? err.message : String(err)
       const errorKind = classifySyncError(err, account.provider)
@@ -1062,6 +1107,12 @@ export class SyncManager {
             action: 'deleteDraft'
           }).catch(() => undefined)
         }
+      } else if (account.provider === 'microsoft') {
+        const graph = createGraphClient(account.id, this.secrets)
+        await sendMicrosoftMessage(graph, payload)
+        if (draftRemoteId && !draftRemoteId.startsWith('local-draft-')) {
+          await deleteMicrosoftDraft(graph, draftRemoteId).catch(() => undefined)
+        }
       } else {
         await sendImapSmtpMessage(account, this.secrets, payload, this.db)
         if (draftRemoteId) {
@@ -1146,6 +1197,9 @@ export class SyncManager {
             const res = await syncOutlookComAccount(account, this.db, folder)
             totalSynced += res.synced
             if (!res.cutShort) this.db.markFolderSynced(folder.id)
+          } else if (account.provider === 'microsoft') {
+            totalSynced += (await syncMicrosoftAccount(account, createGraphClient(account.id, this.secrets), this.db, folder)).synced
+            this.db.markFolderSynced(folder.id)
           } else {
             const res = await syncImapAccount(account, this.secrets, this.db, 50, folder)
             totalSynced += res.synced
@@ -1163,6 +1217,7 @@ export class SyncManager {
               return
             }
           }
+          if (this.pauseWhenMicrosoftLimits(account, err)) return
           console.error('[EveryBox syncFolder error]', account.email, folderName, err)
         } finally {
           this.inFlightFolders.delete(folderLockKey)
@@ -1506,6 +1561,21 @@ export class SyncManager {
       return
     }
 
+    if (account.provider === 'microsoft') {
+      // A delete with an Inbox source took over a move to Trash that never reached the server, so like that move
+      // it leaves the Sent copies
+      const sent = new Set(
+        action === 'delete' && sourceRole === 'inbox' ? messageFolders.filter((m) => m.folderRole === 'sent').map((m) => m.remoteId) : []
+      )
+      await mutateMicrosoftMessages(account, createGraphClient(account.id, this.secrets), this.db, {
+        remoteIds: messageRemoteIds.filter((id) => !sent.has(id)),
+        action,
+        targetRole,
+        targetFolderName
+      })
+      return
+    }
+
     if (account.provider === 'imap') {
       // Refresh each message row's own UID from SQLite in case a prior serialized move updated it. UIDs are
       // numbered per folder and a Message-ID can be shared by unrelated messages, so a row is matched only by
@@ -1733,6 +1803,30 @@ export class SyncManager {
         }
         this.onSyncUpdate(['folders'])
         return { ok: true, folder: this.db.getFolderById(folder.id) || folder }
+      } else if (account.provider === 'microsoft') {
+        const parentFolder = input.parentPath ? this.db.getFolderByName(account.id, input.parentPath) : null
+        const remoteId = await createMicrosoftFolder(createGraphClient(account.id, this.secrets), cleanName, parentFolder?.remoteId)
+        const path = parentFolder ? `${parentFolder.path}/${cleanName}` : cleanName
+        const folder: Folder = {
+          id: `${account.id}|${remoteId}`,
+          accountId: account.id,
+          remoteId,
+          name: path,
+          path,
+          parentPath: parentFolder?.path ?? null,
+          delimiter: '/',
+          color: input.color ?? null,
+          icon: input.icon ?? null,
+          role: 'custom',
+          unreadCount: 0,
+          totalCount: 0,
+          isSelectable: true,
+          syncEnabled: true
+        }
+        this.recordFolderMutation(account.id, remoteId, 'create')
+        this.db.upsertFolder(folder)
+        this.onSyncUpdate(['folders'])
+        return { ok: true, folder: this.db.getFolderById(folder.id) || folder }
       } else {
         // IMAP
         const parentFolder = input.parentPath ? this.db.getFolderByName(account.id, input.parentPath) : null
@@ -1851,6 +1945,9 @@ export class SyncManager {
         const updated = this.db.renameFolderCascade(folder.id, nextDisplayName, res.path, res.path, childRenames)
         this.onSyncUpdate(['folders'])
         return { ok: true, folder: updated || undefined }
+      } else if (account.provider === 'microsoft') {
+        await renameMicrosoftFolder(createGraphClient(account.id, this.secrets), folder.remoteId, cleanLeaf)
+        return this.renameMicrosoftFolderHere(folder, folder.parentPath ? `${folder.parentPath}/${cleanLeaf}` : cleanLeaf)
       } else {
         // IMAP
         const nextPath = folder.parentPath ? `${folder.parentPath}${delim}${cleanLeaf}` : cleanLeaf
@@ -1888,6 +1985,17 @@ export class SyncManager {
       if (nextCount <= 0) this.pendingRemoteMutations.delete(account.id)
       else this.pendingRemoteMutations.set(account.id, nextCount)
     }
+  }
+
+  /** A Microsoft folder keeps its id whatever it is called and wherever it is, and so do the folders in it. */
+  private renameMicrosoftFolderHere(folder: Folder, path: string): FolderMutationResult {
+    const inside = this.db.findDescendantFolders(folder).map((d) => {
+      const next = `${path}${d.path.slice(folder.path.length)}`
+      return { folderId: d.id, newName: next, newPath: next, newRemoteId: d.remoteId }
+    })
+    const updated = this.db.renameFolderCascade(folder.id, path, path, folder.remoteId, inside)
+    this.onSyncUpdate(['folders'])
+    return { ok: true, folder: updated || undefined }
   }
 
   reorderFolders(accountId: string, orderedFolderIds: string[]): { ok: boolean } {
@@ -2008,6 +2116,9 @@ export class SyncManager {
         const updated = this.db.renameFolderCascade(folder.id, nextDisplayName, res.path, res.path, childRenames)
         this.onSyncUpdate(['folders'])
         return { ok: true, folder: updated || undefined }
+      } else if (account.provider === 'microsoft') {
+        await moveMicrosoftFolder(createGraphClient(account.id, this.secrets), folder.remoteId, targetParent?.remoteId)
+        return this.renameMicrosoftFolderHere(folder, targetParent ? `${targetParent.path}/${leaf}` : leaf)
       } else {
         // IMAP: preserve INBOX.<prefix> namespace if the server stores top-level folders under INBOX
         const usesInboxPrefix = folder.path.toLowerCase().startsWith(`inbox${delim.toLowerCase()}`)
@@ -2107,6 +2218,8 @@ export class SyncManager {
       } else if (account.provider === 'outlook-local') {
         const res = await deleteOutlookFolder(account, folder.path, { moveMessagesToRole, deleteChildren })
         if (!res.ok) return { ok: false, error: res.error || 'Could not delete Outlook folder.' }
+      } else if (account.provider === 'microsoft') {
+        await deleteMicrosoftFolder(account, createGraphClient(account.id, this.secrets), this.db, folder.remoteId, moveMessagesToRole ?? 'trash')
       } else {
         await deleteImapFolder(account, this.secrets, folder.path, {
           moveMessagesToRole,
@@ -2180,13 +2293,13 @@ export class SyncManager {
     if (!targetAccount || !targetAccount.isEnabled) {
       return { ok: false, movedThreads: 0, movedMessages: 0, error: 'Destination account not found or disabled.' }
     }
-    if (targetAccount.provider === 'outlook-local') {
+    if (targetAccount.provider === 'outlook-local' || targetAccount.provider === 'microsoft') {
+      const kind = targetAccount.provider === 'microsoft' ? 'a Microsoft account' : 'a Classic Outlook account'
       return {
         ok: false,
         movedThreads: 0,
         movedMessages: 0,
-        error:
-          'Moving emails into a Classic Outlook account is not supported yet. You can move emails from Classic Outlook into Gmail or IMAP accounts.'
+        error: `Moving emails into ${kind} is not supported yet. You can move emails from it into Gmail or IMAP accounts.`
       }
     }
 
@@ -2309,6 +2422,8 @@ export class SyncManager {
             } else {
               throw new Error(`Could not fetch raw message "${msg.subject || '(No Subject)'}" from ${srcAccount.email}.`)
             }
+          } else if (srcAccount.provider === 'microsoft') {
+            raw = await fetchMicrosoftRawMessage(createGraphClient(srcAccount.id, this.secrets), msg.remoteId)
           } else if (srcAccount.provider === 'outlook-local') {
             const exportedAttachments: Rfc822AttachmentInput[] = []
             for (const att of msg.attachments) {

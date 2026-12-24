@@ -1,4 +1,6 @@
 import { execFile } from 'child_process'
+import { createGraphClient } from './microsoft-graph'
+import { harvestMicrosoftContacts } from './microsoft-sync'
 import { randomUUID } from 'crypto'
 import { unlinkSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
@@ -377,6 +379,8 @@ export async function harvestContactsForAccount(
       imported = await harvestOutlookContacts(account, db, 500)
     } else if (account.provider === 'imap') {
       imported = await harvestImapContacts(account, db, secrets, 500)
+    } else if (account.provider === 'microsoft') {
+      imported = await harvestMicrosoftContacts(account, createGraphClient(account.id, secrets), db, 500)
     }
     return { accountId: account.id, email: account.email, imported }
   } catch (err) {
