@@ -67,10 +67,14 @@ export interface BareLink {
   href: string
 }
 
-/** Where `text` holds bare https and www addresses, in order, in one pass over the text. */
-export function findBareHttpsLinks(text: string): BareLink[] {
+/**
+ * Where `text` holds bare https and www addresses, in order, in one pass over the text that stops
+ * after `limit` links.
+ */
+export function findBareHttpsLinks(text: string, limit = Infinity): BareLink[] {
   const links: BareLink[] = []
   for (const match of text.matchAll(BARE_URL_REGEX)) {
+    if (links.length >= limit) break
     const { url } = trimTrailingUrlPunctuation(match[0])
     const href = bareHttpsHref(url)
     if (href) links.push({ start: match.index, end: match.index + url.length, href })

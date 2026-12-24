@@ -1,7 +1,8 @@
 import { findBareHttpsLinks } from '@everybox/shared'
 import { linkToOpen } from './emailDocument'
 
-// Every link is a text element of its own, and a sender decides how many there are
+// Every link is a text element of its own, and a sender decides how many there are:
+// addresses after this many stay ordinary text
 const MAX_LINKS = 500
 
 export interface TextPart {
@@ -14,7 +15,7 @@ export interface TextPart {
 export function splitTextLinks(body: string): TextPart[] {
   const parts: TextPart[] = []
   let done = 0
-  for (const { start, end, href } of findBareHttpsLinks(body).slice(0, MAX_LINKS)) {
+  for (const { start, end, href } of findBareHttpsLinks(body, MAX_LINKS)) {
     if (!linkToOpen(href)) continue
     if (start > done) parts.push({ text: body.slice(done, start) })
     parts.push({ text: body.slice(start, end), href })

@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { buildEmailDocument, linkToOpen } from '../apps/mobile/src/components/emailDocument'
 import { splitTextLinks } from '../apps/mobile/src/components/plainTextLinks'
+import { findBareHttpsLinks } from '../packages/shared/src/links'
 import { EVERYBOX_THEMES } from '../packages/shared/src/themes'
 
 const theme = Object.values(EVERYBOX_THEMES)[0]
@@ -364,10 +365,53 @@ describe('mobile email document: bare web addresses', () => {
     expect(linksOf('<a href="http://example.com/">https://example.com/</a>')).toEqual([['https://example.com/', null]])
   })
 
+  it.each([
+    'https://example.com/?q=caf&eacute;&amp;page=2',
+    'https://example.com/?q=caf&eacute&page=2',
+    'https://example.com/?a=1&copy=2&lang=en&notit;x&unknown;y',
+    'https://example.com/&NotEqualTilde;&fjlig;&#x80;&#0;&#xD800;&#99999999;/x',
+    'https://example.com/a&sol;b&quest;c&equals;d&period;',
+    'https://example.com/a&hairsp;b',
+    '&NotEqualTilde;&Eacute https&colon;&sol;&sol;example&period;com/x&rpar;&comma; &eacute;',
+    'https://example.com/x&ltwww.example.com/y&gt',
+    'https://example.com/?a&amp'
+  ])('opens the address that is shown: %s', (html) => {
+    const { root } = render(html)
+    expect(root.textContent).toBe(new DOMParser().parseFromString(html, 'text/html').body.textContent)
+    const links = Array.from(root.querySelectorAll('a'))
+    expect(links.length).toBeGreaterThan(0)
+    for (const a of links) {
+      const shown = a.textContent as string
+      expect(a.href).toBe(new URL(shown.startsWith('www.') ? `https://${shown}` : shown).href)
+    }
+  })
+
+  it('leaves the label of a dropped link alone and goes on after it', () => {
+    const html =
+      '<a href="https://example.com/a" src="https://example.com/image.png">https://example.com/b</a> https://example.com/c'
+    expect(render(html).root.textContent).toBe('https://example.com/b https://example.com/c')
+    expect(linksOf(html)).toEqual([['https://example.com/c', 'https://example.com/c']])
+  })
+
+  it('keeps the look of its own links out of reach of the email', () => {
+    const { doc, root, documentHtml } = render(
+      '<style>a { color: inherit; text-decoration: none }</style>https://example.com/ <a data-eb-link href="https://example.com/a">x</a>'
+    )
+    const head = Array.from(doc.head.querySelectorAll('style')).map((s) => s.textContent).join('\n')
+    const rule = /@layer \{\s*a\[data-eb-link\] \{([^}]*)\}/.exec(head)?.[1] ?? ''
+    expect(rule).toMatch(/[^-]color: #\w+ !important/)
+    expect(rule).toMatch(/text-decoration: underline [^;]*!important/)
+    expect(documentHtml.match(/@layer/g)?.length).toBe(2)
+    expect(documentHtml.indexOf('@layer {')).toBeLessThan(documentHtml.indexOf('@layer quote'))
+    // Only the app can mark a link
+    expect(root.querySelectorAll('a')).toHaveLength(2)
+    expect(root.querySelectorAll('a[data-eb-link]')).toHaveLength(1)
+  })
+
   it('writes nothing but a link, whatever the address holds', () => {
     const { root } = render('https://example.com/&quot;onclick=&quot;x https://example.com/&lt;img/src=x&gt; https://example.com/a&#39;b')
     expect(Array.from(root.querySelectorAll('*')).map((el) => el.tagName)).toEqual(['A', 'A', 'A'])
-    for (const a of Array.from(root.querySelectorAll('a'))) expect(a.getAttributeNames()).toEqual(['href'])
+    for (const a of Array.from(root.querySelectorAll('a'))) expect(a.getAttributeNames()).toEqual(['data-eb-link', 'href'])
   })
 
   it('styles links in dark, light and light background views', () => {
@@ -416,6 +460,23 @@ describe('plain-text bodies: web addresses', () => {
 
   it('takes half a character pair without failing', () => {
     expect(linksOf('https://example.com/\ud800')[0][1]).toBe('https://example.com/%EF%BF%BD')
+  })
+
+  it('stops looking once it has the links asked for', () => {
+    const matchAll = vi.spyOn(String.prototype, 'matchAll')
+    let read = 0
+    matchAll.mockImplementation(function* () {
+      for (;;) {
+        read++
+        yield Object.assign(['www.example.com'], { index: 0 }) as unknown as RegExpExecArray
+      }
+    } as unknown as typeof String.prototype.matchAll)
+    try {
+      expect(findBareHttpsLinks('', 3)).toHaveLength(3)
+      expect(read).toBe(4)
+    } finally {
+      matchAll.mockRestore()
+    }
   })
 
   it('holds the number of links to a limit and keeps the rest as text', () => {
