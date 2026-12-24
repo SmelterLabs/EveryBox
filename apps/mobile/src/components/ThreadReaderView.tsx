@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react'
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
   Alert,
   KeyboardAvoidingView,
@@ -117,6 +117,12 @@ export function ThreadReaderView({
   const isDemoMode = useMobileStore((s) => s.isDemoMode)
   const aiConfig = useMobileStore((s) => s.aiConfig)
   const thread = useMobileStore((s) => s.threads.find((t) => t.id === id))
+  // Before the first paint, so "Conversation not found" does not flash; again once the database is open
+  const initialized = useMobileStore((s) => s.initialized)
+  const openStoredThread = useMobileStore((s) => s.openStoredThread)
+  useLayoutEffect(() => {
+    if (id && initialized) openStoredThread(id)
+  }, [id, initialized, openStoredThread])
   const markThreadRead = useMobileStore((s) => s.markThreadRead)
   const toggleStarThread = useMobileStore((s) => s.toggleStarThread)
   const archiveThread = useMobileStore((s) => s.archiveThread)

@@ -287,6 +287,8 @@ interface MobileAppState {
   folderCounts: Record<MobileFolderView, number>
   selectedThreadIds: string[]
   drafts: StoredDraft[]
+  /** A conversation opened although it is too old for the lists; kept in `threads` until another one is */
+  openedThreadId: string | null
   /** Messages this device gave up sending, waiting for the person to decide */
   failedSends: FailedSend[]
   accounts: StoredAccount[]
@@ -373,6 +375,8 @@ interface MobileAppState {
   addIcsFeed: (name: string, url: string, color?: string) => Promise<void>
   removeIcsFeed: (feedId: string) => void
   dismissCalendarSyncErrors: () => void
+  /** Loads a conversation the lists left out, such as an old search result, so it can be read and acted on */
+  openStoredThread: (threadId: string) => void
   markThreadRead: (threadId: string, isRead: boolean) => void
   toggleStarThread: (threadId: string) => void
   archiveThread: (threadId: string) => void
@@ -720,6 +724,7 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
   folderCounts: { ...EMPTY_FOLDER_COUNTS },
   selectedThreadIds: [],
   drafts: [],
+  openedThreadId: null,
   failedSends: [],
   accounts: [],
   threads: [],
@@ -873,7 +878,7 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
         const stillOpen = get().openFolder
         const openFolder =
           stillOpen && storedFolders.some((f) => f.id === stillOpen.id) ? stillOpen : null
-        const storedThreads = loadThreadsForUi(storedAccounts, { openFolder })
+        const storedThreads = loadThreadsForUi(storedAccounts, { openFolder, alsoId: get().openedThreadId })
         const storedEvents = loadCalendarEventsForUi(storedAccounts)
         const currentFocus = get().focusAccountId
         const nextFocus =
@@ -912,7 +917,7 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
         const stillOpen = get().openFolder
         const openFolder =
           stillOpen && storedFolders.some((f) => f.id === stillOpen.id) ? stillOpen : null
-        const storedThreads = loadThreadsForUi(storedAccounts, { openFolder })
+        const storedThreads = loadThreadsForUi(storedAccounts, { openFolder, alsoId: get().openedThreadId })
         const storedEvents = loadCalendarEventsForUi(storedAccounts)
         const currentFocus = get().focusAccountId
         const nextFocus =
@@ -2002,6 +2007,12 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
     deleteAccountById(accountId)
     get().reloadFromDb()
     get().showToast('Account removed', undefined, 2200)
+  },
+
+  openStoredThread: (threadId) => {
+    if (get().isDemoMode || get().threads.some((t) => t.id === threadId)) return
+    set({ openedThreadId: threadId })
+    get().reloadThreadsFromDb()
   },
 
   markThreadRead: (threadId, isRead) => {

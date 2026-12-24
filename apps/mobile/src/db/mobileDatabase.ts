@@ -2586,7 +2586,11 @@ function labelLikePattern(name: string): string {
 
 export function loadThreadsForUi(
   accounts: StoredAccount[],
-  opts?: { openFolder?: { accountId: string; name: string } | null }
+  opts?: {
+    openFolder?: { accountId: string; name: string } | null
+    /** One conversation to include whatever its age */
+    alsoId?: string | null
+  }
 ): MobileThreadItem[] {
   const db = getMobileDb()
   const accountMap = new Map(accounts.map((a) => [a.id, a]))
@@ -2631,6 +2635,11 @@ export function loadThreadsForUi(
       seen.add(String(r.id))
       threadRows.push(r)
     }
+    threadRows.sort((a, b) => Number(b.last_message_at || 0) - Number(a.last_message_at || 0))
+  }
+
+  if (opts?.alsoId && !threadRows.some((r) => r.id === opts.alsoId)) {
+    threadRows.push(...db.getAllSync<Record<string, unknown>>('SELECT * FROM threads WHERE id = ?;', [opts.alsoId]))
     threadRows.sort((a, b) => Number(b.last_message_at || 0) - Number(a.last_message_at || 0))
   }
 
