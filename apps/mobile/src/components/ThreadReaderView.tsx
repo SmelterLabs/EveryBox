@@ -56,6 +56,7 @@ import { MessageFolderPill } from './MessageFolderPill'
 import { MoveToFolderSheet } from './MoveToFolderSheet'
 import { ReminderSheet, SnoozeSheet } from './WorkflowSheets'
 import { useWorkflowStore } from '../store/useWorkflowStore'
+import { PlainTextBody } from './PlainTextBody'
 import { SandboxedEmailView } from './SandboxedEmailView'
 import { AttachmentChip } from './AttachmentChip'
 import { canDownloadAttachments } from '../data/attachmentFiles'
@@ -1037,7 +1038,11 @@ export function ThreadReaderView({
                   folderRole={m.folderRole ?? thread.folderRole}
                 />
               ) : (
-                <Text style={[styles.bodyText, { color: theme.textPrimary }]}>{m.body}</Text>
+                <PlainTextBody
+                  body={m.body}
+                  style={[styles.bodyText, { color: theme.textPrimary }]}
+                  linkColor={theme.accentText}
+                />
               )}
 
               {msgAttachments.length > 0 && (

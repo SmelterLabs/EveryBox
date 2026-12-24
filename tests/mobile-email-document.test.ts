@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { describe, expect, it } from 'vitest'
 import { buildEmailDocument, linkToOpen } from '../apps/mobile/src/components/emailDocument'
+import { splitTextLinks } from '../apps/mobile/src/components/plainTextLinks'
 import { EVERYBOX_THEMES } from '../packages/shared/src/themes'
 
 const theme = Object.values(EVERYBOX_THEMES)[0]
@@ -311,6 +312,136 @@ describe('mobile email document: content policy', () => {
     expect(csp).toContain("form-action 'none'")
     expect(csp).toContain("base-uri 'none'")
     expect(csp).toMatch(/img-src data: cid:;/)
+  })
+})
+
+describe('mobile email document: bare web addresses', () => {
+  const linksOf = (html: string): Array<[string | null, string | null]> =>
+    Array.from(render(html).root.querySelectorAll('a')).map((a) => [a.textContent, a.getAttribute('href')])
+
+  it.each([
+    ['https', '<p>https://example.com/d/abc123</p>', 'https://example.com/d/abc123', 'https://example.com/d/abc123'],
+    ['www', 'Go to www.example.com/a now', 'www.example.com/a', 'https://www.example.com/a'],
+    ['&amp; in the query', 'https://example.com/?a=1&amp;b=2', 'https://example.com/?a=1&b=2', 'https://example.com/?a=1&b=2'],
+    ['a bare & in the query', 'https://example.com/?a=1&b=2', 'https://example.com/?a=1&b=2', 'https://example.com/?a=1&b=2'],
+    ['references before and after', '&eacute;&amp;&#128512; https://example.com/x&nbsp;&lt;y', 'https://example.com/x', 'https://example.com/x'],
+    ['encoded angle brackets', '&lt;https://example.com/x&gt;', 'https://example.com/x', 'https://example.com/x'],
+    ['an encoded scheme', 'https&#58;//example.com/x', 'https://example.com/x', 'https://example.com/x'],
+    ['trailing punctuation', 'See https://example.com/x.', 'https://example.com/x', 'https://example.com/x'],
+    ['an unbalanced bracket', '(see https://example.com/x_(y)).', 'https://example.com/x_(y)', 'https://example.com/x_(y)']
+  ])('links %s', (_label, html, text, href) => {
+    expect(linksOf(html)).toEqual([[text, href]])
+  })
+
+  it('changes nothing in the text shown', () => {
+    const html = 'A &amp; B (https://example.com/?a=1&amp;b=2), &unknown; www.example.com! &lt;b&gt; 1 < 2'
+    const plain = new DOMParser().parseFromString(html, 'text/html').body.textContent
+    expect(render(html).root.textContent).toBe(plain)
+    expect(linksOf(html)).toHaveLength(2)
+  })
+
+  it.each([
+    ['userinfo', 'https://bank.example.com@example.invalid/x'],
+    ['userinfo after www', 'www.example.com@example.invalid'],
+    ['encoded userinfo', 'https://example.com&#64;example.invalid/'],
+    ['a backslash before the host ends', 'https://example.com\\@example.invalid/'],
+    ['http', 'http://example.com/ and http://www.example.com/'],
+    ['a style element', '<style>.a{content:"https://example.com/"}</style>'],
+    ['a dropped element', '<title>https://example.com/</title><svg><text>www.example.com</text></svg>'],
+    ['a comment', '<!-- https://example.com/ -->'],
+    ['an attribute', '<p title="https://example.com/">x</p>']
+  ])('makes no link from %s', (_label, html) => {
+    expect(linksOf(html)).toEqual([])
+  })
+
+  it('leaves text inside a link alone and goes on after it', () => {
+    expect(
+      linksOf('<a href="https://example.com/a"><b>https://example.com/b</b> www.example.com</a> https://example.com/c')
+    ).toEqual([
+      ['https://example.com/b www.example.com', 'https://example.com/a'],
+      ['https://example.com/c', 'https://example.com/c']
+    ])
+    expect(linksOf('<a href="http://example.com/">https://example.com/</a>')).toEqual([['https://example.com/', null]])
+  })
+
+  it('writes nothing but a link, whatever the address holds', () => {
+    const { root } = render('https://example.com/&quot;onclick=&quot;x https://example.com/&lt;img/src=x&gt; https://example.com/a&#39;b')
+    expect(Array.from(root.querySelectorAll('*')).map((el) => el.tagName)).toEqual(['A', 'A', 'A'])
+    for (const a of Array.from(root.querySelectorAll('a'))) expect(a.getAttributeNames()).toEqual(['href'])
+  })
+
+  it('styles links in dark, light and light background views', () => {
+    for (const t of Object.values(EVERYBOX_THEMES)) {
+      for (const forceLightCanvas of [false, true]) {
+        const { documentHtml } = buildEmailDocument('www.example.com', { allowRemoteImages: false, nonce, theme: t, forceLightCanvas })
+        const color = forceLightCanvas ? '#1D4ED8' : t.accentText
+        expect(documentHtml).toContain(`a { color: ${color}; text-decoration: underline; }`)
+      }
+    }
+  })
+})
+
+describe('plain-text bodies: web addresses', () => {
+  const linksOf = (body: string): Array<[string, string | undefined]> =>
+    splitTextLinks(body).filter((p) => p.href).map((p) => [p.text, p.href])
+
+  it('cuts a body into text and links without losing any of it', () => {
+    const body = 'Hi,\n(https://example.com/a?b=1&c=2), www.example.com.\nHTTPS://Example.com:8443 bye'
+    expect(splitTextLinks(body).map((p) => p.text).join('')).toBe(body)
+    expect(linksOf(body)).toEqual([
+      ['https://example.com/a?b=1&c=2', 'https://example.com/a?b=1&c=2'],
+      ['www.example.com', 'https://www.example.com/'],
+      ['HTTPS://Example.com:8443', 'https://example.com:8443/']
+    ])
+    expect(splitTextLinks('')).toEqual([])
+    expect(splitTextLinks('no links')).toEqual([{ text: 'no links' }])
+  })
+
+  it.each([
+    'http://example.com/', 'http://www.example.com/', 'https://example.com@example.invalid/', 'www.example.com@example.invalid',
+    'https://example.com\\@example.invalid/', 'https://', 'https://intranet/x', 'https://example.com:99999/', 'https://1.2.3.999/',
+    'me@www.example.com', 'https://a_b.example.com/', 'https://example.com%2eexample.invalid/'
+  ])('leaves %j as text', (body) => {
+    expect(linksOf(body)).toEqual([])
+  })
+
+  it.each([
+    'https://example.com', 'https://example.com?q=1', 'https://example.com#top', 'https://example.com:443/x', 'https://127.0.0.1/x',
+    'https://b\u00fccher.example/\u00fc?q=\u00e9', 'https://\u4f8b\u3048.example/', 'https://example.com/\ud83d\ude00', 'https://localhost:3000/x'
+  ])('opens %j at the address a browser reads', (body) => {
+    const [[, href]] = linksOf(body)
+    expect(href).toBe(new URL(body).href)
+    expect(linkToOpen(href as string)).toBe(href)
+  })
+
+  it('takes half a character pair without failing', () => {
+    expect(linksOf('https://example.com/\ud800')[0][1]).toBe('https://example.com/%EF%BF%BD')
+  })
+
+  it('holds the number of links to a limit and keeps the rest as text', () => {
+    const body = 'www.example.com '.repeat(2000)
+    expect(linksOf(body)).toHaveLength(500)
+    expect(splitTextLinks(body).map((p) => p.text).join('')).toBe(body)
+  })
+})
+
+describe('bare web addresses in hostile mail', () => {
+  it.each([
+    ['one endless address', `https://example.com/${'a'.repeat(1_000_000)}`],
+    ['an endless host', `https://${'a.'.repeat(500_000)}`],
+    ['an endless international host', `https://${'\u00fc'.repeat(500_000)}.example`],
+    ['endless brackets', `https://example.com/${')'.repeat(1_000_000)}`],
+    ['endless mixed punctuation', `https://example.com/${').'.repeat(500_000)}x`],
+    ['repeated schemes', 'https://'.repeat(120_000)],
+    ['repeated www', 'www.'.repeat(250_000)],
+    ['many addresses', 'www.example.com '.repeat(20_000)],
+    ['many references', '&amp;'.repeat(200_000) + 'https://example.com/' + '&amp;'.repeat(200_000)],
+    ['open references', '&'.repeat(500_000) + 'a'.repeat(500_000)]
+  ])('reads %s in linear time', (_label, text) => {
+    const started = Date.now()
+    buildEmailDocument(text, { allowRemoteImages: false, nonce, theme })
+    splitTextLinks(text)
+    expect(Date.now() - started).toBeLessThan(1500)
   })
 })
 

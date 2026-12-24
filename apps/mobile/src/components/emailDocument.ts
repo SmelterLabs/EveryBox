@@ -1,4 +1,4 @@
-import { decodeHtmlEntities, isNestedTooDeep, type EveryBoxThemeTokens } from '@everybox/shared'
+import { decodeHtmlEntities, findBareHttpsLinks, isNestedTooDeep, type EveryBoxThemeTokens } from '@everybox/shared'
 
 // Formatting elements an email body may keep. Any other tag is dropped and its text kept.
 const KEPT_TAGS = new Set([
@@ -136,14 +136,46 @@ function sanitizeEmailCss(
 }
 
 /**
+ * Puts bare web addresses in a run of text between two tags into links. The addresses are read from
+ * the decoded text; the text itself is written back exactly as it came, so only the tags are new.
+ */
+function linkifyHtmlText(raw: string): string {
+  // Where each reference ends in the decoded text, and how much longer the raw text is up to there
+  const references: Array<{ end: number; shift: number }> = []
+  let shift = 0
+  const text = raw.replace(/&[#a-z0-9]+;/gi, (reference, at: number) => {
+    const decoded = decodeHtmlEntities(reference)
+    const end = at - shift + decoded.length
+    shift += reference.length - decoded.length
+    if (decoded !== reference) references.push({ end, shift })
+    return decoded
+  })
+  let next = 0
+  const rawPosition = (position: number): number => {
+    while (next < references.length && references[next].end <= position) next++
+    return position + (next > 0 ? references[next - 1].shift : 0)
+  }
+  let out = ''
+  let done = 0
+  for (const { start, end, href } of findBareHttpsLinks(text)) {
+    const rawStart = rawPosition(start)
+    const rawEnd = rawPosition(end)
+    const written = href.replace(/&/g, '&amp;').replace(/"/g, '&quot;')
+    out += `${raw.slice(done, rawStart)}<a href="${written}">${raw.slice(rawStart, rawEnd)}</a>`
+    done = rawEnd
+  }
+  return out + raw.slice(done)
+}
+
+/**
  * Turns an email body into the complete document the reader WebView shows.
  *
  * The body goes through an allowlist tokenizer that reads the input once from start to end, so a
  * hostile message cannot stall the reader. Nothing that can navigate or fetch survives it (forms,
  * controls, meta, base, link, frames, targets, scripts), links keep only `https:` and `mailto:`
- * addresses, and remote images stay out until `allowRemoteImages`. The content policy backs this
- * up: the only script that may run is the app's own, marked with `nonce`, which must be new for
- * every document.
+ * addresses, bare `https://` and `www.` addresses in the text become such links, and remote images
+ * stay out until `allowRemoteImages`. The content policy backs this up: the only script that may run
+ * is the app's own, marked with `nonce`, which must be new for every document.
  */
 export function buildEmailDocument(
   rawHtml: string,
@@ -163,13 +195,17 @@ export function buildEmailDocument(
   let body = ''
   let hadBlockedImages = false
   let i = 0
+  let insideLink = false
+  const keepText = (text: string): void => {
+    body += insideLink ? text : linkifyHtmlText(text)
+  }
   while (i < rawHtml.length) {
     const lt = rawHtml.indexOf('<', i)
     if (lt === -1) {
-      body += rawHtml.slice(i)
+      keepText(rawHtml.slice(i))
       break
     }
-    body += rawHtml.slice(i, lt)
+    keepText(rawHtml.slice(i, lt))
     i = lt + 1
     const isClosing = rawHtml[i] === '/'
     const nameStart = isClosing ? i + 1 : i
@@ -245,6 +281,7 @@ export function buildEmailDocument(
     if (!KEPT_TAGS.has(name)) continue
     if (isClosing) {
       body += `</${name}>`
+      if (name === 'a') insideLink = false
       continue
     }
 
@@ -292,7 +329,9 @@ export function buildEmailDocument(
         dropTag = true
       }
     }
-    if (!dropTag) body += `<${name}${kept}>`
+    if (dropTag) continue
+    body += `<${name}${kept}>`
+    if (name === 'a') insideLink = true
   }
 
   const imgSrc = allowRemoteImages ? 'data: cid: https:' : 'data: cid:'
