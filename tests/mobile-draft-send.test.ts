@@ -47,7 +47,7 @@ vi.mock('../apps/mobile/src/sync/companionClient', () => ({ sendCompanionMessage
 
 const db = await import('../apps/mobile/src/db/mobileDatabase')
 const { flushAccountQueue, syncSingleAccount } = await import('../apps/mobile/src/sync/syncCoordinator')
-const { draftSendProblem } = await import('../apps/mobile/src/data/composeLogic')
+const { draftKeepsHtml, draftSendProblem } = await import('../apps/mobile/src/data/composeLogic')
 
 const b64 = (text: string) => Buffer.from(text).toString('base64url')
 const HTML = '<h1>Plán</h1><img src="cid:logo@x"><img src="cid:bare"><p>See the file.</p>'
@@ -267,6 +267,16 @@ describe('sending a saved draft from other accounts', () => {
 })
 
 describe('what the composer says before a saved draft is queued', () => {
+  it('sends a draft of plain paragraphs from accounts that send plain text from the phone', () => {
+    for (const provider of ['imap', 'microsoft']) {
+      const problem = (html: string): string | null =>
+        draftSendProblem({ id: 'a', provider }, { threadId: 'a::t', messageId: 'a|m', preserveHtml: draftKeepsHtml(provider, html) })
+      expect(problem('<html><body><p>Only text</p></body></html>')).toBeNull()
+      expect(problem('<p style="color:red">Styled</p>')).toMatch(/cannot send the formatting/)
+    }
+    for (const provider of ['gmail', 'companion']) expect(draftKeepsHtml(provider, '<p>Only text</p>')).toBe(true)
+  })
+
   it('allows what the account can send and names the reason for the rest', () => {
     const draft = { threadId: 'g::t', messageId: 'g|5' }
     const keepAttachments = [FIRST]

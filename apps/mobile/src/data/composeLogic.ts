@@ -538,6 +538,14 @@ export function draftSendProblem(
     : null
 }
 
+/**
+ * Whether sending a saved draft unchanged has formatting to keep. Accounts that send plain text from this device
+ * lose nothing of a draft that is only paragraphs.
+ */
+export function draftKeepsHtml(provider: string | undefined, bodyHtml: string | undefined): boolean {
+  return provider === 'gmail' || provider === 'companion' ? Boolean(bodyHtml?.trim()) : hasRichHtmlDraft(bodyHtml)
+}
+
 /** Finds the latest unsent draft message in a conversation, if any. */
 export function findDraftMessage<T extends { folderRole?: string }>(
   threadFolderRole: string,

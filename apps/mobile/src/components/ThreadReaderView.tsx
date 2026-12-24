@@ -46,7 +46,7 @@ import { listAccounts, loadThreadMessages, updateMessageBodyHtml } from '../db/m
 import { companionResolveInlineImages } from '../sync/companionClient'
 import { useMobileStore } from '../store/useMobileStore'
 import type { MobileThreadItem, VoiceToneKey } from '../data/demoData'
-import { answerRecipients, draftSendProblem, findDraftMessage, hasRichHtmlDraft, isPlainAddress, messageToAnswer, recipientsIn, sendingDomain } from '../data/composeLogic'
+import { answerRecipients, draftKeepsHtml, draftSendProblem, findDraftMessage, isPlainAddress, messageToAnswer, recipientsIn, sendingDomain } from '../data/composeLogic'
 import { offerCompose } from '../data/composeHandoff'
 import { unsubscribeLink } from '../data/workflowLogic'
 import { isGmailAccount, messageFolderPill } from '../data/folderLogic'
@@ -331,12 +331,10 @@ export function ThreadReaderView({
     }
     const ccEmails = (msg.ccAddresses ?? []).map((a) => a.email.trim()).filter((e) => e.includes('@'))
     const bccEmails = (msg.bccAddresses ?? []).map((a) => a.email.trim()).filter((e) => e.includes('@'))
-    const hasHtml = Boolean(msg.bodyHtml && msg.bodyHtml.trim().length > 0)
     const sourceDraft = {
       threadId: thread.id,
       messageId: msg.id,
-      // IMAP mail goes out from here as plain text, which loses nothing of a draft that is only paragraphs
-      preserveHtml: accountProvider === 'imap' ? hasRichHtmlDraft(msg.bodyHtml) : hasHtml,
+      preserveHtml: draftKeepsHtml(accountProvider, msg.bodyHtml),
       keepAttachmentIds: (msg.attachments ?? []).map((a) => a.id).filter((attId): attId is string => Boolean(attId)),
       keepAttachments: (msg.attachments ?? []).map(({ filename, size }, index) => ({ index, filename, size }))
     }
