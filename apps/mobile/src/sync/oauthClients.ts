@@ -33,19 +33,14 @@ export function oauthSecretKey(provider: 'gmail' | 'microsoft', accountId: strin
   return `${provider}_tokens:${accountId}`
 }
 
-export function getGoogleAndroidRedirectUri(clientId: string): string {
+/** The address the provider sends the person back to; null while Google's cannot be known, as it follows the client id. */
+export function oauthRedirectUri(provider: 'gmail' | 'microsoft', clientId: string): string | null {
   const trimmed = clientId.trim()
-  if (trimmed.endsWith('.apps.googleusercontent.com')) {
+  if (provider === 'gmail' && !trimmed) return null
+  if (provider === 'gmail' && trimmed.endsWith('.apps.googleusercontent.com')) {
     const prefix = trimmed.replace(/\.apps\.googleusercontent\.com$/, '')
     return `com.googleusercontent.apps.${prefix}:/oauth2redirect/google`
   }
-  return AuthSession.makeRedirectUri({
-    scheme: 'everybox',
-    path: 'oauthredirect'
-  })
-}
-
-export function getOAuthRedirectUri(): string {
   return AuthSession.makeRedirectUri({
     scheme: 'everybox',
     path: 'oauthredirect'
@@ -57,7 +52,7 @@ export async function signInWithGooglePkce(clientId?: string): Promise<StoredOAu
   if (!trimmedClientId) {
     throw new Error('Google OAuth Client ID is required.')
   }
-  const redirectUri = getGoogleAndroidRedirectUri(trimmedClientId)
+  const redirectUri = oauthRedirectUri('gmail', trimmedClientId)!
   const request = new AuthSession.AuthRequest({
     clientId: trimmedClientId,
     redirectUri,
@@ -112,7 +107,7 @@ export async function signInWithMicrosoftPkce(clientId: string): Promise<StoredO
   if (!trimmedClientId) {
     throw new Error('Microsoft Entra Application (Client) ID is required.')
   }
-  const redirectUri = getOAuthRedirectUri()
+  const redirectUri = oauthRedirectUri('microsoft', trimmedClientId)!
   const request = new AuthSession.AuthRequest({
     clientId: trimmedClientId,
     redirectUri,

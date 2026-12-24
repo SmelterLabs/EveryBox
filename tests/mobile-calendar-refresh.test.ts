@@ -339,3 +339,34 @@ describe('Mobile calendar refresh parity', () => {
     expect(useMobileStore.getState().calendarEvents.map((e) => e.title)).toEqual(['Client Sync'])
   })
 })
+
+describe('a conversation opened from search', () => {
+  const store = () => useMobileStore.getState()
+  const thread = (n: number) => ({ id: `acc-gmail::t${n}`, accountId: 'acc-gmail', subject: `Number ${n}`, snippet: '', latestFromName: 'Pat', latestFromEmail: 'pat@example.org', lastMessageAt: n, messageCount: 1, isRead: true, isStarred: false, isReplied: false, hasAttachments: false, category: 'people' as const, folderRole: 'inbox' as const, trackersBlocked: 0 })
+  // One more than the lists keep in memory, so the oldest is only in the database
+  const old = 'acc-gmail::t1'
+  const holds = (id: string) => store().threads.some((t) => t.id === id)
+
+  it('is read from the database when it is too old for the lists, and stays open when they are loaded again', async () => {
+    vi.useFakeTimers()
+    await mobileDb.openMobileDb()
+    mobileDb.upsertSyncedThreadsAndMessages(Array.from({ length: 302 }, (_, i) => thread(i + 1)), [])
+    store().reloadThreadsFromDb()
+    expect(holds(old)).toBe(false)
+
+    store().openStoredThread(old)
+    expect(store().threads.find((t) => t.id === old)?.subject).toBe('Number 1')
+    store().reloadThreadsFromDb()
+    store().reloadFromDb()
+    expect(holds(old)).toBe(true)
+    // What the reader offers works on it
+    store().toggleStarThread(old)
+    expect(mobileDb.loadThreadsByIds([old])[0].isStarred).toBe(true)
+
+    // The next one opened takes its place, and one that is gone stays not found
+    store().openStoredThread('acc-gmail::t2')
+    store().openStoredThread('acc-gmail::nowhere')
+    store().reloadThreadsFromDb()
+    expect([old, 'acc-gmail::t2', 'acc-gmail::nowhere'].map(holds)).toEqual([false, false, false])
+  })
+})

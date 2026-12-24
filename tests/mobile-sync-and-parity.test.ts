@@ -724,3 +724,44 @@ describe('Mobile email dark-mode normalization & light-canvas toggle', () => {
     expect(lightDoc.documentHtml).toContain('#FFFFFF')
   })
 })
+
+describe('the type of an attached file', () => {
+  it('is stored with Gmail mail, and taken from the stored mail or the file name for mail from before', async () => {
+    const parts = [
+      { mimeType: 'application/pdf', filename: 'plan', body: { size: 5 } },
+      { mimeType: 'application/octet-stream', filename: 'Budget.XLSX', body: { size: 5 } }
+    ]
+    vi.stubGlobal('fetch', async (input: unknown) => {
+      const url = String(input)
+      if (url.includes('/profile')) return new Response('{"historyId":"9"}')
+      if (url.includes('/messages?')) return new Response('{"messages":[{"id":"m1"}]}')
+      if (url.includes('/threads?')) return new Response('{"threads":[]}')
+      return new Response(JSON.stringify({ id: 'm1', threadId: 't1', labelIds: ['INBOX'], payload: { headers: [{ name: 'From', value: 'pat@example.org' }], parts } }))
+    })
+    const { messages } = await syncGmailAccount({ accountId: 'gm-1', accountEmail: 'me@example.com' })
+    vi.unstubAllGlobals()
+    expect(messages[0].attachments[0]).toMatchObject({ filename: 'plan', mimeType: 'application/pdf' })
+
+    await mobileDb.openMobileDb()
+    const db = mobileDb.getMobileDb()
+    db.execSync("DELETE FROM accounts; INSERT INTO accounts (id, provider, name, email, color, icon) VALUES ('a', 'gmail', 'A', 'me@example.com', '#000', 'mail');")
+    const typesOf = (attachments: unknown[]) => {
+      mobileDb.upsertSyncedThreadsAndMessages(
+        [{ id: 'a::t', accountId: 'a', subject: 'S', snippet: '', latestFromName: 'P', latestFromEmail: 'p@example.org', lastMessageAt: 1, messageCount: 1, isRead: true, isStarred: false, isReplied: false, hasAttachments: true, category: 'people', folderRole: 'inbox', trackersBlocked: 0 }],
+        [{ id: 'a|m', threadId: 'a::t', accountId: 'a', remoteUid: 0, remoteId: 'm', remoteFolder: 'inbox', folderRole: 'inbox', messageIdHeader: '', fromName: 'P', fromEmail: 'p@example.org', toLabel: '', subject: 'S', snippet: '', bodyText: 'x', bodyHtml: '', attachmentsJson: JSON.stringify(attachments), sentAt: 1, isSelf: false }] as never
+      )
+      return mobileDb.loadThreadMessages('a::t')[0].attachments?.map((a) => a.mimeType)
+    }
+    const xlsx = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+    expect(typesOf(messages[0].attachments)).toEqual(['application/pdf', xlsx])
+    expect(
+      typesOf([
+        { filename: 'plan', contentType: 'application/pdf' },
+        { filename: 'photo.of.me.JPG' },
+        { filename: 'letter.pdf', contentType: 'application/octet-stream' },
+        { filename: 'notes.unknown' },
+        { filename: 'constructor' }
+      ])
+    ).toEqual(['application/pdf', 'image/jpeg', 'application/pdf', undefined, undefined])
+  })
+})

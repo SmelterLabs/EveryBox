@@ -112,7 +112,7 @@ export function dedupeThreadMessages(messages: Message[], exactOnly = false): Me
  * - Deleting from Trash or Junk takes the messages that are in that folder.
  * - Marking as junk takes the Inbox messages (or, when there are none, those of the folder it is shown
  *   in), and a move out of Junk takes the junk ones, so filed mail is never carried in or out of Junk.
- * Everything else acts on the whole conversation, except that on IMAP a Sent copy stays in Sent
+ * Everything else acts on the whole conversation, except that outside Gmail a Sent copy stays in Sent
  * (`sentStays`) unless the conversation is shown there, or the rest of it is in Trash already and it is
  * deleted once more: that is how a reply is deleted from the Sent list.
  */
@@ -141,7 +141,7 @@ export function messagesActedOn<T extends { folderRole: Folder['role']; folderNa
 }
 
 /** Whether a conversation's Sent copies stay in Sent when the rest of it is filed (`sentStays` above). */
-export const sentCopiesStay = (provider: string): boolean => provider === 'imap' || provider === 'microsoft'
+export const sentCopiesStay = (provider: string): boolean => provider !== 'gmail'
 
 // A message that only shares a subject with a thread joins it only if that thread was active this recently
 export const SUBJECT_JOIN_WINDOW_MS = 30 * 24 * 60 * 60 * 1000
@@ -218,4 +218,23 @@ export function resolveImapThread(
   if (bySubject) return { threadId: bySubject.id, remoteThreadId }
 
   return { threadId: threadIdFor(ownId || msg.fallbackKey), remoteThreadId }
+}
+
+/**
+ * What "delete permanently" may do with each conversation. Google does not let EveryBox delete mail for good, so
+ * Gmail conversations are only moved to Trash, and left alone once they are there. A Gmail draft is discarded, which
+ * puts it in Gmail's Trash.
+ */
+export function planPermanentDelete<T extends { accountId: string; folderRole: string; messages: { isDraft?: boolean }[] }>(
+  threads: T[],
+  isGmail: (accountId: string) => boolean
+): { forGood: T[]; gmailDrafts: T[]; gmailToTrash: T[]; gmailInTrash: T[] } {
+  const plan = { forGood: [] as T[], gmailDrafts: [] as T[], gmailToTrash: [] as T[], gmailInTrash: [] as T[] }
+  for (const t of threads) {
+    if (!isGmail(t.accountId)) plan.forGood.push(t)
+    else if (t.folderRole === 'trash') plan.gmailInTrash.push(t)
+    else if (t.messages.length > 0 && t.messages.every((m) => m.isDraft)) plan.gmailDrafts.push(t)
+    else plan.gmailToTrash.push(t)
+  }
+  return plan
 }

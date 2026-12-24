@@ -27,12 +27,14 @@ import {
 } from '../data/demoData'
 import { inviteWindow, type InviteResponse } from '../data/calendarLogic'
 import type { OutgoingAttachment, SourceDraftRef } from '../data/composeLogic'
-import { recipientsIn } from '../data/composeLogic'
-import { discardPickedFiles } from '../data/attachmentFiles'
+import { recipientsIn, sendFailureReason } from '../data/composeLogic'
+import { offerCompose } from '../data/composeHandoff'
+import { discardPickedFiles, sweepPickedFiles } from '../data/attachmentFiles'
 import {
   accountHasCustomFolders,
   destinationLabel,
   folderLeafName,
+  isGmailAccount,
   type MoveDestination,
   type OpenFolderRef
 } from '../data/folderLogic'
@@ -71,6 +73,10 @@ import {
   listAccounts,
   listCalendarFeeds,
   listDrafts,
+  listFailedSends,
+  listQueuedFileUris,
+  removeFailedSend,
+  retryFailedSend,
   listFolders,
   loadCalendarEventsForUi,
   loadFolderCounts,
@@ -88,9 +94,11 @@ import {
   updateAccountAppearance as dbUpdateAccountAppearance,
   upsertAccount,
   upsertCalendarFeed,
+  setDesktopProvider,
   type StoredAccount,
   type StoredCalendarFeed,
   type StoredDraft,
+  type FailedSend,
   type ThreadFolderSnapshot
 } from '../db/mobileDatabase'
 import {
@@ -279,6 +287,10 @@ interface MobileAppState {
   folderCounts: Record<MobileFolderView, number>
   selectedThreadIds: string[]
   drafts: StoredDraft[]
+  /** A conversation opened although it is too old for the lists; kept in `threads` until another one is */
+  openedThreadId: string | null
+  /** Messages this device gave up sending, waiting for the person to decide */
+  failedSends: FailedSend[]
   accounts: StoredAccount[]
   threads: MobileThreadItem[]
   calendarEvents: MobileCalendarItem[]
@@ -363,6 +375,8 @@ interface MobileAppState {
   addIcsFeed: (name: string, url: string, color?: string) => Promise<void>
   removeIcsFeed: (feedId: string) => void
   dismissCalendarSyncErrors: () => void
+  /** Loads a conversation the lists left out, such as an old search result, so it can be read and acted on */
+  openStoredThread: (threadId: string) => void
   markThreadRead: (threadId: string, isRead: boolean) => void
   toggleStarThread: (threadId: string) => void
   archiveThread: (threadId: string) => void
@@ -380,6 +394,10 @@ interface MobileAppState {
     opts?: SendReplyOptions
   ) => void
   sendComposedEmailWithUndo: (opts: SendComposedEmailInput) => void
+  retryFailedSend: (id: string) => void
+  /** Turns a failed message back into a draft and returns the composer's route params; null when it is gone */
+  editFailedSend: (id: string) => Record<string, string> | null
+  deleteFailedSend: (id: string) => void
   showToast: (message: string, onUndo?: () => void, durationMs?: number) => void
   dismissToast: () => void
   triggerUndo: () => void
@@ -583,6 +601,8 @@ export async function checkMailQuietly(opts: {
     if (synced > 0 && state.initialized && !state.isDemoMode) {
       state.reloadThreadsFromDb()
     }
+    // A message given up during this check changes nothing that is counted above
+    if (state.initialized && !state.isDemoMode) useMobileStore.setState({ failedSends: listFailedSends() })
   } finally {
     if (opts.checkId) mailCheckFinished(opts.checkId)
   }
@@ -668,7 +688,11 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
     void flushAccountQueue(accountId)
       .then((result) => {
         if (result.errors.length > 0) {
-          get().showToast(`Action failed: ${result.errors[0]}`, undefined, 4500)
+          // A saved draft leaves the list when it is sent; one that was not sent is shown again
+          get().reloadThreadsFromDb()
+          const reason = sendFailureReason(result.errors[0])
+          const unsent = get().failedSends.some((f) => f.message.accountId === accountId && f.reason === reason)
+          get().showToast(unsent ? `Message not sent. ${reason}` : `Action failed: ${result.errors[0]}`, undefined, 4500)
         }
       })
       .catch((err) => {
@@ -700,6 +724,8 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
   folderCounts: { ...EMPTY_FOLDER_COUNTS },
   selectedThreadIds: [],
   drafts: [],
+  openedThreadId: null,
+  failedSends: [],
   accounts: [],
   threads: [],
   calendarEvents: [],
@@ -734,6 +760,7 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
       const storedAccounts = listAccounts()
       const feeds = listCalendarFeeds()
       const storedDrafts = listDrafts()
+      sweepPickedFiles(listQueuedFileUris())
       if (storedAccounts.length > 0) {
         const restoredFocus: string | 'all' =
           prefs.focusAccountId && storedAccounts.some((a) => a.id === prefs.focusAccountId)
@@ -764,6 +791,7 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
           folderCounts,
           selectedThreadIds: [],
           drafts: storedDrafts,
+          failedSends: listFailedSends(),
           accounts: storedAccounts,
           threads: storedThreads,
           folders: storedFolders,
@@ -850,7 +878,7 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
         const stillOpen = get().openFolder
         const openFolder =
           stillOpen && storedFolders.some((f) => f.id === stillOpen.id) ? stillOpen : null
-        const storedThreads = loadThreadsForUi(storedAccounts, { openFolder })
+        const storedThreads = loadThreadsForUi(storedAccounts, { openFolder, alsoId: get().openedThreadId })
         const storedEvents = loadCalendarEventsForUi(storedAccounts)
         const currentFocus = get().focusAccountId
         const nextFocus =
@@ -869,6 +897,7 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
           unreadCountsByAccount,
           folderCounts,
           drafts: storedDrafts,
+          failedSends: listFailedSends(),
           focusAccountId: nextFocus
         })
       }
@@ -888,7 +917,7 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
         const stillOpen = get().openFolder
         const openFolder =
           stillOpen && storedFolders.some((f) => f.id === stillOpen.id) ? stillOpen : null
-        const storedThreads = loadThreadsForUi(storedAccounts, { openFolder })
+        const storedThreads = loadThreadsForUi(storedAccounts, { openFolder, alsoId: get().openedThreadId })
         const storedEvents = loadCalendarEventsForUi(storedAccounts)
         const currentFocus = get().focusAccountId
         const nextFocus =
@@ -1902,6 +1931,7 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
         syncStatus: 'syncing'
       }
       upsertAccount(stored)
+      setDesktopProvider(accountId, acc.provider)
       synced.push(stored)
     }
 
@@ -1977,6 +2007,12 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
     deleteAccountById(accountId)
     get().reloadFromDb()
     get().showToast('Account removed', undefined, 2200)
+  },
+
+  openStoredThread: (threadId) => {
+    if (get().isDemoMode || get().threads.some((t) => t.id === threadId)) return
+    set({ openedThreadId: threadId })
+    get().reloadThreadsFromDb()
   },
 
   markThreadRead: (threadId, isRead) => {
@@ -2166,6 +2202,8 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
     if (!prev) return
     // Security boundary: permanent deletion is only allowed from Trash
     if (prev.folderRole !== 'trash') return
+    // Not offered for Gmail, which empties its Trash by itself
+    if (isGmailAccount(get().accounts.find((a) => a.id === prev.accountId))) return
 
     set((state) => ({
       threads: state.threads.filter((t) => t.id !== threadId),
@@ -2475,6 +2513,55 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
       },
       4500
     )
+  },
+
+  retryFailedSend: (id) => {
+    const failed = get().failedSends.find((f) => f.id === id)
+    if (failed && !get().accounts.find((a) => a.id === failed.message.accountId)?.isEnabled) {
+      get().showToast('Turn this account on in Settings, then try again.', undefined, 3600)
+      return
+    }
+    if (failed && retryFailedSend(id)) {
+      get().showToast(`Sending again to ${failed.message.to.join(', ')}…`, undefined, 3000)
+      flushQueueWithErrorToast(failed.message.accountId)
+    }
+    set({ failedSends: listFailedSends() })
+  },
+
+  editFailedSend: (id) => {
+    const failed = get().failedSends.find((f) => f.id === id)
+    if (!failed) return null
+    const { message } = failed
+    // The text is safe as a draft before the failed message is taken away
+    const draftId = `draft-${id}`
+    get().saveLocalDraft({
+      id: draftId,
+      accountId: message.accountId,
+      threadId: message.threadId ?? null,
+      mode: message.inReplyTo ? 'Reply' : null,
+      toText: message.to.join(', '),
+      ccText: message.cc?.join(', ') ?? '',
+      bccText: message.bcc?.join(', ') ?? '',
+      subject: message.subject,
+      bodyText: message.bodyText,
+      inReplyTo: message.inReplyTo ?? null,
+      referencesHeader: message.references ?? null
+    })
+    removeFailedSend(id)
+    set({ failedSends: listFailedSends() })
+    offerCompose({ attachments: message.attachments, keepAttachments: message.sourceDraft?.keepAttachments })
+    return {
+      draftId,
+      ...(message.sourceDraft
+        ? { sourceDraftThreadId: message.sourceDraft.threadId, sourceDraftMessageId: message.sourceDraft.messageId }
+        : {})
+    }
+  },
+
+  deleteFailedSend: (id) => {
+    const failed = get().failedSends.find((f) => f.id === id)
+    if (failed && removeFailedSend(id)) discardPickedFiles(failed.message.attachments ?? [])
+    set({ failedSends: listFailedSends() })
   },
 
   showToast: (message, onUndo, durationMs = 5000) => {

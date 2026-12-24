@@ -274,9 +274,9 @@ Base spatial rhythm follows a `4px` increment (`4px`, `8px`, `12px`, `16px`, `24
 - **Desktop Resize Handles:** `6px` (`w-1.5`) invisible hit-slop dividers between panes that softly illuminate with `var(--accent)` at `40%` opacity on hover.
 
 ### Adaptive Platform Breakpoints (Desktop → Android → Tablet)
-- **Compact (`< 600dp` — Android phones):** Single-pane master-detail stack (`Mail` → `Thread Reader`, `Calendar`, `Brief`, `Search`, with Mailboxes & Folders in a top-left drawer/sheet and Accounts & Settings in the top-right trigger) with bottom Material 3 `NavigationBar` (4 top-level destinations). Never compress the desktop 3-pane split onto a phone screen.
-- **Medium (`600dp–839dp` — Unfolded foldables, small tablets):** `NavigationRail` + single content pane or list-detail split.
-- **Expanded (`≥ 840dp` — Tablets, Chromebooks, Desktop):** `NavigationRail` / persistent `Sidebar` + master-detail `ThreadList` & `ThreadReader`.
+- **Compact (`< 700dp` — Android phones):** Single-pane master-detail stack (`Mail` → `Thread Reader`, `Calendar`, `Brief`, `Search`, with Mailboxes & Folders in a top-left drawer/sheet and Accounts & Settings in the top-right trigger) with bottom Material 3 `NavigationBar` (4 top-level destinations). Never compress the desktop 3-pane split onto a phone screen.
+- **Medium (`700dp–1023dp` — Unfolded foldables, small tablets):** `ThreadList` & `ThreadReader` side by side, with folders in a slide-out drawer and the same bottom `NavigationBar`.
+- **Expanded (`≥ 1024dp` — Tablets, Chromebooks, Desktop):** Persistent folder pane / `Sidebar` + master-detail `ThreadList` & `ThreadReader`; Android keeps the bottom `NavigationBar`.
 
 ## Elevation & Depth
 
@@ -334,7 +334,7 @@ EveryBox components are **restrained, tactile, and keyboard-transparent** — cr
 
 ### Navigation
 - **Desktop Sidebar:** Vertical list of `8px`-radius rows (`px-2.5 py-1.5`, `13px`), active view uses `--bg-selected` + `--accent-text` + `--accent` icon; active mailbox uses `--bg-selected` + `--text-primary` `600`-weight + `--accent` icon. AI Assistant toggle is intentionally separated as a bordered toggle button (`--border-subtle` / `--accent-soft` when open) so users immediately distinguish side-panel toggles from full-view switches.
-- **Mobile Android Navigation:** Mapped to Material 3 bottom `NavigationBar` with 4 destinations (`Mail`, `Calendar`, `Brief`, `Search` — with Mailboxes & per-account folder trees in the top-left drawer/sheet, Accounts & Settings in the top-right trigger, and Autopilot inside Brief) on compact screens and `NavigationRail` on expanded screens (detailed in Android Platform Token Mapping).
+- **Mobile Android Navigation:** Mapped to Material 3 bottom `NavigationBar` with 4 destinations (`Mail`, `Calendar`, `Brief`, `Search` — with Mailboxes & per-account folder trees in the top-left drawer/sheet, Accounts & Settings in the top-right trigger, and Autopilot inside Brief) at every width (detailed in Android Platform Token Mapping).
 
 ### Signature Components
 
@@ -451,8 +451,8 @@ Desktop `px` values map to Material 3 roles in **`sp`** (never fixed `px`/`dp` f
 ### 4. Navigation, Swipe Triage & System Back Coexistence
 
 - **Size-Matched Navigation:**
-  - Compact phones (`< 600dp`): Material 3 bottom `NavigationBar` (`80dp` height + nav inset) with 4 destinations (**`Mail`**, **`Calendar`**, **`Brief`**, **`Search`**) + Top App Bar leading Mailbox Drawer / Sheet (for standard mailboxes, per-account folder trees, and Reminders) and trailing Accounts & Settings trigger. Autopilot rules and Voice Profiles live cleanly inside the **Brief** destination.
-  - Foldables / Tablets (`≥ 600dp`): Material 3 `NavigationRail` (`80dp` wide) paired with a 2-pane `ThreadList` + `ThreadReader` layout (`≥ 840dp`).
+  - Compact phones (`< 700dp`): Material 3 bottom `NavigationBar` (`80dp` height + nav inset) with 4 destinations (**`Mail`**, **`Calendar`**, **`Brief`**, **`Search`**) + Top App Bar leading Mailbox Drawer / Sheet (for standard mailboxes, per-account folder trees, and Reminders) and trailing Accounts & Settings trigger. Autopilot rules and Voice Profiles live cleanly inside the **Brief** destination.
+  - Foldables / Tablets (`≥ 700dp`): The same bottom `NavigationBar` with a 2-pane `ThreadList` + `ThreadReader` layout; from `1024dp` the folder pane stands beside them instead of in the drawer.
 - **System Predictive Back vs. Swipe-to-Triage:**
   - Android's system Back gesture owns the outer **`24dp–32dp` left and right screen edges**. Horizontal swipe gestures on thread rows (`Swipe Right` = Archive/Mark Read, `Swipe Left` = Delete/Snooze) **must ignore touches originating inside an outer edge exclusion zone of `≥ 28dp` (`36dp` recommended)** so users never trigger accidental archives when swiping Back.
   - Predictive Back animations work on every pushed screen (Thread Reader → Mail, Composer → auto-save draft + exit, Search → clear/close, Calendar Event Detail → Calendar).

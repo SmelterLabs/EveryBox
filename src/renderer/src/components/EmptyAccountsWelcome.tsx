@@ -183,8 +183,10 @@ export const EmptyAccountsWelcome: React.FC = () => {
         password: imapPassword,
         imapHost: resolvedImapHost,
         imapPort: resolvedImapPort,
+        imapSecure: resolvedImapPort === 993,
         smtpHost: resolvedSmtpHost,
         smtpPort: resolvedSmtpPort,
+        smtpSecure: resolvedSmtpPort === 465,
         ...(detectedPreset?.caldavUrl ? { caldavUrl: detectedPreset.caldavUrl } : {})
       })
       if (res.ok) {

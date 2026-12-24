@@ -1,5 +1,6 @@
 import { discardPickedFiles, readFileBase64, readFileChunkBase64 } from '../data/attachmentFiles'
-import { extractCompanionDraftIds, recipientsIn, type OutgoingAttachment, type SourceDraftRef } from '../data/composeLogic'
+import { isGmailAccount } from '../data/folderLogic'
+import { draftSendProblem, extractCompanionDraftIds, mayHaveBeenSent, recipientsIn, sendFailureReason, type OutgoingAttachment, type SourceDraftRef } from '../data/composeLogic'
 import {
   classifyCategory,
   cleanEmailAddress,
@@ -43,6 +44,7 @@ import {
   reconcileFolderThreads,
   reconcileInboxThreads,
   replaceFoldersForAccount,
+  setDesktopProvider,
   setSenderVerdicts,
   updateAccountSyncMeta,
   updateImapMessageFlags,
@@ -67,6 +69,7 @@ import {
   applyGmailMutation,
   applyGmailThreadMutation,
   deleteGmailDraftMessage,
+  fetchGmailDraftContent,
   fetchGmailSenderHeaders,
   GMAIL_AUTH_SERVER,
   sendGmailMessage,
@@ -175,6 +178,10 @@ function loadFailedFetches(accountId: string): Record<string, number> {
   }
 }
 
+// Messages being sent right now. A sync that takes too long is given up on while it may still be sending, and the
+// next one must not send the same message beside it
+const sendingNow = new Set<string>()
+
 async function drainOfflineQueue(account: StoredAccount): Promise<{ flushed: number; errors: string[] }> {
   const pending = listPendingQueueForAccount(account.id)
   if (pending.length === 0) return { flushed: 0, errors: [] }
@@ -184,6 +191,12 @@ async function drainOfflineQueue(account: StoredAccount): Promise<{ flushed: num
   const errors: string[] = []
 
   for (const item of pending) {
+    let unsent: { threadId?: string; to: string[]; subject: string } | undefined
+    if (item.action === 'send') {
+      // The list was read before the items ahead of this one were worked through
+      if (sendingNow.has(item.id) || !listPendingQueueForAccount(account.id).some((q) => q.id === item.id)) continue
+      sendingNow.add(item.id)
+    }
     try {
       if (item.action === 'send') {
         const payload = JSON.parse(item.payloadJson) as {
@@ -210,6 +223,7 @@ async function drainOfflineQueue(account: StoredAccount): Promise<{ flushed: num
         payload.to = plain(payload.to)
         payload.cc = payload.cc && plain(payload.cc)
         payload.bcc = payload.bcc && plain(payload.bcc)
+        unsent = { threadId: payload.sourceDraft?.threadId, to: payload.to, subject: payload.subject }
         const files = Array.isArray(payload.attachments) ? payload.attachments : []
         if (files.length > 0 && account.provider !== 'companion' && account.provider !== 'gmail') {
           throw new Error('This account cannot send attachments from this device yet.')
@@ -218,9 +232,32 @@ async function drainOfflineQueue(account: StoredAccount): Promise<{ flushed: num
         const sep = rawThreadId.indexOf('::')
         const remoteThreadId = sep >= 0 ? rawThreadId.slice(sep + 2) : rawThreadId || undefined
         const sourceDraft = payload.sourceDraft
+        if (sourceDraft && account.provider !== 'companion') {
+          const unlisted =
+            !sourceDraft.keepAttachments &&
+            loadThreadMessages(sourceDraft.threadId).some((m) => m.id === sourceDraft.messageId && m.attachments?.length)
+          const problem = unlisted
+            ? 'An older version of the app prepared this message without the files on its draft. Open the draft and send it again.'
+            : draftSendProblem(account, sourceDraft, files.reduce((sum, f) => sum + f.size, 0))
+          // Status 400: trying again cannot help
+          if (problem) throw Object.assign(new Error(`${problem} The message was not sent.`), { status: 400 })
+        }
+        // An account can only remove its own draft: in another one, the same number names other mail
+        const isOwnDraft = Boolean(sourceDraft?.messageId.startsWith(`${account.id}|`))
         const draftRemoteRef = sourceDraft ? getMessageRemoteRef(sourceDraft.messageId) : null
 
         if (account.provider === 'gmail') {
+          const keepAttachments = sourceDraft?.keepAttachments ?? []
+          const fromDraft =
+            sourceDraft && (sourceDraft.preserveHtml || keepAttachments.length > 0)
+              ? await fetchGmailDraftContent(account.id, sourceDraft.messageId.slice(account.id.length + 1), {
+                  preserveHtml: sourceDraft.preserveHtml,
+                  keepAttachments
+                })
+              : undefined
+          const picked = await Promise.all(
+            files.map(async (f) => ({ filename: f.name, mimeType: f.mimeType, base64: await readFileBase64(f.uri) }))
+          )
           await sendGmailMessage(account.id, {
             fromEmail: account.email,
             to: payload.to,
@@ -228,14 +265,13 @@ async function drainOfflineQueue(account: StoredAccount): Promise<{ flushed: num
             bcc: payload.bcc,
             subject: payload.subject,
             bodyText: payload.bodyText,
+            bodyHtml: fromDraft?.bodyHtml,
             inReplyTo: payload.inReplyTo,
             references: payload.references,
             threadId: remoteThreadId,
-            attachments: await Promise.all(
-              files.map(async (f) => ({ filename: f.name, mimeType: f.mimeType, base64: await readFileBase64(f.uri) }))
-            )
+            attachments: [...(fromDraft?.attachments ?? []), ...picked]
           })
-          if (draftRemoteRef?.remoteId) {
+          if (isOwnDraft && draftRemoteRef?.remoteId) {
             await deleteGmailDraftMessage(account.id, draftRemoteRef.remoteId).catch(() => undefined)
           }
         } else if (account.provider === 'microsoft') {
@@ -248,7 +284,7 @@ async function drainOfflineQueue(account: StoredAccount): Promise<{ flushed: num
             inReplyTo: payload.inReplyTo,
             references: payload.references
           })
-          if (draftRemoteRef?.remoteId) {
+          if (isOwnDraft && draftRemoteRef?.remoteId) {
             await applyMicrosoftMutation(account.id, 'delete', draftRemoteRef.remoteId).catch(() => undefined)
           }
         } else if (account.provider === 'companion') {
@@ -305,7 +341,7 @@ async function drainOfflineQueue(account: StoredAccount): Promise<{ flushed: num
             references: payload.references,
             sentFolderPath: specialFolders.sent
           })
-          if (sourceDraft) {
+          if (sourceDraft && isOwnDraft) {
             const row = getMobileDb().getFirstSync<{ remote_uid: number; remote_folder: string }>(
               'SELECT remote_uid, remote_folder FROM messages WHERE id = ?;',
               [sourceDraft.messageId]
@@ -323,7 +359,7 @@ async function drainOfflineQueue(account: StoredAccount): Promise<{ flushed: num
         }
         markQueueItemComplete(item.id)
         discardPickedFiles(files)
-        if (sourceDraft) {
+        if (sourceDraft && (isOwnDraft || account.provider === 'companion')) {
           const remaining = loadThreadMessages(sourceDraft.threadId)
           if (remaining.length <= 1) {
             deleteThreadsLocally([sourceDraft.threadId])
@@ -369,6 +405,12 @@ async function drainOfflineQueue(account: StoredAccount): Promise<{ flushed: num
         markQueueItemComplete(item.id)
         flushed += 1
       } else {
+        // Queued by an older version, which offered it: Google refuses it, and the mail is already in Gmail's Trash
+        if (item.action === 'delete' && isGmailAccount(account)) {
+          markQueueItemComplete(item.id)
+          flushed += 1
+          continue
+        }
         const mutAction = item.action
         const payload = JSON.parse(item.payloadJson) as {
           threadId?: string
@@ -379,8 +421,8 @@ async function drainOfflineQueue(account: StoredAccount): Promise<{ flushed: num
         if (account.provider === 'gmail') {
           const sep = (payload.threadId || item.entityId || '').indexOf('::')
           const gmailThreadId = sep >= 0 ? (payload.threadId || item.entityId).slice(sep + 2) : ''
-          // Gmail deletes a whole thread wherever its messages are, so the trashed ones are named
-          if (gmailThreadId && mutAction !== 'delete') {
+          if (mutAction === 'delete') throw new Error('Gmail mail is not deleted for good from this device.')
+          if (gmailThreadId) {
             await applyGmailThreadMutation(account.id, mutAction, gmailThreadId)
           } else {
             await Promise.all(
@@ -470,11 +512,25 @@ async function drainOfflineQueue(account: StoredAccount): Promise<{ flushed: num
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
       errors.push(msg)
-      if (isPermanentQueueError(err, msg)) {
+      let givenUp = true
+      if (isPermanentQueueError(err, msg) || (item.action === 'send' && mayHaveBeenSent(msg))) {
         markQueueItemFailedPermanently(item.id, msg)
       } else {
-        markQueueItemRetry(item.id, item.attempts, msg)
+        givenUp = markQueueItemRetry(item.id, item.attempts, msg)
       }
+      // The Mail screen lists it too, but the app may be closed
+      if (givenUp && unsent) {
+        await showMailNotification({
+          threadId: unsent.threadId,
+          senderName: mayHaveBeenSent(msg) ? 'Message may not have been sent' : 'Message not sent',
+          subject: stripHiddenCharacters(unsent.subject),
+          snippet: `To ${unsent.to.join(', ')}. ${sendFailureReason(msg)}`,
+          accountName: account.name,
+          category: 'people'
+        })
+      }
+    } finally {
+      sendingNow.delete(item.id)
     }
   }
 
@@ -1001,8 +1057,10 @@ async function syncAccountNow(
         calendarFingerprint: forceFull ? null : companionCalendarFingerprints.get(account.id) ?? null,
         knownMessageIds,
         includeCalendar,
-        includeFolders: true
+        includeFolders: true,
+        askProvider: !account.desktopProvider
       })
+      if (res.desktopProvider) setDesktopProvider(account.id, res.desktopProvider)
       if (res.mailSyncToken) {
         companionMailSyncTokens.set(account.id, res.mailSyncToken)
       }

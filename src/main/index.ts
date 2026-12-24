@@ -40,6 +40,7 @@ import {
   sanitizeAttachmentFilename
 } from './security/attachments'
 import { getAuthorizedGoogleClient, runGoogleOAuthLoopback } from './mail/gmail-oauth'
+import { planPermanentDelete } from './mail/threading'
 import { fetchGmailAttachment, upsertGmailDraft } from './mail/gmail-sync'
 import { resolveInlineCidImagesForThread } from './mail/inline-cid'
 import { fetchImapAttachment, makeImapMessageId, testImapConnection, upsertImapDraft } from './mail/imap-sync'
@@ -1351,16 +1352,21 @@ function registerIpc(): void {
   })
 
   ipcMain.handle('mail:delete-permanently', async (event, threadIds: string[]) => {
-    const details = threadIds
-      .map((tid) => db.getThreadMetadata(tid, { includeDuplicates: true }))
-      .filter((d): d is NonNullable<typeof d> => Boolean(d))
+    const plan = planPermanentDelete(
+      threadIds
+        .map((tid) => db.getThreadMetadata(tid, { includeDuplicates: true }))
+        .filter((d): d is NonNullable<typeof d> => Boolean(d)),
+      (accountId) => db.getAccount(accountId)?.provider === 'gmail'
+    )
+    const gmailLeft = plan.gmailToTrash.length + plan.gmailInTrash.length > 0
+    const details = [...plan.forGood, ...plan.gmailDrafts]
     // Discarding the person's own draft needs no question; any other mail cannot be brought back
     const mail = details.filter((d) => !d.messages.every((m) => m.isDraft))
     if (
       mail.length > 0 &&
       !(await confirmInMainProcess(event.sender, {
         message: `Permanently delete ${mail.length === 1 ? 'this conversation' : `${mail.length} conversations`}?`,
-        detail: `"${mail[0].subject.slice(0, 80)}"${mail.length > 1 ? ` and ${mail.length - 1} more` : ''} will be deleted from the server too. This cannot be undone.`,
+        detail: `"${mail[0].subject.slice(0, 80)}"${mail.length > 1 ? ` and ${mail.length - 1} more` : ''} will be deleted from the server too. This cannot be undone.${gmailLeft ? ' The Gmail conversations you selected are not deleted permanently.' : ''}`,
         confirmLabel: 'Delete permanently'
       }))
     ) {
@@ -1386,8 +1392,8 @@ function registerIpc(): void {
     db.runTransaction(() => {
       snapshots.push(...db.deleteMessagesInFolder(idsIn('trash'), 'trash'), ...db.deleteMessagesInFolder(idsIn('junk'), 'junk'))
       db.deleteThreadsPermanently(wholeThreads.map((d) => d.id))
-      for (const tid of threadIds) {
-        db.clearDraftAttachmentPaths(`draft:${tid}`)
+      for (const d of details) {
+        db.clearDraftAttachmentPaths(`draft:${d.id}`)
       }
     })
     broadcastDataUpdated(['threads', 'counts'])
@@ -1397,7 +1403,13 @@ function registerIpc(): void {
       undefined,
       snapshots
     )
-    return { ok: true }
+    // The page moves the first of these to Trash itself, with Undo
+    return {
+      ok: true,
+      gmailToTrash: plan.gmailToTrash.map((d) => d.id),
+      gmailInTrash: plan.gmailInTrash.map((d) => d.id),
+      gmailDrafts: plan.gmailDrafts.map((d) => d.id)
+    }
   })
 
   ipcMain.handle('mail:empty-folder', async (event, role: 'trash' | 'junk', accountIds?: string[]) => {
@@ -1411,6 +1423,14 @@ function registerIpc(): void {
       threads.push(...page)
       if (page.length < PAGE_SIZE) break
     }
+    // Gmail empties its own Trash after 30 days and does not let EveryBox do it; junk there goes to Trash
+    const gmailIds = new Set(db.listAccounts().filter((a) => a.provider === 'gmail').map((a) => a.id))
+    const found = threads.length
+    if (role === 'trash') threads.splice(0, found, ...threads.filter((t) => !gmailIds.has(t.accountId)))
+    const gmailLeft = threads.length < found
+    if (gmailLeft && threads.length === 0) return { ok: false, gmailLeft }
+    const gmailJunk = threads.filter((t) => gmailIds.has(t.accountId)).length
+    const forGood = threads.length - gmailJunk
     const label = role === 'trash' ? 'Trash' : 'Junk'
     const from = accountIds?.length
       ? db.listAccounts().filter((a) => accountIds.includes(a.id)).map((a) => a.email).join(', ')
@@ -1419,7 +1439,15 @@ function registerIpc(): void {
       threads.length > 0 &&
       !(await confirmInMainProcess(event.sender, {
         message: `Empty ${label}?`,
-        detail: `${threads.length} conversation${threads.length === 1 ? '' : 's'} in ${label} for ${from} will be deleted permanently, on the server too. This cannot be undone.`,
+        detail: [
+          forGood > 0 &&
+            `${forGood} conversation${forGood === 1 ? '' : 's'} in ${label} for ${from} will be deleted permanently, on the server too. This cannot be undone.`,
+          gmailJunk > 0 &&
+            `${gmailJunk} conversation${gmailJunk === 1 ? '' : 's'} in Gmail will be moved to Trash, which Gmail empties after 30 days.`,
+          gmailLeft && 'Mail in Gmail accounts stays: Gmail empties its Trash by itself after 30 days.'
+        ]
+          .filter(Boolean)
+          .join(' '),
         confirmLabel: `Empty ${label}`
       }))
     ) {
@@ -1438,7 +1466,7 @@ function registerIpc(): void {
         snapshots
       )
     }
-    return { ok: true }
+    return { ok: true, gmailLeft }
   })
 
   const sanitizeOutgoingAttachments = async (

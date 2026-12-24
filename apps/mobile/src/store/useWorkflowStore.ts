@@ -222,9 +222,10 @@ export const useWorkflowStore = create<WorkflowState>((set, get) => {
         ])
         const now = Date.now()
         // What this device keeps by itself stays; what the desktop keeps is replaced by its answer
+        const ownedByDesktop = new Set(link.accounts.map((a) => a.id))
         const snoozed: SnoozeMap = {}
         for (const [id, until] of Object.entries(get().snoozed)) {
-          if (desktopThreadIdOf(id) === null && until > now) snoozed[id] = until
+          if (!ownedByDesktop.has(id.split('::')[0]) && until > now) snoozed[id] = until
         }
         for (const s of state.snoozed) {
           const phoneAccountId = link.phoneIdByDesktopId.get(s.accountId)

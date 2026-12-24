@@ -1,6 +1,7 @@
 import { regionLocale } from '../../../shared/region'
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { plainTextToSafeHtml } from '../utils/sanitizeHtml'
+import { deleteActionFor } from '../utils/gmailDelete'
 import {
   formatLinkPreviewTitle,
   hasUrlUserInfo,
@@ -490,6 +491,8 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
 
   if (!selectedThread) return null
 
+  const deleteAction = deleteActionFor([selectedThread], accounts)
+  const deleteLabel = deleteAction === 'trash' ? 'Move to Trash' : 'Delete'
   const deleteOpenThread = () => (isPopout ? deletePopoutThread() : trashThreads([selectedThread.id]))
 
   const latestMsg = selectedThread.messages[selectedThread.messages.length - 1]
@@ -853,16 +856,18 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
               <span className="hidden @[680px]:inline">Move</span>
             </button>
 
-            <button
-              type="button"
-              onClick={() => void deleteOpenThread()}
-              className={`${actionPill} hover:!bg-[color-mix(in_srgb,var(--danger)_14%,transparent)] hover:!text-[var(--danger)]`}
-              title="Delete"
-              aria-label="Delete"
-            >
-              <Trash2 size={16} className={actionIcon} />
-              <span className="hidden @[680px]:inline">Delete</span>
-            </button>
+            {deleteAction !== 'none' && (
+              <button
+                type="button"
+                onClick={() => void deleteOpenThread()}
+                className={`${actionPill} hover:!bg-[color-mix(in_srgb,var(--danger)_14%,transparent)] hover:!text-[var(--danger)]`}
+                title={deleteLabel}
+                aria-label={deleteLabel}
+              >
+                <Trash2 size={16} className={actionIcon} />
+                <span className="hidden @[680px]:inline">{deleteLabel}</span>
+              </button>
+            )}
 
             <div className="relative">
               <button

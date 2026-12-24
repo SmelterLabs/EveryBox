@@ -449,8 +449,8 @@ export default function SettingsScreen() {
                 },
                 {
                   key: 'scheduled',
-                  title: 'Scheduled messages',
-                  desc: 'See or cancel messages waiting to send'
+                  title: 'Scheduled & unsent messages',
+                  desc: 'Messages waiting to send, or that did not go out'
                 },
                 {
                   key: 'trusted',

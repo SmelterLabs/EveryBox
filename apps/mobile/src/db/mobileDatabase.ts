@@ -21,9 +21,12 @@ import type {
 } from '../data/demoData'
 import { getSecret, setSecret } from '../../modules/everybox-mail-native/src'
 import { openEncryptedDatabase } from './encryptedOpen'
+import { mayHaveBeenSent, sendFailureReason, type SourceDraftRef } from '../data/composeLogic'
 import { parseSavedListPaneWidth } from '../data/paneLayout'
 
 export interface StoredAccount extends Account {
+  /** For an account synced through the desktop: what kind it is there, once the desktop has said */
+  desktopProvider?: string
   username?: string
   specialFoldersJson?: string
   imapSyncStateJson?: string
@@ -152,7 +155,7 @@ export interface StoredDraft {
 // Older builds kept an unencrypted database under this name; it is migrated once and then deleted
 const LEGACY_DB_NAME = 'everybox.sqlite'
 const DB_NAME = 'everybox-encrypted.sqlite'
-const CURRENT_SCHEMA_VERSION = 12
+const CURRENT_SCHEMA_VERSION = 13
 export const MAX_QUEUE_ATTEMPTS = 5
 
 const VALID_FOLDER_ROLES = new Set<MobileFolderRole>([
@@ -591,6 +594,14 @@ function runMigrations(db: SQLite.SQLiteDatabase): void {
       // NULL until the mail server was asked: mail stored before this is judged by the next syncs
       addColumnIfMissing(db, 'messages', 'sender_verified', 'INTEGER')
     }
+    if (version < 13) {
+      addColumnIfMissing(db, 'accounts', 'desktop_provider', 'TEXT')
+      // Earlier versions did not tell a refused message from one whose confirmation was lost
+      db.execSync(`
+        UPDATE offline_queue SET last_error = 'This message failed in an older version of the app, so it may have been sent.'
+        WHERE action = 'send' AND status = 'failed';
+      `)
+    }
     db.execSync(`PRAGMA user_version = ${CURRENT_SCHEMA_VERSION};`)
   })
 }
@@ -687,8 +698,13 @@ export function listAccounts(): StoredAccount[] {
     calendarEnabled: Boolean(r.calendar_enabled),
     lastSyncAt: r.last_sync_at != null ? Number(r.last_sync_at) : undefined,
     syncStatus: (String(r.sync_status || 'idle') as Account['syncStatus']),
-    lastError: r.last_error ? String(r.last_error) : undefined
+    lastError: r.last_error ? String(r.last_error) : undefined,
+    desktopProvider: r.desktop_provider ? String(r.desktop_provider) : undefined
   }))
+}
+
+export function setDesktopProvider(accountId: string, provider: string): void {
+  getMobileDb().runSync('UPDATE accounts SET desktop_provider = ? WHERE id = ?;', [provider, accountId])
 }
 
 export function upsertAccount(account: StoredAccount): void {
@@ -1349,7 +1365,7 @@ export function reconcileFolderThreads(
   return stale.length
 }
 
-export function enqueueSendEmail(opts: {
+export interface QueuedSend {
   accountId: string
   to: string[]
   cc?: string[]
@@ -1362,23 +1378,76 @@ export function enqueueSendEmail(opts: {
   sendAfter?: number
   attachments?: Array<{ uri: string; name: string; mimeType: string; size: number }>
   scheduleAt?: number
-  sourceDraft?: {
-    threadId: string
-    messageId: string
-    preserveHtml?: boolean
-    keepAttachmentIds?: string[]
-  }
-}): string {
+  sourceDraft?: SourceDraftRef
+}
+
+export function enqueueSendEmail(opts: QueuedSend): string {
   const db = getMobileDb()
   const now = Date.now()
   const queueId = `send-${now}-${Math.random().toString(36).slice(2, 8)}`
   const sendAfter = typeof opts.sendAfter === 'number' && Number.isFinite(opts.sendAfter) ? opts.sendAfter : 0
+  if (opts.sourceDraft) {
+    // Sent again from Drafts: the failed message made from the same draft must not go out as well
+    db.runSync(
+      "DELETE FROM offline_queue WHERE action = 'send' AND status = 'failed' AND json_extract(payload_json, '$.sourceDraft.messageId') = ?;",
+      [opts.sourceDraft.messageId]
+    )
+  }
   db.runSync(
     `INSERT INTO offline_queue (id, account_id, entity_type, entity_id, action, payload_json, status, attempts, next_retry_at, send_after, created_at)
      VALUES (?, ?, 'send', ?, 'send', ?, 'pending', 0, 0, ?, ?);`,
     [queueId, opts.accountId, opts.threadId || queueId, JSON.stringify(opts), sendAfter, now]
   )
   return queueId
+}
+
+export interface FailedSend {
+  id: string
+  message: QueuedSend
+  /** Why it did not go out, in plain words */
+  reason: string
+  /** It may have gone out after all, so it is not offered to be sent again as it is */
+  maybeSent: boolean
+}
+
+/** Messages this device has given up sending; each stays until the person decides about it. */
+export function listFailedSends(): FailedSend[] {
+  return getMobileDb()
+    .getAllSync<{ id: string; payload_json: string; last_error: string | null }>(
+      `SELECT id, payload_json, last_error FROM offline_queue
+       WHERE action = 'send' AND status = 'failed' AND json_valid(payload_json) ORDER BY created_at ASC;`
+    )
+    .map((r) => ({
+      id: r.id,
+      message: JSON.parse(r.payload_json) as QueuedSend,
+      reason: sendFailureReason(r.last_error ?? ''),
+      maybeSent: mayHaveBeenSent(r.last_error ?? '')
+    }))
+}
+
+/** Puts a failed message back in line under the same id; false when it is no longer waiting for a decision. */
+export function retryFailedSend(id: string): boolean {
+  const res = getMobileDb().runSync(
+    `UPDATE offline_queue SET status = 'pending', attempts = 0, next_retry_at = 0, send_after = 0, last_error = NULL
+     WHERE id = ? AND action = 'send' AND status = 'failed' AND COALESCE(last_error, '') NOT LIKE '%may have been sent%';`,
+    [id]
+  )
+  return res.changes > 0
+}
+
+export function removeFailedSend(id: string): boolean {
+  const res = getMobileDb().runSync("DELETE FROM offline_queue WHERE id = ? AND action = 'send' AND status = 'failed';", [id])
+  return res.changes > 0
+}
+
+/** The files on this device that a message waiting or failed to send still needs. */
+export function listQueuedFileUris(): string[] {
+  return getMobileDb()
+    .getAllSync<{ uri: string }>(
+      `SELECT json_extract(f.value, '$.uri') AS uri
+       FROM offline_queue AS q, json_each(q.payload_json, '$.attachments') AS f WHERE q.action = 'send';`
+    )
+    .map((r) => String(r.uri))
 }
 
 export interface LocalScheduledSend {
@@ -1518,13 +1587,14 @@ export function markQueueItemFailedPermanently(queueId: string, errorMessage: st
   })
 }
 
-export function markQueueItemRetry(queueId: string, errorMessage: string): void
-export function markQueueItemRetry(queueId: string, attempts: number, errorMessage: string): void
+/** Puts a failed item back in line; true when that was its last attempt and it is given up instead. */
+export function markQueueItemRetry(queueId: string, errorMessage: string): boolean
+export function markQueueItemRetry(queueId: string, attempts: number, errorMessage: string): boolean
 export function markQueueItemRetry(
   queueId: string,
   attemptsOrError: number | string,
   errorMessage?: string
-): void {
+): boolean {
   const db = getMobileDb()
   let currentAttempts: number
   let err: string
@@ -1551,7 +1621,7 @@ export function markQueueItemRetry(
       )
       db.runSync('DELETE FROM mutation_guards WHERE queue_id = ?;', [queueId])
     })
-    return
+    return true
   }
 
   const backoffMs = Math.min(300_000, 5_000 * Math.pow(2, Math.min(currentAttempts, 5)))
@@ -1561,6 +1631,7 @@ export function markQueueItemRetry(
      WHERE id = ?;`,
     [nextAttempts, Date.now() + backoffMs, err.slice(0, 300), queueId]
   )
+  return false
 }
 
 function inferMessageFolderRole(
@@ -2370,6 +2441,38 @@ function parseLabelsJson(raw: unknown): string[] {
   }
 }
 
+const TYPE_BY_EXTENSION = new Map(
+  Object.entries({
+    pdf: 'application/pdf',
+    doc: 'application/msword',
+    docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    xls: 'application/vnd.ms-excel',
+    xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    ppt: 'application/vnd.ms-powerpoint',
+    pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+    txt: 'text/plain',
+    csv: 'text/csv',
+    ics: 'text/calendar',
+    jpg: 'image/jpeg',
+    jpeg: 'image/jpeg',
+    png: 'image/png',
+    gif: 'image/gif',
+    webp: 'image/webp',
+    heic: 'image/heic',
+    mp3: 'audio/mpeg',
+    m4a: 'audio/mp4',
+    mp4: 'video/mp4',
+    mov: 'video/quicktime',
+    zip: 'application/zip'
+  })
+)
+
+/** A file's type as its mail says, or by its name when the mail says nothing useful; Android picks the app by it. */
+function attachmentType(filename: string, stated: string | undefined): string | undefined {
+  if (stated && stated !== 'application/octet-stream') return stated
+  return TYPE_BY_EXTENSION.get(filename.split('.').pop()!.trim().toLowerCase()) ?? stated
+}
+
 export function loadThreadMessages(threadId: string): MobileThreadItem['messages'] {
   const db = getMobileDb()
   const msgRows = db.getAllSync<Record<string, unknown>>(
@@ -2377,7 +2480,7 @@ export function loadThreadMessages(threadId: string): MobileThreadItem['messages
     [threadId]
   )
   return msgRows.map((r) => {
-    const attachments: Array<{ id?: string; filename: string; sizeLabel: string; mimeType?: string }> = []
+    const attachments: NonNullable<MobileThreadItem['messages'][number]['attachments']> = []
     try {
       const parsedAtts = JSON.parse(String(r.attachments_json || '[]')) as Array<{
         id?: string
@@ -2385,6 +2488,7 @@ export function loadThreadMessages(threadId: string): MobileThreadItem['messages
         size?: number
         sizeLabel?: string
         mimeType?: string
+        contentType?: string
       }>
       if (Array.isArray(parsedAtts)) {
         for (const a of parsedAtts) {
@@ -2393,7 +2497,8 @@ export function loadThreadMessages(threadId: string): MobileThreadItem['messages
             id: a.id ? String(a.id) : undefined,
             filename: String(a.filename),
             sizeLabel: a.sizeLabel ? String(a.sizeLabel) : formatSizeLabel(Number(a.size || 0)),
-            mimeType: a.mimeType ? String(a.mimeType) : undefined
+            size: Number(a.size || 0),
+            mimeType: attachmentType(String(a.filename), a.mimeType || a.contentType)
           })
         }
       }
@@ -2514,7 +2619,11 @@ function labelLikePattern(name: string): string {
 
 export function loadThreadsForUi(
   accounts: StoredAccount[],
-  opts?: { openFolder?: { accountId: string; name: string } | null }
+  opts?: {
+    openFolder?: { accountId: string; name: string } | null
+    /** One conversation to include whatever its age */
+    alsoId?: string | null
+  }
 ): MobileThreadItem[] {
   const db = getMobileDb()
   const accountMap = new Map(accounts.map((a) => [a.id, a]))
@@ -2559,6 +2668,11 @@ export function loadThreadsForUi(
       seen.add(String(r.id))
       threadRows.push(r)
     }
+    threadRows.sort((a, b) => Number(b.last_message_at || 0) - Number(a.last_message_at || 0))
+  }
+
+  if (opts?.alsoId && !threadRows.some((r) => r.id === opts.alsoId)) {
+    threadRows.push(...db.getAllSync<Record<string, unknown>>('SELECT * FROM threads WHERE id = ?;', [opts.alsoId]))
     threadRows.sort((a, b) => Number(b.last_message_at || 0) - Number(a.last_message_at || 0))
   }
 

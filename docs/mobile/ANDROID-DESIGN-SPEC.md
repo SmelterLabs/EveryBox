@@ -23,9 +23,9 @@ On mobile, EveryBox's core job is **fast, low-friction multi-account clarity**:
 
 | Width Class | Viewport | Navigation Chrome | Content Layout |
 |---|---|---|---|
-| **Compact (Phone)** | `< 600dp` | **Material 3 Navigation Bar** (bottom, `80dp` height + system nav bar inset), 4 destinations | Single-column push stack (List → Thread Reader; Calendar → Event Sheet) |
-| **Medium (Foldable / Small Tablet)** | `600–839dp` | **Material 3 Navigation Rail** (start edge, `80dp` width) + Compose FAB at rail top | Single-column with `640dp` max reading measure, or optional split on landscape |
-| **Expanded (Tablet / Desktop Mode)** | `>= 840dp` | **Navigation Rail / Modal Drawer** (`80dp` / `280dp`) | **2-Pane List-Detail** (`360dp` Thread List + flexible Thread Reader; Calendar Week grid + side detail sheet) |
+| **Compact (Phone)** | `< 700dp` | **Material 3 Navigation Bar** (bottom, `80dp` height + system nav bar inset), 4 destinations | Single-column push stack (List → Thread Reader; Calendar → Event Sheet) |
+| **Medium (Foldable / Small Tablet)** | `700–1023dp` | The same bottom **Navigation Bar**; folders in a slide-out drawer | **2-Pane List-Detail** (Thread List + Thread Reader) |
+| **Expanded (Tablet / Desktop Mode)** | `>= 1024dp` | The same bottom **Navigation Bar** | **3 panes**: folder pane (`292dp`, can be hidden), Thread List (`392dp`, resizable) and flexible Thread Reader |
 
 #### Compact Bottom Navigation Bar (4 Destinations)
 1. **Mail** (`Inbox` icon) — Unified Inbox (and active Mailbox/Folder via Top App Bar drawer trigger), Multi-Account Focus Strip, People/Updates filter, Compose FAB.
@@ -57,7 +57,7 @@ Desktop's sidebar focus toggles are EveryBox's signature differentiator. On Andr
 - **Account Pills (`1..N`):** Each pill shows the account's colored symbol (`AccountBadge` icon or color dot), short account name (truncated at `12ch`), and optional unread count.
   - **Single tap on an account pill:** Solos that account (matches desktop's click-to-solo behavior). Tapping the already-soloed pill returns to `All`.
   - **Long press on an account pill:** Toggles multi-account selection (adds/removes that account from a multi-account focus set, with `LONG_PRESS` haptic tick), allowing e.g. `Work + Studio` simultaneously.
-- **Trailing `Workspaces / Filter` Icon Chip (`48×48dp`):** Opens the **Focus & Workspaces Bottom Sheet**, where users can select saved Workspaces (`All Accounts`, `Work Focus`, `Personal`, custom workspaces) or multi-check individual accounts with one hand.
+- **Trailing `Add` Chip:** Opens the Add account screen. Saved Workspaces open from the layers button in the Mail top bar and from the folder pane; an active workspace narrows the strip to its own accounts.
 - **Cross-Tab Persistence:** Focusing `Work` in Mail persists when switching to Calendar or Brief, with a visible active-focus pill so the user never wonders why personal events are hidden (and a 1-tap `Show all` reset chip in empty states).
 
 ---
@@ -70,7 +70,7 @@ Desktop's sidebar focus toggles are EveryBox's signature differentiator. On Andr
 1. **Top App Bar (`64dp` + status bar inset):**
    - Leading (`48×48dp`): Mailbox Drawer icon (shows active mailbox name next to it, e.g., `Inbox`, plus unread count badge).
    - Trailing (`48×48dp` each, `8dp` gap): Manual Sync / Syncing status indicator + Accounts & Settings avatar button.
-2. **Multi-Account Focus Pill Strip (`52dp`):** Horizontal scroll of `All` + Account Pills + trailing Workspace Sheet trigger. Hidden only when the user has 1 connected account.
+2. **Multi-Account Focus Pill Strip (`52dp`):** Horizontal scroll of `All` + Account Pills + trailing `Add` chip. Hidden only when the user has 1 connected account.
 3. **Category & Sort Bar (`48dp`):**
    - Leading Material 3 Segmented Filter Pills: `All`, `People` (with unread count), `Updates` (with unread count).
    - Trailing compact `Sort / Density` filter button (`48×48dp`) opening a bottom sheet for Sort (`Date`, `Sender`, `Subject`, `Unread`, `Starred`, `Account`) and Density (`Comfortable`, `Compact`, `Expanded`).

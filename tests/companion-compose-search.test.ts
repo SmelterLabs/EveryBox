@@ -553,10 +553,11 @@ describe('Companion Bridge: structured search', () => {
     expect(await ids({ query: 'budget', filters: { folder: 'archive' } })).toEqual([filed.threadId])
     // Chips alone are a search too
     expect(await ids({ query: '', filters: { hasAttachment: true } })).toEqual([budget.threadId])
-    // Naming an account that is not shared does not reach it
-    expect(await ids({ query: 'budget', accountIds: ['acc-off'] })).toEqual(
-      [budget.threadId, lunch.threadId, filed.threadId].sort()
-    )
+    // Naming only accounts that are not shared, or none, finds nothing and says why, instead of searching the others
+    for (const accountIds of [['acc-off'], []]) {
+      expect(await ids({ query: 'budget', accountIds })).toEqual([])
+      expect((await call(device, '/search', { query: 'budget', accountIds })).json.notice).toMatch(/None of the accounts/)
+    }
     expect(await ids({ query: '' })).toEqual([])
   })
 

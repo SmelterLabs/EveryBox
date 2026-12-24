@@ -42,6 +42,7 @@ let dir: string
 let db: GlassmailDB
 let server: Server
 let bridge: CompanionBridge
+let limits: string[][] = []
 let asked: Array<{ question: string; accountIds: string[]; about?: unknown; history?: AssistantHistoryTurn[] }>
 let savedRuleIds: string[]
 
@@ -112,6 +113,7 @@ beforeEach(async () => {
   db.upsertAccount(account({ id: 'acc-off', email: 'old@studio.example', isEnabled: false }))
   db.setRawKv('companion_bridge_enabled', '1')
   asked = []
+  limits = []
   savedRuleIds = []
   const secretValues = new Map<string, string>()
   const secrets = {
@@ -123,7 +125,8 @@ beforeEach(async () => {
   bridge = new CompanionBridge(db, secrets as never, syncManager as never, () => undefined)
   ;(bridge as unknown as { start(): void }).start = () => undefined
   bridge.setAssistantAccess({
-    ask: async (question, accountIds, about, history) => {
+    ask: async (question, accountIds, about, history, phone) => {
+      limits.push(phone.accountIds)
       asked.push({ question, accountIds, about, history })
       return answer()
     },
@@ -388,10 +391,25 @@ describe('Companion Bridge: Inbox Assistant', () => {
     ])
   })
 
-  it('asks about every shared account when none is named, and never an account that is not shared', async () => {
+  it('asks about every shared account only when the request names no list', async () => {
     const device = await pair()
-    await call(device, '/assistant/ask', { question: 'Summarise today', accountIds: ['acc-off'] })
+    await call(device, '/assistant/ask', { question: 'Summarise today' })
     expect([...asked[0].accountIds].sort()).toEqual(['acc-home', 'acc-work'])
+    expect([...limits[0]].sort()).toEqual(['acc-home', 'acc-work'])
+  })
+
+  it('never goes past the accounts a request names, whatever the question says', async () => {
+    const device = await pair()
+    await call(device, '/assistant/ask', { question: 'Look across all my accounts', accountIds: ['acc-home'] })
+    expect(asked[0].accountIds).toEqual(['acc-home'])
+    expect(limits).toEqual([['acc-home']])
+
+    for (const accountIds of [['acc-off'], [], 'acc-home']) {
+      const res = await call(device, '/assistant/ask', { question: 'Summarise today', accountIds })
+      expect(res.status).toBe(400)
+      expect(res.json.error).toMatch(/None of the accounts you are showing/)
+    }
+    expect(asked).toHaveLength(1)
   })
 
   it('refuses an empty question, and answers plainly when the assistant is not connected', async () => {

@@ -1,4 +1,4 @@
-import { buildMessageWithAttachments, buildPlainTextMessage, type MimeAttachment } from './mimeMessage'
+import { buildMessageWithAttachments, type MimeAttachment } from './mimeMessage'
 import { headerLines, judgeSender } from '@everybox/shared'
 import { getValidOAuthAccessToken } from './oauthClients'
 import type { MobileImplicitEvent, MobileInvite } from '../data/demoData'
@@ -136,6 +136,7 @@ function parseAddressList(raw: string): Array<{ name?: string; email: string }> 
 interface GmailPart {
   mimeType?: string
   filename?: string
+  headers?: Array<{ name?: string; value?: string }>
   body?: { data?: string; size?: number; attachmentId?: string }
   parts?: GmailPart[]
 }
@@ -170,13 +171,14 @@ function listParts(root: GmailPart | undefined): GmailPart[] {
 
 function extractGmailParts(
   root: GmailPart | undefined,
-  out: { text: string; html: string; attachments: Array<{ filename: string; contentType: string; size: number }> }
+  out: { text: string; html: string; attachments: GmailNormalizedMessage['attachments'] }
 ): void {
   for (const part of listParts(root)) {
     if (part.filename && part.filename.trim().length > 0) {
       out.attachments.push({
         filename: part.filename,
         contentType: part.mimeType || 'application/octet-stream',
+        mimeType: part.mimeType,
         size: part.body?.size ?? 0
       })
     }
@@ -203,7 +205,9 @@ async function gmailFetch<T>(
       ...(init?.headers || {})
     }
   })
-  if (resp.status === 429 || resp.status === 403) {
+  const body = resp.ok ? '' : await resp.text().catch(() => '')
+  // Google answers 403 both to too many requests and to what the sign-in does not allow
+  if (resp.status === 429 || (resp.status === 403 && /rateLimitExceeded|quotaExceeded|dailyLimitExceeded/i.test(body))) {
     const retrySec = Number.parseInt(resp.headers.get('Retry-After') || '60', 10)
     const err = new Error(`Gmail rate limited (${resp.status})`) as Error & {
       status?: number
@@ -214,7 +218,6 @@ async function gmailFetch<T>(
     throw err
   }
   if (!resp.ok) {
-    const body = await resp.text().catch(() => '')
     const err = new Error(`Gmail API ${resp.status}: ${body.slice(0, 160)}`) as Error & {
       status?: number
     }
@@ -403,7 +406,7 @@ export async function syncGmailAccount(opts: {
           const extracted = {
             text: '',
             html: '',
-            attachments: [] as Array<{ filename: string; contentType: string; size: number }>
+            attachments: [] as GmailNormalizedMessage['attachments']
           }
           try {
             extractGmailParts(msg.payload, extracted)
@@ -500,18 +503,12 @@ export async function fetchGmailSenderHeaders(accountId: string, remoteIds: stri
 
 export async function applyGmailThreadMutation(
   accountId: string,
-  action: 'archive' | 'unarchive' | 'trash' | 'read' | 'unread' | 'star' | 'unstar' | 'delete',
+  action: 'archive' | 'unarchive' | 'trash' | 'read' | 'unread' | 'star' | 'unstar',
   gmailThreadId: string
 ): Promise<void> {
   if (action === 'trash') {
     await gmailFetch(accountId, `/threads/${encodeURIComponent(gmailThreadId)}/trash`, {
       method: 'POST'
-    })
-    return
-  }
-  if (action === 'delete') {
-    await gmailFetch(accountId, `/threads/${encodeURIComponent(gmailThreadId)}`, {
-      method: 'DELETE'
     })
     return
   }
@@ -533,18 +530,12 @@ export async function applyGmailThreadMutation(
 
 export async function applyGmailMutation(
   accountId: string,
-  action: 'archive' | 'unarchive' | 'trash' | 'read' | 'unread' | 'star' | 'unstar' | 'delete',
+  action: 'archive' | 'unarchive' | 'trash' | 'read' | 'unread' | 'star' | 'unstar',
   remoteId: string
 ): Promise<void> {
   if (action === 'trash') {
     await gmailFetch(accountId, `/messages/${encodeURIComponent(remoteId)}/trash`, {
       method: 'POST'
-    })
-    return
-  }
-  if (action === 'delete') {
-    await gmailFetch(accountId, `/messages/${encodeURIComponent(remoteId)}`, {
-      method: 'DELETE'
     })
     return
   }
@@ -564,6 +555,20 @@ export async function applyGmailMutation(
   })
 }
 
+/**
+ * Waits for the answer to a request that sends a message. Without one, or with a server error, nobody knows whether
+ * it went out: the error then says so, by which `mayHaveBeenSent` knows it. Call it only right after another request
+ * got through, so being offline is not taken for a send that broke off.
+ */
+export async function confirmSend(request: Promise<unknown>): Promise<void> {
+  await request.catch((err) => {
+    const status = (err as { status?: number })?.status
+    // 503: turned away before anything was done
+    if (status !== undefined && (status < 500 || status === 503)) throw err
+    throw new Error(`The connection broke before the mail service confirmed this message (${status ?? 'no answer'}), so it may have been sent.`)
+  })
+}
+
 export async function sendGmailMessage(
   accountId: string,
   payload: {
@@ -573,29 +578,26 @@ export async function sendGmailMessage(
     bcc?: string[]
     subject: string
     bodyText: string
+    bodyHtml?: string
     inReplyTo?: string
     references?: string
     threadId?: string
     attachments?: MimeAttachment[]
   }
 ): Promise<void> {
-  const mime =
-    payload.attachments && payload.attachments.length > 0
-      ? buildMessageWithAttachments(
-          payload,
-          payload.attachments,
-          `everybox-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`
-        )
-      : buildPlainTextMessage(payload)
+  const mime = buildMessageWithAttachments(
+    payload,
+    payload.attachments ?? [],
+    `everybox-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`,
+    payload.bodyHtml
+  )
   const raw = encodeBase64Url(mime)
   const body: { raw: string; threadId?: string } = { raw }
   if (payload.threadId && payload.threadId.trim()) {
     body.threadId = payload.threadId.trim()
   }
-  await gmailFetch(accountId, '/messages/send', {
-    method: 'POST',
-    body: JSON.stringify(body)
-  })
+  await gmailFetch(accountId, '/profile')
+  await confirmSend(gmailFetch(accountId, '/messages/send', { method: 'POST', body: JSON.stringify(body) }))
 }
 
 /** Removes a synced Gmail draft by its message ID after it has been sent. */
@@ -618,6 +620,87 @@ export async function deleteGmailDraftMessage(accountId: string, gmailMessageId:
   await gmailFetch(accountId, `/messages/${encodeURIComponent(id)}/trash`, { method: 'POST' })
 }
 
+const hasFilename = (part: GmailPart): boolean => Boolean(part.filename && part.filename.trim().length > 0)
+
+/** A part's bytes as standard base64, or undefined when Gmail gives none. */
+async function fetchPartBase64(accountId: string, gmailMessageId: string, part: GmailPart): Promise<string | undefined> {
+  let data = part.body?.data
+  if (!data && part.body?.attachmentId) {
+    const res = await gmailFetch<{ data?: string }>(
+      accountId,
+      `/messages/${encodeURIComponent(gmailMessageId)}/attachments/${encodeURIComponent(part.body.attachmentId)}`
+    )
+    data = res.data.data
+  }
+  if (!data) return undefined
+  const std = data.replace(/-/g, '+').replace(/_/g, '/')
+  return std + '='.repeat((4 - (std.length % 4)) % 4)
+}
+
+/**
+ * What a saved draft adds to the message sent from it, read from the draft itself: its HTML with the pictures
+ * inside it when `preserveHtml` is set, and the files that were kept. Fails rather than leave any of it out.
+ */
+export async function fetchGmailDraftContent(
+  accountId: string,
+  gmailMessageId: string,
+  draft: { preserveHtml?: boolean; keepAttachments: Array<{ index: number; filename: string }> }
+): Promise<{ bodyHtml?: string; attachments: MimeAttachment[] }> {
+  // Status 404: trying again cannot help
+  const notSent = (why: string) =>
+    Object.assign(new Error(`${why} The message was not sent and the draft was not deleted.`), { status: 404 })
+  const changed = 'This draft was changed or removed on another device. Sync, then open it again.'
+  const orChanged = (err: unknown): never => {
+    throw (err as { status?: number })?.status === 404 ? notSent(changed) : err
+  }
+
+  const { data: msg } = await gmailFetch<{ payload?: GmailPart }>(
+    accountId,
+    `/messages/${encodeURIComponent(gmailMessageId)}?format=full`
+  ).catch(orChanged)
+  const parts = listParts(msg.payload)
+  const named = parts.filter(hasFilename)
+  const kept = draft.keepAttachments.map(({ index, filename }) => {
+    if (named[index]?.filename !== filename) throw notSent(changed)
+    return named[index]
+  })
+
+  let bodyHtml: string | undefined
+  const contentIds = new Map<GmailPart, string>()
+  if (draft.preserveHtml) {
+    const htmlPart = parts.find((p) => p.mimeType === 'text/html' && !hasFilename(p))
+    const html = htmlPart && (await fetchPartBase64(accountId, gmailMessageId, htmlPart).catch(orChanged))
+    if (!html) throw notSent('Gmail did not give the formatting of this draft.')
+    const idsIn = (text: string) => [...text.matchAll(/\bcid:([^"'\s<>)]+)/gi)].map((m) => m[1].replace(/&amp;/gi, '&'))
+    const shown = new Set(idsIn(decodeBase64Url(html)))
+    for (const part of parts) {
+      const id = part.headers?.find((h) => h.name?.toLowerCase() === 'content-id')?.value?.replace(/[<>\s]/g, '')
+      if (id && (shown.has(id) || shown.has(encodeURIComponent(id)))) contentIds.set(part, id)
+    }
+    // A picture without a name is in no list the person could take it out of, so it always goes along
+    kept.push(...[...contentIds.keys()].filter((p) => !hasFilename(p)))
+    const removed = new Set(
+      [...contentIds].filter(([part]) => !kept.includes(part)).flatMap(([, id]) => [id, encodeURIComponent(id)])
+    )
+    bodyHtml = decodeBase64Url(html).replace(/<img\b[^<>]*>/gi, (tag) => (idsIn(tag).some((id) => removed.has(id)) ? '' : tag))
+  }
+
+  const attachments: MimeAttachment[] = []
+  // One after the other, so they are not all held in memory twice
+  for (const part of kept) {
+    const isEmptyFile = part.body?.size === 0 && !part.parts?.length
+    const base64 = isEmptyFile ? '' : await fetchPartBase64(accountId, gmailMessageId, part).catch(orChanged)
+    if (base64 === undefined) throw notSent('Gmail did not give one of the files on this draft.')
+    attachments.push({
+      filename: part.filename || 'image',
+      mimeType: part.mimeType || 'application/octet-stream',
+      base64,
+      contentId: contentIds.get(part)
+    })
+  }
+  return { bodyHtml, attachments }
+}
+
 /**
  * One attachment of a Gmail message as standard base64. The part is found again by its place among
  * the message's attachments, checked against the file name, because Gmail's part ids do not last.
@@ -632,19 +715,10 @@ export async function fetchGmailAttachmentBase64(
     accountId,
     `/messages/${encodeURIComponent(gmailMessageId)}?format=full`
   )
-  const parts = listParts(msg.payload).filter((p) => p.filename && p.filename.trim().length > 0)
+  const parts = listParts(msg.payload).filter(hasFilename)
   const part = parts[index]?.filename === filename ? parts[index] : parts.find((p) => p.filename === filename)
   if (!part) throw new Error('That attachment is no longer on the message.')
-  let data = part.body?.data
-  if (!data) {
-    if (!part.body?.attachmentId) throw new Error('Gmail did not give this attachment.')
-    const res = await gmailFetch<{ data?: string }>(
-      accountId,
-      `/messages/${encodeURIComponent(gmailMessageId)}/attachments/${encodeURIComponent(part.body.attachmentId)}`
-    )
-    data = res.data.data
-  }
-  if (!data) throw new Error('The attachment was empty.')
-  const std = data.replace(/-/g, '+').replace(/_/g, '/')
-  return std + '='.repeat((4 - (std.length % 4)) % 4)
+  const base64 = await fetchPartBase64(accountId, gmailMessageId, part)
+  if (!base64) throw new Error('Gmail did not give this attachment.')
+  return base64
 }

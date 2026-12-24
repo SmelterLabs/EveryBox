@@ -49,6 +49,7 @@ import {
   attachmentLimitBytes,
   attachmentLimitError,
   completeRecipient,
+  draftSendProblem,
   findDraftMessage,
   formatScheduleLabel,
   hasRichHtmlDraft,
@@ -60,7 +61,8 @@ import {
   recipientsIn,
   scheduleTimeError,
   splitQuotedText,
-  type OutgoingAttachment
+  type OutgoingAttachment,
+  type SourceDraftRef
 } from '../src/data/composeLogic'
 import { useExtrasStore } from '../src/store/useExtrasStore'
 
@@ -352,12 +354,15 @@ export default function ComposerScreen() {
   const [scheduleAt, setScheduleAt] = useState<number | null>(null)
   const scheduled = scheduleAt !== null
   const [scheduleSheetOpen, setScheduleSheetOpen] = useState(false)
-  const [attachments, setAttachments] = useState<OutgoingAttachment[]>([])
+  const [attachments, setAttachments] = useState<OutgoingAttachment[]>(offered.attachments ?? [])
   const attachmentsRef = useRef<OutgoingAttachment[]>([])
   attachmentsRef.current = attachments
-  const [keptDraftAttachments, setKeptDraftAttachments] = useState<
-    Array<{ id?: string; filename: string; sizeLabel: string; mimeType?: string }>
-  >(() => sourceDraftMsg?.attachments ?? [])
+  // Each file with its place on the draft, by which it is found again when the message is sent
+  const [keptDraftAttachments, setKeptDraftAttachments] = useState(() =>
+    (sourceDraftMsg?.attachments ?? [])
+      .map((a, index) => ({ ...a, index }))
+      .filter((a) => !offered.keepAttachments || offered.keepAttachments.some((k) => k.index === a.index))
+  )
   const initialSourceBodyRef = useRef(sourceDraftMsg?.body ?? '')
   const sourceDraftUnmodified =
     Boolean(sourceDraftMsg) &&
@@ -404,6 +409,21 @@ export default function ComposerScreen() {
   const canAttach =
     isDemoMode || activeAccount?.provider === 'companion' || activeAccount?.provider === 'gmail'
   const attachLimit = attachmentLimitBytes(isDemoMode ? 'companion' : activeAccount?.provider)
+
+  const sourceDraft: SourceDraftRef | undefined =
+    sourceDraftThread && sourceDraftMsg
+      ? {
+          threadId: sourceDraftThread.id,
+          messageId: sourceDraftMsg.id,
+          preserveHtml: preserveSourceDraftHtml,
+          keepAttachmentIds: keptDraftAttachments.map((a) => a.id).filter((attId): attId is string => Boolean(attId)),
+          keepAttachments: keptDraftAttachments.map(({ index, filename, size }) => ({ index, filename, size }))
+        }
+      : undefined
+  const draftProblem =
+    sourceDraft && activeAccount && !isDemoMode
+      ? draftSendProblem(activeAccount, sourceDraft, attachments.reduce((sum, f) => sum + f.size, 0))
+      : null
 
   const handleAttach = async (kind: 'any' | 'images') => {
     if (picking) return
@@ -584,15 +604,17 @@ export default function ComposerScreen() {
       showToast(sizeProblem || 'This account cannot send attachments from this device yet.', undefined, 3600)
       return
     }
+    if (draftProblem) {
+      void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error)
+      showToast(`Not sent. ${draftProblem}`, undefined, 6000)
+      return
+    }
 
     if (saveTimerRef.current) clearTimeout(saveTimerRef.current)
     closedOrSentRef.current = true
     deleteLocalDraft(draftIdRef.current)
 
     void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success)
-    const keepAttachmentIds = keptDraftAttachments
-      .map((a) => a.id)
-      .filter((attId): attId is string => Boolean(attId))
     sendComposedEmailWithUndo({
       accountId: activeAccount.id,
       to: toInput.trim(),
@@ -607,16 +629,7 @@ export default function ComposerScreen() {
       scheduledLabel: scheduleAt !== null ? formatScheduleLabel(scheduleAt, Date.now()) : undefined,
       draftId: draftIdRef.current,
       attachments,
-      ...(sourceDraftThread && sourceDraftMsg
-        ? {
-            sourceDraft: {
-              threadId: sourceDraftThread.id,
-              messageId: sourceDraftMsg.id,
-              preserveHtml: preserveSourceDraftHtml,
-              keepAttachmentIds
-            }
-          }
-        : {})
+      ...(sourceDraft ? { sourceDraft } : {})
     })
     router.back()
   }
@@ -896,16 +909,17 @@ export default function ComposerScreen() {
         </View>
       )}
 
-      {sourceDraftHasRichHtml && (
+      {(draftProblem || sourceDraftHasRichHtml) && (
         <Text
           style={[
             styles.linkNotice,
             { color: theme.textSecondary, borderBottomColor: theme.borderSubtle }
           ]}
         >
-          {preserveSourceDraftHtml
-            ? 'Formatted draft: original layout & inline images will be kept if you only change recipients or subject.'
-            : 'Draft text edited: message will send as plain text (existing attachments are still kept).'}
+          {draftProblem ??
+            (preserveSourceDraftHtml
+              ? 'Formatted draft: original layout & inline images will be kept if you only change recipients or subject.'
+              : `Draft text edited: message will send as plain text.${keptDraftAttachments.length > 0 ? ' The files below are still sent with it.' : ''}`)}
         </Text>
       )}
 

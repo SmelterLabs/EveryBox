@@ -132,6 +132,8 @@ const FOLDER_NAME_MAX_LENGTH = 120
 const CROSS_ACCOUNT_MOVE_REPLY_MS = 8_000
 const CROSS_ACCOUNT_MOVE_REMEMBER_MS = 60_000
 const SEND_REMEMBER_MS = 60_000
+const NO_REQUESTED_ACCOUNT =
+  'None of the accounts you are showing is shared by EveryBox on your computer. Show another account or all accounts, then try again.'
 // Sends that went out, by the id the phone gave them: a phone that never got the answer asks again, perhaps
 // days later or after a restart, and gets the first answer instead of sending the mail twice
 const COMPANION_SENT_KV = 'companion_sent_requests'
@@ -1412,6 +1414,17 @@ export class CompanionBridge {
     return { threadId, messageId, accountId: message.accountId, invite: message.calendarInvite }
   }
 
+  /**
+   * The accounts a request is about: all shared ones when it names no list, else the shared ones among those it
+   * names. That can be none, and is then never widened: the phone names what its account filter leaves.
+   */
+  private requestedAccountIds(body: Record<string, unknown>): string[] {
+    const shared = this.sharedAccountIds()
+    if (body.accountIds === undefined || body.accountIds === null) return shared
+    const named: unknown[] = Array.isArray(body.accountIds) ? body.accountIds : []
+    return shared.filter((id) => named.includes(id))
+  }
+
   private sharedAccountIds(): string[] {
     return this.db
       .listAccounts()
@@ -2420,6 +2433,10 @@ export class CompanionBridge {
       if (action === 'delete' && thread.folderRole !== 'trash') {
         return { status: 400, body: { ok: false, error: 'Move the conversation to Trash first.' } }
       }
+      // Google does not let EveryBox delete mail for good. An older phone app still asks: the mail stays in Trash
+      if (action === 'delete' && this.db.getAccount(thread.accountId)?.provider === 'gmail') {
+        return { status: 200, body: { ok: true, durable: true } }
+      }
       const tid = thread.id
       let remoteAction: PendingCompanionMutation['action']
       let remoteTargetRole: Folder['role'] | undefined
@@ -2669,12 +2686,10 @@ export class CompanionBridge {
 
     if (path === '/search') {
       const query = typeof body.query === 'string' ? body.query.slice(0, 300) : ''
-      const shared = this.sharedAccountIds()
-      const asked = Array.isArray(body.accountIds)
-        ? body.accountIds.filter((id): id is string => typeof id === 'string' && shared.includes(id))
-        : []
-      const accountIds = asked.length > 0 ? asked : shared
-      if (accountIds.length === 0) return { status: 200, body: { ok: true, threadIds: [], threads: [], truncated: false } }
+      const accountIds = this.requestedAccountIds(body)
+      if (accountIds.length === 0) {
+        return { status: 200, body: { ok: true, threadIds: [], threads: [], truncated: false, notice: NO_REQUESTED_ACCOUNT } }
+      }
       const parsed = applySearchFilters(parseNaturalLanguageSearch(query), body.filters)
       const hasFilter = Boolean(
         parsed.textQuery.trim() ||
@@ -2945,14 +2960,8 @@ export class CompanionBridge {
       if (!this.assistantAccess) return { status: 503, body: { ok: false, error: 'The assistant is not ready yet.' } }
       const question = typeof body.question === 'string' ? body.question.trim().slice(0, 2000) : ''
       if (!question) return { status: 400, body: { ok: false, error: 'Ask a question first.' } }
-      const shared = this.sharedAccountIds()
-      const asked = Array.isArray(body.accountIds)
-        ? body.accountIds.filter((id): id is string => typeof id === 'string' && shared.includes(id))
-        : []
-      const accountIds = asked.length > 0 ? asked : shared
-      if (accountIds.length === 0) {
-        return { status: 400, body: { ok: false, error: 'No account is shared with this device.' } }
-      }
+      const accountIds = this.requestedAccountIds(body)
+      if (accountIds.length === 0) return { status: 400, body: { ok: false, error: NO_REQUESTED_ACCOUNT } }
       const about = body.about as { subject?: unknown; text?: unknown } | undefined
       const answer = await this.assistantAccess.ask(
         question,
@@ -2961,7 +2970,8 @@ export class CompanionBridge {
           ? { subject: about.subject.slice(0, 500), text: about.text.slice(0, 2000) }
           : undefined,
         cleanAssistantHistory(body.history),
-        { accountIds: shared, isWithheld: (t) => this.isWithheld(t) }
+        // Also the limit for a question that says "all my accounts"
+        { accountIds, isWithheld: (t) => this.isWithheld(t) }
       )
       return { status: 200, body: { ok: true, answer } }
     }
