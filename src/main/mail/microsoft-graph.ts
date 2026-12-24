@@ -12,9 +12,9 @@ const MAX_PARALLEL_PER_ACCOUNT = 4
 
 /**
  * The id of EveryBox's own registration with Microsoft. It names the app on the sign-in page and is no secret:
- * a desktop app has none, and the sign-in is protected by PKCE. Empty until the registration exists.
+ * a desktop app has none, and the sign-in is protected by PKCE.
  */
-export const EVERYBOX_MICROSOFT_CLIENT_ID = ''
+export const EVERYBOX_MICROSOFT_CLIENT_ID = '52908818-33d9-42ce-a056-7595640d8c9c'
 
 export const MICROSOFT_SCOPES = [
   'openid',
