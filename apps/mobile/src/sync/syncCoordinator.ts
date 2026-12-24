@@ -1,5 +1,5 @@
 import { discardPickedFiles, readFileBase64, readFileChunkBase64 } from '../data/attachmentFiles'
-import { extractCompanionDraftIds, recipientsIn, type OutgoingAttachment, type SourceDraftRef } from '../data/composeLogic'
+import { draftSendProblem, extractCompanionDraftIds, recipientsIn, type OutgoingAttachment, type SourceDraftRef } from '../data/composeLogic'
 import {
   classifyCategory,
   cleanEmailAddress,
@@ -67,6 +67,7 @@ import {
   applyGmailMutation,
   applyGmailThreadMutation,
   deleteGmailDraftMessage,
+  fetchGmailDraftContent,
   fetchGmailSenderHeaders,
   GMAIL_AUTH_SERVER,
   sendGmailMessage,
@@ -175,7 +176,11 @@ function loadFailedFetches(accountId: string): Record<string, number> {
   }
 }
 
-async function drainOfflineQueue(account: StoredAccount): Promise<{ flushed: number; errors: string[] }> {
+async function drainOfflineQueue(
+  account: StoredAccount,
+  /** Set when nobody sees the returned errors: a saved draft that is given up is then announced */
+  announceUnsentDrafts = false
+): Promise<{ flushed: number; errors: string[] }> {
   const pending = listPendingQueueForAccount(account.id)
   if (pending.length === 0) return { flushed: 0, errors: [] }
 
@@ -184,6 +189,7 @@ async function drainOfflineQueue(account: StoredAccount): Promise<{ flushed: num
   const errors: string[] = []
 
   for (const item of pending) {
+    let unsentDraft: { threadId: string; subject: string } | undefined
     try {
       if (item.action === 'send') {
         const payload = JSON.parse(item.payloadJson) as {
@@ -218,9 +224,33 @@ async function drainOfflineQueue(account: StoredAccount): Promise<{ flushed: num
         const sep = rawThreadId.indexOf('::')
         const remoteThreadId = sep >= 0 ? rawThreadId.slice(sep + 2) : rawThreadId || undefined
         const sourceDraft = payload.sourceDraft
+        if (sourceDraft && account.provider !== 'companion') {
+          unsentDraft = { threadId: sourceDraft.threadId, subject: payload.subject }
+          const unlisted =
+            !sourceDraft.keepAttachments &&
+            loadThreadMessages(sourceDraft.threadId).some((m) => m.id === sourceDraft.messageId && m.attachments?.length)
+          const problem = unlisted
+            ? 'An older version of the app prepared this message without the files on its draft. Open the draft and send it again.'
+            : draftSendProblem(account, sourceDraft, files.reduce((sum, f) => sum + f.size, 0))
+          // Status 400: trying again cannot help
+          if (problem) throw Object.assign(new Error(`${problem} The message was not sent.`), { status: 400 })
+        }
+        // An account can only remove its own draft: in another one, the same number names other mail
+        const isOwnDraft = Boolean(sourceDraft?.messageId.startsWith(`${account.id}|`))
         const draftRemoteRef = sourceDraft ? getMessageRemoteRef(sourceDraft.messageId) : null
 
         if (account.provider === 'gmail') {
+          const keepAttachments = sourceDraft?.keepAttachments ?? []
+          const fromDraft =
+            sourceDraft && (sourceDraft.preserveHtml || keepAttachments.length > 0)
+              ? await fetchGmailDraftContent(account.id, sourceDraft.messageId.slice(account.id.length + 1), {
+                  preserveHtml: sourceDraft.preserveHtml,
+                  keepAttachments
+                })
+              : undefined
+          const picked = await Promise.all(
+            files.map(async (f) => ({ filename: f.name, mimeType: f.mimeType, base64: await readFileBase64(f.uri) }))
+          )
           await sendGmailMessage(account.id, {
             fromEmail: account.email,
             to: payload.to,
@@ -228,14 +258,13 @@ async function drainOfflineQueue(account: StoredAccount): Promise<{ flushed: num
             bcc: payload.bcc,
             subject: payload.subject,
             bodyText: payload.bodyText,
+            bodyHtml: fromDraft?.bodyHtml,
             inReplyTo: payload.inReplyTo,
             references: payload.references,
             threadId: remoteThreadId,
-            attachments: await Promise.all(
-              files.map(async (f) => ({ filename: f.name, mimeType: f.mimeType, base64: await readFileBase64(f.uri) }))
-            )
+            attachments: [...(fromDraft?.attachments ?? []), ...picked]
           })
-          if (draftRemoteRef?.remoteId) {
+          if (isOwnDraft && draftRemoteRef?.remoteId) {
             await deleteGmailDraftMessage(account.id, draftRemoteRef.remoteId).catch(() => undefined)
           }
         } else if (account.provider === 'microsoft') {
@@ -248,7 +277,7 @@ async function drainOfflineQueue(account: StoredAccount): Promise<{ flushed: num
             inReplyTo: payload.inReplyTo,
             references: payload.references
           })
-          if (draftRemoteRef?.remoteId) {
+          if (isOwnDraft && draftRemoteRef?.remoteId) {
             await applyMicrosoftMutation(account.id, 'delete', draftRemoteRef.remoteId).catch(() => undefined)
           }
         } else if (account.provider === 'companion') {
@@ -305,7 +334,7 @@ async function drainOfflineQueue(account: StoredAccount): Promise<{ flushed: num
             references: payload.references,
             sentFolderPath: specialFolders.sent
           })
-          if (sourceDraft) {
+          if (sourceDraft && isOwnDraft) {
             const row = getMobileDb().getFirstSync<{ remote_uid: number; remote_folder: string }>(
               'SELECT remote_uid, remote_folder FROM messages WHERE id = ?;',
               [sourceDraft.messageId]
@@ -323,7 +352,7 @@ async function drainOfflineQueue(account: StoredAccount): Promise<{ flushed: num
         }
         markQueueItemComplete(item.id)
         discardPickedFiles(files)
-        if (sourceDraft) {
+        if (sourceDraft && (isOwnDraft || account.provider === 'companion')) {
           const remaining = loadThreadMessages(sourceDraft.threadId)
           if (remaining.length <= 1) {
             deleteThreadsLocally([sourceDraft.threadId])
@@ -470,10 +499,21 @@ async function drainOfflineQueue(account: StoredAccount): Promise<{ flushed: num
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
       errors.push(msg)
+      let givenUp = true
       if (isPermanentQueueError(err, msg)) {
         markQueueItemFailedPermanently(item.id, msg)
       } else {
-        markQueueItemRetry(item.id, item.attempts, msg)
+        givenUp = markQueueItemRetry(item.id, item.attempts, msg)
+      }
+      if (announceUnsentDrafts && givenUp && unsentDraft) {
+        await showMailNotification({
+          threadId: unsentDraft.threadId,
+          senderName: 'Draft not sent',
+          subject: stripHiddenCharacters(unsentDraft.subject),
+          snippet: msg,
+          accountName: account.name,
+          category: 'people'
+        })
       }
     }
   }
@@ -875,7 +915,7 @@ async function syncAccountNow(
 
   try {
     // Step A: Strict Drain-Before-Pull
-    const drained = await drainOfflineQueue(account)
+    const drained = await drainOfflineQueue(account, true)
     if (drained.flushed > 0 && account.provider === 'companion') {
       companionMailSyncTokens.delete(account.id)
     }

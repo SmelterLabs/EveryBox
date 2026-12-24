@@ -15,6 +15,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 - **Dismissing a search filter keeps your text:** Removing a filter chip keeps its words in the search as quoted text, with characters such as `$` unchanged.
+- **Saved drafts keep their files when sent from Android:** On a Google account signed in on the device, a saved draft goes out with its attachments, pictures and original formatting. Where an account cannot send them from the device, EveryBox says so and keeps the draft instead of sending it without them.
 
 ## [0.4.0] - 2026-12-23
 

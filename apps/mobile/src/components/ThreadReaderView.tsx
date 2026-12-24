@@ -46,7 +46,7 @@ import { listAccounts, loadThreadMessages, updateMessageBodyHtml } from '../db/m
 import { companionResolveInlineImages } from '../sync/companionClient'
 import { useMobileStore } from '../store/useMobileStore'
 import type { MobileThreadItem, VoiceToneKey } from '../data/demoData'
-import { answerRecipients, findDraftMessage, isPlainAddress, messageToAnswer, recipientsIn, sendingDomain } from '../data/composeLogic'
+import { answerRecipients, draftSendProblem, findDraftMessage, hasRichHtmlDraft, isPlainAddress, messageToAnswer, recipientsIn, sendingDomain } from '../data/composeLogic'
 import { offerCompose } from '../data/composeHandoff'
 import { unsubscribeLink } from '../data/workflowLogic'
 import { messageFolderPill } from '../data/folderLogic'
@@ -324,6 +324,23 @@ export function ThreadReaderView({
     }
     const ccEmails = (msg.ccAddresses ?? []).map((a) => a.email.trim()).filter((e) => e.includes('@'))
     const bccEmails = (msg.bccAddresses ?? []).map((a) => a.email.trim()).filter((e) => e.includes('@'))
+    const hasHtml = Boolean(msg.bodyHtml && msg.bodyHtml.trim().length > 0)
+    const sourceDraft = {
+      threadId: thread.id,
+      messageId: msg.id,
+      // IMAP mail goes out from here as plain text, which loses nothing of a draft that is only paragraphs
+      preserveHtml: accountProvider === 'imap' ? hasRichHtmlDraft(msg.bodyHtml) : hasHtml,
+      keepAttachmentIds: (msg.attachments ?? []).map((a) => a.id).filter((attId): attId is string => Boolean(attId)),
+      keepAttachments: (msg.attachments ?? []).map(({ filename, size }, index) => ({ index, filename, size }))
+    }
+    const problem = isDemoMode ? null : draftSendProblem({ id: thread.accountId, provider: accountProvider }, sourceDraft)
+    if (problem) {
+      Alert.alert('Draft not sent', problem, [
+        { text: 'Cancel', style: 'cancel' },
+        { text: 'Edit First', onPress: () => openDraftInComposer(msg) }
+      ])
+      return
+    }
     const attCount = msg.attachments?.length ?? 0
     const attNote = attCount > 0 ? `\nAttachments: ${attCount} file${attCount === 1 ? '' : 's'}` : ''
     Alert.alert(
@@ -336,9 +353,6 @@ export function ThreadReaderView({
           text: 'Send',
           onPress: () => {
             void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success)
-            const keepAttachmentIds = (msg.attachments ?? [])
-              .map((a) => a.id)
-              .filter((attId): attId is string => Boolean(attId))
             sendComposedEmailWithUndo({
               accountId: thread.accountId,
               to: toEmails.join(', '),
@@ -349,12 +363,7 @@ export function ThreadReaderView({
               inReplyTo: !isStandaloneDraft ? latestExternal?.messageIdHeader : undefined,
               references: !isStandaloneDraft ? latestExternal?.messageIdHeader : undefined,
               gmailThreadId: !isStandaloneDraft ? thread.id.split('::')[1] : undefined,
-              sourceDraft: {
-                threadId: thread.id,
-                messageId: msg.id,
-                preserveHtml: Boolean(msg.bodyHtml && msg.bodyHtml.trim().length > 0),
-                keepAttachmentIds
-              }
+              sourceDraft
             })
             if (isStandaloneDraft) {
               closeAfterRemoval(thread.id)

@@ -668,6 +668,8 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
     void flushAccountQueue(accountId)
       .then((result) => {
         if (result.errors.length > 0) {
+          // A saved draft leaves the list when it is sent; one that was not sent is shown again
+          get().reloadThreadsFromDb()
           get().showToast(`Action failed: ${result.errors[0]}`, undefined, 4500)
         }
       })

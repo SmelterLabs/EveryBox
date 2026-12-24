@@ -472,6 +472,37 @@ export interface SourceDraftRef {
   preserveHtml?: boolean
   /** Attachment IDs from the synced draft that should still be sent. */
   keepAttachmentIds?: string[]
+  /**
+   * The same files by their place among the draft's attachments, for accounts signed in on this device, whose
+   * attachments have no lasting ids. Missing on a message queued by an older version of the app.
+   */
+  keepAttachments?: Array<{ index: number; filename: string; size?: number }>
+}
+
+/**
+ * Why a saved draft cannot go out from this account with the files and formatting it promises, or null when
+ * it can. Only Google accounts and accounts synced through the desktop can send them.
+ */
+export function draftSendProblem(
+  account: { id: string; provider?: string },
+  draft: SourceDraftRef,
+  pickedBytes = 0
+): string | null {
+  const files = draft.keepAttachments ?? []
+  if (files.length === 0 && !draft.preserveHtml) return null
+  if (!draft.messageId.startsWith(`${account.id}|`)) {
+    return 'The files and formatting of a saved draft can only be sent from the account the draft is in. Switch back to that account to send it.'
+  }
+  if (account.provider === 'companion') return null
+  if (account.provider !== 'gmail') {
+    return files.length > 0
+      ? 'This account cannot send the files on a saved draft from this device. Send the draft from your computer, or remove the files to send it without them; they are then deleted with the draft.'
+      : 'This account cannot send the formatting of a saved draft from this device. Send the draft from your computer, or edit the text to send it as plain text.'
+  }
+  const limit = attachmentLimitBytes(account.provider)
+  return files.reduce((sum, f) => sum + (f.size ?? 0), pickedBytes) > limit
+    ? `This account can send up to ${formatBytes(limit)} of files from this device. Send the draft from your computer, or remove some files.`
+    : null
 }
 
 /** Finds the latest unsent draft message in a conversation, if any. */

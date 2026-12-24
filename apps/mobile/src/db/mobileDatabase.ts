@@ -21,6 +21,7 @@ import type {
 } from '../data/demoData'
 import { getSecret, setSecret } from '../../modules/everybox-mail-native/src'
 import { openEncryptedDatabase } from './encryptedOpen'
+import type { SourceDraftRef } from '../data/composeLogic'
 import { parseSavedListPaneWidth } from '../data/paneLayout'
 
 export interface StoredAccount extends Account {
@@ -1362,12 +1363,7 @@ export function enqueueSendEmail(opts: {
   sendAfter?: number
   attachments?: Array<{ uri: string; name: string; mimeType: string; size: number }>
   scheduleAt?: number
-  sourceDraft?: {
-    threadId: string
-    messageId: string
-    preserveHtml?: boolean
-    keepAttachmentIds?: string[]
-  }
+  sourceDraft?: SourceDraftRef
 }): string {
   const db = getMobileDb()
   const now = Date.now()
@@ -1518,13 +1514,14 @@ export function markQueueItemFailedPermanently(queueId: string, errorMessage: st
   })
 }
 
-export function markQueueItemRetry(queueId: string, errorMessage: string): void
-export function markQueueItemRetry(queueId: string, attempts: number, errorMessage: string): void
+/** Puts a failed item back in line; true when that was its last attempt and it is given up instead. */
+export function markQueueItemRetry(queueId: string, errorMessage: string): boolean
+export function markQueueItemRetry(queueId: string, attempts: number, errorMessage: string): boolean
 export function markQueueItemRetry(
   queueId: string,
   attemptsOrError: number | string,
   errorMessage?: string
-): void {
+): boolean {
   const db = getMobileDb()
   let currentAttempts: number
   let err: string
@@ -1551,7 +1548,7 @@ export function markQueueItemRetry(
       )
       db.runSync('DELETE FROM mutation_guards WHERE queue_id = ?;', [queueId])
     })
-    return
+    return true
   }
 
   const backoffMs = Math.min(300_000, 5_000 * Math.pow(2, Math.min(currentAttempts, 5)))
@@ -1561,6 +1558,7 @@ export function markQueueItemRetry(
      WHERE id = ?;`,
     [nextAttempts, Date.now() + backoffMs, err.slice(0, 300), queueId]
   )
+  return false
 }
 
 function inferMessageFolderRole(
@@ -2377,7 +2375,7 @@ export function loadThreadMessages(threadId: string): MobileThreadItem['messages
     [threadId]
   )
   return msgRows.map((r) => {
-    const attachments: Array<{ id?: string; filename: string; sizeLabel: string; mimeType?: string }> = []
+    const attachments: NonNullable<MobileThreadItem['messages'][number]['attachments']> = []
     try {
       const parsedAtts = JSON.parse(String(r.attachments_json || '[]')) as Array<{
         id?: string
@@ -2393,6 +2391,7 @@ export function loadThreadMessages(threadId: string): MobileThreadItem['messages
             id: a.id ? String(a.id) : undefined,
             filename: String(a.filename),
             sizeLabel: a.sizeLabel ? String(a.sizeLabel) : formatSizeLabel(Number(a.size || 0)),
+            size: Number(a.size || 0),
             mimeType: a.mimeType ? String(a.mimeType) : undefined
           })
         }

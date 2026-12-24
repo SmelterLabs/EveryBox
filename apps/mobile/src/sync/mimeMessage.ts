@@ -65,49 +65,60 @@ export interface MimeAttachment {
   mimeType: string
   /** The file's bytes in standard base64, with or without line breaks */
   base64: string
+  /** Set for a picture shown inside the HTML, which names it by this id (`cid:`) */
+  contentId?: string
 }
 
 /**
- * The same message with files attached: a multipart/mixed message whose first part is the text.
- * `boundary` must be random text that cannot appear in the message; file names and types are cleaned
- * so neither can add a header.
+ * The same message with files attached, with an HTML version beside the text, or both. `boundary` must be
+ * random text that cannot appear in the message; file names, types and ids are cleaned so none can add a header.
  */
 export function buildMessageWithAttachments(
   m: Parameters<typeof buildPlainTextMessage>[0],
   attachments: MimeAttachment[],
-  boundary: string
+  boundary: string,
+  bodyHtml?: string
 ): string {
   const plain = buildPlainTextMessage(m)
-  if (attachments.length === 0) return plain
+  if (attachments.length === 0 && !bodyHtml) return plain
   if (!/^[A-Za-z0-9'()+_,.\/:=?-]{8,70}$/.test(boundary)) throw new Error('Invalid MIME boundary.')
   const split = plain.indexOf('\r\n\r\n')
   const headers = plain
     .slice(0, split)
     .split('\r\n')
     .filter((line) => !/^Content-Type:/i.test(line))
-  const parts: string[] = [
-    `--${boundary}`,
-    'Content-Type: text/plain; charset="UTF-8"',
-    'Content-Transfer-Encoding: 8bit',
-    '',
-    m.bodyText
-  ]
-  for (const att of attachments) {
+  const wrap = (data: string) => data.replace(/(.{76})/g, '$1\r\n').replace(/\r\n$/, '')
+  const multipart = (kind: string, mark: string, parts: string[]) =>
+    [`Content-Type: multipart/${kind}; boundary="${mark}"`, '', ...parts.flatMap((p) => [`--${mark}`, p]), `--${mark}--`, ''].join('\r\n')
+  const filePart = (att: MimeAttachment) => {
     const name = att.filename.replace(/[\r\n\0]/g, '').trim() || 'attachment'
     // Quoted form for old readers (plain characters only) plus the full name for everyone else
     const asciiName = name.replace(/[^\x20-\x7e]/g, '_').replace(/["\\]/g, '_')
     const encodedName = encodeURIComponent(name).replace(/['()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`)
     const type = /^[\w.+-]+\/[\w.+-]+$/.test(att.mimeType) ? att.mimeType : 'application/octet-stream'
     const data = att.base64.replace(/[^A-Za-z0-9+/=]/g, '')
-    parts.push(
-      `--${boundary}`,
+    return [
       `Content-Type: ${type}; name="${asciiName}"`,
       'Content-Transfer-Encoding: base64',
-      `Content-Disposition: attachment; filename="${asciiName}"; filename*=UTF-8''${encodedName}`,
+      ...(att.contentId ? [`Content-ID: <${att.contentId.replace(/[<>\s\0]/g, '')}>`] : []),
+      `Content-Disposition: ${att.contentId ? 'inline' : 'attachment'}; filename="${asciiName}"; filename*=UTF-8''${encodedName}`,
       '',
-      data.replace(/(.{76})/g, '$1\r\n').replace(/\r\n$/, '')
-    )
+      wrap(data)
+    ].join('\r\n')
   }
-  parts.push(`--${boundary}--`, '')
-  return [...headers, `Content-Type: multipart/mixed; boundary="${boundary}"`, '', ...parts].join('\r\n')
+
+  let content = ['Content-Type: text/plain; charset="UTF-8"', 'Content-Transfer-Encoding: 8bit', '', m.bodyText].join('\r\n')
+  if (bodyHtml) {
+    let bytes = ''
+    for (const b of new TextEncoder().encode(bodyHtml)) bytes += String.fromCharCode(b)
+    // In base64 because a line of HTML can be longer than mail servers allow
+    const html = ['Content-Type: text/html; charset="UTF-8"', 'Content-Transfer-Encoding: base64', '', wrap(btoa(bytes))].join('\r\n')
+    // The inner boundaries differ from the outer one at their start: a reader compares only the start of a line
+    content = multipart('alternative', `a-${boundary}`, [content, html])
+    const pictures = attachments.filter((a) => a.contentId)
+    if (pictures.length > 0) content = multipart('related', `r-${boundary}`, [content, ...pictures.map(filePart)])
+  }
+  const files = attachments.filter((a) => !bodyHtml || !a.contentId)
+  if (files.length > 0) content = multipart('mixed', boundary, [content, ...files.map(filePart)])
+  return [...headers, content].join('\r\n')
 }

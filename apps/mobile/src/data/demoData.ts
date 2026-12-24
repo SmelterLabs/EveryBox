@@ -133,7 +133,7 @@ export interface MobileThreadItem {
     listUnsubscribe?: string
     invite?: MobileInvite
     attachment?: { filename: string; sizeLabel: string }
-    attachments?: Array<{ id?: string; filename: string; sizeLabel: string; mimeType?: string }>
+    attachments?: Array<{ id?: string; filename: string; sizeLabel: string; size?: number; mimeType?: string }>
   }>
 }
 
