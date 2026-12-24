@@ -1,6 +1,7 @@
 import { headerLines } from '@everybox/shared'
 import { getValidOAuthAccessToken } from './oauthClients'
-import { cutHtmlBody, cutTextBody, type GmailNormalizedMessage } from './gmailRest'
+import { mayHaveBeenSent } from '../data/composeLogic'
+import { confirmSend, cutHtmlBody, cutTextBody, type GmailNormalizedMessage } from './gmailRest'
 
 const GRAPH_BASE = 'https://graph.microsoft.com/v1.0/me'
 
@@ -305,6 +306,8 @@ export async function sendMicrosoftMessage(
   const ccRecipients = (payload.cc || []).map((address) => ({ emailAddress: { address } }))
   const bccRecipients = (payload.bcc || []).map((address) => ({ emailAddress: { address } }))
 
+  await graphFetch(accountId, '/mailFolders/inbox?$select=id')
+
   // If replying to an existing message, locate it by internetMessageId and use Graph createReply -> PATCH -> send
   // so Exchange/Outlook preserves native thread conversationId and In-Reply-To headers.
   const cleanInReplyTo = (payload.inReplyTo || '').replace(/[\r\n\0]/g, '').trim()
@@ -333,28 +336,29 @@ export async function sendMicrosoftMessage(
               bccRecipients
             })
           })
-          await graphFetch(accountId, `/messages/${encodeURIComponent(draft.id)}/send`, {
-            method: 'POST'
-          })
+          await confirmSend(graphFetch(accountId, `/messages/${encodeURIComponent(draft.id)}/send`, { method: 'POST' }))
           return
         }
       }
-    } catch {
+    } catch (err) {
+      if (err instanceof Error && mayHaveBeenSent(err.message)) throw err
       // Fall back to /sendMail if parent message was deleted or createReply is unavailable
     }
   }
 
-  await graphFetch(accountId, '/sendMail', {
-    method: 'POST',
-    body: JSON.stringify({
-      message: {
-        subject: payload.subject,
-        body: { contentType: 'Text', content: payload.bodyText },
-        toRecipients,
-        ccRecipients,
-        bccRecipients
-      },
-      saveToSentItems: true
+  await confirmSend(
+    graphFetch(accountId, '/sendMail', {
+      method: 'POST',
+      body: JSON.stringify({
+        message: {
+          subject: payload.subject,
+          body: { contentType: 'Text', content: payload.bodyText },
+          toRecipients,
+          ccRecipients,
+          bccRecipients
+        },
+        saveToSentItems: true
+      })
     })
-  })
+  )
 }

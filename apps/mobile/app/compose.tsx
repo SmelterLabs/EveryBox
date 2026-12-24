@@ -354,12 +354,14 @@ export default function ComposerScreen() {
   const [scheduleAt, setScheduleAt] = useState<number | null>(null)
   const scheduled = scheduleAt !== null
   const [scheduleSheetOpen, setScheduleSheetOpen] = useState(false)
-  const [attachments, setAttachments] = useState<OutgoingAttachment[]>([])
+  const [attachments, setAttachments] = useState<OutgoingAttachment[]>(offered.attachments ?? [])
   const attachmentsRef = useRef<OutgoingAttachment[]>([])
   attachmentsRef.current = attachments
   // Each file with its place on the draft, by which it is found again when the message is sent
   const [keptDraftAttachments, setKeptDraftAttachments] = useState(() =>
-    (sourceDraftMsg?.attachments ?? []).map((a, index) => ({ ...a, index }))
+    (sourceDraftMsg?.attachments ?? [])
+      .map((a, index) => ({ ...a, index }))
+      .filter((a) => !offered.keepAttachments || offered.keepAttachments.some((k) => k.index === a.index))
   )
   const initialSourceBodyRef = useRef(sourceDraftMsg?.body ?? '')
   const sourceDraftUnmodified =

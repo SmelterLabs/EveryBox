@@ -461,6 +461,39 @@ export function matchesSearchFilters(
   return true
 }
 
+// ---- Messages that did not go out ----------------------------------------------------------------
+
+/**
+ * Said by the desktop, the mail engine and `confirmSend` when a connection broke after a message was handed over.
+ * Such a message is never sent again by itself or by "Try again".
+ */
+export function mayHaveBeenSent(error: string): boolean {
+  return /may have been sent/i.test(error)
+}
+
+/** Why a message did not go out, in plain words, from the error it failed with. */
+export function sendFailureReason(error: string): string {
+  if (mayHaveBeenSent(error)) {
+    return 'The connection broke before the mail server confirmed this message, so it may have been sent. Look in Sent before you send it again.'
+  }
+  if (/\bfile\b.*(?:isn't readable|not readable|does not exist)|no such file|ENOENT|FileNotFound/i.test(error)) {
+    return 'A file attached to it is no longer on this device. Edit the message and attach the file again.'
+  }
+  if (/session expired|reconnect this account|authentication ?failed|invalid_grant|\b(?:401|535)\b/i.test(error)) {
+    return 'The mail service did not accept the sign-in. Reconnect the account in Settings, then try again.'
+  }
+  if (/network request failed|couldn't connect|could not connect|unknown smtp host|unable to resolve host|timed? ?out/i.test(error)) {
+    return 'The mail service could not be reached. Check the connection, then try again.'
+  }
+  if (/not a single valid email address|invalid addresses/i.test(error)) {
+    return 'The mail service does not accept one of the addresses. Edit the message and check who it goes to.'
+  }
+  const refused = /\b(Gmail|Graph)\b[^:]*?\b(\d{3})\b/.exec(error)
+  if (refused) return `${refused[1] === 'Gmail' ? 'Google' : 'Microsoft'} did not accept the message (error ${refused[2]}).`
+  // What the mail engine wraps around an error is of no use to the person
+  return error.replace(/^[\s\S]*Caused by: (?:[\w.$]+: )?/, '').trim() || 'The mail service did not say why.'
+}
+
 // ---- Synced server drafts ---------------------------------------------------------------------
 
 export interface SourceDraftRef {

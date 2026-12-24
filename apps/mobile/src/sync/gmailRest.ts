@@ -565,6 +565,20 @@ export async function applyGmailMutation(
   })
 }
 
+/**
+ * Waits for the answer to a request that sends a message. Without one, or with a server error, nobody knows whether
+ * it went out: the error then says so, by which `mayHaveBeenSent` knows it. Call it only right after another request
+ * got through, so being offline is not taken for a send that broke off.
+ */
+export async function confirmSend(request: Promise<unknown>): Promise<void> {
+  await request.catch((err) => {
+    const status = (err as { status?: number })?.status
+    // 503: turned away before anything was done
+    if (status !== undefined && (status < 500 || status === 503)) throw err
+    throw new Error(`The connection broke before the mail service confirmed this message (${status ?? 'no answer'}), so it may have been sent.`)
+  })
+}
+
 export async function sendGmailMessage(
   accountId: string,
   payload: {
@@ -592,10 +606,8 @@ export async function sendGmailMessage(
   if (payload.threadId && payload.threadId.trim()) {
     body.threadId = payload.threadId.trim()
   }
-  await gmailFetch(accountId, '/messages/send', {
-    method: 'POST',
-    body: JSON.stringify(body)
-  })
+  await gmailFetch(accountId, '/profile')
+  await confirmSend(gmailFetch(accountId, '/messages/send', { method: 'POST', body: JSON.stringify(body) }))
 }
 
 /** Removes a synced Gmail draft by its message ID after it has been sent. */

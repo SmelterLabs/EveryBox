@@ -50,6 +50,7 @@ async function sentHeaders(extra: { inReplyTo?: string; references?: string }): 
   vi.stubGlobal(
     'fetch',
     vi.fn(async (_url: unknown, init?: RequestInit) => {
+      if (!init?.body) return json({})
       raw = Buffer.from(JSON.parse(String(init?.body)).raw, 'base64url').toString('utf-8')
       return json({ id: 'sent' })
     })

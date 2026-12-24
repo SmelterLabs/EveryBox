@@ -2,6 +2,7 @@ package app.everybox.mailnative
 
 import jakarta.mail.Address
 import jakarta.mail.Message
+import jakarta.mail.SendFailedException
 import jakarta.mail.Session
 import jakarta.mail.internet.InternetAddress
 import jakarta.mail.internet.MimeMessage
@@ -74,6 +75,55 @@ class SmtpCommandTest {
     val lines = linesSentFor(hostile)
     assertTrue(lines.toString(), lines.any { it.startsWith("MAIL FROM") })
     assertEquals(lines.toString(), 0, lines.count { it.startsWith("RCPT TO:hidden") })
+  }
+
+  /** What handing a message over fails with when the server gives this answer to its text; null is to hang up. */
+  private fun failureWhenAnswered(answer: String?): Throwable? =
+    ServerSocket(0, 1, InetAddress.getLoopbackAddress()).use { server ->
+      thread {
+        runCatching {
+          server.accept().use { socket ->
+            val input = socket.getInputStream().bufferedReader(Charsets.ISO_8859_1)
+            val output = socket.getOutputStream()
+            fun say(text: String) {
+              output.write("$text\r\n".toByteArray())
+              output.flush()
+            }
+            say("220 test")
+            while (true) {
+              val line = input.readLine() ?: break
+              if (line.startsWith("DATA")) {
+                say("354 go")
+                while (input.readLine() != ".") Unit
+                say(answer ?: break)
+              } else {
+                say("250 ok")
+              }
+            }
+          }
+        }
+      }
+      val session = Session.getInstance(Properties().apply { put("mail.smtp.timeout", "5000") })
+      val mime = MimeMessage(session)
+      mime.setFrom(InternetAddress("me@example.com"))
+      mime.setRecipient(Message.RecipientType.TO, InternetAddress("friend@example.com"))
+      mime.setText("hello")
+      mime.saveChanges()
+      val transport = session.getTransport("smtp")
+      transport.connect(server.inetAddress.hostAddress, server.localPort, null, null)
+      val failure = runCatching { handOver(transport, mime) }.exceptionOrNull()
+      // Says goodbye to a server that may have hung up already
+      runCatching { transport.close() }
+      failure
+    }
+
+  @Test
+  fun onlyALostConfirmationSaysTheMessageMayHaveGoneOut() {
+    assertEquals(null, failureWhenAnswered("250 ok"))
+    val refused = failureWhenAnswered("554 refused")
+    assertTrue("$refused", refused is SendFailedException && !refused.message.orEmpty().contains("may have been sent"))
+    val hungUp = failureWhenAnswered(null)
+    assertTrue("$hungUp", hungUp?.message.orEmpty().contains("may have been sent"))
   }
 
   @Test

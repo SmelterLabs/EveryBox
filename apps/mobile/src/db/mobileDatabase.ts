@@ -21,7 +21,7 @@ import type {
 } from '../data/demoData'
 import { getSecret, setSecret } from '../../modules/everybox-mail-native/src'
 import { openEncryptedDatabase } from './encryptedOpen'
-import type { SourceDraftRef } from '../data/composeLogic'
+import { mayHaveBeenSent, sendFailureReason, type SourceDraftRef } from '../data/composeLogic'
 import { parseSavedListPaneWidth } from '../data/paneLayout'
 
 export interface StoredAccount extends Account {
@@ -153,7 +153,7 @@ export interface StoredDraft {
 // Older builds kept an unencrypted database under this name; it is migrated once and then deleted
 const LEGACY_DB_NAME = 'everybox.sqlite'
 const DB_NAME = 'everybox-encrypted.sqlite'
-const CURRENT_SCHEMA_VERSION = 12
+const CURRENT_SCHEMA_VERSION = 13
 export const MAX_QUEUE_ATTEMPTS = 5
 
 const VALID_FOLDER_ROLES = new Set<MobileFolderRole>([
@@ -591,6 +591,13 @@ function runMigrations(db: SQLite.SQLiteDatabase): void {
     if (version < 12) {
       // NULL until the mail server was asked: mail stored before this is judged by the next syncs
       addColumnIfMissing(db, 'messages', 'sender_verified', 'INTEGER')
+    }
+    if (version < 13) {
+      // Earlier versions did not tell a refused message from one whose confirmation was lost
+      db.execSync(`
+        UPDATE offline_queue SET last_error = 'This message failed in an older version of the app, so it may have been sent.'
+        WHERE action = 'send' AND status = 'failed';
+      `)
     }
     db.execSync(`PRAGMA user_version = ${CURRENT_SCHEMA_VERSION};`)
   })
@@ -1350,7 +1357,7 @@ export function reconcileFolderThreads(
   return stale.length
 }
 
-export function enqueueSendEmail(opts: {
+export interface QueuedSend {
   accountId: string
   to: string[]
   cc?: string[]
@@ -1364,17 +1371,75 @@ export function enqueueSendEmail(opts: {
   attachments?: Array<{ uri: string; name: string; mimeType: string; size: number }>
   scheduleAt?: number
   sourceDraft?: SourceDraftRef
-}): string {
+}
+
+export function enqueueSendEmail(opts: QueuedSend): string {
   const db = getMobileDb()
   const now = Date.now()
   const queueId = `send-${now}-${Math.random().toString(36).slice(2, 8)}`
   const sendAfter = typeof opts.sendAfter === 'number' && Number.isFinite(opts.sendAfter) ? opts.sendAfter : 0
+  if (opts.sourceDraft) {
+    // Sent again from Drafts: the failed message made from the same draft must not go out as well
+    db.runSync(
+      "DELETE FROM offline_queue WHERE action = 'send' AND status = 'failed' AND json_extract(payload_json, '$.sourceDraft.messageId') = ?;",
+      [opts.sourceDraft.messageId]
+    )
+  }
   db.runSync(
     `INSERT INTO offline_queue (id, account_id, entity_type, entity_id, action, payload_json, status, attempts, next_retry_at, send_after, created_at)
      VALUES (?, ?, 'send', ?, 'send', ?, 'pending', 0, 0, ?, ?);`,
     [queueId, opts.accountId, opts.threadId || queueId, JSON.stringify(opts), sendAfter, now]
   )
   return queueId
+}
+
+export interface FailedSend {
+  id: string
+  message: QueuedSend
+  /** Why it did not go out, in plain words */
+  reason: string
+  /** It may have gone out after all, so it is not offered to be sent again as it is */
+  maybeSent: boolean
+}
+
+/** Messages this device has given up sending; each stays until the person decides about it. */
+export function listFailedSends(): FailedSend[] {
+  return getMobileDb()
+    .getAllSync<{ id: string; payload_json: string; last_error: string | null }>(
+      `SELECT id, payload_json, last_error FROM offline_queue
+       WHERE action = 'send' AND status = 'failed' AND json_valid(payload_json) ORDER BY created_at ASC;`
+    )
+    .map((r) => ({
+      id: r.id,
+      message: JSON.parse(r.payload_json) as QueuedSend,
+      reason: sendFailureReason(r.last_error ?? ''),
+      maybeSent: mayHaveBeenSent(r.last_error ?? '')
+    }))
+}
+
+/** Puts a failed message back in line under the same id; false when it is no longer waiting for a decision. */
+export function retryFailedSend(id: string): boolean {
+  const res = getMobileDb().runSync(
+    `UPDATE offline_queue SET status = 'pending', attempts = 0, next_retry_at = 0, send_after = 0, last_error = NULL
+     WHERE id = ? AND action = 'send' AND status = 'failed' AND COALESCE(last_error, '') NOT LIKE '%may have been sent%';`,
+    [id]
+  )
+  return res.changes > 0
+}
+
+export function removeFailedSend(id: string): boolean {
+  const res = getMobileDb().runSync("DELETE FROM offline_queue WHERE id = ? AND action = 'send' AND status = 'failed';", [id])
+  return res.changes > 0
+}
+
+/** The files on this device that a message waiting or failed to send still needs. */
+export function listQueuedFileUris(): string[] {
+  return getMobileDb()
+    .getAllSync<{ uri: string }>(
+      `SELECT json_extract(f.value, '$.uri') AS uri
+       FROM offline_queue AS q, json_each(q.payload_json, '$.attachments') AS f WHERE q.action = 'send';`
+    )
+    .map((r) => String(r.uri))
 }
 
 export interface LocalScheduledSend {

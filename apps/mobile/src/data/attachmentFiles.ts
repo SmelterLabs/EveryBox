@@ -1,6 +1,7 @@
 // Files on the device: bringing a received attachment into the app's cache, handing it to another
 // app to open or share, and picking files to send. Cached copies live in the system cache folder,
-// which Android may clear when storage runs low.
+// which Android may clear when storage runs low; picked files must outlast that, as their message may
+// wait or fail for days, so they live in the app's own folder.
 import * as DocumentPicker from 'expo-document-picker'
 import * as LegacyFileSystem from 'expo-file-system'
 import { Directory, File, Paths } from 'expo-file-system/next'
@@ -170,7 +171,7 @@ export async function pickFilesToAttach(kind: 'any' | 'images'): Promise<Outgoin
   })
   if (result.canceled || !result.assets) return []
   const picked: OutgoingAttachment[] = []
-  const dir = new Directory(Paths.cache, PICKED_FOLDER)
+  const dir = new Directory(Paths.document, PICKED_FOLDER)
   if (!dir.exists) dir.create({ intermediates: true })
   for (const asset of result.assets) {
     // Kept under the app's own name for it, so the copy survives until the message has gone
@@ -197,6 +198,18 @@ export function discardPickedFiles(files: Array<{ uri: string }>): void {
     } catch {
       // Already gone, or never ours: the cache folder is cleared by the system either way
     }
+  }
+}
+
+/** Removes picked files that no message needs any more, such as those of one that was never finished. */
+export function sweepPickedFiles(neededUris: string[]): void {
+  const dir = new Directory(Paths.document, PICKED_FOLDER)
+  if (!dir.exists) return
+  for (const entry of dir.list()) {
+    // The start of the name, made in pickFilesToAttach: when it was picked, and a random part
+    const [pickedAt, random] = (entry.uri.replace(/\/$/, '').split('/').pop() ?? '').split('-')
+    const isRecent = Date.now() - Number.parseInt(pickedAt, 36) < 86_400_000
+    if (!isRecent && !neededUris.some((uri) => uri.includes(`/${pickedAt}-${random}-`))) entry.delete()
   }
 }
 

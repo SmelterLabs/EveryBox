@@ -1,5 +1,5 @@
 import { discardPickedFiles, readFileBase64, readFileChunkBase64 } from '../data/attachmentFiles'
-import { draftSendProblem, extractCompanionDraftIds, recipientsIn, type OutgoingAttachment, type SourceDraftRef } from '../data/composeLogic'
+import { draftSendProblem, extractCompanionDraftIds, mayHaveBeenSent, recipientsIn, sendFailureReason, type OutgoingAttachment, type SourceDraftRef } from '../data/composeLogic'
 import {
   classifyCategory,
   cleanEmailAddress,
@@ -176,11 +176,11 @@ function loadFailedFetches(accountId: string): Record<string, number> {
   }
 }
 
-async function drainOfflineQueue(
-  account: StoredAccount,
-  /** Set when nobody sees the returned errors: a saved draft that is given up is then announced */
-  announceUnsentDrafts = false
-): Promise<{ flushed: number; errors: string[] }> {
+// Messages being sent right now. A sync that takes too long is given up on while it may still be sending, and the
+// next one must not send the same message beside it
+const sendingNow = new Set<string>()
+
+async function drainOfflineQueue(account: StoredAccount): Promise<{ flushed: number; errors: string[] }> {
   const pending = listPendingQueueForAccount(account.id)
   if (pending.length === 0) return { flushed: 0, errors: [] }
 
@@ -189,7 +189,12 @@ async function drainOfflineQueue(
   const errors: string[] = []
 
   for (const item of pending) {
-    let unsentDraft: { threadId: string; subject: string } | undefined
+    let unsent: { threadId?: string; to: string[]; subject: string } | undefined
+    if (item.action === 'send') {
+      // The list was read before the items ahead of this one were worked through
+      if (sendingNow.has(item.id) || !listPendingQueueForAccount(account.id).some((q) => q.id === item.id)) continue
+      sendingNow.add(item.id)
+    }
     try {
       if (item.action === 'send') {
         const payload = JSON.parse(item.payloadJson) as {
@@ -216,6 +221,7 @@ async function drainOfflineQueue(
         payload.to = plain(payload.to)
         payload.cc = payload.cc && plain(payload.cc)
         payload.bcc = payload.bcc && plain(payload.bcc)
+        unsent = { threadId: payload.sourceDraft?.threadId, to: payload.to, subject: payload.subject }
         const files = Array.isArray(payload.attachments) ? payload.attachments : []
         if (files.length > 0 && account.provider !== 'companion' && account.provider !== 'gmail') {
           throw new Error('This account cannot send attachments from this device yet.')
@@ -225,7 +231,6 @@ async function drainOfflineQueue(
         const remoteThreadId = sep >= 0 ? rawThreadId.slice(sep + 2) : rawThreadId || undefined
         const sourceDraft = payload.sourceDraft
         if (sourceDraft && account.provider !== 'companion') {
-          unsentDraft = { threadId: sourceDraft.threadId, subject: payload.subject }
           const unlisted =
             !sourceDraft.keepAttachments &&
             loadThreadMessages(sourceDraft.threadId).some((m) => m.id === sourceDraft.messageId && m.attachments?.length)
@@ -500,21 +505,24 @@ async function drainOfflineQueue(
       const msg = err instanceof Error ? err.message : String(err)
       errors.push(msg)
       let givenUp = true
-      if (isPermanentQueueError(err, msg)) {
+      if (isPermanentQueueError(err, msg) || (item.action === 'send' && mayHaveBeenSent(msg))) {
         markQueueItemFailedPermanently(item.id, msg)
       } else {
         givenUp = markQueueItemRetry(item.id, item.attempts, msg)
       }
-      if (announceUnsentDrafts && givenUp && unsentDraft) {
+      // The Mail screen lists it too, but the app may be closed
+      if (givenUp && unsent) {
         await showMailNotification({
-          threadId: unsentDraft.threadId,
-          senderName: 'Draft not sent',
-          subject: stripHiddenCharacters(unsentDraft.subject),
-          snippet: msg,
+          threadId: unsent.threadId,
+          senderName: mayHaveBeenSent(msg) ? 'Message may not have been sent' : 'Message not sent',
+          subject: stripHiddenCharacters(unsent.subject),
+          snippet: `To ${unsent.to.join(', ')}. ${sendFailureReason(msg)}`,
           accountName: account.name,
           category: 'people'
         })
       }
+    } finally {
+      sendingNow.delete(item.id)
     }
   }
 
@@ -915,7 +923,7 @@ async function syncAccountNow(
 
   try {
     // Step A: Strict Drain-Before-Pull
-    const drained = await drainOfflineQueue(account, true)
+    const drained = await drainOfflineQueue(account)
     if (drained.flushed > 0 && account.provider === 'companion') {
       companionMailSyncTokens.delete(account.id)
     }

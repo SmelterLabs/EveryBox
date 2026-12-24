@@ -86,6 +86,7 @@ function gmail(fail: (path: string) => number | undefined = () => undefined) {
       seen.sent.push(Buffer.from(JSON.parse(String(init?.body)).raw, 'base64url').toString())
       return json({ id: 'sent' })
     }
+    if (path === '/profile') return json({})
     if (path.startsWith('/drafts?')) return json({ drafts: [{ id: 'd1', message: { id: '5' } }] })
     if (init?.method === 'DELETE' || path.endsWith('/trash')) {
       seen.removed.push(path)
@@ -218,7 +219,7 @@ describe('sending a saved draft from a Google account on the phone', () => {
     queue('g', { preserveHtml: true, keepAttachments: [] })
     await syncSingleAccount(db.listAccounts().find((a) => a.id === 'g')!).catch(() => undefined)
     expect(native.showMailNotification).toHaveBeenCalledWith(
-      expect.objectContaining({ threadId: 'g::t', senderName: 'Draft not sent', snippet: expect.stringMatching(/not deleted/) })
+      expect.objectContaining({ threadId: 'g::t', senderName: 'Message not sent', snippet: expect.stringMatching(/^To pat@example\.org\. .*not deleted/) })
     )
   })
 })

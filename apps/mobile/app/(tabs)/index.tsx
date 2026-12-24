@@ -51,6 +51,7 @@ import { FocusPillStrip } from '../../src/components/FocusPillStrip'
 import { FolderDrawer } from '../../src/components/FolderDrawer'
 import { BUILT_IN_VIEWS, FolderPane } from '../../src/components/FolderPane'
 import { MoveToFolderSheet } from '../../src/components/MoveToFolderSheet'
+import { ScheduledMessagesSheet } from '../../src/components/SettingsSheets'
 import { SwipeableThreadRow } from '../../src/components/SwipeableThreadRow'
 import { ThreadReaderView } from '../../src/components/ThreadReaderView'
 import { PaneDivider } from '../../src/components/PaneDivider'
@@ -232,6 +233,10 @@ export default function UnifiedInboxScreen() {
   const refreshWorkflow = useWorkflowStore((s) => s.refreshFromDesktop)
   const ensureExtrasLoaded = useExtrasStore((s) => s.ensureLoaded)
   const refreshExtras = useExtrasStore((s) => s.refreshFromDesktop)
+  const failedSendCount = useMobileStore(
+    (s) => s.failedSends.filter((f) => s.accounts.some((a) => a.id === f.message.accountId)).length
+  )
+  const [unsentOpen, setUnsentOpen] = useState(false)
   const [snoozeIds, setSnoozeIds] = useState<string[] | null>(null)
   // Re-read once a minute so a snoozed conversation comes back, and a reminder turns due, on time
   const [nowTick, setNowTick] = useState(() => Date.now())
@@ -952,6 +957,24 @@ export default function UnifiedInboxScreen() {
         </View>
       )}
 
+      {/* Messages this device gave up sending */}
+      {failedSendCount > 0 && (
+        <Pressable
+          onPress={() => {
+            void Haptics.selectionAsync()
+            setUnsentOpen(true)
+          }}
+          accessibilityRole="button"
+          style={[styles.errorBanner, { backgroundColor: theme.dangerSoft, borderBottomColor: theme.borderSubtle }]}
+        >
+          <AlertTriangle size={15} color={theme.danger} strokeWidth={2.2} />
+          <Text numberOfLines={1} style={[styles.errorBannerText, { color: theme.textPrimary }]}>
+            {failedSendCount === 1 ? '1 message was not sent' : `${failedSendCount} messages were not sent`}
+          </Text>
+          <Text style={[styles.bannerAction, { color: theme.danger }]}>Review</Text>
+        </Pressable>
+      )}
+
       {/* Follow-up reminders that have come due */}
       {dueCount > 0 && (
         <Pressable
@@ -1212,6 +1235,7 @@ export default function UnifiedInboxScreen() {
           if (found) openThread(found)
         }}
       />
+      <ScheduledMessagesSheet visible={unsentOpen} theme={theme} onClose={() => setUnsentOpen(false)} />
       <SnoozeSheet
         visible={snoozeIds !== null}
         theme={theme}

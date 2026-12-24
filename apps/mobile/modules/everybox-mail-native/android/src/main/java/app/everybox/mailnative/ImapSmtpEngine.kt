@@ -6,8 +6,10 @@ import jakarta.mail.FetchProfile
 import jakarta.mail.Flags
 import jakarta.mail.Folder
 import jakarta.mail.Message
+import jakarta.mail.MessagingException
 import jakarta.mail.Multipart
 import jakarta.mail.Part
+import jakarta.mail.SendFailedException
 import jakarta.mail.Session
 import jakarta.mail.Store
 import jakarta.mail.Transport
@@ -18,6 +20,7 @@ import jakarta.mail.internet.MimeMessage
 import jakarta.mail.internet.MimeUtility
 import org.eclipse.angus.mail.imap.IMAPFolder
 import org.eclipse.angus.mail.imap.IMAPStore
+import org.eclipse.angus.mail.smtp.SMTPSendFailedException
 import java.nio.charset.Charset
 import java.util.Date
 import java.util.Properties
@@ -470,7 +473,7 @@ internal class ImapSmtpEngine {
       val smtpUser = cfg.smtpUsername?.takeIf { it.isNotBlank() } ?: cfg.username
       val smtpPass = cfg.smtpPassword?.takeIf { it.isNotBlank() } ?: cfg.password
       transport.connect(cfg.smtpHost, cfg.smtpPort, smtpUser, smtpPass)
-      transport.sendMessage(mime, mime.allRecipients)
+      handOver(transport, mime)
     } finally {
       try { transport?.close() } catch (_: Throwable) {}
     }
@@ -775,4 +778,18 @@ internal fun stripHtmlToText(html: String): String {
     emit(if (name == "br" || (closing && name in blockEnds)) '\n' else ' ')
   }
   return out.toString().trim()
+}
+
+/**
+ * Sends the message. A connection that breaks with no answer leaves open whether it went out; the error then says
+ * "may have been sent", by which the app knows never to send it again by itself. A refusal by the server is thrown as it is.
+ */
+internal fun handOver(transport: Transport, mime: MimeMessage) {
+  try {
+    transport.sendMessage(mime, mime.allRecipients)
+  } catch (err: MessagingException) {
+    // The code is -1 when the server hung up instead of answering
+    if (err is SendFailedException && (err as? SMTPSendFailedException)?.returnCode != -1) throw err
+    throw MessagingException("The connection broke before the mail server confirmed this message, so it may have been sent.", err)
+  }
 }

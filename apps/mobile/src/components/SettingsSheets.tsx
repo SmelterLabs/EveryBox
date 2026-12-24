@@ -2,8 +2,9 @@
 // waiting to be sent later, and senders whose pictures load without asking.
 import React, { useCallback, useEffect, useState } from 'react'
 import { ActivityIndicator, Alert, Pressable, StyleSheet, Switch, Text, TextInput, View } from 'react-native'
+import { useRouter } from 'expo-router'
 import * as Haptics from 'expo-haptics'
-import { ChevronLeft, Clock, FileText, Paperclip, Plus, ShieldCheck, Trash2 } from 'lucide-react-native'
+import { AlertTriangle, ChevronLeft, Clock, FileText, Paperclip, Plus, ShieldCheck, Trash2 } from 'lucide-react-native'
 import type { EveryBoxThemeTokens } from '@everybox/shared'
 import { formatScheduleLabel, normalizeTrustedSender, snippetError, type Snippet } from '../data/composeLogic'
 import { discardPickedFiles } from '../data/attachmentFiles'
@@ -212,6 +213,12 @@ export const ScheduledMessagesSheet: React.FC<{
 }> = ({ visible, theme, onClose }) => {
   const isDemoMode = useMobileStore((s) => s.isDemoMode)
   const accounts = useMobileStore((s) => s.accounts)
+  const allFailedSends = useMobileStore((s) => s.failedSends)
+  const failedSends = allFailedSends.filter((f) => accounts.some((a) => a.id === f.message.accountId))
+  const retryFailedSend = useMobileStore((s) => s.retryFailedSend)
+  const editFailedSend = useMobileStore((s) => s.editFailedSend)
+  const deleteFailedSend = useMobileStore((s) => s.deleteFailedSend)
+  const router = useRouter()
   const [items, setItems] = useState<WaitingMessage[]>([])
   const [loading, setLoading] = useState(false)
   const [note, setNote] = useState<string | null>(null)
@@ -306,8 +313,76 @@ export const ScheduledMessagesSheet: React.FC<{
 
   const now = Date.now()
   return (
-    <SheetModal visible={visible} title="Scheduled messages" theme={theme} onClose={onClose}>
-      {loading && items.length === 0 ? (
+    <SheetModal visible={visible} title="Scheduled & unsent messages" theme={theme} onClose={onClose}>
+      {failedSends.length > 0 && (
+        <View style={styles.list}>
+          {failedSends.map(({ id, message, reason, maybeSent }) => {
+            const account = accounts.find((a) => a.id === message.accountId)
+            const fileCount = (message.attachments?.length ?? 0) + (message.sourceDraft?.keepAttachments?.length ?? 0)
+            const actions = [
+              ...(maybeSent ? [] : [{ label: 'Try again', color: theme.accentText, onPress: () => retryFailedSend(id) }]),
+              {
+                label: 'Edit',
+                color: theme.textPrimary,
+                onPress: () => {
+                  const params = editFailedSend(id)
+                  if (!params) return
+                  onClose()
+                  router.push({ pathname: '/compose', params })
+                }
+              },
+              {
+                label: 'Delete',
+                color: theme.danger,
+                onPress: () =>
+                  Alert.alert('Delete this message?', 'Its text and attached files are removed from this device.', [
+                    { text: 'Keep it', style: 'cancel' },
+                    { text: 'Delete', style: 'destructive', onPress: () => deleteFailedSend(id) }
+                  ])
+              }
+            ]
+            return (
+              <View key={id} style={[styles.row, { backgroundColor: theme.bgMain, borderColor: theme.danger }]}>
+                <View style={styles.rowHead}>
+                  <AlertTriangle size={14} color={theme.danger} />
+                  <Text style={[styles.rowWhen, { color: theme.danger }]}>{maybeSent ? 'May not have been sent' : 'Not sent'}</Text>
+                  {fileCount > 0 && (
+                    <View style={styles.rowAtt}>
+                      <Paperclip size={12} color={theme.textMuted} />
+                      <Text style={[styles.rowSub, { color: theme.textMuted }]}>{fileCount}</Text>
+                    </View>
+                  )}
+                </View>
+                <Text numberOfLines={1} style={[styles.rowTitle, { color: theme.textPrimary }]}>
+                  {message.subject || '(No subject)'}
+                </Text>
+                <Text numberOfLines={2} style={[styles.rowSub, { color: theme.textSecondary }]}>
+                  To {[...message.to, ...(message.cc ?? []), ...(message.bcc ?? [])].join(', ')}
+                  {account ? ` · from ${account.name}` : ''}
+                </Text>
+                <Text style={[styles.rowSub, { color: theme.textPrimary }]}>{reason}</Text>
+                <View style={styles.actionRow}>
+                  {actions.map((action) => (
+                    <Pressable
+                      key={action.label}
+                      onPress={() => {
+                        void Haptics.selectionAsync()
+                        action.onPress()
+                      }}
+                      accessibilityRole="button"
+                      accessibilityLabel={`${action.label}: ${message.subject || 'message'}`}
+                      style={[styles.cancelBtn, { flex: 1, borderColor: theme.borderStrong }]}
+                    >
+                      <Text style={[styles.cancelText, { color: action.color }]}>{action.label}</Text>
+                    </Pressable>
+                  ))}
+                </View>
+              </View>
+            )
+          })}
+        </View>
+      )}
+      {items.length === 0 && failedSends.length > 0 ? null : loading && items.length === 0 ? (
         <View style={styles.emptyBox}>
           <ActivityIndicator color={theme.accentText} />
         </View>
@@ -532,6 +607,7 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center'
   },
+  actionRow: { flexDirection: 'row', gap: 8 },
   cancelText: { fontSize: 13.5, fontWeight: '700' },
   emptyBox: { alignItems: 'center', gap: 6, paddingVertical: 18 },
   emptyTitle: { fontSize: 15, fontWeight: '700' },
