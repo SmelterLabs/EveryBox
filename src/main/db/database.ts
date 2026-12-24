@@ -1975,7 +1975,9 @@ export class GlassmailDB {
       imapSecure: r.imap_secure !== 0,
       smtpHost: r.smtp_host ? String(r.smtp_host) : undefined,
       smtpPort: r.smtp_port ? Number(r.smtp_port) : undefined,
-      smtpSecure: r.smtp_secure !== 0,
+      // Port 587 always starts plain and must switch to encryption (STARTTLS, required when sending). The
+      // welcome screen once saved such accounts as encrypted from the first byte, and they could not send
+      smtpSecure: r.smtp_secure !== 0 && r.smtp_port !== 587,
       smtpSeparateAuth: Boolean(r.smtp_separate_auth),
       smtpUsername: r.smtp_username ? String(r.smtp_username) : undefined,
       caldavUrl: r.caldav_url ? String(r.caldav_url) : undefined,

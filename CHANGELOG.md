@@ -14,6 +14,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Update downloads are tidied up:** Installers left over from earlier updates are removed from the temporary folder when EveryBox starts.
 
 ### Fixed
+- **iCloud accounts added from the welcome screen can send:** Mail servers that use port 587, such as iCloud's, are now set up the same way there as in Settings. Accounts already added this way start sending after the update, without being added again.
 - **Dismissing a search filter keeps your text:** Removing a filter chip keeps its words in the search as quoted text, with characters such as `$` unchanged.
 - **Saved drafts keep their files when sent from Android:** On a Google account signed in on the device, a saved draft goes out with its attachments, pictures and original formatting. Where an account cannot send them from the device, EveryBox says so and keeps the draft instead of sending it without them.
 - **A message that fails to send on Android is never silent:** The Mail screen shows a banner and Android a notification, with who the message was to and why it did not go out. Try it again with its files, edit it, or delete it, also after restarting the app. A message that may have gone out already is marked as such and never sent again by itself.
