@@ -411,7 +411,7 @@ function punycodeLabel(label: string): string {
 // the label (and so in its xn-- form) instead of being dropped. A real domain is at most 253
 // characters in its ASCII form, which can be up to 500 once decoded; what is longer than that
 // names no server and is cut, with every character that could mislead shown as a question mark.
-export function asciiDomain(domain: string): string {
+function asciiDomain(domain: string): string {
   if (domain.length > 600) return domain.slice(0, 253).replace(/[^\x21-\x7e]/g, '?') + '?'
   return domain
     .split('.')

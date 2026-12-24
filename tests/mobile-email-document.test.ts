@@ -1,8 +1,9 @@
 // @vitest-environment jsdom
+import { URL as NodeURL } from 'node:url'
 import { describe, expect, it, vi } from 'vitest'
 import { buildEmailDocument, linkToOpen } from '../apps/mobile/src/components/emailDocument'
+import { findBareHttpsLinks } from '../apps/mobile/src/components/bareLinks'
 import { splitTextLinks } from '../apps/mobile/src/components/plainTextLinks'
-import { findBareHttpsLinks } from '../packages/shared/src/links'
 import { EVERYBOX_THEMES } from '../packages/shared/src/themes'
 
 const theme = Object.values(EVERYBOX_THEMES)[0]
@@ -400,6 +401,7 @@ describe('mobile email document: bare web addresses', () => {
     const head = Array.from(doc.head.querySelectorAll('style')).map((s) => s.textContent).join('\n')
     const rule = /@layer \{\s*a\[data-eb-link\] \{([^}]*)\}/.exec(head)?.[1] ?? ''
     expect(rule).toMatch(/[^-]color: #\w+ !important/)
+    expect(rule).toContain('pointer-events: auto !important')
     expect(rule).toMatch(/text-decoration: underline [^;]*!important/)
     expect(documentHtml.match(/@layer/g)?.length).toBe(2)
     expect(documentHtml.indexOf('@layer {')).toBeLessThan(documentHtml.indexOf('@layer quote'))
@@ -458,6 +460,27 @@ describe('plain-text bodies: web addresses', () => {
     expect(linkToOpen(href as string)).toBe(href)
   })
 
+  // Node's own URL parser, not the one jsdom brings, which is built on the same library as the app's
+  it.each([
+    'https://\u039f\u03a31.example.com/', 'https://\u039f\u03a3.example.com/', 'https://\u03bf\u03c2.example/', 'https://stra\u00dfe.example/',
+    'https://STRA\u1e9eE.example/', 'https://\u0130stanbul.example/', 'https://B\u00dcCHER.example/', 'https://bu\u0308cher.example/',
+    'https://\uff45xample.com/', 'https://example\u3002com/', 'https://exam\u00adple.com/', 'https://XN--BCHER-KVA.example/',
+    'https://\u05d0\u05d1.example/', 'https://\u0915\u094d\u200d\u0937.example/', 'https://\u2460.example/', 'https://\ud83d\ude00.example/'
+  ])('opens the international name %j as a browser does, from both kinds of body', (body) => {
+    const expected = new NodeURL(body).href
+    expect(linksOf(body)[0]?.[1]).toBe(expected)
+    expect(render(body).root.querySelector('a')?.getAttribute('href')).toBe(expected)
+  })
+
+  it.each([
+    'https://\u05d0a.example/', 'https://a\u200db.example/', 'https://xn--a.example/', 'https://\u0301a.example/', 'https://a\uff0fb.example/',
+    'https://1.2.3.09/', 'https://1.2.3.0x4g.0x4/'
+  ])('makes no link from %j, which names no host', (body) => {
+    expect(() => new NodeURL(body)).toThrow()
+    expect(linksOf(body)).toEqual([])
+    expect(render(body).root.querySelector('a')).toBeNull()
+  })
+
   it('takes half a character pair without failing', () => {
     expect(linksOf('https://example.com/\ud800')[0][1]).toBe('https://example.com/%EF%BF%BD')
   })
@@ -473,7 +496,9 @@ describe('plain-text bodies: web addresses', () => {
     } as unknown as typeof String.prototype.matchAll)
     try {
       expect(findBareHttpsLinks('', 3)).toHaveLength(3)
-      expect(read).toBe(4)
+      expect(read).toBe(3)
+      expect(findBareHttpsLinks('', 0)).toEqual([])
+      expect(read).toBe(3)
     } finally {
       matchAll.mockRestore()
     }
@@ -491,6 +516,8 @@ describe('bare web addresses in hostile mail', () => {
     ['one endless address', `https://example.com/${'a'.repeat(1_000_000)}`],
     ['an endless host', `https://${'a.'.repeat(500_000)}`],
     ['an endless international host', `https://${'\u00fc'.repeat(500_000)}.example`],
+    ['many international hosts', `https://${'\u00fc\u200c'.repeat(100)}.example `.repeat(1000)],
+    ['many right-to-left hosts', `https://${'\u05d0'.repeat(200)}.example `.repeat(1000)],
     ['endless brackets', `https://example.com/${')'.repeat(1_000_000)}`],
     ['endless mixed punctuation', `https://example.com/${').'.repeat(500_000)}x`],
     ['repeated schemes', 'https://'.repeat(120_000)],

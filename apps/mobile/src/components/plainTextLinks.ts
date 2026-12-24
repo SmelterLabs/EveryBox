@@ -1,4 +1,4 @@
-import { findBareHttpsLinks } from '@everybox/shared'
+import { findBareHttpsLinks } from './bareLinks'
 import { linkToOpen } from './emailDocument'
 
 // Every link is a text element of its own, and a sender decides how many there are:

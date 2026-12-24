@@ -1,5 +1,6 @@
 import { DecodingMode, EntityDecoder, htmlDecodeTree } from 'entities/lib/decode.js'
-import { decodeHtmlEntities, findBareHttpsLinks, isNestedTooDeep, type EveryBoxThemeTokens } from '@everybox/shared'
+import { decodeHtmlEntities, isNestedTooDeep, type EveryBoxThemeTokens } from '@everybox/shared'
+import { findBareHttpsLinks } from './bareLinks'
 
 // Formatting elements an email body may keep. Any other tag is dropped and its text kept.
 const KEPT_TAGS = new Set([
@@ -521,13 +522,14 @@ export function buildEmailDocument(
     border-left: 2px solid ${quoteBorder};
     color: ${quoteText};
   }
-  /* Links the app made from bare addresses always look like links. The first layer wins over any
+  /* Links the app made from bare addresses always look like links and take taps. The first layer wins over any
      !important rule in the email's own styles, and without a name the email cannot add to it. */
   @layer {
     a[${BARE_LINK_ATTRIBUTE}] {
       color: ${baseLink} !important;
       -webkit-text-fill-color: currentcolor !important;
       text-decoration: underline solid currentcolor auto !important;
+      pointer-events: auto !important;
     }
   }
   /* A quote of earlier mail is held in its own box, so nothing in it can cover the newer text above it.
