@@ -8,6 +8,7 @@ import {
   resolveNextThreadAfterRemoval,
   resolveOrderedThreadIds
 } from '../utils/threadSelection'
+import { GMAIL_TRASH_NOTE } from '../utils/gmailDelete'
 import type { ConfirmDialogState } from '../components/ConfirmModal'
 import type {
   Account,
@@ -354,7 +355,8 @@ interface AppState {
 
   // Mutations with Undo
   archiveThreads: (threadIds: string[]) => Promise<void>
-  trashThreads: (threadIds: string[]) => Promise<void>
+  /** `message` replaces the usual notice, which carries Undo */
+  trashThreads: (threadIds: string[], message?: string) => Promise<void>
   deleteThreadsPermanently: (threadIds: string[]) => Promise<void>
   /** Pop-out window only: deletes the open conversation, then closes the window */
   deletePopoutThread: (opts?: { permanent?: boolean }) => Promise<void>
@@ -1708,11 +1710,25 @@ export const useAppStore = create<AppState>((set, get) => ({
   deleteThreadsPermanently: async (threadIds) => {
     if (!threadIds.length) return
     // Asked about in a native dialog; nothing changes when it is declined
-    if (!(await window.glassmail.deleteThreadsPermanently(threadIds)).ok) return
+    const res = await window.glassmail.deleteThreadsPermanently(threadIds)
+    if (!res.ok) return
     const state = get()
     const { threads, visibleThreadIds, selectedThreadId } = state
+    // Gmail mail is not deleted for good: it goes to Trash, or stays there
+    const toTrash = state.activeMailbox === 'trash' ? [] : (res.gmailToTrash ?? [])
+    const left = new Set([...(res.gmailToTrash ?? []), ...(res.gmailInTrash ?? [])])
+    const drafts = res.gmailDrafts?.length ?? 0
+    const deleted = threadIds.length - left.size - drafts
+    const notice = [
+      deleted > 0 && (deleted === 1 ? 'Permanently deleted email' : `Permanently deleted ${deleted} emails`),
+      drafts > 0 && (drafts === 1 ? 'Discarded draft' : `Discarded ${drafts} drafts`),
+      toTrash.length > 0 && (toTrash.length === 1 ? 'Moved Gmail email to Trash' : `Moved ${toTrash.length} Gmail emails to Trash`),
+      left.size > toTrash.length && GMAIL_TRASH_NOTE
+    ]
+      .filter(Boolean)
+      .join('. ')
     const orderedIds = resolveOrderedThreadIds(threads, visibleThreadIds)
-    const removedSet = new Set(threadIds)
+    const removedSet = new Set(threadIds.filter((id) => !left.has(id)))
     set((s) => ({
       threads: s.threads.filter((t) => !removedSet.has(t.id)),
       visibleThreadIds: s.visibleThreadIds.filter((id) => !removedSet.has(id)),
@@ -1727,14 +1743,11 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (nextId !== undefined) {
       await (nextId ? get().selectThread(nextId) : get().selectThread(null, { keepHome: false }))
     }
-    get().showToast(
-      threadIds.length === 1 ? 'Permanently deleted email' : `Permanently deleted ${threadIds.length} emails`,
-      undefined,
-      3500
-    )
+    if (toTrash.length > 0) await get().trashThreads(toTrash, notice)
+    else get().showToast(notice, undefined, 3500)
   },
 
-  trashThreads: async (threadIds) => {
+  trashThreads: async (threadIds, message) => {
     if (!threadIds.length) return
     const state = get()
     const {
@@ -1784,7 +1797,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         : Promise.resolve()
 
     get().showToast(
-      threadIds.length === 1 ? 'Deleted email' : `Deleted ${threadIds.length} emails`,
+      message ?? (threadIds.length === 1 ? 'Deleted email' : `Deleted ${threadIds.length} emails`),
       async () => {
         await restoreThreadFolders(sourceFolders)
         await get().refreshAll()
@@ -1816,7 +1829,13 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
     try {
       // Moving mail that is already in Trash to Trash deletes it for good on IMAP, so ask first
-      if (opts?.permanent || thread.folderRole === 'trash') {
+      const inGmail = get().accounts.some((a) => a.id === thread.accountId && a.provider === 'gmail')
+      if (inGmail && thread.folderRole === 'trash') {
+        get().showToast(GMAIL_TRASH_NOTE)
+        return
+      }
+      // Gmail mail is never deleted for good, so there it goes to Trash below
+      if (!inGmail && (opts?.permanent || thread.folderRole === 'trash')) {
         // The reader, and the text typed into it, goes away with the conversation
         if (inlineReplyDirtyCheck?.()) {
           get().showToast('Send or dismiss your reply before deleting this email permanently')

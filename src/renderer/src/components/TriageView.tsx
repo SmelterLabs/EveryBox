@@ -4,6 +4,7 @@ import { AlertTriangle, CalendarPlus, Check, CheckCircle2, RefreshCw, Sparkles }
 import { useAppStore } from '../store/useAppStore'
 import { EmailHtmlBody } from './EmailHtmlBody'
 import { plainTextToSafeHtml } from '../utils/sanitizeHtml'
+import { deleteActionFor } from '../utils/gmailDelete'
 import { AIDraftCard, buildAIDraftSendPayload, draftedFor } from './AIDraftCard'
 import { AISetupCard, isRendererAIUnconfigured } from './AISetupCard'
 import { TriageSkeleton } from './Skeletons'
@@ -730,7 +731,7 @@ export const TriageView: React.FC = () => {
               <kbd className="rounded border px-1.5 py-0.5 text-[11px]" style={{ borderColor: 'var(--border-strong)' }}>
                 {deleteKey}
               </kbd>
-              Delete
+              {currentSummary && deleteActionFor([currentSummary], accounts) === 'trash' ? 'Move to Trash' : 'Delete'}
             </button>
             <button
               onClick={() => {

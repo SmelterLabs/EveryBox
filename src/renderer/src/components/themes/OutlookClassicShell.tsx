@@ -32,6 +32,7 @@ import {
 } from 'lucide-react'
 import { useAppStore } from '../../store/useAppStore'
 import { dateGroupsKey, getDateGroupLabel } from '../../utils/dateGroups'
+import { GMAIL_TRASH_NOTE, deleteActionFor } from '../../utils/gmailDelete'
 import { EmailHtmlBody } from '../EmailHtmlBody'
 import { plainTextToSafeHtml } from '../../utils/sanitizeHtml'
 import { AttachmentBar } from '../AttachmentBar'
@@ -499,6 +500,9 @@ export const OutlookClassicShell: React.FC<{
       }
 
   const actionTargets = checkedThreadIds.length > 0 ? checkedThreadIds : selectedThreadId ? [selectedThreadId] : []
+  const deleteActionOf = (ids: string[], row?: ThreadSummary) =>
+    deleteActionFor(row && ids.length === 1 ? [row] : threads.filter((x) => ids.includes(x.id)), accounts, activeMailbox)
+  const ribbonDelete = deleteActionOf(actionTargets)
 
   const openReply = (mode: 'reply' | 'replyAll' | 'forward', targetMsg?: Message) => {
     if (!selectedThread) return
@@ -911,13 +915,13 @@ export const OutlookClassicShell: React.FC<{
               <div className="mx-1.5 h-6 w-px" style={{ background: c.border }} />
 
               <button
-                disabled={actionTargets.length === 0}
+                disabled={actionTargets.length === 0 || ribbonDelete === 'none'}
                 onClick={() => void trashThreads(actionTargets)}
                 className="inline-flex items-center gap-1.5 rounded-[4px] px-2.5 py-1.5 text-[12px] transition hover:bg-[var(--bg-hover)] disabled:opacity-40"
-                title="Delete"
+                title={ribbonDelete === 'none' ? GMAIL_TRASH_NOTE : ribbonDelete === 'trash' ? 'Move to Trash' : 'Delete'}
               >
                 <Trash2 size={14} style={{ color: '#d13438' }} />
-                Delete
+                {ribbonDelete === 'delete' ? 'Delete' : 'Move to Trash'}
               </button>
               <button
                 disabled={actionTargets.length === 0}
@@ -1503,6 +1507,8 @@ export const OutlookClassicShell: React.FC<{
                           checkedThreadIds
                         )
                         const hoverCount = hoverTargetIds.length
+                        const hoverDelete = isHovered ? deleteActionOf(hoverTargetIds, t) : 'delete'
+                        const hoverDeleteLabel = hoverDelete === 'trash' ? 'Move to Trash' : 'Delete'
                         const anyBulkUnread = isBulkHover
                           ? threads.some((x) => checkedThreadIds.includes(x.id) && !x.isRead)
                           : unread
@@ -1652,16 +1658,18 @@ export const OutlookClassicShell: React.FC<{
                                       }}
                                     />
                                   </button>
-                                  <button
-                                    onClick={(e) => {
-                                      e.stopPropagation()
-                                      void trashThreads(hoverTargetIds)
-                                    }}
-                                    className="rounded p-0.5 hover:bg-[var(--bg-hover)]"
-                                    title={isBulkHover ? `Delete ${hoverCount} selected` : 'Delete'}
-                                  >
-                                    <Trash2 size={12} style={{ color: '#d13438' }} />
-                                  </button>
+                                  {hoverDelete !== 'none' && (
+                                    <button
+                                      onClick={(e) => {
+                                        e.stopPropagation()
+                                        void trashThreads(hoverTargetIds)
+                                      }}
+                                      className="rounded p-0.5 hover:bg-[var(--bg-hover)]"
+                                      title={isBulkHover ? `${hoverDeleteLabel}: ${hoverCount} selected` : hoverDeleteLabel}
+                                    >
+                                      <Trash2 size={12} style={{ color: '#d13438' }} />
+                                    </button>
+                                  )}
                                 </div>
                                 <span
                                   className={`text-[11px] ${isHovered ? 'hidden' : 'group-hover:hidden'}`}

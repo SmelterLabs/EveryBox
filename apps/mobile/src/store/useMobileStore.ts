@@ -34,6 +34,7 @@ import {
   accountHasCustomFolders,
   destinationLabel,
   folderLeafName,
+  isGmailAccount,
   type MoveDestination,
   type OpenFolderRef
 } from '../data/folderLogic'
@@ -93,6 +94,7 @@ import {
   updateAccountAppearance as dbUpdateAccountAppearance,
   upsertAccount,
   upsertCalendarFeed,
+  setDesktopProvider,
   type StoredAccount,
   type StoredCalendarFeed,
   type StoredDraft,
@@ -1924,6 +1926,7 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
         syncStatus: 'syncing'
       }
       upsertAccount(stored)
+      setDesktopProvider(accountId, acc.provider)
       synced.push(stored)
     }
 
@@ -2188,6 +2191,8 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
     if (!prev) return
     // Security boundary: permanent deletion is only allowed from Trash
     if (prev.folderRole !== 'trash') return
+    // Not offered for Gmail, which empties its Trash by itself
+    if (isGmailAccount(get().accounts.find((a) => a.id === prev.accountId))) return
 
     set((state) => ({
       threads: state.threads.filter((t) => t.id !== threadId),

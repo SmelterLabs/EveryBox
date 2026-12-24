@@ -2420,6 +2420,10 @@ export class CompanionBridge {
       if (action === 'delete' && thread.folderRole !== 'trash') {
         return { status: 400, body: { ok: false, error: 'Move the conversation to Trash first.' } }
       }
+      // Google does not let EveryBox delete mail for good. An older phone app still asks: the mail stays in Trash
+      if (action === 'delete' && this.db.getAccount(thread.accountId)?.provider === 'gmail') {
+        return { status: 200, body: { ok: true, durable: true } }
+      }
       const tid = thread.id
       let remoteAction: PendingCompanionMutation['action']
       let remoteTargetRole: Folder['role'] | undefined

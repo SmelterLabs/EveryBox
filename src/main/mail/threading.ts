@@ -219,3 +219,22 @@ export function resolveImapThread(
 
   return { threadId: threadIdFor(ownId || msg.fallbackKey), remoteThreadId }
 }
+
+/**
+ * What "delete permanently" may do with each conversation. Google does not let EveryBox delete mail for good, so
+ * Gmail conversations are only moved to Trash, and left alone once they are there. A Gmail draft is discarded, which
+ * puts it in Gmail's Trash.
+ */
+export function planPermanentDelete<T extends { accountId: string; folderRole: string; messages: { isDraft?: boolean }[] }>(
+  threads: T[],
+  isGmail: (accountId: string) => boolean
+): { forGood: T[]; gmailDrafts: T[]; gmailToTrash: T[]; gmailInTrash: T[] } {
+  const plan = { forGood: [] as T[], gmailDrafts: [] as T[], gmailToTrash: [] as T[], gmailInTrash: [] as T[] }
+  for (const t of threads) {
+    if (!isGmail(t.accountId)) plan.forGood.push(t)
+    else if (t.folderRole === 'trash') plan.gmailInTrash.push(t)
+    else if (t.messages.length > 0 && t.messages.every((m) => m.isDraft)) plan.gmailDrafts.push(t)
+    else plan.gmailToTrash.push(t)
+  }
+  return plan
+}

@@ -204,7 +204,9 @@ async function gmailFetch<T>(
       ...(init?.headers || {})
     }
   })
-  if (resp.status === 429 || resp.status === 403) {
+  const body = resp.ok ? '' : await resp.text().catch(() => '')
+  // Google answers 403 both to too many requests and to what the sign-in does not allow
+  if (resp.status === 429 || (resp.status === 403 && /rateLimitExceeded|quotaExceeded|dailyLimitExceeded/i.test(body))) {
     const retrySec = Number.parseInt(resp.headers.get('Retry-After') || '60', 10)
     const err = new Error(`Gmail rate limited (${resp.status})`) as Error & {
       status?: number
@@ -215,7 +217,6 @@ async function gmailFetch<T>(
     throw err
   }
   if (!resp.ok) {
-    const body = await resp.text().catch(() => '')
     const err = new Error(`Gmail API ${resp.status}: ${body.slice(0, 160)}`) as Error & {
       status?: number
     }
@@ -501,18 +502,12 @@ export async function fetchGmailSenderHeaders(accountId: string, remoteIds: stri
 
 export async function applyGmailThreadMutation(
   accountId: string,
-  action: 'archive' | 'unarchive' | 'trash' | 'read' | 'unread' | 'star' | 'unstar' | 'delete',
+  action: 'archive' | 'unarchive' | 'trash' | 'read' | 'unread' | 'star' | 'unstar',
   gmailThreadId: string
 ): Promise<void> {
   if (action === 'trash') {
     await gmailFetch(accountId, `/threads/${encodeURIComponent(gmailThreadId)}/trash`, {
       method: 'POST'
-    })
-    return
-  }
-  if (action === 'delete') {
-    await gmailFetch(accountId, `/threads/${encodeURIComponent(gmailThreadId)}`, {
-      method: 'DELETE'
     })
     return
   }
@@ -534,18 +529,12 @@ export async function applyGmailThreadMutation(
 
 export async function applyGmailMutation(
   accountId: string,
-  action: 'archive' | 'unarchive' | 'trash' | 'read' | 'unread' | 'star' | 'unstar' | 'delete',
+  action: 'archive' | 'unarchive' | 'trash' | 'read' | 'unread' | 'star' | 'unstar',
   remoteId: string
 ): Promise<void> {
   if (action === 'trash') {
     await gmailFetch(accountId, `/messages/${encodeURIComponent(remoteId)}/trash`, {
       method: 'POST'
-    })
-    return
-  }
-  if (action === 'delete') {
-    await gmailFetch(accountId, `/messages/${encodeURIComponent(remoteId)}`, {
-      method: 'DELETE'
     })
     return
   }

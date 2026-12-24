@@ -279,6 +279,21 @@ describe('what a paired phone may reach', () => {
     expect(deleted).toEqual([])
   })
 
+  it('leaves Gmail mail in Trash when an older phone app asks to delete it for good', async () => {
+    const device = await pair()
+    const account = accounts.find((a) => a.id === 'acc-1') as { provider: string }
+    const provider = account.provider
+    threads['t-bin'] = { ...threads['t-inbox'], id: 't-bin', folderRole: 'trash' }
+    account.provider = 'gmail'
+    expect((await call(device, '/mutate', { threadId: 't-bin', action: 'delete' })).status).toBe(200)
+    expect(deleted).toEqual([])
+    account.provider = 'imap'
+    expect((await call(device, '/mutate', { threadId: 't-bin', action: 'delete' })).status).toBe(200)
+    expect(deleted).toEqual(['t-bin'])
+    account.provider = provider
+    delete threads['t-bin']
+  })
+
   it('sends plain text only, escaped, and only from an account it was shown', async () => {
     const device = await pair()
     const message = { accountId: 'acc-1', to: ['a@example.com'], subject: 'Hi', bodyText: 'a < b\nnext' }

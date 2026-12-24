@@ -584,6 +584,7 @@ function addKnownMessages(reqBody: Record<string, unknown>, knownMessageIds?: st
 }
 
 export interface CompanionSyncResult {
+  desktopProvider?: string
   messages: GmailNormalizedMessage[]
   /** The account's folder list, or null when the reply carried none (unchanged mail, or an older desktop) */
   folders: MobileFolder[] | null
@@ -608,6 +609,8 @@ export async function syncCompanionAccount(opts: {
   knownMessageIds?: string[]
   includeCalendar?: boolean
   includeFolders?: boolean
+  /** Also asks what kind of account it is on the desktop */
+  askProvider?: boolean
 }): Promise<CompanionSyncResult> {
   const creds = await loadCredentials(opts.mobileAccountId)
   const reqBody: Record<string, unknown> = {
@@ -646,6 +649,12 @@ export async function syncCompanionAccount(opts: {
     }>
   }
 
+  // Every desktop version answers this; without an answer it is asked again on the next sync
+  const known = opts.askProvider
+    ? await callBridge(opts.baseUrl, creds.key, creds.deviceId, '/accounts', {}).catch(() => undefined)
+    : undefined
+  const desktopAccounts = (Array.isArray(known?.accounts) ? known.accounts : []) as CompanionDesktopAccount[]
+
   const messages = normalizeCompanionThreads(data.threads)
 
   const calendarEvents: StoredCalendarEventRow[] = (data.calendarEvents || []).map((ev) => ({
@@ -672,6 +681,7 @@ export async function syncCompanionAccount(opts: {
       : null
 
   return {
+    desktopProvider: desktopAccounts.find((a) => a.id === opts.desktopAccountId)?.provider,
     messages,
     folders: parseCompanionFolders(opts.mobileAccountId, data.folders),
     calendarEvents,

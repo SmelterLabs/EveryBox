@@ -25,6 +25,8 @@ import { mayHaveBeenSent, sendFailureReason, type SourceDraftRef } from '../data
 import { parseSavedListPaneWidth } from '../data/paneLayout'
 
 export interface StoredAccount extends Account {
+  /** For an account synced through the desktop: what kind it is there, once the desktop has said */
+  desktopProvider?: string
   username?: string
   specialFoldersJson?: string
   imapSyncStateJson?: string
@@ -593,6 +595,7 @@ function runMigrations(db: SQLite.SQLiteDatabase): void {
       addColumnIfMissing(db, 'messages', 'sender_verified', 'INTEGER')
     }
     if (version < 13) {
+      addColumnIfMissing(db, 'accounts', 'desktop_provider', 'TEXT')
       // Earlier versions did not tell a refused message from one whose confirmation was lost
       db.execSync(`
         UPDATE offline_queue SET last_error = 'This message failed in an older version of the app, so it may have been sent.'
@@ -695,8 +698,13 @@ export function listAccounts(): StoredAccount[] {
     calendarEnabled: Boolean(r.calendar_enabled),
     lastSyncAt: r.last_sync_at != null ? Number(r.last_sync_at) : undefined,
     syncStatus: (String(r.sync_status || 'idle') as Account['syncStatus']),
-    lastError: r.last_error ? String(r.last_error) : undefined
+    lastError: r.last_error ? String(r.last_error) : undefined,
+    desktopProvider: r.desktop_provider ? String(r.desktop_provider) : undefined
   }))
+}
+
+export function setDesktopProvider(accountId: string, provider: string): void {
+  getMobileDb().runSync('UPDATE accounts SET desktop_provider = ? WHERE id = ?;', [provider, accountId])
 }
 
 export function upsertAccount(account: StoredAccount): void {

@@ -1,4 +1,5 @@
 import { discardPickedFiles, readFileBase64, readFileChunkBase64 } from '../data/attachmentFiles'
+import { isGmailAccount } from '../data/folderLogic'
 import { draftSendProblem, extractCompanionDraftIds, mayHaveBeenSent, recipientsIn, sendFailureReason, type OutgoingAttachment, type SourceDraftRef } from '../data/composeLogic'
 import {
   classifyCategory,
@@ -43,6 +44,7 @@ import {
   reconcileFolderThreads,
   reconcileInboxThreads,
   replaceFoldersForAccount,
+  setDesktopProvider,
   setSenderVerdicts,
   updateAccountSyncMeta,
   updateImapMessageFlags,
@@ -403,6 +405,12 @@ async function drainOfflineQueue(account: StoredAccount): Promise<{ flushed: num
         markQueueItemComplete(item.id)
         flushed += 1
       } else {
+        // Queued by an older version, which offered it: Google refuses it, and the mail is already in Gmail's Trash
+        if (item.action === 'delete' && isGmailAccount(account)) {
+          markQueueItemComplete(item.id)
+          flushed += 1
+          continue
+        }
         const mutAction = item.action
         const payload = JSON.parse(item.payloadJson) as {
           threadId?: string
@@ -413,8 +421,8 @@ async function drainOfflineQueue(account: StoredAccount): Promise<{ flushed: num
         if (account.provider === 'gmail') {
           const sep = (payload.threadId || item.entityId || '').indexOf('::')
           const gmailThreadId = sep >= 0 ? (payload.threadId || item.entityId).slice(sep + 2) : ''
-          // Gmail deletes a whole thread wherever its messages are, so the trashed ones are named
-          if (gmailThreadId && mutAction !== 'delete') {
+          if (mutAction === 'delete') throw new Error('Gmail mail is not deleted for good from this device.')
+          if (gmailThreadId) {
             await applyGmailThreadMutation(account.id, mutAction, gmailThreadId)
           } else {
             await Promise.all(
@@ -1049,8 +1057,10 @@ async function syncAccountNow(
         calendarFingerprint: forceFull ? null : companionCalendarFingerprints.get(account.id) ?? null,
         knownMessageIds,
         includeCalendar,
-        includeFolders: true
+        includeFolders: true,
+        askProvider: !account.desktopProvider
       })
+      if (res.desktopProvider) setDesktopProvider(account.id, res.desktopProvider)
       if (res.mailSyncToken) {
         companionMailSyncTokens.set(account.id, res.mailSyncToken)
       }

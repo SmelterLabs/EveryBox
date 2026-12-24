@@ -44,6 +44,7 @@ import {
 import { useAppStore } from '../store/useAppStore'
 import { usePaneZoom } from '../hooks/usePaneZoom'
 import { modKeyPrefix } from '../utils/platform'
+import { GMAIL_TRASH_NOTE, canEmptyFolder } from '../utils/gmailDelete'
 import {
   buildFolderTree,
   FOLDER_ICON_OPTIONS,
@@ -508,7 +509,11 @@ export const Sidebar: React.FC<{ width?: number }> = ({ width = 244 }) => {
     const items: ContextMenuItem[] = []
 
     const pushEmptyTrashOrJunk = () => {
-      if ((opts.mailbox === 'trash' || opts.mailbox === 'junk') && !opts.folderName) {
+      if (
+        (opts.mailbox === 'trash' || opts.mailbox === 'junk') &&
+        !opts.folderName &&
+        canEmptyFolder(opts.mailbox, opts.accountIds, accounts)
+      ) {
         const role = opts.mailbox
         items.push(
           { type: 'separator' },
@@ -522,9 +527,12 @@ export const Sidebar: React.FC<{ width?: number }> = ({ width = 244 }) => {
                 role,
                 opts.accountIds && opts.accountIds.length > 0 ? opts.accountIds : undefined
               )
-              if (!res.ok) return
+              if (!res.ok) {
+                if (res.gmailLeft) showToast(GMAIL_TRASH_NOTE)
+                return
+              }
               await refreshAll()
-              showToast(`Emptied ${opts.label}`)
+              showToast(res.gmailLeft ? `Emptied ${opts.label} except in Gmail, which does so by itself after 30 days` : `Emptied ${opts.label}`)
             }
           }
         )

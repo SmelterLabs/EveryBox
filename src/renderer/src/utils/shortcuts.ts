@@ -34,7 +34,7 @@ export const SHORTCUT_DEFINITIONS: ShortcutDefinition[] = [
   },
   {
     id: 'permanentDelete',
-    label: 'Permanently delete email(s)',
+    label: 'Permanently delete email(s) (Gmail: move to Trash)',
     category: 'Mail Actions',
     defaultWin: 'Shift+Delete',
     defaultMac: 'Shift+Backspace'

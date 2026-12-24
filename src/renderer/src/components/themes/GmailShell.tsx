@@ -39,6 +39,7 @@ import {
 } from 'lucide-react'
 import { useAppStore } from '../../store/useAppStore'
 import { dateGroupsKey, groupThreadsByDate } from '../../utils/dateGroups'
+import { deleteActionFor } from '../../utils/gmailDelete'
 import { EmailHtmlBody } from '../EmailHtmlBody'
 import { plainTextToSafeHtml } from '../../utils/sanitizeHtml'
 import { AttachmentBar } from '../AttachmentBar'
@@ -154,6 +155,9 @@ export const GmailShell: React.FC<{
     dismissPreDraft,
     queueSendWithUndo
   } = useAppStore()
+
+  const deleteActionOf = (ids: string[], row?: (typeof threads)[number]) =>
+    deleteActionFor(row && ids.length === 1 ? [row] : threads.filter((x) => ids.includes(x.id)), accounts, activeMailbox)
 
   const { ref: sidebarZoomRef, zoom: sidebarZoom, zoomBadge: sidebarZoomBadge } = usePaneZoom<HTMLElement>('sidebar')
   const { ref: listZoomRef, zoom: listZoom, zoomBadge: listZoomBadge } = usePaneZoom<HTMLElement>('list')
@@ -726,14 +730,16 @@ export const GmailShell: React.FC<{
             >
               <Archive size={17} />
             </button>
-            <button
-              onClick={() => void trashThreads([selectedThread.id])}
-              className="rounded-full p-2 transition hover:bg-[var(--bg-hover)]"
-              style={{ color: g.textSec }}
-              title="Delete"
-            >
-              <Trash2 size={17} />
-            </button>
+            {deleteActionFor([selectedThread], accounts, activeMailbox) !== 'none' && (
+              <button
+                onClick={() => void trashThreads([selectedThread.id])}
+                className="rounded-full p-2 transition hover:bg-[var(--bg-hover)]"
+                style={{ color: g.textSec }}
+                title={deleteActionFor([selectedThread], accounts) === 'trash' ? 'Move to Trash' : 'Delete'}
+              >
+                <Trash2 size={17} />
+              </button>
+            )}
             <button
               onClick={async () => {
                 await toggleReadThread(selectedThread.id, selectedThread.isRead)
@@ -1681,14 +1687,16 @@ export const GmailShell: React.FC<{
                           >
                             <Archive size={17} />
                           </button>
-                          <button
-                            onClick={() => void trashThreads(checkedThreadIds)}
-                            className="rounded-full p-2 transition hover:bg-[var(--bg-hover)]"
-                            style={{ color: g.textSec }}
-                            title="Delete selected"
-                          >
-                            <Trash2 size={17} />
-                          </button>
+                          {deleteActionOf(checkedThreadIds) !== 'none' && (
+                            <button
+                              onClick={() => void trashThreads(checkedThreadIds)}
+                              className="rounded-full p-2 transition hover:bg-[var(--bg-hover)]"
+                              style={{ color: g.textSec }}
+                              title={deleteActionOf(checkedThreadIds) === 'trash' ? 'Move selected to Trash' : 'Delete selected'}
+                            >
+                              <Trash2 size={17} />
+                            </button>
+                          )}
                           <button
                             onClick={() =>
                               void snoozeThreads(checkedThreadIds, Date.now() + 24 * 3600_000, 'Tomorrow')
@@ -1819,6 +1827,8 @@ export const GmailShell: React.FC<{
                           checkedThreadIds
                         )
                         const hoverCount = hoverTargetIds.length
+                        const hoverDelete = isHovered ? deleteActionOf(hoverTargetIds, t) : 'delete'
+                        const hoverDeleteLabel = hoverDelete === 'trash' ? 'Move to Trash' : 'Delete'
                         const anyBulkUnread = isBulkHover
                           ? threads.some((x) => checkedThreadIds.includes(x.id) && !x.isRead)
                           : unread
@@ -1972,17 +1982,19 @@ export const GmailShell: React.FC<{
                                 >
                                   <Archive size={15} />
                                 </button>
-                                <button
-                                  onClick={(e) => {
-                                    e.stopPropagation()
-                                    void trashThreads(hoverTargetIds)
-                                  }}
-                                  className="rounded-full p-1.5 hover:bg-[var(--bg-hover)]"
-                                  style={{ color: g.textSec }}
-                                  title={isBulkHover ? `Delete ${hoverCount} selected` : 'Delete'}
-                                >
-                                  <Trash2 size={15} />
-                                </button>
+                                {hoverDelete !== 'none' && (
+                                  <button
+                                    onClick={(e) => {
+                                      e.stopPropagation()
+                                      void trashThreads(hoverTargetIds)
+                                    }}
+                                    className="rounded-full p-1.5 hover:bg-[var(--bg-hover)]"
+                                    style={{ color: g.textSec }}
+                                    title={isBulkHover ? `${hoverDeleteLabel}: ${hoverCount} selected` : hoverDeleteLabel}
+                                  >
+                                    <Trash2 size={15} />
+                                  </button>
+                                )}
                                 <button
                                   onClick={(e) => {
                                     e.stopPropagation()

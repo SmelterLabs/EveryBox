@@ -213,9 +213,12 @@ const api = {
     ipcRenderer.invoke('mail:move-to-account', threadIds, targetAccountId, folderRole, folderName),
   snoozeThreads: (threadIds: string[], untilMs: number | null): Promise<{ ok: boolean }> =>
     ipcRenderer.invoke('mail:snooze', threadIds, untilMs),
-  deleteThreadsPermanently: (threadIds: string[]): Promise<{ ok: boolean }> =>
+  /** Gmail conversations are not deleted; they are named in the answer, with the Gmail drafts it discarded. */
+  deleteThreadsPermanently: (
+    threadIds: string[]
+  ): Promise<{ ok: boolean; gmailToTrash?: string[]; gmailInTrash?: string[]; gmailDrafts?: string[] }> =>
     ipcRenderer.invoke('mail:delete-permanently', threadIds),
-  emptyFolder: (role: 'trash' | 'junk', accountIds?: string[]): Promise<{ ok: boolean }> =>
+  emptyFolder: (role: 'trash' | 'junk', accountIds?: string[]): Promise<{ ok: boolean; gmailLeft?: boolean }> =>
     ipcRenderer.invoke('mail:empty-folder', role, accountIds),
   sendEmail: (payload: SendEmailPayload): Promise<{ ok: boolean; scheduledId?: string; error?: string }> =>
     ipcRenderer.invoke('mail:send', payload),

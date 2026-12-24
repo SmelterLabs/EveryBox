@@ -14,6 +14,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Update downloads are tidied up:** Installers left over from earlier updates are removed from the temporary folder when EveryBox starts.
 
 ### Fixed
+- **Deleting Gmail mail says what it does:** Google does not let EveryBox delete mail for good, so for Gmail accounts deleting is called **Move to Trash**, and mail already in Trash has no permanent delete; Gmail deletes it by itself after 30 days. This holds on the computer, on the phone and for Gmail accounts reached through a paired computer. Other accounts are unchanged.
 - **iCloud accounts added from the welcome screen can send:** Mail servers that use port 587, such as iCloud's, are now set up the same way there as in Settings. Accounts already added this way start sending after the update, without being added again.
 - **Dismissing a search filter keeps your text:** Removing a filter chip keeps its words in the search as quoted text, with characters such as `$` unchanged.
 - **Saved drafts keep their files when sent from Android:** On a Google account signed in on the device, a saved draft goes out with its attachments, pictures and original formatting. Where an account cannot send them from the device, EveryBox says so and keeps the draft instead of sending it without them.

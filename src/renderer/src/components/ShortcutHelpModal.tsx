@@ -39,7 +39,7 @@ export function buildShortcutHelpGroups(
       items: [
         { keys: key('archive'), desc: 'Archive conversation' },
         { keys: key('delete'), desc: 'Move to Trash' },
-        { keys: key('permanentDelete'), desc: 'Permanently delete' },
+        { keys: key('permanentDelete'), desc: 'Permanently delete (Gmail: move to Trash)' },
         { keys: key('star'), desc: 'Star / unstar' },
         { keys: key('snooze'), desc: 'Snooze until tomorrow' },
         { keys: key('toggleRead'), desc: 'Mark read / unread' },

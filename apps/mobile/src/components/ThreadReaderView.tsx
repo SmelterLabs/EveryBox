@@ -49,7 +49,7 @@ import type { MobileThreadItem, VoiceToneKey } from '../data/demoData'
 import { answerRecipients, draftSendProblem, findDraftMessage, hasRichHtmlDraft, isPlainAddress, messageToAnswer, recipientsIn, sendingDomain } from '../data/composeLogic'
 import { offerCompose } from '../data/composeHandoff'
 import { unsubscribeLink } from '../data/workflowLogic'
-import { messageFolderPill } from '../data/folderLogic'
+import { isGmailAccount, messageFolderPill } from '../data/folderLogic'
 import { AccountBadge } from './AccountBadge'
 import { FoundEventCard, InviteCard } from './InviteCard'
 import { MessageFolderPill } from './MessageFolderPill'
@@ -131,6 +131,7 @@ export function ThreadReaderView({
   // Bumped when an invite is answered or a found meeting is added, so the stored messages are read again
   const inviteRevision = useMobileStore((s) => s.inviteRevision)
   // Gmail calls its junk folder Spam; other services, and accounts synced through the desktop, say Junk
+  const inGmail = useMobileStore((s) => isGmailAccount(s.accounts.find((a) => a.id === thread?.accountId)))
   const accountProvider = useMobileStore((s) => s.accounts.find((a) => a.id === thread?.accountId)?.provider)
 
   const theme = getThemeTokens(themeId)
@@ -603,7 +604,7 @@ export function ThreadReaderView({
             </Pressable>
           )}
 
-          {thread.folderRole === 'trash' ? (
+          {thread.folderRole === 'trash' && inGmail ? null : thread.folderRole === 'trash' ? (
             <Pressable
               onPress={handleDeletePermanently}
               accessibilityLabel="Delete permanently"

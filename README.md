@@ -210,7 +210,7 @@ Or double-click `launch-everybox.bat` after building to launch the production El
 | `J` / `K` | Navigate threads up / down |
 | `Ctrl+Click` / `Shift+Click` | Multi-select or range-select threads (plus `Shift+Arrow`) |
 | `Alt+Ctrl+S` | Insert Snippet while composing |
-| `Shift+Delete` | Permanently delete selected thread(s) |
+| `Shift+Delete` | Permanently delete selected thread(s); in Gmail accounts, move them to Trash |
 
 *(Every shortcut is customizable in **Settings › Shortcuts** to match your Gmail or Outlook muscle memory.)*
 

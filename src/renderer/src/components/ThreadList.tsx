@@ -38,6 +38,7 @@ import { useAppStore } from '../store/useAppStore'
 import { usePaneZoom } from '../hooks/usePaneZoom'
 import { useInstantRowHover } from '../hooks/useInstantRowHover'
 import { dateGroupsKey, getDateGroupLabel } from '../utils/dateGroups'
+import { GMAIL_TRASH_NOTE, canEmptyFolder, deleteActionFor } from '../utils/gmailDelete'
 import { isMac } from '../utils/platform'
 import { folderDisplayName } from '../utils/messageFolder'
 import { buildReplyComposerState } from '../utils/replyHelper'
@@ -275,6 +276,8 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null)
   // Rows keep their account colour when only one account is selected, so an account looks the same in every view
   const showAccountTint = accounts.length > 1
+  const deleteActionOf = (ids: string[], row?: ThreadSummary) =>
+    deleteActionFor(row && ids.length === 1 ? [row] : threads.filter((x) => ids.includes(x.id)), accounts, activeMailbox)
 
   const [sortField, setSortField] = useState<SortField>(() => {
     const saved = localStorage.getItem('everybox:sortField') as SortField | null
@@ -807,13 +810,24 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
         shortcut: 'E',
         onClick: () => void archiveThreads(targetIds)
       },
-      {
-        label: isBulk ? `Delete ${n} emails` : 'Delete',
-        icon: <Trash2 size={13} />,
-        shortcut: 'Del',
-        danger: true,
-        onClick: () => void trashThreads(targetIds)
-      }
+      ...(deleteActionOf(targetIds, t) === 'none'
+        ? []
+        : [
+            {
+              label:
+                deleteActionOf(targetIds, t) === 'trash'
+                  ? isBulk
+                    ? `Move ${n} emails to Trash`
+                    : 'Move to Trash'
+                  : isBulk
+                    ? `Delete ${n} emails`
+                    : 'Delete',
+              icon: <Trash2 size={13} />,
+              shortcut: 'Del',
+              danger: true,
+              onClick: () => void trashThreads(targetIds)
+            }
+          ])
     )
 
     if (!isBulk) {
@@ -1122,7 +1136,7 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
                 <SlidersHorizontal size={13} />
               </button>
             )}
-            {(activeMailbox === 'trash' || activeMailbox === 'junk') && threads.length > 0 && (
+            {(activeMailbox === 'trash' || activeMailbox === 'junk') && threads.length > 0 && canEmptyFolder(activeMailbox, activeAccountIds, accounts) && (
               <button
                 type="button"
                 // The main process asks before anything is deleted
@@ -1131,9 +1145,12 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
                     activeMailbox,
                     activeAccountIds.length ? activeAccountIds : undefined
                   )
-                  if (!res.ok) return
+                  if (!res.ok) {
+                    if (res.gmailLeft) showToast(GMAIL_TRASH_NOTE)
+                    return
+                  }
                   await refreshAll()
-                  showToast(`Emptied ${mailboxTitle}`)
+                  showToast(res.gmailLeft ? `Emptied ${mailboxTitle} except in Gmail, which does so by itself after 30 days` : `Emptied ${mailboxTitle}`)
                 }}
                 className="shrink-0 rounded-lg px-2.5 py-1 text-[11px] font-medium transition hover:opacity-85"
                 style={{
@@ -1431,14 +1448,16 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
               >
                 <Archive size={14} />
               </button>
-              <button
-                type="button"
-                onClick={() => void trashThreads(checkedThreadIds)}
-                className="rounded p-1 transition hover:bg-[var(--bg-hover)] hover:text-[var(--danger)]"
-                title="Delete selected (Del)"
-              >
-                <Trash2 size={14} />
-              </button>
+              {deleteActionOf(checkedThreadIds) !== 'none' && (
+                <button
+                  type="button"
+                  onClick={() => void trashThreads(checkedThreadIds)}
+                  className="rounded p-1 transition hover:bg-[var(--bg-hover)] hover:text-[var(--danger)]"
+                  title={deleteActionOf(checkedThreadIds) === 'trash' ? 'Move selected to Trash (Del)' : 'Delete selected (Del)'}
+                >
+                  <Trash2 size={14} />
+                </button>
+              )}
               <button
                 type="button"
                 onClick={clearCheckedThreads}
@@ -1612,6 +1631,8 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
                   checkedThreadIds
                 )
                 const hoverCount = hoverTargetIds.length
+                const hoverDelete = isHovered ? deleteActionOf(hoverTargetIds, t) : 'delete'
+                const hoverDeleteLabel = hoverDelete === 'trash' ? 'Move to Trash' : 'Delete'
                 const aiMeta = threadAiMeta[t.id]
                 const hasPreDraft = preDraftThreadIds.has(t.id)
                 const showUrgency = Boolean(aiMeta && aiMeta.urgency >= 2)
@@ -2172,20 +2193,22 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
                               <Sparkles size={15} />
                             </button>
                           )}
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation()
-                              void trashThreads(hoverTargetIds)
-                            }}
-                            className="rounded-lg p-1.5 text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--danger)]"
-                            title={isBulkHover ? `Delete ${hoverCount} selected (Del)` : 'Delete'}
-                            aria-label={
-                              isBulkHover ? `Delete ${hoverCount} selected conversations` : 'Delete conversation'
-                            }
-                          >
-                            <Trash2 size={15} />
-                          </button>
+                          {hoverDelete !== 'none' && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation()
+                                void trashThreads(hoverTargetIds)
+                              }}
+                              className="rounded-lg p-1.5 text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--danger)]"
+                              title={isBulkHover ? `${hoverDeleteLabel}: ${hoverCount} selected (Del)` : hoverDeleteLabel}
+                              aria-label={
+                                isBulkHover ? `${hoverDeleteLabel}: ${hoverCount} selected conversations` : `${hoverDeleteLabel}: conversation`
+                              }
+                            >
+                              <Trash2 size={15} />
+                            </button>
+                          )}
                         </div>
                       </div>
                     </div>

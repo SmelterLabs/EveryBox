@@ -170,6 +170,11 @@ export function accountHasCustomFolders(account: Pick<Account, 'provider' | 'isD
   return account.provider === 'companion' || Boolean(account.isDemo)
 }
 
+/** Whether the mail is in Gmail, read from this device or through the paired desktop. Gmail lets no app delete mail for good here. */
+export function isGmailAccount(account: { provider: string; desktopProvider?: string } | undefined): boolean {
+  return (account?.desktopProvider ?? account?.provider) === 'gmail'
+}
+
 /** The system folders a conversation of this account can be moved to from this device. */
 export function systemMoveRoles(
   account: Pick<Account, 'provider' | 'isDemo'>
