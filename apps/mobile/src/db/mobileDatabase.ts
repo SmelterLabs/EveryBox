@@ -2441,6 +2441,38 @@ function parseLabelsJson(raw: unknown): string[] {
   }
 }
 
+const TYPE_BY_EXTENSION = new Map(
+  Object.entries({
+    pdf: 'application/pdf',
+    doc: 'application/msword',
+    docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    xls: 'application/vnd.ms-excel',
+    xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    ppt: 'application/vnd.ms-powerpoint',
+    pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+    txt: 'text/plain',
+    csv: 'text/csv',
+    ics: 'text/calendar',
+    jpg: 'image/jpeg',
+    jpeg: 'image/jpeg',
+    png: 'image/png',
+    gif: 'image/gif',
+    webp: 'image/webp',
+    heic: 'image/heic',
+    mp3: 'audio/mpeg',
+    m4a: 'audio/mp4',
+    mp4: 'video/mp4',
+    mov: 'video/quicktime',
+    zip: 'application/zip'
+  })
+)
+
+/** A file's type as its mail says, or by its name when the mail says nothing useful; Android picks the app by it. */
+function attachmentType(filename: string, stated: string | undefined): string | undefined {
+  if (stated && stated !== 'application/octet-stream') return stated
+  return TYPE_BY_EXTENSION.get(filename.split('.').pop()!.trim().toLowerCase()) ?? stated
+}
+
 export function loadThreadMessages(threadId: string): MobileThreadItem['messages'] {
   const db = getMobileDb()
   const msgRows = db.getAllSync<Record<string, unknown>>(
@@ -2456,6 +2488,7 @@ export function loadThreadMessages(threadId: string): MobileThreadItem['messages
         size?: number
         sizeLabel?: string
         mimeType?: string
+        contentType?: string
       }>
       if (Array.isArray(parsedAtts)) {
         for (const a of parsedAtts) {
@@ -2465,7 +2498,7 @@ export function loadThreadMessages(threadId: string): MobileThreadItem['messages
             filename: String(a.filename),
             sizeLabel: a.sizeLabel ? String(a.sizeLabel) : formatSizeLabel(Number(a.size || 0)),
             size: Number(a.size || 0),
-            mimeType: a.mimeType ? String(a.mimeType) : undefined
+            mimeType: attachmentType(String(a.filename), a.mimeType || a.contentType)
           })
         }
       }

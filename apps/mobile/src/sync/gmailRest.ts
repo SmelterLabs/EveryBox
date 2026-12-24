@@ -171,13 +171,14 @@ function listParts(root: GmailPart | undefined): GmailPart[] {
 
 function extractGmailParts(
   root: GmailPart | undefined,
-  out: { text: string; html: string; attachments: Array<{ filename: string; contentType: string; size: number }> }
+  out: { text: string; html: string; attachments: GmailNormalizedMessage['attachments'] }
 ): void {
   for (const part of listParts(root)) {
     if (part.filename && part.filename.trim().length > 0) {
       out.attachments.push({
         filename: part.filename,
         contentType: part.mimeType || 'application/octet-stream',
+        mimeType: part.mimeType,
         size: part.body?.size ?? 0
       })
     }
@@ -405,7 +406,7 @@ export async function syncGmailAccount(opts: {
           const extracted = {
             text: '',
             html: '',
-            attachments: [] as Array<{ filename: string; contentType: string; size: number }>
+            attachments: [] as GmailNormalizedMessage['attachments']
           }
           try {
             extractGmailParts(msg.payload, extracted)
