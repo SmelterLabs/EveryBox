@@ -490,6 +490,7 @@ export async function syncMicrosoftAccount(
   }
 
   let synced = 0
+  let heldBack = false
   if (changed.size > 0 || unclear.size > 0) {
     const local = new Map(stored().map((m) => [m.remoteId, m]))
     const removed: string[] = []
@@ -509,6 +510,8 @@ export async function syncMicrosoftAccount(
       folders = new Map(db.listFolders([account.id]).map((f) => [f.remoteId, f]))
     }
 
+    const differs = (at: StoredMail, next: object): boolean => Object.entries(next).some(([k, v]) => at[k as keyof StoredMail] !== v)
+    const updated = new Map<string, object>()
     const download: GraphMessage[] = []
     for (const m of changed.values()) {
       const at = folders.get(m.parentFolderId || '')
@@ -526,12 +529,15 @@ export async function syncMicrosoftAccount(
           folderRole: at.role,
           folderName: at.name
         }
-        if (Object.entries(next).some(([k, v]) => here[k as keyof typeof next] !== v)) {
+        if (differs(here, next)) {
           db.updateLocalMessageLabelsByRemoteId(account.id, m.id, { ...next, labels: [at.name] })
+          updated.set(m.id, next)
           synced += 1
         }
       }
     }
+    // What was just changed here wins for a moment, and the feed tells of a change only once: then it is read again
+    heldBack = updated.size > 0 && db.listStoredMail(account.id).some((m) => updated.has(m.remoteId) && differs(m, updated.get(m.remoteId)!))
     for (let i = 0; i < removed.length; i += 400) db.removeLocalMessagesByRemoteIds(account.id, removed.slice(i, i + 400))
     synced += removed.length
 
@@ -551,7 +557,7 @@ export async function syncMicrosoftAccount(
       await new Promise<void>((resolve) => setImmediate(resolve))
     }
   }
-  for (const feed of feeds) feed.save()
+  if (!heldBack) for (const feed of feeds) feed.save()
   return { synced }
 }
 
@@ -595,11 +601,10 @@ export async function mutateMicrosoftMessages(
   )
 }
 
-// Outside Deleted Items a delete only moves a message there
+// A deleted message goes to a folder nobody sees, where Microsoft refuses to delete it again
 async function deleteForGood(graph: GraphClient, id: string): Promise<void> {
-  await graph.json(messagePath(id), { method: 'DELETE' })
   await graph.json(messagePath(id), { method: 'DELETE' }).catch((err) => {
-    if (!isGraphNotFound(err)) throw err
+    if (!isGraphNotFound(err) && !(err instanceof GraphError && err.code === 'ErrorCannotDeleteObject')) throw err
   })
 }
 
@@ -694,9 +699,7 @@ export async function saveMicrosoftDraft(
 
 /** Removes a draft without leaving it in Deleted Items. */
 export async function deleteMicrosoftDraft(graph: GraphClient, draftId: string): Promise<void> {
-  await deleteForGood(graph, draftId).catch((err) => {
-    if (!isGraphNotFound(err)) throw err
-  })
+  await deleteForGood(graph, draftId)
 }
 
 /**

@@ -212,10 +212,9 @@ function answer(method: string, url: URL, body: any): Response {
       return new Response(null, { status: 204 })
     }
     if (method === 'DELETE') {
-      if (mail.parentFolderId === 'deleteditems') {
-        mails.delete(mail.id)
-        touch(mail.id, 'deleteditems', true)
-      } else move(mail.id, 'deleteditems')
+      // Microsoft keeps a deleted message for a while in a folder nobody sees, and refuses to delete it again
+      if (mail.parentFolderId === 'deletions') return json({ error: { code: 'ErrorCannotDeleteObject', message: 'Object cannot be deleted.' } }, 403)
+      move(mail.id, 'deletions')
       return new Response(null, { status: 204 })
     }
     if (method === 'PATCH') {
@@ -303,6 +302,7 @@ beforeEach(async () => {
 
 afterEach(() => {
   vi.unstubAllGlobals()
+  vi.restoreAllMocks()
   ;(db as unknown as { db: { close(): void } }).db.close()
   rmSync(dir, { recursive: true, force: true })
 })
@@ -339,6 +339,20 @@ describe('reading a Microsoft mailbox', () => {
     expect(stored('b')).toMatchObject({ folderRole: 'custom', folderName: 'Clients' })
     expect(stored('c')).toMatchObject({ isRead: true, isStarred: true })
     expect(inbox()).toEqual([threadOf('c')])
+  })
+
+  it('shows a change made elsewhere once its own newer one no longer holds it back', async () => {
+    addMail('a', 'inbox')
+    await sync.syncAccount(account.id)
+    db.setThreadRead([threadOf('a')], true)
+    await sync.syncThreadMutationToRemote([threadOf('a')], 'read')
+    mails.get('a')!.isRead = false
+    touch('a', 'inbox')
+    await sync.syncAccount(account.id)
+    expect(stored('a')).toMatchObject({ isRead: true })
+    vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 5 * 60_000)
+    await sync.syncAccount(account.id)
+    expect(stored('a')).toMatchObject({ isRead: false })
   })
 
   it('drops mail that was deleted elsewhere, also when the feed never said so', async () => {
@@ -442,7 +456,8 @@ describe('changing Microsoft mail', () => {
     await sync.syncAccount(account.id)
     const snapshots = db.deleteMessagesInFolder([`${account.id}|junk-spam`], 'junk')
     await sync.syncThreadMutationToRemote([`${account.id}|junk-spam`], 'delete', undefined, snapshots)
-    expect(mails.has('spam')).toBe(false)
+    expect(mails.get('spam')!.parentFolderId).toBe('deletions')
+    expect(db.listRemoteMutations({ accountIds: [account.id] })).toEqual([])
   })
 
   it('reports a move into a folder that is gone, and not one of a message that is gone', async () => {
@@ -515,7 +530,7 @@ describe('sending from a Microsoft account', () => {
     addMail('mine', 'drafts', { isDraft: true, from: account.email })
     await sync.syncAccount(account.id)
     await sync.sendEmail({ ...payload, draftRemoteId: 'mine', draftThreadId: threadOf('mine') })
-    expect(mails.has('mine')).toBe(false)
+    expect(mails.get('mine')!.parentFolderId).toBe('deletions')
     await vi.waitFor(() => expect(db.listStoredMail(account.id).map((m) => m.folderRole)).toEqual(['sent']))
   })
 
@@ -524,7 +539,7 @@ describe('sending from a Microsoft account', () => {
     const res = await sync.sendEmail(payload)
     expect(res.ok).toBe(false)
     expect(res.maybeSent).toBeUndefined()
-    expect(mails.size).toBe(0)
+    expect([...mails.values()].map((m) => m.parentFolderId)).toEqual(['deletions'])
   })
 
   it('does not call a message unsent when the connection broke after it was handed over', async () => {
