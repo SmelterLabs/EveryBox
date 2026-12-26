@@ -295,7 +295,9 @@ describe.runIf(process.platform === 'win32')('mutateOutlookComMessages — all a
       `$script:fakeNs = New-Object psobject -Property @{ Accounts = @(New-Object psobject -Property @{ SmtpAddress = 'user@example.com'; DeliveryStore = $script:store }); Stores = @($script:store) }`,
       `$script:locked = New-Object psobject -Property @{ Parent = (New-Object psobject -Property @{ EntryID = 'folder-inbox' }) }`,
       `$script:locked | Add-Member -MemberType ScriptMethod -Name Delete -Value { throw 'The item is locked.' }`,
-      `$script:fakeNs | Add-Member -MemberType ScriptMethod -Name GetItemFromID -Value { param($eid, $sid) if ($eid -eq 'gone') { throw 'The operation failed. An object cannot be found.' }; if ($eid -eq 'locked') { $script:locked } else { $script:item } }`,
+      `$script:filed = New-Object psobject -Property @{ Parent = (New-Object psobject -Property @{ EntryID = 'folder-projects' }) }`,
+      `$script:filed | Add-Member -MemberType ScriptMethod -Name Move -Value { throw 'Cannot move the items.' }`,
+      `$script:fakeNs | Add-Member -MemberType ScriptMethod -Name GetItemFromID -Value { param($eid, $sid) if ($eid -eq 'gone') { throw 'The operation failed. An object cannot be found.' }; if ($eid -eq 'locked') { $script:locked } elseif ($eid -eq 'filed') { $script:filed } else { $script:item } }`,
       `$script:fakeNs | Add-Member -MemberType ScriptMethod -Name CompareEntryIDs -Value { param($a, $b) return ([string]$a -eq [string]$b) }`,
       `$outlook = New-Object psobject`,
       `$outlook | Add-Member -MemberType ScriptMethod -Name GetNamespace -Value { param($n) $script:fakeNs }`
@@ -344,6 +346,12 @@ describe.runIf(process.platform === 'win32')('mutateOutlookComMessages — all a
   it('finds a folder inside another by its own name', async () => {
     expect(await runAction({ entryIds: ['entry-1'], action: 'move', targetFolderName: 'Invoices' })).toEqual(['move:Invoices'])
     expect(await runAction({ entryIds: ['entry-1'], action: 'move', targetFolderName: 'Projects/Invoices' })).toEqual(['move:Invoices'])
+  }, 60_000)
+
+  it('leaves a message that is already in the folder it is moved to, which Outlook refuses to move', async () => {
+    const filed = await runAction({ entryIds: ['entry-1', 'filed'], action: 'move', targetFolderName: 'Projects' })
+    expect(filed).toEqual(['move:Projects'])
+    expect(await runAction({ entryIds: ['entry-1'], action: 'archive' }, 'folder-archive')).toEqual([])
   }, 60_000)
 
   it('says so when the folder is not there or Outlook refuses, and passes over a message that is gone', async () => {
