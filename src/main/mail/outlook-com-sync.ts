@@ -1922,7 +1922,8 @@ try {
         # Only an item that is still in this store's Drafts folder is removed
         if ($ns.CompareEntryIDs([string]$item.Parent.EntryID, [string]$store.GetDefaultFolder(16).EntryID)) { $item.Delete() }
       } elseif ($action -eq 'archive' -or $action -eq 'move') {
-        $null = $item.Move($dest)
+        # Outlook refuses to move a message to the folder it is in, as the filed part of a conversation is
+        if (-not $ns.CompareEntryIDs([string]$item.Parent.EntryID, [string]$dest.EntryID)) { $null = $item.Move($dest) }
       }
     } catch {
       $failed = $_.Exception.Message
