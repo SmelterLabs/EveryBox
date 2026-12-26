@@ -31,6 +31,13 @@ function bytesToMb(bytes: number): number {
   return Math.round((bytes / (1024 * 1024)) * 10) / 10
 }
 
+let running: StallDiagnosticsLogger | null = null
+
+/** Names work for the running stall logger, if there is one. Of an async `fn` only the part before its first wait. */
+export function trackOperation<T>(tag: string, fn: () => T): T {
+  return running ? running.trackOperation(tag, fn) : fn()
+}
+
 /**
  * Lightweight main-thread event-loop stall detector and BrowserWindow unresponsive/responsive
  * logger. Writes compact timestamped lines to a size-capped, single-backup rotated log file under
@@ -100,6 +107,7 @@ export class StallDiagnosticsLogger {
 
   start(): void {
     if (this.timer) return
+    running = this
     this.paused = false
     this.lastTickMs = this.now()
     this.timer = setInterval(() => {
@@ -122,6 +130,7 @@ export class StallDiagnosticsLogger {
       clearInterval(this.timer)
       this.timer = null
     }
+    if (running === this) running = null
     this.paused = false
   }
 

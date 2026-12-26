@@ -28,6 +28,7 @@ import {
   stripTrackingPixels
 } from './classifier'
 import { MaybeSentError, prepareOutgoingBodies } from './rfc822-builder'
+import { trackOperation } from '../diagnostics/stall-logger'
 import { judgeSender, learnAuthServerOverTime } from '../../../packages/shared/src/sender-verification'
 
 // Classic Outlook exposes a single-threaded STA COM server; serialize all PowerShell COM
@@ -591,8 +592,10 @@ export async function syncOutlookComAccount(
 ): Promise<{ synced: number; /** Time ran out before everything was read; the next sync reads on */ cutShort?: boolean }> {
   if (process.platform !== 'win32') return { synced: 0 }
 
-  const knownRemoteIds = db.getKnownRemoteIds(account.id)
-  const missingAttRemoteIds = db.getRemoteIdsMissingAttachments(account.id)
+  const [knownRemoteIds, missingAttRemoteIds] = trackOperation('sync:outlook-stored-ids', () => [
+    db.getKnownRemoteIds(account.id),
+    db.getRemoteIdsMissingAttachments(account.id)
+  ])
   for (const rid of missingAttRemoteIds) {
     knownRemoteIds.delete(rid)
   }
@@ -615,8 +618,7 @@ export async function syncOutlookComAccount(
   const unjudged = new Map(
     singleFolder
       ? []
-      : db
-          .listMailWithoutSenderVerdict(account.id, 5000)
+      : trackOperation('sync:outlook-unjudged', () => db.listMailWithoutSenderVerdict(account.id, 5000))
           .filter((m) => !senderChecksRead.has(readKey(m.remoteId, knownAuthServer)))
           .map((m) => [m.remoteId, m])
   )

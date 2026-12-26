@@ -58,7 +58,7 @@ import { ANTHROPIC_DEFAULT_MODEL, currentAnthropicModel } from '../../../package
 import { cleanEmailAddress } from '../../../packages/shared/src/classifier'
 import { isRemovedFromMeeting, selfAnswerOnEvent } from '../../../packages/shared/src/invite-actions'
 import { mayActForSender } from '../../../packages/shared/src/sender-verification'
-import { CREATE_MESSAGES_TABLE_SQL, relayoutMessagesTable } from './messages-layout'
+import { CREATE_MESSAGES_TABLE_SQL, createSyncIndexes, relayoutMessagesTable, UNJUDGED_SENDER_SQL } from './messages-layout'
 import { threadUnsubscribeMessage, unsubscribeMessageOf } from './unsubscribe'
 import { inviteDiffersFromEvent, isFromOrganizer } from '../calendar/invite-match'
 import { isHiddenFromAgents, parseLabels } from './agent-visibility'
@@ -1176,6 +1176,12 @@ export class GlassmailDB {
       this.db.exec(`CREATE INDEX IF NOT EXISTS idx_attachments_message_id ON attachments(message_id)`)
     } catch {
       // Indexes already exist
+    }
+    try {
+      // The app builds these off the main thread before it opens the database; this covers every other way in
+      createSyncIndexes(this.db)
+    } catch (err) {
+      console.warn('[EveryBox db] sync indexes could not be built:', err instanceof Error ? err.message : err)
     }
 
     // One-time backfill of messages_fts_rowids so FTS5 deletes/updates use O(1) rowid lookups instead of full-table scans
@@ -4109,7 +4115,7 @@ export class GlassmailDB {
     const rows = this.db
       .prepare(
         `SELECT id, remote_id, from_json FROM messages
-         WHERE account_id = ? AND is_sent = 0 AND is_draft = 0 AND (sender_verified IS NULL OR sender_verified NOT IN (2, 3))
+         WHERE account_id = ? AND ${UNJUDGED_SENDER_SQL}
          ${folder ? `AND folder_role = ? ${folder.role === 'custom' ? 'AND folder_name = ?' : ''}` : ''}
          ORDER BY date DESC LIMIT ?`
       )

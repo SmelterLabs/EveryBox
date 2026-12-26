@@ -48,6 +48,7 @@ import {
   stripTrackingPixels
 } from './classifier'
 import { resolveImapThread } from './threading'
+import { trackOperation } from '../diagnostics/stall-logger'
 import { judgeSender, learnAuthServerOverTime } from '../../../packages/shared/src/sender-verification'
 
 export interface ImapFolderSyncState {
@@ -559,7 +560,7 @@ async function judgeStoredMail(
   const key = JSON.stringify([account.id, folder.path, uidValidity, authServer])
   const seen = folders.get(key) ?? new Set<string>()
   if (seen === 'done') return
-  const open = db.listMailWithoutSenderVerdict(account.id, 500 + seen.size, folder).filter((m) => !seen.has(m.id))
+  const open = trackOperation('sync:imap-unjudged', () => db.listMailWithoutSenderVerdict(account.id, 500 + seen.size, folder)).filter((m) => !seen.has(m.id))
   folders.set(key, open.length === 0 ? 'done' : seen)
   const stored = new Map(
     open
@@ -717,7 +718,7 @@ export async function syncImapAccountWithClient(
   }
 
   // Cache existing local message IDs so polling only fetches raw MIME for new messages
-  const cachedMessageIds = db.getCachedMessageIds(account.id)
+  const cachedMessageIds = trackOperation('sync:imap-stored-ids', () => db.getCachedMessageIds(account.id))
 
   // Without an answer mail is stored as not checked, and judged once there is one
   let authServer = await imapAuthServer(account, client, db)

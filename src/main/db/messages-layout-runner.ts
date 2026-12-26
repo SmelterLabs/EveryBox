@@ -1,10 +1,10 @@
 import { Worker } from 'node:worker_threads'
 
 /**
- * Rewrites the messages table of the database file in a worker thread and resolves when it is
- * over, whatever the outcome: a failure leaves the table as it was, and the app still opens.
+ * Updates the messages table of the database file and its indexes in a worker thread and resolves when
+ * it is over, whatever the outcome: a failure leaves the table as it was, and the app still opens.
  */
-export function runMessagesRelayoutInWorker(
+export function runMessagesUpdateInWorker(
   workerPath: string,
   dbPath: string,
   onPercent: (percent: number) => void
@@ -14,7 +14,7 @@ export function runMessagesRelayoutInWorker(
     const finish = (problem?: string): void => {
       if (settled) return
       settled = true
-      if (problem) console.warn('[EveryBox db] messages table rewrite failed:', problem)
+      if (problem) console.warn('[EveryBox db] messages table update failed:', problem)
       resolve()
     }
     try {

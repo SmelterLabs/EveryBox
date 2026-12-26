@@ -62,6 +62,38 @@ function createTableSql(table: string, columns: [string, string][], ifNotExists:
 /** The statement that creates `messages` in a new database. */
 export const CREATE_MESSAGES_TABLE_SQL = createTableSql('messages', [...SMALL_COLUMNS, ...LARGE_COLUMNS], true)
 
+/** Received mail that no stored verdict covers. Shared, because SQLite uses a partial index only for its own words. */
+export const UNJUDGED_SENDER_SQL = 'is_sent = 0 AND is_draft = 0 AND (sender_verified IS NULL OR sender_verified NOT IN (2, 3))'
+
+/**
+ * Indexes for reads that every background sync or autopilot pass makes. Without them each of those reads fetches
+ * every row of an account (or all sent mail) from all over the file, on the main thread.
+ */
+const SYNC_INDEXES: [name: string, definition: string][] = [
+  ['idx_messages_unjudged_sender', `messages(account_id, date DESC) WHERE ${UNJUDGED_SENDER_SQL}`],
+  ['idx_messages_with_files', 'messages(account_id, id, remote_id) WHERE has_attachments = 1'],
+  // folder_role leads although it is always 'sent': without it SQLite prefers idx_messages_sent_folder and sorts
+  ['idx_messages_sent_date', "messages(folder_role, date DESC) WHERE is_sent = 1 AND folder_role = 'sent'"]
+]
+
+function missingSyncIndexes(db: DatabaseSync): [name: string, definition: string][] {
+  if (messagesColumns(db).length === 0) return []
+  const present = new Set(
+    (db.prepare("SELECT name FROM sqlite_master WHERE type = 'index'").all() as { name: string }[]).map((r) => r.name)
+  )
+  return SYNC_INDEXES.filter(([name]) => !present.has(name))
+}
+
+/** Builds the sync indexes that are not there yet, each on its own, so an interrupted build goes on where it stopped. */
+export function createSyncIndexes(db: DatabaseSync, onProgress?: (fraction: number) => void): boolean {
+  const missing = missingSyncIndexes(db)
+  missing.forEach(([name, definition], i) => {
+    db.exec(`CREATE INDEX IF NOT EXISTS ${name} ON ${definition}`)
+    onProgress?.((i + 1) / missing.length)
+  })
+  return missing.length > 0
+}
+
 interface ColumnInfo {
   name: string
   type: string
@@ -163,12 +195,12 @@ export function relayoutMessagesTable(db: DatabaseSync, onProgress?: (fraction: 
   return true
 }
 
-/** Whether the database file at `dbPath` needs `relayoutMessagesFile`. A file that cannot be read needs nothing. */
-export function messagesFileNeedsRelayout(dbPath: string): boolean {
+/** Whether the database file at `dbPath` needs `updateMessagesFile`. A file that cannot be read needs nothing. */
+export function messagesFileNeedsUpdate(dbPath: string): boolean {
   let db: DatabaseSync | undefined
   try {
     db = new DatabaseSync(dbPath, { readOnly: true })
-    return !messagesLayoutIsCurrent(db)
+    return !messagesLayoutIsCurrent(db) || missingSyncIndexes(db).length > 0
   } catch {
     return false
   } finally {
@@ -176,8 +208,11 @@ export function messagesFileNeedsRelayout(dbPath: string): boolean {
   }
 }
 
-/** Opens the database file on its own connection and rewrites `messages` if its layout is out of date. */
-export function relayoutMessagesFile(dbPath: string, onProgress?: (fraction: number) => void): boolean {
+/**
+ * Opens the database file on its own connection, rewrites `messages` if its layout is out of date and builds the
+ * sync indexes it lacks.
+ */
+export function updateMessagesFile(dbPath: string, onProgress?: (fraction: number) => void): boolean {
   const db = new DatabaseSync(dbPath)
   try {
     db.exec('PRAGMA journal_mode = WAL;')
@@ -187,7 +222,10 @@ export function relayoutMessagesFile(dbPath: string, onProgress?: (fraction: num
     db.exec('PRAGMA busy_timeout = 5000;')
     // The freed pages of the old table are overwritten, as for any deleted mail
     db.exec('PRAGMA secure_delete = ON;')
-    const changed = relayoutMessagesTable(db, onProgress)
+    const rewritten = relayoutMessagesTable(db, (f) => onProgress?.(f * 0.9))
+    const indexed = createSyncIndexes(db, (f) => onProgress?.(rewritten ? 0.9 + f * 0.1 : f))
+    if (rewritten && !indexed) onProgress?.(1)
+    const changed = rewritten || indexed
     if (changed) db.exec('PRAGMA wal_checkpoint(TRUNCATE);')
     return changed
   } finally {
