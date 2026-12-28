@@ -22,6 +22,7 @@ import {
   cleanAiSettings,
   newRemoteAiHosts,
   normalizeSafeFileIconExtension,
+  parseForwardOf,
   parseSendEmailPayload,
   widenedMcpVisibility
 } from './security/ipc-input'
@@ -43,6 +44,7 @@ import { getAuthorizedGoogleClient, runGoogleOAuthLoopback } from './mail/gmail-
 import { planPermanentDelete } from './mail/threading'
 import { fetchGmailAttachment, upsertGmailDraft } from './mail/gmail-sync'
 import { resolveInlineCidImagesForThread } from './mail/inline-cid'
+import { ForwardedFiles } from './mail/forwarded-files'
 import { fetchImapAttachment, makeImapMessageId, testImapConnection, upsertImapDraft } from './mail/imap-sync'
 import {
   listOutlookStores,
@@ -1491,9 +1493,35 @@ function registerIpc(): void {
     return { ok: true, attachments: validated }
   }
 
+  const forwardedFiles = new ForwardedFiles(db, join(app.getPath('userData'), 'forwarded-files'), (source) =>
+    resolveAttachmentToCache(source)
+  )
+  void forwardedFiles.sweep().catch(() => undefined)
+
+  // What a message that is sent or saved carries: approved paths, and forwarded files brought onto disk.
+  // Sample accounts send nothing and their sample files do not exist.
+  const outgoingAttachments = async (payload: SendEmailPayload): ReturnType<typeof sanitizeOutgoingAttachments> => {
+    const checked = await sanitizeOutgoingAttachments(payload.attachments)
+    if (!checked.ok || db.getAccount(payload.accountId)?.isDemo) return checked
+    return forwardedFiles.attach(checked.attachments)
+  }
+
+  // Called when a forward opens, so its files are here before the original can be archived or deleted
+  ipcMain.handle('mail:prepare-forwarded-files', async (_, raw: unknown): Promise<{ ok: boolean; error?: string }> => {
+    if (!Array.isArray(raw)) return { ok: false, error: 'Invalid forwarded files.' }
+    for (const item of raw) {
+      try {
+        await forwardedFiles.keep(parseForwardOf(item))
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) }
+      }
+    }
+    return { ok: true }
+  })
+
   ipcMain.handle('mail:send', async (_, rawPayload: unknown) => {
     const payload = parseSendEmailPayload(rawPayload)
-    const attCheck = await sanitizeOutgoingAttachments(payload.attachments)
+    const attCheck = await outgoingAttachments(payload)
     if (!attCheck.ok) return { ok: false, error: attCheck.error }
     const safePayload: SendEmailPayload = { ...payload, attachments: attCheck.attachments }
     const res = await syncManager.sendEmail(safePayload)
@@ -1517,7 +1545,7 @@ function registerIpc(): void {
     const payload = parseSendEmailPayload(rawPayload)
     const acc = db.getAccount(payload.accountId)
     if (!acc) return { ok: false, error: 'Account not found' }
-    const attCheck = await sanitizeOutgoingAttachments(payload.attachments)
+    const attCheck = await outgoingAttachments(payload)
     if (!attCheck.ok) return { ok: false, error: attCheck.error }
     const safePayload: SendEmailPayload = { ...payload, attachments: attCheck.attachments }
 
@@ -1817,11 +1845,11 @@ function registerIpc(): void {
       if (!allowedPath) {
         return { ok: false, error: 'Blocked access to unauthorized local attachment path.' }
       }
-      // A file the person picked in a file dialog is their own, not email content
-      const marked =
-        authorizedLocalAttachmentPaths.has(allowedPath) ||
-        db.isDraftAttachmentPathAuthorized(allowedPath) ||
-        (await applyMarkOfTheWeb(allowedPath))
+      // A file the person picked in a file dialog is their own, not email content; a forwarded file is not
+      const picked =
+        (authorizedLocalAttachmentPaths.has(allowedPath) || db.isDraftAttachmentPathAuthorized(allowedPath)) &&
+        !(await forwardedFiles.holds(allowedPath))
+      const marked = picked || (await applyMarkOfTheWeb(allowedPath))
       return { ok: true, filePath: allowedPath, safeName, marked }
     }
     const account = db.getAccount(input.accountId)
@@ -1909,9 +1937,15 @@ function registerIpc(): void {
 
   ipcMain.handle(
     'mail:open-attachment',
-    async (_, input: AttachmentLookupInput): Promise<{ ok: boolean; error?: string }> => {
+    async (
+      _,
+      input: AttachmentLookupInput & Pick<ComposerAttachment, 'forwardOf'>
+    ): Promise<{ ok: boolean; error?: string }> => {
       try {
-        const resolved = await resolveAttachmentToCache(input)
+        const kept = input.forwardOf ? await forwardedFiles.keep(parseForwardOf(input.forwardOf)) : null
+        const resolved = kept
+          ? { ok: true as const, filePath: kept, marked: await applyMarkOfTheWeb(kept) }
+          : await resolveAttachmentToCache(input)
         if (!resolved.ok) return resolved
         // Judge the file that will actually open, not the name the page supplied for it
         const ext = extname(resolved.filePath).toLowerCase()

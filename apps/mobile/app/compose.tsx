@@ -44,7 +44,12 @@ import {
   useRecipientSuggestions
 } from '../src/components/compose/ComposeExtras'
 import { SnippetManagerSheet } from '../src/components/SettingsSheets'
-import { discardPickedFiles, pickFilesToAttach } from '../src/data/attachmentFiles'
+import {
+  attachReceivedFile,
+  canDownloadAttachments,
+  discardPickedFiles,
+  pickFilesToAttach
+} from '../src/data/attachmentFiles'
 import {
   attachmentLimitBytes,
   attachmentLimitError,
@@ -425,6 +430,54 @@ export default function ComposerScreen() {
       ? draftSendProblem(activeAccount, sourceDraft, attachments.reduce((sum, f) => sum + f.size, 0))
       : null
 
+  // The files of the message being forwarded. A saved forward names its message by Message-ID, as newer
+  // mail may have joined the conversation since.
+  const [forwardedMsg] = useState(() =>
+    mode !== 'forward' || isDemoMode
+      ? undefined
+      : existingDraft
+        ? replyMessages.find((m) => m.messageIdHeader && m.messageIdHeader === existingDraft.inReplyTo)
+        : latestReplyMsg
+  )
+  const [fetchingOriginals, setFetchingOriginals] = useState(Boolean(forwardedMsg?.attachments?.length))
+  const [originalsProblem, setOriginalsProblem] = useState<string | null>(null)
+  useEffect(() => {
+    const files = forwardedMsg?.attachments ?? []
+    if (!forwardedMsg || files.length === 0) return
+    let closed = false
+    const fetchOriginals = async () => {
+      const source = accounts.find((a) => a.id === replyThread?.accountId)
+      if (!canDownloadAttachments(source)) {
+        throw new Error('files of this account cannot be sent from this device yet. Forward it from your computer to include them.')
+      }
+      const tooMuch = attachmentLimitError(files.map((f) => ({ size: f.size ?? 0 })), attachmentLimitBytes(source?.provider))
+      if (tooMuch) throw new Error(tooMuch)
+      for (const [index, f] of files.entries()) {
+        const file = await attachReceivedFile({
+          messageId: forwardedMsg.id,
+          attachmentId: f.id,
+          index,
+          filename: f.filename,
+          mimeType: f.mimeType
+        })
+        if (closed) return discardPickedFiles([file])
+        setAttachments((prev) => [...prev, file])
+      }
+    }
+    void fetchOriginals()
+      .catch((err) => {
+        if (!closed) {
+          setOriginalsProblem(`Not all files of the original are attached: ${err instanceof Error ? err.message : String(err)}`)
+        }
+      })
+      .finally(() => {
+        if (!closed) setFetchingOriginals(false)
+      })
+    return () => {
+      closed = true
+    }
+  }, [])
+
   const handleAttach = async (kind: 'any' | 'images') => {
     if (picking) return
     if (!canAttach) {
@@ -585,6 +638,10 @@ export default function ComposerScreen() {
 
   const handleSend = () => {
     if (!activeAccount) return
+    if (fetchingOriginals) {
+      showToast("Still getting the original's files. Try again in a moment.", undefined, 2600)
+      return
+    }
     const recipients = [toInput, ccInput, bccInput].map(recipientsIn)
     const unusable = recipients.flat().find((email) => !isPlainAddress(email, activeAccount.provider === 'imap'))
     if (recipients[0].length === 0 || unusable) {
@@ -920,6 +977,17 @@ export default function ComposerScreen() {
             (preserveSourceDraftHtml
               ? 'Formatted draft: original layout & inline images will be kept if you only change recipients or subject.'
               : `Draft text edited: message will send as plain text.${keptDraftAttachments.length > 0 ? ' The files below are still sent with it.' : ''}`)}
+        </Text>
+      )}
+
+      {(fetchingOriginals || originalsProblem) && (
+        <Text
+          style={[
+            styles.linkNotice,
+            { color: theme.textSecondary, borderBottomColor: theme.borderSubtle }
+          ]}
+        >
+          {originalsProblem ?? "Getting the original's files…"}
         </Text>
       )}
 

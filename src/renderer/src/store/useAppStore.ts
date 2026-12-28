@@ -723,7 +723,7 @@ export function isSameComposerDraft(
     const hasIncomingReplyPayload = Boolean(
       incoming?.body?.trim() ||
         incoming?.bodyHtml?.trim() ||
-        (incoming?.attachments && incoming.attachments.length > 0)
+        incoming?.attachments?.some((a) => !a.forwardOf)
     )
     if (hasIncomingReplyPayload) return false
     return current.replyToThreadId === incoming.replyToThreadId && current.mode === incomingMode

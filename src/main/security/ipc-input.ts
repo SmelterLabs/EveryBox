@@ -29,6 +29,16 @@ function textList(value: unknown, field: string): string[] {
   return value.map((item) => text(item, field))
 }
 
+/** The stored attachment a forwarded file comes from. */
+export function parseForwardOf(value: unknown): NonNullable<ComposerAttachment['forwardOf']> {
+  if (typeof value !== 'object' || value === null) throw new TypeError('Forwarded file must be an object.')
+  const f = value as Record<string, unknown>
+  return {
+    messageId: text(f.messageId, 'Forwarded message id'),
+    attachmentId: text(f.attachmentId, 'Forwarded attachment id')
+  }
+}
+
 function attachment(value: unknown): ComposerAttachment {
   if (typeof value !== 'object' || value === null) throw new TypeError('Attachment must be an object.')
   const a = value as Record<string, unknown>
@@ -40,7 +50,8 @@ function attachment(value: unknown): ComposerAttachment {
     size: a.size,
     localPath: optionalText(a.localPath, 'Attachment path'),
     remoteMessageId: optionalText(a.remoteMessageId, 'Attachment message id'),
-    remoteAttachmentId: optionalText(a.remoteAttachmentId, 'Attachment remote id')
+    remoteAttachmentId: optionalText(a.remoteAttachmentId, 'Attachment remote id'),
+    ...(a.forwardOf ? { forwardOf: parseForwardOf(a.forwardOf) } : {})
   }
 }
 

@@ -162,6 +162,22 @@ export async function shareCachedAttachment(file: CachedAttachment): Promise<voi
   await Sharing.shareAsync(file.uri, { mimeType: file.mimeType, dialogTitle: file.filename })
 }
 
+/** A place in the app's own folder for a file to send, so the copy survives until the message has gone. */
+function outgoingFile(name: string): File {
+  const dir = new Directory(Paths.document, PICKED_FOLDER)
+  if (!dir.exists) dir.create({ intermediates: true })
+  const unique = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
+  return new File(dir, `${unique}-${safeFileName(name)}`)
+}
+
+/** Brings a received attachment onto the device as a file to send, for forwarding it. */
+export async function attachReceivedFile(ref: AttachmentRef): Promise<OutgoingAttachment> {
+  const cached = await downloadAttachment(ref)
+  const kept = outgoingFile(cached.filename)
+  new File(cached.uri).copy(kept)
+  return { uri: kept.uri, name: cached.filename, mimeType: cached.mimeType, size: cached.size }
+}
+
 /** Lets the person choose files to attach; an empty list when they back out. */
 export async function pickFilesToAttach(kind: 'any' | 'images'): Promise<OutgoingAttachment[]> {
   const result = await DocumentPicker.getDocumentAsync({
@@ -171,12 +187,8 @@ export async function pickFilesToAttach(kind: 'any' | 'images'): Promise<Outgoin
   })
   if (result.canceled || !result.assets) return []
   const picked: OutgoingAttachment[] = []
-  const dir = new Directory(Paths.document, PICKED_FOLDER)
-  if (!dir.exists) dir.create({ intermediates: true })
   for (const asset of result.assets) {
-    // Kept under the app's own name for it, so the copy survives until the message has gone
-    const unique = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
-    const kept = new File(dir, `${unique}-${safeFileName(asset.name)}`)
+    const kept = outgoingFile(asset.name)
     const source = new File(asset.uri)
     source.move(kept)
     picked.push({
@@ -206,7 +218,7 @@ export function sweepPickedFiles(neededUris: string[]): void {
   const dir = new Directory(Paths.document, PICKED_FOLDER)
   if (!dir.exists) return
   for (const entry of dir.list()) {
-    // The start of the name, made in pickFilesToAttach: when it was picked, and a random part
+    // The start of the name, made in outgoingFile: when it was picked, and a random part
     const [pickedAt, random] = (entry.uri.replace(/\/$/, '').split('/').pop() ?? '').split('-')
     const isRecent = Date.now() - Number.parseInt(pickedAt, 36) < 86_400_000
     if (!isRecent && !neededUris.some((uri) => uri.includes(`/${pickedAt}-${random}-`))) entry.delete()

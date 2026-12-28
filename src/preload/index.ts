@@ -244,6 +244,9 @@ const api = {
   deleteComposerAutosave: (draftKey: string, accountId?: string): Promise<{ ok: boolean }> =>
     ipcRenderer.invoke('composer:autosave-delete', draftKey, accountId),
   pickAttachmentFiles: (): Promise<ComposerAttachment[]> => ipcRenderer.invoke('dialog:pick-attachments'),
+  prepareForwardedFiles: (
+    files: NonNullable<ComposerAttachment['forwardOf']>[]
+  ): Promise<{ ok: boolean; error?: string }> => ipcRenderer.invoke('mail:prepare-forwarded-files', files),
   openAttachment: (input: {
     accountId: string
     filename: string
@@ -251,6 +254,7 @@ const api = {
     localPath?: string
     remoteMessageId?: string
     remoteAttachmentId?: string
+    forwardOf?: ComposerAttachment['forwardOf']
     folderRole?: Folder['role']
     folderName?: string
   }): Promise<{ ok: boolean; error?: string }> => ipcRenderer.invoke('mail:open-attachment', input),
