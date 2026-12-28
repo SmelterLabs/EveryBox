@@ -100,7 +100,21 @@ export function buildReplyComposerState(
     body: '',
     replyToThreadId: thread.id,
     replyToMessageId: msg.messageIdHeader,
-    quotedMessage
+    quotedMessage,
+    // Each file gets an id of its own: the original keeps the one it is stored under
+    ...(mode === 'forward'
+      ? {
+          attachments: msg.attachments
+            .filter((a) => !a.isInline)
+            .map((a) => ({
+              id: `forward-att-${crypto.randomUUID()}`,
+              filename: a.filename,
+              mimeType: a.mimeType,
+              size: a.size,
+              forwardOf: { messageId: msg.id, attachmentId: a.id }
+            }))
+        }
+      : {})
   }
 }
 

@@ -662,7 +662,7 @@ export const Composer: React.FC = () => {
         composer.bodyHtml?.trim() ||
         composer.draftThreadId ||
         composer.draftRemoteId ||
-        (composer.attachments && composer.attachments.length > 0)
+        composer.attachments?.some((a) => !a.forwardOf)
     )
 
     const initAccountId = composer.accountId || accounts[0]?.id || ''
@@ -712,9 +712,9 @@ export const Composer: React.FC = () => {
         if (saved.subject && !finalSubject) finalSubject = saved.subject
         finalHtml = saved.bodyHtml ? splitDraftHtml(saved.bodyHtml).bodyHtml : plainTextToRichHtml(saved.bodyText, { webImages: false })
         finalRestoredQuote = composer.quotedMessage ? '' : saved.restoredQuotedHtml || finalRestoredQuote
-        if (saved.attachments && saved.attachments.length > 0 && finalAttachments.length === 0) {
-          finalAttachments = saved.attachments
-        }
+        // Replies and forwards of a conversation share one autosave: the original's files belong to the
+        // forward being opened, never to a reply
+        finalAttachments = [...initAttachments, ...(saved.attachments || []).filter((a) => !a.forwardOf)]
         setSaveStatus('restored')
       } else {
         setSaveStatus('idle')
@@ -802,7 +802,19 @@ export const Composer: React.FC = () => {
     autosaveKey
   ])
 
+  // Fetch the original's files as soon as a forward opens, while the original is where it was
+  useEffect(() => {
+    const files = (composer.attachments || []).flatMap((a) => (a.forwardOf && !a.localPath ? [a.forwardOf] : []))
+    if (!composer.open || files.length === 0 || accounts.find((a) => a.id === composer.accountId)?.isDemo) return
+    void window.glassmail.prepareForwardedFiles(files).then((res) => {
+      if (!res.ok) showToast(`The original's files could not be fetched yet: ${res.error}`, undefined, 6000)
+    })
+  }, [composer.open, composer.sessionId])
+
   const hasQuoted = Boolean(composer.quotedMessage || restoredQuotedHtml)
+  // The files a forward opens with are not the person's work; adding or removing one is
+  const attachmentsChanged =
+    attachments.some((a) => !a.forwardOf) || attachments.length < (composer.attachments || []).length
   const isExistingDraft = Boolean(composer.draftThreadId || composer.draftRemoteId)
   const currentDraftSignature = isExistingDraft
     ? serializeDraftState({
@@ -821,7 +833,7 @@ export const Composer: React.FC = () => {
     ? initialDraftSignatureRef.current !== null && currentDraftSignature !== initialDraftSignatureRef.current
     : Boolean(
         bodyText.trim() ||
-          attachments.length > 0 ||
+          attachmentsChanged ||
           (composer.mode === 'new' && (subject.trim() || toChips.length > 0 || toInput.trim()))
       )
 
@@ -2282,7 +2294,8 @@ export const Composer: React.FC = () => {
                       filename: att.filename,
                       localPath: att.localPath,
                       remoteMessageId: att.remoteMessageId,
-                      remoteAttachmentId: att.remoteAttachmentId
+                      remoteAttachmentId: att.remoteAttachmentId,
+                      forwardOf: att.forwardOf
                     })
                     if (!res.ok) {
                       showToast(res.error || `Could not open ${displayFileName(att.filename)}`, undefined, 4000)

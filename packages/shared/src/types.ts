@@ -1121,6 +1121,8 @@ export interface ComposerAttachment {
   localPath?: string
   remoteMessageId?: string
   remoteAttachmentId?: string
+  /** A file of the email being forwarded, by its stored ids; the main process fetches it */
+  forwardOf?: { messageId: string; attachmentId: string }
 }
 
 export interface SendEmailPayload {
