@@ -61,7 +61,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: 24
+          node-version: 22
       - name: Audit desktop production dependencies for high/critical vulnerabilities
         run: npm audit --omit=dev --workspaces=false --audit-level=high
       # The Android app is not released yet and its bundler toolchain carries known advisories,
