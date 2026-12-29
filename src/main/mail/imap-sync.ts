@@ -58,6 +58,10 @@ export interface ImapFolderSyncState {
 }
 
 export const DEFAULT_MAX_IMAP_ATTACHMENT_BYTES = 25 * 1024 * 1024
+// imapflow defaults to 64 KiB chunks per FETCH round trip; 4 MiB avoids hundreds of serial round trips on large files.
+export const IMAP_DOWNLOAD_CHUNK_BYTES = 4 * 1024 * 1024
+// Caps the sum of encoded part sizes requested in one IMAP downloadMany FETCH so one response never buffers tens of MB.
+export const IMAP_INLINE_BATCH_MAX_BYTES = 16 * 1024 * 1024
 
 // A message larger than this is read up to here: its text comes first, and a file cut off at the end is fetched
 // on its own when it is opened. 25 MB of files take about 35 MB in a message.
@@ -1577,8 +1581,10 @@ export async function fetchImapAttachmentWithClient(
     }
     const { content } = await client.download(String(opts.uid), matchedNode.part, {
       uid: true,
-      maxBytes: maxBytes + 1
+      maxBytes: maxBytes + 1,
+      chunkSize: IMAP_DOWNLOAD_CHUNK_BYTES
     })
+    if (!content) return null
     const chunks: Buffer[] = []
     let totalBytes = 0
     for await (const chunk of content) {
@@ -1679,8 +1685,148 @@ export async function fetchImapAttachment(
   })
 }
 
-// Downloads only the image parts whose Content-ID is asked for (ids lowercased, without <>), one at a time on one
-// connection. A part larger than maxBytes is never downloaded, and the rest of the message is never fetched.
+interface InlineImageCandidate {
+  cid: string
+  part: string
+  reportedSize: number
+}
+
+async function downloadSingleInlineImagePart(
+  client: ImapFlow,
+  uid: number,
+  part: string,
+  maxBytes: number
+): Promise<Buffer | null> {
+  const res = await client.download(String(uid), part, {
+    uid: true,
+    maxBytes: maxBytes + 1,
+    chunkSize: IMAP_DOWNLOAD_CHUNK_BYTES
+  })
+  if (!res?.content) return null
+  const chunks: Buffer[] = []
+  let totalBytes = 0
+  for await (const chunk of res.content) {
+    const bufChunk = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array)
+    totalBytes += bufChunk.length
+    if (totalBytes > maxBytes) return null
+    chunks.push(bufChunk)
+  }
+  const buf = Buffer.concat(chunks)
+  return buf.length > 0 && buf.length <= maxBytes ? buf : null
+}
+
+// Downloads only the image parts whose Content-ID is asked for (ids lowercased, without <>) over the already-open
+// mailbox connection. Returns null when the message at `uid` does not match `known` so callers with duplicate folder
+// names can try the next folder. Eligible parts are fetched in size-capped `downloadMany` batches, falling back to
+// chunked `client.download` when `downloadMany` is unavailable, fails, or omits a part.
+export async function fetchImapInlineImagesWithClient(
+  client: ImapFlow,
+  opts: {
+    uid: number
+    contentIds: Set<string>
+    maxBytes: number
+    known: KnownMessage
+    maxBatchBytes?: number
+  }
+): Promise<Map<string, Buffer> | null> {
+  const found = new Map<string, Buffer>()
+  if (!Number.isFinite(opts.uid) || opts.uid <= 0 || opts.contentIds.size === 0) return found
+  if (!Number.isFinite(opts.maxBytes) || opts.maxBytes <= 0) return found
+  if (!(await isKnownMessage(client, opts.uid, opts.known))) return null
+
+  const fetched = await client.fetchOne(String(opts.uid), { bodyStructure: true }, { uid: true })
+  const nodes: MessageStructureObject[] = fetched && fetched.bodyStructure ? [fetched.bodyStructure] : []
+  const encodedPerImageCap = opts.maxBytes * 1.4
+  const maxBatchBytes = Math.max(1, opts.maxBatchBytes ?? IMAP_INLINE_BATCH_MAX_BYTES)
+  const candidates: InlineImageCandidate[] = []
+  const seenCids = new Set<string>()
+  const seenParts = new Set<string>()
+
+  while (nodes.length > 0) {
+    const node = nodes.shift()!
+    nodes.push(...(node.childNodes || []))
+    const cid = (node.id || '').trim().replace(/^<|>$/g, '').toLowerCase()
+    // The listed size is the encoded part; base64 makes it about a third larger than the image
+    if (!node.part || !/^image\//i.test(node.type) || !opts.contentIds.has(cid) || seenCids.has(cid)) continue
+    const reportedSize = Number(node.size || 0)
+    if (reportedSize > encodedPerImageCap) continue
+    if (seenParts.has(node.part)) continue
+    seenCids.add(cid)
+    seenParts.add(node.part)
+    candidates.push({ cid, part: node.part, reportedSize })
+  }
+
+  if (candidates.length === 0) return found
+
+  const fallbackParts: InlineImageCandidate[] = []
+  const canDownloadMany = typeof client.downloadMany === 'function'
+
+  if (!canDownloadMany) {
+    fallbackParts.push(...candidates)
+  } else {
+    const batches: InlineImageCandidate[][] = []
+    let currentBatch: InlineImageCandidate[] = []
+    let currentBatchBytes = 0
+
+    for (const candidate of candidates) {
+      // Parts with a missing or zero BODYSTRUCTURE size (or larger than one batch cap) use the streaming
+      // single-part download path so maxBytes is enforced on the wire rather than buffering whole parts first.
+      if (!Number.isFinite(candidate.reportedSize) || candidate.reportedSize <= 0 || candidate.reportedSize > maxBatchBytes) {
+        fallbackParts.push(candidate)
+        continue
+      }
+      if (currentBatch.length > 0 && currentBatchBytes + candidate.reportedSize > maxBatchBytes) {
+        batches.push(currentBatch)
+        currentBatch = []
+        currentBatchBytes = 0
+      }
+      currentBatch.push(candidate)
+      currentBatchBytes += candidate.reportedSize
+    }
+    if (currentBatch.length > 0) batches.push(currentBatch)
+
+    for (const batch of batches) {
+      if ((client as { usable?: boolean }).usable === false) break
+      try {
+        const res = await client.downloadMany(
+          String(opts.uid),
+          batch.map((c) => c.part),
+          { uid: true }
+        )
+        const getPartEntry = (key: string) =>
+          res && Object.prototype.hasOwnProperty.call(res, key) ? res[key] : undefined
+        for (const candidate of batch) {
+          const entry = getPartEntry(candidate.part) ?? getPartEntry(candidate.part.toLowerCase())
+          if (entry?.content) {
+            const buf = Buffer.isBuffer(entry.content) ? entry.content : Buffer.from(entry.content)
+            if (buf.length > 0) {
+              if (buf.length <= opts.maxBytes) found.set(candidate.cid, buf)
+              continue
+            }
+          }
+          fallbackParts.push(candidate)
+        }
+      } catch {
+        fallbackParts.push(...batch)
+      }
+    }
+  }
+
+  for (const candidate of fallbackParts) {
+    if ((client as { usable?: boolean }).usable === false) break
+    try {
+      const buf = await downloadSingleInlineImagePart(client, opts.uid, candidate.part, opts.maxBytes)
+      if (buf) found.set(candidate.cid, buf)
+    } catch {
+      // Non-fatal: leave this image unresolved so other resolved inline images still display
+    }
+  }
+
+  return found
+}
+
+// Downloads only the image parts whose Content-ID is asked for (ids lowercased, without <>) on one connection.
+// A part larger than maxBytes is never downloaded, and the rest of the message is never fetched.
 export async function fetchImapInlineImages(
   account: Account,
   secrets: SecretStore,
@@ -1691,30 +1837,20 @@ export async function fetchImapInlineImages(
     contentIds: Set<string>
     maxBytes: number
     known: KnownMessage
+    maxBatchBytes?: number
   }
 ): Promise<Map<string, Buffer>> {
-  const found = new Map<string, Buffer>()
-  if (!Number.isFinite(opts.uid) || opts.uid <= 0 || opts.contentIds.size === 0) return found
-  await inImapMessageFolder(account, secrets, opts, async (client) => {
-    if (!(await isKnownMessage(client, opts.uid, opts.known))) return null
-    const fetched = await client.fetchOne(String(opts.uid), { bodyStructure: true }, { uid: true })
-    const nodes: MessageStructureObject[] = fetched && fetched.bodyStructure ? [fetched.bodyStructure] : []
-    while (nodes.length > 0) {
-      const node = nodes.shift()!
-      nodes.push(...(node.childNodes || []))
-      const cid = (node.id || '').trim().replace(/^<|>$/g, '').toLowerCase()
-      // The listed size is the encoded part; base64 makes it about a third larger than the image
-      if (!node.part || !/^image\//i.test(node.type) || !opts.contentIds.has(cid) || found.has(cid)) continue
-      if ((node.size || 0) > opts.maxBytes * 1.4) continue
-      const { content } = await client.download(String(opts.uid), node.part, { uid: true, maxBytes: opts.maxBytes + 1 })
-      const chunks: Buffer[] = []
-      for await (const chunk of content) chunks.push(chunk as Buffer)
-      const buf = Buffer.concat(chunks)
-      if (buf.length > 0 && buf.length <= opts.maxBytes) found.set(cid, buf)
-    }
-    return true
+  if (!Number.isFinite(opts.uid) || opts.uid <= 0 || opts.contentIds.size === 0) return new Map()
+  const result = await inImapMessageFolder(account, secrets, opts, async (client) => {
+    return fetchImapInlineImagesWithClient(client, {
+      uid: opts.uid,
+      contentIds: opts.contentIds,
+      maxBytes: opts.maxBytes,
+      known: opts.known,
+      maxBatchBytes: opts.maxBatchBytes
+    })
   })
-  return found
+  return result ?? new Map()
 }
 
 // ---- IMAP Folder CRUD ----

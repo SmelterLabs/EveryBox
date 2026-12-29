@@ -346,9 +346,9 @@ EveryBox components are **restrained, tactile, and keyboard-transparent** — cr
      - `bar`: `3px` left vertical accent rail on clean neutral background (no wash).
      - `dot`: Clean neutral row with only the avatar-corner `AccountBadge` / dot.
 
-2. **Undo-Fuse Toast (`App.tsx`, `themes.css`)**
-   - Bottom-left translucent floating capsule (`rounded-xl`, `92%` `--bg-elevated` with `backdrop-blur-md`, `1px` `--border-strong`, `role="status"` / `aria-live="polite"`).
-   - When an action is reversible (Undo Send, Archive, Delete, Rule change), the `Undo` button carries an SVG perimeter border (`pathLength="100"`, `stroke-width: 2`, `--accent`) that burns down smoothly via `@keyframes undo-fuse-burn` (`linear`, `animation-duration` matched to `toast.durationMs`, default `5000ms`).
+2. **Undo Countdown Toast (`UndoToast.tsx`, `App.tsx`, `PopoutThreadWindow.tsx`, `themes.css`)**
+   - Bottom-left translucent floating capsule (`overflow: hidden`, `12px` radius on Default/Gmail and `8px` on Outlook Classic, `92%` `--bg-elevated` with `backdrop-blur-md`, `1px` `--border-strong`, `role="status"` / `aria-live="polite"`).
+   - When an action is reversible (Undo Send, Archive, Delete, Rule change), a `3px` progress bar along the bottom edge (`--accent` over a subtle `--border-strong` track) drains cleanly from right to left via `@keyframes undo-toast-countdown` (`transform: scaleX(1)` → `scaleX(0)`, `transform-origin: left center`, `will-change: transform`, `linear`, `animation-duration` matched to `toast.durationMs`, default `5000ms`), keeping animation strictly on Chromium's GPU compositor without main-thread style/paint passes and pausing under `prefers-reduced-motion: reduce`.
 
 3. **Floating Draggable Composer (`Composer.tsx`)**
    - `16px`-radius floating sheet crowned by a `3px` top hairline in the sending account's color and a soft `11%` account-tinted header gradient.
