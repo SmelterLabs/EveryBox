@@ -297,8 +297,8 @@ export const AppearanceTab: React.FC<AppearanceTabProps> = ({
         <div>
           <div className="text-[13px] font-semibold">Day &amp; Date Separators</div>
           <div className="text-[12px]" style={{ color: 'var(--text-muted)' }}>
-            Group messages with collapsible headers (Today, Yesterday, weekday, Last Week, Two Weeks Ago, Last Month,
-            Older) across all themes.
+            Group messages with collapsible headers (Today, Yesterday, weekday, Last Week, Two Weeks Ago, Three Weeks
+            Ago, Earlier This Month, Last Month, Older) across all themes.
           </div>
         </div>
         <ToggleSwitch
