@@ -83,8 +83,10 @@ const SUBJECTLESS_THREAD_SQL = "LOWER(TRIM(COALESCE(remote_thread_id, ''))) IN (
 
 const SEARCH_INDEX_STATE = 'search_index_state'
 const TIDY_PAGES = 32
-// When an FTS query matches at least this many messages, walking threads newest-first beats hydrating every FTS hit.
+// When an FTS query without extra narrow filters matches at least max(SEARCH_WALK_FROM, 5% of threads),
+// walking threads newest-first beats hydrating every FTS hit.
 const SEARCH_WALK_FROM = 1000
+const SEARCH_WALK_THREAD_RATIO = 0.05
 
 // 320 characters is the longest address there is; checking a far longer one takes time that grows with its square
 function isContactAddress(email: string): boolean {
@@ -3886,12 +3888,28 @@ export class GlassmailDB {
       where.push(hiddenFolders ? visibleOne('m.is_read = 0') : 't.is_read = 0')
     }
     if (ftsSafe) {
-      const ftsHits = (
-        this.db
-          .prepare('SELECT COUNT(*) AS n FROM (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ? LIMIT ?)')
-          .get(ftsSafe, SEARCH_WALK_FROM) as { n: number }
-      ).n
-      if (ftsHits >= SEARCH_WALK_FROM) {
+      const hasNarrowFilter = Boolean(
+        parsed.from ||
+          parsed.to ||
+          parsed.hasAttachment ||
+          parsed.attachmentType ||
+          parsed.afterDate ||
+          parsed.beforeDate ||
+          parsed.folder ||
+          parsed.isUnread
+      )
+      let walkNewestFirst = false
+      if (!hasNarrowFilter) {
+        const threadCount = (this.db.prepare('SELECT COUNT(*) AS n FROM threads').get() as { n: number }).n
+        const walkThreshold = Math.max(SEARCH_WALK_FROM, Math.floor(threadCount * SEARCH_WALK_THREAD_RATIO))
+        const ftsHits = (
+          this.db
+            .prepare('SELECT COUNT(*) AS n FROM (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ? LIMIT ?)')
+            .get(ftsSafe, walkThreshold) as { n: number }
+        ).n
+        walkNewestFirst = ftsHits >= walkThreshold
+      }
+      if (walkNewestFirst) {
         where.push(
           `+t.id IN (SELECT k.thread_id FROM messages k CROSS JOIN messages_fts_rowids r ON r.message_id = k.id${
             hiddenFolders?.length ? ' CROSS JOIN messages m ON m.id = k.id' : ''

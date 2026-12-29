@@ -1261,47 +1261,55 @@ export class SyncManager {
 
     // Batch all metadata lookups and outbox writes into one SQLite transaction (strictly synchronous)
     // so bulk read/star/archive/empty-trash actions commit once instead of one WAL flush per thread.
+    // Isolate per-thread failures so one corrupt thread never rolls back the rest of the batch.
     const enqueueAll = (): void => {
       for (const tid of threadIds) {
-        const snap = snapshotById.get(tid)
-        const detail = snap ? null : readThreadMeta(tid)
-        const accountId = snap?.accountId || detail?.accountId
-        const sourceRole = snap?.folderRole || detail?.folderRole || 'inbox'
-        const sourceFolderName = snap?.folderName || detail?.folderName
-        if (!accountId) continue
-        const account = getAccountCached(accountId)
-        if (!account || account.isDemo) continue
+        try {
+          const snap = snapshotById.get(tid)
+          const detail = snap ? null : readThreadMeta(tid)
+          const accountId = snap?.accountId || detail?.accountId
+          const sourceRole = snap?.folderRole || detail?.folderRole || 'inbox'
+          const sourceFolderName = snap?.folderName || detail?.folderName
+          if (!accountId) continue
+          const account = getAccountCached(accountId)
+          if (!account || account.isDemo) continue
 
-        const { messageRemoteIds, messageFolders } = mutationMessages(
-          account.provider,
-          action,
-          targetRole,
-          { folderRole: sourceRole, folderName: sourceFolderName },
-          snap?.messageRemoteIds || detail?.messages.map((m) => m.remoteId) || [],
-          snap?.messageFolders || detail?.messages || []
-        )
-        if (action === 'delete' && messageRemoteIds.length === 0) continue
+          const { messageRemoteIds, messageFolders } = mutationMessages(
+            account.provider,
+            action,
+            targetRole,
+            { folderRole: sourceRole, folderName: sourceFolderName },
+            snap?.messageRemoteIds || detail?.messages.map((m) => m.remoteId) || [],
+            snap?.messageFolders || detail?.messages || []
+          )
+          if (action === 'delete' && messageRemoteIds.length === 0) continue
 
-        const durableSnapshot: ThreadMutationSnapshot = {
-          threadId: tid,
-          accountId,
-          folderRole: sourceRole,
-          folderName: sourceFolderName,
-          partial: snap?.partial,
-          keepInTrash: snap?.keepInTrash,
-          messageRemoteIds,
-          messageFolders
-        }
-        const enqueued = this.db.enqueueRemoteMutation({
-          accountId,
-          threadId: tid,
-          action,
-          targetRole,
-          targetFolderName,
-          snapshotJson: JSON.stringify(durableSnapshot)
-        })
-        if (enqueued) {
-          accountsToDrain.add(accountId)
+          const durableSnapshot: ThreadMutationSnapshot = {
+            threadId: tid,
+            accountId,
+            folderRole: sourceRole,
+            folderName: sourceFolderName,
+            partial: snap?.partial,
+            keepInTrash: snap?.keepInTrash,
+            messageRemoteIds,
+            messageFolders
+          }
+          const enqueued = this.db.enqueueRemoteMutation({
+            accountId,
+            threadId: tid,
+            action,
+            targetRole,
+            targetFolderName,
+            snapshotJson: JSON.stringify(durableSnapshot)
+          })
+          if (enqueued) {
+            accountsToDrain.add(accountId)
+          }
+        } catch (err) {
+          console.warn(
+            `[EveryBox sync] Failed to queue remote "${action}" mutation for thread ${tid}:`,
+            err instanceof Error ? err.message : err
+          )
         }
       }
     }

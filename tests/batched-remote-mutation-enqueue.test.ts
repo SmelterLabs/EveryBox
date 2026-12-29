@@ -258,4 +258,42 @@ describe('SyncManager.syncThreadMutationToRemote batched enqueueing', () => {
     metaSpy.mockRestore()
     execSpy.mockRestore()
   })
+
+  it('isolates a corrupt thread mid-batch so surrounding conversations still commit and drain', async () => {
+    const tids = ['acc-imap|t-before', 'acc-imap|t-corrupt', 'acc-imap|t-after']
+    for (const [idx, tid] of tids.entries()) {
+      db.upsertMessageAndThread(
+        makeMsg({
+          id: `acc-imap|m-err-${idx}`,
+          threadId: tid,
+          accountId: 'acc-imap',
+          remoteId: String(3000 + idx)
+        }),
+        `t-err-${idx}`
+      )
+    }
+    // Corrupt stored JSON on the middle thread so getThreadMetadata throws during JSON.parse
+    db.db.prepare("UPDATE messages SET from_json = '{bad json' WHERE thread_id = 'acc-imap|t-corrupt'").run()
+
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    const drainSpy = vi.spyOn(manager, 'drainRemoteMutationOutbox').mockResolvedValue({
+      processed: 0,
+      failed: 0,
+      deferred: 0
+    })
+
+    await expect(manager.syncThreadMutationToRemote(tids, 'read')).resolves.toBeUndefined()
+
+    const queuedIds = db
+      .listRemoteMutations({ accountIds: ['acc-imap'], status: 'pending' })
+      .map((r) => r.threadId)
+      .sort()
+    expect(queuedIds).toEqual(['acc-imap|t-after', 'acc-imap|t-before'])
+    expect(warnSpy).toHaveBeenCalledTimes(1)
+    expect(drainSpy).toHaveBeenCalledTimes(1)
+    expect(drainSpy).toHaveBeenCalledWith('acc-imap')
+
+    warnSpy.mockRestore()
+    drainSpy.mockRestore()
+  })
 })

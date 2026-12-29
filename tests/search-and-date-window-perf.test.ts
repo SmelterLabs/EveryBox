@@ -469,8 +469,8 @@ describe('common-word and rare-word FTS search optimization', () => {
       // Even indices among [100, 400, 900, 1055] belong to acc-1: 900, 400, 100
       expect(res.map((t) => t.id)).toEqual(['acc-1|t-900', 'acc-1|t-400', 'acc-1|t-100'])
     })
-    expect(rareQueries).toHaveLength(2) // probe + main query
-    const rarePlan = explain(rareQueries[1].sql, rareQueries[1].args)
+    expect(rareQueries).toHaveLength(3) // thread count + FTS probe + main query
+    const rarePlan = explain(rareQueries[2].sql, rareQueries[2].args)
     expect(rarePlan).toContain('SEARCH t USING INDEX sqlite_autoindex_threads_1 (id=?)')
     expect(rarePlan).not.toContain('idx_threads_account')
 
@@ -479,8 +479,8 @@ describe('common-word and rare-word FTS search optimization', () => {
     const commonGlobalQueries = captureQueries(() => {
       commonGlobalIds = db.searchThreads(emptyQuery({ textQuery: 'commonword' })).map((t) => t.id)
     })
-    expect(commonGlobalQueries).toHaveLength(2)
-    const commonGlobalPlan = explain(commonGlobalQueries[1].sql, commonGlobalQueries[1].args)
+    expect(commonGlobalQueries).toHaveLength(3)
+    const commonGlobalPlan = explain(commonGlobalQueries[2].sql, commonGlobalQueries[2].args)
     expect(commonGlobalPlan).toContain('SCAN t USING INDEX idx_threads_date')
     expect(commonGlobalPlan).toContain('SEARCH k USING COVERING INDEX idx_messages_thread_id_id (thread_id=?)')
     expect(commonGlobalPlan).not.toContain('USE TEMP B-TREE FOR ORDER BY')
@@ -511,8 +511,8 @@ describe('common-word and rare-word FTS search optimization', () => {
     const commonAcc2Queries = captureQueries(() => {
       acc2Ids = db.searchThreads(emptyQuery({ textQuery: 'commonword' }), ['acc-2']).map((t) => t.id)
     })
-    expect(commonAcc2Queries).toHaveLength(2)
-    const commonAcc2Plan = explain(commonAcc2Queries[1].sql, commonAcc2Queries[1].args)
+    expect(commonAcc2Queries).toHaveLength(3)
+    const commonAcc2Plan = explain(commonAcc2Queries[2].sql, commonAcc2Queries[2].args)
     expect(commonAcc2Plan).toContain('SCAN t USING INDEX idx_threads_date')
     expect(commonAcc2Plan).toContain('SEARCH k USING COVERING INDEX idx_messages_thread_id_id (thread_id=?)')
     expect(commonAcc2Plan).not.toContain('idx_threads_account')
@@ -529,8 +529,8 @@ describe('common-word and rare-word FTS search optimization', () => {
     const hiddenQueries = captureQueries(() => {
       hiddenResIds = db.searchThreads(emptyQuery({ textQuery: 'commonword' }), undefined, false, ['secret']).map((t) => t.id)
     })
-    expect(hiddenQueries).toHaveLength(2)
-    const hiddenPlan = explain(hiddenQueries[1].sql, hiddenQueries[1].args)
+    expect(hiddenQueries).toHaveLength(3)
+    const hiddenPlan = explain(hiddenQueries[2].sql, hiddenQueries[2].args)
     expect(hiddenPlan).toContain('SCAN t USING INDEX idx_threads_date')
     expect(hiddenPlan).toContain('SEARCH k USING COVERING INDEX idx_messages_thread_id_id (thread_id=?)')
     expect(hiddenPlan).not.toContain('USE TEMP B-TREE FOR ORDER BY')
@@ -543,5 +543,38 @@ describe('common-word and rare-word FTS search optimization', () => {
       'acc-2|t-1059',
       'acc-1|t-1058'
     ])
+
+    // --- 6) Common word paired with a narrowing filter (e.g. isUnread or from:) stays on FTS-first ---
+    raw.prepare("UPDATE threads SET is_read = 0 WHERE id IN ('acc-1|t-10', 'acc-1|t-20')").run()
+    let narrowIds: string[] = []
+    const narrowQueries = captureQueries(() => {
+      narrowIds = db.searchThreads(emptyQuery({ textQuery: 'commonword', isUnread: true })).map((t) => t.id)
+    })
+    expect(narrowQueries).toHaveLength(1) // skips thread count & FTS probe when narrow filter is present
+    const narrowPlan = explain(narrowQueries[0].sql, narrowQueries[0].args)
+    expect(narrowPlan).toContain('SEARCH t USING INDEX sqlite_autoindex_threads_1 (id=?)')
+    expect(narrowIds).toEqual(['acc-1|t-20', 'acc-1|t-10'])
+
+    // --- 7) Scaled threshold on a large mailbox (25k threads -> 5% threshold = 1,250) keeps ~1,065-hit word on FTS-first ---
+    const insExtraThread = raw.prepare(`
+      INSERT INTO threads (
+        id, account_id, remote_thread_id, subject, snippet, last_message_at,
+        message_count, is_read, folder_role, folder_name, labels_json, participants_json, latest_from_json
+      ) VALUES (?, 'acc-1', ?, 'Other', '', ?, 1, 1, 'inbox', 'Inbox', '[]', '[]', '{}')
+    `)
+    raw.exec('BEGIN')
+    for (let i = 0; i < 24_000; i++) {
+      insExtraThread.run(`acc-1|bulk-${i}`, `bulk-${i}`, base + 5_000_000 + i)
+    }
+    raw.exec('COMMIT')
+
+    let scaledIds: string[] = []
+    const scaledQueries = captureQueries(() => {
+      scaledIds = db.searchThreads(emptyQuery({ textQuery: 'commonword' })).map((t) => t.id)
+    })
+    expect(scaledQueries).toHaveLength(3)
+    const scaledPlan = explain(scaledQueries[2].sql, scaledQueries[2].args)
+    expect(scaledPlan).toContain('SEARCH t USING INDEX sqlite_autoindex_threads_1 (id=?)')
+    expect(scaledIds).toEqual(commonGlobalIds)
   })
 })
