@@ -7,7 +7,10 @@ import type { ImapFlow, MessageStructureObject } from 'imapflow'
 import { GlassmailDB } from '../src/main/db/database'
 import {
   fetchImapAttachmentWithClient,
+  fetchImapInlineImagesWithClient,
   getImapFolderSyncState,
+  IMAP_DOWNLOAD_CHUNK_BYTES,
+  IMAP_INLINE_BATCH_MAX_BYTES,
   mutateImapMessagesWithClient,
   syncImapAccountWithClient,
   upsertImapDraftWithClient
@@ -537,6 +540,12 @@ describe('IMAP attachment download size bounds', () => {
     })
     expect(buf?.toString('utf8')).toBe('PDF-BYTES')
     expect(downloadSpy).toHaveBeenCalledTimes(1)
+    expect(downloadSpy).toHaveBeenCalledWith('55', '2', {
+      uid: true,
+      maxBytes: 1024 * 1024 + 1,
+      chunkSize: IMAP_DOWNLOAD_CHUNK_BYTES
+    })
+    expect(IMAP_DOWNLOAD_CHUNK_BYTES).toBe(4 * 1024 * 1024)
     expect(fetchOneSpy).toHaveBeenCalledTimes(1)
     expect(fetchOneSpy).toHaveBeenCalledWith('55', { size: true, bodyStructure: true }, { uid: true })
   })
@@ -584,5 +593,287 @@ describe('IMAP attachment download size bounds', () => {
     // Only the metadata fetchOne ran; `{ source: true }` was NEVER requested
     expect(fetchOneSpy).toHaveBeenCalledTimes(1)
     expect(fetchOneSpy).toHaveBeenCalledWith('57', { size: true, bodyStructure: true }, { uid: true })
+  })
+})
+
+describe('IMAP inline image batching and safety bounds', () => {
+  const known = { messageId: '<inline-msg@example.org>', sender: 'sender@example.org' }
+  const matchingHeaders = Buffer.from(
+    'Message-ID: <inline-msg@example.org>\r\nFrom: Sender <sender@example.org>\r\n\r\n',
+    'utf8'
+  )
+
+  function makeHeaderFetch(headers: Buffer, callLog?: string[]) {
+    return vi.fn().mockImplementation(async function* () {
+      callLog?.push('isKnownMessage')
+      yield { uid: 42, flags: new Set<string>(), headers }
+    })
+  }
+
+  it('batches eligible inline images into a single downloadMany request when under the batch byte cap', async () => {
+    const callOrder: string[] = []
+    const childNodes: MessageStructureObject[] = Array.from({ length: 8 }, (_, i) => ({
+      part: String(i + 2),
+      type: 'image/png',
+      id: `<img-${i}@example.org>`,
+      size: 400 * 1024
+    }))
+    const bodyStructure: MessageStructureObject = {
+      type: 'multipart/related',
+      childNodes: [{ part: '1', type: 'text/html', size: 1024 }, ...childNodes]
+    }
+    const fetchSpy = makeHeaderFetch(matchingHeaders, callOrder)
+    const fetchOneSpy = vi.fn().mockImplementation(async () => {
+      callOrder.push('bodyStructure')
+      return { uid: 42, bodyStructure }
+    })
+    const downloadManySpy = vi.fn().mockImplementation(async (_uid: string, parts: string[]) => {
+      callOrder.push(`downloadMany:${parts.join(',')}`)
+      return Object.fromEntries(parts.map((p) => [p, { meta: { contentType: 'image/png' }, content: Buffer.from(`png-${p}`) }]))
+    })
+    const downloadSpy = vi.fn()
+    const client = {
+      fetch: fetchSpy,
+      fetchOne: fetchOneSpy,
+      downloadMany: downloadManySpy,
+      download: downloadSpy
+    } as unknown as ImapFlow
+
+    const contentIds = new Set(Array.from({ length: 8 }, (_, i) => `img-${i}@example.org`))
+    const result = await fetchImapInlineImagesWithClient(client, {
+      uid: 42,
+      contentIds,
+      maxBytes: 4 * 1024 * 1024,
+      known
+    })
+
+    expect(result).not.toBeNull()
+    expect(result!.size).toBe(8)
+    for (let i = 0; i < 8; i++) {
+      expect(result!.get(`img-${i}@example.org`)?.toString('utf8')).toBe(`png-${i + 2}`)
+    }
+    expect(downloadManySpy).toHaveBeenCalledTimes(1)
+    expect(downloadManySpy).toHaveBeenCalledWith('42', ['2', '3', '4', '5', '6', '7', '8', '9'], { uid: true })
+    expect(downloadSpy).not.toHaveBeenCalled()
+    expect(callOrder).toEqual(['isKnownMessage', 'bodyStructure', 'downloadMany:2,3,4,5,6,7,8,9'])
+  })
+
+  it('splits downloadMany batches so the sum of part sizes never exceeds the per-request byte cap', async () => {
+    const encodedSize = Math.floor(5.6 * 1024 * 1024) // 5.6 MiB encoded (at 4 MiB * 1.4 cap)
+    const childNodes: MessageStructureObject[] = Array.from({ length: 6 }, (_, i) => ({
+      part: String(i + 2),
+      type: 'image/jpeg',
+      id: `<photo-${i}>`,
+      size: encodedSize
+    }))
+    const bodyStructure: MessageStructureObject = {
+      type: 'multipart/related',
+      childNodes
+    }
+    const downloadManySpy = vi.fn().mockImplementation(async (_uid: string, parts: string[]) =>
+      Object.fromEntries(parts.map((p) => [p, { meta: { contentType: 'image/jpeg' }, content: Buffer.from(`jpg-${p}`) }]))
+    )
+    const downloadSpy = vi.fn()
+    const client = {
+      fetch: makeHeaderFetch(matchingHeaders),
+      fetchOne: vi.fn().mockResolvedValue({ uid: 42, bodyStructure }),
+      downloadMany: downloadManySpy,
+      download: downloadSpy
+    } as unknown as ImapFlow
+
+    const result = await fetchImapInlineImagesWithClient(client, {
+      uid: 42,
+      contentIds: new Set(Array.from({ length: 6 }, (_, i) => `photo-${i}`)),
+      maxBytes: 4 * 1024 * 1024,
+      known
+    })
+
+    expect(IMAP_INLINE_BATCH_MAX_BYTES).toBe(16 * 1024 * 1024)
+    expect(result?.size).toBe(6)
+    // 2 * 5.6 MiB = 11.2 MiB <= 16 MiB, while 3 * 5.6 MiB = 16.8 MiB > 16 MiB -> 3 batches of 2 parts
+    expect(downloadManySpy).toHaveBeenCalledTimes(3)
+    expect(downloadManySpy.mock.calls.map((c) => c[1])).toEqual([
+      ['2', '3'],
+      ['4', '5'],
+      ['6', '7']
+    ])
+    expect(downloadSpy).not.toHaveBeenCalled()
+  })
+
+  it('budgets the encoded per-image cap for unsized BODYSTRUCTURE parts so they still split across batches', async () => {
+    const childNodes: MessageStructureObject[] = Array.from({ length: 5 }, (_, i) => ({
+      part: String(i + 2),
+      type: 'image/png',
+      id: `<unsized-${i}>`
+    }))
+    const downloadManySpy = vi.fn().mockImplementation(async (_uid: string, parts: string[]) =>
+      Object.fromEntries(parts.map((p) => [p, { meta: { contentType: 'image/png' }, content: Buffer.from(`u-${p}`) }]))
+    )
+    const client = {
+      fetch: makeHeaderFetch(matchingHeaders),
+      fetchOne: vi.fn().mockResolvedValue({ uid: 42, bodyStructure: { type: 'multipart/related', childNodes } }),
+      downloadMany: downloadManySpy,
+      download: vi.fn()
+    } as unknown as ImapFlow
+
+    const result = await fetchImapInlineImagesWithClient(client, {
+      uid: 42,
+      contentIds: new Set(Array.from({ length: 5 }, (_, i) => `unsized-${i}`)),
+      maxBytes: 4 * 1024 * 1024,
+      known
+    })
+
+    expect(result?.size).toBe(5)
+    expect(downloadManySpy.mock.calls.map((c) => c[1])).toEqual([['2', '3'], ['4', '5'], ['6']])
+  })
+
+  it('rejects oversized parts before download and drops decoded buffers exceeding maxBytes without re-downloading', async () => {
+    const bodyStructure: MessageStructureObject = {
+      type: 'multipart/related',
+      childNodes: [
+        { part: '2', type: 'image/png', id: '<ok>', size: 200 },
+        // Reported encoded size exceeds maxBytes (1000) * 1.4 = 1400 -> must never be requested
+        { part: '3', type: 'image/png', id: '<too-big-reported>', size: 2000 },
+        // Server under-reports size, but decoded payload exceeds maxBytes -> must be dropped without fallback
+        { part: '4', type: 'image/png', id: '<too-big-decoded>', size: 500 }
+      ]
+    }
+    const downloadManySpy = vi.fn().mockResolvedValue({
+      '2': { meta: { contentType: 'image/png' }, content: Buffer.alloc(100, 1) },
+      '4': { meta: { contentType: 'image/png' }, content: Buffer.alloc(1200, 2) }
+    })
+    const downloadSpy = vi.fn()
+    const client = {
+      fetch: makeHeaderFetch(matchingHeaders),
+      fetchOne: vi.fn().mockResolvedValue({ uid: 42, bodyStructure }),
+      downloadMany: downloadManySpy,
+      download: downloadSpy
+    } as unknown as ImapFlow
+
+    const result = await fetchImapInlineImagesWithClient(client, {
+      uid: 42,
+      contentIds: new Set(['ok', 'too-big-reported', 'too-big-decoded']),
+      maxBytes: 1000,
+      known
+    })
+
+    expect(downloadManySpy).toHaveBeenCalledTimes(1)
+    expect(downloadManySpy).toHaveBeenCalledWith('42', ['2', '4'], { uid: true })
+    expect(downloadSpy).not.toHaveBeenCalled()
+    expect(result?.size).toBe(1)
+    expect(result?.has('ok')).toBe(true)
+    expect(result?.has('too-big-reported')).toBe(false)
+    expect(result?.has('too-big-decoded')).toBe(false)
+  })
+
+  it('runs isKnownMessage first and skips bodyStructure and downloads when message identity does not match', async () => {
+    const wrongHeaders = Buffer.from('Message-ID: <someone-else@evil.example>\r\nFrom: Other <other@evil.example>\r\n\r\n', 'utf8')
+    const fetchSpy = makeHeaderFetch(wrongHeaders)
+    const fetchOneSpy = vi.fn()
+    const downloadManySpy = vi.fn()
+    const downloadSpy = vi.fn()
+    const client = {
+      fetch: fetchSpy,
+      fetchOne: fetchOneSpy,
+      downloadMany: downloadManySpy,
+      download: downloadSpy
+    } as unknown as ImapFlow
+
+    const result = await fetchImapInlineImagesWithClient(client, {
+      uid: 42,
+      contentIds: new Set(['logo']),
+      maxBytes: 4 * 1024 * 1024,
+      known
+    })
+
+    expect(result).toBeNull()
+    expect(fetchSpy).toHaveBeenCalledTimes(1)
+    expect(fetchOneSpy).not.toHaveBeenCalled()
+    expect(downloadManySpy).not.toHaveBeenCalled()
+    expect(downloadSpy).not.toHaveBeenCalled()
+  })
+
+  it('falls back to 4 MB chunked client.download when downloadMany is unavailable, fails, or omits a part', async () => {
+    const bodyStructure: MessageStructureObject = {
+      type: 'multipart/related',
+      childNodes: [
+        { part: '2', type: 'image/png', id: '<a>', size: 100 },
+        { part: '3', type: 'image/png', id: '<b>', size: 100 }
+      ]
+    }
+
+    // 1) downloadMany unavailable
+    const downloadSpy1 = vi.fn().mockImplementation(async (_uid: string, part: string) => ({
+      content: Readable.from([Buffer.from(`fallback-${part}`)])
+    }))
+    const clientWithoutMany = {
+      fetch: makeHeaderFetch(matchingHeaders),
+      fetchOne: vi.fn().mockResolvedValue({ uid: 42, bodyStructure }),
+      download: downloadSpy1
+    } as unknown as ImapFlow
+
+    const res1 = await fetchImapInlineImagesWithClient(clientWithoutMany, {
+      uid: 42,
+      contentIds: new Set(['a', 'b']),
+      maxBytes: 1024,
+      known
+    })
+    expect(res1?.get('a')?.toString('utf8')).toBe('fallback-2')
+    expect(res1?.get('b')?.toString('utf8')).toBe('fallback-3')
+    expect(downloadSpy1).toHaveBeenCalledWith('42', '2', {
+      uid: true,
+      maxBytes: 1025,
+      chunkSize: IMAP_DOWNLOAD_CHUNK_BYTES
+    })
+
+    // 2) downloadMany omits part '3'
+    const downloadSpy2 = vi.fn().mockResolvedValue({
+      content: Readable.from([Buffer.from('recovered-3')])
+    })
+    const clientPartialMany = {
+      fetch: makeHeaderFetch(matchingHeaders),
+      fetchOne: vi.fn().mockResolvedValue({ uid: 42, bodyStructure }),
+      downloadMany: vi.fn().mockResolvedValue({
+        '2': { meta: { contentType: 'image/png' }, content: Buffer.from('batch-2') },
+        '3': { meta: { contentType: 'image/png' }, content: null }
+      }),
+      download: downloadSpy2
+    } as unknown as ImapFlow
+
+    const res2 = await fetchImapInlineImagesWithClient(clientPartialMany, {
+      uid: 42,
+      contentIds: new Set(['a', 'b']),
+      maxBytes: 1024,
+      known
+    })
+    expect(res2?.get('a')?.toString('utf8')).toBe('batch-2')
+    expect(res2?.get('b')?.toString('utf8')).toBe('recovered-3')
+    expect(downloadSpy2).toHaveBeenCalledTimes(1)
+    expect(downloadSpy2).toHaveBeenCalledWith('42', '3', {
+      uid: true,
+      maxBytes: 1025,
+      chunkSize: IMAP_DOWNLOAD_CHUNK_BYTES
+    })
+
+    // 3) downloadMany throws
+    const downloadSpy3 = vi.fn().mockImplementation(async (_uid: string, part: string) => ({
+      content: Readable.from([Buffer.from(`retry-${part}`)])
+    }))
+    const clientThrowingMany = {
+      fetch: makeHeaderFetch(matchingHeaders),
+      fetchOne: vi.fn().mockResolvedValue({ uid: 42, bodyStructure }),
+      downloadMany: vi.fn().mockRejectedValue(new Error('BAD multi-part fetch unsupported')),
+      download: downloadSpy3
+    } as unknown as ImapFlow
+
+    const res3 = await fetchImapInlineImagesWithClient(clientThrowingMany, {
+      uid: 42,
+      contentIds: new Set(['a', 'b']),
+      maxBytes: 1024,
+      known
+    })
+    expect(res3?.get('a')?.toString('utf8')).toBe('retry-2')
+    expect(res3?.get('b')?.toString('utf8')).toBe('retry-3')
+    expect(downloadSpy3).toHaveBeenCalledTimes(2)
   })
 })
