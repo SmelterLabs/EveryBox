@@ -4,6 +4,7 @@ import { useAppStore } from '../store/useAppStore'
 import { ThreadReader } from './ThreadReader'
 import { Composer } from './Composer'
 import { ConfirmModal } from './ConfirmModal'
+import { UndoToast } from './UndoToast'
 import { AccountBadge } from './AccountIcon'
 import {
   hasBlockingOverlay,
@@ -253,60 +254,15 @@ export const PopoutThreadWindow: React.FC<{ threadId: string }> = ({ threadId })
       <Composer />
       <ConfirmModal dialog={confirmDialog} onClose={closeConfirm} />
       {toast && (
-        <div
-          className="fixed bottom-5 left-1/2 z-50 flex -translate-x-1/2 items-center gap-3 rounded-xl border px-4 py-2.5 text-[13px] shadow-2xl"
-          style={{
-            background: 'var(--bg-elevated)',
-            borderColor: 'var(--border-strong)'
+        <UndoToast
+          toast={toast}
+          onUndo={() => {
+            void performUndo()
           }}
-        >
-          <span>{toast.message}</span>
-          {toast.undo && (
-            <button
-              key={toast.id}
-              onClick={() => {
-                void performUndo()
-              }}
-              className="relative overflow-visible rounded-lg px-3.5 py-1 text-[13px] font-semibold transition hover:opacity-90"
-              style={{ background: 'var(--accent-soft)', color: 'var(--accent-text)' }}
-            >
-              <svg
-                className="pointer-events-none absolute inset-0 h-full w-full"
-                preserveAspectRatio="none"
-                aria-hidden="true"
-              >
-                <rect
-                  x="1"
-                  y="1"
-                  width="calc(100% - 2px)"
-                  height="calc(100% - 2px)"
-                  rx="7"
-                  ry="7"
-                  fill="none"
-                  stroke="var(--border-strong)"
-                  strokeWidth="1.5"
-                  opacity="0.25"
-                />
-                <rect
-                  x="1"
-                  y="1"
-                  width="calc(100% - 2px)"
-                  height="calc(100% - 2px)"
-                  rx="7"
-                  ry="7"
-                  pathLength={100}
-                  fill="none"
-                  stroke="var(--accent)"
-                  strokeWidth="2"
-                  strokeLinecap="round"
-                  className="undo-fuse-stroke"
-                  style={{ animationDuration: `${toast.durationMs}ms` }}
-                />
-              </svg>
-              <span className="relative z-10">Undo</span>
-            </button>
-          )}
-        </div>
+          positionClassName="bottom-5 left-1/2 -translate-x-1/2"
+          className="gap-3 text-[13px] shadow-2xl"
+          style={{ background: 'var(--bg-elevated)' }}
+        />
       )}
     </div>
   )

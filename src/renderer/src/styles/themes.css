@@ -564,21 +564,52 @@ textarea:focus-visible,
   }
 }
 
-@keyframes undo-fuse-burn {
+/* Compositor-only Undo toast countdown bar (transform: scaleX avoids main-thread style/paint passes) */
+.undo-toast {
+  overflow: hidden;
+  border-radius: var(--toast-radius, 0.75rem);
+}
+
+[data-ui-theme="outlook-classic"] .undo-toast {
+  --toast-radius: 0.5rem;
+}
+
+@keyframes undo-toast-countdown {
   from {
-    stroke-dashoffset: 0;
+    transform: scaleX(1);
   }
   to {
-    stroke-dashoffset: 100;
+    transform: scaleX(0);
   }
 }
 
-.undo-fuse-stroke {
-  stroke-dasharray: 100;
-  stroke-dashoffset: 0;
-  animation-name: undo-fuse-burn;
+.undo-toast-track {
+  position: absolute;
+  inset-inline: 0;
+  bottom: 0;
+  height: 3px;
+  pointer-events: none;
+  background: color-mix(in srgb, var(--border-strong) 45%, transparent);
+}
+
+.undo-toast-bar {
+  width: 100%;
+  height: 100%;
+  background: var(--accent);
+  transform-origin: left center;
+  will-change: transform;
+  animation-name: undo-toast-countdown;
+  animation-duration: var(--undo-toast-duration, 5000ms);
   animation-timing-function: linear;
   animation-fill-mode: forwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .undo-toast-bar {
+    animation-name: none;
+    animation: none;
+    will-change: auto;
+  }
 }
 
 /* Calendar split-pane handle & event card polish across all themes */
