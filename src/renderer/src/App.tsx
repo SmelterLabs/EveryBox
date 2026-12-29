@@ -31,6 +31,7 @@ import { SettingsModal } from './components/SettingsModal'
 import { ConfirmModal } from './components/ConfirmModal'
 import { ShortcutHelpModal } from './components/ShortcutHelpModal'
 import { CursorFeedbackPill } from './components/CursorFeedbackPill'
+import { UndoToast } from './components/UndoToast'
 import { AccountBadge } from './components/AccountIcon'
 import { DemoModeBanner } from './components/DemoModeBanner'
 import { RunningVersionBadge, UpdateAvailableButton, UpdateProgressBanner } from './components/UpdateControls'
@@ -709,68 +710,15 @@ export const App: React.FC = () => {
 
       {/* Bottom-Left Translucent Undo / Notification Toast */}
       {toast && (
-        <div
-          role="status"
-          aria-live="polite"
-          className={`fixed ${toastBottomClass} left-5 z-50 flex items-center gap-3.5 rounded-xl border px-4 py-2.5 text-[13.5px] font-medium shadow-xl backdrop-blur-md`}
-          style={{
-            background: 'color-mix(in srgb, var(--bg-elevated) 92%, transparent)',
-            borderColor: 'var(--border-strong)'
+        <UndoToast
+          toast={toast}
+          onUndo={() => {
+            void performUndo()
           }}
-        >
-          <span>{toast.message}</span>
-          {toast.undo && (
-            <button
-              key={toast.id}
-              onClick={() => {
-                void performUndo()
-              }}
-              className="relative inline-flex items-center gap-1.5 overflow-visible rounded-lg px-3.5 py-1 text-[13px] font-semibold transition hover:opacity-90"
-              style={{ background: 'var(--accent-soft)', color: 'var(--accent-text)' }}
-              title={`Undo (${undoShortcutLabel})`}
-            >
-              <svg
-                className="pointer-events-none absolute inset-0 h-full w-full"
-                preserveAspectRatio="none"
-                aria-hidden="true"
-              >
-                <rect
-                  x="1"
-                  y="1"
-                  width="calc(100% - 2px)"
-                  height="calc(100% - 2px)"
-                  rx="7"
-                  ry="7"
-                  fill="none"
-                  stroke="var(--border-strong)"
-                  strokeWidth="1.5"
-                  opacity="0.25"
-                />
-                <rect
-                  x="1"
-                  y="1"
-                  width="calc(100% - 2px)"
-                  height="calc(100% - 2px)"
-                  rx="7"
-                  ry="7"
-                  pathLength={100}
-                  fill="none"
-                  stroke="var(--accent)"
-                  strokeWidth="2"
-                  strokeLinecap="round"
-                  className="undo-fuse-stroke"
-                  style={{ animationDuration: `${toast.durationMs}ms` }}
-                />
-              </svg>
-              <span className="relative z-10">{toast.actionLabel || 'Undo'}</span>
-              {!toast.actionLabel && (
-                <span className="relative z-10 text-[10.5px] font-medium opacity-70">
-                  {undoShortcutLabel}
-                </span>
-              )}
-            </button>
-          )}
-        </div>
+          shortcutLabel={undoShortcutLabel}
+          positionClassName={`${toastBottomClass} left-5`}
+          className="gap-3.5 text-[13.5px] font-medium shadow-xl backdrop-blur-md"
+        />
       )}
 
       {/* Persistent Remote Mutation Failure Banner (visible across all shells) */}
