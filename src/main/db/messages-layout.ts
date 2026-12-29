@@ -73,7 +73,11 @@ const SYNC_INDEXES: [name: string, definition: string][] = [
   ['idx_messages_unjudged_sender', `messages(account_id, date DESC) WHERE ${UNJUDGED_SENDER_SQL}`],
   ['idx_messages_with_files', 'messages(account_id, id, remote_id) WHERE has_attachments = 1'],
   // folder_role leads although it is always 'sent': without it SQLite prefers idx_messages_sent_folder and sorts
-  ['idx_messages_sent_date', "messages(folder_role, date DESC) WHERE is_sent = 1 AND folder_role = 'sent'"]
+  ['idx_messages_sent_date', "messages(folder_role, date DESC) WHERE is_sent = 1 AND folder_role = 'sent'"],
+  // Covers date-window analytics and daily volume queries without reading message rows
+  ['idx_messages_date_cover', 'messages(date, account_id, folder_role, is_sent, is_read, thread_id)'],
+  // Covers thread->message id lookups for newest-first common-word FTS search
+  ['idx_messages_thread_id_id', 'messages(thread_id, id)']
 ]
 
 function missingSyncIndexes(db: DatabaseSync): [name: string, definition: string][] {

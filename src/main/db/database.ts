@@ -83,6 +83,8 @@ const SUBJECTLESS_THREAD_SQL = "LOWER(TRIM(COALESCE(remote_thread_id, ''))) IN (
 
 const SEARCH_INDEX_STATE = 'search_index_state'
 const TIDY_PAGES = 32
+// When an FTS query matches at least this many messages, walking threads newest-first beats hydrating every FTS hit.
+const SEARCH_WALK_FROM = 1000
 
 // 320 characters is the longest address there is; checking a far longer one takes time that grows with its square
 function isContactAddress(email: string): boolean {
@@ -3809,8 +3811,19 @@ export class GlassmailDB {
       ? () => (seenPeople ??= this.peopleOnMessages(visibleMessage, accountIds || []).filter((p) => !isSenderHidden?.(p.email)))
       : undefined
 
+    const ftsSafe = (parsed.textQuery || '').trim()
+      ? parsed.textQuery
+          .trim()
+          .replace(/["'*]/g, ' ')
+          .split(/\s+/)
+          .filter(Boolean)
+          .map((w) => `"${w}"*`)
+          .join(' AND ')
+      : ''
+
     if (accountIds && accountIds.length > 0) {
-      where.push(`t.account_id IN (${accountIds.map(() => '?').join(',')})`)
+      // +t.account_id keeps SQLite on the FTS lookup (few hits) or idx_threads_date (many hits) instead of sorting every thread of the account
+      where.push(`${ftsSafe ? '+' : ''}t.account_id IN (${accountIds.map(() => '?').join(',')})`)
       params.push(...accountIds)
     }
     // A person is matched by what was typed and by the addresses of contacts with that name (see personPatterns)
@@ -3872,20 +3885,26 @@ export class GlassmailDB {
     if (parsed.isUnread) {
       where.push(hiddenFolders ? visibleOne('m.is_read = 0') : 't.is_read = 0')
     }
-    if (parsed.textQuery.trim()) {
-      const ftsSafe = parsed.textQuery
-        .trim()
-        .replace(/["'*]/g, ' ')
-        .split(/\s+/)
-        .filter(Boolean)
-        .map((w) => `"${w}"*`)
-        .join(' AND ')
-      if (ftsSafe) {
+    if (ftsSafe) {
+      const ftsHits = (
+        this.db
+          .prepare('SELECT COUNT(*) AS n FROM (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ? LIMIT ?)')
+          .get(ftsSafe, SEARCH_WALK_FROM) as { n: number }
+      ).n
+      if (ftsHits >= SEARCH_WALK_FROM) {
+        where.push(
+          `+t.id IN (SELECT k.thread_id FROM messages k CROSS JOIN messages_fts_rowids r ON r.message_id = k.id${
+            hiddenFolders?.length ? ' CROSS JOIN messages m ON m.id = k.id' : ''
+          } WHERE k.thread_id = t.id AND r.fts_rowid IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?)${
+            hiddenFolders?.length ? ` AND ${visibleMessage}` : ''
+          })`
+        )
+      } else {
         where.push(
           `t.id IN (SELECT m.thread_id FROM messages_fts JOIN messages m ON m.id = messages_fts.message_id WHERE messages_fts MATCH ? AND ${visibleMessage})`
         )
-        params.push(ftsSafe)
       }
+      params.push(ftsSafe)
     }
 
     const sql = `
@@ -3903,7 +3922,7 @@ export class GlassmailDB {
         ) AS latest_external_from_json,
         EXISTS (SELECT 1 FROM messages md WHERE md.thread_id = t.id AND md.is_draft = 1) AS has_draft
       FROM threads t
-      JOIN accounts a ON a.id = t.account_id
+      CROSS JOIN accounts a ON a.id = t.account_id
       ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
       ORDER BY t.last_message_at DESC
       LIMIT 150
@@ -3927,7 +3946,7 @@ export class GlassmailDB {
   } {
     const accFilter =
       accountIds && accountIds.length > 0
-        ? ` AND m.account_id IN (${accountIds.map(() => '?').join(',')})`
+        ? ` AND +m.account_id IN (${accountIds.map(() => '?').join(',')})`
         : ''
     const accParams = accountIds && accountIds.length > 0 ? accountIds : []
 
@@ -3935,7 +3954,7 @@ export class GlassmailDB {
       .prepare(
         `SELECT m.is_sent, m.is_read, m.folder_role, a.email AS account_email
          FROM messages m
-         JOIN accounts a ON a.id = m.account_id
+         CROSS JOIN accounts a ON a.id = m.account_id
          WHERE m.date >= ? AND m.date <= ?
            AND m.folder_role NOT IN ('trash', 'junk')
            ${accFilter}`
@@ -3979,13 +3998,16 @@ export class GlassmailDB {
 
     const threadRows = this.db
       .prepare(
-        `SELECT DISTINCT t.*, a.color AS account_color, a.icon AS account_icon, a.email AS account_email
+        `SELECT t.*, a.color AS account_color, a.icon AS account_icon, a.email AS account_email
          FROM threads t
-         JOIN accounts a ON a.id = t.account_id
-         JOIN messages m ON m.thread_id = t.id
-         WHERE m.date >= ? AND m.date <= ?
-           AND m.folder_role NOT IN ('trash', 'junk')
-           ${accFilter}
+         CROSS JOIN accounts a ON a.id = t.account_id
+         WHERE t.id IN (
+           SELECT m.thread_id
+           FROM messages m
+           WHERE m.date >= ? AND m.date <= ?
+             AND m.folder_role NOT IN ('trash', 'junk')
+             ${accFilter}
+         )
          ORDER BY t.last_message_at DESC
          LIMIT 40`
       )
@@ -4019,7 +4041,7 @@ export class GlassmailDB {
 
     const accFilter =
       accountIds && accountIds.length > 0
-        ? ` AND m.account_id IN (${accountIds.map(() => '?').join(',')})`
+        ? ` AND +m.account_id IN (${accountIds.map(() => '?').join(',')})`
         : ''
     const accParams = accountIds && accountIds.length > 0 ? accountIds : []
 
@@ -4027,7 +4049,7 @@ export class GlassmailDB {
       .prepare(
         `SELECT m.date, m.is_sent, m.is_read, m.folder_role, a.email AS account_email
          FROM messages m
-         JOIN accounts a ON a.id = m.account_id
+         CROSS JOIN accounts a ON a.id = m.account_id
          WHERE m.date >= ?
            AND m.folder_role NOT IN ('trash', 'junk')
            ${accFilter}`
