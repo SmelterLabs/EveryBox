@@ -504,7 +504,9 @@ describe('Desktop calendar sync error surfacing and persistence', () => {
     expect(db.getAccount(icsAcc.id)?.calendarSyncError).toContain('HTTP 404')
 
     // Subsequent successful sync clears calendar_sync_error and sets lastCalendarSyncAt
-    googleListMock.mockResolvedValueOnce({ data: { items: [], summary: 'Primary' } })
+    googleListMock
+      .mockResolvedValueOnce({ data: { nextSyncToken: 'tok-recovered' } })
+      .mockResolvedValueOnce({ data: { items: [], summary: 'Primary' } })
     importOutlookCalendarMock.mockResolvedValueOnce({ ok: true, imported: 2 })
     vi.stubGlobal(
       'fetch',

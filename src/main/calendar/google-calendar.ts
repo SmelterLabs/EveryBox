@@ -61,10 +61,10 @@ async function fetchGoogleCalendarSyncToken(
   calendar: ReturnType<typeof createCalendarClient>,
   calendarId: string
 ): Promise<string | undefined> {
-  try {
-    let pageToken: string | undefined
-    let pageCount = 0
-    while (pageCount < MAX_GCAL_PAGES) {
+  let pageToken: string | undefined
+  let pageCount = 0
+  while (pageCount < MAX_GCAL_PAGES) {
+    try {
       const res = await calendar.events.list({
         calendarId,
         maxResults: 2500,
@@ -77,9 +77,12 @@ async function fetchGoogleCalendarSyncToken(
       pageToken = data.nextPageToken || undefined
       pageCount += 1
       if (!pageToken) break
+    } catch (err) {
+      // Only swallow 400 (e.g., if a calendar rejects the fields/token query); propagate auth/network/5xx
+      // errors so real failures fail fast instead of issuing a second doomed windowed request.
+      if (googleErrorStatus(err) === 400) return undefined
+      throw err
     }
-  } catch {
-    // Best-effort: if token acquisition fails, the next pass simply falls back to a full windowed sync.
   }
   return undefined
 }
@@ -250,7 +253,7 @@ export async function syncGoogleCalendar(
   auth: OAuth2Client,
   db: GlassmailDB,
   options?: SyncGoogleCalendarOptions
-): Promise<{ synced: number; changed: boolean }> {
+): Promise<{ synced: number; changed: boolean; truncated: boolean }> {
   const calendar = createCalendarClient(auth)
   const now = options?.nowMs ?? Date.now()
 
@@ -273,17 +276,28 @@ export async function syncGoogleCalendar(
   const prevStateMap = mergeRange ? {} : readGoogleSyncStateMap(db, account.id)
   const workingStateMap: Record<string, GoogleCalendarSyncStateEntry> = { ...prevStateMap }
   const nextStateMap: Record<string, GoogleCalendarSyncStateEntry> = {}
+  const storedCalendarIds =
+    !mergeRange && typeof db.listCalendarIdsBySource === 'function'
+      ? db.listCalendarIdsBySource(account.id, 'google')
+      : []
   const removedCalendarIds = mergeRange
     ? []
-    : Object.keys(prevStateMap).filter((id) => !calendarIds.includes(id))
+    : Array.from(
+        new Set([
+          ...Object.keys(prevStateMap).filter((id) => !calendarIds.includes(id)),
+          ...storedCalendarIds.filter((id) => !calendarIds.includes(id))
+        ])
+      )
 
   const eventsByCalendar = new Map<string, Omit<CalendarEvent, 'accountColor' | 'accountEmail'>[]>()
   const skippedCalendars = new Set<string>()
   let totalSynced = 0
+  let anyTruncated = false
 
   // Sync 'primary' by default plus any explicitly opted-in user-owned secondary calendars.
-  // For regular full-window syncs, probe with the persisted syncToken first (without singleEvents/timeMin/timeMax/orderBy)
-  // so unchanged calendars skip the full download and SQLite rewrite until something changes or 6 hours pass.
+  // For regular full-window syncs, probe with the persisted unfiltered syncToken first (without
+  // singleEvents/timeMin/timeMax/orderBy) so unchanged calendars skip the full download and SQLite rewrite
+  // until something changes or 6 hours pass.
   for (const calendarId of calendarIds) {
     const prev = workingStateMap[calendarId]
     const canProbe =
@@ -327,19 +341,23 @@ export async function syncGoogleCalendar(
       }
     }
 
+    // Acquire the unfiltered syncToken BEFORE the windowed fetch so token minting and future probes always
+    // use the exact same unfiltered query shape, and any edit occurring during the windowed fetch triggers at
+    // most one harmless extra sync on the next pass rather than being missed.
+    const nextSyncToken = mergeRange ? undefined : await fetchGoogleCalendarSyncToken(calendar, calendarId)
+
     const calEvents: Omit<CalendarEvent, 'accountColor' | 'accountEmail'>[] = []
     let calSummary = calendarId === 'primary' ? account.name || account.email : calendarId
     let pageToken: string | undefined
     let pageCount = 0
-    let nextSyncToken: string | undefined
 
     while (pageCount < MAX_GCAL_PAGES) {
-      // Omit orderBy so Google can return nextSyncToken on the final page when supported; SQLite orders by start_at.
       const evRes = await calendar.events.list({
         calendarId,
         timeMin,
         timeMax,
         singleEvents: true,
+        orderBy: 'startTime',
         maxResults: 250,
         pageToken
       })
@@ -354,26 +372,17 @@ export async function syncGoogleCalendar(
       }
 
       pageToken = evRes.data.nextPageToken || undefined
-      if (!pageToken && evRes.data.nextSyncToken) {
-        nextSyncToken = evRes.data.nextSyncToken
-      }
       pageCount += 1
       if (!pageToken) break
     }
 
     const truncated = Boolean(pageToken)
+    if (truncated) anyTruncated = true
     eventsByCalendar.set(calendarId, calEvents)
     totalSynced += calEvents.length
 
-    if (!mergeRange && !truncated) {
-      if (!nextSyncToken) {
-        // Google Calendar omits nextSyncToken when timeMin/timeMax are supplied; acquire a lightweight
-        // unfiltered token (~120 bytes via fields filter) for future change-probes.
-        nextSyncToken = await fetchGoogleCalendarSyncToken(calendar, calendarId)
-      }
-      if (nextSyncToken) {
-        nextStateMap[calendarId] = { syncToken: nextSyncToken, lastFullSyncAt: now }
-      }
+    if (!mergeRange && !truncated && nextSyncToken) {
+      nextStateMap[calendarId] = { syncToken: nextSyncToken, lastFullSyncAt: now }
     }
   }
 
@@ -396,14 +405,14 @@ export async function syncGoogleCalendar(
     } else {
       writeRanges()
     }
-    return { synced: totalSynced, changed: totalSynced > 0 }
+    return { synced: totalSynced, changed: totalSynced > 0, truncated: anyTruncated }
   }
 
   if (eventsByCalendar.size === 0 && removedCalendarIds.length === 0) {
     if (JSON.stringify(nextStateMap) !== JSON.stringify(prevStateMap)) {
       writeGoogleSyncStateMap(db, account.id, nextStateMap)
     }
-    return { synced: 0, changed: false }
+    return { synced: 0, changed: false, truncated: false }
   }
 
   if (skippedCalendars.size === 0) {
@@ -448,7 +457,7 @@ export async function syncGoogleCalendar(
     writeGoogleSyncStateMap(db, account.id, nextStateMap)
   }
 
-  return { synced: totalSynced, changed: true }
+  return { synced: totalSynced, changed: true, truncated: anyTruncated }
 }
 
 function formatLocalYmd(ms: number): string {

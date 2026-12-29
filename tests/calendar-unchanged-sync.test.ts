@@ -97,41 +97,41 @@ afterEach(() => {
 })
 
 describe('Google Calendar syncToken change-probe and 6-hour cadence', () => {
-  it('omits orderBy, acquires syncToken, skips full download and DB rewrite when probe is empty, and runs full sync on change', async () => {
+  it('acquires unfiltered syncToken before the orderBy windowed fetch, skips full download when probe is empty, and runs full sync on change', async () => {
     const acc = makeAccount({ id: 'g-1', provider: 'gmail' })
     db.upsertAccount(acc)
     const now = Date.UTC(2026, 11, 20, 10, 0, 0)
     const eventStart = new Date(now + DAY).toISOString()
     const eventEnd = new Date(now + DAY + HOUR).toISOString()
 
-    // 1. Initial full windowed sync (simulating Google omitting nextSyncToken when timeMin/timeMax are sent)
+    // 1. Initial full sync: acquires unfiltered syncToken FIRST, then runs windowed singleEvents+orderBy fetch
     googleListMock
+      .mockResolvedValueOnce({
+        data: { nextSyncToken: 'sync-tok-1' }
+      })
       .mockResolvedValueOnce({
         data: {
           summary: 'Primary',
           items: [{ id: 'ev-1', summary: 'Roadmap', start: { dateTime: eventStart }, end: { dateTime: eventEnd } }]
         }
       })
-      .mockResolvedValueOnce({
-        data: { nextSyncToken: 'sync-tok-1' }
-      })
 
     const first = await syncGoogleCalendar(acc, {} as never, db, { nowMs: now })
-    expect(first).toEqual({ synced: 1, changed: true })
+    expect(first).toEqual({ synced: 1, changed: true, truncated: false })
     expect(googleListMock).toHaveBeenCalledTimes(2)
-    // Windowed call must omit orderBy so sync tokens remain compatible
-    expect(googleListMock.mock.calls[0][0]).not.toHaveProperty('orderBy')
-    expect(googleListMock.mock.calls[0][0]).toMatchObject({
-      calendarId: 'primary',
-      singleEvents: true,
-      maxResults: 250
-    })
-    // Lightweight token-acquisition call omits timeMin/timeMax/singleEvents/orderBy
-    expect(googleListMock.mock.calls[1][0]).toEqual({
+    // First call acquires the unfiltered syncToken BEFORE the windowed fetch (matching the probe's query shape)
+    expect(googleListMock.mock.calls[0][0]).toEqual({
       calendarId: 'primary',
       maxResults: 2500,
       fields: 'nextPageToken,nextSyncToken',
       pageToken: undefined
+    })
+    // Second call keeps singleEvents + orderBy: 'startTime' for deterministic windowed ordering
+    expect(googleListMock.mock.calls[1][0]).toMatchObject({
+      calendarId: 'primary',
+      singleEvents: true,
+      orderBy: 'startTime',
+      maxResults: 250
     })
 
     // 2. 5 minutes later: probe returns no changed items -> skip full download and DB rewrite
@@ -143,7 +143,7 @@ describe('Google Calendar syncToken change-probe and 6-hour cadence', () => {
     })
 
     const unchanged = await syncGoogleCalendar(acc, {} as never, db, { nowMs: now + 5 * 60_000 })
-    expect(unchanged).toEqual({ synced: 0, changed: false })
+    expect(unchanged).toEqual({ synced: 0, changed: false, truncated: false })
     expect(googleListMock).toHaveBeenCalledTimes(1)
     expect(googleListMock.mock.calls[0][0]).toEqual({
       calendarId: 'primary',
@@ -155,23 +155,23 @@ describe('Google Calendar syncToken change-probe and 6-hour cadence', () => {
     expect(replaceByIdSpy).not.toHaveBeenCalled()
     expect(db.getCalendarEventById('g-1|gcal|primary|ev-1')?.title).toBe('Roadmap')
 
-    // 3. 10 minutes later: probe reports a changed item -> runs full windowed sync & updates DB
+    // 3. 10 minutes later: probe reports a changed item -> acquires fresh token before full windowed sync & updates DB
     googleListMock.mockReset()
     googleListMock
       .mockResolvedValueOnce({ data: { items: [{ id: 'ev-1' }] } })
+      .mockResolvedValueOnce({ data: { nextSyncToken: 'sync-tok-2' } })
       .mockResolvedValueOnce({
         data: {
           summary: 'Primary',
           items: [
             { id: 'ev-1', summary: 'Roadmap Updated', start: { dateTime: eventStart }, end: { dateTime: eventEnd } }
-          ],
-          nextSyncToken: 'sync-tok-2'
+          ]
         }
       })
 
     const updated = await syncGoogleCalendar(acc, {} as never, db, { nowMs: now + 10 * 60_000 })
-    expect(updated).toEqual({ synced: 1, changed: true })
-    expect(googleListMock).toHaveBeenCalledTimes(2)
+    expect(updated).toEqual({ synced: 1, changed: true, truncated: false })
+    expect(googleListMock).toHaveBeenCalledTimes(3)
     expect(replaceSpy).toHaveBeenCalledTimes(1)
     expect(db.getCalendarEventById('g-1|gcal|primary|ev-1')?.title).toBe('Roadmap Updated')
   })
@@ -184,32 +184,34 @@ describe('Google Calendar syncToken change-probe and 6-hour cadence', () => {
     const eventEnd = new Date(now + DAY + HOUR).toISOString()
 
     // Seed initial syncToken
-    googleListMock.mockResolvedValueOnce({
-      data: {
-        summary: 'Primary',
-        items: [{ id: 'ev-1', summary: 'Initial', start: { dateTime: eventStart }, end: { dateTime: eventEnd } }],
-        nextSyncToken: 'expired-tok'
-      }
-    })
-    await syncGoogleCalendar(acc, {} as never, db, { nowMs: now })
-
-    // Next sync: probe fails with 410 Gone -> clears token and runs full sync
-    googleListMock.mockReset()
     googleListMock
-      .mockRejectedValueOnce({ code: 410, message: 'Sync token is no longer valid' })
+      .mockResolvedValueOnce({ data: { nextSyncToken: 'expired-tok' } })
       .mockResolvedValueOnce({
         data: {
           summary: 'Primary',
-          items: [{ id: 'ev-2', summary: 'Recovered', start: { dateTime: eventStart }, end: { dateTime: eventEnd } }],
-          nextSyncToken: 'fresh-tok'
+          items: [{ id: 'ev-1', summary: 'Initial', start: { dateTime: eventStart }, end: { dateTime: eventEnd } }]
+        }
+      })
+    await syncGoogleCalendar(acc, {} as never, db, { nowMs: now })
+
+    // Next sync: probe fails with 410 Gone -> clears token, fetches fresh token, and runs full windowed sync
+    googleListMock.mockReset()
+    googleListMock
+      .mockRejectedValueOnce({ code: 410, message: 'Sync token is no longer valid' })
+      .mockResolvedValueOnce({ data: { nextSyncToken: 'fresh-tok' } })
+      .mockResolvedValueOnce({
+        data: {
+          summary: 'Primary',
+          items: [{ id: 'ev-2', summary: 'Recovered', start: { dateTime: eventStart }, end: { dateTime: eventEnd } }]
         }
       })
 
     const recovered = await syncGoogleCalendar(acc, {} as never, db, { nowMs: now + 5 * 60_000 })
-    expect(recovered).toEqual({ synced: 1, changed: true })
-    expect(googleListMock).toHaveBeenCalledTimes(2)
+    expect(recovered).toEqual({ synced: 1, changed: true, truncated: false })
+    expect(googleListMock).toHaveBeenCalledTimes(3)
     expect(googleListMock.mock.calls[0][0]).toMatchObject({ syncToken: 'expired-tok' })
-    expect(googleListMock.mock.calls[1][0]).toMatchObject({ singleEvents: true, calendarId: 'primary' })
+    expect(googleListMock.mock.calls[1][0]).toMatchObject({ fields: 'nextPageToken,nextSyncToken' })
+    expect(googleListMock.mock.calls[2][0]).toMatchObject({ singleEvents: true, orderBy: 'startTime', calendarId: 'primary' })
     expect(db.getCalendarEventById('g-410|gcal|primary|ev-2')?.title).toBe('Recovered')
     expect(db.getCalendarEventById('g-410|gcal|primary|ev-1')).toBeNull()
 
@@ -217,7 +219,7 @@ describe('Google Calendar syncToken change-probe and 6-hour cadence', () => {
     googleListMock.mockReset()
     googleListMock.mockResolvedValueOnce({ data: { items: [], nextSyncToken: 'fresh-tok' } })
     const after = await syncGoogleCalendar(acc, {} as never, db, { nowMs: now + 10 * 60_000 })
-    expect(after).toEqual({ synced: 0, changed: false })
+    expect(after).toEqual({ synced: 0, changed: false, truncated: false })
     expect(googleListMock.mock.calls[0][0]).toMatchObject({ syncToken: 'fresh-tok' })
   })
 
@@ -228,50 +230,53 @@ describe('Google Calendar syncToken change-probe and 6-hour cadence', () => {
     const eventStart = new Date(now + DAY).toISOString()
     const eventEnd = new Date(now + DAY + HOUR).toISOString()
 
-    googleListMock.mockResolvedValueOnce({
-      data: {
-        summary: 'Primary',
-        items: [{ id: 'ev-1', summary: 'Standup', start: { dateTime: eventStart }, end: { dateTime: eventEnd } }],
-        nextSyncToken: 'tok-a'
-      }
-    })
+    googleListMock
+      .mockResolvedValueOnce({ data: { nextSyncToken: 'tok-a' } })
+      .mockResolvedValueOnce({
+        data: {
+          summary: 'Primary',
+          items: [{ id: 'ev-1', summary: 'Standup', start: { dateTime: eventStart }, end: { dateTime: eventEnd } }]
+        }
+      })
     await syncGoogleCalendar(acc, {} as never, db, { nowMs: now })
 
     // At +6 hours: skips probe and performs full windowed sync
     googleListMock.mockReset()
-    googleListMock.mockResolvedValueOnce({
-      data: {
-        summary: 'Primary',
-        items: [{ id: 'ev-1', summary: 'Standup', start: { dateTime: eventStart }, end: { dateTime: eventEnd } }],
-        nextSyncToken: 'tok-b'
-      }
-    })
+    googleListMock
+      .mockResolvedValueOnce({ data: { nextSyncToken: 'tok-b' } })
+      .mockResolvedValueOnce({
+        data: {
+          summary: 'Primary',
+          items: [{ id: 'ev-1', summary: 'Standup', start: { dateTime: eventStart }, end: { dateTime: eventEnd } }]
+        }
+      })
     const sixHoursLater = await syncGoogleCalendar(acc, {} as never, db, {
       nowMs: now + GOOGLE_CALENDAR_FULL_REFRESH_MS
     })
-    expect(sixHoursLater).toEqual({ synced: 1, changed: true })
-    expect(googleListMock).toHaveBeenCalledTimes(1)
+    expect(sixHoursLater).toEqual({ synced: 1, changed: true, truncated: false })
+    expect(googleListMock).toHaveBeenCalledTimes(2)
     expect(googleListMock.mock.calls[0][0]).not.toHaveProperty('syncToken')
-    expect(googleListMock.mock.calls[0][0]).toMatchObject({ singleEvents: true })
+    expect(googleListMock.mock.calls[1][0]).toMatchObject({ singleEvents: true, orderBy: 'startTime' })
 
     // Manual forceFull inside the 6-hour window also bypasses the probe
     googleListMock.mockReset()
-    googleListMock.mockResolvedValueOnce({
-      data: {
-        summary: 'Primary',
-        items: [{ id: 'ev-1', summary: 'Standup', start: { dateTime: eventStart }, end: { dateTime: eventEnd } }],
-        nextSyncToken: 'tok-c'
-      }
-    })
+    googleListMock
+      .mockResolvedValueOnce({ data: { nextSyncToken: 'tok-c' } })
+      .mockResolvedValueOnce({
+        data: {
+          summary: 'Primary',
+          items: [{ id: 'ev-1', summary: 'Standup', start: { dateTime: eventStart }, end: { dateTime: eventEnd } }]
+        }
+      })
     const forced = await syncGoogleCalendar(acc, {} as never, db, {
       nowMs: now + GOOGLE_CALENDAR_FULL_REFRESH_MS + 60_000,
       forceFull: true
     })
-    expect(forced).toEqual({ synced: 1, changed: true })
+    expect(forced).toEqual({ synced: 1, changed: true, truncated: false })
     expect(googleListMock.mock.calls[0][0]).not.toHaveProperty('syncToken')
   })
 
-  it('preserves unchanged calendars when only one calendar of a multi-calendar Google account changes', async () => {
+  it('preserves unchanged calendars when only one calendar changes and prunes deselected calendars even without a stored token', async () => {
     const acc = makeAccount({
       id: 'g-multi',
       provider: 'gmail',
@@ -282,59 +287,87 @@ describe('Google Calendar syncToken change-probe and 6-hour cadence', () => {
     const s = new Date(now + DAY).toISOString()
     const e = new Date(now + DAY + HOUR).toISOString()
 
+    // Seed primary with a syncToken, while team@ never obtained a token
     googleListMock
+      .mockResolvedValueOnce({ data: { nextSyncToken: 'tok-p' } })
       .mockResolvedValueOnce({
-        data: { summary: 'Primary', items: [{ id: 'p-1', summary: 'Primary Keep', start: { dateTime: s }, end: { dateTime: e } }], nextSyncToken: 'tok-p' }
+        data: { summary: 'Primary', items: [{ id: 'p-1', summary: 'Primary Keep', start: { dateTime: s }, end: { dateTime: e } }] }
       })
+      .mockResolvedValueOnce({ data: {} })
       .mockResolvedValueOnce({
-        data: { summary: 'Team', items: [{ id: 't-1', summary: 'Team v1', start: { dateTime: s }, end: { dateTime: e } }], nextSyncToken: 'tok-t' }
+        data: { summary: 'Team', items: [{ id: 't-1', summary: 'Team v1', start: { dateTime: s }, end: { dateTime: e } }] }
       })
     await syncGoogleCalendar(acc, {} as never, db, { nowMs: now })
 
-    // Primary probe is empty; team probe reports change
+    // Primary probe is empty; team has no token so it runs a full sync
     googleListMock.mockReset()
     googleListMock
       .mockResolvedValueOnce({ data: { items: [], nextSyncToken: 'tok-p' } })
-      .mockResolvedValueOnce({ data: { items: [{ id: 't-1' }] } })
+      .mockResolvedValueOnce({ data: {} })
       .mockResolvedValueOnce({
-        data: { summary: 'Team', items: [{ id: 't-1', summary: 'Team v2', start: { dateTime: s }, end: { dateTime: e } }], nextSyncToken: 'tok-t2' }
+        data: { summary: 'Team', items: [{ id: 't-1', summary: 'Team v2', start: { dateTime: s }, end: { dateTime: e } }] }
       })
 
     const res = await syncGoogleCalendar(acc, {} as never, db, { nowMs: now + 5 * 60_000 })
-    expect(res).toEqual({ synced: 1, changed: true })
+    expect(res).toEqual({ synced: 1, changed: true, truncated: false })
     expect(db.getCalendarEventById('g-multi|gcal|primary|p-1')?.title).toBe('Primary Keep')
     expect(db.getCalendarEventById('g-multi|gcal|team@group.calendar.google.com|t-1')?.title).toBe('Team v2')
+
+    // User deselects team@ (which NEVER had a persisted syncToken); primary probe is empty -> team@ events must still be deleted immediately
+    const accDeselected = { ...acc, googleCalendarIds: [] }
+    db.upsertAccount(accDeselected)
+    googleListMock.mockReset()
+    googleListMock.mockResolvedValueOnce({ data: { items: [], nextSyncToken: 'tok-p' } })
+
+    const afterDeselect = await syncGoogleCalendar(accDeselected, {} as never, db, { nowMs: now + 10 * 60_000 })
+    expect(afterDeselect).toEqual({ synced: 0, changed: true, truncated: false })
+    expect(db.getCalendarEventById('g-multi|gcal|primary|p-1')?.title).toBe('Primary Keep')
+    expect(db.getCalendarEventById('g-multi|gcal|team@group.calendar.google.com|t-1')).toBeNull()
   })
 
-  it('does not persist a syncToken when a Google Calendar sync is truncated at the page limit', async () => {
+  it('does not persist a syncToken and surfaces a truncation notice when a Google Calendar sync hits the page limit', async () => {
     const acc = makeAccount({ id: 'g-trunc', provider: 'gmail' })
     db.upsertAccount(acc)
+    db.saveSettings({ ...db.getSettings(), googleOAuthClientId: 'cid' })
+    const secrets = makeSecrets({
+      google_oauth_client_secret: 'csec',
+      'gmail_tokens:g-trunc': 'tok'
+    })
+    const manager = new CalendarManager(db, secrets)
     const now = Date.UTC(2026, 11, 20, 10, 0, 0)
     const s = new Date(now + DAY).toISOString()
     const e = new Date(now + DAY + HOUR).toISOString()
 
-    // Every page returns a nextPageToken so the loop hits MAX_GCAL_PAGES and truncates
-    googleListMock.mockResolvedValue({
-      data: {
-        summary: 'Primary',
-        items: [{ id: 'ev-p', summary: 'Paged', start: { dateTime: s }, end: { dateTime: e } }],
-        nextPageToken: 'still-more'
-      }
-    })
-    await syncGoogleCalendar(acc, {} as never, db, { nowMs: now })
+    // Token acquisition succeeds, then every windowed page returns nextPageToken so the loop hits MAX_GCAL_PAGES
+    googleListMock
+      .mockResolvedValueOnce({ data: { nextSyncToken: 'never-store-me' } })
+      .mockResolvedValue({
+        data: {
+          summary: 'Primary',
+          items: [{ id: 'ev-p', summary: 'Paged', start: { dateTime: s }, end: { dateTime: e } }],
+          nextPageToken: 'still-more'
+        }
+      })
+    const truncSync = await manager.syncAllCalendars({ nowMs: now })
+    expect(truncSync.errors).toHaveLength(1)
+    expect(truncSync.errors[0].error).toMatch(/left out/)
+    expect(db.getAccount(acc.id)?.calendarSyncError).toMatch(/left out/)
     expect(db.getRawKv(`gcal_sync_state:${acc.id}`)).toBeNull()
 
-    // Next sync runs a full windowed sync rather than probing with any token
+    // Next sync runs a full windowed sync rather than probing with any token, and clears the error once complete
     googleListMock.mockReset()
-    googleListMock.mockResolvedValueOnce({
-      data: {
-        summary: 'Primary',
-        items: [{ id: 'ev-p', summary: 'Complete', start: { dateTime: s }, end: { dateTime: e } }],
-        nextSyncToken: 'complete-tok'
-      }
-    })
-    const res = await syncGoogleCalendar(acc, {} as never, db, { nowMs: now + 5 * 60_000 })
-    expect(res).toEqual({ synced: 1, changed: true })
+    googleListMock
+      .mockResolvedValueOnce({ data: { nextSyncToken: 'complete-tok' } })
+      .mockResolvedValueOnce({
+        data: {
+          summary: 'Primary',
+          items: [{ id: 'ev-p', summary: 'Complete', start: { dateTime: s }, end: { dateTime: e } }]
+        }
+      })
+    const recovered = await manager.syncAllCalendars({ nowMs: now + 5 * 60_000 })
+    expect(recovered.errors).toEqual([])
+    expect(recovered.changed).toBe(true)
+    expect(db.getAccount(acc.id)?.calendarSyncError).toBeUndefined()
     expect(googleListMock.mock.calls[0][0]).not.toHaveProperty('syncToken')
   })
 })
@@ -514,13 +547,14 @@ describe('CalendarManager broadcast suppression, error-cleared broadcasts, and a
     const e = new Date(now + DAY + HOUR).toISOString()
 
     // Initial full sync -> changed: true
-    googleListMock.mockResolvedValueOnce({
-      data: {
-        summary: 'Primary',
-        items: [{ id: 'ev-1', summary: 'Sync', start: { dateTime: s }, end: { dateTime: e } }],
-        nextSyncToken: 'tok-1'
-      }
-    })
+    googleListMock
+      .mockResolvedValueOnce({ data: { nextSyncToken: 'tok-1' } })
+      .mockResolvedValueOnce({
+        data: {
+          summary: 'Primary',
+          items: [{ id: 'ev-1', summary: 'Sync', start: { dateTime: s }, end: { dateTime: e } }]
+        }
+      })
     const r1 = await manager.syncAllCalendars({ nowMs: now })
     expect(r1.changed).toBe(true)
     expect(shouldBroadcastCalendarSync(r1)).toBe(true)

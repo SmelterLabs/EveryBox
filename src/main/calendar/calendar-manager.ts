@@ -160,7 +160,14 @@ export class CalendarManager {
               })
               total += res.synced
               if (res.changed) accountDataChanged = true
-              this.db.updateAccountCalendarSyncState(account.id, null)
+              if (res.truncated) {
+                const notice = 'This Google calendar has more events than EveryBox can read at once. Some were left out.'
+                nextError = notice
+                recordError('google', notice)
+                this.db.updateAccountCalendarSyncState(account.id, notice)
+              } else {
+                this.db.updateAccountCalendarSyncState(account.id, null)
+              }
             } else if (account.provider === 'microsoft') {
               total += (await syncMicrosoftCalendar(account, createGraphClient(account.id, this.secrets), this.db)).synced
               accountDataChanged = true

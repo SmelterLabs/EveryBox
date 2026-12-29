@@ -1688,7 +1688,7 @@ export async function fetchImapAttachment(
 interface InlineImageCandidate {
   cid: string
   part: string
-  estimatedSize: number
+  reportedSize: number
 }
 
 async function downloadSingleInlineImagePart(
@@ -1753,10 +1753,7 @@ export async function fetchImapInlineImagesWithClient(
     if (seenParts.has(node.part)) continue
     seenCids.add(cid)
     seenParts.add(node.part)
-    // When BODYSTRUCTURE omits a part's size, budget the full encoded per-image cap so unsized parts cannot
-    // pack an unbounded number of megabytes into a single batched FETCH response.
-    const estimatedSize = reportedSize > 0 ? reportedSize : Math.ceil(encodedPerImageCap)
-    candidates.push({ cid, part: node.part, estimatedSize })
+    candidates.push({ cid, part: node.part, reportedSize })
   }
 
   if (candidates.length === 0) return found
@@ -1772,17 +1769,19 @@ export async function fetchImapInlineImagesWithClient(
     let currentBatchBytes = 0
 
     for (const candidate of candidates) {
-      if (candidate.estimatedSize > maxBatchBytes) {
+      // Parts with a missing or zero BODYSTRUCTURE size (or larger than one batch cap) use the streaming
+      // single-part download path so maxBytes is enforced on the wire rather than buffering whole parts first.
+      if (!Number.isFinite(candidate.reportedSize) || candidate.reportedSize <= 0 || candidate.reportedSize > maxBatchBytes) {
         fallbackParts.push(candidate)
         continue
       }
-      if (currentBatch.length > 0 && currentBatchBytes + candidate.estimatedSize > maxBatchBytes) {
+      if (currentBatch.length > 0 && currentBatchBytes + candidate.reportedSize > maxBatchBytes) {
         batches.push(currentBatch)
         currentBatch = []
         currentBatchBytes = 0
       }
       currentBatch.push(candidate)
-      currentBatchBytes += candidate.estimatedSize
+      currentBatchBytes += candidate.reportedSize
     }
     if (currentBatch.length > 0) batches.push(currentBatch)
 

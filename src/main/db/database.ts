@@ -5074,6 +5074,13 @@ export class GlassmailDB {
     this.db.prepare('DELETE FROM calendar_events WHERE account_id = ? AND source = ?').run(accountId, source)
   }
 
+  listCalendarIdsBySource(accountId: string, source: CalendarEvent['source']): string[] {
+    const rows = this.db
+      .prepare('SELECT DISTINCT calendar_id FROM calendar_events WHERE account_id = ? AND source = ?')
+      .all(accountId, source) as { calendar_id: string }[]
+    return rows.map((r) => String(r.calendar_id))
+  }
+
   deleteCalendarEventsByCalendarId(accountId: string, calendarId: string): void {
     this.db.prepare('DELETE FROM calendar_events WHERE account_id = ? AND calendar_id = ?').run(accountId, calendarId)
   }

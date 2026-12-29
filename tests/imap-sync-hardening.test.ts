@@ -700,31 +700,49 @@ describe('IMAP inline image batching and safety bounds', () => {
     expect(downloadSpy).not.toHaveBeenCalled()
   })
 
-  it('budgets the encoded per-image cap for unsized BODYSTRUCTURE parts so they still split across batches', async () => {
-    const childNodes: MessageStructureObject[] = Array.from({ length: 5 }, (_, i) => ({
-      part: String(i + 2),
-      type: 'image/png',
-      id: `<unsized-${i}>`
+  it('routes unsized or zero-size BODYSTRUCTURE parts to streaming client.download so maxBytes is enforced on the wire', async () => {
+    const childNodes: MessageStructureObject[] = [
+      { part: '2', type: 'image/png', id: '<sized>', size: 500 },
+      { part: '3', type: 'image/png', id: '<missing-size>' },
+      { part: '4', type: 'image/png', id: '<zero-size>', size: 0 }
+    ]
+    const downloadManySpy = vi.fn().mockResolvedValue({
+      '2': { meta: { contentType: 'image/png' }, content: Buffer.from('sized-2') }
+    })
+    const downloadSpy = vi.fn().mockImplementation(async (_uid: string, part: string) => ({
+      content: Readable.from([Buffer.from(`streamed-${part}`)])
     }))
-    const downloadManySpy = vi.fn().mockImplementation(async (_uid: string, parts: string[]) =>
-      Object.fromEntries(parts.map((p) => [p, { meta: { contentType: 'image/png' }, content: Buffer.from(`u-${p}`) }]))
-    )
     const client = {
       fetch: makeHeaderFetch(matchingHeaders),
       fetchOne: vi.fn().mockResolvedValue({ uid: 42, bodyStructure: { type: 'multipart/related', childNodes } }),
       downloadMany: downloadManySpy,
-      download: vi.fn()
+      download: downloadSpy
     } as unknown as ImapFlow
 
     const result = await fetchImapInlineImagesWithClient(client, {
       uid: 42,
-      contentIds: new Set(Array.from({ length: 5 }, (_, i) => `unsized-${i}`)),
+      contentIds: new Set(['sized', 'missing-size', 'zero-size']),
       maxBytes: 4 * 1024 * 1024,
       known
     })
 
-    expect(result?.size).toBe(5)
-    expect(downloadManySpy.mock.calls.map((c) => c[1])).toEqual([['2', '3'], ['4', '5'], ['6']])
+    expect(result?.size).toBe(3)
+    expect(result?.get('sized')?.toString('utf8')).toBe('sized-2')
+    expect(result?.get('missing-size')?.toString('utf8')).toBe('streamed-3')
+    expect(result?.get('zero-size')?.toString('utf8')).toBe('streamed-4')
+    expect(downloadManySpy).toHaveBeenCalledTimes(1)
+    expect(downloadManySpy).toHaveBeenCalledWith('42', ['2'], { uid: true })
+    expect(downloadSpy).toHaveBeenCalledTimes(2)
+    expect(downloadSpy).toHaveBeenCalledWith('42', '3', {
+      uid: true,
+      maxBytes: 4 * 1024 * 1024 + 1,
+      chunkSize: IMAP_DOWNLOAD_CHUNK_BYTES
+    })
+    expect(downloadSpy).toHaveBeenCalledWith('42', '4', {
+      uid: true,
+      maxBytes: 4 * 1024 * 1024 + 1,
+      chunkSize: IMAP_DOWNLOAD_CHUNK_BYTES
+    })
   })
 
   it('rejects oversized parts before download and drops decoded buffers exceeding maxBytes without re-downloading', async () => {
