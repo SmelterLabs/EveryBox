@@ -161,8 +161,10 @@ describe('messages table layout', () => {
     ).map((r) => r.name)
     expect(indexes.sort()).toEqual([
       'idx_messages_account_remote',
+      'idx_messages_date_cover',
       'idx_messages_sent_date',
       'idx_messages_thread_date',
+      'idx_messages_thread_id_id',
       'idx_messages_unjudged_sender',
       'idx_messages_with_files'
     ])
