@@ -1163,6 +1163,8 @@ export class GlassmailDB {
         `CREATE INDEX IF NOT EXISTS idx_messages_draft_sent_thread ON messages(thread_id, is_draft, is_sent) WHERE is_draft = 1 OR is_sent = 1`
       )
       this.db.exec(`CREATE INDEX IF NOT EXISTS idx_messages_account_remote ON messages(account_id, remote_id)`)
+      // Every IMAP sync lists an account's message ids; without this it reads each message's row to get them
+      this.db.exec(`CREATE INDEX IF NOT EXISTS idx_messages_account_id ON messages(account_id, id)`)
       this.db.exec(
         `CREATE INDEX IF NOT EXISTS idx_messages_account_message_id_header ON messages(account_id, message_id_header)`
       )
@@ -4628,11 +4630,12 @@ export class GlassmailDB {
     const hasAccounts = Boolean(accountIds && accountIds.length > 0)
     const placeholders = hasAccounts ? accountIds!.map(() => '?').join(',') : ''
     const accParams = hasAccounts ? accountIds! : []
-    const msgAccFilter = hasAccounts ? `AND account_id IN (${placeholders})` : ''
     const schedAccFilter = hasAccounts ? `AND account_id IN (${placeholders})` : ''
     const threadWhere = hasAccounts ? `WHERE t.account_id IN (${placeholders})` : ''
     const now = Date.now()
 
+    // The accounts are filtered on `threads` only: an account filter here is not in the index, so
+    // every sent or draft message would be read from disk each time the counts refresh.
     const sql = `
       WITH msg_flags AS (
         SELECT
@@ -4640,7 +4643,7 @@ export class GlassmailDB {
           MAX(is_draft) AS has_draft,
           MAX(is_sent = 1 AND folder_role NOT IN ('trash', 'junk')) AS has_sent
         FROM messages
-        WHERE (is_draft = 1 OR is_sent = 1) ${msgAccFilter}
+        WHERE is_draft = 1 OR is_sent = 1
         GROUP BY thread_id
       )
       SELECT
@@ -4670,7 +4673,7 @@ export class GlassmailDB {
 
     const row = this.db
       .prepare(sql)
-      .get(...accParams, now, now, now, now, now, now, ...accParams, ...accParams) as Record<string, unknown>
+      .get(now, now, now, now, now, now, ...accParams, ...accParams) as Record<string, unknown>
 
     return {
       inbox: Number(row.inbox || 0),

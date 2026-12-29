@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Fixed
+- **Fewer freezes on a busy computer:** Refreshing the unread counts and checking an IMAP account for new mail now read far less from disk. With a large mailbox on a computer whose disk was busy, the window could stop responding while they ran.
 - **Date headings stay in order late in the month:** Mail from the first days of the current month now has its own **Earlier This Month** heading. It was listed under **Older**, which put that heading above **Last Month**.
 - **Forwarded mail keeps its attachments:** Forwarding an email now attaches the original's files, on the computer and on Android. They are listed before you send, and any of them can be removed. If a file cannot be fetched, EveryBox says so instead of leaving it out silently.
 - **Web addresses in Android mail are links:** An `https://` or `www.` address written as plain text in a message is now shown as a link and opens with a tap, as on the computer. In a message without formatting, the first 500 addresses become links.

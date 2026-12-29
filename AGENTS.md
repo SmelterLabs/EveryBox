@@ -20,7 +20,7 @@ EveryBox is a **public / commercial Windows desktop email and combined-calendar 
 - `npm run build` — production build to `out/`
 - `npm run package` — build Windows NSIS installer & portable `.exe` (`dist/`)
 - `npm run mcp` — run the built-in read-only local MCP server (`out/main/mcp-server.js`)
-- `launch-everybox.bat` — launch the built Electron app on Windows
+- `launch-everybox.bat` — launch the built Electron app on Windows. From a script, service or agent, run `explorer.exe launch-everybox.bat` instead: a program started by a scheduled task or service has low disk priority and passes it on, which freezes the app whenever the computer is busy
 
 ## Git, PRs & CI Workflow
 - Public repository remote: `origin` → `https://github.com/SmelterLabs/EveryBox.git` (branch `main`).
