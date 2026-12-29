@@ -19,6 +19,70 @@ import {
 } from './calendar-utils'
 
 const MAX_GCAL_PAGES = 20
+// Every Google calendar still gets a full windowed refresh at least every 6 hours so the rolling -30d..+90d window stays accurate.
+export const GOOGLE_CALENDAR_FULL_REFRESH_MS = 6 * 60 * 60 * 1000
+
+export interface GoogleCalendarSyncStateEntry {
+  syncToken: string
+  lastFullSyncAt: number
+}
+
+function gcalSyncStateKey(accountId: string): string {
+  return `gcal_sync_state:${accountId}`
+}
+
+function readGoogleSyncStateMap(db: GlassmailDB, accountId: string): Record<string, GoogleCalendarSyncStateEntry> {
+  if (typeof db.getRawKv !== 'function') return {}
+  const raw = db.getRawKv(gcalSyncStateKey(accountId))
+  if (!raw) return {}
+  try {
+    const parsed = JSON.parse(raw) as Record<string, GoogleCalendarSyncStateEntry>
+    return parsed && typeof parsed === 'object' ? parsed : {}
+  } catch {
+    return {}
+  }
+}
+
+function writeGoogleSyncStateMap(
+  db: GlassmailDB,
+  accountId: string,
+  map: Record<string, GoogleCalendarSyncStateEntry>
+): void {
+  if (typeof db.setRawKv !== 'function') return
+  db.setRawKv(gcalSyncStateKey(accountId), JSON.stringify(map))
+}
+
+function googleErrorStatus(err: unknown): number {
+  const e = err as { code?: number | string; status?: number; response?: { status?: number } }
+  return Number(e?.response?.status ?? e?.status ?? e?.code)
+}
+
+async function fetchGoogleCalendarSyncToken(
+  calendar: ReturnType<typeof createCalendarClient>,
+  calendarId: string
+): Promise<string | undefined> {
+  try {
+    let pageToken: string | undefined
+    let pageCount = 0
+    while (pageCount < MAX_GCAL_PAGES) {
+      const res = await calendar.events.list({
+        calendarId,
+        maxResults: 2500,
+        fields: 'nextPageToken,nextSyncToken',
+        pageToken
+      })
+      const data = res?.data
+      if (!data) return undefined
+      if (data.nextSyncToken) return data.nextSyncToken
+      pageToken = data.nextPageToken || undefined
+      pageCount += 1
+      if (!pageToken) break
+    }
+  } catch {
+    // Best-effort: if token acquisition fails, the next pass simply falls back to a full windowed sync.
+  }
+  return undefined
+}
 
 function safeHttpUrl(raw?: string | null): string | undefined {
   if (!raw) return undefined
@@ -70,6 +134,10 @@ export interface SyncGoogleCalendarOptions {
   calendarIds?: string[]
   /** When true, only replaces events within [timeMinMs, timeMaxMs] instead of wiping all Google events. */
   mergeRange?: boolean
+  /** When true, skips the syncToken change-probe and performs a full windowed sync. */
+  forceFull?: boolean
+  /** Optional current-time override for deterministic tests. */
+  nowMs?: number
 }
 
 function mapGoogleEventItem(
@@ -182,11 +250,12 @@ export async function syncGoogleCalendar(
   auth: OAuth2Client,
   db: GlassmailDB,
   options?: SyncGoogleCalendarOptions
-): Promise<{ synced: number }> {
+): Promise<{ synced: number; changed: boolean }> {
   const calendar = createCalendarClient(auth)
+  const now = options?.nowMs ?? Date.now()
 
-  const timeMinMs = options?.timeMinMs ?? Date.now() - 30 * 24 * 3600 * 1000
-  const timeMaxMs = options?.timeMaxMs ?? Date.now() + 90 * 24 * 3600 * 1000
+  const timeMinMs = options?.timeMinMs ?? now - 30 * 24 * 3600 * 1000
+  const timeMaxMs = options?.timeMaxMs ?? now + 90 * 24 * 3600 * 1000
   const timeMin = new Date(timeMinMs).toISOString()
   const timeMax = new Date(timeMaxMs).toISOString()
 
@@ -199,24 +268,78 @@ export async function syncGoogleCalendar(
   const calendarIds = Array.from(new Set(rawCalendarIds.map((c) => c.trim()).filter(Boolean)))
   if (calendarIds.length === 0) calendarIds.push('primary')
 
+  const mergeRange = Boolean(options?.mergeRange)
+  const forceFull = Boolean(options?.forceFull)
+  const prevStateMap = mergeRange ? {} : readGoogleSyncStateMap(db, account.id)
+  const workingStateMap: Record<string, GoogleCalendarSyncStateEntry> = { ...prevStateMap }
+  const nextStateMap: Record<string, GoogleCalendarSyncStateEntry> = {}
+  const removedCalendarIds = mergeRange
+    ? []
+    : Object.keys(prevStateMap).filter((id) => !calendarIds.includes(id))
+
   const eventsByCalendar = new Map<string, Omit<CalendarEvent, 'accountColor' | 'accountEmail'>[]>()
+  const skippedCalendars = new Set<string>()
   let totalSynced = 0
 
   // Sync 'primary' by default plus any explicitly opted-in user-owned secondary calendars.
-  // Paginate via nextPageToken so busy calendars never drop events beyond the first 250.
+  // For regular full-window syncs, probe with the persisted syncToken first (without singleEvents/timeMin/timeMax/orderBy)
+  // so unchanged calendars skip the full download and SQLite rewrite until something changes or 6 hours pass.
   for (const calendarId of calendarIds) {
+    const prev = workingStateMap[calendarId]
+    const canProbe =
+      !mergeRange &&
+      !forceFull &&
+      Boolean(prev?.syncToken) &&
+      Number.isFinite(prev?.lastFullSyncAt) &&
+      now >= prev.lastFullSyncAt &&
+      now - prev.lastFullSyncAt < GOOGLE_CALENDAR_FULL_REFRESH_MS
+
+    if (canProbe) {
+      try {
+        const probeRes = await calendar.events.list({
+          calendarId,
+          syncToken: prev.syncToken,
+          maxResults: 1,
+          fields: 'items(id),nextPageToken,nextSyncToken'
+        })
+        const probeData = probeRes?.data
+        const hasChanges =
+          !probeData ||
+          (probeData.items?.length ?? 0) > 0 ||
+          Boolean(probeData.nextPageToken)
+        if (!hasChanges) {
+          skippedCalendars.add(calendarId)
+          nextStateMap[calendarId] = {
+            syncToken: probeData.nextSyncToken || prev.syncToken,
+            lastFullSyncAt: prev.lastFullSyncAt
+          }
+          continue
+        }
+      } catch (err) {
+        const status = googleErrorStatus(err)
+        if (status === 410 || status === 400) {
+          // Expired or invalid syncToken: clear immediately and fall back to a full windowed sync.
+          delete workingStateMap[calendarId]
+          writeGoogleSyncStateMap(db, account.id, workingStateMap)
+        } else {
+          throw err
+        }
+      }
+    }
+
     const calEvents: Omit<CalendarEvent, 'accountColor' | 'accountEmail'>[] = []
     let calSummary = calendarId === 'primary' ? account.name || account.email : calendarId
     let pageToken: string | undefined
     let pageCount = 0
+    let nextSyncToken: string | undefined
 
     while (pageCount < MAX_GCAL_PAGES) {
+      // Omit orderBy so Google can return nextSyncToken on the final page when supported; SQLite orders by start_at.
       const evRes = await calendar.events.list({
         calendarId,
         timeMin,
         timeMax,
         singleEvents: true,
-        orderBy: 'startTime',
         maxResults: 250,
         pageToken
       })
@@ -231,15 +354,30 @@ export async function syncGoogleCalendar(
       }
 
       pageToken = evRes.data.nextPageToken || undefined
+      if (!pageToken && evRes.data.nextSyncToken) {
+        nextSyncToken = evRes.data.nextSyncToken
+      }
       pageCount += 1
       if (!pageToken) break
     }
 
+    const truncated = Boolean(pageToken)
     eventsByCalendar.set(calendarId, calEvents)
     totalSynced += calEvents.length
+
+    if (!mergeRange && !truncated) {
+      if (!nextSyncToken) {
+        // Google Calendar omits nextSyncToken when timeMin/timeMax are supplied; acquire a lightweight
+        // unfiltered token (~120 bytes via fields filter) for future change-probes.
+        nextSyncToken = await fetchGoogleCalendarSyncToken(calendar, calendarId)
+      }
+      if (nextSyncToken) {
+        nextStateMap[calendarId] = { syncToken: nextSyncToken, lastFullSyncAt: now }
+      }
+    }
   }
 
-  if (options?.mergeRange) {
+  if (mergeRange) {
     const writeRanges = () => {
       for (const [calendarId, calEvents] of eventsByCalendar.entries()) {
         db.replaceCalendarEventsInRange(account.id, calendarId, timeMinMs, timeMaxMs, () => {
@@ -258,7 +396,17 @@ export async function syncGoogleCalendar(
     } else {
       writeRanges()
     }
-  } else {
+    return { synced: totalSynced, changed: totalSynced > 0 }
+  }
+
+  if (eventsByCalendar.size === 0 && removedCalendarIds.length === 0) {
+    if (JSON.stringify(nextStateMap) !== JSON.stringify(prevStateMap)) {
+      writeGoogleSyncStateMap(db, account.id, nextStateMap)
+    }
+    return { synced: 0, changed: false }
+  }
+
+  if (skippedCalendars.size === 0) {
     const allEvents: Omit<CalendarEvent, 'accountColor' | 'accountEmail'>[] = []
     for (const calEvents of eventsByCalendar.values()) {
       allEvents.push(...calEvents)
@@ -271,9 +419,36 @@ export async function syncGoogleCalendar(
         db.upsertCalendarEvent(ev)
       }
     }
+  } else {
+    const writeChanged = () => {
+      for (const [calendarId, calEvents] of eventsByCalendar.entries()) {
+        if (typeof db.replaceCalendarEventsByCalendarId === 'function') {
+          db.replaceCalendarEventsByCalendarId(account.id, calendarId, calEvents)
+        } else {
+          db.deleteCalendarEventsByCalendarId(account.id, calendarId)
+          for (const ev of calEvents) {
+            db.upsertCalendarEvent(ev)
+          }
+        }
+      }
+      for (const removedId of removedCalendarIds) {
+        if (typeof db.deleteCalendarEventsByCalendarId === 'function') {
+          db.deleteCalendarEventsByCalendarId(account.id, removedId)
+        }
+      }
+    }
+    if (typeof db.runTransaction === 'function') {
+      db.runTransaction(writeChanged)
+    } else {
+      writeChanged()
+    }
   }
 
-  return { synced: totalSynced }
+  if (JSON.stringify(nextStateMap) !== JSON.stringify(prevStateMap)) {
+    writeGoogleSyncStateMap(db, account.id, nextStateMap)
+  }
+
+  return { synced: totalSynced, changed: true }
 }
 
 function formatLocalYmd(ms: number): string {

@@ -176,7 +176,7 @@ describe('Desktop CalDAV metadata, remote-first deletes, and recurring series cl
     ])
 
     const syncRes = await syncImapAccountCalendars(acc, secrets, db)
-    expect(syncRes).toEqual({ synced: 1, errors: [] })
+    expect(syncRes).toEqual({ synced: 1, changed: true, errors: [] })
 
     const stored = db.listCalendarEvents(startMs - DAY, startMs + 2 * DAY, [acc.id])
     expect(stored).toHaveLength(1)

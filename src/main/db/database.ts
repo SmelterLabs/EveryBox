@@ -1879,7 +1879,16 @@ export class GlassmailDB {
       ]) {
         this.db.prepare(`DELETE FROM ${table} WHERE account_id = ?`).run(id)
       }
-      for (const kind of ['imap_folder_state', 'imap_auth_servers', 'outlook_auth_servers', 'outlook_first_read', 'microsoft_delta']) {
+      for (const kind of [
+        'imap_folder_state',
+        'imap_auth_servers',
+        'outlook_auth_servers',
+        'outlook_first_read',
+        'microsoft_delta',
+        'gcal_sync_state',
+        'caldav_sync_state',
+        'ics_sync_state'
+      ]) {
         this.db
           .prepare("DELETE FROM kv_settings WHERE key = ?1 OR substr(key, 1, length(?1) + 1) = ?1 || ':'")
           .run(`${kind}:${id}`)
