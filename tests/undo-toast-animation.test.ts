@@ -87,6 +87,7 @@ describe('Undo toast compositor-only animation CSS contract', () => {
     expect(toastMatch![1]).toContain('overflow: hidden')
 
     expect(css).toMatch(/@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{[\s\S]*?\.undo-toast-bar\s*\{[\s\S]*?animation(?:-name)?:\s*none/)
+    expect(css).toMatch(/\[data-ui-theme="outlook-classic"\]\s*\.undo-toast\s*\{[\s\S]*?--toast-radius:\s*0\.5rem/)
   })
 
   it('removes all undo-fuse-stroke references from renderer sources', () => {
@@ -243,7 +244,7 @@ describe('UndoToast component & shell integration', () => {
     expect(performUndo).toHaveBeenCalledTimes(1)
   })
 
-  it('renders the compositor Undo toast in PopoutThreadWindow without SVG', async () => {
+  it('renders the compositor Undo toast in PopoutThreadWindow without SVG and honors actionLabel + live region', async () => {
     const settings = makeSettings('everybox')
     installMockGlassmail(settings)
     useAppStore.setState({
@@ -252,8 +253,9 @@ describe('UndoToast component & shell integration', () => {
       selectThread: vi.fn(async () => undefined),
       toast: {
         id: 77,
-        message: 'Deleted email',
+        message: 'Sending email…',
         undo: async () => undefined,
+        actionLabel: 'Cancel send',
         durationMs: 5000
       }
     })
@@ -262,7 +264,10 @@ describe('UndoToast component & shell integration', () => {
 
     const toastEl = container.querySelector<HTMLDivElement>('[data-testid="undo-toast"]')
     expect(toastEl).not.toBeNull()
+    expect(toastEl?.getAttribute('role')).toBe('status')
+    expect(toastEl?.getAttribute('aria-live')).toBe('polite')
     expect(toastEl?.querySelector('svg')).toBeNull()
+    expect(toastEl?.querySelector('button')?.textContent).toBe('Cancel send')
     expect(container.querySelector<HTMLDivElement>('[data-testid="undo-toast-countdown-bar"]')?.style.animationDuration).toBe(
       '5000ms'
     )
