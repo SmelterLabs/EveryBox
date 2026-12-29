@@ -176,7 +176,7 @@ describe('Desktop CalDAV metadata, remote-first deletes, and recurring series cl
     ])
 
     const syncRes = await syncImapAccountCalendars(acc, secrets, db)
-    expect(syncRes).toEqual({ synced: 1, errors: [] })
+    expect(syncRes).toEqual({ synced: 1, changed: true, errors: [] })
 
     const stored = db.listCalendarEvents(startMs - DAY, startMs + 2 * DAY, [acc.id])
     expect(stored).toHaveLength(1)
@@ -504,7 +504,9 @@ describe('Desktop calendar sync error surfacing and persistence', () => {
     expect(db.getAccount(icsAcc.id)?.calendarSyncError).toContain('HTTP 404')
 
     // Subsequent successful sync clears calendar_sync_error and sets lastCalendarSyncAt
-    googleListMock.mockResolvedValueOnce({ data: { items: [], summary: 'Primary' } })
+    googleListMock
+      .mockResolvedValueOnce({ data: { nextSyncToken: 'tok-recovered' } })
+      .mockResolvedValueOnce({ data: { items: [], summary: 'Primary' } })
     importOutlookCalendarMock.mockResolvedValueOnce({ ok: true, imported: 2 })
     vi.stubGlobal(
       'fetch',

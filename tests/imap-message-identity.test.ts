@@ -16,6 +16,7 @@ const server = vi.hoisted(() => ({
   folders: [] as { path: string; specialUse?: string; uidValidity?: number; messages: Mail[] }[],
   options: {} as Record<string, unknown>,
   downloads: [] as { uids: string; source: unknown }[],
+  lastDownloadOpts: undefined as { uid?: boolean; maxBytes?: number; chunkSize?: number } | undefined,
   headerReads: 0,
   nextUid: 1000
 }))
@@ -93,7 +94,8 @@ vi.mock('imapflow', () => {
       for await (const m of this.fetch(uid, query, { uid: true })) return m
       return false
     }
-    async download(uid: string) {
+    async download(uid: string, _part?: string, opts?: { uid?: boolean; maxBytes?: number; chunkSize?: number }) {
+      server.lastDownloadOpts = opts
       const [m] = this.pick(uid, true)
       return { content: (async function* () { yield Buffer.from(`file of ${m.uid}`) })() }
     }
@@ -376,6 +378,7 @@ describe('files and copies come from the message that is open', () => {
     server.folders = [{ path: 'INBOX', messages: [pdf(5, '<real@example.org>')] }]
     await sync()
     expect((await open())?.toString()).toBe('file of 5')
+    expect(server.lastDownloadOpts?.chunkSize).toBe(4 * 1024 * 1024)
     expect((await open({ folderRole: undefined }))?.toString()).toBe('file of 5')
     // The server renumbered its folder, and the number now belongs to somebody else's invoice.pdf
     at('INBOX').messages = [pdf(5, '<other@evil.example>', 'x@evil.example')]

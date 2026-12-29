@@ -55,7 +55,7 @@ import { createGraphClient, microsoftClientId, microsoftSecretKey, runMicrosoftS
 import { fetchMicrosoftAttachment, saveMicrosoftDraft } from './mail/microsoft-sync'
 import { SyncManager, moveSnapshot, type ThreadMutationSnapshot } from './mail/sync-manager'
 import { harvestContacts } from './mail/contact-harvester'
-import { CalendarManager } from './calendar/calendar-manager'
+import { CalendarManager, shouldBroadcastCalendarSync } from './calendar/calendar-manager'
 import { mailPasswordCalendarHost } from './calendar/caldav-sync'
 import {
   detectLocalAI,
@@ -939,7 +939,7 @@ function registerIpc(): void {
       // Kick off mail + calendar sync in background
       void syncManager
         .syncAccount(id)
-        .then(() => calendarManager.syncAllCalendars())
+        .then(() => calendarManager.syncAllCalendars({ forceFull: true }))
         .then(() => broadcastDataUpdated(['calendar', 'accounts']))
       return { ok: true, accountId: id, email }
     } catch (err) {
@@ -980,7 +980,7 @@ function registerIpc(): void {
       broadcastDataUpdated(['accounts', 'folders'])
       void syncManager
         .syncAccount(id, { ignoreGenericBackoff: true })
-        .then(() => calendarManager.syncAllCalendars())
+        .then(() => calendarManager.syncAllCalendars({ forceFull: true }))
         .then(() => broadcastDataUpdated(['calendar', 'accounts']))
       return { ok: true, accountId: id, email }
     } catch (err) {
@@ -1119,7 +1119,7 @@ function registerIpc(): void {
       broadcastDataUpdated(['accounts', 'folders'])
       void syncManager
         .syncAccount(id)
-        .then(() => calendarManager.syncAllCalendars())
+        .then(() => calendarManager.syncAllCalendars({ forceFull: true }))
         .then(() => broadcastDataUpdated(['calendar', 'accounts']))
       return { ok: true, accountId: id }
     }
@@ -1235,7 +1235,7 @@ function registerIpc(): void {
 
   ipcMain.handle('mail:sync-all', async () => {
     const result = await syncManager.syncAllAccounts(true)
-    await calendarManager.syncAllCalendars()
+    await calendarManager.syncAllCalendars({ forceFull: true })
     broadcastDataUpdated(['threads', 'counts', 'accounts', 'folders', 'calendar'])
     return result
   })
@@ -2137,7 +2137,7 @@ function registerIpc(): void {
       calendarManager.findEventForInvite(input.accountId, input.uid, input.startAt, input.title)
   )
   ipcMain.handle('calendar:sync', async () => {
-    const res = await calendarManager.syncAllCalendars()
+    const res = await calendarManager.syncAllCalendars({ forceFull: true })
     broadcastDataUpdated(['calendar', 'accounts'])
     return res
   })
@@ -3098,7 +3098,9 @@ if (!gotSingleInstanceLock) {
       const endCalSync = stallLogger?.beginOperation('calendar:sync-resume')
       void calendarManager
         .syncAllCalendars()
-        .then(() => broadcastDataUpdated(['calendar', 'accounts']))
+        .then((res) => {
+          if (shouldBroadcastCalendarSync(res)) broadcastDataUpdated(['calendar', 'accounts'])
+        })
         .finally(() => endCalSync?.())
     }, 2_500)
   })
@@ -3111,7 +3113,9 @@ if (!gotSingleInstanceLock) {
     const endOp = stallLogger?.beginOperation(tag)
     void calendarManager
       .syncAllCalendars()
-      .then(() => broadcastDataUpdated(['calendar', 'accounts']))
+      .then((res) => {
+        if (shouldBroadcastCalendarSync(res)) broadcastDataUpdated(['calendar', 'accounts'])
+      })
       .finally(() => endOp?.())
   }
   setTimeout(() => {

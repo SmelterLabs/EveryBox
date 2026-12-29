@@ -431,6 +431,8 @@ export interface CalendarSyncResult {
   synced: number
   errors: CalendarSyncError[]
   error?: string
+  /** True when calendar events were updated/removed or an account's calendar sync error state changed. */
+  changed?: boolean
 }
 
 export interface ScheduledEmail {

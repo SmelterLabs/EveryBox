@@ -90,6 +90,18 @@ function formatWhen(startAt: number, endAt: number, allDay: boolean): string {
     : `${start.toLocaleString(regionLocale(), { ...day, ...time })} – ${end.toLocaleString(regionLocale(), { ...day, ...time })} ${zone}`.trim()
 }
 
+export interface SyncAllCalendarsOptions {
+  /** When true, bypasses provider unchanged-sync probes/caches (e.g. manual Refresh / Sync All). */
+  forceFull?: boolean
+  /** Optional current-time override for deterministic tests. */
+  nowMs?: number
+}
+
+/** Whether a background calendar sync changed events or any account's calendar sync error state. */
+export function shouldBroadcastCalendarSync(result: Pick<CalendarSyncResult, 'changed'> | null | undefined): boolean {
+  return result?.changed !== false
+}
+
 export class CalendarManager {
   private syncing = false
   private mailSender: CalendarMailSender | null = null
@@ -99,18 +111,22 @@ export class CalendarManager {
     private secrets: SecretStore
   ) {}
 
-  async syncAllCalendars(): Promise<CalendarSyncResult> {
-    if (this.syncing) return { synced: 0, errors: [] }
+  async syncAllCalendars(options?: SyncAllCalendarsOptions): Promise<CalendarSyncResult> {
+    if (this.syncing) return { synced: 0, changed: false, errors: [] }
     this.syncing = true
     try {
       const accounts = this.db.listAccounts().filter((a) => a.isEnabled && a.calendarEnabled && !a.isDemo)
       const settings = this.db.getSettings()
       let total = 0
+      let anyChanged = false
       const errors: CalendarSyncError[] = []
 
       await Promise.all(
         accounts.map(async (account) => {
           const accountLabel = account.name || account.email
+          const prevError = account.calendarSyncError ?? null
+          let nextError: string | null = null
+          let accountDataChanged = false
           const recordError = (source: CalendarSyncError['source'], message: string) => {
             errors.push({ accountId: account.id, accountName: accountLabel, source, error: message })
           }
@@ -120,6 +136,7 @@ export class CalendarManager {
               const clientSecret = getGoogleOAuthClientSecret(settings, this.secrets)
               if (!settings.googleOAuthClientId || !clientSecret) {
                 const msg = 'Google OAuth is not configured.'
+                nextError = msg
                 recordError('google', msg)
                 this.db.updateAccountCalendarSyncState(account.id, msg)
                 return
@@ -132,37 +149,58 @@ export class CalendarManager {
               )
               if (!auth) {
                 const msg = 'Gmail calendar authentication is missing or expired.'
+                nextError = msg
                 recordError('google', msg)
                 this.db.updateAccountCalendarSyncState(account.id, msg)
                 return
               }
-              const res = await syncGoogleCalendar(account, auth, this.db)
+              const res = await syncGoogleCalendar(account, auth, this.db, {
+                forceFull: options?.forceFull,
+                nowMs: options?.nowMs
+              })
               total += res.synced
-              this.db.updateAccountCalendarSyncState(account.id, null)
+              if (res.changed) accountDataChanged = true
+              if (res.truncated) {
+                const notice = 'This Google calendar has more events than EveryBox can read at once. Some were left out.'
+                nextError = notice
+                recordError('google', notice)
+                this.db.updateAccountCalendarSyncState(account.id, notice)
+              } else {
+                this.db.updateAccountCalendarSyncState(account.id, null)
+              }
             } else if (account.provider === 'microsoft') {
               total += (await syncMicrosoftCalendar(account, createGraphClient(account.id, this.secrets), this.db)).synced
+              accountDataChanged = true
               this.db.updateAccountCalendarSyncState(account.id, null)
             } else if (account.provider === 'outlook-local') {
               if (account.caldavUrl) {
                 const res = await importOutlookCalendar(account.caldavUrl, account, this.db)
                 if (res.ok) {
                   total += res.imported
+                  accountDataChanged = true
+                  nextError = res.notice ?? null
                   if (res.notice) recordError('outlook-local', res.notice)
                   this.db.updateAccountCalendarSyncState(account.id, res.notice ?? null)
                 } else {
                   const msg = res.error || 'Outlook calendar import failed.'
+                  nextError = msg
                   recordError('outlook-local', msg)
                   this.db.updateAccountCalendarSyncState(account.id, msg)
                 }
               }
             } else {
-              const res = await syncImapAccountCalendars(account, this.secrets, this.db)
+              const res = await syncImapAccountCalendars(account, this.secrets, this.db, {
+                forceFull: options?.forceFull,
+                nowMs: options?.nowMs
+              })
               total += res.synced
+              if (res.changed) accountDataChanged = true
               if (res.errors.length > 0) {
                 for (const e of res.errors) {
                   recordError(e.source, e.error)
                 }
                 const combined = res.errors.map((e) => e.error).join('; ')
+                nextError = combined
                 this.db.updateAccountCalendarSyncState(account.id, combined)
               } else {
                 this.db.updateAccountCalendarSyncState(account.id, null)
@@ -178,8 +216,13 @@ export class CalendarManager {
                   : account.icsFeedUrl && !account.caldavUrl
                     ? 'ics'
                     : 'caldav'
+            nextError = msg
             recordError(source, msg)
             this.db.updateAccountCalendarSyncState(account.id, msg)
+          } finally {
+            if (accountDataChanged || nextError !== prevError) {
+              anyChanged = true
+            }
           }
         })
       )
@@ -191,7 +234,7 @@ export class CalendarManager {
             ? `${errors[0].accountName}: ${errors[0].error}`
             : `${errors.length} calendar sync errors (${errors[0].accountName}: ${errors[0].error})`
 
-      return { synced: total, errors, error }
+      return { synced: total, changed: anyChanged, errors, error }
     } finally {
       this.syncing = false
     }
