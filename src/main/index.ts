@@ -7,8 +7,8 @@ import { tmpdir } from 'os'
 import { extensionFromMimeType } from '../shared/attachmentUtils'
 import { GlassmailDB } from './db/database'
 import { cleanDateFormat, cleanFirstDay, cleanWorkingHours, configureRegion } from '../shared/region'
-import { messagesFileNeedsRelayout } from './db/messages-layout'
-import { runMessagesRelayoutInWorker } from './db/messages-layout-runner'
+import { messagesFileNeedsUpdate } from './db/messages-layout'
+import { runMessagesUpdateInWorker } from './db/messages-layout-runner'
 import { seedDemoDataIfEmpty } from './db/seed'
 import { GOOGLE_OAUTH_SECRET_KEY, SecretStore, getGoogleOAuthClientSecret } from './security/secrets'
 import { isAppRendererFile, isAppRendererUrl } from './security/navigation'
@@ -100,7 +100,7 @@ import {
 } from './temp-cleanup'
 import { WindowRefreshTracker } from './window-refresh'
 import { closeThreadWindowAfterDelete } from './popout-delete'
-import { StallDiagnosticsLogger } from './diagnostics/stall-logger'
+import { StallDiagnosticsLogger, trackOperation } from './diagnostics/stall-logger'
 import type {
   AIStreamEvent,
   Account,
@@ -513,12 +513,13 @@ p{margin:0;color:#9aa7bc}
 </body></html>`
 
 /**
- * Brings the stored mail up to the current table layout before the database is opened. The
- * rewrite runs in a worker thread, so the notice window keeps answering however long it takes.
+ * Brings the stored mail up to the current table layout and indexes before the database is opened. The
+ * work runs in a worker thread, so the notice window keeps answering however long it takes. A small mailbox
+ * only needs a moment, so the window is shown when the work is still going after half a second.
  */
 async function updateMailDatabaseLayout(userData: string): Promise<void> {
   const dbPath = join(userData, 'glassmail.sqlite') // nosemgrep: javascript.lang.security.audit.path-traversal.path-join-resolve-traversal.path-join-resolve-traversal -- the app's own data folder plus a fixed file name
-  if (!messagesFileNeedsRelayout(dbPath)) return
+  if (!messagesFileNeedsUpdate(dbPath)) return
 
   const notice = new BrowserWindow({
     width: 460,
@@ -528,7 +529,7 @@ async function updateMailDatabaseLayout(userData: string): Promise<void> {
     maximizable: false,
     fullscreenable: false,
     frame: false,
-    show: true,
+    show: false,
     title: 'EveryBox',
     icon: process.platform === 'win32' ? getAppIconPath() : loadAppIcon(),
     backgroundColor: '#11151d',
@@ -540,16 +541,23 @@ async function updateMailDatabaseLayout(userData: string): Promise<void> {
   })
   void notice.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(STARTUP_NOTICE_HTML)}`)
 
-  await runMessagesRelayoutInWorker(join(__dirname, 'messages-layout-worker.js'), dbPath, (percent) => {
-    if (notice.isDestroyed()) return
-    notice.setProgressBar(percent / 100)
-    const shown = Math.max(0, Math.min(100, Math.round(percent)))
-    void notice.webContents
-      .executeJavaScript(
-        `document.getElementById('fill').style.width='${shown}%';document.getElementById('pct').textContent='${shown >= 90 && shown < 100 ? 'Finishing…' : `${shown}%`}';`
-      )
-      .catch(() => undefined)
-  })
+  const showTimer = setTimeout(() => {
+    if (!notice.isDestroyed()) notice.show()
+  }, 500)
+  try {
+    await runMessagesUpdateInWorker(join(__dirname, 'messages-layout-worker.js'), dbPath, (percent) => {
+      if (notice.isDestroyed()) return
+      notice.setProgressBar(percent / 100)
+      const shown = Math.max(0, Math.min(100, Math.round(percent)))
+      void notice.webContents
+        .executeJavaScript(
+          `document.getElementById('fill').style.width='${shown}%';document.getElementById('pct').textContent='${shown >= 90 && shown < 100 ? 'Finishing…' : `${shown}%`}';`
+        )
+        .catch(() => undefined)
+    })
+  } finally {
+    clearTimeout(showTimer)
+  }
 }
 
 const dataUpdateBroadcaster = new DataUpdateBroadcaster((payload) => {
@@ -3096,7 +3104,7 @@ if (!gotSingleInstanceLock) {
   })
   // Triage recent inbox & sent threads shortly after startup
   setTimeout(() => {
-    triageWorker.enqueueRecentInbox(40)
+    trackOperation('ai:triage-inbox', () => triageWorker.enqueueRecentInbox(40))
   }, 4_000)
   // Sync calendars on startup and every 5 minutes so primary-calendar updates appear automatically
   const runCalendarSync = (tag: string): void => {
@@ -3115,16 +3123,17 @@ if (!gotSingleInstanceLock) {
 
   // Check due reminders every 20 seconds (Windows native notifications + auto-cancel on reply)
   setInterval(() => {
-    checkDueReminders(db, () => mainWindow, () => broadcastDataUpdated(['reminders']))
+    trackOperation('reminders', () => checkDueReminders(db, () => mainWindow, () => broadcastDataUpdated(['reminders'])))
   }, 20_000)
 
   // Run Autopilot rules & optional background pre-drafts on startup and every 3 minutes
-  setTimeout(() => {
-    void runAutopilotPass(db, secrets, () => broadcastDataUpdated(['threads', 'counts', 'habits']), syncManager)
-  }, 10_000)
-  setInterval(() => {
-    void runAutopilotPass(db, secrets, () => broadcastDataUpdated(['threads', 'counts', 'habits']), syncManager)
-  }, 3 * 60_000)
+  const autopilotPass = (): void => {
+    void trackOperation('ai:autopilot', () =>
+      runAutopilotPass(db, secrets, () => broadcastDataUpdated(['threads', 'counts', 'habits']), syncManager)
+    )
+  }
+  setTimeout(autopilotPass, 10_000)
+  setInterval(autopilotPass, 3 * 60_000)
 
   // Quiet startup update check and periodic background check (every 45 minutes)
   setTimeout(() => {

@@ -3,6 +3,7 @@ import type { SecretStore } from '../security/secrets'
 import type { Message, ThreadAIBundle, ThreadAIMeta } from '../../shared/types'
 import { evaluateEmailDecisions, readDecisionApiKeys } from './decisions'
 import { extractImplicitCalendarEvent } from './extract-event'
+import { trackOperation } from '../diagnostics/stall-logger'
 import { AIPreemptedError, BackgroundAILimitError, classifyAIError, UnattendedAINotAllowedError } from './provider'
 
 const BACKFILL_MAX_AGE_MS = 14 * 24 * 3600_000
@@ -227,11 +228,13 @@ export class TriageWorker {
         if (this.stopped) break
         const [threadId, opts] = batch[i]
         try {
-          const meta = await this.classifySingleThread(threadId, {
-            force: opts.force,
-            skipAgeLimit: opts.skipAgeLimit,
-            priority: 'background'
-          })
+          const meta = await trackOperation('ai:triage', () =>
+            this.classifySingleThread(threadId, {
+              force: opts.force,
+              skipAgeLimit: opts.skipAgeLimit,
+              priority: 'background'
+            })
+          )
           if (meta) {
             updatedCount++
           }

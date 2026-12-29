@@ -19,6 +19,7 @@ import {
 import { replaceCidImagesInHtml } from './cid-html'
 import { isGmailNotFoundError } from './gmail-rate-limit'
 import { MaybeSentError, prepareOutgoingBodies } from './rfc822-builder'
+import { trackOperation } from '../diagnostics/stall-logger'
 import { headerLines, judgeSender } from '../../../packages/shared/src/sender-verification'
 
 const FETCH_CHUNK_SIZE = 3
@@ -320,7 +321,9 @@ async function refreshGmailCachedMessageLabels(
 ): Promise<number> {
   // Mail stored by a version that did not keep Gmail's word on the sender: its headers are read once, some of it
   // at each check, whatever folder it is in
-  const unjudged = new Map(db.listMailWithoutSenderVerdict(account.id, limit).map((m) => [m.remoteId, m]))
+  const unjudged = new Map(
+    trackOperation('sync:gmail-unjudged', () => db.listMailWithoutSenderVerdict(account.id, limit)).map((m) => [m.remoteId, m])
+  )
   const idsToCheck = [...new Set([...cachedRemoteIds.slice(0, limit), ...unjudged.keys()])]
   if (idsToCheck.length === 0) return 0
   let updated = 0

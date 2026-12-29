@@ -82,6 +82,7 @@ import {
 } from './microsoft-sync'
 import { buildRfc822FromMessage, MaybeSentError, withoutAuthResults, type Rfc822AttachmentInput } from './rfc822-builder'
 import { dedupeThreadMessages, messagesActedOn, sentCopiesStay } from './threading'
+import { trackOperation } from '../diagnostics/stall-logger'
 
 export interface ThreadMutationSnapshot {
   threadId: string
@@ -578,10 +579,10 @@ export class SyncManager {
     // Gentle background custom-folder backfill so all folders are indexed for local search
     this.backfillStartupTimer = setTimeout(() => {
       this.backfillStartupTimer = null
-      void this.runCustomFolderBackfillPass()
+      void trackOperation('sync:folder-backfill', () => this.runCustomFolderBackfillPass())
     }, 12_000)
     this.backfillTimer = setInterval(() => {
-      void this.runCustomFolderBackfillPass()
+      void trackOperation('sync:folder-backfill', () => this.runCustomFolderBackfillPass())
     }, 30_000)
   }
 

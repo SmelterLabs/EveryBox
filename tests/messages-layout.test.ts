@@ -5,10 +5,10 @@ import { tmpdir } from 'os'
 import { join } from 'path'
 import { GlassmailDB } from '../src/main/db/database'
 import {
-  messagesFileNeedsRelayout,
+  messagesFileNeedsUpdate,
   messagesLayoutIsCurrent,
-  relayoutMessagesFile,
-  relayoutMessagesTable
+  relayoutMessagesTable,
+  updateMessagesFile
 } from '../src/main/db/messages-layout'
 
 const LARGE = ['calendar_invite_json', 'body_text', 'body_html']
@@ -117,15 +117,15 @@ describe('messages table layout', () => {
     expect(names.slice(-LARGE.length)).toEqual(LARGE)
     expect(messagesLayoutIsCurrent(db)).toBe(true)
     db.close()
-    expect(messagesFileNeedsRelayout(join(dir, 'glassmail.sqlite'))).toBe(false)
+    expect(messagesFileNeedsUpdate(join(dir, 'glassmail.sqlite'))).toBe(false)
   })
 
   it('reports an old layout and leaves a missing file alone', () => {
     const dir = tempDir()
     const dbPath = join(dir, 'glassmail.sqlite')
-    expect(messagesFileNeedsRelayout(dbPath)).toBe(false)
+    expect(messagesFileNeedsUpdate(dbPath)).toBe(false)
     createOldLayout(dbPath, 3)
-    expect(messagesFileNeedsRelayout(dbPath)).toBe(true)
+    expect(messagesFileNeedsUpdate(dbPath)).toBe(true)
   })
 
   it('rewrites an old table without losing rows, attachments, indexes or row ids', () => {
@@ -140,7 +140,7 @@ describe('messages table layout', () => {
     before.close()
 
     const seen: number[] = []
-    expect(relayoutMessagesFile(dbPath, (f) => seen.push(f))).toBe(true)
+    expect(updateMessagesFile(dbPath, (f) => seen.push(f))).toBe(true)
     expect(seen.length).toBeGreaterThan(2)
     expect(seen[seen.length - 1]).toBe(1)
     expect([...seen].sort((a, b) => a - b)).toEqual(seen)
@@ -159,7 +159,13 @@ describe('messages table layout', () => {
         name: string
       }[]
     ).map((r) => r.name)
-    expect(indexes.sort()).toEqual(['idx_messages_account_remote', 'idx_messages_thread_date'])
+    expect(indexes.sort()).toEqual([
+      'idx_messages_account_remote',
+      'idx_messages_sent_date',
+      'idx_messages_thread_date',
+      'idx_messages_unjudged_sender',
+      'idx_messages_with_files'
+    ])
     expect(db.prepare("SELECT name FROM sqlite_master WHERE name = 'messages_relayout'").all()).toEqual([])
     // Deleting a message still removes its attachments
     db.exec('PRAGMA foreign_keys = ON')
@@ -174,7 +180,7 @@ describe('messages table layout', () => {
     const dir = tempDir()
     const dbPath = join(dir, 'glassmail.sqlite')
     createOldLayout(dbPath, 5, false)
-    expect(relayoutMessagesFile(dbPath)).toBe(true)
+    expect(updateMessagesFile(dbPath)).toBe(true)
     const db = new DatabaseSync(dbPath, { readOnly: true })
     expect(columnNames(db)).toContain('sender_verified')
     expect(db.prepare('SELECT sender_verified AS v FROM messages LIMIT 1').get()).toEqual({ v: 0 })
@@ -189,7 +195,7 @@ describe('messages table layout', () => {
     setup.exec("ALTER TABLE messages ADD COLUMN from_a_later_version TEXT DEFAULT 'kept'")
     setup.exec("UPDATE messages SET from_a_later_version = 'changed' WHERE id = 'm2'")
     setup.close()
-    expect(relayoutMessagesFile(dbPath)).toBe(true)
+    expect(updateMessagesFile(dbPath)).toBe(true)
     const db = new DatabaseSync(dbPath, { readOnly: true })
     const names = columnNames(db)
     expect(names.slice(-LARGE.length)).toEqual(LARGE)
