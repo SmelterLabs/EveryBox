@@ -78,6 +78,9 @@ const MESSAGE_METADATA_COLUMNS = `
 
 const DISTINCT_THREAD_MESSAGE_COUNT_SQL = `COUNT(DISTINCT CASE WHEN TRIM(COALESCE(message_id_header, '')) <> '' THEN LOWER(TRIM(message_id_header)) ELSE id END)`
 
+// Shared between idx_threads_subjectless and cleanupSubjectlessMergedThreads so SQLite always matches the partial index.
+const SUBJECTLESS_THREAD_SQL = "LOWER(TRIM(COALESCE(remote_thread_id, ''))) IN ('', '(no subject)', 'no subject')"
+
 const SEARCH_INDEX_STATE = 'search_index_state'
 const TIDY_PAGES = 32
 
@@ -1174,6 +1177,12 @@ export class GlassmailDB {
       )
       this.db.exec(`CREATE INDEX IF NOT EXISTS idx_messages_sent_folder ON messages(is_sent, folder_role)`)
       this.db.exec(`CREATE INDEX IF NOT EXISTS idx_attachments_message_id ON attachments(message_id)`)
+      this.db.exec(
+        `CREATE INDEX IF NOT EXISTS idx_threads_waiting_active ON threads(folder_role, id) WHERE waiting_since IS NOT NULL`
+      )
+      this.db.exec(
+        `CREATE INDEX IF NOT EXISTS idx_threads_subjectless ON threads(id, account_id) WHERE ${SUBJECTLESS_THREAD_SQL}`
+      )
     } catch {
       // Indexes already exist
     }
@@ -1342,7 +1351,7 @@ export class GlassmailDB {
       const mergedThreads = this.db
         .prepare(
           `SELECT id, account_id FROM threads
-           WHERE LOWER(TRIM(COALESCE(remote_thread_id, ''))) IN ('', '(no subject)', 'no subject')`
+           WHERE ${SUBJECTLESS_THREAD_SQL}`
         )
         .all() as { id: string; account_id: string }[]
       if (mergedThreads.length === 0) return
@@ -1461,7 +1470,18 @@ export class GlassmailDB {
 
   private cleanupDraftWaitingState(): void {
     try {
-      this.db.prepare('UPDATE messages SET is_sent = 0 WHERE is_draft = 1 AND is_sent = 1').run()
+      // +is_sent disables idx_messages_sent_folder so SQLite scans the covering partial index
+      // idx_messages_draft_sent_thread instead of fetching every sent message row from the table.
+      this.db
+        .prepare(
+          `UPDATE messages
+           SET is_sent = 0
+           WHERE rowid IN (
+             SELECT rowid FROM messages
+             WHERE (is_draft = 1 OR is_sent = 1) AND is_draft = 1 AND +is_sent = 1
+           )`
+        )
+        .run()
       this.db
         .prepare("UPDATE threads SET waiting_since = NULL WHERE folder_role IN ('drafts', 'trash', 'junk') AND waiting_since IS NOT NULL")
         .run()
@@ -1546,6 +1566,7 @@ export class GlassmailDB {
           FROM messages m
           JOIN accounts a ON a.id = m.account_id
           WHERE m.is_sent = 1
+            AND m.folder_role IS NOT 'sent'
             AND (
               (m.folder_role = 'inbox'
                 AND COALESCE(json_extract(m.from_json, '$.email'), '') != ''
