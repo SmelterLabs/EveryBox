@@ -174,6 +174,34 @@ export function isInsideSkippedEmoticonContext(node: Node | null, editorRoot: HT
   return false
 }
 
+type TrailingInlineProbe =
+  | { kind: 'char'; char: string }
+  | { kind: 'break' }
+  | { kind: 'empty' }
+
+/**
+ * Walks `node` right-to-left to find the last visible character or line/block break.
+ * Treating a trailing `<br>` inside an inline element (e.g. `<b>foo<br></b>:)`) as a
+ * line boundary avoids misclassifying the following emoticon as mid-word.
+ */
+function probeTrailingInlineNode(node: Node): TrailingInlineProbe {
+  if (node.nodeType === Node.TEXT_NODE) {
+    const val = node.nodeValue || ''
+    return val.length > 0 ? { kind: 'char', char: val[val.length - 1] } : { kind: 'empty' }
+  }
+  if (node.nodeType !== Node.ELEMENT_NODE) return { kind: 'empty' }
+
+  const el = node as Element
+  const tag = el.tagName.toUpperCase()
+  if (tag === 'BR' || BLOCK_BOUNDARY_TAGS.has(tag)) return { kind: 'break' }
+
+  for (let child: Node | null = el.lastChild; child; child = child.previousSibling) {
+    const result = probeTrailingInlineNode(child)
+    if (result.kind !== 'empty') return result
+  }
+  return { kind: 'empty' }
+}
+
 /**
  * Finds the last character before `textNode` within the same inline flow
  * (stopping at `<br>`, block-level elements, or `editorRoot`).
@@ -184,16 +212,9 @@ function findPrecedingInlineChar(textNode: Text, editorRoot: HTMLElement): strin
   while (cur && cur !== editorRoot) {
     let sibling: Node | null = cur.previousSibling
     while (sibling) {
-      if (sibling.nodeType === Node.TEXT_NODE) {
-        const val = sibling.nodeValue || ''
-        if (val.length > 0) return val[val.length - 1]
-      } else if (sibling.nodeType === Node.ELEMENT_NODE) {
-        const el = sibling as Element
-        const tag = el.tagName.toUpperCase()
-        if (tag === 'BR' || BLOCK_BOUNDARY_TAGS.has(tag)) return undefined
-        const text = el.textContent || ''
-        if (text.length > 0) return text[text.length - 1]
-      }
+      const probe = probeTrailingInlineNode(sibling)
+      if (probe.kind === 'char') return probe.char
+      if (probe.kind === 'break') return undefined
       sibling = sibling.previousSibling
     }
 

@@ -18,6 +18,7 @@ import {
   MAX_RECENT_EMOJIS,
   RECENT_EMOJIS_STORAGE_KEY,
   recordRecentEmoji,
+  replaceRangeWithText,
   searchEmojis
 } from '../src/renderer/src/utils/emoji'
 import type { Account, AppSettings } from '../src/shared/types'
@@ -232,6 +233,94 @@ describe('emoji utility — emoticon matching & boundaries', () => {
       afterSpaceRange.collapse(true)
       expect(findEmoticonMatchAtRange(root, afterSpaceRange)?.emoji).toBe('🙂')
     } finally {
+      root.remove()
+    }
+  })
+
+  it('treats inline elements ending in <br> as a line boundary while keeping mid-word text blocked', () => {
+    const root = document.createElement('div')
+    root.innerHTML =
+      '<p><b>foo<br></b>:)</p><p><b>foo<br><span></span></b>:)</p><p><b>foo<br>bar</b>:)</p>'
+    document.body.appendChild(root)
+
+    try {
+      const ps = root.querySelectorAll('p')
+
+      // <b>foo<br></b>:) -> starts a new line after <br>, should convert
+      const afterBrText = ps[0].childNodes[1] as Text
+      const afterBrRange = document.createRange()
+      afterBrRange.setStart(afterBrText, 2)
+      afterBrRange.collapse(true)
+      expect(findEmoticonMatchAtRange(root, afterBrRange)?.emoji).toBe('🙂')
+
+      // <b>foo<br><span></span></b>:) -> empty trailing inline after <br>, should convert
+      const afterBrEmptyText = ps[1].childNodes[1] as Text
+      const afterBrEmptyRange = document.createRange()
+      afterBrEmptyRange.setStart(afterBrEmptyText, 2)
+      afterBrEmptyRange.collapse(true)
+      expect(findEmoticonMatchAtRange(root, afterBrEmptyRange)?.emoji).toBe('🙂')
+
+      // <b>foo<br>bar</b>:) -> trailing word after <br>, mid-word, must not convert
+      const afterBrWordText = ps[2].childNodes[1] as Text
+      const afterBrWordRange = document.createRange()
+      afterBrWordRange.setStart(afterBrWordText, 2)
+      afterBrWordRange.collapse(true)
+      expect(findEmoticonMatchAtRange(root, afterBrWordRange)).toBeNull()
+    } finally {
+      root.remove()
+    }
+  })
+
+  it('uses document.execCommand("insertText") when available without also applying the DOM fallback', () => {
+    const root = document.createElement('div')
+    root.innerHTML = '<p>Hello :)</p>'
+    document.body.appendChild(root)
+
+    const originalExecCommand = Object.getOwnPropertyDescriptor(document, 'execCommand')
+    const execSpy = vi.fn((command: string, _showUi?: boolean, value?: string) => {
+      if (command !== 'insertText' || typeof value !== 'string') return false
+      const sel = window.getSelection()!
+      expect(sel.rangeCount).toBe(1)
+      const activeRange = sel.getRangeAt(0)
+      expect(activeRange.toString()).toBe(':)')
+      const node = activeRange.startContainer as Text
+      const start = activeRange.startOffset
+      node.replaceData(start, activeRange.endOffset - start, value)
+      const next = document.createRange()
+      next.setStart(node, start + value.length)
+      next.collapse(true)
+      sel.removeAllRanges()
+      sel.addRange(next)
+      return true
+    })
+    Object.defineProperty(document, 'execCommand', {
+      configurable: true,
+      writable: true,
+      value: execSpy
+    })
+
+    try {
+      const textNode = root.querySelector('p')!.firstChild as Text
+      const tokenRange = document.createRange()
+      tokenRange.setStart(textNode, 6)
+      tokenRange.setEnd(textNode, 8)
+
+      const returnedRange = replaceRangeWithText(root, tokenRange, '🙂 ')
+
+      expect(execSpy).toHaveBeenCalledTimes(1)
+      expect(execSpy).toHaveBeenCalledWith('insertText', false, '🙂 ')
+      // Exact single replacement confirms the DOM fallback did not also run
+      expect(textNode.nodeValue).toBe('Hello 🙂 ')
+      expect(returnedRange).not.toBeNull()
+      expect(returnedRange!.collapsed).toBe(true)
+      expect(returnedRange!.startContainer).toBe(textNode)
+      expect(returnedRange!.startOffset).toBe('Hello 🙂 '.length)
+    } finally {
+      if (originalExecCommand) {
+        Object.defineProperty(document, 'execCommand', originalExecCommand)
+      } else {
+        delete (document as unknown as Record<string, unknown>).execCommand
+      }
       root.remove()
     }
   })
@@ -528,6 +617,91 @@ describe('Composer emoji auto-conversion and EmojiPicker UI', () => {
     const sent = queueSendSpy.mock.calls[0][0] as { bodyHtml: string; bodyText: string }
     expect(sent.bodyHtml).toContain('Launch 🚀🔥day!')
     expect(sent.bodyText).toContain('Launch 🚀🔥day!')
+  })
+
+  it('exercises the execCommand("insertText") branch for Space, Enter, and EmojiPicker inside Composer', async () => {
+    const originalExecCommand = Object.getOwnPropertyDescriptor(document, 'execCommand')
+    const execSpy = vi.fn((command: string, _showUi?: boolean, value?: string) => {
+      if (command !== 'insertText' || typeof value !== 'string') return false
+      const sel = window.getSelection()
+      if (!sel || sel.rangeCount === 0) return false
+      const r = sel.getRangeAt(0)
+      if (r.startContainer === r.endContainer && r.startContainer.nodeType === Node.TEXT_NODE) {
+        const tn = r.startContainer as Text
+        const start = r.startOffset
+        tn.replaceData(start, r.endOffset - start, value)
+        const next = document.createRange()
+        next.setStart(tn, start + value.length)
+        next.collapse(true)
+        sel.removeAllRanges()
+        sel.addRange(next)
+        return true
+      }
+      r.deleteContents()
+      const tn = document.createTextNode(value)
+      r.insertNode(tn)
+      const next = document.createRange()
+      next.setStart(tn, value.length)
+      next.collapse(true)
+      sel.removeAllRanges()
+      sel.addRange(next)
+      return true
+    })
+    Object.defineProperty(document, 'execCommand', {
+      configurable: true,
+      writable: true,
+      value: execSpy
+    })
+
+    try {
+      const editor = await openNewComposer()
+
+      // Space conversion through execCommand
+      await act(async () => {
+        editor.innerHTML = '<ul><li>List item :)</li></ul>'
+        const liText = editor.querySelector('li')!.firstChild as Text
+        setCollapsedCaret(liText, liText.length)
+        const spaceEv = new KeyboardEvent('keydown', { key: ' ', bubbles: true, cancelable: true })
+        editor.dispatchEvent(spaceEv)
+        expect(spaceEv.defaultPrevented).toBe(true)
+      })
+      expect(editor.querySelector('li')!.textContent).toBe('List item 🙂 ')
+      expect(execSpy).toHaveBeenLastCalledWith('insertText', false, '🙂 ')
+
+      // Enter conversion through execCommand (native Enter not prevented)
+      await act(async () => {
+        editor.innerHTML = '<ul><li>Done &lt;3</li></ul>'
+        const liText = editor.querySelector('li')!.firstChild as Text
+        setCollapsedCaret(liText, liText.length)
+        const enterEv = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })
+        editor.dispatchEvent(enterEv)
+        expect(enterEv.defaultPrevented).toBe(false)
+      })
+      expect(editor.querySelector('li')!.textContent).toBe('Done ❤️')
+      expect(execSpy).toHaveBeenLastCalledWith('insertText', false, '❤️')
+
+      // EmojiPicker insertion through execCommand without double-insert
+      const emojiBtn = container.querySelector('button[aria-label="Insert emoji"]') as HTMLButtonElement
+      await act(async () => {
+        emojiBtn.click()
+      })
+      const searchInput = container.querySelector('input[aria-label="Search emojis"]') as HTMLInputElement
+      await act(async () => {
+        setInputValue(searchInput, 'rocket')
+      })
+      await act(async () => {
+        searchInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))
+      })
+      expect(editor.querySelector('li')!.textContent).toBe('Done ❤️🚀')
+      expect(execSpy).toHaveBeenLastCalledWith('insertText', false, '🚀')
+      expect(execSpy).toHaveBeenCalledTimes(3)
+    } finally {
+      if (originalExecCommand) {
+        Object.defineProperty(document, 'execCommand', originalExecCommand)
+      } else {
+        delete (document as unknown as Record<string, unknown>).execCommand
+      }
+    }
   })
 
   it('enforces mutual exclusion with other popovers and closes on outside click and minimize', async () => {
