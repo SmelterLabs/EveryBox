@@ -11,7 +11,10 @@ export function dateGroupsKey(): string {
 /**
  * Classic Outlook style day & date group bucket:
  * Today, Yesterday, <Weekday> (earlier in the current week),
- * Last Week, Two Weeks Ago, Three Weeks Ago, Last Month, Older.
+ * Last Week, Two Weeks Ago, Three Weeks Ago, Earlier This Month, Last Month, Older.
+ *
+ * Lists order the groups by first appearance, so going back in time must never return to a label
+ * already left: every date needs a label of its own period, and "Older" only fits what is past all others.
  */
 export function getDateGroupLabel(ms: number, nowDate: Date = new Date()): string {
   const d = new Date(ms)
@@ -31,6 +34,11 @@ export function getDateGroupLabel(ms: number, nowDate: Date = new Date()): strin
   if (diffWeeks === 1) return 'Last Week'
   if (diffWeeks === 2) return 'Two Weeks Ago'
   if (diffWeeks === 3) return 'Three Weeks Ago'
+
+  // Four or more weeks back can still be this month (the 2nd seen from the 29th)
+  if (d.getFullYear() === nowDate.getFullYear() && d.getMonth() === nowDate.getMonth()) {
+    return 'Earlier This Month'
+  }
 
   const prevMonthYear = nowDate.getMonth() === 0 ? nowDate.getFullYear() - 1 : nowDate.getFullYear()
   const prevMonth = nowDate.getMonth() === 0 ? 11 : nowDate.getMonth() - 1
