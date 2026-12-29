@@ -1307,8 +1307,10 @@ export class SyncManager {
           }
         } catch (err) {
           console.warn(
-            `[EveryBox sync] Failed to queue remote "${action}" mutation for thread ${tid}:`,
-            err instanceof Error ? err.message : err
+            '[EveryBox sync] Failed to queue remote "%s" mutation for thread %s: %s',
+            action,
+            tid,
+            err instanceof Error ? err.message : String(err)
           )
         }
       }
