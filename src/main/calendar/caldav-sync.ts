@@ -1,4 +1,4 @@
-import { randomUUID } from 'crypto'
+import { createHash, randomUUID } from 'crypto'
 import { lookup } from 'dns/promises'
 import type ICAL from 'ical.js'
 import type nodemailerNs from 'nodemailer'
@@ -63,6 +63,80 @@ const MAX_EXPORT_EVENTS = 20_000
 const MAX_EXPORT_CHARS = 32 * 1024 * 1024
 const ICS_FETCH_TIMEOUT_MS = 15_000
 const MAX_REDIRECTS = 5
+// Every CalDAV calendar and ICS feed still gets a full refresh at least every 6 hours so the moving window stays current.
+export const CALDAV_FULL_REFRESH_MS = 6 * 60 * 60 * 1000
+export const ICS_FULL_REFRESH_MS = 6 * 60 * 60 * 1000
+
+export interface CalDavCalendarSyncStateEntry {
+  ctag: string
+  lastFullSyncAt: number
+}
+
+export interface IcsFeedSyncState {
+  feedUrl: string
+  sha256: string
+  etag?: string
+  lastModified?: string
+  lastFullSyncAt: number
+}
+
+export interface SyncImapCalendarsOptions {
+  /** When true, bypasses ctag/checksum/304 caches and performs a full sync. */
+  forceFull?: boolean
+  /** Optional current-time override for deterministic tests. */
+  nowMs?: number
+}
+
+function caldavSyncStateKey(accountId: string): string {
+  return `caldav_sync_state:${accountId}`
+}
+
+function icsSyncStateKey(accountId: string): string {
+  return `ics_sync_state:${accountId}`
+}
+
+function readCalDavSyncStateMap(db: GlassmailDB, accountId: string): Record<string, CalDavCalendarSyncStateEntry> {
+  if (typeof db.getRawKv !== 'function') return {}
+  const raw = db.getRawKv(caldavSyncStateKey(accountId))
+  if (!raw) return {}
+  try {
+    const parsed = JSON.parse(raw) as Record<string, CalDavCalendarSyncStateEntry>
+    return parsed && typeof parsed === 'object' ? parsed : {}
+  } catch {
+    return {}
+  }
+}
+
+function writeCalDavSyncStateMap(
+  db: GlassmailDB,
+  accountId: string,
+  map: Record<string, CalDavCalendarSyncStateEntry>
+): void {
+  if (typeof db.setRawKv !== 'function') return
+  db.setRawKv(caldavSyncStateKey(accountId), JSON.stringify(map))
+}
+
+function readIcsSyncState(db: GlassmailDB, accountId: string): IcsFeedSyncState | null {
+  if (typeof db.getRawKv !== 'function') return null
+  const raw = db.getRawKv(icsSyncStateKey(accountId))
+  if (!raw) return null
+  try {
+    const parsed = JSON.parse(raw) as IcsFeedSyncState
+    return parsed && typeof parsed === 'object' && typeof parsed.sha256 === 'string' ? parsed : null
+  } catch {
+    return null
+  }
+}
+
+function writeIcsSyncState(db: GlassmailDB, accountId: string, state: IcsFeedSyncState): void {
+  if (typeof db.setRawKv !== 'function') return
+  db.setRawKv(icsSyncStateKey(accountId), JSON.stringify(state))
+}
+
+function clearIcsSyncState(db: GlassmailDB, accountId: string): void {
+  if (typeof db.setRawKv !== 'function') return
+  db.setRawKv(icsSyncStateKey(accountId), '')
+}
 
 function isAllowedCalDavUrl(raw: string): boolean {
   try {
@@ -625,9 +699,14 @@ export function exportEventsToIcs(events: CalendarEvent[]): { ics: string; count
 export async function syncImapAccountCalendars(
   account: Account,
   secrets: SecretStore,
-  db: GlassmailDB
-): Promise<{ synced: number; errors: Array<{ source: 'caldav' | 'ics'; error: string }> }> {
+  db: GlassmailDB,
+  options?: SyncImapCalendarsOptions
+): Promise<{ synced: number; changed: boolean; errors: Array<{ source: 'caldav' | 'ics'; error: string }> }> {
   let synced = 0
+  let caldavChanged = false
+  let icsChanged = false
+  const now = options?.nowMs ?? Date.now()
+  const forceFull = Boolean(options?.forceFull)
   const errors: Array<{ source: 'caldav' | 'ics'; error: string; rawError?: unknown }> = []
 
   // 1. Optional Two-Way CalDAV (require HTTPS unless loopback)
@@ -642,21 +721,45 @@ export async function syncImapAccountCalendars(
       } else {
         const calendars = await client.fetchCalendars()
         const timeRange = {
-          start: new Date(Date.now() - 30 * 24 * 3600 * 1000).toISOString(),
-          end: new Date(Date.now() + 90 * 24 * 3600 * 1000).toISOString()
+          start: new Date(now - 30 * 24 * 3600 * 1000).toISOString(),
+          end: new Date(now + 90 * 24 * 3600 * 1000).toISOString()
         }
         const budget = newServerBudget()
         const leftBefore = leftForNextSync.get(account.id)
         const leftNow = new Set<string>()
+        const prevStateMap = readCalDavSyncStateMap(db, account.id)
+        const nextStateMap: Record<string, CalDavCalendarSyncStateEntry> = { ...prevStateMap }
+        const liveCalendarUrls = new Set<string>()
         const urlOf = (item: { url?: string }): string => String(item.url)
         for (const [i, cal] of leftFirst(calendars, leftBefore, urlOf).entries()) {
           const calUrl = cal.url
           if (!calUrl) continue
+          liveCalendarUrls.add(calUrl)
+          const ctag = typeof cal.ctag === 'string' ? cal.ctag.trim() : ''
+          const prev = prevStateMap[calUrl]
+          const hadLeftover = Boolean(leftBefore?.has(calUrl))
+          const canSkip =
+            !forceFull &&
+            !hadLeftover &&
+            ctag.length > 0 &&
+            Boolean(prev?.ctag) &&
+            prev.ctag === ctag &&
+            Number.isFinite(prev.lastFullSyncAt) &&
+            now >= prev.lastFullSyncAt &&
+            now - prev.lastFullSyncAt < CALDAV_FULL_REFRESH_MS
+          if (canSkip) {
+            nextStateMap[calUrl] = prev
+            continue
+          }
           // With nothing left, a calendar keeps what is stored of it
           if (isSpent(budget) || i >= MAX_CALENDARS_PER_SERVER) {
             leftNow.add(calUrl)
+            delete nextStateMap[calUrl]
             continue
           }
+          const unreadBefore = budget.unread.size
+          const leftBeforeCal = leftNow.size
+          const cutShortBefore = Boolean(budget.cutShort)
           const objects = await client.fetchCalendarObjects({ calendar: cal, timeRange })
           const rows: CalendarRow[] = []
           let busySince = Date.now()
@@ -683,6 +786,25 @@ export async function syncImapAccountCalendars(
             objectUrls: [...leftNow]
           })
           synced += rows.length
+          caldavChanged = true
+          const calTruncated =
+            isSpent(budget) ||
+            budget.unread.size > unreadBefore ||
+            leftNow.size > leftBeforeCal ||
+            (Boolean(budget.cutShort) && !cutShortBefore)
+          if (!calTruncated && ctag.length > 0) {
+            nextStateMap[calUrl] = { ctag, lastFullSyncAt: now }
+          } else {
+            delete nextStateMap[calUrl]
+          }
+        }
+        if (!isSpent(budget) && calendars.length <= MAX_CALENDARS_PER_SERVER) {
+          for (const storedUrl of Object.keys(nextStateMap)) {
+            if (!liveCalendarUrls.has(storedUrl)) delete nextStateMap[storedUrl]
+          }
+        }
+        if (JSON.stringify(nextStateMap) !== JSON.stringify(prevStateMap)) {
+          writeCalDavSyncStateMap(db, account.id, nextStateMap)
         }
         leftForNextSync.set(account.id, leftNow)
         if (isSpent(budget) || calendars.length > MAX_CALENDARS_PER_SERVER) {
@@ -705,12 +827,43 @@ export async function syncImapAccountCalendars(
     try {
       const feedUrl = account.icsFeedUrl.trim().replace(/^webcal:/i, 'https:')
       const feedHost = new URL(feedUrl).hostname
+      const feedKey = `${account.id}|ics-feed`
+      const prevIcs = readIcsSyncState(db, account.id)
+      const hasFreshCache =
+        !forceFull &&
+        Boolean(prevIcs) &&
+        prevIcs!.feedUrl === feedUrl &&
+        Boolean(prevIcs!.sha256) &&
+        Number.isFinite(prevIcs!.lastFullSyncAt) &&
+        now >= prevIcs!.lastFullSyncAt &&
+        now - prevIcs!.lastFullSyncAt < ICS_FULL_REFRESH_MS &&
+        !leftForNextSync.get(feedKey)?.size
+
+      const condHeaders: Record<string, string> = {}
+      if (hasFreshCache) {
+        if (prevIcs?.etag) condHeaders['If-None-Match'] = prevIcs.etag
+        if (prevIcs?.lastModified) condHeaders['If-Modified-Since'] = prevIcs.lastModified
+      }
+
       const res = await fetchChecked(
         feedUrl,
-        { signal: AbortSignal.timeout(ICS_FETCH_TIMEOUT_MS) },
+        {
+          signal: AbortSignal.timeout(ICS_FETCH_TIMEOUT_MS),
+          ...(Object.keys(condHeaders).length > 0 ? { headers: condHeaders } : {})
+        },
         async (url) => isPublicHttps(url) && (url.hostname === feedHost || (await resolvesPublicly(url.hostname)))
       )
-      if (!res.ok) {
+      if (res.status === 304 && hasFreshCache) {
+        const nextEtag = res.headers?.get('etag') || prevIcs!.etag
+        const nextLastMod = res.headers?.get('last-modified') || prevIcs!.lastModified
+        if (nextEtag !== prevIcs!.etag || nextLastMod !== prevIcs!.lastModified) {
+          writeIcsSyncState(db, account.id, {
+            ...prevIcs!,
+            etag: nextEtag,
+            lastModified: nextLastMod
+          })
+        }
+      } else if (!res.ok) {
         errors.push({
           source: 'ics',
           error: `ICS feed request failed (HTTP ${res.status})`
@@ -728,24 +881,48 @@ export async function syncImapAccountCalendars(
             error: 'ICS feed exceeds the 5 MB size limit.'
           })
         } else {
-          const text = body.toString('utf8')
-          const feedKey = `${account.id}|ics-feed`
-          const budget = { ...newServerBudget(), readFirst: leftForNextSync.get(feedKey) }
-          const rows = readIcsRows(text, account, 'ics-feed', `${account.name} Feed`, 'ics', true, budget)
-          // The feed is the whole calendar, so each fetch replaces every stored row of it. An answer that is no
-          // calendar (a sign-in page on hotel Wi-Fi) or only part of one leaves the stored copy alone.
-          if (/^\s*BEGIN:VCALENDAR/i.test(text.slice(0, 1024)) && !budget.unreadable) {
-            db.replaceCalendarEvents(account.id, 'ics-feed', 0, () => storeCalendarRows(db, rows), { remoteIds: [...budget.unread] })
-            leftForNextSync.set(feedKey, new Set([...budget.unread].filter((uid) => !budget.begun.has(uid))))
-            synced += rows.length
-            if (budget.cutShort) {
-              errors.push({ source: 'ics', error: 'This calendar feed has more events than EveryBox can read at once. Some were left out.' })
+          const sha256 = createHash('sha256').update(body).digest('hex')
+          if (hasFreshCache && sha256 === prevIcs!.sha256) {
+            const nextEtag = res.headers?.get('etag') || prevIcs!.etag
+            const nextLastMod = res.headers?.get('last-modified') || prevIcs!.lastModified
+            if (nextEtag !== prevIcs!.etag || nextLastMod !== prevIcs!.lastModified) {
+              writeIcsSyncState(db, account.id, {
+                ...prevIcs!,
+                etag: nextEtag,
+                lastModified: nextLastMod
+              })
             }
           } else {
-            errors.push({
-              source: 'ics',
-              error: 'ICS feed did not return a valid iCalendar file.'
-            })
+            const text = body.toString('utf8')
+            const budget = { ...newServerBudget(), readFirst: leftForNextSync.get(feedKey) }
+            const rows = readIcsRows(text, account, 'ics-feed', `${account.name} Feed`, 'ics', true, budget)
+            // The feed is the whole calendar, so each fetch replaces every stored row of it. An answer that is no
+            // calendar (a sign-in page on hotel Wi-Fi) or only part of one leaves the stored copy alone.
+            if (/^\s*BEGIN:VCALENDAR/i.test(text.slice(0, 1024)) && !budget.unreadable) {
+              db.replaceCalendarEvents(account.id, 'ics-feed', 0, () => storeCalendarRows(db, rows), { remoteIds: [...budget.unread] })
+              leftForNextSync.set(feedKey, new Set([...budget.unread].filter((uid) => !budget.begun.has(uid))))
+              synced += rows.length
+              icsChanged = true
+              if (budget.cutShort || budget.unread.size > 0) {
+                clearIcsSyncState(db, account.id)
+                if (budget.cutShort) {
+                  errors.push({ source: 'ics', error: 'This calendar feed has more events than EveryBox can read at once. Some were left out.' })
+                }
+              } else {
+                writeIcsSyncState(db, account.id, {
+                  feedUrl,
+                  sha256,
+                  etag: res.headers?.get('etag') || undefined,
+                  lastModified: res.headers?.get('last-modified') || undefined,
+                  lastFullSyncAt: now
+                })
+              }
+            } else {
+              errors.push({
+                source: 'ics',
+                error: 'ICS feed did not return a valid iCalendar file.'
+              })
+            }
           }
         }
       }
@@ -764,6 +941,7 @@ export async function syncImapAccountCalendars(
 
   return {
     synced,
+    changed: caldavChanged || icsChanged,
     errors: errors.map(({ source, error }) => ({ source, error }))
   }
 }

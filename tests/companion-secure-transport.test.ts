@@ -24,7 +24,9 @@ vi.mock('../apps/mobile/modules/everybox-mail-native/src', async () => {
   }
 })
 
-import { CompanionBridge } from '../src/main/companion/bridge'
+import { readFileSync } from 'fs'
+import { resolve } from 'path'
+import { CompanionBridge, encodeBase64UrlBuffer } from '../src/main/companion/bridge'
 import {
   applyCompanionMutation,
   pairWithDesktopBridge,
@@ -36,11 +38,15 @@ import {
   type CompanionCredentials
 } from '../apps/mobile/src/sync/companionClient'
 import {
+  fromBase64Url,
   openCompanionReply,
   openCompanionRequest,
+  openPairingAnswer,
   parsePairingLink,
   sealCompanionReply,
-  sealCompanionRequest
+  sealCompanionRequest,
+  sealPairingAnswer,
+  toBase64Url
 } from '../packages/shared/src/companion'
 
 type Handler = { handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> }
@@ -598,5 +604,106 @@ describe('companion client hardening: restart retry & scaled knownMessageHashes'
     expect(synced.messages).toHaveLength(1)
     expect(synced.messages[0].bodyOmitted).toBe(true)
     expect(synced.messages[0].bodyText).toBe('')
+  })
+})
+
+describe('native Buffer base64url reply sealing & strict decoding invariants', () => {
+  it('matches pure-JS toBase64Url byte-for-byte across edge lengths, 0..255, non-zero byteOffset views, and multi-MB buffers', () => {
+    for (let len = 0; len <= 10; len++) {
+      const bytes = new Uint8Array(randomBytes(len))
+      expect(encodeBase64UrlBuffer(bytes)).toBe(toBase64Url(bytes))
+    }
+
+    const allBytes = new Uint8Array(256)
+    for (let i = 0; i < 256; i++) allBytes[i] = i
+    expect(encodeBase64UrlBuffer(allBytes)).toBe(toBase64Url(allBytes))
+
+    const kb = new Uint8Array(randomBytes(1024))
+    expect(encodeBase64UrlBuffer(kb)).toBe(toBase64Url(kb))
+
+    // Subarray with non-zero byteOffset and trailing bytes in the backing ArrayBuffer
+    const backing = new Uint8Array(randomBytes(64))
+    for (const [start, end] of [
+      [5, 5],
+      [7, 8],
+      [7, 9],
+      [7, 10],
+      [13, 47]
+    ]) {
+      const view = backing.subarray(start, end)
+      expect(view.byteOffset).toBe(start)
+      expect(encodeBase64UrlBuffer(view)).toBe(toBase64Url(view))
+    }
+
+    // Multi-megabyte payload with non-multiple-of-3 length
+    const large = new Uint8Array(2 * 1024 * 1024 + 5)
+    for (let i = 0; i < large.length; i++) large[i] = (i * 31 + 17) & 0xff
+    const encodedBuf = encodeBase64UrlBuffer(large)
+    expect(encodedBuf).toBe(toBase64Url(large))
+    expect(encodedBuf).not.toContain('=')
+    expect(encodedBuf).not.toContain('+')
+    expect(encodedBuf).not.toContain('/')
+  })
+
+  it('produces identical wire envelopes and opens cleanly with openCompanionReply and openPairingAnswer', () => {
+    const secret = randomBytes(32).toString('base64url')
+    const requestNonce = randomBytes(24).toString('base64url')
+    const fixedNonce = new Uint8Array(24)
+    for (let i = 0; i < 24; i++) fixedNonce[i] = i + 1
+    const fixedRandom = (n: number) => fixedNonce.subarray(0, n)
+
+    const reply = {
+      status: 200,
+      body: {
+        ok: true,
+        greeting: 'Héllo — café 🚀',
+        threads: [{ id: 't-1', bodyText: 'A'.repeat(256 * 1024) }]
+      }
+    }
+
+    const jsEnvelope = sealCompanionReply(secret, requestNonce, reply, fixedRandom)
+    const bufEnvelope = sealCompanionReply(secret, requestNonce, reply, fixedRandom, {
+      encodeBase64Url: encodeBase64UrlBuffer
+    })
+
+    expect(bufEnvelope).toEqual(jsEnvelope)
+    expect(openCompanionReply(secret, requestNonce, bufEnvelope)).toEqual(reply)
+
+    const pairingBody = { deviceId: 'dev-1', deviceKey: 'key-1', hostName: 'HOST', accounts: [] }
+    const jsPairing = sealPairingAnswer(secret, pairingBody, fixedRandom)
+    const bufPairing = sealPairingAnswer(secret, pairingBody, fixedRandom, {
+      encodeBase64Url: encodeBase64UrlBuffer
+    })
+    expect(bufPairing).toEqual(jsPairing)
+    expect(openPairingAnswer(secret, bufPairing)).toEqual(pairingBody)
+  })
+
+  it('keeps fromBase64Url strict against non-base64url characters and invalid lengths', () => {
+    const sample = new Uint8Array([0, 1, 2, 253, 254, 255])
+    const valid = encodeBase64UrlBuffer(sample)
+    expect(fromBase64Url(valid)).toEqual(sample)
+    expect(fromBase64Url('')).toEqual(new Uint8Array(0))
+
+    // Characters Node Buffer.from(..., 'base64url') would silently ignore must be rejected
+    for (const invalid of [
+      `${valid}=`,
+      `${valid}==`,
+      'abc+defg',
+      'abc/defg',
+      'abcd efgh',
+      'abcd\nefgh',
+      'abcd!efg',
+      'abcdéefg',
+      'A',
+      'ABCDE'
+    ]) {
+      expect(fromBase64Url(invalid)).toBeNull()
+    }
+  })
+
+  it('keeps packages/shared/src/companion.ts free of Node built-ins and Buffer references', () => {
+    const source = readFileSync(resolve(__dirname, '..', 'packages/shared/src/companion.ts'), 'utf8')
+    expect(source).not.toMatch(/\bBuffer\b/)
+    expect(source).not.toMatch(/from\s+['"](?:node:)?(?:buffer|crypto|fs|path|http)['"]/)
   })
 })

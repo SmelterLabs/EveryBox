@@ -48,6 +48,12 @@ import {
 } from '../../../packages/shared/src/companion'
 
 export const COMPANION_DEFAULT_PORT = 47832
+
+/** Native Node base64url encoder (unpadded RFC 4648) passed to `sealCompanionReply` on desktop to avoid JS char-concat stalls on large sync replies. */
+export function encodeBase64UrlBuffer(bytes: Uint8Array): string {
+  return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('base64url')
+}
+const DESKTOP_SEAL_OPTIONS = { encodeBase64Url: encodeBase64UrlBuffer } as const
 // Paired phones, each with its own id and key: JSON array of CompanionDevice in the secret store
 const COMPANION_DEVICES_SECRET_KEY = 'companion:devices'
 const COMPANION_ENABLED_KV = 'companion_bridge_enabled'
@@ -1313,7 +1319,8 @@ export class CompanionBridge {
       body: { ok: false, error: err instanceof Error ? err.message : String(err) }
     }))
     if (res.destroyed) return
-    const seal = (r: CompanionReply) => sealCompanionReply(request.secret, request.nonce, r, (n) => randomBytes(n))
+    const seal = (r: CompanionReply) =>
+      sealCompanionReply(request.secret, request.nonce, r, (n) => randomBytes(n), DESKTOP_SEAL_OPTIONS)
     let sealed
     try {
       sealed = seal(reply)
@@ -1394,7 +1401,10 @@ export class CompanionBridge {
         calendarEnabled: acc.calendarEnabled !== false
       }))
     const answer = { deviceId: device.id, deviceKey: device.key, desktopId: this.desktopId(), hostName: hostname(), accounts }
-    return { status: 200, body: { ok: true, answer: sealPairingAnswer(agreed.key, answer, (n) => randomBytes(n)) } }
+    return {
+      status: 200,
+      body: { ok: true, answer: sealPairingAnswer(agreed.key, answer, (n) => randomBytes(n), DESKTOP_SEAL_OPTIONS) }
+    }
   }
 
   /**

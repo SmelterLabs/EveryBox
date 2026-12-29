@@ -19,6 +19,14 @@ import { sha256 } from '@noble/hashes/sha2'
 
 export type RandomBytes = (length: number) => Uint8Array
 
+/** Unpadded RFC 4648 base64url encoder for sealed wire envelopes. */
+export type Base64UrlEncoder = (bytes: Uint8Array) => string
+
+export interface CompanionSealOptions {
+  /** Optional caller-supplied native base64url encoder on desktop. Defaults to pure-JS `toBase64Url`. */
+  encodeBase64Url?: Base64UrlEncoder
+}
+
 /** What travels on the wire: `d` is the device id (absent while pairing), `n` the nonce, `c` the sealed body. */
 export interface CompanionEnvelope {
   d?: string
@@ -77,7 +85,7 @@ const B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_'
 const B64_DEC = new Int8Array(128).fill(-1)
 for (let i = 0; i < B64.length; i++) B64_DEC[B64.charCodeAt(i)] = i
 
-function toBase64Url(bytes: Uint8Array): string {
+export function toBase64Url(bytes: Uint8Array): string {
   const chunks: string[] = []
   let chunk = ''
   for (let i = 0; i < bytes.length; i += 3) {
@@ -94,7 +102,7 @@ function toBase64Url(bytes: Uint8Array): string {
   return chunks.join('')
 }
 
-function fromBase64Url(text: string): Uint8Array | null {
+export function fromBase64Url(text: string): Uint8Array | null {
   if (text.length % 4 === 1) return null
   const out = new Uint8Array(Math.floor((text.length * 3) / 4))
   let bits = 0
@@ -141,11 +149,19 @@ function directionKey(secret: string, direction: 'request' | 'reply'): Uint8Arra
   return hkdf(sha256, ikm, undefined, `everybox-companion/${direction}`, 32)
 }
 
-function seal(secret: string, direction: 'request' | 'reply', aad: string, value: unknown, random: RandomBytes): { n: string; c: string } {
+function seal(
+  secret: string,
+  direction: 'request' | 'reply',
+  aad: string,
+  value: unknown,
+  random: RandomBytes,
+  options?: CompanionSealOptions
+): { n: string; c: string } {
   const key = directionKey(secret, direction)
   const nonce = random(24)
   const sealed = xchacha20poly1305(key, nonce, jsonBytes(aad)).encrypt(jsonBytes(value))
-  return { n: toBase64Url(nonce), c: toBase64Url(sealed) }
+  const encode = options?.encodeBase64Url ?? toBase64Url
+  return { n: encode(nonce), c: encode(sealed) }
 }
 
 function open(secret: string, direction: 'request' | 'reply', aad: string, nonce: string, sealed: string): unknown {
@@ -171,9 +187,10 @@ export function sealCompanionRequest(
   path: string,
   body: Record<string, unknown>,
   now: number,
-  random: RandomBytes
+  random: RandomBytes,
+  options?: CompanionSealOptions
 ): CompanionEnvelope {
-  const sealed = seal(secret, 'request', `request:${deviceId ?? 'pair'}`, { path, body, ts: now }, random)
+  const sealed = seal(secret, 'request', `request:${deviceId ?? 'pair'}`, { path, body, ts: now }, random, options)
   return deviceId === undefined ? sealed : { d: deviceId, ...sealed }
 }
 
@@ -198,8 +215,14 @@ export function openCompanionRequest(
   return { deviceId, nonce: raw.n, secret, path: inner.path, body: isRecord(inner.body) ? inner.body : {}, ts: inner.ts }
 }
 
-export function sealCompanionReply(secret: string, requestNonce: string, reply: CompanionReply, random: RandomBytes): CompanionEnvelope {
-  return seal(secret, 'reply', `reply:${requestNonce}`, reply, random)
+export function sealCompanionReply(
+  secret: string,
+  requestNonce: string,
+  reply: CompanionReply,
+  random: RandomBytes,
+  options?: CompanionSealOptions
+): CompanionEnvelope {
+  return seal(secret, 'reply', `reply:${requestNonce}`, reply, random, options)
 }
 
 /** Opens a reply to the request sealed with `requestNonce`; null when it is not from the key holder. */
@@ -247,8 +270,13 @@ export function agreePairing(ownSecretKey: string, phoneKey: string, desktopKey:
 // The pairing answer is sealed once more under the agreed key, so the link's secret alone does not open it
 const PAIRING_ANSWER = 'pairing-answer'
 
-export function sealPairingAnswer(key: string, body: Record<string, unknown>, random: RandomBytes): CompanionEnvelope {
-  return sealCompanionReply(key, PAIRING_ANSWER, { status: 200, body }, random)
+export function sealPairingAnswer(
+  key: string,
+  body: Record<string, unknown>,
+  random: RandomBytes,
+  options?: CompanionSealOptions
+): CompanionEnvelope {
+  return sealCompanionReply(key, PAIRING_ANSWER, { status: 200, body }, random, options)
 }
 
 export function openPairingAnswer(key: string, raw: unknown): Record<string, unknown> | null {
