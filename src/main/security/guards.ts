@@ -42,15 +42,23 @@ export function localAiDetectUrl(raw: unknown, savedUrls: (string | undefined)[]
   return loopback || saved ? `${url.origin}${url.pathname.replace(/\/+$/, '')}` : undefined
 }
 
+export function isGmailHost(host: string): boolean {
+  return /^imap\.(?:gmail|googlemail)\.com$/i.test(host.trim())
+}
+
 // A failed mail server test reports only the kind of failure, never the raw socket error
 // or server banner, so the page cannot use it to read other services.
-export function connectionFailureMessage(raw: string | undefined): string {
+export function connectionFailureMessage(raw: string | undefined, host = ''): string {
   const e = raw || ''
   if (/ECONNREFUSED/i.test(e)) return 'The server refused the connection.'
   if (/ENOTFOUND|EAI_AGAIN/i.test(e)) return 'The server name could not be found.'
   if (/timed? ?out|ETIMEDOUT/i.test(e)) return 'The server did not answer in time.'
   if (/certificate|self[- ]signed|\btls\b|\bssl\b/i.test(e)) return 'The server certificate is not trusted.'
-  if (/auth|credential|login|password/i.test(e)) return 'The email address or password was not accepted.'
+  if (/auth|credential|login|password/i.test(e)) {
+    return isGmailHost(host)
+      ? 'Google did not accept this password. Your normal Gmail password does not work here: create an App Password in your Google Account and enter that instead.'
+      : 'The email address or password was not accepted.'
+  }
   return 'Could not connect to the mail server.'
 }
 

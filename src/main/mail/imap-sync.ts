@@ -476,7 +476,9 @@ export async function testImapConnection(opts: {
     return { ok: true }
   } catch (err) {
     client.close()
-    return { ok: false, error: err instanceof Error ? err.message : String(err) }
+    // For a refused sign-in the message is only "Command failed"; the server's reason is in the other two
+    const { message, serverResponseCode, responseText } = err as Error & Record<string, string | undefined>
+    return { ok: false, error: [message, serverResponseCode, responseText].filter(Boolean).join(' ') }
   }
 }
 

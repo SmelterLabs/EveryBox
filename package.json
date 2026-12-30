@@ -91,8 +91,19 @@
       "maintainer": "Smelter Labs <263686071+SmelterLabs@users.noreply.github.com>",
       "synopsis": "Every inbox and calendar in one calm place",
       "description": "Email and calendar for Gmail, Outlook.com, Microsoft 365 and IMAP accounts, with optional private local AI",
+      "extraResources": [
+        {
+          "from": "build/linux/install-update.sh",
+          "to": "install-update.sh"
+        }
+      ],
       "target": [
         "deb"
+      ]
+    },
+    "deb": {
+      "fpm": [
+        "build/linux/app.everybox.desktop.policy=/usr/share/polkit-1/actions/app.everybox.desktop.policy"
       ]
     }
   },

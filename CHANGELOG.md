@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- **Updates install from inside EveryBox on Linux:** **Update available** now downloads the new version, checks it, asks for your password in the system's own window and restarts EveryBox. It used to open the GitHub release page. Version 0.6.0 and earlier cannot do this yet, so install this version's `.deb` by hand once.
+
+### Fixed
+- **Connecting Gmail with a password says what is wrong:** Google refuses your normal Gmail password in other apps, but EveryBox said "Could not connect to the mail server" in a corner of the window for five seconds. The reason now appears in the form, with a button that opens Google's App Password page, and an App Password can be pasted with its spaces. A wrong password at any other mail provider is now reported as one too.
+
 ## [0.6.0] - 2026-12-30
 
 ### Added

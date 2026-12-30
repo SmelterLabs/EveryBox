@@ -34,6 +34,8 @@ describe('mail server connection errors shown to the page', () => {
     expect(connectionFailureMessage('Timed out while connecting')).toBe('The server did not answer in time.')
     expect(connectionFailureMessage('self-signed certificate in chain')).toBe('The server certificate is not trusted.')
     expect(connectionFailureMessage('NO [AUTHENTICATIONFAILED] Invalid credentials')).toBe('The email address or password was not accepted.')
+    expect(connectionFailureMessage('Command failed AUTHENTICATIONFAILED', 'imap.gmail.com')).toMatch(/App Password/)
+    expect(connectionFailureMessage('connect ECONNREFUSED 10.0.0.5:993', 'imap.gmail.com')).toBe('The server refused the connection.')
     expect(connectionFailureMessage('220 fileserver ESMTP internal-build-7 ready')).toBe('Could not connect to the mail server.')
   })
 })

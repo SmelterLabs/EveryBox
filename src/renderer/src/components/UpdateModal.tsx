@@ -13,6 +13,7 @@ import {
   X
 } from 'lucide-react'
 import { useAppStore } from '../store/useAppStore'
+import { isLinux } from '../utils/platform'
 
 export const UpdateModal: React.FC = () => {
   const {
@@ -54,7 +55,10 @@ export const UpdateModal: React.FC = () => {
 
   // 2. What happens next
   let nextStepsText: string
-  if (updateStatus.applyMode === 'installer') {
+  if (updateStatus.applyMode === 'installer' && isLinux) {
+    nextStepsText =
+      'EveryBox will download the update and check it. Linux then asks for your password to install it, and EveryBox restarts on the new version.'
+  } else if (updateStatus.applyMode === 'installer') {
     nextStepsText =
       'EveryBox will download the Windows installer to a temporary folder, launch it, and close so the installer can complete the update.'
   } else if (updateStatus.applyMode === 'git-rebuild' && updateStatus.restartRequired) {
@@ -64,8 +68,9 @@ export const UpdateModal: React.FC = () => {
     nextStepsText =
       'EveryBox will refresh origin/main, run git pull --ff-only, rebuild the desktop bundle, and relaunch automatically.'
   } else {
-    nextStepsText =
-      'EveryBox will open the GitHub Release page in your browser so you can download and install the latest build.'
+    nextStepsText = `EveryBox will open the GitHub Release page in your browser so you can download and install the latest build.${
+      isLinux ? ' On Linux, choose the file that ends in .deb.' : ''
+    }`
   }
 
   // 4. Active work that may be interrupted

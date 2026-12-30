@@ -26,7 +26,7 @@ import {
   parseSendEmailPayload,
   widenedMcpVisibility
 } from './security/ipc-input'
-import { connectionFailureMessage, localAiDetectUrl, parseAutopilotRule } from './security/guards'
+import { connectionFailureMessage, isGmailHost, localAiDetectUrl, parseAutopilotRule } from './security/guards'
 import { askAboutSavedOllamaCloudModel, confirmLocalAi, shareNewAccountWithAgents } from './security/consent'
 import {
   buildCancelledInviteRemovePrompt,
@@ -1104,6 +1104,9 @@ function registerIpc(): void {
       ) {
         return { ok: false, error: 'The calendar server was not confirmed. Remove its address to add the account without it.' }
       }
+      // Google shows an App Password in four groups, and the spaces are not part of it
+      const compact = input.password.replace(/\s/g, '')
+      if (isGmailHost(input.imapHost) && /^[a-z]{16}$/i.test(compact)) input.password = compact
       const test = await testImapConnection({
         host: input.imapHost,
         port: input.imapPort,
@@ -1111,7 +1114,7 @@ function registerIpc(): void {
         user: input.email,
         pass: input.password
       })
-      if (!test.ok) return { ok: false, error: connectionFailureMessage(test.error) }
+      if (!test.ok) return { ok: false, error: connectionFailureMessage(test.error, input.imapHost) }
 
       const id = `imap-${randomUUID().slice(0, 8)}`
       const saved = secrets.trySet(`imap_pass:${id}`, input.password)

@@ -1,0 +1,2 @@
+# These run or are read on Linux, where Windows line endings break them
+build/linux/* text eol=lf
