@@ -75,6 +75,17 @@ import type {
 
 const THREAD_DND_MIME = 'application/x-everybox-threads'
 const SPRING_LOAD_DELAY_MS = 550
+const FOLDER_NAME_COLLATOR = new Intl.Collator(undefined, { sensitivity: 'base' })
+const EMPTY_FOLDER_TREE: FolderTreeNode[] = []
+const EMPTY_FOLDERS: Folder[] = []
+const EMPTY_SYSTEM_FOLDERS: {
+  key: string
+  label: string
+  mailbox: MailboxId
+  icon: React.ReactNode
+  folder: Folder | undefined
+  unreadCount: number
+}[] = []
 
 const COLOR_SWATCHES = [
   '#3B82F6',
@@ -103,6 +114,122 @@ export function classifyAccountSyncError(
   if (!msg) return syncErrorKind ? 'transient' : null
   return AUTH_ERROR_PATTERN.test(msg) ? 'auth' : 'transient'
 }
+
+export const SidebarSyncFooterButton: React.FC<{
+  accounts: Account[]
+  isSyncing: boolean
+  onTriggerSync: () => void | Promise<void>
+}> = React.memo(function SidebarSyncFooterButton({ accounts, isSyncing, onTriggerSync }) {
+  const [syncClockMs, setSyncClockMs] = useState(() => Date.now())
+
+  useEffect(() => {
+    const id = window.setInterval(() => setSyncClockMs(Date.now()), 30_000)
+    return () => window.clearInterval(id)
+  }, [])
+
+  const syncFooter = useMemo(() => {
+    const realAccounts = accounts.filter((a) => a.isEnabled && !a.isDemo)
+    const activeSyncing = isSyncing || realAccounts.some((a) => a.syncStatus === 'syncing')
+    const errored = realAccounts.filter((a) => a.syncStatus === 'error')
+    const syncedTimes = realAccounts
+      .map((a) => a.lastSyncAt)
+      .filter((t): t is number => typeof t === 'number' && t > 0)
+    const allSyncedOnce = realAccounts.length > 0 && syncedTimes.length === realAccounts.length
+    const oldestSyncAt = allSyncedOnce ? Math.min(...syncedTimes) : null
+    const ageMs = oldestSyncAt !== null ? Math.max(0, syncClockMs - oldestSyncAt) : null
+
+    const formatAge = (ms: number): string => {
+      const mins = Math.floor(ms / 60_000)
+      if (mins < 1) return 'now'
+      if (mins < 60) return `${mins}m`
+      const hrs = Math.floor(mins / 60)
+      if (hrs < 24) return `${hrs}h`
+      return `${Math.floor(hrs / 24)}d`
+    }
+
+    if (activeSyncing) {
+      return {
+        syncing: true,
+        dotColor: 'var(--accent)',
+        label: 'Syncing…',
+        ageText: '',
+        tooltip: 'Sending & receiving mail and calendars…'
+      }
+    }
+    if (errored.length > 0) {
+      const authErrored = errored.filter((a) => classifyAccountSyncError(a.syncError, a.syncErrorKind) === 'auth')
+      const details = errored.map((a) => `${a.name}: ${a.syncError || 'Sync failed'}`).join('\n')
+      const allAuth = authErrored.length === errored.length
+      return {
+        syncing: false,
+        dotColor: 'var(--danger)',
+        label: 'Send / Receive',
+        ageText: allAuth ? `${authErrored.length} auth` : `${errored.length} err`,
+        tooltip: `${
+          authErrored.length > 0
+            ? 'Reconnect account or click to retry Send / Receive'
+            : 'Click to retry Send / Receive'
+        }\n${details}`
+      }
+    }
+    if (realAccounts.length === 0) {
+      return {
+        syncing: false,
+        dotColor: 'var(--text-muted)',
+        label: 'Send / Receive',
+        ageText: '',
+        tooltip: 'Send & receive all accounts and calendars'
+      }
+    }
+    if (ageMs === null) {
+      return {
+        syncing: false,
+        dotColor: 'var(--warning)',
+        label: 'Send / Receive',
+        ageText: '',
+        tooltip: 'Not synced yet — click to send & receive all accounts'
+      }
+    }
+    const isStale = ageMs > 10 * 60_000
+    const ageShort = formatAge(ageMs)
+    return {
+      syncing: false,
+      dotColor: isStale ? 'var(--warning)' : 'var(--success)',
+      label: 'Send / Receive',
+      ageText: ageShort,
+      tooltip: `Send & receive all accounts and calendars (last checked ${
+        ageShort === 'now' ? 'just now' : `${ageShort} ago`
+      })`
+    }
+  }, [accounts, isSyncing, syncClockMs])
+
+  return (
+    <button
+      type="button"
+      onClick={() => void onTriggerSync()}
+      className="flex min-w-0 items-center gap-1.5 rounded-lg border px-2 py-1 text-[11.5px] font-medium transition hover:bg-[var(--bg-hover)] cursor-pointer"
+      style={{
+        color: 'var(--text-primary)',
+        borderColor: 'var(--border-subtle)',
+        background: 'var(--bg-elevated)'
+      }}
+      title={syncFooter.tooltip}
+      aria-label="Send and Receive mail"
+    >
+      <span className="h-2 w-2 shrink-0 rounded-full" style={{ background: syncFooter.dotColor }} />
+      <RefreshCw size={12} className={`shrink-0 ${syncFooter.syncing ? 'animate-spin' : ''}`} />
+      <span className="truncate">{syncFooter.label}</span>
+      {syncFooter.ageText && (
+        <span
+          className="shrink-0 text-[10.5px] tabular-nums"
+          style={{ color: syncFooter.dotColor === 'var(--danger)' ? 'var(--danger)' : 'var(--text-muted)' }}
+        >
+          · {syncFooter.ageText}
+        </span>
+      )}
+    </button>
+  )
+})
 
 export const Sidebar: React.FC<{ width?: number }> = React.memo(function Sidebar({ width = 244 }) {
   const {
@@ -226,7 +353,6 @@ export const Sidebar: React.FC<{ width?: number }> = React.memo(function Sidebar
     account: Account
     folder: Folder
   } | null>(null)
-  const [syncClockMs, setSyncClockMs] = useState(() => Date.now())
   const [busySyncAccountIds, setBusySyncAccountIds] = useState<Record<string, 'retry' | 'reconnect'>>({})
 
   const handleRetryAccountSync = async (acc: Account) => {
@@ -275,87 +401,6 @@ export const Sidebar: React.FC<{ width?: number }> = React.memo(function Sidebar
       })
     }
   }
-
-  useEffect(() => {
-    const id = window.setInterval(() => setSyncClockMs(Date.now()), 30_000)
-    return () => window.clearInterval(id)
-  }, [])
-
-  const syncFooter = useMemo(() => {
-    const realAccounts = accounts.filter((a) => a.isEnabled && !a.isDemo)
-    const activeSyncing = isSyncing || realAccounts.some((a) => a.syncStatus === 'syncing')
-    const errored = realAccounts.filter((a) => a.syncStatus === 'error')
-    const syncedTimes = realAccounts
-      .map((a) => a.lastSyncAt)
-      .filter((t): t is number => typeof t === 'number' && t > 0)
-    const allSyncedOnce = realAccounts.length > 0 && syncedTimes.length === realAccounts.length
-    const oldestSyncAt = allSyncedOnce ? Math.min(...syncedTimes) : null
-    const ageMs = oldestSyncAt !== null ? Math.max(0, syncClockMs - oldestSyncAt) : null
-
-    const formatAge = (ms: number): string => {
-      const mins = Math.floor(ms / 60_000)
-      if (mins < 1) return 'now'
-      if (mins < 60) return `${mins}m`
-      const hrs = Math.floor(mins / 60)
-      if (hrs < 24) return `${hrs}h`
-      return `${Math.floor(hrs / 24)}d`
-    }
-
-    if (activeSyncing) {
-      return {
-        syncing: true,
-        dotColor: 'var(--accent)',
-        label: 'Syncing…',
-        ageText: '',
-        tooltip: 'Sending & receiving mail and calendars…'
-      }
-    }
-    if (errored.length > 0) {
-      const authErrored = errored.filter((a) => classifyAccountSyncError(a.syncError, a.syncErrorKind) === 'auth')
-      const details = errored.map((a) => `${a.name}: ${a.syncError || 'Sync failed'}`).join('\n')
-      const allAuth = authErrored.length === errored.length
-      return {
-        syncing: false,
-        dotColor: 'var(--danger)',
-        label: 'Send / Receive',
-        ageText: allAuth ? `${authErrored.length} auth` : `${errored.length} err`,
-        tooltip: `${
-          authErrored.length > 0
-            ? 'Reconnect account or click to retry Send / Receive'
-            : 'Click to retry Send / Receive'
-        }\n${details}`
-      }
-    }
-    if (realAccounts.length === 0) {
-      return {
-        syncing: false,
-        dotColor: 'var(--text-muted)',
-        label: 'Send / Receive',
-        ageText: '',
-        tooltip: 'Send & receive all accounts and calendars'
-      }
-    }
-    if (ageMs === null) {
-      return {
-        syncing: false,
-        dotColor: 'var(--warning)',
-        label: 'Send / Receive',
-        ageText: '',
-        tooltip: 'Not synced yet — click to send & receive all accounts'
-      }
-    }
-    const isStale = ageMs > 10 * 60_000
-    const ageShort = formatAge(ageMs)
-    return {
-      syncing: false,
-      dotColor: isStale ? 'var(--warning)' : 'var(--success)',
-      label: 'Send / Receive',
-      ageText: ageShort,
-      tooltip: `Send & receive all accounts and calendars (last checked ${
-        ageShort === 'now' ? 'just now' : `${ageShort} ago`
-      })`
-    }
-  }, [accounts, isSyncing, syncClockMs])
 
   useEffect(() => {
     const unsub = window.glassmail.onReminderDue((reminderId) => {
@@ -883,10 +928,88 @@ export const Sidebar: React.FC<{ width?: number }> = React.memo(function Sidebar
           const orderA = a.sortOrder ?? Number.MAX_SAFE_INTEGER
           const orderB = b.sortOrder ?? Number.MAX_SAFE_INTEGER
           if (orderA !== orderB) return orderA - orderB
-          return getLeafFolderName(a).localeCompare(getLeafFolderName(b), undefined, { sensitivity: 'base' })
+          return FOLDER_NAME_COLLATOR.compare(getLeafFolderName(a), getLeafFolderName(b))
         }),
     [folders, accountById]
   )
+
+  const folderTreesByAccount = useMemo(() => {
+    const grouped = new Map<
+      string,
+      {
+        byRole: Partial<Record<Folder['role'], Folder>>
+        visibleCustom: Folder[]
+        hiddenCustom: Folder[]
+      }
+    >()
+    for (const f of folders) {
+      let bucket = grouped.get(f.accountId)
+      if (!bucket) {
+        bucket = { byRole: {}, visibleCustom: [], hiddenCustom: [] }
+        grouped.set(f.accountId, bucket)
+      }
+      if (f.role === 'custom') {
+        if (f.isHidden) bucket.hiddenCustom.push(f)
+        else bucket.visibleCustom.push(f)
+      } else if (!bucket.byRole[f.role]) {
+        bucket.byRole[f.role] = f
+      }
+    }
+    const out = new Map<
+      string,
+      {
+        byRole: Partial<Record<Folder['role'], Folder>>
+        visibleCustomTree: FolderTreeNode[]
+        hiddenCustomFolders: Folder[]
+        hiddenCustomTree: FolderTreeNode[]
+      }
+    >()
+    for (const [accountId, bucket] of grouped) {
+      out.set(accountId, {
+        byRole: bucket.byRole,
+        visibleCustomTree: bucket.visibleCustom.length > 0 ? buildFolderTree(bucket.visibleCustom) : EMPTY_FOLDER_TREE,
+        hiddenCustomFolders: bucket.hiddenCustom,
+        hiddenCustomTree: bucket.hiddenCustom.length > 0 ? buildFolderTree(bucket.hiddenCustom) : EMPTY_FOLDER_TREE
+      })
+    }
+    return out
+  }, [folders])
+
+  const systemFoldersByAccount = useMemo(() => {
+    const out = new Map<string, typeof EMPTY_SYSTEM_FOLDERS>()
+    for (const acc of accounts) {
+      const byRole = folderTreesByAccount.get(acc.id)?.byRole
+      const standardDefs: {
+        role: 'inbox' | 'drafts' | 'sent' | 'archive' | 'junk' | 'trash'
+        defaultLabel: string
+        icon: React.ReactNode
+      }[] = [
+        { role: 'inbox', defaultLabel: 'Inbox', icon: <Inbox size={13} /> },
+        { role: 'drafts', defaultLabel: 'Drafts', icon: <FileText size={13} /> },
+        { role: 'sent', defaultLabel: 'Sent', icon: <Send size={13} /> },
+        { role: 'archive', defaultLabel: 'Archive', icon: <Archive size={13} /> },
+        { role: 'junk', defaultLabel: acc.provider === 'gmail' ? 'Spam' : 'Junk', icon: <ShieldAlert size={13} /> },
+        { role: 'trash', defaultLabel: 'Trash', icon: <Trash2 size={13} /> }
+      ]
+      out.set(
+        acc.id,
+        standardDefs.map((def) => {
+          const matched = byRole?.[def.role]
+          const rawUnread =
+            def.role === 'inbox' ? acc.unreadCount || matched?.unreadCount || 0 : matched?.unreadCount || 0
+          return {
+            key: `${acc.id}:${def.role}`,
+            label: matched?.name || def.defaultLabel,
+            mailbox: def.role as MailboxId,
+            icon: def.icon,
+            folder: matched,
+            unreadCount: matched?.muteBadge ? 0 : rawUnread
+          }
+        })
+      )
+    }
+    return out
+  }, [accounts, folderTreesByAccount])
 
   const renderSystemRoleIcon = (role: Folder['role'], size = 13): React.ReactNode => {
     switch (role) {
@@ -905,38 +1028,6 @@ export const Sidebar: React.FC<{ width?: number }> = React.memo(function Sidebar
       default:
         return renderFolderIcon(null, false, null, size)
     }
-  }
-
-  const getAccountSystemFolders = (acc: Account) => {
-    const accFolders = folders.filter((f) => f.accountId === acc.id)
-    const findByRole = (role: 'inbox' | 'drafts' | 'sent' | 'archive' | 'junk' | 'trash') =>
-      accFolders.find((f) => f.role === role)
-
-    const standardDefs: {
-      role: 'inbox' | 'drafts' | 'sent' | 'archive' | 'junk' | 'trash'
-      defaultLabel: string
-      icon: React.ReactNode
-    }[] = [
-      { role: 'inbox', defaultLabel: 'Inbox', icon: <Inbox size={13} /> },
-      { role: 'drafts', defaultLabel: 'Drafts', icon: <FileText size={13} /> },
-      { role: 'sent', defaultLabel: 'Sent', icon: <Send size={13} /> },
-      { role: 'archive', defaultLabel: 'Archive', icon: <Archive size={13} /> },
-      { role: 'junk', defaultLabel: acc.provider === 'gmail' ? 'Spam' : 'Junk', icon: <ShieldAlert size={13} /> },
-      { role: 'trash', defaultLabel: 'Trash', icon: <Trash2 size={13} /> }
-    ]
-
-    return standardDefs.map((def) => {
-      const matched = findByRole(def.role)
-      const rawUnread = def.role === 'inbox' ? acc.unreadCount || matched?.unreadCount || 0 : matched?.unreadCount || 0
-      return {
-        key: `${acc.id}:${def.role}`,
-        label: matched?.name || def.defaultLabel,
-        mailbox: def.role as MailboxId,
-        icon: def.icon,
-        folder: matched,
-        unreadCount: matched?.muteBadge ? 0 : rawUnread
-      }
-    })
   }
 
   const renderCustomFolderNode = (
@@ -1593,18 +1684,18 @@ export const Sidebar: React.FC<{ width?: number }> = React.memo(function Sidebar
               const isExpanded = Boolean(expandedAccountIds[acc.id])
               const isDragging = draggedAccountId === acc.id
               const isDragOver = dragOverAccountId === acc.id && draggedAccountId !== acc.id
-              const systemFolders = isExpanded ? getAccountSystemFolders(acc) : []
-              const accCustomFolders = isExpanded
-                ? folders.filter((f) => f.accountId === acc.id && f.role === 'custom')
-                : []
-              const visibleCustomTree = isExpanded
-                ? buildFolderTree(accCustomFolders.filter((f) => !f.isHidden))
-                : []
-              const hiddenCustomFolders = isExpanded ? accCustomFolders.filter((f) => f.isHidden) : []
+              const accTreeData = folderTreesByAccount.get(acc.id)
+              const systemFolders = isExpanded
+                ? systemFoldersByAccount.get(acc.id) || EMPTY_SYSTEM_FOLDERS
+                : EMPTY_SYSTEM_FOLDERS
+              const visibleCustomTree =
+                isExpanded && accTreeData ? accTreeData.visibleCustomTree : EMPTY_FOLDER_TREE
+              const hiddenCustomFolders =
+                isExpanded && accTreeData ? accTreeData.hiddenCustomFolders : EMPTY_FOLDERS
               const hiddenCustomTree =
-                isExpanded && showHiddenFoldersByAccount[acc.id] && hiddenCustomFolders.length > 0
-                  ? buildFolderTree(hiddenCustomFolders)
-                  : []
+                isExpanded && showHiddenFoldersByAccount[acc.id] && accTreeData
+                  ? accTreeData.hiddenCustomTree
+                  : EMPTY_FOLDER_TREE
               const hasAnyCustom = visibleCustomTree.length > 0 || hiddenCustomFolders.length > 0
               const rowStyle = accountRowStyle
               const hasWash = isChecked && rowStyle === 'gradient'
@@ -2202,30 +2293,7 @@ export const Sidebar: React.FC<{ width?: number }> = React.memo(function Sidebar
         className="flex items-center justify-between border-t px-3 py-2.5"
         style={{ borderColor: 'var(--border-subtle)' }}
       >
-        <button
-          type="button"
-          onClick={() => void triggerSync()}
-          className="flex min-w-0 items-center gap-1.5 rounded-lg border px-2 py-1 text-[11.5px] font-medium transition hover:bg-[var(--bg-hover)] cursor-pointer"
-          style={{
-            color: 'var(--text-primary)',
-            borderColor: 'var(--border-subtle)',
-            background: 'var(--bg-elevated)'
-          }}
-          title={syncFooter.tooltip}
-          aria-label="Send and Receive mail"
-        >
-          <span className="h-2 w-2 shrink-0 rounded-full" style={{ background: syncFooter.dotColor }} />
-          <RefreshCw size={12} className={`shrink-0 ${syncFooter.syncing ? 'animate-spin' : ''}`} />
-          <span className="truncate">{syncFooter.label}</span>
-          {syncFooter.ageText && (
-            <span
-              className="shrink-0 text-[10.5px] tabular-nums"
-              style={{ color: syncFooter.dotColor === 'var(--danger)' ? 'var(--danger)' : 'var(--text-muted)' }}
-            >
-              · {syncFooter.ageText}
-            </span>
-          )}
-        </button>
+        <SidebarSyncFooterButton accounts={accounts} isSyncing={isSyncing} onTriggerSync={triggerSync} />
 
         <div className="flex items-center gap-1">
           <button

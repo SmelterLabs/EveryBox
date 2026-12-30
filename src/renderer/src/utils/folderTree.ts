@@ -15,6 +15,12 @@ import {
 } from 'lucide-react'
 import type { Folder } from '../../../shared/types'
 
+const FOLDER_NAME_COLLATOR = new Intl.Collator(undefined, { sensitivity: 'base' })
+
+export function compareFolderNames(a: string, b: string): number {
+  return FOLDER_NAME_COLLATOR.compare(a, b)
+}
+
 export interface NordicFolderColor {
   id: string
   label: string
@@ -226,7 +232,7 @@ export function buildFolderTree(folders: Folder[]): FolderTreeNode[] {
       const orderA = a.folder?.sortOrder ?? Number.MAX_SAFE_INTEGER
       const orderB = b.folder?.sortOrder ?? Number.MAX_SAFE_INTEGER
       if (orderA !== orderB) return orderA - orderB
-      return a.name.localeCompare(b.name, undefined, { sensitivity: 'base' })
+      return FOLDER_NAME_COLLATOR.compare(a.name, b.name)
     })
 
     return nodes

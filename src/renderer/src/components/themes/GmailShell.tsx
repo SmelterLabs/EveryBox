@@ -858,10 +858,13 @@ export const GmailShell: React.FC<{
     )
   }
 
-  const visibleCustomFolders = folders.filter(
-    (f) => f.role === 'custom' && !f.isHidden && (activeAccountIds.length === 0 || activeAccountIds.includes(f.accountId))
-  )
-  const customLabelTree = useMemo(() => buildFolderTree(visibleCustomFolders), [visibleCustomFolders])
+  const customLabelTree = useMemo(() => {
+    const accountSet = activeAccountIds.length > 0 ? new Set(activeAccountIds) : null
+    const visibleCustomFolders = folders.filter(
+      (f) => f.role === 'custom' && !f.isHidden && (!accountSet || accountSet.has(f.accountId))
+    )
+    return buildFolderTree(visibleCustomFolders)
+  }, [folders, activeAccountIds])
 
   const [threadDropTargetKey, setThreadDropTargetKey] = useState<string | null>(null)
   const springLoadTimerRef = useRef<number | null>(null)

@@ -942,9 +942,48 @@ export const OutlookClassicShell: React.FC<{
     )
   }
 
-  const getAccountTreeData = (acc: Account) => {
-    const accFolders = folders.filter((f) => f.accountId === acc.id)
-    const standard: { role: 'inbox' | 'drafts' | 'sent' | 'trash' | 'junk' | 'archive'; label: string; icon: React.ReactNode }[] = [
+  const accountFolderTreesById = useMemo(() => {
+    const grouped = new Map<
+      string,
+      {
+        byRole: Partial<Record<Folder['role'], Folder>>
+        visibleCustom: Folder[]
+      }
+    >()
+    for (const f of folders) {
+      let bucket = grouped.get(f.accountId)
+      if (!bucket) {
+        bucket = { byRole: {}, visibleCustom: [] }
+        grouped.set(f.accountId, bucket)
+      }
+      if (f.role === 'custom') {
+        if (!f.isHidden) bucket.visibleCustom.push(f)
+      } else if (!bucket.byRole[f.role]) {
+        bucket.byRole[f.role] = f
+      }
+    }
+    const out = new Map<
+      string,
+      {
+        byRole: Partial<Record<Folder['role'], Folder>>
+        customTree: FolderTreeNode[]
+      }
+    >()
+    for (const [accountId, bucket] of grouped) {
+      out.set(accountId, {
+        byRole: bucket.byRole,
+        customTree: bucket.visibleCustom.length > 0 ? buildFolderTree(bucket.visibleCustom) : []
+      })
+    }
+    return out
+  }, [folders])
+
+  const accountTreeDataById = useMemo(() => {
+    const standard: {
+      role: 'inbox' | 'drafts' | 'sent' | 'trash' | 'junk' | 'archive'
+      label: string
+      icon: React.ReactNode
+    }[] = [
       { role: 'inbox', label: 'Inbox', icon: <Inbox size={13} /> },
       { role: 'drafts', label: 'Drafts', icon: <FileText size={13} /> },
       { role: 'sent', label: 'Sent Items', icon: <Send size={13} /> },
@@ -952,22 +991,45 @@ export const OutlookClassicShell: React.FC<{
       { role: 'junk', label: 'Junk Email', icon: <ShieldAlert size={13} /> },
       { role: 'archive', label: 'Archive', icon: <Archive size={13} /> }
     ]
-    const standardItems = standard.map((s) => {
-      const m = accFolders.find((f) => f.role === s.role)
-      return {
-        key: `${acc.id}:${s.role}`,
-        label: s.label,
-        role: s.role as Folder['role'],
-        mailbox: s.role as MailboxId,
-        folderId: m?.id,
-        icon: s.icon,
-        total: s.role === 'inbox' ? acc.totalCount || m?.totalCount || 0 : m?.totalCount || 0,
-        unread: s.role === 'inbox' ? acc.unreadCount || 0 : m?.unreadCount || 0
+    const out = new Map<
+      string,
+      {
+        standardItems: {
+          key: string
+          label: string
+          role: Folder['role']
+          mailbox: MailboxId
+          folderId: string | undefined
+          icon: React.ReactNode
+          total: number
+          unread: number
+        }[]
+        customTree: FolderTreeNode[]
       }
-    })
-    const customTree = buildFolderTree(accFolders.filter((f) => f.role === 'custom' && !f.isHidden))
-    return { standardItems, customTree }
-  }
+    >()
+    for (const acc of accounts) {
+      const folderEntry = accountFolderTreesById.get(acc.id)
+      const byRole = folderEntry?.byRole
+      const standardItems = standard.map((s) => {
+        const m = byRole?.[s.role]
+        return {
+          key: `${acc.id}:${s.role}`,
+          label: s.label,
+          role: s.role as Folder['role'],
+          mailbox: s.role as MailboxId,
+          folderId: m?.id,
+          icon: s.icon,
+          total: s.role === 'inbox' ? acc.totalCount || m?.totalCount || 0 : m?.totalCount || 0,
+          unread: s.role === 'inbox' ? acc.unreadCount || 0 : m?.unreadCount || 0
+        }
+      })
+      out.set(acc.id, {
+        standardItems,
+        customTree: folderEntry?.customTree ?? []
+      })
+    }
+    return out
+  }, [accounts, accountFolderTreesById])
 
   const renderOutlookFolderNode = (acc: Account, node: FolderTreeNode, isSolo: boolean): React.ReactNode => {
     const folder = node.folder
@@ -1527,7 +1589,9 @@ export const OutlookClassicShell: React.FC<{
                 {accounts.map((acc) => {
                   const isExpanded = Boolean(expandedAccounts[acc.id])
                   const isSolo = activeAccountIds.length === 1 && activeAccountIds[0] === acc.id
-                  const { standardItems, customTree } = getAccountTreeData(acc)
+                  const accountTree = accountTreeDataById.get(acc.id)
+                  const standardItems = accountTree?.standardItems ?? []
+                  const customTree = accountTree?.customTree ?? []
                   return (
                     <div key={acc.id}>
                       <div

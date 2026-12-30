@@ -1245,12 +1245,51 @@ function loadSidebarTreeState(): PersistedSidebarTreeState {
   }
 }
 
-function saveSidebarTreeState(state: PersistedSidebarTreeState): void {
+const SIDEBAR_TREE_SAVE_DEBOUNCE_MS = 300
+let pendingSidebarTreeState: PersistedSidebarTreeState | null = null
+let sidebarTreeSaveTimer: ReturnType<typeof setTimeout> | null = null
+let sidebarTreeFlushListenerBound = false
+
+function writeSidebarTreeStateNow(state: PersistedSidebarTreeState): void {
   try {
     window.localStorage.setItem(SIDEBAR_TREE_STORAGE_KEY, JSON.stringify(state))
   } catch {
     // Ignore storage quota / privacy mode errors
   }
+}
+
+export function flushSidebarTreeState(): void {
+  if (sidebarTreeSaveTimer !== null) {
+    clearTimeout(sidebarTreeSaveTimer)
+    sidebarTreeSaveTimer = null
+  }
+  if (pendingSidebarTreeState !== null) {
+    const toWrite = pendingSidebarTreeState
+    pendingSidebarTreeState = null
+    writeSidebarTreeStateNow(toWrite)
+  }
+}
+
+function ensureSidebarTreeFlushListener(): void {
+  if (sidebarTreeFlushListenerBound || typeof window === 'undefined') return
+  sidebarTreeFlushListenerBound = true
+  window.addEventListener('beforeunload', flushSidebarTreeState)
+}
+
+function saveSidebarTreeState(state: PersistedSidebarTreeState): void {
+  pendingSidebarTreeState = state
+  ensureSidebarTreeFlushListener()
+  if (sidebarTreeSaveTimer !== null) {
+    clearTimeout(sidebarTreeSaveTimer)
+  }
+  sidebarTreeSaveTimer = setTimeout(() => {
+    sidebarTreeSaveTimer = null
+    const toWrite = pendingSidebarTreeState
+    pendingSidebarTreeState = null
+    if (toWrite !== null) {
+      writeSidebarTreeStateNow(toWrite)
+    }
+  }, SIDEBAR_TREE_SAVE_DEBOUNCE_MS)
 }
 
 function loadRecentMovedFolderIds(): string[] {
