@@ -687,9 +687,10 @@ function defaultInstallPackage(packagePath: string, sha256: string): Promise<voi
     execFile(PKEXEC, [LINUX_INSTALL_HELPER, packagePath, sha256], { maxBuffer: 4 * 1024 * 1024 }, (err, _stdout, stderr) => {
       if (!err) return resolve()
       console.error('[EveryBox updater] package install failed', err.code, stderr)
-      // 126: the password window was closed. 127: not allowed, or no window could be shown.
-      if (err.code === 126) return reject(new Error(`The password window was closed. ${NOT_INSTALLED}`))
-      if (err.code === 127) return reject(new Error(`Linux did not allow the installation. ${NOT_INSTALLED}`))
+      // pkexec's own codes: the password window was closed, the password was wrong, or no window could be shown
+      if (err.code === 126 || err.code === 127) {
+        return reject(new Error(`Linux needs your password to install the update and did not get it. ${NOT_INSTALLED}`))
+      }
       const reason = stderr.trim().split('\n').pop() || 'unknown error'
       reject(new Error(`Linux could not install the update: ${reason}`))
     })
