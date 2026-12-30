@@ -301,22 +301,41 @@ function findQuoteNodesToCollapse(root: HTMLElement): Node[] | null {
 
 const QUOTES = 'blockquote, .gmail_quote'
 
+export interface ContainQuotesOptions {
+  /** Only wrap `<style>` elements inside quotes with `@scope` without reading/writing box styles. */
+  stylesOnly?: boolean
+}
+
+export interface CollapseQuotedRepliesOptions {
+  /**
+   * Called synchronously right after a collapsed `.eb-quote-content` becomes visible
+   * (`content.hidden = false`) when the user clicks the `...` toggle button.
+   */
+  onExpand?: (content: HTMLElement) => void
+}
+
 /**
  * Keeps quoted mail in its own place. Someone else wrote it, so it must not cover or restyle the
  * newer text around it. The reader's stylesheet pins each quote; this takes away what would win over
  * those rules (inline !important), and settles what a stylesheet cannot: negative margins, and a
  * display that leaves no box to hold the content.
  */
-export function containQuotes(root: HTMLElement): void {
+export function containQuotes(root: HTMLElement, options?: ContainQuotesOptions): void {
   // Last one first, since each goes to the front of its quote
   for (const style of Array.from(root.querySelectorAll<HTMLStyleElement>(`:is(${QUOTES}) style`)).reverse()) {
+    if (style.hasAttribute('data-eb-quote-scoped')) continue
     // Written back from the parsed rules, so a stray brace cannot end the scope: the style's parent
     const rules = Array.from(style.sheet?.cssRules || [], (rule) => rule.cssText).join('\n')
     style.textContent = `@scope {${rules.replaceAll('.email-root', ':scope')}}`
+    style.setAttribute('data-eb-quote-scoped', 'true')
     style.closest(QUOTES)!.prepend(style)
   }
 
-  const quotes = Array.from(root.querySelectorAll<HTMLElement>(QUOTES))
+  if (options?.stylesOnly) return
+
+  const quotes = Array.from(root.querySelectorAll<HTMLElement>(QUOTES)).filter(
+    (quote) => !quote.closest('[data-eb-quote-deferred="true"]')
+  )
   // All reads before all writes: in turns, the browser would work out the styles again every time
   const boxes = quotes.map((quote) => {
     const { display, marginTop, marginBottom } = getComputedStyle(quote)
@@ -339,7 +358,7 @@ export function containQuotes(root: HTMLElement): void {
  *
  * Returns the number of collapsed quoted-reply sections.
  */
-export function collapseQuotedReplies(root: HTMLElement): number {
+export function collapseQuotedReplies(root: HTMLElement, options?: CollapseQuotedRepliesOptions): number {
   const nodes = findQuoteNodesToCollapse(root)
   if (!nodes || nodes.length === 0) return 0
 
@@ -373,6 +392,9 @@ export function collapseQuotedReplies(root: HTMLElement): number {
     const label = nextExpanded ? 'Hide quoted text' : 'Show quoted text'
     toggle.setAttribute('aria-label', label)
     toggle.title = label
+    if (nextExpanded) {
+      options?.onExpand?.(content)
+    }
   })
 
   parent.insertBefore(wrapper, firstNode)

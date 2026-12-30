@@ -315,8 +315,10 @@ describe('Step 1 data durability & draft protection', () => {
       const back = moveSnapshot(detail(), db.messagesTrashedBefore(threadId))
       db.moveThreads([threadId], 'inbox', 'Inbox', { undo: true })
       await syncManager.syncThreadMutationToRemote([threadId], 'move', 'inbox', [back], 'Inbox')
-      expect(mocks.modifyGmailThread.mock.calls.map((c) => c.slice(1))).toEqual([['gm-undo', ['INBOX'], ['TRASH', 'SPAM']]])
+      expect(mocks.modifyGmailThread.mock.calls.map((c) => c.slice(1, 4))).toEqual([['gm-undo', ['INBOX'], ['TRASH', 'SPAM']]])
+      expect(mocks.modifyGmailThread.mock.calls.map((c) => c[4])).toEqual([account.id])
       expect(mocks.trashGmailMessages.mock.calls.map((c) => c[1])).toEqual([['gm-old']])
+      expect(mocks.trashGmailMessages.mock.calls.map((c) => c[2])).toEqual([account.id])
       expect(detail().messages.map((m) => `${m.id} ${m.folderRole}`).sort()).toEqual(['m-new inbox', 'm-old trash'])
     })
 
@@ -738,8 +740,24 @@ describe('Step 1 data durability & draft protection', () => {
         messageFolders: [{ id: 'm-b', remoteId: '102', messageIdHeader: '<b-102@example.org>', folderRole: 'inbox' as const, folderName: 'INBOX' }]
       }
 
-      db.moveThreads([threadA, threadB], 'archive')
-      const batchArchive = syncManager.syncThreadMutationToRemote([threadA, threadB], 'archive', 'archive', [snapA, snapB])
+      // Queue A (trash) followed by B (archive) in the same drain loop so B remains pending while A executes
+      db.moveThreads([threadA], 'trash')
+      db.moveThreads([threadB], 'archive')
+      db.enqueueRemoteMutation({
+        accountId: imapAcc.id,
+        threadId: threadA,
+        action: 'trash',
+        targetRole: 'trash',
+        snapshotJson: JSON.stringify(snapA)
+      })
+      db.enqueueRemoteMutation({
+        accountId: imapAcc.id,
+        threadId: threadB,
+        action: 'archive',
+        targetRole: 'archive',
+        snapshotJson: JSON.stringify(snapB)
+      })
+      const drainPromise = syncManager.drainRemoteMutationOutbox(imapAcc.id)
 
       await aStarted
 
@@ -750,11 +768,137 @@ describe('Step 1 data durability & draft protection', () => {
       ])
 
       resolveA(new Map([[101, 201]]))
-      await Promise.all([batchArchive, undoB])
+      await Promise.all([drainPromise, undoB])
 
-      // Only A was archived on the server; cancelled B was NEVER executed
+      // Only A was trashed on the server; cancelled B was NEVER executed
       expect(mocks.mutateImapMessages).toHaveBeenCalledTimes(1)
       expect(mocks.mutateImapMessages.mock.calls[0][2].uids).toEqual([101])
+      expect(db.listRemoteMutations({ accountIds: [imapAcc.id], status: 'all' })).toHaveLength(0)
+    })
+
+    it('undoes a thread mid-flight while a coalesced IMAP archive batch is executing and moves it back to Inbox with its refreshed UID', async () => {
+      const imapAcc = makeAccount({
+        id: 'imap-coalesced-undo',
+        provider: 'imap',
+        email: 'coalesced@example.com',
+        imapHost: 'mail.example.com'
+      })
+      db.upsertAccount(imapAcc)
+      const threadA = `${imapAcc.id}|th-ca`
+      const threadB = `${imapAcc.id}|th-cb`
+      db.upsertMessageAndThread(
+        makeMessage(imapAcc.id, {
+          id: 'm-ca',
+          remoteId: '101',
+          messageIdHeader: '<ca-101@example.org>',
+          threadId: threadA,
+          folderRole: 'inbox',
+          folderName: 'INBOX'
+        }),
+        'th-ca'
+      )
+      db.upsertMessageAndThread(
+        makeMessage(imapAcc.id, {
+          id: 'm-cb',
+          remoteId: '102',
+          messageIdHeader: '<cb-102@example.org>',
+          threadId: threadB,
+          folderRole: 'inbox',
+          folderName: 'INBOX'
+        }),
+        'th-cb'
+      )
+
+      let resolveBatch!: (uidMap: Map<number, number>) => void
+      const batchStarted = new Promise<void>((resolve) => {
+        mocks.mutateImapMessages.mockImplementationOnce(
+          () =>
+            new Promise<Map<number, number>>((res) => {
+              resolveBatch = res
+              resolve()
+            })
+        )
+      })
+      mocks.mutateImapMessages.mockResolvedValueOnce(new Map([[202, 302]]))
+
+      const snapA = {
+        threadId: threadA,
+        accountId: imapAcc.id,
+        folderRole: 'inbox' as const,
+        folderName: 'INBOX',
+        messageRemoteIds: ['101'],
+        messageFolders: [
+          {
+            id: 'm-ca',
+            remoteId: '101',
+            messageIdHeader: '<ca-101@example.org>',
+            folderRole: 'inbox' as const,
+            folderName: 'INBOX'
+          }
+        ]
+      }
+      const snapB = {
+        threadId: threadB,
+        accountId: imapAcc.id,
+        folderRole: 'inbox' as const,
+        folderName: 'INBOX',
+        messageRemoteIds: ['102'],
+        messageFolders: [
+          {
+            id: 'm-cb',
+            remoteId: '102',
+            messageIdHeader: '<cb-102@example.org>',
+            folderRole: 'inbox' as const,
+            folderName: 'INBOX'
+          }
+        ]
+      }
+
+      // Queue A and B as same-action archives so they coalesce into one IMAP batch call
+      db.moveThreads([threadA, threadB], 'archive')
+      db.enqueueRemoteMutation({
+        accountId: imapAcc.id,
+        threadId: threadA,
+        action: 'archive',
+        targetRole: 'archive',
+        snapshotJson: JSON.stringify(snapA)
+      })
+      db.enqueueRemoteMutation({
+        accountId: imapAcc.id,
+        threadId: threadB,
+        action: 'archive',
+        targetRole: 'archive',
+        snapshotJson: JSON.stringify(snapB)
+      })
+      const drainPromise = syncManager.drainRemoteMutationOutbox(imapAcc.id)
+
+      await batchStarted
+
+      // While the coalesced [A, B] archive batch is already executing, user undoes B back to Inbox
+      db.moveThreads([threadB], 'inbox')
+      const undoB = syncManager.syncThreadMutationToRemote([threadB], 'move', 'inbox', [
+        { ...snapB, folderRole: 'archive', folderName: 'Archive' }
+      ])
+
+      // Batch finishes and returns refreshed UIDs in Archive (101 -> 201, 102 -> 202)
+      resolveBatch(
+        new Map([
+          [101, 201],
+          [102, 202]
+        ])
+      )
+      await Promise.all([drainPromise, undoB])
+
+      // Call 1: coalesced archive batch [101, 102]; Call 2: undo B back to Inbox using refreshed UID 202
+      expect(mocks.mutateImapMessages).toHaveBeenCalledTimes(2)
+      expect(mocks.mutateImapMessages.mock.calls[0][2].uids).toEqual([101, 102])
+      expect(mocks.mutateImapMessages.mock.calls[1][2]).toMatchObject({
+        action: 'move',
+        targetRole: 'inbox',
+        uids: [202]
+      })
+      expect(db.getThreadDetail(threadB)?.folderRole).toBe('inbox')
+      expect(db.getThreadDetail(threadB)?.messages[0].remoteId).toBe('302')
       expect(db.listRemoteMutations({ accountIds: [imapAcc.id], status: 'all' })).toHaveLength(0)
     })
 

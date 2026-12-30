@@ -11,7 +11,8 @@ export default defineConfig({
         input: {
           index: resolve(__dirname, 'src/main/index.ts'),
           'mcp-server': resolve(__dirname, 'src/main/mcp/server.ts'),
-          'messages-layout-worker': resolve(__dirname, 'src/main/db/messages-layout-worker.ts')
+          'messages-layout-worker': resolve(__dirname, 'src/main/db/messages-layout-worker.ts'),
+          'wal-checkpoint-worker': resolve(__dirname, 'src/main/db/wal-checkpoint-worker.ts')
         }
       }
     }

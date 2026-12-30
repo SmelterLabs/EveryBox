@@ -465,6 +465,7 @@ export const OutlookClassicShell: React.FC<{
   const [selectedVoiceId, setSelectedVoiceId] = useState<string | undefined>(undefined)
   const [showSnoozeMenu, setShowSnoozeMenu] = useState(false)
   const [expandedMsgIds, setExpandedMsgIds] = useState<Record<string, boolean>>({})
+  const [manuallyExpandedIds, setManuallyExpandedIds] = useState<Record<string, boolean>>({})
 
   const scrollContainerRef = useRef<HTMLDivElement | null>(null)
   const latestMsgRef = useRef<HTMLElement | null>(null)
@@ -557,6 +558,7 @@ export const OutlookClassicShell: React.FC<{
     setDraftUnconfigured(false)
     activeDraftRequestIdRef.current = null
     setShowSnoozeMenu(false)
+    setManuallyExpandedIds({})
   }, [selectedThread?.id])
 
   const generateAIDraft = async (voiceProfileId?: string) => {
@@ -682,15 +684,17 @@ export const OutlookClassicShell: React.FC<{
     initializedThreadIdRef.current = selectedThread.id
 
     const msgs = selectedThread.messages
+    const latestIdxForInit = latestMessageIndex(msgs)
     const nextExpanded: Record<string, boolean> = {}
     msgs.forEach((m, idx) => {
-      const isLatest = idx === latestMessageIndex(msgs)
+      const isLatest = idx === latestIdxForInit
       nextExpanded[m.id] = msgs.length <= 1 || isLatest || !m.isRead
     })
     setExpandedMsgIds(nextExpanded)
 
+    let raf2: number | undefined
     const raf1 = requestAnimationFrame(() => {
-      requestAnimationFrame(() => {
+      raf2 = requestAnimationFrame(() => {
         if (msgs.length > 1 && latestMsgRef.current) {
           latestMsgRef.current.scrollIntoView({ block: 'start', behavior: 'auto' })
         } else if (scrollContainerRef.current) {
@@ -698,7 +702,10 @@ export const OutlookClassicShell: React.FC<{
         }
       })
     })
-    return () => cancelAnimationFrame(raf1)
+    return () => {
+      cancelAnimationFrame(raf1)
+      if (raf2 !== undefined) cancelAnimationFrame(raf2)
+    }
   }, [selectedThread])
 
   const startResize = (
@@ -1936,10 +1943,12 @@ export const OutlookClassicShell: React.FC<{
                               <button
                                 onClick={() => {
                                   const allExp = selectedThread.messages.every((m) => expandedMsgIds[m.id] !== false)
+                                  const latestIdxForToggle = latestMessageIndex(selectedThread.messages)
                                   const next: Record<string, boolean> = {}
                                   selectedThread.messages.forEach((m, idx) => {
-                                    next[m.id] = allExp ? idx === latestMessageIndex(selectedThread.messages) : true
+                                    next[m.id] = allExp ? idx === latestIdxForToggle : true
                                   })
+                                  setManuallyExpandedIds({})
                                   setExpandedMsgIds(next)
                                 }}
                                 className="inline-flex items-center gap-1 rounded-[3px] border px-2.5 py-1 text-[11.5px] font-medium transition hover:bg-[var(--bg-hover)]"
@@ -2168,17 +2177,22 @@ export const OutlookClassicShell: React.FC<{
 
                       {/* Messages */}
                       <div className="flex-1 space-y-4 px-6 py-4 select-text">
-                        {selectedThread.messages.map((m, idx) => {
-                          const isLatest = idx === latestMessageIndex(selectedThread.messages)
-                          const isMulti = selectedThread.messages.length > 1
-                          const isExpanded = expandedMsgIds[m.id] ?? (isLatest || !isMulti)
+                        {(() => {
+                          const latestIdx = latestMessageIndex(selectedThread.messages)
+                          return selectedThread.messages.map((m, idx) => {
+                            const isLatest = idx === latestIdx
+                            const isMulti = selectedThread.messages.length > 1
+                            const isExpanded = expandedMsgIds[m.id] ?? (isLatest || !isMulti)
 
-                          if (!isExpanded) {
-                            return (
-                              <article
-                                key={m.id}
-                                onClick={() => setExpandedMsgIds((prev) => ({ ...prev, [m.id]: true }))}
-                                className="flex cursor-pointer items-center justify-between gap-3 rounded-[4px] border px-3 py-2 transition hover:bg-[var(--bg-hover)]"
+                            if (!isExpanded) {
+                              return (
+                                <article
+                                  key={m.id}
+                                  onClick={() => {
+                                    setManuallyExpandedIds((prev) => ({ ...prev, [m.id]: true }))
+                                    setExpandedMsgIds((prev) => ({ ...prev, [m.id]: true }))
+                                  }}
+                                  className="flex cursor-pointer items-center justify-between gap-3 rounded-[4px] border px-3 py-2 transition hover:bg-[var(--bg-hover)]"
                                 style={{ background: c.readerHeaderBg, borderColor: c.border }}
                                 title="Click to expand message"
                               >
@@ -2361,10 +2375,14 @@ export const OutlookClassicShell: React.FC<{
                               message={m}
                               scale={readerBodyScale}
                               fontFamily='"Segoe UI", Calibri, -apple-system, sans-serif'
+                              deferOffscreen={!isLatest && !manuallyExpandedIds[m.id]}
+                              scrollRootRef={scrollContainerRef}
+                              hydrationScopeKey={selectedThread.id}
                             />
                           </article>
                           )
-                        })}
+                          })
+                        })()}
                       </div>
                       </div>
                     </div>

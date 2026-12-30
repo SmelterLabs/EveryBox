@@ -223,6 +223,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = React.memo(functio
   const [showRemindMenu, setShowRemindMenu] = useState(false)
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null)
   const [expandedMsgIds, setExpandedMsgIds] = useState<Record<string, boolean>>({})
+  const [manuallyExpandedIds, setManuallyExpandedIds] = useState<Record<string, boolean>>({})
   // Cancelled-meeting cards: the message being removed from the calendar, and those already removed
   const [removingInviteId, setRemovingInviteId] = useState<string | null>(null)
   const [removedInviteIds, setRemovedInviteIds] = useState<Record<string, boolean>>({})
@@ -401,6 +402,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = React.memo(functio
     setImplicitEditorState(null)
     setRsvpBusyKey(null)
     setIsScrolled(false)
+    setManuallyExpandedIds({})
   }, [selectedThread?.id])
 
   const generateAIDraft = async (voiceProfileId?: string) => {
@@ -473,9 +475,10 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = React.memo(functio
     initializedThreadIdRef.current = selectedThread.id
 
     const msgs = selectedThread.messages
+    const latestIdxForInit = latestMessageIndex(msgs)
     const nextExpanded: Record<string, boolean> = {}
     msgs.forEach((m, idx) => {
-      const isLatest = idx === latestMessageIndex(msgs)
+      const isLatest = idx === latestIdxForInit
       nextExpanded[m.id] = msgs.length <= 1 || isLatest || !m.isRead
     })
     setExpandedMsgIds(nextExpanded)
@@ -626,10 +629,12 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = React.memo(functio
     selectedThread.messages.length > 1 && selectedThread.messages.every((m) => expandedMsgIds[m.id] !== false)
 
   const toggleExpandAll = () => {
+    const latestIdxForToggle = latestMessageIndex(selectedThread.messages)
     const next: Record<string, boolean> = {}
     selectedThread.messages.forEach((m, idx) => {
-      next[m.id] = allExpanded ? idx === latestMessageIndex(selectedThread.messages) : true
+      next[m.id] = allExpanded ? idx === latestIdxForToggle : true
     })
+    setManuallyExpandedIds({})
     setExpandedMsgIds(next)
   }
 
@@ -1528,7 +1533,10 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = React.memo(functio
                 return (
                   <article
                     key={m.id}
-                    onClick={() => setExpandedMsgIds((prev) => ({ ...prev, [m.id]: true }))}
+                    onClick={() => {
+                      setManuallyExpandedIds((prev) => ({ ...prev, [m.id]: true }))
+                      setExpandedMsgIds((prev) => ({ ...prev, [m.id]: true }))
+                    }}
                     className="flex cursor-pointer items-center justify-between gap-3 rounded-xl border px-3.5 py-2.5 transition hover:bg-[var(--bg-hover)]"
                     style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
                     title="Click to expand message"
@@ -2485,6 +2493,9 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = React.memo(functio
                     message={m}
                     scale={readerBodyScale}
                     onBodyContextMenu={handleBodyContextMenu}
+                    deferOffscreen={!isLatest && !manuallyExpandedIds[m.id]}
+                    scrollRootRef={scrollContainerRef}
+                    hydrationScopeKey={selectedThread.id}
                   />
                 </article>
               )

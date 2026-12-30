@@ -9,6 +9,7 @@ import {
   resolveOrderedThreadIds
 } from '../utils/threadSelection'
 import { GMAIL_TRASH_NOTE } from '../utils/gmailDelete'
+import { clearConfirmedAutosaveQuote } from '../utils/composerAutosave'
 import type { ConfirmDialogState } from '../components/ConfirmModal'
 import type {
   Account,
@@ -4096,6 +4097,7 @@ export const useAppStore = create<AppState>((set, get) => ({
           // A message begun since then shares the autosave of the one that was sent; that text stays
           const saved = await window.glassmail.getComposerAutosave?.(autosaveKey).catch(() => null)
           if (!saved || saved.updatedAt <= queuedAt) {
+            clearConfirmedAutosaveQuote(autosaveKey)
             await window.glassmail.deleteComposerAutosave?.(autosaveKey).catch(() => undefined)
           }
         }
