@@ -563,6 +563,79 @@ describe('split message_bodies schema & migration', () => {
     db.close()
   })
 
+  it('preserves existing populated message_bodies across a downgrade-then-upgrade when inline columns reappear', () => {
+    const dir = tempDir()
+    const dbPath = join(dir, 'glassmail.sqlite')
+    const app = new GlassmailDB(dir)
+    app.upsertAccount({
+      id: 'acc-1',
+      name: 'Primary',
+      email: 'user@example.org',
+      provider: 'imap',
+      color: '#3b82f6',
+      signatureHtml: '',
+      isEnabled: true,
+      calendarEnabled: false,
+      syncStatus: 'idle'
+    } as Account)
+    app.upsertMessageAndThread(
+      makeMessage({
+        id: 'acc-1|m-existing',
+        accountId: 'acc-1',
+        threadId: 'acc-1|t-existing',
+        remoteId: 'r-existing',
+        bodyText: 'Stored v2 body text that must survive downgrade',
+        bodyHtml: '<p>Stored v2 body html that must survive downgrade</p>',
+        calendarInvite: {
+          uid: 'survive-invite-1',
+          summary: 'Surviving Meeting',
+          startIso: '2026-08-01T10:00:00Z',
+          endIso: '2026-08-01T11:00:00Z'
+        } as CalendarInvite
+      }),
+      't-existing'
+    )
+    app.close()
+
+    // Simulate an older build opening this v2 DB: re-adds empty inline body columns onto `messages`
+    // while leaving `message_bodies` intact, and stores one new inline-only message.
+    const downgraded = new DatabaseSync(dbPath)
+    downgraded.exec("ALTER TABLE messages ADD COLUMN calendar_invite_json TEXT")
+    downgraded.exec("ALTER TABLE messages ADD COLUMN body_text TEXT DEFAULT ''")
+    downgraded.exec("ALTER TABLE messages ADD COLUMN body_html TEXT DEFAULT ''")
+    downgraded
+      .prepare(
+        `INSERT INTO threads (id, account_id, remote_thread_id, subject, snippet, last_message_at, folder_role, folder_name)
+         VALUES ('acc-1|t-new', 'acc-1', 't-new', 'New on old build', '', 1700000001000, 'inbox', 'Inbox')`
+      )
+      .run()
+    downgraded
+      .prepare(
+        `INSERT INTO messages (id, account_id, thread_id, remote_id, from_json, subject, date, calendar_invite_json, body_text, body_html)
+         VALUES ('acc-1|m-new', 'acc-1', 'acc-1|t-new', 'r-new', '{"name":"S","email":"s@example.org"}', 'New on old build', 1700000001000, NULL, 'Inline body from old build', '<p>Inline html</p>')`
+      )
+      .run()
+    downgraded.close()
+
+    expect(messagesFileNeedsUpdate(dbPath)).toBe(true)
+    expect(updateMessagesFile(dbPath)).toBe(true)
+    expect(messagesFileNeedsUpdate(dbPath)).toBe(false)
+
+    const reopened = new GlassmailDB(dir)
+    try {
+      const existing = reopened.getThreadDetail('acc-1|t-existing')
+      expect(existing?.messages[0].bodyText).toBe('Stored v2 body text that must survive downgrade')
+      expect(existing?.messages[0].bodyHtml).toBe('<p>Stored v2 body html that must survive downgrade</p>')
+      expect(existing?.messages[0].calendarInvite?.uid).toBe('survive-invite-1')
+
+      const added = reopened.getThreadDetail('acc-1|t-new')
+      expect(added?.messages[0].bodyText).toBe('Inline body from old build')
+      expect(added?.messages[0].bodyHtml).toBe('<p>Inline html</p>')
+    } finally {
+      reopened.close()
+    }
+  })
+
   it('runs off-main-thread migration via runMessagesUpdateInWorker with progress and tolerates worker failure', async () => {
     const dir = tempDir()
     const builtWorker = resolve(__dirname, '../out/main/messages-layout-worker.js')

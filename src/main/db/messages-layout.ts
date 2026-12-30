@@ -246,18 +246,62 @@ export function relayoutMessagesTable(db: DatabaseSync, onProgress?: (fraction: 
         db.exec(createTableSql('message_bodies_relayout', MESSAGE_BODIES_COLUMNS, false))
 
         const total = Number((db.prepare('SELECT COUNT(*) AS c FROM messages').get() as { c: number }).c)
-        const calExpr = existingNames.has('calendar_invite_json') ? quoteIdent('calendar_invite_json') : 'NULL'
-        const textExpr = existingNames.has('body_text') ? quoteIdent('body_text') : "''"
-        const htmlExpr = existingNames.has('body_html') ? quoteIdent('body_html') : "''"
+        // If `message_bodies` already exists alongside inline columns (e.g. after a downgrade to an older build
+        // that re-added empty inline columns and then upgrading back), preserve any non-empty stored bodies from
+        // `message_bodies` while preferring newly written non-empty inline values.
+        const existingBodyCols = hasBodiesTable
+          ? new Set(tableColumns(db, 'message_bodies').map((c) => c.name))
+          : new Set<string>()
+        const canMergeExistingBodies = hasBodiesTable && existingBodyCols.has('message_id')
+
+        const calExpr = canMergeExistingBodies
+          ? existingNames.has('calendar_invite_json') && existingBodyCols.has('calendar_invite_json')
+            ? `COALESCE(NULLIF(m.${quoteIdent('calendar_invite_json')}, ''), mb.${quoteIdent('calendar_invite_json')})`
+            : existingBodyCols.has('calendar_invite_json')
+              ? `mb.${quoteIdent('calendar_invite_json')}`
+              : existingNames.has('calendar_invite_json')
+                ? `m.${quoteIdent('calendar_invite_json')}`
+                : 'NULL'
+          : existingNames.has('calendar_invite_json')
+            ? `m.${quoteIdent('calendar_invite_json')}`
+            : 'NULL'
+        const textExpr = canMergeExistingBodies
+          ? existingNames.has('body_text') && existingBodyCols.has('body_text')
+            ? `COALESCE(NULLIF(m.${quoteIdent('body_text')}, ''), mb.${quoteIdent('body_text')}, '')`
+            : existingBodyCols.has('body_text')
+              ? `COALESCE(mb.${quoteIdent('body_text')}, '')`
+              : existingNames.has('body_text')
+                ? `COALESCE(m.${quoteIdent('body_text')}, '')`
+                : "''"
+          : existingNames.has('body_text')
+            ? `m.${quoteIdent('body_text')}`
+            : "''"
+        const htmlExpr = canMergeExistingBodies
+          ? existingNames.has('body_html') && existingBodyCols.has('body_html')
+            ? `COALESCE(NULLIF(m.${quoteIdent('body_html')}, ''), mb.${quoteIdent('body_html')}, '')`
+            : existingBodyCols.has('body_html')
+              ? `COALESCE(mb.${quoteIdent('body_html')}, '')`
+              : existingNames.has('body_html')
+                ? `COALESCE(m.${quoteIdent('body_html')}, '')`
+                : "''"
+          : existingNames.has('body_html')
+            ? `m.${quoteIdent('body_html')}`
+            : "''"
 
         const copySmallBatch = db.prepare(
           `INSERT INTO messages_relayout (rowid, ${copiedSmall})
            SELECT rowid, ${copiedSmall} FROM messages WHERE rowid > ? ORDER BY rowid LIMIT ${COPY_BATCH_ROWS}`
         )
         const copyBodiesBatch = db.prepare(
-          `INSERT INTO message_bodies_relayout (message_id, calendar_invite_json, body_text, body_html)
-           SELECT id, ${calExpr}, ${textExpr}, ${htmlExpr}
-           FROM messages WHERE rowid > ? AND rowid <= ? ORDER BY rowid`
+          canMergeExistingBodies
+            ? `INSERT INTO message_bodies_relayout (message_id, calendar_invite_json, body_text, body_html)
+               SELECT m.id, ${calExpr}, ${textExpr}, ${htmlExpr}
+               FROM messages m
+               LEFT JOIN message_bodies mb ON mb.message_id = m.id
+               WHERE m.rowid > ? AND m.rowid <= ? ORDER BY m.rowid`
+            : `INSERT INTO message_bodies_relayout (message_id, calendar_invite_json, body_text, body_html)
+               SELECT m.id, ${calExpr}, ${textExpr}, ${htmlExpr}
+               FROM messages m WHERE m.rowid > ? AND m.rowid <= ? ORDER BY m.rowid`
         )
         const lastCopied = db.prepare('SELECT MAX(rowid) AS r FROM messages_relayout')
         let after = -Number.MAX_SAFE_INTEGER

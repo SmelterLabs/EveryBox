@@ -163,7 +163,8 @@ const RECIPIENT_JSON_ENVELOPE = '[{"name":"","email":""}]'
 // Bumped whenever recipient_tokens may lack a term the search index holds, so the next start refills it
 const RECIPIENT_TOKENS_MIGRATION = 'migration:recipient_tokens_v2'
 // Bumped whenever the denormalized thread sort/flag columns or thread_labels table need backfilling
-const THREAD_DENORM_MIGRATION = 'migration:thread_denorm_v1'
+const THREAD_DENORM_MIGRATION_V1 = 'migration:thread_denorm_v1'
+const THREAD_DENORM_MIGRATION = 'migration:thread_denorm_v2'
 // An ASCII character that is not a letter or digit always ends a search-index token, so each run between them is tokenized on its own
 const RECIPIENT_WORD_RE = /[0-9A-Za-z\u0080-\uffff]+/g
 const MAX_SEEN_RECIPIENT_WORDS = 5_000
@@ -1884,134 +1885,130 @@ export class GlassmailDB {
         // Column already exists
       }
     }
-    const threadDenormFlag = this.db
+    const threadDenormFlagV2 = this.db
       .prepare('SELECT value FROM kv_settings WHERE key = ?')
       .get(THREAD_DENORM_MIGRATION) as { value: string } | undefined
-    if (addedThreadDenormCol || threadDenormFlag?.value !== '1') {
+    const threadDenormFlagV1 = this.db
+      .prepare('SELECT value FROM kv_settings WHERE key = ?')
+      .get(THREAD_DENORM_MIGRATION_V1) as { value: string } | undefined
+    if (addedThreadDenormCol || threadDenormFlagV2?.value !== '1') {
+      const needsColumnBackfill = addedThreadDenormCol || threadDenormFlagV1?.value !== '1'
       this.runInTransaction(() => {
         if (!isFreshDatabase) {
-          this.db.exec(`
-            UPDATE threads
-            SET
-              received_at = COALESCE(
-                (
-                  SELECT m.date
+          if (needsColumnBackfill) {
+            this.db.exec(`
+              UPDATE threads
+              SET
+                received_at = COALESCE(
+                  (
+                    SELECT m.date
+                    FROM messages m
+                    WHERE m.thread_id = threads.id
+                      AND m.is_draft = 0
+                      AND (m.is_sent = 0 OR m.folder_role = 'inbox')
+                      AND m.folder_role NOT IN ('trash', 'junk')
+                    ORDER BY m.date DESC
+                    LIMIT 1
+                  ),
+                  last_message_at
+                ),
+                received_at_all = COALESCE(
+                  (
+                    SELECT m.date
+                    FROM messages m
+                    WHERE m.thread_id = threads.id
+                      AND m.is_draft = 0
+                      AND (m.is_sent = 0 OR m.folder_role = 'inbox')
+                    ORDER BY m.date DESC
+                    LIMIT 1
+                  ),
+                  last_message_at
+                ),
+                has_draft = EXISTS (
+                  SELECT 1
                   FROM messages m
                   WHERE m.thread_id = threads.id
-                    AND m.is_draft = 0
-                    AND (m.is_sent = 0 OR m.folder_role = 'inbox')
+                    AND m.is_draft = 1
                     AND m.folder_role NOT IN ('trash', 'junk')
-                  ORDER BY m.date DESC
-                  LIMIT 1
                 ),
-                last_message_at
-              ),
-              received_at_all = COALESCE(
-                (
-                  SELECT m.date
-                  FROM messages m
-                  WHERE m.thread_id = threads.id
-                    AND m.is_draft = 0
-                    AND (m.is_sent = 0 OR m.folder_role = 'inbox')
-                  ORDER BY m.date DESC
-                  LIMIT 1
-                ),
-                last_message_at
-              ),
-              has_draft = EXISTS (
-                SELECT 1
-                FROM messages m
-                WHERE m.thread_id = threads.id
-                  AND m.is_draft = 1
-                  AND m.folder_role NOT IN ('trash', 'junk')
-              ),
-              has_sent = EXISTS (
-                SELECT 1
-                FROM messages m
-                WHERE m.thread_id = threads.id
-                  AND m.is_sent = 1
-                  AND m.folder_role NOT IN ('trash', 'junk')
-              ),
-              sent_at = CASE
-                WHEN folder_role = 'sent' OR EXISTS (
+                has_sent = EXISTS (
                   SELECT 1
                   FROM messages m
                   WHERE m.thread_id = threads.id
                     AND m.is_sent = 1
                     AND m.folder_role NOT IN ('trash', 'junk')
-                ) THEN COALESCE(
-                  (
-                    SELECT m.date
-                    FROM messages m
-                    WHERE m.thread_id = threads.id
-                      AND m.is_sent = 1
-                    ORDER BY m.date DESC
-                    LIMIT 1
-                  ),
-                  last_message_at
-                )
-                ELSE NULL
-              END,
-              draft_at = CASE
-                WHEN folder_role NOT IN ('trash', 'junk') AND (
-                  folder_role = 'drafts' OR EXISTS (
+                ),
+                sent_at = CASE
+                  WHEN folder_role = 'sent' OR EXISTS (
                     SELECT 1
                     FROM messages m
                     WHERE m.thread_id = threads.id
-                      AND m.is_draft = 1
+                      AND m.is_sent = 1
                       AND m.folder_role NOT IN ('trash', 'junk')
+                  ) THEN COALESCE(
+                    (
+                      SELECT m.date
+                      FROM messages m
+                      WHERE m.thread_id = threads.id
+                        AND m.is_sent = 1
+                      ORDER BY m.date DESC
+                      LIMIT 1
+                    ),
+                    last_message_at
                   )
-                ) THEN COALESCE(
-                  (
-                    SELECT m.date
+                  ELSE NULL
+                END,
+                draft_at = CASE
+                  WHEN folder_role NOT IN ('trash', 'junk') AND (
+                    folder_role = 'drafts' OR EXISTS (
+                      SELECT 1
+                      FROM messages m
+                      WHERE m.thread_id = threads.id
+                        AND m.is_draft = 1
+                        AND m.folder_role NOT IN ('trash', 'junk')
+                    )
+                  ) THEN COALESCE(
+                    (
+                      SELECT m.date
+                      FROM messages m
+                      WHERE m.thread_id = threads.id
+                        AND m.is_draft = 1
+                        AND m.folder_role NOT IN ('trash', 'junk')
+                      ORDER BY m.date DESC
+                      LIMIT 1
+                    ),
+                    last_message_at
+                  )
+                  ELSE NULL
+                END,
+                latest_external_from_json = CASE
+                  WHEN folder_role IN ('trash', 'junk') THEN (
+                    SELECT m.from_json
                     FROM messages m
                     WHERE m.thread_id = threads.id
-                      AND m.is_draft = 1
+                      AND m.is_draft = 0
+                      AND (m.is_sent = 0 OR m.folder_role = 'inbox')
+                    ORDER BY m.date DESC
+                    LIMIT 1
+                  )
+                  ELSE (
+                    SELECT m.from_json
+                    FROM messages m
+                    WHERE m.thread_id = threads.id
+                      AND m.is_draft = 0
+                      AND (m.is_sent = 0 OR m.folder_role = 'inbox')
                       AND m.folder_role NOT IN ('trash', 'junk')
                     ORDER BY m.date DESC
                     LIMIT 1
-                  ),
-                  last_message_at
-                )
-                ELSE NULL
-              END,
-              latest_external_from_json = CASE
-                WHEN folder_role IN ('trash', 'junk') THEN (
-                  SELECT m.from_json
-                  FROM messages m
-                  WHERE m.thread_id = threads.id
-                    AND m.is_draft = 0
-                    AND (m.is_sent = 0 OR m.folder_role = 'inbox')
-                  ORDER BY m.date DESC
-                  LIMIT 1
-                )
-                ELSE (
-                  SELECT m.from_json
-                  FROM messages m
-                  WHERE m.thread_id = threads.id
-                    AND m.is_draft = 0
-                    AND (m.is_sent = 0 OR m.folder_role = 'inbox')
-                    AND m.folder_role NOT IN ('trash', 'junk')
-                  ORDER BY m.date DESC
-                  LIMIT 1
-                )
-              END;
-
-            DELETE FROM thread_labels;
-
-            INSERT OR IGNORE INTO thread_labels (label, received_at_all, thread_id)
-            SELECT LOWER(folder_name), COALESCE(received_at_all, last_message_at), id
-            FROM threads
-            WHERE folder_name IS NOT NULL AND folder_name != '';
-
-            INSERT OR IGNORE INTO thread_labels (label, received_at_all, thread_id)
-            SELECT LOWER(CAST(je.value AS TEXT)), COALESCE(t.received_at_all, t.last_message_at), t.id
-            FROM threads t, json_each(t.labels_json) je
-            WHERE t.labels_json IS NOT NULL AND t.labels_json != '' AND t.labels_json != '[]'
-              AND json_valid(t.labels_json)
-              AND je.value IS NOT NULL AND CAST(je.value AS TEXT) != '';
-          `)
+                  )
+                END;
+            `)
+          }
+          // Backfill thread_labels using JS Unicode toLowerCase() (matching syncThreadLabels and
+          // listThreads({ folderName })), because bundled SQLite LOWER() folds ASCII only.
+          this.backfillThreadLabelsUnicode()
         }
+        this.db.prepare('DELETE FROM kv_settings WHERE key = ?').run(THREAD_DENORM_MIGRATION_V1)
         this.db
           .prepare("INSERT OR REPLACE INTO kv_settings (key, value) VALUES (?, '1')")
           .run(THREAD_DENORM_MIGRATION)
@@ -6594,15 +6591,10 @@ export class GlassmailDB {
   }
 
   /**
-   * Synchronizes the normalized `WITHOUT ROWID` `thread_labels` table for one thread using its
-   * current `received_at_all`, `folder_name`, and `labels` (case-insensitive, deduplicated).
+   * Normalizes a thread's `folder_name` and `labels` to a deduplicated set of Unicode-lowercased
+   * label keys (shared between live maintenance and the one-time backfill migration).
    */
-  private syncThreadLabels(
-    threadId: string,
-    receivedAtAll: number,
-    folderName: string | null | undefined,
-    labels: string[]
-  ): void {
+  private normalizeThreadLabelSet(folderName: string | null | undefined, labels: string[]): Set<string> {
     const normalized = new Set<string>()
     if (folderName) {
       const low = folderName.toLowerCase()
@@ -6613,6 +6605,41 @@ export class GlassmailDB {
         normalized.add(l.toLowerCase())
       }
     }
+    return normalized
+  }
+
+  /** Rebuilds `thread_labels` across all threads using JS Unicode `.toLowerCase()` via `eb_lower`. */
+  private backfillThreadLabelsUnicode(): void {
+    this.db.function('eb_lower', { deterministic: true }, (v) => String(v ?? '').toLowerCase())
+    this.db.exec('DROP INDEX IF EXISTS idx_thread_labels_thread')
+    this.db.exec('DELETE FROM thread_labels')
+    this.db.exec(`
+      INSERT OR IGNORE INTO thread_labels (label, received_at_all, thread_id)
+      SELECT eb_lower(folder_name), COALESCE(received_at_all, last_message_at), id
+      FROM threads
+      WHERE folder_name IS NOT NULL AND folder_name != '';
+
+      INSERT OR IGNORE INTO thread_labels (label, received_at_all, thread_id)
+      SELECT eb_lower(CAST(je.value AS TEXT)), COALESCE(t.received_at_all, t.last_message_at), t.id
+      FROM threads t, json_each(t.labels_json) je
+      WHERE t.labels_json IS NOT NULL AND t.labels_json != '' AND t.labels_json != '[]'
+        AND json_valid(t.labels_json)
+        AND je.value IS NOT NULL AND CAST(je.value AS TEXT) != '';
+    `)
+    this.db.exec('CREATE INDEX IF NOT EXISTS idx_thread_labels_thread ON thread_labels(thread_id)')
+  }
+
+  /**
+   * Synchronizes the normalized `WITHOUT ROWID` `thread_labels` table for one thread using its
+   * current `received_at_all`, `folder_name`, and `labels` (Unicode case-insensitive, deduplicated).
+   */
+  private syncThreadLabels(
+    threadId: string,
+    receivedAtAll: number,
+    folderName: string | null | undefined,
+    labels: string[]
+  ): void {
+    const normalized = this.normalizeThreadLabelSet(folderName, labels)
     this.stmt('DELETE FROM thread_labels WHERE thread_id = ?').run(threadId)
     if (normalized.size === 0) return
     const ins = this.stmt('INSERT OR IGNORE INTO thread_labels (label, received_at_all, thread_id) VALUES (?, ?, ?)')
@@ -6834,7 +6861,7 @@ export class GlassmailDB {
     }
   }
 
-  private recomputeThreadFromMessages(threadId: string): void {
+  recomputeThreadFromMessages(threadId: string): void {
     const rollup = this.computeThreadRollup(threadId, 'archive', 'Archive')
     if (!rollup || rollup.cnt === 0) {
       this.stmt('DELETE FROM threads WHERE id = ?').run(threadId)

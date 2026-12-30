@@ -4,6 +4,7 @@ import { join } from 'path'
 import { DatabaseSync } from 'node:sqlite'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { GlassmailDB } from '../src/main/db/database'
+import { deleteMessagesByIdsWithFts } from '../src/main/mail/imap-sync'
 import type { Account, Folder, MailboxId, Message, ThreadSummary } from '../src/shared/types'
 
 let dir: string
@@ -744,11 +745,63 @@ describe('mutation drift prevention across moves, renames, deletes, reconciles, 
     expect(raw.prepare("SELECT 1 FROM thread_labels WHERE thread_id LIKE 'acc-3|%'").all()).toEqual([])
     assertFullParity('after deleteAccount')
   })
+
+  it('recomputes surviving threads when raw IMAP deleteMessagesByIdsWithFts removes a sent or draft message', () => {
+    seedRichCorpus()
+    // acc-1|t-mix has 3 messages: m-mix-1 (inbox), m-mix-2 (sent), m-mix-3 (draft)
+    expect(db.listThreads({ mailbox: 'sent', accountIds: ['acc-1'] }).map((t) => t.id)).toContain('acc-1|t-mix')
+    expect(db.listThreads({ mailbox: 'drafts', accountIds: ['acc-1'] }).map((t) => t.id)).toContain('acc-1|t-mix')
+
+    // Raw IMAP delete removes the sent reply and draft, leaving m-mix-1 (inbox) alive
+    deleteMessagesByIdsWithFts(db, ['acc-1|m-mix-2', 'acc-1|m-mix-3'], new Set(['acc-1|t-mix']))
+
+    assertFullParity('after raw IMAP delete of sent+draft from surviving thread')
+    expect(db.listThreads({ mailbox: 'sent', accountIds: ['acc-1'] }).map((t) => t.id)).not.toContain('acc-1|t-mix')
+    expect(db.listThreads({ mailbox: 'drafts', accountIds: ['acc-1'] }).map((t) => t.id)).not.toContain('acc-1|t-mix')
+    expect(db.listThreads({ mailbox: 'inbox', accountIds: ['acc-1'] }).map((t) => t.id)).toContain('acc-1|t-mix')
+
+    // Raw IMAP delete removes the final message -> thread and its thread_labels are deleted
+    deleteMessagesByIdsWithFts(db, ['acc-1|m-mix-1'], new Set(['acc-1|t-mix']))
+    expect(raw.prepare("SELECT 1 FROM threads WHERE id = 'acc-1|t-mix'").all()).toEqual([])
+    expect(raw.prepare("SELECT 1 FROM thread_labels WHERE thread_id = 'acc-1|t-mix'").all()).toEqual([])
+    assertFullParity('after raw IMAP delete of final message')
+  })
 })
 
-describe('versioned backfill migration (migration:thread_denorm_v1) and read-only legacy fallback', () => {
-  it('backfills existing databases cleanly on reopen and falls back gracefully in readOnly mode before migration', () => {
+describe('versioned backfill migration (migration:thread_denorm_v2) and read-only legacy fallback', () => {
+  it('backfills existing databases cleanly on reopen (including non-ASCII capitalized folders) and falls back gracefully in readOnly mode before migration', () => {
     seedRichCorpus()
+    // Seed threads in non-ASCII capitalized folders & labels (German, French, Cyrillic)
+    store({
+      id: 'acc-1|m-umlaut',
+      accountId: 'acc-1',
+      threadId: 'acc-1|t-umlaut',
+      remoteId: 'umlaut-1',
+      date: BASE + 91_000,
+      folderRole: 'custom',
+      folderName: 'Ärzte',
+      labels: ['Ärzte']
+    })
+    store({
+      id: 'acc-1|m-accent',
+      accountId: 'acc-1',
+      threadId: 'acc-1|t-accent',
+      remoteId: 'accent-1',
+      date: BASE + 92_000,
+      folderRole: 'inbox',
+      folderName: 'Inbox',
+      labels: ['INBOX', 'École']
+    })
+    store({
+      id: 'acc-1|m-cyrillic',
+      accountId: 'acc-1',
+      threadId: 'acc-1|t-cyrillic',
+      remoteId: 'cyrillic-1',
+      date: BASE + 93_000,
+      folderRole: 'custom',
+      folderName: 'Работа',
+      labels: ['Работа']
+    })
 
     // Record expected results before simulating an unmigrated DB
     const expectedCounts = db.getMailboxCounts()
@@ -757,6 +810,13 @@ describe('versioned backfill migration (migration:thread_denorm_v1) and read-onl
     const expectedDrafts = db.listThreads({ mailbox: 'drafts' })
     const expectedTrash = db.listThreads({ mailbox: 'trash' })
     const expectedClients = db.listThreads({ mailbox: 'custom' as MailboxId, folderName: 'Clients' })
+    const expectedUmlaut = db.listThreads({ mailbox: 'custom' as MailboxId, folderName: 'Ärzte' })
+    const expectedAccent = db.listThreads({ mailbox: 'custom' as MailboxId, folderName: 'École' })
+    const expectedCyrillic = db.listThreads({ mailbox: 'custom' as MailboxId, folderName: 'Работа' })
+
+    expect(expectedUmlaut.map((t) => t.id)).toEqual(['acc-1|t-umlaut'])
+    expect(expectedAccent.map((t) => t.id)).toEqual(['acc-1|t-accent'])
+    expect(expectedCyrillic.map((t) => t.id)).toEqual(['acc-1|t-cyrillic'])
 
     // Strip the 7 new columns, thread_labels, indexes, and migration flag to simulate a pre-Plan-L-Step-2 DB
     for (const idx of [
@@ -784,7 +844,7 @@ describe('versioned backfill migration (migration:thread_denorm_v1) and read-onl
     ]) {
       raw.exec(`ALTER TABLE threads DROP COLUMN ${col}`)
     }
-    raw.exec("DELETE FROM kv_settings WHERE key = 'migration:thread_denorm_v1'")
+    raw.exec("DELETE FROM kv_settings WHERE key IN ('migration:thread_denorm_v1', 'migration:thread_denorm_v2')")
     db.close()
 
     // 1. Read-only connection (MCP server) against the unmigrated DB works cleanly via fallback
@@ -796,15 +856,18 @@ describe('versioned backfill migration (migration:thread_denorm_v1) and read-onl
       expect(ro.listThreads({ mailbox: 'drafts' })).toEqual(expectedDrafts)
       expect(ro.listThreads({ mailbox: 'trash' })).toEqual(expectedTrash)
       expect(ro.listThreads({ mailbox: 'custom' as MailboxId, folderName: 'Clients' })).toEqual(expectedClients)
+      expect(ro.listThreads({ mailbox: 'custom' as MailboxId, folderName: 'Ärzte' })).toEqual(expectedUmlaut)
+      expect(ro.listThreads({ mailbox: 'custom' as MailboxId, folderName: 'École' })).toEqual(expectedAccent)
+      expect(ro.listThreads({ mailbox: 'custom' as MailboxId, folderName: 'Работа' })).toEqual(expectedCyrillic)
     } finally {
       ro.close()
     }
 
-    // 2. Reopening read-write runs migration:thread_denorm_v1 backfill and restores exact parity
+    // 2. Reopening read-write runs migration:thread_denorm_v2 backfill and preserves Unicode folders + full parity
     db = new GlassmailDB(dir)
     raw = db.db
     expect(
-      raw.prepare("SELECT value FROM kv_settings WHERE key = 'migration:thread_denorm_v1'").get()
+      raw.prepare("SELECT value FROM kv_settings WHERE key = 'migration:thread_denorm_v2'").get()
     ).toEqual({ value: '1' })
     expect(db.getMailboxCounts()).toEqual(expectedCounts)
     expect(db.listThreads({ mailbox: 'inbox' })).toEqual(expectedInbox)
@@ -812,5 +875,27 @@ describe('versioned backfill migration (migration:thread_denorm_v1) and read-onl
     expect(db.listThreads({ mailbox: 'drafts' })).toEqual(expectedDrafts)
     expect(db.listThreads({ mailbox: 'trash' })).toEqual(expectedTrash)
     expect(db.listThreads({ mailbox: 'custom' as MailboxId, folderName: 'Clients' })).toEqual(expectedClients)
+    expect(db.listThreads({ mailbox: 'custom' as MailboxId, folderName: 'Ärzte' })).toEqual(expectedUmlaut)
+    expect(db.listThreads({ mailbox: 'custom' as MailboxId, folderName: 'École' })).toEqual(expectedAccent)
+    expect(db.listThreads({ mailbox: 'custom' as MailboxId, folderName: 'Работа' })).toEqual(expectedCyrillic)
+
+    // 3. Simulate a DB already migrated under v1 with SQLite ASCII-only LOWER() in thread_labels -> v2 refills it
+    raw.exec("DELETE FROM thread_labels")
+    raw.exec(
+      "INSERT INTO thread_labels (label, received_at_all, thread_id) VALUES ('Ärzte', 1700000091000, 'acc-1|t-umlaut'), ('École', 1700000092000, 'acc-1|t-accent'), ('Работа', 1700000093000, 'acc-1|t-cyrillic')"
+    )
+    raw.exec("DELETE FROM kv_settings WHERE key = 'migration:thread_denorm_v2'")
+    raw.exec("INSERT OR REPLACE INTO kv_settings (key, value) VALUES ('migration:thread_denorm_v1', '1')")
+    db.close()
+
+    db = new GlassmailDB(dir)
+    raw = db.db
+    expect(raw.prepare("SELECT value FROM kv_settings WHERE key = 'migration:thread_denorm_v1'").get()).toBeUndefined()
+    expect(raw.prepare("SELECT value FROM kv_settings WHERE key = 'migration:thread_denorm_v2'").get()).toEqual({
+      value: '1'
+    })
+    expect(db.listThreads({ mailbox: 'custom' as MailboxId, folderName: 'Ärzte' })).toEqual(expectedUmlaut)
+    expect(db.listThreads({ mailbox: 'custom' as MailboxId, folderName: 'École' })).toEqual(expectedAccent)
+    expect(db.listThreads({ mailbox: 'custom' as MailboxId, folderName: 'Работа' })).toEqual(expectedCyrillic)
   })
 })
