@@ -284,29 +284,36 @@ describe('DB targeted read helpers (EXPLAIN QUERY PLAN + parity)', () => {
     let deltaSeq = 0
     let deltaEmit: Array<Record<string, unknown>> | null = null
 
-    const mockGraph = {
-      async json<T>(pathOrUrl: string): Promise<T> {
-        if (pathOrUrl.startsWith('/me/mailFolders/inbox/messages?$orderby=')) {
-          return { value: [] } as T
-        }
-        if (pathOrUrl.includes('/messages/delta')) {
-          deltaSeq += 1
-          if (deltaEmit !== null) {
-            const value = deltaEmit
-            return { value, '@odata.deltaLink': `https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?tok=${deltaSeq}` } as T
-          }
-          const value = [...remoteMsgs.values()].map((m) => ({
-            ...m,
-            isDraft: false,
-            flag: { flagStatus: 'notFlagged' }
-          }))
-          return { value, '@odata.deltaLink': `https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?tok=${deltaSeq}` } as T
-        }
-        const m = /^\/me\/messages\/([^?]+)/.exec(pathOrUrl)
-        if (m) {
-          const item = remoteMsgs.get(decodeURIComponent(m[1]))
-          if (!item) throw new GraphError('gone', 404, 'ErrorItemNotFound')
+    const handleSingle = (pathOrUrl: string): { status: number; body: unknown } => {
+      if (pathOrUrl.startsWith('/me/mailFolders/inbox/messages?$orderby=')) {
+        return { status: 200, body: { value: [] } }
+      }
+      if (pathOrUrl.includes('/messages/delta')) {
+        deltaSeq += 1
+        if (deltaEmit !== null) {
+          const value = deltaEmit
           return {
+            status: 200,
+            body: { value, '@odata.deltaLink': `https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?tok=${deltaSeq}` }
+          }
+        }
+        const value = [...remoteMsgs.values()].map((m) => ({
+          ...m,
+          isDraft: false,
+          flag: { flagStatus: 'notFlagged' }
+        }))
+        return {
+          status: 200,
+          body: { value, '@odata.deltaLink': `https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?tok=${deltaSeq}` }
+        }
+      }
+      const m = /^\/me\/messages\/([^?]+)/.exec(pathOrUrl)
+      if (m) {
+        const item = remoteMsgs.get(decodeURIComponent(m[1]))
+        if (!item) return { status: 404, body: { error: { code: 'ErrorItemNotFound', message: 'gone' } } }
+        return {
+          status: 200,
+          body: {
             ...item,
             isDraft: false,
             flag: { flagStatus: 'notFlagged' },
@@ -318,18 +325,39 @@ describe('DB targeted read helpers (EXPLAIN QUERY PLAN + parity)', () => {
             from: { emailAddress: { name: 'Pat', address: 'pat@example.org' } },
             toRecipients: [{ emailAddress: { name: 'One', address: 'one@example.org' } }],
             hasAttachments: false,
+            attachments: [],
             internetMessageHeaders: []
+          }
+        }
+      }
+      if (pathOrUrl.startsWith('/me/mailFolders/')) {
+        const roleName = pathOrUrl.split('/')[3].split('?')[0]
+        if (roleName === 'inbox') return { status: 200, body: { id: 'inbox', displayName: 'Inbox' } }
+        return { status: 404, body: { error: { code: 'ErrorItemNotFound', message: 'not found' } } }
+      }
+      if (pathOrUrl.startsWith('/me/mailFolders?')) {
+        return {
+          status: 200,
+          body: { value: [{ id: 'inbox', displayName: 'Inbox', childFolderCount: 0, unreadItemCount: 0, totalItemCount: remoteMsgs.size }] }
+        }
+      }
+      throw new Error(`Unexpected path: ${pathOrUrl}`)
+    }
+
+    const mockGraph = {
+      async json<T>(pathOrUrl: string, req?: { method?: string; body?: unknown }): Promise<T> {
+        if (pathOrUrl === '/$batch' && req?.method === 'POST') {
+          const batchBody = req.body as { requests: Array<{ id: string; url: string }> }
+          return {
+            responses: batchBody.requests.map((sub) => {
+              const out = handleSingle(sub.url)
+              return { id: sub.id, status: out.status, headers: {}, body: out.body }
+            })
           } as T
         }
-        if (pathOrUrl.startsWith('/me/mailFolders/')) {
-          const roleName = pathOrUrl.split('/')[3].split('?')[0]
-          if (roleName === 'inbox') return { id: 'inbox', displayName: 'Inbox' } as T
-          throw new GraphError('not found', 404, 'ErrorItemNotFound')
-        }
-        if (pathOrUrl.startsWith('/me/mailFolders?')) {
-          return { value: [{ id: 'inbox', displayName: 'Inbox', childFolderCount: 0, unreadItemCount: 0, totalItemCount: remoteMsgs.size }] } as T
-        }
-        throw new Error(`Unexpected path: ${pathOrUrl}`)
+        const out = handleSingle(pathOrUrl)
+        if (out.status >= 400) throw new GraphError('err', out.status, 'ErrorItemNotFound')
+        return out.body as T
       },
       async bytes(): Promise<Buffer> {
         return Buffer.alloc(0)
@@ -825,58 +853,83 @@ describe('graphBatch (POST /v1.0/$batch chunking, headers, status, and 429 Retry
       db.upsertFolder(inboxFolder)
 
       const ids = Array.from({ length: 12 }, (_, i) => `msg-${i + 1}`)
+      const answerFlakyPath = (path: string): { status: number; body: unknown } => {
+        if (path === '/me/mailFolders/inbox') return { status: 200, body: { id: 'inbox', displayName: 'Inbox' } }
+        if (/^\/me\/mailFolders\/[^/]+$/.test(path)) return { status: 404, body: { error: { code: 'ErrorItemNotFound' } } }
+        if (path === '/me/mailFolders') {
+          return {
+            status: 200,
+            body: { value: [{ id: 'inbox', displayName: 'Inbox', childFolderCount: 0, unreadItemCount: 0, totalItemCount: ids.length }] }
+          }
+        }
+        if (path === '/me/mailFolders/inbox/messages') return { status: 200, body: { value: [] } }
+        if (path === '/me/mailFolders/inbox/messages/delta') {
+          return {
+            status: 200,
+            body: {
+              value: ids.map((id, idx) => ({
+                id,
+                isRead: false,
+                isDraft: false,
+                flag: { flagStatus: 'notFlagged' },
+                parentFolderId: 'inbox',
+                receivedDateTime: new Date(Date.UTC(2026, 10, 1, 0, idx)).toISOString()
+              })),
+              '@odata.deltaLink': 'https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?tok=1'
+            }
+          }
+        }
+        const m = /^\/me\/messages\/([^/]+)$/.exec(path)
+        if (m) {
+          const id = m[1]
+          return {
+            status: 200,
+            body: {
+              id,
+              isRead: false,
+              isDraft: false,
+              flag: { flagStatus: 'notFlagged' },
+              parentFolderId: 'inbox',
+              receivedDateTime: new Date(Date.UTC(2026, 10, 1, 12, 0)).toISOString(),
+              conversationId: `conv-${id}`,
+              internetMessageId: `<${id}@example.org>`,
+              subject: `Subject ${id}`,
+              bodyPreview: 'Hello',
+              body: { contentType: 'text', content: 'Hello' },
+              from: { emailAddress: { name: 'Pat', address: 'pat@example.org' } },
+              toRecipients: [{ emailAddress: { name: 'Flaky', address: 'flaky@example.org' } }],
+              hasAttachments: false,
+              attachments: [],
+              internetMessageHeaders: []
+            }
+          }
+        }
+        return { status: 404, body: { error: { code: 'NotFound' } } }
+      }
+
       let reqCounter = 0
-      vi.stubGlobal('fetch', async (input: string) => {
+      vi.stubGlobal('fetch', async (input: string, init: RequestInit = {}) => {
         reqCounter += 1
-        // Drop every 5th socket with UND_ERR_SOCKET
-        if (reqCounter % 5 === 0) {
+        // Drop every 3rd request (including read-only /$batch POSTs) with UND_ERR_SOCKET
+        if (reqCounter % 3 === 0) {
           const err = new TypeError('fetch failed') as TypeError & { cause?: { code: string } }
           err.cause = { code: 'UND_ERR_SOCKET' }
           throw err
         }
         const url = new URL(input)
         const path = decodeURIComponent(url.pathname.replace('/v1.0', ''))
-        if (path === '/me/mailFolders/inbox') return jsonRes({ id: 'inbox', displayName: 'Inbox' })
-        if (/^\/me\/mailFolders\/[^/]+$/.test(path)) return jsonRes({ error: { code: 'ErrorItemNotFound' } }, 404)
-        if (path === '/me/mailFolders') {
-          return jsonRes({ value: [{ id: 'inbox', displayName: 'Inbox', childFolderCount: 0, unreadItemCount: 0, totalItemCount: ids.length }] })
-        }
-        if (path === '/me/mailFolders/inbox/messages') return jsonRes({ value: [] })
-        if (path === '/me/mailFolders/inbox/messages/delta') {
+        if (path === '/$batch' && init.method === 'POST') {
+          const payload = JSON.parse(String(init.body)) as { requests: Array<{ id: string; url: string }> }
           return jsonRes({
-            value: ids.map((id, idx) => ({
-              id,
-              isRead: false,
-              isDraft: false,
-              flag: { flagStatus: 'notFlagged' },
-              parentFolderId: 'inbox',
-              receivedDateTime: new Date(Date.UTC(2026, 10, 1, 0, idx)).toISOString()
-            })),
-            '@odata.deltaLink': 'https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?tok=1'
+            responses: payload.requests.map((sub) => {
+              const subPath = decodeURIComponent(new URL(`https://graph.microsoft.com/v1.0${sub.url}`).pathname.replace('/v1.0', ''))
+              const out = answerFlakyPath(subPath)
+              return { id: sub.id, status: out.status, headers: {}, body: out.body }
+            })
           })
         }
-        const m = /^\/me\/messages\/([^/]+)$/.exec(path)
-        if (m) {
-          const id = m[1]
-          return jsonRes({
-            id,
-            isRead: false,
-            isDraft: false,
-            flag: { flagStatus: 'notFlagged' },
-            parentFolderId: 'inbox',
-            receivedDateTime: new Date(Date.UTC(2026, 10, 1, 12, 0)).toISOString(),
-            conversationId: `conv-${id}`,
-            internetMessageId: `<${id}@example.org>`,
-            subject: `Subject ${id}`,
-            bodyPreview: 'Hello',
-            body: { contentType: 'text', content: 'Hello' },
-            from: { emailAddress: { name: 'Pat', address: 'pat@example.org' } },
-            toRecipients: [{ emailAddress: { name: 'Flaky', address: 'flaky@example.org' } }],
-            hasAttachments: false,
-            internetMessageHeaders: []
-          })
-        }
-        return jsonRes({ error: { code: 'NotFound' } }, 404)
+        const out = answerFlakyPath(path)
+        return jsonRes(out.body, out.status)
       })
 
       const syncResult = await syncMicrosoftAccount(acc, graph, db, inboxFolder)

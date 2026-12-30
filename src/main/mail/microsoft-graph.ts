@@ -347,12 +347,31 @@ export interface GraphBatchOptions {
   prefer?: string[]
   /** Sub-requests per `/$batch` call (1..20, default 20). */
   chunkSize?: number
+  /** Concurrent `/$batch` calls in flight (1..4, default 1). */
+  concurrency?: number
   /** Retries for throttled (`429`) or transient (`502`/`503`/`504`) idempotent sub-requests (default 2). */
   maxSubrequestRetries?: number
   /** Longest `Retry-After` delay to wait inline before returning the `429`/`503` response to the caller (default 15_000 ms). */
   maxRetryAfterMs?: number
   sleep?: (ms: number) => Promise<void>
   random?: () => number
+}
+
+/** Converts a non-2xx `/$batch` sub-response into a `GraphError` preserving `status`, `code`, and `retryAt`. */
+export function graphBatchError(resp: GraphBatchResponse): GraphError {
+  const errObj = (resp.body as { error?: { code?: string; message?: string } } | undefined)?.error
+  const code = errObj?.code || ''
+  const rawMessage =
+    errObj?.message ||
+    (typeof resp.body === 'string' ? resp.body : JSON.stringify(resp.body ?? '')).slice(0, 300)
+  return new GraphError(
+    code === 'MailboxNotEnabledForRESTAPI' || code === 'MailboxNotSupportedForRESTAPI'
+      ? 'This Microsoft account has no Outlook mailbox EveryBox can open.'
+      : `Microsoft answered ${resp.status}${code ? ` ${code}` : ''}: ${rawMessage}`,
+    resp.status,
+    code,
+    resp.retryAt
+  )
 }
 
 function normalizeBatchSubUrl(url: string): string {
@@ -418,6 +437,7 @@ export async function graphBatch(
   if (requests.length === 0) return results
 
   const chunkSize = Math.max(1, Math.min(GRAPH_BATCH_MAX_REQUESTS, Math.floor(opts.chunkSize ?? GRAPH_BATCH_MAX_REQUESTS)))
+  const concurrency = Math.max(1, Math.min(MAX_PARALLEL_PER_ACCOUNT, Math.floor(opts.concurrency ?? 1)))
   const maxSubrequestRetries = Math.max(0, Math.floor(opts.maxSubrequestRetries ?? DEFAULT_BATCH_SUBREQUEST_RETRIES))
   const maxRetryAfterMs = Math.max(0, opts.maxRetryAfterMs ?? DEFAULT_BATCH_MAX_RETRY_AFTER_MS)
   const sleep = opts.sleep ?? defaultSleep
@@ -436,8 +456,13 @@ export async function graphBatch(
     return { req, method, serialized }
   })
 
+  const chunks: Array<typeof prepared> = []
   for (let i = 0; i < prepared.length; i += chunkSize) {
-    let pending = prepared.slice(i, i + chunkSize)
+    chunks.push(prepared.slice(i, i + chunkSize))
+  }
+
+  const runChunk = async (initialChunk: typeof prepared): Promise<void> => {
+    let pending = initialChunk
     for (let retryIdx = 0; pending.length > 0; retryIdx++) {
       const raw = await graph.json<{
         responses?: Array<{ id: string; status: number; headers?: Record<string, string>; body?: unknown }>
@@ -494,6 +519,15 @@ export async function graphBatch(
       pending = toRetry
     }
   }
+
+  let cursor = 0
+  const workers = Array.from({ length: Math.min(concurrency, chunks.length) }, async () => {
+    while (cursor < chunks.length) {
+      const idx = cursor++
+      await runChunk(chunks[idx])
+    }
+  })
+  await Promise.all(workers)
 
   return results
 }
