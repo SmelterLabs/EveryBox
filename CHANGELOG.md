@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Fixed
+- **A deleted draft is no longer offered for sending:** A reply draft that was moved to Trash, in EveryBox or in Gmail, still showed as an **Unsent Draft** with **Send Draft** in its conversation, and counted under Drafts. It is now marked **Discarded draft**, has no send button, and no longer pulls an archived conversation into Trash. Reply answers the newest real message, not a draft.
 - **Fewer freezes on a busy computer:** Refreshing the unread counts and checking an IMAP account for new mail now read far less from disk. With a large mailbox on a computer whose disk was busy, the window could stop responding while they ran.
 - **Date headings stay in order late in the month:** Mail from the first days of the current month now has its own **Earlier This Month** heading. It was listed under **Older**, which put that heading above **Last Month**.
 - **Forwarded mail keeps its attachments:** Forwarding an email now attaches the original's files, on the computer and on Android. They are listed before you send, and any of them can be removed. If a file cannot be fetched, EveryBox says so instead of leaving it out silently.

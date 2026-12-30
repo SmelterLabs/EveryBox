@@ -5,7 +5,7 @@
 import type { GlassmailDB } from '../db/database'
 import type { Message, ThreadSummary } from '../../shared/types'
 import { parseNaturalLanguageSearch } from '../ai/nl-search'
-import { folderNamesInside } from '../../../packages/shared/src/message-folder'
+import { folderNamesInside, isOpenDraft } from '../../../packages/shared/src/message-folder'
 import { isHiddenFromAgents, isThreadHiddenFromAgents, parseLabels, type FiledMessage } from '../db/agent-visibility'
 import { NONEMPTY_BCC_SQL } from '../db/messages-layout'
 import { dedupeThreadMessages } from '../mail/threading'
@@ -412,7 +412,7 @@ export function handleToolCall(db: GlassmailDB, name: string, args: Record<strin
         WITH msg_flags AS (
           SELECT
             thread_id,
-            MAX(is_draft) AS has_draft,
+            MAX(is_draft = 1 AND folder_role NOT IN ('trash', 'junk')) AS has_draft,
             MAX(is_sent) AS has_sent
           FROM messages
           WHERE is_draft = 1 OR is_sent = 1
@@ -729,7 +729,7 @@ export function handleToolCall(db: GlassmailDB, name: string, args: Record<strin
             const idPh = slice.map(() => '?').join(',')
             const flagRows = rawDb
               .prepare(
-                `SELECT thread_id, MAX(is_draft) AS has_draft, MAX(is_sent) AS has_sent
+                `SELECT thread_id, MAX(is_draft = 1 AND folder_role NOT IN ('trash', 'junk')) AS has_draft, MAX(is_sent) AS has_sent
                  FROM messages
                  WHERE thread_id IN (${idPh}) AND (is_draft = 1 OR is_sent = 1)
                  GROUP BY thread_id`
@@ -826,7 +826,7 @@ export function handleToolCall(db: GlassmailDB, name: string, args: Record<strin
 
           applyThreadContribution(1, t, {
             isRead,
-            hasDraft: visibleMsgs.some((m) => m.isDraft),
+            hasDraft: visibleMsgs.some(isOpenDraft),
             hasSent: visibleMsgs.some((m) => m.isSent),
             waitingVisible
           })

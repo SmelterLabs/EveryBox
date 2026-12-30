@@ -40,7 +40,7 @@ import { useInstantRowHover } from '../hooks/useInstantRowHover'
 import { dateGroupsKey, getDateGroupLabel } from '../utils/dateGroups'
 import { GMAIL_TRASH_NOTE, canEmptyFolder, deleteActionFor } from '../utils/gmailDelete'
 import { isMac } from '../utils/platform'
-import { folderDisplayName } from '../utils/messageFolder'
+import { folderDisplayName, isOpenDraft } from '../utils/messageFolder'
 import { buildReplyComposerState } from '../utils/replyHelper'
 import { resolveRowActionTargets } from '../utils/threadSelection'
 import { ContextMenu, type ContextMenuItem, type ContextMenuState } from './ContextMenu'
@@ -1728,7 +1728,7 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
                           if (activeMailbox === 'drafts') {
                             const detail = await window.glassmail.getThread(t.id)
                             const msg =
-                              [...(detail?.messages || [])].reverse().find((m) => m.isDraft) ||
+                              [...(detail?.messages || [])].reverse().find(isOpenDraft) ||
                               detail?.messages[detail.messages.length - 1]
                             if (detail && msg) {
                               openComposer({
