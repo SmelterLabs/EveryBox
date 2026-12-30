@@ -15,6 +15,8 @@ import {
 interface EventDetailPaneProps {
   item: MergedCalendarEvent
   accounts?: Account[]
+  paneRef?: React.Ref<HTMLElement>
+  localeKey?: string
   heightPercent: number
   isResizing: boolean
   onStartResize: (e: React.MouseEvent) => void
@@ -49,9 +51,11 @@ function getStatusBadgeStyle(status: string): { color: string; bg: string } {
   }
 }
 
-export const EventDetailPane: React.FC<EventDetailPaneProps> = ({
+export const EventDetailPane: React.FC<EventDetailPaneProps> = React.memo(({
   item,
   accounts,
+  paneRef,
+  localeKey,
   heightPercent,
   isResizing,
   onStartResize,
@@ -67,6 +71,7 @@ export const EventDetailPane: React.FC<EventDetailPaneProps> = ({
   onOpenExternal
 }) => {
   const ev = item.primary
+  void localeKey
   const meetingUrl = useMemo(() => extractMeetingUrl(ev), [ev])
   const statusStyle = getStatusBadgeStyle(ev.status)
   const isClassicOutlook = useMemo(() => isClassicOutlookEvent(ev, accounts), [ev, accounts])
@@ -74,6 +79,7 @@ export const EventDetailPane: React.FC<EventDetailPaneProps> = ({
 
   return (
     <section
+      ref={paneRef}
       aria-label="Event details"
       className="relative flex shrink-0 flex-col border-t"
       style={{
@@ -255,4 +261,5 @@ export const EventDetailPane: React.FC<EventDetailPaneProps> = ({
       </div>
     </section>
   )
-}
+})
+EventDetailPane.displayName = 'EventDetailPane'
