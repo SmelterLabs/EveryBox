@@ -1536,7 +1536,7 @@ function registerIpc(): void {
     const attCheck = await outgoingAttachments(payload)
     if (!attCheck.ok) return { ok: false, error: attCheck.error }
     const safePayload: SendEmailPayload = { ...payload, attachments: attCheck.attachments }
-    const res = await syncManager.sendEmail(safePayload)
+    const res = await syncManager.sendEmail(safePayload, { confirm: true })
     if (res.ok) {
       db.recordSentRecipients(safePayload.accountId, safePayload.to, safePayload.cc, safePayload.bcc)
       if (payload.draftThreadId) {

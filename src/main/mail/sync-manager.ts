@@ -487,6 +487,9 @@ function mutationMessages(
   return { messageRemoteIds: covered.map((m) => m.remoteId), messageFolders: covered }
 }
 
+// A mail server's clock can be a little behind this computer's
+const SENT_COPY_CLOCK_SKEW_MS = 60_000
+
 export class SyncManager {
   private timer: NodeJS.Timeout | null = null
   private startupSyncTimer: NodeJS.Timeout | null = null
@@ -508,6 +511,8 @@ export class SyncManager {
   >()
   // The accounts whose due scheduled mail is being sent, each with the message that is going out right now
   private sendingScheduled = new Map<string, string>()
+  // How long to wait before each look in Sent for a message whose send got no answer
+  private sentCopyChecksMs = [2_000, 8_000, 20_000]
 
   private recordFolderMutation(
     accountId: string,
@@ -1001,7 +1006,32 @@ export class SyncManager {
     }
   }
 
-  async sendEmail(payload: SendEmailPayload): Promise<{ ok: boolean; scheduledId?: string; error?: string; maybeSent?: boolean }> {
+  /**
+   * Sends `send`'s message. When it breaks off with no answer, this looks for the message in Sent before
+   * reporting that it may not have gone out, so mail that was delivered is not offered for sending again.
+   */
+  private async deliver(accountId: string, payload: SendEmailPayload, confirm: boolean, send: () => Promise<unknown>): Promise<void> {
+    const since = Date.now() - SENT_COPY_CLOCK_SKEW_MS
+    const sentCopies = (): string[] => this.db.listSentCopyIds(accountId, payload.subject, payload.to, since)
+    const before = confirm ? new Set(sentCopies()) : undefined
+    try {
+      await send()
+    } catch (err) {
+      if (!before || !(err instanceof MaybeSentError)) throw err
+      for (const wait of this.sentCopyChecksMs) {
+        await new Promise((resolve) => setTimeout(resolve, wait))
+        await this.syncAccount(accountId, { quiet: true, ignoreGenericBackoff: true })
+        if (sentCopies().some((id) => !before.has(id))) return
+      }
+      throw err
+    }
+  }
+
+  /** `confirm`: wait for the Sent folder to settle a send that got no answer. */
+  async sendEmail(
+    payload: SendEmailPayload,
+    opts?: { confirm?: boolean }
+  ): Promise<{ ok: boolean; scheduledId?: string; error?: string; maybeSent?: boolean }> {
     const account = this.db.getAccount(payload.accountId)
     if (!account) return { ok: false, error: 'Account not found.' }
 
@@ -1095,6 +1125,8 @@ export class SyncManager {
     // The page names the draft to remove after sending; only a message stored in this account's Drafts is removed
     const draftRemoteId =
       payload.draftRemoteId && this.db.hasDraftMessage(account.id, payload.draftRemoteId) ? payload.draftRemoteId : undefined
+    const deliver = (send: () => Promise<unknown>): Promise<void> =>
+      this.deliver(account.id, payload, Boolean(opts?.confirm), send)
     try {
       if (account.provider === 'gmail') {
         const settings = this.db.getSettings()
@@ -1106,13 +1138,16 @@ export class SyncManager {
         )
         if (!auth) throw new Error('Gmail auth token missing.')
         const remoteThreadId = payload.threadId?.includes('|') ? payload.threadId.split('|')[1] : undefined
-        await sendGmailMessage(account, auth, payload, remoteThreadId)
+        await deliver(() => sendGmailMessage(account, auth, payload, remoteThreadId))
         if (draftRemoteId) {
-          await deleteGmailDraftByMessageId(auth, draftRemoteId)
+          // The message is out: a draft that could not be removed must not report it as unsent
+          await deleteGmailDraftByMessageId(auth, draftRemoteId).catch(() => undefined)
         }
       } else if (account.provider === 'outlook-local') {
-        const res = await sendOrSaveOutlookComMessage(account, payload, 'send')
-        if (!res.ok) throw new Error(res.error || 'Could not send via Classic Outlook.')
+        await deliver(async () => {
+          const res = await sendOrSaveOutlookComMessage(account, payload, 'send')
+          if (!res.ok) throw new Error(res.error || 'Could not send via Classic Outlook.')
+        })
         if (draftRemoteId) {
           await mutateOutlookComMessages(account, {
             entryIds: [draftRemoteId],
@@ -1121,12 +1156,12 @@ export class SyncManager {
         }
       } else if (account.provider === 'microsoft') {
         const graph = createGraphClient(account.id, this.secrets)
-        await sendMicrosoftMessage(graph, payload)
+        await deliver(() => sendMicrosoftMessage(graph, payload))
         if (draftRemoteId && !draftRemoteId.startsWith('local-draft-')) {
           await deleteMicrosoftDraft(graph, draftRemoteId).catch(() => undefined)
         }
       } else {
-        await sendImapSmtpMessage(account, this.secrets, payload, this.db)
+        await deliver(() => sendImapSmtpMessage(account, this.secrets, payload, this.db))
         if (draftRemoteId) {
           const uid = Number(draftRemoteId)
           if (Number.isFinite(uid) && uid > 0) {
@@ -1724,7 +1759,7 @@ export class SyncManager {
           threadId: item.replyToThreadId,
           replyToMessageId: item.replyToMessageId,
           attachments: item.attachments
-        })
+        }, { confirm: true })
         if (res.ok) {
           this.db.updateScheduledStatus(item.id, 'sent')
           this.db.clearDraftAttachmentPaths(`scheduled:${item.id}`, item.accountId)

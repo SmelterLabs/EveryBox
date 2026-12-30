@@ -662,6 +662,11 @@ interface PendingUndoSendJob {
 }
 const pendingUndoSends = new Map<number, PendingUndoSendJob>()
 let nextUndoSendJobId = 1
+// Autosaves of messages now being sent, with the number of sends under way for each
+const autosavesBeingSent = new Map<string, number>()
+
+/** True while a message with this autosave is going out: its text is no longer unfinished work to restore. */
+export const isAutosaveBeingSent = (autosaveKey: string): boolean => autosavesBeingSent.has(autosaveKey)
 let beforeUnloadUndoSendHooked = false
 
 const LEGACY_COMPOSER_DRAFT_PREFIX = 'everybox:composerDraft:'
@@ -2992,6 +2997,14 @@ export const useAppStore = create<AppState>((set, get) => ({
   queueSendWithUndo: (payload, draftRestore, delaySeconds, autosaveKey) => {
     const ms = Math.max(0, delaySeconds) * 1000
     const jobId = nextUndoSendJobId++
+    const queuedAt = Date.now()
+    if (autosaveKey) autosavesBeingSent.set(autosaveKey, (autosavesBeingSent.get(autosaveKey) ?? 0) + 1)
+    const releaseAutosave = (): void => {
+      if (!autosaveKey) return
+      const left = (autosavesBeingSent.get(autosaveKey) ?? 1) - 1
+      if (left > 0) autosavesBeingSent.set(autosaveKey, left)
+      else autosavesBeingSent.delete(autosaveKey)
+    }
 
     if (!beforeUnloadUndoSendHooked && typeof window !== 'undefined') {
       beforeUnloadUndoSendHooked = true
@@ -3018,11 +3031,18 @@ export const useAppStore = create<AppState>((set, get) => ({
         }
         pendingUndoSends.delete(jobId)
 
-        const res = await window.glassmail.sendEmail(payload)
-        if (res.ok) {
-          if (autosaveKey) {
-            void window.glassmail.deleteComposerAutosave?.(autosaveKey).catch(() => undefined)
+        const res = await window.glassmail
+          .sendEmail(payload)
+          .catch((err: unknown) => ({ ok: false, maybeSent: false, error: err instanceof Error ? err.message : String(err) }))
+        if (res.ok && autosaveKey) {
+          // A message begun since then shares the autosave of the one that was sent; that text stays
+          const saved = await window.glassmail.getComposerAutosave?.(autosaveKey).catch(() => null)
+          if (!saved || saved.updatedAt <= queuedAt) {
+            await window.glassmail.deleteComposerAutosave?.(autosaveKey).catch(() => undefined)
           }
+        }
+        releaseAutosave()
+        if (res.ok) {
           await get().refreshAll()
           get().showToast('Message sent', undefined, 3000)
           return
@@ -3046,7 +3066,11 @@ export const useAppStore = create<AppState>((set, get) => ({
         if (hasActiveDirtyComposer) {
           const saved = await window.glassmail.saveDraft(payload).catch(() => ({ ok: false as const, draftThreadId: undefined }))
           await get().refreshAll()
-          const failedMsg = res.error ? `Send failed (${res.error}) — saved to Drafts` : 'Send failed — saved to Drafts'
+          const failedMsg = res.maybeSent
+            ? `${res.error} A copy is in Drafts.`
+            : res.error
+              ? `Send failed (${res.error}) — saved to Drafts`
+              : 'Send failed — saved to Drafts'
           get().showToast(
             failedMsg,
             async () => {
@@ -3056,12 +3080,12 @@ export const useAppStore = create<AppState>((set, get) => ({
                 await get().selectThread(saved.draftThreadId)
               }
             },
-            8000,
+            res.maybeSent ? 20_000 : 8000,
             { actionLabel: 'Open Draft', selfToast: true }
           )
         } else {
           get().openComposer(draftRestore)
-          get().showToast(res.error || 'Failed to send message', undefined, 5000)
+          get().showToast(res.error || 'Failed to send message', undefined, res.maybeSent ? 20_000 : 5000)
         }
       }
     }
@@ -3089,6 +3113,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         }
         job.undoId = null
         pendingUndoSends.delete(jobId)
+        releaseAutosave()
         get().openComposer(draftRestore)
         get().showToast('Send cancelled — draft restored', undefined, 3000)
       },

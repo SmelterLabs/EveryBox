@@ -25,7 +25,13 @@ import {
   Trash2,
   X
 } from 'lucide-react'
-import { registerComposerDirtyCheck, registerComposerFlush, useAppStore, type QuotedMessageContext } from '../store/useAppStore'
+import {
+  isAutosaveBeingSent,
+  registerComposerDirtyCheck,
+  registerComposerFlush,
+  useAppStore,
+  type QuotedMessageContext
+} from '../store/useAppStore'
 import { EmailHtmlBody } from './EmailHtmlBody'
 import { EmojiPicker } from './EmojiPicker'
 import { findEmoticonMatchAtRange, replaceRangeWithText } from '../utils/emoji'
@@ -166,6 +172,7 @@ function isValidEmailAddress(raw: string): boolean {
 }
 
 async function loadAutosave(key: string, accountId?: string): Promise<SavedDraftSnapshot | null> {
+  if (isAutosaveBeingSent(key)) return null
   try {
     const saved = await window.glassmail.getComposerAutosave?.(key, accountId || undefined)
     if (!saved) return null
