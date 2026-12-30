@@ -111,8 +111,8 @@ function canSkipLimitStylesDomParse(html: string): boolean {
 
   // 1. Verify every <style> element body directly with isNestedTooDeep
   STYLE_TAG_OPEN_RE.lastIndex = 0
-  let openMatch: RegExpExecArray | null
-  while ((openMatch = STYLE_TAG_OPEN_RE.exec(html)) !== null) {
+  let openMatch = STYLE_TAG_OPEN_RE.exec(html)
+  while (openMatch !== null) {
     let pos = openMatch.index + 6
     let quote = 0
     while (pos < html.length) {
@@ -137,6 +137,14 @@ function canSkipLimitStylesDomParse(html: string): boolean {
     const closeMatch = STYLE_TAG_CLOSE_RE.exec(html)
     const contentEnd = closeMatch ? closeMatch.index : html.length
 
+    // Look ahead from right after this opening tag: if another `<style` appears before
+    // `</style>` (e.g. a fake `<style>/*` inside an attribute, HTML comment, or raw-text
+    // element before a real `<style>`), fall back to DOMParser immediately so an unclosed
+    // comment/string can never mask a real stylesheet and repeated `<style>` tags stay O(N).
+    STYLE_TAG_OPEN_RE.lastIndex = contentStart
+    const nextOpen = STYLE_TAG_OPEN_RE.exec(html)
+    if (nextOpen && nextOpen.index < contentEnd) return false
+
     if (contentEnd - contentStart > SAFE_MAX_OPEN_BRACKETS) {
       const css = html.slice(contentStart, contentEnd)
       if ((css.includes('(') || css.includes('[') || css.includes('{')) && isNestedTooDeep(css)) {
@@ -144,10 +152,12 @@ function canSkipLimitStylesDomParse(html: string): boolean {
       }
     }
 
-    STYLE_TAG_OPEN_RE.lastIndex = closeMatch ? closeMatch.index + 7 : html.length
+    openMatch = nextOpen
   }
 
   // 2. Verify every style=, sizes=, and media= attribute value
+  const attrScanBudget = html.length * 2 + 65536
+  let attrCharsScanned = 0
   STYLE_ATTR_PRESCREEN_RE.lastIndex = 0
   let attrMatch: RegExpExecArray | null
   while ((attrMatch = STYLE_ATTR_PRESCREEN_RE.exec(html)) !== null) {
@@ -161,6 +171,8 @@ function canSkipLimitStylesDomParse(html: string): boolean {
       const valStart = pos + 1
       const valEnd = html.indexOf(quote, valStart)
       if (valEnd === -1) return false
+      attrCharsScanned += valEnd - valStart
+      if (attrCharsScanned > attrScanBudget) return false
       if (!isAttrValueProvablyShallow(html, valStart, valEnd)) return false
     } else {
       const valStart = pos
@@ -170,6 +182,8 @@ function canSkipLimitStylesDomParse(html: string): boolean {
         if (isAsciiWhitespace(code) || code === 62) break
         valEnd++
       }
+      attrCharsScanned += valEnd - valStart
+      if (attrCharsScanned > attrScanBudget) return false
       if (!isAttrValueProvablyShallow(html, valStart, valEnd)) return false
     }
   }

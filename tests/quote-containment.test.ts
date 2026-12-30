@@ -35,6 +35,8 @@ describe('quoted mail stays inside its own block', () => {
     ['a negative margin shorthand', 'margin:-500px 0 0 0'],
     ['a negative margin written as a sum', 'margin-top:calc(0px - 500px)'],
     ['a transform', 'transform:translateY(-500px)'],
+    ['a vendor-prefixed transform', '-webkit-transform:translateY(-500px)'],
+    ['uppercase forbidden properties', 'POSITION:absolute;TOP:0;MARGIN-TOP:-200px;TRANSFORM:translateY(-100px)'],
     ['a float', 'float:left'],
     ['an escaped property name', 'posit\\69on:absolute;t\\6fp:0'],
     ['a property split by a comment', 'position/**/:absolute']

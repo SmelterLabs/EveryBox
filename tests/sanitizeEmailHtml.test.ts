@@ -324,6 +324,9 @@ describe('limitStyles fast pre-screen vs deep-nesting enforcement', () => {
       `<p style="color:${'color-mix&#40;in srgb,'.repeat(20)}">Hi</p>`,
       `<p style="color:${'color-mix&lpar;in srgb,'.repeat(20)}">Hi</p>`,
       `<style title="a>b">p{color:${'color-mix(in srgb,'.repeat(20)}}</style><p>Hi</p>`,
+      `<p title="<style>/*">x</p><style>${'.a{'.repeat(5000)}</style><p>Hi</p>`,
+      `<!--<style>/*--><style>${'.a{'.repeat(5000)}</style><p>Hi</p>`,
+      `<textarea><style>/*</textarea><style>${'.a{'.repeat(5000)}</style><p>Hi</p>`,
       `<img sizes="${'(not '.repeat(20)}" alt="Hi" />`,
       `<svg><style>p{color:${'color-mix&#40;in srgb,'.repeat(20)}}</style></svg><p>Hi</p>`
     ]
@@ -334,6 +337,13 @@ describe('limitStyles fast pre-screen vs deep-nesting enforcement', () => {
       expect(limited).not.toBe(html)
       expect(limited).not.toMatch(/<style|[\s"']style\s*=/i)
     }
+
+    // Repeated fake <style> tags before </style> fall back immediately in linear time
+    const start = performance.now()
+    const repeatedOpen = `<p title="${'<style>'.repeat(5000)}">x</p><style>${'.a{'.repeat(100)}</style><p>Hi</p>`
+    const limitedRepeated = limitStyles(repeatedOpen)
+    expect(performance.now() - start).toBeLessThan(1500)
+    expect(limitedRepeated).not.toBe(repeatedOpen)
   })
 
   it('keeps clean inline styles untouched in sanitizeQuotedHtml while still stripping unsafe properties', () => {

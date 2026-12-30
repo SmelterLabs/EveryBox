@@ -21,7 +21,7 @@ const UNSAFE_CSS_URL_RE = new RegExp(String.raw`url\((?!['"]?${SAFE_CSS_URL})`, 
 const DANGEROUS_CSS_HINT_RE =
   /[\\<]|\/\*|@import|image-set|cross-fade|\bsrc\s*\(|expression\s*\(|behavior\s*:|-moz-binding\s*:|url\s*\(|:host|app-region/i
 const QUOTED_FORBIDDEN_STYLE_PROP_RE =
-  /^(?:--.*|position|z-index|top|right|bottom|left|inset.*|transform.*|translate|rotate|scale|float|offset.*)$/
+  /^(?:--.*|position|z-index|top|right|bottom|left|inset.*|(?:-(?:webkit|moz|ms|o)-)?transform.*|translate|rotate|scale|float|offset.*)$/
 const QUOTED_STYLE_HINT_RE =
   /(?:--|\b(?:position|z-index|top|right|bottom|left|inset|transform|translate|rotate|scale|float|offset|margin)|\\|\/\*)/i
 
