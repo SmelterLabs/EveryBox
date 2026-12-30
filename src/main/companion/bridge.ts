@@ -113,6 +113,29 @@ const SYNC_METADATA_CACHE_MAX_ENTRIES = 64
 const UTC_DAY_MS = 86_400_000
 const DEVICE_LAST_SEEN_PERSIST_INTERVAL_MS = 60_000
 const SEEN_NONCES_PERSIST_DEBOUNCE_MS = 2_000
+// Read-only routes debounce seen-nonce persistence for 2 s (flushed on stop()); all pairing and
+// state-changing routes (/send, /mutate, /move, etc.) flush immediately to survive abrupt crashes.
+const READ_ONLY_COMPANION_PATHS = new Set([
+  '/accounts',
+  '/sync',
+  '/folders',
+  '/folders/threads',
+  '/attachment/fetch',
+  '/contacts/search',
+  '/scheduled/list',
+  '/snippets/list',
+  '/search',
+  '/image-trust/list',
+  '/thread/inline-images',
+  '/workflow/state',
+  '/reminders/list',
+  '/workspaces/list',
+  '/subscriptions/list',
+  '/autopilot/list',
+  '/invite/conflicts',
+  '/assistant/ask',
+  '/autopilot/compile'
+])
 const utcDayBucket = (nowMs: number): number => Math.floor(nowMs / UTC_DAY_MS)
 const yieldToEventLoop = (): Promise<void> => new Promise((resolve) => setImmediate(resolve))
 const EXTRA_SYNC_FOLDERS: ReadonlyArray<'sent' | 'drafts' | 'archive' | 'trash' | 'junk'> = [
@@ -384,6 +407,7 @@ interface SyncMetadataCacheEntry {
   includeFolders: boolean
   limit: number
   mailRevision: number
+  dbMailVersion: number
   mailSyncToken: string
   inboxThreadIds: string[]
   inboxTruncated: boolean
@@ -1440,7 +1464,11 @@ export class CompanionBridge {
       return
     }
     this.seenNonces.set(request.nonce, now)
-    this.schedulePersistSeenNonces()
+    if (request.deviceId !== undefined && READ_ONLY_COMPANION_PATHS.has(request.path)) {
+      this.schedulePersistSeenNonces()
+    } else {
+      this.persistSeenNoncesNow(now)
+    }
     if (request.deviceId !== undefined) {
       this.touchDeviceLastSeen(request.deviceId, now)
     }
@@ -1895,6 +1923,10 @@ export class CompanionBridge {
       const now = Date.now()
       const calendarDayBucket = utcDayBucket(now)
       const mailRevision = this.getMailRevision(accountId)
+      const dbMailVersion =
+        typeof this.db.getAccountMailChangeVersion === 'function'
+          ? this.db.getAccountMailChangeVersion(accountId)
+          : 0
       const calendarRevision = this.calendarRevision
       const cacheKey = `${accountId}|${includeFolders ? 1 : 0}|${limit}`
       const cached = this.syncMetadataCache.get(cacheKey)
@@ -1902,6 +1934,7 @@ export class CompanionBridge {
       const mailCacheValid = Boolean(
         cached &&
           cached.mailRevision === mailRevision &&
+          cached.dbMailVersion === dbMailVersion &&
           (cached.nextSnoozeExpiryAt === null || cached.nextSnoozeExpiryAt > now)
       )
       const calendarCacheValid = Boolean(
@@ -2089,6 +2122,7 @@ export class CompanionBridge {
         includeFolders,
         limit,
         mailRevision,
+        dbMailVersion,
         mailSyncToken,
         inboxThreadIds,
         inboxTruncated,

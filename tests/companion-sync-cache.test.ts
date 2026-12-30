@@ -4,7 +4,23 @@ import { join } from 'path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { GlassmailDB } from '../src/main/db/database'
 import { CompanionBridge } from '../src/main/companion/bridge'
-import type { Account, CalendarEvent, Folder, Message } from '../src/shared/types'
+import { SyncManager } from '../src/main/mail/sync-manager'
+import type { Account, CalendarEvent, DataUpdateTopic, Folder, Message } from '../src/shared/types'
+
+const imapSyncMock = vi.hoisted(() => ({
+  handler: null as ((account: Account, db: GlassmailDB) => Promise<{ synced: number }>) | null
+}))
+
+vi.mock('../src/main/mail/imap-sync', async () => {
+  const actual = await vi.importActual<typeof import('../src/main/mail/imap-sync')>('../src/main/mail/imap-sync')
+  return {
+    ...actual,
+    syncImapAccount: async (account: Account, _secrets: unknown, database: GlassmailDB) => {
+      if (imapSyncMock.handler) return imapSyncMock.handler(account, database)
+      return { synced: 0 }
+    }
+  }
+})
 
 type Reply = { status: number; body: Record<string, unknown> }
 
@@ -148,6 +164,7 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  imapSyncMock.handler = null
   vi.useRealTimers()
   vi.restoreAllMocks()
   db.db.close()
@@ -528,5 +545,135 @@ describe('CompanionBridge /sync revision-guarded metadata cache', () => {
       mailSyncToken: afterCalDelete.body.mailSyncToken
     })
     expect(listThreadsSpy).toHaveBeenCalledTimes(6)
+  })
+
+  it('invalidates /sync cache on flag-only, deletion-only, folder-only, and partial-error background syncs while staying warm on idle syncs', async () => {
+    const receivedTopics: Array<DataUpdateTopic[] | undefined> = []
+    const secrets = { get: () => undefined, set: () => undefined, delete: () => undefined }
+    const syncManager = new SyncManager(db, secrets as never, (topics) => {
+      receivedTopics.push(topics)
+      wiredBridge.invalidateForTopics(topics)
+    })
+    const wiredBridge = new CompanionBridge(db, secrets as never, syncManager, () => undefined)
+
+    // Populate initial /sync cache
+    const initial = await route(wiredBridge, '/sync', { accountId: 'acc-1', includeCalendar: false })
+    expect(initial.status).toBe(200)
+    expect(initial.body.inboxThreadIds).toEqual(['acc-1|t-1'])
+    let token = String(initial.body.mailSyncToken)
+
+    // 1. Truly idle IMAP sync (same flags, live remoteId present, existing folder metadata unchanged) -> stays cached
+    imapSyncMock.handler = async (acc, database) => {
+      database.upsertFolder({
+        id: `${acc.id}|Receipts`,
+        accountId: acc.id,
+        remoteId: 'Receipts',
+        name: 'Receipts',
+        path: 'Receipts',
+        role: 'custom',
+        unreadCount: 0,
+        totalCount: 1
+      })
+      database.updateLocalMessageFlagsById('acc-1|m-1', false, false)
+      database.reconcileFolderMessages(acc.id, 'inbox', ['r-1'])
+      return { synced: 0 }
+    }
+    receivedTopics.length = 0
+    await syncManager.syncAccount('acc-1')
+    expect(receivedTopics.every((t) => Array.isArray(t) && t.length === 1 && t[0] === 'accounts')).toBe(true)
+
+    const listThreadsSpy = vi.spyOn(db, 'listThreads')
+    const afterIdle = await route(wiredBridge, '/sync', {
+      accountId: 'acc-1',
+      includeCalendar: false,
+      mailSyncToken: token
+    })
+    expect(afterIdle.body.unchanged).toBe(true)
+    expect(listThreadsSpy).not.toHaveBeenCalled()
+
+    // 2. Flag-only IMAP sync (read + star changed in another client, synced=0, quiet=true) -> invalidates cache
+    imapSyncMock.handler = async (_acc, database) => {
+      database.updateLocalMessageFlagsById('acc-1|m-1', true, true)
+      return { synced: 0 }
+    }
+    receivedTopics.length = 0
+    await syncManager.syncAccount('acc-1', { quiet: true })
+    expect(receivedTopics).toContainEqual(['threads', 'counts', 'accounts', 'folders'])
+
+    const afterFlags = await route(wiredBridge, '/sync', {
+      accountId: 'acc-1',
+      includeCalendar: false,
+      mailSyncToken: token
+    })
+    expect(afterFlags.body.unchanged).toBe(false)
+    expect(afterFlags.body.mailSyncToken).not.toBe(token)
+    const flagThreads = afterFlags.body.threads as Array<{ id: string; isRead: boolean; isStarred: boolean }>
+    expect(flagThreads.find((t) => t.id === 'acc-1|t-1')).toMatchObject({ isRead: true, isStarred: true })
+    token = String(afterFlags.body.mailSyncToken)
+
+    // 3. Folder-prune-only IMAP sync (folder deleted on server, synced=0) -> invalidates cache
+    imapSyncMock.handler = async (acc, database) => {
+      database.pruneMissingFolders(acc.id, ['Private'])
+      return { synced: 0 }
+    }
+    receivedTopics.length = 0
+    await syncManager.syncAccount('acc-1')
+    expect(receivedTopics).toContainEqual(['threads', 'counts', 'accounts', 'folders'])
+
+    const afterPrune = await route(wiredBridge, '/sync', {
+      accountId: 'acc-1',
+      includeCalendar: false,
+      mailSyncToken: token
+    })
+    expect(afterPrune.body.unchanged).toBe(false)
+    expect((afterPrune.body.folders as Array<{ name: string }>).map((f) => f.name)).not.toContain('Receipts')
+    token = String(afterPrune.body.mailSyncToken)
+
+    // 4. Deletion-only IMAP sync (reconcileFolderMessages removes deleted mail, synced=0) -> invalidates cache
+    imapSyncMock.handler = async (acc, database) => {
+      database.reconcileFolderMessages(acc.id, 'inbox', [])
+      return { synced: 0 }
+    }
+    receivedTopics.length = 0
+    await syncManager.syncAccount('acc-1')
+    expect(receivedTopics).toContainEqual(['threads', 'counts', 'accounts', 'folders'])
+
+    const afterDelete = await route(wiredBridge, '/sync', {
+      accountId: 'acc-1',
+      includeCalendar: false,
+      mailSyncToken: token
+    })
+    expect(afterDelete.body.unchanged).toBe(false)
+    expect(afterDelete.body.inboxThreadIds).toEqual([])
+    expect(afterDelete.body.mailSyncToken).not.toBe(token)
+    token = String(afterDelete.body.mailSyncToken)
+
+    // 5. Partial-error catch path: folder added then sync throws -> still invalidates cache
+    imapSyncMock.handler = async (acc, database) => {
+      database.upsertFolder({
+        id: `${acc.id}|Projects`,
+        accountId: acc.id,
+        remoteId: 'Projects',
+        name: 'Projects',
+        path: 'Projects',
+        role: 'custom',
+        unreadCount: 0,
+        totalCount: 0
+      })
+      throw new Error('connection reset')
+    }
+    receivedTopics.length = 0
+    await syncManager.syncAccount('acc-1')
+    expect(receivedTopics).toContainEqual(['threads', 'counts', 'folders'])
+
+    const afterPartialErr = await route(wiredBridge, '/sync', {
+      accountId: 'acc-1',
+      includeCalendar: false,
+      mailSyncToken: token
+    })
+    expect(afterPartialErr.body.unchanged).toBe(false)
+    expect((afterPartialErr.body.folders as Array<{ name: string }>).map((f) => f.name)).toContain('Projects')
+
+    syncManager.stop()
   })
 })

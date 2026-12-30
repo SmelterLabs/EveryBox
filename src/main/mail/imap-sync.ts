@@ -227,6 +227,9 @@ function invalidateStaleImapFolderState(
   for (const id of staleIds) {
     cachedMessageIds.delete(id)
   }
+  if (staleIds.length > 0) {
+    db.markAccountMailChanged?.(accountId)
+  }
   return staleIds.length
 }
 
@@ -283,6 +286,7 @@ function reconcileCustomImapFolderMessages(
     }
     throw err
   }
+  db.markAccountMailChanged?.(accountId)
   return stale.length
 }
 

@@ -696,6 +696,9 @@ export class SyncManager {
       const staleBeforeMs = now - 12 * 3600_000 // Re-check already-backfilled folders every 12h
       const settings = this.db.getSettings()
       let totalSynced = 0
+      const versionsBefore = new Map(
+        accounts.map((a) => [a.id, this.db.getAccountMailChangeVersion?.(a.id) ?? 0])
+      )
 
       for (const account of accounts) {
         if (this.inFlight.has(account.id)) continue
@@ -788,7 +791,10 @@ export class SyncManager {
         }
       }
 
-      if (totalSynced > 0) {
+      const backfillMutated = accounts.some(
+        (a) => (this.db.getAccountMailChangeVersion?.(a.id) ?? 0) !== (versionsBefore.get(a.id) ?? 0)
+      )
+      if (totalSynced > 0 || backfillMutated) {
         this.onSyncUpdate(['threads', 'counts', 'folders'])
       }
     } finally {
@@ -903,6 +909,7 @@ export class SyncManager {
 
     this.inFlight.add(accountId)
     this.db.beginSyncThreadCapture(accountId)
+    const mailVersionBefore = this.db.getAccountMailChangeVersion?.(accountId) ?? 0
     if (!opts?.quiet) {
       this.db.updateAccountSyncState(accountId, 'syncing')
       this.onSyncUpdate(['accounts'])
@@ -943,8 +950,10 @@ export class SyncManager {
       }
 
       const touchedThreadIds = this.db.endSyncThreadCapture(accountId)
+      const syncMutatedMail =
+        (this.db.getAccountMailChangeVersion?.(accountId) ?? 0) !== mailVersionBefore
       this.db.updateAccountSyncState(accountId, 'idle')
-      const mailChanged = synced > 0 || touchedThreadIds.length > 0
+      const mailChanged = synced > 0 || touchedThreadIds.length > 0 || syncMutatedMail
       if (mailChanged) {
         this.onSyncUpdate(['threads', 'counts', 'accounts', 'folders'])
       } else if (!opts?.quiet || account.syncStatus === 'error') {
@@ -957,9 +966,11 @@ export class SyncManager {
     } catch (err) {
       // What came in before the sync failed is stored, and shown
       const stored = this.db.endSyncThreadCapture(accountId)
-      if (stored.length > 0) {
+      const syncMutatedMail =
+        (this.db.getAccountMailChangeVersion?.(accountId) ?? 0) !== mailVersionBefore
+      if (stored.length > 0 || syncMutatedMail) {
         this.onSyncUpdate(['threads', 'counts', 'folders'])
-        this.onThreadsSynced?.(stored)
+        if (stored.length > 0) this.onThreadsSynced?.(stored)
       }
       const nextErrors = (account.syncConsecutiveErrors || 0) + 1
       const errNow = Date.now()
@@ -1179,6 +1190,7 @@ export class SyncManager {
         if (this.inFlightFolders.has(folderLockKey)) return
         this.inFlightFolders.add(folderLockKey)
         let touched: string[] = []
+        const mailVersionBefore = this.db.getAccountMailChangeVersion?.(account.id) ?? 0
         try {
           this.db.beginSyncThreadCapture(account.id)
           if (account.provider === 'gmail') {
@@ -1223,9 +1235,11 @@ export class SyncManager {
         } finally {
           this.inFlightFolders.delete(folderLockKey)
           touched = this.db.endSyncThreadCapture(account.id)
-          if (touched.length > 0) {
+          const syncMutatedMail =
+            (this.db.getAccountMailChangeVersion?.(account.id) ?? 0) !== mailVersionBefore
+          if (touched.length > 0 || syncMutatedMail) {
             changed = true
-            this.onThreadsSynced?.(touched)
+            if (touched.length > 0) this.onThreadsSynced?.(touched)
           }
         }
       })

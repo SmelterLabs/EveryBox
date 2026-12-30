@@ -242,6 +242,7 @@ export class GlassmailDB {
   private trashedBefore = new Map<string, Set<string>>()
   private recentFolderGuards = new Map<string, { action: 'delete' | 'rename-old' | 'create'; expiresAt: number }>()
   private syncThreadCaptures = new Map<string, Set<string>>()
+  private accountMailChangeVersion = new Map<string, number>()
 
   recordFolderGuard(accountId: string, remoteId: string, action: 'delete' | 'rename-old' | 'create', ttlMs = 90_000): void {
     const key = `${accountId}|${remoteId.toLowerCase()}`
@@ -267,6 +268,20 @@ export class GlassmailDB {
     const set = this.syncThreadCaptures.get(accountId)
     this.syncThreadCaptures.delete(accountId)
     return set ? Array.from(set) : []
+  }
+
+  /**
+   * Monotonic in-memory version bumped whenever local mail or structural folder data changes for
+   * `accountId` (flags, labels, deletions, reconciliations, new/pruned/renamed folders, etc.).
+   * Used by SyncManager and CompanionBridge to detect changes without extra SQLite reads.
+   */
+  getAccountMailChangeVersion(accountId: string): number {
+    return this.accountMailChangeVersion.get(accountId) ?? 0
+  }
+
+  markAccountMailChanged(accountId: string): void {
+    if (!accountId) return
+    this.accountMailChangeVersion.set(accountId, (this.accountMailChangeVersion.get(accountId) ?? 0) + 1)
   }
 
   private txDepth = 0
@@ -2150,6 +2165,9 @@ export class GlassmailDB {
     if (guard === 'delete' || guard === 'rename-old') {
       return
     }
+    const prev = this.db
+      .prepare('SELECT name, role, parent_path FROM folders WHERE id = ?')
+      .get(f.id) as { name: string; role: string; parent_path: string | null } | undefined
     // Sync-safe upsert: on conflict, update ONLY remote-owned columns and preserve local UI prefs
     this.db
       .prepare(`
@@ -2189,6 +2207,14 @@ export class GlassmailDB {
         f.isSelectable === false ? 0 : 1,
         f.syncEnabled === false ? 0 : 1
       )
+    if (
+      !prev ||
+      prev.name !== f.name ||
+      prev.role !== f.role ||
+      (prev.parent_path ?? null) !== (f.parentPath ?? null)
+    ) {
+      this.markAccountMailChanged(f.accountId)
+    }
   }
 
   updateFolderPrefs(folderId: string, prefs: Omit<FolderPrefsInput, 'folderId'>): Folder | null {
@@ -2227,6 +2253,9 @@ export class GlassmailDB {
     if (sets.length > 0) {
       params.push(folderId)
       this.db.prepare(`UPDATE folders SET ${sets.join(', ')} WHERE id = ?`).run(...params)
+      if (prefs.isHidden !== undefined || prefs.sortOrder !== undefined) {
+        this.markAccountMailChanged(existing.accountId)
+      }
     }
     return this.getFolderById(folderId)
   }
@@ -2235,6 +2264,9 @@ export class GlassmailDB {
     const stmt = this.db.prepare('UPDATE folders SET sort_order = ? WHERE id = ? AND account_id = ?')
     for (let i = 0; i < orderedFolderIds.length; i++) {
       stmt.run(i + 1, orderedFolderIds[i], accountId)
+    }
+    if (orderedFolderIds.length > 0) {
+      this.markAccountMailChanged(accountId)
     }
   }
 
@@ -2258,6 +2290,9 @@ export class GlassmailDB {
       if (this.getFolderGuard(accountId, row.remote_id) === 'create') continue
       del.run(row.id)
       removed++
+    }
+    if (removed > 0) {
+      this.markAccountMailChanged(accountId)
     }
     return removed
   }
@@ -3073,6 +3108,7 @@ export class GlassmailDB {
     if (capture) {
       capture.add(msg.threadId)
     }
+    this.markAccountMailChanged(msg.accountId)
     })
   }
 
@@ -3120,6 +3156,7 @@ export class GlassmailDB {
       delMsg.run(s.id)
       affectedThreads.add(s.thread_id)
     }
+    this.markAccountMailChanged(accountId)
 
     for (const threadId of affectedThreads) {
       const remaining = this.db
@@ -4252,9 +4289,9 @@ export class GlassmailDB {
 
   updateLocalMessageFlagsById(messageId: string, isRead: boolean, isStarred: boolean): void {
     const row = this.db
-      .prepare('SELECT id, thread_id, is_read, is_starred, date FROM messages WHERE id = ?')
+      .prepare('SELECT id, account_id, thread_id, is_read, is_starred, date FROM messages WHERE id = ?')
       .get(messageId) as
-      | { id: string; thread_id: string; is_read: number; is_starred: number; date: number }
+      | { id: string; account_id: string; thread_id: string; is_read: number; is_starred: number; date: number }
       | undefined
     if (!row) return
 
@@ -4276,6 +4313,7 @@ export class GlassmailDB {
         .prepare('UPDATE threads SET is_read = ?, is_starred = ? WHERE id = ?')
         .run(agg.all_read ?? rVal, agg.any_starred ?? sVal, row.thread_id)
     }
+    this.markAccountMailChanged(row.account_id)
   }
 
   updateLocalMessageFlagsByRemoteId(
@@ -4309,6 +4347,7 @@ export class GlassmailDB {
         .prepare('UPDATE threads SET is_read = ?, is_starred = ? WHERE id = ?')
         .run(agg.all_read ?? rVal, agg.any_starred ?? sVal, row.thread_id)
     }
+    this.markAccountMailChanged(accountId)
   }
 
   updateLocalMessageLabelsByRemoteId(
@@ -4358,6 +4397,7 @@ export class GlassmailDB {
       )
 
     this.recomputeThreadFromMessages(row.thread_id)
+    this.markAccountMailChanged(accountId)
     return true
   }
 
@@ -7562,6 +7602,9 @@ export class GlassmailDB {
             .all(accountId, ...remoteIds)
     ) as { id: string; thread_id: string }[]
     this.removeLocalMessages(rows)
+    if (rows.length > 0) {
+      this.markAccountMailChanged(accountId)
+    }
     // An earlier copy of a draft says nothing new about the conversation
     if (folderRole !== 'drafts') this.forgetThreadText([...new Set(rows.map((r) => r.thread_id))])
   }
@@ -7578,6 +7621,9 @@ export class GlassmailDB {
       )
       .all(accountId, folderRole, folderName) as { id: string; thread_id: string }[]
     for (let i = 0; i < rows.length; i += 400) this.removeLocalMessages(rows.slice(i, i + 400))
+    if (rows.length > 0) {
+      this.markAccountMailChanged(accountId)
+    }
   }
 
   removeLocalMessages(rows: { id: string; thread_id: string }[]): void {

@@ -254,20 +254,36 @@ describe('CompanionBridge per-request performance & security invariants', () => 
     }
   })
 
-  it('persists debounced seen nonces automatically when the debounce timer fires', async () => {
+  it('persists debounced seen nonces automatically when the debounce timer fires and flushes immediately for mutating routes', async () => {
+    const shared = addMessageWithAttachment({ threadKey: 't-mut', attachmentId: 'att-mut' })
     const device = await pair()
-    // Flush any pending timer scheduled during pairing before switching to fake timers
-    bridge.stop()
     const setRawKvSpy = vi.spyOn(db, 'setRawKv')
     setRawKvSpy.mockClear()
 
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    // Read-only route debounces seen-nonce persistence
     const res = await callOn(server, device, '/accounts')
     expect(res.status).toBe(200)
     expect(setRawKvSpy.mock.calls.filter(([key]) => key === 'companion_seen_nonces')).toHaveLength(0)
 
     vi.advanceTimersByTime(2_050)
     expect(setRawKvSpy.mock.calls.filter(([key]) => key === 'companion_seen_nonces')).toHaveLength(1)
+
+    // State-changing route (/mutate) persists its nonce immediately so replays fail even after a crash
+    setRawKvSpy.mockClear()
+    const mutEnvelope = sealCompanionRequest(
+      device.secret,
+      device.deviceId,
+      '/mutate',
+      { threadId: shared.threadId, action: 'unread' },
+      Date.now(),
+      random
+    )
+    const mutRes = await postTo(server, mutEnvelope)
+    expect(openCompanionReply(device.secret, mutEnvelope.n, mutRes.json)?.status).toBe(200)
+    expect(setRawKvSpy.mock.calls.filter(([key]) => key === 'companion_seen_nonces')).toHaveLength(1)
+    const stored = JSON.parse(db.getRawKv('companion_seen_nonces') || '[]') as Array<[string, number]>
+    expect(stored.some(([nonce]) => nonce === mutEnvelope.n)).toBe(true)
   })
 
   it('caches decrypted paired devices in memory and invalidates immediately on pair, revokeDevice, and revokeTokens', async () => {
