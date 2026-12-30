@@ -110,6 +110,13 @@ const SYNC_INBOX_ID_LIMIT = 500
 const SYNC_EXTRA_FOLDER_LIMIT = 40
 const SYNC_HYDRATE_BATCH_SIZE = 16
 const SYNC_METADATA_CACHE_MAX_ENTRIES = 64
+const SYNC_DEVICE_STATE_MAX_ENTRIES = 128
+const SYNC_DEVICE_KNOWN_IDS_MAX = COMPANION_MAX_KNOWN_MESSAGE_HASHES
+const SYNC_PAGE_SESSION_MAX_ENTRIES = 64
+const SYNC_PAGE_SESSION_TTL_MS = 10 * 60_000
+export const COMPANION_SYNC_DEFAULT_PAGE_BYTES = 1024 * 1024
+const COMPANION_SYNC_MIN_PAGE_BYTES = 16 * 1024
+const UPLOAD_SWEEP_INTERVAL_MS = 60_000
 const UTC_DAY_MS = 86_400_000
 const DEVICE_LAST_SEEN_PERSIST_INTERVAL_MS = 60_000
 const SEEN_NONCES_PERSIST_DEBOUNCE_MS = 2_000
@@ -343,6 +350,7 @@ interface HydratedCompanionThread {
     isRead: boolean
     isStarred: boolean
     isSelf: boolean
+    senderVerified: boolean
     listUnsubscribe?: string
     calendarInvite?: Record<string, unknown>
     attachments: Array<{
@@ -353,6 +361,100 @@ interface HydratedCompanionThread {
       size: number
     }>
   }>
+}
+
+/**
+ * Deterministic SHA-256 hash covering every wire field sent for one conversation (thread + every
+ * message's metadata, flags, labels, invites, attachments, and body-delivery state) so incremental
+ * sync never omits a conversation whose observable wire payload changed.
+ */
+function hashHydratedThread(
+  thread: HydratedCompanionThread,
+  effectiveKnownIds: ReadonlySet<string>
+): string {
+  const canonical = {
+    id: thread.id,
+    subject: thread.subject,
+    snippet: thread.snippet,
+    latestFrom: thread.latestFrom,
+    lastMessageAt: thread.lastMessageAt,
+    messageCount: thread.messageCount,
+    isRead: thread.isRead,
+    isStarred: thread.isStarred,
+    isReplied: thread.isReplied,
+    hasAttachments: thread.hasAttachments,
+    category: thread.category,
+    folderRole: thread.folderRole,
+    folderName: thread.folderName ?? null,
+    labels: thread.labels,
+    signInCode: thread.signInCode ?? null,
+    scamWarning: thread.scamWarning ?? null,
+    trackersBlocked: thread.trackersBlocked,
+    listUnsubscribe: thread.listUnsubscribe ?? null,
+    implicitEvent: thread.implicitEvent ?? null,
+    messages: thread.messages.map((m) => ({
+      id: m.id,
+      remoteId: m.remoteId,
+      messageId: m.messageId ?? null,
+      messageIdHeader: m.messageIdHeader,
+      fromName: m.fromName,
+      fromEmail: m.fromEmail,
+      to: m.to,
+      cc: m.cc,
+      bcc: m.bcc,
+      subject: m.subject,
+      snippet: m.snippet,
+      sentAt: m.sentAt,
+      folderRole: m.folderRole,
+      folderName: m.folderName ?? null,
+      labels: m.labels,
+      isRead: m.isRead,
+      isStarred: m.isStarred,
+      isSelf: m.isSelf,
+      senderVerified: m.senderVerified,
+      listUnsubscribe: m.listUnsubscribe ?? null,
+      calendarInvite: m.calendarInvite ?? null,
+      attachments: m.attachments,
+      bodyDelivered: !m.bodyOmitted || effectiveKnownIds.has(m.id)
+    }))
+  }
+  return createHash('sha256').update(JSON.stringify(canonical)).digest('hex')
+}
+
+interface DeviceSyncState {
+  token: string
+  includeFolders: boolean
+  limit: number
+  threadHashes: Map<string, string>
+  knownMessageIds: Set<string>
+  updatedAt: number
+}
+
+interface SyncPageSession {
+  id: string
+  deviceKey: string
+  accountId: string
+  includeFolders: boolean
+  limit: number
+  mailSyncToken: string
+  deliveredThreadHashes: Map<string, string>
+  knownMessageIds: Set<string>
+  /** Last page handed out, committed into delivered/known only when the client advances past it */
+  pendingEnd: number
+  pendingThreadHashes: Map<string, string>
+  pendingKnownMessageIds: Set<string>
+  foldersSent: boolean
+  incremental: boolean
+  updatedAt: number
+}
+
+function parseSyncPageCursor(cursor: string): { sessionId: string; index: number } | null {
+  const sep = cursor.lastIndexOf(':')
+  if (sep <= 0) return null
+  const sessionId = cursor.slice(0, sep)
+  const index = Number(cursor.slice(sep + 1))
+  if (!sessionId || !Number.isSafeInteger(index) || index < 0) return null
+  return { sessionId, index }
 }
 
 function formatListUnsubscribe(url?: string, mailto?: string): string | undefined {
@@ -706,6 +808,10 @@ export class CompanionBridge {
   private crossAccountMoves = new Map<string, Promise<CrossAccountMoveResult>>()
   private recentSends = new Map<string, Promise<CompanionReply>>()
   private partialSyncs = new Map<string, { token: string; held: number; count: number }>()
+  // Bounded per-(deviceId, accountId) last-sent conversation hashes bound to mailSyncToken
+  private deviceSyncState = new Map<string, DeviceSyncState>()
+  // Bounded in-progress paginated /sync sessions for resumable 1 MiB first syncs
+  private syncPageSessions = new Map<string, SyncPageSession>()
   // Revision-guarded per-account metadata cache for unchanged /sync polls
   private syncRevisionSeq = 0
   private globalMailRevision = 0
@@ -713,6 +819,10 @@ export class CompanionBridge {
   private calendarRevision = 0
   private syncMetadataCache = new Map<string, SyncMetadataCacheEntry>()
   private uploadQueue: Promise<unknown> = Promise.resolve()
+  private uploadDirPath: string | null = null
+  private uploadDirSizes: Map<string, number> | null = null
+  private uploadDirTotalBytes = 0
+  private lastUploadSweepAt = 0
   private fileAccess: CompanionFileAccess | null = null
   private assistantAccess: CompanionAssistantAccess | null = null
 
@@ -742,6 +852,10 @@ export class CompanionBridge {
   /** Lets paired phones read received attachments and send files of their own. */
   setFileAccess(access: CompanionFileAccess): void {
     this.fileAccess = access
+    this.uploadDirPath = null
+    this.uploadDirSizes = null
+    this.uploadDirTotalBytes = 0
+    this.lastUploadSweepAt = 0
   }
 
   setAssistantAccess(access: CompanionAssistantAccess): void {
@@ -792,42 +906,112 @@ export class CompanionBridge {
     return this.fileAccess ? join(this.fileAccess.uploadDir, uploadId) : null // nosemgrep: javascript.lang.security.audit.path-traversal.path-join-resolve-traversal.path-join-resolve-traversal -- both callers pass an id that cleanUploadId limited to letters, digits, _ and -
   }
 
+  private async ensureUploadDirInventory(dir: string): Promise<Map<string, number>> {
+    if (this.uploadDirSizes !== null && this.uploadDirPath === dir) {
+      return this.uploadDirSizes
+    }
+    await mkdir(dir, { recursive: true })
+    const names = await readdir(dir).catch(() => [] as string[])
+    const sizes = new Map<string, number>()
+    let totalBytes = 0
+    await Promise.all(
+      names.map(async (name) => {
+        // nosemgrep: javascript.lang.security.audit.path-traversal.path-join-resolve-traversal.path-join-resolve-traversal -- names read from the app's own upload folder
+        const p = join(dir, name)
+        const size = await stat(p).then((i) => i.size, () => -1)
+        if (size >= 0) {
+          sizes.set(p, size)
+          totalBytes += size
+        }
+      })
+    )
+    this.uploadDirPath = dir
+    this.uploadDirSizes = sizes
+    this.uploadDirTotalBytes = totalBytes
+    return sizes
+  }
+
+  private recordUploadRemoved(filePath: string): void {
+    if (!this.uploadDirSizes) return
+    const prev = this.uploadDirSizes.get(filePath)
+    if (prev !== undefined) {
+      this.uploadDirSizes.delete(filePath)
+      this.uploadDirTotalBytes = Math.max(0, this.uploadDirTotalBytes - prev)
+    }
+  }
+
   /** Removes files a phone began sending and then abandoned; files of a message still waiting stay. */
   private async sweepStaleUploads(): Promise<void> {
     if (!this.fileAccess) return
     const dir = this.fileAccess.uploadDir
+    const now = Date.now()
+    this.lastUploadSweepAt = now
     const waiting = new Set<string>()
     for (const item of this.db.listScheduledEmails()) {
       for (const att of item.attachments || []) if (att.localPath) waiting.add(att.localPath)
     }
     const names = await readdir(dir).catch(() => [] as string[])
+    const refreshedSizes = new Map<string, number>()
+    let refreshedTotal = 0
     for (const name of names) {
-      if (!cleanUploadId(name)) continue
+      // nosemgrep: javascript.lang.security.audit.path-traversal.path-join-resolve-traversal.path-join-resolve-traversal -- names read from the app's own upload folder
       const filePath = join(dir, name)
-      if (waiting.has(filePath)) continue
       const info = await stat(filePath).catch(() => null)
-      if (info && Date.now() - info.mtimeMs > UPLOAD_STALE_MS) await rm(filePath, { force: true }).catch(() => {})
+      if (!info) continue
+      if (cleanUploadId(name) && !waiting.has(filePath) && now - info.mtimeMs > UPLOAD_STALE_MS) {
+        await rm(filePath, { force: true }).catch(() => {})
+        continue
+      }
+      refreshedSizes.set(filePath, info.size)
+      refreshedTotal += info.size
     }
+    this.uploadDirPath = dir
+    this.uploadDirSizes = refreshedSizes
+    this.uploadDirTotalBytes = refreshedTotal
   }
 
   private async storeUploadPiece(filePath: string, offset: number, chunk: Buffer): Promise<CompanionReply> {
     const dir = this.fileAccess!.uploadDir
-    await mkdir(dir, { recursive: true })
-    if (offset === 0) await this.sweepStaleUploads()
-    const current = offset === 0 ? 0 : await stat(filePath).then((i) => i.size, () => -1)
+    let inventory = await this.ensureUploadDirInventory(dir)
+    if (offset === 0 && Date.now() - this.lastUploadSweepAt >= UPLOAD_SWEEP_INTERVAL_MS) {
+      await this.sweepStaleUploads()
+      inventory = await this.ensureUploadDirInventory(dir)
+    }
+    let current: number
+    if (offset === 0) {
+      current = 0
+    } else {
+      const tracked = inventory.get(filePath)
+      if (tracked !== undefined) {
+        current = tracked
+      } else {
+        current = await stat(filePath).then((i) => i.size, () => -1)
+        if (current >= 0) {
+          inventory.set(filePath, current)
+          this.uploadDirTotalBytes += current
+        }
+      }
+    }
     // Pieces arrive in order; a piece that does not continue the file means the phone must start over
     if (current !== offset) {
       return { status: 409, body: { ok: false, error: 'Upload out of order', received: Math.max(0, current) } }
     }
-    // nosemgrep: javascript.lang.security.audit.path-traversal.path-join-resolve-traversal.path-join-resolve-traversal -- names read from the app's own upload folder
-    const others = (await readdir(dir)).map((name) => join(dir, name)).filter((p) => p !== filePath)
-    const sizes = await Promise.all(others.map((p) => stat(p).then((i) => i.size, () => 0)))
-    if (
-      others.length >= UPLOADS_WAITING_MAX ||
-      sizes.reduce((a, b) => a + b, offset + chunk.length) > UPLOADS_WAITING_MAX_BYTES
-    ) {
-      const error = 'Too many files are waiting on your computer. Send or cancel some messages first.'
-      return { status: 413, body: { ok: false, error } }
+    const existingSize = inventory.get(filePath) ?? 0
+    const existingPresent = inventory.has(filePath)
+    let otherCount = inventory.size - (existingPresent ? 1 : 0)
+    let otherBytes = this.uploadDirTotalBytes - existingSize
+    if (otherCount >= UPLOADS_WAITING_MAX || otherBytes + offset + chunk.length > UPLOADS_WAITING_MAX_BYTES) {
+      // Re-scan and evict any stale uploads before refusing with 413
+      await this.sweepStaleUploads()
+      inventory = await this.ensureUploadDirInventory(dir)
+      const refreshedSize = inventory.get(filePath) ?? 0
+      const refreshedPresent = inventory.has(filePath)
+      otherCount = inventory.size - (refreshedPresent ? 1 : 0)
+      otherBytes = this.uploadDirTotalBytes - refreshedSize
+      if (otherCount >= UPLOADS_WAITING_MAX || otherBytes + offset + chunk.length > UPLOADS_WAITING_MAX_BYTES) {
+        const error = 'Too many files are waiting on your computer. Send or cancel some messages first.'
+        return { status: 413, body: { ok: false, error } }
+      }
     }
     const handle = await open(filePath, offset === 0 ? 'w' : 'a')
     try {
@@ -835,7 +1019,11 @@ export class CompanionBridge {
     } finally {
       await handle.close()
     }
-    return { status: 200, body: { ok: true, received: offset + chunk.length } }
+    const nextSize = offset + chunk.length
+    const prevSize = inventory.get(filePath) ?? 0
+    inventory.set(filePath, nextSize)
+    this.uploadDirTotalBytes = Math.max(0, this.uploadDirTotalBytes - prevSize + nextSize)
+    return { status: 200, body: { ok: true, received: nextSize } }
   }
 
   /** The uploaded files a message names, as attachments the mail sender can read. */
@@ -1047,6 +1235,84 @@ export class CompanionBridge {
     return perAccount > this.globalMailRevision ? perAccount : this.globalMailRevision
   }
 
+  private storeDeviceSyncState(deviceKey: string, state: DeviceSyncState): void {
+    // Keep knownMessageIds bounded to prevent unbounded memory growth
+    if (state.knownMessageIds.size > SYNC_DEVICE_KNOWN_IDS_MAX) {
+      const trimmed = new Set<string>()
+      const arr = Array.from(state.knownMessageIds)
+      for (let i = arr.length - SYNC_DEVICE_KNOWN_IDS_MAX; i < arr.length; i++) {
+        trimmed.add(arr[i])
+      }
+      state.knownMessageIds = trimmed
+    }
+    if (this.deviceSyncState.has(deviceKey)) {
+      this.deviceSyncState.delete(deviceKey)
+    } else if (this.deviceSyncState.size >= SYNC_DEVICE_STATE_MAX_ENTRIES) {
+      const oldest = this.deviceSyncState.keys().next().value
+      if (oldest !== undefined) this.deviceSyncState.delete(oldest)
+    }
+    this.deviceSyncState.set(deviceKey, state)
+  }
+
+  private clearDeviceSyncStateForDevice(deviceId: string): void {
+    const prefix = `${deviceId}|`
+    for (const key of Array.from(this.deviceSyncState.keys())) {
+      if (key.startsWith(prefix)) this.deviceSyncState.delete(key)
+    }
+    for (const [id, session] of Array.from(this.syncPageSessions.entries())) {
+      if (session.deviceKey.startsWith(prefix)) this.syncPageSessions.delete(id)
+    }
+    for (const key of Array.from(this.partialSyncs.keys())) {
+      if (key.startsWith(prefix)) this.partialSyncs.delete(key)
+    }
+  }
+
+  private clearAllDeviceSyncState(): void {
+    this.deviceSyncState.clear()
+    this.syncPageSessions.clear()
+    this.partialSyncs.clear()
+  }
+
+  private storeSyncPageSession(session: SyncPageSession, now: number): void {
+    for (const [id, existing] of Array.from(this.syncPageSessions.entries())) {
+      if (now - existing.updatedAt > SYNC_PAGE_SESSION_TTL_MS) {
+        this.syncPageSessions.delete(id)
+      }
+    }
+    if (this.syncPageSessions.has(session.id)) {
+      this.syncPageSessions.delete(session.id)
+    } else if (this.syncPageSessions.size >= SYNC_PAGE_SESSION_MAX_ENTRIES) {
+      const oldest = this.syncPageSessions.keys().next().value
+      if (oldest !== undefined) this.syncPageSessions.delete(oldest)
+    }
+    this.syncPageSessions.set(session.id, session)
+  }
+
+  private getSyncPageSession(
+    cursor: string,
+    deviceKey: string,
+    includeFolders: boolean,
+    limit: number,
+    now: number
+  ): { session: SyncPageSession; requestedIndex: number } | null {
+    const parsed = parseSyncPageCursor(cursor)
+    if (!parsed) return null
+    const session = this.syncPageSessions.get(parsed.sessionId)
+    if (!session) return null
+    if (now - session.updatedAt > SYNC_PAGE_SESSION_TTL_MS) {
+      this.syncPageSessions.delete(parsed.sessionId)
+      return null
+    }
+    if (
+      session.deviceKey !== deviceKey ||
+      session.includeFolders !== includeFolders ||
+      session.limit !== limit
+    ) {
+      return null
+    }
+    return { session, requestedIndex: parsed.index }
+  }
+
   private storeSyncMetadataCache(key: string, entry: SyncMetadataCacheEntry): void {
     if (this.syncMetadataCache.has(key)) {
       this.syncMetadataCache.delete(key)
@@ -1153,6 +1419,7 @@ export class CompanionBridge {
     const id = typeof deviceId === 'string' ? deviceId.trim() : ''
     if (!id) return this.getStatus()
     const remaining = this.loadDevices().filter((d) => d.id !== id)
+    this.clearDeviceSyncStateForDevice(id)
     this.lastSeenByDeviceId.delete(id)
     this.lastSeenPersistedAt.delete(id)
     this.persistDeviceLastSeenNow()
@@ -1162,6 +1429,7 @@ export class CompanionBridge {
 
   revokeTokens(): CompanionBridgeStatus {
     this.saveDevices([])
+    this.clearAllDeviceSyncState()
     this.lastSeenByDeviceId.clear()
     this.lastSeenPersistedAt.clear()
     this.persistDeviceLastSeenNow()
@@ -1263,6 +1531,7 @@ export class CompanionBridge {
     this.bindErrorCode = null
     this.bindRetrying = false
     this.endPairing()
+    this.clearAllDeviceSyncState()
     if (this.server) {
       try {
         this.server.close()
@@ -1549,6 +1818,9 @@ export class CompanionBridge {
       lastSeenAt: now
     }
     this.lastSeenByDeviceId.set(device.id, now)
+    for (const prev of devices) {
+      if (phoneId && prev.phoneId === phoneId) this.clearDeviceSyncStateForDevice(prev.id)
+    }
     this.saveDevices([...devices.filter((d) => !phoneId || d.phoneId !== phoneId), device])
     const accounts = this.db
       .listAccounts()
@@ -1721,18 +1993,33 @@ export class CompanionBridge {
   private async hydrateThreads(
     threads: ThreadSummary[],
     knownIds: Set<string>,
-    knownHashes: Set<string>
-  ): Promise<{ threads: HydratedCompanionThread[]; complete: boolean; held: number }> {
+    knownHashes: Set<string>,
+    opts?: {
+      maxReplyBytes?: number
+      stopOnBudget?: boolean
+      skipThreadHashes?: ReadonlyMap<string, string>
+      collectThreadHashes?: Map<string, string>
+      collectKnownMessageIds?: Set<string>
+    }
+  ): Promise<{ threads: HydratedCompanionThread[]; complete: boolean; held: number; processedCount: number }> {
     const hydratedThreads: HydratedCompanionThread[] = []
-    let room = REPLY_MAIL_MAX
+    const stopOnBudget = opts?.stopOnBudget === true
+    const maxReplyBytes = Math.min(REPLY_MAIL_MAX, Math.max(COMPANION_SYNC_MIN_PAGE_BYTES, opts?.maxReplyBytes ?? REPLY_MAIL_MAX))
+    const skipThreadHashes = opts?.skipThreadHashes
+    const collectThreadHashes = opts?.collectThreadHashes
+    const collectKnownMessageIds = opts?.collectKnownMessageIds
+    const needThreadHash = Boolean(skipThreadHashes || collectThreadHashes)
+    let room = maxReplyBytes
     let htmlRead = 0
     let complete = true
     // How many of these messages the phone already holds
     let held = 0
+    let processedCount = 0
+    let stoppedEarly = false
     const hidden = this.hiddenFolderKeys([...new Set(threads.map((t) => t.accountId))])
     const useMetadataLookup = typeof this.db.getThreadMetadata === 'function'
     const useBatchBodyLookup = typeof this.db.getMessageBodies === 'function'
-    for (let batchStart = 0; batchStart < threads.length; batchStart += SYNC_HYDRATE_BATCH_SIZE) {
+    for (let batchStart = 0; batchStart < threads.length && !stoppedEarly; batchStart += SYNC_HYDRATE_BATCH_SIZE) {
       // Yield to the event loop between batches so large /sync responses never freeze Electron's main thread
       if (batchStart > 0) {
         await yieldToEventLoop()
@@ -1759,19 +2046,35 @@ export class CompanionBridge {
           ? this.db.getMessageCalendarInvites(Array.from(omittedByMsgId.keys()))
           : null
 
-      for (const { thread: t, detail } of batchDetails) {
+      for (let localIdx = 0; localIdx < batchDetails.length; localIdx++) {
+        const globalIdx = batchStart + localIdx
+        const { thread: t, detail } = batchDetails[localIdx]
+        const maySkipUnchanged = Boolean(skipThreadHashes?.has(t.id))
+        if (stopOnBudget && hydratedThreads.length > 0 && room <= 0 && !maySkipUnchanged) {
+          complete = false
+          stoppedEarly = true
+          break
+        }
         const detailMessages = (detail?.messages || []).filter((m) => !this.isWithheldMessage(t.accountId, m, hidden))
         const unsubscribe = threadUnsubscribeMessage(detailMessages)
         const threadAccount = this.db.getAccount(t.accountId)
         const implicitEvent =
           typeof this.db.getThreadAiMeta === 'function' ? this.db.getThreadAiMeta(t.id)?.implicitEvent : null
         const payloads: HydratedCompanionThread['messages'] = []
+        const payloadSizes: number[] = []
+        const allowFullFirst = stopOnBudget && hydratedThreads.length === 0
+        let threadRoom = allowFullFirst || maySkipUnchanged ? REPLY_MAIL_MAX : room
+        let threadHtmlRead = 0
+        let threadComplete = true
+        let threadHeld = 0
+        let threadPayloadBytes = 0
+        let threadOverflowedPage = false
         for (const m of [...detailMessages].reverse()) {
           const invite = invitesById ? invitesById.get(m.id) : m.calendarInvite
           const bodyOmitted = omittedByMsgId.get(m.id) ?? false
-          if (bodyOmitted) held++
+          if (bodyOmitted) threadHeld++
           const body =
-            bodyOmitted || room <= 0
+            bodyOmitted || threadRoom <= 0
               ? { bodyText: '', bodyHtml: '' }
               : (useMetadataLookup && useBatchBodyLookup
                   ? this.db.getMessageBodies([m.id], REPLY_BODY_MAX + 1).get(m.id)
@@ -1780,7 +2083,7 @@ export class CompanionBridge {
           if (wireSize(body.bodyHtml) > REPLY_BODY_MAX) {
             const cutShort = useMetadataLookup && useBatchBodyLookup && body.bodyHtml.length > REPLY_BODY_MAX
             const html = (cutShort && this.db.getMessageBodies([m.id]).get(m.id)?.bodyHtml) || body.bodyHtml
-            htmlRead += html.length
+            threadHtmlRead += html.length
             body.bodyHtml = html.replace(/data:image\/[^"'\s)<>]*/gi, PICTURE_ON_REQUEST)
             await yieldToEventLoop()
           }
@@ -1837,16 +2140,32 @@ export class CompanionBridge {
             })
             size = wireSize(JSON.stringify(payload))
           }
-          if (size > room) {
-            room = 0
-            if (!bodyOmitted) complete = false
+          if (size > threadRoom) {
+            if (stopOnBudget && !allowFullFirst && !maySkipUnchanged) {
+              threadOverflowedPage = true
+              break
+            }
+            threadRoom = 0
+            if (!bodyOmitted) threadComplete = false
             continue
           }
-          room = htmlRead > REPLY_HTML_READ_MAX ? 0 : room - size
+          threadRoom = htmlRead + threadHtmlRead > REPLY_HTML_READ_MAX ? 0 : threadRoom - size
+          threadPayloadBytes += size
           payloads.unshift(payload)
+          payloadSizes.unshift(size)
         }
-        if (payloads.length === 0 && detailMessages.length > 0) continue
-        hydratedThreads.push({
+        if (threadOverflowedPage) {
+          complete = false
+          stoppedEarly = true
+          break
+        }
+        if (payloads.length === 0 && detailMessages.length > 0) {
+          if (!threadComplete) complete = false
+          held += threadHeld
+          processedCount = globalIdx + 1
+          continue
+        }
+        const hydratedThread: HydratedCompanionThread = {
           id: t.id,
           subject: t.subject.slice(0, 1000),
           snippet: t.snippet,
@@ -1867,10 +2186,107 @@ export class CompanionBridge {
           listUnsubscribe: formatListUnsubscribe(unsubscribe?.unsubscribeUrl, unsubscribe?.unsubscribeMailto),
           ...(implicitEvent ? { implicitEvent: implicitEventPayload(implicitEvent) } : {}),
           messages: payloads
-        })
+        }
+        const threadHash = needThreadHash ? hashHydratedThread(hydratedThread, knownIds) : ''
+        if (skipThreadHashes && threadComplete && skipThreadHashes.get(t.id) === threadHash) {
+          collectThreadHashes?.set(t.id, threadHash)
+          if (collectKnownMessageIds) {
+            for (const p of payloads) collectKnownMessageIds.add(p.id)
+          }
+          held += threadHeld
+          processedCount = globalIdx + 1
+          continue
+        }
+
+        const shellBytes = stopOnBudget
+          ? wireSize(JSON.stringify({ ...hydratedThread, messages: [] }))
+          : 0
+        const threadTotalBytes = threadPayloadBytes + shellBytes
+
+        if (stopOnBudget) {
+          if (!allowFullFirst && (!threadComplete || threadTotalBytes > room)) {
+            complete = false
+            stoppedEarly = true
+            break
+          }
+          hydratedThreads.push(hydratedThread)
+          held += threadHeld
+          htmlRead += threadHtmlRead
+          room = htmlRead > REPLY_HTML_READ_MAX ? 0 : Math.max(0, room - threadTotalBytes)
+          if (collectKnownMessageIds) {
+            for (const p of payloads) {
+              if (!p.bodyOmitted || knownIds.has(p.id) || (knownHashes.size > 0 && knownHashes.has(hashCompanionMessageId(p.id)))) {
+                collectKnownMessageIds.add(p.id)
+              }
+            }
+          }
+          if (threadComplete) {
+            if (collectThreadHashes) collectThreadHashes.set(t.id, threadHash)
+            processedCount = globalIdx + 1
+          } else {
+            // Mega-thread exceeded REPLY_MAIL_MAX on slot 0: leave processedCount at globalIdx so
+            // the next page delivers its remaining messages while skipping the ones just sent.
+            complete = false
+            stoppedEarly = true
+            break
+          }
+        } else {
+          // Non-paginated legacy mode: if we hydrated with REPLY_MAIL_MAX to test skipThreadHashes
+          // and the thread turned out to have changed, enforce the remaining `room` budget now.
+          if (maySkipUnchanged && threadPayloadBytes > room) {
+            const fitted: HydratedCompanionThread['messages'] = []
+            let localRoom = room
+            let fittedComplete = threadComplete
+            for (let i = payloads.length - 1; i >= 0; i--) {
+              const sz = payloadSizes[i]
+              if (sz > localRoom) {
+                localRoom = 0
+                if (!payloads[i].bodyOmitted) fittedComplete = false
+                continue
+              }
+              localRoom -= sz
+              fitted.unshift(payloads[i])
+            }
+            if (!fittedComplete) complete = false
+            held += threadHeld
+            htmlRead += threadHtmlRead
+            room = htmlRead > REPLY_HTML_READ_MAX ? 0 : localRoom
+            if (fitted.length > 0 || detailMessages.length === 0) {
+              hydratedThreads.push({ ...hydratedThread, messages: fitted })
+              if (collectKnownMessageIds) {
+                for (const p of fitted) {
+                  if (!p.bodyOmitted || knownIds.has(p.id) || (knownHashes.size > 0 && knownHashes.has(hashCompanionMessageId(p.id)))) {
+                    collectKnownMessageIds.add(p.id)
+                  }
+                }
+              }
+              if (fittedComplete && collectThreadHashes) {
+                collectThreadHashes.set(t.id, threadHash)
+              }
+            }
+            processedCount = globalIdx + 1
+            continue
+          }
+          if (!threadComplete) complete = false
+          held += threadHeld
+          htmlRead += threadHtmlRead
+          room = htmlRead > REPLY_HTML_READ_MAX ? 0 : Math.max(0, room - threadPayloadBytes)
+          hydratedThreads.push(hydratedThread)
+          if (collectKnownMessageIds) {
+            for (const p of payloads) {
+              if (!p.bodyOmitted || knownIds.has(p.id) || (knownHashes.size > 0 && knownHashes.has(hashCompanionMessageId(p.id)))) {
+                collectKnownMessageIds.add(p.id)
+              }
+            }
+          }
+          if (threadComplete && collectThreadHashes) {
+            collectThreadHashes.set(t.id, threadHash)
+          }
+          processedCount = globalIdx + 1
+        }
       }
     }
-    return { threads: hydratedThreads, complete, held }
+    return { threads: hydratedThreads, complete, held, processedCount }
   }
 
   /**
@@ -1915,12 +2331,25 @@ export class CompanionBridge {
       const clientMailSyncToken = typeof body.mailSyncToken === 'string' ? body.mailSyncToken : ''
       const clientCalendarFingerprint =
         typeof body.calendarFingerprint === 'string' ? body.calendarFingerprint : ''
+      const clientOmittedKnown = body.omitKnownMessages === true
+      const rawPageBytes = typeof body.pageBytes === 'number' && Number.isFinite(body.pageBytes) ? Math.floor(body.pageBytes) : 0
+      const pageBytes =
+        rawPageBytes > 0
+          ? Math.min(REPLY_MAIL_MAX, Math.max(COMPANION_SYNC_MIN_PAGE_BYTES, rawPageBytes))
+          : 0
+      const clientCursor = typeof body.cursor === 'string' && body.cursor.trim().length > 0 ? body.cursor.trim() : ''
       const { knownIds, knownHashes } = parseKnownMessages(body)
       if (!accountId || !this.isSharedAccount(accountId)) {
         return { status: 400, body: { ok: false, error: 'Unknown account' } }
       }
 
       const now = Date.now()
+      const deviceKey = `${phone.deviceId}|${accountId}`
+      const deviceState = this.deviceSyncState.get(deviceKey)
+      const activePageSession =
+        pageBytes > 0 && clientCursor
+          ? this.getSyncPageSession(clientCursor, deviceKey, includeFolders, limit, now)
+          : null
       const calendarDayBucket = utcDayBucket(now)
       const mailRevision = this.getMailRevision(accountId)
       const dbMailVersion =
@@ -1944,7 +2373,7 @@ export class CompanionBridge {
           cached.calendarRevision === calendarRevision
       )
       const mailCacheUnchanged = Boolean(
-        mailCacheValid && clientMailSyncToken && clientMailSyncToken === cached!.mailSyncToken
+        !clientCursor && mailCacheValid && clientMailSyncToken && clientMailSyncToken === cached!.mailSyncToken
       )
       const calendarCacheUnchanged =
         !includeCalendar ||
@@ -1969,7 +2398,8 @@ export class CompanionBridge {
             ...(includeCalendar && cached!.calendarFingerprint
               ? { calendarFingerprint: cached!.calendarFingerprint }
               : {}),
-            calendarSynced: false
+            calendarSynced: false,
+            incrementalCapable: true
           }
         }
       }
@@ -2028,7 +2458,7 @@ export class CompanionBridge {
               ...folderList.map((f) => `folder:${f.id}|${f.name}|${f.role}|${f.parentPath ?? ''}|${f.sortOrder}`),
               ...combinedThreads.map(
                 (t) =>
-                  `${t.id}|${t.folderRole}|${t.folderName || ''}|${t.category}|${t.isRead ? 1 : 0}|${t.isStarred ? 1 : 0}|${t.messageCount}|${t.lastMessageAt}`
+                  `${t.id}|${t.folderRole}|${t.folderName || ''}|${t.category}|${t.isRead ? 1 : 0}|${t.isStarred ? 1 : 0}|${t.messageCount}|${t.lastMessageAt}|${t.hasAttachments ? 1 : 0}|${t.trackersBlocked ?? 0}|${t.subject}|${t.snippet}|${(t.labels || []).join(',')}|${t.signInCode || ''}|${t.scamWarning || ''}|${t.unsubscribeUrl || ''}|${t.latestFrom?.name || ''}|${t.latestFrom?.email || ''}`
               )
             ].join('\n')
           )
@@ -2038,7 +2468,7 @@ export class CompanionBridge {
           typeof this.db.getNextInboxSnoozeExpiry === 'function'
             ? this.db.getNextInboxSnoozeExpiry(accountId, now)
             : null
-        mailUnchanged = Boolean(clientMailSyncToken && clientMailSyncToken === mailSyncToken)
+        mailUnchanged = Boolean(!clientCursor && clientMailSyncToken && clientMailSyncToken === mailSyncToken)
       }
 
       let calendarRoom = REPLY_CALENDAR_MAX
@@ -2160,15 +2590,232 @@ export class CompanionBridge {
             threads: [],
             calendarEvents: [],
             ...(calendarFingerprint ? { calendarFingerprint } : {}),
-            calendarSynced: false
+            calendarSynced: false,
+            incrementalCapable: true
           }
         }
       }
 
-      const mail = mailUnchanged
-        ? { threads: [], complete: true, held: 0 }
-        : await this.hydrateThreads(combinedThreads, knownIds, knownHashes)
-      const settled = this.syncIsSettled(`${phone.deviceId}|${accountId}`, mailSyncToken, mail)
+      if (mailUnchanged) {
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            syncedAt: now,
+            unchanged: false,
+            mailSyncToken,
+            inboxThreadIds,
+            inboxTruncated,
+            threads: [],
+            calendarEvents: events,
+            ...(calendarFingerprint ? { calendarFingerprint } : {}),
+            calendarSynced: includeCalendar,
+            ...(calendarCut ? { calendarCut } : {}),
+            incrementalCapable: true
+          }
+        }
+      }
+
+      const hasMatchingDeviceState = Boolean(
+        !clientCursor &&
+          deviceState &&
+          clientMailSyncToken &&
+          deviceState.token === clientMailSyncToken &&
+          deviceState.includeFolders === includeFolders &&
+          deviceState.limit === limit
+      )
+
+      // When a phone omitted its large knownMessageIds list because it assumed this desktop still
+      // held per-device state (or an active pagination session), ask it once for knownMessageIds
+      // instead of needlessly re-sending full bodies after a desktop restart.
+      if (clientOmittedKnown && !hasMatchingDeviceState && !activePageSession) {
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            syncedAt: now,
+            unchanged: false,
+            needKnownMessages: true,
+            threads: [],
+            calendarEvents: [],
+            calendarSynced: false,
+            incrementalCapable: true
+          }
+        }
+      }
+
+      // Paginated resumable sync path (requested only by phones that pass `pageBytes`)
+      if (pageBytes > 0) {
+        let session: SyncPageSession
+        let targetThreads: ThreadSummary[]
+        let skipHashes: ReadonlyMap<string, string> | undefined
+        let baseIndex = 0
+
+        if (activePageSession) {
+          session = activePageSession.session
+          const requestedIndex = activePageSession.requestedIndex
+          session.updatedAt = now
+          // Commit the previous page into delivered state only once the client proves it persisted
+          // that page by advancing its cursor to `pendingEnd` (retry of an uncommitted page keeps
+          // the pre-page state so zero mail is ever lost on a mid-write crash).
+          if (requestedIndex >= session.pendingEnd && session.pendingEnd > 0) {
+            for (const [tid, hash] of session.pendingThreadHashes) {
+              session.deliveredThreadHashes.set(tid, hash)
+            }
+            for (const mid of session.pendingKnownMessageIds) {
+              session.knownMessageIds.add(mid)
+            }
+            session.pendingThreadHashes.clear()
+            session.pendingKnownMessageIds.clear()
+          } else {
+            session.pendingThreadHashes.clear()
+            session.pendingKnownMessageIds.clear()
+          }
+          if (session.mailSyncToken === mailSyncToken) {
+            baseIndex = Math.min(requestedIndex, combinedThreads.length)
+            targetThreads = combinedThreads.slice(baseIndex)
+            skipHashes = session.incremental ? session.deliveredThreadHashes : undefined
+          } else {
+            // Mailbox changed while paginated sync was in progress: skip already-delivered
+            // unchanged threads and deliver new/changed/remaining ones without losing anything.
+            session.mailSyncToken = mailSyncToken
+            baseIndex = 0
+            targetThreads = combinedThreads
+            skipHashes = session.deliveredThreadHashes
+          }
+        } else {
+          const seedHashes = hasMatchingDeviceState ? new Map(deviceState!.threadHashes) : new Map<string, string>()
+          const seedKnown = new Set<string>(knownIds)
+          if (hasMatchingDeviceState) {
+            for (const id of deviceState!.knownMessageIds) seedKnown.add(id)
+          }
+          session = {
+            id: randomBytes(12).toString('base64url'),
+            deviceKey,
+            accountId,
+            includeFolders,
+            limit,
+            mailSyncToken,
+            deliveredThreadHashes: seedHashes,
+            knownMessageIds: seedKnown,
+            pendingEnd: 0,
+            pendingThreadHashes: new Map<string, string>(),
+            pendingKnownMessageIds: new Set<string>(),
+            foldersSent: false,
+            incremental: hasMatchingDeviceState,
+            updatedAt: now
+          }
+          targetThreads = combinedThreads
+          skipHashes = hasMatchingDeviceState ? deviceState!.threadHashes : undefined
+        }
+
+        const effectiveKnownIds = new Set<string>(session.knownMessageIds)
+        for (const id of knownIds) effectiveKnownIds.add(id)
+
+        const pageThreadHashes = new Map<string, string>()
+        const pageKnownIds = new Set<string>()
+        const mail = await this.hydrateThreads(targetThreads, effectiveKnownIds, knownHashes, {
+          maxReplyBytes: pageBytes,
+          stopOnBudget: true,
+          skipThreadHashes: skipHashes,
+          collectThreadHashes: pageThreadHashes,
+          collectKnownMessageIds: pageKnownIds
+        })
+
+        const nextIndex = baseIndex + mail.processedCount
+        const hasMore = !mail.complete || mail.processedCount < targetThreads.length
+        if (hasMore) {
+          session.pendingEnd = nextIndex
+          session.pendingThreadHashes = pageThreadHashes
+          session.pendingKnownMessageIds = pageKnownIds
+          // If a single mega-thread stayed on baseIndex (processedCount === 0), merge its delivered
+          // message IDs so the next page advances through its remaining messages.
+          if (mail.processedCount === 0) {
+            for (const mid of pageKnownIds) session.knownMessageIds.add(mid)
+          }
+          const sendFoldersNow = !session.foldersSent
+          session.foldersSent = true
+          this.storeSyncPageSession(session, now)
+          return {
+            status: 200,
+            body: {
+              ok: true,
+              syncedAt: now,
+              unchanged: false,
+              hasMore: true,
+              nextCursor: `${session.id}:${nextIndex}`,
+              threads: mail.threads,
+              ...(sendFoldersNow ? { folders: folderList } : {}),
+              calendarEvents: [],
+              calendarSynced: false,
+              ...(session.incremental ? { incremental: true } : {}),
+              incrementalCapable: true
+            }
+          }
+        }
+
+        // Final page of paginated sync: clean up session, commit per-device hashes, emit token + inboxThreadIds
+        this.syncPageSessions.delete(session.id)
+        for (const [tid, hash] of pageThreadHashes) session.deliveredThreadHashes.set(tid, hash)
+        for (const mid of pageKnownIds) session.knownMessageIds.add(mid)
+        const currentIds = new Set(combinedThreads.map((t) => t.id))
+        const committedHashes = new Map<string, string>()
+        for (const [tid, hash] of session.deliveredThreadHashes) {
+          if (currentIds.has(tid)) committedHashes.set(tid, hash)
+        }
+        this.storeDeviceSyncState(deviceKey, {
+          token: mailSyncToken,
+          includeFolders,
+          limit,
+          threadHashes: committedHashes,
+          knownMessageIds: session.knownMessageIds,
+          updatedAt: now
+        })
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            syncedAt: now,
+            unchanged: false,
+            hasMore: false,
+            mailSyncToken,
+            inboxThreadIds,
+            inboxTruncated,
+            threads: mail.threads,
+            folders: folderList,
+            calendarEvents: events,
+            ...(calendarFingerprint ? { calendarFingerprint } : {}),
+            calendarSynced: includeCalendar,
+            ...(calendarCut ? { calendarCut } : {}),
+            ...(session.incremental ? { incremental: true } : {}),
+            incrementalCapable: true
+          }
+        }
+      }
+
+      // Single-reply path (legacy clients without `pageBytes`, or single-shot incremental sync)
+      const effectiveKnownIds = new Set<string>(knownIds)
+      if (hasMatchingDeviceState) {
+        for (const id of deviceState!.knownMessageIds) effectiveKnownIds.add(id)
+      }
+      const nextThreadHashes = new Map<string, string>()
+      const nextKnownMessageIds = new Set<string>(effectiveKnownIds)
+      const mail = await this.hydrateThreads(combinedThreads, effectiveKnownIds, knownHashes, {
+        skipThreadHashes: hasMatchingDeviceState ? deviceState!.threadHashes : undefined,
+        collectThreadHashes: nextThreadHashes,
+        collectKnownMessageIds: nextKnownMessageIds
+      })
+      const settled = this.syncIsSettled(deviceKey, mailSyncToken, mail)
+      if (settled && mail.complete) {
+        this.storeDeviceSyncState(deviceKey, {
+          token: mailSyncToken,
+          includeFolders,
+          limit,
+          threadHashes: nextThreadHashes,
+          knownMessageIds: nextKnownMessageIds,
+          updatedAt: now
+        })
+      }
 
       return {
         status: 200,
@@ -2181,11 +2828,13 @@ export class CompanionBridge {
           inboxThreadIds,
           inboxTruncated,
           threads: mail.threads,
-          ...(mailUnchanged ? {} : { folders: folderList }),
+          folders: folderList,
           calendarEvents: events,
           ...(calendarFingerprint ? { calendarFingerprint } : {}),
           calendarSynced: includeCalendar,
-          ...(calendarCut ? { calendarCut } : {})
+          ...(calendarCut ? { calendarCut } : {}),
+          ...(hasMatchingDeviceState ? { incremental: true } : {}),
+          incrementalCapable: true
         }
       }
     }
@@ -2937,8 +3586,13 @@ export class CompanionBridge {
       const filePath = uploadId ? this.uploadPath(uploadId) : null
       if (!uploadId || !filePath) return { status: 400, body: { ok: false, error: 'Invalid upload' } }
       if (body.discard === true) {
-        await rm(filePath, { force: true })
-        return { status: 200, body: { ok: true, discarded: true } }
+        const run = this.uploadQueue.then(async (): Promise<CompanionReply> => {
+          await rm(filePath, { force: true })
+          this.recordUploadRemoved(filePath)
+          return { status: 200, body: { ok: true, discarded: true } }
+        })
+        this.uploadQueue = run.catch(() => undefined)
+        return run
       }
       const offset = Number.isSafeInteger(body.offset) && (body.offset as number) >= 0 ? (body.offset as number) : -1
       const data = typeof body.data === 'string' && /^[A-Za-z0-9+/]*={0,2}$/.test(body.data) ? body.data : null
@@ -3004,6 +3658,7 @@ export class CompanionBridge {
       for (const att of item.attachments || []) {
         if (uploadDir && att.localPath && att.id.startsWith('upload-') && att.localPath.startsWith(uploadDir)) {
           await rm(att.localPath, { force: true }).catch(() => {})
+          this.recordUploadRemoved(att.localPath)
         }
       }
       this.bumpMailRevision(item.accountId)
@@ -3545,7 +4200,10 @@ export class CompanionBridge {
     // A file sent now is finished with; one that waits for a scheduled time stays until then
     if (result.ok && !result.scheduledId) {
       for (const att of uploads.attachments) {
-        if (att.localPath) await rm(att.localPath, { force: true }).catch(() => {})
+        if (att.localPath) {
+          await rm(att.localPath, { force: true }).catch(() => {})
+          this.recordUploadRemoved(att.localPath)
+        }
       }
     }
     this.bumpMailRevision(sent.accountId)

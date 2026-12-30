@@ -850,6 +850,9 @@ function addKnownMessages(reqBody: Record<string, unknown>, knownMessageIds?: st
   }
 }
 
+/** Default target wire size per page for resumable paginated Companion `/sync` (~1 MiB). */
+export const COMPANION_SYNC_PAGE_BYTES = 1024 * 1024
+
 export interface CompanionSyncResult {
   desktopProvider?: string
   messages: GmailNormalizedMessage[]
@@ -864,6 +867,16 @@ export interface CompanionSyncResult {
   /** The desktop had more events than fit in its reply, so one that is missing may still exist */
   calendarCut: boolean
   unchanged: boolean
+  /** True while more ~1 MiB pages remain in a paginated `/sync`; false/absent on final page or older desktop */
+  hasMore: boolean
+  /** Opaque desktop cursor to pass on the next paginated `/sync` page */
+  nextCursor: string | null
+  /** True when the desktop returned only changed/new conversations relative to `mailSyncToken` */
+  incremental: boolean
+  /** True when the desktop supports per-device incremental sync and `omitKnownMessages` */
+  incrementalCapable: boolean
+  /** True when the phone omitted `knownMessageIds` but the desktop has no cached state for its token */
+  needKnownMessages: boolean
 }
 
 export async function syncCompanionAccount(opts: {
@@ -874,6 +887,9 @@ export async function syncCompanionAccount(opts: {
   mailSyncToken?: string | null
   calendarFingerprint?: string | null
   knownMessageIds?: string[]
+  omitKnownMessages?: boolean
+  pageBytes?: number
+  cursor?: string | null
   includeCalendar?: boolean
   includeFolders?: boolean
   /** Also asks what kind of account it is on the desktop */
@@ -888,10 +904,21 @@ export async function syncCompanionAccount(opts: {
   }
   if (opts.mailSyncToken) reqBody.mailSyncToken = opts.mailSyncToken
   if (opts.calendarFingerprint) reqBody.calendarFingerprint = opts.calendarFingerprint
-  addKnownMessages(reqBody, opts.knownMessageIds)
+  if (opts.pageBytes && opts.pageBytes > 0) reqBody.pageBytes = Math.floor(opts.pageBytes)
+  if (opts.cursor) reqBody.cursor = opts.cursor
+  if (opts.omitKnownMessages) {
+    reqBody.omitKnownMessages = true
+  } else {
+    addKnownMessages(reqBody, opts.knownMessageIds)
+  }
   const data = (await callBridge(opts.baseUrl, creds.key, creds.deviceId, '/sync', reqBody)) as {
     ok: boolean
     unchanged?: boolean
+    hasMore?: boolean
+    nextCursor?: string
+    incremental?: boolean
+    incrementalCapable?: boolean
+    needKnownMessages?: boolean
     mailSyncToken?: string
     inboxThreadIds?: string[]
     inboxTruncated?: boolean
@@ -941,24 +968,32 @@ export async function syncCompanionAccount(opts: {
     source: 'companion' as StoredCalendarEventRow['source']
   }))
 
-  const inboxThreadIds = Array.isArray(data.inboxThreadIds)
-    ? data.inboxThreadIds
-    : data.threads
-      ? data.threads.filter((t) => normalizeCompanionRole(t.folderRole) === 'inbox').map((t) => t.id)
-      : null
+  const hasMore = data.hasMore === true
+  const inboxThreadIds = hasMore
+    ? null
+    : Array.isArray(data.inboxThreadIds)
+      ? data.inboxThreadIds
+      : data.threads
+        ? data.threads.filter((t) => normalizeCompanionRole(t.folderRole) === 'inbox').map((t) => t.id)
+        : null
 
   return {
     desktopProvider: desktopAccounts.find((a) => a.id === opts.desktopAccountId)?.provider,
     messages,
     folders: parseCompanionFolders(opts.mobileAccountId, data.folders),
     calendarEvents,
-    mailSyncToken: typeof data.mailSyncToken === 'string' ? data.mailSyncToken : null,
+    mailSyncToken: !hasMore && typeof data.mailSyncToken === 'string' ? data.mailSyncToken : null,
     inboxThreadIds,
     inboxTruncated: Boolean(data.inboxTruncated),
     calendarFingerprint: typeof data.calendarFingerprint === 'string' ? data.calendarFingerprint : null,
     calendarSynced: Boolean(data.calendarSynced),
     calendarCut: Boolean(data.calendarCut),
-    unchanged: Boolean(data.unchanged)
+    unchanged: Boolean(data.unchanged),
+    hasMore,
+    nextCursor: hasMore && typeof data.nextCursor === 'string' && data.nextCursor.length > 0 ? data.nextCursor : null,
+    incremental: data.incremental === true,
+    incrementalCapable: data.incrementalCapable === true || data.incremental === true,
+    needKnownMessages: data.needKnownMessages === true
   }
 }
 

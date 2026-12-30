@@ -139,6 +139,7 @@ import {
   flushAccountQueue,
   forgetCompanionSyncToken,
   secretKeyForAccount,
+  subscribeSyncProgress,
   syncAllAccounts,
   syncFolderContents,
   syncSingleAccount
@@ -2647,6 +2648,19 @@ export const useMobileStore = create<MobileAppState>((set, get) => {
     }
   }
 }})
+
+try {
+  if (typeof subscribeSyncProgress === 'function') {
+    subscribeSyncProgress(() => {
+      const state = useMobileStore.getState()
+      if (state.initialized && !state.isDemoMode) {
+        state.reloadThreadsFromDb()
+      }
+    })
+  }
+} catch {
+  // Partial test mock without subscribeSyncProgress
+}
 
 /** The day weeks start on, 0 (Sunday) to 6 (Saturday): the setting, or the device's region. */
 export function useFirstDayOfWeek(): number {

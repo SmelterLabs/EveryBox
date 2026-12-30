@@ -58,13 +58,14 @@ import {
 } from '../db/mobileDatabase'
 import {
   applyCompanionMutation,
+  COMPANION_FILE_CHUNK_BYTES,
+  COMPANION_SYNC_PAGE_BYTES,
   fetchCompanionFolderThreads,
   moveCompanionThreads,
-  sendCompanionMessageWithExtras,
-  uploadCompanionAttachmentChunk,
-  COMPANION_FILE_CHUNK_BYTES,
   searchCompanionMail,
-  syncCompanionAccount
+  sendCompanionMessageWithExtras,
+  syncCompanionAccount,
+  uploadCompanionAttachmentChunk
 } from './companionClient'
 import {
   applyGmailMutation,
@@ -878,6 +879,8 @@ async function judgeStoredSenders(
 const syncing = new Map<string, { settled: Promise<unknown>; askedAt: number }>()
 // Per-account incremental sync tokens & periodic reconciliation timestamps
 const companionMailSyncTokens = new Map<string, string>()
+const companionDeviceStateReady = new Set<string>()
+const companionSyncResumeCursors = new Map<string, string>()
 const companionCalendarFingerprints = new Map<string, string>()
 const lastCompanionCalSyncAt = new Map<string, number>()
 const lastGmailReconcileAt = new Map<string, number>()
@@ -885,9 +888,84 @@ const lastImapReconcileAt = new Map<string, number>()
 const COMPANION_CAL_SYNC_MS = 2 * 60_000
 const GMAIL_RECONCILE_INTERVAL_MS = 5 * 60_000
 const IMAP_RECONCILE_INTERVAL_MS = 3 * 60_000
+const COMPANION_SYNC_MAX_PAGES = 64
+const DEFAULT_COMPANION_PAGE_BYTES = 1024 * 1024
 // A request with no time limit can wait for ever on a dead connection. A sync older than this is given up
 // on, so it cannot block the account's later syncs. (Judged by the clock: timers stop in the background.)
 const SYNC_GIVE_UP_MS = 2 * 60_000
+
+const syncProgressListeners = new Set<(accountId: string) => void>()
+
+/** Registers a listener invoked after each intermediate page of a paginated sync is persisted to SQLite. */
+export function subscribeSyncProgress(listener: (accountId: string) => void): () => void {
+  syncProgressListeners.add(listener)
+  return () => {
+    syncProgressListeners.delete(listener)
+  }
+}
+
+function notifySyncProgress(accountId: string): void {
+  for (const listener of syncProgressListeners) {
+    try {
+      listener(accountId)
+    } catch {
+      // Non-fatal UI listener failure
+    }
+  }
+}
+
+function companionCursorKvKey(accountId: string): string {
+  return `companionSyncCursor:${accountId}`
+}
+
+function loadCompanionResumeCursor(accountId: string): string | null {
+  const mem = companionSyncResumeCursors.get(accountId)
+  if (mem) return mem
+  try {
+    if (typeof getKvSetting === 'function') {
+      const stored = getKvSetting(companionCursorKvKey(accountId))
+      if (stored) {
+        companionSyncResumeCursors.set(accountId, stored)
+        return stored
+      }
+    }
+  } catch {
+    // Partial test mock without getKvSetting
+  }
+  return null
+}
+
+function saveCompanionResumeCursor(accountId: string, cursor: string | null): void {
+  if (cursor) {
+    companionSyncResumeCursors.set(accountId, cursor)
+  } else {
+    companionSyncResumeCursors.delete(accountId)
+  }
+  try {
+    if (typeof setKvSetting === 'function') {
+      setKvSetting(companionCursorKvKey(accountId), cursor ?? '')
+    }
+  } catch {
+    // Partial test mock without setKvSetting
+  }
+}
+
+function clearCompanionMailSyncState(accountId: string): void {
+  companionMailSyncTokens.delete(accountId)
+  companionDeviceStateReady.delete(accountId)
+  saveCompanionResumeCursor(accountId, null)
+}
+
+function companionPageBytes(): number {
+  try {
+    if (typeof COMPANION_SYNC_PAGE_BYTES === 'number' && COMPANION_SYNC_PAGE_BYTES > 0) {
+      return COMPANION_SYNC_PAGE_BYTES
+    }
+  } catch {
+    // Partial test mock without COMPANION_SYNC_PAGE_BYTES
+  }
+  return DEFAULT_COMPANION_PAGE_BYTES
+}
 
 function busySync(accountId: string): Promise<unknown> | undefined {
   const current = syncing.get(accountId)
@@ -906,7 +984,7 @@ export function flushAccountQueue(accountId: string): Promise<{ flushed: number;
     const result = await drainOfflineQueue(account)
     if (result.flushed > 0 && account.provider === 'companion') {
       // Desktop state just changed because of our own mutation; invalidate cached mail token
-      companionMailSyncTokens.delete(account.id)
+      clearCompanionMailSyncState(account.id)
     }
     return result
   })
@@ -928,7 +1006,7 @@ export function syncFolderContents(accountId: string, folder: MobileFolder): Pro
     const account = listAccounts().find((a) => a.id === accountId && a.isEnabled)
     if (!account || account.provider !== 'companion') return 0
     const drained = await drainOfflineQueue(account)
-    if (drained.flushed > 0) companionMailSyncTokens.delete(account.id)
+    if (drained.flushed > 0) clearCompanionMailSyncState(account.id)
     const res = await fetchCompanionFolderThreads(account, folder, {
       knownMessageIds: listKnownMessageKeysForAccount(account.id, MAX_KNOWN_MESSAGES)
     })
@@ -989,7 +1067,7 @@ export async function searchDesktopMail(
 
 /** Forgets the desktop's "nothing changed" marker, so the next sync of this account reads everything again. */
 export function forgetCompanionSyncToken(accountId: string): void {
-  companionMailSyncTokens.delete(accountId)
+  clearCompanionMailSyncState(accountId)
 }
 
 /**
@@ -1075,7 +1153,7 @@ async function syncAccountNow(
     // Step A: Strict Drain-Before-Pull
     const drained = await drainOfflineQueue(account)
     if (drained.flushed > 0 && account.provider === 'companion') {
-      companionMailSyncTokens.delete(account.id)
+      clearCompanionMailSyncState(account.id)
     }
 
     if (account.provider === 'gmail') {
@@ -1211,72 +1289,152 @@ async function syncAccountNow(
       const now = Date.now()
       const lastCal = lastCompanionCalSyncAt.get(account.id) ?? 0
       const includeCalendar = forceFull || now - lastCal >= COMPANION_CAL_SYNC_MS
-      const knownMessageIds = listKnownMessageKeysForAccount(account.id, MAX_KNOWN_MESSAGES)
-      const res = await syncCompanionAccount({
-        mobileAccountId: account.id,
-        baseUrl: account.imapHost,
-        desktopAccountId: account.username,
-        mailSyncToken: forceFull ? null : companionMailSyncTokens.get(account.id) ?? null,
-        calendarFingerprint: forceFull ? null : companionCalendarFingerprints.get(account.id) ?? null,
-        knownMessageIds,
-        includeCalendar,
-        includeFolders: true,
-        askProvider: !account.desktopProvider
-      })
-      if (res.desktopProvider) setDesktopProvider(account.id, res.desktopProvider)
-      if (res.mailSyncToken) {
-        companionMailSyncTokens.set(account.id, res.mailSyncToken)
+      if (forceFull) {
+        saveCompanionResumeCursor(account.id, null)
       }
-      if (res.calendarFingerprint) {
-        companionCalendarFingerprints.set(account.id, res.calendarFingerprint)
-      }
-      if (includeCalendar) {
-        lastCompanionCalSyncAt.set(account.id, now)
-      }
-      if (res.unchanged) {
-        updateAccountSyncMeta(account.id, {
-          syncStatus: 'idle',
-          lastSyncAt: Date.now(),
-          lastError: null,
-          syncBackoffUntil: null
+      let cursor = forceFull ? null : loadCompanionResumeCursor(account.id)
+      let activeToken = forceFull || cursor ? null : companionMailSyncTokens.get(account.id) ?? null
+      let omitKnown = Boolean(!forceFull && ((activeToken && companionDeviceStateReady.has(account.id)) || cursor))
+      let knownMessageIds: string[] | undefined = omitKnown
+        ? undefined
+        : listKnownMessageKeysForAccount(account.id, MAX_KNOWN_MESSAGES)
+      const pageBytes = companionPageBytes()
+      let retriedWithKnown = false
+      let askedProvider = Boolean(account.desktopProvider)
+
+      const allThreads: StoredThreadRecord[] = []
+      let totalMessages = 0
+      let foldersChanged = false
+      let reconciledCount = 0
+      let finalCalendarSynced = false
+      let finalCalendarEventCount = 0
+
+      for (let page = 0; page < COMPANION_SYNC_MAX_PAGES; page++) {
+        const res = await syncCompanionAccount({
+          mobileAccountId: account.id,
+          baseUrl: account.imapHost,
+          desktopAccountId: account.username,
+          mailSyncToken: cursor ? null : activeToken,
+          calendarFingerprint: forceFull ? null : companionCalendarFingerprints.get(account.id) ?? null,
+          knownMessageIds: omitKnown ? undefined : knownMessageIds,
+          omitKnownMessages: omitKnown,
+          pageBytes,
+          cursor,
+          includeCalendar,
+          includeFolders: true,
+          askProvider: !askedProvider
         })
-        return { syncedCount: 0 }
-      }
-      const { threads, messages } = buildRecordsFromNormalized(account, res.messages)
-      if (threads.length > 0 || messages.length > 0) {
-        upsertSyncedThreadsAndMessages(threads, messages)
-      }
-      // No list in the reply (unchanged mail, or a desktop from before folders were shared) keeps the stored one
-      const foldersChanged = Array.isArray(res.folders) && replaceFoldersForAccount(account.id, res.folders)
-      let reconciledCount = foldersChanged ? 1 : 0
-      if (res.inboxThreadIds !== null) {
-        const remoteInboxSet = new Set(res.inboxThreadIds.map((tid) => `${account.id}::${tid}`))
-        reconciledCount += reconcileInboxThreads(account.id, remoteInboxSet, {
-          truncated: res.inboxTruncated
-        })
-      }
-      if (res.calendarSynced) {
-        if (res.calendarEvents.length > 0) {
-          upsertCalendarEvents(res.calendarEvents)
+        askedProvider = true
+        if (res.desktopProvider) setDesktopProvider(account.id, res.desktopProvider)
+
+        // Desktop restarted or evicted per-device state while phone omitted knownMessageIds:
+        // fall back once with full knownMessageIds instead of downloading redundant bodies.
+        if (res.needKnownMessages && omitKnown && !retriedWithKnown) {
+          retriedWithKnown = true
+          companionDeviceStateReady.delete(account.id)
+          cursor = null
+          saveCompanionResumeCursor(account.id, null)
+          omitKnown = false
+          knownMessageIds = listKnownMessageKeysForAccount(account.id, MAX_KNOWN_MESSAGES)
+          continue
         }
-        if (!res.calendarCut) {
-          pruneCalendarEvents(
-            account.id,
-            'companion',
-            res.calendarEvents.map((e) => e.id)
-          )
+
+        if (res.unchanged && !res.hasMore && page === 0) {
+          if (res.mailSyncToken) {
+            companionMailSyncTokens.set(account.id, res.mailSyncToken)
+            if (res.incrementalCapable) companionDeviceStateReady.add(account.id)
+          }
+          if (res.calendarFingerprint) {
+            companionCalendarFingerprints.set(account.id, res.calendarFingerprint)
+          }
+          if (includeCalendar) {
+            lastCompanionCalSyncAt.set(account.id, now)
+          }
+          saveCompanionResumeCursor(account.id, null)
+          updateAccountSyncMeta(account.id, {
+            syncStatus: 'idle',
+            lastSyncAt: Date.now(),
+            lastError: null,
+            syncBackoffUntil: null
+          })
+          return { syncedCount: 0 }
         }
+
+        // Persist this page immediately to SQLite BEFORE updating any sync token or resume cursor
+        const { threads, messages } = buildRecordsFromNormalized(account, res.messages)
+        if (threads.length > 0 || messages.length > 0) {
+          upsertSyncedThreadsAndMessages(threads, messages)
+        }
+        allThreads.push(...threads)
+        totalMessages += messages.length
+
+        // No list in the reply (unchanged mail, or a desktop from before folders were shared) keeps the stored one
+        if (Array.isArray(res.folders) && replaceFoldersForAccount(account.id, res.folders)) {
+          foldersChanged = true
+        }
+
+        if (res.hasMore && res.nextCursor) {
+          // Intermediate page: persist resume cursor and notify UI progressively; never prune inbox
+          // or commit mailSyncToken until the final page completes.
+          cursor = res.nextCursor
+          activeToken = null
+          omitKnown = true
+          saveCompanionResumeCursor(account.id, cursor)
+          notifySyncProgress(account.id)
+          continue
+        }
+
+        // Final page (or older desktop without pagination): reconcile inbox and calendar first
+        if (res.inboxThreadIds !== null) {
+          const remoteInboxSet = new Set(res.inboxThreadIds.map((tid) => `${account.id}::${tid}`))
+          reconciledCount += reconcileInboxThreads(account.id, remoteInboxSet, {
+            truncated: res.inboxTruncated
+          })
+        }
+        if (res.calendarSynced) {
+          if (res.calendarEvents.length > 0) {
+            upsertCalendarEvents(res.calendarEvents)
+          }
+          if (!res.calendarCut) {
+            pruneCalendarEvents(
+              account.id,
+              'companion',
+              res.calendarEvents.map((e) => e.id)
+            )
+          }
+        }
+
+        // CRITICAL: commit sync tokens and clear resume cursor strictly AFTER all SQLite writes succeed
+        if (res.mailSyncToken) {
+          companionMailSyncTokens.set(account.id, res.mailSyncToken)
+          if (res.incrementalCapable) {
+            companionDeviceStateReady.add(account.id)
+          }
+        } else {
+          companionDeviceStateReady.delete(account.id)
+        }
+        if (res.calendarFingerprint) {
+          companionCalendarFingerprints.set(account.id, res.calendarFingerprint)
+        }
+        if (includeCalendar) {
+          lastCompanionCalSyncAt.set(account.id, now)
+        }
+        saveCompanionResumeCursor(account.id, null)
+        finalCalendarSynced = res.calendarSynced
+        finalCalendarEventCount = res.calendarEvents.length
+        break
       }
+
       updateAccountSyncMeta(account.id, {
         syncStatus: 'idle',
         lastSyncAt: Date.now(),
         lastError: null,
         syncBackoffUntil: null
       })
-      await notifyNewUnreadThreads(account, previousThreadIds, threads)
+      await notifyNewUnreadThreads(account, previousThreadIds, allThreads)
       // Count calendarSynced as at least 1 change even when calendarEvents is empty (e.g. last event deleted)
-      const calendarChanges = res.calendarSynced ? Math.max(1, res.calendarEvents.length) : 0
-      return { syncedCount: messages.length + reconciledCount + calendarChanges }
+      const calendarChanges = finalCalendarSynced ? Math.max(1, finalCalendarEventCount) : 0
+      return { syncedCount: totalMessages + reconciledCount + (foldersChanged ? 1 : 0) + calendarChanges }
     }
 
     // Default: IMAP via native Angus Mail engine

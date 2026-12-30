@@ -360,11 +360,18 @@ describe('answers that did not come from the paired desktop', () => {
 
   it('sends a message once when its answer is lost, and names it the same on a later try', async () => {
     await pairPhone([bridgeUrl])
-    // Hands the request to the desktop and drops the answer
+    // Passes the initial /accounts reachability probe so this URL is selected, then hands the
+    // /send request to the desktop and drops its answer (simulating a connection drop mid-send)
+    let connCount = 0
     const lossy = createTcpServer((client) => {
+      const shouldDrop = ++connCount > 1
       const upstream = connect(Number(new URL(bridgeUrl).port), '127.0.0.1')
       client.pipe(upstream)
-      upstream.on('data', () => client.destroy())
+      if (shouldDrop) {
+        upstream.on('data', () => client.destroy())
+      } else {
+        upstream.pipe(client)
+      }
       client.on('error', () => upstream.destroy())
       upstream.on('error', () => client.destroy())
     })
