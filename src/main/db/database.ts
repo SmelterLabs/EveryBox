@@ -95,6 +95,32 @@ function contactName(raw: string | undefined, email: string, kind: 'sent' | 'rec
 // More characters than any stored body has
 const WHOLE_BODY = 2 ** 31
 
+// Maximum attachment rows before attachmentType search falls back from direct index lookup to date-ordered thread scan
+const ATTACHMENT_EXT_SELECTIVE_LIMIT = 500
+
+/** Lowercase file extension after the final dot, or '' when there is none (matches LOWER(filename) LIKE '%.ext'). */
+export function extractFileExt(filename: string): string {
+  const dot = filename.lastIndexOf('.')
+  if (dot < 0 || dot === filename.length - 1) return ''
+  return filename.slice(dot + 1).toLowerCase()
+}
+
+/**
+ * Builds an exact (non-prefix) FTS5 MATCH expression targeting the `recipients` column for a list of
+ * person patterns. Returns null if any pattern has no FTS5-indexable characters so callers fall back
+ * cleanly to the exact LIKE check.
+ */
+function buildRecipientFtsQuery(patterns: string[]): string | null {
+  if (patterns.length === 0) return null
+  const terms: string[] = []
+  for (const raw of patterns) {
+    const cleaned = raw.replace(/["*]+/g, ' ').replace(/\s+/g, ' ').trim()
+    if (!cleaned || !/[\p{L}\p{N}]/u.test(cleaned)) return null
+    terms.push(`"${cleaned}"`)
+  }
+  return terms.length === 1 ? `recipients : ${terms[0]}` : `recipients : (${terms.join(' OR ')})`
+}
+
 export const DEFAULT_SETTINGS: AppSettings = {
   theme: 'dark',
   uiTheme: 'everybox',
@@ -664,7 +690,8 @@ export class GlassmailDB {
         content_id TEXT,
         is_inline INTEGER DEFAULT 0,
         local_path TEXT,
-        remote_attachment_id TEXT
+        remote_attachment_id TEXT,
+        file_ext TEXT
       );
 
       CREATE TABLE IF NOT EXISTS calendar_events (
@@ -693,6 +720,8 @@ export class GlassmailDB {
       );
 
       CREATE INDEX IF NOT EXISTS idx_cal_events_range ON calendar_events(start_at, end_at);
+      CREATE INDEX IF NOT EXISTS idx_cal_events_account_remote ON calendar_events(account_id, remote_id COLLATE NOCASE, start_at);
+      CREATE INDEX IF NOT EXISTS idx_cal_events_account_start ON calendar_events(account_id, start_at);
 
       CREATE TABLE IF NOT EXISTS scheduled_emails (
         id TEXT PRIMARY KEY,
@@ -1177,6 +1206,31 @@ export class GlassmailDB {
     } catch {
       // Indexes already exist
     }
+    let addedFileExtCol = false
+    try {
+      this.db.exec(`ALTER TABLE attachments ADD COLUMN file_ext TEXT`)
+      addedFileExtCol = true
+    } catch {
+      // Column already exists
+    }
+    const attExtFlag = this.db
+      .prepare("SELECT value FROM kv_settings WHERE key = 'migration:attachments_file_ext_v1'")
+      .get() as { value: string } | undefined
+    if (addedFileExtCol || !attExtFlag) {
+      this.db.function('eb_file_ext', { deterministic: true }, (name) => extractFileExt(String(name ?? '')))
+      this.runInTransaction(() => {
+        this.db.exec('UPDATE attachments SET file_ext = eb_file_ext(filename) WHERE file_ext IS NULL')
+        this.db
+          .prepare("INSERT OR REPLACE INTO kv_settings (key, value) VALUES ('migration:attachments_file_ext_v1', '1')")
+          .run()
+      })
+    }
+    try {
+      this.db.exec(`CREATE INDEX IF NOT EXISTS idx_attachments_ext_date_thread ON attachments(file_ext, message_id)`)
+    } catch {
+      // Index already exists
+    }
+    this.hasAttachmentFileExtCol = true
     try {
       // The app builds these off the main thread before it opens the database; this covers every other way in
       createSyncIndexes(this.db)
@@ -2942,8 +2996,8 @@ export class GlassmailDB {
     for (const att of msg.attachments || []) {
       this.db
         .prepare(`
-          INSERT INTO attachments (id, message_id, filename, mime_type, size, content_id, is_inline, local_path, remote_attachment_id)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+          INSERT INTO attachments (id, message_id, filename, mime_type, size, content_id, is_inline, local_path, remote_attachment_id, file_ext)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT(id) DO NOTHING
         `)
         .run(
@@ -2955,7 +3009,8 @@ export class GlassmailDB {
           att.contentId ?? null,
           att.isInline ? 1 : 0,
           att.localPath ?? null,
-          att.remoteAttachmentId ?? null
+          att.remoteAttachmentId ?? null,
+          extractFileExt(att.filename)
         )
     }
 
@@ -3192,6 +3247,48 @@ export class GlassmailDB {
     return stale.length
   }
 
+  private hasAttachmentFileExtCol?: boolean
+
+  private hasAttachmentFileExtColumn(): boolean {
+    if (this.hasAttachmentFileExtCol !== undefined) return this.hasAttachmentFileExtCol
+    try {
+      const cols = this.db.prepare('PRAGMA table_info(attachments)').all() as { name: string }[]
+      this.hasAttachmentFileExtCol = cols.some((c) => c.name === 'file_ext')
+    } catch {
+      this.hasAttachmentFileExtCol = false
+    }
+    return this.hasAttachmentFileExtCol
+  }
+
+  /**
+   * Resolves an optional account-ID filter for queries against `threads`:
+   * - Single account: keeps indexed `t.account_id = ?` for fast solo views.
+   * - Multi-account covering every stored account: omits the clause completely.
+   * - Multi-account subset: emits unary `+t.account_id IN (...)` so SQLite avoids choosing
+   *   `idx_threads_account_folder_date(account_id, ...)` followed by a full TEMP B-TREE sort.
+   */
+  private appendThreadAccountFilter(
+    where: string[],
+    params: (string | number)[],
+    accountIds?: string[]
+  ): string[] | null {
+    if (!accountIds || accountIds.length === 0) return null
+    const uniqueIds = Array.from(new Set(accountIds))
+    if (uniqueIds.length === 1) {
+      where.push('t.account_id = ?')
+      params.push(uniqueIds[0])
+      return uniqueIds
+    }
+    const allAccountRows = this.db.prepare('SELECT id FROM accounts').all() as { id: string }[]
+    const selected = new Set(uniqueIds)
+    if (allAccountRows.length > 0 && allAccountRows.every((a) => selected.has(a.id))) {
+      return null
+    }
+    where.push(`+t.account_id IN (${uniqueIds.map(() => '?').join(',')})`)
+    params.push(...uniqueIds)
+    return uniqueIds
+  }
+
   listThreads(opts: {
     accountIds?: string[]
     mailbox: MailboxId
@@ -3203,10 +3300,7 @@ export class GlassmailDB {
     const where: string[] = []
     const params: (string | number)[] = []
 
-    if (opts.accountIds && opts.accountIds.length > 0) {
-      where.push(`t.account_id IN (${opts.accountIds.map(() => '?').join(',')})`)
-      params.push(...opts.accountIds)
-    }
+    this.appendThreadAccountFilter(where, params, opts.accountIds)
 
     if (opts.folderName) {
       const lowerFolder = opts.folderName.toLowerCase()
@@ -3736,15 +3830,21 @@ export class GlassmailDB {
 
   // Per account: how many sent messages are stored on this device and how far back they go
   getStoredSentRange(accountIds?: string[]): { email: string; sentCount: number; oldestSentAt: number }[] {
-    const filter = accountIds && accountIds.length > 0 ? ` AND m.account_id IN (${accountIds.map(() => '?').join(',')})` : ''
+    const hasFilter = Boolean(accountIds && accountIds.length > 0)
+    const filter = hasFilter ? ` AND account_id IN (${accountIds!.map(() => '?').join(',')})` : ''
     const rows = this.db
       .prepare(
-        `SELECT a.email AS email, COUNT(*) AS n, MIN(m.date) AS oldest
-         FROM messages m JOIN accounts a ON a.id = m.account_id
-         WHERE m.is_sent = 1 AND m.is_draft = 0${filter}
+        `SELECT a.email AS email, SUM(s.n) AS n, MIN(s.oldest) AS oldest
+         FROM (
+           SELECT account_id, COUNT(*) AS n, MIN(date) AS oldest
+           FROM messages
+           WHERE is_sent = 1 AND is_draft = 0${filter}
+           GROUP BY account_id
+         ) s
+         JOIN accounts a ON a.id = s.account_id
          GROUP BY a.email`
       )
-      .all(...(accountIds && accountIds.length > 0 ? accountIds : [])) as { email: string; n: number; oldest: number }[]
+      .all(...(hasFilter ? accountIds! : [])) as { email: string; n: number; oldest: number }[]
     return rows.map((r) => ({ email: String(r.email), sentCount: Number(r.n), oldestSentAt: Number(r.oldest) }))
   }
 
@@ -3797,10 +3897,7 @@ export class GlassmailDB {
       ? () => (seenPeople ??= this.peopleOnMessages(visibleMessage, accountIds || []).filter((p) => !isSenderHidden?.(p.email)))
       : undefined
 
-    if (accountIds && accountIds.length > 0) {
-      where.push(`t.account_id IN (${accountIds.map(() => '?').join(',')})`)
-      params.push(...accountIds)
-    }
+    const effectiveAccountIds = this.appendThreadAccountFilter(where, params, accountIds)
     // A person is matched by what was typed and by the addresses of contacts with that name (see personPatterns)
     const anyLike = (columns: string[], patterns: string[]): string =>
       `(${patterns.flatMap(() => columns.map((c) => `LOWER(${c}) LIKE ?`)).join(' OR ')})`
@@ -3821,6 +3918,21 @@ export class GlassmailDB {
     if (parsed.to) {
       const pats = this.personPatterns(parsed.to, people)
       const cols = ['m.to_json', 'm.cc_json']
+      const ftsRecipQuery = buildRecipientFtsQuery(pats)
+      if (ftsRecipQuery) {
+        if (effectiveAccountIds && effectiveAccountIds.length === 1) {
+          where.push('t.id IN (SELECT thread_id FROM messages_fts WHERE messages_fts MATCH ? AND account_id = ?)')
+          params.push(ftsRecipQuery, effectiveAccountIds[0])
+        } else if (effectiveAccountIds && effectiveAccountIds.length > 1) {
+          where.push(
+            `t.id IN (SELECT thread_id FROM messages_fts WHERE messages_fts MATCH ? AND account_id IN (${effectiveAccountIds.map(() => '?').join(',')}))`
+          )
+          params.push(ftsRecipQuery, ...effectiveAccountIds)
+        } else {
+          where.push('t.id IN (SELECT thread_id FROM messages_fts WHERE messages_fts MATCH ?)')
+          params.push(ftsRecipQuery)
+        }
+      }
       where.push(
         `EXISTS (SELECT 1 FROM messages m WHERE m.thread_id = t.id AND ${anyLike(cols, pats)}${parsed.sentByMe ? ' AND m.is_sent = 1' : ''} AND ${visibleMessage})`
       )
@@ -3833,8 +3945,38 @@ export class GlassmailDB {
       where.push(hiddenFolders ? visibleOne('m.has_attachments = 1') : 't.has_attachments = 1')
     }
     if (parsed.attachmentType) {
-      where.push(`EXISTS (SELECT 1 FROM messages m JOIN attachments att ON att.message_id = m.id WHERE m.thread_id = t.id AND LOWER(att.filename) LIKE ? AND ${visibleMessage})`)
-      params.push(`%.${parsed.attachmentType.toLowerCase()}`)
+      const ext = parsed.attachmentType.toLowerCase()
+      const canUseExtIndex =
+        Boolean(ext) &&
+        !ext.includes('.') &&
+        !ext.includes('%') &&
+        !ext.includes('_') &&
+        this.hasAttachmentFileExtColumn()
+      if (canUseExtIndex) {
+        const probe = this.db
+          .prepare(
+            `SELECT COUNT(*) AS n FROM (SELECT 1 FROM attachments WHERE file_ext = ? LIMIT ${ATTACHMENT_EXT_SELECTIVE_LIMIT + 1})`
+          )
+          .get(ext) as { n: number }
+        if (Number(probe?.n ?? 0) <= ATTACHMENT_EXT_SELECTIVE_LIMIT) {
+          where.push(
+            `t.id IN (SELECT m.thread_id FROM attachments att JOIN messages m ON m.id = att.message_id WHERE att.file_ext = ? AND ${visibleMessage})`
+          )
+          params.push(ext)
+        } else {
+          // Common extension (e.g. pdf): walk threads in date order and verify via message_id index;
+          // unary `+` keeps SQLite from pivoting into idx_attachments_ext_date_thread inside EXISTS.
+          where.push(
+            `EXISTS (SELECT 1 FROM messages m JOIN attachments att ON att.message_id = m.id WHERE m.thread_id = t.id AND +att.file_ext = ? AND ${visibleMessage})`
+          )
+          params.push(ext)
+        }
+      } else {
+        where.push(
+          `EXISTS (SELECT 1 FROM messages m JOIN attachments att ON att.message_id = m.id WHERE m.thread_id = t.id AND LOWER(att.filename) LIKE ? AND ${visibleMessage})`
+        )
+        params.push(`%.${ext}`)
+      }
     }
     if (parsed.afterDate) {
       where.push(hiddenFolders ? visibleOne('m.date >= ?') : 't.last_message_at >= ?')
@@ -4579,13 +4721,23 @@ export class GlassmailDB {
     leaveOut?: (t: { accountId: string; folderRole: string; folderName?: string; labels: string[] }) => boolean
   ): SubscriptionGroup[] {
     const where = [
-      '(m.unsubscribe_url IS NOT NULL OR m.unsubscribe_mailto IS NOT NULL)',
+      'COALESCE(m.unsubscribe_url, m.unsubscribe_mailto) IS NOT NULL',
       "m.is_sent = 0 AND m.folder_role NOT IN ('trash', 'junk') AND t.folder_role NOT IN ('trash', 'junk')"
     ]
     const params: string[] = []
     if (accountIds && accountIds.length > 0) {
-      where.push(`t.account_id IN (${accountIds.map(() => '?').join(',')})`)
-      params.push(...accountIds)
+      const uniqueIds = Array.from(new Set(accountIds))
+      if (uniqueIds.length === 1) {
+        where.push('m.account_id = ?')
+        params.push(uniqueIds[0])
+      } else {
+        const allAccountRows = this.db.prepare('SELECT id FROM accounts').all() as { id: string }[]
+        const selected = new Set(uniqueIds)
+        if (!(allAccountRows.length > 0 && allAccountRows.every((a) => selected.has(a.id)))) {
+          where.push(`m.account_id IN (${uniqueIds.map(() => '?').join(',')})`)
+          params.push(...uniqueIds)
+        }
+      }
     }
     const rows = this.db
       .prepare(`
@@ -4856,22 +5008,51 @@ export class GlassmailDB {
     const cleanUid = (uid || '').trim()
     if (cleanUid) {
       const baseUid = cleanUid.replace(/@google\.com$/i, '')
-      // % and _ in the id are plain characters, not LIKE wildcards. Only Google names the dates of a series
-      // this way, and its ids have at least five characters.
+      // Only Google names the dates of a series with `<baseUid>_<timestamp>`, and its ids have at least five characters.
       const isGoogleId = baseUid !== cleanUid && baseUid.length >= 5
-      const likeBase = isGoogleId ? `${baseUid.replace(/[\\%_]/g, (ch) => `\\${ch}`)}\\_%` : cleanUid.replace(/[\\%_]/g, (ch) => `\\${ch}`)
-      const rows = this.db
-        .prepare(`
-          SELECT e.*, a.color AS account_color, a.icon AS account_icon, a.email AS account_email
-          FROM calendar_events e
-          JOIN accounts a ON a.id = e.account_id
-          WHERE e.account_id = ? AND (e.remote_id = ? OR e.remote_id = ? OR e.remote_id LIKE ? ESCAPE '\\')
-            -- Nothing moves the person's own copy of an emailed meeting, so an invite with a new time is not on the calendar yet
-            AND (e.source <> 'local' OR e.calendar_id <> 'primary' OR ABS(e.start_at - COALESCE(?, e.start_at)) <= 300000)
-          ORDER BY ABS(e.start_at - ?) ASC
-          LIMIT 1
-        `)
-        .all(accountId, cleanUid, isGoogleId ? baseUid : cleanUid, likeBase, startAt ?? null, startAt ?? 0) as Record<string, unknown>[]
+      const rows = isGoogleId
+        ? (this.db
+            .prepare(`
+              SELECT e.*, a.color AS account_color, a.icon AS account_icon, a.email AS account_email
+              FROM (
+                SELECT * FROM calendar_events
+                WHERE account_id = ? AND remote_id COLLATE NOCASE = ?
+                UNION ALL
+                SELECT * FROM calendar_events
+                WHERE account_id = ? AND remote_id COLLATE NOCASE = ?
+                UNION ALL
+                SELECT * FROM calendar_events
+                WHERE account_id = ? AND remote_id COLLATE NOCASE >= ? AND remote_id COLLATE NOCASE < ?
+              ) e
+              JOIN accounts a ON a.id = e.account_id
+              -- Nothing moves the person's own copy of an emailed meeting, so an invite with a new time is not on the calendar yet
+              WHERE (e.source <> 'local' OR e.calendar_id <> 'primary' OR ABS(e.start_at - COALESCE(?, e.start_at)) <= 300000)
+              ORDER BY ABS(e.start_at - ?) ASC
+              LIMIT 1
+            `)
+            .all(
+              accountId,
+              cleanUid,
+              accountId,
+              baseUid,
+              accountId,
+              `${baseUid}_`,
+              `${baseUid}\``,
+              startAt ?? null,
+              startAt ?? 0
+            ) as Record<string, unknown>[])
+        : (this.db
+            .prepare(`
+              SELECT e.*, a.color AS account_color, a.icon AS account_icon, a.email AS account_email
+              FROM calendar_events e
+              JOIN accounts a ON a.id = e.account_id
+              WHERE e.account_id = ? AND e.remote_id COLLATE NOCASE = ?
+                -- Nothing moves the person's own copy of an emailed meeting, so an invite with a new time is not on the calendar yet
+                AND (e.source <> 'local' OR e.calendar_id <> 'primary' OR ABS(e.start_at - COALESCE(?, e.start_at)) <= 300000)
+              ORDER BY ABS(e.start_at - ?) ASC
+              LIMIT 1
+            `)
+            .all(accountId, cleanUid, startAt ?? null, startAt ?? 0) as Record<string, unknown>[])
       if (rows.length > 0) return this.mapCalendarEventRow(rows[0])
     }
 

@@ -1300,10 +1300,13 @@ export const useAppStore = create<AppState>((set, get) => ({
       set({ subscriptionsLoading: true })
       try {
         const subs = await window.glassmail.listSubscriptions(filterIds)
-        set({ subscriptions: subs })
+        if (listReqId === searchRequestSeq) {
+          set({ subscriptions: subs, parsedSearch: null })
+        }
       } finally {
         set({ subscriptionsLoading: false })
       }
+      return
     }
     if (activeMailbox === 'scheduled') {
       const sched = await window.glassmail.listScheduledEmails(filterIds)

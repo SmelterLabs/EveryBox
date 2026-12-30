@@ -723,4 +723,28 @@ describe('useAppStore undo, snooze, search debounce, and sending defaults', () =
     expect(useAppStore.getState().selectedThreadId).toBe('t1')
     window.localStorage.removeItem('everybox:gmail:splitPane')
   })
+
+  it('returns after loading subscriptions without falling through to a wasted listThreads IPC', async () => {
+    const subs = [
+      {
+        senderEmail: 'digest@news.example',
+        senderName: 'Digest',
+        accountId: 'acc-1',
+        count: 3,
+        latestAt: 1_700_000_000_000,
+        unsubscribeUrl: 'https://news.example/unsub',
+        threadIds: ['t1', 't2', 't3']
+      }
+    ]
+    const api = installGlassmailMock({
+      listSubscriptions: vi.fn(async () => subs)
+    })
+    useAppStore.setState({ activeMailbox: 'subscriptions', activeAccountIds: ['acc-1'] })
+
+    await useAppStore.getState().refreshThreads()
+    expect(api.listSubscriptions).toHaveBeenCalledWith(['acc-1'])
+    expect(api.listThreads).not.toHaveBeenCalled()
+    expect(useAppStore.getState().subscriptions).toEqual(subs)
+    expect(useAppStore.getState().subscriptionsLoading).toBe(false)
+  })
 })
