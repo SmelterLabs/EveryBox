@@ -166,7 +166,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
   // The thread a draft is being written for. Kept as an id so a draft finishing for one thread
   // cannot switch off the "Drafting reply…" card of the thread opened after it.
   const [draftingThreadId, setDraftingThreadId] = useState<string | null>(null)
-  const [draftStreamingText, setDraftStreamingText] = useState('')
+  const [draftStreamRequestId, setDraftStreamRequestId] = useState<string | null>(null)
   const [draftError, setDraftError] = useState<{ message: string; retryable?: boolean } | null>(null)
   const [draftUnconfigured, setDraftUnconfigured] = useState(false)
   const [localPreDraft, setLocalPreDraft] = useState<ThreadPreDraft | null>(null)
@@ -344,7 +344,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
     setReclassifying(false)
     setAddingImplicitEvent(false)
     setLocalPreDraft(null)
-    setDraftStreamingText('')
+    setDraftStreamRequestId(null)
     setDraftError(null)
     setDraftUnconfigured(false)
     activeDraftRequestIdRef.current = null
@@ -356,25 +356,10 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
     setIsScrolled(false)
   }, [selectedThread?.id])
 
-  useEffect(() => {
-    const unsubscribe = window.glassmail?.onAIStream?.((ev) => {
-      if (ev.kind !== 'draft' || ev.requestId !== activeDraftRequestIdRef.current) return
-      if (ev.done) {
-        return
-      }
-      setDraftStreamingText(ev.accumulated)
-    })
-    return () => {
-      if (typeof unsubscribe === 'function') {
-        unsubscribe()
-      }
-    }
-  }, [])
-
   const generateAIDraft = async (voiceProfileId?: string) => {
     if (!selectedThread) return
     setDraftError(null)
-    setDraftStreamingText('')
+    setDraftStreamRequestId(null)
     if (isRendererAIUnconfigured(settings?.ai)) {
       setDraftUnconfigured(true)
       return
@@ -383,6 +368,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
     const threadId = selectedThread.id
     const requestId = `draft-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
     activeDraftRequestIdRef.current = requestId
+    setDraftStreamRequestId(requestId)
     setDraftingThreadId(threadId)
     try {
       const res = await window.glassmail.generatePreDraft({
@@ -413,7 +399,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
       if (activeDraftRequestIdRef.current === requestId) {
         activeDraftRequestIdRef.current = null
       }
-      setDraftStreamingText('')
+      setDraftStreamRequestId((cur) => (cur === requestId ? null : cur))
       setDraftingThreadId((cur) => (cur === threadId ? null : cur))
     }
   }
@@ -1164,7 +1150,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
               settings={settings}
               preDraft={activePreDraft}
               loading={loadingDraft}
-              streamingText={draftStreamingText}
+              streamRequestId={loadingDraft ? draftStreamRequestId : null}
               error={draftError}
               body={editablePreDraftBody}
               onBodyChange={setEditablePreDraftBody}

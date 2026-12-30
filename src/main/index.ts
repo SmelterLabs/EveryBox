@@ -69,6 +69,7 @@ import { parseGoogleOAuthClientJson } from './oauth/googleJson'
 import { DECISION_SECRET_KEYS, readDecisionApiKeys, testDecisionProvider } from './ai/decisions'
 import { TriageWorker } from './ai/triage-worker'
 import { askInboxAssistant } from './ai/assistant'
+import { createAIStreamCoalescer } from './ai/stream-coalescer'
 import { summarizeThread } from './ai/summarizer'
 import { draftVoiceMatchedReply, learnVoiceProfile, previewVoiceSample } from './ai/writer'
 import {
@@ -102,7 +103,6 @@ import { WindowRefreshTracker } from './window-refresh'
 import { closeThreadWindowAfterDelete } from './popout-delete'
 import { StallDiagnosticsLogger, trackOperation } from './diagnostics/stall-logger'
 import type {
-  AIStreamEvent,
   Account,
   AppSettings,
   AppUpdateApplyOptions,
@@ -2442,13 +2442,20 @@ function registerIpc(): void {
             }))
         : undefined
       const streamReqId = typeof requestId === 'string' && requestId.trim() ? requestId.trim().slice(0, 80) : null
-      const emitStream = (payload: AIStreamEvent) => {
-        if (!event.sender.isDestroyed()) {
-          event.sender.send('ai:stream', payload)
-        }
-      }
+      const coalescer = streamReqId
+        ? createAIStreamCoalescer({
+            requestId: streamReqId,
+            kind: 'assistant',
+            emit: (payload) => {
+              if (!event.sender.isDestroyed()) {
+                event.sender.send('ai:stream', payload)
+              }
+            }
+          })
+        : null
+      let streamSettled = false
       try {
-        return await askInboxAssistant(
+        const res = await askInboxAssistant(
           question,
           accountIds,
           db,
@@ -2457,14 +2464,20 @@ function registerIpc(): void {
             ? { subject: about.subject.slice(0, 500), text: about.text.slice(0, 2000) }
             : undefined,
           cleanHistory,
-          streamReqId
-            ? (delta, accumulated) =>
-                emitStream({ requestId: streamReqId, kind: 'assistant', delta, accumulated })
-            : undefined
+          coalescer ? (delta) => coalescer.push(delta) : undefined
         )
+        if (!res.ok && res.error) {
+          streamSettled = true
+          coalescer?.error(res.error)
+        }
+        return res
+      } catch (err) {
+        streamSettled = true
+        coalescer?.error(err instanceof Error ? err.message : 'Assistant request failed.')
+        throw err
       } finally {
-        if (streamReqId) {
-          emitStream({ requestId: streamReqId, kind: 'assistant', delta: '', accumulated: '', done: true })
+        if (!streamSettled) {
+          coalescer?.done()
         }
       }
     }
@@ -2563,24 +2576,31 @@ function registerIpc(): void {
       const detail = db.getThreadDetail(opts.threadId)
       const streamReqId =
         typeof opts.requestId === 'string' && opts.requestId.trim() ? opts.requestId.trim().slice(0, 80) : null
-      const emitStream = (payload: AIStreamEvent) => {
-        if (!event.sender.isDestroyed()) {
-          event.sender.send('ai:stream', payload)
-        }
-      }
+      const coalescer = streamReqId
+        ? createAIStreamCoalescer({
+            requestId: streamReqId,
+            kind: 'draft',
+            emit: (payload) => {
+              if (!event.sender.isDestroyed()) {
+                event.sender.send('ai:stream', payload)
+              }
+            }
+          })
+        : null
+      let streamSettled = false
       try {
         const res = await draftVoiceMatchedReply({
           accountId: opts.accountId,
           threadId: opts.threadId,
           instruction: opts.instruction || 'Write a concise, natural, voice-matched reply to this email.',
           voiceProfileId: opts.voiceProfileId,
-          onToken: streamReqId
-            ? (delta, accumulated) => emitStream({ requestId: streamReqId, kind: 'draft', delta, accumulated })
-            : undefined,
+          onToken: coalescer ? (delta) => coalescer.push(delta) : undefined,
           db,
           secrets
         })
         if (res.error || !res.draft) {
+          streamSettled = true
+          coalescer?.error(res.error || 'Could not generate draft')
           return {
             ok: false,
             error: res.error || 'Could not generate draft',
@@ -2611,9 +2631,13 @@ function registerIpc(): void {
         db.upsertPreDraft(pd)
         broadcastDataUpdated(['threads'])
         return { ok: true, preDraft: pd, usedCloudFailover: res.usedCloudFailover }
+      } catch (err) {
+        streamSettled = true
+        coalescer?.error(err instanceof Error ? err.message : 'Could not generate draft')
+        throw err
       } finally {
-        if (streamReqId) {
-          emitStream({ requestId: streamReqId, kind: 'draft', delta: '', accumulated: '', done: true })
+        if (!streamSettled) {
+          coalescer?.done()
         }
       }
     }
