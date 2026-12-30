@@ -738,8 +738,24 @@ describe('Step 1 data durability & draft protection', () => {
         messageFolders: [{ id: 'm-b', remoteId: '102', messageIdHeader: '<b-102@example.org>', folderRole: 'inbox' as const, folderName: 'INBOX' }]
       }
 
-      db.moveThreads([threadA, threadB], 'archive')
-      const batchArchive = syncManager.syncThreadMutationToRemote([threadA, threadB], 'archive', 'archive', [snapA, snapB])
+      // Queue A (trash) followed by B (archive) in the same drain loop so B remains pending while A executes
+      db.moveThreads([threadA], 'trash')
+      db.moveThreads([threadB], 'archive')
+      db.enqueueRemoteMutation({
+        accountId: imapAcc.id,
+        threadId: threadA,
+        action: 'trash',
+        targetRole: 'trash',
+        snapshotJson: JSON.stringify(snapA)
+      })
+      db.enqueueRemoteMutation({
+        accountId: imapAcc.id,
+        threadId: threadB,
+        action: 'archive',
+        targetRole: 'archive',
+        snapshotJson: JSON.stringify(snapB)
+      })
+      const drainPromise = syncManager.drainRemoteMutationOutbox(imapAcc.id)
 
       await aStarted
 
@@ -750,9 +766,9 @@ describe('Step 1 data durability & draft protection', () => {
       ])
 
       resolveA(new Map([[101, 201]]))
-      await Promise.all([batchArchive, undoB])
+      await Promise.all([drainPromise, undoB])
 
-      // Only A was archived on the server; cancelled B was NEVER executed
+      // Only A was trashed on the server; cancelled B was NEVER executed
       expect(mocks.mutateImapMessages).toHaveBeenCalledTimes(1)
       expect(mocks.mutateImapMessages.mock.calls[0][2].uids).toEqual([101])
       expect(db.listRemoteMutations({ accountIds: [imapAcc.id], status: 'all' })).toHaveLength(0)

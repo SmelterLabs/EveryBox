@@ -370,6 +370,31 @@ async function fetchByUid(client: ImapFlow, uid: number, query: FetchQueryObject
   return found
 }
 
+export const IMAP_MUTATION_UID_CHUNK_SIZE = 500
+
+async function matchesKnownFetchedMessage(
+  found: FetchMessageObject | undefined,
+  known: KnownMessage,
+  parse: Awaited<ReturnType<typeof getSimpleParser>>,
+  opts?: { requireSenderWithMessageId?: boolean }
+): Promise<boolean> {
+  if (!found) return false
+  if (known.draft && found.flags?.has('\\Draft')) return true
+  if (!found.headers) return false
+  const { messageId, from } = await parse(found.headers)
+  const id = (known.messageId || '').trim()
+  if ((messageId || '').trim() !== id) return false
+  const address = (email?: string): string => cleanEmailAddress({ name: '', email: email || '' }).email.trim().toLowerCase()
+  const sameSender = address(from?.value?.[0]?.address) === address(known.sender)
+  if (opts?.requireSenderWithMessageId) {
+    return sameSender || Boolean(id && !known.sender)
+  }
+  // When acting on a message still at its stored (folder, UIDVALIDITY, UID), a matching non-empty
+  // Message-ID identifies it (matching prior UID SEARCH HEADER Message-ID semantics); without a
+  // Message-ID, the sender must match.
+  return Boolean(id) || sameSender
+}
+
 // Whether the message with this number is the one that is meant. Numbers are given out per folder and can be
 // given out again, so this decides before a message is acted on or shown as another one. Its headers go through
 // the parser that read them at sync, since a server keeps a malformed Message-ID as it was sent.
@@ -379,11 +404,7 @@ async function isKnownMessage(client: ImapFlow, uid: number, known: KnownMessage
   if (known.draft && found.flags?.has('\\Draft')) return true
   if (!found.headers) return false
   const parse = await getSimpleParser()
-  const { messageId, from } = await parse(found.headers)
-  const address = (email?: string): string => cleanEmailAddress({ name: '', email: email || '' }).email.trim().toLowerCase()
-  const sameSender = address(from?.value?.[0]?.address) === address(known.sender)
-  const id = (known.messageId || '').trim()
-  return (messageId || '').trim() === id && (sameSender || Boolean(id && !known.sender))
+  return matchesKnownFetchedMessage(found, known, parse, { requireSenderWithMessageId: true })
 }
 
 export async function createImapClient(opts: {
@@ -552,8 +573,12 @@ async function learnImapAuthServer(
   return server
 }
 
-// The stored messages that got no answer in this run of the app, for each folder; 'done' when no other is left
-const judgedFolders = new WeakMap<GlassmailDB, Map<string, Set<string> | 'done'>>()
+type JudgedFolderCursor = { date: number; id: string } | 'done'
+const JUDGE_STORED_MAIL_PAGE_SIZE = 500
+
+// Keyset cursor `(date, id)` of the oldest stored message already checked in this run of the app for each
+// folder; `'done'` when no older unjudged message remains.
+const judgedFolders = new WeakMap<GlassmailDB, Map<string, JudgedFolderCursor>>()
 
 // Mail that was stored before the server was known, or by a version that believed any server, is judged once by
 // its headers on the server, some of it at each sync of its folder. Only a message downloaded from the open folder
@@ -566,19 +591,23 @@ async function judgeStoredMail(
   uidValidity: number,
   authServer: string
 ): Promise<void> {
-  const folders = judgedFolders.get(db) ?? new Map<string, Set<string> | 'done'>()
+  const folders = judgedFolders.get(db) ?? new Map<string, JudgedFolderCursor>()
   judgedFolders.set(db, folders)
   const key = JSON.stringify([account.id, folder.path, uidValidity, authServer])
-  const seen = folders.get(key) ?? new Set<string>()
-  if (seen === 'done') return
-  const open = trackOperation('sync:imap-unjudged', () => db.listMailWithoutSenderVerdict(account.id, 500 + seen.size, folder)).filter((m) => !seen.has(m.id))
-  folders.set(key, open.length === 0 ? 'done' : seen)
+  const cursor = folders.get(key)
+  if (cursor === 'done') return
+  const open = trackOperation('sync:imap-unjudged', () =>
+    db.listMailWithoutSenderVerdict(account.id, JUDGE_STORED_MAIL_PAGE_SIZE, folder, cursor)
+  )
+  if (open.length === 0) {
+    folders.set(key, 'done')
+    return
+  }
   const stored = new Map(
     open
       .filter((m) => m.id === makeImapMessageId(account.id, folder.role, folder.path, Number(m.remoteId), uidValidity || undefined))
       .map((m) => [Number(m.remoteId), m])
   )
-  const answered = new Set<string>()
   const uids = [...stored.keys()]
   for (let i = 0; i < uids.length; i += 100) {
     for await (const msg of client.fetch(uids.slice(i, i + 100).join(','), { uid: true, headers: SENDER_CHECK_HEADERS }, { uid: true })) {
@@ -586,10 +615,14 @@ async function judgeStoredMail(
       if (!m || !msg.headers) continue
       const verdict = judgeSender(msg.headers.toString('latin1'), m.from, authServer)
       db.setSenderVerdict(m.id, verdict)
-      if (verdict.verified !== undefined) answered.add(m.id)
     }
   }
-  for (const m of open) if (!answered.has(m.id)) seen.add(m.id)
+  if (open.length < JUDGE_STORED_MAIL_PAGE_SIZE) {
+    folders.set(key, 'done')
+  } else {
+    const last = open[open.length - 1]
+    folders.set(key, { date: last.date, id: last.id })
+  }
 }
 
 // The server that checks senders for this account, if one is known. The Inbox is looked at once in every run of
@@ -1344,30 +1377,45 @@ export async function mutateImapMessagesWithClient(
       // Verify that UIDs exist in sourcePath AND that the message at that UID is the one meant, so we never
       // move or delete an unrelated message that happens to share the same UID in a different folder.
       // If UIDVALIDITY changed, never trust the UIDs.
-      const knownUids = uidValidityMismatch || !byUid ? [] : wanted.filter((m) => m.uid > 0).map((m) => m.uid)
-      let candidateUids: number[] = []
+      // Issue ONE batched FETCH (Message-ID, From, Flags) per chunk instead of per-UID SEARCH/FETCH round trips.
+      const knownUids = uidValidityMismatch || !byUid
+        ? []
+        : [...new Set(wanted.filter((m) => m.uid > 0).map((m) => m.uid))]
+      const fetchedByUid = new Map<number, FetchMessageObject>()
       if (knownUids.length > 0) {
-        try {
-          const found = await client.search({ uid: knownUids.join(',') }, { uid: true })
-          if (Array.isArray(found)) candidateUids = found
-        } catch {
-          candidateUids = knownUids
+        for (let i = 0; i < knownUids.length; i += IMAP_MUTATION_UID_CHUNK_SIZE) {
+          const chunk = knownUids.slice(i, i + IMAP_MUTATION_UID_CHUNK_SIZE)
+          try {
+            for await (const msg of client.fetch(
+              chunk.join(','),
+              { uid: true, flags: true, headers: ['message-id', 'from'] },
+              { uid: true }
+            )) {
+              if (msg && typeof msg.uid === 'number') fetchedByUid.set(msg.uid, msg)
+            }
+          } catch {
+            for (const uid of chunk) {
+              const one = await fetchByUid(client, uid, {
+                uid: true,
+                flags: true,
+                headers: ['message-id', 'from']
+              }).catch(() => undefined)
+              if (one && typeof one.uid === 'number') fetchedByUid.set(one.uid, one)
+            }
+          }
         }
       }
+
+      const parse = fetchedByUid.size > 0 ? await getSimpleParser() : undefined
       const verifiedUids: number[] = []
       const staleUidByFound = new Map<number, number>()
       const notHere: typeof messages = []
       for (const known of wanted) {
-        const { uid, messageId } = known
-        if (candidateUids.includes(uid)) {
-          const matched = messageId
-            ? await client.search({ uid: String(uid), header: { 'message-id': messageId } }, { uid: true }).catch(() => false)
-            : false
-          // The server compares the header as it was sent, which can differ from the stored form
-          if ((Array.isArray(matched) && matched.includes(uid)) || (await isKnownMessage(client, uid, known).catch(() => false))) {
-            verifiedUids.push(uid)
-            continue
-          }
+        const { uid } = known
+        const fetched = uid > 0 ? fetchedByUid.get(uid) : undefined
+        if (fetched && parse && (await matchesKnownFetchedMessage(fetched, known, parse).catch(() => false))) {
+          verifiedUids.push(uid)
+          continue
         }
         const found = bySearch ? await findKnownMessage(client, known) : undefined
         if (found && !verifiedUids.includes(found)) staleUidByFound.set(found, uid)
@@ -1376,7 +1424,6 @@ export async function mutateImapMessagesWithClient(
       const resolvedUids = [...new Set([...verifiedUids, ...staleUidByFound.keys()])]
       if (resolvedUids.length === 0) return notHere
 
-      const uidRange = resolvedUids.join(',')
       const recordMoveUidMap = (res: unknown): void => {
         const map =
           res && typeof res === 'object' && 'uidMap' in res
@@ -1390,24 +1437,38 @@ export async function mutateImapMessagesWithClient(
         }
       }
 
+      const runChunked = async (uids: number[], fn: (uidRange: string) => Promise<void>): Promise<void> => {
+        for (let i = 0; i < uids.length; i += IMAP_MUTATION_UID_CHUNK_SIZE) {
+          await fn(uids.slice(i, i + IMAP_MUTATION_UID_CHUNK_SIZE).join(','))
+        }
+      }
+
       if (opts.action === 'delete') {
         // In Trash or Junk a message can have a newer UID than the one known here, when its move was still running
         const uids = emptying ? resolvedUids : verifiedUids
-        if (uids.length > 0) await client.messageDelete(uids.join(','), { uid: true })
+        if (uids.length > 0) {
+          await runChunked(uids, async (uidRange) => {
+            await client.messageDelete(uidRange, { uid: true })
+          })
+        }
       } else if (opts.action === 'trash' || (opts.action === 'move' && opts.targetRole === 'trash')) {
         // Moving to Trash never deletes: a message that is already there stays, and without a Trash folder nothing moves
         const [trashPath] = mailboxPathsFor(mailboxes, 'trash')
         if (!trashPath) throw new Error('This account has no Trash folder, so the message was left where it is.')
         if (trashPath.toLowerCase() !== sourcePath.toLowerCase()) {
-          const res = await moveImapMessages(client, uidRange, trashPath)
-          recordMoveUidMap(res)
+          await runChunked(resolvedUids, async (uidRange) => {
+            const res = await moveImapMessages(client, uidRange, trashPath)
+            recordMoveUidMap(res)
+          })
         }
       } else if (opts.action === 'archive' || (opts.action === 'move' && opts.targetRole === 'archive')) {
         // Made when the account has none, so archived mail leaves the Inbox on the server too
         const archivePath = mailboxPathsFor(mailboxes, 'archive')[0] ?? (await client.mailboxCreate(['Archive'])).path
         if (archivePath.toLowerCase() !== sourcePath.toLowerCase()) {
-          const res = await moveImapMessages(client, uidRange, archivePath)
-          recordMoveUidMap(res)
+          await runChunked(resolvedUids, async (uidRange) => {
+            const res = await moveImapMessages(client, uidRange, archivePath)
+            recordMoveUidMap(res)
+          })
         }
       } else if (opts.action === 'move' && opts.targetRole) {
         const [targetPath] = mailboxPathsFor(mailboxes, opts.targetRole, opts.targetFolderName)
@@ -1419,17 +1480,27 @@ export async function mutateImapMessagesWithClient(
           )
         }
         if (targetPath.toLowerCase() !== sourcePath.toLowerCase()) {
-          const res = await moveImapMessages(client, uidRange, targetPath)
-          recordMoveUidMap(res)
+          await runChunked(resolvedUids, async (uidRange) => {
+            const res = await moveImapMessages(client, uidRange, targetPath)
+            recordMoveUidMap(res)
+          })
         }
       } else if (opts.action === 'read') {
-        await client.messageFlagsAdd(uidRange, ['\\Seen'], { uid: true })
+        await runChunked(resolvedUids, async (uidRange) => {
+          await client.messageFlagsAdd(uidRange, ['\\Seen'], { uid: true })
+        })
       } else if (opts.action === 'unread') {
-        await client.messageFlagsRemove(uidRange, ['\\Seen'], { uid: true })
+        await runChunked(resolvedUids, async (uidRange) => {
+          await client.messageFlagsRemove(uidRange, ['\\Seen'], { uid: true })
+        })
       } else if (opts.action === 'star') {
-        await client.messageFlagsAdd(uidRange, ['\\Flagged'], { uid: true })
+        await runChunked(resolvedUids, async (uidRange) => {
+          await client.messageFlagsAdd(uidRange, ['\\Flagged'], { uid: true })
+        })
       } else if (opts.action === 'unstar') {
-        await client.messageFlagsRemove(uidRange, ['\\Flagged'], { uid: true })
+        await runChunked(resolvedUids, async (uidRange) => {
+          await client.messageFlagsRemove(uidRange, ['\\Flagged'], { uid: true })
+        })
       }
       return notHere
     } finally {

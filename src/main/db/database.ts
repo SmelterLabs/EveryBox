@@ -5077,25 +5077,52 @@ export class GlassmailDB {
   /**
    * Received mail, newest first, that has no answer yet to whether the mail server vouched for its sender: of one
    * folder, or of all.
+   *
+   * When `cursor` is provided, resumes strictly after `(cursor.date, cursor.id)` in `(date DESC, id DESC)` order
+   * using a B-tree range bound on `date <= cursor.date` so multi-sync scans never re-read earlier pages.
    */
   listMailWithoutSenderVerdict(
     accountId: string,
     limit: number,
-    folder?: { role: string; name: string }
-  ): { id: string; remoteId: string; from: string }[] {
+    folder?: { role: string; name: string },
+    cursor?: { date: number; id: string }
+  ): { id: string; remoteId: string; from: string; date: number }[] {
+    const useKeysetOrder = Boolean(folder || cursor)
+    const params: (string | number)[] = [accountId]
+    let folderSql = ''
+    if (folder) {
+      folderSql = folder.role === 'custom' ? 'AND folder_role = ? AND folder_name = ?' : 'AND folder_role = ?'
+      params.push(folder.role)
+      if (folder.role === 'custom') params.push(folder.name)
+    }
+    let cursorSql = ''
+    if (cursor) {
+      // `date <= ?` gives SQLite an index range bound on `date` before filtering ties on `id < ?`
+      cursorSql = 'AND date <= ? AND (date < ? OR (date = ? AND id < ?))'
+      params.push(cursor.date, cursor.date, cursor.date, cursor.id)
+    }
+    params.push(limit)
+    const orderSql = useKeysetOrder ? 'ORDER BY date DESC, id DESC' : 'ORDER BY date DESC'
     const rows = this.db
       .prepare(
-        `SELECT id, remote_id, from_json FROM messages
+        `SELECT id, remote_id, from_json, date FROM messages
          WHERE account_id = ? AND ${UNJUDGED_SENDER_SQL}
-         ${folder ? `AND folder_role = ? ${folder.role === 'custom' ? 'AND folder_name = ?' : ''}` : ''}
-         ORDER BY date DESC LIMIT ?`
+         ${folderSql}
+         ${cursorSql}
+         ${orderSql} LIMIT ?`
       )
-      .all(accountId, ...(folder ? (folder.role === 'custom' ? [folder.role, folder.name] : [folder.role]) : []), limit) as {
+      .all(...params) as {
       id: string
       remote_id: string
       from_json: string
+      date: number
     }[]
-    return rows.map((r) => ({ id: r.id, remoteId: r.remote_id, from: (JSON.parse(r.from_json) as { email?: string }).email || '' }))
+    return rows.map((r) => ({
+      id: r.id,
+      remoteId: r.remote_id,
+      from: (JSON.parse(r.from_json) as { email?: string }).email || '',
+      date: r.date
+    }))
   }
 
   /** Stores what the mail server says about the sender of a message that is already here. */
