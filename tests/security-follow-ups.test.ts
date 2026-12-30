@@ -131,13 +131,15 @@ describe('phone sync after the desktop app restarts', () => {
     const sync = (baseUrl: string) => syncCompanionAccount({ mobileAccountId: 'm1', accountEmail: account.email, baseUrl, desktopAccountId: 'acc-1' })
     await sync(firstUrl)
     expect(phonePosts).toHaveLength(1)
-    await new Promise((resolve) => setTimeout(resolve, 5))
+    before.stop()
 
     // Same paired devices, fresh process: its memory of used nonces is empty
-    const afterUrl = await serve(desktop.newBridge())
+    const after = desktop.newBridge()
+    const afterUrl = await serve(after)
     const replay = await realFetch(`${afterUrl}/api/companion`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: phonePosts[0] })
     expect(replay.status).toBe(401)
     await expect(sync(afterUrl)).resolves.toMatchObject({ messages: [] })
+    after.stop()
   })
 })
 

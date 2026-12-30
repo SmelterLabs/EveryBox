@@ -70,6 +70,7 @@ const MAX_BODY_BYTES = 1_048_576 // 1 MiB
 const MAX_FAILED_PER_MINUTE = 10
 // Files cross the bridge in pieces, because one request or reply stays under MAX_BODY_BYTES once sealed
 export const COMPANION_FILE_CHUNK_BYTES = 256 * 1024
+export const COMPANION_FILE_FETCH_MAX_CHUNK_BYTES = 1024 * 1024
 export const COMPANION_FILE_MAX_BYTES = 25 * 1024 * 1024
 const UPLOADS_PER_MESSAGE_MAX = 10
 // A file a phone started sending but never used is removed after this long
@@ -111,6 +112,7 @@ const SYNC_HYDRATE_BATCH_SIZE = 16
 const SYNC_METADATA_CACHE_MAX_ENTRIES = 64
 const UTC_DAY_MS = 86_400_000
 const DEVICE_LAST_SEEN_PERSIST_INTERVAL_MS = 60_000
+const SEEN_NONCES_PERSIST_DEBOUNCE_MS = 2_000
 const utcDayBucket = (nowMs: number): number => Math.floor(nowMs / UTC_DAY_MS)
 const yieldToEventLoop = (): Promise<void> => new Promise((resolve) => setImmediate(resolve))
 const EXTRA_SYNC_FOLDERS: ReadonlyArray<'sent' | 'drafts' | 'archive' | 'trash' | 'junk'> = [
@@ -667,6 +669,10 @@ export class CompanionBridge {
   // Nonces of requests already answered, with their arrival time, persisted across restarts in kv_settings
   // so a recording cannot be replayed even within COMPANION_CLOCK_SLACK_MS of a restart.
   private seenNonces = new Map<string, number>()
+  private seenNoncesPersistTimer: ReturnType<typeof setTimeout> | null = null
+  private seenNoncesDirty = false
+  // Cached decrypted paired devices so requests do not call DPAPI safeStorage.decryptString per HTTP hit
+  private cachedDevices: readonly CompanionDevice[] | null = null
   private failures = new Map<string, { count: number; since: number }>()
   private lastSeenByDeviceId = new Map<string, number>()
   private lastSeenPersistedAt = new Map<string, number>()
@@ -913,7 +919,22 @@ export class CompanionBridge {
     }
   }
 
-  private persistSeenNonces(now: number): void {
+  private schedulePersistSeenNonces(): void {
+    this.seenNoncesDirty = true
+    if (this.seenNoncesPersistTimer) return
+    this.seenNoncesPersistTimer = setTimeout(() => {
+      this.seenNoncesPersistTimer = null
+      this.persistSeenNoncesNow(Date.now())
+    }, SEEN_NONCES_PERSIST_DEBOUNCE_MS)
+    this.seenNoncesPersistTimer.unref?.()
+  }
+
+  private persistSeenNoncesNow(now = Date.now()): void {
+    if (this.seenNoncesPersistTimer) {
+      clearTimeout(this.seenNoncesPersistTimer)
+      this.seenNoncesPersistTimer = null
+    }
+    this.seenNoncesDirty = false
     try {
       if (!this.db.setRawKv) return
       const cutoff = now - 2 * COMPANION_CLOCK_SLACK_MS
@@ -1111,16 +1132,12 @@ export class CompanionBridge {
     this.lastSeenByDeviceId.delete(id)
     this.lastSeenPersistedAt.delete(id)
     this.persistDeviceLastSeenNow()
-    if (remaining.length === 0) {
-      this.secrets.delete(COMPANION_DEVICES_SECRET_KEY)
-    } else {
-      this.secrets.set(COMPANION_DEVICES_SECRET_KEY, JSON.stringify(remaining))
-    }
+    this.saveDevices(remaining)
     return this.getStatus()
   }
 
   revokeTokens(): CompanionBridgeStatus {
-    this.secrets.delete(COMPANION_DEVICES_SECRET_KEY)
+    this.saveDevices([])
     this.lastSeenByDeviceId.clear()
     this.lastSeenPersistedAt.clear()
     this.persistDeviceLastSeenNow()
@@ -1214,6 +1231,9 @@ export class CompanionBridge {
     if (this.lastSeenDirty || this.lastSeenPersistTimer) {
       this.persistDeviceLastSeenNow()
     }
+    if (this.seenNoncesDirty || this.seenNoncesPersistTimer) {
+      this.persistSeenNoncesNow(Date.now())
+    }
     this.listenRetryAttempt = 0
     this.bindError = null
     this.bindErrorCode = null
@@ -1295,8 +1315,20 @@ export class CompanionBridge {
     }
   }
 
-  private loadDevices(): CompanionDevice[] {
-    return JSON.parse(this.secrets.get(COMPANION_DEVICES_SECRET_KEY) || '[]') as CompanionDevice[]
+  private loadDevices(): readonly CompanionDevice[] {
+    if (this.cachedDevices !== null) return this.cachedDevices
+    const parsed = JSON.parse(this.secrets.get(COMPANION_DEVICES_SECRET_KEY) || '[]') as CompanionDevice[]
+    this.cachedDevices = Array.isArray(parsed) ? parsed : []
+    return this.cachedDevices
+  }
+
+  private saveDevices(devices: CompanionDevice[]): void {
+    this.cachedDevices = devices
+    if (devices.length === 0) {
+      this.secrets.delete(COMPANION_DEVICES_SECRET_KEY)
+    } else {
+      this.secrets.set(COMPANION_DEVICES_SECRET_KEY, JSON.stringify(devices))
+    }
   }
 
   private desktopId(): string {
@@ -1408,7 +1440,7 @@ export class CompanionBridge {
       return
     }
     this.seenNonces.set(request.nonce, now)
-    this.persistSeenNonces(now)
+    this.schedulePersistSeenNonces()
     if (request.deviceId !== undefined) {
       this.touchDeviceLastSeen(request.deviceId, now)
     }
@@ -1489,10 +1521,7 @@ export class CompanionBridge {
       lastSeenAt: now
     }
     this.lastSeenByDeviceId.set(device.id, now)
-    this.secrets.set(
-      COMPANION_DEVICES_SECRET_KEY,
-      JSON.stringify([...devices.filter((d) => !phoneId || d.phoneId !== phoneId), device])
-    )
+    this.saveDevices([...devices.filter((d) => !phoneId || d.phoneId !== phoneId), device])
     const accounts = this.db
       .listAccounts()
       .filter((acc) => !acc.isDemo && acc.isEnabled)
@@ -2791,9 +2820,38 @@ export class CompanionBridge {
       const messageId = typeof body.messageId === 'string' ? body.messageId.trim() : ''
       const attachmentId = typeof body.attachmentId === 'string' ? body.attachmentId.trim() : ''
       const offset = Number.isSafeInteger(body.offset) && (body.offset as number) >= 0 ? (body.offset as number) : 0
-      const thread = threadId && messageId ? this.db.getThreadDetail(threadId) : null
-      const message = this.isSharedThread(thread) ? thread.messages.find((m) => m.id === messageId) : undefined
-      const attachment = message?.attachments?.find((a) => a.id === attachmentId)
+      const chunkBytes =
+        typeof body.chunkBytes === 'number' && Number.isFinite(body.chunkBytes) && body.chunkBytes >= 1
+          ? Math.min(COMPANION_FILE_FETCH_MAX_CHUNK_BYTES, Math.floor(body.chunkBytes))
+          : COMPANION_FILE_CHUNK_BYTES
+
+      let message:
+        | { accountId: string; remoteId: string; folderRole: Folder['role']; folderName?: string }
+        | undefined
+      let attachment:
+        | { id: string; filename: string; mimeType: string; size?: number; remoteAttachmentId?: string }
+        | undefined
+
+      if (typeof this.db.getAttachmentAuthMetadata === 'function') {
+        const meta = threadId && messageId && attachmentId
+          ? this.db.getAttachmentAuthMetadata(threadId, messageId, attachmentId)
+          : null
+        if (meta && this.isSharedThread(meta.thread) && this.isSharedAccount(meta.message.accountId)) {
+          message = meta.message
+          attachment = meta.attachment
+        }
+      } else {
+        const thread =
+          threadId && messageId
+            ? typeof this.db.getThreadMetadata === 'function'
+              ? this.db.getThreadMetadata(threadId, { includeAttachments: true })
+              : this.db.getThreadDetail(threadId)
+            : null
+        const foundMessage = this.isSharedThread(thread) ? thread.messages.find((m) => m.id === messageId) : undefined
+        message = foundMessage
+        attachment = foundMessage?.attachments?.find((a) => a.id === attachmentId)
+      }
+
       if (!message || !attachment || this.isWithheldMessage(message.accountId, message)) {
         return { status: 404, body: { ok: false, error: 'Attachment not found' } }
       }
@@ -2817,7 +2875,7 @@ export class CompanionBridge {
           return { status: 413, body: { ok: false, error: 'This file is larger than 25 MB. Open it on your computer.' } }
         }
         if (offset > size) return { status: 400, body: { ok: false, error: 'Offset is past the end of the file' } }
-        const length = Math.min(COMPANION_FILE_CHUNK_BYTES, size - offset)
+        const length = Math.min(chunkBytes, size - offset)
         const chunk = Buffer.alloc(length)
         if (length > 0) await handle.read(chunk, 0, length, offset)
         return {

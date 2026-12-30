@@ -2926,6 +2926,7 @@ if (!gotSingleInstanceLock) {
   })
 
   app.on('will-quit', () => {
+    companionBridge?.stop()
     wipeIconProbeDirSync()
   })
 

@@ -3640,6 +3640,95 @@ export class GlassmailDB {
   }
 
   /**
+   * Lightweight primary-key lookup of thread/message authorization metadata and target attachment
+   * fields for `/attachment/fetch`. Never touches `body_text`, `body_html`, or `calendar_invite_json`.
+   */
+  getAttachmentAuthMetadata(
+    threadId: string,
+    messageId: string,
+    attachmentId: string
+  ): {
+    thread: {
+      accountId: string
+      folderRole: Folder['role']
+      folderName?: string
+      labels: string[]
+    }
+    message: {
+      id: string
+      accountId: string
+      remoteId: string
+      folderRole: Folder['role']
+      folderName?: string
+    }
+    attachment: {
+      id: string
+      filename: string
+      mimeType: string
+      size: number
+      remoteAttachmentId?: string
+    }
+  } | null {
+    if (!threadId || !messageId || !attachmentId) return null
+    const row = this.db
+      .prepare(
+        `SELECT
+           t.account_id AS thread_account_id,
+           t.folder_role AS thread_folder_role,
+           t.folder_name AS thread_folder_name,
+           t.labels_json AS thread_labels_json,
+           m.id AS message_id,
+           m.account_id AS message_account_id,
+           m.remote_id AS message_remote_id,
+           m.folder_role AS message_folder_role,
+           m.folder_name AS message_folder_name,
+           a.id AS attachment_id,
+           a.filename AS attachment_filename,
+           a.mime_type AS attachment_mime_type,
+           a.size AS attachment_size,
+           a.remote_attachment_id AS attachment_remote_attachment_id
+         FROM attachments a
+         JOIN messages m ON m.id = a.message_id
+         JOIN threads t ON t.id = m.thread_id
+         WHERE a.id = ? AND m.id = ? AND t.id = ?
+         LIMIT 1`
+      )
+      .get(attachmentId, messageId, threadId) as Record<string, unknown> | undefined
+    if (!row) return null
+    let labels: string[] = []
+    try {
+      const parsed = JSON.parse(String(row.thread_labels_json || '[]'))
+      if (Array.isArray(parsed)) labels = parsed.filter((v): v is string => typeof v === 'string')
+    } catch {
+      labels = []
+    }
+    return {
+      thread: {
+        accountId: String(row.thread_account_id),
+        folderRole: row.thread_folder_role as Folder['role'],
+        folderName: row.thread_folder_name ? String(row.thread_folder_name) : undefined,
+        labels
+      },
+      message: {
+        id: String(row.message_id),
+        accountId: String(row.message_account_id),
+        remoteId: String(row.message_remote_id),
+        folderRole: row.message_folder_role as Folder['role'],
+        folderName: row.message_folder_name ? String(row.message_folder_name) : undefined
+      },
+      attachment: {
+        id: String(row.attachment_id),
+        filename: String(row.attachment_filename),
+        mimeType: String(row.attachment_mime_type || 'application/octet-stream'),
+        size: Number(row.attachment_size || 0),
+        remoteAttachmentId: row.attachment_remote_attachment_id
+          ? String(row.attachment_remote_attachment_id)
+          : undefined
+      }
+    }
+  }
+
+  /**
    * The calendar invites carried by the given messages, matched against the calendar like the
    * reader's. Reads the invite column only (it sits before the bodies), for callers that looked
    * the messages up with `getThreadMetadata`.
