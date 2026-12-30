@@ -1,5 +1,14 @@
-import { calendarLocale, daysIntoWeek, firstDayOfWeek, formatHourLabel, regionLocale, weekdayName } from '../../../shared/region'
+import {
+  calendarLocale,
+  daysIntoWeek,
+  firstDayOfWeek,
+  formatHourLabel,
+  getCachedDateTimeFormat,
+  regionLocale,
+  weekdayName
+} from '../../../shared/region'
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useShallow } from 'zustand/react/shallow'
 import {
   AlertCircle,
   AlertTriangle,
@@ -43,12 +52,13 @@ import {
   formatLocalTimeInput,
   formatTimeShort,
   isClassicOutlookEvent,
-  isSameDay,
   layoutDayTimedEvents,
   mergeDuplicateEvents,
   normalizeRecurrenceRule,
   startOfDay,
+  type DayConflictSummary,
   type MergedCalendarEvent,
+  type PositionedEvent,
   type RichCalendarEvent,
   type RsvpResponse
 } from './calendar/eventUtils'
@@ -59,12 +69,101 @@ type CalMode = 'day' | 'week' | 'month' | 'agenda'
 const HOUR_HEIGHT = 56
 const HOURS = Array.from({ length: 24 }, (_, i) => i)
 const DEFAULT_PANE_HEIGHT_PCT = 44
-const MIN_PANE_HEIGHT_PCT = 22
-const MAX_PANE_HEIGHT_PCT = 72
+export const MIN_PANE_HEIGHT_PCT = 22
+export const MAX_PANE_HEIGHT_PCT = 72
+export const CALENDAR_PANE_HEIGHT_STORAGE_KEY = 'everybox:calendar:paneHeightPct'
 
-function getLocalTzShort(): string {
+const EMPTY_MERGED_EVENTS: MergedCalendarEvent[] = []
+const EMPTY_POSITIONED_EVENTS: PositionedEvent[] = []
+
+const AGENDA_TODAY_FMT: Intl.DateTimeFormatOptions = { weekday: 'short', month: 'short', day: 'numeric' }
+const AGENDA_DAY_FMT: Intl.DateTimeFormatOptions = { weekday: 'long', month: 'short', day: 'numeric' }
+const HEADER_DAY_FMT: Intl.DateTimeFormatOptions = {
+  weekday: 'long',
+  month: 'long',
+  day: 'numeric',
+  year: 'numeric'
+}
+const HEADER_AGENDA_FMT: Intl.DateTimeFormatOptions = { month: 'short', day: 'numeric' }
+const HEADER_MONTH_FMT: Intl.DateTimeFormatOptions = { month: 'long', year: 'numeric' }
+const WEEK_RANGE_SAME_MONTH_FMT: Intl.DateTimeFormatOptions = {
+  month: 'long',
+  day: 'numeric',
+  year: 'numeric'
+}
+const WEEK_RANGE_CROSS_MONTH_FMT: Intl.DateTimeFormatOptions = {
+  month: 'short',
+  day: 'numeric',
+  year: 'numeric'
+}
+
+interface DayBucket {
+  date: Date
+  dayStart: number
+  isToday: boolean
+  isCurrentMonth: boolean
+  allDayEvents: MergedCalendarEvent[]
+  timedEvents: MergedCalendarEvent[]
+  allItems: MergedCalendarEvent[]
+  positioned: PositionedEvent[]
+  conflicts: DayConflictSummary
+  allEventIds: Set<string>
+  allDayEventIds: Set<string>
+  timedEventIds: Set<string>
+}
+
+function clampPaneHeightPct(pct: number): number {
+  if (!Number.isFinite(pct)) return DEFAULT_PANE_HEIGHT_PCT
+  return Math.max(MIN_PANE_HEIGHT_PCT, Math.min(MAX_PANE_HEIGHT_PCT, pct))
+}
+
+function readSavedPaneHeightPct(): number {
   try {
-    const parts = new Intl.DateTimeFormat(calendarLocale(), { timeZoneName: 'short' }).formatToParts(new Date())
+    const raw = window.localStorage?.getItem(CALENDAR_PANE_HEIGHT_STORAGE_KEY)
+    if (raw === null || raw === undefined || raw === '') return DEFAULT_PANE_HEIGHT_PCT
+    return clampPaneHeightPct(Number(raw))
+  } catch {
+    return DEFAULT_PANE_HEIGHT_PCT
+  }
+}
+
+function savePaneHeightPct(pct: number): void {
+  try {
+    window.localStorage?.setItem(CALENDAR_PANE_HEIGHT_STORAGE_KEY, String(clampPaneHeightPct(pct)))
+  } catch {
+    // Ignore storage quota / privacy mode errors
+  }
+}
+
+// Single shared 60-second ticker so only the tiny current-time indicator leaves re-render each minute
+const minuteClockListeners = new Set<() => void>()
+let minuteClockIntervalId: number | null = null
+
+function subscribeMinuteClock(listener: () => void): () => void {
+  minuteClockListeners.add(listener)
+  if (minuteClockIntervalId === null) {
+    minuteClockIntervalId = window.setInterval(() => {
+      for (const fn of minuteClockListeners) fn()
+    }, 60_000)
+  }
+  return () => {
+    minuteClockListeners.delete(listener)
+    if (minuteClockListeners.size === 0 && minuteClockIntervalId !== null) {
+      window.clearInterval(minuteClockIntervalId)
+      minuteClockIntervalId = null
+    }
+  }
+}
+
+function useNowDate(): Date {
+  const [now, setNow] = useState(() => new Date())
+  useEffect(() => subscribeMinuteClock(() => setNow(new Date())), [])
+  return now
+}
+
+function getLocalTzShort(locale: string | undefined): string {
+  try {
+    const parts = getCachedDateTimeFormat(locale, 'tz-short', { timeZoneName: 'short' }).formatToParts(new Date())
     return parts.find((p) => p.type === 'timeZoneName')?.value || ''
   } catch {
     return ''
@@ -76,23 +175,1031 @@ function compactTime(ts: number): string {
   return formatTimeShort(ts).replace(regionLocale() ? /:00(?=\s?[ap]\.?m)/i : ':00', '')
 }
 
+/* ===================== MEMOIZED CALENDAR GRID SUBTREES ===================== */
+
+const CurrentTimeGutterPill: React.FC<{ localeKey: string }> = React.memo(({ localeKey }) => {
+  void localeKey
+  const now = useNowDate()
+  const nowTopPx = ((now.getHours() * 60 + now.getMinutes()) / 60) * HOUR_HEIGHT
+  return (
+    <div
+      className="pointer-events-none absolute right-1.5 z-20 -translate-y-1/2 rounded px-1 py-0.5 text-[9.5px] font-semibold tabular-nums text-white"
+      style={{
+        top: `${nowTopPx}px`,
+        background: 'var(--accent-btn)'
+      }}
+    >
+      {formatTimeShort(now.getTime()).replace(/\s?[AP]M$/i, '')}
+    </div>
+  )
+})
+CurrentTimeGutterPill.displayName = 'CurrentTimeGutterPill'
+
+const CurrentTimeNeedle: React.FC = React.memo(() => {
+  const now = useNowDate()
+  const nowTopPx = ((now.getHours() * 60 + now.getMinutes()) / 60) * HOUR_HEIGHT
+  return (
+    <div
+      className="pointer-events-none absolute right-0 left-0 z-20 flex items-center"
+      style={{ top: `${nowTopPx}px` }}
+    >
+      <span
+        className="-ml-[4px] h-[8px] w-[8px] shrink-0 rounded-full"
+        style={{ background: 'var(--accent)' }}
+      />
+      <div className="h-[1.5px] flex-1" style={{ background: 'var(--accent)' }} />
+    </div>
+  )
+})
+CurrentTimeNeedle.displayName = 'CurrentTimeNeedle'
+
+interface AgendaEventRowProps {
+  item: MergedCalendarEvent
+  isSelected: boolean
+  localeKey: string
+  onSelectDirect: (item: MergedCalendarEvent) => void
+}
+
+const AgendaEventRow: React.FC<AgendaEventRowProps> = React.memo(
+  ({ item, isSelected, localeKey, onSelectDirect }) => {
+    void localeKey
+    const ev = item.primary
+    return (
+      <button
+        type="button"
+        onClick={() => onSelectDirect(item)}
+        className="flex w-full items-center gap-3 rounded-xl border px-3.5 py-2.5 text-left transition hover:bg-[var(--bg-hover)]"
+        style={{
+          background: isSelected ? 'var(--bg-selected)' : 'var(--bg-elevated)',
+          borderColor: isSelected ? 'var(--accent)' : 'var(--border-subtle)'
+        }}
+      >
+        <span
+          className="h-8 w-1 shrink-0 rounded-full"
+          style={{ background: ev.accountColor || 'var(--accent)' }}
+        />
+        <div className="min-w-0 flex-1">
+          <div className="truncate text-[13.5px] font-semibold" style={{ color: 'var(--text-primary)' }}>
+            {ev.title}
+          </div>
+          <div
+            className="mt-0.5 flex flex-wrap items-center gap-2 text-[12px] tabular-nums"
+            style={{ color: 'var(--text-muted)' }}
+          >
+            <span>
+              {ev.allDay ? 'All day' : `${formatTimeShort(ev.startAt)} – ${formatTimeShort(ev.endAt)}`}
+            </span>
+            {ev.location && <span className="truncate">· {ev.location}</span>}
+          </div>
+        </div>
+        <div className="flex shrink-0 items-center gap-1.5">
+          {item.occurrences.map((occ, idx) => (
+            <span
+              key={`${ev.id}-${occ.accountId}-${idx}`}
+              className="h-2.5 w-2.5 rounded-full"
+              style={{ background: occ.color || 'var(--accent)' }}
+              title={occ.email}
+            />
+          ))}
+        </div>
+      </button>
+    )
+  }
+)
+AgendaEventRow.displayName = 'AgendaEventRow'
+
+interface AgendaDaySectionProps {
+  bucket: DayBucket
+  selectedEventId: string | null
+  locale: string | undefined
+  localeKey: string
+  onSelectDirect: (item: MergedCalendarEvent) => void
+}
+
+const AgendaDaySection: React.FC<AgendaDaySectionProps> = React.memo(
+  ({ bucket, selectedEventId, locale, localeKey, onSelectDirect }) => {
+    const items = bucket.allItems
+    const dayLabel = bucket.isToday
+      ? `Today · ${getCachedDateTimeFormat(locale, 'agenda-today', AGENDA_TODAY_FMT).format(bucket.date)}`
+      : getCachedDateTimeFormat(locale, 'agenda-day', AGENDA_DAY_FMT).format(bucket.date)
+    return (
+      <section>
+        <div className="mb-2 flex items-center justify-between">
+          <h3
+            className="text-[12px] font-semibold uppercase tracking-[0.04em]"
+            style={{ color: bucket.isToday ? 'var(--accent-text)' : 'var(--text-muted)' }}
+          >
+            {dayLabel}
+          </h3>
+          <div className="flex items-center gap-2">
+            {bucket.conflicts.conflictPairCount > 0 && (
+              <span
+                className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-semibold tabular-nums"
+                style={{
+                  background: 'var(--warning-soft)',
+                  color: 'var(--warning)'
+                }}
+                title={
+                  bucket.conflicts.crossAccountPairCount > 0
+                    ? `${bucket.conflicts.conflictPairCount} overlapping event pair${bucket.conflicts.conflictPairCount === 1 ? '' : 's'} (${bucket.conflicts.crossAccountPairCount} across accounts)`
+                    : `${bucket.conflicts.conflictPairCount} overlapping event pair${bucket.conflicts.conflictPairCount === 1 ? '' : 's'}`
+                }
+              >
+                <AlertTriangle size={10} />
+                {bucket.conflicts.conflictPairCount} conflict{bucket.conflicts.conflictPairCount === 1 ? '' : 's'}
+              </span>
+            )}
+            <span className="text-[11px] tabular-nums" style={{ color: 'var(--text-muted)' }}>
+              {items.length} event{items.length === 1 ? '' : 's'}
+            </span>
+          </div>
+        </div>
+        <div className="space-y-2">
+          {items.map((item) => (
+            <AgendaEventRow
+              key={item.primary.id}
+              item={item}
+              isSelected={selectedEventId === item.primary.id}
+              localeKey={localeKey}
+              onSelectDirect={onSelectDirect}
+            />
+          ))}
+        </div>
+      </section>
+    )
+  }
+)
+AgendaDaySection.displayName = 'AgendaDaySection'
+
+interface CalendarAgendaGridProps {
+  dayBuckets: DayBucket[]
+  selectedEventId: string | null
+  locale: string | undefined
+  localeKey: string
+  onSelectDirect: (item: MergedCalendarEvent) => void
+}
+
+const CalendarAgendaGrid: React.FC<CalendarAgendaGridProps> = React.memo(
+  ({ dayBuckets, selectedEventId, locale, localeKey, onSelectDirect }) => {
+    const nonEmptyBuckets = useMemo(
+      () => dayBuckets.filter((b) => b.allItems.length > 0),
+      [dayBuckets]
+    )
+    return (
+      <div className="flex-1 overflow-y-auto px-4 py-5 sm:px-6">
+        <div className="mx-auto max-w-[780px] space-y-5">
+          {nonEmptyBuckets.length === 0 ? (
+            <div className="mt-16 text-center">
+              <CalendarIcon size={32} className="mx-auto" style={{ color: 'var(--text-muted)' }} />
+              <p className="mt-3 text-[13.5px]" style={{ color: 'var(--text-secondary)' }}>
+                No events scheduled in this 30-day window.
+              </p>
+            </div>
+          ) : (
+            nonEmptyBuckets.map((bucket) => (
+              <AgendaDaySection
+                key={bucket.dayStart}
+                bucket={bucket}
+                selectedEventId={
+                  selectedEventId && bucket.allEventIds.has(selectedEventId) ? selectedEventId : null
+                }
+                locale={locale}
+                localeKey={localeKey}
+                onSelectDirect={onSelectDirect}
+              />
+            ))
+          )}
+        </div>
+      </div>
+    )
+  }
+)
+CalendarAgendaGrid.displayName = 'CalendarAgendaGrid'
+
+interface MonthEventChipProps {
+  item: MergedCalendarEvent
+  isSelected: boolean
+  isCurrentMonth: boolean
+  localeKey: string
+  onSelectEvent: (item: MergedCalendarEvent) => void
+  onOpenEventModal: (item: MergedCalendarEvent) => void
+  onEventContextMenu: (e: React.MouseEvent, item: MergedCalendarEvent) => void
+}
+
+const MonthEventChip: React.FC<MonthEventChipProps> = React.memo(
+  ({
+    item,
+    isSelected,
+    isCurrentMonth,
+    localeKey,
+    onSelectEvent,
+    onOpenEventModal,
+    onEventContextMenu
+  }) => {
+    void localeKey
+    const ev = item.primary
+    const hasVideo = Boolean(extractMeetingUrl(ev))
+    const isCancelled = ev.status === 'cancelled'
+    return (
+      <button
+        type="button"
+        onClick={(e) => {
+          e.stopPropagation()
+          onSelectEvent(item)
+        }}
+        onDoubleClick={(e) => {
+          e.stopPropagation()
+          onOpenEventModal(item)
+        }}
+        onContextMenu={(e) => onEventContextMenu(e, item)}
+        className="cal-event-chip flex w-full items-center gap-1.5 rounded-md border-l-[3px] px-1.5 py-1 text-left text-[11px]"
+        style={{
+          borderLeftColor: ev.accountColor,
+          background: isSelected
+            ? 'var(--bg-selected)'
+            : ev.allDay
+              ? `color-mix(in srgb, ${ev.accountColor} 15%, var(--bg-elevated))`
+              : `color-mix(in srgb, ${ev.accountColor} 9%, var(--bg-elevated))`,
+          boxShadow: isSelected ? 'inset 0 0 0 1.5px var(--accent)' : 'none',
+          opacity: isCancelled ? 0.58 : isCurrentMonth ? 1 : 0.75
+        }}
+        title={ev.allDay ? `${ev.title} · All day` : `${formatTimeShort(ev.startAt)} ${ev.title}`}
+      >
+        {!ev.allDay && (
+          <span
+            className="shrink-0 text-[10px] font-medium tabular-nums"
+            style={{ color: 'var(--text-muted)' }}
+          >
+            {compactTime(ev.startAt)}
+          </span>
+        )}
+        <span
+          className={`min-w-0 flex-1 truncate font-medium ${isCancelled ? 'line-through' : ''}`}
+          style={{ color: 'var(--text-primary)' }}
+        >
+          {ev.title}
+        </span>
+        {hasVideo && (
+          <Video size={10} className="shrink-0" style={{ color: 'var(--accent-text)' }} />
+        )}
+        {item.occurrences.length > 1 && (
+          <span className="flex shrink-0 items-center gap-0.5">
+            {item.occurrences.map((o, idx) => (
+              <span
+                key={`${o.email}-${idx}`}
+                className="h-1.5 w-1.5 rounded-full"
+                style={{ background: o.color }}
+              />
+            ))}
+          </span>
+        )}
+      </button>
+    )
+  }
+)
+MonthEventChip.displayName = 'MonthEventChip'
+
+interface MonthDayCellProps {
+  bucket: DayBucket
+  selectedEventId: string | null
+  localeKey: string
+  onOpenDay: (date: Date) => void
+  onCreateAtSlot: (date: Date, hour: number) => void
+  onSelectEvent: (item: MergedCalendarEvent) => void
+  onOpenEventModal: (item: MergedCalendarEvent) => void
+  onEventContextMenu: (e: React.MouseEvent, item: MergedCalendarEvent) => void
+}
+
+const MonthDayCell: React.FC<MonthDayCellProps> = React.memo(
+  ({
+    bucket,
+    selectedEventId,
+    localeKey,
+    onOpenDay,
+    onCreateAtSlot,
+    onSelectEvent,
+    onOpenEventModal,
+    onEventContextMenu
+  }) => {
+    const allItems = bucket.allItems
+    return (
+      <div
+        onDoubleClick={(e) => {
+          if (e.target === e.currentTarget) onCreateAtSlot(bucket.date, 10)
+        }}
+        className="flex min-h-0 flex-col border-r border-b p-1.5 transition-colors"
+        style={{
+          borderColor: 'var(--border-subtle)',
+          background: bucket.isToday
+            ? 'color-mix(in srgb, var(--accent) 5%, var(--bg-main))'
+            : bucket.isCurrentMonth
+              ? 'var(--bg-main)'
+              : 'var(--bg-list)'
+        }}
+      >
+        <div className="mb-1 flex items-center justify-between px-0.5">
+          <button
+            type="button"
+            onClick={() => onOpenDay(bucket.date)}
+            title="Open day view"
+            className="flex h-6 min-w-6 items-center justify-center rounded-full px-1 text-[12px] font-semibold tabular-nums transition hover:bg-[var(--bg-hover)]"
+            style={{
+              background: bucket.isToday ? 'var(--accent-btn)' : 'transparent',
+              color: bucket.isToday
+                ? '#ffffff'
+                : bucket.isCurrentMonth
+                  ? 'var(--text-primary)'
+                  : 'var(--text-muted)',
+              opacity: bucket.isCurrentMonth || bucket.isToday ? 1 : 0.6
+            }}
+          >
+            {bucket.date.getDate()}
+          </button>
+          {allItems.length > 0 && (
+            <div className="flex items-center gap-1">
+              {bucket.conflicts.conflictPairCount > 0 && (
+                <span
+                  className="inline-flex items-center gap-0.5 rounded-full px-1 py-0.5 text-[9.5px] font-semibold tabular-nums"
+                  style={{
+                    background: 'var(--warning-soft)',
+                    color: 'var(--warning)'
+                  }}
+                  title={`${bucket.conflicts.conflictPairCount} scheduling conflict${bucket.conflicts.conflictPairCount === 1 ? '' : 's'}`}
+                >
+                  <AlertTriangle size={9} />
+                  {bucket.conflicts.conflictPairCount}
+                </span>
+              )}
+              <span
+                className="text-[10px] font-medium tabular-nums"
+                style={{ color: 'var(--text-muted)', opacity: 0.7 }}
+              >
+                {allItems.length}
+              </span>
+            </div>
+          )}
+        </div>
+
+        <div className="min-h-0 flex-1 space-y-1 overflow-y-auto pr-0.5">
+          {allItems.map((item) => (
+            <MonthEventChip
+              key={item.primary.id}
+              item={item}
+              isSelected={selectedEventId === item.primary.id}
+              isCurrentMonth={bucket.isCurrentMonth}
+              localeKey={localeKey}
+              onSelectEvent={onSelectEvent}
+              onOpenEventModal={onOpenEventModal}
+              onEventContextMenu={onEventContextMenu}
+            />
+          ))}
+        </div>
+      </div>
+    )
+  }
+)
+MonthDayCell.displayName = 'MonthDayCell'
+
+interface CalendarMonthGridProps {
+  dayBuckets: DayBucket[]
+  selectedEventId: string | null
+  weekStart: number
+  locale: string | undefined
+  localeKey: string
+  onOpenDay: (date: Date) => void
+  onCreateAtSlot: (date: Date, hour: number) => void
+  onSelectEvent: (item: MergedCalendarEvent) => void
+  onOpenEventModal: (item: MergedCalendarEvent) => void
+  onEventContextMenu: (e: React.MouseEvent, item: MergedCalendarEvent) => void
+}
+
+const CalendarMonthGrid: React.FC<CalendarMonthGridProps> = React.memo(
+  ({
+    dayBuckets,
+    selectedEventId,
+    weekStart,
+    locale,
+    localeKey,
+    onOpenDay,
+    onCreateAtSlot,
+    onSelectEvent,
+    onOpenEventModal,
+    onEventContextMenu
+  }) => {
+    const weekdayLabels = useMemo(
+      () => Array.from({ length: 7 }, (_, i) => weekdayName((weekStart + i) % 7, locale)),
+      [weekStart, locale]
+    )
+    return (
+      <div className="flex min-h-0 flex-1 flex-col overflow-x-auto overflow-y-hidden">
+        <div className="flex min-h-0 min-w-[520px] flex-1 flex-col overflow-hidden">
+          {/* Weekday Header Strip */}
+          <div
+            className="grid shrink-0 grid-cols-7 border-b"
+            style={{ borderColor: 'var(--border-subtle)', background: 'var(--bg-list)' }}
+          >
+            {weekdayLabels.map((dayName) => (
+              <div
+                key={dayName}
+                className="px-3 py-2 text-[11px] font-semibold uppercase tracking-[0.05em]"
+                style={{ color: 'var(--text-muted)' }}
+              >
+                {dayName}
+              </div>
+            ))}
+          </div>
+
+          {/* Month Cells Grid */}
+          <div
+            className="grid min-h-0 flex-1 grid-cols-7 overflow-y-auto"
+            style={{
+              gridTemplateRows: `repeat(${dayBuckets.length / 7}, minmax(108px, 1fr))`
+            }}
+          >
+            {dayBuckets.map((bucket) => (
+              <MonthDayCell
+                key={bucket.dayStart}
+                bucket={bucket}
+                selectedEventId={
+                  selectedEventId && bucket.allEventIds.has(selectedEventId) ? selectedEventId : null
+                }
+                localeKey={localeKey}
+                onOpenDay={onOpenDay}
+                onCreateAtSlot={onCreateAtSlot}
+                onSelectEvent={onSelectEvent}
+                onOpenEventModal={onOpenEventModal}
+                onEventContextMenu={onEventContextMenu}
+              />
+            ))}
+          </div>
+        </div>
+      </div>
+    )
+  }
+)
+CalendarMonthGrid.displayName = 'CalendarMonthGrid'
+
+interface AllDayEventChipProps {
+  item: MergedCalendarEvent
+  isSelected: boolean
+  onSelectEvent: (item: MergedCalendarEvent) => void
+  onOpenEventModal: (item: MergedCalendarEvent) => void
+  onEventContextMenu: (e: React.MouseEvent, item: MergedCalendarEvent) => void
+}
+
+const AllDayEventChip: React.FC<AllDayEventChipProps> = React.memo(
+  ({ item, isSelected, onSelectEvent, onOpenEventModal, onEventContextMenu }) => {
+    const ev = item.primary
+    return (
+      <button
+        type="button"
+        onClick={() => onSelectEvent(item)}
+        onDoubleClick={() => onOpenEventModal(item)}
+        onContextMenu={(e) => onEventContextMenu(e, item)}
+        className="cal-event-chip inline-flex w-full items-center gap-1.5 rounded-md border-l-[3px] px-2 py-1 text-left text-[11px] font-medium"
+        style={{
+          borderLeftColor: ev.accountColor,
+          background: isSelected
+            ? 'var(--bg-selected)'
+            : `color-mix(in srgb, ${ev.accountColor} 14%, var(--bg-elevated))`,
+          boxShadow: isSelected ? 'inset 0 0 0 1.5px var(--accent)' : 'none',
+          color: 'var(--text-primary)'
+        }}
+        title={
+          item.occurrences.length > 1
+            ? `${ev.title} · All day (${item.occurrences.map((o) => o.email).join(', ')})`
+            : `${ev.title} · All day`
+        }
+      >
+        <span className="truncate">{ev.title}</span>
+        {item.occurrences.length > 1 && (
+          <span className="ml-auto flex shrink-0 items-center gap-0.5">
+            {item.occurrences.map((o, idx) => (
+              <span
+                key={`${o.email}-${idx}`}
+                className="h-1.5 w-1.5 rounded-full"
+                style={{ background: o.color }}
+              />
+            ))}
+          </span>
+        )}
+      </button>
+    )
+  }
+)
+AllDayEventChip.displayName = 'AllDayEventChip'
+
+interface AllDayCellProps {
+  bucket: DayBucket
+  selectedEventId: string | null
+  onSelectEvent: (item: MergedCalendarEvent) => void
+  onOpenEventModal: (item: MergedCalendarEvent) => void
+  onEventContextMenu: (e: React.MouseEvent, item: MergedCalendarEvent) => void
+}
+
+const AllDayCell: React.FC<AllDayCellProps> = React.memo(
+  ({ bucket, selectedEventId, onSelectEvent, onOpenEventModal, onEventContextMenu }) => (
+    <div
+      className="flex max-h-[84px] flex-col gap-1 overflow-y-auto border-r p-1.5 last:border-r-0"
+      style={{
+        borderColor: 'var(--border-subtle)',
+        background: bucket.isToday
+          ? 'color-mix(in srgb, var(--accent) 4%, var(--bg-list))'
+          : 'transparent'
+      }}
+    >
+      {bucket.allDayEvents.map((item) => (
+        <AllDayEventChip
+          key={item.primary.id}
+          item={item}
+          isSelected={selectedEventId === item.primary.id}
+          onSelectEvent={onSelectEvent}
+          onOpenEventModal={onOpenEventModal}
+          onEventContextMenu={onEventContextMenu}
+        />
+      ))}
+    </div>
+  )
+)
+AllDayCell.displayName = 'AllDayCell'
+
+interface TimedEventChipProps {
+  positioned: PositionedEvent
+  isSelected: boolean
+  overlapping: MergedCalendarEvent[]
+  isCrossAccountConflict: boolean
+  localeKey: string
+  onSelectEvent: (item: MergedCalendarEvent) => void
+  onOpenEventModal: (item: MergedCalendarEvent) => void
+  onEventContextMenu: (e: React.MouseEvent, item: MergedCalendarEvent) => void
+}
+
+const TimedEventChip: React.FC<TimedEventChipProps> = React.memo(
+  ({
+    positioned,
+    isSelected,
+    overlapping,
+    isCrossAccountConflict,
+    localeKey,
+    onSelectEvent,
+    onOpenEventModal,
+    onEventContextMenu
+  }) => {
+    void localeKey
+    const { item, topPx, heightPx, col, colCount } = positioned
+    const ev = item.primary
+    const hasVideo = Boolean(extractMeetingUrl(ev))
+    const isCompact = heightPx < 42
+    const isTall = heightPx >= 72
+    const isCancelled = ev.status === 'cancelled'
+    const hasConflict = overlapping.length > 0
+    const widthPct = 100 / colCount
+    const leftPct = col * widthPct
+    const conflictSuffix = hasConflict
+      ? ` · Conflicts with ${overlapping.map((c) => c.primary.title).join(', ')}`
+      : ''
+
+    return (
+      <button
+        type="button"
+        onClick={(e) => {
+          e.stopPropagation()
+          onSelectEvent(item)
+        }}
+        onDoubleClick={(e) => {
+          e.stopPropagation()
+          onOpenEventModal(item)
+        }}
+        onContextMenu={(e) => onEventContextMenu(e, item)}
+        className="cal-event-chip absolute z-10 overflow-hidden rounded-lg border-l-[3px] px-2 py-1 text-left"
+        style={{
+          top: `${topPx}px`,
+          height: `${heightPx}px`,
+          left: `calc(${leftPct}% + 2px)`,
+          width: `calc(${widthPct}% - 5px)`,
+          borderLeftColor: ev.accountColor,
+          background: isSelected
+            ? 'var(--bg-selected)'
+            : `color-mix(in srgb, ${ev.accountColor} 12%, var(--bg-elevated))`,
+          boxShadow: isSelected
+            ? 'inset 0 0 0 1.5px var(--accent)'
+            : hasConflict
+              ? isCrossAccountConflict
+                ? 'inset 0 0 0 1px rgba(229, 164, 36, 0.58)'
+                : 'inset 0 0 0 1px rgba(229, 164, 36, 0.35)'
+              : 'inset 0 0 0 1px var(--border-subtle)',
+          opacity: isCancelled ? 0.58 : 1
+        }}
+        title={
+          item.occurrences.length > 1
+            ? `${ev.title} · ${formatTimeShort(ev.startAt)} – ${formatTimeShort(ev.endAt)} (${item.occurrences.map((o) => o.email).join(', ')})${conflictSuffix}`
+            : `${ev.title} · ${formatTimeShort(ev.startAt)} – ${formatTimeShort(ev.endAt)}${conflictSuffix}`
+        }
+      >
+        {isCompact ? (
+          <div className="flex h-full items-center justify-between gap-1">
+            <div className="flex min-w-0 items-center gap-1.5">
+              <span
+                className={`truncate text-[11.5px] font-semibold leading-none ${
+                  isCancelled ? 'line-through' : ''
+                }`}
+                style={{ color: 'var(--text-primary)' }}
+              >
+                {ev.title}
+              </span>
+              <span
+                className="shrink-0 text-[10px] tabular-nums"
+                style={{ color: 'var(--text-secondary)' }}
+              >
+                {formatTimeShort(ev.startAt)}
+              </span>
+            </div>
+            <span className="flex shrink-0 items-center gap-1">
+              {hasConflict && (
+                <AlertTriangle
+                  size={10}
+                  className="shrink-0"
+                  style={{ color: 'var(--warning)' }}
+                  aria-label="Scheduling conflict"
+                />
+              )}
+              {hasVideo && (
+                <Video size={10} className="shrink-0" style={{ color: 'var(--accent-text)' }} />
+              )}
+            </span>
+          </div>
+        ) : (
+          <div className="flex h-full flex-col">
+            <div className="flex items-start justify-between gap-1">
+              <span
+                className={`truncate text-[12px] font-semibold leading-tight ${
+                  isCancelled ? 'line-through' : ''
+                }`}
+                style={{ color: 'var(--text-primary)' }}
+              >
+                {ev.title}
+              </span>
+              <span className="flex shrink-0 items-center gap-1 pt-0.5">
+                {hasConflict && (
+                  <AlertTriangle
+                    size={11}
+                    style={{ color: 'var(--warning)' }}
+                    aria-label="Scheduling conflict"
+                  />
+                )}
+                {hasVideo && <Video size={11} style={{ color: 'var(--accent-text)' }} />}
+                {(ev.attachments?.length || 0) > 0 && (
+                  <Paperclip size={10} style={{ color: 'var(--text-muted)' }} />
+                )}
+                {item.occurrences.length > 1 && (
+                  <span className="flex items-center gap-0.5">
+                    {item.occurrences.map((o, idx) => (
+                      <span
+                        key={`${o.email}-${idx}`}
+                        className="h-1.5 w-1.5 rounded-full"
+                        style={{ background: o.color }}
+                      />
+                    ))}
+                  </span>
+                )}
+              </span>
+            </div>
+            <div
+              className="mt-0.5 truncate text-[10.5px] tabular-nums"
+              style={{ color: 'var(--text-secondary)' }}
+            >
+              {formatTimeShort(ev.startAt)} – {formatTimeShort(ev.endAt)}
+            </div>
+            {isTall && ev.location && (
+              <div className="mt-0.5 truncate text-[10.5px]" style={{ color: 'var(--text-muted)' }}>
+                {ev.location}
+              </div>
+            )}
+          </div>
+        )}
+      </button>
+    )
+  }
+)
+TimedEventChip.displayName = 'TimedEventChip'
+
+interface TimeGridDayColumnProps {
+  bucket: DayBucket
+  selectedEventId: string | null
+  locale: string | undefined
+  localeKey: string
+  onCreateAtSlot: (date: Date, hour: number) => void
+  onSelectEvent: (item: MergedCalendarEvent) => void
+  onOpenEventModal: (item: MergedCalendarEvent) => void
+  onEventContextMenu: (e: React.MouseEvent, item: MergedCalendarEvent) => void
+}
+
+const TimeGridDayColumn: React.FC<TimeGridDayColumnProps> = React.memo(
+  ({
+    bucket,
+    selectedEventId,
+    locale,
+    localeKey,
+    onCreateAtSlot,
+    onSelectEvent,
+    onOpenEventModal,
+    onEventContextMenu
+  }) => (
+    <div
+      className="relative border-r last:border-r-0"
+      style={{
+        borderColor: 'var(--border-subtle)',
+        background: bucket.isToday
+          ? 'color-mix(in srgb, var(--accent) 3%, var(--bg-main))'
+          : 'var(--bg-main)'
+      }}
+    >
+      {/* Hour & Half-Hour Gridlines (clickable to create event at that hour) */}
+      {HOURS.map((h) => (
+        <div
+          key={h}
+          onDoubleClick={() => onCreateAtSlot(bucket.date, h)}
+          className="group relative border-b"
+          style={{
+            height: `${HOUR_HEIGHT}px`,
+            borderColor: 'var(--border-subtle)'
+          }}
+          title={`Double-click to add event at ${formatHourLabel(h, locale)}`}
+        >
+          <div
+            className="pointer-events-none absolute right-0 left-0 border-b border-dashed"
+            style={{
+              top: `${HOUR_HEIGHT / 2}px`,
+              borderColor: 'var(--border-subtle)',
+              opacity: 0.45
+            }}
+          />
+        </div>
+      ))}
+
+      {/* Current-Time Needle on Today's Column */}
+      {bucket.isToday && <CurrentTimeNeedle />}
+
+      {/* Positioned Event Cards */}
+      {bucket.positioned.map((pos) => {
+        const evId = pos.item.primary.id
+        return (
+          <TimedEventChip
+            key={evId}
+            positioned={pos}
+            isSelected={selectedEventId === evId}
+            overlapping={bucket.conflicts.conflictsByEventId.get(evId) || EMPTY_MERGED_EVENTS}
+            isCrossAccountConflict={bucket.conflicts.crossAccountEventIds.has(evId)}
+            localeKey={localeKey}
+            onSelectEvent={onSelectEvent}
+            onOpenEventModal={onOpenEventModal}
+            onEventContextMenu={onEventContextMenu}
+          />
+        )
+      })}
+    </div>
+  )
+)
+TimeGridDayColumn.displayName = 'TimeGridDayColumn'
+
+interface CalendarTimeGridProps {
+  mode: 'day' | 'week'
+  dayBuckets: DayBucket[]
+  anyAllDay: boolean
+  todayVisible: boolean
+  selectedEventId: string | null
+  tzShort: string
+  locale: string | undefined
+  localeKey: string
+  scrollRef: React.RefObject<HTMLDivElement | null>
+  onOpenDay: (date: Date) => void
+  onCreateAtSlot: (date: Date, hour: number) => void
+  onSelectEvent: (item: MergedCalendarEvent) => void
+  onOpenEventModal: (item: MergedCalendarEvent) => void
+  onEventContextMenu: (e: React.MouseEvent, item: MergedCalendarEvent) => void
+}
+
+const CalendarTimeGrid: React.FC<CalendarTimeGridProps> = React.memo(
+  ({
+    mode,
+    dayBuckets,
+    anyAllDay,
+    todayVisible,
+    selectedEventId,
+    tzShort,
+    locale,
+    localeKey,
+    scrollRef,
+    onOpenDay,
+    onCreateAtSlot,
+    onSelectEvent,
+    onOpenEventModal,
+    onEventContextMenu
+  }) => (
+    <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+      {/* Sticky Day Column Headers */}
+      <div
+        className="flex shrink-0 border-b"
+        style={{ borderColor: 'var(--border-subtle)', background: 'var(--bg-list)' }}
+      >
+        <div
+          className="flex w-[62px] shrink-0 items-end justify-end border-r pr-2.5 pb-2 text-[10px] font-medium tabular-nums"
+          style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-muted)' }}
+        >
+          {tzShort}
+        </div>
+        <div className={`grid flex-1 ${mode === 'day' ? 'grid-cols-1' : 'grid-cols-7'}`}>
+          {dayBuckets.map((bucket) => (
+            <div
+              key={bucket.dayStart}
+              className="flex items-center justify-between border-r px-3 py-2 last:border-r-0"
+              style={{
+                borderColor: 'var(--border-subtle)',
+                background: bucket.isToday
+                  ? 'color-mix(in srgb, var(--accent) 6%, var(--bg-list))'
+                  : 'transparent'
+              }}
+            >
+              <div className="flex items-center gap-2">
+                <span
+                  className="text-[11px] font-semibold uppercase tracking-[0.05em]"
+                  style={{
+                    color: bucket.isToday ? 'var(--accent-text)' : 'var(--text-muted)'
+                  }}
+                >
+                  {weekdayName(bucket.date.getDay(), locale, 'short')}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (mode === 'week') onOpenDay(bucket.date)
+                  }}
+                  title={mode === 'week' ? 'Open day view' : undefined}
+                  className={`flex h-7 min-w-7 items-center justify-center rounded-full px-1.5 text-[13px] font-semibold tabular-nums transition ${
+                    mode === 'week' ? 'hover:bg-[var(--bg-hover)]' : ''
+                  }`}
+                  style={{
+                    background: bucket.isToday ? 'var(--accent-btn)' : 'transparent',
+                    color: bucket.isToday ? '#ffffff' : 'var(--text-primary)'
+                  }}
+                >
+                  {bucket.date.getDate()}
+                </button>
+              </div>
+              <div className="flex items-center gap-1.5">
+                {bucket.conflicts.conflictPairCount > 0 && (
+                  <span
+                    className="inline-flex items-center gap-1 rounded-full px-1.5 py-0.5 text-[10px] font-semibold tabular-nums"
+                    style={{
+                      background: 'var(--warning-soft)',
+                      color: 'var(--warning)'
+                    }}
+                    title={
+                      bucket.conflicts.crossAccountPairCount > 0
+                        ? `${bucket.conflicts.conflictPairCount} scheduling conflict${bucket.conflicts.conflictPairCount === 1 ? '' : 's'} (${bucket.conflicts.crossAccountPairCount} across accounts)`
+                        : `${bucket.conflicts.conflictPairCount} scheduling conflict${bucket.conflicts.conflictPairCount === 1 ? '' : 's'}`
+                    }
+                  >
+                    <AlertTriangle size={10} />
+                    {bucket.conflicts.conflictPairCount}
+                  </span>
+                )}
+                {bucket.allItems.length > 0 && (
+                  <span
+                    className="text-[10.5px] font-medium tabular-nums"
+                    style={{ color: 'var(--text-muted)' }}
+                  >
+                    {bucket.allItems.length}
+                  </span>
+                )}
+              </div>
+            </div>
+          ))}
+        </div>
+      </div>
+
+      {/* Sticky All-Day Row */}
+      {anyAllDay && (
+        <div
+          className="flex shrink-0 border-b"
+          style={{ borderColor: 'var(--border-subtle)', background: 'var(--bg-list)' }}
+        >
+          <div
+            className="flex w-[62px] shrink-0 items-center justify-end border-r pr-2.5 text-[10px] font-medium"
+            style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-muted)' }}
+          >
+            All day
+          </div>
+          <div className={`grid flex-1 ${mode === 'day' ? 'grid-cols-1' : 'grid-cols-7'}`}>
+            {dayBuckets.map((bucket) => (
+              <AllDayCell
+                key={bucket.dayStart}
+                bucket={bucket}
+                selectedEventId={
+                  selectedEventId && bucket.allDayEventIds.has(selectedEventId)
+                    ? selectedEventId
+                    : null
+                }
+                onSelectEvent={onSelectEvent}
+                onOpenEventModal={onOpenEventModal}
+                onEventContextMenu={onEventContextMenu}
+              />
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Scrollable 24-Hour Time Grid */}
+      <div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto">
+        <div className="relative flex" style={{ height: `${HOURS.length * HOUR_HEIGHT}px` }}>
+          {/* Left Hour Gutter */}
+          <div
+            className="relative w-[62px] shrink-0 select-none border-r"
+            style={{ borderColor: 'var(--border-subtle)', background: 'var(--bg-list)' }}
+          >
+            {HOURS.map((h) => (
+              <div
+                key={h}
+                className="absolute right-2.5 text-[10.5px] font-medium tabular-nums"
+                style={{
+                  top: `${h * HOUR_HEIGHT - 7}px`,
+                  color: 'var(--text-muted)',
+                  opacity: h === 0 ? 0 : 0.85
+                }}
+              >
+                {formatHourLabel(h, locale)}
+              </div>
+            ))}
+
+            {/* Current Time Pill in Gutter */}
+            {todayVisible && <CurrentTimeGutterPill localeKey={localeKey} />}
+          </div>
+
+          {/* Day Columns */}
+          <div className={`relative grid flex-1 ${mode === 'day' ? 'grid-cols-1' : 'grid-cols-7'}`}>
+            {dayBuckets.map((bucket) => (
+              <TimeGridDayColumn
+                key={bucket.dayStart}
+                bucket={bucket}
+                selectedEventId={
+                  selectedEventId && bucket.timedEventIds.has(selectedEventId)
+                    ? selectedEventId
+                    : null
+                }
+                locale={locale}
+                localeKey={localeKey}
+                onCreateAtSlot={onCreateAtSlot}
+                onSelectEvent={onSelectEvent}
+                onOpenEventModal={onOpenEventModal}
+                onEventContextMenu={onEventContextMenu}
+              />
+            ))}
+          </div>
+        </div>
+      </div>
+    </div>
+  )
+)
+CalendarTimeGrid.displayName = 'CalendarTimeGrid'
+
 export const CalendarView: React.FC = () => {
   const {
     accounts,
     activeAccountIds,
     pendingCalendarDraft,
-    clearCalendarDraft,
     pendingCalendarEvent,
-    clearPendingCalendarEvent,
     pendingDeletedCalendarEventIds,
+    confirmDialogOpen,
+    dateFormat,
+    firstDayOfWeekSetting,
+    clearCalendarDraft,
+    clearPendingCalendarEvent,
     queueCalendarEventDelete,
-    confirmDialog,
     openConfirm,
     selectAllAccounts,
     showToast,
     refreshTodayEvents,
     refreshAll
-  } = useAppStore()
+  } = useAppStore(
+    useShallow((s) => ({
+      accounts: s.accounts,
+      activeAccountIds: s.activeAccountIds,
+      pendingCalendarDraft: s.pendingCalendarDraft,
+      pendingCalendarEvent: s.pendingCalendarEvent,
+      pendingDeletedCalendarEventIds: s.pendingDeletedCalendarEventIds,
+      confirmDialogOpen: Boolean(s.confirmDialog),
+      dateFormat: s.settings?.dateFormat,
+      firstDayOfWeekSetting: s.settings?.firstDayOfWeek,
+      clearCalendarDraft: s.clearCalendarDraft,
+      clearPendingCalendarEvent: s.clearPendingCalendarEvent,
+      queueCalendarEventDelete: s.queueCalendarEventDelete,
+      openConfirm: s.openConfirm,
+      selectAllAccounts: s.selectAllAccounts,
+      showToast: s.showToast,
+      refreshTodayEvents: s.refreshTodayEvents,
+      refreshAll: s.refreshAll
+    }))
+  )
 
   const [mode, setMode] = useState<CalMode>('week')
   const [anchor, setAnchor] = useState<Date>(() => startOfDay(new Date()))
@@ -102,12 +1209,11 @@ export const CalendarView: React.FC = () => {
   const [syncBannerDismissed, setSyncBannerDismissed] = useState(false)
   const [selectedEvent, setSelectedEvent] = useState<MergedCalendarEvent | null>(null)
   const [detailModalOpen, setDetailModalOpen] = useState(false)
-  const [paneHeightPct, setPaneHeightPct] = useState(DEFAULT_PANE_HEIGHT_PCT)
-  const [isResizingPane, setIsResizingPane] = useState(false)
+  const [paneHeightPct, setPaneHeightPct] = useState<number>(() => readSavedPaneHeightPct())
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null)
   const [mergeDuplicates, setMergeDuplicates] = useState(true)
   const [rsvpPending, setRsvpPending] = useState<RsvpResponse | null>(null)
-  const [now, setNow] = useState(() => new Date())
+  const [todayStartMs, setTodayStartMs] = useState<number>(() => startOfDay(new Date()).getTime())
 
   // Modals
   const [editorState, setEditorState] = useState<{
@@ -127,33 +1233,59 @@ export const CalendarView: React.FC = () => {
   const [exportingIcs, setExportingIcs] = useState(false)
 
   const splitContainerRef = useRef<HTMLDivElement | null>(null)
+  const detailPaneRef = useRef<HTMLElement | null>(null)
   const timeGridScrollRef = useRef<HTMLDivElement | null>(null)
   const hasAutoScrolledRef = useRef(false)
   const pendingSelectTimerRef = useRef<number | null>(null)
+  const activeResizeCleanupRef = useRef<(() => void) | null>(null)
 
   useEffect(() => {
     return () => {
       if (pendingSelectTimerRef.current !== null) {
         window.clearTimeout(pendingSelectTimerRef.current)
       }
+      activeResizeCleanupRef.current?.()
     }
   }, [])
 
   const imapAccounts = useMemo(() => accounts.filter((a) => a.provider === 'imap' && !a.isDemo), [accounts])
   const importTargetAccounts = imapAccounts.length > 0 ? imapAccounts : accounts
-  const accountPriority = useMemo(() => new Map(accounts.map((a, idx) => [a.id, idx])), [accounts])
+  const accountIdsKey = useMemo(() => accounts.map((a) => a.id).join('\0'), [accounts])
+  const accountPriority = useMemo(() => {
+    const map = new Map<string, number>()
+    if (!accountIdsKey) return map
+    const ids = accountIdsKey.split('\0')
+    for (let i = 0; i < ids.length; i += 1) {
+      map.set(ids[i], i)
+    }
+    return map
+  }, [accountIdsKey])
   const rankOf = useCallback(
     (id: string) => (accountPriority.has(id) ? accountPriority.get(id)! : Number.MAX_SAFE_INTEGER),
     [accountPriority]
   )
-  const tzShort = useMemo(() => getLocalTzShort(), [])
+
+  // Follow Settings; read on render whenever dateFormat / firstDayOfWeekSetting change
+  void dateFormat
+  void firstDayOfWeekSetting
+  const weekStart = firstDayOfWeek()
+  const locale = calendarLocale()
+  const regLocale = regionLocale()
+  const localeKey = `${locale ?? ''}|${regLocale ?? ''}|${dateFormat ?? ''}`
+  const tzShort = useMemo(() => getLocalTzShort(locale), [locale])
 
   const { ref: zoomRef, zoom, zoomBadge } = usePaneZoom<HTMLDivElement>('calendar')
+  const zoomValueRef = useRef(zoom)
+  zoomValueRef.current = zoom
+  const paneHeightPctRef = useRef(paneHeightPct)
+  paneHeightPctRef.current = paneHeightPct
 
-  // Live current-time clock for the time needle
+  // Only roll over `todayStartMs` at midnight; the minute-level time needle lives in leaf components
   useEffect(() => {
-    const id = window.setInterval(() => setNow(new Date()), 60_000)
-    return () => window.clearInterval(id)
+    return subscribeMinuteClock(() => {
+      const next = startOfDay(new Date()).getTime()
+      setTodayStartMs((prev) => (prev === next ? prev : next))
+    })
   }, [])
 
   // Auto-scroll time grid to a clean whole-hour boundary (avoiding clipped top events)
@@ -174,7 +1306,7 @@ export const CalendarView: React.FC = () => {
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return
-      if (confirmDialog || editorState) return
+      if (confirmDialogOpen || editorState) return
       if (contextMenu) {
         setContextMenu(null)
         return
@@ -193,9 +1325,11 @@ export const CalendarView: React.FC = () => {
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [confirmDialog, editorState, contextMenu, importOpen, detailModalOpen, selectedEvent])
+  }, [confirmDialogOpen, editorState, contextMenu, importOpen, detailModalOpen, selectedEvent])
 
   const defaultAccountId = activeAccountIds[0] || accounts[0]?.id || ''
+  const defaultAccountIdRef = useRef(defaultAccountId)
+  defaultAccountIdRef.current = defaultAccountId
 
   useEffect(() => {
     if (importTargetAccounts.length > 0 && !importTargetAccounts.some((a) => a.id === importAccountId)) {
@@ -229,10 +1363,6 @@ export const CalendarView: React.FC = () => {
     if (!pendingCalendarEvent) return
     setAnchor(startOfDay(new Date(pendingCalendarEvent.startAt)))
   }, [pendingCalendarEvent])
-
-  // Both follow Settings; read on every render so a change there shows at once
-  const weekStart = firstDayOfWeek()
-  const locale = calendarLocale()
 
   const { start, end, days } = useMemo(() => {
     if (mode === 'day') {
@@ -450,52 +1580,54 @@ export const CalendarView: React.FC = () => {
     [accounts, events, openConfirm, scheduleEventDeletion]
   )
 
-  const openCreateAtSlot = useCallback(
-    (day: Date, hour = 10) => {
-      const pad2 = (n: number) => String(n).padStart(2, '0')
-      const clampedStart = Math.max(0, Math.min(23, hour))
-      const clampedEnd = Math.min(23, clampedStart + 1)
-      const localDate = formatLocalDateInput(day)
-      setEditorState({
-        mode: 'create',
-        initialValues: {
-          title: '',
-          accountId: defaultAccountId,
-          allDay: false,
-          dateStr: localDate,
-          endDateStr: localDate,
-          startTime: `${pad2(clampedStart)}:00`,
-          endTime: clampedStart === 23 ? '23:55' : `${pad2(clampedEnd)}:00`,
-          attendees: [],
-          location: '',
-          description: ''
-        },
-        editingItem: null
-      })
-    },
-    [defaultAccountId]
-  )
+  const openCreateAtSlot = useCallback((day: Date, hour = 10) => {
+    const pad2 = (n: number) => String(n).padStart(2, '0')
+    const clampedStart = Math.max(0, Math.min(23, hour))
+    const clampedEnd = Math.min(23, clampedStart + 1)
+    const localDate = formatLocalDateInput(day)
+    setEditorState({
+      mode: 'create',
+      initialValues: {
+        title: '',
+        accountId: defaultAccountIdRef.current,
+        allDay: false,
+        dateStr: localDate,
+        endDateStr: localDate,
+        startTime: `${pad2(clampedStart)}:00`,
+        endTime: clampedStart === 23 ? '23:55' : `${pad2(clampedEnd)}:00`,
+        attendees: [],
+        location: '',
+        description: ''
+      },
+      editingItem: null
+    })
+  }, [])
+
+  const handleOpenDay = useCallback((date: Date) => {
+    setAnchor(startOfDay(date))
+    setMode('day')
+  }, [])
+
+  const selectedEventRef = useRef<MergedCalendarEvent | null>(null)
+  selectedEventRef.current = selectedEvent
 
   // Single-click selects & opens bottom details pane (brief delay only when pane is closed
   // so a double-click on a lower-viewport event isn't occluded before click 2 lands);
   // double-click immediately promotes to the full detail modal.
-  const handleSelectEvent = useCallback(
-    (item: MergedCalendarEvent) => {
-      if (pendingSelectTimerRef.current !== null) {
-        window.clearTimeout(pendingSelectTimerRef.current)
-        pendingSelectTimerRef.current = null
-      }
-      if (selectedEvent !== null) {
-        setSelectedEvent(item)
-        return
-      }
-      pendingSelectTimerRef.current = window.setTimeout(() => {
-        pendingSelectTimerRef.current = null
-        setSelectedEvent(item)
-      }, 190)
-    },
-    [selectedEvent]
-  )
+  const handleSelectEvent = useCallback((item: MergedCalendarEvent) => {
+    if (pendingSelectTimerRef.current !== null) {
+      window.clearTimeout(pendingSelectTimerRef.current)
+      pendingSelectTimerRef.current = null
+    }
+    if (selectedEventRef.current !== null) {
+      setSelectedEvent(item)
+      return
+    }
+    pendingSelectTimerRef.current = window.setTimeout(() => {
+      pendingSelectTimerRef.current = null
+      setSelectedEvent(item)
+    }, 190)
+  }, [])
 
   const handleOpenEventModal = useCallback((item: MergedCalendarEvent) => {
     if (pendingSelectTimerRef.current !== null) {
@@ -506,40 +1638,80 @@ export const CalendarView: React.FC = () => {
     setDetailModalOpen(true)
   }, [])
 
-  // Drag-to-resize bottom details pane
-  const handleStartResizePane = useCallback(
-    (e: React.MouseEvent) => {
-      e.preventDefault()
-      const container = splitContainerRef.current
-      if (!container) return
-      const startY = e.clientY
-      const startPct = paneHeightPct
-      const containerHeight = container.getBoundingClientRect().height
-      if (containerHeight <= 0) return
+  // Drag-to-resize bottom details pane: mutate container DOM height directly on mousemove
+  // for 0 React re-renders during drag, then commit clamped percentage to state + localStorage once on mouseup.
+  const handleStartResizePane = useCallback((e: React.MouseEvent) => {
+    e.preventDefault()
+    const container = splitContainerRef.current
+    if (!container) return
+    const startY = e.clientY
+    const startPct = paneHeightPctRef.current
+    const containerHeight = container.getBoundingClientRect().height
+    if (containerHeight <= 0) return
 
-      setIsResizingPane(true)
-      document.body.style.cursor = 'row-resize'
-      document.body.style.userSelect = 'none'
+    activeResizeCleanupRef.current?.()
 
-      const onMove = (moveEvt: MouseEvent) => {
-        const deltaY = (startY - moveEvt.clientY) / (zoom || 1)
-        const deltaPct = (deltaY / (containerHeight / (zoom || 1))) * 100
-        const nextPct = Math.max(MIN_PANE_HEIGHT_PCT, Math.min(MAX_PANE_HEIGHT_PCT, startPct + deltaPct))
-        setPaneHeightPct(nextPct)
+    const scale = zoomValueRef.current || 1
+    const splitterEl = e.currentTarget as HTMLElement
+    const paneEl = detailPaneRef.current ?? (splitterEl.closest('section') as HTMLElement | null)
+    let latestPct = startPct
+
+    splitterEl.dataset.resizing = 'true'
+    document.body.style.cursor = 'row-resize'
+    document.body.style.userSelect = 'none'
+
+    const onMove = (moveEvt: MouseEvent) => {
+      const deltaY = (startY - moveEvt.clientY) / scale
+      const deltaPct = (deltaY / (containerHeight / scale)) * 100
+      latestPct = clampPaneHeightPct(startPct + deltaPct)
+      if (paneEl) {
+        paneEl.style.height = `${latestPct}%`
       }
+    }
 
-      const onUp = () => {
-        setIsResizingPane(false)
-        document.body.style.cursor = ''
-        document.body.style.userSelect = ''
-        window.removeEventListener('mousemove', onMove)
-        window.removeEventListener('mouseup', onUp)
+    const cleanup = (commit: boolean) => {
+      splitterEl.dataset.resizing = 'false'
+      document.body.style.cursor = ''
+      document.body.style.userSelect = ''
+      window.removeEventListener('mousemove', onMove)
+      window.removeEventListener('mouseup', onUp)
+      activeResizeCleanupRef.current = null
+      if (commit) {
+        paneHeightPctRef.current = latestPct
+        if (paneEl) {
+          paneEl.style.height = `${latestPct}%`
+        }
+        setPaneHeightPct(latestPct)
+        savePaneHeightPct(latestPct)
       }
+    }
 
-      window.addEventListener('mousemove', onMove)
-      window.addEventListener('mouseup', onUp)
+    const onUp = () => cleanup(true)
+
+    activeResizeCleanupRef.current = () => cleanup(false)
+    window.addEventListener('mousemove', onMove)
+    window.addEventListener('mouseup', onUp)
+  }, [])
+
+  const handleResetResizePane = useCallback(() => {
+    paneHeightPctRef.current = DEFAULT_PANE_HEIGHT_PCT
+    if (detailPaneRef.current) {
+      detailPaneRef.current.style.height = `${DEFAULT_PANE_HEIGHT_PCT}%`
+    }
+    setPaneHeightPct(DEFAULT_PANE_HEIGHT_PCT)
+    savePaneHeightPct(DEFAULT_PANE_HEIGHT_PCT)
+  }, [])
+
+  const handleExpandModal = useCallback(() => setDetailModalOpen(true), [])
+  const handleCloseDetailPane = useCallback(() => {
+    setSelectedEvent(null)
+    setDetailModalOpen(false)
+  }, [])
+  const handleCopyVoid = useCallback(
+    (text: string, msg: string) => {
+      void handleCopy(text, msg)
     },
-    [paneHeightPct, zoom]
+    [handleCopy]
   )
 
   const openEventContextMenu = (e: React.MouseEvent, item: MergedCalendarEvent) => {
@@ -618,6 +1790,12 @@ export const CalendarView: React.FC = () => {
 
     setContextMenu({ x: e.clientX, y: e.clientY, items })
   }
+
+  const openEventContextMenuRef = useRef(openEventContextMenu)
+  openEventContextMenuRef.current = openEventContextMenu
+  const handleEventContextMenu = useCallback((e: React.MouseEvent, item: MergedCalendarEvent) => {
+    openEventContextMenuRef.current(e, item)
+  }, [])
 
   const handleSync = async () => {
     setSyncing(true)
@@ -934,29 +2112,26 @@ export const CalendarView: React.FC = () => {
 
   const headerTitle = useMemo(() => {
     if (mode === 'day') {
-      return anchor.toLocaleDateString(locale, {
-        weekday: 'long',
-        month: 'long',
-        day: 'numeric',
-        year: 'numeric'
-      })
+      return getCachedDateTimeFormat(locale, 'header-day', HEADER_DAY_FMT).format(anchor)
     }
     if (mode === 'agenda') {
       const firstDay = days[0]
       const lastDay = days[days.length - 1]
-      return `Agenda · ${firstDay.toLocaleDateString(locale, { month: 'short', day: 'numeric' })} – ${lastDay.toLocaleDateString(locale, { month: 'short', day: 'numeric' })}`
+      const fmt = getCachedDateTimeFormat(locale, 'header-agenda', HEADER_AGENDA_FMT)
+      return `Agenda · ${fmt.format(firstDay)} – ${fmt.format(lastDay)}`
     }
     if (mode === 'week') {
       const firstDay = days[0]
       const lastDay = days[days.length - 1]
+      const sameMonth = firstDay.getMonth() === lastDay.getMonth()
       // formatRange puts day, month and year in the order the region uses
-      return new Intl.DateTimeFormat(locale, {
-        month: firstDay.getMonth() === lastDay.getMonth() ? 'long' : 'short',
-        day: 'numeric',
-        year: 'numeric'
-      }).formatRange(firstDay, lastDay)
+      return getCachedDateTimeFormat(
+        locale,
+        sameMonth ? 'header-week-same' : 'header-week-cross',
+        sameMonth ? WEEK_RANGE_SAME_MONTH_FMT : WEEK_RANGE_CROSS_MONTH_FMT
+      ).formatRange(firstDay, lastDay)
     }
-    return anchor.toLocaleDateString(locale, { month: 'long', year: 'numeric' })
+    return getCachedDateTimeFormat(locale, 'header-month', HEADER_MONTH_FMT).format(anchor)
   }, [mode, anchor, days, locale])
 
   const visibleEvents = useMemo(
@@ -967,18 +2142,65 @@ export const CalendarView: React.FC = () => {
     [events, pendingDeletedCalendarEventIds]
   )
 
-  const allMergedEvents = useMemo(
-    () => mergeDuplicateEvents(visibleEvents as RichCalendarEvent[], accountPriority),
-    [visibleEvents, accountPriority]
-  )
+  // Compute allMergedEvents lazily only when EventEditorModal needs it, caching by (visibleEvents, accountPriority)
+  const isEditorOpen = editorState !== null
+  const cachedAllMergedRef = useRef<{
+    visibleEvents: CalendarEvent[]
+    accountPriority: Map<string, number>
+    result: MergedCalendarEvent[]
+  } | null>(null)
 
-  // Precompute per-day all-day and timed events
-  const dayBuckets = useMemo(() => {
-    return days.map((d) => {
-      const dayStartDate = startOfDay(d)
-      const dayStart = dayStartDate.getTime()
-      const dayEnd = addDays(dayStartDate, 1).getTime()
-      const rawDayEvents = visibleEvents.filter((ev) => ev.endAt > dayStart && ev.startAt < dayEnd) as RichCalendarEvent[]
+  const allMergedEvents = useMemo(() => {
+    const cached = cachedAllMergedRef.current
+    if (cached && (cached.visibleEvents !== visibleEvents || cached.accountPriority !== accountPriority)) {
+      cachedAllMergedRef.current = null
+    }
+    if (!isEditorOpen) return EMPTY_MERGED_EVENTS
+    if (cachedAllMergedRef.current) return cachedAllMergedRef.current.result
+    const result = mergeDuplicateEvents(visibleEvents as RichCalendarEvent[], accountPriority)
+    cachedAllMergedRef.current = { visibleEvents, accountPriority, result }
+    return result
+  }, [isEditorOpen, visibleEvents, accountPriority])
+
+  const anchorMonth = anchor.getMonth()
+  const needsTimeLayout = mode === 'day' || mode === 'week'
+
+  // Precompute per-day all-day and timed events without invalidating on 60s clock ticks
+  const dayBuckets = useMemo<DayBucket[]>(() => {
+    const dayCount = days.length
+    const dayStarts = new Array<number>(dayCount)
+    const dayEnds = new Array<number>(dayCount)
+    const rawByDay: RichCalendarEvent[][] = new Array(dayCount)
+    for (let i = 0; i < dayCount; i += 1) {
+      const dayStartDate = startOfDay(days[i])
+      dayStarts[i] = dayStartDate.getTime()
+      dayEnds[i] = addDays(dayStartDate, 1).getTime()
+      rawByDay[i] = []
+    }
+
+    if (dayCount > 0) {
+      const rangeStart = dayStarts[0]
+      const rangeEnd = dayEnds[dayCount - 1]
+      for (let i = 0; i < visibleEvents.length; i += 1) {
+        const ev = visibleEvents[i] as RichCalendarEvent
+        if (ev.endAt <= rangeStart || ev.startAt >= rangeEnd) continue
+        // Binary search for first day where dayEnds[idx] > ev.startAt (DST-safe)
+        let lo = 0
+        let hi = dayCount
+        while (lo < hi) {
+          const mid = (lo + hi) >>> 1
+          if (dayEnds[mid] <= ev.startAt) lo = mid + 1
+          else hi = mid
+        }
+        for (let dIdx = lo; dIdx < dayCount && dayStarts[dIdx] < ev.endAt; dIdx += 1) {
+          rawByDay[dIdx].push(ev)
+        }
+      }
+    }
+
+    return days.map((d, idx) => {
+      const dayStart = dayStarts[idx]
+      const rawDayEvents = rawByDay[idx]
       const combined: MergedCalendarEvent[] = mergeDuplicates
         ? mergeDuplicateEvents(rawDayEvents, accountPriority)
         : rawDayEvents.map((ev) => ({
@@ -1015,21 +2237,45 @@ export const CalendarView: React.FC = () => {
           return a.primary.title.localeCompare(b.primary.title)
         })
 
-      const positioned = layoutDayTimedEvents(timedEvents, dayStart, HOUR_HEIGHT)
+      const allItems =
+        allDayEvents.length === 0
+          ? timedEvents
+          : timedEvents.length === 0
+            ? allDayEvents
+            : [...allDayEvents, ...timedEvents]
+
+      const allDayEventIds = new Set<string>()
+      for (const item of allDayEvents) allDayEventIds.add(item.primary.id)
+      const timedEventIds = new Set<string>()
+      for (const item of timedEvents) timedEventIds.add(item.primary.id)
+      const allEventIds =
+        allDayEventIds.size === 0
+          ? timedEventIds
+          : timedEventIds.size === 0
+            ? allDayEventIds
+            : new Set<string>([...allDayEventIds, ...timedEventIds])
+
+      const positioned = needsTimeLayout
+        ? layoutDayTimedEvents(timedEvents, dayStart, HOUR_HEIGHT)
+        : EMPTY_POSITIONED_EVENTS
       const conflicts = detectDayConflicts(timedEvents)
 
       return {
         date: d,
         dayStart,
-        isToday: isSameDay(d, now),
-        isCurrentMonth: d.getMonth() === anchor.getMonth(),
+        isToday: dayStart === todayStartMs,
+        isCurrentMonth: d.getMonth() === anchorMonth,
         allDayEvents,
         timedEvents,
+        allItems,
         positioned,
-        conflicts
+        conflicts,
+        allEventIds,
+        allDayEventIds,
+        timedEventIds
       }
     })
-  }, [days, visibleEvents, mergeDuplicates, accountPriority, rankOf, now, anchor])
+  }, [days, visibleEvents, mergeDuplicates, accountPriority, rankOf, todayStartMs, anchorMonth, needsTimeLayout])
 
   // Select deep-linked event once dayBuckets for its date have loaded
   useEffect(() => {
@@ -1055,13 +2301,15 @@ export const CalendarView: React.FC = () => {
   // Keep selectedEvent fresh from post-merge dayBuckets on background sync so merged
   // fields (meetingUrl, descriptionHtml, organizer, htmlLink, attendees, attachments, occurrences) are preserved.
   useEffect(() => {
-    if (!selectedEvent) return
-    const targetId = selectedEvent.primary.id
+    const current = selectedEventRef.current
+    if (!current) return
+    const targetId = current.primary.id
     for (const bucket of dayBuckets) {
+      if (!bucket.allEventIds.has(targetId)) continue
       const match =
         bucket.allDayEvents.find((m) => m.primary.id === targetId) ||
         bucket.timedEvents.find((m) => m.primary.id === targetId)
-      if (match) {
+      if (match && match !== current) {
         setSelectedEvent(match)
         return
       }
@@ -1070,8 +2318,7 @@ export const CalendarView: React.FC = () => {
 
   const anyAllDay = useMemo(() => dayBuckets.some((b) => b.allDayEvents.length > 0), [dayBuckets])
   const todayVisible = useMemo(() => dayBuckets.some((b) => b.isToday), [dayBuckets])
-  const nowMinutes = now.getHours() * 60 + now.getMinutes()
-  const nowTopPx = (nowMinutes / 60) * HOUR_HEIGHT
+  const selectedEventId = selectedEvent?.primary.id ?? null
 
   return (
     <div
@@ -1285,690 +2532,43 @@ export const CalendarView: React.FC = () => {
           {/* Calendar Surface */}
           <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
             {mode === 'agenda' ? (
-              /* ===================== AGENDA VIEW ===================== */
-              <div className="flex-1 overflow-y-auto px-4 py-5 sm:px-6">
-                <div className="mx-auto max-w-[780px] space-y-5">
-                  {(() => {
-                    const nonEmptyBuckets = dayBuckets.filter((b) => b.allDayEvents.length > 0 || b.timedEvents.length > 0)
-                    if (nonEmptyBuckets.length === 0) {
-                      return (
-                        <div className="mt-16 text-center">
-                          <CalendarIcon size={32} className="mx-auto" style={{ color: 'var(--text-muted)' }} />
-                          <p className="mt-3 text-[13.5px]" style={{ color: 'var(--text-secondary)' }}>
-                            No events scheduled in this 30-day window.
-                          </p>
-                        </div>
-                      )
-                    }
-                    return nonEmptyBuckets.map((bucket) => {
-                      const items = [...bucket.allDayEvents, ...bucket.timedEvents]
-                      const dayLabel = bucket.isToday
-                        ? `Today · ${bucket.date.toLocaleDateString(calendarLocale(), { weekday: 'short', month: 'short', day: 'numeric' })}`
-                        : bucket.date.toLocaleDateString(calendarLocale(), { weekday: 'long', month: 'short', day: 'numeric' })
-                      return (
-                        <section key={bucket.dayStart}>
-                          <div className="mb-2 flex items-center justify-between">
-                            <h3
-                              className="text-[12px] font-semibold uppercase tracking-[0.04em]"
-                              style={{ color: bucket.isToday ? 'var(--accent-text)' : 'var(--text-muted)' }}
-                            >
-                              {dayLabel}
-                            </h3>
-                            <div className="flex items-center gap-2">
-                              {bucket.conflicts.conflictPairCount > 0 && (
-                                <span
-                                  className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-semibold tabular-nums"
-                                  style={{
-                                    background: 'var(--warning-soft)',
-                                    color: 'var(--warning)'
-                                  }}
-                                  title={
-                                    bucket.conflicts.crossAccountPairCount > 0
-                                      ? `${bucket.conflicts.conflictPairCount} overlapping event pair${bucket.conflicts.conflictPairCount === 1 ? '' : 's'} (${bucket.conflicts.crossAccountPairCount} across accounts)`
-                                      : `${bucket.conflicts.conflictPairCount} overlapping event pair${bucket.conflicts.conflictPairCount === 1 ? '' : 's'}`
-                                  }
-                                >
-                                  <AlertTriangle size={10} />
-                                  {bucket.conflicts.conflictPairCount} conflict{bucket.conflicts.conflictPairCount === 1 ? '' : 's'}
-                                </span>
-                              )}
-                              <span className="text-[11px] tabular-nums" style={{ color: 'var(--text-muted)' }}>
-                                {items.length} event{items.length === 1 ? '' : 's'}
-                              </span>
-                            </div>
-                          </div>
-                          <div className="space-y-2">
-                            {items.map((item) => {
-                              const ev = item.primary
-                              const isSelected = selectedEvent?.primary.id === ev.id
-                              return (
-                                <button
-                                  key={ev.id}
-                                  type="button"
-                                  onClick={() => setSelectedEvent(item)}
-                                  className="flex w-full items-center gap-3 rounded-xl border px-3.5 py-2.5 text-left transition hover:bg-[var(--bg-hover)]"
-                                  style={{
-                                    background: isSelected ? 'var(--bg-selected)' : 'var(--bg-elevated)',
-                                    borderColor: isSelected ? 'var(--accent)' : 'var(--border-subtle)'
-                                  }}
-                                >
-                                  <span
-                                    className="h-8 w-1 shrink-0 rounded-full"
-                                    style={{ background: ev.accountColor || 'var(--accent)' }}
-                                  />
-                                  <div className="min-w-0 flex-1">
-                                    <div className="truncate text-[13.5px] font-semibold" style={{ color: 'var(--text-primary)' }}>
-                                      {ev.title}
-                                    </div>
-                                    <div className="mt-0.5 flex flex-wrap items-center gap-2 text-[12px] tabular-nums" style={{ color: 'var(--text-muted)' }}>
-                                      <span>
-                                        {ev.allDay
-                                          ? 'All day'
-                                          : `${formatTimeShort(ev.startAt)} – ${formatTimeShort(ev.endAt)}`}
-                                      </span>
-                                      {ev.location && <span className="truncate">· {ev.location}</span>}
-                                    </div>
-                                  </div>
-                                  <div className="flex shrink-0 items-center gap-1.5">
-                                    {item.occurrences.map((occ, idx) => (
-                                      <span
-                                        key={`${ev.id}-${occ.accountId}-${idx}`}
-                                        className="h-2.5 w-2.5 rounded-full"
-                                        style={{ background: occ.color || 'var(--accent)' }}
-                                        title={occ.email}
-                                      />
-                                    ))}
-                                  </div>
-                                </button>
-                              )
-                            })}
-                          </div>
-                        </section>
-                      )
-                    })
-                  })()}
-                </div>
-              </div>
+              <CalendarAgendaGrid
+                dayBuckets={dayBuckets}
+                selectedEventId={selectedEventId}
+                locale={locale}
+                localeKey={localeKey}
+                onSelectDirect={setSelectedEvent}
+              />
             ) : mode === 'month' ? (
-              /* ===================== MONTH VIEW ===================== */
-              <div className="flex min-h-0 flex-1 flex-col overflow-x-auto overflow-y-hidden">
-                <div className="flex min-h-0 min-w-[520px] flex-1 flex-col overflow-hidden">
-                {/* Weekday Header Strip */}
-                <div
-                  className="grid shrink-0 grid-cols-7 border-b"
-                  style={{ borderColor: 'var(--border-subtle)', background: 'var(--bg-list)' }}
-                >
-                  {Array.from({ length: 7 }, (_, i) => weekdayName((weekStart + i) % 7, locale)).map((dayName) => (
-                    <div
-                      key={dayName}
-                      className="px-3 py-2 text-[11px] font-semibold uppercase tracking-[0.05em]"
-                      style={{ color: 'var(--text-muted)' }}
-                    >
-                      {dayName}
-                    </div>
-                  ))}
-                </div>
-
-                {/* Month Cells Grid */}
-                <div
-                  className="grid min-h-0 flex-1 grid-cols-7 overflow-y-auto"
-                  style={{
-                    gridTemplateRows: `repeat(${dayBuckets.length / 7}, minmax(108px, 1fr))`
-                  }}
-                >
-                  {dayBuckets.map((bucket) => {
-                    const allItems = [...bucket.allDayEvents, ...bucket.timedEvents]
-                    return (
-                      <div
-                        key={bucket.dayStart}
-                        onDoubleClick={(e) => {
-                          if (e.target === e.currentTarget) openCreateAtSlot(bucket.date, 10)
-                        }}
-                        className="flex min-h-0 flex-col border-r border-b p-1.5 transition-colors"
-                        style={{
-                          borderColor: 'var(--border-subtle)',
-                          background: bucket.isToday
-                            ? 'color-mix(in srgb, var(--accent) 5%, var(--bg-main))'
-                            : bucket.isCurrentMonth
-                              ? 'var(--bg-main)'
-                              : 'var(--bg-list)'
-                        }}
-                      >
-                        <div className="mb-1 flex items-center justify-between px-0.5">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setAnchor(startOfDay(bucket.date))
-                              setMode('day')
-                            }}
-                            title="Open day view"
-                            className="flex h-6 min-w-6 items-center justify-center rounded-full px-1 text-[12px] font-semibold tabular-nums transition hover:bg-[var(--bg-hover)]"
-                            style={{
-                              background: bucket.isToday ? 'var(--accent-btn)' : 'transparent',
-                              color: bucket.isToday
-                                ? '#ffffff'
-                                : bucket.isCurrentMonth
-                                  ? 'var(--text-primary)'
-                                  : 'var(--text-muted)',
-                              opacity: bucket.isCurrentMonth || bucket.isToday ? 1 : 0.6
-                            }}
-                          >
-                            {bucket.date.getDate()}
-                          </button>
-                          {allItems.length > 0 && (
-                            <div className="flex items-center gap-1">
-                              {bucket.conflicts.conflictPairCount > 0 && (
-                                <span
-                                  className="inline-flex items-center gap-0.5 rounded-full px-1 py-0.5 text-[9.5px] font-semibold tabular-nums"
-                                  style={{
-                                    background: 'var(--warning-soft)',
-                                    color: 'var(--warning)'
-                                  }}
-                                  title={`${bucket.conflicts.conflictPairCount} scheduling conflict${bucket.conflicts.conflictPairCount === 1 ? '' : 's'}`}
-                                >
-                                  <AlertTriangle size={9} />
-                                  {bucket.conflicts.conflictPairCount}
-                                </span>
-                              )}
-                              <span
-                                className="text-[10px] font-medium tabular-nums"
-                                style={{ color: 'var(--text-muted)', opacity: 0.7 }}
-                              >
-                                {allItems.length}
-                              </span>
-                            </div>
-                          )}
-                        </div>
-
-                        <div className="min-h-0 flex-1 space-y-1 overflow-y-auto pr-0.5">
-                          {allItems.map((item) => {
-                            const ev = item.primary
-                            const isSelected = selectedEvent?.primary.id === ev.id
-                            const hasVideo = Boolean(extractMeetingUrl(ev))
-                            const isCancelled = ev.status === 'cancelled'
-                            return (
-                              <button
-                                key={ev.id}
-                                type="button"
-                                onClick={(e) => {
-                                  e.stopPropagation()
-                                  handleSelectEvent(item)
-                                }}
-                                onDoubleClick={(e) => {
-                                  e.stopPropagation()
-                                  handleOpenEventModal(item)
-                                }}
-                                onContextMenu={(e) => openEventContextMenu(e, item)}
-                                className="cal-event-chip flex w-full items-center gap-1.5 rounded-md border-l-[3px] px-1.5 py-1 text-left text-[11px]"
-                                style={{
-                                  borderLeftColor: ev.accountColor,
-                                  background: isSelected
-                                    ? 'var(--bg-selected)'
-                                    : ev.allDay
-                                      ? `color-mix(in srgb, ${ev.accountColor} 15%, var(--bg-elevated))`
-                                      : `color-mix(in srgb, ${ev.accountColor} 9%, var(--bg-elevated))`,
-                                  boxShadow: isSelected ? 'inset 0 0 0 1.5px var(--accent)' : 'none',
-                                  opacity: isCancelled ? 0.58 : bucket.isCurrentMonth ? 1 : 0.75
-                                }}
-                                title={
-                                  ev.allDay
-                                    ? `${ev.title} · All day`
-                                    : `${formatTimeShort(ev.startAt)} ${ev.title}`
-                                }
-                              >
-                                {!ev.allDay && (
-                                  <span
-                                    className="shrink-0 text-[10px] font-medium tabular-nums"
-                                    style={{ color: 'var(--text-muted)' }}
-                                  >
-                                    {compactTime(ev.startAt)}
-                                  </span>
-                                )}
-                                <span
-                                  className={`min-w-0 flex-1 truncate font-medium ${
-                                    isCancelled ? 'line-through' : ''
-                                  }`}
-                                  style={{ color: 'var(--text-primary)' }}
-                                >
-                                  {ev.title}
-                                </span>
-                                {hasVideo && (
-                                  <Video
-                                    size={10}
-                                    className="shrink-0"
-                                    style={{ color: 'var(--accent-text)' }}
-                                  />
-                                )}
-                                {item.occurrences.length > 1 && (
-                                  <span className="flex shrink-0 items-center gap-0.5">
-                                    {item.occurrences.map((o, idx) => (
-                                      <span
-                                        key={`${o.email}-${idx}`}
-                                        className="h-1.5 w-1.5 rounded-full"
-                                        style={{ background: o.color }}
-                                      />
-                                    ))}
-                                  </span>
-                                )}
-                              </button>
-                            )
-                          })}
-                        </div>
-                      </div>
-                    )
-                  })}
-                </div>
-                </div>
-              </div>
+              <CalendarMonthGrid
+                dayBuckets={dayBuckets}
+                selectedEventId={selectedEventId}
+                weekStart={weekStart}
+                locale={locale}
+                localeKey={localeKey}
+                onOpenDay={handleOpenDay}
+                onCreateAtSlot={openCreateAtSlot}
+                onSelectEvent={handleSelectEvent}
+                onOpenEventModal={handleOpenEventModal}
+                onEventContextMenu={handleEventContextMenu}
+              />
             ) : (
-              /* ===================== DAY & WEEK TIME GRID ===================== */
-              <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-                {/* Sticky Day Column Headers */}
-                <div
-                  className="flex shrink-0 border-b"
-                  style={{ borderColor: 'var(--border-subtle)', background: 'var(--bg-list)' }}
-                >
-                  <div
-                    className="flex w-[62px] shrink-0 items-end justify-end border-r pr-2.5 pb-2 text-[10px] font-medium tabular-nums"
-                    style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-muted)' }}
-                  >
-                    {tzShort}
-                  </div>
-                  <div
-                    className={`grid flex-1 ${mode === 'day' ? 'grid-cols-1' : 'grid-cols-7'}`}
-                  >
-                    {dayBuckets.map((bucket) => (
-                      <div
-                        key={bucket.dayStart}
-                        className="flex items-center justify-between border-r px-3 py-2 last:border-r-0"
-                        style={{
-                          borderColor: 'var(--border-subtle)',
-                          background: bucket.isToday
-                            ? 'color-mix(in srgb, var(--accent) 6%, var(--bg-list))'
-                            : 'transparent'
-                        }}
-                      >
-                        <div className="flex items-center gap-2">
-                          <span
-                            className="text-[11px] font-semibold uppercase tracking-[0.05em]"
-                            style={{
-                              color: bucket.isToday ? 'var(--accent-text)' : 'var(--text-muted)'
-                            }}
-                          >
-                            {bucket.date.toLocaleDateString(calendarLocale(), { weekday: 'short' })}
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              if (mode === 'week') {
-                                setAnchor(startOfDay(bucket.date))
-                                setMode('day')
-                              }
-                            }}
-                            title={mode === 'week' ? 'Open day view' : undefined}
-                            className={`flex h-7 min-w-7 items-center justify-center rounded-full px-1.5 text-[13px] font-semibold tabular-nums transition ${
-                              mode === 'week' ? 'hover:bg-[var(--bg-hover)]' : ''
-                            }`}
-                            style={{
-                              background: bucket.isToday ? 'var(--accent-btn)' : 'transparent',
-                              color: bucket.isToday ? '#ffffff' : 'var(--text-primary)'
-                            }}
-                          >
-                            {bucket.date.getDate()}
-                          </button>
-                        </div>
-                        <div className="flex items-center gap-1.5">
-                          {bucket.conflicts.conflictPairCount > 0 && (
-                            <span
-                              className="inline-flex items-center gap-1 rounded-full px-1.5 py-0.5 text-[10px] font-semibold tabular-nums"
-                              style={{
-                                background: 'var(--warning-soft)',
-                                color: 'var(--warning)'
-                              }}
-                              title={
-                                bucket.conflicts.crossAccountPairCount > 0
-                                  ? `${bucket.conflicts.conflictPairCount} scheduling conflict${bucket.conflicts.conflictPairCount === 1 ? '' : 's'} (${bucket.conflicts.crossAccountPairCount} across accounts)`
-                                  : `${bucket.conflicts.conflictPairCount} scheduling conflict${bucket.conflicts.conflictPairCount === 1 ? '' : 's'}`
-                              }
-                            >
-                              <AlertTriangle size={10} />
-                              {bucket.conflicts.conflictPairCount}
-                            </span>
-                          )}
-                          {bucket.timedEvents.length + bucket.allDayEvents.length > 0 && (
-                            <span
-                              className="text-[10.5px] font-medium tabular-nums"
-                              style={{ color: 'var(--text-muted)' }}
-                            >
-                              {bucket.timedEvents.length + bucket.allDayEvents.length}
-                            </span>
-                          )}
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-
-                {/* Sticky All-Day Row */}
-                {anyAllDay && (
-                  <div
-                    className="flex shrink-0 border-b"
-                    style={{ borderColor: 'var(--border-subtle)', background: 'var(--bg-list)' }}
-                  >
-                    <div
-                      className="flex w-[62px] shrink-0 items-center justify-end border-r pr-2.5 text-[10px] font-medium"
-                      style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-muted)' }}
-                    >
-                      All day
-                    </div>
-                    <div
-                      className={`grid flex-1 ${mode === 'day' ? 'grid-cols-1' : 'grid-cols-7'}`}
-                    >
-                      {dayBuckets.map((bucket) => (
-                        <div
-                          key={bucket.dayStart}
-                          className="flex max-h-[84px] flex-col gap-1 overflow-y-auto border-r p-1.5 last:border-r-0"
-                          style={{
-                            borderColor: 'var(--border-subtle)',
-                            background: bucket.isToday
-                              ? 'color-mix(in srgb, var(--accent) 4%, var(--bg-list))'
-                              : 'transparent'
-                          }}
-                        >
-                          {bucket.allDayEvents.map((item) => {
-                            const ev = item.primary
-                            const isSelected = selectedEvent?.primary.id === ev.id
-                            return (
-                              <button
-                                key={ev.id}
-                                type="button"
-                                onClick={() => handleSelectEvent(item)}
-                                onDoubleClick={() => handleOpenEventModal(item)}
-                                onContextMenu={(e) => openEventContextMenu(e, item)}
-                                className="cal-event-chip inline-flex w-full items-center gap-1.5 rounded-md border-l-[3px] px-2 py-1 text-left text-[11px] font-medium"
-                                style={{
-                                  borderLeftColor: ev.accountColor,
-                                  background: isSelected
-                                    ? 'var(--bg-selected)'
-                                    : `color-mix(in srgb, ${ev.accountColor} 14%, var(--bg-elevated))`,
-                                  boxShadow: isSelected ? 'inset 0 0 0 1.5px var(--accent)' : 'none',
-                                  color: 'var(--text-primary)'
-                                }}
-                                title={
-                                  item.occurrences.length > 1
-                                    ? `${ev.title} · All day (${item.occurrences.map((o) => o.email).join(', ')})`
-                                    : `${ev.title} · All day`
-                                }
-                              >
-                                <span className="truncate">{ev.title}</span>
-                                {item.occurrences.length > 1 && (
-                                  <span className="ml-auto flex shrink-0 items-center gap-0.5">
-                                    {item.occurrences.map((o, idx) => (
-                                      <span
-                                        key={`${o.email}-${idx}`}
-                                        className="h-1.5 w-1.5 rounded-full"
-                                        style={{ background: o.color }}
-                                      />
-                                    ))}
-                                  </span>
-                                )}
-                              </button>
-                            )
-                          })}
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                )}
-
-                {/* Scrollable 24-Hour Time Grid */}
-                <div ref={timeGridScrollRef} className="min-h-0 flex-1 overflow-y-auto">
-                  <div
-                    className="relative flex"
-                    style={{ height: `${HOURS.length * HOUR_HEIGHT}px` }}
-                  >
-                    {/* Left Hour Gutter */}
-                    <div
-                      className="relative w-[62px] shrink-0 select-none border-r"
-                      style={{ borderColor: 'var(--border-subtle)', background: 'var(--bg-list)' }}
-                    >
-                      {HOURS.map((h) => (
-                        <div
-                          key={h}
-                          className="absolute right-2.5 text-[10.5px] font-medium tabular-nums"
-                          style={{
-                            top: `${h * HOUR_HEIGHT - 7}px`,
-                            color: 'var(--text-muted)',
-                            opacity: h === 0 ? 0 : 0.85
-                          }}
-                        >
-                          {formatHourLabel(h, calendarLocale())}
-                        </div>
-                      ))}
-
-                      {/* Current Time Pill in Gutter */}
-                      {todayVisible && (
-                        <div
-                          className="pointer-events-none absolute right-1.5 z-20 -translate-y-1/2 rounded px-1 py-0.5 text-[9.5px] font-semibold tabular-nums text-white"
-                          style={{
-                            top: `${nowTopPx}px`,
-                            background: 'var(--accent-btn)'
-                          }}
-                        >
-                          {now.toLocaleTimeString(regionLocale(), { hour: 'numeric', minute: '2-digit' }).replace(/\s?[AP]M$/i, '')}
-                        </div>
-                      )}
-                    </div>
-
-                    {/* Day Columns */}
-                    <div
-                      className={`relative grid flex-1 ${mode === 'day' ? 'grid-cols-1' : 'grid-cols-7'}`}
-                    >
-                      {dayBuckets.map((bucket) => (
-                        <div
-                          key={bucket.dayStart}
-                          className="relative border-r last:border-r-0"
-                          style={{
-                            borderColor: 'var(--border-subtle)',
-                            background: bucket.isToday
-                              ? 'color-mix(in srgb, var(--accent) 3%, var(--bg-main))'
-                              : 'var(--bg-main)'
-                          }}
-                        >
-                          {/* Hour & Half-Hour Gridlines (clickable to create event at that hour) */}
-                          {HOURS.map((h) => (
-                            <div
-                              key={h}
-                              onDoubleClick={() => openCreateAtSlot(bucket.date, h)}
-                              className="group relative border-b"
-                              style={{
-                                height: `${HOUR_HEIGHT}px`,
-                                borderColor: 'var(--border-subtle)'
-                              }}
-                              title={`Double-click to add event at ${formatHourLabel(h, calendarLocale())}`}
-                            >
-                              <div
-                                className="pointer-events-none absolute right-0 left-0 border-b border-dashed"
-                                style={{
-                                  top: `${HOUR_HEIGHT / 2}px`,
-                                  borderColor: 'var(--border-subtle)',
-                                  opacity: 0.45
-                                }}
-                              />
-                            </div>
-                          ))}
-
-                          {/* Current-Time Needle on Today's Column */}
-                          {bucket.isToday && (
-                            <div
-                              className="pointer-events-none absolute right-0 left-0 z-20 flex items-center"
-                              style={{ top: `${nowTopPx}px` }}
-                            >
-                              <span
-                                className="-ml-[4px] h-[8px] w-[8px] shrink-0 rounded-full"
-                                style={{ background: 'var(--accent)' }}
-                              />
-                              <div
-                                className="h-[1.5px] flex-1"
-                                style={{ background: 'var(--accent)' }}
-                              />
-                            </div>
-                          )}
-
-                          {/* Positioned Event Cards */}
-                          {bucket.positioned.map(({ item, topPx, heightPx, col, colCount }) => {
-                            const ev = item.primary
-                            const isSelected = selectedEvent?.primary.id === ev.id
-                            const hasVideo = Boolean(extractMeetingUrl(ev))
-                            const isCompact = heightPx < 42
-                            const isTall = heightPx >= 72
-                            const isCancelled = ev.status === 'cancelled'
-                            const overlapping = bucket.conflicts.conflictsByEventId.get(ev.id) || []
-                            const hasConflict = overlapping.length > 0
-                            const isCrossAccountConflict = bucket.conflicts.crossAccountEventIds.has(ev.id)
-                            const widthPct = 100 / colCount
-                            const leftPct = col * widthPct
-                            const conflictSuffix = hasConflict
-                              ? ` · Conflicts with ${overlapping.map((c) => c.primary.title).join(', ')}`
-                              : ''
-
-                            return (
-                              <button
-                                key={ev.id}
-                                type="button"
-                                onClick={(e) => {
-                                  e.stopPropagation()
-                                  handleSelectEvent(item)
-                                }}
-                                onDoubleClick={(e) => {
-                                  e.stopPropagation()
-                                  handleOpenEventModal(item)
-                                }}
-                                onContextMenu={(e) => openEventContextMenu(e, item)}
-                                className="cal-event-chip absolute z-10 overflow-hidden rounded-lg border-l-[3px] px-2 py-1 text-left"
-                                style={{
-                                  top: `${topPx}px`,
-                                  height: `${heightPx}px`,
-                                  left: `calc(${leftPct}% + 2px)`,
-                                  width: `calc(${widthPct}% - 5px)`,
-                                  borderLeftColor: ev.accountColor,
-                                  background: isSelected
-                                    ? 'var(--bg-selected)'
-                                    : `color-mix(in srgb, ${ev.accountColor} 12%, var(--bg-elevated))`,
-                                  boxShadow: isSelected
-                                    ? 'inset 0 0 0 1.5px var(--accent)'
-                                    : hasConflict
-                                      ? isCrossAccountConflict
-                                        ? 'inset 0 0 0 1px rgba(229, 164, 36, 0.58)'
-                                        : 'inset 0 0 0 1px rgba(229, 164, 36, 0.35)'
-                                      : 'inset 0 0 0 1px var(--border-subtle)',
-                                  opacity: isCancelled ? 0.58 : 1
-                                }}
-                                title={
-                                  item.occurrences.length > 1
-                                    ? `${ev.title} · ${formatTimeShort(ev.startAt)} – ${formatTimeShort(ev.endAt)} (${item.occurrences.map((o) => o.email).join(', ')})${conflictSuffix}`
-                                    : `${ev.title} · ${formatTimeShort(ev.startAt)} – ${formatTimeShort(ev.endAt)}${conflictSuffix}`
-                                }
-                              >
-                                {isCompact ? (
-                                  <div className="flex h-full items-center justify-between gap-1">
-                                    <div className="flex min-w-0 items-center gap-1.5">
-                                      <span
-                                        className={`truncate text-[11.5px] font-semibold leading-none ${
-                                          isCancelled ? 'line-through' : ''
-                                        }`}
-                                        style={{ color: 'var(--text-primary)' }}
-                                      >
-                                        {ev.title}
-                                      </span>
-                                      <span
-                                        className="shrink-0 text-[10px] tabular-nums"
-                                        style={{ color: 'var(--text-secondary)' }}
-                                      >
-                                        {formatTimeShort(ev.startAt)}
-                                      </span>
-                                    </div>
-                                    <span className="flex shrink-0 items-center gap-1">
-                                      {hasConflict && (
-                                        <AlertTriangle
-                                          size={10}
-                                          className="shrink-0"
-                                          style={{ color: 'var(--warning)' }}
-                                          aria-label="Scheduling conflict"
-                                        />
-                                      )}
-                                      {hasVideo && (
-                                        <Video
-                                          size={10}
-                                          className="shrink-0"
-                                          style={{ color: 'var(--accent-text)' }}
-                                        />
-                                      )}
-                                    </span>
-                                  </div>
-                                ) : (
-                                  <div className="flex h-full flex-col">
-                                    <div className="flex items-start justify-between gap-1">
-                                      <span
-                                        className={`truncate text-[12px] font-semibold leading-tight ${
-                                          isCancelled ? 'line-through' : ''
-                                        }`}
-                                        style={{ color: 'var(--text-primary)' }}
-                                      >
-                                        {ev.title}
-                                      </span>
-                                      <span className="flex shrink-0 items-center gap-1 pt-0.5">
-                                        {hasConflict && (
-                                          <AlertTriangle
-                                            size={11}
-                                            style={{ color: 'var(--warning)' }}
-                                            aria-label="Scheduling conflict"
-                                          />
-                                        )}
-                                        {hasVideo && (
-                                          <Video size={11} style={{ color: 'var(--accent-text)' }} />
-                                        )}
-                                        {(ev.attachments?.length || 0) > 0 && (
-                                          <Paperclip size={10} style={{ color: 'var(--text-muted)' }} />
-                                        )}
-                                        {item.occurrences.length > 1 && (
-                                          <span className="flex items-center gap-0.5">
-                                            {item.occurrences.map((o, idx) => (
-                                              <span
-                                                key={`${o.email}-${idx}`}
-                                                className="h-1.5 w-1.5 rounded-full"
-                                                style={{ background: o.color }}
-                                              />
-                                            ))}
-                                          </span>
-                                        )}
-                                      </span>
-                                    </div>
-                                    <div
-                                      className="mt-0.5 truncate text-[10.5px] tabular-nums"
-                                      style={{ color: 'var(--text-secondary)' }}
-                                    >
-                                      {formatTimeShort(ev.startAt)} – {formatTimeShort(ev.endAt)}
-                                    </div>
-                                    {isTall && ev.location && (
-                                      <div
-                                        className="mt-0.5 truncate text-[10.5px]"
-                                        style={{ color: 'var(--text-muted)' }}
-                                      >
-                                        {ev.location}
-                                      </div>
-                                    )}
-                                  </div>
-                                )}
-                              </button>
-                            )
-                          })}
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                </div>
-              </div>
+              <CalendarTimeGrid
+                mode={mode}
+                dayBuckets={dayBuckets}
+                anyAllDay={anyAllDay}
+                todayVisible={todayVisible}
+                selectedEventId={selectedEventId}
+                tzShort={tzShort}
+                locale={locale}
+                localeKey={localeKey}
+                scrollRef={timeGridScrollRef}
+                onOpenDay={handleOpenDay}
+                onCreateAtSlot={openCreateAtSlot}
+                onSelectEvent={handleSelectEvent}
+                onOpenEventModal={handleOpenEventModal}
+                onEventContextMenu={handleEventContextMenu}
+              />
             )}
           </div>
 
@@ -1977,21 +2577,20 @@ export const CalendarView: React.FC = () => {
             <EventDetailPane
               item={selectedEvent}
               accounts={accounts}
+              paneRef={detailPaneRef}
+              localeKey={localeKey}
               heightPercent={paneHeightPct}
-              isResizing={isResizingPane}
+              isResizing={false}
               onStartResize={handleStartResizePane}
-              onResetResize={() => setPaneHeightPct(DEFAULT_PANE_HEIGHT_PCT)}
-              onExpandModal={() => setDetailModalOpen(true)}
+              onResetResize={handleResetResizePane}
+              onExpandModal={handleExpandModal}
               onEdit={openEditEvent}
               onDuplicate={openDuplicateEvent}
               onDelete={handleDeleteEvent}
               onRsvp={handleRsvpEvent}
               rsvpPending={rsvpPending}
-              onClose={() => {
-                setSelectedEvent(null)
-                setDetailModalOpen(false)
-              }}
-              onCopy={(text, msg) => void handleCopy(text, msg)}
+              onClose={handleCloseDetailPane}
+              onCopy={handleCopyVoid}
               onOpenExternal={handleOpenExternal}
             />
           )}
@@ -2214,7 +2813,7 @@ export const CalendarView: React.FC = () => {
             initialValues={editorState.initialValues}
             editingItem={editorState.editingItem}
             existingEvents={allMergedEvents}
-            confirmDialogOpen={Boolean(confirmDialog)}
+            confirmDialogOpen={confirmDialogOpen}
             onRequestDiscard={handleRequestDiscardEditor}
             onSubmit={handleSaveEditor}
             onDelete={handleDeleteEvent}

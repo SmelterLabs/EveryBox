@@ -1,4 +1,4 @@
-import { regionLocale } from '../../../../shared/region'
+import { formatShortTime, getCachedDateTimeFormat, regionLocale } from '../../../../shared/region'
 import type { Account, CalendarEvent } from '../../../../shared/types'
 import { normalizeAnchorHttpHref } from '../../utils/linkify'
 import { parseHtml } from '../../utils/parseHtml'
@@ -189,7 +189,21 @@ export function formatDuration(startAt: number, endAt: number): string {
 }
 
 export function formatTimeShort(ts: number): string {
-  return new Date(ts).toLocaleTimeString(regionLocale(), { hour: 'numeric', minute: '2-digit' })
+  return formatShortTime(ts, regionLocale())
+}
+
+const DATE_FMT_SHORT: Intl.DateTimeFormatOptions = { weekday: 'short', month: 'short', day: 'numeric' }
+const DATE_FMT_SHORT_YEAR: Intl.DateTimeFormatOptions = {
+  weekday: 'short',
+  month: 'short',
+  day: 'numeric',
+  year: 'numeric'
+}
+const DATE_FMT_LONG_YEAR: Intl.DateTimeFormatOptions = {
+  weekday: 'long',
+  month: 'long',
+  day: 'numeric',
+  year: 'numeric'
 }
 
 export function formatEventSchedule(ev: CalendarEvent): {
@@ -197,25 +211,21 @@ export function formatEventSchedule(ev: CalendarEvent): {
   timeLabel: string
   durationLabel: string
 } {
+  const locale = regionLocale()
   const start = new Date(ev.startAt)
   const end = new Date(ev.endAt)
   if (ev.allDay) {
     const endDisplay = new Date(Math.max(ev.startAt, ev.endAt - 60_000))
     const multiDay = !isSameDay(start, endDisplay)
     const dateLabel = multiDay
-      ? `${start.toLocaleDateString(regionLocale(), { weekday: 'short', month: 'short', day: 'numeric' })} – ${endDisplay.toLocaleDateString(regionLocale(), { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' })}`
-      : start.toLocaleDateString(regionLocale(), { weekday: 'long', month: 'long', day: 'numeric', year: 'numeric' })
+      ? `${getCachedDateTimeFormat(locale, 'date-short', DATE_FMT_SHORT).format(start)} – ${getCachedDateTimeFormat(locale, 'date-short-year', DATE_FMT_SHORT_YEAR).format(endDisplay)}`
+      : getCachedDateTimeFormat(locale, 'date-long-year', DATE_FMT_LONG_YEAR).format(start)
     return { dateLabel, timeLabel: 'All day', durationLabel: 'All day' }
   }
-  const dateLabel = start.toLocaleDateString(regionLocale(), {
-    weekday: 'long',
-    month: 'long',
-    day: 'numeric',
-    year: 'numeric'
-  })
+  const dateLabel = getCachedDateTimeFormat(locale, 'date-long-year', DATE_FMT_LONG_YEAR).format(start)
   const timeLabel = isSameDay(start, end)
     ? `${formatTimeShort(ev.startAt)} – ${formatTimeShort(ev.endAt)}`
-    : `${formatTimeShort(ev.startAt)} – ${end.toLocaleDateString(regionLocale(), { weekday: 'short', month: 'short', day: 'numeric' })}, ${formatTimeShort(ev.endAt)}`
+    : `${formatTimeShort(ev.startAt)} – ${getCachedDateTimeFormat(locale, 'date-short', DATE_FMT_SHORT).format(end)}, ${formatTimeShort(ev.endAt)}`
   const durationLabel = formatDuration(ev.startAt, ev.endAt)
   return { dateLabel, timeLabel, durationLabel }
 }
@@ -233,7 +243,9 @@ export function cleanTrailingPunctuation(url: string): string {
   return url.slice(0, end)
 }
 
-export function extractMeetingUrl(ev: RichCalendarEvent): string | undefined {
+const meetingUrlCache = new WeakMap<RichCalendarEvent, string | null>()
+
+function computeMeetingUrl(ev: RichCalendarEvent): string | undefined {
   const own = ev.meetingUrl && normalizeAnchorHttpHref(ev.meetingUrl)
   if (own) return own
   const sources = [ev.location, ev.descriptionHtml, ev.description]
@@ -243,6 +255,15 @@ export function extractMeetingUrl(ev: RichCalendarEvent): string | undefined {
     if (match?.[0] && match[0].length <= MAX_URL_CHARS) return cleanTrailingPunctuation(match[0])
   }
   return undefined
+}
+
+export function extractMeetingUrl(ev: RichCalendarEvent): string | undefined {
+  if (!ev || typeof ev !== 'object') return undefined
+  const cached = meetingUrlCache.get(ev)
+  if (cached !== undefined) return cached ?? undefined
+  const resolved = computeMeetingUrl(ev)
+  meetingUrlCache.set(ev, resolved ?? null)
+  return resolved
 }
 
 // The host a meeting link really opens, or '' when it is not a web address.
