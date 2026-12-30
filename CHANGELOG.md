@@ -6,6 +6,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-30
+
+### Added
+- **Emoji picker and typed emoticon conversion:** The composer toolbar now includes a searchable offline Unicode emoji picker with categories and recently used history, and standard typed emoticons (such as `:)` and `<3`) convert automatically on Space or Enter with standard Undo support.
+
+### Changed
+- **Major performance overhaul across desktop, sync, calendar, AI, and Android:**
+  - **Database, startup & search:** Message bodies are now stored in their own `message_bodies` table alongside denormalized thread indexes and prepared-statement caching, cutting cold startup scans, speeding up Inbox/Sent/Drafts/folder views, common-word and filtered (`to:`, attachment type, multi-account) search, Subscriptions, bulk moves, background sync scans, AI triage, and the built-in local MCP server.
+  - **Reader, composer & UI responsiveness:** Eliminated forced layout stalls in dark-mode HTML email rendering and Light/Dark canvas toggles; long conversations and Triage now render off-screen message bodies lazily; replying, saving, and typing in large HTML threads avoid repeated sanitization and full-draft work; search typing, folder navigation, list scrolling, large folder trees, Undo toasts, and AI streaming avoid full-window redraws; and opening Settings no longer stalls on uncached local-AI detection.
+  - **Calendar UI & recurring rules:** Sped up Calendar grid resizing, event dialogs, wide-span invite conflict checks, invite matching, and long-running recurring rules without dropping old series.
+  - **Mail & calendar sync:** IMAP fetches attachments in larger chunks and batches bulk archive/delete/move actions; Gmail syncs Inbox first with adaptive rate-limit pacing, batches bulk actions, and streams large uploads; Microsoft Graph and Classic Outlook batch folder syncs, message fetches, bulk actions, and inline images with retry on flaky connections; and Google, Microsoft, CalDAV, and ICS calendars skip re-downloading and rewriting unchanged events on 5-minute refreshes.
+  - **Large deletes & Phone Sync:** Emptying Trash and removing large accounts run in bounded chunks so the window stays responsive. The desktop Phone Sync bridge caches unchanged sync metadata and speeds up payload encryption and attachment transfers.
+  - **Android performance:** Added local contact, poll, sender-verdict, and list indexes; faster Wi-Fi-to-VPN companion failover; incremental companion and calendar sync; batched Microsoft actions; faster WebView document preparation; and fixed a runaway resize loop on full-viewport HTML emails.
+
 ### Fixed
 - **Drafts match your mail server:** A draft that could not be uploaded was kept on the computer without a word, and stayed listed even after the email was sent from another app. It is now marked **Only on this computer**, EveryBox says so when it saves one, and it goes away once the same email is in **Sent**.
 - **IMAP mail is no longer stored twice:** After an earlier update, some messages were stored a second time and could show up twice in a conversation, drafts included. The extra copies are removed at the next sync. Nothing changes on the mail server.
