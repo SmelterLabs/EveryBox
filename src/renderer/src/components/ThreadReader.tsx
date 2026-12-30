@@ -60,11 +60,13 @@ import type {
   ThreadPreDraft
 } from '../../../shared/types'
 import {
+  deduplicateCalendarEventsById,
   findConflictingEvents,
   formatLocalDateInput,
   formatLocalTimeInput,
   formatTimeShort,
   meetingLinkHost,
+  mergeConflictQueryWindows,
   mergeDuplicateEvents,
   normalizeEventTitleForMerge,
   type MergedCalendarEvent,
@@ -234,17 +236,18 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
         windows.push({ startAt: s, endAt: e })
       }
     }
-    if (windows.length === 0) {
+    const merged = mergeConflictQueryWindows(windows)
+    if (merged.length === 0) {
       setThreadCalendarEvents([])
       return
     }
-    const minStart = Math.min(...windows.map((w) => w.startAt)) - 24 * 3600_000
-    const maxEnd = Math.max(...windows.map((w) => w.endAt)) + 24 * 3600_000
     let cancelled = false
     void (async () => {
       try {
-        const list = await window.glassmail.listCalendarEvents(minStart, maxEnd)
-        if (!cancelled) setThreadCalendarEvents(list)
+        const batches = await Promise.all(
+          merged.map((w) => window.glassmail.listCalendarEvents(w.start, w.end))
+        )
+        if (!cancelled) setThreadCalendarEvents(deduplicateCalendarEventsById(batches))
       } catch {
         if (!cancelled) setThreadCalendarEvents([])
       }

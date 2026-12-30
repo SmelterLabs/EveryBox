@@ -656,6 +656,71 @@ export function mergeDuplicateEvents(
   return result
 }
 
+export const CONFLICT_WINDOW_PAD_MS = 24 * 3600_000
+export const MAX_CONFLICT_QUERY_WINDOWS = 20
+
+export interface ConflictQueryWindow {
+  start: number
+  end: number
+}
+
+/**
+ * Expands each `{ startAt, endAt }` invite/event interval by +/- `padMs` (default 24h),
+ * sorts by start time, merges overlapping or touching intervals, and caps pathological
+ * threads (> `maxWindows` disjoint merged intervals, default 20) by falling back to the
+ * single bounding `[minStart, maxEnd]` span so IPC call count stays bounded.
+ */
+export function mergeConflictQueryWindows(
+  windows: readonly { startAt: number; endAt: number }[],
+  padMs = CONFLICT_WINDOW_PAD_MS,
+  maxWindows = MAX_CONFLICT_QUERY_WINDOWS
+): ConflictQueryWindow[] {
+  const padded: ConflictQueryWindow[] = []
+  for (const w of windows) {
+    if (!Number.isFinite(w.startAt) || !Number.isFinite(w.endAt)) continue
+    padded.push({
+      start: w.startAt - padMs,
+      end: Math.max(w.endAt, w.startAt) + padMs
+    })
+  }
+  if (padded.length === 0) return []
+
+  padded.sort((a, b) => a.start - b.start || a.end - b.end)
+
+  const merged: ConflictQueryWindow[] = [{ start: padded[0].start, end: padded[0].end }]
+  for (let i = 1; i < padded.length; i += 1) {
+    const next = padded[i]
+    const last = merged[merged.length - 1]
+    if (next.start <= last.end) {
+      if (next.end > last.end) last.end = next.end
+    } else {
+      merged.push({ start: next.start, end: next.end })
+    }
+  }
+
+  if (merged.length > maxWindows) {
+    return [{ start: merged[0].start, end: merged[merged.length - 1].end }]
+  }
+  return merged
+}
+
+/** Deduplicates calendar events returned across multiple conflict-window queries by `ev.id`. */
+export function deduplicateCalendarEventsById<T extends Pick<CalendarEvent, 'id'>>(
+  batches: readonly (readonly T[])[]
+): T[] {
+  if (batches.length === 0) return []
+  const seen = new Set<string>()
+  const out: T[] = []
+  for (const batch of batches) {
+    for (const ev of batch) {
+      if (seen.has(ev.id)) continue
+      seen.add(ev.id)
+      out.push(ev)
+    }
+  }
+  return out
+}
+
 export function findConflictingEvents(
   target: {
     startAt: number

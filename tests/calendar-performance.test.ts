@@ -12,8 +12,12 @@ import {
 } from '../src/shared/region'
 import * as eventUtils from '../src/renderer/src/components/calendar/eventUtils'
 import {
+  CONFLICT_WINDOW_PAD_MS,
+  MAX_CONFLICT_QUERY_WINDOWS,
+  deduplicateCalendarEventsById,
   extractMeetingUrl,
   formatTimeShort,
+  mergeConflictQueryWindows,
   type RichCalendarEvent
 } from '../src/renderer/src/components/calendar/eventUtils'
 import {
@@ -22,8 +26,9 @@ import {
   MAX_PANE_HEIGHT_PCT,
   MIN_PANE_HEIGHT_PCT
 } from '../src/renderer/src/components/CalendarView'
+import { ThreadReader } from '../src/renderer/src/components/ThreadReader'
 import { useAppStore } from '../src/renderer/src/store/useAppStore'
-import type { Account, CalendarEvent } from '../src/shared/types'
+import type { Account, CalendarEvent, Message, ThreadDetail } from '../src/shared/types'
 
 ;(globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
 
@@ -568,5 +573,326 @@ describe('CalendarView selector isolation, memoization, clock ticks, and smooth 
       ;(chipsBefore[1] as HTMLButtonElement).click()
     })
     expect(container.querySelector('section[aria-label="Event details"]')?.textContent).toContain('Architecture Sync')
+  })
+})
+
+describe('ThreadReader invite conflict window merging & deduplication', () => {
+  const HOUR = 3_600_000
+  const DAY = 24 * HOUR
+
+  it('merges single, overlapping, touching, nested, and unsorted invite windows', () => {
+    expect(mergeConflictQueryWindows([])).toEqual([])
+
+    const t0 = Date.UTC(2026, 2, 10, 14, 0, 0)
+    expect(mergeConflictQueryWindows([{ startAt: t0, endAt: t0 + HOUR }])).toEqual([
+      { start: t0 - CONFLICT_WINDOW_PAD_MS, end: t0 + HOUR + CONFLICT_WINDOW_PAD_MS }
+    ])
+
+    // Overlapping +/-24h buffers (30 hours apart -> padded intervals overlap by 19 hours)
+    const tOverlap = t0 + 30 * HOUR
+    expect(
+      mergeConflictQueryWindows([
+        { startAt: tOverlap, endAt: tOverlap + HOUR },
+        { startAt: t0, endAt: t0 + HOUR }
+      ])
+    ).toEqual([{ start: t0 - DAY, end: tOverlap + HOUR + DAY }])
+
+    // Touching at exact boundary (49 hours apart for a 1-hour event: (t0+1h+24h) === (t0+49h-24h))
+    const tTouching = t0 + 49 * HOUR
+    expect(
+      mergeConflictQueryWindows([
+        { startAt: t0, endAt: t0 + HOUR },
+        { startAt: tTouching, endAt: tTouching + HOUR }
+      ])
+    ).toEqual([{ start: t0 - DAY, end: tTouching + HOUR + DAY }])
+
+    // Nested inner event does not shrink outer end
+    expect(
+      mergeConflictQueryWindows([
+        { startAt: t0, endAt: t0 + 72 * HOUR },
+        { startAt: t0 + 10 * HOUR, endAt: t0 + 11 * HOUR }
+      ])
+    ).toEqual([{ start: t0 - DAY, end: t0 + 72 * HOUR + DAY }])
+  })
+
+  it('keeps disjoint multi-month invites separate and sorted instead of querying a 180-day span', () => {
+    const jan = Date.UTC(2026, 0, 15, 15, 0, 0)
+    const jul = jan + 180 * DAY
+
+    const merged = mergeConflictQueryWindows([
+      { startAt: jul, endAt: jul + HOUR },
+      { startAt: jan, endAt: jan + HOUR }
+    ])
+
+    expect(merged).toEqual([
+      { start: jan - DAY, end: jan + HOUR + DAY },
+      { start: jul - DAY, end: jul + HOUR + DAY }
+    ])
+  })
+
+  it('caps >20 disjoint merged windows to the bounding [minStart, maxEnd] span while allowing <=20', () => {
+    const base = Date.UTC(2026, 0, 1, 10, 0, 0)
+
+    // Exactly 20 disjoint intervals (10 days apart each) -> stays 20 narrow windows
+    const twenty = Array.from({ length: MAX_CONFLICT_QUERY_WINDOWS }, (_, i) => ({
+      startAt: base + i * 10 * DAY,
+      endAt: base + i * 10 * DAY + HOUR
+    }))
+    const mergedTwenty = mergeConflictQueryWindows(twenty)
+    expect(mergedTwenty).toHaveLength(MAX_CONFLICT_QUERY_WINDOWS)
+
+    // 25 invites clustered into 3 disjoint groups -> merges to 3 windows (does NOT hit cap)
+    const clustered = Array.from({ length: 25 }, (_, i) => {
+      const group = i % 3
+      const startAt = base + group * 30 * DAY + (i % 4) * HOUR
+      return { startAt, endAt: startAt + HOUR }
+    })
+    expect(mergeConflictQueryWindows(clustered)).toHaveLength(3)
+
+    // 21 disjoint intervals -> falls back to single bounding [minStart, maxEnd] span
+    const twentyOne = Array.from({ length: MAX_CONFLICT_QUERY_WINDOWS + 1 }, (_, i) => ({
+      startAt: base + i * 10 * DAY,
+      endAt: base + i * 10 * DAY + HOUR
+    }))
+    const capped = mergeConflictQueryWindows(twentyOne)
+    expect(capped).toEqual([
+      {
+        start: twentyOne[0].startAt - DAY,
+        end: twentyOne[twentyOne.length - 1].endAt + DAY
+      }
+    ])
+  })
+
+  it('deduplicates calendar events returned across multiple window batches by ev.id', () => {
+    const ev1 = makeRichEvent({ id: 'ev-shared', title: 'Multi-day Offsite' })
+    const ev2 = makeRichEvent({ id: 'ev-jan', title: 'January Sync' })
+    const ev3 = makeRichEvent({ id: 'ev-jul', title: 'July Sync' })
+    const ev1Dup = makeRichEvent({ id: 'ev-shared', title: 'Multi-day Offsite (dup copy)' })
+
+    const deduped = deduplicateCalendarEventsById([
+      [ev1, ev2],
+      [ev1Dup, ev3, ev2]
+    ])
+    expect(deduped.map((e) => e.id)).toEqual(['ev-shared', 'ev-jan', 'ev-jul'])
+    expect(deduped[0].title).toBe('Multi-day Offsite')
+  })
+
+  describe('ThreadReader DOM integration', () => {
+    const initialStoreState = useAppStore.getState()
+    let container: HTMLDivElement
+    let root: Root
+
+    function makeInviteMessage(id: string, startIso: string, endIso: string, summary: string): Message {
+      return {
+        id,
+        accountId: 'acc-work',
+        threadId: 'thread-multi-invite',
+        remoteId: `r-${id}`,
+        from: { name: 'Jordan', email: 'jordan@example.org' },
+        to: [{ name: 'Alex', email: 'alex@example.com' }],
+        cc: [],
+        bcc: [],
+        subject: summary,
+        snippet: `Invite: ${summary}`,
+        bodyText: `Invite: ${summary}`,
+        bodyHtml: `<p>Invite: ${summary}</p>`,
+        date: Date.parse(startIso) - HOUR,
+        isRead: true,
+        isStarred: false,
+        isDraft: false,
+        isSent: false,
+        folderRole: 'inbox',
+        labels: ['INBOX'],
+        category: 'people',
+        hasAttachments: false,
+        attachments: [],
+        trackersBlocked: 0,
+        calendarInvite: {
+          uid: `uid-${id}`,
+          summary,
+          startIso,
+          endIso,
+          organizerName: 'Jordan',
+          organizerEmail: 'jordan@example.org',
+          attendees: [{ name: 'Alex', email: 'alex@example.com', status: 'needsAction' }],
+          method: 'REQUEST',
+          status: 'CONFIRMED',
+          allDay: false
+        }
+      }
+    }
+
+    function makeThreadWithMessages(messages: Message[]): ThreadDetail {
+      return {
+        id: 'thread-multi-invite',
+        accountId: 'acc-work',
+        accountColor: '#3b82f6',
+        accountEmail: 'alex@example.com',
+        subject: 'Semi-Annual Planning',
+        snippet: 'Invites attached',
+        participants: [{ name: 'Jordan', email: 'jordan@example.org' }],
+        lastMessageAt: messages[messages.length - 1]?.date ?? Date.now(),
+        messageCount: messages.length,
+        isRead: true,
+        isStarred: false,
+        hasAttachments: false,
+        category: 'people',
+        folderRole: 'inbox',
+        labels: ['INBOX'],
+        trackersBlocked: 0,
+        latestFrom: { name: 'Jordan', email: 'jordan@example.org' },
+        messages
+      }
+    }
+
+    beforeEach(() => {
+      container = document.createElement('div')
+      document.body.appendChild(container)
+      root = createRoot(container)
+    })
+
+    afterEach(async () => {
+      await act(async () => {
+        root.unmount()
+      })
+      container.remove()
+      useAppStore.setState(initialStoreState)
+      vi.restoreAllMocks()
+    })
+
+    it('queries two disjoint +/-24h windows via Promise.all for invites 180 days apart and deduplicates conflicts', async () => {
+      const janStart = Date.UTC(2026, 0, 15, 15, 0, 0)
+      const julStart = janStart + 180 * DAY
+      const janIso = new Date(janStart).toISOString()
+      const janEndIso = new Date(janStart + HOUR).toISOString()
+      const julIso = new Date(julStart).toISOString()
+      const julEndIso = new Date(julStart + HOUR).toISOString()
+
+      const sharedEvent: CalendarEvent = makeRichEvent({
+        id: 'ev-conflict-jan',
+        accountId: 'acc-personal',
+        accountEmail: 'alex@personal.example',
+        calendarName: 'Personal',
+        title: 'Dentist Visit',
+        startAt: janStart + 15 * 60_000,
+        endAt: janStart + 45 * 60_000
+      })
+
+      const listCalendarEvents = vi
+        .fn()
+        .mockResolvedValueOnce([sharedEvent])
+        .mockResolvedValueOnce([sharedEvent])
+
+      ;(window as unknown as { glassmail: Record<string, unknown> }).glassmail = {
+        listCalendarEvents,
+        openExternal: vi.fn(),
+        copyText: vi.fn()
+      }
+
+      const thread = makeThreadWithMessages([
+        makeInviteMessage('m-jul', julIso, julEndIso, 'July Kickoff'),
+        makeInviteMessage('m-jan', janIso, janEndIso, 'January Kickoff')
+      ])
+
+      useAppStore.setState({
+        ...initialStoreState,
+        accounts: [
+          {
+            id: 'acc-work',
+            provider: 'gmail',
+            name: 'Work',
+            email: 'alex@example.com',
+            color: '#3b82f6',
+            signatureHtml: '',
+            isEnabled: true,
+            calendarEnabled: true,
+            syncStatus: 'idle',
+            unreadCount: 0,
+            totalCount: 0
+          },
+          {
+            id: 'acc-personal',
+            provider: 'gmail',
+            name: 'Personal',
+            email: 'alex@personal.example',
+            color: '#2dd4bf',
+            signatureHtml: '',
+            isEnabled: true,
+            calendarEnabled: true,
+            syncStatus: 'idle',
+            unreadCount: 0,
+            totalCount: 0
+          }
+        ],
+        selectedThreadId: thread.id,
+        selectedThread: thread,
+        threadAiMeta: {},
+        preDrafts: []
+      })
+
+      await act(async () => {
+        root.render(React.createElement(ThreadReader))
+      })
+
+      expect(listCalendarEvents).toHaveBeenCalledTimes(2)
+      expect(listCalendarEvents).toHaveBeenNthCalledWith(1, janStart - DAY, janStart + HOUR + DAY)
+      expect(listCalendarEvents).toHaveBeenNthCalledWith(2, julStart - DAY, julStart + HOUR + DAY)
+      expect(container.textContent).toContain('Dentist Visit')
+      // Deduplicated: conflict should not show "+1 more" from duplicate event id
+      expect(container.textContent).not.toContain('+1 more')
+    })
+
+    it('falls back to a single bounding query when a thread has >20 disjoint invite windows', async () => {
+      const base = Date.UTC(2026, 0, 1, 10, 0, 0)
+      const messages = Array.from({ length: MAX_CONFLICT_QUERY_WINDOWS + 1 }, (_, i) => {
+        const s = base + i * 10 * DAY
+        return makeInviteMessage(
+          `m-${i}`,
+          new Date(s).toISOString(),
+          new Date(s + HOUR).toISOString(),
+          `Session ${i}`
+        )
+      })
+      const listCalendarEvents = vi.fn().mockResolvedValue([])
+      ;(window as unknown as { glassmail: Record<string, unknown> }).glassmail = {
+        listCalendarEvents,
+        openExternal: vi.fn(),
+        copyText: vi.fn()
+      }
+
+      const thread = makeThreadWithMessages(messages)
+      useAppStore.setState({
+        ...initialStoreState,
+        accounts: [
+          {
+            id: 'acc-work',
+            provider: 'gmail',
+            name: 'Work',
+            email: 'alex@example.com',
+            color: '#3b82f6',
+            signatureHtml: '',
+            isEnabled: true,
+            calendarEnabled: true,
+            syncStatus: 'idle',
+            unreadCount: 0,
+            totalCount: 0
+          }
+        ],
+        selectedThreadId: thread.id,
+        selectedThread: thread,
+        threadAiMeta: {},
+        preDrafts: []
+      })
+
+      await act(async () => {
+        root.render(React.createElement(ThreadReader))
+      })
+
+      expect(listCalendarEvents).toHaveBeenCalledTimes(1)
+      expect(listCalendarEvents).toHaveBeenCalledWith(
+        base - DAY,
+        base + MAX_CONFLICT_QUERY_WINDOWS * 10 * DAY + HOUR + DAY
+      )
+    })
   })
 })
