@@ -3,10 +3,12 @@
  * Respects Settings › MCP (enabled toggle, hidden accounts/folders/senders).
  */
 import type { GlassmailDB } from '../db/database'
-import type { ThreadSummary } from '../../shared/types'
+import type { Message, ThreadSummary } from '../../shared/types'
 import { parseNaturalLanguageSearch } from '../ai/nl-search'
 import { folderNamesInside } from '../../../packages/shared/src/message-folder'
 import { isHiddenFromAgents, isThreadHiddenFromAgents, parseLabels, type FiledMessage } from '../db/agent-visibility'
+import { NONEMPTY_BCC_SQL } from '../db/messages-layout'
+import { dedupeThreadMessages } from '../mail/threading'
 
 export const TOOLS = [
   {
@@ -193,39 +195,70 @@ export function handleToolCall(db: GlassmailDB, name: string, args: Record<strin
 
   // Listings are judged on the thread's stored messages, like read_thread: a thread is left out when a hidden
   // sender took part in any message (from/to/cc/bcc), and its subject, snippet and sender come from its newest visible message.
-  const filterVisible = (items: ThreadSummary[]): ThreadSummary[] =>
-    items.flatMap((t) => {
-      if (isThreadHidden(t) || involvesHiddenPerson(t.id)) return []
-      const messages = db.getThreadDetail(t.id)?.messages || []
+  // Reads only leading small message metadata columns in a single batched query (never loading body_text/body_html).
+  const filterVisibleThreads = (
+    items: ThreadSummary[],
+    opts: { requireLatestSent?: boolean } = {}
+  ): ThreadSummary[] => {
+    const candidates = items.filter((t) => !isThreadHidden(t))
+    if (candidates.length === 0) return []
+
+    const candidateIds = candidates.map((t) => t.id)
+    const messagesByThread: Map<string, Message[]> =
+      typeof db.getMessagesMetadataByThreadIds === 'function'
+        ? db.getMessagesMetadataByThreadIds(candidateIds)
+        : new Map(
+            candidateIds.map((id) => [id, db.getThreadMetadata(id, { includeDuplicates: true })?.messages || []])
+          )
+
+    return candidates.flatMap((t) => {
+      const rawMsgs = messagesByThread.get(t.id) || []
+      if (hiddenSenders.length > 0 && hasHiddenParticipant(rawMsgs)) return []
+
+      // Only run duplicate-copy collapsing when a thread actually shares a Message-ID across copies
+      let hasDupHeader = false
+      if (rawMsgs.length > 1) {
+        const seenHeaders = new Set<string>()
+        for (const m of rawMsgs) {
+          const hdr = (m.messageIdHeader || '').trim().toLowerCase()
+          if (!hdr) continue
+          if (seenHeaders.has(hdr)) {
+            hasDupHeader = true
+            break
+          }
+          seenHeaders.add(hdr)
+        }
+      }
+      const messages = hasDupHeader ? dedupeThreadMessages(rawMsgs) : rawMsgs
       const visibleMsgs = messages.filter((m) => !isMessageHidden(m))
       const newest = visibleMsgs[visibleMsgs.length - 1]
-      return newest
-        ? [
-            {
-              ...t,
-              subject: newest.subject,
-              snippet: newest.snippet,
-              latestFrom: newest.from,
-              lastMessageAt: newest.date,
-              isRead: hiddenFolders.size > 0 ? visibleMsgs.every((m) => m.isRead) : t.isRead
-            }
-          ]
-        : []
-    })
-
-  const filterVisibleWaiting = (items: ThreadSummary[]): ThreadSummary[] => {
-    if (hiddenFolders.has('waiting')) return []
-    return filterVisible(items).filter((t) => {
-      if (hiddenFolders.size === 0) return true
-      const messages = db.getThreadDetail(t.id)?.messages || []
-      const visibleNonDrafts = messages.filter((m) => !m.isDraft && !isMessageHidden(m))
-      return Boolean(visibleNonDrafts[visibleNonDrafts.length - 1]?.isSent)
+      if (!newest) return []
+      if (opts.requireLatestSent && hiddenFolders.size > 0) {
+        const visibleNonDrafts = visibleMsgs.filter((m) => !m.isDraft)
+        if (!visibleNonDrafts[visibleNonDrafts.length - 1]?.isSent) return []
+      }
+      return [
+        {
+          ...t,
+          subject: newest.subject,
+          snippet: newest.snippet,
+          latestFrom: newest.from,
+          lastMessageAt: newest.date,
+          isRead: hiddenFolders.size > 0 ? visibleMsgs.every((m) => m.isRead) : t.isRead
+        }
+      ]
     })
   }
 
+  const filterVisible = (items: ThreadSummary[]): ThreadSummary[] => filterVisibleThreads(items)
+
+  const filterVisibleWaiting = (items: ThreadSummary[]): ThreadSummary[] => {
+    if (hiddenFolders.has('waiting')) return []
+    return filterVisibleThreads(items, { requireLatestSent: true })
+  }
+
   // Computes mailbox and per-account unread counts over visible threads only, excluding hidden folders and
-  // hidden senders (from/to/cc/bcc) while reading only small SQLite columns (never message bodies).
-  // Fast-paths to indexed SQL COUNT queries when neither hiddenFolders nor hiddenSenders is active.
+  // hidden senders (from/to/cc/bcc) while reading only covering indexes and rare mixed-visibility threads.
   const computeVisibleCounts = (
     needAccountUnread = true
   ): { counts: Record<string, number>; unreadByAccount: Map<string, number> } => {
@@ -261,152 +294,353 @@ export function handleToolCall(db: GlassmailDB, name: string, args: Record<strin
       return { counts, unreadByAccount }
     }
 
-    const counts: Record<string, number> = {
-      inbox: 0,
-      inboxTotal: 0,
-      people: 0,
-      updates: 0,
-      starred: 0,
-      starredUnread: 0,
-      snoozed: 0,
-      snoozedUnread: 0,
-      waiting: 0,
-      waitingUnread: 0,
-      drafts: 0,
-      draftsUnread: 0,
-      sent: 0,
-      sentUnread: 0,
-      archive: 0,
-      archiveUnread: 0,
-      junk: 0,
-      junkUnread: 0,
-      trash: 0,
-      trashUnread: 0,
-      scheduled: 0
-    }
-
-    const threadRows = rawDb
-      .prepare(
-        `SELECT id, account_id, folder_role, folder_name, labels_json, category, is_read, is_starred, snoozed_until, waiting_since
-         FROM threads
-         WHERE account_id IN (${ph})`
-      )
-      .all(...visibleIds)
-
-    const hiddenThreadIds = new Set<string>()
+    // 1. Identify threads involving any hidden sender via FTS5 (sender/recipients) + partial non-empty BCC index.
+    const hiddenSenderThreadIds = new Set<string>()
     if (hiddenSenders.length > 0) {
-      const sqlNeedles: string[] = []
-      let canUseLikePreFilter = true
+      const ftsNeedles: string[] = []
+      let canUseFtsPreFilter = true
       for (const p of hiddenSenders) {
         if (!p || p === '@') continue
         const needle = p.startsWith('@') ? p.slice(1) : p
-        if (!needle || !/^[a-z0-9.@+_-]+$/.test(needle)) {
-          canUseLikePreFilter = false
+        if (!needle || !/^[a-z0-9._+-]+(@[a-z0-9.-]+)?$/.test(needle) || !/[a-z0-9]/.test(needle)) {
+          canUseFtsPreFilter = false
           break
         }
-        sqlNeedles.push(`%${needle.replace(/_/g, '\\_')}%`)
+        ftsNeedles.push(`"${needle}"`)
       }
 
-      let candidateRows: Record<string, unknown>[] = []
-      if (!canUseLikePreFilter) {
-        candidateRows = rawDb
+      const verifyCandidateRows = (rows: Record<string, unknown>[]): void => {
+        for (const r of rows) {
+          const tid = String(r.thread_id)
+          if (hiddenSenderThreadIds.has(tid)) continue
+          const holder: ParticipantHolder = {
+            accountId: r.account_id ? String(r.account_id) : undefined,
+            from: parseJsonAddress(r.from_json),
+            to: parseJsonAddressList(r.to_json),
+            cc: parseJsonAddressList(r.cc_json),
+            bcc: parseJsonAddressList(r.bcc_json)
+          }
+          if (hasHiddenParticipant([holder])) {
+            hiddenSenderThreadIds.add(tid)
+          }
+        }
+      }
+
+      const hasFts = Boolean(rawDb.prepare('SELECT 1 FROM messages_fts LIMIT 1').get())
+      const hasMsgs = hasFts
+        ? true
+        : Boolean(rawDb.prepare(`SELECT 1 FROM messages WHERE account_id IN (${ph}) LIMIT 1`).get(...visibleIds))
+
+      if (!canUseFtsPreFilter || (hasMsgs && !hasFts)) {
+        const allRows = rawDb
           .prepare(
-            `SELECT thread_id, from_json, to_json, cc_json, bcc_json
+            `SELECT thread_id, account_id, from_json, to_json, cc_json, bcc_json
              FROM messages
              WHERE account_id IN (${ph})`
           )
           .all(...visibleIds)
-      } else if (sqlNeedles.length > 0) {
-        const likeClauses = sqlNeedles
-          .map(
-            () =>
-              "(LOWER(from_json) LIKE ? ESCAPE '\\' OR LOWER(to_json) LIKE ? ESCAPE '\\' OR LOWER(cc_json) LIKE ? ESCAPE '\\' OR LOWER(bcc_json) LIKE ? ESCAPE '\\')"
-          )
-          .join(' OR ')
-        const likeParams = sqlNeedles.flatMap((n) => [n, n, n, n])
-        candidateRows = rawDb
-          .prepare(
-            `SELECT thread_id, from_json, to_json, cc_json, bcc_json
-             FROM messages
-             WHERE account_id IN (${ph}) AND (${likeClauses})`
-          )
-          .all(...visibleIds, ...likeParams)
-      }
+        verifyCandidateRows(allRows)
+      } else if (ftsNeedles.length > 0) {
+        const outlookVisibleIds = visibleIds.filter((id) => outlookIds.has(id))
+        const standardVisibleIds = visibleIds.filter((id) => !outlookIds.has(id))
 
-      for (const r of candidateRows) {
-        const tid = String(r.thread_id)
-        if (hiddenThreadIds.has(tid)) continue
-        const holder: ParticipantHolder = {
-          from: parseJsonAddress(r.from_json),
-          to: parseJsonAddressList(r.to_json),
-          cc: parseJsonAddressList(r.cc_json),
-          bcc: parseJsonAddressList(r.bcc_json)
+        if (standardVisibleIds.length > 0) {
+          const stdPh = standardVisibleIds.map(() => '?').join(',')
+          const ftsExpr =
+            ftsNeedles.length === 1
+              ? `{sender recipients} : ${ftsNeedles[0]}`
+              : `{sender recipients} : (${ftsNeedles.join(' OR ')})`
+          const ftsRows = rawDb
+            .prepare(
+              `SELECT DISTINCT message_id
+               FROM messages_fts
+               WHERE messages_fts MATCH ?
+                 AND account_id IN (${stdPh})`
+            )
+            .all(ftsExpr, ...standardVisibleIds)
+          const candMsgIds = ftsRows.map((r) => String(r.message_id))
+          const CHUNK = 400
+          for (let i = 0; i < candMsgIds.length; i += CHUNK) {
+            const slice = candMsgIds.slice(i, i + CHUNK)
+            const cPh = slice.map(() => '?').join(',')
+            const rows = rawDb
+              .prepare(
+                `SELECT thread_id, account_id, from_json, to_json, cc_json, bcc_json
+                 FROM messages
+                 WHERE id IN (${cPh})`
+              )
+              .all(...slice)
+            verifyCandidateRows(rows)
+          }
+
+          // Check messages with non-empty bcc_json via partial index idx_messages_nonempty_bcc
+          const bccRows = rawDb
+            .prepare(
+              `SELECT thread_id, account_id, from_json, to_json, cc_json, bcc_json
+               FROM messages
+               WHERE account_id IN (${stdPh}) AND ${NONEMPTY_BCC_SQL}`
+            )
+            .all(...standardVisibleIds)
+          verifyCandidateRows(bccRows)
         }
-        if (hasHiddenParticipant([holder])) {
-          hiddenThreadIds.add(tid)
+
+        // Classic Outlook accounts can store nameless-email or Exchange '/...' participants not indexed by email
+        if (outlookVisibleIds.length > 0) {
+          const outPh = outlookVisibleIds.map(() => '?').join(',')
+          const outRows = rawDb
+            .prepare(
+              `SELECT thread_id, account_id, from_json, to_json, cc_json, bcc_json
+               FROM messages
+               WHERE account_id IN (${outPh})`
+            )
+            .all(...outlookVisibleIds)
+          verifyCandidateRows(outRows)
         }
       }
     }
 
-    const messagesByThread = new Map<string, SmallMessageRow[]>()
-    let draftThreadIds: Set<string> | null = null
-    let sentThreadIds: Set<string> | null = null
+    // 2. Phase A: Base SQL aggregation over threads + covering index idx_messages_draft_sent_thread,
+    // excluding threads whose folder_role itself is in hiddenFolders.
+    const STANDARD_ROLES = ['inbox', 'sent', 'drafts', 'archive', 'junk', 'trash'] as const
+    const hiddenStandardRoles = STANDARD_ROLES.filter((r) => hiddenFolders.has(r))
+    const hiddenRolePh = hiddenStandardRoles.map(() => '?').join(',')
+    const roleNotInClause = hiddenStandardRoles.length > 0 ? `AND t.folder_role NOT IN (${hiddenRolePh})` : ''
+    const needMsgFlags = !hiddenFolders.has('drafts') || !hiddenFolders.has('sent')
+
+    const baseSql = needMsgFlags
+      ? `
+        WITH msg_flags AS (
+          SELECT
+            thread_id,
+            MAX(is_draft) AS has_draft,
+            MAX(is_sent) AS has_sent
+          FROM messages
+          WHERE is_draft = 1 OR is_sent = 1
+          GROUP BY thread_id
+        )
+        SELECT
+          COALESCE(SUM(CASE WHEN t.folder_role = 'inbox' AND t.is_read = 0 AND (t.snoozed_until IS NULL OR t.snoozed_until <= ?) THEN 1 ELSE 0 END), 0) AS inbox,
+          COALESCE(SUM(CASE WHEN t.folder_role = 'inbox' AND (t.snoozed_until IS NULL OR t.snoozed_until <= ?) THEN 1 ELSE 0 END), 0) AS inbox_total,
+          COALESCE(SUM(CASE WHEN t.folder_role = 'inbox' AND t.category = 'people' AND t.is_read = 0 AND (t.snoozed_until IS NULL OR t.snoozed_until <= ?) THEN 1 ELSE 0 END), 0) AS people,
+          COALESCE(SUM(CASE WHEN t.folder_role = 'inbox' AND t.category = 'updates' AND t.is_read = 0 AND (t.snoozed_until IS NULL OR t.snoozed_until <= ?) THEN 1 ELSE 0 END), 0) AS updates,
+          COALESCE(SUM(CASE WHEN t.is_starred = 1 AND t.folder_role NOT IN ('trash', 'junk') THEN 1 ELSE 0 END), 0) AS starred,
+          COALESCE(SUM(CASE WHEN t.is_starred = 1 AND t.is_read = 0 AND t.folder_role NOT IN ('trash', 'junk') THEN 1 ELSE 0 END), 0) AS starred_unread,
+          COALESCE(SUM(CASE WHEN t.snoozed_until IS NOT NULL AND t.snoozed_until > ? THEN 1 ELSE 0 END), 0) AS snoozed,
+          COALESCE(SUM(CASE WHEN t.snoozed_until IS NOT NULL AND t.snoozed_until > ? AND t.is_read = 0 THEN 1 ELSE 0 END), 0) AS snoozed_unread,
+          COALESCE(SUM(CASE WHEN t.waiting_since IS NOT NULL AND t.folder_role NOT IN ('drafts', 'trash', 'junk') THEN 1 ELSE 0 END), 0) AS waiting,
+          COALESCE(SUM(CASE WHEN t.waiting_since IS NOT NULL AND t.folder_role NOT IN ('drafts', 'trash', 'junk') AND t.is_read = 0 THEN 1 ELSE 0 END), 0) AS waiting_unread,
+          COALESCE(SUM(CASE WHEN t.folder_role NOT IN ('trash', 'junk') AND (t.folder_role = 'drafts' OR COALESCE(mf.has_draft, 0) = 1) THEN 1 ELSE 0 END), 0) AS drafts,
+          COALESCE(SUM(CASE WHEN t.folder_role NOT IN ('trash', 'junk') AND (t.folder_role = 'sent' OR COALESCE(mf.has_sent, 0) = 1) THEN 1 ELSE 0 END), 0) AS sent,
+          COALESCE(SUM(CASE WHEN t.folder_role = 'archive' THEN 1 ELSE 0 END), 0) AS archive,
+          COALESCE(SUM(CASE WHEN t.folder_role = 'archive' AND t.is_read = 0 THEN 1 ELSE 0 END), 0) AS archive_unread,
+          COALESCE(SUM(CASE WHEN t.folder_role = 'junk' THEN 1 ELSE 0 END), 0) AS junk,
+          COALESCE(SUM(CASE WHEN t.folder_role = 'junk' AND t.is_read = 0 THEN 1 ELSE 0 END), 0) AS junk_unread,
+          COALESCE(SUM(CASE WHEN t.folder_role = 'trash' THEN 1 ELSE 0 END), 0) AS trash,
+          COALESCE(SUM(CASE WHEN t.folder_role = 'trash' AND t.is_read = 0 THEN 1 ELSE 0 END), 0) AS trash_unread
+        FROM threads t
+        LEFT JOIN msg_flags mf ON mf.thread_id = t.id
+        WHERE t.account_id IN (${ph}) ${roleNotInClause}
+      `
+      : `
+        SELECT
+          COALESCE(SUM(CASE WHEN t.folder_role = 'inbox' AND t.is_read = 0 AND (t.snoozed_until IS NULL OR t.snoozed_until <= ?) THEN 1 ELSE 0 END), 0) AS inbox,
+          COALESCE(SUM(CASE WHEN t.folder_role = 'inbox' AND (t.snoozed_until IS NULL OR t.snoozed_until <= ?) THEN 1 ELSE 0 END), 0) AS inbox_total,
+          COALESCE(SUM(CASE WHEN t.folder_role = 'inbox' AND t.category = 'people' AND t.is_read = 0 AND (t.snoozed_until IS NULL OR t.snoozed_until <= ?) THEN 1 ELSE 0 END), 0) AS people,
+          COALESCE(SUM(CASE WHEN t.folder_role = 'inbox' AND t.category = 'updates' AND t.is_read = 0 AND (t.snoozed_until IS NULL OR t.snoozed_until <= ?) THEN 1 ELSE 0 END), 0) AS updates,
+          COALESCE(SUM(CASE WHEN t.is_starred = 1 AND t.folder_role NOT IN ('trash', 'junk') THEN 1 ELSE 0 END), 0) AS starred,
+          COALESCE(SUM(CASE WHEN t.is_starred = 1 AND t.is_read = 0 AND t.folder_role NOT IN ('trash', 'junk') THEN 1 ELSE 0 END), 0) AS starred_unread,
+          COALESCE(SUM(CASE WHEN t.snoozed_until IS NOT NULL AND t.snoozed_until > ? THEN 1 ELSE 0 END), 0) AS snoozed,
+          COALESCE(SUM(CASE WHEN t.snoozed_until IS NOT NULL AND t.snoozed_until > ? AND t.is_read = 0 THEN 1 ELSE 0 END), 0) AS snoozed_unread,
+          COALESCE(SUM(CASE WHEN t.waiting_since IS NOT NULL AND t.folder_role NOT IN ('drafts', 'trash', 'junk') THEN 1 ELSE 0 END), 0) AS waiting,
+          COALESCE(SUM(CASE WHEN t.waiting_since IS NOT NULL AND t.folder_role NOT IN ('drafts', 'trash', 'junk') AND t.is_read = 0 THEN 1 ELSE 0 END), 0) AS waiting_unread,
+          0 AS drafts,
+          0 AS sent,
+          COALESCE(SUM(CASE WHEN t.folder_role = 'archive' THEN 1 ELSE 0 END), 0) AS archive,
+          COALESCE(SUM(CASE WHEN t.folder_role = 'archive' AND t.is_read = 0 THEN 1 ELSE 0 END), 0) AS archive_unread,
+          COALESCE(SUM(CASE WHEN t.folder_role = 'junk' THEN 1 ELSE 0 END), 0) AS junk,
+          COALESCE(SUM(CASE WHEN t.folder_role = 'junk' AND t.is_read = 0 THEN 1 ELSE 0 END), 0) AS junk_unread,
+          COALESCE(SUM(CASE WHEN t.folder_role = 'trash' THEN 1 ELSE 0 END), 0) AS trash,
+          COALESCE(SUM(CASE WHEN t.folder_role = 'trash' AND t.is_read = 0 THEN 1 ELSE 0 END), 0) AS trash_unread
+        FROM threads t
+        WHERE t.account_id IN (${ph}) ${roleNotInClause}
+      `
+
+    const baseRow = (rawDb.prepare(baseSql).get(now, now, now, now, now, now, ...visibleIds, ...hiddenStandardRoles) ||
+      {}) as Record<string, unknown>
+
+    const counts: Record<string, number> = {
+      inbox: Number(baseRow.inbox || 0),
+      inboxTotal: Number(baseRow.inbox_total || 0),
+      people: Number(baseRow.people || 0),
+      updates: Number(baseRow.updates || 0),
+      starred: hiddenFolders.has('starred') ? 0 : Number(baseRow.starred || 0),
+      starredUnread: hiddenFolders.has('starred') ? 0 : Number(baseRow.starred_unread || 0),
+      snoozed: hiddenFolders.has('snoozed') ? 0 : Number(baseRow.snoozed || 0),
+      snoozedUnread: hiddenFolders.has('snoozed') ? 0 : Number(baseRow.snoozed_unread || 0),
+      waiting: hiddenFolders.has('waiting') ? 0 : Number(baseRow.waiting || 0),
+      waitingUnread: hiddenFolders.has('waiting') ? 0 : Number(baseRow.waiting_unread || 0),
+      drafts: hiddenFolders.has('drafts') ? 0 : Number(baseRow.drafts || 0),
+      draftsUnread: 0,
+      sent: hiddenFolders.has('sent') ? 0 : Number(baseRow.sent || 0),
+      sentUnread: 0,
+      archive: Number(baseRow.archive || 0),
+      archiveUnread: Number(baseRow.archive_unread || 0),
+      junk: Number(baseRow.junk || 0),
+      junkUnread: Number(baseRow.junk_unread || 0),
+      trash: Number(baseRow.trash || 0),
+      trashUnread: Number(baseRow.trash_unread || 0),
+      scheduled: 0
+    }
+
+    if (needAccountUnread && !hiddenFolders.has('inbox')) {
+      const unreadRows = rawDb
+        .prepare(
+          `SELECT account_id, COUNT(*) AS c
+           FROM threads
+           WHERE folder_role = 'inbox'
+             AND is_read = 0
+             AND (snoozed_until IS NULL OR snoozed_until <= ?)
+             AND account_id IN (${ph})
+           GROUP BY account_id`
+        )
+        .all(now, ...visibleIds)
+      for (const r of unreadRows) {
+        unreadByAccount.set(String(r.account_id), Number(r.c))
+      }
+    }
+
+    // 3. Phase B: Find the small set of threads whose counts can differ from Phase A
+    // (hidden-sender threads, threads hidden by custom folder/label, and rare mixed-visibility threads).
+    const affectedThreadIds = new Set<string>(hiddenSenderThreadIds)
 
     if (hiddenFolders.size > 0) {
-      const messageRows = rawDb
-        .prepare(
-          `SELECT thread_id, folder_role, folder_name, labels_json, is_read, is_draft, is_sent
-           FROM messages
-           WHERE account_id IN (${ph})
-           ORDER BY date ASC`
-        )
-        .all(...visibleIds)
-      for (const r of messageRows) {
-        const tid = String(r.thread_id)
-        if (hiddenThreadIds.has(tid)) continue
-        let list = messagesByThread.get(tid)
-        if (!list) {
-          list = []
-          messagesByThread.set(tid, list)
-        }
-        list.push({
-          folderRole: r.folder_role ? String(r.folder_role) : undefined,
-          folderName: r.folder_name ? String(r.folder_name) : undefined,
-          labels: parseLabels(r.labels_json),
-          isRead: Boolean(r.is_read),
-          isDraft: Boolean(r.is_draft),
-          isSent: Boolean(r.is_sent)
-        })
+      // (i) Threads containing any draft message when 'drafts' is hidden (covering index scan)
+      if (hiddenFolders.has('drafts')) {
+        const draftRows = rawDb
+          .prepare('SELECT DISTINCT thread_id FROM messages WHERE (is_draft = 1 OR is_sent = 1) AND is_draft = 1')
+          .all()
+        for (const r of draftRows) affectedThreadIds.add(String(r.thread_id))
       }
-    } else {
-      draftThreadIds = new Set(
-        rawDb
-          .prepare(`SELECT DISTINCT thread_id FROM messages WHERE account_id IN (${ph}) AND is_draft = 1`)
-          .all(...visibleIds)
-          .map((r) => String(r.thread_id))
-      )
-      sentThreadIds = new Set(
-        rawDb
-          .prepare(`SELECT DISTINCT thread_id FROM messages WHERE account_id IN (${ph}) AND is_sent = 1`)
-          .all(...visibleIds)
-          .map((r) => String(r.thread_id))
-      )
+
+      // (ii) Mixed-visibility threads containing a message whose folder_role is hidden while thread folder_role is not
+      if (hiddenStandardRoles.length > 0) {
+        const mixedRoleRows = rawDb
+          .prepare(
+            `SELECT DISTINCT m.thread_id
+             FROM messages m
+             JOIN threads t ON t.id = m.thread_id
+             WHERE m.account_id IN (${ph})
+               AND m.folder_role IN (${hiddenRolePh})
+               AND t.folder_role NOT IN (${hiddenRolePh})`
+          )
+          .all(...visibleIds, ...hiddenStandardRoles, ...hiddenStandardRoles)
+        for (const r of mixedRoleRows) affectedThreadIds.add(String(r.thread_id))
+      }
+
+      // (iii) Custom-folder threads and messages whose folder_name matches hiddenFolders or nestedInHidden
+      const hiddenCustomNames = new Set<string>([...hiddenFolders, ...nestedInHidden])
+      const customThreadRows = rawDb
+        .prepare(`SELECT id, folder_name FROM threads WHERE account_id IN (${ph}) AND folder_role = 'custom'`)
+        .all(...visibleIds)
+      for (const r of customThreadRows) {
+        const fname = String(r.folder_name || '').trim().toLowerCase()
+        if (fname && hiddenCustomNames.has(fname)) affectedThreadIds.add(String(r.id))
+      }
+      const customMsgRows = rawDb
+        .prepare(
+          `SELECT DISTINCT m.thread_id, m.folder_name
+           FROM messages m
+           JOIN threads t ON t.id = m.thread_id
+           WHERE m.account_id IN (${ph}) AND m.folder_role = 'custom' ${roleNotInClause}`
+        )
+        .all(...visibleIds, ...hiddenStandardRoles)
+      for (const r of customMsgRows) {
+        const fname = String(r.folder_name || '').trim().toLowerCase()
+        if (fname && hiddenCustomNames.has(fname)) affectedThreadIds.add(String(r.thread_id))
+      }
+
+      // (iv) Threads carrying a hidden label in threads.labels_json (always the union of message labels)
+      // or a non-custom folder_name matching hiddenFolders.
+      // Use the JS evaluation path whenever any hidden name is non-ASCII or contains characters JSON escapes
+      // (quotes, backslashes, or control characters) so escaped label values are never missed.
+      const hiddenNameList = [...hiddenFolders]
+      const needsJsLabelScan = hiddenNameList.some((h) => /[^\x20-\x7e]|["\\]/.test(h))
+      if (needsJsLabelScan) {
+        const labeledRows = rawDb
+          .prepare(
+            `SELECT id, folder_role, folder_name, labels_json
+             FROM threads t
+             WHERE t.account_id IN (${ph}) ${roleNotInClause}
+               AND ((t.labels_json IS NOT NULL AND t.labels_json != '[]') OR (t.folder_name IS NOT NULL AND t.folder_name != ''))`
+          )
+          .all(...visibleIds, ...hiddenStandardRoles)
+        for (const r of labeledRows) {
+          const fname = String(r.folder_name || '').trim().toLowerCase()
+          const labels = parseLabels(r.labels_json)
+          if (
+            (fname && hiddenFolders.has(fname)) ||
+            isHiddenFromAgents(hiddenFolders, { folderRole: String(r.folder_role || ''), folderName: fname, labels })
+          ) {
+            affectedThreadIds.add(String(r.id))
+          }
+        }
+      } else {
+        const labelNeedlesSet = new Set<string>()
+        if (hiddenFolders.has('drafts')) {
+          labelNeedlesSet.add('draft')
+          labelNeedlesSet.add('drafts')
+        }
+        if (hiddenFolders.has('trash')) labelNeedlesSet.add('trash')
+        if (hiddenFolders.has('junk')) {
+          labelNeedlesSet.add('spam')
+          labelNeedlesSet.add('junk')
+        }
+        const virtualOrStandard = new Set(['inbox', 'sent', 'drafts', 'archive', 'junk', 'trash', 'starred', 'snoozed', 'waiting', 'scheduled'])
+        for (const h of hiddenNameList) {
+          if (!virtualOrStandard.has(h)) labelNeedlesSet.add(h)
+        }
+        const labelNeedles = [...labelNeedlesSet]
+        const conditions: string[] = []
+        const condParams: string[] = []
+        if (labelNeedles.length > 0) {
+          // Substring LIKE (without surrounding quotes) catches labels stored with surrounding whitespace;
+          // json_each + TRIM filters out lookalikes like "top-secret" while keeping malformed JSON safe.
+          const likes = labelNeedles.map(() => "t.labels_json LIKE ? ESCAPE '\\'").join(' OR ')
+          const needlePh = labelNeedles.map(() => '?').join(',')
+          conditions.push(
+            `(t.labels_json IS NOT NULL AND t.labels_json != '[]' AND (${likes}) AND (NOT json_valid(t.labels_json) OR EXISTS (SELECT 1 FROM json_each(t.labels_json) je WHERE LOWER(TRIM(CAST(je.value AS TEXT))) IN (${needlePh}))))`
+          )
+          for (const n of labelNeedles) {
+            condParams.push(`%${n.replace(/[\\%_]/g, (c) => `\\${c}`)}%`)
+          }
+          condParams.push(...labelNeedles)
+        }
+        const nonStdNames = hiddenNameList.filter((h) => !virtualOrStandard.has(h))
+        if (nonStdNames.length > 0) {
+          conditions.push(`LOWER(TRIM(COALESCE(t.folder_name, ''))) IN (${nonStdNames.map(() => '?').join(',')})`)
+          condParams.push(...nonStdNames)
+        }
+        if (conditions.length > 0) {
+          const hitRows = rawDb
+            .prepare(
+              `SELECT t.id
+               FROM threads t
+               WHERE t.account_id IN (${ph}) ${roleNotInClause}
+                 AND (${conditions.join(' OR ')})`
+            )
+            .all(...visibleIds, ...hiddenStandardRoles, ...condParams)
+          for (const r of hitRows) affectedThreadIds.add(String(r.id))
+        }
+      }
     }
 
-    for (const t of threadRows) {
-      const tid = String(t.id)
-      if (hiddenThreadIds.has(tid)) continue
-
+    // 4. Phase C: Apply exact delta adjustments only for affectedThreadIds counted in Phase A.
+    const applyThreadContribution = (
+      sign: 1 | -1,
+      t: Record<string, unknown>,
+      opts: { isRead: boolean; hasDraft: boolean; hasSent: boolean; waitingVisible: boolean }
+    ): void => {
       const role = String(t.folder_role || '')
-      const folderName = t.folder_name ? String(t.folder_name) : undefined
-      if (isThreadHidden({ folderRole: role, folderName, labels: parseLabels(t.labels_json) })) continue
-
-      const msgs = hiddenFolders.size > 0 ? messagesByThread.get(tid) || [] : []
-      const visibleMsgs = hiddenFolders.size > 0 ? msgs.filter((m) => !isMessageHidden(m)) : []
-      if (hiddenFolders.size > 0 && msgs.length > 0 && visibleMsgs.length === 0) continue
-
-      const isRead =
-        hiddenFolders.size > 0 && visibleMsgs.length > 0 ? visibleMsgs.every((m) => m.isRead) : Boolean(t.is_read)
       const snoozedUntil =
         t.snoozed_until !== null && t.snoozed_until !== undefined ? Number(t.snoozed_until) : null
       const isSnoozedActive = snoozedUntil !== null && snoozedUntil > now
@@ -414,24 +648,26 @@ export function handleToolCall(db: GlassmailDB, name: string, args: Record<strin
       const notTrashOrJunk = role !== 'trash' && role !== 'junk'
 
       if (role === 'inbox' && isNotSnoozed) {
-        counts.inboxTotal += 1
-        if (!isRead) {
-          counts.inbox += 1
-          const accId = String(t.account_id)
-          unreadByAccount.set(accId, (unreadByAccount.get(accId) || 0) + 1)
-          if (t.category === 'people') counts.people += 1
-          else if (t.category === 'updates') counts.updates += 1
+        counts.inboxTotal += sign
+        if (!opts.isRead) {
+          counts.inbox += sign
+          if (needAccountUnread && !hiddenFolders.has('inbox')) {
+            const accId = String(t.account_id)
+            unreadByAccount.set(accId, (unreadByAccount.get(accId) || 0) + sign)
+          }
+          if (t.category === 'people') counts.people += sign
+          else if (t.category === 'updates') counts.updates += sign
         }
       }
 
       if (!hiddenFolders.has('starred') && Boolean(t.is_starred) && notTrashOrJunk) {
-        counts.starred += 1
-        if (!isRead) counts.starredUnread += 1
+        counts.starred += sign
+        if (!opts.isRead) counts.starredUnread += sign
       }
 
       if (!hiddenFolders.has('snoozed') && isSnoozedActive) {
-        counts.snoozed += 1
-        if (!isRead) counts.snoozedUnread += 1
+        counts.snoozed += sign
+        if (!opts.isRead) counts.snoozedUnread += sign
       }
 
       if (
@@ -439,44 +675,162 @@ export function handleToolCall(db: GlassmailDB, name: string, args: Record<strin
         t.waiting_since !== null &&
         t.waiting_since !== undefined &&
         role !== 'drafts' &&
-        notTrashOrJunk
+        notTrashOrJunk &&
+        opts.waitingVisible
       ) {
-        const visibleNonDrafts = visibleMsgs.filter((m) => !m.isDraft)
-        const waitingVisible =
-          hiddenFolders.size === 0 ||
-          visibleMsgs.length === 0 ||
-          Boolean(visibleNonDrafts[visibleNonDrafts.length - 1]?.isSent)
-        if (waitingVisible) {
-          counts.waiting += 1
-          if (!isRead) counts.waitingUnread += 1
-        }
+        counts.waiting += sign
+        if (!opts.isRead) counts.waitingUnread += sign
       }
 
-      if (
-        !hiddenFolders.has('drafts') &&
-        notTrashOrJunk &&
-        (role === 'drafts' || (draftThreadIds ? draftThreadIds.has(tid) : visibleMsgs.some((m) => m.isDraft)))
-      ) {
-        counts.drafts += 1
+      if (!hiddenFolders.has('drafts') && notTrashOrJunk && (role === 'drafts' || opts.hasDraft)) {
+        counts.drafts += sign
       }
 
-      if (
-        !hiddenFolders.has('sent') &&
-        notTrashOrJunk &&
-        (role === 'sent' || (sentThreadIds ? sentThreadIds.has(tid) : visibleMsgs.some((m) => m.isSent)))
-      ) {
-        counts.sent += 1
+      if (!hiddenFolders.has('sent') && notTrashOrJunk && (role === 'sent' || opts.hasSent)) {
+        counts.sent += sign
       }
 
       if (role === 'archive') {
-        counts.archive += 1
-        if (!isRead) counts.archiveUnread += 1
+        counts.archive += sign
+        if (!opts.isRead) counts.archiveUnread += sign
       } else if (role === 'junk') {
-        counts.junk += 1
-        if (!isRead) counts.junkUnread += 1
+        counts.junk += sign
+        if (!opts.isRead) counts.junkUnread += sign
       } else if (role === 'trash') {
-        counts.trash += 1
-        if (!isRead) counts.trashUnread += 1
+        counts.trash += sign
+        if (!opts.isRead) counts.trashUnread += sign
+      }
+    }
+
+    if (affectedThreadIds.size > 0) {
+      const affectedList = Array.from(affectedThreadIds)
+      const affectedThreads: Record<string, unknown>[] = []
+      const CHUNK = 400
+      // Query with the exact same account_id + folder_role predicate as Phase A so we never double-subtract.
+      for (let i = 0; i < affectedList.length; i += CHUNK) {
+        const slice = affectedList.slice(i, i + CHUNK)
+        const idPh = slice.map(() => '?').join(',')
+        const rows = rawDb
+          .prepare(
+            `SELECT id, account_id, folder_role, folder_name, labels_json, category, is_read, is_starred, snoozed_until, waiting_since
+             FROM threads t
+             WHERE t.id IN (${idPh}) AND t.account_id IN (${ph}) ${roleNotInClause}`
+          )
+          .all(...slice, ...visibleIds, ...hiddenStandardRoles)
+        for (const r of rows) affectedThreads.push(r)
+      }
+
+      if (affectedThreads.length > 0) {
+        const survivingIds = affectedThreads.map((t) => String(t.id))
+        const rawFlagsByThread = new Map<string, { hasDraft: boolean; hasSent: boolean }>()
+        if (needMsgFlags) {
+          for (let i = 0; i < survivingIds.length; i += CHUNK) {
+            const slice = survivingIds.slice(i, i + CHUNK)
+            const idPh = slice.map(() => '?').join(',')
+            const flagRows = rawDb
+              .prepare(
+                `SELECT thread_id, MAX(is_draft) AS has_draft, MAX(is_sent) AS has_sent
+                 FROM messages
+                 WHERE thread_id IN (${idPh}) AND (is_draft = 1 OR is_sent = 1)
+                 GROUP BY thread_id`
+              )
+              .all(...slice)
+            for (const f of flagRows) {
+              rawFlagsByThread.set(String(f.thread_id), {
+                hasDraft: Boolean(f.has_draft),
+                hasSent: Boolean(f.has_sent)
+              })
+            }
+          }
+        }
+
+        const mixedCandidateIds: string[] = []
+        const threadHiddenMap = new Map<string, boolean>()
+        for (const t of affectedThreads) {
+          const tid = String(t.id)
+          const hiddenByThread =
+            hiddenSenderThreadIds.has(tid) ||
+            isThreadHidden({
+              folderRole: String(t.folder_role || ''),
+              folderName: t.folder_name ? String(t.folder_name) : undefined,
+              labels: parseLabels(t.labels_json)
+            })
+          threadHiddenMap.set(tid, hiddenByThread)
+          if (!hiddenByThread && hiddenFolders.size > 0) {
+            mixedCandidateIds.push(tid)
+          }
+        }
+
+        const mixedMessagesByThread = new Map<string, SmallMessageRow[]>()
+        for (let i = 0; i < mixedCandidateIds.length; i += CHUNK) {
+          const slice = mixedCandidateIds.slice(i, i + CHUNK)
+          const idPh = slice.map(() => '?').join(',')
+          const msgRows = rawDb
+            .prepare(
+              `SELECT thread_id, folder_role, folder_name, labels_json, is_read, is_draft, is_sent
+               FROM messages
+               WHERE thread_id IN (${idPh})
+               ORDER BY thread_id, date ASC`
+            )
+            .all(...slice)
+          for (const r of msgRows) {
+            const tid = String(r.thread_id)
+            let list = mixedMessagesByThread.get(tid)
+            if (!list) {
+              list = []
+              mixedMessagesByThread.set(tid, list)
+            }
+            list.push({
+              folderRole: r.folder_role ? String(r.folder_role) : undefined,
+              folderName: r.folder_name ? String(r.folder_name) : undefined,
+              labels: parseLabels(r.labels_json),
+              isRead: Boolean(r.is_read),
+              isDraft: Boolean(r.is_draft),
+              isSent: Boolean(r.is_sent)
+            })
+          }
+        }
+
+        for (const t of affectedThreads) {
+          const tid = String(t.id)
+          const rawFlags = rawFlagsByThread.get(tid) || { hasDraft: false, hasSent: false }
+          // Subtract Phase A's contribution for this thread
+          applyThreadContribution(-1, t, {
+            isRead: Boolean(t.is_read),
+            hasDraft: rawFlags.hasDraft,
+            hasSent: rawFlags.hasSent,
+            waitingVisible: true
+          })
+
+          // If the entire thread is hidden by sender or thread-level folder/label, its visible contribution is 0
+          if (threadHiddenMap.get(tid)) continue
+
+          if (hiddenFolders.size === 0) {
+            applyThreadContribution(1, t, {
+              isRead: Boolean(t.is_read),
+              hasDraft: rawFlags.hasDraft,
+              hasSent: rawFlags.hasSent,
+              waitingVisible: true
+            })
+            continue
+          }
+
+          const msgs = mixedMessagesByThread.get(tid) || []
+          const visibleMsgs = msgs.filter((m) => !isMessageHidden(m))
+          if (msgs.length > 0 && visibleMsgs.length === 0) continue
+
+          const isRead = visibleMsgs.length > 0 ? visibleMsgs.every((m) => m.isRead) : Boolean(t.is_read)
+          const visibleNonDrafts = visibleMsgs.filter((m) => !m.isDraft)
+          const waitingVisible =
+            visibleMsgs.length === 0 || Boolean(visibleNonDrafts[visibleNonDrafts.length - 1]?.isSent)
+
+          applyThreadContribution(1, t, {
+            isRead,
+            hasDraft: visibleMsgs.some((m) => m.isDraft),
+            hasSent: visibleMsgs.some((m) => m.isSent),
+            waitingVisible
+          })
+        }
       }
     }
 

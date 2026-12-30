@@ -65,6 +65,13 @@ export const CREATE_MESSAGES_TABLE_SQL = createTableSql('messages', [...SMALL_CO
 /** Received mail that no stored verdict covers. Shared, because SQLite uses a partial index only for its own words. */
 export const UNJUDGED_SENDER_SQL = 'is_sent = 0 AND is_draft = 0 AND (sender_verified IS NULL OR sender_verified NOT IN (2, 3))'
 
+/** Received non-trash/junk mail carrying an unsubscribe link or mailto. Shared so SQLite matches the partial index. */
+export const UNSUBSCRIBE_MESSAGE_SQL =
+  "COALESCE(unsubscribe_url, unsubscribe_mailto) IS NOT NULL AND is_sent = 0 AND folder_role NOT IN ('trash', 'junk')"
+
+/** Messages carrying at least one Bcc recipient. Shared so SQLite matches the partial index. */
+export const NONEMPTY_BCC_SQL = "bcc_json IS NOT NULL AND bcc_json != '' AND bcc_json != '[]'"
+
 /**
  * Indexes for reads that every background sync or autopilot pass makes. Without them each of those reads fetches
  * every row of an account (or all sent mail) from all over the file, on the main thread.
@@ -73,7 +80,17 @@ const SYNC_INDEXES: [name: string, definition: string][] = [
   ['idx_messages_unjudged_sender', `messages(account_id, date DESC) WHERE ${UNJUDGED_SENDER_SQL}`],
   ['idx_messages_with_files', 'messages(account_id, id, remote_id) WHERE has_attachments = 1'],
   // folder_role leads although it is always 'sent': without it SQLite prefers idx_messages_sent_folder and sorts
-  ['idx_messages_sent_date', "messages(folder_role, date DESC) WHERE is_sent = 1 AND folder_role = 'sent'"]
+  ['idx_messages_sent_date', "messages(folder_role, date DESC) WHERE is_sent = 1 AND folder_role = 'sent'"],
+  ['idx_messages_sent_account_date', 'messages(is_sent, is_draft, account_id, date) WHERE is_sent = 1 AND is_draft = 0'],
+  [
+    'idx_messages_unsubscribe_cover',
+    `messages(is_sent, account_id, thread_id, date DESC, from_json, is_draft, folder_role, sender_verified, unsubscribe_url, unsubscribe_mailto) WHERE ${UNSUBSCRIBE_MESSAGE_SQL}`
+  ],
+  ['idx_messages_nonempty_bcc', `messages(account_id, thread_id) WHERE ${NONEMPTY_BCC_SQL}`],
+  // Covers date-window analytics and daily volume queries without reading message rows
+  ['idx_messages_date_cover', 'messages(date, account_id, folder_role, is_sent, is_read, thread_id)'],
+  // Covers thread->message id lookups for newest-first common-word FTS search
+  ['idx_messages_thread_id_id', 'messages(thread_id, id)']
 ]
 
 function missingSyncIndexes(db: DatabaseSync): [name: string, definition: string][] {

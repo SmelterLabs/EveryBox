@@ -95,6 +95,106 @@ function formatCardDate(ms: number): string {
   return d.toLocaleString(regionLocale(), { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })
 }
 
+export const StreamingAssistantPreview: React.FC<{
+  requestId: string | null
+}> = React.memo(({ requestId }) => {
+  const [preview, setPreview] = useState('')
+  const bufferRef = useRef('')
+  const hasPaintedRef = useRef(false)
+  const rafIdRef = useRef<number | null>(null)
+
+  useEffect(() => {
+    bufferRef.current = ''
+    hasPaintedRef.current = false
+    setPreview('')
+    if (rafIdRef.current !== null) {
+      cancelAnimationFrame(rafIdRef.current)
+      rafIdRef.current = null
+    }
+    if (!requestId) return
+
+    const flushNow = () => {
+      if (rafIdRef.current !== null) {
+        cancelAnimationFrame(rafIdRef.current)
+        rafIdRef.current = null
+      }
+      setPreview(extractStreamingSummaryPreview(bufferRef.current))
+    }
+
+    const scheduleRender = () => {
+      if (!hasPaintedRef.current) {
+        const next = extractStreamingSummaryPreview(bufferRef.current)
+        if (next) {
+          hasPaintedRef.current = true
+          setPreview(next)
+        }
+        return
+      }
+      if (rafIdRef.current !== null) return
+      rafIdRef.current = requestAnimationFrame(() => {
+        rafIdRef.current = null
+        setPreview(extractStreamingSummaryPreview(bufferRef.current))
+      })
+    }
+
+    const unsubscribe = window.glassmail?.onAIStream?.((ev) => {
+      if (ev.kind !== 'assistant' || ev.requestId !== requestId) return
+      if (ev.error) {
+        if (rafIdRef.current !== null) {
+          cancelAnimationFrame(rafIdRef.current)
+          rafIdRef.current = null
+        }
+        bufferRef.current = ''
+        hasPaintedRef.current = false
+        setPreview('')
+        return
+      }
+      if (ev.delta) {
+        bufferRef.current += ev.delta
+        scheduleRender()
+      } else if (ev.accumulated && !ev.done) {
+        bufferRef.current = ev.accumulated
+        scheduleRender()
+      }
+      if (ev.done) {
+        flushNow()
+      }
+    })
+
+    return () => {
+      if (typeof unsubscribe === 'function') unsubscribe()
+      if (rafIdRef.current !== null) {
+        cancelAnimationFrame(rafIdRef.current)
+        rafIdRef.current = null
+      }
+    }
+  }, [requestId])
+
+  return (
+    <div className="flex items-start gap-3 text-[13px]" style={{ color: 'var(--text-secondary)' }}>
+      <Sparkles size={16} className="mt-0.5 shrink-0 animate-pulse" style={{ color: 'var(--accent)' }} />
+      <div className="min-w-0 flex-1">
+        {preview ? (
+          <p
+            data-testid="assistant-streaming-preview"
+            className="whitespace-pre-wrap text-[14px] leading-relaxed"
+            style={{ color: 'var(--text-primary)' }}
+          >
+            {preview}
+            <span
+              className="ml-0.5 inline-block h-3.5 w-1.5 animate-pulse align-middle rounded-sm"
+              style={{ background: 'var(--accent)' }}
+              aria-hidden="true"
+            />
+          </p>
+        ) : (
+          <span>Thinking through your inbox and calendar…</span>
+        )}
+      </div>
+    </div>
+  )
+})
+
 export const AssistantView: React.FC<{ width?: number }> = ({ width = 390 }) => {
   const {
     settings,
@@ -121,24 +221,13 @@ export const AssistantView: React.FC<{ width?: number }> = ({ width = 390 }) => 
   } = useAppStore()
   const [input, setInput] = useState('')
   const [loading, setLoading] = useState(false)
-  const [streamingText, setStreamingText] = useState('')
+  const [activeStreamRequestId, setActiveStreamRequestId] = useState<string | null>(null)
   const [turns, setTurns] = useState<Turn[]>([])
   const [completedActions, setCompletedActions] = useState<Record<string, string>>({})
   const [busyActionId, setBusyActionId] = useState<string | null>(null)
   const activeRequestIdRef = useRef<string | null>(null)
   const { ref: zoomRef, zoom, zoomBadge } = usePaneZoom<HTMLDivElement>('assistant')
   const aiUnconfigured = isRendererAIUnconfigured(settings?.ai)
-
-  useEffect(() => {
-    const unsubscribe = window.glassmail?.onAIStream?.((ev) => {
-      if (ev.kind !== 'assistant' || ev.requestId !== activeRequestIdRef.current) return
-      if (ev.done) return
-      setStreamingText(extractStreamingSummaryPreview(ev.accumulated))
-    })
-    return () => {
-      unsubscribe?.()
-    }
-  }, [])
 
   const trashThreadsSafelyWithUndo = async (threadIds: string[]) => {
     if (!threadIds.length) return
@@ -324,7 +413,6 @@ export const AssistantView: React.FC<{ width?: number }> = ({ width = 390 }) => 
     const clean = q.trim()
     if (!clean || loading) return
     setInput('')
-    setStreamingText('')
     const baseTurns =
       opts?.replaceTurnIndex !== undefined
         ? turns.filter((_, i) => i !== opts.replaceTurnIndex)
@@ -335,6 +423,7 @@ export const AssistantView: React.FC<{ width?: number }> = ({ width = 390 }) => 
     const history = buildHistoryFromTurns(baseTurns)
     const requestId = `assistant-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
     activeRequestIdRef.current = requestId
+    setActiveStreamRequestId(requestId)
     setLoading(true)
     try {
       const filterIds = activeAccountIds.length > 0 ? activeAccountIds : undefined
@@ -370,7 +459,7 @@ export const AssistantView: React.FC<{ width?: number }> = ({ width = 390 }) => 
       if (activeRequestIdRef.current === requestId) {
         activeRequestIdRef.current = null
       }
-      setStreamingText('')
+      setActiveStreamRequestId((cur) => (cur === requestId ? null : cur))
       setLoading(false)
     }
   }
@@ -418,7 +507,8 @@ export const AssistantView: React.FC<{ width?: number }> = ({ width = 390 }) => 
               onClick={() => {
                 setTurns([])
                 setCompletedActions({})
-                setStreamingText('')
+                activeRequestIdRef.current = null
+                setActiveStreamRequestId(null)
               }}
               className="rounded-lg px-2 py-1 text-[11.5px] transition hover:bg-[var(--bg-hover)]"
               style={{ color: 'var(--text-secondary)' }}
@@ -1194,29 +1284,7 @@ export const AssistantView: React.FC<{ width?: number }> = ({ width = 390 }) => 
             )
           })}
 
-          {loading && (
-            <div className="flex items-start gap-3 text-[13px]" style={{ color: 'var(--text-secondary)' }}>
-              <Sparkles size={16} className="mt-0.5 shrink-0 animate-pulse" style={{ color: 'var(--accent)' }} />
-              <div className="min-w-0 flex-1">
-                {streamingText ? (
-                  <p
-                    data-testid="assistant-streaming-preview"
-                    className="whitespace-pre-wrap text-[14px] leading-relaxed"
-                    style={{ color: 'var(--text-primary)' }}
-                  >
-                    {streamingText}
-                    <span
-                      className="ml-0.5 inline-block h-3.5 w-1.5 animate-pulse align-middle rounded-sm"
-                      style={{ background: 'var(--accent)' }}
-                      aria-hidden="true"
-                    />
-                  </p>
-                ) : (
-                  <span>Thinking through your inbox and calendar…</span>
-                )}
-              </div>
-            </div>
-          )}
+          {loading && <StreamingAssistantPreview requestId={activeStreamRequestId} />}
         </div>
       </div>
 

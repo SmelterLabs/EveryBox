@@ -1,4 +1,4 @@
-import { regionLocale } from '../../../../shared/region'
+import { formatShortTime, getCachedDateTimeFormat, regionLocale } from '../../../../shared/region'
 import type { Account, CalendarEvent } from '../../../../shared/types'
 import { normalizeAnchorHttpHref } from '../../utils/linkify'
 import { parseHtml } from '../../utils/parseHtml'
@@ -189,7 +189,21 @@ export function formatDuration(startAt: number, endAt: number): string {
 }
 
 export function formatTimeShort(ts: number): string {
-  return new Date(ts).toLocaleTimeString(regionLocale(), { hour: 'numeric', minute: '2-digit' })
+  return formatShortTime(ts, regionLocale())
+}
+
+const DATE_FMT_SHORT: Intl.DateTimeFormatOptions = { weekday: 'short', month: 'short', day: 'numeric' }
+const DATE_FMT_SHORT_YEAR: Intl.DateTimeFormatOptions = {
+  weekday: 'short',
+  month: 'short',
+  day: 'numeric',
+  year: 'numeric'
+}
+const DATE_FMT_LONG_YEAR: Intl.DateTimeFormatOptions = {
+  weekday: 'long',
+  month: 'long',
+  day: 'numeric',
+  year: 'numeric'
 }
 
 export function formatEventSchedule(ev: CalendarEvent): {
@@ -197,25 +211,21 @@ export function formatEventSchedule(ev: CalendarEvent): {
   timeLabel: string
   durationLabel: string
 } {
+  const locale = regionLocale()
   const start = new Date(ev.startAt)
   const end = new Date(ev.endAt)
   if (ev.allDay) {
     const endDisplay = new Date(Math.max(ev.startAt, ev.endAt - 60_000))
     const multiDay = !isSameDay(start, endDisplay)
     const dateLabel = multiDay
-      ? `${start.toLocaleDateString(regionLocale(), { weekday: 'short', month: 'short', day: 'numeric' })} – ${endDisplay.toLocaleDateString(regionLocale(), { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' })}`
-      : start.toLocaleDateString(regionLocale(), { weekday: 'long', month: 'long', day: 'numeric', year: 'numeric' })
+      ? `${getCachedDateTimeFormat(locale, 'date-short', DATE_FMT_SHORT).format(start)} – ${getCachedDateTimeFormat(locale, 'date-short-year', DATE_FMT_SHORT_YEAR).format(endDisplay)}`
+      : getCachedDateTimeFormat(locale, 'date-long-year', DATE_FMT_LONG_YEAR).format(start)
     return { dateLabel, timeLabel: 'All day', durationLabel: 'All day' }
   }
-  const dateLabel = start.toLocaleDateString(regionLocale(), {
-    weekday: 'long',
-    month: 'long',
-    day: 'numeric',
-    year: 'numeric'
-  })
+  const dateLabel = getCachedDateTimeFormat(locale, 'date-long-year', DATE_FMT_LONG_YEAR).format(start)
   const timeLabel = isSameDay(start, end)
     ? `${formatTimeShort(ev.startAt)} – ${formatTimeShort(ev.endAt)}`
-    : `${formatTimeShort(ev.startAt)} – ${end.toLocaleDateString(regionLocale(), { weekday: 'short', month: 'short', day: 'numeric' })}, ${formatTimeShort(ev.endAt)}`
+    : `${formatTimeShort(ev.startAt)} – ${getCachedDateTimeFormat(locale, 'date-short', DATE_FMT_SHORT).format(end)}, ${formatTimeShort(ev.endAt)}`
   const durationLabel = formatDuration(ev.startAt, ev.endAt)
   return { dateLabel, timeLabel, durationLabel }
 }
@@ -233,7 +243,9 @@ export function cleanTrailingPunctuation(url: string): string {
   return url.slice(0, end)
 }
 
-export function extractMeetingUrl(ev: RichCalendarEvent): string | undefined {
+const meetingUrlCache = new WeakMap<RichCalendarEvent, string | null>()
+
+function computeMeetingUrl(ev: RichCalendarEvent): string | undefined {
   const own = ev.meetingUrl && normalizeAnchorHttpHref(ev.meetingUrl)
   if (own) return own
   const sources = [ev.location, ev.descriptionHtml, ev.description]
@@ -243,6 +255,15 @@ export function extractMeetingUrl(ev: RichCalendarEvent): string | undefined {
     if (match?.[0] && match[0].length <= MAX_URL_CHARS) return cleanTrailingPunctuation(match[0])
   }
   return undefined
+}
+
+export function extractMeetingUrl(ev: RichCalendarEvent): string | undefined {
+  if (!ev || typeof ev !== 'object') return undefined
+  const cached = meetingUrlCache.get(ev)
+  if (cached !== undefined) return cached ?? undefined
+  const resolved = computeMeetingUrl(ev)
+  meetingUrlCache.set(ev, resolved ?? null)
+  return resolved
 }
 
 // The host a meeting link really opens, or '' when it is not a web address.
@@ -633,6 +654,71 @@ export function mergeDuplicateEvents(
     entry.occurrences.sort((a, b) => rankOf(a.accountId) - rankOf(b.accountId))
   }
   return result
+}
+
+export const CONFLICT_WINDOW_PAD_MS = 24 * 3600_000
+export const MAX_CONFLICT_QUERY_WINDOWS = 20
+
+export interface ConflictQueryWindow {
+  start: number
+  end: number
+}
+
+/**
+ * Expands each `{ startAt, endAt }` invite/event interval by +/- `padMs` (default 24h),
+ * sorts by start time, merges overlapping or touching intervals, and caps pathological
+ * threads (> `maxWindows` disjoint merged intervals, default 20) by falling back to the
+ * single bounding `[minStart, maxEnd]` span so IPC call count stays bounded.
+ */
+export function mergeConflictQueryWindows(
+  windows: readonly { startAt: number; endAt: number }[],
+  padMs = CONFLICT_WINDOW_PAD_MS,
+  maxWindows = MAX_CONFLICT_QUERY_WINDOWS
+): ConflictQueryWindow[] {
+  const padded: ConflictQueryWindow[] = []
+  for (const w of windows) {
+    if (!Number.isFinite(w.startAt) || !Number.isFinite(w.endAt)) continue
+    padded.push({
+      start: w.startAt - padMs,
+      end: Math.max(w.endAt, w.startAt) + padMs
+    })
+  }
+  if (padded.length === 0) return []
+
+  padded.sort((a, b) => a.start - b.start || a.end - b.end)
+
+  const merged: ConflictQueryWindow[] = [{ start: padded[0].start, end: padded[0].end }]
+  for (let i = 1; i < padded.length; i += 1) {
+    const next = padded[i]
+    const last = merged[merged.length - 1]
+    if (next.start <= last.end) {
+      if (next.end > last.end) last.end = next.end
+    } else {
+      merged.push({ start: next.start, end: next.end })
+    }
+  }
+
+  if (merged.length > maxWindows) {
+    return [{ start: merged[0].start, end: merged[merged.length - 1].end }]
+  }
+  return merged
+}
+
+/** Deduplicates calendar events returned across multiple conflict-window queries by `ev.id`. */
+export function deduplicateCalendarEventsById<T extends Pick<CalendarEvent, 'id'>>(
+  batches: readonly (readonly T[])[]
+): T[] {
+  if (batches.length === 0) return []
+  const seen = new Set<string>()
+  const out: T[] = []
+  for (const batch of batches) {
+    for (const ev of batch) {
+      if (seen.has(ev.id)) continue
+      seen.add(ev.id)
+      out.push(ev)
+    }
+  }
+  return out
 }
 
 export function findConflictingEvents(

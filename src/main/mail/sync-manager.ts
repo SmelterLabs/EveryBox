@@ -1258,51 +1258,80 @@ export class SyncManager {
     snapshots?: ThreadMutationSnapshot[],
     targetFolderName?: string
   ): Promise<void> {
+    if (threadIds.length === 0) return
     const snapshotById = new Map((snapshots || []).map((s) => [s.threadId, s]))
     const accountsToDrain = new Set<string>()
-
-    for (const tid of threadIds) {
-      const snap = snapshotById.get(tid)
-      const detail = snap ? null : this.db.getThreadDetail(tid, { includeDuplicates: true })
-      const accountId = snap?.accountId || detail?.accountId
-      const sourceRole = snap?.folderRole || detail?.folderRole || 'inbox'
-      const sourceFolderName = snap?.folderName || detail?.folderName
-      if (!accountId) continue
-      const account = this.db.getAccount(accountId)
-      if (!account || account.isDemo) continue
-
-      const { messageRemoteIds, messageFolders } = mutationMessages(
-        account.provider,
-        action,
-        targetRole,
-        { folderRole: sourceRole, folderName: sourceFolderName },
-        snap?.messageRemoteIds || detail?.messages.map((m) => m.remoteId) || [],
-        snap?.messageFolders || detail?.messages || []
-      )
-      if (action === 'delete' && messageRemoteIds.length === 0) continue
-
-      const durableSnapshot: ThreadMutationSnapshot = {
-        threadId: tid,
-        accountId,
-        folderRole: sourceRole,
-        folderName: sourceFolderName,
-        partial: snap?.partial,
-        keepInTrash: snap?.keepInTrash,
-        messageRemoteIds,
-        messageFolders
+    const accountCache = new Map<string, Account | null>()
+    const getAccountCached = (accountId: string): Account | null => {
+      if (!accountCache.has(accountId)) {
+        accountCache.set(accountId, this.db.getAccount(accountId))
       }
-      const enqueued = this.db.enqueueRemoteMutation({
-        accountId,
-        threadId: tid,
-        action,
-        targetRole,
-        targetFolderName,
-        snapshotJson: JSON.stringify(durableSnapshot)
-      })
-      if (enqueued) {
-        accountsToDrain.add(accountId)
+      return accountCache.get(accountId) ?? null
+    }
+    const readThreadMeta = (tid: string) =>
+      this.db.getThreadMetadata
+        ? this.db.getThreadMetadata(tid, { includeDuplicates: true })
+        : this.db.getThreadDetail(tid, { includeDuplicates: true })
+
+    // Batch all metadata lookups and outbox writes into one SQLite transaction (strictly synchronous)
+    // so bulk read/star/archive/empty-trash actions commit once instead of one WAL flush per thread.
+    // Isolate per-thread failures so one corrupt thread never rolls back the rest of the batch.
+    const enqueueAll = (): void => {
+      for (const tid of threadIds) {
+        try {
+          const snap = snapshotById.get(tid)
+          const detail = snap ? null : readThreadMeta(tid)
+          const accountId = snap?.accountId || detail?.accountId
+          const sourceRole = snap?.folderRole || detail?.folderRole || 'inbox'
+          const sourceFolderName = snap?.folderName || detail?.folderName
+          if (!accountId) continue
+          const account = getAccountCached(accountId)
+          if (!account || account.isDemo) continue
+
+          const { messageRemoteIds, messageFolders } = mutationMessages(
+            account.provider,
+            action,
+            targetRole,
+            { folderRole: sourceRole, folderName: sourceFolderName },
+            snap?.messageRemoteIds || detail?.messages.map((m) => m.remoteId) || [],
+            snap?.messageFolders || detail?.messages || []
+          )
+          if (action === 'delete' && messageRemoteIds.length === 0) continue
+
+          const durableSnapshot: ThreadMutationSnapshot = {
+            threadId: tid,
+            accountId,
+            folderRole: sourceRole,
+            folderName: sourceFolderName,
+            partial: snap?.partial,
+            keepInTrash: snap?.keepInTrash,
+            messageRemoteIds,
+            messageFolders
+          }
+          const enqueued = this.db.enqueueRemoteMutation({
+            accountId,
+            threadId: tid,
+            action,
+            targetRole,
+            targetFolderName,
+            snapshotJson: JSON.stringify(durableSnapshot)
+          })
+          if (enqueued) {
+            accountsToDrain.add(accountId)
+          }
+        } catch (err) {
+          console.warn(
+            '[EveryBox sync] Failed to queue remote "%s" mutation for thread %s: %s',
+            action,
+            tid,
+            err instanceof Error ? err.message : String(err)
+          )
+        }
       }
     }
+
+    if (this.db.runTransaction) this.db.runTransaction(enqueueAll)
+    else enqueueAll()
 
     for (const accountId of accountsToDrain) {
       await this.drainRemoteMutationOutbox(accountId)
@@ -1496,7 +1525,11 @@ export class SyncManager {
         snap = null
       }
     }
-    const detail = snap ? null : this.db.getThreadDetail(item.threadId, { includeDuplicates: true })
+    const detail = snap
+      ? null
+      : this.db.getThreadMetadata
+        ? this.db.getThreadMetadata(item.threadId, { includeDuplicates: true })
+        : this.db.getThreadDetail(item.threadId, { includeDuplicates: true })
     const sourceRole = snap?.folderRole || detail?.folderRole || 'inbox'
     const sourceFolderName = snap?.folderName || detail?.folderName
     const { action, targetRole, targetFolderName } = item
@@ -1596,7 +1629,10 @@ export class SyncManager {
       // Refresh each message row's own UID from SQLite in case a prior serialized move updated it. UIDs are
       // numbered per folder and a Message-ID can be shared by unrelated messages, so a row is matched only by
       // its id (or, for snapshots without one, by its own UID and Message-ID), never by Message-ID alone.
-      const liveMessages = this.db.getThreadDetail(item.threadId, { includeDuplicates: true })?.messages || []
+      const liveMessages =
+        (this.db.getThreadMetadata
+          ? this.db.getThreadMetadata(item.threadId, { includeDuplicates: true })
+          : this.db.getThreadDetail(item.threadId, { includeDuplicates: true }))?.messages || []
       // Group UIDs by their actual source IMAP folder so multi-folder threads (e.g. Inbox + Sent) move cleanly
       const groups = new Map<
         string,

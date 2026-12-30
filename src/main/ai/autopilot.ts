@@ -354,6 +354,16 @@ function meetsRuleItself(m: Message, c: AutopilotCondition): boolean {
   )
 }
 
+function loadThreadMetadata(
+  db: GlassmailDB,
+  threadId: string,
+  opts?: { includeDuplicates?: boolean }
+) {
+  return typeof db.getThreadMetadata === 'function'
+    ? db.getThreadMetadata(threadId, opts)
+    : db.getThreadDetail(threadId, opts)
+}
+
 // A rule is judged on the newest message, but its actions reach the whole thread; this keeps the ones that
 // may. A sign-in code rule acts only when every message carries a code. Moving or marking read needs all
 // received mail to be from one sender (the user's own replies and drafts do not count). Anyone can write any
@@ -372,7 +382,7 @@ function actionsForThread(
     return { actions: matched.filter((a) => a.type !== 'preDraft'), senderHeld: false }
   }
 
-  const messages = db.getThreadDetail(t.id)?.messages || []
+  const messages = loadThreadMetadata(db, t.id)?.messages || []
   if (rule.conditions.hasSignInCode && messages.some((m) => !m.signInCode)) return { actions: [], senderHeld: false }
 
   const received = messages.filter((m) => !m.isSent && !m.isDraft)
@@ -408,7 +418,7 @@ function buildMutationSnapshot(
   alreadyIn?: 'archive' | 'trash'
 ): ThreadMutationSnapshot | undefined {
   if (!syncManager) return undefined
-  const detail = db.getThreadDetail(threadId)
+  const detail = loadThreadMetadata(db, threadId)
   if (!detail) return undefined
   const messages = alreadyIn ? detail.messages.filter((m) => m.folderRole !== alreadyIn) : detail.messages
   return {
@@ -577,7 +587,7 @@ export async function undoAutopilotLog(
   if (threadId && actionsToUndo.length > 0) {
     for (const undoAct of actionsToUndo) {
       if (undoAct === 'restoreInbox') {
-        const detail = syncManager ? db.getThreadDetail(threadId, { includeDuplicates: true }) : null
+        const detail = syncManager ? loadThreadMetadata(db, threadId, { includeDuplicates: true }) : null
         const snap = detail ? moveSnapshot(detail, db.messagesTrashedBefore(threadId)) : undefined
         db.moveThreads([threadId], 'inbox', 'Inbox', { undo: true })
         if (syncManager) {
@@ -629,7 +639,7 @@ export async function runAutopilotPass(
         const key = `builtin-2fa:${t.id}`
         if (processedRuleThreads.has(key)) continue
         // A code that joined a longer conversation must not take the whole conversation with it
-        if (db.getThreadDetail(t.id)?.messages.some((m) => !m.signInCode)) continue
+        if (loadThreadMetadata(db, t.id)?.messages.some((m) => !m.signInCode)) continue
         processedRuleThreads.add(key)
         const snap = buildMutationSnapshot(db, t.id, syncManager, 'archive')
         db.moveThreads([t.id], 'archive', 'Archive')
@@ -793,7 +803,7 @@ export async function runAutopilotPass(
             }
           } else if (act.type === 'preDraft') {
             if (drafts) {
-              const detail = db.getThreadDetail(t.id)
+              const detail = loadThreadMetadata(db, t.id)
               const latestMsg = detail?.messages[detail.messages.length - 1]
               const res = await draftVoiceMatchedReply({
                 accountId: t.accountId,
@@ -964,32 +974,44 @@ export async function runAutopilotPass(
           if (automatedSubjectRe.test(`${t.subject} ${t.snippet}`)) return { pass: false }
         }
 
-        // Gate 3 (early check): not already replied to, not already drafted or dismissed in thread_predrafts
+        // Gate 3 (early in-memory age check): skip old threads before touching messages or pre-drafts
+        if (now - t.lastMessageAt > maxAgeMs) return { pass: false }
         if (t.waitingSince) return { pass: false }
+
+        // Gates 4 & 5 (early in-memory checks on metaByThread): skip phishing/ineligible threads
+        // before loading message metadata or bodies (VIP alwaysSenders / learned VIP still bypass Gate 4).
+        const meta = metaByThread[t.id]
+        if (t.scamWarning || (meta && meta.phishingRisk > 0)) {
+          return { pass: false }
+        }
+        if (!effectiveVip) {
+          if (
+            !meta ||
+            !meta.modelLabel ||
+            meta.modelLabel === 'tier0-rules' ||
+            !meta.needsReply ||
+            !meta.autoDraftWorthy ||
+            meta.replyConfidence < minConfidence
+          ) {
+            return { pass: false }
+          }
+        }
+
+        // Gate 3 (continued): not already drafted or dismissed in thread_predrafts
         const existingPreDraft = db.getPreDraft(t.id, { includeDismissed: true })
         if (existingPreDraft) return { pass: false }
 
-        const detail = db.getThreadDetail(t.id)
-        const nonDrafts = detail?.messages.filter((m) => !m.isDraft) || []
+        // Load lightweight message metadata only (0 body reads) to check latest message direction, age, and Gate 2
+        const metaDetail = loadThreadMetadata(db, t.id)
+        const nonDrafts = metaDetail?.messages.filter((m) => !m.isDraft) || []
         const latestMsg = nonDrafts[nonDrafts.length - 1]
         if (!latestMsg) return { pass: false }
 
-        // Gate 3 (continued): latest message is inbound and < 48h old
+        // Gate 3 (verified on latest non-draft message): inbound and < 48h old
         if (latestMsg.isSent) return { pass: false }
         if (now - latestMsg.date > maxAgeMs) return { pass: false }
 
-        // Gate 1 (body check for disguised newsletters on non-VIP)
         if (!effectiveVip) {
-          const fullBodyCheck = `${latestMsg.bodyText || ''} ${latestMsg.bodyHtml || ''}`
-          if (
-            /unsubscribe|manage\s+(?:your\s+)?(?:email\s+)?preferences|email\s+preferences|view\s+(?:this\s+email\s+)?in\s+(?:your\s+)?browser|opt[\s-]out/i.test(
-              fullBodyCheck
-            )
-          ) {
-            markPreDraftSkippedPermanently(t.id)
-            return { pass: false }
-          }
-
           // Gate 2: User's account email is in To: (not CC-only) and total recipients <= 4
           const toList = (latestMsg.to || []).map((a) => (a.email || '').toLowerCase().trim()).filter(Boolean)
           const ccList = (latestMsg.cc || []).map((a) => (a.email || '').toLowerCase().trim()).filter(Boolean)
@@ -1000,25 +1022,19 @@ export async function runAutopilotPass(
           if (totalRecipients > 4) {
             return { pass: false }
           }
-        }
 
-        const meta = metaByThread[t.id]
-
-        // Gate 5: Safety gate — never auto-draft on suspicious/phishing mail
-        if (t.scamWarning || (meta && meta.phishingRisk > 0)) {
-          return { pass: false }
-        }
-
-        // Gate 4: Persisted thread_ai_meta confidence check (VIP alwaysSenders / learned VIP bypasses Gate 4)
-        if (!effectiveVip) {
+          // Gate 1 (body check for disguised newsletters on non-VIP): load body only for the single surviving message
+          const body =
+            typeof db.getMessageBodies === 'function'
+              ? db.getMessageBodies([latestMsg.id]).get(latestMsg.id)
+              : { bodyText: latestMsg.bodyText, bodyHtml: latestMsg.bodyHtml }
+          const fullBodyCheck = `${body?.bodyText || ''} ${body?.bodyHtml || ''}`
           if (
-            !meta ||
-            !meta.modelLabel ||
-            meta.modelLabel === 'tier0-rules' ||
-            !meta.needsReply ||
-            !meta.autoDraftWorthy ||
-            meta.replyConfidence < minConfidence
+            /unsubscribe|manage\s+(?:your\s+)?(?:email\s+)?preferences|email\s+preferences|view\s+(?:this\s+email\s+)?in\s+(?:your\s+)?browser|opt[\s-]out/i.test(
+              fullBodyCheck
+            )
           ) {
+            markPreDraftSkippedPermanently(t.id)
             return { pass: false }
           }
         }

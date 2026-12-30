@@ -22,6 +22,7 @@ Lightweight index of user-facing capabilities in EveryBox, grouped by workflow. 
 
 ## Composing & Sending
 - **Rich composer with minimize-to-bottom dock:** Compose, reply, reply-all, forward with the original's files ([forwarded-files.ts](src/main/mail/forwarded-files.ts), [forward-attachments.test.ts](tests/forward-attachments.test.ts)), attach files, insert Snippets (`Ctrl+Shift+S`), and minimize drafts to a bottom dock. ([Composer.tsx](src/renderer/src/components/Composer.tsx), [composer-minimize.test.ts](tests/composer-minimize.test.ts))
+- **Emoji picker & typed emoticon conversion:** Searchable offline Unicode emoji picker with categories and recently used history in the composer toolbar, plus live auto-conversion of standard typed emoticons (such as `:)` and `<3`) on Space or Enter with native Undo support. ([EmojiPicker.tsx](src/renderer/src/components/EmojiPicker.tsx), [emoji.ts](src/renderer/src/utils/emoji.ts), [composer-emoji.test.ts](tests/composer-emoji.test.ts))
 - **Undo Send & Scheduled Send:** Configurable undo-send delay with countdown fuse and scheduled future delivery. ([useAppStore.ts](src/renderer/src/store/useAppStore.ts))
 - **Contact autocomplete & harvesting:** Learned contact ranking prioritizing Sent mail recipients. ([contact-harvester.ts](src/main/mail/contact-harvester.ts), [calendar-contacts-hardening.test.ts](tests/calendar-contacts-hardening.test.ts))
 
