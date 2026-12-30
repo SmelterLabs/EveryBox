@@ -8,6 +8,7 @@ export interface MailProviderPreset {
   smtpPort: number
   caldavUrl?: string
   hint?: string
+  appPasswordUrl?: string
 }
 
 export const MAIL_PROVIDER_PRESETS: MailProviderPreset[] = [
@@ -19,7 +20,8 @@ export const MAIL_PROVIDER_PRESETS: MailProviderPreset[] = [
     imapPort: 993,
     smtpHost: 'smtp.gmail.com',
     smtpPort: 465,
-    hint: 'Enable 2-Step Verification in your Google Account, then generate an App Password at myaccount.google.com/apppasswords.'
+    hint: 'Your normal Gmail password does not work here. Google needs an App Password: turn on 2-Step Verification in your Google Account, create an App Password, and paste its 16 letters below.',
+    appPasswordUrl: 'https://myaccount.google.com/apppasswords'
   },
   {
     id: 'icloud',

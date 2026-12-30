@@ -31,6 +31,11 @@ const CHECKSUMS_ASSET_NAME = 'SHA256SUMS.txt'
 const CHECKSUMS_TIMEOUT_MS = 15_000
 const MAX_CHECKSUMS_BYTES = 64 * 1024
 
+// Installed by the Linux package together with a polkit policy that names this exact path
+const LINUX_INSTALL_DIR = '/opt/EveryBox/'
+const LINUX_INSTALL_HELPER = `${LINUX_INSTALL_DIR}resources/install-update.sh`
+const PKEXEC = '/usr/bin/pkexec'
+
 const NOT_INSTALLED = 'The update was not installed and EveryBox is unchanged.'
 const UNVERIFIED_MESSAGES = {
   missing: `This release has no checksum file, so EveryBox cannot confirm the installer is genuine. ${NOT_INSTALLED}`,
@@ -111,6 +116,10 @@ export interface UpdaterDeps {
     onProgress: (percent?: number) => void
   ) => Promise<string>
   launchInstaller?: (installerPath: string) => Promise<void>
+  /** Linux: whether this copy of EveryBox can install a package over itself */
+  canInstallPackage?: () => boolean
+  /** Linux: installs the package and returns when it is in place */
+  installPackage?: (packagePath: string, sha256: string) => Promise<void>
   openExternal?: (url: string) => Promise<void>
   relaunchAndExit?: () => void
   quitApp?: () => void
@@ -287,18 +296,28 @@ export function isAllowedAssetDownloadUrl(rawUrl: unknown): string | undefined {
   return undefined
 }
 
-export function selectWindowsInstallerAsset(
-  assets: GitHubReleaseAsset[] | undefined
-): { name: string; downloadUrl: string } | undefined {
-  if (!Array.isArray(assets) || assets.length === 0) return undefined
-  const valid = assets
+interface InstallerAsset {
+  name: string
+  downloadUrl: string
+}
+
+function downloadableAssets(assets: GitHubReleaseAsset[] | undefined): InstallerAsset[] {
+  if (!Array.isArray(assets)) return []
+  return assets
     .map((asset) => ({
       name: typeof asset.name === 'string' ? asset.name.trim() : '',
       downloadUrl: isAllowedAssetDownloadUrl(asset.browser_download_url)
     }))
-    .filter((a): a is { name: string; downloadUrl: string } => Boolean(a.name && a.downloadUrl))
+    .filter((a): a is InstallerAsset => Boolean(a.name && a.downloadUrl))
+}
 
-  const exeAssets = valid.filter((a) => /\.exe$/i.test(a.name))
+/** The only Linux package is built for 64-bit Intel and AMD. */
+export function selectLinuxPackageAsset(assets: GitHubReleaseAsset[] | undefined): InstallerAsset | undefined {
+  return downloadableAssets(assets).find((a) => /_amd64\.deb$/i.test(a.name))
+}
+
+export function selectWindowsInstallerAsset(assets: GitHubReleaseAsset[] | undefined): InstallerAsset | undefined {
+  const exeAssets = downloadableAssets(assets).filter((a) => /\.exe$/i.test(a.name))
   if (exeAssets.length === 0) return undefined
 
   // Prefer the NSIS setup installer over portable executables
@@ -456,7 +475,7 @@ async function fetchJsonWithTimeout<T>(
 
 function sanitizeInstallerFilename(rawName: string): string {
   const base = basename(rawName).replace(/[^a-zA-Z0-9._-]/g, '_')
-  if (!base || !/\.exe$/i.test(base)) return 'EveryBox-Setup.exe'
+  if (!base || !/\.(?:exe|deb)$/i.test(base)) return 'EveryBox-Setup.exe'
   return base
 }
 
@@ -657,6 +676,27 @@ async function defaultLaunchInstaller(installerPath: string): Promise<void> {
   child.unref()
 }
 
+/** True for the installed package. A copy run from anywhere else would start its old self again. */
+function defaultCanInstallPackage(): boolean {
+  return process.execPath.startsWith(LINUX_INSTALL_DIR) && existsSync(LINUX_INSTALL_HELPER) && existsSync(PKEXEC)
+}
+
+/** Installs the package as root. pkexec shows the system's own password window. */
+function defaultInstallPackage(packagePath: string, sha256: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    execFile(PKEXEC, [LINUX_INSTALL_HELPER, packagePath, sha256], { maxBuffer: 4 * 1024 * 1024 }, (err, _stdout, stderr) => {
+      if (!err) return resolve()
+      console.error('[EveryBox updater] package install failed', err.code, stderr)
+      // pkexec's own codes: the password window was closed, the password was wrong, or no window could be shown
+      if (err.code === 126 || err.code === 127) {
+        return reject(new Error(`Linux needs your password to install the update and did not get it. ${NOT_INSTALLED}`))
+      }
+      const reason = stderr.trim().split('\n').pop() || 'unknown error'
+      reject(new Error(`Linux could not install the update: ${reason}`))
+    })
+  })
+}
+
 export async function resolveRunningBuildIdentity(
   opts: RunningBuildOptions,
   deps: UpdaterDeps = {}
@@ -787,8 +827,13 @@ async function checkStableChannel(
     const updateAvailable = latestVersion ? isNewerVersion(latestVersion, compareBase) : false
     const releaseUrl = isAllowedReleaseUrl(data.html_url)
     const releaseName = typeof data.name === 'string' && data.name.trim() ? data.name.trim() : undefined
-    // Only Windows installs its own update; elsewhere the release page is opened
-    const installer = platform === 'win32' ? selectWindowsInstallerAsset(data.assets) : undefined
+    // Anything that cannot install its own update opens the release page instead
+    const installer =
+      platform === 'win32'
+        ? selectWindowsInstallerAsset(data.assets)
+        : platform === 'linux' && (deps.canInstallPackage || defaultCanInstallPackage)()
+          ? selectLinuxPackageAsset(data.assets)
+          : undefined
 
     let applyMode: UpdateApplyMode = 'external'
     let canAutoApply = false
@@ -1231,9 +1276,16 @@ export async function applyAppUpdate(
 
         try {
           emit('downloading', 'Checking the downloaded installer…', { percent: 100 })
-          // Hash what is on disk now, since that is the file Windows will run
+          // Hash what is on disk now, since that is the file that will run
           if ((await sha256OfFile(installerPath)) !== expectedSha256) {
             throw new Error(UNVERIFIED_MESSAGES.mismatch)
+          }
+          if (installerPath.endsWith('.deb')) {
+            emit('restarting', 'Enter your password when Linux asks. EveryBox restarts when the update is installed.')
+            await (deps.installPackage || defaultInstallPackage)(installerPath, expectedSha256)
+            await discardInstaller(installerPath)
+            deps.relaunchAndExit?.()
+            return { ok: true, applyMode: 'installer', relaunching: true }
           }
           emit('restarting', 'Launching installer and closing EveryBox…', { percent: 100 })
           await launchFn(installerPath)

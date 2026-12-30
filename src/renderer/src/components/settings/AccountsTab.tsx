@@ -3,6 +3,7 @@ import { Check, ChevronDown, ChevronRight, ExternalLink, Mail, Plus, RotateCcw, 
 import { AccountBadge, isCustomAccountIcon, resizeImageFileToIconDataUrl } from '../AccountIcon'
 import { detectPresetByEmail, MAIL_PROVIDER_PRESETS, type MailProviderPreset } from '../../utils/mailPresets'
 import { hasClassicOutlook } from '../../utils/platform'
+import { PresetHint } from '../PresetHint'
 import {
   extractPlainTextFromHtml,
   isAccountSignatureEnabled,
@@ -79,6 +80,7 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({
   const [caldavUrl, setCaldavUrl] = useState('')
   const [icsFeedUrl, setIcsFeedUrl] = useState('')
   const [addingImap, setAddingImap] = useState(false)
+  const [imapError, setImapError] = useState<string | null>(null)
 
   // Classic Outlook Desktop local sync
   const [scanningOutlookStores, setScanningOutlookStores] = useState(false)
@@ -165,6 +167,7 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({
   const applyImapPreset = (preset: MailProviderPreset) => {
     setSelectedPresetId(preset.id)
     setShowImapForm(true)
+    setImapError(null)
     setImapHost(preset.imapHost)
     setImapPort(preset.imapPort)
     setSmtpHost(preset.smtpHost)
@@ -202,7 +205,7 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({
         await refreshAll()
         showToast('Imported Google OAuth credentials — ready to sign in')
       } else {
-        showToast(res.error || 'Could not import Google OAuth JSON')
+        setGmailSetupHint(res.error || 'Could not import Google OAuth JSON')
       }
     } finally {
       setImportingOAuthJson(false)
@@ -244,7 +247,7 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({
           setPendingContactPrompt({ accountId: res.accountId, email: res.email })
         }
       } else {
-        showToast(res.error || 'Gmail connection failed')
+        setGmailSetupHint(res.error || 'Gmail connection failed')
       }
     } finally {
       setConnectingGmail(false)
@@ -273,6 +276,7 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({
   const handleAddImap = async (e: React.FormEvent) => {
     e.preventDefault()
     setAddingImap(true)
+    setImapError(null)
     try {
       const res = await window.glassmail.addImapAccount({
         name: imapName || imapEmail.split('@')[0],
@@ -304,8 +308,10 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({
           setPendingContactPrompt({ accountId: res.accountId, email: connectedEmail })
         }
       } else {
-        showToast(res.error || 'Could not connect IMAP account')
+        setImapError(res.error || 'Could not connect IMAP account')
       }
+    } catch (err) {
+      setImapError(err instanceof Error ? err.message : 'Could not connect IMAP account')
     } finally {
       setAddingImap(false)
     }
@@ -1113,6 +1119,7 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({
                         disabled={Boolean(connectingOutlookEmail)}
                         onClick={async () => {
                           setConnectingOutlookEmail(st.email)
+                          setOutlookStoreError(null)
                           try {
                             const domainLabel = st.email.split('@')[1]?.split('.')[0] || st.displayName
                             const friendlyName = domainLabel.charAt(0).toUpperCase() + domainLabel.slice(1)
@@ -1127,7 +1134,7 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({
                               showToast(`Connected ${st.email} — syncing mail & calendar…`)
                               setPendingContactPrompt({ accountId: res.accountId, email: st.email })
                             } else {
-                              showToast(res.error || 'Could not connect Outlook account')
+                              setOutlookStoreError(res.error || 'Could not connect Outlook account')
                             }
                           } finally {
                             setConnectingOutlookEmail(null)
@@ -1202,18 +1209,7 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({
             const activePreset = MAIL_PROVIDER_PRESETS.find((p) => p.id === selectedPresetId)
             return (
               <form onSubmit={(e) => void handleAddImap(e)} className="space-y-3 pt-1">
-                {activePreset?.hint && (
-                  <div
-                    className="rounded-lg border px-3 py-2 text-[11.5px]"
-                    style={{
-                      background: 'var(--bg-main)',
-                      borderColor: 'var(--border-subtle)',
-                      color: 'var(--text-secondary)'
-                    }}
-                  >
-                    {activePreset.hint}
-                  </div>
-                )}
+                <PresetHint preset={activePreset} />
                 <div className="grid grid-cols-2 gap-2.5">
                   <input
                     placeholder="Display Name (e.g. iCloud Mail)"
@@ -1322,6 +1318,16 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({
                     </div>
                   )}
                 </div>
+
+                {imapError && (
+                  <div
+                    role="alert"
+                    className="rounded-lg border px-3 py-2 text-[12px]"
+                    style={{ borderColor: 'var(--danger)', color: 'var(--danger)' }}
+                  >
+                    {imapError}
+                  </div>
+                )}
 
                 <div className="flex items-center gap-2.5 pt-0.5">
                   <button

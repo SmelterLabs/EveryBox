@@ -237,6 +237,29 @@ describe('Stable channel update checks', () => {
     expect(status.installerAssetName).toBeUndefined()
   })
 
+  it.each([
+    ['installed from the package', true, 'installer', 'everybox_0.3.0_amd64.deb'],
+    ['a copy that cannot replace itself', false, 'external', undefined]
+  ])('on Linux, for %s, chooses how to update', async (_label, canInstall, applyMode, assetName) => {
+    const names = ['EveryBox-0.3.0-setup.exe', 'everybox_0.3.0_arm64.deb', 'everybox_0.3.0_amd64.deb']
+    const fetchFn = vi.fn(async () =>
+      mockResponse(200, {
+        tag_name: 'v0.3.0',
+        html_url: 'https://github.com/SmelterLabs/EveryBox/releases/tag/v0.3.0',
+        assets: names.map((name) => ({
+          name,
+          browser_download_url: `https://github.com/SmelterLabs/EveryBox/releases/download/v0.3.0/${name}`
+        }))
+      })
+    )
+    const status = await checkForAppUpdates(
+      { appVersion: '0.2.1', channel: 'stable', isPackaged: true },
+      { fetchFn: fetchFn as unknown as typeof fetch, platform: 'linux', canInstallPackage: () => canInstall }
+    )
+    expect(status).toMatchObject({ updateAvailable: true, canAutoApply: true, applyMode })
+    expect(status.installerAssetName).toBe(assetName)
+  })
+
   it('falls back to external release URL when no installer asset is attached', async () => {
     const fetchFn = vi.fn(async () =>
       mockResponse(200, {
@@ -744,6 +767,82 @@ describe('Stable installer verification', () => {
     expect(findPublishedSha256(published, 'EveryBox.Setup.0.4.0.exe')).toBe(
       'ba9e7a12372cc79ae84da3dde1c8aea26cf012a91d58706b565530c2e88b35d1'
     )
+  })
+})
+
+describe('Linux package update', () => {
+  const PACKAGE = Buffer.from('package bytes')
+  const HASH = createHash('sha256').update(PACKAGE).digest('hex')
+  const BASE = 'https://github.com/SmelterLabs/EveryBox/releases/download/v0.4.0'
+  const NAME = 'everybox_0.4.0_amd64.deb'
+
+  async function applyPackage(sums: string, installPackage: UpdaterDeps['installPackage']) {
+    const relaunchAndExit = vi.fn()
+    const quitApp = vi.fn()
+    const fetchFn = vi.fn(async (input: string) => {
+      if (input.startsWith('https://api.github.com/')) {
+        return mockResponse(200, {
+          tag_name: 'v0.4.0',
+          html_url: 'https://github.com/SmelterLabs/EveryBox/releases/tag/v0.4.0',
+          assets: [NAME, 'SHA256SUMS.txt'].map((name) => ({ name, browser_download_url: `${BASE}/${name}` }))
+        })
+      }
+      return new Response(input.endsWith('.txt') ? sums : new Uint8Array(PACKAGE))
+    })
+    const result = await applyAppUpdate(
+      { appVersion: '0.3.0', channel: 'stable', isPackaged: true },
+      {
+        fetchFn: fetchFn as unknown as typeof fetch,
+        platform: 'linux',
+        canInstallPackage: () => true,
+        installPackage,
+        relaunchAndExit,
+        quitApp
+      }
+    )
+    return { result, relaunchAndExit, quitApp }
+  }
+
+  it('installs the checked package, restarts EveryBox and removes the download', async () => {
+    const installed: { path: string; sha256: string; bytes: Buffer }[] = []
+    const run = await applyPackage(`${HASH}  ${NAME}\n`, async (path, sha256) => {
+      installed.push({ path, sha256, bytes: readFileSync(path) })
+    })
+    expect(run.result).toEqual({ ok: true, applyMode: 'installer', relaunching: true })
+    expect(installed).toHaveLength(1)
+    expect(installed[0]).toMatchObject({ sha256: HASH, bytes: PACKAGE })
+    expect(basename(installed[0].path)).toBe(NAME)
+    expect(existsSync(dirname(installed[0].path))).toBe(false)
+    expect(run.relaunchAndExit).toHaveBeenCalledTimes(1)
+    expect(run.quitApp).not.toHaveBeenCalled()
+  })
+
+  it('keeps running and says why when the password window is closed', async () => {
+    let path = ''
+    const run = await applyPackage(`${HASH}  ${NAME}\n`, async (p) => {
+      path = p
+      throw new Error('The password window was closed.')
+    })
+    expect(run.result).toMatchObject({ ok: false, error: 'The password window was closed.' })
+    expect(run.relaunchAndExit).not.toHaveBeenCalled()
+    expect(existsSync(path)).toBe(false)
+  })
+
+  it('never asks for a password for a package with the wrong checksum', async () => {
+    const installPackage = vi.fn(async () => undefined)
+    const run = await applyPackage(`${'0'.repeat(64)}  ${NAME}\n`, installPackage)
+    expect(run.result.error).toMatch(/does not match the checksum/)
+    expect(installPackage).not.toHaveBeenCalled()
+    expect(run.relaunchAndExit).not.toHaveBeenCalled()
+  })
+
+  it('ships the installer where the updater and the password prompt look for it', () => {
+    const helper = '/opt/EveryBox/resources/install-update.sh'
+    const { linux, deb, productName } = JSON.parse(readFileSync('package.json', 'utf8')).build
+    expect(`/opt/${productName}/resources/${linux.extraResources[0].to}`).toBe(helper)
+    expect(deb.fpm[0]).toMatch(/^build\/linux\/app\.everybox\.desktop\.policy=\/usr\/share\/polkit-1\/actions\//)
+    expect(readFileSync('build/linux/app.everybox.desktop.policy', 'utf8')).toContain(`>${helper}</annotate>`)
+    expect(readFileSync('build/linux/install-update.sh', 'utf8')).not.toContain('\r')
   })
 })
 

@@ -15,6 +15,7 @@ import {
 import { useAppStore } from '../store/useAppStore'
 import { detectPresetByEmail } from '../utils/mailPresets'
 import { hasClassicOutlook } from '../utils/platform'
+import { PresetHint } from './PresetHint'
 import appIcon from '../assets/icon.png'
 import type { OutlookStoreInfo } from '../../../shared/types'
 
@@ -453,6 +454,14 @@ export const EmptyAccountsWelcome: React.FC = () => {
                     {importingOAuth ? 'Importing…' : 'Import OAuth JSON'}
                   </button>
                 </div>
+                <button
+                  type="button"
+                  onClick={() => setSelectedProvider('imap')}
+                  className="text-[12px] font-semibold hover:underline"
+                  style={{ color: 'var(--accent-text)' }}
+                >
+                  No OAuth file? Use a Google App Password instead →
+                </button>
               </div>
             )}
 
@@ -545,11 +554,7 @@ export const EmptyAccountsWelcome: React.FC = () => {
                   />
                 </div>
 
-                {detectedPreset?.hint && (
-                  <p className="text-[11px] leading-relaxed" style={{ color: 'var(--text-muted)' }}>
-                    {detectedPreset.hint}
-                  </p>
-                )}
+                <PresetHint preset={detectedPreset ?? undefined} />
 
                 {imapEmail.includes('@') && !detectedPreset && (
                   <div className="grid grid-cols-2 gap-2">
