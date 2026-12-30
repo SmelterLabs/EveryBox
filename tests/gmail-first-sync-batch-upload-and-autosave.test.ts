@@ -485,6 +485,59 @@ describe('Plan K Step 3 — 2. Adaptive Gmail quota pacer', () => {
     }
   })
 
+  it('treats the window as already full at first activation so it ramps instead of bursting 5,400 units right after 429', async () => {
+    let fakeNow = 2_700_000
+    setGmailQuotaPacerRuntimeForTests({
+      now: () => fakeNow,
+      sleep: async (ms) => {
+        fakeNow += ms
+      }
+    })
+
+    // Case A: Unpaced first sync spends 5,400 units over 10 s, then gets a 429 with a 2 s retry floor
+    const preSpends: Array<{ at: number; units: number }> = []
+    for (let i = 0; i < 18; i += 1) {
+      await runWithGmailQuotaPacer(account.id, 300, async () => {
+        preSpends.push({ at: fakeNow, units: 300 })
+      })
+      fakeNow += 500
+    }
+    expect(isGmailQuotaPacerActive(account.id)).toBe(false)
+
+    let failedOnce = false
+    const postSpends: Array<{ at: number; units: number }> = []
+    await runWithGmailQuotaPacer(account.id, 300, async () => {
+      if (!failedOnce) {
+        failedOnce = true
+        throw Object.assign(new Error('Rate Limit Exceeded'), { status: 429 })
+      }
+      postSpends.push({ at: fakeNow, units: 300 })
+    })
+    expect(isGmailQuotaPacerActive(account.id)).toBe(true)
+
+    // Admission must wait until the earliest pre-activation entry (at 2_700_000) ages out at 2_760_000!
+    expect(postSpends[0].at).toBeGreaterThanOrEqual(preSpends[0].at + GMAIL_PACER_WINDOW_MS)
+
+    // Case B: Fresh account gets 429 immediately (e.g. external client saturated Gmail's quota)
+    const externalAcc = 'gmail-external-saturated'
+    let extFail = true
+    const extStart = fakeNow
+    await runWithGmailQuotaPacer(externalAcc, 5, async () => {
+      if (extFail) {
+        extFail = false
+        throw Object.assign(new Error('Rate Limit Exceeded'), { status: 429 })
+      }
+    })
+    const extAfterRetry = fakeNow
+    expect(extAfterRetry - extStart).toBeGreaterThanOrEqual(2_000)
+
+    // Firing 10 x 300 = 3,000 units immediately after activation must ramp over >= 30 s, NOT burst at t = extAfterRetry!
+    for (let i = 0; i < 10; i += 1) {
+      await runWithGmailQuotaPacer(externalAcc, 300, async () => i)
+    }
+    expect(fakeNow - extAfterRetry).toBeGreaterThanOrEqual(30_000)
+  })
+
   it('routes per-item trashGmailMessages through the adaptive quota pacer when accountId is provided', async () => {
     let fakeNow = 2_800_000
     setGmailQuotaPacerRuntimeForTests({

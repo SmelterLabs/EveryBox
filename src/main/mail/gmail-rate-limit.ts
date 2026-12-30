@@ -350,27 +350,66 @@ export class GmailQuotaPacer {
     }
   }
 
+  private recordSpend(nowMs: number, cost: number): void {
+    this.prune(nowMs)
+    const last = this.entries[this.entries.length - 1]
+    if (last && nowMs - last.at < 250) {
+      last.units += cost
+    } else {
+      this.entries.push({ at: nowMs, units: cost })
+    }
+    this.windowTotal += cost
+  }
+
   /**
    * Activates adaptive sliding-window pacing after a per-minute quota refusal and records any
-   * server-supplied Retry-After / cooldown floor.
+   * server-supplied Retry-After / cooldown floor. Treats the current 60 s window as saturated:
+   * real pre-activation spends are already tracked passively, and any remaining shortfall up to
+   * `capacity` is seeded as a smooth ramp expiring from the end of the cooldown across `windowMs`
+   * so the pacer never admits an immediate 5,400-unit spike right after the first 429.
    */
   activateOnQuotaRefusal(waitUntilMs: number): void {
+    const nowMs = activePacerRuntime.now()
     this.active = true
     if (waitUntilMs > this.blockedUntilMs) {
       this.blockedUntilMs = waitUntilMs
+    }
+    this.prune(nowMs)
+    const shortfall = Math.max(0, this.capacity - this.windowTotal)
+    if (shortfall > 0) {
+      const buckets = 60
+      const stepMs = this.windowMs / buckets
+      const baseExpire = Math.max(nowMs, this.blockedUntilMs)
+      const perBucket = Math.floor(shortfall / buckets)
+      let remainder = shortfall - perBucket * buckets
+      for (let i = 0; i < buckets; i += 1) {
+        const units = perBucket + (remainder > 0 ? 1 : 0)
+        if (remainder > 0) remainder -= 1
+        if (units <= 0) continue
+        this.entries.push({ at: baseExpire + i * stepMs - this.windowMs, units })
+        this.windowTotal += units
+      }
+      this.entries.sort((a, b) => a.at - b.at)
     }
   }
 
   /**
    * Waits for `units` quota capacity inside a strict 60-second sliding window (`capacity` units
-   * max in any `[t, t + windowMs)` interval, even after an idle period). When inactive, returns
-   * immediately with zero delay so older higher-quota accounts are never pre-paced.
+   * max in any `[t, t + windowMs)` interval, even after an idle period). When inactive, passively
+   * records spend with zero delay so older higher-quota accounts are never pre-paced while still
+   * preserving exact window accounting if a first 429 triggers activation.
    */
   async acquire(units: number): Promise<void> {
-    if (!this.active) return
     const cost = Math.max(1, Math.min(units, this.capacity))
+    if (!this.active) {
+      this.recordSpend(activePacerRuntime.now(), cost)
+      return
+    }
     const run = async (): Promise<void> => {
-      if (!this.active) return
+      if (!this.active) {
+        this.recordSpend(activePacerRuntime.now(), cost)
+        return
+      }
       let nowMs = activePacerRuntime.now()
       if (this.blockedUntilMs > nowMs) {
         const waitMs = this.blockedUntilMs - nowMs
@@ -398,8 +437,7 @@ export class GmailQuotaPacer {
         }
       }
 
-      this.entries.push({ at: nowMs, units: cost })
-      this.windowTotal += cost
+      this.recordSpend(nowMs, cost)
     }
     const next = this.chain.then(run, run)
     this.chain = next.catch(() => undefined)
