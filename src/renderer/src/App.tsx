@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react'
+import { useShallow } from 'zustand/react/shallow'
 import { Check, ChevronDown, Command, Eye, Layers, PanelLeft, Plus, Search, Sparkles, Trash2, X } from 'lucide-react'
 import { isMac, modKeyPrefix } from './utils/platform'
 import appIcon from './assets/icon.png'
@@ -35,6 +36,7 @@ import { UndoToast } from './components/UndoToast'
 import { AccountBadge } from './components/AccountIcon'
 import { DemoModeBanner } from './components/DemoModeBanner'
 import { RunningVersionBadge, UpdateAvailableButton, UpdateProgressBanner } from './components/UpdateControls'
+import { SearchBarInput } from './components/SearchBarInput'
 import { UpdateModal } from './components/UpdateModal'
 import { OutlookClassicShell } from './components/themes/OutlookClassicShell'
 import { GmailShell } from './components/themes/GmailShell'
@@ -162,250 +164,65 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
   }
 }
 
-export const App: React.FC = () => {
+const AppOverlays: React.FC = React.memo(function AppOverlays() {
   const {
-    bootstrap,
-    refreshAll,
-    settings,
-    settingsOpen,
-    accounts,
-    activeAccountIds,
-    activeWorkspaceId,
-    activeView,
-    activeMailbox,
-    activeFolderName,
-    selectedThreadId,
-    selectedThread,
-    checkedThreadIds,
-    threads,
-    visibleThreadIds,
-    workspaces,
-    sidebarVisible,
-    assistantOpen,
+    uiTheme,
+    shortcuts,
+    composerOpen,
+    composerMinimized,
+    composerSessionId,
     commandPaletteOpen,
-    searchQuery,
-    searchScopeAccountId,
-    shortcutHelpOpen,
-    moveToPopover,
+    moveToPopoverOpen,
+    settingsOpen,
+    updateDialogOpen,
+    hasUpdateStatus,
     confirmDialog,
-    composer,
+    shortcutHelpOpen,
     toast,
     failedRemoteMutations,
     activeHabitToast,
-    setSidebarVisible,
-    setAssistantOpen,
-    setActiveView,
-    setCommandPaletteOpen,
-    setShortcutHelpOpen,
-    openMoveToPopover,
     closeConfirm,
-    openSettings,
-    openComposer,
+    setShortcutHelpOpen,
+    setActiveView,
     selectThread,
-    selectAllAccounts,
-    selectWorkspace,
-    runSearch,
-    clearSearch,
-    setSearchScopeAccountId,
-    archiveThreads,
-    trashThreads,
-    deleteThreadsPermanently,
-    snoozeThreads,
-    toggleStarThread,
-    toggleReadThread,
-    setStarredThreads,
-    setReadThreads,
-    toggleCheckThread,
-    checkThreadRange,
-    clearCheckedThreads,
-    clearToast,
     performUndo,
     retryFailedRemoteMutation,
     dismissFailedRemoteMutation,
-    refreshHabits,
     acceptHabitSuggestion,
     dismissHabitSuggestion,
-    setActiveHabitToast,
-    showToast
-  } = useAppStore()
+    setActiveHabitToast
+  } = useAppStore(
+    useShallow((s) => ({
+      uiTheme: s.settings?.uiTheme || 'everybox',
+      shortcuts: s.settings?.shortcuts,
+      composerOpen: s.composer.open,
+      composerMinimized: Boolean(s.composer.open && s.composer.minimized),
+      composerSessionId: s.composer.sessionId,
+      commandPaletteOpen: s.commandPaletteOpen,
+      moveToPopoverOpen: Boolean(s.moveToPopover?.open && s.moveToPopover.threadIds.length > 0),
+      settingsOpen: s.settingsOpen,
+      updateDialogOpen: s.updateDialogOpen,
+      hasUpdateStatus: Boolean(s.updateStatus),
+      confirmDialog: s.confirmDialog,
+      shortcutHelpOpen: s.shortcutHelpOpen,
+      toast: s.toast,
+      failedRemoteMutations: s.failedRemoteMutations,
+      activeHabitToast: s.activeHabitToast,
+      closeConfirm: s.closeConfirm,
+      setShortcutHelpOpen: s.setShortcutHelpOpen,
+      setActiveView: s.setActiveView,
+      selectThread: s.selectThread,
+      performUndo: s.performUndo,
+      retryFailedRemoteMutation: s.retryFailedRemoteMutation,
+      dismissFailedRemoteMutation: s.dismissFailedRemoteMutation,
+      acceptHabitSuggestion: s.acceptHabitSuggestion,
+      dismissHabitSuggestion: s.dismissHabitSuggestion,
+      setActiveHabitToast: s.setActiveHabitToast
+    }))
+  )
 
-  const searchInputRef = useRef<HTMLInputElement | null>(null)
-  const [showSearchScopeMenu, setShowSearchScopeMenu] = useState(false)
-  const [showWorkspacesMenu, setShowWorkspacesMenu] = useState(false)
-  const [newWorkspaceName, setNewWorkspaceName] = useState('')
-  const [addingWorkspace, setAddingWorkspace] = useState(false)
   const [habitToastHovered, setHabitToastHovered] = useState(false)
   const [habitToastPreviewOpen, setHabitToastPreviewOpen] = useState(false)
-  const getEffectiveViewportWidth = () =>
-    Math.min(window.innerWidth, document.documentElement.clientWidth || window.innerWidth)
-
-  const [viewportWidth, setViewportWidth] = useState<number>(getEffectiveViewportWidth)
-  const wasCompactRef = useRef<boolean>(getEffectiveViewportWidth() < 900)
-
-  useEffect(() => {
-    const syncViewportWidth = () => {
-      const w = getEffectiveViewportWidth()
-      setViewportWidth(w)
-      const nowCompact = w < 900
-      if (nowCompact && !wasCompactRef.current) {
-        setSidebarVisible(false)
-      }
-      wasCompactRef.current = nowCompact
-    }
-    if (getEffectiveViewportWidth() < 900) {
-      setSidebarVisible(false)
-    }
-    window.addEventListener('resize', syncViewportWidth)
-    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(syncViewportWidth) : null
-    ro?.observe(document.documentElement)
-    return () => {
-      window.removeEventListener('resize', syncViewportWidth)
-      ro?.disconnect()
-    }
-  }, [setSidebarVisible])
-
-  const [sidebarWidth, setSidebarWidth] = useState<number>(() => {
-    const saved = Number(localStorage.getItem('everybox:sidebarWidth'))
-    return Number.isFinite(saved) && saved >= 190 && saved <= 480 ? saved : 244
-  })
-  const [threadListWidth, setThreadListWidth] = useState<number>(() => {
-    const saved = Number(localStorage.getItem('everybox:threadListWidth'))
-    return Number.isFinite(saved) && saved >= 250 && saved <= 960 ? saved : 340
-  })
-  const [assistantWidth, setAssistantWidth] = useState<number>(() => {
-    const saved = Number(localStorage.getItem('everybox:assistantWidth'))
-    return Number.isFinite(saved) && saved >= 300 && saved <= 640 ? saved : 390
-  })
-
-  const paneLayout = computeMailPaneLayout({
-    viewportWidth,
-    sidebarVisible,
-    sidebarWidth,
-    assistantOpen,
-    assistantWidth,
-    threadListWidth,
-    activeView
-  })
-  const {
-    isCompactViewport,
-    isSinglePaneMail,
-    overlaySidebar,
-    overlayAssistant,
-    effectiveSidebarWidth,
-    effectiveAssistantWidth,
-    effectiveThreadListWidth
-  } = paneLayout
-
-  const startResizeLeft = (
-    e: React.MouseEvent,
-    startWidth: number,
-    min: number,
-    max: number,
-    storageKey: string,
-    setter: (w: number) => void,
-    reservedOtherWidth = 0
-  ) => {
-    e.preventDefault()
-    const startX = e.clientX
-    const prevCursor = document.body.style.cursor
-    const prevSelect = document.body.style.userSelect
-    document.body.style.cursor = 'col-resize'
-    document.body.style.userSelect = 'none'
-
-    const onMove = (ev: MouseEvent) => {
-      const dynamicMax = Math.min(
-        max,
-        Math.max(min, window.innerWidth - reservedOtherWidth - MIN_READER_WIDTH - 24)
-      )
-      const next = Math.min(dynamicMax, Math.max(min, startWidth - (ev.clientX - startX)))
-      setter(next)
-      localStorage.setItem(storageKey, String(next))
-    }
-    const onUp = () => {
-      document.body.style.cursor = prevCursor
-      document.body.style.userSelect = prevSelect
-      window.removeEventListener('mousemove', onMove)
-      window.removeEventListener('mouseup', onUp)
-    }
-    window.addEventListener('mousemove', onMove)
-    window.addEventListener('mouseup', onUp)
-  }
-
-  const startResize = (
-    e: React.MouseEvent,
-    startWidth: number,
-    min: number,
-    max: number,
-    storageKey: string,
-    setter: (w: number) => void,
-    reservedOtherWidth = 0
-  ) => {
-    e.preventDefault()
-    const startX = e.clientX
-    const prevCursor = document.body.style.cursor
-    const prevSelect = document.body.style.userSelect
-    document.body.style.cursor = 'col-resize'
-    document.body.style.userSelect = 'none'
-
-    const onMove = (ev: MouseEvent) => {
-      const dynamicMax = Math.min(
-        max,
-        Math.max(min, window.innerWidth - reservedOtherWidth - MIN_READER_WIDTH - 24)
-      )
-      const next = Math.min(dynamicMax, Math.max(min, startWidth + (ev.clientX - startX)))
-      setter(next)
-      localStorage.setItem(storageKey, String(next))
-    }
-    const onUp = () => {
-      document.body.style.cursor = prevCursor
-      document.body.style.userSelect = prevSelect
-      window.removeEventListener('mousemove', onMove)
-      window.removeEventListener('mouseup', onUp)
-    }
-    window.addEventListener('mousemove', onMove)
-    window.addEventListener('mouseup', onUp)
-  }
-
-  useEffect(() => {
-    void bootstrap()
-    const unsubData = window.glassmail.onDataUpdated((...args: unknown[]) => {
-      void useAppStore.getState().refreshTopics(args[0] as DataUpdatePayload)
-    })
-    const unsubFocus = window.glassmail.onFocusThread((threadId) => {
-      setActiveView('mail')
-      void selectThread(threadId)
-    })
-    const unsubPopoutDeleted = window.glassmail.onPopoutThreadDeleted?.((deleted) => {
-      useAppStore.getState().showPopoutDeletedToast(deleted)
-    })
-    const unsubHabit = window.glassmail.onHabitSuggestion((s) => {
-      setActiveHabitToast(s)
-      void refreshHabits()
-    })
-    const unsubUpdateProgress = window.glassmail.onUpdateProgress?.((ev) => {
-      useAppStore.getState().setUpdateProgress(ev)
-    })
-    const unsubUpdateStatus = window.glassmail.onUpdateStatus?.((status) => {
-      useAppStore.getState().setUpdateStatus(status)
-    })
-    const onOnline = () => {
-      void window.glassmail.notifyNetworkOnline?.()
-    }
-    window.addEventListener('online', onOnline)
-    const updateTimer = window.setTimeout(() => {
-      void useAppStore.getState().checkForUpdates({ silent: true, force: false })
-    }, 10_000)
-    return () => {
-      window.removeEventListener('online', onOnline)
-      window.clearTimeout(updateTimer)
-      unsubData()
-      unsubFocus()
-      unsubPopoutDeleted?.()
-      unsubHabit()
-      unsubUpdateProgress?.()
-      unsubUpdateStatus?.()
-    }
-  }, [])
 
   useEffect(() => {
     setHabitToastHovered(false)
@@ -420,292 +237,35 @@ export const App: React.FC = () => {
     return () => window.clearTimeout(timer)
   }, [activeHabitToast?.id, habitToastHovered, habitToastPreviewOpen, setActiveHabitToast])
 
-  // Global OS-aware & customizable keyboard shortcuts
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      // Block all background shortcuts while any modal, popover, palette, or active Composer is open
-      if (
-        hasBlockingOverlay({
-          composerOpen: composer.open,
-          composerMinimized: composer.minimized,
-          confirmDialog,
-          commandPaletteOpen,
-          shortcutHelpOpen,
-          settingsOpen,
-          moveToPopoverOpen: moveToPopover?.open
-        })
-      ) {
-        return
-      }
-
-      const inInput = isEditableKeyboardTarget(e.target)
-      const overrides = settings?.shortcuts
-      const match = (id: Parameters<typeof matchesShortcutAction>[1]) =>
-        matchesShortcutAction(e, id, overrides, { inInput })
-
-      // Modifier shortcuts safe even when focused in an input
-      if (match('commandPalette')) {
-        e.preventDefault()
-        setCommandPaletteOpen(true)
-        return
-      }
-      if (match('settings')) {
-        e.preventDefault()
-        openSettings('accounts')
-        return
-      }
-      if (match('compose')) {
-        e.preventDefault()
-        openComposer({ mode: 'new' })
-        return
-      }
-
-      // Stop search (Mod+F), workspace switching (Ctrl+1..9), and mail shortcuts from hijacking inputs
-      if (inInput) return
-
-      if (match('search')) {
-        e.preventDefault()
-        searchInputRef.current?.focus()
-        searchInputRef.current?.select()
-        return
-      }
-
-      // Ctrl/Cmd+1..9: Switch workspaces
-      if ((isMac ? e.metaKey : e.ctrlKey) && !e.altKey && !e.shiftKey && e.key >= '1' && e.key <= '9') {
-        const idx = Number(e.key)
-        const ws = workspaces.find((w) => w.shortcutIndex === idx)
-        if (ws) {
-          e.preventDefault()
-          void selectWorkspace(ws)
-        }
-        return
-      }
-
-      if (match('undo')) {
-        e.preventDefault()
-        void performUndo()
-        return
-      }
-
-      if (activeView === 'triage') return
-
-      const actionTargets = checkedThreadIds.length > 0 ? checkedThreadIds : selectedThreadId ? [selectedThreadId] : []
-
-      if (match('permanentDelete') && actionTargets.length > 0) {
-        e.preventDefault()
-        void deleteThreadsPermanently(actionTargets)
-        return
-      }
-
-      if (match('delete') && actionTargets.length > 0) {
-        e.preventDefault()
-        void trashThreads(actionTargets)
-        return
-      }
-
-      if (match('archive') && actionTargets.length > 0) {
-        e.preventDefault()
-        void archiveThreads(actionTargets)
-        return
-      }
-
-      if (match('snooze') && actionTargets.length > 0) {
-        e.preventDefault()
-        const until = getTomorrowMorningTime()
-        void snoozeThreads(actionTargets, until, formatSnoozeLabel(until))
-        return
-      }
-
-      if (match('star') && actionTargets.length > 0) {
-        e.preventDefault()
-        if (checkedThreadIds.length > 0) {
-          const anyUnstarred = threads.some((t) => checkedThreadIds.includes(t.id) && !t.isStarred)
-          void setStarredThreads(checkedThreadIds, anyUnstarred)
-        } else if (selectedThread) {
-          void toggleStarThread(selectedThread.id, selectedThread.isStarred)
-        }
-        return
-      }
-
-      if (match('toggleRead') && actionTargets.length > 0) {
-        e.preventDefault()
-        if (checkedThreadIds.length > 0) {
-          const anyUnread = threads.some((t) => checkedThreadIds.includes(t.id) && !t.isRead)
-          void setReadThreads(checkedThreadIds, anyUnread)
-        } else if (selectedThread) {
-          void toggleReadThread(selectedThread.id, selectedThread.isRead)
-        }
-        return
-      }
-
-      if ((match('reply') || match('replyAll') || match('forward')) && selectedThread) {
-        e.preventDefault()
-        const mode: 'reply' | 'replyAll' | 'forward' = match('replyAll')
-          ? 'replyAll'
-          : match('forward')
-            ? 'forward'
-            : 'reply'
-        openComposer(
-          buildReplyComposerState(selectedThread, mode, undefined, {
-            outlookPrefixes: settings?.uiTheme === 'outlook-classic'
-          })
-        )
-        return
-      }
-
-      if (match('inboxHome')) {
-        e.preventDefault()
-        void selectThread(null)
-        return
-      }
-
-      if (
-        activeView === 'mail' &&
-        e.shiftKey &&
-        !e.ctrlKey &&
-        !e.metaKey &&
-        !e.altKey &&
-        (e.key === 'ArrowDown' || e.key === 'ArrowUp')
-      ) {
-        e.preventDefault()
-        const orderedIds = visibleThreadIds.length > 0 ? visibleThreadIds : threads.map((t) => t.id)
-        if (orderedIds.length === 0) return
-        const curIdx = selectedThreadId ? orderedIds.indexOf(selectedThreadId) : -1
-        const targetId =
-          e.key === 'ArrowDown'
-            ? curIdx === -1
-              ? orderedIds[0]
-              : orderedIds[Math.min(orderedIds.length - 1, curIdx + 1)]
-            : curIdx === -1
-              ? orderedIds[orderedIds.length - 1]
-              : orderedIds[Math.max(0, curIdx - 1)]
-        if (targetId) {
-          checkThreadRange(targetId, orderedIds)
-          if (targetId !== selectedThreadId) void selectThread(targetId)
-        }
-        return
-      }
-
-      if (match('nextThread')) {
-        e.preventDefault()
-        const orderedIds = visibleThreadIds.length > 0 ? visibleThreadIds : threads.map((t) => t.id)
-        if (orderedIds.length === 0) return
-        const curIdx = selectedThreadId ? orderedIds.indexOf(selectedThreadId) : -1
-        const nextId =
-          curIdx === -1 ? orderedIds[0] : orderedIds[Math.min(orderedIds.length - 1, curIdx + 1)]
-        if (nextId && nextId !== selectedThreadId) void selectThread(nextId)
-        return
-      }
-
-      if (match('prevThread')) {
-        e.preventDefault()
-        const orderedIds = visibleThreadIds.length > 0 ? visibleThreadIds : threads.map((t) => t.id)
-        if (orderedIds.length === 0) return
-        const curIdx = selectedThreadId ? orderedIds.indexOf(selectedThreadId) : -1
-        const prevId =
-          curIdx === -1 ? orderedIds[orderedIds.length - 1] : orderedIds[Math.max(0, curIdx - 1)]
-        if (prevId && prevId !== selectedThreadId) void selectThread(prevId)
-        return
-      }
-
-      // Secondary convenience single-key shortcuts
-      const k = e.key.toLowerCase()
-      if (!e.ctrlKey && !e.metaKey && !e.altKey && k === 'v' && activeView === 'mail' && actionTargets.length > 0) {
-        e.preventDefault()
-        const targetAccId =
-          checkedThreadIds.length > 0
-            ? threads.find((t) => t.id === checkedThreadIds[0])?.accountId
-            : selectedThread?.accountId
-        openMoveToPopover(actionTargets, targetAccId)
-      } else if (!e.ctrlKey && !e.metaKey && !e.altKey && k === 'x' && selectedThreadId) {
-        toggleCheckThread(selectedThreadId)
-      } else if (!e.ctrlKey && !e.metaKey && !e.altKey && e.key === '?') {
-        e.preventDefault()
-        setShortcutHelpOpen(!shortcutHelpOpen)
-      } else if (e.key === 'Escape') {
-        if (showWorkspacesMenu) {
-          setShowWorkspacesMenu(false)
-          setAddingWorkspace(false)
-        } else if (showSearchScopeMenu) {
-          setShowSearchScopeMenu(false)
-        } else {
-          clearCheckedThreads()
-        }
-      }
-    }
-
-    window.addEventListener('keydown', onKeyDown)
-    return () => window.removeEventListener('keydown', onKeyDown)
-  }, [
-    settingsOpen,
-    moveToPopover?.open,
-    confirmDialog,
-    commandPaletteOpen,
-    composer.open,
-    composer.minimized,
-    settings?.shortcuts,
-    activeView,
-    selectedThreadId,
-    selectedThread,
-    checkedThreadIds,
-    threads,
-    visibleThreadIds,
-    workspaces,
-    toast,
-    shortcutHelpOpen,
-    showSearchScopeMenu,
-    showWorkspacesMenu,
-    openMoveToPopover,
-    deleteThreadsPermanently
-  ])
-
-  const uiTheme = settings?.uiTheme || 'everybox'
-  const composerMinimized = Boolean(composer.open && composer.minimized)
   const toastBottomClass = uiTheme === 'outlook-classic' ? 'bottom-9' : 'bottom-5'
   const habitToastBottomClass = composerMinimized
     ? uiTheme === 'outlook-classic'
       ? 'bottom-[100px]'
       : 'bottom-[80px]'
     : toastBottomClass
-  const scopedSearchAccount = searchScopeAccountId
-    ? accounts.find((a) => a.id === searchScopeAccountId) || null
-    : null
-  const activeWorkspace = activeWorkspaceId
-    ? workspaces.find((w) => w.id === activeWorkspaceId) || null
-    : null
-  const filteredAccounts =
-    activeAccountIds.length > 0
-      ? accounts.filter((a) => activeAccountIds.includes(a.id))
-      : []
-  const workspaceHeaderLabel =
-    activeWorkspace && activeWorkspace.id !== 'ws-all'
-      ? activeWorkspace.name
-      : activeAccountIds.length === 1
-        ? accounts.find((a) => a.id === activeAccountIds[0])?.name || 'Focused'
-        : activeAccountIds.length > 1
-          ? `${activeAccountIds.length} Accounts`
-          : 'EveryBox'
-  const showCollapsedFilterBadge = !sidebarVisible && (Boolean(activeWorkspace) || filteredAccounts.length > 0)
-  const undoShortcutLabel = formatComboForDisplay(getEffectiveShortcut('undo', settings?.shortcuts))
-  const commandPaletteShortcutLabel = formatComboForDisplay(getEffectiveShortcut('commandPalette', settings?.shortcuts))
+  const undoShortcutLabel = formatComboForDisplay(getEffectiveShortcut('undo', shortcuts))
 
-  const overlays = (
+  return (
     <>
-      {/* Overlays */}
-      <ErrorBoundary
-        paneName="Composer"
-        resetKey={composer.sessionId ?? (composer.open ? 'open' : 'closed')}
-        fallbackClassName="fixed bottom-6 right-6 z-50 w-[420px] max-w-[calc(100vw-2rem)]"
-        fallbackStyle={{ background: 'transparent' }}
-      >
-        <Composer />
-      </ErrorBoundary>
-      <CommandPalette />
-      <MoveToFolderModal />
-      <SettingsModal />
-      <UpdateModal />
-      <ConfirmModal dialog={confirmDialog} onClose={closeConfirm} />
-      <ShortcutHelpModal open={shortcutHelpOpen} onClose={() => setShortcutHelpOpen(false)} />
+      {/* Overlays — closed modals are unmounted so they never subscribe or re-render during typing/navigation */}
+      {composerOpen && (
+        <ErrorBoundary
+          paneName="Composer"
+          resetKey={composerSessionId ?? 'open'}
+          fallbackClassName="fixed bottom-6 right-6 z-50 w-[420px] max-w-[calc(100vw-2rem)]"
+          fallbackStyle={{ background: 'transparent' }}
+        >
+          <Composer />
+        </ErrorBoundary>
+      )}
+      {commandPaletteOpen && <CommandPalette />}
+      {moveToPopoverOpen && <MoveToFolderModal />}
+      {settingsOpen && <SettingsModal />}
+      {updateDialogOpen && hasUpdateStatus && <UpdateModal />}
+      {confirmDialog && <ConfirmModal dialog={confirmDialog} onClose={closeConfirm} />}
+      {shortcutHelpOpen && (
+        <ShortcutHelpModal open={shortcutHelpOpen} onClose={() => setShortcutHelpOpen(false)} />
+      )}
       <CursorFeedbackPill />
 
       {/* Bottom-Left Translucent Undo / Notification Toast */}
@@ -894,12 +454,490 @@ export const App: React.FC = () => {
       )}
     </>
   )
+})
+
+export const App: React.FC = () => {
+  const {
+    uiTheme,
+    shortcuts,
+    accounts,
+    activeAccountIds,
+    activeWorkspaceId,
+    activeView,
+    activeMailbox,
+    activeFolderName,
+    selectedThreadId,
+    switchingMailbox,
+    inboxHomeRequested,
+    workspaces,
+    sidebarVisible,
+    assistantOpen,
+    searchScopeAccountId,
+    refreshAll,
+    setSidebarVisible,
+    setAssistantOpen,
+    setCommandPaletteOpen,
+    selectAllAccounts,
+    selectWorkspace,
+    setSearchScopeAccountId,
+    showToast
+  } = useAppStore(
+    useShallow((s) => ({
+      uiTheme: s.settings?.uiTheme || 'everybox',
+      shortcuts: s.settings?.shortcuts,
+      accounts: s.accounts,
+      activeAccountIds: s.activeAccountIds,
+      activeWorkspaceId: s.activeWorkspaceId,
+      activeView: s.activeView,
+      activeMailbox: s.activeMailbox,
+      activeFolderName: s.activeFolderName,
+      selectedThreadId: s.selectedThreadId,
+      switchingMailbox: s.switchingMailbox,
+      inboxHomeRequested: s.inboxHomeRequested,
+      workspaces: s.workspaces,
+      sidebarVisible: s.sidebarVisible,
+      assistantOpen: s.assistantOpen,
+      searchScopeAccountId: s.searchScopeAccountId,
+      refreshAll: s.refreshAll,
+      setSidebarVisible: s.setSidebarVisible,
+      setAssistantOpen: s.setAssistantOpen,
+      setCommandPaletteOpen: s.setCommandPaletteOpen,
+      selectAllAccounts: s.selectAllAccounts,
+      selectWorkspace: s.selectWorkspace,
+      setSearchScopeAccountId: s.setSearchScopeAccountId,
+      showToast: s.showToast
+    }))
+  )
+
+  const searchInputRef = useRef<HTMLInputElement | null>(null)
+  const [showSearchScopeMenu, setShowSearchScopeMenu] = useState(false)
+  const [showWorkspacesMenu, setShowWorkspacesMenu] = useState(false)
+  const showSearchScopeMenuRef = useRef(showSearchScopeMenu)
+  showSearchScopeMenuRef.current = showSearchScopeMenu
+  const showWorkspacesMenuRef = useRef(showWorkspacesMenu)
+  showWorkspacesMenuRef.current = showWorkspacesMenu
+  const [newWorkspaceName, setNewWorkspaceName] = useState('')
+  const [addingWorkspace, setAddingWorkspace] = useState(false)
+  const getEffectiveViewportWidth = () =>
+    typeof window !== 'undefined' && window.innerWidth > 0 ? window.innerWidth : 1280
+
+  const [viewportWidth, setViewportWidth] = useState<number>(getEffectiveViewportWidth)
+  const wasCompactRef = useRef<boolean>(getEffectiveViewportWidth() < 900)
+
+  useEffect(() => {
+    const syncViewportWidth = () => {
+      const w = getEffectiveViewportWidth()
+      setViewportWidth(w)
+      const nowCompact = w < 900
+      if (nowCompact && !wasCompactRef.current) {
+        setSidebarVisible(false)
+      }
+      wasCompactRef.current = nowCompact
+    }
+    if (getEffectiveViewportWidth() < 900) {
+      setSidebarVisible(false)
+    }
+    window.addEventListener('resize', syncViewportWidth)
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(syncViewportWidth) : null
+    ro?.observe(document.documentElement)
+    return () => {
+      window.removeEventListener('resize', syncViewportWidth)
+      ro?.disconnect()
+    }
+  }, [setSidebarVisible])
+
+  const [sidebarWidth, setSidebarWidth] = useState<number>(() => {
+    const saved = Number(localStorage.getItem('everybox:sidebarWidth'))
+    return Number.isFinite(saved) && saved >= 190 && saved <= 480 ? saved : 244
+  })
+  const [threadListWidth, setThreadListWidth] = useState<number>(() => {
+    const saved = Number(localStorage.getItem('everybox:threadListWidth'))
+    return Number.isFinite(saved) && saved >= 250 && saved <= 960 ? saved : 340
+  })
+  const [assistantWidth, setAssistantWidth] = useState<number>(() => {
+    const saved = Number(localStorage.getItem('everybox:assistantWidth'))
+    return Number.isFinite(saved) && saved >= 300 && saved <= 640 ? saved : 390
+  })
+
+  const paneLayout = computeMailPaneLayout({
+    viewportWidth,
+    sidebarVisible,
+    sidebarWidth,
+    assistantOpen,
+    assistantWidth,
+    threadListWidth,
+    activeView
+  })
+  const {
+    isCompactViewport,
+    isSinglePaneMail,
+    overlaySidebar,
+    overlayAssistant,
+    effectiveSidebarWidth,
+    effectiveAssistantWidth,
+    effectiveThreadListWidth
+  } = paneLayout
+
+  const startResizeLeft = (
+    e: React.MouseEvent,
+    startWidth: number,
+    min: number,
+    max: number,
+    storageKey: string,
+    setter: (w: number) => void,
+    reservedOtherWidth = 0
+  ) => {
+    e.preventDefault()
+    const startX = e.clientX
+    const prevCursor = document.body.style.cursor
+    const prevSelect = document.body.style.userSelect
+    document.body.style.cursor = 'col-resize'
+    document.body.style.userSelect = 'none'
+
+    const onMove = (ev: MouseEvent) => {
+      const dynamicMax = Math.min(
+        max,
+        Math.max(min, window.innerWidth - reservedOtherWidth - MIN_READER_WIDTH - 24)
+      )
+      const next = Math.min(dynamicMax, Math.max(min, startWidth - (ev.clientX - startX)))
+      setter(next)
+      localStorage.setItem(storageKey, String(next))
+    }
+    const onUp = () => {
+      document.body.style.cursor = prevCursor
+      document.body.style.userSelect = prevSelect
+      window.removeEventListener('mousemove', onMove)
+      window.removeEventListener('mouseup', onUp)
+    }
+    window.addEventListener('mousemove', onMove)
+    window.addEventListener('mouseup', onUp)
+  }
+
+  const startResize = (
+    e: React.MouseEvent,
+    startWidth: number,
+    min: number,
+    max: number,
+    storageKey: string,
+    setter: (w: number) => void,
+    reservedOtherWidth = 0
+  ) => {
+    e.preventDefault()
+    const startX = e.clientX
+    const prevCursor = document.body.style.cursor
+    const prevSelect = document.body.style.userSelect
+    document.body.style.cursor = 'col-resize'
+    document.body.style.userSelect = 'none'
+
+    const onMove = (ev: MouseEvent) => {
+      const dynamicMax = Math.min(
+        max,
+        Math.max(min, window.innerWidth - reservedOtherWidth - MIN_READER_WIDTH - 24)
+      )
+      const next = Math.min(dynamicMax, Math.max(min, startWidth + (ev.clientX - startX)))
+      setter(next)
+      localStorage.setItem(storageKey, String(next))
+    }
+    const onUp = () => {
+      document.body.style.cursor = prevCursor
+      document.body.style.userSelect = prevSelect
+      window.removeEventListener('mousemove', onMove)
+      window.removeEventListener('mouseup', onUp)
+    }
+    window.addEventListener('mousemove', onMove)
+    window.addEventListener('mouseup', onUp)
+  }
+
+  useEffect(() => {
+    void useAppStore.getState().bootstrap()
+    const unsubData = window.glassmail.onDataUpdated((...args: unknown[]) => {
+      void useAppStore.getState().refreshTopics(args[0] as DataUpdatePayload)
+    })
+    const unsubFocus = window.glassmail.onFocusThread((threadId) => {
+      const store = useAppStore.getState()
+      store.setActiveView('mail')
+      void store.selectThread(threadId)
+    })
+    const unsubPopoutDeleted = window.glassmail.onPopoutThreadDeleted?.((deleted) => {
+      useAppStore.getState().showPopoutDeletedToast(deleted)
+    })
+    const unsubHabit = window.glassmail.onHabitSuggestion((s) => {
+      const store = useAppStore.getState()
+      store.setActiveHabitToast(s)
+      void store.refreshHabits()
+    })
+    const unsubUpdateProgress = window.glassmail.onUpdateProgress?.((ev) => {
+      useAppStore.getState().setUpdateProgress(ev)
+    })
+    const unsubUpdateStatus = window.glassmail.onUpdateStatus?.((status) => {
+      useAppStore.getState().setUpdateStatus(status)
+    })
+    const onOnline = () => {
+      void window.glassmail.notifyNetworkOnline?.()
+    }
+    window.addEventListener('online', onOnline)
+    const updateTimer = window.setTimeout(() => {
+      void useAppStore.getState().checkForUpdates({ silent: true, force: false })
+    }, 10_000)
+    return () => {
+      window.removeEventListener('online', onOnline)
+      window.clearTimeout(updateTimer)
+      unsubData()
+      unsubFocus()
+      unsubPopoutDeleted?.()
+      unsubHabit()
+      unsubUpdateProgress?.()
+      unsubUpdateStatus?.()
+    }
+  }, [])
+
+  // Global OS-aware & customizable keyboard shortcuts (always active in App even while closed modals are unmounted)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const state = useAppStore.getState()
+
+      // Block all background shortcuts while any modal, popover, palette, or active Composer is open
+      if (
+        hasBlockingOverlay({
+          composerOpen: state.composer.open,
+          composerMinimized: state.composer.minimized,
+          confirmDialog: state.confirmDialog,
+          commandPaletteOpen: state.commandPaletteOpen,
+          shortcutHelpOpen: state.shortcutHelpOpen,
+          settingsOpen: state.settingsOpen,
+          moveToPopoverOpen: state.moveToPopover?.open
+        })
+      ) {
+        return
+      }
+
+      const inInput = isEditableKeyboardTarget(e.target)
+      const overrides = state.settings?.shortcuts
+      const match = (id: Parameters<typeof matchesShortcutAction>[1]) =>
+        matchesShortcutAction(e, id, overrides, { inInput })
+
+      // Modifier shortcuts safe even when focused in an input
+      if (match('commandPalette')) {
+        e.preventDefault()
+        state.setCommandPaletteOpen(true)
+        return
+      }
+      if (match('settings')) {
+        e.preventDefault()
+        state.openSettings('accounts')
+        return
+      }
+      if (match('compose')) {
+        e.preventDefault()
+        state.openComposer({ mode: 'new' })
+        return
+      }
+
+      // Stop search (Mod+F), workspace switching (Ctrl+1..9), and mail shortcuts from hijacking inputs
+      if (inInput) return
+
+      if (match('search')) {
+        e.preventDefault()
+        searchInputRef.current?.focus()
+        searchInputRef.current?.select()
+        return
+      }
+
+      // Ctrl/Cmd+1..9: Switch workspaces
+      if ((isMac ? e.metaKey : e.ctrlKey) && !e.altKey && !e.shiftKey && e.key >= '1' && e.key <= '9') {
+        const idx = Number(e.key)
+        const ws = state.workspaces.find((w) => w.shortcutIndex === idx)
+        if (ws) {
+          e.preventDefault()
+          void state.selectWorkspace(ws)
+        }
+        return
+      }
+
+      if (match('undo')) {
+        e.preventDefault()
+        void state.performUndo()
+        return
+      }
+
+      if (state.activeView === 'triage') return
+
+      const { checkedThreadIds, selectedThreadId, selectedThread, threads, visibleThreadIds } = state
+      const actionTargets = checkedThreadIds.length > 0 ? checkedThreadIds : selectedThreadId ? [selectedThreadId] : []
+
+      if (match('permanentDelete') && actionTargets.length > 0) {
+        e.preventDefault()
+        void state.deleteThreadsPermanently(actionTargets)
+        return
+      }
+
+      if (match('delete') && actionTargets.length > 0) {
+        e.preventDefault()
+        void state.trashThreads(actionTargets)
+        return
+      }
+
+      if (match('archive') && actionTargets.length > 0) {
+        e.preventDefault()
+        void state.archiveThreads(actionTargets)
+        return
+      }
+
+      if (match('snooze') && actionTargets.length > 0) {
+        e.preventDefault()
+        const until = getTomorrowMorningTime()
+        void state.snoozeThreads(actionTargets, until, formatSnoozeLabel(until))
+        return
+      }
+
+      if (match('star') && actionTargets.length > 0) {
+        e.preventDefault()
+        if (checkedThreadIds.length > 0) {
+          const anyUnstarred = threads.some((t) => checkedThreadIds.includes(t.id) && !t.isStarred)
+          void state.setStarredThreads(checkedThreadIds, anyUnstarred)
+        } else if (selectedThread) {
+          void state.toggleStarThread(selectedThread.id, selectedThread.isStarred)
+        }
+        return
+      }
+
+      if (match('toggleRead') && actionTargets.length > 0) {
+        e.preventDefault()
+        if (checkedThreadIds.length > 0) {
+          const anyUnread = threads.some((t) => checkedThreadIds.includes(t.id) && !t.isRead)
+          void state.setReadThreads(checkedThreadIds, anyUnread)
+        } else if (selectedThread) {
+          void state.toggleReadThread(selectedThread.id, selectedThread.isRead)
+        }
+        return
+      }
+
+      if ((match('reply') || match('replyAll') || match('forward')) && selectedThread) {
+        e.preventDefault()
+        const mode: 'reply' | 'replyAll' | 'forward' = match('replyAll')
+          ? 'replyAll'
+          : match('forward')
+            ? 'forward'
+            : 'reply'
+        state.openComposer(
+          buildReplyComposerState(selectedThread, mode, undefined, {
+            outlookPrefixes: state.settings?.uiTheme === 'outlook-classic'
+          })
+        )
+        return
+      }
+
+      if (match('inboxHome')) {
+        e.preventDefault()
+        void state.selectThread(null)
+        return
+      }
+
+      if (
+        state.activeView === 'mail' &&
+        e.shiftKey &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey &&
+        (e.key === 'ArrowDown' || e.key === 'ArrowUp')
+      ) {
+        e.preventDefault()
+        const orderedIds = visibleThreadIds.length > 0 ? visibleThreadIds : threads.map((t) => t.id)
+        if (orderedIds.length === 0) return
+        const curIdx = selectedThreadId ? orderedIds.indexOf(selectedThreadId) : -1
+        const targetId =
+          e.key === 'ArrowDown'
+            ? curIdx === -1
+              ? orderedIds[0]
+              : orderedIds[Math.min(orderedIds.length - 1, curIdx + 1)]
+            : curIdx === -1
+              ? orderedIds[orderedIds.length - 1]
+              : orderedIds[Math.max(0, curIdx - 1)]
+        if (targetId) {
+          state.checkThreadRange(targetId, orderedIds)
+          if (targetId !== selectedThreadId) void state.selectThread(targetId)
+        }
+        return
+      }
+
+      if (match('nextThread')) {
+        e.preventDefault()
+        const orderedIds = visibleThreadIds.length > 0 ? visibleThreadIds : threads.map((t) => t.id)
+        if (orderedIds.length === 0) return
+        const curIdx = selectedThreadId ? orderedIds.indexOf(selectedThreadId) : -1
+        const nextId =
+          curIdx === -1 ? orderedIds[0] : orderedIds[Math.min(orderedIds.length - 1, curIdx + 1)]
+        if (nextId && nextId !== selectedThreadId) void state.selectThread(nextId)
+        return
+      }
+
+      if (match('prevThread')) {
+        e.preventDefault()
+        const orderedIds = visibleThreadIds.length > 0 ? visibleThreadIds : threads.map((t) => t.id)
+        if (orderedIds.length === 0) return
+        const curIdx = selectedThreadId ? orderedIds.indexOf(selectedThreadId) : -1
+        const prevId =
+          curIdx === -1 ? orderedIds[orderedIds.length - 1] : orderedIds[Math.max(0, curIdx - 1)]
+        if (prevId && prevId !== selectedThreadId) void state.selectThread(prevId)
+        return
+      }
+
+      // Secondary convenience single-key shortcuts
+      const k = e.key.toLowerCase()
+      if (!e.ctrlKey && !e.metaKey && !e.altKey && k === 'v' && state.activeView === 'mail' && actionTargets.length > 0) {
+        e.preventDefault()
+        const targetAccId =
+          checkedThreadIds.length > 0
+            ? threads.find((t) => t.id === checkedThreadIds[0])?.accountId
+            : selectedThread?.accountId
+        state.openMoveToPopover(actionTargets, targetAccId)
+      } else if (!e.ctrlKey && !e.metaKey && !e.altKey && k === 'x' && selectedThreadId) {
+        state.toggleCheckThread(selectedThreadId)
+      } else if (!e.ctrlKey && !e.metaKey && !e.altKey && e.key === '?') {
+        e.preventDefault()
+        state.setShortcutHelpOpen(!state.shortcutHelpOpen)
+      } else if (e.key === 'Escape') {
+        if (showWorkspacesMenuRef.current) {
+          setShowWorkspacesMenu(false)
+          setAddingWorkspace(false)
+        } else if (showSearchScopeMenuRef.current) {
+          setShowSearchScopeMenu(false)
+        } else {
+          state.clearCheckedThreads()
+        }
+      }
+    }
+
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [])
+
+  const scopedSearchAccount = searchScopeAccountId
+    ? accounts.find((a) => a.id === searchScopeAccountId) || null
+    : null
+  const activeWorkspace = activeWorkspaceId
+    ? workspaces.find((w) => w.id === activeWorkspaceId) || null
+    : null
+  const filteredAccounts =
+    activeAccountIds.length > 0
+      ? accounts.filter((a) => activeAccountIds.includes(a.id))
+      : []
+  const workspaceHeaderLabel =
+    activeWorkspace && activeWorkspace.id !== 'ws-all'
+      ? activeWorkspace.name
+      : activeAccountIds.length === 1
+        ? accounts.find((a) => a.id === activeAccountIds[0])?.name || 'Focused'
+        : activeAccountIds.length > 1
+          ? `${activeAccountIds.length} Accounts`
+          : 'EveryBox'
+  const showCollapsedFilterBadge = !sidebarVisible && (Boolean(activeWorkspace) || filteredAccounts.length > 0)
+  const commandPaletteShortcutLabel = formatComboForDisplay(getEffectiveShortcut('commandPalette', shortcuts))
 
   if (uiTheme === 'outlook-classic') {
     return (
       <>
         <OutlookClassicShell searchInputRef={searchInputRef} />
-        {overlays}
+        <AppOverlays />
       </>
     )
   }
@@ -908,7 +946,7 @@ export const App: React.FC = () => {
     return (
       <>
         <GmailShell searchInputRef={searchInputRef} />
-        {overlays}
+        <AppOverlays />
       </>
     )
   }
@@ -1154,125 +1192,98 @@ export const App: React.FC = () => {
             across the bar, so only the search box and the button refuse dragging: the space around them still
             moves the window. */}
         <div className="flex min-w-0 flex-1 items-center justify-center gap-2">
-          <form
-            onSubmit={(e) => {
-              e.preventDefault()
-              void runSearch(searchQuery)
-            }}
-            className="app-no-drag relative flex min-w-0 w-full max-w-[560px] items-center gap-2 rounded-full border py-1 pl-1.5 pr-3 transition focus-within:border-[var(--accent)]"
-            style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-strong)' }}
-          >
-            {/* Account Scope Selector Pill (All accounts by default, or pick any single account) */}
-            <div className="relative shrink-0">
-              <button
-                type="button"
-                onClick={() => setShowSearchScopeMenu((v) => !v)}
-                className="inline-flex max-w-[160px] items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11.5px] font-medium transition hover:bg-[var(--bg-hover)]"
-                style={{
-                  background: scopedSearchAccount ? 'var(--bg-main)' : 'transparent',
-                  borderColor: scopedSearchAccount ? 'var(--border-strong)' : 'var(--border-subtle)',
-                  color: 'var(--text-primary)'
-                }}
-                title="Choose whether search covers All Accounts or a single account"
-                aria-label="Search account scope"
-              >
-                {scopedSearchAccount ? (
-                  <AccountBadge icon={scopedSearchAccount.icon} color={scopedSearchAccount.color} size="xs" />
-                ) : (
-                  <Layers size={12} style={{ color: 'var(--accent)' }} className="shrink-0" />
-                )}
-                <span className="truncate">{scopedSearchAccount ? scopedSearchAccount.name : 'All accounts'}</span>
-                <ChevronDown size={11} className="shrink-0" style={{ color: 'var(--text-muted)' }} />
-              </button>
-
-              {showSearchScopeMenu && (
-                <div
-                  className="absolute left-0 top-9 z-40 w-64 rounded-xl border p-1.5 shadow-2xl"
-                  style={{ background: 'var(--bg-main)', borderColor: 'var(--border-strong)' }}
+          <SearchBarInput
+            inputRef={searchInputRef}
+            formClassName="app-no-drag relative flex min-w-0 w-full max-w-[560px] items-center gap-2 rounded-full border py-1 pl-1.5 pr-3 transition focus-within:border-[var(--accent)]"
+            formStyle={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-strong)' }}
+            leftSlot={
+              /* Account Scope Selector Pill (All accounts by default, or pick any single account) */
+              <div className="relative shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setShowSearchScopeMenu((v) => !v)}
+                  className="inline-flex max-w-[160px] items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11.5px] font-medium transition hover:bg-[var(--bg-hover)]"
+                  style={{
+                    background: scopedSearchAccount ? 'var(--bg-main)' : 'transparent',
+                    borderColor: scopedSearchAccount ? 'var(--border-strong)' : 'var(--border-subtle)',
+                    color: 'var(--text-primary)'
+                  }}
+                  title="Choose whether search covers All Accounts or a single account"
+                  aria-label="Search account scope"
                 >
-                  <div
-                    className="px-2.5 py-1 text-[10.5px] font-semibold uppercase tracking-wider"
-                    style={{ color: 'var(--text-muted)' }}
-                  >
-                    Search scope
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setShowSearchScopeMenu(false)
-                      void setSearchScopeAccountId(null)
-                    }}
-                    className="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12.5px] transition hover:bg-[var(--bg-hover)]"
-                  >
-                    <span className="flex items-center gap-2 font-medium">
-                      <Layers size={13} style={{ color: 'var(--accent)' }} />
-                      All accounts
-                    </span>
-                    {!scopedSearchAccount && <Check size={13} style={{ color: 'var(--accent)' }} />}
-                  </button>
-                  {accounts.length > 0 && (
-                    <div className="my-1 h-px" style={{ background: 'var(--border-subtle)' }} />
+                  {scopedSearchAccount ? (
+                    <AccountBadge icon={scopedSearchAccount.icon} color={scopedSearchAccount.color} size="xs" />
+                  ) : (
+                    <Layers size={12} style={{ color: 'var(--accent)' }} className="shrink-0" />
                   )}
-                  {accounts.map((acc) => {
-                    const selected = searchScopeAccountId === acc.id
-                    return (
-                      <button
-                        key={acc.id}
-                        type="button"
-                        onClick={() => {
-                          setShowSearchScopeMenu(false)
-                          void setSearchScopeAccountId(acc.id)
-                        }}
-                        className="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12.5px] transition hover:bg-[var(--bg-hover)]"
-                      >
-                        <span className="flex min-w-0 items-center gap-2">
-                          <AccountBadge icon={acc.icon} color={acc.color} size="xs" />
-                          <span className="truncate font-medium">{acc.name}</span>
-                        </span>
-                        {selected && <Check size={13} style={{ color: 'var(--accent)' }} />}
-                      </button>
-                    )
-                  })}
-                </div>
-              )}
-            </div>
+                  <span className="truncate">{scopedSearchAccount ? scopedSearchAccount.name : 'All accounts'}</span>
+                  <ChevronDown size={11} className="shrink-0" style={{ color: 'var(--text-muted)' }} />
+                </button>
 
-            <Search size={14} style={{ color: 'var(--text-muted)' }} className="shrink-0" />
-            <input
-              ref={searchInputRef}
-              value={searchQuery}
-              onChange={(e) => void runSearch(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Escape') {
-                  e.preventDefault()
-                  e.stopPropagation()
-                  if (searchQuery) {
-                    void clearSearch()
-                  }
-                  e.currentTarget.blur()
-                }
-              }}
-              placeholder={
-                scopedSearchAccount
-                  ? `Search ${scopedSearchAccount.name}…`
-                  : 'Search all accounts, e.g. "pdf from maya last week"'
-              }
-              aria-label="Search emails"
-              className="min-w-0 flex-1 bg-transparent py-0.5 text-[13px] outline-none placeholder:text-[var(--text-muted)]"
-            />
-            {searchQuery && (
-              <button
-                type="button"
-                onClick={() => void clearSearch()}
-                className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full transition hover:bg-[var(--bg-hover)]"
-                style={{ color: 'var(--text-muted)' }}
-                title="Clear search (Esc)"
-                aria-label="Clear search"
-              >
-                <X size={13} />
-              </button>
-            )}
-          </form>
+                {showSearchScopeMenu && (
+                  <div
+                    className="absolute left-0 top-9 z-40 w-64 rounded-xl border p-1.5 shadow-2xl"
+                    style={{ background: 'var(--bg-main)', borderColor: 'var(--border-strong)' }}
+                  >
+                    <div
+                      className="px-2.5 py-1 text-[10.5px] font-semibold uppercase tracking-wider"
+                      style={{ color: 'var(--text-muted)' }}
+                    >
+                      Search scope
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowSearchScopeMenu(false)
+                        void setSearchScopeAccountId(null)
+                      }}
+                      className="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12.5px] transition hover:bg-[var(--bg-hover)]"
+                    >
+                      <span className="flex items-center gap-2 font-medium">
+                        <Layers size={13} style={{ color: 'var(--accent)' }} />
+                        All accounts
+                      </span>
+                      {!scopedSearchAccount && <Check size={13} style={{ color: 'var(--accent)' }} />}
+                    </button>
+                    {accounts.length > 0 && (
+                      <div className="my-1 h-px" style={{ background: 'var(--border-subtle)' }} />
+                    )}
+                    {accounts.map((acc) => {
+                      const selected = searchScopeAccountId === acc.id
+                      return (
+                        <button
+                          key={acc.id}
+                          type="button"
+                          onClick={() => {
+                            setShowSearchScopeMenu(false)
+                            void setSearchScopeAccountId(acc.id)
+                          }}
+                          className="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12.5px] transition hover:bg-[var(--bg-hover)]"
+                        >
+                          <span className="flex min-w-0 items-center gap-2">
+                            <AccountBadge icon={acc.icon} color={acc.color} size="xs" />
+                            <span className="truncate font-medium">{acc.name}</span>
+                          </span>
+                          {selected && <Check size={13} style={{ color: 'var(--accent)' }} />}
+                        </button>
+                      )
+                    })}
+                  </div>
+                )}
+              </div>
+            }
+            icon={<Search size={14} style={{ color: 'var(--text-muted)' }} className="shrink-0" />}
+            placeholder={
+              scopedSearchAccount
+                ? `Search ${scopedSearchAccount.name}…`
+                : 'Search all accounts, e.g. "pdf from maya last week"'
+            }
+            ariaLabel="Search emails"
+            inputClassName="min-w-0 flex-1 bg-transparent py-0.5 text-[13px] outline-none placeholder:text-[var(--text-muted)]"
+            clearButtonClassName="flex h-5 w-5 shrink-0 items-center justify-center rounded-full transition hover:bg-[var(--bg-hover)]"
+            clearButtonStyle={{ color: 'var(--text-muted)' }}
+            clearIconSize={13}
+          />
 
           {/* Dedicated Command Palette Trigger (separated from Search input) */}
           <button
@@ -1287,8 +1298,8 @@ export const App: React.FC = () => {
             title={`Command Palette (${commandPaletteShortcutLabel})`}
             aria-label="Open Command Palette"
           >
-            {isMac && !settings?.shortcuts?.commandPalette ? <Command size={11} /> : null}
-            <span>{isMac && !settings?.shortcuts?.commandPalette ? 'K' : commandPaletteShortcutLabel}</span>
+            {isMac && !shortcuts?.commandPalette ? <Command size={11} /> : null}
+            <span>{isMac && !shortcuts?.commandPalette ? 'K' : commandPaletteShortcutLabel}</span>
           </button>
         </div>
 
@@ -1431,6 +1442,12 @@ export const App: React.FC = () => {
                 <ErrorBoundary paneName="Message Reader" resetKey={selectedThreadId}>
                   <ThreadReader />
                 </ErrorBoundary>
+              ) : switchingMailbox && !inboxHomeRequested ? (
+                <div
+                  data-testid="mailbox-switch-placeholder"
+                  className="flex min-w-0 flex-1"
+                  style={{ background: 'var(--bg-main)' }}
+                />
               ) : (
                 <ErrorBoundary paneName="Today Brief">
                   <TodayBrief />
@@ -1498,7 +1515,7 @@ export const App: React.FC = () => {
         )}
       </main>
 
-      {overlays}
+      <AppOverlays />
     </div>
   )
 }

@@ -282,3 +282,56 @@ export function formatShortTime(ts: number, locale: string | undefined): string 
   }
   return label
 }
+
+const MONTH_SHORT_DAY_OPTIONS: Intl.DateTimeFormatOptions = { month: 'short', day: 'numeric' }
+const DATE_SHORT_NUMERIC_OPTIONS: Intl.DateTimeFormatOptions = { month: 'numeric', day: 'numeric', year: '2-digit' }
+const WEEKDAY_SHORT_DATE_OPTIONS: Intl.DateTimeFormatOptions = { weekday: 'short', month: 'numeric', day: 'numeric' }
+
+function isSameCalendarDay(a: Date, b: Date): boolean {
+  return a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate()
+}
+
+/**
+ * Cached EveryBox thread-list row timestamp formatter.
+ * Today: short time (`formatShortTime`), otherwise `{ month: 'short', day: 'numeric' }`.
+ */
+export function formatThreadListDate(ms: number, locale: string | undefined = regionLocale(), now = new Date()): string {
+  const d = new Date(ms)
+  if (isSameCalendarDay(d, now)) {
+    return formatShortTime(ms, locale)
+  }
+  return getCachedDateTimeFormat(locale, 'row-month-short-day', MONTH_SHORT_DAY_OPTIONS).format(d)
+}
+
+/**
+ * Cached Gmail-shell row timestamp formatter.
+ * Today: short time, same year: `{ month: 'short', day: 'numeric' }`,
+ * prior years: `{ month: 'numeric', day: 'numeric', year: '2-digit' }`.
+ */
+export function formatGmailRowDate(ms: number, locale: string | undefined = regionLocale(), now = new Date()): string {
+  const d = new Date(ms)
+  if (isSameCalendarDay(d, now)) {
+    return formatShortTime(ms, locale)
+  }
+  if (d.getFullYear() === now.getFullYear()) {
+    return getCachedDateTimeFormat(locale, 'row-month-short-day', MONTH_SHORT_DAY_OPTIONS).format(d)
+  }
+  return getCachedDateTimeFormat(locale, 'row-date-short-numeric', DATE_SHORT_NUMERIC_OPTIONS).format(d)
+}
+
+/**
+ * Cached Outlook Classic row timestamp formatter.
+ * Today: short time, within 7 days: `{ weekday: 'short', month: 'numeric', day: 'numeric' }`,
+ * older: `{ month: 'numeric', day: 'numeric', year: '2-digit' }`.
+ */
+export function formatOutlookRowDate(ms: number, locale: string | undefined = regionLocale(), now = new Date()): string {
+  const d = new Date(ms)
+  if (isSameCalendarDay(d, now)) {
+    return formatShortTime(ms, locale)
+  }
+  const diffDays = Math.floor((now.getTime() - d.getTime()) / 86400_000)
+  if (diffDays < 7) {
+    return getCachedDateTimeFormat(locale, 'row-weekday-short-date', WEEKDAY_SHORT_DATE_OPTIONS).format(d)
+  }
+  return getCachedDateTimeFormat(locale, 'row-date-short-numeric', DATE_SHORT_NUMERIC_OPTIONS).format(d)
+}

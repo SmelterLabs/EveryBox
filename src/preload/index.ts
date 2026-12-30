@@ -43,6 +43,7 @@ import type {
   HabitSuggestionSample,
   ImplicitCalendarEvent,
   LocalAIStatus,
+  MailMutationResult,
   MailboxId,
   OutlookCalendarInfo,
   OutlookStoreInfo,
@@ -59,6 +60,7 @@ import type {
   ThreadAISummary,
   ThreadDetail,
   ThreadPreDraft,
+  ThreadStateFingerprint,
   ThreadSummary,
   UpdateCalendarEventPayload,
   UpdateProgressEvent,
@@ -177,7 +179,10 @@ const api = {
     ipcRenderer.invoke('folders:delete-preview', folderId),
   updateFolderPrefs: (input: FolderPrefsInput): Promise<FolderMutationResult> =>
     ipcRenderer.invoke('folders:update-prefs', input),
-  syncSingleFolder: (accountId: string, folderPath: string): Promise<{ ok: boolean; synced: number }> =>
+  syncSingleFolder: (
+    accountId: string,
+    folderPath: string
+  ): Promise<{ ok: boolean; synced: number; deleted?: number; changed?: boolean }> =>
     ipcRenderer.invoke('folders:sync-one', accountId, folderPath),
   getMailboxCounts: (accountIds?: string[]): Promise<Record<string, number>> =>
     ipcRenderer.invoke('mail:counts', accountIds),
@@ -187,6 +192,8 @@ const api = {
     category?: 'all' | 'people' | 'updates'
     folderName?: string
   }): Promise<ThreadSummary[]> => ipcRenderer.invoke('mail:list-threads', opts),
+  getThreadState: (threadId: string): Promise<ThreadStateFingerprint | null> =>
+    ipcRenderer.invoke('mail:thread-state', threadId),
   getThread: (threadId: string): Promise<ThreadDetail | null> => ipcRenderer.invoke('mail:get-thread', threadId),
   searchMail: (
     query: string,
@@ -195,15 +202,22 @@ const api = {
   ): Promise<{ parsed: ParsedSearchQuery; threads: ThreadSummary[] }> =>
     ipcRenderer.invoke('mail:search', query, accountIds, includeTrashAndJunk),
   syncAll: (): Promise<{ ok: boolean }> => ipcRenderer.invoke('mail:sync-all'),
-  syncFolder: (folderName: string, accountIds?: string[]): Promise<{ ok: boolean; synced: number }> =>
+  syncFolder: (
+    folderName: string,
+    accountIds?: string[]
+  ): Promise<{ ok: boolean; synced: number; deleted?: number; changed?: boolean }> =>
     ipcRenderer.invoke('mail:sync-folder', folderName, accountIds),
-  setRead: (threadIds: string[], isRead: boolean): Promise<{ ok: boolean }> =>
+  setRead: (threadIds: string[], isRead: boolean): Promise<MailMutationResult> =>
     ipcRenderer.invoke('mail:set-read', threadIds, isRead),
-  setStarred: (threadIds: string[], isStarred: boolean): Promise<{ ok: boolean }> =>
+  setStarred: (threadIds: string[], isStarred: boolean): Promise<MailMutationResult> =>
     ipcRenderer.invoke('mail:set-starred', threadIds, isStarred),
   // undo: messages that were in Trash before the move that is taken back stay there
-  moveThreads: (threadIds: string[], folderRole: Folder['role'], folderName?: string, undo?: boolean): Promise<{ ok: boolean }> =>
-    ipcRenderer.invoke('mail:move', threadIds, folderRole, folderName, undo),
+  moveThreads: (
+    threadIds: string[],
+    folderRole: Folder['role'],
+    folderName?: string,
+    undo?: boolean
+  ): Promise<MailMutationResult> => ipcRenderer.invoke('mail:move', threadIds, folderRole, folderName, undo),
   moveThreadsToAccount: (
     threadIds: string[],
     targetAccountId: string,
