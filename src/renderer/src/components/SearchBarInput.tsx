@@ -40,6 +40,10 @@ export const SearchBarInput: React.FC<SearchBarInputProps> = React.memo(function
   rightSlot
 }) {
   const searchQuery = useAppStore((s) => s.searchQuery)
+  const activeMailbox = useAppStore((s) => s.activeMailbox)
+  const activeFolderName = useAppStore((s) => s.activeFolderName)
+  const activeAccountIds = useAppStore((s) => s.activeAccountIds)
+  const switchingMailbox = useAppStore((s) => s.switchingMailbox)
   const runSearch = useAppStore((s) => s.runSearch)
   const clearSearch = useAppStore((s) => s.clearSearch)
 
@@ -65,6 +69,28 @@ export const SearchBarInput: React.FC<SearchBarInputProps> = React.memo(function
     cancelDebounce()
     setDraft(searchQuery)
   }, [searchQuery, cancelDebounce])
+
+  // Cancel any pending debounced search and reset uncommitted draft on mailbox/folder/account navigation.
+  const prevNavRef = useRef({
+    activeMailbox,
+    activeFolderName,
+    activeAccountIds,
+    switchingMailbox
+  })
+  useEffect(() => {
+    const prev = prevNavRef.current
+    const scopeChanged =
+      prev.activeMailbox !== activeMailbox ||
+      prev.activeFolderName !== activeFolderName ||
+      prev.activeAccountIds !== activeAccountIds
+    const startedSwitching = !prev.switchingMailbox && switchingMailbox
+    prevNavRef.current = { activeMailbox, activeFolderName, activeAccountIds, switchingMailbox }
+    if (!scopeChanged && !startedSwitching) return
+    cancelDebounce()
+    const liveQuery = useAppStore.getState().searchQuery
+    lastDispatchedRef.current = liveQuery
+    setDraft(liveQuery)
+  }, [activeMailbox, activeFolderName, activeAccountIds, switchingMailbox, cancelDebounce])
 
   const submitNow = useCallback(() => {
     cancelDebounce()

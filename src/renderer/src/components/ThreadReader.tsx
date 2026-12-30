@@ -857,7 +857,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = React.memo(functio
           >
             <button
               type="button"
-              onClick={() => void archiveThreads([selectedThread.id])}
+              onClick={() => void archiveThreads([selectedThread.id], isPopout ? { isPopout: true } : undefined)}
               className={actionPill}
               title="Archive (E)"
               aria-label="Archive"

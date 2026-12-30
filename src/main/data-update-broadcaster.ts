@@ -33,6 +33,22 @@ export function shouldBroadcastSyncFolder(res?: SyncFolderBroadcastResult | null
 }
 
 /**
+ * Only the main window applies optimistic thread/count/folder updates for
+ * read/star/move mutations. Pop-out thread windows rely on `glassmail:data-updated`
+ * broadcasts to reload their conversation after archive, delete-while-replying,
+ * or undo — so never exclude pop-out senders from the broadcast.
+ */
+export function resolveMutationBroadcastOptions(
+  sender: unknown,
+  mainWindowWebContents: unknown
+): { excludeSender?: unknown } | undefined {
+  if (sender && mainWindowWebContents && sender === mainWindowWebContents) {
+    return { excludeSender: sender }
+  }
+  return undefined
+}
+
+/**
  * Coalesces granular `glassmail:data-updated` topic notifications within a short debounce window
  * so bursty main-process updates produce a single IPC broadcast with the union of affected topics.
  * Supports optional per-sender exclusion so optimistic mutations in one window notify other

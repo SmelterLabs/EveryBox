@@ -351,7 +351,7 @@ export const PopoutThreadWindow: React.FC<{ threadId: string }> = ({ threadId })
       }
       if (match('archive')) {
         e.preventDefault()
-        void archiveThreads([selectedThread.id])
+        void archiveThreads([selectedThread.id], { isPopout: true })
         return
       }
       if (match('permanentDelete')) {

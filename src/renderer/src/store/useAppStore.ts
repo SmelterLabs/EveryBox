@@ -356,7 +356,7 @@ interface AppState {
   clearCheckedThreads: () => void
 
   // Mutations with Undo
-  archiveThreads: (threadIds: string[]) => Promise<void>
+  archiveThreads: (threadIds: string[], opts?: { isPopout?: boolean }) => Promise<void>
   /** `message` replaces the usual notice, which carries Undo */
   trashThreads: (threadIds: string[], message?: string) => Promise<void>
   deleteThreadsPermanently: (threadIds: string[]) => Promise<void>
@@ -583,8 +583,27 @@ function adjustCount(counts: Record<string, number>, key: string, delta: number)
   counts[key] = Math.max(0, (counts[key] || 0) + delta)
 }
 
+function findMatchingFolderIndex(
+  folders: Folder[],
+  accountId: string,
+  role: Folder['role'],
+  folderName?: string
+): number {
+  if (role === 'custom') {
+    const lower = (folderName || '').trim().toLowerCase()
+    if (!lower) return -1
+    return folders.findIndex(
+      (f) =>
+        f.accountId === accountId &&
+        f.role === 'custom' &&
+        ((f.path || '').toLowerCase() === lower || (f.name || '').toLowerCase() === lower)
+    )
+  }
+  return folders.findIndex((f) => f.accountId === accountId && f.role === role)
+}
+
 function applyOptimisticReadDelta(
-  state: Pick<AppState, 'threads' | 'selectedThread' | 'counts' | 'accounts'>,
+  state: Pick<AppState, 'threads' | 'selectedThread' | 'counts' | 'accounts' | 'folders'>,
   threadIds: string[],
   isRead: boolean
 ): {
@@ -592,7 +611,9 @@ function applyOptimisticReadDelta(
   selectedThread: ThreadDetail | null
   counts: Record<string, number>
   accounts: Account[]
+  folders: Folder[]
   missingAnyThread: boolean
+  touchedCustomFolder: boolean
 } {
   const idSet = new Set(threadIds)
   const byId = new Map<string, ThreadSummary | ThreadDetail>()
@@ -605,8 +626,10 @@ function applyOptimisticReadDelta(
 
   const nextCounts = { ...state.counts }
   const accountUnreadDelta = new Map<string, number>()
+  const folderUnreadDelta = new Map<number, number>()
   let countsChanged = false
   let missingAnyThread = false
+  let touchedCustomFolder = false
   const now = Date.now()
 
   for (const id of idSet) {
@@ -630,6 +653,12 @@ function applyOptimisticReadDelta(
       adjustCount(nextCounts, 'junkUnread', delta)
     } else if (t.folderRole === 'trash') {
       adjustCount(nextCounts, 'trashUnread', delta)
+    } else if (t.folderRole === 'custom') {
+      touchedCustomFolder = true
+    }
+    const folderIdx = findMatchingFolderIndex(state.folders, t.accountId, t.folderRole, t.folderName)
+    if (folderIdx >= 0) {
+      folderUnreadDelta.set(folderIdx, (folderUnreadDelta.get(folderIdx) || 0) + delta)
     }
     if (t.isStarred && t.folderRole !== 'trash' && t.folderRole !== 'junk') {
       adjustCount(nextCounts, 'starredUnread', delta)
@@ -670,12 +699,25 @@ function applyOptimisticReadDelta(
         })
       : state.accounts
 
+  let foldersChanged = false
+  const nextFolders =
+    folderUnreadDelta.size > 0
+      ? state.folders.map((f, idx) => {
+          const d = folderUnreadDelta.get(idx)
+          if (!d) return f
+          foldersChanged = true
+          return { ...f, unreadCount: Math.max(0, (f.unreadCount || 0) + d) }
+        })
+      : state.folders
+
   return {
     threads: threadsChanged ? nextThreads : state.threads,
     selectedThread: nextSelected,
     counts: countsChanged ? nextCounts : state.counts,
     accounts: accountsChanged ? nextAccounts : state.accounts,
-    missingAnyThread
+    folders: foldersChanged ? nextFolders : state.folders,
+    missingAnyThread,
+    touchedCustomFolder
   }
 }
 
@@ -753,13 +795,16 @@ function applyOptimisticStarDelta(
 }
 
 function applyOptimisticMoveCountsDelta(
-  state: Pick<AppState, 'threads' | 'selectedThread' | 'counts' | 'accounts'>,
+  state: Pick<AppState, 'threads' | 'selectedThread' | 'counts' | 'accounts' | 'folders'>,
   threadIds: string[],
-  targetRole: Folder['role']
+  targetRole: Folder['role'],
+  targetFolderName?: string
 ): {
   counts: Record<string, number>
   accounts: Account[]
+  folders: Folder[]
   missingAnyThread: boolean
+  touchedCustomFolder: boolean
 } {
   const idSet = new Set(threadIds)
   const byId = new Map<string, ThreadSummary | ThreadDetail>()
@@ -773,8 +818,11 @@ function applyOptimisticMoveCountsDelta(
   const nextCounts = { ...state.counts }
   const accountTotalDelta = new Map<string, number>()
   const accountUnreadDelta = new Map<string, number>()
+  const folderTotalDelta = new Map<number, number>()
+  const folderUnreadDelta = new Map<number, number>()
   let countsChanged = false
   let missingAnyThread = false
+  let touchedCustomFolder = false
   const now = Date.now()
 
   for (const id of idSet) {
@@ -784,10 +832,33 @@ function applyOptimisticMoveCountsDelta(
       continue
     }
     const prevRole = t.folderRole
-    if (prevRole === targetRole) continue
+    const prevFolderName = t.folderName
+    const sameFolder =
+      prevRole === targetRole &&
+      (targetRole !== 'custom' ||
+        (prevFolderName || '').trim().toLowerCase() === (targetFolderName || '').trim().toLowerCase())
+    if (sameFolder) continue
     countsChanged = true
+    if (prevRole === 'custom' || targetRole === 'custom') {
+      touchedCustomFolder = true
+    }
     const isUnread = !t.isRead
     const isSnoozed = Boolean(t.snoozedUntil && t.snoozedUntil > now)
+
+    const srcFolderIdx = findMatchingFolderIndex(state.folders, t.accountId, prevRole, prevFolderName)
+    if (srcFolderIdx >= 0) {
+      folderTotalDelta.set(srcFolderIdx, (folderTotalDelta.get(srcFolderIdx) || 0) - 1)
+      if (isUnread) {
+        folderUnreadDelta.set(srcFolderIdx, (folderUnreadDelta.get(srcFolderIdx) || 0) - 1)
+      }
+    }
+    const dstFolderIdx = findMatchingFolderIndex(state.folders, t.accountId, targetRole, targetFolderName)
+    if (dstFolderIdx >= 0) {
+      folderTotalDelta.set(dstFolderIdx, (folderTotalDelta.get(dstFolderIdx) || 0) + 1)
+      if (isUnread) {
+        folderUnreadDelta.set(dstFolderIdx, (folderUnreadDelta.get(dstFolderIdx) || 0) + 1)
+      }
+    }
 
     // Subtract from source bucket
     if (prevRole === 'inbox' && !isSnoozed) {
@@ -861,10 +932,28 @@ function applyOptimisticMoveCountsDelta(
         })
       : state.accounts
 
+  let foldersChanged = false
+  const nextFolders =
+    folderTotalDelta.size > 0 || folderUnreadDelta.size > 0
+      ? state.folders.map((f, idx) => {
+          const td = folderTotalDelta.get(idx) || 0
+          const ud = folderUnreadDelta.get(idx) || 0
+          if (!td && !ud) return f
+          foldersChanged = true
+          return {
+            ...f,
+            totalCount: Math.max(0, (f.totalCount || 0) + td),
+            unreadCount: Math.max(0, (f.unreadCount || 0) + ud)
+          }
+        })
+      : state.folders
+
   return {
     counts: countsChanged ? nextCounts : state.counts,
     accounts: accountsChanged ? nextAccounts : state.accounts,
-    missingAnyThread
+    folders: foldersChanged ? nextFolders : state.folders,
+    missingAnyThread,
+    touchedCustomFolder
   }
 }
 
@@ -926,30 +1015,99 @@ export function mergeThreadAiMeta(
   return next
 }
 
+let pendingReconcileAccounts = false
+let pendingReconcileFolders = false
+
 function cancelCountsReconcile(): void {
   if (countsReconcileTimer !== null) {
     clearTimeout(countsReconcileTimer)
     countsReconcileTimer = null
   }
+  pendingReconcileAccounts = false
+  pendingReconcileFolders = false
 }
 
-function scheduleCountsReconcile(delayMs = 450): void {
-  cancelCountsReconcile()
+async function refreshAccountsAndFolders(): Promise<void> {
+  if (typeof window === 'undefined' || !window.glassmail) return
+  const [accounts, folders] = await Promise.all([
+    window.glassmail.listAccounts ? window.glassmail.listAccounts().catch(() => null) : Promise.resolve(null),
+    window.glassmail.listFolders ? window.glassmail.listFolders().catch(() => null) : Promise.resolve(null)
+  ])
+  useAppStore.setState((s) => {
+    const patch: Partial<AppState> = {}
+    let changed = false
+    if (Array.isArray(accounts)) {
+      const nextAccounts = preserveRefIfEqual(s.accounts, accounts)
+      if (nextAccounts !== s.accounts) {
+        patch.accounts = nextAccounts
+        changed = true
+      }
+    }
+    if (Array.isArray(folders)) {
+      const nextFolders = preserveRefIfEqual(s.folders, folders)
+      if (nextFolders !== s.folders) {
+        patch.folders = nextFolders
+        changed = true
+      }
+    }
+    return changed ? patch : s
+  })
+}
+
+function scheduleCountsReconcile(
+  delayMs = 450,
+  opts?: { includeAccounts?: boolean; includeFolders?: boolean }
+): void {
+  if (opts?.includeAccounts) pendingReconcileAccounts = true
+  if (opts?.includeFolders) pendingReconcileFolders = true
+  if (countsReconcileTimer !== null) {
+    clearTimeout(countsReconcileTimer)
+  }
   countsReconcileTimer = setTimeout(() => {
     countsReconcileTimer = null
+    const wantAccounts = pendingReconcileAccounts
+    const wantFolders = pendingReconcileFolders
+    pendingReconcileAccounts = false
+    pendingReconcileFolders = false
     if (typeof window === 'undefined' || !window.glassmail?.getMailboxCounts) return
     const { activeAccountIds } = useAppStore.getState()
     const filterIds = activeAccountIds.length > 0 ? activeAccountIds : undefined
-    void window.glassmail
-      .getMailboxCounts(filterIds)
-      .then((counts) => {
-        if (!counts) return
-        useAppStore.setState((s) => {
+    void Promise.all([
+      window.glassmail.getMailboxCounts(filterIds).catch(() => null),
+      wantAccounts && window.glassmail.listAccounts
+        ? window.glassmail.listAccounts().catch(() => null)
+        : Promise.resolve(null),
+      wantFolders && window.glassmail.listFolders
+        ? window.glassmail.listFolders().catch(() => null)
+        : Promise.resolve(null)
+    ]).then(([counts, accounts, folders]) => {
+      useAppStore.setState((s) => {
+        const patch: Partial<AppState> = {}
+        let changed = false
+        if (counts) {
           const nextCounts = preserveRefIfEqual(s.counts, counts)
-          return nextCounts === s.counts ? s : { counts: nextCounts }
-        })
+          if (nextCounts !== s.counts) {
+            patch.counts = nextCounts
+            changed = true
+          }
+        }
+        if (Array.isArray(accounts)) {
+          const nextAccounts = preserveRefIfEqual(s.accounts, accounts)
+          if (nextAccounts !== s.accounts) {
+            patch.accounts = nextAccounts
+            changed = true
+          }
+        }
+        if (Array.isArray(folders)) {
+          const nextFolders = preserveRefIfEqual(s.folders, folders)
+          if (nextFolders !== s.folders) {
+            patch.folders = nextFolders
+            changed = true
+          }
+        }
+        return changed ? patch : s
       })
-      .catch(() => undefined)
+    })
   }, delayMs)
 }
 
@@ -1897,6 +2055,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     const markAsReadNow = wasUnread && shouldMarkRead
     const displayDetail = markAsReadNow && detail ? { ...detail, isRead: true } : detail
     let missingReadDeltaThread = false
+    let touchedCustomFolder = false
     set((s) => {
       const readDelta = markAsReadNow
         ? applyOptimisticReadDelta(
@@ -1904,18 +2063,21 @@ export const useAppStore = create<AppState>((set, get) => ({
               threads: s.threads,
               selectedThread: detail,
               counts: s.counts,
-              accounts: s.accounts
+              accounts: s.accounts,
+              folders: s.folders
             },
             [threadId],
             true
           )
         : null
       if (readDelta?.missingAnyThread) missingReadDeltaThread = true
+      if (readDelta?.touchedCustomFolder) touchedCustomFolder = true
       return {
         selectedThread: displayDetail,
         threads: readDelta ? readDelta.threads : s.threads,
         counts: readDelta ? readDelta.counts : s.counts,
         accounts: readDelta ? readDelta.accounts : s.accounts,
+        folders: readDelta ? readDelta.folders : s.folders,
         lastSelectedThreadByAccount: detail
           ? { ...s.lastSelectedThreadByAccount, [detail.accountId]: threadId }
           : s.lastSelectedThreadByAccount
@@ -1932,8 +2094,11 @@ export const useAppStore = create<AppState>((set, get) => ({
       void window.glassmail.setRead([threadId], true).then((res) => {
         if (res && res.ok === false) {
           void get().refreshAll()
-        } else if (missingReadDeltaThread) {
-          scheduleCountsReconcile()
+        } else if (missingReadDeltaThread || touchedCustomFolder) {
+          scheduleCountsReconcile(450, {
+            includeAccounts: missingReadDeltaThread,
+            includeFolders: touchedCustomFolder || missingReadDeltaThread
+          })
         }
       })
     }
@@ -1967,6 +2132,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   setActiveMailbox: async (mailbox) => {
+    cancelPendingSearchDebounce()
     const switchSeq = ++mailboxSwitchSeq
     set({
       activeView: mailbox === 'subscriptions' ? 'subscriptions' : 'mail',
@@ -2004,6 +2170,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   setActiveFolder: async (folderName) => {
+    cancelPendingSearchDebounce()
     const switchSeq = ++mailboxSwitchSeq
     set({
       activeView: 'mail',
@@ -2100,6 +2267,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   selectAccountMailbox: async (accountId, mailbox, folderName = null) => {
+    cancelPendingSearchDebounce()
     const switchSeq = ++mailboxSwitchSeq
     set({
       activeAccountIds: [accountId],
@@ -2265,15 +2433,16 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   clearCheckedThreads: () => set({ checkedThreadIds: [], lastCheckedThreadId: null }),
 
-  archiveThreads: async (threadIds) => {
+  archiveThreads: async (threadIds, opts) => {
     if (!threadIds.length) return
     const state = get()
     const { threads, visibleThreadIds, selectedThreadId, selectedThread, activeMailbox, activeFolderName } = state
     const sourceFolders = captureThreadFolders(threadIds, threads, selectedThread, activeMailbox, activeFolderName)
     const orderedIds = resolveOrderedThreadIds(threads, visibleThreadIds)
     const removedSet = new Set(threadIds)
-    const shouldOptimisticallyHide = activeMailbox !== 'archive'
-    const countDelta = applyOptimisticMoveCountsDelta(state, threadIds, 'archive')
+    const isPopout = Boolean(opts?.isPopout)
+    const shouldOptimisticallyHide = !isPopout && activeMailbox !== 'archive'
+    const countDelta = applyOptimisticMoveCountsDelta(state, threadIds, 'archive', 'Archive')
     if (shouldOptimisticallyHide) {
       for (const id of threadIds) pendingRemovedThreadIds.add(id)
       set((s) => ({
@@ -2281,12 +2450,18 @@ export const useAppStore = create<AppState>((set, get) => ({
         visibleThreadIds: s.visibleThreadIds.filter((id) => !removedSet.has(id)),
         counts: countDelta.counts,
         accounts: countDelta.accounts,
+        folders: countDelta.folders,
         ...pruneCheckedThreads(s.checkedThreadIds, s.lastCheckedThreadId, removedSet)
       }))
     } else {
       set((s) => ({
+        selectedThread:
+          s.selectedThread && removedSet.has(s.selectedThread.id)
+            ? { ...s.selectedThread, folderRole: 'archive', folderName: 'Archive' }
+            : s.selectedThread,
         counts: countDelta.counts,
         accounts: countDelta.accounts,
+        folders: countDelta.folders,
         ...pruneCheckedThreads(s.checkedThreadIds, s.lastCheckedThreadId, removedSet)
       }))
     }
@@ -2309,7 +2484,24 @@ export const useAppStore = create<AppState>((set, get) => ({
 
     get().showToast(`Archived ${threadIds.length === 1 ? 'conversation' : `${threadIds.length} conversations`}`, async () => {
       await restoreThreadFolders(sourceFolders)
-      await get().refreshActiveScope()
+      if (isPopout) {
+        const restored = sourceFolders[0]
+        if (restored) {
+          set((s) =>
+            s.selectedThread && s.selectedThread.id === restored.id
+              ? {
+                  selectedThread: {
+                    ...s.selectedThread,
+                    folderRole: restored.folderRole,
+                    folderName: restored.folderName
+                  }
+                }
+              : s
+          )
+        }
+        return
+      }
+      await Promise.all([get().refreshActiveScope(), refreshAccountsAndFolders()])
     })
 
     try {
@@ -2319,8 +2511,11 @@ export const useAppStore = create<AppState>((set, get) => ({
       ])
       if (moveRes && moveRes.ok === false) {
         await get().refreshAll()
-      } else if (threadIds.length > 1 || countDelta.missingAnyThread) {
-        scheduleCountsReconcile()
+      } else if (!isPopout && (threadIds.length > 1 || countDelta.missingAnyThread || countDelta.touchedCustomFolder)) {
+        scheduleCountsReconcile(450, {
+          includeAccounts: countDelta.missingAnyThread,
+          includeFolders: countDelta.touchedCustomFolder || countDelta.missingAnyThread
+        })
       }
     } finally {
       if (shouldOptimisticallyHide) {
@@ -2391,7 +2586,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     const removedSet = new Set(threadIds)
 
     const shouldOptimisticallyHide = !(searchQuery.trim() && searchIncludeTrash)
-    const countDelta = applyOptimisticMoveCountsDelta(state, threadIds, 'trash')
+    const countDelta = applyOptimisticMoveCountsDelta(state, threadIds, 'trash', 'Trash')
     if (shouldOptimisticallyHide) {
       for (const id of threadIds) pendingRemovedThreadIds.add(id)
       set((s) => ({
@@ -2399,12 +2594,21 @@ export const useAppStore = create<AppState>((set, get) => ({
         visibleThreadIds: s.visibleThreadIds.filter((id) => !removedSet.has(id)),
         counts: countDelta.counts,
         accounts: countDelta.accounts,
+        folders: countDelta.folders,
         ...pruneCheckedThreads(s.checkedThreadIds, s.lastCheckedThreadId, removedSet)
       }))
     } else {
       set((s) => ({
+        threads: s.threads.map((t) =>
+          removedSet.has(t.id) ? { ...t, folderRole: 'trash', folderName: 'Trash' } : t
+        ),
+        selectedThread:
+          s.selectedThread && removedSet.has(s.selectedThread.id)
+            ? { ...s.selectedThread, folderRole: 'trash', folderName: 'Trash' }
+            : s.selectedThread,
         counts: countDelta.counts,
         accounts: countDelta.accounts,
+        folders: countDelta.folders,
         ...pruneCheckedThreads(s.checkedThreadIds, s.lastCheckedThreadId, removedSet)
       }))
     }
@@ -2429,7 +2633,24 @@ export const useAppStore = create<AppState>((set, get) => ({
       message ?? (threadIds.length === 1 ? 'Deleted email' : `Deleted ${threadIds.length} emails`),
       async () => {
         await restoreThreadFolders(sourceFolders)
-        await get().refreshActiveScope()
+        const curSelected = get().selectedThread
+        const restoredSelected = curSelected
+          ? sourceFolders.find((snap) => snap.id === curSelected.id)
+          : undefined
+        if (restoredSelected) {
+          set((s) =>
+            s.selectedThread && s.selectedThread.id === restoredSelected.id
+              ? {
+                  selectedThread: {
+                    ...s.selectedThread,
+                    folderRole: restoredSelected.folderRole,
+                    folderName: restoredSelected.folderName
+                  }
+                }
+              : s
+          )
+        }
+        await Promise.all([get().refreshActiveScope(), refreshAccountsAndFolders()])
       },
       5000
     )
@@ -2441,8 +2662,11 @@ export const useAppStore = create<AppState>((set, get) => ({
       ])
       if (moveRes && moveRes.ok === false) {
         await get().refreshAll()
-      } else if (threadIds.length > 1 || countDelta.missingAnyThread) {
-        scheduleCountsReconcile()
+      } else if (threadIds.length > 1 || countDelta.missingAnyThread || countDelta.touchedCustomFolder) {
+        scheduleCountsReconcile(450, {
+          includeAccounts: countDelta.missingAnyThread,
+          includeFolders: countDelta.touchedCustomFolder || countDelta.missingAnyThread
+        })
       }
     } finally {
       if (shouldOptimisticallyHide) {
@@ -2495,8 +2719,38 @@ export const useAppStore = create<AppState>((set, get) => ({
         return
       }
       if (!(await closeUnlessReplying(deleted))) {
+        // Update folderRole immediately so a second Delete asks for permanent-delete confirmation
+        // even before the echoed broadcast reloads the full conversation.
+        set((s) =>
+          s.selectedThread && s.selectedThread.id === thread.id
+            ? {
+                selectedThread: {
+                  ...s.selectedThread,
+                  folderRole: 'trash',
+                  folderName: 'Trash'
+                }
+              }
+            : s
+        )
         // This window reloads its conversation by itself when the restore is announced
-        get().showToast('Deleted email', () => restoreThreadFolders([deleted]), 5000)
+        get().showToast(
+          'Deleted email',
+          async () => {
+            await restoreThreadFolders([deleted])
+            set((s) =>
+              s.selectedThread && s.selectedThread.id === deleted.id
+                ? {
+                    selectedThread: {
+                      ...s.selectedThread,
+                      folderRole: deleted.folderRole,
+                      folderName: deleted.folderName
+                    }
+                  }
+                : s
+            )
+          },
+          5000
+        )
       }
     } catch {
       get().showToast(POPOUT_DELETE_FAILED)
@@ -2613,15 +2867,19 @@ export const useAppStore = create<AppState>((set, get) => ({
       threads: delta.threads,
       selectedThread: delta.selectedThread,
       counts: delta.counts,
-      accounts: delta.accounts
+      accounts: delta.accounts,
+      folders: delta.folders
     })
     const res = await window.glassmail.setRead([threadId], nextRead)
     if (res && res.ok === false) {
       await get().refreshAll()
       return
     }
-    if (delta.missingAnyThread) {
-      scheduleCountsReconcile()
+    if (delta.missingAnyThread || delta.touchedCustomFolder) {
+      scheduleCountsReconcile(450, {
+        includeAccounts: delta.missingAnyThread,
+        includeFolders: delta.touchedCustomFolder || delta.missingAnyThread
+      })
     }
     get().pushUndo({
       label: nextRead ? 'Marked as read' : 'Marked as unread',
@@ -2631,13 +2889,17 @@ export const useAppStore = create<AppState>((set, get) => ({
           threads: undoDelta.threads,
           selectedThread: undoDelta.selectedThread,
           counts: undoDelta.counts,
-          accounts: undoDelta.accounts
+          accounts: undoDelta.accounts,
+          folders: undoDelta.folders
         })
         const undoRes = await window.glassmail.setRead([threadId], current)
         if (undoRes && undoRes.ok === false) {
           await get().refreshAll()
-        } else if (undoDelta.missingAnyThread) {
-          scheduleCountsReconcile()
+        } else if (undoDelta.missingAnyThread || undoDelta.touchedCustomFolder) {
+          scheduleCountsReconcile(450, {
+            includeAccounts: undoDelta.missingAnyThread,
+            includeFolders: undoDelta.touchedCustomFolder || undoDelta.missingAnyThread
+          })
         }
       }
     })
@@ -2699,15 +2961,19 @@ export const useAppStore = create<AppState>((set, get) => ({
       threads: delta.threads,
       selectedThread: delta.selectedThread,
       counts: delta.counts,
-      accounts: delta.accounts
+      accounts: delta.accounts,
+      folders: delta.folders
     })
     const res = await window.glassmail.setRead(threadIds, isRead)
     if (res && res.ok === false) {
       await get().refreshAll()
       return
     }
-    if (threadIds.length > 1 || delta.missingAnyThread) {
-      scheduleCountsReconcile()
+    if (threadIds.length > 1 || delta.missingAnyThread || delta.touchedCustomFolder) {
+      scheduleCountsReconcile(450, {
+        includeAccounts: delta.missingAnyThread,
+        includeFolders: delta.touchedCustomFolder || delta.missingAnyThread
+      })
     }
     const n = threadIds.length
     get().showToast(
@@ -2724,13 +2990,17 @@ export const useAppStore = create<AppState>((set, get) => ({
           threads: undoDelta.threads,
           selectedThread: undoDelta.selectedThread,
           counts: undoDelta.counts,
-          accounts: undoDelta.accounts
+          accounts: undoDelta.accounts,
+          folders: undoDelta.folders
         })
         const undoRes = await window.glassmail.setRead(threadIds, !isRead)
         if (undoRes && undoRes.ok === false) {
           await get().refreshAll()
         } else {
-          scheduleCountsReconcile()
+          scheduleCountsReconcile(450, {
+            includeAccounts: undoDelta.missingAnyThread,
+            includeFolders: undoDelta.touchedCustomFolder || undoDelta.missingAnyThread
+          })
         }
       },
       3000
@@ -2790,7 +3060,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         activeFolderName!.toLowerCase() === folderName!.toLowerCase()) ||
       (role !== 'custom' && !activeFolderName && activeMailbox === role)
     const shouldOptimisticallyHide = !staysInCurrentView
-    const countDelta = applyOptimisticMoveCountsDelta(state, threadIds, role)
+    const countDelta = applyOptimisticMoveCountsDelta(state, threadIds, role, folderName)
 
     if (shouldOptimisticallyHide) {
       for (const id of threadIds) pendingRemovedThreadIds.add(id)
@@ -2799,6 +3069,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         visibleThreadIds: s.visibleThreadIds.filter((id) => !removedSet.has(id)),
         counts: countDelta.counts,
         accounts: countDelta.accounts,
+        folders: countDelta.folders,
         checkedThreadIds: [],
         lastCheckedThreadId: null
       }))
@@ -2806,6 +3077,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       set({
         counts: countDelta.counts,
         accounts: countDelta.accounts,
+        folders: countDelta.folders,
         checkedThreadIds: [],
         lastCheckedThreadId: null
       })
@@ -2831,7 +3103,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       `Moved ${threadIds.length === 1 ? 'conversation' : `${threadIds.length} conversations`} to ${destLabel}`,
       async () => {
         await restoreThreadFolders(sourceFolders)
-        await get().refreshActiveScope()
+        await Promise.all([get().refreshActiveScope(), refreshAccountsAndFolders()])
       }
     )
 
@@ -2843,7 +3115,10 @@ export const useAppStore = create<AppState>((set, get) => ({
       if (moveRes && moveRes.ok === false) {
         await get().refreshAll()
       } else {
-        scheduleCountsReconcile()
+        scheduleCountsReconcile(450, {
+          includeAccounts: countDelta.missingAnyThread,
+          includeFolders: countDelta.touchedCustomFolder || countDelta.missingAnyThread
+        })
       }
     } finally {
       if (shouldOptimisticallyHide) {

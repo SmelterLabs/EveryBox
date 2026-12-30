@@ -7,7 +7,11 @@ vi.mock('../src/renderer/src/components/EmailHtmlBody', () => ({
   EmailHtmlBody: () => null
 }))
 
-import { DataUpdateBroadcaster, shouldBroadcastSyncFolder } from '../src/main/data-update-broadcaster'
+import {
+  DataUpdateBroadcaster,
+  resolveMutationBroadcastOptions,
+  shouldBroadcastSyncFolder
+} from '../src/main/data-update-broadcaster'
 import { ThreadContentRevisionTracker, buildThreadStateFingerprint } from '../src/main/thread-state'
 import { App } from '../src/renderer/src/App'
 import { TodayBrief } from '../src/renderer/src/components/TodayBrief'
@@ -737,5 +741,235 @@ describe('mail:thread-state fingerprint and PopoutThreadWindow topic/fingerprint
     expect(api.getThread).not.toHaveBeenCalled()
     expect(useAppStore.getState().selectedThread).toBeNull()
     expect(container.textContent).toContain('This conversation is no longer available.')
+  })
+
+  it('excludes only the main window from mutation broadcasts so pop-out windows still receive their own reload echoes', () => {
+    const mainWin = { id: 'main-wc' }
+    const popoutWin = { id: 'popout-wc' }
+
+    expect(resolveMutationBroadcastOptions(mainWin, mainWin)).toEqual({ excludeSender: mainWin })
+    expect(resolveMutationBroadcastOptions(popoutWin, mainWin)).toBeUndefined()
+    expect(resolveMutationBroadcastOptions(popoutWin, null)).toBeUndefined()
+  })
+
+  it('keeps conversation visible after Archive + Undo in PopoutThreadWindow and updates folderRole after Delete while replying so a second Delete asks for permanent deletion', async () => {
+    let emitDataUpdated!: (payload?: DataUpdatePayload) => void
+    let currentThread: ThreadDetail = makeThreadDetail('t-pop-act', {
+      folderRole: 'inbox',
+      folderName: 'Inbox',
+      isRead: true
+    })
+
+    const api = installMockGlassmail({
+      onDataUpdated: vi.fn((cb: (payload?: DataUpdatePayload) => void) => {
+        emitDataUpdated = cb
+        return () => undefined
+      }),
+      getThreadState: vi.fn(async () => buildThreadStateFingerprint(currentThread, 0)),
+      getThread: vi.fn(async () => ({ ...currentThread })),
+      moveThreads: vi.fn(async (_ids: string[], role: Folder['role'], folderName?: string) => {
+        currentThread = { ...currentThread, folderRole: role, folderName: folderName || role }
+        // Pop-out sender is NOT excluded by main process -> broadcast arrives back at pop-out
+        emitDataUpdated({ topics: ['threads', 'counts'] })
+        return { ok: true }
+      }),
+      deleteThreadsPermanently: vi.fn(async () => ({ ok: true })),
+      closeThreadWindowAfterDelete: vi.fn(async () => ({ ok: true }))
+    })
+
+    await act(async () => {
+      root.render(React.createElement(PopoutThreadWindow, { threadId: 't-pop-act' }))
+    })
+    expect(useAppStore.getState().selectedThread?.folderRole).toBe('inbox')
+
+    // 1. Archive via toolbar button in PopoutThreadWindow -> stays on conversation (not "no longer available")
+    const archiveBtn = container.querySelector<HTMLButtonElement>('button[aria-label="Archive"]')
+    expect(archiveBtn).not.toBeNull()
+    await act(async () => {
+      archiveBtn!.click()
+    })
+    expect(api.moveThreads).toHaveBeenCalledWith(['t-pop-act'], 'archive', 'Archive')
+    expect(container.textContent).not.toContain('This conversation is no longer available.')
+    expect(useAppStore.getState().selectedThread?.id).toBe('t-pop-act')
+    expect(useAppStore.getState().selectedThread?.folderRole).toBe('archive')
+
+    // Undo restores folderRole back to 'inbox' and keeps the conversation loaded
+    await act(async () => {
+      await useAppStore.getState().performUndo()
+    })
+    expect(api.moveThreads).toHaveBeenLastCalledWith(['t-pop-act'], 'inbox', 'Inbox', true)
+    expect(useAppStore.getState().selectedThread?.folderRole).toBe('inbox')
+
+    // 2. Delete while composer keeps pop-out window open -> folderRole updates to 'trash' immediately
+    await act(async () => {
+      useAppStore.getState().openComposer({ mode: 'reply', replyToThreadId: 't-pop-act', body: 'Draft' })
+    })
+    api.moveThreads.mockClear()
+    await act(async () => {
+      await useAppStore.getState().deletePopoutThread()
+    })
+    expect(api.moveThreads).toHaveBeenCalledWith(['t-pop-act'], 'trash', 'Trash')
+    expect(api.closeThreadWindowAfterDelete).not.toHaveBeenCalled()
+    expect(useAppStore.getState().selectedThread?.folderRole).toBe('trash')
+
+    // A second Delete must go through deleteThreadsPermanently (confirm dialog), NOT send another move-to-Trash
+    api.moveThreads.mockClear()
+    await act(async () => {
+      await useAppStore.getState().deletePopoutThread()
+    })
+    expect(api.deleteThreadsPermanently).toHaveBeenCalledWith(['t-pop-act'])
+    expect(api.moveThreads).not.toHaveBeenCalled()
+  })
+})
+
+describe('Sidebar account/folder badge accuracy and Include-Trash search row updates', () => {
+  const initialState = useAppStore.getState()
+
+  beforeEach(() => {
+    vi.useFakeTimers()
+    useAppStore.setState(initialState, true)
+  })
+
+  afterEach(() => {
+    useAppStore.setState(initialState, true)
+    vi.useRealTimers()
+    vi.restoreAllMocks()
+  })
+
+  it('restores account and folder badges on Undo after archiving/trashing an unread Inbox thread', async () => {
+    const restoredAccount = makeAccount('acc-1', { unreadCount: 2, totalCount: 10 })
+    const restoredInboxFolder: Folder = {
+      id: 'f-inbox',
+      accountId: 'acc-1',
+      name: 'Inbox',
+      path: 'Inbox',
+      role: 'inbox',
+      unreadCount: 2,
+      totalCount: 10
+    }
+    const api = installMockGlassmail({
+      listAccounts: vi.fn(async () => [restoredAccount]),
+      listFolders: vi.fn(async () => [restoredInboxFolder])
+    })
+
+    const unreadInbox = makeThreadSummary('t-unread', {
+      accountId: 'acc-1',
+      isRead: false,
+      folderRole: 'inbox',
+      folderName: 'Inbox'
+    })
+    useAppStore.setState({
+      settings: makeSettings(),
+      accounts: [makeAccount('acc-1', { unreadCount: 2, totalCount: 10 })],
+      folders: [{ ...restoredInboxFolder }],
+      threads: [unreadInbox],
+      visibleThreadIds: ['t-unread'],
+      counts: { inbox: 2, inboxTotal: 10, archive: 0, archiveUnread: 0 }
+    })
+
+    await useAppStore.getState().archiveThreads(['t-unread'])
+    expect(useAppStore.getState().accounts[0].unreadCount).toBe(1)
+    expect(useAppStore.getState().accounts[0].totalCount).toBe(9)
+    expect(useAppStore.getState().folders[0].unreadCount).toBe(1)
+
+    // Undo restores both accounts and folders via refreshAccountsAndFolders
+    await useAppStore.getState().performUndo()
+    expect(api.listAccounts).toHaveBeenCalledTimes(1)
+    expect(api.listFolders).toHaveBeenCalledTimes(1)
+    expect(useAppStore.getState().accounts[0].unreadCount).toBe(2)
+    expect(useAppStore.getState().accounts[0].totalCount).toBe(10)
+    expect(useAppStore.getState().folders[0].unreadCount).toBe(2)
+  })
+
+  it('optimistically updates custom-folder unread/total badges on read toggle and move, then reconciles folders', async () => {
+    const customFolder: Folder = {
+      id: 'f-projects',
+      accountId: 'acc-1',
+      name: 'Projects',
+      path: 'Projects',
+      role: 'custom',
+      unreadCount: 3,
+      totalCount: 5
+    }
+    const targetFolder: Folder = {
+      id: 'f-clients',
+      accountId: 'acc-1',
+      name: 'Clients',
+      path: 'Clients',
+      role: 'custom',
+      unreadCount: 1,
+      totalCount: 2
+    }
+    const api = installMockGlassmail({
+      listFolders: vi.fn(async () => [
+        { ...customFolder, unreadCount: 2, totalCount: 4 },
+        { ...targetFolder, unreadCount: 1, totalCount: 3 }
+      ])
+    })
+
+    const customThread = makeThreadSummary('t-custom', {
+      accountId: 'acc-1',
+      isRead: false,
+      folderRole: 'custom',
+      folderName: 'Projects'
+    })
+    useAppStore.setState({
+      settings: makeSettings(),
+      accounts: [makeAccount('acc-1')],
+      folders: [customFolder, targetFolder],
+      threads: [customThread],
+      visibleThreadIds: ['t-custom'],
+      activeFolderName: 'Projects',
+      counts: { inbox: 0, inboxTotal: 0 }
+    })
+
+    // Mark read inside custom folder -> optimistic folder badge decrements immediately
+    await useAppStore.getState().toggleReadThread('t-custom', false)
+    expect(useAppStore.getState().folders.find((f) => f.id === 'f-projects')?.unreadCount).toBe(2)
+
+    // Move to another custom folder -> source totalCount decrements and destination totalCount increments immediately
+    await useAppStore.getState().moveThreadsToFolder(['t-custom'], 'custom', 'Clients', 'f-clients')
+    expect(useAppStore.getState().folders.find((f) => f.id === 'f-projects')?.totalCount).toBe(4)
+    expect(useAppStore.getState().folders.find((f) => f.id === 'f-clients')?.totalCount).toBe(3)
+
+    // Debounced reconcile refreshes folders from SQLite
+    await vi.advanceTimersByTimeAsync(500)
+    expect(api.listFolders).toHaveBeenCalledTimes(1)
+  })
+
+  it('updates folderRole/folderName on kept rows and selectedThread when trashing during search with Include Trash enabled', async () => {
+    const searchRow = makeThreadSummary('t-search', {
+      accountId: 'acc-1',
+      folderRole: 'inbox',
+      folderName: 'Inbox',
+      isRead: true
+    })
+    installMockGlassmail({
+      searchMail: vi.fn(async () => ({ parsed: null, threads: [searchRow] }))
+    })
+    useAppStore.setState({
+      settings: makeSettings(),
+      accounts: [makeAccount('acc-1', { unreadCount: 0, totalCount: 5 })],
+      threads: [searchRow],
+      visibleThreadIds: ['t-search'],
+      selectedThreadId: 't-search',
+      selectedThread: makeThreadDetail('t-search', { folderRole: 'inbox', folderName: 'Inbox' }),
+      searchQuery: 'invoice',
+      searchIncludeTrash: true,
+      counts: { inbox: 0, inboxTotal: 5, trash: 0, trashUnread: 0 }
+    })
+
+    await useAppStore.getState().trashThreads(['t-search'])
+    // Row stays visible in Include-Trash search, with updated Trash folder state
+    expect(useAppStore.getState().threads).toHaveLength(1)
+    expect(useAppStore.getState().threads[0].folderRole).toBe('trash')
+    expect(useAppStore.getState().threads[0].folderName).toBe('Trash')
+    expect(useAppStore.getState().selectedThread?.folderRole).toBe('trash')
+    expect(useAppStore.getState().selectedThread?.folderName).toBe('Trash')
+
+    // Undo restores selectedThread folderRole back to 'inbox'
+    await useAppStore.getState().performUndo()
+    expect(useAppStore.getState().selectedThread?.folderRole).toBe('inbox')
+    expect(useAppStore.getState().selectedThread?.folderName).toBe('Inbox')
   })
 })

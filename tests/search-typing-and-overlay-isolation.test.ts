@@ -465,6 +465,74 @@ describe('SearchBarInput debounce, immediate Enter, Esc/clear, and external sync
     })
     expect(input.value).toBe('')
   })
+
+  it('cancels a pending debounced search and resets uncommitted draft when switching mailbox, folder, or account within 180ms', async () => {
+    const runSearch = vi.fn().mockResolvedValue(undefined)
+    useAppStore.setState({
+      searchQuery: '',
+      activeMailbox: 'inbox',
+      activeFolderName: null,
+      activeAccountIds: [],
+      switchingMailbox: false,
+      runSearch
+    })
+
+    await act(async () => {
+      root.render(React.createElement(SearchBarInput, { placeholder: 'Search emails' }))
+    })
+
+    const input = container.querySelector('input[aria-label="Search emails"]') as HTMLInputElement
+
+    // Type query (store searchQuery is still ''), then switch mailbox before 180 ms elapses
+    await act(async () => {
+      setNativeInputValue(input, 'budget')
+    })
+    expect(input.value).toBe('budget')
+
+    await act(async () => {
+      useAppStore.setState({ activeMailbox: 'sent', switchingMailbox: true })
+    })
+    expect(input.value).toBe('')
+
+    // Even after debounce window passes, runSearch must NOT fire on top of Sent
+    await act(async () => {
+      vi.advanceTimersByTime(300)
+    })
+    expect(runSearch).not.toHaveBeenCalled()
+
+    // Typing while mailbox finish transition (switchingMailbox: true -> false) completes must NOT clobber the new draft
+    await act(async () => {
+      setNativeInputValue(input, 'report')
+    })
+    await act(async () => {
+      useAppStore.setState({ switchingMailbox: false })
+    })
+    expect(input.value).toBe('report')
+
+    // Switching to a custom folder cancels the pending draft as well
+    await act(async () => {
+      useAppStore.setState({ activeFolderName: 'Projects', switchingMailbox: true })
+    })
+    expect(input.value).toBe('')
+    await act(async () => {
+      vi.advanceTimersByTime(300)
+    })
+    expect(runSearch).not.toHaveBeenCalled()
+
+    // Switching account filter also cancels pending uncommitted draft
+    await act(async () => {
+      useAppStore.setState({ switchingMailbox: false })
+      setNativeInputValue(input, 'tax')
+    })
+    await act(async () => {
+      useAppStore.setState({ activeAccountIds: ['acc-1'], switchingMailbox: true })
+    })
+    expect(input.value).toBe('')
+    await act(async () => {
+      vi.advanceTimersByTime(300)
+    })
+    expect(runSearch).not.toHaveBeenCalled()
+  })
 })
 
 describe('Narrow Zustand selectors, React.memo panes, and search typing render isolation', () => {

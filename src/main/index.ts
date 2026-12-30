@@ -93,7 +93,11 @@ import {
   getWindowBackgroundColor
 } from './windowChrome'
 import { CompanionBridge } from './companion/bridge'
-import { DataUpdateBroadcaster, shouldBroadcastSyncFolder } from './data-update-broadcaster'
+import {
+  DataUpdateBroadcaster,
+  resolveMutationBroadcastOptions,
+  shouldBroadcastSyncFolder
+} from './data-update-broadcaster'
 import { ThreadContentRevisionTracker, buildThreadStateFingerprint } from './thread-state'
 import {
   ATTACHMENT_CACHE_PRUNE_INTERVAL_MS,
@@ -587,6 +591,13 @@ function broadcastDataUpdated(
 ): void {
   companionBridge?.invalidateForTopics(topics)
   dataUpdateBroadcaster.schedule(topics, opts)
+}
+
+function getMainWindowMutationExcludeOpts(sender: unknown): { excludeSender?: unknown } | undefined {
+  return resolveMutationBroadcastOptions(
+    sender,
+    mainWindow && !mainWindow.isDestroyed() ? mainWindow.webContents : null
+  )
 }
 
 function recordHabitForThread(
@@ -1273,7 +1284,7 @@ function registerIpc(): void {
 
   ipcMain.handle('mail:set-read', async (event, threadIds: string[], isRead: boolean) => {
     db.setThreadRead(threadIds, isRead)
-    broadcastDataUpdated(['threads', 'counts'], { excludeSender: event.sender })
+    broadcastDataUpdated(['threads', 'counts'], getMainWindowMutationExcludeOpts(event.sender))
     void syncManager.syncThreadMutationToRemote(threadIds, isRead ? 'read' : 'unread')
     return { ok: true, threadIds, isRead }
   })
@@ -1287,7 +1298,7 @@ function registerIpc(): void {
         }
       }
     })
-    broadcastDataUpdated(['threads', 'counts'], { excludeSender: event.sender })
+    broadcastDataUpdated(['threads', 'counts'], getMainWindowMutationExcludeOpts(event.sender))
     void syncManager.syncThreadMutationToRemote(threadIds, isStarred ? 'star' : 'unstar')
     return { ok: true, threadIds, isStarred }
   })
@@ -1325,7 +1336,7 @@ function registerIpc(): void {
           }
         }
       })
-      broadcastDataUpdated(['threads', 'counts'], { excludeSender: event.sender })
+      broadcastDataUpdated(['threads', 'counts'], getMainWindowMutationExcludeOpts(event.sender))
       void syncManager.syncThreadMutationToRemote(threadIds, 'move', folderRole, snapshots, folderName)
       return {
         ok: true,
