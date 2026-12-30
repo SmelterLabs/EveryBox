@@ -105,6 +105,9 @@ export function setImapFolderSyncState(
   db.setRawKv(imapSyncStateKey(accountId), JSON.stringify(map))
 }
 
+// Accounts whose mail stored twice under an old and a new id was cleaned up since the app started
+const accountsCheckedForOldCopies = new Set<string>()
+
 export function makeImapFolderKey(role: Folder['role'], folderPath: string): string {
   return role === 'custom'
     ? `custom-${Buffer.from(folderPath.toLowerCase()).toString('base64url').slice(0, 24)}`
@@ -725,6 +728,11 @@ export async function syncImapAccountWithClient(
     }
   }
 
+  if (!accountsCheckedForOldCopies.has(account.id)) {
+    db.removeOldImapCopies(account.id)
+    accountsCheckedForOldCopies.add(account.id)
+  }
+
   // Cache existing local message IDs so polling only fetches raw MIME for new messages
   const cachedMessageIds = trackOperation('sync:imap-stored-ids', () => db.getCachedMessageIds(account.id))
 
@@ -805,6 +813,8 @@ export async function syncImapAccountWithClient(
                 f.has('\\Flagged')
               )
             } else {
+              // Stored again under its new id: the old copy goes at the next sync
+              if (cachedMessageIds.has(legacyId)) accountsCheckedForOldCopies.delete(account.id)
               ;((meta.size || 0) > MAX_SYNC_SOURCE_BYTES ? largeUids : missingUids).push(meta.uid)
             }
           }

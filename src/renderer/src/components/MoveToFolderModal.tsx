@@ -16,6 +16,8 @@ import { useAppStore } from '../store/useAppStore'
 import { getLeafFolderName, renderFolderIcon } from '../utils/folderTree'
 import type { Folder, ThreadAIBundle, ThreadSummary } from '../../../shared/types'
 
+const FOLDER_NAME_COLLATOR = new Intl.Collator(undefined, { sensitivity: 'base' })
+
 interface MoveTargetItem {
   key: string
   section: 'suggested' | 'pinned_recent' | 'all' | 'results' | 'create'
@@ -151,7 +153,7 @@ export const MoveToFolderModal: React.FC = () => {
     () =>
       accountFolders
         .filter((f) => f.role === 'custom' && !f.isHidden)
-        .sort((a, b) => (a.path || a.name).localeCompare(b.path || b.name, undefined, { sensitivity: 'base' })),
+        .sort((a, b) => FOLDER_NAME_COLLATOR.compare(a.path || a.name, b.path || b.name)),
     [accountFolders]
   )
 
@@ -288,7 +290,7 @@ export const MoveToFolderModal: React.FC = () => {
           const oa = a.sortOrder ?? Number.MAX_SAFE_INTEGER
           const ob = b.sortOrder ?? Number.MAX_SAFE_INTEGER
           if (oa !== ob) return oa - ob
-          return (a.path || a.name).localeCompare(b.path || b.name, undefined, { sensitivity: 'base' })
+          return FOLDER_NAME_COLLATOR.compare(a.path || a.name, b.path || b.name)
         })
 
       for (const f of pinnedFolders) {
@@ -370,7 +372,7 @@ export const MoveToFolderModal: React.FC = () => {
 
     scored.sort((a, b) => {
       if (b.score !== a.score) return b.score - a.score
-      return a.item.folderName.localeCompare(b.item.folderName, undefined, { sensitivity: 'base' })
+      return FOLDER_NAME_COLLATOR.compare(a.item.folderName, b.item.folderName)
     })
 
     const out = scored.map((x) => x.item)

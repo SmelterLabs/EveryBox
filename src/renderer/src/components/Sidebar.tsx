@@ -1,5 +1,6 @@
 import { regionLocale } from '../../../shared/region'
 import React, { useEffect, useMemo, useRef, useState } from 'react'
+import { useShallow } from 'zustand/react/shallow'
 import {
   AlertCircle,
   Archive,
@@ -74,6 +75,17 @@ import type {
 
 const THREAD_DND_MIME = 'application/x-everybox-threads'
 const SPRING_LOAD_DELAY_MS = 550
+const FOLDER_NAME_COLLATOR = new Intl.Collator(undefined, { sensitivity: 'base' })
+const EMPTY_FOLDER_TREE: FolderTreeNode[] = []
+const EMPTY_FOLDERS: Folder[] = []
+const EMPTY_SYSTEM_FOLDERS: {
+  key: string
+  label: string
+  mailbox: MailboxId
+  icon: React.ReactNode
+  folder: Folder | undefined
+  unreadCount: number
+}[] = []
 
 const COLOR_SWATCHES = [
   '#3B82F6',
@@ -103,128 +115,12 @@ export function classifyAccountSyncError(
   return AUTH_ERROR_PATTERN.test(msg) ? 'auth' : 'transient'
 }
 
-export const Sidebar: React.FC<{ width?: number }> = ({ width = 244 }) => {
-  const {
-    settings,
-    accounts,
-    folders,
-    counts,
-    reminders,
-    autopilotRules,
-    habitSuggestions,
-    activeAccountIds,
-    activeView,
-    assistantOpen,
-    activeMailbox,
-    activeFolderName,
-    expandedAccountIds,
-    expandedFolderIds,
-    showHiddenFoldersByAccount,
-    isSyncing,
-    setActiveView,
-    toggleAssistant,
-    setActiveMailbox,
-    selectThread,
-    selectAllAccounts,
-    soloAccount,
-    selectAccountMailbox,
-    toggleAccountFilter,
-    toggleAccountExpanded,
-    setAccountExpanded,
-    toggleFolderExpanded,
-    setFolderExpanded,
-    toggleShowHiddenFolders,
-    moveThreadsToFolder,
-    moveThreadsToAccount,
-    moveFolder,
-    reorderFolders,
-    updateFolderPrefs,
-    syncSingleFolder,
-    openAutopilotWithPrompt,
-    openComposer,
-    openSettings,
-    setShortcutHelpOpen,
-    triggerSync,
-    markFolderRead,
-    createReminder,
-    completeReminder,
-    deleteReminder,
-    refreshAll,
-    showToast
-  } = useAppStore()
-
-  const [showMore, setShowMore] = useState(false)
-  useEffect(() => {
-    if (['snoozed', 'waiting', 'subscriptions', 'scheduled'].includes(activeMailbox)) {
-      setShowMore(true)
-    }
-  }, [activeMailbox])
-  const { ref: zoomRef, zoom, zoomBadge } = usePaneZoom<HTMLElement>('sidebar')
-  const [addingReminder, setAddingReminder] = useState(false)
-  const [newReminderTitle, setNewReminderTitle] = useState('')
-  const [newReminderPreset, setNewReminderPreset] = useState<'10m' | '30m' | '1h' | 'tomorrow' | 'nextweek'>('1h')
-  const [blinkingReminderIds, setBlinkingReminderIds] = useState<Record<string, boolean>>({})
-  const [createFolderModal, setCreateFolderModal] = useState<{
-    account: Account
-    parentFolder?: Folder | null
-  } | null>(null)
-  const [renameFolderModal, setRenameFolderModal] = useState<{
-    account: Account
-    folder: Folder
-  } | null>(null)
-  const [deleteFolderModal, setDeleteFolderModal] = useState<{
-    account: Account
-    folder: Folder
-  } | null>(null)
+export const SidebarSyncFooterButton: React.FC<{
+  accounts: Account[]
+  isSyncing: boolean
+  onTriggerSync: () => void | Promise<void>
+}> = React.memo(function SidebarSyncFooterButton({ accounts, isSyncing, onTriggerSync }) {
   const [syncClockMs, setSyncClockMs] = useState(() => Date.now())
-  const [busySyncAccountIds, setBusySyncAccountIds] = useState<Record<string, 'retry' | 'reconnect'>>({})
-
-  const handleRetryAccountSync = async (acc: Account) => {
-    setBusySyncAccountIds((prev) => ({ ...prev, [acc.id]: 'retry' }))
-    try {
-      await triggerSync()
-    } finally {
-      setBusySyncAccountIds((prev) => {
-        const next = { ...prev }
-        delete next[acc.id]
-        return next
-      })
-    }
-  }
-
-  const handleReconnectAccount = async (acc: Account) => {
-    if (acc.provider !== 'gmail' && acc.provider !== 'microsoft') {
-      const section = acc.provider === 'imap' ? 'imap' : acc.provider === 'outlook-local' ? 'outlook' : undefined
-      openSettings('accounts', section)
-      showToast(`Update credentials for ${acc.name} in Settings`)
-      return
-    }
-    setBusySyncAccountIds((prev) => ({ ...prev, [acc.id]: 'reconnect' }))
-    try {
-      const isMicrosoft = acc.provider === 'microsoft'
-      const res = isMicrosoft ? await window.glassmail.connectMicrosoft(acc.email) : await window.glassmail.connectGmail()
-      if (res.ok && isMicrosoft && res.accountId !== acc.id) {
-        await refreshAll()
-        showToast(`That signed in ${res.email}. ${acc.name} still needs its own sign-in.`)
-      } else if (res.ok) {
-        await refreshAll()
-        showToast(`Reconnected ${acc.name}`)
-      } else {
-        showToast(res.error || `Could not reconnect ${acc.name}`)
-        if (res.error && /oauth|client|settings/i.test(res.error)) {
-          openSettings('accounts', isMicrosoft ? 'microsoft' : 'gmail')
-        }
-      }
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : `Could not reconnect ${acc.name}`)
-    } finally {
-      setBusySyncAccountIds((prev) => {
-        const next = { ...prev }
-        delete next[acc.id]
-        return next
-      })
-    }
-  }
 
   useEffect(() => {
     const id = window.setInterval(() => setSyncClockMs(Date.now()), 30_000)
@@ -306,6 +202,205 @@ export const Sidebar: React.FC<{ width?: number }> = ({ width = 244 }) => {
       })`
     }
   }, [accounts, isSyncing, syncClockMs])
+
+  return (
+    <button
+      type="button"
+      onClick={() => void onTriggerSync()}
+      className="flex min-w-0 items-center gap-1.5 rounded-lg border px-2 py-1 text-[11.5px] font-medium transition hover:bg-[var(--bg-hover)] cursor-pointer"
+      style={{
+        color: 'var(--text-primary)',
+        borderColor: 'var(--border-subtle)',
+        background: 'var(--bg-elevated)'
+      }}
+      title={syncFooter.tooltip}
+      aria-label="Send and Receive mail"
+    >
+      <span className="h-2 w-2 shrink-0 rounded-full" style={{ background: syncFooter.dotColor }} />
+      <RefreshCw size={12} className={`shrink-0 ${syncFooter.syncing ? 'animate-spin' : ''}`} />
+      <span className="truncate">{syncFooter.label}</span>
+      {syncFooter.ageText && (
+        <span
+          className="shrink-0 text-[10.5px] tabular-nums"
+          style={{ color: syncFooter.dotColor === 'var(--danger)' ? 'var(--danger)' : 'var(--text-muted)' }}
+        >
+          · {syncFooter.ageText}
+        </span>
+      )}
+    </button>
+  )
+})
+
+export const Sidebar: React.FC<{ width?: number }> = React.memo(function Sidebar({ width = 244 }) {
+  const {
+    accountRowStyle,
+    accounts,
+    folders,
+    counts,
+    reminders,
+    activeAutopilotCount,
+    habitSuggestionsCount,
+    activeAccountIds,
+    activeView,
+    assistantOpen,
+    activeMailbox,
+    activeFolderName,
+    expandedAccountIds,
+    expandedFolderIds,
+    showHiddenFoldersByAccount,
+    isSyncing,
+    setActiveView,
+    toggleAssistant,
+    setActiveMailbox,
+    selectThread,
+    selectAllAccounts,
+    soloAccount,
+    selectAccountMailbox,
+    toggleAccountFilter,
+    toggleAccountExpanded,
+    setAccountExpanded,
+    toggleFolderExpanded,
+    setFolderExpanded,
+    toggleShowHiddenFolders,
+    moveThreadsToFolder,
+    moveThreadsToAccount,
+    moveFolder,
+    reorderFolders,
+    updateFolderPrefs,
+    syncSingleFolder,
+    openAutopilotWithPrompt,
+    openComposer,
+    openSettings,
+    setShortcutHelpOpen,
+    triggerSync,
+    markFolderRead,
+    createReminder,
+    completeReminder,
+    deleteReminder,
+    refreshAll,
+    showToast
+  } = useAppStore(
+    useShallow((s) => ({
+      accountRowStyle: s.settings?.accountRowStyle || 'gradient',
+      accounts: s.accounts,
+      folders: s.folders,
+      counts: s.counts,
+      reminders: s.reminders,
+      activeAutopilotCount: s.autopilotRules.filter((r) => r.enabled).length,
+      habitSuggestionsCount: s.habitSuggestions.length,
+      activeAccountIds: s.activeAccountIds,
+      activeView: s.activeView,
+      assistantOpen: s.assistantOpen,
+      activeMailbox: s.activeMailbox,
+      activeFolderName: s.activeFolderName,
+      expandedAccountIds: s.expandedAccountIds,
+      expandedFolderIds: s.expandedFolderIds,
+      showHiddenFoldersByAccount: s.showHiddenFoldersByAccount,
+      isSyncing: s.isSyncing,
+      setActiveView: s.setActiveView,
+      toggleAssistant: s.toggleAssistant,
+      setActiveMailbox: s.setActiveMailbox,
+      selectThread: s.selectThread,
+      selectAllAccounts: s.selectAllAccounts,
+      soloAccount: s.soloAccount,
+      selectAccountMailbox: s.selectAccountMailbox,
+      toggleAccountFilter: s.toggleAccountFilter,
+      toggleAccountExpanded: s.toggleAccountExpanded,
+      setAccountExpanded: s.setAccountExpanded,
+      toggleFolderExpanded: s.toggleFolderExpanded,
+      setFolderExpanded: s.setFolderExpanded,
+      toggleShowHiddenFolders: s.toggleShowHiddenFolders,
+      moveThreadsToFolder: s.moveThreadsToFolder,
+      moveThreadsToAccount: s.moveThreadsToAccount,
+      moveFolder: s.moveFolder,
+      reorderFolders: s.reorderFolders,
+      updateFolderPrefs: s.updateFolderPrefs,
+      syncSingleFolder: s.syncSingleFolder,
+      openAutopilotWithPrompt: s.openAutopilotWithPrompt,
+      openComposer: s.openComposer,
+      openSettings: s.openSettings,
+      setShortcutHelpOpen: s.setShortcutHelpOpen,
+      triggerSync: s.triggerSync,
+      markFolderRead: s.markFolderRead,
+      createReminder: s.createReminder,
+      completeReminder: s.completeReminder,
+      deleteReminder: s.deleteReminder,
+      refreshAll: s.refreshAll,
+      showToast: s.showToast
+    }))
+  )
+
+  const [showMore, setShowMore] = useState(false)
+  useEffect(() => {
+    if (['snoozed', 'waiting', 'subscriptions', 'scheduled'].includes(activeMailbox)) {
+      setShowMore(true)
+    }
+  }, [activeMailbox])
+  const { ref: zoomRef, zoom, zoomBadge } = usePaneZoom<HTMLElement>('sidebar')
+  const [addingReminder, setAddingReminder] = useState(false)
+  const [newReminderTitle, setNewReminderTitle] = useState('')
+  const [newReminderPreset, setNewReminderPreset] = useState<'10m' | '30m' | '1h' | 'tomorrow' | 'nextweek'>('1h')
+  const [blinkingReminderIds, setBlinkingReminderIds] = useState<Record<string, boolean>>({})
+  const [createFolderModal, setCreateFolderModal] = useState<{
+    account: Account
+    parentFolder?: Folder | null
+  } | null>(null)
+  const [renameFolderModal, setRenameFolderModal] = useState<{
+    account: Account
+    folder: Folder
+  } | null>(null)
+  const [deleteFolderModal, setDeleteFolderModal] = useState<{
+    account: Account
+    folder: Folder
+  } | null>(null)
+  const [busySyncAccountIds, setBusySyncAccountIds] = useState<Record<string, 'retry' | 'reconnect'>>({})
+
+  const handleRetryAccountSync = async (acc: Account) => {
+    setBusySyncAccountIds((prev) => ({ ...prev, [acc.id]: 'retry' }))
+    try {
+      await triggerSync()
+    } finally {
+      setBusySyncAccountIds((prev) => {
+        const next = { ...prev }
+        delete next[acc.id]
+        return next
+      })
+    }
+  }
+
+  const handleReconnectAccount = async (acc: Account) => {
+    if (acc.provider !== 'gmail' && acc.provider !== 'microsoft') {
+      const section = acc.provider === 'imap' ? 'imap' : acc.provider === 'outlook-local' ? 'outlook' : undefined
+      openSettings('accounts', section)
+      showToast(`Update credentials for ${acc.name} in Settings`)
+      return
+    }
+    setBusySyncAccountIds((prev) => ({ ...prev, [acc.id]: 'reconnect' }))
+    try {
+      const isMicrosoft = acc.provider === 'microsoft'
+      const res = isMicrosoft ? await window.glassmail.connectMicrosoft(acc.email) : await window.glassmail.connectGmail()
+      if (res.ok && isMicrosoft && res.accountId !== acc.id) {
+        await refreshAll()
+        showToast(`That signed in ${res.email}. ${acc.name} still needs its own sign-in.`)
+      } else if (res.ok) {
+        await refreshAll()
+        showToast(`Reconnected ${acc.name}`)
+      } else {
+        showToast(res.error || `Could not reconnect ${acc.name}`)
+        if (res.error && /oauth|client|settings/i.test(res.error)) {
+          openSettings('accounts', isMicrosoft ? 'microsoft' : 'gmail')
+        }
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : `Could not reconnect ${acc.name}`)
+    } finally {
+      setBusySyncAccountIds((prev) => {
+        const next = { ...prev }
+        delete next[acc.id]
+        return next
+      })
+    }
+  }
 
   useEffect(() => {
     const unsub = window.glassmail.onReminderDue((reminderId) => {
@@ -833,10 +928,88 @@ export const Sidebar: React.FC<{ width?: number }> = ({ width = 244 }) => {
           const orderA = a.sortOrder ?? Number.MAX_SAFE_INTEGER
           const orderB = b.sortOrder ?? Number.MAX_SAFE_INTEGER
           if (orderA !== orderB) return orderA - orderB
-          return getLeafFolderName(a).localeCompare(getLeafFolderName(b), undefined, { sensitivity: 'base' })
+          return FOLDER_NAME_COLLATOR.compare(getLeafFolderName(a), getLeafFolderName(b))
         }),
     [folders, accountById]
   )
+
+  const folderTreesByAccount = useMemo(() => {
+    const grouped = new Map<
+      string,
+      {
+        byRole: Partial<Record<Folder['role'], Folder>>
+        visibleCustom: Folder[]
+        hiddenCustom: Folder[]
+      }
+    >()
+    for (const f of folders) {
+      let bucket = grouped.get(f.accountId)
+      if (!bucket) {
+        bucket = { byRole: {}, visibleCustom: [], hiddenCustom: [] }
+        grouped.set(f.accountId, bucket)
+      }
+      if (f.role === 'custom') {
+        if (f.isHidden) bucket.hiddenCustom.push(f)
+        else bucket.visibleCustom.push(f)
+      } else if (!bucket.byRole[f.role]) {
+        bucket.byRole[f.role] = f
+      }
+    }
+    const out = new Map<
+      string,
+      {
+        byRole: Partial<Record<Folder['role'], Folder>>
+        visibleCustomTree: FolderTreeNode[]
+        hiddenCustomFolders: Folder[]
+        hiddenCustomTree: FolderTreeNode[]
+      }
+    >()
+    for (const [accountId, bucket] of grouped) {
+      out.set(accountId, {
+        byRole: bucket.byRole,
+        visibleCustomTree: bucket.visibleCustom.length > 0 ? buildFolderTree(bucket.visibleCustom) : EMPTY_FOLDER_TREE,
+        hiddenCustomFolders: bucket.hiddenCustom,
+        hiddenCustomTree: bucket.hiddenCustom.length > 0 ? buildFolderTree(bucket.hiddenCustom) : EMPTY_FOLDER_TREE
+      })
+    }
+    return out
+  }, [folders])
+
+  const systemFoldersByAccount = useMemo(() => {
+    const out = new Map<string, typeof EMPTY_SYSTEM_FOLDERS>()
+    for (const acc of accounts) {
+      const byRole = folderTreesByAccount.get(acc.id)?.byRole
+      const standardDefs: {
+        role: 'inbox' | 'drafts' | 'sent' | 'archive' | 'junk' | 'trash'
+        defaultLabel: string
+        icon: React.ReactNode
+      }[] = [
+        { role: 'inbox', defaultLabel: 'Inbox', icon: <Inbox size={13} /> },
+        { role: 'drafts', defaultLabel: 'Drafts', icon: <FileText size={13} /> },
+        { role: 'sent', defaultLabel: 'Sent', icon: <Send size={13} /> },
+        { role: 'archive', defaultLabel: 'Archive', icon: <Archive size={13} /> },
+        { role: 'junk', defaultLabel: acc.provider === 'gmail' ? 'Spam' : 'Junk', icon: <ShieldAlert size={13} /> },
+        { role: 'trash', defaultLabel: 'Trash', icon: <Trash2 size={13} /> }
+      ]
+      out.set(
+        acc.id,
+        standardDefs.map((def) => {
+          const matched = byRole?.[def.role]
+          const rawUnread =
+            def.role === 'inbox' ? acc.unreadCount || matched?.unreadCount || 0 : matched?.unreadCount || 0
+          return {
+            key: `${acc.id}:${def.role}`,
+            label: matched?.name || def.defaultLabel,
+            mailbox: def.role as MailboxId,
+            icon: def.icon,
+            folder: matched,
+            unreadCount: matched?.muteBadge ? 0 : rawUnread
+          }
+        })
+      )
+    }
+    return out
+  }, [accounts, folderTreesByAccount])
 
   const renderSystemRoleIcon = (role: Folder['role'], size = 13): React.ReactNode => {
     switch (role) {
@@ -855,38 +1028,6 @@ export const Sidebar: React.FC<{ width?: number }> = ({ width = 244 }) => {
       default:
         return renderFolderIcon(null, false, null, size)
     }
-  }
-
-  const getAccountSystemFolders = (acc: Account) => {
-    const accFolders = folders.filter((f) => f.accountId === acc.id)
-    const findByRole = (role: 'inbox' | 'drafts' | 'sent' | 'archive' | 'junk' | 'trash') =>
-      accFolders.find((f) => f.role === role)
-
-    const standardDefs: {
-      role: 'inbox' | 'drafts' | 'sent' | 'archive' | 'junk' | 'trash'
-      defaultLabel: string
-      icon: React.ReactNode
-    }[] = [
-      { role: 'inbox', defaultLabel: 'Inbox', icon: <Inbox size={13} /> },
-      { role: 'drafts', defaultLabel: 'Drafts', icon: <FileText size={13} /> },
-      { role: 'sent', defaultLabel: 'Sent', icon: <Send size={13} /> },
-      { role: 'archive', defaultLabel: 'Archive', icon: <Archive size={13} /> },
-      { role: 'junk', defaultLabel: acc.provider === 'gmail' ? 'Spam' : 'Junk', icon: <ShieldAlert size={13} /> },
-      { role: 'trash', defaultLabel: 'Trash', icon: <Trash2 size={13} /> }
-    ]
-
-    return standardDefs.map((def) => {
-      const matched = findByRole(def.role)
-      const rawUnread = def.role === 'inbox' ? acc.unreadCount || matched?.unreadCount || 0 : matched?.unreadCount || 0
-      return {
-        key: `${acc.id}:${def.role}`,
-        label: matched?.name || def.defaultLabel,
-        mailbox: def.role as MailboxId,
-        icon: def.icon,
-        folder: matched,
-        unreadCount: matched?.muteBadge ? 0 : rawUnread
-      }
-    })
   }
 
   const renderCustomFolderNode = (
@@ -1159,8 +1300,6 @@ export const Sidebar: React.FC<{ width?: number }> = ({ width = 244 }) => {
     return { text: d.toLocaleDateString(regionLocale(), { month: 'short', day: 'numeric' }), overdue: false }
   }
 
-  const activeAutopilotCount = autopilotRules.filter((r) => r.enabled).length
-
   return (
     <aside
       ref={zoomRef}
@@ -1230,8 +1369,8 @@ export const Sidebar: React.FC<{ width?: number }> = ({ width = 244 }) => {
               color: activeView === 'autopilot' ? 'var(--accent-text)' : 'var(--text-primary)'
             }}
             title={
-              habitSuggestions.length > 0
-                ? `Autopilot · ${habitSuggestions.length} learned suggestion${habitSuggestions.length === 1 ? '' : 's'}`
+              habitSuggestionsCount > 0
+                ? `Autopilot · ${habitSuggestionsCount} learned suggestion${habitSuggestionsCount === 1 ? '' : 's'}`
                 : activeAutopilotCount > 0
                   ? `Autopilot · ${activeAutopilotCount} active rule${activeAutopilotCount === 1 ? '' : 's'}`
                   : 'AI Rules, Pre-Drafts, and Voice Profiles'
@@ -1241,12 +1380,12 @@ export const Sidebar: React.FC<{ width?: number }> = ({ width = 244 }) => {
               <Zap size={15} fill="#f5b841" style={{ color: '#e5a424' }} />
               <span>Autopilot</span>
             </span>
-            {habitSuggestions.length > 0 && (
+            {habitSuggestionsCount > 0 && (
               <span
                 className="rounded-full px-1.5 py-0.5 text-[11px] font-semibold leading-none tabular-nums"
                 style={{ background: 'var(--accent-soft)', color: 'var(--accent-text)' }}
               >
-                {habitSuggestions.length}
+                {habitSuggestionsCount}
               </span>
             )}
           </button>
@@ -1545,20 +1684,20 @@ export const Sidebar: React.FC<{ width?: number }> = ({ width = 244 }) => {
               const isExpanded = Boolean(expandedAccountIds[acc.id])
               const isDragging = draggedAccountId === acc.id
               const isDragOver = dragOverAccountId === acc.id && draggedAccountId !== acc.id
-              const systemFolders = isExpanded ? getAccountSystemFolders(acc) : []
-              const accCustomFolders = isExpanded
-                ? folders.filter((f) => f.accountId === acc.id && f.role === 'custom')
-                : []
-              const visibleCustomTree = isExpanded
-                ? buildFolderTree(accCustomFolders.filter((f) => !f.isHidden))
-                : []
-              const hiddenCustomFolders = isExpanded ? accCustomFolders.filter((f) => f.isHidden) : []
+              const accTreeData = folderTreesByAccount.get(acc.id)
+              const systemFolders = isExpanded
+                ? systemFoldersByAccount.get(acc.id) || EMPTY_SYSTEM_FOLDERS
+                : EMPTY_SYSTEM_FOLDERS
+              const visibleCustomTree =
+                isExpanded && accTreeData ? accTreeData.visibleCustomTree : EMPTY_FOLDER_TREE
+              const hiddenCustomFolders =
+                isExpanded && accTreeData ? accTreeData.hiddenCustomFolders : EMPTY_FOLDERS
               const hiddenCustomTree =
-                isExpanded && showHiddenFoldersByAccount[acc.id] && hiddenCustomFolders.length > 0
-                  ? buildFolderTree(hiddenCustomFolders)
-                  : []
+                isExpanded && showHiddenFoldersByAccount[acc.id] && accTreeData
+                  ? accTreeData.hiddenCustomTree
+                  : EMPTY_FOLDER_TREE
               const hasAnyCustom = visibleCustomTree.length > 0 || hiddenCustomFolders.length > 0
-              const rowStyle = settings?.accountRowStyle || 'gradient'
+              const rowStyle = accountRowStyle
               const hasWash = isChecked && rowStyle === 'gradient'
               const hasBar = isChecked && (rowStyle === 'gradient' || rowStyle === 'bar')
               const isFocused = !allSelected && isChecked
@@ -2154,30 +2293,7 @@ export const Sidebar: React.FC<{ width?: number }> = ({ width = 244 }) => {
         className="flex items-center justify-between border-t px-3 py-2.5"
         style={{ borderColor: 'var(--border-subtle)' }}
       >
-        <button
-          type="button"
-          onClick={() => void triggerSync()}
-          className="flex min-w-0 items-center gap-1.5 rounded-lg border px-2 py-1 text-[11.5px] font-medium transition hover:bg-[var(--bg-hover)] cursor-pointer"
-          style={{
-            color: 'var(--text-primary)',
-            borderColor: 'var(--border-subtle)',
-            background: 'var(--bg-elevated)'
-          }}
-          title={syncFooter.tooltip}
-          aria-label="Send and Receive mail"
-        >
-          <span className="h-2 w-2 shrink-0 rounded-full" style={{ background: syncFooter.dotColor }} />
-          <RefreshCw size={12} className={`shrink-0 ${syncFooter.syncing ? 'animate-spin' : ''}`} />
-          <span className="truncate">{syncFooter.label}</span>
-          {syncFooter.ageText && (
-            <span
-              className="shrink-0 text-[10.5px] tabular-nums"
-              style={{ color: syncFooter.dotColor === 'var(--danger)' ? 'var(--danger)' : 'var(--text-muted)' }}
-            >
-              · {syncFooter.ageText}
-            </span>
-          )}
-        </button>
+        <SidebarSyncFooterButton accounts={accounts} isSyncing={isSyncing} onTriggerSync={triggerSync} />
 
         <div className="flex items-center gap-1">
           <button
@@ -2464,4 +2580,4 @@ export const Sidebar: React.FC<{ width?: number }> = ({ width = 244 }) => {
       <ContextMenu menu={contextMenu} onClose={() => setContextMenu(null)} />
     </aside>
   )
-}
+})

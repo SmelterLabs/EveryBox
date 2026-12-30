@@ -32,6 +32,35 @@ export function folderDisplayName(
   }
 }
 
+type DraftFields = { folderRole?: string; isDraft?: boolean }
+
+/** A draft that was thrown away. Gmail and IMAP servers keep the draft mark on it in Trash. */
+export function isDiscardedDraft(message: DraftFields): boolean {
+  return Boolean(message.isDraft) && (message.folderRole === 'trash' || message.folderRole === 'junk')
+}
+
+/** A draft still waiting to be sent: the only kind that may be offered for sending or editing. */
+export function isOpenDraft(message: DraftFields): boolean {
+  return message.folderRole === 'drafts' || (Boolean(message.isDraft) && !isDiscardedDraft(message))
+}
+
+/** A draft the mail server does not have, by its message or conversation id: it could not be uploaded when it was saved. */
+export function isLocalOnlyDraft(id: string | undefined): boolean {
+  return Boolean(id?.startsWith('local-draft-'))
+}
+
+export const LOCAL_ONLY_DRAFT_LABEL = 'Only on this computer'
+export const LOCAL_ONLY_DRAFT_TOOLTIP =
+  'This draft could not be uploaded, so your other mail apps do not show it. Open it and save it again to upload it.'
+
+/** Position of the message a conversation (oldest first) opens at: its newest, passing over discarded drafts. */
+export function latestMessageIndex(messages: DraftFields[]): number {
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    if (!isDiscardedDraft(messages[i])) return i
+  }
+  return messages.length - 1
+}
+
 /** Where the open conversation was opened from. */
 export interface ReaderFolderView {
   activeMailbox: MailboxId
@@ -86,17 +115,25 @@ function isInViewedFolder(
 
 /**
  * The folder note for one message of an open conversation, or null when none belongs there:
- * a conversation of one message, a draft (it has its own marker), or a message that is in
- * the folder being viewed.
+ * a conversation of one message, an open draft (it has its own marker), or a message that is in
+ * the folder being viewed. A discarded draft always says so, since it otherwise looks like sent mail, and so
+ * does a draft the mail server does not have.
  */
 export function getMessageFolderIndicator(
-  message: Pick<Message, 'folderRole' | 'folderName' | 'labels' | 'isDraft'>,
+  message: Pick<Message, 'folderRole' | 'folderName' | 'labels' | 'isDraft'> & { remoteId?: string },
   messageCount: number,
   view: ReaderFolderView,
   provider?: Account['provider']
 ): MessageFolderIndicator | null {
+  if (isDiscardedDraft(message)) {
+    const place = folderDisplayName(message.folderRole, message.folderName, provider)
+    return { role: message.folderRole, label: 'Discarded draft', tooltip: `This draft was not sent. It is in ${place}` }
+  }
+  if (isOpenDraft(message) && isLocalOnlyDraft(message.remoteId)) {
+    return { role: 'drafts', label: LOCAL_ONLY_DRAFT_LABEL, tooltip: LOCAL_ONLY_DRAFT_TOOLTIP }
+  }
   if (messageCount <= 1) return null
-  if (message.isDraft || message.folderRole === 'drafts') return null
+  if (isOpenDraft(message)) return null
   if (!message.folderRole) return null
   if (isInViewedFolder(message, view)) return null
   const label = folderDisplayName(message.folderRole, message.folderName, provider)

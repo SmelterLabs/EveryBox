@@ -29,6 +29,7 @@ import { extractMeetingUrl, normalizeEventDescription } from '../calendar/calend
 import { resolveInlineCidImagesForThread } from '../mail/inline-cid'
 import { stripHiddenCharacters } from '../../../packages/shared/src/classifier'
 import { getInviteCardActions } from '../../../packages/shared/src/invite-actions'
+import { isOpenDraft } from '../../../packages/shared/src/message-folder'
 import { parseSendEmailPayload } from '../security/ipc-input'
 import { parseAutopilotRule } from '../security/guards'
 import { threadUnsubscribeMessage } from '../db/unsubscribe'
@@ -4197,9 +4198,9 @@ export class CompanionBridge {
         draftDetail && draftDetail.accountId === sent.accountId && this.isSharedThread(draftDetail)
           ? rawDraftMessageId
             ? draftDetail.messages.find((m) => m.id === rawDraftMessageId)
-            : [...draftDetail.messages].reverse().find((m) => m.isDraft || m.folderRole === 'drafts')
+            : [...draftDetail.messages].reverse().find(isOpenDraft)
           : undefined
-      if (!draftDetail || !draftMsg || (!draftMsg.isDraft && draftMsg.folderRole !== 'drafts')) {
+      if (!draftDetail || !draftMsg || !isOpenDraft(draftMsg)) {
         return { status: 404, body: { ok: false, error: 'Draft not found' } }
       }
       resolvedDraftRemoteId = draftMsg.remoteId

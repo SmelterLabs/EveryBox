@@ -1,4 +1,5 @@
 import React from 'react'
+import { useShallow } from 'zustand/react/shallow'
 import { AlertTriangle, ArrowUpCircle, Loader2, RefreshCw, X } from 'lucide-react'
 import { useAppStore } from '../store/useAppStore'
 import type { AppUpdateStatus } from '../../../shared/types'
@@ -20,94 +21,109 @@ export function buildUpdateButtonTooltip(status: AppUpdateStatus): string {
  * - Ahead of tag:   `EveryBox vX.Y.Z+N · <short-sha>`
  * Clicking opens Settings › Updates.
  */
-export const RunningVersionBadge: React.FC<{ compact?: boolean; bare?: boolean }> = ({
-  compact = false,
-  bare = false
-}) => {
-  const { versionInfo, appVersion, updateStatus, settings, openSettings } = useAppStore()
+export const RunningVersionBadge: React.FC<{ compact?: boolean; bare?: boolean }> = React.memo(
+  function RunningVersionBadge({ compact = false, bare = false }) {
+    const { versionInfo, appVersion, updateStatus, updateChannel, openSettings } = useAppStore(
+      useShallow((s) => ({
+        versionInfo: s.versionInfo,
+        appVersion: s.appVersion,
+        updateStatus: s.updateStatus,
+        updateChannel: s.settings?.updateChannel || 'stable',
+        openSettings: s.openSettings
+      }))
+    )
 
-  const label =
-    versionInfo?.runningVersionDisplay ||
-    updateStatus?.runningVersionDisplay ||
-    (appVersion ? `EveryBox v${appVersion}` : '')
+    const label =
+      versionInfo?.runningVersionDisplay ||
+      updateStatus?.runningVersionDisplay ||
+      (appVersion ? `EveryBox v${appVersion}` : '')
 
-  if (!label) return null
+    if (!label) return null
 
-  const channelLabel = (settings?.updateChannel || 'stable') === 'main' ? 'Main' : 'Stable'
-  const parts = [label, `Channel: ${channelLabel}`]
-  if (versionInfo?.isGitCheckout && versionInfo.gitBranch) {
-    parts.push(`Branch: ${versionInfo.gitBranch}`)
-  }
-  if (updateStatus?.updateAvailable) {
-    parts.push(
-      updateStatus.channel === 'main'
-        ? `${updateStatus.commitsBehind} commit${updateStatus.commitsBehind === 1 ? '' : 's'} behind main`
-        : `Update ${updateStatus.targetVersion || ''} available`.trim()
+    const channelLabel = updateChannel === 'main' ? 'Main' : 'Stable'
+    const parts = [label, `Channel: ${channelLabel}`]
+    if (versionInfo?.isGitCheckout && versionInfo.gitBranch) {
+      parts.push(`Branch: ${versionInfo.gitBranch}`)
+    }
+    if (updateStatus?.updateAvailable) {
+      parts.push(
+        updateStatus.channel === 'main'
+          ? `${updateStatus.commitsBehind} commit${updateStatus.commitsBehind === 1 ? '' : 's'} behind main`
+          : `Update ${updateStatus.targetVersion || ''} available`.trim()
+      )
+    }
+    parts.push('Click to open Settings › Updates')
+
+    return (
+      <button
+        type="button"
+        data-testid="running-version-badge"
+        onClick={() => openSettings('updates')}
+        title={parts.join(' · ')}
+        aria-label={`${label} — open Updates settings`}
+        className={
+          bare
+            ? 'app-no-drag inline-flex shrink-0 items-center whitespace-nowrap font-mono text-[11px] tabular-nums opacity-85 transition hover:underline hover:opacity-100'
+            : `app-no-drag inline-flex shrink-0 items-center whitespace-nowrap rounded-full border font-mono tabular-nums transition hover:bg-[var(--bg-hover)] ${
+                compact ? 'px-2 py-0.5 text-[10.5px]' : 'px-2.5 py-0.5 text-[11px]'
+              }`
+        }
+        style={
+          bare
+            ? { color: 'inherit' }
+            : {
+                background: 'var(--bg-elevated)',
+                borderColor: 'var(--border-subtle)',
+                color: 'var(--text-secondary)'
+              }
+        }
+      >
+        {label}
+      </button>
     )
   }
-  parts.push('Click to open Settings › Updates')
-
-  return (
-    <button
-      type="button"
-      data-testid="running-version-badge"
-      onClick={() => openSettings('updates')}
-      title={parts.join(' · ')}
-      aria-label={`${label} — open Updates settings`}
-      className={
-        bare
-          ? 'app-no-drag inline-flex shrink-0 items-center whitespace-nowrap font-mono text-[11px] tabular-nums opacity-85 transition hover:underline hover:opacity-100'
-          : `app-no-drag inline-flex shrink-0 items-center whitespace-nowrap rounded-full border font-mono tabular-nums transition hover:bg-[var(--bg-hover)] ${
-              compact ? 'px-2 py-0.5 text-[10.5px]' : 'px-2.5 py-0.5 text-[11px]'
-            }`
-      }
-      style={
-        bare
-          ? { color: 'inherit' }
-          : {
-              background: 'var(--bg-elevated)',
-              borderColor: 'var(--border-subtle)',
-              color: 'var(--text-secondary)'
-            }
-      }
-    >
-      {label}
-    </button>
-  )
-}
+)
 
 /**
  * Bright, unmistakable, high-contrast clickable "Update available" button.
  * Per updater doctrine, renders ONLY when an update is available for the selected channel.
  */
-export const UpdateAvailableButton: React.FC<{ compact?: boolean }> = ({ compact = false }) => {
-  const { updateStatus, updateProgress, openUpdateDialog } = useAppStore()
+export const UpdateAvailableButton: React.FC<{ compact?: boolean }> = React.memo(
+  function UpdateAvailableButton({ compact = false }) {
+    const { updateStatus, isRestarting, openUpdateDialog } = useAppStore(
+      useShallow((s) => ({
+        updateStatus: s.updateStatus,
+        isRestarting: s.updateProgress?.stage === 'restarting',
+        openUpdateDialog: s.openUpdateDialog
+      }))
+    )
 
-  if (!updateStatus?.updateAvailable) return null
-  if (updateProgress?.stage === 'restarting') return null
+    if (!updateStatus?.updateAvailable) return null
+    if (isRestarting) return null
 
-  const tooltip = buildUpdateButtonTooltip(updateStatus)
+    const tooltip = buildUpdateButtonTooltip(updateStatus)
 
-  return (
-    <button
-      type="button"
-      data-testid="update-available-button"
-      onClick={openUpdateDialog}
-      title={tooltip}
-      aria-label="Update available"
-      className={`app-no-drag inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full font-semibold text-white transition hover:brightness-110 active:scale-[0.98] ${
-        compact ? 'px-2.5 py-0.5 text-[11px]' : 'px-3 py-1 text-[12px]'
-      }`}
-      style={{
-        background: 'linear-gradient(135deg, #10b981, #059669)',
-        boxShadow: '0 0 0 1px rgba(16, 185, 129, 0.7), 0 2px 12px rgba(16, 185, 129, 0.42)'
-      }}
-    >
-      <ArrowUpCircle size={compact ? 12 : 14} className="shrink-0" />
-      <span>Update available</span>
-    </button>
-  )
-}
+    return (
+      <button
+        type="button"
+        data-testid="update-available-button"
+        onClick={openUpdateDialog}
+        title={tooltip}
+        aria-label="Update available"
+        className={`app-no-drag inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full font-semibold text-white transition hover:brightness-110 active:scale-[0.98] ${
+          compact ? 'px-2.5 py-0.5 text-[11px]' : 'px-3 py-1 text-[12px]'
+        }`}
+        style={{
+          background: 'linear-gradient(135deg, #10b981, #059669)',
+          boxShadow: '0 0 0 1px rgba(16, 185, 129, 0.7), 0 2px 12px rgba(16, 185, 129, 0.42)'
+        }}
+      >
+        <ArrowUpCircle size={compact ? 12 : 14} className="shrink-0" />
+        <span>Update available</span>
+      </button>
+    )
+  }
+)
 
 const ACTIVE_PROGRESS_STAGES = new Set(['downloading', 'pulling', 'building', 'restarting'])
 
@@ -115,8 +131,14 @@ const ACTIVE_PROGRESS_STAGES = new Set(['downloading', 'pulling', 'building', 'r
  * Slim top banner reserved strictly for active download/build/restart progress or update errors.
  * Never shown for routine update availability.
  */
-export const UpdateProgressBanner: React.FC = () => {
-  const { updateProgress, setUpdateProgress, applyUpdate } = useAppStore()
+export const UpdateProgressBanner: React.FC = React.memo(function UpdateProgressBanner() {
+  const { updateProgress, setUpdateProgress, applyUpdate } = useAppStore(
+    useShallow((s) => ({
+      updateProgress: s.updateProgress,
+      setUpdateProgress: s.setUpdateProgress,
+      applyUpdate: s.applyUpdate
+    }))
+  )
 
   if (!updateProgress) return null
   const isError = updateProgress.stage === 'error'
@@ -195,4 +217,4 @@ export const UpdateProgressBanner: React.FC = () => {
       )}
     </div>
   )
-}
+})

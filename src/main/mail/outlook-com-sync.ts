@@ -1630,11 +1630,118 @@ try {
 `
 
   try {
-    return await runPowerShellJson<{ ok: boolean; draftRemoteId?: string; error?: string }>(script, 30_000, data)
+    return await runPowerShellJson<{ ok: boolean; draftRemoteId?: string; error?: string }>(script, mode === 'send' ? 90_000 : 30_000, data)
   } catch (err) {
     if (mode === 'send' && /did not finish within|returned no data/.test(String(err))) throw new MaybeSentError(err)
     throw err
   }
+}
+
+export interface OutlookComAttachmentExportItem {
+  id: string
+  filename: string
+  destPath: string
+  contentId?: string
+}
+
+export interface OutlookComAttachmentExportOutcome {
+  ok: boolean
+  error?: string
+}
+
+/**
+ * Exports multiple attachments (such as inline `cid:` images) from one Classic Outlook message in a single
+ * PowerShell/COM `GetItemFromID` session, preserving STA serialization via `enqueueOutlookCom`.
+ */
+export async function saveOutlookComAttachmentsBatch(
+  entryId: string,
+  items: OutlookComAttachmentExportItem[]
+): Promise<Map<string, OutlookComAttachmentExportOutcome>> {
+  const outcomes = new Map<string, OutlookComAttachmentExportOutcome>()
+  if (items.length === 0) return outcomes
+  if (process.platform !== 'win32') {
+    for (const item of items) outcomes.set(item.id, { ok: false, error: 'Only available on Windows.' })
+    return outcomes
+  }
+
+  const script = `
+${PS_COMMON_HELPERS}
+try {
+  $outlook = Get-OutlookApp
+  $ns = $outlook.GetNamespace('MAPI')
+  $entryId = From-B64 $data[0]
+  $reqItems = ConvertFrom-Json (From-B64 $data[1])
+
+  $item = $ns.GetItemFromID($entryId)
+  if ($null -eq $item) { throw 'Message not found in Outlook.' }
+
+  $atts = @()
+  for ($i = 1; $i -le $item.Attachments.Count; $i++) {
+    $a = $item.Attachments.Item($i)
+    $cid = ''
+    try {
+      $rawCid = [string]$a.PropertyAccessor.GetProperty('http://schemas.microsoft.com/mapi/proptag/0x3712001F')
+      if ($rawCid) {
+        $rawCid = $rawCid.Trim().Trim('<', '>')
+        try { $rawCid = [System.Uri]::UnescapeDataString($rawCid) } catch {}
+        $cid = $rawCid.Trim().Trim('<', '>').ToLower()
+      }
+    } catch {}
+    $atts += [pscustomobject]@{
+      Obj  = $a
+      Name = ([string]$a.FileName).ToLower()
+      Cid  = $cid
+    }
+  }
+
+  $results = @{}
+  foreach ($req in $reqItems) {
+    $rid = [string]$req.id
+    $wantCid = if ($req.contentId) { ([string]$req.contentId).Trim().Trim('<', '>').ToLower() } else { '' }
+    $wantName = if ($req.filename) { ([string]$req.filename).ToLower() } else { '' }
+    $matched = $null
+    if ($wantCid) {
+      foreach ($entry in $atts) {
+        if ($entry.Cid -and $entry.Cid -eq $wantCid) { $matched = $entry.Obj; break }
+      }
+    }
+    if ($null -eq $matched -and $wantName) {
+      foreach ($entry in $atts) {
+        if ($entry.Name -eq $wantName) { $matched = $entry.Obj; break }
+      }
+    }
+    if ($null -eq $matched) {
+      $results[$rid] = @{ ok = $false; error = 'Attachment not found on message.' }
+      continue
+    }
+    try {
+      $matched.SaveAsFile([string]$req.destPath)
+      $results[$rid] = @{ ok = $true }
+    } catch {
+      $results[$rid] = @{ ok = $false; error = $_.Exception.Message }
+    }
+  }
+  ConvertTo-Json -InputObject @{ ok = $true; results = $results } -Depth 4 -Compress
+} catch {
+  ConvertTo-Json -InputObject @{ ok = $false; error = $_.Exception.Message } -Compress
+}
+`
+  const res = await runPowerShellJson<{
+    ok: boolean
+    error?: string
+    results?: Record<string, { ok?: boolean; error?: string }>
+  }>(script, 60_000, [entryId, JSON.stringify(items)])
+
+  if (!res.ok) {
+    const errMsg = res.error || 'Classic Outlook could not export attachments.'
+    for (const item of items) outcomes.set(item.id, { ok: false, error: errMsg })
+    return outcomes
+  }
+  for (const item of items) {
+    const r = res.results?.[item.id]
+    outcomes.set(item.id, r ? { ok: Boolean(r.ok), error: r.error } : { ok: false, error: 'Attachment export missing.' })
+  }
+  return outcomes
 }
 
 export async function saveOutlookComAttachment(
@@ -1794,6 +1901,11 @@ try {
   return res
 }
 
+export interface OutlookComMutationOutcome {
+  ok: boolean
+  error?: string
+}
+
 export async function mutateOutlookComMessages(
   account: Account,
   opts: {
@@ -1801,9 +1913,11 @@ export async function mutateOutlookComMessages(
     action: 'archive' | 'trash' | 'read' | 'unread' | 'star' | 'unstar' | 'move' | 'delete' | 'deleteDraft'
     targetRole?: Folder['role']
     targetFolderName?: string
+    allowPartialFailure?: boolean
   }
-): Promise<void> {
-  if (process.platform !== 'win32' || opts.entryIds.length === 0) return
+): Promise<Map<string, OutlookComMutationOutcome>> {
+  const outcomes = new Map<string, OutlookComMutationOutcome>()
+  if (process.platform !== 'win32' || opts.entryIds.length === 0) return outcomes
 
   const emailB64 = toB64(account.email)
   const storeB64 = toB64(account.imapHost || account.email)
@@ -1891,11 +2005,12 @@ try {
     if ($null -eq $dest) { throw "The folder ""$targetFolderName"" was not found in Outlook." }
   }
 
-  $failed = ''
+  $results = @{}
   foreach ($eid in $entryIds) {
+    $key = [string]$eid
     # A message that was moved or deleted elsewhere has no such number any more
-    try { $item = $ns.GetItemFromID([string]$eid, $store.StoreID) } catch { continue }
-    if ($null -eq $item) { continue }
+    try { $item = $ns.GetItemFromID($key, $store.StoreID) } catch { $results[$key] = @{ ok = $true }; continue }
+    if ($null -eq $item) { $results[$key] = @{ ok = $true }; continue }
     try {
       if ($action -eq 'read') {
         $item.UnRead = $false
@@ -1927,19 +2042,37 @@ try {
         # Outlook refuses to move a message to the folder it is in, as the filed part of a conversation is
         if (-not $ns.CompareEntryIDs([string]$item.Parent.EntryID, [string]$dest.EntryID)) { $null = $item.Move($dest) }
       }
+      $results[$key] = @{ ok = $true }
     } catch {
-      $failed = $_.Exception.Message
+      $results[$key] = @{ ok = $false; error = $_.Exception.Message }
     }
   }
-  if ($failed) { throw $failed }
-  ConvertTo-Json -InputObject @{ ok = $true } -Compress
+  ConvertTo-Json -InputObject @{ ok = $true; results = $results } -Depth 4 -Compress
 } catch {
   ConvertTo-Json -InputObject @{ ok = $false; error = $_.Exception.Message } -Compress
 }
 `
 
-  const res = await runPowerShellJson<{ ok: boolean; error?: string }>(script, 45_000)
+  const timeoutMs = Math.min(180_000, 45_000 + opts.entryIds.length * 1_000)
+  const res = await runPowerShellJson<{
+    ok: boolean
+    error?: string
+    results?: Record<string, { ok?: boolean; error?: string }>
+  }>(script, timeoutMs)
   if (!res.ok) throw new Error(res.error || 'Classic Outlook did not make the change.')
+
+  let firstError: string | undefined
+  for (const eid of opts.entryIds) {
+    const r = res.results?.[eid]
+    const ok = r ? Boolean(r.ok) : true
+    const error = r?.error
+    outcomes.set(eid, ok ? { ok: true } : { ok: false, error })
+    if (!ok && firstError === undefined) firstError = error || 'Classic Outlook did not make the change.'
+  }
+  if (firstError !== undefined && !opts.allowPartialFailure) {
+    throw new Error(firstError)
+  }
+  return outcomes
 }
 
 // ---- Classic Outlook COM Folder CRUD ----

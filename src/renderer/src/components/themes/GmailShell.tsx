@@ -1,5 +1,6 @@
-import { regionLocale } from '../../../../shared/region'
+import { formatGmailRowDate, regionLocale } from '../../../../shared/region'
 import React, { useEffect, useMemo, useRef, useState } from 'react'
+import { useShallow } from 'zustand/react/shallow'
 import {
   AlertTriangle,
   Archive,
@@ -34,7 +35,6 @@ import {
   Tag,
   Trash2,
   Users,
-  X,
   Zap
 } from 'lucide-react'
 import { useAppStore } from '../../store/useAppStore'
@@ -44,6 +44,7 @@ import { EmailHtmlBody } from '../EmailHtmlBody'
 import { plainTextToSafeHtml } from '../../utils/sanitizeHtml'
 import { AttachmentBar } from '../AttachmentBar'
 import { MessageFolderPill } from '../MessageFolderPill'
+import { isOpenDraft, latestMessageIndex } from '../../utils/messageFolder'
 import { CalendarView } from '../CalendarView'
 import { ErrorBoundary } from '../ErrorBoundary'
 import { TriageView } from '../TriageView'
@@ -53,12 +54,13 @@ import { AssistantView } from '../AssistantView'
 import { EmptyAccountsWelcome } from '../EmptyAccountsWelcome'
 import { DemoModeBanner } from '../DemoModeBanner'
 import { RunningVersionBadge, UpdateAvailableButton, UpdateProgressBanner } from '../UpdateControls'
+import { SearchBarInput } from '../SearchBarInput'
 import { AISetupCard, isRendererAIUnconfigured } from '../AISetupCard'
 import { AIDraftCard, buildAIDraftSendPayload, draftedFor } from '../AIDraftCard'
 import { AccountBadge } from '../AccountIcon'
 import { buildReplyComposerState } from '../../utils/replyHelper'
 import { buildFolderTree, renderFolderIcon, type FolderTreeNode } from '../../utils/folderTree'
-import { useInstantRowHover } from '../../hooks/useInstantRowHover'
+import { useInstantRowHoverDom } from '../../hooks/useInstantRowHover'
 import { usePaneZoom } from '../../hooks/usePaneZoom'
 import { resolveRowActionTargets } from '../../utils/threadSelection'
 import appIcon from '../../assets/icon.png'
@@ -69,22 +71,270 @@ import type {
   Message,
   ThreadAISummary,
   ThreadDetail,
-  ThreadPreDraft
+  ThreadPreDraft,
+  ThreadSummary
 } from '../../../../shared/types'
 
 const THREAD_DND_MIME = 'application/x-everybox-threads'
 
-function formatGmailDate(ms: number): string {
-  const d = new Date(ms)
-  const now = new Date()
-  if (d.toDateString() === now.toDateString()) {
-    return d.toLocaleTimeString(regionLocale(), { hour: 'numeric', minute: '2-digit' })
-  }
-  if (d.getFullYear() === now.getFullYear()) {
-    return d.toLocaleDateString(regionLocale(), { month: 'short', day: 'numeric' })
-  }
-  return d.toLocaleDateString(regionLocale(), { month: 'numeric', day: 'numeric', year: '2-digit' })
+const GMAIL_PALETTE_DARK = {
+  shellBg: '#111111',
+  surfaceBg: '#1E1F20',
+  searchBg: '#282A2C',
+  composeBg: '#FFFFFF',
+  composeText: '#1F1F1F',
+  navActiveBg: '#394457',
+  navActiveText: '#C2E7FF',
+  rowUnreadBg: '#2A2B2E',
+  rowReadBg: '#1E1F20',
+  rowSelectedBg: '#1E3A5F',
+  hoverBg: '#303134',
+  border: '#333537',
+  text: '#E3E3E3',
+  textSec: '#C4C7C5',
+  textMuted: '#8E918F',
+  blue: '#8AB4F8',
+  tabActive: '#8AB4F8',
+  chipBg: '#333537'
+} as const
+
+const GMAIL_PALETTE_LIGHT = {
+  shellBg: '#F6F8FC',
+  surfaceBg: '#FFFFFF',
+  searchBg: '#EAF1FB',
+  composeBg: '#C2E7FF',
+  composeText: '#001D35',
+  navActiveBg: '#D3E3FD',
+  navActiveText: '#001D35',
+  rowUnreadBg: '#FFFFFF',
+  rowReadBg: '#F2F6FC',
+  rowSelectedBg: '#C2DBFF',
+  hoverBg: '#E8EAED',
+  border: '#ECEFF1',
+  text: '#1F1F1F',
+  textSec: '#444746',
+  textMuted: '#5F6368',
+  blue: '#0B57D0',
+  tabActive: '#0B57D0',
+  chipBg: '#EEEEEE'
+} as const
+
+type GmailPalette = typeof GMAIL_PALETTE_DARK | typeof GMAIL_PALETTE_LIGHT
+
+interface GmailRowActions {
+  onDragStart: (e: React.DragEvent, t: ThreadSummary) => void
+  onClick: (e: React.MouseEvent, t: ThreadSummary) => void
+  onCheckboxClick: (e: React.MouseEvent, t: ThreadSummary) => void
+  onCheckboxChange: (threadId: string) => void
+  onToggleStar: (t: ThreadSummary) => void
+  onArchive: (t: ThreadSummary) => void
+  onTrash: (t: ThreadSummary) => void
+  onToggleRead: (t: ThreadSummary) => void
+  onSnooze: (t: ThreadSummary) => void
 }
+
+interface GmailThreadRowProps {
+  thread: ThreadSummary
+  checked: boolean
+  isSelected: boolean
+  showAccountBadge: boolean
+  isBulkHover: boolean
+  hoverCount: number
+  hoverDelete: 'trash' | 'delete' | 'none'
+  anyBulkUnread: boolean
+  palette: GmailPalette
+  regionKey: string
+  onMouseEnter: (e: React.MouseEvent<HTMLElement>) => void
+  onMouseLeave: (e: React.MouseEvent<HTMLElement>) => void
+  actionsRef: React.RefObject<GmailRowActions>
+}
+
+const GmailThreadRow = React.memo(function GmailThreadRow({
+  thread: t,
+  checked,
+  isSelected,
+  showAccountBadge,
+  isBulkHover,
+  hoverCount,
+  hoverDelete,
+  anyBulkUnread,
+  palette: g,
+  onMouseEnter,
+  onMouseLeave,
+  actionsRef
+}: GmailThreadRowProps) {
+  const unread = !t.isRead
+  const hoverDeleteLabel = hoverDelete === 'trash' ? 'Move to Trash' : 'Delete'
+
+  return (
+    <div
+      data-thread-id={t.id}
+      draggable
+      onDragStart={(e) => actionsRef.current.onDragStart(e, t)}
+      onMouseEnter={onMouseEnter}
+      onMouseLeave={onMouseLeave}
+      onMouseDown={(e) => {
+        if (e.shiftKey || e.ctrlKey || e.metaKey) e.preventDefault()
+      }}
+      onClick={(e) => actionsRef.current.onClick(e, t)}
+      onDoubleClick={(e) => {
+        e.stopPropagation()
+        void window.glassmail.openThreadWindow(t.id)
+      }}
+      className="group relative flex h-10 cursor-pointer items-center gap-2 border-b px-3 text-[13.5px] hover:z-10 hover:shadow-[inset_1px_0_0_rgba(100,121,143,0.18),inset_-1px_0_0_rgba(100,121,143,0.18),0_1px_2px_0_rgba(60,64,67,0.25)] data-[instant-hover=true]:z-10 data-[instant-hover=true]:shadow-[inset_1px_0_0_rgba(100,121,143,0.18),inset_-1px_0_0_rgba(100,121,143,0.18),0_1px_2px_0_rgba(60,64,67,0.25)]"
+      style={{
+        background: checked || isSelected ? g.rowSelectedBg : unread ? g.rowUnreadBg : g.rowReadBg,
+        borderColor: g.border
+      }}
+    >
+      {/* Checkbox */}
+      <input
+        type="checkbox"
+        checked={checked}
+        onClick={(e) => actionsRef.current.onCheckboxClick(e, t)}
+        onChange={() => actionsRef.current.onCheckboxChange(t.id)}
+        className="h-4 w-4 shrink-0 cursor-pointer accent-[#0B57D0] opacity-60 group-hover:opacity-100 group-data-[instant-hover=true]:opacity-100"
+      />
+
+      {/* Star */}
+      <button
+        onClick={(e) => {
+          e.stopPropagation()
+          actionsRef.current.onToggleStar(t)
+        }}
+        className="shrink-0 rounded-full p-1 hover:bg-[var(--bg-hover)]"
+        title={t.isStarred ? 'Starred' : 'Not starred'}
+      >
+        <Star
+          size={16}
+          fill={t.isStarred ? '#F4B400' : 'none'}
+          style={{ color: t.isStarred ? '#F4B400' : g.textMuted }}
+        />
+      </button>
+
+      {/* Sender Column */}
+      <div
+        className="flex w-44 shrink-0 items-center gap-1.5 truncate pr-2"
+        style={{
+          fontWeight: unread ? 700 : 400,
+          color: g.text
+        }}
+      >
+        {showAccountBadge && (
+          <AccountBadge
+            icon={t.accountIcon}
+            color={t.accountColor}
+            size="xs"
+            title={t.accountEmail}
+          />
+        )}
+        <span className="truncate">{t.latestFrom.name || t.latestFrom.email}</span>
+        {t.messageCount > 1 && (
+          <span className="shrink-0 text-[11.5px] font-normal" style={{ color: g.textMuted }}>
+            {t.messageCount}
+          </span>
+        )}
+      </div>
+
+      {/* Subject + Snippet */}
+      <div className="flex min-w-0 flex-1 items-center gap-1.5 truncate">
+        <span
+          className="truncate"
+          style={{ fontWeight: unread ? 700 : 400, color: g.text }}
+        >
+          {t.subject || '(no subject)'}
+        </span>
+        {t.snippet && (
+          <span className="truncate font-normal" style={{ color: g.textMuted }}>
+            — {t.snippet}
+          </span>
+        )}
+      </div>
+
+      {/* Attachment indicator */}
+      {t.hasAttachments && (
+        <Paperclip size={14} className="shrink-0" style={{ color: g.textMuted }} />
+      )}
+
+      {/* Right: Timestamp OR Hover Quick Actions */}
+      <div className="flex shrink-0 items-center justify-end pl-2">
+        <div
+          onClick={(e) => e.stopPropagation()}
+          onDoubleClick={(e) => e.stopPropagation()}
+          className="hidden items-center gap-0.5 group-hover:flex group-data-[instant-hover=true]:flex"
+        >
+          <button
+            onClick={(e) => {
+              e.stopPropagation()
+              actionsRef.current.onArchive(t)
+            }}
+            className="rounded-full p-1.5 hover:bg-[var(--bg-hover)]"
+            style={{ color: g.textSec }}
+            title={isBulkHover ? `Archive ${hoverCount} selected` : 'Archive'}
+          >
+            <Archive size={15} />
+          </button>
+          {hoverDelete !== 'none' && (
+            <button
+              onClick={(e) => {
+                e.stopPropagation()
+                actionsRef.current.onTrash(t)
+              }}
+              className="rounded-full p-1.5 hover:bg-[var(--bg-hover)]"
+              style={{ color: g.textSec }}
+              title={isBulkHover ? `${hoverDeleteLabel}: ${hoverCount} selected` : hoverDeleteLabel}
+            >
+              <Trash2 size={15} />
+            </button>
+          )}
+          <button
+            onClick={(e) => {
+              e.stopPropagation()
+              actionsRef.current.onToggleRead(t)
+            }}
+            className="rounded-full p-1.5 hover:bg-[var(--bg-hover)]"
+            style={{ color: g.textSec }}
+            title={
+              isBulkHover
+                ? anyBulkUnread
+                  ? `Mark ${hoverCount} selected as read`
+                  : `Mark ${hoverCount} selected as unread`
+                : t.isRead
+                  ? 'Mark as unread'
+                  : 'Mark as read'
+            }
+          >
+            <MailOpen size={15} />
+          </button>
+          <button
+            onClick={(e) => {
+              e.stopPropagation()
+              actionsRef.current.onSnooze(t)
+            }}
+            className="rounded-full p-1.5 hover:bg-[var(--bg-hover)]"
+            style={{ color: g.textSec }}
+            title={
+              isBulkHover
+                ? `Snooze ${hoverCount} selected until tomorrow`
+                : 'Snooze until tomorrow'
+            }
+          >
+            <Clock size={15} />
+          </button>
+        </div>
+        <span
+          className="min-w-[58px] text-right text-[12px] group-hover:hidden group-data-[instant-hover=true]:hidden"
+          style={{
+            fontWeight: unread ? 700 : 400,
+            color: unread ? g.text : g.textMuted
+          }}
+        >
+          {formatGmailRowDate(t.lastMessageAt)}
+        </span>
+      </div>
+    </div>
+  )
+})
 
 function avatarColor(str: string): string {
   const palette = ['#1A73E8', '#D93025', '#188038', '#E37400', '#9334E6', '#007B83', '#C5221F', '#1967D2']
@@ -95,7 +345,7 @@ function avatarColor(str: string): string {
 
 export const GmailShell: React.FC<{
   searchInputRef: React.RefObject<HTMLInputElement | null>
-}> = ({ searchInputRef }) => {
+}> = React.memo(function GmailShell({ searchInputRef }) {
   const {
     settings,
     accounts,
@@ -111,7 +361,7 @@ export const GmailShell: React.FC<{
     selectedThread,
     checkedThreadIds,
     expandedFolderIds,
-    searchQuery,
+    hasSearchQuery,
     sidebarVisible,
     assistantOpen,
     isSyncing,
@@ -126,8 +376,6 @@ export const GmailShell: React.FC<{
     soloAccount,
     selectThread,
     setVisibleThreadIds,
-    runSearch,
-    clearSearch,
     toggleCheckThread,
     ctrlToggleCheckThread,
     checkThreadRange,
@@ -148,13 +396,73 @@ export const GmailShell: React.FC<{
     refreshTodayEvents,
     saveSettings,
     showToast,
-    preDrafts,
+    storePreDraft,
     voiceProfiles,
     pendingDraftThreadId,
     clearPendingDraft,
     dismissPreDraft,
     queueSendWithUndo
-  } = useAppStore()
+  } = useAppStore(
+    useShallow((s) => ({
+      settings: s.settings,
+      accounts: s.accounts,
+      folders: s.folders,
+      counts: s.counts,
+      activeAccountIds: s.activeAccountIds,
+      activeView: s.activeView,
+      activeMailbox: s.activeMailbox,
+      activeCategory: s.activeCategory,
+      activeFolderName: s.activeFolderName,
+      threads: s.threads,
+      selectedThreadId: s.selectedThreadId,
+      selectedThread: s.selectedThread,
+      checkedThreadIds: s.checkedThreadIds,
+      expandedFolderIds: s.expandedFolderIds,
+      hasSearchQuery: Boolean(s.searchQuery),
+      sidebarVisible: s.sidebarVisible,
+      assistantOpen: s.assistantOpen,
+      isSyncing: s.isSyncing,
+      setSidebarVisible: s.setSidebarVisible,
+      setActiveView: s.setActiveView,
+      setActiveMailbox: s.setActiveMailbox,
+      setActiveCategory: s.setActiveCategory,
+      setActiveFolder: s.setActiveFolder,
+      toggleFolderExpanded: s.toggleFolderExpanded,
+      toggleAssistant: s.toggleAssistant,
+      selectAllAccounts: s.selectAllAccounts,
+      soloAccount: s.soloAccount,
+      selectThread: s.selectThread,
+      setVisibleThreadIds: s.setVisibleThreadIds,
+      toggleCheckThread: s.toggleCheckThread,
+      ctrlToggleCheckThread: s.ctrlToggleCheckThread,
+      checkThreadRange: s.checkThreadRange,
+      clearCheckedThreads: s.clearCheckedThreads,
+      openComposer: s.openComposer,
+      openSettings: s.openSettings,
+      setCommandPaletteOpen: s.setCommandPaletteOpen,
+      archiveThreads: s.archiveThreads,
+      trashThreads: s.trashThreads,
+      snoozeThreads: s.snoozeThreads,
+      moveThreadsToFolder: s.moveThreadsToFolder,
+      moveThreadsToAccount: s.moveThreadsToAccount,
+      toggleStarThread: s.toggleStarThread,
+      toggleReadThread: s.toggleReadThread,
+      setReadThreads: s.setReadThreads,
+      triggerSync: s.triggerSync,
+      refreshAll: s.refreshAll,
+      refreshTodayEvents: s.refreshTodayEvents,
+      saveSettings: s.saveSettings,
+      showToast: s.showToast,
+      storePreDraft: s.selectedThread
+        ? s.preDrafts.find((p) => p.threadId === s.selectedThread!.id && p.status !== 'dismissed') || null
+        : null,
+      voiceProfiles: s.voiceProfiles,
+      pendingDraftThreadId: s.pendingDraftThreadId,
+      clearPendingDraft: s.clearPendingDraft,
+      dismissPreDraft: s.dismissPreDraft,
+      queueSendWithUndo: s.queueSendWithUndo
+    }))
+  )
 
   const deleteActionOf = (ids: string[], row?: (typeof threads)[number]) =>
     deleteActionFor(row && ids.length === 1 ? [row] : threads.filter((x) => ids.includes(x.id)), accounts, activeMailbox)
@@ -210,16 +518,27 @@ export const GmailShell: React.FC<{
 
   const hoverLayoutKey = useMemo(() => visibleThreadIds.join(','), [visibleThreadIds])
   const {
-    hoveredThreadId,
     containerProps: listHoverContainerProps,
-    getRowHoverProps
-  } = useInstantRowHover(hoverLayoutKey)
+    onRowMouseEnter,
+    onRowMouseLeave
+  } = useInstantRowHoverDom(hoverLayoutKey)
+
+  const checkedSet = useMemo(() => new Set(checkedThreadIds), [checkedThreadIds])
+  const anyBulkUnread = useMemo(
+    () =>
+      checkedThreadIds.length > 0 && threads.some((x) => checkedSet.has(x.id) && !x.isRead),
+    [checkedThreadIds.length, threads, checkedSet]
+  )
+  const bulkDeleteAction = useMemo(
+    () => (checkedThreadIds.length > 0 ? deleteActionOf(checkedThreadIds) : 'delete'),
+    [checkedThreadIds, threads, accounts, activeMailbox]
+  )
 
   const loadingDraft = Boolean(selectedThread && draftingThreadId === selectedThread.id)
   const activePreDraft =
     localPreDraft && localPreDraft.threadId === selectedThread?.id && localPreDraft.status !== 'dismissed'
       ? localPreDraft
-      : preDrafts.find((p) => p.threadId === selectedThread?.id && p.status !== 'dismissed') || null
+      : storePreDraft
   const draftMessage = selectedThread ? draftedFor(selectedThread, loadingDraft ? null : activePreDraft) : undefined
 
   useEffect(() => {
@@ -387,7 +706,7 @@ export const GmailShell: React.FC<{
     const msgs = selectedThread.messages
     const nextExpanded: Record<string, boolean> = {}
     msgs.forEach((m, idx) => {
-      const isLatest = idx === msgs.length - 1
+      const isLatest = idx === latestMessageIndex(msgs)
       nextExpanded[m.id] = msgs.length <= 1 || isLatest || !m.isRead
     })
     setExpandedMsgIds(nextExpanded)
@@ -414,47 +733,79 @@ export const GmailShell: React.FC<{
   }
 
   // Gmail Material You Color Tokens (Light vs Dark)
-  const g = isDark
-    ? {
-        shellBg: '#111111',
-        surfaceBg: '#1E1F20',
-        searchBg: '#282A2C',
-        composeBg: '#FFFFFF',
-        composeText: '#1F1F1F',
-        navActiveBg: '#394457',
-        navActiveText: '#C2E7FF',
-        rowUnreadBg: '#2A2B2E',
-        rowReadBg: '#1E1F20',
-        rowSelectedBg: '#1E3A5F',
-        hoverBg: '#303134',
-        border: '#333537',
-        text: '#E3E3E3',
-        textSec: '#C4C7C5',
-        textMuted: '#8E918F',
-        blue: '#8AB4F8',
-        tabActive: '#8AB4F8',
-        chipBg: '#333537'
+  const g = isDark ? GMAIL_PALETTE_DARK : GMAIL_PALETTE_LIGHT
+
+  const rowActionsRef = useRef<GmailRowActions>(null!)
+  rowActionsRef.current = {
+    onDragStart: (e, t) => {
+      const dragIds = checkedSet.has(t.id) && checkedThreadIds.length > 0 ? checkedThreadIds : [t.id]
+      e.dataTransfer.setData(
+        THREAD_DND_MIME,
+        JSON.stringify({ threadIds: dragIds, accountId: t.accountId })
+      )
+      e.dataTransfer.setData('text/plain', t.subject || 'Conversation')
+      e.dataTransfer.effectAllowed = 'move'
+    },
+    onClick: async (e, t) => {
+      if (e.shiftKey) {
+        e.preventDefault()
+        checkThreadRange(t.id, visibleThreadIds)
+        return
       }
-    : {
-        shellBg: '#F6F8FC',
-        surfaceBg: '#FFFFFF',
-        searchBg: '#EAF1FB',
-        composeBg: '#C2E7FF',
-        composeText: '#001D35',
-        navActiveBg: '#D3E3FD',
-        navActiveText: '#001D35',
-        rowUnreadBg: '#FFFFFF',
-        rowReadBg: '#F2F6FC',
-        rowSelectedBg: '#C2DBFF',
-        hoverBg: '#E8EAED',
-        border: '#ECEFF1',
-        text: '#1F1F1F',
-        textSec: '#444746',
-        textMuted: '#5F6368',
-        blue: '#0B57D0',
-        tabActive: '#0B57D0',
-        chipBg: '#EEEEEE'
+      if (e.ctrlKey || e.metaKey) {
+        e.preventDefault()
+        ctrlToggleCheckThread(t.id, visibleThreadIds)
+        return
       }
+      if (checkedThreadIds.length > 0) {
+        clearCheckedThreads()
+      }
+      if (activeMailbox === 'drafts') {
+        const detail = await window.glassmail.getThread(t.id)
+        const msg =
+          [...(detail?.messages || [])].reverse().find(isOpenDraft) ||
+          detail?.messages[detail.messages.length - 1]
+        if (detail && msg) {
+          openDraftInComposer(detail, msg)
+          return
+        }
+      }
+      void selectThread(t.id)
+    },
+    onCheckboxClick: (e, t) => {
+      e.stopPropagation()
+      if (e.shiftKey) {
+        e.preventDefault()
+        checkThreadRange(t.id, visibleThreadIds)
+      }
+    },
+    onCheckboxChange: (threadId) => {
+      toggleCheckThread(threadId)
+    },
+    onToggleStar: (t) => {
+      void toggleStarThread(t.id, t.isStarred)
+    },
+    onArchive: (t) => {
+      const { targetIds } = resolveRowActionTargets(t.id, checkedThreadIds)
+      void archiveThreads(targetIds)
+    },
+    onTrash: (t) => {
+      const { targetIds } = resolveRowActionTargets(t.id, checkedThreadIds)
+      void trashThreads(targetIds)
+    },
+    onToggleRead: (t) => {
+      const { targetIds, isBulk } = resolveRowActionTargets(t.id, checkedThreadIds)
+      if (isBulk) {
+        void setReadThreads(targetIds, anyBulkUnread)
+      } else {
+        void toggleReadThread(t.id, t.isRead)
+      }
+    },
+    onSnooze: (t) => {
+      const { targetIds } = resolveRowActionTargets(t.id, checkedThreadIds)
+      void snoozeThreads(targetIds, Date.now() + 24 * 3600_000, 'Tomorrow')
+    }
+  }
 
   const openReply = (mode: 'reply' | 'replyAll' | 'forward', targetMsg?: Message) => {
     if (!selectedThread) return
@@ -508,10 +859,13 @@ export const GmailShell: React.FC<{
     )
   }
 
-  const visibleCustomFolders = folders.filter(
-    (f) => f.role === 'custom' && !f.isHidden && (activeAccountIds.length === 0 || activeAccountIds.includes(f.accountId))
-  )
-  const customLabelTree = useMemo(() => buildFolderTree(visibleCustomFolders), [visibleCustomFolders])
+  const customLabelTree = useMemo(() => {
+    const accountSet = activeAccountIds.length > 0 ? new Set(activeAccountIds) : null
+    const visibleCustomFolders = folders.filter(
+      (f) => f.role === 'custom' && !f.isHidden && (!accountSet || accountSet.has(f.accountId))
+    )
+    return buildFolderTree(visibleCustomFolders)
+  }, [folders, activeAccountIds])
 
   const [threadDropTargetKey, setThreadDropTargetKey] = useState<string | null>(null)
   const springLoadTimerRef = useRef<number | null>(null)
@@ -840,7 +1194,7 @@ export const GmailShell: React.FC<{
                     const allExp = selectedThread.messages.every((m) => expandedMsgIds[m.id] !== false)
                     const next: Record<string, boolean> = {}
                     selectedThread.messages.forEach((m, idx) => {
-                      next[m.id] = allExp ? idx === selectedThread.messages.length - 1 : true
+                      next[m.id] = allExp ? idx === latestMessageIndex(selectedThread.messages) : true
                     })
                     setExpandedMsgIds(next)
                   }}
@@ -1058,7 +1412,7 @@ export const GmailShell: React.FC<{
             <div className="mt-5 space-y-4">
               {selectedThread.messages.map((m, idx) => {
                 const displayName = m.from.name || m.from.email
-                const isLatest = idx === selectedThread.messages.length - 1
+                const isLatest = idx === latestMessageIndex(selectedThread.messages)
                 const isMulti = selectedThread.messages.length > 1
                 const isExpanded = expandedMsgIds[m.id] ?? (isLatest || !isMulti)
 
@@ -1132,7 +1486,7 @@ export const GmailShell: React.FC<{
                             <span className="text-[12px]" style={{ color: g.textMuted }}>
                               &lt;{m.from.email}&gt;
                             </span>
-                            {m.isDraft || m.folderRole === 'drafts' ? (
+                            {isOpenDraft(m) ? (
                               <>
                                 <span
                                   className="rounded-full px-2 py-0.5 text-[10.5px] font-semibold"
@@ -1352,38 +1706,30 @@ export const GmailShell: React.FC<{
         </div>
 
         {/* Center: Iconic Gmail Rounded Pill Search Bar */}
-        <form
-          onSubmit={(e) => {
-            e.preventDefault()
-            void runSearch(searchQuery)
-          }}
-          className="app-no-drag flex h-11 min-w-0 flex-1 max-w-[680px] items-center gap-3 rounded-full px-4 transition focus-within:shadow-md"
-          style={{ background: g.searchBg }}
-        >
-          <Search size={18} style={{ color: g.textSec }} className="shrink-0" />
-          <input
-            ref={searchInputRef}
-            value={searchQuery}
-            onChange={(e) => void runSearch(e.target.value)}
-            placeholder="Search mail"
-            className="min-w-0 flex-1 bg-transparent text-[14.5px] outline-none placeholder:opacity-75"
-            style={{ color: g.text }}
-          />
-          {searchQuery && (
-            <button type="button" onClick={() => void clearSearch()} className="rounded-full p-1 hover:bg-[var(--bg-hover)]">
-              <X size={16} style={{ color: g.textSec }} />
+        <SearchBarInput
+          inputRef={searchInputRef}
+          formClassName="app-no-drag flex h-11 min-w-0 flex-1 max-w-[680px] items-center gap-3 rounded-full px-4 transition focus-within:shadow-md"
+          formStyle={{ background: g.searchBg }}
+          icon={<Search size={18} style={{ color: g.textSec }} className="shrink-0" />}
+          placeholder="Search mail"
+          ariaLabel="Search mail"
+          inputClassName="min-w-0 flex-1 bg-transparent text-[14.5px] outline-none placeholder:opacity-75"
+          inputStyle={{ color: g.text }}
+          clearButtonClassName="rounded-full p-1 hover:bg-[var(--bg-hover)]"
+          clearIconSize={16}
+          clearIconStyle={{ color: g.textSec }}
+          rightSlot={
+            <button
+              type="button"
+              onClick={() => setCommandPaletteOpen(true)}
+              className="rounded-full px-2 py-0.5 text-[11px] font-medium opacity-70 hover:opacity-100"
+              style={{ background: g.surfaceBg, color: g.textSec }}
+              title="Command Palette (Ctrl+K)"
+            >
+              Ctrl+K
             </button>
-          )}
-          <button
-            type="button"
-            onClick={() => setCommandPaletteOpen(true)}
-            className="rounded-full px-2 py-0.5 text-[11px] font-medium opacity-70 hover:opacity-100"
-            style={{ background: g.surfaceBg, color: g.textSec }}
-            title="Command Palette (Ctrl+K)"
-          >
-            Ctrl+K
-          </button>
-        </form>
+          }
+        />
 
         {/* Right: Quick Action Icons */}
         <div className="app-no-drag ml-3 flex shrink-0 items-center gap-1.5">
@@ -1732,7 +2078,7 @@ export const GmailShell: React.FC<{
                   </div>
 
                   {/* Gmail Category Tabs (Primary / People / Updates) */}
-                  {activeMailbox === 'inbox' && !activeFolderName && !searchQuery && (
+                  {activeMailbox === 'inbox' && !activeFolderName && !hasSearchQuery && (
                     <div className="flex shrink-0 border-b" style={{ borderColor: g.border }}>
                       {(
                         [
@@ -1808,235 +2154,32 @@ export const GmailShell: React.FC<{
                             )}
                             {!isCollapsed &&
                               items.map((t) => {
-                        const unread = !t.isRead
-                        const checked = checkedThreadIds.includes(t.id)
-                        const isSelected = splitPane && selectedThreadId === t.id
-                        const isHovered = hoveredThreadId === t.id
-                        const { targetIds: hoverTargetIds, isBulk: isBulkHover } = resolveRowActionTargets(
-                          t.id,
-                          checkedThreadIds
-                        )
-                        const hoverCount = hoverTargetIds.length
-                        const hoverDelete = isHovered ? deleteActionOf(hoverTargetIds, t) : 'delete'
-                        const hoverDeleteLabel = hoverDelete === 'trash' ? 'Move to Trash' : 'Delete'
-                        const anyBulkUnread = isBulkHover
-                          ? threads.some((x) => checkedThreadIds.includes(x.id) && !x.isRead)
-                          : unread
-                        return (
-                          <div
-                            key={t.id}
-                            data-thread-id={t.id}
-                            draggable
-                            onDragStart={(e) => {
-                              const dragIds =
-                                checkedThreadIds.includes(t.id) && checkedThreadIds.length > 0
-                                  ? checkedThreadIds
-                                  : [t.id]
-                              e.dataTransfer.setData(
-                                THREAD_DND_MIME,
-                                JSON.stringify({ threadIds: dragIds, accountId: t.accountId })
-                              )
-                              e.dataTransfer.setData('text/plain', t.subject || 'Conversation')
-                              e.dataTransfer.effectAllowed = 'move'
-                            }}
-                            {...getRowHoverProps(t.id)}
-                            onMouseDown={(e) => {
-                              if (e.shiftKey || e.ctrlKey || e.metaKey) e.preventDefault()
-                            }}
-                            onClick={async (e) => {
-                              if (e.shiftKey) {
-                                e.preventDefault()
-                                checkThreadRange(t.id, visibleThreadIds)
-                                return
-                              }
-                              if (e.ctrlKey || e.metaKey) {
-                                e.preventDefault()
-                                ctrlToggleCheckThread(t.id, visibleThreadIds)
-                                return
-                              }
-                              if (checkedThreadIds.length > 0) {
-                                clearCheckedThreads()
-                              }
-                              if (activeMailbox === 'drafts') {
-                                const detail = await window.glassmail.getThread(t.id)
-                                const msg =
-                                  [...(detail?.messages || [])].reverse().find((m) => m.isDraft) ||
-                                  detail?.messages[detail.messages.length - 1]
-                                if (detail && msg) {
-                                  openDraftInComposer(detail, msg)
-                                  return
-                                }
-                              }
-                              void selectThread(t.id)
-                            }}
-                            onDoubleClick={(e) => {
-                              e.stopPropagation()
-                              void window.glassmail.openThreadWindow(t.id)
-                            }}
-                            className="group relative flex h-10 cursor-pointer items-center gap-2 border-b px-3 text-[13.5px] transition hover:z-10 hover:shadow-[inset_1px_0_0_rgba(100,121,143,0.18),inset_-1px_0_0_rgba(100,121,143,0.18),0_1px_2px_0_rgba(60,64,67,0.25)]"
-                            style={{
-                              background: checked || isSelected ? g.rowSelectedBg : unread ? g.rowUnreadBg : g.rowReadBg,
-                              borderColor: g.border
-                            }}
-                          >
-                            {/* Checkbox */}
-                            <input
-                              type="checkbox"
-                              checked={checked}
-                              onClick={(e) => {
-                                e.stopPropagation()
-                                if (e.shiftKey) {
-                                  e.preventDefault()
-                                  checkThreadRange(t.id, visibleThreadIds)
-                                }
-                              }}
-                              onChange={() => toggleCheckThread(t.id)}
-                              className="h-4 w-4 shrink-0 cursor-pointer accent-[#0B57D0] opacity-60 group-hover:opacity-100"
-                            />
-
-                            {/* Star */}
-                            <button
-                              onClick={(e) => {
-                                e.stopPropagation()
-                                void toggleStarThread(t.id, t.isStarred)
-                              }}
-                              className="shrink-0 rounded-full p-1 transition hover:bg-[var(--bg-hover)]"
-                              title={t.isStarred ? 'Starred' : 'Not starred'}
-                            >
-                              <Star
-                                size={16}
-                                fill={t.isStarred ? '#F4B400' : 'none'}
-                                style={{ color: t.isStarred ? '#F4B400' : g.textMuted }}
-                              />
-                            </button>
-
-                            {/* Sender Column */}
-                            <div
-                              className="flex w-44 shrink-0 items-center gap-1.5 truncate pr-2"
-                              style={{
-                                fontWeight: unread ? 700 : 400,
-                                color: g.text
-                              }}
-                            >
-                              {activeAccountIds.length !== 1 && (
-                                <AccountBadge
-                                  icon={t.accountIcon}
-                                  color={t.accountColor}
-                                  size="xs"
-                                  title={t.accountEmail}
-                                />
-                              )}
-                              <span className="truncate">{t.latestFrom.name || t.latestFrom.email}</span>
-                              {t.messageCount > 1 && (
-                                <span className="shrink-0 text-[11.5px] font-normal" style={{ color: g.textMuted }}>
-                                  {t.messageCount}
-                                </span>
-                              )}
-                            </div>
-
-                            {/* Subject + Snippet */}
-                            <div className="flex min-w-0 flex-1 items-center gap-1.5 truncate">
-                              <span
-                                className="truncate"
-                                style={{ fontWeight: unread ? 700 : 400, color: g.text }}
-                              >
-                                {t.subject || '(no subject)'}
-                              </span>
-                              {t.snippet && (
-                                <span className="truncate font-normal" style={{ color: g.textMuted }}>
-                                  — {t.snippet}
-                                </span>
-                              )}
-                            </div>
-
-                            {/* Attachment indicator */}
-                            {t.hasAttachments && (
-                              <Paperclip size={14} className="shrink-0" style={{ color: g.textMuted }} />
-                            )}
-
-                            {/* Right: Timestamp OR Hover Quick Actions */}
-                            <div className="flex shrink-0 items-center justify-end pl-2">
-                              <div
-                                onClick={(e) => e.stopPropagation()}
-                                onDoubleClick={(e) => e.stopPropagation()}
-                                className={`items-center gap-0.5 ${isHovered ? 'flex' : 'hidden group-hover:flex'}`}
-                              >
-                                <button
-                                  onClick={(e) => {
-                                    e.stopPropagation()
-                                    void archiveThreads(hoverTargetIds)
-                                  }}
-                                  className="rounded-full p-1.5 hover:bg-[var(--bg-hover)]"
-                                  style={{ color: g.textSec }}
-                                  title={isBulkHover ? `Archive ${hoverCount} selected` : 'Archive'}
-                                >
-                                  <Archive size={15} />
-                                </button>
-                                {hoverDelete !== 'none' && (
-                                  <button
-                                    onClick={(e) => {
-                                      e.stopPropagation()
-                                      void trashThreads(hoverTargetIds)
-                                    }}
-                                    className="rounded-full p-1.5 hover:bg-[var(--bg-hover)]"
-                                    style={{ color: g.textSec }}
-                                    title={isBulkHover ? `${hoverDeleteLabel}: ${hoverCount} selected` : hoverDeleteLabel}
-                                  >
-                                    <Trash2 size={15} />
-                                  </button>
-                                )}
-                                <button
-                                  onClick={(e) => {
-                                    e.stopPropagation()
-                                    if (isBulkHover) {
-                                      void setReadThreads(hoverTargetIds, anyBulkUnread)
-                                    } else {
-                                      void toggleReadThread(t.id, t.isRead)
-                                    }
-                                  }}
-                                  className="rounded-full p-1.5 hover:bg-[var(--bg-hover)]"
-                                  style={{ color: g.textSec }}
-                                  title={
-                                    isBulkHover
-                                      ? anyBulkUnread
-                                        ? `Mark ${hoverCount} selected as read`
-                                        : `Mark ${hoverCount} selected as unread`
-                                      : t.isRead
-                                        ? 'Mark as unread'
-                                        : 'Mark as read'
-                                  }
-                                >
-                                  <MailOpen size={15} />
-                                </button>
-                                <button
-                                  onClick={(e) => {
-                                    e.stopPropagation()
-                                    void snoozeThreads(hoverTargetIds, Date.now() + 24 * 3600_000, 'Tomorrow')
-                                  }}
-                                  className="rounded-full p-1.5 hover:bg-[var(--bg-hover)]"
-                                  style={{ color: g.textSec }}
-                                  title={
-                                    isBulkHover
-                                      ? `Snooze ${hoverCount} selected until tomorrow`
-                                      : 'Snooze until tomorrow'
-                                  }
-                                >
-                                  <Clock size={15} />
-                                </button>
-                              </div>
-                              <span
-                                className={`min-w-[58px] text-right text-[12px] ${isHovered ? 'hidden' : 'group-hover:hidden'}`}
-                                style={{
-                                  fontWeight: unread ? 700 : 400,
-                                  color: unread ? g.text : g.textMuted
-                                }}
-                              >
-                                {formatGmailDate(t.lastMessageAt)}
-                              </span>
-                            </div>
-                          </div>
-                        )
-                      })}
+                                const checked = checkedSet.has(t.id)
+                                const isSelected = splitPane && selectedThreadId === t.id
+                                const isBulkHover = checked && checkedThreadIds.length > 1
+                                const hoverCount = isBulkHover ? checkedThreadIds.length : 1
+                                const hoverDelete = isBulkHover
+                                  ? bulkDeleteAction
+                                  : deleteActionFor([t], accounts, activeMailbox)
+                                return (
+                                  <GmailThreadRow
+                                    key={t.id}
+                                    thread={t}
+                                    checked={checked}
+                                    isSelected={isSelected}
+                                    showAccountBadge={activeAccountIds.length !== 1}
+                                    isBulkHover={isBulkHover}
+                                    hoverCount={hoverCount}
+                                    hoverDelete={hoverDelete}
+                                    anyBulkUnread={isBulkHover ? anyBulkUnread : !t.isRead}
+                                    palette={g}
+                                    regionKey={regionKey}
+                                    onMouseEnter={onRowMouseEnter}
+                                    onMouseLeave={onRowMouseLeave}
+                                    actionsRef={rowActionsRef}
+                                  />
+                                )
+                              })}
                           </div>
                         )
                       })
@@ -2084,4 +2227,4 @@ export const GmailShell: React.FC<{
       </div>
     </div>
   )
-}
+})

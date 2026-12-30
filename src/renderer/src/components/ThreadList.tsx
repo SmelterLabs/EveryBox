@@ -1,4 +1,4 @@
-import { regionLocale } from '../../../shared/region'
+import { formatThreadListDate, regionLocale } from '../../../shared/region'
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useShallow } from 'zustand/react/shallow'
 import {
@@ -40,7 +40,13 @@ import { useInstantRowHover } from '../hooks/useInstantRowHover'
 import { dateGroupsKey, getDateGroupLabel } from '../utils/dateGroups'
 import { GMAIL_TRASH_NOTE, canEmptyFolder, deleteActionFor } from '../utils/gmailDelete'
 import { isMac } from '../utils/platform'
-import { folderDisplayName } from '../utils/messageFolder'
+import {
+  folderDisplayName,
+  isLocalOnlyDraft,
+  isOpenDraft,
+  LOCAL_ONLY_DRAFT_LABEL,
+  LOCAL_ONLY_DRAFT_TOOLTIP
+} from '../utils/messageFolder'
 import { buildReplyComposerState } from '../utils/replyHelper'
 import { resolveRowActionTargets } from '../utils/threadSelection'
 import { ContextMenu, type ContextMenuItem, type ContextMenuState } from './ContextMenu'
@@ -53,13 +59,7 @@ type SortField = 'date' | 'sender' | 'subject' | 'unread' | 'starred' | 'account
 type SortDir = 'desc' | 'asc'
 
 function formatTime(ms: number): string {
-  const d = new Date(ms)
-  const now = new Date()
-  const isToday = d.toDateString() === now.toDateString()
-  if (isToday) {
-    return d.toLocaleTimeString(regionLocale(), { hour: 'numeric', minute: '2-digit' })
-  }
-  return d.toLocaleDateString(regionLocale(), { month: 'short', day: 'numeric' })
+  return formatThreadListDate(ms)
 }
 
 function initials(name: string): string {
@@ -125,6 +125,33 @@ export function computeVirtualWindow(
   const bottomSpacerPx = Math.max(0, totalHeight - offsets[endIndex])
 
   return { startIndex, endIndex, topSpacerPx, bottomSpacerPx, totalHeight }
+}
+
+/**
+ * Pure offset-based scroll target computation for bringing item `index` into view
+ * inside a virtualized list without invoking `el.scrollIntoView()` (which triggers
+ * a forced synchronous layout). Returns `null` when the item is already fully visible.
+ */
+export function computeScrollTopForIndex(
+  heights: readonly number[],
+  index: number,
+  currentScrollTop: number,
+  viewportHeight: number
+): number | null {
+  if (index < 0 || index >= heights.length) return null
+  let top = 0
+  for (let i = 0; i < index; i++) top += heights[i]
+  const height = heights[index]
+  const safeViewport = viewportHeight > 0 ? viewportHeight : 640
+  const bottom = top + height
+  const curBottom = currentScrollTop + safeViewport
+  if (top < currentScrollTop) {
+    return top
+  }
+  if (bottom > curBottom) {
+    return Math.max(0, bottom - safeViewport)
+  }
+  return null
 }
 
 type VirtualListItem =
@@ -400,15 +427,24 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
 
   const scrollContainerRef = useRef<HTMLDivElement | null>(null)
   const measuredHeightsRef = useRef<Map<string, number>>(new Map())
+  const learnedBaseHeightRef = useRef<number | null>(null)
+  const plainThreadKeysRef = useRef<Set<string>>(new Set())
+  const itemElementsRef = useRef<Map<string, HTMLElement>>(new Map())
+  const elementKeyMapRef = useRef<WeakMap<Element, string>>(new WeakMap())
+  const itemRefCallbacksRef = useRef<Map<string, (el: HTMLElement | null) => void>>(new Map())
+  const itemResizeObserverRef = useRef<ResizeObserver | null>(null)
   const measureRafRef = useRef<number | null>(null)
+  const scrollRafRef = useRef<number | null>(null)
+  const latestScrollTopRef = useRef(0)
   const [scrollTop, setScrollTop] = useState(0)
   const [viewportHeight, setViewportHeight] = useState(640)
   const [measureVersion, setMeasureVersion] = useState(0)
 
   useEffect(() => {
     measuredHeightsRef.current.clear()
+    learnedBaseHeightRef.current = null
     setMeasureVersion((v) => v + 1)
-  }, [listDensity, width])
+  }, [listDensity, width, activeMailbox, activeFolderName])
 
   useEffect(() => {
     const el = scrollContainerRef.current
@@ -419,7 +455,13 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
     }
     updateHeight()
     if (typeof ResizeObserver === 'undefined') return
-    const ro = new ResizeObserver(updateHeight)
+    const ro = new ResizeObserver((entries) => {
+      const h = entries[0]?.contentRect?.height ?? el.clientHeight
+      if (h > 0) {
+        const rounded = Math.round(h)
+        setViewportHeight((prev) => (prev === rounded ? prev : rounded))
+      }
+    })
     ro.observe(el)
     return () => ro.disconnect()
   }, [activeMailbox])
@@ -428,6 +470,11 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
     return () => {
       if (measureRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
         cancelAnimationFrame(measureRafRef.current)
+        measureRafRef.current = null
+      }
+      if (scrollRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(scrollRafRef.current)
+        scrollRafRef.current = null
       }
     }
   }, [])
@@ -445,19 +492,65 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
     }
   }, [])
 
-  const measureItemElement = useCallback(
-    (itemKey: string, el: HTMLElement | null) => {
-      if (!el) return
-      const rect = el.getBoundingClientRect()
-      if (rect.height <= 0) return
-      const prev = measuredHeightsRef.current.get(itemKey)
-      if (prev === undefined || Math.abs(prev - rect.height) >= 1) {
-        measuredHeightsRef.current.set(itemKey, rect.height)
-        scheduleMeasureCommit()
+  // Single shared ResizeObserver measures mounted virtual rows asynchronously without forcing synchronous layouts
+  useEffect(() => {
+    if (typeof ResizeObserver === 'undefined') return
+    const ro = new ResizeObserver((entries) => {
+      let changed = false
+      for (const entry of entries) {
+        const key = elementKeyMapRef.current.get(entry.target)
+        if (!key) continue
+        const borderBox = entry.borderBoxSize
+        const nextHeight =
+          (Array.isArray(borderBox) ? borderBox[0]?.blockSize : (borderBox as { blockSize?: number } | undefined)?.blockSize) ||
+          entry.contentRect?.height ||
+          0
+        if (nextHeight <= 0) continue
+        const prev = measuredHeightsRef.current.get(key)
+        if (prev === undefined || Math.abs(prev - nextHeight) >= 1) {
+          measuredHeightsRef.current.set(key, nextHeight)
+          if (plainThreadKeysRef.current.has(key)) {
+            learnedBaseHeightRef.current = nextHeight
+          }
+          changed = true
+        }
       }
-    },
-    [scheduleMeasureCommit]
-  )
+      if (changed) scheduleMeasureCommit()
+    })
+    itemResizeObserverRef.current = ro
+    for (const el of itemElementsRef.current.values()) {
+      ro.observe(el)
+    }
+    return () => {
+      ro.disconnect()
+      itemResizeObserverRef.current = null
+    }
+  }, [scheduleMeasureCommit])
+
+  const getItemRefCallback = useCallback((itemKey: string) => {
+    let cb = itemRefCallbacksRef.current.get(itemKey)
+    if (!cb) {
+      cb = (el: HTMLElement | null) => {
+        const prevEl = itemElementsRef.current.get(itemKey)
+        if (prevEl && prevEl !== el) {
+          itemResizeObserverRef.current?.unobserve(prevEl)
+          elementKeyMapRef.current.delete(prevEl)
+          itemElementsRef.current.delete(itemKey)
+        }
+        if (el) {
+          if (prevEl !== el) {
+            elementKeyMapRef.current.set(el, itemKey)
+            itemElementsRef.current.set(itemKey, el)
+            itemResizeObserverRef.current?.observe(el)
+          }
+        } else {
+          itemRefCallbacksRef.current.delete(itemKey)
+        }
+      }
+      itemRefCallbacksRef.current.set(itemKey, cb)
+    }
+    return cb
+  }, [])
 
   const preDraftThreadIds = useMemo(
     () => new Set(preDrafts.filter((p) => p.status !== 'dismissed').map((p) => p.threadId)),
@@ -482,13 +575,16 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
 
   const virtualItemHeights = useMemo(() => {
     const measured = measuredHeightsRef.current
-    const baseThreadHeight = listDensity === 'compact' ? 40 : listDensity === 'comfortable' ? 62 : 82
-    return virtualItems.map((item) => {
-      const cached = measured.get(item.key)
-      if (cached !== undefined) return cached
-      if (item.kind === 'group') return 36
+    const defaultBaseHeight = listDensity === 'compact' ? 40 : listDensity === 'comfortable' ? 62 : 82
+    const baseThreadHeight = learnedBaseHeightRef.current ?? defaultBaseHeight
+    const plainKeys = new Set<string>()
+    const heights = virtualItems.map((item) => {
+      if (item.kind === 'group') {
+        return measured.get(item.key) ?? 36
+      }
       const t = item.thread
-      let est = baseThreadHeight
+      let isPlain = true
+      let extra = 0
       if (listDensity !== 'compact') {
         const aiMeta = threadAiMeta[t.id]
         const hasSignals = Boolean(
@@ -496,11 +592,22 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
             preDraftThreadIds.has(t.id) ||
             (aiMeta && aiMeta.needsReply && aiMeta.urgency >= 1)
         )
-        if (hasSignals) est += 24
-        if (t.signInCode) est += 30
+        if (hasSignals) {
+          extra += 24
+          isPlain = false
+        }
+        if (t.signInCode) {
+          extra += 30
+          isPlain = false
+        }
       }
-      return est
+      if (isPlain) plainKeys.add(item.key)
+      const cached = measured.get(item.key)
+      if (cached !== undefined) return cached
+      return baseThreadHeight + extra
     })
+    plainThreadKeysRef.current = plainKeys
+    return heights
   }, [virtualItems, listDensity, threadAiMeta, preDraftThreadIds, measureVersion])
 
   const virtualWindow = useMemo(
@@ -521,41 +628,37 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
   const virtualScrollSnapshotRef = useRef({
     virtualItems,
     virtualItemHeights,
-    viewportHeight
+    viewportHeight,
+    virtualWindow
   })
   virtualScrollSnapshotRef.current = {
     virtualItems,
     virtualItemHeights,
-    viewportHeight
+    viewportHeight,
+    virtualWindow
   }
 
+  // Offset-based scroll into view on J/K selection (avoids el.scrollIntoView() forced synchronous layouts)
   useEffect(() => {
     if (!selectedThreadId) return
+    const scroller = scrollContainerRef.current
+    if (!scroller) return
     const {
       virtualItems: latestItems,
       virtualItemHeights: latestHeights,
       viewportHeight: latestViewportHeight
     } = virtualScrollSnapshotRef.current
-    const el = document.querySelector(`[data-thread-id="${CSS.escape(selectedThreadId)}"]`)
-    if (el && typeof el.scrollIntoView === 'function') {
-      el.scrollIntoView({ block: 'nearest' })
-      return
-    }
-    const scroller = scrollContainerRef.current
-    if (!scroller) return
     const idx = latestItems.findIndex((item) => item.kind === 'thread' && item.thread.id === selectedThreadId)
     if (idx < 0) return
-    let top = 0
-    for (let i = 0; i < idx; i++) top += latestHeights[i]
-    const height = latestHeights[idx]
-    const curTop = scroller.scrollTop
-    const curBottom = curTop + (scroller.clientHeight || latestViewportHeight)
-    if (top < curTop) {
-      scroller.scrollTop = top
-      setScrollTop(top)
-    } else if (top + height > curBottom) {
-      const nextTop = Math.max(0, top + height - (scroller.clientHeight || latestViewportHeight))
+    const nextTop = computeScrollTopForIndex(
+      latestHeights,
+      idx,
+      scroller.scrollTop,
+      latestViewportHeight
+    )
+    if (nextTop !== null) {
       scroller.scrollTop = nextTop
+      latestScrollTopRef.current = nextTop
       setScrollTop(nextTop)
     }
   }, [selectedThreadId])
@@ -1555,8 +1658,27 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
           className="flex-1 overflow-y-auto px-2 py-2"
           {...listHoverContainerProps}
           onScroll={(e) => {
+            latestScrollTopRef.current = e.currentTarget.scrollTop
             listHoverContainerProps.onScroll()
-            setScrollTop(e.currentTarget.scrollTop)
+            if (scrollRafRef.current !== null) return
+            const flushScroll = () => {
+              scrollRafRef.current = null
+              const st = latestScrollTopRef.current
+              const {
+                virtualItemHeights: heights,
+                viewportHeight: vh,
+                virtualWindow: prevWin
+              } = virtualScrollSnapshotRef.current
+              const nextWin = computeVirtualWindow(heights, st, vh, 6)
+              if (nextWin.startIndex !== prevWin.startIndex || nextWin.endIndex !== prevWin.endIndex) {
+                setScrollTop(st)
+              }
+            }
+            if (typeof requestAnimationFrame === 'function') {
+              scrollRafRef.current = requestAnimationFrame(flushScroll)
+            } else {
+              flushScroll()
+            }
           }}
         >
           {(() => {
@@ -1594,7 +1716,7 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
                     return (
                       <div
                         key={item.key}
-                        ref={(el) => measureItemElement(item.key, el)}
+                        ref={getItemRefCallback(item.key)}
                         className="pb-1 pt-1.5 first:pt-0"
                       >
                         <button
@@ -1689,7 +1811,7 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
                 return (
                   <div
                     key={item.key}
-                    ref={(el) => measureItemElement(item.key, el)}
+                    ref={getItemRefCallback(item.key)}
                     className={listDensity === 'compact' ? 'pb-0.5' : 'pb-1'}
                   >
                     <div
@@ -1728,7 +1850,7 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
                           if (activeMailbox === 'drafts') {
                             const detail = await window.glassmail.getThread(t.id)
                             const msg =
-                              [...(detail?.messages || [])].reverse().find((m) => m.isDraft) ||
+                              [...(detail?.messages || [])].reverse().find(isOpenDraft) ||
                               detail?.messages[detail.messages.length - 1]
                             if (detail && msg) {
                               openComposer({
@@ -1899,6 +2021,15 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
                                   title="Unsent draft in this thread"
                                 >
                                   Draft
+                                </span>
+                              )}
+                              {t.hasDraft && isLocalOnlyDraft(t.id) && (
+                                <span
+                                  className="ml-1 shrink-0 text-[11px] font-normal leading-none"
+                                  style={{ color: 'var(--text-muted)' }}
+                                  title={LOCAL_ONLY_DRAFT_TOOLTIP}
+                                >
+                                  {LOCAL_ONLY_DRAFT_LABEL}
                                 </span>
                               )}
                               {t.messageCount > 1 && (
