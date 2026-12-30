@@ -8430,6 +8430,55 @@ export class GlassmailDB {
     }))
   }
 
+  /**
+   * Removes drafts the mail server never got once the same message has gone out some other way: a later message
+   * in Sent, to the same people, that begins with all of the draft's words. A draft with files stays.
+   */
+  removeSentLocalDrafts(accountId: string): number {
+    const drafts = this.db
+      .prepare(
+        `SELECT id, thread_id, subject, to_json, date, body_text FROM messages
+         WHERE account_id = ? AND folder_role = 'drafts' AND remote_id LIKE 'local-draft-%' AND has_attachments = 0`
+      )
+      .all(accountId) as { id: string; thread_id: string; subject: string; to_json: string | null; date: number; body_text: string | null }[]
+    // Quote marks, spaces and line breaks differ between a draft and its sent copy
+    const words = (text: string | null | undefined): string => (text || '').replace(/[^\p{L}\p{N}]/gu, '')
+    const sent = drafts.filter((draft) => {
+      const to = (JSON.parse(draft.to_json || '[]') as EmailAddress[]).map((a) => a.email || '')
+      const text = words(draft.body_text)
+      if (!text || to.length === 0) return false
+      return this.listSentCopyIds(accountId, draft.subject, to, draft.date).some((id) => {
+        const copy = this.db.prepare('SELECT body_text FROM messages WHERE id = ?').get(id) as { body_text: string | null }
+        return words(copy.body_text).startsWith(text)
+      })
+    })
+    if (sent.length === 0) return 0
+    this.removeLocalMessages(sent)
+    for (const draft of sent) this.clearDraftAttachmentPaths(`draft:${draft.thread_id}`, accountId)
+    this.markAccountMailChanged(accountId)
+    return sent.length
+  }
+
+  /**
+   * IMAP mail stored before ids carried UIDVALIDITY was stored again under its new id. Removes the old row where
+   * the new one is the same message: same folder, UID and Message-ID. Old ids alone can be shared by two folders.
+   */
+  removeOldImapCopies(accountId: string): number {
+    const rows = this.db
+      .prepare('SELECT id, thread_id, remote_id, folder_role, folder_name, message_id_header FROM messages WHERE account_id = ?')
+      .all(accountId) as Record<'id' | 'thread_id' | 'remote_id' | 'folder_role' | 'folder_name' | 'message_id_header', string>[]
+    const isNew = (id: string): boolean => id.startsWith(`${accountId}|imap-v`)
+    const key = (r: (typeof rows)[number]): string =>
+      JSON.stringify([r.remote_id, r.folder_role, r.folder_name, r.message_id_header])
+    const current = new Set(rows.filter((r) => isNew(r.id)).map(key))
+    const old = rows.filter(
+      (r) => r.message_id_header && r.id.startsWith(`${accountId}|imap-`) && !isNew(r.id) && current.has(key(r))
+    )
+    for (let i = 0; i < old.length; i += 400) this.removeLocalMessages(old.slice(i, i + 400))
+    if (old.length > 0) this.markAccountMailChanged(accountId)
+    return old.length
+  }
+
   /** Sent messages of this account with this subject to all these addresses, dated from `since` on. */
   listSentCopyIds(accountId: string, subject: string, to: string[], since: number): string[] {
     const rows = this.db

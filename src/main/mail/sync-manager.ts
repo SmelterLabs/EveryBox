@@ -953,6 +953,7 @@ export class SyncManager {
         const res = await syncImapAccount(account, this.secrets, this.db, 50, inbox)
         synced = res.synced
       }
+      this.db.removeSentLocalDrafts(accountId)
 
       const touchedThreadIds = this.db.endSyncThreadCapture(accountId)
       const syncMutatedMail =

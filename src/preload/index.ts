@@ -224,7 +224,7 @@ const api = {
     ipcRenderer.invoke('mail:send', payload),
   saveDraft: (
     payload: SendEmailPayload
-  ): Promise<{ ok: boolean; draftId?: string; draftThreadId?: string; draftRemoteId?: string; error?: string }> =>
+  ): Promise<{ ok: boolean; draftId?: string; draftThreadId?: string; draftRemoteId?: string; localOnly?: boolean; error?: string }> =>
     ipcRenderer.invoke('mail:save-draft', payload),
   getComposerAutosave: (draftKey: string, accountId?: string): Promise<ComposerAutosave | null> =>
     ipcRenderer.invoke('composer:autosave-get', draftKey, accountId),
