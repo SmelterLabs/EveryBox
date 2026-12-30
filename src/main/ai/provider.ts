@@ -1,8 +1,9 @@
 import { execFile, spawn } from 'child_process'
-import { randomUUID } from 'crypto'
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'fs'
+import { createHash, randomUUID } from 'crypto'
+import { constants as fsConstants, existsSync, mkdirSync, rmSync, writeFileSync } from 'fs'
+import { access, readdir, readFile } from 'fs/promises'
 import { homedir, tmpdir } from 'os'
-import { dirname, join } from 'path'
+import { dirname, isAbsolute, join, win32 } from 'path'
 import { promisify } from 'util'
 import type { AISettings, DiscoveredModel, LocalAIStatus } from '../../shared/types'
 import {
@@ -15,7 +16,7 @@ import {
 } from '../../../packages/shared/src/anthropic'
 import type { SecretStore } from '../security/secrets'
 import type { AIImageInput } from './images'
-import { POWERSHELL_EXE, TASKKILL_EXE, WHERE_EXE, pickCliCandidate } from '../security/guards'
+import { REG_EXE, TASKKILL_EXE, pickCliCandidate } from '../security/guards'
 
 const execFileAsync = promisify(execFile)
 const SAFE_CLI_MODEL_RE = /^[a-zA-Z0-9._:/-]{1,100}$/
@@ -76,17 +77,168 @@ export function getSharedClaudeCliWorkdir(): { dir: string; emptyMcpConfig: stri
 // name both look there first) and the app's own folder.
 const untrustedCliDirs = (): string[] => [process.cwd(), dirname(process.execPath)]
 
+const CLI_PATH_SCAN_TTL_MS = 60_000
+
+interface ScannedPathDir {
+  dir: string
+  files: Map<string, string>
+}
+
+interface CliPathScanCacheEntry {
+  cacheKey: string
+  dirs: ScannedPathDir[]
+  expiresAt: number
+}
+
+let cliPathScanCache: CliPathScanCacheEntry | null = null
+let cliPathScanInFlight: { cacheKey: string; promise: Promise<ScannedPathDir[]> } | null = null
+
+export function resetCliPathScanCache(): void {
+  cliPathScanCache = null
+  cliPathScanInFlight = null
+}
+
+function getEnvPath(): string {
+  return process.env.PATH || process.env.Path || ''
+}
+
+function getEnvPathext(): string {
+  return process.env.PATHEXT || '.COM;.EXE;.BAT;.CMD'
+}
+
+function normalizePathDirKey(dir: string, isWin: boolean): string {
+  const cleaned = dir.trim().replace(/^"(.*)"$/, '$1').replace(/[\\/]+$/, '')
+  return isWin ? cleaned.replace(/\//g, '\\').toLowerCase() : cleaned
+}
+
+function getTrustedPathDirs(envPath: string, untrustedDirs: string[], isWin: boolean): string[] {
+  const delimiter = isWin ? ';' : ':'
+  const untrustedKeys = new Set<string>()
+  for (const rawDir of untrustedDirs) {
+    if (!rawDir) continue
+    untrustedKeys.add(normalizePathDirKey(rawDir, isWin))
+  }
+
+  const seen = new Set<string>()
+  const trusted: string[] = []
+  for (const rawEntry of envPath.split(delimiter)) {
+    const unquoted = rawEntry.trim().replace(/^"(.*)"$/, '$1').trim()
+    if (!unquoted) continue
+    // Only scan absolute PATH directories; relative entries (such as ".") depend on cwd and are never trusted.
+    const isAbs = isWin ? /^[a-zA-Z]:[\\/]|^[\\/]/.test(unquoted) : isAbsolute(unquoted)
+    if (!isAbs) continue
+    const key = normalizePathDirKey(unquoted, isWin)
+    if (!key || untrustedKeys.has(key) || seen.has(key)) continue
+    seen.add(key)
+    trusted.push(unquoted)
+  }
+  return trusted
+}
+
+async function getScannedPathDirs(
+  envPath = getEnvPath(),
+  untrustedDirs = untrustedCliDirs(),
+  isWin = process.platform === 'win32'
+): Promise<ScannedPathDir[]> {
+  const trustedDirs = getTrustedPathDirs(envPath, untrustedDirs, isWin)
+  const cacheKey = `${isWin ? 'win32' : 'posix'}\0${trustedDirs.join('\0')}`
+  const now = Date.now()
+  if (cliPathScanCache && cliPathScanCache.cacheKey === cacheKey && now < cliPathScanCache.expiresAt) {
+    return cliPathScanCache.dirs
+  }
+  if (cliPathScanInFlight && cliPathScanInFlight.cacheKey === cacheKey) {
+    return cliPathScanInFlight.promise
+  }
+
+  const scanPromise = Promise.all(
+    trustedDirs.map(async (dir): Promise<ScannedPathDir> => {
+      try {
+        const entries = await readdir(dir, { withFileTypes: true })
+        const files = new Map<string, string>()
+        for (const entry of entries) {
+          if (entry.isDirectory()) continue
+          const name = entry.name
+          if (!name || name === '.' || name === '..' || /[\\/]/.test(name)) continue
+          const key = isWin ? name.toLowerCase() : name
+          if (!files.has(key)) files.set(key, name)
+        }
+        return { dir, files }
+      } catch {
+        return { dir, files: new Map<string, string>() }
+      }
+    })
+  ).then((dirs) => {
+    cliPathScanCache = {
+      cacheKey,
+      dirs,
+      expiresAt: Date.now() + CLI_PATH_SCAN_TTL_MS
+    }
+    return dirs
+  })
+
+  cliPathScanInFlight = { cacheKey, promise: scanPromise }
+  try {
+    return await scanPromise
+  } finally {
+    if (cliPathScanInFlight?.promise === scanPromise) {
+      cliPathScanInFlight = null
+    }
+  }
+}
+
+export async function lookupCliOnPath(
+  cmd: string,
+  opts?: { envPath?: string; envPathext?: string; untrustedDirs?: string[]; platform?: NodeJS.Platform }
+): Promise<{ executable: string; isCmdShim: boolean } | undefined> {
+  const trimmed = cmd.trim()
+  if (!trimmed || trimmed === '.' || trimmed === '..' || /[\\/]/.test(trimmed)) return undefined
+  const isWin = (opts?.platform ?? process.platform) === 'win32'
+  const untrustedDirs = opts?.untrustedDirs ?? untrustedCliDirs()
+  const scannedDirs = await getScannedPathDirs(opts?.envPath ?? getEnvPath(), untrustedDirs, isWin)
+
+  if (isWin) {
+    const rawExts = (opts?.envPathext ?? getEnvPathext())
+      .split(';')
+      .map((e) => e.trim().toLowerCase())
+      .filter((e) => e.startsWith('.'))
+    const exts = Array.from(new Set(rawExts.length > 0 ? rawExts : ['.com', '.exe', '.bat', '.cmd']))
+    const lowerCmd = trimmed.toLowerCase()
+    const hasExt = exts.some((ext) => lowerCmd.endsWith(ext))
+    const matches: string[] = []
+    for (const { dir, files } of scannedDirs) {
+      if (hasExt) {
+        const actual = files.get(lowerCmd)
+        if (actual) matches.push(win32.join(dir, actual))
+      } else {
+        for (const ext of exts) {
+          const actual = files.get(`${lowerCmd}${ext}`)
+          if (actual) matches.push(win32.join(dir, actual))
+        }
+      }
+    }
+    return pickCliCandidate(matches.join('\n'), untrustedDirs)
+  }
+
+  for (const { dir, files } of scannedDirs) {
+    const actual = files.get(trimmed)
+    if (!actual || actual === '.' || actual === '..' || /[\\/]/.test(actual)) continue
+    const cleanDir = dir.replace(/\/+$/, '')
+    const fullPath = cleanDir ? `${cleanDir}/${actual}` : `/${actual}`
+    try {
+      await access(fullPath, fsConstants.X_OK)
+      return { executable: fullPath, isCmdShim: false }
+    } catch {
+      // not executable
+    }
+  }
+  return undefined
+}
+
 async function resolveCliBinary(cmd: string): Promise<{ executable: string; isCmdShim: boolean }> {
   if (process.platform !== 'win32') {
     return { executable: cmd, isCmdShim: false }
   }
-  const out = await new Promise<string>((resolve) => {
-    // nosemgrep: javascript.lang.security.detect-child-process.detect-child-process -- fixed absolute path to where.exe, not user input
-    execFile(WHERE_EXE, [cmd], { encoding: 'utf8', windowsHide: true, timeout: 3000 }, (err, stdout) => {
-      resolve(err ? '' : String(stdout || ''))
-    })
-  })
-  const found = pickCliCandidate(out, untrustedCliDirs())
+  const found = await lookupCliOnPath(cmd)
   if (!found) throw new Error(`${cmd} was not found on PATH.`)
   return found
 }
@@ -591,52 +743,71 @@ export interface AICompletionResult {
   usedCloudFailover?: boolean
 }
 
+const WINDOWS_DISPLAY_CLASS_KEY =
+  'HKLM\\SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}'
+const GPU_VIRTUAL_ADAPTER_RE = /Microsoft Basic|Virtual|Indirect|Parsec|Remote|Meta|Citrix/i
+const GPU_PREFERRED_RE = /NVIDIA|GeForce|RTX|GTX|Radeon RX|Intel\(R\) Arc/i
+
+export function parseWindowsGpuDriverDesc(regOutput: string): string | null {
+  if (!regOutput) return null
+  const names: string[] = []
+  for (const line of regOutput.split(/\r?\n/)) {
+    const match = line.match(/^\s*DriverDesc\s+REG_(?:SZ|EXPAND_SZ)\s+(.+?)\s*$/i)
+    if (!match) continue
+    const name = match[1].trim()
+    if (!name || GPU_VIRTUAL_ADAPTER_RE.test(name)) continue
+    names.push(name)
+  }
+  const preferred = names.find((n) => GPU_PREFERRED_RE.test(n)) || names[0] || null
+  return preferred ? preferred.replace(/^NVIDIA\s+GeForce\s+/i, '').trim() : null
+}
+
 let cachedGpuName: string | null | undefined
+let pendingGpuNamePromise: Promise<string | null> | null = null
+
+export function resetGpuNameCache(): void {
+  cachedGpuName = undefined
+  pendingGpuNamePromise = null
+}
 
 async function detectGpuName(): Promise<string | null> {
   if (cachedGpuName !== undefined) return cachedGpuName
-  try {
-    if (process.platform === 'win32') {
-      const { stdout } = await execFileAsync(
-        // nosemgrep: javascript.lang.security.detect-child-process.detect-child-process -- fixed absolute path to Windows PowerShell, not user input
-        POWERSHELL_EXE,
-        [
-          '-NoProfile',
-          '-Command',
-          'Get-CimInstance Win32_VideoController | Select-Object -ExpandProperty Name'
-        ],
-        { timeout: 3000, windowsHide: true }
-      )
-      const names = stdout
-        .split(/\r?\n/)
-        .map((s) => s.trim())
-        .filter(Boolean)
-        .filter((n) => !/Microsoft Basic|Virtual|Indirect|Parsec|Remote|Meta|Citrix/i.test(n))
-
-      const preferred =
-        names.find((n) => /NVIDIA|GeForce|RTX|GTX|Radeon RX|Intel\(R\) Arc/i.test(n)) || names[0] || null
-      cachedGpuName = preferred ? preferred.replace(/^NVIDIA\s+GeForce\s+/i, '').trim() : null
-      return cachedGpuName
+  if (pendingGpuNamePromise) return pendingGpuNamePromise
+  pendingGpuNamePromise = (async () => {
+    try {
+      if (process.platform === 'win32') {
+        const { stdout } = await execFileAsync(
+          // nosemgrep: javascript.lang.security.detect-child-process.detect-child-process -- fixed absolute path to reg.exe, not user input
+          REG_EXE,
+          ['query', WINDOWS_DISPLAY_CLASS_KEY, '/s', '/v', 'DriverDesc'],
+          { timeout: 2000, windowsHide: true }
+        )
+        cachedGpuName = parseWindowsGpuDriverDesc(stdout)
+        return cachedGpuName
+      }
+    } catch {
+      // ignore
     }
-  } catch {
-    // ignore
-  }
-  cachedGpuName = null
-  return null
+    cachedGpuName = null
+    return null
+  })().finally(() => {
+    pendingGpuNamePromise = null
+  })
+  return pendingGpuNamePromise
 }
 
-async function hasExecutableOnPath(cmd: string): Promise<boolean> {
-  if (process.platform === 'win32') {
-    // nosemgrep: javascript.lang.security.detect-child-process.detect-child-process -- fixed absolute path to where.exe, not user input
-    const { stdout } = await execFileAsync(WHERE_EXE, [cmd], { timeout: 1500, windowsHide: true }).catch(() => ({ stdout: '' }))
-    return pickCliCandidate(stdout, untrustedCliDirs()) !== undefined
-  }
+async function fileExistsAsync(path: string): Promise<boolean> {
+  if (!path) return false
   try {
-    await execFileAsync('which', [cmd], { timeout: 1500, windowsHide: true })
+    await access(path)
     return true
   } catch {
     return false
   }
+}
+
+async function hasExecutableOnPath(cmd: string): Promise<boolean> {
+  return (await lookupCliOnPath(cmd)) !== undefined
 }
 
 async function isOllamaInstalledLocally(): Promise<boolean> {
@@ -644,10 +815,11 @@ async function isOllamaInstalledLocally(): Promise<boolean> {
   if (process.platform === 'win32') {
     const localAppData = process.env.LOCALAPPDATA || ''
     const candidates = [
-      join(localAppData, 'Programs', 'Ollama', 'ollama.exe'),
+      localAppData ? join(localAppData, 'Programs', 'Ollama', 'ollama.exe') : '',
       'C:\\Program Files\\Ollama\\ollama.exe'
-    ]
-    if (candidates.some((p) => p && existsSync(p))) return true
+    ].filter(Boolean)
+    const checks = await Promise.all(candidates.map(fileExistsAsync))
+    if (checks.some(Boolean)) return true
   }
   return false
 }
@@ -657,13 +829,28 @@ async function isLmStudioInstalledLocally(): Promise<boolean> {
   if (process.platform === 'win32') {
     const localAppData = process.env.LOCALAPPDATA || ''
     const candidates = [
-      join(localAppData, 'Programs', 'LM Studio', 'LM Studio.exe'),
-      join(localAppData, 'LM-Studio', 'LM Studio.exe'),
+      localAppData ? join(localAppData, 'Programs', 'LM Studio', 'LM Studio.exe') : '',
+      localAppData ? join(localAppData, 'LM-Studio', 'LM Studio.exe') : '',
       'C:\\Program Files\\LM Studio\\LM Studio.exe'
-    ]
-    if (candidates.some((p) => p && existsSync(p))) return true
+    ].filter(Boolean)
+    const checks = await Promise.all(candidates.map(fileExistsAsync))
+    if (checks.some(Boolean)) return true
   }
   return false
+}
+
+// Prefer IPv4 loopback during local server probes to avoid Windows IPv6 ::1 connection refusal jitter.
+function toIpv4LoopbackProbeUrl(url: string): string {
+  try {
+    const parsed = new URL(url)
+    if (parsed.hostname.toLowerCase() === 'localhost') {
+      parsed.hostname = '127.0.0.1'
+      return `${parsed.origin}${parsed.pathname}`.replace(/\/$/, '')
+    }
+  } catch {
+    // keep original
+  }
+  return url
 }
 
 // A server address read the way the settings check reads it (newRemoteAiHosts), so mail goes to the
@@ -752,15 +939,27 @@ let localOpenAiProbeCache: {
   expiresAt: number
 } | null = null
 
+const DETECT_LOCAL_AI_TTL_MS = 5 * 60_000
+const DETECT_LOCAL_AI_FAILURE_TTL_MS = 60_000
+const detectLocalAICache = new Map<string, { status: LocalAIStatus; expiresAt: number }>()
+const detectLocalAIInFlight = new Map<string, Promise<LocalAIStatus>>()
+
+export function invalidateLocalAIDetectionCache(): void {
+  detectLocalAICache.clear()
+  detectLocalAIInFlight.clear()
+}
+
 export function invalidateLocalOpenAiProbeCache(): void {
   localOpenAiProbeCache = null
+  detectLocalAICache.clear()
 }
 
 // Mail only ever goes to the saved address. The well-known ports are scanned only by the explicit
 // Detect action in Settings (`detect`), which offers what it finds for the person to save.
 async function probeOpenAiCompatibleServer(
   configuredUrl?: string,
-  detect = false
+  detect = false,
+  onTimeoutOrFailure?: () => void
 ): Promise<LocalOpenAiProbeResult> {
   const configuredKey = normalizeServerUrl(configuredUrl, '')
   if (
@@ -778,18 +977,24 @@ async function probeOpenAiCompatibleServer(
     'http://127.0.0.1:8000',
     'http://127.0.0.1:8081'
   ]
-  const candidates = configuredKey ? [configuredKey] : []
+  const candidates: string[] = configuredKey ? [configuredKey] : []
+  const seenProbeUrls = new Set(candidates.map(toIpv4LoopbackProbeUrl))
   for (const d of detect ? defaults : []) {
-    if (!candidates.includes(d)) candidates.push(d)
+    const probeUrl = toIpv4LoopbackProbeUrl(d)
+    if (!seenProbeUrls.has(probeUrl)) {
+      seenProbeUrls.add(probeUrl)
+      candidates.push(d)
+    }
   }
 
-  for (const base of candidates) {
+  const probeOne = async (base: string): Promise<LocalOpenAiProbeResult | null> => {
+    const probeBase = toIpv4LoopbackProbeUrl(base)
     try {
-      const res = await fetch(`${base}/v1/models`, {
+      const res = await fetch(`${probeBase}/v1/models`, {
         redirect: 'manual',
         signal: AbortSignal.timeout(1200)
       })
-      if (!res.ok) continue
+      if (!res.ok) return null
       const data = (await res.json()) as {
         data?: {
           id: string
@@ -797,7 +1002,7 @@ async function probeOpenAiCompatibleServer(
           meta?: { size?: number; n_params?: number }
         }[]
       }
-      if (!Array.isArray(data.data)) continue
+      if (!Array.isArray(data.data)) return null
       const models: DiscoveredModel[] = data.data.map((m) => ({
         id: m.id,
         sizeBytes: m.meta?.size,
@@ -809,18 +1014,26 @@ async function probeOpenAiCompatibleServer(
         : ownedBy.includes('vllm')
           ? 'vLLM'
           : 'Local OpenAI Server'
-      const result: LocalOpenAiProbeResult = { running: true, urlUsed: base, serverName, models }
-      if (base === configuredKey) {
-        localOpenAiProbeCache = {
-          configuredKey,
-          result,
-          expiresAt: Date.now() + LOCAL_PROBE_TTL_MS
-        }
+      return { running: true, urlUsed: base, serverName, models }
+    } catch (err) {
+      if (err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError')) {
+        onTimeoutOrFailure?.()
       }
-      return result
-    } catch {
-      // try next candidate
+      return null
     }
+  }
+
+  const results = await Promise.all(candidates.map(probeOne))
+  const winner = results.find((r): r is LocalOpenAiProbeResult => r !== null)
+  if (winner) {
+    if (winner.urlUsed === configuredKey) {
+      localOpenAiProbeCache = {
+        configuredKey,
+        result: winner,
+        expiresAt: Date.now() + LOCAL_PROBE_TTL_MS
+      }
+    }
+    return winner
   }
 
   const fallback: LocalOpenAiProbeResult = {
@@ -837,7 +1050,11 @@ async function probeOpenAiCompatibleServer(
   return fallback
 }
 
-function readClaudeCliTierVersions(): { sonnet: string | null; haiku: string | null; opus: string | null } {
+async function readClaudeCliTierVersions(): Promise<{
+  sonnet: string | null
+  haiku: string | null
+  opus: string | null
+}> {
   const result: { sonnet: string | null; haiku: string | null; opus: string | null } = {
     sonnet: null,
     haiku: null,
@@ -845,8 +1062,7 @@ function readClaudeCliTierVersions(): { sonnet: string | null; haiku: string | n
   }
   try {
     const claudeJsonPath = join(homedir(), '.claude.json')
-    if (!existsSync(claudeJsonPath)) return result
-    const raw = readFileSync(claudeJsonPath, 'utf8')
+    const raw = await readFile(claudeJsonPath, 'utf8')
     const best: Record<'sonnet' | 'haiku' | 'opus', [number, number] | null> = {
       sonnet: null,
       haiku: null,
@@ -872,11 +1088,13 @@ function readClaudeCliTierVersions(): { sonnet: string | null; haiku: string | n
   return result
 }
 
-async function fetchAntigravityCliModels(): Promise<DiscoveredModel[]> {
+async function fetchAntigravityCliModels(
+  resolvedAgy?: { executable: string; isCmdShim: boolean }
+): Promise<{ models: DiscoveredModel[]; failed: boolean }> {
   try {
-    const { executable, isCmdShim } = await resolveCliBinary('agy')
+    const { executable, isCmdShim } = resolvedAgy ?? (await resolveCliBinary('agy'))
     // A .cmd launcher is refused for drafts too, and its timeout would end only cmd.exe.
-    if (isCmdShim) return []
+    if (isCmdShim) return { models: [], failed: false }
     const { stdout } = await execFileAsync(executable, ['models'], {
       timeout: 4500,
       windowsHide: true
@@ -892,20 +1110,23 @@ async function fetchAntigravityCliModels(): Promise<DiscoveredModel[]> {
       seen.add(id)
       out.push({ id, label: labelRaw?.trim() || id })
     }
-    return out
+    return { models: out, failed: false }
   } catch {
-    return []
+    return { models: [], failed: true }
   }
 }
 
-async function fetchGrokModels(apiKey: string | null): Promise<DiscoveredModel[]> {
+async function fetchGrokModels(apiKey: string | null, onFailure?: () => void): Promise<DiscoveredModel[]> {
   if (!apiKey) return []
   try {
     const res = await fetch('https://api.x.ai/v1/models', {
       headers: { Authorization: `Bearer ${apiKey}` },
       signal: AbortSignal.timeout(2500)
     })
-    if (!res.ok) return []
+    if (!res.ok) {
+      onFailure?.()
+      return []
+    }
     const data = (await res.json()) as { data?: { id: string; created?: number }[] }
     return (data.data || [])
       .filter((m) => !/image|imagine|embed|tts|audio/i.test(m.id))
@@ -913,15 +1134,15 @@ async function fetchGrokModels(apiKey: string | null): Promise<DiscoveredModel[]
       .slice(0, 30)
       .map((m) => ({ id: m.id }))
   } catch {
+    onFailure?.()
     return []
   }
 }
 
-function readCodexCliModels(): DiscoveredModel[] {
+async function readCodexCliModels(): Promise<DiscoveredModel[]> {
   try {
     const cachePath = join(homedir(), '.codex', 'models_cache.json')
-    if (!existsSync(cachePath)) return []
-    const parsed = JSON.parse(readFileSync(cachePath, 'utf8')) as {
+    const parsed = JSON.parse(await readFile(cachePath, 'utf8')) as {
       models?: { slug?: string; display_name?: string; visibility?: string }[]
     }
     const seen = new Set<string>()
@@ -938,29 +1159,36 @@ function readCodexCliModels(): DiscoveredModel[] {
   }
 }
 
-async function fetchAnthropicModels(apiKey: string | null): Promise<DiscoveredModel[]> {
+async function fetchAnthropicModels(apiKey: string | null, onFailure?: () => void): Promise<DiscoveredModel[]> {
   if (!apiKey) return []
   try {
     const res = await fetch('https://api.anthropic.com/v1/models?limit=40', {
       headers: { 'x-api-key': apiKey, 'anthropic-version': '2023-06-01' },
       signal: AbortSignal.timeout(2500)
     })
-    if (!res.ok) return []
+    if (!res.ok) {
+      onFailure?.()
+      return []
+    }
     const data = (await res.json()) as { data?: { id: string; display_name?: string }[] }
     return (data.data || []).map((m) => ({ id: m.id, label: m.display_name || m.id }))
   } catch {
+    onFailure?.()
     return []
   }
 }
 
-async function fetchOpenAiModels(apiKey: string | null): Promise<DiscoveredModel[]> {
+async function fetchOpenAiModels(apiKey: string | null, onFailure?: () => void): Promise<DiscoveredModel[]> {
   if (!apiKey) return []
   try {
     const res = await fetch('https://api.openai.com/v1/models', {
       headers: { Authorization: `Bearer ${apiKey}` },
       signal: AbortSignal.timeout(2500)
     })
-    if (!res.ok) return []
+    if (!res.ok) {
+      onFailure?.()
+      return []
+    }
     const data = (await res.json()) as { data?: { id: string; created?: number }[] }
     return (data.data || [])
       .filter((m) => /^(gpt-|o[134]-|o[134]$|chatgpt-)/i.test(m.id) && !/audio|realtime|transcribe|tts|image|search|embed/i.test(m.id))
@@ -968,18 +1196,22 @@ async function fetchOpenAiModels(apiKey: string | null): Promise<DiscoveredModel
       .slice(0, 30)
       .map((m) => ({ id: m.id }))
   } catch {
+    onFailure?.()
     return []
   }
 }
 
-async function fetchGeminiModels(apiKey: string | null): Promise<DiscoveredModel[]> {
+async function fetchGeminiModels(apiKey: string | null, onFailure?: () => void): Promise<DiscoveredModel[]> {
   if (!apiKey) return []
   try {
     const res = await fetch('https://generativelanguage.googleapis.com/v1beta/models?pageSize=50', {
       headers: { 'x-goog-api-key': apiKey },
       signal: AbortSignal.timeout(2500)
     })
-    if (!res.ok) return []
+    if (!res.ok) {
+      onFailure?.()
+      return []
+    }
     const data = (await res.json()) as {
       models?: { name: string; displayName?: string; supportedGenerationMethods?: string[] }[]
     }
@@ -991,18 +1223,33 @@ async function fetchGeminiModels(apiKey: string | null): Promise<DiscoveredModel
       }))
       .slice(0, 30)
   } catch {
+    onFailure?.()
     return []
   }
+}
+
+function fingerprintSecret(secret: string | null): string {
+  if (!secret) return ''
+  return createHash('sha256').update(secret).digest('hex').slice(0, 12)
+}
+
+export interface DetectLocalAIOptions {
+  localOpenAiUrl?: string
+  ollamaUrl?: string
+  lmStudioUrl?: string
+  forceRefresh?: boolean
+  force?: boolean
 }
 
 export async function detectLocalAI(
   settings: AISettings,
   secrets?: SecretStore,
-  overrides?: { localOpenAiUrl?: string; ollamaUrl?: string; lmStudioUrl?: string }
+  overrides?: DetectLocalAIOptions
 ): Promise<LocalAIStatus> {
   const ollamaUrlUsed = normalizeOllamaUrl(overrides?.ollamaUrl ?? settings.ollamaUrl)
   const lmStudioUrlUsed = normalizeLmStudioUrl(overrides?.lmStudioUrl ?? settings.lmStudioUrl)
   const localServerOverride = overrides?.localOpenAiUrl ?? settings.localOpenAiUrl
+  const forceRefresh = overrides?.forceRefresh === true || overrides?.force === true
 
   const anthropicKey = secrets?.get('ai_key:anthropic') ?? null
   const geminiKey = secrets?.get('ai_key:gemini') ?? null
@@ -1011,99 +1258,168 @@ export async function detectLocalAI(
   const jevKey = secrets?.get('ai_key:jev') ?? null
   const openrouterKey = secrets?.get('ai_key:openrouter') ?? null
 
-  const [
-    gpuName,
-    localServerCheck,
-    ollamaCheck,
-    lmStudioCheck,
-    ollamaInstalledLocal,
-    lmStudioInstalledLocal,
-    claudeCliAvailable,
-    codexCliAvailable,
-    antigravityCliAvailable,
-    anthropicModels,
-    geminiModels,
-    openaiModels,
-    grokModels
-  ] = await Promise.all([
-    detectGpuName(),
-    probeOpenAiCompatibleServer(localServerOverride, true),
-    (async (): Promise<{ running: boolean; models: DiscoveredModel[] }> => {
-      try {
-        const res = await fetch(`${ollamaUrlUsed}/api/tags`, {
-          redirect: 'manual',
-          signal: AbortSignal.timeout(1500)
-        })
-        if (!res.ok) return { running: false, models: [] }
-        return { running: true, models: readOllamaModels((await res.json()) as { models?: OllamaTag[] }) }
-      } catch {
-        return { running: false, models: [] }
-      }
-    })(),
-    (async (): Promise<{ running: boolean; models: DiscoveredModel[] }> => {
-      try {
-        const res = await fetch(`${lmStudioUrlUsed}/v1/models`, {
-          redirect: 'manual',
-          signal: AbortSignal.timeout(1500)
-        })
-        if (!res.ok) return { running: false, models: [] }
-        const data = (await res.json()) as { data?: { id: string }[] }
-        const models: DiscoveredModel[] = (data.data || []).map((m) => ({ id: m.id }))
-        return { running: true, models }
-      } catch {
-        return { running: false, models: [] }
-      }
-    })(),
-    isOllamaInstalledLocally(),
-    isLmStudioInstalledLocally(),
-    hasExecutableOnPath('claude'),
-    hasExecutableOnPath('codex'),
-    hasExecutableOnPath('agy'),
-    fetchAnthropicModels(anthropicKey),
-    fetchGeminiModels(geminiKey),
-    fetchOpenAiModels(openaiKey),
-    fetchGrokModels(grokKey)
+  const cacheKey = JSON.stringify([
+    ollamaUrlUsed,
+    lmStudioUrlUsed,
+    normalizeServerUrl(localServerOverride, ''),
+    fingerprintSecret(anthropicKey),
+    fingerprintSecret(geminiKey),
+    fingerprintSecret(openaiKey),
+    fingerprintSecret(grokKey),
+    fingerprintSecret(jevKey),
+    fingerprintSecret(openrouterKey)
   ])
 
-  const claudeCliTierVersions = claudeCliAvailable
-    ? readClaudeCliTierVersions()
-    : { sonnet: null, haiku: null, opus: null }
-  const codexCliModels = codexCliAvailable ? readCodexCliModels() : []
-  const antigravityCliModels = antigravityCliAvailable ? await fetchAntigravityCliModels() : []
+  if (forceRefresh) {
+    detectLocalAICache.delete(cacheKey)
+    localOpenAiProbeCache = null
+    resetCliPathScanCache()
+  } else {
+    const cached = detectLocalAICache.get(cacheKey)
+    if (cached && Date.now() < cached.expiresAt) {
+      return cached.status
+    }
+    const existing = detectLocalAIInFlight.get(cacheKey)
+    if (existing) return existing
+  }
 
-  return {
-    gpuName,
-    localServerRunning: localServerCheck.running,
-    localServerName: localServerCheck.serverName,
-    localServerUrlUsed: localServerCheck.urlUsed,
-    localServerModels: localServerCheck.models,
-    ollamaInstalled: ollamaCheck.running || ollamaInstalledLocal,
-    ollamaRunning: ollamaCheck.running,
-    ollamaUrlUsed,
-    ollamaModels: ollamaCheck.models,
-    lmStudioInstalled: lmStudioCheck.running || lmStudioInstalledLocal,
-    lmStudioRunning: lmStudioCheck.running,
-    lmStudioUrlUsed,
-    lmStudioModels: lmStudioCheck.models,
-    claudeCliAvailable,
-    claudeCliTierVersions,
-    codexCliAvailable,
-    codexCliModels,
-    antigravityCliAvailable,
-    antigravityCliModels,
-    apiKeysConfigured: {
-      anthropic: Boolean(anthropicKey),
-      gemini: Boolean(geminiKey),
-      openai: Boolean(openaiKey),
-      grok: Boolean(grokKey),
-      jev: Boolean(jevKey),
-      openrouter: Boolean(openrouterKey)
-    },
-    cloudModels: {
-      anthropic: anthropicModels,
-      gemini: geminiModels,
-      openai: openaiModels,
-      grok: grokModels
+  const runProbe = (async (): Promise<LocalAIStatus> => {
+    let hadFailure = false
+    const markFailure = () => {
+      hadFailure = true
+    }
+
+    const ollamaProbeBase = toIpv4LoopbackProbeUrl(ollamaUrlUsed)
+    const lmStudioProbeBase = toIpv4LoopbackProbeUrl(lmStudioUrlUsed)
+
+    const [
+      gpuName,
+      localServerCheck,
+      ollamaCheck,
+      lmStudioCheck,
+      ollamaInstalledLocal,
+      lmStudioInstalledLocal,
+      claudeCheck,
+      codexCheck,
+      antigravityCheck,
+      anthropicModels,
+      geminiModels,
+      openaiModels,
+      grokModels
+    ] = await Promise.all([
+      detectGpuName(),
+      probeOpenAiCompatibleServer(localServerOverride, true, markFailure),
+      (async (): Promise<{ running: boolean; models: DiscoveredModel[] }> => {
+        try {
+          const res = await fetch(`${ollamaProbeBase}/api/tags`, {
+            redirect: 'manual',
+            signal: AbortSignal.timeout(1500)
+          })
+          if (!res.ok) return { running: false, models: [] }
+          return { running: true, models: readOllamaModels((await res.json()) as { models?: OllamaTag[] }) }
+        } catch (err) {
+          if (err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError')) {
+            markFailure()
+          }
+          return { running: false, models: [] }
+        }
+      })(),
+      (async (): Promise<{ running: boolean; models: DiscoveredModel[] }> => {
+        try {
+          const res = await fetch(`${lmStudioProbeBase}/v1/models`, {
+            redirect: 'manual',
+            signal: AbortSignal.timeout(1500)
+          })
+          if (!res.ok) return { running: false, models: [] }
+          const data = (await res.json()) as { data?: { id: string }[] }
+          const models: DiscoveredModel[] = (data.data || []).map((m) => ({ id: m.id }))
+          return { running: true, models }
+        } catch (err) {
+          if (err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError')) {
+            markFailure()
+          }
+          return { running: false, models: [] }
+        }
+      })(),
+      isOllamaInstalledLocally(),
+      isLmStudioInstalledLocally(),
+      (async () => {
+        const available = await hasExecutableOnPath('claude')
+        const tierVersions = available
+          ? await readClaudeCliTierVersions()
+          : { sonnet: null, haiku: null, opus: null }
+        return { available, tierVersions }
+      })(),
+      (async () => {
+        const available = await hasExecutableOnPath('codex')
+        const models = available ? await readCodexCliModels() : []
+        return { available, models }
+      })(),
+      (async () => {
+        const resolved = await lookupCliOnPath('agy')
+        if (!resolved) return { available: false, models: [] as DiscoveredModel[] }
+        const { models, failed } = await fetchAntigravityCliModels(resolved)
+        if (failed) markFailure()
+        return { available: true, models }
+      })(),
+      fetchAnthropicModels(anthropicKey, markFailure),
+      fetchGeminiModels(geminiKey, markFailure),
+      fetchOpenAiModels(openaiKey, markFailure),
+      fetchGrokModels(grokKey, markFailure)
+    ])
+
+    const status: LocalAIStatus = {
+      gpuName,
+      localServerRunning: localServerCheck.running,
+      localServerName: localServerCheck.serverName,
+      localServerUrlUsed: localServerCheck.urlUsed,
+      localServerModels: localServerCheck.models,
+      ollamaInstalled: ollamaCheck.running || ollamaInstalledLocal,
+      ollamaRunning: ollamaCheck.running,
+      ollamaUrlUsed,
+      ollamaModels: ollamaCheck.models,
+      lmStudioInstalled: lmStudioCheck.running || lmStudioInstalledLocal,
+      lmStudioRunning: lmStudioCheck.running,
+      lmStudioUrlUsed,
+      lmStudioModels: lmStudioCheck.models,
+      claudeCliAvailable: claudeCheck.available,
+      claudeCliTierVersions: claudeCheck.tierVersions,
+      codexCliAvailable: codexCheck.available,
+      codexCliModels: codexCheck.models,
+      antigravityCliAvailable: antigravityCheck.available,
+      antigravityCliModels: antigravityCheck.models,
+      apiKeysConfigured: {
+        anthropic: Boolean(anthropicKey),
+        gemini: Boolean(geminiKey),
+        openai: Boolean(openaiKey),
+        grok: Boolean(grokKey),
+        jev: Boolean(jevKey),
+        openrouter: Boolean(openrouterKey)
+      },
+      cloudModels: {
+        anthropic: anthropicModels,
+        gemini: geminiModels,
+        openai: openaiModels,
+        grok: grokModels
+      }
+    }
+
+    const hasRunningLocalRuntime =
+      status.localServerRunning || status.ollamaRunning || status.lmStudioRunning
+    const ttlMs =
+      hadFailure || !hasRunningLocalRuntime
+        ? DETECT_LOCAL_AI_FAILURE_TTL_MS
+        : DETECT_LOCAL_AI_TTL_MS
+    detectLocalAICache.set(cacheKey, { status, expiresAt: Date.now() + ttlMs })
+    return status
+  })()
+
+  detectLocalAIInFlight.set(cacheKey, runProbe)
+  try {
+    return await runProbe
+  } finally {
+    if (detectLocalAIInFlight.get(cacheKey) === runProbe) {
+      detectLocalAIInFlight.delete(cacheKey)
     }
   }
 }

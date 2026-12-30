@@ -300,6 +300,7 @@ const wantedImages = new Set<string>()
  * put aside, except for images the person wanted.
  */
 export function holdWebImages(html: string): string {
+  if (!html || !/<img\b/i.test(html)) return html
   const { body } = parseHtml(html)
   body.querySelectorAll('img[src]').forEach((img) => {
     const src = img.getAttribute('src')!
@@ -333,9 +334,12 @@ export function loadHeldImages(editor: HTMLElement): void {
 
 /** Pasted or dropped HTML. Its images are the person's choice, unless they were put aside before. */
 export function sanitizeInsertedHtml(html: string): string {
-  const { body } = parseHtml(sanitizeRichHtml(html))
-  body.querySelectorAll('img[src]').forEach((img) => wantedImages.add(img.getAttribute('src')!))
-  return sanitizeRichHtml(releaseWebImages(html))
+  const cleaned = sanitizeRichHtml(html)
+  if (/<img\b/i.test(cleaned)) {
+    const { body } = parseHtml(cleaned)
+    body.querySelectorAll('img[src]').forEach((img) => wantedImages.add(img.getAttribute('src')!))
+  }
+  return html.includes(HELD_IMAGE_ATTR) ? sanitizeRichHtml(releaseWebImages(html)) : cleaned
 }
 
 /** Pass webImages: false for text a model wrote: mail it read could have it load an address that carries what it knows */
@@ -563,9 +567,36 @@ export function formatSignaturePlainText(signatureHtml: string): string {
 // the recipient's client nothing in it can cover the reply above. Wide content still scrolls.
 const QUOTE_BLOCK_STYLE = 'position:relative;z-index:0;isolation:isolate;overflow-x:auto;overflow-y:hidden;'
 
+const TRUSTED_QUOTED_HTML_BRAND = Symbol('everybox.trustedQuotedHtml')
+
+export interface TrustedQuotedHtml {
+  readonly [TRUSTED_QUOTED_HTML_BRAND]: true
+  readonly html: string
+}
+
+/**
+ * Internal helper: brands HTML whose quoted body has already passed through `sanitizeQuotedHtml`
+ * (and whose surrounding wrapper markup is static/escaped) so `composeOutgoingEmail` does not
+ * re-run `sanitizeQuotedHtml` on the same multi-megabyte quote. Never pass raw/external strings.
+ */
+export function createTrustedQuotedHtml(html: string): TrustedQuotedHtml {
+  return { [TRUSTED_QUOTED_HTML_BRAND]: true, html }
+}
+
+export function isTrustedQuotedHtml(value: unknown): value is TrustedQuotedHtml {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    (value as Partial<TrustedQuotedHtml>)[TRUSTED_QUOTED_HTML_BRAND] === true &&
+    typeof (value as Partial<TrustedQuotedHtml>).html === 'string'
+  )
+}
+
 /** The one way a quote gets into outgoing mail, wherever it came from: a new reply or a reopened draft */
-function wrapQuotedReplyHtml(quotedHtml: string): string {
-  const clean = sanitizeQuotedHtml(quotedHtml).trim()
+function wrapQuotedReplyHtml(quotedHtml: string | TrustedQuotedHtml): string {
+  const clean = isTrustedQuotedHtml(quotedHtml)
+    ? quotedHtml.html.trim()
+    : sanitizeQuotedHtml(quotedHtml).trim()
   return clean ? `<div data-everybox-quote="true" style="${QUOTE_BLOCK_STYLE}">${clean}</div>` : ''
 }
 
@@ -648,7 +679,7 @@ export interface ComposeOutgoingEmailOptions {
   bodyText?: string
   signatureHtml?: string
   signatureEnabled?: boolean
-  quotedHtml?: string
+  quotedHtml?: string | TrustedQuotedHtml
   quotedText?: string
   includeQuoted?: boolean
 }
@@ -673,8 +704,12 @@ export function composeOutgoingEmail(opts: ComposeOutgoingEmailOptions): {
       : ''
 
   const includeQuoted = opts.includeQuoted !== false
+  const rawQuotedHtml = opts.quotedHtml
+  const hasQuotedHtml = isTrustedQuotedHtml(rawQuotedHtml)
+    ? rawQuotedHtml.html.trim().length > 0
+    : Boolean(rawQuotedHtml?.trim())
   const quotedHtml =
-    includeQuoted && opts.quotedHtml?.trim() ? wrapQuotedReplyHtml(opts.quotedHtml) : ''
+    includeQuoted && rawQuotedHtml && hasQuotedHtml ? wrapQuotedReplyHtml(rawQuotedHtml) : ''
   const quotedText = includeQuoted && opts.quotedText ? opts.quotedText : ''
 
   const finalText =

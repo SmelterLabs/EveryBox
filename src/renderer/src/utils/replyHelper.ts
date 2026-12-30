@@ -1,7 +1,19 @@
 import { regionLocale } from '../../../shared/region'
 import type { EmailAddress, Message, ThreadDetail } from '../../../shared/types'
 import type { ComposerState, QuotedMessageContext } from '../store/useAppStore'
+import { createTrustedQuotedHtml, type TrustedQuotedHtml } from './composerHtml'
 import { sanitizeQuotedHtml } from './sanitizeHtml'
+
+const SANITIZED_QUOTED_BODY = Symbol('everybox.sanitizedQuotedBody')
+
+type SanitizedQuotedMessageContext = QuotedMessageContext & {
+  [SANITIZED_QUOTED_BODY]?: string
+}
+
+export function isPreSanitizedQuotedMessage(q: QuotedMessageContext): boolean {
+  const marked = (q as SanitizedQuotedMessageContext)[SANITIZED_QUOTED_BODY]
+  return typeof marked === 'string' && marked === q.bodyHtml
+}
 
 function formatAddress(addr: EmailAddress): string {
   if (!addr) return ''
@@ -22,16 +34,21 @@ function escapeHtml(text: string): string {
 }
 
 export function buildQuotedMessageContext(msg: Message, fallbackSubject: string): QuotedMessageContext {
-  return {
+  const bodyHtml =
+    sanitizeQuotedHtml(msg.bodyHtml) ||
+    `<p>${escapeHtml(msg.bodyText || '').replace(/\n/g, '<br/>')}</p>`
+  const context: SanitizedQuotedMessageContext = {
     fromName: msg.from.name || msg.from.email,
     fromEmail: msg.from.email,
     to: formatAddressList(msg.to),
     cc: msg.cc.length > 0 ? formatAddressList(msg.cc) : undefined,
     date: msg.date,
     subject: msg.subject || fallbackSubject,
-    bodyHtml: sanitizeQuotedHtml(msg.bodyHtml) || `<p>${escapeHtml(msg.bodyText || '').replace(/\n/g, '<br/>')}</p>`,
-    bodyText: msg.bodyText || ''
+    bodyHtml,
+    bodyText: msg.bodyText || '',
+    [SANITIZED_QUOTED_BODY]: bodyHtml
   }
+  return context
 }
 
 /**
@@ -161,6 +178,17 @@ export function formatQuotedReplyHtml(q: QuotedMessageContext): string {
       </blockquote>
     </div>
   `.trim()
+}
+
+/**
+ * Formats a quoted message for `composeOutgoingEmail`, returning a trusted pre-sanitized wrapper
+ * only when `q.bodyHtml` came untouched from `buildQuotedMessageContext` (which already ran
+ * `sanitizeQuotedHtml`). Untrusted or modified objects return a plain string so `composeOutgoingEmail`
+ * still sanitizes them.
+ */
+export function formatQuotedReplyForCompose(q: QuotedMessageContext): string | TrustedQuotedHtml {
+  const html = formatQuotedReplyHtml(q)
+  return isPreSanitizedQuotedMessage(q) ? createTrustedQuotedHtml(html) : html
 }
 
 export function formatQuotedReplyText(q: QuotedMessageContext): string {

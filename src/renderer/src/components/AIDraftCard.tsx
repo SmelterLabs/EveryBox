@@ -16,7 +16,7 @@ import { AccountBadge } from './AccountIcon'
 import { CloudFailoverBadge } from './AISetupCard'
 import {
   buildReplyComposerState,
-  formatQuotedReplyHtml,
+  formatQuotedReplyForCompose,
   formatQuotedReplyText,
   replyRecipients,
   replySubject
@@ -99,7 +99,7 @@ export function buildAIDraftSendPayload(params: {
 
   const richBodyHtml = plainTextToRichHtml(bodyText, { webImages: false })
   const quotedHtml = baseState.quotedMessage
-    ? formatQuotedReplyHtml(baseState.quotedMessage)
+    ? formatQuotedReplyForCompose(baseState.quotedMessage)
     : ''
   const quotedText = baseState.quotedMessage ? formatQuotedReplyText(baseState.quotedMessage) : ''
 
@@ -136,6 +136,7 @@ export interface AIDraftCardProps {
   preDraft: ThreadPreDraft | null
   loading: boolean
   streamingText?: string
+  streamRequestId?: string | null
   error?: { message: string; retryable?: boolean } | null
   body: string
   onBodyChange: (nextBody: string) => void
@@ -151,6 +152,122 @@ export interface AIDraftCardProps {
   onExcludeSender: () => Promise<void> | void
 }
 
+export const StreamingDraftBody: React.FC<{
+  requestId?: string | null
+  fallbackText?: string
+}> = React.memo(({ requestId, fallbackText = '' }) => {
+  const [text, setText] = useState('')
+  const bufferRef = useRef('')
+  const hasPaintedRef = useRef(false)
+  const rafIdRef = useRef<number | null>(null)
+
+  useEffect(() => {
+    bufferRef.current = ''
+    hasPaintedRef.current = false
+    setText('')
+    if (rafIdRef.current !== null) {
+      cancelAnimationFrame(rafIdRef.current)
+      rafIdRef.current = null
+    }
+    if (!requestId) return
+
+    const flushNow = () => {
+      if (rafIdRef.current !== null) {
+        cancelAnimationFrame(rafIdRef.current)
+        rafIdRef.current = null
+      }
+      setText(bufferRef.current)
+    }
+
+    const scheduleRender = () => {
+      if (!hasPaintedRef.current) {
+        if (bufferRef.current) {
+          hasPaintedRef.current = true
+          setText(bufferRef.current)
+        }
+        return
+      }
+      if (rafIdRef.current !== null) return
+      rafIdRef.current = requestAnimationFrame(() => {
+        rafIdRef.current = null
+        setText(bufferRef.current)
+      })
+    }
+
+    const unsubscribe = window.glassmail?.onAIStream?.((ev) => {
+      if (ev.kind !== 'draft' || ev.requestId !== requestId) return
+      if (ev.error) {
+        if (rafIdRef.current !== null) {
+          cancelAnimationFrame(rafIdRef.current)
+          rafIdRef.current = null
+        }
+        bufferRef.current = ''
+        hasPaintedRef.current = false
+        setText('')
+        return
+      }
+      if (ev.delta) {
+        bufferRef.current += ev.delta
+        scheduleRender()
+      } else if (ev.accumulated && !ev.done) {
+        bufferRef.current = ev.accumulated
+        scheduleRender()
+      }
+      if (ev.done) {
+        flushNow()
+      }
+    })
+
+    return () => {
+      if (typeof unsubscribe === 'function') unsubscribe()
+      if (rafIdRef.current !== null) {
+        cancelAnimationFrame(rafIdRef.current)
+        rafIdRef.current = null
+      }
+    }
+  }, [requestId])
+
+  const display = text || fallbackText
+  return (
+    <div className="px-4 py-4" style={{ minHeight: '112px' }}>
+      {display ? (
+        <>
+          <div
+            data-testid="ai-draft-streaming-preview"
+            className="min-h-[84px] whitespace-pre-wrap rounded-lg border px-3.5 py-2.5 text-[13.5px] leading-[1.6]"
+            style={{
+              background: 'var(--bg-main)',
+              borderColor: 'var(--border-subtle)',
+              color: 'var(--text-primary)'
+            }}
+          >
+            {display}
+            <span
+              className="ml-0.5 inline-block h-3.5 w-1.5 animate-pulse align-middle rounded-sm"
+              style={{ background: 'var(--accent)' }}
+              aria-hidden="true"
+            />
+          </div>
+          <p className="mt-2.5 text-[11.5px]" style={{ color: 'var(--text-secondary)' }}>
+            Streaming reply…
+          </p>
+        </>
+      ) : (
+        <>
+          <div className="space-y-2.5" aria-hidden="true">
+            <div className="h-3 w-[92%] animate-pulse rounded-md bg-[var(--bg-hover)] motion-reduce:animate-none" />
+            <div className="h-3 w-[84%] animate-pulse rounded-md bg-[var(--bg-hover)] motion-reduce:animate-none" />
+            <div className="h-3 w-[56%] animate-pulse rounded-md bg-[var(--bg-hover)] motion-reduce:animate-none" />
+          </div>
+          <p className="mt-4 text-[12px]" style={{ color: 'var(--text-secondary)' }}>
+            Matching your writing style and checking context…
+          </p>
+        </>
+      )}
+    </div>
+  )
+})
+
 export const AIDraftCard: React.FC<AIDraftCardProps> = ({
   thread,
   latestMsg,
@@ -158,6 +275,7 @@ export const AIDraftCard: React.FC<AIDraftCardProps> = ({
   preDraft,
   loading,
   streamingText = '',
+  streamRequestId = null,
   error = null,
   body,
   onBodyChange,
@@ -465,42 +583,7 @@ export const AIDraftCard: React.FC<AIDraftCardProps> = ({
 
       {/* Band C — Body Surface */}
       {loading ? (
-        <div className="px-4 py-4" style={{ minHeight: '112px' }}>
-          {streamingText ? (
-            <>
-              <div
-                data-testid="ai-draft-streaming-preview"
-                className="min-h-[84px] whitespace-pre-wrap rounded-lg border px-3.5 py-2.5 text-[13.5px] leading-[1.6]"
-                style={{
-                  background: 'var(--bg-main)',
-                  borderColor: 'var(--border-subtle)',
-                  color: 'var(--text-primary)'
-                }}
-              >
-                {streamingText}
-                <span
-                  className="ml-0.5 inline-block h-3.5 w-1.5 animate-pulse align-middle rounded-sm"
-                  style={{ background: 'var(--accent)' }}
-                  aria-hidden="true"
-                />
-              </div>
-              <p className="mt-2.5 text-[11.5px]" style={{ color: 'var(--text-secondary)' }}>
-                Streaming reply…
-              </p>
-            </>
-          ) : (
-            <>
-              <div className="space-y-2.5" aria-hidden="true">
-                <div className="h-3 w-[92%] animate-pulse rounded-md bg-[var(--bg-hover)] motion-reduce:animate-none" />
-                <div className="h-3 w-[84%] animate-pulse rounded-md bg-[var(--bg-hover)] motion-reduce:animate-none" />
-                <div className="h-3 w-[56%] animate-pulse rounded-md bg-[var(--bg-hover)] motion-reduce:animate-none" />
-              </div>
-              <p className="mt-4 text-[12px]" style={{ color: 'var(--text-secondary)' }}>
-                Matching your writing style and checking context…
-              </p>
-            </>
-          )}
-        </div>
+        <StreamingDraftBody requestId={streamRequestId} fallbackText={streamingText} />
       ) : error ? (
         <div data-testid="ai-draft-error-card" className="px-4 py-4">
           <div

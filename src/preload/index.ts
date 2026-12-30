@@ -377,6 +377,8 @@ const api = {
     localOpenAiUrl?: string
     ollamaUrl?: string
     lmStudioUrl?: string
+    forceRefresh?: boolean
+    force?: boolean
   }): Promise<LocalAIStatus> => ipcRenderer.invoke('ai:detect-local', overrides),
   autoDetectAndSelectAI: (): Promise<{
     ok: boolean
