@@ -4992,6 +4992,68 @@ export class GlassmailDB {
     }))
   }
 
+  /** Targeted lookup of stored mail metadata for specific remote IDs, chunked over `idx_messages_account_remote`. */
+  getStoredMailByRemoteIds(accountId: string, remoteIds: string[]): StoredMail[] {
+    if (remoteIds.length === 0) return []
+    const uniqueIds = Array.from(new Set(remoteIds))
+    const CHUNK = 400
+    const result: StoredMail[] = []
+    for (let i = 0; i < uniqueIds.length; i += CHUNK) {
+      const slice = uniqueIds.slice(i, i + CHUNK)
+      const ph = slice.map(() => '?').join(',')
+      const rows = this.db
+        .prepare(
+          `SELECT remote_id, folder_role, folder_name, is_read, is_starred, is_draft, date
+           FROM messages
+           WHERE account_id = ? AND remote_id IN (${ph})`
+        )
+        .all(accountId, ...slice) as {
+        remote_id: string
+        folder_role: Folder['role']
+        folder_name: string
+        is_read: number
+        is_starred: number
+        is_draft: number
+        date: number
+      }[]
+      for (const r of rows) {
+        result.push({
+          remoteId: r.remote_id,
+          folderRole: r.folder_role,
+          folderName: r.folder_name,
+          isRead: r.is_read === 1,
+          isStarred: r.is_starred === 1,
+          isDraft: r.is_draft === 1,
+          date: r.date
+        })
+      }
+    }
+    return result
+  }
+
+  /**
+   * Lists stored `remote_id`s in a folder at or after `floorIso` (ISO timestamp or epoch ms; empty string -> 0),
+   * seeking `idx_messages_account_folder_date` (covering for standard folders; filtering `folder_name` for custom folders).
+   */
+  listFolderRemoteIdsSince(
+    accountId: string,
+    folderRole: Folder['role'],
+    folderName: string | undefined,
+    floorIso: string | number
+  ): string[] {
+    const parsed = typeof floorIso === 'number' ? floorIso : floorIso ? Date.parse(floorIso) : 0
+    const floorMs = Number.isFinite(parsed) ? parsed : 0
+    const rows =
+      folderRole === 'custom' && folderName !== undefined
+        ? (this.stmt(
+            'SELECT remote_id FROM messages WHERE account_id = ? AND folder_role = ? AND date >= ? AND folder_name = ?'
+          ).all(accountId, folderRole, floorMs, folderName) as { remote_id: string }[])
+        : (this.stmt(
+            'SELECT remote_id FROM messages WHERE account_id = ? AND folder_role = ? AND date >= ?'
+          ).all(accountId, folderRole, floorMs) as { remote_id: string }[])
+    return rows.map((r) => r.remote_id)
+  }
+
   getKnownRemoteIds(accountId: string): Set<string> {
     const rows = this.stmt('SELECT remote_id FROM messages WHERE account_id = ?').all(accountId) as {
       remote_id: string

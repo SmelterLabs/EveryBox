@@ -393,8 +393,7 @@ async function readChanges(
   graph: GraphClient,
   db: GlassmailDB,
   folder: Folder,
-  newest: number,
-  stored: () => StoredMail[]
+  newest: number
 ): Promise<FolderChanges> {
   const key = `microsoft_delta:${account.id}:${folder.remoteId}`
   const saved = JSON.parse(db.getRawKv(key) || 'null') as { link: string; startedAt: number } | null
@@ -439,19 +438,15 @@ async function readChanges(
     `${folderPath(folder.remoteId)}/messages/delta?$select=${LIGHT}${since ? `&$filter=receivedDateTime ge ${since}` : ''}`
   )
   const listed = new Set(items.map((m) => m.id))
-  const floor = since ? Date.parse(since) : 0
+  const localIds = db.listFolderRemoteIdsSince(
+    account.id,
+    folder.role,
+    folder.role === 'custom' ? folder.name : undefined,
+    since || ''
+  )
   return {
     changed: items.filter((m) => !m['@removed']),
-    gone: stored()
-      .filter(
-        (m) =>
-          m.folderRole === folder.role &&
-          (folder.role !== 'custom' || m.folderName === folder.name) &&
-          m.date >= floor &&
-          !isLocalOnly(m.remoteId) &&
-          !listed.has(m.remoteId)
-      )
-      .map((m) => m.remoteId),
+    gone: localIds.filter((remoteId) => !isLocalOnly(remoteId) && !listed.has(remoteId)),
     startedOver: true,
     save: save(link, startedAt)
   }
@@ -471,10 +466,8 @@ export async function syncMicrosoftAccount(
   let folders = new Map(db.listFolders([account.id]).map((f) => [f.remoteId, f]))
   const wanted = folder ? [folder] : [...folders.values()].filter((f) => f.role !== 'custom')
 
-  let storedRows: StoredMail[] | undefined
-  const stored = (): StoredMail[] => (storedRows ??= db.listStoredMail(account.id))
   const feeds = await Promise.all(
-    wanted.map((f) => readChanges(account, graph, db, f, f.role === 'inbox' ? 500 : 100, stored))
+    wanted.map((f) => readChanges(account, graph, db, f, f.role === 'inbox' ? 500 : 100))
   )
 
   const changed = new Map<string, GraphMessage & { rewritten: boolean }>()
@@ -492,7 +485,9 @@ export async function syncMicrosoftAccount(
   let synced = 0
   let heldBack = false
   if (changed.size > 0 || unclear.size > 0) {
-    const local = new Map(stored().map((m) => [m.remoteId, m]))
+    const local = new Map(
+      db.getStoredMailByRemoteIds(account.id, [...changed.keys(), ...unclear]).map((m) => [m.remoteId, m])
+    )
     const removed: string[] = []
     await Promise.all(
       [...unclear].map(async (id) => {
@@ -537,7 +532,11 @@ export async function syncMicrosoftAccount(
       }
     }
     // What was just changed here wins for a moment, and the feed tells of a change only once: then it is read again
-    heldBack = updated.size > 0 && db.listStoredMail(account.id).some((m) => updated.has(m.remoteId) && differs(m, updated.get(m.remoteId)!))
+    heldBack =
+      updated.size > 0 &&
+      db
+        .getStoredMailByRemoteIds(account.id, [...updated.keys()])
+        .some((m) => updated.has(m.remoteId) && differs(m, updated.get(m.remoteId)!))
     for (let i = 0; i < removed.length; i += 400) db.removeLocalMessagesByRemoteIds(account.id, removed.slice(i, i + 400))
     synced += removed.length
 
