@@ -2,6 +2,11 @@
 export {
   folderDisplayName,
   getMessageFolderIndicator,
+  isLocalOnlyDraft,
+  isOpenDraft,
+  LOCAL_ONLY_DRAFT_LABEL,
+  LOCAL_ONLY_DRAFT_TOOLTIP,
+  latestMessageIndex,
   type MessageFolderIndicator,
   type ReaderFolderView
 } from '../../../../packages/shared/src/message-folder'

@@ -1630,7 +1630,7 @@ try {
 `
 
   try {
-    return await runPowerShellJson<{ ok: boolean; draftRemoteId?: string; error?: string }>(script, 30_000, data)
+    return await runPowerShellJson<{ ok: boolean; draftRemoteId?: string; error?: string }>(script, mode === 'send' ? 90_000 : 30_000, data)
   } catch (err) {
     if (mode === 'send' && /did not finish within|returned no data/.test(String(err))) throw new MaybeSentError(err)
     throw err
