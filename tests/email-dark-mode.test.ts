@@ -1,19 +1,30 @@
 // @vitest-environment jsdom
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import React, { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import type { AppSettings, ThemeId } from '../packages/shared/src/types'
 import { EmailHtmlBody } from '../src/renderer/src/components/EmailHtmlBody'
 import { useAppStore } from '../src/renderer/src/store/useAppStore'
 import {
+  adjustColorForContrast,
   contrastRatio,
   isDarkTheme,
+  normalizeEmailDarkMode,
   parseCssColor,
+  relativeLuminance,
+  type DarkModePalette,
   type RGB
 } from '../src/renderer/src/utils/emailDarkMode'
 
 const DARK_BG: RGB = { r: 24, g: 30, b: 41 }
 const WHITE_BG: RGB = { r: 255, g: 255, b: 255 }
+const DARK_PALETTE: DarkModePalette = {
+  bg: DARK_BG,
+  text: { r: 238, g: 242, b: 249 },
+  mutedText: { r: 154, g: 167, b: 188 },
+  accentText: { r: 96, g: 165, b: 250 },
+  border: { r: 82, g: 96, b: 120 }
+}
 
 function parseRgbOrThrow(value: string): RGB {
   const parsed = parseCssColor(value)
@@ -233,5 +244,389 @@ describe('EmailHtmlBody dark-mode readability', () => {
     expect(parseRgbOrThrow(lightDiv.style.color)).toEqual({ r: 34, g: 34, b: 34 })
     const backToggle = c.querySelector('button[aria-label="View message in dark mode"]') as HTMLButtonElement | null
     expect(backToggle).not.toBeNull()
+  })
+
+  it('resolves theme palette CSS variables from documentElement before populating shadow.innerHTML', async () => {
+    document.documentElement.style.setProperty('--bg-main', '#10141c')
+    document.documentElement.style.setProperty('--text-primary', '#f0f4fa')
+    document.documentElement.style.setProperty('--accent-text', '#7dd3fc')
+    document.documentElement.style.setProperty('--border-strong', '#475569')
+
+    const readTargets: Element[] = []
+    const origGetComputedStyle = window.getComputedStyle.bind(window)
+    const spy = vi.spyOn(window, 'getComputedStyle').mockImplementation((el: Element, pseudo?: string | null) => {
+      readTargets.push(el)
+      return origGetComputedStyle(el, pseudo)
+    })
+
+    try {
+      const { host, shadow } = await renderEmail('<p style="color: #111111;">Dark text</p>', 'dark')
+      // Palette was resolved from documentElement, never from the shadow host
+      expect(readTargets[0]).toBe(document.documentElement)
+      expect(readTargets).not.toContain(host)
+
+      const baseCss = shadow.querySelector('style')?.textContent || ''
+      expect(baseCss).toContain('color: rgb(240, 244, 250)')
+      expect(baseCss).toContain('color: rgb(125, 211, 252)')
+    } finally {
+      spy.mockRestore()
+      document.documentElement.style.removeProperty('--bg-main')
+      document.documentElement.style.removeProperty('--text-primary')
+      document.documentElement.style.removeProperty('--accent-text')
+      document.documentElement.style.removeProperty('--border-strong')
+    }
+  })
+})
+
+describe('normalizeEmailDarkMode two-phase & fast-path guarantees', () => {
+  afterEach(() => {
+    vi.restoreAllMocks()
+  })
+
+  it('matches exact WCAG sRGB luminance formula across all 256 channel values', () => {
+    for (let c = 0; c < 256; c++) {
+      const s = c / 255
+      const expectedLinear = s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4)
+      expect(relativeLuminance({ r: c, g: c, b: c })).toBeCloseTo(expectedLinear, 12)
+    }
+    // Verify cached adjustColorForContrast returns fresh copies without cross-call mutation
+    const a = adjustColorForContrast({ r: 31, g: 73, b: 125 }, DARK_BG, DARK_PALETTE)
+    const b = adjustColorForContrast({ r: 31, g: 73, b: 125 }, DARK_BG, DARK_PALETTE)
+    expect(a).toEqual(b)
+    expect(a).not.toBe(b)
+  })
+
+  it('performs strict two-phase read-then-write normalization with zero reads after the first DOM write', () => {
+    const rootEl = document.createElement('div')
+    rootEl.innerHTML = `
+      <style>
+        .dark-copy { color: #111111; }
+        .light-card { background-color: #ffffff; }
+      </style>
+      <div class="light-card">
+        <p>Inherited text on white</p>
+        <a href="https://example.com">Link on white</a>
+        <div style="background-color: #0f172a;"><p>Dark banner inside white card</p></div>
+      </div>
+      <div class="dark-copy">
+        <p style="color: #222222;">Explicit dark text</p>
+        <blockquote style="border-left: 2px solid #111111;"><p style="color: #111111;">Quoted</p></blockquote>
+        <div style="border: 1px solid #111111;"><p style="color: #111111;">Bordered</p></div>
+      </div>
+    `
+    document.body.appendChild(rootEl)
+
+    const ops: Array<'read' | 'write'> = []
+    const origGetComputedStyle = window.getComputedStyle.bind(window)
+    const origSetProperty = CSSStyleDeclaration.prototype.setProperty
+
+    vi.spyOn(window, 'getComputedStyle').mockImplementation((el: Element, pseudo?: string | null) => {
+      ops.push('read')
+      return origGetComputedStyle(el, pseudo)
+    })
+    vi.spyOn(CSSStyleDeclaration.prototype, 'setProperty').mockImplementation(function (
+      this: CSSStyleDeclaration,
+      prop: string,
+      value: string | null,
+      priority?: string
+    ) {
+      ops.push('write')
+      return origSetProperty.call(this, prop, value, priority)
+    })
+
+    try {
+      const adjusted = normalizeEmailDarkMode(rootEl, DARK_PALETTE)
+      expect(adjusted).toBeGreaterThan(0)
+
+      const firstWriteIdx = ops.indexOf('write')
+      const lastReadIdx = ops.lastIndexOf('read')
+      expect(firstWriteIdx).toBeGreaterThan(0)
+      expect(lastReadIdx).toBeLessThan(firstWriteIdx)
+
+      // Nested dark banner inside white card still recovers light readable ink
+      const darkBanner = rootEl.querySelector('div[style*="#0f172a"], div[style*="rgb(15, 23, 42)"]') as HTMLElement
+      expect(contrastRatio(parseRgbOrThrow(darkBanner.style.color), { r: 15, g: 23, b: 42 })).toBeGreaterThanOrEqual(4.5)
+    } finally {
+      rootEl.remove()
+    }
+  })
+
+  it('checks border*Style !== none/hidden before ever reading layout-dependent computed.border*Width', () => {
+    const rootEl = document.createElement('div')
+    rootEl.innerHTML = `
+      <style>
+        .no-border { border-style: none; }
+        .hidden-border { border-style: hidden; }
+        .solid-border { border-top: 1px solid #111111; }
+      </style>
+      <div id="none-box" class="no-border">No border</div>
+      <table id="hidden-table" class="hidden-border"><tr><td id="hidden-td" class="hidden-border">Cell</td></tr></table>
+      <div id="solid-box" class="solid-border">Visible border</div>
+    `
+    document.body.appendChild(rootEl)
+
+    let forbiddenWidthReads = 0
+    let visibleWidthReads = 0
+    const origGetComputedStyle = window.getComputedStyle.bind(window)
+
+    vi.spyOn(window, 'getComputedStyle').mockImplementation((el: Element, pseudo?: string | null) => {
+      const real = origGetComputedStyle(el, pseudo)
+      const id = (el as HTMLElement).id
+      if (id === 'none-box' || id === 'hidden-table' || id === 'hidden-td') {
+        const styleVal = id === 'none-box' ? 'none' : 'hidden'
+        return new Proxy(real, {
+          get(target, prop, receiver) {
+            if (
+              prop === 'borderTopStyle' ||
+              prop === 'borderRightStyle' ||
+              prop === 'borderBottomStyle' ||
+              prop === 'borderLeftStyle'
+            ) {
+              return styleVal
+            }
+            if (
+              prop === 'borderTopWidth' ||
+              prop === 'borderRightWidth' ||
+              prop === 'borderBottomWidth' ||
+              prop === 'borderLeftWidth'
+            ) {
+              forbiddenWidthReads++
+              return '0px'
+            }
+            const value = Reflect.get(target, prop, target)
+            return typeof value === 'function' ? value.bind(target) : value
+          }
+        })
+      }
+      if (id === 'solid-box') {
+        return new Proxy(real, {
+          get(target, prop, _receiver) {
+            if (prop === 'borderTopStyle') return 'solid'
+            if (prop === 'borderRightStyle' || prop === 'borderBottomStyle' || prop === 'borderLeftStyle') return 'none'
+            if (prop === 'borderTopWidth') {
+              visibleWidthReads++
+              return '1px'
+            }
+            if (prop === 'borderRightWidth' || prop === 'borderBottomWidth' || prop === 'borderLeftWidth') {
+              forbiddenWidthReads++
+              return '0px'
+            }
+            if (prop === 'borderTopColor') return 'rgb(17, 17, 17)'
+            const value = Reflect.get(target, prop, target)
+            return typeof value === 'function' ? value.bind(target) : value
+          }
+        })
+      }
+      return real
+    })
+
+    try {
+      normalizeEmailDarkMode(rootEl, DARK_PALETTE)
+      expect(forbiddenWidthReads).toBe(0)
+      expect(visibleWidthReads).toBe(1)
+
+      const solidBox = rootEl.querySelector('#solid-box') as HTMLElement
+      expect(parseRgbOrThrow(solidBox.style.borderTopColor)).toEqual(DARK_PALETTE.border)
+    } finally {
+      rootEl.remove()
+    }
+  })
+
+  it('uses the cached inline-style fast path for repeated safe styles and falls back for var(...), border-style/width, and @scope', () => {
+    // 1. Repeated safe inline styles avoid per-element getComputedStyle calls
+    const fastRoot = document.createElement('div')
+    fastRoot.style.color = 'rgb(238, 242, 249)'
+    const repeatedStyle = 'font-size: 11pt; font-family: Calibri, sans-serif; color: #1f497d;'
+    fastRoot.innerHTML = Array.from({ length: 40 }, (_, i) => `<p style="${repeatedStyle}">Row ${i}</p>`).join('')
+    document.body.appendChild(fastRoot)
+
+    const origGetComputedStyle = window.getComputedStyle.bind(window)
+    const fastReadEls: Element[] = []
+    const fastSpy = vi.spyOn(window, 'getComputedStyle').mockImplementation((el: Element, pseudo?: string | null) => {
+      fastReadEls.push(el)
+      return origGetComputedStyle(el, pseudo)
+    })
+
+    try {
+      const adjusted = normalizeEmailDarkMode(fastRoot, DARK_PALETTE)
+      expect(adjusted).toBe(40)
+      // Only root itself called getComputedStyle; all 40 <p> nodes used the cached inline-style fast path
+      expect(fastReadEls).toEqual([fastRoot])
+      const lastP = fastRoot.lastElementChild as HTMLElement
+      expect(contrastRatio(parseRgbOrThrow(lastP.style.color), DARK_BG)).toBeGreaterThanOrEqual(4.5)
+    } finally {
+      fastSpy.mockRestore()
+      fastRoot.remove()
+    }
+
+    // 2. var(...) and border-style / border-width inline styles fall back to read-only getComputedStyle
+    const fallbackInlineRoot = document.createElement('div')
+    fallbackInlineRoot.innerHTML = `
+      <p id="var-p" style="color: var(--custom-ink);">Var text</p>
+      <div id="border-div" style="border-style: solid; border-width: 1px; border-color: #111111;">Bordered</div>
+      <p id="plain-p" style="color: #111111;">Plain dark</p>
+    `
+    document.body.appendChild(fallbackInlineRoot)
+
+    const inlineReadEls: Element[] = []
+    const inlineSpy = vi.spyOn(window, 'getComputedStyle').mockImplementation((el: Element, pseudo?: string | null) => {
+      inlineReadEls.push(el)
+      return origGetComputedStyle(el, pseudo)
+    })
+
+    try {
+      normalizeEmailDarkMode(fallbackInlineRoot, DARK_PALETTE)
+      const varP = fallbackInlineRoot.querySelector('#var-p') as HTMLElement
+      const borderDiv = fallbackInlineRoot.querySelector('#border-div') as HTMLElement
+      const plainP = fallbackInlineRoot.querySelector('#plain-p') as HTMLElement
+
+      expect(inlineReadEls).toContain(varP)
+      expect(inlineReadEls).toContain(borderDiv)
+      expect(inlineReadEls).not.toContain(plainP)
+      expect(parseRgbOrThrow(borderDiv.style.borderTopColor)).toEqual(DARK_PALETTE.border)
+      expect(contrastRatio(parseRgbOrThrow(plainP.style.color), DARK_BG)).toBeGreaterThanOrEqual(4.5)
+    } finally {
+      inlineSpy.mockRestore()
+      fallbackInlineRoot.remove()
+    }
+
+    // 3. @scope stylesheets fall back to read-only getComputedStyle without selector loops
+    const scopeRoot = document.createElement('div')
+    scopeRoot.innerHTML = `
+      <style>@scope { .scoped { color: #111111; } }</style>
+      <p id="scoped-p" class="scoped" style="color: #111111;">Scoped dark</p>
+    `
+    document.body.appendChild(scopeRoot)
+
+    const scopeReadEls: Element[] = []
+    const scopeSpy = vi.spyOn(window, 'getComputedStyle').mockImplementation((el: Element, pseudo?: string | null) => {
+      scopeReadEls.push(el)
+      return origGetComputedStyle(el, pseudo)
+    })
+
+    try {
+      normalizeEmailDarkMode(scopeRoot, DARK_PALETTE)
+      const scopedP = scopeRoot.querySelector('#scoped-p') as HTMLElement
+      expect(scopeReadEls).toContain(scopedP)
+      expect(contrastRatio(parseRgbOrThrow(scopedP.style.color), DARK_BG)).toBeGreaterThanOrEqual(4.5)
+    } finally {
+      scopeSpy.mockRestore()
+      scopeRoot.remove()
+    }
+  })
+
+  it('falls back to read-only getComputedStyle without querySelectorAll loops when stylesheets exceed 40 rules', () => {
+    const rootEl = document.createElement('div')
+    const rules = Array.from({ length: 45 }, (_, i) => `.r${i} { color: #111111; }`).join('\n')
+    rootEl.innerHTML = `
+      <style>
+        ${rules}
+        .light-panel { background-color: #ffffff; }
+      </style>
+      <div id="panel" class="light-panel"><p id="panel-p">Panel copy</p></div>
+      <p id="styled-p" class="r44">Dark styled copy</p>
+    `
+    document.body.appendChild(rootEl)
+
+    const qsaSelectors: string[] = []
+    const origQsa = rootEl.querySelectorAll.bind(rootEl)
+    const qsaSpy = vi.spyOn(rootEl, 'querySelectorAll').mockImplementation((sel: string) => {
+      qsaSelectors.push(sel)
+      return origQsa(sel)
+    })
+
+    try {
+      normalizeEmailDarkMode(rootEl, DARK_PALETTE)
+      // Must NOT run querySelectorAll for any of the 46 stylesheet rules
+      expect(qsaSelectors.some((s) => s.includes('.r0') || s.includes('.r44') || s.includes('.light-panel'))).toBe(false)
+
+      const panel = rootEl.querySelector('#panel') as HTMLElement
+      const styledP = rootEl.querySelector('#styled-p') as HTMLElement
+      expect(contrastRatio(parseRgbOrThrow(panel.style.color), WHITE_BG)).toBeGreaterThanOrEqual(4.5)
+      expect(contrastRatio(parseRgbOrThrow(styledP.style.color), DARK_BG)).toBeGreaterThanOrEqual(4.5)
+    } finally {
+      qsaSpy.mockRestore()
+      rootEl.remove()
+    }
+  })
+
+  it('produces identical normalized colors between the inline-style fast path and full read-only getComputedStyle fallback, including .eb-quote-content', () => {
+    const sharedBody = `
+      <div style="color: #222222;">
+        <p style="font-size: 11pt; color: #000000;">Black text</p>
+        <p style="font-size: 11pt; color: #000000;">Repeated black text</p>
+        <p style="color: #555555;">Muted dark gray</p>
+        <font color="#1f497d">Outlook navy</font>
+        <a href="https://example.com" style="color: #0000ee;">Blue link</a>
+      </div>
+      <table style="background-color: #ffffff; border-collapse: collapse;">
+        <tr>
+          <td style="border-bottom: 1px solid #ffffff;">
+            <h2 style="color: #111111;">Card Title</h2>
+            <p>Inherited dark ink on white</p>
+            <a href="https://example.com">Card link</a>
+            <a href="https://example.com" style="background-color: #1d4ed8; color: #ffffff;">CTA Button</a>
+            <div style="background-color: #0f172a;"><p>Nested dark banner</p></div>
+          </td>
+        </tr>
+      </table>
+      <table bgcolor="ffffff"><tr><td><p>Legacy white table</p></td></tr></table>
+      <div style="background-image: url('https://cdn.example.com/banner.jpg'); background-color: #f8fafc;">
+        <p style="color: #ffffff;">Hero overlay text</p>
+        <div style="background-color: #ffffff;"><p style="color: #f1f5f9;">Opaque child card</p></div>
+      </div>
+      <div style="border: 1px solid #111111;">Dark border box</div>
+      <blockquote style="border-left: 2px solid #111111;"><p style="color: #111111;">Quoted</p></blockquote>
+      <hr style="border-top: 1px solid #111111;" />
+      <div style="display: none;"><p style="color: #111111;">Hidden</p></div>
+      <div class="eb-quote-content" hidden style="display: none;"><p style="color: #111111;">Collapsed quote</p></div>
+    `
+
+    // Copy 1: uses fast path (no >40 rules)
+    const fastHost = document.createElement('div')
+    const fastShadow = fastHost.attachShadow({ mode: 'open' })
+    fastShadow.innerHTML = `<div class="email-root">${sharedBody}</div>`
+    document.body.appendChild(fastHost)
+
+    // Copy 2: forces full read-only getComputedStyle fallback via 45 non-matching rules
+    const fallbackRules = Array.from({ length: 45 }, (_, i) => `.unused-rule-${i} { margin: 0; }`).join('\n')
+    const fallbackHost = document.createElement('div')
+    const fallbackShadow = fallbackHost.attachShadow({ mode: 'open' })
+    fallbackShadow.innerHTML = `<div class="email-root"><style>${fallbackRules}</style>${sharedBody}</div>`
+    document.body.appendChild(fallbackHost)
+
+    try {
+      const fastRoot = fastShadow.querySelector('.email-root') as HTMLElement
+      const fallbackRoot = fallbackShadow.querySelector('.email-root') as HTMLElement
+
+      const fastCount = normalizeEmailDarkMode(fastRoot, DARK_PALETTE)
+      const fallbackCount = normalizeEmailDarkMode(fallbackRoot, DARK_PALETTE)
+      expect(fastCount).toBe(fallbackCount)
+
+      const fastEls = Array.from(fastRoot.querySelectorAll('*')).filter((el) => el.tagName !== 'STYLE') as HTMLElement[]
+      const fallbackEls = Array.from(fallbackRoot.querySelectorAll('*')).filter(
+        (el) => el.tagName !== 'STYLE'
+      ) as HTMLElement[]
+      expect(fastEls.length).toBe(fallbackEls.length)
+
+      const props = ['color', 'borderTopColor', 'borderRightColor', 'borderBottomColor', 'borderLeftColor'] as const
+      for (let i = 0; i < fastEls.length; i++) {
+        const a = fastEls[i]
+        const b = fallbackEls[i]
+        const csA = window.getComputedStyle(a)
+        const csB = window.getComputedStyle(b)
+        for (const prop of props) {
+          expect(a.style[prop]).toBe(b.style[prop])
+          expect(csA[prop]).toBe(csB[prop])
+        }
+      }
+
+      // Collapsed .eb-quote-content remains untouched
+      const hiddenQuoteP = fastRoot.querySelector('.eb-quote-content p') as HTMLElement
+      expect(parseRgbOrThrow(hiddenQuoteP.style.color)).toEqual({ r: 17, g: 17, b: 17 })
+    } finally {
+      fastHost.remove()
+      fallbackHost.remove()
+    }
   })
 })

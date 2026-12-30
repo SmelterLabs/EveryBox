@@ -131,9 +131,13 @@ const EmailHtmlContent: React.FC<EmailHtmlBodyProps> = ({
     const shadow = shadowRef.current || host.shadowRoot || host.attachShadow({ mode: 'open' })
     shadowRef.current = shadow
 
-    host.style.setProperty('--email-font-family', fontFamily)
+    // Resolve theme CSS variables from documentElement before mutating host inline styles
+    // or populating shadow.innerHTML so we never force a post-parse style/layout flush on
+    // the shadow tree.
+    const paletteRoot = host.ownerDocument.documentElement || host
+    const palette = darkMode && !forceLightCanvas ? resolveDarkModePalette(paletteRoot, resolvedTheme) : null
 
-    const palette = darkMode && !forceLightCanvas ? resolveDarkModePalette(host, resolvedTheme) : null
+    host.style.setProperty('--email-font-family', fontFamily)
     const hostColor = forceLightCanvas ? '#1f2937' : palette ? rgbToCss(palette.text) : 'var(--text-primary)'
     const linkColor = forceLightCanvas ? '#1d4ed8' : palette ? rgbToCss(palette.accentText) : 'var(--accent-text)'
     const subtleBorder = forceLightCanvas
@@ -143,7 +147,7 @@ const EmailHtmlContent: React.FC<EmailHtmlBodyProps> = ({
         : 'var(--border-strong)'
 
     shadow.innerHTML = `
-      <style>
+      <style data-everybox-base-style>
         :host {
           display: block;
           color: ${hostColor};
