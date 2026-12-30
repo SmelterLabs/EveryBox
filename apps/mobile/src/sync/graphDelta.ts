@@ -236,8 +236,7 @@ export const MICROSOFT_AUTH_SERVER = ''
 
 /** Microsoft Graph JSON batching allows up to 20 subrequests per POST. */
 export const GRAPH_BATCH_LIMIT = 20
-/** Microsoft Graph limits concurrent mailbox requests to 4; chain lanes with `dependsOn` inside each 20-item batch. */
-const GRAPH_MAILBOX_CONCURRENCY = 4
+const GRAPH_MAX_DEP_RETRIES = 4
 const GRAPH_THROTTLE_RETRY_MAX_MS = 5_000
 
 function parseRetryAfterMs(headers?: Record<string, string>): number | undefined {
@@ -253,13 +252,14 @@ const sleepMs = (ms: number): Promise<void> => new Promise((resolve) => setTimeo
 /**
  * What Microsoft says about the senders of messages, as `judgeSender` reads it; '' for one that is gone. Asked
  * for on its own: the inbox feed of an account keeps the fields it was started with.
- * Uses 4 parallel `dependsOn` lanes inside each 20-item `$batch` to respect Microsoft's 4-concurrent-requests
- * per-mailbox limit, and retries any 424 (failed dependency) or 429 (throttled) subrequests cleanly.
+ * Uses Microsoft Graph's documented all-serial `dependsOn` chain inside each 20-item `$batch` so a single
+ * HTTP round-trip stays within Exchange Online's per-mailbox concurrency limit, and cleanly retries any
+ * `424 Failed Dependency` or `429` subrequests.
  */
 export async function fetchMicrosoftSenderHeaders(accountId: string, remoteIds: string[]): Promise<Map<string, string>> {
   const found = new Map<string, string>()
 
-  const runChunk = async (ids: string[], allowRetry: boolean): Promise<void> => {
+  const runChunk = async (ids: string[], retriesLeft: number): Promise<void> => {
     if (ids.length === 0) return
     const { responses } = await graphFetch<{
       responses?: Array<{
@@ -275,7 +275,7 @@ export async function fetchMicrosoftSenderHeaders(accountId: string, remoteIds: 
           id: String(n),
           method: 'GET',
           url: `/me/messages/${encodeURIComponent(id)}?$select=internetMessageHeaders`,
-          ...(n >= GRAPH_MAILBOX_CONCURRENCY ? { dependsOn: [String(n - GRAPH_MAILBOX_CONCURRENCY)] } : {})
+          ...(n > 0 ? { dependsOn: [String(n - 1)] } : {})
         }))
       })
     })
@@ -286,22 +286,22 @@ export async function fetchMicrosoftSenderHeaders(accountId: string, remoteIds: 
       if (!targetId) continue
       if (r.status === 200 || r.status === 404) {
         found.set(targetId, headerLines(r.body?.internetMessageHeaders))
-      } else if (allowRetry && (r.status === 429 || r.status === 424 || r.status === 503)) {
+      } else if (retriesLeft > 0 && (r.status === 429 || r.status === 424 || r.status === 503)) {
         retryIds.push(targetId)
         const wait = parseRetryAfterMs(r.headers) ?? (r.status === 429 ? 1_000 : 0)
         if (wait > maxRetryAfterMs) maxRetryAfterMs = wait
       }
     }
-    if (allowRetry && retryIds.length > 0) {
+    if (retriesLeft > 0 && retryIds.length > 0 && (retryIds.length < ids.length || maxRetryAfterMs > 0)) {
       if (maxRetryAfterMs > 0) {
         await sleepMs(Math.min(GRAPH_THROTTLE_RETRY_MAX_MS, maxRetryAfterMs))
       }
-      await runChunk(retryIds, false)
+      await runChunk(retryIds, retriesLeft - 1)
     }
   }
 
   for (let i = 0; i < remoteIds.length; i += GRAPH_BATCH_LIMIT) {
-    await runChunk(remoteIds.slice(i, i + GRAPH_BATCH_LIMIT), true)
+    await runChunk(remoteIds.slice(i, i + GRAPH_BATCH_LIMIT), GRAPH_MAX_DEP_RETRIES)
   }
   return found
 }
@@ -390,9 +390,10 @@ function buildGraphMutationSubrequest(
 
 /**
  * Executes a wave of non-send Microsoft Graph mail mutations via `/v1.0/$batch` (up to 20 per POST),
- * capping per-mailbox concurrency to 4 via `dependsOn` lanes and re-running any `424 Failed Dependency`
- * items caused by an earlier item's `404` in the same lane. Returns an individual status/outcome per item
- * so partial 404/429 responses (with `retryAfterMs`) are handled per item.
+ * using Microsoft Graph's documented all-serial `dependsOn` chain so a single round-trip stays
+ * within Exchange Online's per-mailbox concurrency limit. Automatically re-runs any `424 Failed Dependency`
+ * items caused by an earlier item's `404` and returns an individual status/outcome per item so
+ * partial 404/429 responses (with `retryAfterMs`) are handled per item.
  */
 export async function applyMicrosoftMutationsBatch(
   accountId: string,
@@ -401,11 +402,11 @@ export async function applyMicrosoftMutationsBatch(
   const outcomes = new Map<string, MicrosoftBatchMutationOutcome>()
   if (mutations.length === 0) return outcomes
 
-  const executeChunk = async (chunk: MicrosoftBatchMutationItem[], allowDepRetry: boolean): Promise<void> => {
+  const executeChunk = async (chunk: MicrosoftBatchMutationItem[], depRetriesLeft: number): Promise<void> => {
     if (chunk.length === 0) return
     const requests = chunk.map((m, idx) => ({
       ...buildGraphMutationSubrequest(String(idx), m.action, m.remoteId),
-      ...(idx >= GRAPH_MAILBOX_CONCURRENCY ? { dependsOn: [String(idx - GRAPH_MAILBOX_CONCURRENCY)] } : {})
+      ...(idx > 0 ? { dependsOn: [String(idx - 1)] } : {})
     }))
     const res = await graphFetch<{
       responses?: Array<{
@@ -440,7 +441,7 @@ export async function applyMicrosoftMutationsBatch(
         })
         continue
       }
-      if (allowDepRetry && r.status === 424) {
+      if (depRetriesLeft > 0 && r.status === 424) {
         depFailedItems.push(item)
         continue
       }
@@ -462,13 +463,22 @@ export async function applyMicrosoftMutationsBatch(
       })
     }
 
-    if (allowDepRetry && depFailedItems.length > 0) {
-      await executeChunk(depFailedItems, false)
+    if (depRetriesLeft > 0 && depFailedItems.length > 0 && depFailedItems.length < chunk.length) {
+      await executeChunk(depFailedItems, depRetriesLeft - 1)
+    } else if (depFailedItems.length > 0) {
+      for (const item of depFailedItems) {
+        outcomes.set(item.key, {
+          key: item.key,
+          status: 424,
+          ok: false,
+          error: 'Graph API 424: Failed Dependency'
+        })
+      }
     }
   }
 
   for (let offset = 0; offset < mutations.length; offset += GRAPH_BATCH_LIMIT) {
-    await executeChunk(mutations.slice(offset, offset + GRAPH_BATCH_LIMIT), true)
+    await executeChunk(mutations.slice(offset, offset + GRAPH_BATCH_LIMIT), GRAPH_MAX_DEP_RETRIES)
   }
 
   return outcomes

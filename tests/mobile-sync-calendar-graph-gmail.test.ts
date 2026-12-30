@@ -417,13 +417,13 @@ describe('Microsoft Graph $batch bulk mutations, $top=200 + inline headers, and 
 
     const res = await flushAccountQueue('m1')
 
-    // Wave 1: 40 distinct threads -> 2 $batch POSTs of 20 (with 4-lane dependsOn); Wave 2: 1 $batch POST for t-0 trash
+    // Wave 1: 40 distinct threads -> 2 $batch POSTs of 20 (using Graph's documented all-serial dependsOn chain); Wave 2: 1 $batch POST for t-0 trash
     expect(batches.map((b) => b.length)).toEqual([20, 20, 1])
-    // Verify 4-lane per-mailbox concurrency cap via dependsOn
+    // Verify Graph-supported all-serial dependsOn chain (0 has none, n depends strictly on n-1)
     expect((batches[0][0] as { dependsOn?: string[] }).dependsOn).toBeUndefined()
-    expect((batches[0][3] as { dependsOn?: string[] }).dependsOn).toBeUndefined()
-    expect((batches[0][4] as { dependsOn?: string[] }).dependsOn).toEqual(['0'])
-    expect((batches[0][5] as { dependsOn?: string[] }).dependsOn).toEqual(['1'])
+    for (let i = 1; i < 20; i++) {
+      expect((batches[0][i] as { dependsOn?: string[] }).dependsOn).toEqual([String(i - 1)])
+    }
     expect(batches[2][0].body).toEqual({ destinationId: 'deleteditems' })
 
     // 38 of 40 wave-1 + 1 wave-2 = 39 flushed; msg-5 permanently failed (404); msg-6 throttled (429) with Retry-After=10s
@@ -431,6 +431,49 @@ describe('Microsoft Graph $batch bulk mutations, $top=200 + inline headers, and 
     expect(completedIds).toHaveLength(39)
     expect(failedPermanentIds.map((x) => x.id)).toEqual(['q-5'])
     expect(retriedIds).toEqual([expect.objectContaining({ id: 'q-6', throttleMs: 10_000 })])
+  })
+
+  it('automatically re-runs 424 Failed Dependency items when an earlier item in a serial $batch returns 404', async () => {
+    mockAccounts.push({ id: 'm1', provider: 'microsoft', name: 'M', email: 'm@example.com', isEnabled: true })
+    for (let i = 0; i < 6; i++) {
+      pendingQueue.push({
+        id: `q-dep-${i}`,
+        accountId: 'm1',
+        entityId: `m1::t-${i}`,
+        action: 'read',
+        attempts: 0,
+        payloadJson: JSON.stringify({ targets: [{ remoteId: `msg-${i}` }] })
+      })
+    }
+
+    const batchSizes: number[] = []
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_input: unknown, init?: RequestInit) => {
+        const { requests } = JSON.parse(String(init?.body)) as {
+          requests: Array<{ id: string; url: string; dependsOn?: string[] }>
+        }
+        batchSizes.push(requests.length)
+        let failed = false
+        return jsonResp({
+          responses: requests.map((r) => {
+            if (failed) return { id: r.id, status: 424, body: { error: { code: 'FailedDependency' } } }
+            if (r.url.includes('msg-2')) {
+              failed = true
+              return { id: r.id, status: 404, body: { error: { message: 'Not found' } } }
+            }
+            return { id: r.id, status: 200, body: {} }
+          })
+        })
+      })
+    )
+
+    const res = await flushAccountQueue('m1')
+    // First POST had 6 items (msg-0,1 ok; msg-2 404; msg-3,4,5 424); follow-up POST cleanly re-ran the 3 424 items
+    expect(batchSizes).toEqual([6, 3])
+    expect(res.flushed).toBe(5)
+    expect(failedPermanentIds.map((x) => x.id)).toEqual(['q-dep-2'])
+    expect(completedIds.sort()).toEqual(['q-dep-0', 'q-dep-1', 'q-dep-3', 'q-dep-4', 'q-dep-5'])
   })
 
   it('requests $top=200, Prefer: odata.maxpagesize=200, inline internetMessageHeaders, and batches 20 headers per /$batch', async () => {
