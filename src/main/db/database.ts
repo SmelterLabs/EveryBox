@@ -3743,6 +3743,31 @@ export class GlassmailDB {
   }
 
   /**
+   * Lightweight thread-row header lookup (single PK seek on `threads`, zero `messages` reads).
+   */
+  getThreadHeader(threadId: string): {
+    id: string
+    accountId: string
+    folderRole: Folder['role']
+    lastMessageAt: number
+    waitingSince?: number
+  } | null {
+    const r = this.stmt(
+      'SELECT id, account_id, folder_role, last_message_at, waiting_since FROM threads WHERE id = ?'
+    ).get(threadId) as
+      | { id: string; account_id: string; folder_role: string; last_message_at: number; waiting_since: number | null }
+      | undefined
+    if (!r) return null
+    return {
+      id: String(r.id),
+      accountId: String(r.account_id),
+      folderRole: r.folder_role as Folder['role'],
+      lastMessageAt: Number(r.last_message_at || 0),
+      waitingSince: r.waiting_since != null ? Number(r.waiting_since) : undefined
+    }
+  }
+
+  /**
    * Lightweight thread + message lookup that omits `body_text`, `body_html`, and `calendar_invite_json`
    * so SQLite never walks overflow pages for message bodies. Use for move/delete snapshots, habit
    * recording, and metadata-first sync hydration.

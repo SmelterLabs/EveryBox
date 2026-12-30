@@ -318,20 +318,46 @@ export class TriageWorker {
       return null
     }
 
-    const detail = this.db.getThreadDetail(threadId)
-    if (!detail || detail.messages.length === 0) return null
+    // Pre-check lightweight thread metadata (folder_role, age cutoff, existing thread_ai_meta)
+    // before loading message bodies unless `opts.force === true`.
+    let preloadedMeta: ReturnType<GlassmailDB['getThreadMetadata']> = null
+    if (!opts.force) {
+      if (typeof this.db.getThreadHeader === 'function') {
+        const header = this.db.getThreadHeader(threadId)
+        if (!header) return null
+        if (['trash', 'junk', 'drafts'].includes(header.folderRole)) return null
+        if (!opts.skipAgeLimit && header.lastMessageAt > 0 && Date.now() - header.lastMessageAt > BACKFILL_MAX_AGE_MS) {
+          return null
+        }
+        if (header.lastMessageAt > 0) {
+          const existingHeaderMeta = this.db.getThreadAiMeta(threadId)
+          if (existingHeaderMeta && existingHeaderMeta.classifiedMsgAt === header.lastMessageAt && existingHeaderMeta.modelLabel) {
+            return null
+          }
+        }
+      }
+      if (typeof this.db.getThreadMetadata === 'function') {
+        preloadedMeta = this.db.getThreadMetadata(threadId)
+        if (!preloadedMeta || preloadedMeta.messages.length === 0) return null
+        if (['trash', 'junk', 'drafts'].includes(preloadedMeta.folderRole)) return null
+      }
+    }
+
+    const baseDetail = preloadedMeta ?? this.db.getThreadDetail(threadId)
+    if (!baseDetail || baseDetail.messages.length === 0) return null
 
     // Ignore drafts, trash, and junk during background triage unless explicitly forced
-    if (!opts.force && ['trash', 'junk', 'drafts'].includes(detail.folderRole)) {
+    if (!opts.force && ['trash', 'junk', 'drafts'].includes(baseDetail.folderRole)) {
       return null
     }
 
     // Use the latest non-draft message (falling back to latest message)
-    const nonDrafts = detail.messages.filter((m) => !m.isDraft)
-    const latestMsg = nonDrafts.length > 0 ? nonDrafts[nonDrafts.length - 1] : detail.messages[detail.messages.length - 1]
-    if (!latestMsg || latestMsg.isDraft) return null
+    const nonDrafts = baseDetail.messages.filter((m) => !m.isDraft)
+    const latestMetaMsg =
+      nonDrafts.length > 0 ? nonDrafts[nonDrafts.length - 1] : baseDetail.messages[baseDetail.messages.length - 1]
+    if (!latestMetaMsg || latestMetaMsg.isDraft) return null
 
-    const latestMsgAt = detail.lastMessageAt || latestMsg.date
+    const latestMsgAt = baseDetail.lastMessageAt || latestMetaMsg.date
 
     // Backfill age guard: never hammer APIs on initial sync of old history
     if (!opts.skipAgeLimit && Date.now() - latestMsgAt > BACKFILL_MAX_AGE_MS) {
@@ -345,16 +371,16 @@ export class TriageWorker {
     }
 
     // Clear waiting_since if an inbound reply has arrived on a thread that was marked waiting
-    if (!latestMsg.isSent && detail.waitingSince) {
+    if (!latestMetaMsg.isSent && baseDetail.waitingSince) {
       this.db.setThreadWaitingSince(threadId, null)
     }
 
-    // Tier 0: deterministic 0-token fast-reject for automated/2FA/newsletter/promo mail
+    // Tier 0: deterministic 0-token fast-reject for automated/2FA/newsletter/promo mail (uses metadata only, 0 body reads)
     const vipSenders = settings.autopilot?.preDraftAlwaysSenders || []
-    const fromEmail = (latestMsg.from?.email || '').toLowerCase().trim()
+    const fromEmail = (latestMetaMsg.from?.email || '').toLowerCase().trim()
     const senderProfile = fromEmail ? this.db.getSenderProfile(fromEmail) : null
     const isLearnedVip = senderProfile?.preference === 'vip'
-    const tier0 = isLearnedVip ? null : classifyTier0FastReject(latestMsg, vipSenders)
+    const tier0 = isLearnedVip ? null : classifyTier0FastReject(latestMetaMsg, vipSenders)
     const saveTier0 = (found: NonNullable<typeof tier0>): ThreadAIMeta => {
       const meta: ThreadAIMeta = {
         threadId,
@@ -378,6 +404,14 @@ export class TriageWorker {
     }
     // Someone who asks for a mail to be classified again wants more than the same fixed answer
     if (tier0 && !tier0.needsCheck && opts.priority === 'background') return saveTier0(tier0)
+
+    // Load full body + calendar invite only once the thread actually reaches Tier 1A Decision AI
+    const detail = preloadedMeta ? this.db.getThreadDetail(threadId) : baseDetail
+    if (!detail || detail.messages.length === 0) return null
+    const fullNonDrafts = detail.messages.filter((m) => !m.isDraft)
+    const latestMsg =
+      fullNonDrafts.length > 0 ? fullNonDrafts[fullNonDrafts.length - 1] : detail.messages[detail.messages.length - 1]
+    if (!latestMsg || latestMsg.isDraft) return null
 
     // Gather enabled Autopilot rules with semantic aiPrompt to evaluate in the same single pass
     const aiRules = this.db
