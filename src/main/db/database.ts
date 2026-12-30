@@ -2353,6 +2353,7 @@ export class GlassmailDB {
         'outlook_auth_servers',
         'outlook_first_read',
         'microsoft_delta',
+        'microsoft_cal_delta',
         'gcal_sync_state',
         'caldav_sync_state',
         'ics_sync_state'
@@ -6138,6 +6139,20 @@ export class GlassmailDB {
 
   deleteCalendarEvent(id: string): void {
     this.db.prepare('DELETE FROM calendar_events WHERE id = ?').run(id)
+  }
+
+  deleteCalendarEventsByIdPrefix(accountId: string, prefix: string): void {
+    this.stmt(
+      "DELETE FROM calendar_events WHERE account_id = ?1 AND (id = ?2 OR substr(id, 1, length(?2) + 1) = ?2 || '|')"
+    ).run(accountId, prefix)
+  }
+
+  deleteCalendarEventsByRemoteId(accountId: string, source: CalendarEvent['source'], remoteId: string): void {
+    this.stmt('DELETE FROM calendar_events WHERE account_id = ? AND source = ? AND remote_id = ?').run(
+      accountId,
+      source,
+      remoteId
+    )
   }
 
   deleteCalendarEventsByCalDavObjectUrl(accountId: string, caldavObjectUrl: string): void {

@@ -169,8 +169,12 @@ export class CalendarManager {
                 this.db.updateAccountCalendarSyncState(account.id, null)
               }
             } else if (account.provider === 'microsoft') {
-              total += (await syncMicrosoftCalendar(account, createGraphClient(account.id, this.secrets), this.db)).synced
-              accountDataChanged = true
+              const res = await syncMicrosoftCalendar(account, createGraphClient(account.id, this.secrets), this.db, {
+                forceFull: options?.forceFull,
+                nowMs: options?.nowMs
+              })
+              total += res.synced
+              if (res.changed) accountDataChanged = true
               this.db.updateAccountCalendarSyncState(account.id, null)
             } else if (account.provider === 'outlook-local') {
               if (account.caldavUrl) {

@@ -238,7 +238,9 @@ function answer(method: string, url: URL, body: any): Response {
     return json(base)
   }
   if (path === '/me/calendar') return json({ name: 'Calendar' })
-  if (path === '/me/calendarView') return json({ value: events })
+  if (path === '/me/calendarView' || path === '/me/calendarView/delta') {
+    return json({ value: events, '@odata.deltaLink': 'https://graph.microsoft.com/v1.0/me/calendarView/delta?$deltatoken=tok-1' })
+  }
   if (path === '/me/events') {
     const made = { id: `ev-${events.length}`, iCalUId: `uid-${events.length}`, organizer: person(account.email), isOrganizer: true, ...body }
     events.push(made)
@@ -616,7 +618,7 @@ describe('a Microsoft calendar', () => {
     expect(plan.attendees[0].status).toBe('needsAction')
     expect(new Date(holiday.startAt).getDate()).toBe(25)
     expect(holiday.endAt - holiday.startAt).toBeLessThanOrEqual(25 * 3600_000)
-    expect(requests.find((r) => r.path === '/me/calendarView')!.headers.Prefer).toContain('outlook.timezone="UTC"')
+    expect(requests.find((r) => r.path === '/me/calendarView/delta')!.headers.Prefer).toContain('outlook.timezone="UTC"')
   })
 
   it('answers a meeting through Outlook', async () => {

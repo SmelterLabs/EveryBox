@@ -1588,12 +1588,13 @@ export class SyncManager {
         }
 
         let stopDrain = false
+        const outcomeMap = outcomes instanceof Map ? outcomes : undefined
         const batchSucceededCount = activeItems.filter(({ remoteIds }) =>
-          !remoteIds.some((rid) => outcomes?.get(rid)?.ok === false)
+          !remoteIds.some((rid) => outcomeMap?.get(rid)?.ok === false)
         ).length
         for (const { item, remoteIds } of activeItems) {
           const failedOutcome = remoteIds
-            .map((rid) => outcomes?.get(rid))
+            .map((rid) => outcomeMap?.get(rid))
             .find((o) => o && !o.ok)
           if (!failedOutcome) {
             this.db.deleteRemoteMutation(item.id)
