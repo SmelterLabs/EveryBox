@@ -624,7 +624,7 @@ describe('searchThreads(to:) FTS5 recipients pre-filter', () => {
 
     // Simulate a pre-migration DB (no recipient_tokens table or migration flag)
     raw.exec('DROP TABLE recipient_tokens')
-    raw.exec("DELETE FROM kv_settings WHERE key = 'migration:recipient_tokens_v1'")
+    raw.exec("DELETE FROM kv_settings WHERE key = 'migration:recipient_tokens_v2'")
 
     // Pre-migration DB opened read-only falls back cleanly to LIKE-only with 100% parity
     const preMigRo = new GlassmailDB(dir, { readOnly: true })
@@ -643,6 +643,192 @@ describe('searchThreads(to:) FTS5 recipients pre-filter', () => {
       | undefined
     expect(backfilled?.token).toBe('alvarez')
     expect(db.searchThreads({ textQuery: '', to: 'alvar' }).map((t) => t.id)).toEqual(['acc-1|t-rt1'])
+  })
+
+  describe('recipient names with letters outside ASCII', () => {
+    // Stored after the database is open, so recipient_tokens is filled by the sync path and not by the backfill
+    const NAMES: [slug: string, name: string, email: string][] = [
+      ['weiss', 'Jörg Weiß', 'jw@firm.example'],
+      ['weinberg', 'Ana Weinberg', 'aw@firm.example'],
+      ['lukasz', 'Łukasz Nowak', 'lnowak@firm.example'],
+      ['soren', 'Søren Kjær', 'sk@firm.example'],
+      ['dorde', 'Đorđe Æsir', 'da@firm.example'],
+      ['decomposed', 'Ame\u0301lie Zo\u0308e', 'az@firm.example'],
+      ['twoaccents', 'Tấén Phạm', 'tp@firm.example'],
+      ['dotted', 'İpek Çağlar', 'ic@firm.example'],
+      ['sigma', 'ΝΙΚΟΣ Παπαδόπουλος', 'np@firm.example'],
+      ['fullwidth', 'Ｊｏｈｎ Smithｅ', 'js@firm.example'],
+      ['cjk', '山田太郎 Taro', 'ty@firm.example'],
+      ['astral', '𝒜lice b😀rt', 'ab@firm.example'],
+      ['nbsp', 'Anna\u00a0Lena Vogt\u2019s', 'al@firm.example']
+    ]
+    const TERMS = [
+      'wei', 'ukasz', 'ren', 'kj', 'sir', 'or', 'lie', 'zo', 'en', 'pek', 'lar', 'smith', 'taro', 'lice', 'rt',
+      'anna', 'lena', 'vogt', 'jw@firm', 'firm.example', 'ukasz nowak', 'rg wei'
+    ]
+
+    const storeNames = (): void => {
+      NAMES.forEach(([slug, name, email], i) => {
+        db.upsertMessageAndThread(
+          makeMessage({
+            id: `acc-1|m-${slug}`,
+            accountId: 'acc-1',
+            threadId: `acc-1|t-${slug}`,
+            remoteId: `m-${slug}`,
+            from: { name: 'Sender One', email: 'sender1@partner.example' },
+            to: i % 2 ? [{ name: 'One', email: 'one@example.org' }] : [{ name, email }],
+            cc: i % 2 ? [{ name, email }] : [],
+            date: 1000 + i
+          }),
+          `t-${slug}`
+        )
+      })
+    }
+
+    const likeOracle = (term: string): string[] => {
+      const pats = db.personPatterns(term)
+      const clauses = pats.map(() => '(LOWER(m.to_json) LIKE ? OR LOWER(m.cc_json) LIKE ?)').join(' OR ')
+      return (
+        raw
+          .prepare(
+            `SELECT t.id FROM threads t
+             WHERE EXISTS (SELECT 1 FROM messages m WHERE m.thread_id = t.id AND (${clauses}))
+             ORDER BY t.last_message_at DESC`
+          )
+          .all(...pats.flatMap((p) => [`%${p}%`, `%${p}%`])) as { id: string }[]
+      ).map((r) => r.id)
+    }
+
+    const ids = (handle: GlassmailDB, term: string): string[] =>
+      handle.searchThreads({ textQuery: '', to: term }).map((t) => t.id)
+
+    it('finds ß, ł, ø and similar letters by a partial name with LIKE parity, through the search index (RW & RO)', () => {
+      storeNames()
+      expect(raw.prepare('SELECT 1 FROM contacts WHERE email LIKE ?').get('%@firm.example')).toBeUndefined()
+
+      expect(ids(db, 'wei')).toEqual(['acc-1|t-weinberg', 'acc-1|t-weiss'])
+      expect(ids(db, 'ukasz')).toEqual(['acc-1|t-lukasz'])
+      expect(ids(db, 'ren')).toEqual(['acc-1|t-soren'])
+      expect(ids(db, 'sir')).toEqual(['acc-1|t-dorde'])
+
+      const ro = new GlassmailDB(dir, { readOnly: true })
+      try {
+        for (const term of TERMS) {
+          const expected = likeOracle(term)
+          expect(expected.length, term).toBeGreaterThan(0)
+          const run = captureQueries(() => ids(db, term))
+          expect(run.result, term).toEqual(expected)
+          // Narrowed by the search index, not answered by the LIKE-only path
+          const mainQuery = run.queries.find((q) => q.sql.includes('FROM threads t'))!
+          expect(mainQuery.plan, term).toContain('messages_fts VIRTUAL TABLE')
+          expect(ids(ro, term), term).toEqual(expected)
+        }
+      } finally {
+        ro.close()
+      }
+    })
+
+    it('holds every recipients term of the search index in recipient_tokens', () => {
+      storeNames()
+      raw.exec('CREATE VIRTUAL TABLE temp.vocab_check USING fts5vocab(main, messages_fts, col)')
+      const indexed = (
+        raw.prepare("SELECT term FROM temp.vocab_check WHERE col = 'recipients'").all() as { term: string }[]
+      ).map((r) => r.term)
+      const held = new Set((raw.prepare('SELECT token FROM recipient_tokens').all() as { token: string }[]).map((r) => r.token))
+      expect(indexed).toEqual(expect.arrayContaining(['weiß', 'łukasz', 'søren', 'kjær', 'đorđe', 'æsir', 'amelie', 'zoe']))
+      expect(indexed.filter((term) => !held.has(term))).toEqual([])
+    })
+
+    it('refills recipient_tokens on a database migrated before these letters were recorded', () => {
+      storeNames()
+      raw.exec("DELETE FROM recipient_tokens WHERE token IN ('weiß', 'łukasz')")
+      raw.exec("INSERT INTO recipient_tokens (token) VALUES ('wei')")
+      raw.exec("UPDATE kv_settings SET key = 'migration:recipient_tokens_v1' WHERE key = 'migration:recipient_tokens_v2'")
+
+      // Until the app has refilled the table, a read-only handle answers with LIKE alone
+      const ro = new GlassmailDB(dir, { readOnly: true })
+      try {
+        expect(ids(ro, 'wei')).toEqual(likeOracle('wei'))
+        expect(ids(ro, 'ukasz')).toEqual(['acc-1|t-lukasz'])
+
+        db.close()
+        db = new GlassmailDB(dir)
+        raw = db.db
+        const tokens = (raw.prepare('SELECT token FROM recipient_tokens').all() as { token: string }[]).map((r) => r.token)
+        expect(tokens).toEqual(expect.arrayContaining(['weiß', 'łukasz']))
+        expect(tokens).not.toContain('wei')
+        expect(raw.prepare("SELECT key FROM kv_settings WHERE key LIKE 'migration:recipient_tokens_%'").all()).toEqual([
+          { key: 'migration:recipient_tokens_v2' }
+        ])
+        expect(ids(db, 'wei')).toEqual(likeOracle('wei'))
+        // The handle opened before the refill sees it
+        expect(ids(ro, 'ukasz')).toEqual(['acc-1|t-lukasz'])
+      } finally {
+        ro.close()
+      }
+    })
+
+    it('records a recipient again when the write that first recorded it was rolled back', () => {
+      const message = makeMessage({
+        id: 'acc-1|m-rollback',
+        accountId: 'acc-1',
+        threadId: 'acc-1|t-rollback',
+        remoteId: 'm-rollback',
+        to: [{ name: 'Błażej Grüßner', email: 'bg@firm.example' }],
+        date: 1000
+      })
+      expect(() =>
+        db.runTransaction(() => {
+          db.upsertMessageAndThread(message, 't-rollback')
+          throw new Error('sync interrupted')
+        })
+      ).toThrow('sync interrupted')
+      expect(ids(db, 'ej')).toEqual([])
+
+      db.upsertMessageAndThread(message, 't-rollback')
+      const held = (raw.prepare('SELECT token FROM recipient_tokens').all() as { token: string }[]).map((r) => r.token)
+      expect(held).toEqual(expect.arrayContaining(['błazej', 'grußner', 'bg', 'firm', 'example']))
+      const run = captureQueries(() => ids(db, 'ej'))
+      expect(run.result).toEqual(['acc-1|t-rollback'])
+      expect(run.queries.find((q) => q.sql.includes('FROM threads t'))!.plan).toContain('messages_fts VIRTUAL TABLE')
+      expect(ids(db, 'ner')).toEqual(['acc-1|t-rollback'])
+    })
+
+    it('answers with LIKE alone, on every handle, once a recipient could not be tokenized', () => {
+      const ro = new GlassmailDB(dir, { readOnly: true })
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+      const broken = vi
+        .spyOn(db as unknown as { searchIndexTokens(text: string): string[] }, 'searchIndexTokens')
+        .mockImplementation(() => {
+          throw new Error('no temporary storage')
+        })
+      try {
+        expect(ids(ro, 'wei')).toEqual([])
+        storeNames()
+        expect(warn).toHaveBeenCalledTimes(1)
+        broken.mockRestore()
+
+        for (const handle of [db, ro]) {
+          const run = captureQueries(() => ids(handle, 'wei'))
+          expect(run.result).toEqual(['acc-1|t-weinberg', 'acc-1|t-weiss'])
+          expect(ids(handle, 'ukasz')).toEqual(['acc-1|t-lukasz'])
+        }
+        const likeOnly = captureQueries(() => ids(db, 'wei')).queries.find((q) => q.sql.includes('FROM threads t'))!
+        expect(likeOnly.sql).not.toContain('messages_fts')
+
+        // The next start refills the table from the search index and uses it again
+        db.close()
+        db = new GlassmailDB(dir)
+        raw = db.db
+        const refilled = captureQueries(() => ids(db, 'wei'))
+        expect(refilled.result).toEqual(['acc-1|t-weinberg', 'acc-1|t-weiss'])
+        expect(refilled.queries.find((q) => q.sql.includes('FROM threads t'))!.plan).toContain('messages_fts VIRTUAL TABLE')
+        expect(ids(ro, 'ukasz')).toEqual(['acc-1|t-lukasz'])
+      } finally {
+        warn.mockRestore()
+        ro.close()
+      }
+    })
   })
 })
 

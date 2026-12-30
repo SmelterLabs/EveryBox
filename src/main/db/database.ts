@@ -109,12 +109,11 @@ const MAX_RECIPIENT_FTS_TOKENS = 64
 const MAX_RECIPIENT_FTS_DOCS = 15_000
 const RECIPIENT_JSON_ENVELOPE = '[{"name":"","email":""}]'
 
-/** Extracts lowercase ASCII alphanumeric tokens matching FTS5 unicode61's diacritic-stripped tokenization. */
-function extractRecipientTokens(text: string): string[] {
-  if (!text) return []
-  const ascii = text.normalize('NFKD').replace(/[\u0300-\u036f]/g, '').toLowerCase()
-  return ascii.match(/[a-z0-9]+/g) || []
-}
+// Bumped whenever recipient_tokens may lack a term the search index holds, so the next start refills it
+const RECIPIENT_TOKENS_MIGRATION = 'migration:recipient_tokens_v2'
+// An ASCII character that is not a letter or digit always ends a search-index token, so each run between them is tokenized on its own
+const RECIPIENT_WORD_RE = /[0-9A-Za-z\u0080-\uffff]+/g
+const MAX_SEEN_RECIPIENT_WORDS = 5_000
 
 /**
  * Builds an exact (non-prefix) FTS5 MATCH superset expression targeting the `recipients` column by
@@ -388,7 +387,12 @@ export class GlassmailDB {
   private hasRecipientTokensTable: boolean | null = null
   private hasRecipientVocabTable = false
   private knownRecipientTokens = new Set<string>()
+  // Recipient words with a character outside ASCII that SQLite has already split into tokens
+  private seenWideRecipientWords = new Set<string>()
+  private hasRecipientTokenizer = false
   private recipientTokensCache: { dataVersion: number; tokens: string[] } | null = null
+  private recipientTokensCheckedAt = -1
+  private readonly readOnly: boolean
   // Bounded prepared statement cache for hot static SQL queries (cleared on close())
   private stmtCache = new Map<string, StatementSync>()
   private readonly nativePrepare: DatabaseSync['prepare']
@@ -423,10 +427,8 @@ export class GlassmailDB {
     this.recentMutations.clear()
     this.recentDeletedRemoteIds.clear()
     this.earliestGuardExpiry = Infinity
-    this.knownRecipientTokens.clear()
-    this.recipientTokensCache = null
+    this.forgetRecipientTokenState()
     this.hasRecipientTokensTable = null
-    this.hasRecipientVocabTable = false
     this.db.close()
   }
 
@@ -436,12 +438,24 @@ export class GlassmailDB {
     this.hasRecipientVocabTable = true
   }
 
+  /**
+   * What this connection remembers about `recipient_tokens` and the temporary tables beside it. A rollback
+   * takes back rows and tables alike, so after one nothing remembered here can be trusted.
+   */
+  private forgetRecipientTokenState(): void {
+    this.knownRecipientTokens.clear()
+    this.seenWideRecipientWords.clear()
+    this.recipientTokensCache = null
+    this.hasRecipientVocabTable = false
+    this.hasRecipientTokenizer = false
+  }
+
   private isRecipientTokensReady(): boolean {
     if (this.hasRecipientTokensTable !== null) return this.hasRecipientTokensTable
     try {
       const flag = this.db
-        .prepare("SELECT value FROM kv_settings WHERE key = 'migration:recipient_tokens_v1'")
-        .get() as { value?: string } | undefined
+        .prepare('SELECT value FROM kv_settings WHERE key = ?')
+        .get(RECIPIENT_TOKENS_MIGRATION) as { value?: string } | undefined
       const table = this.db
         .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'recipient_tokens'")
         .get()
@@ -452,20 +466,66 @@ export class GlassmailDB {
     return this.hasRecipientTokensTable
   }
 
+  /**
+   * The exact terms `messages_fts` stores for a piece of text, from SQLite's own tokenizer. Its rules for
+   * letters outside ASCII (which ones join a token, which accents are removed, how case is folded) differ
+   * from JavaScript's, so they are not copied here. The scratch table must use the tokenizer of `messages_fts`.
+   */
+  private searchIndexTokens(text: string): string[] {
+    if (!this.hasRecipientTokenizer) {
+      this.db.exec(`
+        CREATE VIRTUAL TABLE IF NOT EXISTS temp.recipient_tokenizer USING fts5(t, content = '', detail = none, columnsize = 0);
+        CREATE VIRTUAL TABLE IF NOT EXISTS temp.recipient_tokenizer_vocab USING fts5vocab(temp, recipient_tokenizer, row);
+      `)
+      this.hasRecipientTokenizer = true
+    }
+    this.stmt("INSERT INTO temp.recipient_tokenizer (recipient_tokenizer) VALUES ('delete-all')").run()
+    this.stmt('INSERT INTO temp.recipient_tokenizer (rowid, t) VALUES (1, ?)').run(text)
+    const rows = this.stmt('SELECT term FROM temp.recipient_tokenizer_vocab').all() as { term: string }[]
+    return rows.map((r) => String(r.term))
+  }
+
+  /** Adds to `recipient_tokens` every term `messages_fts` stores for this recipients text. */
   private recordRecipientTokens(recipients: string): void {
     if (!recipients || !this.hasRecipientTokensTable) return
-    const tokens = extractRecipientTokens(recipients)
-    if (tokens.length === 0) return
-    let insertStmt: StatementSync | null = null
-    for (const tok of tokens) {
-      if (this.knownRecipientTokens.has(tok)) continue
-      if (!insertStmt) insertStmt = this.stmt('INSERT OR IGNORE INTO recipient_tokens (token) VALUES (?)')
-      insertStmt.run(tok)
-      this.knownRecipientTokens.add(tok)
-      if (this.recipientTokensCache) {
-        this.recipientTokensCache.tokens.push(tok)
+    const words = recipients.match(RECIPIENT_WORD_RE)
+    if (!words) return
+    try {
+      for (const word of words) {
+        if (!/[\u0080-\uffff]/.test(word)) {
+          this.addRecipientToken(word.toLowerCase())
+          continue
+        }
+        if (this.seenWideRecipientWords.has(word)) continue
+        for (const tok of this.searchIndexTokens(word)) this.addRecipientToken(tok)
+        if (this.seenWideRecipientWords.size >= MAX_SEEN_RECIPIENT_WORDS) this.seenWideRecipientWords.clear()
+        this.seenWideRecipientWords.add(word)
       }
+    } catch (err) {
+      console.warn(
+        '[EveryBox db] recipient tokens are incomplete; to: search reads without the search index until restart:',
+        err instanceof Error ? err.message : err
+      )
+      this.withdrawRecipientTokens()
     }
+  }
+
+  /** A token table that may lack a term must not narrow a search: to: goes back to LIKE alone until the next start refills the table. */
+  private withdrawRecipientTokens(): void {
+    this.hasRecipientTokensTable = false
+    this.forgetRecipientTokenState()
+    try {
+      this.db.prepare('DELETE FROM kv_settings WHERE key = ?').run(RECIPIENT_TOKENS_MIGRATION)
+    } catch {
+      // this connection already ignores the table
+    }
+  }
+
+  private addRecipientToken(tok: string): void {
+    if (this.knownRecipientTokens.has(tok)) return
+    this.stmt('INSERT OR IGNORE INTO recipient_tokens (token) VALUES (?)').run(tok)
+    this.knownRecipientTokens.add(tok)
+    this.recipientTokensCache?.tokens.push(tok)
   }
 
   /**
@@ -473,10 +533,13 @@ export class GlassmailDB {
    * when another connection commits via `pragma_data_version` — never scanning `messages_fts_vocab`).
    */
   private getRecipientTokens(): string[] | null {
-    if (!this.isRecipientTokensReady()) return null
     try {
       const ver = this.stmt('SELECT data_version AS dv FROM pragma_data_version').get() as { dv?: number } | undefined
       const dataVersion = Number(ver?.dv ?? 0)
+      // Another connection has written: it may have filled the table, or found it incomplete and withdrawn it
+      if (this.readOnly && dataVersion !== this.recipientTokensCheckedAt) this.hasRecipientTokensTable = null
+      this.recipientTokensCheckedAt = dataVersion
+      if (!this.isRecipientTokensReady()) return null
       if (this.recipientTokensCache && this.recipientTokensCache.dataVersion === dataVersion) {
         return this.recipientTokensCache.tokens
       }
@@ -589,6 +652,9 @@ export class GlassmailDB {
       } catch {
         // ignore rollback error if already rolled back
       }
+      // A withdrawal of recipient_tokens made inside the transaction went with it too
+      this.forgetRecipientTokenState()
+      if (this.hasRecipientTokensTable === false && !this.readOnly) this.withdrawRecipientTokens()
       throw err
     } finally {
       this.txDepth--
@@ -698,6 +764,7 @@ export class GlassmailDB {
   constructor(userDataDir: string, opts: { readOnly?: boolean } = {}) {
     // nosemgrep: javascript.lang.security.audit.path-traversal.path-join-resolve-traversal.path-join-resolve-traversal -- the app's own data folder plus a fixed file name
     this.dbPath = join(userDataDir, 'glassmail.sqlite')
+    this.readOnly = Boolean(opts.readOnly)
     if (opts.readOnly) {
       this.db = new DatabaseSync(this.dbPath, { readOnly: true })
       this.nativePrepare = this.db.prepare
@@ -1540,10 +1607,11 @@ export class GlassmailDB {
 
     // One-time backfill of recipient_tokens so to: searches expand partial terms without scanning all of messages_fts_vocab
     const recipTokensFlag = this.db
-      .prepare("SELECT value FROM kv_settings WHERE key = 'migration:recipient_tokens_v1'")
-      .get() as { value: string } | undefined
+      .prepare('SELECT value FROM kv_settings WHERE key = ?')
+      .get(RECIPIENT_TOKENS_MIGRATION) as { value: string } | undefined
     if (!recipTokensFlag) {
       this.runInTransaction(() => {
+        this.db.exec("DELETE FROM recipient_tokens; DELETE FROM kv_settings WHERE key = 'migration:recipient_tokens_v1'")
         if (this.db.prepare('SELECT 1 FROM messages_fts LIMIT 1').get()) {
           this.ensureRecipientVocabTable()
           this.db.exec(
@@ -1551,8 +1619,8 @@ export class GlassmailDB {
           )
         }
         this.db
-          .prepare("INSERT OR REPLACE INTO kv_settings (key, value) VALUES ('migration:recipient_tokens_v1', '1')")
-          .run()
+          .prepare("INSERT OR REPLACE INTO kv_settings (key, value) VALUES (?, '1')")
+          .run(RECIPIENT_TOKENS_MIGRATION)
       })
     }
     this.hasRecipientTokensTable = true
