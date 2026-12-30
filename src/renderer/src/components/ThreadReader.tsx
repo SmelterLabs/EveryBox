@@ -50,8 +50,9 @@ import { AIDraftCard, buildAIDraftSendPayload, draftedFor } from './AIDraftCard'
 import { AISetupCard, isRendererAIUnconfigured } from './AISetupCard'
 import { AttachmentBar } from './AttachmentBar'
 import { MessageFolderPill } from './MessageFolderPill'
+import { isOpenDraft, latestMessageIndex } from '../utils/messageFolder'
 import { ThreadReaderSkeleton } from './Skeletons'
-import { buildReplyComposerState, replyRecipients } from '../utils/replyHelper'
+import { buildReplyComposerState, messageToAnswer, replyRecipients } from '../utils/replyHelper'
 import type {
   CalendarEvent,
   CalendarRsvpStatus,
@@ -474,7 +475,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = React.memo(functio
     const msgs = selectedThread.messages
     const nextExpanded: Record<string, boolean> = {}
     msgs.forEach((m, idx) => {
-      const isLatest = idx === msgs.length - 1
+      const isLatest = idx === latestMessageIndex(msgs)
       nextExpanded[m.id] = msgs.length <= 1 || isLatest || !m.isRead
     })
     setExpandedMsgIds(nextExpanded)
@@ -527,7 +528,8 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = React.memo(functio
   const deleteLabel = deleteAction === 'trash' ? 'Move to Trash' : 'Delete'
   const deleteOpenThread = () => (isPopout ? deletePopoutThread() : trashThreads([selectedThread.id]))
 
-  const latestMsg = selectedThread.messages[selectedThread.messages.length - 1]
+  const latestIdx = latestMessageIndex(selectedThread.messages)
+  const latestMsg = messageToAnswer(selectedThread.messages)
   const draftMessage = draftedFor(selectedThread, loadingDraft ? null : activePreDraft)
 
   const handleSummarize = async (forceRefresh = false) => {
@@ -563,8 +565,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = React.memo(functio
     openComposer(buildReplyComposerState(selectedThread, mode, targetMsg || latestMsg))
   }
 
-  const isDraftMessage = (m: Message): boolean => Boolean(m.isDraft || m.folderRole === 'drafts')
-  const latestDraftMsg = [...selectedThread.messages].reverse().find(isDraftMessage)
+  const latestDraftMsg = [...selectedThread.messages].reverse().find(isOpenDraft)
 
   const buildDraftComposerState = (m: Message) => ({
     mode: (selectedThread.messages.length > 1 ? 'reply' : 'new') as 'reply' | 'new',
@@ -627,7 +628,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = React.memo(functio
   const toggleExpandAll = () => {
     const next: Record<string, boolean> = {}
     selectedThread.messages.forEach((m, idx) => {
-      next[m.id] = allExpanded ? idx === selectedThread.messages.length - 1 : true
+      next[m.id] = allExpanded ? idx === latestMessageIndex(selectedThread.messages) : true
     })
     setExpandedMsgIds(next)
   }
@@ -1519,7 +1520,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = React.memo(functio
           {/* Messages */}
           <div className="mt-6 space-y-4">
             {selectedThread.messages.map((m, idx) => {
-              const isLatest = idx === selectedThread.messages.length - 1
+              const isLatest = idx === latestIdx
               const isMulti = selectedThread.messages.length > 1
               const isExpanded = expandedMsgIds[m.id] ?? (isLatest || !isMulti)
 
@@ -1543,7 +1544,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = React.memo(functio
                       <span className="shrink-0 text-[13.5px] font-semibold">
                         {m.from.name || m.from.email}
                       </span>
-                      {isDraftMessage(m) && (
+                      {isOpenDraft(m) && (
                         <span
                           className="shrink-0 rounded-full px-2 py-0.5 text-[11px] font-semibold"
                           style={{
@@ -1579,15 +1580,15 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = React.memo(functio
                   key={m.id}
                   ref={isLatest ? latestMsgRef : undefined}
                   className={`scroll-mt-4 ${
-                    isDraftMessage(m)
+                    isOpenDraft(m)
                       ? 'rounded-2xl border border-dashed p-4'
                       : 'border-t pt-5 first:border-t-0 first:pt-0'
                   }`}
                   style={{
-                    borderColor: isDraftMessage(m)
+                    borderColor: isOpenDraft(m)
                       ? 'var(--danger-border, color-mix(in srgb, var(--danger) 45%, transparent))'
                       : 'var(--border-subtle)',
-                    background: isDraftMessage(m)
+                    background: isOpenDraft(m)
                       ? 'color-mix(in srgb, var(--danger) 5%, transparent)'
                       : undefined
                   }}
@@ -1622,7 +1623,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = React.memo(functio
                               <bdi>{m.from.email}</bdi>
                             </span>
                           </div>
-                          {isDraftMessage(m) ? (
+                          {isOpenDraft(m) ? (
                             <>
                               <span
                                 className="rounded-full px-2 py-0.5 text-[11px] font-semibold"

@@ -57,6 +57,7 @@ import { dedupeThreadMessages, messagesActedOn, sentCopiesStay, type ThreadLooku
 import { ANTHROPIC_DEFAULT_MODEL, currentAnthropicModel } from '../../../packages/shared/src/anthropic'
 import { cleanEmailAddress } from '../../../packages/shared/src/classifier'
 import { isRemovedFromMeeting, selfAnswerOnEvent } from '../../../packages/shared/src/invite-actions'
+import { isDiscardedDraft } from '../../../packages/shared/src/message-folder'
 import { mayActForSender } from '../../../packages/shared/src/sender-verification'
 import { CREATE_MESSAGES_TABLE_SQL, createSyncIndexes, relayoutMessagesTable, UNJUDGED_SENDER_SQL } from './messages-layout'
 import { threadUnsubscribeMessage, unsubscribeMessageOf } from './unsubscribe'
@@ -2353,6 +2354,7 @@ export class GlassmailDB {
         'outlook_auth_servers',
         'outlook_first_read',
         'microsoft_delta',
+        'microsoft_cal_delta',
         'gcal_sync_state',
         'caldav_sync_state',
         'ics_sync_state'
@@ -3722,7 +3724,7 @@ export class GlassmailDB {
           break
         case 'drafts':
           where.push(
-            "((t.folder_role = 'drafts' OR EXISTS (SELECT 1 FROM messages m WHERE m.thread_id = t.id AND m.is_draft = 1)) AND t.folder_role NOT IN ('trash', 'junk'))"
+            "((t.folder_role = 'drafts' OR EXISTS (SELECT 1 FROM messages m WHERE m.thread_id = t.id AND m.is_draft = 1 AND m.folder_role NOT IN ('trash', 'junk'))) AND t.folder_role NOT IN ('trash', 'junk'))"
           )
           break
         case 'sent':
@@ -3819,7 +3821,7 @@ export class GlassmailDB {
               (
                 SELECT m2.date
                 FROM messages m2
-                WHERE m2.thread_id = t.id AND m2.is_draft = 1
+                WHERE m2.thread_id = t.id AND m2.is_draft = 1 AND m2.folder_role NOT IN ('trash', 'junk')
                 ORDER BY m2.date DESC
                 LIMIT 1
               ),
@@ -3845,7 +3847,7 @@ export class GlassmailDB {
         LEFT JOIN messages dm ON dm.id = (
           SELECT m2.id
           FROM messages m2
-          WHERE m2.thread_id = t.id AND m2.is_draft = 1
+          WHERE m2.thread_id = t.id AND m2.is_draft = 1 AND m2.folder_role NOT IN ('trash', 'junk')
           ORDER BY m2.date DESC
           LIMIT 1
         )
@@ -3923,7 +3925,7 @@ export class GlassmailDB {
             LIMIT 1
           ) AS latest_external_from_json,
           r.received_date,
-          EXISTS (SELECT 1 FROM messages md WHERE md.thread_id = t.id AND md.is_draft = 1) AS has_draft
+          EXISTS (SELECT 1 FROM messages md WHERE md.thread_id = t.id AND md.is_draft = 1 AND md.folder_role NOT IN ('trash', 'junk')) AS has_draft
         FROM ranked r
         JOIN threads t ON t.id = r.thread_id
         JOIN accounts a ON a.id = t.account_id
@@ -3960,7 +3962,7 @@ export class GlassmailDB {
           ORDER BY m2.date DESC
           LIMIT 1
         ) AS latest_external_from_json,
-        EXISTS (SELECT 1 FROM messages md WHERE md.thread_id = t.id AND md.is_draft = 1) AS has_draft
+        EXISTS (SELECT 1 FROM messages md WHERE md.thread_id = t.id AND md.is_draft = 1 AND md.folder_role NOT IN ('trash', 'junk')) AS has_draft
       FROM ranked r
       JOIN threads t ON t.id = r.thread_id
       JOIN accounts a ON a.id = t.account_id
@@ -4786,7 +4788,7 @@ export class GlassmailDB {
           ORDER BY m2.date DESC
           LIMIT 1
         ) AS latest_external_from_json,
-        EXISTS (SELECT 1 FROM messages md WHERE md.thread_id = t.id AND md.is_draft = 1) AS has_draft
+        EXISTS (SELECT 1 FROM messages md WHERE md.thread_id = t.id AND md.is_draft = 1 AND md.folder_role NOT IN ('trash', 'junk')) AS has_draft
       FROM threads t
       CROSS JOIN accounts a ON a.id = t.account_id
       ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
@@ -4990,6 +4992,68 @@ export class GlassmailDB {
       isDraft: r.is_draft === 1,
       date: r.date
     }))
+  }
+
+  /** Targeted lookup of stored mail metadata for specific remote IDs, chunked over `idx_messages_account_remote`. */
+  getStoredMailByRemoteIds(accountId: string, remoteIds: string[]): StoredMail[] {
+    if (remoteIds.length === 0) return []
+    const uniqueIds = Array.from(new Set(remoteIds))
+    const CHUNK = 400
+    const result: StoredMail[] = []
+    for (let i = 0; i < uniqueIds.length; i += CHUNK) {
+      const slice = uniqueIds.slice(i, i + CHUNK)
+      const ph = slice.map(() => '?').join(',')
+      const rows = this.db
+        .prepare(
+          `SELECT remote_id, folder_role, folder_name, is_read, is_starred, is_draft, date
+           FROM messages
+           WHERE account_id = ? AND remote_id IN (${ph})`
+        )
+        .all(accountId, ...slice) as {
+        remote_id: string
+        folder_role: Folder['role']
+        folder_name: string
+        is_read: number
+        is_starred: number
+        is_draft: number
+        date: number
+      }[]
+      for (const r of rows) {
+        result.push({
+          remoteId: r.remote_id,
+          folderRole: r.folder_role,
+          folderName: r.folder_name,
+          isRead: r.is_read === 1,
+          isStarred: r.is_starred === 1,
+          isDraft: r.is_draft === 1,
+          date: r.date
+        })
+      }
+    }
+    return result
+  }
+
+  /**
+   * Lists stored `remote_id`s in a folder at or after `floorIso` (ISO timestamp or epoch ms; empty string -> 0),
+   * seeking `idx_messages_account_folder_date` (covering for standard folders; filtering `folder_name` for custom folders).
+   */
+  listFolderRemoteIdsSince(
+    accountId: string,
+    folderRole: Folder['role'],
+    folderName: string | undefined,
+    floorIso: string | number
+  ): string[] {
+    const parsed = typeof floorIso === 'number' ? floorIso : floorIso ? Date.parse(floorIso) : 0
+    const floorMs = Number.isFinite(parsed) ? parsed : 0
+    const rows =
+      folderRole === 'custom' && folderName !== undefined
+        ? (this.stmt(
+            'SELECT remote_id FROM messages WHERE account_id = ? AND folder_role = ? AND date >= ? AND folder_name = ?'
+          ).all(accountId, folderRole, floorMs, folderName) as { remote_id: string }[])
+        : (this.stmt(
+            'SELECT remote_id FROM messages WHERE account_id = ? AND folder_role = ? AND date >= ?'
+          ).all(accountId, folderRole, floorMs) as { remote_id: string }[])
+    return rows.map((r) => r.remote_id)
   }
 
   getKnownRemoteIds(accountId: string): Set<string> {
@@ -5220,7 +5284,10 @@ export class GlassmailDB {
     let firstNonSentRole: string | null = null
     let firstNonSentName: string | null = null
 
-    const newest = rows[0]
+    // A discarded draft says nothing about where the conversation is or how it ends, unless nothing else is left
+    const isDiscarded = (r: Record<string, unknown>): boolean =>
+      isDiscardedDraft({ isDraft: Boolean(r.is_draft), folderRole: String(r.folder_role ?? '') })
+    const newest = rows.find((r) => !isDiscarded(r)) ?? rows[0]
     const lastDate = Number(newest.date)
     const lastSubject = newest.subject !== null && newest.subject !== undefined ? String(newest.subject) : null
     const lastSnippet = newest.snippet !== null && newest.snippet !== undefined ? String(newest.snippet) : null
@@ -5246,7 +5313,7 @@ export class GlassmailDB {
       if (inboxFolderName === null && role === 'inbox' && fname) {
         inboxFolderName = fname
       }
-      if (firstNonSentRole === null && role !== 'sent') {
+      if (firstNonSentRole === null && role !== 'sent' && !isDiscarded(r)) {
         firstNonSentRole = role
         firstNonSentName = fname
       }
@@ -5650,7 +5717,7 @@ export class GlassmailDB {
       WITH msg_flags AS (
         SELECT
           thread_id,
-          MAX(is_draft) AS has_draft,
+          MAX(is_draft = 1 AND folder_role NOT IN ('trash', 'junk')) AS has_draft,
           MAX(is_sent = 1 AND folder_role NOT IN ('trash', 'junk')) AS has_sent
         FROM messages
         WHERE is_draft = 1 OR is_sent = 1
@@ -6076,6 +6143,20 @@ export class GlassmailDB {
 
   deleteCalendarEvent(id: string): void {
     this.db.prepare('DELETE FROM calendar_events WHERE id = ?').run(id)
+  }
+
+  deleteCalendarEventsByIdPrefix(accountId: string, prefix: string): void {
+    this.stmt(
+      "DELETE FROM calendar_events WHERE account_id = ?1 AND (id = ?2 OR substr(id, 1, length(?2) + 1) = ?2 || '|')"
+    ).run(accountId, prefix)
+  }
+
+  deleteCalendarEventsByRemoteId(accountId: string, source: CalendarEvent['source'], remoteId: string): void {
+    this.stmt('DELETE FROM calendar_events WHERE account_id = ? AND source = ? AND remote_id = ?').run(
+      accountId,
+      source,
+      remoteId
+    )
   }
 
   deleteCalendarEventsByCalDavObjectUrl(accountId: string, caldavObjectUrl: string): void {
@@ -8426,10 +8507,77 @@ export class GlassmailDB {
     }))
   }
 
+  /**
+   * Removes drafts the mail server never got once the same message has gone out some other way: a later message
+   * in Sent, to the same people, that begins with all of the draft's words. A draft with files stays.
+   */
+  removeSentLocalDrafts(accountId: string): number {
+    const drafts = this.db
+      .prepare(
+        `SELECT id, thread_id, subject, to_json, date, body_text FROM messages
+         WHERE account_id = ? AND folder_role = 'drafts' AND remote_id LIKE 'local-draft-%' AND has_attachments = 0`
+      )
+      .all(accountId) as { id: string; thread_id: string; subject: string; to_json: string | null; date: number; body_text: string | null }[]
+    // Quote marks, spaces and line breaks differ between a draft and its sent copy
+    const words = (text: string | null | undefined): string => (text || '').replace(/[^\p{L}\p{N}]/gu, '')
+    const sent = drafts.filter((draft) => {
+      const to = (JSON.parse(draft.to_json || '[]') as EmailAddress[]).map((a) => a.email || '')
+      const text = words(draft.body_text)
+      if (!text || to.length === 0) return false
+      return this.listSentCopyIds(accountId, draft.subject, to, draft.date).some((id) => {
+        const copy = this.db.prepare('SELECT body_text FROM messages WHERE id = ?').get(id) as { body_text: string | null }
+        return words(copy.body_text).startsWith(text)
+      })
+    })
+    if (sent.length === 0) return 0
+    this.removeLocalMessages(sent)
+    for (const draft of sent) this.clearDraftAttachmentPaths(`draft:${draft.thread_id}`, accountId)
+    this.markAccountMailChanged(accountId)
+    return sent.length
+  }
+
+  /**
+   * IMAP mail stored before ids carried UIDVALIDITY was stored again under its new id. Removes the old row where
+   * the new one is the same message: same folder, UID and Message-ID. Old ids alone can be shared by two folders.
+   */
+  removeOldImapCopies(accountId: string): number {
+    const rows = this.db
+      .prepare('SELECT id, thread_id, remote_id, folder_role, folder_name, message_id_header FROM messages WHERE account_id = ?')
+      .all(accountId) as Record<'id' | 'thread_id' | 'remote_id' | 'folder_role' | 'folder_name' | 'message_id_header', string>[]
+    const isNew = (id: string): boolean => id.startsWith(`${accountId}|imap-v`)
+    const key = (r: (typeof rows)[number]): string =>
+      JSON.stringify([r.remote_id, r.folder_role, r.folder_name, r.message_id_header])
+    const current = new Set(rows.filter((r) => isNew(r.id)).map(key))
+    const old = rows.filter(
+      (r) => r.message_id_header && r.id.startsWith(`${accountId}|imap-`) && !isNew(r.id) && current.has(key(r))
+    )
+    for (let i = 0; i < old.length; i += 400) this.removeLocalMessages(old.slice(i, i + 400))
+    if (old.length > 0) this.markAccountMailChanged(accountId)
+    return old.length
+  }
+
+  /** Sent messages of this account with this subject to all these addresses, dated from `since` on. */
+  listSentCopyIds(accountId: string, subject: string, to: string[], since: number): string[] {
+    const rows = this.db
+      .prepare(
+        'SELECT id, to_json FROM messages WHERE account_id = ? AND is_sent = 1 AND is_draft = 0 AND date >= ? AND subject = ?'
+      )
+      .all(accountId, since, subject) as { id: string; to_json: string | null }[]
+    const bare = (address: string): string => (/<([^>]+)>/.exec(address)?.[1] ?? address).trim().toLowerCase()
+    const wanted = to.map(bare)
+    return rows
+      .filter((row) => {
+        const sentTo = (JSON.parse(row.to_json || '[]') as EmailAddress[]).map((a) => bare(a.email || ''))
+        return wanted.every((address) => sentTo.includes(address))
+      })
+      .map((row) => row.id)
+  }
+
+  /** True for a draft still waiting to be sent, not for one in Trash or Junk. */
   hasDraftMessage(accountId: string, remoteId: string): boolean {
     return Boolean(
       this.db
-        .prepare('SELECT 1 FROM messages WHERE account_id = ? AND remote_id = ? AND is_draft = 1')
+        .prepare("SELECT 1 FROM messages WHERE account_id = ? AND remote_id = ? AND is_draft = 1 AND folder_role NOT IN ('trash', 'junk')")
         .get(accountId, remoteId)
     )
   }

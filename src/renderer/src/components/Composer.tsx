@@ -25,7 +25,13 @@ import {
   Trash2,
   X
 } from 'lucide-react'
-import { registerComposerDirtyCheck, registerComposerFlush, useAppStore, type QuotedMessageContext } from '../store/useAppStore'
+import {
+  isAutosaveBeingSent,
+  registerComposerDirtyCheck,
+  registerComposerFlush,
+  useAppStore,
+  type QuotedMessageContext
+} from '../store/useAppStore'
 import { EmailHtmlBody } from './EmailHtmlBody'
 import { EmojiPicker } from './EmojiPicker'
 import { findEmoticonMatchAtRange, replaceRangeWithText } from '../utils/emoji'
@@ -165,7 +171,10 @@ function isValidEmailAddress(raw: string): boolean {
   return /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)
 }
 
+const LOCAL_ONLY_SAVED = 'The mail server could not be reached. This draft is only on this computer.'
+
 async function loadAutosave(key: string, accountId?: string): Promise<SavedDraftSnapshot | null> {
+  if (isAutosaveBeingSent(key)) return null
   try {
     const saved = await window.glassmail.getComposerAutosave?.(key, accountId || undefined)
     if (!saved) return null
@@ -1211,6 +1220,7 @@ const ComposerDialog: React.FC<{
         if (res.ok) {
           clearAutosave(flushedAutosaveKey)
           void refreshAll()
+          if (res.localOnly) showToast(LOCAL_ONLY_SAVED, undefined, 8000)
         }
       })
     return { saved: true }
@@ -1286,6 +1296,7 @@ const ComposerDialog: React.FC<{
       })
       .then((res) => {
         if (res.ok) void refreshAll()
+        if (res.localOnly) showToast(LOCAL_ONLY_SAVED, undefined, 8000)
       })
 
     showToast(
@@ -1504,7 +1515,8 @@ const ComposerDialog: React.FC<{
       clearAutosave(autosaveKey)
       closeComposer()
       await refreshAll()
-      showToast('Saved to Drafts', undefined, 3000)
+      if (res.localOnly) showToast(LOCAL_ONLY_SAVED, undefined, 8000)
+      else showToast('Saved to Drafts', undefined, 3000)
     } else {
       showToast(res.error || 'Could not save draft')
     }

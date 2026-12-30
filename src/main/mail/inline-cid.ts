@@ -9,9 +9,9 @@ import { MAX_INLINED_HTML_CHARS, normalizeContentId, replaceCidImagesInHtml } fr
 import { getAuthorizedGoogleClient } from './gmail-oauth'
 import { fetchGmailAttachment } from './gmail-sync'
 import { fetchImapInlineImages } from './imap-sync'
-import { createGraphClient } from './microsoft-graph'
+import { createGraphClient, GRAPH_BATCH_MAX_REQUESTS, graphBatch } from './microsoft-graph'
 import { fetchMicrosoftAttachment } from './microsoft-sync'
-import { saveOutlookComAttachment } from './outlook-com-sync'
+import { saveOutlookComAttachmentsBatch } from './outlook-com-sync'
 
 export { MAX_INLINED_HTML_CHARS, normalizeContentId, replaceCidImagesInHtml }
 
@@ -74,7 +74,7 @@ export function repairTruncatedDataImageTags(
   return { html, replacedCount }
 }
 
-// Fetches the given inline images of one message, keyed by attachment id. Each image is fetched once, one at a time.
+// Fetches the given inline images of one message, keyed by attachment id.
 async function fetchInlineImages(
   account: Account,
   msg: Message,
@@ -99,20 +99,111 @@ async function fetchInlineImages(
     }
     return found
   }
+
+  if (account.provider === 'microsoft' && msg.remoteId) {
+    const eligible = images.filter((att) => Boolean(att.remoteAttachmentId))
+    if (eligible.length === 0) return found
+    const graph = createGraphClient(account.id, secrets)
+    const basePath = `/me/messages/${encodeURIComponent(msg.remoteId)}`
+
+    // Split /$batch groups so each stays <= 20 sub-requests and <= 4 MiB cumulative attachment size
+    const groups: Attachment[][] = []
+    let curGroup: Attachment[] = []
+    let curBytes = 0
+    for (const att of eligible) {
+      const estSize = att.size && att.size > 0 ? att.size : 0
+      if (
+        curGroup.length >= GRAPH_BATCH_MAX_REQUESTS ||
+        (curGroup.length > 0 && curBytes + estSize > MAX_INLINE_IMAGE_BYTES)
+      ) {
+        groups.push(curGroup)
+        curGroup = []
+        curBytes = 0
+      }
+      curGroup.push(att)
+      curBytes += estSize
+    }
+    if (curGroup.length > 0) groups.push(curGroup)
+
+    const fallbackAtts: Attachment[] = []
+    for (const group of groups) {
+      const batchRes = await graphBatch(
+        graph,
+        group.map((att, idx) => ({
+          id: String(idx),
+          method: 'GET',
+          url: `${basePath}/attachments/${encodeURIComponent(att.remoteAttachmentId!)}?$select=contentBytes`
+        })),
+        { concurrency: 2 }
+      )
+      for (let idx = 0; idx < group.length; idx++) {
+        const att = group[idx]
+        const resp = batchRes.get(String(idx))
+        if (!resp) {
+          fallbackAtts.push(att)
+          continue
+        }
+        if (resp.status === 404 || resp.status === 410) continue
+        if (resp.status >= 200 && resp.status < 300) {
+          const b64 = (resp.body as { contentBytes?: unknown } | undefined)?.contentBytes
+          if (typeof b64 === 'string' && b64.length > 0) {
+            const buf = Buffer.from(b64, 'base64')
+            if (buf.length > 0 && buf.length <= MAX_INLINE_IMAGE_BYTES) found.set(att.id, buf)
+            continue
+          }
+          fallbackAtts.push(att)
+          continue
+        }
+        if (resp.status === 400) {
+          fallbackAtts.push(att)
+        }
+      }
+    }
+
+    if (fallbackAtts.length > 0) {
+      await Promise.all(
+        fallbackAtts.map(async (att) => {
+          const buf = await fetchMicrosoftAttachment(graph, msg.remoteId, att.remoteAttachmentId!).catch(() => null)
+          if (buf && buf.length > 0 && buf.length <= MAX_INLINE_IMAGE_BYTES) found.set(att.id, buf)
+        })
+      )
+    }
+    return found
+  }
+
+  if (account.provider === 'outlook-local' && msg.remoteId) {
+    const eligible = images.filter((att) => Boolean(att.filename))
+    if (eligible.length === 0) return found
+    const plan = eligible.map((att) => ({
+      att,
+      tempPath: join(tmpdir(), `everybox-cid-${randomUUID()}.bin`)
+    }))
+    try {
+      const outcomes = await saveOutlookComAttachmentsBatch(
+        msg.remoteId,
+        plan.map(({ att, tempPath }) => ({
+          id: att.id,
+          filename: att.filename,
+          destPath: tempPath,
+          contentId: att.contentId ? normalizeContentId(att.contentId) : undefined
+        }))
+      )
+      for (const { att, tempPath } of plan) {
+        if (!outcomes.get(att.id)?.ok) continue
+        const buf = await readFile(tempPath).catch(() => null)
+        if (buf && buf.length > 0 && buf.length <= MAX_INLINE_IMAGE_BYTES) found.set(att.id, buf)
+      }
+    } finally {
+      await Promise.all(plan.map(({ tempPath }) => rm(tempPath, { force: true })))
+    }
+    return found
+  }
+
   for (const att of images) {
     let buf: Buffer | null = null
     if (account.provider === 'gmail' && msg.remoteId && att.remoteAttachmentId) {
       const auth = await getGmailAuth()
       if (auth) buf = await fetchGmailAttachment(auth, msg.remoteId, att.remoteAttachmentId)
-    } else if (account.provider === 'microsoft' && msg.remoteId && att.remoteAttachmentId) {
-      buf = await fetchMicrosoftAttachment(createGraphClient(account.id, secrets), msg.remoteId, att.remoteAttachmentId)
-    } else if (account.provider === 'outlook-local' && msg.remoteId && att.filename) {
-      const tempPath = join(tmpdir(), `everybox-cid-${randomUUID()}.bin`)
-      try {
-        if ((await saveOutlookComAttachment(msg.remoteId, att.filename, tempPath)).ok) buf = await readFile(tempPath)
-      } finally {
-        await rm(tempPath, { force: true })
-      }
     }
     if (buf && buf.length > 0 && buf.length <= MAX_INLINE_IMAGE_BYTES) found.set(att.id, buf)
   }

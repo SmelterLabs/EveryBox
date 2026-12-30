@@ -75,13 +75,18 @@ export function replySubject(
   return /^re:/i.test(subject) ? subject : `${opts?.outlookPrefixes ? 'RE: ' : 'Re: '}${subject}`
 }
 
+/** The message a reply answers when none is chosen: the newest that is not a draft, which nobody has received. */
+export function messageToAnswer(messages: Message[]): Message | undefined {
+  return [...messages].reverse().find((m) => !m.isDraft) ?? messages[messages.length - 1]
+}
+
 export function buildReplyComposerState(
   thread: ThreadDetail,
   mode: 'reply' | 'replyAll' | 'forward',
   targetMsg?: Message,
   opts?: { outlookPrefixes?: boolean }
 ): Partial<ComposerState> {
-  const msg = targetMsg || thread.messages[thread.messages.length - 1]
+  const msg = targetMsg || messageToAnswer(thread.messages)
   if (!msg) return {}
 
   const subject = replySubject(thread, msg, mode, opts)

@@ -44,6 +44,7 @@ import { EmailHtmlBody } from '../EmailHtmlBody'
 import { plainTextToSafeHtml } from '../../utils/sanitizeHtml'
 import { AttachmentBar } from '../AttachmentBar'
 import { MessageFolderPill } from '../MessageFolderPill'
+import { isOpenDraft, latestMessageIndex } from '../../utils/messageFolder'
 import { CalendarView } from '../CalendarView'
 import { ErrorBoundary } from '../ErrorBoundary'
 import { TriageView } from '../TriageView'
@@ -705,7 +706,7 @@ export const GmailShell: React.FC<{
     const msgs = selectedThread.messages
     const nextExpanded: Record<string, boolean> = {}
     msgs.forEach((m, idx) => {
-      const isLatest = idx === msgs.length - 1
+      const isLatest = idx === latestMessageIndex(msgs)
       nextExpanded[m.id] = msgs.length <= 1 || isLatest || !m.isRead
     })
     setExpandedMsgIds(nextExpanded)
@@ -762,7 +763,7 @@ export const GmailShell: React.FC<{
       if (activeMailbox === 'drafts') {
         const detail = await window.glassmail.getThread(t.id)
         const msg =
-          [...(detail?.messages || [])].reverse().find((m) => m.isDraft) ||
+          [...(detail?.messages || [])].reverse().find(isOpenDraft) ||
           detail?.messages[detail.messages.length - 1]
         if (detail && msg) {
           openDraftInComposer(detail, msg)
@@ -1193,7 +1194,7 @@ export const GmailShell: React.FC<{
                     const allExp = selectedThread.messages.every((m) => expandedMsgIds[m.id] !== false)
                     const next: Record<string, boolean> = {}
                     selectedThread.messages.forEach((m, idx) => {
-                      next[m.id] = allExp ? idx === selectedThread.messages.length - 1 : true
+                      next[m.id] = allExp ? idx === latestMessageIndex(selectedThread.messages) : true
                     })
                     setExpandedMsgIds(next)
                   }}
@@ -1411,7 +1412,7 @@ export const GmailShell: React.FC<{
             <div className="mt-5 space-y-4">
               {selectedThread.messages.map((m, idx) => {
                 const displayName = m.from.name || m.from.email
-                const isLatest = idx === selectedThread.messages.length - 1
+                const isLatest = idx === latestMessageIndex(selectedThread.messages)
                 const isMulti = selectedThread.messages.length > 1
                 const isExpanded = expandedMsgIds[m.id] ?? (isLatest || !isMulti)
 
@@ -1485,7 +1486,7 @@ export const GmailShell: React.FC<{
                             <span className="text-[12px]" style={{ color: g.textMuted }}>
                               &lt;{m.from.email}&gt;
                             </span>
-                            {m.isDraft || m.folderRole === 'drafts' ? (
+                            {isOpenDraft(m) ? (
                               <>
                                 <span
                                   className="rounded-full px-2 py-0.5 text-[10.5px] font-semibold"

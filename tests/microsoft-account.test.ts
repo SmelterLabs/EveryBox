@@ -223,10 +223,24 @@ function answer(method: string, url: URL, body: any): Response {
       if (body.body) Object.assign(mail, written(body))
       touch(mail.id, mail.parentFolderId)
     }
-    return json(show(mail))
+    const base = show(mail)
+    if (method === 'GET' && q.get('$expand')?.includes('attachments')) {
+      return json({
+        ...base,
+        attachments: mail.files.map(({ data, ...f }) => ({
+          '@odata.type': '#microsoft.graph.fileAttachment',
+          size: data.length,
+          isInline: false,
+          ...f
+        }))
+      })
+    }
+    return json(base)
   }
   if (path === '/me/calendar') return json({ name: 'Calendar' })
-  if (path === '/me/calendarView') return json({ value: events })
+  if (path === '/me/calendarView' || path === '/me/calendarView/delta') {
+    return json({ value: events, '@odata.deltaLink': 'https://graph.microsoft.com/v1.0/me/calendarView/delta?$deltatoken=tok-1' })
+  }
   if (path === '/me/events') {
     const made = { id: `ev-${events.length}`, iCalUId: `uid-${events.length}`, organizer: person(account.email), isOrganizer: true, ...body }
     events.push(made)
@@ -296,7 +310,33 @@ beforeEach(async () => {
     requests.push({ method, path, headers: { ...(init.headers as Record<string, string>), select: url.searchParams.get('$select') || '' }, body })
     const other = intercept?.(method, path)
     if (other instanceof Error) throw other
-    return other ?? answer(method, url, body)
+    if (other) return other
+    if (path === '/$batch' && method === 'POST') {
+      const responses: Array<{ id: string; status: number; headers: Record<string, string>; body: unknown }> = []
+      for (const sub of body.requests || []) {
+        const subUrl = new URL(`https://graph.microsoft.com/v1.0${sub.url}`)
+        const subMethod = sub.method || 'GET'
+        const subPath = decodeURIComponent(subUrl.pathname.replace('/v1.0', ''))
+        requests.push({
+          method: subMethod,
+          path: subPath,
+          headers: { ...(sub.headers || {}), select: subUrl.searchParams.get('$select') || '' },
+          body: sub.body
+        })
+        const subOther = intercept?.(subMethod, subPath)
+        if (subOther instanceof Error) throw subOther
+        const subRes = subOther ?? answer(subMethod, subUrl, sub.body)
+        const text = await subRes.text()
+        responses.push({
+          id: sub.id,
+          status: subRes.status,
+          headers: Object.fromEntries(subRes.headers.entries()),
+          body: text ? JSON.parse(text) : {}
+        })
+      }
+      return json({ responses })
+    }
+    return answer(method, url, body)
   })
 })
 
@@ -578,7 +618,7 @@ describe('a Microsoft calendar', () => {
     expect(plan.attendees[0].status).toBe('needsAction')
     expect(new Date(holiday.startAt).getDate()).toBe(25)
     expect(holiday.endAt - holiday.startAt).toBeLessThanOrEqual(25 * 3600_000)
-    expect(requests.find((r) => r.path === '/me/calendarView')!.headers.Prefer).toContain('outlook.timezone="UTC"')
+    expect(requests.find((r) => r.path === '/me/calendarView/delta')!.headers.Prefer).toContain('outlook.timezone="UTC"')
   })
 
   it('answers a meeting through Outlook', async () => {

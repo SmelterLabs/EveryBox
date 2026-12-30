@@ -344,10 +344,15 @@ export function classifyRemoteMutationError(
     lower.includes('quota exceeded') ||
     lower.includes('throttl')
   ) {
+    const errRetryAt =
+      err && typeof err === 'object' ? Number((err as { retryAt?: unknown }).retryAt) : NaN
     return {
       kind: 'rate_limit',
       retryable: true,
-      retryAfterMs: now + computeOutboxBackoffMs(attempt, true),
+      retryAfterMs:
+        Number.isFinite(errRetryAt) && errRetryAt > now
+          ? errRetryAt
+          : now + computeOutboxBackoffMs(attempt, true),
       message
     }
   }
@@ -487,6 +492,9 @@ function mutationMessages(
   return { messageRemoteIds: covered.map((m) => m.remoteId), messageFolders: covered }
 }
 
+// A mail server's clock can be a little behind this computer's
+const SENT_COPY_CLOCK_SKEW_MS = 60_000
+
 export class SyncManager {
   private timer: NodeJS.Timeout | null = null
   private startupSyncTimer: NodeJS.Timeout | null = null
@@ -508,6 +516,8 @@ export class SyncManager {
   >()
   // The accounts whose due scheduled mail is being sent, each with the message that is going out right now
   private sendingScheduled = new Map<string, string>()
+  // How long to wait before each look in Sent for a message whose send got no answer
+  private sentCopyChecksMs = [2_000, 8_000, 20_000]
 
   private recordFolderMutation(
     accountId: string,
@@ -948,6 +958,7 @@ export class SyncManager {
         const res = await syncImapAccount(account, this.secrets, this.db, 50, inbox)
         synced = res.synced
       }
+      this.db.removeSentLocalDrafts(accountId)
 
       const touchedThreadIds = this.db.endSyncThreadCapture(accountId)
       const syncMutatedMail =
@@ -1001,7 +1012,32 @@ export class SyncManager {
     }
   }
 
-  async sendEmail(payload: SendEmailPayload): Promise<{ ok: boolean; scheduledId?: string; error?: string; maybeSent?: boolean }> {
+  /**
+   * Sends `send`'s message. When it breaks off with no answer, this looks for the message in Sent before
+   * reporting that it may not have gone out, so mail that was delivered is not offered for sending again.
+   */
+  private async deliver(accountId: string, payload: SendEmailPayload, confirm: boolean, send: () => Promise<unknown>): Promise<void> {
+    const since = Date.now() - SENT_COPY_CLOCK_SKEW_MS
+    const sentCopies = (): string[] => this.db.listSentCopyIds(accountId, payload.subject, payload.to, since)
+    const before = confirm ? new Set(sentCopies()) : undefined
+    try {
+      await send()
+    } catch (err) {
+      if (!before || !(err instanceof MaybeSentError)) throw err
+      for (const wait of this.sentCopyChecksMs) {
+        await new Promise((resolve) => setTimeout(resolve, wait))
+        await this.syncAccount(accountId, { quiet: true, ignoreGenericBackoff: true })
+        if (sentCopies().some((id) => !before.has(id))) return
+      }
+      throw err
+    }
+  }
+
+  /** `confirm`: wait for the Sent folder to settle a send that got no answer. */
+  async sendEmail(
+    payload: SendEmailPayload,
+    opts?: { confirm?: boolean }
+  ): Promise<{ ok: boolean; scheduledId?: string; error?: string; maybeSent?: boolean }> {
     const account = this.db.getAccount(payload.accountId)
     if (!account) return { ok: false, error: 'Account not found.' }
 
@@ -1095,6 +1131,8 @@ export class SyncManager {
     // The page names the draft to remove after sending; only a message stored in this account's Drafts is removed
     const draftRemoteId =
       payload.draftRemoteId && this.db.hasDraftMessage(account.id, payload.draftRemoteId) ? payload.draftRemoteId : undefined
+    const deliver = (send: () => Promise<unknown>): Promise<void> =>
+      this.deliver(account.id, payload, Boolean(opts?.confirm), send)
     try {
       if (account.provider === 'gmail') {
         const settings = this.db.getSettings()
@@ -1106,13 +1144,16 @@ export class SyncManager {
         )
         if (!auth) throw new Error('Gmail auth token missing.')
         const remoteThreadId = payload.threadId?.includes('|') ? payload.threadId.split('|')[1] : undefined
-        await sendGmailMessage(account, auth, payload, remoteThreadId)
+        await deliver(() => sendGmailMessage(account, auth, payload, remoteThreadId))
         if (draftRemoteId) {
-          await deleteGmailDraftByMessageId(auth, draftRemoteId)
+          // The message is out: a draft that could not be removed must not report it as unsent
+          await deleteGmailDraftByMessageId(auth, draftRemoteId).catch(() => undefined)
         }
       } else if (account.provider === 'outlook-local') {
-        const res = await sendOrSaveOutlookComMessage(account, payload, 'send')
-        if (!res.ok) throw new Error(res.error || 'Could not send via Classic Outlook.')
+        await deliver(async () => {
+          const res = await sendOrSaveOutlookComMessage(account, payload, 'send')
+          if (!res.ok) throw new Error(res.error || 'Could not send via Classic Outlook.')
+        })
         if (draftRemoteId) {
           await mutateOutlookComMessages(account, {
             entryIds: [draftRemoteId],
@@ -1121,12 +1162,12 @@ export class SyncManager {
         }
       } else if (account.provider === 'microsoft') {
         const graph = createGraphClient(account.id, this.secrets)
-        await sendMicrosoftMessage(graph, payload)
+        await deliver(() => sendMicrosoftMessage(graph, payload))
         if (draftRemoteId && !draftRemoteId.startsWith('local-draft-')) {
           await deleteMicrosoftDraft(graph, draftRemoteId).catch(() => undefined)
         }
       } else {
-        await sendImapSmtpMessage(account, this.secrets, payload, this.db)
+        await deliver(() => sendImapSmtpMessage(account, this.secrets, payload, this.db))
         if (draftRemoteId) {
           const uid = Number(draftRemoteId)
           if (Number.isFinite(uid) && uid > 0) {
@@ -1425,86 +1466,209 @@ export class SyncManager {
     let notified = false
     const blockedThreads = new Set<string>()
 
-    for (const item of pending) {
-      // Never execute a newer mutation for a thread while an older pending mutation for that thread is waiting to retry
-      if (blockedThreads.has(item.threadId)) {
-        deferred++
-        continue
-      }
-      if (item.nextRetryAt > now) {
-        blockedThreads.add(item.threadId)
-        deferred++
-        continue
-      }
-      try {
-        // Atomically claim the row before executing; if a concurrent Undo/supersede already deleted
-        // or updated this row while an earlier row in the same drain was running, skip it.
-        const claimed = this.db.claimRemoteMutationForExecution
-          ? this.db.claimRemoteMutationForExecution(item.id)
-          : (this.db.updateRemoteMutation(item.id, { status: 'executing' }), true)
-        if (!claimed) continue
-        await this.executeRemoteMutationItem(account, item)
+    const recordItemError = (
+      item: RemoteMutationOutboxItem,
+      err: unknown
+    ): { stopDrain: boolean } => {
+      const nextAttempt = item.attempts + 1
+      const attemptNow = Date.now()
+      const classified = classifyRemoteMutationError(err, account, nextAttempt, attemptNow)
+
+      // If the message/thread is already gone on the server during a delete/trash, treat as completed
+      if (classified.kind === 'not_found' && (item.action === 'delete' || item.action === 'trash')) {
         this.db.deleteRemoteMutation(item.id)
         processed++
-      } catch (err) {
-        const nextAttempt = item.attempts + 1
-        const attemptNow = Date.now()
-        const classified = classifyRemoteMutationError(err, account, nextAttempt, attemptNow)
+        return { stopDrain: false }
+      }
 
-        // If the message/thread is already gone on the server during a delete/trash, treat as completed
-        if (classified.kind === 'not_found' && (item.action === 'delete' || item.action === 'trash')) {
-          this.db.deleteRemoteMutation(item.id)
-          processed++
-          continue
+      if (classified.kind === 'rate_limit') {
+        const retryAt = classified.retryAfterMs || attemptNow + computeOutboxBackoffMs(nextAttempt, true)
+        if (account.provider === 'gmail') {
+          const nextErrors = (account.syncConsecutiveErrors || 0) + 1
+          this.db.updateAccountSyncState(account.id, 'error', classified.message, retryAt, nextErrors)
         }
-
-        if (classified.kind === 'rate_limit') {
-          const retryAt = classified.retryAfterMs || attemptNow + computeOutboxBackoffMs(nextAttempt, true)
-          if (account.provider === 'gmail') {
-            const nextErrors = (account.syncConsecutiveErrors || 0) + 1
-            this.db.updateAccountSyncState(account.id, 'error', classified.message, retryAt, nextErrors)
-          }
-          this.db.updateRemoteMutation(item.id, {
-            status: 'pending',
-            attempts: nextAttempt,
-            nextRetryAt: retryAt,
-            lastError: classified.message,
-            errorKind: 'rate_limit',
-            updatedAt: attemptNow
-          })
-          blockedThreads.add(item.threadId)
-          deferred++
-          notified = true
-          break
-        }
-
-        if (!classified.retryable || nextAttempt >= MAX_OUTBOX_ATTEMPTS) {
-          this.db.updateRemoteMutation(item.id, {
-            status: 'failed',
-            attempts: nextAttempt,
-            lastError: classified.message,
-            errorKind: classified.kind,
-            updatedAt: attemptNow
-          })
-          failed++
-          notified = true
-          if (classified.kind === 'auth') break
-          continue
-        }
-
-        const retryAt = classified.retryAfterMs || attemptNow + computeOutboxBackoffMs(nextAttempt, false)
         this.db.updateRemoteMutation(item.id, {
           status: 'pending',
           attempts: nextAttempt,
           nextRetryAt: retryAt,
           lastError: classified.message,
-          errorKind: classified.kind,
+          errorKind: 'rate_limit',
           updatedAt: attemptNow
         })
         blockedThreads.add(item.threadId)
         deferred++
         notified = true
-        break
+        return { stopDrain: true }
+      }
+
+      if (!classified.retryable || nextAttempt >= MAX_OUTBOX_ATTEMPTS) {
+        this.db.updateRemoteMutation(item.id, {
+          status: 'failed',
+          attempts: nextAttempt,
+          lastError: classified.message,
+          errorKind: classified.kind,
+          updatedAt: attemptNow
+        })
+        failed++
+        notified = true
+        return { stopDrain: classified.kind === 'auth' }
+      }
+
+      const retryAt = classified.retryAfterMs || attemptNow + computeOutboxBackoffMs(nextAttempt, false)
+      this.db.updateRemoteMutation(item.id, {
+        status: 'pending',
+        attempts: nextAttempt,
+        nextRetryAt: retryAt,
+        lastError: classified.message,
+        errorKind: classified.kind,
+        updatedAt: attemptNow
+      })
+      blockedThreads.add(item.threadId)
+      deferred++
+      notified = true
+      return { stopDrain: true }
+    }
+
+    const canCoalesceProvider = account.provider === 'microsoft' || account.provider === 'outlook-local'
+    const coalesceKey = (item: RemoteMutationOutboxItem): string =>
+      `${item.action}|${item.targetRole || ''}|${item.targetFolderName || ''}`
+    const MAX_COALESCE_BATCH = 100
+
+    for (let idx = 0; idx < pending.length; ) {
+      const first = pending[idx]
+      // Never execute a newer mutation for a thread while an older pending mutation for that thread is waiting to retry
+      if (blockedThreads.has(first.threadId)) {
+        deferred++
+        idx++
+        continue
+      }
+      if (first.nextRetryAt > now) {
+        blockedThreads.add(first.threadId)
+        deferred++
+        idx++
+        continue
+      }
+
+      if (canCoalesceProvider) {
+        // Coalesce consecutive due rows with identical (action, targetRole, targetFolderName) and distinct threadIds
+        const key = coalesceKey(first)
+        const group: RemoteMutationOutboxItem[] = [first]
+        const groupThreads = new Set<string>([first.threadId])
+        let nextIdx = idx + 1
+        while (nextIdx < pending.length && group.length < MAX_COALESCE_BATCH) {
+          const cand = pending[nextIdx]
+          if (coalesceKey(cand) !== key) break
+          if (groupThreads.has(cand.threadId)) break
+          if (blockedThreads.has(cand.threadId) || cand.nextRetryAt > now) break
+          group.push(cand)
+          groupThreads.add(cand.threadId)
+          nextIdx++
+        }
+        idx = nextIdx
+
+        const claimedItems: RemoteMutationOutboxItem[] = []
+        for (const item of group) {
+          const claimed = this.db.claimRemoteMutationForExecution
+            ? this.db.claimRemoteMutationForExecution(item.id)
+            : (this.db.updateRemoteMutation(item.id, { status: 'executing' }), true)
+          if (claimed) claimedItems.push(item)
+        }
+        if (claimedItems.length === 0) continue
+
+        const activeItems: { item: RemoteMutationOutboxItem; remoteIds: string[] }[] = []
+        const allRemoteIds: string[] = []
+        const seenRemoteIds = new Set<string>()
+        for (const item of claimedItems) {
+          const remoteIds = this.resolveOutboxMessageRemoteIds(account, item)
+          if (remoteIds.length === 0) {
+            this.db.deleteRemoteMutation(item.id)
+            processed++
+            continue
+          }
+          activeItems.push({ item, remoteIds })
+          for (const rid of remoteIds) {
+            if (!seenRemoteIds.has(rid)) {
+              seenRemoteIds.add(rid)
+              allRemoteIds.push(rid)
+            }
+          }
+        }
+        if (activeItems.length === 0) continue
+
+        let outcomes: Map<string, { ok: boolean; error?: unknown }> | undefined
+        try {
+          if (account.provider === 'microsoft') {
+            outcomes = await mutateMicrosoftMessages(account, createGraphClient(account.id, this.secrets), this.db, {
+              remoteIds: allRemoteIds,
+              action: first.action,
+              targetRole: first.targetRole,
+              targetFolderName: first.targetFolderName,
+              allowPartialFailure: true
+            })
+          } else {
+            outcomes = await mutateOutlookComMessages(account, {
+              entryIds: allRemoteIds,
+              action: first.action,
+              targetRole: first.targetRole,
+              targetFolderName: first.targetFolderName,
+              allowPartialFailure: true
+            })
+          }
+        } catch (err) {
+          let stopDrain = false
+          for (const { item } of activeItems) {
+            if (recordItemError(item, err).stopDrain) stopDrain = true
+          }
+          if (stopDrain) break
+          continue
+        }
+
+        let stopDrain = false
+        const outcomeMap = outcomes instanceof Map ? outcomes : undefined
+        const batchSucceededCount = activeItems.filter(({ remoteIds }) =>
+          !remoteIds.some((rid) => outcomeMap?.get(rid)?.ok === false)
+        ).length
+        for (const { item, remoteIds } of activeItems) {
+          const failedOutcome = remoteIds
+            .map((rid) => outcomeMap?.get(rid))
+            .find((o) => o && !o.ok)
+          if (!failedOutcome) {
+            this.db.deleteRemoteMutation(item.id)
+            processed++
+            continue
+          }
+          const err =
+            failedOutcome.error instanceof Error
+              ? failedOutcome.error
+              : new Error(String(failedOutcome.error || 'Remote mutation failed.'))
+          const classified = classifyRemoteMutationError(err, account, item.attempts + 1, Date.now())
+          const res = recordItemError(item, err)
+          if (
+            res.stopDrain &&
+            (classified.kind === 'rate_limit' ||
+              classified.kind === 'auth' ||
+              batchSucceededCount === 0)
+          ) {
+            stopDrain = true
+          }
+        }
+        if (stopDrain) break
+        continue
+      }
+
+      idx++
+      try {
+        // Atomically claim the row before executing; if a concurrent Undo/supersede already deleted
+        // or updated this row while an earlier row in the same drain was running, skip it.
+        const claimed = this.db.claimRemoteMutationForExecution
+          ? this.db.claimRemoteMutationForExecution(first.id)
+          : (this.db.updateRemoteMutation(first.id, { status: 'executing' }), true)
+        if (!claimed) continue
+        await this.executeRemoteMutationItem(account, first)
+        this.db.deleteRemoteMutation(first.id)
+        processed++
+      } catch (err) {
+        if (recordItemError(first, err).stopDrain) break
       }
     }
 
@@ -1512,6 +1676,40 @@ export class SyncManager {
       this.onSyncUpdate()
     }
     return { processed, failed, deferred }
+  }
+
+  private resolveOutboxMessageRemoteIds(account: Account, item: RemoteMutationOutboxItem): string[] {
+    if (item.threadId.startsWith('local-draft-')) return []
+    let snap: ThreadMutationSnapshot | null = null
+    if (item.snapshotJson) {
+      try {
+        snap = JSON.parse(item.snapshotJson) as ThreadMutationSnapshot
+      } catch {
+        snap = null
+      }
+    }
+    const detail = snap
+      ? null
+      : this.db.getThreadMetadata
+        ? this.db.getThreadMetadata(item.threadId, { includeDuplicates: true })
+        : this.db.getThreadDetail(item.threadId, { includeDuplicates: true })
+    const sourceRole = snap?.folderRole || detail?.folderRole || 'inbox'
+    const sourceFolderName = snap?.folderName || detail?.folderName
+    const { action, targetRole } = item
+    const { messageRemoteIds, messageFolders } = mutationMessages(
+      account.provider,
+      action,
+      targetRole,
+      { folderRole: sourceRole, folderName: sourceFolderName },
+      snap?.messageRemoteIds || detail?.messages.map((m) => m.remoteId) || [],
+      snap?.messageFolders || detail?.messages || []
+    )
+    const sent = new Set(
+      action === 'delete' && sourceRole === 'inbox'
+        ? messageFolders.filter((m) => m.folderRole === 'sent').map((m) => m.remoteId)
+        : []
+    )
+    return messageRemoteIds.filter((id) => Boolean(id) && !id.startsWith('local-draft-') && !sent.has(id))
   }
 
   private async executeRemoteMutationItem(account: Account, item: RemoteMutationOutboxItem): Promise<void> {
@@ -1724,7 +1922,7 @@ export class SyncManager {
           threadId: item.replyToThreadId,
           replyToMessageId: item.replyToMessageId,
           attachments: item.attachments
-        })
+        }, { confirm: true })
         if (res.ok) {
           this.db.updateScheduledStatus(item.id, 'sent')
           this.db.clearDraftAttachmentPaths(`scheduled:${item.id}`, item.accountId)

@@ -234,11 +234,11 @@ const api = {
     ipcRenderer.invoke('mail:delete-permanently', threadIds),
   emptyFolder: (role: 'trash' | 'junk', accountIds?: string[]): Promise<{ ok: boolean; gmailLeft?: boolean }> =>
     ipcRenderer.invoke('mail:empty-folder', role, accountIds),
-  sendEmail: (payload: SendEmailPayload): Promise<{ ok: boolean; scheduledId?: string; error?: string }> =>
+  sendEmail: (payload: SendEmailPayload): Promise<{ ok: boolean; scheduledId?: string; error?: string; maybeSent?: boolean }> =>
     ipcRenderer.invoke('mail:send', payload),
   saveDraft: (
     payload: SendEmailPayload
-  ): Promise<{ ok: boolean; draftId?: string; draftThreadId?: string; draftRemoteId?: string; error?: string }> =>
+  ): Promise<{ ok: boolean; draftId?: string; draftThreadId?: string; draftRemoteId?: string; localOnly?: boolean; error?: string }> =>
     ipcRenderer.invoke('mail:save-draft', payload),
   getComposerAutosave: (draftKey: string, accountId?: string): Promise<ComposerAutosave | null> =>
     ipcRenderer.invoke('composer:autosave-get', draftKey, accountId),
