@@ -573,6 +573,7 @@ const dataUpdateBroadcaster = new DataUpdateBroadcaster((payload) => {
 }, 150)
 
 function broadcastDataUpdated(topics?: DataUpdateTopic | readonly DataUpdateTopic[]): void {
+  companionBridge?.invalidateForTopics(topics)
   dataUpdateBroadcaster.schedule(topics)
 }
 
@@ -754,6 +755,7 @@ function registerIpc(): void {
     persistable.firstDayOfWeek = cleanFirstDay(settings.firstDayOfWeek)
     persistable.workingHours = cleanWorkingHours(settings.workingHours)
     db.saveSettings(persistable)
+    companionBridge?.invalidateSyncCache()
     configureRegion(persistable)
     resetPreDraftRetryState()
     applyTitleBarOverlay(persistable)
@@ -881,6 +883,7 @@ function registerIpc(): void {
       return { ok: false, error: 'Server change was not confirmed.' }
     }
     db.upsertAccount(account)
+    companionBridge?.invalidateSyncCache()
     if (prev && !prev.isEnabled && account.isEnabled) {
       askToShareWithAgents(event.sender, prev)
       db.updateAccountSyncState(account.id, 'idle')
@@ -2957,6 +2960,7 @@ if (!gotSingleInstanceLock) {
   })
 
   app.on('will-quit', () => {
+    companionBridge?.stop()
     wipeIconProbeDirSync()
   })
 

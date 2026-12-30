@@ -286,6 +286,7 @@ describe('folder list', () => {
     expect(same.json.folders).toBeUndefined()
 
     folders.push({ id: 'acc-1|New', accountId: 'acc-1', remoteId: 'New', name: 'New', path: 'New', role: 'custom', unreadCount: 0, totalCount: 0 })
+    bridge.bumpMailRevision('acc-1')
     const after = await call(device, '/sync', {
       accountId: 'acc-1',
       includeCalendar: false,
