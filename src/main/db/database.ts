@@ -3,6 +3,8 @@ import { DatabaseSync, type StatementSync } from 'node:sqlite'
 import { createHash, randomUUID } from 'crypto'
 import { mkdirSync } from 'fs'
 import { dirname, join } from 'path'
+import { performance } from 'node:perf_hooks'
+import { DEFAULT_WAL_CHECKPOINT_THRESHOLD_BYTES, WalCheckpointSession } from './wal-checkpoint'
 import type { ThreadMutationSnapshot } from '../mail/sync-manager'
 import type {
   Account,
@@ -84,6 +86,40 @@ const SUBJECTLESS_THREAD_SQL = "LOWER(TRIM(COALESCE(remote_thread_id, ''))) IN (
 
 const SEARCH_INDEX_STATE = 'search_index_state'
 const TIDY_PAGES = 32
+export const PENDING_ACCOUNT_DELETION_KEY = 'pending_account_deletion'
+export const RECONCILE_CHUNK_THRESHOLD = 200
+const DEFAULT_CHUNK_TARGET_MS = 20
+
+export interface PendingAccountDeletionRecord {
+  accountId: string
+  startedAt: number
+  accountSenders: string[]
+  sendersCollected: boolean
+}
+
+function adjustChunkBatchSize(
+  current: number,
+  elapsedMs: number,
+  targetMs: number,
+  min: number,
+  max: number
+): number {
+  if (elapsedMs > targetMs * 1.25) return Math.max(min, Math.floor(current * 0.6))
+  if (elapsedMs < targetMs * 0.5) return Math.min(max, Math.ceil(current * 1.35))
+  return current
+}
+
+function extractNormalizedFromEmail(fromJson: unknown): string | null {
+  if (typeof fromJson !== 'string' || !fromJson) return null
+  try {
+    const parsed = JSON.parse(fromJson) as { email?: unknown }
+    if (typeof parsed?.email !== 'string') return null
+    const trimmed = parsed.email.trim().toLowerCase()
+    return trimmed || null
+  } catch {
+    return null
+  }
+}
 // When an FTS query without extra narrow filters matches at least max(SEARCH_WALK_FROM, 5% of threads),
 // walking threads newest-first beats hydrating every FTS hit.
 const SEARCH_WALK_FROM = 1000
@@ -410,6 +446,8 @@ export class GlassmailDB {
   private recentFolderGuards = new Map<string, { action: 'delete' | 'rename-old' | 'create'; expiresAt: number }>()
   private syncThreadCaptures = new Map<string, Set<string>>()
   private accountMailChangeVersion = new Map<string, number>()
+  private activeChunkedOps = 0
+  private closed = false
 
   /**
    * Returns a cached prepared statement for hot static SQL strings.
@@ -432,6 +470,7 @@ export class GlassmailDB {
 
   /** Clears cached statements and in-memory guards, then closes the underlying SQLite connection. */
   close(): void {
+    this.closed = true
     this.stmtCache.clear()
     this.recentMutations.clear()
     this.recentDeletedRemoteIds.clear()
@@ -439,6 +478,61 @@ export class GlassmailDB {
     this.forgetRecipientTokenState()
     this.hasRecipientTokensTable = null
     this.db.close()
+  }
+
+  /**
+   * Coordinates off-main-thread WAL `PASSIVE` checkpoints across a multi-chunk delete operation:
+   * temporarily disables synchronous main-thread `wal_autocheckpoint` while active, runs a reusable
+   * `worker_threads` PASSIVE checkpoint whenever WAL grows past ~4 MB (pausing asynchronously
+   * between chunks until the worker drains WAL), and restores `wal_autocheckpoint = 8000` on exit.
+   */
+  private async withChunkedWalCheckpoint<T>(
+    opts: { walCheckpointThresholdBytes?: number },
+    fn: (ctx: {
+      yieldToLoop: () => Promise<void>
+      maybeCheckpoint: () => Promise<void>
+      isClosed: () => boolean
+      walSession: WalCheckpointSession
+    }) => Promise<T>
+  ): Promise<T> {
+    const threshold = opts.walCheckpointThresholdBytes ?? DEFAULT_WAL_CHECKPOINT_THRESHOLD_BYTES
+    const walSession = new WalCheckpointSession(this.dbPath, threshold)
+    this.activeChunkedOps += 1
+    if (this.activeChunkedOps === 1 && !this.readOnly && !this.closed) {
+      try {
+        this.db.exec('PRAGMA wal_autocheckpoint = 0;')
+      } catch {
+        // non-fatal
+      }
+    }
+    try {
+      return await fn({
+        yieldToLoop: () => new Promise<void>((resolve) => setImmediate(resolve)),
+        maybeCheckpoint: async () => {
+          if (this.closed) return
+          await walSession.maybeCheckpoint()
+        },
+        isClosed: () => this.closed,
+        walSession
+      })
+    } finally {
+      if (!this.closed) {
+        try {
+          await walSession.maybeCheckpoint()
+        } catch {
+          // non-fatal
+        }
+      }
+      await walSession.dispose()
+      this.activeChunkedOps = Math.max(0, this.activeChunkedOps - 1)
+      if (this.activeChunkedOps === 0 && !this.readOnly && !this.closed) {
+        try {
+          this.db.exec('PRAGMA wal_autocheckpoint = 8000;')
+        } catch {
+          // non-fatal
+        }
+      }
+    }
   }
 
   private ensureRecipientVocabTable(): void {
@@ -2324,6 +2418,353 @@ export class GlassmailDB {
     return row && row.min_date !== null && row.min_date !== undefined ? Number(row.min_date) : undefined
   }
 
+  listPendingAccountDeletions(): PendingAccountDeletionRecord[] {
+    const raw = this.getRawKv(PENDING_ACCOUNT_DELETION_KEY)
+    if (!raw) return []
+    try {
+      const parsed = JSON.parse(raw) as unknown
+      if (!Array.isArray(parsed)) return []
+      return parsed.filter(
+        (item): item is PendingAccountDeletionRecord =>
+          Boolean(item && typeof item === 'object' && typeof (item as PendingAccountDeletionRecord).accountId === 'string')
+      )
+    } catch {
+      return []
+    }
+  }
+
+  markPendingAccountDeletion(record: PendingAccountDeletionRecord): void {
+    const list = this.listPendingAccountDeletions().filter((r) => r.accountId !== record.accountId)
+    list.push(record)
+    this.setRawKv(PENDING_ACCOUNT_DELETION_KEY, JSON.stringify(list))
+  }
+
+  clearPendingAccountDeletion(accountId: string): void {
+    const remaining = this.listPendingAccountDeletions().filter((r) => r.accountId !== accountId)
+    if (remaining.length === 0) {
+      this.db.prepare('DELETE FROM kv_settings WHERE key = ?').run(PENDING_ACCOUNT_DELETION_KEY)
+    } else {
+      this.setRawKv(PENDING_ACCOUNT_DELETION_KEY, JSON.stringify(remaining))
+    }
+  }
+
+  private finalizeAccountDeletionRecords(
+    id: string,
+    learnedRemovals: { senderProfiles: string[]; habitSuggestionIds: string[] }
+  ): void {
+    for (const email of learnedRemovals.senderProfiles) {
+      this.db.prepare('DELETE FROM sender_profiles WHERE sender_email = ?').run(email)
+    }
+    for (const sid of learnedRemovals.habitSuggestionIds) {
+      this.db.prepare('DELETE FROM habit_suggestions WHERE id = ?').run(sid)
+    }
+    for (const v of this.listVoiceProfiles()) {
+      if (!v.accountIds.includes(id)) continue
+      const accountIds = v.accountIds.filter((a) => a !== id)
+      if (accountIds.length === 0) this.deleteVoiceProfile(v.id)
+      else this.db.prepare('UPDATE voice_profiles SET account_ids_json = ? WHERE id = ?').run(JSON.stringify(accountIds), v.id)
+    }
+    // Contacts learned only through this account leave with it
+    this.db
+      .prepare(
+        `DELETE FROM contacts
+         WHERE email IN (SELECT email FROM contact_accounts WHERE account_id = ?)
+           AND email NOT IN (SELECT email FROM contact_accounts WHERE account_id != ?)`
+      )
+      .run(id, id)
+    this.db.prepare('DELETE FROM contact_accounts WHERE account_id = ?').run(id)
+    // Tables without a foreign key to the account: AI drafts and notes, reminders, queued actions, logs
+    for (const table of ['thread_ai_meta', 'autopilot_logs', 'autopilot_rule_answers', 'user_habit_events']) {
+      // Thread ids begin with their account, so rows of conversations deleted earlier go too
+      this.db
+        .prepare(
+          `DELETE FROM ${table} WHERE thread_id IN (SELECT id FROM threads WHERE account_id = ?1)
+           OR substr(thread_id, 1, length(?1) + 1) = ?1 || '|'`
+        )
+        .run(id)
+    }
+    for (const table of [
+      'thread_predrafts',
+      'reminders',
+      'offline_queue',
+      'remote_mutation_outbox',
+      'composer_autosaves',
+      'composer_autosave_quotes',
+      'draft_authorized_attachments'
+    ]) {
+      this.db.prepare(`DELETE FROM ${table} WHERE account_id = ?`).run(id)
+    }
+    for (const kind of [
+      'imap_folder_state',
+      'imap_auth_servers',
+      'outlook_auth_servers',
+      'outlook_first_read',
+      'microsoft_delta',
+      'microsoft_cal_delta',
+      'gcal_sync_state',
+      'caldav_sync_state',
+      'ics_sync_state'
+    ]) {
+      this.db
+        .prepare("DELETE FROM kv_settings WHERE key = ?1 OR substr(key, 1, length(?1) + 1) = ?1 || ':'")
+        .run(`${kind}:${id}`)
+    }
+    this.db.prepare('DELETE FROM accounts WHERE id = ?').run(id)
+    this.clearPendingAccountDeletion(id)
+  }
+
+  /**
+   * Removes an account in ~20 ms chunks with off-main-thread WAL PASSIVE checkpoints so huge
+   * accounts never stall the main thread. Records a durable `pending_account_deletion` marker
+   * (including senders collected before deleting mail) so a crash mid-delete resumes automatically
+   * on next startup with exact sender-privacy parity.
+   */
+  async deleteAccountChunked(
+    id: string,
+    opts?: {
+      batchSize?: number
+      targetChunkMs?: number
+      walCheckpointThresholdBytes?: number
+      senderScanBatchSize?: number
+      onChunkCommitted?: (stats: { deletedThreads: number; chunks: number }) => void
+      /** Test hook invoked after each committed thread chunk; returning true aborts early to simulate a crash. */
+      shouldStopAfterChunk?: (chunkIndex: number) => boolean
+    }
+  ): Promise<{ deletedThreads: number; chunks: number; walCheckpoints: number; completed: boolean }> {
+    const targetMs = opts?.targetChunkMs ?? DEFAULT_CHUNK_TARGET_MS
+    const senderScanLimit = Math.max(50, opts?.senderScanBatchSize ?? 1000)
+    const domainOf = (email: string): string => email.slice(email.lastIndexOf('@') + 1)
+
+    return this.withChunkedWalCheckpoint(
+      { walCheckpointThresholdBytes: opts?.walCheckpointThresholdBytes },
+      async (ctx) => {
+        const existingPending = this.listPendingAccountDeletions().find((r) => r.accountId === id)
+        const isLast = !this.db.prepare('SELECT 1 FROM accounts WHERE id != ?').get(id)
+
+        // 1. Collect this account's learned senders BEFORE deleting any mail, and persist durably
+        // in `pending_account_deletion` so crash-resume retains full sender-privacy parity.
+        const theirs = new Set<string>(existingPending?.accountSenders || [])
+        if (!isLast && !existingPending?.sendersCollected) {
+          for (const r of this.db
+            .prepare('SELECT email FROM contact_accounts WHERE account_id = ?')
+            .all(id) as { email: string | null }[]) {
+            if (r.email) theirs.add(r.email)
+          }
+          for (const r of this.db
+            .prepare("SELECT sender_email FROM user_habit_events WHERE substr(thread_id, 1, length(?1) + 1) = ?1 || '|'")
+            .all(id) as { sender_email: string | null }[]) {
+            if (r.sender_email) theirs.add(r.sender_email)
+          }
+
+          let afterRowid = 0
+          const scanOwnMsgs = this.db.prepare(
+            'SELECT rowid, from_json FROM messages WHERE account_id = ? AND rowid > ? ORDER BY rowid ASC LIMIT ?'
+          )
+          while (!ctx.isClosed()) {
+            const rows = scanOwnMsgs.all(id, afterRowid, senderScanLimit) as {
+              rowid: number | bigint
+              from_json: string | null
+            }[]
+            if (rows.length === 0) break
+            for (const row of rows) {
+              const email = extractNormalizedFromEmail(row.from_json)
+              if (email) theirs.add(email)
+            }
+            afterRowid = Number(rows[rows.length - 1].rowid)
+            if (rows.length < senderScanLimit) break
+            await ctx.yieldToLoop()
+          }
+        }
+
+        // Persist durable pending marker (idempotent on resume) BEFORE deleting any mail
+        this.markPendingAccountDeletion({
+          accountId: id,
+          startedAt: existingPending?.startedAt ?? Date.now(),
+          accountSenders: Array.from(theirs),
+          sendersCollected: true
+        })
+
+        // 2. Chunk-scan other accounts' senders ONLY for candidates present in sender_profiles / habit_suggestions
+        const allProfiles = this.db.prepare('SELECT sender_email FROM sender_profiles').all() as {
+          sender_email: string
+        }[]
+        const allSuggestions = this.db
+          .prepare('SELECT id, sender_email, sender_domain FROM habit_suggestions')
+          .all() as { id: string; sender_email: string | null; sender_domain: string | null }[]
+
+        let senderProfilesToDelete: string[] = []
+        let habitSuggestionIdsToDelete: string[] = []
+
+        if (isLast) {
+          senderProfilesToDelete = allProfiles.map((p) => p.sender_email)
+          habitSuggestionIdsToDelete = allSuggestions.map((s) => s.id)
+        } else {
+          const theirDomains = new Set<string>()
+          for (const email of theirs) theirDomains.add(domainOf(email))
+
+          const others = new Set<string>()
+          for (const r of this.db
+            .prepare('SELECT email FROM contact_accounts WHERE account_id != ?')
+            .all(id) as { email: string | null }[]) {
+            if (r.email) others.add(r.email)
+          }
+          for (const r of this.db
+            .prepare("SELECT sender_email FROM user_habit_events WHERE substr(thread_id, 1, length(?1) + 1) != ?1 || '|'")
+            .all(id) as { sender_email: string | null }[]) {
+            if (r.sender_email) others.add(r.sender_email)
+          }
+          const otherDomains = new Set<string>()
+          for (const email of others) otherDomains.add(domainOf(email))
+
+          const candidateEmails = new Set<string>()
+          const candidateDomains = new Set<string>()
+          for (const p of allProfiles) {
+            if (theirs.has(p.sender_email) && !others.has(p.sender_email)) {
+              candidateEmails.add(p.sender_email)
+            }
+          }
+          for (const s of allSuggestions) {
+            if (s.sender_email) {
+              if (theirs.has(s.sender_email) && !others.has(s.sender_email)) {
+                candidateEmails.add(s.sender_email)
+              }
+            } else if (s.sender_domain && theirDomains.has(s.sender_domain) && !otherDomains.has(s.sender_domain)) {
+              candidateDomains.add(s.sender_domain)
+            }
+          }
+
+          if (candidateEmails.size > 0 || candidateDomains.size > 0) {
+            let afterRowid = 0
+            const scanOtherMsgs = this.db.prepare(
+              'SELECT rowid, from_json FROM messages WHERE account_id != ? AND rowid > ? ORDER BY rowid ASC LIMIT ?'
+            )
+            while (!ctx.isClosed() && (candidateEmails.size > 0 || candidateDomains.size > 0)) {
+              const rows = scanOtherMsgs.all(id, afterRowid, senderScanLimit) as {
+                rowid: number | bigint
+                from_json: string | null
+              }[]
+              if (rows.length === 0) break
+              for (const row of rows) {
+                const email = extractNormalizedFromEmail(row.from_json)
+                if (!email) continue
+                if (candidateEmails.has(email)) {
+                  others.add(email)
+                  candidateEmails.delete(email)
+                }
+                const dom = domainOf(email)
+                if (candidateDomains.has(dom)) {
+                  otherDomains.add(dom)
+                  candidateDomains.delete(dom)
+                }
+              }
+              afterRowid = Number(rows[rows.length - 1].rowid)
+              if (rows.length < senderScanLimit) break
+              await ctx.yieldToLoop()
+            }
+          }
+
+          const goes = (email: string | null, domain?: string | null): boolean =>
+            email
+              ? theirs.has(email) && !others.has(email)
+              : Boolean(domain && theirDomains.has(domain) && !otherDomains.has(domain))
+
+          senderProfilesToDelete = allProfiles.filter((p) => goes(p.sender_email)).map((p) => p.sender_email)
+          habitSuggestionIdsToDelete = allSuggestions
+            .filter((s) => goes(s.sender_email, s.sender_domain))
+            .map((s) => s.id)
+        }
+
+        // 3. Delete the account's threads (cascading messages & attachments) and FTS entries in ~20 ms chunks
+        let batchSize = Math.max(10, opts?.batchSize ?? 120)
+        let deletedThreads = 0
+        let chunks = 0
+
+        while (!ctx.isClosed()) {
+          const rows = this.db
+            .prepare('SELECT id FROM threads WHERE account_id = ? LIMIT ?')
+            .all(id, batchSize) as { id: string }[]
+          if (rows.length === 0) break
+
+          const batchIds = rows.map((r) => r.id)
+          const t0 = performance.now()
+          this.runInTransaction(() => {
+            this.deleteMessageFtsByThreadIds(batchIds)
+            this.forgetThreadText(batchIds)
+            const ph = batchIds.map(() => '?').join(',')
+            this.db.prepare(`DELETE FROM threads WHERE id IN (${ph})`).run(...batchIds)
+          })
+          const elapsed = performance.now() - t0
+          deletedThreads += batchIds.length
+          chunks += 1
+          opts?.onChunkCommitted?.({ deletedThreads, chunks })
+
+          if (opts?.shouldStopAfterChunk?.(chunks)) {
+            return {
+              deletedThreads,
+              chunks,
+              walCheckpoints: ctx.walSession.checkpointCount,
+              completed: false
+            }
+          }
+
+          if (!opts?.batchSize) {
+            batchSize = adjustChunkBatchSize(batchSize, elapsed, targetMs, 20, 400)
+          }
+          await ctx.yieldToLoop()
+          await ctx.maybeCheckpoint()
+        }
+
+        // 4. Defensive chunked sweep for any remaining messages or large calendar_events sets
+        while (!ctx.isClosed()) {
+          const msgRows = this.db
+            .prepare('SELECT id FROM messages WHERE account_id = ? LIMIT ?')
+            .all(id, batchSize) as { id: string }[]
+          if (msgRows.length === 0) break
+          const msgIds = msgRows.map((r) => r.id)
+          this.runInTransaction(() => {
+            this.deleteMessageFtsByMessageIds(msgIds)
+            const ph = msgIds.map(() => '?').join(',')
+            this.db.prepare(`DELETE FROM messages WHERE id IN (${ph})`).run(...msgIds)
+          })
+          await ctx.yieldToLoop()
+          await ctx.maybeCheckpoint()
+        }
+
+        while (!ctx.isClosed()) {
+          const calRows = this.db
+            .prepare('SELECT id FROM calendar_events WHERE account_id = ? LIMIT 500')
+            .all(id) as { id: string }[]
+          if (calRows.length === 0) break
+          const calIds = calRows.map((r) => r.id)
+          this.runInTransaction(() => {
+            const ph = calIds.map(() => '?').join(',')
+            this.db.prepare(`DELETE FROM calendar_events WHERE id IN (${ph})`).run(...calIds)
+          })
+          await ctx.yieldToLoop()
+          await ctx.maybeCheckpoint()
+        }
+
+        // 5. Final cleanup transaction: learned senders, contacts, auxiliary tables, account row, clear pending marker
+        if (!ctx.isClosed()) {
+          this.runInTransaction(() => {
+            this.finalizeAccountDeletionRecords(id, {
+              senderProfiles: senderProfilesToDelete,
+              habitSuggestionIds: habitSuggestionIdsToDelete
+            })
+          })
+          await ctx.maybeCheckpoint()
+        }
+
+        return {
+          deletedThreads,
+          chunks,
+          walCheckpoints: ctx.walSession.checkpointCount,
+          completed: !ctx.isClosed()
+        }
+      }
+    )
+  }
+
   deleteAccount(id: string): void {
     this.runInTransaction(() => {
       this.deleteMessageFtsByAccountId(id)
@@ -2374,6 +2815,7 @@ export class GlassmailDB {
           .run(`${kind}:${id}`)
       }
       this.db.prepare('DELETE FROM accounts WHERE id = ?').run(id)
+      this.clearPendingAccountDeletion(id)
     })
   }
 
@@ -3587,17 +4029,12 @@ export class GlassmailDB {
     })
   }
 
-  /**
-   * Reconcile local messages in (accountId, folderRole) against the server's live remote IDs.
-   * Removes local copies that were deleted or moved out of this folder in another client (e.g. Outlook/Gmail)
-   * and recomputes or removes affected threads.
-   */
-  reconcileFolderMessages(
+  private findStaleFolderMessages(
     accountId: string,
     folderRole: Folder['role'],
     liveRemoteIds: string[],
     minDateMs?: number
-  ): number {
+  ): { id: string; thread_id: string; remote_id: string }[] {
     const liveSet = new Set(liveRemoteIds)
     const rows = (
       minDateMs !== undefined
@@ -3611,7 +4048,7 @@ export class GlassmailDB {
             .all(accountId, folderRole)
     ) as { id: string; thread_id: string; remote_id: string }[]
 
-    const stale = rows.filter((r) => {
+    return rows.filter((r) => {
       if (liveSet.has(r.remote_id)) return false
       // Never wipe unsynced local-only drafts during remote folder reconciliation
       if (r.remote_id.startsWith('local-draft-')) return false
@@ -3620,25 +4057,105 @@ export class GlassmailDB {
       if (guard && guard.folderRole === folderRole) return false
       return true
     })
-    if (stale.length === 0) return 0
+  }
 
+  private deleteReconcileStaleBatch(
+    accountId: string,
+    batch: { id: string; thread_id: string }[]
+  ): void {
     const affectedThreads = new Set<string>()
     this.runInTransaction(() => {
-    const delMsg = this.stmt('DELETE FROM messages WHERE id = ?')
-    this.deleteMessageFtsByMessageIds(stale.map((s) => s.id))
-
-    for (const s of stale) {
-      delMsg.run(s.id)
-      affectedThreads.add(s.thread_id)
-    }
-    this.markAccountMailChanged(accountId)
-
-    for (const threadId of affectedThreads) {
-      this.recomputeThreadFromMessages(threadId)
-    }
+      const delMsg = this.stmt('DELETE FROM messages WHERE id = ?')
+      this.deleteMessageFtsByMessageIds(batch.map((s) => s.id))
+      for (const s of batch) {
+        delMsg.run(s.id)
+        affectedThreads.add(s.thread_id)
+      }
+      this.markAccountMailChanged(accountId)
+      for (const threadId of affectedThreads) {
+        this.recomputeThreadFromMessages(threadId)
+      }
     })
+  }
 
+  /**
+   * Reconcile local messages in (accountId, folderRole) against the server's live remote IDs.
+   * Removes local copies that were deleted or moved out of this folder in another client (e.g. Outlook/Gmail)
+   * and recomputes or removes affected threads.
+   */
+  reconcileFolderMessages(
+    accountId: string,
+    folderRole: Folder['role'],
+    liveRemoteIds: string[],
+    minDateMs?: number
+  ): number {
+    const stale = this.findStaleFolderMessages(accountId, folderRole, liveRemoteIds, minDateMs)
+    if (stale.length === 0) return 0
+    this.deleteReconcileStaleBatch(accountId, stale)
     return stale.length
+  }
+
+  /**
+   * Async chunked counterpart to `reconcileFolderMessages`: deletes small sets (<=200 messages) in
+   * one transaction and chunks larger deletions into ~20 ms batches with off-main-thread WAL
+   * PASSIVE checkpoints. Every committed chunk recomputes its affected threads atomically so
+   * stopping halfway leaves all threads consistent for the next sync.
+   */
+  async reconcileFolderMessagesChunked(
+    accountId: string,
+    folderRole: Folder['role'],
+    liveRemoteIds: string[],
+    minDateMs?: number,
+    opts?: {
+      chunkThreshold?: number
+      batchSize?: number
+      targetChunkMs?: number
+      walCheckpointThresholdBytes?: number
+      shouldStopAfterChunk?: (chunkIndex: number) => boolean
+    }
+  ): Promise<number> {
+    const stale = this.findStaleFolderMessages(accountId, folderRole, liveRemoteIds, minDateMs)
+    if (stale.length === 0) return 0
+
+    const threshold = opts?.chunkThreshold ?? RECONCILE_CHUNK_THRESHOLD
+    if (stale.length <= threshold) {
+      this.deleteReconcileStaleBatch(accountId, stale)
+      return stale.length
+    }
+
+    const targetMs = opts?.targetChunkMs ?? DEFAULT_CHUNK_TARGET_MS
+    let batchSize = Math.max(20, opts?.batchSize ?? 150)
+    let removed = 0
+    let chunks = 0
+
+    await this.withChunkedWalCheckpoint(
+      { walCheckpointThresholdBytes: opts?.walCheckpointThresholdBytes },
+      async (ctx) => {
+        for (let offset = 0; offset < stale.length && !ctx.isClosed(); ) {
+          const slice = stale.slice(offset, offset + batchSize)
+          const t0 = performance.now()
+          this.deleteReconcileStaleBatch(accountId, slice)
+          const elapsed = performance.now() - t0
+          offset += slice.length
+          removed += slice.length
+          chunks += 1
+
+          if (opts?.shouldStopAfterChunk?.(chunks)) {
+            break
+          }
+
+          if (!opts?.batchSize) {
+            batchSize = adjustChunkBatchSize(batchSize, elapsed, targetMs, 40, 300)
+          }
+          if (offset < stale.length) {
+            await ctx.yieldToLoop()
+            await ctx.maybeCheckpoint()
+          }
+        }
+      }
+    )
+
+    return removed
   }
 
   private hasAttachmentFileExtCol?: boolean
@@ -5623,22 +6140,106 @@ export class GlassmailDB {
   }
 
   /**
+   * Fast indexed per-account thread count in `trash` or `junk` (avoids paging through tens of
+   * thousands of full ThreadSummary rows just to populate the Empty Trash/Junk confirmation dialog).
+   */
+  countThreadsInFolderByAccount(role: 'trash' | 'junk', accountIds?: string[]): Map<string, number> {
+    const counts = new Map<string, number>()
+    const where = ['folder_role = ?']
+    const params: string[] = [role]
+    if (accountIds && accountIds.length > 0) {
+      const unique = Array.from(new Set(accountIds))
+      where.push(`account_id IN (${unique.map(() => '?').join(',')})`)
+      params.push(...unique)
+    }
+    const rows = this.db
+      .prepare(`SELECT account_id, COUNT(*) AS cnt FROM threads WHERE ${where.join(' AND ')} GROUP BY account_id`)
+      .all(...params) as { account_id: string; cnt: number }[]
+    for (const r of rows) {
+      counts.set(String(r.account_id), Number(r.cnt))
+    }
+    return counts
+  }
+
+  /**
    * Deletes for good the messages of these conversations that are themselves in Trash or Junk, and
    * returns what was deleted so exactly that can be deleted on the server too. A conversation shown
    * in Trash or Junk can also hold mail filed elsewhere; that mail stays, in its own folder.
    */
   deleteMessagesInFolder(threadIds: string[], role: 'trash' | 'junk'): ThreadMutationSnapshot[] {
+    if (threadIds.length === 0) return []
     return this.runInTransaction(() => {
       const snapshots: ThreadMutationSnapshot[] = []
       const emptied: string[] = []
+      const byThread = new Map<
+        string,
+        {
+          id: string
+          accountId: string
+          remoteId: string
+          messageIdHeader?: string
+          sender: string
+          folderRole: Folder['role']
+          folderName: string
+        }[]
+      >()
+      const QUERY_CHUNK = 400
+      for (let i = 0; i < threadIds.length; i += QUERY_CHUNK) {
+        const slice = threadIds.slice(i, i + QUERY_CHUNK)
+        const ph = slice.map(() => '?').join(',')
+        const rows = this.db
+          .prepare(
+            `SELECT id, thread_id, account_id, remote_id, message_id_header, from_json, folder_role, folder_name
+             FROM messages
+             WHERE thread_id IN (${ph})
+             ORDER BY date ASC`
+          )
+          .all(...slice) as {
+          id: string
+          thread_id: string
+          account_id: string
+          remote_id: string
+          message_id_header: string | null
+          from_json: string | null
+          folder_role: Folder['role']
+          folder_name: string | null
+        }[]
+        for (const r of rows) {
+          let list = byThread.get(r.thread_id)
+          if (!list) {
+            list = []
+            byThread.set(r.thread_id, list)
+          }
+          let senderEmail = ''
+          if (r.from_json) {
+            try {
+              const parsed = JSON.parse(r.from_json) as { email?: string }
+              senderEmail = parsed?.email || ''
+            } catch {
+              senderEmail = ''
+            }
+          }
+          list.push({
+            id: r.id,
+            accountId: r.account_id,
+            remoteId: r.remote_id,
+            messageIdHeader: r.message_id_header || undefined,
+            sender: senderEmail,
+            folderRole: r.folder_role,
+            folderName: r.folder_name || ''
+          })
+        }
+      }
+
       for (const id of threadIds) {
-        const thread = this.getThreadMetadata(id, { includeDuplicates: true })
-        const gone = thread?.messages.filter((m) => m.folderRole === role) ?? []
-        if (!thread || gone.length === 0) continue
-        const partial = gone.length < thread.messages.length
+        const allMsgs = byThread.get(id)
+        if (!allMsgs || allMsgs.length === 0) continue
+        const gone = allMsgs.filter((m) => m.folderRole === role)
+        if (gone.length === 0) continue
+        const partial = gone.length < allMsgs.length
         snapshots.push({
           threadId: id,
-          accountId: thread.accountId,
+          accountId: gone[0].accountId,
           folderRole: role,
           folderName: gone[0].folderName,
           partial,
@@ -5647,7 +6248,7 @@ export class GlassmailDB {
             id: m.id,
             remoteId: m.remoteId,
             messageIdHeader: m.messageIdHeader,
-            sender: m.from.email,
+            sender: m.sender,
             folderRole: m.folderRole,
             folderName: m.folderName
           }))
@@ -5662,6 +6263,104 @@ export class GlassmailDB {
       this.deleteThreadsPermanently(emptied)
       return snapshots
     })
+  }
+
+  /**
+   * Empties `trash` or `junk` in adaptive ~20 ms chunks with off-main-thread WAL PASSIVE checkpoints.
+   * Re-queries the folder on every chunk so any conversation rescued out of Trash/Junk mid-delete
+   * is preserved, and invokes `onChunkSnapshotsInTx` inside each chunk's SQLite transaction so
+   * local deletions and `remote_mutation_outbox` rows commit atomically.
+   */
+  async deleteMessagesInFolderChunked(opts: {
+    role: 'trash' | 'junk'
+    accountIds?: string[]
+    excludeAccountIds?: string[]
+    onChunkSnapshotsInTx?: (snapshots: ThreadMutationSnapshot[]) => void
+    onChunkCommitted?: (stats: {
+      deletedThreads: number
+      deletedMessages: number
+      chunks: number
+      chunkSnapshots: ThreadMutationSnapshot[]
+    }) => void
+    batchSize?: number
+    targetChunkMs?: number
+    walCheckpointThresholdBytes?: number
+  }): Promise<{
+    deletedThreads: number
+    deletedMessages: number
+    chunks: number
+    walCheckpoints: number
+    snapshots: ThreadMutationSnapshot[]
+  }> {
+    const targetMs = opts.targetChunkMs ?? DEFAULT_CHUNK_TARGET_MS
+    let batchSize = Math.max(10, opts.batchSize ?? 100)
+    const includeAccounts = opts.accountIds?.length ? Array.from(new Set(opts.accountIds)) : null
+    const excludeAccounts = opts.excludeAccountIds?.length ? Array.from(new Set(opts.excludeAccountIds)) : null
+    const skippedThreadIds = new Set<string>()
+    const allSnapshots: ThreadMutationSnapshot[] = []
+    let deletedThreads = 0
+    let deletedMessages = 0
+    let chunks = 0
+
+    const walCheckpoints = await this.withChunkedWalCheckpoint(
+      { walCheckpointThresholdBytes: opts.walCheckpointThresholdBytes },
+      async (ctx) => {
+        while (!ctx.isClosed()) {
+          const where = ['folder_role = ?']
+          const params: (string | number)[] = [opts.role]
+          if (includeAccounts) {
+            where.push(`account_id IN (${includeAccounts.map(() => '?').join(',')})`)
+            params.push(...includeAccounts)
+          }
+          if (excludeAccounts) {
+            where.push(`account_id NOT IN (${excludeAccounts.map(() => '?').join(',')})`)
+            params.push(...excludeAccounts)
+          }
+          const fetchLimit = batchSize + skippedThreadIds.size
+          const rows = this.db
+            .prepare(
+              `SELECT id FROM threads WHERE ${where.join(' AND ')} ORDER BY last_message_at DESC LIMIT ?`
+            )
+            .all(...params, fetchLimit) as { id: string }[]
+          const batchIds = rows.map((r) => r.id).filter((id) => !skippedThreadIds.has(id)).slice(0, batchSize)
+          if (batchIds.length === 0) break
+
+          const t0 = performance.now()
+          let chunkSnapshots: ThreadMutationSnapshot[] = []
+          this.runInTransaction(() => {
+            chunkSnapshots = this.deleteMessagesInFolder(batchIds, opts.role)
+            if (chunkSnapshots.length > 0) {
+              opts.onChunkSnapshotsInTx?.(chunkSnapshots)
+            }
+          })
+          const elapsed = performance.now() - t0
+
+          const deletedSet = new Set(chunkSnapshots.map((s) => s.threadId))
+          for (const id of batchIds) {
+            if (!deletedSet.has(id)) skippedThreadIds.add(id)
+          }
+          if (chunkSnapshots.length === 0) {
+            if (rows.length < fetchLimit) break
+            continue
+          }
+
+          allSnapshots.push(...chunkSnapshots)
+          deletedThreads += chunkSnapshots.length
+          for (const snap of chunkSnapshots) deletedMessages += snap.messageRemoteIds.length
+          chunks += 1
+          opts.onChunkCommitted?.({ deletedThreads, deletedMessages, chunks, chunkSnapshots })
+
+          if (!opts.batchSize) {
+            batchSize = adjustChunkBatchSize(batchSize, elapsed, targetMs, 20, 400)
+          }
+          await ctx.yieldToLoop()
+          await ctx.maybeCheckpoint()
+        }
+        return ctx.walSession.checkpointCount
+      }
+    )
+
+    return { deletedThreads, deletedMessages, chunks, walCheckpoints, snapshots: allSnapshots }
   }
 
   /** Mailing-list senders with their conversations. `leaveOut` drops conversations the caller may not show. */

@@ -871,6 +871,8 @@ function registerIpc(): void {
     ) {
       return { ok: false, error: 'Removing the account was not confirmed.' }
     }
+    // Stop active sync / IDLE watchers for this account before chunk-deleting its data
+    await syncManager.stopAccount(id)
     // Best effort: ask Google to end this sign-in too, without holding up the removal
     const googleRefreshToken = (JSON.parse(secrets.get(`google_tokens:${id}`) || '{}') as { refresh_token?: string })
       .refresh_token
@@ -880,13 +882,17 @@ function registerIpc(): void {
         body: new URLSearchParams({ token: googleRefreshToken })
       }).catch(() => undefined)
     }
-    db.deleteAccount(id)
-    tidySearchIndex(() => true)
     secrets.delete(`google_tokens:${id}`)
     secrets.delete(microsoftSecretKey(id))
     secrets.delete(`imap_pass:${id}`)
     secrets.delete(`smtp_pass:${id}`)
     secrets.delete(`caldav_pass:${id}`)
+    try {
+      await db.deleteAccountChunked(id)
+    } finally {
+      syncManager.clearAccountDeleting(id)
+    }
+    tidySearchIndex(() => true)
     broadcastDataUpdated(['accounts', 'folders', 'threads', 'counts', 'calendar'])
     return { ok: true }
   })
@@ -1469,27 +1475,27 @@ function registerIpc(): void {
     if (role !== 'trash' && role !== 'junk') {
       return { ok: false, error: 'Only trash or junk folders can be emptied.' }
     }
-    const PAGE_SIZE = 500
-    const threads: ReturnType<typeof db.listThreads> = []
-    for (let offset = 0; ; offset += PAGE_SIZE) {
-      const page = db.listThreads({ accountIds, mailbox: role, limit: PAGE_SIZE, offset })
-      threads.push(...page)
-      if (page.length < PAGE_SIZE) break
-    }
     // Gmail empties its own Trash after 30 days and does not let EveryBox do it; junk there goes to Trash
     const gmailIds = new Set(db.listAccounts().filter((a) => a.provider === 'gmail').map((a) => a.id))
-    const found = threads.length
-    if (role === 'trash') threads.splice(0, found, ...threads.filter((t) => !gmailIds.has(t.accountId)))
-    const gmailLeft = threads.length < found
-    if (gmailLeft && threads.length === 0) return { ok: false, gmailLeft }
-    const gmailJunk = threads.filter((t) => gmailIds.has(t.accountId)).length
-    const forGood = threads.length - gmailJunk
+    const countsByAccount = db.countThreadsInFolderByAccount(role, accountIds)
+    let totalFound = 0
+    let targetCount = 0
+    let gmailJunk = 0
+    for (const [accId, cnt] of countsByAccount) {
+      totalFound += cnt
+      if (role === 'trash' && gmailIds.has(accId)) continue
+      targetCount += cnt
+      if (role === 'junk' && gmailIds.has(accId)) gmailJunk += cnt
+    }
+    const gmailLeft = targetCount < totalFound
+    if (gmailLeft && targetCount === 0) return { ok: false, gmailLeft }
+    const forGood = targetCount - gmailJunk
     const label = role === 'trash' ? 'Trash' : 'Junk'
     const from = accountIds?.length
       ? db.listAccounts().filter((a) => accountIds.includes(a.id)).map((a) => a.email).join(', ')
       : 'every account'
     if (
-      threads.length > 0 &&
+      targetCount > 0 &&
       !(await confirmInMainProcess(event.sender, {
         message: `Empty ${label}?`,
         detail: [
@@ -1506,18 +1512,28 @@ function registerIpc(): void {
     ) {
       return { ok: false, error: `Emptying ${label} was not confirmed.` }
     }
-    const snapshots = db.deleteMessagesInFolder(
-      threads.map((t) => t.id),
-      role
-    )
+    const accountsToDrain = new Set<string>()
+    let lastProgressBroadcastAt = 0
+    await db.deleteMessagesInFolderChunked({
+      role,
+      accountIds,
+      excludeAccountIds: role === 'trash' ? Array.from(gmailIds) : undefined,
+      onChunkSnapshotsInTx: (chunkSnapshots) => {
+        for (const accId of syncManager.enqueueMutationSnapshotsInCurrentTx(chunkSnapshots, 'delete')) {
+          accountsToDrain.add(accId)
+        }
+      },
+      onChunkCommitted: () => {
+        const now = Date.now()
+        if (now - lastProgressBroadcastAt >= 350) {
+          lastProgressBroadcastAt = now
+          broadcastDataUpdated(['threads', 'counts'])
+        }
+      }
+    })
     broadcastDataUpdated(['threads', 'counts'])
-    if (snapshots.length > 0) {
-      void syncManager.syncThreadMutationToRemote(
-        snapshots.map((s) => s.threadId),
-        'delete',
-        undefined,
-        snapshots
-      )
+    for (const accId of accountsToDrain) {
+      void syncManager.drainRemoteMutationOutbox(accId)
     }
     return { ok: true, gmailLeft }
   })
@@ -3157,6 +3173,31 @@ if (!gotSingleInstanceLock) {
         }
       } catch {
         // Non-fatal: startup continues cleanly without AI configured
+      }
+    })()
+  }
+  // Resume any account deletion interrupted by a crash before background sync touches those accounts
+  const pendingAccountDeletions = db.listPendingAccountDeletions()
+  for (const pending of pendingAccountDeletions) {
+    syncManager.markAccountDeleting(pending.accountId)
+  }
+  if (pendingAccountDeletions.length > 0) {
+    void (async () => {
+      for (const pending of pendingAccountDeletions) {
+        try {
+          secrets.delete(`google_tokens:${pending.accountId}`)
+          secrets.delete(microsoftSecretKey(pending.accountId))
+          secrets.delete(`imap_pass:${pending.accountId}`)
+          secrets.delete(`smtp_pass:${pending.accountId}`)
+          secrets.delete(`caldav_pass:${pending.accountId}`)
+          await db.deleteAccountChunked(pending.accountId)
+          tidySearchIndex(() => true)
+          broadcastDataUpdated(['accounts', 'folders', 'threads', 'counts', 'calendar'])
+        } catch (err) {
+          console.warn('[EveryBox db] failed to resume pending account deletion:', pending.accountId, err)
+        } finally {
+          syncManager.clearAccountDeleting(pending.accountId)
+        }
       }
     })()
   }

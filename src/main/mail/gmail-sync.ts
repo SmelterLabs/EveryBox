@@ -592,7 +592,11 @@ async function syncGmailInbox(
   // Reconcile only after the full Inbox list + fetch pass completes cleanly (never on a partial list).
   const windowFloor = listRes.data.nextPageToken ? db.getMinMessageDateForRemoteIds(account.id, liveIds) : undefined
   if (!listRes.data.nextPageToken || windowFloor !== undefined) {
-    db.reconcileFolderMessages(account.id, 'inbox', liveIds, windowFloor)
+    if (db.reconcileFolderMessagesChunked) {
+      await db.reconcileFolderMessagesChunked(account.id, 'inbox', liveIds, windowFloor)
+    } else {
+      db.reconcileFolderMessages(account.id, 'inbox', liveIds, windowFloor)
+    }
   }
   lastInboxCheckByAccount.set(account.id, Date.now())
   return synced
@@ -697,7 +701,11 @@ async function syncGmailFull(
   }
 
   if (draftLiveIds.length > 0 || !draftFetchCapped) {
-    db.reconcileFolderMessages(account.id, 'drafts', draftLiveIds, draftFetchCapped ? minSyncedDraftDate : undefined)
+    if (db.reconcileFolderMessagesChunked) {
+      await db.reconcileFolderMessagesChunked(account.id, 'drafts', draftLiveIds, draftFetchCapped ? minSyncedDraftDate : undefined)
+    } else {
+      db.reconcileFolderMessages(account.id, 'drafts', draftLiveIds, draftFetchCapped ? minSyncedDraftDate : undefined)
+    }
   }
 
   return { synced, mode: 'full' }

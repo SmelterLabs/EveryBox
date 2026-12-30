@@ -510,6 +510,8 @@ export class SyncManager {
   private inboxWatchers = new Map<string, { key: string; stop: () => void }>()
   private pushedDuringSync = new Set<string>()
   private inFlight = new Set<string>()
+  private inFlightPromises = new Map<string, Promise<unknown>>()
+  private deletingAccounts = new Set<string>()
   private inFlightFolders = new Set<string>()
   private pendingRemoteMutations = new Map<string, number>()
   private accountMutationChains = new Map<string, Promise<void>>()
@@ -624,6 +626,42 @@ export class SyncManager {
     this.inboxWatchers.clear()
   }
 
+  /** Marks an account as being deleted so background sync, IDLE watchers, and outbox drains skip it immediately. */
+  markAccountDeleting(accountId: string): void {
+    this.deletingAccounts.add(accountId)
+    this.pushedDuringSync.delete(accountId)
+    const watcher = this.inboxWatchers.get(accountId)
+    if (watcher) {
+      watcher.stop()
+      this.inboxWatchers.delete(accountId)
+    }
+  }
+
+  clearAccountDeleting(accountId: string): void {
+    this.deletingAccounts.delete(accountId)
+  }
+
+  /**
+   * Stops sync for an account before deleting its local data: marks it deleting, closes any IMAP
+   * IDLE watcher, and waits (bounded by `timeoutMs`) for any in-flight sync or outbox drain to finish.
+   */
+  async stopAccount(accountId: string, timeoutMs = 5_000): Promise<void> {
+    this.markAccountDeleting(accountId)
+    const pending: Promise<unknown>[] = []
+    const syncPromise = this.inFlightPromises.get(accountId)
+    if (syncPromise) pending.push(syncPromise.catch(() => undefined))
+    const mutChain = this.accountMutationChains.get(accountId)
+    if (mutChain) pending.push(mutChain.catch(() => undefined))
+    if (pending.length === 0) return
+    await Promise.race([
+      Promise.allSettled(pending),
+      new Promise<void>((resolve) => {
+        const t = setTimeout(resolve, timeoutMs)
+        t.unref?.()
+      })
+    ])
+  }
+
   /** Pauses background timers and closes IMAP IDLE watchers cleanly before OS sleep/hibernation. */
   suspendForSleep(): void {
     this.stop()
@@ -658,7 +696,7 @@ export class SyncManager {
     const wanted = new Map(
       this.db
         .listAccounts()
-        .filter((a) => a.provider === 'imap' && a.isEnabled && !a.isDemo)
+        .filter((a) => a.provider === 'imap' && a.isEnabled && !a.isDemo && !this.deletingAccounts.has(a.id))
         .map((a) => [a.id, { account: a, key: `${a.email}|${a.imapHost}|${a.imapPort}|${a.imapSecure}` }])
     )
     for (const [id, watcher] of this.inboxWatchers) {
@@ -683,7 +721,11 @@ export class SyncManager {
       .listAccounts()
       .filter(
         (a) =>
-          (a.provider === 'gmail' || a.provider === 'microsoft') && a.isEnabled && !a.isDemo && !this.pendingRemoteMutations.get(a.id)
+          (a.provider === 'gmail' || a.provider === 'microsoft') &&
+          a.isEnabled &&
+          !a.isDemo &&
+          !this.deletingAccounts.has(a.id) &&
+          !this.pendingRemoteMutations.get(a.id)
       )
     if (accounts.length === 0) return
     await Promise.all(accounts.map((a) => this.syncAccount(a.id, { quiet: true, inboxOnly: true })))
@@ -702,7 +744,9 @@ export class SyncManager {
     if (this.backfillRunning) return
     this.backfillRunning = true
     try {
-      const accounts = this.db.listAccounts().filter((a) => a.isEnabled && !a.isDemo)
+      const accounts = this.db
+        .listAccounts()
+        .filter((a) => a.isEnabled && !a.isDemo && !this.deletingAccounts.has(a.id))
       if (accounts.length === 0) return
 
       const now = Date.now()
@@ -901,7 +945,7 @@ export class SyncManager {
       inboxOnly?: boolean
     }
   ): Promise<{ ok: boolean; synced: number; error?: string; errorKind?: SyncErrorKind }> {
-    if (this.inFlight.has(accountId)) {
+    if (this.inFlight.has(accountId) || this.deletingAccounts.has(accountId)) {
       return { ok: true, synced: 0 }
     }
     const account = this.db.getAccount(accountId)
@@ -920,6 +964,11 @@ export class SyncManager {
       }
     }
 
+    let resolveInFlight!: () => void
+    const inFlightDone = new Promise<void>((resolve) => {
+      resolveInFlight = resolve
+    })
+    this.inFlightPromises.set(accountId, inFlightDone)
     this.inFlight.add(accountId)
     this.db.beginSyncThreadCapture(accountId)
     const mailVersionBefore = this.db.getAccountMailChangeVersion?.(accountId) ?? 0
@@ -1009,7 +1058,9 @@ export class SyncManager {
       return { ok: false, synced: 0, error: msg, errorKind }
     } finally {
       this.inFlight.delete(accountId)
-      if (this.pushedDuringSync.delete(accountId)) {
+      this.inFlightPromises.delete(accountId)
+      resolveInFlight()
+      if (this.pushedDuringSync.delete(accountId) && !this.deletingAccounts.has(accountId)) {
         void this.syncAccount(accountId, { inboxOnly: true })
       }
     }
@@ -1295,6 +1346,76 @@ export class SyncManager {
     return { ok: true, synced: totalSynced, changed }
   }
 
+  /**
+   * Enqueues `remote_mutation_outbox` rows for pre-built snapshots inside the caller's active
+   * SQLite transaction (so chunked local deletes like Empty Trash commit atomically alongside
+   * their durable server delete rows). Returns the set of account IDs that should be drained.
+   */
+  enqueueMutationSnapshotsInCurrentTx(
+    snapshots: ThreadMutationSnapshot[],
+    action: RemoteMutationAction,
+    targetRole?: Folder['role'],
+    targetFolderName?: string
+  ): Set<string> {
+    const accountsToDrain = new Set<string>()
+    if (snapshots.length === 0) return accountsToDrain
+    const accountCache = new Map<string, Account | null>()
+    const getAccountCached = (accountId: string): Account | null => {
+      if (!accountCache.has(accountId)) {
+        accountCache.set(accountId, this.db.getAccount(accountId))
+      }
+      return accountCache.get(accountId) ?? null
+    }
+    for (const snap of snapshots) {
+      try {
+        const accountId = snap.accountId
+        if (!accountId || this.deletingAccounts.has(accountId)) continue
+        const account = getAccountCached(accountId)
+        if (!account || account.isDemo) continue
+
+        const { messageRemoteIds, messageFolders } = mutationMessages(
+          account.provider,
+          action,
+          targetRole,
+          { folderRole: snap.folderRole, folderName: snap.folderName },
+          snap.messageRemoteIds || [],
+          snap.messageFolders || []
+        )
+        if (action === 'delete' && messageRemoteIds.length === 0) continue
+
+        const durableSnapshot: ThreadMutationSnapshot = {
+          threadId: snap.threadId,
+          accountId,
+          folderRole: snap.folderRole,
+          folderName: snap.folderName,
+          partial: snap.partial,
+          keepInTrash: snap.keepInTrash,
+          messageRemoteIds,
+          messageFolders
+        }
+        const enqueued = this.db.enqueueRemoteMutation({
+          accountId,
+          threadId: snap.threadId,
+          action,
+          targetRole,
+          targetFolderName,
+          snapshotJson: JSON.stringify(durableSnapshot)
+        })
+        if (enqueued) {
+          accountsToDrain.add(accountId)
+        }
+      } catch (err) {
+        console.warn(
+          '[EveryBox sync] Failed to queue remote "%s" mutation for thread %s: %s',
+          action,
+          snap.threadId,
+          err instanceof Error ? err.message : String(err)
+        )
+      }
+    }
+    return accountsToDrain
+  }
+
   async syncThreadMutationToRemote(
     threadIds: string[],
     action: RemoteMutationAction,
@@ -1401,6 +1522,7 @@ export class SyncManager {
     let totalDeferred = 0
 
     for (const accId of targetAccountIds) {
+      if (this.deletingAccounts.has(accId)) continue
       const account = this.db.getAccount(accId)
       if (!account || account.isDemo || !account.isEnabled) continue
       if (this.db.getDueRemoteMutations(accId, Date.now()).length === 0) continue

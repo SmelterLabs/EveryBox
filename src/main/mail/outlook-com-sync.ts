@@ -1345,13 +1345,21 @@ try {
       const limit = limitsByRole[role] || 30
       if (!bucket || bucket.rawCount === 0) {
         if (folderMeta.totalCount === 0) {
-          db.reconcileFolderMessages(account.id, role, [])
+          if (db.reconcileFolderMessagesChunked) {
+            await db.reconcileFolderMessagesChunked(account.id, role, [])
+          } else {
+            db.reconcileFolderMessages(account.id, role, [])
+          }
         }
         continue
       }
       // If we read the entire folder (< limit), reconcile everything; otherwise reconcile within the fetched date window
       const minDateMs = bucket.rawCount < limit ? undefined : bucket.minDateMs
-      db.reconcileFolderMessages(account.id, role, bucket.ids, minDateMs)
+      if (db.reconcileFolderMessagesChunked) {
+        await db.reconcileFolderMessagesChunked(account.id, role, bucket.ids, minDateMs)
+      } else {
+        db.reconcileFolderMessages(account.id, role, bucket.ids, minDateMs)
+      }
       await yieldToLoop()
     }
   }

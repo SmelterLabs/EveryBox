@@ -1072,6 +1072,8 @@ export async function syncImapAccountWithClient(
               const liveStrings = Array.from(liveUidSet)
               if (target.role === 'custom') {
                 reconcileCustomImapFolderMessages(db, account.id, target.name, liveUidSet, minDateMs)
+              } else if (db.reconcileFolderMessagesChunked) {
+                await db.reconcileFolderMessagesChunked(account.id, target.role, liveStrings, minDateMs)
               } else {
                 db.reconcileFolderMessages(account.id, target.role, liveStrings, minDateMs)
               }
