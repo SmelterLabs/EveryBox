@@ -1,5 +1,5 @@
 import { regionLocale } from '../../../shared/region'
-import React, { useEffect, useState } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import { AlertTriangle, CalendarPlus, Check, CheckCircle2, RefreshCw, Sparkles } from 'lucide-react'
 import { useAppStore } from '../store/useAppStore'
 import { EmailHtmlBody } from './EmailHtmlBody'
@@ -111,6 +111,7 @@ export const TriageView: React.FC = () => {
   const [addingImplicitEvent, setAddingImplicitEvent] = useState(false)
   const [addedImplicitThreadIds, setAddedImplicitThreadIds] = useState<Record<string, boolean>>({})
   const [showAiSetupCard, setShowAiSetupCard] = useState(false)
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null)
 
   const aiUnconfigured = isRendererAIUnconfigured(settings?.ai)
 
@@ -145,6 +146,9 @@ export const TriageView: React.FC = () => {
     if (!currentSummary) {
       setDetail(null)
       return
+    }
+    if (scrollContainerRef.current) {
+      scrollContainerRef.current.scrollTop = 0
     }
     let cancelled = false
     void window.glassmail.getThread(currentSummary.id).then((res) => {
@@ -302,7 +306,11 @@ export const TriageView: React.FC = () => {
   const nextKey = formatComboForDisplay(getEffectiveShortcut('nextThread', settings?.shortcuts))
 
   return (
-    <div className="relative flex h-full flex-1 flex-col overflow-hidden" style={{ background: 'var(--bg-main)' }}>
+    <div
+      data-triage-view="true"
+      className="relative flex h-full flex-1 flex-col overflow-hidden"
+      style={{ background: 'var(--bg-main)' }}
+    >
       {/* Top Triage Header */}
       <div
         className="flex items-center justify-between border-b px-6 py-3"
@@ -324,7 +332,7 @@ export const TriageView: React.FC = () => {
       </div>
 
       {/* Focused Single Conversation */}
-      <div className="flex-1 overflow-y-auto px-8 pb-24 pt-8">
+      <div ref={scrollContainerRef} className="flex-1 overflow-y-auto px-8 pb-24 pt-8">
         {isLoadingThreads ? (
           <TriageSkeleton />
         ) : !currentSummary ? (
@@ -675,7 +683,7 @@ export const TriageView: React.FC = () => {
             )}
 
             <div className="mt-6 space-y-6">
-              {detail.messages.map((m) => (
+              {detail.messages.map((m, idx) => (
                 <div key={m.id} className="border-t pt-5 first:border-t-0" style={{ borderColor: 'var(--border-subtle)' }}>
                   <div className="flex items-center justify-between text-[12px]">
                     <SenderLabel from={m.from} nameClass="font-semibold" />
@@ -685,6 +693,9 @@ export const TriageView: React.FC = () => {
                     html={m.bodyHtml || plainTextToSafeHtml(m.bodyText)}
                     message={m}
                     className="mt-3"
+                    deferOffscreen={idx > 0}
+                    scrollRootRef={scrollContainerRef}
+                    hydrationScopeKey={detail.id}
                   />
                 </div>
               ))}

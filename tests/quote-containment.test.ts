@@ -101,6 +101,16 @@ describe('message bodies shown in the app', () => {
     )
     const [quote, hidden] = shadow.querySelectorAll('blockquote')
     const gmail = shadow.querySelector<HTMLElement>('.gmail_quote')!
+    const toggle = shadow.querySelector<HTMLButtonElement>('.eb-quote-toggle')
+    const quoteContent = shadow.querySelector<HTMLElement>('.eb-quote-content')
+    // Visible quotes are contained immediately; collapsed .gmail_quote is held hidden behind
+    // `.eb-quote-content[hidden]` until expanded, then contained synchronously while visible.
+    expect(quoteContent?.hidden).toBe(true)
+    if (toggle) {
+      await act(async () => {
+        toggle.click()
+      })
+    }
     for (const el of [quote, gmail]) {
       for (const name of ['position', 'overflow-x', 'overflow-y']) expect(el.style.getPropertyPriority(name)).toBe('')
       expect(el.style.marginTop).toBe('0px')

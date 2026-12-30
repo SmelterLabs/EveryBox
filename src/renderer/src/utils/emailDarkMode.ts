@@ -1356,6 +1356,7 @@ interface StylesheetAnalysis {
 }
 
 function collectEmailStyleElements(root: HTMLElement): { styles: HTMLStyleElement[]; hasExternalSheet: boolean } {
+  const insideDeferredRoot = Boolean(root.closest('[data-eb-quote-deferred="true"]'))
   const rootNode = root.getRootNode()
   if (rootNode && rootNode.nodeType === 11) {
     // ShadowRoot: exclude EmailHtmlBody's own base stylesheet
@@ -1374,6 +1375,9 @@ function collectEmailStyleElements(root: HTMLElement): { styles: HTMLStyleElemen
       ) {
         continue
       }
+      // Any `<style>` left inside a deferred collapsed quote is scoped to its blockquote and cannot
+      // affect visible content outside the quote, so do not let it force the visible pass out of fast path.
+      if (!insideDeferredRoot && s.closest('[data-eb-quote-deferred="true"]')) continue
       emailStyles.push(s)
     }
     return { styles: emailStyles, hasExternalSheet }
@@ -1382,10 +1386,22 @@ function collectEmailStyleElements(root: HTMLElement): { styles: HTMLStyleElemen
   if (rootNode === root.ownerDocument) {
     const doc = root.ownerDocument
     const hasExternalSheet = doc.querySelector('link[rel="stylesheet"]') !== null
-    return { styles: Array.from(doc.querySelectorAll('style')), hasExternalSheet }
+    const allStyles = Array.from(doc.querySelectorAll('style'))
+    return {
+      styles: insideDeferredRoot
+        ? allStyles
+        : allStyles.filter((s) => !s.closest('[data-eb-quote-deferred="true"]')),
+      hasExternalSheet
+    }
   }
 
-  return { styles: Array.from(root.querySelectorAll('style')), hasExternalSheet: false }
+  const allStyles = Array.from(root.querySelectorAll('style'))
+  return {
+    styles: insideDeferredRoot
+      ? allStyles
+      : allStyles.filter((s) => !s.closest('[data-eb-quote-deferred="true"]')),
+    hasExternalSheet: false
+  }
 }
 
 function analyzeEmailStylesheets(root: HTMLElement, view: Window | null): StylesheetAnalysis {
@@ -1741,6 +1757,19 @@ interface QueuedStyleWrite {
   value: string
 }
 
+interface DeferredQuoteFrame {
+  parentBg: RGB
+  parentColor: RGB
+  parentRawColor: RGBA | null
+  parentColorMutated: boolean
+  parentInsideBgImage: boolean
+  insideBorderedTable: boolean
+}
+
+interface WalkFrame extends DeferredQuoteFrame {
+  el: HTMLElement
+}
+
 interface RootDarkModeState {
   applied: boolean
   paletteKey: string
@@ -1748,6 +1777,7 @@ interface RootDarkModeState {
   cachedWrites: QueuedStyleWrite[]
   adjustedCount: number
   firstChild: Element | null
+  deferredFrames: WeakMap<HTMLElement, DeferredQuoteFrame>
 }
 
 const rootDarkModeState = new WeakMap<HTMLElement, RootDarkModeState>()
@@ -1761,6 +1791,18 @@ function isRootDarkModeCacheValid(root: HTMLElement, state: RootDarkModeState): 
     return root.contains(state.cachedWrites[0].el)
   }
   return root.firstElementChild === state.firstChild
+}
+
+/**
+ * Drops a cached dark-mode replay plan when overrides are NOT currently applied (e.g., after
+ * expanding a previously deferred quote while viewing on a light canvas), ensuring the next
+ * Light -> Dark toggle walks the newly expanded subtree.
+ */
+export function invalidateEmailDarkModeCache(root: HTMLElement): void {
+  const state = rootDarkModeState.get(root)
+  if (state && !state.applied) {
+    rootDarkModeState.delete(root)
+  }
 }
 
 /**
@@ -1789,55 +1831,18 @@ export function clearEmailDarkModeOverrides(root: HTMLElement): number {
   return originals.length
 }
 
-/**
- * Walks an email's rendered DOM inside its Shadow DOM in dark mode and fixes
- * unreadable foreground/background combinations (both white-on-white cards and
- * dark-on-dark transparent text) while preserving intentional high-contrast
- * styling (dark buttons with white text, brand badges, background-image hero
- * banners, images, etc.).
- *
- * Implemented as a strict two-phase read-then-write pass:
- *   Phase 1 performs all reads (computed styles, cached inline styles, luminance/contrast,
- *           and border visibility checks) with ZERO DOM mutations so Blink never triggers
- *           forced synchronous layouts mid-walk.
- *   Phase 2 records each modified element's original inline value/priority into a WeakMap
- *           and applies all queued `!important` style writes in one contiguous batch.
- *
- * Re-applying the same palette after `clearEmailDarkModeOverrides` replays the cached
- * writes directly without re-walking the DOM.
- *
- * Uses an iterative stack with no arbitrary node cap so long threads stay
- * readable all the way to the bottom.
- *
- * Returns the number of elements whose color was adjusted.
- */
-export function normalizeEmailDarkMode(root: HTMLElement, palette: DarkModePalette): number {
-  const paletteKey = getPaletteSignature(palette)
-  const existing = rootDarkModeState.get(root)
-  if (existing) {
-    if (isRootDarkModeCacheValid(root, existing)) {
-      if (existing.applied && existing.paletteKey === paletteKey) {
-        return existing.adjustedCount
-      }
-      if (!existing.applied && existing.paletteKey === paletteKey) {
-        const { cachedWrites } = existing
-        for (let i = 0; i < cachedWrites.length; i++) {
-          const { el, prop, value } = cachedWrites[i]
-          el.style.setProperty(prop, value, 'important')
-        }
-        existing.applied = true
-        return existing.adjustedCount
-      }
-      if (existing.applied) {
-        clearEmailDarkModeOverrides(root)
-      }
-    } else {
-      rootDarkModeState.delete(root)
-    }
-  }
-
-  const view = root.ownerDocument.defaultView
-  const cssAnalysis = analyzeEmailStylesheets(root, view)
+function runDarkModeWalk(
+  walkRoot: HTMLElement,
+  initialFrame: DeferredQuoteFrame,
+  palette: DarkModePalette,
+  deferredFrames: WeakMap<HTMLElement, DeferredQuoteFrame>
+): {
+  originals: OriginalInlineStyleEntry[]
+  cachedWrites: QueuedStyleWrite[]
+  adjustedCount: number
+} {
+  const view = walkRoot.ownerDocument.defaultView
+  const cssAnalysis = analyzeEmailStylesheets(walkRoot, view)
   const adjustCache = getPaletteAdjustCache(palette)
   const borderCss = rgbToCss(palette.border)
 
@@ -1846,25 +1851,10 @@ export function normalizeEmailDarkMode(root: HTMLElement, palette: DarkModePalet
   const writeValues: string[] = []
   let adjustedCount = 0
 
-  interface WalkFrame {
-    el: HTMLElement
-    parentBg: RGB
-    parentColor: RGB
-    parentRawColor: RGBA | null
-    parentColorMutated: boolean
-    parentInsideBgImage: boolean
-    insideBorderedTable: boolean
-  }
-
   const stack: WalkFrame[] = [
     {
-      el: root,
-      parentBg: palette.bg,
-      parentColor: palette.text,
-      parentRawColor: null,
-      parentColorMutated: false,
-      parentInsideBgImage: false,
-      insideBorderedTable: false
+      el: walkRoot,
+      ...initialFrame
     }
   ]
 
@@ -1885,12 +1875,26 @@ export function normalizeEmailDarkMode(root: HTMLElement, palette: DarkModePalet
     if (el.classList.contains('eb-quote-toggle')) continue
 
     const isQuoteContent = el.classList.contains('eb-quote-content')
+    // Defer walking hidden collapsed quotes marked for on-expand normalization, capturing their
+    // exact inherited frame so expanding later produces identical colors to an eager walk.
+    if (isQuoteContent && el.hasAttribute('data-eb-quote-deferred')) {
+      deferredFrames.set(el, {
+        parentBg,
+        parentColor,
+        parentRawColor,
+        parentColorMutated,
+        parentInsideBgImage,
+        insideBorderedTable
+      })
+      continue
+    }
+
     const isTable = tag === 'TABLE'
     const nextInsideBorderedTable = isTable ? insideBorderedTable || hasLegacyTableBorderAttr(el) : insideBorderedTable
     const isBorderedTableCell = nextInsideBorderedTable && (isTable || tag === 'TD' || tag === 'TH')
 
     const canTryFastPath =
-      el !== root &&
+      el !== walkRoot &&
       !cssAnalysis.fallback &&
       !cssAnalysis.styledEls.has(el) &&
       FAST_PATH_SAFE_TAGS.has(tag) &&
@@ -1955,8 +1959,8 @@ export function normalizeEmailDarkMode(root: HTMLElement, palette: DarkModePalet
     } else {
       computed = view ? view.getComputedStyle(el) : null
       // Collapsed `.eb-quote-content[hidden]` has `display: none !important` solely from our
-      // quote-collapse toggle; still walk into it so expanding quotes after a Light->Dark toggle
-      // reveals normalized, readable dark-mode text.
+      // quote-collapse toggle; still walk into it when non-deferred so expanding quotes after
+      // a Light->Dark toggle reveals normalized, readable dark-mode text.
       if (computed && computed.display === 'none' && !isQuoteContent) continue
 
       const ownBg = readElementOwnBackground(el, computed)
@@ -2056,14 +2060,174 @@ export function normalizeEmailDarkMode(root: HTMLElement, palette: DarkModePalet
     el.style.setProperty(prop, value, 'important')
   }
 
+  return { originals, cachedWrites, adjustedCount }
+}
+
+function resolveInheritedDarkModeFrame(
+  root: HTMLElement,
+  subtree: HTMLElement,
+  palette: DarkModePalette
+): DeferredQuoteFrame {
+  const ancestors: HTMLElement[] = []
+  let cur: HTMLElement | null = subtree.parentElement
+  while (cur) {
+    ancestors.push(cur)
+    if (cur === root) break
+    cur = cur.parentElement
+  }
+  ancestors.reverse()
+
+  const view = root.ownerDocument.defaultView
+  let effectiveBg = palette.bg
+  let effectiveColor = palette.text
+  let effectiveInsideBgImage = false
+  let insideBorderedTable = false
+
+  for (let i = 0; i < ancestors.length; i++) {
+    const el = ancestors[i]
+    const computed = view ? view.getComputedStyle(el) : null
+    const ownBg = readElementOwnBackground(el, computed)
+    effectiveBg = ownBg ? compositeOver(ownBg, effectiveBg) : effectiveBg
+    const ownBgImage = hasElementBackgroundImage(el, computed)
+    effectiveInsideBgImage = ownBgImage
+      ? true
+      : ownBg && ownBg.a >= 0.85
+        ? false
+        : effectiveInsideBgImage
+    if (el.tagName === 'TABLE' && hasLegacyTableBorderAttr(el)) {
+      insideBorderedTable = true
+    }
+    const c = parseCssColorInternal(el.style.color) || parseCssColorInternal(computed?.color)
+    if (c && c.a > 0) {
+      effectiveColor = compositeOver(c, effectiveBg)
+    }
+  }
+
+  return {
+    parentBg: effectiveBg,
+    parentColor: effectiveColor,
+    parentRawColor: null,
+    parentColorMutated: false,
+    parentInsideBgImage: effectiveInsideBgImage,
+    insideBorderedTable
+  }
+}
+
+/**
+ * Walks an email's rendered DOM inside its Shadow DOM in dark mode and fixes
+ * unreadable foreground/background combinations (both white-on-white cards and
+ * dark-on-dark transparent text) while preserving intentional high-contrast
+ * styling (dark buttons with white text, brand badges, background-image hero
+ * banners, images, etc.).
+ *
+ * Implemented as a strict two-phase read-then-write pass:
+ *   Phase 1 performs all reads (computed styles, cached inline styles, luminance/contrast,
+ *           and border visibility checks) with ZERO DOM mutations so Blink never triggers
+ *           forced synchronous layouts mid-walk.
+ *   Phase 2 records each modified element's original inline value/priority into a WeakMap
+ *           and applies all queued `!important` style writes in one contiguous batch.
+ *
+ * Re-applying the same palette after `clearEmailDarkModeOverrides` replays the cached
+ * writes directly without re-walking the DOM.
+ *
+ * Uses an iterative stack with no arbitrary node cap so long threads stay
+ * readable all the way to the bottom.
+ *
+ * Returns the number of elements whose color was adjusted.
+ */
+export function normalizeEmailDarkMode(root: HTMLElement, palette: DarkModePalette): number {
+  const paletteKey = getPaletteSignature(palette)
+  const existing = rootDarkModeState.get(root)
+  if (existing) {
+    if (isRootDarkModeCacheValid(root, existing)) {
+      if (existing.applied && existing.paletteKey === paletteKey) {
+        return existing.adjustedCount
+      }
+      if (!existing.applied && existing.paletteKey === paletteKey) {
+        const { cachedWrites } = existing
+        for (let i = 0; i < cachedWrites.length; i++) {
+          const { el, prop, value } = cachedWrites[i]
+          el.style.setProperty(prop, value, 'important')
+        }
+        existing.applied = true
+        return existing.adjustedCount
+      }
+      if (existing.applied) {
+        clearEmailDarkModeOverrides(root)
+      }
+    } else {
+      rootDarkModeState.delete(root)
+    }
+  }
+
+  const deferredFrames = new WeakMap<HTMLElement, DeferredQuoteFrame>()
+  const { originals, cachedWrites, adjustedCount } = runDarkModeWalk(
+    root,
+    {
+      parentBg: palette.bg,
+      parentColor: palette.text,
+      parentRawColor: null,
+      parentColorMutated: false,
+      parentInsideBgImage: false,
+      insideBorderedTable: false
+    },
+    palette,
+    deferredFrames
+  )
+
   rootDarkModeState.set(root, {
     applied: true,
     paletteKey,
     originals,
     cachedWrites,
     adjustedCount,
-    firstChild: root.firstElementChild
+    firstChild: root.firstElementChild,
+    deferredFrames
   })
+
+  return adjustedCount
+}
+
+/**
+ * Normalizes a previously deferred collapsed quote subtree (`subtree`, typically `.eb-quote-content`)
+ * right after it has been made visible, merging its recorded original inline styles and cached
+ * writes into `root`'s WeakMap state so subsequent Light <-> Dark toggles restore and replay it
+ * seamlessly without rebuilding Shadow DOM.
+ */
+export function normalizeEmailDarkModeSubtree(
+  root: HTMLElement,
+  subtree: HTMLElement,
+  palette: DarkModePalette
+): number {
+  const paletteKey = getPaletteSignature(palette)
+  const existing = rootDarkModeState.get(root)
+  if (
+    !existing ||
+    !existing.applied ||
+    !isRootDarkModeCacheValid(root, existing) ||
+    existing.paletteKey !== paletteKey
+  ) {
+    return normalizeEmailDarkMode(root, palette)
+  }
+
+  const savedFrame = existing.deferredFrames.get(subtree)
+  existing.deferredFrames.delete(subtree)
+  const initialFrame = savedFrame ?? resolveInheritedDarkModeFrame(root, subtree, palette)
+
+  const { originals, cachedWrites, adjustedCount } = runDarkModeWalk(
+    subtree,
+    initialFrame,
+    palette,
+    existing.deferredFrames
+  )
+
+  for (let i = 0; i < originals.length; i++) {
+    existing.originals.push(originals[i])
+  }
+  for (let i = 0; i < cachedWrites.length; i++) {
+    existing.cachedWrites.push(cachedWrites[i])
+  }
+  existing.adjustedCount += adjustedCount
 
   return adjustedCount
 }

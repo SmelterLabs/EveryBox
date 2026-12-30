@@ -1,16 +1,27 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react'
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { ImageOff, Moon, Sun } from 'lucide-react'
 import type { Message } from '../../../shared/types'
 import { useAppStore } from '../store/useAppStore'
 import { ErrorBoundary } from './ErrorBoundary'
 import {
   clearEmailDarkModeOverrides,
+  invalidateEmailDarkModeCache,
   isDarkTheme,
   normalizeEmailDarkMode,
+  normalizeEmailDarkModeSubtree,
   resolveDarkModePalette,
   rgbToCss,
   type DarkModePalette
 } from '../utils/emailDarkMode'
+import {
+  beginScrollAnchorMeasurement,
+  canObserveIntersection,
+  DEFERRED_PLACEHOLDER_HEIGHT_PX,
+  finishScrollAnchorMeasurement,
+  observeDeferredEmailBody,
+  registerDeferredEmailBody,
+  type ScrollAnchorToken
+} from '../utils/emailBodyHydration'
 import {
   formatLinkPreviewTitle,
   hasUrlUserInfo,
@@ -19,6 +30,22 @@ import {
 } from '../utils/linkify'
 import { collapseQuotedReplies, containQuotes } from '../utils/quoteCollapse'
 import { sanitizeEmailHtml } from '../utils/sanitizeHtml'
+
+/**
+ * Returns true if the collapsed quote subtree contains any `<style>` element outside a
+ * `<blockquote>`. Such stylesheets can style the visible part of the email, so we keep the
+ * eager path whenever one is present.
+ */
+function hasStyleOutsideBlockquote(quoteContent: HTMLElement): boolean {
+  const styles = quoteContent.querySelectorAll('style')
+  for (let i = 0; i < styles.length; i++) {
+    const enclosingBlockquote = styles[i].closest('blockquote')
+    if (!enclosingBlockquote || !quoteContent.contains(enclosingBlockquote)) {
+      return true
+    }
+  }
+  return false
+}
 
 function normalizeLegacyColorAttr(raw: string): string {
   const trimmed = raw.trim()
@@ -185,24 +212,106 @@ interface EmailHtmlBodyProps {
   fontFamily?: string
   className?: string
   onBodyContextMenu?: (info: EmailBodyContextMenuInfo) => void
+  /**
+   * When true, defer sanitization, Shadow DOM setup, linkification, quote containment, and
+   * dark-mode normalization until the body approaches the viewport (800px rootMargin), background
+   * idle hydration runs, or Print / Find / Copy-all triggers hydration.
+   * Primary messages (newest in thread readers, first in Triage) must leave this false.
+   */
+  deferOffscreen?: boolean
+  /** Scroll container ref used as the IntersectionObserver root and scroll-anchoring target. */
+  scrollRootRef?: React.RefObject<HTMLElement | null>
+  /** Identifies the owning conversation so deferred work cancels cleanly on thread switch. */
+  hydrationScopeKey?: string
 }
 
 // If a message cannot be shown, only its own place says so: the list and the rest of the window
 // stay usable, so the person can move on or delete it
 export const EmailHtmlBody: React.FC<EmailHtmlBodyProps> = (props) => (
   <ErrorBoundary paneName="This message" resetKey={props.html}>
-    <EmailHtmlContent {...props} />
+    <EmailHtmlBodyGate {...props} />
   </ErrorBoundary>
 )
 
-const EmailHtmlContent: React.FC<EmailHtmlBodyProps> = ({
+const EmailHtmlBodyGate: React.FC<EmailHtmlBodyProps> = (props) => {
+  const { deferOffscreen = false, scrollRootRef, hydrationScopeKey, className = 'mt-4' } = props
+  const [hydrated, setHydrated] = useState(() => !deferOffscreen || !canObserveIntersection())
+  const isHydrated = hydrated || !deferOffscreen
+  const hydratedRef = useRef(isHydrated)
+  hydratedRef.current = isHydrated
+  const placeholderRef = useRef<HTMLDivElement | null>(null)
+  const anchorTokenRef = useRef<ScrollAnchorToken | null>(null)
+
+  useEffect(() => {
+    return () => {
+      if (anchorTokenRef.current) {
+        finishScrollAnchorMeasurement(anchorTokenRef.current, null)
+        anchorTokenRef.current = null
+      }
+    }
+  }, [])
+
+  useEffect(() => {
+    if (isHydrated) return
+    const el = placeholderRef.current
+    if (!el) return
+
+    const triggerHydrate = () => {
+      if (hydratedRef.current) return
+      hydratedRef.current = true
+      anchorTokenRef.current = beginScrollAnchorMeasurement(scrollRootRef?.current ?? null, el)
+      setHydrated(true)
+    }
+
+    const unobserve = observeDeferredEmailBody(el, scrollRootRef?.current ?? null, triggerHydrate)
+    const unregister = registerDeferredEmailBody({
+      element: el,
+      scopeKey: hydrationScopeKey,
+      hydrate: triggerHydrate
+    })
+
+    return () => {
+      unobserve()
+      unregister()
+    }
+  }, [isHydrated, scrollRootRef, hydrationScopeKey])
+
+  if (!isHydrated) {
+    return (
+      <div
+        ref={placeholderRef}
+        className={`${className} relative`}
+        data-deferred-email-body="true"
+        style={{
+          minHeight: `${DEFERRED_PLACEHOLDER_HEIGHT_PX}px`,
+          overflowAnchor: 'none'
+        }}
+        aria-busy="true"
+      >
+        <div className="space-y-2.5 py-2 opacity-35" aria-hidden="true">
+          <div className="h-3 w-3/4 rounded" style={{ background: 'var(--border-subtle)' }} />
+          <div className="h-3 w-full rounded" style={{ background: 'var(--border-subtle)' }} />
+          <div className="h-3 w-5/6 rounded" style={{ background: 'var(--border-subtle)' }} />
+        </div>
+      </div>
+    )
+  }
+
+  return <EmailHtmlContent {...props} anchorTokenRef={anchorTokenRef} />
+}
+
+const EmailHtmlContent: React.FC<
+  EmailHtmlBodyProps & { anchorTokenRef?: React.MutableRefObject<ScrollAnchorToken | null> }
+> = ({
   html,
   message,
   scale = 1,
   fontFamily = '"Segoe UI Variable", "Segoe UI", -apple-system, BlinkMacSystemFont, sans-serif',
   className = 'mt-4',
-  onBodyContextMenu
+  onBodyContextMenu,
+  anchorTokenRef
 }) => {
+  const containerRef = useRef<HTMLDivElement | null>(null)
   const hostRef = useRef<HTMLDivElement | null>(null)
   const shadowRef = useRef<ShadowRoot | null>(null)
   const baseStyleRef = useRef<HTMLStyleElement | null>(null)
@@ -253,7 +362,9 @@ const EmailHtmlContent: React.FC<EmailHtmlBodyProps> = ({
   presentationRef.current = { fontFamily, resolvedTheme, uiTheme, darkMode, forceLightCanvas }
 
   // Content effect: builds Shadow DOM once per sanitized message body and runs content transforms.
-  useEffect(() => {
+  // Runs in useLayoutEffect so deferred hydration populates the body and reconciles scroll anchoring
+  // synchronously before paint (and beforeprint + flushSync populates every body before printing).
+  useLayoutEffect(() => {
     const host = hostRef.current
     if (!host) return
     const shadow = shadowRef.current || host.shadowRoot || host.attachShadow({ mode: 'open' })
@@ -293,14 +404,56 @@ const EmailHtmlContent: React.FC<EmailHtmlBodyProps> = ({
           }
         }
       }
+
+      const onExpandQuote = (content: HTMLElement) => {
+        if (!content.hasAttribute('data-eb-quote-deferred')) return
+        content.removeAttribute('data-eb-quote-deferred')
+        // Run containment and dark-mode normalization AFTER `content.hidden = false` in the same
+        // click task so computed display, margins, and colors are accurate and never skipped.
+        containQuotes(content)
+        const curPres = presentationRef.current
+        const curHost = hostRef.current
+        const curRoot = emailRootRef.current
+        if (!curHost || !curRoot) return
+        if (curPres.darkMode && !curPres.forceLightCanvas) {
+          const curPaletteRoot = curHost.ownerDocument.documentElement || curHost
+          const curPalette = resolveDarkModePalette(curPaletteRoot, curPres.resolvedTheme)
+          normalizeEmailDarkModeSubtree(curRoot, content, curPalette)
+        } else {
+          invalidateEmailDarkModeCache(curRoot)
+        }
+      }
+
+      const collapsedCount = collapseQuotedReplies(emailRoot, { onExpand: onExpandQuote })
+      if (collapsedCount > 0) {
+        const quoteContents = Array.from(emailRoot.querySelectorAll<HTMLElement>('.eb-quote-content[hidden]'))
+        const hasExternalQuoteStyle = quoteContents.some((qc) => hasStyleOutsideBlockquote(qc))
+        if (!hasExternalQuoteStyle) {
+          for (let i = 0; i < quoteContents.length; i++) {
+            const qc = quoteContents[i]
+            qc.setAttribute('data-eb-quote-deferred', 'true')
+            if (qc.querySelector('style')) {
+              // Security invariant: scope any `<style>` inside a hidden blockquote immediately
+              // so it cannot leak rules onto the visible reply above it.
+              containQuotes(qc, { stylesOnly: true })
+            }
+          }
+        }
+      }
+
       containQuotes(emailRoot)
       if (palette) {
         normalizeEmailDarkMode(emailRoot, palette)
       }
-      collapseQuotedReplies(emailRoot)
     }
 
     appliedPresentationKeyRef.current = getPresentationKey(pres)
+
+    if (anchorTokenRef?.current) {
+      const token = anchorTokenRef.current
+      anchorTokenRef.current = null
+      finishScrollAnchorMeasurement(token, containerRef.current)
+    }
 
     const onClick = (e: Event) => {
       const target = e.target as HTMLElement | null
@@ -379,7 +532,7 @@ const EmailHtmlContent: React.FC<EmailHtmlBodyProps> = ({
   }, [fontFamily, resolvedTheme, uiTheme, darkMode, forceLightCanvas])
 
   return (
-    <div className={`${className} relative`}>
+    <div ref={containerRef} className={`${className} relative`}>
       {(remoteBlocked || darkMode) && (
         <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
           {remoteBlocked && (

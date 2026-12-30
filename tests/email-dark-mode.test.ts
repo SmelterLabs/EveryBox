@@ -786,19 +786,20 @@ describe('EmailHtmlBody Shadow DOM reuse across theme, canvas, and font changes'
     expect(shadow.querySelector('.eb-quote-toggle')).toBe(initialQuoteToggle)
     expect(shadow.querySelector('.eb-quote-content')).toBe(initialQuoteContent)
 
-    // Both main body AND collapsed .eb-quote-content are normalized for dark mode
+    // Visible main body is normalized immediately; hidden collapsed quote stays deferred until expanded
     expect(contrastRatio(parseRgbOrThrow(initialReply.style.color), DARK_BG)).toBeGreaterThanOrEqual(4.5)
     expect(contrastRatio(parseRgbOrThrow(initialCard.style.color), WHITE_BG)).toBeGreaterThanOrEqual(4.5)
-    expect(contrastRatio(parseRgbOrThrow(initialQuotedP.style.color), DARK_BG)).toBeGreaterThanOrEqual(4.5)
+    expect(initialQuoteContent.getAttribute('data-eb-quote-deferred')).toBe('true')
     // Toggle button inline styles were not polluted by dark-mode normalization
     expect(initialQuoteToggle.style.color).toBe('')
 
-    // User expands the quoted reply
+    // User expands the quoted reply -> runs containment & dark-mode normalization while visible
     await act(async () => {
       initialQuoteToggle.click()
     })
     expect(initialQuoteContent.hidden).toBe(false)
     expect(initialQuoteToggle.getAttribute('aria-expanded')).toBe('true')
+    expect(contrastRatio(parseRgbOrThrow(initialQuotedP.style.color), DARK_BG)).toBeGreaterThanOrEqual(4.5)
 
     // Toggle per-message canvas Dark -> Light via the toolbar button
     const toLightBtn = container.querySelector(
@@ -881,6 +882,12 @@ describe('EmailHtmlBody Shadow DOM reuse across theme, canvas, and font changes'
     })
 
     expect(shadow.querySelector('.email-root')).toBe(emailRoot)
+    // Expand the deferred collapsed quote -> immediately normalized while visible
+    const quoteToggle = shadow.querySelector('.eb-quote-toggle') as HTMLButtonElement
+    await act(async () => {
+      quoteToggle.click()
+    })
+    expect(quoteContent.hidden).toBe(false)
     expect(contrastRatio(parseRgbOrThrow(quotedP.style.color), DARK_BG)).toBeGreaterThanOrEqual(4.5)
 
     // Toggle back to Light paper card -> restores original #111111 without rebuilding Shadow DOM
