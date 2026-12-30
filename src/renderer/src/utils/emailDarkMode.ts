@@ -226,6 +226,54 @@ const TARGET_DARK_SURFACE_CONTRAST = 5.5
 const TARGET_LIGHT_SURFACE_CONTRAST = 5.5
 const LIGHT_SURFACE_LUMINANCE = 0.55
 
+const MAX_COLOR_CACHE_SIZE = 1024
+const MAX_BARE_HEX_COLOR_CACHE_SIZE = 256
+const MAX_RGB_CSS_CACHE_SIZE = 512
+const MAX_ADJUST_PALETTE_CACHES = 8
+const MAX_ADJUST_COLOR_CACHE_SIZE = 512
+const MAX_INLINE_STYLE_CACHE_SIZE = 1024
+const MAX_ANALYZED_STYLE_RULES = 40
+
+// Precomputed 256-entry sRGB -> linear luminance lookup table (exact match to WCAG formula)
+const SRGB_LUMINANCE_LUT = new Float64Array(256)
+for (let i = 0; i < 256; i++) {
+  const s = i / 255
+  SRGB_LUMINANCE_LUT[i] = s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4)
+}
+
+const TRANSPARENT_RGBA: RGBA = { r: 0, g: 0, b: 0, a: 0 }
+
+const cssColorCache = new Map<string, RGBA | null>()
+const bareHexColorCache = new Map<string, RGBA | null>()
+const rgbCssCache = new Map<number, string>()
+const adjustPaletteCaches = new Map<string, Map<number, RGB>>()
+
+function setBoundedCache<K, V>(cache: Map<K, V>, key: K, value: V, maxSize: number): void {
+  if (cache.size >= maxSize) {
+    const oldest = cache.keys().next()
+    if (!oldest.done) cache.delete(oldest.value)
+  }
+  cache.set(key, value)
+}
+
+function packRgb(rgb: RGB): number {
+  return ((rgb.r & 255) << 16) | ((rgb.g & 255) << 8) | (rgb.b & 255)
+}
+
+function isByteInt(n: number): boolean {
+  return n >= 0 && n <= 255 && (n | 0) === n
+}
+
+function getPaletteAdjustCache(palette: DarkModePalette): Map<number, RGB> {
+  const key = `${packRgb(palette.text)}:${packRgb(palette.mutedText)}`
+  let cache = adjustPaletteCaches.get(key)
+  if (!cache) {
+    cache = new Map<number, RGB>()
+    setBoundedCache(adjustPaletteCaches, key, cache, MAX_ADJUST_PALETTE_CACHES)
+  }
+  return cache
+}
+
 function clampByte(n: number): number {
   return Math.max(0, Math.min(255, Math.round(n)))
 }
@@ -296,14 +344,12 @@ function parseAlpha(token: string | undefined): number {
   return Number.isFinite(num) ? clamp01(num) : 1
 }
 
-export function parseCssColor(raw: string | null | undefined, allowBareHex = false): RGBA | null {
-  if (!raw) return null
-  const value = raw.trim().toLowerCase()
+function parseCssColorUncached(value: string, allowBareHex: boolean): RGBA | null {
   if (!value || value === 'inherit' || value === 'initial' || value === 'unset' || value === 'currentcolor' || value.startsWith('var(')) {
     return null
   }
   if (value === 'transparent') {
-    return { r: 0, g: 0, b: 0, a: 0 }
+    return TRANSPARENT_RGBA
   }
   if (value.startsWith('#')) {
     return parseHexColor(value)
@@ -366,6 +412,29 @@ export function parseCssColor(raw: string | null | undefined, allowBareHex = fal
   return null
 }
 
+/** Internal read-only cached parser (returned object must not be mutated). */
+function parseCssColorInternal(raw: string | null | undefined, allowBareHex = false): RGBA | null {
+  if (!raw) return null
+  const cache = allowBareHex ? bareHexColorCache : cssColorCache
+  const cached = cache.get(raw)
+  if (cached !== undefined) return cached
+
+  const value = raw.trim().toLowerCase()
+  const parsed = parseCssColorUncached(value, allowBareHex)
+  setBoundedCache(
+    cache,
+    raw,
+    parsed,
+    allowBareHex ? MAX_BARE_HEX_COLOR_CACHE_SIZE : MAX_COLOR_CACHE_SIZE
+  )
+  return parsed
+}
+
+export function parseCssColor(raw: string | null | undefined, allowBareHex = false): RGBA | null {
+  const parsed = parseCssColorInternal(raw, allowBareHex)
+  return parsed ? { r: parsed.r, g: parsed.g, b: parsed.b, a: parsed.a } : null
+}
+
 export function compositeOver(fg: RGBA, bg: RGB): RGB {
   if (fg.a >= 1) return { r: fg.r, g: fg.g, b: fg.b }
   if (fg.a <= 0) return bg
@@ -377,12 +446,18 @@ export function compositeOver(fg: RGBA, bg: RGB): RGB {
   }
 }
 
+function linearizeSrgbChannel(channel: number): number {
+  if (isByteInt(channel)) return SRGB_LUMINANCE_LUT[channel]
+  const s = channel / 255
+  return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4)
+}
+
 export function relativeLuminance(rgb: RGB): number {
-  const linear = (channel: number) => {
-    const s = channel / 255
-    return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4)
-  }
-  return 0.2126 * linear(rgb.r) + 0.7152 * linear(rgb.g) + 0.0722 * linear(rgb.b)
+  return (
+    0.2126 * linearizeSrgbChannel(rgb.r) +
+    0.7152 * linearizeSrgbChannel(rgb.g) +
+    0.0722 * linearizeSrgbChannel(rgb.b)
+  )
 }
 
 export function contrastRatio(a: RGB, b: RGB): number {
@@ -444,7 +519,15 @@ export function hslToRgb(h: number, s: number, l: number): RGB {
 }
 
 export function rgbToCss(rgb: RGB): string {
-  return `rgb(${clampByte(rgb.r)}, ${clampByte(rgb.g)}, ${clampByte(rgb.b)})`
+  const r = clampByte(rgb.r)
+  const g = clampByte(rgb.g)
+  const b = clampByte(rgb.b)
+  const key = (r << 16) | (g << 8) | b
+  const cached = rgbCssCache.get(key)
+  if (cached !== undefined) return cached
+  const css = `rgb(${r}, ${g}, ${b})`
+  setBoundedCache(rgbCssCache, key, css, MAX_RGB_CSS_CACHE_SIZE)
+  return css
 }
 
 /**
@@ -457,11 +540,11 @@ export function resolveDarkModePalette(host: HTMLElement, theme: string | null |
   const view = host.ownerDocument.defaultView
   if (!view) return fallback
   const cs = view.getComputedStyle(host)
-  const bg = parseCssColor(cs.getPropertyValue('--bg-main'))
-  const text = parseCssColor(cs.getPropertyValue('--text-primary'))
-  const mutedText = parseCssColor(cs.getPropertyValue('--text-secondary'))
-  const accentText = parseCssColor(cs.getPropertyValue('--accent-text'))
-  const borderRaw = parseCssColor(cs.getPropertyValue('--border-strong'))
+  const bg = parseCssColorInternal(cs.getPropertyValue('--bg-main'))
+  const text = parseCssColorInternal(cs.getPropertyValue('--text-primary'))
+  const mutedText = parseCssColorInternal(cs.getPropertyValue('--text-secondary'))
+  const accentText = parseCssColorInternal(cs.getPropertyValue('--accent-text'))
+  const borderRaw = parseCssColorInternal(cs.getPropertyValue('--border-strong'))
   const resolvedBg = bg && bg.a > 0 ? compositeOver(bg, fallback.bg) : fallback.bg
   return {
     bg: resolvedBg,
@@ -482,7 +565,7 @@ function parseGradientColor(bgImage: string): RGBA | null {
   if (!tokens) return null
   const colors: RGBA[] = []
   for (const token of tokens) {
-    const parsed = parseCssColor(token)
+    const parsed = parseCssColorInternal(token)
     if (parsed && parsed.a > 0) colors.push(parsed)
   }
   if (colors.length === 0) return null
@@ -498,11 +581,7 @@ function parseGradientColor(bgImage: string): RGBA | null {
   }
 }
 
-/**
- * Adjusts `fg` so that it achieves WCAG AA contrast against `bg`, preserving hue
- * for chromatic colors and snapping neutral dark/light text cleanly to crisp ink.
- */
-export function adjustColorForContrast(fg: RGB, bg: RGB, palette: DarkModePalette): RGB {
+function adjustColorForContrastUncached(fg: RGB, bg: RGB, palette: DarkModePalette): RGB {
   if (contrastRatio(fg, bg) >= MIN_TEXT_CONTRAST) return fg
 
   const isLightSurface = contrastRatio(DARK_INK, bg) >= contrastRatio(LIGHT_INK, bg)
@@ -561,6 +640,40 @@ export function adjustColorForContrast(fg: RGB, bg: RGB, palette: DarkModePalett
   return contrastRatio(best, bg) >= MIN_TEXT_CONTRAST ? best : DARK_INK
 }
 
+function adjustColorForContrastInternal(
+  fg: RGB,
+  bg: RGB,
+  palette: DarkModePalette,
+  cache: Map<number, RGB>
+): RGB {
+  if (
+    isByteInt(fg.r) &&
+    isByteInt(fg.g) &&
+    isByteInt(fg.b) &&
+    isByteInt(bg.r) &&
+    isByteInt(bg.g) &&
+    isByteInt(bg.b)
+  ) {
+    // Exact 48-bit integer key (< Number.MAX_SAFE_INTEGER) with zero string allocation
+    const key = packRgb(fg) * 16777216 + packRgb(bg)
+    const cached = cache.get(key)
+    if (cached !== undefined) return cached
+    const computed = adjustColorForContrastUncached(fg, bg, palette)
+    setBoundedCache(cache, key, computed, MAX_ADJUST_COLOR_CACHE_SIZE)
+    return computed
+  }
+  return adjustColorForContrastUncached(fg, bg, palette)
+}
+
+/**
+ * Adjusts `fg` so that it achieves WCAG AA contrast against `bg`, preserving hue
+ * for chromatic colors and snapping neutral dark/light text cleanly to crisp ink.
+ */
+export function adjustColorForContrast(fg: RGB, bg: RGB, palette: DarkModePalette): RGB {
+  const adjusted = adjustColorForContrastInternal(fg, bg, palette, getPaletteAdjustCache(palette))
+  return { r: adjusted.r, g: adjusted.g, b: adjusted.b }
+}
+
 const REAL_BG_IMAGE_URL_RE = /url\((?!['"]?blocked:)/i
 
 function hasElementBackgroundImage(el: HTMLElement, computed: CSSStyleDeclaration | null): boolean {
@@ -577,16 +690,16 @@ function hasElementBackgroundImage(el: HTMLElement, computed: CSSStyleDeclaratio
 }
 
 function readElementOwnBackground(el: HTMLElement, computed: CSSStyleDeclaration | null): RGBA | null {
-  const fromComputed = parseCssColor(computed?.backgroundColor)
+  const fromComputed = parseCssColorInternal(computed?.backgroundColor)
   if (fromComputed && fromComputed.a > 0) return fromComputed
 
-  const fromInlineBgColor = parseCssColor(el.style.backgroundColor)
+  const fromInlineBgColor = parseCssColorInternal(el.style.backgroundColor)
   if (fromInlineBgColor && fromInlineBgColor.a > 0) return fromInlineBgColor
 
   // Legacy HTML bgcolor attribute (e.g. <table bgcolor="#ffffff"> or bgcolor="ffffff")
   const bgcolorAttr = el.getAttribute('bgcolor')
   if (bgcolorAttr) {
-    const fromAttr = parseCssColor(bgcolorAttr, true)
+    const fromAttr = parseCssColorInternal(bgcolorAttr, true)
     if (fromAttr && fromAttr.a > 0) return fromAttr
   }
 
@@ -596,7 +709,7 @@ function readElementOwnBackground(el: HTMLElement, computed: CSSStyleDeclaration
     const tokens = el.style.background.match(COLOR_TOKENS)
     if (tokens) {
       for (const token of tokens) {
-        const parsed = parseCssColor(token)
+        const parsed = parseCssColorInternal(token)
         if (parsed && parsed.a > 0) return parsed
       }
     }
@@ -611,109 +724,141 @@ function readElementOwnBackground(el: HTMLElement, computed: CSSStyleDeclaration
   return null
 }
 
-function readElementForeground(
-  el: HTMLElement,
-  computed: CSSStyleDeclaration | null,
-  inheritedColor: RGB,
-  palette: DarkModePalette
-): RGBA {
-  // Legacy <font color="..."> attribute
-  if (el.tagName === 'FONT') {
-    const fontColorAttr = el.getAttribute('color')
-    if (fontColorAttr) {
-      const fromFont = parseCssColor(fontColorAttr, true)
-      if (fromFont) return fromFont
-    }
-  }
-
-  const fromInline = parseCssColor(el.style.color)
-  if (fromInline) return fromInline
-
-  const fromComputed = parseCssColor(computed?.color)
-  if (fromComputed) return fromComputed
-
-  // Fallback when computed color is unresolved (e.g. CSS var() in jsdom)
-  if (el.tagName === 'A') {
-    return { ...palette.accentText, a: 1 }
-  }
-  return { ...inheritedColor, a: 1 }
-}
-
 const BORDER_CONTAINER_TAGS = new Set(['TABLE', 'TD', 'TH', 'DIV'])
 
 type BorderSide = 'Top' | 'Right' | 'Bottom' | 'Left'
-const BORDER_SIDES: Array<{ side: BorderSide; cssProp: string }> = [
-  { side: 'Top', cssProp: 'border-top-color' },
-  { side: 'Right', cssProp: 'border-right-color' },
-  { side: 'Bottom', cssProp: 'border-bottom-color' },
-  { side: 'Left', cssProp: 'border-left-color' }
+
+interface BorderSideMeta {
+  side: BorderSide
+  cssProp: string
+  styleKey: 'borderTopStyle' | 'borderRightStyle' | 'borderBottomStyle' | 'borderLeftStyle'
+  widthKey: 'borderTopWidth' | 'borderRightWidth' | 'borderBottomWidth' | 'borderLeftWidth'
+  colorKey: 'borderTopColor' | 'borderRightColor' | 'borderBottomColor' | 'borderLeftColor'
+}
+
+const BORDER_SIDES: readonly BorderSideMeta[] = [
+  {
+    side: 'Top',
+    cssProp: 'border-top-color',
+    styleKey: 'borderTopStyle',
+    widthKey: 'borderTopWidth',
+    colorKey: 'borderTopColor'
+  },
+  {
+    side: 'Right',
+    cssProp: 'border-right-color',
+    styleKey: 'borderRightStyle',
+    widthKey: 'borderRightWidth',
+    colorKey: 'borderRightColor'
+  },
+  {
+    side: 'Bottom',
+    cssProp: 'border-bottom-color',
+    styleKey: 'borderBottomStyle',
+    widthKey: 'borderBottomWidth',
+    colorKey: 'borderBottomColor'
+  },
+  {
+    side: 'Left',
+    cssProp: 'border-left-color',
+    styleKey: 'borderLeftStyle',
+    widthKey: 'borderLeftWidth',
+    colorKey: 'borderLeftColor'
+  }
 ]
 
-function hasVisibleBorderOnSide(el: HTMLElement, computed: CSSStyleDeclaration | null, side: BorderSide): boolean {
-  const styleKey = `border${side}Style` as keyof CSSStyleDeclaration
-  const widthKey = `border${side}Width` as keyof CSSStyleDeclaration
-  const colorKey = `border${side}Color` as keyof CSSStyleDeclaration
+function hasVisibleBorderOnSide(
+  el: HTMLElement,
+  computed: CSSStyleDeclaration | null,
+  sideMeta: BorderSideMeta
+): boolean {
+  const { styleKey, widthKey, colorKey } = sideMeta
 
   const inlineStyle = (el.style[styleKey] as string) || ''
-  const inlineColor = (el.style[colorKey] as string) || ''
-  const inlineWidth = (el.style[widthKey] as string) || ''
   if (inlineStyle === 'none' || inlineStyle === 'hidden') return false
-  if (inlineColor && (!inlineWidth || parseFloat(inlineWidth) > 0)) return true
+  const inlineColor = (el.style[colorKey] as string) || ''
+  if (inlineColor) {
+    const inlineWidth = (el.style[widthKey] as string) || ''
+    if (!inlineWidth || parseFloat(inlineWidth) > 0) return true
+  }
 
   if (computed) {
     const csStyle = (computed[styleKey] as string) || ''
+    // Check border*Style BEFORE ever reading layout-dependent computed.border*Width
+    if (!csStyle || csStyle === 'none' || csStyle === 'hidden') return false
     const csWidth = parseFloat((computed[widthKey] as string) || '0')
-    if (csStyle && csStyle !== 'none' && csStyle !== 'hidden' && (Number.isNaN(csWidth) || csWidth > 0)) {
+    if (Number.isNaN(csWidth) || csWidth > 0) {
       return true
     }
   }
   return false
 }
 
-function fixLowContrastBorder(
+function collectLowContrastBorderWrites(
   el: HTMLElement,
   computed: CSSStyleDeclaration | null,
   effectiveBg: RGB,
-  palette: DarkModePalette
+  borderCss: string,
+  writeEls: HTMLElement[],
+  writeProps: string[],
+  writeValues: string[]
 ): void {
   const isLightSurface = contrastRatio(DARK_INK, effectiveBg) >= contrastRatio(LIGHT_INK, effectiveBg)
   if (isLightSurface) return
 
   if (el.tagName === 'BLOCKQUOTE') {
-    const borderLeft = parseCssColor(computed?.borderLeftColor || el.style.borderLeftColor)
+    const inlineStyle = el.style.borderLeftStyle
+    if (inlineStyle === 'none' || inlineStyle === 'hidden') return
+    if (computed) {
+      const csStyle = computed.borderLeftStyle
+      if (csStyle === 'none' || csStyle === 'hidden') return
+    }
+    const borderLeft = parseCssColorInternal(computed?.borderLeftColor || el.style.borderLeftColor)
     if (borderLeft && borderLeft.a > 0) {
       const composited = compositeOver(borderLeft, effectiveBg)
       if (contrastRatio(composited, effectiveBg) < 1.6) {
-        el.style.setProperty('border-left-color', rgbToCss(palette.border), 'important')
+        writeEls.push(el)
+        writeProps.push('border-left-color')
+        writeValues.push(borderCss)
       }
     }
     return
   }
 
   if (el.tagName === 'HR') {
-    const borderTop = parseCssColor(computed?.borderTopColor || el.style.borderTopColor)
+    const inlineStyle = el.style.borderTopStyle
+    if (inlineStyle === 'none' || inlineStyle === 'hidden') return
+    if (computed) {
+      const csStyle = computed.borderTopStyle
+      if (csStyle === 'none' || csStyle === 'hidden') return
+    }
+    const borderTop = parseCssColorInternal(computed?.borderTopColor || el.style.borderTopColor)
     if (borderTop && borderTop.a > 0) {
       const composited = compositeOver(borderTop, effectiveBg)
       if (contrastRatio(composited, effectiveBg) < 1.5) {
-        el.style.setProperty('border-top-color', rgbToCss(palette.border), 'important')
+        writeEls.push(el)
+        writeProps.push('border-top-color')
+        writeValues.push(borderCss)
       }
     }
     return
   }
 
   if (BORDER_CONTAINER_TAGS.has(el.tagName)) {
-    for (const { side, cssProp } of BORDER_SIDES) {
-      if (!hasVisibleBorderOnSide(el, computed, side)) continue
-      const colorKey = `border${side}Color` as keyof CSSStyleDeclaration
-      const rawColor = (computed?.[colorKey] as string) || (el.style[colorKey] as string)
-      const parsed = parseCssColor(rawColor)
+    for (let i = 0; i < BORDER_SIDES.length; i++) {
+      const sideMeta = BORDER_SIDES[i]
+      if (!hasVisibleBorderOnSide(el, computed, sideMeta)) continue
+      const rawColor = (computed?.[sideMeta.colorKey] as string) || (el.style[sideMeta.colorKey] as string)
+      const parsed = parseCssColorInternal(rawColor)
       if (!parsed || parsed.a <= 0) continue
       const composited = compositeOver(parsed, effectiveBg)
       const ratio = contrastRatio(composited, effectiveBg)
       const lum = relativeLuminance(composited)
       // Lift invisible dark borders and soften glaring near-white gridlines on dark surfaces
       if (ratio < 1.5 || lum > 0.65) {
-        el.style.setProperty(cssProp, rgbToCss(palette.border), 'important')
+        writeEls.push(el)
+        writeProps.push(sideMeta.cssProp)
+        writeValues.push(borderCss)
       }
     }
   }
@@ -759,14 +904,15 @@ function parsePixelWidth(el: HTMLElement): number {
  */
 export function isDesignedMarketingEmail(
   root: HTMLElement,
-  bodyAttrs?: Record<string, string>
+  bodyAttrs?: Record<string, string>,
+  extraStyles?: Iterable<HTMLStyleElement>
 ): boolean {
   const view = root.ownerDocument.defaultView
 
   // 1. Check document/body explicit light canvas background
   let hasBodyLightBg = false
   if (bodyAttrs?.bgcolor) {
-    const c = parseCssColor(bodyAttrs.bgcolor, true)
+    const c = parseCssColorInternal(bodyAttrs.bgcolor, true)
     if (c && c.a > 0 && relativeLuminance(c) >= LIGHT_SURFACE_LUMINANCE) hasBodyLightBg = true
   }
   if (!hasBodyLightBg && bodyAttrs?.style) {
@@ -785,9 +931,9 @@ export function isDesignedMarketingEmail(
       (bodyAttrs?.style && REAL_BG_IMAGE_URL_RE.test(bodyAttrs.style))
   )
 
-  // Check <style> blocks for explicit light body/.email-root background or url() hero banners
-  const styles = root.querySelectorAll('style')
-  for (const styleEl of styles) {
+  // Check <style> blocks (including any <head><style> passed from an already-parsed document)
+  // for explicit light body/.email-root background or url() hero banners
+  const inspectStyleElement = (styleEl: HTMLStyleElement): void => {
     const css = styleEl.textContent || ''
     if (!hasBodyLightBg) {
       const rootRuleMatch = css.match(/(?:\.email-root|\bbody\b)\s*\{([^{}]+)\}/i)
@@ -801,6 +947,16 @@ export function isDesignedMarketingEmail(
     }
   }
 
+  if (extraStyles) {
+    for (const styleEl of extraStyles) {
+      inspectStyleElement(styleEl)
+    }
+  }
+  const styles = root.querySelectorAll('style')
+  for (const styleEl of styles) {
+    inspectStyleElement(styleEl)
+  }
+
   let tableCount = 0
   let hasNestedTables = false
   let hasPresentationOrSizedTable = false
@@ -810,7 +966,7 @@ export function isDesignedMarketingEmail(
 
   const stack: Array<{ el: HTMLElement; tableDepth: number }> = []
   for (let child = root.firstElementChild; child; child = child.nextElementSibling) {
-    if (child instanceof HTMLElement) stack.push({ el: child, tableDepth: 0 })
+    if (child.nodeType === 1) stack.push({ el: child as HTMLElement, tableDepth: 0 })
   }
 
   while (stack.length > 0) {
@@ -825,6 +981,7 @@ export function isDesignedMarketingEmail(
           imageCount++
         }
       }
+      if (hasBodyLightBg && imageCount >= 1) return true
       continue
     }
 
@@ -834,54 +991,80 @@ export function isDesignedMarketingEmail(
       if (tableDepth > 0) hasNestedTables = true
       nextTableDepth = tableDepth + 1
       if (
-        el.getAttribute('role') === 'presentation' ||
-        el.hasAttribute('cellpadding') ||
-        el.hasAttribute('cellspacing') ||
-        parsePixelWidth(el) >= 400
+        !hasPresentationOrSizedTable &&
+        (el.getAttribute('role') === 'presentation' ||
+          el.hasAttribute('cellpadding') ||
+          el.hasAttribute('cellspacing') ||
+          parsePixelWidth(el) >= 400)
       ) {
         hasPresentationOrSizedTable = true
       }
-    } else if (tag === 'TR') {
+    } else if (tag === 'TR' && !hasMultiColumnRow) {
       let cellCount = 0
       for (let c = el.firstElementChild; c; c = c.nextElementSibling) {
-        if (c.tagName === 'TD' || c.tagName === 'TH') cellCount++
+        if (c.tagName === 'TD' || c.tagName === 'TH') {
+          cellCount++
+          if (cellCount >= 2) {
+            hasMultiColumnRow = true
+            break
+          }
+        }
       }
-      if (cellCount >= 2) hasMultiColumnRow = true
     }
 
-    if (!hasHeroBgImage && hasElementBackgroundImage(el, null)) {
-      hasHeroBgImage = true
+    const rawStyle = el.getAttribute('style')
+    if (!hasHeroBgImage) {
+      const bgAttr = el.getAttribute('background')
+      if (bgAttr && bgAttr.trim() && !/^blocked:/i.test(bgAttr.trim())) {
+        hasHeroBgImage = true
+      } else if (rawStyle && REAL_BG_IMAGE_URL_RE.test(rawStyle)) {
+        hasHeroBgImage = true
+      }
     }
 
-    if (tag === 'TABLE' || tag === 'TD' || tag === 'TH' || tag === 'DIV' || tag === 'SECTION' || tag === 'HEADER' || tag === 'FOOTER') {
-      const ownBg = readElementOwnBackground(el, null)
+    if (
+      tag === 'TABLE' ||
+      tag === 'TD' ||
+      tag === 'TH' ||
+      tag === 'DIV' ||
+      tag === 'SECTION' ||
+      tag === 'HEADER' ||
+      tag === 'FOOTER'
+    ) {
+      let ownBg: RGBA | null = null
+      if (rawStyle) {
+        ownBg = readElementOwnBackground(el, null)
+      } else {
+        const bgcolorAttr = el.getAttribute('bgcolor')
+        if (bgcolorAttr) {
+          const fromAttr = parseCssColorInternal(bgcolorAttr, true)
+          if (fromAttr && fromAttr.a > 0) ownBg = fromAttr
+        }
+      }
       if (ownBg && ownBg.a > 0 && relativeLuminance(ownBg) >= LIGHT_SURFACE_LUMINANCE) {
         lightSurfaceCount++
       }
     }
 
+    // All counters/flags are monotonically non-decreasing: short-circuit once any
+    // designed-marketing condition is satisfied instead of walking the remaining DOM.
+    if (
+      (hasBodyLightBg && (tableCount >= 1 || lightSurfaceCount >= 1 || imageCount >= 1 || hasHeroBgImage)) ||
+      (hasHeroBgImage && (lightSurfaceCount >= 1 || tableCount >= 1)) ||
+      (hasNestedTables && lightSurfaceCount >= 1) ||
+      (hasMultiColumnRow && lightSurfaceCount >= 1 && (hasPresentationOrSizedTable || tableCount >= 2 || imageCount >= 1)) ||
+      (hasPresentationOrSizedTable && lightSurfaceCount >= 2)
+    ) {
+      return true
+    }
+
     for (let child = el.firstElementChild; child; child = child.nextElementSibling) {
-      if (child instanceof HTMLElement) {
-        stack.push({ el: child, tableDepth: nextTableDepth })
+      if (child.nodeType === 1) {
+        stack.push({ el: child as HTMLElement, tableDepth: nextTableDepth })
       }
     }
   }
 
-  if (hasBodyLightBg && (tableCount >= 1 || lightSurfaceCount >= 1 || imageCount >= 1 || hasHeroBgImage)) {
-    return true
-  }
-  if (hasHeroBgImage && (lightSurfaceCount >= 1 || tableCount >= 1)) {
-    return true
-  }
-  if (hasNestedTables && lightSurfaceCount >= 1) {
-    return true
-  }
-  if (hasMultiColumnRow && lightSurfaceCount >= 1 && (hasPresentationOrSizedTable || tableCount >= 2 || imageCount >= 1)) {
-    return true
-  }
-  if (hasPresentationOrSizedTable && lightSurfaceCount >= 2) {
-    return true
-  }
   return false
 }
 
@@ -900,6 +1083,712 @@ export function detectDesignedMarketingEmailHtml(
   return isDesignedMarketingEmail(root, bodyAttrs)
 }
 
+interface ParsedInlineStyle {
+  needsComputed: boolean
+  displayNone: boolean
+  color: RGBA | null
+  bgColor: RGBA | null
+  hasBgImage: boolean
+}
+
+const NEEDS_COMPUTED_INLINE_STYLE: ParsedInlineStyle = {
+  needsComputed: true,
+  displayNone: false,
+  color: null,
+  bgColor: null,
+  hasBgImage: false
+}
+
+const EMPTY_INLINE_STYLE: ParsedInlineStyle = {
+  needsComputed: false,
+  displayNone: false,
+  color: null,
+  bgColor: null,
+  hasBgImage: false
+}
+
+const inlineStyleCache = new Map<string, ParsedInlineStyle>()
+
+const BG_SHORTHAND_NON_COLOR_KEYWORDS = new Set([
+  'none',
+  'scroll',
+  'fixed',
+  'local',
+  'repeat',
+  'repeat-x',
+  'repeat-y',
+  'no-repeat',
+  'space',
+  'round',
+  'top',
+  'bottom',
+  'left',
+  'right',
+  'center',
+  'border-box',
+  'padding-box',
+  'content-box',
+  'auto',
+  'cover',
+  'contain'
+])
+
+const CSS_LENGTH_OR_NUMBER_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:px|%|em|rem|pt|cm|mm|in|pc|vw|vh)?$/i
+const COMPLEX_BG_VALUE_RE = /(?:url|gradient|image-set|cross-fade|element|var|calc|color-mix|light-dark)\s*\(/i
+const VAR_FUNC_RE = /var\s*\(/i
+
+function tokenizeCssValue(val: string): string[] {
+  const tokens: string[] = []
+  let depth = 0
+  let start = -1
+  for (let i = 0; i < val.length; i++) {
+    const ch = val[i]
+    if (ch === '(') {
+      if (start === -1) start = i
+      depth++
+    } else if (ch === ')') {
+      depth = Math.max(0, depth - 1)
+    } else if (depth === 0 && (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r')) {
+      if (start !== -1) {
+        tokens.push(val.slice(start, i))
+        start = -1
+      }
+    } else if (start === -1) {
+      start = i
+    }
+  }
+  if (start !== -1) tokens.push(val.slice(start))
+  return tokens
+}
+
+function parseInlineStyleUncached(rawStyle: string): ParsedInlineStyle {
+  if (!rawStyle.trim()) return EMPTY_INLINE_STYLE
+  // Automatically fall back to read-only getComputedStyle for CSS variables, comments, or escapes
+  if (rawStyle.includes('/*') || rawStyle.includes('\\') || VAR_FUNC_RE.test(rawStyle)) {
+    return NEEDS_COMPUTED_INLINE_STYLE
+  }
+
+  let displayNone = false
+  let displayImp = false
+  let color: RGBA | null = null
+  let colorImp = false
+  let bgColor: RGBA | null = null
+  let bgColorImp = false
+  let hasBgImage = false
+  let bgImageImp = false
+
+  let quote = ''
+  let parenDepth = 0
+  let declStart = 0
+  const len = rawStyle.length
+
+  for (let i = 0; i <= len; i++) {
+    if (i < len) {
+      const ch = rawStyle[i]
+      if (quote) {
+        if (ch === quote) quote = ''
+        continue
+      }
+      if (ch === '"' || ch === "'") {
+        quote = ch
+        continue
+      }
+      if (ch === '(') {
+        parenDepth++
+        continue
+      }
+      if (ch === ')') {
+        parenDepth = Math.max(0, parenDepth - 1)
+        continue
+      }
+      if (ch !== ';' || parenDepth > 0) continue
+    }
+
+    const decl = rawStyle.slice(declStart, i)
+    declStart = i + 1
+    const colonIdx = decl.indexOf(':')
+    if (colonIdx <= 0) continue
+
+    const prop = decl.slice(0, colonIdx).trim().toLowerCase()
+    const valRaw = decl.slice(colonIdx + 1).trim()
+    if (!prop || !valRaw) continue
+
+    // Automatic fallback for border-style / border-width / border shorthands / all
+    if (
+      prop === 'all' ||
+      (prop.startsWith('border') &&
+        prop !== 'border-collapse' &&
+        prop !== 'border-spacing' &&
+        !prop.endsWith('-radius'))
+    ) {
+      return NEEDS_COMPUTED_INLINE_STYLE
+    }
+
+    if (
+      prop !== 'display' &&
+      prop !== 'color' &&
+      prop !== 'background-color' &&
+      prop !== 'background-image' &&
+      prop !== 'background'
+    ) {
+      continue
+    }
+
+    const impMatch = valRaw.match(/^(.*?)\s*!\s*important\s*$/i)
+    const isImportant = Boolean(impMatch)
+    const val = (impMatch ? impMatch[1] : valRaw).trim()
+    if (!val) continue
+    const lower = val.toLowerCase()
+
+    if (prop === 'display') {
+      if (isImportant || !displayImp) {
+        displayNone = lower === 'none'
+        if (isImportant) displayImp = true
+      }
+    } else if (prop === 'color') {
+      if (isImportant || !colorImp) {
+        if (lower === 'inherit' || lower === 'unset') {
+          color = null
+        } else if (
+          lower === 'initial' ||
+          lower === 'revert' ||
+          lower === 'revert-layer' ||
+          lower === 'currentcolor'
+        ) {
+          return NEEDS_COMPUTED_INLINE_STYLE
+        } else {
+          const parsed = parseCssColorInternal(lower)
+          if (!parsed) return NEEDS_COMPUTED_INLINE_STYLE
+          color = parsed
+        }
+        if (isImportant) colorImp = true
+      }
+    } else if (prop === 'background-color') {
+      if (isImportant || !bgColorImp) {
+        if (lower === 'transparent') {
+          bgColor = TRANSPARENT_RGBA
+        } else if (
+          lower === 'inherit' ||
+          lower === 'initial' ||
+          lower === 'unset' ||
+          lower === 'revert' ||
+          lower === 'revert-layer' ||
+          lower === 'currentcolor'
+        ) {
+          return NEEDS_COMPUTED_INLINE_STYLE
+        } else {
+          const parsed = parseCssColorInternal(lower)
+          if (!parsed) return NEEDS_COMPUTED_INLINE_STYLE
+          bgColor = parsed
+        }
+        if (isImportant) bgColorImp = true
+      }
+    } else if (prop === 'background-image') {
+      if (isImportant || !bgImageImp) {
+        if (lower === 'none' || /^url\(\s*['"]?blocked:/i.test(lower)) {
+          hasBgImage = false
+        } else {
+          return NEEDS_COMPUTED_INLINE_STYLE
+        }
+        if (isImportant) bgImageImp = true
+      }
+    } else if (prop === 'background') {
+      if (COMPLEX_BG_VALUE_RE.test(lower) || lower.includes('/')) {
+        return NEEDS_COMPUTED_INLINE_STYLE
+      }
+      const tokens = tokenizeCssValue(lower)
+      if (tokens.length === 0) continue
+      let foundColor: RGBA | null = null
+      for (let t = 0; t < tokens.length; t++) {
+        const tok = tokens[t]
+        const parsed = parseCssColorInternal(tok)
+        if (parsed) {
+          if (foundColor) return NEEDS_COMPUTED_INLINE_STYLE
+          foundColor = parsed
+        } else if (!BG_SHORTHAND_NON_COLOR_KEYWORDS.has(tok) && !CSS_LENGTH_OR_NUMBER_RE.test(tok)) {
+          return NEEDS_COMPUTED_INLINE_STYLE
+        }
+      }
+      if (isImportant || !bgColorImp) {
+        bgColor = foundColor || TRANSPARENT_RGBA
+        if (isImportant) bgColorImp = true
+      }
+      if (isImportant || !bgImageImp) {
+        hasBgImage = false
+        if (isImportant) bgImageImp = true
+      }
+    }
+  }
+
+  if (quote || parenDepth !== 0) {
+    return NEEDS_COMPUTED_INLINE_STYLE
+  }
+
+  return {
+    needsComputed: false,
+    displayNone,
+    color,
+    bgColor,
+    hasBgImage
+  }
+}
+
+function parseInlineStyleCached(rawStyle: string): ParsedInlineStyle {
+  const cached = inlineStyleCache.get(rawStyle)
+  if (cached !== undefined) return cached
+  const parsed = parseInlineStyleUncached(rawStyle)
+  setBoundedCache(inlineStyleCache, rawStyle, parsed, MAX_INLINE_STYLE_CACHE_SIZE)
+  return parsed
+}
+
+const RELEVANT_CSS_PROP_RE =
+  /(?:^|[;{]\s*)(?:color|display|all|background(?:-color|-image)?|border(?:-(?:top|right|bottom|left|inline|block))?(?:-(?:style|width|color))?)\s*:/i
+const COLOR_CSS_PROP_RE = /(?:^|[;{]\s*)(?:color|all)\s*:/i
+const UNSUPPORTED_AT_RULE_RE = /@(?:scope|import|container)\b/i
+
+const EMPTY_ELEMENT_SET: ReadonlySet<Element> = new Set()
+
+interface StylesheetAnalysis {
+  fallback: boolean
+  hasAnyColorRule: boolean
+  styledEls: ReadonlySet<Element>
+  colorMatchedEls: ReadonlySet<Element>
+}
+
+function collectEmailStyleElements(root: HTMLElement): { styles: HTMLStyleElement[]; hasExternalSheet: boolean } {
+  const rootNode = root.getRootNode()
+  if (rootNode && rootNode.nodeType === 11) {
+    // ShadowRoot: exclude EmailHtmlBody's own base stylesheet
+    const shadow = rootNode as ShadowRoot
+    const hasExternalSheet = shadow.querySelector('link[rel="stylesheet"]') !== null
+    const allStyles = Array.from(shadow.querySelectorAll('style'))
+    const emailStyles: HTMLStyleElement[] = []
+    for (let i = 0; i < allStyles.length; i++) {
+      const s = allStyles[i]
+      if (s.hasAttribute('data-everybox-base-style')) continue
+      if (
+        s.parentNode === shadow &&
+        !root.contains(s) &&
+        (s.textContent || '').includes(':host') &&
+        (s.textContent || '').includes('.eb-quote-content')
+      ) {
+        continue
+      }
+      emailStyles.push(s)
+    }
+    return { styles: emailStyles, hasExternalSheet }
+  }
+
+  if (rootNode === root.ownerDocument) {
+    const doc = root.ownerDocument
+    const hasExternalSheet = doc.querySelector('link[rel="stylesheet"]') !== null
+    return { styles: Array.from(doc.querySelectorAll('style')), hasExternalSheet }
+  }
+
+  return { styles: Array.from(root.querySelectorAll('style')), hasExternalSheet: false }
+}
+
+function analyzeEmailStylesheets(root: HTMLElement, view: Window | null): StylesheetAnalysis {
+  const { styles, hasExternalSheet } = collectEmailStyleElements(root)
+  if (hasExternalSheet) {
+    return {
+      fallback: true,
+      hasAnyColorRule: true,
+      styledEls: EMPTY_ELEMENT_SET,
+      colorMatchedEls: EMPTY_ELEMENT_SET
+    }
+  }
+  if (styles.length === 0) {
+    return {
+      fallback: false,
+      hasAnyColorRule: false,
+      styledEls: EMPTY_ELEMENT_SET,
+      colorMatchedEls: EMPTY_ELEMENT_SET
+    }
+  }
+
+  let hasAnyColorRule = false
+  let mustFallback = false
+
+  for (let i = 0; i < styles.length; i++) {
+    const cssText = styles[i].textContent || ''
+    if (!hasAnyColorRule && COLOR_CSS_PROP_RE.test(cssText)) {
+      hasAnyColorRule = true
+    }
+    if (UNSUPPORTED_AT_RULE_RE.test(cssText)) {
+      mustFallback = true
+    }
+    if (cssText.trim().length > 0 && !styles[i].sheet) {
+      mustFallback = true
+    }
+  }
+
+  if (mustFallback) {
+    return {
+      fallback: true,
+      hasAnyColorRule,
+      styledEls: EMPTY_ELEMENT_SET,
+      colorMatchedEls: EMPTY_ELEMENT_SET
+    }
+  }
+
+  let totalRules = 0
+  const relevantRules: Array<{ selector: string; setsColor: boolean }> = []
+  let exceededOrUnsupported = false
+
+  const visitRuleList = (rules: CSSRuleList): void => {
+    for (let i = 0; i < rules.length; i++) {
+      if (exceededOrUnsupported) return
+      totalRules++
+      if (totalRules > MAX_ANALYZED_STYLE_RULES) {
+        exceededOrUnsupported = true
+        return
+      }
+      const rule = rules[i]
+      if ('selectorText' in rule && 'style' in rule) {
+        const styleRule = rule as CSSStyleRule
+        if ('cssRules' in styleRule && (styleRule as unknown as CSSGroupingRule).cssRules.length > 0) {
+          exceededOrUnsupported = true
+          return
+        }
+        const declText = styleRule.style.cssText || ''
+        if (RELEVANT_CSS_PROP_RE.test(declText)) {
+          const selector = styleRule.selectorText || ''
+          if (!selector || selector.includes(':host')) {
+            exceededOrUnsupported = true
+            return
+          }
+          relevantRules.push({
+            selector,
+            setsColor: COLOR_CSS_PROP_RE.test(declText)
+          })
+        }
+      } else if ('media' in rule && 'cssRules' in rule) {
+        const mediaRule = rule as CSSMediaRule
+        const condition =
+          ('conditionText' in mediaRule && typeof mediaRule.conditionText === 'string' && mediaRule.conditionText) ||
+          mediaRule.media?.mediaText ||
+          ''
+        if (condition && view && typeof view.matchMedia === 'function') {
+          try {
+            if (!view.matchMedia(condition).matches) continue
+          } catch {
+            // Treat unreadable media query conservatively as active
+          }
+        }
+        visitRuleList(mediaRule.cssRules)
+      } else if ('cssRules' in rule) {
+        const cssText = rule.cssText || ''
+        if (UNSUPPORTED_AT_RULE_RE.test(cssText)) {
+          exceededOrUnsupported = true
+          return
+        }
+        visitRuleList((rule as CSSGroupingRule).cssRules)
+      } else {
+        // Ignore non-matching at-rules like @keyframes, @font-face, @page, @charset, @namespace
+        const ruleType = rule.type
+        if (ruleType !== 2 && ruleType !== 5 && ruleType !== 6 && ruleType !== 7 && ruleType !== 10) {
+          exceededOrUnsupported = true
+          return
+        }
+      }
+    }
+  }
+
+  for (let i = 0; i < styles.length; i++) {
+    const sheet = styles[i].sheet
+    if (!sheet) continue
+    try {
+      visitRuleList(sheet.cssRules)
+    } catch {
+      exceededOrUnsupported = true
+      break
+    }
+    if (exceededOrUnsupported) break
+  }
+
+  if (exceededOrUnsupported) {
+    return {
+      fallback: true,
+      hasAnyColorRule,
+      styledEls: EMPTY_ELEMENT_SET,
+      colorMatchedEls: EMPTY_ELEMENT_SET
+    }
+  }
+
+  if (relevantRules.length === 0) {
+    return {
+      fallback: false,
+      hasAnyColorRule: false,
+      styledEls: EMPTY_ELEMENT_SET,
+      colorMatchedEls: EMPTY_ELEMENT_SET
+    }
+  }
+
+  const styledEls = new Set<Element>()
+  const colorMatchedEls = new Set<Element>()
+
+  for (let i = 0; i < relevantRules.length; i++) {
+    const { selector, setsColor } = relevantRules[i]
+    try {
+      if (root.matches(selector)) {
+        styledEls.add(root)
+        if (setsColor) colorMatchedEls.add(root)
+      }
+      const matched = root.querySelectorAll(selector)
+      for (let j = 0; j < matched.length; j++) {
+        const el = matched[j]
+        styledEls.add(el)
+        if (setsColor) colorMatchedEls.add(el)
+      }
+    } catch {
+      return {
+        fallback: true,
+        hasAnyColorRule,
+        styledEls: EMPTY_ELEMENT_SET,
+        colorMatchedEls: EMPTY_ELEMENT_SET
+      }
+    }
+  }
+
+  return {
+    fallback: false,
+    hasAnyColorRule,
+    styledEls,
+    colorMatchedEls
+  }
+}
+
+// Tags with no UA color, background, border, or display:none rules that can safely
+// use the cached inline-style fast path when no <style> rule matches them.
+const FAST_PATH_SAFE_TAGS = new Set([
+  'DIV',
+  'P',
+  'SPAN',
+  'SECTION',
+  'ARTICLE',
+  'HEADER',
+  'FOOTER',
+  'MAIN',
+  'NAV',
+  'ASIDE',
+  'CENTER',
+  'ADDRESS',
+  'PRE',
+  'FIGURE',
+  'FIGCAPTION',
+  'H1',
+  'H2',
+  'H3',
+  'H4',
+  'H5',
+  'H6',
+  'UL',
+  'OL',
+  'LI',
+  'DL',
+  'DT',
+  'DD',
+  'TABLE',
+  'THEAD',
+  'TBODY',
+  'TFOOT',
+  'TR',
+  'TD',
+  'TH',
+  'CAPTION',
+  'B',
+  'STRONG',
+  'I',
+  'EM',
+  'U',
+  'S',
+  'STRIKE',
+  'DEL',
+  'INS',
+  'SMALL',
+  'BIG',
+  'SUB',
+  'SUP',
+  'FONT',
+  'ABBR',
+  'CITE',
+  'CODE',
+  'KBD',
+  'SAMP',
+  'VAR',
+  'Q',
+  'TIME',
+  'BDI',
+  'BDO',
+  'NOBR',
+  'TT'
+])
+
+// Elements whose UA stylesheet assigns an explicit foreground color rather than inheriting
+const UA_COLORED_TAGS = new Set(['BUTTON', 'INPUT', 'SELECT', 'TEXTAREA', 'MARK'])
+
+function rgbaEqual(a: RGBA, b: RGBA): boolean {
+  return a.r === b.r && a.g === b.g && a.b === b.b && a.a === b.a
+}
+
+function rgbMatchesRgba(rgb: RGB, rgba: RGBA): boolean {
+  return rgba.a >= 1 && rgb.r === rgba.r && rgb.g === rgba.g && rgb.b === rgba.b
+}
+
+function hasLegacyTableBorderAttr(table: HTMLElement): boolean {
+  const borderAttr = table.getAttribute('border')
+  if (borderAttr !== null) {
+    const trimmed = borderAttr.trim()
+    if (trimmed !== '' && trimmed !== '0') return true
+  }
+  return table.hasAttribute('frame') || table.hasAttribute('rules') || table.hasAttribute('bordercolor')
+}
+
+function resolveComputedForeground(
+  el: HTMLElement,
+  computed: CSSStyleDeclaration | null,
+  effectiveBg: RGB,
+  parentColor: RGB,
+  parentRawColor: RGBA | null,
+  parentColorMutated: boolean,
+  palette: DarkModePalette,
+  cssAnalysis: StylesheetAnalysis
+): { fgRgba: RGBA; rawColor: RGBA | null } {
+  // Legacy <font color="..."> attribute
+  if (el.tagName === 'FONT') {
+    const fontColorAttr = el.getAttribute('color')
+    if (fontColorAttr) {
+      const fromFont = parseCssColorInternal(fontColorAttr, true)
+      if (fromFont) return { fgRgba: fromFont, rawColor: fromFont }
+    }
+  }
+
+  const fromInline = parseCssColorInternal(el.style.color)
+  if (fromInline) return { fgRgba: fromInline, rawColor: fromInline }
+
+  const fromComputed = computed ? parseCssColorInternal(computed.color) : null
+  if (el.tagName === 'A') {
+    if (fromComputed) return { fgRgba: fromComputed, rawColor: fromComputed }
+    return {
+      fgRgba: { r: palette.accentText.r, g: palette.accentText.g, b: palette.accentText.b, a: 1 },
+      rawColor: null
+    }
+  }
+
+  if (!fromComputed) {
+    return {
+      fgRgba: { r: parentColor.r, g: parentColor.g, b: parentColor.b, a: 1 },
+      rawColor: parentRawColor
+    }
+  }
+
+  // In a strict two-phase pass, parent color mutations have not been written to the DOM yet,
+  // so `fromComputed` still reflects the pre-mutation inherited color when `el` has no own
+  // color rule. Detect inheritance accurately so children see the parent's post-Phase-2 color.
+  if (parentColorMutated && parentRawColor && rgbaEqual(fromComputed, parentRawColor)) {
+    if (UA_COLORED_TAGS.has(el.tagName)) {
+      return { fgRgba: fromComputed, rawColor: fromComputed }
+    }
+    if (!cssAnalysis.fallback) {
+      if (cssAnalysis.colorMatchedEls.has(el)) {
+        return { fgRgba: fromComputed, rawColor: fromComputed }
+      }
+      return {
+        fgRgba: { r: parentColor.r, g: parentColor.g, b: parentColor.b, a: 1 },
+        rawColor: fromComputed
+      }
+    }
+    if (!cssAnalysis.hasAnyColorRule) {
+      return {
+        fgRgba: { r: parentColor.r, g: parentColor.g, b: parentColor.b, a: 1 },
+        rawColor: fromComputed
+      }
+    }
+    // Complex stylesheet fallback with at least one `color` rule somewhere:
+    // If parent's post-Phase-2 color fails contrast on this element's background (e.g. a dark
+    // banner inside a white card), adjust against parentColor; otherwise if rawColor fails
+    // contrast, use rawColor so an unmatched stylesheet rule can never leave unreadable text.
+    if (contrastRatio(parentColor, effectiveBg) < MIN_TEXT_CONTRAST) {
+      return {
+        fgRgba: { r: parentColor.r, g: parentColor.g, b: parentColor.b, a: 1 },
+        rawColor: fromComputed
+      }
+    }
+    const rawRgb = compositeOver(fromComputed, effectiveBg)
+    if (contrastRatio(rawRgb, effectiveBg) < MIN_TEXT_CONTRAST) {
+      return { fgRgba: fromComputed, rawColor: fromComputed }
+    }
+    return {
+      fgRgba: { r: parentColor.r, g: parentColor.g, b: parentColor.b, a: 1 },
+      rawColor: fromComputed
+    }
+  }
+
+  return { fgRgba: fromComputed, rawColor: fromComputed }
+}
+
+interface OriginalInlineStyleEntry {
+  el: HTMLElement
+  prop: string
+  originalValue: string
+  originalPriority: string
+}
+
+interface QueuedStyleWrite {
+  el: HTMLElement
+  prop: string
+  value: string
+}
+
+interface RootDarkModeState {
+  applied: boolean
+  paletteKey: string
+  originals: OriginalInlineStyleEntry[]
+  cachedWrites: QueuedStyleWrite[]
+  adjustedCount: number
+  firstChild: Element | null
+}
+
+const rootDarkModeState = new WeakMap<HTMLElement, RootDarkModeState>()
+
+function getPaletteSignature(palette: DarkModePalette): string {
+  return `${packRgb(palette.bg)}:${packRgb(palette.text)}:${packRgb(palette.mutedText)}:${packRgb(palette.accentText)}:${packRgb(palette.border)}`
+}
+
+function isRootDarkModeCacheValid(root: HTMLElement, state: RootDarkModeState): boolean {
+  if (state.cachedWrites.length > 0) {
+    return root.contains(state.cachedWrites[0].el)
+  }
+  return root.firstElementChild === state.firstChild
+}
+
+/**
+ * Restores every inline style property modified by `normalizeEmailDarkMode` under `root`
+ * back to its exact original inline value and priority. Retains the cached dark-mode
+ * writes in a WeakMap keyed by `root` so toggling back to dark mode with the same
+ * palette replays instantly without re-walking the DOM or re-reading computed styles.
+ *
+ * Returns the number of restored style properties.
+ */
+export function clearEmailDarkModeOverrides(root: HTMLElement): number {
+  const state = rootDarkModeState.get(root)
+  if (!state || !state.applied) return 0
+
+  const { originals } = state
+  for (let i = 0; i < originals.length; i++) {
+    const { el, prop, originalValue, originalPriority } = originals[i]
+    if (originalValue) {
+      el.style.setProperty(prop, originalValue, originalPriority)
+    } else {
+      el.style.removeProperty(prop)
+    }
+  }
+
+  state.applied = false
+  return originals.length
+}
+
 /**
  * Walks an email's rendered DOM inside its Shadow DOM in dark mode and fixes
  * unreadable foreground/background combinations (both white-on-white cards and
@@ -907,59 +1796,212 @@ export function detectDesignedMarketingEmailHtml(
  * styling (dark buttons with white text, brand badges, background-image hero
  * banners, images, etc.).
  *
+ * Implemented as a strict two-phase read-then-write pass:
+ *   Phase 1 performs all reads (computed styles, cached inline styles, luminance/contrast,
+ *           and border visibility checks) with ZERO DOM mutations so Blink never triggers
+ *           forced synchronous layouts mid-walk.
+ *   Phase 2 records each modified element's original inline value/priority into a WeakMap
+ *           and applies all queued `!important` style writes in one contiguous batch.
+ *
+ * Re-applying the same palette after `clearEmailDarkModeOverrides` replays the cached
+ * writes directly without re-walking the DOM.
+ *
  * Uses an iterative stack with no arbitrary node cap so long threads stay
  * readable all the way to the bottom.
  *
  * Returns the number of elements whose color was adjusted.
  */
 export function normalizeEmailDarkMode(root: HTMLElement, palette: DarkModePalette): number {
+  const paletteKey = getPaletteSignature(palette)
+  const existing = rootDarkModeState.get(root)
+  if (existing) {
+    if (isRootDarkModeCacheValid(root, existing)) {
+      if (existing.applied && existing.paletteKey === paletteKey) {
+        return existing.adjustedCount
+      }
+      if (!existing.applied && existing.paletteKey === paletteKey) {
+        const { cachedWrites } = existing
+        for (let i = 0; i < cachedWrites.length; i++) {
+          const { el, prop, value } = cachedWrites[i]
+          el.style.setProperty(prop, value, 'important')
+        }
+        existing.applied = true
+        return existing.adjustedCount
+      }
+      if (existing.applied) {
+        clearEmailDarkModeOverrides(root)
+      }
+    } else {
+      rootDarkModeState.delete(root)
+    }
+  }
+
   const view = root.ownerDocument.defaultView
+  const cssAnalysis = analyzeEmailStylesheets(root, view)
+  const adjustCache = getPaletteAdjustCache(palette)
+  const borderCss = rgbToCss(palette.border)
+
+  const writeEls: HTMLElement[] = []
+  const writeProps: string[] = []
+  const writeValues: string[] = []
   let adjustedCount = 0
 
   interface WalkFrame {
     el: HTMLElement
     parentBg: RGB
     parentColor: RGB
+    parentRawColor: RGBA | null
+    parentColorMutated: boolean
     parentInsideBgImage: boolean
+    insideBorderedTable: boolean
   }
 
   const stack: WalkFrame[] = [
-    { el: root, parentBg: palette.bg, parentColor: palette.text, parentInsideBgImage: false }
+    {
+      el: root,
+      parentBg: palette.bg,
+      parentColor: palette.text,
+      parentRawColor: null,
+      parentColorMutated: false,
+      parentInsideBgImage: false,
+      insideBorderedTable: false
+    }
   ]
 
+  // Phase 1: Read-only DOM traversal (zero DOM mutations)
   while (stack.length > 0) {
-    const { el, parentBg, parentColor, parentInsideBgImage } = stack.pop()!
-    if (SKIP_TAGS.has(el.tagName)) continue
+    const {
+      el,
+      parentBg,
+      parentColor,
+      parentRawColor,
+      parentColorMutated,
+      parentInsideBgImage,
+      insideBorderedTable
+    } = stack.pop()!
+    const tag = el.tagName
+    if (SKIP_TAGS.has(tag)) continue
+    // Never mutate EveryBox's own quote-collapse toggle button (styled by the shadow base stylesheet)
+    if (el.classList.contains('eb-quote-toggle')) continue
 
-    const computed = view ? view.getComputedStyle(el) : null
-    if (computed && computed.display === 'none') continue
+    const isQuoteContent = el.classList.contains('eb-quote-content')
+    const isTable = tag === 'TABLE'
+    const nextInsideBorderedTable = isTable ? insideBorderedTable || hasLegacyTableBorderAttr(el) : insideBorderedTable
+    const isBorderedTableCell = nextInsideBorderedTable && (isTable || tag === 'TD' || tag === 'TH')
 
-    const ownBg = readElementOwnBackground(el, computed)
-    const effectiveBg = ownBg ? compositeOver(ownBg, parentBg) : parentBg
+    const canTryFastPath =
+      el !== root &&
+      !cssAnalysis.fallback &&
+      !cssAnalysis.styledEls.has(el) &&
+      FAST_PATH_SAFE_TAGS.has(tag) &&
+      !isBorderedTableCell &&
+      !el.hasAttribute('hidden') &&
+      !isQuoteContent
 
-    const ownBgImage = hasElementBackgroundImage(el, computed)
-    const effectiveInsideBgImage = ownBgImage
-      ? true
-      : ownBg && ownBg.a >= 0.85
-        ? false
-        : parentInsideBgImage
-
-    if (el.tagName === 'HR') {
-      fixLowContrastBorder(el, computed, effectiveBg, palette)
-      continue
+    let parsedInline: ParsedInlineStyle | null = null
+    if (canTryFastPath) {
+      const rawStyle = el.getAttribute('style')
+      parsedInline = rawStyle ? parseInlineStyleCached(rawStyle) : EMPTY_INLINE_STYLE
     }
 
-    const fgRgba = readElementForeground(el, computed, parentColor, palette)
+    const useFastPath = parsedInline !== null && !parsedInline.needsComputed
+
+    let effectiveBg: RGB
+    let effectiveInsideBgImage: boolean
+    let fgRgba: RGBA
+    let elRawColor: RGBA | null
+    let computed: CSSStyleDeclaration | null = null
+
+    if (useFastPath) {
+      if (parsedInline!.displayNone) continue
+
+      let ownBg: RGBA | null = parsedInline!.bgColor && parsedInline!.bgColor.a > 0 ? parsedInline!.bgColor : null
+      if (!ownBg) {
+        const bgcolorAttr = el.getAttribute('bgcolor')
+        if (bgcolorAttr) {
+          const fromAttr = parseCssColorInternal(bgcolorAttr, true)
+          if (fromAttr && fromAttr.a > 0) ownBg = fromAttr
+        }
+      }
+      effectiveBg = ownBg ? compositeOver(ownBg, parentBg) : parentBg
+
+      const bgAttr = el.getAttribute('background')
+      const ownBgImage =
+        parsedInline!.hasBgImage || Boolean(bgAttr && bgAttr.trim() && !/^blocked:/i.test(bgAttr.trim()))
+      effectiveInsideBgImage = ownBgImage
+        ? true
+        : ownBg && ownBg.a >= 0.85
+          ? false
+          : parentInsideBgImage
+
+      let ownColor: RGBA | null = null
+      if (tag === 'FONT') {
+        const fontColorAttr = el.getAttribute('color')
+        if (fontColorAttr) {
+          ownColor = parseCssColorInternal(fontColorAttr, true)
+        }
+      }
+      if (!ownColor && parsedInline!.color) {
+        ownColor = parsedInline!.color
+      }
+
+      if (ownColor) {
+        fgRgba = ownColor
+        elRawColor = ownColor
+      } else {
+        fgRgba = { r: parentColor.r, g: parentColor.g, b: parentColor.b, a: 1 }
+        elRawColor = parentRawColor
+      }
+    } else {
+      computed = view ? view.getComputedStyle(el) : null
+      // Collapsed `.eb-quote-content[hidden]` has `display: none !important` solely from our
+      // quote-collapse toggle; still walk into it so expanding quotes after a Light->Dark toggle
+      // reveals normalized, readable dark-mode text.
+      if (computed && computed.display === 'none' && !isQuoteContent) continue
+
+      const ownBg = readElementOwnBackground(el, computed)
+      effectiveBg = ownBg ? compositeOver(ownBg, parentBg) : parentBg
+
+      const ownBgImage = hasElementBackgroundImage(el, computed)
+      effectiveInsideBgImage = ownBgImage
+        ? true
+        : ownBg && ownBg.a >= 0.85
+          ? false
+          : parentInsideBgImage
+
+      if (tag === 'HR') {
+        collectLowContrastBorderWrites(el, computed, effectiveBg, borderCss, writeEls, writeProps, writeValues)
+        continue
+      }
+
+      const resolvedFg = resolveComputedForeground(
+        el,
+        computed,
+        effectiveBg,
+        parentColor,
+        parentRawColor,
+        parentColorMutated,
+        palette,
+        cssAnalysis
+      )
+      fgRgba = resolvedFg.fgRgba
+      elRawColor = resolvedFg.rawColor
+    }
+
     let effectiveColor = parentColor
+    let elWroteColor = false
 
     // Never invert text over a CSS/HTML background-image hero banner — we cannot know
     // the photo's pixel luminance and inverting light-over-photo text destroys readability.
     if (!effectiveInsideBgImage && fgRgba.a > 0) {
       const fgRgb = compositeOver(fgRgba, effectiveBg)
       if (contrastRatio(fgRgb, effectiveBg) < MIN_TEXT_CONTRAST) {
-        const adjusted = adjustColorForContrast(fgRgb, effectiveBg, palette)
-        el.style.setProperty('color', rgbToCss(adjusted), 'important')
+        const adjusted = adjustColorForContrastInternal(fgRgb, effectiveBg, palette, adjustCache)
+        writeEls.push(el)
+        writeProps.push('color')
+        writeValues.push(rgbToCss(adjusted))
         effectiveColor = adjusted
+        elWroteColor = true
         adjustedCount++
       } else {
         effectiveColor = fgRgb
@@ -968,24 +2010,60 @@ export function normalizeEmailDarkMode(root: HTMLElement, palette: DarkModePalet
       effectiveColor = compositeOver(fgRgba, effectiveBg)
     }
 
-    if (el.tagName === 'BLOCKQUOTE' || BORDER_CONTAINER_TAGS.has(el.tagName)) {
-      fixLowContrastBorder(el, computed, effectiveBg, palette)
+    if (!useFastPath && (tag === 'BLOCKQUOTE' || BORDER_CONTAINER_TAGS.has(tag))) {
+      collectLowContrastBorderWrites(el, computed, effectiveBg, borderCss, writeEls, writeProps, writeValues)
     }
 
+    const nextParentColorMutated = elRawColor !== null
+      ? !rgbMatchesRgba(effectiveColor, elRawColor)
+      : elWroteColor || parentColorMutated
+
     // Push children in reverse order so we process DOM in document order
-    const children: HTMLElement[] = []
-    for (let child = el.firstElementChild; child; child = child.nextElementSibling) {
-      if (child instanceof HTMLElement) children.push(child)
-    }
-    for (let i = children.length - 1; i >= 0; i--) {
-      stack.push({
-        el: children[i],
-        parentBg: effectiveBg,
-        parentColor: effectiveColor,
-        parentInsideBgImage: effectiveInsideBgImage
-      })
+    const firstChild = el.firstElementChild
+    if (firstChild) {
+      const children: HTMLElement[] = []
+      for (let child: Element | null = firstChild; child; child = child.nextElementSibling) {
+        if (child instanceof HTMLElement) children.push(child)
+      }
+      for (let i = children.length - 1; i >= 0; i--) {
+        stack.push({
+          el: children[i],
+          parentBg: effectiveBg,
+          parentColor: effectiveColor,
+          parentRawColor: elRawColor,
+          parentColorMutated: nextParentColorMutated,
+          parentInsideBgImage: effectiveInsideBgImage,
+          insideBorderedTable: nextInsideBorderedTable
+        })
+      }
     }
   }
+
+  // Phase 2: Record original inline styles and apply all queued style mutations in one contiguous batch
+  const originals: OriginalInlineStyleEntry[] = new Array(writeEls.length)
+  const cachedWrites: QueuedStyleWrite[] = new Array(writeEls.length)
+  for (let i = 0; i < writeEls.length; i++) {
+    const el = writeEls[i]
+    const prop = writeProps[i]
+    const value = writeValues[i]
+    originals[i] = {
+      el,
+      prop,
+      originalValue: el.style.getPropertyValue(prop),
+      originalPriority: el.style.getPropertyPriority(prop)
+    }
+    cachedWrites[i] = { el, prop, value }
+    el.style.setProperty(prop, value, 'important')
+  }
+
+  rootDarkModeState.set(root, {
+    applied: true,
+    paletteKey,
+    originals,
+    cachedWrites,
+    adjustedCount,
+    firstChild: root.firstElementChild
+  })
 
   return adjustedCount
 }

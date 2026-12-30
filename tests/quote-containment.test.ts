@@ -35,6 +35,8 @@ describe('quoted mail stays inside its own block', () => {
     ['a negative margin shorthand', 'margin:-500px 0 0 0'],
     ['a negative margin written as a sum', 'margin-top:calc(0px - 500px)'],
     ['a transform', 'transform:translateY(-500px)'],
+    ['a vendor-prefixed transform', '-webkit-transform:translateY(-500px)'],
+    ['uppercase forbidden properties', 'POSITION:absolute;TOP:0;MARGIN-TOP:-200px;TRANSFORM:translateY(-100px)'],
     ['a float', 'float:left'],
     ['an escaped property name', 'posit\\69on:absolute;t\\6fp:0'],
     ['a property split by a comment', 'position/**/:absolute']
@@ -51,14 +53,14 @@ describe('quoted mail stays inside its own block', () => {
       '<tr><td style="padding:8px;border:1px solid #ccc;font-family:Georgia, serif;font-size:15px;color:#336699;text-align:center">Cell</td></tr>' +
       '</table><p style="margin:0 0 12px 0;font-weight:bold">Para</p><img src="cid:logo" width="120" style="display:block">'
     const quoted = buildQuotedMessageContext(message(html), 'Hello').bodyHtml
-    expect(quoted).toContain('width: 600px')
+    expect(quoted).toMatch(/width:\s*600px/)
     expect(quoted).toContain('background-color')
-    expect(quoted).toContain('padding: 8px')
-    expect(quoted).toContain('font-family: Georgia, serif')
-    expect(quoted).toContain('font-size: 15px')
-    expect(quoted).toContain('text-align: center')
-    expect(quoted).toMatch(/margin: 0(?:px)? 0(?:px)? 12px/)
-    expect(quoted).toContain('font-weight: bold')
+    expect(quoted).toMatch(/padding:\s*8px/)
+    expect(quoted).toMatch(/font-family:\s*Georgia, serif/)
+    expect(quoted).toMatch(/font-size:\s*15px/)
+    expect(quoted).toMatch(/text-align:\s*center/)
+    expect(quoted).toMatch(/margin:\s*0(?:px)? 0(?:px)? 12px/)
+    expect(quoted).toMatch(/font-weight:\s*bold/)
     expect(quoted).toContain('src="cid:logo"')
     expect(quoted).toContain('Cell')
   })
