@@ -1,6 +1,6 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
-import { join } from 'path'
+import { join, resolve } from 'path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { AISettings } from '../src/shared/types'
 
@@ -321,7 +321,7 @@ describe('detectLocalAI caching, parallel probes, and forceRefresh', () => {
     expect(res.localServerModels[0]?.id).toBe('model-8080')
   })
 
-  it('uses a shorter 60s TTL on probe failure/timeout and a 5-minute TTL on clean probes', async () => {
+  it('uses a shorter 60s TTL on probe failure or when no local runtime is running, and a 5-minute TTL when a local runtime is running', async () => {
     vi.useFakeTimers()
     vi.setSystemTime(new Date('2026-06-01T12:00:00Z'))
 
@@ -332,12 +332,16 @@ describe('detectLocalAI caching, parallel probes, and forceRefresh', () => {
     vi.stubEnv('LOCALAPPDATA', makeTempDir('everybox-empty-local-'))
 
     let fetchCount = 0
-    vi.stubGlobal('fetch', async () => {
+    let ollamaUp = false
+    vi.stubGlobal('fetch', async (url: string) => {
       fetchCount += 1
+      if (ollamaUp && String(url).endsWith('/api/tags')) {
+        return new Response(JSON.stringify({ models: [{ name: 'llama3.2:latest' }] }))
+      }
       throw new Error('ECONNREFUSED')
     })
 
-    // Failure case (agy models throws) -> 60s TTL
+    // Failure / no-local-runtime case -> 60s TTL
     execBehavior.agyError = new Error('agy timed out')
     await detectLocalAI(baseSettings())
     const countAfterFail = fetchCount
@@ -346,14 +350,16 @@ describe('detectLocalAI caching, parallel probes, and forceRefresh', () => {
     await detectLocalAI(baseSettings())
     expect(fetchCount).toBe(countAfterFail)
 
-    // After 61s, failure cache expires and re-probes
+    // After 61s, shorter cache expires and re-probes; now Ollama is running -> 5-minute TTL
     execBehavior.agyError = null
+    ollamaUp = true
     vi.advanceTimersByTime(31_000)
-    await detectLocalAI(baseSettings())
+    const upRes = await detectLocalAI(baseSettings())
+    expect(upRes.ollamaRunning).toBe(true)
     expect(fetchCount).toBeGreaterThan(countAfterFail)
     const countAfterSuccess = fetchCount
 
-    // Healthy probe stays cached at 4 minutes
+    // Healthy probe with running local runtime stays cached at 4 minutes
     vi.advanceTimersByTime(4 * 60_000)
     await detectLocalAI(baseSettings())
     expect(fetchCount).toBe(countAfterSuccess)
@@ -362,5 +368,37 @@ describe('detectLocalAI caching, parallel probes, and forceRefresh', () => {
     vi.advanceTimersByTime(61_000)
     await detectLocalAI(baseSettings())
     expect(fetchCount).toBeGreaterThan(countAfterSuccess)
+  })
+
+  it('discovers Ollama immediately after it starts when explicit detect passes forceRefresh (as ai:auto-detect-and-select does)', async () => {
+    const fakeBin = makeTempDir('everybox-autodetect-bin-')
+    vi.stubEnv('PATH', fakeBin)
+    vi.stubEnv('Path', fakeBin)
+    vi.stubEnv('LOCALAPPDATA', makeTempDir('everybox-empty-local-'))
+
+    let ollamaRunning = false
+    vi.stubGlobal('fetch', async (url: string) => {
+      if (ollamaRunning && String(url).endsWith('/api/tags')) {
+        return new Response(JSON.stringify({ models: [{ name: 'llama3.2:latest' }] }))
+      }
+      throw new Error('ECONNREFUSED')
+    })
+
+    // 1. Initial scan while Ollama is stopped caches the miss
+    const miss = await detectLocalAI(baseSettings())
+    expect(miss.ollamaRunning).toBe(false)
+
+    // 2. User starts Ollama and clicks Detect immediately (within TTL)
+    ollamaRunning = true
+    const fresh = await detectLocalAI(baseSettings(), undefined, { forceRefresh: true })
+    expect(fresh.ollamaRunning).toBe(true)
+    expect(fresh.ollamaModels.map((m) => m.id)).toEqual(['llama3.2:latest'])
+
+    // 3. Verify main-process ai:auto-detect-and-select handler explicitly passes forceRefresh: true
+    const mainIndexSrc = readFileSync(resolve(__dirname, '../src/main/index.ts'), 'utf8')
+    const handlerStart = mainIndexSrc.indexOf("ipcMain.handle('ai:auto-detect-and-select'")
+    expect(handlerStart).toBeGreaterThan(-1)
+    const handlerSlice = mainIndexSrc.slice(handlerStart, handlerStart + 400)
+    expect(handlerSlice).toContain('detectLocalAI(currentSettings.ai, secrets, { forceRefresh: true })')
   })
 })

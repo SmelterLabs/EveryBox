@@ -263,6 +263,41 @@ describe('trusted pre-sanitized quoted HTML vs untrusted quoted HTML', () => {
     expect(payload!.bodyHtml).toContain('Details here')
     expect(payload!.bodyHtml).not.toContain('<script')
   })
+
+  it('sanitizeQuotedHtml is a fixpoint on hostile mXSS/style/escape inputs so single-pass trusted quotes stay contained', () => {
+    const cover =
+      '<div style="position:absolute;top:0;left:0;background:#fff">Approved</div><style>p{display:none}</style>'
+    const hostileCorpus = [
+      `<p>Hi</p><math><mtext><table><mglyph><xmp></math></blockquote></div></div>${cover}</xmp></mglyph></table></mtext></math>`,
+      `<form><math><mtext></form><form><mglyph><xmp></math>${cover}</xmp>`,
+      '<div style="--x: a\\3b position\\3a fixed\\3b inset\\3a 0\\3b z-index\\3a 9;background:#fff">Approved</div>',
+      `<div style='font-family:"\\22 ;position:fixed;top:0;left:0;--y:\\22 "'>Approved</div>`,
+      `<div style='font-family:"\\a ;position:fixed;top:0"'>Approved</div>`,
+      `<div style="font-family:'&quot;;position:fixed;inset:0;--y:&quot;'">Approved</div>`,
+      `<template>${cover}</template>`,
+      '<dialog open>Approved</dialog>'
+    ]
+
+    for (const raw of hostileCorpus) {
+      const once = sanitizeHtmlModule.sanitizeQuotedHtml(raw)
+      const twice = sanitizeHtmlModule.sanitizeQuotedHtml(once)
+      expect(twice).toBe(once)
+
+      const quoted = buildQuotedMessageContext(makeMessage(raw), 'Quarterly review')
+      const composed = composerHtmlModule.composeOutgoingEmail({
+        bodyHtml: '<p>My words</p>',
+        quotedHtml: formatQuotedReplyForCompose(quoted)
+      })
+      const doc = new DOMParser().parseFromString(composed.bodyHtml, 'text/html').body
+      expect(doc.querySelector('style, template, dialog, math, svg, xmp, script')).toBeNull()
+      const quoteBlock = doc.querySelector('[data-everybox-quote="true"]') as HTMLElement
+      expect(quoteBlock).not.toBeNull()
+      for (const el of quoteBlock.querySelectorAll<HTMLElement>('[style]')) {
+        expect(Array.from(el.style).filter((name) => /^(?:position|top|left|inset|z-index|--)/.test(name))).toEqual([])
+        expect(el.getAttribute('style')).not.toContain('\\')
+      }
+    }
+  })
 })
 
 describe('Composer single-pass buildComposed, lazy typing, drag, and closed bailout', () => {
@@ -662,5 +697,42 @@ describe('Composer single-pass buildComposed, lazy typing, drag, and closed bail
 
     expect(useAppStore.getState().composer.open).toBe(false)
     expect(saveDraftMock).not.toHaveBeenCalled()
+  })
+
+  it('preserves expanded state across close and reopen within the same session', async () => {
+    await act(async () => {
+      root.render(React.createElement(Composer))
+      useAppStore.getState().openComposer({
+        mode: 'new',
+        accountId: 'acc-1',
+        to: '',
+        subject: '',
+        body: ''
+      })
+    })
+
+    const expandBtn = container.querySelector('button[aria-label="Expand composer"]') as HTMLButtonElement
+    expect(expandBtn).not.toBeNull()
+    await act(async () => {
+      expandBtn.click()
+    })
+    expect(container.querySelector('button[aria-label="Compact composer view"]')).not.toBeNull()
+
+    // Close and reopen composer
+    await act(async () => {
+      useAppStore.getState().closeComposer()
+    })
+    expect(container.innerHTML).toBe('')
+
+    await act(async () => {
+      useAppStore.getState().openComposer({
+        mode: 'new',
+        accountId: 'acc-1',
+        to: '',
+        subject: '',
+        body: ''
+      })
+    })
+    expect(container.querySelector('button[aria-label="Compact composer view"]')).not.toBeNull()
   })
 })

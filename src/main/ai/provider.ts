@@ -1403,7 +1403,12 @@ export async function detectLocalAI(
       }
     }
 
-    const ttlMs = hadFailure ? DETECT_LOCAL_AI_FAILURE_TTL_MS : DETECT_LOCAL_AI_TTL_MS
+    const hasRunningLocalRuntime =
+      status.localServerRunning || status.ollamaRunning || status.lmStudioRunning
+    const ttlMs =
+      hadFailure || !hasRunningLocalRuntime
+        ? DETECT_LOCAL_AI_FAILURE_TTL_MS
+        : DETECT_LOCAL_AI_TTL_MS
     detectLocalAICache.set(cacheKey, { status, expiresAt: Date.now() + ttlMs })
     return status
   })()

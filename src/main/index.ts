@@ -2396,7 +2396,7 @@ function registerIpc(): void {
   )
   ipcMain.handle('ai:auto-detect-and-select', async (event) => {
     const currentSettings = db.getSettings()
-    const status = await detectLocalAI(currentSettings.ai, secrets)
+    const status = await detectLocalAI(currentSettings.ai, secrets, { forceRefresh: true })
     const picked = selectFirstRunningLocalAI(status, currentSettings.ai)
     if (picked) {
       if (!(await confirmLocalAi(picked, (opts) => confirmInMainProcess(event.sender, opts)))) {

@@ -540,11 +540,15 @@ function serializeDraftMetadata(state: {
 
 export const Composer: React.FC = () => {
   const open = useAppStore((s) => s.composer.open)
+  const [expanded, setExpanded] = useState(false)
   if (!open) return null
-  return <ComposerDialog />
+  return <ComposerDialog expanded={expanded} setExpanded={setExpanded} />
 }
 
-const ComposerDialog: React.FC = () => {
+const ComposerDialog: React.FC<{
+  expanded: boolean
+  setExpanded: React.Dispatch<React.SetStateAction<boolean>>
+}> = ({ expanded, setExpanded }) => {
   const {
     composer,
     accounts,
@@ -588,7 +592,6 @@ const ComposerDialog: React.FC = () => {
   const [hasBodyText, setHasBodyText] = useState(() => Boolean(composer.body.trim()))
   const [hasEditorInput, setHasEditorInput] = useState(false)
   const [attachments, setAttachments] = useState<ComposerAttachment[]>(composer.attachments || [])
-  const [expanded, setExpanded] = useState(false)
   const isMinimized = Boolean(composer.minimized)
   const wasMinimizedRef = useRef(false)
 
