@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react'
+import { useShallow } from 'zustand/react/shallow'
 import {
   ArrowUpCircle,
   ChevronDown,
@@ -30,6 +31,12 @@ import { UpdatesTab } from './settings/UpdatesTab'
 import type { CompanionStatus, SettingsTabId } from './settings/types'
 
 export const SettingsModal: React.FC = () => {
+  const settingsOpen = useAppStore((s) => s.settingsOpen)
+  if (!settingsOpen) return null
+  return <SettingsModalContent />
+}
+
+const SettingsModalContent: React.FC = () => {
   const {
     settingsOpen,
     settingsInitialTab,
@@ -48,11 +55,33 @@ export const SettingsModal: React.FC = () => {
     checkingForUpdates,
     checkForUpdates,
     openUpdateDialog
-  } = useAppStore()
+  } = useAppStore(
+    useShallow((s) => ({
+      settingsOpen: s.settingsOpen,
+      settingsInitialTab: s.settingsInitialTab,
+      settingsInitialSection: s.settingsInitialSection,
+      closeSettings: s.closeSettings,
+      settings: s.settings,
+      accounts: s.accounts,
+      snippets: s.snippets,
+      saveSettings: s.saveSettings,
+      setDefaultSendingAccount: s.setDefaultSendingAccount,
+      refreshAll: s.refreshAll,
+      showToast: s.showToast,
+      appVersion: s.appVersion,
+      versionInfo: s.versionInfo,
+      updateStatus: s.updateStatus,
+      checkingForUpdates: s.checkingForUpdates,
+      checkForUpdates: s.checkForUpdates,
+      openUpdateDialog: s.openUpdateDialog
+    }))
+  )
 
   const [tab, setTab] = useState<SettingsTabId>(settingsInitialTab)
   const [appearanceExpanded, setAppearanceExpanded] = useState(true)
-  const [draft, setDraft] = useState<AppSettings | null>(settings)
+  const [draft, setDraft] = useState<AppSettings | null>(() =>
+    settings ? JSON.parse(JSON.stringify(settings)) : null
+  )
   const [recordingShortcut, setRecordingShortcut] = useState(false)
 
   // Desktop Companion Bridge status (shared by Phone Sync and Updates tabs)
@@ -68,17 +97,26 @@ export const SettingsModal: React.FC = () => {
   }, [])
 
   useEffect(() => {
-    if (settingsOpen) {
-      void refreshCompanionStatus()
-    }
-  }, [settingsOpen, refreshCompanionStatus])
+    void refreshCompanionStatus()
+  }, [refreshCompanionStatus])
 
-  // Local AI detection
+  // Local AI detection (lazy: only runs when the AI tab is active, or on explicit Refresh)
   const [localAI, setLocalAI] = useState<LocalAIStatus | null>(null)
   const [scanningAI, setScanningAI] = useState(false)
+  const aiDetectedForSessionRef = useRef(false)
+  const draftRef = useRef(draft)
+  draftRef.current = draft
+  const settingsRef = useRef(settings)
+  settingsRef.current = settings
 
   const runLocalAIDetection = useCallback(
-    async (overrides?: { localOpenAiUrl?: string; ollamaUrl?: string; lmStudioUrl?: string }) => {
+    async (overrides?: {
+      localOpenAiUrl?: string
+      ollamaUrl?: string
+      lmStudioUrl?: string
+      forceRefresh?: boolean
+      force?: boolean
+    }) => {
       setScanningAI(true)
       try {
         const res = await window.glassmail.detectLocalAI(overrides)
@@ -129,11 +167,10 @@ export const SettingsModal: React.FC = () => {
   // MCP config
   const [mcpConfigJson, setMcpConfigJson] = useState('')
 
-  const wasOpenRef = useRef(false)
   const dialogRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
-    if (!settingsOpen || recordingShortcut) return
+    if (recordingShortcut) return
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault()
@@ -142,34 +179,40 @@ export const SettingsModal: React.FC = () => {
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [settingsOpen, recordingShortcut, closeSettings])
+  }, [recordingShortcut, closeSettings])
 
   useEffect(() => {
-    if (settingsOpen && !wasOpenRef.current) {
-      setTab(settingsInitialTab)
-      setDraft(settings ? JSON.parse(JSON.stringify(settings)) : null)
-      requestAnimationFrame(() => {
-        dialogRef.current?.focus()
-      })
-      void runLocalAIDetection(
-        settings
-          ? {
-              localOpenAiUrl: settings.ai.localOpenAiUrl,
-              ollamaUrl: settings.ai.ollamaUrl,
-              lmStudioUrl: settings.ai.lmStudioUrl
-            }
-          : undefined
-      )
-      void window.glassmail.getMcpConfig().then(setMcpConfigJson)
-    }
-    wasOpenRef.current = settingsOpen
-  }, [settingsOpen, settingsInitialTab, settings, runLocalAIDetection])
+    setTab(settingsInitialTab)
+  }, [settingsInitialTab])
 
   useEffect(() => {
-    if (settingsOpen && settings) {
+    requestAnimationFrame(() => {
+      dialogRef.current?.focus()
+    })
+    void window.glassmail.getMcpConfig().then(setMcpConfigJson)
+  }, [])
+
+  // Only probe local AI when the AI Providers tab is actually opened
+  useEffect(() => {
+    if (tab !== 'ai' || aiDetectedForSessionRef.current) return
+    aiDetectedForSessionRef.current = true
+    const current = draftRef.current || settingsRef.current
+    void runLocalAIDetection(
+      current
+        ? {
+            localOpenAiUrl: current.ai.localOpenAiUrl,
+            ollamaUrl: current.ai.ollamaUrl,
+            lmStudioUrl: current.ai.lmStudioUrl
+          }
+        : undefined
+    )
+  }, [tab, runLocalAIDetection])
+
+  useEffect(() => {
+    if (settings) {
       setDraft(JSON.parse(JSON.stringify(settings)))
     }
-  }, [settingsOpen, settings])
+  }, [settings])
 
   const updateAndSave = useCallback(
     async (next: AppSettings): Promise<boolean> => {

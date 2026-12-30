@@ -884,8 +884,9 @@ export interface AIStreamEvent {
   requestId: string
   kind: 'assistant' | 'draft'
   delta: string
-  accumulated: string
+  accumulated?: string
   done?: boolean
+  error?: string
 }
 
 export interface AssistantResponse {
