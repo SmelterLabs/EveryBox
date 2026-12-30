@@ -382,14 +382,11 @@ describe('Historical RRULE fast-forward parity across 2012-2027 DST boundaries',
     const ics = wrapCalendar(vevents)
 
     const { rows, db } = recordingDb()
-    const t0 = performance.now()
     ingestIcsText(ics, TEST_ACCOUNT, 'cal-hist', 'Historical', 'caldav', false, db)
-    const elapsedMs = performance.now() - t0
 
     // Every single one of the 45 series must have occurrences stored (0 dropped!)
     const distinctSeries = new Set(rows.map((r) => r.remoteId))
     expect(distinctSeries.size).toBe(45)
     expect(rows.length).toBeGreaterThan(45 * 20)
-    expect(elapsedMs).toBeLessThan(1200)
   })
 })

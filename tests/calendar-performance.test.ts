@@ -7,6 +7,7 @@ import {
   configureRegion,
   formatHourLabel,
   formatMinuteOfDay,
+  getCachedDateTimeFormat,
   regionLocale,
   weekdayName
 } from '../src/shared/region'
@@ -183,6 +184,43 @@ describe('Cached Intl calendar formatters', () => {
     }
 
     expect(dtfSpy).not.toHaveBeenCalled()
+  })
+
+  it('invalidates cached formatters automatically when the runtime time zone changes', () => {
+    const originalTz = process.env.TZ
+    const utcTs = Date.UTC(2026, 6, 15, 22, 30, 0) // 22:30 UTC -> different local date/time across zones
+    const headerOpts: Intl.DateTimeFormatOptions = {
+      weekday: 'long',
+      month: 'long',
+      day: 'numeric',
+      year: 'numeric'
+    }
+    try {
+      configureRegion({ dateFormat: 'system' }, 'en-US')
+
+      process.env.TZ = 'America/Chicago'
+      expect(formatTimeShort(utcTs)).toBe(baselineFormatTimeShort(utcTs, 'en-US'))
+      expect(getCachedDateTimeFormat('en-US', 'tz-test-header', headerOpts).format(new Date(utcTs))).toBe(
+        new Date(utcTs).toLocaleDateString('en-US', headerOpts)
+      )
+
+      // Move to Asia/Tokyo without calling configureRegion (crosses midnight to July 16, 07:30)
+      process.env.TZ = 'Asia/Tokyo'
+      expect(formatTimeShort(utcTs)).toBe(baselineFormatTimeShort(utcTs, 'en-US'))
+      expect(getCachedDateTimeFormat('en-US', 'tz-test-header', headerOpts).format(new Date(utcTs))).toBe(
+        new Date(utcTs).toLocaleDateString('en-US', headerOpts)
+      )
+
+      // Move to Europe/London without calling configureRegion (July 15, 23:30 BST)
+      process.env.TZ = 'Europe/London'
+      expect(formatTimeShort(utcTs)).toBe(baselineFormatTimeShort(utcTs, 'en-US'))
+      expect(getCachedDateTimeFormat('en-US', 'tz-test-header', headerOpts).format(new Date(utcTs))).toBe(
+        new Date(utcTs).toLocaleDateString('en-US', headerOpts)
+      )
+    } finally {
+      if (originalTz === undefined) delete process.env.TZ
+      else process.env.TZ = originalTz
+    }
   })
 })
 

@@ -55,6 +55,9 @@ function usableLocale(locale: string | undefined): string | undefined {
 
 const DEFAULT_LOCALE_KEY = '__default__'
 const MAX_CACHED_LOCALES = 32
+// Fixed winter and summer UTC instants used to detect live OS/process timezone changes without constructing Intl formatters
+const REF_WINTER_DATE = new Date(Date.UTC(2023, 0, 1))
+const REF_SUMMER_DATE = new Date(Date.UTC(2023, 6, 1))
 
 interface LocaleFormatCache {
   hourFormatter: Intl.DateTimeFormat
@@ -71,6 +74,11 @@ const localeFormatCaches = new Map<string, LocaleFormatCache>()
 const firstDayCache = new Map<string, number>()
 let lastFormatLocaleKey: string | null = null
 let lastFormatCache: LocaleFormatCache | null = null
+let cachedTzSignature: number | null = null
+
+function currentTzSignature(): number {
+  return REF_WINTER_DATE.getTimezoneOffset() * 4096 + REF_SUMMER_DATE.getTimezoneOffset()
+}
 
 function clearFormatCaches(): void {
   localeFormatCaches.clear()
@@ -80,6 +88,11 @@ function clearFormatCaches(): void {
 }
 
 function getLocaleFormatCache(locale: string | undefined): LocaleFormatCache {
+  const tzSig = currentTzSignature()
+  if (cachedTzSignature !== tzSig) {
+    clearFormatCaches()
+    cachedTzSignature = tzSig
+  }
   const key = locale === undefined ? DEFAULT_LOCALE_KEY : locale
   if (key === lastFormatLocaleKey && lastFormatCache !== null) {
     return lastFormatCache
