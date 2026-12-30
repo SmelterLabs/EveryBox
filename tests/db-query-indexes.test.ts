@@ -1005,11 +1005,12 @@ describe('multi-account IN(...) planner trap in listThreads and searchThreads', 
     expect(searchEnabledQ.plan).toContain('SCAN t USING INDEX idx_threads_date')
     expect(searchEnabledQ.plan).not.toContain('TEMP B-TREE')
 
-    // 5. Single-account solo view -> keeps indexed t.account_id = ?
+    // 5. Single-account solo view -> keeps indexed t.account_id = ? on idx_threads_account_folder_received (no TEMP B-TREE)
     const soloInbox = captureQueries(() => db.listThreads({ mailbox: 'inbox', accountIds: ['acc-1'] }))
     const soloInboxQ = soloInbox.queries.find((q) => q.sql.includes("t.folder_role = 'inbox'"))!
     expect(soloInboxQ.sql).toContain('t.account_id = ?')
     expect(soloInboxQ.sql).not.toContain('+t.account_id')
-    expect(soloInboxQ.plan).toContain('idx_threads_account_folder_date (account_id=? AND folder_role=?)')
+    expect(soloInboxQ.plan).toContain('idx_threads_account_folder_received (account_id=? AND folder_role=?)')
+    expect(soloInboxQ.plan).not.toContain('TEMP B-TREE')
   })
 })

@@ -344,16 +344,27 @@ describe('Consolidated getMailboxCounts and optimized listThreads', () => {
     expect(acc2Counts.scheduled).toBe(0)
   })
 
-  it('answers the counts and the message id list from indexes, without reading message rows', () => {
+  it('answers the counts and the message id list from covering indexes, without reading table rows', () => {
     const raw = (db as unknown as { db: import('node:sqlite').DatabaseSync }).db
     const prepare = vi.spyOn(raw, 'prepare')
     db.getMailboxCounts(['acc-1', 'acc-2'])
     db.getCachedMessageIds('acc-1')
-    const statements = prepare.mock.calls.map(([sql]) => sql).filter((sql) => /FROM messages\b/.test(sql))
+    const allSql = prepare.mock.calls.map(([sql]) => sql)
     prepare.mockRestore()
 
-    expect(statements).toHaveLength(2)
-    for (const sql of statements) {
+    const countsSql = allSql.filter((sql) => /FROM threads t\b/.test(sql))
+    const msgSql = allSql.filter((sql) => /FROM messages\b/.test(sql))
+    expect(countsSql).toHaveLength(1)
+    expect(msgSql).toHaveLength(1)
+
+    for (const sql of countsSql) {
+      const params = Array.from(sql.matchAll(/\?/g), () => 0)
+      const steps = raw.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...params) as { detail: string }[]
+      const onThreads = steps.map((s) => s.detail).filter((d) => /\bt\b/.test(d))
+      expect(onThreads.length).toBeGreaterThan(0)
+      for (const detail of onThreads) expect(detail).toContain('USING COVERING INDEX idx_threads_counts_cover')
+    }
+    for (const sql of msgSql) {
       const params = Array.from(sql.matchAll(/\?/g), () => 0)
       const steps = raw.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...params) as { detail: string }[]
       const onMessages = steps.map((s) => s.detail).filter((d) => /\bmessages\b/.test(d))
