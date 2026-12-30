@@ -167,6 +167,12 @@ class EveryBoxMailNativeModule : Module() {
       withContext(Dispatchers.IO) { httpsGetWithoutRedirects(url, maxBytes, timeoutMs, publicOnly) }
     }
 
+    AsyncFunction("httpsGetConditionalWithoutRedirects") Coroutine { url: String, maxBytes: Int, timeoutMs: Int, publicOnly: Boolean, ifNoneMatch: String?, ifModifiedSince: String? ->
+      withContext(Dispatchers.IO) {
+        httpsGetWithoutRedirects(url, maxBytes, timeoutMs, publicOnly, ifNoneMatch, ifModifiedSince)
+      }
+    }
+
     AsyncFunction("postJson") Coroutine { url: String, json: String, connectTimeoutMs: Int, timeoutMs: Int, maxBytes: Int, id: String ->
       withContext(Dispatchers.IO) { postJson(url, json, connectTimeoutMs, timeoutMs, maxBytes, id) }
     }

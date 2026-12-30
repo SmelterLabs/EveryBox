@@ -44,7 +44,7 @@ interface SwipeableThreadRowProps {
   /** True once that reminder is due */
   reminderDue?: boolean
   onPress: (thread: MobileThreadItem) => void
-  onLongPress?: () => void
+  onLongPress?: (threadId: string) => void
   onArchive: (threadId: string) => void
   onTrash: (threadId: string) => void
 }
@@ -252,7 +252,7 @@ export const SwipeableThreadRow: React.FC<SwipeableThreadRowProps> = React.memo(
         <Animated.View style={[styles.rowContainer, rowAnimatedStyle]}>
           <Pressable
             onPress={() => onPress(thread)}
-            onLongPress={onLongPress}
+            onLongPress={onLongPress ? () => onLongPress(thread.id) : undefined}
             delayLongPress={260}
             android_ripple={{ color: theme.bgHover }}
             style={[

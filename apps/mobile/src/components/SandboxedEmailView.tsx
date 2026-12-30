@@ -4,7 +4,7 @@ import { WebView } from 'react-native-webview'
 import * as Crypto from 'expo-crypto'
 import { Eye, Moon, Shield, ShieldCheck, Sun } from 'lucide-react-native'
 import { getThemeTokens, type ThemeId } from '@everybox/shared'
-import { buildEmailDocument, linkToOpen } from './emailDocument'
+import { buildEmailDocument, linkToOpen, resolveWebViewHeight } from './emailDocument'
 import { normalizeTrustedSender, senderCanBeTrusted, shouldAllowRemoteImages } from '../data/composeLogic'
 import { useExtrasStore } from '../store/useExtrasStore'
 import { useMobileStore } from '../store/useMobileStore'
@@ -36,8 +36,11 @@ export const SandboxedEmailView: React.FC<SandboxedEmailViewProps> = ({
   const ensureExtrasLoaded = useExtrasStore((s) => s.ensureLoaded)
   useEffect(() => ensureExtrasLoaded(), [ensureExtrasLoaded])
   const [shownOnce, setShownOnce] = useState(false)
+  const [forceLightCanvas, setForceLightCanvas] = useState(false)
+  const [height, setHeight] = useState(140)
   useEffect(() => {
     setShownOnce(false)
+    setHeight(140)
   }, [html])
   // The first message shown after a start can come before the saved settings
   const isDemoMode = useMobileStore((s) => s.isDemoMode)
@@ -53,8 +56,6 @@ export const SandboxedEmailView: React.FC<SandboxedEmailViewProps> = ({
   })
   const canTrustSender =
     senderCanBeTrusted({ senderVerified, folderRole }) && Boolean(normalizeTrustedSender(senderEmail || ''))
-  const [forceLightCanvas, setForceLightCanvas] = useState(false)
-  const [height, setHeight] = useState(140)
 
   const { documentHtml, hadBlockedImages } = useMemo(
     () =>
@@ -165,8 +166,8 @@ export const SandboxedEmailView: React.FC<SandboxedEmailViewProps> = ({
               if (typeof message.link === 'string') {
                 const url = linkToOpen(message.link)
                 if (url) void Linking.openURL(url)
-              } else if (typeof message.height === 'number' && message.height > 40) {
-                setHeight(Math.min(message.height + 16, 24000))
+              } else if (typeof message.height === 'number') {
+                setHeight((prev) => resolveWebViewHeight(prev, message.height!))
               }
             } catch {
               // Ignore malformed postMessage payloads
@@ -223,7 +224,8 @@ const styles = StyleSheet.create({
     fontWeight: '600'
   },
   webviewContainer: {
-    width: '100%'
+    width: '100%',
+    paddingBottom: 16
   },
   webview: {
     width: '100%',
