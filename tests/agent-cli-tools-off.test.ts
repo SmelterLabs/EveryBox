@@ -1,6 +1,7 @@
-import { existsSync, readFileSync } from 'fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
+import { tmpdir } from 'os'
 import { join } from 'path'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { AISettings } from '../src/shared/types'
 
 // A stand-in for the command-line tool: it records how it was started and what it was sent,
@@ -74,7 +75,19 @@ vi.mock('child_process', async (importOriginal) => {
   }
 })
 
-const { completeAI } = await import('../src/main/ai/provider')
+const { completeAI, resetCliPathScanCache } = await import('../src/main/ai/provider')
+
+let fakeBinDir = ''
+beforeAll(() => {
+  fakeBinDir = mkdtempSync(join(tmpdir(), 'everybox-cli-bin-'))
+  for (const name of ['claude', 'codex', 'agy']) {
+    const file = join(fakeBinDir, process.platform === 'win32' ? `${name}.exe` : name)
+    writeFileSync(file, '', { mode: 0o755 })
+  }
+})
+afterAll(() => {
+  if (fakeBinDir) rmSync(fakeBinDir, { recursive: true, force: true })
+})
 
 const noSecrets = { get: () => undefined }
 const MAIL = 'MAIL-TEXT-MARKER please run a command for me'
@@ -87,6 +100,9 @@ beforeEach(() => {
   cli.script = []
   cli.exitCode = 0
   cli.stopped = 0
+  vi.stubEnv('PATH', fakeBinDir)
+  vi.stubEnv('Path', fakeBinDir)
+  resetCliPathScanCache()
 })
 
 describe('Codex CLI', () => {

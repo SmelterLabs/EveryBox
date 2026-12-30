@@ -7,6 +7,7 @@ import type { AutopilotAction, AutopilotCondition, AutopilotRule } from '../../s
 // Windows PowerShell by absolute path, so a powershell.exe planted earlier on PATH or in
 // the working folder is never started instead.
 export const POWERSHELL_EXE = `${process.env.SystemRoot || 'C:\\Windows'}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe`
+export const REG_EXE = `${process.env.SystemRoot || 'C:\\Windows'}\\System32\\reg.exe`
 export const WHERE_EXE = `${process.env.SystemRoot || 'C:\\Windows'}\\System32\\where.exe`
 export const TASKKILL_EXE = `${process.env.SystemRoot || 'C:\\Windows'}\\System32\\taskkill.exe`
 

@@ -86,7 +86,11 @@ const SYNC_INDEXES: [name: string, definition: string][] = [
     'idx_messages_unsubscribe_cover',
     `messages(is_sent, account_id, thread_id, date DESC, from_json, is_draft, folder_role, sender_verified, unsubscribe_url, unsubscribe_mailto) WHERE ${UNSUBSCRIBE_MESSAGE_SQL}`
   ],
-  ['idx_messages_nonempty_bcc', `messages(account_id, thread_id) WHERE ${NONEMPTY_BCC_SQL}`]
+  ['idx_messages_nonempty_bcc', `messages(account_id, thread_id) WHERE ${NONEMPTY_BCC_SQL}`],
+  // Covers date-window analytics and daily volume queries without reading message rows
+  ['idx_messages_date_cover', 'messages(date, account_id, folder_role, is_sent, is_read, thread_id)'],
+  // Covers thread->message id lookups for newest-first common-word FTS search
+  ['idx_messages_thread_id_id', 'messages(thread_id, id)']
 ]
 
 function missingSyncIndexes(db: DatabaseSync): [name: string, definition: string][] {

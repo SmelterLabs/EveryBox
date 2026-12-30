@@ -171,7 +171,7 @@ export const OutlookClassicShell: React.FC<{
   const [summary, setSummary] = useState<ThreadAISummary | null>(null)
   const [loadingSummary, setLoadingSummary] = useState(false)
   const [draftingThreadId, setDraftingThreadId] = useState<string | null>(null)
-  const [draftStreamingText, setDraftStreamingText] = useState('')
+  const [draftStreamRequestId, setDraftStreamRequestId] = useState<string | null>(null)
   const [draftError, setDraftError] = useState<{ message: string; retryable?: boolean } | null>(null)
   const [draftUnconfigured, setDraftUnconfigured] = useState(false)
   const [localPreDraft, setLocalPreDraft] = useState<ThreadPreDraft | null>(null)
@@ -266,28 +266,17 @@ export const OutlookClassicShell: React.FC<{
     setSummary(null)
     setLoadingSummary(false)
     setLocalPreDraft(null)
-    setDraftStreamingText('')
+    setDraftStreamRequestId(null)
     setDraftError(null)
     setDraftUnconfigured(false)
     activeDraftRequestIdRef.current = null
     setShowSnoozeMenu(false)
   }, [selectedThread?.id])
 
-  useEffect(() => {
-    const unsubscribe = window.glassmail?.onAIStream?.((ev) => {
-      if (ev.kind !== 'draft' || ev.requestId !== activeDraftRequestIdRef.current) return
-      if (ev.done) return
-      setDraftStreamingText(ev.accumulated)
-    })
-    return () => {
-      if (typeof unsubscribe === 'function') unsubscribe()
-    }
-  }, [])
-
   const generateAIDraft = async (voiceProfileId?: string) => {
     if (!selectedThread) return
     setDraftError(null)
-    setDraftStreamingText('')
+    setDraftStreamRequestId(null)
     if (isRendererAIUnconfigured(settings?.ai)) {
       setDraftUnconfigured(true)
       return
@@ -296,6 +285,7 @@ export const OutlookClassicShell: React.FC<{
     const threadId = selectedThread.id
     const requestId = `draft-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
     activeDraftRequestIdRef.current = requestId
+    setDraftStreamRequestId(requestId)
     setDraftingThreadId(threadId)
     try {
       const res = await window.glassmail.generatePreDraft({
@@ -326,7 +316,7 @@ export const OutlookClassicShell: React.FC<{
       if (activeDraftRequestIdRef.current === requestId) {
         activeDraftRequestIdRef.current = null
       }
-      setDraftStreamingText('')
+      setDraftStreamRequestId((cur) => (cur === requestId ? null : cur))
       setDraftingThreadId((cur) => (cur === threadId ? null : cur))
     }
   }
@@ -1820,7 +1810,7 @@ export const OutlookClassicShell: React.FC<{
                               settings={settings}
                               preDraft={activePreDraft}
                               loading={loadingDraft}
-                              streamingText={draftStreamingText}
+                              streamRequestId={loadingDraft ? draftStreamRequestId : null}
                               error={draftError}
                               body={editablePreDraftBody}
                               onBodyChange={setEditablePreDraftBody}

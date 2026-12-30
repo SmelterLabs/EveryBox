@@ -1,5 +1,6 @@
 import { formatMinuteOfDay, regionLocale } from '../../../shared/region'
-import React, { useCallback, useEffect, useRef, useState } from 'react'
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useShallow } from 'zustand/react/shallow'
 import {
   AlertCircle,
   Bold,
@@ -19,12 +20,15 @@ import {
   Paperclip,
   RefreshCw,
   Send,
+  Smile,
   Sparkles,
   Trash2,
   X
 } from 'lucide-react'
 import { registerComposerDirtyCheck, registerComposerFlush, useAppStore, type QuotedMessageContext } from '../store/useAppStore'
 import { EmailHtmlBody } from './EmailHtmlBody'
+import { EmojiPicker } from './EmojiPicker'
+import { findEmoticonMatchAtRange, replaceRangeWithText } from '../utils/emoji'
 import {
   composeOutgoingEmail,
   escapeHtmlText,
@@ -40,7 +44,7 @@ import {
   splitDraftHtml
 } from '../utils/composerHtml'
 import { AccountBadge } from './AccountIcon'
-import { formatQuotedReplyHtml, formatQuotedReplyText } from '../utils/replyHelper'
+import { formatQuotedReplyForCompose, formatQuotedReplyText } from '../utils/replyHelper'
 import { modKeyPrefix } from '../utils/platform'
 import {
   COMPOSER_SNIPPET_SHORTCUT,
@@ -513,15 +517,12 @@ export const RecipientChipInput: React.FC<RecipientChipInputProps> = ({
   )
 }
 
-function serializeDraftState(state: {
+function serializeDraftMetadata(state: {
   accountId: string
   to: string[]
   cc: string[]
   bcc: string[]
   subject: string
-  bodyHtml: string
-  bodyText: string
-  restoredQuotedHtml: string
   attachments: ComposerAttachment[]
 }): string {
   return JSON.stringify({
@@ -530,9 +531,6 @@ function serializeDraftState(state: {
     cc: state.cc,
     bcc: state.bcc,
     subject: state.subject,
-    bodyHtml: state.bodyHtml,
-    bodyText: state.bodyText,
-    restoredQuotedHtml: state.restoredQuotedHtml,
     attachments: state.attachments.map((a) => ({
       id: a.id,
       filename: a.filename,
@@ -544,6 +542,16 @@ function serializeDraftState(state: {
 }
 
 export const Composer: React.FC = () => {
+  const open = useAppStore((s) => s.composer.open)
+  const [expanded, setExpanded] = useState(false)
+  if (!open) return null
+  return <ComposerDialog expanded={expanded} setExpanded={setExpanded} />
+}
+
+const ComposerDialog: React.FC<{
+  expanded: boolean
+  setExpanded: React.Dispatch<React.SetStateAction<boolean>>
+}> = ({ expanded, setExpanded }) => {
   const {
     composer,
     accounts,
@@ -557,7 +565,22 @@ export const Composer: React.FC = () => {
     showToast,
     refreshAll,
     queueSendWithUndo
-  } = useAppStore()
+  } = useAppStore(
+    useShallow((s) => ({
+      composer: s.composer,
+      accounts: s.accounts,
+      snippets: s.snippets,
+      settings: s.settings,
+      saveSettings: s.saveSettings,
+      openComposer: s.openComposer,
+      minimizeComposer: s.minimizeComposer,
+      restoreComposer: s.restoreComposer,
+      closeComposer: s.closeComposer,
+      showToast: s.showToast,
+      refreshAll: s.refreshAll,
+      queueSendWithUndo: s.queueSendWithUndo
+    }))
+  )
 
   const [accountId, setAccountId] = useState(composer.accountId)
   const [toChips, setToChips] = useState<string[]>([])
@@ -569,26 +592,43 @@ export const Composer: React.FC = () => {
   const [showCc, setShowCc] = useState(false)
   const [showBcc, setShowBcc] = useState(false)
   const [subject, setSubject] = useState(composer.subject)
-  const [bodyHtml, setBodyHtml] = useState('')
-  const [bodyText, setBodyText] = useState(composer.body)
+  const [hasBodyText, setHasBodyText] = useState(() => Boolean(composer.body.trim()))
+  const [hasEditorInput, setHasEditorInput] = useState(false)
   const [attachments, setAttachments] = useState<ComposerAttachment[]>(composer.attachments || [])
-  const [expanded, setExpanded] = useState(false)
   const isMinimized = Boolean(composer.minimized)
   const wasMinimizedRef = useRef(false)
 
+  // Lazy editor body refs so keystrokes never serialize el.innerHTML or run DOMParser twice per key
+  const bodyHtmlRef = useRef('')
+  const bodyTextRef = useRef(composer.body)
+  const editorHtmlStaleRef = useRef(false)
+  const bodyTextStaleRef = useRef(false)
+  const hasBodyTextRef = useRef(Boolean(composer.body.trim()))
+  const hasEditorInputRef = useRef(false)
+
   // Live autosave status
   const [saveStatus, setSaveStatus] = useState<'idle' | 'saving' | 'saved' | 'restored'>('idle')
+  const saveStatusRef = useRef<'idle' | 'saving' | 'saved' | 'restored'>('idle')
+  const updateSaveStatus = useCallback((next: 'idle' | 'saving' | 'saved' | 'restored') => {
+    if (saveStatusRef.current === next) return
+    saveStatusRef.current = next
+    setSaveStatus(next)
+  }, [])
   const hydratedRef = useRef(false)
-  const initialDraftSignatureRef = useRef<string | null>(null)
+  const initialDraftMetaSigRef = useRef<string | null>(null)
+  const initialBodyHtmlRef = useRef<string | null>(null)
+  const initialRestoredQuotedHtmlRef = useRef<string | null>(null)
   const autosaveTimerRef = useRef<number | null>(null)
   const skipAutosaveRestoreKeyRef = useRef<string | null>(null)
 
   // Rich-text editor + To input ref + active formatting indicators + inline link popover
   const editorRef = useRef<HTMLDivElement | null>(null)
   const dragFromEditorRef = useRef(false)
+  const isComposingRef = useRef(false)
   const toInputRef = useRef<HTMLInputElement | null>(null)
   const savedRangeRef = useRef<Range | null>(null)
   const [fmtActive, setFmtActive] = useState({ bold: false, italic: false, list: false })
+  const fmtActiveRef = useRef({ bold: false, italic: false, list: false })
   const [showLinkPopover, setShowLinkPopover] = useState(false)
   const [linkUrl, setLinkUrl] = useState('https://')
   const [linkLabel, setLinkLabel] = useState('')
@@ -605,6 +645,7 @@ export const Composer: React.FC = () => {
   const [showAccountMenu, setShowAccountMenu] = useState(false)
   const [showSnippets, setShowSnippets] = useState(false)
   const [showSchedule, setShowSchedule] = useState(false)
+  const [showEmojiPicker, setShowEmojiPicker] = useState(false)
 
   // AI Writer bar
   const [aiPrompt, setAiPrompt] = useState('')
@@ -625,6 +666,16 @@ export const Composer: React.FC = () => {
 
   // Everything written into the editor goes through here: the page loads whatever images it shows
   const [hasHeldImages, setHasHeldImages] = useState(false)
+  const hasHeldImagesRef = useRef(false)
+  const scheduleAutosaveRef = useRef<() => void>(() => {})
+
+  const clearPendingAutosaveTimer = useCallback(() => {
+    if (autosaveTimerRef.current) {
+      window.clearTimeout(autosaveTimerRef.current)
+      autosaveTimerRef.current = null
+    }
+  }, [])
+
   const editorView = (html: string): string =>
     useAppStore.getState().settings?.privacy?.blockRemoteImages === false ? html : holdWebImages(html)
   const showInEditor = useCallback((html: string) => {
@@ -632,25 +683,64 @@ export const Composer: React.FC = () => {
     if (!el) return
     const view = editorView(html)
     if (el.innerHTML !== view) el.innerHTML = view
-    setHasHeldImages(Boolean(el.querySelector(HELD_IMAGE_SELECTOR)))
+    const nextHasHeld =
+      view.includes('data-held-src') && Boolean(el.querySelector(HELD_IMAGE_SELECTOR))
+    hasHeldImagesRef.current = nextHasHeld
+    setHasHeldImages(nextHasHeld)
   }, [])
 
-  const setEditorHtml = useCallback((html: string) => {
-    const clean = sanitizeRichHtml(html)
-    setBodyHtml(clean)
-    setBodyText(extractPlainTextFromHtml(clean))
-    showInEditor(clean)
+  const readBodyHtml = useCallback((): string => {
+    if (editorHtmlStaleRef.current) {
+      const el = editorRef.current
+      if (el) {
+        const rawHtml = el.innerHTML
+        bodyHtmlRef.current = releaseWebImages(rawHtml)
+        const nextHasHeld =
+          rawHtml.includes('data-held-src') && Boolean(el.querySelector(HELD_IMAGE_SELECTOR))
+        hasHeldImagesRef.current = nextHasHeld
+        setHasHeldImages(nextHasHeld)
+      }
+      editorHtmlStaleRef.current = false
+      bodyTextStaleRef.current = true
+    }
+    return bodyHtmlRef.current
   }, [])
+
+  const readBodyText = useCallback((): string => {
+    const html = readBodyHtml()
+    if (bodyTextStaleRef.current) {
+      bodyTextRef.current = extractPlainTextFromHtml(html)
+      bodyTextStaleRef.current = false
+    }
+    return bodyTextRef.current
+  }, [readBodyHtml])
+
+  const setEditorHtml = useCallback(
+    (html: string) => {
+      const clean = sanitizeRichHtml(html)
+      const plain = extractPlainTextFromHtml(clean)
+      bodyHtmlRef.current = clean
+      bodyTextRef.current = plain
+      editorHtmlStaleRef.current = false
+      bodyTextStaleRef.current = false
+      const nextHasText = Boolean(plain.trim())
+      hasBodyTextRef.current = nextHasText
+      setHasBodyText(nextHasText)
+      hasEditorInputRef.current = true
+      setHasEditorInput(true)
+      showInEditor(clean)
+      scheduleAutosaveRef.current()
+    },
+    [showInEditor]
+  )
 
   // Hydrate composer when opened (restoring unsaved SQLite autosave if present)
   useEffect(() => {
-    if (!composer.open) {
-      hydratedRef.current = false
-      initialDraftSignatureRef.current = null
-      return
-    }
+    clearPendingAutosaveTimer()
     hydratedRef.current = false
-    initialDraftSignatureRef.current = null
+    initialDraftMetaSigRef.current = null
+    initialBodyHtmlRef.current = null
+    initialRestoredQuotedHtmlRef.current = null
     let cancelled = false
 
     const skipAutosaveRestoreKey = skipAutosaveRestoreKeyRef.current
@@ -715,27 +805,36 @@ export const Composer: React.FC = () => {
         // Replies and forwards of a conversation share one autosave: the original's files belong to the
         // forward being opened, never to a reply
         finalAttachments = [...initAttachments, ...(saved.attachments || []).filter((a) => !a.forwardOf)]
-        setSaveStatus('restored')
+        updateSaveStatus('restored')
       } else {
-        setSaveStatus('idle')
+        updateSaveStatus('idle')
       }
 
       const finalAccount = accounts.find((a) => a.id === finalAccountId) || accounts[0]
       const finalPlainText = extractPlainTextFromHtml(finalHtml)
-      initialDraftSignatureRef.current =
-        composer.draftThreadId || composer.draftRemoteId
-          ? serializeDraftState({
-              accountId: finalAccountId,
-              to: finalTo,
-              cc: finalCc,
-              bcc: finalBcc,
-              subject: finalSubject,
-              bodyHtml: finalHtml,
-              bodyText: finalPlainText,
-              restoredQuotedHtml: finalRestoredQuote,
-              attachments: finalAttachments
-            })
-          : null
+      bodyHtmlRef.current = finalHtml
+      bodyTextRef.current = finalPlainText
+      editorHtmlStaleRef.current = false
+      bodyTextStaleRef.current = false
+      const nextHasText = Boolean(finalPlainText.trim())
+      hasBodyTextRef.current = nextHasText
+      hasEditorInputRef.current = false
+      if (composer.draftThreadId || composer.draftRemoteId) {
+        initialDraftMetaSigRef.current = serializeDraftMetadata({
+          accountId: finalAccountId,
+          to: finalTo,
+          cc: finalCc,
+          bcc: finalBcc,
+          subject: finalSubject,
+          attachments: finalAttachments
+        })
+        initialBodyHtmlRef.current = finalHtml
+        initialRestoredQuotedHtmlRef.current = finalRestoredQuote
+      } else {
+        initialDraftMetaSigRef.current = null
+        initialBodyHtmlRef.current = null
+        initialRestoredQuotedHtmlRef.current = null
+      }
       setAccountId(finalAccountId)
       setToChips(finalTo)
       setToInput('')
@@ -746,8 +845,8 @@ export const Composer: React.FC = () => {
       setShowCc(finalCc.length > 0)
       setShowBcc(finalBcc.length > 0)
       setSubject(finalSubject)
-      setBodyHtml(finalHtml)
-      setBodyText(finalPlainText)
+      setHasBodyText(nextHasText)
+      setHasEditorInput(false)
       setRestoredQuotedHtml(finalRestoredQuote)
       setIncludeSignature(isAccountSignatureEnabled(finalAccount, settings))
       setAttachments(finalAttachments)
@@ -757,6 +856,7 @@ export const Composer: React.FC = () => {
       setShowSnippets(false)
       setShowSchedule(false)
       setShowLinkPopover(false)
+      setShowEmojiPicker(false)
       setShowQuotedPreview(true)
       setIncludeQuotedInSend(true)
 
@@ -785,9 +885,9 @@ export const Composer: React.FC = () => {
 
     return () => {
       cancelled = true
+      clearPendingAutosaveTimer()
     }
   }, [
-    composer.open,
     composer.sessionId,
     composer.mode,
     composer.to,
@@ -799,84 +899,71 @@ export const Composer: React.FC = () => {
     composer.accountId,
     composer.quotedMessage,
     composer.restoredQuotedHtml,
-    autosaveKey
+    autosaveKey,
+    clearPendingAutosaveTimer,
+    showInEditor
   ])
 
   // Fetch the original's files as soon as a forward opens, while the original is where it was
   useEffect(() => {
     const files = (composer.attachments || []).flatMap((a) => (a.forwardOf && !a.localPath ? [a.forwardOf] : []))
-    if (!composer.open || files.length === 0 || accounts.find((a) => a.id === composer.accountId)?.isDemo) return
+    if (files.length === 0 || accounts.find((a) => a.id === composer.accountId)?.isDemo) return
     void window.glassmail.prepareForwardedFiles(files).then((res) => {
       if (!res.ok) showToast(`The original's files could not be fetched yet: ${res.error}`, undefined, 6000)
     })
-  }, [composer.open, composer.sessionId])
+  }, [composer.sessionId])
 
   const hasQuoted = Boolean(composer.quotedMessage || restoredQuotedHtml)
   // The files a forward opens with are not the person's work; adding or removing one is
   const attachmentsChanged =
     attachments.some((a) => !a.forwardOf) || attachments.length < (composer.attachments || []).length
   const isExistingDraft = Boolean(composer.draftThreadId || composer.draftRemoteId)
-  const currentDraftSignature = isExistingDraft
-    ? serializeDraftState({
-        accountId,
-        to: mergeRecipients(toChips, toInput),
-        cc: mergeRecipients(ccChips, ccInput),
-        bcc: mergeRecipients(bccChips, bccInput),
-        subject,
-        bodyHtml,
-        bodyText,
-        restoredQuotedHtml,
-        attachments
-      })
-    : null
-  const isDirty = isExistingDraft
-    ? initialDraftSignatureRef.current !== null && currentDraftSignature !== initialDraftSignatureRef.current
+  const currentDraftMetaSig = useMemo(
+    () =>
+      isExistingDraft
+        ? serializeDraftMetadata({
+            accountId,
+            to: mergeRecipients(toChips, toInput),
+            cc: mergeRecipients(ccChips, ccInput),
+            bcc: mergeRecipients(bccChips, bccInput),
+            subject,
+            attachments
+          })
+        : null,
+    [isExistingDraft, accountId, toChips, toInput, ccChips, ccInput, bccChips, bccInput, subject, attachments]
+  )
+  const isNonBodyDirty = isExistingDraft
+    ? initialDraftMetaSigRef.current !== null &&
+      (currentDraftMetaSig !== initialDraftMetaSigRef.current ||
+        restoredQuotedHtml !== initialRestoredQuotedHtmlRef.current)
     : Boolean(
-        bodyText.trim() ||
-          attachmentsChanged ||
+        attachmentsChanged ||
           (composer.mode === 'new' && (subject.trim() || toChips.length > 0 || toInput.trim()))
       )
+  const isLikelyDirty = isExistingDraft
+    ? initialDraftMetaSigRef.current !== null && (isNonBodyDirty || hasEditorInput)
+    : Boolean(hasBodyText || isNonBodyDirty)
 
-  // Continuous debounced autosave (never loses typed text until explicitly deleted or sent)
-  useEffect(() => {
-    if (!composer.open || !hydratedRef.current) return
-    if (autosaveTimerRef.current) {
-      window.clearTimeout(autosaveTimerRef.current)
-      autosaveTimerRef.current = null
+  const computeIsDirty = (): boolean => {
+    if (isExistingDraft) {
+      if (initialDraftMetaSigRef.current === null) return false
+      if (isNonBodyDirty) return true
+      return readBodyHtml() !== initialBodyHtmlRef.current
     }
-    if (!isDirty) return
+    const hasTextNow = editorHtmlStaleRef.current
+      ? Boolean((editorRef.current?.textContent || '').replace(/\u00a0/g, ' ').trim())
+      : Boolean(bodyTextRef.current.trim())
+    return Boolean(hasTextNow || isNonBodyDirty)
+  }
 
-    setSaveStatus('saving')
-    autosaveTimerRef.current = window.setTimeout(() => {
-      persistAutosave(autosaveKey, {
-        accountId: accountId || accounts[0]?.id || '',
-        toChips: mergeRecipients(toChips, toInput),
-        ccChips: mergeRecipients(ccChips, ccInput),
-        bccChips: mergeRecipients(bccChips, bccInput),
-        subject,
-        bodyHtml,
-        bodyText,
-        attachments,
-        quotedMessage: composer.quotedMessage,
-        restoredQuotedHtml,
-        savedAt: Date.now()
-      })
-      setSaveStatus('saved')
-      autosaveTimerRef.current = null
-    }, 650)
+  const computeIsDirtyRef = useRef<() => boolean>(() => false)
+  computeIsDirtyRef.current = computeIsDirty
 
-    return () => {
-      if (autosaveTimerRef.current) {
-        window.clearTimeout(autosaveTimerRef.current)
-        autosaveTimerRef.current = null
-      }
-    }
-  }, [
-    composer.open,
-    isDirty,
+  const fallbackAccountId = accounts[0]?.id || ''
+  const latestDraftFieldsRef = useRef({
     autosaveKey,
     accountId,
-    accounts,
+    fallbackAccountId,
     toChips,
     toInput,
     ccChips,
@@ -884,28 +971,108 @@ export const Composer: React.FC = () => {
     bccChips,
     bccInput,
     subject,
-    bodyHtml,
-    bodyText,
+    attachments,
+    quotedMessage: composer.quotedMessage,
+    restoredQuotedHtml
+  })
+  latestDraftFieldsRef.current = {
+    autosaveKey,
+    accountId,
+    fallbackAccountId,
+    toChips,
+    toInput,
+    ccChips,
+    ccInput,
+    bccChips,
+    bccInput,
+    subject,
+    attachments,
+    quotedMessage: composer.quotedMessage,
+    restoredQuotedHtml
+  }
+
+  // Continuous debounced autosave (never loses typed text until explicitly deleted or sent)
+  const scheduleAutosave = () => {
+    if (!hydratedRef.current) return
+    clearPendingAutosaveTimer()
+    const likelyDirtyNow = isExistingDraft
+      ? initialDraftMetaSigRef.current !== null && (isNonBodyDirty || hasEditorInputRef.current)
+      : Boolean(hasBodyTextRef.current || isNonBodyDirty)
+    if (!likelyDirtyNow) {
+      if (saveStatusRef.current === 'saving') updateSaveStatus('idle')
+      return
+    }
+
+    updateSaveStatus('saving')
+    autosaveTimerRef.current = window.setTimeout(() => {
+      autosaveTimerRef.current = null
+      if (!computeIsDirtyRef.current()) {
+        if (hasEditorInputRef.current) {
+          hasEditorInputRef.current = false
+          setHasEditorInput(false)
+        }
+        if (saveStatusRef.current === 'saving') updateSaveStatus('idle')
+        return
+      }
+      const currentHtml = readBodyHtml()
+      const currentText = readBodyText()
+      const latest = latestDraftFieldsRef.current
+      persistAutosave(latest.autosaveKey, {
+        accountId: latest.accountId || latest.fallbackAccountId,
+        toChips: mergeRecipients(latest.toChips, latest.toInput),
+        ccChips: mergeRecipients(latest.ccChips, latest.ccInput),
+        bccChips: mergeRecipients(latest.bccChips, latest.bccInput),
+        subject: latest.subject,
+        bodyHtml: currentHtml,
+        bodyText: currentText,
+        attachments: latest.attachments,
+        quotedMessage: latest.quotedMessage,
+        restoredQuotedHtml: latest.restoredQuotedHtml,
+        savedAt: Date.now()
+      })
+      updateSaveStatus('saved')
+    }, 650)
+  }
+  scheduleAutosaveRef.current = scheduleAutosave
+
+  useEffect(() => {
+    if (!hydratedRef.current) return
+    scheduleAutosaveRef.current()
+  }, [
+    autosaveKey,
+    accountId,
+    fallbackAccountId,
+    toChips,
+    toInput,
+    ccChips,
+    ccInput,
+    bccChips,
+    bccInput,
+    subject,
     attachments,
     composer.quotedMessage,
     restoredQuotedHtml
   ])
 
+  useEffect(() => clearPendingAutosaveTimer, [clearPendingAutosaveTimer])
+
   // Track active rich-text formatting states under the caret
   const refreshFormatState = useCallback(() => {
     try {
-      setFmtActive({
-        bold: document.queryCommandState('bold'),
-        italic: document.queryCommandState('italic'),
-        list: document.queryCommandState('insertUnorderedList')
-      })
+      const bold = document.queryCommandState('bold')
+      const italic = document.queryCommandState('italic')
+      const list = document.queryCommandState('insertUnorderedList')
+      const prev = fmtActiveRef.current
+      if (prev.bold === bold && prev.italic === italic && prev.list === list) return
+      const next = { bold, italic, list }
+      fmtActiveRef.current = next
+      setFmtActive(next)
     } catch {
       // ignore
     }
   }, [])
 
   useEffect(() => {
-    if (!composer.open) return
     const onSelChange = () => {
       const sel = window.getSelection()
       if (sel && editorRef.current && sel.anchorNode && editorRef.current.contains(sel.anchorNode)) {
@@ -914,11 +1081,11 @@ export const Composer: React.FC = () => {
     }
     document.addEventListener('selectionchange', onSelChange)
     return () => document.removeEventListener('selectionchange', onSelChange)
-  }, [composer.open, refreshFormatState])
+  }, [refreshFormatState])
 
   // Keep saved composer position clamped inside the viewport on open and window resize
   useEffect(() => {
-    if (!composer.open || isMinimized || !position || expanded) return
+    if (isMinimized || !position || expanded) return
     const clampCurrent = () => {
       const rect = dialogRef.current?.getBoundingClientRect()
       const w = rect?.width || (hasQuoted ? 780 : 720)
@@ -932,13 +1099,13 @@ export const Composer: React.FC = () => {
     requestAnimationFrame(clampCurrent)
     window.addEventListener('resize', clampCurrent)
     return () => window.removeEventListener('resize', clampCurrent)
-  }, [composer.open, isMinimized, expanded, hasQuoted])
+  }, [isMinimized, expanded, hasQuoted])
 
   // Restore focus when returning from minimized state
   useEffect(() => {
     const wasMinimized = wasMinimizedRef.current
     wasMinimizedRef.current = isMinimized
-    if (composer.open && wasMinimized && !isMinimized) {
+    if (wasMinimized && !isMinimized) {
       requestAnimationFrame(() => {
         if (toChips.length === 0 && !toInput.trim() && (composer.mode === 'new' || composer.mode === 'forward')) {
           toInputRef.current?.focus()
@@ -947,27 +1114,43 @@ export const Composer: React.FC = () => {
         }
       })
     }
-  }, [composer.open, isMinimized, composer.mode, toChips.length, toInput])
+  }, [isMinimized, composer.mode, toChips.length, toInput])
 
   const activeAccount = accounts.find((a) => a.id === accountId) || accounts[0]
   const accountSignatureEnabled = isAccountSignatureEnabled(activeAccount, settings)
-  const sanitizedSignaturePreview =
-    accountSignatureEnabled && activeAccount?.signatureHtml?.trim()
-      ? sanitizeRichHtml(activeAccount.signatureHtml)
-      : ''
+  const sanitizedSignaturePreview = useMemo(
+    () =>
+      accountSignatureEnabled && activeAccount?.signatureHtml?.trim()
+        ? sanitizeRichHtml(activeAccount.signatureHtml)
+        : '',
+    [accountSignatureEnabled, activeAccount?.signatureHtml]
+  )
+  const quotedPreviewMessage = useMemo(
+    () =>
+      composer.quotedMessage
+        ? { from: { name: composer.quotedMessage.fromName, email: composer.quotedMessage.fromEmail } }
+        : undefined,
+    [composer.quotedMessage]
+  )
 
   const buildComposed = () => {
-    const quotedHtml = composer.quotedMessage
-      ? formatQuotedReplyHtml(composer.quotedMessage)
-      : restoredQuotedHtml
-    const quotedText = composer.quotedMessage
-      ? formatQuotedReplyText(composer.quotedMessage)
-      : restoredQuotedHtml
-        ? `\n\n${extractPlainTextFromHtml(restoredQuotedHtml)}`
-        : ''
+    const currentHtml = readBodyHtml()
+    const currentText = readBodyText()
+    const quotedHtml = includeQuotedInSend
+      ? composer.quotedMessage
+        ? formatQuotedReplyForCompose(composer.quotedMessage)
+        : restoredQuotedHtml
+      : ''
+    const quotedText = includeQuotedInSend
+      ? composer.quotedMessage
+        ? formatQuotedReplyText(composer.quotedMessage)
+        : restoredQuotedHtml
+          ? `\n\n${extractPlainTextFromHtml(restoredQuotedHtml)}`
+          : ''
+      : ''
     return composeOutgoingEmail({
-      bodyHtml,
-      bodyText,
+      bodyHtml: currentHtml,
+      bodyText: currentText,
       signatureHtml: activeAccount?.signatureHtml,
       signatureEnabled: includeSignature && accountSignatureEnabled,
       quotedHtml,
@@ -976,43 +1159,39 @@ export const Composer: React.FC = () => {
     })
   }
 
-  const buildHtml = () => buildComposed().bodyHtml
-
-  const buildPlainText = () => buildComposed().bodyText
-
-  const makeDraftRestore = () => ({
-    mode: composer.mode,
-    accountId: activeAccount?.id || accountId,
-    to: mergeRecipients(toChips, toInput).join(', '),
-    cc: mergeRecipients(ccChips, ccInput).join(', '),
-    bcc: mergeRecipients(bccChips, bccInput).join(', '),
-    subject,
-    body: bodyText,
-    bodyHtml,
-    replyToThreadId: composer.replyToThreadId,
-    replyToMessageId: composer.replyToMessageId,
-    draftThreadId: composer.draftThreadId,
-    draftRemoteId: composer.draftRemoteId,
-    attachments,
-    quotedMessage: composer.quotedMessage,
-    restoredQuotedHtml: composer.quotedMessage ? undefined : restoredQuotedHtml || undefined
-  })
+  const makeDraftRestore = () => {
+    const currentHtml = readBodyHtml()
+    const currentText = readBodyText()
+    return {
+      mode: composer.mode,
+      accountId: activeAccount?.id || accountId,
+      to: mergeRecipients(toChips, toInput).join(', '),
+      cc: mergeRecipients(ccChips, ccInput).join(', '),
+      bcc: mergeRecipients(bccChips, bccInput).join(', '),
+      subject,
+      body: currentText,
+      bodyHtml: currentHtml,
+      replyToThreadId: composer.replyToThreadId,
+      replyToMessageId: composer.replyToMessageId,
+      draftThreadId: composer.draftThreadId,
+      draftRemoteId: composer.draftRemoteId,
+      attachments,
+      quotedMessage: composer.quotedMessage,
+      restoredQuotedHtml: composer.quotedMessage ? undefined : restoredQuotedHtml || undefined
+    }
+  }
 
   // Flush current dirty draft to Drafts folder when switching away from a minimized draft
-  const isDirtyRef = useRef(false)
-  isDirtyRef.current = isDirty
   const flushDraftRef = useRef<() => { saved: boolean }>(() => ({ saved: false }))
   flushDraftRef.current = () => {
     skipAutosaveRestoreKeyRef.current = autosaveKey
-    if (autosaveTimerRef.current) {
-      window.clearTimeout(autosaveTimerRef.current)
-      autosaveTimerRef.current = null
-    }
-    if (!isDirty) return { saved: false }
+    clearPendingAutosaveTimer()
+    if (!computeIsDirty()) return { saved: false }
     const mergedTo = mergeRecipients(toChips, toInput)
     const mergedCc = mergeRecipients(ccChips, ccInput)
     const mergedBcc = mergeRecipients(bccChips, bccInput)
     const flushedAutosaveKey = autosaveKey
+    const composed = buildComposed()
     void window.glassmail
       .saveDraft({
         accountId: activeAccount?.id || accountId,
@@ -1020,8 +1199,8 @@ export const Composer: React.FC = () => {
         cc: mergedCc,
         bcc: mergedBcc,
         subject: subject || '(No subject)',
-        bodyHtml: buildHtml(),
-        bodyText: buildPlainText(),
+        bodyHtml: composed.bodyHtml,
+        bodyText: composed.bodyText,
         replyToMessageId: composer.replyToMessageId,
         threadId: composer.replyToThreadId,
         draftThreadId: composer.draftThreadId,
@@ -1038,24 +1217,20 @@ export const Composer: React.FC = () => {
   }
 
   useEffect(() => {
-    if (!composer.open) {
-      registerComposerFlush(null)
-      registerComposerDirtyCheck(null)
-      return
-    }
     registerComposerFlush(() => flushDraftRef.current())
-    registerComposerDirtyCheck(() => isDirtyRef.current)
+    registerComposerDirtyCheck(() => computeIsDirtyRef.current())
     return () => {
       registerComposerFlush(null)
       registerComposerDirtyCheck(null)
     }
-  }, [composer.open])
+  }, [])
 
   const handleMinimize = () => {
     setShowAccountMenu(false)
     setShowSnippets(false)
     setShowSchedule(false)
     setShowLinkPopover(false)
+    setShowEmojiPicker(false)
     minimizeComposer()
   }
 
@@ -1065,21 +1240,24 @@ export const Composer: React.FC = () => {
 
   // Safe close (Backdrop / X / Esc): auto-saves dirty draft so text is NEVER lost
   const handleSafeClose = async () => {
-    if (!isDirty) {
+    clearPendingAutosaveTimer()
+    if (!computeIsDirty()) {
       closeComposer()
       return
     }
     const mergedTo = mergeRecipients(toChips, toInput)
     const mergedCc = mergeRecipients(ccChips, ccInput)
     const mergedBcc = mergeRecipients(bccChips, bccInput)
+    const currentHtml = readBodyHtml()
+    const currentText = readBodyText()
     const snapshot: SavedDraftSnapshot = {
       accountId: activeAccount?.id || accountId,
       toChips: mergedTo,
       ccChips: mergedCc,
       bccChips: mergedBcc,
       subject,
-      bodyHtml,
-      bodyText,
+      bodyHtml: currentHtml,
+      bodyText: currentText,
       attachments,
       quotedMessage: composer.quotedMessage,
       restoredQuotedHtml,
@@ -1087,6 +1265,7 @@ export const Composer: React.FC = () => {
     }
     persistAutosave(autosaveKey, snapshot)
     const restoreState = makeDraftRestore()
+    const composed = buildComposed()
     closeComposer()
 
     // Also save to Drafts folder in background
@@ -1097,8 +1276,8 @@ export const Composer: React.FC = () => {
         cc: mergedCc,
         bcc: mergedBcc,
         subject: subject || '(No subject)',
-        bodyHtml: buildHtml(),
-        bodyText: buildPlainText(),
+        bodyHtml: composed.bodyHtml,
+        bodyText: composed.bodyText,
         replyToMessageId: composer.replyToMessageId,
         threadId: composer.replyToThreadId,
         draftThreadId: composer.draftThreadId,
@@ -1120,9 +1299,10 @@ export const Composer: React.FC = () => {
 
   // Explicit Discard: clears local autosave, removes saved draft thread if present, and offers Undo restore
   const handleDiscardDraft = () => {
+    clearPendingAutosaveTimer()
     const restoreState = { ...makeDraftRestore(), draftThreadId: undefined, draftRemoteId: undefined }
     const existingDraftThreadId = composer.draftThreadId
-    const hadContent = isDirty || Boolean(existingDraftThreadId)
+    const hadContent = computeIsDirty() || Boolean(existingDraftThreadId)
     clearAutosave(autosaveKey)
     closeComposer()
     if (existingDraftThreadId) {
@@ -1158,14 +1338,16 @@ export const Composer: React.FC = () => {
     const bccList = mergeRecipients(bccChips, bccInput)
     if (!validateRecipientsBeforeSend(recipients, ccList, bccList)) return
 
+    clearPendingAutosaveTimer()
+    const composed = buildComposed()
     const res = await window.glassmail.sendEmail({
       accountId: activeAccount?.id || accountId,
       to: recipients,
       cc: ccList,
       bcc: bccList,
       subject: subject || '(No subject)',
-      bodyHtml: buildHtml(),
-      bodyText: buildPlainText(),
+      bodyHtml: composed.bodyHtml,
+      bodyText: composed.bodyText,
       replyToMessageId: composer.replyToMessageId,
       threadId: composer.replyToThreadId,
       draftThreadId: composer.draftThreadId,
@@ -1194,14 +1376,16 @@ export const Composer: React.FC = () => {
     const bccList = mergeRecipients(bccChips, bccInput)
     if (!validateRecipientsBeforeSend(recipients, ccList, bccList)) return
 
+    clearPendingAutosaveTimer()
+    const composed = buildComposed()
     const payload = {
       accountId: activeAccount?.id || accountId,
       to: recipients,
       cc: ccList,
       bcc: bccList,
       subject: subject || '(No subject)',
-      bodyHtml: buildHtml(),
-      bodyText: buildPlainText(),
+      bodyHtml: composed.bodyHtml,
+      bodyText: composed.bodyText,
       replyToMessageId: composer.replyToMessageId,
       threadId: composer.replyToThreadId,
       draftThreadId: composer.draftThreadId,
@@ -1222,10 +1406,14 @@ export const Composer: React.FC = () => {
   keyHandlersRef.current = { initiateSend, handleSafeClose }
 
   useEffect(() => {
-    if (!composer.open || isMinimized) return
+    if (isMinimized) return
     const onKey = (e: KeyboardEvent) => {
       if (matchesCombo(e, COMPOSER_SNIPPET_SHORTCUT)) {
         e.preventDefault()
+        setShowAccountMenu(false)
+        setShowSchedule(false)
+        setShowLinkPopover(false)
+        setShowEmojiPicker(false)
         setShowSnippets((v) => !v)
         return
       }
@@ -1237,11 +1425,29 @@ export const Composer: React.FC = () => {
       if (e.key === 'Escape') {
         e.preventDefault()
         e.stopPropagation()
-        if (showAccountMenu || showSnippets || showSchedule || showLinkPopover) {
+        if (showAccountMenu || showSnippets || showSchedule || showLinkPopover || showEmojiPicker) {
+          const shouldRefocusEditor = showEmojiPicker
           setShowAccountMenu(false)
           setShowSnippets(false)
           setShowSchedule(false)
           setShowLinkPopover(false)
+          setShowEmojiPicker(false)
+          if (shouldRefocusEditor) {
+            const el = editorRef.current
+            if (el) {
+              el.focus()
+              const sel = window.getSelection()
+              if (
+                sel &&
+                savedRangeRef.current &&
+                el.contains(savedRangeRef.current.startContainer) &&
+                el.contains(savedRangeRef.current.endContainer)
+              ) {
+                sel.removeAllRanges()
+                sel.addRange(savedRangeRef.current)
+              }
+            }
+          }
         } else {
           void keyHandlersRef.current.handleSafeClose()
         }
@@ -1250,42 +1456,44 @@ export const Composer: React.FC = () => {
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
   }, [
-    composer.open,
     isMinimized,
     sendShortcut,
     showAccountMenu,
     showSnippets,
     showSchedule,
-    showLinkPopover
+    showLinkPopover,
+    showEmojiPicker
   ])
 
-  if (!composer.open) return null
-
   const handleSaveDraft = async () => {
+    clearPendingAutosaveTimer()
     const mergedTo = mergeRecipients(toChips, toInput)
     const mergedCc = mergeRecipients(ccChips, ccInput)
     const mergedBcc = mergeRecipients(bccChips, bccInput)
+    const currentHtml = readBodyHtml()
+    const currentText = readBodyText()
     persistAutosave(autosaveKey, {
       accountId: activeAccount?.id || accountId,
       toChips: mergedTo,
       ccChips: mergedCc,
       bccChips: mergedBcc,
       subject,
-      bodyHtml,
-      bodyText,
+      bodyHtml: currentHtml,
+      bodyText: currentText,
       attachments,
       quotedMessage: composer.quotedMessage,
       restoredQuotedHtml,
       savedAt: Date.now()
     })
+    const composed = buildComposed()
     const res = await window.glassmail.saveDraft({
       accountId: activeAccount?.id || accountId,
       to: mergedTo,
       cc: mergedCc,
       bcc: mergedBcc,
       subject: subject || '(No subject)',
-      bodyHtml: buildHtml(),
-      bodyText: buildPlainText(),
+      bodyHtml: composed.bodyHtml,
+      bodyText: composed.bodyText,
       replyToMessageId: composer.replyToMessageId,
       threadId: composer.replyToThreadId,
       draftThreadId: composer.draftThreadId,
@@ -1333,18 +1541,38 @@ export const Composer: React.FC = () => {
     e.preventDefault()
     const base = aiPrompt.trim()
     if (!base) return
-    const instruction = bodyText.trim() ? `${base}\n\nCurrent draft to revise:\n${bodyText.trim()}` : base
+    const currentText = readBodyText().trim()
+    const instruction = currentText ? `${base}\n\nCurrent draft to revise:\n${currentText}` : base
     void runAIDraftInstruction(instruction)
   }
 
-  const syncFromEditorDom = () => {
-    const el = editorRef.current
-    if (!el) return
-    setBodyHtml(releaseWebImages(el.innerHTML))
-    setBodyText(extractPlainTextFromHtml(el.innerHTML))
-    setHasHeldImages(Boolean(el.querySelector(HELD_IMAGE_SELECTOR)))
-    refreshFormatState()
-  }
+  const syncFromEditorDom = useCallback(
+    (options?: { checkHeldImages?: boolean }) => {
+      const el = editorRef.current
+      if (!el) return
+      editorHtmlStaleRef.current = true
+      bodyTextStaleRef.current = true
+      const nextHasText = Boolean((el.textContent || '').replace(/\u00a0/g, ' ').trim())
+      if (hasBodyTextRef.current !== nextHasText) {
+        hasBodyTextRef.current = nextHasText
+        setHasBodyText(nextHasText)
+      }
+      if (!hasEditorInputRef.current) {
+        hasEditorInputRef.current = true
+        setHasEditorInput(true)
+      }
+      if (options?.checkHeldImages || hasHeldImagesRef.current) {
+        const nextHasHeld = Boolean(el.querySelector(HELD_IMAGE_SELECTOR))
+        if (hasHeldImagesRef.current !== nextHasHeld) {
+          hasHeldImagesRef.current = nextHasHeld
+          setHasHeldImages(nextHasHeld)
+        }
+      }
+      refreshFormatState()
+      scheduleAutosaveRef.current()
+    },
+    [refreshFormatState]
+  )
 
   const applyRichFormat = (cmd: 'bold' | 'italic' | 'list') => {
     const el = editorRef.current
@@ -1364,7 +1592,99 @@ export const Composer: React.FC = () => {
       setLinkLabel('')
     }
     setLinkUrl('https://')
+    setShowAccountMenu(false)
+    setShowSnippets(false)
+    setShowSchedule(false)
+    setShowEmojiPicker(false)
     setShowLinkPopover((v) => !v)
+  }
+
+  const toggleEmojiPicker = () => {
+    const sel = window.getSelection()
+    if (sel && sel.rangeCount > 0 && editorRef.current?.contains(sel.anchorNode)) {
+      savedRangeRef.current = sel.getRangeAt(0).cloneRange()
+    } else if (!showEmojiPicker) {
+      savedRangeRef.current = null
+    }
+    setShowAccountMenu(false)
+    setShowSnippets(false)
+    setShowSchedule(false)
+    setShowLinkPopover(false)
+    setShowEmojiPicker((v) => !v)
+  }
+
+  const closeEmojiPickerAndFocusEditor = () => {
+    setShowEmojiPicker(false)
+    const el = editorRef.current
+    if (!el) return
+    el.focus()
+    const sel = window.getSelection()
+    if (
+      sel &&
+      savedRangeRef.current &&
+      el.contains(savedRangeRef.current.startContainer) &&
+      el.contains(savedRangeRef.current.endContainer)
+    ) {
+      sel.removeAllRanges()
+      sel.addRange(savedRangeRef.current)
+    }
+  }
+
+  const insertEmoji = (emoji: string, options: { keepOpen: boolean }) => {
+    const el = editorRef.current
+    if (!el) return
+    el.focus()
+
+    let targetRange: Range
+    if (
+      savedRangeRef.current &&
+      el.contains(savedRangeRef.current.startContainer) &&
+      el.contains(savedRangeRef.current.endContainer)
+    ) {
+      targetRange = savedRangeRef.current.cloneRange()
+    } else {
+      targetRange = document.createRange()
+      targetRange.selectNodeContents(el)
+      targetRange.collapse(false)
+    }
+
+    const nextRange = replaceRangeWithText(el, targetRange, emoji)
+    savedRangeRef.current = nextRange
+    syncFromEditorDom()
+
+    if (!options.keepOpen) {
+      setShowEmojiPicker(false)
+    }
+  }
+
+  const handleEditorKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (e.nativeEvent.isComposing || isComposingRef.current || e.keyCode === 229) return
+    if (e.ctrlKey || e.metaKey || e.altKey) return
+
+    const isSpace = e.key === ' '
+    const isEnter = e.key === 'Enter'
+    if (!isSpace && !isEnter) return
+
+    const el = editorRef.current
+    const sel = window.getSelection()
+    if (!el || !sel || sel.rangeCount === 0) return
+
+    const match = findEmoticonMatchAtRange(el, sel.getRangeAt(0))
+    if (!match) return
+
+    const tokenRange = document.createRange()
+    tokenRange.setStart(match.textNode, match.startOffset)
+    tokenRange.setEnd(match.textNode, match.endOffset)
+
+    if (isSpace) {
+      e.preventDefault()
+      savedRangeRef.current = replaceRangeWithText(el, tokenRange, `${match.emoji} `)
+      syncFromEditorDom()
+    } else {
+      // Preserve native Enter block/line-break handling right after the converted emoji
+      savedRangeRef.current = replaceRangeWithText(el, tokenRange, match.emoji)
+      syncFromEditorDom()
+    }
   }
 
   const insertLink = (e: React.FormEvent) => {
@@ -1409,7 +1729,7 @@ export const Composer: React.FC = () => {
   const isAlwaysAutoDraft = Boolean(targetEmail && alwaysList.some((s) => s.toLowerCase() === targetEmail))
 
   // Compact 1-row AI pills (3 high-value options)
-  const quickChips = bodyText.trim()
+  const quickChips = hasBodyText
     ? [
         { label: 'Shorter', prompt: 'Make this draft noticeably shorter and tighter while keeping the same voice and meaning.' },
         { label: 'Warmer', prompt: 'Rewrite this draft in a warmer, friendlier tone while staying natural and concise.' },
@@ -1620,6 +1940,7 @@ export const Composer: React.FC = () => {
           e.stopPropagation()
           if (showAccountMenu) setShowAccountMenu(false)
           if (showSchedule) setShowSchedule(false)
+          if (showEmojiPicker) setShowEmojiPicker(false)
         }}
         className={`flex flex-col overflow-hidden rounded-2xl border ${
           isInteracting ? 'transition-none select-none' : 'transition-shadow duration-150'
@@ -1677,6 +1998,10 @@ export const Composer: React.FC = () => {
                 type="button"
                 onClick={(e) => {
                   e.stopPropagation()
+                  setShowSnippets(false)
+                  setShowSchedule(false)
+                  setShowLinkPopover(false)
+                  setShowEmojiPicker(false)
                   setShowAccountMenu((v) => !v)
                 }}
                 className="inline-flex max-w-[360px] items-center gap-2 rounded-full border px-3 py-1 text-[12.5px] transition hover:bg-[var(--bg-hover)]"
@@ -1824,7 +2149,7 @@ export const Composer: React.FC = () => {
               onClick={() => void handleSafeClose()}
               className="rounded-lg p-1.5 transition hover:bg-[var(--bg-hover)]"
               style={{ color: 'var(--text-secondary)' }}
-              title={isDirty ? 'Save draft & close (Esc)' : 'Close (Esc)'}
+              title={isLikelyDirty ? 'Save draft & close (Esc)' : 'Close (Esc)'}
               aria-label="Close composer"
             >
               <X size={16} />
@@ -1924,7 +2249,7 @@ export const Composer: React.FC = () => {
                 value={aiPrompt}
                 onChange={(e) => setAiPrompt(e.target.value)}
                 placeholder={
-                  bodyText.trim()
+                  hasBodyText
                     ? 'Ask AI to revise…'
                     : 'Draft in your voice…'
                 }
@@ -1938,7 +2263,7 @@ export const Composer: React.FC = () => {
                 style={{ background: 'var(--accent-btn)' }}
               >
                 {aiLoading ? <RefreshCw size={10} className="animate-spin" /> : null}
-                {aiLoading ? 'Working…' : bodyText.trim() ? 'Revise' : 'Draft'}
+                {aiLoading ? 'Working…' : hasBodyText ? 'Revise' : 'Draft'}
               </button>
             </div>
 
@@ -1948,8 +2273,9 @@ export const Composer: React.FC = () => {
                 type="button"
                 disabled={aiLoading}
                 onClick={() => {
-                  const inst = bodyText.trim()
-                    ? `${chip.prompt}\n\nCurrent draft:\n${bodyText.trim()}`
+                  const currentText = readBodyText().trim()
+                  const inst = currentText
+                    ? `${chip.prompt}\n\nCurrent draft:\n${currentText}`
                     : chip.prompt
                   void runAIDraftInstruction(inst)
                 }}
@@ -1991,6 +2317,7 @@ export const Composer: React.FC = () => {
                 type="button"
                 onClick={() => {
                   loadHeldImages(editorRef.current!)
+                  hasHeldImagesRef.current = false
                   setHasHeldImages(false)
                 }}
                 className="shrink-0 rounded-lg px-2 py-0.5 font-semibold transition hover:opacity-80"
@@ -2009,7 +2336,14 @@ export const Composer: React.FC = () => {
             aria-multiline="true"
             aria-label="Message body"
             data-placeholder="Write your message…"
-            onInput={syncFromEditorDom}
+            onInput={() => syncFromEditorDom()}
+            onKeyDown={handleEditorKeyDown}
+            onCompositionStart={() => {
+              isComposingRef.current = true
+            }}
+            onCompositionEnd={() => {
+              isComposingRef.current = false
+            }}
             onKeyUp={refreshFormatState}
             onMouseUp={refreshFormatState}
             onPaste={(e) => {
@@ -2017,7 +2351,7 @@ export const Composer: React.FC = () => {
               if (html) {
                 e.preventDefault()
                 document.execCommand('insertHTML', false, editorView(sanitizeInsertedHtml(html)))
-                syncFromEditorDom()
+                syncFromEditorDom({ checkHeldImages: true })
                 return
               }
               const plain = e.clipboardData.getData('text/plain')
@@ -2048,7 +2382,7 @@ export const Composer: React.FC = () => {
                 sel.addRange(range)
               }
               document.execCommand('insertHTML', false, editorView(sanitizeInsertedHtml(html)))
-              syncFromEditorDom()
+              syncFromEditorDom({ checkHeldImages: true })
             }}
             className={`composer-editor px-6 py-4 ${hasQuoted ? 'min-h-[120px] shrink-0' : 'min-h-[220px] flex-1'}`}
           />
@@ -2153,7 +2487,7 @@ export const Composer: React.FC = () => {
                   {composer.quotedMessage ? (
                     <EmailHtmlBody
                       html={composer.quotedMessage.bodyHtml}
-                      message={{ from: { name: composer.quotedMessage.fromName, email: composer.quotedMessage.fromEmail } }}
+                      message={quotedPreviewMessage}
                       scale={0.94}
                     />
                   ) : (
@@ -2252,8 +2586,9 @@ export const Composer: React.FC = () => {
                       key={s.id}
                       type="button"
                       onClick={() => {
+                        const currentHtml = readBodyHtml()
                         const extra = sanitizeInsertedHtml(plainTextToRichHtml(s.body))
-                        setEditorHtml(bodyHtml ? `${bodyHtml}<p><br></p>${extra}` : extra)
+                        setEditorHtml(currentHtml ? `${currentHtml}<p><br></p>${extra}` : extra)
                         setShowSnippets(false)
                       }}
                       className="block w-full rounded-lg px-2.5 py-2 text-left transition hover:bg-[var(--bg-hover)]"
@@ -2327,6 +2662,14 @@ export const Composer: React.FC = () => {
           </div>
         )}
 
+        {/* Emoji Picker Popover (anchored to composer dialog above footer toolbar) */}
+        {showEmojiPicker && (
+          <EmojiPicker
+            onSelect={insertEmoji}
+            onClose={closeEmojiPickerAndFocusEditor}
+          />
+        )}
+
         {/* Modern Footer Bar */}
         <div
           className="flex shrink-0 items-center justify-between gap-3 border-t px-5 py-3"
@@ -2393,6 +2736,25 @@ export const Composer: React.FC = () => {
             >
               <Link2 size={14} />
             </button>
+            <button
+              type="button"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={(e) => {
+                e.stopPropagation()
+                toggleEmojiPicker()
+              }}
+              className="rounded-lg p-2 transition hover:bg-[var(--bg-hover)]"
+              style={{
+                background: showEmojiPicker ? 'var(--accent-soft)' : undefined,
+                color: showEmojiPicker ? 'var(--accent-text)' : 'var(--text-secondary)'
+              }}
+              title="Insert emoji"
+              aria-label="Insert emoji"
+              aria-expanded={showEmojiPicker}
+              aria-haspopup="dialog"
+            >
+              <Smile size={14} />
+            </button>
 
             <div className="mx-1.5 h-4 w-px" style={{ background: 'var(--border-subtle)' }} />
 
@@ -2413,7 +2775,13 @@ export const Composer: React.FC = () => {
             </button>
             <button
               type="button"
-              onClick={() => setShowSnippets((v) => !v)}
+              onClick={() => {
+                setShowAccountMenu(false)
+                setShowSchedule(false)
+                setShowLinkPopover(false)
+                setShowEmojiPicker(false)
+                setShowSnippets((v) => !v)
+              }}
               className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[12px] font-medium transition hover:bg-[var(--bg-hover)]"
               style={{
                 background: showSnippets ? 'var(--bg-hover)' : 'transparent',
@@ -2476,6 +2844,10 @@ export const Composer: React.FC = () => {
                 type="button"
                 onClick={(e) => {
                   e.stopPropagation()
+                  setShowAccountMenu(false)
+                  setShowSnippets(false)
+                  setShowLinkPopover(false)
+                  setShowEmojiPicker(false)
                   setShowSchedule((v) => !v)
                 }}
                 className="flex items-center justify-center px-2.5 text-white transition hover:brightness-110"
@@ -2641,7 +3013,7 @@ export const Composer: React.FC = () => {
                 onClick={() => void handleSafeClose()}
                 className="rounded-lg p-1.5 transition hover:bg-[var(--bg-hover)]"
                 style={{ color: 'var(--text-secondary)' }}
-                title={isDirty ? 'Save draft & close' : 'Close draft'}
+                title={isLikelyDirty ? 'Save draft & close' : 'Close draft'}
                 aria-label="Close minimized draft"
               >
                 <X size={14} />

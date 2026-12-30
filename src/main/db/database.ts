@@ -78,8 +78,15 @@ const MESSAGE_METADATA_COLUMNS = `
 
 const DISTINCT_THREAD_MESSAGE_COUNT_SQL = `COUNT(DISTINCT CASE WHEN TRIM(COALESCE(message_id_header, '')) <> '' THEN LOWER(TRIM(message_id_header)) ELSE id END)`
 
+// Shared between idx_threads_subjectless and cleanupSubjectlessMergedThreads so SQLite always matches the partial index.
+const SUBJECTLESS_THREAD_SQL = "LOWER(TRIM(COALESCE(remote_thread_id, ''))) IN ('', '(no subject)', 'no subject')"
+
 const SEARCH_INDEX_STATE = 'search_index_state'
 const TIDY_PAGES = 32
+// When an FTS query without extra narrow filters matches at least max(SEARCH_WALK_FROM, 5% of threads),
+// walking threads newest-first beats hydrating every FTS hit.
+const SEARCH_WALK_FROM = 1000
+const SEARCH_WALK_THREAD_RATIO = 0.05
 
 // 320 characters is the longest address there is; checking a far longer one takes time that grows with its square
 function isContactAddress(email: string): boolean {
@@ -1554,6 +1561,12 @@ export class GlassmailDB {
       )
       this.db.exec(`CREATE INDEX IF NOT EXISTS idx_messages_sent_folder ON messages(is_sent, folder_role)`)
       this.db.exec(`CREATE INDEX IF NOT EXISTS idx_attachments_message_id ON attachments(message_id)`)
+      this.db.exec(
+        `CREATE INDEX IF NOT EXISTS idx_threads_waiting_active ON threads(folder_role, id) WHERE waiting_since IS NOT NULL`
+      )
+      this.db.exec(
+        `CREATE INDEX IF NOT EXISTS idx_threads_subjectless ON threads(id, account_id) WHERE ${SUBJECTLESS_THREAD_SQL}`
+      )
     } catch {
       // Indexes already exist
     }
@@ -1767,7 +1780,7 @@ export class GlassmailDB {
       const mergedThreads = this.db
         .prepare(
           `SELECT id, account_id FROM threads
-           WHERE LOWER(TRIM(COALESCE(remote_thread_id, ''))) IN ('', '(no subject)', 'no subject')`
+           WHERE ${SUBJECTLESS_THREAD_SQL}`
         )
         .all() as { id: string; account_id: string }[]
       if (mergedThreads.length === 0) return
@@ -1886,7 +1899,18 @@ export class GlassmailDB {
 
   private cleanupDraftWaitingState(): void {
     try {
-      this.db.prepare('UPDATE messages SET is_sent = 0 WHERE is_draft = 1 AND is_sent = 1').run()
+      // +is_sent disables idx_messages_sent_folder so SQLite scans the covering partial index
+      // idx_messages_draft_sent_thread instead of fetching every sent message row from the table.
+      this.db
+        .prepare(
+          `UPDATE messages
+           SET is_sent = 0
+           WHERE rowid IN (
+             SELECT rowid FROM messages
+             WHERE (is_draft = 1 OR is_sent = 1) AND is_draft = 1 AND +is_sent = 1
+           )`
+        )
+        .run()
       this.db
         .prepare("UPDATE threads SET waiting_since = NULL WHERE folder_role IN ('drafts', 'trash', 'junk') AND waiting_since IS NOT NULL")
         .run()
@@ -1971,6 +1995,7 @@ export class GlassmailDB {
           FROM messages m
           JOIN accounts a ON a.id = m.account_id
           WHERE m.is_sent = 1
+            AND m.folder_role IS NOT 'sent'
             AND (
               (m.folder_role = 'inbox'
                 AND COALESCE(json_extract(m.from_json, '$.email'), '') != ''
@@ -3579,7 +3604,8 @@ export class GlassmailDB {
 
   /**
    * Resolves an optional account-ID filter for queries against `threads`:
-   * - Single account: keeps indexed `t.account_id = ?` for fast solo views.
+   * - Single account: keeps indexed `t.account_id = ?` for fast solo views, or unary `+t.account_id = ?`
+   *   when the caller has a better way in than the account index (`offAccountIndex`).
    * - Multi-account covering every stored account: omits the clause completely.
    * - Multi-account subset: emits unary `+t.account_id IN (...)` so SQLite avoids choosing
    *   `idx_threads_account_folder_date(account_id, ...)` followed by a full TEMP B-TREE sort.
@@ -3587,12 +3613,13 @@ export class GlassmailDB {
   private appendThreadAccountFilter(
     where: string[],
     params: (string | number)[],
-    accountIds?: string[]
+    accountIds?: string[],
+    offAccountIndex = false
   ): string[] | null {
     if (!accountIds || accountIds.length === 0) return null
     const uniqueIds = Array.from(new Set(accountIds))
     if (uniqueIds.length === 1) {
-      where.push('t.account_id = ?')
+      where.push(`${offAccountIndex ? '+' : ''}t.account_id = ?`)
       params.push(uniqueIds[0])
       return uniqueIds
     }
@@ -4456,7 +4483,18 @@ export class GlassmailDB {
         ? () => this.peopleOnMessages(visibleMessage, accountIds || [], term, isSenderHidden)
         : undefined
 
-    const effectiveAccountIds = this.appendThreadAccountFilter(where, params, accountIds)
+    const ftsSafe = (parsed.textQuery || '').trim()
+      ? parsed.textQuery
+          .trim()
+          .replace(/["'*]/g, ' ')
+          .split(/\s+/)
+          .filter(Boolean)
+          .map((w) => `"${w}"*`)
+          .join(' AND ')
+      : ''
+
+    // With search text, +t.account_id keeps SQLite on the FTS lookup (few hits) or idx_threads_date (many hits) instead of sorting every thread of the account
+    const effectiveAccountIds = this.appendThreadAccountFilter(where, params, accountIds, Boolean(ftsSafe))
     // A person is matched by what was typed and by the addresses of contacts with that name (see personPatterns)
     const anyLike = (columns: string[], patterns: string[]): string =>
       `(${patterns.flatMap(() => columns.map((c) => `LOWER(${c}) LIKE ?`)).join(' OR ')})`
@@ -4568,20 +4606,42 @@ export class GlassmailDB {
     if (parsed.isUnread) {
       where.push(hiddenFolders ? visibleOne('m.is_read = 0') : 't.is_read = 0')
     }
-    if (parsed.textQuery.trim()) {
-      const ftsSafe = parsed.textQuery
-        .trim()
-        .replace(/["'*]/g, ' ')
-        .split(/\s+/)
-        .filter(Boolean)
-        .map((w) => `"${w}"*`)
-        .join(' AND ')
-      if (ftsSafe) {
+    if (ftsSafe) {
+      const hasNarrowFilter = Boolean(
+        parsed.from ||
+          parsed.to ||
+          parsed.hasAttachment ||
+          parsed.attachmentType ||
+          parsed.afterDate ||
+          parsed.beforeDate ||
+          parsed.folder ||
+          parsed.isUnread
+      )
+      let walkNewestFirst = false
+      if (!hasNarrowFilter) {
+        const threadCount = (this.db.prepare('SELECT COUNT(*) AS n FROM threads').get() as { n: number }).n
+        const walkThreshold = Math.max(SEARCH_WALK_FROM, Math.floor(threadCount * SEARCH_WALK_THREAD_RATIO))
+        const ftsHits = (
+          this.db
+            .prepare('SELECT COUNT(*) AS n FROM (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ? LIMIT ?)')
+            .get(ftsSafe, walkThreshold) as { n: number }
+        ).n
+        walkNewestFirst = ftsHits >= walkThreshold
+      }
+      if (walkNewestFirst) {
+        where.push(
+          `+t.id IN (SELECT k.thread_id FROM messages k CROSS JOIN messages_fts_rowids r ON r.message_id = k.id${
+            hiddenFolders?.length ? ' CROSS JOIN messages m ON m.id = k.id' : ''
+          } WHERE k.thread_id = t.id AND r.fts_rowid IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?)${
+            hiddenFolders?.length ? ` AND ${visibleMessage}` : ''
+          })`
+        )
+      } else {
         where.push(
           `t.id IN (SELECT m.thread_id FROM messages_fts JOIN messages m ON m.id = messages_fts.message_id WHERE messages_fts MATCH ? AND ${visibleMessage})`
         )
-        params.push(ftsSafe)
       }
+      params.push(ftsSafe)
     }
 
     const sql = `
@@ -4599,7 +4659,7 @@ export class GlassmailDB {
         ) AS latest_external_from_json,
         EXISTS (SELECT 1 FROM messages md WHERE md.thread_id = t.id AND md.is_draft = 1) AS has_draft
       FROM threads t
-      JOIN accounts a ON a.id = t.account_id
+      CROSS JOIN accounts a ON a.id = t.account_id
       ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
       ORDER BY t.last_message_at DESC
       LIMIT 150
@@ -4623,7 +4683,7 @@ export class GlassmailDB {
   } {
     const accFilter =
       accountIds && accountIds.length > 0
-        ? ` AND m.account_id IN (${accountIds.map(() => '?').join(',')})`
+        ? ` AND +m.account_id IN (${accountIds.map(() => '?').join(',')})`
         : ''
     const accParams = accountIds && accountIds.length > 0 ? accountIds : []
 
@@ -4631,7 +4691,7 @@ export class GlassmailDB {
       .prepare(
         `SELECT m.is_sent, m.is_read, m.folder_role, a.email AS account_email
          FROM messages m
-         JOIN accounts a ON a.id = m.account_id
+         CROSS JOIN accounts a ON a.id = m.account_id
          WHERE m.date >= ? AND m.date <= ?
            AND m.folder_role NOT IN ('trash', 'junk')
            ${accFilter}`
@@ -4675,13 +4735,16 @@ export class GlassmailDB {
 
     const threadRows = this.db
       .prepare(
-        `SELECT DISTINCT t.*, a.color AS account_color, a.icon AS account_icon, a.email AS account_email
+        `SELECT t.*, a.color AS account_color, a.icon AS account_icon, a.email AS account_email
          FROM threads t
-         JOIN accounts a ON a.id = t.account_id
-         JOIN messages m ON m.thread_id = t.id
-         WHERE m.date >= ? AND m.date <= ?
-           AND m.folder_role NOT IN ('trash', 'junk')
-           ${accFilter}
+         CROSS JOIN accounts a ON a.id = t.account_id
+         WHERE t.id IN (
+           SELECT m.thread_id
+           FROM messages m
+           WHERE m.date >= ? AND m.date <= ?
+             AND m.folder_role NOT IN ('trash', 'junk')
+             ${accFilter}
+         )
          ORDER BY t.last_message_at DESC
          LIMIT 40`
       )
@@ -4715,7 +4778,7 @@ export class GlassmailDB {
 
     const accFilter =
       accountIds && accountIds.length > 0
-        ? ` AND m.account_id IN (${accountIds.map(() => '?').join(',')})`
+        ? ` AND +m.account_id IN (${accountIds.map(() => '?').join(',')})`
         : ''
     const accParams = accountIds && accountIds.length > 0 ? accountIds : []
 
@@ -4723,7 +4786,7 @@ export class GlassmailDB {
       .prepare(
         `SELECT m.date, m.is_sent, m.is_read, m.folder_role, a.email AS account_email
          FROM messages m
-         JOIN accounts a ON a.id = m.account_id
+         CROSS JOIN accounts a ON a.id = m.account_id
          WHERE m.date >= ?
            AND m.folder_role NOT IN ('trash', 'junk')
            ${accFilter}`

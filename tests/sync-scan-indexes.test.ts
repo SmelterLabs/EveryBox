@@ -8,7 +8,13 @@ import { createSyncIndexes, messagesFileNeedsUpdate, updateMessagesFile } from '
 import { StallDiagnosticsLogger, trackOperation } from '../src/main/diagnostics/stall-logger'
 import type { Message } from '../src/shared/types'
 
-const INDEXES = ['idx_messages_sent_date', 'idx_messages_unjudged_sender', 'idx_messages_with_files']
+const INDEXES = [
+  'idx_messages_date_cover',
+  'idx_messages_sent_date',
+  'idx_messages_thread_id_id',
+  'idx_messages_unjudged_sender',
+  'idx_messages_with_files'
+]
 
 let dir: string
 let db: GlassmailDB
