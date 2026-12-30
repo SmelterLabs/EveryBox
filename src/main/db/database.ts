@@ -1,5 +1,5 @@
 import { DEFAULT_WORKING_HOURS, calendarLocale, cleanDateFormat, cleanFirstDay, cleanWorkingHours } from '../../shared/region'
-import { DatabaseSync } from 'node:sqlite'
+import { DatabaseSync, type StatementSync } from 'node:sqlite'
 import { createHash, randomUUID } from 'crypto'
 import { mkdirSync } from 'fs'
 import { dirname, join } from 'path'
@@ -264,10 +264,89 @@ export class GlassmailDB {
   // Guards against in-flight background syncs resurrecting freshly deleted/moved/read emails from stale snapshots
   private recentMutations = new Map<string, RecentThreadMutation>()
   private recentDeletedRemoteIds = new Map<string, number>()
+  private lastGuardSweepAt = 0
+  private static readonly GUARD_SWEEP_INTERVAL_MS = 30_000
+  private static readonly GUARD_SWEEP_MAX_SIZE = 2_000
+  private static readonly GUARD_HARD_CAP = 50_000
+  // Bounded prepared statement cache for hot static SQL queries (cleared on close())
+  private stmtCache = new Map<string, StatementSync>()
+  private readonly nativePrepare: DatabaseSync['prepare']
+  private static readonly MAX_STMT_CACHE_SIZE = 256
   // Messages that were in Trash already when their conversation was moved there, by conversation: Undo leaves them
   private trashedBefore = new Map<string, Set<string>>()
   private recentFolderGuards = new Map<string, { action: 'delete' | 'rename-old' | 'create'; expiresAt: number }>()
   private syncThreadCaptures = new Map<string, Set<string>>()
+
+  /**
+   * Returns a cached prepared statement for hot static SQL strings.
+   * Automatically bypasses the cache if `this.db.prepare` has been wrapped/spied on in tests.
+   */
+  private stmt(sql: string): StatementSync {
+    if (this.db.prepare !== this.nativePrepare) {
+      return this.db.prepare(sql)
+    }
+    let cached = this.stmtCache.get(sql)
+    if (cached) return cached
+    cached = this.db.prepare(sql)
+    if (this.stmtCache.size >= GlassmailDB.MAX_STMT_CACHE_SIZE) {
+      const firstKey = this.stmtCache.keys().next().value
+      if (firstKey !== undefined) this.stmtCache.delete(firstKey)
+    }
+    this.stmtCache.set(sql, cached)
+    return cached
+  }
+
+  /** Clears cached statements and in-memory guards, then closes the underlying SQLite connection. */
+  close(): void {
+    this.stmtCache.clear()
+    this.recentMutations.clear()
+    this.recentDeletedRemoteIds.clear()
+    this.db.close()
+  }
+
+  /** Evicts expired entries from in-memory mutation/delete guards so large deletes don't linger in memory. */
+  sweepExpiredGuards(now = Date.now(), force = false): void {
+    if (
+      !force &&
+      now - this.lastGuardSweepAt < GlassmailDB.GUARD_SWEEP_INTERVAL_MS &&
+      this.recentDeletedRemoteIds.size < GlassmailDB.GUARD_SWEEP_MAX_SIZE &&
+      this.recentMutations.size < GlassmailDB.GUARD_SWEEP_MAX_SIZE
+    ) {
+      return
+    }
+    this.lastGuardSweepAt = now
+    for (const [key, exp] of this.recentDeletedRemoteIds) {
+      if (now > exp) this.recentDeletedRemoteIds.delete(key)
+    }
+    for (const [tid, entry] of this.recentMutations) {
+      if (now > entry.expiresAt) this.recentMutations.delete(tid)
+    }
+    if (this.recentDeletedRemoteIds.size > GlassmailDB.GUARD_HARD_CAP) {
+      const excess = this.recentDeletedRemoteIds.size - GlassmailDB.GUARD_HARD_CAP
+      let removed = 0
+      for (const key of this.recentDeletedRemoteIds.keys()) {
+        this.recentDeletedRemoteIds.delete(key)
+        if (++removed >= excess) break
+      }
+    }
+    if (this.recentMutations.size > GlassmailDB.GUARD_HARD_CAP) {
+      const excess = this.recentMutations.size - GlassmailDB.GUARD_HARD_CAP
+      let removed = 0
+      for (const key of this.recentMutations.keys()) {
+        this.recentMutations.delete(key)
+        if (++removed >= excess) break
+      }
+    }
+  }
+
+  private recordDeletedRemoteIds(msgs: { account_id: string; remote_id: string }[], ttlMs = 90_000): void {
+    const now = Date.now()
+    const exp = now + ttlMs
+    for (const m of msgs) {
+      if (m.remote_id) this.recentDeletedRemoteIds.set(`${m.account_id}|${m.remote_id}`, exp)
+    }
+    this.sweepExpiredGuards(now)
+  }
 
   recordFolderGuard(accountId: string, remoteId: string, action: 'delete' | 'rename-old' | 'create', ttlMs = 90_000): void {
     const key = `${accountId}|${remoteId.toLowerCase()}`
@@ -403,22 +482,21 @@ export class GlassmailDB {
     bodyText: string
   ): void {
     this.deleteMessageFtsByMessageIds([messageId])
-    const info = this.db
-      .prepare(
-        'INSERT INTO messages_fts (message_id, thread_id, account_id, subject, sender, recipients, body_text) VALUES (?, ?, ?, ?, ?, ?, ?)'
-      )
-      .run(messageId, threadId, accountId, subject, sender, recipients, bodyText)
-    this.db
-      .prepare('INSERT OR REPLACE INTO messages_fts_rowids (message_id, fts_rowid) VALUES (?, ?)')
-      .run(messageId, info.lastInsertRowid)
+    const info = this.stmt(
+      'INSERT INTO messages_fts (message_id, thread_id, account_id, subject, sender, recipients, body_text) VALUES (?, ?, ?, ?, ?, ?, ?)'
+    ).run(messageId, threadId, accountId, subject, sender, recipients, bodyText)
+    this.stmt('INSERT OR REPLACE INTO messages_fts_rowids (message_id, fts_rowid) VALUES (?, ?)').run(
+      messageId,
+      info.lastInsertRowid
+    )
   }
 
   private updateMessageFtsThreadId(messageId: string, threadId: string): void {
-    const row = this.db
-      .prepare('SELECT fts_rowid FROM messages_fts_rowids WHERE message_id = ?')
-      .get(messageId) as { fts_rowid: number | bigint } | undefined
+    const row = this.stmt('SELECT fts_rowid FROM messages_fts_rowids WHERE message_id = ?').get(messageId) as
+      | { fts_rowid: number | bigint }
+      | undefined
     if (row) {
-      this.db.prepare('UPDATE messages_fts SET thread_id = ? WHERE rowid = ?').run(threadId, row.fts_rowid)
+      this.stmt('UPDATE messages_fts SET thread_id = ? WHERE rowid = ?').run(threadId, row.fts_rowid)
     }
   }
 
@@ -428,6 +506,7 @@ export class GlassmailDB {
     this.dbPath = join(userDataDir, 'glassmail.sqlite')
     if (opts.readOnly) {
       this.db = new DatabaseSync(this.dbPath, { readOnly: true })
+      this.nativePrepare = this.db.prepare
       this.db.exec('PRAGMA cache_size = -64000;')
       this.db.exec('PRAGMA temp_store = MEMORY;')
       this.db.exec('PRAGMA busy_timeout = 5000;')
@@ -435,7 +514,9 @@ export class GlassmailDB {
     }
     mkdirSync(dirname(this.dbPath), { recursive: true })
     this.db = new DatabaseSync(this.dbPath)
+    this.nativePrepare = this.db.prepare
     this.db.exec('PRAGMA journal_mode = WAL;')
+    this.db.exec('PRAGMA wal_autocheckpoint = 8000;')
     this.db.exec('PRAGMA synchronous = NORMAL;')
     this.db.exec('PRAGMA cache_size = -32000;')
     this.db.exec('PRAGMA temp_store = MEMORY;')
@@ -452,23 +533,23 @@ export class GlassmailDB {
   }
 
   private getActiveMutation(threadId: string): RecentThreadMutation | undefined {
+    const now = Date.now()
+    if (this.recentMutations.size > 0) this.sweepExpiredGuards(now)
     let entry = this.recentMutations.get(threadId)
-    if (entry && Date.now() > entry.expiresAt) {
+    if (entry && now > entry.expiresAt) {
       this.recentMutations.delete(threadId)
       entry = undefined
     }
     // Also honor any durable pending remote mutations in SQLite so optimistic local state survives
     // beyond the 90s in-memory TTL and across app restarts until remote execution succeeds.
     try {
-      const pendingRows = this.db
-        .prepare(
-          `SELECT action, target_role, target_folder_name, created_at, updated_at,
-                  json_extract(snapshot_json, '$.partial') AS partial
-           FROM remote_mutation_outbox
-           WHERE thread_id = ? AND status IN ('pending', 'executing')
-           ORDER BY created_at ASC, rowid ASC`
-        )
-        .all(threadId) as {
+      const pendingRows = this.stmt(
+        `SELECT action, target_role, target_folder_name, created_at, updated_at,
+                json_extract(snapshot_json, '$.partial') AS partial
+         FROM remote_mutation_outbox
+         WHERE thread_id = ? AND status IN ('pending', 'executing')
+         ORDER BY created_at ASC, rowid ASC`
+      ).all(threadId) as {
         action: RemoteMutationAction
         target_role: string | null
         target_folder_name: string | null
@@ -513,20 +594,20 @@ export class GlassmailDB {
   }
 
   private isRecentlyDeletedRemote(accountId: string, remoteId: string): boolean {
+    const now = Date.now()
+    if (this.recentDeletedRemoteIds.size > 0) this.sweepExpiredGuards(now)
     const key = `${accountId}|${remoteId}`
     const exp = this.recentDeletedRemoteIds.get(key)
     if (exp) {
-      if (Date.now() <= exp) return true
+      if (now <= exp) return true
       this.recentDeletedRemoteIds.delete(key)
     }
     // Also guard against resurrecting messages with a durable pending remote delete in the outbox
     try {
-      const pendingDeletes = this.db
-        .prepare(
-          `SELECT snapshot_json FROM remote_mutation_outbox
-           WHERE account_id = ? AND status IN ('pending', 'executing') AND action = 'delete'`
-        )
-        .all(accountId) as { snapshot_json: string | null }[]
+      const pendingDeletes = this.stmt(
+        `SELECT snapshot_json FROM remote_mutation_outbox
+         WHERE account_id = ? AND status IN ('pending', 'executing') AND action = 'delete'`
+      ).all(accountId) as { snapshot_json: string | null }[]
       for (const row of pendingDeletes) {
         if (!row.snapshot_json) continue
         try {
@@ -560,6 +641,7 @@ export class GlassmailDB {
         expiresAt: Math.max(this.recentMutations.get(tid)?.expiresAt || 0, now + ttlMs)
       })
     }
+    this.sweepExpiredGuards(now)
   }
 
   private initSchema(): void {
@@ -1685,7 +1767,7 @@ export class GlassmailDB {
   }
 
   getSettings(): AppSettings {
-    const row = this.db.prepare('SELECT value FROM kv_settings WHERE key = ?').get('app_settings') as
+    const row = this.stmt('SELECT value FROM kv_settings WHERE key = ?').get('app_settings') as
       | { value: string }
       | undefined
     if (!row) return this.cloneDefaultSettings()
@@ -1723,35 +1805,35 @@ export class GlassmailDB {
   }
 
   saveSettings(settings: AppSettings): void {
-    this.db
-      .prepare('INSERT INTO kv_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
-      .run('app_settings', JSON.stringify(settings))
+    this.stmt('INSERT INTO kv_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run(
+      'app_settings',
+      JSON.stringify(settings)
+    )
   }
 
   getRawKv(key: string): string | null {
-    const row = this.db.prepare('SELECT value FROM kv_settings WHERE key = ?').get(key) as
+    const row = this.stmt('SELECT value FROM kv_settings WHERE key = ?').get(key) as
       | { value: string }
       | undefined
     return row ? row.value : null
   }
 
   setRawKv(key: string, value: string): void {
-    this.db
-      .prepare('INSERT INTO kv_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
-      .run(key, value)
+    this.stmt('INSERT INTO kv_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run(
+      key,
+      value
+    )
   }
 
   // ---- Accounts ----
   listAccounts(): Account[] {
-    const rows = this.db
-      .prepare(`
+    const rows = this.stmt(`
         SELECT a.*,
           (SELECT COUNT(*) FROM threads t WHERE t.account_id = a.id AND t.folder_role = 'inbox' AND t.is_read = 0 AND t.snoozed_until IS NULL) AS unread_count,
           (SELECT COUNT(*) FROM threads t WHERE t.account_id = a.id AND t.folder_role = 'inbox' AND t.snoozed_until IS NULL) AS total_count
         FROM accounts a
         ORDER BY a.is_demo ASC, a.name ASC
-      `)
-      .all() as Record<string, unknown>[]
+      `).all() as Record<string, unknown>[]
     const accounts = rows.map((r) => this.mapAccount(r))
     const order = this.getSettings().accountOrder || []
     if (order.length === 0) return accounts
@@ -1770,7 +1852,7 @@ export class GlassmailDB {
   }
 
   getAccount(id: string): Account | null {
-    const r = this.db.prepare('SELECT * FROM accounts WHERE id = ?').get(id) as Record<string, unknown> | undefined
+    const r = this.stmt('SELECT * FROM accounts WHERE id = ?').get(id) as Record<string, unknown> | undefined
     return r ? this.mapAccount(r) : null
   }
 
@@ -2770,10 +2852,7 @@ export class GlassmailDB {
           const msgs = this.db
             .prepare(`SELECT account_id, remote_id FROM messages WHERE thread_id IN (${tPh})`)
             .all(...matchingThreadIds) as { account_id: string; remote_id: string }[]
-          const exp = now + 90_000
-          for (const m of msgs) {
-            if (m.remote_id) this.recentDeletedRemoteIds.set(`${m.account_id}|${m.remote_id}`, exp)
-          }
+          this.recordDeletedRemoteIds(msgs, 90_000)
           this.recordThreadMutation(matchingThreadIds, { deleted: true }, 90_000)
           this.deleteMessageFtsByThreadIds(matchingThreadIds)
           this.db.prepare(`DELETE FROM threads WHERE id IN (${tPh})`).run(...matchingThreadIds)
@@ -2899,8 +2978,7 @@ export class GlassmailDB {
     const cleanedSnippet = cleanSnippet(msg.snippet || '')
     const cleanedSubject = repairMojibake(msg.subject || '') || '(No subject)'
     this.runInTransaction(() => {
-    this.db
-      .prepare(`
+    this.stmt(`
         INSERT INTO threads (
           id, account_id, remote_thread_id, subject, snippet, last_message_at,
           message_count, is_read, is_starred, has_attachments, category, folder_role,
@@ -2917,8 +2995,18 @@ export class GlassmailDB {
           sign_in_code = CASE WHEN excluded.last_message_at >= threads.last_message_at THEN excluded.sign_in_code ELSE threads.sign_in_code END,
           trackers_blocked = MAX(threads.trackers_blocked, excluded.trackers_blocked),
           scam_warning = COALESCE(excluded.scam_warning, threads.scam_warning)
-      `)
-      .run(
+        WHERE (excluded.last_message_at >= threads.last_message_at AND (
+            threads.subject IS NOT excluded.subject
+            OR threads.snippet IS NOT excluded.snippet
+            OR threads.sign_in_code IS NOT excluded.sign_in_code
+          ))
+          OR excluded.last_message_at > threads.last_message_at
+          OR (excluded.is_read = 0 AND threads.is_read IS NOT 0)
+          OR excluded.is_starred > threads.is_starred
+          OR excluded.has_attachments > threads.has_attachments
+          OR excluded.trackers_blocked > threads.trackers_blocked
+          OR (excluded.scam_warning IS NOT NULL AND threads.scam_warning IS NOT excluded.scam_warning)
+      `).run(
         msg.threadId,
         msg.accountId,
         remoteThreadId,
@@ -2941,8 +3029,7 @@ export class GlassmailDB {
         msg.unsubscribeMailto ?? null
       )
 
-    this.db
-      .prepare(`
+    this.stmt(`
         INSERT INTO messages (
           id, account_id, thread_id, remote_id, message_id_header,
           from_json, to_json, cc_json, bcc_json, subject, snippet,
@@ -2961,8 +3048,16 @@ export class GlassmailDB {
           folder_role = excluded.folder_role,
           folder_name = excluded.folder_name,
           labels_json = excluded.labels_json
-      `)
-      .run(
+        WHERE messages.date IS NOT excluded.date
+          OR messages.snippet IS NOT excluded.snippet
+          OR messages.is_read IS NOT excluded.is_read
+          OR messages.is_starred IS NOT excluded.is_starred
+          OR messages.is_sent IS NOT excluded.is_sent
+          OR messages.has_attachments IS NOT excluded.has_attachments
+          OR messages.folder_role IS NOT excluded.folder_role
+          OR messages.folder_name IS NOT excluded.folder_name
+          OR messages.labels_json IS NOT excluded.labels_json
+      `).run(
         msg.id,
         msg.accountId,
         msg.threadId,
@@ -2995,14 +3090,14 @@ export class GlassmailDB {
         storedVerdict(msg.senderVerified)
       )
 
-    for (const att of msg.attachments || []) {
-      this.db
-        .prepare(`
+    if (msg.attachments && msg.attachments.length > 0) {
+      const insertAtt = this.stmt(`
           INSERT INTO attachments (id, message_id, filename, mime_type, size, content_id, is_inline, local_path, remote_attachment_id, file_ext)
           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT(id) DO NOTHING
         `)
-        .run(
+      for (const att of msg.attachments) {
+        insertAtt.run(
           att.id,
           msg.id,
           att.filename,
@@ -3014,12 +3109,41 @@ export class GlassmailDB {
           att.remoteAttachmentId ?? null,
           extractFileExt(att.filename)
         )
+      }
     }
 
-    // Update FTS index (O(1) via messages_fts_rowids)
+    // Update FTS index (O(1) via messages_fts_rowids). Skip redundant delete+reinsert on conflict re-syncs
+    // when messages_fts_rowids already has the message and its indexed text columns are unchanged.
+    const nextSubject = msg.subject || ''
     const senderStr = `${msg.from.name} ${msg.from.email}`
     const recipStr = [...msg.to, ...msg.cc].map((r) => `${r.name} ${r.email}`).join(' ')
-    this.upsertMessageFts(msg.id, msg.threadId, msg.accountId, msg.subject || '', senderStr, recipStr, msg.bodyText || '')
+    const nextBodyText = msg.bodyText || ''
+    let needsFtsUpsert = true
+    if (!msg.isDraft) {
+      const ftsRow = this.stmt('SELECT fts_rowid FROM messages_fts_rowids WHERE message_id = ?').get(msg.id) as
+        | { fts_rowid: number | bigint }
+        | undefined
+      if (ftsRow) {
+        const existingFts = this.stmt(
+          'SELECT thread_id, subject, sender, recipients, body_text FROM messages_fts WHERE rowid = ?'
+        ).get(ftsRow.fts_rowid) as
+          | { thread_id: string; subject: string; sender: string; recipients: string; body_text: string }
+          | undefined
+        if (
+          existingFts &&
+          existingFts.thread_id === msg.threadId &&
+          existingFts.subject === nextSubject &&
+          existingFts.sender === senderStr &&
+          existingFts.recipients === recipStr &&
+          existingFts.body_text === nextBodyText
+        ) {
+          needsFtsUpsert = false
+        }
+      }
+    }
+    if (needsFtsUpsert) {
+      this.upsertMessageFts(msg.id, msg.threadId, msg.accountId, nextSubject, senderStr, recipStr, nextBodyText)
+    }
 
     // Continuously enrich local contact autocomplete index from newly synced messages
     try {
@@ -3048,80 +3172,50 @@ export class GlassmailDB {
       // Non-fatal contact enrichment
     }
 
-    // Recompute thread message count, waiting_since, latest_from, and effective folder_role/folder_name.
-    // A Sent copy says where a conversation is only when there is nothing else: an archived or trashed one does
-    // not leave its folder because the newest message is the person's own reply
-    const stats = this.db
-      .prepare(`
-        SELECT ${DISTINCT_THREAD_MESSAGE_COUNT_SQL} AS cnt,
-          (SELECT is_sent FROM messages WHERE thread_id = ? AND is_draft = 0 ORDER BY date DESC LIMIT 1) AS last_non_draft_is_sent,
-          (SELECT date FROM messages WHERE thread_id = ? AND is_draft = 0 ORDER BY date DESC LIMIT 1) AS last_non_draft_date,
-          (SELECT date FROM messages WHERE thread_id = ? ORDER BY date DESC LIMIT 1) AS last_date,
-          (SELECT from_json FROM messages WHERE thread_id = ? ORDER BY date DESC LIMIT 1) AS last_from,
-          (SELECT folder_role FROM messages WHERE thread_id = ? ORDER BY folder_role = 'sent', date DESC LIMIT 1) AS last_folder_role,
-          (SELECT folder_name FROM messages WHERE thread_id = ? ORDER BY folder_role = 'sent', date DESC LIMIT 1) AS last_folder_name,
-          (SELECT folder_name FROM messages WHERE thread_id = ? AND folder_role = 'inbox' ORDER BY date DESC LIMIT 1) AS inbox_folder_name
-        FROM messages WHERE thread_id = ?
-      `)
-      .get(
+    // Single-pass thread rollup (message count, waiting_since, latest_from, effective folder, labels, unsubscribe).
+    const rollup = this.computeThreadRollup(msg.threadId, msg.folderRole, msg.folderName || 'Inbox')
+    if (rollup) {
+      const nextFrom = rollup.lastFrom || JSON.stringify(msg.from)
+      const nextLabelsJson = JSON.stringify(rollup.mergedLabels)
+      this.stmt(`
+          UPDATE threads
+          SET message_count = ?, last_message_at = COALESCE(?, last_message_at),
+              waiting_since = ?, latest_from_json = ?, folder_role = ?,
+              folder_name = ?, labels_json = ?, unsubscribe_url = ?, unsubscribe_mailto = ?
+          WHERE id = ?
+            AND (
+              message_count IS NOT ?
+              OR last_message_at IS NOT COALESCE(?, last_message_at)
+              OR waiting_since IS NOT ?
+              OR latest_from_json IS NOT ?
+              OR folder_role IS NOT ?
+              OR folder_name IS NOT ?
+              OR labels_json IS NOT ?
+              OR unsubscribe_url IS NOT ?
+              OR unsubscribe_mailto IS NOT ?
+            )
+        `).run(
+        rollup.cnt,
+        rollup.lastDate,
+        rollup.waitingSince,
+        nextFrom,
+        rollup.effectiveRole,
+        rollup.effectiveName,
+        nextLabelsJson,
+        rollup.unsubscribeUrl,
+        rollup.unsubscribeMailto,
         msg.threadId,
-        msg.threadId,
-        msg.threadId,
-        msg.threadId,
-        msg.threadId,
-        msg.threadId,
-        msg.threadId,
-        msg.threadId
-      ) as {
-      cnt: number
-      last_non_draft_is_sent: number | null
-      last_non_draft_date: number | null
-      last_date: number
-      last_from: string
-      last_folder_role: string | null
-      last_folder_name: string | null
-      inbox_folder_name: string | null
+        rollup.cnt,
+        rollup.lastDate,
+        rollup.waitingSince,
+        nextFrom,
+        rollup.effectiveRole,
+        rollup.effectiveName,
+        nextLabelsJson,
+        rollup.unsubscribeUrl,
+        rollup.unsubscribeMailto
+      )
     }
-
-    const effectiveRole = stats.inbox_folder_name ? 'inbox' : stats.last_folder_role || msg.folderRole
-    const effectiveName = stats.inbox_folder_name || stats.last_folder_name || msg.folderName || 'Inbox'
-    const waitingSince =
-      !['drafts', 'trash', 'junk'].includes(effectiveRole) && stats.last_non_draft_is_sent === 1
-        ? stats.last_non_draft_date
-        : null
-
-    // Merge all message labels across the thread so custom labels (e.g. Gmail folders) are always up to date
-    const labelRows = this.db
-      .prepare('SELECT labels_json FROM messages WHERE thread_id = ?')
-      .all(msg.threadId) as { labels_json: string | null }[]
-    const mergedLabels = Array.from(
-      new Set(
-        labelRows.flatMap((r) => {
-          try {
-            return JSON.parse(r.labels_json || '[]') as string[]
-          } catch {
-            return []
-          }
-        })
-      )
-    )
-
-    this.db
-      .prepare(
-        'UPDATE threads SET message_count = ?, last_message_at = COALESCE(?, last_message_at), waiting_since = ?, latest_from_json = ?, folder_role = ?, folder_name = ?, labels_json = ? WHERE id = ?'
-      )
-      .run(
-        stats.cnt,
-        stats.last_date,
-        waitingSince,
-        stats.last_from || JSON.stringify(msg.from),
-        effectiveRole,
-        effectiveName,
-        JSON.stringify(mergedLabels),
-        msg.threadId
-      )
-
-    this.refreshThreadUnsubscribe(msg.threadId)
 
     const capture = this.syncThreadCaptures.get(msg.accountId)
     if (capture) {
@@ -3167,7 +3261,7 @@ export class GlassmailDB {
 
     const affectedThreads = new Set<string>()
     this.runInTransaction(() => {
-    const delMsg = this.db.prepare('DELETE FROM messages WHERE id = ?')
+    const delMsg = this.stmt('DELETE FROM messages WHERE id = ?')
     this.deleteMessageFtsByMessageIds(stale.map((s) => s.id))
 
     for (const s of stale) {
@@ -3176,73 +3270,7 @@ export class GlassmailDB {
     }
 
     for (const threadId of affectedThreads) {
-      const remaining = this.db
-        .prepare(
-          `SELECT ${DISTINCT_THREAD_MESSAGE_COUNT_SQL} AS cnt,
-            MAX(date) AS last_date,
-            MIN(is_read) AS all_read,
-            MAX(is_starred) AS any_starred,
-            MAX(has_attachments) AS any_att,
-            (SELECT subject FROM messages WHERE thread_id = ? ORDER BY date DESC LIMIT 1) AS last_subject,
-            (SELECT snippet FROM messages WHERE thread_id = ? ORDER BY date DESC LIMIT 1) AS last_snippet,
-            (SELECT is_sent FROM messages WHERE thread_id = ? AND is_draft = 0 ORDER BY date DESC LIMIT 1) AS last_non_draft_is_sent,
-            (SELECT date FROM messages WHERE thread_id = ? AND is_draft = 0 ORDER BY date DESC LIMIT 1) AS last_non_draft_date,
-            (SELECT from_json FROM messages WHERE thread_id = ? ORDER BY date DESC LIMIT 1) AS last_from,
-            (SELECT folder_role FROM messages WHERE thread_id = ? ORDER BY folder_role = 'sent', date DESC LIMIT 1) AS last_folder_role,
-            (SELECT folder_name FROM messages WHERE thread_id = ? ORDER BY folder_role = 'sent', date DESC LIMIT 1) AS last_folder_name,
-            (SELECT folder_name FROM messages WHERE thread_id = ? AND folder_role = 'inbox' ORDER BY date DESC LIMIT 1) AS inbox_folder_name
-          FROM messages WHERE thread_id = ?`
-        )
-        .get(threadId, threadId, threadId, threadId, threadId, threadId, threadId, threadId, threadId) as {
-        cnt: number
-        last_date: number | null
-        all_read: number | null
-        any_starred: number | null
-        any_att: number | null
-        last_subject: string | null
-        last_snippet: string | null
-        last_non_draft_is_sent: number | null
-        last_non_draft_date: number | null
-        last_from: string | null
-        last_folder_role: string | null
-        last_folder_name: string | null
-        inbox_folder_name: string | null
-      }
-
-      if (!remaining || remaining.cnt === 0) {
-        this.db.prepare('DELETE FROM threads WHERE id = ?').run(threadId)
-      } else {
-        const effectiveRole = remaining.inbox_folder_name ? 'inbox' : remaining.last_folder_role || 'archive'
-        const effectiveName = remaining.inbox_folder_name || remaining.last_folder_name || 'Archive'
-        const waitingSince =
-          !['drafts', 'trash', 'junk'].includes(effectiveRole) && remaining.last_non_draft_is_sent === 1
-            ? remaining.last_non_draft_date
-            : null
-        this.db
-          .prepare(
-            `UPDATE threads
-             SET message_count = ?, last_message_at = ?, is_read = ?, is_starred = ?, has_attachments = ?,
-                 subject = COALESCE(?, subject), snippet = COALESCE(?, snippet),
-                 waiting_since = ?, latest_from_json = COALESCE(?, latest_from_json),
-                 folder_role = ?, folder_name = ?
-             WHERE id = ?`
-          )
-          .run(
-            remaining.cnt,
-            remaining.last_date || Date.now(),
-            remaining.all_read ? 1 : 0,
-            remaining.any_starred ? 1 : 0,
-            remaining.any_att ? 1 : 0,
-            remaining.last_subject,
-            remaining.last_snippet,
-            waitingSince,
-            remaining.last_from,
-            effectiveRole,
-            effectiveName,
-            threadId
-          )
-        this.refreshThreadUnsubscribe(threadId)
-      }
+      this.recomputeThreadFromMessages(threadId)
     }
     })
 
@@ -3281,7 +3309,7 @@ export class GlassmailDB {
       params.push(uniqueIds[0])
       return uniqueIds
     }
-    const allAccountRows = this.db.prepare('SELECT id FROM accounts').all() as { id: string }[]
+    const allAccountRows = this.stmt('SELECT id FROM accounts').all() as { id: string }[]
     const selected = new Set(uniqueIds)
     if (allAccountRows.length > 0 && allAccountRows.every((a) => selected.has(a.id))) {
       return null
@@ -3410,7 +3438,7 @@ export class GlassmailDB {
         ORDER BY r.sent_date DESC
       `
       params.push(opts.limit ?? 200, opts.offset ?? 0)
-      const rows = this.db.prepare(sql).all(...params) as Record<string, unknown>[]
+      const rows = this.stmt(sql).all(...params) as Record<string, unknown>[]
       return rows.map((r) => {
         const base = this.mapThreadSummary(r)
         const sentTo = r.sent_to_json ? (JSON.parse(String(r.sent_to_json)) as EmailAddress[]) : []
@@ -3470,7 +3498,7 @@ export class GlassmailDB {
         ORDER BY r.draft_date DESC
       `
       params.push(opts.limit ?? 200, opts.offset ?? 0)
-      const rows = this.db.prepare(sql).all(...params) as Record<string, unknown>[]
+      const rows = this.stmt(sql).all(...params) as Record<string, unknown>[]
       return rows.map((r) => {
         const base = this.mapThreadSummary(r)
         const draftTo = r.draft_to_json ? (JSON.parse(String(r.draft_to_json)) as EmailAddress[]) : []
@@ -3548,7 +3576,7 @@ export class GlassmailDB {
         ORDER BY r.received_date DESC
       `
       params.push(opts.limit ?? 200, opts.offset ?? 0)
-      const rows = this.db.prepare(sql).all(...params) as Record<string, unknown>[]
+      const rows = this.stmt(sql).all(...params) as Record<string, unknown>[]
       return rows.map((r) => {
         const base = this.mapThreadSummary(r)
         return {
@@ -3585,7 +3613,7 @@ export class GlassmailDB {
       ORDER BY r.last_message_at DESC
     `
     params.push(opts.limit ?? 200, opts.offset ?? 0)
-    const rows = this.db.prepare(sql).all(...params) as Record<string, unknown>[]
+    const rows = this.stmt(sql).all(...params) as Record<string, unknown>[]
     return rows.map((r) => this.mapThreadSummary(r))
   }
 
@@ -3593,20 +3621,18 @@ export class GlassmailDB {
     threadId: string,
     opts: { includeDuplicates?: boolean; includeBodies: boolean; includeAttachments: boolean }
   ): ThreadDetail | null {
-    const row = this.db
-      .prepare(`
+    const row = this.stmt(`
         SELECT t.*, a.color AS account_color, a.icon AS account_icon, a.email AS account_email
         FROM threads t
         JOIN accounts a ON a.id = t.account_id
         WHERE t.id = ?
-      `)
-      .get(threadId) as Record<string, unknown> | undefined
+      `).get(threadId) as Record<string, unknown> | undefined
     if (!row) return null
 
     const msgSql = opts.includeBodies
       ? 'SELECT * FROM messages WHERE thread_id = ? ORDER BY date ASC'
       : `SELECT ${MESSAGE_METADATA_COLUMNS} FROM messages WHERE thread_id = ? ORDER BY date ASC`
-    const msgRows = this.db.prepare(msgSql).all(threadId) as Record<string, unknown>[]
+    const msgRows = this.stmt(msgSql).all(threadId) as Record<string, unknown>[]
 
     const attachmentsByMessageId = new Map<string, Attachment[]>()
     if (opts.includeAttachments && msgRows.length > 0) {
@@ -3893,19 +3919,17 @@ export class GlassmailDB {
   getStoredSentRange(accountIds?: string[]): { email: string; sentCount: number; oldestSentAt: number }[] {
     const hasFilter = Boolean(accountIds && accountIds.length > 0)
     const filter = hasFilter ? ` AND account_id IN (${accountIds!.map(() => '?').join(',')})` : ''
-    const rows = this.db
-      .prepare(
-        `SELECT a.email AS email, SUM(s.n) AS n, MIN(s.oldest) AS oldest
-         FROM (
-           SELECT account_id, COUNT(*) AS n, MIN(date) AS oldest
-           FROM messages
-           WHERE is_sent = 1 AND is_draft = 0${filter}
-           GROUP BY account_id
-         ) s
-         JOIN accounts a ON a.id = s.account_id
-         GROUP BY a.email`
-      )
-      .all(...(hasFilter ? accountIds! : [])) as { email: string; n: number; oldest: number }[]
+    const rows = this.stmt(
+      `SELECT a.email AS email, SUM(s.n) AS n, MIN(s.oldest) AS oldest
+       FROM (
+         SELECT account_id, COUNT(*) AS n, MIN(date) AS oldest
+         FROM messages
+         WHERE is_sent = 1 AND is_draft = 0${filter}
+         GROUP BY account_id
+       ) s
+       JOIN accounts a ON a.id = s.account_id
+       GROUP BY a.email`
+    ).all(...(hasFilter ? accountIds! : [])) as { email: string; n: number; oldest: number }[]
     return rows.map((r) => ({ email: String(r.email), sentCount: Number(r.n), oldestSentAt: Number(r.oldest) }))
   }
 
@@ -4458,22 +4482,20 @@ export class GlassmailDB {
   }
 
   getKnownRemoteIds(accountId: string): Set<string> {
-    const rows = this.db
-      .prepare('SELECT remote_id FROM messages WHERE account_id = ?')
-      .all(accountId) as { remote_id: string }[]
+    const rows = this.stmt('SELECT remote_id FROM messages WHERE account_id = ?').all(accountId) as {
+      remote_id: string
+    }[]
     return new Set(rows.map((r) => r.remote_id))
   }
 
   getRemoteIdsMissingAttachments(accountId: string): Set<string> {
-    const rows = this.db
-      .prepare(`
+    const rows = this.stmt(`
         SELECT m.remote_id
         FROM messages m
         WHERE m.account_id = ?
           AND m.has_attachments = 1
           AND NOT EXISTS (SELECT 1 FROM attachments a WHERE a.message_id = m.id)
-      `)
-      .all(accountId) as { remote_id: string }[]
+      `).all(accountId) as { remote_id: string }[]
     return new Set(rows.map((r) => r.remote_id))
   }
 
@@ -4517,16 +4539,12 @@ export class GlassmailDB {
   }
 
   getCachedMessageIds(accountId: string): Set<string> {
-    const rows = this.db
-      .prepare('SELECT id FROM messages WHERE account_id = ?')
-      .all(accountId) as { id: string }[]
+    const rows = this.stmt('SELECT id FROM messages WHERE account_id = ?').all(accountId) as { id: string }[]
     return new Set(rows.map((r) => r.id))
   }
 
   updateLocalMessageFlagsById(messageId: string, isRead: boolean, isStarred: boolean): void {
-    const row = this.db
-      .prepare('SELECT id, thread_id, is_read, is_starred, date FROM messages WHERE id = ?')
-      .get(messageId) as
+    const row = this.stmt('SELECT id, thread_id, is_read, is_starred, date FROM messages WHERE id = ?').get(messageId) as
       | { id: string; thread_id: string; is_read: number; is_starred: number; date: number }
       | undefined
     if (!row) return
@@ -4540,14 +4558,16 @@ export class GlassmailDB {
 
     if (row.is_read === rVal && row.is_starred === sVal) return
 
-    this.db.prepare('UPDATE messages SET is_read = ?, is_starred = ? WHERE id = ?').run(rVal, sVal, row.id)
-    const agg = this.db
-      .prepare('SELECT MIN(is_read) AS all_read, MAX(is_starred) AS any_starred FROM messages WHERE thread_id = ?')
-      .get(row.thread_id) as { all_read: number | null; any_starred: number | null } | undefined
+    this.stmt('UPDATE messages SET is_read = ?, is_starred = ? WHERE id = ?').run(rVal, sVal, row.id)
+    const agg = this.stmt(
+      'SELECT MIN(is_read) AS all_read, MAX(is_starred) AS any_starred FROM messages WHERE thread_id = ?'
+    ).get(row.thread_id) as { all_read: number | null; any_starred: number | null } | undefined
     if (agg) {
-      this.db
-        .prepare('UPDATE threads SET is_read = ?, is_starred = ? WHERE id = ?')
-        .run(agg.all_read ?? rVal, agg.any_starred ?? sVal, row.thread_id)
+      this.stmt('UPDATE threads SET is_read = ?, is_starred = ? WHERE id = ?').run(
+        agg.all_read ?? rVal,
+        agg.any_starred ?? sVal,
+        row.thread_id
+      )
     }
   }
 
@@ -4557,9 +4577,9 @@ export class GlassmailDB {
     isRead: boolean,
     isStarred: boolean
   ): void {
-    const row = this.db
-      .prepare('SELECT id, thread_id, is_read, is_starred, date FROM messages WHERE account_id = ? AND remote_id = ?')
-      .get(accountId, remoteId) as
+    const row = this.stmt(
+      'SELECT id, thread_id, is_read, is_starred, date FROM messages WHERE account_id = ? AND remote_id = ?'
+    ).get(accountId, remoteId) as
       | { id: string; thread_id: string; is_read: number; is_starred: number; date: number }
       | undefined
     if (!row) return
@@ -4573,14 +4593,16 @@ export class GlassmailDB {
 
     if (row.is_read === rVal && row.is_starred === sVal) return
 
-    this.db.prepare('UPDATE messages SET is_read = ?, is_starred = ? WHERE id = ?').run(rVal, sVal, row.id)
-    const agg = this.db
-      .prepare('SELECT MIN(is_read) AS all_read, MAX(is_starred) AS any_starred FROM messages WHERE thread_id = ?')
-      .get(row.thread_id) as { all_read: number | null; any_starred: number | null } | undefined
+    this.stmt('UPDATE messages SET is_read = ?, is_starred = ? WHERE id = ?').run(rVal, sVal, row.id)
+    const agg = this.stmt(
+      'SELECT MIN(is_read) AS all_read, MAX(is_starred) AS any_starred FROM messages WHERE thread_id = ?'
+    ).get(row.thread_id) as { all_read: number | null; any_starred: number | null } | undefined
     if (agg) {
-      this.db
-        .prepare('UPDATE threads SET is_read = ?, is_starred = ? WHERE id = ?')
-        .run(agg.all_read ?? rVal, agg.any_starred ?? sVal, row.thread_id)
+      this.stmt('UPDATE threads SET is_read = ?, is_starred = ? WHERE id = ?').run(
+        agg.all_read ?? rVal,
+        agg.any_starred ?? sVal,
+        row.thread_id
+      )
     }
   }
 
@@ -4634,106 +4656,179 @@ export class GlassmailDB {
     return true
   }
 
-  private recomputeThreadFromMessages(threadId: string): void {
-    const remaining = this.db
-      .prepare(
-        `SELECT ${DISTINCT_THREAD_MESSAGE_COUNT_SQL} AS cnt,
-          MAX(date) AS last_date,
-          MIN(is_read) AS all_read,
-          MAX(is_starred) AS any_starred,
-          MAX(has_attachments) AS any_att,
-          (SELECT subject FROM messages WHERE thread_id = ? ORDER BY date DESC LIMIT 1) AS last_subject,
-          (SELECT snippet FROM messages WHERE thread_id = ? ORDER BY date DESC LIMIT 1) AS last_snippet,
-          (SELECT is_sent FROM messages WHERE thread_id = ? AND is_draft = 0 ORDER BY date DESC LIMIT 1) AS last_non_draft_is_sent,
-          (SELECT date FROM messages WHERE thread_id = ? AND is_draft = 0 ORDER BY date DESC LIMIT 1) AS last_non_draft_date,
-          (SELECT from_json FROM messages WHERE thread_id = ? ORDER BY date DESC LIMIT 1) AS last_from,
-          (SELECT folder_role FROM messages WHERE thread_id = ? ORDER BY folder_role = 'sent', date DESC LIMIT 1) AS last_folder_role,
-          (SELECT folder_name FROM messages WHERE thread_id = ? ORDER BY folder_role = 'sent', date DESC LIMIT 1) AS last_folder_name,
-          (SELECT folder_name FROM messages WHERE thread_id = ? AND folder_role = 'inbox' ORDER BY date DESC LIMIT 1) AS inbox_folder_name
-        FROM messages WHERE thread_id = ?`
-      )
-      .get(threadId, threadId, threadId, threadId, threadId, threadId, threadId, threadId, threadId) as {
-      cnt: number
-      last_date: number | null
-      all_read: number | null
-      any_starred: number | null
-      any_att: number | null
-      last_subject: string | null
-      last_snippet: string | null
-      last_non_draft_is_sent: number | null
-      last_non_draft_date: number | null
-      last_from: string | null
-      last_folder_role: string | null
-      last_folder_name: string | null
-      inbox_folder_name: string | null
+  /**
+   * Computes all thread rollup fields (distinct message count, latest date/subject/snippet/from,
+   * read/starred/attachments flags, effective folder role/name, waiting_since, merged labels,
+   * and unsubscribe link/mailto) in a single date-DESC ordered pass over the thread's small message columns.
+   */
+  private computeThreadRollup(
+    threadId: string,
+    fallbackRole = 'archive',
+    fallbackName = 'Archive'
+  ): {
+    cnt: number
+    lastDate: number
+    allRead: boolean
+    anyStarred: boolean
+    anyAtt: boolean
+    lastSubject: string | null
+    lastSnippet: string | null
+    lastFrom: string | null
+    effectiveRole: string
+    effectiveName: string
+    waitingSince: number | null
+    mergedLabels: string[]
+    unsubscribeUrl: string | null
+    unsubscribeMailto: string | null
+  } | null {
+    const rows = this.stmt(
+      `SELECT id, message_id_header, date, is_read, is_starred, is_draft, is_sent,
+              has_attachments, subject, snippet, from_json, folder_role, folder_name,
+              labels_json, sender_verified, unsubscribe_url, unsubscribe_mailto
+       FROM messages
+       WHERE thread_id = ?
+       ORDER BY date DESC`
+    ).all(threadId) as Record<string, unknown>[]
+
+    if (rows.length === 0) return null
+
+    const distinctKeys = new Set<string>()
+    const mergedLabels = new Set<string>()
+    let allRead = true
+    let anyStarred = false
+    let anyAtt = false
+    let anyUnsub = false
+    let lastNonDraftIsSent: number | null = null
+    let lastNonDraftDate: number | null = null
+    let inboxFolderName: string | null = null
+    let firstNonSentRole: string | null = null
+    let firstNonSentName: string | null = null
+
+    const newest = rows[0]
+    const lastDate = Number(newest.date)
+    const lastSubject = newest.subject !== null && newest.subject !== undefined ? String(newest.subject) : null
+    const lastSnippet = newest.snippet !== null && newest.snippet !== undefined ? String(newest.snippet) : null
+    const lastFrom = newest.from_json !== null && newest.from_json !== undefined ? String(newest.from_json) : null
+    const firstAnyRole = newest.folder_role ? String(newest.folder_role) : null
+    const firstAnyName = newest.folder_name ? String(newest.folder_name) : null
+
+    for (const r of rows) {
+      const hdr = String(r.message_id_header ?? '').trim()
+      distinctKeys.add(hdr !== '' ? hdr.toLowerCase() : String(r.id))
+      if (!r.is_read) allRead = false
+      if (r.is_starred) anyStarred = true
+      if (r.has_attachments) anyAtt = true
+      if (r.unsubscribe_url || r.unsubscribe_mailto) anyUnsub = true
+
+      if (lastNonDraftIsSent === null && !r.is_draft) {
+        lastNonDraftIsSent = Number(r.is_sent)
+        lastNonDraftDate = Number(r.date)
+      }
+
+      const role = r.folder_role ? String(r.folder_role) : null
+      const fname = r.folder_name ? String(r.folder_name) : null
+      if (inboxFolderName === null && role === 'inbox' && fname) {
+        inboxFolderName = fname
+      }
+      if (firstNonSentRole === null && role !== 'sent') {
+        firstNonSentRole = role
+        firstNonSentName = fname
+      }
+
+      const labelsJson = r.labels_json
+      if (typeof labelsJson === 'string' && labelsJson !== '' && labelsJson !== '[]') {
+        try {
+          const parsed = JSON.parse(labelsJson) as string[]
+          if (Array.isArray(parsed)) {
+            for (const l of parsed) mergedLabels.add(l)
+          }
+        } catch {
+          // ignore malformed labels_json
+        }
+      }
     }
 
-    if (!remaining || remaining.cnt === 0) {
-      this.db.prepare('DELETE FROM threads WHERE id = ?').run(threadId)
+    const lastFolderRole = firstNonSentRole ?? firstAnyRole
+    const lastFolderName = firstNonSentRole !== null ? firstNonSentName : firstAnyName
+    const effectiveRole = inboxFolderName ? 'inbox' : lastFolderRole || fallbackRole
+    const effectiveName = inboxFolderName || lastFolderName || fallbackName
+    const waitingSince =
+      !['drafts', 'trash', 'junk'].includes(effectiveRole) && lastNonDraftIsSent === 1
+        ? lastNonDraftDate
+        : null
+
+    let unsubscribeUrl: string | null = null
+    let unsubscribeMailto: string | null = null
+    if (anyUnsub) {
+      const unsub = threadUnsubscribeMessage(rows.map((r) => this.mapUnsubscribeSource(r)))
+      unsubscribeUrl = unsub?.unsubscribeUrl ?? null
+      unsubscribeMailto = unsub?.unsubscribeMailto ?? null
+    }
+
+    return {
+      cnt: distinctKeys.size,
+      lastDate,
+      allRead,
+      anyStarred,
+      anyAtt,
+      lastSubject,
+      lastSnippet,
+      lastFrom,
+      effectiveRole,
+      effectiveName,
+      waitingSince,
+      mergedLabels: Array.from(mergedLabels),
+      unsubscribeUrl,
+      unsubscribeMailto
+    }
+  }
+
+  private recomputeThreadFromMessages(threadId: string): void {
+    const rollup = this.computeThreadRollup(threadId, 'archive', 'Archive')
+    if (!rollup || rollup.cnt === 0) {
+      this.stmt('DELETE FROM threads WHERE id = ?').run(threadId)
       return
     }
 
-    const labelRows = this.db
-      .prepare('SELECT labels_json FROM messages WHERE thread_id = ?')
-      .all(threadId) as { labels_json: string | null }[]
-    const mergedLabels = Array.from(
-      new Set(
-        labelRows.flatMap((r) => {
-          try {
-            return JSON.parse(r.labels_json || '[]') as string[]
-          } catch {
-            return []
-          }
-        })
-      )
+    this.stmt(`
+        UPDATE threads
+        SET message_count = ?, last_message_at = COALESCE(?, last_message_at),
+            is_read = ?, is_starred = ?, has_attachments = ?,
+            subject = COALESCE(?, subject), snippet = COALESCE(?, snippet),
+            waiting_since = ?, latest_from_json = COALESCE(?, latest_from_json),
+            folder_role = ?, folder_name = ?, labels_json = ?,
+            unsubscribe_url = ?, unsubscribe_mailto = ?
+        WHERE id = ?
+      `).run(
+      rollup.cnt,
+      rollup.lastDate,
+      rollup.allRead ? 1 : 0,
+      rollup.anyStarred ? 1 : 0,
+      rollup.anyAtt ? 1 : 0,
+      rollup.lastSubject,
+      rollup.lastSnippet,
+      rollup.waitingSince,
+      rollup.lastFrom,
+      rollup.effectiveRole,
+      rollup.effectiveName,
+      JSON.stringify(rollup.mergedLabels),
+      rollup.unsubscribeUrl,
+      rollup.unsubscribeMailto,
+      threadId
     )
-
-    const effectiveRole = remaining.inbox_folder_name ? 'inbox' : remaining.last_folder_role || 'archive'
-    const effectiveName = remaining.inbox_folder_name || remaining.last_folder_name || 'Archive'
-    const waitingSince =
-      !['drafts', 'trash', 'junk'].includes(effectiveRole) && remaining.last_non_draft_is_sent === 1
-        ? remaining.last_non_draft_date
-        : null
-
-    this.db
-      .prepare(
-        `UPDATE threads
-         SET message_count = ?, last_message_at = COALESCE(?, last_message_at),
-             is_read = ?, is_starred = ?, has_attachments = ?,
-             subject = COALESCE(?, subject), snippet = COALESCE(?, snippet),
-             waiting_since = ?, latest_from_json = COALESCE(?, latest_from_json),
-             folder_role = ?, folder_name = ?, labels_json = ?
-         WHERE id = ?`
-      )
-      .run(
-        remaining.cnt,
-        remaining.last_date,
-        remaining.all_read ? 1 : 0,
-        remaining.any_starred ? 1 : 0,
-        remaining.any_att ? 1 : 0,
-        remaining.last_subject,
-        remaining.last_snippet,
-        waitingSince,
-        remaining.last_from,
-        effectiveRole,
-        effectiveName,
-        JSON.stringify(mergedLabels),
-        threadId
-      )
-    this.refreshThreadUnsubscribe(threadId)
   }
 
   private refreshThreadUnsubscribe(threadId: string): void {
-    const rows = this.db
-      .prepare(
-        `SELECT from_json, date, is_sent, is_draft, folder_role, sender_verified, unsubscribe_url, unsubscribe_mailto
-         FROM messages WHERE thread_id = ?`
-      )
-      .all(threadId) as Record<string, unknown>[]
+    const rows = this.stmt(
+      `SELECT from_json, date, is_sent, is_draft, folder_role, sender_verified, unsubscribe_url, unsubscribe_mailto
+       FROM messages WHERE thread_id = ?`
+    ).all(threadId) as Record<string, unknown>[]
     const m = threadUnsubscribeMessage(rows.map((r) => this.mapUnsubscribeSource(r)))
-    this.db
-      .prepare('UPDATE threads SET unsubscribe_url = ?, unsubscribe_mailto = ? WHERE id = ?')
-      .run(m?.unsubscribeUrl ?? null, m?.unsubscribeMailto ?? null, threadId)
+    this.stmt('UPDATE threads SET unsubscribe_url = ?, unsubscribe_mailto = ? WHERE id = ?').run(
+      m?.unsubscribeUrl ?? null,
+      m?.unsubscribeMailto ?? null,
+      threadId
+    )
   }
 
   private mapUnsubscribeSource(r: Record<string, unknown>): UnsubscribeRow {
@@ -4884,10 +4979,7 @@ export class GlassmailDB {
     const msgs = this.db
       .prepare(`SELECT account_id, remote_id FROM messages WHERE thread_id IN (${ph})`)
       .all(...threadIds) as { account_id: string; remote_id: string }[]
-    const exp = Date.now() + 90_000
-    for (const m of msgs) {
-      if (m.remote_id) this.recentDeletedRemoteIds.set(`${m.account_id}|${m.remote_id}`, exp)
-    }
+    this.recordDeletedRemoteIds(msgs, 90_000)
     this.recordThreadMutation(threadIds, { deleted: true }, 90_000)
     this.runInTransaction(() => {
       this.deleteMessageFtsByThreadIds(threadIds)
@@ -4954,7 +5046,7 @@ export class GlassmailDB {
         where.push('m.account_id = ?')
         params.push(uniqueIds[0])
       } else {
-        const allAccountRows = this.db.prepare('SELECT id FROM accounts').all() as { id: string }[]
+        const allAccountRows = this.stmt('SELECT id FROM accounts').all() as { id: string }[]
         const selected = new Set(uniqueIds)
         if (!(allAccountRows.length > 0 && allAccountRows.every((a) => selected.has(a.id)))) {
           where.push(`m.account_id IN (${uniqueIds.map(() => '?').join(',')})`)
@@ -4962,16 +5054,14 @@ export class GlassmailDB {
         }
       }
     }
-    const rows = this.db
-      .prepare(`
+    const rows = this.stmt(`
         SELECT t.id, t.account_id, t.last_message_at, t.folder_role AS thread_role, t.folder_name AS thread_folder,
                t.labels_json AS thread_labels, m.from_json, m.date, m.is_sent, m.is_draft, m.folder_role,
                m.sender_verified, m.unsubscribe_url, m.unsubscribe_mailto
         FROM messages m JOIN threads t ON t.id = m.thread_id
         WHERE ${where.join(' AND ')}
         ORDER BY t.last_message_at DESC, m.date DESC
-      `)
-      .all(...params) as Record<string, unknown>[]
+      `).all(...params) as Record<string, unknown>[]
 
     // A conversation counts for the sender of its latest mailing-list message
     const groups = new Map<string, { threads: Map<string, number>; messages: UnsubscribeRow[] }>()
@@ -5061,9 +5151,7 @@ export class GlassmailDB {
       ${threadWhere}
     `
 
-    const row = this.db
-      .prepare(sql)
-      .get(now, now, now, now, now, now, ...accParams, ...accParams) as Record<string, unknown>
+    const row = this.stmt(sql).get(now, now, now, now, now, now, ...accParams, ...accParams) as Record<string, unknown>
 
     return {
       inbox: Number(row.inbox || 0),
@@ -5208,14 +5296,12 @@ export class GlassmailDB {
   }
 
   getCalendarEventById(id: string): CalendarEvent | null {
-    const row = this.db
-      .prepare(`
+    const row = this.stmt(`
         SELECT e.*, a.color AS account_color, a.icon AS account_icon, a.email AS account_email
         FROM calendar_events e
         JOIN accounts a ON a.id = e.account_id
         WHERE e.id = ?
-      `)
-      .get(id) as Record<string, unknown> | undefined
+      `).get(id) as Record<string, unknown> | undefined
     return row ? this.mapCalendarEventRow(row) : null
   }
 
@@ -5234,8 +5320,7 @@ export class GlassmailDB {
       // Only Google names the dates of a series with `<baseUid>_<timestamp>`, and its ids have at least five characters.
       const isGoogleId = baseUid !== cleanUid && baseUid.length >= 5
       const rows = isGoogleId
-        ? (this.db
-            .prepare(`
+        ? (this.stmt(`
               SELECT e.*, a.color AS account_color, a.icon AS account_icon, a.email AS account_email
               FROM (
                 SELECT * FROM calendar_events
@@ -5252,8 +5337,7 @@ export class GlassmailDB {
               WHERE (e.source <> 'local' OR e.calendar_id <> 'primary' OR ABS(e.start_at - COALESCE(?, e.start_at)) <= 300000)
               ORDER BY ABS(e.start_at - ?) ASC
               LIMIT 1
-            `)
-            .all(
+            `).all(
               accountId,
               cleanUid,
               accountId,
@@ -5264,8 +5348,7 @@ export class GlassmailDB {
               startAt ?? null,
               startAt ?? 0
             ) as Record<string, unknown>[])
-        : (this.db
-            .prepare(`
+        : (this.stmt(`
               SELECT e.*, a.color AS account_color, a.icon AS account_icon, a.email AS account_email
               FROM calendar_events e
               JOIN accounts a ON a.id = e.account_id
@@ -5274,8 +5357,7 @@ export class GlassmailDB {
                 AND (e.source <> 'local' OR e.calendar_id <> 'primary' OR ABS(e.start_at - COALESCE(?, e.start_at)) <= 300000)
               ORDER BY ABS(e.start_at - ?) ASC
               LIMIT 1
-            `)
-            .all(accountId, cleanUid, startAt ?? null, startAt ?? 0) as Record<string, unknown>[])
+            `).all(accountId, cleanUid, startAt ?? null, startAt ?? 0) as Record<string, unknown>[])
       if (rows.length > 0) return this.mapCalendarEventRow(rows[0])
     }
 
@@ -5285,15 +5367,13 @@ export class GlassmailDB {
     if (startAt && Number.isFinite(startAt) && title && title.trim() && organizers.size > 0) {
       const normTitle = title.trim().toLowerCase()
       const windowMs = 5 * 60_000
-      const rows = this.db
-        .prepare(`
+      const rows = this.stmt(`
           SELECT e.*, a.color AS account_color, a.icon AS account_icon, a.email AS account_email
           FROM calendar_events e
           JOIN accounts a ON a.id = e.account_id
           WHERE e.account_id = ? AND e.start_at BETWEEN ? AND ? AND LOWER(TRIM(e.title)) = ?
           LIMIT 20
-        `)
-        .all(accountId, startAt - windowMs, startAt + windowMs, normTitle) as Record<string, unknown>[]
+        `).all(accountId, startAt - windowMs, startAt + windowMs, normTitle) as Record<string, unknown>[]
       const match = rows
         .map((row) => this.mapCalendarEventRow(row))
         .find((ev) => organizers.has((ev.organizer?.email || '').trim().toLowerCase()))
@@ -7539,29 +7619,25 @@ export class GlassmailDB {
     const displayName = contactName(name, cleanEmail, kind)
     const sentInc = kind === 'sent' ? 1 : 0
     const recvInc = kind === 'received' ? 1 : 0
-    this.db
-      .prepare(
-        `INSERT INTO contacts (email, name, sent_count, received_count, last_contacted_at, source, dismissed)
-         VALUES (?, ?, ?, ?, ?, ?, 0)
-         ON CONFLICT(email) DO UPDATE SET
-           name = CASE
-             WHEN excluded.name = '' THEN contacts.name
-             WHEN contacts.name = '' THEN excluded.name
-             -- A name seen only in received mail never replaces one from the user's sent mail or address book
-             WHEN excluded.sent_count = 0 THEN contacts.name
-             WHEN contacts.sent_count = 0 OR length(excluded.name) >= length(contacts.name) THEN excluded.name
-             ELSE contacts.name
-           END,
-           sent_count = contacts.sent_count + excluded.sent_count,
-           received_count = contacts.received_count + excluded.received_count,
-           last_contacted_at = MAX(contacts.last_contacted_at, excluded.last_contacted_at),
-           dismissed = CASE WHEN excluded.source = 'sent' THEN 0 ELSE contacts.dismissed END`
-      )
-      .run(cleanEmail, displayName, sentInc, recvInc, dateMs || Date.now(), source)
+    this.stmt(
+      `INSERT INTO contacts (email, name, sent_count, received_count, last_contacted_at, source, dismissed)
+       VALUES (?, ?, ?, ?, ?, ?, 0)
+       ON CONFLICT(email) DO UPDATE SET
+         name = CASE
+           WHEN excluded.name = '' THEN contacts.name
+           WHEN contacts.name = '' THEN excluded.name
+           -- A name seen only in received mail never replaces one from the user's sent mail or address book
+           WHEN excluded.sent_count = 0 THEN contacts.name
+           WHEN contacts.sent_count = 0 OR length(excluded.name) >= length(contacts.name) THEN excluded.name
+           ELSE contacts.name
+         END,
+         sent_count = contacts.sent_count + excluded.sent_count,
+         received_count = contacts.received_count + excluded.received_count,
+         last_contacted_at = MAX(contacts.last_contacted_at, excluded.last_contacted_at),
+         dismissed = CASE WHEN excluded.source = 'sent' THEN 0 ELSE contacts.dismissed END`
+    ).run(cleanEmail, displayName, sentInc, recvInc, dateMs || Date.now(), source)
     if (accountId) {
-      this.db
-        .prepare('INSERT OR IGNORE INTO contact_accounts (email, account_id) VALUES (?, ?)')
-        .run(cleanEmail, accountId)
+      this.stmt('INSERT OR IGNORE INTO contact_accounts (email, account_id) VALUES (?, ?)').run(cleanEmail, accountId)
     }
   }
 
