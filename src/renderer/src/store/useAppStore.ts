@@ -242,6 +242,7 @@ interface AppState {
   visibleThreadIds: string[]
   selectedThreadId: string | null
   selectedThread: ThreadDetail | null
+  switchingMailbox: boolean
   inboxHomeRequested: boolean
   selectionIsAutoDefault: boolean
   lastSelectedThreadByAccount: Record<string, string>
@@ -319,6 +320,7 @@ interface AppState {
   // Actions
   bootstrap: () => Promise<void>
   refreshAll: () => Promise<void>
+  refreshActiveScope: (opts?: { includeCounts?: boolean }) => Promise<void>
   refreshTopics: (payload?: DataUpdatePayload) => Promise<void>
   refreshThreads: (opts?: { passive?: boolean }) => Promise<void>
   refreshTodayEvents: () => Promise<void>
@@ -507,12 +509,364 @@ let refreshAllInFlight: Promise<void> | null = null
 let refreshAllPending = false
 let refreshTopicsInFlight: Promise<void> | null = null
 let refreshTopicsPending: Set<DataUpdateTopic> | 'all' | null = null
+let mailboxSwitchSeq = 0
+let folderSyncSeq = 0
+let countsReconcileTimer: ReturnType<typeof setTimeout> | null = null
 const pendingRemovedThreadIds = new Set<string>()
 
 const SEARCH_DEBOUNCE_MS = 150
 let searchDebounceTimer: ReturnType<typeof setTimeout> | null = null
 let searchDebounceResolve: (() => void) | null = null
 let searchRequestSeq = 0
+
+export function areValuesDeepEqual(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true
+  if (a === null || b === null || typeof a !== 'object' || typeof b !== 'object') {
+    return false
+  }
+  const aIsArray = Array.isArray(a)
+  const bIsArray = Array.isArray(b)
+  if (aIsArray !== bIsArray) return false
+  if (aIsArray && bIsArray) {
+    if (a.length !== b.length) return false
+    for (let i = 0; i < a.length; i++) {
+      if (!areValuesDeepEqual(a[i], b[i])) return false
+    }
+    return true
+  }
+  const objA = a as Record<string, unknown>
+  const objB = b as Record<string, unknown>
+  const keysA = Object.keys(objA)
+  const keysB = Object.keys(objB)
+  if (keysA.length !== keysB.length) return false
+  for (let i = 0; i < keysA.length; i++) {
+    const k = keysA[i]
+    if (!Object.prototype.hasOwnProperty.call(objB, k)) return false
+    if (!areValuesDeepEqual(objA[k], objB[k])) return false
+  }
+  return true
+}
+
+/**
+ * Preserves the previous reference when `next` is deeply equal to `prev`,
+ * avoiding unnecessary Zustand subscriber notifications and full-tree re-renders
+ * when background sync IPC snapshots contain unchanged data.
+ */
+export function preserveRefIfEqual<T>(prev: T, next: T): T {
+  return areValuesDeepEqual(prev, next) ? prev : next
+}
+
+function buildChangedPatch(
+  state: AppState,
+  candidates: Partial<AppState>
+): Partial<AppState> | null {
+  let changed = false
+  const out: Partial<AppState> = {}
+  const recordOut = out as Record<string, unknown>
+  const stateRecord = state as unknown as Record<string, unknown>
+  for (const key of Object.keys(candidates)) {
+    const nextVal = (candidates as Record<string, unknown>)[key]
+    if (nextVal === undefined) continue
+    const prevVal = stateRecord[key]
+    const resolved = preserveRefIfEqual(prevVal, nextVal)
+    if (!Object.is(resolved, prevVal)) {
+      recordOut[key] = resolved
+      changed = true
+    }
+  }
+  return changed ? out : null
+}
+
+function adjustCount(counts: Record<string, number>, key: string, delta: number): void {
+  if (delta === 0) return
+  if (typeof counts[key] !== 'number' && delta < 0) return
+  counts[key] = Math.max(0, (counts[key] || 0) + delta)
+}
+
+function applyOptimisticReadDelta(
+  state: Pick<AppState, 'threads' | 'selectedThread' | 'counts' | 'accounts'>,
+  threadIds: string[],
+  isRead: boolean
+): {
+  threads: ThreadSummary[]
+  selectedThread: ThreadDetail | null
+  counts: Record<string, number>
+  accounts: Account[]
+  missingAnyThread: boolean
+} {
+  const idSet = new Set(threadIds)
+  const byId = new Map<string, ThreadSummary | ThreadDetail>()
+  for (const t of state.threads) {
+    if (idSet.has(t.id)) byId.set(t.id, t)
+  }
+  if (state.selectedThread && idSet.has(state.selectedThread.id) && !byId.has(state.selectedThread.id)) {
+    byId.set(state.selectedThread.id, state.selectedThread)
+  }
+
+  const nextCounts = { ...state.counts }
+  const accountUnreadDelta = new Map<string, number>()
+  let countsChanged = false
+  let missingAnyThread = false
+  const now = Date.now()
+
+  for (const id of idSet) {
+    const t = byId.get(id)
+    if (!t) {
+      missingAnyThread = true
+      continue
+    }
+    if (t.isRead === isRead) continue
+    const delta = isRead ? -1 : 1
+    countsChanged = true
+    const isSnoozed = Boolean(t.snoozedUntil && t.snoozedUntil > now)
+    if (t.folderRole === 'inbox' && !isSnoozed) {
+      adjustCount(nextCounts, 'inbox', delta)
+      if (t.category === 'people') adjustCount(nextCounts, 'people', delta)
+      if (t.category === 'updates') adjustCount(nextCounts, 'updates', delta)
+      accountUnreadDelta.set(t.accountId, (accountUnreadDelta.get(t.accountId) || 0) + delta)
+    } else if (t.folderRole === 'archive') {
+      adjustCount(nextCounts, 'archiveUnread', delta)
+    } else if (t.folderRole === 'junk') {
+      adjustCount(nextCounts, 'junkUnread', delta)
+    } else if (t.folderRole === 'trash') {
+      adjustCount(nextCounts, 'trashUnread', delta)
+    }
+    if (t.isStarred && t.folderRole !== 'trash' && t.folderRole !== 'junk') {
+      adjustCount(nextCounts, 'starredUnread', delta)
+    }
+    if (isSnoozed) {
+      adjustCount(nextCounts, 'snoozedUnread', delta)
+    }
+    if (t.waitingSince && t.folderRole !== 'drafts' && t.folderRole !== 'trash' && t.folderRole !== 'junk') {
+      adjustCount(nextCounts, 'waitingUnread', delta)
+    }
+  }
+
+  let threadsChanged = false
+  const nextThreads = state.threads.map((t) => {
+    if (!idSet.has(t.id) || t.isRead === isRead) return t
+    threadsChanged = true
+    return { ...t, isRead }
+  })
+
+  const sel = state.selectedThread
+  const nextSelected =
+    sel && idSet.has(sel.id) && sel.isRead !== isRead
+      ? {
+          ...sel,
+          isRead,
+          messages: sel.messages.map((m) => (m.isRead === isRead ? m : { ...m, isRead }))
+        }
+      : sel
+
+  let accountsChanged = false
+  const nextAccounts =
+    accountUnreadDelta.size > 0
+      ? state.accounts.map((acc) => {
+          const d = accountUnreadDelta.get(acc.id)
+          if (!d) return acc
+          accountsChanged = true
+          return { ...acc, unreadCount: Math.max(0, (acc.unreadCount || 0) + d) }
+        })
+      : state.accounts
+
+  return {
+    threads: threadsChanged ? nextThreads : state.threads,
+    selectedThread: nextSelected,
+    counts: countsChanged ? nextCounts : state.counts,
+    accounts: accountsChanged ? nextAccounts : state.accounts,
+    missingAnyThread
+  }
+}
+
+function applyOptimisticStarDelta(
+  state: Pick<AppState, 'threads' | 'selectedThread' | 'counts' | 'activeMailbox' | 'visibleThreadIds'>,
+  threadIds: string[],
+  isStarred: boolean
+): {
+  threads: ThreadSummary[]
+  visibleThreadIds: string[]
+  selectedThread: ThreadDetail | null
+  counts: Record<string, number>
+  missingAnyThread: boolean
+} {
+  const idSet = new Set(threadIds)
+  const byId = new Map<string, ThreadSummary | ThreadDetail>()
+  for (const t of state.threads) {
+    if (idSet.has(t.id)) byId.set(t.id, t)
+  }
+  if (state.selectedThread && idSet.has(state.selectedThread.id) && !byId.has(state.selectedThread.id)) {
+    byId.set(state.selectedThread.id, state.selectedThread)
+  }
+
+  const nextCounts = { ...state.counts }
+  let countsChanged = false
+  let missingAnyThread = false
+
+  for (const id of idSet) {
+    const t = byId.get(id)
+    if (!t) {
+      missingAnyThread = true
+      continue
+    }
+    if (t.isStarred === isStarred) continue
+    const delta = isStarred ? 1 : -1
+    if (t.folderRole !== 'trash' && t.folderRole !== 'junk') {
+      countsChanged = true
+      adjustCount(nextCounts, 'starred', delta)
+      if (!t.isRead) adjustCount(nextCounts, 'starredUnread', delta)
+    }
+  }
+
+  const removeFromStarredView = state.activeMailbox === 'starred' && !isStarred
+  let threadsChanged = false
+  const nextThreads = removeFromStarredView
+    ? state.threads.filter((t) => {
+        if (idSet.has(t.id)) {
+          threadsChanged = true
+          return false
+        }
+        return true
+      })
+    : state.threads.map((t) => {
+        if (!idSet.has(t.id) || t.isStarred === isStarred) return t
+        threadsChanged = true
+        return { ...t, isStarred }
+      })
+
+  const nextVisible =
+    removeFromStarredView && threadsChanged
+      ? state.visibleThreadIds.filter((id) => !idSet.has(id))
+      : state.visibleThreadIds
+
+  const sel = state.selectedThread
+  const nextSelected =
+    sel && idSet.has(sel.id) && sel.isStarred !== isStarred ? { ...sel, isStarred } : sel
+
+  return {
+    threads: threadsChanged ? nextThreads : state.threads,
+    visibleThreadIds: nextVisible,
+    selectedThread: nextSelected,
+    counts: countsChanged ? nextCounts : state.counts,
+    missingAnyThread
+  }
+}
+
+function applyOptimisticMoveCountsDelta(
+  state: Pick<AppState, 'threads' | 'selectedThread' | 'counts' | 'accounts'>,
+  threadIds: string[],
+  targetRole: Folder['role']
+): {
+  counts: Record<string, number>
+  accounts: Account[]
+  missingAnyThread: boolean
+} {
+  const idSet = new Set(threadIds)
+  const byId = new Map<string, ThreadSummary | ThreadDetail>()
+  for (const t of state.threads) {
+    if (idSet.has(t.id)) byId.set(t.id, t)
+  }
+  if (state.selectedThread && idSet.has(state.selectedThread.id) && !byId.has(state.selectedThread.id)) {
+    byId.set(state.selectedThread.id, state.selectedThread)
+  }
+
+  const nextCounts = { ...state.counts }
+  const accountTotalDelta = new Map<string, number>()
+  const accountUnreadDelta = new Map<string, number>()
+  let countsChanged = false
+  let missingAnyThread = false
+  const now = Date.now()
+
+  for (const id of idSet) {
+    const t = byId.get(id)
+    if (!t) {
+      missingAnyThread = true
+      continue
+    }
+    const prevRole = t.folderRole
+    if (prevRole === targetRole) continue
+    countsChanged = true
+    const isUnread = !t.isRead
+    const isSnoozed = Boolean(t.snoozedUntil && t.snoozedUntil > now)
+
+    // Subtract from source bucket
+    if (prevRole === 'inbox' && !isSnoozed) {
+      adjustCount(nextCounts, 'inboxTotal', -1)
+      accountTotalDelta.set(t.accountId, (accountTotalDelta.get(t.accountId) || 0) - 1)
+      if (isUnread) {
+        adjustCount(nextCounts, 'inbox', -1)
+        if (t.category === 'people') adjustCount(nextCounts, 'people', -1)
+        if (t.category === 'updates') adjustCount(nextCounts, 'updates', -1)
+        accountUnreadDelta.set(t.accountId, (accountUnreadDelta.get(t.accountId) || 0) - 1)
+      }
+    } else if (prevRole === 'archive') {
+      adjustCount(nextCounts, 'archive', -1)
+      if (isUnread) adjustCount(nextCounts, 'archiveUnread', -1)
+    } else if (prevRole === 'junk') {
+      adjustCount(nextCounts, 'junk', -1)
+      if (isUnread) adjustCount(nextCounts, 'junkUnread', -1)
+    } else if (prevRole === 'trash') {
+      adjustCount(nextCounts, 'trash', -1)
+      if (isUnread) adjustCount(nextCounts, 'trashUnread', -1)
+    }
+
+    // Add to destination bucket
+    if (targetRole === 'inbox') {
+      adjustCount(nextCounts, 'inboxTotal', 1)
+      accountTotalDelta.set(t.accountId, (accountTotalDelta.get(t.accountId) || 0) + 1)
+      if (isUnread) {
+        adjustCount(nextCounts, 'inbox', 1)
+        if (t.category === 'people') adjustCount(nextCounts, 'people', 1)
+        if (t.category === 'updates') adjustCount(nextCounts, 'updates', 1)
+        accountUnreadDelta.set(t.accountId, (accountUnreadDelta.get(t.accountId) || 0) + 1)
+      }
+    } else if (targetRole === 'archive') {
+      adjustCount(nextCounts, 'archive', 1)
+      if (isUnread) adjustCount(nextCounts, 'archiveUnread', 1)
+    } else if (targetRole === 'junk') {
+      adjustCount(nextCounts, 'junk', 1)
+      if (isUnread) adjustCount(nextCounts, 'junkUnread', 1)
+    } else if (targetRole === 'trash') {
+      adjustCount(nextCounts, 'trash', 1)
+      if (isUnread) adjustCount(nextCounts, 'trashUnread', 1)
+    }
+
+    // Starred excludes trash and junk
+    if (t.isStarred) {
+      const wasExcluded = prevRole === 'trash' || prevRole === 'junk'
+      const nowExcluded = targetRole === 'trash' || targetRole === 'junk'
+      if (!wasExcluded && nowExcluded) {
+        adjustCount(nextCounts, 'starred', -1)
+        if (isUnread) adjustCount(nextCounts, 'starredUnread', -1)
+      } else if (wasExcluded && !nowExcluded) {
+        adjustCount(nextCounts, 'starred', 1)
+        if (isUnread) adjustCount(nextCounts, 'starredUnread', 1)
+      }
+    }
+  }
+
+  let accountsChanged = false
+  const nextAccounts =
+    accountTotalDelta.size > 0 || accountUnreadDelta.size > 0
+      ? state.accounts.map((acc) => {
+          const td = accountTotalDelta.get(acc.id) || 0
+          const ud = accountUnreadDelta.get(acc.id) || 0
+          if (!td && !ud) return acc
+          accountsChanged = true
+          return {
+            ...acc,
+            totalCount: Math.max(0, (acc.totalCount || 0) + td),
+            unreadCount: Math.max(0, (acc.unreadCount || 0) + ud)
+          }
+        })
+      : state.accounts
+
+  return {
+    counts: countsChanged ? nextCounts : state.counts,
+    accounts: accountsChanged ? nextAccounts : state.accounts,
+    missingAnyThread
+  }
+}
 
 export const THREAD_AI_META_MAX_ENTRIES = 2000
 const threadAiMetaOrderMap = new WeakMap<Record<string, ThreadAIMeta>, string[]>()
@@ -548,6 +902,16 @@ export function mergeThreadAiMeta(
   const overflow = combinedOrder.length - cap
   const nextOrder = overflow > 0 ? combinedOrder.slice(overflow) : combinedOrder
 
+  if (
+    overflow <= 0 &&
+    incomingKeys.every(
+      (k) => Object.prototype.hasOwnProperty.call(current, k) && areValuesDeepEqual(current[k], incoming[k])
+    )
+  ) {
+    threadAiMetaOrderMap.set(current, nextOrder)
+    return current
+  }
+
   let next: Record<string, ThreadAIMeta>
   if (overflow <= 0) {
     next = { ...current, ...incoming }
@@ -560,6 +924,47 @@ export function mergeThreadAiMeta(
 
   threadAiMetaOrderMap.set(next, nextOrder)
   return next
+}
+
+function cancelCountsReconcile(): void {
+  if (countsReconcileTimer !== null) {
+    clearTimeout(countsReconcileTimer)
+    countsReconcileTimer = null
+  }
+}
+
+function scheduleCountsReconcile(delayMs = 450): void {
+  cancelCountsReconcile()
+  countsReconcileTimer = setTimeout(() => {
+    countsReconcileTimer = null
+    if (typeof window === 'undefined' || !window.glassmail?.getMailboxCounts) return
+    const { activeAccountIds } = useAppStore.getState()
+    const filterIds = activeAccountIds.length > 0 ? activeAccountIds : undefined
+    void window.glassmail
+      .getMailboxCounts(filterIds)
+      .then((counts) => {
+        if (!counts) return
+        useAppStore.setState((s) => {
+          const nextCounts = preserveRefIfEqual(s.counts, counts)
+          return nextCounts === s.counts ? s : { counts: nextCounts }
+        })
+      })
+      .catch(() => undefined)
+  }, delayMs)
+}
+
+function triggerBackgroundFolderSync(folderName: string, accountIds?: string[]): void {
+  if (!folderName || !window.glassmail?.syncFolder) return
+  const seq = ++folderSyncSeq
+  useAppStore.setState({ isSyncing: true })
+  void window.glassmail
+    .syncFolder(folderName, accountIds)
+    .catch(() => undefined)
+    .finally(() => {
+      if (seq === folderSyncSeq) {
+        useAppStore.setState({ isSyncing: false })
+      }
+    })
 }
 
 function cancelPendingSearchDebounce(): void {
@@ -923,6 +1328,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   visibleThreadIds: [],
   selectedThreadId: null,
   selectedThread: null,
+  switchingMailbox: false,
   inboxHomeRequested: false,
   selectionIsAutoDefault: false,
   lastSelectedThreadByAccount: {},
@@ -1054,7 +1460,7 @@ export const useAppStore = create<AppState>((set, get) => ({
           window.glassmail.listVoiceProfiles(),
           window.glassmail.listFailedRemoteMutations?.(filterIds) ?? Promise.resolve([])
         ])
-        set({
+        const patch = buildChangedPatch(get(), {
           accounts,
           workspaces,
           folders,
@@ -1069,6 +1475,9 @@ export const useAppStore = create<AppState>((set, get) => ({
           voiceProfiles,
           failedRemoteMutations
         })
+        if (patch) {
+          set(patch)
+        }
         await Promise.all([get().refreshThreads(), get().refreshTodayEvents()])
       } while (refreshAllPending)
     }
@@ -1077,6 +1486,30 @@ export const useAppStore = create<AppState>((set, get) => ({
       refreshAllInFlight = null
     })
     await refreshAllInFlight
+  },
+
+  refreshActiveScope: async (opts) => {
+    const { activeAccountIds, activeView, inboxHomeRequested } = get()
+    const filterIds = activeAccountIds.length > 0 ? activeAccountIds : undefined
+    const wantCounts = opts?.includeCounts !== false
+    const wantCalendar = activeView === 'calendar' || inboxHomeRequested
+
+    const tasks: Promise<void>[] = []
+    if (wantCounts && window.glassmail?.getMailboxCounts) {
+      tasks.push(
+        window.glassmail.getMailboxCounts(filterIds).then((counts) => {
+          set((s) => {
+            const nextCounts = preserveRefIfEqual(s.counts, counts)
+            return nextCounts === s.counts ? s : { counts: nextCounts }
+          })
+        })
+      )
+    }
+    tasks.push(get().refreshThreads())
+    if (wantCalendar) {
+      tasks.push(get().refreshTodayEvents())
+    }
+    await Promise.all(tasks)
   },
 
   refreshTopics: async (payload?: DataUpdatePayload) => {
@@ -1242,7 +1675,10 @@ export const useAppStore = create<AppState>((set, get) => ({
         if (tasks.length > 0) {
           await Promise.all(tasks)
           if (Object.keys(patch).length > 0) {
-            set(patch)
+            const changedPatch = buildChangedPatch(get(), patch)
+            if (changedPatch) {
+              set(changedPatch)
+            }
           }
         }
 
@@ -1337,7 +1773,12 @@ export const useAppStore = create<AppState>((set, get) => ({
       const filtered = pendingRemovedThreadIds.size > 0 ? threads.filter((t) => !pendingRemovedThreadIds.has(t.id)) : threads
       const present = new Set(filtered.map((t) => t.id))
       const nextVisible = get().visibleThreadIds.filter((id) => present.has(id))
-      set({ parsedSearch: parsed, threads: filtered, visibleThreadIds: nextVisible })
+      const searchPatch = buildChangedPatch(get(), {
+        parsedSearch: parsed,
+        threads: filtered,
+        visibleThreadIds: nextVisible
+      })
+      if (searchPatch) set(searchPatch)
       void get().loadThreadAiMetaBatch(filtered.map((t) => t.id))
       await reconcileSelection(filtered, nextVisible)
       return
@@ -1349,7 +1790,8 @@ export const useAppStore = create<AppState>((set, get) => ({
       try {
         const subs = await window.glassmail.listSubscriptions(filterIds)
         if (listReqId === searchRequestSeq) {
-          set({ subscriptions: subs, parsedSearch: null })
+          const subsPatch = buildChangedPatch(get(), { subscriptions: subs, parsedSearch: null })
+          if (subsPatch) set(subsPatch)
         }
       } finally {
         set({ subscriptionsLoading: false })
@@ -1358,7 +1800,8 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
     if (activeMailbox === 'scheduled') {
       const sched = await window.glassmail.listScheduledEmails(filterIds)
-      set({ scheduledEmails: sched })
+      const schedPatch = buildChangedPatch(get(), { scheduledEmails: sched })
+      if (schedPatch) set(schedPatch)
     }
 
     const threads = await window.glassmail.listThreads({
@@ -1371,7 +1814,12 @@ export const useAppStore = create<AppState>((set, get) => ({
     const filtered = pendingRemovedThreadIds.size > 0 ? threads.filter((t) => !pendingRemovedThreadIds.has(t.id)) : threads
     const present = new Set(filtered.map((t) => t.id))
     const nextVisible = get().visibleThreadIds.filter((id) => present.has(id))
-    set({ threads: filtered, visibleThreadIds: nextVisible, parsedSearch: null })
+    const listPatch = buildChangedPatch(get(), {
+      threads: filtered,
+      visibleThreadIds: nextVisible,
+      parsedSearch: null
+    })
+    if (listPatch) set(listPatch)
     void get().loadThreadAiMetaBatch(filtered.map((t) => t.id))
     await reconcileSelection(filtered, nextVisible)
   },
@@ -1383,7 +1831,10 @@ export const useAppStore = create<AppState>((set, get) => ({
     start.setHours(0, 0, 0, 0)
     const end = new Date(start.getTime() + 2 * 86400_000)
     const todayEvents = await window.glassmail.listCalendarEvents(start.getTime(), end.getTime(), filterIds)
-    set({ todayEvents })
+    set((s) => {
+      const next = preserveRefIfEqual(s.todayEvents, todayEvents)
+      return next === s.todayEvents ? s : { todayEvents: next }
+    })
   },
 
   selectThread: async (threadId, opts) => {
@@ -1409,15 +1860,31 @@ export const useAppStore = create<AppState>((set, get) => ({
     const wasUnread = Boolean(detail && !detail.isRead)
     const markAsReadNow = wasUnread && shouldMarkRead
     const displayDetail = markAsReadNow && detail ? { ...detail, isRead: true } : detail
-    set((s) => ({
-      selectedThread: displayDetail,
-      threads: markAsReadNow
-        ? s.threads.map((t) => (t.id === threadId ? { ...t, isRead: true } : t))
-        : s.threads,
-      lastSelectedThreadByAccount: detail
-        ? { ...s.lastSelectedThreadByAccount, [detail.accountId]: threadId }
-        : s.lastSelectedThreadByAccount
-    }))
+    let missingReadDeltaThread = false
+    set((s) => {
+      const readDelta = markAsReadNow
+        ? applyOptimisticReadDelta(
+            {
+              threads: s.threads,
+              selectedThread: detail,
+              counts: s.counts,
+              accounts: s.accounts
+            },
+            [threadId],
+            true
+          )
+        : null
+      if (readDelta?.missingAnyThread) missingReadDeltaThread = true
+      return {
+        selectedThread: displayDetail,
+        threads: readDelta ? readDelta.threads : s.threads,
+        counts: readDelta ? readDelta.counts : s.counts,
+        accounts: readDelta ? readDelta.accounts : s.accounts,
+        lastSelectedThreadByAccount: detail
+          ? { ...s.lastSelectedThreadByAccount, [detail.accountId]: threadId }
+          : s.lastSelectedThreadByAccount
+      }
+    })
     if (!get().threadAiMeta[threadId] && window.glassmail?.getThreadAiMeta) {
       void window.glassmail.getThreadAiMeta(threadId).then((meta) => {
         if (meta) {
@@ -1426,8 +1893,13 @@ export const useAppStore = create<AppState>((set, get) => ({
       })
     }
     if (markAsReadNow && window.glassmail?.setRead) {
-      // Mark read in the background; main's broadcastDataUpdated() refreshes sidebar counts
-      void window.glassmail.setRead([threadId], true)
+      void window.glassmail.setRead([threadId], true).then((res) => {
+        if (res && res.ok === false) {
+          void get().refreshAll()
+        } else if (missingReadDeltaThread) {
+          scheduleCountsReconcile()
+        }
+      })
     }
   },
 
@@ -1459,6 +1931,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   setActiveMailbox: async (mailbox) => {
+    const switchSeq = ++mailboxSwitchSeq
     set({
       activeView: mailbox === 'subscriptions' ? 'subscriptions' : 'mail',
       activeMailbox: mailbox,
@@ -1466,6 +1939,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       visibleThreadIds: [],
       selectedThreadId: null,
       selectedThread: null,
+      switchingMailbox: true,
       inboxHomeRequested: false,
       selectionIsAutoDefault: false,
       checkedThreadIds: [],
@@ -1473,7 +1947,13 @@ export const useAppStore = create<AppState>((set, get) => ({
       searchQuery: '',
       parsedSearch: null
     })
-    await get().refreshThreads()
+    try {
+      await get().refreshThreads()
+    } finally {
+      if (switchSeq === mailboxSwitchSeq) {
+        set({ switchingMailbox: false })
+      }
+    }
   },
 
   setActiveCategory: async (cat) => {
@@ -1488,33 +1968,36 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   setActiveFolder: async (folderName) => {
+    const switchSeq = ++mailboxSwitchSeq
     set({
       activeView: 'mail',
       activeFolderName: folderName,
       visibleThreadIds: [],
       selectedThreadId: null,
       selectedThread: null,
+      switchingMailbox: true,
       inboxHomeRequested: false,
       selectionIsAutoDefault: false,
       checkedThreadIds: [],
       lastCheckedThreadId: null
     })
-    await get().refreshThreads()
+    try {
+      await get().refreshActiveScope()
+    } finally {
+      if (switchSeq === mailboxSwitchSeq) {
+        set({ switchingMailbox: false })
+      }
+    }
     if (folderName) {
       const activeIds = get().activeAccountIds
       const filterIds = activeIds.length > 0 ? activeIds : undefined
-      set({ isSyncing: true })
-      try {
-        await window.glassmail.syncFolder(folderName, filterIds)
-        await get().refreshAll()
-      } finally {
-        set({ isSyncing: false })
-      }
+      triggerBackgroundFolderSync(folderName, filterIds)
     }
   },
 
   // ---- Multi-Account Focus Toggles ----
   selectAllAccounts: async () => {
+    const switchSeq = ++mailboxSwitchSeq
     set({
       activeAccountIds: [],
       activeWorkspaceId: 'ws-all',
@@ -1522,12 +2005,19 @@ export const useAppStore = create<AppState>((set, get) => ({
       visibleThreadIds: [],
       selectedThreadId: null,
       selectedThread: null,
+      switchingMailbox: true,
       inboxHomeRequested: false,
       selectionIsAutoDefault: false,
       checkedThreadIds: [],
       lastCheckedThreadId: null
     })
-    await get().refreshAll()
+    try {
+      await get().refreshActiveScope()
+    } finally {
+      if (switchSeq === mailboxSwitchSeq) {
+        set({ switchingMailbox: false })
+      }
+    }
   },
 
   soloAccount: async (accountId) => {
@@ -1540,6 +2030,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
     const behavior = get().settings?.accountSwitchBehavior || 'first-email'
     const stayOnHome = wasOnHome || behavior === 'home'
+    const switchSeq = ++mailboxSwitchSeq
     set({
       activeAccountIds: [accountId],
       activeWorkspaceId: null,
@@ -1547,25 +2038,33 @@ export const useAppStore = create<AppState>((set, get) => ({
       visibleThreadIds: [],
       selectedThreadId: null,
       selectedThread: null,
+      switchingMailbox: true,
       inboxHomeRequested: stayOnHome,
       selectionIsAutoDefault: false,
       checkedThreadIds: [],
       lastCheckedThreadId: null
     })
-    await get().refreshAll()
+    try {
+      await get().refreshActiveScope()
 
-    // If Inbox Home was explicitly requested (or configured for account switches), keep it open
-    if (stayOnHome) return
+      // If Inbox Home was explicitly requested (or configured for account switches), keep it open
+      if (stayOnHome) return
 
-    if (behavior === 'last-email') {
-      const lastId = get().lastSelectedThreadByAccount[accountId]
-      if (lastId && lastId !== get().selectedThreadId && get().threads.some((t) => t.id === lastId)) {
-        await get().selectThread(lastId)
+      if (behavior === 'last-email') {
+        const lastId = get().lastSelectedThreadByAccount[accountId]
+        if (lastId && lastId !== get().selectedThreadId && get().threads.some((t) => t.id === lastId)) {
+          await get().selectThread(lastId)
+        }
+      }
+    } finally {
+      if (switchSeq === mailboxSwitchSeq) {
+        set({ switchingMailbox: false })
       }
     }
   },
 
   selectAccountMailbox: async (accountId, mailbox, folderName = null) => {
+    const switchSeq = ++mailboxSwitchSeq
     set({
       activeAccountIds: [accountId],
       activeWorkspaceId: null,
@@ -1575,21 +2074,22 @@ export const useAppStore = create<AppState>((set, get) => ({
       visibleThreadIds: [],
       selectedThreadId: null,
       selectedThread: null,
+      switchingMailbox: true,
       inboxHomeRequested: false,
       selectionIsAutoDefault: false,
       checkedThreadIds: [],
       searchQuery: '',
       parsedSearch: null
     })
-    await get().refreshAll()
-    if (folderName) {
-      set({ isSyncing: true })
-      try {
-        await window.glassmail.syncFolder(folderName, [accountId])
-        await get().refreshAll()
-      } finally {
-        set({ isSyncing: false })
+    try {
+      await get().refreshActiveScope()
+    } finally {
+      if (switchSeq === mailboxSwitchSeq) {
+        set({ switchingMailbox: false })
       }
+    }
+    if (folderName) {
+      triggerBackgroundFolderSync(folderName, [accountId])
     }
   },
 
@@ -1608,25 +2108,41 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (next.length === 0 || next.length === accounts.length) {
       next = []
     }
+    const switchSeq = ++mailboxSwitchSeq
     set({
       activeAccountIds: next,
       activeWorkspaceId: next.length === 0 ? 'ws-all' : null,
       activeFolderName: null,
       visibleThreadIds: [],
+      switchingMailbox: true,
       inboxHomeRequested: false
     })
-    await get().refreshAll()
+    try {
+      await get().refreshActiveScope()
+    } finally {
+      if (switchSeq === mailboxSwitchSeq) {
+        set({ switchingMailbox: false })
+      }
+    }
   },
 
   selectWorkspace: async (ws) => {
+    const switchSeq = ++mailboxSwitchSeq
     set({
       activeAccountIds: ws.accountIds,
       activeWorkspaceId: ws.id,
       activeFolderName: null,
       visibleThreadIds: [],
+      switchingMailbox: true,
       inboxHomeRequested: false
     })
-    await get().refreshAll()
+    try {
+      await get().refreshActiveScope()
+    } finally {
+      if (switchSeq === mailboxSwitchSeq) {
+        set({ switchingMailbox: false })
+      }
+    }
   },
 
   runSearch: async (query, opts) => {
@@ -1721,15 +2237,22 @@ export const useAppStore = create<AppState>((set, get) => ({
     const orderedIds = resolveOrderedThreadIds(threads, visibleThreadIds)
     const removedSet = new Set(threadIds)
     const shouldOptimisticallyHide = activeMailbox !== 'archive'
+    const countDelta = applyOptimisticMoveCountsDelta(state, threadIds, 'archive')
     if (shouldOptimisticallyHide) {
       for (const id of threadIds) pendingRemovedThreadIds.add(id)
       set((s) => ({
         threads: s.threads.filter((t) => !removedSet.has(t.id)),
         visibleThreadIds: s.visibleThreadIds.filter((id) => !removedSet.has(id)),
+        counts: countDelta.counts,
+        accounts: countDelta.accounts,
         ...pruneCheckedThreads(s.checkedThreadIds, s.lastCheckedThreadId, removedSet)
       }))
     } else {
-      set((s) => pruneCheckedThreads(s.checkedThreadIds, s.lastCheckedThreadId, removedSet))
+      set((s) => ({
+        counts: countDelta.counts,
+        accounts: countDelta.accounts,
+        ...pruneCheckedThreads(s.checkedThreadIds, s.lastCheckedThreadId, removedSet)
+      }))
     }
 
     // Advance immediately so archiving feels instant instead of waiting for IPC + full refresh
@@ -1750,11 +2273,19 @@ export const useAppStore = create<AppState>((set, get) => ({
 
     get().showToast(`Archived ${threadIds.length === 1 ? 'conversation' : `${threadIds.length} conversations`}`, async () => {
       await restoreThreadFolders(sourceFolders)
-      await get().refreshAll()
+      await get().refreshActiveScope()
     })
 
     try {
-      await Promise.all([window.glassmail.moveThreads(threadIds, 'archive', 'Archive'), nextSelectPromise])
+      const [moveRes] = await Promise.all([
+        window.glassmail.moveThreads(threadIds, 'archive', 'Archive'),
+        nextSelectPromise
+      ])
+      if (moveRes && moveRes.ok === false) {
+        await get().refreshAll()
+      } else if (threadIds.length > 1 || countDelta.missingAnyThread) {
+        scheduleCountsReconcile()
+      }
     } finally {
       if (shouldOptimisticallyHide) {
         for (const id of threadIds) pendingRemovedThreadIds.delete(id)
@@ -1824,15 +2355,22 @@ export const useAppStore = create<AppState>((set, get) => ({
     const removedSet = new Set(threadIds)
 
     const shouldOptimisticallyHide = !(searchQuery.trim() && searchIncludeTrash)
+    const countDelta = applyOptimisticMoveCountsDelta(state, threadIds, 'trash')
     if (shouldOptimisticallyHide) {
       for (const id of threadIds) pendingRemovedThreadIds.add(id)
       set((s) => ({
         threads: s.threads.filter((t) => !removedSet.has(t.id)),
         visibleThreadIds: s.visibleThreadIds.filter((id) => !removedSet.has(id)),
+        counts: countDelta.counts,
+        accounts: countDelta.accounts,
         ...pruneCheckedThreads(s.checkedThreadIds, s.lastCheckedThreadId, removedSet)
       }))
     } else {
-      set((s) => pruneCheckedThreads(s.checkedThreadIds, s.lastCheckedThreadId, removedSet))
+      set((s) => ({
+        counts: countDelta.counts,
+        accounts: countDelta.accounts,
+        ...pruneCheckedThreads(s.checkedThreadIds, s.lastCheckedThreadId, removedSet)
+      }))
     }
 
     // Advance immediately so deleting feels instant instead of waiting for IPC + full refresh
@@ -1855,13 +2393,21 @@ export const useAppStore = create<AppState>((set, get) => ({
       message ?? (threadIds.length === 1 ? 'Deleted email' : `Deleted ${threadIds.length} emails`),
       async () => {
         await restoreThreadFolders(sourceFolders)
-        await get().refreshAll()
+        await get().refreshActiveScope()
       },
       5000
     )
 
     try {
-      await Promise.all([window.glassmail.moveThreads(threadIds, 'trash', 'Trash'), nextSelectPromise])
+      const [moveRes] = await Promise.all([
+        window.glassmail.moveThreads(threadIds, 'trash', 'Trash'),
+        nextSelectPromise
+      ])
+      if (moveRes && moveRes.ok === false) {
+        await get().refreshAll()
+      } else if (threadIds.length > 1 || countDelta.missingAnyThread) {
+        scheduleCountsReconcile()
+      }
     } finally {
       if (shouldOptimisticallyHide) {
         for (const id of threadIds) pendingRemovedThreadIds.delete(id)
@@ -1984,33 +2530,101 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   toggleStarThread: async (threadId, current) => {
-    await window.glassmail.setStarred([threadId], !current)
-    await get().refreshAll()
+    const nextStarred = !current
+    const state = get()
+    const delta = applyOptimisticStarDelta(state, [threadId], nextStarred)
+    set({
+      threads: delta.threads,
+      visibleThreadIds: delta.visibleThreadIds,
+      selectedThread: delta.selectedThread,
+      counts: delta.counts
+    })
+    const res = await window.glassmail.setStarred([threadId], nextStarred)
+    if (res && res.ok === false) {
+      await get().refreshAll()
+      return
+    }
+    if (delta.missingAnyThread) {
+      scheduleCountsReconcile()
+    }
     get().pushUndo({
-      label: !current ? 'Starred conversation' : 'Removed star',
+      label: nextStarred ? 'Starred conversation' : 'Removed star',
       undo: async () => {
-        await window.glassmail.setStarred([threadId], current)
-        await get().refreshAll()
+        const undoDelta = applyOptimisticStarDelta(get(), [threadId], current)
+        set({
+          threads: undoDelta.threads,
+          visibleThreadIds: undoDelta.visibleThreadIds,
+          selectedThread: undoDelta.selectedThread,
+          counts: undoDelta.counts
+        })
+        const undoRes = await window.glassmail.setStarred([threadId], current)
+        if (undoRes && undoRes.ok === false) {
+          await get().refreshAll()
+        } else if (get().activeMailbox === 'starred' && current) {
+          await get().refreshActiveScope()
+        } else if (undoDelta.missingAnyThread) {
+          scheduleCountsReconcile()
+        }
       }
     })
   },
 
   toggleReadThread: async (threadId, current) => {
-    await window.glassmail.setRead([threadId], !current)
-    await get().refreshAll()
+    const nextRead = !current
+    const state = get()
+    const delta = applyOptimisticReadDelta(state, [threadId], nextRead)
+    set({
+      threads: delta.threads,
+      selectedThread: delta.selectedThread,
+      counts: delta.counts,
+      accounts: delta.accounts
+    })
+    const res = await window.glassmail.setRead([threadId], nextRead)
+    if (res && res.ok === false) {
+      await get().refreshAll()
+      return
+    }
+    if (delta.missingAnyThread) {
+      scheduleCountsReconcile()
+    }
     get().pushUndo({
-      label: !current ? 'Marked as read' : 'Marked as unread',
+      label: nextRead ? 'Marked as read' : 'Marked as unread',
       undo: async () => {
-        await window.glassmail.setRead([threadId], current)
-        await get().refreshAll()
+        const undoDelta = applyOptimisticReadDelta(get(), [threadId], current)
+        set({
+          threads: undoDelta.threads,
+          selectedThread: undoDelta.selectedThread,
+          counts: undoDelta.counts,
+          accounts: undoDelta.accounts
+        })
+        const undoRes = await window.glassmail.setRead([threadId], current)
+        if (undoRes && undoRes.ok === false) {
+          await get().refreshAll()
+        } else if (undoDelta.missingAnyThread) {
+          scheduleCountsReconcile()
+        }
       }
     })
   },
 
   setStarredThreads: async (threadIds, isStarred) => {
     if (!threadIds.length) return
-    await window.glassmail.setStarred(threadIds, isStarred)
-    await get().refreshAll()
+    const state = get()
+    const delta = applyOptimisticStarDelta(state, threadIds, isStarred)
+    set({
+      threads: delta.threads,
+      visibleThreadIds: delta.visibleThreadIds,
+      selectedThread: delta.selectedThread,
+      counts: delta.counts
+    })
+    const res = await window.glassmail.setStarred(threadIds, isStarred)
+    if (res && res.ok === false) {
+      await get().refreshAll()
+      return
+    }
+    if (threadIds.length > 1 || delta.missingAnyThread) {
+      scheduleCountsReconcile()
+    }
     const n = threadIds.length
     get().showToast(
       isStarred
@@ -2021,8 +2635,21 @@ export const useAppStore = create<AppState>((set, get) => ({
           ? 'Removed star'
           : `Removed star from ${n} conversations`,
       async () => {
-        await window.glassmail.setStarred(threadIds, !isStarred)
-        await get().refreshAll()
+        const undoDelta = applyOptimisticStarDelta(get(), threadIds, !isStarred)
+        set({
+          threads: undoDelta.threads,
+          visibleThreadIds: undoDelta.visibleThreadIds,
+          selectedThread: undoDelta.selectedThread,
+          counts: undoDelta.counts
+        })
+        const undoRes = await window.glassmail.setStarred(threadIds, !isStarred)
+        if (undoRes && undoRes.ok === false) {
+          await get().refreshAll()
+        } else if (get().activeMailbox === 'starred' && !isStarred) {
+          await get().refreshActiveScope()
+        } else {
+          scheduleCountsReconcile()
+        }
       },
       3000
     )
@@ -2030,8 +2657,22 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   setReadThreads: async (threadIds, isRead) => {
     if (!threadIds.length) return
-    await window.glassmail.setRead(threadIds, isRead)
-    await get().refreshAll()
+    const state = get()
+    const delta = applyOptimisticReadDelta(state, threadIds, isRead)
+    set({
+      threads: delta.threads,
+      selectedThread: delta.selectedThread,
+      counts: delta.counts,
+      accounts: delta.accounts
+    })
+    const res = await window.glassmail.setRead(threadIds, isRead)
+    if (res && res.ok === false) {
+      await get().refreshAll()
+      return
+    }
+    if (threadIds.length > 1 || delta.missingAnyThread) {
+      scheduleCountsReconcile()
+    }
     const n = threadIds.length
     get().showToast(
       isRead
@@ -2042,8 +2683,19 @@ export const useAppStore = create<AppState>((set, get) => ({
           ? 'Marked as unread'
           : `Marked ${n} conversations as unread`,
       async () => {
-        await window.glassmail.setRead(threadIds, !isRead)
-        await get().refreshAll()
+        const undoDelta = applyOptimisticReadDelta(get(), threadIds, !isRead)
+        set({
+          threads: undoDelta.threads,
+          selectedThread: undoDelta.selectedThread,
+          counts: undoDelta.counts,
+          accounts: undoDelta.accounts
+        })
+        const undoRes = await window.glassmail.setRead(threadIds, !isRead)
+        if (undoRes && undoRes.ok === false) {
+          await get().refreshAll()
+        } else {
+          scheduleCountsReconcile()
+        }
       },
       3000
     )
@@ -2095,31 +2747,73 @@ export const useAppStore = create<AppState>((set, get) => ({
       set({ recentMovedFolderIds: nextRecent })
     }
 
-    await window.glassmail.moveThreads(threadIds, role, folderName)
-    set((s) => ({
-      visibleThreadIds: s.visibleThreadIds.filter((id) => !removedSet.has(id)),
-      checkedThreadIds: [],
-      lastCheckedThreadId: null
-    }))
-    await get().refreshAll()
+    const staysInCurrentView =
+      (role === 'custom' &&
+        Boolean(activeFolderName) &&
+        Boolean(folderName) &&
+        activeFolderName!.toLowerCase() === folderName!.toLowerCase()) ||
+      (role !== 'custom' && !activeFolderName && activeMailbox === role)
+    const shouldOptimisticallyHide = !staysInCurrentView
+    const countDelta = applyOptimisticMoveCountsDelta(state, threadIds, role)
 
-    const nextId = resolveNextThreadAfterRemoval(
-      orderedIds,
-      selectedThreadId,
-      removedSet,
-      !state.inboxHomeRequested && shouldAutoSelectTopThread(state)
-    )
-    if (nextId !== undefined) {
-      await (nextId ? get().selectThread(nextId) : get().selectThread(null, { keepHome: false }))
+    if (shouldOptimisticallyHide) {
+      for (const id of threadIds) pendingRemovedThreadIds.add(id)
+      set((s) => ({
+        threads: s.threads.filter((t) => !removedSet.has(t.id)),
+        visibleThreadIds: s.visibleThreadIds.filter((id) => !removedSet.has(id)),
+        counts: countDelta.counts,
+        accounts: countDelta.accounts,
+        checkedThreadIds: [],
+        lastCheckedThreadId: null
+      }))
+    } else {
+      set({
+        counts: countDelta.counts,
+        accounts: countDelta.accounts,
+        checkedThreadIds: [],
+        lastCheckedThreadId: null
+      })
     }
+
+    const nextId = shouldOptimisticallyHide
+      ? resolveNextThreadAfterRemoval(
+          orderedIds,
+          selectedThreadId,
+          removedSet,
+          !state.inboxHomeRequested && shouldAutoSelectTopThread(state)
+        )
+      : undefined
+    const nextSelectPromise =
+      nextId !== undefined
+        ? nextId
+          ? get().selectThread(nextId)
+          : get().selectThread(null, { keepHome: false })
+        : Promise.resolve()
+
     const destLabel = folderName || role.charAt(0).toUpperCase() + role.slice(1)
     get().showToast(
       `Moved ${threadIds.length === 1 ? 'conversation' : `${threadIds.length} conversations`} to ${destLabel}`,
       async () => {
         await restoreThreadFolders(sourceFolders)
-        await get().refreshAll()
+        await get().refreshActiveScope()
       }
     )
+
+    try {
+      const [moveRes] = await Promise.all([
+        window.glassmail.moveThreads(threadIds, role, folderName),
+        nextSelectPromise
+      ])
+      if (moveRes && moveRes.ok === false) {
+        await get().refreshAll()
+      } else {
+        scheduleCountsReconcile()
+      }
+    } finally {
+      if (shouldOptimisticallyHide) {
+        for (const id of threadIds) pendingRemovedThreadIds.delete(id)
+      }
+    }
   },
 
   moveThreadsToAccount: async (threadIds, targetAccountId, role, folderName, targetFolderId) => {
@@ -2583,7 +3277,8 @@ export const useAppStore = create<AppState>((set, get) => ({
       window.glassmail.listHabitSuggestions('pending'),
       window.glassmail.listSenderProfiles(40)
     ])
-    set({ habitSuggestions, senderProfiles })
+    const patch = buildChangedPatch(get(), { habitSuggestions, senderProfiles })
+    if (patch) set(patch)
   },
 
   acceptHabitSuggestion: async (id) => {

@@ -467,6 +467,8 @@ export const App: React.FC = () => {
     activeMailbox,
     activeFolderName,
     selectedThreadId,
+    switchingMailbox,
+    inboxHomeRequested,
     workspaces,
     sidebarVisible,
     assistantOpen,
@@ -490,6 +492,8 @@ export const App: React.FC = () => {
       activeMailbox: s.activeMailbox,
       activeFolderName: s.activeFolderName,
       selectedThreadId: s.selectedThreadId,
+      switchingMailbox: s.switchingMailbox,
+      inboxHomeRequested: s.inboxHomeRequested,
       workspaces: s.workspaces,
       sidebarVisible: s.sidebarVisible,
       assistantOpen: s.assistantOpen,
@@ -1438,6 +1442,12 @@ export const App: React.FC = () => {
                 <ErrorBoundary paneName="Message Reader" resetKey={selectedThreadId}>
                   <ThreadReader />
                 </ErrorBoundary>
+              ) : switchingMailbox && !inboxHomeRequested ? (
+                <div
+                  data-testid="mailbox-switch-placeholder"
+                  className="flex min-w-0 flex-1"
+                  style={{ background: 'var(--bg-main)' }}
+                />
               ) : (
                 <ErrorBoundary paneName="Today Brief">
                   <TodayBrief />

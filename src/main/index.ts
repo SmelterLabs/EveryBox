@@ -93,7 +93,8 @@ import {
   getWindowBackgroundColor
 } from './windowChrome'
 import { CompanionBridge } from './companion/bridge'
-import { DataUpdateBroadcaster } from './data-update-broadcaster'
+import { DataUpdateBroadcaster, shouldBroadcastSyncFolder } from './data-update-broadcaster'
+import { ThreadContentRevisionTracker, buildThreadStateFingerprint } from './thread-state'
 import {
   ATTACHMENT_CACHE_PRUNE_INTERVAL_MS,
   pruneAttachmentCache,
@@ -560,21 +561,32 @@ async function updateMailDatabaseLayout(userData: string): Promise<void> {
   }
 }
 
-const dataUpdateBroadcaster = new DataUpdateBroadcaster((payload) => {
+const threadContentRevisions = new ThreadContentRevisionTracker()
+
+const dataUpdateBroadcaster = new DataUpdateBroadcaster((_payload, meta) => {
   if (mainWindow && !mainWindow.isDestroyed()) {
-    mainWindow.webContents.send('glassmail:data-updated', payload)
-    mainWindowRefreshTracker.recordBroadcast(mainWindow)
+    const topics = meta.topicsForTarget(mainWindow.webContents)
+    if (topics.length > 0) {
+      mainWindow.webContents.send('glassmail:data-updated', { topics })
+      mainWindowRefreshTracker.recordBroadcast(mainWindow)
+    }
   }
   for (const win of threadWindows.values()) {
     if (!win.isDestroyed()) {
-      win.webContents.send('glassmail:data-updated', payload)
+      const topics = meta.topicsForTarget(win.webContents)
+      if (topics.length > 0) {
+        win.webContents.send('glassmail:data-updated', { topics })
+      }
     }
   }
 }, 150)
 
-function broadcastDataUpdated(topics?: DataUpdateTopic | readonly DataUpdateTopic[]): void {
+function broadcastDataUpdated(
+  topics?: DataUpdateTopic | readonly DataUpdateTopic[],
+  opts?: { excludeSender?: unknown }
+): void {
   companionBridge?.invalidateForTopics(topics)
-  dataUpdateBroadcaster.schedule(topics)
+  dataUpdateBroadcaster.schedule(topics, opts)
 }
 
 function recordHabitForThread(
@@ -1191,7 +1203,9 @@ function registerIpc(): void {
   })
   ipcMain.handle('folders:sync-one', async (_, accountId: string, folderPath: string) => {
     const res = await syncManager.syncFolder(folderPath, [accountId])
-    broadcastDataUpdated(['threads', 'counts', 'folders'])
+    if (shouldBroadcastSyncFolder(res)) {
+      broadcastDataUpdated(['threads', 'counts', 'folders'])
+    }
     return res
   })
   ipcMain.handle('mail:counts', (_, accountIds?: string[]) => db.getMailboxCounts(accountIds))
@@ -1200,6 +1214,11 @@ function registerIpc(): void {
     (_, opts: { accountIds?: string[]; mailbox: MailboxId; category?: 'all' | 'people' | 'updates'; folderName?: string }) =>
       db.listThreads(opts)
   )
+  ipcMain.handle('mail:thread-state', (_, threadId: string) => {
+    if (typeof threadId !== 'string' || !threadId.trim()) return null
+    const meta = db.getThreadMetadata(threadId, { includeAttachments: true })
+    return buildThreadStateFingerprint(meta, threadContentRevisions.get(threadId))
+  })
   ipcMain.handle('mail:get-thread', (_, threadId: string) => {
     const detail = db.getThreadDetail(threadId)
     if (detail) {
@@ -1212,6 +1231,7 @@ function registerIpc(): void {
           if (!resolved) return
           const changed = resolved.messages.some((m, idx) => m.bodyHtml !== beforeHtml[idx])
           if (changed) {
+            threadContentRevisions.bump(threadId)
             broadcastDataUpdated(['threads'])
           }
         })
@@ -1245,18 +1265,20 @@ function registerIpc(): void {
 
   ipcMain.handle('mail:sync-folder', async (_, folderName: string, accountIds?: string[]) => {
     const res = await syncManager.syncFolder(folderName, accountIds)
-    broadcastDataUpdated(['threads', 'counts', 'folders'])
+    if (shouldBroadcastSyncFolder(res)) {
+      broadcastDataUpdated(['threads', 'counts', 'folders'])
+    }
     return res
   })
 
-  ipcMain.handle('mail:set-read', async (_, threadIds: string[], isRead: boolean) => {
+  ipcMain.handle('mail:set-read', async (event, threadIds: string[], isRead: boolean) => {
     db.setThreadRead(threadIds, isRead)
-    broadcastDataUpdated(['threads', 'counts'])
+    broadcastDataUpdated(['threads', 'counts'], { excludeSender: event.sender })
     void syncManager.syncThreadMutationToRemote(threadIds, isRead ? 'read' : 'unread')
-    return { ok: true }
+    return { ok: true, threadIds, isRead }
   })
 
-  ipcMain.handle('mail:set-starred', async (_, threadIds: string[], isStarred: boolean) => {
+  ipcMain.handle('mail:set-starred', async (event, threadIds: string[], isStarred: boolean) => {
     db.runTransaction(() => {
       db.setThreadStarred(threadIds, isStarred)
       if (isStarred) {
@@ -1265,12 +1287,12 @@ function registerIpc(): void {
         }
       }
     })
-    broadcastDataUpdated(['threads', 'counts'])
+    broadcastDataUpdated(['threads', 'counts'], { excludeSender: event.sender })
     void syncManager.syncThreadMutationToRemote(threadIds, isStarred ? 'star' : 'unstar')
-    return { ok: true }
+    return { ok: true, threadIds, isStarred }
   })
 
-  ipcMain.handle('mail:move', async (_, threadIds: string[], folderRole: Folder['role'], folderName?: string, undo?: boolean) => {
+  ipcMain.handle('mail:move', async (event, threadIds: string[], folderRole: Folder['role'], folderName?: string, undo?: boolean) => {
     if (!ALLOWED_FOLDER_ROLES.has(folderRole)) {
       return { ok: false, error: 'Invalid folder role.' }
     }
@@ -1303,9 +1325,15 @@ function registerIpc(): void {
           }
         }
       })
-      broadcastDataUpdated(['threads', 'counts'])
+      broadcastDataUpdated(['threads', 'counts'], { excludeSender: event.sender })
       void syncManager.syncThreadMutationToRemote(threadIds, 'move', folderRole, snapshots, folderName)
-      return { ok: true }
+      return {
+        ok: true,
+        threadIds,
+        folderRole,
+        folderName: folderName ?? null,
+        undo: undo === true
+      }
     } finally {
       endMoveOp?.()
     }

@@ -1173,7 +1173,7 @@ export class SyncManager {
     }
   }
 
-  async syncFolder(folderName: string, accountIds?: string[]): Promise<{ ok: boolean; synced: number }> {
+  async syncFolder(folderName: string, accountIds?: string[]): Promise<{ ok: boolean; synced: number; changed?: boolean }> {
     const accounts = this.db
       .listAccounts()
       .filter((a) => a.isEnabled && !a.isDemo && (!accountIds || accountIds.length === 0 || accountIds.includes(a.id)))
@@ -1248,7 +1248,7 @@ export class SyncManager {
     if (totalSynced > 0 || changed) {
       this.onSyncUpdate(['threads', 'counts', 'folders'])
     }
-    return { ok: true, synced: totalSynced }
+    return { ok: true, synced: totalSynced, changed }
   }
 
   async syncThreadMutationToRemote(

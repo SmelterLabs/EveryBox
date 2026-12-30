@@ -1,6 +1,13 @@
 import { configureRegion } from '../../../shared/region'
-import React, { useEffect, useState } from 'react'
-import { useAppStore } from '../store/useAppStore'
+import React, { useEffect, useRef, useState } from 'react'
+import { useShallow } from 'zustand/react/shallow'
+import {
+  normalizeDataUpdateTopics,
+  preserveRefIfEqual,
+  useAppStore,
+  type DataUpdatePayload,
+  type DataUpdateTopic
+} from '../store/useAppStore'
 import { ThreadReader } from './ThreadReader'
 import { Composer } from './Composer'
 import { ConfirmModal } from './ConfirmModal'
@@ -19,7 +26,8 @@ export const PopoutThreadWindow: React.FC<{ threadId: string }> = ({ threadId })
     settings,
     accounts,
     selectedThread,
-    composer,
+    composerOpen,
+    composerMinimized,
     confirmDialog,
     toast,
     selectThread,
@@ -31,28 +39,83 @@ export const PopoutThreadWindow: React.FC<{ threadId: string }> = ({ threadId })
     toggleReadThread,
     closeConfirm,
     performUndo
-  } = useAppStore()
+  } = useAppStore(
+    useShallow((s) => ({
+      settings: s.settings,
+      accounts: s.accounts,
+      selectedThread: s.selectedThread,
+      composerOpen: s.composer.open,
+      composerMinimized: Boolean(s.composer.minimized),
+      confirmDialog: s.confirmDialog,
+      toast: s.toast,
+      selectThread: s.selectThread,
+      openComposer: s.openComposer,
+      archiveThreads: s.archiveThreads,
+      deletePopoutThread: s.deletePopoutThread,
+      snoozeThreads: s.snoozeThreads,
+      toggleStarThread: s.toggleStarThread,
+      toggleReadThread: s.toggleReadThread,
+      closeConfirm: s.closeConfirm,
+      performUndo: s.performUndo
+    }))
+  )
 
   const [loaded, setLoaded] = useState(false)
+  const lastFingerprintRef = useRef<string | null>(null)
+  const hasThreadStateApiRef = useRef(false)
 
   useEffect(() => {
     let active = true
+    let refreshInFlight = false
+    let pendingTopics: Set<DataUpdateTopic> | 'all' | null = null
+    lastFingerprintRef.current = null
+    hasThreadStateApiRef.current = false
 
-    const loadPopoutState = async (isInitial: boolean) => {
-      const [nextSettings, nextAccounts, nextFolders, nextSnippets, nextPreDrafts, nextVoices] =
-        await Promise.all([
-          window.glassmail.getSettings(),
-          window.glassmail.listAccounts(),
-          window.glassmail.listFolders(),
-          window.glassmail.listSnippets(),
-          window.glassmail.listPreDrafts(),
-          window.glassmail.listVoiceProfiles()
-        ])
+    const applyStorePatchIfChanged = (candidates: Record<string, unknown>) => {
+      const current = useAppStore.getState() as unknown as Record<string, unknown>
+      const patch: Record<string, unknown> = {}
+      let changed = false
+      for (const key of Object.keys(candidates)) {
+        const nextVal = candidates[key]
+        const prevVal = current[key]
+        const resolved = preserveRefIfEqual(prevVal, nextVal)
+        if (!Object.is(resolved, prevVal)) {
+          patch[key] = resolved
+          changed = true
+        }
+      }
+      if (changed) {
+        useAppStore.setState(patch as Partial<ReturnType<typeof useAppStore.getState>>)
+      }
+    }
+
+    const loadInitialState = async () => {
+      const [
+        nextSettings,
+        nextAccounts,
+        nextFolders,
+        nextSnippets,
+        nextPreDrafts,
+        nextVoices,
+        initialThreadState
+      ] = await Promise.all([
+        window.glassmail.getSettings(),
+        window.glassmail.listAccounts(),
+        window.glassmail.listFolders(),
+        window.glassmail.listSnippets(),
+        window.glassmail.listPreDrafts(),
+        window.glassmail.listVoiceProfiles(),
+        window.glassmail.getThreadState ? window.glassmail.getThreadState(threadId) : Promise.resolve(null)
+      ])
       if (!active) return
+      if (initialThreadState && typeof initialThreadState.fingerprint === 'string') {
+        hasThreadStateApiRef.current = true
+        lastFingerprintRef.current = initialThreadState.fingerprint
+      }
       configureRegion(nextSettings, window.glassmail.systemLocale)
       document.documentElement.setAttribute('data-theme', nextSettings.theme)
       document.documentElement.setAttribute('data-ui-theme', nextSettings.uiTheme || 'everybox')
-      useAppStore.setState({
+      applyStorePatchIfChanged({
         settings: nextSettings,
         accounts: nextAccounts,
         folders: nextFolders,
@@ -61,19 +124,158 @@ export const PopoutThreadWindow: React.FC<{ threadId: string }> = ({ threadId })
         voiceProfiles: nextVoices
       })
 
-      if (isInitial) {
-        await selectThread(threadId)
-        if (active) setLoaded(true)
-      } else {
+      await selectThread(threadId)
+      if (active) setLoaded(true)
+    }
+
+    const processTopicsBatch = async (batch: Set<DataUpdateTopic> | 'all') => {
+      const wantSettings = batch === 'all' || batch.has('settings')
+      const wantAccounts = batch === 'all' || batch.has('accounts') || batch.has('mail')
+      const wantFolders = batch === 'all' || batch.has('folders') || batch.has('mail')
+      const wantSnippets = batch === 'all' || batch.has('snippets') || batch.has('settings')
+      const wantPreDrafts = batch === 'all' || batch.has('predrafts')
+      const wantVoices = batch === 'all' || batch.has('profiles') || batch.has('settings')
+      const wantThreadCheck = batch === 'all' || batch.has('threads') || batch.has('mail')
+
+      if (
+        !wantSettings &&
+        !wantAccounts &&
+        !wantFolders &&
+        !wantSnippets &&
+        !wantPreDrafts &&
+        !wantVoices &&
+        !wantThreadCheck
+      ) {
+        return
+      }
+
+      const patch: Record<string, unknown> = {}
+      const tasks: Promise<void>[] = []
+
+      if (wantSettings) {
+        tasks.push(
+          window.glassmail.getSettings().then((nextSettings) => {
+            if (!active) return
+            configureRegion(nextSettings, window.glassmail.systemLocale)
+            document.documentElement.setAttribute('data-theme', nextSettings.theme)
+            document.documentElement.setAttribute('data-ui-theme', nextSettings.uiTheme || 'everybox')
+            patch.settings = nextSettings
+          })
+        )
+      }
+      if (wantAccounts) {
+        tasks.push(
+          window.glassmail.listAccounts().then((nextAccounts) => {
+            patch.accounts = nextAccounts
+          })
+        )
+      }
+      if (wantFolders) {
+        tasks.push(
+          window.glassmail.listFolders().then((nextFolders) => {
+            patch.folders = nextFolders
+          })
+        )
+      }
+      if (wantSnippets) {
+        tasks.push(
+          window.glassmail.listSnippets().then((nextSnippets) => {
+            patch.snippets = nextSnippets
+          })
+        )
+      }
+      if (wantPreDrafts) {
+        tasks.push(
+          window.glassmail.listPreDrafts().then((nextPreDrafts) => {
+            patch.preDrafts = nextPreDrafts
+          })
+        )
+      }
+      if (wantVoices) {
+        tasks.push(
+          window.glassmail.listVoiceProfiles().then((nextVoices) => {
+            patch.voiceProfiles = nextVoices
+          })
+        )
+      }
+
+      let shouldReloadThreadBody = false
+      let threadDeleted = false
+      if (wantThreadCheck) {
+        if (window.glassmail.getThreadState) {
+          tasks.push(
+            window.glassmail.getThreadState(threadId).then((nextState) => {
+              if (nextState && typeof nextState.fingerprint === 'string') {
+                hasThreadStateApiRef.current = true
+                const curSelected = useAppStore.getState().selectedThread
+                if (
+                  nextState.fingerprint !== lastFingerprintRef.current ||
+                  !curSelected ||
+                  curSelected.id !== threadId
+                ) {
+                  lastFingerprintRef.current = nextState.fingerprint
+                  shouldReloadThreadBody = true
+                }
+              } else if (hasThreadStateApiRef.current) {
+                lastFingerprintRef.current = null
+                threadDeleted = true
+              } else {
+                shouldReloadThreadBody = true
+              }
+            })
+          )
+        } else {
+          shouldReloadThreadBody = true
+        }
+      }
+
+      if (tasks.length > 0) {
+        await Promise.all(tasks)
+      }
+      if (!active) return
+
+      if (Object.keys(patch).length > 0) {
+        applyStorePatchIfChanged(patch)
+      }
+
+      if (threadDeleted) {
+        useAppStore.setState({ selectedThreadId: null, selectedThread: null })
+      } else if (shouldReloadThreadBody) {
         const detail = await window.glassmail.getThread(threadId)
         if (!active) return
         useAppStore.setState({ selectedThreadId: detail ? threadId : null, selectedThread: detail })
+        if (!wantPreDrafts) {
+          const nextPreDrafts = await window.glassmail.listPreDrafts()
+          if (active) applyStorePatchIfChanged({ preDrafts: nextPreDrafts })
+        }
       }
     }
 
-    void loadPopoutState(true)
-    const unsub = window.glassmail.onDataUpdated(() => {
-      void loadPopoutState(false)
+    const drainTopicQueue = async () => {
+      if (refreshInFlight) return
+      refreshInFlight = true
+      try {
+        while (active && pendingTopics) {
+          const batch = pendingTopics
+          pendingTopics = null
+          await processTopicsBatch(batch)
+        }
+      } finally {
+        refreshInFlight = false
+      }
+    }
+
+    void loadInitialState()
+    const unsub = window.glassmail.onDataUpdated((payload?: DataUpdatePayload) => {
+      const normalized = normalizeDataUpdateTopics(payload)
+      if (pendingTopics === 'all' || normalized === 'all') {
+        pendingTopics = 'all'
+      } else if (!pendingTopics) {
+        pendingTopics = new Set(normalized)
+      } else {
+        for (const t of normalized) pendingTopics.add(t)
+      }
+      void drainTopicQueue()
     })
 
     return () => {
@@ -91,7 +293,7 @@ export const PopoutThreadWindow: React.FC<{ threadId: string }> = ({ threadId })
     const onKeyDown = (e: KeyboardEvent) => {
       const inInput = isEditableKeyboardTarget(e.target)
 
-      if (e.key === 'Escape' && !composer.open && !confirmDialog && !inInput) {
+      if (e.key === 'Escape' && !composerOpen && !confirmDialog && !inInput) {
         e.preventDefault()
         window.close()
         return
@@ -100,8 +302,8 @@ export const PopoutThreadWindow: React.FC<{ threadId: string }> = ({ threadId })
       if (
         inInput ||
         hasBlockingOverlay({
-          composerOpen: composer.open,
-          composerMinimized: composer.minimized,
+          composerOpen,
+          composerMinimized,
           confirmDialog
         })
       ) {
@@ -185,8 +387,8 @@ export const PopoutThreadWindow: React.FC<{ threadId: string }> = ({ threadId })
   }, [
     settings,
     selectedThread,
-    composer.open,
-    composer.minimized,
+    composerOpen,
+    composerMinimized,
     confirmDialog,
     openComposer,
     archiveThreads,

@@ -112,6 +112,29 @@ export interface DataUpdatedPayload {
   topics: DataUpdateTopic[]
 }
 
+export interface ThreadStateFingerprint {
+  threadId: string
+  fingerprint: string
+  contentRevision: number
+  isRead: boolean
+  isStarred: boolean
+  folderRole: Folder['role']
+  folderName?: string
+  messageCount: number
+  lastMessageAt: number
+}
+
+export interface MailMutationResult {
+  ok: boolean
+  error?: string
+  threadIds?: string[]
+  isRead?: boolean
+  isStarred?: boolean
+  folderRole?: Folder['role']
+  folderName?: string | null
+  undo?: boolean
+}
+
 export interface SyncAllAccountResult {
   accountId: string
   email: string

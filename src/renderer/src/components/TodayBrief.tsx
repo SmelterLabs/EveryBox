@@ -1,5 +1,6 @@
 import { calendarLocale, regionLocale } from '../../../shared/region'
-import React, { useEffect, useState } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
+import { useShallow } from 'zustand/react/shallow'
 import { Archive, Ban, Calendar, Copy, Inbox, MailOpen, RefreshCw, Sparkles, Video, X } from 'lucide-react'
 import { useAppStore } from '../store/useAppStore'
 import { showCursorPill } from './CursorFeedbackPill'
@@ -18,7 +19,7 @@ import type { WaitingOnYouItem } from '../../../shared/types'
 import { meetingLinkHost, mergeDuplicateEvents, type RichCalendarEvent } from './calendar/eventUtils'
 import { normalizeAnchorHttpHref } from '../utils/linkify'
 
-export const TodayBrief: React.FC = () => {
+export const TodayBrief: React.FC = React.memo(function TodayBrief() {
   const {
     settings,
     accounts,
@@ -28,6 +29,7 @@ export const TodayBrief: React.FC = () => {
     threads,
     todayEvents,
     pendingDeletedCalendarEventIds,
+    switchingMailbox,
     setActiveView,
     openCalendarEvent,
     setAssistantOpen,
@@ -39,7 +41,30 @@ export const TodayBrief: React.FC = () => {
     saveSettings,
     refreshAll,
     showToast
-  } = useAppStore()
+  } = useAppStore(
+    useShallow((s) => ({
+      settings: s.settings,
+      accounts: s.accounts,
+      activeAccountIds: s.activeAccountIds,
+      activeMailbox: s.activeMailbox,
+      counts: s.counts,
+      threads: s.threads,
+      todayEvents: s.todayEvents,
+      pendingDeletedCalendarEventIds: s.pendingDeletedCalendarEventIds,
+      switchingMailbox: s.switchingMailbox,
+      setActiveView: s.setActiveView,
+      openCalendarEvent: s.openCalendarEvent,
+      setAssistantOpen: s.setAssistantOpen,
+      setActiveMailbox: s.setActiveMailbox,
+      selectThread: s.selectThread,
+      requestDraftReply: s.requestDraftReply,
+      archiveThreads: s.archiveThreads,
+      setReadThreads: s.setReadThreads,
+      saveSettings: s.saveSettings,
+      refreshAll: s.refreshAll,
+      showToast: s.showToast
+    }))
+  )
 
   const readerWidthMode = settings?.readerWidth || 'comfortable'
   const briefMaxWidth =
@@ -50,6 +75,7 @@ export const TodayBrief: React.FC = () => {
   const [loadingWaiting, setLoadingWaiting] = useState(true)
   const [aiCheckingWaiting, setAiCheckingWaiting] = useState(false)
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null)
+  const lastWaitingRequestKeyRef = useRef<string | null>(null)
 
   const hour = new Date().getHours()
   const greeting = hour < 12 ? 'Good morning' : hour < 18 ? 'Good afternoon' : 'Good evening'
@@ -60,18 +86,32 @@ export const TodayBrief: React.FC = () => {
   const canRunWaitingAI =
     !isRendererAIUnconfigured(settings?.ai) && !isAgentCliWithoutBackground(settings?.ai)
 
-  // Tier 1 instant load + Tier 2 cached AI verification (skipped when AI is off or CLI-only without background provider)
+  const activeAccountIdsKey = activeAccountIds.join(',')
+  const excludedSendersCount = settings?.autopilot?.preDraftExcludedSenders?.length ?? 0
+  const dismissedWaitingCount = settings?.autopilot?.waitingDismissedThreadIds?.length ?? 0
+  const inboxUnreadCount = counts.inbox ?? 0
+  const waitingRequestKey = `${accounts.length}|${activeAccountIdsKey}|${inboxUnreadCount}|${canRunWaitingAI ? 1 : 0}|${excludedSendersCount}|${dismissedWaitingCount}`
+
+  // Tier 1 instant load + Tier 2 cached AI verification (skipped when AI is off, CLI-only,
+  // during transient mailbox switches, or when the effective scope/counts key is unchanged)
   useEffect(() => {
+    if (switchingMailbox) return
     if (accounts.length === 0) {
+      lastWaitingRequestKeyRef.current = null
       setLoadingWaiting(false)
       return
     }
+    if (lastWaitingRequestKeyRef.current === waitingRequestKey) {
+      return
+    }
+    lastWaitingRequestKeyRef.current = waitingRequestKey
     let cancelled = false
     setLoadingWaiting(true)
     const filterIds = activeAccountIds.length > 0 ? activeAccountIds : undefined
     void (async () => {
       try {
-        const fast = await window.glassmail.getWaitingOnYou(filterIds, false)
+        const rawFast = await window.glassmail.getWaitingOnYou(filterIds, false)
+        const fast = Array.isArray(rawFast) ? rawFast : []
         if (!cancelled) {
           setWaitingItems(fast)
           setLoadingWaiting(false)
@@ -79,28 +119,23 @@ export const TodayBrief: React.FC = () => {
         if (canRunWaitingAI && fast.length > 0 && fast.some((x) => !x.aiVerified)) {
           if (!cancelled) setAiCheckingWaiting(true)
           try {
-            const verified = await window.glassmail.getWaitingOnYou(filterIds, true)
-            if (!cancelled) setWaitingItems(verified)
+            const rawVerified = await window.glassmail.getWaitingOnYou(filterIds, true)
+            if (!cancelled && Array.isArray(rawVerified)) setWaitingItems(rawVerified)
           } finally {
             if (!cancelled) setAiCheckingWaiting(false)
           }
         }
       } catch {
-        if (!cancelled) setLoadingWaiting(false)
+        if (!cancelled) {
+          lastWaitingRequestKeyRef.current = null
+          setLoadingWaiting(false)
+        }
       }
     })()
     return () => {
       cancelled = true
     }
-  }, [
-    accounts.length,
-    activeAccountIds.join(','),
-    threads.length,
-    counts.inbox,
-    canRunWaitingAI,
-    settings?.autopilot?.preDraftExcludedSenders?.length,
-    settings?.autopilot?.waitingDismissedThreadIds?.length
-  ])
+  }, [switchingMailbox, accounts.length, waitingRequestKey, canRunWaitingAI])
 
   const dismissWaitingThread = async (threadId: string) => {
     if (!settings) return
@@ -517,4 +552,4 @@ export const TodayBrief: React.FC = () => {
       <ContextMenu menu={contextMenu} onClose={() => setContextMenu(null)} />
     </div>
   )
-}
+})
