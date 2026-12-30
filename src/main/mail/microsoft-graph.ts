@@ -18,7 +18,7 @@ const TRANSIENT_TRANSPORT_CODES = new Set(['ECONNRESET', 'ETIMEDOUT', 'UND_ERR_S
 // Microsoft Graph /$batch hard limit is 20 sub-requests per call
 export const GRAPH_BATCH_MAX_REQUESTS = 20
 const DEFAULT_BATCH_MAX_RETRY_AFTER_MS = 15_000
-const DEFAULT_BATCH_SUBREQUEST_RETRIES = 2
+const DEFAULT_BATCH_SUBREQUEST_RETRIES = 4
 
 const defaultSleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms))
 
@@ -349,10 +349,15 @@ export interface GraphBatchOptions {
   chunkSize?: number
   /** Concurrent `/$batch` calls in flight (1..4, default 1). */
   concurrency?: number
-  /** Retries for throttled (`429`) or transient (`502`/`503`/`504`) idempotent sub-requests (default 2). */
+  /** Retries for throttled (`429`) or transient (`502`/`503`/`504`) sub-requests (default 4). */
   maxSubrequestRetries?: number
   /** Longest `Retry-After` delay to wait inline before returning the `429`/`503` response to the caller (default 15_000 ms). */
   maxRetryAfterMs?: number
+  /**
+   * Opt-in: retry non-`/send` `POST` sub-requests strictly on HTTP `429` (rejected by throttling gateway before execution),
+   * such as batched folder moves or draft attachment uploads. Never retries `/send` or `5xx` on `POST`.
+   */
+  retry429OnNonSendPost?: boolean
   sleep?: (ms: number) => Promise<void>
   random?: () => number
 }
@@ -440,20 +445,22 @@ export async function graphBatch(
   const concurrency = Math.max(1, Math.min(MAX_PARALLEL_PER_ACCOUNT, Math.floor(opts.concurrency ?? 1)))
   const maxSubrequestRetries = Math.max(0, Math.floor(opts.maxSubrequestRetries ?? DEFAULT_BATCH_SUBREQUEST_RETRIES))
   const maxRetryAfterMs = Math.max(0, opts.maxRetryAfterMs ?? DEFAULT_BATCH_MAX_RETRY_AFTER_MS)
+  const retry429OnNonSendPost = Boolean(opts.retry429OnNonSendPost)
   const sleep = opts.sleep ?? defaultSleep
   const random = opts.random ?? Math.random
 
   const prepared = requests.map((req) => {
     const method = (req.method || 'GET').toUpperCase() as NonNullable<GraphBatchRequest['method']>
+    const subUrl = normalizeBatchSubUrl(req.url)
     const serialized: Record<string, unknown> = {
       id: req.id,
       method,
-      url: normalizeBatchSubUrl(req.url),
+      url: subUrl,
       headers: buildBatchSubHeaders(req, opts.prefer)
     }
     if (req.body !== undefined) serialized.body = req.body
-    if (req.dependsOn && req.dependsOn.length > 0) serialized.dependsOn = req.dependsOn
-    return { req, method, serialized }
+    if (req.dependsOn && req.dependsOn.length > 0) serialized.dependsOn = [...req.dependsOn]
+    return { req, method, subUrl, serialized }
   })
 
   const chunks: Array<typeof prepared> = []
@@ -475,10 +482,16 @@ export async function graphBatch(
       }
 
       const byId = new Map(pending.map((entry) => [entry.req.id, entry]))
-      const toRetry: typeof pending = []
+      const responseById = new Map(raw.responses.map((item) => [item.id, item]))
+      const toRetryIds = new Set<string>()
+      const deferredFailedDep: Array<(typeof raw.responses)[number]> = []
       let maxWaitMs = 0
 
       for (const item of raw.responses) {
+        if (item.status === 424) {
+          deferredFailedDep.push(item)
+          continue
+        }
         const headers = item.headers ?? {}
         const retryAfterHeader = getHeaderIgnoreCase(headers, 'retry-after')
         const parsedWaitMs = parseRetryAfterMs(retryAfterHeader)
@@ -487,11 +500,12 @@ export async function graphBatch(
         const entry = byId.get(item.id)
         const method = entry?.method || 'GET'
         const idempotentSub = method === 'GET' || method === 'PATCH' || method === 'DELETE'
+        const isSendUrl = Boolean(entry && /\/send(?:[?#]|$)/i.test(entry.subUrl))
+        const allow429Post = retry429OnNonSendPost && method === 'POST' && !isSendUrl && item.status === 429
         const canRetrySub =
           Boolean(entry) &&
-          idempotentSub &&
           retryIdx < maxSubrequestRetries &&
-          (item.status === 429 || RETRYABLE_HTTP_STATUSES.has(item.status))
+          ((idempotentSub && (item.status === 429 || RETRYABLE_HTTP_STATUSES.has(item.status))) || allow429Post)
 
         if (canRetrySub && entry) {
           const waitMs =
@@ -499,7 +513,7 @@ export async function graphBatch(
               ? parsedWaitMs ?? Math.min(maxRetryAfterMs, 1000 * 2 ** retryIdx)
               : parsedWaitMs ?? retryDelayMs(retryIdx, random)
           if (waitMs <= maxRetryAfterMs) {
-            toRetry.push(entry)
+            toRetryIds.add(entry.req.id)
             if (waitMs > maxWaitMs) maxWaitMs = waitMs
             continue
           }
@@ -514,9 +528,46 @@ export async function graphBatch(
         })
       }
 
-      if (toRetry.length === 0) break
+      // If any predecessor in a dependsOn chain is being retried, also re-queue downstream 424 Failed Dependency items
+      if (deferredFailedDep.length > 0) {
+        let added = true
+        while (added) {
+          added = false
+          for (const item of deferredFailedDep) {
+            if (toRetryIds.has(item.id)) continue
+            const entry = byId.get(item.id)
+            const deps = (entry?.serialized.dependsOn as string[] | undefined) || []
+            if (deps.some((d) => toRetryIds.has(d))) {
+              toRetryIds.add(item.id)
+              added = true
+            }
+          }
+        }
+        for (const item of deferredFailedDep) {
+          if (toRetryIds.has(item.id)) continue
+          results.set(item.id, {
+            id: item.id,
+            status: item.status,
+            headers: item.headers ?? {},
+            body: item.body
+          })
+        }
+      }
+
+      if (toRetryIds.size === 0) break
+      // Preserve original order and strip dependsOn entries that already finished (e.g. 2xx)
+      const nextPending: typeof prepared = []
+      for (const entry of pending) {
+        if (!toRetryIds.has(entry.req.id)) continue
+        const rawDeps = (entry.serialized.dependsOn as string[] | undefined) || []
+        const remainingDeps = rawDeps.filter((d) => toRetryIds.has(d) && responseById.has(d))
+        const nextSerialized = { ...entry.serialized }
+        if (remainingDeps.length > 0) nextSerialized.dependsOn = remainingDeps
+        else delete nextSerialized.dependsOn
+        nextPending.push({ ...entry, serialized: nextSerialized })
+      }
       await sleep(maxWaitMs)
-      pending = toRetry
+      pending = nextPending
     }
   }
 

@@ -282,8 +282,7 @@ describe('Microsoft Graph bulk outbox coalescing & /$batch mutateMicrosoftMessag
     const res = await sync.drainRemoteMutationOutbox(msAccount.id)
     expect(res).toEqual({ processed: 50, failed: 0, deferred: 0 })
     expect(batchSizes.sort((a, b) => b - a)).toEqual([20, 20, 10])
-    expect(maxInFlight).toBeGreaterThanOrEqual(2)
-    expect(maxInFlight).toBeLessThanOrEqual(4)
+    expect(maxInFlight).toBe(1)
     expect(db.listRemoteMutations({ accountIds: [msAccount.id] })).toEqual([])
   })
 

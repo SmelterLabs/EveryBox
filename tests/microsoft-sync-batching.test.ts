@@ -730,8 +730,8 @@ describe('saveMicrosoftDraft attachment diffing & /$batch uploads/deletes', () =
       ['old-drop-2', { id: 'old-drop-2', name: 'drop2.pdf', contentType: 'application/pdf', size: 10 }]
     ])
 
-    const deleteBatches: string[][] = []
-    const uploadBatches: string[][] = []
+    const deleteBatches: Array<Array<{ id: string; url: string; dependsOn?: string[] }>> = []
+    const uploadBatches: Array<Array<{ id: string; name: string; dependsOn?: string[] }>> = []
     let bytesFetched = 0
 
     const graph: GraphClient = {
@@ -743,16 +743,20 @@ describe('saveMicrosoftDraft attachment diffing & /$batch uploads/deletes', () =
           return { value: [...existingOnDraft.values()] } as T
         }
         if (pathOrUrl === '/$batch' && req?.method === 'POST') {
-          const subs = (req.body as { requests: Array<{ id: string; method: string; url: string; body?: { name?: string } }> }).requests
+          const subs = (
+            req.body as {
+              requests: Array<{ id: string; method: string; url: string; body?: { name?: string }; dependsOn?: string[] }>
+            }
+          ).requests
           if (subs[0].method === 'DELETE') {
-            const ids = subs.map((s) => s.url.split('/').pop()!)
-            deleteBatches.push(ids)
-            for (const id of ids) existingOnDraft.delete(id)
+            deleteBatches.push(subs.map((s) => ({ id: s.id, url: s.url.split('/').pop()!, ...(s.dependsOn ? { dependsOn: s.dependsOn } : {}) })))
+            for (const s of subs) existingOnDraft.delete(s.url.split('/').pop()!)
             return { responses: subs.map((s) => ({ id: s.id, status: 204, headers: {}, body: {} })) } as T
           }
           if (subs[0].method === 'POST') {
-            const names = subs.map((s) => s.body?.name || '')
-            uploadBatches.push(names)
+            uploadBatches.push(
+              subs.map((s) => ({ id: s.id, name: s.body?.name || '', ...(s.dependsOn ? { dependsOn: s.dependsOn } : {}) }))
+            )
             for (const s of subs) {
               const id = `new-${s.body?.name}`
               existingOnDraft.set(id, { id, name: s.body?.name || '', contentType: 'text/plain', size: 10 })
@@ -792,10 +796,24 @@ describe('saveMicrosoftDraft attachment diffing & /$batch uploads/deletes', () =
       'draft-1'
     )
 
-    // Unchanged draft attachments were never downloaded, deleted, or re-uploaded
+    // Unchanged draft attachments were never downloaded, deleted, or re-uploaded;
+    // deletes and uploads are chained sequentially with dependsOn to prevent ErrorIrresolvableConflict
     expect(bytesFetched).toBe(0)
-    expect(deleteBatches).toEqual([['old-drop-1', 'old-drop-2']])
-    expect(uploadBatches).toEqual([['new-0.txt', 'new-1.txt', 'new-2.txt', 'new-3.txt', 'new-4.txt']])
+    expect(deleteBatches).toEqual([
+      [
+        { id: '0', url: 'old-drop-1' },
+        { id: '1', url: 'old-drop-2', dependsOn: ['0'] }
+      ]
+    ])
+    expect(uploadBatches).toEqual([
+      [
+        { id: '0', name: 'new-0.txt' },
+        { id: '1', name: 'new-1.txt', dependsOn: ['0'] },
+        { id: '2', name: 'new-2.txt', dependsOn: ['1'] },
+        { id: '3', name: 'new-3.txt', dependsOn: ['2'] },
+        { id: '4', name: 'new-4.txt', dependsOn: ['3'] }
+      ]
+    ])
     expect([...existingOnDraft.keys()].sort()).toEqual([
       'new-new-0.txt',
       'new-new-1.txt',
@@ -825,5 +843,181 @@ describe('saveMicrosoftDraft attachment diffing & /$batch uploads/deletes', () =
     expect(deleteBatches[0]).toHaveLength(7)
     expect(uploadBatches).toHaveLength(0)
     expect(existingOnDraft.size).toBe(0)
+  })
+
+  it('does not create an orphan draft when a saved draftId has vanished and a deferred attachment fails to fetch', async () => {
+    let createdDraft = false
+    const graph: GraphClient = {
+      async json<T>(pathOrUrl: string, req?: { method?: string }): Promise<T> {
+        if (pathOrUrl === '/me/messages/vanished-draft' && req?.method === 'PATCH') {
+          throw new GraphError('Not found', 404, 'ErrorItemNotFound')
+        }
+        if (pathOrUrl === '/me/messages' && req?.method === 'POST') {
+          createdDraft = true
+          return { id: 'orphan-draft', conversationId: 'conv-orphan' } as T
+        }
+        throw new Error(`Unexpected call: ${req?.method || 'GET'} ${pathOrUrl}`)
+      },
+      async bytes(): Promise<Buffer> {
+        throw new GraphError('Attachment gone', 404, 'ErrorItemNotFound')
+      }
+    }
+
+    await expect(
+      saveMicrosoftDraft(
+        graph,
+        {
+          accountId: account.id,
+          to: ['pat@example.org'],
+          subject: 'Vanished draft',
+          bodyText: 'Hi',
+          bodyHtml: '<p>Hi</p>',
+          attachments: [
+            {
+              id: 'a1',
+              filename: 'missing.pdf',
+              mimeType: 'application/pdf',
+              size: 10,
+              remoteMessageId: 'vanished-draft',
+              remoteAttachmentId: 'att-1'
+            }
+          ]
+        },
+        'vanished-draft'
+      )
+    ).rejects.toBeInstanceOf(GraphError)
+    expect(createdDraft).toBe(false)
+  })
+
+  it('falls back to $select=FULL + batched /attachments on 400 $expand rejection and persists partial wave progress on leftover 429', async () => {
+    const inboxFolder: Folder = {
+      id: `${account.id}|inbox`,
+      accountId: account.id,
+      remoteId: 'inbox',
+      name: 'Inbox',
+      path: 'Inbox',
+      parentPath: null,
+      delimiter: '/',
+      role: 'inbox',
+      unreadCount: 0,
+      totalCount: 3,
+      isSelectable: true
+    }
+    db.upsertFolder(inboxFolder)
+    const graph = createGraphClient(account.id, makeSecrets(account.id), { sleep: async () => undefined })
+
+    let expand400Count = 0
+    let batchedAttCalls = 0
+    let failM3With429 = true
+
+    vi.stubGlobal('fetch', async (input: string, init: RequestInit = {}) => {
+      const url = new URL(input)
+      const path = decodeURIComponent(url.pathname.replace('/v1.0', ''))
+      if (path === '/me/mailFolders/inbox/messages') return jsonRes({ value: [] })
+      if (path === '/me/mailFolders/inbox/messages/delta') {
+        return jsonRes({
+          value: ['m1', 'm2', 'm3'].map((id, i) => ({
+            id,
+            isRead: false,
+            isDraft: false,
+            flag: { flagStatus: 'notFlagged' },
+            parentFolderId: 'inbox',
+            receivedDateTime: new Date(Date.UTC(2026, 10, 1, 0, i)).toISOString()
+          })),
+          '@odata.deltaLink': 'https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?tok=x'
+        })
+      }
+      if (path === '/$batch' && init.method === 'POST') {
+        const payload = JSON.parse(String(init.body)) as { requests: Array<{ id: string; url: string }> }
+        return jsonRes({
+          responses: payload.requests.map((sub) => {
+            const subUrl = new URL(`https://graph.microsoft.com/v1.0${sub.url}`)
+            const subPath = decodeURIComponent(subUrl.pathname.replace('/v1.0', ''))
+            if (subPath === '/me/mailFolders/inbox') return { id: sub.id, status: 200, headers: {}, body: { id: 'inbox' } }
+            if (/^\/me\/mailFolders\/[^/]+$/.test(subPath)) return { id: sub.id, status: 404, headers: {}, body: {} }
+            if (subPath === '/me/mailFolders') {
+              return {
+                id: sub.id,
+                status: 200,
+                headers: {},
+                body: { value: [{ id: 'inbox', displayName: 'Inbox', childFolderCount: 0, unreadItemCount: 0, totalItemCount: 3 }] }
+              }
+            }
+            if (subPath.endsWith('/attachments')) {
+              batchedAttCalls += 1
+              return {
+                id: sub.id,
+                status: 200,
+                headers: {},
+                body: {
+                  value: [
+                    {
+                      id: 'att-fb',
+                      '@odata.type': '#microsoft.graph.fileAttachment',
+                      name: 'fallback.pdf',
+                      contentType: 'application/pdf',
+                      size: 50,
+                      isInline: false
+                    }
+                  ]
+                }
+              }
+            }
+            if (subUrl.searchParams.has('$expand')) {
+              expand400Count += 1
+              return { id: sub.id, status: 400, headers: {}, body: { error: { code: 'BadRequest', message: 'Invalid expand' } } }
+            }
+            const id = /^\/me\/messages\/([^/]+)$/.exec(subPath)![1]
+            if (id === 'm3' && failM3With429) {
+              return {
+                id: sub.id,
+                status: 429,
+                headers: { 'Retry-After': '120' },
+                body: { error: { code: 'ApplicationThrottled', message: 'busy' } }
+              }
+            }
+            return {
+              id: sub.id,
+              status: 200,
+              headers: {},
+              body: {
+                id,
+                isRead: false,
+                isDraft: false,
+                flag: { flagStatus: 'notFlagged' },
+                parentFolderId: 'inbox',
+                receivedDateTime: new Date(Date.UTC(2026, 10, 1, 12, 0)).toISOString(),
+                conversationId: `conv-${id}`,
+                internetMessageId: `<${id}@example.org>`,
+                subject: `Subject ${id}`,
+                bodyPreview: 'Hi',
+                body: { contentType: 'text', content: 'Hi' },
+                from: { emailAddress: { name: 'Pat', address: 'pat@example.org' } },
+                toRecipients: [{ emailAddress: { name: 'Alex', address: account.email } }],
+                hasAttachments: id === 'm1',
+                internetMessageHeaders: []
+              }
+            }
+          })
+        })
+      }
+      throw new Error(`Unexpected path: ${path}`)
+    })
+
+    // Sync 1: $expand returns 400 -> falls back to $select=FULL + batched /attachments; m1 & m2 persist before m3's 429 throws
+    await expect(syncMicrosoftAccount(account, graph, db, inboxFolder)).rejects.toBeInstanceOf(GraphError)
+    expect(expand400Count).toBe(3)
+    expect(batchedAttCalls).toBe(1)
+    expect(db.getThreadDetail(`${account.id}|conv-m1`)!.messages[0].attachments.map((a) => a.filename)).toEqual(['fallback.pdf'])
+    expect(db.getThreadDetail(`${account.id}|conv-m2`)).not.toBeNull()
+    expect(db.getThreadDetail(`${account.id}|conv-m3`)).toBeNull()
+
+    // Sync 2: remembers $expand is unsupported (no more 400s!) and downloads only remaining m3
+    failM3With429 = false
+    expand400Count = 0
+    const res2 = await syncMicrosoftAccount(account, graph, db, inboxFolder)
+    expect(res2).toEqual({ synced: 1 })
+    expect(expand400Count).toBe(0)
+    expect(db.getThreadDetail(`${account.id}|conv-m3`)).not.toBeNull()
   })
 })

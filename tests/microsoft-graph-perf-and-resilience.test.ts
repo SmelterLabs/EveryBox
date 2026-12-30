@@ -787,6 +787,55 @@ describe('graphBatch (POST /v1.0/$batch chunking, headers, status, and 429 Retry
     expect(results.get('post-1')?.retryAt).toBeGreaterThan(Date.now())
   })
 
+  it('re-queues downstream 424 Failed Dependency items when a dependsOn predecessor is retried on 429, while still never retrying /send', async () => {
+    const graph = createGraphClient(accountId, makeSecrets(accountId), { sleep: async () => undefined })
+    const sentRounds: Array<Array<{ id: string; dependsOn?: string[] }>> = []
+
+    vi.stubGlobal('fetch', async (_input: string, init: RequestInit = {}) => {
+      const payload = JSON.parse(String(init.body)) as { requests: Array<{ id: string; url: string; dependsOn?: string[] }> }
+      sentRounds.push(payload.requests.map((r) => ({ id: r.id, ...(r.dependsOn ? { dependsOn: r.dependsOn } : {}) })))
+      const round = sentRounds.length
+      return jsonRes({
+        responses: payload.requests.map((r) => {
+          if (r.id === '0') return { id: '0', status: 201, headers: {}, body: { ok: 0 } }
+          if (r.id === '1') {
+            return round === 1
+              ? { id: '1', status: 429, headers: { 'Retry-After': '1' }, body: { error: { code: 'ApplicationThrottled' } } }
+              : { id: '1', status: 201, headers: {}, body: { ok: 1 } }
+          }
+          if (r.id === '2') {
+            return round === 1
+              ? { id: '2', status: 424, headers: {}, body: { error: { code: 'FailedDependency' } } }
+              : { id: '2', status: 201, headers: {}, body: { ok: 2 } }
+          }
+          // /send must NEVER be retried even when retry429OnNonSendPost is true
+          return { id: r.id, status: 429, headers: { 'Retry-After': '1' }, body: { error: { code: 'ApplicationThrottled' } } }
+        })
+      })
+    })
+
+    const res = await graphBatch(
+      graph,
+      [
+        { id: '0', method: 'POST', url: '/me/messages/d1/attachments', body: { name: 'a.txt' } },
+        { id: '1', method: 'POST', url: '/me/messages/d1/attachments', body: { name: 'b.txt' }, dependsOn: ['0'] },
+        { id: '2', method: 'POST', url: '/me/messages/d1/attachments', body: { name: 'c.txt' }, dependsOn: ['1'] },
+        { id: '3', method: 'POST', url: '/me/messages/d1/send' }
+      ],
+      { retry429OnNonSendPost: true, sleep: async () => undefined }
+    )
+
+    // Round 2 strips already-succeeded '0' from '1'.dependsOn, keeps '2'.dependsOn=['1'], and omits '3' (/send)
+    expect(sentRounds).toEqual([
+      [{ id: '0' }, { id: '1', dependsOn: ['0'] }, { id: '2', dependsOn: ['1'] }, { id: '3' }],
+      [{ id: '1' }, { id: '2', dependsOn: ['1'] }]
+    ])
+    expect(res.get('0')?.status).toBe(201)
+    expect(res.get('1')?.status).toBe(201)
+    expect(res.get('2')?.status).toBe(201)
+    expect(res.get('3')?.status).toBe(429)
+  })
+
   it('retries 503 and exhausted 429 sub-requests cleanly and recovers flaky socket drops end-to-end during sync', async () => {
     const graph = createGraphClient(accountId, makeSecrets(accountId), {
       sleep: async () => undefined,

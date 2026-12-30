@@ -37,8 +37,9 @@ const MAX_SMALL_ATTACHMENT_BYTES = 3 * 1024 * 1024 - 1
 const MAX_BATCH_ATTACHMENT_PAYLOAD_BYTES = 3 * 1024 * 1024
 // Microsoft takes the pieces of a large file in multiples of 320 KiB
 const UPLOAD_PIECE_BYTES = 10 * 320 * 1024
-// Cap concurrent /$batch calls at 2 so Graph's 4-request mailbox limit keeps slots free for user actions
-const GRAPH_SYNC_BATCH_CONCURRENCY = 2
+// Keep at most 1 /$batch POST in flight per mailbox so 20-item batches do not multiply past Exchange's
+// 4-concurrent-request mailbox limit and leave slots free for interactive user opens/sends.
+const GRAPH_SYNC_BATCH_CONCURRENCY = 1
 const DB_WRITE_YIELD_CHUNK = 8
 
 type Role = Folder['role']
@@ -121,9 +122,11 @@ const isLocalOnly = (remoteId: string): boolean => !remoteId || remoteId.startsW
 // ---- Folders ----
 
 const foldersReadAt = new Map<string, number>()
+let expandAttachmentsSupported = true
 
 export function resetMicrosoftSyncRuntimeCache(): void {
   foldersReadAt.clear()
+  expandAttachmentsSupported = true
 }
 
 async function refreshFolders(account: Account, graph: GraphClient, db: GlassmailDB): Promise<void> {
@@ -291,7 +294,7 @@ export async function deleteMicrosoftFolder(
           url: `${messagePath(m.id)}/move`,
           body: { destinationId: destination }
         })),
-        { concurrency: GRAPH_SYNC_BATCH_CONCURRENCY }
+        { concurrency: GRAPH_SYNC_BATCH_CONCURRENCY, retry429OnNonSendPost: true }
       )
       let anyMoved = false
       for (let idx = 0; idx < value.length; idx++) {
@@ -464,8 +467,9 @@ async function materializeMessage(
 }
 
 /**
- * Downloads a wave of messages via `/$batch` with `$expand=attachments(...)`, falling back to batched `/attachments`
- * calls whenever `attachments@odata.nextLink` is present (or when expanded attachments were omitted).
+ * Downloads a wave of messages via `/$batch` with `$expand=attachments(...)`, automatically falling back to
+ * `$select=${FULL}` + batched `/attachments` if Graph rejects the nested `$expand` cast with `400`, and
+ * returning any per-item error alongside successfully fetched messages so callers can persist partial progress.
  */
 async function downloadMessageWave(
   account: Account,
@@ -473,31 +477,64 @@ async function downloadMessageWave(
   stripPixels: boolean,
   remoteIds: string[],
   folderOf: (id?: string) => Folder | undefined
-): Promise<{ remoteId: string; message: Message | null }[]> {
-  if (remoteIds.length === 0) return []
-  const batchRes = await graphBatch(
+): Promise<{ items: { remoteId: string; message: Message | null }[]; firstError?: unknown }> {
+  if (remoteIds.length === 0) return { items: [] }
+  const query = expandAttachmentsSupported ? FULL_WITH_ATTACHMENTS : `$select=${FULL}`
+  let batchRes = await graphBatch(
     graph,
     remoteIds.map((id, idx) => ({
       id: String(idx),
       method: 'GET',
-      url: `${messagePath(id)}?${FULL_WITH_ATTACHMENTS}`
+      url: `${messagePath(id)}?${query}`
     })),
     { concurrency: GRAPH_SYNC_BATCH_CONCURRENCY }
   )
 
+  // If Graph rejected the nested `$expand=attachments($select=.../contentId)` cast with 400, remember and retry without $expand
+  if (expandAttachmentsSupported) {
+    const expandRejectedIndices: number[] = []
+    for (let idx = 0; idx < remoteIds.length; idx++) {
+      if (batchRes.get(String(idx))?.status === 400) expandRejectedIndices.push(idx)
+    }
+    if (expandRejectedIndices.length > 0) {
+      expandAttachmentsSupported = false
+      const fallbackRes = await graphBatch(
+        graph,
+        expandRejectedIndices.map((idx) => ({
+          id: String(idx),
+          method: 'GET',
+          url: `${messagePath(remoteIds[idx])}?$select=${FULL}`
+        })),
+        { concurrency: GRAPH_SYNC_BATCH_CONCURRENCY }
+      )
+      const merged = new Map(batchRes)
+      for (const [k, v] of fallbackRes) merged.set(k, v)
+      batchRes = merged
+    }
+  }
+
   const fetched: { idx: number; remoteId: string; msg: GraphMessage | null; folder: Folder | undefined }[] = []
   const attMap = new Map<number, GraphAttachment[]>()
   let attQueue: { idx: number; url: string }[] = []
+  let firstError: unknown
 
   for (let idx = 0; idx < remoteIds.length; idx++) {
     const remoteId = remoteIds[idx]
     const resp = batchRes.get(String(idx))
-    if (!resp) throw new Error(`Microsoft Graph batch response was missing message ${remoteId}.`)
+    if (!resp) {
+      if (firstError === undefined) {
+        firstError = new Error(`Microsoft Graph batch response was missing message ${remoteId}.`)
+      }
+      continue
+    }
     if (resp.status === 404 || resp.status === 410) {
       fetched.push({ idx, remoteId, msg: null, folder: undefined })
       continue
     }
-    if (resp.status < 200 || resp.status >= 300) throw graphBatchError(resp)
+    if (resp.status < 200 || resp.status >= 300) {
+      if (firstError === undefined) firstError = graphBatchError(resp)
+      continue
+    }
 
     const m = resp.body as GraphMessage
     const folder = folderOf(m.parentFolderId)
@@ -523,6 +560,7 @@ async function downloadMessageWave(
   }
 
   // Batched pagination fallback for any message whose attachments overflowed $expand (or were omitted)
+  const failedAttachmentIndices = new Set<number>()
   while (attQueue.length > 0) {
     const pageBatch = attQueue
     attQueue = []
@@ -534,9 +572,17 @@ async function downloadMessageWave(
     for (let i = 0; i < pageBatch.length; i++) {
       const { idx } = pageBatch[i]
       const resp = attRes.get(String(i))
-      if (!resp) throw new Error('Microsoft Graph batch response was missing an attachments page.')
+      if (!resp) {
+        failedAttachmentIndices.add(idx)
+        if (firstError === undefined) firstError = new Error('Microsoft Graph batch response was missing an attachments page.')
+        continue
+      }
       if (resp.status === 404 || resp.status === 410) continue
-      if (resp.status < 200 || resp.status >= 300) throw graphBatchError(resp)
+      if (resp.status < 200 || resp.status >= 300) {
+        failedAttachmentIndices.add(idx)
+        if (firstError === undefined) firstError = graphBatchError(resp)
+        continue
+      }
       const page = resp.body as { value?: GraphAttachment[]; '@odata.nextLink'?: string }
       const list = attMap.get(idx) ?? []
       for (const a of page.value || []) {
@@ -550,13 +596,15 @@ async function downloadMessageWave(
     }
   }
 
-  return Promise.all(
-    fetched.map(async ({ idx, remoteId, msg, folder }) => {
+  const ready = fetched.filter(({ idx }) => !failedAttachmentIndices.has(idx))
+  const items = await Promise.all(
+    ready.map(async ({ idx, remoteId, msg, folder }) => {
       if (!msg || !folder) return { remoteId, message: null }
       const message = await materializeMessage(account, graph, stripPixels, remoteId, msg, attMap.get(idx) || [], folder)
       return { remoteId, message }
     })
   )
+  return { items, firstError }
 }
 
 interface FolderChanges {
@@ -739,10 +787,16 @@ export async function syncMicrosoftAccount(
     // Newest first, so today's mail shows while an old mailbox is still being read
     download.sort((a, b) => (b.receivedDateTime || '').localeCompare(a.receivedDateTime || ''))
     const stripPixels = db.getSettings().privacy.stripTrackingPixels
-    const waveSize = GRAPH_BATCH_MAX_REQUESTS * GRAPH_SYNC_BATCH_CONCURRENCY
+    const waveSize = GRAPH_BATCH_MAX_REQUESTS
     for (let i = 0; i < download.length; i += waveSize) {
       const waveIds = download.slice(i, i + waveSize).map((m) => m.id)
-      const hydrated = await downloadMessageWave(account, graph, stripPixels, waveIds, (at) => folders.get(at || ''))
+      const { items: hydrated, firstError } = await downloadMessageWave(
+        account,
+        graph,
+        stripPixels,
+        waveIds,
+        (at) => folders.get(at || '')
+      )
       for (let j = 0; j < hydrated.length; j += DB_WRITE_YIELD_CHUNK) {
         const slice = hydrated.slice(j, j + DB_WRITE_YIELD_CHUNK)
         for (const { remoteId: id, message: msg } of slice) {
@@ -754,6 +808,8 @@ export async function syncMicrosoftAccount(
         // The window's own requests get their turn between DB write slices
         await new Promise<void>((resolve) => setImmediate(resolve))
       }
+      // Persist partial progress from succeeded messages in the wave before surfacing any leftover error (deltaLink not advanced)
+      if (firstError !== undefined) throw firstError
     }
   }
   if (!heldBack) for (const feed of feeds) feed.save()
@@ -825,7 +881,10 @@ export async function mutateMicrosoftMessages(
       return { id: String(idx), method: 'POST', url: `${messagePath(id)}/move`, body: { destinationId } }
     })
 
-    const batchRes = await graphBatch(graph, batchReqs, { concurrency: 4 })
+    const batchRes = await graphBatch(graph, batchReqs, {
+      concurrency: GRAPH_SYNC_BATCH_CONCURRENCY,
+      retry429OnNonSendPost: isMove
+    })
     const moveNotFoundChecks: { remoteId: string; error: GraphError }[] = []
 
     for (let idx = 0; idx < ids.length; idx++) {
@@ -864,7 +923,7 @@ export async function mutateMicrosoftMessages(
           method: 'GET',
           url: `${messagePath(item.remoteId)}?$select=id`
         })),
-        { concurrency: 4 }
+        { concurrency: GRAPH_SYNC_BATCH_CONCURRENCY }
       )
       for (let idx = 0; idx < moveNotFoundChecks.length; idx++) {
         const { remoteId, error } = moveNotFoundChecks[idx]
@@ -931,11 +990,21 @@ export async function saveMicrosoftDraft(
   const overwrite = (id: string): Promise<GraphMessage> => graph.json<GraphMessage>(messagePath(id), { method: 'PATCH', body: message })
   let draft: GraphMessage | undefined
   let hasFiles = true
+  let createdNewDraft = false
   if (draftId) {
     draft = await overwrite(draftId).catch((err) => {
       if (isGraphNotFound(err)) return undefined
       throw err
     })
+  }
+  // If the saved draft vanished on the server, hydrate any deferred attachments BEFORE creating a replacement draft
+  // so a missing attachment fails cleanly without leaving an empty orphan draft behind.
+  if (!draft) {
+    for (const item of preparedAttachments) {
+      if (item.data === undefined) {
+        item.data = await fetchMicrosoftAttachment(graph, item.att.remoteMessageId!, item.att.remoteAttachmentId!)
+      }
+    }
   }
   if (!draft && payload.replyToMessageId) {
     const { value = [] } = await graph.json<{ value?: GraphMessage[] }>(
@@ -945,146 +1014,170 @@ export async function saveMicrosoftDraft(
     if (answered) {
       const reply = await graph.json<GraphMessage>(`${messagePath(answered.id)}/createReply`, { method: 'POST', body: {} })
       draft = await overwrite(reply.id)
+      createdNewDraft = true
     }
   }
   if (!draft) {
     draft = await graph.json<GraphMessage>('/me/messages', { method: 'POST', body: message })
     hasFiles = false
+    createdNewDraft = true
   }
 
-  const attachmentsPath = `${messagePath(draft.id)}/attachments`
-  const keptExistingIds = new Set<string>()
-  const toDelete: GraphAttachment[] = []
+  try {
+    const attachmentsPath = `${messagePath(draft.id)}/attachments`
+    const keptExistingIds = new Set<string>()
+    const toDelete: GraphAttachment[] = []
 
-  if (hasFiles) {
-    const { items } = await graphPages<GraphAttachment>(graph, `${attachmentsPath}?$select=id,name,contentType,size`, 500)
-    const existingById = new Map(items.map((a) => [a.id, a]))
+    if (hasFiles) {
+      const { items } = await graphPages<GraphAttachment>(graph, `${attachmentsPath}?$select=id,name,contentType,size`, 500)
+      const existingById = new Map(items.map((a) => [a.id, a]))
+      for (const item of preparedAttachments) {
+        if (
+          item.data === undefined &&
+          item.att.remoteMessageId === draft.id &&
+          item.att.remoteAttachmentId &&
+          existingById.has(item.att.remoteAttachmentId)
+        ) {
+          const existing = existingById.get(item.att.remoteAttachmentId)!
+          if (!item.att.filename || !existing.name || existing.name === item.att.filename) {
+            keptExistingIds.add(item.att.remoteAttachmentId)
+          }
+        }
+      }
+      for (const old of items) {
+        if (!keptExistingIds.has(old.id)) toDelete.push(old)
+      }
+    }
+
+    // Hydrate any deferred attachments that were not kept on the target draft
+    const toUpload: { att: (typeof preparedAttachments)[number]['att']; data: Buffer }[] = []
     for (const item of preparedAttachments) {
       if (
         item.data === undefined &&
         item.att.remoteMessageId === draft.id &&
         item.att.remoteAttachmentId &&
-        existingById.has(item.att.remoteAttachmentId)
+        keptExistingIds.has(item.att.remoteAttachmentId)
       ) {
-        const existing = existingById.get(item.att.remoteAttachmentId)!
-        if (!item.att.filename || !existing.name || existing.name === item.att.filename) {
-          keptExistingIds.add(item.att.remoteAttachmentId)
+        continue
+      }
+      const data =
+        item.data ??
+        (await fetchMicrosoftAttachment(graph, item.att.remoteMessageId!, item.att.remoteAttachmentId!))
+      toUpload.push({ att: item.att, data })
+    }
+
+    // Batch attachment deletes via /$batch, chained with dependsOn so writes to one draft never race
+    if (toDelete.length > 0) {
+      for (let start = 0; start < toDelete.length; start += GRAPH_BATCH_MAX_REQUESTS) {
+        let remaining = toDelete.slice(start, start + GRAPH_BATCH_MAX_REQUESTS)
+        while (remaining.length > 0) {
+          const deleteReqs: GraphBatchRequest[] = remaining.map((old, idx) => ({
+            id: String(idx),
+            method: 'DELETE',
+            url: `${attachmentsPath}/${encodeURIComponent(old.id)}`,
+            ...(idx > 0 ? { dependsOn: [String(idx - 1)] } : {})
+          }))
+          const deleteRes = await graphBatch(graph, deleteReqs, { concurrency: 1 })
+          const nextRemaining: GraphAttachment[] = []
+          for (let idx = 0; idx < remaining.length; idx++) {
+            const resp = deleteRes.get(String(idx))
+            if (!resp) throw new Error('Microsoft Graph batch response was missing an attachment delete status.')
+            if (resp.status === 404 || resp.status === 410) continue
+            if (resp.status === 424) {
+              // Predecessor was 404/410 -> continue remaining deletes
+              nextRemaining.push(remaining[idx])
+              continue
+            }
+            if (resp.status < 200 || resp.status >= 300) throw graphBatchError(resp)
+          }
+          if (nextRemaining.length === remaining.length) {
+            throw new Error('Microsoft Graph failed to delete draft attachments.')
+          }
+          remaining = nextRemaining
         }
       }
     }
-    for (const old of items) {
-      if (!keptExistingIds.has(old.id)) toDelete.push(old)
-    }
-  }
 
-  // Hydrate any deferred attachments that were not kept on the target draft
-  const toUpload: { att: (typeof preparedAttachments)[number]['att']; data: Buffer }[] = []
-  for (const item of preparedAttachments) {
-    if (
-      item.data === undefined &&
-      item.att.remoteMessageId === draft.id &&
-      item.att.remoteAttachmentId &&
-      keptExistingIds.has(item.att.remoteAttachmentId)
-    ) {
-      continue
-    }
-    const data =
-      item.data ??
-      (await fetchMicrosoftAttachment(graph, item.att.remoteMessageId!, item.att.remoteAttachmentId!))
-    toUpload.push({ att: item.att, data })
-  }
+    // Batch small (<3 MB) uploads via /$batch, chained with dependsOn to preserve order and avoid ErrorIrresolvableConflict
+    const batchUploadGroups: GraphBatchRequest[][] = []
+    let currentGroup: GraphBatchRequest[] = []
+    let currentGroupBytes = 0
+    const directSmallUploads: { body: Record<string, unknown> }[] = []
+    const largeUploads: { att: (typeof toUpload)[number]['att']; data: Buffer }[] = []
 
-  // Batch attachment deletes via /$batch
-  if (toDelete.length > 0) {
-    const deleteRes = await graphBatch(
-      graph,
-      toDelete.map((old, idx) => ({
+    for (const { att, data } of toUpload) {
+      const name = att.filename
+      const contentType = att.mimeType || 'application/octet-stream'
+      if (data.length > MAX_SMALL_ATTACHMENT_BYTES) {
+        largeUploads.push({ att, data })
+        continue
+      }
+      const contentBytes = data.toString('base64')
+      const body = { '@odata.type': '#microsoft.graph.fileAttachment', name, contentType, contentBytes }
+      const approxBytes = contentBytes.length + name.length + contentType.length + 256
+      if (approxBytes > MAX_BATCH_ATTACHMENT_PAYLOAD_BYTES) {
+        directSmallUploads.push({ body })
+        continue
+      }
+      if (
+        currentGroup.length >= GRAPH_BATCH_MAX_REQUESTS ||
+        (currentGroup.length > 0 && currentGroupBytes + approxBytes > MAX_BATCH_ATTACHMENT_PAYLOAD_BYTES)
+      ) {
+        batchUploadGroups.push(currentGroup)
+        currentGroup = []
+        currentGroupBytes = 0
+      }
+      const idx = currentGroup.length
+      currentGroup.push({
         id: String(idx),
-        method: 'DELETE',
-        url: `${attachmentsPath}/${encodeURIComponent(old.id)}`
-      })),
-      { concurrency: GRAPH_SYNC_BATCH_CONCURRENCY }
-    )
-    for (let idx = 0; idx < toDelete.length; idx++) {
-      const resp = deleteRes.get(String(idx))
-      if (!resp) throw new Error('Microsoft Graph batch response was missing an attachment delete status.')
-      if (resp.status === 404 || resp.status === 410) continue
-      if (resp.status < 200 || resp.status >= 300) throw graphBatchError(resp)
-    }
-  }
-
-  // Batch small (<3 MB) uploads via /$batch, respecting both the 20-request and 3 MB payload envelope limits
-  const batchUploadGroups: GraphBatchRequest[][] = []
-  let currentGroup: GraphBatchRequest[] = []
-  let currentGroupBytes = 0
-  const directSmallUploads: { body: Record<string, unknown> }[] = []
-  const largeUploads: { att: (typeof toUpload)[number]['att']; data: Buffer }[] = []
-
-  for (const { att, data } of toUpload) {
-    const name = att.filename
-    const contentType = att.mimeType || 'application/octet-stream'
-    if (data.length > MAX_SMALL_ATTACHMENT_BYTES) {
-      largeUploads.push({ att, data })
-      continue
-    }
-    const contentBytes = data.toString('base64')
-    const body = { '@odata.type': '#microsoft.graph.fileAttachment', name, contentType, contentBytes }
-    const approxBytes = contentBytes.length + name.length + contentType.length + 256
-    if (approxBytes > MAX_BATCH_ATTACHMENT_PAYLOAD_BYTES) {
-      directSmallUploads.push({ body })
-      continue
-    }
-    if (
-      currentGroup.length >= GRAPH_BATCH_MAX_REQUESTS ||
-      (currentGroup.length > 0 && currentGroupBytes + approxBytes > MAX_BATCH_ATTACHMENT_PAYLOAD_BYTES)
-    ) {
-      batchUploadGroups.push(currentGroup)
-      currentGroup = []
-      currentGroupBytes = 0
-    }
-    currentGroup.push({
-      id: String(currentGroup.length),
-      method: 'POST',
-      url: attachmentsPath,
-      body
-    })
-    currentGroupBytes += approxBytes
-  }
-  if (currentGroup.length > 0) batchUploadGroups.push(currentGroup)
-
-  for (const group of batchUploadGroups) {
-    const uploadRes = await graphBatch(graph, group)
-    for (const req of group) {
-      const resp = uploadRes.get(req.id)
-      if (!resp) throw new Error('Microsoft Graph batch response was missing an attachment upload status.')
-      if (resp.status < 200 || resp.status >= 300) throw graphBatchError(resp)
-    }
-  }
-
-  for (const { body } of directSmallUploads) {
-    await graph.json(attachmentsPath, { method: 'POST', body })
-  }
-
-  for (const { att, data } of largeUploads) {
-    const name = att.filename
-    const contentType = att.mimeType || 'application/octet-stream'
-    const { uploadUrl } = await graph.json<{ uploadUrl: string }>(`${attachmentsPath}/createUploadSession`, {
-      method: 'POST',
-      body: { AttachmentItem: { attachmentType: 'file', name, contentType, size: data.length } }
-    })
-    for (let at = 0; at < data.length; at += UPLOAD_PIECE_BYTES) {
-      const piece = data.subarray(at, at + UPLOAD_PIECE_BYTES)
-      // The address itself is the permission, and is on another host: the sign-in is not sent along
-      const res = await fetch(uploadUrl, {
-        method: 'PUT',
-        headers: { 'Content-Range': `bytes ${at}-${at + piece.length - 1}/${data.length}` },
-        body: new Uint8Array(piece),
-        signal: AbortSignal.timeout(5 * 60_000)
+        method: 'POST',
+        url: attachmentsPath,
+        body,
+        ...(idx > 0 ? { dependsOn: [String(idx - 1)] } : {})
       })
-      if (!res.ok) throw new Error(`Microsoft did not take the attachment "${name}" (${res.status}).`)
+      currentGroupBytes += approxBytes
     }
+    if (currentGroup.length > 0) batchUploadGroups.push(currentGroup)
+
+    for (const group of batchUploadGroups) {
+      const uploadRes = await graphBatch(graph, group, { concurrency: 1, retry429OnNonSendPost: true })
+      for (const req of group) {
+        const resp = uploadRes.get(req.id)
+        if (!resp) throw new Error('Microsoft Graph batch response was missing an attachment upload status.')
+        if (resp.status < 200 || resp.status >= 300) throw graphBatchError(resp)
+      }
+    }
+
+    for (const { body } of directSmallUploads) {
+      await graph.json(attachmentsPath, { method: 'POST', body })
+    }
+
+    for (const { att, data } of largeUploads) {
+      const name = att.filename
+      const contentType = att.mimeType || 'application/octet-stream'
+      const { uploadUrl } = await graph.json<{ uploadUrl: string }>(`${attachmentsPath}/createUploadSession`, {
+        method: 'POST',
+        body: { AttachmentItem: { attachmentType: 'file', name, contentType, size: data.length } }
+      })
+      for (let at = 0; at < data.length; at += UPLOAD_PIECE_BYTES) {
+        const piece = data.subarray(at, at + UPLOAD_PIECE_BYTES)
+        // The address itself is the permission, and is on another host: the sign-in is not sent along
+        const res = await fetch(uploadUrl, {
+          method: 'PUT',
+          headers: { 'Content-Range': `bytes ${at}-${at + piece.length - 1}/${data.length}` },
+          body: new Uint8Array(piece),
+          signal: AbortSignal.timeout(5 * 60_000)
+        })
+        if (!res.ok) throw new Error(`Microsoft did not take the attachment "${name}" (${res.status}).`)
+      }
+    }
+    return { id: draft.id, conversationId: draft.conversationId || draft.id }
+  } catch (err) {
+    if (createdNewDraft) {
+      await deleteMicrosoftDraft(graph, draft.id).catch(() => undefined)
+    }
+    throw err
   }
-  return { id: draft.id, conversationId: draft.conversationId || draft.id }
 }
 
 /** Removes a draft without leaving it in Deleted Items. */

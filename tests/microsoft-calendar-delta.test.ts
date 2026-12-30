@@ -96,6 +96,15 @@ describe('Microsoft Calendar delta sync', () => {
     vi.stubGlobal('fetch', async (input: string, init: RequestInit = {}) => {
       const headers = (init.headers || {}) as Record<string, string>
       calls.push({ url: input, prefer: headers.Prefer || '' })
+      const parsed = new URL(input)
+      if (parsed.pathname.endsWith('/calendarView/delta')) {
+        // Mirror Graph's documented restriction: $select/$filter/$orderby/$top are rejected on calendarView/delta
+        for (const forbidden of ['$select', '$filter', '$orderby', '$top']) {
+          if (parsed.searchParams.has(forbidden)) {
+            return jsonRes({ error: { code: 'ErrorInvalidUrlQuery', message: `${forbidden} is not supported on delta.` } }, 400)
+          }
+        }
+      }
       if (input.includes('/me/calendar?$select=name')) return jsonRes({ name: 'Work Calendar' })
       if (input === nextLink1) {
         return jsonRes({
@@ -378,5 +387,100 @@ describe('Microsoft Calendar delta sync', () => {
     expect(db.getRawKv(`microsoft_cal_delta:${account.id}`)).not.toBeNull()
     db.deleteAccount(account.id)
     expect(db.getRawKv(`microsoft_cal_delta:${account.id}`)).toBeNull()
+  })
+
+  it('merges seriesMaster details into reduced occurrences (in any order) and propagates seriesMaster renames on incremental delta', async () => {
+    const now = Date.UTC(2026, 11, 20, 10, 0, 0)
+    const window = anchoredMicrosoftCalendarWindow(now)
+    const graph = createGraphClient(account.id, secrets, { sleep: async () => undefined })
+
+    const delta1 = 'https://graph.microsoft.com/v1.0/me/calendarView/delta?$deltatoken=rec-1'
+    const delta2 = 'https://graph.microsoft.com/v1.0/me/calendarView/delta?$deltatoken=rec-2'
+
+    vi.stubGlobal('fetch', async (input: string) => {
+      const parsed = new URL(input)
+      if (parsed.pathname.endsWith('/calendarView/delta') && parsed.searchParams.has('$select')) {
+        return jsonRes({ error: { code: 'ErrorInvalidUrlQuery', message: '$select not supported' } }, 400)
+      }
+      if (input.includes('/me/calendar?$select=name')) return jsonRes({ name: 'Primary' })
+      if (input.includes('/me/calendarView/delta?startDateTime=')) {
+        return jsonRes({
+          value: [
+            // Reduced occurrence arriving BEFORE its seriesMaster (only id, type, seriesMasterId, start, end!)
+            {
+              id: 'occ-1',
+              type: 'occurrence',
+              seriesMasterId: 'master-1',
+              start: { dateTime: '2026-12-21T15:00:00.0000000' },
+              end: { dateTime: '2026-12-21T16:00:00.0000000' }
+            },
+            // The seriesMaster carrying subject, location, attendees, onlineMeeting, iCalUId
+            {
+              id: 'master-1',
+              iCalUId: 'uid-weekly-sync',
+              type: 'seriesMaster',
+              subject: 'Weekly Engineering Sync',
+              location: { displayName: 'Room 4B' },
+              organizer: { emailAddress: { name: 'Pat', address: 'pat@example.org' } },
+              attendees: [
+                { emailAddress: { name: 'Robin', address: account.email }, type: 'required', status: { response: 'accepted' } }
+              ],
+              onlineMeeting: { joinUrl: 'https://teams.microsoft.com/l/meetup-join/weekly' }
+            },
+            // Second reduced occurrence arriving AFTER its seriesMaster
+            {
+              id: 'occ-2',
+              type: 'occurrence',
+              seriesMasterId: 'master-1',
+              start: { dateTime: '2026-12-28T15:00:00.0000000' },
+              end: { dateTime: '2026-12-28T16:00:00.0000000' }
+            }
+          ],
+          '@odata.deltaLink': delta1
+        })
+      }
+      if (input === delta1) {
+        // User renamed the recurring series and changed room -> Graph emits only the updated seriesMaster
+        return jsonRes({
+          value: [
+            {
+              id: 'master-1',
+              iCalUId: 'uid-weekly-sync',
+              type: 'seriesMaster',
+              subject: 'Weekly Platform Sync',
+              location: { displayName: 'Room 9C' },
+              organizer: { emailAddress: { name: 'Pat', address: 'pat@example.org' } },
+              attendees: [
+                { emailAddress: { name: 'Robin', address: account.email }, type: 'required', status: { response: 'accepted' } }
+              ],
+              onlineMeeting: { joinUrl: 'https://teams.microsoft.com/l/meetup-join/weekly' }
+            }
+          ],
+          '@odata.deltaLink': delta2
+        })
+      }
+      throw new Error(`Unexpected URL: ${input}`)
+    })
+
+    const initial = await syncMicrosoftCalendar(account, graph, db, { nowMs: now })
+    expect(initial).toEqual({ synced: 2, changed: true })
+    const initialEvents = db.listCalendarEvents(window.startAt, window.endAt, [account.id])
+    expect(initialEvents).toHaveLength(2)
+    for (const ev of initialEvents) {
+      expect(ev.title).toBe('Weekly Engineering Sync')
+      expect(ev.location).toBe('Room 4B')
+      expect(ev.meetingUrl).toBe('https://teams.microsoft.com/l/meetup-join/weekly')
+      expect(ev.remoteId).toBe('uid-weekly-sync')
+      expect(ev.attendees).toHaveLength(1)
+    }
+
+    // Incremental rename propagates from seriesMaster to all tracked non-exception occurrences
+    const renamed = await syncMicrosoftCalendar(account, graph, db, { nowMs: now + 5 * 60_000 })
+    expect(renamed).toEqual({ synced: 2, changed: true })
+    const updatedEvents = db.listCalendarEvents(window.startAt, window.endAt, [account.id])
+    expect(updatedEvents.map((e) => [e.title, e.location])).toEqual([
+      ['Weekly Platform Sync', 'Room 9C'],
+      ['Weekly Platform Sync', 'Room 9C']
+    ])
   })
 })

@@ -39,13 +39,37 @@ interface GraphEvent {
   responseStatus?: { response?: string }
 }
 
+interface SeriesMasterSnapshot {
+  iCalUId?: string
+  subject?: string
+  body?: { content?: string }
+  isAllDay?: boolean
+  location?: { displayName?: string }
+  attendees?: GraphEvent['attendees']
+  organizer?: GraphPerson
+  isOrganizer?: boolean
+  isCancelled?: boolean
+  showAs?: string
+  onlineMeeting?: { joinUrl?: string } | null
+  onlineMeetingUrl?: string | null
+  webLink?: string
+  responseStatus?: { response?: string }
+}
+
+interface TrackedOccurrence {
+  type?: string
+  iCalUId?: string
+  start?: { dateTime: string }
+  end?: { dateTime: string }
+}
+
 interface MicrosoftCalendarDeltaState {
   deltaLink: string
   startAt: number
   endAt: number
   calendarName: string
-  seriesOccurrences?: Record<string, string[]>
-  seriesRemoteIds?: Record<string, string>
+  seriesMasters?: Record<string, SeriesMasterSnapshot>
+  seriesOccurrences?: Record<string, Record<string, TrackedOccurrence>>
 }
 
 export interface SyncMicrosoftCalendarOptions {
@@ -163,6 +187,47 @@ async function followCalendarDelta(
   }
 }
 
+function extractMasterSnapshot(ev: GraphEvent): SeriesMasterSnapshot {
+  return {
+    iCalUId: ev.iCalUId,
+    subject: ev.subject,
+    body: ev.body,
+    isAllDay: ev.isAllDay,
+    location: ev.location,
+    attendees: ev.attendees,
+    organizer: ev.organizer,
+    isOrganizer: ev.isOrganizer,
+    isCancelled: ev.isCancelled,
+    showAs: ev.showAs,
+    onlineMeeting: ev.onlineMeeting,
+    onlineMeetingUrl: ev.onlineMeetingUrl,
+    webLink: ev.webLink,
+    responseStatus: ev.responseStatus
+  }
+}
+
+/** Merges fields from a recurring `seriesMaster` into a reduced `occurrence` or `exception` returned by `calendarView/delta`. */
+function mergeWithSeriesMaster(ev: GraphEvent, master: SeriesMasterSnapshot | undefined): GraphEvent {
+  if (!master || ev.type === 'seriesMaster' || !ev.seriesMasterId) return ev
+  return {
+    ...ev,
+    iCalUId: ev.iCalUId || master.iCalUId,
+    subject: ev.subject ?? master.subject,
+    body: ev.body ?? master.body,
+    isAllDay: ev.isAllDay ?? master.isAllDay,
+    location: ev.location ?? master.location,
+    attendees: ev.attendees ?? master.attendees,
+    organizer: ev.organizer ?? master.organizer,
+    isOrganizer: ev.isOrganizer ?? master.isOrganizer,
+    isCancelled: ev.isCancelled ?? master.isCancelled,
+    showAs: ev.showAs ?? master.showAs,
+    onlineMeeting: ev.onlineMeeting ?? master.onlineMeeting,
+    onlineMeetingUrl: ev.onlineMeetingUrl ?? master.onlineMeetingUrl,
+    webLink: ev.webLink ?? master.webLink,
+    responseStatus: ev.responseStatus ?? master.responseStatus
+  }
+}
+
 function parseDeltaState(raw: string | null): MicrosoftCalendarDeltaState | null {
   if (!raw) return null
   try {
@@ -179,30 +244,15 @@ function parseDeltaState(raw: string | null): MicrosoftCalendarDeltaState | null
         startAt: parsed.startAt,
         endAt: parsed.endAt,
         calendarName: parsed.calendarName,
-        seriesOccurrences: parsed.seriesOccurrences && typeof parsed.seriesOccurrences === 'object' ? parsed.seriesOccurrences : {},
-        seriesRemoteIds: parsed.seriesRemoteIds && typeof parsed.seriesRemoteIds === 'object' ? parsed.seriesRemoteIds : {}
+        seriesMasters: parsed.seriesMasters && typeof parsed.seriesMasters === 'object' ? parsed.seriesMasters : {},
+        seriesOccurrences:
+          parsed.seriesOccurrences && typeof parsed.seriesOccurrences === 'object' ? parsed.seriesOccurrences : {}
       }
     }
   } catch {
     // Ignore malformed saved state
   }
   return null
-}
-
-function trackSeriesLink(
-  seriesOccurrences: Record<string, string[]>,
-  seriesRemoteIds: Record<string, string>,
-  ev: GraphEvent
-): void {
-  if (ev.type === 'seriesMaster') {
-    seriesRemoteIds[ev.id] = meetingUid(ev.iCalUId || ev.id)
-    return
-  }
-  if (ev.seriesMasterId) {
-    const existing = seriesOccurrences[ev.seriesMasterId]
-    if (!existing) seriesOccurrences[ev.seriesMasterId] = [ev.id]
-    else if (!existing.includes(ev.id)) existing.push(ev.id)
-  }
 }
 
 /**
@@ -235,44 +285,95 @@ export async function syncMicrosoftCalendar(
         return { synced: 0, changed: false }
       }
 
-      const seriesOccurrences: Record<string, string[]> = { ...(saved.seriesOccurrences || {}) }
-      const seriesRemoteIds: Record<string, string> = { ...(saved.seriesRemoteIds || {}) }
+      const seriesMasters: Record<string, SeriesMasterSnapshot> = { ...(saved.seriesMasters || {}) }
+      const seriesOccurrences: Record<string, Record<string, TrackedOccurrence>> = {}
+      for (const [mId, occMap] of Object.entries(saved.seriesOccurrences || {})) {
+        if (occMap && typeof occMap === 'object' && !Array.isArray(occMap)) {
+          seriesOccurrences[mId] = { ...occMap }
+        }
+      }
+
+      // First pass: capture any updated seriesMaster items before merging occurrences in the same batch
+      const updatedMasterIds = new Set<string>()
+      for (const ev of items) {
+        if (!ev['@removed'] && ev.type === 'seriesMaster') {
+          seriesMasters[ev.id] = extractMasterSnapshot(ev)
+          updatedMasterIds.add(ev.id)
+        }
+      }
+
+      const emittedIds = new Set<string>()
       let appliedCount = 0
 
       db.runTransaction(() => {
         for (const ev of items) {
           if (ev['@removed']) {
+            emittedIds.add(ev.id)
+            updatedMasterIds.delete(ev.id)
             db.deleteCalendarEventsByIdPrefix(account.id, `${account.id}|msgraph|${ev.id}`)
-            const childIds = seriesOccurrences[ev.id]
-            if (childIds) {
-              for (const childId of childIds) {
+            const childMap = seriesOccurrences[ev.id]
+            if (childMap) {
+              for (const childId of Object.keys(childMap)) {
                 db.deleteCalendarEventsByIdPrefix(account.id, `${account.id}|msgraph|${childId}`)
               }
               delete seriesOccurrences[ev.id]
             }
-            const masterRemoteId = seriesRemoteIds[ev.id]
-            if (masterRemoteId) {
-              db.deleteCalendarEventsByRemoteId(account.id, 'microsoft', masterRemoteId)
-              delete seriesRemoteIds[ev.id]
+            const masterSnap = seriesMasters[ev.id]
+            if (masterSnap) {
+              if (masterSnap.iCalUId) {
+                db.deleteCalendarEventsByRemoteId(account.id, 'microsoft', meetingUid(masterSnap.iCalUId))
+              }
+              delete seriesMasters[ev.id]
             }
-            // Also prune single deleted occurrence from its master's tracking array
-            for (const [masterId, occIds] of Object.entries(seriesOccurrences)) {
-              const pos = occIds.indexOf(ev.id)
-              if (pos !== -1) {
-                occIds.splice(pos, 1)
-                if (occIds.length === 0) delete seriesOccurrences[masterId]
+            // Also prune single deleted occurrence from its master's tracking map
+            for (const [masterId, occMap] of Object.entries(seriesOccurrences)) {
+              if (ev.id in occMap) {
+                delete occMap[ev.id]
+                if (Object.keys(occMap).length === 0) delete seriesOccurrences[masterId]
               }
             }
             continue
           }
 
-          trackSeriesLink(seriesOccurrences, seriesRemoteIds, ev)
           if (ev.type === 'seriesMaster') continue
 
+          emittedIds.add(ev.id)
+          if (ev.seriesMasterId) {
+            const bucket = (seriesOccurrences[ev.seriesMasterId] ??= {})
+            bucket[ev.id] = {
+              type: ev.type,
+              iCalUId: ev.iCalUId,
+              start: ev.start,
+              end: ev.end
+            }
+          }
+          const merged = mergeWithSeriesMaster(ev, ev.seriesMasterId ? seriesMasters[ev.seriesMasterId] : undefined)
           // Clear any prior row for this Graph ID (e.g. a rescheduled occurrence whose startAt changed)
           db.deleteCalendarEventsByIdPrefix(account.id, `${account.id}|msgraph|${ev.id}`)
-          db.upsertCalendarEvent(toStoredEvent(account, saved.calendarName, ev))
+          db.upsertCalendarEvent(toStoredEvent(account, saved.calendarName, merged))
           appliedCount += 1
+        }
+
+        // Propagate updated seriesMaster details (e.g. renamed title, new location/join link) to tracked non-exception occurrences
+        for (const masterId of updatedMasterIds) {
+          const master = seriesMasters[masterId]
+          const occMap = seriesOccurrences[masterId]
+          if (!master || !occMap) continue
+          for (const [occId, occ] of Object.entries(occMap)) {
+            if (emittedIds.has(occId) || occ.type !== 'occurrence') continue
+            const synthetic: GraphEvent = {
+              id: occId,
+              type: 'occurrence',
+              seriesMasterId: masterId,
+              iCalUId: occ.iCalUId,
+              start: occ.start,
+              end: occ.end
+            }
+            const merged = mergeWithSeriesMaster(synthetic, master)
+            db.deleteCalendarEventsByIdPrefix(account.id, `${account.id}|msgraph|${occId}`)
+            db.upsertCalendarEvent(toStoredEvent(account, saved.calendarName, merged))
+            appliedCount += 1
+          }
         }
       })
 
@@ -284,8 +385,8 @@ export async function syncMicrosoftCalendar(
             startAt,
             endAt,
             calendarName: saved.calendarName,
-            seriesOccurrences,
-            seriesRemoteIds
+            seriesMasters,
+            seriesOccurrences
           } satisfies MicrosoftCalendarDeltaState)
         )
       }
@@ -297,8 +398,8 @@ export async function syncMicrosoftCalendar(
     }
   }
 
-  // Full delta sync for this window: fetch calendar name and initial delta pages in parallel
-  const initialUrl = `/me/calendarView/delta?startDateTime=${new Date(startAt).toISOString()}&endDateTime=${new Date(endAt).toISOString()}&$select=${FIELDS}`
+  // Full delta sync for this window: `/me/calendarView/delta` does NOT support `$select`, so only send startDateTime/endDateTime
+  const initialUrl = `/me/calendarView/delta?startDateTime=${new Date(startAt).toISOString()}&endDateTime=${new Date(endAt).toISOString()}`
   const [{ name }, { items, deltaLink, complete }] = await Promise.all([
     graph.json<{ name?: string }>('/me/calendar?$select=name'),
     followCalendarDelta(graph, initialUrl, MAX_EVENTS)
@@ -306,14 +407,28 @@ export async function syncMicrosoftCalendar(
   if (!complete) throw new Error('This calendar has more events than EveryBox can read at once.')
 
   const calendarName = name || account.name
-  const seriesOccurrences: Record<string, string[]> = {}
-  const seriesRemoteIds: Record<string, string> = {}
+  const seriesMasters: Record<string, SeriesMasterSnapshot> = {}
+  const seriesOccurrences: Record<string, Record<string, TrackedOccurrence>> = {}
+  // First pass: capture all seriesMaster snapshots before materializing occurrences
+  for (const ev of items) {
+    if (!ev['@removed'] && ev.type === 'seriesMaster') {
+      seriesMasters[ev.id] = extractMasterSnapshot(ev)
+    }
+  }
   const events: StoredEvent[] = []
   for (const ev of items) {
-    if (ev['@removed']) continue
-    trackSeriesLink(seriesOccurrences, seriesRemoteIds, ev)
-    if (ev.type === 'seriesMaster') continue
-    events.push(toStoredEvent(account, calendarName, ev))
+    if (ev['@removed'] || ev.type === 'seriesMaster') continue
+    if (ev.seriesMasterId) {
+      const bucket = (seriesOccurrences[ev.seriesMasterId] ??= {})
+      bucket[ev.id] = {
+        type: ev.type,
+        iCalUId: ev.iCalUId,
+        start: ev.start,
+        end: ev.end
+      }
+    }
+    const merged = mergeWithSeriesMaster(ev, ev.seriesMasterId ? seriesMasters[ev.seriesMasterId] : undefined)
+    events.push(toStoredEvent(account, calendarName, merged))
   }
 
   db.replaceCalendarEventsInRange(account.id, 'primary', startAt, endAt, () => db.upsertCalendarEventsBatch(events))
@@ -325,8 +440,8 @@ export async function syncMicrosoftCalendar(
         startAt,
         endAt,
         calendarName,
-        seriesOccurrences,
-        seriesRemoteIds
+        seriesMasters,
+        seriesOccurrences
       } satisfies MicrosoftCalendarDeltaState)
     )
   } else {
