@@ -1,6 +1,6 @@
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
-import { join, resolve } from 'path'
+import { join, resolve, win32 } from 'path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { AISettings } from '../src/shared/types'
 
@@ -162,7 +162,7 @@ describe('lookupCliOnPath security and PATHEXT precedence', () => {
       platform: 'win32'
     })
     expect(resolved).toEqual({
-      executable: join(trustedDir, 'claude.exe'),
+      executable: win32.join(trustedDir, 'claude.exe'),
       isCmdShim: false
     })
 
@@ -194,7 +194,7 @@ describe('lookupCliOnPath security and PATHEXT precedence', () => {
       platform: 'win32'
     })
     expect(codex).toEqual({
-      executable: join(binDir, 'codex.exe'),
+      executable: win32.join(binDir, 'codex.exe'),
       isCmdShim: false
     })
 
@@ -205,7 +205,7 @@ describe('lookupCliOnPath security and PATHEXT precedence', () => {
       platform: 'win32'
     })
     expect(agy).toEqual({
-      executable: join(shimDir, 'agy.cmd'),
+      executable: win32.join(shimDir, 'agy.cmd'),
       isCmdShim: true
     })
   })

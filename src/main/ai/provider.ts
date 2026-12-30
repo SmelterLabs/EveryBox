@@ -3,7 +3,7 @@ import { createHash, randomUUID } from 'crypto'
 import { constants as fsConstants, existsSync, mkdirSync, rmSync, writeFileSync } from 'fs'
 import { access, readdir, readFile } from 'fs/promises'
 import { homedir, tmpdir } from 'os'
-import { dirname, isAbsolute, join, resolve as resolvePath, win32 } from 'path'
+import { dirname, isAbsolute, join, win32 } from 'path'
 import { promisify } from 'util'
 import type { AISettings, DiscoveredModel, LocalAIStatus } from '../../shared/types'
 import {
@@ -108,7 +108,7 @@ function getEnvPathext(): string {
 
 function normalizePathDirKey(dir: string, isWin: boolean): string {
   const cleaned = dir.trim().replace(/^"(.*)"$/, '$1').replace(/[\\/]+$/, '')
-  return isWin ? cleaned.toLowerCase() : cleaned
+  return isWin ? cleaned.replace(/\//g, '\\').toLowerCase() : cleaned
 }
 
 function getTrustedPathDirs(envPath: string, untrustedDirs: string[], isWin: boolean): string[] {
@@ -117,7 +117,6 @@ function getTrustedPathDirs(envPath: string, untrustedDirs: string[], isWin: boo
   for (const rawDir of untrustedDirs) {
     if (!rawDir) continue
     untrustedKeys.add(normalizePathDirKey(rawDir, isWin))
-    untrustedKeys.add(normalizePathDirKey(resolvePath(rawDir), isWin))
   }
 
   const seen = new Set<string>()
@@ -125,13 +124,13 @@ function getTrustedPathDirs(envPath: string, untrustedDirs: string[], isWin: boo
   for (const rawEntry of envPath.split(delimiter)) {
     const unquoted = rawEntry.trim().replace(/^"(.*)"$/, '$1').trim()
     if (!unquoted) continue
-    // Resolve relative entries (such as ".") so cwd is always caught by untrustedKeys.
-    const candidateDir =
-      isWin ? (/^[a-zA-Z]:[\\/]/.test(unquoted) || /^\\\\/.test(unquoted) ? unquoted : resolvePath(unquoted)) : isAbsolute(unquoted) ? unquoted : resolvePath(unquoted)
-    const key = normalizePathDirKey(candidateDir, isWin)
+    // Only scan absolute PATH directories; relative entries (such as ".") depend on cwd and are never trusted.
+    const isAbs = isWin ? /^[a-zA-Z]:[\\/]|^[\\/]/.test(unquoted) : isAbsolute(unquoted)
+    if (!isAbs) continue
+    const key = normalizePathDirKey(unquoted, isWin)
     if (!key || untrustedKeys.has(key) || seen.has(key)) continue
     seen.add(key)
-    trusted.push(candidateDir)
+    trusted.push(unquoted)
   }
   return trusted
 }
@@ -159,6 +158,7 @@ async function getScannedPathDirs(
         for (const entry of entries) {
           if (entry.isDirectory()) continue
           const name = entry.name
+          if (!name || name === '.' || name === '..' || /[\\/]/.test(name)) continue
           const key = isWin ? name.toLowerCase() : name
           if (!files.has(key)) files.set(key, name)
         }
@@ -191,7 +191,7 @@ export async function lookupCliOnPath(
   opts?: { envPath?: string; envPathext?: string; untrustedDirs?: string[]; platform?: NodeJS.Platform }
 ): Promise<{ executable: string; isCmdShim: boolean } | undefined> {
   const trimmed = cmd.trim()
-  if (!trimmed || /[\\/]/.test(trimmed)) return undefined
+  if (!trimmed || trimmed === '.' || trimmed === '..' || /[\\/]/.test(trimmed)) return undefined
   const isWin = (opts?.platform ?? process.platform) === 'win32'
   const untrustedDirs = opts?.untrustedDirs ?? untrustedCliDirs()
   const scannedDirs = await getScannedPathDirs(opts?.envPath ?? getEnvPath(), untrustedDirs, isWin)
@@ -221,8 +221,9 @@ export async function lookupCliOnPath(
 
   for (const { dir, files } of scannedDirs) {
     const actual = files.get(trimmed)
-    if (!actual) continue
-    const fullPath = join(dir, actual)
+    if (!actual || actual === '.' || actual === '..' || /[\\/]/.test(actual)) continue
+    const cleanDir = dir.replace(/\/+$/, '')
+    const fullPath = cleanDir ? `${cleanDir}/${actual}` : `/${actual}`
     try {
       await access(fullPath, fsConstants.X_OK)
       return { executable: fullPath, isCmdShim: false }
