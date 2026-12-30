@@ -570,7 +570,7 @@ describe('searchThreads(to:) FTS5 recipients pre-filter', () => {
     expect(db.searchThreads({ textQuery: '', to: 'josé' }).map((t) => t.id)).toEqual(likeOracle('josé'))
     expect(db.searchThreads({ textQuery: '', to: 'em' }).map((t) => t.id)).toEqual(likeOracle('em'))
 
-    // Read-only DB handle (MCP path) also works with TEMP fts5vocab and preserves exact parity
+    // Read-only DB handle (MCP path) also works with recipient_tokens + TEMP fts5vocab point seeks and preserves exact parity
     const ro = new GlassmailDB(dir, { readOnly: true })
     try {
       expect(ro.searchThreads({ textQuery: '', to: 'whit' }).map((t) => t.id)).toEqual(['acc-1|t-noncontact'])
@@ -579,6 +579,70 @@ describe('searchThreads(to:) FTS5 recipients pre-filter', () => {
     } finally {
       ro.close()
     }
+  })
+
+  it('uses recipient_tokens without full messages_fts_vocab scans after writes, backfills pre-migration DBs, and handles deletes', () => {
+    db.upsertMessageAndThread(
+      makeMessage({
+        id: 'acc-1|m-rt1',
+        accountId: 'acc-1',
+        threadId: 'acc-1|t-rt1',
+        remoteId: 'm-rt1',
+        to: [{ name: 'Nadia Alvarez', email: 'nalvarez@studio.example' }],
+        date: 1000
+      }),
+      't-rt1'
+    )
+
+    // Warm the cache, then perform another sync write (new recipient) and search
+    expect(db.searchThreads({ textQuery: '', to: 'alvar' }).map((t) => t.id)).toEqual(['acc-1|t-rt1'])
+    db.upsertMessageAndThread(
+      makeMessage({
+        id: 'acc-1|m-rt2',
+        accountId: 'acc-1',
+        threadId: 'acc-1|t-rt2',
+        remoteId: 'm-rt2',
+        to: [{ name: 'Priya Subramanian', email: 'psubramanian@labs.example' }],
+        date: 2000
+      }),
+      't-rt2'
+    )
+
+    const postWriteRun = captureQueries(() => db.searchThreads({ textQuery: '', to: 'subram' }))
+    expect(postWriteRun.result.map((t) => t.id)).toEqual(['acc-1|t-rt2'])
+    // Must NEVER run an unindexed full messages_fts_vocab scan (any vocab query must point-seek with term = ?)
+    const fullVocabScans = postWriteRun.queries.filter(
+      (q) => q.sql.includes('messages_fts_vocab') && !q.sql.includes('term = ?')
+    )
+    expect(fullVocabScans).toEqual([])
+    const mainQ = postWriteRun.queries.find((q) => q.sql.includes('FROM threads t'))!
+    expect(mainQ.plan).toContain('messages_fts VIRTUAL TABLE')
+
+    // Deleting the thread leaves recipient_tokens monotonic, yet point-seek doc===0 prevents false hits
+    db.deleteThreadsPermanently(['acc-1|t-rt2'])
+    expect(db.searchThreads({ textQuery: '', to: 'subram' })).toEqual([])
+
+    // Simulate a pre-migration DB (no recipient_tokens table or migration flag)
+    raw.exec('DROP TABLE recipient_tokens')
+    raw.exec("DELETE FROM kv_settings WHERE key = 'migration:recipient_tokens_v1'")
+
+    // Pre-migration DB opened read-only falls back cleanly to LIKE-only with 100% parity
+    const preMigRo = new GlassmailDB(dir, { readOnly: true })
+    try {
+      expect(preMigRo.searchThreads({ textQuery: '', to: 'alvar' }).map((t) => t.id)).toEqual(['acc-1|t-rt1'])
+    } finally {
+      preMigRo.close()
+    }
+
+    // Re-opening RW backfills recipient_tokens once from messages_fts_vocab
+    db.close()
+    db = new GlassmailDB(dir)
+    raw = db.db
+    const backfilled = raw.prepare("SELECT token FROM recipient_tokens WHERE token = 'alvarez'").get() as
+      | { token: string }
+      | undefined
+    expect(backfilled?.token).toBe('alvarez')
+    expect(db.searchThreads({ textQuery: '', to: 'alvar' }).map((t) => t.id)).toEqual(['acc-1|t-rt1'])
   })
 })
 

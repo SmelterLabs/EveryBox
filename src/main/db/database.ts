@@ -109,19 +109,37 @@ const MAX_RECIPIENT_FTS_TOKENS = 64
 const MAX_RECIPIENT_FTS_DOCS = 15_000
 const RECIPIENT_JSON_ENVELOPE = '[{"name":"","email":""}]'
 
+/** Extracts lowercase ASCII alphanumeric tokens matching FTS5 unicode61's diacritic-stripped tokenization. */
+function extractRecipientTokens(text: string): string[] {
+  if (!text) return []
+  const ascii = text.normalize('NFKD').replace(/[\u0300-\u036f]/g, '').toLowerCase()
+  return ascii.match(/[a-z0-9]+/g) || []
+}
+
 /**
  * Builds an exact (non-prefix) FTS5 MATCH superset expression targeting the `recipients` column by
- * expanding each pattern against the current `recipients` token vocabulary (`fts5vocab`).
+ * expanding each pattern against the maintained `recipient_tokens` table and checking doc counts via
+ * O(log N) B-tree point seeks on `fts5vocab` (never scanning `body_text` terms).
  * Returns null whenever FTS5 pre-filtering cannot guarantee 100% parity with `LOWER(to_json/cc_json) LIKE`
  * or when the expansion is too broad, so callers fall back cleanly to the LIKE-only path.
  */
 function buildRecipientFtsQuery(
   patterns: string[],
-  vocab: { term: string; doc: number }[] | null
+  tokens: string[] | null,
+  getDocCount: (token: string) => number
 ): string | null {
-  if (patterns.length === 0 || !vocab || vocab.length === 0) return null
+  if (patterns.length === 0 || !tokens || tokens.length === 0) return null
 
   const expandedTokens = new Map<string, number>()
+  const docCountMemo = new Map<string, number>()
+  const lookupDoc = (tok: string): number => {
+    let n = docCountMemo.get(tok)
+    if (n === undefined) {
+      n = getDocCount(tok)
+      docCountMemo.set(tok, n)
+    }
+    return n
+  }
   let zeroHitProbeToken: string | null = null
 
   for (const raw of patterns) {
@@ -142,46 +160,63 @@ function buildRecipientFtsQuery(
     let bestSegMatches: { term: string; doc: number }[] | null = null
     let bestSegDocs = Infinity
     let missedSeg: string | null = null
+    let allSegsTooBroad = true
 
     for (let i = 0; i < segs.length; i++) {
       const seg = segs[i]
       const leftBounded = i > 0 || startsWithSep
       const rightBounded = i < segs.length - 1 || endsWithSep
 
-      const hits: { term: string; doc: number }[] = []
-      let docs = 0
-      for (const entry of vocab) {
-        const t = entry.term
+      const candidates: string[] = []
+      let tooBroad = false
+      for (const t of tokens) {
         let ok: boolean
         if (leftBounded && rightBounded) ok = t === seg
         else if (leftBounded) ok = t.startsWith(seg)
         else if (rightBounded) ok = t.endsWith(seg)
         else ok = t.includes(seg)
         if (ok) {
-          hits.push(entry)
-          docs += entry.doc
+          candidates.push(t)
+          if (candidates.length > MAX_RECIPIENT_FTS_TOKENS) {
+            tooBroad = true
+            break
+          }
         }
       }
 
-      if (hits.length === 0) {
+      if (tooBroad) continue
+      allSegsTooBroad = false
+
+      const activeHits: { term: string; doc: number }[] = []
+      let docs = 0
+      for (const tok of candidates) {
+        const doc = lookupDoc(tok)
+        if (doc > 0) {
+          activeHits.push({ term: tok, doc })
+          docs += doc
+        }
+      }
+
+      if (activeHits.length === 0) {
         missedSeg = seg
         bestSegMatches = []
         bestSegDocs = 0
         break
       }
 
-      if (docs < bestSegDocs || (docs === bestSegDocs && bestSegMatches && hits.length < bestSegMatches.length)) {
+      if (docs < bestSegDocs || (docs === bestSegDocs && bestSegMatches && activeHits.length < bestSegMatches.length)) {
         bestSegDocs = docs
-        bestSegMatches = hits
+        bestSegMatches = activeHits
       }
     }
+
+    if (allSegsTooBroad) return null
 
     if (!bestSegMatches || bestSegMatches.length === 0) {
       if (!zeroHitProbeToken && missedSeg) zeroHitProbeToken = missedSeg
       continue
     }
 
-    if (bestSegMatches.length > MAX_RECIPIENT_FTS_TOKENS) return null
     for (const h of bestSegMatches) {
       expandedTokens.set(h.term, h.doc)
     }
@@ -349,9 +384,11 @@ export class GlassmailDB {
   private lastGuardSweepAt = 0
   private static readonly GUARD_SWEEP_INTERVAL_MS = 30_000
   private static readonly GUARD_SWEEP_MAX_SIZE = 2_000
-  // Cached recipients-column FTS5 vocabulary (invalidated automatically via total_changes + data_version)
+  // Maintained recipients-only token cache (backed by `recipient_tokens`, reloaded only on cross-connection data_version change)
+  private hasRecipientTokensTable: boolean | null = null
   private hasRecipientVocabTable = false
-  private recipientVocabCache: { totalChanges: number; dataVersion: number; terms: { term: string; doc: number }[] } | null = null
+  private knownRecipientTokens = new Set<string>()
+  private recipientTokensCache: { dataVersion: number; tokens: string[] } | null = null
   // Bounded prepared statement cache for hot static SQL queries (cleared on close())
   private stmtCache = new Map<string, StatementSync>()
   private readonly nativePrepare: DatabaseSync['prepare']
@@ -386,48 +423,84 @@ export class GlassmailDB {
     this.recentMutations.clear()
     this.recentDeletedRemoteIds.clear()
     this.earliestGuardExpiry = Infinity
-    this.recipientVocabCache = null
+    this.knownRecipientTokens.clear()
+    this.recipientTokensCache = null
+    this.hasRecipientTokensTable = null
     this.hasRecipientVocabTable = false
     this.db.close()
   }
 
-  /**
-   * Returns the current distinct token vocabulary for `messages_fts.recipients` (cached until the DB changes
-   * locally or across connections). Uses a TEMP `fts5vocab` table so read-only handles work without schema writes.
-   */
-  private getRecipientFtsVocab(): { term: string; doc: number }[] | null {
+  private ensureRecipientVocabTable(): void {
+    if (this.hasRecipientVocabTable) return
+    this.db.exec('CREATE VIRTUAL TABLE IF NOT EXISTS temp.messages_fts_vocab USING fts5vocab(main, messages_fts, col)')
+    this.hasRecipientVocabTable = true
+  }
+
+  private isRecipientTokensReady(): boolean {
+    if (this.hasRecipientTokensTable !== null) return this.hasRecipientTokensTable
     try {
-      const ver = this.stmt(
-        'SELECT total_changes() AS tc, (SELECT data_version FROM pragma_data_version) AS dv'
-      ).get() as { tc: number; dv: number }
-      const totalChanges = Number(ver?.tc ?? 0)
+      const flag = this.db
+        .prepare("SELECT value FROM kv_settings WHERE key = 'migration:recipient_tokens_v1'")
+        .get() as { value?: string } | undefined
+      const table = this.db
+        .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'recipient_tokens'")
+        .get()
+      this.hasRecipientTokensTable = Boolean(table && flag?.value === '1')
+    } catch {
+      this.hasRecipientTokensTable = false
+    }
+    return this.hasRecipientTokensTable
+  }
+
+  private recordRecipientTokens(recipients: string): void {
+    if (!recipients || !this.hasRecipientTokensTable) return
+    const tokens = extractRecipientTokens(recipients)
+    if (tokens.length === 0) return
+    let insertStmt: StatementSync | null = null
+    for (const tok of tokens) {
+      if (this.knownRecipientTokens.has(tok)) continue
+      if (!insertStmt) insertStmt = this.stmt('INSERT OR IGNORE INTO recipient_tokens (token) VALUES (?)')
+      insertStmt.run(tok)
+      this.knownRecipientTokens.add(tok)
+      if (this.recipientTokensCache) {
+        this.recipientTokensCache.tokens.push(tok)
+      }
+    }
+  }
+
+  /**
+   * Returns the recipients-only token list from `recipient_tokens` (cached in memory and reloaded only
+   * when another connection commits via `pragma_data_version` — never scanning `messages_fts_vocab`).
+   */
+  private getRecipientTokens(): string[] | null {
+    if (!this.isRecipientTokensReady()) return null
+    try {
+      const ver = this.stmt('SELECT data_version AS dv FROM pragma_data_version').get() as { dv?: number } | undefined
       const dataVersion = Number(ver?.dv ?? 0)
-      if (
-        this.recipientVocabCache &&
-        this.recipientVocabCache.totalChanges === totalChanges &&
-        this.recipientVocabCache.dataVersion === dataVersion
-      ) {
-        return this.recipientVocabCache.terms
+      if (this.recipientTokensCache && this.recipientTokensCache.dataVersion === dataVersion) {
+        return this.recipientTokensCache.tokens
       }
-      if (!this.hasRecipientVocabTable) {
-        this.db.exec('CREATE VIRTUAL TABLE IF NOT EXISTS temp.messages_fts_vocab USING fts5vocab(main, messages_fts, col)')
-        this.hasRecipientVocabTable = true
-      }
-      const rows = this.stmt("SELECT term, doc FROM temp.messages_fts_vocab WHERE col = 'recipients'").all() as {
-        term: string
-        doc: number
-      }[]
-      const terms = rows.map((r) => ({ term: String(r.term), doc: Number(r.doc || 0) }))
-      if (terms.length === 0) {
-        // If messages_fts itself is empty, fall back to LIKE-only rather than assuming 0 matches
+      const rows = this.stmt('SELECT token FROM recipient_tokens').all() as { token: string }[]
+      const tokens = rows.map((r) => String(r.token))
+      if (tokens.length === 0) {
         const hasAnyFts = Boolean(this.stmt('SELECT 1 FROM messages_fts LIMIT 1').get())
         if (!hasAnyFts) return null
       }
-      this.recipientVocabCache = { totalChanges, dataVersion, terms }
-      return terms
+      for (const tok of tokens) this.knownRecipientTokens.add(tok)
+      this.recipientTokensCache = { dataVersion, tokens }
+      return tokens
     } catch {
       return null
     }
+  }
+
+  /** O(log N) B-tree point seek on `temp.messages_fts_vocab` for a single exact recipient token. */
+  private getRecipientTokenDocCount(token: string): number {
+    this.ensureRecipientVocabTable()
+    const row = this.stmt("SELECT doc FROM temp.messages_fts_vocab WHERE term = ? AND col = 'recipients'").get(token) as
+      | { doc?: number }
+      | undefined
+    return Number(row?.doc ?? 0)
   }
 
   /** Evicts expired entries from in-memory mutation/delete guards so large deletes don't linger in memory. */
@@ -609,6 +682,7 @@ export class GlassmailDB {
       messageId,
       info.lastInsertRowid
     )
+    if (recipients) this.recordRecipientTokens(recipients)
   }
 
   private updateMessageFtsThreadId(messageId: string, threadId: string): void {
@@ -886,6 +960,10 @@ export class GlassmailDB {
         message_id TEXT PRIMARY KEY,
         fts_rowid INTEGER NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS recipient_tokens (
+        token TEXT PRIMARY KEY
+      ) WITHOUT ROWID;
 
       CREATE TABLE IF NOT EXISTS attachments (
         id TEXT PRIMARY KEY,
@@ -1459,6 +1537,25 @@ export class GlassmailDB {
           .run()
       })
     }
+
+    // One-time backfill of recipient_tokens so to: searches expand partial terms without scanning all of messages_fts_vocab
+    const recipTokensFlag = this.db
+      .prepare("SELECT value FROM kv_settings WHERE key = 'migration:recipient_tokens_v1'")
+      .get() as { value: string } | undefined
+    if (!recipTokensFlag) {
+      this.runInTransaction(() => {
+        if (this.db.prepare('SELECT 1 FROM messages_fts LIMIT 1').get()) {
+          this.ensureRecipientVocabTable()
+          this.db.exec(
+            "INSERT OR IGNORE INTO recipient_tokens (token) SELECT term FROM temp.messages_fts_vocab WHERE col = 'recipients'"
+          )
+        }
+        this.db
+          .prepare("INSERT OR REPLACE INTO kv_settings (key, value) VALUES ('migration:recipient_tokens_v1', '1')")
+          .run()
+      })
+    }
+    this.hasRecipientTokensTable = true
 
     // One-time text cleanups (encoded HTML entities in snippets & UTF-8 mojibake in subjects).
     // All newly ingested mail is already cleaned in upsertMessageAndThread, so we don't rescan the
@@ -4312,7 +4409,14 @@ export class GlassmailDB {
     if (parsed.to) {
       const pats = this.personPatterns(parsed.to, visiblePeopleFor(parsed.to))
       const cols = ['m.to_json', 'm.cc_json']
-      const ftsRecipQuery = buildRecipientFtsQuery(pats, this.getRecipientFtsVocab())
+      let ftsRecipQuery: string | null = null
+      try {
+        ftsRecipQuery = buildRecipientFtsQuery(pats, this.getRecipientTokens(), (tok) =>
+          this.getRecipientTokenDocCount(tok)
+        )
+      } catch {
+        ftsRecipQuery = null
+      }
       if (ftsRecipQuery) {
         if (effectiveAccountIds && effectiveAccountIds.length === 1) {
           where.push('t.id IN (SELECT thread_id FROM messages_fts WHERE messages_fts MATCH ? AND account_id = ?)')
