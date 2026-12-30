@@ -320,8 +320,11 @@ describe('attachments(message_id) index & batched thread attachment lookups', ()
       )
       .run('acc-1|t-large', 'acc-1', 't-large', 'Large thread', '', baseTime, totalChunkMessages)
     const insertMsg = raw.prepare(
-      `INSERT INTO messages (id, account_id, thread_id, remote_id, from_json, to_json, cc_json, bcc_json, subject, snippet, body_text, body_html, date, has_attachments)
-       VALUES (?, 'acc-1', 'acc-1|t-large', ?, '{"name":"Sender","email":"sender@example.org"}', '[]', '[]', '[]', 'Large', '', ?, '', ?, ?)`
+      `INSERT INTO messages (id, account_id, thread_id, remote_id, from_json, to_json, cc_json, bcc_json, subject, snippet, date, has_attachments)
+       VALUES (?, 'acc-1', 'acc-1|t-large', ?, '{"name":"Sender","email":"sender@example.org"}', '[]', '[]', '[]', 'Large', '', ?, ?)`
+    )
+    const insertBody = raw.prepare(
+      `INSERT INTO message_bodies (message_id, calendar_invite_json, body_text, body_html) VALUES (?, NULL, ?, '')`
     )
     const insertAtt = raw.prepare(
       `INSERT INTO attachments (id, message_id, filename, mime_type, size, is_inline)
@@ -332,7 +335,8 @@ describe('attachments(message_id) index & batched thread attachment lookups', ()
       for (let i = 0; i < totalChunkMessages; i++) {
         const msgId = `acc-1|large-${i}`
         const hasAtt = i === 0 || i === 499 || i === 500 || i === 519 ? 1 : 0
-        insertMsg.run(msgId, `large-${i}`, `body-${i}`, baseTime + i, hasAtt)
+        insertMsg.run(msgId, `large-${i}`, baseTime + i, hasAtt)
+        insertBody.run(msgId, `body-${i}`)
         if (hasAtt) {
           insertAtt.run(`att-large-${i}`, msgId, `chunk-${i}.bin`)
         }
@@ -363,8 +367,11 @@ describe('attachments(message_id) index & batched thread attachment lookups', ()
        VALUES (?, 'acc-1', ?, 'Bench', '', '[]', '{}', ?, 1, 1)`
     )
     const insertMsg = raw.prepare(
-      `INSERT INTO messages (id, account_id, thread_id, remote_id, from_json, to_json, cc_json, bcc_json, subject, snippet, body_text, body_html, date, has_attachments)
-       VALUES (?, 'acc-1', ?, ?, '{"name":"Sender","email":"sender@example.org"}', '[]', '[]', '[]', 'Bench', '', 'body', '', ?, 1)`
+      `INSERT INTO messages (id, account_id, thread_id, remote_id, from_json, to_json, cc_json, bcc_json, subject, snippet, date, has_attachments)
+       VALUES (?, 'acc-1', ?, ?, '{"name":"Sender","email":"sender@example.org"}', '[]', '[]', '[]', 'Bench', '', ?, 1)`
+    )
+    const insertBody = raw.prepare(
+      `INSERT INTO message_bodies (message_id, calendar_invite_json, body_text, body_html) VALUES (?, NULL, 'body', '')`
     )
     const insertAtt = raw.prepare(
       `INSERT INTO attachments (id, message_id, filename, mime_type, size, is_inline)
@@ -378,6 +385,7 @@ describe('attachments(message_id) index & batched thread attachment lookups', ()
         const msgId = `acc-1|bench-m-${t}`
         insertThread.run(threadId, `bench-t-${t}`, baseTime + t)
         insertMsg.run(msgId, threadId, `bench-m-${t}`, baseTime + t)
+        insertBody.run(msgId)
         for (let a = 0; a < attachmentsPerThread; a++) {
           insertAtt.run(`bench-att-${t}-${a}`, msgId, `file-${t}-${a}.pdf`)
         }
@@ -406,6 +414,7 @@ describe('attachments(message_id) index & batched thread attachment lookups', ()
 
     expect(count('SELECT COUNT(*) AS n FROM threads')).toBe(50)
     expect(count('SELECT COUNT(*) AS n FROM messages')).toBe(50)
+    expect(count('SELECT COUNT(*) AS n FROM message_bodies')).toBe(50)
     expect(count('SELECT COUNT(*) AS n FROM attachments')).toBe(50 * attachmentsPerThread)
     // Surviving thread still has all of its attachments intact
     expect(db.getThreadDetail('acc-1|bench-t-249')?.messages[0].attachments).toHaveLength(attachmentsPerThread)

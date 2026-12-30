@@ -128,7 +128,7 @@ export function makeImapMessageId(
   return role === 'inbox' ? `${accountId}|imap-${uid}` : `${accountId}|imap-${folderKey}-${uid}`
 }
 
-function deleteMessagesByIdsWithFts(db: GlassmailDB, messageIds: string[], affectedThreadIds: Set<string>): void {
+export function deleteMessagesByIdsWithFts(db: GlassmailDB, messageIds: string[], affectedThreadIds: Set<string>): void {
   if (messageIds.length === 0) return
   const CHUNK = 400
   for (let i = 0; i < messageIds.length; i += CHUNK) {
@@ -146,11 +146,15 @@ function deleteMessagesByIdsWithFts(db: GlassmailDB, messageIds: string[], affec
   }
 
   for (const threadId of affectedThreadIds) {
-    const cntRow = db.db
-      .prepare('SELECT COUNT(*) AS cnt FROM messages WHERE thread_id = ?')
-      .get(threadId) as { cnt: number } | undefined
-    if (!cntRow || Number(cntRow.cnt) === 0) {
-      db.db.prepare('DELETE FROM threads WHERE id = ?').run(threadId)
+    if (typeof db.recomputeThreadFromMessages === 'function') {
+      db.recomputeThreadFromMessages(threadId)
+    } else {
+      const cntRow = db.db
+        .prepare('SELECT COUNT(*) AS cnt FROM messages WHERE thread_id = ?')
+        .get(threadId) as { cnt: number } | undefined
+      if (!cntRow || Number(cntRow.cnt) === 0) {
+        db.db.prepare('DELETE FROM threads WHERE id = ?').run(threadId)
+      }
     }
   }
 }

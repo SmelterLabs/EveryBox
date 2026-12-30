@@ -151,9 +151,10 @@ describe('startup cleanup query plans', () => {
     expect(draftUpdatePlan.join(' | ')).not.toContain('idx_messages_sent_folder')
     assertNoFullTableScan(draftUpdatePlan, 'messages')
 
-    // 2) Drafts/trash/junk waiting_since clear uses idx_threads_waiting_active
+    // 2) Drafts/trash/junk waiting_since clear uses partial index idx_threads_waiting_active (never idx_threads_folder_received)
     const folderWaitingUpdatePlan = explain(stmts[1])
-    expect(folderWaitingUpdatePlan.join(' | ')).toContain('SEARCH threads USING INDEX idx_threads_waiting_active (folder_role=?)')
+    expect(folderWaitingUpdatePlan.join(' | ')).toContain('USING INDEX idx_threads_waiting_active')
+    expect(folderWaitingUpdatePlan.join(' | ')).not.toContain('idx_threads_folder_received')
     assertNoFullTableScan(folderWaitingUpdatePlan, 'threads')
 
     // 3) Waiting threads lookup uses idx_threads_waiting_active

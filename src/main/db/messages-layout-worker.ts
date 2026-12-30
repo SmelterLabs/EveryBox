@@ -1,8 +1,8 @@
 import { parentPort, workerData } from 'node:worker_threads'
 import { updateMessagesFile } from './messages-layout'
 
-// Runs the one-time update of the messages table and its indexes off the main thread, so the
-// window that reports its progress keeps answering.
+// Runs the one-time split/relayout of `messages` -> `message_bodies` and sync index builds
+// off the main thread so the startup progress window keeps answering.
 try {
   let lastPercent = -1
   updateMessagesFile((workerData as { dbPath: string }).dbPath, (fraction) => {

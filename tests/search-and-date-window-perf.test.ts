@@ -81,8 +81,12 @@ function bulkSeed(
   const insMsg = raw.prepare(`
     INSERT INTO messages (
       id, account_id, thread_id, remote_id, from_json, subject, snippet, date,
-      is_read, is_draft, is_sent, folder_role, folder_name, labels_json, body_text
-    ) VALUES (?, ?, ?, ?, '{"name":"Sender","email":"sender@example.org"}', ?, '', ?, ?, ?, ?, ?, ?, ?, ?)
+      is_read, is_draft, is_sent, folder_role, folder_name, labels_json
+    ) VALUES (?, ?, ?, ?, '{"name":"Sender","email":"sender@example.org"}', ?, '', ?, ?, ?, ?, ?, ?, ?)
+  `)
+  const insBody = raw.prepare(`
+    INSERT INTO message_bodies (message_id, calendar_invite_json, body_text, body_html)
+    VALUES (?, NULL, ?, '')
   `)
   const insFts = raw.prepare(`
     INSERT INTO messages_fts (message_id, thread_id, account_id, subject, sender, recipients, body_text)
@@ -111,7 +115,8 @@ function bulkSeed(
       } else {
         updateThreadDate.run(r.date, r.threadId)
       }
-      insMsg.run(r.id, r.accountId, r.threadId, r.id, subject, r.date, isRead, isDraft, isSent, role, folderName, labelsJson, body)
+      insMsg.run(r.id, r.accountId, r.threadId, r.id, subject, r.date, isRead, isDraft, isSent, role, folderName, labelsJson)
+      insBody.run(r.id, body)
       const info = insFts.run(r.id, r.threadId, r.accountId, subject, body)
       insRowid.run(r.id, info.lastInsertRowid)
     }

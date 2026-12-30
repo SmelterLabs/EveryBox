@@ -1,14 +1,21 @@
 import { DatabaseSync } from 'node:sqlite'
 
 /**
- * The layout of the `messages` table.
+ * Current layout version of the `messages` / `message_bodies` tables.
+ * - v1: inline large columns placed last in `messages`.
+ * - v2: `calendar_invite_json`, `body_text`, and `body_html` split into companion `message_bodies`
+ *   so `messages` holds compact metadata only (eliminating inline-body write amplification under
+ *   `PRAGMA secure_delete = ON` and leaf-page scatter).
+ */
+export const MESSAGES_LAYOUT_VERSION = 2
+
+/**
+ * Metadata-only columns of the `messages` table.
  *
- * SQLite stores a row's columns in declaration order, and a value that does not fit in the row's
- * page continues in a chain of overflow pages. To read a column, SQLite has to walk every page
- * that comes before it. A message body is tens of kilobytes to megabytes, so any column declared
- * after the bodies costs a read of the whole body: listing a folder by date then reads every body
- * in that folder. The large columns are therefore declared last, and a new column is added to
- * `SMALL_COLUMNS`, never appended with ALTER TABLE.
+ * Message bodies and calendar invites live in the companion `message_bodies` table (1:1 via
+ * `message_id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE`) so updates to flags,
+ * folders, labels, or sender verdicts only rewrite small metadata rows instead of overflowing
+ * body chains. Add any new message metadata column here.
  */
 const SMALL_COLUMNS: [name: string, definition: string][] = [
   ['id', 'TEXT PRIMARY KEY'],
@@ -40,14 +47,19 @@ const SMALL_COLUMNS: [name: string, definition: string][] = [
   ['sender_verified', 'INTEGER DEFAULT 0']
 ]
 
-/** Columns that can hold a whole email or invite. They are always the last columns of the table. */
-const LARGE_COLUMNS: [name: string, definition: string][] = [
+/** Large payload columns split out of `messages` into the companion `message_bodies` table. */
+const BODY_COLUMNS: [name: string, definition: string][] = [
   ['calendar_invite_json', 'TEXT'],
   ['body_text', "TEXT DEFAULT ''"],
   ['body_html', "TEXT DEFAULT ''"]
 ]
 
-const LARGE_NAMES = new Set(LARGE_COLUMNS.map(([name]) => name))
+const MESSAGE_BODIES_COLUMNS: [name: string, definition: string][] = [
+  ['message_id', 'TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE'],
+  ...BODY_COLUMNS
+]
+
+const BODY_NAMES = new Set(BODY_COLUMNS.map(([name]) => name))
 const COPY_BATCH_ROWS = 200
 
 function quoteIdent(name: string): string {
@@ -59,8 +71,11 @@ function createTableSql(table: string, columns: [string, string][], ifNotExists:
   return `CREATE TABLE ${ifNotExists ? 'IF NOT EXISTS ' : ''}${quoteIdent(table)} (\n${body}\n)`
 }
 
-/** The statement that creates `messages` in a new database. */
-export const CREATE_MESSAGES_TABLE_SQL = createTableSql('messages', [...SMALL_COLUMNS, ...LARGE_COLUMNS], true)
+/** The statement that creates the compact metadata-only `messages` table in a new database. */
+export const CREATE_MESSAGES_TABLE_SQL = createTableSql('messages', SMALL_COLUMNS, true)
+
+/** The statement that creates the companion `message_bodies` table in a new database. */
+export const CREATE_MESSAGE_BODIES_TABLE_SQL = createTableSql('message_bodies', MESSAGE_BODIES_COLUMNS, true)
 
 /** Received mail that no stored verdict covers. Shared, because SQLite uses a partial index only for its own words. */
 export const UNJUDGED_SENDER_SQL = 'is_sent = 0 AND is_draft = 0 AND (sender_verified IS NULL OR sender_verified NOT IN (2, 3))'
@@ -118,27 +133,71 @@ interface ColumnInfo {
   dflt_value: string | null
 }
 
+interface ForeignKeyInfo {
+  table: string
+  from: string
+  to: string
+  on_delete: string
+}
+
+function tableExists(db: DatabaseSync, table: string): boolean {
+  return Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(table))
+}
+
+function tableColumns(db: DatabaseSync, table: string): ColumnInfo[] {
+  return db.prepare(`PRAGMA table_info(${quoteIdent(table)})`).all() as unknown as ColumnInfo[]
+}
+
 function messagesColumns(db: DatabaseSync): ColumnInfo[] {
-  return db.prepare('PRAGMA table_info(messages)').all() as unknown as ColumnInfo[]
+  return tableColumns(db, 'messages')
+}
+
+function messageBodiesSchemaIsCurrent(db: DatabaseSync): boolean {
+  const cols = new Set(tableColumns(db, 'message_bodies').map((c) => c.name))
+  if (cols.size === 0) return false
+  if (!cols.has('message_id') || !BODY_COLUMNS.every(([name]) => cols.has(name))) return false
+  const fks = db.prepare('PRAGMA foreign_key_list(message_bodies)').all() as unknown as ForeignKeyInfo[]
+  return fks.some(
+    (fk) =>
+      fk.table === 'messages' &&
+      fk.from === 'message_id' &&
+      fk.to === 'id' &&
+      String(fk.on_delete).toUpperCase() === 'CASCADE'
+  )
+}
+
+/** True when the companion `message_bodies` table exists in `db`. */
+export function hasMessageBodiesTable(db: DatabaseSync): boolean {
+  return tableExists(db, 'message_bodies')
 }
 
 /**
- * True when no small column is stored after a large one (or the table does not exist yet), and
- * every column the app expects is present.
+ * True when `message_bodies` exists AND `messages` no longer holds inline body columns.
+ * Used by read-only connections (such as the MCP server) to fall back gracefully on unmigrated DBs.
+ */
+export function hasSplitMessageBodies(db: DatabaseSync): boolean {
+  if (!tableExists(db, 'message_bodies')) return false
+  return !messagesColumns(db).some((c) => BODY_NAMES.has(c.name))
+}
+
+/**
+ * True when `messages` does not exist yet, or when `messages` contains all expected metadata columns
+ * with no inline body columns and `message_bodies` exists with its expected schema and `ON DELETE CASCADE` FK.
  */
 export function messagesLayoutIsCurrent(db: DatabaseSync): boolean {
   const columns = messagesColumns(db).map((c) => c.name)
   if (columns.length === 0) return true
-  const firstLarge = columns.findIndex((name) => LARGE_NAMES.has(name))
-  if (firstLarge !== -1 && columns.slice(firstLarge).some((name) => !LARGE_NAMES.has(name))) return false
   const present = new Set(columns)
-  return [...SMALL_COLUMNS, ...LARGE_COLUMNS].every(([name]) => present.has(name))
+  if (BODY_COLUMNS.some(([name]) => present.has(name))) return false
+  if (!SMALL_COLUMNS.every(([name]) => present.has(name))) return false
+  return messageBodiesSchemaIsCurrent(db)
 }
 
 /**
- * Rewrites `messages` with the large columns last, in one transaction: an interruption or a
- * failure leaves the table exactly as it was. Rows keep their rowid, indexes are recreated from
- * their stored definitions, and a column this version does not know is carried over.
+ * Migrates `messages` to the split metadata + `message_bodies` layout in one atomic transaction:
+ * an interruption or failure rolls back cleanly and leaves the database exactly as it was.
+ * Rows keep their `rowid`, indexes are recreated from their stored definitions, any unknown
+ * columns are carried over on `messages`, and foreign keys are verified before commit.
  *
  * Returns false when the layout was already current.
  */
@@ -146,16 +205,22 @@ export function relayoutMessagesTable(db: DatabaseSync, onProgress?: (fraction: 
   if (messagesLayoutIsCurrent(db)) return false
 
   const existing = messagesColumns(db)
-  const known = new Set([...SMALL_COLUMNS, ...LARGE_COLUMNS].map(([name]) => name))
+  if (existing.length === 0) return false
+  const existingNames = new Set(existing.map((c) => c.name))
+  const hasInlineBodies = BODY_COLUMNS.some(([name]) => existingNames.has(name))
+  const hasBodiesTable = tableExists(db, 'message_bodies')
+  const bodiesSchemaCurrent = hasBodiesTable && messageBodiesSchemaIsCurrent(db)
+  const needsMessagesRewrite = hasInlineBodies || !SMALL_COLUMNS.every(([name]) => existingNames.has(name))
+
+  const known = new Set([...SMALL_COLUMNS, ...BODY_COLUMNS].map(([name]) => name))
   const unknown: [string, string][] = existing
     .filter((c) => !known.has(c.name))
     .map((c) => [
       c.name,
       `${c.type}${c.notnull ? ' NOT NULL' : ''}${c.dflt_value !== null ? ` DEFAULT ${c.dflt_value}` : ''}`
     ])
-  const target = [...SMALL_COLUMNS, ...unknown, ...LARGE_COLUMNS]
-  const existingNames = new Set(existing.map((c) => c.name))
-  const copied = target
+  const targetSmall = [...SMALL_COLUMNS, ...unknown]
+  const copiedSmall = targetSmall
     .map(([name]) => name)
     .filter((name) => existingNames.has(name))
     .map(quoteIdent)
@@ -167,39 +232,160 @@ export function relayoutMessagesTable(db: DatabaseSync, onProgress?: (fraction: 
       .all() as { sql: string }[]
   ).map((r) => r.sql)
 
-  // Dropping the old table must not cascade into attachments, which reference messages(id).
+  // Dropping the old table must not cascade into attachments or message_bodies, which reference messages(id).
   // The pragma has no effect inside a transaction, so it is switched before BEGIN.
   const foreignKeysWereOn = (db.prepare('PRAGMA foreign_keys').get() as { foreign_keys: number }).foreign_keys === 1
   db.exec('PRAGMA foreign_keys = OFF')
   try {
     db.exec('BEGIN IMMEDIATE')
     try {
-      db.exec('DROP TABLE IF EXISTS messages_relayout')
-      db.exec(createTableSql('messages_relayout', target, false))
+      if (hasInlineBodies) {
+        db.exec('DROP TABLE IF EXISTS messages_relayout')
+        db.exec('DROP TABLE IF EXISTS message_bodies_relayout')
+        db.exec(createTableSql('messages_relayout', targetSmall, false))
+        db.exec(createTableSql('message_bodies_relayout', MESSAGE_BODIES_COLUMNS, false))
 
-      const total = Number((db.prepare('SELECT COUNT(*) AS c FROM messages').get() as { c: number }).c)
-      const copyBatch = db.prepare(
-        `INSERT INTO messages_relayout (rowid, ${copied})
-         SELECT rowid, ${copied} FROM messages WHERE rowid > ? ORDER BY rowid LIMIT ${COPY_BATCH_ROWS}`
-      )
-      const lastCopied = db.prepare('SELECT MAX(rowid) AS r FROM messages_relayout')
-      let after = -Number.MAX_SAFE_INTEGER
-      let done = 0
-      for (;;) {
-        const changes = Number(copyBatch.run(after).changes)
-        if (changes === 0) break
-        done += changes
-        after = Number((lastCopied.get() as { r: number | bigint }).r)
-        // The copy is most of the work; the last tenth is the drop and the indexes
-        onProgress?.(total > 0 ? Math.min(0.9, (done / total) * 0.9) : 0.9)
+        const total = Number((db.prepare('SELECT COUNT(*) AS c FROM messages').get() as { c: number }).c)
+        // If `message_bodies` already exists alongside inline columns (e.g. after a downgrade to an older build
+        // that re-added empty inline columns and then upgrading back), preserve any non-empty stored bodies from
+        // `message_bodies` while preferring newly written non-empty inline values.
+        const existingBodyCols = hasBodiesTable
+          ? new Set(tableColumns(db, 'message_bodies').map((c) => c.name))
+          : new Set<string>()
+        const canMergeExistingBodies = hasBodiesTable && existingBodyCols.has('message_id')
+
+        const calExpr = canMergeExistingBodies
+          ? existingNames.has('calendar_invite_json') && existingBodyCols.has('calendar_invite_json')
+            ? `COALESCE(NULLIF(m.${quoteIdent('calendar_invite_json')}, ''), mb.${quoteIdent('calendar_invite_json')})`
+            : existingBodyCols.has('calendar_invite_json')
+              ? `mb.${quoteIdent('calendar_invite_json')}`
+              : existingNames.has('calendar_invite_json')
+                ? `m.${quoteIdent('calendar_invite_json')}`
+                : 'NULL'
+          : existingNames.has('calendar_invite_json')
+            ? `m.${quoteIdent('calendar_invite_json')}`
+            : 'NULL'
+        const textExpr = canMergeExistingBodies
+          ? existingNames.has('body_text') && existingBodyCols.has('body_text')
+            ? `COALESCE(NULLIF(m.${quoteIdent('body_text')}, ''), mb.${quoteIdent('body_text')}, '')`
+            : existingBodyCols.has('body_text')
+              ? `COALESCE(mb.${quoteIdent('body_text')}, '')`
+              : existingNames.has('body_text')
+                ? `COALESCE(m.${quoteIdent('body_text')}, '')`
+                : "''"
+          : existingNames.has('body_text')
+            ? `m.${quoteIdent('body_text')}`
+            : "''"
+        const htmlExpr = canMergeExistingBodies
+          ? existingNames.has('body_html') && existingBodyCols.has('body_html')
+            ? `COALESCE(NULLIF(m.${quoteIdent('body_html')}, ''), mb.${quoteIdent('body_html')}, '')`
+            : existingBodyCols.has('body_html')
+              ? `COALESCE(mb.${quoteIdent('body_html')}, '')`
+              : existingNames.has('body_html')
+                ? `COALESCE(m.${quoteIdent('body_html')}, '')`
+                : "''"
+          : existingNames.has('body_html')
+            ? `m.${quoteIdent('body_html')}`
+            : "''"
+
+        const copySmallBatch = db.prepare(
+          `INSERT INTO messages_relayout (rowid, ${copiedSmall})
+           SELECT rowid, ${copiedSmall} FROM messages WHERE rowid > ? ORDER BY rowid LIMIT ${COPY_BATCH_ROWS}`
+        )
+        const copyBodiesBatch = db.prepare(
+          canMergeExistingBodies
+            ? `INSERT INTO message_bodies_relayout (message_id, calendar_invite_json, body_text, body_html)
+               SELECT m.id, ${calExpr}, ${textExpr}, ${htmlExpr}
+               FROM messages m
+               LEFT JOIN message_bodies mb ON mb.message_id = m.id
+               WHERE m.rowid > ? AND m.rowid <= ? ORDER BY m.rowid`
+            : `INSERT INTO message_bodies_relayout (message_id, calendar_invite_json, body_text, body_html)
+               SELECT m.id, ${calExpr}, ${textExpr}, ${htmlExpr}
+               FROM messages m WHERE m.rowid > ? AND m.rowid <= ? ORDER BY m.rowid`
+        )
+        const lastCopied = db.prepare('SELECT MAX(rowid) AS r FROM messages_relayout')
+        let after = -Number.MAX_SAFE_INTEGER
+        let done = 0
+        for (;;) {
+          const prevAfter = after
+          const changes = Number(copySmallBatch.run(prevAfter).changes)
+          if (changes === 0) break
+          after = Number((lastCopied.get() as { r: number | bigint }).r)
+          copyBodiesBatch.run(prevAfter, after)
+          done += changes
+          // The copy is most of the work; the last tenth is the drop and the indexes
+          onProgress?.(total > 0 ? Math.min(0.9, (done / total) * 0.9) : 0.9)
+        }
+
+        db.exec('DROP TABLE messages')
+        db.exec('DROP TABLE IF EXISTS message_bodies')
+        db.exec('ALTER TABLE messages_relayout RENAME TO messages')
+        db.exec('ALTER TABLE message_bodies_relayout RENAME TO message_bodies')
+        for (const sql of indexSql) db.exec(sql)
+
+        const msgCount = Number((db.prepare('SELECT COUNT(*) AS c FROM messages').get() as { c: number }).c)
+        const bodyCount = Number((db.prepare('SELECT COUNT(*) AS c FROM message_bodies').get() as { c: number }).c)
+        if (msgCount !== bodyCount) {
+          throw new Error(`message_bodies row count mismatch during migration (${bodyCount} vs ${msgCount})`)
+        }
+      } else {
+        if (needsMessagesRewrite) {
+          db.exec('DROP TABLE IF EXISTS messages_relayout')
+          db.exec(createTableSql('messages_relayout', targetSmall, false))
+
+          const total = Number((db.prepare('SELECT COUNT(*) AS c FROM messages').get() as { c: number }).c)
+          const copyBatch = db.prepare(
+            `INSERT INTO messages_relayout (rowid, ${copiedSmall})
+             SELECT rowid, ${copiedSmall} FROM messages WHERE rowid > ? ORDER BY rowid LIMIT ${COPY_BATCH_ROWS}`
+          )
+          const lastCopied = db.prepare('SELECT MAX(rowid) AS r FROM messages_relayout')
+          let after = -Number.MAX_SAFE_INTEGER
+          let done = 0
+          for (;;) {
+            const changes = Number(copyBatch.run(after).changes)
+            if (changes === 0) break
+            done += changes
+            after = Number((lastCopied.get() as { r: number | bigint }).r)
+            onProgress?.(total > 0 ? Math.min(0.9, (done / total) * 0.9) : 0.9)
+          }
+
+          db.exec('DROP TABLE messages')
+          db.exec('ALTER TABLE messages_relayout RENAME TO messages')
+          for (const sql of indexSql) db.exec(sql)
+        }
+
+        if (!hasBodiesTable) {
+          db.exec(CREATE_MESSAGE_BODIES_TABLE_SQL)
+          db.exec(
+            "INSERT OR IGNORE INTO message_bodies (message_id, calendar_invite_json, body_text, body_html) SELECT id, NULL, '', '' FROM messages"
+          )
+        } else if (!bodiesSchemaCurrent) {
+          const existingBodyCols = new Set(tableColumns(db, 'message_bodies').map((c) => c.name))
+          const calExpr = existingBodyCols.has('calendar_invite_json') ? quoteIdent('calendar_invite_json') : 'NULL'
+          const textExpr = existingBodyCols.has('body_text') ? quoteIdent('body_text') : "''"
+          const htmlExpr = existingBodyCols.has('body_html') ? quoteIdent('body_html') : "''"
+          db.exec('DROP TABLE IF EXISTS message_bodies_relayout')
+          db.exec(createTableSql('message_bodies_relayout', MESSAGE_BODIES_COLUMNS, false))
+          if (existingBodyCols.has('message_id')) {
+            db.exec(
+              `INSERT INTO message_bodies_relayout (message_id, calendar_invite_json, body_text, body_html)
+               SELECT message_id, ${calExpr}, ${textExpr}, ${htmlExpr} FROM message_bodies`
+            )
+          }
+          db.exec('DROP TABLE message_bodies')
+          db.exec('ALTER TABLE message_bodies_relayout RENAME TO message_bodies')
+          db.exec(
+            "INSERT OR IGNORE INTO message_bodies (message_id, calendar_invite_json, body_text, body_html) SELECT id, NULL, '', '' FROM messages"
+          )
+        }
       }
 
-      db.exec('DROP TABLE messages')
-      db.exec('ALTER TABLE messages_relayout RENAME TO messages')
-      for (const sql of indexSql) db.exec(sql)
-
-      const broken = db.prepare('PRAGMA foreign_key_check(attachments)').all()
-      if (broken.length > 0) throw new Error('attachments lost their messages during the table rewrite')
+      if (tableExists(db, 'attachments')) {
+        const brokenAttachments = db.prepare('PRAGMA foreign_key_check(attachments)').all()
+        if (brokenAttachments.length > 0) throw new Error('attachments lost their messages during the table rewrite')
+      }
+      const brokenBodies = db.prepare('PRAGMA foreign_key_check(message_bodies)').all()
+      if (brokenBodies.length > 0) throw new Error('message_bodies lost their messages during the table rewrite')
       db.exec('COMMIT')
     } catch (err) {
       db.exec('ROLLBACK')

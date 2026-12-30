@@ -195,7 +195,7 @@ export function handleToolCall(db: GlassmailDB, name: string, args: Record<strin
 
   // Listings are judged on the thread's stored messages, like read_thread: a thread is left out when a hidden
   // sender took part in any message (from/to/cc/bcc), and its subject, snippet and sender come from its newest visible message.
-  // Reads only leading small message metadata columns in a single batched query (never loading body_text/body_html).
+  // Reads only compact `messages` metadata columns in a single batched query (never joining `message_bodies`).
   const filterVisibleThreads = (
     items: ThreadSummary[],
     opts: { requireLatestSent?: boolean } = {}

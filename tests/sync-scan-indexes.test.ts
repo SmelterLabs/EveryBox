@@ -136,9 +136,11 @@ describe('reads that open every background sync', () => {
 
   it('moves no other read of sent mail to a slower index', () => {
     // One account's own sent mail, and the startup clean-up of misfiled mail
-    expect(
-      explain("SELECT body_text FROM messages WHERE account_id = ? AND is_sent = 1 AND folder_role = 'sent' AND LENGTH(body_text) > 15 ORDER BY date DESC LIMIT ?")
-    ).toContain('idx_messages_account_folder_date (account_id=? AND folder_role=?)')
+    const recentSentPlan = explain(
+      "SELECT mb.body_text FROM messages m JOIN message_bodies mb ON mb.message_id = m.id WHERE m.account_id = ? AND m.is_sent = 1 AND m.folder_role = 'sent' AND LENGTH(mb.body_text) > 15 ORDER BY m.date DESC LIMIT ?"
+    )
+    expect(recentSentPlan).toContain('idx_messages_account_folder_date (account_id=? AND folder_role=?)')
+    expect(recentSentPlan).not.toContain('TEMP B-TREE')
     expect(explain('SELECT m.id FROM messages m JOIN accounts a ON a.id = m.account_id WHERE m.is_sent = 1')).toContain(
       'm USING INDEX idx_messages_sent_folder (is_sent=?)'
     )
