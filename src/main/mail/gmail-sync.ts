@@ -1,5 +1,6 @@
 import { randomUUID } from 'crypto'
-import { readFileSync } from 'fs'
+import { createReadStream } from 'fs'
+import { open as fsOpen } from 'fs/promises'
 import { Readable } from 'stream'
 import type { gmail_v1 } from 'googleapis'
 import type { OAuth2Client } from 'google-auth-library'
@@ -17,12 +18,22 @@ import {
   stripTrackingPixels
 } from './classifier'
 import { replaceCidImagesInHtml } from './cid-html'
-import { isGmailNotFoundError } from './gmail-rate-limit'
+import {
+  classifyGmailPerMinuteQuotaError,
+  getGmailQuotaPacer,
+  getGmailQuotaPacerNowMs,
+  isGmailNotFoundError,
+  resetGmailQuotaPacers,
+  runWithGmailQuotaPacer
+} from './gmail-rate-limit'
 import { MaybeSentError, prepareOutgoingBodies } from './rfc822-builder'
 import { trackOperation } from '../diagnostics/stall-logger'
 import { headerLines, judgeSender } from '../../../packages/shared/src/sender-verification'
 
-const FETCH_CHUNK_SIZE = 3
+const FETCH_CHUNK_SIZE = 6
+export const GMAIL_BATCH_MAX_REQUESTS = 50
+// 57 raw bytes encode to exactly 76 base64 characters with no mid-stream padding; 1,140 lines ≈ 64 KiB
+const STREAM_BASE64_CHUNK_BYTES = 57 * 1140
 // The name Gmail signs its check of a sender with
 const GMAIL_AUTH_SERVER = 'google.com'
 const MAX_HISTORY_PAGES = 5
@@ -238,7 +249,7 @@ async function refreshGmailLabels(
   account: Account,
   db: GlassmailDB
 ): Promise<Map<string, string>> {
-  const labelsRes = await gmail.users.labels.list({ userId: 'me' })
+  const labelsRes = await runWithGmailQuotaPacer(account.id, 1, () => gmail.users.labels.list({ userId: 'me' }))
   const labelMap = new Map<string, string>()
   const liveRemoteIds: string[] = []
   const gmailSystemFolders: Record<string, { name: string; role: Folder['role'] }> = {
@@ -333,11 +344,13 @@ async function refreshGmailCachedMessageLabels(
       chunk.map(async (id) => {
         try {
           const stored = unjudged.get(id)
-          const minRes = await gmail.users.messages.get({
-            userId: 'me',
-            id,
-            ...(stored ? { format: 'metadata', metadataHeaders: ['Authentication-Results', 'Received'] } : { format: 'minimal' })
-          })
+          const minRes = await runWithGmailQuotaPacer(account.id, 5, () =>
+            gmail.users.messages.get({
+              userId: 'me',
+              id,
+              ...(stored ? { format: 'metadata', metadataHeaders: ['Authentication-Results', 'Received'] } : { format: 'minimal' })
+            })
+          )
           if (stored) db.setSenderVerdict(stored.id, judgeSender(headerLines(minRes.data.payload?.headers), stored.from, GMAIL_AUTH_SERVER))
           if (minRes.data.labelIds && applyLabelIdsLocally(db, account.id, id, minRes.data.labelIds, labelMap)) {
             updated += 1
@@ -370,13 +383,15 @@ async function syncGmailIncremental(
   while (pages < MAX_HISTORY_PAGES) {
     let res: { data: gmail_v1.Schema$ListHistoryResponse }
     try {
-      res = await gmail.users.history.list({
-        userId: 'me',
-        startHistoryId: savedHistoryId,
-        maxResults: 100,
-        pageToken,
-        historyTypes: ['messageAdded', 'messageDeleted', 'labelAdded', 'labelRemoved']
-      })
+      res = await runWithGmailQuotaPacer(account.id, 2, () =>
+        gmail.users.history.list({
+          userId: 'me',
+          startHistoryId: savedHistoryId,
+          maxResults: 100,
+          pageToken,
+          historyTypes: ['messageAdded', 'messageDeleted', 'labelAdded', 'labelRemoved']
+        })
+      )
     } catch (err) {
       if (isGmailNotFoundError(err)) {
         // History ID expired (e.g. offline for weeks) -> fall back cleanly to bounded full sync
@@ -506,7 +521,9 @@ async function syncGmailIncremental(
     await Promise.all(
       chunk.map(async (id) => {
         try {
-          const minRes = await gmail.users.messages.get({ userId: 'me', id, format: 'minimal' })
+          const minRes = await runWithGmailQuotaPacer(account.id, 5, () =>
+            gmail.users.messages.get({ userId: 'me', id, format: 'minimal' })
+          )
           if (minRes.data.labelIds && applyLabelIdsLocally(db, account.id, id, minRes.data.labelIds, labelMap)) {
             synced += 1
           }
@@ -546,11 +563,13 @@ async function syncGmailInbox(
   db: GlassmailDB,
   labelMap: Map<string, string>
 ): Promise<number> {
-  const listRes = await gmail.users.messages.list({
-    userId: 'me',
-    labelIds: ['INBOX'],
-    maxResults: INBOX_CHECK_MAX_IDS
-  })
+  const listRes = await runWithGmailQuotaPacer(account.id, 5, () =>
+    gmail.users.messages.list({
+      userId: 'me',
+      labelIds: ['INBOX'],
+      maxResults: INBOX_CHECK_MAX_IDS
+    })
+  )
   const refs = listRes.data.messages || []
   const liveIds = refs.map((m) => m.id).filter((id): id is string => Boolean(id))
 
@@ -570,6 +589,7 @@ async function syncGmailInbox(
   synced += await refreshGmailCachedMessageLabels(gmail, account, db, cachedIds, labelMap)
 
   // A full page means Gmail holds older Inbox mail beyond it: only judge local mail inside the listed window.
+  // Reconcile only after the full Inbox list + fetch pass completes cleanly (never on a partial list).
   const windowFloor = listRes.data.nextPageToken ? db.getMinMessageDateForRemoteIds(account.id, liveIds) : undefined
   if (!listRes.data.nextPageToken || windowFloor !== undefined) {
     db.reconcileFolderMessages(account.id, 'inbox', liveIds, windowFloor)
@@ -583,14 +603,23 @@ async function syncGmailFull(
   gmail: gmail_v1.Gmail,
   db: GlassmailDB
 ): Promise<{ synced: number; mode: 'full' }> {
-  // Capture baseline historyId BEFORE listing so any message arriving mid-sync is caught on the next incremental poll
-  const profileRes = await gmail.users.getProfile({ userId: 'me' })
+  // Capture baseline historyId BEFORE listing anything so any message arriving mid-sync is caught on
+  // the next incremental poll.
+  const profileRes = await runWithGmailQuotaPacer(account.id, 1, () => gmail.users.getProfile({ userId: 'me' }))
   const baselineHistoryId = profileRes.data.historyId ? String(profileRes.data.historyId) : null
 
   const labelMap = await refreshGmailLabels(gmail, account, db)
 
-  // Fetch recent messages across SENT, SPAM, TRASH + real Drafts via q:'in:draft' (the Inbox is synced below)
-  // Never swallow errors into empty lists: a 429 or transient failure must throw so local cache is never wiped.
+  // Sync INBOX FIRST so the user's Inbox populates immediately before secondary buckets (Sent/Spam/Trash/Drafts).
+  // Persist the baseline history cursor once Inbox finishes cleanly so an interrupted secondary bucket
+  // never forces a full Inbox re-sync on the next poll.
+  let synced = await syncGmailInbox(account, gmail, db, labelMap)
+  if (baselineHistoryId) {
+    db.setGmailHistoryId(account.id, baselineHistoryId)
+  }
+
+  // Fetch recent messages across SENT, SPAM, TRASH + real Drafts via q:'in:draft'.
+  // Never swallow errors into empty lists: a failure must throw so draft cleanup never runs on a partial list.
   const buckets: { labelId: string; maxResults: number; includeSpamTrash?: boolean }[] = [
     { labelId: 'SENT', maxResults: 30 },
     { labelId: 'SPAM', maxResults: 20, includeSpamTrash: true },
@@ -600,15 +629,19 @@ async function syncGmailFull(
   const [listResults, draftsRes] = await Promise.all([
     Promise.all(
       buckets.map((b) =>
-        gmail.users.messages.list({
-          userId: 'me',
-          labelIds: [b.labelId],
-          maxResults: b.maxResults,
-          includeSpamTrash: b.includeSpamTrash ?? false
-        })
+        runWithGmailQuotaPacer(account.id, 5, () =>
+          gmail.users.messages.list({
+            userId: 'me',
+            labelIds: [b.labelId],
+            maxResults: b.maxResults,
+            includeSpamTrash: b.includeSpamTrash ?? false
+          })
+        )
       )
     ),
-    gmail.users.messages.list({ userId: 'me', q: 'in:draft', maxResults: 25 })
+    runWithGmailQuotaPacer(account.id, 5, () =>
+      gmail.users.messages.list({ userId: 'me', q: 'in:draft', maxResults: 25 })
+    )
   ])
 
   const draftRefs: gmail_v1.Schema$Message[] = draftsRes.data.messages || []
@@ -647,7 +680,7 @@ async function syncGmailFull(
     }
   }
 
-  let synced = await fetchAndUpsertGmailMessages(gmail, account, db, missingRefs, labelMap, (msg, internalDate) => {
+  synced += await fetchAndUpsertGmailMessages(gmail, account, db, missingRefs, labelMap, (msg, internalDate) => {
     if (msg.folderRole === 'drafts' && internalDate > 0) {
       if (minSyncedDraftDate === undefined || internalDate < minSyncedDraftDate) {
         minSyncedDraftDate = internalDate
@@ -663,14 +696,8 @@ async function syncGmailFull(
       minSyncedDraftDate === undefined ? cachedMinDraftDate : Math.min(minSyncedDraftDate, cachedMinDraftDate)
   }
 
-  // Reconcile Gmail INBOX and DRAFT so messages sent/archived/deleted in Gmail web/mobile disappear locally
-  synced += await syncGmailInbox(account, gmail, db, labelMap)
   if (draftLiveIds.length > 0 || !draftFetchCapped) {
     db.reconcileFolderMessages(account.id, 'drafts', draftLiveIds, draftFetchCapped ? minSyncedDraftDate : undefined)
-  }
-
-  if (baselineHistoryId) {
-    db.setGmailHistoryId(account.id, baselineHistoryId)
   }
 
   return { synced, mode: 'full' }
@@ -709,9 +736,11 @@ export function resetGmailSyncRuntimeCache(accountId?: string): void {
   if (accountId) {
     lastLabelsRefreshByAccount.delete(accountId)
     lastInboxCheckByAccount.delete(accountId)
+    resetGmailQuotaPacers(accountId)
   } else {
     lastLabelsRefreshByAccount.clear()
     lastInboxCheckByAccount.clear()
+    resetGmailQuotaPacers()
   }
 }
 
@@ -745,7 +774,9 @@ async function fetchAndUpsertGmailMessages(
         if (!ref.id) return
         let full: { data: gmail_v1.Schema$Message }
         try {
-          full = await gmail.users.messages.get({ userId: 'me', id: ref.id, format: 'full' })
+          full = await runWithGmailQuotaPacer(account.id, 5, () =>
+            gmail.users.messages.get({ userId: 'me', id: ref.id!, format: 'full' })
+          )
         } catch (err) {
           if (isGmailNotFoundError(err)) return
           throw err
@@ -855,15 +886,19 @@ export async function syncGmailLabelWithClient(
 
   const [resolvedLabelMap, labelInfoRes, listRes] = await Promise.all([
     needsLabels ? refreshGmailLabels(gmail, account, db) : Promise.resolve(labelMap),
-    gmail.users.labels.get({ userId: 'me', id: folder.remoteId }).catch((err) => {
+    runWithGmailQuotaPacer(account.id, 1, () =>
+      gmail.users.labels.get({ userId: 'me', id: folder.remoteId })
+    ).catch((err) => {
       if (isGmailNotFoundError(err)) return null
       throw err
     }),
-    gmail.users.messages.list({
-      userId: 'me',
-      labelIds: [folder.remoteId],
-      maxResults: maxMessages
-    })
+    runWithGmailQuotaPacer(account.id, 5, () =>
+      gmail.users.messages.list({
+        userId: 'me',
+        labelIds: [folder.remoteId],
+        maxResults: maxMessages
+      })
+    )
   ])
 
   if (labelInfoRes?.data) {
@@ -895,19 +930,271 @@ export async function modifyGmailThread(
   auth: OAuth2Client,
   remoteThreadId: string,
   addLabelIds: string[],
-  removeLabelIds: string[]
+  removeLabelIds: string[],
+  accountId?: string
 ): Promise<void> {
   const gmail = createGmailClient(auth)
-  await gmail.users.threads.modify({
-    userId: 'me',
-    id: remoteThreadId,
-    requestBody: { addLabelIds, removeLabelIds }
-  })
+  const call = () =>
+    gmail.users.threads.modify({
+      userId: 'me',
+      id: remoteThreadId,
+      requestBody: { addLabelIds, removeLabelIds }
+    })
+  if (accountId) await runWithGmailQuotaPacer(accountId, 10, call)
+  else await call()
 }
 
-export async function trashGmailThread(auth: OAuth2Client, remoteThreadId: string): Promise<void> {
+export async function trashGmailThread(
+  auth: OAuth2Client,
+  remoteThreadId: string,
+  accountId?: string
+): Promise<void> {
   const gmail = createGmailClient(auth)
-  await gmail.users.threads.trash({ userId: 'me', id: remoteThreadId })
+  const call = () => gmail.users.threads.trash({ userId: 'me', id: remoteThreadId })
+  if (accountId) await runWithGmailQuotaPacer(accountId, 10, call)
+  else await call()
+}
+
+export type GmailBatchThreadRequest =
+  | {
+      id: string
+      kind: 'modify'
+      remoteThreadId: string
+      addLabelIds: string[]
+      removeLabelIds: string[]
+    }
+  | {
+      id: string
+      kind: 'trash'
+      remoteThreadId: string
+    }
+
+export interface GmailBatchItemOutcome {
+  ok: boolean
+  status?: number
+  error?: unknown
+}
+
+function buildGmailBatchRequestBody(requests: GmailBatchThreadRequest[], boundary: string): string {
+  const parts: string[] = []
+  for (const req of requests) {
+    const encodedThreadId = encodeURIComponent(req.remoteThreadId)
+    if (req.kind === 'trash') {
+      parts.push(
+        `--${boundary}\r\n` +
+          `Content-Type: application/http\r\n` +
+          `Content-ID: <${req.id}>\r\n\r\n` +
+          `POST /gmail/v1/users/me/threads/${encodedThreadId}/trash HTTP/1.1\r\n\r\n`
+      )
+    } else {
+      const jsonBody = JSON.stringify({
+        addLabelIds: req.addLabelIds,
+        removeLabelIds: req.removeLabelIds
+      })
+      parts.push(
+        `--${boundary}\r\n` +
+          `Content-Type: application/http\r\n` +
+          `Content-ID: <${req.id}>\r\n\r\n` +
+          `POST /gmail/v1/users/me/threads/${encodedThreadId}/modify HTTP/1.1\r\n` +
+          `Content-Type: application/json\r\n` +
+          `Content-Length: ${Buffer.byteLength(jsonBody, 'utf8')}\r\n\r\n` +
+          `${jsonBody}\r\n`
+      )
+    }
+  }
+  parts.push(`--${boundary}--\r\n`)
+  return parts.join('')
+}
+
+function splitHeadersAndBody(raw: string): { headers: string; body: string } {
+  const crlfIdx = raw.indexOf('\r\n\r\n')
+  if (crlfIdx >= 0) return { headers: raw.slice(0, crlfIdx), body: raw.slice(crlfIdx + 4) }
+  const lfIdx = raw.indexOf('\n\n')
+  if (lfIdx >= 0) return { headers: raw.slice(0, lfIdx), body: raw.slice(lfIdx + 2) }
+  return { headers: raw, body: '' }
+}
+
+function parseHeaderLines(rawHeaders: string): Record<string, string> {
+  const out: Record<string, string> = {}
+  for (const line of rawHeaders.split(/\r?\n/)) {
+    const idx = line.indexOf(':')
+    if (idx <= 0) continue
+    out[line.slice(0, idx).trim().toLowerCase()] = line.slice(idx + 1).trim()
+  }
+  return out
+}
+
+export function parseGmailBatchResponse(
+  contentType: string,
+  responseText: string
+): Map<string, GmailBatchItemOutcome> {
+  const outcomes = new Map<string, GmailBatchItemOutcome>()
+  const boundaryMatch = contentType.match(/boundary="?([^";\s]+)"?/i)
+  if (!boundaryMatch) return outcomes
+  const boundary = boundaryMatch[1]
+  const rawParts = responseText.split(`--${boundary}`)
+
+  for (let i = 1; i < rawParts.length; i += 1) {
+    const part = rawParts[i]
+    if (!part || part.startsWith('--')) continue
+    const trimmedPart = part.replace(/^\r?\n/, '')
+    const { headers: partHeadersRaw, body: innerHttp } = splitHeadersAndBody(trimmedPart)
+    const partHeaders = parseHeaderLines(partHeadersRaw)
+    const rawContentId = (partHeaders['content-id'] || '').replace(/^<|>$/g, '').trim()
+    if (!rawContentId) continue
+    const reqId = rawContentId.startsWith('response-') ? rawContentId.slice('response-'.length) : rawContentId
+
+    const { headers: innerHeadersRaw, body: innerBody } = splitHeadersAndBody(innerHttp.trimStart())
+    const innerLines = innerHeadersRaw.split(/\r?\n/)
+    const statusMatch = (innerLines[0] || '').match(/^HTTP\/\d+(?:\.\d+)?\s+(\d{3})/i)
+    if (!statusMatch) {
+      outcomes.set(reqId, {
+        ok: false,
+        error: new Error('Malformed HTTP response inside Gmail batch part.')
+      })
+      continue
+    }
+    const status = Number(statusMatch[1])
+    if (status >= 200 && status < 300) {
+      outcomes.set(reqId, { ok: true, status })
+      continue
+    }
+    const innerHeaders = parseHeaderLines(innerLines.slice(1).join('\r\n'))
+    let parsedData: unknown
+    try {
+      parsedData = innerBody.trim() ? JSON.parse(innerBody.trim()) : undefined
+    } catch {
+      parsedData = undefined
+    }
+    const apiMsg =
+      (parsedData as { error?: { message?: string } } | undefined)?.error?.message ||
+      innerBody.trim() ||
+      `Gmail batch sub-request failed with HTTP ${status}`
+    const err = Object.assign(new Error(apiMsg), {
+      status,
+      code: status,
+      response: {
+        status,
+        headers: innerHeaders,
+        data: parsedData
+      }
+    })
+    outcomes.set(reqId, { ok: false, status, error: err })
+  }
+
+  return outcomes
+}
+
+/**
+ * Executes up to 50 thread-level Gmail mutations (`threads.modify` / `threads.trash`) per HTTP
+ * `multipart/mixed` batch request, routed through the account's adaptive quota pacer.
+ * Retries per-minute quota-refused sub-items smoothly and returns per-item outcomes for every
+ * requested ID (including any unanswered sub-item) so the outbox never drops unconfirmed work.
+ */
+export async function executeGmailThreadBatch(
+  accountId: string,
+  auth: OAuth2Client,
+  requests: GmailBatchThreadRequest[],
+  opts?: { fetchImpl?: typeof fetch; maxSubRetries?: number }
+): Promise<Map<string, GmailBatchItemOutcome>> {
+  const finalOutcomes = new Map<string, GmailBatchItemOutcome>()
+  if (requests.length === 0) return finalOutcomes
+
+  const fetchFn = opts?.fetchImpl ?? globalThis.fetch
+  const maxSubRetries = opts?.maxSubRetries ?? 3
+
+  for (let offset = 0; offset < requests.length; offset += GMAIL_BATCH_MAX_REQUESTS) {
+    let pendingChunk = requests.slice(offset, offset + GMAIL_BATCH_MAX_REQUESTS)
+
+    for (let retry = 0; pendingChunk.length > 0; retry += 1) {
+      const tokenRes = await auth.getAccessToken()
+      const accessToken = typeof tokenRes === 'string' ? tokenRes : tokenRes?.token
+      if (!accessToken) {
+        throw new Error('Gmail authorization expired. Please reconnect account.')
+      }
+
+      const boundary = `batch_everybox_${randomUUID().replace(/-/g, '')}`
+      const requestBody = buildGmailBatchRequestBody(pendingChunk, boundary)
+      const batchUnits = pendingChunk.length * 10
+
+      const { contentType, responseText } = await runWithGmailQuotaPacer(accountId, batchUnits, async () => {
+        const res = await fetchFn('https://gmail.googleapis.com/batch/gmail/v1', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${accessToken}`,
+            'Content-Type': `multipart/mixed; boundary=${boundary}`
+          },
+          body: requestBody
+        })
+        const text = await res.text()
+        if (!res.ok) {
+          let parsedData: unknown
+          try {
+            parsedData = text.trim() ? JSON.parse(text) : undefined
+          } catch {
+            parsedData = undefined
+          }
+          const msg =
+            (parsedData as { error?: { message?: string } } | undefined)?.error?.message ||
+            text.trim() ||
+            `Gmail batch HTTP ${res.status}`
+          throw Object.assign(new Error(msg), {
+            status: res.status,
+            code: res.status,
+            response: {
+              status: res.status,
+              headers: res.headers,
+              data: parsedData
+            }
+          })
+        }
+        return {
+          contentType: res.headers.get('content-type') || '',
+          responseText: text
+        }
+      })
+
+      const parsed = parseGmailBatchResponse(contentType, responseText)
+      const retryableSubReqs: GmailBatchThreadRequest[] = []
+      let maxExplicitWaitUntilMs = 0
+
+      for (const req of pendingChunk) {
+        const outcome = parsed.get(req.id)
+        if (!outcome) {
+          finalOutcomes.set(req.id, {
+            ok: false,
+            error: new Error('Gmail batch response omitted this request.')
+          })
+          continue
+        }
+        if (outcome.ok) {
+          finalOutcomes.set(req.id, outcome)
+          continue
+        }
+        const nowMs = getGmailQuotaPacerNowMs()
+        const quotaCheck = classifyGmailPerMinuteQuotaError(outcome.error, nowMs)
+        if (quotaCheck.isPerMinute && retry < maxSubRetries) {
+          retryableSubReqs.push(req)
+          if (quotaCheck.explicitRetryAfterMs && quotaCheck.explicitRetryAfterMs > maxExplicitWaitUntilMs) {
+            maxExplicitWaitUntilMs = quotaCheck.explicitRetryAfterMs
+          }
+        } else {
+          finalOutcomes.set(req.id, outcome)
+        }
+      }
+
+      if (retryableSubReqs.length === 0) break
+      const pacer = getGmailQuotaPacer(accountId)
+      const nowMs = getGmailQuotaPacerNowMs()
+      const fallbackWaitMs = Math.min(15_000, 2_000 * Math.pow(2, retry))
+      pacer.activateOnQuotaRefusal(
+        maxExplicitWaitUntilMs > 0 ? Math.max(maxExplicitWaitUntilMs, nowMs + 500) : nowMs + fallbackWaitMs
+      )
+      pendingChunk = retryableSubReqs
+    }
+  }
+
+  return finalOutcomes
 }
 
 export async function trashGmailMessages(auth: OAuth2Client, remoteMessageIds: string[]): Promise<void> {
@@ -1027,7 +1314,8 @@ function encodeBase64MimeBody(content: string): string {
 export function buildGmailRawMime(
   account: Pick<Account, 'name' | 'email'>,
   payload: SendEmailPayload,
-  resolvedAttachments: { filename: string; mimeType: string; data: Buffer }[] = []
+  resolvedAttachments: { filename: string; mimeType: string; data: Buffer }[] = [],
+  boundaries?: { altBoundary?: string; mixedBoundary?: string }
 ): string {
   const safeReplyTo = payload.replyToMessageId ? stripMimeHeaderBreaks(payload.replyToMessageId) : ''
   const baseHeaders = [
@@ -1043,7 +1331,7 @@ export function buildGmailRawMime(
   const { text, html } = prepareOutgoingBodies(payload.bodyText, payload.bodyHtml)
   const textBodyB64 = encodeBase64MimeBody(text)
   const htmlBodyB64 = encodeBase64MimeBody(html)
-  const altBoundary = `----=_EveryBox_Alt_${randomUUID().replace(/-/g, '')}`
+  const altBoundary = boundaries?.altBoundary || `----=_EveryBox_Alt_${randomUUID().replace(/-/g, '')}`
 
   const alternativeBodyLines = [
     `--${altBoundary}`,
@@ -1068,7 +1356,7 @@ export function buildGmailRawMime(
     ].join('\r\n')
   }
 
-  const mixedBoundary = `----=_EveryBox_Mix_${randomUUID().replace(/-/g, '')}`
+  const mixedBoundary = boundaries?.mixedBoundary || `----=_EveryBox_Mix_${randomUUID().replace(/-/g, '')}`
   const parts: string[] = [
     ...baseHeaders,
     `Content-Type: multipart/mixed; boundary="${mixedBoundary}"`,
@@ -1095,27 +1383,163 @@ export function buildGmailRawMime(
   return parts.join('\r\n')
 }
 
-async function buildEncodedGmailRaw(
-  account: Account,
+export type StreamableGmailAttachment =
+  | { filename: string; mimeType: string; localPath: string }
+  | { filename: string; mimeType: string; data: Buffer }
+
+async function* streamBase64WrappedLines(source: AsyncIterable<Buffer> | Iterable<Buffer>): AsyncGenerator<Buffer> {
+  let remainder: Buffer = Buffer.alloc(0)
+  let emittedAny = false
+
+  for await (const rawChunk of source) {
+    const chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk)
+    if (chunk.length === 0) continue
+    const combined = remainder.length > 0 ? Buffer.concat([remainder, chunk]) : chunk
+    const fullLen = combined.length - (combined.length % 57)
+    if (fullLen > 0) {
+      const b64 = combined.subarray(0, fullLen).toString('base64').replace(/.{76}/g, '$&\r\n').trimEnd()
+      yield Buffer.from(emittedAny ? `\r\n${b64}` : b64, 'ascii')
+      emittedAny = true
+      remainder = fullLen < combined.length ? Buffer.from(combined.subarray(fullLen)) : Buffer.alloc(0)
+    } else {
+      remainder = Buffer.from(combined)
+    }
+  }
+
+  if (remainder.length > 0) {
+    const tail = remainder.toString('base64')
+    yield Buffer.from(emittedAny ? `\r\n${tail}` : tail, 'ascii')
+  }
+}
+
+/**
+ * Streams an RFC 822 message byte-identically to `buildGmailRawMime`, reading local file
+ * attachments in 64 KiB chunks asynchronously so large uploads never freeze the main thread
+ * or double-base64-encode multi-MB buffers.
+ */
+export function createGmailRawMimeStream(
+  account: Pick<Account, 'name' | 'email'>,
+  payload: SendEmailPayload,
+  attachments: StreamableGmailAttachment[] = [],
+  boundaries?: { altBoundary?: string; mixedBoundary?: string }
+): Readable {
+  const safeReplyTo = payload.replyToMessageId ? stripMimeHeaderBreaks(payload.replyToMessageId) : ''
+  const baseHeaders = [
+    `From: ${formatMimeFrom(account.name, account.email)}`,
+    `To: ${payload.to.map(stripMimeHeaderBreaks).filter(Boolean).join(', ')}`,
+    ...(payload.cc?.length ? [`Cc: ${payload.cc.map(stripMimeHeaderBreaks).filter(Boolean).join(', ')}`] : []),
+    ...(payload.bcc?.length ? [`Bcc: ${payload.bcc.map(stripMimeHeaderBreaks).filter(Boolean).join(', ')}`] : []),
+    `Subject: ${encodeMimeHeader(payload.subject || '')}`,
+    ...(safeReplyTo ? [`In-Reply-To: ${safeReplyTo}`, `References: ${safeReplyTo}`] : []),
+    'MIME-Version: 1.0'
+  ]
+
+  const { text, html } = prepareOutgoingBodies(payload.bodyText, payload.bodyHtml)
+  const textBodyB64 = encodeBase64MimeBody(text)
+  const htmlBodyB64 = encodeBase64MimeBody(html)
+  const altBoundary = boundaries?.altBoundary || `----=_EveryBox_Alt_${randomUUID().replace(/-/g, '')}`
+
+  const alternativeBodyLines = [
+    `--${altBoundary}`,
+    'Content-Type: text/plain; charset="UTF-8"',
+    'Content-Transfer-Encoding: base64',
+    '',
+    textBodyB64,
+    `--${altBoundary}`,
+    'Content-Type: text/html; charset="UTF-8"',
+    'Content-Transfer-Encoding: base64',
+    '',
+    htmlBodyB64,
+    `--${altBoundary}--`
+  ]
+
+  async function* generate(): AsyncGenerator<Buffer> {
+    if (attachments.length === 0) {
+      const whole = [
+        ...baseHeaders,
+        `Content-Type: multipart/alternative; boundary="${altBoundary}"`,
+        '',
+        ...alternativeBodyLines
+      ].join('\r\n')
+      yield Buffer.from(whole, 'utf8')
+      return
+    }
+
+    const mixedBoundary = boundaries?.mixedBoundary || `----=_EveryBox_Mix_${randomUUID().replace(/-/g, '')}`
+    const preamble = [
+      ...baseHeaders,
+      `Content-Type: multipart/mixed; boundary="${mixedBoundary}"`,
+      '',
+      `--${mixedBoundary}`,
+      `Content-Type: multipart/alternative; boundary="${altBoundary}"`,
+      '',
+      ...alternativeBodyLines
+    ].join('\r\n')
+    yield Buffer.from(preamble, 'utf8')
+
+    for (const att of attachments) {
+      const safeName = stripMimeHeaderBreaks(att.filename).replace(/"/g, '_')
+      const safeMime = sanitizeMimeType(att.mimeType)
+      const partHeader = [
+        '',
+        `--${mixedBoundary}`,
+        `Content-Type: ${safeMime}; name="${safeName}"`,
+        `Content-Disposition: attachment; filename="${safeName}"`,
+        'Content-Transfer-Encoding: base64',
+        '',
+        ''
+      ].join('\r\n')
+      yield Buffer.from(partHeader, 'utf8')
+
+      if ('localPath' in att) {
+        const fileStream = createReadStream(att.localPath, { highWaterMark: STREAM_BASE64_CHUNK_BYTES })
+        for await (const b64Chunk of streamBase64WrappedLines(fileStream)) {
+          yield b64Chunk
+        }
+      } else if (att.data.length > 0) {
+        for (let off = 0; off < att.data.length; off += STREAM_BASE64_CHUNK_BYTES) {
+          const slice = att.data.subarray(off, Math.min(att.data.length, off + STREAM_BASE64_CHUNK_BYTES))
+          const b64 = slice.toString('base64').replace(/.{1,76}/g, '$&\r\n').trimEnd()
+          yield Buffer.from(off > 0 ? `\r\n${b64}` : b64, 'ascii')
+        }
+      }
+    }
+
+    yield Buffer.from(`\r\n--${mixedBoundary}--`, 'utf8')
+  }
+
+  return Readable.from(generate())
+}
+
+/**
+ * Verifies every attachment's readability / remote availability BEFORE opening a Gmail media
+ * upload stream, failing loudly if any file is missing, unreadable, or a directory.
+ */
+async function prepareStreamableGmailAttachments(
   gmail: gmail_v1.Gmail,
   payload: SendEmailPayload
-): Promise<string> {
-  // Resolve every attached file (local disk files OR existing remote Gmail draft attachments).
-  // Fail loudly if any attachment cannot be read or fetched so we never send or save with missing files.
-  const resolvedAttachments: { filename: string; mimeType: string; data: Buffer }[] = []
+): Promise<StreamableGmailAttachment[]> {
+  const prepared: StreamableGmailAttachment[] = []
   for (const att of payload.attachments || []) {
     if (att.localPath) {
-      let data: Buffer
       try {
-        data = readFileSync(att.localPath)
+        const handle = await fsOpen(att.localPath, 'r')
+        try {
+          const st = await handle.stat()
+          if (!st.isFile()) {
+            throw new Error('Attachment path is not a regular file.')
+          }
+        } finally {
+          await handle.close()
+        }
       } catch (err) {
         const reason = err instanceof Error ? err.message : String(err)
         throw new Error(`Failed to read attachment "${att.filename}": ${reason}`)
       }
-      resolvedAttachments.push({
+      prepared.push({
         filename: att.filename,
         mimeType: att.mimeType || 'application/octet-stream',
-        data
+        localPath: att.localPath
       })
     } else if (att.remoteMessageId && att.remoteAttachmentId) {
       let data: Buffer
@@ -1136,7 +1560,7 @@ async function buildEncodedGmailRaw(
         const reason = err instanceof Error ? err.message : String(err)
         throw new Error(`Failed to fetch attachment "${att.filename}" from Gmail: ${reason}`)
       }
-      resolvedAttachments.push({
+      prepared.push({
         filename: att.filename,
         mimeType: att.mimeType || 'application/octet-stream',
         data
@@ -1145,14 +1569,7 @@ async function buildEncodedGmailRaw(
       throw new Error(`Attachment "${att.filename}" is missing its file source and cannot be attached.`)
     }
   }
-
-  const rawMime = buildGmailRawMime(account, payload, resolvedAttachments)
-
-  return Buffer.from(rawMime, 'utf8')
-    .toString('base64')
-    .replace(/\+/g, '-')
-    .replace(/\//g, '_')
-    .replace(/=+$/, '')
+  return prepared
 }
 
 export async function sendGmailMessageWithClient(
@@ -1161,13 +1578,15 @@ export async function sendGmailMessageWithClient(
   payload: SendEmailPayload,
   remoteThreadId?: string
 ): Promise<void> {
-  const raw = await buildEncodedGmailRaw(account, gmail, payload)
+  const attachments = await prepareStreamableGmailAttachments(gmail, payload)
+  const bodyStream = createGmailRawMimeStream(account, payload, attachments)
   try {
     await gmail.users.messages.send({
       userId: 'me',
-      requestBody: {
-        raw,
-        threadId: remoteThreadId
+      requestBody: remoteThreadId ? { threadId: remoteThreadId } : {},
+      media: {
+        mimeType: 'message/rfc822',
+        body: bodyStream
       }
     })
   } catch (err) {
@@ -1206,12 +1625,13 @@ export async function upsertGmailDraftWithClient(
     remoteThreadId?: string
   }
 ): Promise<UpsertGmailDraftResult> {
-  const raw = await buildEncodedGmailRaw(account, gmail, payload)
+  const attachments = await prepareStreamableGmailAttachments(gmail, payload)
   const remoteThreadId = opts?.remoteThreadId
-  const messageBody: gmail_v1.Schema$Message = {
-    raw,
-    ...(remoteThreadId ? { threadId: remoteThreadId } : {})
-  }
+  const messageBody: gmail_v1.Schema$Message = remoteThreadId ? { threadId: remoteThreadId } : {}
+  const makeMedia = () => ({
+    mimeType: 'message/rfc822',
+    body: createGmailRawMimeStream(account, payload, attachments)
+  })
 
   let existingDraftId = opts?.remoteDraftId?.trim() || ''
   if (!existingDraftId) {
@@ -1229,7 +1649,8 @@ export async function upsertGmailDraftWithClient(
         requestBody: {
           id: existingDraftId,
           message: messageBody
-        }
+        },
+        media: makeMedia()
       })
       const draftId = updated.data.id || existingDraftId
       const messageId = updated.data.message?.id || ''
@@ -1243,7 +1664,7 @@ export async function upsertGmailDraftWithClient(
       }
     } catch (err) {
       if (!isGmailNotFoundError(err)) throw err
-      // Draft was already deleted/sent remotely; fall through to create a fresh draft
+      // Draft was already deleted/sent remotely; fall through to create a fresh draft with a fresh stream
     }
   }
 
@@ -1251,7 +1672,8 @@ export async function upsertGmailDraftWithClient(
     userId: 'me',
     requestBody: {
       message: messageBody
-    }
+    },
+    media: makeMedia()
   })
   const draftId = created.data.id || ''
   const messageId = created.data.message?.id || ''

@@ -50,6 +50,10 @@ import {
   splitDraftHtml
 } from '../utils/composerHtml'
 import { AccountBadge } from './AccountIcon'
+import {
+  clearConfirmedAutosaveQuote,
+  saveComposerAutosaveOptimized
+} from '../utils/composerAutosave'
 import { formatQuotedReplyForCompose, formatQuotedReplyText } from '../utils/replyHelper'
 import { modKeyPrefix } from '../utils/platform'
 import {
@@ -215,30 +219,28 @@ async function loadAutosave(key: string, accountId?: string): Promise<SavedDraft
 
 function persistAutosave(key: string, snap: SavedDraftSnapshot): void {
   if (!snap.accountId) return
-  void window.glassmail
-    .saveComposerAutosave?.({
-      draftKey: key,
+  void saveComposerAutosaveOptimized(
+    key,
+    {
       accountId: snap.accountId,
-      to: snap.toChips,
-      cc: snap.ccChips,
-      bcc: snap.bccChips,
+      toChips: snap.toChips,
+      ccChips: snap.ccChips,
+      bccChips: snap.bccChips,
       subject: snap.subject,
       bodyHtml: snap.bodyHtml,
       bodyText: snap.bodyText,
       attachments: snap.attachments || [],
-      quotedMessageJson:
-        snap.restoredQuotedHtml
-          ? JSON.stringify({ quotedMessage: snap.quotedMessage, restoredQuotedHtml: snap.restoredQuotedHtml })
-          : snap.quotedMessage
-            ? JSON.stringify(snap.quotedMessage)
-            : undefined
-    })
-    .catch(() => {
-      // ignore persistence errors
-    })
+      quotedMessage: snap.quotedMessage,
+      restoredQuotedHtml: snap.restoredQuotedHtml
+    },
+    window.glassmail.saveComposerAutosave
+  ).catch(() => {
+    // ignore persistence errors
+  })
 }
 
 function clearAutosave(key: string, accountId?: string): void {
+  clearConfirmedAutosaveQuote(key, accountId)
   try {
     localStorage.removeItem(AUTOSAVE_PREFIX + key)
   } catch {

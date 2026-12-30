@@ -36,7 +36,10 @@ import {
   createGmailLabel,
   deleteGmailDraftByMessageId,
   deleteGmailLabel,
+  executeGmailThreadBatch,
   fetchGmailRawMessage,
+  GMAIL_BATCH_MAX_REQUESTS,
+  type GmailBatchThreadRequest,
   insertGmailRawMessage,
   modifyGmailThread,
   renameGmailLabel,
@@ -1763,6 +1766,109 @@ export class SyncManager {
         continue
       }
 
+      if (account.provider === 'gmail') {
+        const firstSub = this.buildGmailBatchSubRequest(account, first)
+        if (firstSub) {
+          const key = coalesceKey(first)
+          const group: Array<{ item: RemoteMutationOutboxItem; req: GmailBatchThreadRequest }> = [
+            { item: first, req: firstSub }
+          ]
+          const groupThreads = new Set<string>([first.threadId])
+          let nextIdx = idx + 1
+          while (nextIdx < pending.length && group.length < GMAIL_BATCH_MAX_REQUESTS) {
+            const cand = pending[nextIdx]
+            if (coalesceKey(cand) !== key) break
+            if (groupThreads.has(cand.threadId)) break
+            if (blockedThreads.has(cand.threadId) || cand.nextRetryAt > now) break
+            const candSub = this.buildGmailBatchSubRequest(account, cand)
+            if (!candSub) break
+            group.push({ item: cand, req: candSub })
+            groupThreads.add(cand.threadId)
+            nextIdx++
+          }
+
+          if (group.length >= 2) {
+            idx = nextIdx
+            const claimedGroup: Array<{ item: RemoteMutationOutboxItem; req: GmailBatchThreadRequest }> = []
+            for (const entry of group) {
+              const claimed = this.db.claimRemoteMutationForExecution
+                ? this.db.claimRemoteMutationForExecution(entry.item.id)
+                : (this.db.updateRemoteMutation(entry.item.id, { status: 'executing' }), true)
+              if (claimed) claimedGroup.push(entry)
+            }
+            if (claimedGroup.length === 0) continue
+
+            if (claimedGroup.length === 1) {
+              const single = claimedGroup[0].item
+              try {
+                await this.executeRemoteMutationItem(account, single)
+                this.db.deleteRemoteMutation(single.id)
+                processed++
+              } catch (err) {
+                if (recordItemError(single, err).stopDrain) break
+              }
+              continue
+            }
+
+            const settings = this.db.getSettings()
+            const auth = getAuthorizedGoogleClient(
+              account.id,
+              settings.googleOAuthClientId || '',
+              getGoogleOAuthClientSecret(settings, this.secrets),
+              this.secrets
+            )
+            if (!auth) {
+              const authErr = new Error('Gmail authorization expired. Please reconnect account.')
+              for (const { item } of claimedGroup) recordItemError(item, authErr)
+              break
+            }
+
+            let outcomes: Map<string, { ok: boolean; status?: number; error?: unknown }>
+            try {
+              outcomes = await executeGmailThreadBatch(
+                account.id,
+                auth,
+                claimedGroup.map((g) => g.req)
+              )
+            } catch (err) {
+              let stopDrain = false
+              for (const { item } of claimedGroup) {
+                if (recordItemError(item, err).stopDrain) stopDrain = true
+              }
+              if (stopDrain) break
+              continue
+            }
+
+            let stopDrain = false
+            const batchSucceededCount = claimedGroup.filter(({ item }) => outcomes.get(item.id)?.ok === true).length
+            for (const { item } of claimedGroup) {
+              const outcome = outcomes.get(item.id)
+              if (outcome?.ok) {
+                this.db.deleteRemoteMutation(item.id)
+                processed++
+                continue
+              }
+              const err =
+                outcome?.error instanceof Error
+                  ? outcome.error
+                  : new Error(String(outcome?.error || 'Gmail batch sub-request did not complete.'))
+              const classified = classifyRemoteMutationError(err, account, item.attempts + 1, Date.now())
+              const res = recordItemError(item, err)
+              if (
+                res.stopDrain &&
+                (classified.kind === 'rate_limit' ||
+                  classified.kind === 'auth' ||
+                  batchSucceededCount === 0)
+              ) {
+                stopDrain = true
+              }
+            }
+            if (stopDrain) break
+            continue
+          }
+        }
+      }
+
       if (canCoalesceProvider) {
         // Coalesce consecutive due rows with identical (action, targetRole, targetFolderName) and distinct threadIds
         const key = coalesceKey(first)
@@ -1924,6 +2030,83 @@ export class SyncManager {
         : []
     )
     return messageRemoteIds.filter((id) => Boolean(id) && !id.startsWith('local-draft-') && !sent.has(id))
+  }
+
+  private buildGmailBatchSubRequest(
+    account: Account,
+    item: RemoteMutationOutboxItem
+  ): GmailBatchThreadRequest | null {
+    if (item.threadId.startsWith('local-draft-')) return null
+    const remoteThreadId = item.threadId.split('|')[1]
+    if (!remoteThreadId) return null
+
+    let snap: ThreadMutationSnapshot | null = null
+    if (item.snapshotJson) {
+      try {
+        snap = JSON.parse(item.snapshotJson) as ThreadMutationSnapshot
+      } catch {
+        snap = null
+      }
+    }
+    const { action, targetRole, targetFolderName } = item
+
+    if (action === 'archive' || (action === 'move' && targetRole === 'archive')) {
+      return { id: item.id, kind: 'modify', remoteThreadId, addLabelIds: [], removeLabelIds: ['INBOX'] }
+    }
+    if (action === 'trash' || (action === 'move' && targetRole === 'trash')) {
+      if (snap?.partial) return null
+      return { id: item.id, kind: 'trash', remoteThreadId }
+    }
+    if (action === 'read') {
+      return { id: item.id, kind: 'modify', remoteThreadId, addLabelIds: [], removeLabelIds: ['UNREAD'] }
+    }
+    if (action === 'unread') {
+      return { id: item.id, kind: 'modify', remoteThreadId, addLabelIds: ['UNREAD'], removeLabelIds: [] }
+    }
+    if (action === 'star') {
+      return { id: item.id, kind: 'modify', remoteThreadId, addLabelIds: ['STARRED'], removeLabelIds: [] }
+    }
+    if (action === 'unstar') {
+      return { id: item.id, kind: 'modify', remoteThreadId, addLabelIds: [], removeLabelIds: ['STARRED'] }
+    }
+    if (action === 'move' && targetRole === 'inbox') {
+      if (snap?.keepInTrash?.length) return null
+      return { id: item.id, kind: 'modify', remoteThreadId, addLabelIds: ['INBOX'], removeLabelIds: ['TRASH', 'SPAM'] }
+    }
+    if (action === 'move' && targetRole === 'junk') {
+      return { id: item.id, kind: 'modify', remoteThreadId, addLabelIds: ['SPAM'], removeLabelIds: ['INBOX'] }
+    }
+    if (action === 'move' && targetRole === 'custom' && targetFolderName) {
+      if (snap?.keepInTrash?.length) return null
+      const targetFolder = this.db.getFolderByName(account.id, targetFolderName)
+      if (!targetFolder?.remoteId) return null
+      const detail = snap
+        ? null
+        : this.db.getThreadMetadata
+          ? this.db.getThreadMetadata(item.threadId, { includeDuplicates: true })
+          : this.db.getThreadDetail(item.threadId, { includeDuplicates: true })
+      const sourceRole = snap?.folderRole || detail?.folderRole || 'inbox'
+      const sourceFolderName = snap?.folderName || detail?.folderName
+      const removeIds = ['INBOX']
+      if (
+        sourceRole === 'custom' &&
+        sourceFolderName &&
+        sourceFolderName.toLowerCase() !== targetFolderName.toLowerCase()
+      ) {
+        const sourceFolder = this.db.getFolderByName(account.id, sourceFolderName)
+        if (sourceFolder?.remoteId && sourceFolder.remoteId !== targetFolder.remoteId) {
+          removeIds.push(sourceFolder.remoteId)
+        }
+      }
+      return {
+        id: item.id,
+        kind: 'modify',
+        remoteThreadId,
+        addLabelIds: [targetFolder.remoteId],
+        removeLabelIds: removeIds
+      }
+    }
+    return null
   }
 
   private resolveImapOutboxEntries(item: RemoteMutationOutboxItem): Array<{

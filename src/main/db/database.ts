@@ -1159,6 +1159,15 @@ export class GlassmailDB {
       CREATE INDEX IF NOT EXISTS idx_composer_autosaves_account_updated
         ON composer_autosaves(account_id, updated_at DESC);
 
+      CREATE TABLE IF NOT EXISTS composer_autosave_quotes (
+        draft_key TEXT NOT NULL,
+        account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        quoted_message_json TEXT NOT NULL,
+        quoted_hash TEXT NOT NULL DEFAULT '',
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (draft_key, account_id)
+      );
+
       CREATE TABLE IF NOT EXISTS draft_authorized_attachments (
         draft_key TEXT NOT NULL,
         account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
@@ -2344,6 +2353,7 @@ export class GlassmailDB {
         'offline_queue',
         'remote_mutation_outbox',
         'composer_autosaves',
+        'composer_autosave_quotes',
         'draft_authorized_attachments'
       ]) {
         this.db.prepare(`DELETE FROM ${table} WHERE account_id = ?`).run(id)
@@ -6693,43 +6703,135 @@ export class GlassmailDB {
       bodyHtml: String(r.body_html || ''),
       bodyText: String(r.body_text || ''),
       attachments,
-      quotedMessageJson: r.quoted_message_json ? String(r.quoted_message_json) : undefined,
+      quotedMessageJson:
+        r.resolved_quoted_message_json
+          ? String(r.resolved_quoted_message_json)
+          : r.quoted_message_json
+            ? String(r.quoted_message_json)
+            : undefined,
       updatedAt: Number(r.updated_at)
     }
   }
 
+  upsertComposerAutosaveCompact(
+    draft: Omit<ComposerAutosave, 'updatedAt'> & {
+      updatedAt?: number
+      quotedMessageUnchanged?: boolean
+      quotedMessageHash?: string
+    }
+  ): { ok: true; id: string; updatedAt: number } | { ok: false; needsFullQuote: true } {
+    const updatedAt = draft.updatedAt ?? Date.now()
+    const id = `${draft.accountId}|${draft.draftKey}`
+
+    if (draft.quotedMessageUnchanged) {
+      const existingQuote = this.db
+        .prepare('SELECT quoted_hash FROM composer_autosave_quotes WHERE draft_key = ? AND account_id = ?')
+        .get(draft.draftKey, draft.accountId) as { quoted_hash: string } | undefined
+      const hashMatches =
+        existingQuote !== undefined &&
+        (!draft.quotedMessageHash || existingQuote.quoted_hash === draft.quotedMessageHash)
+      if (!hashMatches) {
+        // Also check legacy rows that stored quoted_message_json directly on composer_autosaves
+        const legacy = this.db
+          .prepare('SELECT quoted_message_json FROM composer_autosaves WHERE draft_key = ? AND account_id = ?')
+          .get(draft.draftKey, draft.accountId) as { quoted_message_json: string | null } | undefined
+        if (!legacy?.quoted_message_json || draft.quotedMessageHash) {
+          return { ok: false, needsFullQuote: true }
+        }
+      }
+      this.db
+        .prepare(`
+          INSERT INTO composer_autosaves (
+            draft_key, account_id, to_json, cc_json, bcc_json, subject,
+            body_html, body_text, attachments_json, quoted_message_json, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
+          ON CONFLICT(draft_key, account_id) DO UPDATE SET
+            to_json = excluded.to_json,
+            cc_json = excluded.cc_json,
+            bcc_json = excluded.bcc_json,
+            subject = excluded.subject,
+            body_html = excluded.body_html,
+            body_text = excluded.body_text,
+            attachments_json = excluded.attachments_json,
+            updated_at = excluded.updated_at
+        `)
+        .run(
+          draft.draftKey,
+          draft.accountId,
+          JSON.stringify(draft.to || []),
+          JSON.stringify(draft.cc || []),
+          JSON.stringify(draft.bcc || []),
+          draft.subject || '',
+          draft.bodyHtml || '',
+          draft.bodyText || '',
+          JSON.stringify(draft.attachments || []),
+          updatedAt
+        )
+      return { ok: true, id, updatedAt }
+    }
+
+    this.runInTransaction(() => {
+      this.db
+        .prepare(`
+          INSERT INTO composer_autosaves (
+            draft_key, account_id, to_json, cc_json, bcc_json, subject,
+            body_html, body_text, attachments_json, quoted_message_json, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
+          ON CONFLICT(draft_key, account_id) DO UPDATE SET
+            to_json = excluded.to_json,
+            cc_json = excluded.cc_json,
+            bcc_json = excluded.bcc_json,
+            subject = excluded.subject,
+            body_html = excluded.body_html,
+            body_text = excluded.body_text,
+            attachments_json = excluded.attachments_json,
+            quoted_message_json = NULL,
+            updated_at = excluded.updated_at
+        `)
+        .run(
+          draft.draftKey,
+          draft.accountId,
+          JSON.stringify(draft.to || []),
+          JSON.stringify(draft.cc || []),
+          JSON.stringify(draft.bcc || []),
+          draft.subject || '',
+          draft.bodyHtml || '',
+          draft.bodyText || '',
+          JSON.stringify(draft.attachments || []),
+          updatedAt
+        )
+
+      if (draft.quotedMessageJson) {
+        this.db
+          .prepare(`
+            INSERT INTO composer_autosave_quotes (
+              draft_key, account_id, quoted_message_json, quoted_hash, updated_at
+            ) VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(draft_key, account_id) DO UPDATE SET
+              quoted_message_json = excluded.quoted_message_json,
+              quoted_hash = excluded.quoted_hash,
+              updated_at = excluded.updated_at
+          `)
+          .run(
+            draft.draftKey,
+            draft.accountId,
+            draft.quotedMessageJson,
+            draft.quotedMessageHash || '',
+            updatedAt
+          )
+      } else {
+        this.db
+          .prepare('DELETE FROM composer_autosave_quotes WHERE draft_key = ? AND account_id = ?')
+          .run(draft.draftKey, draft.accountId)
+      }
+    })
+
+    return { ok: true, id, updatedAt }
+  }
+
   upsertComposerAutosave(draft: Omit<ComposerAutosave, 'updatedAt'> & { updatedAt?: number }): ComposerAutosave {
     const updatedAt = draft.updatedAt ?? Date.now()
-    this.db
-      .prepare(`
-        INSERT INTO composer_autosaves (
-          draft_key, account_id, to_json, cc_json, bcc_json, subject,
-          body_html, body_text, attachments_json, quoted_message_json, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(draft_key, account_id) DO UPDATE SET
-          to_json = excluded.to_json,
-          cc_json = excluded.cc_json,
-          bcc_json = excluded.bcc_json,
-          subject = excluded.subject,
-          body_html = excluded.body_html,
-          body_text = excluded.body_text,
-          attachments_json = excluded.attachments_json,
-          quoted_message_json = excluded.quoted_message_json,
-          updated_at = excluded.updated_at
-      `)
-      .run(
-        draft.draftKey,
-        draft.accountId,
-        JSON.stringify(draft.to || []),
-        JSON.stringify(draft.cc || []),
-        JSON.stringify(draft.bcc || []),
-        draft.subject || '',
-        draft.bodyHtml || '',
-        draft.bodyText || '',
-        JSON.stringify(draft.attachments || []),
-        draft.quotedMessageJson ?? null,
-        updatedAt
-      )
+    this.upsertComposerAutosaveCompact({ ...draft, updatedAt })
     return {
       draftKey: draft.draftKey,
       accountId: draft.accountId,
@@ -6749,23 +6851,41 @@ export class GlassmailDB {
     const row = (
       accountId
         ? this.db
-            .prepare('SELECT * FROM composer_autosaves WHERE draft_key = ? AND account_id = ?')
+            .prepare(`
+              SELECT a.*, COALESCE(q.quoted_message_json, a.quoted_message_json) AS resolved_quoted_message_json
+              FROM composer_autosaves a
+              LEFT JOIN composer_autosave_quotes q
+                ON q.draft_key = a.draft_key AND q.account_id = a.account_id
+              WHERE a.draft_key = ? AND a.account_id = ?
+            `)
             .get(draftKey, accountId)
         : this.db
-            .prepare('SELECT * FROM composer_autosaves WHERE draft_key = ? ORDER BY updated_at DESC LIMIT 1')
+            .prepare(`
+              SELECT a.*, COALESCE(q.quoted_message_json, a.quoted_message_json) AS resolved_quoted_message_json
+              FROM composer_autosaves a
+              LEFT JOIN composer_autosave_quotes q
+                ON q.draft_key = a.draft_key AND q.account_id = a.account_id
+              WHERE a.draft_key = ?
+              ORDER BY a.updated_at DESC LIMIT 1
+            `)
             .get(draftKey)
     ) as Record<string, unknown> | undefined
     return row ? this.mapComposerAutosave(row) : null
   }
 
   listComposerAutosaves(accountIds?: string[]): ComposerAutosave[] {
-    let sql = 'SELECT * FROM composer_autosaves'
+    let sql = `
+      SELECT a.*, COALESCE(q.quoted_message_json, a.quoted_message_json) AS resolved_quoted_message_json
+      FROM composer_autosaves a
+      LEFT JOIN composer_autosave_quotes q
+        ON q.draft_key = a.draft_key AND q.account_id = a.account_id
+    `
     const params: string[] = []
     if (accountIds && accountIds.length > 0) {
-      sql += ` WHERE account_id IN (${accountIds.map(() => '?').join(',')})`
+      sql += ` WHERE a.account_id IN (${accountIds.map(() => '?').join(',')})`
       params.push(...accountIds)
     }
-    sql += ' ORDER BY updated_at DESC'
+    sql += ' ORDER BY a.updated_at DESC'
     const rows = this.db.prepare(sql).all(...params) as Record<string, unknown>[]
     return rows.map((r) => this.mapComposerAutosave(r))
   }
@@ -6778,10 +6898,14 @@ export class GlassmailDB {
           .prepare('DELETE FROM composer_autosaves WHERE draft_key = ? AND account_id = ?')
           .run(draftKey, accountId)
         this.db
+          .prepare('DELETE FROM composer_autosave_quotes WHERE draft_key = ? AND account_id = ?')
+          .run(draftKey, accountId)
+        this.db
           .prepare('DELETE FROM draft_authorized_attachments WHERE draft_key = ? AND account_id = ?')
           .run(autosaveAttachmentKey, accountId)
       } else {
         this.db.prepare('DELETE FROM composer_autosaves WHERE draft_key = ?').run(draftKey)
+        this.db.prepare('DELETE FROM composer_autosave_quotes WHERE draft_key = ?').run(draftKey)
         this.db.prepare('DELETE FROM draft_authorized_attachments WHERE draft_key = ?').run(autosaveAttachmentKey)
       }
     })

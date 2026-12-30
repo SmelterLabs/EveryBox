@@ -253,7 +253,9 @@ const api = {
     bodyText: string
     attachments?: ComposerAttachment[]
     quotedMessageJson?: string
-  }): Promise<{ ok: boolean; autosave?: ComposerAutosave; error?: string }> =>
+    quotedMessageUnchanged?: boolean
+    quotedMessageHash?: string
+  }): Promise<{ ok: boolean; id?: string; updatedAt?: number; needsFullQuote?: boolean; error?: string }> =>
     ipcRenderer.invoke('composer:autosave-save', input),
   deleteComposerAutosave: (draftKey: string, accountId?: string): Promise<{ ok: boolean }> =>
     ipcRenderer.invoke('composer:autosave-delete', draftKey, accountId),

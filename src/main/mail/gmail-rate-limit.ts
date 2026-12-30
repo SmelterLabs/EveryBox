@@ -201,3 +201,255 @@ export function computeGenericErrorBackoffMs(consecutiveCount: number, nowMs = D
   const idx = Math.min(Math.max(consecutiveCount - 1, 0), schedule.length - 1)
   return nowMs + schedule[idx]
 }
+
+// ---- Adaptive Gmail per-minute quota pacer ----
+
+export const GMAIL_PACED_UNITS_PER_MINUTE = 5_400
+export const GMAIL_PACER_WINDOW_MS = 60_000
+const MAX_PER_MINUTE_EXPLICIT_WAIT_MS = 120_000
+const DEFAULT_PACER_RETRY_BASE_MS = 2_000
+const DEFAULT_PACER_RETRY_CAP_MS = 15_000
+const MAX_PACER_RETRIES = 4
+
+export interface GmailPerMinuteQuotaCheck {
+  isPerMinute: boolean
+  explicitRetryAfterMs?: number
+}
+
+/**
+ * Extracts an explicit Retry-After target timestamp from a Gmail error (either an ISO
+ * `"Retry after ..."` string in the body or an HTTP `Retry-After` header) without applying
+ * the 2/5/15/30-min fallback lockout schedule.
+ */
+export function getExplicitGmailRetryAfterMs(err: unknown, nowMs = Date.now()): number | undefined {
+  const joined = collectErrorStrings(err).join(' ')
+  const isoMatch = joined.match(/retry\s+after\s+(\d{4}-\d{2}-\d{2}T[\d:.]+(?:Z|[+-]\d{2}:?\d{2}))/i)
+  if (isoMatch) {
+    const parsed = Date.parse(isoMatch[1])
+    if (Number.isFinite(parsed) && parsed > nowMs) {
+      return parsed
+    }
+  }
+  const hdr = getRetryAfterHeader(err)
+  if (hdr) {
+    if (/^\d+$/.test(hdr)) {
+      const secs = Number(hdr)
+      if (Number.isFinite(secs) && secs > 0) {
+        return nowMs + secs * 1000
+      }
+    } else {
+      const parsed = Date.parse(hdr)
+      if (Number.isFinite(parsed) && parsed > nowMs) {
+        return parsed
+      }
+    }
+  }
+  return undefined
+}
+
+/**
+ * Classifies whether a Gmail error is a short-term per-minute quota refusal (safe for the
+ * adaptive token-bucket pacer to smooth over and retry) vs. a non-per-minute refusal
+ * (`dailyLimitExceeded` or an explicit multi-minute/multi-hour lockout timestamp) that must
+ * escalate directly to the standard full-account lockout backoff.
+ */
+export function classifyGmailPerMinuteQuotaError(err: unknown, nowMs = Date.now()): GmailPerMinuteQuotaCheck {
+  const status = getHttpStatus(err)
+  const reasons = getErrorReasons(err)
+  const joined = collectErrorStrings(err).join(' ')
+  const lower = joined.toLowerCase()
+
+  if (reasons.includes('dailylimitexceeded') || /\bdaily\s+(?:user\s+)?limit\b/i.test(joined)) {
+    return { isPerMinute: false }
+  }
+
+  const hasRateReason = reasons.some((r) => RATE_LIMIT_REASONS.has(r))
+  const hasRateText =
+    lower.includes('user-rate limit exceeded') ||
+    lower.includes('rate limit exceeded') ||
+    lower.includes('too many requests') ||
+    lower.includes('quota exceeded')
+
+  const isRateLimit =
+    status === 429 || (status === 403 && (hasRateReason || hasRateText)) || hasRateReason || hasRateText
+  if (!isRateLimit) {
+    return { isPerMinute: false }
+  }
+
+  const explicitRetryAfterMs = getExplicitGmailRetryAfterMs(err, nowMs)
+  if (explicitRetryAfterMs !== undefined && explicitRetryAfterMs - nowMs > MAX_PER_MINUTE_EXPLICIT_WAIT_MS) {
+    // Explicit long server lockout (e.g. 15 min / 4 hour Retry-After): obey via full-account backoff
+    return { isPerMinute: false, explicitRetryAfterMs }
+  }
+
+  return { isPerMinute: true, explicitRetryAfterMs }
+}
+
+interface PacerRuntime {
+  now: () => number
+  sleep: (ms: number) => Promise<void>
+}
+
+const defaultPacerRuntime: PacerRuntime = {
+  now: () => Date.now(),
+  sleep: (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+let activePacerRuntime: PacerRuntime = defaultPacerRuntime
+
+/** Overrides clock/sleep for deterministic unit tests; pass null to restore defaults. */
+export function setGmailQuotaPacerRuntimeForTests(runtime: Partial<PacerRuntime> | null): void {
+  activePacerRuntime = runtime
+    ? {
+        now: runtime.now ?? defaultPacerRuntime.now,
+        sleep: runtime.sleep ?? defaultPacerRuntime.sleep
+      }
+    : defaultPacerRuntime
+}
+
+export function getGmailQuotaPacerNowMs(): number {
+  return activePacerRuntime.now()
+}
+
+export class GmailQuotaPacer {
+  private active = false
+  private tokens: number
+  private lastRefillMs: number
+  private blockedUntilMs = 0
+  private chain: Promise<void> = Promise.resolve()
+  private readonly capacity: number
+  private readonly refillPerMs: number
+
+  constructor(
+    unitsPerMinute = GMAIL_PACED_UNITS_PER_MINUTE,
+    windowMs = GMAIL_PACER_WINDOW_MS
+  ) {
+    this.capacity = unitsPerMinute
+    this.refillPerMs = unitsPerMinute / windowMs
+    this.tokens = unitsPerMinute
+    this.lastRefillMs = activePacerRuntime.now()
+  }
+
+  isActive(): boolean {
+    return this.active
+  }
+
+  getAvailableTokens(): number {
+    this.refill(activePacerRuntime.now())
+    return this.tokens
+  }
+
+  private refill(nowMs: number): void {
+    if (nowMs > this.lastRefillMs) {
+      const elapsed = nowMs - this.lastRefillMs
+      this.tokens = Math.min(this.capacity, this.tokens + elapsed * this.refillPerMs)
+      this.lastRefillMs = nowMs
+    }
+  }
+
+  /**
+   * Activates adaptive pacing after a per-minute quota refusal, draining the bucket and
+   * recording any server-supplied Retry-After / cooldown floor.
+   */
+  activateOnQuotaRefusal(waitUntilMs: number): void {
+    const nowMs = activePacerRuntime.now()
+    this.active = true
+    this.tokens = 0
+    this.lastRefillMs = nowMs
+    if (waitUntilMs > this.blockedUntilMs) {
+      this.blockedUntilMs = waitUntilMs
+    }
+  }
+
+  /**
+   * Waits for `units` quota tokens when the pacer is active. When inactive, returns immediately
+   * with zero delay so older higher-quota accounts are never pre-paced.
+   */
+  async acquire(units: number): Promise<void> {
+    if (!this.active) return
+    const cost = Math.max(1, Math.min(units, this.capacity))
+    const run = async (): Promise<void> => {
+      if (!this.active) return
+      let nowMs = activePacerRuntime.now()
+      if (this.blockedUntilMs > nowMs) {
+        const waitMs = this.blockedUntilMs - nowMs
+        await activePacerRuntime.sleep(waitMs)
+        nowMs = activePacerRuntime.now()
+        this.lastRefillMs = Math.max(this.lastRefillMs, nowMs)
+      }
+      this.refill(nowMs)
+      if (this.tokens < cost) {
+        const deficit = cost - this.tokens
+        const waitMs = Math.ceil(deficit / this.refillPerMs)
+        await activePacerRuntime.sleep(waitMs)
+        nowMs = activePacerRuntime.now()
+        this.refill(nowMs)
+      }
+      this.tokens = Math.max(0, this.tokens - cost)
+    }
+    const next = this.chain.then(run, run)
+    this.chain = next.catch(() => undefined)
+    return next
+  }
+}
+
+const pacersByAccount = new Map<string, GmailQuotaPacer>()
+
+export function getGmailQuotaPacer(accountId: string): GmailQuotaPacer {
+  let pacer = pacersByAccount.get(accountId)
+  if (!pacer) {
+    pacer = new GmailQuotaPacer()
+    pacersByAccount.set(accountId, pacer)
+  }
+  return pacer
+}
+
+export function isGmailQuotaPacerActive(accountId: string): boolean {
+  return pacersByAccount.get(accountId)?.isActive() ?? false
+}
+
+export function resetGmailQuotaPacers(accountId?: string): void {
+  if (accountId) {
+    pacersByAccount.delete(accountId)
+  } else {
+    pacersByAccount.clear()
+  }
+}
+
+/**
+ * Executes a Gmail API request under the account's adaptive quota pacer:
+ * - Runs at full speed with zero delay until Gmail returns a per-minute quota refusal.
+ * - On the first per-minute quota refusal, activates the 5,400 units / 60s token bucket for
+ *   that account, honors any explicit short `Retry-After`, and retries up to `maxRetries` times
+ *   without escalating the 2/5/15/30-min full-account lockout backoff.
+ * - Non-per-minute refusals (`dailyLimitExceeded`, explicit multi-minute lockouts) rethrow
+ *   immediately so standard lockout backoff handles them.
+ */
+export async function runWithGmailQuotaPacer<T>(
+  accountId: string,
+  units: number,
+  fn: () => Promise<T>,
+  opts?: { maxRetries?: number }
+): Promise<T> {
+  const pacer = getGmailQuotaPacer(accountId)
+  const maxRetries = opts?.maxRetries ?? MAX_PACER_RETRIES
+
+  for (let attempt = 0; ; attempt += 1) {
+    await pacer.acquire(units)
+    try {
+      return await fn()
+    } catch (err) {
+      const nowMs = activePacerRuntime.now()
+      const check = classifyGmailPerMinuteQuotaError(err, nowMs)
+      if (!check.isPerMinute || attempt >= maxRetries) {
+        throw err
+      }
+      const backoffMs = Math.min(DEFAULT_PACER_RETRY_CAP_MS, DEFAULT_PACER_RETRY_BASE_MS * Math.pow(2, attempt))
+      const waitUntilMs =
+        check.explicitRetryAfterMs !== undefined
+          ? Math.max(check.explicitRetryAfterMs, nowMs + 500)
+          : nowMs + backoffMs
+      pacer.activateOnQuotaRefusal(waitUntilMs)
+    }
+  }
+}

@@ -1785,8 +1785,10 @@ function registerIpc(): void {
         bodyText: string
         attachments?: ComposerAttachment[]
         quotedMessageJson?: string
+        quotedMessageUnchanged?: boolean
+        quotedMessageHash?: string
       }
-    ): Promise<{ ok: boolean; autosave?: ComposerAutosave; error?: string }> => {
+    ): Promise<{ ok: boolean; id?: string; updatedAt?: number; needsFullQuote?: boolean; error?: string }> => {
       if (!input || typeof input.draftKey !== 'string' || !input.draftKey || typeof input.accountId !== 'string' || !input.accountId) {
         return { ok: false, error: 'Invalid composer autosave payload.' }
       }
@@ -1795,7 +1797,7 @@ function registerIpc(): void {
       }
       const attCheck = await sanitizeOutgoingAttachments(input.attachments)
       if (!attCheck.ok) return { ok: false, error: attCheck.error }
-      const autosave = db.upsertComposerAutosave({
+      const saved = db.upsertComposerAutosaveCompact({
         draftKey: input.draftKey,
         accountId: input.accountId,
         to: Array.isArray(input.to) ? input.to.map(String) : [],
@@ -1805,13 +1807,19 @@ function registerIpc(): void {
         bodyHtml: typeof input.bodyHtml === 'string' ? input.bodyHtml : '',
         bodyText: typeof input.bodyText === 'string' ? input.bodyText : '',
         attachments: attCheck.attachments,
-        quotedMessageJson: typeof input.quotedMessageJson === 'string' ? input.quotedMessageJson : undefined
+        quotedMessageJson: typeof input.quotedMessageJson === 'string' ? input.quotedMessageJson : undefined,
+        quotedMessageUnchanged: input.quotedMessageUnchanged === true,
+        quotedMessageHash: typeof input.quotedMessageHash === 'string' ? input.quotedMessageHash : undefined
       })
+      if (!saved.ok) {
+        return { ok: false, needsFullQuote: saved.needsFullQuote }
+      }
       const localPaths = attCheck.attachments
         .map((a) => a.localPath)
         .filter((p): p is string => Boolean(p))
       db.replaceDraftAttachmentPaths(`autosave:${input.draftKey}`, input.accountId, localPaths)
-      return { ok: true, autosave }
+      // Return compact metadata only — never echo multi-MB draft/quoted HTML back across IPC
+      return { ok: true, id: saved.id, updatedAt: saved.updatedAt }
     }
   )
 
