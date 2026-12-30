@@ -12,7 +12,8 @@ const mockFeeds = vi.hoisted(() => [] as Array<{ id: string; name: string; url: 
 const pendingQueue = vi.hoisted(() => [] as Array<Record<string, unknown>>)
 const completedIds = vi.hoisted(() => [] as string[])
 const failedPermanentIds = vi.hoisted(() => [] as Array<{ id: string; err: string }>)
-const retriedIds = vi.hoisted(() => [] as Array<{ id: string; err: string }>)
+const upsertedFeeds = vi.hoisted(() => [] as Array<Record<string, unknown>>)
+const retriedIds = vi.hoisted(() => [] as Array<{ id: string; err: string; throttleMs?: number }>)
 const updatedByRemote = vi.hoisted(() => [] as Array<Record<string, unknown>>)
 
 vi.mock('expo-auth-session', () => ({ refreshAsync: vi.fn() }))
@@ -40,12 +41,12 @@ vi.mock('../apps/mobile/src/db/mobileDatabase', () => ({
   upsertCalendarEvents: (rows: Array<Record<string, unknown>>) => void upsertedEvents.push(...rows),
   deleteCalendarEventById: (id: string) => void deletedEventIds.push(id),
   pruneCalendarEvents: (...args: unknown[]) => void prunedEvents.push(args),
-  upsertCalendarFeed: () => undefined,
+  upsertCalendarFeed: (feed: Record<string, unknown>) => void upsertedFeeds.push(feed),
   listPendingQueueForAccount: (accId: string) => pendingQueue.filter((q) => q.accountId === accId),
   markQueueItemComplete: (id: string) => void completedIds.push(id),
   markQueueItemFailedPermanently: (id: string, err: string) => void failedPermanentIds.push({ id, err }),
-  markQueueItemRetry: (id: string, _attempts: number, err: string) => {
-    retriedIds.push({ id, err })
+  markQueueItemRetry: (id: string, _attempts: number, err: string, opts?: { throttleMs?: number }) => {
+    retriedIds.push({ id, err, throttleMs: opts?.throttleMs })
     return false
   },
   updateMessagesByRemoteId: (_accId: string, list: Array<Record<string, unknown>>) => {
@@ -122,6 +123,7 @@ beforeEach(() => {
   kv.clear()
   nativeGet.mockReset()
   upsertedEvents.length = 0
+  upsertedFeeds.length = 0
   deletedEventIds.length = 0
   prunedEvents.length = 0
   mockAccounts.length = 0
@@ -165,8 +167,9 @@ describe('Parallel incremental Calendar sync (Google syncToken, MS delta, ICS ET
 
     vi.stubGlobal(
       'fetch',
-      vi.fn(async (input: unknown) => {
+      vi.fn(async (input: unknown, init?: RequestInit) => {
         const url = String(input)
+        const headers = new Headers(init?.headers)
         seenUrls.push(url)
         inFlight++
         if (inFlight > maxInFlight) maxInFlight = inFlight
@@ -175,6 +178,8 @@ describe('Parallel incremental Calendar sync (Google syncToken, MS delta, ICS ET
 
         if (url.includes('googleapis.com')) {
           if (pass === 1) {
+            // Google Calendar v3 omits nextSyncToken if orderBy=startTime is passed
+            expect(url).not.toContain('orderBy=')
             return jsonResp({
               items: [{ id: 'ge1', summary: 'G Meet', start: { dateTime: '2027-01-10T10:00:00Z' } }],
               nextSyncToken: 'g-sync-tok-1'
@@ -186,12 +191,32 @@ describe('Parallel incremental Calendar sync (Google syncToken, MS delta, ICS ET
           return jsonResp({ items: [], nextSyncToken: 'g-sync-tok-2' })
         }
 
-        // Microsoft calendarView/delta with $select
+        // Microsoft calendarView/delta uses Prefer: odata.maxpagesize (no unsupported $select/$top)
+        // and resolves recurring occurrences from their seriesMaster
+        expect(headers.get('Prefer')).toBe('odata.maxpagesize=250')
         if (pass === 1) {
           expect(url).toContain('/me/calendarView/delta?')
-          expect(url).toContain('$select=id,subject,bodyPreview,location,start,end,isAllDay,onlineMeeting,attendees')
+          expect(url).not.toContain('$select=')
+          expect(url).not.toContain('$top=')
           return jsonResp({
-            value: [{ id: 'me1', subject: 'M Meet', start: { dateTime: '2027-01-10T11:00:00Z' } }],
+            value: [
+              {
+                id: 'master-1',
+                type: 'seriesMaster',
+                subject: 'Weekly Standup',
+                bodyPreview: 'Team status',
+                location: { displayName: 'Room 4' },
+                onlineMeeting: { joinUrl: 'https://teams.microsoft.com/l/meetup-join/standup' },
+                attendees: [{ emailAddress: { name: 'Pat', address: 'pat@example.com' } }]
+              },
+              {
+                id: 'occ-1',
+                type: 'occurrence',
+                seriesMasterId: 'master-1',
+                start: { dateTime: '2027-01-10T11:00:00Z' },
+                end: { dateTime: '2027-01-10T11:30:00Z' }
+              }
+            ],
             '@odata.deltaLink': 'https://graph.microsoft.com/v1.0/me/calendarView/delta?$deltatoken=ms-tok-1'
           })
         }
@@ -215,20 +240,47 @@ describe('Parallel incremental Calendar sync (Google syncToken, MS delta, ICS ET
       return { status: 304, location: null, body: '', etag: '"v1"' }
     })
 
-    // Pass 1: full sync across all 3 sources concurrently
+    // Pass 1: full sync across all 3 sources concurrently; occurrence inherits seriesMaster subject & location
     const r1 = await syncAllCalendars()
     expect(r1).toEqual({ synced: 3, errors: [] })
     expect(maxInFlight).toBe(3)
     expect(upsertedEvents).toHaveLength(3)
+    const msOcc = upsertedEvents.find((e) => e.id === 'mscal|m1|occ-1')
+    expect(msOcc).toMatchObject({
+      title: 'Weekly Standup',
+      description: 'Team status',
+      location: 'Room 4',
+      meetingUrl: 'https://teams.microsoft.com/l/meetup-join/standup'
+    })
+    // seriesMaster template itself is not stored as an event row
+    expect(upsertedEvents.find((e) => e.id === 'mscal|m1|master-1')).toBeUndefined()
 
-    // Pass 2: incremental Google + Microsoft delta + ICS 304 -> 0 SQLite writes!
+    // Pass 2: incremental Google + Microsoft delta + ICS 304 -> 0 event writes, but ICS lastSyncAt refreshed!
     pass = 2
     upsertedEvents.length = 0
+    upsertedFeeds.length = 0
     prunedEvents.length = 0
     const r2 = await syncAllCalendars()
     expect(r2).toEqual({ synced: 0, errors: [] })
     expect(upsertedEvents).toHaveLength(0)
     expect(prunedEvents).toHaveLength(0)
+    expect(upsertedFeeds).toHaveLength(1)
+    expect(typeof upsertedFeeds[0].lastSyncAt).toBe('number')
+
+    // Pass 3: simulate UTC day rollover for ICS cursor -> drops validators & bodySha256 and re-parses rolling window!
+    kv.set(
+      'calSync:ics:ics1',
+      JSON.stringify({ url: 'https://cal.example.com/team.ics', windowDay: '2020-01-01', etag: '"v1"', bodySha256: 'stale' })
+    )
+    let pass3Cond: unknown = 'not-called'
+    nativeGet.mockImplementationOnce(async (_url: string, _max: number, _to: number, _pub: boolean, cond?: unknown) => {
+      pass3Cond = cond
+      return { status: 200, location: null, body: icsSample('ICS Rolled Over'), etag: '"v1"' }
+    })
+    const r3 = await syncAllCalendars()
+    expect(pass3Cond).toBeUndefined()
+    expect(r3.synced).toBe(1)
+    expect(upsertedEvents.map((e) => e.title)).toEqual(['ICS Rolled Over'])
   })
 
   it('automatically resets and falls back to full sync on HTTP 410 and when the anchored rolling window shifts by a day', async () => {
@@ -365,15 +417,20 @@ describe('Microsoft Graph $batch bulk mutations, $top=200 + inline headers, and 
 
     const res = await flushAccountQueue('m1')
 
-    // Wave 1: 40 distinct threads -> 2 $batch POSTs of 20; Wave 2: 1 $batch POST for t-0 trash
+    // Wave 1: 40 distinct threads -> 2 $batch POSTs of 20 (with 4-lane dependsOn); Wave 2: 1 $batch POST for t-0 trash
     expect(batches.map((b) => b.length)).toEqual([20, 20, 1])
+    // Verify 4-lane per-mailbox concurrency cap via dependsOn
+    expect((batches[0][0] as { dependsOn?: string[] }).dependsOn).toBeUndefined()
+    expect((batches[0][3] as { dependsOn?: string[] }).dependsOn).toBeUndefined()
+    expect((batches[0][4] as { dependsOn?: string[] }).dependsOn).toEqual(['0'])
+    expect((batches[0][5] as { dependsOn?: string[] }).dependsOn).toEqual(['1'])
     expect(batches[2][0].body).toEqual({ destinationId: 'deleteditems' })
 
-    // 38 of 40 wave-1 + 1 wave-2 = 39 flushed; msg-5 permanently failed (404); msg-6 retried (429)
+    // 38 of 40 wave-1 + 1 wave-2 = 39 flushed; msg-5 permanently failed (404); msg-6 throttled (429) with Retry-After=10s
     expect(res.flushed).toBe(39)
     expect(completedIds).toHaveLength(39)
     expect(failedPermanentIds.map((x) => x.id)).toEqual(['q-5'])
-    expect(retriedIds.map((x) => x.id)).toEqual(['q-6'])
+    expect(retriedIds).toEqual([expect.objectContaining({ id: 'q-6', throttleMs: 10_000 })])
   })
 
   it('requests $top=200, Prefer: odata.maxpagesize=200, inline internetMessageHeaders, and batches 20 headers per /$batch', async () => {

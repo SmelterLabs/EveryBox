@@ -203,8 +203,6 @@ export function parseIcsFeed(
 
 const CALENDAR_PAGE_SIZE = 250
 const MAX_CALENDAR_PAGES = 10
-const MICROSOFT_CALENDAR_SELECT =
-  'id,subject,bodyPreview,location,start,end,isAllDay,onlineMeeting,attendees'
 
 // Fallback in-memory sync cursor store when kv_settings is unavailable (e.g., partial unit-test mocks).
 const memoryCalSyncState = new Map<string, string>()
@@ -288,13 +286,16 @@ async function readCalendarPages<T, P>(
   provider: 'gmail' | 'microsoft',
   accountId: string,
   label: string,
-  read: (page: P) => { items?: T[]; next?: string; syncToken?: string }
+  read: (page: P) => { items?: T[]; next?: string; syncToken?: string },
+  extraHeaders?: Record<string, string>
 ): Promise<{ items: T[]; complete: boolean; syncToken?: string }> {
   const items: T[] = []
   let url: string | undefined = firstUrl
   let syncToken: string | undefined
   for (let page = 0; page < MAX_CALENDAR_PAGES && url; page++) {
-    const resp = await fetch(url, { headers: { Authorization: `Bearer ${token}` } })
+    const resp = await fetch(url, {
+      headers: { Authorization: `Bearer ${token}`, ...(extraHeaders || {}) }
+    })
     if (!resp.ok) {
       if (resp.status === 401) safeInvalidateOAuth(provider, accountId)
       const err = new Error(`${label} Calendar sync failed (HTTP ${resp.status})`) as Error & {
@@ -341,9 +342,10 @@ async function syncGoogleCalendar(account: StoredAccount): Promise<number> {
   }
 
   const runFetch = (incrementalToken?: string) => {
+    // Omit orderBy=startTime: Google Calendar API v3 only returns nextSyncToken when orderBy is not set.
     const baseUrl = incrementalToken
       ? `https://www.googleapis.com/calendar/v3/calendars/primary/events?singleEvents=true&syncToken=${encodeURIComponent(incrementalToken)}&maxResults=${CALENDAR_PAGE_SIZE}`
-      : `https://www.googleapis.com/calendar/v3/calendars/primary/events?singleEvents=true&orderBy=startTime&timeMin=${encodeURIComponent(timeMin)}&timeMax=${encodeURIComponent(timeMax)}&maxResults=${CALENDAR_PAGE_SIZE}`
+      : `https://www.googleapis.com/calendar/v3/calendars/primary/events?singleEvents=true&timeMin=${encodeURIComponent(timeMin)}&timeMax=${encodeURIComponent(timeMax)}&maxResults=${CALENDAR_PAGE_SIZE}`
     return readCalendarPages<GoogleEvent, GoogleEventsPage>(
       baseUrl,
       token,
@@ -439,9 +441,18 @@ async function syncGoogleCalendar(account: StoredAccount): Promise<number> {
   return rows.length + removedCount
 }
 
+interface MicrosoftSeriesMasterMeta {
+  subject?: string
+  bodyPreview?: string
+  location?: string
+  meetingUrl?: string
+  attendees?: Array<{ name?: string; email: string }>
+}
+
 interface MicrosoftCalSyncCursor {
   deltaLink?: string
   windowDay?: string
+  seriesMasters?: Record<string, MicrosoftSeriesMasterMeta>
 }
 
 async function syncMicrosoftCalendar(account: StoredAccount): Promise<number> {
@@ -457,6 +468,8 @@ async function syncMicrosoftCalendar(account: StoredAccount): Promise<number> {
 
   interface GraphEvent {
     id: string
+    type?: 'singleInstance' | 'occurrence' | 'exception' | 'seriesMaster' | string
+    seriesMasterId?: string
     subject?: string
     bodyPreview?: string
     location?: { displayName?: string }
@@ -473,8 +486,9 @@ async function syncMicrosoftCalendar(account: StoredAccount): Promise<number> {
     '@odata.deltaLink'?: string
   }
 
+  // Microsoft Graph calendarView/delta rejects $select and $top query params; use Prefer: odata.maxpagesize instead.
   const fullDeltaUrl =
-    `https://graph.microsoft.com/v1.0/me/calendarView/delta?startDateTime=${encodeURIComponent(startIso)}&endDateTime=${encodeURIComponent(endIso)}&$top=${CALENDAR_PAGE_SIZE}&$select=${MICROSOFT_CALENDAR_SELECT}`
+    `https://graph.microsoft.com/v1.0/me/calendarView/delta?startDateTime=${encodeURIComponent(startIso)}&endDateTime=${encodeURIComponent(endIso)}`
 
   const runFetch = (startUrl: string) =>
     readCalendarPages<GraphEvent, GraphCalPage>(
@@ -493,7 +507,8 @@ async function syncMicrosoftCalendar(account: StoredAccount): Promise<number> {
           throw new Error('Refused to send the Microsoft sign-in to an address outside Microsoft Graph')
         }
         return { items: page.value, next, syncToken: delta }
-      }
+      },
+      { Prefer: `odata.maxpagesize=${CALENDAR_PAGE_SIZE}` }
     )
 
   let isIncremental = canUseIncremental
@@ -515,10 +530,35 @@ async function syncMicrosoftCalendar(account: StoredAccount): Promise<number> {
     result = await runFetch(fullDeltaUrl)
   }
 
+  const seriesMasters: Record<string, MicrosoftSeriesMasterMeta> =
+    isIncremental && saved?.seriesMasters ? { ...saved.seriesMasters } : {}
+
+  // First pass: capture/update seriesMaster templates so occurrences can inherit omitted fields
+  for (const item of result.items) {
+    if (!item.id || item.type !== 'seriesMaster') continue
+    if (item['@removed']) {
+      delete seriesMasters[item.id]
+      continue
+    }
+    const loc = item.location?.displayName || ''
+    const masterMeetingUrl =
+      item.onlineMeeting?.joinUrl || extractMeetingUrl(`${loc}\n${item.bodyPreview || ''}`)
+    seriesMasters[item.id] = {
+      subject: item.subject,
+      bodyPreview: item.bodyPreview,
+      location: loc || undefined,
+      meetingUrl: masterMeetingUrl || undefined,
+      attendees: (item.attendees || [])
+        .filter((a) => Boolean(a.emailAddress?.address))
+        .map((a) => ({ name: a.emailAddress?.name, email: a.emailAddress!.address! }))
+    }
+  }
+
   const rows: StoredCalendarEventRow[] = []
   let removedCount = 0
   for (const item of result.items) {
     if (!item.id) continue
+    if (item.type === 'seriesMaster') continue
     if (item['@removed']) {
       if (isIncremental) {
         safeDeleteCalendarEvent(`mscal|${account.id}|${item.id}`)
@@ -527,15 +567,21 @@ async function syncMicrosoftCalendar(account: StoredAccount): Promise<number> {
       continue
     }
     if (!item.start?.dateTime) continue
+    const master = item.seriesMasterId ? seriesMasters[item.seriesMasterId] : undefined
     // An all-day event is written as midnight UTC but means that date here
     const timeOf = (dateTime: string): number =>
       Date.parse(item.isAllDay ? `${dateTime.slice(0, 10)}T00:00:00` : dateTime.endsWith('Z') ? dateTime : `${dateTime}Z`)
     const startAt = timeOf(item.start.dateTime)
     const endAt = item.end?.dateTime ? timeOf(item.end.dateTime) : startAt + 3600_000
-    const loc = item.location?.displayName || ''
+    const loc = item.location?.displayName || master?.location || ''
+    const description = item.bodyPreview ?? master?.bodyPreview ?? ''
     const meetingUrl =
       item.onlineMeeting?.joinUrl ||
-      extractMeetingUrl(`${loc}\n${item.bodyPreview || ''}`)
+      extractMeetingUrl(`${loc}\n${description}`) ||
+      master?.meetingUrl
+    const itemAttendees = (item.attendees || [])
+      .filter((a) => Boolean(a.emailAddress?.address))
+      .map((a) => ({ name: a.emailAddress?.name, email: a.emailAddress!.address! }))
 
     rows.push({
       id: `mscal|${account.id}|${item.id}`,
@@ -543,16 +589,14 @@ async function syncMicrosoftCalendar(account: StoredAccount): Promise<number> {
       calendarId: 'primary',
       calendarName: account.name,
       remoteId: item.id,
-      title: item.subject || '(No title)',
-      description: item.bodyPreview || '',
+      title: item.subject || master?.subject || '(No title)',
+      description,
       location: loc,
       startAt,
       endAt,
       allDay: Boolean(item.isAllDay),
       meetingUrl,
-      attendees: (item.attendees || [])
-        .filter((a) => Boolean(a.emailAddress?.address))
-        .map((a) => ({ name: a.emailAddress?.name, email: a.emailAddress!.address! })),
+      attendees: itemAttendees.length > 0 ? itemAttendees : (master?.attendees || []),
       source: 'microsoft'
     })
   }
@@ -568,7 +612,11 @@ async function syncMicrosoftCalendar(account: StoredAccount): Promise<number> {
     )
   }
   if (result.complete && result.syncToken) {
-    writeCalSyncState(stateKey, { deltaLink: result.syncToken, windowDay })
+    writeCalSyncState(stateKey, {
+      deltaLink: result.syncToken,
+      windowDay,
+      ...(Object.keys(seriesMasters).length > 0 ? { seriesMasters } : {})
+    })
   }
   return rows.length + removedCount
 }
@@ -917,6 +965,7 @@ export interface MobileCalendarSyncResult {
 
 interface IcsFeedSyncCursor {
   url: string
+  windowDay?: string
   etag?: string
   lastModified?: string
   bodySha256?: string
@@ -927,8 +976,11 @@ async function syncIcsFeed(feed: StoredCalendarFeed): Promise<number> {
     throw new Error('Calendar feed URL must be a public https:// address.')
   }
   const stateKey = `calSync:ics:${feed.id}`
+  const { windowDay } = anchoredCalendarWindow()
   const savedRaw = readCalSyncState<IcsFeedSyncCursor>(stateKey)
-  const saved = savedRaw && savedRaw.url === feed.url ? savedRaw : null
+  // Drop validators and body hash when the UTC day rolls over so parseIcsFeed's rolling
+  // [-93d, +366d] date window brings newly-in-range events in and prunes expired ones.
+  const saved = savedRaw && savedRaw.url === feed.url && savedRaw.windowDay === windowDay ? savedRaw : null
   const conditional =
     saved?.etag || saved?.lastModified
       ? {
@@ -956,16 +1008,18 @@ async function syncIcsFeed(feed: StoredCalendarFeed): Promise<number> {
       : await httpsGetWithoutRedirects(resp.location, MAX_ICS_BYTES, ICS_FETCH_TIMEOUT_MS, publicOnly)
   }
 
-  // 304 Not Modified: 0 ICS parsing and 0 SQLite writes
+  // 304 Not Modified within the same UTC day: 0 ICS parsing and 0 event writes, still refresh lastSyncAt
   if (resp.status === 304) {
     if (resp.etag || resp.lastModified) {
       writeCalSyncState(stateKey, {
         url: feed.url,
+        windowDay,
         etag: resp.etag || saved?.etag,
         lastModified: resp.lastModified || saved?.lastModified,
         bodySha256: saved?.bodySha256
       })
     }
+    upsertCalendarFeed({ ...feed, lastSyncAt: Date.now() })
     return 0
   }
 
@@ -982,11 +1036,13 @@ async function syncIcsFeed(feed: StoredCalendarFeed): Promise<number> {
     if (resp.etag || resp.lastModified) {
       writeCalSyncState(stateKey, {
         url: feed.url,
+        windowDay,
         etag: resp.etag || saved.etag,
         lastModified: resp.lastModified || saved.lastModified,
         bodySha256
       })
     }
+    upsertCalendarFeed({ ...feed, lastSyncAt: Date.now() })
     return 0
   }
 
@@ -1002,6 +1058,7 @@ async function syncIcsFeed(feed: StoredCalendarFeed): Promise<number> {
   upsertCalendarFeed({ ...feed, lastSyncAt: Date.now() })
   writeCalSyncState(stateKey, {
     url: feed.url,
+    windowDay,
     ...(resp.etag ? { etag: resp.etag } : {}),
     ...(resp.lastModified ? { lastModified: resp.lastModified } : {}),
     bodySha256

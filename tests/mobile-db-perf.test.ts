@@ -741,6 +741,49 @@ describe('mobile SQLite exact parity across contacts_cache mutations and hot que
     expect(mod.searchLocalContacts('example.com', 10)).toEqual([])
   })
 
+  it('finds senders by non-maximal display names and keeps from_name/last_sent_at accurate on direct SQL DELETE via trg_contacts_ad', async () => {
+    const { mod, db } = await loadFreshMobileDb()
+    seedAccount(mod, 'acc-1', 'me@example.com')
+
+    mod.upsertSyncedThreadsAndMessages(
+      [makeThread('acc-1::t-multi', 'acc-1', { lastMessageAt: 9000 })],
+      [
+        makeMessage('acc-1|m-bob-1', 'acc-1::t-multi', 'acc-1', {
+          fromEmail: 'bob@example.com',
+          fromName: 'Bob Smith',
+          sentAt: 5000
+        }),
+        makeMessage('acc-1|m-bob-2', 'acc-1::t-multi', 'acc-1', {
+          fromEmail: 'bob@example.com',
+          fromName: 'Robert',
+          sentAt: 9000
+        })
+      ]
+    )
+
+    // MAX(from_name) is 'Robert', yet searching 'smith' MUST still find bob@example.com via search_names
+    expect(mod.searchLocalContacts('smith', 10)).toEqual([
+      { email: 'bob@example.com', name: 'Robert' }
+    ])
+    expect(mod.searchLocalContacts('robert', 10)).toEqual([
+      { email: 'bob@example.com', name: 'Robert' }
+    ])
+
+    // Direct SQL DELETE bypassing JS helpers (e.g. Gmail/IMAP syncCoordinator deletes) marks the
+    // contact dirty in O(1) via trg_contacts_ad, and searchLocalContacts flushes it accurately!
+    db.runSync('DELETE FROM messages WHERE id = ?;', ['acc-1|m-bob-2'])
+
+    expect(mod.searchLocalContacts('robert', 10)).toEqual([])
+    expect(mod.searchLocalContacts('smith', 10)).toEqual([
+      { email: 'bob@example.com', name: 'Bob Smith' }
+    ])
+    const cacheRow = db.getFirstSync<{ from_name: string; msg_count: number; last_sent_at: number; dirty: number }>(
+      'SELECT from_name, msg_count, last_sent_at, dirty FROM contacts_cache WHERE email_lower = ?;',
+      ['bob@example.com']
+    )
+    expect(cacheRow).toEqual({ from_name: 'Bob Smith', msg_count: 1, last_sent_at: 5000, dirty: 0 })
+  })
+
   it('returns exact results for listKnownMessageKeysForAccount, listInboxWithoutSenderVerdict, and reloadThreadsFromDb queries', async () => {
     const { mod } = await loadFreshMobileDb()
     seedAccount(mod, 'acc-1', 'me@example.com')

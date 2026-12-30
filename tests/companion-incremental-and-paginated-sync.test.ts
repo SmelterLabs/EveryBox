@@ -892,4 +892,163 @@ describe('Companion incremental per-conversation hash sync & 1 MiB paginated res
     expect(trackedSize).toBe(0)
     expect(trackedCount).toBe(0)
   })
+
+  it('never empties local inbox on a second needKnownMessages reply and answers repeated final-page cursor idempotently', async () => {
+    for (let i = 0; i < 4; i++) {
+      addDesktopMessage(desktopDb, 'acc-1', `keep-${i}`, {
+        subject: `Keep Inbox ${i}`,
+        bodyText: 'K'.repeat(300_000),
+        bodyHtml: ''
+      })
+    }
+    const { creds, account } = await pairMobileAccount('mob-1', 'acc-1')
+
+    // Complete initial paginated sync so 4 inbox threads exist locally
+    await syncSingleAccount(account, false, false)
+    const inboxBefore = mobileDb
+      .getMobileDb()
+      .getAllSync<{ id: string }>("SELECT id FROM threads WHERE account_id = ? AND folder_role = 'inbox';", ['mob-1'])
+    expect(inboxBefore).toHaveLength(4)
+
+    // Inject two consecutive needKnownMessages replies in a single sync pass:
+    // syncSingleAccount MUST throw rather than falling through to reconcileInboxThreads([])!
+    const { sealCompanionReply } = await import('../packages/shared/src/companion')
+    postInterceptor.fn = async (_url, json) => {
+      const envelope = JSON.parse(json)
+      return {
+        status: 200,
+        body: JSON.stringify(
+          sealCompanionReply(
+            creds.key,
+            envelope.n,
+            {
+              status: 200,
+              body: {
+                ok: true,
+                unchanged: false,
+                needKnownMessages: true,
+                threads: [],
+                calendarEvents: [],
+                calendarSynced: false,
+                incrementalCapable: true
+              }
+            },
+            random
+          )
+        )
+      }
+    }
+
+    await expect(syncSingleAccount(account, false, false)).rejects.toThrow(/reset sync state/i)
+    postInterceptor.fn = null
+
+    // Every local inbox thread MUST still be in inbox (0 threads archived!)
+    const inboxAfter = mobileDb
+      .getMobileDb()
+      .getAllSync<{ id: string }>("SELECT id FROM threads WHERE account_id = ? AND folder_role = 'inbox';", ['mob-1'])
+    expect(inboxAfter).toHaveLength(4)
+
+    // Also verify desktop answers a repeated final-page cursor idempotently instead of needKnownMessages
+    const page0 = await callDesktopDirect(creds, '/sync', {
+      accountId: 'acc-1',
+      includeCalendar: false,
+      pageBytes: 400_000
+    })
+    expect(page0.json.hasMore).toBe(true)
+    let cursor = String(page0.json.nextCursor)
+    let lastCursor = cursor
+    let finalRes = page0
+    while (finalRes.json.hasMore) {
+      lastCursor = cursor
+      finalRes = await callDesktopDirect(creds, '/sync', {
+        accountId: 'acc-1',
+        includeCalendar: false,
+        pageBytes: 400_000,
+        cursor,
+        omitKnownMessages: true
+      })
+      if (finalRes.json.nextCursor) cursor = String(finalRes.json.nextCursor)
+    }
+    expect(finalRes.json.hasMore).toBe(false)
+    expect(typeof finalRes.json.mailSyncToken).toBe('string')
+
+    // Replaying the final-page cursor returns the completed final reply idempotently (not needKnownMessages)
+    const replay = await callDesktopDirect(creds, '/sync', {
+      accountId: 'acc-1',
+      includeCalendar: false,
+      pageBytes: 400_000,
+      cursor: lastCursor,
+      omitKnownMessages: true
+    })
+    expect(replay.status).toBe(200)
+    expect(replay.json.needKnownMessages).toBeUndefined()
+    expect(replay.json.hasMore).toBe(false)
+    expect(replay.json.mailSyncToken).toBe(finalRes.json.mailSyncToken)
+  })
+
+  it('giant-thread continuation uses a sequence cursor so retrying an uncommitted page still delivers full bodies', async () => {
+    // One giant conversation with 16 x 900 KB messages (> 12 MiB REPLY_MAIL_MAX so page 0 stops with processedCount === 0)
+    const bigBody = 'G'.repeat(900_000)
+    for (let i = 0; i < 16; i++) {
+      addDesktopMessage(desktopDb, 'acc-1', 'giant-thread', {
+        id: `acc-1|giant-m-${String(i).padStart(2, '0')}`,
+        subject: 'Giant Conversation',
+        bodyText: `${bigBody}-${i}`,
+        bodyHtml: ''
+      })
+    }
+    const { creds } = await pairMobileAccount('mob-1', 'acc-1')
+
+    // Page 0 returns part 1 of giant-thread with cursor `sid:0:1`
+    const p0 = await callDesktopDirect(creds, '/sync', {
+      accountId: 'acc-1',
+      includeCalendar: false,
+      pageBytes: 1024 * 1024
+    })
+    expect(p0.status).toBe(200)
+    expect(p0.json.hasMore).toBe(true)
+    const cursor1 = String(p0.json.nextCursor)
+    const parts1 = cursor1.split(':')
+    expect(parts1).toHaveLength(3)
+    expect(parts1[1]).toBe('0') // stayed on thread 0
+    expect(parts1[2]).toBe('1') // advanced pageSeq to 1
+    const p0Msgs = ((p0.json.threads as Array<{ messages: Array<{ id: string; bodyOmitted: boolean; bodyText: string }> }>)[0]?.messages) || []
+    expect(p0Msgs.length).toBeGreaterThan(0)
+    expect(p0Msgs.length).toBeLessThan(16)
+    expect(p0Msgs.every((m) => !m.bodyOmitted && m.bodyText.length > 0)).toBe(true)
+
+    // Advance to page 1 (confirming p0 was stored) -> returns cursor `sid:0:2` or final page with the remaining messages
+    const p1 = await callDesktopDirect(creds, '/sync', {
+      accountId: 'acc-1',
+      includeCalendar: false,
+      pageBytes: 1024 * 1024,
+      cursor: cursor1,
+      omitKnownMessages: true
+    })
+    expect(p1.status).toBe(200)
+    const p1Delivered = ((p1.json.threads as Array<{ messages: Array<{ id: string; bodyOmitted: boolean; bodyText: string }> }>)[0]?.messages || [])
+      .filter((m) => !m.bodyOmitted)
+    expect(p1Delivered.length).toBeGreaterThan(0)
+
+    // If p1's reply had been lost and the phone retried `cursor1` again (before advancing), it must STILL get full bodies!
+    // Test with a fresh session where page 0's cursor is retried with pageSeq=0 (uncommitted)
+    const freshP0 = await callDesktopDirect(creds, '/sync', {
+      accountId: 'acc-1',
+      includeCalendar: false,
+      pageBytes: 1024 * 1024
+    })
+    const freshCursor1 = String(freshP0.json.nextCursor)
+    const freshSid = freshCursor1.split(':')[0]
+    // Simulate retrying page 0 before advancing to seq 1 (requesting seq 0 on same session)
+    const retryP0 = await callDesktopDirect(creds, '/sync', {
+      accountId: 'acc-1',
+      includeCalendar: false,
+      pageBytes: 1024 * 1024,
+      cursor: `${freshSid}:0:0`,
+      omitKnownMessages: true
+    })
+    const retryMsgs = ((retryP0.json.threads as Array<{ messages: Array<{ id: string; bodyOmitted: boolean; bodyText: string }> }>)[0]?.messages || [])
+    expect(retryMsgs.length).toBeGreaterThan(0)
+    expect(retryMsgs.every((m) => !m.bodyOmitted && m.bodyText.length > 0)).toBe(true)
+  })
 })

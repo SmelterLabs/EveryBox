@@ -136,11 +136,15 @@ vi.mock('../apps/mobile/src/sync/gmailRest', () => ({
 }))
 
 const {
+  askCompanionAssistant,
   companionSecretKey,
+  createCompanionReminder,
   listCompanionFolders,
   moveCompanionThreads,
   resetBridgeUrlCacheForTesting,
-  sendCompanionMessage
+  sendCompanionMessage,
+  syncCompanionAccount,
+  uploadCompanionAttachmentChunk
 } = await import('../apps/mobile/src/sync/companionClient')
 const { downloadAttachment } = await import('../apps/mobile/src/data/attachmentFiles')
 
@@ -302,6 +306,49 @@ describe('Companion Happy Eyeballs failover', () => {
     ).rejects.toThrow(/did not confirm it in time/i)
 
     expect(postCalls.filter((c) => c.path === '/send')).toHaveLength(1)
+  })
+
+  it('delivers slow (>300ms) non-idempotent & heavy calls (/reminders/create, /assistant/ask, /attachment/upload, /sync) ONCE when two live addresses exist', async () => {
+    const LIVE_LAN = 'http://192.168.1.50:47832'
+    const TWO_LIVE_URLS = `${LIVE_LAN},${LIVE_VPN}`
+
+    postHandler.fn = (url, rawBody, _c, _t, _m, id) => {
+      const req = openCompanionRequest(JSON.parse(rawBody), () => DEVICE_SECRET, Date.now())!
+      postCalls.push({ url, path: req.path, body: req.body, nonce: id })
+      if (req.path === '/accounts') {
+        return Promise.resolve(sealOk(req.nonce, { accounts: [] }))
+      }
+      // Simulate a slow desktop response (> 400 ms, exceeding the 300 ms stagger) on BOTH live addresses
+      return new Promise((resolve) => {
+        setTimeout(() => {
+          if (req.path === '/reminders/create') {
+            resolve(sealOk(req.nonce, { reminder: { id: 'rem-1', title: 'Call back', dueAt: 123 } }))
+          } else if (req.path === '/assistant/ask') {
+            resolve(sealOk(req.nonce, { answer: { answer: 'Done', referencedThreadIds: [], referencedEventIds: [] } }))
+          } else if (req.path === '/attachment/upload') {
+            resolve(sealOk(req.nonce, { received: 10 }))
+          } else {
+            resolve(sealOk(req.nonce, { unchanged: true, mailSyncToken: 'tok-1', threads: [], inboxThreadIds: [] }))
+          }
+        }, 420)
+      })
+    }
+
+    const account = makeAccount(TWO_LIVE_URLS)
+    await createCompanionReminder(account, { title: 'Call back', dueAt: Date.now() + 60_000 })
+    await askCompanionAssistant(account, { question: 'Summarize', history: [], desktopAccountIds: ['desk-acc-1'] })
+    await uploadCompanionAttachmentChunk(account, 'upload-slow-1', 0, Buffer.alloc(10).toString('base64'))
+    await syncCompanionAccount({
+      mobileAccountId: 'comp-1',
+      baseUrl: TWO_LIVE_URLS,
+      desktopAccountId: 'desk-acc-1'
+    })
+
+    // Each non-idempotent / heavy endpoint must execute EXACTLY ONCE on the desktop (never raced to both URLs!)
+    expect(postCalls.filter((c) => c.path === '/reminders/create')).toHaveLength(1)
+    expect(postCalls.filter((c) => c.path === '/assistant/ask')).toHaveLength(1)
+    expect(postCalls.filter((c) => c.path === '/attachment/upload')).toHaveLength(1)
+    expect(postCalls.filter((c) => c.path === '/sync')).toHaveLength(1)
   })
 })
 

@@ -236,26 +236,72 @@ export const MICROSOFT_AUTH_SERVER = ''
 
 /** Microsoft Graph JSON batching allows up to 20 subrequests per POST. */
 export const GRAPH_BATCH_LIMIT = 20
+/** Microsoft Graph limits concurrent mailbox requests to 4; chain lanes with `dependsOn` inside each 20-item batch. */
+const GRAPH_MAILBOX_CONCURRENCY = 4
+const GRAPH_THROTTLE_RETRY_MAX_MS = 5_000
+
+function parseRetryAfterMs(headers?: Record<string, string>): number | undefined {
+  if (!headers) return undefined
+  const raw = headers['Retry-After'] ?? headers['retry-after']
+  if (!raw) return undefined
+  const sec = Number.parseInt(raw, 10)
+  return Number.isFinite(sec) && sec > 0 ? sec * 1000 : undefined
+}
+
+const sleepMs = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms))
 
 /**
  * What Microsoft says about the senders of messages, as `judgeSender` reads it; '' for one that is gone. Asked
  * for on its own: the inbox feed of an account keeps the fields it was started with.
+ * Uses 4 parallel `dependsOn` lanes inside each 20-item `$batch` to respect Microsoft's 4-concurrent-requests
+ * per-mailbox limit, and retries any 424 (failed dependency) or 429 (throttled) subrequests cleanly.
  */
 export async function fetchMicrosoftSenderHeaders(accountId: string, remoteIds: string[]): Promise<Map<string, string>> {
   const found = new Map<string, string>()
-  for (let i = 0; i < remoteIds.length; i += GRAPH_BATCH_LIMIT) {
-    const ids = remoteIds.slice(i, i + GRAPH_BATCH_LIMIT)
+
+  const runChunk = async (ids: string[], allowRetry: boolean): Promise<void> => {
+    if (ids.length === 0) return
     const { responses } = await graphFetch<{
-      responses?: Array<{ id: string; status: number; body?: { internetMessageHeaders?: Array<{ name?: string; value?: string }> } }>
+      responses?: Array<{
+        id: string
+        status: number
+        headers?: Record<string, string>
+        body?: { internetMessageHeaders?: Array<{ name?: string; value?: string }> }
+      }>
     }>(accountId, 'https://graph.microsoft.com/v1.0/$batch', {
       method: 'POST',
       body: JSON.stringify({
-        requests: ids.map((id, n) => ({ id: String(n), method: 'GET', url: `/me/messages/${encodeURIComponent(id)}?$select=internetMessageHeaders` }))
+        requests: ids.map((id, n) => ({
+          id: String(n),
+          method: 'GET',
+          url: `/me/messages/${encodeURIComponent(id)}?$select=internetMessageHeaders`,
+          ...(n >= GRAPH_MAILBOX_CONCURRENCY ? { dependsOn: [String(n - GRAPH_MAILBOX_CONCURRENCY)] } : {})
+        }))
       })
     })
+    const retryIds: string[] = []
+    let maxRetryAfterMs = 0
     for (const r of responses || []) {
-      if (r.status === 200 || r.status === 404) found.set(ids[Number(r.id)], headerLines(r.body?.internetMessageHeaders))
+      const targetId = ids[Number(r.id)]
+      if (!targetId) continue
+      if (r.status === 200 || r.status === 404) {
+        found.set(targetId, headerLines(r.body?.internetMessageHeaders))
+      } else if (allowRetry && (r.status === 429 || r.status === 424 || r.status === 503)) {
+        retryIds.push(targetId)
+        const wait = parseRetryAfterMs(r.headers) ?? (r.status === 429 ? 1_000 : 0)
+        if (wait > maxRetryAfterMs) maxRetryAfterMs = wait
+      }
     }
+    if (allowRetry && retryIds.length > 0) {
+      if (maxRetryAfterMs > 0) {
+        await sleepMs(Math.min(GRAPH_THROTTLE_RETRY_MAX_MS, maxRetryAfterMs))
+      }
+      await runChunk(retryIds, false)
+    }
+  }
+
+  for (let i = 0; i < remoteIds.length; i += GRAPH_BATCH_LIMIT) {
+    await runChunk(remoteIds.slice(i, i + GRAPH_BATCH_LIMIT), true)
   }
   return found
 }
@@ -344,7 +390,9 @@ function buildGraphMutationSubrequest(
 
 /**
  * Executes a wave of non-send Microsoft Graph mail mutations via `/v1.0/$batch` (up to 20 per POST),
- * returning an individual status/outcome per item so partial 404/429 responses are handled per item.
+ * capping per-mailbox concurrency to 4 via `dependsOn` lanes and re-running any `424 Failed Dependency`
+ * items caused by an earlier item's `404` in the same lane. Returns an individual status/outcome per item
+ * so partial 404/429 responses (with `retryAfterMs`) are handled per item.
  */
 export async function applyMicrosoftMutationsBatch(
   accountId: string,
@@ -353,11 +401,12 @@ export async function applyMicrosoftMutationsBatch(
   const outcomes = new Map<string, MicrosoftBatchMutationOutcome>()
   if (mutations.length === 0) return outcomes
 
-  for (let offset = 0; offset < mutations.length; offset += GRAPH_BATCH_LIMIT) {
-    const chunk = mutations.slice(offset, offset + GRAPH_BATCH_LIMIT)
-    const requests = chunk.map((m, idx) =>
-      buildGraphMutationSubrequest(String(idx), m.action, m.remoteId)
-    )
+  const executeChunk = async (chunk: MicrosoftBatchMutationItem[], allowDepRetry: boolean): Promise<void> => {
+    if (chunk.length === 0) return
+    const requests = chunk.map((m, idx) => ({
+      ...buildGraphMutationSubrequest(String(idx), m.action, m.remoteId),
+      ...(idx >= GRAPH_MAILBOX_CONCURRENCY ? { dependsOn: [String(idx - GRAPH_MAILBOX_CONCURRENCY)] } : {})
+    }))
     const res = await graphFetch<{
       responses?: Array<{
         id: string
@@ -370,11 +419,15 @@ export async function applyMicrosoftMutationsBatch(
       body: JSON.stringify({ requests })
     })
 
-    const byId = new Map<string, { status: number; headers?: Record<string, string>; body?: { error?: { message?: string; code?: string } } }>()
+    const byId = new Map<
+      string,
+      { status: number; headers?: Record<string, string>; body?: { error?: { message?: string; code?: string } } }
+    >()
     for (const r of res.responses || []) {
       byId.set(String(r.id), r)
     }
 
+    const depFailedItems: MicrosoftBatchMutationItem[] = []
     for (let idx = 0; idx < chunk.length; idx++) {
       const item = chunk[idx]
       const r = byId.get(String(idx))
@@ -387,13 +440,12 @@ export async function applyMicrosoftMutationsBatch(
         })
         continue
       }
-      const ok = r.status >= 200 && r.status < 300
-      let retryAfterMs: number | undefined
-      if (r.status === 429 || r.status === 503) {
-        const headerVal = r.headers?.['Retry-After'] ?? r.headers?.['retry-after']
-        const sec = headerVal ? Number.parseInt(headerVal, 10) : Number.NaN
-        if (Number.isFinite(sec) && sec > 0) retryAfterMs = sec * 1000
+      if (allowDepRetry && r.status === 424) {
+        depFailedItems.push(item)
+        continue
       }
+      const ok = r.status >= 200 && r.status < 300
+      const retryAfterMs = r.status === 429 || r.status === 503 ? parseRetryAfterMs(r.headers) : undefined
       outcomes.set(item.key, {
         key: item.key,
         status: r.status,
@@ -409,6 +461,14 @@ export async function applyMicrosoftMutationsBatch(
             })
       })
     }
+
+    if (allowDepRetry && depFailedItems.length > 0) {
+      await executeChunk(depFailedItems, false)
+    }
+  }
+
+  for (let offset = 0; offset < mutations.length; offset += GRAPH_BATCH_LIMIT) {
+    await executeChunk(mutations.slice(offset, offset + GRAPH_BATCH_LIMIT), true)
   }
 
   return outcomes

@@ -268,14 +268,20 @@ async function flushMicrosoftMutationRun(
           flushed += 1
           continue
         }
+        const firstThrottled = results.find((r) => r && !r.ok && r.status === 429)
         const firstRetryable = results.find((r) => r && !r.ok && r.status !== 400 && r.status !== 404)
         const firstPermanent = results.find((r) => r && !r.ok && (r.status === 400 || r.status === 404))
-        const errResult = firstRetryable ?? firstPermanent
+        const errResult = firstThrottled ?? firstRetryable ?? firstPermanent
         const msg = errResult?.error || 'Microsoft Graph mutation failed.'
         errors.push(msg)
         failedEntities.add(parsed.item.entityId || parsed.item.id)
         if (!firstRetryable && firstPermanent) {
           markQueueItemFailedPermanently(parsed.item.id, msg)
+        } else if (firstThrottled) {
+          // Honour Retry-After and do not spend a failure attempt on server rate-limiting
+          markQueueItemRetry(parsed.item.id, parsed.item.attempts, msg, {
+            throttleMs: firstThrottled.retryAfterMs ?? 5_000
+          })
         } else {
           markQueueItemRetry(parsed.item.id, parsed.item.attempts, msg)
         }
@@ -1329,14 +1335,21 @@ async function syncAccountNow(
 
         // Desktop restarted or evicted per-device state while phone omitted knownMessageIds:
         // fall back once with full knownMessageIds instead of downloading redundant bodies.
-        if (res.needKnownMessages && omitKnown && !retriedWithKnown) {
-          retriedWithKnown = true
+        // If a second needKnownMessages arrives (or we already sent knownMessageIds), fail loudly
+        // instead of ever falling through to final-page inbox pruning.
+        if (res.needKnownMessages) {
+          if (omitKnown && !retriedWithKnown) {
+            retriedWithKnown = true
+            companionDeviceStateReady.delete(account.id)
+            cursor = null
+            saveCompanionResumeCursor(account.id, null)
+            omitKnown = false
+            knownMessageIds = listKnownMessageKeysForAccount(account.id, MAX_KNOWN_MESSAGES)
+            continue
+          }
           companionDeviceStateReady.delete(account.id)
-          cursor = null
           saveCompanionResumeCursor(account.id, null)
-          omitKnown = false
-          knownMessageIds = listKnownMessageKeysForAccount(account.id, MAX_KNOWN_MESSAGES)
-          continue
+          throw new Error('EveryBox Desktop reset sync state mid-transfer. Try syncing again.')
         }
 
         if (res.unchanged && !res.hasMore && page === 0) {

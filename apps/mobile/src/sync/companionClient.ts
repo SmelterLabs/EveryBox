@@ -46,16 +46,18 @@ export function companionSecretKey(accountId: string): string {
 
 const lastWorkingUrlByList = new Map<string, string>()
 const lastVerifiedAtByUrl = new Map<string, number>()
+const inFlightProbeByKey = new Map<string, Promise<void>>()
 
 // Happy Eyeballs stagger between preferred and fallback URLs on idempotent calls
 export const HAPPY_EYEBALLS_STAGGER_MS = 300
-// A URL verified within this window is trusted directly for `once: true` mutations without an extra /accounts probe
+// A URL verified within this window is trusted directly without an extra /accounts probe
 const RECENTLY_VERIFIED_URL_MS = 30_000
 
 /** Resets cached working URLs and refused-key timers (for unit tests). */
 export function resetBridgeUrlCacheForTesting(): void {
   lastWorkingUrlByList.clear()
   lastVerifiedAtByUrl.clear()
+  inFlightProbeByKey.clear()
   refusedKeys.clear()
 }
 
@@ -82,6 +84,10 @@ type BridgeCallOpts = {
   slowAnswerMs?: number
   /** For a request that must not be carried out twice: once an address took it, no other is tried */
   once?: boolean
+  /** Opt-in Happy Eyeballs racing across multiple addresses for lightweight, side-effect-free reads */
+  idempotent?: boolean
+  /** Safe read that should never be raced in parallel across live addresses, but may retry on another URL if the single target fails */
+  retryFallback?: boolean
   /** Asks even while the key rests: whether the computer still knows it is the question */
   evenIfRefused?: boolean
   /** Ends the request when the person walks away from it: the desktop sees the phone hang up */
@@ -294,8 +300,43 @@ function raceBridgeUrls(
 }
 
 /**
- * Sends one sealed request to the paired desktop, trying saved addresses with Happy Eyeballs
- * staggering for idempotent calls and strict single-target delivery for `once: true` mutations.
+ * Deduplicated lightweight `/accounts` probe across candidate URLs so concurrent calls sharing the
+ * same desktop URL list run at most one Happy Eyeballs race and route all actual requests to the
+ * single winning URL.
+ */
+function probeWorkingBridgeUrl(
+  candidates: string[],
+  cacheKey: string,
+  secret: string,
+  deviceId: string,
+  opts: BridgeCallOpts | undefined
+): Promise<void> {
+  const probeKey = `${deviceId}|${cacheKey}|${candidates.join(',')}`
+  // Don't coalesce caller-abortable probes with non-abortable ones
+  if (!opts?.signal) {
+    const existing = inFlightProbeByKey.get(probeKey)
+    if (existing) return existing
+  }
+  const run = raceBridgeUrls(candidates, cacheKey, secret, deviceId, '/accounts', {}, {
+    evenIfRefused: opts?.evenIfRefused,
+    signal: opts?.signal
+  }).then(() => undefined)
+  if (!opts?.signal) {
+    inFlightProbeByKey.set(probeKey, run)
+    const clear = (): void => {
+      if (inFlightProbeByKey.get(probeKey) === run) inFlightProbeByKey.delete(probeKey)
+    }
+    run.then(clear, clear)
+  }
+  return run
+}
+
+/**
+ * Sends one sealed request to the paired desktop. Only lightweight reads explicitly marked
+ * `idempotent: true` race multiple addresses with the 300 ms Happy Eyeballs stagger; every other
+ * authenticated multi-URL call (all mutations, AI calls, uploads, and heavy sync/attachment reads)
+ * selects a single live URL via a lightweight `/accounts` probe when needed and sends the request
+ * solely to that address so a slow response never executes twice on two reachable addresses.
  * An answer that does not open under `secret` (another host on that address, an error page, plain
  * JSON) counts as an unreachable address: the next one is tried, the host is never remembered, and
  * nothing it wrote is shown or acted on, only its status code.
@@ -331,15 +372,15 @@ async function callBridge(
     throw new Error(BRIDGE_REFUSED)
   }
 
-  // Idempotent multi-URL request: Happy Eyeballs race with 300 ms stagger
-  if (!opts?.once && ordered.length > 1) {
+  // Opt-in Happy Eyeballs race ONLY for lightweight, side-effect-free reads (`idempotent: true`)
+  if (opts?.idempotent === true && !opts?.once && ordered.length > 1) {
     return raceBridgeUrls(ordered, cacheKey, secret, deviceId, path, body, opts)
   }
 
-  // Non-idempotent (`once: true`) request with multiple URLs: never send the mutation to two URLs.
-  // When authenticated (paired deviceId) and the preferred URL was not recently verified, race a
-  // lightweight `/accounts` probe first and send the single mutation only to the winner.
-  if (opts?.once && deviceId && ordered.length > 1) {
+  // All other authenticated multi-URL calls (mutations, uploads, AI, and heavy reads):
+  // never send the request in parallel to two URLs. Probe `/accounts` first when the preferred URL
+  // has not been verified recently, then send solely to the single winner.
+  if (deviceId && ordered.length > 1) {
     const preferred = lastWorkingUrlByList.get(cacheKey)
     const recentlyVerified =
       Boolean(preferred) &&
@@ -347,10 +388,7 @@ async function callBridge(
       Date.now() - (lastVerifiedAtByUrl.get(preferred!) ?? 0) < RECENTLY_VERIFIED_URL_MS
 
     if (!recentlyVerified) {
-      await raceBridgeUrls(ordered, cacheKey, secret, deviceId, '/accounts', {}, {
-        evenIfRefused: opts.evenIfRefused,
-        signal: opts.signal
-      })
+      await probeWorkingBridgeUrl(ordered, cacheKey, secret, deviceId, opts)
       ordered = getOrdered()
     }
     const targetUrl = ordered[0]
@@ -369,16 +407,15 @@ async function callBridge(
     )
     if (outcome.kind === 'ok') return outcome.body
     if (outcome.kind === 'auth_error') throw outcome.err
-    // If the cached recently-verified URL could not even be connected to (nothing sent), probe once
-    // across the remaining URLs to pick a live host and send the mutation solely to that winner.
-    if (recentlyVerified && !outcome.connected) {
+    // Only fall back to another URL if nothing reached the desktop (`!outcome.connected`), OR this
+    // is an explicitly retry-safe read (`retryFallback: true` without `once: true`).
+    const mayRetryAlternate =
+      !outcome.connected || (opts?.retryFallback === true && !opts?.once)
+    if (mayRetryAlternate) {
       lastVerifiedAtByUrl.delete(targetUrl)
       const alternates = ordered.filter((u) => u !== targetUrl)
       if (alternates.length > 0) {
-        await raceBridgeUrls(alternates, cacheKey, secret, deviceId, '/accounts', {}, {
-          evenIfRefused: opts.evenIfRefused,
-          signal: opts.signal
-        })
+        await probeWorkingBridgeUrl(alternates, cacheKey, secret, deviceId, opts)
         const winner = lastWorkingUrlByList.get(cacheKey)
         if (winner && winner !== targetUrl) {
           const retryNonces = new Set<string>()
@@ -487,7 +524,7 @@ export async function pairWithDesktopBridge(
     const saved = await loadCredentials(account.id).catch(() => null)
     if (!saved) continue
     if (!answered.has(saved.deviceId)) {
-      const proof = callBridge(baseUrl, saved.key, saved.deviceId, '/accounts', {}, { evenIfRefused: true, signal })
+      const proof = callBridge(baseUrl, saved.key, saved.deviceId, '/accounts', {}, { evenIfRefused: true, idempotent: true, signal })
       answered.set(saved.deviceId, await proof.then(() => true, () => false))
     }
     if (answered.get(saved.deviceId)) provenAccountIds.add(account.id)
@@ -911,7 +948,9 @@ export async function syncCompanionAccount(opts: {
   } else {
     addKnownMessages(reqBody, opts.knownMessageIds)
   }
-  const data = (await callBridge(opts.baseUrl, creds.key, creds.deviceId, '/sync', reqBody)) as {
+  const data = (await callBridge(opts.baseUrl, creds.key, creds.deviceId, '/sync', reqBody, {
+    retryFallback: true
+  })) as {
     ok: boolean
     unchanged?: boolean
     hasMore?: boolean
@@ -945,7 +984,7 @@ export async function syncCompanionAccount(opts: {
 
   // Every desktop version answers this; without an answer it is asked again on the next sync
   const known = opts.askProvider
-    ? await callBridge(opts.baseUrl, creds.key, creds.deviceId, '/accounts', {}).catch(() => undefined)
+    ? await callBridge(opts.baseUrl, creds.key, creds.deviceId, '/accounts', {}, { idempotent: true }).catch(() => undefined)
     : undefined
   const desktopAccounts = (Array.isArray(known?.accounts) ? known.accounts : []) as CompanionDesktopAccount[]
 
@@ -969,20 +1008,22 @@ export async function syncCompanionAccount(opts: {
   }))
 
   const hasMore = data.hasMore === true
-  const inboxThreadIds = hasMore
-    ? null
-    : Array.isArray(data.inboxThreadIds)
-      ? data.inboxThreadIds
-      : data.threads
-        ? data.threads.filter((t) => normalizeCompanionRole(t.folderRole) === 'inbox').map((t) => t.id)
-        : null
+  const needKnownMessages = data.needKnownMessages === true
+  const inboxThreadIds =
+    hasMore || needKnownMessages
+      ? null
+      : Array.isArray(data.inboxThreadIds)
+        ? data.inboxThreadIds
+        : !opts.pageBytes && Array.isArray(data.threads) && data.threads.length > 0
+          ? data.threads.filter((t) => normalizeCompanionRole(t.folderRole) === 'inbox').map((t) => t.id)
+          : null
 
   return {
     desktopProvider: desktopAccounts.find((a) => a.id === opts.desktopAccountId)?.provider,
     messages,
     folders: parseCompanionFolders(opts.mobileAccountId, data.folders),
     calendarEvents,
-    mailSyncToken: !hasMore && typeof data.mailSyncToken === 'string' ? data.mailSyncToken : null,
+    mailSyncToken: !hasMore && !needKnownMessages && typeof data.mailSyncToken === 'string' ? data.mailSyncToken : null,
     inboxThreadIds,
     inboxTruncated: Boolean(data.inboxTruncated),
     calendarFingerprint: typeof data.calendarFingerprint === 'string' ? data.calendarFingerprint : null,
@@ -993,7 +1034,7 @@ export async function syncCompanionAccount(opts: {
     nextCursor: hasMore && typeof data.nextCursor === 'string' && data.nextCursor.length > 0 ? data.nextCursor : null,
     incremental: data.incremental === true,
     incrementalCapable: data.incrementalCapable === true || data.incremental === true,
-    needKnownMessages: data.needKnownMessages === true
+    needKnownMessages
   }
 }
 
@@ -1023,7 +1064,7 @@ function companionTarget(account: StoredAccount): { baseUrl: string; desktopAcco
 export async function listCompanionFolders(account: StoredAccount): Promise<MobileFolder[]> {
   const { baseUrl, desktopAccountId } = companionTarget(account)
   const creds = await loadCredentials(account.id)
-  const data = await callBridge(baseUrl, creds.key, creds.deviceId, '/folders', { accountId: desktopAccountId })
+  const data = await callBridge(baseUrl, creds.key, creds.deviceId, '/folders', { accountId: desktopAccountId }, { idempotent: true })
   return parseCompanionFolders(account.id, data.folders) ?? []
 }
 
@@ -1041,7 +1082,9 @@ export async function fetchCompanionFolderThreads(
     limit: opts?.limit ?? 60
   }
   addKnownMessages(reqBody, opts?.knownMessageIds)
-  const data = (await callBridge(baseUrl, creds.key, creds.deviceId, '/folders/threads', reqBody)) as {
+  const data = (await callBridge(baseUrl, creds.key, creds.deviceId, '/folders/threads', reqBody, {
+    retryFallback: true
+  })) as {
     threads?: CompanionWireThread[]
     threadIds?: unknown
     truncated?: unknown
@@ -1245,7 +1288,7 @@ async function callInvite(
     threadId: ref.desktopThreadId,
     messageId: ref.desktopMessageId,
     ...extra
-  }, { once: path !== '/invite/conflicts' })
+  }, path === '/invite/conflicts' ? { idempotent: true } : { once: true })
 }
 
 export async function respondCompanionInvite(
@@ -1340,7 +1383,9 @@ export async function fetchCompanionAttachmentChunk(
   if (typeof opts?.chunkBytes === 'number' && opts.chunkBytes > 0) {
     reqBody.chunkBytes = opts.chunkBytes
   }
-  const data = await callBridge(baseUrl, creds.key, creds.deviceId, '/attachment/fetch', reqBody)
+  const data = await callBridge(baseUrl, creds.key, creds.deviceId, '/attachment/fetch', reqBody, {
+    retryFallback: true
+  })
   if (typeof data.data !== 'string' || typeof data.size !== 'number') {
     throw new Error('EveryBox Desktop sent an attachment this app could not read. Update EveryBox on your computer.')
   }
@@ -1431,7 +1476,7 @@ export async function searchCompanionContacts(
 ): Promise<Array<{ email: string; name: string }>> {
   const { baseUrl } = companionTarget(account)
   const creds = await loadCredentials(account.id)
-  const data = await callBridge(baseUrl, creds.key, creds.deviceId, '/contacts/search', { query, limit })
+  const data = await callBridge(baseUrl, creds.key, creds.deviceId, '/contacts/search', { query, limit }, { idempotent: true })
   if (!Array.isArray(data.contacts)) return []
   const out: Array<{ email: string; name: string }> = []
   for (const raw of data.contacts) {
@@ -1463,7 +1508,7 @@ export async function listCompanionScheduled(
 ): Promise<CompanionScheduledMessage[]> {
   const { baseUrl } = companionTarget(account)
   const creds = await loadCredentials(account.id)
-  const data = await callBridge(baseUrl, creds.key, creds.deviceId, '/scheduled/list', {})
+  const data = await callBridge(baseUrl, creds.key, creds.deviceId, '/scheduled/list', {}, { idempotent: true })
   if (!Array.isArray(data.scheduled)) return []
   const byDesktopId = new Map(companionAccounts.map((a) => [a.username, a.id]))
   const out: CompanionScheduledMessage[] = []
@@ -1500,7 +1545,7 @@ export async function companionSnippets(
   const { baseUrl } = companionTarget(account)
   const creds = await loadCredentials(account.id)
   const data = !change
-    ? await callBridge(baseUrl, creds.key, creds.deviceId, '/snippets/list', {})
+    ? await callBridge(baseUrl, creds.key, creds.deviceId, '/snippets/list', {}, { idempotent: true })
     : 'save' in change
       ? await callBridge(baseUrl, creds.key, creds.deviceId, '/snippets/save', { snippet: change.save })
       : await callBridge(baseUrl, creds.key, creds.deviceId, '/snippets/delete', { id: change.deleteId })
@@ -1520,7 +1565,7 @@ export async function companionImageSettings(
   const { baseUrl } = companionTarget(account)
   const creds = await loadCredentials(account.id)
   const data = !change
-    ? await callBridge(baseUrl, creds.key, creds.deviceId, '/image-trust/list', {})
+    ? await callBridge(baseUrl, creds.key, creds.deviceId, '/image-trust/list', {}, { idempotent: true })
     : 'blockRemoteImages' in change
       ? await callBridge(baseUrl, creds.key, creds.deviceId, '/image-trust/policy', {
           blockRemoteImages: change.blockRemoteImages
@@ -1552,7 +1597,7 @@ export async function companionResolveInlineImages(
   const creds = await loadCredentials(account.id)
   const data = (await callBridge(baseUrl, creds.key, creds.deviceId, '/thread/inline-images', {
     threadId: desktopThreadId
-  })) as { messages?: unknown }
+  }, { retryFallback: true })) as { messages?: unknown }
   if (!Array.isArray(data.messages)) return []
   return data.messages
     .filter(
@@ -1578,7 +1623,9 @@ export async function searchCompanionMail(
     includeTrashAndJunk: opts?.includeTrashAndJunk === true
   }
   addKnownMessages(reqBody, opts?.knownMessageIds)
-  const data = (await callBridge(baseUrl, creds.key, creds.deviceId, '/search', reqBody)) as {
+  const data = (await callBridge(baseUrl, creds.key, creds.deviceId, '/search', reqBody, {
+    retryFallback: true
+  })) as {
     threads?: CompanionWireThread[]
     threadIds?: unknown
     truncated?: unknown
@@ -1596,7 +1643,7 @@ async function bridgeCall(
   account: StoredAccount,
   path: string,
   body: Record<string, unknown> = {},
-  opts?: { slowAnswerMs?: number }
+  opts?: { slowAnswerMs?: number; idempotent?: boolean; once?: boolean }
 ): Promise<Record<string, unknown>> {
   const { baseUrl } = companionTarget(account)
   const creds = await loadCredentials(account.id)
@@ -1612,7 +1659,7 @@ export function companionDesktopAccountId(account: StoredAccount): string {
 export async function companionWorkflowState(
   account: StoredAccount
 ): Promise<{ snoozed: Array<{ threadId: string; accountId: string; until: number }>; reminders: Reminder[] }> {
-  const data = await bridgeCall(account, '/workflow/state')
+  const data = await bridgeCall(account, '/workflow/state', {}, { idempotent: true })
   const snoozed = Array.isArray(data.snoozed)
     ? (data.snoozed as Array<Record<string, unknown>>)
         .filter((s) => s && typeof s.threadId === 'string' && typeof s.accountId === 'string' && typeof s.until === 'number')
@@ -1663,7 +1710,7 @@ export async function companionWorkspaces(
   change?: { save: { id?: string; name: string; accountIds: string[]; color: string } } | { deleteId: string }
 ): Promise<Workspace[]> {
   const data = !change
-    ? await bridgeCall(account, '/workspaces/list')
+    ? await bridgeCall(account, '/workspaces/list', {}, { idempotent: true })
     : 'save' in change
       ? await bridgeCall(account, '/workspaces/save', change.save)
       : await bridgeCall(account, '/workspaces/delete', { id: change.deleteId })
@@ -1671,7 +1718,7 @@ export async function companionWorkspaces(
 }
 
 export async function listCompanionSubscriptions(account: StoredAccount): Promise<SubscriptionGroup[]> {
-  const data = await bridgeCall(account, '/subscriptions/list')
+  const data = await bridgeCall(account, '/subscriptions/list', {}, { idempotent: true })
   return Array.isArray(data.subscriptions) ? (data.subscriptions as SubscriptionGroup[]) : []
 }
 
@@ -1724,7 +1771,7 @@ export async function companionAutopilotRules(
   change?: { save: Record<string, unknown> } | { toggle: string; enabled: boolean } | { deleteId: string }
 ): Promise<AutopilotRule[]> {
   const data = !change
-    ? await bridgeCall(account, '/autopilot/list')
+    ? await bridgeCall(account, '/autopilot/list', {}, { idempotent: true })
     : 'save' in change
       ? await bridgeCall(account, '/autopilot/save', { rule: change.save })
       : 'toggle' in change

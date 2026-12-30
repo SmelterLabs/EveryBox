@@ -610,25 +610,34 @@ function runMigrations(db: SQLite.SQLiteDatabase): void {
           email_lower TEXT PRIMARY KEY,
           from_email TEXT NOT NULL,
           from_name TEXT,
+          search_names TEXT NOT NULL DEFAULT '',
           msg_count INTEGER NOT NULL,
-          last_sent_at INTEGER NOT NULL
+          last_sent_at INTEGER NOT NULL,
+          dirty INTEGER NOT NULL DEFAULT 0
         );
 
+        DROP INDEX IF EXISTS idx_contacts_cache_rank;
         CREATE INDEX IF NOT EXISTS idx_contacts_cache_rank
-          ON contacts_cache(msg_count DESC, last_sent_at DESC, email_lower, from_name, from_email);
+          ON contacts_cache(msg_count DESC, last_sent_at DESC, email_lower, from_name, search_names, from_email);
+
+        CREATE INDEX IF NOT EXISTS idx_contacts_cache_dirty
+          ON contacts_cache(email_lower)
+          WHERE dirty = 1;
 
         CREATE INDEX IF NOT EXISTS idx_messages_contacts_cover
           ON messages(LOWER(from_email), sent_at, from_name, from_email)
           WHERE is_self = 0 AND from_email LIKE '%@%';
 
         DELETE FROM contacts_cache;
-        INSERT INTO contacts_cache (email_lower, from_email, from_name, msg_count, last_sent_at)
+        INSERT INTO contacts_cache (email_lower, from_email, from_name, search_names, msg_count, last_sent_at, dirty)
         SELECT
           LOWER(from_email) AS email_lower,
           MAX(from_email) AS from_email,
           MAX(from_name) AS from_name,
+          COALESCE(GROUP_CONCAT(DISTINCT NULLIF(from_name, '')), '') AS search_names,
           COUNT(*) AS msg_count,
-          MAX(sent_at) AS last_sent_at
+          MAX(sent_at) AS last_sent_at,
+          0 AS dirty
         FROM messages
         WHERE is_self = 0 AND from_email LIKE '%@%'
         GROUP BY LOWER(from_email);
@@ -640,8 +649,16 @@ function runMigrations(db: SQLite.SQLiteDatabase): void {
         CREATE TRIGGER trg_contacts_ai AFTER INSERT ON messages
         WHEN new.is_self = 0 AND new.from_email LIKE '%@%'
         BEGIN
-          INSERT INTO contacts_cache (email_lower, from_email, from_name, msg_count, last_sent_at)
-          VALUES (LOWER(new.from_email), new.from_email, new.from_name, 1, new.sent_at)
+          INSERT INTO contacts_cache (email_lower, from_email, from_name, search_names, msg_count, last_sent_at, dirty)
+          VALUES (
+            LOWER(new.from_email),
+            new.from_email,
+            new.from_name,
+            COALESCE(new.from_name, ''),
+            1,
+            new.sent_at,
+            0
+          )
           ON CONFLICT(email_lower) DO UPDATE SET
             from_email = CASE
               WHEN excluded.from_email > contacts_cache.from_email THEN excluded.from_email
@@ -651,6 +668,12 @@ function runMigrations(db: SQLite.SQLiteDatabase): void {
               WHEN COALESCE(excluded.from_name, '') > COALESCE(contacts_cache.from_name, '') THEN excluded.from_name
               ELSE contacts_cache.from_name
             END,
+            search_names = CASE
+              WHEN excluded.from_name IS NULL OR excluded.from_name = '' THEN contacts_cache.search_names
+              WHEN contacts_cache.search_names = '' THEN excluded.from_name
+              WHEN INSTR(',' || contacts_cache.search_names || ',', ',' || excluded.from_name || ',') > 0 THEN contacts_cache.search_names
+              ELSE contacts_cache.search_names || ',' || excluded.from_name
+            END,
             msg_count = contacts_cache.msg_count + 1,
             last_sent_at = MAX(contacts_cache.last_sent_at, excluded.last_sent_at);
         END;
@@ -659,7 +682,9 @@ function runMigrations(db: SQLite.SQLiteDatabase): void {
         WHEN old.is_self = 0 AND old.from_email LIKE '%@%'
         BEGIN
           UPDATE contacts_cache
-          SET msg_count = msg_count - 1
+          SET
+            msg_count = msg_count - 1,
+            dirty = 1
           WHERE email_lower = LOWER(old.from_email);
           DELETE FROM contacts_cache
           WHERE email_lower = LOWER(old.from_email) AND msg_count <= 0;
@@ -672,13 +697,27 @@ function runMigrations(db: SQLite.SQLiteDatabase): void {
           OR old.is_self IS NOT new.is_self
         BEGIN
           DELETE FROM contacts_cache WHERE email_lower IN (LOWER(old.from_email), LOWER(new.from_email));
-          INSERT INTO contacts_cache (email_lower, from_email, from_name, msg_count, last_sent_at)
-          SELECT LOWER(from_email), MAX(from_email), MAX(from_name), COUNT(*), MAX(sent_at)
+          INSERT INTO contacts_cache (email_lower, from_email, from_name, search_names, msg_count, last_sent_at, dirty)
+          SELECT
+            LOWER(from_email),
+            MAX(from_email),
+            MAX(from_name),
+            COALESCE(GROUP_CONCAT(DISTINCT NULLIF(from_name, '')), ''),
+            COUNT(*),
+            MAX(sent_at),
+            0
           FROM messages
           WHERE is_self = 0 AND from_email LIKE '%@%' AND LOWER(from_email) = LOWER(old.from_email)
           GROUP BY LOWER(from_email);
-          INSERT OR REPLACE INTO contacts_cache (email_lower, from_email, from_name, msg_count, last_sent_at)
-          SELECT LOWER(from_email), MAX(from_email), MAX(from_name), COUNT(*), MAX(sent_at)
+          INSERT OR REPLACE INTO contacts_cache (email_lower, from_email, from_name, search_names, msg_count, last_sent_at, dirty)
+          SELECT
+            LOWER(from_email),
+            MAX(from_email),
+            MAX(from_name),
+            COALESCE(GROUP_CONCAT(DISTINCT NULLIF(from_name, '')), ''),
+            COUNT(*),
+            MAX(sent_at),
+            0
           FROM messages
           WHERE is_self = 0 AND from_email LIKE '%@%' AND LOWER(from_email) = LOWER(new.from_email)
           GROUP BY LOWER(from_email);
@@ -1649,7 +1688,6 @@ function refreshContactsCacheForEmails(
   }
   if (unique.size === 0) return
   for (const emailLower of unique) {
-    // Only recompute contacts that still have remaining messages (last-message deletions were already removed by trg_contacts_ad)
     const remaining = db.getFirstSync<{ email_lower: string }>(
       'SELECT email_lower FROM contacts_cache WHERE email_lower = ?;',
       [emailLower]
@@ -1657,8 +1695,8 @@ function refreshContactsCacheForEmails(
     if (!remaining) continue
     db.runSync('DELETE FROM contacts_cache WHERE email_lower = ?;', [emailLower])
     db.runSync(
-      `INSERT INTO contacts_cache (email_lower, from_email, from_name, msg_count, last_sent_at)
-       SELECT LOWER(from_email), MAX(from_email), MAX(from_name), COUNT(*), MAX(sent_at)
+      `INSERT INTO contacts_cache (email_lower, from_email, from_name, search_names, msg_count, last_sent_at, dirty)
+       SELECT LOWER(from_email), MAX(from_email), MAX(from_name), COALESCE(GROUP_CONCAT(DISTINCT NULLIF(from_name, '')), ''), COUNT(*), MAX(sent_at), 0
        FROM messages
        WHERE is_self = 0 AND from_email LIKE '%@%' AND LOWER(from_email) = ?
        GROUP BY LOWER(from_email);`,
@@ -1667,26 +1705,42 @@ function refreshContactsCacheForEmails(
   }
 }
 
+function flushDirtyContactsCache(db: SQLite.SQLiteDatabase): void {
+  const dirtyRows = db.getAllSync<{ email_lower: string }>(
+    'SELECT email_lower FROM contacts_cache WHERE dirty = 1;'
+  )
+  if (dirtyRows.length === 0) return
+  db.withTransactionSync(() => {
+    refreshContactsCacheForEmails(
+      db,
+      dirtyRows.map((r) => r.email_lower)
+    )
+  })
+}
+
 function rebuildContactsCache(db: SQLite.SQLiteDatabase): void {
   db.runSync('DELETE FROM contacts_cache;')
   db.runSync(
-    `INSERT INTO contacts_cache (email_lower, from_email, from_name, msg_count, last_sent_at)
-     SELECT LOWER(from_email), MAX(from_email), MAX(from_name), COUNT(*), MAX(sent_at)
+    `INSERT INTO contacts_cache (email_lower, from_email, from_name, search_names, msg_count, last_sent_at, dirty)
+     SELECT LOWER(from_email), MAX(from_email), MAX(from_name), COALESCE(GROUP_CONCAT(DISTINCT NULLIF(from_name, '')), ''), COUNT(*), MAX(sent_at), 0
      FROM messages
      WHERE is_self = 0 AND from_email LIKE '%@%'
      GROUP BY LOWER(from_email);`
   )
 }
 
-/** People this device has mail from, matched on name or address, most frequent first. */
+/** People this device has mail from, matched on any seen display name or address, most frequent first. */
 export function searchLocalContacts(query: string, limit = 8): Array<{ email: string; name: string }> {
   const q = query.trim().toLowerCase().replace(/[%_\\]/g, '')
   if (!q) return []
-  const rows = getMobileDb().getAllSync<{ email_lower: string; from_name: string | null }>(
+  const db = getMobileDb()
+  flushDirtyContactsCache(db)
+  const like = `%${q}%`
+  const rows = db.getAllSync<{ email_lower: string; from_name: string | null }>(
     `SELECT email_lower, from_name FROM contacts_cache
-     WHERE email_lower LIKE ? OR LOWER(COALESCE(from_name, '')) LIKE ?
+     WHERE email_lower LIKE ? OR LOWER(search_names) LIKE ? OR LOWER(COALESCE(from_name, '')) LIKE ?
      ORDER BY msg_count DESC, last_sent_at DESC LIMIT ?;`,
-    [`%${q}%`, `%${q}%`, limit]
+    [like, like, like, limit]
   )
   return rows.map((r) => ({ email: String(r.email_lower), name: String(r.from_name || '') }))
 }
@@ -1766,11 +1820,17 @@ export function markQueueItemFailedPermanently(queueId: string, errorMessage: st
 
 /** Puts a failed item back in line; true when that was its last attempt and it is given up instead. */
 export function markQueueItemRetry(queueId: string, errorMessage: string): boolean
-export function markQueueItemRetry(queueId: string, attempts: number, errorMessage: string): boolean
+export function markQueueItemRetry(
+  queueId: string,
+  attempts: number,
+  errorMessage: string,
+  opts?: { throttleMs?: number }
+): boolean
 export function markQueueItemRetry(
   queueId: string,
   attemptsOrError: number | string,
-  errorMessage?: string
+  errorMessage?: string,
+  opts?: { throttleMs?: number }
 ): boolean {
   const db = getMobileDb()
   let currentAttempts: number
@@ -1785,6 +1845,18 @@ export function markQueueItemRetry(
     )
     currentAttempts = Number(row?.attempts ?? 0)
     err = attemptsOrError
+  }
+
+  // Server throttling (HTTP 429): respect Retry-After backoff without burning a failure attempt
+  if (typeof opts?.throttleMs === 'number' && opts.throttleMs > 0) {
+    const waitMs = Math.min(300_000, Math.max(1_000, opts.throttleMs))
+    db.runSync(
+      `UPDATE offline_queue
+       SET status = 'pending', next_retry_at = ?, last_error = ?
+       WHERE id = ?;`,
+      [Date.now() + waitMs, err.slice(0, 300), queueId]
+    )
+    return false
   }
 
   const nextAttempts = currentAttempts + 1

@@ -114,6 +114,8 @@ const SYNC_DEVICE_STATE_MAX_ENTRIES = 128
 const SYNC_DEVICE_KNOWN_IDS_MAX = COMPANION_MAX_KNOWN_MESSAGE_HASHES
 const SYNC_PAGE_SESSION_MAX_ENTRIES = 64
 const SYNC_PAGE_SESSION_TTL_MS = 10 * 60_000
+const SYNC_COMPLETED_FINAL_PAGE_MAX_ENTRIES = 32
+const SYNC_COMPLETED_FINAL_PAGE_TTL_MS = 60_000
 export const COMPANION_SYNC_DEFAULT_PAGE_BYTES = 1024 * 1024
 const COMPANION_SYNC_MIN_PAGE_BYTES = 16 * 1024
 const UPLOAD_SWEEP_INTERVAL_MS = 60_000
@@ -437,9 +439,12 @@ interface SyncPageSession {
   includeFolders: boolean
   limit: number
   mailSyncToken: string
+  /** Last page sequence confirmed committed by the client */
+  pageSeq: number
   deliveredThreadHashes: Map<string, string>
   knownMessageIds: Set<string>
-  /** Last page handed out, committed into delivered/known only when the client advances past it */
+  /** Last page handed out, committed into delivered/known only when the client advances to pendingPageSeq */
+  pendingPageSeq: number
   pendingEnd: number
   pendingThreadHashes: Map<string, string>
   pendingKnownMessageIds: Set<string>
@@ -448,13 +453,22 @@ interface SyncPageSession {
   updatedAt: number
 }
 
-function parseSyncPageCursor(cursor: string): { sessionId: string; index: number } | null {
-  const sep = cursor.lastIndexOf(':')
-  if (sep <= 0) return null
-  const sessionId = cursor.slice(0, sep)
-  const index = Number(cursor.slice(sep + 1))
-  if (!sessionId || !Number.isSafeInteger(index) || index < 0) return null
-  return { sessionId, index }
+function parseSyncPageCursor(cursor: string): { sessionId: string; index: number; pageSeq: number } | null {
+  const parts = cursor.split(':')
+  if (parts.length !== 2 && parts.length !== 3) return null
+  const sessionId = parts[0]
+  const index = Number(parts[1])
+  const pageSeq = parts.length === 3 ? Number(parts[2]) : 0
+  if (
+    !sessionId ||
+    !Number.isSafeInteger(index) ||
+    index < 0 ||
+    !Number.isSafeInteger(pageSeq) ||
+    pageSeq < 0
+  ) {
+    return null
+  }
+  return { sessionId, index, pageSeq }
 }
 
 function formatListUnsubscribe(url?: string, mailto?: string): string | undefined {
@@ -812,6 +826,11 @@ export class CompanionBridge {
   private deviceSyncState = new Map<string, DeviceSyncState>()
   // Bounded in-progress paginated /sync sessions for resumable 1 MiB first syncs
   private syncPageSessions = new Map<string, SyncPageSession>()
+  // Short-lived cache of completed final-page replies so a repeated final-page cursor answers idempotently
+  private completedPageReplies = new Map<
+    string,
+    { body: Record<string, unknown>; mailSyncToken: string; createdAt: number }
+  >()
   // Revision-guarded per-account metadata cache for unchanged /sync polls
   private syncRevisionSeq = 0
   private globalMailRevision = 0
@@ -1262,6 +1281,9 @@ export class CompanionBridge {
     for (const [id, session] of Array.from(this.syncPageSessions.entries())) {
       if (session.deviceKey.startsWith(prefix)) this.syncPageSessions.delete(id)
     }
+    for (const key of Array.from(this.completedPageReplies.keys())) {
+      if (key.startsWith(prefix)) this.completedPageReplies.delete(key)
+    }
     for (const key of Array.from(this.partialSyncs.keys())) {
       if (key.startsWith(prefix)) this.partialSyncs.delete(key)
     }
@@ -1270,7 +1292,26 @@ export class CompanionBridge {
   private clearAllDeviceSyncState(): void {
     this.deviceSyncState.clear()
     this.syncPageSessions.clear()
+    this.completedPageReplies.clear()
     this.partialSyncs.clear()
+  }
+
+  private storeCompletedPageReply(
+    key: string,
+    mailSyncToken: string,
+    body: Record<string, unknown>,
+    now: number
+  ): void {
+    for (const [k, v] of Array.from(this.completedPageReplies.entries())) {
+      if (now - v.createdAt > SYNC_COMPLETED_FINAL_PAGE_TTL_MS) this.completedPageReplies.delete(k)
+    }
+    if (this.completedPageReplies.has(key)) {
+      this.completedPageReplies.delete(key)
+    } else if (this.completedPageReplies.size >= SYNC_COMPLETED_FINAL_PAGE_MAX_ENTRIES) {
+      const oldest = this.completedPageReplies.keys().next().value
+      if (oldest !== undefined) this.completedPageReplies.delete(oldest)
+    }
+    this.completedPageReplies.set(key, { body, mailSyncToken, createdAt: now })
   }
 
   private storeSyncPageSession(session: SyncPageSession, now: number): void {
@@ -1294,7 +1335,7 @@ export class CompanionBridge {
     includeFolders: boolean,
     limit: number,
     now: number
-  ): { session: SyncPageSession; requestedIndex: number } | null {
+  ): { session: SyncPageSession; requestedIndex: number; requestedPageSeq: number } | null {
     const parsed = parseSyncPageCursor(cursor)
     if (!parsed) return null
     const session = this.syncPageSessions.get(parsed.sessionId)
@@ -1310,7 +1351,7 @@ export class CompanionBridge {
     ) {
       return null
     }
-    return { session, requestedIndex: parsed.index }
+    return { session, requestedIndex: parsed.index, requestedPageSeq: parsed.pageSeq }
   }
 
   private storeSyncMetadataCache(key: string, entry: SyncMetadataCacheEntry): void {
@@ -2625,6 +2666,23 @@ export class CompanionBridge {
           deviceState.limit === limit
       )
 
+      // If a repeated final-page cursor arrives right after the session finished (e.g. a retried
+      // final page), answer idempotently with the completed final reply instead of needKnownMessages.
+      if (pageBytes > 0 && clientCursor && !activePageSession) {
+        const completedKey = `${deviceKey}|${clientCursor}`
+        const completed = this.completedPageReplies.get(completedKey)
+        if (
+          completed &&
+          now - completed.createdAt <= SYNC_COMPLETED_FINAL_PAGE_TTL_MS &&
+          completed.mailSyncToken === mailSyncToken
+        ) {
+          return {
+            status: 200,
+            body: { ...completed.body, syncedAt: now }
+          }
+        }
+      }
+
       // When a phone omitted its large knownMessageIds list because it assumed this desktop still
       // held per-device state (or an active pagination session), ask it once for knownMessageIds
       // instead of needlessly re-sending full bodies after a desktop restart.
@@ -2654,23 +2712,23 @@ export class CompanionBridge {
         if (activePageSession) {
           session = activePageSession.session
           const requestedIndex = activePageSession.requestedIndex
+          const requestedPageSeq = activePageSession.requestedPageSeq
           session.updatedAt = now
-          // Commit the previous page into delivered state only once the client proves it persisted
-          // that page by advancing its cursor to `pendingEnd` (retry of an uncommitted page keeps
-          // the pre-page state so zero mail is ever lost on a mid-write crash).
-          if (requestedIndex >= session.pendingEnd && session.pendingEnd > 0) {
+          // Commit the previous page into delivered/known state ONLY when the client proves it
+          // persisted that page by advancing to `pendingPageSeq`. Retrying an uncommitted page
+          // (including giant-thread continuations where index stayed the same) discards `pending*`
+          // and re-sends full bodies so zero message bodies are ever dropped.
+          if (requestedPageSeq === session.pendingPageSeq && session.pendingPageSeq > session.pageSeq) {
             for (const [tid, hash] of session.pendingThreadHashes) {
               session.deliveredThreadHashes.set(tid, hash)
             }
             for (const mid of session.pendingKnownMessageIds) {
               session.knownMessageIds.add(mid)
             }
-            session.pendingThreadHashes.clear()
-            session.pendingKnownMessageIds.clear()
-          } else {
-            session.pendingThreadHashes.clear()
-            session.pendingKnownMessageIds.clear()
+            session.pageSeq = requestedPageSeq
           }
+          session.pendingThreadHashes.clear()
+          session.pendingKnownMessageIds.clear()
           if (session.mailSyncToken === mailSyncToken) {
             baseIndex = Math.min(requestedIndex, combinedThreads.length)
             targetThreads = combinedThreads.slice(baseIndex)
@@ -2696,8 +2754,10 @@ export class CompanionBridge {
             includeFolders,
             limit,
             mailSyncToken,
+            pageSeq: 0,
             deliveredThreadHashes: seedHashes,
             knownMessageIds: seedKnown,
+            pendingPageSeq: 0,
             pendingEnd: 0,
             pendingThreadHashes: new Map<string, string>(),
             pendingKnownMessageIds: new Set<string>(),
@@ -2725,14 +2785,11 @@ export class CompanionBridge {
         const nextIndex = baseIndex + mail.processedCount
         const hasMore = !mail.complete || mail.processedCount < targetThreads.length
         if (hasMore) {
+          const nextPageSeq = session.pageSeq + 1
+          session.pendingPageSeq = nextPageSeq
           session.pendingEnd = nextIndex
           session.pendingThreadHashes = pageThreadHashes
           session.pendingKnownMessageIds = pageKnownIds
-          // If a single mega-thread stayed on baseIndex (processedCount === 0), merge its delivered
-          // message IDs so the next page advances through its remaining messages.
-          if (mail.processedCount === 0) {
-            for (const mid of pageKnownIds) session.knownMessageIds.add(mid)
-          }
           const sendFoldersNow = !session.foldersSent
           session.foldersSent = true
           this.storeSyncPageSession(session, now)
@@ -2743,7 +2800,7 @@ export class CompanionBridge {
               syncedAt: now,
               unchanged: false,
               hasMore: true,
-              nextCursor: `${session.id}:${nextIndex}`,
+              nextCursor: `${session.id}:${nextIndex}:${nextPageSeq}`,
               threads: mail.threads,
               ...(sendFoldersNow ? { folders: folderList } : {}),
               calendarEvents: [],
@@ -2771,25 +2828,29 @@ export class CompanionBridge {
           knownMessageIds: session.knownMessageIds,
           updatedAt: now
         })
+        const finalBody: Record<string, unknown> = {
+          ok: true,
+          syncedAt: now,
+          unchanged: false,
+          hasMore: false,
+          mailSyncToken,
+          inboxThreadIds,
+          inboxTruncated,
+          threads: mail.threads,
+          folders: folderList,
+          calendarEvents: events,
+          ...(calendarFingerprint ? { calendarFingerprint } : {}),
+          calendarSynced: includeCalendar,
+          ...(calendarCut ? { calendarCut } : {}),
+          ...(session.incremental ? { incremental: true } : {}),
+          incrementalCapable: true
+        }
+        if (clientCursor) {
+          this.storeCompletedPageReply(`${deviceKey}|${clientCursor}`, mailSyncToken, finalBody, now)
+        }
         return {
           status: 200,
-          body: {
-            ok: true,
-            syncedAt: now,
-            unchanged: false,
-            hasMore: false,
-            mailSyncToken,
-            inboxThreadIds,
-            inboxTruncated,
-            threads: mail.threads,
-            folders: folderList,
-            calendarEvents: events,
-            ...(calendarFingerprint ? { calendarFingerprint } : {}),
-            calendarSynced: includeCalendar,
-            ...(calendarCut ? { calendarCut } : {}),
-            ...(session.incremental ? { incremental: true } : {}),
-            incrementalCapable: true
-          }
+          body: finalBody
         }
       }
 
