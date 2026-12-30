@@ -63,6 +63,10 @@ const MAX_EXPORT_EVENTS = 20_000
 const MAX_EXPORT_CHARS = 32 * 1024 * 1024
 const ICS_FETCH_TIMEOUT_MS = 15_000
 const MAX_REDIRECTS = 5
+const DAY_MS = 24 * 3600 * 1000
+const RRULE_FAST_FORWARD_TRIGGER_MS = 21 * DAY_MS
+const RRULE_FAST_FORWARD_BUFFER_MS = 14 * DAY_MS
+const RRULE_PRECHECK_MARGIN_MS = 2 * DAY_MS
 // Every CalDAV calendar and ICS feed still gets a full refresh at least every 6 hours so the moving window stays current.
 export const CALDAV_FULL_REFRESH_MS = 6 * 60 * 60 * 1000
 export const ICS_FULL_REFRESH_MS = 6 * 60 * 60 * 1000
@@ -442,6 +446,54 @@ function storeCalendarRows(db: GlassmailDB, rows: CalendarRow[]): void {
   }
 }
 
+/**
+ * Computes a phase-aligned `ICAL.Time` start point ~14 days before `effectiveWindowStartMs`
+ * for unbounded historical `DAILY`/`WEEKLY` RRULEs whose `DTSTART` predates `effectiveWindowStartMs - 21d`.
+ * Returns `undefined` when the series must walk from its original `DTSTART` (e.g., `COUNT`, `RDATE`,
+ * multiple `RRULE`s, `BYSETPOS`/`BYYEARDAY`/`BYWEEKNO`, or non-DAILY/WEEKLY frequencies).
+ */
+export function computeFastForwardIterStart(
+  vevent: ICAL.Component,
+  startDate: ICAL.Time | null | undefined,
+  startAtMs: number,
+  effectiveWindowStartMs: number
+): ICAL.Time | undefined {
+  if (!startDate || !Number.isFinite(startAtMs)) return undefined
+  if (startAtMs >= effectiveWindowStartMs - RRULE_FAST_FORWARD_TRIGGER_MS) return undefined
+  if (vevent.hasProperty('rdate')) return undefined
+
+  const rruleProps = vevent.getAllProperties('rrule')
+  if (rruleProps.length !== 1) return undefined
+
+  const rrule = rruleProps[0].getFirstValue() as ICAL.Recur | null
+  if (!rrule || rrule.count) return undefined
+
+  const freq = rrule.freq
+  if (freq !== 'DAILY' && freq !== 'WEEKLY') return undefined
+
+  const parts = rrule.parts
+  if (parts && ('BYSETPOS' in parts || 'BYYEARDAY' in parts || 'BYWEEKNO' in parts)) {
+    return undefined
+  }
+
+  const interval =
+    typeof rrule.interval === 'number' && Number.isInteger(rrule.interval) && rrule.interval >= 1
+      ? rrule.interval
+      : 1
+  const stepDays = freq === 'WEEKLY' ? interval * 7 : interval
+  const stepMs = stepDays * DAY_MS
+  const targetStartMs = effectiveWindowStartMs - RRULE_FAST_FORWARD_BUFFER_MS
+  const deltaMs = targetStartMs - startAtMs
+  if (deltaMs < stepMs) return undefined
+
+  const steps = Math.floor(deltaMs / stepMs)
+  if (steps <= 0) return undefined
+
+  const iterStart = startDate.clone()
+  iterStart.adjust(steps * stepDays, 0, 0, 0)
+  return iterStart
+}
+
 function readIcsRows(
   icsText: string,
   account: Account,
@@ -546,13 +598,30 @@ function readIcsRows(
           const past: number[] = []
           history.push(() => past.forEach(store))
           withinRecurLimits(() => {
-            const iter = new ical.Event(vevent, { exceptions: [] }).iterator()
+            const icalEv = new ical.Event(vevent, { exceptions: [] })
+            const effectiveWindowStart = Math.min(windowStart, now - durationMs)
+            const iterStart = computeFastForwardIterStart(
+              vevent,
+              icalEv.startDate,
+              details.startAt,
+              effectiveWindowStart
+            )
+            const iter = icalEv.iterator(iterStart)
+            const preCheckDate = new Date(effectiveWindowStart - RRULE_PRECHECK_MARGIN_MS)
+            const preCheckYear = preCheckDate.getUTCFullYear()
+            const preCheckMonth = preCheckDate.getUTCMonth() + 1
             let upcoming = 0
             for (
               let next = iter.next();
               next && upcoming < MAX_OCCURRENCES_PER_SERIES && count < maxRows && storedChars <= maxChars;
               next = iter.next()
             ) {
+              if (
+                next.year < preCheckYear ||
+                (next.year === preCheckYear && next.month < preCheckMonth)
+              ) {
+                continue
+              }
               const occStart = next.toJSDate().getTime()
               if (occStart > windowEnd) break
               if (occStart + durationMs >= now) {
