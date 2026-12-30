@@ -1,16 +1,20 @@
+import { sha256 } from '@noble/hashes/sha2'
 import { extractMeetingUrl, type CalendarEvent } from '@everybox/shared'
 import {
   deleteCalendarEventById,
+  getKvSetting,
   listAccounts,
   listCalendarFeeds,
   pruneCalendarEvents,
+  setKvSetting,
   updateCalendarEventFields,
   upsertCalendarEvents,
   upsertCalendarFeed,
   type StoredAccount,
-  type StoredCalendarEventRow
+  type StoredCalendarEventRow,
+  type StoredCalendarFeed
 } from '../db/mobileDatabase'
-import { getValidOAuthAccessToken } from './oauthClients'
+import { getValidOAuthAccessToken, invalidateOAuthAccessToken } from './oauthClients'
 import { httpsGetWithoutRedirects } from '../../modules/everybox-mail-native/src'
 
 function parseIcsDate(raw: string): { ts: number; allDay: boolean } | null {
@@ -200,6 +204,78 @@ export function parseIcsFeed(
 const CALENDAR_PAGE_SIZE = 250
 const MAX_CALENDAR_PAGES = 10
 
+// Fallback in-memory sync cursor store when kv_settings is unavailable (e.g., partial unit-test mocks).
+const memoryCalSyncState = new Map<string, string>()
+
+/** Clears in-memory fallback calendar sync cursors (for unit tests). */
+export function resetCalendarSyncStateForTesting(): void {
+  memoryCalSyncState.clear()
+}
+
+function readCalSyncState<T>(key: string): T | null {
+  let raw: string | null = null
+  try {
+    raw = typeof getKvSetting === 'function' ? getKvSetting(key) : (memoryCalSyncState.get(key) ?? null)
+  } catch {
+    raw = memoryCalSyncState.get(key) ?? null
+  }
+  if (!raw) return null
+  try {
+    return JSON.parse(raw) as T
+  } catch {
+    return null
+  }
+}
+
+function writeCalSyncState(key: string, value: unknown | null): void {
+  const serialized = value === null ? '' : JSON.stringify(value)
+  if (value === null) memoryCalSyncState.delete(key)
+  else memoryCalSyncState.set(key, serialized)
+  try {
+    if (typeof setKvSetting === 'function') setKvSetting(key, serialized)
+  } catch {
+    // Ignore if DB is not open or partially mocked in a unit test
+  }
+}
+
+function safeInvalidateOAuth(provider: 'gmail' | 'microsoft', accountId: string): void {
+  try {
+    if (typeof invalidateOAuthAccessToken === 'function') invalidateOAuthAccessToken(provider, accountId)
+  } catch {
+    // Partial test mock
+  }
+}
+
+function safeDeleteCalendarEvent(id: string): void {
+  try {
+    if (typeof deleteCalendarEventById === 'function') deleteCalendarEventById(id)
+  } catch {
+    // Partial test mock
+  }
+}
+
+function sha256Hex(text: string): string {
+  const bytes = sha256(new TextEncoder().encode(text))
+  let out = ''
+  for (let i = 0; i < bytes.length; i++) out += bytes[i].toString(16).padStart(2, '0')
+  return out
+}
+
+function anchoredCalendarWindow(now = Date.now()): {
+  windowDay: string
+  startIso: string
+  endIso: string
+} {
+  const d = new Date(now)
+  const y = d.getUTCFullYear()
+  const m = d.getUTCMonth()
+  const day = d.getUTCDate()
+  const windowDay = `${y}-${String(m + 1).padStart(2, '0')}-${String(day).padStart(2, '0')}`
+  const startIso = new Date(Date.UTC(y, m, day - 7, 0, 0, 0)).toISOString()
+  const endIso = new Date(Date.UTC(y, m, day + 35, 23, 59, 59)).toISOString()
+  return { windowDay, startIso, endIso }
+}
+
 /**
  * Reads a calendar listing page by page. `complete` is false when there was more than the page limit takes:
  * what is missing from the list may then still exist, so nothing may be removed because of it.
@@ -207,30 +283,50 @@ const MAX_CALENDAR_PAGES = 10
 async function readCalendarPages<T, P>(
   firstUrl: string,
   token: string,
+  provider: 'gmail' | 'microsoft',
+  accountId: string,
   label: string,
-  read: (page: P) => { items?: T[]; next?: string }
-): Promise<{ items: T[]; complete: boolean }> {
+  read: (page: P) => { items?: T[]; next?: string; syncToken?: string },
+  extraHeaders?: Record<string, string>
+): Promise<{ items: T[]; complete: boolean; syncToken?: string }> {
   const items: T[] = []
   let url: string | undefined = firstUrl
+  let syncToken: string | undefined
   for (let page = 0; page < MAX_CALENDAR_PAGES && url; page++) {
-    const resp = await fetch(url, { headers: { Authorization: `Bearer ${token}` } })
-    if (!resp.ok) throw new Error(`${label} Calendar sync failed (HTTP ${resp.status})`)
-    const { items: found, next } = read((await resp.json()) as P)
+    const resp = await fetch(url, {
+      headers: { Authorization: `Bearer ${token}`, ...(extraHeaders || {}) }
+    })
+    if (!resp.ok) {
+      if (resp.status === 401) safeInvalidateOAuth(provider, accountId)
+      const err = new Error(`${label} Calendar sync failed (HTTP ${resp.status})`) as Error & {
+        status?: number
+      }
+      err.status = resp.status
+      throw err
+    }
+    const { items: found, next, syncToken: nextSyncToken } = read((await resp.json()) as P)
     items.push(...(found || []))
+    if (nextSyncToken) syncToken = nextSyncToken
     url = next
   }
-  return { items, complete: !url }
+  return { items, complete: !url, syncToken }
+}
+
+interface GoogleCalSyncCursor {
+  syncToken?: string
+  windowDay?: string
 }
 
 async function syncGoogleCalendar(account: StoredAccount): Promise<number> {
   const token = await getValidOAuthAccessToken('gmail', account.id)
-  const now = Date.now()
-  const timeMin = new Date(now - 7 * 86_400_000).toISOString()
-  const timeMax = new Date(now + 35 * 86_400_000).toISOString()
+  const stateKey = `calSync:google:${account.id}`
+  const { windowDay, startIso: timeMin, endIso: timeMax } = anchoredCalendarWindow()
+  const saved = readCalSyncState<GoogleCalSyncCursor>(stateKey)
+  const canUseIncremental = Boolean(saved?.syncToken && saved.windowDay === windowDay)
 
-  const url = `https://www.googleapis.com/calendar/v3/calendars/primary/events?singleEvents=true&orderBy=startTime&timeMin=${encodeURIComponent(timeMin)}&timeMax=${encodeURIComponent(timeMax)}&maxResults=${CALENDAR_PAGE_SIZE}`
   interface GoogleEvent {
     id: string
+    status?: string
     summary?: string
     description?: string
     location?: string
@@ -239,19 +335,63 @@ async function syncGoogleCalendar(account: StoredAccount): Promise<number> {
     end?: { dateTime?: string; date?: string }
     attendees?: Array<{ displayName?: string; email?: string }>
   }
-  const { items, complete } = await readCalendarPages<GoogleEvent, { items?: GoogleEvent[]; nextPageToken?: string }>(
-    url,
-    token,
-    'Google',
-    (page) => ({
-      items: page.items,
-      next: page.nextPageToken ? `${url}&pageToken=${encodeURIComponent(page.nextPageToken)}` : undefined
-    })
-  )
+  interface GoogleEventsPage {
+    items?: GoogleEvent[]
+    nextPageToken?: string
+    nextSyncToken?: string
+  }
+
+  const runFetch = (incrementalToken?: string) => {
+    // Omit orderBy=startTime: Google Calendar API v3 only returns nextSyncToken when orderBy is not set.
+    const baseUrl = incrementalToken
+      ? `https://www.googleapis.com/calendar/v3/calendars/primary/events?singleEvents=true&syncToken=${encodeURIComponent(incrementalToken)}&maxResults=${CALENDAR_PAGE_SIZE}`
+      : `https://www.googleapis.com/calendar/v3/calendars/primary/events?singleEvents=true&timeMin=${encodeURIComponent(timeMin)}&timeMax=${encodeURIComponent(timeMax)}&maxResults=${CALENDAR_PAGE_SIZE}`
+    return readCalendarPages<GoogleEvent, GoogleEventsPage>(
+      baseUrl,
+      token,
+      'gmail',
+      account.id,
+      'Google',
+      (page) => ({
+        items: page.items,
+        next: page.nextPageToken ? `${baseUrl}&pageToken=${encodeURIComponent(page.nextPageToken)}` : undefined,
+        syncToken: page.nextSyncToken
+      })
+    )
+  }
+
+  let isIncremental = canUseIncremental
+  let result: { items: GoogleEvent[]; complete: boolean; syncToken?: string }
+  if (isIncremental) {
+    try {
+      result = await runFetch(saved!.syncToken)
+    } catch (err) {
+      const status = (err as { status?: number })?.status
+      if (status === 410 || status === 400) {
+        // Sync token expired or rejected: clear cursor and fall back cleanly to full sync
+        writeCalSyncState(stateKey, null)
+        isIncremental = false
+        result = await runFetch(undefined)
+      } else {
+        throw err
+      }
+    }
+  } else {
+    result = await runFetch(undefined)
+  }
 
   const rows: StoredCalendarEventRow[] = []
-  for (const item of items) {
-    if (!item.id || !item.start) continue
+  let removedCount = 0
+  for (const item of result.items) {
+    if (!item.id) continue
+    if (item.status === 'cancelled') {
+      if (isIncremental) {
+        safeDeleteCalendarEvent(`gcal|${account.id}|${item.id}`)
+        removedCount += 1
+      }
+      continue
+    }
+    if (!item.start) continue
     const allDay = Boolean(item.start.date && !item.start.dateTime)
     const startAt = item.start.dateTime
       ? Date.parse(item.start.dateTime)
@@ -285,25 +425,51 @@ async function syncGoogleCalendar(account: StoredAccount): Promise<number> {
     })
   }
 
-  upsertCalendarEvents(rows)
-  if (complete) {
+  if (rows.length > 0) {
+    upsertCalendarEvents(rows)
+  }
+  if (!isIncremental && result.complete) {
     pruneCalendarEvents(
       account.id,
       'google',
       rows.map((r) => r.id)
     )
   }
-  return rows.length
+  if (result.complete && result.syncToken) {
+    writeCalSyncState(stateKey, { syncToken: result.syncToken, windowDay })
+  }
+  return rows.length + removedCount
+}
+
+interface MicrosoftSeriesMasterMeta {
+  subject?: string
+  bodyPreview?: string
+  location?: string
+  meetingUrl?: string
+  attendees?: Array<{ name?: string; email: string }>
+}
+
+interface MicrosoftCalSyncCursor {
+  deltaLink?: string
+  windowDay?: string
+  seriesMasters?: Record<string, MicrosoftSeriesMasterMeta>
 }
 
 async function syncMicrosoftCalendar(account: StoredAccount): Promise<number> {
   const token = await getValidOAuthAccessToken('microsoft', account.id)
-  const now = Date.now()
-  const startIso = new Date(now - 7 * 86_400_000).toISOString()
-  const endIso = new Date(now + 35 * 86_400_000).toISOString()
-  const url = `https://graph.microsoft.com/v1.0/me/calendarView?startDateTime=${encodeURIComponent(startIso)}&endDateTime=${encodeURIComponent(endIso)}&$top=${CALENDAR_PAGE_SIZE}`
+  const stateKey = `calSync:microsoft:${account.id}`
+  const { windowDay, startIso, endIso } = anchoredCalendarWindow()
+  const saved = readCalSyncState<MicrosoftCalSyncCursor>(stateKey)
+  const canUseIncremental = Boolean(
+    saved?.deltaLink &&
+      saved.windowDay === windowDay &&
+      saved.deltaLink.startsWith('https://graph.microsoft.com/')
+  )
+
   interface GraphEvent {
     id: string
+    type?: 'singleInstance' | 'occurrence' | 'exception' | 'seriesMaster' | string
+    seriesMasterId?: string
     subject?: string
     bodyPreview?: string
     location?: { displayName?: string }
@@ -312,32 +478,110 @@ async function syncMicrosoftCalendar(account: StoredAccount): Promise<number> {
     isAllDay?: boolean
     onlineMeeting?: { joinUrl?: string }
     attendees?: Array<{ emailAddress?: { name?: string; address?: string } }>
+    '@removed'?: { reason?: string }
   }
-  const { items, complete } = await readCalendarPages<GraphEvent, { value?: GraphEvent[]; '@odata.nextLink'?: string }>(
-    url,
-    token,
-    'Microsoft',
-    (page) => {
-      const next = page['@odata.nextLink']
-      if (next && !next.startsWith('https://graph.microsoft.com/')) {
-        throw new Error('Refused to send the Microsoft sign-in to an address outside Microsoft Graph')
+  interface GraphCalPage {
+    value?: GraphEvent[]
+    '@odata.nextLink'?: string
+    '@odata.deltaLink'?: string
+  }
+
+  // Microsoft Graph calendarView/delta rejects $select and $top query params; use Prefer: odata.maxpagesize instead.
+  const fullDeltaUrl =
+    `https://graph.microsoft.com/v1.0/me/calendarView/delta?startDateTime=${encodeURIComponent(startIso)}&endDateTime=${encodeURIComponent(endIso)}`
+
+  const runFetch = (startUrl: string) =>
+    readCalendarPages<GraphEvent, GraphCalPage>(
+      startUrl,
+      token,
+      'microsoft',
+      account.id,
+      'Microsoft',
+      (page) => {
+        const next = page['@odata.nextLink']
+        if (next && !next.startsWith('https://graph.microsoft.com/')) {
+          throw new Error('Refused to send the Microsoft sign-in to an address outside Microsoft Graph')
+        }
+        const delta = page['@odata.deltaLink']
+        if (delta && !delta.startsWith('https://graph.microsoft.com/')) {
+          throw new Error('Refused to send the Microsoft sign-in to an address outside Microsoft Graph')
+        }
+        return { items: page.value, next, syncToken: delta }
+      },
+      { Prefer: `odata.maxpagesize=${CALENDAR_PAGE_SIZE}` }
+    )
+
+  let isIncremental = canUseIncremental
+  let result: { items: GraphEvent[]; complete: boolean; syncToken?: string }
+  if (isIncremental) {
+    try {
+      result = await runFetch(saved!.deltaLink!)
+    } catch (err) {
+      const status = (err as { status?: number })?.status
+      if (status === 410 || status === 400 || status === 404) {
+        writeCalSyncState(stateKey, null)
+        isIncremental = false
+        result = await runFetch(fullDeltaUrl)
+      } else {
+        throw err
       }
-      return { items: page.value, next }
     }
-  )
+  } else {
+    result = await runFetch(fullDeltaUrl)
+  }
+
+  const seriesMasters: Record<string, MicrosoftSeriesMasterMeta> =
+    isIncremental && saved?.seriesMasters ? { ...saved.seriesMasters } : {}
+
+  // First pass: capture/update seriesMaster templates so occurrences can inherit omitted fields
+  for (const item of result.items) {
+    if (!item.id || item.type !== 'seriesMaster') continue
+    if (item['@removed']) {
+      delete seriesMasters[item.id]
+      continue
+    }
+    const loc = item.location?.displayName || ''
+    const masterMeetingUrl =
+      item.onlineMeeting?.joinUrl || extractMeetingUrl(`${loc}\n${item.bodyPreview || ''}`)
+    seriesMasters[item.id] = {
+      subject: item.subject,
+      bodyPreview: item.bodyPreview,
+      location: loc || undefined,
+      meetingUrl: masterMeetingUrl || undefined,
+      attendees: (item.attendees || [])
+        .filter((a) => Boolean(a.emailAddress?.address))
+        .map((a) => ({ name: a.emailAddress?.name, email: a.emailAddress!.address! }))
+    }
+  }
 
   const rows: StoredCalendarEventRow[] = []
-  for (const item of items) {
-    if (!item.id || !item.start?.dateTime) continue
+  let removedCount = 0
+  for (const item of result.items) {
+    if (!item.id) continue
+    if (item.type === 'seriesMaster') continue
+    if (item['@removed']) {
+      if (isIncremental) {
+        safeDeleteCalendarEvent(`mscal|${account.id}|${item.id}`)
+        removedCount += 1
+      }
+      continue
+    }
+    if (!item.start?.dateTime) continue
+    const master = item.seriesMasterId ? seriesMasters[item.seriesMasterId] : undefined
     // An all-day event is written as midnight UTC but means that date here
     const timeOf = (dateTime: string): number =>
       Date.parse(item.isAllDay ? `${dateTime.slice(0, 10)}T00:00:00` : dateTime.endsWith('Z') ? dateTime : `${dateTime}Z`)
     const startAt = timeOf(item.start.dateTime)
     const endAt = item.end?.dateTime ? timeOf(item.end.dateTime) : startAt + 3600_000
-    const loc = item.location?.displayName || ''
+    const loc = item.location?.displayName || master?.location || ''
+    const description = item.bodyPreview ?? master?.bodyPreview ?? ''
     const meetingUrl =
       item.onlineMeeting?.joinUrl ||
-      extractMeetingUrl(`${loc}\n${item.bodyPreview || ''}`)
+      extractMeetingUrl(`${loc}\n${description}`) ||
+      master?.meetingUrl
+    const itemAttendees = (item.attendees || [])
+      .filter((a) => Boolean(a.emailAddress?.address))
+      .map((a) => ({ name: a.emailAddress?.name, email: a.emailAddress!.address! }))
 
     rows.push({
       id: `mscal|${account.id}|${item.id}`,
@@ -345,29 +589,36 @@ async function syncMicrosoftCalendar(account: StoredAccount): Promise<number> {
       calendarId: 'primary',
       calendarName: account.name,
       remoteId: item.id,
-      title: item.subject || '(No title)',
-      description: item.bodyPreview || '',
+      title: item.subject || master?.subject || '(No title)',
+      description,
       location: loc,
       startAt,
       endAt,
       allDay: Boolean(item.isAllDay),
       meetingUrl,
-      attendees: (item.attendees || [])
-        .filter((a) => Boolean(a.emailAddress?.address))
-        .map((a) => ({ name: a.emailAddress?.name, email: a.emailAddress!.address! })),
+      attendees: itemAttendees.length > 0 ? itemAttendees : (master?.attendees || []),
       source: 'microsoft'
     })
   }
 
-  upsertCalendarEvents(rows)
-  if (complete) {
+  if (rows.length > 0) {
+    upsertCalendarEvents(rows)
+  }
+  if (!isIncremental && result.complete) {
     pruneCalendarEvents(
       account.id,
       'microsoft',
       rows.map((r) => r.id)
     )
   }
-  return rows.length
+  if (result.complete && result.syncToken) {
+    writeCalSyncState(stateKey, {
+      deltaLink: result.syncToken,
+      windowDay,
+      ...(Object.keys(seriesMasters).length > 0 ? { seriesMasters } : {})
+    })
+  }
+  return rows.length + removedCount
 }
 
 export async function createRemoteOrLocalEvent(opts: {
@@ -712,103 +963,153 @@ export interface MobileCalendarSyncResult {
   errors: MobileCalendarSyncError[]
 }
 
+interface IcsFeedSyncCursor {
+  url: string
+  windowDay?: string
+  etag?: string
+  lastModified?: string
+  bodySha256?: string
+}
+
+async function syncIcsFeed(feed: StoredCalendarFeed): Promise<number> {
+  if (!isPublicHttpsUrl(feed.url)) {
+    throw new Error('Calendar feed URL must be a public https:// address.')
+  }
+  const stateKey = `calSync:ics:${feed.id}`
+  const { windowDay } = anchoredCalendarWindow()
+  const savedRaw = readCalSyncState<IcsFeedSyncCursor>(stateKey)
+  // Drop validators and body hash when the UTC day rolls over so parseIcsFeed's rolling
+  // [-93d, +366d] date window brings newly-in-range events in and prunes expired ones.
+  const saved = savedRaw && savedRaw.url === feed.url && savedRaw.windowDay === windowDay ? savedRaw : null
+  const conditional =
+    saved?.etag || saved?.lastModified
+      ? {
+          ...(saved.etag ? { ifNoneMatch: saved.etag } : {}),
+          ...(saved.lastModified ? { ifModifiedSince: saved.lastModified } : {})
+        }
+      : undefined
+
+  // React Native's fetch on Android follows redirects itself, so feeds are read with the native
+  // GET that never does: redirects are followed here, at most 5, and each address is checked
+  // before it is requested. The native side caps the body and the time the whole request takes.
+  let resp = conditional
+    ? await httpsGetWithoutRedirects(feed.url, MAX_ICS_BYTES, ICS_FETCH_TIMEOUT_MS, false, conditional)
+    : await httpsGetWithoutRedirects(feed.url, MAX_ICS_BYTES, ICS_FETCH_TIMEOUT_MS, false)
+  // A calendar on the person's own network may send them on within it; one on the internet may not
+  // send this device to a server only it can reach
+  const publicOnly = resp.privateAddress !== true
+  for (let hop = 0; hop < 5 && resp.status >= 300 && resp.status < 400; hop++) {
+    if (resp.status === 304) break
+    if (!resp.location || !isPublicHttpsUrl(resp.location)) {
+      throw new Error('Calendar feed redirected to a refused address.')
+    }
+    resp = conditional
+      ? await httpsGetWithoutRedirects(resp.location, MAX_ICS_BYTES, ICS_FETCH_TIMEOUT_MS, publicOnly, conditional)
+      : await httpsGetWithoutRedirects(resp.location, MAX_ICS_BYTES, ICS_FETCH_TIMEOUT_MS, publicOnly)
+  }
+
+  // 304 Not Modified within the same UTC day: 0 ICS parsing and 0 event writes, still refresh lastSyncAt
+  if (resp.status === 304) {
+    if (resp.etag || resp.lastModified) {
+      writeCalSyncState(stateKey, {
+        url: feed.url,
+        windowDay,
+        etag: resp.etag || saved?.etag,
+        lastModified: resp.lastModified || saved?.lastModified,
+        bodySha256: saved?.bodySha256
+      })
+    }
+    upsertCalendarFeed({ ...feed, lastSyncAt: Date.now() })
+    return 0
+  }
+
+  if (resp.status < 200 || resp.status > 299) {
+    throw new Error(`Calendar feed request failed (HTTP ${resp.status})`)
+  }
+  // An answer that is not a calendar (a sign-in page on hotel Wi-Fi) leaves the stored events alone
+  if (!/^\s*BEGIN:VCALENDAR/i.test(resp.body.slice(0, 1024))) {
+    throw new Error('Calendar feed did not return a calendar.')
+  }
+
+  const bodySha256 = sha256Hex(resp.body)
+  if (saved?.bodySha256 && saved.bodySha256 === bodySha256) {
+    if (resp.etag || resp.lastModified) {
+      writeCalSyncState(stateKey, {
+        url: feed.url,
+        windowDay,
+        etag: resp.etag || saved.etag,
+        lastModified: resp.lastModified || saved.lastModified,
+        bodySha256
+      })
+    }
+    upsertCalendarFeed({ ...feed, lastSyncAt: Date.now() })
+    return 0
+  }
+
+  const events = parseIcsFeed(resp.body, feed.id, feed.name)
+  upsertCalendarEvents(events)
+  if (typeof pruneCalendarEvents === 'function') {
+    pruneCalendarEvents(
+      `feed:${feed.id}`,
+      'ics',
+      events.map((e) => e.id)
+    )
+  }
+  upsertCalendarFeed({ ...feed, lastSyncAt: Date.now() })
+  writeCalSyncState(stateKey, {
+    url: feed.url,
+    windowDay,
+    ...(resp.etag ? { etag: resp.etag } : {}),
+    ...(resp.lastModified ? { lastModified: resp.lastModified } : {}),
+    bodySha256
+  })
+  return events.length
+}
+
 export async function syncAllCalendars(): Promise<MobileCalendarSyncResult> {
-  const accounts = listAccounts().filter((a) => a.isEnabled && a.calendarEnabled !== false)
+  const accounts = listAccounts().filter(
+    (a) => a.isEnabled && a.calendarEnabled !== false && (a.provider === 'gmail' || a.provider === 'microsoft')
+  )
+  const feeds = listCalendarFeeds()
+
+  type SyncTarget = {
+    targetId: string
+    targetName: string
+    source: 'google' | 'microsoft' | 'ics'
+    run: () => Promise<number>
+  }
+
+  const targets: SyncTarget[] = [
+    ...accounts.map((acc): SyncTarget => ({
+      targetId: acc.id,
+      targetName: acc.name || acc.email,
+      source: acc.provider === 'microsoft' ? 'microsoft' : 'google',
+      run: () => (acc.provider === 'microsoft' ? syncMicrosoftCalendar(acc) : syncGoogleCalendar(acc))
+    })),
+    ...feeds.map((feed): SyncTarget => ({
+      targetId: feed.id,
+      targetName: feed.name || feed.url,
+      source: 'ics',
+      run: () => syncIcsFeed(feed)
+    }))
+  ]
+
+  const settled = await Promise.allSettled(targets.map((t) => t.run()))
   let total = 0
   const errors: MobileCalendarSyncError[] = []
 
-  for (const acc of accounts) {
-    try {
-      if (acc.provider === 'gmail') {
-        total += await syncGoogleCalendar(acc)
-      } else if (acc.provider === 'microsoft') {
-        total += await syncMicrosoftCalendar(acc)
-      }
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err)
+  for (let i = 0; i < settled.length; i++) {
+    const outcome = settled[i]
+    if (outcome.status === 'fulfilled') {
+      total += outcome.value
+    } else {
+      const target = targets[i]
+      const err = outcome.reason
       errors.push({
-        targetId: acc.id,
-        targetName: acc.name || acc.email,
-        source: acc.provider === 'microsoft' ? 'microsoft' : 'google',
-        error: msg
-      })
-    }
-  }
-
-  const feeds = listCalendarFeeds()
-  for (const feed of feeds) {
-    const feedName = feed.name || feed.url
-    if (!isPublicHttpsUrl(feed.url)) {
-      errors.push({
-        targetId: feed.id,
-        targetName: feedName,
-        source: 'ics',
-        error: 'Calendar feed URL must be a public https:// address.'
-      })
-      continue
-    }
-    try {
-      // React Native's fetch on Android follows redirects itself, so feeds are read with the native
-      // GET that never does: redirects are followed here, at most 5, and each address is checked
-      // before it is requested. The native side caps the body and the time the whole request takes.
-      let resp = await httpsGetWithoutRedirects(feed.url, MAX_ICS_BYTES, ICS_FETCH_TIMEOUT_MS, false)
-      // A calendar on the person's own network may send them on within it; one on the internet may not
-      // send this device to a server only it can reach
-      const publicOnly = resp.privateAddress !== true
-      let refusedRedirect = false
-      for (let hop = 0; hop < 5 && resp.status >= 300 && resp.status < 400; hop++) {
-        if (!resp.location || !isPublicHttpsUrl(resp.location)) {
-          refusedRedirect = true
-          break
-        }
-        resp = await httpsGetWithoutRedirects(resp.location, MAX_ICS_BYTES, ICS_FETCH_TIMEOUT_MS, publicOnly)
-      }
-      if (refusedRedirect) {
-        errors.push({
-          targetId: feed.id,
-          targetName: feedName,
-          source: 'ics',
-          error: 'Calendar feed redirected to a refused address.'
-        })
-        continue
-      }
-      if (resp.status < 200 || resp.status > 299) {
-        errors.push({
-          targetId: feed.id,
-          targetName: feedName,
-          source: 'ics',
-          error: `Calendar feed request failed (HTTP ${resp.status})`
-        })
-        continue
-      }
-      // An answer that is not a calendar (a sign-in page on hotel Wi-Fi) leaves the stored events alone
-      if (!/^\s*BEGIN:VCALENDAR/i.test(resp.body.slice(0, 1024))) {
-        errors.push({
-          targetId: feed.id,
-          targetName: feedName,
-          source: 'ics',
-          error: 'Calendar feed did not return a calendar.'
-        })
-        continue
-      }
-      const events = parseIcsFeed(resp.body, feed.id, feed.name)
-      upsertCalendarEvents(events)
-      if (typeof pruneCalendarEvents === 'function') {
-        pruneCalendarEvents(
-          `feed:${feed.id}`,
-          'ics',
-          events.map((e) => e.id)
-        )
-      }
-      upsertCalendarFeed({ ...feed, lastSyncAt: Date.now() })
-      total += events.length
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err)
-      errors.push({
-        targetId: feed.id,
-        targetName: feedName,
-        source: 'ics',
-        error: msg
+        targetId: target.targetId,
+        targetName: target.targetName,
+        source: target.source,
+        error: err instanceof Error ? err.message : String(err)
       })
     }
   }

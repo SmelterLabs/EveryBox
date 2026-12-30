@@ -24,8 +24,138 @@ const SAFE_DATA_IMAGE_URI_RE = /^data:image\/(?:png|jpe?g|gif|webp|bmp|avif);bas
 const SAFE_CSS_POSITION = 'static|relative|sticky|inherit|initial|unset|revert'
 const SAFE_CSS_URL = String.raw`(?:https:|cid:|data:image\/(?:png|jpe?g|gif|webp|bmp|avif);base64,)`
 
+// Precompiled linear-time CSS sanitizer patterns (reused across every style attribute and <style> block)
+const CSS_ESCAPE_RE = /\\(?:([0-9a-f]{1,6})[ \t\n\r\f]?|([\s\S])|$)/gi
+const CSS_COMMENT_RE = /\/\*[\s\S]*?(?:\*\/|$)/g
+const CSS_IMPORT_RE = /@import\b[^;]*(?:;|$)/gi
+const CSS_UNSAFE_POSITION_RE = new RegExp(
+  String.raw`(^|[^\w-])position\s*:(?!\s*(?:${SAFE_CSS_POSITION})\s*(?:[!;})]|$))[^;}){"']*`,
+  'gi'
+)
+const CSS_BLOCKED_FUNC_RE = /(?:-webkit-)?image-set\s*\(|(?:-webkit-)?cross-fade\s*\(|\bsrc\s*\(|expression\s*\(/gi
+const CSS_BLOCKED_PROP_RE = /(?:behavior|-moz-binding)\s*:/gi
+const CSS_URL_OPEN_RE = /url\s*\(\s*(['"]?)\s*/gi
+const CSS_URL_PROTO_REL_RE = /url\((['"]?)\/\//gi
+const CSS_URL_UNSAFE_RE = new RegExp(String.raw`url\((['"]?)(?!['"]?${SAFE_CSS_URL})`, 'gi')
+const CSS_URL_HTTPS_RE = /url\((['"]?)https:/gi
+// Neutralize viewport-height units (vh/dvh/svh/lvh) so embedded auto-sized WebViews never loop.
+// Leading delimiters keep matching strictly linear even on adversarial digit runs.
+const CSS_HEIGHT_VH_PROP_RE = /(^|[^\w-])((?:min-|max-)?height)\s*:\s*(?:\d+(?:\.\d+)?|\.\d+)(?:[dsl]?vh)\b/gi
+const CSS_ANY_VH_RE = /(^|[\s:,(+])(?:-?(?:\d+(?:\.\d+)?|\.\d+))(?:[dsl]?vh)\b(?!\.)/gi
+const CSS_HAS_POSITION_RE = /position/i
+const CSS_HAS_URL_RE = /url/i
+const CSS_HAS_VH_RE = /vh\b/i
+const CSS_HAS_BLOCKED_FUNC_RE = /(?:image-set|cross-fade|\bsrc\s*\(|expression)/i
+const CSS_HAS_BLOCKED_PROP_RE = /(?:behavior|-moz-binding)/i
+
+// Dark-mode normalization matchers emitted as two direct classes (.eb-dm-bg, .eb-dm-fg)
+// instead of 55 case-insensitive [style*=... i] attribute selectors.
+export const DARK_MODE_BG_CLASS = 'eb-dm-bg'
+export const DARK_MODE_FG_CLASS = 'eb-dm-fg'
+
+const DARK_MODE_LIGHT_BGCOLORS = new Set([
+  '#ffffff', '#fff', 'white', '#fefefe', '#fdfdfd', '#fcfcfc', '#fafafa', '#f9f9f9',
+  '#f8f9fa', '#f7f7f7', '#f5f5f5', '#f4f4f4', '#f2f2f2', '#f0f0f0', '#eeeeee', '#eee'
+])
+const DARK_MODE_DARK_FONT_COLORS = new Set([
+  '#000000', '#000', 'black', '#111111', '#222222', '#333333', '#444444'
+])
+const DARK_MODE_LIGHT_BG_STYLE_RE =
+  /(?:^|[;\s])(?:background:\s*(?:#fff|white)|background-color:\s*(?:#fff|white|rgb\(255|rgb\(250|rgb\(24|#f))/i
+const DARK_MODE_DARK_TEXT_STYLE_RE =
+  /(?:^|[;\s])color:\s*(?:#000|#111|#1a|#222|#212|#333|#444|black|rgb\(0,|rgb\([1-5])/i
+
+// Pre-checks for bare-link detection in linkifyHtmlText.
+// No HTML named entity decodes to ASCII letters, so a text chunk without `https`, `www`, or `&#`
+// cannot decode to a bare https:// or www. link.
+const BARE_LINK_FAST_RE = /https:\/\/|www\./i
+const BARE_LINK_ENTITY_HINT_RE = /https|www|&#/i
+
+// Hoisted EntityDecoder reused across all text chunks (linkifyHtmlText is synchronous and non-reentrant).
+let decodedEntityBuf = ''
+const sharedEntityDecoder = new EntityDecoder(htmlDecodeTree, (codePoint) => {
+  decodedEntityBuf += String.fromCodePoint(codePoint)
+})
+
+export const EMAIL_WEBVIEW_MIN_HEIGHT = 60
+export const EMAIL_WEBVIEW_MAX_HEIGHT = 24000
+export const EMAIL_WEBVIEW_HEIGHT_DEADBAND = 1
+
+/**
+ * Resolves the next WebView height from a document-reported content height without adding
+ * viewport-expanding padding (breathing space lives on the outer RN container instead),
+ * enforcing [60, 24000] bounds and a 1 px deadband to prevent subpixel churn.
+ */
+export function resolveWebViewHeight(prevHeight: number, reportedHeight: number): number {
+  if (!Number.isFinite(reportedHeight) || reportedHeight <= 40) return prevHeight
+  const next = Math.min(
+    Math.max(Math.ceil(reportedHeight), EMAIL_WEBVIEW_MIN_HEIGHT),
+    EMAIL_WEBVIEW_MAX_HEIGHT
+  )
+  return Math.abs(next - prevHeight) <= EMAIL_WEBVIEW_HEIGHT_DEADBAND ? prevHeight : next
+}
+
+function isAsciiAlpha(code: number): boolean {
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122)
+}
+
+function isTagNameChar(code: number): boolean {
+  return (
+    (code >= 65 && code <= 90) ||
+    (code >= 97 && code <= 122) ||
+    (code >= 48 && code <= 57) ||
+    code === 45
+  )
+}
+
+function isHtmlWhitespace(code: number): boolean {
+  if (code <= 32) {
+    return code === 32 || (code >= 9 && code <= 13)
+  }
+  return code >= 160 && /\s/.test(String.fromCharCode(code))
+}
+
+/** Lowercases ASCII letters only, returning the original string with zero allocation when already lowercase. */
+function asciiLower(s: string): string {
+  for (let k = 0; k < s.length; k++) {
+    const c = s.charCodeAt(k)
+    if (c >= 65 && c <= 90) {
+      let out = s.slice(0, k)
+      for (let m = k; m < s.length; m++) {
+        const ch = s.charCodeAt(m)
+        out += ch >= 65 && ch <= 90 ? String.fromCharCode(ch + 32) : s[m]
+      }
+      return out
+    }
+  }
+  return s
+}
+
+/** Finds `</tagNameLower` case-insensitively in `html` without copying or lowercasing the whole document. */
+function findClosingTagStart(html: string, tagNameLower: string, fromIndex: number): number {
+  const tagLen = tagNameLower.length
+  const htmlLen = html.length
+  let pos = html.indexOf('</', fromIndex)
+  while (pos !== -1) {
+    if (pos + 2 + tagLen <= htmlLen) {
+      let match = true
+      for (let k = 0; k < tagLen; k++) {
+        let c = html.charCodeAt(pos + 2 + k)
+        if (c >= 65 && c <= 90) c += 32
+        if (c !== tagNameLower.charCodeAt(k)) {
+          match = false
+          break
+        }
+      }
+      if (match) return pos
+    }
+    pos = html.indexOf('</', pos + 2)
+  }
+  return -1
+}
+
 function normalizeImageUrl(rawValue: string): string {
-  const rawUrl = decodeHtmlEntities(rawValue).trim()
+  const rawUrl = (rawValue.indexOf('&') === -1 ? rawValue : decodeHtmlEntities(rawValue)).trim()
   return /^\/\/[^\s]+/.test(rawUrl) ? `https:${rawUrl}` : rawUrl
 }
 
@@ -43,11 +173,11 @@ function splitSrcsetCandidates(raw: string): string[] {
   let i = 0
   const len = raw.length
   while (i < len) {
-    while (i < len && /[\s,]/.test(raw[i])) i++
+    while (i < len && (raw.charCodeAt(i) === 44 || isHtmlWhitespace(raw.charCodeAt(i)))) i++
     if (i >= len) break
     start = i
     // Read URL token (stops at whitespace; trailing commas belong to candidate separator)
-    while (i < len && !/\s/.test(raw[i])) i++
+    while (i < len && !isHtmlWhitespace(raw.charCodeAt(i))) i++
     // If URL ended with commas (no descriptor), split right after URL
     let urlEnd = i
     while (urlEnd > start && raw[urlEnd - 1] === ',') urlEnd--
@@ -67,7 +197,7 @@ function sanitizeSrcset(
   rawValue: string,
   allowRemoteImages: boolean
 ): { value: string | null; hadBlockedImages: boolean } {
-  const decoded = decodeHtmlEntities(rawValue).trim()
+  const decoded = (rawValue.indexOf('&') === -1 ? rawValue : decodeHtmlEntities(rawValue)).trim()
   if (!decoded) return { value: null, hadBlockedImages: false }
   let hadBlockedImages = false
   const kept: string[] = []
@@ -86,7 +216,7 @@ function sanitizeSrcset(
 }
 
 function decodeCssEscapes(css: string): string {
-  return css.replace(/\\(?:([0-9a-f]{1,6})[ \t\n\r\f]?|([\s\S])|$)/gi, (_match, hex?: string, char?: string) => {
+  return css.replace(CSS_ESCAPE_RE, (_match, hex?: string, char?: string) => {
     if (hex) {
       const code = parseInt(hex, 16)
       return code === 0 || code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff) ? '\ufffd' : String.fromCodePoint(code)
@@ -101,40 +231,61 @@ function sanitizeEmailCss(
   css: string,
   allowRemoteImages: boolean
 ): { css: string; hadBlockedImages: boolean } {
+  if (!css) return { css: '', hadBlockedImages: false }
   let hadBlockedImages = false
-  let out = decodeCssEscapes(css)
-    // Remove leftover backslashes so decoded escapes cannot re-introduce escape sequences
-    .replace(/\\/g, '')
+  let out = css
+  if (out.indexOf('\\') !== -1) {
+    // Decode CSS escapes and remove leftover backslashes so they cannot re-introduce escape sequences
+    out = decodeCssEscapes(out).replace(/\\/g, '')
+  }
+  if (out.indexOf('/*') !== -1) {
     // Strip CSS comments so `position/**/:/**/fixed` cannot split tokens
-    .replace(/\/\*[\s\S]*?(?:\*\/|$)/g, ' ')
+    out = out.replace(CSS_COMMENT_RE, ' ')
+  }
+  if (out.indexOf('@') !== -1) {
     // Remove @import rules that can fetch remote stylesheets
     // (a space stays, so the text on both sides cannot join into a word the filters look for)
-    .replace(/@import\b[^;]*(?:;|$)/gi, ' ')
+    out = out.replace(CSS_IMPORT_RE, ' ')
+  }
+  if (CSS_HAS_POSITION_RE.test(out)) {
     // Block CSS overlay positioning that can spoof app chrome or hijack clicks, also when the value
     // comes from a variable or function this filter cannot read. The value ends at a bracket or quote too:
     // in a feature query or a selector, what follows is the rest of the style sheet
-    .replace(
-      new RegExp(String.raw`(^|[^\w-])position\s*:(?!\s*(?:${SAFE_CSS_POSITION})\s*(?:[!;})]|$))[^;}){"']*`, 'gi'),
-      '$1position: static'
-    )
+    out = out.replace(CSS_UNSAFE_POSITION_RE, '$1position: static')
+  }
+  if (CSS_HAS_BLOCKED_FUNC_RE.test(out)) {
     // Neutralize legacy expression/binding and unsafe CSS functions
-    .replace(/(?:-webkit-)?image-set\s*\(|(?:-webkit-)?cross-fade\s*\(|\bsrc\s*\(/gi, 'blocked(')
-    .replace(/expression\s*\(/gi, 'blocked(')
-    .replace(/behavior\s*:/gi, 'blocked:')
-    .replace(/-moz-binding\s*:/gi, 'blocked:')
-    .replace(/url\s*\(\s*(['"]?)\s*/gi, 'url($1')
-    // Upgrade protocol-relative CSS image URLs (`url(//cdn.example/x.png)`) to https
-    .replace(/url\((['"]?)\/\//gi, 'url($1https://')
-    // Neutralize CSS url(...) pointing to data:image/svg+xml or any non-allowlisted scheme
-    .replace(new RegExp(String.raw`url\((['"]?)(?!['"]?${SAFE_CSS_URL})`, 'gi'), 'url($1blocked:')
-  if (!allowRemoteImages) {
-    out = out.replace(/url\((['"]?)https:/gi, (_match, quote: string) => {
-      hadBlockedImages = true
-      return `url(${quote}blocked:`
-    })
+    out = out.replace(CSS_BLOCKED_FUNC_RE, 'blocked(')
+  }
+  if (CSS_HAS_BLOCKED_PROP_RE.test(out)) {
+    out = out.replace(CSS_BLOCKED_PROP_RE, 'blocked:')
+  }
+  if (CSS_HAS_URL_RE.test(out)) {
+    out = out
+      .replace(CSS_URL_OPEN_RE, 'url($1')
+      // Upgrade protocol-relative CSS image URLs (`url(//cdn.example/x.png)`) to https
+      .replace(CSS_URL_PROTO_REL_RE, 'url($1https://')
+      // Neutralize CSS url(...) pointing to data:image/svg+xml or any non-allowlisted scheme
+      .replace(CSS_URL_UNSAFE_RE, 'url($1blocked:')
+    if (!allowRemoteImages) {
+      out = out.replace(CSS_URL_HTTPS_RE, (_match, quote: string) => {
+        hadBlockedImages = true
+        return `url(${quote}blocked:`
+      })
+    }
+  }
+  if (CSS_HAS_VH_RE.test(out)) {
+    // Neutralize viewport-height units so embedded auto-sized WebViews never enter a resize loop
+    out = out
+      .replace(CSS_HEIGHT_VH_PROP_RE, (_match, prefix: string, prop: string) =>
+        `${prefix}${prop}: ${asciiLower(prop) === 'min-height' ? '0' : 'auto'}`
+      )
+      .replace(CSS_ANY_VH_RE, '$10px')
   }
   // Read by the WebView, styles nested this deep end the page or stall it for minutes
-  return { css: isNestedTooDeep(out) ? '' : out, hadBlockedImages }
+  const needsDepthCheck =
+    out.indexOf('{') !== -1 || out.indexOf('(') !== -1 || out.indexOf('[') !== -1
+  return { css: needsDepthCheck && isNestedTooDeep(out) ? '' : out, hadBlockedImages }
 }
 
 // Marks the links the app itself made. No attribute of this name is kept from an email.
@@ -145,26 +296,39 @@ const BARE_LINK_ATTRIBUTE = 'data-eb-link'
  * the decoded text; the text itself is written back exactly as it came, so only the tags are new.
  */
 function linkifyHtmlText(raw: string): string {
+  if (raw.length < 7) return raw
+  const firstAmp = raw.indexOf('&')
+  if (firstAmp === -1) {
+    if (!BARE_LINK_FAST_RE.test(raw)) return raw
+    let out = ''
+    let done = 0
+    for (const { start, end, href } of findBareHttpsLinks(raw)) {
+      const written = href.replace(/&/g, '&amp;').replace(/"/g, '&quot;')
+      out += `${raw.slice(done, start)}<a ${BARE_LINK_ATTRIBUTE} href="${written}">${raw.slice(start, end)}</a>`
+      done = end
+    }
+    return done === 0 ? raw : out + raw.slice(done)
+  }
+
+  if (!BARE_LINK_ENTITY_HINT_RE.test(raw)) return raw
+
   // Where each reference ends in the decoded text, and how much longer the raw text is up to there
   const references: Array<{ end: number; shift: number }> = []
   let text = ''
   let copied = 0
-  let decoded = ''
-  // Every name HTML knows, with or without its semicolon, just as the WebView will read the text
-  const decoder = new EntityDecoder(htmlDecodeTree, (codePoint) => {
-    decoded += String.fromCodePoint(codePoint)
-  })
-  for (let at = raw.indexOf('&'); at !== -1; at = raw.indexOf('&', Math.max(copied, at + 1))) {
-    decoded = ''
-    decoder.startEntity(DecodingMode.Legacy)
-    const written = decoder.write(raw, at + 1)
-    const length = written < 0 ? decoder.end() : written
+  for (let at = firstAmp; at !== -1; at = raw.indexOf('&', Math.max(copied, at + 1))) {
+    decodedEntityBuf = ''
+    sharedEntityDecoder.startEntity(DecodingMode.Legacy)
+    const written = sharedEntityDecoder.write(raw, at + 1)
+    const length = written < 0 ? sharedEntityDecoder.end() : written
     if (length === 0) continue
-    text += raw.slice(copied, at) + decoded
+    text += raw.slice(copied, at) + decodedEntityBuf
     copied = at + length
     references.push({ end: text.length, shift: copied - text.length })
   }
   text += raw.slice(copied)
+  if (!BARE_LINK_FAST_RE.test(text)) return raw
+
   let next = 0
   const rawPosition = (position: number): number => {
     while (next < references.length && references[next].end <= position) next++
@@ -179,7 +343,7 @@ function linkifyHtmlText(raw: string): string {
     out += `${raw.slice(done, rawStart)}<a ${BARE_LINK_ATTRIBUTE} href="${written}">${raw.slice(rawStart, rawEnd)}</a>`
     done = rawEnd
   }
-  return out + raw.slice(done)
+  return done === 0 ? raw : out + raw.slice(done)
 }
 
 /**
@@ -204,75 +368,99 @@ export function buildEmailDocument(
   const { allowRemoteImages, nonce, theme, forceLightCanvas = false } = options
   const useLightCanvas = forceLightCanvas || !theme.isDark
   const useDarkNormalization = theme.isDark && !forceLightCanvas
-  // Only ASCII letters matter to HTML, and full lower-casing can change the length ("İ" becomes two
-  // characters), which would shift every position taken from this copy
-  const lower = rawHtml.replace(/[A-Z]+/g, (letters) => letters.toLowerCase())
-  let body = ''
+  const len = rawHtml.length
+  const bodyParts: string[] = []
   let hadBlockedImages = false
   let i = 0
   let insideLink = false
-  const keepText = (text: string): void => {
-    body += insideLink ? text : linkifyHtmlText(text)
+
+  const keepText = (start: number, end: number): void => {
+    if (end <= start) return
+    const text = rawHtml.slice(start, end)
+    bodyParts.push(insideLink ? text : linkifyHtmlText(text))
   }
-  while (i < rawHtml.length) {
+
+  while (i < len) {
     const lt = rawHtml.indexOf('<', i)
     if (lt === -1) {
-      keepText(rawHtml.slice(i))
+      keepText(i, len)
       break
     }
-    keepText(rawHtml.slice(i, lt))
+    if (lt > i) keepText(i, lt)
     i = lt + 1
-    const isClosing = rawHtml[i] === '/'
+    if (i >= len) {
+      bodyParts.push('&lt;')
+      break
+    }
+    const firstCode = rawHtml.charCodeAt(i)
+    const isClosing = firstCode === 47 // '/'
     const nameStart = isClosing ? i + 1 : i
-    if (!/[a-z]/.test(lower[nameStart] ?? '')) {
-      if (lower.startsWith('!--', i)) {
+    if (nameStart >= len || !isAsciiAlpha(rawHtml.charCodeAt(nameStart))) {
+      if (firstCode === 33 && rawHtml.startsWith('!--', i)) {
         const end = rawHtml.indexOf('-->', i + 3)
-        i = end === -1 ? rawHtml.length : end + 3
-      } else if (isClosing || rawHtml[i] === '!' || rawHtml[i] === '?') {
+        i = end === -1 ? len : end + 3
+      } else if (isClosing || firstCode === 33 || firstCode === 63) {
+        // '!' = 33, '?' = 63
         const end = rawHtml.indexOf('>', i)
-        i = end === -1 ? rawHtml.length : end + 1
+        i = end === -1 ? len : end + 1
       } else {
-        body += '&lt;'
+        bodyParts.push('&lt;')
       }
       continue
     }
-    let j = nameStart
-    while (j < rawHtml.length && /[a-z0-9-]/.test(lower[j])) j++
-    const name = lower.slice(nameStart, j)
+
+    let j = nameStart + 1
+    while (j < len && isTagNameChar(rawHtml.charCodeAt(j))) j++
+    const name = asciiLower(rawHtml.slice(nameStart, j))
 
     const attributes: Array<[string, string]> = []
     let closed = false
-    while (j < rawHtml.length) {
-      if (rawHtml[j] === '>') {
+    while (j < len) {
+      const ch = rawHtml.charCodeAt(j)
+      if (ch === 62) {
+        // '>'
         closed = true
         j++
         break
       }
-      if (rawHtml[j] === '/' || /\s/.test(rawHtml[j])) {
+      if (ch === 47 || isHtmlWhitespace(ch)) {
+        // '/' or whitespace
         j++
         continue
       }
       const attributeStart = j++
-      while (j < rawHtml.length && !/[\s/>=]/.test(rawHtml[j])) j++
-      const attribute = lower.slice(attributeStart, j)
-      while (j < rawHtml.length && /\s/.test(rawHtml[j])) j++
-      let value = ''
-      if (rawHtml[j] === '=') {
+      while (j < len) {
+        const c = rawHtml.charCodeAt(j)
+        if (c === 47 || c === 62 || c === 61 || isHtmlWhitespace(c)) break
         j++
-        while (j < rawHtml.length && /\s/.test(rawHtml[j])) j++
-        const quote = rawHtml[j]
-        if (quote === '"' || quote === "'") {
-          const end = rawHtml.indexOf(quote, j + 1)
-          if (end === -1) {
-            j = rawHtml.length
-            break
+      }
+      const attribute = asciiLower(rawHtml.slice(attributeStart, j))
+      while (j < len && isHtmlWhitespace(rawHtml.charCodeAt(j))) j++
+      let value = ''
+      if (j < len && rawHtml.charCodeAt(j) === 61) {
+        // '='
+        j++
+        while (j < len && isHtmlWhitespace(rawHtml.charCodeAt(j))) j++
+        if (j < len) {
+          const quote = rawHtml.charCodeAt(j)
+          if (quote === 34 || quote === 39) {
+            // '"' or "'"
+            const end = rawHtml.indexOf(quote === 34 ? '"' : "'", j + 1)
+            if (end === -1) {
+              j = len
+              break
+            }
+            value = rawHtml.slice(j + 1, end)
+            j = end + 1
+          } else {
+            const valueStart = j
+            while (j < len) {
+              const c = rawHtml.charCodeAt(j)
+              if (c === 62 || isHtmlWhitespace(c)) break
+              j++
+            }
+            value = rawHtml.slice(valueStart, j)
           }
-          value = rawHtml.slice(j + 1, end)
-          j = end + 1
-        } else {
-          const valueStart = j
-          while (j < rawHtml.length && !/[\s>]/.test(rawHtml[j])) j++
-          value = rawHtml.slice(valueStart, j)
         }
       }
       attributes.push([attribute, value])
@@ -282,20 +470,20 @@ export function buildEmailDocument(
     if (!closed) break
 
     if (!isClosing && (DROPPED_WITH_CONTENT.has(name) || name === 'style')) {
-      const end = lower.indexOf(`</${name}`, i)
-      const contentEnd = end === -1 ? rawHtml.length : end
+      const end = findClosingTagStart(rawHtml, name, i)
+      const contentEnd = end === -1 ? len : end
       if (name === 'style') {
         const sanitized = sanitizeEmailCss(rawHtml.slice(i, contentEnd), allowRemoteImages)
         if (sanitized.hadBlockedImages) hadBlockedImages = true
-        const safeCss = sanitized.css.replace(/</g, '\\3c ')
-        body += `<style>${safeCss}</style>`
+        const safeCss = sanitized.css.indexOf('<') === -1 ? sanitized.css : sanitized.css.replace(/</g, '\\3c ')
+        bodyParts.push(`<style>${safeCss}</style>`)
       }
       i = contentEnd
       continue
     }
     if (!KEPT_TAGS.has(name)) continue
     if (isClosing) {
-      body += `</${name}>`
+      bodyParts.push(`</${name}>`)
       if (name === 'a') insideLink = false
       continue
     }
@@ -304,11 +492,25 @@ export function buildEmailDocument(
     if (name === 'a') insideLink = true
     let kept = ''
     let dropTag = false
-    for (const [attribute, value] of attributes) {
+    let existingClass: string | null = null
+    let needDarkBg = false
+    let needDarkFg = false
+
+    for (let aIdx = 0; aIdx < attributes.length; aIdx++) {
+      const [attribute, value] = attributes[aIdx]
       if (!KEPT_ATTRIBUTES.has(attribute)) continue
+      if (attribute === 'class') {
+        if (existingClass === null) existingClass = value
+        continue
+      }
       if (attribute === 'style') {
-        const sanitized = sanitizeEmailCss(decodeHtmlEntities(value), allowRemoteImages)
+        const decodedStyle = value.indexOf('&') === -1 ? value : decodeHtmlEntities(value)
+        const sanitized = sanitizeEmailCss(decodedStyle, allowRemoteImages)
         if (sanitized.hadBlockedImages) hadBlockedImages = true
+        if (useDarkNormalization && sanitized.css.length > 0) {
+          if (!needDarkBg && DARK_MODE_LIGHT_BG_STYLE_RE.test(sanitized.css)) needDarkBg = true
+          if (!needDarkFg && DARK_MODE_DARK_TEXT_STYLE_RE.test(sanitized.css)) needDarkFg = true
+        }
         // Written back escaped, so the WebView reads exactly the text that was checked
         kept += ` style="${sanitized.css.replace(/&/g, '&amp;').replace(/"/g, '&quot;')}"`
         continue
@@ -322,12 +524,22 @@ export function buildEmailDocument(
         continue
       }
       if (attribute !== 'href' && attribute !== 'src' && attribute !== 'background') {
+        if (useDarkNormalization) {
+          if (attribute === 'bgcolor' && !needDarkBg) {
+            if (DARK_MODE_LIGHT_BGCOLORS.has(asciiLower(value.trim()))) needDarkBg = true
+          } else if (attribute === 'color' && name === 'font' && !needDarkFg) {
+            if (DARK_MODE_DARK_FONT_COLORS.has(asciiLower(value.trim()))) needDarkFg = true
+          }
+        }
         kept += ` ${attribute}="${value.replace(/"/g, '&quot;')}"`
         continue
       }
       // Check the decoded address and write that same decoded address back, so the WebView
       // reads exactly what was checked.
-      const url = attribute === 'href' ? decodeHtmlEntities(value).trim() : normalizeImageUrl(value)
+      const url =
+        attribute === 'href'
+          ? (value.indexOf('&') === -1 ? value : decodeHtmlEntities(value)).trim()
+          : normalizeImageUrl(value)
       const written = ` ${attribute}="${url.replace(/&/g, '&amp;').replace(/"/g, '&quot;')}"`
       if (attribute === 'href') {
         if (/^(?:https:\/\/|mailto:)/i.test(url)) kept += written
@@ -346,9 +558,20 @@ export function buildEmailDocument(
         dropTag = true
       }
     }
-    if (!dropTag) body += `<${name}${kept}>`
+
+    if (!dropTag) {
+      if (existingClass !== null || needDarkBg || needDarkFg) {
+        const clsParts: string[] = []
+        if (existingClass !== null && existingClass.length > 0) clsParts.push(existingClass)
+        if (needDarkBg) clsParts.push(DARK_MODE_BG_CLASS)
+        if (needDarkFg) clsParts.push(DARK_MODE_FG_CLASS)
+        kept = ` class="${clsParts.join(' ').replace(/"/g, '&quot;')}"${kept}`
+      }
+      bodyParts.push(`<${name}${kept}>`)
+    }
   }
 
+  const body = bodyParts.join('')
   const imgSrc = allowRemoteImages ? 'data: cid: https:' : 'data: cid:'
   const baseBg = forceLightCanvas ? '#FFFFFF' : 'transparent'
   const baseText = forceLightCanvas ? '#111827' : theme.textPrimary
@@ -358,85 +581,24 @@ export function buildEmailDocument(
   const rootPadding = forceLightCanvas ? '12px' : '0'
   const colorScheme = useLightCanvas ? 'light' : 'dark'
 
-  const darkModeOverrideStyle = useDarkNormalization
+  const trailingOverrideStyle = useDarkNormalization
     ? `<style>
   html, body {
     background: transparent !important;
     color: ${theme.textPrimary} !important;
   }
+  html, body, #eb-root {
+    height: auto !important;
+    min-height: 0 !important;
+  }
   #eb-root {
     color: ${theme.textPrimary};
   }
-  #eb-root [bgcolor="#ffffff" i],
-  #eb-root [bgcolor="#fff" i],
-  #eb-root [bgcolor="white" i],
-  #eb-root [bgcolor="#fefefe" i],
-  #eb-root [bgcolor="#fdfdfd" i],
-  #eb-root [bgcolor="#fcfcfc" i],
-  #eb-root [bgcolor="#fafafa" i],
-  #eb-root [bgcolor="#f9f9f9" i],
-  #eb-root [bgcolor="#f8f9fa" i],
-  #eb-root [bgcolor="#f7f7f7" i],
-  #eb-root [bgcolor="#f5f5f5" i],
-  #eb-root [bgcolor="#f4f4f4" i],
-  #eb-root [bgcolor="#f2f2f2" i],
-  #eb-root [bgcolor="#f0f0f0" i],
-  #eb-root [bgcolor="#eeeeee" i],
-  #eb-root [bgcolor="#eee" i],
-  #eb-root [style*="background:#fff" i],
-  #eb-root [style*="background: #fff" i],
-  #eb-root [style*="background:white" i],
-  #eb-root [style*="background: white" i],
-  #eb-root [style*="background-color:#fff" i],
-  #eb-root [style*="background-color: #fff" i],
-  #eb-root [style*="background-color:white" i],
-  #eb-root [style*="background-color: white" i],
-  #eb-root [style*="background-color:rgb(255" i],
-  #eb-root [style*="background-color: rgb(255" i],
-  #eb-root [style*="background-color:rgb(250" i],
-  #eb-root [style*="background-color: rgb(250" i],
-  #eb-root [style*="background-color:rgb(24" i],
-  #eb-root [style*="background-color: rgb(24" i],
-  #eb-root [style*="background-color:#f" i],
-  #eb-root [style*="background-color: #f" i] {
+  #eb-root .${DARK_MODE_BG_CLASS} {
     background-color: ${theme.bgElevated} !important;
     color: ${theme.textPrimary} !important;
   }
-  #eb-root [style*="color:#000" i],
-  #eb-root [style*="color: #000" i],
-  #eb-root [style*="color:#111" i],
-  #eb-root [style*="color: #111" i],
-  #eb-root [style*="color:#1a" i],
-  #eb-root [style*="color: #1a" i],
-  #eb-root [style*="color:#222" i],
-  #eb-root [style*="color: #222" i],
-  #eb-root [style*="color:#212" i],
-  #eb-root [style*="color: #212" i],
-  #eb-root [style*="color:#333" i],
-  #eb-root [style*="color: #333" i],
-  #eb-root [style*="color:#444" i],
-  #eb-root [style*="color: #444" i],
-  #eb-root [style*="color:black" i],
-  #eb-root [style*="color: black" i],
-  #eb-root [style*="color:rgb(0," i],
-  #eb-root [style*="color: rgb(0," i],
-  #eb-root [style*="color:rgb(1" i],
-  #eb-root [style*="color: rgb(1" i],
-  #eb-root [style*="color:rgb(2" i],
-  #eb-root [style*="color: rgb(2" i],
-  #eb-root [style*="color:rgb(3" i],
-  #eb-root [style*="color: rgb(3" i],
-  #eb-root [style*="color:rgb(4" i],
-  #eb-root [style*="color: rgb(4" i],
-  #eb-root [style*="color:rgb(5" i],
-  #eb-root [style*="color: rgb(5" i],
-  #eb-root font[color="#000000" i],
-  #eb-root font[color="#000" i],
-  #eb-root font[color="black" i],
-  #eb-root font[color="#111111" i],
-  #eb-root font[color="#222222" i],
-  #eb-root font[color="#333333" i],
-  #eb-root font[color="#444444" i] {
+  #eb-root .${DARK_MODE_FG_CLASS} {
     color: ${theme.textPrimary} !important;
   }
   #eb-root a {
@@ -449,7 +611,12 @@ export function buildEmailDocument(
     border-color: ${theme.borderStrong} !important;
   }
 </style>`
-    : ''
+    : `<style>
+  html, body, #eb-root {
+    height: auto !important;
+    min-height: 0 !important;
+  }
+</style>`
 
   const documentHtml = `<!doctype html>
 <html>
@@ -459,12 +626,58 @@ export function buildEmailDocument(
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=2.0" />
 <script nonce="${nonce}">
   (function () {
+    var lastSent = 0;
+    var lastWinH = window.innerHeight || 0;
+    var viewportStepStreak = 0;
+    var windowStart = Date.now();
+    var postsInWindow = 0;
     function post(message) {
       window.ReactNativeWebView && window.ReactNativeWebView.postMessage(JSON.stringify(message));
     }
-    function sendHeight() {
+    function measureContentHeight() {
       var root = document.getElementById('eb-root');
-      post({ height: Math.max(root ? root.scrollHeight : 0, document.body ? document.body.scrollHeight : 0, 60) });
+      if (!root) return ${EMAIL_WEBVIEW_MIN_HEIGHT};
+      var rootRect = root.getBoundingClientRect ? root.getBoundingClientRect() : null;
+      var boxH = rootRect ? Math.ceil(rootRect.height) : 0;
+      var rangeH = 0;
+      try {
+        if (document.createRange && root.firstChild && rootRect) {
+          var range = document.createRange();
+          range.selectNodeContents(root);
+          var rRect = range.getBoundingClientRect();
+          if (rRect && rRect.height > 0) {
+            rangeH = Math.ceil(rRect.bottom - rootRect.top);
+          }
+        }
+      } catch (_) {}
+      var scrollH = root.scrollHeight || 0;
+      var winH = window.innerHeight || 0;
+      var measured = Math.max(boxH, rangeH, ${EMAIL_WEBVIEW_MIN_HEIGHT});
+      if (scrollH > measured && (winH === 0 || Math.abs(scrollH - winH) > 2)) {
+        measured = scrollH;
+      }
+      return Math.min(measured, ${EMAIL_WEBVIEW_MAX_HEIGHT});
+    }
+    function sendHeight() {
+      var measured = measureContentHeight();
+      if (lastSent > 0 && Math.abs(measured - lastSent) <= ${EMAIL_WEBVIEW_HEIGHT_DEADBAND}) return;
+      var winH = window.innerHeight || 0;
+      if (lastSent > 0 && measured > lastSent && winH > lastWinH && Math.abs(measured - winH) <= 2) {
+        viewportStepStreak++;
+        if (viewportStepStreak >= 3) return;
+      } else {
+        viewportStepStreak = 0;
+      }
+      lastWinH = winH;
+      var now = Date.now();
+      if (now - windowStart > 1000) {
+        windowStart = now;
+        postsInWindow = 0;
+      }
+      if (postsInWindow >= 15) return;
+      postsInWindow++;
+      lastSent = measured;
+      post({ height: measured });
     }
     // The document never navigates: a tapped link is handed to the app, which decides what opens.
     document.addEventListener('click', function (event) {
@@ -502,6 +715,8 @@ export function buildEmailDocument(
   html, body {
     margin: 0;
     padding: 0;
+    height: auto;
+    min-height: 0;
     background: ${baseBg};
     color: ${baseText};
     color-scheme: ${colorScheme};
@@ -511,7 +726,12 @@ export function buildEmailDocument(
     word-wrap: break-word;
     overflow-wrap: break-word;
   }
-  #eb-root { padding: ${rootPadding}; }
+  #eb-root {
+    display: flow-root;
+    height: auto;
+    min-height: 0;
+    padding: ${rootPadding};
+  }
   a { color: ${baseLink}; text-decoration: underline; }
   img { max-width: 100%; height: auto; border-radius: 6px; }
   table { max-width: 100% !important; width: auto !important; }
@@ -554,7 +774,7 @@ export function buildEmailDocument(
 </head>
 <body>
 <div id="eb-root">${body}</div>
-${darkModeOverrideStyle}
+${trailingOverrideStyle}
 </body>
 </html>`
   return { documentHtml, hadBlockedImages }

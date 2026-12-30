@@ -1,5 +1,5 @@
-import { headerLines } from '@everybox/shared'
-import { getValidOAuthAccessToken } from './oauthClients'
+import { headerLines, judgeSender } from '@everybox/shared'
+import { getValidOAuthAccessToken, invalidateOAuthAccessToken } from './oauthClients'
 import { mayHaveBeenSent } from '../data/composeLogic'
 import { confirmSend, cutHtmlBody, cutTextBody, type GmailNormalizedMessage } from './gmailRest'
 
@@ -13,6 +13,7 @@ interface GraphMessage {
   id: string
   conversationId?: string
   internetMessageId?: string
+  internetMessageHeaders?: Array<{ name?: string; value?: string }>
   subject?: string
   bodyPreview?: string
   body?: { contentType?: string; content?: string }
@@ -77,6 +78,15 @@ async function graphFetch<T>(
     }
   })
   if (!resp.ok) {
+    if (resp.status === 401) {
+      try {
+        if (typeof invalidateOAuthAccessToken === 'function') {
+          invalidateOAuthAccessToken('microsoft', accountId)
+        }
+      } catch {
+        // Partial test mock
+      }
+    }
     const body = await resp.text().catch(() => '')
     const err = new Error(`Graph API ${resp.status}: ${body.slice(0, 160)}`) as Error & {
       status?: number
@@ -96,10 +106,10 @@ export async function syncMicrosoftAccount(opts: {
   deltaLink?: string | null
   maxMessages?: number
 }): Promise<MicrosoftSyncResult> {
-  const maxMessages = opts.maxMessages ?? 40
+  const maxMessages = opts.maxMessages ?? 200
   let nextUrl: string | undefined =
     opts.deltaLink ||
-    `/mailFolders/inbox/messages/delta?$top=${maxMessages}&$select=id,conversationId,internetMessageId,subject,bodyPreview,body,from,toRecipients,ccRecipients,bccRecipients,receivedDateTime,isRead,flag,hasAttachments,inferenceClassification`
+    `/mailFolders/inbox/messages/delta?$top=${maxMessages}&$select=id,conversationId,internetMessageId,internetMessageHeaders,subject,bodyPreview,body,from,toRecipients,ccRecipients,bccRecipients,receivedDateTime,isRead,flag,hasAttachments,inferenceClassification`
 
   const messages: GmailNormalizedMessage[] = []
   const removedRemoteIds: string[] = []
@@ -119,7 +129,9 @@ export async function syncMicrosoftAccount(opts: {
         value?: GraphMessage[]
         '@odata.nextLink'?: string
         '@odata.deltaLink'?: string
-      }>(opts.accountId, nextUrl)
+      }>(opts.accountId, nextUrl, {
+        headers: { Prefer: `odata.maxpagesize=${maxMessages}` }
+      })
     } catch (err) {
       // 410: the saved place has run out. Servers also answer 400 or 404 to one they no longer know, and
       // asking there again would fail on every sync
@@ -186,6 +198,10 @@ export async function syncMicrosoftAccount(opts: {
         isReplied: false,
         // Only the Inbox is read here, and anyone can write the account's address into From
         isSelf: false,
+        // Compute sender verification inline when internetMessageHeaders arrived in the delta page
+        senderVerified: Array.isArray(m.internetMessageHeaders)
+          ? judgeSender(headerLines(m.internetMessageHeaders), fromEmail, MICROSOFT_AUTH_SERVER).verified === true
+          : undefined,
         attachments: m.hasAttachments
           ? [{ filename: 'Attachment', contentType: 'application/octet-stream', size: 0 }]
           : []
@@ -218,28 +234,254 @@ export async function syncMicrosoftAccount(opts: {
 /** Microsoft writes its check of a sender without naming the server */
 export const MICROSOFT_AUTH_SERVER = ''
 
+/** Microsoft Graph JSON batching allows up to 20 subrequests per POST. */
+export const GRAPH_BATCH_LIMIT = 20
+const GRAPH_MAX_DEP_RETRIES = 4
+const GRAPH_THROTTLE_RETRY_MAX_MS = 5_000
+
+function parseRetryAfterMs(headers?: Record<string, string>): number | undefined {
+  if (!headers) return undefined
+  const raw = headers['Retry-After'] ?? headers['retry-after']
+  if (!raw) return undefined
+  const sec = Number.parseInt(raw, 10)
+  return Number.isFinite(sec) && sec > 0 ? sec * 1000 : undefined
+}
+
+const sleepMs = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms))
+
 /**
  * What Microsoft says about the senders of messages, as `judgeSender` reads it; '' for one that is gone. Asked
  * for on its own: the inbox feed of an account keeps the fields it was started with.
+ * Uses Microsoft Graph's documented all-serial `dependsOn` chain inside each 20-item `$batch` so a single
+ * HTTP round-trip stays within Exchange Online's per-mailbox concurrency limit, and cleanly retries any
+ * `424 Failed Dependency` or `429` subrequests.
  */
 export async function fetchMicrosoftSenderHeaders(accountId: string, remoteIds: string[]): Promise<Map<string, string>> {
   const found = new Map<string, string>()
-  // One mailbox answers four requests at a time
-  for (let i = 0; i < remoteIds.length; i += 4) {
-    const ids = remoteIds.slice(i, i + 4)
+
+  const runChunk = async (ids: string[], retriesLeft: number): Promise<void> => {
+    if (ids.length === 0) return
     const { responses } = await graphFetch<{
-      responses?: Array<{ id: string; status: number; body?: { internetMessageHeaders?: Array<{ name?: string; value?: string }> } }>
+      responses?: Array<{
+        id: string
+        status: number
+        headers?: Record<string, string>
+        body?: { internetMessageHeaders?: Array<{ name?: string; value?: string }> }
+      }>
     }>(accountId, 'https://graph.microsoft.com/v1.0/$batch', {
       method: 'POST',
       body: JSON.stringify({
-        requests: ids.map((id, n) => ({ id: String(n), method: 'GET', url: `/me/messages/${encodeURIComponent(id)}?$select=internetMessageHeaders` }))
+        requests: ids.map((id, n) => ({
+          id: String(n),
+          method: 'GET',
+          url: `/me/messages/${encodeURIComponent(id)}?$select=internetMessageHeaders`,
+          ...(n > 0 ? { dependsOn: [String(n - 1)] } : {})
+        }))
       })
     })
+    const retryIds: string[] = []
+    let maxRetryAfterMs = 0
     for (const r of responses || []) {
-      if (r.status === 200 || r.status === 404) found.set(ids[Number(r.id)], headerLines(r.body?.internetMessageHeaders))
+      const targetId = ids[Number(r.id)]
+      if (!targetId) continue
+      if (r.status === 200 || r.status === 404) {
+        found.set(targetId, headerLines(r.body?.internetMessageHeaders))
+      } else if (retriesLeft > 0 && (r.status === 429 || r.status === 424 || r.status === 503)) {
+        retryIds.push(targetId)
+        const wait = parseRetryAfterMs(r.headers) ?? (r.status === 429 ? 1_000 : 0)
+        if (wait > maxRetryAfterMs) maxRetryAfterMs = wait
+      }
+    }
+    if (retriesLeft > 0 && retryIds.length > 0 && (retryIds.length < ids.length || maxRetryAfterMs > 0)) {
+      if (maxRetryAfterMs > 0) {
+        await sleepMs(Math.min(GRAPH_THROTTLE_RETRY_MAX_MS, maxRetryAfterMs))
+      }
+      await runChunk(retryIds, retriesLeft - 1)
     }
   }
+
+  for (let i = 0; i < remoteIds.length; i += GRAPH_BATCH_LIMIT) {
+    await runChunk(remoteIds.slice(i, i + GRAPH_BATCH_LIMIT), GRAPH_MAX_DEP_RETRIES)
+  }
   return found
+}
+
+export type MicrosoftMutationAction =
+  | 'archive'
+  | 'unarchive'
+  | 'trash'
+  | 'read'
+  | 'unread'
+  | 'star'
+  | 'unstar'
+  | 'delete'
+
+export interface MicrosoftBatchMutationItem {
+  key: string
+  action: MicrosoftMutationAction
+  remoteId: string
+}
+
+export interface MicrosoftBatchMutationOutcome {
+  key: string
+  status: number
+  ok: boolean
+  error?: string
+  retryAfterMs?: number
+}
+
+function buildGraphMutationSubrequest(
+  id: string,
+  action: MicrosoftMutationAction,
+  remoteId: string
+): Record<string, unknown> {
+  const encoded = encodeURIComponent(remoteId)
+  if (action === 'read' || action === 'unread') {
+    return {
+      id,
+      method: 'PATCH',
+      url: `/me/messages/${encoded}`,
+      headers: { 'Content-Type': 'application/json' },
+      body: { isRead: action === 'read' }
+    }
+  }
+  if (action === 'star' || action === 'unstar') {
+    return {
+      id,
+      method: 'PATCH',
+      url: `/me/messages/${encoded}`,
+      headers: { 'Content-Type': 'application/json' },
+      body: { flag: { flagStatus: action === 'star' ? 'flagged' : 'notFlagged' } }
+    }
+  }
+  if (action === 'archive') {
+    return {
+      id,
+      method: 'POST',
+      url: `/me/messages/${encoded}/move`,
+      headers: { 'Content-Type': 'application/json' },
+      body: { destinationId: 'archive' }
+    }
+  }
+  if (action === 'unarchive') {
+    return {
+      id,
+      method: 'POST',
+      url: `/me/messages/${encoded}/move`,
+      headers: { 'Content-Type': 'application/json' },
+      body: { destinationId: 'inbox' }
+    }
+  }
+  if (action === 'trash') {
+    return {
+      id,
+      method: 'POST',
+      url: `/me/messages/${encoded}/move`,
+      headers: { 'Content-Type': 'application/json' },
+      body: { destinationId: 'deleteditems' }
+    }
+  }
+  return {
+    id,
+    method: 'DELETE',
+    url: `/me/messages/${encoded}`
+  }
+}
+
+/**
+ * Executes a wave of non-send Microsoft Graph mail mutations via `/v1.0/$batch` (up to 20 per POST),
+ * using Microsoft Graph's documented all-serial `dependsOn` chain so a single round-trip stays
+ * within Exchange Online's per-mailbox concurrency limit. Automatically re-runs any `424 Failed Dependency`
+ * items caused by an earlier item's `404` and returns an individual status/outcome per item so
+ * partial 404/429 responses (with `retryAfterMs`) are handled per item.
+ */
+export async function applyMicrosoftMutationsBatch(
+  accountId: string,
+  mutations: MicrosoftBatchMutationItem[]
+): Promise<Map<string, MicrosoftBatchMutationOutcome>> {
+  const outcomes = new Map<string, MicrosoftBatchMutationOutcome>()
+  if (mutations.length === 0) return outcomes
+
+  const executeChunk = async (chunk: MicrosoftBatchMutationItem[], depRetriesLeft: number): Promise<void> => {
+    if (chunk.length === 0) return
+    const requests = chunk.map((m, idx) => ({
+      ...buildGraphMutationSubrequest(String(idx), m.action, m.remoteId),
+      ...(idx > 0 ? { dependsOn: [String(idx - 1)] } : {})
+    }))
+    const res = await graphFetch<{
+      responses?: Array<{
+        id: string
+        status: number
+        headers?: Record<string, string>
+        body?: { error?: { message?: string; code?: string } }
+      }>
+    }>(accountId, 'https://graph.microsoft.com/v1.0/$batch', {
+      method: 'POST',
+      body: JSON.stringify({ requests })
+    })
+
+    const byId = new Map<
+      string,
+      { status: number; headers?: Record<string, string>; body?: { error?: { message?: string; code?: string } } }
+    >()
+    for (const r of res.responses || []) {
+      byId.set(String(r.id), r)
+    }
+
+    const depFailedItems: MicrosoftBatchMutationItem[] = []
+    for (let idx = 0; idx < chunk.length; idx++) {
+      const item = chunk[idx]
+      const r = byId.get(String(idx))
+      if (!r) {
+        outcomes.set(item.key, {
+          key: item.key,
+          status: 500,
+          ok: false,
+          error: 'Graph batch response omitted this request.'
+        })
+        continue
+      }
+      if (depRetriesLeft > 0 && r.status === 424) {
+        depFailedItems.push(item)
+        continue
+      }
+      const ok = r.status >= 200 && r.status < 300
+      const retryAfterMs = r.status === 429 || r.status === 503 ? parseRetryAfterMs(r.headers) : undefined
+      outcomes.set(item.key, {
+        key: item.key,
+        status: r.status,
+        ok,
+        ...(ok
+          ? {}
+          : {
+              error: `Graph API ${r.status}: ${r.body?.error?.message || r.body?.error?.code || 'Request failed'}`.slice(
+                0,
+                180
+              ),
+              ...(retryAfterMs !== undefined ? { retryAfterMs } : {})
+            })
+      })
+    }
+
+    if (depRetriesLeft > 0 && depFailedItems.length > 0 && depFailedItems.length < chunk.length) {
+      await executeChunk(depFailedItems, depRetriesLeft - 1)
+    } else if (depFailedItems.length > 0) {
+      for (const item of depFailedItems) {
+        outcomes.set(item.key, {
+          key: item.key,
+          status: 424,
+          ok: false,
+          error: 'Graph API 424: Failed Dependency'
+        })
+      }
+    }
+  }
+
+  for (let offset = 0; offset < mutations.length; offset += GRAPH_BATCH_LIMIT) {
+    await executeChunk(mutations.slice(offset, offset + GRAPH_BATCH_LIMIT), GRAPH_MAX_DEP_RETRIES)
+  }
+
+  return outcomes
 }
 
 export async function applyMicrosoftMutation(

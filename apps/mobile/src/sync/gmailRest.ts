@@ -1,6 +1,6 @@
 import { buildMessageWithAttachments, type MimeAttachment } from './mimeMessage'
 import { headerLines, judgeSender } from '@everybox/shared'
-import { getValidOAuthAccessToken } from './oauthClients'
+import { getValidOAuthAccessToken, invalidateOAuthAccessToken } from './oauthClients'
 import type { MobileImplicitEvent, MobileInvite } from '../data/demoData'
 
 export interface GmailNormalizedMessage {
@@ -218,6 +218,15 @@ async function gmailFetch<T>(
     throw err
   }
   if (!resp.ok) {
+    if (resp.status === 401) {
+      try {
+        if (typeof invalidateOAuthAccessToken === 'function') {
+          invalidateOAuthAccessToken('gmail', accountId)
+        }
+      } catch {
+        // Partial test mock
+      }
+    }
     const err = new Error(`Gmail API ${resp.status}: ${body.slice(0, 160)}`) as Error & {
       status?: number
     }
@@ -232,6 +241,28 @@ async function gmailFetch<T>(
 // later mail for ever.
 const MAX_FETCH_PASSES = 5
 
+export interface LocalGmailMessageState {
+  isRead: boolean
+  isStarred: boolean
+  folderRole: GmailNormalizedMessage['folderRole']
+}
+
+export interface GmailLabelUpdate {
+  remoteId: string
+  isRead?: boolean
+  isStarred?: boolean
+  folderRole?: GmailNormalizedMessage['folderRole']
+}
+
+function folderRoleFromGmailLabels(labels: ReadonlySet<string>): GmailNormalizedMessage['folderRole'] {
+  if (labels.has('TRASH')) return 'trash'
+  if (labels.has('SPAM')) return 'junk'
+  if (labels.has('DRAFT')) return 'drafts'
+  if (labels.has('INBOX')) return 'inbox'
+  if (labels.has('SENT')) return 'sent'
+  return 'archive'
+}
+
 export async function syncGmailAccount(opts: {
   accountId: string
   accountEmail: string
@@ -240,10 +271,13 @@ export async function syncGmailAccount(opts: {
   reconcileInbox?: boolean
   // From the previous pass: in how many passes each message could not be fetched
   failedFetches?: Record<string, number>
+  /** Looks up locally stored messages by remoteId so label-only deltas skip format=full fetches. */
+  lookupLocalMessages?: (remoteIds: string[]) => Map<string, LocalGmailMessageState>
 }): Promise<{
   historyId: string | null
   messages: GmailNormalizedMessage[]
   deletedRemoteIds: string[]
+  labelUpdates: GmailLabelUpdate[]
   inboxThreadIds: string[] | null
   inboxTruncated: boolean
   failedFetches: Record<string, number>
@@ -251,12 +285,28 @@ export async function syncGmailAccount(opts: {
   const maxMessages = opts.maxMessages ?? 35
   const messageIds = new Set<string>()
   const deletedRemoteIds = new Set<string>()
+  const pendingLabelUpdates = new Map<string, GmailLabelUpdate>()
+  const localStateCache = new Map<string, LocalGmailMessageState | null>()
+  let hasFolderLabelChange = false
   let latestHistoryId: string | null = opts.historyId ?? null
   let usedHistorySync = false
   let historyIncomplete = false
   // Set when this pass stops before the end of the history: the last change it took in. The next pass
   // starts after it, so a backlog of any size is worked through instead of read from the start again.
   let stoppedAfter: string | null = null
+
+  const primeLocalStates = (candidateIds: Iterable<string>): void => {
+    if (!opts.lookupLocalMessages) return
+    const missing: string[] = []
+    for (const id of candidateIds) {
+      if (id && !localStateCache.has(id)) missing.push(id)
+    }
+    if (missing.length === 0) return
+    const found = opts.lookupLocalMessages(missing)
+    for (const id of missing) {
+      localStateCache.set(id, found.get(id) ?? null)
+    }
+  }
 
   if (opts.historyId) {
     try {
@@ -271,30 +321,143 @@ export async function syncGmailAccount(opts: {
           nextPageToken?: string
           history?: Array<{
             id?: string
-            messagesAdded?: Array<{ message?: { id?: string } }>
+            messagesAdded?: Array<{ message?: { id?: string; labelIds?: string[] } }>
             messagesDeleted?: Array<{ message?: { id?: string } }>
-            labelsAdded?: Array<{ message?: { id?: string } }>
-            labelsRemoved?: Array<{ message?: { id?: string } }>
+            labelsAdded?: Array<{ message?: { id?: string; labelIds?: string[] }; labelIds?: string[] }>
+            labelsRemoved?: Array<{ message?: { id?: string; labelIds?: string[] }; labelIds?: string[] }>
           }>
         }>(
           opts.accountId,
           `/history?startHistoryId=${encodeURIComponent(opts.historyId)}&historyTypes=messageAdded&historyTypes=messageDeleted&historyTypes=labelAdded&historyTypes=labelRemoved${tokenParam}`
         )
         if (data.historyId) latestHistoryId = data.historyId
+        const historyEntries = data.history || []
+
+        // Batch-check which label-changed messages already exist in local SQLite
+        if (opts.lookupLocalMessages) {
+          const labelCandidateIds = new Set<string>()
+          for (const h of historyEntries) {
+            for (const item of h.labelsAdded || []) {
+              if (item.message?.id) labelCandidateIds.add(item.message.id)
+            }
+            for (const item of h.labelsRemoved || []) {
+              if (item.message?.id) labelCandidateIds.add(item.message.id)
+            }
+          }
+          primeLocalStates(labelCandidateIds)
+        }
+
         let full = false
-        for (const h of data.history || []) {
-          const changed = [...(h.messagesAdded || []), ...(h.labelsAdded || []), ...(h.labelsRemoved || [])]
-            .map((c) => c.message?.id)
-            .filter((id): id is string => Boolean(id))
+        for (const h of historyEntries) {
+          const mustFetch: string[] = []
+          for (const added of h.messagesAdded || []) {
+            if (added.message?.id) mustFetch.push(added.message.id)
+          }
+
+          type LabelOp = {
+            id: string
+            kind: 'add' | 'remove'
+            deltaLabels: string[]
+            fullLabels?: string[]
+          }
+          const labelOps: LabelOp[] = []
+          for (const item of h.labelsAdded || []) {
+            const id = item.message?.id
+            if (!id) continue
+            labelOps.push({
+              id,
+              kind: 'add',
+              deltaLabels: item.labelIds || [],
+              fullLabels: Array.isArray(item.message?.labelIds) ? item.message.labelIds : undefined
+            })
+          }
+          for (const item of h.labelsRemoved || []) {
+            const id = item.message?.id
+            if (!id) continue
+            labelOps.push({
+              id,
+              kind: 'remove',
+              deltaLabels: item.labelIds || [],
+              fullLabels: Array.isArray(item.message?.labelIds) ? item.message.labelIds : undefined
+            })
+          }
+
+          // Decide per label op whether it can be applied directly locally or requires a format=full fetch
+          const mustFetchSet = new Set(mustFetch)
+          for (const op of labelOps) {
+            if (mustFetchSet.has(op.id) || messageIds.has(op.id)) {
+              mustFetchSet.add(op.id)
+              continue
+            }
+            const localState = localStateCache.get(op.id) ?? null
+            if (!localState) {
+              // Unknown locally: must fetch full message
+              mustFetchSet.add(op.id)
+              continue
+            }
+            // If Gmail omitted full message.labelIds and removed TRASH/SPAM/DRAFT, we cannot tell
+            // whether the message belongs in INBOX, SENT, or archive without fetching it.
+            if (
+              !op.fullLabels &&
+              op.kind === 'remove' &&
+              op.deltaLabels.some((l) => l === 'TRASH' || l === 'SPAM' || l === 'DRAFT')
+            ) {
+              mustFetchSet.add(op.id)
+            }
+          }
+
           // A change is taken in whole, and the first one always, so every pass gets further
-          full = messageIds.size > 0 && new Set([...messageIds, ...changed]).size > maxMessages
+          full = messageIds.size > 0 && new Set([...messageIds, ...mustFetchSet]).size > maxMessages
           if (full) break
-          for (const id of changed) messageIds.add(id)
+
+          for (const id of mustFetchSet) {
+            messageIds.add(id)
+            pendingLabelUpdates.delete(id)
+          }
+
+          for (const op of labelOps) {
+            if (mustFetchSet.has(op.id) || messageIds.has(op.id)) continue
+            const current = localStateCache.get(op.id)
+            if (!current) continue
+            const nextState: LocalGmailMessageState = { ...current }
+            if (op.fullLabels) {
+              const labelSet = new Set(op.fullLabels)
+              nextState.isRead = !labelSet.has('UNREAD')
+              nextState.isStarred = labelSet.has('STARRED')
+              nextState.folderRole = folderRoleFromGmailLabels(labelSet)
+            } else {
+              for (const label of op.deltaLabels) {
+                if (label === 'UNREAD') nextState.isRead = op.kind === 'remove'
+                else if (label === 'STARRED') nextState.isStarred = op.kind === 'add'
+                else if (label === 'TRASH' && op.kind === 'add') nextState.folderRole = 'trash'
+                else if (label === 'SPAM' && op.kind === 'add') nextState.folderRole = 'junk'
+                else if (label === 'INBOX') {
+                  if (op.kind === 'add' && nextState.folderRole !== 'trash' && nextState.folderRole !== 'junk' && nextState.folderRole !== 'drafts') {
+                    nextState.folderRole = 'inbox'
+                  } else if (op.kind === 'remove' && nextState.folderRole === 'inbox') {
+                    nextState.folderRole = 'archive'
+                  }
+                }
+              }
+            }
+            if (nextState.folderRole !== current.folderRole) {
+              hasFolderLabelChange = true
+            }
+            localStateCache.set(op.id, nextState)
+            pendingLabelUpdates.set(op.id, {
+              remoteId: op.id,
+              isRead: nextState.isRead,
+              isStarred: nextState.isStarred,
+              folderRole: nextState.folderRole
+            })
+          }
+
           lastTaken = h.id ?? lastTaken
           for (const deleted of h.messagesDeleted || []) {
             if (deleted.message?.id) {
               deletedRemoteIds.add(deleted.message.id)
               messageIds.delete(deleted.message.id)
+              pendingLabelUpdates.delete(deleted.message.id)
             }
           }
         }
@@ -314,6 +477,8 @@ export async function syncGmailAccount(opts: {
         latestHistoryId = null
         messageIds.clear()
         deletedRemoteIds.clear()
+        pendingLabelUpdates.clear()
+        hasFolderLabelChange = false
       } else {
         // Propagate 429/403/5xx/network errors without resetting historyId
         throw err
@@ -334,11 +499,15 @@ export async function syncGmailAccount(opts: {
   }
 
   // Lightweight Inbox thread-ID list (IDs only) to reconcile threads archived/trashed on other devices.
-  // Skip on quiet incremental ticks that had zero history changes unless explicitly requested.
+  // Skip on quiet incremental ticks that had zero folder/message changes unless explicitly requested.
   let inboxThreadIds: string[] | null = null
   let inboxTruncated = false
   const shouldReconcile =
-    opts.reconcileInbox !== false || !opts.historyId || messageIds.size > 0 || deletedRemoteIds.size > 0
+    opts.reconcileInbox !== false ||
+    !opts.historyId ||
+    messageIds.size > 0 ||
+    deletedRemoteIds.size > 0 ||
+    hasFolderLabelChange
   if (shouldReconcile) {
     try {
       const { data: inboxRes } = await gmailFetch<{
@@ -391,17 +560,7 @@ export async function syncGmailAccount(opts: {
           const isAutoSubmitted = Boolean(autoSubmittedRaw && autoSubmittedRaw !== 'no')
           const subject = headers.get('subject') || '(No subject)'
           const labels = new Set(msg.labelIds || [])
-          const folderRole: GmailNormalizedMessage['folderRole'] = labels.has('TRASH')
-            ? 'trash'
-            : labels.has('SPAM')
-              ? 'junk'
-              : labels.has('DRAFT')
-                ? 'drafts'
-                : labels.has('INBOX')
-                  ? 'inbox'
-                  : labels.has('SENT')
-                    ? 'sent'
-                    : 'archive'
+          const folderRole = folderRoleFromGmailLabels(labels)
 
           const extracted = {
             text: '',
@@ -473,6 +632,7 @@ export async function syncGmailAccount(opts: {
     historyId: usedHistorySync && historyIncomplete ? (opts.historyId ?? null) : (stoppedAfter ?? latestHistoryId),
     messages: normalized,
     deletedRemoteIds: Array.from(deletedRemoteIds),
+    labelUpdates: Array.from(pendingLabelUpdates.values()),
     inboxThreadIds,
     inboxTruncated,
     failedFetches

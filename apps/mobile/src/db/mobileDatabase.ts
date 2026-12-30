@@ -155,7 +155,7 @@ export interface StoredDraft {
 // Older builds kept an unencrypted database under this name; it is migrated once and then deleted
 const LEGACY_DB_NAME = 'everybox.sqlite'
 const DB_NAME = 'everybox-encrypted.sqlite'
-const CURRENT_SCHEMA_VERSION = 13
+const CURRENT_SCHEMA_VERSION = 14
 export const MAX_QUEUE_ATTEMPTS = 5
 
 const VALID_FOLDER_ROLES = new Set<MobileFolderRole>([
@@ -209,6 +209,8 @@ export function openMobileDb(): Promise<void> {
     removeLegacy: () => SQLite.deleteDatabaseSync(LEGACY_DB_NAME)
   }).then((db) => {
     db.execSync('PRAGMA journal_mode = WAL;')
+    db.execSync('PRAGMA synchronous = NORMAL;')
+    db.execSync('PRAGMA cache_size = -16000;')
     db.execSync('PRAGMA foreign_keys = ON;')
     db.execSync('PRAGMA busy_timeout = 5000;')
     runMigrations(db)
@@ -602,6 +604,163 @@ function runMigrations(db: SQLite.SQLiteDatabase): void {
         WHERE action = 'send' AND status = 'failed';
       `)
     }
+    if (version < 14) {
+      db.execSync(`
+        CREATE TABLE IF NOT EXISTS contacts_cache (
+          email_lower TEXT PRIMARY KEY,
+          from_email TEXT NOT NULL,
+          from_name TEXT,
+          search_names TEXT NOT NULL DEFAULT '',
+          msg_count INTEGER NOT NULL,
+          last_sent_at INTEGER NOT NULL,
+          dirty INTEGER NOT NULL DEFAULT 0
+        );
+
+        DROP INDEX IF EXISTS idx_contacts_cache_rank;
+        CREATE INDEX IF NOT EXISTS idx_contacts_cache_rank
+          ON contacts_cache(msg_count DESC, last_sent_at DESC, email_lower, from_name, search_names, from_email);
+
+        CREATE INDEX IF NOT EXISTS idx_contacts_cache_dirty
+          ON contacts_cache(email_lower)
+          WHERE dirty = 1;
+
+        CREATE INDEX IF NOT EXISTS idx_messages_contacts_cover
+          ON messages(LOWER(from_email), sent_at, from_name, from_email)
+          WHERE is_self = 0 AND from_email LIKE '%@%';
+
+        DELETE FROM contacts_cache;
+        INSERT INTO contacts_cache (email_lower, from_email, from_name, search_names, msg_count, last_sent_at, dirty)
+        SELECT
+          LOWER(from_email) AS email_lower,
+          MAX(from_email) AS from_email,
+          MAX(from_name) AS from_name,
+          COALESCE(GROUP_CONCAT(DISTINCT NULLIF(from_name, '')), '') AS search_names,
+          COUNT(*) AS msg_count,
+          MAX(sent_at) AS last_sent_at,
+          0 AS dirty
+        FROM messages
+        WHERE is_self = 0 AND from_email LIKE '%@%'
+        GROUP BY LOWER(from_email);
+
+        DROP TRIGGER IF EXISTS trg_contacts_ai;
+        DROP TRIGGER IF EXISTS trg_contacts_ad;
+        DROP TRIGGER IF EXISTS trg_contacts_au;
+
+        CREATE TRIGGER trg_contacts_ai AFTER INSERT ON messages
+        WHEN new.is_self = 0 AND new.from_email LIKE '%@%'
+        BEGIN
+          INSERT INTO contacts_cache (email_lower, from_email, from_name, search_names, msg_count, last_sent_at, dirty)
+          VALUES (
+            LOWER(new.from_email),
+            new.from_email,
+            new.from_name,
+            COALESCE(new.from_name, ''),
+            1,
+            new.sent_at,
+            0
+          )
+          ON CONFLICT(email_lower) DO UPDATE SET
+            from_email = CASE
+              WHEN excluded.from_email > contacts_cache.from_email THEN excluded.from_email
+              ELSE contacts_cache.from_email
+            END,
+            from_name = CASE
+              WHEN COALESCE(excluded.from_name, '') > COALESCE(contacts_cache.from_name, '') THEN excluded.from_name
+              ELSE contacts_cache.from_name
+            END,
+            search_names = CASE
+              WHEN excluded.from_name IS NULL OR excluded.from_name = '' THEN contacts_cache.search_names
+              WHEN contacts_cache.search_names = '' THEN excluded.from_name
+              WHEN INSTR(',' || contacts_cache.search_names || ',', ',' || excluded.from_name || ',') > 0 THEN contacts_cache.search_names
+              ELSE contacts_cache.search_names || ',' || excluded.from_name
+            END,
+            msg_count = contacts_cache.msg_count + 1,
+            last_sent_at = MAX(contacts_cache.last_sent_at, excluded.last_sent_at);
+        END;
+
+        CREATE TRIGGER trg_contacts_ad AFTER DELETE ON messages
+        WHEN old.is_self = 0 AND old.from_email LIKE '%@%'
+        BEGIN
+          UPDATE contacts_cache
+          SET
+            msg_count = msg_count - 1,
+            dirty = 1
+          WHERE email_lower = LOWER(old.from_email);
+          DELETE FROM contacts_cache
+          WHERE email_lower = LOWER(old.from_email) AND msg_count <= 0;
+        END;
+
+        CREATE TRIGGER trg_contacts_au AFTER UPDATE OF from_email, from_name, sent_at, is_self ON messages
+        WHEN old.from_email IS NOT new.from_email
+          OR old.from_name IS NOT new.from_name
+          OR old.sent_at IS NOT new.sent_at
+          OR old.is_self IS NOT new.is_self
+        BEGIN
+          DELETE FROM contacts_cache WHERE email_lower IN (LOWER(old.from_email), LOWER(new.from_email));
+          INSERT INTO contacts_cache (email_lower, from_email, from_name, search_names, msg_count, last_sent_at, dirty)
+          SELECT
+            LOWER(from_email),
+            MAX(from_email),
+            MAX(from_name),
+            COALESCE(GROUP_CONCAT(DISTINCT NULLIF(from_name, '')), ''),
+            COUNT(*),
+            MAX(sent_at),
+            0
+          FROM messages
+          WHERE is_self = 0 AND from_email LIKE '%@%' AND LOWER(from_email) = LOWER(old.from_email)
+          GROUP BY LOWER(from_email);
+          INSERT OR REPLACE INTO contacts_cache (email_lower, from_email, from_name, search_names, msg_count, last_sent_at, dirty)
+          SELECT
+            LOWER(from_email),
+            MAX(from_email),
+            MAX(from_name),
+            COALESCE(GROUP_CONCAT(DISTINCT NULLIF(from_name, '')), ''),
+            COUNT(*),
+            MAX(sent_at),
+            0
+          FROM messages
+          WHERE is_self = 0 AND from_email LIKE '%@%' AND LOWER(from_email) = LOWER(new.from_email)
+          GROUP BY LOWER(from_email);
+        END;
+
+        CREATE INDEX IF NOT EXISTS idx_messages_known_with_body
+          ON messages(account_id, sent_at DESC, id)
+          WHERE body_text <> '' OR body_html <> '';
+
+        CREATE INDEX IF NOT EXISTS idx_messages_inbox_unverified
+          ON messages(account_id, sent_at DESC, id, remote_id, from_email)
+          WHERE folder_role = 'inbox' AND sender_verified IS NULL;
+
+        CREATE INDEX IF NOT EXISTS idx_threads_folder_last_msg
+          ON threads(folder_role, last_message_at DESC);
+
+        CREATE INDEX IF NOT EXISTS idx_threads_other_last_msg
+          ON threads(last_message_at DESC)
+          WHERE folder_role NOT IN ('inbox', 'custom');
+
+        CREATE INDEX IF NOT EXISTS idx_threads_inbox_unread
+          ON threads(folder_role, is_read, account_id)
+          WHERE folder_role = 'inbox' AND is_read = 0;
+
+        CREATE INDEX IF NOT EXISTS idx_threads_starred
+          ON threads(is_starred, account_id, folder_role)
+          WHERE is_starred = 1 AND folder_role NOT IN ('trash', 'junk');
+
+        CREATE INDEX IF NOT EXISTS idx_messages_custom_folder_cover
+          ON messages(thread_id, folder_name)
+          WHERE folder_role = 'custom' AND folder_name IS NOT NULL AND folder_name <> '';
+
+        CREATE INDEX IF NOT EXISTS idx_messages_thread_recompute
+          ON messages(
+            thread_id, sent_at ASC, id, from_name, from_email, snippet,
+            attachments_json, is_self, is_read, is_starred, is_replied,
+            folder_role, folder_name, list_unsubscribe
+          );
+
+        CREATE INDEX IF NOT EXISTS idx_cal_events_account_source
+          ON calendar_events(account_id, source);
+      `)
+    }
     db.execSync(`PRAGMA user_version = ${CURRENT_SCHEMA_VERSION};`)
   })
 }
@@ -807,6 +966,7 @@ export function deleteAccountById(accountId: string): void {
     // Calendar events have no foreign key to the account, so they are removed with it here
     db.runSync('DELETE FROM calendar_events WHERE account_id = ?;', [accountId])
     db.runSync('DELETE FROM accounts WHERE id = ?;', [accountId])
+    rebuildContactsCache(db)
   })
 }
 
@@ -969,6 +1129,12 @@ export function enqueueThreadMutation(opts: {
       const moved = onlyInbox ? "folder_role = 'inbox'" : isImap ? '1 = 1' : "folder_role != 'sent'"
       db.runSync(`UPDATE messages SET folder_role = 'trash' WHERE thread_id = ? AND ${moved};`, [opts.threadId])
     } else if (opts.action === 'delete') {
+      const affectedContactEmails = db
+        .getAllSync<{ from_email: string }>(
+          `SELECT DISTINCT from_email FROM messages WHERE thread_id = ? AND ${inTrash} AND is_self = 0 AND from_email LIKE '%@%';`,
+          [opts.threadId]
+        )
+        .map((r) => r.from_email)
       db.runSync(`DELETE FROM messages WHERE thread_id = ? AND ${inTrash};`, [opts.threadId])
       keptFolder =
         db.getFirstSync<{ folder_role: string }>(
@@ -983,6 +1149,7 @@ export function enqueueThreadMutation(opts: {
       } else {
         db.runSync('DELETE FROM threads WHERE id = ?;', [opts.threadId])
       }
+      refreshContactsCacheForEmails(db, affectedContactEmails)
     } else if (opts.action === 'read') {
       db.runSync('UPDATE threads SET is_read = 1 WHERE id = ?;', [opts.threadId])
       db.runSync('UPDATE messages SET is_read = 1 WHERE thread_id = ?;', [opts.threadId])
@@ -1219,10 +1386,19 @@ export function deleteThreadsLocally(threadIds: string[]): void {
   if (threadIds.length === 0) return
   const db = getMobileDb()
   db.withTransactionSync(() => {
+    const affectedEmails: string[] = []
     for (const tid of threadIds) {
+      if (typeof db.getAllSync === 'function') {
+        const rows = db.getAllSync<{ from_email: string }>(
+          "SELECT DISTINCT from_email FROM messages WHERE thread_id = ? AND is_self = 0 AND from_email LIKE '%@%';",
+          [tid]
+        )
+        for (const r of rows) affectedEmails.push(r.from_email)
+      }
       db.runSync('DELETE FROM mutation_guards WHERE guard_key = ?;', [`thread:${tid}`])
       db.runSync('DELETE FROM threads WHERE id = ?;', [tid])
     }
+    refreshContactsCacheForEmails(db, affectedEmails)
   })
 }
 
@@ -1501,17 +1677,72 @@ export function cancelLocalScheduledSend(id: string): boolean {
   return res.changes > 0
 }
 
-/** People this device has mail from, matched on name or address, most frequent first. */
+function refreshContactsCacheForEmails(
+  db: SQLite.SQLiteDatabase,
+  emails: Iterable<string>
+): void {
+  const unique = new Set<string>()
+  for (const raw of emails) {
+    const lower = String(raw || '').trim().toLowerCase()
+    if (lower.includes('@')) unique.add(lower)
+  }
+  if (unique.size === 0) return
+  for (const emailLower of unique) {
+    const remaining = db.getFirstSync<{ email_lower: string }>(
+      'SELECT email_lower FROM contacts_cache WHERE email_lower = ?;',
+      [emailLower]
+    )
+    if (!remaining) continue
+    db.runSync('DELETE FROM contacts_cache WHERE email_lower = ?;', [emailLower])
+    db.runSync(
+      `INSERT INTO contacts_cache (email_lower, from_email, from_name, search_names, msg_count, last_sent_at, dirty)
+       SELECT LOWER(from_email), MAX(from_email), MAX(from_name), COALESCE(GROUP_CONCAT(DISTINCT NULLIF(from_name, '')), ''), COUNT(*), MAX(sent_at), 0
+       FROM messages
+       WHERE is_self = 0 AND from_email LIKE '%@%' AND LOWER(from_email) = ?
+       GROUP BY LOWER(from_email);`,
+      [emailLower]
+    )
+  }
+}
+
+function flushDirtyContactsCache(db: SQLite.SQLiteDatabase): void {
+  const dirtyRows = db.getAllSync<{ email_lower: string }>(
+    'SELECT email_lower FROM contacts_cache WHERE dirty = 1;'
+  )
+  if (dirtyRows.length === 0) return
+  db.withTransactionSync(() => {
+    refreshContactsCacheForEmails(
+      db,
+      dirtyRows.map((r) => r.email_lower)
+    )
+  })
+}
+
+function rebuildContactsCache(db: SQLite.SQLiteDatabase): void {
+  db.runSync('DELETE FROM contacts_cache;')
+  db.runSync(
+    `INSERT INTO contacts_cache (email_lower, from_email, from_name, search_names, msg_count, last_sent_at, dirty)
+     SELECT LOWER(from_email), MAX(from_email), MAX(from_name), COALESCE(GROUP_CONCAT(DISTINCT NULLIF(from_name, '')), ''), COUNT(*), MAX(sent_at), 0
+     FROM messages
+     WHERE is_self = 0 AND from_email LIKE '%@%'
+     GROUP BY LOWER(from_email);`
+  )
+}
+
+/** People this device has mail from, matched on any seen display name or address, most frequent first. */
 export function searchLocalContacts(query: string, limit = 8): Array<{ email: string; name: string }> {
   const q = query.trim().toLowerCase().replace(/[%_\\]/g, '')
   if (!q) return []
-  const rows = getMobileDb().getAllSync<{ from_email: string; from_name: string }>(
-    `SELECT from_email, MAX(from_name) AS from_name FROM messages
-     WHERE is_self = 0 AND from_email LIKE '%@%' AND (LOWER(from_email) LIKE ? OR LOWER(from_name) LIKE ?)
-     GROUP BY LOWER(from_email) ORDER BY COUNT(*) DESC, MAX(sent_at) DESC LIMIT ?;`,
-    [`%${q}%`, `%${q}%`, limit]
+  const db = getMobileDb()
+  flushDirtyContactsCache(db)
+  const like = `%${q}%`
+  const rows = db.getAllSync<{ email_lower: string; from_name: string | null }>(
+    `SELECT email_lower, from_name FROM contacts_cache
+     WHERE email_lower LIKE ? OR LOWER(search_names) LIKE ? OR LOWER(COALESCE(from_name, '')) LIKE ?
+     ORDER BY msg_count DESC, last_sent_at DESC LIMIT ?;`,
+    [like, like, like, limit]
   )
-  return rows.map((r) => ({ email: String(r.from_email).toLowerCase(), name: String(r.from_name || '') }))
+  return rows.map((r) => ({ email: String(r.email_lower), name: String(r.from_name || '') }))
 }
 
 function mapQueueRow(r: Record<string, unknown>): OfflineQueueItem {
@@ -1589,11 +1820,17 @@ export function markQueueItemFailedPermanently(queueId: string, errorMessage: st
 
 /** Puts a failed item back in line; true when that was its last attempt and it is given up instead. */
 export function markQueueItemRetry(queueId: string, errorMessage: string): boolean
-export function markQueueItemRetry(queueId: string, attempts: number, errorMessage: string): boolean
+export function markQueueItemRetry(
+  queueId: string,
+  attempts: number,
+  errorMessage: string,
+  opts?: { throttleMs?: number }
+): boolean
 export function markQueueItemRetry(
   queueId: string,
   attemptsOrError: number | string,
-  errorMessage?: string
+  errorMessage?: string,
+  opts?: { throttleMs?: number }
 ): boolean {
   const db = getMobileDb()
   let currentAttempts: number
@@ -1608,6 +1845,18 @@ export function markQueueItemRetry(
     )
     currentAttempts = Number(row?.attempts ?? 0)
     err = attemptsOrError
+  }
+
+  // Server throttling (HTTP 429): respect Retry-After backoff without burning a failure attempt
+  if (typeof opts?.throttleMs === 'number' && opts.throttleMs > 0) {
+    const waitMs = Math.min(300_000, Math.max(1_000, opts.throttleMs))
+    db.runSync(
+      `UPDATE offline_queue
+       SET status = 'pending', next_retry_at = ?, last_error = ?
+       WHERE id = ?;`,
+      [Date.now() + waitMs, err.slice(0, 300), queueId]
+    )
+    return false
   }
 
   const nextAttempts = currentAttempts + 1
@@ -1659,6 +1908,7 @@ export function recomputeThreadsFromMessages(
   if (uniqueIds.size === 0 || typeof db.getAllSync !== 'function') return
 
   const now = Date.now()
+  const deletedContactEmails: string[] = []
   for (const tid of uniqueIds) {
     const msgs = db.getAllSync<{
       id: string
@@ -1693,6 +1943,11 @@ export function recomputeThreadsFromMessages(
     const guardApplies = guard !== null && guard.recordedAt >= maxSentAt
 
     if (guardApplies && guard.isDeleted === 1) {
+      for (const m of msgs) {
+        if (Number(m.is_self) === 0 && m.from_email.includes('@')) {
+          deletedContactEmails.push(m.from_email)
+        }
+      }
       db.runSync('DELETE FROM threads WHERE id = ?;', [tid])
       continue
     }
@@ -1793,6 +2048,7 @@ export function recomputeThreadsFromMessages(
       ]
     )
   }
+  refreshContactsCacheForEmails(db, deletedContactEmails)
 }
 
 export function upsertSyncedThreadsAndMessages(
@@ -2264,19 +2520,23 @@ export function deleteMessagesByRemoteIds(accountId: string, remoteIds: string[]
   const db = getMobileDb()
   let deleted = 0
   const affectedThreads = new Set<string>()
+  const affectedContactEmails: string[] = []
   const CHUNK_SIZE = 400
 
   db.withTransactionSync(() => {
     for (let i = 0; i < uniqueIds.length; i += CHUNK_SIZE) {
       const chunk = uniqueIds.slice(i, i + CHUNK_SIZE)
       const placeholders = chunk.map(() => '?').join(', ')
-      const rows = db.getAllSync<{ id: string; thread_id: string }>(
-        `SELECT id, thread_id FROM messages WHERE account_id = ? AND remote_id IN (${placeholders});`,
+      const rows = db.getAllSync<{ id: string; thread_id: string; from_email: string }>(
+        `SELECT id, thread_id, from_email FROM messages WHERE account_id = ? AND remote_id IN (${placeholders});`,
         [accountId, ...chunk]
       )
       if (rows.length === 0) continue
       for (const r of rows) {
         affectedThreads.add(r.thread_id)
+        if (r.from_email && r.from_email.includes('@')) {
+          affectedContactEmails.push(r.from_email)
+        }
       }
       db.runSync(
         `DELETE FROM messages WHERE account_id = ? AND remote_id IN (${placeholders});`,
@@ -2286,18 +2546,58 @@ export function deleteMessagesByRemoteIds(accountId: string, remoteIds: string[]
     }
 
     recomputeThreadsFromMessages(db, affectedThreads)
+    refreshContactsCacheForEmails(db, affectedContactEmails)
   })
 
   return deleted
 }
 
+export function listLocalMessagesByRemoteIds(
+  accountId: string,
+  remoteIds: string[]
+): Map<string, { isRead: boolean; isStarred: boolean; folderRole: MobileFolderRole }> {
+  const uniqueIds = Array.from(new Set(remoteIds.filter((id) => Boolean(id && id.trim()))))
+  const out = new Map<string, { isRead: boolean; isStarred: boolean; folderRole: MobileFolderRole }>()
+  if (uniqueIds.length === 0) return out
+  const db = getMobileDb()
+  const CHUNK_SIZE = 400
+  for (let i = 0; i < uniqueIds.length; i += CHUNK_SIZE) {
+    const chunk = uniqueIds.slice(i, i + CHUNK_SIZE)
+    const placeholders = chunk.map(() => '?').join(', ')
+    const rows = db.getAllSync<{
+      remote_id: string
+      is_read: number
+      is_starred: number
+      folder_role: string
+    }>(
+      `SELECT remote_id, is_read, is_starred, folder_role FROM messages
+       WHERE account_id = ? AND remote_id IN (${placeholders});`,
+      [accountId, ...chunk]
+    )
+    for (const r of rows) {
+      out.set(String(r.remote_id), {
+        isRead: Boolean(r.is_read),
+        isStarred: Boolean(r.is_starred),
+        folderRole: normalizeFolderRole(r.folder_role)
+      })
+    }
+  }
+  return out
+}
+
 export function updateMessagesByRemoteId(
   accountId: string,
-  updates: Array<{ remoteId: string; isRead?: boolean; isStarred?: boolean }>
-): void {
-  if (updates.length === 0) return
+  updates: Array<{
+    remoteId: string
+    isRead?: boolean
+    isStarred?: boolean
+    folderRole?: MobileFolderRole
+  }>
+): number {
+  if (updates.length === 0) return 0
   const db = getMobileDb()
   const affectedThreads = new Set<string>()
+  let updatedCount = 0
 
   db.withTransactionSync(() => {
     for (const u of updates) {
@@ -2307,25 +2607,39 @@ export function updateMessagesByRemoteId(
         thread_id: string
         is_read: number
         is_starred: number
+        folder_role: string
       }>(
-        'SELECT id, thread_id, is_read, is_starred FROM messages WHERE account_id = ? AND remote_id = ?;',
+        'SELECT id, thread_id, is_read, is_starred, folder_role FROM messages WHERE account_id = ? AND remote_id = ?;',
         [accountId, u.remoteId]
       )
       for (const row of rows) {
         const nextRead = u.isRead !== undefined ? (u.isRead ? 1 : 0) : row.is_read
         const nextStar = u.isStarred !== undefined ? (u.isStarred ? 1 : 0) : row.is_starred
-        if (nextRead === row.is_read && nextStar === row.is_starred) continue
-        db.runSync('UPDATE messages SET is_read = ?, is_starred = ? WHERE id = ?;', [
-          nextRead,
-          nextStar,
-          row.id
-        ])
+        const nextRole = u.folderRole !== undefined ? normalizeFolderRole(u.folderRole) : normalizeFolderRole(row.folder_role)
+        const currentRole = normalizeFolderRole(row.folder_role)
+        if (nextRead === row.is_read && nextStar === row.is_starred && nextRole === currentRole) continue
+        if (nextRole !== currentRole) {
+          db.runSync(
+            nextRole === 'custom'
+              ? 'UPDATE messages SET is_read = ?, is_starred = ?, folder_role = ? WHERE id = ?;'
+              : 'UPDATE messages SET is_read = ?, is_starred = ?, folder_role = ?, folder_name = NULL WHERE id = ?;',
+            [nextRead, nextStar, nextRole, row.id]
+          )
+        } else {
+          db.runSync('UPDATE messages SET is_read = ?, is_starred = ? WHERE id = ?;', [
+            nextRead,
+            nextStar,
+            row.id
+          ])
+        }
         affectedThreads.add(row.thread_id)
+        updatedCount += 1
       }
     }
 
     recomputeThreadsFromMessages(db, affectedThreads)
   })
+  return updatedCount
 }
 
 export function reconcileInboxThreads(
@@ -2384,23 +2698,102 @@ function initialsFor(name: string, email: string): string {
   return src.slice(0, 2).toUpperCase()
 }
 
-function formatGroup(ts: number): 'Today' | 'Yesterday' | 'Earlier' {
-  const now = new Date()
+export interface MobileDateFormatContext {
+  startToday: number
+  startYesterday: number
+  endToday: number
+  locale: string
+  timeZone: string
+  timeFmt: Intl.DateTimeFormat
+  dateFmt: Intl.DateTimeFormat
+}
+
+const MAX_DATE_FORMAT_CACHE_ENTRIES = 16
+const dateFormatCache = new Map<string, MobileDateFormatContext>()
+
+/** Clears the cached mobile `Intl.DateTimeFormat` bundle (primarily for tests). */
+export function resetDateFormatCacheForTesting(): void {
+  dateFormatCache.clear()
+}
+
+/**
+ * Computes day boundaries (`startToday` / `startYesterday` / `endToday`) and caches
+ * `Intl.DateTimeFormat` instances per `(locale, timeZone)`, invalidating automatically
+ * when `nowMs` crosses midnight (or falls outside the cached day).
+ */
+export function getDateFormatContext(opts?: {
+  nowMs?: number
+  locale?: string
+  timeZone?: string
+}): MobileDateFormatContext {
+  const nowMs = opts?.nowMs ?? Date.now()
+  let locale = opts?.locale
+  let timeZone = opts?.timeZone
+  if (!locale || !timeZone) {
+    const resolved = new Intl.DateTimeFormat(locale).resolvedOptions()
+    locale = locale ?? resolved.locale
+    timeZone = timeZone ?? resolved.timeZone
+  }
+  const cacheKey = `${locale}|${timeZone}`
+  const cached = dateFormatCache.get(cacheKey)
+  if (cached && nowMs >= cached.startToday && nowMs < cached.endToday) {
+    return cached
+  }
+
+  const now = new Date(nowMs)
   const startToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime()
   const startYesterday = startToday - 86_400_000
-  if (ts >= startToday) return 'Today'
-  if (ts >= startYesterday) return 'Yesterday'
+  const endToday = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1).getTime()
+
+  const timeOpts: Intl.DateTimeFormatOptions = opts?.timeZone
+    ? { hour: 'numeric', minute: '2-digit', timeZone: opts.timeZone }
+    : { hour: 'numeric', minute: '2-digit' }
+  const dateOpts: Intl.DateTimeFormatOptions = opts?.timeZone
+    ? { month: 'short', day: 'numeric', timeZone: opts.timeZone }
+    : { month: 'short', day: 'numeric' }
+
+  const entry: MobileDateFormatContext = {
+    startToday,
+    startYesterday,
+    endToday,
+    locale,
+    timeZone,
+    timeFmt: new Intl.DateTimeFormat(opts?.locale, timeOpts),
+    dateFmt: new Intl.DateTimeFormat(opts?.locale, dateOpts)
+  }
+  if (dateFormatCache.size >= MAX_DATE_FORMAT_CACHE_ENTRIES && !dateFormatCache.has(cacheKey)) {
+    dateFormatCache.clear()
+  }
+  dateFormatCache.set(cacheKey, entry)
+  return entry
+}
+
+export function formatGroup(
+  ts: number,
+  bounds?: Pick<MobileDateFormatContext, 'startToday' | 'startYesterday'>
+): 'Today' | 'Yesterday' | 'Earlier' {
+  const ctx = bounds ?? getDateFormatContext()
+  if (ts >= ctx.startToday) return 'Today'
+  if (ts >= ctx.startYesterday) return 'Yesterday'
   return 'Earlier'
 }
 
-function formatTimeLabel(ts: number): string {
-  const d = new Date(ts)
-  const grp = formatGroup(ts)
-  if (grp === 'Today') {
-    return d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
+function formatTimeLabelForGroup(
+  ts: number,
+  group: 'Today' | 'Yesterday' | 'Earlier',
+  ctx: MobileDateFormatContext
+): string {
+  if (group === 'Today') {
+    return ctx.timeFmt.format(ts)
   }
-  if (grp === 'Yesterday') return 'Yesterday'
-  return d.toLocaleDateString([], { month: 'short', day: 'numeric' })
+  if (group === 'Yesterday') return 'Yesterday'
+  return ctx.dateFmt.format(ts)
+}
+
+export function formatTimeLabel(ts: number, ctx?: MobileDateFormatContext): string {
+  const fmtCtx = ctx ?? getDateFormatContext()
+  const grp = formatGroup(ts, fmtCtx)
+  return formatTimeLabelForGroup(ts, grp, fmtCtx)
 }
 
 function formatSizeLabel(bytes: number): string {
@@ -2475,6 +2868,7 @@ function attachmentType(filename: string, stated: string | undefined): string | 
 
 export function loadThreadMessages(threadId: string): MobileThreadItem['messages'] {
   const db = getMobileDb()
+  const fmtCtx = getDateFormatContext()
   const msgRows = db.getAllSync<Record<string, unknown>>(
     'SELECT * FROM messages WHERE thread_id = ? ORDER BY sent_at ASC;',
     [threadId]
@@ -2524,8 +2918,8 @@ export function loadThreadMessages(threadId: string): MobileThreadItem['messages
       toAddresses,
       ccAddresses,
       bccAddresses,
-      timeLabel: formatTimeLabel(sentAt),
-      dateLabel: new Date(sentAt).toLocaleDateString([], { month: 'short', day: 'numeric' }),
+      timeLabel: formatTimeLabel(sentAt, fmtCtx),
+      dateLabel: fmtCtx.dateFmt.format(sentAt),
       snippet: String(r.snippet || ''),
       body: String(r.body_text || r.snippet || ''),
       bodyHtml: r.body_html ? String(r.body_html) : undefined,
@@ -2552,7 +2946,8 @@ export const loadMessagesForThread = loadThreadMessages
 function mapThreadRowToUi(
   r: Record<string, unknown>,
   accountMap: Map<string, StoredAccount>,
-  customFoldersByThread?: Map<string, string[]>
+  customFoldersByThread?: Map<string, string[]>,
+  fmtCtx?: MobileDateFormatContext
 ): MobileThreadItem | null {
   const acc = accountMap.get(String(r.account_id))
   if (!acc) return null
@@ -2561,6 +2956,8 @@ function mapThreadRowToUi(
   const fromName = String(r.latest_from_name || r.latest_from_email || 'Unknown')
   const fromEmail = String(r.latest_from_email || '')
   const folderRole = normalizeFolderRole(r.folder_role)
+  const resolvedFmtCtx = fmtCtx ?? getDateFormatContext()
+  const group = formatGroup(lastMessageAt, resolvedFmtCtx)
 
   return {
     id: tid,
@@ -2569,13 +2966,13 @@ function mapThreadRowToUi(
     accountIcon: acc.icon,
     accountEmail: acc.email,
     accountName: acc.name,
-    group: formatGroup(lastMessageAt),
+    group,
     subject: String(r.subject || '(No subject)'),
     snippet: String(r.snippet || ''),
     latestFrom: { name: fromName, email: fromEmail },
     initials: initialsFor(fromName, fromEmail),
     lastMessageAt,
-    timeLabel: formatTimeLabel(lastMessageAt),
+    timeLabel: formatTimeLabelForGroup(lastMessageAt, group, resolvedFmtCtx),
     messageCount: Number(r.message_count || 1),
     isRead: Boolean(r.is_read),
     isStarred: Boolean(r.is_starred),
@@ -2677,9 +3074,10 @@ export function loadThreadsForUi(
   }
 
   const customFoldersByThread = loadCustomFoldersByThread(db)
+  const fmtCtx = getDateFormatContext()
   const out: MobileThreadItem[] = []
   for (const r of threadRows) {
-    const mapped = mapThreadRowToUi(r, accountMap, customFoldersByThread)
+    const mapped = mapThreadRowToUi(r, accountMap, customFoldersByThread, fmtCtx)
     if (mapped) out.push(mapped)
   }
 
@@ -2695,6 +3093,7 @@ export function loadThreadsByIds(
   const db = getMobileDb()
   const accList = accounts ?? listAccounts()
   const accountMap = new Map(accList.map((a) => [a.id, a]))
+  const fmtCtx = getDateFormatContext()
   const out: MobileThreadItem[] = []
   const CHUNK_SIZE = 400
 
@@ -2706,7 +3105,7 @@ export function loadThreadsByIds(
       chunk
     )
     for (const r of rows) {
-      const mapped = mapThreadRowToUi(r, accountMap)
+      const mapped = mapThreadRowToUi(r, accountMap, undefined, fmtCtx)
       if (mapped) out.push(mapped)
     }
   }
@@ -2976,6 +3375,7 @@ export function loadCalendarEventsForUi(accounts: StoredAccount[]): MobileCalend
      ORDER BY all_day DESC, start_at ASC;`,
     [rangeStart, rangeEnd]
   )
+  const fmtCtx = getDateFormatContext({ nowMs: now })
 
   return rows.map((r) => {
     const accountId = String(r.account_id)
@@ -2985,7 +3385,6 @@ export function loadCalendarEventsForUi(accounts: StoredAccount[]): MobileCalend
     const endAt = Number(r.end_at)
     const allDay = Boolean(r.all_day)
     const startDate = new Date(startAt)
-    const endDate = new Date(endAt)
 
     let attendees: CalendarEvent['attendees'] = []
     try {
@@ -3018,12 +3417,8 @@ export function loadCalendarEventsForUi(accounts: StoredAccount[]): MobileCalend
       readOnly: String(r.source) === 'ics',
       dayKey: 'thu',
       dayLabel,
-      startLabel: allDay
-        ? 'All day'
-        : startDate.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }),
-      endLabel: allDay
-        ? ''
-        : endDate.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }),
+      startLabel: allDay ? 'All day' : fmtCtx.timeFmt.format(startAt),
+      endLabel: allDay ? '' : fmtCtx.timeFmt.format(endAt),
       durationLabel: formatDuration(startAt, endAt, allDay)
     }
   })

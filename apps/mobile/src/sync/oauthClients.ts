@@ -199,17 +199,48 @@ async function fetchMicrosoftUserInfo(
   }
 }
 
+// Short in-memory access-token cache keyed by provider+account, bounded by 60 s and token expiry
+// (minus 2 min safety margin) so bursts of concurrent/sequential requests avoid repeated Keystore reads.
+const ACCESS_TOKEN_MEMORY_TTL_MS = 60_000
+const accessTokenCache = new Map<string, { accessToken: string; expiresAt: number; cacheUntil: number }>()
+
+/** Drops a cached access token (call on HTTP 401 so the next request re-reads/refreshes from Keystore). */
+export function invalidateOAuthAccessToken(
+  provider: 'gmail' | 'microsoft',
+  accountId: string
+): void {
+  accessTokenCache.delete(oauthSecretKey(provider, accountId))
+}
+
+/** Clears the in-memory access-token cache (for tests). */
+export function clearOAuthTokenCacheForTesting(): void {
+  accessTokenCache.clear()
+}
+
 export async function saveOAuthTokens(
   accountId: string,
   tokens: StoredOAuthTokens
 ): Promise<void> {
-  await setSecret(oauthSecretKey(tokens.provider, accountId), JSON.stringify(tokens))
+  const key = oauthSecretKey(tokens.provider, accountId)
+  await setSecret(key, JSON.stringify(tokens))
+  const now = Date.now()
+  if (tokens.expiresAt > now + 120_000) {
+    accessTokenCache.set(key, {
+      accessToken: tokens.accessToken,
+      expiresAt: tokens.expiresAt,
+      cacheUntil: Math.min(tokens.expiresAt - 120_000, now + ACCESS_TOKEN_MEMORY_TTL_MS)
+    })
+  } else {
+    accessTokenCache.delete(key)
+  }
 }
 
 // Removing an account ends the Google grant as well as the local copy. Microsoft offers a public
 // client no way to revoke one refresh token, so its tokens are only deleted. An offline removal
 // still deletes the local copy.
 export async function forgetOAuthAccount(accountId: string): Promise<void> {
+  accessTokenCache.delete(oauthSecretKey('gmail', accountId))
+  accessTokenCache.delete(oauthSecretKey('microsoft', accountId))
   const raw = await getSecret(oauthSecretKey('gmail', accountId))
   const refreshToken = raw ? (JSON.parse(raw) as StoredOAuthTokens).refreshToken : undefined
   if (refreshToken) {
@@ -233,6 +264,11 @@ export function getValidOAuthAccessToken(
   accountId: string
 ): Promise<string> {
   const key = oauthSecretKey(provider, accountId)
+  const cached = accessTokenCache.get(key)
+  const now = Date.now()
+  if (cached && now < cached.cacheUntil && cached.expiresAt > now + 120_000) {
+    return Promise.resolve(cached.accessToken)
+  }
   const pending = tokenReads.get(key) ?? readOrRefreshAccessToken(provider, accountId).finally(() => tokenReads.delete(key))
   tokenReads.set(key, pending)
   return pending
@@ -242,15 +278,24 @@ async function readOrRefreshAccessToken(
   provider: 'gmail' | 'microsoft',
   accountId: string
 ): Promise<string> {
-  const raw = await getSecret(oauthSecretKey(provider, accountId))
+  const key = oauthSecretKey(provider, accountId)
+  const raw = await getSecret(key)
   if (!raw) {
+    accessTokenCache.delete(key)
     throw new Error('OAuth session expired. Please reconnect this account in Settings.')
   }
   const tokens = JSON.parse(raw) as StoredOAuthTokens
   // Refresh if within 2 minutes of expiry
-  if (tokens.expiresAt > Date.now() + 120_000) {
+  const now = Date.now()
+  if (tokens.expiresAt > now + 120_000) {
+    accessTokenCache.set(key, {
+      accessToken: tokens.accessToken,
+      expiresAt: tokens.expiresAt,
+      cacheUntil: Math.min(tokens.expiresAt - 120_000, now + ACCESS_TOKEN_MEMORY_TTL_MS)
+    })
     return tokens.accessToken
   }
+  accessTokenCache.delete(key)
   if (!tokens.refreshToken) {
     throw new Error('No refresh token available. Please reconnect this account.')
   }

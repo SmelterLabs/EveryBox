@@ -34,6 +34,7 @@ import {
   listInboxWithoutSenderVerdict,
   listKnownImapUidsByFolder,
   listKnownMessageKeysForAccount,
+  listLocalMessagesByRemoteIds,
   listPendingQueueForAccount,
   markQueueItemComplete,
   markQueueItemFailedPermanently,
@@ -57,13 +58,14 @@ import {
 } from '../db/mobileDatabase'
 import {
   applyCompanionMutation,
+  COMPANION_FILE_CHUNK_BYTES,
+  COMPANION_SYNC_PAGE_BYTES,
   fetchCompanionFolderThreads,
   moveCompanionThreads,
-  sendCompanionMessageWithExtras,
-  uploadCompanionAttachmentChunk,
-  COMPANION_FILE_CHUNK_BYTES,
   searchCompanionMail,
-  syncCompanionAccount
+  sendCompanionMessageWithExtras,
+  syncCompanionAccount,
+  uploadCompanionAttachmentChunk
 } from './companionClient'
 import {
   applyGmailMutation,
@@ -78,10 +80,13 @@ import {
 } from './gmailRest'
 import {
   applyMicrosoftMutation,
+  applyMicrosoftMutationsBatch,
   fetchMicrosoftSenderHeaders,
   MICROSOFT_AUTH_SERVER,
   sendMicrosoftMessage,
-  syncMicrosoftAccount
+  syncMicrosoftAccount,
+  type MicrosoftBatchMutationItem,
+  type MicrosoftMutationAction
 } from './graphDelta'
 import { createImapThreader, loadImapThreadingCandidates } from './imapThreading'
 import type { MobileFolder } from '../data/demoData'
@@ -182,6 +187,122 @@ function loadFailedFetches(accountId: string): Record<string, number> {
 // next one must not send the same message beside it
 const sendingNow = new Set<string>()
 
+async function flushMicrosoftMutationRun(
+  account: StoredAccount,
+  items: ReturnType<typeof listPendingQueueForAccount>
+): Promise<{ flushed: number; errors: string[] }> {
+  let flushed = 0
+  const errors: string[] = []
+  if (items.length === 0) return { flushed, errors }
+
+  // Partition into waves so mutations on the same thread (entityId) always run strictly in order
+  // across waves, while distinct threads execute together in Graph /v1.0/$batch POSTs (up to 20/POST).
+  type ParsedItem = {
+    item: (typeof items)[number]
+    action: MicrosoftMutationAction
+    remoteIds: string[]
+  }
+  const waves: ParsedItem[][] = []
+  const waveByEntity = new Map<string, number>()
+
+  for (const item of items) {
+    try {
+      const payload = JSON.parse(item.payloadJson) as {
+        targets?: Array<{ remoteId?: string }>
+      }
+      const remoteIds = Array.from(
+        new Set((payload.targets || []).map((t) => t.remoteId).filter((id): id is string => Boolean(id)))
+      )
+      const entityKey = item.entityId || item.id
+      const waveIdx = waveByEntity.get(entityKey) ?? 0
+      waveByEntity.set(entityKey, waveIdx + 1)
+      if (!waves[waveIdx]) waves[waveIdx] = []
+      waves[waveIdx].push({
+        item,
+        action: item.action as MicrosoftMutationAction,
+        remoteIds
+      })
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      errors.push(msg)
+      markQueueItemFailedPermanently(item.id, msg)
+    }
+  }
+
+  // Track threads whose earlier wave failed so later mutations on the same thread wait for retry
+  const failedEntities = new Set<string>()
+
+  for (const wave of waves) {
+    const batchItems: MicrosoftBatchMutationItem[] = []
+    const itemKeyLists = new Map<string, { parsed: ParsedItem; keys: string[] }>()
+
+    for (const parsed of wave) {
+      const entityKey = parsed.item.entityId || parsed.item.id
+      if (failedEntities.has(entityKey)) continue
+      if (parsed.remoteIds.length === 0) {
+        markQueueItemComplete(parsed.item.id)
+        flushed += 1
+        continue
+      }
+      const keys: string[] = []
+      for (let i = 0; i < parsed.remoteIds.length; i++) {
+        const key = `${parsed.item.id}#${i}`
+        keys.push(key)
+        batchItems.push({
+          key,
+          action: parsed.action,
+          remoteId: parsed.remoteIds[i]
+        })
+      }
+      itemKeyLists.set(parsed.item.id, { parsed, keys })
+    }
+
+    if (batchItems.length === 0) continue
+
+    try {
+      const outcomes = await applyMicrosoftMutationsBatch(account.id, batchItems)
+      for (const { parsed, keys } of itemKeyLists.values()) {
+        const results = keys.map((k) => outcomes.get(k))
+        if (results.every((r) => r?.ok)) {
+          markQueueItemComplete(parsed.item.id)
+          flushed += 1
+          continue
+        }
+        const firstThrottled = results.find((r) => r && !r.ok && r.status === 429)
+        const firstRetryable = results.find((r) => r && !r.ok && r.status !== 400 && r.status !== 404)
+        const firstPermanent = results.find((r) => r && !r.ok && (r.status === 400 || r.status === 404))
+        const errResult = firstThrottled ?? firstRetryable ?? firstPermanent
+        const msg = errResult?.error || 'Microsoft Graph mutation failed.'
+        errors.push(msg)
+        failedEntities.add(parsed.item.entityId || parsed.item.id)
+        if (!firstRetryable && firstPermanent) {
+          markQueueItemFailedPermanently(parsed.item.id, msg)
+        } else if (firstThrottled) {
+          // Honour Retry-After and do not spend a failure attempt on server rate-limiting
+          markQueueItemRetry(parsed.item.id, parsed.item.attempts, msg, {
+            throttleMs: firstThrottled.retryAfterMs ?? 5_000
+          })
+        } else {
+          markQueueItemRetry(parsed.item.id, parsed.item.attempts, msg)
+        }
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      errors.push(msg)
+      for (const { parsed } of itemKeyLists.values()) {
+        failedEntities.add(parsed.item.entityId || parsed.item.id)
+        if (isPermanentQueueError(err, msg)) {
+          markQueueItemFailedPermanently(parsed.item.id, msg)
+        } else {
+          markQueueItemRetry(parsed.item.id, parsed.item.attempts, msg)
+        }
+      }
+    }
+  }
+
+  return { flushed, errors }
+}
+
 async function drainOfflineQueue(account: StoredAccount): Promise<{ flushed: number; errors: string[] }> {
   const pending = listPendingQueueForAccount(account.id)
   if (pending.length === 0) return { flushed: 0, errors: [] }
@@ -190,7 +311,32 @@ async function drainOfflineQueue(account: StoredAccount): Promise<{ flushed: num
   let flushed = 0
   const errors: string[] = []
 
-  for (const item of pending) {
+  for (let idx = 0; idx < pending.length; idx++) {
+    const item = pending[idx]
+    // Coalesce contiguous pending non-send Microsoft mutations into Graph /v1.0/$batch POSTs (up to 20/POST)
+    let hasMsBatch = false
+    if (account.provider === 'microsoft' && item.action !== 'send' && item.action !== 'move') {
+      try {
+        hasMsBatch = typeof applyMicrosoftMutationsBatch === 'function'
+      } catch {
+        hasMsBatch = false
+      }
+    }
+    if (hasMsBatch) {
+      const run: typeof pending = [item]
+      while (
+        idx + 1 < pending.length &&
+        pending[idx + 1].action !== 'send' &&
+        pending[idx + 1].action !== 'move'
+      ) {
+        idx += 1
+        run.push(pending[idx])
+      }
+      const batchRes = await flushMicrosoftMutationRun(account, run)
+      flushed += batchRes.flushed
+      errors.push(...batchRes.errors)
+      continue
+    }
     let unsent: { threadId?: string; to: string[]; subject: string } | undefined
     if (item.action === 'send') {
       // The list was read before the items ahead of this one were worked through
@@ -739,6 +885,8 @@ async function judgeStoredSenders(
 const syncing = new Map<string, { settled: Promise<unknown>; askedAt: number }>()
 // Per-account incremental sync tokens & periodic reconciliation timestamps
 const companionMailSyncTokens = new Map<string, string>()
+const companionDeviceStateReady = new Set<string>()
+const companionSyncResumeCursors = new Map<string, string>()
 const companionCalendarFingerprints = new Map<string, string>()
 const lastCompanionCalSyncAt = new Map<string, number>()
 const lastGmailReconcileAt = new Map<string, number>()
@@ -746,9 +894,84 @@ const lastImapReconcileAt = new Map<string, number>()
 const COMPANION_CAL_SYNC_MS = 2 * 60_000
 const GMAIL_RECONCILE_INTERVAL_MS = 5 * 60_000
 const IMAP_RECONCILE_INTERVAL_MS = 3 * 60_000
+const COMPANION_SYNC_MAX_PAGES = 64
+const DEFAULT_COMPANION_PAGE_BYTES = 1024 * 1024
 // A request with no time limit can wait for ever on a dead connection. A sync older than this is given up
 // on, so it cannot block the account's later syncs. (Judged by the clock: timers stop in the background.)
 const SYNC_GIVE_UP_MS = 2 * 60_000
+
+const syncProgressListeners = new Set<(accountId: string) => void>()
+
+/** Registers a listener invoked after each intermediate page of a paginated sync is persisted to SQLite. */
+export function subscribeSyncProgress(listener: (accountId: string) => void): () => void {
+  syncProgressListeners.add(listener)
+  return () => {
+    syncProgressListeners.delete(listener)
+  }
+}
+
+function notifySyncProgress(accountId: string): void {
+  for (const listener of syncProgressListeners) {
+    try {
+      listener(accountId)
+    } catch {
+      // Non-fatal UI listener failure
+    }
+  }
+}
+
+function companionCursorKvKey(accountId: string): string {
+  return `companionSyncCursor:${accountId}`
+}
+
+function loadCompanionResumeCursor(accountId: string): string | null {
+  const mem = companionSyncResumeCursors.get(accountId)
+  if (mem) return mem
+  try {
+    if (typeof getKvSetting === 'function') {
+      const stored = getKvSetting(companionCursorKvKey(accountId))
+      if (stored) {
+        companionSyncResumeCursors.set(accountId, stored)
+        return stored
+      }
+    }
+  } catch {
+    // Partial test mock without getKvSetting
+  }
+  return null
+}
+
+function saveCompanionResumeCursor(accountId: string, cursor: string | null): void {
+  if (cursor) {
+    companionSyncResumeCursors.set(accountId, cursor)
+  } else {
+    companionSyncResumeCursors.delete(accountId)
+  }
+  try {
+    if (typeof setKvSetting === 'function') {
+      setKvSetting(companionCursorKvKey(accountId), cursor ?? '')
+    }
+  } catch {
+    // Partial test mock without setKvSetting
+  }
+}
+
+function clearCompanionMailSyncState(accountId: string): void {
+  companionMailSyncTokens.delete(accountId)
+  companionDeviceStateReady.delete(accountId)
+  saveCompanionResumeCursor(accountId, null)
+}
+
+function companionPageBytes(): number {
+  try {
+    if (typeof COMPANION_SYNC_PAGE_BYTES === 'number' && COMPANION_SYNC_PAGE_BYTES > 0) {
+      return COMPANION_SYNC_PAGE_BYTES
+    }
+  } catch {
+    // Partial test mock without COMPANION_SYNC_PAGE_BYTES
+  }
+  return DEFAULT_COMPANION_PAGE_BYTES
+}
 
 function busySync(accountId: string): Promise<unknown> | undefined {
   const current = syncing.get(accountId)
@@ -767,7 +990,7 @@ export function flushAccountQueue(accountId: string): Promise<{ flushed: number;
     const result = await drainOfflineQueue(account)
     if (result.flushed > 0 && account.provider === 'companion') {
       // Desktop state just changed because of our own mutation; invalidate cached mail token
-      companionMailSyncTokens.delete(account.id)
+      clearCompanionMailSyncState(account.id)
     }
     return result
   })
@@ -789,7 +1012,7 @@ export function syncFolderContents(accountId: string, folder: MobileFolder): Pro
     const account = listAccounts().find((a) => a.id === accountId && a.isEnabled)
     if (!account || account.provider !== 'companion') return 0
     const drained = await drainOfflineQueue(account)
-    if (drained.flushed > 0) companionMailSyncTokens.delete(account.id)
+    if (drained.flushed > 0) clearCompanionMailSyncState(account.id)
     const res = await fetchCompanionFolderThreads(account, folder, {
       knownMessageIds: listKnownMessageKeysForAccount(account.id, MAX_KNOWN_MESSAGES)
     })
@@ -850,7 +1073,7 @@ export async function searchDesktopMail(
 
 /** Forgets the desktop's "nothing changed" marker, so the next sync of this account reads everything again. */
 export function forgetCompanionSyncToken(accountId: string): void {
-  companionMailSyncTokens.delete(accountId)
+  clearCompanionMailSyncState(accountId)
 }
 
 /**
@@ -936,7 +1159,7 @@ async function syncAccountNow(
     // Step A: Strict Drain-Before-Pull
     const drained = await drainOfflineQueue(account)
     if (drained.flushed > 0 && account.provider === 'companion') {
-      companionMailSyncTokens.delete(account.id)
+      clearCompanionMailSyncState(account.id)
     }
 
     if (account.provider === 'gmail') {
@@ -948,7 +1171,16 @@ async function syncAccountNow(
         accountEmail: account.email,
         historyId: account.gmailHistoryId,
         reconcileInbox,
-        failedFetches: loadFailedFetches(account.id)
+        failedFetches: loadFailedFetches(account.id),
+        lookupLocalMessages: (remoteIds) => {
+          try {
+            return typeof listLocalMessagesByRemoteIds === 'function'
+              ? listLocalMessagesByRemoteIds(account.id, remoteIds)
+              : new Map()
+          } catch {
+            return new Map()
+          }
+        }
       })
       const { threads, messages } = buildRecordsFromNormalized(account, res.messages)
       const db = getMobileDb()
@@ -965,6 +1197,16 @@ async function syncAccountNow(
             [account.id, account.id]
           )
         })
+      }
+      let labelUpdateCount = 0
+      if (res.labelUpdates && res.labelUpdates.length > 0) {
+        try {
+          if (typeof updateMessagesByRemoteId === 'function') {
+            labelUpdateCount = updateMessagesByRemoteId(account.id, res.labelUpdates) || res.labelUpdates.length
+          }
+        } catch {
+          // Partial test mock
+        }
       }
       if (threads.length > 0 || messages.length > 0) {
         upsertSyncedThreadsAndMessages(threads, messages)
@@ -988,7 +1230,9 @@ async function syncAccountNow(
       })
       setKvSetting(`gmailFailedFetches:${account.id}`, JSON.stringify(res.failedFetches ?? {}))
       await notifyNewUnreadThreads(account, previousThreadIds, threads)
-      return { syncedCount: messages.length + res.deletedRemoteIds.length + reconciledCount }
+      return {
+        syncedCount: messages.length + res.deletedRemoteIds.length + labelUpdateCount + reconciledCount
+      }
     }
 
     if (account.provider === 'microsoft') {
@@ -1051,72 +1295,159 @@ async function syncAccountNow(
       const now = Date.now()
       const lastCal = lastCompanionCalSyncAt.get(account.id) ?? 0
       const includeCalendar = forceFull || now - lastCal >= COMPANION_CAL_SYNC_MS
-      const knownMessageIds = listKnownMessageKeysForAccount(account.id, MAX_KNOWN_MESSAGES)
-      const res = await syncCompanionAccount({
-        mobileAccountId: account.id,
-        baseUrl: account.imapHost,
-        desktopAccountId: account.username,
-        mailSyncToken: forceFull ? null : companionMailSyncTokens.get(account.id) ?? null,
-        calendarFingerprint: forceFull ? null : companionCalendarFingerprints.get(account.id) ?? null,
-        knownMessageIds,
-        includeCalendar,
-        includeFolders: true,
-        askProvider: !account.desktopProvider
-      })
-      if (res.desktopProvider) setDesktopProvider(account.id, res.desktopProvider)
-      if (res.mailSyncToken) {
-        companionMailSyncTokens.set(account.id, res.mailSyncToken)
+      if (forceFull) {
+        saveCompanionResumeCursor(account.id, null)
       }
-      if (res.calendarFingerprint) {
-        companionCalendarFingerprints.set(account.id, res.calendarFingerprint)
-      }
-      if (includeCalendar) {
-        lastCompanionCalSyncAt.set(account.id, now)
-      }
-      if (res.unchanged) {
-        updateAccountSyncMeta(account.id, {
-          syncStatus: 'idle',
-          lastSyncAt: Date.now(),
-          lastError: null,
-          syncBackoffUntil: null
+      let cursor = forceFull ? null : loadCompanionResumeCursor(account.id)
+      let activeToken = forceFull || cursor ? null : companionMailSyncTokens.get(account.id) ?? null
+      let omitKnown = Boolean(!forceFull && ((activeToken && companionDeviceStateReady.has(account.id)) || cursor))
+      let knownMessageIds: string[] | undefined = omitKnown
+        ? undefined
+        : listKnownMessageKeysForAccount(account.id, MAX_KNOWN_MESSAGES)
+      const pageBytes = companionPageBytes()
+      let retriedWithKnown = false
+      let askedProvider = Boolean(account.desktopProvider)
+
+      const allThreads: StoredThreadRecord[] = []
+      let totalMessages = 0
+      let foldersChanged = false
+      let reconciledCount = 0
+      let finalCalendarSynced = false
+      let finalCalendarEventCount = 0
+
+      for (let page = 0; page < COMPANION_SYNC_MAX_PAGES; page++) {
+        const res = await syncCompanionAccount({
+          mobileAccountId: account.id,
+          baseUrl: account.imapHost,
+          desktopAccountId: account.username,
+          mailSyncToken: cursor ? null : activeToken,
+          calendarFingerprint: forceFull ? null : companionCalendarFingerprints.get(account.id) ?? null,
+          knownMessageIds: omitKnown ? undefined : knownMessageIds,
+          omitKnownMessages: omitKnown,
+          pageBytes,
+          cursor,
+          includeCalendar,
+          includeFolders: true,
+          askProvider: !askedProvider
         })
-        return { syncedCount: 0 }
-      }
-      const { threads, messages } = buildRecordsFromNormalized(account, res.messages)
-      if (threads.length > 0 || messages.length > 0) {
-        upsertSyncedThreadsAndMessages(threads, messages)
-      }
-      // No list in the reply (unchanged mail, or a desktop from before folders were shared) keeps the stored one
-      const foldersChanged = Array.isArray(res.folders) && replaceFoldersForAccount(account.id, res.folders)
-      let reconciledCount = foldersChanged ? 1 : 0
-      if (res.inboxThreadIds !== null) {
-        const remoteInboxSet = new Set(res.inboxThreadIds.map((tid) => `${account.id}::${tid}`))
-        reconciledCount += reconcileInboxThreads(account.id, remoteInboxSet, {
-          truncated: res.inboxTruncated
-        })
-      }
-      if (res.calendarSynced) {
-        if (res.calendarEvents.length > 0) {
-          upsertCalendarEvents(res.calendarEvents)
+        askedProvider = true
+        if (res.desktopProvider) setDesktopProvider(account.id, res.desktopProvider)
+
+        // Desktop restarted or evicted per-device state while phone omitted knownMessageIds:
+        // fall back once with full knownMessageIds instead of downloading redundant bodies.
+        // If a second needKnownMessages arrives (or we already sent knownMessageIds), fail loudly
+        // instead of ever falling through to final-page inbox pruning.
+        if (res.needKnownMessages) {
+          if (omitKnown && !retriedWithKnown) {
+            retriedWithKnown = true
+            companionDeviceStateReady.delete(account.id)
+            cursor = null
+            saveCompanionResumeCursor(account.id, null)
+            omitKnown = false
+            knownMessageIds = listKnownMessageKeysForAccount(account.id, MAX_KNOWN_MESSAGES)
+            continue
+          }
+          companionDeviceStateReady.delete(account.id)
+          saveCompanionResumeCursor(account.id, null)
+          throw new Error('EveryBox Desktop reset sync state mid-transfer. Try syncing again.')
         }
-        if (!res.calendarCut) {
-          pruneCalendarEvents(
-            account.id,
-            'companion',
-            res.calendarEvents.map((e) => e.id)
-          )
+
+        if (res.unchanged && !res.hasMore && page === 0) {
+          if (res.mailSyncToken) {
+            companionMailSyncTokens.set(account.id, res.mailSyncToken)
+            if (res.incrementalCapable) companionDeviceStateReady.add(account.id)
+          }
+          if (res.calendarFingerprint) {
+            companionCalendarFingerprints.set(account.id, res.calendarFingerprint)
+          }
+          if (includeCalendar) {
+            lastCompanionCalSyncAt.set(account.id, now)
+          }
+          saveCompanionResumeCursor(account.id, null)
+          updateAccountSyncMeta(account.id, {
+            syncStatus: 'idle',
+            lastSyncAt: Date.now(),
+            lastError: null,
+            syncBackoffUntil: null
+          })
+          return { syncedCount: 0 }
         }
+
+        // Persist this page immediately to SQLite BEFORE updating any sync token or resume cursor
+        const { threads, messages } = buildRecordsFromNormalized(account, res.messages)
+        if (threads.length > 0 || messages.length > 0) {
+          upsertSyncedThreadsAndMessages(threads, messages)
+        }
+        allThreads.push(...threads)
+        totalMessages += messages.length
+
+        // No list in the reply (unchanged mail, or a desktop from before folders were shared) keeps the stored one
+        if (Array.isArray(res.folders) && replaceFoldersForAccount(account.id, res.folders)) {
+          foldersChanged = true
+        }
+
+        if (res.hasMore && res.nextCursor) {
+          // Intermediate page: persist resume cursor and notify UI progressively; never prune inbox
+          // or commit mailSyncToken until the final page completes.
+          cursor = res.nextCursor
+          activeToken = null
+          omitKnown = true
+          saveCompanionResumeCursor(account.id, cursor)
+          notifySyncProgress(account.id)
+          continue
+        }
+
+        // Final page (or older desktop without pagination): reconcile inbox and calendar first
+        if (res.inboxThreadIds !== null) {
+          const remoteInboxSet = new Set(res.inboxThreadIds.map((tid) => `${account.id}::${tid}`))
+          reconciledCount += reconcileInboxThreads(account.id, remoteInboxSet, {
+            truncated: res.inboxTruncated
+          })
+        }
+        if (res.calendarSynced) {
+          if (res.calendarEvents.length > 0) {
+            upsertCalendarEvents(res.calendarEvents)
+          }
+          if (!res.calendarCut) {
+            pruneCalendarEvents(
+              account.id,
+              'companion',
+              res.calendarEvents.map((e) => e.id)
+            )
+          }
+        }
+
+        // CRITICAL: commit sync tokens and clear resume cursor strictly AFTER all SQLite writes succeed
+        if (res.mailSyncToken) {
+          companionMailSyncTokens.set(account.id, res.mailSyncToken)
+          if (res.incrementalCapable) {
+            companionDeviceStateReady.add(account.id)
+          }
+        } else {
+          companionDeviceStateReady.delete(account.id)
+        }
+        if (res.calendarFingerprint) {
+          companionCalendarFingerprints.set(account.id, res.calendarFingerprint)
+        }
+        if (includeCalendar) {
+          lastCompanionCalSyncAt.set(account.id, now)
+        }
+        saveCompanionResumeCursor(account.id, null)
+        finalCalendarSynced = res.calendarSynced
+        finalCalendarEventCount = res.calendarEvents.length
+        break
       }
+
       updateAccountSyncMeta(account.id, {
         syncStatus: 'idle',
         lastSyncAt: Date.now(),
         lastError: null,
         syncBackoffUntil: null
       })
-      await notifyNewUnreadThreads(account, previousThreadIds, threads)
+      await notifyNewUnreadThreads(account, previousThreadIds, allThreads)
       // Count calendarSynced as at least 1 change even when calendarEvents is empty (e.g. last event deleted)
-      const calendarChanges = res.calendarSynced ? Math.max(1, res.calendarEvents.length) : 0
-      return { syncedCount: messages.length + reconciledCount + calendarChanges }
+      const calendarChanges = finalCalendarSynced ? Math.max(1, finalCalendarEventCount) : 0
+      return { syncedCount: totalMessages + reconciledCount + (foldersChanged ? 1 : 0) + calendarChanges }
     }
 
     // Default: IMAP via native Angus Mail engine

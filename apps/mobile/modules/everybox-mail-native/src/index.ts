@@ -74,6 +74,9 @@ export interface NativeHttpsResponse {
   body: string
   /** The server was reached at an address outside the public internet (this device, a local network, a VPN) */
   privateAddress?: boolean
+  /** Optional HTTP cache validators returned by the server */
+  etag?: string | null
+  lastModified?: string | null
 }
 
 export interface NativePostResponse {
@@ -189,6 +192,14 @@ interface EveryBoxMailNativeModuleType {
   ): Promise<boolean>
   triggerBackgroundSyncNow(): Promise<boolean>
   httpsGetWithoutRedirects(url: string, maxBytes: number, timeoutMs: number, publicOnly: boolean): Promise<NativeHttpsResponse>
+  httpsGetConditionalWithoutRedirects?(
+    url: string,
+    maxBytes: number,
+    timeoutMs: number,
+    publicOnly: boolean,
+    ifNoneMatch: string | null,
+    ifModifiedSince: string | null
+  ): Promise<NativeHttpsResponse>
   postJson(url: string, json: string, connectTimeoutMs: number, timeoutMs: number, maxBytes: number, id: string): Promise<NativePostResponse>
   cancelPost(id: string): Promise<boolean>
 }
@@ -248,9 +259,25 @@ export function httpsGetWithoutRedirects(
   url: string,
   maxBytes: number,
   timeoutMs: number,
-  publicOnly: boolean
+  publicOnly: boolean,
+  conditional?: { ifNoneMatch?: string; ifModifiedSince?: string }
 ): Promise<NativeHttpsResponse> {
-  return requireNative().httpsGetWithoutRedirects(url, maxBytes, timeoutMs, publicOnly)
+  const native = requireNative()
+  if (
+    conditional &&
+    (conditional.ifNoneMatch || conditional.ifModifiedSince) &&
+    native.httpsGetConditionalWithoutRedirects
+  ) {
+    return native.httpsGetConditionalWithoutRedirects(
+      url,
+      maxBytes,
+      timeoutMs,
+      publicOnly,
+      conditional.ifNoneMatch ?? null,
+      conditional.ifModifiedSince ?? null
+    )
+  }
+  return native.httpsGetWithoutRedirects(url, maxBytes, timeoutMs, publicOnly)
 }
 
 /** One JSON POST that follows no redirect, is never repeated, and stops at a size and a time limit, or at `cancelPost(id)`. */

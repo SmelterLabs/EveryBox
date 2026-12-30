@@ -7,11 +7,25 @@ import * as LegacyFileSystem from 'expo-file-system'
 import { Directory, File, Paths } from 'expo-file-system/next'
 import * as IntentLauncher from 'expo-intent-launcher'
 import * as Sharing from 'expo-sharing'
+import { sha256 } from '@noble/hashes/sha2'
 import { stripHiddenCharacters } from '@everybox/shared'
 import { getMessageRemoteRef, listAccounts, type StoredAccount } from '../db/mobileDatabase'
-import { COMPANION_FILE_CHUNK_BYTES, fetchCompanionAttachmentChunk } from '../sync/companionClient'
+import {
+  COMPANION_FILE_CHUNK_BYTES,
+  COMPANION_FILE_FETCH_CHUNK_BYTES,
+  fetchCompanionAttachmentChunk,
+  loadCompanionCredentials
+} from '../sync/companionClient'
 import { fetchGmailAttachmentBase64 } from '../sync/gmailRest'
 import { ATTACHMENT_MAX_BYTES, type OutgoingAttachment } from './composeLogic'
+
+const ATTACHMENT_FETCH_CONCURRENCY = 4
+
+function bytesToHex(bytes: Uint8Array): string {
+  let out = ''
+  for (let i = 0; i < bytes.length; i++) out += bytes[i].toString(16).padStart(2, '0')
+  return out
+}
 
 const CACHE_FOLDER = 'attachments'
 const PICKED_FOLDER = 'outgoing'
@@ -104,23 +118,135 @@ export async function downloadAttachment(
   try {
     if (account.provider === 'companion') {
       if (!ref.attachmentId) throw new Error('Sync this account again, then open the file.')
-      const handle = partial.open()
+      let chunkRequestBytes = 1024 * 1024
       try {
-        let offset = 0
-        for (;;) {
-          const chunk = await fetchCompanionAttachmentChunk(
-            account,
-            { threadId: remote.remoteId, messageId: localMessageId, attachmentId: ref.attachmentId },
-            offset
+        chunkRequestBytes = COMPANION_FILE_FETCH_CHUNK_BYTES || COMPANION_FILE_CHUNK_BYTES
+      } catch {
+        chunkRequestBytes = 1024 * 1024
+      }
+      let creds: Awaited<ReturnType<typeof loadCompanionCredentials>> | undefined
+      try {
+        if (typeof loadCompanionCredentials === 'function') {
+          creds = await loadCompanionCredentials(account.id)
+        }
+      } catch (err) {
+        if (err instanceof Error && err.message.includes('Companion pairing missing')) throw err
+      }
+      const companionRef = {
+        threadId: remote.remoteId,
+        messageId: localMessageId,
+        attachmentId: ref.attachmentId
+      }
+      const handle = partial.open()
+      const hasher = sha256.create()
+      let expectedSha256: string | undefined
+      try {
+        const first = await fetchCompanionAttachmentChunk(account, companionRef, 0, {
+          chunkBytes: chunkRequestBytes,
+          creds
+        })
+        if (first.size > ATTACHMENT_MAX_BYTES) {
+          throw new Error('This file is larger than 25 MB. Open it on your computer.')
+        }
+        if (first.sha256) expectedSha256 = first.sha256
+        const firstBytes = base64ToBytes(first.data)
+        const maxAllowedChunk = Math.max(chunkRequestBytes, COMPANION_FILE_CHUNK_BYTES) * 2
+        if (firstBytes.length > maxAllowedChunk) {
+          throw new Error('The desktop sent more than was asked for.')
+        }
+        handle.offset = 0
+        handle.writeBytes(firstBytes)
+        hasher.update(firstBytes)
+        let nextWriteOffset = firstBytes.length
+        const totalSize = first.size
+        onProgress?.(totalSize > 0 ? Math.min(1, nextWriteOffset / totalSize) : 1)
+
+        if (!first.done && firstBytes.length > 0 && nextWriteOffset < totalSize) {
+          // Adapt stride to whatever chunk size the desktop actually returned (1 MiB on new desktops,
+          // 256 KiB on older desktops) and pipeline up to 4 concurrent fetches in flight.
+          const step = firstBytes.length
+          const offsets: number[] = []
+          for (let off = nextWriteOffset; off < totalSize; off += step) {
+            offsets.push(off)
+          }
+          const ready = new Map<number, Uint8Array>()
+          let queueCursor = 0
+          let fatalError: unknown = null
+
+          const flushContiguous = (): void => {
+            while (ready.has(nextWriteOffset)) {
+              const buf = ready.get(nextWriteOffset)!
+              ready.delete(nextWriteOffset)
+              handle.offset = nextWriteOffset
+              handle.writeBytes(buf)
+              hasher.update(buf)
+              nextWriteOffset += buf.length
+              onProgress?.(totalSize > 0 ? Math.min(1, nextWriteOffset / totalSize) : 1)
+            }
+          }
+
+          const workerCount = Math.min(ATTACHMENT_FETCH_CONCURRENCY, offsets.length)
+          await Promise.all(
+            Array.from({ length: workerCount }, async () => {
+              while (!fatalError) {
+                const idx = queueCursor++
+                if (idx >= offsets.length) break
+                const reqOffset = offsets[idx]
+                try {
+                  const chunk = await fetchCompanionAttachmentChunk(account, companionRef, reqOffset, {
+                    chunkBytes: step,
+                    creds
+                  })
+                  if (chunk.size !== totalSize) {
+                    throw new Error('This attachment changed while downloading. Try again.')
+                  }
+                  if (chunk.sha256 && !expectedSha256) expectedSha256 = chunk.sha256
+                  const bytes = base64ToBytes(chunk.data)
+                  if (bytes.length > maxAllowedChunk) {
+                    throw new Error('The desktop sent more than was asked for.')
+                  }
+                  if (bytes.length === 0 && reqOffset < totalSize) {
+                    throw new Error('Attachment download ended early.')
+                  }
+                  ready.set(reqOffset, bytes)
+                  flushContiguous()
+                } catch (err) {
+                  if (!fatalError) fatalError = err
+                  break
+                }
+              }
+            })
           )
-          if (chunk.size > ATTACHMENT_MAX_BYTES) throw new Error('This file is larger than 25 MB. Open it on your computer.')
-          const bytes = base64ToBytes(chunk.data)
-          handle.offset = offset
-          handle.writeBytes(bytes)
-          offset += bytes.length
-          onProgress?.(chunk.size > 0 ? Math.min(1, offset / chunk.size) : 1)
-          if (chunk.done || bytes.length === 0) break
-          if (bytes.length > COMPANION_FILE_CHUNK_BYTES * 2) throw new Error('The desktop sent more than was asked for.')
+          if (fatalError) throw fatalError
+          flushContiguous()
+
+          // Fallback sequential tail catch-up if a desktop returned shorter-than-stride chunks before EOF
+          while (nextWriteOffset < totalSize) {
+            const chunk = await fetchCompanionAttachmentChunk(account, companionRef, nextWriteOffset, {
+              chunkBytes: step,
+              creds
+            })
+            if (chunk.sha256 && !expectedSha256) expectedSha256 = chunk.sha256
+            const bytes = base64ToBytes(chunk.data)
+            if (bytes.length === 0) break
+            if (bytes.length > maxAllowedChunk) {
+              throw new Error('The desktop sent more than was asked for.')
+            }
+            handle.offset = nextWriteOffset
+            handle.writeBytes(bytes)
+            hasher.update(bytes)
+            nextWriteOffset += bytes.length
+            onProgress?.(totalSize > 0 ? Math.min(1, nextWriteOffset / totalSize) : 1)
+            if (chunk.done) break
+          }
+        }
+
+        if (totalSize > 0 && nextWriteOffset !== totalSize) {
+          throw new Error('Attachment download was incomplete. Try again.')
+        }
+        const computedSha256 = bytesToHex(hasher.digest())
+        if (expectedSha256 && computedSha256 !== expectedSha256.trim().toLowerCase()) {
+          throw new Error('Attachment integrity check failed. Try downloading again.')
         }
       } finally {
         handle.close()

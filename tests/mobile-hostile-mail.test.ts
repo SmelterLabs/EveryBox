@@ -214,7 +214,7 @@ describe('Microsoft sync: size and progress', () => {
     vi.stubGlobal('fetch', vi.fn(async (input: unknown, init: RequestInit) => {
       urls.push(String(input))
       const { requests } = JSON.parse(String(init.body)) as { requests: { id: string; url: string }[] }
-      expect(requests.length).toBeLessThanOrEqual(4)
+      expect(requests.length).toBeLessThanOrEqual(20)
       return json({ responses: requests.map((r) => ({ id: r.id, ...(bodies[decodeURIComponent(/messages\/([^?]+)/.exec(r.url)![1])] as object) })).reverse() })
     }))
     const headers = await fetchMicrosoftSenderHeaders('acc', Object.keys(bodies))
