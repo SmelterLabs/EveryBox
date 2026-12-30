@@ -23,6 +23,8 @@ interface AIProvidersTabProps {
     localOpenAiUrl?: string
     ollamaUrl?: string
     lmStudioUrl?: string
+    forceRefresh?: boolean
+    force?: boolean
   }) => Promise<void>
   updateAndSave: UpdateAndSaveFn
   showToast: ShowToastFn
@@ -378,7 +380,8 @@ export const AIProvidersTab: React.FC<AIProvidersTabProps> = ({
                 void runLocalAIDetection({
                   localOpenAiUrl: draft.ai.localOpenAiUrl,
                   ollamaUrl: draft.ai.ollamaUrl,
-                  lmStudioUrl: draft.ai.lmStudioUrl
+                  lmStudioUrl: draft.ai.lmStudioUrl,
+                  forceRefresh: true
                 })
               }
               disabled={scanningAI}
@@ -799,7 +802,8 @@ export const AIProvidersTab: React.FC<AIProvidersTabProps> = ({
                         if (!saved) return
                         void runLocalAIDetection({
                           ollamaUrl: draft.ai.ollamaUrl,
-                          lmStudioUrl: draft.ai.lmStudioUrl
+                          lmStudioUrl: draft.ai.lmStudioUrl,
+                          forceRefresh: true
                         })
                       })
                     }}
@@ -819,7 +823,8 @@ export const AIProvidersTab: React.FC<AIProvidersTabProps> = ({
                         if (!saved) return
                         void runLocalAIDetection({
                           ollamaUrl: draft.ai.ollamaUrl,
-                          lmStudioUrl: draft.ai.lmStudioUrl
+                          lmStudioUrl: draft.ai.lmStudioUrl,
+                          forceRefresh: true
                         })
                       })
                     }}
@@ -912,7 +917,8 @@ export const AIProvidersTab: React.FC<AIProvidersTabProps> = ({
                           void runLocalAIDetection({
                             localOpenAiUrl: draft.ai.localOpenAiUrl,
                             ollamaUrl: draft.ai.ollamaUrl,
-                            lmStudioUrl: draft.ai.lmStudioUrl
+                            lmStudioUrl: draft.ai.lmStudioUrl,
+                            forceRefresh: true
                           })
                         }}
                         className="inline-flex items-center gap-1.5 rounded-lg px-4 py-2 text-[12.5px] font-semibold text-white"
@@ -1170,7 +1176,8 @@ export const AIProvidersTab: React.FC<AIProvidersTabProps> = ({
                             await runLocalAIDetection({
                               localOpenAiUrl: draft.ai.localOpenAiUrl,
                               ollamaUrl: draft.ai.ollamaUrl,
-                              lmStudioUrl: draft.ai.lmStudioUrl
+                              lmStudioUrl: draft.ai.lmStudioUrl,
+                              forceRefresh: true
                             })
                           } finally {
                             setSavingDecisionKey(false)

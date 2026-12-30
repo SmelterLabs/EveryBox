@@ -2368,7 +2368,16 @@ function registerIpc(): void {
   // ---- AI Suite ----
   ipcMain.handle(
     'ai:detect-local',
-    (_, overrides?: { localOpenAiUrl?: string; ollamaUrl?: string; lmStudioUrl?: string }) => {
+    (
+      _,
+      overrides?: {
+        localOpenAiUrl?: string
+        ollamaUrl?: string
+        lmStudioUrl?: string
+        forceRefresh?: boolean
+        force?: boolean
+      }
+    ) => {
       const ai = db.getSettings().ai
       const saved = [ai.localOpenAiUrl, ai.ollamaUrl, ai.lmStudioUrl]
       return detectLocalAI(
@@ -2378,7 +2387,8 @@ function registerIpc(): void {
           ? {
               localOpenAiUrl: localAiDetectUrl(overrides.localOpenAiUrl, saved),
               ollamaUrl: localAiDetectUrl(overrides.ollamaUrl, saved),
-              lmStudioUrl: localAiDetectUrl(overrides.lmStudioUrl, saved)
+              lmStudioUrl: localAiDetectUrl(overrides.lmStudioUrl, saved),
+              forceRefresh: overrides.forceRefresh === true || overrides.force === true
             }
           : undefined
       )
