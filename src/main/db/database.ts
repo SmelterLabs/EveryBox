@@ -8430,6 +8430,23 @@ export class GlassmailDB {
     }))
   }
 
+  /** Sent messages of this account with this subject to all these addresses, dated from `since` on. */
+  listSentCopyIds(accountId: string, subject: string, to: string[], since: number): string[] {
+    const rows = this.db
+      .prepare(
+        'SELECT id, to_json FROM messages WHERE account_id = ? AND is_sent = 1 AND is_draft = 0 AND date >= ? AND subject = ?'
+      )
+      .all(accountId, since, subject) as { id: string; to_json: string | null }[]
+    const bare = (address: string): string => (/<([^>]+)>/.exec(address)?.[1] ?? address).trim().toLowerCase()
+    const wanted = to.map(bare)
+    return rows
+      .filter((row) => {
+        const sentTo = (JSON.parse(row.to_json || '[]') as EmailAddress[]).map((a) => bare(a.email || ''))
+        return wanted.every((address) => sentTo.includes(address))
+      })
+      .map((row) => row.id)
+  }
+
   /** True for a draft still waiting to be sent, not for one in Trash or Junk. */
   hasDraftMessage(accountId: string, remoteId: string): boolean {
     return Boolean(

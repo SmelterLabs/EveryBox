@@ -220,7 +220,7 @@ const api = {
     ipcRenderer.invoke('mail:delete-permanently', threadIds),
   emptyFolder: (role: 'trash' | 'junk', accountIds?: string[]): Promise<{ ok: boolean; gmailLeft?: boolean }> =>
     ipcRenderer.invoke('mail:empty-folder', role, accountIds),
-  sendEmail: (payload: SendEmailPayload): Promise<{ ok: boolean; scheduledId?: string; error?: string }> =>
+  sendEmail: (payload: SendEmailPayload): Promise<{ ok: boolean; scheduledId?: string; error?: string; maybeSent?: boolean }> =>
     ipcRenderer.invoke('mail:send', payload),
   saveDraft: (
     payload: SendEmailPayload
