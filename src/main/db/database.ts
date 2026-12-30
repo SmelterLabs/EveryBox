@@ -635,6 +635,9 @@ export class GlassmailDB {
         ON threads(account_id, folder_role, last_message_at DESC);
       CREATE INDEX IF NOT EXISTS idx_threads_date
         ON threads(last_message_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_threads_inbox_snoozed
+        ON threads(account_id, snoozed_until)
+        WHERE folder_role = 'inbox' AND snoozed_until IS NOT NULL;
 
       ${CREATE_MESSAGES_TABLE_SQL};
 
@@ -4497,6 +4500,20 @@ export class GlassmailDB {
   snoozeThreads(threadIds: string[], untilMs: number | null): void {
     const ph = threadIds.map(() => '?').join(',')
     this.db.prepare(`UPDATE threads SET snoozed_until = ? WHERE id IN (${ph})`).run(untilMs, ...threadIds)
+  }
+
+  /** Earliest future `snoozed_until` among Inbox threads for an account, or `null` when none are snoozed. */
+  getNextInboxSnoozeExpiry(accountId: string, now = Date.now()): number | null {
+    const row = this.db
+      .prepare(
+        `SELECT MIN(snoozed_until) AS next_expiry
+         FROM threads
+         WHERE account_id = ? AND folder_role = 'inbox' AND snoozed_until IS NOT NULL AND snoozed_until > ?`
+      )
+      .get(accountId, now) as { next_expiry: number | null } | undefined
+    return row && typeof row.next_expiry === 'number' && Number.isFinite(row.next_expiry)
+      ? row.next_expiry
+      : null
   }
 
   setThreadWaitingSince(threadId: string, waitingSince: number | null): void {

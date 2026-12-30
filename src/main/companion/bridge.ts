@@ -14,6 +14,7 @@ import type {
   CalendarInvite,
   CalendarRsvpStatus,
   CreateCalendarEventPayload,
+  DataUpdateTopic,
   Folder,
   ComposerAttachment,
   ImplicitCalendarEvent,
@@ -107,7 +108,10 @@ const SYNC_MAX_LIMIT = 250
 const SYNC_INBOX_ID_LIMIT = 500
 const SYNC_EXTRA_FOLDER_LIMIT = 40
 const SYNC_HYDRATE_BATCH_SIZE = 16
+const SYNC_METADATA_CACHE_MAX_ENTRIES = 64
+const UTC_DAY_MS = 86_400_000
 const DEVICE_LAST_SEEN_PERSIST_INTERVAL_MS = 60_000
+const utcDayBucket = (nowMs: number): number => Math.floor(nowMs / UTC_DAY_MS)
 const yieldToEventLoop = (): Promise<void> => new Promise((resolve) => setImmediate(resolve))
 const EXTRA_SYNC_FOLDERS: ReadonlyArray<'sent' | 'drafts' | 'archive' | 'trash' | 'junk'> = [
   'sent',
@@ -371,6 +375,21 @@ interface PendingCompanionMutation {
   targetFolderName?: string
   snapshots?: ThreadMutationSnapshot[]
   createdAt: number
+}
+
+interface SyncMetadataCacheEntry {
+  accountId: string
+  includeFolders: boolean
+  limit: number
+  mailRevision: number
+  mailSyncToken: string
+  inboxThreadIds: string[]
+  inboxTruncated: boolean
+  folderList: Array<ReturnType<typeof folderPayload>>
+  nextSnoozeExpiryAt: number | null
+  calendarDayBucket: number | null
+  calendarRevision: number | null
+  calendarFingerprint?: string
 }
 
 // True when a request names this computer the way a phone app does: by IP address, by
@@ -657,6 +676,12 @@ export class CompanionBridge {
   private crossAccountMoves = new Map<string, Promise<CrossAccountMoveResult>>()
   private recentSends = new Map<string, Promise<CompanionReply>>()
   private partialSyncs = new Map<string, { token: string; held: number; count: number }>()
+  // Revision-guarded per-account metadata cache for unchanged /sync polls
+  private syncRevisionSeq = 0
+  private globalMailRevision = 0
+  private mailRevisionByAccount = new Map<string, number>()
+  private calendarRevision = 0
+  private syncMetadataCache = new Map<string, SyncMetadataCacheEntry>()
   private uploadQueue: Promise<unknown> = Promise.resolve()
   private fileAccess: CompanionFileAccess | null = null
   private assistantAccess: CompanionAssistantAccess | null = null
@@ -908,6 +933,85 @@ export class CompanionBridge {
     this.calendarManager = calendarManager
   }
 
+  /**
+   * Advances the mail/folder sync metadata revision (globally, or for one account) so subsequent
+   * `/sync` polls recompute mail tokens instead of serving stale cached metadata.
+   */
+  bumpMailRevision(accountId?: string): void {
+    const rev = ++this.syncRevisionSeq
+    const id = typeof accountId === 'string' ? accountId.trim() : ''
+    if (id) {
+      this.mailRevisionByAccount.set(id, rev)
+    } else {
+      this.globalMailRevision = rev
+    }
+  }
+
+  /**
+   * Advances the calendar sync metadata revision so subsequent `/sync` polls with
+   * `includeCalendar: true` recompute the calendar fingerprint.
+   */
+  bumpCalendarRevision(): void {
+    this.calendarRevision = ++this.syncRevisionSeq
+  }
+
+  /** Clears all cached `/sync` metadata and advances both mail and calendar revisions. */
+  invalidateSyncCache(): void {
+    const rev = ++this.syncRevisionSeq
+    this.globalMailRevision = rev
+    this.calendarRevision = rev
+    this.mailRevisionByAccount.clear()
+    this.syncMetadataCache.clear()
+  }
+
+  /**
+   * Invalidates the relevant portion of the `/sync` metadata cache for a `broadcastDataUpdated`
+   * topic list. Idle status-only `'accounts'` heartbeats and unrelated `'habits'`/`'reminders'`
+   * updates leave the cache warm; callers that mutate account config directly call
+   * `invalidateSyncCache()`.
+   */
+  invalidateForTopics(topics?: DataUpdateTopic | readonly DataUpdateTopic[]): void {
+    if (!topics || (Array.isArray(topics) && topics.length === 0)) {
+      this.invalidateSyncCache()
+      return
+    }
+    const list = typeof topics === 'string' ? [topics] : topics
+    let bumpMail = false
+    let bumpCalendar = false
+    for (const topic of list) {
+      if (topic === 'settings') {
+        bumpMail = true
+        bumpCalendar = true
+      } else if (topic === 'threads' || topic === 'counts' || topic === 'folders') {
+        bumpMail = true
+      } else if (topic === 'calendar') {
+        bumpCalendar = true
+      }
+    }
+    if (bumpMail && bumpCalendar) {
+      this.invalidateSyncCache()
+    } else if (bumpMail) {
+      this.bumpMailRevision()
+    } else if (bumpCalendar) {
+      this.bumpCalendarRevision()
+    }
+  }
+
+  private getMailRevision(accountId: string): number {
+    const perAccount = this.mailRevisionByAccount.get(accountId) ?? 0
+    return perAccount > this.globalMailRevision ? perAccount : this.globalMailRevision
+  }
+
+  private storeSyncMetadataCache(key: string, entry: SyncMetadataCacheEntry): void {
+    if (this.syncMetadataCache.has(key)) {
+      this.syncMetadataCache.delete(key)
+    } else if (this.syncMetadataCache.size >= SYNC_METADATA_CACHE_MAX_ENTRIES) {
+      const oldest = this.syncMetadataCache.keys().next().value
+      if (oldest !== undefined) this.syncMetadataCache.delete(oldest)
+    }
+    this.syncMetadataCache.set(key, entry)
+  }
+
   isEnabled(): boolean {
     try {
       const row = this.db.getRawKv?.(COMPANION_ENABLED_KV)
@@ -964,6 +1068,7 @@ export class CompanionBridge {
 
   setEnabled(enabled: boolean): CompanionBridgeStatus {
     this.db.setRawKv?.(COMPANION_ENABLED_KV, enabled ? '1' : '0')
+    this.invalidateSyncCache()
     if (enabled) {
       this.start()
     } else {
@@ -1482,6 +1587,12 @@ export class CompanionBridge {
     }))
     this.saveMutationOutbox([...this.loadMutationOutbox(), ...entries])
     for (const entry of entries) this.inFlightMutationIds.add(entry.id)
+    const affectedAccounts = new Set(snapshots.map((s) => s.accountId).filter(Boolean))
+    if (affectedAccounts.size > 0) {
+      for (const accountId of affectedAccounts) this.bumpMailRevision(accountId)
+    } else {
+      this.bumpMailRevision()
+    }
     this.broadcastDataUpdated()
     void Promise.resolve()
       .then(() =>
@@ -1524,6 +1635,7 @@ export class CompanionBridge {
           })
         )
         .then((result) => {
+          this.bumpMailRevision()
           this.broadcastDataUpdated()
           const forget = setTimeout(() => this.crossAccountMoves.delete(key), CROSS_ACCOUNT_MOVE_REMEMBER_MS)
           forget.unref?.()
@@ -1751,106 +1863,224 @@ export class CompanionBridge {
         return { status: 400, body: { ok: false, error: 'Unknown account' } }
       }
 
-      const hidden = this.hiddenFolderKeys([accountId])
-      const inboxAll = this.db.listThreads({
-        accountIds: [accountId],
-        mailbox: 'inbox',
-        limit: SYNC_INBOX_ID_LIMIT
-      })
-      const inboxThreadIds = inboxAll.map((t) => t.id)
-      const inboxTruncated = inboxThreadIds.length >= SYNC_INBOX_ID_LIMIT
+      const now = Date.now()
+      const calendarDayBucket = utcDayBucket(now)
+      const mailRevision = this.getMailRevision(accountId)
+      const calendarRevision = this.calendarRevision
+      const cacheKey = `${accountId}|${includeFolders ? 1 : 0}|${limit}`
+      const cached = this.syncMetadataCache.get(cacheKey)
 
-      const inboxThreads = inboxAll.slice(0, limit)
-      const seenThreadIds = new Set<string>(inboxThreads.map((t) => t.id))
-      const combinedThreads = [...inboxThreads]
-      if (includeFolders) {
-        for (const mailbox of EXTRA_SYNC_FOLDERS) {
-          const folderThreads = this.db.listThreads({
-            accountIds: [accountId],
-            mailbox,
-            limit: SYNC_EXTRA_FOLDER_LIMIT
-          })
-          for (const t of folderThreads) {
-            if (seenThreadIds.has(t.id) || this.isWithheld(t, hidden)) continue
-            seenThreadIds.add(t.id)
-            combinedThreads.push(t)
+      const mailCacheValid = Boolean(
+        cached &&
+          cached.mailRevision === mailRevision &&
+          (cached.nextSnoozeExpiryAt === null || cached.nextSnoozeExpiryAt > now)
+      )
+      const calendarCacheValid = Boolean(
+        cached &&
+          cached.calendarFingerprint !== undefined &&
+          cached.calendarDayBucket === calendarDayBucket &&
+          cached.calendarRevision === calendarRevision
+      )
+      const mailCacheUnchanged = Boolean(
+        mailCacheValid && clientMailSyncToken && clientMailSyncToken === cached!.mailSyncToken
+      )
+      const calendarCacheUnchanged =
+        !includeCalendar ||
+        Boolean(
+          calendarCacheValid &&
+            clientCalendarFingerprint &&
+            clientCalendarFingerprint === cached!.calendarFingerprint
+        )
+
+      if (mailCacheUnchanged && calendarCacheUnchanged) {
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            syncedAt: now,
+            unchanged: true,
+            mailSyncToken: cached!.mailSyncToken,
+            inboxThreadIds: cached!.inboxThreadIds,
+            inboxTruncated: cached!.inboxTruncated,
+            threads: [],
+            calendarEvents: [],
+            ...(includeCalendar && cached!.calendarFingerprint
+              ? { calendarFingerprint: cached!.calendarFingerprint }
+              : {}),
+            calendarSynced: false
           }
         }
       }
 
-      const now = Date.now()
-      // The account's folder list rides along with changed mail, so the phone's folder pane and
-      // Move-to-Folder picker follow folders made, renamed or removed on the desktop.
-      const folderList = this.listSharedFolders(accountId)
-      const mailSyncToken = createHash('sha256')
-        .update(
-          [
-            includeFolders ? 'folders:1' : 'folders:0',
-            `inbox:${inboxThreadIds.join(',')}`,
-            ...folderList.map((f) => `folder:${f.id}|${f.name}|${f.role}|${f.parentPath ?? ''}|${f.sortOrder}`),
-            ...combinedThreads.map(
-              (t) =>
-                `${t.id}|${t.folderRole}|${t.folderName || ''}|${t.category}|${t.isRead ? 1 : 0}|${t.isStarred ? 1 : 0}|${t.messageCount}|${t.lastMessageAt}`
-            )
-          ].join('\n')
-        )
-        .digest('hex')
-        .slice(0, 24)
+      let inboxThreadIds: string[]
+      let inboxTruncated: boolean
+      let combinedThreads: ThreadSummary[] = []
+      let folderList: Array<ReturnType<typeof folderPayload>>
+      let mailSyncToken: string
+      let nextSnoozeExpiryAt: number | null
+      let mailUnchanged: boolean
 
-      const mailUnchanged = Boolean(clientMailSyncToken && clientMailSyncToken === mailSyncToken)
+      if (mailCacheUnchanged) {
+        inboxThreadIds = cached!.inboxThreadIds
+        inboxTruncated = cached!.inboxTruncated
+        folderList = cached!.folderList
+        mailSyncToken = cached!.mailSyncToken
+        nextSnoozeExpiryAt = cached!.nextSnoozeExpiryAt
+        mailUnchanged = true
+      } else {
+        const hidden = this.hiddenFolderKeys([accountId])
+        const inboxAll = this.db.listThreads({
+          accountIds: [accountId],
+          mailbox: 'inbox',
+          limit: SYNC_INBOX_ID_LIMIT
+        })
+        inboxThreadIds = inboxAll.map((t) => t.id)
+        inboxTruncated = inboxThreadIds.length >= SYNC_INBOX_ID_LIMIT
+
+        const inboxThreads = inboxAll.slice(0, limit)
+        const seenThreadIds = new Set<string>(inboxThreads.map((t) => t.id))
+        combinedThreads = [...inboxThreads]
+        if (includeFolders) {
+          for (const mailbox of EXTRA_SYNC_FOLDERS) {
+            const folderThreads = this.db.listThreads({
+              accountIds: [accountId],
+              mailbox,
+              limit: SYNC_EXTRA_FOLDER_LIMIT
+            })
+            for (const t of folderThreads) {
+              if (seenThreadIds.has(t.id) || this.isWithheld(t, hidden)) continue
+              seenThreadIds.add(t.id)
+              combinedThreads.push(t)
+            }
+          }
+        }
+
+        // The account's folder list rides along with changed mail, so the phone's folder pane and
+        // Move-to-Folder picker follow folders made, renamed or removed on the desktop.
+        folderList = this.listSharedFolders(accountId)
+        mailSyncToken = createHash('sha256')
+          .update(
+            [
+              includeFolders ? 'folders:1' : 'folders:0',
+              `inbox:${inboxThreadIds.join(',')}`,
+              ...folderList.map((f) => `folder:${f.id}|${f.name}|${f.role}|${f.parentPath ?? ''}|${f.sortOrder}`),
+              ...combinedThreads.map(
+                (t) =>
+                  `${t.id}|${t.folderRole}|${t.folderName || ''}|${t.category}|${t.isRead ? 1 : 0}|${t.isStarred ? 1 : 0}|${t.messageCount}|${t.lastMessageAt}`
+              )
+            ].join('\n')
+          )
+          .digest('hex')
+          .slice(0, 24)
+        nextSnoozeExpiryAt =
+          typeof this.db.getNextInboxSnoozeExpiry === 'function'
+            ? this.db.getNextInboxSnoozeExpiry(accountId, now)
+            : null
+        mailUnchanged = Boolean(clientMailSyncToken && clientMailSyncToken === mailSyncToken)
+      }
 
       let calendarRoom = REPLY_CALENDAR_MAX
       let calendarCut = false
-      const events = includeCalendar
-        ? this.db
-            .listCalendarEvents(now - 7 * 86_400_000, now + 35 * 86_400_000, [accountId])
-            .map((ev) => ({
-              id: ev.id,
-              calendarId: ev.calendarId,
-              calendarName: ev.calendarName,
-              remoteId: ev.remoteId,
-              title: ev.title,
-              description: ev.description || '',
-              location: ev.location || '',
-              startAt: ev.startAt,
-              endAt: ev.endAt,
-              allDay: ev.allDay,
-              meetingUrl: ev.meetingUrl,
-              attendees: ev.attendees || [],
-              readOnly: Boolean(ev.readOnly)
-            }))
-            .flatMap((ev) => {
-              let size = wireSize(JSON.stringify(ev))
-              // The phone removes what a reply leaves out, so an event is made short before it is left out
-              if (size > calendarRoom) {
-                ev = { ...ev, description: ev.description && EVENT_CUT_NOTICE, attendees: ev.attendees.slice(0, 10) }
-                size = wireSize(JSON.stringify(ev))
-              }
-              calendarRoom -= size
-              if (calendarRoom > -REPLY_CALENDAR_MAX) return [ev]
-              calendarCut = true
-              return []
-            })
-        : []
+      let events: Array<{
+        id: string
+        calendarId: string
+        calendarName: string
+        remoteId: string
+        title: string
+        description: string
+        location: string
+        startAt: number
+        endAt: number
+        allDay: boolean
+        meetingUrl: string | undefined
+        attendees: NonNullable<ReturnType<GlassmailDB['listCalendarEvents']>[number]['attendees']>
+        readOnly: boolean
+      }> = []
+      let calendarFingerprint: string | undefined
+      let calendarUnchanged: boolean
 
-      const calendarFingerprint = includeCalendar
-        ? createHash('sha256')
-            .update(
-              [...events]
-                .sort((a, b) => a.id.localeCompare(b.id))
-                .map(
-                  (ev) =>
-                    `${ev.id}|${ev.calendarId}|${ev.title}|${ev.location}|${ev.description}|${ev.startAt}|${ev.endAt}|${ev.allDay ? 1 : 0}|${ev.meetingUrl || ''}|${ev.attendees.length}`
-                )
-                .join('\n')
-            )
-            .digest('hex')
-            .slice(0, 24)
-        : undefined
+      if (mailUnchanged && calendarCacheUnchanged) {
+        calendarFingerprint = includeCalendar ? cached!.calendarFingerprint : undefined
+        calendarUnchanged = true
+      } else {
+        events = includeCalendar
+          ? this.db
+              .listCalendarEvents(now - 7 * UTC_DAY_MS, now + 35 * UTC_DAY_MS, [accountId])
+              .map((ev) => ({
+                id: ev.id,
+                calendarId: ev.calendarId,
+                calendarName: ev.calendarName,
+                remoteId: ev.remoteId,
+                title: ev.title,
+                description: ev.description || '',
+                location: ev.location || '',
+                startAt: ev.startAt,
+                endAt: ev.endAt,
+                allDay: ev.allDay,
+                meetingUrl: ev.meetingUrl,
+                attendees: ev.attendees || [],
+                readOnly: Boolean(ev.readOnly)
+              }))
+              .flatMap((ev) => {
+                let size = wireSize(JSON.stringify(ev))
+                // The phone removes what a reply leaves out, so an event is made short before it is left out
+                if (size > calendarRoom) {
+                  ev = { ...ev, description: ev.description && EVENT_CUT_NOTICE, attendees: ev.attendees.slice(0, 10) }
+                  size = wireSize(JSON.stringify(ev))
+                }
+                calendarRoom -= size
+                if (calendarRoom > -REPLY_CALENDAR_MAX) return [ev]
+                calendarCut = true
+                return []
+              })
+          : []
 
-      const calendarUnchanged =
-        !includeCalendar ||
-        Boolean(clientCalendarFingerprint && calendarFingerprint && clientCalendarFingerprint === calendarFingerprint)
+        calendarFingerprint = includeCalendar
+          ? createHash('sha256')
+              .update(
+                [...events]
+                  .sort((a, b) => a.id.localeCompare(b.id))
+                  .map(
+                    (ev) =>
+                      `${ev.id}|${ev.calendarId}|${ev.title}|${ev.location}|${ev.description}|${ev.startAt}|${ev.endAt}|${ev.allDay ? 1 : 0}|${ev.meetingUrl || ''}|${ev.attendees.length}`
+                  )
+                  .join('\n')
+              )
+              .digest('hex')
+              .slice(0, 24)
+          : undefined
+
+        calendarUnchanged =
+          !includeCalendar ||
+          Boolean(clientCalendarFingerprint && calendarFingerprint && clientCalendarFingerprint === calendarFingerprint)
+      }
+
+      this.storeSyncMetadataCache(cacheKey, {
+        accountId,
+        includeFolders,
+        limit,
+        mailRevision,
+        mailSyncToken,
+        inboxThreadIds,
+        inboxTruncated,
+        folderList,
+        nextSnoozeExpiryAt,
+        calendarDayBucket: includeCalendar
+          ? calendarDayBucket
+          : calendarCacheValid
+            ? cached!.calendarDayBucket
+            : null,
+        calendarRevision: includeCalendar
+          ? calendarRevision
+          : calendarCacheValid
+            ? cached!.calendarRevision
+            : null,
+        calendarFingerprint: includeCalendar
+          ? calendarFingerprint
+          : calendarCacheValid
+            ? cached!.calendarFingerprint
+            : undefined
+      })
 
       const unchanged = mailUnchanged && calendarUnchanged
 
@@ -1961,6 +2191,7 @@ export class CompanionBridge {
       if (!result.ok) {
         return { status: 400, body: { ok: false, error: result.error || 'The folder could not be created.' } }
       }
+      this.bumpMailRevision(accountId)
       this.broadcastDataUpdated()
       return {
         status: 200,
@@ -1981,6 +2212,7 @@ export class CompanionBridge {
       if (!result.ok) {
         return { status: 400, body: { ok: false, error: result.error || 'The folder could not be renamed.' } }
       }
+      this.bumpMailRevision(folder.accountId)
       this.broadcastDataUpdated()
       return {
         status: 200,
@@ -2017,6 +2249,7 @@ export class CompanionBridge {
       if (!result.ok) {
         return { status: 400, body: { ok: false, error: result.error || 'The folder could not be deleted.' } }
       }
+      this.bumpMailRevision(folder.accountId)
       this.broadcastDataUpdated()
       return {
         status: 200,
@@ -2226,6 +2459,7 @@ export class CompanionBridge {
       }
 
       if (result.ok) {
+        this.bumpCalendarRevision()
         this.broadcastDataUpdated()
       }
       return { status: result.ok ? 200 : 500, body: { ...result } }
@@ -2263,6 +2497,7 @@ export class CompanionBridge {
       }
 
       if (result.ok) {
+        this.bumpCalendarRevision()
         this.broadcastDataUpdated()
       }
       return { status: result.ok ? 200 : 500, body: { ...result } }
@@ -2286,7 +2521,11 @@ export class CompanionBridge {
         target.messageId,
         response as CalendarRsvpStatus
       )
-      if (result.ok) this.broadcastDataUpdated()
+      if (result.ok) {
+        this.bumpCalendarRevision()
+        this.bumpMailRevision(target.accountId)
+        this.broadcastDataUpdated()
+      }
       return { status: result.ok ? 200 : 400, body: { ...result } }
     }
 
@@ -2320,7 +2559,11 @@ export class CompanionBridge {
       if (!target) return { status: 404, body: { ok: false, error: 'Invite not found' } }
       // The manager refuses anything that is not a verified cancellation from the event's organizer
       const result = await this.calendarManager!.removeCancelledInvite(target.threadId, target.messageId)
-      if (result.ok) this.broadcastDataUpdated()
+      if (result.ok) {
+        this.bumpCalendarRevision()
+        this.bumpMailRevision(target.accountId)
+        this.broadcastDataUpdated()
+      }
       return { status: result.ok ? 200 : 400, body: { ...result } }
     }
 
@@ -2338,7 +2581,10 @@ export class CompanionBridge {
         endAt: body.endAt,
         comment: typeof body.comment === 'string' ? body.comment : undefined
       })
-      if (result.ok) this.broadcastDataUpdated()
+      if (result.ok) {
+        this.bumpMailRevision(target.accountId)
+        this.broadcastDataUpdated()
+      }
       return { status: result.ok ? 200 : 400, body: { ...result } }
     }
 
@@ -2355,7 +2601,10 @@ export class CompanionBridge {
         to: body.to as string[],
         note: typeof body.note === 'string' ? body.note : undefined
       })
-      if (result.ok) this.broadcastDataUpdated()
+      if (result.ok) {
+        this.bumpMailRevision(target.accountId)
+        this.broadcastDataUpdated()
+      }
       return { status: result.ok ? 200 : 400, body: { ...result } }
     }
 
@@ -2399,7 +2648,10 @@ export class CompanionBridge {
         endAt,
         allDay: Boolean(body.allDay)
       })
-      if (result.ok) this.broadcastDataUpdated()
+      if (result.ok) {
+        this.bumpCalendarRevision()
+        this.broadcastDataUpdated()
+      }
       return { status: result.ok ? 200 : 400, body: { ...result } }
     }
 
@@ -2421,7 +2673,11 @@ export class CompanionBridge {
         threadId: thread.id,
         event: implicit
       })
-      if (result.ok) this.broadcastDataUpdated()
+      if (result.ok) {
+        this.bumpCalendarRevision()
+        this.bumpMailRevision(thread.accountId)
+        this.broadcastDataUpdated()
+      }
       return { status: result.ok ? 200 : 400, body: { ...result } }
     }
 
@@ -2503,6 +2759,7 @@ export class CompanionBridge {
       }
       this.enqueueMutationOutbox(outboxEntry)
       this.inFlightMutationIds.add(outboxEntry.id)
+      this.bumpMailRevision(thread.accountId)
       this.broadcastDataUpdated()
       void Promise.resolve()
         .then(() =>
@@ -2657,6 +2914,7 @@ export class CompanionBridge {
           await rm(att.localPath, { force: true }).catch(() => {})
         }
       }
+      this.bumpMailRevision(item.accountId)
       this.broadcastDataUpdated()
       return { status: 200, body: { ok: true } }
     }
@@ -2756,6 +3014,7 @@ export class CompanionBridge {
             ...settings,
             privacy: { ...settings.privacy, blockRemoteImages: body.blockRemoteImages }
           })
+          this.invalidateSyncCache()
           this.broadcastDataUpdated()
         }
         return {
@@ -2778,6 +3037,7 @@ export class CompanionBridge {
       }
       if (next !== current) {
         this.db.saveSettings({ ...settings, privacy: { ...settings.privacy, trustedImageSenders: next } })
+        this.invalidateSyncCache()
         this.broadcastDataUpdated()
       }
       return { status: 200, body: { ok: true, senders: next, blockRemoteImages } }
@@ -2826,6 +3086,7 @@ export class CompanionBridge {
         .filter((id) => this.isSharedThread(this.db.getThreadMetadata(id)))
       if (threadIds.length === 0) return { status: 404, body: { ok: false, error: 'Unknown conversation' } }
       this.db.snoozeThreads(threadIds, until)
+      this.bumpMailRevision()
       this.broadcastDataUpdated()
       return { status: 200, body: { ok: true, threadIds, until } }
     }
@@ -3195,6 +3456,7 @@ export class CompanionBridge {
         if (att.localPath) await rm(att.localPath, { force: true }).catch(() => {})
       }
     }
+    this.bumpMailRevision(sent.accountId)
     this.broadcastDataUpdated()
     return { status: result.ok ? 200 : 500, body: { ...result } }
   }
