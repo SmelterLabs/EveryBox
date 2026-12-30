@@ -16,7 +16,7 @@ import { AccountBadge } from './AccountIcon'
 import { CloudFailoverBadge } from './AISetupCard'
 import {
   buildReplyComposerState,
-  formatQuotedReplyHtml,
+  formatQuotedReplyForCompose,
   formatQuotedReplyText,
   replyRecipients,
   replySubject
@@ -99,7 +99,7 @@ export function buildAIDraftSendPayload(params: {
 
   const richBodyHtml = plainTextToRichHtml(bodyText, { webImages: false })
   const quotedHtml = baseState.quotedMessage
-    ? formatQuotedReplyHtml(baseState.quotedMessage)
+    ? formatQuotedReplyForCompose(baseState.quotedMessage)
     : ''
   const quotedText = baseState.quotedMessage ? formatQuotedReplyText(baseState.quotedMessage) : ''
 
