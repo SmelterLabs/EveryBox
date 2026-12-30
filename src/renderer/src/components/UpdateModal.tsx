@@ -55,7 +55,7 @@ export const UpdateModal: React.FC = () => {
 
   // 2. What happens next
   let nextStepsText: string
-  if (updateStatus.applyMode === 'installer' && isLinux) {
+  if (updateStatus.applyMode === 'installer' && updateStatus.installerAssetName?.endsWith('.deb')) {
     nextStepsText =
       'EveryBox will download the update and check it. Linux then asks for your password to install it, and EveryBox restarts on the new version.'
   } else if (updateStatus.applyMode === 'installer') {
