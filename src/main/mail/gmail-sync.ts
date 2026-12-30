@@ -1065,6 +1065,29 @@ function parseHeaderLines(rawHeaders: string): Record<string, string> {
   return out
 }
 
+class GmailBatchHttpError extends Error {
+  readonly status: number
+  readonly code: number
+  readonly response: {
+    status: number
+    headers: Record<string, string> | Headers
+    data: unknown
+  }
+
+  constructor(
+    message: string,
+    status: number,
+    headers: Record<string, string> | Headers,
+    data: unknown
+  ) {
+    super(message)
+    this.name = 'GmailBatchHttpError'
+    this.status = status
+    this.code = status
+    this.response = { status, headers, data }
+  }
+}
+
 export function parseGmailBatchResponse(
   contentType: string,
   responseText: string
@@ -1111,15 +1134,7 @@ export function parseGmailBatchResponse(
       (parsedData as { error?: { message?: string } } | undefined)?.error?.message ||
       innerBody.trim() ||
       `Gmail batch sub-request failed with HTTP ${status}`
-    const err = Object.assign(new Error(apiMsg), {
-      status,
-      code: status,
-      response: {
-        status,
-        headers: innerHeaders,
-        data: parsedData
-      }
-    })
+    const err = new GmailBatchHttpError(apiMsg, status, innerHeaders, parsedData)
     outcomes.set(reqId, { ok: false, status, error: err })
   }
 
@@ -1179,15 +1194,7 @@ export async function executeGmailThreadBatch(
             (parsedData as { error?: { message?: string } } | undefined)?.error?.message ||
             text.trim() ||
             `Gmail batch HTTP ${res.status}`
-          throw Object.assign(new Error(msg), {
-            status: res.status,
-            code: res.status,
-            response: {
-              status: res.status,
-              headers: res.headers,
-              data: parsedData
-            }
-          })
+          throw new GmailBatchHttpError(msg, res.status, res.headers, parsedData)
         }
         return {
           contentType: res.headers.get('content-type') || '',
