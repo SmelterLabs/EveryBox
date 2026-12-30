@@ -1294,10 +1294,7 @@ function shouldAutoSelectTopThread(
     }
   }
   if (uiTheme === 'everybox' && typeof window !== 'undefined') {
-    const width = Math.min(
-      window.innerWidth || 0,
-      document.documentElement?.clientWidth || window.innerWidth || 0
-    )
+    const width = window.innerWidth || 0
     if (width > 0 && width < 720) return false
   }
   return true

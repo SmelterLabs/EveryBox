@@ -665,6 +665,7 @@ describe('Wave 2 integration: topic alignment, virtualized ThreadList interactio
       await act(async () => {
         scroller!.scrollTop = 100
         scroller!.dispatchEvent(new Event('scroll'))
+        await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()))
       })
       // Hover actions container on row2 becomes visible (`flex` instead of `hidden`) with bulk target count
       const hoverBar = row2!.querySelector('.shadow-lg')

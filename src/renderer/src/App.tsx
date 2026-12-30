@@ -519,7 +519,7 @@ export const App: React.FC = () => {
   const [newWorkspaceName, setNewWorkspaceName] = useState('')
   const [addingWorkspace, setAddingWorkspace] = useState(false)
   const getEffectiveViewportWidth = () =>
-    Math.min(window.innerWidth, document.documentElement.clientWidth || window.innerWidth)
+    typeof window !== 'undefined' && window.innerWidth > 0 ? window.innerWidth : 1280
 
   const [viewportWidth, setViewportWidth] = useState<number>(getEffectiveViewportWidth)
   const wasCompactRef = useRef<boolean>(getEffectiveViewportWidth() < 900)

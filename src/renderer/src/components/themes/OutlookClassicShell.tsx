@@ -1,4 +1,4 @@
-import { regionLocale } from '../../../../shared/region'
+import { formatOutlookRowDate, regionLocale } from '../../../../shared/region'
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { useShallow } from 'zustand/react/shallow'
 import {
@@ -54,7 +54,7 @@ import { AIDraftCard, buildAIDraftSendPayload, draftedFor } from '../AIDraftCard
 import { AccountBadge } from '../AccountIcon'
 import { buildReplyComposerState } from '../../utils/replyHelper'
 import { buildFolderTree, renderFolderIcon, type FolderTreeNode } from '../../utils/folderTree'
-import { useInstantRowHover } from '../../hooks/useInstantRowHover'
+import { useInstantRowHoverDom } from '../../hooks/useInstantRowHover'
 import { usePaneZoom } from '../../hooks/usePaneZoom'
 import { resolveRowActionTargets } from '../../utils/threadSelection'
 import appIcon from '../../assets/icon.png'
@@ -78,18 +78,245 @@ type RibbonTab = 'home' | 'send-receive' | 'view'
 type ListFilter = 'all' | 'unread' | 'people' | 'updates'
 type SortField = 'date' | 'sender' | 'subject' | 'unread'
 
-function formatOutlookTime(ms: number): string {
-  const d = new Date(ms)
-  const now = new Date()
-  if (d.toDateString() === now.toDateString()) {
-    return d.toLocaleTimeString(regionLocale(), { hour: 'numeric', minute: '2-digit' })
-  }
-  const diffDays = Math.floor((now.getTime() - d.getTime()) / 86400_000)
-  if (diffDays < 7) {
-    return d.toLocaleDateString(regionLocale(), { weekday: 'short', month: 'numeric', day: 'numeric' })
-  }
-  return d.toLocaleDateString(regionLocale(), { month: 'numeric', day: 'numeric', year: '2-digit' })
+const OUTLOOK_PALETTE_DARK = {
+  titleBg: '#1F1F1F',
+  titleText: '#FFFFFF',
+  ribbonTabBg: '#252423',
+  ribbonBg: '#292827',
+  railBg: '#1B1A19',
+  folderBg: '#201F1E',
+  listBg: '#1F1F1F',
+  readerBg: '#1F1F1F',
+  readerHeaderBg: '#252423',
+  statusBg: '#1B1A19',
+  border: '#3B3A39',
+  borderSubtle: '#2D2C2B',
+  hover: '#323130',
+  selected: '#1D354D',
+  selectedBorder: '#4BA0E8',
+  blue: '#4BA0E8',
+  bluePrimary: '#0F6CBD',
+  text: '#F3F2F1',
+  textSec: '#C8C6C4',
+  textMuted: '#8A8886'
+} as const
+
+const OUTLOOK_PALETTE_LIGHT = {
+  titleBg: '#0F6CBD',
+  titleText: '#FFFFFF',
+  ribbonTabBg: '#F3F2F1',
+  ribbonBg: '#FFFFFF',
+  railBg: '#EDEBE9',
+  folderBg: '#F3F2F1',
+  listBg: '#FFFFFF',
+  readerBg: '#FFFFFF',
+  readerHeaderBg: '#FAF9F8',
+  statusBg: '#F3F2F1',
+  border: '#E1DFDD',
+  borderSubtle: '#EDEBE9',
+  hover: '#EFF6FC',
+  selected: '#CFE4FA',
+  selectedBorder: '#0F6CBD',
+  blue: '#0F6CBD',
+  bluePrimary: '#0F6CBD',
+  text: '#242424',
+  textSec: '#484644',
+  textMuted: '#605E5C'
+} as const
+
+type OutlookPalette = typeof OUTLOOK_PALETTE_DARK | typeof OUTLOOK_PALETTE_LIGHT
+
+interface OutlookRowActions {
+  onDragStart: (e: React.DragEvent, t: ThreadSummary) => void
+  onClick: (e: React.MouseEvent, t: ThreadSummary) => void
+  onToggleRead: (t: ThreadSummary) => void
+  onToggleFlag: (t: ThreadSummary) => void
+  onTrash: (t: ThreadSummary) => void
 }
+
+interface OutlookThreadRowProps {
+  thread: ThreadSummary
+  isSelected: boolean
+  isChecked: boolean
+  showAccountBadge: boolean
+  isBulkHover: boolean
+  hoverCount: number
+  hoverDelete: 'trash' | 'delete' | 'none'
+  anyBulkUnread: boolean
+  anyBulkUnstarred: boolean
+  palette: OutlookPalette
+  regionKey: string
+  onMouseEnter: (e: React.MouseEvent<HTMLElement>) => void
+  onMouseLeave: (e: React.MouseEvent<HTMLElement>) => void
+  actionsRef: React.RefObject<OutlookRowActions>
+}
+
+const OutlookThreadRow = React.memo(function OutlookThreadRow({
+  thread: t,
+  isSelected,
+  isChecked,
+  showAccountBadge,
+  isBulkHover,
+  hoverCount,
+  hoverDelete,
+  anyBulkUnread,
+  anyBulkUnstarred,
+  palette: c,
+  onMouseEnter,
+  onMouseLeave,
+  actionsRef
+}: OutlookThreadRowProps) {
+  const unread = !t.isRead
+  const hoverDeleteLabel = hoverDelete === 'trash' ? 'Move to Trash' : 'Delete'
+
+  return (
+    <div
+      data-thread-id={t.id}
+      draggable
+      onDragStart={(e) => actionsRef.current.onDragStart(e, t)}
+      onMouseEnter={onMouseEnter}
+      onMouseLeave={onMouseLeave}
+      onMouseDown={(e) => {
+        if (e.shiftKey || e.ctrlKey || e.metaKey) e.preventDefault()
+      }}
+      onClick={(e) => actionsRef.current.onClick(e, t)}
+      onDoubleClick={(e) => {
+        e.stopPropagation()
+        void window.glassmail.openThreadWindow(t.id)
+      }}
+      className="group relative cursor-pointer border-b py-2 pl-3 pr-2.5"
+      style={{
+        background: isSelected || isChecked ? c.selected : c.listBg,
+        borderColor: c.borderSubtle,
+        borderLeft: unread
+          ? `3px solid ${c.blue}`
+          : isSelected || isChecked
+            ? `3px solid ${c.selectedBorder}`
+            : '3px solid transparent'
+      }}
+    >
+      {/* Top line: Sender + Time / Hover Quick Actions */}
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex min-w-0 items-center gap-1.5">
+          {showAccountBadge && (
+            <AccountBadge
+              icon={t.accountIcon}
+              color={t.accountColor}
+              size="xs"
+              title={t.accountEmail}
+            />
+          )}
+          <span
+            className="truncate text-[13px]"
+            style={{
+              fontWeight: unread ? 600 : 400,
+              color: c.text
+            }}
+          >
+            {t.latestFrom.name || t.latestFrom.email}
+          </span>
+          {t.messageCount > 1 && (
+            <span className="text-[11px]" style={{ color: c.textMuted }}>
+              ({t.messageCount})
+            </span>
+          )}
+        </div>
+
+        <div className="flex shrink-0 items-center gap-1">
+          <div
+            onClick={(e) => e.stopPropagation()}
+            onDoubleClick={(e) => e.stopPropagation()}
+            className="hidden items-center gap-0.5 group-hover:flex group-data-[instant-hover=true]:flex"
+          >
+            <button
+              onClick={(e) => {
+                e.stopPropagation()
+                actionsRef.current.onToggleRead(t)
+              }}
+              className="rounded p-0.5 hover:bg-[var(--bg-hover)]"
+              title={
+                isBulkHover
+                  ? anyBulkUnread
+                    ? `Mark ${hoverCount} selected as read`
+                    : `Mark ${hoverCount} selected as unread`
+                  : t.isRead
+                    ? 'Mark as unread'
+                    : 'Mark as read'
+              }
+            >
+              <MailOpen size={12} style={{ color: c.textSec }} />
+            </button>
+            <button
+              onClick={(e) => {
+                e.stopPropagation()
+                actionsRef.current.onToggleFlag(t)
+              }}
+              className="rounded p-0.5 hover:bg-[var(--bg-hover)]"
+              title={
+                isBulkHover
+                  ? anyBulkUnstarred
+                    ? `Flag ${hoverCount} selected`
+                    : `Clear flag on ${hoverCount} selected`
+                  : 'Flag'
+              }
+            >
+              <Flag
+                size={12}
+                fill={(isBulkHover ? !anyBulkUnstarred : t.isStarred) ? '#d13438' : 'none'}
+                style={{
+                  color: (isBulkHover ? !anyBulkUnstarred : t.isStarred) ? '#d13438' : c.textSec
+                }}
+              />
+            </button>
+            {hoverDelete !== 'none' && (
+              <button
+                onClick={(e) => {
+                  e.stopPropagation()
+                  actionsRef.current.onTrash(t)
+                }}
+                className="rounded p-0.5 hover:bg-[var(--bg-hover)]"
+                title={isBulkHover ? `${hoverDeleteLabel}: ${hoverCount} selected` : hoverDeleteLabel}
+              >
+                <Trash2 size={12} style={{ color: '#d13438' }} />
+              </button>
+            )}
+          </div>
+          <span
+            className="text-[11px] group-hover:hidden group-data-[instant-hover=true]:hidden"
+            style={{
+              color: unread ? c.blue : c.textMuted,
+              fontWeight: unread ? 600 : 400
+            }}
+          >
+            {formatOutlookRowDate(t.lastMessageAt)}
+          </span>
+        </div>
+      </div>
+
+      {/* Line 2: Subject + Attachment / Flag */}
+      <div className="mt-0.5 flex items-center justify-between gap-2">
+        <span
+          className="truncate text-[12px]"
+          style={{
+            fontWeight: unread ? 600 : 400,
+            color: unread ? c.blue : c.textSec
+          }}
+        >
+          {t.subject || '(No subject)'}
+        </span>
+        <div className="flex shrink-0 items-center gap-1">
+          {t.hasAttachments && <Paperclip size={11} style={{ color: c.textMuted }} />}
+          {t.isStarred && <Flag size={11} fill="#d13438" style={{ color: '#d13438' }} />}
+        </div>
+      </div>
+
+      {/* Line 3: Preview Snippet */}
+      <div className="mt-0.5 truncate text-[11.5px]" style={{ color: c.textMuted }}>
+        {t.snippet}
+      </div>
+    </div>
+  )
+})
 
 export const OutlookClassicShell: React.FC<{
   searchInputRef: React.RefObject<HTMLInputElement | null>
@@ -501,51 +728,7 @@ export const OutlookClassicShell: React.FC<{
   }
 
   // Outlook Classic color palette (Light = Office Colorful, Dark = Office Dark Gray)
-  const c = isDark
-    ? {
-        titleBg: '#1F1F1F',
-        titleText: '#FFFFFF',
-        ribbonTabBg: '#252423',
-        ribbonBg: '#292827',
-        railBg: '#1B1A19',
-        folderBg: '#201F1E',
-        listBg: '#1F1F1F',
-        readerBg: '#1F1F1F',
-        readerHeaderBg: '#252423',
-        statusBg: '#1B1A19',
-        border: '#3B3A39',
-        borderSubtle: '#2D2C2B',
-        hover: '#323130',
-        selected: '#1D354D',
-        selectedBorder: '#4BA0E8',
-        blue: '#4BA0E8',
-        bluePrimary: '#0F6CBD',
-        text: '#F3F2F1',
-        textSec: '#C8C6C4',
-        textMuted: '#8A8886'
-      }
-    : {
-        titleBg: '#0F6CBD',
-        titleText: '#FFFFFF',
-        ribbonTabBg: '#F3F2F1',
-        ribbonBg: '#FFFFFF',
-        railBg: '#EDEBE9',
-        folderBg: '#F3F2F1',
-        listBg: '#FFFFFF',
-        readerBg: '#FFFFFF',
-        readerHeaderBg: '#FAF9F8',
-        statusBg: '#F3F2F1',
-        border: '#E1DFDD',
-        borderSubtle: '#EDEBE9',
-        hover: '#EFF6FC',
-        selected: '#CFE4FA',
-        selectedBorder: '#0F6CBD',
-        blue: '#0F6CBD',
-        bluePrimary: '#0F6CBD',
-        text: '#242424',
-        textSec: '#484644',
-        textMuted: '#605E5C'
-      }
+  const c = isDark ? OUTLOOK_PALETTE_DARK : OUTLOOK_PALETTE_LIGHT
 
   const actionTargets = checkedThreadIds.length > 0 ? checkedThreadIds : selectedThreadId ? [selectedThreadId] : []
   const deleteActionOf = (ids: string[], row?: ThreadSummary) =>
@@ -624,10 +807,85 @@ export const OutlookClassicShell: React.FC<{
 
   const hoverLayoutKey = useMemo(() => visibleThreadIds.join(','), [visibleThreadIds])
   const {
-    hoveredThreadId,
     containerProps: listHoverContainerProps,
-    getRowHoverProps
-  } = useInstantRowHover(hoverLayoutKey)
+    onRowMouseEnter,
+    onRowMouseLeave
+  } = useInstantRowHoverDom(hoverLayoutKey)
+
+  const checkedSet = useMemo(() => new Set(checkedThreadIds), [checkedThreadIds])
+  const anyBulkUnread = useMemo(
+    () =>
+      checkedThreadIds.length > 0 && threads.some((x) => checkedSet.has(x.id) && !x.isRead),
+    [checkedThreadIds.length, threads, checkedSet]
+  )
+  const anyBulkUnstarred = useMemo(
+    () =>
+      checkedThreadIds.length > 0 && threads.some((x) => checkedSet.has(x.id) && !x.isStarred),
+    [checkedThreadIds.length, threads, checkedSet]
+  )
+  const bulkDeleteAction = useMemo(
+    () => (checkedThreadIds.length > 0 ? deleteActionOf(checkedThreadIds) : 'delete'),
+    [checkedThreadIds, threads, accounts, activeMailbox]
+  )
+
+  const rowActionsRef = useRef<OutlookRowActions>(null!)
+  rowActionsRef.current = {
+    onDragStart: (e, t) => {
+      const dragIds = checkedSet.has(t.id) && checkedThreadIds.length > 0 ? checkedThreadIds : [t.id]
+      e.dataTransfer.setData(
+        THREAD_DND_MIME,
+        JSON.stringify({ threadIds: dragIds, accountId: t.accountId })
+      )
+      e.dataTransfer.setData('text/plain', t.subject || 'Conversation')
+      e.dataTransfer.effectAllowed = 'move'
+    },
+    onClick: async (e, t) => {
+      if (e.shiftKey) {
+        e.preventDefault()
+        checkThreadRange(t.id, visibleThreadIds)
+        return
+      }
+      if (e.ctrlKey || e.metaKey) {
+        e.preventDefault()
+        ctrlToggleCheckThread(t.id, visibleThreadIds)
+        return
+      }
+      if (checkedThreadIds.length > 0) {
+        clearCheckedThreads()
+      }
+      if (activeMailbox === 'drafts') {
+        const detail = await window.glassmail.getThread(t.id)
+        const msg =
+          [...(detail?.messages || [])].reverse().find((m) => m.isDraft) ||
+          detail?.messages[detail.messages.length - 1]
+        if (detail && msg) {
+          openDraftInComposer(detail, msg)
+          return
+        }
+      }
+      void selectThread(t.id)
+    },
+    onToggleRead: (t) => {
+      const { targetIds, isBulk } = resolveRowActionTargets(t.id, checkedThreadIds)
+      if (isBulk) {
+        void setReadThreads(targetIds, anyBulkUnread)
+      } else {
+        void toggleReadThread(t.id, t.isRead)
+      }
+    },
+    onToggleFlag: (t) => {
+      const { targetIds, isBulk } = resolveRowActionTargets(t.id, checkedThreadIds)
+      if (isBulk) {
+        void setStarredThreads(targetIds, anyBulkUnstarred)
+      } else {
+        void toggleStarThread(t.id, t.isStarred)
+      }
+    },
+    onTrash: (t) => {
+      const { targetIds } = resolveRowActionTargets(t.id, checkedThreadIds)
+      void trashThreads(targetIds)
+    }
+  }
 
   const handleSummarize = async () => {
     if (!selectedThread) return
@@ -1536,216 +1794,35 @@ export const OutlookClassicShell: React.FC<{
                           )}
                         </button>
                       )}
-                      {!isCollapsed && items.map((t) => {
-                        const isSelected = selectedThreadId === t.id
-                        const isChecked = checkedThreadIds.includes(t.id)
-                        const unread = !t.isRead
-                        const isHovered = hoveredThreadId === t.id
-                        const { targetIds: hoverTargetIds, isBulk: isBulkHover } = resolveRowActionTargets(
-                          t.id,
-                          checkedThreadIds
-                        )
-                        const hoverCount = hoverTargetIds.length
-                        const hoverDelete = isHovered ? deleteActionOf(hoverTargetIds, t) : 'delete'
-                        const hoverDeleteLabel = hoverDelete === 'trash' ? 'Move to Trash' : 'Delete'
-                        const anyBulkUnread = isBulkHover
-                          ? threads.some((x) => checkedThreadIds.includes(x.id) && !x.isRead)
-                          : unread
-                        const anyBulkUnstarred = isBulkHover
-                          ? threads.some((x) => checkedThreadIds.includes(x.id) && !x.isStarred)
-                          : !t.isStarred
-                        return (
-                          <div
-                            key={t.id}
-                            data-thread-id={t.id}
-                            draggable
-                            onDragStart={(e) => {
-                              const dragIds =
-                                checkedThreadIds.includes(t.id) && checkedThreadIds.length > 0
-                                  ? checkedThreadIds
-                                  : [t.id]
-                              e.dataTransfer.setData(
-                                THREAD_DND_MIME,
-                                JSON.stringify({ threadIds: dragIds, accountId: t.accountId })
-                              )
-                              e.dataTransfer.setData('text/plain', t.subject || 'Conversation')
-                              e.dataTransfer.effectAllowed = 'move'
-                            }}
-                            {...getRowHoverProps(t.id)}
-                            onMouseDown={(e) => {
-                              if (e.shiftKey || e.ctrlKey || e.metaKey) e.preventDefault()
-                            }}
-                            onClick={async (e) => {
-                              if (e.shiftKey) {
-                                e.preventDefault()
-                                checkThreadRange(t.id, visibleThreadIds)
-                                return
-                              }
-                              if (e.ctrlKey || e.metaKey) {
-                                e.preventDefault()
-                                ctrlToggleCheckThread(t.id, visibleThreadIds)
-                                return
-                              }
-                              if (checkedThreadIds.length > 0) {
-                                clearCheckedThreads()
-                              }
-                              if (activeMailbox === 'drafts') {
-                                const detail = await window.glassmail.getThread(t.id)
-                                const msg =
-                                  [...(detail?.messages || [])].reverse().find((m) => m.isDraft) ||
-                                  detail?.messages[detail.messages.length - 1]
-                                if (detail && msg) {
-                                  openDraftInComposer(detail, msg)
-                                  return
-                                }
-                              }
-                              void selectThread(t.id)
-                            }}
-                            onDoubleClick={(e) => {
-                              e.stopPropagation()
-                              void window.glassmail.openThreadWindow(t.id)
-                            }}
-                            className="group relative cursor-pointer border-b py-2 pl-3 pr-2.5 transition"
-                            style={{
-                              background: isSelected || isChecked ? c.selected : c.listBg,
-                              borderColor: c.borderSubtle,
-                              borderLeft: unread
-                                ? `3px solid ${c.blue}`
-                                : isSelected || isChecked
-                                  ? `3px solid ${c.selectedBorder}`
-                                  : '3px solid transparent'
-                            }}
-                          >
-                            {/* Top line: Sender + Time / Hover Quick Actions */}
-                            <div className="flex items-center justify-between gap-2">
-                              <div className="flex min-w-0 items-center gap-1.5">
-                                {activeAccountIds.length !== 1 && (
-                                  <AccountBadge
-                                    icon={t.accountIcon}
-                                    color={t.accountColor}
-                                    size="xs"
-                                    title={t.accountEmail}
-                                  />
-                                )}
-                                <span
-                                  className="truncate text-[13px]"
-                                  style={{
-                                    fontWeight: unread ? 600 : 400,
-                                    color: c.text
-                                  }}
-                                >
-                                  {t.latestFrom.name || t.latestFrom.email}
-                                </span>
-                                {t.messageCount > 1 && (
-                                  <span className="text-[11px]" style={{ color: c.textMuted }}>
-                                    ({t.messageCount})
-                                  </span>
-                                )}
-                              </div>
-
-                              <div className="flex shrink-0 items-center gap-1">
-                                <div
-                                  onClick={(e) => e.stopPropagation()}
-                                  onDoubleClick={(e) => e.stopPropagation()}
-                                  className={`items-center gap-0.5 ${isHovered ? 'flex' : 'hidden group-hover:flex'}`}
-                                >
-                                  <button
-                                    onClick={(e) => {
-                                      e.stopPropagation()
-                                      if (isBulkHover) {
-                                        void setReadThreads(hoverTargetIds, anyBulkUnread)
-                                      } else {
-                                        void toggleReadThread(t.id, t.isRead)
-                                      }
-                                    }}
-                                    className="rounded p-0.5 hover:bg-[var(--bg-hover)]"
-                                    title={
-                                      isBulkHover
-                                        ? anyBulkUnread
-                                          ? `Mark ${hoverCount} selected as read`
-                                          : `Mark ${hoverCount} selected as unread`
-                                        : t.isRead
-                                          ? 'Mark as unread'
-                                          : 'Mark as read'
-                                    }
-                                  >
-                                    <MailOpen size={12} style={{ color: c.textSec }} />
-                                  </button>
-                                  <button
-                                    onClick={(e) => {
-                                      e.stopPropagation()
-                                      if (isBulkHover) {
-                                        void setStarredThreads(hoverTargetIds, anyBulkUnstarred)
-                                      } else {
-                                        void toggleStarThread(t.id, t.isStarred)
-                                      }
-                                    }}
-                                    className="rounded p-0.5 hover:bg-[var(--bg-hover)]"
-                                    title={
-                                      isBulkHover
-                                        ? anyBulkUnstarred
-                                          ? `Flag ${hoverCount} selected`
-                                          : `Clear flag on ${hoverCount} selected`
-                                        : 'Flag'
-                                    }
-                                  >
-                                    <Flag
-                                      size={12}
-                                      fill={(isBulkHover ? !anyBulkUnstarred : t.isStarred) ? '#d13438' : 'none'}
-                                      style={{
-                                        color: (isBulkHover ? !anyBulkUnstarred : t.isStarred) ? '#d13438' : c.textSec
-                                      }}
-                                    />
-                                  </button>
-                                  {hoverDelete !== 'none' && (
-                                    <button
-                                      onClick={(e) => {
-                                        e.stopPropagation()
-                                        void trashThreads(hoverTargetIds)
-                                      }}
-                                      className="rounded p-0.5 hover:bg-[var(--bg-hover)]"
-                                      title={isBulkHover ? `${hoverDeleteLabel}: ${hoverCount} selected` : hoverDeleteLabel}
-                                    >
-                                      <Trash2 size={12} style={{ color: '#d13438' }} />
-                                    </button>
-                                  )}
-                                </div>
-                                <span
-                                  className={`text-[11px] ${isHovered ? 'hidden' : 'group-hover:hidden'}`}
-                                  style={{
-                                    color: unread ? c.blue : c.textMuted,
-                                    fontWeight: unread ? 600 : 400
-                                  }}
-                                >
-                                  {formatOutlookTime(t.lastMessageAt)}
-                                </span>
-                              </div>
-                            </div>
-
-                            {/* Line 2: Subject + Attachment / Flag */}
-                            <div className="mt-0.5 flex items-center justify-between gap-2">
-                              <span
-                                className="truncate text-[12px]"
-                                style={{
-                                  fontWeight: unread ? 600 : 400,
-                                  color: unread ? c.blue : c.textSec
-                                }}
-                              >
-                                {t.subject || '(No subject)'}
-                              </span>
-                              <div className="flex shrink-0 items-center gap-1">
-                                {t.hasAttachments && <Paperclip size={11} style={{ color: c.textMuted }} />}
-                                {t.isStarred && <Flag size={11} fill="#d13438" style={{ color: '#d13438' }} />}
-                              </div>
-                            </div>
-
-                            {/* Line 3: Preview Snippet */}
-                            <div className="mt-0.5 truncate text-[11.5px]" style={{ color: c.textMuted }}>
-                              {t.snippet}
-                            </div>
-                          </div>
-                        )
-                      })}
+                      {!isCollapsed &&
+                        items.map((t) => {
+                          const isSelected = selectedThreadId === t.id
+                          const isChecked = checkedSet.has(t.id)
+                          const isBulkHover = isChecked && checkedThreadIds.length > 1
+                          const hoverCount = isBulkHover ? checkedThreadIds.length : 1
+                          const hoverDelete = isBulkHover
+                            ? bulkDeleteAction
+                            : deleteActionFor([t], accounts, activeMailbox)
+                          return (
+                            <OutlookThreadRow
+                              key={t.id}
+                              thread={t}
+                              isSelected={isSelected}
+                              isChecked={isChecked}
+                              showAccountBadge={activeAccountIds.length !== 1}
+                              isBulkHover={isBulkHover}
+                              hoverCount={hoverCount}
+                              hoverDelete={hoverDelete}
+                              anyBulkUnread={isBulkHover ? anyBulkUnread : !t.isRead}
+                              anyBulkUnstarred={isBulkHover ? anyBulkUnstarred : !t.isStarred}
+                              palette={c}
+                              regionKey={regionKey}
+                              onMouseEnter={onRowMouseEnter}
+                              onMouseLeave={onRowMouseLeave}
+                              actionsRef={rowActionsRef}
+                            />
+                          )
+                        })}
                     </div>
                     )
                   })
@@ -2052,7 +2129,7 @@ export const OutlookClassicShell: React.FC<{
                                 <div className="flex shrink-0 items-center gap-2 text-[11.5px]" style={{ color: c.textMuted }}>
                                   {m.hasAttachments && <Paperclip size={11} />}
                                   <MessageFolderPill message={m} messageCount={selectedThread.messages.length} />
-                                  <span>{formatOutlookTime(m.date)}</span>
+                                  <span>{formatOutlookRowDate(m.date)}</span>
                                 </div>
                               </article>
                             )
