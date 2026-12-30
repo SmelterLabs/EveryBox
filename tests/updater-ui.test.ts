@@ -350,6 +350,20 @@ describe('Updater UI components', () => {
     expect(useAppStore.getState().updateDialogOpen).toBe(false)
   })
 
+  it('says that Linux asks for a password before it installs the package', () => {
+    act(() => {
+      useAppStore.setState({
+        updateDialogOpen: true,
+        updateStatus: makeStableStatus({ installerAssetName: 'everybox_0.3.0_amd64.deb' })
+      })
+      root.render(React.createElement(UpdateModal))
+    })
+    const text = container.textContent || ''
+    expect(text).toContain('Linux then asks for your password')
+    expect(text).not.toContain('Windows installer')
+    expect(text).toContain('Download & Install')
+  })
+
   it('renders Updates & Version in SettingsModal, shows running version, and re-checks when switching channel', async () => {
     const versionInfo: AppVersionInfo = {
       appVersion: '0.2.1',
