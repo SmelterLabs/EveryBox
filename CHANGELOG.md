@@ -7,6 +7,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Fixed
+- **Drafts match your mail server:** A draft that could not be uploaded was kept on the computer without a word, and stayed listed even after the email was sent from another app. It is now marked **Only on this computer**, EveryBox says so when it saves one, and it goes away once the same email is in **Sent**.
+- **IMAP mail is no longer stored twice:** After an earlier update, some messages were stored a second time and could show up twice in a conversation, drafts included. The extra copies are removed at the next sync. Nothing changes on the mail server.
 - **A sent message no longer comes back as unsent:** When Outlook or a mail server took too long to confirm a message, EveryBox reopened it as if it had failed, and closing it saved a draft of mail that had already gone out. EveryBox now looks in **Sent** first and reports it as sent when it is there. If it still cannot tell, it says the message may have been sent. The text of a message on its way out is no longer restored into a new reply either.
 - **A deleted draft is no longer offered for sending:** A reply draft that was moved to Trash, in EveryBox or in Gmail, still showed as an **Unsent Draft** with **Send Draft** in its conversation, and counted under Drafts. It is now marked **Discarded draft**, has no send button, and no longer pulls an archived conversation into Trash. Reply answers the newest real message, not a draft.
 - **Fewer freezes on a busy computer:** Refreshing the unread counts and checking an IMAP account for new mail now read far less from disk. With a large mailbox on a computer whose disk was busy, the window could stop responding while they ran.

@@ -53,7 +53,7 @@ import {
 } from './mail/outlook-com-sync'
 import { createGraphClient, microsoftClientId, microsoftSecretKey, runMicrosoftSignIn } from './mail/microsoft-graph'
 import { fetchMicrosoftAttachment, saveMicrosoftDraft } from './mail/microsoft-sync'
-import { isOpenDraft } from '../../packages/shared/src/message-folder'
+import { isLocalOnlyDraft, isOpenDraft } from '../../packages/shared/src/message-folder'
 import { SyncManager, moveSnapshot, type ThreadMutationSnapshot } from './mail/sync-manager'
 import { harvestContacts } from './mail/contact-harvester'
 import { CalendarManager, shouldBroadcastCalendarSync } from './calendar/calendar-manager'
@@ -1723,7 +1723,7 @@ function registerIpc(): void {
       .filter((p): p is string => Boolean(p))
     db.replaceDraftAttachmentPaths(`draft:${draftThreadId}`, acc.id, draftLocalPaths)
     broadcastDataUpdated(['threads', 'counts'])
-    return { ok: true, draftId: draftMessageId, draftThreadId, draftRemoteId }
+    return { ok: true, draftId: draftMessageId, draftThreadId, draftRemoteId, localOnly: !acc.isDemo && isLocalOnlyDraft(draftRemoteId) }
   })
 
   ipcMain.handle('composer:autosave-get', (_, draftKey: string, accountId?: string) => {

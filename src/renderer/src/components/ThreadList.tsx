@@ -40,7 +40,13 @@ import { useInstantRowHover } from '../hooks/useInstantRowHover'
 import { dateGroupsKey, getDateGroupLabel } from '../utils/dateGroups'
 import { GMAIL_TRASH_NOTE, canEmptyFolder, deleteActionFor } from '../utils/gmailDelete'
 import { isMac } from '../utils/platform'
-import { folderDisplayName, isOpenDraft } from '../utils/messageFolder'
+import {
+  folderDisplayName,
+  isLocalOnlyDraft,
+  isOpenDraft,
+  LOCAL_ONLY_DRAFT_LABEL,
+  LOCAL_ONLY_DRAFT_TOOLTIP
+} from '../utils/messageFolder'
 import { buildReplyComposerState } from '../utils/replyHelper'
 import { resolveRowActionTargets } from '../utils/threadSelection'
 import { ContextMenu, type ContextMenuItem, type ContextMenuState } from './ContextMenu'
@@ -1899,6 +1905,15 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
                                   title="Unsent draft in this thread"
                                 >
                                   Draft
+                                </span>
+                              )}
+                              {t.hasDraft && isLocalOnlyDraft(t.id) && (
+                                <span
+                                  className="ml-1 shrink-0 text-[11px] font-normal leading-none"
+                                  style={{ color: 'var(--text-muted)' }}
+                                  title={LOCAL_ONLY_DRAFT_TOOLTIP}
+                                >
+                                  {LOCAL_ONLY_DRAFT_LABEL}
                                 </span>
                               )}
                               {t.messageCount > 1 && (
