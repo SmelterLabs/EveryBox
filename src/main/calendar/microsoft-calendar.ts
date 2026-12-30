@@ -1,13 +1,14 @@
 import type { GlassmailDB } from '../db/database'
 import type { Account, CalendarEvent, CalendarRsvpStatus, CreateCalendarEventPayload, UpdateCalendarEventPayload } from '../../shared/types'
-import { graphPages, isGraphNotFound, type GraphClient } from '../mail/microsoft-graph'
+import { GraphError, isGraphNotFound, type GraphClient } from '../mail/microsoft-graph'
 import { cleanExtractedUrl, extractMeetingUrl, normalizeEventDescription } from './calendar-utils'
 
 const MAX_EVENTS = 5000
 const DAY_MS = 86_400_000
 const FIELDS =
-  'id,iCalUId,type,subject,body,start,end,isAllDay,location,attendees,organizer,isOrganizer,isCancelled,showAs,onlineMeeting,onlineMeetingUrl,webLink,responseStatus'
+  'id,iCalUId,type,seriesMasterId,subject,body,start,end,isAllDay,location,attendees,organizer,isOrganizer,isCancelled,showAs,onlineMeeting,onlineMeetingUrl,webLink,responseStatus'
 const IN_UTC = ['outlook.timezone="UTC"']
+const DELTA_PREFER = ['outlook.timezone="UTC"', 'odata.maxpagesize=500']
 
 type StoredEvent = Omit<CalendarEvent, 'accountColor' | 'accountEmail'>
 
@@ -17,8 +18,10 @@ interface GraphPerson {
 
 interface GraphEvent {
   id: string
+  '@removed'?: { reason?: string }
   iCalUId?: string
   type?: string
+  seriesMasterId?: string
   subject?: string
   body?: { content?: string }
   start?: { dateTime: string }
@@ -34,6 +37,58 @@ interface GraphEvent {
   onlineMeetingUrl?: string | null
   webLink?: string
   responseStatus?: { response?: string }
+}
+
+interface SeriesMasterSnapshot {
+  iCalUId?: string
+  subject?: string
+  body?: { content?: string }
+  isAllDay?: boolean
+  location?: { displayName?: string }
+  attendees?: GraphEvent['attendees']
+  organizer?: GraphPerson
+  isOrganizer?: boolean
+  isCancelled?: boolean
+  showAs?: string
+  onlineMeeting?: { joinUrl?: string } | null
+  onlineMeetingUrl?: string | null
+  webLink?: string
+  responseStatus?: { response?: string }
+}
+
+interface TrackedOccurrence {
+  type?: string
+  iCalUId?: string
+  start?: { dateTime: string }
+  end?: { dateTime: string }
+}
+
+interface MicrosoftCalendarDeltaState {
+  deltaLink: string
+  startAt: number
+  endAt: number
+  calendarName: string
+  seriesMasters?: Record<string, SeriesMasterSnapshot>
+  seriesOccurrences?: Record<string, Record<string, TrackedOccurrence>>
+}
+
+export interface SyncMicrosoftCalendarOptions {
+  startAt?: number
+  endAt?: number
+  forceFull?: boolean
+  nowMs?: number
+}
+
+const deltaStateKey = (accountId: string): string => `microsoft_cal_delta:${accountId}`
+
+/** Anchors the rolling -30d..+90d window to UTC midnight so the Graph delta window stays stable for 24 hours. */
+export function anchoredMicrosoftCalendarWindow(nowMs = Date.now()): { startAt: number; endAt: number } {
+  const d = new Date(nowMs)
+  const utcMidnight = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate())
+  return {
+    startAt: utcMidnight - 30 * DAY_MS,
+    endAt: utcMidnight + 90 * DAY_MS
+  }
 }
 
 const eventPath = (graphId: string): string => `/me/events/${encodeURIComponent(graphId)}`
@@ -105,24 +160,294 @@ function toStoredEvent(account: Account, calendarName: string, ev: GraphEvent): 
   }
 }
 
-/** Replaces the stored events of the account's calendar between two times. */
+async function followCalendarDelta(
+  graph: GraphClient,
+  startUrl: string,
+  maxItems: number
+): Promise<{ items: GraphEvent[]; deltaLink?: string; complete: boolean }> {
+  const items: GraphEvent[] = []
+  let next: string | undefined = startUrl
+  let deltaLink: string | undefined
+  while (next && items.length < maxItems) {
+    const page: { value?: GraphEvent[]; '@odata.nextLink'?: string; '@odata.deltaLink'?: string } = await graph.json(next, {
+      prefer: DELTA_PREFER
+    })
+    items.push(...(page.value || []))
+    if (page['@odata.deltaLink']) {
+      deltaLink = page['@odata.deltaLink']
+      next = undefined
+      break
+    }
+    next = page['@odata.nextLink']
+  }
+  return {
+    items: items.slice(0, maxItems),
+    deltaLink,
+    complete: !next && items.length <= maxItems
+  }
+}
+
+function extractMasterSnapshot(ev: GraphEvent): SeriesMasterSnapshot {
+  return {
+    iCalUId: ev.iCalUId,
+    subject: ev.subject,
+    body: ev.body,
+    isAllDay: ev.isAllDay,
+    location: ev.location,
+    attendees: ev.attendees,
+    organizer: ev.organizer,
+    isOrganizer: ev.isOrganizer,
+    isCancelled: ev.isCancelled,
+    showAs: ev.showAs,
+    onlineMeeting: ev.onlineMeeting,
+    onlineMeetingUrl: ev.onlineMeetingUrl,
+    webLink: ev.webLink,
+    responseStatus: ev.responseStatus
+  }
+}
+
+/** Merges fields from a recurring `seriesMaster` into a reduced `occurrence` or `exception` returned by `calendarView/delta`. */
+function mergeWithSeriesMaster(ev: GraphEvent, master: SeriesMasterSnapshot | undefined): GraphEvent {
+  if (!master || ev.type === 'seriesMaster' || !ev.seriesMasterId) return ev
+  return {
+    ...ev,
+    iCalUId: ev.iCalUId || master.iCalUId,
+    subject: ev.subject ?? master.subject,
+    body: ev.body ?? master.body,
+    isAllDay: ev.isAllDay ?? master.isAllDay,
+    location: ev.location ?? master.location,
+    attendees: ev.attendees ?? master.attendees,
+    organizer: ev.organizer ?? master.organizer,
+    isOrganizer: ev.isOrganizer ?? master.isOrganizer,
+    isCancelled: ev.isCancelled ?? master.isCancelled,
+    showAs: ev.showAs ?? master.showAs,
+    onlineMeeting: ev.onlineMeeting ?? master.onlineMeeting,
+    onlineMeetingUrl: ev.onlineMeetingUrl ?? master.onlineMeetingUrl,
+    webLink: ev.webLink ?? master.webLink,
+    responseStatus: ev.responseStatus ?? master.responseStatus
+  }
+}
+
+function parseDeltaState(raw: string | null): MicrosoftCalendarDeltaState | null {
+  if (!raw) return null
+  try {
+    const parsed = JSON.parse(raw) as Partial<MicrosoftCalendarDeltaState>
+    if (
+      typeof parsed?.deltaLink === 'string' &&
+      parsed.deltaLink.length > 0 &&
+      typeof parsed.startAt === 'number' &&
+      typeof parsed.endAt === 'number' &&
+      typeof parsed.calendarName === 'string'
+    ) {
+      return {
+        deltaLink: parsed.deltaLink,
+        startAt: parsed.startAt,
+        endAt: parsed.endAt,
+        calendarName: parsed.calendarName,
+        seriesMasters: parsed.seriesMasters && typeof parsed.seriesMasters === 'object' ? parsed.seriesMasters : {},
+        seriesOccurrences:
+          parsed.seriesOccurrences && typeof parsed.seriesOccurrences === 'object' ? parsed.seriesOccurrences : {}
+      }
+    }
+  } catch {
+    // Ignore malformed saved state
+  }
+  return null
+}
+
+/**
+ * Syncs the account's primary Microsoft calendar using `/me/calendarView/delta` anchored to UTC midnight.
+ * Follows the persisted `deltaLink` when the window is unchanged (skipping SQLite writes when 0 changes arrive),
+ * and resets cleanly to a full replace on midnight rollover, custom `syncRange` requests, `forceFull`, or 410/400.
+ */
 export async function syncMicrosoftCalendar(
   account: Account,
   graph: GraphClient,
   db: GlassmailDB,
-  range: { startAt: number; endAt: number } = { startAt: Date.now() - 30 * DAY_MS, endAt: Date.now() + 90 * DAY_MS }
-): Promise<{ synced: number }> {
-  const { name } = await graph.json<{ name?: string }>('/me/calendar?$select=name')
-  const { items, complete } = await graphPages<GraphEvent>(
-    graph,
-    `/me/calendarView?startDateTime=${new Date(range.startAt).toISOString()}&endDateTime=${new Date(range.endAt).toISOString()}&$top=100&$select=${FIELDS}`,
-    MAX_EVENTS,
-    IN_UTC
-  )
+  rangeOrOpts?: SyncMicrosoftCalendarOptions
+): Promise<{ synced: number; changed: boolean }> {
+  const defaultWindow = anchoredMicrosoftCalendarWindow(rangeOrOpts?.nowMs)
+  const startAt = rangeOrOpts?.startAt ?? defaultWindow.startAt
+  const endAt = rangeOrOpts?.endAt ?? defaultWindow.endAt
+  const forceFull = Boolean(rangeOrOpts?.forceFull)
+  const stateKey = deltaStateKey(account.id)
+  const saved = forceFull ? null : parseDeltaState(db.getRawKv(stateKey))
+
+  if (saved && saved.startAt === startAt && saved.endAt === endAt) {
+    try {
+      const { items, deltaLink, complete } = await followCalendarDelta(graph, saved.deltaLink, MAX_EVENTS)
+      if (!complete) throw new Error('This calendar has more events than EveryBox can read at once.')
+
+      if (items.length === 0) {
+        if (deltaLink && deltaLink !== saved.deltaLink) {
+          db.setRawKv(stateKey, JSON.stringify({ ...saved, deltaLink }))
+        }
+        return { synced: 0, changed: false }
+      }
+
+      const seriesMasters: Record<string, SeriesMasterSnapshot> = { ...(saved.seriesMasters || {}) }
+      const seriesOccurrences: Record<string, Record<string, TrackedOccurrence>> = {}
+      for (const [mId, occMap] of Object.entries(saved.seriesOccurrences || {})) {
+        if (occMap && typeof occMap === 'object' && !Array.isArray(occMap)) {
+          seriesOccurrences[mId] = { ...occMap }
+        }
+      }
+
+      // First pass: capture any updated seriesMaster items before merging occurrences in the same batch
+      const updatedMasterIds = new Set<string>()
+      for (const ev of items) {
+        if (!ev['@removed'] && ev.type === 'seriesMaster') {
+          seriesMasters[ev.id] = extractMasterSnapshot(ev)
+          updatedMasterIds.add(ev.id)
+        }
+      }
+
+      const emittedIds = new Set<string>()
+      let appliedCount = 0
+
+      db.runTransaction(() => {
+        for (const ev of items) {
+          if (ev['@removed']) {
+            emittedIds.add(ev.id)
+            updatedMasterIds.delete(ev.id)
+            db.deleteCalendarEventsByIdPrefix(account.id, `${account.id}|msgraph|${ev.id}`)
+            const childMap = seriesOccurrences[ev.id]
+            if (childMap) {
+              for (const childId of Object.keys(childMap)) {
+                db.deleteCalendarEventsByIdPrefix(account.id, `${account.id}|msgraph|${childId}`)
+              }
+              delete seriesOccurrences[ev.id]
+            }
+            const masterSnap = seriesMasters[ev.id]
+            if (masterSnap) {
+              if (masterSnap.iCalUId) {
+                db.deleteCalendarEventsByRemoteId(account.id, 'microsoft', meetingUid(masterSnap.iCalUId))
+              }
+              delete seriesMasters[ev.id]
+            }
+            // Also prune single deleted occurrence from its master's tracking map
+            for (const [masterId, occMap] of Object.entries(seriesOccurrences)) {
+              if (ev.id in occMap) {
+                delete occMap[ev.id]
+                if (Object.keys(occMap).length === 0) delete seriesOccurrences[masterId]
+              }
+            }
+            continue
+          }
+
+          if (ev.type === 'seriesMaster') continue
+
+          emittedIds.add(ev.id)
+          if (ev.seriesMasterId) {
+            const bucket = (seriesOccurrences[ev.seriesMasterId] ??= {})
+            bucket[ev.id] = {
+              type: ev.type,
+              iCalUId: ev.iCalUId,
+              start: ev.start,
+              end: ev.end
+            }
+          }
+          const merged = mergeWithSeriesMaster(ev, ev.seriesMasterId ? seriesMasters[ev.seriesMasterId] : undefined)
+          // Clear any prior row for this Graph ID (e.g. a rescheduled occurrence whose startAt changed)
+          db.deleteCalendarEventsByIdPrefix(account.id, `${account.id}|msgraph|${ev.id}`)
+          db.upsertCalendarEvent(toStoredEvent(account, saved.calendarName, merged))
+          appliedCount += 1
+        }
+
+        // Propagate updated seriesMaster details (e.g. renamed title, new location/join link) to tracked non-exception occurrences
+        for (const masterId of updatedMasterIds) {
+          const master = seriesMasters[masterId]
+          const occMap = seriesOccurrences[masterId]
+          if (!master || !occMap) continue
+          for (const [occId, occ] of Object.entries(occMap)) {
+            if (emittedIds.has(occId) || occ.type !== 'occurrence') continue
+            const synthetic: GraphEvent = {
+              id: occId,
+              type: 'occurrence',
+              seriesMasterId: masterId,
+              iCalUId: occ.iCalUId,
+              start: occ.start,
+              end: occ.end
+            }
+            const merged = mergeWithSeriesMaster(synthetic, master)
+            db.deleteCalendarEventsByIdPrefix(account.id, `${account.id}|msgraph|${occId}`)
+            db.upsertCalendarEvent(toStoredEvent(account, saved.calendarName, merged))
+            appliedCount += 1
+          }
+        }
+      })
+
+      if (deltaLink) {
+        db.setRawKv(
+          stateKey,
+          JSON.stringify({
+            deltaLink,
+            startAt,
+            endAt,
+            calendarName: saved.calendarName,
+            seriesMasters,
+            seriesOccurrences
+          } satisfies MicrosoftCalendarDeltaState)
+        )
+      }
+      return { synced: appliedCount, changed: true }
+    } catch (err) {
+      // 410 SyncStateNotFound / 400 invalid delta token / 404 expired delta state -> reset and full replace
+      if (!(err instanceof GraphError) || ![400, 404, 410].includes(err.status)) throw err
+      db.setRawKv(stateKey, '')
+    }
+  }
+
+  // Full delta sync for this window: `/me/calendarView/delta` does NOT support `$select`, so only send startDateTime/endDateTime
+  const initialUrl = `/me/calendarView/delta?startDateTime=${new Date(startAt).toISOString()}&endDateTime=${new Date(endAt).toISOString()}`
+  const [{ name }, { items, deltaLink, complete }] = await Promise.all([
+    graph.json<{ name?: string }>('/me/calendar?$select=name'),
+    followCalendarDelta(graph, initialUrl, MAX_EVENTS)
+  ])
   if (!complete) throw new Error('This calendar has more events than EveryBox can read at once.')
-  const events = items.map((ev) => toStoredEvent(account, name || account.name, ev))
-  db.replaceCalendarEventsInRange(account.id, 'primary', range.startAt, range.endAt, () => db.upsertCalendarEventsBatch(events))
-  return { synced: events.length }
+
+  const calendarName = name || account.name
+  const seriesMasters: Record<string, SeriesMasterSnapshot> = {}
+  const seriesOccurrences: Record<string, Record<string, TrackedOccurrence>> = {}
+  // First pass: capture all seriesMaster snapshots before materializing occurrences
+  for (const ev of items) {
+    if (!ev['@removed'] && ev.type === 'seriesMaster') {
+      seriesMasters[ev.id] = extractMasterSnapshot(ev)
+    }
+  }
+  const events: StoredEvent[] = []
+  for (const ev of items) {
+    if (ev['@removed'] || ev.type === 'seriesMaster') continue
+    if (ev.seriesMasterId) {
+      const bucket = (seriesOccurrences[ev.seriesMasterId] ??= {})
+      bucket[ev.id] = {
+        type: ev.type,
+        iCalUId: ev.iCalUId,
+        start: ev.start,
+        end: ev.end
+      }
+    }
+    const merged = mergeWithSeriesMaster(ev, ev.seriesMasterId ? seriesMasters[ev.seriesMasterId] : undefined)
+    events.push(toStoredEvent(account, calendarName, merged))
+  }
+
+  db.replaceCalendarEventsInRange(account.id, 'primary', startAt, endAt, () => db.upsertCalendarEventsBatch(events))
+  if (deltaLink) {
+    db.setRawKv(
+      stateKey,
+      JSON.stringify({
+        deltaLink,
+        startAt,
+        endAt,
+        calendarName,
+        seriesMasters,
+        seriesOccurrences
+      } satisfies MicrosoftCalendarDeltaState)
+    )
+  } else {
+    db.setRawKv(stateKey, '')
+  }
+  return { synced: events.length, changed: true }
 }
 
 const localDate = (ms: number): string => {
