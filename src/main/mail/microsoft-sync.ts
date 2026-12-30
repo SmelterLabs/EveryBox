@@ -762,12 +762,23 @@ export async function syncMicrosoftAccount(
 
 // ---- Changing mail ----
 
+export interface MicrosoftMutationOutcome {
+  ok: boolean
+  error?: unknown
+}
+
 export async function mutateMicrosoftMessages(
   account: Account,
   graph: GraphClient,
   db: GlassmailDB,
-  opts: { remoteIds: string[]; action: RemoteMutationAction; targetRole?: Role; targetFolderName?: string }
-): Promise<void> {
+  opts: {
+    remoteIds: string[]
+    action: RemoteMutationAction
+    targetRole?: Role
+    targetFolderName?: string
+    allowPartialFailure?: boolean
+  }
+): Promise<Map<string, MicrosoftMutationOutcome>> {
   const { action } = opts
   const flags: Partial<Record<RemoteMutationAction, object>> = {
     read: { isRead: true },
@@ -775,29 +786,101 @@ export async function mutateMicrosoftMessages(
     star: { flag: { flagStatus: 'flagged' } },
     unstar: { flag: { flagStatus: 'notFlagged' } }
   }
+  const ids = Array.from(new Set(opts.remoteIds.filter((id) => !isLocalOnly(id))))
+  const outcomes = new Map<string, MicrosoftMutationOutcome>()
+  if (ids.length === 0) return outcomes
+
   const role = action === 'archive' || action === 'trash' ? action : opts.targetRole
   const destinationId =
     action === 'delete' || flags[action] ? undefined : await folderIdFor(account, graph, db, role || 'inbox', opts.targetFolderName)
 
-  await Promise.all(
-    opts.remoteIds
-      .filter((id) => !isLocalOnly(id))
-      .map(async (id) => {
-        try {
-          if (flags[action]) await graph.json(messagePath(id), { method: 'PATCH', body: flags[action] })
-          else if (action === 'delete') await deleteForGood(graph, id)
-          else await graph.json(`${messagePath(id)}/move`, { method: 'POST', body: { destinationId } })
-        } catch (err) {
-          if (!isGraphNotFound(err)) throw err
-          // The message is gone, which the next sync shows. When it is still there, the folder is what is missing.
-          const exists = await graph.json(`${messagePath(id)}?$select=id`).then(
-            () => true,
-            () => false
-          )
-          if (exists) throw err
+  if (ids.length === 1) {
+    const id = ids[0]
+    try {
+      if (flags[action]) await graph.json(messagePath(id), { method: 'PATCH', body: flags[action] })
+      else if (action === 'delete') await deleteForGood(graph, id)
+      else await graph.json(`${messagePath(id)}/move`, { method: 'POST', body: { destinationId } })
+      outcomes.set(id, { ok: true })
+    } catch (err) {
+      if (!isGraphNotFound(err)) {
+        outcomes.set(id, { ok: false, error: err })
+      } else {
+        // The message is gone, which the next sync shows. When it is still there, the folder is what is missing.
+        const exists = await graph.json(`${messagePath(id)}?$select=id`).then(
+          () => true,
+          () => false
+        )
+        outcomes.set(id, exists ? { ok: false, error: err } : { ok: true })
+      }
+    }
+  } else {
+    const isMove = !flags[action] && action !== 'delete'
+    const batchReqs: GraphBatchRequest[] = ids.map((id, idx) => {
+      if (flags[action]) {
+        return { id: String(idx), method: 'PATCH', url: messagePath(id), body: flags[action] }
+      }
+      if (action === 'delete') {
+        return { id: String(idx), method: 'DELETE', url: messagePath(id) }
+      }
+      return { id: String(idx), method: 'POST', url: `${messagePath(id)}/move`, body: { destinationId } }
+    })
+
+    const batchRes = await graphBatch(graph, batchReqs, { concurrency: 4 })
+    const moveNotFoundChecks: { remoteId: string; error: GraphError }[] = []
+
+    for (let idx = 0; idx < ids.length; idx++) {
+      const id = ids[idx]
+      const resp = batchRes.get(String(idx))
+      if (!resp) {
+        outcomes.set(id, { ok: false, error: new Error(`Microsoft Graph batch response was missing status for message ${id}.`) })
+        continue
+      }
+      if (resp.status >= 200 && resp.status < 300) {
+        outcomes.set(id, { ok: true })
+        continue
+      }
+      const err = graphBatchError(resp)
+      if (action === 'delete' && (isGraphNotFound(err) || err.code === 'ErrorCannotDeleteObject')) {
+        outcomes.set(id, { ok: true })
+        continue
+      }
+      if (isGraphNotFound(err)) {
+        if (isMove) {
+          moveNotFoundChecks.push({ remoteId: id, error: err })
+        } else {
+          outcomes.set(id, { ok: true })
         }
-      })
-  )
+        continue
+      }
+      outcomes.set(id, { ok: false, error: err })
+    }
+
+    // For 404/410 on /move, verify via /$batch whether the message still exists (meaning the destination folder is missing)
+    if (moveNotFoundChecks.length > 0) {
+      const existsRes = await graphBatch(
+        graph,
+        moveNotFoundChecks.map((item, idx) => ({
+          id: String(idx),
+          method: 'GET',
+          url: `${messagePath(item.remoteId)}?$select=id`
+        })),
+        { concurrency: 4 }
+      )
+      for (let idx = 0; idx < moveNotFoundChecks.length; idx++) {
+        const { remoteId, error } = moveNotFoundChecks[idx]
+        const resp = existsRes.get(String(idx))
+        const exists = Boolean(resp && resp.status >= 200 && resp.status < 300)
+        outcomes.set(remoteId, exists ? { ok: false, error } : { ok: true })
+      }
+    }
+  }
+
+  if (!opts.allowPartialFailure) {
+    for (const outcome of outcomes.values()) {
+      if (!outcome.ok) throw outcome.error
+    }
+  }
+  return outcomes
 }
 
 // A deleted message goes to a folder nobody sees, where Microsoft refuses to delete it again
