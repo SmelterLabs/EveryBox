@@ -578,7 +578,7 @@ export default function UnifiedInboxScreen() {
           }
           reminderDue={Boolean(reminderByThread[item.thread.id] && reminderByThread[item.thread.id].dueAt <= nowTick)}
           onPress={openThread}
-          onLongPress={() => handleLongPressThread(item.thread.id)}
+          onLongPress={handleLongPressThread}
           onArchive={isRestoreFolder ? unarchiveThread : archiveThread}
           onTrash={trashThread}
         />
