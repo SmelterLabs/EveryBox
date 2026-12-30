@@ -602,26 +602,26 @@ async function syncGmailInbox(
   return synced
 }
 
-async function syncGmailFull(
+export const GMAIL_SECONDARY_BOOTSTRAP_PREFIX = 'gmail_secondary_bootstrap_pending'
+
+function gmailSecondaryBootstrapKey(accountId: string): string {
+  return `${GMAIL_SECONDARY_BOOTSTRAP_PREFIX}:${accountId}`
+}
+
+export function isGmailSecondaryBootstrapPending(db: GlassmailDB, accountId: string): boolean {
+  return db.getRawKv?.(gmailSecondaryBootstrapKey(accountId)) === '1'
+}
+
+function setGmailSecondaryBootstrapPending(db: GlassmailDB, accountId: string, pending: boolean): void {
+  db.setRawKv?.(gmailSecondaryBootstrapKey(accountId), pending ? '1' : '0')
+}
+
+async function syncGmailSecondaryFolders(
   account: Account,
   gmail: gmail_v1.Gmail,
-  db: GlassmailDB
-): Promise<{ synced: number; mode: 'full' }> {
-  // Capture baseline historyId BEFORE listing anything so any message arriving mid-sync is caught on
-  // the next incremental poll.
-  const profileRes = await runWithGmailQuotaPacer(account.id, 1, () => gmail.users.getProfile({ userId: 'me' }))
-  const baselineHistoryId = profileRes.data.historyId ? String(profileRes.data.historyId) : null
-
-  const labelMap = await refreshGmailLabels(gmail, account, db)
-
-  // Sync INBOX FIRST so the user's Inbox populates immediately before secondary buckets (Sent/Spam/Trash/Drafts).
-  // Persist the baseline history cursor once Inbox finishes cleanly so an interrupted secondary bucket
-  // never forces a full Inbox re-sync on the next poll.
-  let synced = await syncGmailInbox(account, gmail, db, labelMap)
-  if (baselineHistoryId) {
-    db.setGmailHistoryId(account.id, baselineHistoryId)
-  }
-
+  db: GlassmailDB,
+  labelMap: Map<string, string>
+): Promise<number> {
   // Fetch recent messages across SENT, SPAM, TRASH + real Drafts via q:'in:draft'.
   // Never swallow errors into empty lists: a failure must throw so draft cleanup never runs on a partial list.
   const buckets: { labelId: string; maxResults: number; includeSpamTrash?: boolean }[] = [
@@ -684,7 +684,7 @@ async function syncGmailFull(
     }
   }
 
-  synced += await fetchAndUpsertGmailMessages(gmail, account, db, missingRefs, labelMap, (msg, internalDate) => {
+  let synced = await fetchAndUpsertGmailMessages(gmail, account, db, missingRefs, labelMap, (msg, internalDate) => {
     if (msg.folderRole === 'drafts' && internalDate > 0) {
       if (minSyncedDraftDate === undefined || internalDate < minSyncedDraftDate) {
         minSyncedDraftDate = internalDate
@@ -708,6 +708,34 @@ async function syncGmailFull(
     }
   }
 
+  return synced
+}
+
+async function syncGmailFull(
+  account: Account,
+  gmail: gmail_v1.Gmail,
+  db: GlassmailDB
+): Promise<{ synced: number; mode: 'full' }> {
+  // Capture baseline historyId BEFORE listing anything so any message arriving mid-sync is caught on
+  // the next incremental poll.
+  const profileRes = await runWithGmailQuotaPacer(account.id, 1, () => gmail.users.getProfile({ userId: 'me' }))
+  const baselineHistoryId = profileRes.data.historyId ? String(profileRes.data.historyId) : null
+
+  const labelMap = await refreshGmailLabels(gmail, account, db)
+
+  // Sync INBOX FIRST so the user's Inbox populates immediately before secondary buckets (Sent/Spam/Trash/Drafts).
+  // Persist the baseline history cursor AND a durable `secondary bootstrap pending` marker once Inbox
+  // finishes cleanly so an interrupted secondary phase does not force a full Inbox re-sync AND is
+  // guaranteed to finish on the next incremental sync.
+  let synced = await syncGmailInbox(account, gmail, db, labelMap)
+  setGmailSecondaryBootstrapPending(db, account.id, true)
+  if (baselineHistoryId) {
+    db.setGmailHistoryId(account.id, baselineHistoryId)
+  }
+
+  synced += await syncGmailSecondaryFolders(account, gmail, db, labelMap)
+  setGmailSecondaryBootstrapPending(db, account.id, false)
+
   return { synced, mode: 'full' }
 }
 
@@ -721,6 +749,11 @@ export async function syncGmailAccountWithClient(
   if (savedHistoryId) {
     const inc = await syncGmailIncremental(account, gmail, db, savedHistoryId, maxMessages)
     if (inc) {
+      if (!inc.hasOverflow && isGmailSecondaryBootstrapPending(db, account.id)) {
+        const labelMap = buildLabelMapFromDb(db, account.id)
+        inc.synced += await syncGmailSecondaryFolders(account, gmail, db, labelMap)
+        setGmailSecondaryBootstrapPending(db, account.id, false)
+      }
       if (!inc.hasOverflow && Date.now() - (lastInboxCheckByAccount.get(account.id) || 0) >= INBOX_CHECK_INTERVAL_MS) {
         inc.synced += await syncGmailInbox(account, gmail, db, buildLabelMapFromDb(db, account.id))
       }
@@ -1205,11 +1238,17 @@ export async function executeGmailThreadBatch(
   return finalOutcomes
 }
 
-export async function trashGmailMessages(auth: OAuth2Client, remoteMessageIds: string[]): Promise<void> {
+export async function trashGmailMessages(
+  auth: OAuth2Client,
+  remoteMessageIds: string[],
+  accountId?: string
+): Promise<void> {
   const gmail = createGmailClient(auth)
   for (const id of remoteMessageIds) {
     try {
-      await gmail.users.messages.trash({ userId: 'me', id })
+      const call = () => gmail.users.messages.trash({ userId: 'me', id })
+      if (accountId) await runWithGmailQuotaPacer(accountId, 5, call)
+      else await call()
     } catch (err) {
       // Already gone
       if (!isGmailNotFoundError(err)) throw err

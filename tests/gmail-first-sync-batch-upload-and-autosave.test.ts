@@ -19,10 +19,12 @@ import {
   buildGmailRawMime,
   createGmailRawMimeStream,
   executeGmailThreadBatch,
+  isGmailSecondaryBootstrapPending,
   parseGmailBatchResponse,
   resetGmailSyncRuntimeCache,
   sendGmailMessageWithClient,
   syncGmailAccountWithClient,
+  trashGmailMessages,
   upsertGmailDraftWithClient
 } from '../src/main/mail/gmail-sync'
 import { MaybeSentError } from '../src/main/mail/rfc822-builder'
@@ -248,11 +250,77 @@ describe('Plan K Step 3 — 1. Gmail first sync Inbox-first ordering & partial-l
     } as unknown as gmail_v1.Gmail
 
     await expect(syncGmailAccountWithClient(account, gmail, db)).rejects.toThrow(/503 temporary draft list failure/)
-    // Inbox message and baseline history cursor are already safely persisted
+    // Inbox message, baseline history cursor, and pending secondary bootstrap marker are persisted
     expect(db.getGmailHistoryId(account.id)).toBe('4200')
+    expect(isGmailSecondaryBootstrapPending(db, account.id)).toBe(true)
     expect(db.getKnownRemoteIds(account.id).has('in-only')).toBe(true)
     // Existing draft was NOT wiped because draft listing did not complete
     expect(db.getKnownRemoteIds(account.id).has('old-draft')).toBe(true)
+  })
+
+  it('completes Sent and Drafts on the next incremental sync when first sync was interrupted after Inbox', async () => {
+    let failDraftsOnce = true
+    const listedScopes: string[] = []
+    const serverMessages = [
+      { id: 'in-1', labelIds: ['INBOX'], internalDate: '5000' },
+      { id: 'sent-1', labelIds: ['SENT'], internalDate: '4000' },
+      { id: 'draft-1', labelIds: ['DRAFT'], internalDate: '3000' }
+    ]
+
+    const gmail = {
+      users: {
+        getProfile: async () => ({ data: { historyId: '7700' } }),
+        labels: { list: async () => ({ data: { labels: [] } }) },
+        history: {
+          list: async () => ({ data: { historyId: '7705', history: [] } })
+        },
+        messages: {
+          list: async (req: { labelIds?: string[]; q?: string }) => {
+            const scope = req.q === 'in:draft' ? 'DRAFT' : req.labelIds?.[0] || 'UNKNOWN'
+            listedScopes.push(scope)
+            if (scope === 'DRAFT' && failDraftsOnce) {
+              failDraftsOnce = false
+              throw new Error('503 draft list interrupted')
+            }
+            return {
+              data: {
+                messages: serverMessages
+                  .filter((m) => m.labelIds.includes(scope))
+                  .map((m) => ({ id: m.id, threadId: m.id }))
+              }
+            }
+          },
+          get: async (req: { id: string; format?: string }) => {
+            const m = serverMessages.find((x) => x.id === req.id)!
+            if (req.format === 'minimal') {
+              return { data: { id: m.id, threadId: m.id, labelIds: m.labelIds } }
+            }
+            return { data: makeMessageData(m.id, m.labelIds, m.internalDate) }
+          }
+        }
+      }
+    } as unknown as gmail_v1.Gmail
+
+    // Pass 1: Inbox finishes and saves historyId, then secondary phase fails on drafts
+    await expect(syncGmailAccountWithClient(account, gmail, db)).rejects.toThrow(/503 draft list interrupted/)
+    expect(db.getGmailHistoryId(account.id)).toBe('7700')
+    expect(isGmailSecondaryBootstrapPending(db, account.id)).toBe(true)
+    expect(db.getKnownRemoteIds(account.id)).toEqual(new Set(['in-1']))
+
+    // Pass 2: takes incremental path AND finishes pending Sent/Spam/Trash/Drafts bootstrap
+    listedScopes.length = 0
+    const res2 = await syncGmailAccountWithClient(account, gmail, db)
+    expect(res2.mode).toBe('incremental')
+    expect(isGmailSecondaryBootstrapPending(db, account.id)).toBe(false)
+    expect(db.getKnownRemoteIds(account.id)).toEqual(new Set(['in-1', 'sent-1', 'draft-1']))
+    expect(listedScopes).toContain('SENT')
+    expect(listedScopes).toContain('DRAFT')
+
+    // Pass 3: marker is cleared, so normal incremental polls do NOT re-list Sent/Drafts
+    listedScopes.length = 0
+    const res3 = await syncGmailAccountWithClient(account, gmail, db)
+    expect(res3.mode).toBe('incremental')
+    expect(listedScopes).toEqual([])
   })
 
   it('does not persist historyId or reconcile Inbox when Inbox listing fails midway', async () => {
@@ -372,6 +440,88 @@ describe('Plan K Step 3 — 2. Adaptive Gmail quota pacer', () => {
     // Rate strictly <= 5,400 units / 60s
     const observedUnitsPerMin = (18 * 300) / (burstElapsed / 60_000)
     expect(observedUnitsPerMin).toBeLessThanOrEqual(GMAIL_PACED_UNITS_PER_MINUTE + 1)
+  })
+
+  it('never exceeds 5,400 units in any 60 s sliding window even after idling for more than a minute', async () => {
+    let fakeNow = 2_500_000
+    setGmailQuotaPacerRuntimeForTests({
+      now: () => fakeNow,
+      sleep: async (ms) => {
+        fakeNow += ms
+      }
+    })
+
+    // Activate pacer via a single per-minute 429
+    let firstAttempt = true
+    await runWithGmailQuotaPacer(account.id, 5, async () => {
+      if (firstAttempt) {
+        firstAttempt = false
+        throw Object.assign(new Error('Rate Limit Exceeded'), {
+          status: 429,
+          response: { headers: { 'retry-after': '2' } }
+        })
+      }
+      return 'ok'
+    })
+    expect(isGmailQuotaPacerActive(account.id)).toBe(true)
+
+    // Idle for 2 full minutes (> 60 s) so any naive token bucket would be completely full
+    fakeNow += 120_000
+
+    // Launch a 10,000-unit bulk archive workload (20 batches x 500 units)
+    const spends: Array<{ at: number; units: number }> = []
+    for (let i = 0; i < 20; i += 1) {
+      await runWithGmailQuotaPacer(account.id, 500, async () => {
+        spends.push({ at: fakeNow, units: 500 })
+      })
+    }
+
+    // Check EVERY 60-second sliding window [t, t + 60_000) starting at each spend timestamp
+    for (const start of spends) {
+      const windowSum = spends
+        .filter((e) => e.at >= start.at && e.at < start.at + GMAIL_PACER_WINDOW_MS)
+        .reduce((acc, e) => acc + e.units, 0)
+      expect(windowSum).toBeLessThanOrEqual(GMAIL_PACED_UNITS_PER_MINUTE)
+    }
+  })
+
+  it('routes per-item trashGmailMessages through the adaptive quota pacer when accountId is provided', async () => {
+    let fakeNow = 2_800_000
+    setGmailQuotaPacerRuntimeForTests({
+      now: () => fakeNow,
+      sleep: async (ms) => {
+        fakeNow += ms
+      }
+    })
+
+    let calls = 0
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async () => {
+      calls += 1
+      if (calls === 1) {
+        return new Response(
+          JSON.stringify({ error: { code: 429, message: 'Rate Limit Exceeded', errors: [{ reason: 'rateLimitExceeded' }] } }),
+          { status: 429, headers: { 'content-type': 'application/json', 'retry-after': '2' } }
+        )
+      }
+      return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } })
+    })
+
+    const fakeAuth = {
+      request: async () => {
+        calls += 1
+        if (calls === 1) {
+          throw Object.assign(new Error('Rate Limit Exceeded'), {
+            status: 429,
+            response: { headers: { 'retry-after': '2' } }
+          })
+        }
+        return { data: {} }
+      }
+    } as unknown as OAuth2Client
+
+    await trashGmailMessages(fakeAuth, ['msg-1', 'msg-2'], account.id)
+    expect(calls).toBe(3) // 1 refused + 1 retried for msg-1 + 1 for msg-2
+    expect(isGmailQuotaPacerActive(account.id)).toBe(true)
   })
 
   it('rethrows dailyLimitExceeded and long explicit lockouts immediately without pacer retries', async () => {
@@ -757,6 +907,71 @@ describe('Plan K Step 3 — 4. Streaming RFC 822 upload & readability pre-check'
     await expect(sendGmailMessageWithClient(account, connResetGmail, basePayload)).rejects.toBeInstanceOf(
       MaybeSentError
     )
+  })
+
+  it('surfaces a plain error (not MaybeSentError) when an attachment stream fails mid-read during upload', async () => {
+    const disappearingPath = join(dir, 'vanish-mid-upload.bin')
+    writeFileSync(disappearingPath, 'temporary-bytes-deleted-before-stream-reads')
+
+    // Simulate the file disappearing between upfront readability pre-check and stream open during send/draft
+    const sendSpy = vi.fn().mockImplementation(async (args: { media: { body: Readable } }) => {
+      rmSync(disappearingPath, { force: true })
+      await readStreamToBuffer(args.media.body)
+      return { data: { id: 'should-not-happen' } }
+    })
+    const draftCreateSpy = vi.fn().mockImplementation(async (args: { media: { body: Readable } }) => {
+      rmSync(disappearingPath, { force: true })
+      await readStreamToBuffer(args.media.body)
+      return { data: { id: 'should-not-happen', message: { id: 'm-bad' } } }
+    })
+    const gmail = {
+      users: {
+        messages: { send: sendSpy, attachments: { get: vi.fn() } },
+        drafts: { create: draftCreateSpy, update: vi.fn(), list: vi.fn() }
+      }
+    } as unknown as gmail_v1.Gmail
+
+    let sendErr: unknown
+    try {
+      await sendGmailMessageWithClient(account, gmail, {
+        ...basePayload,
+        attachments: [
+          {
+            id: 'a-vanish',
+            filename: 'vanish-mid-upload.bin',
+            mimeType: 'application/octet-stream',
+            size: 43,
+            localPath: disappearingPath
+          }
+        ]
+      })
+    } catch (err) {
+      sendErr = err
+    }
+    expect(sendErr).toBeInstanceOf(Error)
+    expect(sendErr).not.toBeInstanceOf(MaybeSentError)
+
+    // Re-create file and verify same plain failure on draft upload
+    writeFileSync(disappearingPath, 'temporary-bytes-deleted-before-stream-reads')
+    let draftErr: unknown
+    try {
+      await upsertGmailDraftWithClient(account, gmail, {
+        ...basePayload,
+        attachments: [
+          {
+            id: 'a-vanish-draft',
+            filename: 'vanish-mid-upload.bin',
+            mimeType: 'application/octet-stream',
+            size: 43,
+            localPath: disappearingPath
+          }
+        ]
+      })
+    } catch (err) {
+      draftErr = err
+    }
+    expect(draftErr).toBeInstanceOf(Error)
+    expect(draftErr).not.toBeInstanceOf(MaybeSentError)
   })
 
   it('supplies a fresh readable stream when drafts.update returns 404 and falls back to drafts.create', async () => {

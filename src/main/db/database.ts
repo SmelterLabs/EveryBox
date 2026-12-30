@@ -2503,7 +2503,8 @@ export class GlassmailDB {
       'microsoft_cal_delta',
       'gcal_sync_state',
       'caldav_sync_state',
-      'ics_sync_state'
+      'ics_sync_state',
+      'gmail_secondary_bootstrap_pending'
     ]) {
       this.db
         .prepare("DELETE FROM kv_settings WHERE key = ?1 OR substr(key, 1, length(?1) + 1) = ?1 || ':'")
@@ -2808,7 +2809,8 @@ export class GlassmailDB {
         'microsoft_cal_delta',
         'gcal_sync_state',
         'caldav_sync_state',
-        'ics_sync_state'
+        'ics_sync_state',
+        'gmail_secondary_bootstrap_pending'
       ]) {
         this.db
           .prepare("DELETE FROM kv_settings WHERE key = ?1 OR substr(key, 1, length(?1) + 1) = ?1 || ':'")

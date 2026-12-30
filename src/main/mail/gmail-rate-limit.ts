@@ -313,21 +313,19 @@ export function getGmailQuotaPacerNowMs(): number {
 
 export class GmailQuotaPacer {
   private active = false
-  private tokens: number
-  private lastRefillMs: number
+  private entries: Array<{ at: number; units: number }> = []
+  private windowTotal = 0
   private blockedUntilMs = 0
   private chain: Promise<void> = Promise.resolve()
   private readonly capacity: number
-  private readonly refillPerMs: number
+  private readonly windowMs: number
 
   constructor(
     unitsPerMinute = GMAIL_PACED_UNITS_PER_MINUTE,
     windowMs = GMAIL_PACER_WINDOW_MS
   ) {
     this.capacity = unitsPerMinute
-    this.refillPerMs = unitsPerMinute / windowMs
-    this.tokens = unitsPerMinute
-    this.lastRefillMs = activePacerRuntime.now()
+    this.windowMs = windowMs
   }
 
   isActive(): boolean {
@@ -335,35 +333,38 @@ export class GmailQuotaPacer {
   }
 
   getAvailableTokens(): number {
-    this.refill(activePacerRuntime.now())
-    return this.tokens
+    this.prune(activePacerRuntime.now())
+    return Math.max(0, this.capacity - this.windowTotal)
   }
 
-  private refill(nowMs: number): void {
-    if (nowMs > this.lastRefillMs) {
-      const elapsed = nowMs - this.lastRefillMs
-      this.tokens = Math.min(this.capacity, this.tokens + elapsed * this.refillPerMs)
-      this.lastRefillMs = nowMs
+  private prune(nowMs: number): void {
+    const cutoff = nowMs - this.windowMs
+    let drop = 0
+    while (drop < this.entries.length && this.entries[drop].at <= cutoff) {
+      this.windowTotal -= this.entries[drop].units
+      drop += 1
+    }
+    if (drop > 0) {
+      this.entries.splice(0, drop)
+      if (this.windowTotal < 0) this.windowTotal = 0
     }
   }
 
   /**
-   * Activates adaptive pacing after a per-minute quota refusal, draining the bucket and
-   * recording any server-supplied Retry-After / cooldown floor.
+   * Activates adaptive sliding-window pacing after a per-minute quota refusal and records any
+   * server-supplied Retry-After / cooldown floor.
    */
   activateOnQuotaRefusal(waitUntilMs: number): void {
-    const nowMs = activePacerRuntime.now()
     this.active = true
-    this.tokens = 0
-    this.lastRefillMs = nowMs
     if (waitUntilMs > this.blockedUntilMs) {
       this.blockedUntilMs = waitUntilMs
     }
   }
 
   /**
-   * Waits for `units` quota tokens when the pacer is active. When inactive, returns immediately
-   * with zero delay so older higher-quota accounts are never pre-paced.
+   * Waits for `units` quota capacity inside a strict 60-second sliding window (`capacity` units
+   * max in any `[t, t + windowMs)` interval, even after an idle period). When inactive, returns
+   * immediately with zero delay so older higher-quota accounts are never pre-paced.
    */
   async acquire(units: number): Promise<void> {
     if (!this.active) return
@@ -375,17 +376,30 @@ export class GmailQuotaPacer {
         const waitMs = this.blockedUntilMs - nowMs
         await activePacerRuntime.sleep(waitMs)
         nowMs = activePacerRuntime.now()
-        this.lastRefillMs = Math.max(this.lastRefillMs, nowMs)
       }
-      this.refill(nowMs)
-      if (this.tokens < cost) {
-        const deficit = cost - this.tokens
-        const waitMs = Math.ceil(deficit / this.refillPerMs)
+
+      for (;;) {
+        this.prune(nowMs)
+        if (this.windowTotal + cost <= this.capacity) break
+        const needed = this.windowTotal + cost - this.capacity
+        let freed = 0
+        let releaseAt = nowMs + this.windowMs
+        for (const entry of this.entries) {
+          freed += entry.units
+          releaseAt = entry.at + this.windowMs
+          if (freed >= needed) break
+        }
+        const waitMs = Math.max(1, releaseAt - nowMs)
         await activePacerRuntime.sleep(waitMs)
         nowMs = activePacerRuntime.now()
-        this.refill(nowMs)
+        if (this.blockedUntilMs > nowMs) {
+          await activePacerRuntime.sleep(this.blockedUntilMs - nowMs)
+          nowMs = activePacerRuntime.now()
+        }
       }
-      this.tokens = Math.max(0, this.tokens - cost)
+
+      this.entries.push({ at: nowMs, units: cost })
+      this.windowTotal += cost
     }
     const next = this.chain.then(run, run)
     this.chain = next.catch(() => undefined)

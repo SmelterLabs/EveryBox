@@ -2345,13 +2345,24 @@ export class SyncManager {
       if (!remoteThreadId) throw new Error('Missing remote thread ID.')
 
       if (action === 'archive' || (action === 'move' && targetRole === 'archive')) {
-        await modifyGmailThread(auth, remoteThreadId, [], ['INBOX'])
+        await modifyGmailThread(auth, remoteThreadId, [], ['INBOX'], account.id)
       } else if (action === 'delete') {
         // Named one by one: the server can hold more of the conversation than is stored here
-        await trashGmailMessages(auth, messageRemoteIds.filter((id) => !id.startsWith('local-draft-')))
+        await trashGmailMessages(
+          auth,
+          messageRemoteIds.filter((id) => !id.startsWith('local-draft-')),
+          account.id
+        )
       } else if (action === 'trash' || (action === 'move' && targetRole === 'trash')) {
-        if (snap?.partial) await trashGmailMessages(auth, messageRemoteIds.filter((id) => !id.startsWith('local-draft-')))
-        else await trashGmailThread(auth, remoteThreadId)
+        if (snap?.partial) {
+          await trashGmailMessages(
+            auth,
+            messageRemoteIds.filter((id) => !id.startsWith('local-draft-')),
+            account.id
+          )
+        } else {
+          await trashGmailThread(auth, remoteThreadId, account.id)
+        }
       } else if (action === 'move' && targetRole === 'custom' && targetFolderName) {
         const targetFolder = this.db.getFolderByName(account.id, targetFolderName)
         if (!targetFolder?.remoteId) {
@@ -2368,21 +2379,21 @@ export class SyncManager {
             removeIds.push(sourceFolder.remoteId)
           }
         }
-        await modifyGmailThread(auth, remoteThreadId, [targetFolder.remoteId], removeIds)
-        if (snap?.keepInTrash?.length) await trashGmailMessages(auth, snap.keepInTrash)
+        await modifyGmailThread(auth, remoteThreadId, [targetFolder.remoteId], removeIds, account.id)
+        if (snap?.keepInTrash?.length) await trashGmailMessages(auth, snap.keepInTrash, account.id)
       } else if (action === 'move' && targetRole === 'inbox') {
-        await modifyGmailThread(auth, remoteThreadId, ['INBOX'], ['TRASH', 'SPAM'])
-        if (snap?.keepInTrash?.length) await trashGmailMessages(auth, snap.keepInTrash)
+        await modifyGmailThread(auth, remoteThreadId, ['INBOX'], ['TRASH', 'SPAM'], account.id)
+        if (snap?.keepInTrash?.length) await trashGmailMessages(auth, snap.keepInTrash, account.id)
       } else if (action === 'move' && targetRole === 'junk') {
-        await modifyGmailThread(auth, remoteThreadId, ['SPAM'], ['INBOX'])
+        await modifyGmailThread(auth, remoteThreadId, ['SPAM'], ['INBOX'], account.id)
       } else if (action === 'read') {
-        await modifyGmailThread(auth, remoteThreadId, [], ['UNREAD'])
+        await modifyGmailThread(auth, remoteThreadId, [], ['UNREAD'], account.id)
       } else if (action === 'unread') {
-        await modifyGmailThread(auth, remoteThreadId, ['UNREAD'], [])
+        await modifyGmailThread(auth, remoteThreadId, ['UNREAD'], [], account.id)
       } else if (action === 'star') {
-        await modifyGmailThread(auth, remoteThreadId, ['STARRED'], [])
+        await modifyGmailThread(auth, remoteThreadId, ['STARRED'], [], account.id)
       } else if (action === 'unstar') {
-        await modifyGmailThread(auth, remoteThreadId, [], ['STARRED'])
+        await modifyGmailThread(auth, remoteThreadId, [], ['STARRED'], account.id)
       }
       return
     }
