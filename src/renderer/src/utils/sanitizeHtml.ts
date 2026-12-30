@@ -1,5 +1,6 @@
 import DOMPurify from 'dompurify'
 import { isNestedTooDeep } from '../../../../packages/shared/src/css-nesting'
+import { isDesignedMarketingEmail } from './emailDarkMode'
 import { limitStyles } from './parseHtml'
 
 // DOMPurify validates ALLOWED_URI_REGEXP against non-URI HTML layout attributes as well
@@ -16,6 +17,13 @@ const STRICT_EMAIL_URI_REGEXP =
   /^(?:(?:https?|mailto|tel):|data:image\/(?:png|jpe?g|gif|webp|bmp|avif);base64,|cid:|#)/i
 
 const SAFE_CSS_URL = String.raw`(?:https?:|cid:|data:image\/(?:png|jpe?g|gif|webp|bmp|avif)[;,])`
+const UNSAFE_CSS_URL_RE = new RegExp(String.raw`url\((?!['"]?${SAFE_CSS_URL})`, 'gi')
+const DANGEROUS_CSS_HINT_RE =
+  /[\\<]|\/\*|@import|image-set|cross-fade|\bsrc\s*\(|expression\s*\(|behavior\s*:|-moz-binding\s*:|url\s*\(|:host|app-region/i
+const QUOTED_FORBIDDEN_STYLE_PROP_RE =
+  /^(?:--.*|position|z-index|top|right|bottom|left|inset.*|transform.*|translate|rotate|scale|float|offset.*)$/
+const QUOTED_STYLE_HINT_RE =
+  /(?:--|\b(?:position|z-index|top|right|bottom|left|inset|transform|translate|rotate|scale|float|offset|margin)|\\|\/\*)/i
 
 const URI_ATTRIBUTES = ['href', 'src', 'background', 'cite', 'poster']
 
@@ -25,6 +33,7 @@ export interface SanitizedEmailHtml {
   html: string
   remoteBlocked: boolean
   bodyAttrs: Record<string, string>
+  isDesigned: boolean
 }
 
 let hooksRegistered = false
@@ -38,6 +47,7 @@ let remotePolicy = { block: false, blocked: false }
 // text the browser will. An escaped quote, line break, bracket or semicolon is only ever text, so
 // it becomes a space: written out it would start or end a string, a block or a declaration.
 function decodeCssEscapes(css: string): string {
+  if (!css.includes('\\')) return css
   return css.replace(/\\(?:([0-9a-f]{1,6})[ \t\n\r\f]?|([\s\S])|$)/gi, (_match, hex?: string, char?: string) => {
     if (hex) {
       const code = parseInt(hex, 16)
@@ -49,6 +59,7 @@ function decodeCssEscapes(css: string): string {
 }
 
 function stripDangerousCss(css: string): string {
+  if (!DANGEROUS_CSS_HINT_RE.test(css)) return css
   return decodeCssEscapes(css)
     // Decoding can itself produce a backslash (`\5c 72` becomes `\72`), which the browser would
     // decode again into a letter the filters below never saw. Nothing legitimate needs one here.
@@ -70,7 +81,7 @@ function stripDangerousCss(css: string): string {
     // quadratic time on a long run of spaces
     .replace(/url\s*\(\s*(['"]?)\s*/gi, 'url($1')
     // Neutralize every CSS url(...) that is not a web or inline-image address
-    .replace(new RegExp(String.raw`url\((?!['"]?${SAFE_CSS_URL})`, 'gi'), 'url(blocked:')
+    .replace(UNSAFE_CSS_URL_RE, 'url(blocked:')
     // Web addresses as well while remote content is blocked for this message
     .replace(/url\((['"]?)https?:/gi, (match, quote: string) => {
       if (!remotePolicy.block) return match
@@ -329,8 +340,11 @@ function ensureHooks(): void {
       const styleAttr = node.getAttribute('style')
       if (styleAttr) {
         const css = stripDangerousCss(styleAttr)
-        if (isNestedTooDeep(css)) node.removeAttribute('style')
-        else node.setAttribute('style', css)
+        if (css.length > 8 && (css.includes('(') || css.includes('[') || css.includes('{')) && isNestedTooDeep(css)) {
+          node.removeAttribute('style')
+        } else if (css !== styleAttr) {
+          node.setAttribute('style', css)
+        }
       }
       for (const attr of URI_ATTRIBUTES) {
         const val = node.getAttribute(attr)
@@ -458,19 +472,29 @@ export function sanitizeQuotedHtml(rawHtml: string): string {
   const docEl = sanitizeToDocument(rawHtml, [...EMAIL_FORBIDDEN_TAGS, 'style', 'template', 'dialog'])
   const body = docEl.querySelector('body') || docEl
   body.querySelectorAll<HTMLElement>('[style]').forEach((el) => {
-    for (const name of Array.from(el.style)) {
-      const value = el.style.getPropertyValue(name)
+    const rawStyle = el.getAttribute('style')
+    if (!rawStyle) return
+    const hasMixedQuotes = rawStyle.includes('"') && rawStyle.includes("'")
+    if (!hasMixedQuotes && !QUOTED_STYLE_HINT_RE.test(rawStyle)) return
+
+    const style = el.style
+    let dirty = false
+    for (const name of Array.from(style)) {
+      const value = style.getPropertyValue(name)
       if (
-        /^(?:--.*|position|z-index|top|right|bottom|left|inset.*|transform.*|translate|rotate|scale|float|offset.*)$/.test(name) ||
+        QUOTED_FORBIDDEN_STYLE_PROP_RE.test(name) ||
         (name.startsWith('margin') && (value === '' || value.includes('-'))) ||
         // Written with an escape, it could read differently in another client
         value.includes('\\')
       ) {
-        el.style.removeProperty(name)
+        style.removeProperty(name)
+        dirty = true
       }
     }
-    if (el.style.cssText) el.setAttribute('style', el.style.cssText)
-    else el.removeAttribute('style')
+    if (dirty) {
+      if (style.cssText) el.setAttribute('style', style.cssText)
+      else el.removeAttribute('style')
+    }
   })
   return body.innerHTML
 }
@@ -481,18 +505,15 @@ export function sanitizeEmailHtml(
   rawHtml: string,
   { blockRemote = false } = {}
 ): SanitizedEmailHtml {
-  if (!rawHtml) return { html: '', remoteBlocked: false, bodyAttrs: {} }
+  if (!rawHtml) return { html: '', remoteBlocked: false, bodyAttrs: {}, isDesigned: false }
   remotePolicy = { block: blockRemote, blocked: false }
   const docEl = sanitizeToDocument(rawHtml, EMAIL_FORBIDDEN_TAGS)
 
   const headEl = docEl.querySelector('head')
   const bodyEl = docEl.querySelector('body') || docEl
 
-  const headStyles = headEl
-    ? Array.from(headEl.querySelectorAll('style'))
-        .map((s) => s.outerHTML)
-        .join('')
-    : ''
+  const headStyleEls = headEl ? Array.from(headEl.querySelectorAll('style')) : []
+  const headStyles = headStyleEls.map((s) => s.outerHTML).join('')
 
   const bodyAttrs: Record<string, string> = {}
   for (const attr of PRESERVED_BODY_ATTRS) {
@@ -511,8 +532,9 @@ export function sanitizeEmailHtml(
     }
   }
 
+  const isDesigned = isDesignedMarketingEmail(bodyEl, bodyAttrs, headStyleEls)
   const html = `${headStyles}${bodyEl.innerHTML}`
   const remoteBlocked = remotePolicy.blocked
   remotePolicy = { block: false, blocked: false }
-  return { html, remoteBlocked, bodyAttrs }
+  return { html, remoteBlocked, bodyAttrs, isDesigned }
 }

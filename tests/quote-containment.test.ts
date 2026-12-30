@@ -51,14 +51,14 @@ describe('quoted mail stays inside its own block', () => {
       '<tr><td style="padding:8px;border:1px solid #ccc;font-family:Georgia, serif;font-size:15px;color:#336699;text-align:center">Cell</td></tr>' +
       '</table><p style="margin:0 0 12px 0;font-weight:bold">Para</p><img src="cid:logo" width="120" style="display:block">'
     const quoted = buildQuotedMessageContext(message(html), 'Hello').bodyHtml
-    expect(quoted).toContain('width: 600px')
+    expect(quoted).toMatch(/width:\s*600px/)
     expect(quoted).toContain('background-color')
-    expect(quoted).toContain('padding: 8px')
-    expect(quoted).toContain('font-family: Georgia, serif')
-    expect(quoted).toContain('font-size: 15px')
-    expect(quoted).toContain('text-align: center')
-    expect(quoted).toMatch(/margin: 0(?:px)? 0(?:px)? 12px/)
-    expect(quoted).toContain('font-weight: bold')
+    expect(quoted).toMatch(/padding:\s*8px/)
+    expect(quoted).toMatch(/font-family:\s*Georgia, serif/)
+    expect(quoted).toMatch(/font-size:\s*15px/)
+    expect(quoted).toMatch(/text-align:\s*center/)
+    expect(quoted).toMatch(/margin:\s*0(?:px)? 0(?:px)? 12px/)
+    expect(quoted).toMatch(/font-weight:\s*bold/)
     expect(quoted).toContain('src="cid:logo"')
     expect(quoted).toContain('Cell')
   })

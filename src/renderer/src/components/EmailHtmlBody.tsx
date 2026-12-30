@@ -5,7 +5,6 @@ import { useAppStore } from '../store/useAppStore'
 import { ErrorBoundary } from './ErrorBoundary'
 import {
   clearEmailDarkModeOverrides,
-  detectDesignedMarketingEmailHtml,
   isDarkTheme,
   normalizeEmailDarkMode,
   resolveDarkModePalette,
@@ -236,13 +235,9 @@ const EmailHtmlContent: React.FC<EmailHtmlBodyProps> = ({
   const senderVouched = !!message?.senderVerified
   const blockRemote =
     !!settings?.privacy.blockRemoteImages && loadedHtml !== html && !(senderTrusted && senderVouched && !unsafeFolder)
-  const { html: sanitizedHtml, remoteBlocked, bodyAttrs } = useMemo(
+  const { html: sanitizedHtml, remoteBlocked, bodyAttrs, isDesigned: isDesignedEmail } = useMemo(
     () => sanitizeEmailHtml(html, { blockRemote }),
     [html, blockRemote]
-  )
-  const isDesignedEmail = useMemo(
-    () => detectDesignedMarketingEmailHtml(sanitizedHtml, bodyAttrs),
-    [sanitizedHtml, bodyAttrs]
   )
   const defaultLightCanvas = darkMode && isDesignedEmail
   const forceLightCanvas =

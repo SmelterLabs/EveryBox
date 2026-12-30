@@ -1,6 +1,8 @@
 // @vitest-environment jsdom
-import { describe, expect, it } from 'vitest'
-import { sanitizeEmailHtml } from '../src/renderer/src/utils/sanitizeHtml'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { detectDesignedMarketingEmailHtml } from '../src/renderer/src/utils/emailDarkMode'
+import { limitStyles } from '../src/renderer/src/utils/parseHtml'
+import { sanitizeEmailHtml, sanitizeQuotedHtml } from '../src/renderer/src/utils/sanitizeHtml'
 
 function parse(html: string): HTMLElement {
   const root = document.createElement('div')
@@ -281,5 +283,128 @@ describe('sanitizeEmailHtml: CSS comments', () => {
     const start = performance.now()
     sanitizeEmailHtml(`<p style="${style}color:red">x</p>`)
     expect(performance.now() - start).toBeLessThan(2000)
+  })
+})
+
+describe('limitStyles fast pre-screen vs deep-nesting enforcement', () => {
+  afterEach(() => {
+    vi.restoreAllMocks()
+  })
+
+  it('skips DOMParser for ordinary emails with safe <style> blocks and repeated inline styles', () => {
+    const parseSpy = vi.spyOn(DOMParser.prototype, 'parseFromString')
+    const ordinaryOutlookHtml = `
+      <html>
+        <head>
+          <style media="(min-width: 600px)">
+            p.MsoNormal { margin: 0; font-family: "Calibri", sans-serif; color: rgb(31, 73, 125); }
+            @media (max-width: 600px) { .wrap { width: calc(100% - (2 * (4px + 2px))); } }
+          </style>
+        </head>
+        <body style="margin:0;background-color:#ffffff">
+          <img sizes="(max-width: 600px) 100vw, 600px" src="cid:banner" />
+          ${Array.from(
+            { length: 100 },
+            (_, i) =>
+              `<p class="MsoNormal" style="font-size:11.0pt;font-family:&quot;Calibri&quot;,sans-serif;color:rgb(31,73,125)">Row ${i}</p>`
+          ).join('')}
+        </body>
+      </html>
+    `
+    expect(limitStyles(ordinaryOutlookHtml)).toBe(ordinaryOutlookHtml)
+    expect(parseSpy).not.toHaveBeenCalled()
+  })
+
+  it('falls back to DOMParser and neutralizes deeply nested or entity-obfuscated styles', () => {
+    const parseSpy = vi.spyOn(DOMParser.prototype, 'parseFromString')
+    const hostileCases = [
+      `<style>p{color:${'color-mix(in srgb,'.repeat(20)}}</style><p>Hi</p>`,
+      `<style>${'.a{'.repeat(50)}${'}'.repeat(50)}</style><p>Hi</p>`,
+      `<p style="color:${'color-mix(in srgb,'.repeat(20)}">Hi</p>`,
+      `<p style="color:${'color-mix&#40;in srgb,'.repeat(20)}">Hi</p>`,
+      `<p style="color:${'color-mix&lpar;in srgb,'.repeat(20)}">Hi</p>`,
+      `<style title="a>b">p{color:${'color-mix(in srgb,'.repeat(20)}}</style><p>Hi</p>`,
+      `<img sizes="${'(not '.repeat(20)}" alt="Hi" />`,
+      `<svg><style>p{color:${'color-mix&#40;in srgb,'.repeat(20)}}</style></svg><p>Hi</p>`
+    ]
+    for (const html of hostileCases) {
+      parseSpy.mockClear()
+      const limited = limitStyles(html)
+      expect(parseSpy).toHaveBeenCalledTimes(1)
+      expect(limited).not.toBe(html)
+      expect(limited).not.toMatch(/<style|[\s"']style\s*=/i)
+    }
+  })
+
+  it('keeps clean inline styles untouched in sanitizeQuotedHtml while still stripping unsafe properties', () => {
+    const html =
+      '<p id="clean" style="font-family:&quot;Calibri&quot;,sans-serif;color:#1F497D">Clean</p>' +
+      '<div id="dirty" style="position:absolute;top:0;color:#222222">Moved</div>' +
+      '<p id="neg-margin" style="margin-top:-200px;color:#333333">Shifted</p>' +
+      '<p id="pos-margin" style="margin:0 0 8px 0;color:#333333">Normal margin</p>'
+    const out = sanitizeQuotedHtml(html)
+    const root = document.createElement('div')
+    root.innerHTML = out
+
+    expect(root.querySelector('#clean')?.getAttribute('style')).toBe('font-family:"Calibri",sans-serif;color:#1F497D')
+    expect(root.querySelector('#pos-margin')?.getAttribute('style')).toBe('margin:0 0 8px 0;color:#333333')
+    const dirtyStyle = root.querySelector('#dirty')?.getAttribute('style') || ''
+    expect(dirtyStyle).not.toMatch(/position|top/i)
+    expect(dirtyStyle).toContain('color')
+    const negStyle = root.querySelector('#neg-margin')?.getAttribute('style') || ''
+    expect(negStyle).not.toMatch(/margin/i)
+    expect(negStyle).toContain('color')
+  })
+})
+
+describe('sanitizeEmailHtml single-pass isDesigned detection parity', () => {
+  afterEach(() => {
+    vi.restoreAllMocks()
+  })
+
+  it.each<[string, string, boolean, boolean?]>([
+    ['plain correspondence', '<div class="WordSection1"><p class="MsoNormal" style="color:#111">Thanks!</p></div>', false],
+    ['single transparent data table', '<table><tr><td>Q1</td><td>$100</td></tr></table>', false],
+    [
+      'newsletter with body bgcolor and table',
+      '<html><body bgcolor="#f4f4f4"><table><tr><td>Digest</td></tr></table></body></html>',
+      true
+    ],
+    [
+      'newsletter with <head><style> light body background and photo',
+      '<html><head><style>body { background-color: #ffffff; }</style></head><body><img src="cid:hero" width="600" height="200" /></body></html>',
+      true
+    ],
+    [
+      'body light background with only 1x1 tracking pixel',
+      '<html><body bgcolor="#ffffff"><p>Short note</p><img src="cid:px" width="1" height="1" /></body></html>',
+      false
+    ],
+    [
+      'nested tables with light card surface',
+      '<table width="600"><tr><td><table><tr><td bgcolor="#ffffff">Card</td></tr></table></td></tr></table>',
+      true
+    ],
+    [
+      'multi-column presentation table with light surface',
+      '<table role="presentation"><tr><td bgcolor="#ffffff">Left</td><td>Right</td></tr></table>',
+      true
+    ],
+    [
+      'hero background image banner (images allowed)',
+      '<table><tr><td style="background-image: url(https://cdn.example.com/hero.jpg);">Hero</td></tr></table>',
+      true,
+      false
+    ],
+    [
+      'hero background image banner (remote images blocked)',
+      '<table><tr><td style="background-image: url(https://cdn.example.com/hero.jpg);">Hero</td></tr></table>',
+      false,
+      true
+    ]
+  ])('matches detectDesignedMarketingEmailHtml for %s', (_label, rawHtml, expected, blockRemote = false) => {
+    const result = sanitizeEmailHtml(rawHtml, { blockRemote })
+    expect(result.isDesigned).toBe(expected)
+    expect(result.isDesigned).toBe(detectDesignedMarketingEmailHtml(result.html, result.bodyAttrs))
   })
 })

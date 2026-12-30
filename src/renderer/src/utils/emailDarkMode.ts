@@ -904,14 +904,15 @@ function parsePixelWidth(el: HTMLElement): number {
  */
 export function isDesignedMarketingEmail(
   root: HTMLElement,
-  bodyAttrs?: Record<string, string>
+  bodyAttrs?: Record<string, string>,
+  extraStyles?: Iterable<HTMLStyleElement>
 ): boolean {
   const view = root.ownerDocument.defaultView
 
   // 1. Check document/body explicit light canvas background
   let hasBodyLightBg = false
   if (bodyAttrs?.bgcolor) {
-    const c = parseCssColor(bodyAttrs.bgcolor, true)
+    const c = parseCssColorInternal(bodyAttrs.bgcolor, true)
     if (c && c.a > 0 && relativeLuminance(c) >= LIGHT_SURFACE_LUMINANCE) hasBodyLightBg = true
   }
   if (!hasBodyLightBg && bodyAttrs?.style) {
@@ -930,9 +931,9 @@ export function isDesignedMarketingEmail(
       (bodyAttrs?.style && REAL_BG_IMAGE_URL_RE.test(bodyAttrs.style))
   )
 
-  // Check <style> blocks for explicit light body/.email-root background or url() hero banners
-  const styles = root.querySelectorAll('style')
-  for (const styleEl of styles) {
+  // Check <style> blocks (including any <head><style> passed from an already-parsed document)
+  // for explicit light body/.email-root background or url() hero banners
+  const inspectStyleElement = (styleEl: HTMLStyleElement): void => {
     const css = styleEl.textContent || ''
     if (!hasBodyLightBg) {
       const rootRuleMatch = css.match(/(?:\.email-root|\bbody\b)\s*\{([^{}]+)\}/i)
@@ -946,6 +947,16 @@ export function isDesignedMarketingEmail(
     }
   }
 
+  if (extraStyles) {
+    for (const styleEl of extraStyles) {
+      inspectStyleElement(styleEl)
+    }
+  }
+  const styles = root.querySelectorAll('style')
+  for (const styleEl of styles) {
+    inspectStyleElement(styleEl)
+  }
+
   let tableCount = 0
   let hasNestedTables = false
   let hasPresentationOrSizedTable = false
@@ -955,7 +966,7 @@ export function isDesignedMarketingEmail(
 
   const stack: Array<{ el: HTMLElement; tableDepth: number }> = []
   for (let child = root.firstElementChild; child; child = child.nextElementSibling) {
-    if (child instanceof HTMLElement) stack.push({ el: child, tableDepth: 0 })
+    if (child.nodeType === 1) stack.push({ el: child as HTMLElement, tableDepth: 0 })
   }
 
   while (stack.length > 0) {
@@ -970,6 +981,7 @@ export function isDesignedMarketingEmail(
           imageCount++
         }
       }
+      if (hasBodyLightBg && imageCount >= 1) return true
       continue
     }
 
@@ -979,54 +991,80 @@ export function isDesignedMarketingEmail(
       if (tableDepth > 0) hasNestedTables = true
       nextTableDepth = tableDepth + 1
       if (
-        el.getAttribute('role') === 'presentation' ||
-        el.hasAttribute('cellpadding') ||
-        el.hasAttribute('cellspacing') ||
-        parsePixelWidth(el) >= 400
+        !hasPresentationOrSizedTable &&
+        (el.getAttribute('role') === 'presentation' ||
+          el.hasAttribute('cellpadding') ||
+          el.hasAttribute('cellspacing') ||
+          parsePixelWidth(el) >= 400)
       ) {
         hasPresentationOrSizedTable = true
       }
-    } else if (tag === 'TR') {
+    } else if (tag === 'TR' && !hasMultiColumnRow) {
       let cellCount = 0
       for (let c = el.firstElementChild; c; c = c.nextElementSibling) {
-        if (c.tagName === 'TD' || c.tagName === 'TH') cellCount++
+        if (c.tagName === 'TD' || c.tagName === 'TH') {
+          cellCount++
+          if (cellCount >= 2) {
+            hasMultiColumnRow = true
+            break
+          }
+        }
       }
-      if (cellCount >= 2) hasMultiColumnRow = true
     }
 
-    if (!hasHeroBgImage && hasElementBackgroundImage(el, null)) {
-      hasHeroBgImage = true
+    const rawStyle = el.getAttribute('style')
+    if (!hasHeroBgImage) {
+      const bgAttr = el.getAttribute('background')
+      if (bgAttr && bgAttr.trim() && !/^blocked:/i.test(bgAttr.trim())) {
+        hasHeroBgImage = true
+      } else if (rawStyle && REAL_BG_IMAGE_URL_RE.test(rawStyle)) {
+        hasHeroBgImage = true
+      }
     }
 
-    if (tag === 'TABLE' || tag === 'TD' || tag === 'TH' || tag === 'DIV' || tag === 'SECTION' || tag === 'HEADER' || tag === 'FOOTER') {
-      const ownBg = readElementOwnBackground(el, null)
+    if (
+      tag === 'TABLE' ||
+      tag === 'TD' ||
+      tag === 'TH' ||
+      tag === 'DIV' ||
+      tag === 'SECTION' ||
+      tag === 'HEADER' ||
+      tag === 'FOOTER'
+    ) {
+      let ownBg: RGBA | null = null
+      if (rawStyle) {
+        ownBg = readElementOwnBackground(el, null)
+      } else {
+        const bgcolorAttr = el.getAttribute('bgcolor')
+        if (bgcolorAttr) {
+          const fromAttr = parseCssColorInternal(bgcolorAttr, true)
+          if (fromAttr && fromAttr.a > 0) ownBg = fromAttr
+        }
+      }
       if (ownBg && ownBg.a > 0 && relativeLuminance(ownBg) >= LIGHT_SURFACE_LUMINANCE) {
         lightSurfaceCount++
       }
     }
 
+    // All counters/flags are monotonically non-decreasing: short-circuit once any
+    // designed-marketing condition is satisfied instead of walking the remaining DOM.
+    if (
+      (hasBodyLightBg && (tableCount >= 1 || lightSurfaceCount >= 1 || imageCount >= 1 || hasHeroBgImage)) ||
+      (hasHeroBgImage && (lightSurfaceCount >= 1 || tableCount >= 1)) ||
+      (hasNestedTables && lightSurfaceCount >= 1) ||
+      (hasMultiColumnRow && lightSurfaceCount >= 1 && (hasPresentationOrSizedTable || tableCount >= 2 || imageCount >= 1)) ||
+      (hasPresentationOrSizedTable && lightSurfaceCount >= 2)
+    ) {
+      return true
+    }
+
     for (let child = el.firstElementChild; child; child = child.nextElementSibling) {
-      if (child instanceof HTMLElement) {
-        stack.push({ el: child, tableDepth: nextTableDepth })
+      if (child.nodeType === 1) {
+        stack.push({ el: child as HTMLElement, tableDepth: nextTableDepth })
       }
     }
   }
 
-  if (hasBodyLightBg && (tableCount >= 1 || lightSurfaceCount >= 1 || imageCount >= 1 || hasHeroBgImage)) {
-    return true
-  }
-  if (hasHeroBgImage && (lightSurfaceCount >= 1 || tableCount >= 1)) {
-    return true
-  }
-  if (hasNestedTables && lightSurfaceCount >= 1) {
-    return true
-  }
-  if (hasMultiColumnRow && lightSurfaceCount >= 1 && (hasPresentationOrSizedTable || tableCount >= 2 || imageCount >= 1)) {
-    return true
-  }
-  if (hasPresentationOrSizedTable && lightSurfaceCount >= 2) {
-    return true
-  }
   return false
 }
 
