@@ -4,11 +4,13 @@ import type { Message } from '../../../shared/types'
 import { useAppStore } from '../store/useAppStore'
 import { ErrorBoundary } from './ErrorBoundary'
 import {
+  clearEmailDarkModeOverrides,
   detectDesignedMarketingEmailHtml,
   isDarkTheme,
   normalizeEmailDarkMode,
   resolveDarkModePalette,
-  rgbToCss
+  rgbToCss,
+  type DarkModePalette
 } from '../utils/emailDarkMode'
 import {
   formatLinkPreviewTitle,
@@ -51,103 +53,16 @@ function applyBodyAttrsToRoot(emailRoot: HTMLElement, bodyAttrs: Record<string, 
   }
 }
 
-export interface EmailBodyContextMenuInfo {
-  x: number
-  y: number
-  selectedText: string
-  linkUrl: string | null
-}
+function buildEmailBaseStyles(forceLightCanvas: boolean, palette: DarkModePalette | null): string {
+  const hostColor = forceLightCanvas ? '#1f2937' : palette ? rgbToCss(palette.text) : 'var(--text-primary)'
+  const linkColor = forceLightCanvas ? '#1d4ed8' : palette ? rgbToCss(palette.accentText) : 'var(--accent-text)'
+  const subtleBorder = forceLightCanvas
+    ? 'rgba(15, 23, 42, 0.16)'
+    : palette
+      ? rgbToCss(palette.border)
+      : 'var(--border-strong)'
 
-interface EmailHtmlBodyProps {
-  html: string
-  /** The message shown; its sender is matched against the trusted image senders in privacy settings */
-  message?: Pick<Message, 'from'> & Partial<Pick<Message, 'folderRole' | 'senderVerified'>>
-  scale?: number
-  fontFamily?: string
-  className?: string
-  onBodyContextMenu?: (info: EmailBodyContextMenuInfo) => void
-}
-
-// If a message cannot be shown, only its own place says so: the list and the rest of the window
-// stay usable, so the person can move on or delete it
-export const EmailHtmlBody: React.FC<EmailHtmlBodyProps> = (props) => (
-  <ErrorBoundary paneName="This message" resetKey={props.html}>
-    <EmailHtmlContent {...props} />
-  </ErrorBoundary>
-)
-
-const EmailHtmlContent: React.FC<EmailHtmlBodyProps> = ({
-  html,
-  message,
-  scale = 1,
-  fontFamily = '"Segoe UI Variable", "Segoe UI", -apple-system, BlinkMacSystemFont, sans-serif',
-  className = 'mt-4',
-  onBodyContextMenu
-}) => {
-  const hostRef = useRef<HTMLDivElement | null>(null)
-  const shadowRef = useRef<ShadowRoot | null>(null)
-  const contextMenuCbRef = useRef(onBodyContextMenu)
-  contextMenuCbRef.current = onBodyContextMenu
-  const { settings, saveSettings } = useAppStore()
-  // "Load images" is for this message as shown now, so it is remembered against its html
-  const [loadedHtml, setLoadedHtml] = useState<string | null>(null)
-  // Per-message light/dark canvas override in dark mode, remembered against the current message html
-  const [canvasOverride, setCanvasOverride] = useState<{ html: string; mode: 'light' | 'dark' } | null>(null)
-  const resolvedTheme =
-    settings?.theme ||
-    (typeof document !== 'undefined' ? document.documentElement.getAttribute('data-theme') : null) ||
-    'dark'
-  const uiTheme = settings?.uiTheme || 'everybox'
-  const darkMode = isDarkTheme(resolvedTheme)
-  const senderAddress = (message?.from.email || '').trim().toLowerCase()
-  const senderDomain = senderAddress.slice(senderAddress.lastIndexOf('@') + 1)
-  const senderTrusted =
-    !!senderAddress &&
-    !!settings?.privacy.trustedImageSenders.some((entry) => {
-      const trusted = entry.trim().toLowerCase()
-      return trusted === senderAddress || trusted === senderDomain
-    })
-  // Anyone can write a trusted address into From, so it counts only when the receiving server
-  // vouched for it at sync, and never in Junk or Trash.
-  const unsafeFolder = message?.folderRole === 'junk' || message?.folderRole === 'trash'
-  const senderVouched = !!message?.senderVerified
-  const blockRemote =
-    !!settings?.privacy.blockRemoteImages && loadedHtml !== html && !(senderTrusted && senderVouched && !unsafeFolder)
-  const { html: sanitizedHtml, remoteBlocked, bodyAttrs } = useMemo(
-    () => sanitizeEmailHtml(html, { blockRemote }),
-    [html, blockRemote]
-  )
-  const isDesignedEmail = useMemo(
-    () => detectDesignedMarketingEmailHtml(sanitizedHtml, bodyAttrs),
-    [sanitizedHtml, bodyAttrs]
-  )
-  const defaultLightCanvas = darkMode && isDesignedEmail
-  const forceLightCanvas =
-    darkMode && (canvasOverride?.html === html ? canvasOverride.mode === 'light' : defaultLightCanvas)
-
-  useEffect(() => {
-    const host = hostRef.current
-    if (!host) return
-    const shadow = shadowRef.current || host.shadowRoot || host.attachShadow({ mode: 'open' })
-    shadowRef.current = shadow
-
-    // Resolve theme CSS variables from documentElement before mutating host inline styles
-    // or populating shadow.innerHTML so we never force a post-parse style/layout flush on
-    // the shadow tree.
-    const paletteRoot = host.ownerDocument.documentElement || host
-    const palette = darkMode && !forceLightCanvas ? resolveDarkModePalette(paletteRoot, resolvedTheme) : null
-
-    host.style.setProperty('--email-font-family', fontFamily)
-    const hostColor = forceLightCanvas ? '#1f2937' : palette ? rgbToCss(palette.text) : 'var(--text-primary)'
-    const linkColor = forceLightCanvas ? '#1d4ed8' : palette ? rgbToCss(palette.accentText) : 'var(--accent-text)'
-    const subtleBorder = forceLightCanvas
-      ? 'rgba(15, 23, 42, 0.16)'
-      : palette
-        ? rgbToCss(palette.border)
-        : 'var(--border-strong)'
-
-    shadow.innerHTML = `
-      <style data-everybox-base-style>
+  return `
         :host {
           display: block;
           color: ${hostColor};
@@ -241,11 +156,132 @@ const EmailHtmlContent: React.FC<EmailHtmlBodyProps> = ({
             display: none !important;
           }
         }
-      </style>
-      <div class="email-root">${sanitizedHtml}</div>
-    `
+      `
+}
 
+interface EmailPresentationState {
+  fontFamily: string
+  resolvedTheme: string
+  uiTheme: string
+  darkMode: boolean
+  forceLightCanvas: boolean
+}
+
+function getPresentationKey(p: EmailPresentationState): string {
+  return `${p.fontFamily}\0${p.resolvedTheme}\0${p.uiTheme}\0${p.darkMode ? '1' : '0'}\0${p.forceLightCanvas ? '1' : '0'}`
+}
+
+export interface EmailBodyContextMenuInfo {
+  x: number
+  y: number
+  selectedText: string
+  linkUrl: string | null
+}
+
+interface EmailHtmlBodyProps {
+  html: string
+  /** The message shown; its sender is matched against the trusted image senders in privacy settings */
+  message?: Pick<Message, 'from'> & Partial<Pick<Message, 'folderRole' | 'senderVerified'>>
+  scale?: number
+  fontFamily?: string
+  className?: string
+  onBodyContextMenu?: (info: EmailBodyContextMenuInfo) => void
+}
+
+// If a message cannot be shown, only its own place says so: the list and the rest of the window
+// stay usable, so the person can move on or delete it
+export const EmailHtmlBody: React.FC<EmailHtmlBodyProps> = (props) => (
+  <ErrorBoundary paneName="This message" resetKey={props.html}>
+    <EmailHtmlContent {...props} />
+  </ErrorBoundary>
+)
+
+const EmailHtmlContent: React.FC<EmailHtmlBodyProps> = ({
+  html,
+  message,
+  scale = 1,
+  fontFamily = '"Segoe UI Variable", "Segoe UI", -apple-system, BlinkMacSystemFont, sans-serif',
+  className = 'mt-4',
+  onBodyContextMenu
+}) => {
+  const hostRef = useRef<HTMLDivElement | null>(null)
+  const shadowRef = useRef<ShadowRoot | null>(null)
+  const baseStyleRef = useRef<HTMLStyleElement | null>(null)
+  const emailRootRef = useRef<HTMLElement | null>(null)
+  const appliedPresentationKeyRef = useRef<string | null>(null)
+  const contextMenuCbRef = useRef(onBodyContextMenu)
+  contextMenuCbRef.current = onBodyContextMenu
+  const { settings, saveSettings } = useAppStore()
+  // "Load images" is for this message as shown now, so it is remembered against its html
+  const [loadedHtml, setLoadedHtml] = useState<string | null>(null)
+  // Per-message light/dark canvas override in dark mode, remembered against the current message html
+  const [canvasOverride, setCanvasOverride] = useState<{ html: string; mode: 'light' | 'dark' } | null>(null)
+  const resolvedTheme =
+    settings?.theme ||
+    (typeof document !== 'undefined' ? document.documentElement.getAttribute('data-theme') : null) ||
+    'dark'
+  const uiTheme = settings?.uiTheme || 'everybox'
+  const darkMode = isDarkTheme(resolvedTheme)
+  const senderAddress = (message?.from.email || '').trim().toLowerCase()
+  const senderDomain = senderAddress.slice(senderAddress.lastIndexOf('@') + 1)
+  const senderTrusted =
+    !!senderAddress &&
+    !!settings?.privacy.trustedImageSenders.some((entry) => {
+      const trusted = entry.trim().toLowerCase()
+      return trusted === senderAddress || trusted === senderDomain
+    })
+  // Anyone can write a trusted address into From, so it counts only when the receiving server
+  // vouched for it at sync, and never in Junk or Trash.
+  const unsafeFolder = message?.folderRole === 'junk' || message?.folderRole === 'trash'
+  const senderVouched = !!message?.senderVerified
+  const blockRemote =
+    !!settings?.privacy.blockRemoteImages && loadedHtml !== html && !(senderTrusted && senderVouched && !unsafeFolder)
+  const { html: sanitizedHtml, remoteBlocked, bodyAttrs } = useMemo(
+    () => sanitizeEmailHtml(html, { blockRemote }),
+    [html, blockRemote]
+  )
+  const isDesignedEmail = useMemo(
+    () => detectDesignedMarketingEmailHtml(sanitizedHtml, bodyAttrs),
+    [sanitizedHtml, bodyAttrs]
+  )
+  const defaultLightCanvas = darkMode && isDesignedEmail
+  const forceLightCanvas =
+    darkMode && (canvasOverride?.html === html ? canvasOverride.mode === 'light' : defaultLightCanvas)
+
+  const presentationRef = useRef<EmailPresentationState>({
+    fontFamily,
+    resolvedTheme,
+    uiTheme,
+    darkMode,
+    forceLightCanvas
+  })
+  presentationRef.current = { fontFamily, resolvedTheme, uiTheme, darkMode, forceLightCanvas }
+
+  // Content effect: builds Shadow DOM once per sanitized message body and runs content transforms.
+  useEffect(() => {
+    const host = hostRef.current
+    if (!host) return
+    const shadow = shadowRef.current || host.shadowRoot || host.attachShadow({ mode: 'open' })
+    shadowRef.current = shadow
+
+    const pres = presentationRef.current
+    // Resolve theme CSS variables from documentElement before mutating host inline styles
+    // or populating shadow.innerHTML so we never force a post-parse style/layout flush on
+    // the shadow tree.
+    const paletteRoot = host.ownerDocument.documentElement || host
+    const palette = pres.darkMode && !pres.forceLightCanvas
+      ? resolveDarkModePalette(paletteRoot, pres.resolvedTheme)
+      : null
+
+    host.style.setProperty('--email-font-family', pres.fontFamily)
+
+    shadow.innerHTML = `<style data-everybox-base-style>${buildEmailBaseStyles(pres.forceLightCanvas, palette)}</style><div class="email-root">${sanitizedHtml}</div>`
+
+    const baseStyle = shadow.querySelector('style[data-everybox-base-style]') as HTMLStyleElement | null
     const emailRoot = shadow.querySelector('.email-root') as HTMLElement | null
+    baseStyleRef.current = baseStyle
+    emailRootRef.current = emailRoot
+
     if (emailRoot) {
       applyBodyAttrsToRoot(emailRoot, bodyAttrs)
       linkifyElement(emailRoot)
@@ -268,6 +304,8 @@ const EmailHtmlContent: React.FC<EmailHtmlBodyProps> = ({
       }
       collapseQuotedReplies(emailRoot)
     }
+
+    appliedPresentationKeyRef.current = getPresentationKey(pres)
 
     const onClick = (e: Event) => {
       const target = e.target as HTMLElement | null
@@ -314,7 +352,36 @@ const EmailHtmlContent: React.FC<EmailHtmlBodyProps> = ({
       shadow.removeEventListener('auxclick', onClick)
       shadow.removeEventListener('contextmenu', onContextMenu)
     }
-  }, [sanitizedHtml, bodyAttrs, fontFamily, resolvedTheme, uiTheme, darkMode, forceLightCanvas])
+  }, [sanitizedHtml, bodyAttrs])
+
+  // Theme/presentation effect: updates shadow <style> and dark-mode overrides in place without
+  // tearing down shadow.innerHTML, preserving expanded quotes, selection, and scroll position.
+  useEffect(() => {
+    const host = hostRef.current
+    const baseStyle = baseStyleRef.current
+    const emailRoot = emailRootRef.current
+    if (!host || !baseStyle || !emailRoot) return
+
+    const nextKey = getPresentationKey({ fontFamily, resolvedTheme, uiTheme, darkMode, forceLightCanvas })
+    if (appliedPresentationKeyRef.current === nextKey) return
+
+    const paletteRoot = host.ownerDocument.documentElement || host
+    const palette = darkMode && !forceLightCanvas ? resolveDarkModePalette(paletteRoot, resolvedTheme) : null
+
+    host.style.setProperty('--email-font-family', fontFamily)
+    const nextCss = buildEmailBaseStyles(forceLightCanvas, palette)
+    if (baseStyle.textContent !== nextCss) {
+      baseStyle.textContent = nextCss
+    }
+
+    if (palette) {
+      normalizeEmailDarkMode(emailRoot, palette)
+    } else {
+      clearEmailDarkModeOverrides(emailRoot)
+    }
+
+    appliedPresentationKeyRef.current = nextKey
+  }, [fontFamily, resolvedTheme, uiTheme, darkMode, forceLightCanvas])
 
   return (
     <div className={`${className} relative`}>

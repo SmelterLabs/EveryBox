@@ -1690,6 +1690,67 @@ function resolveComputedForeground(
   return { fgRgba: fromComputed, rawColor: fromComputed }
 }
 
+interface OriginalInlineStyleEntry {
+  el: HTMLElement
+  prop: string
+  originalValue: string
+  originalPriority: string
+}
+
+interface QueuedStyleWrite {
+  el: HTMLElement
+  prop: string
+  value: string
+}
+
+interface RootDarkModeState {
+  applied: boolean
+  paletteKey: string
+  originals: OriginalInlineStyleEntry[]
+  cachedWrites: QueuedStyleWrite[]
+  adjustedCount: number
+  firstChild: Element | null
+}
+
+const rootDarkModeState = new WeakMap<HTMLElement, RootDarkModeState>()
+
+function getPaletteSignature(palette: DarkModePalette): string {
+  return `${packRgb(palette.bg)}:${packRgb(palette.text)}:${packRgb(palette.mutedText)}:${packRgb(palette.accentText)}:${packRgb(palette.border)}`
+}
+
+function isRootDarkModeCacheValid(root: HTMLElement, state: RootDarkModeState): boolean {
+  if (state.cachedWrites.length > 0) {
+    return root.contains(state.cachedWrites[0].el)
+  }
+  return root.firstElementChild === state.firstChild
+}
+
+/**
+ * Restores every inline style property modified by `normalizeEmailDarkMode` under `root`
+ * back to its exact original inline value and priority. Retains the cached dark-mode
+ * writes in a WeakMap keyed by `root` so toggling back to dark mode with the same
+ * palette replays instantly without re-walking the DOM or re-reading computed styles.
+ *
+ * Returns the number of restored style properties.
+ */
+export function clearEmailDarkModeOverrides(root: HTMLElement): number {
+  const state = rootDarkModeState.get(root)
+  if (!state || !state.applied) return 0
+
+  const { originals } = state
+  for (let i = 0; i < originals.length; i++) {
+    const { el, prop, originalValue, originalPriority } = originals[i]
+    if (originalValue) {
+      el.style.setProperty(prop, originalValue, originalPriority)
+    } else {
+      el.style.removeProperty(prop)
+    }
+  }
+
+  state.applied = false
+  return originals.length
+}
+
 /**
  * Walks an email's rendered DOM inside its Shadow DOM in dark mode and fixes
  * unreadable foreground/background combinations (both white-on-white cards and
@@ -1701,7 +1762,11 @@ function resolveComputedForeground(
  *   Phase 1 performs all reads (computed styles, cached inline styles, luminance/contrast,
  *           and border visibility checks) with ZERO DOM mutations so Blink never triggers
  *           forced synchronous layouts mid-walk.
- *   Phase 2 applies all queued `!important` style writes in one contiguous batch.
+ *   Phase 2 records each modified element's original inline value/priority into a WeakMap
+ *           and applies all queued `!important` style writes in one contiguous batch.
+ *
+ * Re-applying the same palette after `clearEmailDarkModeOverrides` replays the cached
+ * writes directly without re-walking the DOM.
  *
  * Uses an iterative stack with no arbitrary node cap so long threads stay
  * readable all the way to the bottom.
@@ -1709,6 +1774,30 @@ function resolveComputedForeground(
  * Returns the number of elements whose color was adjusted.
  */
 export function normalizeEmailDarkMode(root: HTMLElement, palette: DarkModePalette): number {
+  const paletteKey = getPaletteSignature(palette)
+  const existing = rootDarkModeState.get(root)
+  if (existing) {
+    if (isRootDarkModeCacheValid(root, existing)) {
+      if (existing.applied && existing.paletteKey === paletteKey) {
+        return existing.adjustedCount
+      }
+      if (!existing.applied && existing.paletteKey === paletteKey) {
+        const { cachedWrites } = existing
+        for (let i = 0; i < cachedWrites.length; i++) {
+          const { el, prop, value } = cachedWrites[i]
+          el.style.setProperty(prop, value, 'important')
+        }
+        existing.applied = true
+        return existing.adjustedCount
+      }
+      if (existing.applied) {
+        clearEmailDarkModeOverrides(root)
+      }
+    } else {
+      rootDarkModeState.delete(root)
+    }
+  }
+
   const view = root.ownerDocument.defaultView
   const cssAnalysis = analyzeEmailStylesheets(root, view)
   const adjustCache = getPaletteAdjustCache(palette)
@@ -1754,7 +1843,10 @@ export function normalizeEmailDarkMode(root: HTMLElement, palette: DarkModePalet
     } = stack.pop()!
     const tag = el.tagName
     if (SKIP_TAGS.has(tag)) continue
+    // Never mutate EveryBox's own quote-collapse toggle button (styled by the shadow base stylesheet)
+    if (el.classList.contains('eb-quote-toggle')) continue
 
+    const isQuoteContent = el.classList.contains('eb-quote-content')
     const isTable = tag === 'TABLE'
     const nextInsideBorderedTable = isTable ? insideBorderedTable || hasLegacyTableBorderAttr(el) : insideBorderedTable
     const isBorderedTableCell = nextInsideBorderedTable && (isTable || tag === 'TD' || tag === 'TH')
@@ -1766,7 +1858,7 @@ export function normalizeEmailDarkMode(root: HTMLElement, palette: DarkModePalet
       FAST_PATH_SAFE_TAGS.has(tag) &&
       !isBorderedTableCell &&
       !el.hasAttribute('hidden') &&
-      !el.classList.contains('eb-quote-content')
+      !isQuoteContent
 
     let parsedInline: ParsedInlineStyle | null = null
     if (canTryFastPath) {
@@ -1824,7 +1916,10 @@ export function normalizeEmailDarkMode(root: HTMLElement, palette: DarkModePalet
       }
     } else {
       computed = view ? view.getComputedStyle(el) : null
-      if (computed && computed.display === 'none') continue
+      // Collapsed `.eb-quote-content[hidden]` has `display: none !important` solely from our
+      // quote-collapse toggle; still walk into it so expanding quotes after a Light->Dark toggle
+      // reveals normalized, readable dark-mode text.
+      if (computed && computed.display === 'none' && !isQuoteContent) continue
 
       const ownBg = readElementOwnBackground(el, computed)
       effectiveBg = ownBg ? compositeOver(ownBg, parentBg) : parentBg
@@ -1906,10 +2001,31 @@ export function normalizeEmailDarkMode(root: HTMLElement, palette: DarkModePalet
     }
   }
 
-  // Phase 2: Apply all queued style mutations in one contiguous batch
+  // Phase 2: Record original inline styles and apply all queued style mutations in one contiguous batch
+  const originals: OriginalInlineStyleEntry[] = new Array(writeEls.length)
+  const cachedWrites: QueuedStyleWrite[] = new Array(writeEls.length)
   for (let i = 0; i < writeEls.length; i++) {
-    writeEls[i].style.setProperty(writeProps[i], writeValues[i], 'important')
+    const el = writeEls[i]
+    const prop = writeProps[i]
+    const value = writeValues[i]
+    originals[i] = {
+      el,
+      prop,
+      originalValue: el.style.getPropertyValue(prop),
+      originalPriority: el.style.getPropertyPriority(prop)
+    }
+    cachedWrites[i] = { el, prop, value }
+    el.style.setProperty(prop, value, 'important')
   }
+
+  rootDarkModeState.set(root, {
+    applied: true,
+    paletteKey,
+    originals,
+    cachedWrites,
+    adjustedCount,
+    firstChild: root.firstElementChild
+  })
 
   return adjustedCount
 }

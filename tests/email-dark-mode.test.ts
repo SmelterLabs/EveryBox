@@ -7,6 +7,7 @@ import { EmailHtmlBody } from '../src/renderer/src/components/EmailHtmlBody'
 import { useAppStore } from '../src/renderer/src/store/useAppStore'
 import {
   adjustColorForContrast,
+  clearEmailDarkModeOverrides,
   contrastRatio,
   isDarkTheme,
   normalizeEmailDarkMode,
@@ -621,12 +622,273 @@ describe('normalizeEmailDarkMode two-phase & fast-path guarantees', () => {
         }
       }
 
-      // Collapsed .eb-quote-content remains untouched
+      // Collapsed .eb-quote-content IS normalized so expanding it after a Light->Dark toggle is readable,
+      // while genuinely hidden author content (<div style="display: none;">) stays untouched.
       const hiddenQuoteP = fastRoot.querySelector('.eb-quote-content p') as HTMLElement
-      expect(parseRgbOrThrow(hiddenQuoteP.style.color)).toEqual({ r: 17, g: 17, b: 17 })
+      expect(contrastRatio(parseRgbOrThrow(hiddenQuoteP.style.color), DARK_BG)).toBeGreaterThanOrEqual(4.5)
+      const hiddenAuthorP = fastRoot.querySelector('div[style*="display: none"]:not(.eb-quote-content) p') as HTMLElement
+      expect(parseRgbOrThrow(hiddenAuthorP.style.color)).toEqual({ r: 17, g: 17, b: 17 })
     } finally {
       fastHost.remove()
       fallbackHost.remove()
     }
+  })
+
+  it('records original inline values/priorities in WeakMap, restores cleanly via clearEmailDarkModeOverrides, and replays cached writes on same-palette toggle back', () => {
+    const rootEl = document.createElement('div')
+    rootEl.style.color = 'rgb(238, 242, 249)'
+    rootEl.innerHTML = `
+      <p id="imp-dark" style="color: #222222 !important; font-size: 14px;">Important dark</p>
+      <p id="plain-dark" style="color: #111111;">Plain dark</p>
+      <table id="white-card" style="background-color: #ffffff;"><tr><td><p>Unset ink</p></td></tr></table>
+      <blockquote id="quote" style="border-left: 2px solid #111111;"><p style="color: #111111;">Quoted</p></blockquote>
+    `
+    document.body.appendChild(rootEl)
+
+    try {
+      const impDark = rootEl.querySelector('#imp-dark') as HTMLElement
+      const plainDark = rootEl.querySelector('#plain-dark') as HTMLElement
+      const whiteCard = rootEl.querySelector('#white-card') as HTMLElement
+      const quote = rootEl.querySelector('#quote') as HTMLElement
+
+      // First dark-mode pass
+      const firstCount = normalizeEmailDarkMode(rootEl, DARK_PALETTE)
+      expect(firstCount).toBeGreaterThanOrEqual(4)
+      const darkImpColor = impDark.style.color
+      const darkCardColor = whiteCard.style.color
+      const darkQuoteBorder = quote.style.borderLeftColor
+      expect(contrastRatio(parseRgbOrThrow(darkImpColor), DARK_BG)).toBeGreaterThanOrEqual(4.5)
+      expect(contrastRatio(parseRgbOrThrow(darkCardColor), WHITE_BG)).toBeGreaterThanOrEqual(4.5)
+      expect(parseRgbOrThrow(darkQuoteBorder)).toEqual(DARK_PALETTE.border)
+
+      // Dark -> Light restores exact original inline values and priorities
+      const restored = clearEmailDarkModeOverrides(rootEl)
+      expect(restored).toBeGreaterThanOrEqual(5)
+      expect(parseRgbOrThrow(impDark.style.color)).toEqual({ r: 34, g: 34, b: 34 })
+      expect(impDark.style.getPropertyPriority('color')).toBe('important')
+      expect(impDark.style.fontSize).toBe('14px')
+      expect(parseRgbOrThrow(plainDark.style.color)).toEqual({ r: 17, g: 17, b: 17 })
+      expect(plainDark.style.getPropertyPriority('color')).toBe('')
+      expect(whiteCard.style.color).toBe('')
+      expect(parseRgbOrThrow(quote.style.borderLeftColor)).toEqual({ r: 17, g: 17, b: 17 })
+
+      // Calling clear again is a safe no-op
+      expect(clearEmailDarkModeOverrides(rootEl)).toBe(0)
+
+      // Light -> Dark with the exact same palette replays cached writes with ZERO getComputedStyle reads
+      const getCsSpy = vi.spyOn(window, 'getComputedStyle')
+      const replayCount = normalizeEmailDarkMode(rootEl, DARK_PALETTE)
+      expect(replayCount).toBe(firstCount)
+      expect(getCsSpy).not.toHaveBeenCalled()
+      expect(impDark.style.color).toBe(darkImpColor)
+      expect(whiteCard.style.color).toBe(darkCardColor)
+      expect(quote.style.borderLeftColor).toBe(darkQuoteBorder)
+      getCsSpy.mockRestore()
+
+      // Switching to a different dark palette (black) restores originals first and applies the new palette
+      const blackPalette: DarkModePalette = {
+        bg: { r: 11, g: 13, b: 17 },
+        text: { r: 244, g: 247, b: 251 },
+        mutedText: { r: 154, g: 165, b: 182 },
+        accentText: { r: 96, g: 165, b: 250 },
+        border: { r: 78, g: 88, b: 108 }
+      }
+      normalizeEmailDarkMode(rootEl, blackPalette)
+      expect(parseRgbOrThrow(impDark.style.color)).toEqual(blackPalette.text)
+      expect(parseRgbOrThrow(quote.style.borderLeftColor)).toEqual(blackPalette.border)
+
+      // Clearing after palette switch still restores the true original inline styles
+      clearEmailDarkModeOverrides(rootEl)
+      expect(parseRgbOrThrow(impDark.style.color)).toEqual({ r: 34, g: 34, b: 34 })
+      expect(impDark.style.getPropertyPriority('color')).toBe('important')
+      expect(whiteCard.style.color).toBe('')
+    } finally {
+      rootEl.remove()
+    }
+  })
+})
+
+describe('EmailHtmlBody Shadow DOM reuse across theme, canvas, and font changes', () => {
+  let root: Root | null = null
+  let container: HTMLDivElement
+
+  afterEach(async () => {
+    vi.restoreAllMocks()
+    if (root) await act(async () => root!.unmount())
+    root = null
+    container?.remove()
+    document.documentElement.removeAttribute('data-theme')
+    useAppStore.setState({ settings: null })
+  })
+
+  async function mountEmail(html: string, theme: ThemeId = 'dark', fontFamily?: string) {
+    document.documentElement.setAttribute('data-theme', theme)
+    useAppStore.setState({
+      settings: {
+        theme,
+        uiTheme: 'everybox',
+        privacy: { blockRemoteImages: false, trustedImageSenders: [] }
+      } as unknown as AppSettings
+    })
+    container = document.createElement('div')
+    document.body.appendChild(container)
+    root = createRoot(container)
+    ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
+    await act(async () => {
+      root!.render(React.createElement(EmailHtmlBody, { html, fontFamily }))
+    })
+    const host = Array.from(container.querySelectorAll('div')).find((el) => el.shadowRoot)!
+    const shadow = host.shadowRoot!
+    return { container, host, shadow }
+  }
+
+  it('reuses Shadow DOM on Light -> Dark -> Light round-trips, preserves original inline styles, and keeps expanded quotes open', async () => {
+    const html = `
+      <div id="reply" style="color: #222222 !important; font-weight: 500;">Latest reply</div>
+      <table id="card" style="background-color: #ffffff;"><tr><td><p>Card body</p></td></tr></table>
+      <div class="gmail_quote">
+        <div class="gmail_attr">On Mon, Jan 5, 2026 Alex wrote:</div>
+        <blockquote style="border-left: 2px solid #111111;">
+          <p id="quoted-text" style="color: #111111;">Earlier quoted text</p>
+        </blockquote>
+      </div>
+    `
+    // Start in light app theme (email is un-normalized and quote is collapsed)
+    const { host, shadow } = await mountEmail(html, 'light')
+    const initialEmailRoot = shadow.querySelector('.email-root') as HTMLElement
+    const initialReply = shadow.querySelector('#reply') as HTMLElement
+    const initialCard = shadow.querySelector('#card') as HTMLElement
+    const initialQuoteToggle = shadow.querySelector('.eb-quote-toggle') as HTMLButtonElement
+    const initialQuoteContent = shadow.querySelector('.eb-quote-content') as HTMLElement
+    const initialQuotedP = shadow.querySelector('#quoted-text') as HTMLElement
+
+    expect(initialQuoteContent.hidden).toBe(true)
+    expect(parseRgbOrThrow(initialReply.style.color)).toEqual({ r: 34, g: 34, b: 34 })
+    expect(initialReply.style.getPropertyPriority('color')).toBe('important')
+    expect(initialCard.style.color).toBe('')
+    expect(parseRgbOrThrow(initialQuotedP.style.color)).toEqual({ r: 17, g: 17, b: 17 })
+
+    // Switch app theme Light -> Dark (while quote is STILL collapsed)
+    await act(async () => {
+      document.documentElement.setAttribute('data-theme', 'dark')
+      useAppStore.setState({
+        settings: {
+          theme: 'dark',
+          uiTheme: 'everybox',
+          privacy: { blockRemoteImages: false, trustedImageSenders: [] }
+        } as unknown as AppSettings
+      })
+    })
+
+    // Exact same Shadow DOM nodes reused (no innerHTML tear-down / re-parse)
+    expect(shadow.querySelector('.email-root')).toBe(initialEmailRoot)
+    expect(shadow.querySelector('#reply')).toBe(initialReply)
+    expect(shadow.querySelector('.eb-quote-toggle')).toBe(initialQuoteToggle)
+    expect(shadow.querySelector('.eb-quote-content')).toBe(initialQuoteContent)
+
+    // Both main body AND collapsed .eb-quote-content are normalized for dark mode
+    expect(contrastRatio(parseRgbOrThrow(initialReply.style.color), DARK_BG)).toBeGreaterThanOrEqual(4.5)
+    expect(contrastRatio(parseRgbOrThrow(initialCard.style.color), WHITE_BG)).toBeGreaterThanOrEqual(4.5)
+    expect(contrastRatio(parseRgbOrThrow(initialQuotedP.style.color), DARK_BG)).toBeGreaterThanOrEqual(4.5)
+    // Toggle button inline styles were not polluted by dark-mode normalization
+    expect(initialQuoteToggle.style.color).toBe('')
+
+    // User expands the quoted reply
+    await act(async () => {
+      initialQuoteToggle.click()
+    })
+    expect(initialQuoteContent.hidden).toBe(false)
+    expect(initialQuoteToggle.getAttribute('aria-expanded')).toBe('true')
+
+    // Toggle per-message canvas Dark -> Light via the toolbar button
+    const toLightBtn = container.querySelector(
+      'button[aria-label="View message on light background"]'
+    ) as HTMLButtonElement
+    expect(toLightBtn).not.toBeNull()
+    await act(async () => {
+      toLightBtn.click()
+    })
+
+    // Same Shadow DOM nodes, expanded quote preserved, AND original inline styles/priorities restored
+    expect(shadow.querySelector('.email-root')).toBe(initialEmailRoot)
+    expect(initialQuoteContent.hidden).toBe(false)
+    expect(initialQuoteToggle.getAttribute('aria-expanded')).toBe('true')
+    expect(parseRgbOrThrow(initialReply.style.color)).toEqual({ r: 34, g: 34, b: 34 })
+    expect(initialReply.style.getPropertyPriority('color')).toBe('important')
+    expect(initialReply.style.fontWeight).toBe('500')
+    expect(initialCard.style.color).toBe('')
+    expect(parseRgbOrThrow(initialQuotedP.style.color)).toEqual({ r: 17, g: 17, b: 17 })
+
+    // Toggle back Light -> Dark and change fontFamily — still reuses Shadow DOM and keeps quote expanded
+    const toDarkBtn = container.querySelector('button[aria-label="View message in dark mode"]') as HTMLButtonElement
+    expect(toDarkBtn).not.toBeNull()
+    await act(async () => {
+      toDarkBtn.click()
+    })
+    expect(shadow.querySelector('.email-root')).toBe(initialEmailRoot)
+    expect(initialQuoteContent.hidden).toBe(false)
+    expect(contrastRatio(parseRgbOrThrow(initialReply.style.color), DARK_BG)).toBeGreaterThanOrEqual(4.5)
+    expect(contrastRatio(parseRgbOrThrow(initialQuotedP.style.color), DARK_BG)).toBeGreaterThanOrEqual(4.5)
+
+    // Changing fontFamily updates CSS variable in place without rebuilding Shadow DOM or collapsing quote
+    await act(async () => {
+      root!.render(React.createElement(EmailHtmlBody, { html, fontFamily: 'Georgia, serif' }))
+    })
+    expect(shadow.querySelector('.email-root')).toBe(initialEmailRoot)
+    expect(initialQuoteContent.hidden).toBe(false)
+    expect(host.style.getPropertyValue('--email-font-family')).toBe('Georgia, serif')
+  })
+
+  it('normalizes collapsed quotes when a designed newsletter opens on light paper card and toggles to dark background', async () => {
+    // Nested presentation tables with light cards trigger light paper card by default,
+    // while the outer body stays transparent so toggling to Dark background exposes DARK_BG
+    // behind the collapsed quote.
+    const newsletterWithQuote = `
+      <html>
+        <body>
+          <table role="presentation" width="600" bgcolor="#ffffff" cellpadding="0" cellspacing="0">
+            <tr>
+              <td>
+                <table width="100%">
+                  <tr>
+                    <td bgcolor="#ffffff"><p style="color: #222222;">Newsletter intro</p></td>
+                    <td bgcolor="#ffffff"><p style="color: #333333;">Second column</p></td>
+                  </tr>
+                </table>
+              </td>
+            </tr>
+          </table>
+          <div class="gmail_quote">
+            <div class="gmail_attr">On Tue, Jan 6, 2026 Sam wrote:</div>
+            <blockquote><p id="newsletter-quote" style="color: #111111;">Quoted dark text</p></blockquote>
+          </div>
+        </body>
+      </html>
+    `
+    const { container: c, shadow } = await mountEmail(newsletterWithQuote, 'dark')
+    // Starts in light paper card mode
+    expect(c.querySelector('[data-paper-card="true"]')).not.toBeNull()
+    const emailRoot = shadow.querySelector('.email-root') as HTMLElement
+    const quoteContent = shadow.querySelector('.eb-quote-content') as HTMLElement
+    const quotedP = shadow.querySelector('#newsletter-quote') as HTMLElement
+    expect(quoteContent.hidden).toBe(true)
+    expect(parseRgbOrThrow(quotedP.style.color)).toEqual({ r: 17, g: 17, b: 17 })
+
+    // Toggle to Dark background without rebuilding Shadow DOM
+    const toDarkBtn = c.querySelector('button[aria-label="View message in dark mode"]') as HTMLButtonElement
+    await act(async () => {
+      toDarkBtn.click()
+    })
+
+    expect(shadow.querySelector('.email-root')).toBe(emailRoot)
+    expect(contrastRatio(parseRgbOrThrow(quotedP.style.color), DARK_BG)).toBeGreaterThanOrEqual(4.5)
+
+    // Toggle back to Light paper card -> restores original #111111 without rebuilding Shadow DOM
+    const toLightBtn = c.querySelector('button[aria-label="View message on light background"]') as HTMLButtonElement
+    await act(async () => {
+      toLightBtn.click()
+    })
+    expect(shadow.querySelector('.email-root')).toBe(emailRoot)
+    expect(parseRgbOrThrow(quotedP.style.color)).toEqual({ r: 17, g: 17, b: 17 })
   })
 })
