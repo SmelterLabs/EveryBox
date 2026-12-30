@@ -105,19 +105,100 @@ export function extractFileExt(filename: string): string {
   return filename.slice(dot + 1).toLowerCase()
 }
 
+const MAX_RECIPIENT_FTS_TOKENS = 64
+const MAX_RECIPIENT_FTS_DOCS = 15_000
+const RECIPIENT_JSON_ENVELOPE = '[{"name":"","email":""}]'
+
 /**
- * Builds an exact (non-prefix) FTS5 MATCH expression targeting the `recipients` column for a list of
- * person patterns. Returns null if any pattern has no FTS5-indexable characters so callers fall back
- * cleanly to the exact LIKE check.
+ * Builds an exact (non-prefix) FTS5 MATCH superset expression targeting the `recipients` column by
+ * expanding each pattern against the current `recipients` token vocabulary (`fts5vocab`).
+ * Returns null whenever FTS5 pre-filtering cannot guarantee 100% parity with `LOWER(to_json/cc_json) LIKE`
+ * or when the expansion is too broad, so callers fall back cleanly to the LIKE-only path.
  */
-function buildRecipientFtsQuery(patterns: string[]): string | null {
-  if (patterns.length === 0) return null
-  const terms: string[] = []
+function buildRecipientFtsQuery(
+  patterns: string[],
+  vocab: { term: string; doc: number }[] | null
+): string | null {
+  if (patterns.length === 0 || !vocab || vocab.length === 0) return null
+
+  const expandedTokens = new Map<string, number>()
+  let zeroHitProbeToken: string | null = null
+
   for (const raw of patterns) {
-    const cleaned = raw.replace(/["*]+/g, ' ').replace(/\s+/g, ' ').trim()
-    if (!cleaned || !/[\p{L}\p{N}]/u.test(cleaned)) return null
-    terms.push(`"${cleaned}"`)
+    const p = raw.toLowerCase()
+    if (!p) return null
+    // Fall back to LIKE-only for non-ASCII (FTS5 strips diacritics while SQLite LOWER only folds ASCII),
+    // SQL LIKE wildcards ('%', '_'), JSON structural/escape chars, or substrings of the JSON envelope keys.
+    if (/[^\x00-\x7f]/.test(p) || /[%_"{}[\]:,\\]/.test(p) || RECIPIENT_JSON_ENVELOPE.includes(p)) {
+      return null
+    }
+
+    const segs = p.split(/[^a-z0-9]+/).filter(Boolean)
+    if (segs.length === 0) return null
+
+    const startsWithSep = /[^a-z0-9]/.test(p[0])
+    const endsWithSep = /[^a-z0-9]/.test(p[p.length - 1])
+
+    let bestSegMatches: { term: string; doc: number }[] | null = null
+    let bestSegDocs = Infinity
+    let missedSeg: string | null = null
+
+    for (let i = 0; i < segs.length; i++) {
+      const seg = segs[i]
+      const leftBounded = i > 0 || startsWithSep
+      const rightBounded = i < segs.length - 1 || endsWithSep
+
+      const hits: { term: string; doc: number }[] = []
+      let docs = 0
+      for (const entry of vocab) {
+        const t = entry.term
+        let ok: boolean
+        if (leftBounded && rightBounded) ok = t === seg
+        else if (leftBounded) ok = t.startsWith(seg)
+        else if (rightBounded) ok = t.endsWith(seg)
+        else ok = t.includes(seg)
+        if (ok) {
+          hits.push(entry)
+          docs += entry.doc
+        }
+      }
+
+      if (hits.length === 0) {
+        missedSeg = seg
+        bestSegMatches = []
+        bestSegDocs = 0
+        break
+      }
+
+      if (docs < bestSegDocs || (docs === bestSegDocs && bestSegMatches && hits.length < bestSegMatches.length)) {
+        bestSegDocs = docs
+        bestSegMatches = hits
+      }
+    }
+
+    if (!bestSegMatches || bestSegMatches.length === 0) {
+      if (!zeroHitProbeToken && missedSeg) zeroHitProbeToken = missedSeg
+      continue
+    }
+
+    if (bestSegMatches.length > MAX_RECIPIENT_FTS_TOKENS) return null
+    for (const h of bestSegMatches) {
+      expandedTokens.set(h.term, h.doc)
+    }
+    if (expandedTokens.size > MAX_RECIPIENT_FTS_TOKENS) return null
   }
+
+  if (expandedTokens.size === 0) {
+    return zeroHitProbeToken ? `recipients : "${zeroHitProbeToken}"` : null
+  }
+
+  let totalDocs = 0
+  for (const doc of expandedTokens.values()) {
+    totalDocs += doc
+    if (totalDocs > MAX_RECIPIENT_FTS_DOCS) return null
+  }
+
+  const terms = [...expandedTokens.keys()].map((t) => `"${t}"`)
   return terms.length === 1 ? `recipients : ${terms[0]}` : `recipients : (${terms.join(' OR ')})`
 }
 
@@ -264,10 +345,13 @@ export class GlassmailDB {
   // Guards against in-flight background syncs resurrecting freshly deleted/moved/read emails from stale snapshots
   private recentMutations = new Map<string, RecentThreadMutation>()
   private recentDeletedRemoteIds = new Map<string, number>()
+  private earliestGuardExpiry = Infinity
   private lastGuardSweepAt = 0
   private static readonly GUARD_SWEEP_INTERVAL_MS = 30_000
   private static readonly GUARD_SWEEP_MAX_SIZE = 2_000
-  private static readonly GUARD_HARD_CAP = 50_000
+  // Cached recipients-column FTS5 vocabulary (invalidated automatically via total_changes + data_version)
+  private hasRecipientVocabTable = false
+  private recipientVocabCache: { totalChanges: number; dataVersion: number; terms: { term: string; doc: number }[] } | null = null
   // Bounded prepared statement cache for hot static SQL queries (cleared on close())
   private stmtCache = new Map<string, StatementSync>()
   private readonly nativePrepare: DatabaseSync['prepare']
@@ -301,11 +385,54 @@ export class GlassmailDB {
     this.stmtCache.clear()
     this.recentMutations.clear()
     this.recentDeletedRemoteIds.clear()
+    this.earliestGuardExpiry = Infinity
+    this.recipientVocabCache = null
+    this.hasRecipientVocabTable = false
     this.db.close()
+  }
+
+  /**
+   * Returns the current distinct token vocabulary for `messages_fts.recipients` (cached until the DB changes
+   * locally or across connections). Uses a TEMP `fts5vocab` table so read-only handles work without schema writes.
+   */
+  private getRecipientFtsVocab(): { term: string; doc: number }[] | null {
+    try {
+      const ver = this.stmt(
+        'SELECT total_changes() AS tc, (SELECT data_version FROM pragma_data_version) AS dv'
+      ).get() as { tc: number; dv: number }
+      const totalChanges = Number(ver?.tc ?? 0)
+      const dataVersion = Number(ver?.dv ?? 0)
+      if (
+        this.recipientVocabCache &&
+        this.recipientVocabCache.totalChanges === totalChanges &&
+        this.recipientVocabCache.dataVersion === dataVersion
+      ) {
+        return this.recipientVocabCache.terms
+      }
+      if (!this.hasRecipientVocabTable) {
+        this.db.exec('CREATE VIRTUAL TABLE IF NOT EXISTS temp.messages_fts_vocab USING fts5vocab(main, messages_fts, col)')
+        this.hasRecipientVocabTable = true
+      }
+      const rows = this.stmt("SELECT term, doc FROM temp.messages_fts_vocab WHERE col = 'recipients'").all() as {
+        term: string
+        doc: number
+      }[]
+      const terms = rows.map((r) => ({ term: String(r.term), doc: Number(r.doc || 0) }))
+      if (terms.length === 0) {
+        // If messages_fts itself is empty, fall back to LIKE-only rather than assuming 0 matches
+        const hasAnyFts = Boolean(this.stmt('SELECT 1 FROM messages_fts LIMIT 1').get())
+        if (!hasAnyFts) return null
+      }
+      this.recipientVocabCache = { totalChanges, dataVersion, terms }
+      return terms
+    } catch {
+      return null
+    }
   }
 
   /** Evicts expired entries from in-memory mutation/delete guards so large deletes don't linger in memory. */
   sweepExpiredGuards(now = Date.now(), force = false): void {
+    if (!force && now <= this.earliestGuardExpiry) return
     if (
       !force &&
       now - this.lastGuardSweepAt < GlassmailDB.GUARD_SWEEP_INTERVAL_MS &&
@@ -315,36 +442,29 @@ export class GlassmailDB {
       return
     }
     this.lastGuardSweepAt = now
+    let nextEarliest = Infinity
     for (const [key, exp] of this.recentDeletedRemoteIds) {
       if (now > exp) this.recentDeletedRemoteIds.delete(key)
+      else if (exp < nextEarliest) nextEarliest = exp
     }
     for (const [tid, entry] of this.recentMutations) {
       if (now > entry.expiresAt) this.recentMutations.delete(tid)
+      else if (entry.expiresAt < nextEarliest) nextEarliest = entry.expiresAt
     }
-    if (this.recentDeletedRemoteIds.size > GlassmailDB.GUARD_HARD_CAP) {
-      const excess = this.recentDeletedRemoteIds.size - GlassmailDB.GUARD_HARD_CAP
-      let removed = 0
-      for (const key of this.recentDeletedRemoteIds.keys()) {
-        this.recentDeletedRemoteIds.delete(key)
-        if (++removed >= excess) break
-      }
-    }
-    if (this.recentMutations.size > GlassmailDB.GUARD_HARD_CAP) {
-      const excess = this.recentMutations.size - GlassmailDB.GUARD_HARD_CAP
-      let removed = 0
-      for (const key of this.recentMutations.keys()) {
-        this.recentMutations.delete(key)
-        if (++removed >= excess) break
-      }
-    }
+    this.earliestGuardExpiry = nextEarliest
   }
 
   private recordDeletedRemoteIds(msgs: { account_id: string; remote_id: string }[], ttlMs = 90_000): void {
     const now = Date.now()
     const exp = now + ttlMs
+    let added = false
     for (const m of msgs) {
-      if (m.remote_id) this.recentDeletedRemoteIds.set(`${m.account_id}|${m.remote_id}`, exp)
+      if (m.remote_id) {
+        this.recentDeletedRemoteIds.set(`${m.account_id}|${m.remote_id}`, exp)
+        added = true
+      }
     }
+    if (added && exp < this.earliestGuardExpiry) this.earliestGuardExpiry = exp
     this.sweepExpiredGuards(now)
   }
 
@@ -633,13 +753,15 @@ export class GlassmailDB {
     const now = Date.now()
     for (const tid of threadIds) {
       const prev = this.getActiveMutation(tid)
+      const expiresAt = Math.max(this.recentMutations.get(tid)?.expiresAt || 0, now + ttlMs)
       this.recentMutations.set(tid, {
         ...prev,
         ...patch,
         recordedAt: now,
         // Not from `prev`: while a change is queued that one never expires, and this entry outlives the queue
-        expiresAt: Math.max(this.recentMutations.get(tid)?.expiresAt || 0, now + ttlMs)
+        expiresAt
       })
+      if (expiresAt < this.earliestGuardExpiry) this.earliestGuardExpiry = expiresAt
     }
     this.sweepExpiredGuards(now)
   }
@@ -4190,7 +4312,7 @@ export class GlassmailDB {
     if (parsed.to) {
       const pats = this.personPatterns(parsed.to, visiblePeopleFor(parsed.to))
       const cols = ['m.to_json', 'm.cc_json']
-      const ftsRecipQuery = buildRecipientFtsQuery(pats)
+      const ftsRecipQuery = buildRecipientFtsQuery(pats, this.getRecipientFtsVocab())
       if (ftsRecipQuery) {
         if (effectiveAccountIds && effectiveAccountIds.length === 1) {
           where.push('t.id IN (SELECT thread_id FROM messages_fts WHERE messages_fts MATCH ? AND account_id = ?)')

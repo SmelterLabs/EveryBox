@@ -561,9 +561,11 @@ export function handleToolCall(db: GlassmailDB, name: string, args: Record<strin
 
       // (iv) Threads carrying a hidden label in threads.labels_json (always the union of message labels)
       // or a non-custom folder_name matching hiddenFolders.
+      // Use the JS evaluation path whenever any hidden name is non-ASCII or contains characters JSON escapes
+      // (quotes, backslashes, or control characters) so escaped label values are never missed.
       const hiddenNameList = [...hiddenFolders]
-      const hasNonAsciiHidden = hiddenNameList.some((h) => /[^\x00-\x7f]/.test(h))
-      if (hasNonAsciiHidden) {
+      const needsJsLabelScan = hiddenNameList.some((h) => /[^\x20-\x7e]|["\\]/.test(h))
+      if (needsJsLabelScan) {
         const labeledRows = rawDb
           .prepare(
             `SELECT id, folder_role, folder_name, labels_json
@@ -583,22 +585,35 @@ export function handleToolCall(db: GlassmailDB, name: string, args: Record<strin
           }
         }
       } else {
-        const labelNeedles: string[] = []
-        if (hiddenFolders.has('drafts')) labelNeedles.push('DRAFT')
-        if (hiddenFolders.has('trash')) labelNeedles.push('TRASH')
-        if (hiddenFolders.has('junk')) labelNeedles.push('SPAM')
+        const labelNeedlesSet = new Set<string>()
+        if (hiddenFolders.has('drafts')) {
+          labelNeedlesSet.add('draft')
+          labelNeedlesSet.add('drafts')
+        }
+        if (hiddenFolders.has('trash')) labelNeedlesSet.add('trash')
+        if (hiddenFolders.has('junk')) {
+          labelNeedlesSet.add('spam')
+          labelNeedlesSet.add('junk')
+        }
         const virtualOrStandard = new Set(['inbox', 'sent', 'drafts', 'archive', 'junk', 'trash', 'starred', 'snoozed', 'waiting', 'scheduled'])
         for (const h of hiddenNameList) {
-          if (!virtualOrStandard.has(h)) labelNeedles.push(h)
+          if (!virtualOrStandard.has(h)) labelNeedlesSet.add(h)
         }
+        const labelNeedles = [...labelNeedlesSet]
         const conditions: string[] = []
         const condParams: string[] = []
         if (labelNeedles.length > 0) {
+          // Substring LIKE (without surrounding quotes) catches labels stored with surrounding whitespace;
+          // json_each + TRIM filters out lookalikes like "top-secret" while keeping malformed JSON safe.
           const likes = labelNeedles.map(() => "t.labels_json LIKE ? ESCAPE '\\'").join(' OR ')
-          conditions.push(`(t.labels_json IS NOT NULL AND t.labels_json != '[]' AND (${likes}))`)
+          const needlePh = labelNeedles.map(() => '?').join(',')
+          conditions.push(
+            `(t.labels_json IS NOT NULL AND t.labels_json != '[]' AND (${likes}) AND (NOT json_valid(t.labels_json) OR EXISTS (SELECT 1 FROM json_each(t.labels_json) je WHERE LOWER(TRIM(CAST(je.value AS TEXT))) IN (${needlePh}))))`
+          )
           for (const n of labelNeedles) {
-            condParams.push(`%"${n.replace(/[\\%_]/g, (c) => `\\${c}`)}"%`)
+            condParams.push(`%${n.replace(/[\\%_]/g, (c) => `\\${c}`)}%`)
           }
+          condParams.push(...labelNeedles)
         }
         const nonStdNames = hiddenNameList.filter((h) => !virtualOrStandard.has(h))
         if (nonStdNames.length > 0) {

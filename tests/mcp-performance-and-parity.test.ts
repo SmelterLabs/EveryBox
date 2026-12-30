@@ -841,4 +841,65 @@ describe('full 4-mode parity & zero-leak verification across get_context, overvi
     db = new GlassmailDB(dir)
     raw = db.db
   })
+
+  it('excludes hidden labels with quotes, backslashes, or surrounding whitespace from MCP aggregate counts', () => {
+    // 1. Plain visible inbox thread
+    const visibleT = storeMsg('acc-1', 't-vis', 'm-vis', { isRead: false, labels: ['INBOX'] })
+    // 2. Lookalike label ("top-secret") must stay visible when "secret" is hidden
+    const lookalikeT = storeMsg('acc-1', 't-lookalike', 'm-lookalike', {
+      isRead: false,
+      labels: ['INBOX', 'top-secret']
+    })
+    // 3. Label stored with surrounding whitespace ("  Secret  ") -> hidden by "secret"
+    const paddedT = storeMsg('acc-1', 't-padded', 'm-padded', {
+      isRead: false,
+      labels: ['INBOX', '  Secret  ']
+    })
+    // 4. Label containing double quotes -> JSON-escaped in labels_json
+    const quotedT = storeMsg('acc-1', 't-quoted', 'm-quoted', {
+      isRead: false,
+      labels: ['INBOX', 'Team "Alpha"']
+    })
+    // 5. Label containing backslash -> JSON-escaped in labels_json
+    const slashT = storeMsg('acc-1', 't-slash', 'm-slash', {
+      isRead: false,
+      labels: ['INBOX', 'Corp\\Private']
+    })
+
+    // Case A: ASCII hidden label ('secret') catches whitespace-padded '  Secret  ' while keeping 'top-secret' visible
+    setMcp({ hiddenAccountIds: ['acc-hidden'], hiddenFolders: ['secret'], hiddenSenders: [] })
+    const oracleA = oracleVisibleCounts(db)
+    const ctxA = handleToolCall(db, 'get_context', {}) as { counts: Record<string, number> }
+    expect(ctxA.counts).toEqual(oracleA.counts)
+    expect(ctxA.counts.inbox).toBe(4) // visibleT, lookalikeT, quotedT, slashT (paddedT excluded)
+
+    // Case B: Hidden labels with quotes and backslashes match oracle exactly on read-only handle too
+    setMcp({
+      hiddenAccountIds: ['acc-hidden'],
+      hiddenFolders: ['secret', 'Team "Alpha"', 'Corp\\Private'],
+      hiddenSenders: []
+    })
+    raw.close()
+    const roDb = new GlassmailDB(dir, { readOnly: true })
+    try {
+      const oracleB = oracleVisibleCounts(roDb)
+      const ctxB = handleToolCall(roDb, 'get_context', {}) as { counts: Record<string, number> }
+      const ovB = handleToolCall(roDb, 'overview', { days: 7 }) as { counts: Record<string, number> }
+      const searchB = handleToolCall(roDb, 'search_mail', { query: '' }) as { threads: { thread_id: string }[] }
+
+      expect(ctxB.counts).toEqual(oracleB.counts)
+      expect(ovB.counts).toEqual(oracleB.counts)
+      expect(ctxB.counts.inbox).toBe(2) // only visibleT and lookalikeT
+      const listedIds = searchB.threads.map((t) => t.thread_id)
+      expect(listedIds).toContain(visibleT)
+      expect(listedIds).toContain(lookalikeT)
+      expect(listedIds).not.toContain(paddedT)
+      expect(listedIds).not.toContain(quotedT)
+      expect(listedIds).not.toContain(slashT)
+    } finally {
+      roDb.close()
+    }
+    db = new GlassmailDB(dir)
+    raw = db.db
+  })
 })

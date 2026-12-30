@@ -444,6 +444,142 @@ describe('searchThreads(to:) FTS5 recipients pre-filter', () => {
     const fromQuery = fromQueryRun.queries.find((q) => q.sql.includes('FROM threads t'))!
     expect(fromQuery.sql).not.toContain('messages_fts')
   })
+
+  it('maintains 100% LIKE parity for partial-word non-contact recipients, 2-char terms, >12 contacts, and edge cases (RW & RO)', () => {
+    // 1. Received mail where Dana Whitfield is ONLY a To/Cc (never a contact in contacts table)
+    db.upsertMessageAndThread(
+      makeMessage({
+        id: 'acc-1|m-noncontact',
+        accountId: 'acc-1',
+        threadId: 'acc-1|t-noncontact',
+        remoteId: 'm-noncontact',
+        from: { name: 'Sender One', email: 'sender1@partner.example' },
+        to: [{ name: 'One', email: 'one@example.org' }],
+        cc: [{ name: 'Dana Whitfield', email: 'dwhitfield+work@corp.example' }],
+        date: 1000
+      }),
+      't-noncontact'
+    )
+    // Verify Dana is NOT in contacts table
+    expect(db.db.prepare("SELECT 1 FROM contacts WHERE LOWER(email) LIKE '%whit%' OR LOWER(name) LIKE '%whit%'").get()).toBeUndefined()
+
+    // 2. 2-character partial match ('jo' -> Jordan / Joseph, no exact token 'jo')
+    db.upsertMessageAndThread(
+      makeMessage({
+        id: 'acc-1|m-jordan',
+        accountId: 'acc-1',
+        threadId: 'acc-1|t-jordan',
+        remoteId: 'm-jordan',
+        from: { name: 'Sender Two', email: 'sender2@partner.example' },
+        to: [{ name: 'Jordan Lee', email: 'jlee@partner.example' }],
+        date: 2000
+      }),
+      't-jordan'
+    )
+
+    // 3. More than 12 matching contacts for 'micro' (15 sent recipients -> contacts has 15 matches, personPatterns caps at 12)
+    for (let i = 1; i <= 15; i++) {
+      const tag = String(i).padStart(2, '0')
+      db.upsertMessageAndThread(
+        makeMessage({
+          id: `acc-1|m-micro-${tag}`,
+          accountId: 'acc-1',
+          threadId: `acc-1|t-micro-${tag}`,
+          remoteId: `m-micro-${tag}`,
+          isSent: true,
+          folderRole: 'sent',
+          from: { name: 'One', email: 'one@example.org' },
+          to: [{ name: `Micro Team ${tag}`, email: `micro${tag}@vendor.example` }],
+          date: 3000 + i
+        }),
+        `t-micro-${tag}`
+      )
+    }
+
+    // 4. Underscore and non-ASCII edge cases
+    db.upsertMessageAndThread(
+      makeMessage({
+        id: 'acc-1|m-under',
+        accountId: 'acc-1',
+        threadId: 'acc-1|t-under',
+        remoteId: 'm-under',
+        to: [{ name: 'JohnxDoe', email: 'johnxdoe@partner.example' }],
+        date: 4000
+      }),
+      't-under'
+    )
+    db.upsertMessageAndThread(
+      makeMessage({
+        id: 'acc-1|m-accent',
+        accountId: 'acc-1',
+        threadId: 'acc-1|t-accent',
+        remoteId: 'm-accent',
+        to: [{ name: 'José García', email: 'jgarcia@partner.example' }],
+        date: 5000
+      }),
+      't-accent'
+    )
+
+    const likeOracle = (term: string): string[] => {
+      const pats = db.personPatterns(term)
+      const clauses = pats.map(() => '(LOWER(m.to_json) LIKE ? OR LOWER(m.cc_json) LIKE ?)').join(' OR ')
+      const params = pats.flatMap((p) => [`%${p}%`, `%${p}%`])
+      return (
+        db.db
+          .prepare(
+            `SELECT t.id FROM threads t
+             WHERE EXISTS (SELECT 1 FROM messages m WHERE m.thread_id = t.id AND (${clauses}))
+             ORDER BY t.last_message_at DESC`
+          )
+          .all(...params) as { id: string }[]
+      ).map((r) => r.id)
+    }
+
+    // Partial non-contact recipient ('whit', 'dan', 'dana whit', 'field+work@corp') use exact-token FTS5 expansion
+    // Note: 'dan' matches both 'Jordan' (suffix) and 'Dana' (prefix), matching LIKE semantics 100%.
+    for (const [term, expectedIds] of [
+      ['whit', ['acc-1|t-noncontact']],
+      ['dan', ['acc-1|t-jordan', 'acc-1|t-noncontact']],
+      ['dana whit', ['acc-1|t-noncontact']],
+      ['field+work@corp', ['acc-1|t-noncontact']]
+    ] as const) {
+      const run = captureQueries(() => db.searchThreads({ textQuery: '', to: term }))
+      expect(run.result.map((t) => t.id)).toEqual(expectedIds)
+      expect(run.result.map((t) => t.id)).toEqual(likeOracle(term))
+      const mainQuery = run.queries.find((q) => q.sql.includes('FROM threads t'))!
+      expect(mainQuery.plan).toContain('messages_fts VIRTUAL TABLE')
+      const matchParam = String(mainQuery.params.find((p) => typeof p === 'string' && p.startsWith('recipients :')))
+      expect(matchParam).not.toContain('*')
+    }
+
+    // 2-character partial term 'jo' matches Jordan (plus JohnxDoe) via FTS5 expansion with exact LIKE parity
+    const joRun = captureQueries(() => db.searchThreads({ textQuery: '', to: 'jo' }))
+    expect(joRun.result.map((t) => t.id)).toEqual(likeOracle('jo'))
+    expect(joRun.result.map((t) => t.id)).toContain('acc-1|t-jordan')
+    const joQuery = joRun.queries.find((q) => q.sql.includes('FROM threads t'))!
+    expect(joQuery.plan).toContain('messages_fts VIRTUAL TABLE')
+    expect(String(joQuery.params.find((p) => typeof p === 'string' && p.startsWith('recipients :')))).not.toContain('*')
+
+    // >12 contacts ('micro') returns all 15 threads, not truncated to 12
+    const microRes = db.searchThreads({ textQuery: '', to: 'micro' })
+    expect(microRes).toHaveLength(15)
+    expect(microRes.map((t) => t.id)).toEqual(likeOracle('micro'))
+
+    // Edge cases fall back cleanly to LIKE-only with 100% parity
+    expect(db.searchThreads({ textQuery: '', to: 'john_doe' }).map((t) => t.id)).toEqual(likeOracle('john_doe'))
+    expect(db.searchThreads({ textQuery: '', to: 'josé' }).map((t) => t.id)).toEqual(likeOracle('josé'))
+    expect(db.searchThreads({ textQuery: '', to: 'em' }).map((t) => t.id)).toEqual(likeOracle('em'))
+
+    // Read-only DB handle (MCP path) also works with TEMP fts5vocab and preserves exact parity
+    const ro = new GlassmailDB(dir, { readOnly: true })
+    try {
+      expect(ro.searchThreads({ textQuery: '', to: 'whit' }).map((t) => t.id)).toEqual(['acc-1|t-noncontact'])
+      expect(ro.searchThreads({ textQuery: '', to: 'jo' }).map((t) => t.id)).toEqual(likeOracle('jo'))
+      expect(ro.searchThreads({ textQuery: '', to: 'micro' })).toHaveLength(15)
+    } finally {
+      ro.close()
+    }
+  })
 })
 
 describe('searchThreads(attachmentType:) file_ext column, backfill, and selectivity probe', () => {

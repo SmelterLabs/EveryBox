@@ -382,4 +382,30 @@ describe('bounded TTL sweep for in-memory mutation and delete guards', () => {
     expect(internal.recentDeletedRemoteIds.has('acc-1|rem-1')).toBe(false)
     expect(internal.recentDeletedRemoteIds.has('acc-1|rem-active')).toBe(true)
   })
+
+  it('never evicts unexpired delete guards even when a large batch exceeds 50,000 messages, then sweeps all once expired', () => {
+    const internal = db as unknown as {
+      recentDeletedRemoteIds: Map<string, number>
+      recordDeletedRemoteIds: (msgs: { account_id: string; remote_id: string }[], ttlMs?: number) => void
+    }
+    const batch = Array.from({ length: 55_000 }, (_, i) => ({
+      account_id: 'acc-1',
+      remote_id: `bulk-del-${i}`
+    }))
+    const startedAt = Date.now()
+    internal.recordDeletedRemoteIds(batch, 90_000)
+
+    // Every single unexpired guard (including the first entries in the batch) must remain active
+    expect(internal.recentDeletedRemoteIds.size).toBe(55_000)
+    expect(internal.recentDeletedRemoteIds.has('acc-1|bulk-del-0')).toBe(true)
+    expect(internal.recentDeletedRemoteIds.has('acc-1|bulk-del-54999')).toBe(true)
+
+    // Sweeping before expiry keeps all 55,000 guards intact
+    db.sweepExpiredGuards(startedAt + 30_000, true)
+    expect(internal.recentDeletedRemoteIds.size).toBe(55_000)
+
+    // Sweeping after the 90s TTL clears all 55,000 expired guards
+    db.sweepExpiredGuards(startedAt + 120_000, false)
+    expect(internal.recentDeletedRemoteIds.size).toBe(0)
+  })
 })
