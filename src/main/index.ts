@@ -1557,7 +1557,7 @@ function registerIpc(): void {
     if (!attCheck.ok) return { ok: false, error: attCheck.error }
     const safePayload: SendEmailPayload = { ...payload, attachments: attCheck.attachments }
 
-    const existingDraftDetail = payload.draftThreadId ? db.getThreadDetail(payload.draftThreadId) : null
+    const existingDraftDetail = payload.draftThreadId ? db.getThreadMetadata(payload.draftThreadId) : null
     const existingDraftMsg =
       existingDraftDetail?.accountId === acc.id
         ? existingDraftDetail.messages.find((m) => m.isDraft && m.remoteId === payload.draftRemoteId) ??
@@ -2483,10 +2483,10 @@ function registerIpc(): void {
     }
   )
   ipcMain.handle('ai:summarize', async (_, threadId: string, forceRefresh?: boolean) => {
-    const detail = db.getThreadDetail(threadId)
+    const header = db.getThreadHeader(threadId)
     const meta = db.getThreadAiMeta(threadId)
     const cachedSummary =
-      !forceRefresh && meta?.summary && !meta.summary.unconfigured && (!detail || meta.updatedAt >= detail.lastMessageAt)
+      !forceRefresh && meta?.summary && !meta.summary.unconfigured && (!header || meta.updatedAt >= header.lastMessageAt)
         ? meta.summary
         : null
     const summary = await summarizeThread(threadId, db, secrets, { cachedSummary, forceRefresh })
@@ -2573,7 +2573,7 @@ function registerIpc(): void {
       event,
       opts: { threadId: string; accountId: string; instruction?: string; voiceProfileId?: string; requestId?: string }
     ) => {
-      const detail = db.getThreadDetail(opts.threadId)
+      const detail = db.getThreadMetadata(opts.threadId)
       const streamReqId =
         typeof opts.requestId === 'string' && opts.requestId.trim() ? opts.requestId.trim().slice(0, 80) : null
       const coalescer = streamReqId
