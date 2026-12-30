@@ -2480,13 +2480,52 @@ export function deleteMessagesByRemoteIds(accountId: string, remoteIds: string[]
   return deleted
 }
 
+export function listLocalMessagesByRemoteIds(
+  accountId: string,
+  remoteIds: string[]
+): Map<string, { isRead: boolean; isStarred: boolean; folderRole: MobileFolderRole }> {
+  const uniqueIds = Array.from(new Set(remoteIds.filter((id) => Boolean(id && id.trim()))))
+  const out = new Map<string, { isRead: boolean; isStarred: boolean; folderRole: MobileFolderRole }>()
+  if (uniqueIds.length === 0) return out
+  const db = getMobileDb()
+  const CHUNK_SIZE = 400
+  for (let i = 0; i < uniqueIds.length; i += CHUNK_SIZE) {
+    const chunk = uniqueIds.slice(i, i + CHUNK_SIZE)
+    const placeholders = chunk.map(() => '?').join(', ')
+    const rows = db.getAllSync<{
+      remote_id: string
+      is_read: number
+      is_starred: number
+      folder_role: string
+    }>(
+      `SELECT remote_id, is_read, is_starred, folder_role FROM messages
+       WHERE account_id = ? AND remote_id IN (${placeholders});`,
+      [accountId, ...chunk]
+    )
+    for (const r of rows) {
+      out.set(String(r.remote_id), {
+        isRead: Boolean(r.is_read),
+        isStarred: Boolean(r.is_starred),
+        folderRole: normalizeFolderRole(r.folder_role)
+      })
+    }
+  }
+  return out
+}
+
 export function updateMessagesByRemoteId(
   accountId: string,
-  updates: Array<{ remoteId: string; isRead?: boolean; isStarred?: boolean }>
-): void {
-  if (updates.length === 0) return
+  updates: Array<{
+    remoteId: string
+    isRead?: boolean
+    isStarred?: boolean
+    folderRole?: MobileFolderRole
+  }>
+): number {
+  if (updates.length === 0) return 0
   const db = getMobileDb()
   const affectedThreads = new Set<string>()
+  let updatedCount = 0
 
   db.withTransactionSync(() => {
     for (const u of updates) {
@@ -2496,25 +2535,39 @@ export function updateMessagesByRemoteId(
         thread_id: string
         is_read: number
         is_starred: number
+        folder_role: string
       }>(
-        'SELECT id, thread_id, is_read, is_starred FROM messages WHERE account_id = ? AND remote_id = ?;',
+        'SELECT id, thread_id, is_read, is_starred, folder_role FROM messages WHERE account_id = ? AND remote_id = ?;',
         [accountId, u.remoteId]
       )
       for (const row of rows) {
         const nextRead = u.isRead !== undefined ? (u.isRead ? 1 : 0) : row.is_read
         const nextStar = u.isStarred !== undefined ? (u.isStarred ? 1 : 0) : row.is_starred
-        if (nextRead === row.is_read && nextStar === row.is_starred) continue
-        db.runSync('UPDATE messages SET is_read = ?, is_starred = ? WHERE id = ?;', [
-          nextRead,
-          nextStar,
-          row.id
-        ])
+        const nextRole = u.folderRole !== undefined ? normalizeFolderRole(u.folderRole) : normalizeFolderRole(row.folder_role)
+        const currentRole = normalizeFolderRole(row.folder_role)
+        if (nextRead === row.is_read && nextStar === row.is_starred && nextRole === currentRole) continue
+        if (nextRole !== currentRole) {
+          db.runSync(
+            nextRole === 'custom'
+              ? 'UPDATE messages SET is_read = ?, is_starred = ?, folder_role = ? WHERE id = ?;'
+              : 'UPDATE messages SET is_read = ?, is_starred = ?, folder_role = ?, folder_name = NULL WHERE id = ?;',
+            [nextRead, nextStar, nextRole, row.id]
+          )
+        } else {
+          db.runSync('UPDATE messages SET is_read = ?, is_starred = ? WHERE id = ?;', [
+            nextRead,
+            nextStar,
+            row.id
+          ])
+        }
         affectedThreads.add(row.thread_id)
+        updatedCount += 1
       }
     }
 
     recomputeThreadsFromMessages(db, affectedThreads)
   })
+  return updatedCount
 }
 
 export function reconcileInboxThreads(

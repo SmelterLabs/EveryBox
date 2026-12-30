@@ -101,11 +101,20 @@ private class PeerCheck(private val tls: SSLSocketFactory, private val publicOnl
 }
 
 // status, Location resolved against the requested address (null when absent), whether the server is at a
-// private address and, for a 2xx answer only, the body as UTF-8 text. With publicOnly a server at a
-// private address is refused before anything is sent to it.
-internal fun httpsGetWithoutRedirects(url: String, maxBytes: Int, timeoutMs: Int, publicOnly: Boolean): Map<String, Any?> {
+// private address, ETag/Last-Modified validators and, for a 2xx answer only, the body as UTF-8 text.
+// With publicOnly a server at a private address is refused before anything is sent to it.
+internal fun httpsGetWithoutRedirects(
+  url: String,
+  maxBytes: Int,
+  timeoutMs: Int,
+  publicOnly: Boolean,
+  ifNoneMatch: String? = null,
+  ifModifiedSince: String? = null
+): Map<String, Any?> {
   val deadline = System.nanoTime() + timeoutMs * 1_000_000L
   val connection = openHttpsGet(url, timeoutMs)
+  if (!ifNoneMatch.isNullOrBlank()) connection.setRequestProperty("If-None-Match", ifNoneMatch)
+  if (!ifModifiedSince.isNullOrBlank()) connection.setRequestProperty("If-Modified-Since", ifModifiedSince)
   val peer = PeerCheck(connection.sslSocketFactory, publicOnly)
   connection.sslSocketFactory = peer
   return within(timeoutMs, connection) {
@@ -115,7 +124,9 @@ internal fun httpsGetWithoutRedirects(url: String, maxBytes: Int, timeoutMs: Int
       "status" to status,
       "location" to connection.getHeaderField("Location")?.let { URL(URL(url), it).toString() },
       "body" to String(body, Charsets.UTF_8),
-      "privateAddress" to peer.peerIsPrivate
+      "privateAddress" to peer.peerIsPrivate,
+      "etag" to connection.getHeaderField("ETag"),
+      "lastModified" to connection.getHeaderField("Last-Modified")
     )
   }
 }

@@ -26,8 +26,8 @@ const stored: unknown[] = []
 const pruned: unknown[][] = []
 
 const { syncMicrosoftAccount } = await import('../apps/mobile/src/sync/graphDelta')
-const { syncAllCalendars, isPublicHttpsUrl, parseIcsFeed } = await import('../apps/mobile/src/sync/calendarSync')
-const { getValidOAuthAccessToken, forgetOAuthAccount } = await import('../apps/mobile/src/sync/oauthClients')
+const { syncAllCalendars, isPublicHttpsUrl, parseIcsFeed, resetCalendarSyncStateForTesting } = await import('../apps/mobile/src/sync/calendarSync')
+const { getValidOAuthAccessToken, forgetOAuthAccount, clearOAuthTokenCacheForTesting } = await import('../apps/mobile/src/sync/oauthClients')
 
 const icsTime = (at: number): string => new Date(at).toISOString().replace(/[-:]|\.\d+/g, '')
 const icsEvent = (uid: string, at: number): string =>
@@ -44,6 +44,8 @@ const reply = (body: string, extra: { url?: string; length?: number } = {}) => (
 
 beforeEach(() => {
   secrets.clear()
+  clearOAuthTokenCacheForTesting()
+  resetCalendarSyncStateForTesting()
   stored.length = 0
   pruned.length = 0
   accounts = []

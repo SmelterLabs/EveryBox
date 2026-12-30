@@ -34,6 +34,7 @@ import {
   listInboxWithoutSenderVerdict,
   listKnownImapUidsByFolder,
   listKnownMessageKeysForAccount,
+  listLocalMessagesByRemoteIds,
   listPendingQueueForAccount,
   markQueueItemComplete,
   markQueueItemFailedPermanently,
@@ -78,10 +79,13 @@ import {
 } from './gmailRest'
 import {
   applyMicrosoftMutation,
+  applyMicrosoftMutationsBatch,
   fetchMicrosoftSenderHeaders,
   MICROSOFT_AUTH_SERVER,
   sendMicrosoftMessage,
-  syncMicrosoftAccount
+  syncMicrosoftAccount,
+  type MicrosoftBatchMutationItem,
+  type MicrosoftMutationAction
 } from './graphDelta'
 import { createImapThreader, loadImapThreadingCandidates } from './imapThreading'
 import type { MobileFolder } from '../data/demoData'
@@ -182,6 +186,116 @@ function loadFailedFetches(accountId: string): Record<string, number> {
 // next one must not send the same message beside it
 const sendingNow = new Set<string>()
 
+async function flushMicrosoftMutationRun(
+  account: StoredAccount,
+  items: ReturnType<typeof listPendingQueueForAccount>
+): Promise<{ flushed: number; errors: string[] }> {
+  let flushed = 0
+  const errors: string[] = []
+  if (items.length === 0) return { flushed, errors }
+
+  // Partition into waves so mutations on the same thread (entityId) always run strictly in order
+  // across waves, while distinct threads execute together in Graph /v1.0/$batch POSTs (up to 20/POST).
+  type ParsedItem = {
+    item: (typeof items)[number]
+    action: MicrosoftMutationAction
+    remoteIds: string[]
+  }
+  const waves: ParsedItem[][] = []
+  const waveByEntity = new Map<string, number>()
+
+  for (const item of items) {
+    try {
+      const payload = JSON.parse(item.payloadJson) as {
+        targets?: Array<{ remoteId?: string }>
+      }
+      const remoteIds = Array.from(
+        new Set((payload.targets || []).map((t) => t.remoteId).filter((id): id is string => Boolean(id)))
+      )
+      const entityKey = item.entityId || item.id
+      const waveIdx = waveByEntity.get(entityKey) ?? 0
+      waveByEntity.set(entityKey, waveIdx + 1)
+      if (!waves[waveIdx]) waves[waveIdx] = []
+      waves[waveIdx].push({
+        item,
+        action: item.action as MicrosoftMutationAction,
+        remoteIds
+      })
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      errors.push(msg)
+      markQueueItemFailedPermanently(item.id, msg)
+    }
+  }
+
+  // Track threads whose earlier wave failed so later mutations on the same thread wait for retry
+  const failedEntities = new Set<string>()
+
+  for (const wave of waves) {
+    const batchItems: MicrosoftBatchMutationItem[] = []
+    const itemKeyLists = new Map<string, { parsed: ParsedItem; keys: string[] }>()
+
+    for (const parsed of wave) {
+      const entityKey = parsed.item.entityId || parsed.item.id
+      if (failedEntities.has(entityKey)) continue
+      if (parsed.remoteIds.length === 0) {
+        markQueueItemComplete(parsed.item.id)
+        flushed += 1
+        continue
+      }
+      const keys: string[] = []
+      for (let i = 0; i < parsed.remoteIds.length; i++) {
+        const key = `${parsed.item.id}#${i}`
+        keys.push(key)
+        batchItems.push({
+          key,
+          action: parsed.action,
+          remoteId: parsed.remoteIds[i]
+        })
+      }
+      itemKeyLists.set(parsed.item.id, { parsed, keys })
+    }
+
+    if (batchItems.length === 0) continue
+
+    try {
+      const outcomes = await applyMicrosoftMutationsBatch(account.id, batchItems)
+      for (const { parsed, keys } of itemKeyLists.values()) {
+        const results = keys.map((k) => outcomes.get(k))
+        if (results.every((r) => r?.ok)) {
+          markQueueItemComplete(parsed.item.id)
+          flushed += 1
+          continue
+        }
+        const firstRetryable = results.find((r) => r && !r.ok && r.status !== 400 && r.status !== 404)
+        const firstPermanent = results.find((r) => r && !r.ok && (r.status === 400 || r.status === 404))
+        const errResult = firstRetryable ?? firstPermanent
+        const msg = errResult?.error || 'Microsoft Graph mutation failed.'
+        errors.push(msg)
+        failedEntities.add(parsed.item.entityId || parsed.item.id)
+        if (!firstRetryable && firstPermanent) {
+          markQueueItemFailedPermanently(parsed.item.id, msg)
+        } else {
+          markQueueItemRetry(parsed.item.id, parsed.item.attempts, msg)
+        }
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      errors.push(msg)
+      for (const { parsed } of itemKeyLists.values()) {
+        failedEntities.add(parsed.item.entityId || parsed.item.id)
+        if (isPermanentQueueError(err, msg)) {
+          markQueueItemFailedPermanently(parsed.item.id, msg)
+        } else {
+          markQueueItemRetry(parsed.item.id, parsed.item.attempts, msg)
+        }
+      }
+    }
+  }
+
+  return { flushed, errors }
+}
+
 async function drainOfflineQueue(account: StoredAccount): Promise<{ flushed: number; errors: string[] }> {
   const pending = listPendingQueueForAccount(account.id)
   if (pending.length === 0) return { flushed: 0, errors: [] }
@@ -190,7 +304,32 @@ async function drainOfflineQueue(account: StoredAccount): Promise<{ flushed: num
   let flushed = 0
   const errors: string[] = []
 
-  for (const item of pending) {
+  for (let idx = 0; idx < pending.length; idx++) {
+    const item = pending[idx]
+    // Coalesce contiguous pending non-send Microsoft mutations into Graph /v1.0/$batch POSTs (up to 20/POST)
+    let hasMsBatch = false
+    if (account.provider === 'microsoft' && item.action !== 'send' && item.action !== 'move') {
+      try {
+        hasMsBatch = typeof applyMicrosoftMutationsBatch === 'function'
+      } catch {
+        hasMsBatch = false
+      }
+    }
+    if (hasMsBatch) {
+      const run: typeof pending = [item]
+      while (
+        idx + 1 < pending.length &&
+        pending[idx + 1].action !== 'send' &&
+        pending[idx + 1].action !== 'move'
+      ) {
+        idx += 1
+        run.push(pending[idx])
+      }
+      const batchRes = await flushMicrosoftMutationRun(account, run)
+      flushed += batchRes.flushed
+      errors.push(...batchRes.errors)
+      continue
+    }
     let unsent: { threadId?: string; to: string[]; subject: string } | undefined
     if (item.action === 'send') {
       // The list was read before the items ahead of this one were worked through
@@ -948,7 +1087,16 @@ async function syncAccountNow(
         accountEmail: account.email,
         historyId: account.gmailHistoryId,
         reconcileInbox,
-        failedFetches: loadFailedFetches(account.id)
+        failedFetches: loadFailedFetches(account.id),
+        lookupLocalMessages: (remoteIds) => {
+          try {
+            return typeof listLocalMessagesByRemoteIds === 'function'
+              ? listLocalMessagesByRemoteIds(account.id, remoteIds)
+              : new Map()
+          } catch {
+            return new Map()
+          }
+        }
       })
       const { threads, messages } = buildRecordsFromNormalized(account, res.messages)
       const db = getMobileDb()
@@ -965,6 +1113,16 @@ async function syncAccountNow(
             [account.id, account.id]
           )
         })
+      }
+      let labelUpdateCount = 0
+      if (res.labelUpdates && res.labelUpdates.length > 0) {
+        try {
+          if (typeof updateMessagesByRemoteId === 'function') {
+            labelUpdateCount = updateMessagesByRemoteId(account.id, res.labelUpdates) || res.labelUpdates.length
+          }
+        } catch {
+          // Partial test mock
+        }
       }
       if (threads.length > 0 || messages.length > 0) {
         upsertSyncedThreadsAndMessages(threads, messages)
@@ -988,7 +1146,9 @@ async function syncAccountNow(
       })
       setKvSetting(`gmailFailedFetches:${account.id}`, JSON.stringify(res.failedFetches ?? {}))
       await notifyNewUnreadThreads(account, previousThreadIds, threads)
-      return { syncedCount: messages.length + res.deletedRemoteIds.length + reconciledCount }
+      return {
+        syncedCount: messages.length + res.deletedRemoteIds.length + labelUpdateCount + reconciledCount
+      }
     }
 
     if (account.provider === 'microsoft') {

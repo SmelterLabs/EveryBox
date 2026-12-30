@@ -45,6 +45,19 @@ export function companionSecretKey(accountId: string): string {
 }
 
 const lastWorkingUrlByList = new Map<string, string>()
+const lastVerifiedAtByUrl = new Map<string, number>()
+
+// Happy Eyeballs stagger between preferred and fallback URLs on idempotent calls
+export const HAPPY_EYEBALLS_STAGGER_MS = 300
+// A URL verified within this window is trusted directly for `once: true` mutations without an extra /accounts probe
+const RECENTLY_VERIFIED_URL_MS = 30_000
+
+/** Resets cached working URLs and refused-key timers (for unit tests). */
+export function resetBridgeUrlCacheForTesting(): void {
+  lastWorkingUrlByList.clear()
+  lastVerifiedAtByUrl.clear()
+  refusedKeys.clear()
+}
 
 // A computer that no longer knows this phone's key takes only a few requests under it a minute, and pairing
 // again needs those. So a key that an address turned away rests there, for every account that shares it.
@@ -64,10 +77,227 @@ const UPDATE_DESKTOP = 'Update EveryBox on your computer, then pair this phone a
 const BRIDGE_UNREACHABLE =
   'Could not reach EveryBox Desktop. Make sure your PC is awake and on the same Wi-Fi (or VPN).'
 
+type BridgeCallOpts = {
+  /** For a request the desktop needs a while to answer, such as a question for its AI */
+  slowAnswerMs?: number
+  /** For a request that must not be carried out twice: once an address took it, no other is tried */
+  once?: boolean
+  /** Asks even while the key rests: whether the computer still knows it is the question */
+  evenIfRefused?: boolean
+  /** Ends the request when the person walks away from it: the desktop sees the phone hang up */
+  signal?: AbortSignal
+}
+
+type BridgeAttemptOutcome =
+  | { kind: 'ok'; base: string; body: Record<string, unknown> }
+  | { kind: 'auth_error'; base: string; err: Error }
+  | { kind: 'fail'; base: string; err: Error; connected: boolean; priority: number }
+
+async function sendBridgeToSingleUrl(
+  base: string,
+  cacheKey: string,
+  secret: string,
+  deviceId: string | undefined,
+  path: string,
+  body: Record<string, unknown>,
+  opts: BridgeCallOpts | undefined,
+  patient: boolean,
+  inFlightNonces: Set<string>,
+  isCancelled: () => boolean
+): Promise<BridgeAttemptOutcome> {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    if (isCancelled() || opts?.signal?.aborted) {
+      return { kind: 'fail', base, err: new Error(PAIRING_STOPPED), connected: false, priority: 0 }
+    }
+    const envelope = sealCompanionRequest(secret, deviceId, path, body, Date.now(), getRandomBytes)
+    inFlightNonces.add(envelope.n)
+    const hangUp = (): void => void cancelPost(envelope.n)
+    opts?.signal?.addEventListener('abort', hangUp)
+    const answer = await postJson(
+      `${base}/api/companion`,
+      JSON.stringify(envelope),
+      patient ? 10_000 : 2_500,
+      Math.max(15_000, opts?.slowAnswerMs ?? 0),
+      BRIDGE_REPLY_MAX_BYTES,
+      envelope.n
+    ).finally(() => {
+      inFlightNonces.delete(envelope.n)
+      opts?.signal?.removeEventListener('abort', hangUp)
+    })
+    if (isCancelled()) {
+      return { kind: 'fail', base, err: new Error(PAIRING_STOPPED), connected: answer.connected, priority: 0 }
+    }
+    const reply = openCompanionReply(secret, envelope.n, parseJson(answer.body))
+    if (!reply) {
+      if (answer.status === 0) {
+        if (opts?.signal?.aborted) {
+          return { kind: 'fail', base, err: new Error(PAIRING_STOPPED), connected: answer.connected, priority: 3 }
+        }
+        if (answer.connected && opts?.once) {
+          return {
+            kind: 'auth_error',
+            base,
+            err: new Error('EveryBox Desktop took the request but did not confirm it in time.')
+          }
+        }
+        return { kind: 'fail', base, err: new Error(BRIDGE_UNREACHABLE), connected: answer.connected, priority: 1 }
+      }
+      if (answer.status === 429 || answer.status === 503) {
+        const err = Object.assign(
+          new Error(
+            answer.status === 429
+              ? 'Too many attempts. Try again in a minute.'
+              : 'EveryBox Desktop is temporarily unavailable. Retrying…'
+          ),
+          { status: answer.status, retryable: true }
+        )
+        return { kind: 'fail', base, err, connected: true, priority: 2 }
+      }
+      const err = new Error(answer.status === 401 && !deviceId ? LINK_USED : BRIDGE_REFUSED)
+      if (answer.status === 401 && deviceId) refusedKeys.set(`${deviceId} ${base}`, Date.now())
+      return { kind: 'fail', base, err, connected: true, priority: 2 }
+    }
+    lastWorkingUrlByList.set(cacheKey, base)
+    lastVerifiedAtByUrl.set(base, Date.now())
+    refusedKeys.delete(`${deviceId} ${base}`)
+    if (reply.status !== 200 || reply.body.ok === false) {
+      const isRestartRetry =
+        attempt === 0 &&
+        (reply.body.code === 'bridge_restarted' || (reply.status === 503 && reply.body.retryable === true))
+      if (isRestartRetry) {
+        continue
+      }
+      const err = new Error(
+        typeof reply.body.error === 'string' ? reply.body.error : `Desktop companion ${reply.status}`
+      ) as Error & { status?: number; code?: string; retryable?: boolean }
+      err.status = reply.status
+      if (typeof reply.body.code === 'string') err.code = reply.body.code
+      if (typeof reply.body.retryable === 'boolean') err.retryable = reply.body.retryable
+      return { kind: 'auth_error', base, err }
+    }
+    return { kind: 'ok', base, body: reply.body }
+  }
+  return { kind: 'fail', base, err: new Error(BRIDGE_UNREACHABLE), connected: false, priority: 1 }
+}
+
 /**
- * Sends one sealed request to the paired desktop, trying each saved address in turn. An answer
- * that does not open under `secret` (another host on that address, an error page, plain JSON)
- * counts as an unreachable address: the next one is tried, the host is never remembered, and
+ * Races multiple candidate URLs with a 300 ms Happy Eyeballs stagger for idempotent requests.
+ * Cancels all losing in-flight posts immediately via `cancelPost(nonce)` once an authenticated
+ * reply opens, and updates `lastWorkingUrlByList` so concurrent/subsequent calls use the winner.
+ */
+function raceBridgeUrls(
+  ordered: string[],
+  cacheKey: string,
+  secret: string,
+  deviceId: string | undefined,
+  path: string,
+  body: Record<string, unknown>,
+  opts: BridgeCallOpts | undefined
+): Promise<Record<string, unknown>> {
+  return new Promise((resolve, reject) => {
+    const inFlightNonces = new Set<string>()
+    let settled = false
+    let nextIdx = 0
+    let finishedCount = 0
+    let staggerTimer: ReturnType<typeof setTimeout> | null = null
+    let bestErr: Error = new Error(BRIDGE_UNREACHABLE)
+    let bestErrPriority = 0
+
+    const cancelAllOthers = (): void => {
+      if (staggerTimer) {
+        clearTimeout(staggerTimer)
+        staggerTimer = null
+      }
+      for (const nonce of inFlightNonces) {
+        void cancelPost(nonce)
+      }
+      inFlightNonces.clear()
+    }
+
+    const onAbort = (): void => {
+      if (settled) return
+      settled = true
+      cancelAllOthers()
+      reject(new Error(PAIRING_STOPPED))
+    }
+    opts?.signal?.addEventListener('abort', onAbort)
+
+    const cleanup = (): void => {
+      opts?.signal?.removeEventListener('abort', onAbort)
+      cancelAllOthers()
+    }
+
+    const scheduleNext = (): void => {
+      if (settled || nextIdx >= ordered.length || staggerTimer) return
+      staggerTimer = setTimeout(() => {
+        staggerTimer = null
+        launchNext()
+      }, HAPPY_EYEBALLS_STAGGER_MS)
+    }
+
+    const launchNext = (): void => {
+      if (settled || nextIdx >= ordered.length) return
+      const idx = nextIdx++
+      const base = ordered[idx]
+      const patient = idx === ordered.length - 1 || idx === 0
+      if (nextIdx < ordered.length) scheduleNext()
+
+      void sendBridgeToSingleUrl(
+        base,
+        cacheKey,
+        secret,
+        deviceId,
+        path,
+        body,
+        opts,
+        patient,
+        inFlightNonces,
+        () => settled
+      ).then((outcome) => {
+        if (settled) return
+        if (outcome.kind === 'ok') {
+          settled = true
+          cleanup()
+          resolve(outcome.body)
+          return
+        }
+        if (outcome.kind === 'auth_error') {
+          settled = true
+          cleanup()
+          reject(outcome.err)
+          return
+        }
+        if (outcome.priority >= bestErrPriority) {
+          bestErrPriority = outcome.priority
+          bestErr = outcome.err
+        }
+        finishedCount += 1
+        if (finishedCount >= ordered.length) {
+          settled = true
+          cleanup()
+          reject(bestErr)
+          return
+        }
+        // Current URL failed early before the 300 ms stagger elapsed: start the next candidate right away
+        if (nextIdx < ordered.length) {
+          if (staggerTimer) {
+            clearTimeout(staggerTimer)
+            staggerTimer = null
+          }
+          launchNext()
+        }
+      })
+    }
+
+    launchNext()
+  })
+}
+
+/**
+ * Sends one sealed request to the paired desktop, trying saved addresses with Happy Eyeballs
+ * staggering for idempotent calls and strict single-target delivery for `once: true` mutations.
+ * An answer that does not open under `secret` (another host on that address, an error page, plain
+ * JSON) counts as an unreachable address: the next one is tried, the host is never remembered, and
  * nothing it wrote is shown or acted on, only its status code.
  */
 async function callBridge(
@@ -76,92 +306,124 @@ async function callBridge(
   deviceId: string | undefined,
   path: string,
   body: Record<string, unknown>,
-  opts?: {
-    /** For a request the desktop needs a while to answer, such as a question for its AI */
-    slowAnswerMs?: number
-    /** For a request that must not be carried out twice: once an address took it, no other is tried */
-    once?: boolean
-    /** Asks even while the key rests: whether the computer still knows it is the question */
-    evenIfRefused?: boolean
-    /** Ends the request when the person walks away from it: the desktop sees the phone hang up */
-    signal?: AbortSignal
-  }
+  opts?: BridgeCallOpts
 ): Promise<Record<string, unknown>> {
   // Addresses were checked when the pairing link was read; only that list is ever stored
   const urls = rawUrls.split(',').filter(Boolean)
   if (urls.length === 0) {
     throw new Error('No Desktop Companion URL configured.')
   }
+  if (opts?.signal?.aborted) throw new Error(PAIRING_STOPPED)
   const cacheKey = urls.join(',')
-  const preferred = lastWorkingUrlByList.get(cacheKey)
   const isResting = (base: string): boolean =>
     !opts?.evenIfRefused && Math.abs(Date.now() - (refusedKeys.get(`${deviceId} ${base}`) ?? 0)) < REFUSED_KEY_REST_MS
-  const ordered = (
-    preferred && urls.includes(preferred)
-      ? [preferred, ...urls.filter((u) => u !== preferred)]
-      : urls
-  ).filter((base) => !isResting(base))
+  const getOrdered = (): string[] => {
+    const preferred = lastWorkingUrlByList.get(cacheKey)
+    return (
+      preferred && urls.includes(preferred)
+        ? [preferred, ...urls.filter((u) => u !== preferred)]
+        : urls
+    ).filter((base) => !isResting(base))
+  }
 
-  let lastErr = new Error(ordered.length > 0 ? BRIDGE_UNREACHABLE : BRIDGE_REFUSED)
+  let ordered = getOrdered()
+  if (ordered.length === 0) {
+    throw new Error(BRIDGE_REFUSED)
+  }
+
+  // Idempotent multi-URL request: Happy Eyeballs race with 300 ms stagger
+  if (!opts?.once && ordered.length > 1) {
+    return raceBridgeUrls(ordered, cacheKey, secret, deviceId, path, body, opts)
+  }
+
+  // Non-idempotent (`once: true`) request with multiple URLs: never send the mutation to two URLs.
+  // When authenticated (paired deviceId) and the preferred URL was not recently verified, race a
+  // lightweight `/accounts` probe first and send the single mutation only to the winner.
+  if (opts?.once && deviceId && ordered.length > 1) {
+    const preferred = lastWorkingUrlByList.get(cacheKey)
+    const recentlyVerified =
+      Boolean(preferred) &&
+      ordered.includes(preferred!) &&
+      Date.now() - (lastVerifiedAtByUrl.get(preferred!) ?? 0) < RECENTLY_VERIFIED_URL_MS
+
+    if (!recentlyVerified) {
+      await raceBridgeUrls(ordered, cacheKey, secret, deviceId, '/accounts', {}, {
+        evenIfRefused: opts.evenIfRefused,
+        signal: opts.signal
+      })
+      ordered = getOrdered()
+    }
+    const targetUrl = ordered[0]
+    const nonces = new Set<string>()
+    const outcome = await sendBridgeToSingleUrl(
+      targetUrl,
+      cacheKey,
+      secret,
+      deviceId,
+      path,
+      body,
+      opts,
+      true,
+      nonces,
+      () => false
+    )
+    if (outcome.kind === 'ok') return outcome.body
+    if (outcome.kind === 'auth_error') throw outcome.err
+    // If the cached recently-verified URL could not even be connected to (nothing sent), probe once
+    // across the remaining URLs to pick a live host and send the mutation solely to that winner.
+    if (recentlyVerified && !outcome.connected) {
+      lastVerifiedAtByUrl.delete(targetUrl)
+      const alternates = ordered.filter((u) => u !== targetUrl)
+      if (alternates.length > 0) {
+        await raceBridgeUrls(alternates, cacheKey, secret, deviceId, '/accounts', {}, {
+          evenIfRefused: opts.evenIfRefused,
+          signal: opts.signal
+        })
+        const winner = lastWorkingUrlByList.get(cacheKey)
+        if (winner && winner !== targetUrl) {
+          const retryNonces = new Set<string>()
+          const retryOutcome = await sendBridgeToSingleUrl(
+            winner,
+            cacheKey,
+            secret,
+            deviceId,
+            path,
+            body,
+            opts,
+            true,
+            retryNonces,
+            () => false
+          )
+          if (retryOutcome.kind === 'ok') return retryOutcome.body
+          throw retryOutcome.err
+        }
+      }
+    }
+    throw outcome.err
+  }
+
+  // Single URL (or unauthenticated pairing `once: true` sequential fallback)
+  let lastErr = new Error(BRIDGE_UNREACHABLE)
+  const preferred = lastWorkingUrlByList.get(cacheKey)
   for (let i = 0; i < ordered.length; i++) {
     const base = ordered[i]
-    // A long wait for the connection is only given to the address that answered last time, or the last one left
     const patient = i === ordered.length - 1 || base === preferred
-    for (let attempt = 0; attempt < 2; attempt++) {
-      const envelope = sealCompanionRequest(secret, deviceId, path, body, Date.now(), getRandomBytes)
-      if (opts?.signal?.aborted) throw new Error(PAIRING_STOPPED)
-      const hangUp = (): void => void cancelPost(envelope.n)
-      opts?.signal?.addEventListener('abort', hangUp)
-      const answer = await postJson(
-        `${base}/api/companion`,
-        JSON.stringify(envelope),
-        patient ? 10_000 : 2_500,
-        Math.max(15_000, opts?.slowAnswerMs ?? 0),
-        BRIDGE_REPLY_MAX_BYTES,
-        envelope.n
-      ).finally(() => opts?.signal?.removeEventListener('abort', hangUp))
-      const reply = openCompanionReply(secret, envelope.n, parseJson(answer.body))
-      if (!reply) {
-        if (answer.status === 0) {
-          if (opts?.signal?.aborted) throw new Error(PAIRING_STOPPED)
-          if (answer.connected && opts?.once) {
-            throw new Error('EveryBox Desktop took the request but did not confirm it in time.')
-          }
-          lastErr = new Error(BRIDGE_UNREACHABLE)
-        } else if (answer.status === 429 || answer.status === 503) {
-          lastErr = Object.assign(
-            new Error(
-              answer.status === 429
-                ? 'Too many attempts. Try again in a minute.'
-                : 'EveryBox Desktop is temporarily unavailable. Retrying…'
-            ),
-            { status: answer.status, retryable: true }
-          )
-        } else {
-          lastErr = new Error(answer.status === 401 && !deviceId ? LINK_USED : BRIDGE_REFUSED)
-          if (answer.status === 401 && deviceId) refusedKeys.set(`${deviceId} ${base}`, Date.now())
-        }
-        break
-      }
-      lastWorkingUrlByList.set(cacheKey, base)
-      refusedKeys.delete(`${deviceId} ${base}`)
-      if (reply.status !== 200 || reply.body.ok === false) {
-        const isRestartRetry =
-          attempt === 0 &&
-          (reply.body.code === 'bridge_restarted' || (reply.status === 503 && reply.body.retryable === true))
-        if (isRestartRetry) {
-          continue
-        }
-        const err = new Error(
-          typeof reply.body.error === 'string' ? reply.body.error : `Desktop companion ${reply.status}`
-        ) as Error & { status?: number; code?: string; retryable?: boolean }
-        err.status = reply.status
-        if (typeof reply.body.code === 'string') err.code = reply.body.code
-        if (typeof reply.body.retryable === 'boolean') err.retryable = reply.body.retryable
-        throw err
-      }
-      return reply.body
-    }
+    const nonces = new Set<string>()
+    const outcome = await sendBridgeToSingleUrl(
+      base,
+      cacheKey,
+      secret,
+      deviceId,
+      path,
+      body,
+      opts,
+      patient,
+      nonces,
+      () => false
+    )
+    if (outcome.kind === 'ok') return outcome.body
+    if (outcome.kind === 'auth_error') throw outcome.err
+    lastErr = outcome.err
   }
   throw lastErr
 }
@@ -181,6 +443,11 @@ async function loadCredentials(mobileAccountId: string): Promise<CompanionCreden
     throw new Error('Companion pairing missing. Re-pair with EveryBox Desktop.')
   }
   return JSON.parse(raw) as CompanionCredentials
+}
+
+/** Loads companion pairing credentials once so multi-chunk downloads avoid repeated Keystore IPC. */
+export function loadCompanionCredentials(mobileAccountId: string): Promise<CompanionCredentials> {
+  return loadCredentials(mobileAccountId)
 }
 
 /**
@@ -809,7 +1076,7 @@ export async function moveCompanionThreads(opts: {
   }
   if (opts.folderRole === 'custom' && opts.folderName) body.folderName = opts.folderName
   if (opts.targetAccount) body.targetAccountId = companionTarget(opts.targetAccount).desktopAccountId
-  const data = await callBridge(baseUrl, creds.key, creds.deviceId, '/move', body)
+  const data = await callBridge(baseUrl, creds.key, creds.deviceId, '/move', body, { once: true })
   return { pending: data.pending === true }
 }
 
@@ -1008,8 +1275,10 @@ export async function forwardCompanionInvite(
 
 // ---- Attachments, composing and search ------------------------------------------------------
 
-/** Files cross the bridge in pieces this size, the same as the desktop reads and accepts. */
+/** Upload chunks stay at 256 KiB to stay comfortably under the bridge's 1 MiB incoming request cap. */
 export const COMPANION_FILE_CHUNK_BYTES = 256 * 1024
+/** Download chunks request up to 1 MiB (supported by newer desktops; older desktops cap to 256 KiB). */
+export const COMPANION_FILE_FETCH_CHUNK_BYTES = 1024 * 1024
 
 export interface CompanionAttachmentChunk {
   filename: string
@@ -1019,17 +1288,24 @@ export interface CompanionAttachmentChunk {
   /** Standard base64 */
   data: string
   done: boolean
+  /** Optional full-file hex SHA-256 when provided by the desktop */
+  sha256?: string
 }
 
 /** One piece of a received attachment, read from the mail server by the desktop. */
 export async function fetchCompanionAttachmentChunk(
   account: StoredAccount,
   ref: { threadId: string; messageId: string; attachmentId: string },
-  offset: number
+  offset: number,
+  opts?: { chunkBytes?: number; creds?: CompanionCredentials }
 ): Promise<CompanionAttachmentChunk> {
   const { baseUrl } = companionTarget(account)
-  const creds = await loadCredentials(account.id)
-  const data = await callBridge(baseUrl, creds.key, creds.deviceId, '/attachment/fetch', { ...ref, offset })
+  const creds = opts?.creds ?? (await loadCredentials(account.id))
+  const reqBody: Record<string, unknown> = { ...ref, offset }
+  if (typeof opts?.chunkBytes === 'number' && opts.chunkBytes > 0) {
+    reqBody.chunkBytes = opts.chunkBytes
+  }
+  const data = await callBridge(baseUrl, creds.key, creds.deviceId, '/attachment/fetch', reqBody)
   if (typeof data.data !== 'string' || typeof data.size !== 'number') {
     throw new Error('EveryBox Desktop sent an attachment this app could not read. Update EveryBox on your computer.')
   }
@@ -1039,7 +1315,8 @@ export async function fetchCompanionAttachmentChunk(
     size: data.size,
     offset: typeof data.offset === 'number' ? data.offset : offset,
     data: data.data,
-    done: data.done === true
+    done: data.done === true,
+    sha256: typeof data.sha256 === 'string' ? data.sha256 : undefined
   }
 }
 
