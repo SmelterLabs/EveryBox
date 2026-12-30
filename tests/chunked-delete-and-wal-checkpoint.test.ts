@@ -249,36 +249,40 @@ describe('Plan K Step 4 — 2. Chunked Remove Account, sender-privacy parity, Sy
     }
 
     // Learned sender profiles
+    const now = Date.now()
     db.db
-      .prepare('INSERT INTO sender_profiles (sender_email, sender_name, total_messages, last_seen_at) VALUES (?, ?, ?, ?)')
-      .run('unique-only@unique-domain.example.net', 'Unique', 3, Date.now())
+      .prepare(
+        'INSERT INTO sender_profiles (sender_email, sender_domain, display_name, total_seen, updated_at) VALUES (?, ?, ?, ?, ?)'
+      )
+      .run('unique-only@unique-domain.example.net', 'unique-domain.example.net', 'Unique', 3, now)
     db.db
-      .prepare('INSERT INTO sender_profiles (sender_email, sender_name, total_messages, last_seen_at) VALUES (?, ?, ?, ?)')
-      .run('shared@shared-domain.example.net', 'Shared', 5, Date.now())
+      .prepare(
+        'INSERT INTO sender_profiles (sender_email, sender_domain, display_name, total_seen, updated_at) VALUES (?, ?, ?, ?, ?)'
+      )
+      .run('shared@shared-domain.example.net', 'shared-domain.example.net', 'Shared', 5, now)
 
     // Learned habit suggestions (both email-scoped and domain-scoped)
-    const now = Date.now()
     const insHabit = db.db.prepare(`
       INSERT INTO habit_suggestions (
-        id, kind, sender_email, sender_domain, action, title, description, evidence_count, status, created_at, updated_at
-      ) VALUES (?, 'archive', ?, ?, 'archive', 'Rule', 'Desc', 3, 'pending', ?, ?)
+        id, kind, pattern_key, sender_email, sender_domain, title, reason, rule_prompt, sample_count, status, created_at
+      ) VALUES (?, 'auto_archive', ?, ?, ?, 'Rule', 'Reason', 'Archive mail', 3, 'pending', ?)
     `)
-    insHabit.run('hs-unique-email', 'unique-only@unique-domain.example.net', null, now, now)
-    insHabit.run('hs-shared-email', 'shared@shared-domain.example.net', null, now, now)
-    insHabit.run('hs-unique-domain', null, 'unique-domain.example.net', now, now)
-    insHabit.run('hs-shared-domain', null, 'shared-domain.example.net', now, now)
+    insHabit.run('hs-unique-email', 'pk-ue', 'unique-only@unique-domain.example.net', null, now)
+    insHabit.run('hs-shared-email', 'pk-se', 'shared@shared-domain.example.net', null, now)
+    insHabit.run('hs-unique-domain', 'pk-ud', null, 'unique-domain.example.net', now)
+    insHabit.run('hs-shared-domain', 'pk-sd', null, 'shared-domain.example.net', now)
 
     // Voice profiles (one exclusive to acc-remove, one shared with acc-keep)
     db.db
       .prepare(
-        'INSERT INTO voice_profiles (id, name, kind, account_ids_json, summary, updated_at) VALUES (?, ?, ?, ?, ?, ?)'
+        'INSERT INTO voice_profiles (id, kind, name, account_ids_json, style_summary, updated_at) VALUES (?, ?, ?, ?, ?, ?)'
       )
-      .run('vp-only', 'Only Remove', 'account', JSON.stringify([removeAcc.id]), 'Style A', now)
+      .run('vp-only', 'account', 'Only Remove', JSON.stringify([removeAcc.id]), 'Style A', now)
     db.db
       .prepare(
-        'INSERT INTO voice_profiles (id, name, kind, account_ids_json, summary, updated_at) VALUES (?, ?, ?, ?, ?, ?)'
+        'INSERT INTO voice_profiles (id, kind, name, account_ids_json, style_summary, updated_at) VALUES (?, ?, ?, ?, ?, ?)'
       )
-      .run('vp-shared', 'Shared Voice', 'account', JSON.stringify([removeAcc.id, keepAcc.id]), 'Style B', now)
+      .run('vp-shared', 'account', 'Shared Voice', JSON.stringify([removeAcc.id, keepAcc.id]), 'Style B', now)
 
     // Autosave + split quote + kv_settings prefix
     db.upsertComposerAutosaveCompact({
