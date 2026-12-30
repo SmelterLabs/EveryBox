@@ -20,12 +20,15 @@ import {
   Paperclip,
   RefreshCw,
   Send,
+  Smile,
   Sparkles,
   Trash2,
   X
 } from 'lucide-react'
 import { registerComposerDirtyCheck, registerComposerFlush, useAppStore, type QuotedMessageContext } from '../store/useAppStore'
 import { EmailHtmlBody } from './EmailHtmlBody'
+import { EmojiPicker } from './EmojiPicker'
+import { findEmoticonMatchAtRange, replaceRangeWithText } from '../utils/emoji'
 import {
   composeOutgoingEmail,
   escapeHtmlText,
@@ -621,6 +624,7 @@ const ComposerDialog: React.FC<{
   // Rich-text editor + To input ref + active formatting indicators + inline link popover
   const editorRef = useRef<HTMLDivElement | null>(null)
   const dragFromEditorRef = useRef(false)
+  const isComposingRef = useRef(false)
   const toInputRef = useRef<HTMLInputElement | null>(null)
   const savedRangeRef = useRef<Range | null>(null)
   const [fmtActive, setFmtActive] = useState({ bold: false, italic: false, list: false })
@@ -641,6 +645,7 @@ const ComposerDialog: React.FC<{
   const [showAccountMenu, setShowAccountMenu] = useState(false)
   const [showSnippets, setShowSnippets] = useState(false)
   const [showSchedule, setShowSchedule] = useState(false)
+  const [showEmojiPicker, setShowEmojiPicker] = useState(false)
 
   // AI Writer bar
   const [aiPrompt, setAiPrompt] = useState('')
@@ -851,6 +856,7 @@ const ComposerDialog: React.FC<{
       setShowSnippets(false)
       setShowSchedule(false)
       setShowLinkPopover(false)
+      setShowEmojiPicker(false)
       setShowQuotedPreview(true)
       setIncludeQuotedInSend(true)
 
@@ -1224,6 +1230,7 @@ const ComposerDialog: React.FC<{
     setShowSnippets(false)
     setShowSchedule(false)
     setShowLinkPopover(false)
+    setShowEmojiPicker(false)
     minimizeComposer()
   }
 
@@ -1403,6 +1410,10 @@ const ComposerDialog: React.FC<{
     const onKey = (e: KeyboardEvent) => {
       if (matchesCombo(e, COMPOSER_SNIPPET_SHORTCUT)) {
         e.preventDefault()
+        setShowAccountMenu(false)
+        setShowSchedule(false)
+        setShowLinkPopover(false)
+        setShowEmojiPicker(false)
         setShowSnippets((v) => !v)
         return
       }
@@ -1414,11 +1425,29 @@ const ComposerDialog: React.FC<{
       if (e.key === 'Escape') {
         e.preventDefault()
         e.stopPropagation()
-        if (showAccountMenu || showSnippets || showSchedule || showLinkPopover) {
+        if (showAccountMenu || showSnippets || showSchedule || showLinkPopover || showEmojiPicker) {
+          const shouldRefocusEditor = showEmojiPicker
           setShowAccountMenu(false)
           setShowSnippets(false)
           setShowSchedule(false)
           setShowLinkPopover(false)
+          setShowEmojiPicker(false)
+          if (shouldRefocusEditor) {
+            const el = editorRef.current
+            if (el) {
+              el.focus()
+              const sel = window.getSelection()
+              if (
+                sel &&
+                savedRangeRef.current &&
+                el.contains(savedRangeRef.current.startContainer) &&
+                el.contains(savedRangeRef.current.endContainer)
+              ) {
+                sel.removeAllRanges()
+                sel.addRange(savedRangeRef.current)
+              }
+            }
+          }
         } else {
           void keyHandlersRef.current.handleSafeClose()
         }
@@ -1432,7 +1461,8 @@ const ComposerDialog: React.FC<{
     showAccountMenu,
     showSnippets,
     showSchedule,
-    showLinkPopover
+    showLinkPopover,
+    showEmojiPicker
   ])
 
   const handleSaveDraft = async () => {
@@ -1562,7 +1592,99 @@ const ComposerDialog: React.FC<{
       setLinkLabel('')
     }
     setLinkUrl('https://')
+    setShowAccountMenu(false)
+    setShowSnippets(false)
+    setShowSchedule(false)
+    setShowEmojiPicker(false)
     setShowLinkPopover((v) => !v)
+  }
+
+  const toggleEmojiPicker = () => {
+    const sel = window.getSelection()
+    if (sel && sel.rangeCount > 0 && editorRef.current?.contains(sel.anchorNode)) {
+      savedRangeRef.current = sel.getRangeAt(0).cloneRange()
+    } else if (!showEmojiPicker) {
+      savedRangeRef.current = null
+    }
+    setShowAccountMenu(false)
+    setShowSnippets(false)
+    setShowSchedule(false)
+    setShowLinkPopover(false)
+    setShowEmojiPicker((v) => !v)
+  }
+
+  const closeEmojiPickerAndFocusEditor = () => {
+    setShowEmojiPicker(false)
+    const el = editorRef.current
+    if (!el) return
+    el.focus()
+    const sel = window.getSelection()
+    if (
+      sel &&
+      savedRangeRef.current &&
+      el.contains(savedRangeRef.current.startContainer) &&
+      el.contains(savedRangeRef.current.endContainer)
+    ) {
+      sel.removeAllRanges()
+      sel.addRange(savedRangeRef.current)
+    }
+  }
+
+  const insertEmoji = (emoji: string, options: { keepOpen: boolean }) => {
+    const el = editorRef.current
+    if (!el) return
+    el.focus()
+
+    let targetRange: Range
+    if (
+      savedRangeRef.current &&
+      el.contains(savedRangeRef.current.startContainer) &&
+      el.contains(savedRangeRef.current.endContainer)
+    ) {
+      targetRange = savedRangeRef.current.cloneRange()
+    } else {
+      targetRange = document.createRange()
+      targetRange.selectNodeContents(el)
+      targetRange.collapse(false)
+    }
+
+    const nextRange = replaceRangeWithText(el, targetRange, emoji)
+    savedRangeRef.current = nextRange
+    syncFromEditorDom()
+
+    if (!options.keepOpen) {
+      setShowEmojiPicker(false)
+    }
+  }
+
+  const handleEditorKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (e.nativeEvent.isComposing || isComposingRef.current || e.keyCode === 229) return
+    if (e.ctrlKey || e.metaKey || e.altKey) return
+
+    const isSpace = e.key === ' '
+    const isEnter = e.key === 'Enter'
+    if (!isSpace && !isEnter) return
+
+    const el = editorRef.current
+    const sel = window.getSelection()
+    if (!el || !sel || sel.rangeCount === 0) return
+
+    const match = findEmoticonMatchAtRange(el, sel.getRangeAt(0))
+    if (!match) return
+
+    const tokenRange = document.createRange()
+    tokenRange.setStart(match.textNode, match.startOffset)
+    tokenRange.setEnd(match.textNode, match.endOffset)
+
+    if (isSpace) {
+      e.preventDefault()
+      savedRangeRef.current = replaceRangeWithText(el, tokenRange, `${match.emoji} `)
+      syncFromEditorDom()
+    } else {
+      // Preserve native Enter block/line-break handling right after the converted emoji
+      savedRangeRef.current = replaceRangeWithText(el, tokenRange, match.emoji)
+      syncFromEditorDom()
+    }
   }
 
   const insertLink = (e: React.FormEvent) => {
@@ -1818,6 +1940,7 @@ const ComposerDialog: React.FC<{
           e.stopPropagation()
           if (showAccountMenu) setShowAccountMenu(false)
           if (showSchedule) setShowSchedule(false)
+          if (showEmojiPicker) setShowEmojiPicker(false)
         }}
         className={`flex flex-col overflow-hidden rounded-2xl border ${
           isInteracting ? 'transition-none select-none' : 'transition-shadow duration-150'
@@ -1875,6 +1998,10 @@ const ComposerDialog: React.FC<{
                 type="button"
                 onClick={(e) => {
                   e.stopPropagation()
+                  setShowSnippets(false)
+                  setShowSchedule(false)
+                  setShowLinkPopover(false)
+                  setShowEmojiPicker(false)
                   setShowAccountMenu((v) => !v)
                 }}
                 className="inline-flex max-w-[360px] items-center gap-2 rounded-full border px-3 py-1 text-[12.5px] transition hover:bg-[var(--bg-hover)]"
@@ -2210,6 +2337,13 @@ const ComposerDialog: React.FC<{
             aria-label="Message body"
             data-placeholder="Write your message…"
             onInput={() => syncFromEditorDom()}
+            onKeyDown={handleEditorKeyDown}
+            onCompositionStart={() => {
+              isComposingRef.current = true
+            }}
+            onCompositionEnd={() => {
+              isComposingRef.current = false
+            }}
             onKeyUp={refreshFormatState}
             onMouseUp={refreshFormatState}
             onPaste={(e) => {
@@ -2528,6 +2662,14 @@ const ComposerDialog: React.FC<{
           </div>
         )}
 
+        {/* Emoji Picker Popover (anchored to composer dialog above footer toolbar) */}
+        {showEmojiPicker && (
+          <EmojiPicker
+            onSelect={insertEmoji}
+            onClose={closeEmojiPickerAndFocusEditor}
+          />
+        )}
+
         {/* Modern Footer Bar */}
         <div
           className="flex shrink-0 items-center justify-between gap-3 border-t px-5 py-3"
@@ -2594,6 +2736,25 @@ const ComposerDialog: React.FC<{
             >
               <Link2 size={14} />
             </button>
+            <button
+              type="button"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={(e) => {
+                e.stopPropagation()
+                toggleEmojiPicker()
+              }}
+              className="rounded-lg p-2 transition hover:bg-[var(--bg-hover)]"
+              style={{
+                background: showEmojiPicker ? 'var(--accent-soft)' : undefined,
+                color: showEmojiPicker ? 'var(--accent-text)' : 'var(--text-secondary)'
+              }}
+              title="Insert emoji"
+              aria-label="Insert emoji"
+              aria-expanded={showEmojiPicker}
+              aria-haspopup="dialog"
+            >
+              <Smile size={14} />
+            </button>
 
             <div className="mx-1.5 h-4 w-px" style={{ background: 'var(--border-subtle)' }} />
 
@@ -2614,7 +2775,13 @@ const ComposerDialog: React.FC<{
             </button>
             <button
               type="button"
-              onClick={() => setShowSnippets((v) => !v)}
+              onClick={() => {
+                setShowAccountMenu(false)
+                setShowSchedule(false)
+                setShowLinkPopover(false)
+                setShowEmojiPicker(false)
+                setShowSnippets((v) => !v)
+              }}
               className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[12px] font-medium transition hover:bg-[var(--bg-hover)]"
               style={{
                 background: showSnippets ? 'var(--bg-hover)' : 'transparent',
@@ -2677,6 +2844,10 @@ const ComposerDialog: React.FC<{
                 type="button"
                 onClick={(e) => {
                   e.stopPropagation()
+                  setShowAccountMenu(false)
+                  setShowSnippets(false)
+                  setShowLinkPopover(false)
+                  setShowEmojiPicker(false)
                   setShowSchedule((v) => !v)
                 }}
                 className="flex items-center justify-center px-2.5 text-white transition hover:brightness-110"
