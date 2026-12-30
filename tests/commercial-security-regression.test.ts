@@ -1201,7 +1201,7 @@ describe('6. PR Review Regression Fixes: Autopilot delete toasts, intranet/IPv6 
       const folderOnlyOverviewSql = prepareSpy.mock.calls.map((c) => String(c[0]))
       expect(folderOnlyOverviewSql.some((sql) => /SELECT\s+thread_id,\s*from_json/i.test(sql))).toBe(false)
 
-      // 3. Hidden sender with underscore in subdomain: scopes participant JSON query with LIKE ESCAPE '\' and excludes match
+      // 3. Hidden sender with underscore in subdomain: pre-filters via messages_fts + non-empty BCC index and excludes match
       const account = db.listAccounts()[0]
       const baseWithHiddenFolders = (
         handleToolCall(db, 'get_context', {}) as { counts: Record<string, number> }
@@ -1248,9 +1248,7 @@ describe('6. PR Review Regression Fixes: Autopilot delete toasts, intranet/IPv6 
       })
       const filteredCtx = handleToolCall(db, 'get_context', {}) as { counts: Record<string, number> }
       const senderScopedSql = prepareSpy.mock.calls.map((c) => String(c[0]))
-      expect(senderScopedSql.some((sql) => /from_json[\s\S]*FROM\s+messages[\s\S]*LIKE\s+\?\s+ESCAPE/i.test(sql))).toBe(
-        true
-      )
+      expect(senderScopedSql.some((sql) => /FROM\s+messages_fts[\s\S]*MATCH\s+\?/i.test(sql))).toBe(true)
       expect(filteredCtx.counts.inbox).toBe(baseWithHiddenFolders.inbox)
     } finally {
       vi.restoreAllMocks()

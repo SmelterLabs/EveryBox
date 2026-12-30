@@ -69,6 +69,9 @@ export const UNJUDGED_SENDER_SQL = 'is_sent = 0 AND is_draft = 0 AND (sender_ver
 export const UNSUBSCRIBE_MESSAGE_SQL =
   "COALESCE(unsubscribe_url, unsubscribe_mailto) IS NOT NULL AND is_sent = 0 AND folder_role NOT IN ('trash', 'junk')"
 
+/** Messages carrying at least one Bcc recipient. Shared so SQLite matches the partial index. */
+export const NONEMPTY_BCC_SQL = "bcc_json IS NOT NULL AND bcc_json != '' AND bcc_json != '[]'"
+
 /**
  * Indexes for reads that every background sync or autopilot pass makes. Without them each of those reads fetches
  * every row of an account (or all sent mail) from all over the file, on the main thread.
@@ -82,7 +85,8 @@ const SYNC_INDEXES: [name: string, definition: string][] = [
   [
     'idx_messages_unsubscribe_cover',
     `messages(is_sent, account_id, thread_id, date DESC, from_json, is_draft, folder_role, sender_verified, unsubscribe_url, unsubscribe_mailto) WHERE ${UNSUBSCRIBE_MESSAGE_SQL}`
-  ]
+  ],
+  ['idx_messages_nonempty_bcc', `messages(account_id, thread_id) WHERE ${NONEMPTY_BCC_SQL}`]
 ]
 
 function missingSyncIndexes(db: DatabaseSync): [name: string, definition: string][] {

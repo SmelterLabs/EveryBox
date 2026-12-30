@@ -428,6 +428,8 @@ export class GlassmailDB {
     this.dbPath = join(userDataDir, 'glassmail.sqlite')
     if (opts.readOnly) {
       this.db = new DatabaseSync(this.dbPath, { readOnly: true })
+      this.db.exec('PRAGMA cache_size = -64000;')
+      this.db.exec('PRAGMA temp_store = MEMORY;')
       this.db.exec('PRAGMA busy_timeout = 5000;')
       return
     }
@@ -3774,6 +3776,65 @@ export class GlassmailDB {
     return result
   }
 
+  /**
+   * Batched metadata-only message lookup for multiple threads (reads only leading small columns,
+   * never walking overflow pages for bodies or invites, and keeps all copies including duplicates).
+   */
+  getMessagesMetadataByThreadIds(threadIds: string[]): Map<string, Message[]> {
+    const result = new Map<string, Message[]>()
+    if (threadIds.length === 0) return result
+    const uniqueIds = Array.from(new Set(threadIds))
+    const CHUNK = 400
+    for (let i = 0; i < uniqueIds.length; i += CHUNK) {
+      const slice = uniqueIds.slice(i, i + CHUNK)
+      const ph = slice.map(() => '?').join(',')
+      const rows = this.db
+        .prepare(`SELECT ${MESSAGE_METADATA_COLUMNS} FROM messages WHERE thread_id IN (${ph}) ORDER BY thread_id, date ASC`)
+        .all(...slice) as Record<string, unknown>[]
+      for (const m of rows) {
+        const tid = String(m.thread_id)
+        let list = result.get(tid)
+        if (!list) {
+          list = []
+          result.set(tid, list)
+        }
+        list.push({
+          id: String(m.id),
+          accountId: String(m.account_id),
+          threadId: tid,
+          remoteId: String(m.remote_id),
+          messageIdHeader: m.message_id_header ? String(m.message_id_header) : undefined,
+          from: JSON.parse(String(m.from_json || '{}')),
+          to: JSON.parse(String(m.to_json || '[]')),
+          cc: JSON.parse(String(m.cc_json || '[]')),
+          bcc: JSON.parse(String(m.bcc_json || '[]')),
+          subject: String(m.subject || ''),
+          snippet: cleanSnippet(String(m.snippet || '')),
+          bodyText: '',
+          bodyHtml: '',
+          date: Number(m.date),
+          isRead: Boolean(m.is_read),
+          isStarred: Boolean(m.is_starred),
+          isDraft: Boolean(m.is_draft),
+          isSent: Boolean(m.is_sent),
+          folderRole: m.folder_role as Folder['role'],
+          folderName: m.folder_name ? String(m.folder_name) : undefined,
+          labels: JSON.parse(String(m.labels_json || '[]')),
+          category: (m.category as 'people' | 'updates') || 'people',
+          hasAttachments: Boolean(m.has_attachments),
+          attachments: [],
+          signInCode: m.sign_in_code ? String(m.sign_in_code) : undefined,
+          trackersBlocked: Number(m.trackers_blocked || 0),
+          scamWarning: m.scam_warning ? String(m.scam_warning) : undefined,
+          unsubscribeUrl: m.unsubscribe_url ? String(m.unsubscribe_url) : undefined,
+          unsubscribeMailto: m.unsubscribe_mailto ? String(m.unsubscribe_mailto) : undefined,
+          senderVerified: senderVerdict(m.sender_verified)
+        })
+      }
+    }
+    return result
+  }
+
   /** Fetches `body_text` and `body_html` only for the specified message IDs, each up to `maxChars` when given. */
   getMessageBodies(messageIds: string[], maxChars?: number): Map<string, { bodyText: string; bodyHtml: string }> {
     const result = new Map<string, { bodyText: string; bodyHtml: string }>()
@@ -3848,20 +3909,182 @@ export class GlassmailDB {
     return rows.map((r) => ({ email: String(r.email), sentCount: Number(r.n), oldestSentAt: Number(r.oldest) }))
   }
 
-  private peopleOnMessages(visibleMessage: string, accountIds: string[]): { email: string; name: string | null }[] {
-    const rows = this.db
-      .prepare(
-        `SELECT DISTINCT m.from_json, m.to_json, m.cc_json FROM messages m
-         WHERE m.account_id IN (${accountIds.map(() => '?').join(',')}) AND ${visibleMessage}`
-      )
-      .all(...accountIds) as { from_json: string; to_json: string; cc_json: string }[]
-    const lists = new Set(rows.flatMap((r) => [`[${r.from_json || '{}'}]`, r.to_json || '[]', r.cc_json || '[]']))
-    const people = new Map<string, { email: string; name: string | null }>()
-    for (const json of lists) {
-      for (const p of JSON.parse(json) as { name?: string; email?: string }[]) {
-        if (p?.email) people.set(`${p.email}\n${p.name || ''}`, { email: p.email, name: p.name || null })
+  private peopleOnMessages(
+    visibleMessage: string,
+    accountIds: string[],
+    term?: string,
+    isSenderHidden?: (email?: string) => boolean
+  ): { email: string; name: string | null }[] {
+    if (accountIds.length === 0) return []
+    const accPh = accountIds.map(() => '?').join(',')
+
+    const addFromRows = (
+      rows: { from_json: string; to_json: string; cc_json: string }[],
+      out: Map<string, { email: string; name: string | null }>,
+      filterEmailLower?: string
+    ): void => {
+      for (const r of rows) {
+        for (const json of [`[${r.from_json || '{}'}]`, r.to_json || '[]', r.cc_json || '[]']) {
+          let parsed: { name?: string; email?: string }[]
+          try {
+            parsed = JSON.parse(json) as { name?: string; email?: string }[]
+          } catch {
+            continue
+          }
+          if (!Array.isArray(parsed)) continue
+          for (const p of parsed) {
+            if (!p?.email) continue
+            const lower = p.email.toLowerCase()
+            if (filterEmailLower && lower !== filterEmailLower) continue
+            if (isSenderHidden?.(p.email)) continue
+            out.set(`${lower}\n${p.name || ''}`, { email: p.email, name: p.name || null })
+          }
+        }
       }
     }
+
+    const q = (term || '').trim().toLowerCase()
+    const hasFts = Boolean(this.db.prepare('SELECT 1 FROM messages_fts LIMIT 1').get())
+    if (!q || !hasFts) {
+      const rows = this.db
+        .prepare(
+          `SELECT DISTINCT m.from_json, m.to_json, m.cc_json FROM messages m
+           WHERE m.account_id IN (${accPh}) AND ${visibleMessage}`
+        )
+        .all(...accountIds) as { from_json: string; to_json: string; cc_json: string }[]
+      const people = new Map<string, { email: string; name: string | null }>()
+      addFromRows(rows, people)
+      return [...people.values()]
+    }
+
+    // Candidate-first lookup: find candidate contacts scoped to visible accounts, then verify each
+    // candidate against visible messages via messages_fts (LIMIT 1/5) and return ONLY {email, name}
+    // pairs observed on visible messages — never exposing hidden-folder-only people or nicknames
+    // overwritten by a hidden account.
+    const people = new Map<string, { email: string; name: string | null }>()
+    const ftsPhrase = (raw: string): string | null => {
+      const cleaned = raw.replace(/["*]+/g, ' ').replace(/\s+/g, ' ').trim()
+      if (!cleaned || !/[\p{L}\p{N}]/u.test(cleaned)) return null
+      return `"${cleaned}"`
+    }
+
+    const ftsVisibleStmt = this.db.prepare(
+      `SELECT m.from_json, m.to_json, m.cc_json
+       FROM messages_fts
+       JOIN messages m ON m.id = messages_fts.message_id
+       WHERE messages_fts MATCH ?
+         AND messages_fts.account_id IN (${accPh})
+         AND ${visibleMessage}
+       LIMIT ?`
+    )
+
+    const verifyContactOnVisibleMail = (
+      email: string,
+      name: string | null,
+      matchedNameWords: string[]
+    ): void => {
+      const emailLower = email.toLowerCase()
+      const emailTok = ftsPhrase(emailLower)
+      if (!emailTok) return
+      if (matchedNameWords.length === 0) {
+        const rows = ftsVisibleStmt.all(`{sender recipients} : ${emailTok}`, ...accountIds, 1) as {
+          from_json: string
+          to_json: string
+          cc_json: string
+        }[]
+        addFromRows(rows, people, emailLower)
+        return
+      }
+      for (const word of matchedNameWords.slice(0, 3)) {
+        const wordTok = ftsPhrase(word)
+        if (!wordTok) continue
+        const rows = ftsVisibleStmt.all(`{sender recipients} : (${emailTok} AND ${wordTok})`, ...accountIds, 5) as {
+          from_json: string
+          to_json: string
+          cc_json: string
+        }[]
+        addFromRows(rows, people, emailLower)
+      }
+    }
+
+    const contacts = (
+      this.db
+        .prepare(
+          `SELECT DISTINCT c.email, c.name
+           FROM contacts c
+           JOIN contact_accounts ca ON ca.email = c.email
+           WHERE ca.account_id IN (${accPh})`
+        )
+        .all(...accountIds) as { email: string; name: string | null }[]
+    ).filter((c) => !isSenderHidden?.(c.email))
+
+    // 1. Direct matches from contacts (verified on visible messages) + direct FTS match on visible messages
+    const directContacts = contacts.filter(
+      (c) => c.email.toLowerCase().includes(q) || (c.name || '').toLowerCase().includes(q)
+    )
+    for (const c of directContacts.slice(0, 24)) {
+      const emailHit = c.email.toLowerCase().includes(q)
+      const nameWords = emailHit
+        ? []
+        : (c.name || '')
+            .toLowerCase()
+            .split(/[^\p{L}\p{N}]+/u)
+            .filter((w) => w.includes(q))
+      verifyContactOnVisibleMail(c.email, c.name, nameWords)
+    }
+
+    const qTok = ftsPhrase(q)
+    if (qTok) {
+      const directRows = ftsVisibleStmt.all(`{sender recipients} : ${qTok}`, ...accountIds, 25) as {
+        from_json: string
+        to_json: string
+        cc_json: string
+      }[]
+      addFromRows(directRows, people)
+    }
+
+    // 2. Typo / edit-distance candidates only when no direct match was verified and q.length >= 4
+    const hasVerifiedDirect = [...people.values()].some(
+      (p) => p.email.toLowerCase().includes(q) || (p.name || '').toLowerCase().includes(q)
+    )
+    if (!hasVerifiedDirect && q.length >= 4) {
+      const allowed = q.length >= 8 ? 2 : 1
+      let best = allowed + 1
+      const nearContacts: { contact: { email: string; name: string | null }; emailHit: boolean; nameWords: string[] }[] = []
+      for (const c of contacts) {
+        const emailWords = c.email.split('@')[0].toLowerCase().split(/[^\p{L}\p{N}]+/u).filter((w) => w.length >= 3)
+        const nameWordsAll = (c.name || '').toLowerCase().split(/[^\p{L}\p{N}]+/u).filter((w) => w.length >= 3)
+        const emailD = Math.min(...emailWords.map((w) => editDistance(q, w, allowed)), allowed + 1)
+        const nameD = Math.min(...nameWordsAll.map((w) => editDistance(q, w, allowed)), allowed + 1)
+        const d = Math.min(emailD, nameD)
+        if (d > allowed || d > best) continue
+        if (d < best) {
+          best = d
+          nearContacts.length = 0
+        }
+        nearContacts.push({
+          contact: c,
+          emailHit: emailD <= d,
+          nameWords: emailD <= d ? [] : nameWordsAll.filter((w) => editDistance(q, w, d) === d)
+        })
+      }
+      for (const entry of nearContacts.slice(0, 24)) {
+        verifyContactOnVisibleMail(entry.contact.email, entry.contact.name, entry.nameWords)
+      }
+
+      // Also probe visible messages by 3-char FTS prefix so a contact whose shared contacts.name
+      // was overwritten by a hidden account (e.g. visible "Katherine" vs hidden "Kitty Deal") still resolves.
+      const prefix3 = q.slice(0, 3)
+      if (/^[a-z0-9]{3}$/.test(prefix3)) {
+        const prefixRows = ftsVisibleStmt.all(`{sender recipients} : "${prefix3}"*`, ...accountIds, 100) as {
+          from_json: string
+          to_json: string
+          cc_json: string
+        }[]
+        addFromRows(prefixRows, people)
+      }
+    }
+
     return [...people.values()]
   }
 
@@ -3892,10 +4115,10 @@ export class GlassmailDB {
       )
     }
     // Contacts come from every account, so an agent's search knows only the people on mail it may see
-    let seenPeople: { email: string; name: string | null }[] | undefined
-    const people = hiddenFolders
-      ? () => (seenPeople ??= this.peopleOnMessages(visibleMessage, accountIds || []).filter((p) => !isSenderHidden?.(p.email)))
-      : undefined
+    const visiblePeopleFor = (term: string) =>
+      hiddenFolders
+        ? () => this.peopleOnMessages(visibleMessage, accountIds || [], term, isSenderHidden)
+        : undefined
 
     const effectiveAccountIds = this.appendThreadAccountFilter(where, params, accountIds)
     // A person is matched by what was typed and by the addresses of contacts with that name (see personPatterns)
@@ -3904,7 +4127,7 @@ export class GlassmailDB {
     const likeParams = (columns: string[], patterns: string[]): string[] =>
       patterns.flatMap((p) => columns.map(() => `%${p}%`))
     if (parsed.from) {
-      const pats = this.personPatterns(parsed.from, people)
+      const pats = this.personPatterns(parsed.from, visiblePeopleFor(parsed.from))
       if (hiddenFolders) {
         const cols = ['m.from_json', 'm.to_json']
         where.push(`EXISTS (SELECT 1 FROM messages m WHERE m.thread_id = t.id AND ${anyLike(cols, pats)} AND ${visibleMessage})`)
@@ -3916,7 +4139,7 @@ export class GlassmailDB {
       }
     }
     if (parsed.to) {
-      const pats = this.personPatterns(parsed.to, people)
+      const pats = this.personPatterns(parsed.to, visiblePeopleFor(parsed.to))
       const cols = ['m.to_json', 'm.cc_json']
       const ftsRecipQuery = buildRecipientFtsQuery(pats)
       if (ftsRecipQuery) {
