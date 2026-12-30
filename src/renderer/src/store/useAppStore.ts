@@ -340,7 +340,7 @@ interface AppState {
   selectWorkspace: (ws: Workspace) => Promise<void>
 
   // Search
-  runSearch: (query: string) => Promise<void>
+  runSearch: (query: string, opts?: { immediate?: boolean }) => Promise<void>
   clearSearch: () => Promise<void>
   dismissSearchPill: (pill: { key: string; value?: string; rawText?: string }) => Promise<void>
   setSearchIncludeTrash: (include: boolean) => Promise<void>
@@ -513,6 +513,54 @@ const SEARCH_DEBOUNCE_MS = 150
 let searchDebounceTimer: ReturnType<typeof setTimeout> | null = null
 let searchDebounceResolve: (() => void) | null = null
 let searchRequestSeq = 0
+
+export const THREAD_AI_META_MAX_ENTRIES = 2000
+const threadAiMetaOrderMap = new WeakMap<Record<string, ThreadAIMeta>, string[]>()
+
+/**
+ * Merge incoming `ThreadAIMeta` entries into the renderer cache with a bounded
+ * LRU/FIFO cap so long sessions never suffer unbounded memory growth or O(K^2)
+ * object spreads. Evicted thread IDs transparently re-fetch via
+ * `loadThreadAiMetaBatch` / `getThreadAiMeta` when revisited.
+ */
+export function mergeThreadAiMeta(
+  current: Record<string, ThreadAIMeta>,
+  incoming: Record<string, ThreadAIMeta>,
+  maxEntries = THREAD_AI_META_MAX_ENTRIES
+): Record<string, ThreadAIMeta> {
+  const incomingKeys = Object.keys(incoming)
+  if (incomingKeys.length === 0) return current
+  const cap = Math.max(1, Math.floor(maxEntries))
+
+  const prevOrder = threadAiMetaOrderMap.get(current) ?? Object.keys(current)
+  const incomingKeySet = new Set(incomingKeys)
+
+  const combinedOrder: string[] = []
+  for (const key of prevOrder) {
+    if (!incomingKeySet.has(key) && Object.prototype.hasOwnProperty.call(current, key)) {
+      combinedOrder.push(key)
+    }
+  }
+  for (const key of incomingKeys) {
+    combinedOrder.push(key)
+  }
+
+  const overflow = combinedOrder.length - cap
+  const nextOrder = overflow > 0 ? combinedOrder.slice(overflow) : combinedOrder
+
+  let next: Record<string, ThreadAIMeta>
+  if (overflow <= 0) {
+    next = { ...current, ...incoming }
+  } else {
+    next = {}
+    for (const key of nextOrder) {
+      next[key] = incomingKeySet.has(key) ? incoming[key] : current[key]
+    }
+  }
+
+  threadAiMetaOrderMap.set(next, nextOrder)
+  return next
+}
 
 function cancelPendingSearchDebounce(): void {
   if (searchDebounceTimer !== null) {
@@ -1373,7 +1421,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (!get().threadAiMeta[threadId] && window.glassmail?.getThreadAiMeta) {
       void window.glassmail.getThreadAiMeta(threadId).then((meta) => {
         if (meta) {
-          set((s) => ({ threadAiMeta: { ...s.threadAiMeta, [threadId]: meta } }))
+          set((s) => ({ threadAiMeta: mergeThreadAiMeta(s.threadAiMeta, { [threadId]: meta }) }))
         }
       })
     }
@@ -1581,12 +1629,16 @@ export const useAppStore = create<AppState>((set, get) => ({
     await get().refreshAll()
   },
 
-  runSearch: async (query) => {
+  runSearch: async (query, opts) => {
     set({ searchQuery: query, activeView: 'mail', inboxHomeRequested: false })
     cancelPendingSearchDebounce()
     if (!query.trim()) {
       ++searchRequestSeq
       set({ parsedSearch: null })
+      await get().refreshThreads()
+      return
+    }
+    if (opts?.immediate) {
       await get().refreshThreads()
       return
     }
@@ -2487,7 +2539,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     try {
       const batch = await window.glassmail.getThreadAiMetaBatch(uniqueIds)
       if (batch && Object.keys(batch).length > 0) {
-        set((s) => ({ threadAiMeta: { ...s.threadAiMeta, ...batch } }))
+        set((s) => ({ threadAiMeta: mergeThreadAiMeta(s.threadAiMeta, batch) }))
       }
     } catch {
       // Ignore batch metadata fetch errors to keep thread list responsive
@@ -2497,7 +2549,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   reclassifyThread: async (threadId) => {
     const meta = await window.glassmail.reclassifyThread(threadId)
     if (meta) {
-      set((s) => ({ threadAiMeta: { ...s.threadAiMeta, [threadId]: meta } }))
+      set((s) => ({ threadAiMeta: mergeThreadAiMeta(s.threadAiMeta, { [threadId]: meta }) }))
     }
     return meta
   },

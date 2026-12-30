@@ -1,5 +1,6 @@
 import { regionLocale } from '../../../../shared/region'
 import React, { useEffect, useMemo, useRef, useState } from 'react'
+import { useShallow } from 'zustand/react/shallow'
 import {
   AlertTriangle,
   Archive,
@@ -34,7 +35,6 @@ import {
   Tag,
   Trash2,
   Users,
-  X,
   Zap
 } from 'lucide-react'
 import { useAppStore } from '../../store/useAppStore'
@@ -53,6 +53,7 @@ import { AssistantView } from '../AssistantView'
 import { EmptyAccountsWelcome } from '../EmptyAccountsWelcome'
 import { DemoModeBanner } from '../DemoModeBanner'
 import { RunningVersionBadge, UpdateAvailableButton, UpdateProgressBanner } from '../UpdateControls'
+import { SearchBarInput } from '../SearchBarInput'
 import { AISetupCard, isRendererAIUnconfigured } from '../AISetupCard'
 import { AIDraftCard, buildAIDraftSendPayload, draftedFor } from '../AIDraftCard'
 import { AccountBadge } from '../AccountIcon'
@@ -95,7 +96,7 @@ function avatarColor(str: string): string {
 
 export const GmailShell: React.FC<{
   searchInputRef: React.RefObject<HTMLInputElement | null>
-}> = ({ searchInputRef }) => {
+}> = React.memo(function GmailShell({ searchInputRef }) {
   const {
     settings,
     accounts,
@@ -111,7 +112,7 @@ export const GmailShell: React.FC<{
     selectedThread,
     checkedThreadIds,
     expandedFolderIds,
-    searchQuery,
+    hasSearchQuery,
     sidebarVisible,
     assistantOpen,
     isSyncing,
@@ -126,8 +127,6 @@ export const GmailShell: React.FC<{
     soloAccount,
     selectThread,
     setVisibleThreadIds,
-    runSearch,
-    clearSearch,
     toggleCheckThread,
     ctrlToggleCheckThread,
     checkThreadRange,
@@ -148,13 +147,73 @@ export const GmailShell: React.FC<{
     refreshTodayEvents,
     saveSettings,
     showToast,
-    preDrafts,
+    storePreDraft,
     voiceProfiles,
     pendingDraftThreadId,
     clearPendingDraft,
     dismissPreDraft,
     queueSendWithUndo
-  } = useAppStore()
+  } = useAppStore(
+    useShallow((s) => ({
+      settings: s.settings,
+      accounts: s.accounts,
+      folders: s.folders,
+      counts: s.counts,
+      activeAccountIds: s.activeAccountIds,
+      activeView: s.activeView,
+      activeMailbox: s.activeMailbox,
+      activeCategory: s.activeCategory,
+      activeFolderName: s.activeFolderName,
+      threads: s.threads,
+      selectedThreadId: s.selectedThreadId,
+      selectedThread: s.selectedThread,
+      checkedThreadIds: s.checkedThreadIds,
+      expandedFolderIds: s.expandedFolderIds,
+      hasSearchQuery: Boolean(s.searchQuery),
+      sidebarVisible: s.sidebarVisible,
+      assistantOpen: s.assistantOpen,
+      isSyncing: s.isSyncing,
+      setSidebarVisible: s.setSidebarVisible,
+      setActiveView: s.setActiveView,
+      setActiveMailbox: s.setActiveMailbox,
+      setActiveCategory: s.setActiveCategory,
+      setActiveFolder: s.setActiveFolder,
+      toggleFolderExpanded: s.toggleFolderExpanded,
+      toggleAssistant: s.toggleAssistant,
+      selectAllAccounts: s.selectAllAccounts,
+      soloAccount: s.soloAccount,
+      selectThread: s.selectThread,
+      setVisibleThreadIds: s.setVisibleThreadIds,
+      toggleCheckThread: s.toggleCheckThread,
+      ctrlToggleCheckThread: s.ctrlToggleCheckThread,
+      checkThreadRange: s.checkThreadRange,
+      clearCheckedThreads: s.clearCheckedThreads,
+      openComposer: s.openComposer,
+      openSettings: s.openSettings,
+      setCommandPaletteOpen: s.setCommandPaletteOpen,
+      archiveThreads: s.archiveThreads,
+      trashThreads: s.trashThreads,
+      snoozeThreads: s.snoozeThreads,
+      moveThreadsToFolder: s.moveThreadsToFolder,
+      moveThreadsToAccount: s.moveThreadsToAccount,
+      toggleStarThread: s.toggleStarThread,
+      toggleReadThread: s.toggleReadThread,
+      setReadThreads: s.setReadThreads,
+      triggerSync: s.triggerSync,
+      refreshAll: s.refreshAll,
+      refreshTodayEvents: s.refreshTodayEvents,
+      saveSettings: s.saveSettings,
+      showToast: s.showToast,
+      storePreDraft: s.selectedThread
+        ? s.preDrafts.find((p) => p.threadId === s.selectedThread!.id && p.status !== 'dismissed') || null
+        : null,
+      voiceProfiles: s.voiceProfiles,
+      pendingDraftThreadId: s.pendingDraftThreadId,
+      clearPendingDraft: s.clearPendingDraft,
+      dismissPreDraft: s.dismissPreDraft,
+      queueSendWithUndo: s.queueSendWithUndo
+    }))
+  )
 
   const deleteActionOf = (ids: string[], row?: (typeof threads)[number]) =>
     deleteActionFor(row && ids.length === 1 ? [row] : threads.filter((x) => ids.includes(x.id)), accounts, activeMailbox)
@@ -219,7 +278,7 @@ export const GmailShell: React.FC<{
   const activePreDraft =
     localPreDraft && localPreDraft.threadId === selectedThread?.id && localPreDraft.status !== 'dismissed'
       ? localPreDraft
-      : preDrafts.find((p) => p.threadId === selectedThread?.id && p.status !== 'dismissed') || null
+      : storePreDraft
   const draftMessage = selectedThread ? draftedFor(selectedThread, loadingDraft ? null : activePreDraft) : undefined
 
   useEffect(() => {
@@ -1352,38 +1411,30 @@ export const GmailShell: React.FC<{
         </div>
 
         {/* Center: Iconic Gmail Rounded Pill Search Bar */}
-        <form
-          onSubmit={(e) => {
-            e.preventDefault()
-            void runSearch(searchQuery)
-          }}
-          className="app-no-drag flex h-11 min-w-0 flex-1 max-w-[680px] items-center gap-3 rounded-full px-4 transition focus-within:shadow-md"
-          style={{ background: g.searchBg }}
-        >
-          <Search size={18} style={{ color: g.textSec }} className="shrink-0" />
-          <input
-            ref={searchInputRef}
-            value={searchQuery}
-            onChange={(e) => void runSearch(e.target.value)}
-            placeholder="Search mail"
-            className="min-w-0 flex-1 bg-transparent text-[14.5px] outline-none placeholder:opacity-75"
-            style={{ color: g.text }}
-          />
-          {searchQuery && (
-            <button type="button" onClick={() => void clearSearch()} className="rounded-full p-1 hover:bg-[var(--bg-hover)]">
-              <X size={16} style={{ color: g.textSec }} />
+        <SearchBarInput
+          inputRef={searchInputRef}
+          formClassName="app-no-drag flex h-11 min-w-0 flex-1 max-w-[680px] items-center gap-3 rounded-full px-4 transition focus-within:shadow-md"
+          formStyle={{ background: g.searchBg }}
+          icon={<Search size={18} style={{ color: g.textSec }} className="shrink-0" />}
+          placeholder="Search mail"
+          ariaLabel="Search mail"
+          inputClassName="min-w-0 flex-1 bg-transparent text-[14.5px] outline-none placeholder:opacity-75"
+          inputStyle={{ color: g.text }}
+          clearButtonClassName="rounded-full p-1 hover:bg-[var(--bg-hover)]"
+          clearIconSize={16}
+          clearIconStyle={{ color: g.textSec }}
+          rightSlot={
+            <button
+              type="button"
+              onClick={() => setCommandPaletteOpen(true)}
+              className="rounded-full px-2 py-0.5 text-[11px] font-medium opacity-70 hover:opacity-100"
+              style={{ background: g.surfaceBg, color: g.textSec }}
+              title="Command Palette (Ctrl+K)"
+            >
+              Ctrl+K
             </button>
-          )}
-          <button
-            type="button"
-            onClick={() => setCommandPaletteOpen(true)}
-            className="rounded-full px-2 py-0.5 text-[11px] font-medium opacity-70 hover:opacity-100"
-            style={{ background: g.surfaceBg, color: g.textSec }}
-            title="Command Palette (Ctrl+K)"
-          >
-            Ctrl+K
-          </button>
-        </form>
+          }
+        />
 
         {/* Right: Quick Action Icons */}
         <div className="app-no-drag ml-3 flex shrink-0 items-center gap-1.5">
@@ -1732,7 +1783,7 @@ export const GmailShell: React.FC<{
                   </div>
 
                   {/* Gmail Category Tabs (Primary / People / Updates) */}
-                  {activeMailbox === 'inbox' && !activeFolderName && !searchQuery && (
+                  {activeMailbox === 'inbox' && !activeFolderName && !hasSearchQuery && (
                     <div className="flex shrink-0 border-b" style={{ borderColor: g.border }}>
                       {(
                         [
@@ -2084,4 +2135,4 @@ export const GmailShell: React.FC<{
       </div>
     </div>
   )
-}
+})

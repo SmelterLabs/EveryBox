@@ -1,5 +1,6 @@
 import { regionLocale } from '../../../shared/region'
 import React, { useEffect, useMemo, useRef, useState } from 'react'
+import { useShallow } from 'zustand/react/shallow'
 import { plainTextToSafeHtml } from '../utils/sanitizeHtml'
 import { deleteActionFor } from '../utils/gmailDelete'
 import {
@@ -112,14 +113,16 @@ function toLocalInputValue(ms: number): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`
 }
 
-export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = false }) => {
+export const ThreadReader: React.FC<{ isPopout?: boolean }> = React.memo(function ThreadReader({
+  isPopout = false
+}) {
   const {
     settings,
     accounts,
     selectedThreadId,
     selectedThread,
-    preDrafts,
-    threadAiMeta,
+    storePreDraft,
+    aiMeta,
     voiceProfiles,
     pendingSummarizeThreadId,
     pendingDraftThreadId,
@@ -129,7 +132,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
     trashThreads,
     deletePopoutThread,
     openMoveToPopover,
-    moveToPopover,
+    moveToPopoverAnchorOpen,
     snoozeThreads,
     toggleStarThread,
     openComposer,
@@ -143,14 +146,55 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
     reclassifyThread,
     dismissPreDraft,
     createCalendarEventFromImplicit,
-    confirmDialog,
+    confirmDialogOpen,
     openConfirm,
     saveSettings,
     openSettings,
     showToast,
     refreshAll,
     refreshTodayEvents
-  } = useAppStore()
+  } = useAppStore(
+    useShallow((s) => ({
+      settings: s.settings,
+      accounts: s.accounts,
+      selectedThreadId: s.selectedThreadId,
+      selectedThread: s.selectedThread,
+      storePreDraft: s.selectedThread
+        ? s.preDrafts.find((p) => p.threadId === s.selectedThread!.id && p.status !== 'dismissed') || null
+        : null,
+      aiMeta: s.selectedThread ? s.threadAiMeta[s.selectedThread.id] : undefined,
+      voiceProfiles: s.voiceProfiles,
+      pendingSummarizeThreadId: s.pendingSummarizeThreadId,
+      pendingDraftThreadId: s.pendingDraftThreadId,
+      selectThread: s.selectThread,
+      runSearch: s.runSearch,
+      archiveThreads: s.archiveThreads,
+      trashThreads: s.trashThreads,
+      deletePopoutThread: s.deletePopoutThread,
+      openMoveToPopover: s.openMoveToPopover,
+      moveToPopoverAnchorOpen: Boolean(s.moveToPopover?.anchor),
+      snoozeThreads: s.snoozeThreads,
+      toggleStarThread: s.toggleStarThread,
+      openComposer: s.openComposer,
+      queueSendWithUndo: s.queueSendWithUndo,
+      askAssistantPrompt: s.askAssistantPrompt,
+      clearPendingSummarize: s.clearPendingSummarize,
+      clearPendingDraft: s.clearPendingDraft,
+      createReminder: s.createReminder,
+      openCalendarCreate: s.openCalendarCreate,
+      loadThreadAiMetaBatch: s.loadThreadAiMetaBatch,
+      reclassifyThread: s.reclassifyThread,
+      dismissPreDraft: s.dismissPreDraft,
+      createCalendarEventFromImplicit: s.createCalendarEventFromImplicit,
+      confirmDialogOpen: Boolean(s.confirmDialog),
+      openConfirm: s.openConfirm,
+      saveSettings: s.saveSettings,
+      openSettings: s.openSettings,
+      showToast: s.showToast,
+      refreshAll: s.refreshAll,
+      refreshTodayEvents: s.refreshTodayEvents
+    }))
+  )
 
   const readerWidthMode = settings?.readerWidth || 'comfortable'
   const readerMaxWidth =
@@ -202,7 +246,6 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
   const initializedThreadIdRef = useRef<string | null>(null)
   const activeDraftRequestIdRef = useRef<string | null>(null)
 
-  const aiMeta = selectedThread ? threadAiMeta[selectedThread.id] : undefined
   const effectiveSummary = summary || aiMeta?.summary || null
   const loadingDraft = Boolean(selectedThread) && draftingThreadId === selectedThread?.id
 
@@ -323,7 +366,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
   const activePreDraft =
     localPreDraft && localPreDraft.threadId === selectedThread?.id && localPreDraft.status !== 'dismissed'
       ? localPreDraft
-      : preDrafts.find((p) => p.threadId === selectedThread?.id && p.status !== 'dismissed') || null
+      : storePreDraft
 
   useEffect(() => {
     setEditablePreDraftBody(activePreDraft?.body || '')
@@ -458,7 +501,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
   useEffect(() => {
     if (!selectedThread || pendingSummarizeThreadId !== selectedThread.id) return
     clearPendingSummarize()
-    const cached = threadAiMeta[selectedThread.id]?.summary
+    const cached = aiMeta?.summary
     if (cached) {
       setSummary(cached)
       return
@@ -835,11 +878,11 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
                 })
               }}
               className={actionPill}
-              data-open={moveToPopover?.anchor ? '' : undefined}
+              data-open={moveToPopoverAnchorOpen ? '' : undefined}
               title="Move to folder (V)"
               aria-label="Move to folder"
               aria-haspopup="dialog"
-              aria-expanded={Boolean(moveToPopover?.anchor)}
+              aria-expanded={moveToPopoverAnchorOpen}
             >
               <FolderInput size={16} className={actionIcon} />
               <span className="hidden @[680px]:inline">Move</span>
@@ -2514,7 +2557,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
           accounts={accounts}
           initialValues={implicitEditorState.initialValues}
           existingEvents={mergedThreadCalendarEvents}
-          confirmDialogOpen={Boolean(confirmDialog)}
+          confirmDialogOpen={confirmDialogOpen}
           onRequestDiscard={(onConfirmDiscard) =>
             openConfirm({
               title: 'Discard event?',
@@ -2554,4 +2597,4 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = ({ isPopout = fals
       )}
     </div>
   )
-}
+})

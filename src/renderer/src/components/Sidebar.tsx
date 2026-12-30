@@ -1,5 +1,6 @@
 import { regionLocale } from '../../../shared/region'
 import React, { useEffect, useMemo, useRef, useState } from 'react'
+import { useShallow } from 'zustand/react/shallow'
 import {
   AlertCircle,
   Archive,
@@ -103,15 +104,15 @@ export function classifyAccountSyncError(
   return AUTH_ERROR_PATTERN.test(msg) ? 'auth' : 'transient'
 }
 
-export const Sidebar: React.FC<{ width?: number }> = ({ width = 244 }) => {
+export const Sidebar: React.FC<{ width?: number }> = React.memo(function Sidebar({ width = 244 }) {
   const {
-    settings,
+    accountRowStyle,
     accounts,
     folders,
     counts,
     reminders,
-    autopilotRules,
-    habitSuggestions,
+    activeAutopilotCount,
+    habitSuggestionsCount,
     activeAccountIds,
     activeView,
     assistantOpen,
@@ -151,7 +152,56 @@ export const Sidebar: React.FC<{ width?: number }> = ({ width = 244 }) => {
     deleteReminder,
     refreshAll,
     showToast
-  } = useAppStore()
+  } = useAppStore(
+    useShallow((s) => ({
+      accountRowStyle: s.settings?.accountRowStyle || 'gradient',
+      accounts: s.accounts,
+      folders: s.folders,
+      counts: s.counts,
+      reminders: s.reminders,
+      activeAutopilotCount: s.autopilotRules.filter((r) => r.enabled).length,
+      habitSuggestionsCount: s.habitSuggestions.length,
+      activeAccountIds: s.activeAccountIds,
+      activeView: s.activeView,
+      assistantOpen: s.assistantOpen,
+      activeMailbox: s.activeMailbox,
+      activeFolderName: s.activeFolderName,
+      expandedAccountIds: s.expandedAccountIds,
+      expandedFolderIds: s.expandedFolderIds,
+      showHiddenFoldersByAccount: s.showHiddenFoldersByAccount,
+      isSyncing: s.isSyncing,
+      setActiveView: s.setActiveView,
+      toggleAssistant: s.toggleAssistant,
+      setActiveMailbox: s.setActiveMailbox,
+      selectThread: s.selectThread,
+      selectAllAccounts: s.selectAllAccounts,
+      soloAccount: s.soloAccount,
+      selectAccountMailbox: s.selectAccountMailbox,
+      toggleAccountFilter: s.toggleAccountFilter,
+      toggleAccountExpanded: s.toggleAccountExpanded,
+      setAccountExpanded: s.setAccountExpanded,
+      toggleFolderExpanded: s.toggleFolderExpanded,
+      setFolderExpanded: s.setFolderExpanded,
+      toggleShowHiddenFolders: s.toggleShowHiddenFolders,
+      moveThreadsToFolder: s.moveThreadsToFolder,
+      moveThreadsToAccount: s.moveThreadsToAccount,
+      moveFolder: s.moveFolder,
+      reorderFolders: s.reorderFolders,
+      updateFolderPrefs: s.updateFolderPrefs,
+      syncSingleFolder: s.syncSingleFolder,
+      openAutopilotWithPrompt: s.openAutopilotWithPrompt,
+      openComposer: s.openComposer,
+      openSettings: s.openSettings,
+      setShortcutHelpOpen: s.setShortcutHelpOpen,
+      triggerSync: s.triggerSync,
+      markFolderRead: s.markFolderRead,
+      createReminder: s.createReminder,
+      completeReminder: s.completeReminder,
+      deleteReminder: s.deleteReminder,
+      refreshAll: s.refreshAll,
+      showToast: s.showToast
+    }))
+  )
 
   const [showMore, setShowMore] = useState(false)
   useEffect(() => {
@@ -1159,8 +1209,6 @@ export const Sidebar: React.FC<{ width?: number }> = ({ width = 244 }) => {
     return { text: d.toLocaleDateString(regionLocale(), { month: 'short', day: 'numeric' }), overdue: false }
   }
 
-  const activeAutopilotCount = autopilotRules.filter((r) => r.enabled).length
-
   return (
     <aside
       ref={zoomRef}
@@ -1230,8 +1278,8 @@ export const Sidebar: React.FC<{ width?: number }> = ({ width = 244 }) => {
               color: activeView === 'autopilot' ? 'var(--accent-text)' : 'var(--text-primary)'
             }}
             title={
-              habitSuggestions.length > 0
-                ? `Autopilot · ${habitSuggestions.length} learned suggestion${habitSuggestions.length === 1 ? '' : 's'}`
+              habitSuggestionsCount > 0
+                ? `Autopilot · ${habitSuggestionsCount} learned suggestion${habitSuggestionsCount === 1 ? '' : 's'}`
                 : activeAutopilotCount > 0
                   ? `Autopilot · ${activeAutopilotCount} active rule${activeAutopilotCount === 1 ? '' : 's'}`
                   : 'AI Rules, Pre-Drafts, and Voice Profiles'
@@ -1241,12 +1289,12 @@ export const Sidebar: React.FC<{ width?: number }> = ({ width = 244 }) => {
               <Zap size={15} fill="#f5b841" style={{ color: '#e5a424' }} />
               <span>Autopilot</span>
             </span>
-            {habitSuggestions.length > 0 && (
+            {habitSuggestionsCount > 0 && (
               <span
                 className="rounded-full px-1.5 py-0.5 text-[11px] font-semibold leading-none tabular-nums"
                 style={{ background: 'var(--accent-soft)', color: 'var(--accent-text)' }}
               >
-                {habitSuggestions.length}
+                {habitSuggestionsCount}
               </span>
             )}
           </button>
@@ -1558,7 +1606,7 @@ export const Sidebar: React.FC<{ width?: number }> = ({ width = 244 }) => {
                   ? buildFolderTree(hiddenCustomFolders)
                   : []
               const hasAnyCustom = visibleCustomTree.length > 0 || hiddenCustomFolders.length > 0
-              const rowStyle = settings?.accountRowStyle || 'gradient'
+              const rowStyle = accountRowStyle
               const hasWash = isChecked && rowStyle === 'gradient'
               const hasBar = isChecked && (rowStyle === 'gradient' || rowStyle === 'bar')
               const isFocused = !allSelected && isChecked
@@ -2464,4 +2512,4 @@ export const Sidebar: React.FC<{ width?: number }> = ({ width = 244 }) => {
       <ContextMenu menu={contextMenu} onClose={() => setContextMenu(null)} />
     </aside>
   )
-}
+})

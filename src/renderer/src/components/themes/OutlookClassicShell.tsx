@@ -1,5 +1,6 @@
 import { regionLocale } from '../../../../shared/region'
 import React, { useEffect, useMemo, useRef, useState } from 'react'
+import { useShallow } from 'zustand/react/shallow'
 import {
   AlertTriangle,
   Archive,
@@ -47,6 +48,7 @@ import { TodayBrief } from '../TodayBrief'
 import { EmptyAccountsWelcome } from '../EmptyAccountsWelcome'
 import { DemoModeBanner } from '../DemoModeBanner'
 import { RunningVersionBadge, UpdateAvailableButton, UpdateProgressBanner } from '../UpdateControls'
+import { SearchBarInput } from '../SearchBarInput'
 import { AISetupCard, isRendererAIUnconfigured } from '../AISetupCard'
 import { AIDraftCard, buildAIDraftSendPayload, draftedFor } from '../AIDraftCard'
 import { AccountBadge } from '../AccountIcon'
@@ -91,7 +93,7 @@ function formatOutlookTime(ms: number): string {
 
 export const OutlookClassicShell: React.FC<{
   searchInputRef: React.RefObject<HTMLInputElement | null>
-}> = ({ searchInputRef }) => {
+}> = React.memo(function OutlookClassicShell({ searchInputRef }) {
   const {
     settings,
     accounts,
@@ -107,7 +109,6 @@ export const OutlookClassicShell: React.FC<{
     selectedThread,
     checkedThreadIds,
     expandedFolderIds,
-    searchQuery,
     sidebarVisible,
     assistantOpen,
     isSyncing,
@@ -122,8 +123,6 @@ export const OutlookClassicShell: React.FC<{
     selectAccountMailbox,
     selectThread,
     setVisibleThreadIds,
-    runSearch,
-    clearSearch,
     ctrlToggleCheckThread,
     checkThreadRange,
     clearCheckedThreads,
@@ -144,13 +143,72 @@ export const OutlookClassicShell: React.FC<{
     refreshTodayEvents,
     saveSettings,
     showToast,
-    preDrafts,
+    storePreDraft,
     voiceProfiles,
     pendingDraftThreadId,
     clearPendingDraft,
     dismissPreDraft,
     queueSendWithUndo
-  } = useAppStore()
+  } = useAppStore(
+    useShallow((s) => ({
+      settings: s.settings,
+      accounts: s.accounts,
+      folders: s.folders,
+      counts: s.counts,
+      activeAccountIds: s.activeAccountIds,
+      activeView: s.activeView,
+      activeMailbox: s.activeMailbox,
+      activeCategory: s.activeCategory,
+      activeFolderName: s.activeFolderName,
+      threads: s.threads,
+      selectedThreadId: s.selectedThreadId,
+      selectedThread: s.selectedThread,
+      checkedThreadIds: s.checkedThreadIds,
+      expandedFolderIds: s.expandedFolderIds,
+      sidebarVisible: s.sidebarVisible,
+      assistantOpen: s.assistantOpen,
+      isSyncing: s.isSyncing,
+      setSidebarVisible: s.setSidebarVisible,
+      setActiveView: s.setActiveView,
+      setActiveMailbox: s.setActiveMailbox,
+      setActiveCategory: s.setActiveCategory,
+      toggleFolderExpanded: s.toggleFolderExpanded,
+      toggleAssistant: s.toggleAssistant,
+      selectAllAccounts: s.selectAllAccounts,
+      soloAccount: s.soloAccount,
+      selectAccountMailbox: s.selectAccountMailbox,
+      selectThread: s.selectThread,
+      setVisibleThreadIds: s.setVisibleThreadIds,
+      ctrlToggleCheckThread: s.ctrlToggleCheckThread,
+      checkThreadRange: s.checkThreadRange,
+      clearCheckedThreads: s.clearCheckedThreads,
+      openComposer: s.openComposer,
+      openSettings: s.openSettings,
+      setCommandPaletteOpen: s.setCommandPaletteOpen,
+      archiveThreads: s.archiveThreads,
+      trashThreads: s.trashThreads,
+      snoozeThreads: s.snoozeThreads,
+      moveThreadsToFolder: s.moveThreadsToFolder,
+      moveThreadsToAccount: s.moveThreadsToAccount,
+      toggleStarThread: s.toggleStarThread,
+      toggleReadThread: s.toggleReadThread,
+      setStarredThreads: s.setStarredThreads,
+      setReadThreads: s.setReadThreads,
+      triggerSync: s.triggerSync,
+      refreshAll: s.refreshAll,
+      refreshTodayEvents: s.refreshTodayEvents,
+      saveSettings: s.saveSettings,
+      showToast: s.showToast,
+      storePreDraft: s.selectedThread
+        ? s.preDrafts.find((p) => p.threadId === s.selectedThread!.id && p.status !== 'dismissed') || null
+        : null,
+      voiceProfiles: s.voiceProfiles,
+      pendingDraftThreadId: s.pendingDraftThreadId,
+      clearPendingDraft: s.clearPendingDraft,
+      dismissPreDraft: s.dismissPreDraft,
+      queueSendWithUndo: s.queueSendWithUndo
+    }))
+  )
 
   const { ref: sidebarZoomRef, zoom: sidebarZoom, zoomBadge: sidebarZoomBadge } = usePaneZoom<HTMLElement>('sidebar')
   const { ref: listZoomRef, zoom: listZoom, zoomBadge: listZoomBadge } = usePaneZoom<HTMLElement>('list')
@@ -255,7 +313,7 @@ export const OutlookClassicShell: React.FC<{
   const activePreDraft =
     localPreDraft && localPreDraft.threadId === selectedThread?.id && localPreDraft.status !== 'dismissed'
       ? localPreDraft
-      : preDrafts.find((p) => p.threadId === selectedThread?.id && p.status !== 'dismissed') || null
+      : storePreDraft
   const draftMessage = selectedThread ? draftedFor(selectedThread, loadingDraft ? null : activePreDraft) : undefined
 
   useEffect(() => {
@@ -794,39 +852,30 @@ export const OutlookClassicShell: React.FC<{
         </div>
 
         {/* Classic Outlook Top Search Bar */}
-        <form
-          onSubmit={(e) => {
-            e.preventDefault()
-            void runSearch(searchQuery)
-          }}
-          className="app-no-drag flex h-[26px] min-w-0 w-full max-w-[460px] items-center gap-2 rounded-[4px] px-2.5"
-          style={{
+        <SearchBarInput
+          inputRef={searchInputRef}
+          formClassName="app-no-drag flex h-[26px] min-w-0 w-full max-w-[460px] items-center gap-2 rounded-[4px] px-2.5"
+          formStyle={{
             background: isDark ? '#323130' : 'rgba(255, 255, 255, 0.92)',
             color: isDark ? '#F3F2F1' : '#242424'
           }}
-        >
-          <Search size={13} style={{ color: isDark ? '#8A8886' : '#0F6CBD' }} className="shrink-0" />
-          <input
-            ref={searchInputRef}
-            value={searchQuery}
-            onChange={(e) => void runSearch(e.target.value)}
-            placeholder="Search"
-            className="min-w-0 flex-1 bg-transparent text-[12px] outline-none placeholder:opacity-70"
-          />
-          {searchQuery && (
-            <button type="button" onClick={() => void clearSearch()} className="rounded p-0.5 hover:bg-[var(--bg-hover)]">
-              <X size={12} />
+          icon={<Search size={13} style={{ color: isDark ? '#8A8886' : '#0F6CBD' }} className="shrink-0" />}
+          placeholder="Search"
+          ariaLabel="Search"
+          inputClassName="min-w-0 flex-1 bg-transparent text-[12px] outline-none placeholder:opacity-70"
+          clearButtonClassName="rounded p-0.5 hover:bg-[var(--bg-hover)]"
+          clearIconSize={12}
+          rightSlot={
+            <button
+              type="button"
+              onClick={() => setCommandPaletteOpen(true)}
+              className="rounded px-1.5 py-0.5 text-[10px] font-medium opacity-70 hover:opacity-100"
+              title="Command Palette (Ctrl+K)"
+            >
+              Ctrl+K
             </button>
-          )}
-          <button
-            type="button"
-            onClick={() => setCommandPaletteOpen(true)}
-            className="rounded px-1.5 py-0.5 text-[10px] font-medium opacity-70 hover:opacity-100"
-            title="Command Palette (Ctrl+K)"
-          >
-            Ctrl+K
-          </button>
-        </form>
+          }
+        />
 
         <div className="app-no-drag flex shrink-0 items-center justify-end gap-2">
           <UpdateAvailableButton compact />
@@ -2249,4 +2298,4 @@ export const OutlookClassicShell: React.FC<{
       </footer>
     </div>
   )
-}
+})
