@@ -32,6 +32,26 @@ export function folderDisplayName(
   }
 }
 
+type DraftFields = { folderRole?: string; isDraft?: boolean }
+
+/** A draft that was thrown away. Gmail and IMAP servers keep the draft mark on it in Trash. */
+export function isDiscardedDraft(message: DraftFields): boolean {
+  return Boolean(message.isDraft) && (message.folderRole === 'trash' || message.folderRole === 'junk')
+}
+
+/** A draft still waiting to be sent: the only kind that may be offered for sending or editing. */
+export function isOpenDraft(message: DraftFields): boolean {
+  return message.folderRole === 'drafts' || (Boolean(message.isDraft) && !isDiscardedDraft(message))
+}
+
+/** Position of the message a conversation (oldest first) opens at: its newest, passing over discarded drafts. */
+export function latestMessageIndex(messages: DraftFields[]): number {
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    if (!isDiscardedDraft(messages[i])) return i
+  }
+  return messages.length - 1
+}
+
 /** Where the open conversation was opened from. */
 export interface ReaderFolderView {
   activeMailbox: MailboxId
@@ -86,8 +106,8 @@ function isInViewedFolder(
 
 /**
  * The folder note for one message of an open conversation, or null when none belongs there:
- * a conversation of one message, a draft (it has its own marker), or a message that is in
- * the folder being viewed.
+ * a conversation of one message, an open draft (it has its own marker), or a message that is in
+ * the folder being viewed. A discarded draft always says so, since it otherwise looks like sent mail.
  */
 export function getMessageFolderIndicator(
   message: Pick<Message, 'folderRole' | 'folderName' | 'labels' | 'isDraft'>,
@@ -95,8 +115,12 @@ export function getMessageFolderIndicator(
   view: ReaderFolderView,
   provider?: Account['provider']
 ): MessageFolderIndicator | null {
+  if (isDiscardedDraft(message)) {
+    const place = folderDisplayName(message.folderRole, message.folderName, provider)
+    return { role: message.folderRole, label: 'Discarded draft', tooltip: `This draft was not sent. It is in ${place}` }
+  }
   if (messageCount <= 1) return null
-  if (message.isDraft || message.folderRole === 'drafts') return null
+  if (isOpenDraft(message)) return null
   if (!message.folderRole) return null
   if (isInViewedFolder(message, view)) return null
   const label = folderDisplayName(message.folderRole, message.folderName, provider)

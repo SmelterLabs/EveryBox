@@ -57,6 +57,7 @@ import { dedupeThreadMessages, messagesActedOn, sentCopiesStay, type ThreadLooku
 import { ANTHROPIC_DEFAULT_MODEL, currentAnthropicModel } from '../../../packages/shared/src/anthropic'
 import { cleanEmailAddress } from '../../../packages/shared/src/classifier'
 import { isRemovedFromMeeting, selfAnswerOnEvent } from '../../../packages/shared/src/invite-actions'
+import { isDiscardedDraft } from '../../../packages/shared/src/message-folder'
 import { mayActForSender } from '../../../packages/shared/src/sender-verification'
 import { CREATE_MESSAGES_TABLE_SQL, createSyncIndexes, relayoutMessagesTable, UNJUDGED_SENDER_SQL } from './messages-layout'
 import { threadUnsubscribeMessage, unsubscribeMessageOf } from './unsubscribe'
@@ -3722,7 +3723,7 @@ export class GlassmailDB {
           break
         case 'drafts':
           where.push(
-            "((t.folder_role = 'drafts' OR EXISTS (SELECT 1 FROM messages m WHERE m.thread_id = t.id AND m.is_draft = 1)) AND t.folder_role NOT IN ('trash', 'junk'))"
+            "((t.folder_role = 'drafts' OR EXISTS (SELECT 1 FROM messages m WHERE m.thread_id = t.id AND m.is_draft = 1 AND m.folder_role NOT IN ('trash', 'junk'))) AND t.folder_role NOT IN ('trash', 'junk'))"
           )
           break
         case 'sent':
@@ -3819,7 +3820,7 @@ export class GlassmailDB {
               (
                 SELECT m2.date
                 FROM messages m2
-                WHERE m2.thread_id = t.id AND m2.is_draft = 1
+                WHERE m2.thread_id = t.id AND m2.is_draft = 1 AND m2.folder_role NOT IN ('trash', 'junk')
                 ORDER BY m2.date DESC
                 LIMIT 1
               ),
@@ -3845,7 +3846,7 @@ export class GlassmailDB {
         LEFT JOIN messages dm ON dm.id = (
           SELECT m2.id
           FROM messages m2
-          WHERE m2.thread_id = t.id AND m2.is_draft = 1
+          WHERE m2.thread_id = t.id AND m2.is_draft = 1 AND m2.folder_role NOT IN ('trash', 'junk')
           ORDER BY m2.date DESC
           LIMIT 1
         )
@@ -3923,7 +3924,7 @@ export class GlassmailDB {
             LIMIT 1
           ) AS latest_external_from_json,
           r.received_date,
-          EXISTS (SELECT 1 FROM messages md WHERE md.thread_id = t.id AND md.is_draft = 1) AS has_draft
+          EXISTS (SELECT 1 FROM messages md WHERE md.thread_id = t.id AND md.is_draft = 1 AND md.folder_role NOT IN ('trash', 'junk')) AS has_draft
         FROM ranked r
         JOIN threads t ON t.id = r.thread_id
         JOIN accounts a ON a.id = t.account_id
@@ -3960,7 +3961,7 @@ export class GlassmailDB {
           ORDER BY m2.date DESC
           LIMIT 1
         ) AS latest_external_from_json,
-        EXISTS (SELECT 1 FROM messages md WHERE md.thread_id = t.id AND md.is_draft = 1) AS has_draft
+        EXISTS (SELECT 1 FROM messages md WHERE md.thread_id = t.id AND md.is_draft = 1 AND md.folder_role NOT IN ('trash', 'junk')) AS has_draft
       FROM ranked r
       JOIN threads t ON t.id = r.thread_id
       JOIN accounts a ON a.id = t.account_id
@@ -4786,7 +4787,7 @@ export class GlassmailDB {
           ORDER BY m2.date DESC
           LIMIT 1
         ) AS latest_external_from_json,
-        EXISTS (SELECT 1 FROM messages md WHERE md.thread_id = t.id AND md.is_draft = 1) AS has_draft
+        EXISTS (SELECT 1 FROM messages md WHERE md.thread_id = t.id AND md.is_draft = 1 AND md.folder_role NOT IN ('trash', 'junk')) AS has_draft
       FROM threads t
       CROSS JOIN accounts a ON a.id = t.account_id
       ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
@@ -5220,7 +5221,10 @@ export class GlassmailDB {
     let firstNonSentRole: string | null = null
     let firstNonSentName: string | null = null
 
-    const newest = rows[0]
+    // A discarded draft says nothing about where the conversation is or how it ends, unless nothing else is left
+    const isDiscarded = (r: Record<string, unknown>): boolean =>
+      isDiscardedDraft({ isDraft: Boolean(r.is_draft), folderRole: String(r.folder_role ?? '') })
+    const newest = rows.find((r) => !isDiscarded(r)) ?? rows[0]
     const lastDate = Number(newest.date)
     const lastSubject = newest.subject !== null && newest.subject !== undefined ? String(newest.subject) : null
     const lastSnippet = newest.snippet !== null && newest.snippet !== undefined ? String(newest.snippet) : null
@@ -5246,7 +5250,7 @@ export class GlassmailDB {
       if (inboxFolderName === null && role === 'inbox' && fname) {
         inboxFolderName = fname
       }
-      if (firstNonSentRole === null && role !== 'sent') {
+      if (firstNonSentRole === null && role !== 'sent' && !isDiscarded(r)) {
         firstNonSentRole = role
         firstNonSentName = fname
       }
@@ -5650,7 +5654,7 @@ export class GlassmailDB {
       WITH msg_flags AS (
         SELECT
           thread_id,
-          MAX(is_draft) AS has_draft,
+          MAX(is_draft = 1 AND folder_role NOT IN ('trash', 'junk')) AS has_draft,
           MAX(is_sent = 1 AND folder_role NOT IN ('trash', 'junk')) AS has_sent
         FROM messages
         WHERE is_draft = 1 OR is_sent = 1
@@ -8426,10 +8430,11 @@ export class GlassmailDB {
     }))
   }
 
+  /** True for a draft still waiting to be sent, not for one in Trash or Junk. */
   hasDraftMessage(accountId: string, remoteId: string): boolean {
     return Boolean(
       this.db
-        .prepare('SELECT 1 FROM messages WHERE account_id = ? AND remote_id = ? AND is_draft = 1')
+        .prepare("SELECT 1 FROM messages WHERE account_id = ? AND remote_id = ? AND is_draft = 1 AND folder_role NOT IN ('trash', 'junk')")
         .get(accountId, remoteId)
     )
   }

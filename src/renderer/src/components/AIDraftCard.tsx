@@ -18,6 +18,7 @@ import {
   buildReplyComposerState,
   formatQuotedReplyForCompose,
   formatQuotedReplyText,
+  messageToAnswer,
   replyRecipients,
   replySubject
 } from '../utils/replyHelper'
@@ -45,7 +46,7 @@ import type {
  * must have the same sender too, since anyone can write a known Message-ID into their own mail.
  */
 export function draftedFor(thread: ThreadDetail, preDraft: ThreadPreDraft | null): Message | undefined {
-  if (!preDraft?.messageId) return thread.messages[thread.messages.length - 1]
+  if (!preDraft?.messageId) return messageToAnswer(thread.messages)
   const { messageId, answers } = preDraft
   return (
     thread.messages.find((m) => m.id === messageId) ??

@@ -53,6 +53,7 @@ import {
 } from './mail/outlook-com-sync'
 import { createGraphClient, microsoftClientId, microsoftSecretKey, runMicrosoftSignIn } from './mail/microsoft-graph'
 import { fetchMicrosoftAttachment, saveMicrosoftDraft } from './mail/microsoft-sync'
+import { isOpenDraft } from '../../packages/shared/src/message-folder'
 import { SyncManager, moveSnapshot, type ThreadMutationSnapshot } from './mail/sync-manager'
 import { harvestContacts } from './mail/contact-harvester'
 import { CalendarManager, shouldBroadcastCalendarSync } from './calendar/calendar-manager'
@@ -1563,8 +1564,8 @@ function registerIpc(): void {
     const existingDraftDetail = payload.draftThreadId ? db.getThreadMetadata(payload.draftThreadId) : null
     const existingDraftMsg =
       existingDraftDetail?.accountId === acc.id
-        ? existingDraftDetail.messages.find((m) => m.isDraft && m.remoteId === payload.draftRemoteId) ??
-          existingDraftDetail.messages.find((m) => m.isDraft)
+        ? existingDraftDetail.messages.find((m) => isOpenDraft(m) && m.isDraft && m.remoteId === payload.draftRemoteId) ??
+          existingDraftDetail.messages.find((m) => isOpenDraft(m) && m.isDraft)
         : undefined
     const prevDraftThreadId = existingDraftMsg ? existingDraftDetail!.id : undefined
     const prevDraftRemoteId =
