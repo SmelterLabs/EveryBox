@@ -7,6 +7,7 @@ import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { ImapFlow } from 'imapflow'
 import { GlassmailDB } from '../src/main/db/database'
+import { learnAuthServerOverTime } from '../packages/shared/src/sender-verification'
 import { editConnectedAccount } from '../src/main/mail/account-edit'
 import {
   getImapFolderSyncState,
@@ -423,6 +424,166 @@ describe('main-process editConnectedAccount: testing, confirmation, and UIDVALID
     expect(db.db.prepare('SELECT COUNT(*) AS c FROM remote_mutation_outbox WHERE account_id = ?').get(acc.id)).toEqual({
       c: 1
     })
+  })
+
+  it('does not detach or bump epoch on port-only edits, deduplicates same-mailbox host aliases, and keeps stored mail sender-checked after host edits', async () => {
+    const acc = makeImapAccount({ imapPort: 143, imapSecure: false })
+    db.upsertAccount(acc)
+    const secrets = makeMemorySecrets({ 'imap_pass:imap-1': 'secret-pw' })
+    setImapFolderSyncState(db, acc.id, 'INBOX', { uidValidity: 7, highestUid: 10, updatedAt: Date.now() })
+    db.upsertMessageAndThread(
+      {
+        id: `${acc.id}|imap-v7-inbox-10`,
+        accountId: acc.id,
+        threadId: `${acc.id}|same-thread`,
+        remoteId: '10',
+        messageIdHeader: '<same-msg@example.com>',
+        from: { name: 'Sam', email: 'sam@sender.example' },
+        to: [{ name: 'Alex', email: acc.email }],
+        cc: [],
+        bcc: [],
+        subject: 'Same Mailbox Mail',
+        snippet: 'Hello',
+        bodyText: 'Hello',
+        bodyHtml: '<p>Hello</p>',
+        date: Date.now() - 60_000,
+        isRead: true,
+        isStarred: false,
+        isDraft: false,
+        isSent: false,
+        folderRole: 'inbox',
+        folderName: 'Inbox',
+        labels: ['Inbox'],
+        category: 'people',
+        hasAttachments: false,
+        attachments: [],
+        trackersBlocked: 0
+      },
+      'same-thread'
+    )
+
+    // 1. Port-only change (143 -> 993) on the SAME host must NOT bump epoch or detach remote_id
+    const portEdit = await editConnectedAccount(
+      {
+        accountId: acc.id,
+        name: acc.name,
+        imapHost: acc.imapHost,
+        imapPort: 993,
+        imapSecure: true,
+        smtpHost: acc.smtpHost,
+        smtpPort: 465,
+        smtpSecure: true
+      },
+      { db, secrets, confirm: async () => true, testImap: async () => ({ ok: true }) }
+    )
+    expect(portEdit.ok).toBe(true)
+    expect(getImapServerEpoch(db, acc.id)).toBe(0)
+    expect(getImapFolderSyncState(db, acc.id, 'INBOX')?.uidValidity).toBe(7)
+    const rowAfterPort = db.db
+      .prepare('SELECT remote_id FROM messages WHERE id = ?')
+      .get(`${acc.id}|imap-v7-inbox-10`) as { remote_id: string }
+    expect(rowAfterPort.remote_id).toBe('10')
+
+    // 2. Host alias change of the SAME mailbox bumps epoch, then deduplicates prior- copy by Message-ID on sync
+    const hostEdit = await editConnectedAccount(
+      {
+        accountId: acc.id,
+        name: acc.name,
+        imapHost: 'imap.alias.example',
+        imapPort: 993,
+        imapSecure: true,
+        smtpHost: acc.smtpHost,
+        smtpPort: 465,
+        smtpSecure: true
+      },
+      { db, secrets, confirm: async () => true, testImap: async () => ({ ok: true }) }
+    )
+    expect(hostEdit.ok).toBe(true)
+    expect(getImapServerEpoch(db, acc.id)).toBe(1)
+
+    const sameMsgSource = Buffer.from(
+      [
+        'Authentication-Results: mx.alias.example; dkim=pass header.d=sender.example',
+        'From: Sam <sam@sender.example>',
+        'To: Alex <alex@example.com>',
+        'Subject: Same Mailbox Mail',
+        'Message-ID: <same-msg@example.com>',
+        'Date: Tue, 15 Dec 2026 12:00:00 +0000',
+        'MIME-Version: 1.0',
+        'Content-Type: text/plain; charset=utf-8',
+        '',
+        'Hello'
+      ].join('\r\n'),
+      'utf8'
+    )
+    const authHeaders = Buffer.from(
+      'Authentication-Results: mx.alias.example; dkim=pass header.d=sender.example\r\nFrom: Sam <sam@sender.example>\r\n',
+      'latin1'
+    )
+    const mockClient = {
+      mailbox: { path: 'INBOX', exists: 1, uidValidity: BigInt(7) },
+      list: async () => [
+        { path: 'INBOX', name: 'INBOX', specialUse: '\\Inbox', delimiter: '/', flags: new Set<string>() }
+      ],
+      getMailboxLock: async (path: string) => {
+        mockClient.mailbox = { path, exists: 1, uidValidity: BigInt(7) }
+        return { release: () => undefined }
+      },
+      status: async () => ({ messages: 1, unseen: 0 }),
+      fetch: async function* (_range: string, query: Record<string, unknown>) {
+        if (query.headers) {
+          yield { uid: 10, headers: authHeaders }
+        } else if (query.source) {
+          yield {
+            uid: 10,
+            flags: new Set<string>(['\\Seen']),
+            size: sameMsgSource.length,
+            internalDate: new Date(),
+            source: sameMsgSource
+          }
+        } else {
+          yield { uid: 10, flags: new Set<string>(['\\Seen']), size: sameMsgSource.length }
+        }
+      },
+      search: async () => [10]
+    }
+
+    const updatedAcc = db.getAccount(acc.id)!
+    await syncImapAccountWithClient(updatedAcc, mockClient as unknown as ImapFlow, db, 50)
+
+    // The prior- duplicate with matching Message-ID was dropped; only the live epoch-1 copy remains
+    const rows = db.db
+      .prepare('SELECT id, remote_id, sender_verified FROM messages WHERE account_id = ?')
+      .all(acc.id) as { id: string; remote_id: string; sender_verified: number | null }[]
+    expect(rows).toHaveLength(1)
+    expect(rows[0].id).toBe(`${acc.id}|imap-e1-v7-inbox-10`)
+    expect(rows[0].remote_id).toBe('10')
+
+    // 3. Stored epoch-1 message with NULL sender_verified is still sender-checked by judgeStoredMail on next sync
+    db.db.prepare('UPDATE messages SET sender_verified = NULL WHERE id = ?').run(rows[0].id)
+    // Seed learned authServer across 4 days / 12 messages (the learner's real threshold) so judgeStoredMail runs
+    const DAY = 86_400_000
+    const { server, sample } = learnAuthServerOverTime(
+      undefined,
+      Array.from({ length: 12 }, (_, i) => ({
+        key: `7|${100 + i}`,
+        headers:
+          'Authentication-Results: mx.alias.example; dkim=pass header.d=sender.example\r\n' +
+          'Received: from sender.example by mx.alias.example\r\n',
+        receivedAt: Date.now() - (i % 4) * DAY
+      }))
+    )
+    expect(server).toBe('alias.example')
+    db.setRawKv(`imap_auth_servers:${acc.id}:${(updatedAcc.imapHost || '').toLowerCase()}`, sample)
+    await syncImapAccountWithClient(updatedAcc, mockClient as unknown as ImapFlow, db, 50)
+    const judged = db.db
+      .prepare('SELECT sender_verified FROM messages WHERE id = ?')
+      .get(rows[0].id) as { sender_verified: number | null }
+    // SQLite stores sender_verified = 2 for verified=true (1=false, 0/NULL=unjudged)
+    expect(judged.sender_verified).toBe(2)
+    expect(
+      db.listMailWithoutSenderVerdict(acc.id, 10, { role: 'inbox', name: 'Inbox', path: 'INBOX' })
+    ).toHaveLength(0)
   })
 })
 

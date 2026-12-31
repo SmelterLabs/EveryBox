@@ -353,9 +353,14 @@ export function isSameRegistrableDomain(hostA: string, hostB: string): boolean {
   return Boolean(a && b && a === b)
 }
 
-// Mail and calendar hosts of one provider, where nobody needs asking
+// Mail and calendar hosts on one provider's domain where no extra prompt is needed
 const KNOWN_CALENDAR_HOSTS: Readonly<Record<string, string>> = {
-  'imap.fastmail.com': 'caldav.fastmail.com',
+  'imap.fastmail.com': 'caldav.fastmail.com'
+}
+
+// Pinned cross-domain mail/calendar pair of one provider (Apple iCloud); still requires native
+// confirmation through mailPasswordCalendarHost before reusing the mail password.
+const CROSS_DOMAIN_PROVIDER_CALENDAR_HOSTS: Readonly<Record<string, string>> = {
   'imap.mail.me.com': 'caldav.icloud.com'
 }
 
@@ -369,7 +374,9 @@ export function mailPasswordCalendarHost(imapHost: string | undefined, caldavUrl
   const mail = imapHost.trim().toLowerCase()
   const calendar = new URL(normalized).hostname
   if (calendar === mail || KNOWN_CALENDAR_HOSTS[mail] === calendar) return null
-  return isSameRegistrableDomain(mail, calendar) ? calendar : null
+  return isSameRegistrableDomain(mail, calendar) || CROSS_DOMAIN_PROVIDER_CALENDAR_HOSTS[mail] === calendar
+    ? calendar
+    : null
 }
 
 // Only hosts in the configured server's registrable domain are ever contacted, over the configured scheme
@@ -385,11 +392,13 @@ async function openCalDavClient(
   if (!normalizedUrl || !isAllowedCalDavUrl(normalizedUrl)) return null
   const server = new URL(normalizedUrl)
   // The mail password is reused only for a calendar server in the mail server's registrable domain
-  // (public-suffix-aware, so distinct tenants under e.g. *.co.uk never share credentials) or a known
-  // single-provider mail/calendar host pair (Fastmail, iCloud).
+  // (public-suffix-aware, so distinct tenants under e.g. *.co.uk never share credentials), or for the
+  // pinned Apple iCloud pair (which requires explicit native confirmation via mailPasswordCalendarHost).
   const mailHost = account.imapHost?.trim().toLowerCase()
   const canReuseMailPassword = Boolean(
-    mailHost && (isSameRegistrableDomain(mailHost, server.hostname) || KNOWN_CALENDAR_HOSTS[mailHost] === server.hostname)
+    mailHost &&
+      (isSameRegistrableDomain(mailHost, server.hostname) ||
+        CROSS_DOMAIN_PROVIDER_CALENDAR_HOSTS[mailHost] === server.hostname)
   )
   const password =
     secrets.get(`caldav_pass:${account.id}`) ||

@@ -635,9 +635,10 @@ async function judgeStoredMail(
   uidValidity: number,
   authServer: string
 ): Promise<void> {
+  const serverEpoch = getImapServerEpoch(db, account.id)
   const folders = judgedFolders.get(db) ?? new Map<string, JudgedFolderCursor>()
   judgedFolders.set(db, folders)
-  const key = JSON.stringify([account.id, folder.path, uidValidity, authServer])
+  const key = JSON.stringify([account.id, folder.path, uidValidity, authServer, serverEpoch])
   const cursor = folders.get(key)
   if (cursor === 'done') return
   const open = trackOperation('sync:imap-unjudged', () =>
@@ -649,7 +650,18 @@ async function judgeStoredMail(
   }
   const stored = new Map(
     open
-      .filter((m) => m.id === makeImapMessageId(account.id, folder.role, folder.path, Number(m.remoteId), uidValidity || undefined))
+      .filter(
+        (m) =>
+          m.id ===
+          makeImapMessageId(
+            account.id,
+            folder.role,
+            folder.path,
+            Number(m.remoteId),
+            uidValidity || undefined,
+            serverEpoch
+          )
+      )
       .map((m) => [Number(m.remoteId), m])
   )
   const uids = [...stored.keys()]
@@ -1063,6 +1075,29 @@ export async function syncImapAccountWithClient(
                 }
 
                 db.upsertMessageAndThread(message, remoteThreadId)
+                // If an earlier host-name edit detached copies of the same mailbox as `prior-e<N>:...`,
+                // drop any matching prior copy in this folder now that the live server copy is stored.
+                if (serverEpoch > 0 && message.messageIdHeader) {
+                  const priorMatches = (
+                    target.role === 'custom'
+                      ? db.db
+                          .prepare(
+                            "SELECT id, thread_id FROM messages WHERE account_id = ? AND folder_role = 'custom' AND folder_name = ? AND message_id_header = ? AND id != ? AND remote_id LIKE 'prior-%'"
+                          )
+                          .all(account.id, target.name, message.messageIdHeader, msgId)
+                      : db.db
+                          .prepare(
+                            "SELECT id, thread_id FROM messages WHERE account_id = ? AND folder_role = ? AND message_id_header = ? AND id != ? AND remote_id LIKE 'prior-%'"
+                          )
+                          .all(account.id, target.role, message.messageIdHeader, msgId)
+                  ) as { id: string; thread_id: string }[]
+                  if (priorMatches.length > 0) {
+                    const dupIds = priorMatches.map((r) => r.id)
+                    const affected = new Set(priorMatches.map((r) => r.thread_id))
+                    deleteMessagesByIdsWithFts(db, dupIds, affected)
+                    for (const id of dupIds) cachedMessageIds.delete(id)
+                  }
+                }
                 cachedMessageIds.add(msgId)
                 synced += 1
                 // Yield to the event loop between messages so UI IPC calls stay responsive during folder downloads

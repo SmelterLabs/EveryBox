@@ -165,9 +165,9 @@ describe('calendar URL normalization, well-known discovery, and security rules',
     // Native confirmation still detects bare calendar hosts on the mail domain
     expect(mailPasswordCalendarHost('imap.example.com', 'cal.example.com')).toBe('cal.example.com')
     expect(mailPasswordCalendarHost('imap.example.com', 'cal.example.com/dav/')).toBe('cal.example.com')
-    // Known single-provider pairs (Fastmail and iCloud) do not ask extra confirmation
+    // Fastmail stays on one domain without extra confirmation; iCloud crosses registrable domains (me.com -> icloud.com) so it asks once via native confirmation
     expect(mailPasswordCalendarHost('imap.fastmail.com', 'caldav.fastmail.com/dav/')).toBeNull()
-    expect(mailPasswordCalendarHost('imap.mail.me.com', 'https://caldav.icloud.com')).toBeNull()
+    expect(mailPasswordCalendarHost('imap.mail.me.com', 'https://caldav.icloud.com')).toBe('caldav.icloud.com')
     // newCredentialDestinations detects bare calendar host changes
     const prev = makeAccount({ caldavUrl: 'https://cal.old.example/dav' })
     const next = makeAccount({ caldavUrl: 'cal.new.example/dav' })

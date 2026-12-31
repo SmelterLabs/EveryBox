@@ -272,11 +272,12 @@ export async function editConnectedAccount(
   }
 
   // Determine which parts actually changed so we only test what changed
-  const incomingHostOrPortChanged =
-    (prev.imapHost || '').trim().toLowerCase() !== nextImapHost.toLowerCase() ||
-    (prev.imapPort || 993) !== nextImapPort
+  const incomingHostChanged =
+    (prev.imapHost || '').trim().toLowerCase() !== nextImapHost.toLowerCase()
+  const incomingPortChanged = (prev.imapPort || 993) !== nextImapPort
   const incomingChanged =
-    incomingHostOrPortChanged ||
+    incomingHostChanged ||
+    incomingPortChanged ||
     (prev.imapSecure !== false) !== nextImapSecure ||
     hasNewMailPass ||
     Boolean(prev.syncError)
@@ -420,8 +421,9 @@ export async function editConnectedAccount(
     deps.secrets.delete(`caldav_pass:${prev.id}`)
   }
 
-  // When switching incoming servers, increment server epoch and detach prior UIDs so old mail is kept without clashing
-  if (incomingHostOrPortChanged) {
+  // Only bump the server epoch when the incoming host itself changes; port-only edits (e.g. 143 -> 993)
+  // keep talking to the same mailbox and should not detach or re-download stored mail.
+  if (incomingHostChanged) {
     prepareImapServerChange(deps.db, prev.id)
   }
 
