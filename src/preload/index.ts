@@ -2,6 +2,7 @@ import { contextBridge, ipcRenderer } from 'electron'
 import type {
   AIStreamEvent,
   Account,
+  AccountSyncProgress,
   AppSettings,
   AppUpdateApplyOptions,
   AppUpdateApplyResult,
@@ -83,6 +84,13 @@ const api = {
     ipcRenderer.on('glassmail:data-updated', handler)
     return () => {
       ipcRenderer.removeListener('glassmail:data-updated', handler)
+    }
+  },
+  onSyncProgress: (cb: (progress: AccountSyncProgress) => void): (() => void) => {
+    const handler = (_: Electron.IpcRendererEvent, progress: AccountSyncProgress) => cb(progress)
+    ipcRenderer.on('accounts:sync-progress', handler)
+    return () => {
+      ipcRenderer.removeListener('accounts:sync-progress', handler)
     }
   },
   onFocusThread: (cb: (threadId: string) => void): (() => void) => {

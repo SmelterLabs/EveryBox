@@ -49,6 +49,7 @@ import { AssistantView } from '../AssistantView'
 import { TodayBrief } from '../TodayBrief'
 import { EmptyAccountsWelcome } from '../EmptyAccountsWelcome'
 import { DemoModeBanner } from '../DemoModeBanner'
+import { getArrivingAccounts, MailArrivingBanner, MailArrivingEmptyState } from '../MailArrivingNotice'
 import { RunningVersionBadge, UpdateAvailableButton, UpdateProgressBanner } from '../UpdateControls'
 import { SearchBarInput } from '../SearchBarInput'
 import { AISetupCard, isRendererAIUnconfigured } from '../AISetupCard'
@@ -341,6 +342,7 @@ export const OutlookClassicShell: React.FC<{
     sidebarVisible,
     assistantOpen,
     isSyncing,
+    accountSyncProgress,
     setSidebarVisible,
     setActiveView,
     setActiveMailbox,
@@ -396,6 +398,7 @@ export const OutlookClassicShell: React.FC<{
       sidebarVisible: s.sidebarVisible,
       assistantOpen: s.assistantOpen,
       isSyncing: s.isSyncing,
+      accountSyncProgress: s.accountSyncProgress,
       setSidebarVisible: s.setSidebarVisible,
       setActiveView: s.setActiveView,
       setActiveMailbox: s.setActiveMailbox,
@@ -1744,7 +1747,7 @@ export const OutlookClassicShell: React.FC<{
           </ErrorBoundary>
         )}
         {(activeView === 'mail' || activeView === 'assistant') && (
-          accounts.length === 0 ? (
+          settings !== null && accounts.length === 0 ? (
             <EmptyAccountsWelcome />
           ) : (
           <>
@@ -1833,12 +1836,22 @@ export const OutlookClassicShell: React.FC<{
 
               {/* Scrollable Message Rows; the key opens another folder at its top */}
               <div key={`${activeMailbox}|${activeFolderName ?? ''}`} className="flex-1 overflow-y-auto" {...listHoverContainerProps}>
-                {Object.keys(groupedThreads).length === 0 ? (
-                  <div className="p-8 text-center text-[12.5px]" style={{ color: c.textMuted }}>
-                    We didn&apos;t find anything to show here.
-                  </div>
-                ) : (
-                  Object.entries(groupedThreads).map(([bucket, items]) => {
+                {(() => {
+                  const arrivingAccounts = getArrivingAccounts(accounts, activeAccountIds, accountSyncProgress)
+                  if (Object.keys(groupedThreads).length === 0) {
+                    if (arrivingAccounts.length > 0 && !localFilter.trim()) {
+                      return <MailArrivingEmptyState arriving={arrivingAccounts} />
+                    }
+                    return (
+                      <div className="p-8 text-center text-[12.5px]" style={{ color: c.textMuted }}>
+                        We didn&apos;t find anything to show here.
+                      </div>
+                    )
+                  }
+                  return (
+                    <>
+                      {arrivingAccounts.length > 0 && <MailArrivingBanner arriving={arrivingAccounts} />}
+                      {Object.entries(groupedThreads).map(([bucket, items]) => {
                     const isCollapsed = bucket ? Boolean(collapsedGroups[bucket]) : false
                     return (
                     <div key={bucket || 'all'}>
@@ -1897,8 +1910,10 @@ export const OutlookClassicShell: React.FC<{
                         })}
                     </div>
                     )
-                  })
-                )}
+                  })}
+                    </>
+                  )
+                })()}
               </div>
               </div>
             </section>

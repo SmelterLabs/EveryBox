@@ -1,5 +1,5 @@
 import React, { useState } from 'react'
-import { Calendar, Layers, RotateCcw, Settings, ShieldCheck } from 'lucide-react'
+import { Calendar, Eye, Layers, Settings, ShieldCheck } from 'lucide-react'
 import { useAppStore } from '../store/useAppStore'
 import { useAddAccountDraft } from '../store/addAccountDraft'
 import { AddAccountForm } from './AddAccountForm'
@@ -13,17 +13,17 @@ export const EmptyAccountsWelcome: React.FC = () => {
   const showToast = useAppStore((s) => s.showToast)
   const step = useAddAccountDraft((s) => s.step)
 
-  const [restoring, setRestoring] = useState(false)
+  const [loadingSamples, setLoadingSamples] = useState(false)
 
-  const handleRestoreDemo = async () => {
-    if (restoring) return
-    setRestoring(true)
+  const handleLoadSamples = async () => {
+    if (loadingSamples) return
+    setLoadingSamples(true)
     try {
       await window.glassmail.restoreDemoAccounts()
       await refreshAll()
-      showToast('Restored sample demo accounts')
+      showToast('Loaded sample mail so you can look around')
     } finally {
-      setRestoring(false)
+      setLoadingSamples(false)
     }
   }
 
@@ -56,7 +56,7 @@ export const EmptyAccountsWelcome: React.FC = () => {
             Welcome to EveryBox
           </h1>
           <p className="mt-1 text-[13px] leading-relaxed sm:text-[13.5px]" style={{ color: 'var(--text-secondary)' }}>
-            Every inbox and calendar in one calm desktop app. Connect your first account to get started.
+            Every inbox and calendar in one calm app. Start with your email address below.
           </p>
         </div>
 
@@ -66,18 +66,18 @@ export const EmptyAccountsWelcome: React.FC = () => {
             {[
               {
                 icon: <Layers size={14} style={{ color: 'var(--accent)' }} />,
-                title: 'Multi-account focus',
-                desc: 'Blend or solo accounts in one click'
+                title: 'All your inboxes together',
+                desc: 'Read all your mail in one place, or look at one account at a time'
               },
               {
                 icon: <Calendar size={14} style={{ color: 'var(--success)' }} />,
-                title: 'Combined calendar',
-                desc: 'Every schedule and invite in one view'
+                title: 'One calendar for everything',
+                desc: 'See all your schedules and meeting invites together'
               },
               {
                 icon: <ShieldCheck size={14} style={{ color: 'var(--accent-text)' }} />,
-                title: 'Private AI, $0 extra',
-                desc: 'Local models or your own API keys'
+                title: 'Optional writing help',
+                desc: 'Keep your mail private, with optional AI help at no extra fee'
               }
             ].map((item) => (
               <div
@@ -121,13 +121,13 @@ export const EmptyAccountsWelcome: React.FC = () => {
         >
           <button
             type="button"
-            disabled={restoring}
-            onClick={() => void handleRestoreDemo()}
-            className="inline-flex items-center gap-1.5 rounded-lg px-2 py-1 text-[12px] font-medium transition hover:bg-[var(--bg-hover)] disabled:opacity-50"
+            disabled={loadingSamples}
+            onClick={() => void handleLoadSamples()}
+            className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[12px] font-medium transition hover:bg-[var(--bg-hover)] disabled:opacity-50"
             style={{ color: 'var(--text-secondary)' }}
           >
-            <RotateCcw size={13} />
-            {restoring ? 'Restoring demo data…' : 'Restore demo data'}
+            <Eye size={13} />
+            {loadingSamples ? 'Loading sample mail…' : 'Look around with sample mail first'}
           </button>
           <button
             type="button"

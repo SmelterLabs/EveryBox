@@ -13,6 +13,7 @@ import { clearConfirmedAutosaveQuote } from '../utils/composerAutosave'
 import type { ConfirmDialogState } from '../components/ConfirmModal'
 import type {
   Account,
+  AccountSyncProgress,
   ActiveView,
   AppSettings,
   AppUpdateApplyResult,
@@ -310,6 +311,7 @@ interface AppState {
   } | null
   undoStack: UndoItem[]
   isSyncing: boolean
+  accountSyncProgress: Record<string, AccountSyncProgress>
   appVersion: string
   versionInfo: AppVersionInfo | null
   updateStatus: AppUpdateStatus | null
@@ -325,6 +327,7 @@ interface AppState {
   refreshTopics: (payload?: DataUpdatePayload) => Promise<void>
   refreshThreads: (opts?: { passive?: boolean }) => Promise<void>
   refreshTodayEvents: () => Promise<void>
+  applySyncProgress: (progress: AccountSyncProgress) => void
   selectThread: (
     threadId: string | null,
     opts?: { markRead?: boolean; keepHome?: boolean; autoDefault?: boolean }
@@ -1601,6 +1604,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   toast: null,
   undoStack: [],
   isSyncing: false,
+  accountSyncProgress: {},
   appVersion: '',
   versionInfo: null,
   updateStatus: null,
@@ -1608,6 +1612,18 @@ export const useAppStore = create<AppState>((set, get) => ({
   updateDialogOpen: false,
   checkingForUpdates: false,
   applyingUpdate: false,
+
+  applySyncProgress: (progress) => {
+    set((state) => {
+      const next = { ...state.accountSyncProgress }
+      if (progress.done) {
+        delete next[progress.accountId]
+      } else {
+        next[progress.accountId] = progress
+      }
+      return { accountSyncProgress: next }
+    })
+  },
 
   bootstrap: async () => {
     clearLegacyComposerLocalStorage()

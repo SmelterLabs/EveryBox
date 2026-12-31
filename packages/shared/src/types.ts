@@ -150,6 +150,15 @@ export interface SyncAllResult {
   accounts: SyncAllAccountResult[]
 }
 
+export interface AccountSyncProgress {
+  accountId: string
+  email: string
+  name: string
+  stage: 'connecting' | 'downloading'
+  messagesArrived: number
+  done?: boolean
+}
+
 export interface DiscoveredMailServers {
   imapHost?: string
   imapPort?: number

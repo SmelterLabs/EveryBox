@@ -7,7 +7,7 @@ EveryBox is an Electron + Vite + React 19 + TypeScript + Tailwind v4 desktop ema
 - **Main process (`src/main/`):**
   - `index.ts` — Electron lifecycle, window creation, IPC handlers, background sync loop.
   - `db/database.ts` — Local SQLite via built-in `node:sqlite` + FTS5 full-text search. Database lives at `%APPDATA%\everybox\glassmail.sqlite`.
-  - `db/seed.ts` — Demo data seeded on first run when no accounts exist (cleared when a real account is connected).
+  - `db/seed.ts` — Optional sample accounts and calendar data loaded on demand ("Look around with sample mail first" via `accounts:restore-demo`, cleared automatically when a real account is connected or via `accounts:clear-demo`); fresh profiles start empty on the welcome screen.
   - `security/secrets.ts` — Encryption via Electron `safeStorage` (`secrets.dpapi.json`): Windows DPAPI, or the desktop keyring (GNOME Keyring, KWallet) on Linux.
   - `mail/` — Multi-Gmail OAuth2 (`gmail-oauth.ts`, `gmail-sync.ts`), Microsoft Graph (`microsoft-graph.ts` sign-in, tokens and requests; `microsoft-sync.ts` mail), IMAP/SMTP (`imap-sync.ts` via `imapflow` + `nodemailer`), `sync-manager.ts`, `classifier.ts` (People vs. Updates, 2FA code extraction, scam/tracker checks).
   - `calendar/` — `calendar-manager.ts` (unified coordinator), `google-calendar.ts` (two-way Google Calendar API), `microsoft-calendar.ts` (two-way Outlook calendar through Graph), `caldav-sync.ts` (two-way CalDAV via `tsdav`, read-only ICS feeds, recurring ICS parsing via `ical.js`, RFC 5545 `.ics` export, meeting URL extraction), `outlook-import.ts` (Windows Classic Outlook COM/MAPI calendar discovery & deduplicated import via PowerShell `-EncodedCommand`).

@@ -450,13 +450,14 @@ describe('Loading skeletons, visual hierarchy, semantic tokens, and onboarding',
       root.render(React.createElement(EmptyAccountsWelcome))
     })
 
-    // Nordic Prism brand mark, 3-point value strip, and address-first prompt
+    // Nordic Prism brand mark, 3-point plain-English value strip, and address-first prompt
     const logo = container.querySelector('img[alt="EveryBox"]')
     expect(logo).not.toBeNull()
-    expect(container.textContent).toContain('Multi-account focus')
-    expect(container.textContent).toContain('Combined calendar')
-    expect(container.textContent).toContain('Private AI, $0 extra')
+    expect(container.textContent).toContain('All your inboxes together')
+    expect(container.textContent).toContain('One calendar for everything')
+    expect(container.textContent).toContain('Optional writing help')
     expect(container.textContent).toContain('What is your email address?')
+    expect(container.textContent).toContain('Look around with sample mail first')
 
     // Clicking direct "Google" opens inline sign-in instead of dumping into Settings
     const googleBtn = Array.from(container.querySelectorAll('button')).find(
@@ -478,7 +479,7 @@ describe('Loading skeletons, visual hierarchy, semantic tokens, and onboarding',
     expect(api.connectGmail).toHaveBeenCalledTimes(1)
   })
 
-  it('renders DemoModeBanner as a cobalt-tinted --accent-soft ribbon with a Demo Mode pill', async () => {
+  it('renders DemoModeBanner as a cobalt-tinted --accent-soft ribbon explaining made-up sample mail', async () => {
     useAppStore.setState({
       accounts: [{ ...TEST_ACCOUNTS[0], isDemo: true }]
     })
@@ -487,10 +488,11 @@ describe('Loading skeletons, visual hierarchy, semantic tokens, and onboarding',
       root.render(React.createElement(DemoModeBanner))
     })
 
-    const region = container.querySelector('[role="region"][aria-label="Demo mode notice"]') as HTMLElement | null
+    const region = container.querySelector('[role="region"][aria-label="Sample mail notice"]') as HTMLElement | null
     expect(region).not.toBeNull()
     expect(region!.style.background).toContain('var(--accent-soft)')
-    expect(region!.textContent).toContain('Demo Mode')
+    expect(region!.textContent).toContain('Sample Mail')
+    expect(region!.textContent).toContain('made-up sample mail')
   })
 
   it('keeps scoped components free of hardcoded danger/amber/mint rgba or light-mode-breaking classes', () => {
@@ -501,7 +503,8 @@ describe('Loading skeletons, visual hierarchy, semantic tokens, and onboarding',
       'src/renderer/src/components/AISetupCard.tsx',
       'src/renderer/src/components/DemoModeBanner.tsx',
       'src/renderer/src/components/EmptyAccountsWelcome.tsx',
-      'src/renderer/src/components/AddAccountForm.tsx'
+      'src/renderer/src/components/AddAccountForm.tsx',
+      'src/renderer/src/components/MailArrivingNotice.tsx'
     ]
     const forbidden = [
       /rgba\(\s*229\s*,\s*83\s*,\s*75/i,

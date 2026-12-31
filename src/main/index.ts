@@ -1071,7 +1071,7 @@ function registerIpc(): void {
           imapHost: input.storeName || email,
           caldavUrl: input.calendarPath || undefined,
           calendarEnabled: true,
-          syncStatus: 'idle'
+          syncStatus: 'syncing'
         }
         db.clearDemoAccounts()
         askToShareWithAgents(event.sender, account)
@@ -3142,9 +3142,8 @@ if (!gotSingleInstanceLock) {
     const { googleOAuthClientSecret: _legacy, ...cleaned } = initialSettings
     db.saveSettings(cleaned)
   }
-  seedDemoDataIfEmpty(db)
-
   syncManager = new SyncManager(db, secrets, broadcastDataUpdated)
+  syncManager.setOnSyncProgress((progress) => broadcastToRendererWindows('accounts:sync-progress', progress))
   calendarManager = new CalendarManager(db, secrets)
   calendarManager.setMailSender((payload) => syncManager.sendEmail(payload))
   triageWorker = new TriageWorker(db, secrets, () => broadcastDataUpdated(['threads']))

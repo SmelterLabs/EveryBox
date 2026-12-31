@@ -459,6 +459,7 @@ export class GlassmailDB {
   private trashedBefore = new Map<string, Set<string>>()
   private recentFolderGuards = new Map<string, { action: 'delete' | 'rename-old' | 'create'; expiresAt: number }>()
   private syncThreadCaptures = new Map<string, Set<string>>()
+  private syncMessageProgress = new Map<string, { count: number; onProgress: (count: number) => void }>()
   private accountMailChangeVersion = new Map<string, number>()
   private activeChunkedOps = 0
   private closed = false
@@ -799,13 +800,19 @@ export class GlassmailDB {
     return entry.action
   }
 
-  beginSyncThreadCapture(accountId: string): void {
+  beginSyncThreadCapture(accountId: string, onMessageStored?: (count: number) => void): void {
     this.syncThreadCaptures.set(accountId, new Set())
+    if (onMessageStored) {
+      this.syncMessageProgress.set(accountId, { count: 0, onProgress: onMessageStored })
+    } else {
+      this.syncMessageProgress.delete(accountId)
+    }
   }
 
   endSyncThreadCapture(accountId: string): string[] {
     const set = this.syncThreadCaptures.get(accountId)
     this.syncThreadCaptures.delete(accountId)
+    this.syncMessageProgress.delete(accountId)
     return set ? Array.from(set) : []
   }
 
@@ -4449,6 +4456,11 @@ export class GlassmailDB {
     const capture = this.syncThreadCaptures.get(msg.accountId)
     if (capture) {
       capture.add(msg.threadId)
+    }
+    const progress = this.syncMessageProgress.get(msg.accountId)
+    if (progress) {
+      progress.count += 1
+      progress.onProgress(progress.count)
     }
     this.markAccountMailChanged(msg.accountId)
     })

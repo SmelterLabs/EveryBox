@@ -6,6 +6,7 @@ import type { GlassmailDB } from '../db/database'
 import type { SecretStore } from '../security/secrets'
 import type {
   Account,
+  AccountSyncProgress,
   DataUpdateTopic,
   Folder,
   FolderCreateInput,
@@ -551,6 +552,8 @@ export class SyncManager {
     return true
   }
 
+  private onSyncProgress?: (progress: AccountSyncProgress) => void
+
   constructor(
     private db: GlassmailDB,
     private secrets: SecretStore,
@@ -560,6 +563,10 @@ export class SyncManager {
 
   setOnThreadsSynced(cb: (threadIds: string[]) => void): void {
     this.onThreadsSynced = cb
+  }
+
+  setOnSyncProgress(cb: (progress: AccountSyncProgress) => void): void {
+    this.onSyncProgress = cb
   }
 
   startBackgroundLoop(): void {
@@ -967,10 +974,38 @@ export class SyncManager {
     })
     this.inFlightPromises.set(accountId, inFlightDone)
     this.inFlight.add(accountId)
-    this.db.beginSyncThreadCapture(accountId)
+    const isInitialSync = !account.lastSyncAt
+    let arrivedCount = 0
+    let lastProgressAt = 0
+    let lastInitialUiRefreshAt = 0
+    const emitProgress = (stage: AccountSyncProgress['stage'], count: number, done?: boolean): void => {
+      if (opts?.quiet) return
+      this.onSyncProgress?.({
+        accountId,
+        email: account.email,
+        name: account.name,
+        stage,
+        messagesArrived: count,
+        ...(done ? { done: true } : {})
+      })
+    }
+    this.db.beginSyncThreadCapture(accountId, (count) => {
+      arrivedCount = count
+      if (opts?.quiet) return
+      const nowMs = Date.now()
+      if (count === 1 || nowMs - lastProgressAt >= 350) {
+        lastProgressAt = nowMs
+        emitProgress('downloading', count)
+      }
+      if (isInitialSync && (count === 1 || nowMs - lastInitialUiRefreshAt >= 1500)) {
+        lastInitialUiRefreshAt = nowMs
+        this.onSyncUpdate(['threads', 'counts'])
+      }
+    })
     const mailVersionBefore = this.db.getAccountMailChangeVersion?.(accountId) ?? 0
     if (!opts?.quiet) {
       this.db.updateAccountSyncState(accountId, 'syncing')
+      emitProgress('connecting', 0)
       this.onSyncUpdate(['accounts'])
     }
 
@@ -1008,6 +1043,7 @@ export class SyncManager {
       const syncMutatedMail =
         (this.db.getAccountMailChangeVersion?.(accountId) ?? 0) !== mailVersionBefore
       this.db.updateAccountSyncState(accountId, 'idle')
+      emitProgress('downloading', arrivedCount, true)
       const mailChanged = synced > 0 || touchedThreadIds.length > 0 || syncMutatedMail
       if (mailChanged) {
         this.onSyncUpdate(['threads', 'counts', 'accounts', 'folders'])
@@ -1020,6 +1056,7 @@ export class SyncManager {
       return { ok: true, synced }
     } catch (err) {
       // What came in before the sync failed is stored, and shown
+      emitProgress('downloading', arrivedCount, true)
       const stored = this.db.endSyncThreadCapture(accountId)
       const syncMutatedMail =
         (this.db.getAccountMailChangeVersion?.(accountId) ?? 0) !== mailVersionBefore

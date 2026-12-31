@@ -655,6 +655,7 @@ describe('4. Main-process settings:save cloud-AI, Decision-AI, MCP widening & ut
 
       const getSettings = electronState.ipcHandlers.get('settings:get')!
       const saveSettings = electronState.ipcHandlers.get('settings:save')!
+      await electronState.ipcHandlers.get('accounts:restore-demo')!(trustedEvent)
       const accounts = (await electronState.ipcHandlers.get('accounts:list')!(trustedEvent)) as Account[]
       const fileIconHandler = electronState.ipcHandlers.get('util:file-icon')!
 
