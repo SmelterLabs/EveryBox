@@ -246,6 +246,27 @@ describe('who sent a message', () => {
   })
 })
 
+describe('mailing lists', () => {
+  it('stores the unsubscribe link of IMAP mail, also when it is folded, and files it under Updates', async () => {
+    const headers = [
+      'From: Homes <recommendations@example.invalid>',
+      'To: me@example.com',
+      'Subject: A home for you',
+      'List-Id: <example.invalid>',
+      'List-Unsubscribe: <mailto:leave@example.invalid?subject=unsubscribe>,\r\n <https://example.invalid/leave?id=\r\n 42>',
+      'List-Unsubscribe-Post: List-Unsubscribe=One-Click'
+    ]
+    server.boxes.INBOX = [{ uid: 11, source: rfc822(headers, 'New homes'), internalDate: new Date(Date.UTC(2026, 0, 5)) }]
+    await syncImapAccount(account, secrets, db, 50, folder('INBOX', 'inbox'))
+    const [thread] = db.listThreads({ accountIds: ['acc-1'], mailbox: 'inbox' })
+    expect(thread.category).toBe('updates')
+    expect(db.getThreadDetail(thread.id)!.messages[0]).toMatchObject({
+      unsubscribeUrl: 'https://example.invalid/leave?id=42',
+      unsubscribeMailto: 'mailto:leave@example.invalid?subject=unsubscribe'
+    })
+  })
+})
+
 describe('joining a thread', () => {
   it("does not let a stored message's Cc address join that thread by subject", () => {
     db.upsertMessageAndThread(

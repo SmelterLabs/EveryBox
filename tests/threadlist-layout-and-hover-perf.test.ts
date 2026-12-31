@@ -93,7 +93,8 @@ function makeAccount(overrides: Partial<Account> = {}): Account {
 }
 
 function makeThread(index: number, overrides: Partial<ThreadSummary> = {}): ThreadSummary {
-  const now = Date.now()
+  // Midday, so the mail stays in one date group also when the tests run just after midnight
+  const now = new Date().setHours(12, 0, 0, 0)
   return {
     id: `thread-${index}`,
     accountId: 'acc-1',

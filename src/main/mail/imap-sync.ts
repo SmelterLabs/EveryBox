@@ -918,8 +918,10 @@ export async function syncImapAccountWithClient(
                   ? stripTrackingPixels(rawHtml)
                   : { html: rawHtml, trackersBlocked: 0 }
 
-                const unsubHeader = parsed.headers.get('list-unsubscribe')
-                const unsub = parseListUnsubscribe(typeof unsubHeader === 'string' ? unsubHeader : undefined)
+                // Read from the raw line: the parser gathers all List- headers under one 'list' entry
+                const unsub = parseListUnsubscribe(
+                  parsed.headerLines.find((l) => l.key === 'list-unsubscribe')?.line.replace(/\r?\n\s*/g, '')
+                )
                 const autoSub = parsed.headers.get('auto-submitted')
                 const flags = msg.flags || new Set<string>()
                 const isDraft = target.role === 'drafts' || flags.has('\\Draft')
