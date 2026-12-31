@@ -2383,7 +2383,8 @@ function registerIpc(): void {
         return {
           event: storedEvent,
           account: db.getAccount(storedEvent.accountId),
-          caldavSeriesCount: onlyThisDate === true ? 0 : countCalDavSeries(storedEvent)
+          caldavSeriesCount: countCalDavSeries(storedEvent),
+          onlyThisDate: onlyThisDate === true
         }
       })
       .filter((item): item is NonNullable<typeof item> => Boolean(item))
@@ -2406,7 +2407,8 @@ function registerIpc(): void {
         const prompt = buildRemoteCalendarDeletePrompt({
           event: storedEvent,
           account,
-          caldavSeriesCount: onlyThisDate === true ? 0 : countCalDavSeries(storedEvent)
+          caldavSeriesCount: countCalDavSeries(storedEvent),
+          onlyThisDate: onlyThisDate === true
         })
         if (prompt && !(await confirmInMainProcess(event.sender, prompt))) {
           return { ok: false, error: 'Deleting was not confirmed.' }

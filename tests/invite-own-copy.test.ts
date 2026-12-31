@@ -189,6 +189,8 @@ describe('a repeating meeting someone else organizes', () => {
     expect((await manager.respondToEvent(events()[1].id, 'declined')).ok).toBe(true)
     await manager.syncAllCalendars({ forceFull: true })
     expect(answers()).toEqual(['accepted', 'declined', 'accepted', 'accepted'])
+    expect(dates()).toEqual([0, 7, 14, 21])
+    expect(events().map((e) => e.endAt - e.startAt)).toEqual([1, 1, 1, 1].map((h) => h * 3600_000))
     expect(lastReply()).toContain(`RECURRENCE-ID:${stamp(START + 7 * DAY)}`)
   })
 
@@ -314,6 +316,19 @@ describe('one date of a repeating event on a calendar server', () => {
     expect(await manager.deleteEvent(all()[0].id)).toEqual({ ok: true })
     expect(server.objects.size).toBe(0)
     expect(all()).toEqual([])
+  })
+
+  it.each([
+    ['at an hour', false],
+    ['all day', true]
+  ])('stays on its date when only the answer changes (%s)', async (_label, allDay) => {
+    const startAt = allDay ? new Date(new Date(START).setHours(0, 0, 0, 0)).getTime() : START
+    await manager.createEvent({ accountId: 'a', title: 'Weekly', startAt, endAt: startAt + (allDay ? DAY : 3600_000), allDay, recurrence: 'FREQ=WEEKLY', timeZone: ZONE })
+    const before = all().map((e) => [e.startAt, e.endAt])
+    for (const i of [2, 20]) expect((await manager.respondToEvent(all()[i].id, 'declined')).ok).toBe(true)
+    await manager.syncAllCalendars({ forceFull: true })
+    expect(all().map((e) => [e.startAt, e.endAt])).toEqual(before)
+    expect(all().flatMap((e, i) => (e.attendees.some((a) => a.status === 'declined') ? [i] : []))).toEqual([2, 20])
   })
 
   it('is refused when the series was moved or lost that date somewhere else', async () => {

@@ -77,6 +77,8 @@ describe('Remote calendar delete confirmations', () => {
     expect(prompt?.message).toContain('entire recurring series')
     expect(prompt?.detail).toContain('12 occurrences')
     expect(prompt?.confirmLabel).toBe('Delete series')
+    const one = buildRemoteCalendarDeletePrompt({ event, account, caldavSeriesCount: 5, onlyThisDate: true })
+    expect(one).toMatchObject({ confirmLabel: 'Delete this date', detail: expect.stringContaining('The other dates stay') })
   })
 
   it('skips main-process confirmation for local, read-only, or demo events', () => {

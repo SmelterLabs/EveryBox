@@ -1437,7 +1437,7 @@ function findSeriesDate(comp: ICAL.Component, uid: string, dateMs: number): { ma
 }
 
 // Names a date of a series the way its start is written: servers and other apps match the two
-function seriesDateProperty(name: 'recurrence-id' | 'exdate', master: ICAL.Component, dateMs: number): ICAL.Property {
+function seriesDateProperty(name: 'recurrence-id' | 'exdate' | 'dtstart', master: ICAL.Component, dateMs: number): ICAL.Property {
   const ical = getIcal()
   const start = new ical.Event(master, { exceptions: [] }).startDate
   const prop = new ical.Property(name)
@@ -1460,6 +1460,20 @@ function entryForSeriesDate(comp: ICAL.Component, uid: string, dateMs: number): 
   const entry = copyOf(master)
   for (const name of ['rrule', 'rdate', 'exdate', 'exrule']) entry.removeAllProperties(name)
   entry.addProperty(seriesDateProperty('recurrence-id', master, dateMs))
+  // The copy starts where the series does; it belongs on its own date, for as long as the others last
+  const start = seriesDateProperty('dtstart', master, dateMs)
+  entry.removeAllProperties('dtstart')
+  entry.addProperty(start)
+  if (entry.hasProperty('dtend')) {
+    const end = seriesDateProperty('dtstart', master, dateMs).getFirstValue() as ICAL.Time
+    end.addDuration(new (getIcal().Event)(master, { exceptions: [] }).duration)
+    const endProp = new (getIcal().Property)('dtend')
+    endProp.setValue(end)
+    const tzid = start.getParameter('tzid')
+    if (tzid) endProp.setParameter('tzid', tzid)
+    entry.removeAllProperties('dtend')
+    entry.addProperty(endProp)
+  }
   comp.addSubcomponent(entry)
   return entry
 }
