@@ -5,7 +5,7 @@ import { join } from 'path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Account, Folder, Message } from '../src/shared/types'
 
-const opened = vi.hoisted(() => ({ url: '' }))
+const opened = vi.hoisted(() => ({ url: '', scope: undefined as string | undefined }))
 vi.mock('electron', () => ({ shell: { openExternal: (url: string) => void (opened.url = url) } }))
 const gmail = vi.hoisted(() => ({ calls: [] as string[], inserted: '' }))
 vi.mock('../src/main/mail/google-apis', async (original) => ({
@@ -19,7 +19,7 @@ vi.mock('../src/main/mail/google-apis', async (original) => ({
   createOAuth2ApiClient: () => ({ userinfo: { get: async () => ({ data: { email: 'me@example.com', name: 'Me' } }) } }),
   createGoogleOAuth2Client: () => ({
     generateAuthUrl: (o: { state: string }) => `https://accounts.example/?state=${o.state}`,
-    getToken: async () => ({ tokens: { access_token: 'x' } }),
+    getToken: async () => ({ tokens: { access_token: 'x', scope: opened.scope } }),
     setCredentials: () => undefined,
     on: () => undefined,
     refreshAccessToken: async () => ({}),
@@ -31,7 +31,7 @@ const { GlassmailDB } = await import('../src/main/db/database')
 const { handleToolCall } = await import('../src/main/mcp/tools')
 const { SyncManager } = await import('../src/main/mail/sync-manager')
 const { withoutAuthResults } = await import('../src/main/mail/rfc822-builder')
-const { runGoogleOAuthLoopback } = await import('../src/main/mail/gmail-oauth')
+const { GMAIL_AND_CALENDAR_SCOPES, runGoogleOAuthLoopback } = await import('../src/main/mail/gmail-oauth')
 const { folderNamesInside } = await import('../packages/shared/src/message-folder')
 
 let dir: string
@@ -159,5 +159,26 @@ describe('Google sign-in', () => {
     const state = new URL(opened.url).searchParams.get('state')
     expect(await get(port, `/oauth2callback?state=${state}&code=1`)).toBe(200)
     await expect(signIn).resolves.toMatchObject({ email: 'me@example.com' })
+  })
+
+  it.each([
+    ['every permission', () => GMAIL_AND_CALENDAR_SCOPES, true],
+    ['no calendar', () => GMAIL_AND_CALENDAR_SCOPES.filter((s) => !s.includes('calendar')), false],
+    ['nothing ticked', () => GMAIL_AND_CALENDAR_SCOPES.filter((s) => s.includes('userinfo')), false]
+  ])('connects only when Google granted what mail and calendar need: %s', async (_label, granted, connects) => {
+    opened.url = ''
+    opened.scope = ['openid', ...granted()].join(' ')
+    const http = await import('http')
+    const listen = vi.spyOn(http.Server.prototype, 'listen')
+    listen.mockClear()
+    const signIn = runGoogleOAuthLoopback('id', 'secret').then(
+      () => 'connected',
+      (err: Error) => err.message
+    )
+    await vi.waitFor(() => expect(opened.url).not.toBe(''))
+    const port = String((listen.mock.instances[0] as unknown as { address(): { port: number } }).address().port)
+    await get(port, `/oauth2callback?state=${new URL(opened.url).searchParams.get('state')}&code=1`)
+    expect(await signIn).toMatch(connects ? /^connected$/ : /Select all/)
+    opened.scope = undefined
   })
 })

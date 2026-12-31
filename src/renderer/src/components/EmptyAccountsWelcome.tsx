@@ -15,6 +15,7 @@ import {
 import { useAppStore } from '../store/useAppStore'
 import { detectPresetByEmail } from '../utils/mailPresets'
 import { hasClassicOutlook } from '../utils/platform'
+import { GoogleReviewNote } from './GoogleReviewNote'
 import { PresetHint } from './PresetHint'
 import appIcon from '../assets/icon.png'
 import type { OutlookStoreInfo } from '../../../shared/types'
@@ -25,6 +26,7 @@ export const EmptyAccountsWelcome: React.FC = () => {
   const openSettings = useAppStore((s) => s.openSettings)
   const refreshAll = useAppStore((s) => s.refreshAll)
   const showToast = useAppStore((s) => s.showToast)
+  const hasBuiltInGoogleClient = useAppStore((s) => Boolean(s.settings?.hasBuiltInGoogleClient))
 
   const [selectedProvider, setSelectedProvider] = useState<QuickProvider | null>(null)
   const [restoring, setRestoring] = useState(false)
@@ -443,24 +445,27 @@ export const EmptyAccountsWelcome: React.FC = () => {
                     {connectingGmail ? <Loader2 size={14} className="animate-spin" /> : <Mail size={14} />}
                     {connectingGmail ? 'Signing in…' : 'Sign in with Google'}
                   </button>
-                  <button
-                    type="button"
-                    disabled={importingOAuth}
-                    onClick={() => void handleImportGoogleOAuth()}
-                    className="inline-flex items-center gap-1.5 rounded-lg border px-3 py-2 text-[12px] font-medium transition hover:bg-[var(--bg-hover)] disabled:opacity-60"
-                    style={{ borderColor: 'var(--border-strong)', color: 'var(--text-primary)' }}
-                  >
-                    <Upload size={13} />
-                    {importingOAuth ? 'Importing…' : 'Import OAuth JSON'}
-                  </button>
+                  {!hasBuiltInGoogleClient && (
+                    <button
+                      type="button"
+                      disabled={importingOAuth}
+                      onClick={() => void handleImportGoogleOAuth()}
+                      className="inline-flex items-center gap-1.5 rounded-lg border px-3 py-2 text-[12px] font-medium transition hover:bg-[var(--bg-hover)] disabled:opacity-60"
+                      style={{ borderColor: 'var(--border-strong)', color: 'var(--text-primary)' }}
+                    >
+                      <Upload size={13} />
+                      {importingOAuth ? 'Importing…' : 'Import OAuth JSON'}
+                    </button>
+                  )}
                 </div>
+                {hasBuiltInGoogleClient && <GoogleReviewNote />}
                 <button
                   type="button"
                   onClick={() => setSelectedProvider('imap')}
                   className="text-[12px] font-semibold hover:underline"
                   style={{ color: 'var(--accent-text)' }}
                 >
-                  No OAuth file? Use a Google App Password instead →
+                  {hasBuiltInGoogleClient ? 'Use' : 'No OAuth file? Use'} a Google App Password instead →
                 </button>
               </div>
             )}

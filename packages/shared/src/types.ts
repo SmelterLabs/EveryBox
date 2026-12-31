@@ -805,6 +805,8 @@ export interface AppSettings {
   googleOAuthClientId?: string
   googleOAuthClientSecret?: string
   hasGoogleOAuthClientSecret?: boolean
+  /** Set by the main process: this build can sign in with Google without the person's own credentials */
+  hasBuiltInGoogleClient?: boolean
   /** Another registration than EveryBox's own to sign in to Microsoft with, for organizations that ask for one */
   microsoftOAuthClientId?: string
   demoDismissed?: boolean

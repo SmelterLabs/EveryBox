@@ -9,7 +9,7 @@ import { promisify } from 'util'
 import { createGmailClient } from './google-apis'
 import { POWERSHELL_EXE } from '../security/guards'
 import type { GlassmailDB } from '../db/database'
-import { getGoogleOAuthClientSecret, type SecretStore } from '../security/secrets'
+import type { SecretStore } from '../security/secrets'
 import type { Account } from '../../shared/types'
 import { getAuthorizedGoogleClient } from './gmail-oauth'
 import { createImapClient } from './imap-sync'
@@ -75,11 +75,7 @@ async function harvestGmailContacts(
   maxMessages = 500
 ): Promise<number> {
   const settings = db.getSettings()
-  const clientSecret = getGoogleOAuthClientSecret(settings, secrets)
-  if (!settings.googleOAuthClientId || !clientSecret) {
-    throw new Error('Google OAuth client not configured.')
-  }
-  const auth = getAuthorizedGoogleClient(account.id, settings.googleOAuthClientId, clientSecret, secrets)
+  const auth = getAuthorizedGoogleClient(account.id, settings, secrets)
   if (!auth) throw new Error('Gmail authorization missing or expired.')
 
   const gmail = createGmailClient(auth)

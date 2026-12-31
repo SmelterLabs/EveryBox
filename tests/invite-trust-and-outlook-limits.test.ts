@@ -30,7 +30,7 @@ vi.mock('child_process', async (importOriginal) => {
 const insert = vi.fn(async (_params: unknown) => ({ data: { id: 'created-1', htmlLink: 'https://calendar.example.com/e' } }))
 vi.mock('../src/main/mail/google-apis', () => ({ createCalendarClient: () => ({ events: { insert } }) }))
 vi.mock('../src/main/mail/gmail-oauth', () => ({ getAuthorizedGoogleClient: () => ({}) }))
-vi.mock('../src/main/security/secrets', () => ({ getGoogleOAuthClientSecret: () => 'client-secret' }))
+vi.mock('../src/main/security/secrets', () => ({ GOOGLE_OAUTH_SECRET_KEY: 'google_oauth_client_secret' }))
 
 let mobileFeeds: Array<{ id: string; name: string; url: string; color: string }> = []
 const nativeGet = vi.fn()

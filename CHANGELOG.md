@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-31
+
+### Added
+- **Sign in with Google works right away:** Connect Gmail and Google Calendar with one sign-in on Google's own page. Creating your own Google credentials first is no longer needed; if you already use your own, they keep working. Google has not reviewed EveryBox yet, so it shows a warning before you continue, and the sign-in screen explains what to click.
+
+### Fixed
+- **Google permissions left unticked:** Google's last page can start with every permission unticked. EveryBox now says so and asks you to sign in again, instead of connecting an account that cannot show mail or calendar.
+
 ## [0.6.1] - 2026-12-30
 
 ### Added

@@ -4,13 +4,6 @@ import { dirname, join } from 'path'
 
 export const GOOGLE_OAUTH_SECRET_KEY = 'google_oauth_client_secret'
 
-export function getGoogleOAuthClientSecret(
-  settings: { googleOAuthClientSecret?: string },
-  secrets: SecretStore
-): string {
-  return secrets.get(GOOGLE_OAUTH_SECRET_KEY) || settings.googleOAuthClientSecret || ''
-}
-
 interface SecretVault {
   [key: string]: string // base64 encrypted buffer (DPAPI on Windows, the desktop keyring on Linux)
 }

@@ -3,6 +3,7 @@ import { Check, ChevronDown, ChevronRight, ExternalLink, Mail, Plus, RotateCcw, 
 import { AccountBadge, isCustomAccountIcon, resizeImageFileToIconDataUrl } from '../AccountIcon'
 import { detectPresetByEmail, MAIL_PROVIDER_PRESETS, type MailProviderPreset } from '../../utils/mailPresets'
 import { hasClassicOutlook } from '../../utils/platform'
+import { GoogleReviewNote } from '../GoogleReviewNote'
 import { PresetHint } from '../PresetHint'
 import {
   extractPlainTextFromHtml,
@@ -48,12 +49,11 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({
   const [connectingGmail, setConnectingGmail] = useState(false)
   const [importingOAuthJson, setImportingOAuthJson] = useState(false)
   const [showOAuthFields, setShowOAuthFields] = useState(false)
-  const [showOAuthGuide, setShowOAuthGuide] = useState(() => {
-    const hasOAuth = Boolean(
-      draft.googleOAuthClientId && (draft.googleOAuthClientSecret || draft.hasGoogleOAuthClientSecret)
-    )
-    return !hasOAuth
-  })
+  const hasOwnGoogleClient = Boolean(
+    draft.googleOAuthClientId?.trim() && (draft.googleOAuthClientSecret?.trim() || draft.hasGoogleOAuthClientSecret)
+  )
+  const canSignInWithGoogle = hasOwnGoogleClient || Boolean(draft.hasBuiltInGoogleClient)
+  const [showOAuthGuide, setShowOAuthGuide] = useState(!canSignInWithGoogle)
   const [gmailSetupHint, setGmailSetupHint] = useState<string | null>(null)
 
   // Microsoft sign-in
@@ -225,12 +225,10 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({
   }
 
   const handleConnectGmail = async () => {
-    const hasClientId = Boolean(draft.googleOAuthClientId?.trim())
-    const hasClientSecret = Boolean(draft.googleOAuthClientSecret?.trim() || draft.hasGoogleOAuthClientSecret)
-    if (!hasClientId || !hasClientSecret) {
+    if (!canSignInWithGoogle) {
       setShowOAuthGuide(true)
       setGmailSetupHint(
-        'EveryBox does not bundle shared Google OAuth keys. Import a free Google Desktop OAuth JSON file above, enter your credentials manually, or use Gmail IMAP & App Password for faster setup.'
+        'This build of EveryBox has no Google registration of its own. Import a free Google Desktop OAuth JSON file above, enter your credentials manually, or use Gmail IMAP & App Password for faster setup.'
       )
       return
     }
@@ -730,12 +728,14 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({
               <div>
                 <h4 className="text-[14px] font-semibold">Connect Gmail + Google Calendar</h4>
                 <p className="mt-0.5 text-[12px]" style={{ color: 'var(--text-muted)' }}>
-                  Two-way sync for messages, labels, and calendar events. Because EveryBox is a local desktop app
-                  without a cloud relay, Gmail OAuth uses your own free Google Desktop client credentials.
+                  Two-way sync for messages, labels, and calendar events.{' '}
+                  {canSignInWithGoogle
+                    ? 'You sign in on Google’s own page, and EveryBox never sees your password.'
+                    : 'This build signs in with your own free Google Desktop client credentials.'}
                 </p>
               </div>
             </div>
-            {draft.googleOAuthClientId && (draft.googleOAuthClientSecret || draft.hasGoogleOAuthClientSecret) && (
+            {hasOwnGoogleClient && (
               <button
                 type="button"
                 onClick={() => setShowOAuthFields((v) => !v)}
@@ -767,7 +767,7 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({
             >
               <Upload size={14} /> {importingOAuthJson ? 'Importing…' : 'Import OAuth JSON'}
             </button>
-            {draft.googleOAuthClientId && (draft.googleOAuthClientSecret || draft.hasGoogleOAuthClientSecret) ? (
+            {hasOwnGoogleClient ? (
               <span className="inline-flex items-center gap-1.5 text-[11.5px] font-medium" style={{ color: 'var(--success)' }}>
                 <Check size={13} /> OAuth ready
               </span>
@@ -782,6 +782,8 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({
               </button>
             )}
           </div>
+
+          {draft.hasBuiltInGoogleClient && !hasOwnGoogleClient && <GoogleReviewNote />}
 
           {gmailSetupHint && (
             <div

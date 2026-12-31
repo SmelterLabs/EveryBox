@@ -174,6 +174,8 @@ Turn a 45-minute morning inbox slog into 5 calm minutes: **Today Brief**, full-w
 > **Download the latest build** directly from **[GitHub Releases](https://github.com/SmelterLabs/EveryBox/releases/latest)**: an installer or portable `.exe` for Windows, or a `.deb` for Zorin OS, Ubuntu, Linux Mint and other Debian-based systems (64-bit Intel or AMD) — or run from source below.
 >
 > **Explore immediately with Demo Mode:** On first launch (before connecting any real accounts), EveryBox seeds realistic sample Gmail & IMAP accounts, threads, and calendar events so you can test Workspaces, Combined Calendar, Classic Outlook mode, Triage, Voice Personas, MCP filtering, and AI workflows with zero risk. Demo data clears automatically as soon as you connect your first real account.
+>
+> **Connect Gmail in one sign-in:** Click **Sign in with Google** to link Gmail and Google Calendar together, with no developer setup. Google has not reviewed EveryBox yet, so it shows a warning first; the [User Guide](USER-GUIDE.md) explains what to click.
 
 ### Prerequisites (From Source)
 - **Windows 10 / 11**, or a 64-bit Debian-based Linux desktop

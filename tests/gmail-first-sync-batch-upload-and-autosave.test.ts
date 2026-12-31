@@ -688,6 +688,7 @@ describe('Plan K Step 3 — 3. Gmail bulk outbox batching & partial-failure re-q
       set: () => {},
       delete: () => {}
     }
+    db.saveSettings({ ...db.getSettings(), googleOAuthClientId: 'cid', googleOAuthClientSecret: 'csec' })
     const syncMgr = new SyncManager(db, fakeSecrets as never, () => {})
 
     await syncMgr.drainRemoteMutationOutbox(account.id)
@@ -773,6 +774,7 @@ describe('Plan K Step 3 — 3. Gmail bulk outbox batching & partial-failure re-q
       set: () => {},
       delete: () => {}
     }
+    db.saveSettings({ ...db.getSettings(), googleOAuthClientId: 'cid', googleOAuthClientSecret: 'csec' })
     const syncMgr = new SyncManager(db, fakeSecrets as never, () => {})
 
     await syncMgr.drainRemoteMutationOutbox(account.id)

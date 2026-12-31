@@ -32,7 +32,7 @@ vi.mock('../src/main/mail/gmail-oauth', () => ({
 }))
 
 vi.mock('../src/main/security/secrets', () => ({
-  getGoogleOAuthClientSecret: () => 'client-secret'
+  GOOGLE_OAUTH_SECRET_KEY: 'google_oauth_client_secret'
 }))
 
 const mockCalDavFetchCalendars = vi.fn()
