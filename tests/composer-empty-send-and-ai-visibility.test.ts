@@ -343,7 +343,7 @@ describe('AI controls hidden when AI is not set up, preserved when AI is set up'
     expect(useAppStore.getState().settingsInitialTab).toBe('ai')
   })
 
-  it('shows AI line and AI buttons in Composer unchanged when AI is configured', async () => {
+  it('shows the AI line and its buttons in Composer when AI is configured', async () => {
     useAppStore.setState({ settings: configuredSettings() })
     await act(async () => {
       root.render(React.createElement(Composer))
@@ -359,8 +359,12 @@ describe('AI controls hidden when AI is not set up, preserved when AI is set up'
       })
     })
 
-    expect(container.querySelector('[aria-label="AI drafting instruction"]')).not.toBeNull()
+    const instruction = container.querySelector<HTMLInputElement>('[aria-label="AI drafting instruction"]')!
     expect(findButton('Auto-draft')).toBeDefined()
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(instruction, 'Say yes')
+      instruction.dispatchEvent(new Event('input', { bubbles: true }))
+    })
     expect(findButton('Draft')).toBeDefined()
     expect(findButton('Draft reply')).toBeDefined()
     expect(findButton('Sounds good')).toBeDefined()

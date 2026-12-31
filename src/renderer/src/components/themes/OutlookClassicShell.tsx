@@ -40,6 +40,7 @@ import { plainTextToSafeHtml } from '../../utils/sanitizeHtml'
 import { AttachmentBar } from '../AttachmentBar'
 import { MessageFolderPill } from '../MessageFolderPill'
 import { isOpenDraft, latestMessageIndex } from '../../utils/messageFolder'
+import { openThreadRow } from '../../utils/savedDraft'
 import { DraftSendControls } from '../DraftSendControls'
 import { CalendarView } from '../CalendarView'
 import { ErrorBoundary } from '../ErrorBoundary'
@@ -187,7 +188,7 @@ const OutlookThreadRow = React.memo(function OutlookThreadRow({
       onClick={(e) => actionsRef.current.onClick(e, t)}
       onDoubleClick={(e) => {
         e.stopPropagation()
-        void window.glassmail.openThreadWindow(t.id)
+        void openThreadRow(t)
       }}
       className="group relative cursor-pointer border-b py-2 pl-3 pr-2.5"
       style={{

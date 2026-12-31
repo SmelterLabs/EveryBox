@@ -184,6 +184,8 @@ export interface QuotedMessageContext {
 export interface ComposerState {
   open: boolean
   minimized?: boolean
+  /** In its own floating window, even where the reading pane has room for it */
+  popout?: boolean
   sessionId?: number
   mode: 'new' | 'reply' | 'replyAll' | 'forward'
   accountId: string
@@ -303,6 +305,8 @@ interface AppState {
   settingsInitialSection: 'add' | 'gmail' | 'microsoft' | 'imap' | 'outlook' | 'developer' | null
   settingsEditAccountId: string | null
   composer: ComposerState
+  /** The reading pane is on screen, so a message is written there */
+  readingPane: boolean
   /** Saved drafts on their way out, by draftSendKey: still within Undo, or handed to the mail server */
   draftSends: Record<string, 'waiting' | 'sending'>
   toast: {
@@ -334,7 +338,8 @@ interface AppState {
   applySyncProgress: (progress: AccountSyncProgress) => void
   selectThread: (
     threadId: string | null,
-    opts?: { markRead?: boolean; keepHome?: boolean; autoDefault?: boolean }
+    /** keepComposer: the app chose this email, so a message being written over the reading pane stays */
+    opts?: { keepComposer?: boolean; markRead?: boolean; keepHome?: boolean; autoDefault?: boolean }
   ) => Promise<void>
   setVisibleThreadIds: (ids: string[]) => void
   setActiveView: (view: ActiveView) => void
@@ -480,6 +485,7 @@ interface AppState {
   closeSettings: () => void
   openComposer: (partial?: Partial<ComposerState>) => void
   minimizeComposer: () => void
+  setComposerPopout: (popout: boolean) => void
   restoreComposer: () => void
   closeComposer: () => void
   showToast: (
@@ -1352,6 +1358,10 @@ export function registerInlineReplyDirtyCheck(fn: (() => boolean) | null): void 
   inlineReplyDirtyCheck = fn
 }
 
+/** A message is being written where emails are read, covering the open one */
+export const isComposerInPane = (s: Pick<AppState, 'composer' | 'readingPane'>): boolean =>
+  Boolean(s.readingPane && s.composer.open && !s.composer.minimized && !s.composer.popout)
+
 export function isSameComposerDraft(
   current: ComposerState,
   incoming?: Partial<ComposerState>
@@ -1616,6 +1626,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   toast: null,
   undoStack: [],
   draftSends: {},
+  readingPane: false,
   isSyncing: false,
   accountSyncProgress: {},
   appVersion: '',
@@ -2090,7 +2101,9 @@ export const useAppStore = create<AppState>((set, get) => ({
       })
       return
     }
-    const shouldMarkRead = opts?.markRead !== false
+    if (!opts?.keepComposer && !opts?.autoDefault && isComposerInPane(get())) get().minimizeComposer()
+    // An email behind the message being written has not been seen
+    const shouldMarkRead = opts?.markRead !== false && !isComposerInPane(get())
     set({
       selectedThreadId: threadId,
       inboxHomeRequested: false,
@@ -2164,11 +2177,11 @@ export const useAppStore = create<AppState>((set, get) => ({
     const autoSelect = !state.inboxHomeRequested && shouldAutoSelectTopThread(state)
     if (!autoSelect) return
     if (!state.selectedThreadId) {
-      void get().selectThread(ids[0])
+      void get().selectThread(ids[0], { keepComposer: true })
     } else if (state.selectionIsAutoDefault) {
       set({ selectionIsAutoDefault: false })
       if (state.selectedThreadId !== ids[0]) {
-        void get().selectThread(ids[0])
+        void get().selectThread(ids[0], { keepComposer: true })
       }
     }
   },
@@ -2305,7 +2318,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       if (behavior === 'last-email') {
         const lastId = get().lastSelectedThreadByAccount[accountId]
         if (lastId && lastId !== get().selectedThreadId && get().threads.some((t) => t.id === lastId)) {
-          await get().selectThread(lastId)
+          await get().selectThread(lastId, { keepComposer: true })
         }
       }
     } finally {
@@ -2527,7 +2540,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     const nextSelectPromise =
       nextId !== undefined
         ? nextId
-          ? get().selectThread(nextId)
+          ? get().selectThread(nextId, { keepComposer: true })
           : get().selectThread(null, { keepHome: false })
         : Promise.resolve()
 
@@ -2607,7 +2620,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       !state.inboxHomeRequested && shouldAutoSelectTopThread(state)
     )
     if (nextId !== undefined) {
-      await (nextId ? get().selectThread(nextId) : get().selectThread(null, { keepHome: false }))
+      await (nextId ? get().selectThread(nextId, { keepComposer: true }) : get().selectThread(null, { keepHome: false }))
     }
     if (toTrash.length > 0) await get().trashThreads(toTrash, notice)
     else get().showToast(notice, undefined, 3500)
@@ -2674,7 +2687,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     const nextSelectPromise =
       nextId !== undefined
         ? nextId
-          ? get().selectThread(nextId)
+          ? get().selectThread(nextId, { keepComposer: true })
           : get().selectThread(null, { keepHome: false })
         : Promise.resolve()
 
@@ -2849,7 +2862,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     const nextSelectPromise =
       nextId !== undefined
         ? nextId
-          ? get().selectThread(nextId)
+          ? get().selectThread(nextId, { keepComposer: true })
           : get().selectThread(null, { keepHome: false })
         : Promise.resolve()
 
@@ -3143,7 +3156,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     const nextSelectPromise =
       nextId !== undefined
         ? nextId
-          ? get().selectThread(nextId)
+          ? get().selectThread(nextId, { keepComposer: true })
           : get().selectThread(null, { keepHome: false })
         : Promise.resolve()
 
@@ -3231,7 +3244,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         !state.inboxHomeRequested && shouldAutoSelectTopThread(state)
       )
       if (nextId !== undefined) {
-        await (nextId ? get().selectThread(nextId) : get().selectThread(null, { keepHome: false }))
+        await (nextId ? get().selectThread(nextId, { keepComposer: true }) : get().selectThread(null, { keepHome: false }))
       }
     }
 
@@ -3976,16 +3989,19 @@ export const useAppStore = create<AppState>((set, get) => ({
       if (job.draftRestore) return
     }
     const current = get().composer
-    if (current.open && current.minimized) {
-      if (isSameComposerDraft(current, partial)) {
+    if (current.open) {
+      // Asked for while one is being written, a new message is another one, not that one again
+      const another =
+        !current.minimized && current.mode === 'new' && !partial?.draftThreadId && !partial?.draftRemoteId
+      if (!another && isSameComposerDraft(current, partial)) {
         set((s) => ({
-          composer: { ...s.composer, minimized: false }
+          composer: { ...s.composer, minimized: false, popout: partial?.popout ?? s.composer.popout }
         }))
         return
       }
       const flushed = activeComposerFlush?.()
       if (flushed?.saved) {
-        get().showToast('Minimized draft saved to Drafts', undefined, 3500)
+        get().showToast(`${current.minimized ? 'Minimized draft' : 'Draft'} saved to Drafts`, undefined, 3500)
       }
     }
     const { accounts, activeAccountIds, activeWorkspaceId, workspaces, settings } = get()
@@ -4001,6 +4017,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       composer: {
         open: true,
         minimized: false,
+        popout: partial?.popout,
         sessionId: nextComposerSessionId++,
         mode: partial?.mode || 'new',
         accountId: defaultAccId,
@@ -4025,6 +4042,8 @@ export const useAppStore = create<AppState>((set, get) => ({
     set((s) => ({
       composer: s.composer.open ? { ...s.composer, minimized: true } : s.composer
     })),
+
+  setComposerPopout: (popout) => set((s) => ({ composer: { ...s.composer, popout } })),
 
   restoreComposer: () =>
     set((s) => ({

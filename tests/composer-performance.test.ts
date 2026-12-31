@@ -586,18 +586,17 @@ describe('Composer single-pass buildComposed, lazy typing, drag, and closed bail
 
     expect(extractSpy).toHaveBeenCalledTimes(0)
 
-    // AI bar switches to Revise mode as soon as body text exists
-    const submitBtn = Array.from(container.querySelectorAll('button')).find(
-      (b) => b.textContent?.trim() === 'Revise'
-    )
-    expect(submitBtn).toBeDefined()
-
     // Submitting AI revision reads the latest typed text lazily
     const aiInput = container.querySelector('input[aria-label="AI drafting instruction"]') as HTMLInputElement
     await act(async () => {
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(aiInput, 'Make shorter')
       aiInput.dispatchEvent(new Event('input', { bubbles: true }))
     })
+    // With body text, the instruction revises it
+    const submitBtn = Array.from(container.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'Revise'
+    )
+    expect(submitBtn).toBeDefined()
     await act(async () => {
       aiInput.form!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
     })

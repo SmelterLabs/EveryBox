@@ -46,6 +46,7 @@ import { plainTextToSafeHtml } from '../../utils/sanitizeHtml'
 import { AttachmentBar } from '../AttachmentBar'
 import { MessageFolderPill } from '../MessageFolderPill'
 import { isOpenDraft, latestMessageIndex } from '../../utils/messageFolder'
+import { openThreadRow } from '../../utils/savedDraft'
 import { DraftSendControls } from '../DraftSendControls'
 import { CalendarView } from '../CalendarView'
 import { ErrorBoundary } from '../ErrorBoundary'
@@ -183,7 +184,7 @@ const GmailThreadRow = React.memo(function GmailThreadRow({
       onClick={(e) => actionsRef.current.onClick(e, t)}
       onDoubleClick={(e) => {
         e.stopPropagation()
-        void window.glassmail.openThreadWindow(t.id)
+        void openThreadRow(t)
       }}
       className="group relative flex h-10 cursor-pointer items-center gap-2 border-b px-3 text-[13.5px] hover:z-10 hover:shadow-[inset_1px_0_0_rgba(100,121,143,0.18),inset_-1px_0_0_rgba(100,121,143,0.18),0_1px_2px_0_rgba(60,64,67,0.25)] data-[instant-hover=true]:z-10 data-[instant-hover=true]:shadow-[inset_1px_0_0_rgba(100,121,143,0.18),inset_-1px_0_0_rgba(100,121,143,0.18),0_1px_2px_0_rgba(60,64,67,0.25)]"
       style={{
