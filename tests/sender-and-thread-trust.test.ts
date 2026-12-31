@@ -228,6 +228,22 @@ describe('who sent a message', () => {
     const thread = db.listThreads({ accountIds: ['acc-1'], mailbox: 'inbox' })[0]
     expect(thread.lastMessageAt).toBe(Date.UTC(2015, 0, 1))
   })
+
+  // Newest first, as each server puts its line above the ones already there
+  const hops = (...times: string[]) => times.map((t, i) => `Received: from a${i}.example.invalid by b${i}.example.invalid with ESMTPS id x${i}\r\n for <me@example.com>;\r\n ${t}`)
+  it.each([
+    ['written in the morning and delivered in the evening shows the evening', new Date(Date.UTC(2026, 0, 6, 1, 4, 14)), Date.UTC(2026, 0, 6, 1, 4, 14)],
+    ['moved in from another mailbox later shows when it was first delivered', new Date(Date.UTC(2026, 3, 1)), Date.UTC(2026, 0, 6, 1, 4, 14)],
+    ['is never dated later than the server received it', new Date(Date.UTC(2026, 0, 6, 1, 0, 0)), Date.UTC(2026, 0, 6, 1, 0, 0)]
+  ])('mail %s', async (_, internalDate, shown) => {
+    const headers = [
+      ...hops('Tue, 06 Jan 2026 01:04:14 +0000 (UTC)', 'Mon, 05 Jan 2026 10:41:17 +0000'),
+      ...forgedSelfHeaders('Mon, 05 Jan 2026 10:41:17 +0000')
+    ]
+    server.boxes.INBOX = [{ uid: 10, source: rfc822(headers, 'New homes'), internalDate }]
+    await syncImapAccount(account, secrets, db, 50, folder('INBOX', 'inbox'))
+    expect(db.listThreads({ accountIds: ['acc-1'], mailbox: 'inbox' })[0].lastMessageAt).toBe(shown)
+  })
 })
 
 describe('joining a thread', () => {
