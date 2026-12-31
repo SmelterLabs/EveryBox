@@ -43,6 +43,7 @@ import type {
   HabitSuggestionSample,
   ImplicitCalendarEvent,
   LocalAIStatus,
+  MailDiscoveryResult,
   MailMutationResult,
   MailboxId,
   OutlookCalendarInfo,
@@ -140,8 +141,10 @@ const api = {
   updateAccount: (account: Account): Promise<{ ok: boolean }> => ipcRenderer.invoke('accounts:update', account),
   reorderAccounts: (accountIds: string[]): Promise<{ ok: boolean }> =>
     ipcRenderer.invoke('accounts:reorder', accountIds),
-  connectGmail: (): Promise<{ ok: boolean; accountId?: string; email?: string; error?: string }> =>
-    ipcRenderer.invoke('accounts:connect-gmail'),
+  discoverMailAccount: (emailOrDomain: string): Promise<MailDiscoveryResult> =>
+    ipcRenderer.invoke('accounts:discover-mail', emailOrDomain),
+  connectGmail: (loginHint?: string): Promise<{ ok: boolean; accountId?: string; email?: string; error?: string }> =>
+    ipcRenderer.invoke('accounts:connect-gmail', loginHint),
   /** Ends a Google or Microsoft sign-in that still waits for the browser. */
   cancelSignIn: (): Promise<void> => ipcRenderer.invoke('accounts:cancel-sign-in'),
   /** Opens the Microsoft sign-in page; `loginHint` is the address of an account that has to sign in again. */

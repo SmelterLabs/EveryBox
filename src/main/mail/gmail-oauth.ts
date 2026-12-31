@@ -195,7 +195,8 @@ export function getAuthorizedGoogleClient(
 export async function runGoogleOAuthLoopback(
   clientId: string,
   clientSecret: string,
-  cancel?: AbortSignal
+  cancel?: AbortSignal,
+  loginHint?: string
 ): Promise<{ email: string; name: string; tokens: GoogleTokens }> {
   return new Promise((resolve, reject) => {
     const server = createServer()
@@ -239,7 +240,8 @@ export async function runGoogleOAuthLoopback(
         scope: GMAIL_AND_CALENDAR_SCOPES,
         state: expectedState,
         code_challenge: codeChallenge,
-        code_challenge_method: getGoogleCodeChallengeMethodS256()
+        code_challenge_method: getGoogleCodeChallengeMethodS256(),
+        ...(loginHint ? { login_hint: loginHint } : {})
       })
 
       const callbackHeaders = {

@@ -150,6 +150,21 @@ export interface SyncAllResult {
   accounts: SyncAllAccountResult[]
 }
 
+export interface DiscoveredMailServers {
+  imapHost?: string
+  imapPort?: number
+  imapSecure?: boolean
+  smtpHost?: string
+  smtpPort?: number
+  smtpSecure?: boolean
+}
+
+export type MailDiscoveryResult =
+  | { kind: 'google'; domain: string; servers?: DiscoveredMailServers }
+  | { kind: 'microsoft'; domain: string; servers?: DiscoveredMailServers }
+  | { kind: 'imap'; domain: string; servers: DiscoveredMailServers }
+  | { kind: 'manual'; domain: string }
+
 export interface Account {
   id: string
   provider: AccountProvider

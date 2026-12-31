@@ -41,6 +41,7 @@ import {
   sanitizeAttachmentFilename
 } from './security/attachments'
 import { getAuthorizedGoogleClient, runGoogleOAuthLoopback } from './mail/gmail-oauth'
+import { discoverMailAccount } from './mail/mail-discovery'
 import { inviteDateOf } from './calendar/caldav-sync'
 import { createSmtpTransport } from './mail/smtp'
 import { planPermanentDelete } from './mail/threading'
@@ -944,8 +945,11 @@ function registerIpc(): void {
     signIn = new AbortController()
     return signIn.signal
   }
+  ipcMain.handle('accounts:discover-mail', async (_, emailOrDomain: unknown) =>
+    discoverMailAccount(emailOrDomain)
+  )
   ipcMain.handle('accounts:cancel-sign-in', () => signIn?.abort())
-  ipcMain.handle('accounts:connect-gmail', async (event) => {
+  ipcMain.handle('accounts:connect-gmail', async (event, loginHint?: unknown) => {
     const client = resolveGoogleClient(db.getSettings(), secrets)
     if (!client) {
       return {
@@ -954,7 +958,13 @@ function registerIpc(): void {
       }
     }
     try {
-      const { email, name, tokens } = await runGoogleOAuthLoopback(client.clientId, client.clientSecret, newSignIn())
+      const hint = typeof loginHint === 'string' && loginHint.trim() ? loginHint.trim() : undefined
+      const { email, name, tokens } = await runGoogleOAuthLoopback(
+        client.clientId,
+        client.clientSecret,
+        newSignIn(),
+        hint
+      )
       // Remove demo accounts when user connects first real account
       db.clearDemoAccounts()
       const existing = db.listAccounts().find((a) => a.email.toLowerCase() === email.toLowerCase())
@@ -1170,7 +1180,10 @@ function registerIpc(): void {
         .then(() => calendarManager.syncAllCalendars({ forceFull: true }))
         .then(() => broadcastDataUpdated(['calendar', 'accounts']))
       // Mail that arrives says nothing about sending, so the outgoing server is tried now, not at the first letter
-      const transport = await createSmtpTransport(input, input.smtpPassword || input.password)
+      const transport = await createSmtpTransport(
+        input,
+        (input.smtpSeparateAuth && input.smtpPassword) || input.password
+      )
       const tooSlow = new Promise<never>((_, reject) => setTimeout(() => reject(new Error('Connection timeout')), 30_000))
       const sendError = await Promise.race([transport.verify(), tooSlow]).then(
         () => undefined,

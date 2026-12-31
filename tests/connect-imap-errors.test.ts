@@ -6,6 +6,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { testImapConnection } from '../src/main/mail/imap-sync'
 import { connectionFailureMessage } from '../src/main/security/guards'
 import { AccountsTab } from '../src/renderer/src/components/settings/AccountsTab'
+import { useAddAccountDraft } from '../src/renderer/src/store/addAccountDraft'
 import type { AppSettings } from '../src/shared/types'
 
 ;(globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
@@ -38,6 +39,7 @@ describe('connecting Gmail with a password in Settings', () => {
     ['is refused', async () => ({ ok: false, error: 'Google did not accept this password.' }), 'Google did not accept this password.'],
     ['breaks', async () => Promise.reject(new Error('Something broke')), 'Something broke']
   ])('shows the reason in the form when it %s', async (_label, addImapAccount, message) => {
+    useAddAccountDraft.getState().reset()
     const openExternal = vi.fn().mockResolvedValue({ ok: true })
     ;(window as unknown as { glassmail: unknown }).glassmail = {
       addImapAccount,
@@ -62,24 +64,27 @@ describe('connecting Gmail with a password in Settings', () => {
         })
       )
     )
-    await act(async () => button('Gmail (IMAP)').click())
-    for (const [selector, value] of [
-      ['input[type="email"]', 'pat@gmail.com'],
-      ['input[placeholder^="Password"]', 'my normal password']
-    ]) {
-      const input = container.querySelector<HTMLInputElement>(selector)!
-      await act(async () => {
-        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, value)
-        input.dispatchEvent(new Event('input', { bubbles: true }))
-      })
-    }
+    const emailInput = container.querySelector<HTMLInputElement>('input[type="email"]')!
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(emailInput, 'pat@gmail.com')
+      emailInput.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    await act(async () => container.querySelector('form')!.requestSubmit())
+    await act(async () => button('Use a Google App Password instead').click())
+
+    const passInput = container.querySelector<HTMLInputElement>('input[type="password"]')!
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(passInput, 'my normal password')
+      passInput.dispatchEvent(new Event('input', { bubbles: true }))
+    })
     await act(async () => container.querySelector('form')!.requestSubmit())
     expect(container.querySelector('form [role="alert"]')?.textContent).toBe(message)
-    expect(button('Connect Gmail (IMAP)').disabled).toBe(false)
+    expect(button('Connect').disabled).toBe(false)
 
     await act(async () => button('Create an App Password').click())
     expect(openExternal).toHaveBeenCalledWith('https://myaccount.google.com/apppasswords')
     await act(async () => root.unmount())
     container.remove()
+    useAddAccountDraft.getState().reset()
   })
 })

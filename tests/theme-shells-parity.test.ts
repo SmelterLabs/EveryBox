@@ -282,7 +282,7 @@ describe('OutlookClassicShell and GmailShell parity', () => {
       })
 
       expect(container.textContent).toContain('Welcome to EveryBox')
-      expect(container.textContent).toContain('Connect Gmail')
+      expect(container.textContent).toContain('What is your email address?')
     }
   })
 
