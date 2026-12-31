@@ -17,7 +17,8 @@ import {
   ACCOUNT_INPUT_STYLE,
   AccountCheckList,
   MailServerAdvancedFields,
-  MailServerHostFields
+  MailServerHostFields,
+  PasswordInput
 } from './MailServerFields'
 import type { Account, AppSettings, OutlookStoreInfo } from '../../../shared/types'
 
@@ -64,6 +65,7 @@ export const AddAccountForm: React.FC<AddAccountFormProps> = ({
   const [outlookStores, setOutlookStores] = useState<OutlookStoreInfo[] | null>(null)
   const [outlookError, setOutlookError] = useState<string | null>(null)
   const [connectingOutlookEmail, setConnectingOutlookEmail] = useState<string | null>(null)
+  const [passwordResetKey, setPasswordResetKey] = useState(0)
 
   // Captured on step entry, never toggled while typing so fields never shift
   const [showEmailOnCredentialsStep, setShowEmailOnCredentialsStep] = useState(
@@ -228,6 +230,7 @@ export const AddAccountForm: React.FC<AddAccountFormProps> = ({
     setImapError(null)
     setImapExistingAccount(null)
     setOutlookError(null)
+    setPasswordResetKey((k) => k + 1)
     draft.setStep('email')
   }
 
@@ -588,6 +591,7 @@ export const AddAccountForm: React.FC<AddAccountFormProps> = ({
 
       const res = await window.glassmail.addImapAccount(payload)
       if (res.ok) {
+        setPasswordResetKey((k) => k + 1)
         draft.reset()
         if (res.checks && res.checks.length > 0) {
           draft.patch({
@@ -1212,12 +1216,36 @@ export const AddAccountForm: React.FC<AddAccountFormProps> = ({
           <ArrowLeft size={13} />
           Back
         </button>
-        {!showEmailOnCredentialsStep && trimmedEmail && (
-          <span className="truncate text-[12px] font-medium" style={{ color: 'var(--text-muted)' }}>
-            {trimmedEmail}
-          </span>
-        )}
       </div>
+
+      {!showEmailOnCredentialsStep && trimmedEmail && (
+        <div
+          data-testid="add-account-email-summary"
+          className="flex items-center justify-between gap-2 rounded-lg border px-3 py-2"
+          style={{ background: 'var(--bg-main)', borderColor: 'var(--border-strong)' }}
+        >
+          <div className="min-w-0">
+            <div className="text-[11px] font-medium" style={{ color: 'var(--text-muted)' }}>
+              Email address
+            </div>
+            <div
+              className="truncate text-[13px] font-semibold"
+              style={{ color: 'var(--text-primary)' }}
+              title={trimmedEmail}
+            >
+              {trimmedEmail}
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={goBackToEmail}
+            className="shrink-0 rounded-md px-2 py-1 text-[12px] font-medium underline underline-offset-2 transition hover:bg-[var(--bg-hover)]"
+            style={{ color: 'var(--accent-text)' }}
+          >
+            Change
+          </button>
+        </div>
+      )}
 
       <div className="flex items-start justify-between gap-2">
         <div>
@@ -1298,18 +1326,17 @@ export const AddAccountForm: React.FC<AddAccountFormProps> = ({
         <label htmlFor={passwordId} className="block text-[12px] font-medium" style={{ color: 'var(--text-primary)' }}>
           {activePreset?.id === 'gmail-imap' ? 'App Password' : 'Password'}
         </label>
-        <input
-          ref={passwordInputRef}
+        <PasswordInput
+          inputRef={passwordInputRef}
           id={passwordId}
-          type="password"
           required
           value={draft.password}
-          onChange={(e) => draft.patch({ password: e.target.value })}
+          onChange={(next) => draft.patch({ password: next })}
           placeholder={activePreset?.id === 'gmail-imap' ? '16-letter App Password' : 'Password or App Password'}
           autoComplete="current-password"
-          aria-label={activePreset?.id === 'gmail-imap' ? 'App Password' : 'Password'}
-          className={ACCOUNT_INPUT_CLASS}
-          style={ACCOUNT_INPUT_STYLE}
+          ariaLabel={activePreset?.id === 'gmail-imap' ? 'App Password' : 'Password'}
+          fieldLabel={activePreset?.id === 'gmail-imap' ? 'App Password' : 'password'}
+          resetKey={passwordResetKey}
         />
       </div>
 
@@ -1341,6 +1368,7 @@ export const AddAccountForm: React.FC<AddAccountFormProps> = ({
               onChange={(partial) => draft.patch(partial)}
               includeAccountName
               includeServerHosts={!isManualStep}
+              passwordResetKey={passwordResetKey}
             />
           </div>
         )}

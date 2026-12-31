@@ -10,6 +10,7 @@ import {
   AccountCheckList,
   MailServerAdvancedFields,
   MailServerHostFields,
+  PasswordInput,
   type MailServerValues
 } from './MailServerFields'
 import type {
@@ -194,12 +195,14 @@ export const EditAccountForm: React.FC<EditAccountFormProps> = ({
   const [saving, setSaving] = useState(false)
   const [reconnecting, setReconnecting] = useState(false)
   const [errorResult, setErrorResult] = useState<EditAccountResult | null>(null)
+  const [passwordResetKey, setPasswordResetKey] = useState(0)
 
   useEffect(() => {
     setValues(buildInitialValues(account))
     setPassword('')
     setOutlookFocusedMode(account.outlookFocusedMode || 'all')
     setErrorResult(null)
+    setPasswordResetKey((k) => k + 1)
   }, [account.id])
 
   // Open at the top of the edit form with keyboard focus inside it
@@ -303,6 +306,7 @@ export const EditAccountForm: React.FC<EditAccountFormProps> = ({
       if (res.ok) {
         setPassword('')
         setValues((prev) => ({ ...prev, smtpPassword: '', caldavPassword: '' }))
+        setPasswordResetKey((k) => k + 1)
         setErrorResult(null)
         await refreshAll()
         const calSummary = res.checks?.find((c) => c.part === 'calendar' && c.status === 'ok')?.summary
@@ -566,19 +570,18 @@ export const EditAccountForm: React.FC<EditAccountFormProps> = ({
             >
               Password
             </label>
-            <input
+            <PasswordInput
               id={passwordId}
-              type="password"
               value={password}
-              onChange={(e) => {
-                setPassword(e.target.value)
+              onChange={(next) => {
+                setPassword(next)
                 if (errorResult) setErrorResult(null)
               }}
               placeholder="Leave empty to keep the current one"
               autoComplete="new-password"
-              aria-label="Password"
-              className={ACCOUNT_INPUT_CLASS}
-              style={ACCOUNT_INPUT_STYLE}
+              ariaLabel="Password"
+              fieldLabel="password"
+              resetKey={passwordResetKey}
             />
           </div>
 
@@ -602,6 +605,7 @@ export const EditAccountForm: React.FC<EditAccountFormProps> = ({
               isEditMode
               hasSmtpPassword={Boolean(account.hasSmtpPassword)}
               hasCaldavPassword={Boolean(account.hasCaldavPassword)}
+              passwordResetKey={passwordResetKey}
             />
           </div>
         </div>

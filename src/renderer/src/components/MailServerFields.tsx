@@ -1,5 +1,5 @@
-import React, { useEffect, useRef } from 'react'
-import { AlertCircle, AlertTriangle, Calendar, Check } from 'lucide-react'
+import React, { useEffect, useRef, useState } from 'react'
+import { AlertCircle, AlertTriangle, Calendar, Check, Eye, EyeOff } from 'lucide-react'
 import type { AccountCheckResult } from '../../../shared/types'
 import { ToggleSwitch } from './settings/ToggleSwitch'
 
@@ -33,6 +33,77 @@ export const ACCOUNT_ALERT_STYLE: React.CSSProperties = {
   background: 'var(--danger-soft)',
   borderColor: 'var(--danger)',
   color: 'var(--danger)'
+}
+
+export interface PasswordInputProps {
+  id: string
+  value: string
+  onChange: (value: string) => void
+  placeholder: string
+  ariaLabel: string
+  /** Plain-English name of this password for the show/hide button's screen-reader label. */
+  fieldLabel: string
+  inputRef?: React.RefObject<HTMLInputElement | null>
+  required?: boolean
+  autoComplete?: string
+  /** Increment or change to reset visibility back to hidden (e.g. after save, connect, or step reset). */
+  resetKey?: number | string
+}
+
+/**
+ * Shared password field for account setup and editing.
+ * Hidden by default, toggles only what was typed on this form, and hides again on reset/unmount.
+ */
+export const PasswordInput: React.FC<PasswordInputProps> = ({
+  id,
+  value,
+  onChange,
+  placeholder,
+  ariaLabel,
+  fieldLabel,
+  inputRef,
+  required,
+  autoComplete,
+  resetKey
+}) => {
+  const [visible, setVisible] = useState(false)
+
+  useEffect(() => {
+    setVisible(false)
+  }, [resetKey])
+
+  const toggleLabel = visible
+    ? `Hide ${fieldLabel} (currently shown)`
+    : `Show ${fieldLabel} (currently hidden)`
+
+  return (
+    <div className="relative">
+      <input
+        ref={inputRef}
+        id={id}
+        type={visible ? 'text' : 'password'}
+        required={required}
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        placeholder={placeholder}
+        autoComplete={autoComplete}
+        aria-label={ariaLabel}
+        className={`${ACCOUNT_INPUT_CLASS} pr-9`}
+        style={ACCOUNT_INPUT_STYLE}
+      />
+      <button
+        type="button"
+        onClick={() => setVisible((v) => !v)}
+        aria-label={toggleLabel}
+        aria-pressed={visible}
+        title={visible ? `Hide ${fieldLabel}` : `Show ${fieldLabel}`}
+        className="absolute top-1/2 right-1.5 flex h-7 w-7 -translate-y-1/2 items-center justify-center rounded-md transition hover:bg-[var(--bg-hover)]"
+        style={{ color: visible ? 'var(--accent-text)' : 'var(--text-secondary)' }}
+      >
+        {visible ? <EyeOff size={14} aria-hidden="true" /> : <Eye size={14} aria-hidden="true" />}
+      </button>
+    </div>
+  )
 }
 
 function scrollInputToEnd(el: HTMLInputElement | null): void {
@@ -271,6 +342,8 @@ interface MailServerAdvancedFieldsProps {
   hasSmtpPassword?: boolean
   /** True only when a separate calendar password is already stored in SecretStore. */
   hasCaldavPassword?: boolean
+  /** Passed to PasswordInput instances so they hide again after saving or connecting. */
+  passwordResetKey?: number | string
 }
 
 /** Shared ports, security, separate sending credentials, calendar address (CalDAV), and calendar feed (ICS) fields. */
@@ -282,7 +355,8 @@ export const MailServerAdvancedFields: React.FC<MailServerAdvancedFieldsProps> =
   includeServerHosts = false,
   isEditMode = false,
   hasSmtpPassword = false,
-  hasCaldavPassword = false
+  hasCaldavPassword = false,
+  passwordResetKey
 }) => {
   const accountNameId = `${idPrefix}-account-name`
   const imapPortId = `${idPrefix}-imap-port`
@@ -459,15 +533,15 @@ export const MailServerAdvancedFields: React.FC<MailServerAdvancedFieldsProps> =
               >
                 Sending password
               </label>
-              <input
+              <PasswordInput
                 id={smtpPassId}
-                type="password"
                 value={values.smtpPassword}
-                onChange={(e) => onChange({ smtpPassword: e.target.value })}
+                onChange={(next) => onChange({ smtpPassword: next })}
                 placeholder={hasSmtpPassword ? 'Leave empty to keep the current one' : 'Sending password'}
-                aria-label="Sending password"
-                className={ACCOUNT_INPUT_CLASS}
-                style={ACCOUNT_INPUT_STYLE}
+                ariaLabel="Sending password"
+                fieldLabel="sending password"
+                autoComplete={isEditMode ? 'new-password' : 'current-password'}
+                resetKey={passwordResetKey}
               />
             </div>
           </div>
@@ -524,15 +598,15 @@ export const MailServerAdvancedFields: React.FC<MailServerAdvancedFieldsProps> =
             >
               Calendar password (optional)
             </label>
-            <input
+            <PasswordInput
               id={caldavPassId}
-              type="password"
               value={values.caldavPassword}
-              onChange={(e) => onChange({ caldavPassword: e.target.value })}
+              onChange={(next) => onChange({ caldavPassword: next })}
               placeholder={hasCaldavPassword ? 'Leave empty to keep the current one' : 'Same as mail if blank'}
-              aria-label="Calendar password"
-              className={ACCOUNT_INPUT_CLASS}
-              style={ACCOUNT_INPUT_STYLE}
+              ariaLabel="Calendar password"
+              fieldLabel="calendar password"
+              autoComplete={isEditMode ? 'new-password' : 'current-password'}
+              resetKey={passwordResetKey}
             />
           </div>
         </div>
