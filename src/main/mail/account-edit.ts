@@ -1,6 +1,15 @@
-import type { Account, EditAccountInput, EditAccountResult, OutlookFocusedMode } from '../../shared/types'
+import type {
+  Account,
+  AccountCheckResult,
+  EditAccountInput,
+  EditAccountResult,
+  OutlookFocusedMode
+} from '../../shared/types'
 import {
+  checkAccountCalendar,
   mailPasswordCalendarHost,
+  normalizeCalDavUrl,
+  normalizeIcsFeedUrl,
   testCalDavConnection,
   testIcsFeedConnection
 } from '../calendar/caldav-sync'
@@ -10,6 +19,68 @@ import { newCredentialDestinations } from '../security/ipc-input'
 import type { SecretStore } from '../security/secrets'
 import { prepareImapServerChange, testImapConnection } from './imap-sync'
 import { verifySmtpConnection, type SmtpServer } from './smtp'
+
+/** Shared time limit for parallel outgoing + calendar verification during account setup or edit (~30s total). */
+export const SETUP_CHECKS_TIMEOUT_MS = 28_000
+
+export interface OutgoingAndCalendarChecksInput {
+  account: Account
+  smtpPass: string
+  secrets: SecretStore
+  checkOutgoing?: boolean
+  checkCalDav?: boolean
+  checkIcs?: boolean
+  timeoutMs?: number
+  verifySmtp?: (
+    server: SmtpServer,
+    pass: string,
+    imapHostForError?: string,
+    timeoutMs?: number
+  ) => Promise<{ ok: true } | { ok: false; error: string }>
+  testCalDav?: typeof testCalDavConnection
+  testIcs?: typeof testIcsFeedConnection
+}
+
+/**
+ * Runs outgoing (SMTP) and calendar (CalDAV / ICS) verification side by side within a single shared timeout.
+ * Shared by both initial account setup and account editing so both report the same plain-English results.
+ */
+export async function runOutgoingAndCalendarChecks(input: OutgoingAndCalendarChecksInput): Promise<{
+  outgoingCheck?: AccountCheckResult
+  calendarCheck: AccountCheckResult
+  sendError?: string
+  calendarError?: string
+}> {
+  const timeoutMs = input.timeoutMs ?? SETUP_CHECKS_TIMEOUT_MS
+  const verifySmtp = input.verifySmtp ?? verifySmtpConnection
+  const shouldCheckOutgoing = input.checkOutgoing !== false
+
+  const [smtpRes, calendarCheck] = await Promise.all([
+    shouldCheckOutgoing
+      ? verifySmtp(input.account, input.smtpPass, input.account.imapHost || '', timeoutMs)
+      : Promise.resolve(null),
+    checkAccountCalendar(input.account, input.secrets, {
+      checkCalDav: input.checkCalDav,
+      checkIcs: input.checkIcs,
+      timeoutMs,
+      testCalDav: input.testCalDav,
+      testIcs: input.testIcs
+    })
+  ])
+
+  const outgoingCheck: AccountCheckResult | undefined = smtpRes
+    ? smtpRes.ok
+      ? { part: 'outgoing', status: 'ok', summary: 'Sending works' }
+      : { part: 'outgoing', status: 'error', summary: `Sending did not work: ${smtpRes.error}` }
+    : undefined
+
+  return {
+    outgoingCheck,
+    calendarCheck,
+    sendError: smtpRes && !smtpRes.ok ? smtpRes.error : undefined,
+    calendarError: calendarCheck.status === 'error' ? calendarCheck.summary : undefined
+  }
+}
 
 export interface EditAccountConfirmPrompt {
   message: string
@@ -23,7 +94,12 @@ export interface EditAccountDeps {
   confirm: (opts: EditAccountConfirmPrompt) => Promise<boolean>
   onUpdated?: (info: { account: Account; incomingChanged: boolean; calendarChanged: boolean; outlookModeChanged: boolean }) => void
   testImap?: typeof testImapConnection
-  verifySmtp?: (server: SmtpServer, pass: string, imapHostForError?: string) => Promise<{ ok: true } | { ok: false; error: string }>
+  verifySmtp?: (
+    server: SmtpServer,
+    pass: string,
+    imapHostForError?: string,
+    timeoutMs?: number
+  ) => Promise<{ ok: true } | { ok: false; error: string }>
   testCalDav?: typeof testCalDavConnection
   testIcs?: typeof testIcsFeedConnection
 }
@@ -118,9 +194,9 @@ export async function editConnectedAccount(
   const nextSmtpSecure = input.smtpSecure ?? prev.smtpSecure !== false
   const nextSmtpSeparateAuth = input.smtpSeparateAuth ?? Boolean(prev.smtpSeparateAuth)
   const nextSmtpUsername = nextSmtpSeparateAuth ? (input.smtpUsername ?? prev.smtpUsername ?? '').trim() : undefined
-  const nextCaldavUrl = (input.caldavUrl ?? prev.caldavUrl ?? '').trim() || undefined
+  const nextCaldavUrl = normalizeCalDavUrl(input.caldavUrl ?? prev.caldavUrl)
   const nextCaldavUsername = nextCaldavUrl ? (input.caldavUsername ?? prev.caldavUsername ?? '').trim() || undefined : undefined
-  const nextIcsFeedUrl = (input.icsFeedUrl ?? prev.icsFeedUrl ?? '').trim() || undefined
+  const nextIcsFeedUrl = normalizeIcsFeedUrl(input.icsFeedUrl ?? prev.icsFeedUrl)
 
   if (!nextImapHost) {
     return { ok: false, failedPart: 'incoming', error: 'Incoming server (IMAP): Enter the incoming server name.' }
@@ -224,13 +300,16 @@ export async function editConnectedAccount(
   const icsChanged = Boolean(nextIcsFeedUrl) && (prev.icsFeedUrl || '').trim() !== nextIcsFeedUrl
 
   // 1. Test incoming server (IMAP) — never skippable with "Save anyway"
+  const checks: AccountCheckResult[] = []
   if (incomingChanged) {
     if (!effectiveMailPass) {
+      const msg = 'Enter your password to connect.'
       return {
         ok: false,
         failedPart: 'incoming',
         canSaveAnyway: false,
-        error: 'Incoming server (IMAP): Enter your password to connect.'
+        error: `Incoming server (IMAP): ${msg}`,
+        checks: [{ part: 'incoming', status: 'error', summary: msg }]
       }
     }
     const testImap = deps.testImap ?? testImapConnection
@@ -242,68 +321,85 @@ export async function editConnectedAccount(
       pass: effectiveMailPass
     })
     if (!res.ok) {
+      const msg = connectionFailureMessage(res.error, nextImapHost)
       return {
         ok: false,
         failedPart: 'incoming',
         canSaveAnyway: false,
-        error: `Incoming server (IMAP): ${connectionFailureMessage(res.error, nextImapHost)}`
+        error: `Incoming server (IMAP): ${msg}`,
+        checks: [{ part: 'incoming', status: 'error', summary: msg }]
       }
     }
+    checks.push({ part: 'incoming', status: 'ok', summary: 'Mail arrives' })
   }
 
-  // 2. Test outgoing server (SMTP) — offers "Save anyway" on failure
-  if (outgoingChanged && !input.allowOutgoingOrCalendarFailure) {
-    const verifySmtp = deps.verifySmtp ?? verifySmtpConnection
-    const smtpRes = await verifySmtp(next, effectiveSmtpPass, nextImapHost)
-    if (!smtpRes.ok) {
+  // 2 & 3. Test changed outgoing server (SMTP) and calendar (CalDAV / ICS) side by side — offers "Save anyway" on failure
+  let calendarCheckedAndOk = false
+  if ((outgoingChanged || caldavChanged || icsChanged) && !input.allowOutgoingOrCalendarFailure) {
+    const overlaySecrets = {
+      get: (key: string) => {
+        if (key === `imap_pass:${prev.id}`) return effectiveMailPass || null
+        if (key === `caldav_pass:${prev.id}`) return effectiveCaldavPass || null
+        return deps.secrets.get(key)
+      }
+    } as SecretStore
+    const parallel = await runOutgoingAndCalendarChecks({
+      account: next,
+      smtpPass: effectiveSmtpPass,
+      secrets: overlaySecrets,
+      checkOutgoing: outgoingChanged,
+      checkCalDav: caldavChanged,
+      checkIcs: icsChanged,
+      verifySmtp: deps.verifySmtp,
+      testCalDav: deps.testCalDav,
+      testIcs: deps.testIcs
+    })
+    if (parallel.outgoingCheck) checks.push(parallel.outgoingCheck)
+    if (caldavChanged || icsChanged || (!nextCaldavUrl && !nextIcsFeedUrl)) {
+      checks.push(parallel.calendarCheck)
+    }
+
+    if (parallel.sendError && parallel.calendarError) {
       return {
         ok: false,
         failedPart: 'outgoing',
         canSaveAnyway: true,
-        error: `Outgoing server (SMTP): ${smtpRes.error}`,
+        error: `Outgoing server (SMTP): ${parallel.sendError} Calendar: ${parallel.calendarError}`,
         saveAnywayWarning:
-          'If you save anyway, mail will still arrive, but sending messages from this account will not work until the outgoing server is fixed.'
+          'If you save anyway, mail will still arrive, but sending messages and calendar sync will not work until those settings are fixed.',
+        checks
       }
     }
-  }
-
-  // 3. Test calendar (CalDAV and/or ICS) — offers "Save anyway" on failure
-  if ((caldavChanged || icsChanged) && !input.allowOutgoingOrCalendarFailure) {
-    if (caldavChanged) {
-      const overlaySecrets = {
-        get: (key: string) => {
-          if (key === `imap_pass:${prev.id}`) return effectiveMailPass || null
-          if (key === `caldav_pass:${prev.id}`) return effectiveCaldavPass || null
-          return deps.secrets.get(key)
-        }
-      } as SecretStore
-      const testCalDav = deps.testCalDav ?? testCalDavConnection
-      const calRes = await testCalDav(next, overlaySecrets)
-      if (!calRes.ok) {
-        return {
-          ok: false,
-          failedPart: 'calendar',
-          canSaveAnyway: true,
-          error: `Calendar address (CalDAV): ${calRes.error}`,
-          saveAnywayWarning:
-            'If you save anyway, your mail will keep working, but this account’s calendar will not sync until the calendar address or password is fixed.'
-        }
+    if (parallel.sendError) {
+      return {
+        ok: false,
+        failedPart: 'outgoing',
+        canSaveAnyway: true,
+        error: `Outgoing server (SMTP): ${parallel.sendError}`,
+        saveAnywayWarning:
+          'If you save anyway, mail will still arrive, but sending messages from this account will not work until the outgoing server is fixed.',
+        checks
       }
     }
-    if (icsChanged && nextIcsFeedUrl) {
-      const testIcs = deps.testIcs ?? testIcsFeedConnection
-      const icsRes = await testIcs(nextIcsFeedUrl)
-      if (!icsRes.ok) {
-        return {
-          ok: false,
-          failedPart: 'calendar',
-          canSaveAnyway: true,
-          error: `Calendar feed (ICS): ${icsRes.error}`,
-          saveAnywayWarning:
-            'If you save anyway, your mail will keep working, but this calendar feed will not update until its web address is fixed.'
-        }
+    if (parallel.calendarError) {
+      const label = caldavChanged ? 'Calendar address (CalDAV)' : 'Calendar feed (ICS)'
+      return {
+        ok: false,
+        failedPart: 'calendar',
+        canSaveAnyway: true,
+        error: `${label}: ${parallel.calendarError}`,
+        saveAnywayWarning:
+          caldavChanged
+            ? 'If you save anyway, your mail will keep working, but this account’s calendar will not sync until the calendar address or password is fixed.'
+            : 'If you save anyway, your mail will keep working, but this calendar feed will not update until its web address is fixed.',
+        checks
       }
     }
+    if (caldavChanged || icsChanged) {
+      calendarCheckedAndOk = true
+    }
+  } else if (!nextCaldavUrl && !nextIcsFeedUrl) {
+    checks.push({ part: 'calendar', status: 'local', summary: 'Calendar is kept on this computer' })
   }
 
   // Persist secrets first via trySet so a locked keyring never leaves half-saved DB state
@@ -329,15 +425,20 @@ export async function editConnectedAccount(
     prepareImapServerChange(deps.db, prev.id)
   }
 
+  const clearCalendarError = calendarCheckedAndOk || (!nextCaldavUrl && !nextIcsFeedUrl)
   const savedAccount: Account = {
     ...next,
     syncStatus: incomingChanged ? 'syncing' : prev.syncStatus,
     syncError: incomingChanged ? undefined : prev.syncError,
-    syncErrorKind: incomingChanged ? undefined : prev.syncErrorKind
+    syncErrorKind: incomingChanged ? undefined : prev.syncErrorKind,
+    calendarSyncError: clearCalendarError ? undefined : prev.calendarSyncError
   }
   deps.db.upsertAccount(savedAccount)
   if (incomingChanged) {
     deps.db.updateAccountSyncState(prev.id, 'syncing')
+  }
+  if (clearCalendarError && typeof deps.db.updateAccountCalendarSyncState === 'function') {
+    deps.db.updateAccountCalendarSyncState(prev.id, null)
   }
 
   deps.onUpdated?.({
@@ -346,5 +447,5 @@ export async function editConnectedAccount(
     calendarChanged: caldavChanged || icsChanged || (prev.caldavUrl || '') !== (nextCaldavUrl || '') || (prev.icsFeedUrl || '') !== (nextIcsFeedUrl || ''),
     outlookModeChanged: false
   })
-  return { ok: true }
+  return { ok: true, checks: checks.length > 0 ? checks : undefined }
 }

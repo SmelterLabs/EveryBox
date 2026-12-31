@@ -48,6 +48,7 @@ import { AutopilotView } from '../AutopilotView'
 import { AssistantView } from '../AssistantView'
 import { TodayBrief } from '../TodayBrief'
 import { EmptyAccountsWelcome } from '../EmptyAccountsWelcome'
+import { useAddAccountDraft } from '../../store/addAccountDraft'
 import { DemoModeBanner } from '../DemoModeBanner'
 import { getArrivingAccounts, MailArrivingBanner, MailArrivingEmptyState } from '../MailArrivingNotice'
 import { RunningVersionBadge, UpdateAvailableButton, UpdateProgressBanner } from '../UpdateControls'
@@ -324,6 +325,7 @@ const OutlookThreadRow = React.memo(function OutlookThreadRow({
 export const OutlookClassicShell: React.FC<{
   searchInputRef: React.RefObject<HTMLInputElement | null>
 }> = React.memo(function OutlookClassicShell({ searchInputRef }) {
+  const holdWelcome = useAddAccountDraft((s) => s.holdWelcome)
   const {
     settings,
     accounts,
@@ -1747,7 +1749,7 @@ export const OutlookClassicShell: React.FC<{
           </ErrorBoundary>
         )}
         {(activeView === 'mail' || activeView === 'assistant') && (
-          settings !== null && accounts.length === 0 ? (
+          settings !== null && (accounts.length === 0 || holdWelcome) ? (
             <EmptyAccountsWelcome />
           ) : (
           <>

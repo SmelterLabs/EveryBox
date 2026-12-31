@@ -3,6 +3,7 @@ import type {
   AIStreamEvent,
   Account,
   AccountSyncProgress,
+  AddImapAccountResult,
   AppSettings,
   AppUpdateApplyOptions,
   AppUpdateApplyResult,
@@ -164,9 +165,7 @@ const api = {
     loginHint?: string
   ): Promise<{ ok: boolean; accountId?: string; email?: string; needsClientId?: boolean; error?: string }> =>
     ipcRenderer.invoke('accounts:connect-microsoft', loginHint),
-  addImapAccount: (
-    input: Record<string, unknown>
-  ): Promise<{ ok: boolean; accountId?: string; error?: string; /** Mail arrives, but sending failed */ sendError?: string }> =>
+  addImapAccount: (input: Record<string, unknown>): Promise<AddImapAccountResult> =>
     ipcRenderer.invoke('accounts:add-imap', input),
   listOutlookStores: (): Promise<{ available: boolean; stores: OutlookStoreInfo[]; error?: string }> =>
     ipcRenderer.invoke('accounts:list-outlook-stores'),

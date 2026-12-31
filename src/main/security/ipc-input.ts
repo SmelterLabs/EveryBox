@@ -9,6 +9,7 @@ import type {
   VoiceProfile
 } from '../../shared/types'
 import { ollamaCloudModelInUse } from '../ai/provider'
+import { normalizeCalDavUrl } from '../calendar/caldav-sync'
 import type { MainProcessConfirmPrompt } from './calendar-confirm'
 
 // Everything the page sends over IPC is unchecked data: TypeScript types do not exist at
@@ -81,7 +82,8 @@ export function parseSendEmailPayload(raw: unknown): SendEmailPayload {
 }
 
 function hostOf(url: string | undefined): string {
-  return url && URL.canParse(url) ? new URL(url).host.toLowerCase() : (url || '').trim().toLowerCase()
+  const normalized = normalizeCalDavUrl(url)
+  return normalized && URL.canParse(normalized) ? new URL(normalized).host.toLowerCase() : (url || '').trim().toLowerCase()
 }
 
 // Servers that would start receiving this account's saved password if the update were

@@ -195,12 +195,35 @@ export interface EditAccountInput {
   allowOutgoingOrCalendarFailure?: boolean
 }
 
+export type AccountCheckStatus = 'ok' | 'warning' | 'error' | 'local'
+
+export interface AccountCheckResult {
+  part: 'incoming' | 'outgoing' | 'calendar'
+  status: AccountCheckStatus
+  summary: string
+  calendars?: string[]
+}
+
+export interface AddImapAccountResult {
+  ok: boolean
+  accountId?: string
+  error?: string
+  /** Mail arrives, but sending failed */
+  sendError?: string
+  /** Mail arrives, but calendar check failed */
+  calendarError?: string
+  /** Short plain-English results for incoming, outgoing, and calendar checks */
+  checks?: AccountCheckResult[]
+}
+
 export interface EditAccountResult {
   ok: boolean
   error?: string
   failedPart?: 'incoming' | 'outgoing' | 'calendar' | 'confirmation' | 'other'
   canSaveAnyway?: boolean
   saveAnywayWarning?: string
+  /** Short plain-English results for the checks that ran */
+  checks?: AccountCheckResult[]
 }
 
 export interface Account {

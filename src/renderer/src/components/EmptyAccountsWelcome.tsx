@@ -12,6 +12,7 @@ export const EmptyAccountsWelcome: React.FC = () => {
   const refreshAll = useAppStore((s) => s.refreshAll)
   const showToast = useAppStore((s) => s.showToast)
   const step = useAddAccountDraft((s) => s.step)
+  const hasConnectionResult = useAddAccountDraft((s) => Boolean(s.connectionResult))
 
   const [loadingSamples, setLoadingSamples] = useState(false)
 
@@ -61,7 +62,7 @@ export const EmptyAccountsWelcome: React.FC = () => {
         </div>
 
         {/* Concise 3-Point Value Strip (shown on the first step) */}
-        {step === 'email' && (
+        {step === 'email' && !hasConnectionResult && (
           <div className="mt-5 grid grid-cols-1 gap-2 sm:grid-cols-3">
             {[
               {
@@ -116,30 +117,32 @@ export const EmptyAccountsWelcome: React.FC = () => {
         </div>
 
         {/* Footer Actions */}
-        <div
-          className="mt-4 flex flex-wrap items-center justify-center gap-4 border-t pt-3.5"
-          style={{ borderColor: 'var(--border-subtle)' }}
-        >
-          <button
-            type="button"
-            disabled={loadingSamples}
-            onClick={() => void handleLoadSamples()}
-            className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[12px] font-medium transition hover:bg-[var(--bg-hover)] disabled:opacity-50"
-            style={{ color: 'var(--text-secondary)' }}
+        {!hasConnectionResult && (
+          <div
+            className="mt-4 flex flex-wrap items-center justify-center gap-4 border-t pt-3.5"
+            style={{ borderColor: 'var(--border-subtle)' }}
           >
-            <Eye size={13} />
-            {loadingSamples ? 'Loading sample mail…' : 'Look around with sample mail first'}
-          </button>
-          <button
-            type="button"
-            onClick={() => openSettings('accounts')}
-            className="inline-flex items-center gap-1.5 rounded-lg px-2 py-1 text-[12px] font-medium transition hover:bg-[var(--bg-hover)]"
-            style={{ color: 'var(--text-muted)' }}
-          >
-            <Settings size={13} />
-            Open Settings
-          </button>
-        </div>
+            <button
+              type="button"
+              disabled={loadingSamples}
+              onClick={() => void handleLoadSamples()}
+              className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[12px] font-medium transition hover:bg-[var(--bg-hover)] disabled:opacity-50"
+              style={{ color: 'var(--text-secondary)' }}
+            >
+              <Eye size={13} />
+              {loadingSamples ? 'Loading sample mail…' : 'Look around with sample mail first'}
+            </button>
+            <button
+              type="button"
+              onClick={() => openSettings('accounts')}
+              className="inline-flex items-center gap-1.5 rounded-lg px-2 py-1 text-[12px] font-medium transition hover:bg-[var(--bg-hover)]"
+              style={{ color: 'var(--text-muted)' }}
+            >
+              <Settings size={13} />
+              Open Settings
+            </button>
+          </div>
+        )}
       </div>
     </div>
   )

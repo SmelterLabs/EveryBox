@@ -41,6 +41,7 @@ import { SearchBarInput } from './components/SearchBarInput'
 import { UpdateModal } from './components/UpdateModal'
 import { OutlookClassicShell } from './components/themes/OutlookClassicShell'
 import { GmailShell } from './components/themes/GmailShell'
+import { useAddAccountDraft } from './store/addAccountDraft'
 
 const WORKSPACE_COLORS = [
   '#3B82F6',
@@ -514,6 +515,7 @@ export const App: React.FC = () => {
     }))
   )
 
+  const holdWelcome = useAddAccountDraft((s) => s.holdWelcome)
   const searchInputRef = useRef<HTMLInputElement | null>(null)
   const [showSearchScopeMenu, setShowSearchScopeMenu] = useState(false)
   const [showWorkspacesMenu, setShowWorkspacesMenu] = useState(false)
@@ -1400,7 +1402,7 @@ export const App: React.FC = () => {
           </ErrorBoundary>
         )}
         {(activeView === 'mail' || activeView === 'assistant') && (
-          settingsLoaded && accounts.length === 0 ? (
+          settingsLoaded && (accounts.length === 0 || holdWelcome) ? (
             <ErrorBoundary paneName="Welcome">
               <EmptyAccountsWelcome />
             </ErrorBoundary>

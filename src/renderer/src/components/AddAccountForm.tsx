@@ -15,6 +15,7 @@ import {
   ACCOUNT_ALERT_STYLE,
   ACCOUNT_INPUT_CLASS,
   ACCOUNT_INPUT_STYLE,
+  AccountCheckList,
   MailServerAdvancedFields,
   MailServerHostFields
 } from './MailServerFields'
@@ -491,6 +492,9 @@ export const AddAccountForm: React.FC<AddAccountFormProps> = ({
 
     setConnectingImap(true)
     setImapError(null)
+    if (context === 'welcome') {
+      draft.patch({ holdWelcome: true })
+    }
     try {
       const derivedName =
         draft.name.trim() ||
@@ -526,6 +530,16 @@ export const AddAccountForm: React.FC<AddAccountFormProps> = ({
       const res = await window.glassmail.addImapAccount(payload)
       if (res.ok) {
         draft.reset()
+        if (res.checks && res.checks.length > 0) {
+          draft.patch({
+            connectionResult: {
+              accountId: res.accountId || '',
+              email: trimmedEmail,
+              checks: res.checks
+            },
+            holdWelcome: context === 'welcome'
+          })
+        }
         await refreshAll()
         if (res.sendError) {
           showToast(
@@ -533,18 +547,127 @@ export const AddAccountForm: React.FC<AddAccountFormProps> = ({
             undefined,
             20_000
           )
+        } else if (res.calendarError) {
+          showToast(
+            `${trimmedEmail} receives mail, but its calendar did not connect. ${res.calendarError}`,
+            undefined,
+            16_000
+          )
         } else {
           showToast(`Connected ${trimmedEmail}`)
         }
         onConnected?.({ accountId: res.accountId, email: trimmedEmail })
       } else {
+        if (context === 'welcome') draft.patch({ holdWelcome: false })
         setImapError(res.error || 'Could not connect this account.')
       }
     } catch (err) {
+      if (context === 'welcome') draft.patch({ holdWelcome: false })
       setImapError(err instanceof Error ? err.message : 'Could not connect this account.')
     } finally {
       setConnectingImap(false)
     }
+  }
+
+  // ---- Post-connect check result card (receiving, sending, calendar) ----
+  if (draft.connectionResult) {
+    const result = draft.connectionResult
+    const hasProblem = result.checks.some((c) => c.status === 'error' || c.status === 'warning')
+    return (
+      <div
+        data-testid="account-connection-result"
+        role="status"
+        aria-live="polite"
+        className="space-y-3.5 text-left"
+      >
+        <div>
+          <h3 className="text-[15px] font-semibold" style={{ color: 'var(--text-primary)' }}>
+            {hasProblem ? `Connected ${result.email} — check below` : `Connected ${result.email}`}
+          </h3>
+          <p className="mt-0.5 text-[12px] leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
+            {hasProblem
+              ? 'Your account is connected and mail is arriving. You can fix the remaining setting right now.'
+              : 'Your account is ready and EveryBox is fetching your mail.'}
+          </p>
+        </div>
+
+        <div
+          className="rounded-xl border px-3.5 py-3"
+          style={{
+            background: 'var(--bg-elevated)',
+            borderColor: hasProblem ? 'var(--warning)' : 'var(--border-subtle)'
+          }}
+        >
+          <AccountCheckList checks={result.checks} />
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          {hasProblem && result.accountId && onEditExistingAccount && (
+            <button
+              type="button"
+              onClick={() => {
+                const targetId = result.accountId
+                draft.clearConnectionResult()
+                onEditExistingAccount(targetId)
+              }}
+              className="rounded-xl px-4 py-2 text-[12.5px] font-semibold text-white transition hover:opacity-90"
+              style={{ background: 'var(--accent-btn)' }}
+            >
+              Edit account settings
+            </button>
+          )}
+          {context === 'welcome' ? (
+            <button
+              type="button"
+              onClick={() => draft.clearConnectionResult()}
+              className={
+                hasProblem
+                  ? 'rounded-xl border px-4 py-2 text-[12.5px] font-medium transition hover:bg-[var(--bg-hover)]'
+                  : 'inline-flex flex-1 items-center justify-center rounded-xl px-4 py-2 text-[13px] font-semibold text-white transition hover:opacity-90'
+              }
+              style={
+                hasProblem
+                  ? { borderColor: 'var(--border-strong)', color: 'var(--text-primary)' }
+                  : { background: 'var(--accent-btn)' }
+              }
+            >
+              Open inbox
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => draft.clearConnectionResult()}
+              className={
+                hasProblem
+                  ? 'rounded-xl border px-4 py-2 text-[12.5px] font-medium transition hover:bg-[var(--bg-hover)]'
+                  : 'rounded-xl px-4 py-2 text-[12.5px] font-semibold text-white transition hover:opacity-90'
+              }
+              style={
+                hasProblem
+                  ? { borderColor: 'var(--border-strong)', color: 'var(--text-primary)' }
+                  : { background: 'var(--accent-btn)' }
+              }
+            >
+              Add another account
+            </button>
+          )}
+          {!hasProblem && result.accountId && onEditExistingAccount && (
+            <button
+              type="button"
+              onClick={() => {
+                const targetId = result.accountId
+                draft.clearConnectionResult()
+                onEditExistingAccount(targetId)
+              }}
+              className="rounded-xl border px-3.5 py-2 text-[12px] font-medium transition hover:bg-[var(--bg-hover)]"
+              style={{ borderColor: 'var(--border-strong)', color: 'var(--text-secondary)' }}
+            >
+              Edit account settings
+            </button>
+          )}
+        </div>
+      </div>
+    )
   }
 
   // ---- Step 1: Email address first + quiet direct choices ----
@@ -1186,7 +1309,11 @@ export const AddAccountForm: React.FC<AddAccountFormProps> = ({
         style={{ background: 'var(--accent-btn)' }}
       >
         {connectingImap && <Loader2 size={14} className="animate-spin" />}
-        {connectingImap ? 'Connecting…' : 'Connect'}
+        {connectingImap
+          ? draft.caldavUrl.trim() || draft.icsFeedUrl.trim()
+            ? 'Checking mail & calendar…'
+            : 'Connecting…'
+          : 'Connect'}
       </button>
     </form>
   )

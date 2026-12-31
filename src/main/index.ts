@@ -41,10 +41,9 @@ import {
   sanitizeAttachmentFilename
 } from './security/attachments'
 import { getAuthorizedGoogleClient, runGoogleOAuthLoopback } from './mail/gmail-oauth'
-import { editConnectedAccount } from './mail/account-edit'
+import { editConnectedAccount, runOutgoingAndCalendarChecks } from './mail/account-edit'
 import { discoverMailAccount } from './mail/mail-discovery'
-import { inviteDateOf } from './calendar/caldav-sync'
-import { verifySmtpConnection } from './mail/smtp'
+import { inviteDateOf, mailPasswordCalendarHost, normalizeCalDavUrl, normalizeIcsFeedUrl } from './calendar/caldav-sync'
 import { planPermanentDelete } from './mail/threading'
 import { fetchGmailAttachment, upsertGmailDraft } from './mail/gmail-sync'
 import { resolveInlineCidImagesForThread } from './mail/inline-cid'
@@ -61,7 +60,6 @@ import { isLocalOnlyDraft, isOpenDraft } from '../../packages/shared/src/message
 import { SyncManager, moveSnapshot, type ThreadMutationSnapshot } from './mail/sync-manager'
 import { harvestContacts } from './mail/contact-harvester'
 import { CalendarManager, shouldBroadcastCalendarSync } from './calendar/calendar-manager'
-import { mailPasswordCalendarHost } from './calendar/caldav-sync'
 import {
   detectLocalAI,
   isAIUnconfigured,
@@ -1137,7 +1135,9 @@ function registerIpc(): void {
       if (db.listAccounts().some((a) => !a.isDemo && a.email.toLowerCase() === address)) {
         return { ok: false, error: `${input.email.trim()} is already connected.` }
       }
-      const calendarHost = input.caldavPassword ? null : mailPasswordCalendarHost(input.imapHost, input.caldavUrl)
+      const normalizedCaldavUrl = normalizeCalDavUrl(input.caldavUrl)
+      const normalizedIcsFeedUrl = normalizeIcsFeedUrl(input.icsFeedUrl)
+      const calendarHost = input.caldavPassword ? null : mailPasswordCalendarHost(input.imapHost, normalizedCaldavUrl)
       if (
         calendarHost &&
         !(await confirmInMainProcess(event.sender, {
@@ -1158,7 +1158,10 @@ function registerIpc(): void {
         user: input.email,
         pass: input.password
       })
-      if (!test.ok) return { ok: false, error: connectionFailureMessage(test.error, input.imapHost) }
+      if (!test.ok) {
+        const msg = connectionFailureMessage(test.error, input.imapHost)
+        return { ok: false, error: msg, checks: [{ part: 'incoming' as const, status: 'error' as const, summary: msg }] }
+      }
 
       const id = `imap-${randomUUID().slice(0, 8)}`
       const saved = secrets.trySet(`imap_pass:${id}`, input.password)
@@ -1173,7 +1176,7 @@ function registerIpc(): void {
       }
 
       askToShareWithAgents(event.sender, { id, email: input.email })
-      db.upsertAccount({
+      const account: Account = {
         id,
         provider: 'imap',
         name: input.name || input.email.split('@')[0],
@@ -1190,25 +1193,34 @@ function registerIpc(): void {
         smtpSecure: input.smtpSecure,
         smtpSeparateAuth: input.smtpSeparateAuth,
         smtpUsername: input.smtpUsername,
-        caldavUrl: input.caldavUrl,
+        caldavUrl: normalizedCaldavUrl,
         caldavUsername: input.caldavUsername,
-        icsFeedUrl: input.icsFeedUrl,
+        icsFeedUrl: normalizedIcsFeedUrl,
         calendarEnabled: true,
         syncStatus: 'syncing'
-      })
+      }
+      db.upsertAccount(account)
       broadcastDataUpdated(['accounts', 'folders'])
       void syncManager
         .syncAccount(id)
         .then(() => calendarManager.syncAllCalendars({ forceFull: true }))
         .then(() => broadcastDataUpdated(['calendar', 'accounts']))
-      // Mail that arrives says nothing about sending, so the outgoing server is tried now, not at the first letter
-      const smtpCheck = await verifySmtpConnection(
-        input,
-        (input.smtpSeparateAuth && input.smtpPassword) || input.password,
-        input.imapHost
-      )
-      const sendError = smtpCheck.ok ? undefined : smtpCheck.error
-      return { ok: true, accountId: id, sendError }
+      // Mail arriving says nothing about sending or calendar, so run both checks side by side within ~30s
+      const { outgoingCheck, calendarCheck, sendError, calendarError } = await runOutgoingAndCalendarChecks({
+        account,
+        smtpPass: (input.smtpSeparateAuth && input.smtpPassword) || input.password,
+        secrets
+      })
+      if (calendarError) {
+        db.updateAccountCalendarSyncState(id, calendarError)
+        broadcastDataUpdated(['accounts'])
+      }
+      const checks = [
+        { part: 'incoming' as const, status: 'ok' as const, summary: 'Mail arrives' },
+        ...(outgoingCheck ? [outgoingCheck] : []),
+        calendarCheck
+      ]
+      return { ok: true, accountId: id, sendError, calendarError, checks }
     }
   )
 

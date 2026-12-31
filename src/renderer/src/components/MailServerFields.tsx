@@ -1,4 +1,6 @@
-import React from 'react'
+import React, { useEffect, useRef } from 'react'
+import { AlertCircle, AlertTriangle, Calendar, Check } from 'lucide-react'
+import type { AccountCheckResult } from '../../../shared/types'
 import { ToggleSwitch } from './settings/ToggleSwitch'
 
 export interface MailServerValues {
@@ -31,6 +33,121 @@ export const ACCOUNT_ALERT_STYLE: React.CSSProperties = {
   background: 'var(--danger-soft)',
   borderColor: 'var(--danger)',
   color: 'var(--danger)'
+}
+
+function scrollInputToEnd(el: HTMLInputElement | null): void {
+  if (!el) return
+  el.scrollLeft = el.scrollWidth
+}
+
+interface LongAddressInputProps {
+  id: string
+  value: string
+  onChange: (value: string) => void
+  placeholder: string
+  ariaLabel: string
+}
+
+/**
+ * Single-line input for long server or calendar web addresses that keeps the end of the address
+ * visible after typing at the end, pasting, or leaving the field.
+ */
+export const LongAddressInput: React.FC<LongAddressInputProps> = ({
+  id,
+  value,
+  onChange,
+  placeholder,
+  ariaLabel
+}) => {
+  const inputRef = useRef<HTMLInputElement>(null)
+  const pendingScrollEndRef = useRef(false)
+
+  useEffect(() => {
+    scrollInputToEnd(inputRef.current)
+  }, [])
+
+  useEffect(() => {
+    if (!pendingScrollEndRef.current) return
+    pendingScrollEndRef.current = false
+    const el = inputRef.current
+    scrollInputToEnd(el)
+    requestAnimationFrame(() => scrollInputToEnd(inputRef.current))
+  }, [value])
+
+  return (
+    <input
+      ref={inputRef}
+      id={id}
+      type="text"
+      value={value}
+      title={value || undefined}
+      onChange={(e) => {
+        const el = e.currentTarget
+        const atEnd = el.selectionEnd === null || el.selectionEnd >= el.value.length
+        if (atEnd) {
+          pendingScrollEndRef.current = true
+          scrollInputToEnd(el)
+        }
+        onChange(el.value)
+      }}
+      onPaste={(e) => {
+        const el = e.currentTarget
+        const atEnd = el.selectionEnd === null || el.selectionEnd >= el.value.length
+        if (atEnd) {
+          pendingScrollEndRef.current = true
+          requestAnimationFrame(() => scrollInputToEnd(inputRef.current))
+        }
+      }}
+      onBlur={(e) => {
+        const el = e.currentTarget
+        scrollInputToEnd(el)
+        requestAnimationFrame(() => scrollInputToEnd(el))
+      }}
+      placeholder={placeholder}
+      aria-label={ariaLabel}
+      className={ACCOUNT_INPUT_CLASS}
+      style={ACCOUNT_INPUT_STYLE}
+    />
+  )
+}
+
+/** Short plain-English result list for receiving, sending, and calendar connection checks. */
+export const AccountCheckList: React.FC<{ checks: AccountCheckResult[] }> = ({ checks }) => {
+  if (checks.length === 0) return null
+  return (
+    <ul data-testid="account-check-list" className="space-y-1.5 text-[12px]">
+      {checks.map((check) => {
+        const icon =
+          check.status === 'ok' ? (
+            <Check size={14} className="mt-0.5 shrink-0" style={{ color: 'var(--success)' }} />
+          ) : check.status === 'local' ? (
+            <Calendar size={14} className="mt-0.5 shrink-0" style={{ color: 'var(--text-muted)' }} />
+          ) : check.status === 'warning' ? (
+            <AlertTriangle size={14} className="mt-0.5 shrink-0" style={{ color: 'var(--warning)' }} />
+          ) : (
+            <AlertCircle size={14} className="mt-0.5 shrink-0" style={{ color: 'var(--danger)' }} />
+          )
+        const textColor =
+          check.status === 'error'
+            ? 'var(--danger)'
+            : check.status === 'local'
+              ? 'var(--text-secondary)'
+              : 'var(--text-primary)'
+        return (
+          <li
+            key={check.part}
+            data-testid={`account-check-${check.part}`}
+            data-status={check.status}
+            className="flex items-start gap-2 leading-snug"
+            style={{ color: textColor }}
+          >
+            {icon}
+            <span>{check.summary}</span>
+          </li>
+        )
+      })}
+    </ul>
+  )
 }
 
 /** Pairs standard incoming/outgoing ports with their default encryption mode. */
@@ -362,17 +479,14 @@ export const MailServerAdvancedFields: React.FC<MailServerAdvancedFieldsProps> =
             Calendar address (CalDAV)
           </label>
           <p className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
-            Optional address from your mail provider for two-way calendar sync.
+            Optional server name or web address from your mail provider for two-way calendar sync.
           </p>
-          <input
+          <LongAddressInput
             id={caldavUrlId}
-            type="text"
             value={values.caldavUrl}
-            onChange={(e) => onChange({ caldavUrl: e.target.value })}
-            placeholder="https://caldav.example.com"
-            aria-label="Calendar address (CalDAV)"
-            className={ACCOUNT_INPUT_CLASS}
-            style={ACCOUNT_INPUT_STYLE}
+            onChange={(next) => onChange({ caldavUrl: next })}
+            placeholder="caldav.example.com or https://caldav.example.com"
+            ariaLabel="Calendar address (CalDAV)"
           />
         </div>
 
@@ -428,17 +542,24 @@ export const MailServerAdvancedFields: React.FC<MailServerAdvancedFieldsProps> =
           <p className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
             Optional read-only web address for a shared calendar.
           </p>
-          <input
+          <LongAddressInput
             id={icsFeedId}
-            type="text"
             value={values.icsFeedUrl}
-            onChange={(e) => onChange({ icsFeedUrl: e.target.value })}
+            onChange={(next) => onChange({ icsFeedUrl: next })}
             placeholder="https://example.com/calendar.ics"
-            aria-label="Calendar feed (ICS)"
-            className={ACCOUNT_INPUT_CLASS}
-            style={ACCOUNT_INPUT_STYLE}
+            ariaLabel="Calendar feed (ICS)"
           />
         </div>
+
+        {!values.caldavUrl.trim() && !values.icsFeedUrl.trim() && (
+          <p
+            data-testid="local-calendar-note"
+            className="text-[11.5px]"
+            style={{ color: 'var(--text-muted)' }}
+          >
+            Without a calendar address, events for this account are kept on this computer.
+          </p>
+        )}
       </div>
     </div>
   )

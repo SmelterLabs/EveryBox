@@ -6,17 +6,25 @@ import {
   ACCOUNT_ALERT_STYLE,
   ACCOUNT_INPUT_CLASS,
   ACCOUNT_INPUT_STYLE,
+  AccountCheckList,
   MailServerAdvancedFields,
   MailServerHostFields,
   type MailServerValues
 } from './MailServerFields'
-import type { Account, AppSettings, EditAccountResult, OutlookFocusedMode } from '../../../shared/types'
+import type {
+  Account,
+  AccountCheckResult,
+  AppSettings,
+  EditAccountResult,
+  OutlookFocusedMode
+} from '../../../shared/types'
 
 export interface EditAccountFormProps {
   account: Account
   settings: AppSettings | null
   onBeforeOAuth?: () => Promise<boolean>
   onClose: () => void
+  onSaved?: (info: { accountId: string; email: string; checks?: AccountCheckResult[] }) => void
   refreshAll: () => Promise<void>
   showToast: (message: string, undo?: () => Promise<void>, durationMs?: number) => void
 }
@@ -63,6 +71,7 @@ export const EditAccountForm: React.FC<EditAccountFormProps> = ({
   settings,
   onBeforeOAuth,
   onClose,
+  onSaved,
   refreshAll,
   showToast
 }) => {
@@ -137,11 +146,15 @@ export const EditAccountForm: React.FC<EditAccountFormProps> = ({
         setValues((prev) => ({ ...prev, smtpPassword: '', caldavPassword: '' }))
         setErrorResult(null)
         await refreshAll()
+        const calSummary = res.checks?.find((c) => c.part === 'calendar' && c.status === 'ok')?.summary
         showToast(
           allowOutgoingOrCalendarFailure
             ? `Saved settings for ${account.email} (some optional checks did not pass)`
-            : `Saved settings for ${account.email}`
+            : calSummary
+              ? `Saved settings for ${account.email} — ${calSummary}`
+              : `Saved settings for ${account.email}`
         )
+        onSaved?.({ accountId: account.id, email: account.email, checks: res.checks })
         onClose()
       } else {
         setErrorResult(res)
@@ -373,9 +386,13 @@ export const EditAccountForm: React.FC<EditAccountFormProps> = ({
         </div>
       )}
 
-      {errorResult?.error && (
-        <div role="alert" className="space-y-1.5 rounded-lg border px-3 py-2.5 text-[12px]" style={ACCOUNT_ALERT_STYLE}>
-          <p className="font-medium">{errorResult.error}</p>
+      {(errorResult?.error || (errorResult?.checks && errorResult.checks.length > 0)) && (
+        <div role="alert" className="space-y-2 rounded-lg border px-3 py-2.5 text-[12px]" style={ACCOUNT_ALERT_STYLE}>
+          {errorResult.checks && errorResult.checks.length > 0 ? (
+            <AccountCheckList checks={errorResult.checks} />
+          ) : (
+            <p className="font-medium">{errorResult.error}</p>
+          )}
           {errorResult.canSaveAnyway && errorResult.saveAnywayWarning && (
             <p className="text-[11.5px]" style={{ color: 'var(--text-secondary)' }}>
               {errorResult.saveAnywayWarning}

@@ -18,6 +18,7 @@ import { createSmtpTransport, smtpPassword } from '../mail/smtp'
 import type { SecretStore } from '../security/secrets'
 import type {
   Account,
+  AccountCheckResult,
   CalendarEvent,
   CalendarInvite,
   CalendarRsvpResult,
@@ -136,9 +137,41 @@ function clearIcsSyncState(db: GlassmailDB, accountId: string): void {
   db.setRawKv(icsSyncStateKey(accountId), '')
 }
 
+/**
+ * Accepts a bare server name or address without https:// (e.g. "caldav.example.com" or "caldav.example.com/dav")
+ * and adds https:// so callers can validate and connect under the normal CalDAV address rules.
+ * Addresses that already specify a scheme (http://, https://, ftp://, javascript:, etc.) are returned trimmed
+ * so the address rules decide whether they are allowed.
+ */
+export function normalizeCalDavUrl(raw: string | undefined): string | undefined {
+  if (typeof raw !== 'string') return undefined
+  const trimmed = raw.trim()
+  if (!trimmed) return undefined
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed)) return trimmed
+  // Keep explicit non-host:port schemes (e.g. javascript:, data:, mailto:) untouched so validation rejects them
+  if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed) && !/^[^/\s:@]+:\d{1,5}(?:\/.*)?$/i.test(trimmed)) {
+    return trimmed
+  }
+  if (/[\s\u0000-\u001f\u007f]/.test(trimmed) || /^[/\\?#]/.test(trimmed)) return trimmed
+  const authority = trimmed.split(/[/?#]/, 1)[0]
+  if (!authority || authority.includes('@')) return trimmed
+  const candidate = `https://${trimmed}`
+  return URL.canParse(candidate) ? candidate : trimmed
+}
+
+/**
+ * Accepts a bare calendar feed address without https:// (e.g. "calendar.example.com/team.ics") while keeping
+ * explicit schemes (https://, webcal://, http://) intact so public-HTTPS rules still reject cleartext http://.
+ */
+export function normalizeIcsFeedUrl(raw: string | undefined): string | undefined {
+  return normalizeCalDavUrl(raw)
+}
+
 function isAllowedCalDavUrl(raw: string): boolean {
+  const normalized = normalizeCalDavUrl(raw)
+  if (!normalized) return false
   try {
-    const parsed = new URL(raw.trim())
+    const parsed = new URL(normalized)
     if (parsed.protocol === 'https:') return true
     if (
       parsed.protocol === 'http:' &&
@@ -321,16 +354,20 @@ export function isSameRegistrableDomain(hostA: string, hostB: string): boolean {
 }
 
 // Mail and calendar hosts of one provider, where nobody needs asking
-const KNOWN_CALENDAR_HOSTS: Readonly<Record<string, string>> = { 'imap.fastmail.com': 'caldav.fastmail.com' }
+const KNOWN_CALENDAR_HOSTS: Readonly<Record<string, string>> = {
+  'imap.fastmail.com': 'caldav.fastmail.com',
+  'imap.mail.me.com': 'caldav.icloud.com'
+}
 
 /**
  * The calendar server that would be sent an account's mail password, when it is not the mail server
  * itself: the person is asked before such an address is saved. Null when the password goes nowhere new.
  */
 export function mailPasswordCalendarHost(imapHost: string | undefined, caldavUrl: string | undefined): string | null {
-  if (!imapHost || !caldavUrl || !isAllowedCalDavUrl(caldavUrl)) return null
+  const normalized = normalizeCalDavUrl(caldavUrl)
+  if (!imapHost || !normalized || !isAllowedCalDavUrl(normalized)) return null
   const mail = imapHost.trim().toLowerCase()
-  const calendar = new URL(caldavUrl.trim()).hostname
+  const calendar = new URL(normalized).hostname
   if (calendar === mail || KNOWN_CALENDAR_HOSTS[mail] === calendar) return null
   return isSameRegistrableDomain(mail, calendar) ? calendar : null
 }
@@ -338,16 +375,25 @@ export function mailPasswordCalendarHost(imapHost: string | undefined, caldavUrl
 // Only hosts in the configured server's registrable domain are ever contacted, over the configured scheme
 // (providers send clients on to per-user hosts such as p12-caldav.example.com), so discovery and
 // collection URLs the server hands back cannot point the credentials anywhere else.
-async function openCalDavClient(account: Account, secrets: SecretStore, untilSignal?: AbortSignal) {
-  if (!account.caldavUrl || !isAllowedCalDavUrl(account.caldavUrl)) return null
-  const server = new URL(account.caldavUrl.trim())
+async function openCalDavClient(
+  account: Account,
+  secrets: SecretStore,
+  untilSignal?: AbortSignal,
+  onStatus?: (status: number) => void
+) {
+  const normalizedUrl = normalizeCalDavUrl(account.caldavUrl)
+  if (!normalizedUrl || !isAllowedCalDavUrl(normalizedUrl)) return null
+  const server = new URL(normalizedUrl)
   // The mail password is reused only for a calendar server in the mail server's registrable domain
-  // (public-suffix-aware, so distinct tenants under e.g. *.co.uk never share credentials).
+  // (public-suffix-aware, so distinct tenants under e.g. *.co.uk never share credentials) or a known
+  // single-provider mail/calendar host pair (Fastmail, iCloud).
+  const mailHost = account.imapHost?.trim().toLowerCase()
+  const canReuseMailPassword = Boolean(
+    mailHost && (isSameRegistrableDomain(mailHost, server.hostname) || KNOWN_CALENDAR_HOSTS[mailHost] === server.hostname)
+  )
   const password =
     secrets.get(`caldav_pass:${account.id}`) ||
-    (account.imapHost && isSameRegistrableDomain(account.imapHost, server.hostname)
-      ? secrets.get(`imap_pass:${account.id}`)
-      : null)
+    (canReuseMailPassword ? secrets.get(`imap_pass:${account.id}`) : null)
   if (!password) return null
   const createDAVClient = await getCreateDAVClient()
   return createDAVClient({
@@ -363,6 +409,7 @@ async function openCalDavClient(account: Account, secrets: SecretStore, untilSig
         { ...init, signal: untilSignal ? AbortSignal.any([timeout, untilSignal]) : timeout },
         (url) => url.protocol === server.protocol && isSameRegistrableDomain(url.hostname, server.hostname)
       )
+      onStatus?.(res.status)
       const body = await readCapped(res, MAX_DAV_BYTES)
       if (!body) throw new Error('The calendar server sent too much data at once.')
       const { status, statusText, headers } = res
@@ -375,79 +422,291 @@ async function openCalDavClient(account: Account, secrets: SecretStore, untilSig
 
 const CALDAV_TEST_TIMEOUT_MS = 20_000
 
+export type CalDavTestResult =
+  | { ok: true; calendarCount: number; calendarNames: string[]; normalizedUrl?: string }
+  | { ok: false; error: string }
+
+export type IcsFeedTestResult =
+  | { ok: true; calendarName?: string; eventCount: number; normalizedUrl?: string }
+  | { ok: false; error: string }
+
+function calDavErrorMessage(err: unknown, observedAuthStatus: number, observedHttpStatus: number): string {
+  const raw = err instanceof Error ? err.message : String(err)
+  const cause =
+    err instanceof Error && err.cause instanceof Error
+      ? err.cause.message
+      : err instanceof Error && err.cause
+        ? String(err.cause)
+        : ''
+  const combined = `${raw} ${cause}`
+  if (observedAuthStatus === 401 || observedAuthStatus === 403 || /401|403|unauthori|auth|credential/i.test(combined)) {
+    return 'The calendar username or password was not accepted. Check your calendar password or app password.'
+  }
+  if (/timed? ?out|abort/i.test(combined)) {
+    return 'The calendar server did not answer in time. Check the address and try again.'
+  }
+  if (/certificate|self[- ]signed|\btls\b|\bssl\b|UNABLE_TO_VERIFY|CERT_/i.test(combined)) {
+    return 'The calendar server’s security certificate is not trusted.'
+  }
+  if (/ENOTFOUND|EAI_AGAIN/i.test(combined)) {
+    return 'The calendar server name could not be found. Check the spelling of the calendar address.'
+  }
+  if (/ECONNREFUSED/i.test(combined)) {
+    return 'The calendar server refused the connection. Check the calendar address and try again.'
+  }
+  if (/refused|redirect/i.test(combined)) {
+    return 'This calendar address redirected somewhere not allowed. Use the secure https:// address from your mail provider.'
+  }
+  if (/principalUrl|homeUrl/i.test(combined) || observedHttpStatus === 404 || observedHttpStatus === 405) {
+    return 'No calendar service was found at this address. Check the calendar address (CalDAV) from your mail provider.'
+  }
+  return 'Could not connect to the calendar server. Check the calendar address and password.'
+}
+
 /** Tests a CalDAV server address and credentials without modifying saved calendar events. */
 export async function testCalDavConnection(
   account: Account,
-  secrets: SecretStore
-): Promise<{ ok: true } | { ok: false; error: string }> {
-  if (!account.caldavUrl?.trim()) return { ok: true }
-  if (!isAllowedCalDavUrl(account.caldavUrl)) {
-    return { ok: false, error: 'Calendar address must start with https://.' }
+  secrets: SecretStore,
+  opts?: { timeoutMs?: number }
+): Promise<CalDavTestResult> {
+  if (!account.caldavUrl?.trim()) return { ok: true, calendarCount: 0, calendarNames: [] }
+  const normalizedUrl = normalizeCalDavUrl(account.caldavUrl)
+  if (!normalizedUrl || !isAllowedCalDavUrl(normalizedUrl)) {
+    return { ok: false, error: 'Calendar address must be a secure web address (https://) or server name.' }
   }
+  let observedAuthStatus = 0
+  let observedHttpStatus = 0
   try {
-    const client = await openCalDavClient(account, secrets, AbortSignal.timeout(CALDAV_TEST_TIMEOUT_MS))
+    const client = await openCalDavClient(
+      { ...account, caldavUrl: normalizedUrl },
+      secrets,
+      AbortSignal.timeout(opts?.timeoutMs ?? CALDAV_TEST_TIMEOUT_MS),
+      (status) => {
+        observedHttpStatus = status
+        if (status === 401 || status === 403) observedAuthStatus = status
+      }
+    )
     if (!client) {
       return {
         ok: false,
         error:
-          'Enter a calendar password, or use a calendar address on the same provider domain as your mail server.'
+          'Enter a calendar password — your mail password is only used for calendar servers at the same mail provider.'
       }
     }
-    await client.fetchCalendars()
-    return { ok: true }
+    const allCalendars = await client.fetchCalendars()
+    const eventCalendars = allCalendars.filter(holdsEvents)
+    const calendarNames = eventCalendars
+      .map((c) => (typeof c.displayName === 'string' ? c.displayName.trim() : ''))
+      .filter(Boolean)
+    return {
+      ok: true,
+      calendarCount: eventCalendars.length,
+      calendarNames,
+      normalizedUrl
+    }
   } catch (err) {
-    const raw = err instanceof Error ? err.message : String(err)
-    if (/401|403|unauthori|auth|credential/i.test(raw)) {
-      return { ok: false, error: 'The calendar username or password was not accepted.' }
-    }
-    if (/timed? ?out|abort/i.test(raw)) {
-      return { ok: false, error: 'The calendar server did not answer in time.' }
-    }
-    return { ok: false, error: 'Could not connect to the calendar server.' }
+    return { ok: false, error: calDavErrorMessage(err, observedAuthStatus, observedHttpStatus) }
   }
 }
 
-/** Tests a read-only ICS calendar feed URL using the same public-HTTPS and redirect checks as sync. */
-export async function testIcsFeedConnection(
-  rawFeedUrl: string
-): Promise<{ ok: true } | { ok: false; error: string }> {
-  const trimmed = rawFeedUrl.trim()
-  if (!trimmed) return { ok: true }
-  if (!/^(?:https|webcal):\/\//i.test(trimmed)) {
-    return { ok: false, error: 'Calendar feed address must start with https:// or webcal://.' }
+interface IcsFeedFetchOutcome {
+  feedUrl: string
+  status: number
+  ok: boolean
+  headers: Headers
+  body: Buffer | null
+  emptyBody: boolean
+  tooLarge: boolean
+}
+
+// Shared ICS feed loader used by both calendar sync and setup/edit verification.
+async function fetchIcsFeedResource(
+  rawFeedUrl: string,
+  opts?: { timeoutMs?: number; headers?: Record<string, string> }
+): Promise<IcsFeedFetchOutcome> {
+  const normalized = normalizeIcsFeedUrl(rawFeedUrl)
+  if (!normalized) throw new Error('Calendar feed address is empty.')
+  const feedUrl = normalized.replace(/^webcal:/i, 'https:')
+  const feedHost = new URL(feedUrl).hostname
+  const res = await fetchChecked(
+    feedUrl,
+    {
+      signal: AbortSignal.timeout(opts?.timeoutMs ?? ICS_FETCH_TIMEOUT_MS),
+      ...(opts?.headers && Object.keys(opts.headers).length > 0 ? { headers: opts.headers } : {})
+    },
+    async (url) => isPublicHttps(url) && (url.hostname === feedHost || (await resolvesPublicly(url.hostname)))
+  )
+  if (res.status === 304 || !res.ok) {
+    return { feedUrl, status: res.status, ok: res.ok, headers: res.headers, body: null, emptyBody: false, tooLarge: false }
   }
-  const feedUrl = trimmed.replace(/^webcal:/i, 'https:')
-  if (!URL.canParse(feedUrl)) {
+  if (!res.body) {
+    return { feedUrl, status: res.status, ok: res.ok, headers: res.headers, body: null, emptyBody: true, tooLarge: false }
+  }
+  const body = await readCapped(res, MAX_ICS_BYTES)
+  return {
+    feedUrl,
+    status: res.status,
+    ok: res.ok,
+    headers: res.headers,
+    body,
+    emptyBody: false,
+    tooLarge: body === null
+  }
+}
+
+/** Tests a read-only ICS calendar feed URL using the same loader and parser as sync. */
+export async function testIcsFeedConnection(
+  rawFeedUrl: string,
+  opts?: { timeoutMs?: number }
+): Promise<IcsFeedTestResult> {
+  const trimmed = rawFeedUrl.trim()
+  if (!trimmed) return { ok: true, eventCount: 0 }
+  const normalizedUrl = normalizeIcsFeedUrl(trimmed)
+  if (!normalizedUrl) {
     return { ok: false, error: 'Calendar feed address is not a valid web address.' }
   }
+  const feedUrl = normalizedUrl.replace(/^webcal:/i, 'https:')
+  if (!/^https:\/\//i.test(feedUrl) || !URL.canParse(feedUrl)) {
+    return { ok: false, error: 'Calendar feed address must use https:// or webcal://.' }
+  }
   try {
-    const feedHost = new URL(feedUrl).hostname
-    const res = await fetchChecked(
-      feedUrl,
-      { signal: AbortSignal.timeout(ICS_FETCH_TIMEOUT_MS) },
-      async (url) => isPublicHttps(url) && (url.hostname === feedHost || (await resolvesPublicly(url.hostname)))
-    )
-    if (!res.ok) {
-      return { ok: false, error: `Calendar feed returned HTTP ${res.status}.` }
+    const fetched = await fetchIcsFeedResource(normalizedUrl, { timeoutMs: opts?.timeoutMs })
+    if (!fetched.ok) {
+      if (fetched.status === 401 || fetched.status === 403) {
+        return { ok: false, error: 'The calendar feed requires sign-in or a private link. Check the link from your calendar provider.' }
+      }
+      if (fetched.status === 404) {
+        return { ok: false, error: 'No calendar feed was found at this web address. Check the link and try again.' }
+      }
+      return { ok: false, error: `Calendar feed returned HTTP ${fetched.status}. Check the link and try again.` }
     }
-    const body = await readCapped(res, MAX_ICS_BYTES)
-    if (!body) {
-      return { ok: false, error: 'Calendar feed is too large to read.' }
+    if (fetched.emptyBody) {
+      return { ok: false, error: 'The calendar feed returned an empty reply.' }
     }
-    if (!/BEGIN:VCALENDAR/i.test(body.toString('utf8'))) {
+    if (fetched.tooLarge || !fetched.body) {
+      return { ok: false, error: 'The calendar feed is too large to read.' }
+    }
+    const text = fetched.body.toString('utf8')
+    if (!/^\s*BEGIN:VCALENDAR/i.test(text.slice(0, 1024))) {
       return { ok: false, error: 'This web address did not return a calendar (.ics) file.' }
     }
-    return { ok: true }
+    const ical = getIcal()
+    const comp = new ical.Component(ical.parse(text))
+    const calNameRaw = comp.getFirstPropertyValue('x-wr-calname')
+    const calendarName = typeof calNameRaw === 'string' ? calNameRaw.trim() || undefined : undefined
+    const eventCount = comp.getAllSubcomponents('vevent').length
+    return { ok: true, calendarName, eventCount, normalizedUrl }
   } catch (err) {
     const raw = err instanceof Error ? err.message : String(err)
-    if (/timed? ?out|abort/i.test(raw)) {
-      return { ok: false, error: 'The calendar feed did not answer in time.' }
+    const cause =
+      err instanceof Error && err.cause instanceof Error
+        ? err.cause.message
+        : err instanceof Error && err.cause
+          ? String(err.cause)
+          : ''
+    const combined = `${raw} ${cause}`
+    if (/timed? ?out|abort/i.test(combined)) {
+      return { ok: false, error: 'The calendar feed did not answer in time. Try again or check the link.' }
     }
-    if (/refused|redirect/i.test(raw)) {
-      return { ok: false, error: 'This calendar feed address is not allowed.' }
+    if (/refused|redirect/i.test(combined)) {
+      return { ok: false, error: 'This calendar feed address is not allowed. Use a public https:// or webcal:// link.' }
     }
-    return { ok: false, error: 'Could not read the calendar feed.' }
+    if (/certificate|self[- ]signed|\btls\b|\bssl\b|UNABLE_TO_VERIFY|CERT_/i.test(combined)) {
+      return { ok: false, error: 'The calendar feed server’s security certificate is not trusted.' }
+    }
+    if (/ENOTFOUND|EAI_AGAIN/i.test(combined)) {
+      return { ok: false, error: 'The calendar feed server name could not be found. Check the link.' }
+    }
+    if (/invalid|parse|unexpected|ical/i.test(combined)) {
+      return { ok: false, error: 'This web address did not return a valid calendar (.ics) file.' }
+    }
+    return { ok: false, error: 'Could not read the calendar feed. Check the web address and try again.' }
   }
+}
+
+function formatCalendarNames(names: string[]): string {
+  if (names.length === 0) return ''
+  if (names.length <= 3) return ` (${names.join(', ')})`
+  return ` (${names.slice(0, 3).join(', ')}, and ${names.length - 3} more)`
+}
+
+/**
+ * Checks an account's configured CalDAV address and/or ICS feed in parallel and formats a plain-English result.
+ * An account with neither address reports that its calendar is kept on this computer.
+ */
+export async function checkAccountCalendar(
+  account: Account,
+  secrets: SecretStore,
+  opts?: {
+    checkCalDav?: boolean
+    checkIcs?: boolean
+    timeoutMs?: number
+    testCalDav?: typeof testCalDavConnection
+    testIcs?: typeof testIcsFeedConnection
+  }
+): Promise<AccountCheckResult> {
+  const hasCalDav = Boolean(account.caldavUrl?.trim())
+  const hasIcs = Boolean(account.icsFeedUrl?.trim())
+  if (!hasCalDav && !hasIcs) {
+    return { part: 'calendar', status: 'local', summary: 'Calendar is kept on this computer' }
+  }
+
+  const runCalDav = hasCalDav && opts?.checkCalDav !== false
+  const runIcs = hasIcs && opts?.checkIcs !== false
+  const calDavFn = opts?.testCalDav ?? testCalDavConnection
+  const icsFn = opts?.testIcs ?? testIcsFeedConnection
+
+  const [calRes, icsRes] = await Promise.all([
+    runCalDav ? calDavFn(account, secrets, { timeoutMs: opts?.timeoutMs }) : Promise.resolve(null),
+    runIcs && account.icsFeedUrl ? icsFn(account.icsFeedUrl, { timeoutMs: opts?.timeoutMs }) : Promise.resolve(null)
+  ])
+
+  const failures: string[] = []
+  if (calRes && !calRes.ok) failures.push(calRes.error)
+  if (icsRes && !icsRes.ok) failures.push(icsRes.error)
+  if (failures.length > 0) {
+    return {
+      part: 'calendar',
+      status: 'error',
+      summary: failures.join(' ')
+    }
+  }
+
+  if (calRes && calRes.ok) {
+    const names = calRes.calendarNames
+    const icsSuffix = icsRes && icsRes.ok
+      ? icsRes.calendarName
+        ? ` and feed (${icsRes.calendarName})`
+        : ' and 1 calendar feed'
+      : ''
+    if (calRes.calendarCount === 0) {
+      return {
+        part: 'calendar',
+        status: 'ok',
+        summary: `Calendar connected: no calendars yet (EveryBox will create one when you add an event)${icsSuffix}`,
+        calendars: []
+      }
+    }
+    const noun = calRes.calendarCount === 1 ? 'calendar' : 'calendars'
+    return {
+      part: 'calendar',
+      status: 'ok',
+      summary: `Calendar connected: ${calRes.calendarCount} ${noun}${formatCalendarNames(names)}${icsSuffix}`,
+      calendars: names
+    }
+  }
+
+  if (icsRes && icsRes.ok) {
+    const label = icsRes.calendarName ? ` (${icsRes.calendarName})` : ''
+    return {
+      part: 'calendar',
+      status: 'ok',
+      summary: `Calendar connected: 1 calendar feed${label}`,
+      calendars: icsRes.calendarName ? [icsRes.calendarName] : []
+    }
+  }
+
+  return { part: 'calendar', status: 'local', summary: 'Calendar is kept on this computer' }
 }
 
 type CalendarRow = Omit<CalendarEvent, 'accountColor' | 'accountEmail'>
@@ -965,8 +1224,8 @@ export async function syncImapAccountCalendars(
   // name; it cannot send the request on to another name there.
   if (account.icsFeedUrl) {
     try {
-      const feedUrl = account.icsFeedUrl.trim().replace(/^webcal:/i, 'https:')
-      const feedHost = new URL(feedUrl).hostname
+      const normalizedFeed = normalizeIcsFeedUrl(account.icsFeedUrl) || account.icsFeedUrl.trim()
+      const feedUrl = normalizedFeed.replace(/^webcal:/i, 'https:')
       const feedKey = `${account.id}|ics-feed`
       const prevIcs = readIcsSyncState(db, account.id)
       const hasFreshCache =
@@ -985,17 +1244,10 @@ export async function syncImapAccountCalendars(
         if (prevIcs?.lastModified) condHeaders['If-Modified-Since'] = prevIcs.lastModified
       }
 
-      const res = await fetchChecked(
-        feedUrl,
-        {
-          signal: AbortSignal.timeout(ICS_FETCH_TIMEOUT_MS),
-          ...(Object.keys(condHeaders).length > 0 ? { headers: condHeaders } : {})
-        },
-        async (url) => isPublicHttps(url) && (url.hostname === feedHost || (await resolvesPublicly(url.hostname)))
-      )
-      if (res.status === 304 && hasFreshCache) {
-        const nextEtag = res.headers?.get('etag') || prevIcs!.etag
-        const nextLastMod = res.headers?.get('last-modified') || prevIcs!.lastModified
+      const fetched = await fetchIcsFeedResource(normalizedFeed, { headers: condHeaders })
+      if (fetched.status === 304 && hasFreshCache) {
+        const nextEtag = fetched.headers?.get('etag') || prevIcs!.etag
+        const nextLastMod = fetched.headers?.get('last-modified') || prevIcs!.lastModified
         if (nextEtag !== prevIcs!.etag || nextLastMod !== prevIcs!.lastModified) {
           writeIcsSyncState(db, account.id, {
             ...prevIcs!,
@@ -1003,66 +1255,64 @@ export async function syncImapAccountCalendars(
             lastModified: nextLastMod
           })
         }
-      } else if (!res.ok) {
+      } else if (!fetched.ok) {
         errors.push({
           source: 'ics',
-          error: `ICS feed request failed (HTTP ${res.status})`
+          error: `ICS feed request failed (HTTP ${fetched.status})`
         })
-      } else if (!res.body) {
+      } else if (fetched.emptyBody) {
         errors.push({
           source: 'ics',
           error: 'ICS feed returned an empty response.'
         })
+      } else if (fetched.tooLarge || !fetched.body) {
+        errors.push({
+          source: 'ics',
+          error: 'ICS feed exceeds the 5 MB size limit.'
+        })
       } else {
-        const body = await readCapped(res, MAX_ICS_BYTES)
-        if (!body) {
-          errors.push({
-            source: 'ics',
-            error: 'ICS feed exceeds the 5 MB size limit.'
-          })
+        const body = fetched.body
+        const sha256 = createHash('sha256').update(body).digest('hex')
+        if (hasFreshCache && sha256 === prevIcs!.sha256) {
+          const nextEtag = fetched.headers?.get('etag') || prevIcs!.etag
+          const nextLastMod = fetched.headers?.get('last-modified') || prevIcs!.lastModified
+          if (nextEtag !== prevIcs!.etag || nextLastMod !== prevIcs!.lastModified) {
+            writeIcsSyncState(db, account.id, {
+              ...prevIcs!,
+              etag: nextEtag,
+              lastModified: nextLastMod
+            })
+          }
         } else {
-          const sha256 = createHash('sha256').update(body).digest('hex')
-          if (hasFreshCache && sha256 === prevIcs!.sha256) {
-            const nextEtag = res.headers?.get('etag') || prevIcs!.etag
-            const nextLastMod = res.headers?.get('last-modified') || prevIcs!.lastModified
-            if (nextEtag !== prevIcs!.etag || nextLastMod !== prevIcs!.lastModified) {
+          const text = body.toString('utf8')
+          const budget = { ...newServerBudget(), readFirst: leftForNextSync.get(feedKey) }
+          const rows = readIcsRows(text, account, 'ics-feed', `${account.name} Feed`, 'ics', true, budget)
+          // The feed is the whole calendar, so each fetch replaces every stored row of it. An answer that is no
+          // calendar (a sign-in page on hotel Wi-Fi) or only part of one leaves the stored copy alone.
+          if (/^\s*BEGIN:VCALENDAR/i.test(text.slice(0, 1024)) && !budget.unreadable) {
+            db.replaceCalendarEvents(account.id, 'ics-feed', 0, () => storeCalendarRows(db, rows), { remoteIds: [...budget.unread] })
+            leftForNextSync.set(feedKey, new Set([...budget.unread].filter((uid) => !budget.begun.has(uid))))
+            synced += rows.length
+            icsChanged = true
+            if (budget.cutShort || budget.unread.size > 0) {
+              clearIcsSyncState(db, account.id)
+              if (budget.cutShort) {
+                errors.push({ source: 'ics', error: 'This calendar feed has more events than EveryBox can read at once. Some were left out.' })
+              }
+            } else {
               writeIcsSyncState(db, account.id, {
-                ...prevIcs!,
-                etag: nextEtag,
-                lastModified: nextLastMod
+                feedUrl,
+                sha256,
+                etag: fetched.headers?.get('etag') || undefined,
+                lastModified: fetched.headers?.get('last-modified') || undefined,
+                lastFullSyncAt: now
               })
             }
           } else {
-            const text = body.toString('utf8')
-            const budget = { ...newServerBudget(), readFirst: leftForNextSync.get(feedKey) }
-            const rows = readIcsRows(text, account, 'ics-feed', `${account.name} Feed`, 'ics', true, budget)
-            // The feed is the whole calendar, so each fetch replaces every stored row of it. An answer that is no
-            // calendar (a sign-in page on hotel Wi-Fi) or only part of one leaves the stored copy alone.
-            if (/^\s*BEGIN:VCALENDAR/i.test(text.slice(0, 1024)) && !budget.unreadable) {
-              db.replaceCalendarEvents(account.id, 'ics-feed', 0, () => storeCalendarRows(db, rows), { remoteIds: [...budget.unread] })
-              leftForNextSync.set(feedKey, new Set([...budget.unread].filter((uid) => !budget.begun.has(uid))))
-              synced += rows.length
-              icsChanged = true
-              if (budget.cutShort || budget.unread.size > 0) {
-                clearIcsSyncState(db, account.id)
-                if (budget.cutShort) {
-                  errors.push({ source: 'ics', error: 'This calendar feed has more events than EveryBox can read at once. Some were left out.' })
-                }
-              } else {
-                writeIcsSyncState(db, account.id, {
-                  feedUrl,
-                  sha256,
-                  etag: res.headers?.get('etag') || undefined,
-                  lastModified: res.headers?.get('last-modified') || undefined,
-                  lastFullSyncAt: now
-                })
-              }
-            } else {
-              errors.push({
-                source: 'ics',
-                error: 'ICS feed did not return a valid iCalendar file.'
-              })
-            }
+            errors.push({
+              source: 'ics',
+              error: 'ICS feed did not return a valid iCalendar file.'
+            })
           }
         }
       }
@@ -1331,7 +1581,9 @@ export async function updateCalDavMeeting(
 }
 
 // A server also lists collections for tasks and notes
-const holdsEvents = (c: { components?: string[] }): boolean => !c.components?.length || c.components.includes('VEVENT')
+function holdsEvents(c: { components?: string[] }): boolean {
+  return !c.components?.length || c.components.includes('VEVENT')
+}
 
 export async function createCalDavEvent(
   account: Account,
@@ -1348,7 +1600,7 @@ export async function createCalDavEvent(
   // A new account at some providers has a calendar address but no calendar in it yet
   const home =
     calendars.length === 0
-      ? (await client.createAccount({ account: { serverUrl: account.caldavUrl!.trim(), accountType: 'caldav' } })).homeUrl
+      ? (await client.createAccount({ account: { serverUrl: normalizeCalDavUrl(account.caldavUrl) || account.caldavUrl!.trim(), accountType: 'caldav' } })).homeUrl
       : undefined
   if (home) {
     await client.makeCalendar({ url: new URL('calendar/', home.endsWith('/') ? home : `${home}/`).href, props: { displayname: 'Calendar' } })

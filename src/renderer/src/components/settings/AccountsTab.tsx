@@ -1,15 +1,16 @@
 import React, { useEffect, useRef, useState } from 'react'
-import { Check, ChevronDown, ChevronRight, ExternalLink, Pencil, RotateCcw, Trash2, Upload } from 'lucide-react'
+import { Check, ChevronDown, ChevronRight, ExternalLink, Pencil, RotateCcw, Trash2, Upload, X } from 'lucide-react'
 import { AccountBadge, isCustomAccountIcon, resizeImageFileToIconDataUrl } from '../AccountIcon'
 import { AddAccountForm } from '../AddAccountForm'
 import { EditAccountForm } from '../EditAccountForm'
+import { AccountCheckList } from '../MailServerFields'
 import {
   extractPlainTextFromHtml,
   isAccountSignatureEnabled,
   plainTextToRichHtml,
   sanitizeRichHtml
 } from '../../utils/composerHtml'
-import type { Account, AppSettings } from '../../../../shared/types'
+import type { Account, AccountCheckResult, AppSettings } from '../../../../shared/types'
 import { ToggleSwitch } from './ToggleSwitch'
 import type { ShowToastFn, UpdateAndSaveFn } from './types'
 
@@ -46,6 +47,10 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({
   showToast
 }) => {
   const [editingAccountId, setEditingAccountId] = useState<string | null>(initialEditAccountId ?? null)
+  const [lastEditResult, setLastEditResult] = useState<{
+    email: string
+    checks: AccountCheckResult[]
+  } | null>(null)
   // Developer self-setup disclosure (always closed by default unless explicitly requested)
   const [showSelfSetup, setShowSelfSetup] = useState(initialSection === 'developer')
   const [importingOAuthJson, setImportingOAuthJson] = useState(false)
@@ -72,6 +77,7 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({
   const editingAccount = editingAccountId ? accounts.find((a) => a.id === editingAccountId && !a.isDemo) || null : null
 
   const openAccountEditor = (accountId: string) => {
+    setLastEditResult(null)
     setEditingAccountId(accountId)
     requestAnimationFrame(() => {
       editAccountRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })
@@ -191,9 +197,41 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({
             settings={draft}
             onBeforeOAuth={() => updateAndSave(draft)}
             onClose={() => setEditingAccountId(null)}
+            onSaved={(info) => {
+              if (info.checks && info.checks.length > 0) {
+                setLastEditResult({ email: info.email, checks: info.checks })
+              }
+            }}
             refreshAll={refreshAll}
             showToast={showToast}
           />
+        </div>
+      )}
+
+      {/* Confirmation checks shown right after saving an account edit */}
+      {!editingAccount && lastEditResult && (
+        <div
+          data-testid="edit-account-saved-checks"
+          role="status"
+          aria-live="polite"
+          className="rounded-xl border px-4 py-3"
+          style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-strong)' }}
+        >
+          <div className="mb-2 flex items-center justify-between gap-2">
+            <span className="text-[12.5px] font-semibold" style={{ color: 'var(--text-primary)' }}>
+              Updated settings for {lastEditResult.email}
+            </span>
+            <button
+              type="button"
+              onClick={() => setLastEditResult(null)}
+              aria-label="Dismiss status"
+              className="rounded p-1 transition hover:bg-[var(--bg-hover)]"
+              style={{ color: 'var(--text-muted)' }}
+            >
+              <X size={13} />
+            </button>
+          </div>
+          <AccountCheckList checks={lastEditResult.checks} />
         </div>
       )}
 
@@ -320,6 +358,11 @@ export const AccountsTab: React.FC<AccountsTabProps> = ({
                     <div className="text-[12px]" style={{ color: 'var(--text-secondary)' }}>
                       {a.email}
                     </div>
+                    {!a.isDemo && a.provider === 'imap' && !a.caldavUrl && !a.icsFeedUrl && (
+                      <div className="mt-0.5 text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                        Calendar kept on this computer
+                      </div>
+                    )}
                     {a.syncError && (
                       <div
                         className="mt-0.5 max-w-[360px] truncate text-[11px]"
