@@ -1155,6 +1155,9 @@ export class SyncManager {
       // Save locally into Sent for demo testing
       const msgId = `demo-sent-${Date.now()}`
       const threadId = payload.threadId || `${account.id}|${msgId}`
+      if (payload.draftRemoteId && this.db.hasDraftMessage(account.id, payload.draftRemoteId)) {
+        this.db.removeLocalMessagesByRemoteIds(account.id, [payload.draftRemoteId], 'drafts')
+      }
       this.db.upsertMessageAndThread(
         {
           id: msgId,

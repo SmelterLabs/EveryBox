@@ -303,6 +303,8 @@ interface AppState {
   settingsInitialSection: 'add' | 'gmail' | 'microsoft' | 'imap' | 'outlook' | 'developer' | null
   settingsEditAccountId: string | null
   composer: ComposerState
+  /** Saved drafts on their way out, by draftSendKey: still within Undo, or handed to the mail server */
+  draftSends: Record<string, 'waiting' | 'sending'>
   toast: {
     id: number
     message: string
@@ -492,10 +494,12 @@ interface AppState {
   performUndo: () => Promise<boolean>
   queueSendWithUndo: (
     payload: SendEmailPayload,
-    draftRestore: Partial<ComposerState>,
+    /** What the composer reopens with when the send is undone or fails; null for a saved draft, which stays in Drafts */
+    draftRestore: Partial<ComposerState> | null,
     delaySeconds: number,
     autosaveKey?: string
   ) => void
+  cancelDraftSend: (key: string) => void
   flushPendingUndoSends: () => Promise<void>
   retryFailedRemoteMutation: (id?: string) => Promise<void>
   dismissFailedRemoteMutation: (id?: string) => Promise<void>
@@ -1278,8 +1282,12 @@ interface PendingUndoSendJob {
   timerId: number | null
   undoId: number | null
   settled: boolean
+  draftKey: string | null
+  draftRestore: Partial<ComposerState> | null
   flush: () => Promise<void>
+  undo: () => Promise<void>
 }
+export const draftSendKey = (accountId: string, draftRemoteId: string): string => `${accountId}|${draftRemoteId}`
 const pendingUndoSends = new Map<number, PendingUndoSendJob>()
 let nextUndoSendJobId = 1
 // Autosaves of messages now being sent or put in Drafts, with the number under way for each
@@ -1607,6 +1615,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
   toast: null,
   undoStack: [],
+  draftSends: {},
   isSyncing: false,
   accountSyncProgress: {},
   appVersion: '',
@@ -3954,6 +3963,18 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   openComposer: (partial) => {
+    const sendKey = partial?.accountId && partial.draftRemoteId ? draftSendKey(partial.accountId, partial.draftRemoteId) : ''
+    const sending = get().draftSends[sendKey]
+    if (sending) {
+      // Edited while on its way, the same message could go out twice
+      const job = Array.from(pendingUndoSends.values()).find((j) => j.draftKey === sendKey)
+      if (sending === 'sending' || !job) {
+        get().showToast('This draft is already being sent', undefined, 3000)
+        return
+      }
+      void job.undo()
+      if (job.draftRestore) return
+    }
     const current = get().composer
     if (current.open && current.minimized) {
       if (isSameComposerDraft(current, partial)) {
@@ -4107,6 +4128,16 @@ export const useAppStore = create<AppState>((set, get) => ({
     const jobId = nextUndoSendJobId++
     const queuedAt = Date.now()
     const releaseAutosave = holdAutosave(autosaveKey)
+    const draftKey = payload.draftRemoteId ? draftSendKey(payload.accountId, payload.draftRemoteId) : null
+    const markDraft = (state: 'waiting' | 'sending' | null): void => {
+      if (!draftKey) return
+      set((s) => {
+        const draftSends = { ...s.draftSends }
+        if (state) draftSends[draftKey] = state
+        else delete draftSends[draftKey]
+        return { draftSends }
+      })
+    }
 
     if (!beforeUnloadUndoSendHooked && typeof window !== 'undefined') {
       beforeUnloadUndoSendHooked = true
@@ -4115,23 +4146,43 @@ export const useAppStore = create<AppState>((set, get) => ({
       })
     }
 
+    // Ends the wait, once: after this the message is either sent or cancelled
+    const settle = (): boolean => {
+      if (job.settled) return false
+      job.settled = true
+      if (job.timerId !== null) {
+        window.clearTimeout(job.timerId)
+        job.timerId = null
+      }
+      if (job.undoId !== null) {
+        get().removeUndo(job.undoId)
+        job.undoId = null
+      }
+      pendingUndoSends.delete(jobId)
+      return true
+    }
+
     const job: PendingUndoSendJob = {
       id: jobId,
       timerId: null,
       undoId: null,
       settled: false,
+      draftKey,
+      draftRestore,
+      undo: async () => {
+        if (!settle()) return
+        markDraft(null)
+        releaseAutosave()
+        if (draftRestore) get().openComposer(draftRestore)
+        get().showToast(
+          draftRestore ? 'Send cancelled — draft restored' : 'Send cancelled. The draft is still in Drafts.',
+          undefined,
+          3000
+        )
+      },
       flush: async () => {
-        if (job.settled) return
-        job.settled = true
-        if (job.timerId !== null) {
-          window.clearTimeout(job.timerId)
-          job.timerId = null
-        }
-        if (job.undoId !== null) {
-          get().removeUndo(job.undoId)
-          job.undoId = null
-        }
-        pendingUndoSends.delete(jobId)
+        if (!settle()) return
+        markDraft('sending')
 
         const res = await window.glassmail
           .sendEmail(payload)
@@ -4146,8 +4197,19 @@ export const useAppStore = create<AppState>((set, get) => ({
         }
         releaseAutosave()
         if (res.ok) {
-          await get().refreshAll()
+          // The draft counts as being sent until the refreshed list no longer has it
+          await get().refreshAll().finally(() => markDraft(null))
           get().showToast('Message sent', undefined, 3000)
+          return
+        }
+        markDraft(null)
+
+        if (!draftRestore) {
+          get().showToast(
+            res.maybeSent ? res.error! : `Your message was not sent and is still in Drafts. ${res.error || ''}`.trim(),
+            undefined,
+            20_000
+          )
           return
         }
 
@@ -4207,6 +4269,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
 
     pendingUndoSends.set(jobId, job)
+    markDraft('waiting')
 
     if (ms === 0) {
       void job.flush()
@@ -4220,22 +4283,16 @@ export const useAppStore = create<AppState>((set, get) => ({
 
     job.undoId = get().showToast(
       `Sending message…`,
-      async () => {
-        if (job.settled) return
-        job.settled = true
-        if (job.timerId !== null) {
-          window.clearTimeout(job.timerId)
-          job.timerId = null
-        }
-        job.undoId = null
-        pendingUndoSends.delete(jobId)
-        releaseAutosave()
-        get().openComposer(draftRestore)
-        get().showToast('Send cancelled — draft restored', undefined, 3000)
-      },
+      job.undo,
       ms,
       { expiresAt: Date.now() + ms, selfToast: true }
     )
+  },
+
+  cancelDraftSend: (key) => {
+    void Array.from(pendingUndoSends.values())
+      .find((job) => job.draftKey === key)
+      ?.undo()
   },
 
   flushPendingUndoSends: async () => {

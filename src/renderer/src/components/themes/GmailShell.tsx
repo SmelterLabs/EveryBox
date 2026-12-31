@@ -46,6 +46,8 @@ import { plainTextToSafeHtml } from '../../utils/sanitizeHtml'
 import { AttachmentBar } from '../AttachmentBar'
 import { MessageFolderPill } from '../MessageFolderPill'
 import { isOpenDraft, latestMessageIndex } from '../../utils/messageFolder'
+import { draftComposerState } from '../../utils/savedDraft'
+import { DraftSendControls } from '../DraftSendControls'
 import { CalendarView } from '../CalendarView'
 import { ErrorBoundary } from '../ErrorBoundary'
 import { TriageView } from '../TriageView'
@@ -59,7 +61,6 @@ import { getArrivingAccounts, MailArrivingBanner, MailArrivingEmptyState } from 
 import { RunningVersionBadge, UpdateAvailableButton, UpdateProgressBanner } from '../UpdateControls'
 import { SearchBarInput } from '../SearchBarInput'
 import { AISetupCard, isAIUnconfigured } from '../AISetupCard'
-import { isComposerBodyEmpty } from '../../utils/composerHtml'
 import { AIDraftCard, buildAIDraftSendPayload, draftedFor } from '../AIDraftCard'
 import { AccountBadge } from '../AccountIcon'
 import { buildReplyComposerState, messageToAnswer } from '../../utils/replyHelper'
@@ -406,7 +407,6 @@ export const GmailShell: React.FC<{
     pendingDraftThreadId,
     clearPendingDraft,
     dismissPreDraft,
-    openConfirm,
     queueSendWithUndo
   } = useAppStore(
     useShallow((s) => ({
@@ -466,7 +466,6 @@ export const GmailShell: React.FC<{
       pendingDraftThreadId: s.pendingDraftThreadId,
       clearPendingDraft: s.clearPendingDraft,
       dismissPreDraft: s.dismissPreDraft,
-      openConfirm: s.openConfirm,
       queueSendWithUndo: s.queueSendWithUndo
     }))
   )
@@ -625,78 +624,6 @@ export const GmailShell: React.FC<{
     if (loadingDraft) draftCardRef.current?.scrollIntoView({ block: 'nearest', behavior: 'auto' })
   }, [selectedThread?.id, loadingDraft])
 
-  const buildDraftComposerState = (detail: ThreadDetail, msg: Message) => ({
-    mode: (detail.messages.length > 1 ? 'reply' : 'new') as 'reply' | 'new',
-    accountId: detail.accountId,
-    to: msg.to.map((p) => p.email).filter(Boolean).join(', '),
-    cc: msg.cc.map((p) => p.email).filter(Boolean).join(', '),
-    bcc: msg.bcc.map((p) => p.email).filter(Boolean).join(', '),
-    subject: msg.subject || detail.subject,
-    body: msg.bodyText || '',
-    bodyHtml: msg.bodyHtml || undefined,
-    replyToThreadId: detail.messages.length > 1 ? detail.id : undefined,
-    replyToMessageId: detail.messages.length > 1 ? messageToAnswer(detail.messages)?.messageIdHeader : undefined,
-    draftThreadId: detail.messages.length === 1 ? detail.id : undefined,
-    draftRemoteId: msg.remoteId,
-    attachments: msg.attachments
-      .filter((a) => !a.isInline)
-      .map((a) => ({
-        id: a.id,
-        filename: a.filename,
-        mimeType: a.mimeType,
-        size: a.size,
-        localPath: a.localPath,
-        remoteMessageId: msg.remoteId,
-        remoteAttachmentId: a.remoteAttachmentId
-      }))
-  })
-
-  const openDraftInComposer = (detail: ThreadDetail, msg: Message) => {
-    openComposer(buildDraftComposerState(detail, msg))
-  }
-
-  const sendDraftDirectly = (detail: ThreadDetail, msg: Message) => {
-    const to = msg.to.map((p) => p.email.trim()).filter((e) => e.includes('@'))
-    if (to.length === 0) {
-      openDraftInComposer(detail, msg)
-      showToast('Add a recipient before sending', undefined, 3000)
-      return
-    }
-    const draftRestore = buildDraftComposerState(detail, msg)
-    const payload = {
-      accountId: detail.accountId,
-      to,
-      cc: msg.cc.map((p) => p.email.trim()).filter((e) => e.includes('@')),
-      bcc: msg.bcc.map((p) => p.email.trim()).filter((e) => e.includes('@')),
-      subject: msg.subject || detail.subject || '(No subject)',
-      bodyHtml: msg.bodyHtml || plainTextToSafeHtml(msg.bodyText || ''),
-      bodyText: msg.bodyText || '',
-      threadId: detail.messages.length > 1 ? detail.id : undefined,
-      replyToMessageId: draftRestore.replyToMessageId,
-      draftThreadId: detail.messages.length === 1 ? detail.id : undefined,
-      draftRemoteId: msg.remoteId,
-      attachments: draftRestore.attachments
-    }
-    const isForwardDraft = /^\s*fwd:/i.test(payload.subject)
-    if (
-      isComposerBodyEmpty(msg.bodyHtml, msg.bodyText) &&
-      !isForwardDraft &&
-      draftRestore.attachments.length === 0
-    ) {
-      openConfirm({
-        title: 'Send this message without any text?',
-        description: 'You have not written anything in the message yet.',
-        confirmLabel: 'Send without text',
-        cancelLabel: 'Cancel',
-        onConfirm: () => {
-          queueSendWithUndo(payload, draftRestore, settings?.undoSendSeconds ?? 5)
-        }
-      })
-      return
-    }
-    queueSendWithUndo(payload, draftRestore, settings?.undoSendSeconds ?? 5)
-  }
-
   const startSplitResize = (e: React.MouseEvent) => {
     e.preventDefault()
     const startX = e.clientX
@@ -797,7 +724,7 @@ export const GmailShell: React.FC<{
         const msg =
           [...(detail?.messages || [])].reverse().find(isOpenDraft)
         if (detail && msg) {
-          openDraftInComposer(detail, msg)
+          openComposer(draftComposerState(detail, msg))
           return
         }
       }
@@ -1529,32 +1456,26 @@ export const GmailShell: React.FC<{
                               &lt;{m.from.email}&gt;
                             </span>
                             {isOpenDraft(m) ? (
-                              <>
-                                <span
-                                  className="rounded-full px-2 py-0.5 text-[10.5px] font-semibold"
-                                  style={{ background: 'rgba(229, 83, 75, 0.14)', color: 'var(--danger)' }}
-                                >
-                                  Unsent Draft
-                                </span>
-                                {m.to.some((p) => p.email?.includes('@')) && (
-                                  <button
-                                    type="button"
-                                    onClick={() => sendDraftDirectly(selectedThread, m)}
-                                    className="inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[10.5px] font-semibold text-white transition hover:opacity-90"
-                                    style={{ background: g.blue }}
-                                  >
-                                    Send Draft
-                                  </button>
-                                )}
-                                <button
-                                  type="button"
-                                  onClick={() => openDraftInComposer(selectedThread, m)}
-                                  className="inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[10.5px] font-semibold transition hover:opacity-90"
-                                  style={{ borderColor: g.border, color: g.text }}
-                                >
-                                  Edit &amp; Send
-                                </button>
-                              </>
+                              <DraftSendControls
+                                thread={selectedThread}
+                                draft={m}
+                                editLabel="Edit & Send"
+                                iconSize={10}
+                                pill={{
+                                  className: 'rounded-full px-2 py-0.5 text-[10.5px] font-semibold',
+                                  style: { background: 'rgba(229, 83, 75, 0.14)', color: 'var(--danger)' }
+                                }}
+                                primary={{
+                                  className:
+                                    'inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[10.5px] font-semibold text-white transition hover:opacity-90',
+                                  style: { background: g.blue }
+                                }}
+                                secondary={{
+                                  className:
+                                    'inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[10.5px] font-semibold transition hover:opacity-90',
+                                  style: { borderColor: g.border, color: g.text }
+                                }}
+                              />
                             ) : (
                               isMulti &&
                               isLatest && (
