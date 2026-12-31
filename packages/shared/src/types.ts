@@ -1213,6 +1213,8 @@ export interface CalendarRsvpResult {
   ok: boolean
   eventId?: string
   error?: string
+  /** The answer was sent, but the meeting could not be put on the calendar */
+  calendarError?: string
 }
 
 export interface CreateCalendarEventPayload {
@@ -1226,6 +1228,10 @@ export interface CreateCalendarEventPayload {
   allDay: boolean
   attendees?: string[]
   sendUpdates?: 'all' | 'none'
+  /** An iCalendar rule without its name, such as FREQ=WEEKLY */
+  recurrence?: string
+  /** The zone whose clock a repeated event follows, such as America/Chicago */
+  timeZone?: string
 }
 
 export interface UpdateCalendarEventPayload {

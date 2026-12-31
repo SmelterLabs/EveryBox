@@ -26,6 +26,7 @@ import {
   X
 } from 'lucide-react'
 import {
+  holdAutosave,
   isAutosaveBeingSent,
   registerComposerDirtyCheck,
   registerComposerFlush,
@@ -217,9 +218,10 @@ async function loadAutosave(key: string, accountId?: string): Promise<SavedDraft
   }
 }
 
-function persistAutosave(key: string, snap: SavedDraftSnapshot): void {
-  if (!snap.accountId) return
-  void saveComposerAutosaveOptimized(
+/** Resolves to the time the text was stored under. */
+function persistAutosave(key: string, snap: SavedDraftSnapshot): Promise<number> {
+  if (!snap.accountId) return Promise.resolve(Date.now())
+  return saveComposerAutosaveOptimized(
     key,
     {
       accountId: snap.accountId,
@@ -234,9 +236,9 @@ function persistAutosave(key: string, snap: SavedDraftSnapshot): void {
       restoredQuotedHtml: snap.restoredQuotedHtml
     },
     window.glassmail.saveComposerAutosave
-  ).catch(() => {
-    // ignore persistence errors
-  })
+  )
+    .then((res) => res?.updatedAt ?? Date.now())
+    .catch(() => Date.now())
 }
 
 function clearAutosave(key: string, accountId?: string): void {
@@ -1028,7 +1030,7 @@ const ComposerDialog: React.FC<{
       const currentHtml = readBodyHtml()
       const currentText = readBodyText()
       const latest = latestDraftFieldsRef.current
-      persistAutosave(latest.autosaveKey, {
+      void persistAutosave(latest.autosaveKey, {
         accountId: latest.accountId || latest.fallbackAccountId,
         toChips: mergeRecipients(latest.toChips, latest.toInput),
         ccChips: mergeRecipients(latest.ccChips, latest.ccInput),
@@ -1192,23 +1194,18 @@ const ComposerDialog: React.FC<{
     }
   }
 
-  // Flush current dirty draft to Drafts folder when switching away from a minimized draft
-  const flushDraftRef = useRef<() => { saved: boolean }>(() => ({ saved: false }))
-  flushDraftRef.current = () => {
-    skipAutosaveRestoreKeyRef.current = autosaveKey
-    clearPendingAutosaveTimer()
-    if (!computeIsDirty()) return { saved: false }
-    const mergedTo = mergeRecipients(toChips, toInput)
-    const mergedCc = mergeRecipients(ccChips, ccInput)
-    const mergedBcc = mergeRecipients(bccChips, bccInput)
-    const flushedAutosaveKey = autosaveKey
+  // Puts the letter in Drafts while the window may already show another one
+  const saveToDrafts = (persisted: Promise<number>) => {
+    const key = autosaveKey
+    const restoreState = makeDraftRestore()
     const composed = buildComposed()
-    void window.glassmail
+    const release = holdAutosave(key)
+    const saving = window.glassmail
       .saveDraft({
         accountId: activeAccount?.id || accountId,
-        to: mergedTo,
-        cc: mergedCc,
-        bcc: mergedBcc,
+        to: mergeRecipients(toChips, toInput),
+        cc: mergeRecipients(ccChips, ccInput),
+        bcc: mergeRecipients(bccChips, bccInput),
         subject: subject || '(No subject)',
         bodyHtml: composed.bodyHtml,
         bodyText: composed.bodyText,
@@ -1218,13 +1215,58 @@ const ComposerDialog: React.FC<{
         draftRemoteId: composer.draftRemoteId,
         attachments
       })
-      .then((res) => {
-        if (res.ok) {
-          clearAutosave(flushedAutosaveKey)
-          void refreshAll()
-          if (res.localOnly) showToast(LOCAL_ONLY_SAVED, undefined, 8000)
+      .catch((err: unknown) => ({
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+        draftThreadId: undefined,
+        draftRemoteId: undefined,
+        localOnly: undefined,
+        missingFiles: undefined
+      }))
+    void saving
+      .then(async (res) => {
+        if (!res.ok) {
+          const message = `The draft was not saved. ${res.error || ''}`.trim()
+          if (useAppStore.getState().composer.open) {
+            showToast(message, async () => openComposer(restoreState), 600_000, { actionLabel: 'Open message', selfToast: true })
+          } else {
+            openComposer(restoreState)
+            showToast(message, undefined, 20_000)
+          }
+          return
+        }
+        // The letter is in Drafts now; left here, the next new message would open with it.
+        // A message begun since then shares the autosave, and its text stays.
+        const storedAt = await persisted
+        const stored = await window.glassmail.getComposerAutosave?.(key).catch(() => null)
+        if (!stored || stored.updatedAt <= storedAt) clearAutosave(key)
+        void refreshAll()
+        if (res.missingFiles?.length) {
+          showToast(`Draft saved without ${res.missingFiles.join(', ')}, which is no longer where it was.`, undefined, 20_000)
+        } else if (res.localOnly) {
+          showToast(LOCAL_ONLY_SAVED, undefined, 8000)
         }
       })
+      .finally(release)
+    // Opened again, it must be the same draft, not a second one
+    return async () => {
+      const res = await saving
+      openComposer({
+        ...restoreState,
+        // A saved reply lies in the conversation it answers, which is not the draft's to discard
+        draftThreadId: composer.replyToThreadId ? undefined : res.draftThreadId ?? restoreState.draftThreadId,
+        draftRemoteId: res.draftRemoteId ?? restoreState.draftRemoteId
+      })
+    }
+  }
+
+  // Flush current dirty draft to Drafts folder when switching away from a minimized draft
+  const flushDraftRef = useRef<() => { saved: boolean }>(() => ({ saved: false }))
+  flushDraftRef.current = () => {
+    skipAutosaveRestoreKeyRef.current = autosaveKey
+    clearPendingAutosaveTimer()
+    if (!computeIsDirty()) return { saved: false }
+    saveToDrafts(Promise.resolve(Date.now()))
     return { saved: true }
   }
 
@@ -1250,76 +1292,48 @@ const ComposerDialog: React.FC<{
     restoreComposer()
   }
 
-  // Safe close (Backdrop / X / Esc): auto-saves dirty draft so text is NEVER lost
-  const handleSafeClose = async () => {
+  // Backdrop, X, Esc and Save draft: closes at once and keeps the text in Drafts
+  const closeIntoDrafts = (evenUnchanged: boolean) => {
     clearPendingAutosaveTimer()
-    if (!computeIsDirty()) {
+    if (!evenUnchanged && !computeIsDirty()) {
       closeComposer()
       return
     }
-    const mergedTo = mergeRecipients(toChips, toInput)
-    const mergedCc = mergeRecipients(ccChips, ccInput)
-    const mergedBcc = mergeRecipients(bccChips, bccInput)
-    const currentHtml = readBodyHtml()
-    const currentText = readBodyText()
-    const snapshot: SavedDraftSnapshot = {
+    const persisted = persistAutosave(autosaveKey, {
       accountId: activeAccount?.id || accountId,
-      toChips: mergedTo,
-      ccChips: mergedCc,
-      bccChips: mergedBcc,
+      toChips: mergeRecipients(toChips, toInput),
+      ccChips: mergeRecipients(ccChips, ccInput),
+      bccChips: mergeRecipients(bccChips, bccInput),
       subject,
-      bodyHtml: currentHtml,
-      bodyText: currentText,
+      bodyHtml: readBodyHtml(),
+      bodyText: readBodyText(),
       attachments,
       quotedMessage: composer.quotedMessage,
       restoredQuotedHtml,
       savedAt: Date.now()
-    }
-    persistAutosave(autosaveKey, snapshot)
-    const restoreState = makeDraftRestore()
-    const composed = buildComposed()
+    })
+    const reopen = saveToDrafts(persisted)
     closeComposer()
-
-    // Also save to Drafts folder in background
-    void window.glassmail
-      .saveDraft({
-        accountId: activeAccount?.id || accountId,
-        to: mergedTo,
-        cc: mergedCc,
-        bcc: mergedBcc,
-        subject: subject || '(No subject)',
-        bodyHtml: composed.bodyHtml,
-        bodyText: composed.bodyText,
-        replyToMessageId: composer.replyToMessageId,
-        threadId: composer.replyToThreadId,
-        draftThreadId: composer.draftThreadId,
-        draftRemoteId: composer.draftRemoteId,
-        attachments
-      })
-      .then((res) => {
-        if (res.ok) void refreshAll()
-        if (res.localOnly) showToast(LOCAL_ONLY_SAVED, undefined, 8000)
-      })
-
-    showToast(
-      'Draft saved',
-      async () => {
-        openComposer(restoreState)
-      },
-      4500
-    )
+    showToast('Draft saved', reopen, 4500)
   }
+  const handleSafeClose = () => closeIntoDrafts(false)
 
   // Explicit Discard: clears local autosave, removes saved draft thread if present, and offers Undo restore
   const handleDiscardDraft = () => {
     clearPendingAutosaveTimer()
     const restoreState = { ...makeDraftRestore(), draftThreadId: undefined, draftRemoteId: undefined }
-    const existingDraftThreadId = composer.draftThreadId
-    const hadContent = computeIsDirty() || Boolean(existingDraftThreadId)
+    const { draftRemoteId, draftThreadId } = composer
+    const existingDraftThreadId = composer.replyToThreadId ? undefined : draftThreadId
+    const hadContent = computeIsDirty() || Boolean(draftThreadId || draftRemoteId)
     clearAutosave(autosaveKey)
     closeComposer()
     if (existingDraftThreadId) {
       void window.glassmail.deleteThreadsPermanently([existingDraftThreadId]).then(() => refreshAll())
+    } else if (draftRemoteId) {
+      void window.glassmail.discardDraft(composer.accountId || accountId, draftRemoteId).then((res) => {
+        if (!res.ok) showToast(res.error || 'The draft could not be removed.', undefined, 10_000)
+        void refreshAll()
+      })
     }
     if (hadContent) {
       showToast(
@@ -1477,52 +1491,6 @@ const ComposerDialog: React.FC<{
     showLinkPopover,
     showEmojiPicker
   ])
-
-  const handleSaveDraft = async () => {
-    clearPendingAutosaveTimer()
-    const mergedTo = mergeRecipients(toChips, toInput)
-    const mergedCc = mergeRecipients(ccChips, ccInput)
-    const mergedBcc = mergeRecipients(bccChips, bccInput)
-    const currentHtml = readBodyHtml()
-    const currentText = readBodyText()
-    persistAutosave(autosaveKey, {
-      accountId: activeAccount?.id || accountId,
-      toChips: mergedTo,
-      ccChips: mergedCc,
-      bccChips: mergedBcc,
-      subject,
-      bodyHtml: currentHtml,
-      bodyText: currentText,
-      attachments,
-      quotedMessage: composer.quotedMessage,
-      restoredQuotedHtml,
-      savedAt: Date.now()
-    })
-    const composed = buildComposed()
-    const res = await window.glassmail.saveDraft({
-      accountId: activeAccount?.id || accountId,
-      to: mergedTo,
-      cc: mergedCc,
-      bcc: mergedBcc,
-      subject: subject || '(No subject)',
-      bodyHtml: composed.bodyHtml,
-      bodyText: composed.bodyText,
-      replyToMessageId: composer.replyToMessageId,
-      threadId: composer.replyToThreadId,
-      draftThreadId: composer.draftThreadId,
-      draftRemoteId: composer.draftRemoteId,
-      attachments
-    })
-    if (res.ok) {
-      clearAutosave(autosaveKey)
-      closeComposer()
-      await refreshAll()
-      if (res.localOnly) showToast(LOCAL_ONLY_SAVED, undefined, 8000)
-      else showToast('Saved to Drafts', undefined, 3000)
-    } else {
-      showToast(res.error || 'Could not save draft')
-    }
-  }
 
   const runAIDraftInstruction = async (instruction: string) => {
     if (!instruction.trim() || aiLoading) return
@@ -2238,6 +2206,12 @@ const ComposerDialog: React.FC<{
             <input
               value={subject}
               onChange={(e) => setSubject(e.target.value)}
+              onKeyDown={(e) => {
+                // On to the message; Shift+Tab from there reaches the AI line in between
+                if (e.key !== 'Tab' || e.shiftKey || !editorRef.current) return
+                e.preventDefault()
+                editorRef.current.focus()
+              }}
               placeholder="Subject"
               aria-label="Subject"
               className="w-full bg-transparent text-[15.5px] font-semibold tracking-tight outline-none placeholder:font-normal placeholder:text-[var(--text-muted)]"
@@ -2833,7 +2807,7 @@ const ComposerDialog: React.FC<{
 
             <button
               type="button"
-              onClick={() => void handleSaveDraft()}
+              onClick={() => closeIntoDrafts(true)}
               className="inline-flex items-center gap-1.5 rounded-xl px-3 py-2 text-[12.5px] font-medium transition hover:bg-[var(--bg-hover)]"
               style={{ color: 'var(--text-secondary)' }}
               title="Save to Drafts folder"

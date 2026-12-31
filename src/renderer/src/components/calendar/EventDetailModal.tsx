@@ -8,6 +8,7 @@ import {
   getMeetingProviderLabel,
   isClassicOutlookEvent,
   meetingLinkHost,
+  eventStatusLabel,
   type MergedCalendarEvent,
   type RsvpResponse
 } from './eventUtils'
@@ -42,12 +43,7 @@ export const EventDetailModal: React.FC<EventDetailModalProps> = ({
   const isClassicOutlook = useMemo(() => isClassicOutlookEvent(ev, accounts), [ev, accounts])
   const isEffectivelyReadOnly = Boolean(ev.readOnly || isClassicOutlook)
 
-  const statusStyle =
-    ev.status === 'cancelled'
-      ? { color: 'var(--danger)', bg: 'color-mix(in srgb, var(--danger) 14%, transparent)' }
-      : ev.status === 'tentative'
-        ? { color: 'var(--accent-text)', bg: 'var(--accent-soft)' }
-        : { color: 'var(--text-muted)', bg: 'var(--bg-main)' }
+  const status = eventStatusLabel(item)
 
   return (
     <div
@@ -80,10 +76,10 @@ export const EventDetailModal: React.FC<EventDetailModalProps> = ({
                 {ev.title}
               </h3>
               <span
-                className="rounded-full px-2.5 py-0.5 text-[11px] font-medium capitalize"
-                style={{ background: statusStyle.bg, color: statusStyle.color }}
+                className="rounded-full px-2.5 py-0.5 text-[11px] font-medium"
+                style={{ background: status.bg, color: status.color }}
               >
-                {ev.status}
+                {status.text}
               </span>
               {ev.allDay && (
                 <span

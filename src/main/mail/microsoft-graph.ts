@@ -589,7 +589,8 @@ const callbackPage = (title: string, text: string): string =>
 /** Signs in through the person's own browser and answers with who signed in and their tokens. */
 export async function runMicrosoftSignIn(
   clientId: string,
-  loginHint?: string
+  loginHint?: string,
+  cancel?: AbortSignal
 ): Promise<{ email: string; name: string; tokens: MicrosoftTokens }> {
   const state = randomBytes(32).toString('base64url')
   const verifier = randomBytes(32).toString('base64url')
@@ -606,6 +607,10 @@ export async function runMicrosoftSignIn(
       () => reject(new Error('Microsoft sign-in timed out after 5 minutes. Please try again.')),
       5 * 60_000
     )
+    cancel?.addEventListener('abort', () => {
+      clearTimeout(timer)
+      reject(new Error('Microsoft sign-in was cancelled.'))
+    })
     server.on('request', (req, res) => {
       const reply = (status: number, title: string, text: string): void => {
         res.writeHead(status, {
@@ -671,6 +676,7 @@ export async function runMicrosoftSignIn(
   const me = (await res.json()) as { displayName?: string; mail?: string; userPrincipalName?: string }
   const email = (me.mail || me.userPrincipalName || '').trim().toLowerCase()
   if (!email.includes('@')) throw new Error('Microsoft did not say which address this account has.')
+  if (cancel?.aborted) throw new Error('Microsoft sign-in was cancelled.')
   return {
     email,
     name: me.displayName?.trim() || email.split('@')[0],

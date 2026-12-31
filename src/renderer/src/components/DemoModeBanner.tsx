@@ -47,7 +47,7 @@ export const DemoModeBanner: React.FC = () => {
       <div className="flex items-center gap-2">
         <button
           type="button"
-          onClick={() => openSettings('accounts')}
+          onClick={() => openSettings('accounts', 'add')}
           className="rounded-xl px-3.5 py-1.5 text-[12px] font-semibold text-white transition hover:opacity-90"
           style={{ background: 'var(--accent-btn)' }}
         >

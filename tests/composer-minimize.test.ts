@@ -145,6 +145,108 @@ describe('Composer minimize and restore', () => {
     vi.restoreAllMocks()
   })
 
+  describe('closing a letter', () => {
+    type Saved = { draftKey: string; subject: string; updatedAt: number }
+    let saved: Map<string, Saved>
+    const subject = () => container.querySelector('input[aria-label="Subject"]') as HTMLInputElement
+    const open = () => act(async () => useAppStore.getState().openComposer({ mode: 'new', accountId: TEST_ACCOUNT.id }))
+    const type = (value: string) =>
+      act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(subject(), value)
+        subject().dispatchEvent(new Event('input', { bubbles: true }))
+      })
+    const escape = () =>
+      act(async () => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+      })
+
+    beforeEach(async () => {
+      saved = new Map()
+      let clock = 1
+      glassmail.saveComposerAutosave.mockImplementation(async (input: Saved) => {
+        saved.set(input.draftKey, { ...input, updatedAt: clock++ })
+        return { ok: true, updatedAt: clock - 1 }
+      })
+      glassmail.deleteComposerAutosave.mockImplementation(async (key: string) => {
+        saved.delete(key)
+        return { ok: true }
+      })
+      glassmail.getComposerAutosave.mockImplementation(async (key: string) => saved.get(key) ?? null)
+      await act(async () => root.render(React.createElement(Composer)))
+      await open()
+      await type('Tile samples')
+    })
+
+    it('leaves it in Drafts only, so the next new message starts empty', async () => {
+      await escape()
+      expect(useAppStore.getState().composer.open).toBe(false)
+      expect(saved.size).toBe(0)
+      await open()
+      expect(subject().value).toBe('')
+      await escape()
+      expect(glassmail.saveDraft).toHaveBeenCalledTimes(1)
+    })
+
+    it('keeps it out of a new message begun while it is still being saved, and that message’s text in', async () => {
+      let finish = (_: { ok: boolean }): void => undefined
+      glassmail.saveDraft.mockReturnValueOnce(new Promise((resolve) => (finish = resolve)))
+      await escape()
+      await open()
+      expect(subject().value).toBe('')
+      await type('Second letter')
+      await vi.waitFor(() => expect(saved.get('new')?.subject).toBe('Second letter'))
+      await act(async () => finish({ ok: true }))
+      expect(saved.get('new')?.subject).toBe('Second letter')
+      expect(subject().value).toBe('Second letter')
+    })
+
+    it.each([
+      ['is refused', () => Promise.resolve({ ok: false, error: 'Disk full' })],
+      ['breaks', () => Promise.reject(new Error('Disk full'))]
+    ])('opens it again with the reason when saving %s', async (_label, save) => {
+      glassmail.saveDraft.mockImplementationOnce(save)
+      await escape()
+      await vi.waitFor(() => expect(useAppStore.getState().composer).toMatchObject({ open: true, subject: 'Tile samples' }))
+      expect(useAppStore.getState().toast?.message).toContain('Disk full')
+    })
+
+    it('undoes into the same draft, not a second one', async () => {
+      glassmail.saveDraft.mockResolvedValueOnce({ ok: true, draftThreadId: 'acc-1|d1', draftRemoteId: 'd1' })
+      await escape()
+      await act(async () => useAppStore.getState().toast!.undo!())
+      expect(useAppStore.getState().composer).toMatchObject({ open: true, draftThreadId: 'acc-1|d1', draftRemoteId: 'd1' })
+    })
+
+    it('discards a reply reopened with Undo without touching the conversation', async () => {
+      await act(async () => useAppStore.getState().closeComposer())
+      await act(async () =>
+        useAppStore.getState().openComposer({ mode: 'reply', accountId: TEST_ACCOUNT.id, to: 'dana@example.com', subject: 'Re: Tiles', replyToThreadId: 'acc-1|conversation' })
+      )
+      await act(async () => {
+        const editor = container.querySelector('[contenteditable="true"]') as HTMLElement
+        editor.innerHTML = '<p>Friday works</p>'
+        editor.dispatchEvent(new Event('input', { bubbles: true }))
+      })
+      glassmail.saveDraft.mockResolvedValueOnce({ ok: true, draftThreadId: 'acc-1|conversation', draftRemoteId: 'd1' })
+      const discardDraft = vi.fn(async () => ({ ok: true }))
+      const deleteThreadsPermanently = vi.fn(async () => ({ ok: true }))
+      Object.assign(glassmail, { discardDraft, deleteThreadsPermanently })
+      await escape()
+      await act(async () => useAppStore.getState().toast!.undo!())
+      expect(useAppStore.getState().composer).toMatchObject({ open: true, draftRemoteId: 'd1', draftThreadId: undefined })
+      const discard = Array.from(container.querySelectorAll('button')).find((b) => /discard/i.test(b.title || b.getAttribute('aria-label') || ''))!
+      await act(async () => discard.click())
+      expect(discardDraft).toHaveBeenCalledWith(TEST_ACCOUNT.id, 'd1')
+      expect(deleteThreadsPermanently).not.toHaveBeenCalled()
+    })
+
+    it('names a file the draft was saved without', async () => {
+      glassmail.saveDraft.mockResolvedValueOnce({ ok: true, missingFiles: ['report.pdf'] })
+      await escape()
+      await vi.waitFor(() => expect(useAppStore.getState().toast?.message).toContain('without report.pdf'))
+    })
+  })
+
   it('minimizes into a non-blocking bottom-right bar and restores subject, recipients, body, and attachments', async () => {
     await act(async () => {
       root.render(React.createElement(Composer))

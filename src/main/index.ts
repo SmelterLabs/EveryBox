@@ -41,6 +41,8 @@ import {
   sanitizeAttachmentFilename
 } from './security/attachments'
 import { getAuthorizedGoogleClient, runGoogleOAuthLoopback } from './mail/gmail-oauth'
+import { inviteDateOf } from './calendar/caldav-sync'
+import { createSmtpTransport } from './mail/smtp'
 import { planPermanentDelete } from './mail/threading'
 import { fetchGmailAttachment, upsertGmailDraft } from './mail/gmail-sync'
 import { resolveInlineCidImagesForThread } from './mail/inline-cid'
@@ -935,6 +937,14 @@ function registerIpc(): void {
     return { ok: true }
   })
 
+  // One browser sign-in at a time: starting another, or Cancel, ends the one that waits
+  let signIn: AbortController | null = null
+  const newSignIn = (): AbortSignal => {
+    signIn?.abort()
+    signIn = new AbortController()
+    return signIn.signal
+  }
+  ipcMain.handle('accounts:cancel-sign-in', () => signIn?.abort())
   ipcMain.handle('accounts:connect-gmail', async (event) => {
     const client = resolveGoogleClient(db.getSettings(), secrets)
     if (!client) {
@@ -944,7 +954,7 @@ function registerIpc(): void {
       }
     }
     try {
-      const { email, name, tokens } = await runGoogleOAuthLoopback(client.clientId, client.clientSecret)
+      const { email, name, tokens } = await runGoogleOAuthLoopback(client.clientId, client.clientSecret, newSignIn())
       // Remove demo accounts when user connects first real account
       db.clearDemoAccounts()
       const existing = db.listAccounts().find((a) => a.email.toLowerCase() === email.toLowerCase())
@@ -982,7 +992,7 @@ function registerIpc(): void {
     const clientId = microsoftClientId(db.getSettings())
     if (!clientId) return { ok: false, needsClientId: true, error: 'This version of EveryBox needs a Microsoft Client ID first.' }
     try {
-      const { email, name, tokens } = await runMicrosoftSignIn(clientId, typeof loginHint === 'string' ? loginHint : undefined)
+      const { email, name, tokens } = await runMicrosoftSignIn(clientId, typeof loginHint === 'string' ? loginHint : undefined, newSignIn())
       const existing = db.listAccounts().find((a) => !a.isDemo && a.email.toLowerCase() === email)
       if (existing && existing.provider !== 'microsoft') {
         return {
@@ -1091,6 +1101,10 @@ function registerIpc(): void {
         icsFeedUrl?: string
       }
     ) => {
+      const address = input.email.trim().toLowerCase()
+      if (db.listAccounts().some((a) => !a.isDemo && a.email.toLowerCase() === address)) {
+        return { ok: false, error: `${input.email.trim()} is already connected.` }
+      }
       const calendarHost = input.caldavPassword ? null : mailPasswordCalendarHost(input.imapHost, input.caldavUrl)
       if (
         calendarHost &&
@@ -1155,7 +1169,15 @@ function registerIpc(): void {
         .syncAccount(id)
         .then(() => calendarManager.syncAllCalendars({ forceFull: true }))
         .then(() => broadcastDataUpdated(['calendar', 'accounts']))
-      return { ok: true, accountId: id }
+      // Mail that arrives says nothing about sending, so the outgoing server is tried now, not at the first letter
+      const transport = await createSmtpTransport(input, input.smtpPassword || input.password)
+      const tooSlow = new Promise<never>((_, reject) => setTimeout(() => reject(new Error('Connection timeout')), 30_000))
+      const sendError = await Promise.race([transport.verify(), tooSlow]).then(
+        () => undefined,
+        (err: Error & { code?: string }) => connectionFailureMessage(err.message || err.code, input.imapHost)
+      )
+      transport.close()
+      return { ok: true, accountId: id, sendError }
     }
   )
 
@@ -1550,7 +1572,7 @@ function registerIpc(): void {
         if (!allowed) {
           return {
             ok: false,
-            error: `Blocked unauthorized attachment path: ${basename(att.filename || 'attachment')}`
+            error: `The attached file ${basename(att.filename || 'attachment')} is no longer where it was. Attach it again.`
           }
         }
         validated.push({ ...att, localPath: allowed })
@@ -1565,6 +1587,22 @@ function registerIpc(): void {
     resolveAttachmentToCache(source)
   )
   void forwardedFiles.sweep().catch(() => undefined)
+
+  // A draft is saved without a file that is gone, and says so: refusing it would lose the whole letter.
+  // A forwarded file that cannot be fetched now is not gone, so then the letter stays open instead.
+  const savableAttachments = async (
+    payload: Pick<SendEmailPayload, 'accountId' | 'attachments'>
+  ): Promise<{ attachments: ComposerAttachment[]; missingFiles: string[] } | { error: string }> => {
+    const attachments: ComposerAttachment[] = []
+    const missingFiles: string[] = []
+    for (const file of payload.attachments || []) {
+      const one = await outgoingAttachments({ ...payload, attachments: [file] } as SendEmailPayload).catch(() => null)
+      if (one?.ok) attachments.push(...one.attachments)
+      else if (one && file.forwardOf && !file.localPath) return { error: one.error }
+      else missingFiles.push(basename(file.filename || 'attachment'))
+    }
+    return { attachments, missingFiles }
+  }
 
   // What a message that is sent or saved carries: approved paths, and forwarded files brought onto disk.
   // Sample accounts send nothing and their sample files do not exist.
@@ -1609,13 +1647,17 @@ function registerIpc(): void {
     }
     return res
   })
+  ipcMain.handle('mail:discard-draft', (_, accountId: string, draftRemoteId: string) =>
+    syncManager.discardDraft(String(accountId), String(draftRemoteId))
+  )
   ipcMain.handle('mail:save-draft', async (_, rawPayload: unknown) => {
     const payload = parseSendEmailPayload(rawPayload)
     const acc = db.getAccount(payload.accountId)
     if (!acc) return { ok: false, error: 'Account not found' }
-    const attCheck = await outgoingAttachments(payload)
-    if (!attCheck.ok) return { ok: false, error: attCheck.error }
-    const safePayload: SendEmailPayload = { ...payload, attachments: attCheck.attachments }
+    const files = await savableAttachments(payload)
+    if ('error' in files) return { ok: false, error: files.error }
+    const { attachments, missingFiles } = files
+    const safePayload: SendEmailPayload = { ...payload, attachments }
 
     const existingDraftDetail = payload.draftThreadId ? db.getThreadMetadata(payload.draftThreadId) : null
     const existingDraftMsg =
@@ -1778,7 +1820,14 @@ function registerIpc(): void {
       .filter((p): p is string => Boolean(p))
     db.replaceDraftAttachmentPaths(`draft:${draftThreadId}`, acc.id, draftLocalPaths)
     broadcastDataUpdated(['threads', 'counts'])
-    return { ok: true, draftId: draftMessageId, draftThreadId, draftRemoteId, localOnly: !acc.isDemo && isLocalOnlyDraft(draftRemoteId) }
+    return {
+      ok: true,
+      draftId: draftMessageId,
+      draftThreadId,
+      draftRemoteId,
+      localOnly: !acc.isDemo && isLocalOnlyDraft(draftRemoteId),
+      ...(missingFiles.length > 0 && { missingFiles })
+    }
   })
 
   ipcMain.handle('composer:autosave-get', (_, draftKey: string, accountId?: string) => {
@@ -1811,8 +1860,11 @@ function registerIpc(): void {
       if (!db.getAccount(input.accountId)) {
         return { ok: false, error: 'Account not found.' }
       }
-      const attCheck = await sanitizeOutgoingAttachments(input.attachments)
-      if (!attCheck.ok) return { ok: false, error: attCheck.error }
+      const attachments: ComposerAttachment[] = []
+      for (const file of input.attachments || []) {
+        const one = await sanitizeOutgoingAttachments([file])
+        if (one.ok) attachments.push(...one.attachments)
+      }
       const saved = db.upsertComposerAutosaveCompact({
         draftKey: input.draftKey,
         accountId: input.accountId,
@@ -1822,7 +1874,7 @@ function registerIpc(): void {
         subject: typeof input.subject === 'string' ? input.subject : '',
         bodyHtml: typeof input.bodyHtml === 'string' ? input.bodyHtml : '',
         bodyText: typeof input.bodyText === 'string' ? input.bodyText : '',
-        attachments: attCheck.attachments,
+        attachments,
         quotedMessageJson: typeof input.quotedMessageJson === 'string' ? input.quotedMessageJson : undefined,
         quotedMessageUnchanged: input.quotedMessageUnchanged === true,
         quotedMessageHash: typeof input.quotedMessageHash === 'string' ? input.quotedMessageHash : undefined
@@ -1830,7 +1882,7 @@ function registerIpc(): void {
       if (!saved.ok) {
         return { ok: false, needsFullQuote: saved.needsFullQuote }
       }
-      const localPaths = attCheck.attachments
+      const localPaths = attachments
         .map((a) => a.localPath)
         .filter((p): p is string => Boolean(p))
       db.replaceDraftAttachmentPaths(`autosave:${input.draftKey}`, input.accountId, localPaths)
@@ -2273,6 +2325,8 @@ function registerIpc(): void {
     return res
   })
   const confirmedCalendarDeletes = new Map<string, number>()
+  // What was confirmed for one date is not a yes to deleting its whole series
+  const calendarDeleteKey = (eventId: string, onlyThisDate: boolean): string => `${onlyThisDate ? 'date' : 'all'}:${eventId}`
   const consumeConfirmedCalendarDelete = (eventId: string): boolean => {
     const now = Date.now()
     for (const [id, exp] of confirmedCalendarDeletes) {
@@ -2306,7 +2360,7 @@ function registerIpc(): void {
         invite,
         account,
         storedEvent,
-        caldavSeriesCount: countCalDavSeries(storedEvent)
+        caldavSeriesCount: inviteDateOf(invite.rawIcs) === undefined ? countCalDavSeries(storedEvent) : 0
       })
       if (prompt && !(await confirmInMainProcess(event.sender, prompt))) {
         return { ok: false, error: 'Removing was not confirmed.' }
@@ -2316,7 +2370,7 @@ function registerIpc(): void {
     if (res.ok) broadcastDataUpdated(['calendar'])
     return res
   })
-  ipcMain.handle('calendar:confirm-delete', async (event, eventIds: string[]) => {
+  ipcMain.handle('calendar:confirm-delete', async (event, eventIds: string[], onlyThisDate?: boolean) => {
     const uniqueIds = Array.isArray(eventIds)
       ? Array.from(new Set(eventIds.filter((id): id is string => typeof id === 'string' && id.length > 0)))
       : []
@@ -2329,7 +2383,8 @@ function registerIpc(): void {
         return {
           event: storedEvent,
           account: db.getAccount(storedEvent.accountId),
-          caldavSeriesCount: countCalDavSeries(storedEvent)
+          caldavSeriesCount: countCalDavSeries(storedEvent),
+          onlyThisDate: onlyThisDate === true
         }
       })
       .filter((item): item is NonNullable<typeof item> => Boolean(item))
@@ -2339,12 +2394,12 @@ function registerIpc(): void {
     }
     const expiresAt = Date.now() + 60_000
     for (const { event: storedEvent } of items) {
-      confirmedCalendarDeletes.set(storedEvent.id, expiresAt)
+      confirmedCalendarDeletes.set(calendarDeleteKey(storedEvent.id, onlyThisDate === true), expiresAt)
     }
     return { ok: true }
   })
-  ipcMain.handle('calendar:delete', async (event, eventId: string) => {
-    const preConfirmed = consumeConfirmedCalendarDelete(eventId)
+  ipcMain.handle('calendar:delete', async (event, eventId: string, onlyThisDate?: boolean) => {
+    const preConfirmed = consumeConfirmedCalendarDelete(calendarDeleteKey(eventId, onlyThisDate === true))
     if (!preConfirmed) {
       const storedEvent = db.getCalendarEventById(eventId)
       if (storedEvent) {
@@ -2352,14 +2407,15 @@ function registerIpc(): void {
         const prompt = buildRemoteCalendarDeletePrompt({
           event: storedEvent,
           account,
-          caldavSeriesCount: countCalDavSeries(storedEvent)
+          caldavSeriesCount: countCalDavSeries(storedEvent),
+          onlyThisDate: onlyThisDate === true
         })
         if (prompt && !(await confirmInMainProcess(event.sender, prompt))) {
           return { ok: false, error: 'Deleting was not confirmed.' }
         }
       }
     }
-    const res = await calendarManager.deleteEvent(eventId)
+    const res = await calendarManager.deleteEvent(eventId, onlyThisDate === true)
     if (res.ok) broadcastDataUpdated(['calendar'])
     return res
   })

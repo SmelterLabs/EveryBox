@@ -470,8 +470,13 @@ describe('useAppStore calendar deep-link & undoable delete', () => {
     })
     await vi.advanceTimersByTimeAsync(5000)
     expect(window.glassmail.deleteCalendarEvent).toHaveBeenCalledTimes(2)
-    expect(window.glassmail.deleteCalendarEvent).toHaveBeenNthCalledWith(1, 'ev-work')
-    expect(window.glassmail.deleteCalendarEvent).toHaveBeenNthCalledWith(2, 'ev-personal')
+    expect(window.glassmail.deleteCalendarEvent).toHaveBeenNthCalledWith(1, 'ev-work', undefined)
+    expect(window.glassmail.deleteCalendarEvent).toHaveBeenNthCalledWith(2, 'ev-personal', undefined)
+
+    // One date of a series: both the question and the deletion are about that date only
+    useAppStore.getState().queueCalendarEventDelete({ eventIds: ['ev-date'], label: 'Deleted', onlyThisDate: true, delayMs: 10 })
+    await vi.advanceTimersByTimeAsync(10)
+    expect(window.glassmail.deleteCalendarEvent).toHaveBeenLastCalledWith('ev-date', true)
 
     // 3. Queue delete and flush immediately on app close
     vi.mocked(window.glassmail.deleteCalendarEvent).mockClear()
@@ -482,7 +487,7 @@ describe('useAppStore calendar deep-link & undoable delete', () => {
     })
     expect(window.glassmail.deleteCalendarEvent).not.toHaveBeenCalled()
     await useAppStore.getState().flushPendingCalendarDeletes()
-    expect(window.glassmail.deleteCalendarEvent).toHaveBeenCalledWith('ev-flush')
+    expect(window.glassmail.deleteCalendarEvent).toHaveBeenCalledWith('ev-flush', undefined)
   })
 
   it('removes all native window.confirm calls from CalendarView.tsx', () => {

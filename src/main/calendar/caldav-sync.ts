@@ -1,7 +1,6 @@
 import { createHash, randomUUID } from 'crypto'
 import { lookup } from 'dns/promises'
 import type ICAL from 'ical.js'
-import type nodemailerNs from 'nodemailer'
 import type { createDAVClient as CreateDAVClientFn } from 'tsdav'
 import { getIcal, withinRecurLimits } from './ical-loader'
 
@@ -14,25 +13,20 @@ async function getCreateDAVClient(): Promise<typeof CreateDAVClientFn> {
   return cachedCreateDAVClient
 }
 
-let cachedNodemailer: typeof nodemailerNs | null = null
-async function getNodemailer(): Promise<typeof nodemailerNs> {
-  if (!cachedNodemailer) {
-    const mod = await import('nodemailer')
-    cachedNodemailer = mod.default ?? (mod as unknown as typeof nodemailerNs)
-  }
-  return cachedNodemailer
-}
 import type { GlassmailDB } from '../db/database'
+import { createSmtpTransport, smtpPassword } from '../mail/smtp'
 import type { SecretStore } from '../security/secrets'
 import type {
   Account,
   CalendarEvent,
+  CalendarInvite,
   CalendarRsvpResult,
   CalendarRsvpStatus,
   CreateCalendarEventPayload,
   UpdateCalendarEventPayload
 } from '../../shared/types'
-import { extractIcsVEventDetails, extractMeetingUrl, normalizeEventDescription } from './calendar-utils'
+import { clockIn, isSeries, repeatOf, zoneLines } from './repeat'
+import { extractIcsVEventDetails, extractMeetingUrl, normalizeAttendeeStatus, normalizeEventDescription, storedUid } from './calendar-utils'
 
 export { extractMeetingUrl }
 
@@ -1059,17 +1053,33 @@ function buildCalDavVEventIcs(
     endAt: number
     allDay: boolean
     attendees?: string[]
-  }
+    recurrence?: string
+    timeZone?: string
+  },
+  // The meeting this is the person's copy of. SCHEDULE-AGENT keeps the server from mailing the organizer itself
+  meeting?: { organizerEmail: string; organizerName?: string; own: string; partstat: string; isListed: boolean }
 ): string {
+  const repeat = repeatOf(payload)
+  const inZone = (ms: number): string => clockIn(ms, repeat!.timeZone).replace(/[-:]/g, '')
   const fmtUtc = (ms: number) => new Date(ms).toISOString().replace(/[-:]/g, '').split('.')[0] + 'Z'
   const dateLines = payload.allDay
     ? [
         `DTSTART;VALUE=DATE:${formatLocalIcsDate(payload.startAt)}`,
         `DTEND;VALUE=DATE:${formatLocalIcsDate(Math.max(payload.endAt, payload.startAt + 86_400_000))}`
       ]
-    : [`DTSTART:${fmtUtc(payload.startAt)}`, `DTEND:${fmtUtc(payload.endAt)}`]
+    : repeat
+      ? [
+          `DTSTART;TZID=${repeat.timeZone}:${inZone(payload.startAt)}`,
+          `DTEND;TZID=${repeat.timeZone}:${inZone(payload.endAt)}`
+        ]
+      : [`DTSTART:${fmtUtc(payload.startAt)}`, `DTEND:${fmtUtc(payload.endAt)}`]
 
-  const attendeeLines: string[] = []
+  const attendeeLines: string[] = meeting
+    ? [
+        `ORGANIZER;SCHEDULE-AGENT=CLIENT${meeting.organizerName ? `;CN="${sanitizeIcsSingleLine(meeting.organizerName).replace(/"/g, '')}"` : ''}:mailto:${sanitizeIcsSingleLine(meeting.organizerEmail)}`,
+        ...(meeting.isListed ? [`ATTENDEE;PARTSTAT=${meeting.partstat}:mailto:${sanitizeIcsSingleLine(meeting.own)}`] : [])
+      ]
+    : []
   const seen = new Set<string>()
   for (const raw of payload.attendees || []) {
     const email = sanitizeIcsSingleLine(raw)
@@ -1084,10 +1094,12 @@ function buildCalDavVEventIcs(
     'BEGIN:VCALENDAR',
     'VERSION:2.0',
     'PRODID:-//EveryBox//Calendar//EN',
+    ...(repeat && !payload.allDay ? zoneLines(payload.startAt, repeat.timeZone) : []),
     'BEGIN:VEVENT',
     `UID:${sanitizeIcsSingleLine(uid)}`,
     `DTSTAMP:${fmtUtc(Date.now())}`,
     ...dateLines,
+    ...(repeat ? [`RRULE:FREQ=${repeat.freq}`] : []),
     `SUMMARY:${escapeIcsText(payload.title)}`,
     ...(payload.location ? [`LOCATION:${escapeIcsText(payload.location)}`] : []),
     ...(payload.description ? [`DESCRIPTION:${escapeIcsText(payload.description)}`] : []),
@@ -1117,22 +1129,173 @@ function mergeCalDavAttendees(
   return merged
 }
 
+/**
+ * The person's own copy of a meeting, made from the organizer's calendar file so that repeats, skipped dates and
+ * time zones stay as they were sent. Other guests are left out: the server would invite them again.
+ * SCHEDULE-AGENT keeps the server from answering the organizer a second time.
+ */
+export function ownCopyOfInvite(invite: CalendarInvite, own: string): string | null {
+  const comp = ownEntriesOfInvite(invite, own)
+  return comp?.getAllSubcomponents('vevent').some((v) => !v.hasProperty('recurrence-id')) ? comp.toString() : null
+}
+
+function ownEntriesOfInvite(invite: CalendarInvite, own: string): ICAL.Component | null {
+  const ical = getIcal()
+  try {
+    const comp = new ical.Component(ical.parse(invite.rawIcs))
+    comp.removeAllProperties('method')
+    for (const sub of comp.getAllSubcomponents()) {
+      if (sub.name === 'vtimezone') continue
+      if (sub.name !== 'vevent' || uidOf(sub) !== storedUid(invite.uid)) {
+        comp.removeSubcomponent(sub)
+        continue
+      }
+      sub.removeAllSubcomponents('valarm')
+      for (const guest of sub.getAllProperties('attendee')) {
+        const isOwn = stripMailtoPrefix(String(guest.getFirstValue() || '')).toLowerCase() === own.trim().toLowerCase()
+        if (isOwn) guest.setParameter('partstat', invite.status || 'NEEDS-ACTION')
+        else sub.removeProperty(guest)
+      }
+      const organizer = sub.getFirstProperty('organizer')
+      if (organizer && invite.organizerEmail) organizer.setParameter('schedule-agent', 'CLIENT')
+      else sub.removeAllProperties('organizer')
+    }
+    return comp
+  } catch {
+    return null
+  }
+}
+
+/** The date of a series an invitation or cancellation is about, when it is about one date only. */
+export function inviteDateOf(rawIcs: string | undefined): number | undefined {
+  const ical = getIcal()
+  try {
+    const vevents = new ical.Component(ical.parse(rawIcs || '')).getAllSubcomponents('vevent')
+    return vevents.every((v) => v.hasProperty('recurrence-id')) && vevents.length > 0 ? recurrenceDateOf(vevents[0]) : undefined
+  } catch {
+    return undefined
+  }
+}
+
+const TIME_FIELDS = ['dtstart', 'dtend', 'duration', 'rrule', 'rdate', 'exrule']
+const ORGANIZER_FIELDS = [...TIME_FIELDS, 'exdate', 'location', 'organizer', 'sequence']
+const fieldsText = (v: ICAL.Component, names: string[]): string =>
+  names.flatMap((name) => v.getAllProperties(name).map((p) => p.toICALString())).join('\n')
+const copyOf = (comp: ICAL.Component): ICAL.Component => new (getIcal().Component)(structuredClone(comp.toJSON()))
+
+/**
+ * Brings the organizer's changes into the stored meeting: times, repeats and place. The person's title, notes and
+ * reminders stay. An older invitation than the stored one changes nothing. Returns null when nothing changed.
+ */
+function applyOrganizerUpdate(storedIcs: string, update: ICAL.Component, uid: string): string | null {
+  const ical = getIcal()
+  const stored = new ical.Component(ical.parse(storedIcs))
+  const before = stored.toString()
+  const zones = new Set(stored.getAllSubcomponents('vtimezone').map((z) => String(z.getFirstPropertyValue('tzid'))))
+  for (const zone of update.getAllSubcomponents('vtimezone')) {
+    if (!zones.has(String(zone.getFirstPropertyValue('tzid')))) stored.addSubcomponent(copyOf(zone))
+  }
+  for (const entry of update.getAllSubcomponents('vevent')) {
+    const date = recurrenceDateOf(entry)
+    const target = date === undefined ? entriesOf(stored, uid).find((v) => !v.hasProperty('recurrence-id')) : entryForSeriesDate(stored, uid, date)
+    if (!target) {
+      stored.addSubcomponent(copyOf(entry))
+      continue
+    }
+    if (Number(entry.getFirstPropertyValue('sequence') ?? 0) < Number(target.getFirstPropertyValue('sequence') ?? 0)) continue
+    const sameTimes = fieldsText(entry, TIME_FIELDS) === fieldsText(target, TIME_FIELDS)
+    // Dates the person took out stay out, as long as the series still has them
+    const skipped = sameTimes ? target.getAllProperties('exdate') : []
+    for (const name of ORGANIZER_FIELDS) {
+      target.removeAllProperties(name)
+      for (const prop of entry.getAllProperties(name)) target.addProperty(new ical.Property(structuredClone(prop.toJSON())))
+    }
+    const listed = new Set(target.getAllProperties('exdate').map((p) => p.toICALString()))
+    for (const prop of skipped) if (!listed.has(prop.toICALString())) target.addProperty(prop)
+    if (date !== undefined || sameTimes) continue
+    for (const changed of entriesOf(stored, uid)) {
+      const changedDate = recurrenceDateOf(changed)
+      if (changedDate !== undefined && !hasSeriesDate(target, changedDate)) stored.removeSubcomponent(changed)
+    }
+  }
+  const after = stored.toString()
+  return after === before ? null : after
+}
+
+/** Gives the stored copy of a meeting, or of one date of it, what the organizer's newer invitation says. */
+export async function updateCalDavMeeting(
+  account: Account,
+  secrets: SecretStore,
+  existing: CalendarEvent,
+  invite: CalendarInvite,
+  db: GlassmailDB
+): Promise<{ ok: boolean; error?: string }> {
+  const update = ownEntriesOfInvite(invite, account.email)
+  const client = update ? await openCalDavClient(account, secrets) : null
+  if (!update || !client) return { ok: false, error: 'The calendar could not be reached.' }
+  const calendars = await client.fetchCalendars()
+  const target = calendars.find((c) => c.url === existing.calendarId)
+  const match = target && (await fetchTargetCalDavObject(client, target, invite.uid, existing.caldavObjectUrl))
+  if (typeof match?.data !== 'string') return { ok: false, error: 'The meeting was not found on the calendar.' }
+  const data = applyOrganizerUpdate(match.data, update, storedUid(invite.uid))
+  if (!data) return { ok: true }
+  const res = await client.updateCalendarObject({ calendarObject: { ...match, data } })
+  if (res?.ok === false) return { ok: false, error: `The calendar refused the new time (HTTP ${res.status}).` }
+  // The dates of a series are read from the calendar again
+  if (seriesDateOf(existing) === undefined && !isSeries(data)) {
+    db.upsertCalendarEvent({
+      ...existing,
+      location: invite.location ?? existing.location,
+      startAt: Date.parse(invite.startIso),
+      endAt: Date.parse(invite.endIso)
+    })
+  }
+  return { ok: true }
+}
+
+// A server also lists collections for tasks and notes
+const holdsEvents = (c: { components?: string[] }): boolean => !c.components?.length || c.components.includes('VEVENT')
+
 export async function createCalDavEvent(
   account: Account,
   secrets: SecretStore,
   payload: CreateCalendarEventPayload,
-  db: GlassmailDB
+  db: GlassmailDB,
+  // The meeting this is a copy of. Its id is kept, so a server that files invites itself does not end up with two
+  invite?: CalendarInvite
 ): Promise<{ ok: boolean; id?: string; error?: string }> {
   const client = await openCalDavClient(account, secrets)
   if (!client) return { ok: false, error: 'CalDAV credentials or server URL missing.' }
 
-  const calendars = await client.fetchCalendars()
+  let calendars = (await client.fetchCalendars()).filter(holdsEvents)
+  // A new account at some providers has a calendar address but no calendar in it yet
+  const home =
+    calendars.length === 0
+      ? (await client.createAccount({ account: { serverUrl: account.caldavUrl!.trim(), accountType: 'caldav' } })).homeUrl
+      : undefined
+  if (home) {
+    await client.makeCalendar({ url: new URL('calendar/', home.endsWith('/') ? home : `${home}/`).href, props: { displayname: 'Calendar' } })
+    calendars = (await client.fetchCalendars()).filter(holdsEvents)
+  }
   const target = calendars.find((c) => c.url === payload.calendarId) || calendars[0]
-  if (!target?.url) return { ok: false, error: 'No writable CalDAV calendar found.' }
+  if (!target?.url) {
+    return { ok: false, error: 'EveryBox found no calendar at the calendar address of this account, and could not create one there.' }
+  }
 
-  const uid = `everybox-${Date.now()}@local`
-  const filename = `${uid}.ics`
-  const iCalString = buildCalDavVEventIcs(uid, payload)
+  const uid = invite?.uid || `everybox-${Date.now()}@local`
+  const meeting = invite?.organizerEmail
+    ? {
+        organizerEmail: invite.organizerEmail,
+        organizerName: invite.organizerName,
+        own: account.email,
+        partstat: invite.status || 'NEEDS-ACTION',
+        // Someone invited through a group address is not on the list; added to it, they would later seem taken off it
+        isListed: Boolean(invite.attendees?.some((a) => a.email.trim().toLowerCase() === account.email.trim().toLowerCase()))
+      }
+    : undefined
+  const filename = `${invite?.uid ? createHash('sha256').update(uid).digest('hex').slice(0, 40) : uid}.ics`
+  const ownCopy = invite ? ownCopyOfInvite(invite, account.email) : null
+  const iCalString = ownCopy || buildCalDavVEventIcs(uid, payload, meeting)
 
   const createRes = await client.createCalendarObject({
     calendar: target,
@@ -1140,8 +1303,20 @@ export async function createCalDavEvent(
     iCalString
   })
   if (createRes && !createRes.ok) {
-    return { ok: false, error: `CalDAV create failed (HTTP ${createRes.status})` }
+    // Many servers file an invitation themselves; then only the answer is missing
+    const there =
+      invite && [409, 412].includes(createRes.status) ? await fetchTargetCalDavObject(client, target, uid, undefined) : null
+    if (typeof there?.data !== 'string') return { ok: false, error: `CalDAV create failed (HTTP ${createRes.status})` }
+    if (meeting?.isListed && (invite!.status === 'ACCEPTED' || invite!.status === 'TENTATIVE')) {
+      const answer = invite!.status === 'ACCEPTED' ? 'accepted' : 'tentative'
+      const data = patchCalDavAttendeePartstat(there.data, uid, account.email, account.name || undefined, answer, inviteDateOf(invite!.rawIcs))
+      const answered = await client.updateCalendarObject({ calendarObject: { ...there, data } })
+      if (answered?.ok === false) return { ok: false, error: `the calendar has the meeting but refused your answer (HTTP ${answered.status}).` }
+    }
+    return { ok: true }
   }
+  // The dates of a series are worked out when the calendar is read, which the next sync does
+  if (repeatOf(payload) || (ownCopy && isSeries(ownCopy))) return { ok: true }
 
   const baseCollectionUrl = target.url.endsWith('/') ? target.url : `${target.url}/`
   const caldavObjectUrl =
@@ -1150,7 +1325,7 @@ export async function createCalDavEvent(
 
   const id = `${account.id}|caldav|${target.url}|${uid}`
   const { description, descriptionHtml } = normalizeEventDescription(payload.description || '')
-  const meetingUrl = extractMeetingUrl(`${payload.location || ''}\n${description}`, descriptionHtml)
+  const meetingUrl = invite?.meetingUrl || extractMeetingUrl(`${payload.location || ''}\n${description}`, descriptionHtml)
   db.upsertCalendarEvent({
     id,
     accountId: account.id,
@@ -1162,11 +1337,17 @@ export async function createCalDavEvent(
     descriptionHtml,
     location: payload.location || '',
     meetingUrl,
-    organizer: { name: account.name || undefined, email: account.email },
+    organizer: meeting
+      ? { name: meeting.organizerName, email: meeting.organizerEmail }
+      : invite
+        ? undefined
+        : { name: account.name || undefined, email: account.email },
     startAt: payload.startAt,
     endAt: payload.endAt,
     allDay: payload.allDay,
-    attendees: (payload.attendees || []).map((email) => ({ email })),
+    attendees: meeting?.isListed
+      ? [{ email: meeting.own, status: normalizeAttendeeStatus(meeting.partstat) }]
+      : (payload.attendees || []).map((email) => ({ email })),
     status: 'confirmed',
     source: 'caldav',
     readOnly: false,
@@ -1178,8 +1359,9 @@ export async function createCalDavEvent(
 
 function matchesCalDavUid(obj: { url?: string; data?: unknown }, uid: string): boolean {
   if (typeof obj.data === 'string') {
-    const match = obj.data.match(/^UID:([^\r\n]+)/m)
-    if (match && match[1].trim() === uid) return true
+    // A long id goes on over several lines
+    const ids = obj.data.replace(/\r?\n[ \t]/g, '').matchAll(/^UID:([^\r\n]+)/gm)
+    for (const [, id] of ids) if (storedUid(id.trim()) === storedUid(uid)) return true
   }
   if (typeof obj.url === 'string' && obj.url.endsWith(`/${uid}.ics`)) {
     return true
@@ -1197,15 +1379,114 @@ function stripMailtoPrefix(val: string): string {
   return val.replace(/^mailto:/i, '').trim()
 }
 
+const uidOf = (v: ICAL.Component): string => storedUid(String(v.getFirstPropertyValue('uid') || '').trim())
+
 function findMatchingVEvent(comp: ICAL.Component, uid: string): ICAL.Component | null {
   const vevents = comp.getAllSubcomponents('vevent')
   if (vevents.length === 0) return null
-  const cleanUid = uid.trim()
-  const byUid = vevents.filter((v) => String(v.getFirstPropertyValue('uid') || '').trim() === cleanUid)
+  const byUid = vevents.filter((v) => uidOf(v) === storedUid(uid.trim()))
   if (byUid.length > 0) {
     return byUid.find((v) => !v.getFirstProperty('recurrence-id')) || byUid[0]
   }
   return vevents.find((v) => !v.getFirstProperty('recurrence-id')) || vevents[0]
+}
+
+type StoredEventKey = Pick<CalendarEvent, 'accountId' | 'source' | 'calendarId' | 'remoteId'>
+
+/** The id under which one date of a series is stored. */
+export const seriesDateId = (event: StoredEventKey, date: number | ''): string =>
+  `${event.accountId}|${event.source}|${event.calendarId}|${event.remoteId}|${date}`
+
+/** The date of a series a stored event stands for, as the series gives it. Undefined for an event that is not in one. */
+export function seriesDateOf(event: CalendarEvent): number | undefined {
+  const prefix = seriesDateId(event, '')
+  const date = event.id.startsWith(prefix) && event.id !== prefix ? Number(event.id.slice(prefix.length)) : NaN
+  return Number.isFinite(date) ? date : undefined
+}
+
+const recurrenceDateOf = (v: ICAL.Component): number | undefined =>
+  (v.getFirstPropertyValue('recurrence-id') as ICAL.Time | null)?.toJSDate().getTime()
+
+/** The entries of one meeting: its series and the dates that were changed. */
+const entriesOf = (comp: ICAL.Component, uid: string): ICAL.Component[] =>
+  comp.getAllSubcomponents('vevent').filter((v) => uidOf(v) === storedUid(uid))
+
+/** Whether the series, as it is now, still has this date. */
+function hasSeriesDate(master: ICAL.Component, dateMs: number): boolean {
+  if (!master.hasProperty('rrule') && !master.hasProperty('rdate')) return false
+  return withinRecurLimits(() => {
+    const event = new (getIcal().Event)(master, { exceptions: [] })
+    const startAt = event.startDate.toJSDate().getTime()
+    const dates = event.iterator(computeFastForwardIterStart(master, event.startDate, startAt, dateMs))
+    for (let next = dates.next(); next; next = dates.next()) {
+      const at = next.toJSDate().getTime()
+      if (at >= dateMs) return at === dateMs
+    }
+    return false
+  })
+}
+
+const DATE_GONE = 'This date is no longer in the series. Sync calendars and try again.'
+
+/** One date of a series: its own entry if it was changed before, and the series if that still has the date. */
+function findSeriesDate(comp: ICAL.Component, uid: string, dateMs: number): { master?: ICAL.Component; changed?: ICAL.Component } {
+  const entries = entriesOf(comp, uid)
+  const master = entries.find((v) => !v.hasProperty('recurrence-id'))
+  const changed = entries.find((v) => recurrenceDateOf(v) === dateMs)
+  return { master: master && (changed || hasSeriesDate(master, dateMs)) ? master : undefined, changed }
+}
+
+// Names a date of a series the way its start is written: servers and other apps match the two
+function seriesDateProperty(name: 'recurrence-id' | 'exdate' | 'dtstart', master: ICAL.Component, dateMs: number): ICAL.Property {
+  const ical = getIcal()
+  const start = new ical.Event(master, { exceptions: [] }).startDate
+  const prop = new ical.Property(name)
+  if (start.isDate) {
+    prop.setValue(ical.Time.fromDateString(formatLocalYmdDash(dateMs)))
+    return prop
+  }
+  const isFloating = start.zone === ical.Timezone.localTimezone
+  const time = ical.Time.fromJSDate(new Date(dateMs), !isFloating)
+  prop.setValue(isFloating ? time : time.convertToZone(start.zone))
+  const tzid = master.getFirstProperty('dtstart')?.getParameter('tzid')
+  if (tzid) prop.setParameter('tzid', tzid)
+  return prop
+}
+
+/** The entry for one date of a series, made from the series when that date was never changed before. */
+function entryForSeriesDate(comp: ICAL.Component, uid: string, dateMs: number): ICAL.Component | null {
+  const { master, changed } = findSeriesDate(comp, uid, dateMs)
+  if (changed || !master) return changed ?? null
+  const entry = copyOf(master)
+  for (const name of ['rrule', 'rdate', 'exdate', 'exrule']) entry.removeAllProperties(name)
+  entry.addProperty(seriesDateProperty('recurrence-id', master, dateMs))
+  // The copy starts where the series does; it belongs on its own date, for as long as the others last
+  const start = seriesDateProperty('dtstart', master, dateMs)
+  entry.removeAllProperties('dtstart')
+  entry.addProperty(start)
+  if (entry.hasProperty('dtend')) {
+    const end = seriesDateProperty('dtstart', master, dateMs).getFirstValue() as ICAL.Time
+    end.addDuration(new (getIcal().Event)(master, { exceptions: [] }).duration)
+    const endProp = new (getIcal().Property)('dtend')
+    endProp.setValue(end)
+    const tzid = start.getParameter('tzid')
+    if (tzid) endProp.setParameter('tzid', tzid)
+    entry.removeAllProperties('dtend')
+    entry.addProperty(endProp)
+  }
+  comp.addSubcomponent(entry)
+  return entry
+}
+
+/** The series without one of its dates, or null when nothing is left of it. */
+export function removeSeriesDate(rawIcs: string, uid: string, dateMs: number): string | null {
+  const ical = getIcal()
+  const comp = new ical.Component(ical.parse(rawIcs))
+  const { master, changed } = findSeriesDate(comp, uid, dateMs)
+  if (!master && !changed) throw new Error(DATE_GONE)
+  if (changed) comp.removeSubcomponent(changed)
+  if (master) master.addProperty(seriesDateProperty('exdate', master, dateMs))
+  return comp.getFirstSubcomponent('vevent') ? comp.toString() : null
 }
 
 /**
@@ -1224,13 +1505,16 @@ export function patchCalDavVEventIcs(
     endAt: number
     allDay: boolean
     attendees?: string[]
-  }
+  },
+  /** `seriesDate` changes only that date of a series; `own` is the address of the person making the change */
+  { seriesDate, own }: { seriesDate?: number; own?: string } = {}
 ): string {
   const ical = getIcal()
   const jcal = ical.parse(rawIcs)
   const comp = new ical.Component(jcal)
-  const vevent = findMatchingVEvent(comp, uid)
+  const vevent = seriesDate === undefined ? findMatchingVEvent(comp, uid) : entryForSeriesDate(comp, uid, seriesDate)
   if (!vevent) {
+    if (seriesDate !== undefined) throw new Error(DATE_GONE)
     return buildCalDavVEventIcs(uid, payload)
   }
 
@@ -1304,9 +1588,11 @@ export function patchCalDavVEventIcs(
     }
   }
 
-  // Bump SEQUENCE if present
+  // Bump SEQUENCE if present. It counts the organizer's changes: raised by a guest, their next one would look old
+  const organizer = stripMailtoPrefix(String(vevent.getFirstPropertyValue('organizer') || '')).toLowerCase()
+  const isOrganizer = !own || !organizer || organizer === own.trim().toLowerCase()
   const seqVal = vevent.getFirstPropertyValue('sequence')
-  if (seqVal !== null && seqVal !== undefined) {
+  if (isOrganizer && seqVal !== null && seqVal !== undefined) {
     const nextSeq = Number(seqVal)
     if (Number.isFinite(nextSeq)) {
       vevent.updatePropertyWithValue('sequence', nextSeq + 1)
@@ -1321,25 +1607,32 @@ export function patchCalDavAttendeePartstat(
   uid: string,
   attendeeEmail: string,
   attendeeName: string | undefined,
-  response: CalendarRsvpStatus
+  response: CalendarRsvpStatus,
+  /** Answers for this date of a series only */
+  seriesDate?: number
 ): string {
   const ical = getIcal()
   const jcal = ical.parse(rawIcs)
   const comp = new ical.Component(jcal)
-  const vevent = findMatchingVEvent(comp, uid)
-  if (!vevent) return rawIcs
+  const whole = findMatchingVEvent(comp, uid)
+  // The calendar may hold just that date, as a meeting of its own
+  const isOneOfSeries = seriesDate !== undefined && whole && (whole.hasProperty('rrule') || whole.hasProperty('rdate') || whole.hasProperty('recurrence-id'))
+  const vevent = isOneOfSeries ? entryForSeriesDate(comp, uid, seriesDate) : whole
+  if (!vevent) {
+    if (isOneOfSeries) throw new Error(DATE_GONE)
+    return rawIcs
+  }
 
   const partstat = rsvpStatusToPartstat(response)
   const targetEmail = sanitizeIcsSingleLine(attendeeEmail).toLowerCase()
-  let updated = false
+  const ownEntries = (v: ICAL.Component): ICAL.Property[] =>
+    v.getAllProperties('attendee').filter((p) => stripMailtoPrefix(String(p.getFirstValue() || '')).toLowerCase() === targetEmail)
+  const answerIn = (v: ICAL.Component): string => String(ownEntries(v)[0]?.getParameter('partstat') || '')
 
-  for (const prop of vevent.getAllProperties('attendee')) {
-    const email = stripMailtoPrefix(String(prop.getFirstValue() || '')).toLowerCase()
-    if (email === targetEmail) {
-      prop.setParameter('partstat', partstat)
-      updated = true
-    }
-  }
+  // An answer for the series also counts for its changed dates, except those answered differently
+  const sameAnswer = vevent === whole ? entriesOf(comp, uid).filter((v) => v !== whole && ownEntries(v).length > 0 && answerIn(v) === answerIn(whole)) : []
+  for (const v of [vevent, ...sameAnswer]) for (const prop of ownEntries(v)) prop.setParameter('partstat', partstat)
+  const updated = ownEntries(vevent).length > 0
 
   if (!updated && targetEmail) {
     const prop = new ical.Property('attendee')
@@ -1370,6 +1663,8 @@ export function buildItipReplyIcs(input: {
   attendeeEmail: string
   attendeeName?: string
   response: CalendarRsvpStatus
+  /** The date of the series this answers; without it the answer is for the whole meeting */
+  seriesDate?: number
 }): string {
   const fmtUtc = (ms: number) => new Date(ms).toISOString().replace(/[-:]/g, '').split('.')[0] + 'Z'
   const dateLines = input.allDay
@@ -1393,6 +1688,9 @@ export function buildItipReplyIcs(input: {
       'METHOD:REPLY',
       'BEGIN:VEVENT',
       `UID:${sanitizeIcsSingleLine(input.uid)}`,
+      ...(input.seriesDate === undefined
+        ? []
+        : [input.allDay ? `RECURRENCE-ID;VALUE=DATE:${formatLocalIcsDate(input.seriesDate)}` : `RECURRENCE-ID:${fmtUtc(input.seriesDate)}`]),
       `DTSTAMP:${fmtUtc(Date.now())}`,
       ...dateLines,
       `SUMMARY:${escapeIcsText(input.summary || '(No title)')}`,
@@ -1491,9 +1789,7 @@ export async function sendItipReplyEmail(
     icsContent: string
   }
 ): Promise<{ ok: boolean; error?: string }> {
-  const pass = account.smtpSeparateAuth
-    ? secrets.get(`smtp_pass:${account.id}`) || secrets.get(`imap_pass:${account.id}`)
-    : secrets.get(`imap_pass:${account.id}`)
+  const pass = smtpPassword(account, secrets)
   if (!pass || !account.smtpHost) {
     return { ok: false, error: 'Missing SMTP credentials or host.' }
   }
@@ -1504,20 +1800,7 @@ export async function sendItipReplyEmail(
 
   const label =
     input.response === 'accepted' ? 'Accepted' : input.response === 'tentative' ? 'Tentative' : 'Declined'
-  const isImplicitTls = account.smtpSecure !== false
-  const nodemailer = await getNodemailer()
-  const transporter = nodemailer.createTransport({
-    host: account.smtpHost,
-    port: account.smtpPort || 465,
-    secure: isImplicitTls,
-    requireTLS: !isImplicitTls,
-    disableUrlAccess: true,
-    disableFileAccess: true,
-    auth: {
-      user: account.smtpSeparateAuth && account.smtpUsername ? account.smtpUsername : account.email,
-      pass
-    }
-  })
+  const transporter = await createSmtpTransport(account, pass)
 
   await transporter.sendMail({
     from: { name: account.name, address: account.email },
@@ -1580,6 +1863,11 @@ export async function updateCalDavEvent(
   const attendees = mergeCalDavAttendees(existing.attendees, payload.attendees)
 
   const match = await fetchTargetCalDavObject(client, target, uid, existing.caldavObjectUrl)
+  const seriesDate = seriesDateOf(existing)
+  // Written anew, one date would take the place of the whole series
+  if (seriesDate !== undefined && !(typeof match?.data === 'string' && match.data.trim())) {
+    return { ok: false, error: 'The series was not found on the calendar. Sync calendars and try again.' }
+  }
 
   let caldavObjectUrl = existing.caldavObjectUrl
   let caldavEtag = existing.caldavEtag
@@ -1594,7 +1882,7 @@ export async function updateCalDavEvent(
             endAt: payload.endAt,
             allDay: payload.allDay,
             attendees: payload.attendees === undefined ? undefined : attendees.map((a) => a.email)
-          })
+          }, { seriesDate, own: account.email })
         : buildCalDavVEventIcs(uid, {
             ...payload,
             attendees: attendees.map((a) => a.email)
@@ -1666,7 +1954,8 @@ export async function respondCalDavEvent(
   secrets: SecretStore,
   existing: CalendarEvent,
   response: CalendarRsvpStatus,
-  db: GlassmailDB
+  db: GlassmailDB,
+  seriesDate?: number
 ): Promise<CalendarRsvpResult> {
   const client = await openCalDavClient(account, secrets)
   if (!client) return { ok: false, eventId: existing.id, error: 'CalDAV connection unavailable.' }
@@ -1681,7 +1970,7 @@ export async function respondCalDavEvent(
     return { ok: false, eventId: existing.id, error: 'CalDAV event object not found on server.' }
   }
 
-  const patchedIcs = patchCalDavAttendeePartstat(match.data, uid, account.email, account.name || undefined, response)
+  const patchedIcs = patchCalDavAttendeePartstat(match.data, uid, account.email, account.name || undefined, response, seriesDate)
   const updateRes = await client.updateCalendarObject({
     calendarObject: {
       ...match,
@@ -1735,6 +2024,23 @@ export async function respondCalDavEvent(
   })
 
   return { ok: true, eventId: existing.id }
+}
+
+/** Takes one date out of a series; the others stay. */
+export async function deleteCalDavSeriesDate(account: Account, secrets: SecretStore, event: CalendarEvent): Promise<void> {
+  const seriesDate = seriesDateOf(event)
+  const client = await openCalDavClient(account, secrets)
+  if (!client) throw new Error('CalDAV credentials or server URL missing.')
+  const target = (await client.fetchCalendars()).find((c) => c.url === event.calendarId)
+  const match = target && (await fetchTargetCalDavObject(client, target, event.remoteId, event.caldavObjectUrl))
+  if (seriesDate === undefined || typeof match?.data !== 'string') {
+    throw new Error('The series was not found on the calendar. Sync calendars and try again.')
+  }
+  const data = removeSeriesDate(match.data, event.remoteId, seriesDate)
+  const res = data
+    ? await client.updateCalendarObject({ calendarObject: { ...match, data } })
+    : await client.deleteCalendarObject({ calendarObject: match })
+  if (!res.ok) throw new Error(`CalDAV delete failed (HTTP ${res.status})`)
 }
 
 export async function deleteCalDavEvent(

@@ -1,6 +1,7 @@
 import type { calendar_v3 } from 'googleapis'
 import type { OAuth2Client } from 'google-auth-library'
 import { createCalendarClient } from '../mail/google-apis'
+import { repeatOf } from './repeat'
 import type { GlassmailDB } from '../db/database'
 import type {
   Account,
@@ -496,13 +497,14 @@ export async function createGoogleCalendarEvent(
 ): Promise<{ ok: boolean; id?: string }> {
   const calendar = createCalendarClient(auth)
   const calendarId = payload.calendarId || 'primary'
+  const repeat = repeatOf(payload)
 
   const start = payload.allDay
     ? { date: formatLocalYmd(payload.startAt) }
-    : { dateTime: new Date(payload.startAt).toISOString() }
+    : { dateTime: new Date(payload.startAt).toISOString(), timeZone: repeat?.timeZone }
   const end = payload.allDay
     ? { date: formatLocalYmd(Math.max(payload.endAt, payload.startAt + 86_400_000)) }
-    : { dateTime: new Date(payload.endAt).toISOString() }
+    : { dateTime: new Date(payload.endAt).toISOString(), timeZone: repeat?.timeZone }
 
   const res = await calendar.events.insert({
     calendarId,
@@ -514,11 +516,14 @@ export async function createGoogleCalendarEvent(
       location: payload.location,
       start,
       end,
+      ...(repeat && { recurrence: [`RRULE:FREQ=${repeat.freq}`] }),
       attendees: (payload.attendees || []).filter(Boolean).map((email) => ({ email }))
     }
   })
 
   const item = res.data
+  // The dates of a series have ids of their own, which the next sync brings
+  if (item.id && repeat) return { ok: true }
   if (item.id) {
     const id = `${account.id}|gcal|${calendarId}|${item.id}`
     const { description, descriptionHtml } = normalizeEventDescription(item.description ?? payload.description ?? '')

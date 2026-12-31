@@ -1,5 +1,5 @@
 import { formatThreadListDate, regionLocale } from '../../../shared/region'
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useShallow } from 'zustand/react/shallow'
 import {
   AlignJustify,
@@ -47,7 +47,7 @@ import {
   LOCAL_ONLY_DRAFT_LABEL,
   LOCAL_ONLY_DRAFT_TOOLTIP
 } from '../utils/messageFolder'
-import { buildReplyComposerState } from '../utils/replyHelper'
+import { buildReplyComposerState, messageToAnswer } from '../utils/replyHelper'
 import { resolveRowActionTargets } from '../utils/threadSelection'
 import { ContextMenu, type ContextMenuItem, type ContextMenuState } from './ContextMenu'
 import { showCursorPill } from './CursorFeedbackPill'
@@ -446,6 +446,13 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
     setMeasureVersion((v) => v + 1)
   }, [listDensity, width, activeMailbox, activeFolderName])
 
+  // Another folder opens at its top; the old position would leave a gap where its newest mail belongs
+  useLayoutEffect(() => {
+    if (scrollContainerRef.current) scrollContainerRef.current.scrollTop = 0
+    latestScrollTopRef.current = 0
+    setScrollTop(0)
+  }, [activeMailbox, activeFolderName, activeCategory, activeAccountIds.join('|')])
+
   useEffect(() => {
     const el = scrollContainerRef.current
     if (!el) return
@@ -614,6 +621,14 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
     () => computeVirtualWindow(virtualItemHeights, scrollTop, viewportHeight, 6),
     [virtualItemHeights, scrollTop, viewportHeight]
   )
+
+  // A filter that shortens the list moves it up without a scroll event; the rows shown must follow
+  useLayoutEffect(() => {
+    const top = scrollContainerRef.current?.scrollTop
+    if (top === undefined || top === latestScrollTopRef.current) return
+    latestScrollTopRef.current = top
+    setScrollTop(top)
+  }, [virtualItems])
 
   const hoverLayoutKey = useMemo(
     () => `${listDensity}:${virtualWindow.startIndex}:${virtualWindow.endIndex}:${visibleThreadIds.join(',')}`,
@@ -1697,7 +1712,9 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
                     All clear here
                   </p>
                   <p className="mt-1 text-[12px]" style={{ color: 'var(--text-muted)' }}>
-                    No conversations match the current filter.
+                    {inboxFilter.trim() || parsedSearch || activeCategory !== 'all'
+                      ? 'No conversations match the current filter.'
+                      : `Nothing in ${mailboxTitle}.`}
                   </p>
                 </div>
               )
@@ -1760,15 +1777,17 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
                 const showUrgency = Boolean(aiMeta && aiMeta.urgency >= 2)
                 const showNeedsReply = Boolean(aiMeta && aiMeta.needsReply && aiMeta.urgency >= 1)
                 const selfEmail = (t.accountEmail || '').toLowerCase()
+                // A search finds mail from every folder, whichever one it was started in
+                const rowFolder = parsedSearch ? t.folderRole : activeMailbox
                 const sentOrDraftRecipient =
-                  activeMailbox === 'sent' || activeMailbox === 'drafts'
+                  rowFolder === 'sent' || rowFolder === 'drafts'
                     ? t.participants.find(
                         (p) => p.email && p.email.toLowerCase() !== selfEmail
                       )
                     : undefined
                 const latestIsSelf =
-                  activeMailbox !== 'sent' &&
-                  activeMailbox !== 'drafts' &&
+                  rowFolder !== 'sent' &&
+                  rowFolder !== 'drafts' &&
                   (Boolean(t.waitingSince) || (t.latestFrom.email || '').toLowerCase() === selfEmail)
                 const repliedCorrespondent = latestIsSelf
                   ? t.latestExternalFrom ||
@@ -1777,7 +1796,7 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
                 const showRepliedIndicator = Boolean(latestIsSelf && repliedCorrespondent)
                 const displayParty = sentOrDraftRecipient
                   ? `To: ${sentOrDraftRecipient.name || sentOrDraftRecipient.email}`
-                  : activeMailbox === 'drafts'
+                  : rowFolder === 'drafts'
                     ? '(No recipient)'
                     : repliedCorrespondent
                       ? repliedCorrespondent.name || repliedCorrespondent.email
@@ -1850,8 +1869,7 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
                           if (activeMailbox === 'drafts') {
                             const detail = await window.glassmail.getThread(t.id)
                             const msg =
-                              [...(detail?.messages || [])].reverse().find(isOpenDraft) ||
-                              detail?.messages[detail.messages.length - 1]
+                              [...(detail?.messages || [])].reverse().find(isOpenDraft)
                             if (detail && msg) {
                               openComposer({
                                 mode: detail.messages.length > 1 ? 'reply' : 'new',
@@ -1863,6 +1881,8 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
                                 body: msg.bodyText || '',
                                 bodyHtml: msg.bodyHtml || undefined,
                                 replyToThreadId: detail.messages.length > 1 ? detail.id : undefined,
+                                replyToMessageId:
+                                  detail.messages.length > 1 ? messageToAnswer(detail.messages)?.messageIdHeader : undefined,
                                 draftThreadId: detail.messages.length === 1 ? detail.id : undefined,
                                 draftRemoteId: msg.remoteId,
                                 attachments: msg.attachments

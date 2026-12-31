@@ -298,7 +298,7 @@ interface AppState {
   confirmDialog: ConfirmDialogState | null
   settingsOpen: boolean
   settingsInitialTab: 'accounts' | 'phone' | 'ai' | 'general' | 'themes' | 'shortcuts' | 'privacy' | 'snippets' | 'mcp' | 'updates'
-  settingsInitialSection: 'gmail' | 'microsoft' | 'imap' | 'outlook' | null
+  settingsInitialSection: 'add' | 'gmail' | 'microsoft' | 'imap' | 'outlook' | null
   composer: ComposerState
   toast: {
     id: number
@@ -455,6 +455,8 @@ interface AppState {
   queueCalendarEventDelete: (opts: {
     eventIds: string[]
     label: string
+    /** Leaves the other dates of a CalDAV series */
+    onlyThisDate?: boolean
     delayMs?: number
     onCommitted?: () => Promise<void> | void
   }) => void
@@ -1274,11 +1276,23 @@ interface PendingUndoSendJob {
 }
 const pendingUndoSends = new Map<number, PendingUndoSendJob>()
 let nextUndoSendJobId = 1
-// Autosaves of messages now being sent, with the number of sends under way for each
+// Autosaves of messages now being sent or put in Drafts, with the number under way for each
 const autosavesBeingSent = new Map<string, number>()
 
-/** True while a message with this autosave is going out: its text is no longer unfinished work to restore. */
+/** True while a message with this autosave is going out or into Drafts: its text is no longer unfinished work to restore. */
 export const isAutosaveBeingSent = (autosaveKey: string): boolean => autosavesBeingSent.has(autosaveKey)
+
+/** Marks an autosave as belonging to a message on its way; call the result when it has arrived. */
+export function holdAutosave(autosaveKey: string | undefined): () => void {
+  if (!autosaveKey) return () => undefined
+  autosavesBeingSent.set(autosaveKey, (autosavesBeingSent.get(autosaveKey) ?? 0) + 1)
+  return () => {
+    const left = (autosavesBeingSent.get(autosaveKey) ?? 1) - 1
+    if (left > 0) autosavesBeingSent.set(autosaveKey, left)
+    else autosavesBeingSent.delete(autosaveKey)
+  }
+}
+
 let beforeUnloadUndoSendHooked = false
 
 const LEGACY_COMPOSER_DRAFT_PREFIX = 'everybox:composerDraft:'
@@ -3785,14 +3799,14 @@ export const useAppStore = create<AppState>((set, get) => ({
   openCalendarEvent: (eventId, startAt) =>
     set({ activeView: 'calendar', pendingCalendarEvent: { eventId, startAt } }),
   clearPendingCalendarEvent: () => set({ pendingCalendarEvent: null }),
-  queueCalendarEventDelete: ({ eventIds, label, delayMs = 5000, onCommitted }) => {
+  queueCalendarEventDelete: ({ eventIds, label, onlyThisDate, delayMs = 5000, onCommitted }) => {
     const uniqueIds = Array.from(new Set(eventIds.filter(Boolean)))
     if (uniqueIds.length === 0) return
 
     void (async () => {
       if (typeof window !== 'undefined' && typeof window.glassmail?.confirmCalendarDelete === 'function') {
         try {
-          const confirmRes = await window.glassmail.confirmCalendarDelete(uniqueIds)
+          const confirmRes = await window.glassmail.confirmCalendarDelete(uniqueIds, onlyThisDate)
           if (!confirmRes.ok) return
         } catch {
           return
@@ -3840,7 +3854,7 @@ export const useAppStore = create<AppState>((set, get) => ({
           let firstError: string | undefined
           for (const id of uniqueIds) {
             try {
-              const res = await window.glassmail.deleteCalendarEvent(id)
+              const res = await window.glassmail.deleteCalendarEvent(id, onlyThisDate)
               if (!res.ok && !firstError) {
                 firstError = res.error || 'Could not delete event'
               }
@@ -4057,13 +4071,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     const ms = Math.max(0, delaySeconds) * 1000
     const jobId = nextUndoSendJobId++
     const queuedAt = Date.now()
-    if (autosaveKey) autosavesBeingSent.set(autosaveKey, (autosavesBeingSent.get(autosaveKey) ?? 0) + 1)
-    const releaseAutosave = (): void => {
-      if (!autosaveKey) return
-      const left = (autosavesBeingSent.get(autosaveKey) ?? 1) - 1
-      if (left > 0) autosavesBeingSent.set(autosaveKey, left)
-      else autosavesBeingSent.delete(autosaveKey)
-    }
+    const releaseAutosave = holdAutosave(autosaveKey)
 
     if (!beforeUnloadUndoSendHooked && typeof window !== 'undefined') {
       beforeUnloadUndoSendHooked = true
@@ -4126,26 +4134,39 @@ export const useAppStore = create<AppState>((set, get) => ({
         if (hasActiveDirtyComposer) {
           const saved = await window.glassmail.saveDraft(payload).catch(() => ({ ok: false as const, draftThreadId: undefined }))
           await get().refreshAll()
-          const failedMsg = res.maybeSent
-            ? `${res.error} A copy is in Drafts.`
-            : res.error
-              ? `Send failed (${res.error}) — saved to Drafts`
-              : 'Send failed — saved to Drafts'
+          const outcome = res.maybeSent ? res.error : `Your message was not sent${saved.ok ? ' and is in Drafts' : ''}.`
+          const detail = res.maybeSent ? (saved.ok ? 'A copy is in Drafts.' : '') : res.error || ''
+          if (!saved.ok) {
+            // Nothing else holds the text now, so it stays within reach until it is opened
+            get().showToast(
+              `${outcome} ${detail}`.trim(),
+              async () => {
+                get().openComposer(draftRestore)
+              },
+              600_000,
+              { actionLabel: 'Open message', selfToast: true }
+            )
+            return
+          }
           get().showToast(
-            failedMsg,
+            `${outcome} ${detail}`.trim(),
             async () => {
               get().setActiveView('mail')
               await get().setActiveMailbox('drafts')
-              if (saved.ok && saved.draftThreadId) {
+              if (saved.draftThreadId) {
                 await get().selectThread(saved.draftThreadId)
               }
             },
-            res.maybeSent ? 20_000 : 8000,
+            20_000,
             { actionLabel: 'Open Draft', selfToast: true }
           )
         } else {
           get().openComposer(draftRestore)
-          get().showToast(res.error || 'Failed to send message', undefined, res.maybeSent ? 20_000 : 5000)
+          get().showToast(
+            res.maybeSent ? res.error! : `Your message was not sent. ${res.error || ''}`.trim(),
+            undefined,
+            20_000
+          )
         }
       }
     }

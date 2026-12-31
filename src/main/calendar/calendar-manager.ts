@@ -1,7 +1,9 @@
+import { isSeries } from './repeat'
 import { regionLocale } from '../../shared/region'
 import type { GlassmailDB } from '../db/database'
 import type { SecretStore } from '../security/secrets'
 import type {
+  Account,
   CalendarEvent,
   CalendarInvite,
   CalendarRsvpResult,
@@ -33,8 +35,10 @@ import {
 import {
   buildItipCounterIcs,
   buildItipReplyIcs,
+  inviteDateOf,
   createCalDavEvent,
   deleteCalDavEvent,
+  deleteCalDavSeriesDate,
   exportEventsToIcs,
   ingestIcsText,
   PLAIN_ADDRESS_RE,
@@ -42,7 +46,10 @@ import {
   respondCalDavEvent,
   sendItipReplyEmail,
   syncImapAccountCalendars,
-  updateCalDavEvent
+  seriesDateId,
+  seriesDateOf,
+  updateCalDavEvent,
+  updateCalDavMeeting
 } from './caldav-sync'
 import { createGraphClient } from '../mail/microsoft-graph'
 import {
@@ -330,8 +337,18 @@ export class CalendarManager {
     return this.db.findCalendarEventForInvite(accountId, uid, startAt, title)
   }
 
-  /** `invite` is the meeting an event on a calendar of this computer is the person's copy of. */
+  /** `invite` is the meeting the new event is the person's copy of. */
   async createEvent(
+    payload: CreateCalendarEventPayload,
+    invite?: CalendarInvite
+  ): Promise<{ ok: boolean; id?: string; error?: string }> {
+    const res = await this.storeNewEvent(payload, invite)
+    // Without an id the event is only at the provider, as a series is: a sync brings its dates
+    if (res.ok && !res.id) await this.syncWhenFree()
+    return res
+  }
+
+  private async storeNewEvent(
     payload: CreateCalendarEventPayload,
     invite?: CalendarInvite
   ): Promise<{ ok: boolean; id?: string; error?: string }> {
@@ -358,7 +375,9 @@ export class CalendarManager {
         meetingUrl,
         organizer: invite?.organizerEmail
           ? { name: invite.organizerName, email: invite.organizerEmail }
-          : { name: account.name || undefined, email: account.email },
+          : invite
+            ? undefined
+            : { name: account.name || undefined, email: account.email },
         startAt: payload.startAt,
         endAt: payload.endAt,
         allDay: payload.allDay,
@@ -383,7 +402,7 @@ export class CalendarManager {
       } else if (account.provider === 'microsoft') {
         return await createMicrosoftEvent(account, createGraphClient(account.id, this.secrets), payload, this.db)
       } else {
-        return await createCalDavEvent(account, this.secrets, payload, this.db)
+        return await createCalDavEvent(account, this.secrets, payload, this.db, invite)
       }
     } catch (err) {
       return { ok: false, error: err instanceof Error ? err.message : String(err) }
@@ -392,7 +411,12 @@ export class CalendarManager {
 
   // A received invite is added to this user's calendar only: the event is built from the stored invite
   // and carries no guests, so nobody on the sender's list is invited from this user's account.
-  async addInvite(threadId: string, messageId: string): Promise<{ ok: boolean; id?: string; error?: string }> {
+  // `answered`: the person said yes, so the meeting's id is kept to match later changes, whoever passed it on.
+  async addInvite(
+    threadId: string,
+    messageId: string,
+    answered = false
+  ): Promise<{ ok: boolean; id?: string; error?: string }> {
     const message = this.db.getThreadDetail(threadId)?.messages.find((m) => m.id === messageId)
     const invite = message?.calendarInvite
     if (!message || !invite) return { ok: false, error: 'Invite not found.' }
@@ -410,12 +434,50 @@ export class CalendarManager {
         endAt: Date.parse(invite.endIso),
         allDay: Boolean(invite.allDay)
       },
-      fromOrganizer ? invite : undefined
+      fromOrganizer ? invite : answered ? { ...invite, organizerEmail: undefined, organizerName: undefined } : undefined
     )
     if (res.ok && res.id) {
       this.db.updateMessageInviteStatus(message.id, invite.status, res.id)
     }
     return res
+  }
+
+  private async answerOrganizer(
+    account: Account,
+    invite: CalendarInvite,
+    senderEmail: string,
+    response: CalendarRsvpStatus
+  ): Promise<{ ok: boolean; error?: string }> {
+    const organizerEmail = (invite.organizerEmail || senderEmail || '').trim()
+    if (!organizerEmail) return { ok: false, error: 'Organizer email address is missing.' }
+    const parsedStart = Date.parse(invite.startIso)
+    const parsedEnd = Date.parse(invite.endIso)
+    const startAt = Number.isFinite(parsedStart) ? parsedStart : Date.now()
+    const icsContent = buildItipReplyIcs({
+      uid: invite.uid,
+      summary: invite.summary,
+      startAt,
+      endAt: Number.isFinite(parsedEnd) && parsedEnd > startAt ? parsedEnd : startAt + 3600_000,
+      allDay: Boolean(invite.allDay),
+      organizerEmail,
+      organizerName: invite.organizerName,
+      attendeeEmail: account.email,
+      attendeeName: account.name || undefined,
+      response,
+      seriesDate: inviteDateOf(invite.rawIcs)
+    })
+    return sendItipReplyEmail(account, this.secrets, {
+      toEmail: organizerEmail,
+      summary: invite.summary,
+      response,
+      icsContent
+    })
+  }
+
+  // A sync that is already running may have read the calendar before the change
+  private async syncWhenFree(): Promise<void> {
+    for (let i = 0; this.syncing && i < 150; i++) await new Promise((resolve) => setTimeout(resolve, 200))
+    await this.syncAllCalendars()
   }
 
   private toInviteRsvpStatus(response: CalendarRsvpStatus): CalendarInvite['status'] {
@@ -429,8 +491,10 @@ export class CalendarManager {
    * - Google Calendar: patches attendees[].responseStatus with sendUpdates: 'all'
    * - CalDAV: patches ATTENDEE PARTSTAT in-place via ical.js (and sends iTIP REPLY over SMTP if configured)
    * - Local/demo: updates local attendee status (and sends iTIP REPLY over SMTP if configured for non-demo IMAP)
+   * One date of a CalDAV series is answered on its own. `invited` is for an answer to an email, which says itself
+   * whether it is about one date or the whole meeting.
    */
-  async respondToEvent(eventId: string, response: CalendarRsvpStatus): Promise<CalendarRsvpResult> {
+  async respondToEvent(eventId: string, response: CalendarRsvpStatus, invited?: { seriesDate?: number }): Promise<CalendarRsvpResult> {
     if (response !== 'accepted' && response !== 'tentative' && response !== 'declined') {
       return { ok: false, error: 'Invalid RSVP response.' }
     }
@@ -495,7 +559,8 @@ export class CalendarManager {
       }
 
       if (ev.source === 'caldav') {
-        const caldavRes = await respondCalDavEvent(account, this.secrets, ev, response, this.db)
+        const seriesDate = invited ? invited.seriesDate : seriesDateOf(ev)
+        const caldavRes = await respondCalDavEvent(account, this.secrets, ev, response, this.db, seriesDate)
         if (!caldavRes.ok) return caldavRes
         const organizerEmail = ev.organizer?.email?.trim()
         if (
@@ -514,7 +579,8 @@ export class CalendarManager {
               organizerName: ev.organizer?.name,
               attendeeEmail: account.email,
               attendeeName: account.name || undefined,
-              response
+              response,
+              seriesDate
             })
             await sendItipReplyEmail(account, this.secrets, {
               toEmail: organizerEmail,
@@ -526,6 +592,8 @@ export class CalendarManager {
             // CalDAV server already accepted the updated PARTSTAT; SMTP iTIP is best-effort
           }
         }
+        // Every date of the series is one file on the server, which has just changed
+        if (seriesDateOf(ev) !== undefined) await this.syncWhenFree()
         return caldavRes
       }
 
@@ -542,7 +610,8 @@ export class CalendarManager {
             organizerName: ev.organizer?.name,
             attendeeEmail: account.email,
             attendeeName: account.name || undefined,
-            response
+            response,
+            seriesDate: invited?.seriesDate
           })
           const sendRes = await sendItipReplyEmail(account, this.secrets, {
             toEmail: organizerEmail,
@@ -647,9 +716,28 @@ export class CalendarManager {
     }
 
     if (invite.calendarEventId) {
-      const res = await this.respondToEvent(invite.calendarEventId, response)
+      const seriesDate = inviteDateOf(invite.rawIcs)
+      const matched = this.db.getCalendarEventById(invite.calendarEventId)
+      // An invitation is matched by its time, which for a moved date may be nearer to another date of the series
+      const event = (seriesDate !== undefined && matched && this.db.getCalendarEventById(seriesDateId(matched, seriesDate))) || matched
+      const isImap = account.provider === 'imap' && !account.isDemo
+      const sender = { email: invite.senderRefused ? undefined : message.from.email, folderRole: message.folderRole }
+      // The organizer moved the meeting: the copy on the calendar takes the new time along with the answer
+      if (isImap && event?.source === 'caldav' && response !== 'declined' && isFromOrganizer(sender, event)) {
+        const moved = await updateCalDavMeeting(account, this.secrets, event, invite, this.db).catch(
+          (err: Error): { ok: boolean; error?: string } => ({ ok: false, error: err.message })
+        )
+        if (!moved.ok) return { ok: false, error: moved.error }
+      }
+      const res = await this.respondToEvent(event?.id ?? invite.calendarEventId, response, { seriesDate })
       if (res.ok) {
         this.db.updateMessageInviteStatus(message.id, inviteStatus, res.eventId)
+        // An invitation someone else passed on is stored without an organizer, so the answer above told nobody
+        const stored = isImap && event && !event.organizer?.email ? this.db.getStoredInvite(message.id) : null
+        if (stored) {
+          const sent = await this.answerOrganizer(account, stored, message.from.email, response)
+          if (!sent.ok) return { ok: false, error: sent.error }
+        }
       }
       return res
     }
@@ -699,38 +787,20 @@ export class CalendarManager {
       }
 
       if (account.provider === 'imap') {
-        const organizerEmail = (invite.organizerEmail || message.from.email || '').trim()
-        if (!organizerEmail) {
-          return { ok: false, error: 'Organizer email address is missing.' }
-        }
-        const startAt = Date.parse(invite.startIso)
-        const parsedEnd = Date.parse(invite.endIso)
-        const safeStart = Number.isFinite(startAt) ? startAt : Date.now()
-        const safeEnd = Number.isFinite(parsedEnd) && parsedEnd > safeStart ? parsedEnd : safeStart + 3600_000
-
-        const icsContent = buildItipReplyIcs({
-          uid: invite.uid,
-          summary: invite.summary,
-          startAt: safeStart,
-          endAt: safeEnd,
-          allDay: Boolean(invite.allDay),
-          organizerEmail,
-          organizerName: invite.organizerName,
-          attendeeEmail: account.email,
-          attendeeName: account.name || undefined,
-          response
-        })
-        const sendRes = await sendItipReplyEmail(account, this.secrets, {
-          toEmail: organizerEmail,
-          summary: invite.summary,
-          response,
-          icsContent
-        })
+        const sendRes = await this.answerOrganizer(account, invite, message.from.email, response)
         if (!sendRes.ok) {
           return { ok: false, error: sendRes.error || 'Failed to send RSVP reply.' }
         }
         this.db.updateMessageInviteStatus(message.id, inviteStatus)
-        return { ok: true }
+        if (response === 'declined') return { ok: true }
+        // Nothing else puts the meeting on this calendar: the answer only went to the organizer
+        const added = await this.addInvite(threadId, messageId, true)
+        const calendarError = !added.ok
+          ? `It is not on your calendar: ${added.error}`
+          : !account.caldavUrl && isSeries(invite.rawIcs)
+            ? 'Only its first date is on your calendar, because a calendar kept on this computer cannot repeat events.'
+            : undefined
+        return { ok: true, eventId: added.id, calendarError }
       }
 
       return { ok: false, error: 'RSVP is not supported for this account type.' }
@@ -1047,7 +1117,12 @@ export class CalendarManager {
         error: 'Refusing to remove calendar event because the sender does not match the event organizer.'
       }
     }
-    const res = await this.deleteEvent(invite.calendarEventId)
+    const seriesDate = inviteDateOf(invite.rawIcs)
+    // One cancelled date leaves the others where they are
+    const isOneDate = seriesDate !== undefined && stored.source === 'caldav' && seriesDateOf(stored) !== undefined
+    const cancelled = isOneDate ? this.db.getCalendarEventById(seriesDateId(stored, seriesDate)) : stored
+    if (!cancelled) return { ok: false, error: 'That date was not found on your calendar. Sync calendars and try again.' }
+    const res = await this.deleteEvent(cancelled.id, isOneDate)
     if (res.ok) this.db.markMessageInviteRemoved(message.id)
     return res
   }
@@ -1141,7 +1216,10 @@ export class CalendarManager {
         return await updateMicrosoftEvent(account, createGraphClient(account.id, this.secrets), ev, normalizedPayload, this.db)
       }
       if (ev.source === 'caldav') {
-        return await updateCalDavEvent(account, this.secrets, ev, normalizedPayload, this.db)
+        const res = await updateCalDavEvent(account, this.secrets, ev, normalizedPayload, this.db)
+        // Every date of the series is one file on the server, which has just changed
+        if (res.ok && seriesDateOf(ev) !== undefined) await this.syncWhenFree()
+        return res
       }
       return { ok: false, error: 'Editing is not supported for this calendar source.' }
     } catch (err) {
@@ -1149,7 +1227,8 @@ export class CalendarManager {
     }
   }
 
-  async deleteEvent(eventId: string): Promise<{ ok: boolean; error?: string }> {
+  /** `onlyThisDate` leaves the other dates of a CalDAV series; Google and Microsoft always delete one date. */
+  async deleteEvent(eventId: string, onlyThisDate = false): Promise<{ ok: boolean; error?: string }> {
     const ev = this.db.getCalendarEventById(eventId)
     if (!ev) return { ok: false, error: 'Event not found.' }
     if (ev.readOnly) return { ok: false, error: 'Read-only events cannot be deleted.' }
@@ -1179,6 +1258,12 @@ export class CalendarManager {
         }
       } else if (ev.source === 'caldav') {
         try {
+          if (onlyThisDate && seriesDateOf(ev) !== undefined) {
+            await deleteCalDavSeriesDate(account, this.secrets, ev)
+            this.db.deleteCalendarEvent(eventId)
+            await this.syncWhenFree()
+            return { ok: true }
+          }
           await deleteCalDavEvent(account, this.secrets, ev)
         } catch (err) {
           return { ok: false, error: err instanceof Error ? err.message : String(err) }

@@ -15,6 +15,7 @@ import {
 import { useAppStore } from '../store/useAppStore'
 import { detectPresetByEmail } from '../utils/mailPresets'
 import { hasClassicOutlook } from '../utils/platform'
+import { CancelSignIn } from './CancelSignIn'
 import { GoogleReviewNote } from './GoogleReviewNote'
 import { PresetHint } from './PresetHint'
 import appIcon from '../assets/icon.png'
@@ -194,7 +195,8 @@ export const EmptyAccountsWelcome: React.FC = () => {
       })
       if (res.ok) {
         await refreshAll()
-        showToast(`Connected ${trimmedEmail}`)
+        if (res.sendError) showToast(`${trimmedEmail} receives mail, but sending does not work yet. ${res.sendError}`, undefined, 20_000)
+        else showToast(`Connected ${trimmedEmail}`)
       } else {
         setImapError(res.error || 'Could not connect this IMAP account.')
       }
@@ -445,6 +447,7 @@ export const EmptyAccountsWelcome: React.FC = () => {
                     {connectingGmail ? <Loader2 size={14} className="animate-spin" /> : <Mail size={14} />}
                     {connectingGmail ? 'Signing in…' : 'Sign in with Google'}
                   </button>
+                  {connectingGmail && <CancelSignIn />}
                   {!hasBuiltInGoogleClient && (
                     <button
                       type="button"
@@ -504,6 +507,7 @@ export const EmptyAccountsWelcome: React.FC = () => {
                   {connectingMicrosoft ? <Loader2 size={14} className="animate-spin" /> : <Mail size={14} />}
                   {connectingMicrosoft ? 'Waiting for Microsoft sign-in…' : 'Sign in with Microsoft'}
                 </button>
+                {connectingMicrosoft && <CancelSignIn />}
               </div>
             )}
 

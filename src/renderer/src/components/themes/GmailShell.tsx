@@ -1,3 +1,4 @@
+import { ShellInviteCard } from './ShellInviteCard'
 import { formatGmailRowDate, regionLocale } from '../../../../shared/region'
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { useShallow } from 'zustand/react/shallow'
@@ -58,7 +59,7 @@ import { SearchBarInput } from '../SearchBarInput'
 import { AISetupCard, isRendererAIUnconfigured } from '../AISetupCard'
 import { AIDraftCard, buildAIDraftSendPayload, draftedFor } from '../AIDraftCard'
 import { AccountBadge } from '../AccountIcon'
-import { buildReplyComposerState } from '../../utils/replyHelper'
+import { buildReplyComposerState, messageToAnswer } from '../../utils/replyHelper'
 import { buildFolderTree, renderFolderIcon, type FolderTreeNode } from '../../utils/folderTree'
 import { useInstantRowHoverDom } from '../../hooks/useInstantRowHover'
 import { usePaneZoom } from '../../hooks/usePaneZoom'
@@ -393,7 +394,6 @@ export const GmailShell: React.FC<{
     setReadThreads,
     triggerSync,
     refreshAll,
-    refreshTodayEvents,
     saveSettings,
     showToast,
     storePreDraft,
@@ -450,7 +450,6 @@ export const GmailShell: React.FC<{
       setReadThreads: s.setReadThreads,
       triggerSync: s.triggerSync,
       refreshAll: s.refreshAll,
-      refreshTodayEvents: s.refreshTodayEvents,
       saveSettings: s.saveSettings,
       showToast: s.showToast,
       storePreDraft: s.selectedThread
@@ -626,6 +625,7 @@ export const GmailShell: React.FC<{
     body: msg.bodyText || '',
     bodyHtml: msg.bodyHtml || undefined,
     replyToThreadId: detail.messages.length > 1 ? detail.id : undefined,
+    replyToMessageId: detail.messages.length > 1 ? messageToAnswer(detail.messages)?.messageIdHeader : undefined,
     draftThreadId: detail.messages.length === 1 ? detail.id : undefined,
     draftRemoteId: msg.remoteId,
     attachments: msg.attachments
@@ -663,6 +663,7 @@ export const GmailShell: React.FC<{
         bodyHtml: msg.bodyHtml || plainTextToSafeHtml(msg.bodyText || ''),
         bodyText: msg.bodyText || '',
         threadId: detail.messages.length > 1 ? detail.id : undefined,
+        replyToMessageId: draftRestore.replyToMessageId,
         draftThreadId: detail.messages.length === 1 ? detail.id : undefined,
         draftRemoteId: msg.remoteId,
         attachments: draftRestore.attachments
@@ -770,8 +771,7 @@ export const GmailShell: React.FC<{
       if (activeMailbox === 'drafts') {
         const detail = await window.glassmail.getThread(t.id)
         const msg =
-          [...(detail?.messages || [])].reverse().find(isOpenDraft) ||
-          detail?.messages[detail.messages.length - 1]
+          [...(detail?.messages || [])].reverse().find(isOpenDraft)
         if (detail && msg) {
           openDraftInComposer(detail, msg)
           return
@@ -1600,31 +1600,17 @@ export const GmailShell: React.FC<{
 
                     <div className="pl-[52px]">
                       {m.calendarInvite && (
-                        <div
-                          className="mt-3 flex flex-wrap items-center justify-between gap-3 rounded-xl border p-3.5"
-                          style={{ background: isDark ? '#282A2C' : '#F8FAFD', borderColor: g.border }}
-                        >
-                          <div className="flex items-center gap-3">
-                            <Calendar size={18} style={{ color: g.blue }} />
-                            <div>
-                              <div className="text-[13px] font-medium">{m.calendarInvite.summary}</div>
-                              <div className="text-[12px]" style={{ color: g.textMuted }}>
-                                {new Date(m.calendarInvite.startIso).toLocaleString(regionLocale())}
-                              </div>
-                            </div>
-                          </div>
-                          <button
-                            onClick={async () => {
-                              await window.glassmail.addInviteToCalendar(m.threadId, m.id)
-                              await refreshTodayEvents()
-                              showToast('Added invite to Calendar')
-                            }}
-                            className="rounded-full px-4 py-1.5 text-[12px] font-medium text-white"
-                            style={{ background: g.blue }}
-                          >
-                            Yes, add to Calendar
-                          </button>
-                        </div>
+                        <ShellInviteCard
+                          message={m}
+                          threadMessages={selectedThread.messages}
+                          accent={g.blue}
+                          buttonBg={g.blue}
+                          buttonText={isDark ? '#062E6F' : '#ffffff'}
+                          background={isDark ? '#282A2C' : '#F8FAFD'}
+                          border={g.border}
+                          muted={g.textMuted}
+                          rounded="rounded-full"
+                        />
                       )}
 
                       <AttachmentBar
@@ -1916,7 +1902,7 @@ export const GmailShell: React.FC<{
                     Accounts
                   </span>
                   <button
-                    onClick={() => openSettings('accounts')}
+                    onClick={() => openSettings('accounts', 'add')}
                     className="rounded-full p-1 transition hover:bg-[var(--bg-hover)]"
                     style={{ color: g.textSec }}
                     title="Add or manage accounts"
@@ -2136,7 +2122,11 @@ export const GmailShell: React.FC<{
                   )}
 
                   {/* Dense Single-Row Gmail Message List */}
-                  <div className="flex-1 overflow-y-auto" {...listHoverContainerProps}>
+                  <div
+                    key={`${activeMailbox}|${activeFolderName ?? ''}`}
+                    className="flex-1 overflow-y-auto"
+                    {...listHoverContainerProps}
+                  >
                     {threads.length === 0 ? (
                       <div className="p-12 text-center text-[13.5px]" style={{ color: g.textMuted }}>
                         No conversations in {activeFolderName || activeMailbox}.

@@ -81,6 +81,7 @@ import {
 } from './calendar/EventEditorModal'
 import { extractEventDraftFromSelection } from './calendar/selectionEventParser'
 import { stripHiddenCharacters } from '../../../../packages/shared/src/classifier'
+import { addInvite, answerInvite } from '../utils/inviteAnswer'
 import { findOwnAnswerInThread, getInviteCardActions } from '../../../../packages/shared/src/invite-actions'
 
 function formatImplicitEventTime(startIso: string, endIso?: string): string {
@@ -580,6 +581,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = React.memo(functio
     body: m.bodyText || '',
     bodyHtml: m.bodyHtml || undefined,
     replyToThreadId: selectedThread.messages.length > 1 ? selectedThread.id : undefined,
+    replyToMessageId: selectedThread.messages.length > 1 ? messageToAnswer(selectedThread.messages)?.messageIdHeader : undefined,
     draftThreadId: selectedThread.messages.length === 1 ? selectedThread.id : undefined,
     draftRemoteId: m.remoteId,
     attachments: m.attachments
@@ -1084,7 +1086,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = React.memo(functio
           )}
           <span className="inline-flex min-w-0 items-center gap-1.5" title={selectedThread.accountEmail}>
             <AccountBadge icon={selectedThread.accountIcon} color={selectedThread.accountColor} size="xs" />
-            <span className="truncate">{selectedThread.accountEmail}</span>
+            <span className="hidden truncate @[800px]:inline">{selectedThread.accountEmail}</span>
           </span>
           {!isPopout && (
             <button
@@ -1113,6 +1115,11 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = React.memo(functio
           <div className="mt-1.5 flex flex-wrap items-center gap-2 text-[12px]" style={{ color: 'var(--text-secondary)' }}>
             <span>
               {selectedThread.participants
+                // The reader's own address, next to the other person's name, reads as if it were theirs
+                .filter((p, _i, all) => {
+                  const own = (email: string): boolean => accounts.some((a) => a.email.toLowerCase() === email.toLowerCase())
+                  return !own(p.email) || all.every((other) => own(other.email))
+                })
                 .map((p) => p.name || p.email)
                 .filter((v, i, a) => a.indexOf(v) === i)
                 .slice(0, 4)
@@ -1867,30 +1874,8 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = React.memo(functio
                     const handleInviteRsvp = async (response: CalendarRsvpStatus) => {
                       const busyKey = `${m.id}:${response}`
                       setRsvpBusyKey(busyKey)
-                      try {
-                        const res = await window.glassmail.respondToInvite(m.threadId, m.id, response)
-                        if (!res.ok) {
-                          showToast(res.error || 'Could not send RSVP response', undefined, 4500)
-                          return
-                        }
-                        await selectThread(selectedThread.id)
-                        await refreshTodayEvents()
-                        const label =
-                          response === 'accepted'
-                            ? 'Accepted invite'
-                            : response === 'tentative'
-                              ? 'Responded Maybe to invite'
-                              : 'Declined invite'
-                        showToast(label, undefined, 3000)
-                      } catch (err) {
-                        showToast(
-                          err instanceof Error ? err.message : 'Could not send RSVP response',
-                          undefined,
-                          4500
-                        )
-                      } finally {
-                        setRsvpBusyKey((cur) => (cur === busyKey ? null : cur))
-                      }
+                      await answerInvite(m, response)
+                      setRsvpBusyKey((cur) => (cur === busyKey ? null : cur))
                     }
                     return (
                       <div
@@ -2181,24 +2166,8 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = React.memo(functio
                                 onClick={async () => {
                                   const busyKey = `${m.id}:add`
                                   setRsvpBusyKey(busyKey)
-                                  try {
-                                    const res = await window.glassmail.addInviteToCalendar(m.threadId, m.id)
-                                    if (!res.ok) {
-                                      showToast(res.error || 'Could not add invite to your calendar', undefined, 4500)
-                                      return
-                                    }
-                                    await selectThread(selectedThread.id)
-                                    await refreshTodayEvents()
-                                    showToast('Added invite to your combined calendar')
-                                  } catch (err) {
-                                    showToast(
-                                      err instanceof Error ? err.message : 'Could not add invite to your calendar',
-                                      undefined,
-                                      4500
-                                    )
-                                  } finally {
-                                    setRsvpBusyKey((cur) => (cur === busyKey ? null : cur))
-                                  }
+                                  await addInvite(m)
+                                  setRsvpBusyKey((cur) => (cur === busyKey ? null : cur))
                                 }}
                                 className="rounded-lg border px-2.5 py-1.5 text-[12px] font-medium transition hover:bg-[var(--bg-hover)] disabled:opacity-50"
                                 style={{
@@ -2505,11 +2474,11 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = React.memo(functio
       </div>
 
       {/* Bottom Quick Action Bar */}
-      <div className={`border-t py-3 ${readerWidthMode === 'wide' ? 'px-6' : 'px-8'}`} style={{ borderColor: 'var(--border-subtle)' }}>
+      <div className={`@container border-t py-3 ${readerWidthMode === 'wide' ? 'px-6' : 'px-8'}`} style={{ borderColor: 'var(--border-subtle)' }}>
         <div className="mx-auto flex w-full items-center gap-2" style={{ maxWidth: readerMaxWidth }}>
           <button
             onClick={() => handleReply('reply')}
-            className="flex flex-1 items-center justify-between rounded-xl border px-4 py-2.5 text-[13.5px] transition hover:bg-[var(--bg-hover)]"
+            className="flex min-w-0 flex-1 items-center justify-between rounded-xl border px-4 py-2.5 text-[13.5px] transition hover:bg-[var(--bg-hover)]"
             style={{
               background: 'var(--bg-elevated)',
               borderColor: 'var(--border-subtle)',
@@ -2543,9 +2512,10 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = React.memo(functio
               color: 'var(--text-secondary)'
             }}
             title="Reply All (A)"
+            aria-label="Reply all"
           >
             <ReplyAll size={14} />
-            <span>Reply all</span>
+            <span className="hidden @[420px]:inline">Reply all</span>
           </button>
           <button
             onClick={() => handleReply('forward')}
@@ -2556,9 +2526,10 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = React.memo(functio
               color: 'var(--text-secondary)'
             }}
             title="Forward (F)"
+            aria-label="Forward"
           >
             <Forward size={14} />
-            <span>Forward</span>
+            <span className="hidden @[420px]:inline">Forward</span>
           </button>
         </div>
       </div>

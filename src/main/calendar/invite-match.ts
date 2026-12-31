@@ -1,4 +1,5 @@
 import type { CalendarEvent, CalendarInvite } from '../../shared/types'
+import { isSeries } from './repeat'
 
 const lower = (s?: string): string => (s || '').trim().toLowerCase()
 
@@ -31,8 +32,7 @@ function beganBeforeStoredDates(invite: CalendarInvite, event: MatchedEvent): bo
   const isDateOfSeries =
     /_\d{8}(T\d{6}Z)?$/.test(event.remoteId) || (/^\d+$/.test(stamp) && event.id.endsWith(`|${event.remoteId}|${stamp}`))
   // Its time zone has repeat rules too. Outlook hands over no calendar file, so there nothing says whether it repeats.
-  const [, meeting = ''] = (invite.rawIcs || '').split(/^(?:BEGIN|END):VEVENT/im, 2)
-  const repeats = !invite.rawIcs || /^R(RULE|DATE)\b/im.test(meeting)
+  const repeats = !invite.rawIcs || isSeries(invite.rawIcs)
   return isDateOfSeries && repeats && Date.parse(invite.startIso) < Date.now() - STORED_DAYS * DAY
 }
 

@@ -1,3 +1,4 @@
+import { ShellInviteCard } from './ShellInviteCard'
 import { formatOutlookRowDate, regionLocale } from '../../../../shared/region'
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { useShallow } from 'zustand/react/shallow'
@@ -53,7 +54,7 @@ import { SearchBarInput } from '../SearchBarInput'
 import { AISetupCard, isRendererAIUnconfigured } from '../AISetupCard'
 import { AIDraftCard, buildAIDraftSendPayload, draftedFor } from '../AIDraftCard'
 import { AccountBadge } from '../AccountIcon'
-import { buildReplyComposerState } from '../../utils/replyHelper'
+import { buildReplyComposerState, messageToAnswer } from '../../utils/replyHelper'
 import { buildFolderTree, renderFolderIcon, type FolderTreeNode } from '../../utils/folderTree'
 import { useInstantRowHoverDom } from '../../hooks/useInstantRowHover'
 import { usePaneZoom } from '../../hooks/usePaneZoom'
@@ -368,7 +369,6 @@ export const OutlookClassicShell: React.FC<{
     setReadThreads,
     triggerSync,
     refreshAll,
-    refreshTodayEvents,
     saveSettings,
     showToast,
     storePreDraft,
@@ -424,7 +424,6 @@ export const OutlookClassicShell: React.FC<{
       setReadThreads: s.setReadThreads,
       triggerSync: s.triggerSync,
       refreshAll: s.refreshAll,
-      refreshTodayEvents: s.refreshTodayEvents,
       saveSettings: s.saveSettings,
       showToast: s.showToast,
       storePreDraft: s.selectedThread
@@ -629,6 +628,7 @@ export const OutlookClassicShell: React.FC<{
     body: msg.bodyText || '',
     bodyHtml: msg.bodyHtml || undefined,
     replyToThreadId: detail.messages.length > 1 ? detail.id : undefined,
+    replyToMessageId: detail.messages.length > 1 ? messageToAnswer(detail.messages)?.messageIdHeader : undefined,
     draftThreadId: detail.messages.length === 1 ? detail.id : undefined,
     draftRemoteId: msg.remoteId,
     attachments: msg.attachments
@@ -666,6 +666,7 @@ export const OutlookClassicShell: React.FC<{
         bodyHtml: msg.bodyHtml || plainTextToSafeHtml(msg.bodyText || ''),
         bodyText: msg.bodyText || '',
         threadId: detail.messages.length > 1 ? detail.id : undefined,
+        replyToMessageId: draftRestore.replyToMessageId,
         draftThreadId: detail.messages.length === 1 ? detail.id : undefined,
         draftRemoteId: msg.remoteId,
         attachments: draftRestore.attachments
@@ -864,8 +865,7 @@ export const OutlookClassicShell: React.FC<{
       if (activeMailbox === 'drafts') {
         const detail = await window.glassmail.getThread(t.id)
         const msg =
-          [...(detail?.messages || [])].reverse().find(isOpenDraft) ||
-          detail?.messages[detail.messages.length - 1]
+          [...(detail?.messages || [])].reverse().find(isOpenDraft)
         if (detail && msg) {
           openDraftInComposer(detail, msg)
           return
@@ -1831,8 +1831,8 @@ export const OutlookClassicShell: React.FC<{
                 </div>
               </div>
 
-              {/* Scrollable Message Rows */}
-              <div className="flex-1 overflow-y-auto" {...listHoverContainerProps}>
+              {/* Scrollable Message Rows; the key opens another folder at its top */}
+              <div key={`${activeMailbox}|${activeFolderName ?? ''}`} className="flex-1 overflow-y-auto" {...listHoverContainerProps}>
                 {Object.keys(groupedThreads).length === 0 ? (
                   <div className="p-8 text-center text-[12.5px]" style={{ color: c.textMuted }}>
                     We didn&apos;t find anything to show here.
@@ -2333,31 +2333,17 @@ export const OutlookClassicShell: React.FC<{
                             </div>
 
                             {m.calendarInvite && (
-                              <div
-                                className="mt-3 flex flex-wrap items-center justify-between gap-3 rounded-[4px] border p-3"
-                                style={{ background: c.readerHeaderBg, borderColor: c.border }}
-                              >
-                                <div className="flex items-center gap-2.5">
-                                  <Calendar size={16} style={{ color: c.blue }} />
-                                  <div>
-                                    <div className="text-[12.5px] font-semibold">{m.calendarInvite.summary}</div>
-                                    <div className="text-[11.5px]" style={{ color: c.textMuted }}>
-                                      {new Date(m.calendarInvite.startIso).toLocaleString(regionLocale())}
-                                    </div>
-                                  </div>
-                                </div>
-                                <button
-                                  onClick={async () => {
-                                    await window.glassmail.addInviteToCalendar(m.threadId, m.id)
-                                    await refreshTodayEvents()
-                                    showToast('Added invite to Calendar')
-                                  }}
-                                  className="rounded-[3px] px-3 py-1 text-[12px] font-semibold text-white"
-                                  style={{ background: c.bluePrimary }}
-                                >
-                                  Accept
-                                </button>
-                              </div>
+                              <ShellInviteCard
+                                message={m}
+                                threadMessages={selectedThread.messages}
+                                accent={c.blue}
+                                buttonBg={c.bluePrimary}
+                                buttonText="#ffffff"
+                                background={c.readerHeaderBg}
+                                border={c.border}
+                                muted={c.textMuted}
+                                rounded="rounded-[3px]"
+                              />
                             )}
 
                             <AttachmentBar

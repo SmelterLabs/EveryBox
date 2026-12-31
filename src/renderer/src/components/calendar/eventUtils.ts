@@ -737,7 +737,7 @@ export function findConflictingEvents(
   return candidates
     .filter((item) => {
       const ev = item.primary
-      if (ev.allDay || ev.status === 'cancelled') return false
+      if (ev.allDay || isOffCalendar(item)) return false
       if (excluded.has(ev.id) || item.occurrences.some((o) => excluded.has(o.eventId))) {
         return false
       }
@@ -761,7 +761,7 @@ export function detectDayConflicts(timedEvents: MergedCalendarEvent[]): DayConfl
   let conflictPairCount = 0
   let crossAccountPairCount = 0
 
-  const active = timedEvents.filter((item) => !item.primary.allDay && item.primary.status !== 'cancelled')
+  const active = timedEvents.filter((item) => !item.primary.allDay && !isOffCalendar(item))
 
   const isCrossAccountPair = (a: MergedCalendarEvent, b: MergedCalendarEvent): boolean => {
     const accountsA = new Set(a.occurrences.length > 0 ? a.occurrences.map((o) => o.accountId) : [a.primary.accountId])
@@ -811,6 +811,25 @@ export function detectDayConflicts(timedEvents: MergedCalendarEvent[]): DayConfl
     crossAccountPairCount,
     conflictsByEventId
   }
+}
+
+/** A meeting that is cancelled or that the person declined: still shown, but it does not take up their time. */
+export function isOffCalendar(item: MergedCalendarEvent): boolean {
+  return item.primary.status === 'cancelled' || getUserRsvpInfo(item).currentStatus === 'declined'
+}
+
+/** What the label beside an event's title says: the person's own answer, where there is one, over the meeting's state. */
+export function eventStatusLabel(item: MergedCalendarEvent): { text: string; color: string; bg: string } {
+  const { status } = item.primary
+  const answer = getUserRsvpInfo(item).currentStatus
+  if (status === 'cancelled' || answer === 'declined') {
+    const text = status === 'cancelled' ? 'Cancelled' : 'Declined'
+    return { text, color: 'var(--danger)', bg: 'color-mix(in srgb, var(--danger) 14%, transparent)' }
+  }
+  if (status === 'tentative' || answer === 'tentative') {
+    return { text: answer === 'tentative' ? 'Maybe' : 'Tentative', color: 'var(--accent-text)', bg: 'var(--accent-soft)' }
+  }
+  return { text: answer === 'needsAction' ? 'Not answered' : 'Confirmed', color: 'var(--text-muted)', bg: 'var(--bg-main)' }
 }
 
 export interface UserRsvpInfo {

@@ -29,8 +29,10 @@ export function buildRemoteCalendarDeletePrompt(opts: {
   event: CalendarEvent
   account: Account | null
   caldavSeriesCount?: number
+  /** The other dates of a CalDAV series stay */
+  onlyThisDate?: boolean
 }): MainProcessConfirmPrompt | null {
-  const { event, account, caldavSeriesCount = 0 } = opts
+  const { event, account, caldavSeriesCount = 0, onlyThisDate = false } = opts
   if (event.readOnly) return null
   if (!account || account.isDemo) return null
   if (!REMOTE_SOURCES.has(event.source)) return null
@@ -39,6 +41,13 @@ export function buildRemoteCalendarDeletePrompt(opts: {
   const provider = calendarProviderLabel(event.source)
   const isCalDavSeries = event.source === 'caldav' && Boolean(event.caldavObjectUrl) && caldavSeriesCount > 1
 
+  if (isCalDavSeries && onlyThisDate) {
+    return {
+      message: `Delete this date of "${title}"?`,
+      detail: `The other dates stay. This date will be deleted from ${account.email} (${provider}) on the server too. This cannot be undone.`,
+      confirmLabel: 'Delete this date'
+    }
+  }
   if (isCalDavSeries) {
     return {
       message: `Delete the entire recurring series "${title}"?`,
@@ -63,6 +72,7 @@ export function buildRemoteCalendarBatchDeletePrompt(
     event: CalendarEvent
     account: Account | null
     caldavSeriesCount?: number
+    onlyThisDate?: boolean
   }>
 ): MainProcessConfirmPrompt | null {
   const remoteItems = items.filter(
@@ -83,7 +93,8 @@ export function buildRemoteCalendarBatchDeletePrompt(
     )
   )
   const seriesItems = remoteItems.filter(
-    ({ event, caldavSeriesCount = 0 }) =>
+    ({ event, caldavSeriesCount = 0, onlyThisDate }) =>
+      !onlyThisDate &&
       event.source === 'caldav' && Boolean(event.caldavObjectUrl) && caldavSeriesCount > 1
   )
   const seriesNote =

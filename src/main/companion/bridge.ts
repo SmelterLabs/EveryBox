@@ -3264,7 +3264,8 @@ export class CompanionBridge {
 
       let result: { ok: boolean; error?: string }
       if (this.calendarManager) {
-        result = await this.calendarManager.deleteEvent(eventId)
+        // The phone shows and removes one date
+        result = await this.calendarManager.deleteEvent(eventId, true)
       } else {
         this.db.deleteCalendarEvent(eventId)
         result = { ok: true }

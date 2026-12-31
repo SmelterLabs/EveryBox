@@ -77,6 +77,8 @@ describe('Remote calendar delete confirmations', () => {
     expect(prompt?.message).toContain('entire recurring series')
     expect(prompt?.detail).toContain('12 occurrences')
     expect(prompt?.confirmLabel).toBe('Delete series')
+    const one = buildRemoteCalendarDeletePrompt({ event, account, caldavSeriesCount: 5, onlyThisDate: true })
+    expect(one).toMatchObject({ confirmLabel: 'Delete this date', detail: expect.stringContaining('The other dates stay') })
   })
 
   it('skips main-process confirmation for local, read-only, or demo events', () => {
@@ -177,7 +179,7 @@ describe('Remote calendar delete confirmations', () => {
     })
     await new Promise((r) => setTimeout(r, 30))
     expect(confirmCalendarDelete).toHaveBeenCalledTimes(1)
-    expect(confirmCalendarDelete).toHaveBeenCalledWith(['ev-g', 'ev-c'])
+    expect(confirmCalendarDelete).toHaveBeenCalledWith(['ev-g', 'ev-c'], undefined)
     expect(deleteCalendarEvent).not.toHaveBeenCalled()
     expect(useAppStore.getState().pendingDeletedCalendarEventIds).toEqual([])
     useAppStore.setState(prevState, true)
@@ -482,7 +484,7 @@ describe('ThreadReader RSVP bridge, conflict warnings, and implicit-event review
       await Promise.resolve()
     })
     expect(respondToInvite).toHaveBeenCalledWith('thread-1', 'msg-1', 'accepted')
-    expect(showToast).toHaveBeenCalledWith('Calendar server unavailable', undefined, 4500)
+    expect(showToast).toHaveBeenCalledWith('Calendar server unavailable', undefined, 10_000)
     expect(selectThread).not.toHaveBeenCalled()
 
     // Second click (Decline) returns ok: true -> reloads thread and shows Declined toast

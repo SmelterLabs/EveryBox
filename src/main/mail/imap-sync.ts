@@ -1,10 +1,8 @@
 import type { FetchMessageObject, FetchQueryObject, ImapFlow, ListResponse, MessageStructureObject } from 'imapflow'
 import type { ParsedMail, simpleParser as SimpleParserFn } from 'mailparser'
-import type nodemailerNs from 'nodemailer'
 
 let cachedImapFlowCtor: typeof ImapFlow | null = null
 let cachedSimpleParser: typeof SimpleParserFn | null = null
-let cachedNodemailer: typeof nodemailerNs | null = null
 
 async function getImapFlowCtor(): Promise<typeof ImapFlow> {
   if (!cachedImapFlowCtor) {
@@ -22,13 +20,6 @@ async function getSimpleParser(): Promise<typeof SimpleParserFn> {
   return cachedSimpleParser
 }
 
-async function getNodemailer(): Promise<typeof nodemailerNs> {
-  if (!cachedNodemailer) {
-    const mod = await import('nodemailer')
-    cachedNodemailer = mod.default ?? (mod as unknown as typeof nodemailerNs)
-  }
-  return cachedNodemailer
-}
 import { readFile } from 'fs/promises'
 import type { GlassmailDB } from '../db/database'
 import type { SecretStore } from '../security/secrets'
@@ -47,6 +38,7 @@ import {
   parseListUnsubscribe,
   stripTrackingPixels
 } from './classifier'
+import { createSmtpTransport, getNodemailer, smtpPassword } from './smtp'
 import { resolveImapThread } from './threading'
 import { trackOperation } from '../diagnostics/stall-logger'
 import { judgeSender, learnAuthServerOverTime } from '../../../packages/shared/src/sender-verification'
@@ -1219,9 +1211,7 @@ export async function sendImapSmtpMessage(
   payload: SendEmailPayload,
   db?: GlassmailDB
 ): Promise<void> {
-  const pass = account.smtpSeparateAuth
-    ? secrets.get(`smtp_pass:${account.id}`) || secrets.get(`imap_pass:${account.id}`)
-    : secrets.get(`imap_pass:${account.id}`)
+  const pass = smtpPassword(account, secrets)
   if (!pass || !account.smtpHost) {
     throw new Error('Missing SMTP credentials or host.')
   }
@@ -1235,22 +1225,7 @@ export async function sendImapSmtpMessage(
       if (entry?.tnx === 'client' && /^DATA$/i.test(String(text).trim())) handedOver = true
     }
   }
-  const isImplicitTls = account.smtpSecure !== false
-  const nodemailer = await getNodemailer()
-  const transporter = nodemailer.createTransport({
-    host: account.smtpHost,
-    port: account.smtpPort || 465,
-    secure: isImplicitTls,
-    requireTLS: !isImplicitTls,
-    logger,
-    transactionLog: true,
-    disableUrlAccess: true,
-    disableFileAccess: true,
-    auth: {
-      user: account.smtpSeparateAuth && account.smtpUsername ? account.smtpUsername : account.email,
-      pass
-    }
-  })
+  const transporter = await createSmtpTransport(account, pass, logger)
 
   const { text, html } = prepareOutgoingBodies(payload.bodyText, payload.bodyHtml)
   // Attachment bytes are read here (local approved files or existing remote IMAP draft parts),
@@ -1289,6 +1264,7 @@ export async function sendImapSmtpMessage(
   const imapPass = secrets.get(`imap_pass:${account.id}`)
   if (imapPass && account.imapHost) {
     try {
+      const nodemailer = await getNodemailer()
       const rawMime = await new Promise<Buffer>((resolve, reject) => {
         const streamTransport = nodemailer.createTransport({
           streamTransport: true,
