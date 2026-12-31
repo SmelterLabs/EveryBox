@@ -504,18 +504,16 @@ async function lookupCalendarHost(host: string, timeoutMs: number): Promise<Host
   }
 }
 
-/** Tests a CalDAV server address and credentials without modifying saved calendar events. */
-export async function testCalDavConnection(
+async function checkCalDavPreconditions(
   account: Account,
   secrets: SecretStore,
-  opts?: { timeoutMs?: number; lookupHost?: (host: string) => Promise<HostLookupState> }
-): Promise<CalDavTestResult> {
-  if (!account.caldavUrl?.trim()) return { ok: true, calendarCount: 0, calendarNames: [] }
+  timeoutMs: number,
+  lookupHost?: (host: string) => Promise<HostLookupState>
+): Promise<{ ok: true; normalizedUrl: string; host: string } | { ok: false; error: string }> {
   const normalizedUrl = normalizeCalDavUrl(account.caldavUrl)
   if (!normalizedUrl || !isAllowedCalDavUrl(normalizedUrl)) {
     return { ok: false, error: 'Calendar address must be a secure web address (https://) or server name.' }
   }
-  const timeoutMs = opts?.timeoutMs ?? CALDAV_TEST_TIMEOUT_MS
   const server = new URL(normalizedUrl)
   const host = server.hostname
   const mailHost = account.imapHost?.trim().toLowerCase()
@@ -529,8 +527,8 @@ export async function testCalDavConnection(
 
   // Always check whether the server name exists BEFORE asking for a separate calendar password
   // (never sends any password or HTTP request during this DNS check).
-  if (!effectivePass || opts?.lookupHost) {
-    const dnsState = opts?.lookupHost ? await opts.lookupHost(host) : await lookupCalendarHost(host, timeoutMs)
+  if (!effectivePass || lookupHost) {
+    const dnsState = lookupHost ? await lookupHost(host) : await lookupCalendarHost(host, timeoutMs)
     if (dnsState === 'not-found') {
       return {
         ok: false,
@@ -551,6 +549,21 @@ export async function testCalDavConnection(
       error: `Enter a password to connect to the calendar server ${host}.`
     }
   }
+
+  return { ok: true, normalizedUrl, host }
+}
+
+/** Tests a CalDAV server address and credentials without modifying saved calendar events. */
+export async function testCalDavConnection(
+  account: Account,
+  secrets: SecretStore,
+  opts?: { timeoutMs?: number; lookupHost?: (host: string) => Promise<HostLookupState> }
+): Promise<CalDavTestResult> {
+  if (!account.caldavUrl?.trim()) return { ok: true, calendarCount: 0, calendarNames: [] }
+  const timeoutMs = opts?.timeoutMs ?? CALDAV_TEST_TIMEOUT_MS
+  const pre = await checkCalDavPreconditions(account, secrets, timeoutMs, opts?.lookupHost)
+  if (!pre.ok) return pre
+  const { normalizedUrl, host } = pre
 
   let observedAuthStatus = 0
   let observedHttpStatus = 0
@@ -1189,11 +1202,20 @@ export async function syncImapAccountCalendars(
   // 1. Optional Two-Way CalDAV (require HTTPS unless loopback)
   if (account.caldavUrl) {
     try {
-      const client = await openCalDavClient(account, secrets, AbortSignal.timeout(DAV_SYNC_TIMEOUT_MS))
-      if (!client) {
+      const pre = await checkCalDavPreconditions(account, secrets, DAV_SYNC_TIMEOUT_MS)
+      const client = pre.ok
+        ? await openCalDavClient(
+            { ...account, caldavUrl: pre.normalizedUrl },
+            secrets,
+            AbortSignal.timeout(DAV_SYNC_TIMEOUT_MS)
+          )
+        : null
+      if (!pre.ok) {
+        errors.push({ source: 'caldav', error: pre.error })
+      } else if (!client) {
         errors.push({
           source: 'caldav',
-          error: 'CalDAV credentials missing or server URL is not allowed.'
+          error: `Could not connect to the calendar server ${pre.host}. Check the calendar address and password.`
         })
       } else {
         const calendars = await client.fetchCalendars()

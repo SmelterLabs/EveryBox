@@ -7,6 +7,7 @@ import {
   mailPasswordCalendarHost,
   normalizeCalDavUrl,
   normalizeIcsFeedUrl,
+  syncImapAccountCalendars,
   testCalDavConnection,
   testIcsFeedConnection
 } from '../src/main/calendar/caldav-sync'
@@ -604,5 +605,20 @@ describe('UI: 3-check result list, Edit link on calendar failure, local calendar
     expect(storedPassForm.querySelector<HTMLInputElement>('input[aria-label="Calendar password"]')?.placeholder).toBe(
       'Leave empty to keep the current one'
     )
+  })
+
+  it('syncImapAccountCalendars reports plain-English DNS/cross-provider errors instead of raw CalDAV credentials missing text', async () => {
+    const res = await syncImapAccountCalendars(
+      makeAccount({
+        imapHost: 'imap.example.com',
+        caldavUrl: 'https://cal.definitely-does-not-exist.invalid/'
+      }),
+      makeSecrets({ 'imap_pass:imap-cal-1': 'mail-pw' }),
+      {} as never
+    )
+    expect(res.errors).toHaveLength(1)
+    expect(res.errors[0].error).toContain('cal.definitely-does-not-exist.invalid')
+    expect(res.errors[0].error).toContain('could not be found')
+    expect(res.errors[0].error).not.toContain('CalDAV credentials missing')
   })
 })
