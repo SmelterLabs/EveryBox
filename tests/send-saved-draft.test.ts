@@ -6,6 +6,7 @@ import type { Message, SendEmailPayload, ThreadDetail } from '../src/shared/type
 
 vi.mock('../src/renderer/src/components/EmailHtmlBody', () => ({ EmailHtmlBody: () => null }))
 
+import { ThreadList } from '../src/renderer/src/components/ThreadList'
 import { ThreadReader } from '../src/renderer/src/components/ThreadReader'
 import { GmailShell } from '../src/renderer/src/components/themes/GmailShell'
 import { OutlookClassicShell } from '../src/renderer/src/components/themes/OutlookClassicShell'
@@ -180,6 +181,15 @@ describe('sending a saved draft as it is', () => {
     await click('Send Draft')
     await wait(5000)
     expect(sendEmail.mock.calls[0][0]).toMatchObject({ threadId: 't-1', replyToMessageId: '<in@example.org>', draftRemoteId: '41' })
+  })
+
+  it('a click on a draft in the list selects and shows it, without opening the composer', async () => {
+    await open(thread([message()]), React.createElement(ThreadList))
+    act(() => useAppStore.setState({ selectedThreadId: null, selectedThread: null }))
+    await act(async () => container.querySelector<HTMLElement>('[data-thread-id="t-1"]')!.click())
+    expect(useAppStore.getState().selectedThreadId).toBe('t-1')
+    expect(useAppStore.getState().selectedThread?.messages[0].remoteId).toBe('41')
+    expect(useAppStore.getState().composer.open).toBe(false)
   })
 
   it.each([['Gmail', GmailShell], ['Outlook Classic', OutlookClassicShell]] as const)('works the same in the %s look', async (_name, Shell) => {

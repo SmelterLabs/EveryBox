@@ -377,7 +377,7 @@ describe('OutlookClassicShell and GmailShell parity', () => {
     }
   })
 
-  it('opens draft rows directly in Composer and renders Edit & Send on draft messages in both shells', async () => {
+  it('selects a clicked draft row like any other and renders Edit & Send on draft messages in both shells', async () => {
     const acc = makeAccount()
     const draftSummary = makeThreadSummary({
       id: 'thread-draft-1',
@@ -428,6 +428,17 @@ describe('OutlookClassicShell and GmailShell parity', () => {
       await act(async () => {
         row!.click()
       })
+      expect(selectThread).toHaveBeenCalledWith('thread-draft-1')
+      expect(openComposer).not.toHaveBeenCalled()
+
+      expect(container.textContent).toContain('Unsent Draft')
+      const editBtn = Array.from(container.querySelectorAll('button')).find(
+        (b) => b.textContent?.trim() === 'Edit & Send'
+      )
+      expect(editBtn).toBeDefined()
+      act(() => {
+        editBtn!.click()
+      })
       expect(openComposer).toHaveBeenCalledTimes(1)
       expect(openComposer).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -438,17 +449,6 @@ describe('OutlookClassicShell and GmailShell parity', () => {
           draftRemoteId: 'remote-draft-1'
         })
       )
-      expect(selectThread).not.toHaveBeenCalled()
-
-      expect(container.textContent).toContain('Unsent Draft')
-      const editBtn = Array.from(container.querySelectorAll('button')).find(
-        (b) => b.textContent?.trim() === 'Edit & Send'
-      )
-      expect(editBtn).toBeDefined()
-      act(() => {
-        editBtn!.click()
-      })
-      expect(openComposer).toHaveBeenCalledTimes(2)
     }
   })
 
