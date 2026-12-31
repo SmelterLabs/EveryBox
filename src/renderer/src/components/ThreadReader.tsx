@@ -879,7 +879,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = React.memo(functio
         }}
       >
         <div
-          className={`relative flex items-start justify-between gap-3 ${isEarlier ? 'px-4 py-1.5' : 'px-3 py-2'}`}
+          className={`relative flex flex-wrap items-start justify-between gap-x-3 @[420px]:flex-nowrap ${isEarlier ? 'px-4 py-1.5' : 'px-3 py-2'}`}
           style={{
             background:
               hasRail && accountRowStyle === 'gradient'
@@ -897,13 +897,13 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = React.memo(functio
               style={{ background: accountColor, opacity: 'var(--account-rail-opacity)' }}
             />
           )}
-          <div className={`flex min-w-0 ${isEarlier ? 'gap-4' : 'gap-3'} ${showRecipients && isEarlier ? 'items-start' : 'items-center'}`}>
+          <div className={`flex w-full min-w-0 @[420px]:w-auto ${isEarlier ? 'gap-4' : 'gap-3'} ${showRecipients && isEarlier ? 'items-start' : 'items-center'}`}>
             <PersonAvatar
               person={m.from}
               hue={hueOf(m)}
               className={isEarlier ? 'h-6 w-6 text-[10px]' : 'h-8 w-8 text-[11px]'}
             />
-            <div className="min-w-0">
+            <div className="min-w-0 break-words">
               <div className="flex flex-wrap items-center gap-1.5">
                 <div
                   onContextMenu={(e) => openAddressMenu(e, m.from)}
@@ -961,7 +961,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = React.memo(functio
             </div>
           </div>
 
-          <div className="flex shrink-0 items-center gap-1">
+          <div className="flex max-w-full shrink-0 flex-wrap items-center gap-1">
             {(
               [
                 ['reply', Reply, 'Reply to this message', 'R'],
