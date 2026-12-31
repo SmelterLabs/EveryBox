@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-31
+
 ### Added
 - **Write in the reading pane:** New messages, replies, forwards and drafts you edit now open where you read email, with your list still in view, in a layout that matches the rest of the app. Double-click the top bar or use its window button to write in a floating window instead, and move back the same way; your text and cursor stay put. Double-clicking a draft in the list opens it in that window. If you open another email or the calendar while writing, your message waits in a small bar at the bottom. The Gmail and Outlook Classic looks keep the floating window, in the new design.
 - **Show or hide passwords you type while adding or editing an account:** Mail, separate sending, and calendar password fields now include a keyboard-accessible show/hide toggle that reveals only what you typed on that form (stored passwords are never shown) and hides again after connecting, saving, going back, or closing. On the server-names step, your email address is displayed clearly with a **Change** link that goes back while keeping everything you entered.
