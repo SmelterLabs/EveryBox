@@ -35,6 +35,7 @@ import type { SecretStore } from '../src/main/security/secrets'
 import { useAppStore } from '../src/renderer/src/store/useAppStore'
 import { AssistantView, extractStreamingSummaryPreview } from '../src/renderer/src/components/AssistantView'
 import { AIDraftCard } from '../src/renderer/src/components/AIDraftCard'
+import { AISetupCard } from '../src/renderer/src/components/AISetupCard'
 import { ThreadReader } from '../src/renderer/src/components/ThreadReader'
 import { AutopilotView } from '../src/renderer/src/components/AutopilotView'
 import { TodayBrief } from '../src/renderer/src/components/TodayBrief'
@@ -525,7 +526,7 @@ describe('Step 4/4 AI UI streaming, Autopilot preview/edit, Assistant memory/act
     expect(container.querySelector('[data-testid="cloud-failover-badge"]')?.textContent).toContain('Cloud failover')
   })
 
-  it('ThreadReader renders compact AISetupCard inline when clicking AI Draft while AI is unconfigured', async () => {
+  it('ThreadReader hides AI Draft and Summarize while AI is unconfigured, and compact AISetupCard renders local AI auto-detect', async () => {
     const thread = makeThreadDetail()
     const generatePreDraft = vi.fn()
     ;(dom.window as unknown as { glassmail: unknown }).glassmail = {
@@ -560,12 +561,17 @@ describe('Step 4/4 AI UI streaming, Autopilot preview/edit, Assistant memory/act
 
     const draftBtn = Array.from(container.querySelectorAll('button')).find((b) =>
       b.textContent?.includes('Draft Reply with AI')
-    ) as HTMLButtonElement
-    await act(async () => {
-      draftBtn.click()
-    })
-
+    )
+    const summarizeBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Summarize')
+    )
+    expect(draftBtn).toBeUndefined()
+    expect(summarizeBtn).toBeUndefined()
     expect(generatePreDraft).not.toHaveBeenCalled()
+
+    await act(async () => {
+      root.render(React.createElement(AISetupCard, { compact: true }))
+    })
     expect(container.textContent).toContain('Private AI is not set up yet')
     expect(container.textContent).toContain('Auto-detect local AI')
   })

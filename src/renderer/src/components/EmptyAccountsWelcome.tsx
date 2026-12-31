@@ -110,7 +110,10 @@ export const EmptyAccountsWelcome: React.FC = () => {
             accounts={accounts}
             settings={settings}
             onOpenSelfSetup={() => openSettings('accounts', 'developer')}
-            onEditExistingAccount={(accountId) => openSettings('accounts', null, accountId)}
+            onEditExistingAccount={(accountId, onOpened) => {
+              onOpened?.()
+              openSettings('accounts', null, accountId)
+            }}
             refreshAll={refreshAll}
             showToast={showToast}
           />

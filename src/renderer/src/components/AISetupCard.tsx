@@ -1,16 +1,10 @@
 import React, { useState } from 'react'
 import { AlertTriangle, Cloud, Loader2, Settings, Sparkles } from 'lucide-react'
 import { useAppStore } from '../store/useAppStore'
+import { isAIUnconfigured } from '../../../shared/ai-config'
 import type { AISettings } from '../../../shared/types'
 
-export function isRendererAIUnconfigured(ai?: AISettings | null): boolean {
-  if (!ai) return true
-  if (ai.provider === 'unconfigured') return true
-  if (ai.provider === 'local-openai' && !ai.localOpenAiUrl?.trim() && !ai.localOpenAiModel?.trim()) {
-    return true
-  }
-  return false
-}
+export { isAIUnconfigured }
 
 export function isAgentCliWithoutBackground(ai?: AISettings | null): boolean {
   if (!ai) return false

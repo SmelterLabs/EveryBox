@@ -17,7 +17,8 @@ import {
   ACCOUNT_INPUT_STYLE,
   AccountCheckList,
   MailServerAdvancedFields,
-  MailServerHostFields
+  MailServerHostFields,
+  PasswordInput
 } from './MailServerFields'
 import type { Account, AppSettings, OutlookStoreInfo } from '../../../shared/types'
 
@@ -28,7 +29,7 @@ export interface AddAccountFormProps {
   initialSection?: 'add' | 'gmail' | 'microsoft' | 'imap' | 'outlook' | null
   onBeforeOAuth?: () => Promise<boolean>
   onOpenSelfSetup?: () => void
-  onEditExistingAccount?: (accountId: string) => void
+  onEditExistingAccount?: (accountId: string, onOpened?: () => void) => void
   onConnected?: (info: { accountId?: string; email?: string }) => void
   refreshAll: () => Promise<void>
   showToast: (message: string, undo?: () => Promise<void>, durationMs?: number) => void
@@ -64,6 +65,7 @@ export const AddAccountForm: React.FC<AddAccountFormProps> = ({
   const [outlookStores, setOutlookStores] = useState<OutlookStoreInfo[] | null>(null)
   const [outlookError, setOutlookError] = useState<string | null>(null)
   const [connectingOutlookEmail, setConnectingOutlookEmail] = useState<string | null>(null)
+  const [passwordResetKey, setPasswordResetKey] = useState(0)
 
   // Captured on step entry, never toggled while typing so fields never shift
   const [showEmailOnCredentialsStep, setShowEmailOnCredentialsStep] = useState(
@@ -76,6 +78,8 @@ export const AddAccountForm: React.FC<AddAccountFormProps> = ({
   const imapHostInputRef = useRef<HTMLInputElement>(null)
   const manualEmailInputRef = useRef<HTMLInputElement>(null)
   const oauthButtonRef = useRef<HTMLButtonElement>(null)
+  const connectionResultRef = useRef<HTMLDivElement>(null)
+  const skipNextStepFocusRef = useRef(false)
   const appliedSectionRef = useRef<string | null>(null)
 
   const hasOwnGoogleClient = Boolean(
@@ -120,6 +124,10 @@ export const AddAccountForm: React.FC<AddAccountFormProps> = ({
   useEffect(() => {
     if (prevStepRef.current === draft.step) return
     prevStepRef.current = draft.step
+    if (skipNextStepFocusRef.current) {
+      skipNextStepFocusRef.current = false
+      return
+    }
     requestAnimationFrame(() => {
       if (draft.step === 'email') {
         emailInputRef.current?.focus()
@@ -136,6 +144,55 @@ export const AddAccountForm: React.FC<AddAccountFormProps> = ({
     })
   }, [draft.step, draft.imapHost, showEmailOnCredentialsStep])
 
+  // Scroll the post-connect check result into view and focus it so it is seen and announced
+  const connectionResultKey = draft.connectionResult
+    ? `${draft.connectionResult.accountId}|${draft.connectionResult.email}`
+    : null
+  useEffect(() => {
+    if (!connectionResultKey) return
+    const raf = requestAnimationFrame(() => {
+      const el = connectionResultRef.current
+      if (!el) return
+      const scrollParent = el.closest('.overflow-y-auto') as HTMLElement | null
+      if (scrollParent && scrollParent.scrollTop > 0) {
+        scrollParent.scrollTop = 0
+      }
+      el.scrollIntoView?.({ block: 'start' })
+      el.focus({ preventScroll: true })
+    })
+    return () => cancelAnimationFrame(raf)
+  }, [connectionResultKey])
+
+  // Clear duplicate-account notices if that account is removed while this form is open
+  useEffect(() => {
+    if (alreadyConnectedAccount && !accounts.some((a) => !a.isDemo && a.id === alreadyConnectedAccount.id)) {
+      setAlreadyConnectedAccount(null)
+    }
+    if (imapExistingAccount && !accounts.some((a) => !a.isDemo && a.id === imapExistingAccount.id)) {
+      setImapExistingAccount(null)
+      setImapError(null)
+    }
+  }, [accounts, alreadyConnectedAccount, imapExistingAccount])
+
+  const openExistingAccountSettings = (targetId: string) => {
+    const clearAddForm = () => {
+      if (useAddAccountDraft.getState().step !== 'email') {
+        skipNextStepFocusRef.current = true
+      }
+      setEmailError(null)
+      setAlreadyConnectedAccount(null)
+      setImapError(null)
+      setImapExistingAccount(null)
+      setOutlookError(null)
+      draft.reset()
+    }
+    if (!onEditExistingAccount) {
+      clearAddForm()
+      return
+    }
+    onEditExistingAccount(targetId, clearAddForm)
+  }
+
   // Scan Classic Outlook stores automatically when entering the Outlook step
   const scanOutlookStores = async () => {
     setScanningOutlook(true)
@@ -149,11 +206,16 @@ export const AddAccountForm: React.FC<AddAccountFormProps> = ({
         }
       } else {
         setOutlookStores([])
-        setOutlookError(res.error || 'Classic Outlook was not found on this computer.')
+        setOutlookError(
+          res.error ||
+            'Classic Outlook is not installed on this computer. The new Outlook app from Microsoft cannot be read this way; sign in with Microsoft instead.'
+        )
       }
-    } catch (err) {
+    } catch {
       setOutlookStores([])
-      setOutlookError(err instanceof Error ? err.message : 'Could not check Classic Outlook on this computer.')
+      setOutlookError(
+        'Could not connect to Classic Outlook on this computer. Make sure Classic Outlook is installed and open, or sign in with Microsoft instead.'
+      )
     } finally {
       setScanningOutlook(false)
     }
@@ -174,6 +236,7 @@ export const AddAccountForm: React.FC<AddAccountFormProps> = ({
     setImapError(null)
     setImapExistingAccount(null)
     setOutlookError(null)
+    setPasswordResetKey((k) => k + 1)
     draft.setStep('email')
   }
 
@@ -459,10 +522,15 @@ export const AddAccountForm: React.FC<AddAccountFormProps> = ({
         showToast(`Connected ${store.email}`)
         onConnected?.({ accountId: res.accountId, email: store.email })
       } else {
-        setOutlookError(res.error || 'Could not connect this Outlook mailbox.')
+        setOutlookError(
+          res.error ||
+            'Could not connect this Classic Outlook mailbox. Make sure Classic Outlook is open, or sign in with Microsoft instead.'
+        )
       }
-    } catch (err) {
-      setOutlookError(err instanceof Error ? err.message : 'Could not connect this Outlook mailbox.')
+    } catch {
+      setOutlookError(
+        'Could not connect this Classic Outlook mailbox. Make sure Classic Outlook is open, or sign in with Microsoft instead.'
+      )
     } finally {
       setConnectingOutlookEmail(null)
     }
@@ -529,6 +597,7 @@ export const AddAccountForm: React.FC<AddAccountFormProps> = ({
 
       const res = await window.glassmail.addImapAccount(payload)
       if (res.ok) {
+        setPasswordResetKey((k) => k + 1)
         draft.reset()
         if (res.checks && res.checks.length > 0) {
           draft.patch({
@@ -575,10 +644,13 @@ export const AddAccountForm: React.FC<AddAccountFormProps> = ({
     const hasProblem = result.checks.some((c) => c.status === 'error' || c.status === 'warning')
     return (
       <div
+        ref={connectionResultRef}
         data-testid="account-connection-result"
         role="status"
         aria-live="polite"
-        className="space-y-3.5 text-left"
+        aria-atomic="true"
+        tabIndex={-1}
+        className="space-y-3.5 text-left outline-none"
       >
         <div>
           <h3 className="text-[15px] font-semibold" style={{ color: 'var(--text-primary)' }}>
@@ -605,11 +677,7 @@ export const AddAccountForm: React.FC<AddAccountFormProps> = ({
           {hasProblem && result.accountId && onEditExistingAccount && (
             <button
               type="button"
-              onClick={() => {
-                const targetId = result.accountId
-                draft.clearConnectionResult()
-                onEditExistingAccount(targetId)
-              }}
+              onClick={() => openExistingAccountSettings(result.accountId)}
               className="rounded-xl px-4 py-2 text-[12.5px] font-semibold text-white transition hover:opacity-90"
               style={{ background: 'var(--accent-btn)' }}
             >
@@ -636,7 +704,10 @@ export const AddAccountForm: React.FC<AddAccountFormProps> = ({
           ) : (
             <button
               type="button"
-              onClick={() => draft.clearConnectionResult()}
+              onClick={() => {
+                draft.clearConnectionResult()
+                requestAnimationFrame(() => emailInputRef.current?.focus())
+              }}
               className={
                 hasProblem
                   ? 'rounded-xl border px-4 py-2 text-[12.5px] font-medium transition hover:bg-[var(--bg-hover)]'
@@ -654,11 +725,7 @@ export const AddAccountForm: React.FC<AddAccountFormProps> = ({
           {!hasProblem && result.accountId && onEditExistingAccount && (
             <button
               type="button"
-              onClick={() => {
-                const targetId = result.accountId
-                draft.clearConnectionResult()
-                onEditExistingAccount(targetId)
-              }}
+              onClick={() => openExistingAccountSettings(result.accountId)}
               className="rounded-xl border px-3.5 py-2 text-[12px] font-medium transition hover:bg-[var(--bg-hover)]"
               style={{ borderColor: 'var(--border-strong)', color: 'var(--text-secondary)' }}
             >
@@ -729,12 +796,7 @@ export const AddAccountForm: React.FC<AddAccountFormProps> = ({
               {onEditExistingAccount && (
                 <button
                   type="button"
-                  onClick={() => {
-                    const targetId = alreadyConnectedAccount.id
-                    setAlreadyConnectedAccount(null)
-                    draft.reset()
-                    onEditExistingAccount(targetId)
-                  }}
+                  onClick={() => openExistingAccountSettings(alreadyConnectedAccount.id)}
                   className="rounded-lg px-2.5 py-1 text-[11.5px] font-semibold text-white transition hover:opacity-90"
                   style={{ background: 'var(--accent-btn)' }}
                 >
@@ -1088,7 +1150,7 @@ export const AddAccountForm: React.FC<AddAccountFormProps> = ({
                       {onEditExistingAccount && (
                         <button
                           type="button"
-                          onClick={() => onEditExistingAccount(existingAcc.id)}
+                          onClick={() => openExistingAccountSettings(existingAcc.id)}
                           className="rounded-lg border px-2.5 py-1 text-[11.5px] font-medium transition hover:bg-[var(--bg-hover)]"
                           style={{ borderColor: 'var(--border-strong)', color: 'var(--text-secondary)' }}
                         >
@@ -1114,8 +1176,22 @@ export const AddAccountForm: React.FC<AddAccountFormProps> = ({
         ) : null}
 
         {outlookError && (
-          <div role="alert" className="rounded-lg border px-3 py-2 text-[12px]" style={ACCOUNT_ALERT_STYLE}>
-            {outlookError}
+          <div role="alert" className="space-y-2.5 rounded-lg border px-3 py-2.5 text-[12px]" style={ACCOUNT_ALERT_STYLE}>
+            <p className="leading-relaxed">{outlookError}</p>
+            <div>
+              <button
+                type="button"
+                onClick={() => {
+                  setOutlookError(null)
+                  draft.patch({ step: 'microsoft', source: null })
+                }}
+                className="inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-[12px] font-semibold text-white transition hover:opacity-90"
+                style={{ background: 'var(--accent-btn)' }}
+              >
+                <Mail size={13} />
+                Sign in with Microsoft instead
+              </button>
+            </div>
           </div>
         )}
       </div>
@@ -1146,12 +1222,36 @@ export const AddAccountForm: React.FC<AddAccountFormProps> = ({
           <ArrowLeft size={13} />
           Back
         </button>
-        {!showEmailOnCredentialsStep && trimmedEmail && (
-          <span className="truncate text-[12px] font-medium" style={{ color: 'var(--text-muted)' }}>
-            {trimmedEmail}
-          </span>
-        )}
       </div>
+
+      {!showEmailOnCredentialsStep && trimmedEmail && (
+        <div
+          data-testid="add-account-email-summary"
+          className="flex items-center justify-between gap-2 rounded-lg border px-3 py-2"
+          style={{ background: 'var(--bg-main)', borderColor: 'var(--border-strong)' }}
+        >
+          <div className="min-w-0">
+            <div className="text-[11px] font-medium" style={{ color: 'var(--text-muted)' }}>
+              Email address
+            </div>
+            <div
+              className="truncate text-[13px] font-semibold"
+              style={{ color: 'var(--text-primary)' }}
+              title={trimmedEmail}
+            >
+              {trimmedEmail}
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={goBackToEmail}
+            className="shrink-0 rounded-md px-2 py-1 text-[12px] font-medium underline underline-offset-2 transition hover:bg-[var(--bg-hover)]"
+            style={{ color: 'var(--accent-text)' }}
+          >
+            Change
+          </button>
+        </div>
+      )}
 
       <div className="flex items-start justify-between gap-2">
         <div>
@@ -1232,18 +1332,17 @@ export const AddAccountForm: React.FC<AddAccountFormProps> = ({
         <label htmlFor={passwordId} className="block text-[12px] font-medium" style={{ color: 'var(--text-primary)' }}>
           {activePreset?.id === 'gmail-imap' ? 'App Password' : 'Password'}
         </label>
-        <input
-          ref={passwordInputRef}
+        <PasswordInput
+          inputRef={passwordInputRef}
           id={passwordId}
-          type="password"
           required
           value={draft.password}
-          onChange={(e) => draft.patch({ password: e.target.value })}
+          onChange={(next) => draft.patch({ password: next })}
           placeholder={activePreset?.id === 'gmail-imap' ? '16-letter App Password' : 'Password or App Password'}
           autoComplete="current-password"
-          aria-label={activePreset?.id === 'gmail-imap' ? 'App Password' : 'Password'}
-          className={ACCOUNT_INPUT_CLASS}
-          style={ACCOUNT_INPUT_STYLE}
+          ariaLabel={activePreset?.id === 'gmail-imap' ? 'App Password' : 'Password'}
+          fieldLabel={activePreset?.id === 'gmail-imap' ? 'App Password' : 'password'}
+          resetKey={passwordResetKey}
         />
       </div>
 
@@ -1275,6 +1374,7 @@ export const AddAccountForm: React.FC<AddAccountFormProps> = ({
               onChange={(partial) => draft.patch(partial)}
               includeAccountName
               includeServerHosts={!isManualStep}
+              passwordResetKey={passwordResetKey}
             />
           </div>
         )}
@@ -1286,13 +1386,7 @@ export const AddAccountForm: React.FC<AddAccountFormProps> = ({
           {imapExistingAccount && onEditExistingAccount && (
             <button
               type="button"
-              onClick={() => {
-                const targetId = imapExistingAccount.id
-                setImapExistingAccount(null)
-                setImapError(null)
-                draft.reset()
-                onEditExistingAccount(targetId)
-              }}
+              onClick={() => openExistingAccountSettings(imapExistingAccount.id)}
               className="rounded-lg px-2.5 py-1 text-[11.5px] font-semibold text-white transition hover:opacity-90"
               style={{ background: 'var(--accent-btn)' }}
             >

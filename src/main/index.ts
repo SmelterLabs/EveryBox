@@ -50,6 +50,7 @@ import { resolveInlineCidImagesForThread } from './mail/inline-cid'
 import { ForwardedFiles } from './mail/forwarded-files'
 import { fetchImapAttachment, makeImapMessageId, testImapConnection, upsertImapDraft } from './mail/imap-sync'
 import {
+  describeOutlookComError,
   listOutlookStores,
   saveOutlookComAttachment,
   sendOrSaveOutlookComMessage
@@ -813,7 +814,17 @@ function registerIpc(): void {
   })
 
   // ---- Accounts & Workspaces ----
-  ipcMain.handle('accounts:list', () => db.listAccounts())
+  ipcMain.handle('accounts:list', () =>
+    db.listAccounts().map((a) =>
+      a.provider === 'imap' && !a.isDemo
+        ? {
+            ...a,
+            hasSmtpPassword: secrets.has(`smtp_pass:${a.id}`),
+            hasCaldavPassword: secrets.has(`caldav_pass:${a.id}`)
+          }
+        : a
+    )
+  )
   ipcMain.handle('accounts:clear-demo', () => {
     db.clearDemoAccounts()
     const currentSettings = db.getSettings()
@@ -1103,7 +1114,8 @@ function registerIpc(): void {
           .then(() => broadcastDataUpdated(['calendar', 'accounts']))
         return { ok: true, accountId: id }
       } catch (err) {
-        return { ok: false, error: err instanceof Error ? err.message : String(err) }
+        console.warn('[EveryBox Outlook COM] connect-outlook-local failed:', err)
+        return { ok: false, error: describeOutlookComError(err).message }
       }
     }
   )

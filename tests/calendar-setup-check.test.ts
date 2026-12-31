@@ -7,6 +7,7 @@ import {
   mailPasswordCalendarHost,
   normalizeCalDavUrl,
   normalizeIcsFeedUrl,
+  syncImapAccountCalendars,
   testCalDavConnection,
   testIcsFeedConnection
 } from '../src/main/calendar/caldav-sync'
@@ -246,10 +247,47 @@ describe('calendar URL normalization, well-known discovery, and security rules',
     expect(httpRes.ok).toBe(false)
     expect(httpFetch).not.toHaveBeenCalled()
 
-    // 2. Cross-domain CalDAV without caldav_pass never sends mail password
-    const crossRes = await testCalDavConnection(makeAccount({ caldavUrl: 'https://dav.other.net/' }), secrets)
+    // 2a. Misspelled cross-domain CalDAV looks up the server name FIRST and names the server without asking for a calendar password
+    const typoRes = await testCalDavConnection(
+      makeAccount({ imapHost: 'imap.fastmail.com', caldavUrl: 'caldav.fastmial.com' }),
+      secrets,
+      { lookupHost: async (host) => (host === 'imap.fastmail.com' ? 'found' : 'not-found') }
+    )
+    expect(typoRes.ok).toBe(false)
+    if (!typoRes.ok) {
+      expect(typoRes.error).toContain('caldav.fastmial.com')
+      expect(typoRes.error).toContain('could not be found')
+      expect(typoRes.error).not.toContain('calendar password')
+    }
+    expect(httpFetch).not.toHaveBeenCalled()
+
+    // 2a-offline. When the computer is offline (both calendar and mail servers fail to resolve),
+    // do not falsely claim the calendar address is misspelled.
+    const offlineRes = await testCalDavConnection(
+      makeAccount({ imapHost: 'imap.example.com', caldavUrl: 'https://dav.other.net/' }),
+      secrets,
+      { lookupHost: async () => 'not-found' }
+    )
+    expect(offlineRes.ok).toBe(false)
+    if (!offlineRes.ok) {
+      expect(offlineRes.error).not.toContain('Check the spelling')
+      expect(offlineRes.error).toContain('different provider')
+      expect(offlineRes.error).toContain('calendar password')
+    }
+    expect(httpFetch).not.toHaveBeenCalled()
+
+    // 2b. Existing cross-domain CalDAV without caldav_pass names the server, explains it is another provider, asks for a calendar password, and never sends mail password
+    const crossRes = await testCalDavConnection(
+      makeAccount({ imapHost: 'imap.example.com', caldavUrl: 'https://dav.other.net/' }),
+      secrets,
+      { lookupHost: async () => 'found' }
+    )
     expect(crossRes.ok).toBe(false)
-    if (!crossRes.ok) expect(crossRes.error).toContain('calendar password')
+    if (!crossRes.ok) {
+      expect(crossRes.error).toContain('dav.other.net')
+      expect(crossRes.error).toContain('different provider')
+      expect(crossRes.error).toContain('calendar password')
+    }
     expect(httpFetch).not.toHaveBeenCalled()
 
     // 3. 401/403 from server reports clear username/password message
@@ -533,6 +571,9 @@ describe('UI: 3-check result list, Edit link on calendar failure, local calendar
     await act(async () => container.querySelector<HTMLButtonElement>('button[aria-label="Edit alex@example.com"]')!.click())
     const form = container.querySelector('[data-testid="edit-account-form"]') as HTMLFormElement
     expect(form.querySelector('[data-testid="local-calendar-note"]')?.textContent).toContain('kept on this computer')
+    // No calendar password is stored yet, so placeholder must NOT say "Leave empty to keep the current one"
+    const calPassInput = form.querySelector<HTMLInputElement>('input[aria-label="Calendar password"]')!
+    expect(calPassInput.placeholder).toBe('Same as mail if blank')
 
     // Typing/pasting a long calendar URL scrolls the input to show its end
     const calInput = form.querySelector<HTMLInputElement>('input[aria-label="Calendar address (CalDAV)"]')!
@@ -543,7 +584,8 @@ describe('UI: 3-check result list, Edit link on calendar failure, local calendar
       calInput.dispatchEvent(new Event('blur', { bubbles: true }))
     })
     expect(calInput.scrollLeft).toBe(920)
-    expect(form.querySelector('[data-testid="local-calendar-note"]')).toBeNull()
+    // Helper note stays mounted while typing so Save / Connect buttons never shift
+    expect(form.querySelector('[data-testid="local-calendar-note"]')).not.toBeNull()
 
     // First save fails -> shows check list error on the form right away
     await act(async () => form.requestSubmit())
@@ -557,5 +599,57 @@ describe('UI: 3-check result list, Edit link on calendar failure, local calendar
     expect(container.querySelector('[data-testid="edit-account-saved-checks"]')?.textContent).toContain(
       'Calendar connected: 3 calendars (Personal, Work, Holidays)'
     )
+
+    // When a calendar password IS stored, Edit shows "Leave empty to keep the current one"
+    const storedPassAcc = makeAccount({ id: 'imap-stored-cal', email: 'stored@example.com', caldavUrl: 'https://cal.example.com', hasCaldavPassword: true })
+    await act(async () =>
+      root.render(
+        React.createElement(AccountsTab, {
+          draft: {} as AppSettings,
+          setDraft: vi.fn(),
+          accounts: [storedPassAcc],
+          settingsOpen: true,
+          updateAndSave: vi.fn().mockResolvedValue(true),
+          refreshAll: vi.fn().mockResolvedValue(undefined),
+          showToast
+        })
+      )
+    )
+    await act(async () => container.querySelector<HTMLButtonElement>('button[aria-label="Edit stored@example.com"]')!.click())
+    const storedPassForm = container.querySelector('[data-testid="edit-account-form"]') as HTMLFormElement
+    expect(storedPassForm.querySelector<HTMLInputElement>('input[aria-label="Calendar password"]')?.placeholder).toBe(
+      'Leave empty to keep the current one'
+    )
+  })
+
+  it('syncImapAccountCalendars reports plain-English DNS/cross-provider errors without network lookups or raw CalDAV credentials missing text', async () => {
+    const res = await syncImapAccountCalendars(
+      makeAccount({
+        imapHost: 'imap.example.com',
+        caldavUrl: 'https://cal.definitely-does-not-exist.invalid/'
+      }),
+      makeSecrets({ 'imap_pass:imap-cal-1': 'mail-pw' }),
+      {} as never,
+      { lookupHost: async (host) => (host === 'imap.example.com' ? 'found' : 'not-found') }
+    )
+    expect(res.errors).toHaveLength(1)
+    expect(res.errors[0].error).toContain('cal.definitely-does-not-exist.invalid')
+    expect(res.errors[0].error).toContain('could not be found')
+    expect(res.errors[0].error).not.toContain('CalDAV credentials missing')
+
+    // Offline (mail host also fails DNS): do not blame spelling of a valid calendar host
+    const offline = await syncImapAccountCalendars(
+      makeAccount({
+        imapHost: 'imap.example.com',
+        caldavUrl: 'https://dav.other.net/'
+      }),
+      makeSecrets({ 'imap_pass:imap-cal-1': 'mail-pw' }),
+      {} as never,
+      { lookupHost: async () => 'not-found' }
+    )
+    expect(offline.errors).toHaveLength(1)
+    expect(offline.errors[0].error).not.toContain('Check the spelling')
+    expect(offline.errors[0].error).not.toContain('CalDAV credentials missing')
+    expect(offline.errors[0].error).toContain('different provider')
   })
 })

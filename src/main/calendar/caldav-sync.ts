@@ -84,6 +84,8 @@ export interface SyncImapCalendarsOptions {
   forceFull?: boolean
   /** Optional current-time override for deterministic tests. */
   nowMs?: number
+  /** Optional host-resolution override for deterministic tests. */
+  lookupHost?: (host: string) => Promise<HostLookupState>
 }
 
 function caldavSyncStateKey(accountId: string): string {
@@ -379,6 +381,37 @@ export function mailPasswordCalendarHost(imapHost: string | undefined, caldavUrl
     : null
 }
 
+interface ResolvedCalDavAccess {
+  normalizedUrl: string
+  server: URL
+  host: string
+  mailHost: string | undefined
+  canReuseMailPassword: boolean
+  password: string | null
+}
+
+// Single source of truth for whether a CalDAV URL is allowed, whether the mail password may
+// be reused for it, and which stored password (if any) will be used.
+function resolveCalDavAccess(account: Account, secrets: SecretStore): ResolvedCalDavAccess | null {
+  const normalizedUrl = normalizeCalDavUrl(account.caldavUrl)
+  if (!normalizedUrl || !isAllowedCalDavUrl(normalizedUrl)) return null
+  const server = new URL(normalizedUrl)
+  const host = server.hostname
+  // The mail password is reused only for a calendar server in the mail server's registrable domain
+  // (public-suffix-aware, so distinct tenants under e.g. *.co.uk never share credentials), or for the
+  // pinned Apple iCloud pair (which requires explicit native confirmation via mailPasswordCalendarHost).
+  const mailHost = account.imapHost?.trim().toLowerCase()
+  const canReuseMailPassword = Boolean(
+    mailHost &&
+      (isSameRegistrableDomain(mailHost, host) ||
+        CROSS_DOMAIN_PROVIDER_CALENDAR_HOSTS[mailHost] === host)
+  )
+  const password =
+    secrets.get(`caldav_pass:${account.id}`) ||
+    (canReuseMailPassword ? secrets.get(`imap_pass:${account.id}`) : null)
+  return { normalizedUrl, server, host, mailHost, canReuseMailPassword, password }
+}
+
 // Only hosts in the configured server's registrable domain are ever contacted, over the configured scheme
 // (providers send clients on to per-user hosts such as p12-caldav.example.com), so discovery and
 // collection URLs the server hands back cannot point the credentials anywhere else.
@@ -388,22 +421,9 @@ async function openCalDavClient(
   untilSignal?: AbortSignal,
   onStatus?: (status: number) => void
 ) {
-  const normalizedUrl = normalizeCalDavUrl(account.caldavUrl)
-  if (!normalizedUrl || !isAllowedCalDavUrl(normalizedUrl)) return null
-  const server = new URL(normalizedUrl)
-  // The mail password is reused only for a calendar server in the mail server's registrable domain
-  // (public-suffix-aware, so distinct tenants under e.g. *.co.uk never share credentials), or for the
-  // pinned Apple iCloud pair (which requires explicit native confirmation via mailPasswordCalendarHost).
-  const mailHost = account.imapHost?.trim().toLowerCase()
-  const canReuseMailPassword = Boolean(
-    mailHost &&
-      (isSameRegistrableDomain(mailHost, server.hostname) ||
-        CROSS_DOMAIN_PROVIDER_CALENDAR_HOSTS[mailHost] === server.hostname)
-  )
-  const password =
-    secrets.get(`caldav_pass:${account.id}`) ||
-    (canReuseMailPassword ? secrets.get(`imap_pass:${account.id}`) : null)
-  if (!password) return null
+  const access = resolveCalDavAccess(account, secrets)
+  if (!access || !access.password) return null
+  const { server, password } = access
   const createDAVClient = await getCreateDAVClient()
   return createDAVClient({
     serverUrl: server.href,
@@ -439,7 +459,7 @@ export type IcsFeedTestResult =
   | { ok: true; calendarName?: string; eventCount: number; normalizedUrl?: string }
   | { ok: false; error: string }
 
-function calDavErrorMessage(err: unknown, observedAuthStatus: number, observedHttpStatus: number): string {
+function calDavErrorMessage(err: unknown, observedAuthStatus: number, observedHttpStatus: number, host?: string): string {
   const raw = err instanceof Error ? err.message : String(err)
   const cause =
     err instanceof Error && err.cause instanceof Error
@@ -448,20 +468,23 @@ function calDavErrorMessage(err: unknown, observedAuthStatus: number, observedHt
         ? String(err.cause)
         : ''
   const combined = `${raw} ${cause}`
+  const serverLabel = host ? `The calendar server ${host}` : 'The calendar server'
   if (observedAuthStatus === 401 || observedAuthStatus === 403 || /401|403|unauthori|auth|credential/i.test(combined)) {
     return 'The calendar username or password was not accepted. Check your calendar password or app password.'
   }
   if (/timed? ?out|abort/i.test(combined)) {
-    return 'The calendar server did not answer in time. Check the address and try again.'
+    return `${serverLabel} did not answer in time. Check the address and try again.`
   }
   if (/certificate|self[- ]signed|\btls\b|\bssl\b|UNABLE_TO_VERIFY|CERT_/i.test(combined)) {
-    return 'The calendar server’s security certificate is not trusted.'
+    return host
+      ? `The security certificate of ${host} is not trusted.`
+      : 'The calendar server’s security certificate is not trusted.'
   }
-  if (/ENOTFOUND|EAI_AGAIN/i.test(combined)) {
-    return 'The calendar server name could not be found. Check the spelling of the calendar address.'
+  if (/ENOTFOUND|EAI_AGAIN|EAI_NONAME/i.test(combined)) {
+    return `${serverLabel} could not be found. Check the spelling of the calendar address.`
   }
   if (/ECONNREFUSED/i.test(combined)) {
-    return 'The calendar server refused the connection. Check the calendar address and try again.'
+    return `${serverLabel} refused the connection. Check the calendar address and try again.`
   }
   if (/refused|redirect/i.test(combined)) {
     return 'This calendar address redirected somewhere not allowed. Use the secure https:// address from your mail provider.'
@@ -472,24 +495,101 @@ function calDavErrorMessage(err: unknown, observedAuthStatus: number, observedHt
   return 'Could not connect to the calendar server. Check the calendar address and password.'
 }
 
+export type HostLookupState = 'found' | 'not-found' | 'unknown'
+
+async function lookupCalendarHost(host: string, timeoutMs: number): Promise<HostLookupState> {
+  const clean = host.trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '')
+  if (!clean) return 'not-found'
+  if (clean === 'localhost' || /^\d+(?:\.\d+){3}$/.test(clean) || clean.includes(':')) {
+    return 'found'
+  }
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    await Promise.race([
+      lookup(clean),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('ETIMEDOUT')), Math.min(timeoutMs, 8_000))
+      })
+    ])
+    return 'found'
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code || ''
+    const msg = err instanceof Error ? err.message : String(err)
+    if (/ENOTFOUND|EAI_NONAME|ENOENT/i.test(`${code} ${msg}`)) {
+      return 'not-found'
+    }
+    return 'unknown'
+  } finally {
+    if (timer) clearTimeout(timer)
+  }
+}
+
+async function checkCalDavPreconditions(
+  account: Account,
+  secrets: SecretStore,
+  timeoutMs: number,
+  lookupHost?: (host: string) => Promise<HostLookupState>
+): Promise<{ ok: true; normalizedUrl: string; host: string } | { ok: false; error: string }> {
+  const access = resolveCalDavAccess(account, secrets)
+  if (!access) {
+    return { ok: false, error: 'Calendar address must be a secure web address (https://) or server name.' }
+  }
+  const { normalizedUrl, host, mailHost, canReuseMailPassword, password } = access
+  const doLookup = (target: string): Promise<HostLookupState> =>
+    lookupHost ? lookupHost(target) : lookupCalendarHost(target, timeoutMs)
+
+  // Always check whether the server name exists BEFORE asking for a separate calendar password
+  // (never sends any password or HTTP request during this DNS check).
+  // When the computer is offline, Windows reports ENOTFOUND for every host, so confirm the mail
+  // server still resolves before blaming the spelling of the calendar address.
+  if (!password || lookupHost) {
+    const dnsState = await doLookup(host)
+    if (dnsState === 'not-found') {
+      const mailDnsState = mailHost && mailHost !== host ? await doLookup(mailHost) : 'found'
+      if (mailDnsState === 'found') {
+        return {
+          ok: false,
+          error: `The calendar server ${host} could not be found. Check the spelling of the calendar address.`
+        }
+      }
+    }
+  }
+
+  if (!password) {
+    if (!canReuseMailPassword && mailHost) {
+      return {
+        ok: false,
+        error: `The calendar server ${host} belongs to a different provider than your mail server (${mailHost}). Enter a calendar password for ${host} to connect — EveryBox will not send your mail password there.`
+      }
+    }
+    return {
+      ok: false,
+      error: `Enter a password to connect to the calendar server ${host}.`
+    }
+  }
+
+  return { ok: true, normalizedUrl, host }
+}
+
 /** Tests a CalDAV server address and credentials without modifying saved calendar events. */
 export async function testCalDavConnection(
   account: Account,
   secrets: SecretStore,
-  opts?: { timeoutMs?: number }
+  opts?: { timeoutMs?: number; lookupHost?: (host: string) => Promise<HostLookupState> }
 ): Promise<CalDavTestResult> {
   if (!account.caldavUrl?.trim()) return { ok: true, calendarCount: 0, calendarNames: [] }
-  const normalizedUrl = normalizeCalDavUrl(account.caldavUrl)
-  if (!normalizedUrl || !isAllowedCalDavUrl(normalizedUrl)) {
-    return { ok: false, error: 'Calendar address must be a secure web address (https://) or server name.' }
-  }
+  const timeoutMs = opts?.timeoutMs ?? CALDAV_TEST_TIMEOUT_MS
+  const pre = await checkCalDavPreconditions(account, secrets, timeoutMs, opts?.lookupHost)
+  if (!pre.ok) return pre
+  const { normalizedUrl, host } = pre
+
   let observedAuthStatus = 0
   let observedHttpStatus = 0
   try {
     const client = await openCalDavClient(
       { ...account, caldavUrl: normalizedUrl },
       secrets,
-      AbortSignal.timeout(opts?.timeoutMs ?? CALDAV_TEST_TIMEOUT_MS),
+      AbortSignal.timeout(timeoutMs),
       (status) => {
         observedHttpStatus = status
         if (status === 401 || status === 403) observedAuthStatus = status
@@ -498,8 +598,7 @@ export async function testCalDavConnection(
     if (!client) {
       return {
         ok: false,
-        error:
-          'Enter a calendar password — your mail password is only used for calendar servers at the same mail provider.'
+        error: `Enter a password to connect to the calendar server ${host}.`
       }
     }
     const allCalendars = await client.fetchCalendars()
@@ -514,7 +613,7 @@ export async function testCalDavConnection(
       normalizedUrl
     }
   } catch (err) {
-    return { ok: false, error: calDavErrorMessage(err, observedAuthStatus, observedHttpStatus) }
+    return { ok: false, error: calDavErrorMessage(err, observedAuthStatus, observedHttpStatus, host) }
   }
 }
 
@@ -624,7 +723,8 @@ export async function testIcsFeedConnection(
       return { ok: false, error: 'The calendar feed server’s security certificate is not trusted.' }
     }
     if (/ENOTFOUND|EAI_AGAIN/i.test(combined)) {
-      return { ok: false, error: 'The calendar feed server name could not be found. Check the link.' }
+      const feedHost = new URL(feedUrl).hostname
+      return { ok: false, error: `The calendar feed server ${feedHost} could not be found. Check the link.` }
     }
     if (/invalid|parse|unexpected|ical/i.test(combined)) {
       return { ok: false, error: 'This web address did not return a valid calendar (.ics) file.' }
@@ -1120,11 +1220,20 @@ export async function syncImapAccountCalendars(
   // 1. Optional Two-Way CalDAV (require HTTPS unless loopback)
   if (account.caldavUrl) {
     try {
-      const client = await openCalDavClient(account, secrets, AbortSignal.timeout(DAV_SYNC_TIMEOUT_MS))
-      if (!client) {
+      const pre = await checkCalDavPreconditions(account, secrets, DAV_SYNC_TIMEOUT_MS, options?.lookupHost)
+      const client = pre.ok
+        ? await openCalDavClient(
+            { ...account, caldavUrl: pre.normalizedUrl },
+            secrets,
+            AbortSignal.timeout(DAV_SYNC_TIMEOUT_MS)
+          )
+        : null
+      if (!pre.ok) {
+        errors.push({ source: 'caldav', error: pre.error })
+      } else if (!client) {
         errors.push({
           source: 'caldav',
-          error: 'CalDAV credentials missing or server URL is not allowed.'
+          error: `Could not connect to the calendar server ${pre.host}. Check the calendar address and password.`
         })
       } else {
         const calendars = await client.fetchCalendars()

@@ -6,6 +6,7 @@ import { homedir, tmpdir } from 'os'
 import { dirname, isAbsolute, join, win32 } from 'path'
 import { promisify } from 'util'
 import type { AISettings, DiscoveredModel, LocalAIStatus } from '../../shared/types'
+import { isAIUnconfigured } from '../../shared/ai-config'
 import {
   ANTHROPIC_DEFAULT_MODEL,
   ANTHROPIC_FAST_MODEL,
@@ -1909,14 +1910,7 @@ export class AIUnconfiguredError extends Error {
   }
 }
 
-export function isAIUnconfigured(ai?: AISettings | null): boolean {
-  if (!ai) return true
-  if (ai.provider === 'unconfigured') return true
-  if (ai.provider === 'local-openai' && !ai.localOpenAiUrl?.trim() && !ai.localOpenAiModel?.trim()) {
-    return true
-  }
-  return false
-}
+export { isAIUnconfigured }
 
 const NON_CHAT_LOCAL_MODEL_RE =
   /(?:embed(?:ding|dings)?|rerank(?:er)?|(?<=^|[-_/:.])(?:bge|gte|all-minilm|snowflake-arctic-embed|e5-(?:small|base|large|mistral))(?:$|[-_/:.\d]))/i

@@ -47,7 +47,8 @@ import { EmailHtmlBody, type EmailBodyContextMenuInfo } from './EmailHtmlBody'
 import { ContextMenu, type ContextMenuItem, type ContextMenuState } from './ContextMenu'
 import { AccountBadge } from './AccountIcon'
 import { AIDraftCard, buildAIDraftSendPayload, draftedFor } from './AIDraftCard'
-import { AISetupCard, isRendererAIUnconfigured } from './AISetupCard'
+import { AISetupCard, isAIUnconfigured } from './AISetupCard'
+import { isComposerBodyEmpty } from '../utils/composerHtml'
 import { AttachmentBar } from './AttachmentBar'
 import { MessageFolderPill } from './MessageFolderPill'
 import { isOpenDraft, latestMessageIndex } from '../utils/messageFolder'
@@ -406,11 +407,13 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = React.memo(functio
     setManuallyExpandedIds({})
   }, [selectedThread?.id])
 
+  const aiUnconfigured = isAIUnconfigured(settings?.ai)
+
   const generateAIDraft = async (voiceProfileId?: string) => {
     if (!selectedThread) return
     setDraftError(null)
     setDraftStreamRequestId(null)
-    if (isRendererAIUnconfigured(settings?.ai)) {
+    if (aiUnconfigured) {
       setDraftUnconfigured(true)
       return
     }
@@ -624,6 +627,23 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = React.memo(functio
       draftRemoteId: m.remoteId,
       attachments: draftRestore.attachments
     }
+    const isForwardDraft = /^\s*fwd:/i.test(payload.subject)
+    if (
+      isComposerBodyEmpty(m.bodyHtml, m.bodyText) &&
+      !isForwardDraft &&
+      draftRestore.attachments.length === 0
+    ) {
+      openConfirm({
+        title: 'Send this message without any text?',
+        description: 'You have not written anything in the message yet.',
+        confirmLabel: 'Send without text',
+        cancelLabel: 'Cancel',
+        onConfirm: () => {
+          queueSendWithUndo(payload, draftRestore, settings?.undoSendSeconds ?? 5)
+        }
+      })
+      return
+    }
     queueSendWithUndo(payload, draftRestore, settings?.undoSendSeconds ?? 5)
   }
 
@@ -750,15 +770,19 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = React.memo(functio
           icon: <Search size={13} />,
           onClick: () => void runSearch(info.selectedText.slice(0, 120))
         },
-        {
-          label: 'Ask EveryBox AI about this…',
-          icon: <Sparkles size={13} />,
-          onClick: () =>
-            askAssistantPrompt('Explain or summarize what I need to know about the text I selected in this email.', {
-              subject: selectedThread.subject,
-              text: snippet
-            })
-        },
+        ...(!aiUnconfigured
+          ? [
+              {
+                label: 'Ask EveryBox AI about this…',
+                icon: <Sparkles size={13} />,
+                onClick: () =>
+                  askAssistantPrompt('Explain or summarize what I need to know about the text I selected in this email.', {
+                    subject: selectedThread.subject,
+                    text: snippet
+                  })
+              }
+            ]
+          : []),
         {
           label: 'Create calendar event from selection',
           icon: <CalendarPlus size={13} />,
@@ -800,11 +824,15 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = React.memo(functio
           onClick: () => handleReply('forward')
         },
         { type: 'separator' },
-        {
-          label: 'Summarize with AI',
-          icon: <Sparkles size={13} />,
-          onClick: () => void handleSummarize()
-        },
+        ...(!aiUnconfigured
+          ? [
+              {
+                label: 'Summarize with AI',
+                icon: <Sparkles size={13} />,
+                onClick: () => void handleSummarize()
+              }
+            ]
+          : []),
         {
           label: 'Copy subject',
           icon: <Copy size={13} />,
@@ -1142,17 +1170,19 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = React.memo(functio
               className="inline-flex flex-wrap items-center gap-0.5 rounded-full border p-0.5"
               style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
             >
-              <button
-                type="button"
-                onClick={() => void handleSummarize(Boolean(effectiveSummary))}
-                disabled={loadingSummary}
-                className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[12px] font-medium transition hover:bg-[var(--bg-hover)] disabled:opacity-50"
-                style={{ color: 'var(--accent-text)' }}
-                title={effectiveSummary ? 'Refresh AI summary' : 'Summarize this thread'}
-              >
-                <Sparkles size={12} />
-                {loadingSummary ? 'Summarizing…' : effectiveSummary ? 'Refresh Summary' : 'Summarize'}
-              </button>
+              {!aiUnconfigured && (
+                <button
+                  type="button"
+                  onClick={() => void handleSummarize(Boolean(effectiveSummary))}
+                  disabled={loadingSummary}
+                  className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[12px] font-medium transition hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                  style={{ color: 'var(--accent-text)' }}
+                  title={effectiveSummary ? 'Refresh AI summary' : 'Summarize this thread'}
+                >
+                  <Sparkles size={12} />
+                  {loadingSummary ? 'Summarizing…' : effectiveSummary ? 'Refresh Summary' : 'Summarize'}
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => void handleReclassify()}
@@ -1176,7 +1206,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = React.memo(functio
                 </button>
               )}
             </div>
-            {!(loadingDraft || activePreDraft) && (
+            {!aiUnconfigured && !(loadingDraft || activePreDraft) && (
               <button
                 type="button"
                 onClick={() => void generateAIDraft()}

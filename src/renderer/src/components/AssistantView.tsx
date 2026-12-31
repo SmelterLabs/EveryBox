@@ -26,7 +26,7 @@ import {
   AISetupCard,
   AgentCliStatusBanner,
   CloudFailoverBadge,
-  isRendererAIUnconfigured
+  isAIUnconfigured
 } from './AISetupCard'
 import type {
   AssistantHistoryTurn,
@@ -227,7 +227,7 @@ export const AssistantView: React.FC<{ width?: number }> = ({ width = 390 }) => 
   const [busyActionId, setBusyActionId] = useState<string | null>(null)
   const activeRequestIdRef = useRef<string | null>(null)
   const { ref: zoomRef, zoom, zoomBadge } = usePaneZoom<HTMLDivElement>('assistant')
-  const aiUnconfigured = isRendererAIUnconfigured(settings?.ai)
+  const aiUnconfigured = isAIUnconfigured(settings?.ai)
 
   const trashThreadsSafelyWithUndo = async (threadIds: string[]) => {
     if (!threadIds.length) return

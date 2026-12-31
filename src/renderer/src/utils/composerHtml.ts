@@ -722,3 +722,27 @@ export function composeOutgoingEmail(opts: ComposeOutgoingEmailOptions): {
     bodyText: finalText
   }
 }
+
+const EMPTY_BODY_IGNORE_SELECTOR =
+  '[data-everybox-signature], [data-everybox-quote], .gmail_quote, #divRplyFwdMsg, blockquote'
+
+function stripInvisibleWhitespace(text: string): string {
+  return text.replace(/[\s\u00a0\u200b\u200c\u200d\ufeff]+/g, '')
+}
+
+/**
+ * Returns true when a message has no user-written text of its own.
+ * Signatures and quoted replies alone count as empty.
+ */
+export function isComposerBodyEmpty(bodyHtml?: string | null, bodyText?: string | null): boolean {
+  const rawHtml = (bodyHtml || '').trim()
+  if (rawHtml) {
+    const doc = parseHtml(rawHtml)
+    for (const el of Array.from(doc.body.querySelectorAll(EMPTY_BODY_IGNORE_SELECTOR))) {
+      el.remove()
+    }
+    const stripped = extractPlainTextFromHtml(doc.body.innerHTML)
+    return stripInvisibleWhitespace(stripped).length === 0
+  }
+  return stripInvisibleWhitespace(bodyText || '').length === 0
+}

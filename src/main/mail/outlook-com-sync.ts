@@ -425,16 +425,97 @@ function Resolve-Recipients($item) {
 }
 `
 
+export type OutlookFailureKind =
+  | 'not-installed'
+  | 'not-started'
+  | 'no-profile'
+  | 'access-refused'
+  | 'timeout'
+  | 'not-windows'
+  | 'other'
+
+/**
+ * Translates raw Windows COM / MAPI / PowerShell errors into plain-English messages.
+ * Never returns raw HRESULTs, CLSIDs, or exception text to the page; callers log raw text separately.
+ */
+export function describeOutlookComError(raw: unknown): { kind: OutlookFailureKind; message: string } {
+  const text = raw instanceof Error ? raw.message : typeof raw === 'string' ? raw : String(raw || '')
+
+  if (
+    /80040154|REGDB_E_CLASSNOTREG|class not registered|800401F3|CO_E_CLASSSTRING|invalid class string|cannot load com type.*outlook|cannot find type.*outlook|80070002|0006F03A/i.test(
+      text
+    )
+  ) {
+    return {
+      kind: 'not-installed',
+      message:
+        'Classic Outlook is not installed on this computer. The new Outlook app from Microsoft cannot be read this way; sign in with Microsoft instead.'
+    }
+  }
+
+  if (
+    /80070005|E_ACCESSDENIED|access is denied|access denied|programmatic access|permission denied|not authorized|80040119|elevation|administrator/i.test(
+      text
+    )
+  ) {
+    return {
+      kind: 'access-refused',
+      message:
+        'Windows or Outlook blocked EveryBox from reading Classic Outlook. Open Classic Outlook normally (not as administrator) and allow access if Outlook asks, or sign in with Microsoft instead.'
+    }
+  }
+
+  if (
+    /no profile|80040111|MAPI_E_LOGON_FAILED|8004011C|MAPI_E_UNCONFIGURED|80040605|MAPI_E_NOT_INITIALIZED|no default mail client|choose profile|profile has not been configured/i.test(
+      text
+    )
+  ) {
+    return {
+      kind: 'no-profile',
+      message:
+        'Classic Outlook does not have a mail profile set up yet. Open Classic Outlook and finish setting up your email there first, or sign in with Microsoft instead.'
+    }
+  }
+
+  if (/did not finish within|timed? ?out|timeout/i.test(text)) {
+    return {
+      kind: 'timeout',
+      message:
+        'Classic Outlook did not answer in time. Open Classic Outlook, close any pop-up windows inside it, and try again — or sign in with Microsoft instead.'
+    }
+  }
+
+  if (
+    /800401E3|MK_E_UNAVAILABLE|80080005|CO_E_SERVER_EXEC_FAILURE|80010001|RPC_E_CALL_REJECTED|8001010A|RPC_E_SERVERCALL_RETRYLATER|800706BA|RPC_S_SERVER_UNAVAILABLE|rpc server is unavailable|returned no data/i.test(
+      text
+    )
+  ) {
+    return {
+      kind: 'not-started',
+      message:
+        'Classic Outlook is not open or is still starting. Open Classic Outlook on this computer, wait for your mail to appear, and try again — or sign in with Microsoft instead.'
+    }
+  }
+
+  return {
+    kind: 'other',
+    message:
+      'Could not connect to Classic Outlook on this computer. Make sure Classic Outlook is installed and open, or sign in with Microsoft instead.'
+  }
+}
+
 export async function listOutlookStores(): Promise<{
   available: boolean
   stores: OutlookStoreInfo[]
   error?: string
+  errorKind?: OutlookFailureKind
 }> {
   if (process.platform !== 'win32') {
     return {
       available: false,
       stores: [],
-      error: 'Classic Outlook Desktop sync is only available on Windows.'
+      errorKind: 'not-windows',
+      error: 'Classic Outlook is only available on Windows. Sign in with Microsoft instead.'
     }
   }
 
@@ -508,18 +589,24 @@ try {
   try {
     const raw = await runPowerShellJson<OutlookStoreInfo[] | { error: string }>(script, 30_000)
     if (!Array.isArray(raw)) {
+      console.warn('[EveryBox Outlook COM] listOutlookStores error:', raw.error)
+      const translated = describeOutlookComError(raw.error)
       return {
         available: false,
         stores: [],
-        error: raw.error || 'Could not detect Classic Outlook Desktop.'
+        errorKind: translated.kind,
+        error: translated.message
       }
     }
     return { available: true, stores: raw }
   } catch (err) {
+    console.warn('[EveryBox Outlook COM] listOutlookStores failed:', err)
+    const translated = describeOutlookComError(err)
     return {
       available: false,
       stores: [],
-      error: `Could not connect to Classic Outlook Desktop (${err instanceof Error ? err.message : String(err)}). Make sure Classic Outlook is open.`
+      errorKind: translated.kind,
+      error: translated.message
     }
   }
 }

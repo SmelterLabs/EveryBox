@@ -944,26 +944,14 @@ export const App: React.FC = () => {
   const showCollapsedFilterBadge = !sidebarVisible && (Boolean(activeWorkspace) || filteredAccounts.length > 0)
   const commandPaletteShortcutLabel = formatComboForDisplay(getEffectiveShortcut('commandPalette', shortcuts))
 
-  if (uiTheme === 'outlook-classic') {
-    return (
-      <>
-        <OutlookClassicShell searchInputRef={searchInputRef} />
-        <AppOverlays />
-      </>
-    )
-  }
-
-  if (uiTheme === 'gmail') {
-    return (
-      <>
-        <GmailShell searchInputRef={searchInputRef} />
-        <AppOverlays />
-      </>
-    )
-  }
-
   return (
-    <div className="flex h-screen w-screen flex-col overflow-hidden" style={{ background: 'var(--bg-main)' }}>
+    <>
+      {uiTheme === 'outlook-classic' ? (
+        <OutlookClassicShell searchInputRef={searchInputRef} />
+      ) : uiTheme === 'gmail' ? (
+        <GmailShell searchInputRef={searchInputRef} />
+      ) : (
+        <div className="flex h-screen w-screen flex-col overflow-hidden" style={{ background: 'var(--bg-main)' }}>
       {/* Unified 48px Top Bar (brand mark + workspace switcher + search + caption inset) */}
       <header
         data-testid="everybox-topbar"
@@ -1529,8 +1517,10 @@ export const App: React.FC = () => {
           )
         )}
       </main>
+        </div>
+      )}
 
       <AppOverlays />
-    </div>
+    </>
   )
 }

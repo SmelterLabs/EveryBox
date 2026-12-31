@@ -10,6 +10,7 @@ import {
 } from '../utils/threadSelection'
 import { GMAIL_TRASH_NOTE } from '../utils/gmailDelete'
 import { clearConfirmedAutosaveQuote } from '../utils/composerAutosave'
+import { useAddAccountDraft } from './addAccountDraft'
 import type { ConfirmDialogState } from '../components/ConfirmModal'
 import type {
   Account,
@@ -3933,15 +3934,24 @@ export const useAppStore = create<AppState>((set, get) => ({
   setShortcutHelpOpen: (v) => set({ shortcutHelpOpen: v }),
   openConfirm: (dialog) => set({ confirmDialog: dialog }),
   closeConfirm: () => set({ confirmDialog: null }),
-  openSettings: (tab = 'accounts', section = null, editAccountId = null) =>
+  openSettings: (tab = 'accounts', section = null, editAccountId = null) => {
+    if (section === 'add' || editAccountId) {
+      useAddAccountDraft.getState().clearConnectionResult()
+    }
     set({
       settingsOpen: true,
       settingsInitialTab: tab,
       settingsInitialSection: section,
       settingsEditAccountId: editAccountId
-    }),
-  closeSettings: () =>
-    set({ settingsOpen: false, settingsInitialSection: null, settingsEditAccountId: null }),
+    })
+  },
+  closeSettings: () => {
+    const draft = useAddAccountDraft.getState()
+    if (draft.connectionResult && !draft.holdWelcome) {
+      draft.clearConnectionResult()
+    }
+    set({ settingsOpen: false, settingsInitialSection: null, settingsEditAccountId: null })
+  },
 
   openComposer: (partial) => {
     const current = get().composer
