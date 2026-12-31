@@ -975,13 +975,16 @@ export async function syncImapAccountWithClient(
                 const calendarInvite = icsRaw ? parseIcsInvite(icsRaw, account.email) : undefined
                 if (calendarInvite && sender.refused) calendarInvite.senderRefused = true
 
-                // The sender writes the Date header, so it can never place a message later than the server received
-                // it (or than now, when the server gives no receive time). An earlier header date is kept, so mail
-                // moved in from another mailbox still shows when it was written.
+                // A message is dated by when it was delivered, not written: a sender can hold mail back for hours.
+                // The top Received line says so, also for mail moved in from another mailbox later. Without one (a
+                // sent message, a draft) the Date header does. Neither can place a message later than the server
+                // received it (or than now, when the server gives no receive time).
                 const internalDateMs = msg.internalDate ? new Date(msg.internalDate).getTime() : NaN
-                const headerDateMs = parsed.date?.getTime() ?? NaN
                 const receivedMs = Number.isFinite(internalDateMs) && internalDateMs > 0 ? internalDateMs : Date.now()
-                const msgDate = Number.isFinite(headerDateMs) && headerDateMs > 0 ? Math.min(headerDateMs, receivedMs) : receivedMs
+                const deliveredLine = parsed.headerLines.find((l) => l.key === 'received')?.line ?? ''
+                const deliveredMs = Date.parse(deliveredLine.slice(deliveredLine.lastIndexOf(';') + 1).replace(/\s+/g, ' '))
+                const statedMs = deliveredMs > 0 ? deliveredMs : (parsed.date?.getTime() ?? NaN)
+                const msgDate = statedMs > 0 ? Math.min(statedMs, receivedMs) : receivedMs
                 const message: Message = {
                   id: msgId,
                   accountId: account.id,

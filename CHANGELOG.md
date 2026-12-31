@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+- **Mail sent hours after it was written shows when it arrived:** In IMAP accounts, a newsletter written at 4:41 AM and delivered at 7:04 PM was listed under 4:41 AM, below mail you had already seen, and could look like a deleted message coming back. It is now listed at the time it arrived, as in Gmail, Microsoft and Outlook accounts. Mail already in EveryBox keeps its old time.
+
 ## [0.7.0] - 2026-12-31
 
 ### Added
