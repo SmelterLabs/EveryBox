@@ -145,6 +145,43 @@ describe('Composer minimize and restore', () => {
     vi.restoreAllMocks()
   })
 
+  it('leaves a closed letter in Drafts only, so the next new message starts empty', async () => {
+    const saved = new Map<string, unknown>()
+    glassmail.saveComposerAutosave.mockImplementation(async (key: string, value: unknown) => {
+      saved.set(key, value)
+      return { ok: true }
+    })
+    glassmail.deleteComposerAutosave.mockImplementation(async (key: string) => {
+      saved.delete(key)
+      return { ok: true }
+    })
+    glassmail.getComposerAutosave.mockImplementation(async (key: string) => saved.get(key) ?? null)
+    await act(async () => {
+      root.render(React.createElement(Composer))
+      useAppStore.getState().openComposer({ mode: 'new', accountId: TEST_ACCOUNT.id })
+    })
+    const type = async (value: string) => {
+      const subject = container.querySelector('input[aria-label="Subject"]') as HTMLInputElement
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(subject, value)
+        subject.dispatchEvent(new Event('input', { bubbles: true }))
+      })
+    }
+    await type('Tile samples')
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+    })
+    expect(useAppStore.getState().composer.open).toBe(false)
+    expect(glassmail.saveDraft).toHaveBeenCalledTimes(1)
+
+    await act(async () => useAppStore.getState().openComposer({ mode: 'new', accountId: TEST_ACCOUNT.id }))
+    expect((container.querySelector('input[aria-label="Subject"]') as HTMLInputElement).value).toBe('')
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+    })
+    expect(glassmail.saveDraft).toHaveBeenCalledTimes(1)
+  })
+
   it('minimizes into a non-blocking bottom-right bar and restores subject, recipients, body, and attachments', async () => {
     await act(async () => {
       root.render(React.createElement(Composer))

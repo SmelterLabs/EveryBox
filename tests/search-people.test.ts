@@ -76,6 +76,14 @@ afterEach(() => {
   rmSync(dir, { recursive: true, force: true })
 })
 
+describe('from: in the search box', () => {
+  it('finds what the person sent, not what was sent to them', () => {
+    addMessage({ threadId: 'acc|from-dana', from: DANA, subject: 'Tile samples' })
+    const found = db.searchThreads(parseNaturalLanguageSearch('from:dana')).map((t) => t.id)
+    expect(found).toEqual(['acc|from-dana'])
+  })
+})
+
 describe('search parser: people', () => {
   it('reads "sent to <name>" as a recipient and does not take "from my ..." as a sender', () => {
     const p = parseNaturalLanguageSearch('Show me the last 3 emails that I sent to Danna from my personal account.')

@@ -1704,7 +1704,9 @@ export const ThreadList: React.FC<{ width?: number }> = ({ width = 340 }) => {
                     All clear here
                   </p>
                   <p className="mt-1 text-[12px]" style={{ color: 'var(--text-muted)' }}>
-                    No conversations match the current filter.
+                    {inboxFilter.trim() || parsedSearch || activeCategory !== 'all'
+                      ? 'No conversations match the current filter.'
+                      : `Nothing in ${mailboxTitle}.`}
                   </p>
                 </div>
               )

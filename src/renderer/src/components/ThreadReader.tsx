@@ -1084,7 +1084,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = React.memo(functio
           )}
           <span className="inline-flex min-w-0 items-center gap-1.5" title={selectedThread.accountEmail}>
             <AccountBadge icon={selectedThread.accountIcon} color={selectedThread.accountColor} size="xs" />
-            <span className="truncate">{selectedThread.accountEmail}</span>
+            <span className="hidden truncate @[800px]:inline">{selectedThread.accountEmail}</span>
           </span>
           {!isPopout && (
             <button
@@ -2511,11 +2511,11 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = React.memo(functio
       </div>
 
       {/* Bottom Quick Action Bar */}
-      <div className={`border-t py-3 ${readerWidthMode === 'wide' ? 'px-6' : 'px-8'}`} style={{ borderColor: 'var(--border-subtle)' }}>
+      <div className={`@container border-t py-3 ${readerWidthMode === 'wide' ? 'px-6' : 'px-8'}`} style={{ borderColor: 'var(--border-subtle)' }}>
         <div className="mx-auto flex w-full items-center gap-2" style={{ maxWidth: readerMaxWidth }}>
           <button
             onClick={() => handleReply('reply')}
-            className="flex flex-1 items-center justify-between rounded-xl border px-4 py-2.5 text-[13.5px] transition hover:bg-[var(--bg-hover)]"
+            className="flex min-w-0 flex-1 items-center justify-between rounded-xl border px-4 py-2.5 text-[13.5px] transition hover:bg-[var(--bg-hover)]"
             style={{
               background: 'var(--bg-elevated)',
               borderColor: 'var(--border-subtle)',
@@ -2549,9 +2549,10 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = React.memo(functio
               color: 'var(--text-secondary)'
             }}
             title="Reply All (A)"
+            aria-label="Reply all"
           >
             <ReplyAll size={14} />
-            <span>Reply all</span>
+            <span className="hidden @[420px]:inline">Reply all</span>
           </button>
           <button
             onClick={() => handleReply('forward')}
@@ -2562,9 +2563,10 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = React.memo(functio
               color: 'var(--text-secondary)'
             }}
             title="Forward (F)"
+            aria-label="Forward"
           >
             <Forward size={14} />
-            <span>Forward</span>
+            <span className="hidden @[420px]:inline">Forward</span>
           </button>
         </div>
       </div>
