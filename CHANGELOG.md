@@ -6,7 +6,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- **Cancel a Google or Microsoft sign-in:** If you close the sign-in page in your browser, **Cancel** lets you start again at once. The button used to stay on "Waiting" for up to ten minutes.
+- **Connecting an account also checks sending:** EveryBox tries the outgoing server right away and tells you if mail arrives but cannot be sent.
+
 ### Fixed
+- **Sending works on office networks and VPNs:** EveryBox could receive mail but not send it when the outgoing server's name is known only to your own network.
+- **A letter is never lost when it cannot be saved or sent:** A draft with an attached file that was moved or deleted is now saved without the file, and EveryBox names it. If saving fails, the letter opens again with the reason. A failed send says so for 20 seconds, or until you open the message when it could not be put in Drafts.
+- **New message starts empty:** After you closed a half-written letter, the next new message opened with its text, and each time left another copy in Drafts. **Undo** after closing now reopens the same draft, too.
+- **Accepting an invitation puts it on your calendar:** In IMAP accounts the answer went out, but the meeting never reached your calendar. It does now, with every date of a repeating meeting. You can change your answer later, and a new time from the organizer moves the meeting.
+- **Accept answers the organizer in the Outlook Classic and Gmail looks:** It only added the meeting to your calendar, and said so even when that had failed. **Maybe** and **Decline** are there now as well.
+- **Repeating events repeat:** An event set to repeat daily, weekly or monthly was saved once. It now repeats in Google, Microsoft and CalDAV calendars, and stays at the same hour when the clocks change. For a calendar kept only on your computer, which cannot repeat events, the choice is turned off.
+- **Calendar accounts without a calendar:** EveryBox creates one, instead of refusing every event with "No writable CalDAV calendar found".
+- **No blank space at the top of the mail list:** Opening another folder, or clearing a filter, could hide the newest messages until you scrolled.
+- **`from:` finds only mail from that person**, not mail you sent to them.
+- **Replies finished from Drafts stay in their conversation** for the person who receives them.
+- **Smaller things:** **Connect Account** opens at the choices for adding one; adding an address twice says it is already connected; an event that cannot be saved says why next to **Save**; Tab goes from the subject to the message; an open message no longer shows your own address next to the sender's name; **Forward** is no longer cut off in a small window.
 - **Mail sent hours after it was written shows when it arrived:** In IMAP accounts, a newsletter written at 4:41 AM and delivered at 7:04 PM was listed under 4:41 AM, below mail you had already seen, and could look like a deleted message coming back. It is now listed at the time it arrived, as in Gmail, Microsoft and Outlook accounts. Mail already in EveryBox keeps its old time.
 - **Unsubscribe links work in IMAP accounts:** EveryBox never found the unsubscribe link in IMAP mail, so those mailing lists were missing from **Subscriptions** and could be listed under **People**. New mail from a list now appears in **Subscriptions** and under **Updates**.
 

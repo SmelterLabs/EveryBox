@@ -482,7 +482,7 @@ describe('ThreadReader RSVP bridge, conflict warnings, and implicit-event review
       await Promise.resolve()
     })
     expect(respondToInvite).toHaveBeenCalledWith('thread-1', 'msg-1', 'accepted')
-    expect(showToast).toHaveBeenCalledWith('Calendar server unavailable', undefined, 4500)
+    expect(showToast).toHaveBeenCalledWith('Calendar server unavailable', undefined, 10_000)
     expect(selectThread).not.toHaveBeenCalled()
 
     // Second click (Decline) returns ok: true -> reloads thread and shows Declined toast

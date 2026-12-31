@@ -323,6 +323,38 @@ describe('OutlookClassicShell and GmailShell parity', () => {
     }
   })
 
+  it('answers the organizer of a meeting invitation in both shells, and says when that failed', async () => {
+    const acc = makeAccount()
+    const detail = makeThreadDetail()
+    detail.messages[0].accountId = acc.id
+    detail.messages[0].calendarInvite = {
+      uid: 'm1@example.com', summary: 'Site visit', startIso: '2027-01-02T14:00:00Z', endIso: '2027-01-02T15:00:00Z',
+      organizerEmail: 'jordan@example.org', attendees: [{ email: acc.email }], method: 'REQUEST', status: 'NEEDS-ACTION', rawIcs: 'x'
+    } as unknown as NonNullable<(typeof detail.messages)[number]['calendarInvite']>
+    const api = (window as unknown as { glassmail: Record<string, unknown> }).glassmail
+    api.getThread = vi.fn(async () => detail)
+    for (const [theme, Shell] of [['outlook-classic', OutlookClassicShell], ['gmail', GmailShell]] as const) {
+      const respond = vi.fn().mockResolvedValueOnce({ ok: false, error: 'Not sent' }).mockResolvedValue({ ok: true })
+      api.respondToInvite = respond
+      api.addInviteToCalendar = vi.fn()
+      act(() => {
+        useAppStore.setState({
+          settings: makeAppSettings(theme), accounts: [acc], activeAccountIds: [], activeView: 'mail', activeMailbox: 'inbox',
+          threads: [makeThreadSummary()], selectedThreadId: detail.id, selectedThread: detail, sidebarVisible: true,
+          selectThread: vi.fn(async () => undefined), refreshTodayEvents: vi.fn(async () => undefined)
+        })
+        root.render(React.createElement(Shell, { searchInputRef: { current: null } }))
+      })
+      const button = (label: string) => Array.from(container.querySelectorAll('button')).find((b) => b.textContent === label)!
+      await act(async () => button('Accept').click())
+      expect(useAppStore.getState().toast?.message).toBe('Not sent')
+      await act(async () => button('Decline').click())
+      expect(respond.mock.calls.map((c) => c[2])).toEqual(['accepted', 'declined'])
+      expect(useAppStore.getState().toast?.message).toBe('Declined invite')
+      expect(api.addInviteToCalendar).not.toHaveBeenCalled()
+    }
+  })
+
   it('opens draft rows directly in Composer and renders Edit & Send on draft messages in both shells', async () => {
     const acc = makeAccount()
     const draftSummary = makeThreadSummary({

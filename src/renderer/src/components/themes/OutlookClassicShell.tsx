@@ -1,3 +1,4 @@
+import { ShellInviteCard } from './ShellInviteCard'
 import { formatOutlookRowDate, regionLocale } from '../../../../shared/region'
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { useShallow } from 'zustand/react/shallow'
@@ -368,7 +369,6 @@ export const OutlookClassicShell: React.FC<{
     setReadThreads,
     triggerSync,
     refreshAll,
-    refreshTodayEvents,
     saveSettings,
     showToast,
     storePreDraft,
@@ -424,7 +424,6 @@ export const OutlookClassicShell: React.FC<{
       setReadThreads: s.setReadThreads,
       triggerSync: s.triggerSync,
       refreshAll: s.refreshAll,
-      refreshTodayEvents: s.refreshTodayEvents,
       saveSettings: s.saveSettings,
       showToast: s.showToast,
       storePreDraft: s.selectedThread
@@ -2335,31 +2334,16 @@ export const OutlookClassicShell: React.FC<{
                             </div>
 
                             {m.calendarInvite && (
-                              <div
-                                className="mt-3 flex flex-wrap items-center justify-between gap-3 rounded-[4px] border p-3"
-                                style={{ background: c.readerHeaderBg, borderColor: c.border }}
-                              >
-                                <div className="flex items-center gap-2.5">
-                                  <Calendar size={16} style={{ color: c.blue }} />
-                                  <div>
-                                    <div className="text-[12.5px] font-semibold">{m.calendarInvite.summary}</div>
-                                    <div className="text-[11.5px]" style={{ color: c.textMuted }}>
-                                      {new Date(m.calendarInvite.startIso).toLocaleString(regionLocale())}
-                                    </div>
-                                  </div>
-                                </div>
-                                <button
-                                  onClick={async () => {
-                                    await window.glassmail.addInviteToCalendar(m.threadId, m.id)
-                                    await refreshTodayEvents()
-                                    showToast('Added invite to Calendar')
-                                  }}
-                                  className="rounded-[3px] px-3 py-1 text-[12px] font-semibold text-white"
-                                  style={{ background: c.bluePrimary }}
-                                >
-                                  Accept
-                                </button>
-                              </div>
+                              <ShellInviteCard
+                                message={m}
+                                threadMessages={selectedThread.messages}
+                                accent={c.blue}
+                                buttonBg={c.bluePrimary}
+                                background={c.readerHeaderBg}
+                                border={c.border}
+                                muted={c.textMuted}
+                                rounded="rounded-[3px]"
+                              />
                             )}
 
                             <AttachmentBar

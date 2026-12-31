@@ -1,3 +1,4 @@
+import { ShellInviteCard } from './ShellInviteCard'
 import { formatGmailRowDate, regionLocale } from '../../../../shared/region'
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { useShallow } from 'zustand/react/shallow'
@@ -393,7 +394,6 @@ export const GmailShell: React.FC<{
     setReadThreads,
     triggerSync,
     refreshAll,
-    refreshTodayEvents,
     saveSettings,
     showToast,
     storePreDraft,
@@ -450,7 +450,6 @@ export const GmailShell: React.FC<{
       setReadThreads: s.setReadThreads,
       triggerSync: s.triggerSync,
       refreshAll: s.refreshAll,
-      refreshTodayEvents: s.refreshTodayEvents,
       saveSettings: s.saveSettings,
       showToast: s.showToast,
       storePreDraft: s.selectedThread
@@ -1602,31 +1601,16 @@ export const GmailShell: React.FC<{
 
                     <div className="pl-[52px]">
                       {m.calendarInvite && (
-                        <div
-                          className="mt-3 flex flex-wrap items-center justify-between gap-3 rounded-xl border p-3.5"
-                          style={{ background: isDark ? '#282A2C' : '#F8FAFD', borderColor: g.border }}
-                        >
-                          <div className="flex items-center gap-3">
-                            <Calendar size={18} style={{ color: g.blue }} />
-                            <div>
-                              <div className="text-[13px] font-medium">{m.calendarInvite.summary}</div>
-                              <div className="text-[12px]" style={{ color: g.textMuted }}>
-                                {new Date(m.calendarInvite.startIso).toLocaleString(regionLocale())}
-                              </div>
-                            </div>
-                          </div>
-                          <button
-                            onClick={async () => {
-                              await window.glassmail.addInviteToCalendar(m.threadId, m.id)
-                              await refreshTodayEvents()
-                              showToast('Added invite to Calendar')
-                            }}
-                            className="rounded-full px-4 py-1.5 text-[12px] font-medium text-white"
-                            style={{ background: g.blue }}
-                          >
-                            Yes, add to Calendar
-                          </button>
-                        </div>
+                        <ShellInviteCard
+                          message={m}
+                          threadMessages={selectedThread.messages}
+                          accent={g.blue}
+                          buttonBg={g.blue}
+                          background={isDark ? '#282A2C' : '#F8FAFD'}
+                          border={g.border}
+                          muted={g.textMuted}
+                          rounded="rounded-full"
+                        />
                       )}
 
                       <AttachmentBar

@@ -81,6 +81,7 @@ import {
 } from './calendar/EventEditorModal'
 import { extractEventDraftFromSelection } from './calendar/selectionEventParser'
 import { stripHiddenCharacters } from '../../../../packages/shared/src/classifier'
+import { addInvite, answerInvite } from '../utils/inviteAnswer'
 import { findOwnAnswerInThread, getInviteCardActions } from '../../../../packages/shared/src/invite-actions'
 
 function formatImplicitEventTime(startIso: string, endIso?: string): string {
@@ -1873,31 +1874,8 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = React.memo(functio
                     const handleInviteRsvp = async (response: CalendarRsvpStatus) => {
                       const busyKey = `${m.id}:${response}`
                       setRsvpBusyKey(busyKey)
-                      try {
-                        const res = await window.glassmail.respondToInvite(m.threadId, m.id, response)
-                        if (!res.ok) {
-                          showToast(res.error || 'Could not send RSVP response', undefined, 4500)
-                          return
-                        }
-                        await selectThread(selectedThread.id)
-                        await refreshTodayEvents()
-                        const label =
-                          response === 'accepted'
-                            ? 'Accepted invite'
-                            : response === 'tentative'
-                              ? 'Responded Maybe to invite'
-                              : 'Declined invite'
-                        if (res.calendarError) showToast(`${label}. ${res.calendarError}`, undefined, 10_000)
-                        else showToast(label, undefined, 3000)
-                      } catch (err) {
-                        showToast(
-                          err instanceof Error ? err.message : 'Could not send RSVP response',
-                          undefined,
-                          4500
-                        )
-                      } finally {
-                        setRsvpBusyKey((cur) => (cur === busyKey ? null : cur))
-                      }
+                      await answerInvite(m, response)
+                      setRsvpBusyKey((cur) => (cur === busyKey ? null : cur))
                     }
                     return (
                       <div
@@ -2188,24 +2166,8 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = React.memo(functio
                                 onClick={async () => {
                                   const busyKey = `${m.id}:add`
                                   setRsvpBusyKey(busyKey)
-                                  try {
-                                    const res = await window.glassmail.addInviteToCalendar(m.threadId, m.id)
-                                    if (!res.ok) {
-                                      showToast(res.error || 'Could not add invite to your calendar', undefined, 4500)
-                                      return
-                                    }
-                                    await selectThread(selectedThread.id)
-                                    await refreshTodayEvents()
-                                    showToast('Added invite to your combined calendar')
-                                  } catch (err) {
-                                    showToast(
-                                      err instanceof Error ? err.message : 'Could not add invite to your calendar',
-                                      undefined,
-                                      4500
-                                    )
-                                  } finally {
-                                    setRsvpBusyKey((cur) => (cur === busyKey ? null : cur))
-                                  }
+                                  await addInvite(m)
+                                  setRsvpBusyKey((cur) => (cur === busyKey ? null : cur))
                                 }}
                                 className="rounded-lg border px-2.5 py-1.5 text-[12px] font-medium transition hover:bg-[var(--bg-hover)] disabled:opacity-50"
                                 style={{
