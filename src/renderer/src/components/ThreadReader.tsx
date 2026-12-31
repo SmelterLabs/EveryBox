@@ -17,8 +17,8 @@ import {
   CalendarPlus,
   CalendarX,
   Check,
+  ArrowDown,
   ChevronDown,
-  ChevronRight,
   Clock,
   Copy,
   ExternalLink,
@@ -28,7 +28,6 @@ import {
   Home,
   Mail,
   MapPin,
-  Paperclip,
   RefreshCw,
   Reply,
   ReplyAll,
@@ -50,7 +49,15 @@ import { AIDraftCard, buildAIDraftSendPayload, draftedFor } from './AIDraftCard'
 import { AISetupCard, isAIUnconfigured } from './AISetupCard'
 import { AttachmentBar } from './AttachmentBar'
 import { MessageFolderPill } from './MessageFolderPill'
-import { isOpenDraft, latestMessageIndex } from '../utils/messageFolder'
+import {
+  EarlierMessageBody,
+  messageDate,
+  MessagePile,
+  personHues,
+  PersonAvatar,
+  PileRow
+} from './ConversationParts'
+import { arrangeConversation, isOpenDraft } from '../utils/messageFolder'
 import { DraftSendControls } from './DraftSendControls'
 import { ThreadReaderSkeleton } from './Skeletons'
 import { buildReplyComposerState, messageToAnswer, replyRecipients } from '../utils/replyHelper'
@@ -116,12 +123,16 @@ function toLocalInputValue(ms: number): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`
 }
 
+// How many messages before the newest are shown open; the ones before them are in the "Older" pile
+const RECENT_MESSAGES = 3
+
 export const ThreadReader: React.FC<{ isPopout?: boolean }> = React.memo(function ThreadReader({
   isPopout = false
 }) {
   const {
     settings,
     accounts,
+    viewingTrash,
     selectedThreadId,
     selectedThread,
     storePreDraft,
@@ -160,6 +171,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = React.memo(functio
     useShallow((s) => ({
       settings: s.settings,
       accounts: s.accounts,
+      viewingTrash: s.activeMailbox === 'trash' && !s.activeFolderName && !s.parsedSearch,
       selectedThreadId: s.selectedThreadId,
       selectedThread: s.selectedThread,
       storePreDraft: s.selectedThread
@@ -224,8 +236,15 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = React.memo(functio
   const [showSnoozeMenu, setShowSnoozeMenu] = useState(false)
   const [showRemindMenu, setShowRemindMenu] = useState(false)
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null)
+  // Earlier messages that were unread when the conversation was opened stay out of the "Older" pile
+  const [unreadIds, setUnreadIds] = useState<Record<string, boolean>>({})
+  const [openPile, setOpenPile] = useState<'older' | 'trash' | null>(null)
+  // Rows of a pile opened into the whole message, and earlier messages shown in full
   const [expandedMsgIds, setExpandedMsgIds] = useState<Record<string, boolean>>({})
+  const [fullMsgIds, setFullMsgIds] = useState<Record<string, boolean>>({})
+  // Opened one at a time, so their content is wanted right away
   const [manuallyExpandedIds, setManuallyExpandedIds] = useState<Record<string, boolean>>({})
+  const [recipientsMsgIds, setRecipientsMsgIds] = useState<Record<string, boolean>>({})
   // Cancelled-meeting cards: the message being removed from the calendar, and those already removed
   const [removingInviteId, setRemovingInviteId] = useState<string | null>(null)
   const [removedInviteIds, setRemovedInviteIds] = useState<Record<string, boolean>>({})
@@ -246,7 +265,8 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = React.memo(functio
 
   const scrollContainerRef = useRef<HTMLDivElement | null>(null)
   const draftCardRef = useRef<HTMLDivElement | null>(null)
-  const latestMsgRef = useRef<HTMLElement | null>(null)
+  const earlierRef = useRef<HTMLDivElement | null>(null)
+  const pileRef = useRef<HTMLDivElement | null>(null)
   const initializedThreadIdRef = useRef<string | null>(null)
   const activeDraftRequestIdRef = useRef<string | null>(null)
 
@@ -405,6 +425,10 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = React.memo(functio
     setRsvpBusyKey(null)
     setIsScrolled(false)
     setManuallyExpandedIds({})
+    setExpandedMsgIds({})
+    setFullMsgIds({})
+    setRecipientsMsgIds({})
+    setOpenPile(null)
   }, [selectedThread?.id])
 
   const aiUnconfigured = isAIUnconfigured(settings?.ai)
@@ -463,13 +487,12 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = React.memo(functio
     void generateAIDraft()
   }, [selectedThread?.id, pendingDraftThreadId])
 
-  // The draft card sits above the messages, and a long conversation opens scrolled down to its
-  // newest message, so bring the card into view when a draft is asked for.
+  // The draft card sits above the messages, so bring it into view when a draft is asked for further down
   useEffect(() => {
     if (loadingDraft) draftCardRef.current?.scrollIntoView({ block: 'nearest', behavior: 'auto' })
   }, [selectedThread?.id, loadingDraft])
 
-  // Collapse older read messages by default and scroll directly to the latest message on thread open
+  // Open each conversation at the top, where its newest message is
   useEffect(() => {
     if (!selectedThread) {
       initializedThreadIdRef.current = null
@@ -477,15 +500,7 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = React.memo(functio
     }
     if (initializedThreadIdRef.current === selectedThread.id) return
     initializedThreadIdRef.current = selectedThread.id
-
-    const msgs = selectedThread.messages
-    const latestIdxForInit = latestMessageIndex(msgs)
-    const nextExpanded: Record<string, boolean> = {}
-    msgs.forEach((m, idx) => {
-      const isLatest = idx === latestIdxForInit
-      nextExpanded[m.id] = msgs.length <= 1 || isLatest || !m.isRead
-    })
-    setExpandedMsgIds(nextExpanded)
+    setUnreadIds(Object.fromEntries(selectedThread.messages.filter((m) => !m.isRead).map((m) => [m.id, true])))
 
     let raf2: number | undefined
     const raf1 = requestAnimationFrame(() => {
@@ -493,8 +508,6 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = React.memo(functio
         if (draftCardRef.current) {
           // A reply draft is waiting (or being written) above the messages: show that first
           draftCardRef.current.scrollIntoView?.({ block: 'nearest', behavior: 'auto' })
-        } else if (msgs.length > 1 && latestMsgRef.current) {
-          latestMsgRef.current.scrollIntoView?.({ block: 'start', behavior: 'auto' })
         } else if (scrollContainerRef.current) {
           scrollContainerRef.current.scrollTop = 0
         }
@@ -535,7 +548,19 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = React.memo(functio
   const deleteLabel = deleteAction === 'trash' ? 'Move to Trash' : 'Delete'
   const deleteOpenThread = () => (isPopout ? deletePopoutThread() : trashThreads([selectedThread.id]))
 
-  const latestIdx = latestMessageIndex(selectedThread.messages)
+  const { drafts, lead, earlier, trashed } = arrangeConversation(selectedThread.messages, viewingTrash)
+  const recent = earlier.filter((m, idx) => idx < RECENT_MESSAGES || unreadIds[m.id])
+  const older = earlier.filter((m) => !recent.includes(m))
+  // Anyone can write the person's address into From, so that alone does not make a message theirs
+  const isOwn = (m: Message): boolean =>
+    m.isSent ||
+    isOpenDraft(m) ||
+    (Boolean(m.senderVerified) && accounts.some((a) => a.email.toLowerCase() === m.from.email.toLowerCase()))
+  const hues = personHues(selectedThread.messages, isOwn)
+  const hueOf = (m: Message): string | undefined => (isOwn(m) ? undefined : hues.get(m.from.email.toLowerCase()))
+  // The account's color, shown the way the message list shows it
+  const accountRowStyle = settings?.accountRowStyle || 'gradient'
+  const accountColor = accounts.length > 1 && accountRowStyle !== 'dot' ? selectedThread.accountColor : undefined
   const latestMsg = messageToAnswer(selectedThread.messages)
   const draftMessage = draftedFor(selectedThread, loadingDraft ? null : activePreDraft)
 
@@ -574,17 +599,26 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = React.memo(functio
 
   const latestDraftMsg = [...selectedThread.messages].reverse().find(isOpenDraft)
 
-  const allExpanded =
-    selectedThread.messages.length > 1 && selectedThread.messages.every((m) => expandedMsgIds[m.id] !== false)
+  const allExpanded = earlier.every((m) => fullMsgIds[m.id]) && older.every((m) => expandedMsgIds[m.id])
 
   const toggleExpandAll = () => {
-    const latestIdxForToggle = latestMessageIndex(selectedThread.messages)
-    const next: Record<string, boolean> = {}
-    selectedThread.messages.forEach((m, idx) => {
-      next[m.id] = allExpanded ? idx === latestIdxForToggle : true
-    })
+    const next = allExpanded ? {} : Object.fromEntries(earlier.map((m) => [m.id, true]))
     setManuallyExpandedIds({})
     setExpandedMsgIds(next)
+    setFullMsgIds(next)
+    setOpenPile(allExpanded || older.length === 0 ? null : 'older')
+  }
+
+  const togglePile = (kind: 'older' | 'trash') => {
+    setOpenPile(openPile === kind ? null : kind)
+    // The piles are at the bottom, so what they open would often be below the window
+    requestAnimationFrame(() => pileRef.current?.scrollIntoView?.({ block: 'nearest', behavior: 'auto' }))
+  }
+
+  const setPileMessageOpen = (m: Message, open: boolean) => {
+    setManuallyExpandedIds((prev) => ({ ...prev, [m.id]: open }))
+    setExpandedMsgIds((prev) => ({ ...prev, [m.id]: open }))
+    setFullMsgIds((prev) => ({ ...prev, [m.id]: open }))
   }
 
   const handleSnoozeOption = (hours: number, label: string) => {
@@ -773,6 +807,859 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = React.memo(functio
 
     setContextMenu({ x: info.x, y: info.y, items })
   }
+
+  const recipientLines = (m: Message) =>
+    (['to', 'cc', 'bcc'] as const).map((field) => {
+      if (m[field].length === 0 && field !== 'to') return null
+      return (
+        <div key={field} className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+          <span className="font-medium">{field[0].toUpperCase() + field.slice(1)}</span>{' '}
+          {m[field].length === 0 && selectedThread.accountEmail}
+          {m[field].map((r, rIdx) => {
+            const showAddr =
+              Boolean(r.name && r.email) && r.name.trim().toLowerCase() !== r.email.trim().toLowerCase()
+            return (
+              <React.Fragment key={`${r.email}-${rIdx}`}>
+                {rIdx > 0 && ', '}
+                <span
+                  onClick={(e) => openAddressMenu(e, r)}
+                  onContextMenu={(e) => openAddressMenu(e, r)}
+                  className="cursor-pointer rounded px-0.5 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                  title={`${stripHiddenCharacters(r.name ? `${r.name} <${r.email}>` : r.email)} · Click for options`}
+                >
+                  <bdi>{r.name || r.email}</bdi>
+                  {showAddr && (
+                    <span className="opacity-75">
+                      {' '}
+                      &lt;<bdi>{r.email}</bdi>&gt;
+                    </span>
+                  )}
+                </span>
+              </React.Fragment>
+            )
+          })}
+        </div>
+      )
+    })
+
+  /** One message in full. Only the newest has the account's color; the ones before it are slimmer. */
+  const renderMessage = (m: Message, onCollapse?: () => void) => {
+    const isLead = m === lead
+    const isDraft = isOpenDraft(m)
+    const isEarlier = !isLead && !isDraft
+    const own = isOwn(m)
+    const hasRail = isLead && accountColor
+    const showRecipients = !isEarlier || recipientsMsgIds[m.id]
+    const body = {
+      html: m.bodyHtml || plainTextToSafeHtml(m.bodyText),
+      message: m,
+      scale: readerBodyScale,
+      onBodyContextMenu: handleBodyContextMenu,
+      deferOffscreen: isEarlier && !manuallyExpandedIds[m.id],
+      scrollRootRef: scrollContainerRef,
+      hydrationScopeKey: selectedThread.id
+    }
+    const sender = m.from.email.toLowerCase()
+    const previous = isEarlier && earlier.find((e) => e.date < m.date && e.from.email.toLowerCase() === sender)
+
+    return (
+      <article
+        key={m.id}
+        data-message={isDraft ? 'draft' : isLead ? 'latest' : 'earlier'}
+        className={`group/message overflow-hidden rounded-xl border ${isDraft ? 'border-dashed' : ''}`}
+        style={{
+          background: isDraft ? 'color-mix(in srgb, var(--danger) 5%, transparent)' : 'var(--bg-main)',
+          borderColor: isDraft
+            ? 'var(--danger-border, color-mix(in srgb, var(--danger) 45%, transparent))'
+            : hasRail
+              ? `color-mix(in srgb, ${accountColor} 34%, var(--border-subtle))`
+              : isEarlier && own
+                ? 'color-mix(in srgb, var(--accent) 28%, var(--border-subtle))'
+                : 'var(--border-strong)'
+        }}
+      >
+        <div
+          className={`relative flex items-start justify-between gap-3 ${isEarlier ? 'px-4 py-1.5' : 'px-3 py-2'}`}
+          style={{
+            background:
+              hasRail && accountRowStyle === 'gradient'
+                ? `linear-gradient(90deg, color-mix(in srgb, ${accountColor} var(--account-wash-focused), transparent) 0%, color-mix(in srgb, ${accountColor} var(--account-wash-tail), transparent) 45%, transparent 80%)`
+                : isEarlier
+                  ? own
+                    ? 'color-mix(in srgb, var(--accent) 11%, var(--bg-main))'
+                    : 'var(--bg-elevated)'
+                  : undefined
+          }}
+        >
+          {hasRail && (
+            <div
+              className="absolute inset-y-0 left-0 w-[3px]"
+              style={{ background: accountColor, opacity: 'var(--account-rail-opacity)' }}
+            />
+          )}
+          <div className={`flex min-w-0 ${isEarlier ? 'gap-4' : 'gap-3'} ${showRecipients && isEarlier ? 'items-start' : 'items-center'}`}>
+            <PersonAvatar
+              person={m.from}
+              hue={hueOf(m)}
+              className={isEarlier ? 'h-6 w-6 text-[10px]' : 'h-8 w-8 text-[11px]'}
+            />
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <div
+                  onContextMenu={(e) => openAddressMenu(e, m.from)}
+                  className="inline-block cursor-context-menu rounded px-1 -mx-1 text-[13.5px] font-semibold transition hover:bg-[var(--bg-hover)]"
+                  title="Right-click for sender options"
+                >
+                  <bdi>{m.from.name}</bdi>{' '}
+                  <span className="font-normal text-[12px]" style={{ color: 'var(--text-muted)' }}>
+                    <bdi>{m.from.email}</bdi>
+                  </span>
+                </div>
+                {isDraft && (
+                  <DraftSendControls
+                    thread={selectedThread}
+                    draft={m}
+                    editLabel="Edit & Send"
+                    iconSize={10}
+                    pill={{
+                      className: 'rounded-full px-2 py-0.5 text-[11px] font-semibold',
+                      style: {
+                        background: 'var(--danger-soft, color-mix(in srgb, var(--danger) 14%, transparent))',
+                        color: 'var(--danger)'
+                      }
+                    }}
+                    primary={{
+                      className:
+                        'inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-semibold text-white transition hover:opacity-90',
+                      style: { background: 'var(--accent-btn)' }
+                    }}
+                    secondary={{
+                      className:
+                        'inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] font-semibold transition hover:bg-[var(--bg-hover)]',
+                      style: {
+                        borderColor: 'var(--border-strong)',
+                        background: 'var(--bg-elevated)',
+                        color: 'var(--text-primary)'
+                      }
+                    }}
+                  />
+                )}
+                <MessageFolderPill message={m} messageCount={selectedThread.messages.length} />
+                {isEarlier && (
+                  <button
+                    type="button"
+                    onClick={() => setRecipientsMsgIds((prev) => ({ ...prev, [m.id]: !prev[m.id] }))}
+                    aria-expanded={showRecipients}
+                    className="hidden rounded px-1 text-[11px] opacity-0 transition-opacity group-hover/message:inline-block @[680px]:inline-block hover:bg-[var(--bg-hover)] focus-visible:opacity-100 group-hover/message:opacity-100"
+                    style={{ color: 'var(--text-muted)' }}
+                  >
+                    {showRecipients ? 'Hide recipients' : 'Recipients'}
+                  </button>
+                )}
+              </div>
+              {showRecipients && recipientLines(m)}
+            </div>
+          </div>
+
+          <div className="flex shrink-0 items-center gap-1">
+            {(
+              [
+                ['reply', Reply, 'Reply to this message', 'R'],
+                ['replyAll', ReplyAll, 'Reply all to this message', 'A'],
+                ['forward', Forward, 'Forward this message', 'F']
+              ] as const
+            ).map(([mode, Icon, label, key]) => (
+              <button
+                key={mode}
+                type="button"
+                onClick={() => handleReply(mode, m)}
+                className={`rounded-lg text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] ${
+                  isEarlier
+                    ? 'p-1 opacity-0 focus-visible:opacity-100 group-hover/message:opacity-100'
+                    : 'order-1 p-1.5'
+                }`}
+                title={isEarlier ? label : `${label} (${key})`}
+                aria-label={label}
+              >
+                <Icon size={isEarlier ? 15 : 18} />
+              </button>
+            ))}
+            <span className="ml-1 text-[11px] tabular-nums" style={{ color: 'var(--text-muted)' }}>
+              {messageDate(m.date)}
+            </span>
+            {onCollapse && (
+              <button
+                type="button"
+                onClick={onCollapse}
+                className="-mr-1 rounded-md p-1 transition hover:bg-[var(--bg-hover)]"
+                style={{ color: 'var(--text-muted)' }}
+                title="Collapse message"
+                aria-label="Collapse message"
+              >
+                <ChevronDown size={14} />
+              </button>
+            )}
+          </div>
+        </div>
+
+        <div className={`px-3 @[680px]:pr-4 @[680px]:pl-14 ${isEarlier ? 'pt-2 pb-2.5' : 'pt-3 pb-3.5'}`}>
+          {/* .ics Calendar Invite Card */}
+          {m.calendarInvite && (() => {
+            const inv = m.calendarInvite
+            const startDt = new Date(inv.startIso)
+            const timeLabel = inv.allDay
+              ? `${startDt.toLocaleDateString(regionLocale(), { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' })} · All day`
+              : formatImplicitEventTime(inv.startIso, inv.endIso)
+            const trimmedLocation = inv.location?.trim() || ''
+            const locSafeUrl = /^https?:\/\//i.test(trimmedLocation) ? normalizeAnchorHttpHref(trimmedLocation) : null
+            const locDeceptiveTitle =
+              !locSafeUrl && /^https?:\/\//i.test(trimmedLocation) && hasUrlUserInfo(trimmedLocation)
+                ? formatLinkPreviewTitle(trimmedLocation)
+                : null
+            const safeInviteMeetingUrl =
+              inv.meetingUrl && /^https?:\/\//i.test(inv.meetingUrl.trim())
+                ? normalizeAnchorHttpHref(inv.meetingUrl.trim())
+                : null
+            const organizerLabel = inv.organizerName || inv.organizerEmail
+            const attendeeCount = inv.attendees?.length || 0
+            const squash = (t: string) => t.replace(/\s+/g, ' ').trim().toLowerCase()
+            const rawDesc = inv.description?.trim()
+            // The email body usually carries the same text (Teams and Google invites); show it once
+            const descPreview =
+              rawDesc && !squash(m.bodyText || '').includes(squash(rawDesc).slice(0, 200)) ? rawDesc : undefined
+            const msgAccount = accounts.find((a) => a.id === m.accountId)
+            const linkedCalendarEvent = inv.calendarEventId
+              ? threadCalendarEvents.find((ev) => ev.id === inv.calendarEventId)
+              : undefined
+            const inviteActions = getInviteCardActions({
+              invite: inv,
+              account: msgAccount,
+              linkedEvent: linkedCalendarEvent,
+              removed: Boolean(removedInviteIds[m.id]),
+              threadAnswer: findOwnAnswerInThread(selectedThread.messages, inv, m.date, msgAccount?.email)
+            })
+            const isCancelled = inviteActions.cancelled
+            const isOrganizerSelf = inviteActions.isOrganizer
+            const supportsRsvp = inviteActions.canRsvp
+            const canRemove = inviteActions.canRemove
+            const inviteAnswer = inviteActions.answer
+            const invStartMs = Date.parse(inv.startIso)
+            const invParsedEndMs = Date.parse(inv.endIso)
+            const invEndMs =
+              Number.isFinite(invParsedEndMs) && invParsedEndMs > invStartMs
+                ? invParsedEndMs
+                : invStartMs + 60 * 60_000
+            const inviteConflicts =
+              !isCancelled && !inv.allDay && Number.isFinite(invStartMs)
+                ? getConflictsForWindow(invStartMs, invEndMs, {
+                    excludeEventId: inv.calendarEventId,
+                    summary: inv.summary
+                  })
+                : []
+            const isRsvpBusy = Boolean(rsvpBusyKey && rsvpBusyKey.startsWith(`${m.id}:`))
+            const handleInviteRsvp = async (response: CalendarRsvpStatus) => {
+              const busyKey = `${m.id}:${response}`
+              setRsvpBusyKey(busyKey)
+              await answerInvite(m, response)
+              setRsvpBusyKey((cur) => (cur === busyKey ? null : cur))
+            }
+            return (
+              <div
+                className="mb-3 rounded-xl border p-3.5"
+                style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-strong)' }}
+              >
+                <div className="flex flex-col gap-3">
+                  <div className="flex min-w-0 flex-1 items-start gap-3">
+                    <div
+                      className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-lg"
+                      style={{ background: 'var(--accent-soft)', color: 'var(--accent-text)' }}
+                    >
+                      <Calendar size={18} />
+                    </div>
+                    <div className="min-w-0 flex-1 space-y-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span
+                          className={`text-[13.5px] font-semibold ${isCancelled ? 'line-through opacity-75' : ''}`}
+                        >
+                          {inv.summary}
+                        </span>
+                        {isCancelled && (
+                          <span
+                            className="rounded-full px-2 py-0.5 text-[11px] font-semibold"
+                            style={{
+                              background: 'var(--danger-soft, color-mix(in srgb, var(--danger) 14%, transparent))',
+                              color: 'var(--danger)'
+                            }}
+                          >
+                            {inv.removedFromMeeting ? 'You were removed from this meeting' : 'Cancelled'}
+                          </span>
+                        )}
+                        {inv.calendarEventId && inv.calendarMismatch && !isCancelled && (
+                          <span
+                            className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium"
+                            style={{
+                              background: 'var(--danger-soft, color-mix(in srgb, var(--danger) 14%, transparent))',
+                              color: 'var(--danger)'
+                            }}
+                          >
+                            <AlertTriangle size={10} /> This email's link, time or organizer differs from your calendar
+                          </span>
+                        )}
+                        {inviteActions.showOnCalendar && (
+                          <span
+                            className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium"
+                            style={{ background: 'var(--accent-soft)', color: 'var(--accent-text)' }}
+                          >
+                            <Check size={10} /> On your calendar
+                          </span>
+                        )}
+                        {inviteAnswer === 'ACCEPTED' && (
+                          <span
+                            className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium"
+                            style={{
+                              background: 'var(--success-soft, color-mix(in srgb, var(--success) 14%, transparent))',
+                              color: 'var(--success)'
+                            }}
+                          >
+                            <Check size={10} /> Accepted
+                          </span>
+                        )}
+                        {inviteAnswer === 'TENTATIVE' && (
+                          <span
+                            className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium"
+                            style={{
+                              background: 'var(--warning-soft, color-mix(in srgb, var(--warning, #f5b841) 16%, transparent))',
+                              color: 'var(--warning-text, var(--warning, #e5a424))'
+                            }}
+                          >
+                            Maybe
+                          </span>
+                        )}
+                        {inviteAnswer === 'DECLINED' && (
+                          <span
+                            className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium"
+                            style={{
+                              background: 'var(--danger-soft, color-mix(in srgb, var(--danger) 14%, transparent))',
+                              color: 'var(--danger)'
+                            }}
+                          >
+                            Declined
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[12px]" style={{ color: 'var(--text-secondary)' }}>
+                        <span className="inline-flex items-center gap-1">
+                          <Clock size={12} style={{ color: 'var(--text-muted)' }} />
+                          {timeLabel}
+                        </span>
+                        {organizerLabel && (
+                          <span style={{ color: 'var(--text-muted)' }}>
+                            Organizer: <span style={{ color: 'var(--text-secondary)' }}>{organizerLabel}</span>
+                          </span>
+                        )}
+                      </div>
+                      {inv.location && (
+                        <div className="flex items-center gap-1.5 text-[12px]" style={{ color: 'var(--text-secondary)' }}>
+                          <MapPin size={12} className="shrink-0" style={{ color: 'var(--text-muted)' }} />
+                          {locSafeUrl ? (
+                            <button
+                              type="button"
+                              onClick={() => void window.glassmail.openExternal(locSafeUrl)}
+                              title={formatLinkPreviewTitle(locSafeUrl) ?? undefined}
+                              className="truncate underline hover:opacity-80"
+                              style={{ color: 'var(--accent-text)' }}
+                            >
+                              {inv.location}
+                            </button>
+                          ) : locDeceptiveTitle ? (
+                            <span className="inline-flex min-w-0 items-center gap-1.5" title={locDeceptiveTitle}>
+                              <span className="truncate">{inv.location}</span>
+                              <span
+                                className="shrink-0 rounded px-1.5 py-0.5 text-[10.5px] font-semibold"
+                                style={{ background: 'var(--danger-soft, color-mix(in srgb, var(--danger) 14%, transparent))', color: 'var(--danger)' }}
+                              >
+                                {locDeceptiveTitle}
+                              </span>
+                            </span>
+                          ) : (
+                            <span className="truncate">{inv.location}</span>
+                          )}
+                        </div>
+                      )}
+                      {attendeeCount > 0 && (
+                        <div className="flex items-center gap-1.5 text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                          <Users size={12} className="shrink-0" />
+                          <span className="truncate">
+                            {attendeeCount} {attendeeCount === 1 ? 'attendee' : 'attendees'}:{' '}
+                            {inv.attendees!
+                              .slice(0, 4)
+                              .map((a) => a.name || a.email)
+                              .join(', ')}
+                            {attendeeCount > 4 ? ` +${attendeeCount - 4} more` : ''}
+                          </span>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5 pl-12">
+                    {canRemove && (
+                      <button
+                        type="button"
+                        disabled={removingInviteId === m.id}
+                        onClick={async () => {
+                          setRemovingInviteId(m.id)
+                          const res = await window.glassmail.removeCancelledInvite(m.threadId, m.id)
+                          setRemovingInviteId(null)
+                          if (!res.ok) {
+                            showToast(res.error || 'Could not remove it from your calendar', undefined, 4000)
+                            return
+                          }
+                          setRemovedInviteIds((prev) => ({ ...prev, [m.id]: true }))
+                          await refreshTodayEvents()
+                          showToast('Removed from your calendar')
+                          // The notice has done its job; a longer conversation is left where it is
+                          if (selectedThread.messages.length === 1) void deleteOpenThread()
+                        }}
+                        className="inline-flex items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-[12px] font-semibold text-white transition hover:opacity-90 disabled:opacity-60"
+                        style={{ background: 'var(--accent-btn)' }}
+                      >
+                        <CalendarX size={14} />
+                        {removingInviteId === m.id ? 'Removing…' : 'Remove from calendar'}
+                      </button>
+                    )}
+                    {inviteActions.removed && (
+                      <span
+                        className="inline-flex items-center gap-1 text-[12px]"
+                        style={{ color: 'var(--text-secondary)' }}
+                      >
+                        <Check size={13} /> Removed from your calendar
+                      </span>
+                    )}
+                    {safeInviteMeetingUrl && !isCancelled && (
+                      <button
+                        type="button"
+                        onClick={() => void window.glassmail.openExternal(safeInviteMeetingUrl)}
+                        title={
+                          formatLinkPreviewTitle(safeInviteMeetingUrl) ||
+                          `Opens ${meetingLinkHost(safeInviteMeetingUrl)}`
+                        }
+                        className="inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-[12px] font-semibold text-white transition hover:opacity-90"
+                        style={{ background: 'var(--accent-btn)' }}
+                      >
+                        <Video size={13} /> Join Meeting
+                      </button>
+                    )}
+                    {supportsRsvp && (
+                      <div
+                        role="group"
+                        aria-label={inviteAnswer ? 'Change your answer' : 'Answer this invite'}
+                        className="inline-flex items-center gap-1.5"
+                      >
+                        {([
+                          ['accepted', 'ACCEPTED', 'Accept', 'Accepting…', 'var(--success)'],
+                          ['tentative', 'TENTATIVE', 'Maybe', 'Saving…', 'var(--warning-text, var(--warning, #e5a424))'],
+                          ['declined', 'DECLINED', 'Decline', 'Declining…', 'var(--danger)']
+                        ] as const).map(([response, status, label, busyLabel, tone]) => {
+                          const chosen = inviteAnswer === status
+                          // Unanswered: Accept is the main action. Answered: the current answer is marked.
+                          const style: React.CSSProperties = chosen
+                            ? {
+                                background: `color-mix(in srgb, ${tone} 16%, transparent)`,
+                                color: tone,
+                                border: `1px solid color-mix(in srgb, ${tone} 50%, transparent)`
+                              }
+                            : response === 'accepted' && !inviteAnswer
+                              ? { background: 'var(--accent-btn)', color: '#ffffff', border: '1px solid transparent' }
+                              : {
+                                  background: 'var(--bg-main)',
+                                  color: 'var(--text-primary)',
+                                  border: '1px solid var(--border-strong)'
+                                }
+                          return (
+                            <button
+                              key={response}
+                              type="button"
+                              disabled={isRsvpBusy}
+                              aria-pressed={chosen}
+                              onClick={() => void handleInviteRsvp(response)}
+                              title={chosen ? `Your answer: ${label}` : `${label} and tell the organizer`}
+                              className="inline-flex items-center gap-1 rounded-xl px-3 py-1.5 text-[12px] font-semibold transition hover:opacity-90 disabled:opacity-50"
+                              style={style}
+                            >
+                              {chosen && <Check size={12} aria-hidden="true" />}
+                              {rsvpBusyKey === `${m.id}:${response}` ? busyLabel : label}
+                            </button>
+                          )
+                        })}
+                      </div>
+                    )}
+                    {!isCancelled && (
+                      <button
+                        type="button"
+                        onClick={() => handleReply('reply', m)}
+                        title="Send a reply message to the organizer"
+                        className="inline-flex items-center gap-1 rounded-lg border px-2 py-1.5 text-[12px] transition hover:bg-[var(--bg-hover)]"
+                        style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
+                      >
+                        <Reply size={12} /> Reply
+                      </button>
+                    )}
+                    {!isCancelled && !isOrganizerSelf && (
+                      <button
+                        type="button"
+                        aria-expanded={inviteForm?.messageId === m.id && inviteForm.kind === 'propose'}
+                        onClick={() => {
+                          if (inviteForm?.messageId === m.id && inviteForm.kind === 'propose') {
+                            setInviteForm(null)
+                            return
+                          }
+                          setProposeStart(toLocalInputValue(invStartMs))
+                          setProposeEnd(toLocalInputValue(invEndMs))
+                          setInviteFormNote('')
+                          setInviteForm({ messageId: m.id, kind: 'propose' })
+                        }}
+                        title="Suggest another time to the organizer"
+                        className="inline-flex items-center gap-1 rounded-lg border px-2 py-1.5 text-[12px] transition hover:bg-[var(--bg-hover)]"
+                        style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
+                      >
+                        <CalendarClock size={12} /> Propose new time
+                      </button>
+                    )}
+                    {!isCancelled && Boolean(inv.rawIcs) && (
+                      <button
+                        type="button"
+                        aria-expanded={inviteForm?.messageId === m.id && inviteForm.kind === 'forward'}
+                        onClick={() => {
+                          if (inviteForm?.messageId === m.id && inviteForm.kind === 'forward') {
+                            setInviteForm(null)
+                            return
+                          }
+                          setForwardTo('')
+                          setInviteFormNote('')
+                          setInviteForm({ messageId: m.id, kind: 'forward' })
+                        }}
+                        title="Send this meeting invite, with its calendar file, to someone else"
+                        className="inline-flex items-center gap-1 rounded-lg border px-2 py-1.5 text-[12px] transition hover:bg-[var(--bg-hover)]"
+                        style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
+                      >
+                        <Forward size={12} /> Forward invite
+                      </button>
+                    )}
+                    {!isCancelled && !inv.calendarEventId && (
+                      <button
+                        type="button"
+                        disabled={isRsvpBusy}
+                        onClick={async () => {
+                          const busyKey = `${m.id}:add`
+                          setRsvpBusyKey(busyKey)
+                          await addInvite(m)
+                          setRsvpBusyKey((cur) => (cur === busyKey ? null : cur))
+                        }}
+                        className="rounded-lg border px-2.5 py-1.5 text-[12px] font-medium transition hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                        style={{
+                          background: 'var(--bg-main)',
+                          color: 'var(--text-primary)',
+                          borderColor: 'var(--border-strong)'
+                        }}
+                      >
+                        {rsvpBusyKey === `${m.id}:add` ? 'Adding…' : 'Add to calendar'}
+                      </button>
+                    )}
+                  </div>
+                </div>
+                {renderConflictWarning(inviteConflicts, m.accountId)}
+                {inviteForm?.messageId === m.id && inviteForm.kind === 'propose' && (() => {
+                  const startMs = Date.parse(proposeStart)
+                  const endMs = Date.parse(proposeEnd)
+                  const valid = Number.isFinite(startMs) && Number.isFinite(endMs) && endMs > startMs
+                  const proposedConflicts = valid
+                    ? getConflictsForWindow(startMs, endMs, { excludeEventId: inv.calendarEventId, summary: inv.summary })
+                    : []
+                  return (
+                    <form
+                      data-invite-form="propose"
+                      className="mt-2.5 space-y-2 rounded-lg border px-3 py-2.5"
+                      style={{ background: 'var(--bg-main)', borderColor: 'var(--border-subtle)' }}
+                      onSubmit={async (e) => {
+                        e.preventDefault()
+                        if (!valid || inviteFormBusy) return
+                        setInviteFormBusy(true)
+                        try {
+                          const res = await window.glassmail.proposeInviteNewTime(m.threadId, m.id, {
+                            startAt: startMs,
+                            endAt: endMs,
+                            comment: inviteFormNote.trim() || undefined
+                          })
+                          if (!res.ok) {
+                            showToast(res.error || 'Could not send the proposed time', undefined, 4500)
+                            return
+                          }
+                          setInviteForm(null)
+                          showToast(
+                            res.delivery === 'email'
+                              ? `Proposed time emailed to ${organizerLabel || 'the organizer'}`
+                              : `New time proposed to ${organizerLabel || 'the organizer'}`,
+                            undefined,
+                            3500
+                          )
+                        } finally {
+                          setInviteFormBusy(false)
+                        }
+                      }}
+                    >
+                      <div className="text-[12px] font-semibold" style={{ color: 'var(--text-primary)' }}>
+                        Propose a new time
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2 text-[12px]" style={{ color: 'var(--text-secondary)' }}>
+                        <label className="inline-flex items-center gap-1.5">
+                          Starts
+                          <input
+                            type="datetime-local"
+                            required
+                            value={proposeStart}
+                            onChange={(e) => {
+                              const next = e.target.value
+                              // Moving the start keeps the meeting's length
+                              const prevStart = Date.parse(proposeStart)
+                              const prevEnd = Date.parse(proposeEnd)
+                              const nextStart = Date.parse(next)
+                              if (Number.isFinite(prevStart) && Number.isFinite(prevEnd) && Number.isFinite(nextStart)) {
+                                setProposeEnd(toLocalInputValue(nextStart + Math.max(prevEnd - prevStart, 5 * 60_000)))
+                              }
+                              setProposeStart(next)
+                            }}
+                            className="rounded-md border px-2 py-1 text-[12px]"
+                            style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-strong)', color: 'var(--text-primary)' }}
+                          />
+                        </label>
+                        <label className="inline-flex items-center gap-1.5">
+                          Ends
+                          <input
+                            type="datetime-local"
+                            required
+                            value={proposeEnd}
+                            onChange={(e) => setProposeEnd(e.target.value)}
+                            className="rounded-md border px-2 py-1 text-[12px]"
+                            style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-strong)', color: 'var(--text-primary)' }}
+                          />
+                        </label>
+                      </div>
+                      {!valid && proposeStart && proposeEnd && (
+                        <div className="text-[11px]" style={{ color: 'var(--danger)' }}>
+                          The end must be after the start.
+                        </div>
+                      )}
+                      {renderConflictWarning(proposedConflicts, m.accountId)}
+                      <input
+                        type="text"
+                        value={inviteFormNote}
+                        maxLength={500}
+                        onChange={(e) => setInviteFormNote(e.target.value)}
+                        placeholder="Add a note for the organizer (optional)"
+                        aria-label="Note for the organizer"
+                        className="w-full rounded-md border px-2 py-1.5 text-[12px]"
+                        style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-strong)', color: 'var(--text-primary)' }}
+                      />
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                          {msgAccount?.provider === 'imap' || msgAccount?.isDemo
+                            ? 'Sent to the organizer as a calendar counter-proposal. Your own answer does not change.'
+                            : 'Sent to the organizer as an email with the proposed time attached as a calendar file. Your own answer does not change.'}
+                        </span>
+                        <span className="flex shrink-0 items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => setInviteForm(null)}
+                            className="rounded-lg px-2.5 py-1.5 text-[12px]"
+                            style={{ color: 'var(--text-secondary)' }}
+                          >
+                            Cancel
+                          </button>
+                          <button
+                            type="submit"
+                            disabled={!valid || inviteFormBusy}
+                            className="rounded-lg px-3 py-1.5 text-[12px] font-semibold text-white transition hover:opacity-90 disabled:opacity-50"
+                            style={{ background: 'var(--accent-btn)' }}
+                          >
+                            {inviteFormBusy ? 'Sending…' : 'Send proposal'}
+                          </button>
+                        </span>
+                      </div>
+                    </form>
+                  )
+                })()}
+                {inviteForm?.messageId === m.id && inviteForm.kind === 'forward' && (() => {
+                  const recipients = forwardTo
+                    .split(/[,;\s]+/)
+                    .map((r) => r.trim())
+                    .filter(Boolean)
+                  return (
+                    <form
+                      data-invite-form="forward"
+                      className="mt-2.5 space-y-2 rounded-lg border px-3 py-2.5"
+                      style={{ background: 'var(--bg-main)', borderColor: 'var(--border-subtle)' }}
+                      onSubmit={async (e) => {
+                        e.preventDefault()
+                        if (recipients.length === 0 || inviteFormBusy) return
+                        setInviteFormBusy(true)
+                        try {
+                          const res = await window.glassmail.forwardInvite(m.threadId, m.id, {
+                            to: recipients,
+                            note: inviteFormNote.trim() || undefined
+                          })
+                          if (!res.ok) {
+                            showToast(res.error || 'Could not forward the invite', undefined, 4500)
+                            return
+                          }
+                          setInviteForm(null)
+                          showToast(
+                            `Invite forwarded to ${recipients.length === 1 ? recipients[0] : `${recipients.length} people`}`,
+                            undefined,
+                            3500
+                          )
+                        } finally {
+                          setInviteFormBusy(false)
+                        }
+                      }}
+                    >
+                      <div className="text-[12px] font-semibold" style={{ color: 'var(--text-primary)' }}>
+                        Forward this invite
+                      </div>
+                      <input
+                        type="text"
+                        value={forwardTo}
+                        autoFocus
+                        onChange={(e) => setForwardTo(e.target.value)}
+                        placeholder="To: name@example.com, another@example.com"
+                        aria-label="Forward to"
+                        className="w-full rounded-md border px-2 py-1.5 text-[12px]"
+                        style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-strong)', color: 'var(--text-primary)' }}
+                      />
+                      <input
+                        type="text"
+                        value={inviteFormNote}
+                        maxLength={500}
+                        onChange={(e) => setInviteFormNote(e.target.value)}
+                        placeholder="Add a note (optional)"
+                        aria-label="Note"
+                        className="w-full rounded-md border px-2 py-1.5 text-[12px]"
+                        style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-strong)', color: 'var(--text-primary)' }}
+                      />
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                          The meeting goes out with its calendar file, so it opens as an invitation. The organizer stays{' '}
+                          {organizerLabel || 'the same'}.
+                        </span>
+                        <span className="flex shrink-0 items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => setInviteForm(null)}
+                            className="rounded-lg px-2.5 py-1.5 text-[12px]"
+                            style={{ color: 'var(--text-secondary)' }}
+                          >
+                            Cancel
+                          </button>
+                          <button
+                            type="submit"
+                            disabled={recipients.length === 0 || inviteFormBusy}
+                            className="rounded-lg px-3 py-1.5 text-[12px] font-semibold text-white transition hover:opacity-90 disabled:opacity-50"
+                            style={{ background: 'var(--accent-btn)' }}
+                          >
+                            {inviteFormBusy ? 'Forwarding…' : 'Forward invite'}
+                          </button>
+                        </span>
+                      </div>
+                    </form>
+                  )
+                })()}
+                {descPreview && (
+                  <div
+                    className="mt-2.5 max-h-28 overflow-y-auto whitespace-pre-wrap break-words rounded-lg border px-3 py-2 text-[12px] leading-relaxed"
+                    style={{
+                      background: 'var(--bg-main)',
+                      borderColor: 'var(--border-subtle)',
+                      color: 'var(--text-secondary)'
+                    }}
+                  >
+                    {descPreview.slice(0, 600).split(/(https?:\/\/[^\s<>"]+)/g).map((part, idx) => {
+                      if (!/^https?:\/\//i.test(part)) {
+                        return <React.Fragment key={idx}>{part}</React.Fragment>
+                      }
+                      const { url: cleanPartUrl, trailing } = trimTrailingUrlPunctuation(part)
+                      const safePartUrl = normalizeAnchorHttpHref(cleanPartUrl)
+                      if (safePartUrl) {
+                        return (
+                          <React.Fragment key={idx}>
+                            <button
+                              type="button"
+                              onClick={() => void window.glassmail.openExternal(safePartUrl)}
+                              title={formatLinkPreviewTitle(safePartUrl) ?? undefined}
+                              className="inline break-all underline hover:opacity-80"
+                              style={{ color: 'var(--accent-text)' }}
+                            >
+                              {cleanPartUrl}
+                            </button>
+                            {trailing}
+                          </React.Fragment>
+                        )
+                      }
+                      if (hasUrlUserInfo(cleanPartUrl)) {
+                        const deceptiveTitle = formatLinkPreviewTitle(cleanPartUrl)
+                        return (
+                          <React.Fragment key={idx}>
+                            <span className="inline break-all" title={deceptiveTitle ?? undefined}>
+                              {cleanPartUrl}
+                              {deceptiveTitle && (
+                                <span
+                                  className="ml-1 inline-block rounded px-1.5 py-0.5 text-[10.5px] font-semibold"
+                                  style={{ background: 'var(--danger-soft, color-mix(in srgb, var(--danger) 14%, transparent))', color: 'var(--danger)' }}
+                                >
+                                  {deceptiveTitle}
+                                </span>
+                              )}
+                            </span>
+                            {trailing}
+                          </React.Fragment>
+                        )
+                      }
+                      return <React.Fragment key={idx}>{part}</React.Fragment>
+                    })}
+                    {descPreview.length > 600 ? '…' : ''}
+                  </div>
+                )}
+              </div>
+            )
+          })()}
+
+          {/* Attachments (prominent, right above body like Outlook) */}
+          <AttachmentBar
+            attachments={m.attachments}
+            accountId={selectedThread.accountId}
+            remoteMessageId={m.remoteId}
+            folderRole={m.folderRole}
+            folderName={m.folderName}
+            onToast={showToast}
+            className="mb-3"
+          />
+
+          {/* Body (sanitized with DOMPurify and isolated in Shadow DOM) */}
+          {isEarlier ? (
+            <EarlierMessageBody
+              {...body}
+              className=""
+              previousHtml={previous ? previous.bodyHtml || plainTextToSafeHtml(previous.bodyText) : undefined}
+              full={Boolean(fullMsgIds[m.id])}
+              onFullChange={(full) => setFullMsgIds((prev) => ({ ...prev, [m.id]: full }))}
+            />
+          ) : (
+            <EmailHtmlBody {...body} className="" />
+          )}
+        </div>
+      </article>
+    )
+  }
+
+  const pileMessages = openPile === 'trash' ? trashed : older
 
   const actionPill =
     'group inline-flex h-8 items-center gap-2 rounded-full px-2.5 @[680px]:px-3.5 text-[12px] font-medium text-[var(--text-primary)] transition-colors duration-150 hover:bg-[var(--accent-soft)] hover:text-[var(--accent-text)] data-[open]:bg-[var(--accent-soft)] data-[open]:text-[var(--accent-text)]'
@@ -1075,12 +1962,24 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = React.memo(functio
                 .slice(0, 4)
                 .join(', ')}
             </span>
-            <span
-              className="rounded-full px-2 py-0.5 text-[11px] font-medium tabular-nums"
-              style={{ background: 'var(--bg-elevated)', color: 'var(--text-muted)' }}
-            >
-              {selectedThread.messageCount} message{selectedThread.messageCount === 1 ? '' : 's'}
-            </span>
+            {earlier.length > 0 ? (
+              <button
+                type="button"
+                onClick={() => earlierRef.current?.scrollIntoView({ block: 'start', behavior: 'auto' })}
+                className="inline-flex items-center gap-1 rounded-full bg-[var(--bg-elevated)] px-2 py-0.5 text-[11px] font-medium tabular-nums transition-colors hover:bg-[var(--bg-hover)]"
+                style={{ color: 'var(--accent-text)' }}
+                title="Go to the earlier messages"
+              >
+                {earlier.length} earlier <ArrowDown size={11} aria-hidden="true" />
+              </button>
+            ) : (
+              <span
+                className="rounded-full px-2 py-0.5 text-[11px] font-medium tabular-nums"
+                style={{ background: 'var(--bg-elevated)', color: 'var(--text-muted)' }}
+              >
+                {selectedThread.messageCount} message{selectedThread.messageCount === 1 ? '' : 's'}
+              </span>
+            )}
           </div>
 
           {/* Quiet Secondary AI & Thread Utility Strip */}
@@ -1117,14 +2016,14 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = React.memo(functio
                 <RefreshCw size={11} className={reclassifying ? 'animate-spin' : ''} />
                 <span>{reclassifying ? 'Classifying…' : 'Re-classify'}</span>
               </button>
-              {selectedThread.messages.length > 1 && (
+              {earlier.length > 0 && (
                 <button
                   type="button"
                   onClick={toggleExpandAll}
                   className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-medium transition hover:bg-[var(--bg-hover)]"
                   style={{ color: 'var(--text-secondary)' }}
                 >
-                  {allExpanded ? 'Collapse older' : `Expand all (${selectedThread.messages.length})`}
+                  {allExpanded ? 'Collapse older' : 'Expand all'}
                 </button>
               )}
             </div>
@@ -1481,939 +2380,60 @@ export const ThreadReader: React.FC<{ isPopout?: boolean }> = React.memo(functio
             )
           )}
 
-          {/* Messages */}
-          <div className="mt-6 space-y-4">
-            {selectedThread.messages.map((m, idx) => {
-              const isLatest = idx === latestIdx
-              const isMulti = selectedThread.messages.length > 1
-              const isExpanded = expandedMsgIds[m.id] ?? (isLatest || !isMulti)
-
-              if (!isExpanded) {
-                return (
-                  <article
-                    key={m.id}
-                    onClick={() => {
-                      setManuallyExpandedIds((prev) => ({ ...prev, [m.id]: true }))
-                      setExpandedMsgIds((prev) => ({ ...prev, [m.id]: true }))
-                    }}
-                    className="flex cursor-pointer items-center justify-between gap-3 rounded-xl border px-3.5 py-2.5 transition hover:bg-[var(--bg-hover)]"
-                    style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
-                    title="Click to expand message"
-                  >
-                    <div className="flex min-w-0 items-center gap-3">
-                      <ChevronRight size={14} className="shrink-0" style={{ color: 'var(--text-muted)' }} />
-                      <div
-                        className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-[11px] font-semibold"
-                        style={{ background: 'var(--bg-main)', color: 'var(--text-secondary)' }}
-                      >
-                        {(m.from.name || m.from.email).slice(0, 2).toUpperCase()}
-                      </div>
-                      <span className="shrink-0 text-[13.5px] font-semibold">
-                        {m.from.name || m.from.email}
-                      </span>
-                      {isOpenDraft(m) && (
-                        <span
-                          className="shrink-0 rounded-full px-2 py-0.5 text-[11px] font-semibold"
-                          style={{
-                            background: 'var(--danger-soft, color-mix(in srgb, var(--danger) 14%, transparent))',
-                            color: 'var(--danger)'
-                          }}
-                        >
-                          Draft
-                        </span>
-                      )}
-                      <span className="truncate text-[12px]" style={{ color: 'var(--text-muted)' }}>
-                        {m.snippet || m.bodyText.slice(0, 120)}
-                      </span>
-                    </div>
-                    <div className="flex shrink-0 items-center gap-2 text-[11px] tabular-nums" style={{ color: 'var(--text-muted)' }}>
-                      {m.hasAttachments && <Paperclip size={12} />}
-                      <MessageFolderPill message={m} messageCount={selectedThread.messages.length} />
-                      <span>
-                        {new Date(m.date).toLocaleString(regionLocale(), {
-                          month: 'short',
-                          day: 'numeric',
-                          hour: 'numeric',
-                          minute: '2-digit'
-                        })}
-                      </span>
-                    </div>
-                  </article>
-                )
-              }
-
-              return (
-                <article
-                  key={m.id}
-                  ref={isLatest ? latestMsgRef : undefined}
-                  className={`scroll-mt-4 ${
-                    isOpenDraft(m)
-                      ? 'rounded-2xl border border-dashed p-4'
-                      : 'border-t pt-5 first:border-t-0 first:pt-0'
-                  }`}
-                  style={{
-                    borderColor: isOpenDraft(m)
-                      ? 'var(--danger-border, color-mix(in srgb, var(--danger) 45%, transparent))'
-                      : 'var(--border-subtle)',
-                    background: isOpenDraft(m)
-                      ? 'color-mix(in srgb, var(--danger) 5%, transparent)'
-                      : undefined
-                  }}
-                >
-                  <div className="flex items-start justify-between gap-3">
-                    <div className="flex min-w-0 items-center gap-3">
-                      {isMulti && !isLatest && (
-                        <button
-                          onClick={() => setExpandedMsgIds((prev) => ({ ...prev, [m.id]: false }))}
-                          className="-ml-1 rounded-md p-1 transition hover:bg-[var(--bg-hover)]"
-                          style={{ color: 'var(--text-muted)' }}
-                          title="Collapse message"
-                        >
-                          <ChevronDown size={14} />
-                        </button>
-                      )}
-                      <div
-                        className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-[11px] font-semibold"
-                        style={{ background: 'var(--bg-elevated)', color: 'var(--text-secondary)' }}
-                      >
-                        {(m.from.name || m.from.email).slice(0, 2).toUpperCase()}
-                      </div>
-                      <div className="min-w-0">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <div
-                            onContextMenu={(e) => openAddressMenu(e, m.from)}
-                            className="inline-block cursor-context-menu rounded px-1 -mx-1 text-[13.5px] font-semibold transition hover:bg-[var(--bg-hover)]"
-                            title="Right-click for sender options"
-                          >
-                            <bdi>{m.from.name}</bdi>{' '}
-                            <span className="font-normal text-[12px]" style={{ color: 'var(--text-muted)' }}>
-                              <bdi>{m.from.email}</bdi>
-                            </span>
-                          </div>
-                          {isOpenDraft(m) ? (
-                            <DraftSendControls
-                              thread={selectedThread}
-                              draft={m}
-                              editLabel="Edit & Send"
-                              iconSize={10}
-                              pill={{
-                                className: 'rounded-full px-2 py-0.5 text-[11px] font-semibold',
-                                style: {
-                                  background: 'var(--danger-soft, color-mix(in srgb, var(--danger) 14%, transparent))',
-                                  color: 'var(--danger)'
-                                }
-                              }}
-                              primary={{
-                                className:
-                                  'inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-semibold text-white transition hover:opacity-90',
-                                style: { background: 'var(--accent-btn)' }
-                              }}
-                              secondary={{
-                                className:
-                                  'inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] font-semibold transition hover:bg-[var(--bg-hover)]',
-                                style: {
-                                  borderColor: 'var(--border-strong)',
-                                  background: 'var(--bg-elevated)',
-                                  color: 'var(--text-primary)'
-                                }
-                              }}
-                            />
-                          ) : (
-                            isMulti &&
-                            isLatest && (
-                              <span
-                                className="rounded-full px-2 py-0.5 text-[11px] font-semibold"
-                                style={{ background: 'var(--accent-soft)', color: 'var(--accent-text)' }}
-                              >
-                                Latest
-                              </span>
-                            )
-                          )}
-                          <MessageFolderPill message={m} messageCount={selectedThread.messages.length} />
-                        </div>
-                        <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                          <span className="font-medium">To</span>{' '}
-                          {m.to.length > 0 ? (
-                            m.to.map((r, rIdx) => {
-                              const showAddr =
-                                Boolean(r.name && r.email) &&
-                                r.name.trim().toLowerCase() !== r.email.trim().toLowerCase()
-                              return (
-                                <React.Fragment key={`${r.email}-${rIdx}`}>
-                                  {rIdx > 0 && ', '}
-                                  <span
-                                    onClick={(e) => openAddressMenu(e, r)}
-                                    onContextMenu={(e) => openAddressMenu(e, r)}
-                                    className="cursor-pointer rounded px-0.5 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                                    title={`${stripHiddenCharacters(r.name ? `${r.name} <${r.email}>` : r.email)} · Click for options`}
-                                  >
-                                    <bdi>{r.name || r.email}</bdi>
-                                    {showAddr && (
-                                      <span className="opacity-75">
-                                        {' '}
-                                        &lt;<bdi>{r.email}</bdi>&gt;
-                                      </span>
-                                    )}
-                                  </span>
-                                </React.Fragment>
-                              )
-                            })
-                          ) : (
-                            selectedThread.accountEmail
-                          )}
-                        </div>
-                        {m.cc.length > 0 && (
-                          <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                            <span className="font-medium">Cc</span>{' '}
-                            {m.cc.map((r, rIdx) => {
-                              const showAddr =
-                                Boolean(r.name && r.email) &&
-                                r.name.trim().toLowerCase() !== r.email.trim().toLowerCase()
-                              return (
-                                <React.Fragment key={`${r.email}-${rIdx}`}>
-                                  {rIdx > 0 && ', '}
-                                  <span
-                                    onClick={(e) => openAddressMenu(e, r)}
-                                    onContextMenu={(e) => openAddressMenu(e, r)}
-                                    className="cursor-pointer rounded px-0.5 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                                    title={`${stripHiddenCharacters(r.name ? `${r.name} <${r.email}>` : r.email)} · Click for options`}
-                                  >
-                                    <bdi>{r.name || r.email}</bdi>
-                                    {showAddr && (
-                                      <span className="opacity-75">
-                                        {' '}
-                                        &lt;<bdi>{r.email}</bdi>&gt;
-                                      </span>
-                                    )}
-                                  </span>
-                                </React.Fragment>
-                              )
-                            })}
-                          </div>
-                        )}
-                        {m.bcc.length > 0 && (
-                          <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                            <span className="font-medium">Bcc</span>{' '}
-                            {m.bcc.map((r, rIdx) => {
-                              const showAddr =
-                                Boolean(r.name && r.email) &&
-                                r.name.trim().toLowerCase() !== r.email.trim().toLowerCase()
-                              return (
-                                <React.Fragment key={`${r.email}-${rIdx}`}>
-                                  {rIdx > 0 && ', '}
-                                  <span
-                                    onClick={(e) => openAddressMenu(e, r)}
-                                    onContextMenu={(e) => openAddressMenu(e, r)}
-                                    className="cursor-pointer rounded px-0.5 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                                    title={`${stripHiddenCharacters(r.name ? `${r.name} <${r.email}>` : r.email)} · Click for options`}
-                                  >
-                                    <bdi>{r.name || r.email}</bdi>
-                                    {showAddr && (
-                                      <span className="opacity-75">
-                                        {' '}
-                                        &lt;<bdi>{r.email}</bdi>&gt;
-                                      </span>
-                                    )}
-                                  </span>
-                                </React.Fragment>
-                              )
-                            })}
-                          </div>
-                        )}
-                      </div>
-                    </div>
-
-                    <div className="flex shrink-0 items-center gap-1">
-                      <span className="mr-1.5 text-[12px]" style={{ color: 'var(--text-muted)' }}>
-                        {new Date(m.date).toLocaleString(regionLocale(), {
-                          month: 'short',
-                          day: 'numeric',
-                          hour: 'numeric',
-                          minute: '2-digit'
-                        })}
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => handleReply('reply', m)}
-                        className="rounded-lg p-2 text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                        title="Reply to this message (R)"
-                        aria-label="Reply to this message"
-                      >
-                        <Reply size={22} />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => handleReply('replyAll', m)}
-                        className="rounded-lg p-2 text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                        title="Reply all to this message (A)"
-                        aria-label="Reply all to this message"
-                      >
-                        <ReplyAll size={22} />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => handleReply('forward', m)}
-                        className="rounded-lg p-2 text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                        title="Forward this message (F)"
-                        aria-label="Forward this message"
-                      >
-                        <Forward size={22} />
-                      </button>
-                    </div>
-                  </div>
-
-                  {/* .ics Calendar Invite Card */}
-                  {m.calendarInvite && (() => {
-                    const inv = m.calendarInvite
-                    const startDt = new Date(inv.startIso)
-                    const timeLabel = inv.allDay
-                      ? `${startDt.toLocaleDateString(regionLocale(), { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' })} · All day`
-                      : formatImplicitEventTime(inv.startIso, inv.endIso)
-                    const trimmedLocation = inv.location?.trim() || ''
-                    const locSafeUrl = /^https?:\/\//i.test(trimmedLocation) ? normalizeAnchorHttpHref(trimmedLocation) : null
-                    const locDeceptiveTitle =
-                      !locSafeUrl && /^https?:\/\//i.test(trimmedLocation) && hasUrlUserInfo(trimmedLocation)
-                        ? formatLinkPreviewTitle(trimmedLocation)
-                        : null
-                    const safeInviteMeetingUrl =
-                      inv.meetingUrl && /^https?:\/\//i.test(inv.meetingUrl.trim())
-                        ? normalizeAnchorHttpHref(inv.meetingUrl.trim())
-                        : null
-                    const organizerLabel = inv.organizerName || inv.organizerEmail
-                    const attendeeCount = inv.attendees?.length || 0
-                    const squash = (t: string) => t.replace(/\s+/g, ' ').trim().toLowerCase()
-                    const rawDesc = inv.description?.trim()
-                    // The email body usually carries the same text (Teams and Google invites); show it once
-                    const descPreview =
-                      rawDesc && !squash(m.bodyText || '').includes(squash(rawDesc).slice(0, 200)) ? rawDesc : undefined
-                    const msgAccount = accounts.find((a) => a.id === m.accountId)
-                    const linkedCalendarEvent = inv.calendarEventId
-                      ? threadCalendarEvents.find((ev) => ev.id === inv.calendarEventId)
-                      : undefined
-                    const inviteActions = getInviteCardActions({
-                      invite: inv,
-                      account: msgAccount,
-                      linkedEvent: linkedCalendarEvent,
-                      removed: Boolean(removedInviteIds[m.id]),
-                      threadAnswer: findOwnAnswerInThread(selectedThread.messages, inv, m.date, msgAccount?.email)
-                    })
-                    const isCancelled = inviteActions.cancelled
-                    const isOrganizerSelf = inviteActions.isOrganizer
-                    const supportsRsvp = inviteActions.canRsvp
-                    const canRemove = inviteActions.canRemove
-                    const inviteAnswer = inviteActions.answer
-                    const invStartMs = Date.parse(inv.startIso)
-                    const invParsedEndMs = Date.parse(inv.endIso)
-                    const invEndMs =
-                      Number.isFinite(invParsedEndMs) && invParsedEndMs > invStartMs
-                        ? invParsedEndMs
-                        : invStartMs + 60 * 60_000
-                    const inviteConflicts =
-                      !isCancelled && !inv.allDay && Number.isFinite(invStartMs)
-                        ? getConflictsForWindow(invStartMs, invEndMs, {
-                            excludeEventId: inv.calendarEventId,
-                            summary: inv.summary
-                          })
-                        : []
-                    const isRsvpBusy = Boolean(rsvpBusyKey && rsvpBusyKey.startsWith(`${m.id}:`))
-                    const handleInviteRsvp = async (response: CalendarRsvpStatus) => {
-                      const busyKey = `${m.id}:${response}`
-                      setRsvpBusyKey(busyKey)
-                      await answerInvite(m, response)
-                      setRsvpBusyKey((cur) => (cur === busyKey ? null : cur))
-                    }
-                    return (
-                      <div
-                        className="mt-4 rounded-xl border p-3.5"
-                        style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-strong)' }}
-                      >
-                        <div className="flex flex-col gap-3">
-                          <div className="flex min-w-0 flex-1 items-start gap-3">
-                            <div
-                              className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-lg"
-                              style={{ background: 'var(--accent-soft)', color: 'var(--accent-text)' }}
-                            >
-                              <Calendar size={18} />
-                            </div>
-                            <div className="min-w-0 flex-1 space-y-1">
-                              <div className="flex flex-wrap items-center gap-2">
-                                <span
-                                  className={`text-[13.5px] font-semibold ${isCancelled ? 'line-through opacity-75' : ''}`}
-                                >
-                                  {inv.summary}
-                                </span>
-                                {isCancelled && (
-                                  <span
-                                    className="rounded-full px-2 py-0.5 text-[11px] font-semibold"
-                                    style={{
-                                      background: 'var(--danger-soft, color-mix(in srgb, var(--danger) 14%, transparent))',
-                                      color: 'var(--danger)'
-                                    }}
-                                  >
-                                    {inv.removedFromMeeting ? 'You were removed from this meeting' : 'Cancelled'}
-                                  </span>
-                                )}
-                                {inv.calendarEventId && inv.calendarMismatch && !isCancelled && (
-                                  <span
-                                    className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium"
-                                    style={{
-                                      background: 'var(--danger-soft, color-mix(in srgb, var(--danger) 14%, transparent))',
-                                      color: 'var(--danger)'
-                                    }}
-                                  >
-                                    <AlertTriangle size={10} /> This email's link, time or organizer differs from your calendar
-                                  </span>
-                                )}
-                                {inviteActions.showOnCalendar && (
-                                  <span
-                                    className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium"
-                                    style={{ background: 'var(--accent-soft)', color: 'var(--accent-text)' }}
-                                  >
-                                    <Check size={10} /> On your calendar
-                                  </span>
-                                )}
-                                {inviteAnswer === 'ACCEPTED' && (
-                                  <span
-                                    className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium"
-                                    style={{
-                                      background: 'var(--success-soft, color-mix(in srgb, var(--success) 14%, transparent))',
-                                      color: 'var(--success)'
-                                    }}
-                                  >
-                                    <Check size={10} /> Accepted
-                                  </span>
-                                )}
-                                {inviteAnswer === 'TENTATIVE' && (
-                                  <span
-                                    className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium"
-                                    style={{
-                                      background: 'var(--warning-soft, color-mix(in srgb, var(--warning, #f5b841) 16%, transparent))',
-                                      color: 'var(--warning-text, var(--warning, #e5a424))'
-                                    }}
-                                  >
-                                    Maybe
-                                  </span>
-                                )}
-                                {inviteAnswer === 'DECLINED' && (
-                                  <span
-                                    className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium"
-                                    style={{
-                                      background: 'var(--danger-soft, color-mix(in srgb, var(--danger) 14%, transparent))',
-                                      color: 'var(--danger)'
-                                    }}
-                                  >
-                                    Declined
-                                  </span>
-                                )}
-                              </div>
-                              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[12px]" style={{ color: 'var(--text-secondary)' }}>
-                                <span className="inline-flex items-center gap-1">
-                                  <Clock size={12} style={{ color: 'var(--text-muted)' }} />
-                                  {timeLabel}
-                                </span>
-                                {organizerLabel && (
-                                  <span style={{ color: 'var(--text-muted)' }}>
-                                    Organizer: <span style={{ color: 'var(--text-secondary)' }}>{organizerLabel}</span>
-                                  </span>
-                                )}
-                              </div>
-                              {inv.location && (
-                                <div className="flex items-center gap-1.5 text-[12px]" style={{ color: 'var(--text-secondary)' }}>
-                                  <MapPin size={12} className="shrink-0" style={{ color: 'var(--text-muted)' }} />
-                                  {locSafeUrl ? (
-                                    <button
-                                      type="button"
-                                      onClick={() => void window.glassmail.openExternal(locSafeUrl)}
-                                      title={formatLinkPreviewTitle(locSafeUrl) ?? undefined}
-                                      className="truncate underline hover:opacity-80"
-                                      style={{ color: 'var(--accent-text)' }}
-                                    >
-                                      {inv.location}
-                                    </button>
-                                  ) : locDeceptiveTitle ? (
-                                    <span className="inline-flex min-w-0 items-center gap-1.5" title={locDeceptiveTitle}>
-                                      <span className="truncate">{inv.location}</span>
-                                      <span
-                                        className="shrink-0 rounded px-1.5 py-0.5 text-[10.5px] font-semibold"
-                                        style={{ background: 'var(--danger-soft, color-mix(in srgb, var(--danger) 14%, transparent))', color: 'var(--danger)' }}
-                                      >
-                                        {locDeceptiveTitle}
-                                      </span>
-                                    </span>
-                                  ) : (
-                                    <span className="truncate">{inv.location}</span>
-                                  )}
-                                </div>
-                              )}
-                              {attendeeCount > 0 && (
-                                <div className="flex items-center gap-1.5 text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                                  <Users size={12} className="shrink-0" />
-                                  <span className="truncate">
-                                    {attendeeCount} {attendeeCount === 1 ? 'attendee' : 'attendees'}:{' '}
-                                    {inv.attendees!
-                                      .slice(0, 4)
-                                      .map((a) => a.name || a.email)
-                                      .join(', ')}
-                                    {attendeeCount > 4 ? ` +${attendeeCount - 4} more` : ''}
-                                  </span>
-                                </div>
-                              )}
-                            </div>
-                          </div>
-                          <div className="flex flex-wrap items-center gap-1.5 pl-12">
-                            {canRemove && (
-                              <button
-                                type="button"
-                                disabled={removingInviteId === m.id}
-                                onClick={async () => {
-                                  setRemovingInviteId(m.id)
-                                  const res = await window.glassmail.removeCancelledInvite(m.threadId, m.id)
-                                  setRemovingInviteId(null)
-                                  if (!res.ok) {
-                                    showToast(res.error || 'Could not remove it from your calendar', undefined, 4000)
-                                    return
-                                  }
-                                  setRemovedInviteIds((prev) => ({ ...prev, [m.id]: true }))
-                                  await refreshTodayEvents()
-                                  showToast('Removed from your calendar')
-                                  // The notice has done its job; a longer conversation is left where it is
-                                  if (selectedThread.messages.length === 1) void deleteOpenThread()
-                                }}
-                                className="inline-flex items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-[12px] font-semibold text-white transition hover:opacity-90 disabled:opacity-60"
-                                style={{ background: 'var(--accent-btn)' }}
-                              >
-                                <CalendarX size={14} />
-                                {removingInviteId === m.id ? 'Removing…' : 'Remove from calendar'}
-                              </button>
-                            )}
-                            {inviteActions.removed && (
-                              <span
-                                className="inline-flex items-center gap-1 text-[12px]"
-                                style={{ color: 'var(--text-secondary)' }}
-                              >
-                                <Check size={13} /> Removed from your calendar
-                              </span>
-                            )}
-                            {safeInviteMeetingUrl && !isCancelled && (
-                              <button
-                                type="button"
-                                onClick={() => void window.glassmail.openExternal(safeInviteMeetingUrl)}
-                                title={
-                                  formatLinkPreviewTitle(safeInviteMeetingUrl) ||
-                                  `Opens ${meetingLinkHost(safeInviteMeetingUrl)}`
-                                }
-                                className="inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-[12px] font-semibold text-white transition hover:opacity-90"
-                                style={{ background: 'var(--accent-btn)' }}
-                              >
-                                <Video size={13} /> Join Meeting
-                              </button>
-                            )}
-                            {supportsRsvp && (
-                              <div
-                                role="group"
-                                aria-label={inviteAnswer ? 'Change your answer' : 'Answer this invite'}
-                                className="inline-flex items-center gap-1.5"
-                              >
-                                {([
-                                  ['accepted', 'ACCEPTED', 'Accept', 'Accepting…', 'var(--success)'],
-                                  ['tentative', 'TENTATIVE', 'Maybe', 'Saving…', 'var(--warning-text, var(--warning, #e5a424))'],
-                                  ['declined', 'DECLINED', 'Decline', 'Declining…', 'var(--danger)']
-                                ] as const).map(([response, status, label, busyLabel, tone]) => {
-                                  const chosen = inviteAnswer === status
-                                  // Unanswered: Accept is the main action. Answered: the current answer is marked.
-                                  const style: React.CSSProperties = chosen
-                                    ? {
-                                        background: `color-mix(in srgb, ${tone} 16%, transparent)`,
-                                        color: tone,
-                                        border: `1px solid color-mix(in srgb, ${tone} 50%, transparent)`
-                                      }
-                                    : response === 'accepted' && !inviteAnswer
-                                      ? { background: 'var(--accent-btn)', color: '#ffffff', border: '1px solid transparent' }
-                                      : {
-                                          background: 'var(--bg-main)',
-                                          color: 'var(--text-primary)',
-                                          border: '1px solid var(--border-strong)'
-                                        }
-                                  return (
-                                    <button
-                                      key={response}
-                                      type="button"
-                                      disabled={isRsvpBusy}
-                                      aria-pressed={chosen}
-                                      onClick={() => void handleInviteRsvp(response)}
-                                      title={chosen ? `Your answer: ${label}` : `${label} and tell the organizer`}
-                                      className="inline-flex items-center gap-1 rounded-xl px-3 py-1.5 text-[12px] font-semibold transition hover:opacity-90 disabled:opacity-50"
-                                      style={style}
-                                    >
-                                      {chosen && <Check size={12} aria-hidden="true" />}
-                                      {rsvpBusyKey === `${m.id}:${response}` ? busyLabel : label}
-                                    </button>
-                                  )
-                                })}
-                              </div>
-                            )}
-                            {!isCancelled && (
-                              <button
-                                type="button"
-                                onClick={() => handleReply('reply', m)}
-                                title="Send a reply message to the organizer"
-                                className="inline-flex items-center gap-1 rounded-lg border px-2 py-1.5 text-[12px] transition hover:bg-[var(--bg-hover)]"
-                                style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
-                              >
-                                <Reply size={12} /> Reply
-                              </button>
-                            )}
-                            {!isCancelled && !isOrganizerSelf && (
-                              <button
-                                type="button"
-                                aria-expanded={inviteForm?.messageId === m.id && inviteForm.kind === 'propose'}
-                                onClick={() => {
-                                  if (inviteForm?.messageId === m.id && inviteForm.kind === 'propose') {
-                                    setInviteForm(null)
-                                    return
-                                  }
-                                  setProposeStart(toLocalInputValue(invStartMs))
-                                  setProposeEnd(toLocalInputValue(invEndMs))
-                                  setInviteFormNote('')
-                                  setInviteForm({ messageId: m.id, kind: 'propose' })
-                                }}
-                                title="Suggest another time to the organizer"
-                                className="inline-flex items-center gap-1 rounded-lg border px-2 py-1.5 text-[12px] transition hover:bg-[var(--bg-hover)]"
-                                style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
-                              >
-                                <CalendarClock size={12} /> Propose new time
-                              </button>
-                            )}
-                            {!isCancelled && Boolean(inv.rawIcs) && (
-                              <button
-                                type="button"
-                                aria-expanded={inviteForm?.messageId === m.id && inviteForm.kind === 'forward'}
-                                onClick={() => {
-                                  if (inviteForm?.messageId === m.id && inviteForm.kind === 'forward') {
-                                    setInviteForm(null)
-                                    return
-                                  }
-                                  setForwardTo('')
-                                  setInviteFormNote('')
-                                  setInviteForm({ messageId: m.id, kind: 'forward' })
-                                }}
-                                title="Send this meeting invite, with its calendar file, to someone else"
-                                className="inline-flex items-center gap-1 rounded-lg border px-2 py-1.5 text-[12px] transition hover:bg-[var(--bg-hover)]"
-                                style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
-                              >
-                                <Forward size={12} /> Forward invite
-                              </button>
-                            )}
-                            {!isCancelled && !inv.calendarEventId && (
-                              <button
-                                type="button"
-                                disabled={isRsvpBusy}
-                                onClick={async () => {
-                                  const busyKey = `${m.id}:add`
-                                  setRsvpBusyKey(busyKey)
-                                  await addInvite(m)
-                                  setRsvpBusyKey((cur) => (cur === busyKey ? null : cur))
-                                }}
-                                className="rounded-lg border px-2.5 py-1.5 text-[12px] font-medium transition hover:bg-[var(--bg-hover)] disabled:opacity-50"
-                                style={{
-                                  background: 'var(--bg-main)',
-                                  color: 'var(--text-primary)',
-                                  borderColor: 'var(--border-strong)'
-                                }}
-                              >
-                                {rsvpBusyKey === `${m.id}:add` ? 'Adding…' : 'Add to calendar'}
-                              </button>
-                            )}
-                          </div>
-                        </div>
-                        {renderConflictWarning(inviteConflicts, m.accountId)}
-                        {inviteForm?.messageId === m.id && inviteForm.kind === 'propose' && (() => {
-                          const startMs = Date.parse(proposeStart)
-                          const endMs = Date.parse(proposeEnd)
-                          const valid = Number.isFinite(startMs) && Number.isFinite(endMs) && endMs > startMs
-                          const proposedConflicts = valid
-                            ? getConflictsForWindow(startMs, endMs, { excludeEventId: inv.calendarEventId, summary: inv.summary })
-                            : []
-                          return (
-                            <form
-                              data-invite-form="propose"
-                              className="mt-2.5 space-y-2 rounded-lg border px-3 py-2.5"
-                              style={{ background: 'var(--bg-main)', borderColor: 'var(--border-subtle)' }}
-                              onSubmit={async (e) => {
-                                e.preventDefault()
-                                if (!valid || inviteFormBusy) return
-                                setInviteFormBusy(true)
-                                try {
-                                  const res = await window.glassmail.proposeInviteNewTime(m.threadId, m.id, {
-                                    startAt: startMs,
-                                    endAt: endMs,
-                                    comment: inviteFormNote.trim() || undefined
-                                  })
-                                  if (!res.ok) {
-                                    showToast(res.error || 'Could not send the proposed time', undefined, 4500)
-                                    return
-                                  }
-                                  setInviteForm(null)
-                                  showToast(
-                                    res.delivery === 'email'
-                                      ? `Proposed time emailed to ${organizerLabel || 'the organizer'}`
-                                      : `New time proposed to ${organizerLabel || 'the organizer'}`,
-                                    undefined,
-                                    3500
-                                  )
-                                } finally {
-                                  setInviteFormBusy(false)
-                                }
-                              }}
-                            >
-                              <div className="text-[12px] font-semibold" style={{ color: 'var(--text-primary)' }}>
-                                Propose a new time
-                              </div>
-                              <div className="flex flex-wrap items-center gap-2 text-[12px]" style={{ color: 'var(--text-secondary)' }}>
-                                <label className="inline-flex items-center gap-1.5">
-                                  Starts
-                                  <input
-                                    type="datetime-local"
-                                    required
-                                    value={proposeStart}
-                                    onChange={(e) => {
-                                      const next = e.target.value
-                                      // Moving the start keeps the meeting's length
-                                      const prevStart = Date.parse(proposeStart)
-                                      const prevEnd = Date.parse(proposeEnd)
-                                      const nextStart = Date.parse(next)
-                                      if (Number.isFinite(prevStart) && Number.isFinite(prevEnd) && Number.isFinite(nextStart)) {
-                                        setProposeEnd(toLocalInputValue(nextStart + Math.max(prevEnd - prevStart, 5 * 60_000)))
-                                      }
-                                      setProposeStart(next)
-                                    }}
-                                    className="rounded-md border px-2 py-1 text-[12px]"
-                                    style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-strong)', color: 'var(--text-primary)' }}
-                                  />
-                                </label>
-                                <label className="inline-flex items-center gap-1.5">
-                                  Ends
-                                  <input
-                                    type="datetime-local"
-                                    required
-                                    value={proposeEnd}
-                                    onChange={(e) => setProposeEnd(e.target.value)}
-                                    className="rounded-md border px-2 py-1 text-[12px]"
-                                    style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-strong)', color: 'var(--text-primary)' }}
-                                  />
-                                </label>
-                              </div>
-                              {!valid && proposeStart && proposeEnd && (
-                                <div className="text-[11px]" style={{ color: 'var(--danger)' }}>
-                                  The end must be after the start.
-                                </div>
-                              )}
-                              {renderConflictWarning(proposedConflicts, m.accountId)}
-                              <input
-                                type="text"
-                                value={inviteFormNote}
-                                maxLength={500}
-                                onChange={(e) => setInviteFormNote(e.target.value)}
-                                placeholder="Add a note for the organizer (optional)"
-                                aria-label="Note for the organizer"
-                                className="w-full rounded-md border px-2 py-1.5 text-[12px]"
-                                style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-strong)', color: 'var(--text-primary)' }}
-                              />
-                              <div className="flex items-center justify-between gap-2">
-                                <span className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                                  {msgAccount?.provider === 'imap' || msgAccount?.isDemo
-                                    ? 'Sent to the organizer as a calendar counter-proposal. Your own answer does not change.'
-                                    : 'Sent to the organizer as an email with the proposed time attached as a calendar file. Your own answer does not change.'}
-                                </span>
-                                <span className="flex shrink-0 items-center gap-1.5">
-                                  <button
-                                    type="button"
-                                    onClick={() => setInviteForm(null)}
-                                    className="rounded-lg px-2.5 py-1.5 text-[12px]"
-                                    style={{ color: 'var(--text-secondary)' }}
-                                  >
-                                    Cancel
-                                  </button>
-                                  <button
-                                    type="submit"
-                                    disabled={!valid || inviteFormBusy}
-                                    className="rounded-lg px-3 py-1.5 text-[12px] font-semibold text-white transition hover:opacity-90 disabled:opacity-50"
-                                    style={{ background: 'var(--accent-btn)' }}
-                                  >
-                                    {inviteFormBusy ? 'Sending…' : 'Send proposal'}
-                                  </button>
-                                </span>
-                              </div>
-                            </form>
-                          )
-                        })()}
-                        {inviteForm?.messageId === m.id && inviteForm.kind === 'forward' && (() => {
-                          const recipients = forwardTo
-                            .split(/[,;\s]+/)
-                            .map((r) => r.trim())
-                            .filter(Boolean)
-                          return (
-                            <form
-                              data-invite-form="forward"
-                              className="mt-2.5 space-y-2 rounded-lg border px-3 py-2.5"
-                              style={{ background: 'var(--bg-main)', borderColor: 'var(--border-subtle)' }}
-                              onSubmit={async (e) => {
-                                e.preventDefault()
-                                if (recipients.length === 0 || inviteFormBusy) return
-                                setInviteFormBusy(true)
-                                try {
-                                  const res = await window.glassmail.forwardInvite(m.threadId, m.id, {
-                                    to: recipients,
-                                    note: inviteFormNote.trim() || undefined
-                                  })
-                                  if (!res.ok) {
-                                    showToast(res.error || 'Could not forward the invite', undefined, 4500)
-                                    return
-                                  }
-                                  setInviteForm(null)
-                                  showToast(
-                                    `Invite forwarded to ${recipients.length === 1 ? recipients[0] : `${recipients.length} people`}`,
-                                    undefined,
-                                    3500
-                                  )
-                                } finally {
-                                  setInviteFormBusy(false)
-                                }
-                              }}
-                            >
-                              <div className="text-[12px] font-semibold" style={{ color: 'var(--text-primary)' }}>
-                                Forward this invite
-                              </div>
-                              <input
-                                type="text"
-                                value={forwardTo}
-                                autoFocus
-                                onChange={(e) => setForwardTo(e.target.value)}
-                                placeholder="To: name@example.com, another@example.com"
-                                aria-label="Forward to"
-                                className="w-full rounded-md border px-2 py-1.5 text-[12px]"
-                                style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-strong)', color: 'var(--text-primary)' }}
-                              />
-                              <input
-                                type="text"
-                                value={inviteFormNote}
-                                maxLength={500}
-                                onChange={(e) => setInviteFormNote(e.target.value)}
-                                placeholder="Add a note (optional)"
-                                aria-label="Note"
-                                className="w-full rounded-md border px-2 py-1.5 text-[12px]"
-                                style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-strong)', color: 'var(--text-primary)' }}
-                              />
-                              <div className="flex items-center justify-between gap-2">
-                                <span className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                                  The meeting goes out with its calendar file, so it opens as an invitation. The organizer stays{' '}
-                                  {organizerLabel || 'the same'}.
-                                </span>
-                                <span className="flex shrink-0 items-center gap-1.5">
-                                  <button
-                                    type="button"
-                                    onClick={() => setInviteForm(null)}
-                                    className="rounded-lg px-2.5 py-1.5 text-[12px]"
-                                    style={{ color: 'var(--text-secondary)' }}
-                                  >
-                                    Cancel
-                                  </button>
-                                  <button
-                                    type="submit"
-                                    disabled={recipients.length === 0 || inviteFormBusy}
-                                    className="rounded-lg px-3 py-1.5 text-[12px] font-semibold text-white transition hover:opacity-90 disabled:opacity-50"
-                                    style={{ background: 'var(--accent-btn)' }}
-                                  >
-                                    {inviteFormBusy ? 'Forwarding…' : 'Forward invite'}
-                                  </button>
-                                </span>
-                              </div>
-                            </form>
-                          )
-                        })()}
-                        {descPreview && (
-                          <div
-                            className="mt-2.5 max-h-28 overflow-y-auto whitespace-pre-wrap break-words rounded-lg border px-3 py-2 text-[12px] leading-relaxed"
-                            style={{
-                              background: 'var(--bg-main)',
-                              borderColor: 'var(--border-subtle)',
-                              color: 'var(--text-secondary)'
-                            }}
-                          >
-                            {descPreview.slice(0, 600).split(/(https?:\/\/[^\s<>"]+)/g).map((part, idx) => {
-                              if (!/^https?:\/\//i.test(part)) {
-                                return <React.Fragment key={idx}>{part}</React.Fragment>
-                              }
-                              const { url: cleanPartUrl, trailing } = trimTrailingUrlPunctuation(part)
-                              const safePartUrl = normalizeAnchorHttpHref(cleanPartUrl)
-                              if (safePartUrl) {
-                                return (
-                                  <React.Fragment key={idx}>
-                                    <button
-                                      type="button"
-                                      onClick={() => void window.glassmail.openExternal(safePartUrl)}
-                                      title={formatLinkPreviewTitle(safePartUrl) ?? undefined}
-                                      className="inline break-all underline hover:opacity-80"
-                                      style={{ color: 'var(--accent-text)' }}
-                                    >
-                                      {cleanPartUrl}
-                                    </button>
-                                    {trailing}
-                                  </React.Fragment>
-                                )
-                              }
-                              if (hasUrlUserInfo(cleanPartUrl)) {
-                                const deceptiveTitle = formatLinkPreviewTitle(cleanPartUrl)
-                                return (
-                                  <React.Fragment key={idx}>
-                                    <span className="inline break-all" title={deceptiveTitle ?? undefined}>
-                                      {cleanPartUrl}
-                                      {deceptiveTitle && (
-                                        <span
-                                          className="ml-1 inline-block rounded px-1.5 py-0.5 text-[10.5px] font-semibold"
-                                          style={{ background: 'var(--danger-soft, color-mix(in srgb, var(--danger) 14%, transparent))', color: 'var(--danger)' }}
-                                        >
-                                          {deceptiveTitle}
-                                        </span>
-                                      )}
-                                    </span>
-                                    {trailing}
-                                  </React.Fragment>
-                                )
-                              }
-                              return <React.Fragment key={idx}>{part}</React.Fragment>
-                            })}
-                            {descPreview.length > 600 ? '…' : ''}
-                          </div>
-                        )}
-                      </div>
+          {/* Messages, newest first */}
+          <div className="mt-5 space-y-3">
+            {drafts.map((m) => renderMessage(m))}
+            {lead && renderMessage(lead)}
+            {recent.length > 0 && (
+              <div ref={earlierRef} className="scroll-mt-3 space-y-3">
+                {recent.map((m) => renderMessage(m))}
+              </div>
+            )}
+            {(older.length > 0 || trashed.length > 0) && (
+              <div className="flex flex-wrap gap-x-3.5 gap-y-2 pt-1">
+                {(
+                  [
+                    ['older', older],
+                    ['trash', trashed]
+                  ] as const
+                ).map(
+                  ([kind, messages]) =>
+                    messages.length > 0 && (
+                      <MessagePile
+                        key={kind}
+                        kind={kind}
+                        messages={messages}
+                        open={openPile === kind}
+                        accountColor={accountColor}
+                        onToggle={() => togglePile(kind)}
+                      />
                     )
-                  })()}
-
-                  {/* Attachments (prominent, right above body like Outlook) */}
-                  <AttachmentBar
-                    attachments={m.attachments}
-                    accountId={selectedThread.accountId}
-                    remoteMessageId={m.remoteId}
-                    folderRole={m.folderRole}
-                    folderName={m.folderName}
-                    onToast={showToast}
-                    className="mb-4"
-                  />
-
-                  {/* Body (sanitized with DOMPurify and isolated in Shadow DOM) */}
-                  <EmailHtmlBody
-                    html={m.bodyHtml || plainTextToSafeHtml(m.bodyText)}
-                    message={m}
-                    scale={readerBodyScale}
-                    onBodyContextMenu={handleBodyContextMenu}
-                    deferOffscreen={!isLatest && !manuallyExpandedIds[m.id]}
-                    scrollRootRef={scrollContainerRef}
-                    hydrationScopeKey={selectedThread.id}
-                  />
-                </article>
-              )
-            })}
+                )}
+              </div>
+            )}
+            {openPile && pileMessages.length > 0 && (
+              <div
+                ref={pileRef}
+                className="scroll-mb-3 divide-y divide-[var(--border-subtle)] overflow-hidden rounded-xl border"
+                style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
+              >
+                {pileMessages.map((m) =>
+                  expandedMsgIds[m.id] ? (
+                    <div key={m.id} className="p-2">
+                      {renderMessage(m, () => setPileMessageOpen(m, false))}
+                    </div>
+                  ) : (
+                    <PileRow
+                      key={m.id}
+                      message={m}
+                      messageCount={selectedThread.messages.length}
+                      hue={hueOf(m)}
+                      onOpen={() => setPileMessageOpen(m, true)}
+                    />
+                  )
+                )}
+              </div>
+            )}
           </div>
         </div>
       </div>

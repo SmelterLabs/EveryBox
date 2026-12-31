@@ -53,12 +53,42 @@ export const LOCAL_ONLY_DRAFT_LABEL = 'Only on this computer'
 export const LOCAL_ONLY_DRAFT_TOOLTIP =
   'This draft could not be uploaded, so your other mail apps do not show it. Open it and save it again to upload it.'
 
-/** Position of the message a conversation (oldest first) opens at: its newest, passing over discarded drafts. */
-export function latestMessageIndex(messages: DraftFields[]): number {
-  for (let i = messages.length - 1; i >= 0; i -= 1) {
-    if (!isDiscardedDraft(messages[i])) return i
+/**
+ * Position of the message a conversation (oldest first) opens at: its newest, passing over discarded
+ * drafts and, unless Trash is being viewed, messages in Trash while there are others.
+ */
+export function latestMessageIndex(messages: DraftFields[], viewingTrash = false): number {
+  const newest = (wanted: (m: DraftFields) => boolean): number => messages.map(wanted).lastIndexOf(true)
+  const kept = viewingTrash ? -1 : newest((m) => !isDiscardedDraft(m) && m.folderRole !== 'trash')
+  if (kept >= 0) return kept
+  const sentOrReceived = newest((m) => !isDiscardedDraft(m))
+  return sentOrReceived >= 0 ? sentOrReceived : messages.length - 1
+}
+
+export interface ConversationLayout<T> {
+  /** Drafts still waiting to be sent, newest first. */
+  drafts: T[]
+  /** The message the conversation opens at. */
+  lead: T | undefined
+  /** Every other message, newest first. */
+  earlier: T[]
+  /** Messages in Trash, newest first, kept apart unless Trash is being viewed or there is nothing else. */
+  trashed: T[]
+}
+
+/** The order the reader shows a conversation (oldest first) in: the newest message on top. */
+export function arrangeConversation<T extends DraftFields>(messages: T[], viewingTrash = false): ConversationLayout<T> {
+  const received = messages.filter((m) => !isOpenDraft(m))
+  const lead = received[latestMessageIndex(received, viewingTrash)] as T | undefined
+  const rest = received.filter((m) => m !== lead).reverse()
+  const setAside = (m: T): boolean =>
+    !viewingTrash && lead?.folderRole !== 'trash' && (m.folderRole === 'trash' || isDiscardedDraft(m))
+  return {
+    drafts: messages.filter(isOpenDraft).reverse(),
+    lead,
+    earlier: rest.filter((m) => !setAside(m)),
+    trashed: rest.filter(setAside)
   }
-  return messages.length - 1
 }
 
 /** Where the open conversation was opened from. */

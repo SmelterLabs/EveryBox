@@ -57,7 +57,7 @@ import {
 } from './mail/outlook-com-sync'
 import { createGraphClient, microsoftClientId, microsoftSecretKey, runMicrosoftSignIn } from './mail/microsoft-graph'
 import { fetchMicrosoftAttachment, saveMicrosoftDraft } from './mail/microsoft-sync'
-import { isLocalOnlyDraft, isOpenDraft } from '../../packages/shared/src/message-folder'
+import { isLocalOnlyDraft, isOpenDraft, latestMessageIndex } from '../../packages/shared/src/message-folder'
 import { SyncManager, moveSnapshot, type ThreadMutationSnapshot } from './mail/sync-manager'
 import { harvestContacts } from './mail/contact-harvester'
 import { CalendarManager, shouldBroadcastCalendarSync } from './calendar/calendar-manager'
@@ -2792,7 +2792,7 @@ function registerIpc(): void {
             ? detail.subject
             : `Re: ${detail.subject}`
           : 'Re:'
-        const latestMsg = detail?.messages[detail.messages.length - 1]
+        const latestMsg = detail?.messages[latestMessageIndex(detail.messages)]
         const pd: ThreadPreDraft = {
           threadId: opts.threadId,
           accountId: opts.accountId,

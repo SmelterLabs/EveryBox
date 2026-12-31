@@ -635,7 +635,7 @@ export const OutlookClassicShell: React.FC<{
     initializedThreadIdRef.current = selectedThread.id
 
     const msgs = selectedThread.messages
-    const latestIdxForInit = latestMessageIndex(msgs)
+    const latestIdxForInit = latestMessageIndex(msgs, activeMailbox === 'trash')
     const nextExpanded: Record<string, boolean> = {}
     msgs.forEach((m, idx) => {
       const isLatest = idx === latestIdxForInit
@@ -1896,7 +1896,7 @@ export const OutlookClassicShell: React.FC<{
                               <button
                                 onClick={() => {
                                   const allExp = selectedThread.messages.every((m) => expandedMsgIds[m.id] !== false)
-                                  const latestIdxForToggle = latestMessageIndex(selectedThread.messages)
+                                  const latestIdxForToggle = latestMessageIndex(selectedThread.messages, activeMailbox === 'trash')
                                   const next: Record<string, boolean> = {}
                                   selectedThread.messages.forEach((m, idx) => {
                                     next[m.id] = allExp ? idx === latestIdxForToggle : true
@@ -2135,7 +2135,7 @@ export const OutlookClassicShell: React.FC<{
                       {/* Messages */}
                       <div className="flex-1 space-y-4 px-6 py-4 select-text">
                         {(() => {
-                          const latestIdx = latestMessageIndex(selectedThread.messages)
+                          const latestIdx = latestMessageIndex(selectedThread.messages, activeMailbox === 'trash')
                           return selectedThread.messages.map((m, idx) => {
                             const isLatest = idx === latestIdx
                             const isMulti = selectedThread.messages.length > 1

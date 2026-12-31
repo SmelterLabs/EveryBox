@@ -261,7 +261,10 @@ export async function draftVoiceMatchedReply(opts: {
   const recipients = (Array.isArray(opts.recipientEmails) ? opts.recipientEmails : []).map((r) =>
     String(r).replace(/^.*<([^<>]*)>\s*$/, '$1')
   )
-  const lastIncoming = detail?.messages.filter((m) => !m.isSent && !m.isDraft).at(-1)
+  // What was thrown away is not answered, unless that is the whole conversation
+  const kept = detail?.messages.filter((m) => m.folderRole !== 'trash') ?? []
+  const messages = kept.some((m) => !m.isDraft) ? kept : (detail?.messages ?? null)
+  const lastIncoming = messages?.filter((m) => !m.isSent && !m.isDraft).at(-1)
   const recipientEmail =
     recipients[0] || lastIncoming?.from.email || detail?.latestExternalFrom?.email || detail?.latestFrom?.email
 
@@ -293,7 +296,7 @@ export async function draftVoiceMatchedReply(opts: {
 
   const { system, prompt, quoted } = buildReplyPrompt({
     instruction: opts.instruction,
-    messages: detail ? detail.messages : null,
+    messages,
     recipients,
     ownEmails: new Set(opts.db.listAccounts().map((a) => cleanAddress(a.email))),
     sentSamples: opts.db.getRecentSentBodies(opts.accountId, 8),
